@@ -121,10 +121,11 @@ verify_chord_extraction.py
 *.sfz
 *.SFZ
 
-# Local neural model weights & llama.cpp runtime binaries
+# Local neural model weights & llama.cpp / FluidSynth runtime binaries
 models/
 *.gguf
 tools/llama-cpp/
+tools/fluidsynth/
 
 # Audio files (test outputs)
 *.wav

@@ -20,6 +20,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from importlib.util import find_spec
@@ -1090,11 +1091,38 @@ class RemoteOpenAICompatibleNeuralAdapter:
                 details=status.to_dict(),
             )
 
+        # Use strict JSON Schema grammar decoding on local loopback servers
+        # (e.g. llama-server) so quantized models cannot emit forbidden keys.
+        parsed_ep = urllib.parse.urlparse(endpoint)
+        is_loopback = (parsed_ep.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
+        if is_loopback and req.requested_outputs == ("score_plan",):
+            schema_file = (
+                Path(__file__).resolve().parents[2]
+                / "docs"
+                / "muse-specs"
+                / "schemas"
+                / "score_plan.v1.schema.json"
+            )
+            try:
+                sp_schema = json.loads(schema_file.read_text(encoding="utf-8"))
+            except Exception:
+                sp_schema = ScorePlanV1.model_json_schema()
+            response_format: Dict[str, Any] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "score_plan_v1",
+                    "strict": True,
+                    "schema": sp_schema,
+                },
+            }
+        else:
+            response_format = {"type": "json_object"}
+
         body: Dict[str, Any] = {
             "model": self.config.model_id or "gemma-4-e4b-it",
             "temperature": self.config.temperature,
             "max_tokens": self.config.max_tokens,
-            "response_format": {"type": "json_object"},
+            "response_format": response_format,
             "messages": [
                 {"role": "system", "content": _build_score_plan_system_prompt()},
                 {"role": "user", "content": _build_user_message_content(req)},

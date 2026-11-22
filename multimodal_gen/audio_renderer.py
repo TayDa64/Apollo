@@ -1120,6 +1120,7 @@ class ProceduralRenderer:
         ethiopian_mp3_reference_profiles: bool = False,
         prefer_ethiopian_samples: bool = False,
         ethiopian_sample_bank: Optional[dict] = None,
+        enable_hybrid_stems: bool = False,
     ):
         self.sample_rate = sample_rate
         self.instrument_library = instrument_library
@@ -1716,8 +1717,11 @@ class ProceduralRenderer:
         # Standard GM instruments
         if note.program in [0, 1, 2, 3]:  # Acoustic/bright/honky-tonk
             return generate_piano_tone(freq, duration, velocity, self.sample_rate, voice=self._resolve_patch_voice('keys'))
-        elif note.program in [4, 5, 6, 7]:  # Electric pianos
-            return generate_fm_pluck(freq, duration)
+        elif note.program in [4, 5, 6, 7]:  # Electric pianos / Rhodes
+            from .patch_voice_synth import synthesize_rhodes_tone
+            return synthesize_rhodes_tone(
+                freq, duration, velocity, self.sample_rate, voice=self._resolve_patch_voice('rhodes')
+            )
         elif 24 <= note.program <= 31:  # Guitar family
             drive = 0.72 if note.program in (29, 30, 31) else 0.42
             if str(self.genre or '').lower() in {'rock', 'classic_rock', 'alternative_rock', 'grunge', 'punk_rock', 'indie_rock'}:
@@ -1750,16 +1754,34 @@ class ProceduralRenderer:
                     self.sample_rate,
                     **edm_lead_wavetable_presets.get(note.program, {}),
                 )
+            if genre_key == 'g_funk':
+                from .patch_voice_synth import synthesize_talkbox_tone, synthesize_whine_lead_tone
+                if note.program == 85:
+                    return synthesize_talkbox_tone(
+                        freq, duration, velocity, self.sample_rate, voice=self._resolve_patch_voice('talkbox')
+                    )
+                return synthesize_whine_lead_tone(
+                    freq, duration, velocity, self.sample_rate, voice=self._resolve_patch_voice('whine_lead')
+                )
             return generate_lead_tone(freq, duration, velocity, self.sample_rate)
         elif 12 <= note.program <= 15:  # Chromatic percussion (vibe/marimba/xylophone)
             # Avoid toy mallet timbres in procedural mode; render as soft keys instead.
             return generate_piano_tone(freq, duration, velocity * 0.75, self.sample_rate, voice=self._resolve_patch_voice('keys'))
         elif note.program in [38, 39]:  # Synth Bass
+            genre_key = str(self.genre or '').strip().lower().replace(' ', '_').replace('-', '_')
+            if genre_key in {'g_funk', 'house', 'boom_bap', 'ethio_jazz', 'jazz', 'funk', 'rnb', 'neo_soul'}:
+                from .patch_voice_synth import synthesize_moog_bass_tone
+                return synthesize_moog_bass_tone(
+                    freq, max(duration, 0.25), velocity, self.sample_rate, voice=self._resolve_patch_voice('moog_bass')
+                )
             return generate_808_kick(duration, freq * 4, freq)
         elif note.program >= 32 and note.program <= 37:  # Acoustic/Electric/Fretless Bass
             return generate_bass_tone(freq, max(duration, 0.3), velocity, self.sample_rate, voice=self._resolve_patch_voice('bass'))
         elif note.program >= 88 and note.program <= 95:  # Pads
-            return generate_pad_tone(freq, duration)
+            from .patch_voice_synth import synthesize_warm_pad_tone
+            return synthesize_warm_pad_tone(
+                freq, duration, velocity, self.sample_rate, voice=self._resolve_patch_voice('pad')
+            )
         elif note.program >= 16 and note.program <= 23:  # All Organs
             return generate_organ_tone(freq, duration, velocity)
         elif note.program >= 56 and note.program <= 63:  # Brass
@@ -1773,7 +1795,10 @@ class ProceduralRenderer:
         elif note.program >= 40 and note.program <= 51:  # Strings (40-45) + Ensembles (48-51)
             return generate_strings_tone(freq, duration, velocity, self.sample_rate)
         elif note.program >= 64 and note.program <= 71:  # Reed instruments (sax, oboe, bassoon)
-            return generate_washint_tone(freq, duration, velocity)
+            from .patch_voice_synth import synthesize_sax_tone
+            return synthesize_sax_tone(
+                freq, duration, velocity, self.sample_rate, voice=self._resolve_patch_voice('sax')
+            )
         elif note.program >= 72 and note.program <= 79:  # Flute/Wind
             return generate_washint_tone(freq, duration, velocity)
         # Ethiopian instruments (custom program numbers 110-119)
@@ -2025,6 +2050,7 @@ class AudioRenderer:
         ethiopian_mp3_reference_profiles: bool = False,
         prefer_ethiopian_samples: bool = False,
         ethiopian_sample_bank: Optional[dict] = None,
+        enable_hybrid_stems: bool = False,
     ):
         """
         Initialize AudioRenderer.
@@ -2064,6 +2090,7 @@ class AudioRenderer:
         self.ai_metadata = ai_metadata or {}
         self.tail_seconds = tail_seconds
         self.enable_neural_render = bool(enable_neural_render)
+        self.enable_hybrid_stems = bool(enable_hybrid_stems)
         self.ethiopian_mp3_reference_profiles = bool(ethiopian_mp3_reference_profiles)
         self.prefer_ethiopian_samples = bool(prefer_ethiopian_samples)
         self._ethiopian_sample_bank: Optional[dict] = ethiopian_sample_bank
@@ -2605,6 +2632,85 @@ class AudioRenderer:
                 parsed,
                 custom_drums_loaded,
             )
+
+            # Per-track hybrid stem path (Apollo Phase A):
+            # Activated when enable_hybrid_stems=True, ScorePlan hybrid mode is set on parsed,
+            # or Ethiopian instruments are combined with an available FluidSynth SoundFont.
+            _genre_for_hybrid = (parsed.genre if parsed and parsed.genre else self.genre) or ""
+            _is_rock_hybrid = str(_genre_for_hybrid).strip().lower().replace("-", "_").replace(" ", "_") in ROCK_FAMILY_GENRES
+            _want_hybrid = (
+                bool(self.enable_hybrid_stems)
+                or bool(getattr(parsed, "_apollo_hybrid_stems", False))
+                or bool(fluidsynth_allowed and has_ethiopian)
+            ) and not _is_rock_hybrid
+            if _want_hybrid:
+                try:
+                    from .hybrid_stem_renderer import render_hybrid_stems
+
+                    self._set_render_stage("hybrid_stem_render")
+                    _avoid = list(getattr(parsed, "excluded_instruments", []) or []) if parsed else []
+                    hybrid_mix, track_diags, hybrid_label = render_hybrid_stems(
+                        midi_path,
+                        sample_rate=self.sample_rate,
+                        tail_seconds=self.tail_seconds,
+                        genre=_genre_for_hybrid,
+                        soundfont_path=self.soundfont_path,
+                        fluidsynth_executable=self.fluidsynth_executable,
+                        fluidsynth_available=bool(fluidsynth_allowed),
+                        render_fs_fn=render_midi_with_fluidsynth,
+                        render_procedural_track_fn=self._render_track_procedural,
+                        tempo_map_cls=MidiTempoMap,
+                        custom_drums_loaded=custom_drums_loaded,
+                        avoid_instruments=_avoid,
+                    )
+                    if hybrid_mix is not None:
+                        self._set_render_stage("save_output")
+                        if self.use_bwf:
+                            try:
+                                from .bwf_writer import save_wav_with_ai_provenance
+                                ai_meta = self.ai_metadata.copy()
+                                if parsed:
+                                    ai_meta.update({
+                                        "prompt": getattr(parsed, "raw_prompt", ""),
+                                        "bpm": parsed.bpm,
+                                        "key": parsed.key,
+                                        "genre": parsed.genre,
+                                    })
+                                save_wav_with_ai_provenance(
+                                    hybrid_mix,
+                                    output_path,
+                                    ai_metadata=ai_meta,
+                                    sample_rate=self.sample_rate,
+                                    description=f"Apollo hybrid render: {_genre_for_hybrid}",
+                                    bit_depth=16,
+                                )
+                            except Exception:
+                                save_wav(hybrid_mix, output_path, self.sample_rate, stereo=True, bit_depth=16, apply_dither=True)
+                        else:
+                            save_wav(hybrid_mix, output_path, self.sample_rate, stereo=True, bit_depth=16, apply_dither=True)
+
+                        fs_used = any(d.get("backend") == "fluidsynth" for d in track_diags)
+                        self._last_render_report = self._build_render_report(
+                            midi_path=midi_path,
+                            output_path=output_path,
+                            parsed=parsed,
+                            renderer_path=hybrid_label,
+                            fluidsynth_allowed=fluidsynth_allowed,
+                            fluidsynth_attempted=fs_used,
+                            fluidsynth_success=fs_used,
+                            fluidsynth_skip_reason=None if fs_used else (fluidsynth_skip_reason or ("disabled" if not self.use_fluidsynth else None)),
+                            warnings=warnings,
+                            neural_attempted=neural_attempted,
+                            neural_success=neural_success,
+                            neural_skip_reason=neural_skip_reason,
+                            neural_error_message=neural_error_message,
+                        )
+                        self._last_render_report["hybrid_track_backends"] = track_diags
+                        self._set_render_stage("output_analysis")
+                        self._run_output_analysis(output_path, parsed)
+                        return True
+                except Exception as exc:
+                    warnings.append(f"Hybrid stem render failed ({type(exc).__name__}: {exc}); falling back")
 
             # Try FluidSynth first. Custom drums still block the whole-file
             # SoundFont path for most genres, but rock-family and strict
@@ -3653,8 +3759,14 @@ class AudioRenderer:
         
         tempo_map = MidiTempoMap.from_midi_file(midi)
 
-        # Calculate total duration
-        total_seconds = midi.length
+        # Calculate total duration (guard against empty bloated meta tracks)
+        from .hybrid_stem_renderer import compute_musical_end_tick
+        musical_end_tick = compute_musical_end_tick(midi)
+        if musical_end_tick > 0:
+            musical_seconds = tempo_map.tick_to_sample(musical_end_tick, self.sample_rate) / float(self.sample_rate)
+            total_seconds = min(midi.length, musical_seconds + 0.5) if midi.length > musical_seconds + 2.0 else midi.length
+        else:
+            total_seconds = midi.length
         total_samples = int(total_seconds * self.sample_rate) + int(self.tail_seconds * self.sample_rate)
         
         # Render each track

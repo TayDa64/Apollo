@@ -277,3 +277,10 @@ def extract_mastering_overrides(plan: Dict[str, Any]) -> Dict[str, Any]:
         if key in mastering and mastering[key] is not None
     }
 
+
+def build_arrangement_from_plan(plan: Dict[str, Any], parsed: ParsedPrompt):
+    """Build a fully bound Arrangement carrying full ScorePlanV1 execution context."""
+    from .score_plan_binder import build_arrangement_from_plan as _build_arrangement_from_plan
+
+    return _build_arrangement_from_plan(plan, parsed)
+

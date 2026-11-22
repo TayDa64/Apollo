@@ -2268,6 +2268,14 @@ class MidiGenerator:
         # Resolve groove template
         if groove_template is None and parsed.genre:
             groove_template = get_groove_for_genre(parsed.genre)
+
+        # Apollo Phase B: When arrangement carries a full ScorePlanExecutionContext
+        # (from build_arrangement_from_plan), delegate to the 1:1 multi-track binder
+        # honoring chord_map, tracks (pattern_hint/octave/density/activation),
+        # cue_points, and constraints without disturbing legacy callers.
+        if getattr(arrangement, 'score_plan_context', None) is not None:
+            from .score_plan_binder import generate_score_plan_midi
+            return generate_score_plan_midi(arrangement, parsed, groove_template=groove_template)
             
         # Create MIDI file
         mid = MidiFile(ticks_per_beat=TICKS_PER_BEAT)

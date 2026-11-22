@@ -731,15 +731,15 @@ def generate_snare(
     body_env = np.exp(-t / 0.04)
     body = body * body_env * (1 - noise_amount)
     
-    # Noise: filtered white noise
+    # Noise: band-limited snare wires (keeps top-end natural instead of harsh hiss)
     noise = np.random.randn(num_samples)
-    noise = bandpass_filter(noise, 500, 8000, sample_rate)
-    noise_env = np.exp(-t / 0.08)
-    noise = noise * noise_env * noise_amount
+    noise = bandpass_filter(noise, 550, 5600, sample_rate)
+    noise_env = np.exp(-t / 0.075)
+    noise = noise * noise_env * (noise_amount * 0.85)
     
-    audio = body + noise
+    audio = body * 1.15 + noise
     
-    return normalize_audio(audio, 0.85)
+    return normalize_audio(audio, 0.88)
 
 
 def generate_clap(
@@ -804,22 +804,26 @@ def generate_hihat(
     num_samples = int(duration * sample_rate)
     t = np.arange(num_samples) / sample_rate
     
-    # High-frequency filtered noise
+    # Band-limited cymbal/hi-hat shimmer (avoids flat 12-22 kHz white-noise bleed
+    # that inflates spectral centroid and spectral flatness in procedural mode)
     noise = np.random.randn(num_samples)
-    noise = highpass_filter(noise, 6000, sample_rate)
+    noise = bandpass_filter(noise, 4800, 9800, sample_rate)
     
-    # Add some metallic character with band-limited noise
-    metallic = np.random.randn(num_samples)
-    metallic = bandpass_filter(metallic, 8000, 12000, sample_rate)
+    # Metallic inharmonic partials (classic TR-808/cymbal bronze cluster)
+    metallic_freqs = (2960.0, 3810.0, 5120.0, 6480.0, 7920.0)
+    metallic = np.zeros(num_samples, dtype=np.float64)
+    for mf in metallic_freqs:
+        metallic += np.sin(2 * np.pi * mf * t)
+    metallic = metallic / len(metallic_freqs)
     
-    audio = noise * 0.7 + metallic * 0.3
+    audio = noise * 0.52 + metallic * 0.48
     
     # Envelope
-    decay_time = 0.3 if is_open else 0.03
+    decay_time = 0.24 if is_open else 0.028
     env = np.exp(-t / decay_time)
     audio = audio * env
     
-    return normalize_audio(audio, 0.7)
+    return normalize_audio(audio, 0.58)
 
 
 def generate_rim(

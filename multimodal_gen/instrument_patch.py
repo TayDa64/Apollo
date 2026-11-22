@@ -669,6 +669,196 @@ def _begena_patch() -> InstrumentPatch:
     )
 
 
+def _talkbox_patch() -> InstrumentPatch:
+    return _make_patch(
+        patch_id="apollo.talkbox.track.v1",
+        display_name="Talkbox - Formant Portamento Lead",
+        track_role="lead",
+        family="talkbox",
+        synthesis_voice=_make_voice(
+            [
+                OscillatorSpec(algorithm="saw", level=0.72),
+                OscillatorSpec(algorithm="pulse", level=0.28, duty_cycle=0.35),
+            ],
+            amp_envelope=EnvelopeSpec(attack_ms=18.0, decay_ms=120.0, sustain_level=0.78, release_ms=140.0),
+            filter=FilterSpec(mode="bandpass", cutoff_hz=1100.0, resonance=0.45, drive=0.12),
+            filter_envelope=EnvelopeSpec(attack_ms=35.0, decay_ms=260.0, sustain_level=0.55, release_ms=160.0, amount=850.0),
+            lfos=[LfoSpec(target="pitch", shape="sine", rate_hz=5.2, depth=0.015)],
+            velocity_map=VelocityMap(amp=1.0, cutoff_delta_hz=450.0, transient_level=0.1, noise_level=0.05),
+            saturation=SaturationSpec(model="tanh", drive=0.16, mix=0.28),
+        ),
+        gm_program=85,
+        category_preferences=["synth", "lead"],
+        instrument_id_hints=["talkbox", "synth_lead"],
+        sample_search_tags=["talkbox", "g_funk", "west_coast", "lead"],
+        brightness=0.52,
+        warmth=0.68,
+        punch=0.45,
+        richness=0.76,
+        noise_level=0.03,
+        genre_tags=["g_funk", "funk", "rnb"],
+        notes=["Formant-sculpted portamento talkbox lead for G-Funk and funk."],
+    )
+
+
+def _whine_lead_patch() -> InstrumentPatch:
+    return _make_patch(
+        patch_id="apollo.whine_lead.track.v1",
+        display_name="G-Funk Whine Lead - Portamento Sine",
+        track_role="lead",
+        family="whine_lead",
+        synthesis_voice=_make_voice(
+            [
+                OscillatorSpec(algorithm="sine", level=0.84),
+                OscillatorSpec(algorithm="triangle", level=0.16, detune_cents=4.0),
+            ],
+            amp_envelope=EnvelopeSpec(attack_ms=14.0, decay_ms=110.0, sustain_level=0.82, release_ms=160.0),
+            filter=FilterSpec(mode="lowpass", cutoff_hz=3200.0, resonance=0.12, drive=0.04),
+            lfos=[LfoSpec(target="pitch", shape="sine", rate_hz=5.6, depth=0.012)],
+            velocity_map=VelocityMap(amp=0.95, cutoff_delta_hz=500.0, transient_level=0.0, noise_level=0.0),
+            saturation=SaturationSpec(model="tape", drive=0.06, mix=0.14),
+        ),
+        gm_program=80,
+        category_preferences=["synth", "lead"],
+        instrument_id_hints=["whine_lead", "synth_lead"],
+        sample_search_tags=["g_funk", "whine", "sine", "portamento", "lead"],
+        brightness=0.55,
+        warmth=0.62,
+        punch=0.35,
+        richness=0.50,
+        noise_level=0.0,
+        genre_tags=["g_funk", "west_coast"],
+        notes=["Silky portamento high sine lead tuned to stay below 3.5 kHz spectral centroid."],
+    )
+
+
+def _moog_bass_patch() -> InstrumentPatch:
+    return _make_patch(
+        patch_id="apollo.moog_bass.track.v1",
+        display_name="Moog Synth Bass - Warm Funk Sub",
+        track_role="bass",
+        family="moog_bass",
+        synthesis_voice=_make_voice(
+            [
+                OscillatorSpec(algorithm="saw", level=0.58),
+                OscillatorSpec(algorithm="sine", level=0.42),
+            ],
+            amp_envelope=EnvelopeSpec(attack_ms=6.0, decay_ms=160.0, sustain_level=0.62, release_ms=110.0),
+            filter=FilterSpec(mode="lowpass", cutoff_hz=420.0, resonance=0.32, drive=0.10),
+            filter_envelope=EnvelopeSpec(attack_ms=4.0, decay_ms=140.0, sustain_level=0.25, release_ms=90.0, amount=720.0),
+            velocity_map=VelocityMap(amp=1.0, cutoff_delta_hz=380.0, transient_level=0.12, noise_level=0.0),
+            saturation=SaturationSpec(model="tape", drive=0.14, mix=0.22),
+        ),
+        gm_program=38,
+        category_preferences=["bass", "synth"],
+        instrument_id_hints=["moog_bass", "synth_bass", "bass"],
+        sample_search_tags=["moog", "funk", "g_funk", "analog", "bass"],
+        brightness=0.32,
+        warmth=0.88,
+        punch=0.72,
+        richness=0.70,
+        noise_level=0.0,
+        genre_tags=["g_funk", "house", "funk", "rnb"],
+        notes=["Resonant low-pass analog synth bass distinct from 808 sub kicks."],
+    )
+
+
+def _rhodes_patch() -> InstrumentPatch:
+    return _make_patch(
+        patch_id="apollo.rhodes.track.v1",
+        display_name="Rhodes - Warm Electric Piano",
+        track_role="chords",
+        family="rhodes",
+        synthesis_voice=_make_voice(
+            [
+                OscillatorSpec(algorithm="sine", level=0.76),
+                OscillatorSpec(algorithm="triangle", level=0.24, detune_cents=2.0),
+            ],
+            amp_envelope=EnvelopeSpec(attack_ms=6.0, decay_ms=340.0, sustain_level=0.38, release_ms=280.0),
+            filter=FilterSpec(mode="lowpass", cutoff_hz=2200.0, resonance=0.06, drive=0.04),
+            filter_envelope=EnvelopeSpec(attack_ms=2.0, decay_ms=180.0, sustain_level=0.30, release_ms=200.0, amount=1100.0),
+            lfos=[LfoSpec(target="amp", shape="sine", rate_hz=4.0, depth=0.08)],
+            velocity_map=VelocityMap(amp=1.0, cutoff_delta_hz=900.0, transient_level=0.25, noise_level=0.0),
+            transient_layer=TransientLayerSpec(source="hammer", level=0.10, duration_ms=10.0, band_low_hz=800.0, band_high_hz=3000.0),
+            saturation=SaturationSpec(model="tape", drive=0.08, mix=0.16),
+        ),
+        gm_program=4,
+        category_preferences=["keys", "piano"],
+        instrument_id_hints=["rhodes", "electric_piano", "keys"],
+        sample_search_tags=["rhodes", "epiano", "warm", "neo_soul", "g_funk"],
+        brightness=0.40,
+        warmth=0.84,
+        punch=0.42,
+        richness=0.68,
+        noise_level=0.01,
+        genre_tags=["g_funk", "boom_bap", "ethio_jazz", "trap_soul", "neo_soul"],
+        notes=["Warm tine-and-bell electric piano patch replacing harsh FM pluck."],
+    )
+
+
+def _sax_patch() -> InstrumentPatch:
+    return _make_patch(
+        patch_id="apollo.sax.track.v1",
+        display_name="Saxophone - Warm Jazz Reed",
+        track_role="lead",
+        family="sax",
+        synthesis_voice=_make_voice(
+            [
+                OscillatorSpec(algorithm="saw", level=0.62),
+                OscillatorSpec(algorithm="triangle", level=0.38),
+            ],
+            amp_envelope=EnvelopeSpec(attack_ms=32.0, decay_ms=140.0, sustain_level=0.76, release_ms=150.0),
+            filter=FilterSpec(mode="lowpass", cutoff_hz=2100.0, resonance=0.22, drive=0.08),
+            filter_envelope=EnvelopeSpec(attack_ms=40.0, decay_ms=220.0, sustain_level=0.62, release_ms=140.0, amount=750.0),
+            lfos=[LfoSpec(target="pitch", shape="sine", rate_hz=5.0, depth=0.014)],
+            velocity_map=VelocityMap(amp=1.0, cutoff_delta_hz=650.0, transient_level=0.15, noise_level=0.06),
+            noise_layer=NoiseLayerSpec(color="filtered", level=0.04, attack_ms=10.0, decay_ms=80.0, band_low_hz=600.0, band_high_hz=2600.0),
+            saturation=SaturationSpec(model="tape", drive=0.09, mix=0.18),
+        ),
+        gm_program=66,
+        category_preferences=["brass", "woodwinds"],
+        instrument_id_hints=["tenor_sax", "alto_sax", "sax"],
+        sample_search_tags=["sax", "jazz", "ethio_jazz", "reed", "horn"],
+        brightness=0.46,
+        warmth=0.76,
+        punch=0.44,
+        richness=0.78,
+        noise_level=0.04,
+        genre_tags=["ethio_jazz", "jazz", "neo_soul"],
+        notes=["Warm reed formant saxophone voice replacing flute fallback on GM 64-71."],
+    )
+
+
+def _sub_808_patch() -> InstrumentPatch:
+    return _make_patch(
+        patch_id="apollo.sub_808.track.v1",
+        display_name="808 Sub - Controlled Warm Sub",
+        track_role="bass",
+        family="sub_808",
+        synthesis_voice=_make_voice(
+            [
+                OscillatorSpec(algorithm="sine", level=0.88),
+                OscillatorSpec(algorithm="triangle", level=0.12),
+            ],
+            amp_envelope=EnvelopeSpec(attack_ms=3.0, decay_ms=420.0, sustain_level=0.35, release_ms=180.0),
+            filter=FilterSpec(mode="lowpass", cutoff_hz=280.0, resonance=0.05, drive=0.08),
+            velocity_map=VelocityMap(amp=1.0, cutoff_delta_hz=140.0, transient_level=0.2, noise_level=0.0),
+            saturation=SaturationSpec(model="tanh", drive=0.12, mix=0.20),
+        ),
+        gm_program=38,
+        category_preferences=["bass", "808"],
+        instrument_id_hints=["808", "sub_808"],
+        sample_search_tags=["808", "sub", "trap_soul", "trap"],
+        brightness=0.15,
+        warmth=0.94,
+        punch=0.78,
+        richness=0.46,
+        noise_level=0.0,
+        genre_tags=["trap_soul", "trap"],
+        notes=["Controlled low-passed 808 sub bass; suppressed when avoid_instruments excludes 808."],
+    )
+
+
 _PATCH_BUILDERS = {
     "guitar": _guitar_patch,
     "keys": _keys_patch,
@@ -683,6 +873,12 @@ _PATCH_BUILDERS = {
     "masenqo": _masenqo_patch,
     "washint": _washint_patch,
     "begena": _begena_patch,
+    "talkbox": _talkbox_patch,
+    "whine_lead": _whine_lead_patch,
+    "moog_bass": _moog_bass_patch,
+    "rhodes": _rhodes_patch,
+    "sax": _sax_patch,
+    "sub_808": _sub_808_patch,
 }
 
 _ALIAS_GROUPS = {
@@ -769,6 +965,10 @@ _ALIAS_GROUPS = {
     "masenqo": ["masenqo"],
     "washint": ["washint"],
     "begena": ["begena"],
+    "talkbox": ["talkbox", "talk_box", "talk box", "vocoder_lead", "smooth_portamento_lead"],
+    "whine_lead": ["whine_lead", "clean_whine_lead", "gfunk_lead", "g_funk_lead", "portamento_whine"],
+    "moog_bass": ["moog_bass", "moog", "funky_bass", "funky_syncopated_bass", "analog_bass", "house_bass"],
+    "sub_808": ["808", "sub_808", "808_bass", "808_sub", "rolling_808"],
 }
 
 _ALIAS_TO_FAMILY = {
@@ -938,9 +1138,35 @@ def get_registered_patch_families() -> list[str]:
     return list(_PATCH_BUILDERS.keys())
 
 
-def get_instrument_patch(name: str, genre: Optional[str] = None) -> Optional[InstrumentPatch]:
-    """Return a fresh InstrumentPatch for a canonical family or known alias."""
-    family = normalize_instrument_alias(name) or _normalize_token(name)
+def get_instrument_patch(
+    name: str,
+    genre: Optional[str] = None,
+    pattern_hint: Optional[str] = None,
+) -> Optional[InstrumentPatch]:
+    """Return a fresh InstrumentPatch for a canonical family, alias, or pattern hint."""
+    hint_token = _normalize_token(pattern_hint or "")
+    family: Optional[str] = None
+    if hint_token:
+        if "whine" in hint_token:
+            family = "whine_lead"
+        elif "talkbox" in hint_token:
+            family = "talkbox"
+        elif "808" in hint_token:
+            family = "sub_808"
+        elif "moog" in hint_token or ("funky" in hint_token and "bass" in hint_token):
+            family = "moog_bass"
+        elif hint_token in _PATCH_BUILDERS:
+            family = hint_token
+        elif hint_token in _ALIAS_TO_FAMILY:
+            family = _ALIAS_TO_FAMILY[hint_token]
+
+    raw_token = _normalize_token(name)
+    if family is None:
+        if raw_token in _PATCH_BUILDERS:
+            family = raw_token
+        else:
+            family = normalize_instrument_alias(name) or raw_token
+
     builder = _PATCH_BUILDERS.get(family)
     if builder is None:
         return None

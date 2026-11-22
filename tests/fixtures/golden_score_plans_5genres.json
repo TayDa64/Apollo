@@ -1,0 +1,233 @@
+{
+  "g_funk": {
+    "schema_version": "score_plan_v1",
+    "prompt": "smooth g-funk west coast beat at 92 bpm in G minor with funky bassline and talkbox lead",
+    "bpm": 92.0,
+    "key": "G",
+    "mode": "minor",
+    "time_signature": [4, 4],
+    "genre": "g_funk",
+    "mood": "smooth",
+    "influences": ["pfunk", "west_coast_90s"],
+    "seed": 202609332,
+    "duration_bars": 12,
+    "sections": [
+      {"name": "Intro", "type": "intro", "bars": 2, "energy": 0.45, "tension": 0.3},
+      {"name": "Verse", "type": "verse", "bars": 4, "energy": 0.65, "tension": 0.5},
+      {"name": "Chorus", "type": "chorus", "bars": 4, "energy": 0.85, "tension": 0.75},
+      {"name": "Outro", "type": "outro", "bars": 2, "energy": 0.4, "tension": 0.25}
+    ],
+    "chord_map": [
+      {"bar": 1, "chord": "Gm7"},
+      {"bar": 2, "chord": "Cm7"},
+      {"bar": 3, "chord": "Fm7"},
+      {"bar": 4, "chord": "Cm7"},
+      {"bar": 5, "chord": "Gm7"},
+      {"bar": 6, "chord": "Cm7"},
+      {"bar": 7, "chord": "Fm7"},
+      {"bar": 8, "chord": "D7"},
+      {"bar": 9, "chord": "Gm7"},
+      {"bar": 10, "chord": "Cm7"},
+      {"bar": 11, "chord": "Fm7"},
+      {"bar": 12, "chord": "Gm7"}
+    ],
+    "cue_points": [
+      {"bar": 2, "type": "fill", "intensity": 0.6},
+      {"bar": 7, "type": "drop", "intensity": 0.85},
+      {"bar": 11, "type": "breakdown", "intensity": 0.35}
+    ],
+    "tracks": [
+      {"role": "bass", "instrument": "bass", "pattern_hint": "funky_syncopated_bass", "octave": 2, "density": 0.75},
+      {"role": "lead", "instrument": "talkbox", "pattern_hint": "smooth_portamento_lead", "octave": 4, "density": 0.65},
+      {"role": "lead", "instrument": "synth lead", "pattern_hint": "clean_whine_lead", "octave": 5, "density": 0.55},
+      {"role": "drums", "instrument": "drums", "density": 0.75}
+    ],
+    "constraints": {
+      "avoid_instruments": ["808_distorted"]
+    }
+  },
+  "boom_bap": {
+    "schema_version": "score_plan_v1",
+    "prompt": "dusty 90s boom bap hip hop beat at 90 bpm in D minor with warm rhodes chords and punchy drums",
+    "bpm": 90.0,
+    "key": "D",
+    "mode": "minor",
+    "time_signature": [4, 4],
+    "genre": "boom_bap",
+    "mood": "gritty",
+    "influences": ["dj_premier", "j_dilla"],
+    "seed": 202609333,
+    "duration_bars": 12,
+    "sections": [
+      {"name": "Intro", "type": "intro", "bars": 2, "energy": 0.45, "tension": 0.3},
+      {"name": "Verse", "type": "verse", "bars": 4, "energy": 0.72, "tension": 0.55},
+      {"name": "Chorus", "type": "chorus", "bars": 4, "energy": 0.85, "tension": 0.72},
+      {"name": "Outro", "type": "outro", "bars": 2, "energy": 0.42, "tension": 0.28}
+    ],
+    "chord_map": [
+      {"bar": 1, "chord": "Dm9"},
+      {"bar": 2, "chord": "Gm7"},
+      {"bar": 3, "chord": "A7"},
+      {"bar": 4, "chord": "Dm7"},
+      {"bar": 5, "chord": "Dm9"},
+      {"bar": 6, "chord": "Bbmaj7"},
+      {"bar": 7, "chord": "Gm7"},
+      {"bar": 8, "chord": "A7"},
+      {"bar": 9, "chord": "Dm9"},
+      {"bar": 10, "chord": "Gm7"},
+      {"bar": 11, "chord": "A7"},
+      {"bar": 12, "chord": "Dm7"}
+    ],
+    "cue_points": [
+      {"bar": 2, "type": "fill", "intensity": 0.65},
+      {"bar": 7, "type": "drop", "intensity": 0.8}
+    ],
+    "tracks": [
+      {"role": "drums", "instrument": "drums", "density": 0.8},
+      {"role": "bass", "instrument": "electric_bass", "octave": 2, "density": 0.7},
+      {"role": "keys", "instrument": "rhodes", "pattern_hint": "dusty_swing_chords", "octave": 3, "density": 0.65}
+    ],
+    "constraints": {
+      "avoid_instruments": ["808_distorted"],
+      "max_polyphony": 4
+    }
+  },
+  "ethio_jazz": {
+    "schema_version": "score_plan_v1",
+    "prompt": "hypnotic ethio-jazz groove at 104 bpm in A minor with tenor sax, warm rhodes, krar, upright bass and kebero",
+    "bpm": 104.0,
+    "key": "A",
+    "mode": "minor",
+    "time_signature": [4, 4],
+    "genre": "ethio_jazz",
+    "mood": "soulful",
+    "influences": ["mulatu_astatke"],
+    "seed": 202609334,
+    "duration_bars": 12,
+    "sections": [
+      {"name": "Intro", "type": "intro", "bars": 2, "energy": 0.5, "tension": 0.35},
+      {"name": "Verse", "type": "verse", "bars": 4, "energy": 0.7, "tension": 0.55},
+      {"name": "Chorus", "type": "chorus", "bars": 4, "energy": 0.82, "tension": 0.72},
+      {"name": "Outro", "type": "outro", "bars": 2, "energy": 0.45, "tension": 0.3}
+    ],
+    "chord_map": [
+      {"bar": 1, "chord": "Am7"},
+      {"bar": 2, "chord": "Dm7"},
+      {"bar": 3, "chord": "E7"},
+      {"bar": 4, "chord": "Am7"},
+      {"bar": 5, "chord": "Am7"},
+      {"bar": 6, "chord": "Fmaj7"},
+      {"bar": 7, "chord": "E7"},
+      {"bar": 8, "chord": "Am7"},
+      {"bar": 9, "chord": "Dm7"},
+      {"bar": 10, "chord": "Am7"},
+      {"bar": 11, "chord": "E7"},
+      {"bar": 12, "chord": "Am7"}
+    ],
+    "cue_points": [
+      {"bar": 6, "type": "fill", "intensity": 0.55}
+    ],
+    "tracks": [
+      {"role": "drums", "instrument": "drums", "density": 0.65},
+      {"role": "bass", "instrument": "upright_bass", "octave": 2, "density": 0.6},
+      {"role": "keys", "instrument": "rhodes", "octave": 3, "density": 0.65},
+      {"role": "strings", "instrument": "krar", "octave": 4, "density": 0.55},
+      {"role": "lead", "instrument": "tenor_sax", "pattern_hint": "qenet_melody", "octave": 4, "density": 0.6}
+    ],
+    "constraints": {
+      "avoid_instruments": ["808", "808_distorted"]
+    }
+  },
+  "trap_soul": {
+    "schema_version": "score_plan_v1",
+    "prompt": "late night trap soul beat at 86 bpm in F minor with warm rhodes, lush pad, controlled 808 and crisp drums",
+    "bpm": 86.0,
+    "key": "F",
+    "mode": "minor",
+    "time_signature": [4, 4],
+    "genre": "trap_soul",
+    "mood": "moody",
+    "influences": ["bryson_tiller", "6lack"],
+    "seed": 202609335,
+    "duration_bars": 12,
+    "sections": [
+      {"name": "Intro", "type": "intro", "bars": 2, "energy": 0.42, "tension": 0.3},
+      {"name": "Verse", "type": "verse", "bars": 4, "energy": 0.68, "tension": 0.55},
+      {"name": "Chorus", "type": "chorus", "bars": 4, "energy": 0.85, "tension": 0.78},
+      {"name": "Outro", "type": "outro", "bars": 2, "energy": 0.38, "tension": 0.25}
+    ],
+    "chord_map": [
+      {"bar": 1, "chord": "Fm9"},
+      {"bar": 2, "chord": "Dbmaj7"},
+      {"bar": 3, "chord": "Bbm7"},
+      {"bar": 4, "chord": "C7"},
+      {"bar": 5, "chord": "Fm9"},
+      {"bar": 6, "chord": "Dbmaj7"},
+      {"bar": 7, "chord": "Cm7"},
+      {"bar": 8, "chord": "Fm7"},
+      {"bar": 9, "chord": "Dbmaj7"},
+      {"bar": 10, "chord": "Bbm7"},
+      {"bar": 11, "chord": "C7"},
+      {"bar": 12, "chord": "Fm9"}
+    ],
+    "cue_points": [
+      {"bar": 6, "type": "build", "intensity": 0.7},
+      {"bar": 7, "type": "drop", "intensity": 0.85}
+    ],
+    "tracks": [
+      {"role": "drums", "instrument": "drums", "density": 0.7},
+      {"role": "bass", "instrument": "808", "pattern_hint": "rolling_808", "octave": 2, "density": 0.65},
+      {"role": "keys", "instrument": "rhodes", "octave": 3, "density": 0.7},
+      {"role": "pad", "instrument": "warm_pad", "octave": 4, "density": 0.5}
+    ],
+    "constraints": {
+      "max_polyphony": 4
+    }
+  },
+  "house": {
+    "schema_version": "score_plan_v1",
+    "prompt": "deep house club groove at 124 bpm in C minor with four on the floor kick, pumping bass and warm chord stabs",
+    "bpm": 124.0,
+    "key": "C",
+    "mode": "minor",
+    "time_signature": [4, 4],
+    "genre": "house",
+    "mood": "uplifting",
+    "influences": ["classic_chicago_house", "deep_house"],
+    "seed": 202609336,
+    "duration_bars": 12,
+    "sections": [
+      {"name": "Intro", "type": "intro", "bars": 2, "energy": 0.55, "tension": 0.35},
+      {"name": "Verse", "type": "verse", "bars": 4, "energy": 0.75, "tension": 0.6},
+      {"name": "Drop", "type": "drop", "bars": 4, "energy": 0.92, "tension": 0.85},
+      {"name": "Outro", "type": "outro", "bars": 2, "energy": 0.5, "tension": 0.3}
+    ],
+    "chord_map": [
+      {"bar": 1, "chord": "Cm7"},
+      {"bar": 2, "chord": "Abmaj7"},
+      {"bar": 3, "chord": "Fm7"},
+      {"bar": 4, "chord": "Gm7"},
+      {"bar": 5, "chord": "Cm7"},
+      {"bar": 6, "chord": "Abmaj7"},
+      {"bar": 7, "chord": "Fm7"},
+      {"bar": 8, "chord": "G7"},
+      {"bar": 9, "chord": "Cm7"},
+      {"bar": 10, "chord": "Abmaj7"},
+      {"bar": 11, "chord": "Fm7"},
+      {"bar": 12, "chord": "Cm7"}
+    ],
+    "cue_points": [
+      {"bar": 6, "type": "build", "intensity": 0.8},
+      {"bar": 7, "type": "drop", "intensity": 0.95}
+    ],
+    "tracks": [
+      {"role": "drums", "instrument": "drums", "pattern_hint": "four_on_the_floor", "density": 0.85},
+      {"role": "bass", "instrument": "moog_bass", "pattern_hint": "house_bass", "octave": 2, "density": 0.8},
+      {"role": "keys", "instrument": "rhodes", "octave": 4, "density": 0.75},
+      {"role": "lead", "instrument": "synth_lead", "octave": 4, "density": 0.5}
+    ],
+    "constraints": {
+      "avoid_instruments": ["808_distorted"]
+    }
+  }
+}
