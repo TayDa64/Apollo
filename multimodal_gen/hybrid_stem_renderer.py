@@ -74,39 +74,46 @@ class HybridMixProfile:
     bass_lowpass_hz: float = 480.0
     bass_sub_boost_db: float = 0.0
     target_peak: float = 0.88
+    reverb_wet: float = 0.10  # Subtle genre acoustic space on chords/leads/ethio
+    reverb_decay_s: float = 0.65
+    sidechain_depth: float = 0.0  # Kick-triggered ducking on chords/pads (e.g., house)
 
 
 GENRE_HYBRID_PROFILES: Dict[str, HybridMixProfile] = {
     "g_funk": HybridMixProfile(
-        drums_weight=1.45,
+        drums_weight=1.42,
         bass_weight=0.82,
-        chords_weight=0.56,
-        lead_weight=0.46,
+        chords_weight=0.58,
+        lead_weight=0.48,
         master_lowpass_hz=9600.0,
         drum_lowpass_hz=9200.0,
         chords_lowpass_hz=3800.0,
         lead_lowpass_hz=4000.0,
         bass_lowpass_hz=420.0,
         bass_sub_boost_db=2.0,
+        reverb_wet=0.11,
+        reverb_decay_s=0.55,
     ),
     "boom_bap": HybridMixProfile(
-        drums_weight=1.48,
+        drums_weight=1.45,
         bass_weight=0.72,
         chords_weight=0.60,
         lead_weight=0.45,
-        master_lowpass_hz=8800.0,
-        drum_lowpass_hz=8400.0,
-        chords_lowpass_hz=3400.0,
-        lead_lowpass_hz=3600.0,
+        master_lowpass_hz=7600.0,
+        drum_lowpass_hz=7400.0,
+        chords_lowpass_hz=3200.0,
+        lead_lowpass_hz=3400.0,
         bass_lowpass_hz=360.0,
         bass_sub_boost_db=1.5,
+        reverb_wet=0.08,
+        reverb_decay_s=0.40,
     ),
     "ethio_jazz": HybridMixProfile(
-        drums_weight=1.30,
+        drums_weight=1.28,
         bass_weight=0.45,
         chords_weight=0.68,
         lead_weight=0.60,
-        ethio_weight=0.50,
+        ethio_weight=0.52,
         master_lowpass_hz=8800.0,
         drum_highpass_hz=115.0,
         drum_lowpass_hz=8200.0,
@@ -116,6 +123,8 @@ GENRE_HYBRID_PROFILES: Dict[str, HybridMixProfile] = {
         lead_lowpass_hz=4200.0,
         bass_lowpass_hz=400.0,
         bass_sub_boost_db=-6.5,
+        reverb_wet=0.16,
+        reverb_decay_s=0.85,
     ),
     "trap_soul": HybridMixProfile(
         drums_weight=1.32,
@@ -128,11 +137,13 @@ GENRE_HYBRID_PROFILES: Dict[str, HybridMixProfile] = {
         lead_lowpass_hz=4400.0,
         bass_lowpass_hz=320.0,
         bass_sub_boost_db=1.5,
+        reverb_wet=0.22,
+        reverb_decay_s=1.25,
     ),
     "house": HybridMixProfile(
-        drums_weight=1.65,
+        drums_weight=1.55,
         bass_weight=0.74,
-        chords_weight=0.60,
+        chords_weight=0.62,
         lead_weight=0.50,
         master_lowpass_hz=10800.0,
         drum_lowpass_hz=10400.0,
@@ -140,6 +151,85 @@ GENRE_HYBRID_PROFILES: Dict[str, HybridMixProfile] = {
         lead_lowpass_hz=5000.0,
         bass_lowpass_hz=420.0,
         bass_sub_boost_db=1.0,
+        reverb_wet=0.13,
+        reverb_decay_s=0.70,
+        sidechain_depth=0.28,
+    ),
+    "lofi": HybridMixProfile(
+        drums_weight=1.15,
+        bass_weight=0.68,
+        chords_weight=0.70,
+        lead_weight=0.48,
+        master_lowpass_hz=6200.0,
+        drum_lowpass_hz=5800.0,
+        chords_lowpass_hz=2600.0,
+        lead_lowpass_hz=2800.0,
+        bass_lowpass_hz=340.0,
+        reverb_wet=0.16,
+        reverb_decay_s=0.70,
+    ),
+    "jazz": HybridMixProfile(
+        drums_weight=1.12,
+        bass_weight=0.52,
+        chords_weight=0.68,
+        lead_weight=0.62,
+        master_lowpass_hz=8600.0,
+        drum_highpass_hz=95.0,
+        drum_lowpass_hz=8200.0,
+        chords_lowpass_hz=4000.0,
+        lead_lowpass_hz=4200.0,
+        bass_lowpass_hz=380.0,
+        bass_sub_boost_db=-4.0,
+        reverb_wet=0.16,
+        reverb_decay_s=0.80,
+    ),
+    "neo_soul": HybridMixProfile(
+        drums_weight=1.18,
+        bass_weight=0.68,
+        chords_weight=0.72,
+        lead_weight=0.52,
+        master_lowpass_hz=8200.0,
+        drum_lowpass_hz=7600.0,
+        chords_lowpass_hz=3400.0,
+        lead_lowpass_hz=3800.0,
+        bass_lowpass_hz=360.0,
+        reverb_wet=0.16,
+        reverb_decay_s=0.85,
+    ),
+    "rnb": HybridMixProfile(
+        drums_weight=1.22,
+        bass_weight=0.72,
+        chords_weight=0.68,
+        lead_weight=0.52,
+        master_lowpass_hz=9200.0,
+        drum_lowpass_hz=8800.0,
+        chords_lowpass_hz=3800.0,
+        lead_lowpass_hz=4200.0,
+        bass_lowpass_hz=360.0,
+        reverb_wet=0.18,
+        reverb_decay_s=0.95,
+    ),
+    "ambient": HybridMixProfile(
+        drums_weight=0.40,
+        bass_weight=0.45,
+        chords_weight=0.78,
+        lead_weight=0.55,
+        master_lowpass_hz=6800.0,
+        chords_lowpass_hz=2800.0,
+        lead_lowpass_hz=3200.0,
+        reverb_wet=0.30,
+        reverb_decay_s=1.60,
+    ),
+    "cinematic": HybridMixProfile(
+        drums_weight=0.85,
+        bass_weight=0.58,
+        chords_weight=0.76,
+        lead_weight=0.66,
+        master_lowpass_hz=9200.0,
+        chords_lowpass_hz=4400.0,
+        lead_lowpass_hz=4800.0,
+        reverb_wet=0.25,
+        reverb_decay_s=1.40,
     ),
 }
 
@@ -419,15 +509,34 @@ def _render_track_patch_voice(
     sample_rate: int,
     genre: Optional[str],
 ) -> np.ndarray:
-    """Render a MIDI track using sculpted InstrumentPatchV1 voices with portamento."""
+    """Render a MIDI track using sculpted InstrumentPatchV1 voices with CC11/CC64/pitchwheel."""
     buf = np.zeros(total_samples, dtype=np.float64)
     current_tick = 0
     pending: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
     collected: List[Tuple[int, int, int, float]] = []
+    cc11_points: List[Tuple[int, float]] = []
+    pitch_bends: List[Tuple[int, float]] = []
+    pedal_down = False
+    pedal_held: List[Tuple[int, int, int, int]] = []  # (start_tick, note, vel, ch)
 
     for msg in track:
         current_tick += msg.time
-        if msg.type == "note_on" and msg.velocity > 0:
+        if msg.type == "control_change":
+            if msg.control == 11:
+                cc11_points.append((tempo_map.tick_to_sample(current_tick, sample_rate), max(0.25, msg.value / 127.0)))
+            elif msg.control == 64:
+                was_down = pedal_down
+                pedal_down = msg.value >= 64
+                if was_down and not pedal_down and pedal_held:
+                    for st_t, note_p, vel_p, _ in pedal_held:
+                        st_s = tempo_map.tick_to_sample(st_t, sample_rate)
+                        dur_s = max(128, tempo_map.tick_delta_to_samples(st_t, current_tick, sample_rate))
+                        collected.append((st_s, dur_s, note_p, vel_p / 127.0))
+                    pedal_held.clear()
+        elif msg.type == "pitchwheel":
+            # Standard +/- 2 semitones over +/- 8192
+            pitch_bends.append((tempo_map.tick_to_sample(current_tick, sample_rate), (msg.pitch / 8192.0) * 2.0))
+        elif msg.type == "note_on" and msg.velocity > 0:
             ch = getattr(msg, "channel", 0)
             pending.setdefault((ch, msg.note), []).append((current_tick, msg.velocity))
         elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
@@ -437,9 +546,18 @@ def _render_track_patch_voice(
                 start_tick, vel = stack.pop(0)
                 if not stack:
                     pending.pop((ch, msg.note), None)
-                start_sample = tempo_map.tick_to_sample(start_tick, sample_rate)
-                dur_samples = max(128, tempo_map.tick_delta_to_samples(start_tick, current_tick, sample_rate))
-                collected.append((start_sample, dur_samples, msg.note, vel / 127.0))
+                if pedal_down:
+                    pedal_held.append((start_tick, msg.note, vel, ch))
+                else:
+                    start_sample = tempo_map.tick_to_sample(start_tick, sample_rate)
+                    dur_samples = max(128, tempo_map.tick_delta_to_samples(start_tick, current_tick, sample_rate))
+                    collected.append((start_sample, dur_samples, msg.note, vel / 127.0))
+
+    if pedal_held:
+        for st_t, note_p, vel_p, _ in pedal_held:
+            st_s = tempo_map.tick_to_sample(st_t, sample_rate)
+            dur_s = max(128, tempo_map.tick_delta_to_samples(st_t, current_tick, sample_rate))
+            collected.append((st_s, dur_s, note_p, vel_p / 127.0))
 
     collected.sort(key=lambda item: (item[0], item[2]))
     prev_freq: Optional[float] = None
@@ -451,12 +569,18 @@ def _render_track_patch_voice(
             continue
         freq = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
         duration = dur_samples / float(sample_rate)
-        # Apply portamento glide only for monophonic-style consecutive notes within 0.25s
-        use_prev = (
-            prev_freq
-            if (prev_freq is not None and start_sample - prev_end_sample <= int(0.25 * sample_rate))
-            else None
-        )
+
+        # Check for a pitchwheel slide approach right at note onset
+        bend_start_freq: Optional[float] = None
+        for pb_s, pb_semi in pitch_bends:
+            if abs(pb_s - start_sample) <= int(0.015 * sample_rate) and abs(pb_semi) >= 0.25:
+                bend_start_freq = freq * (2.0 ** (pb_semi / 12.0))
+                break
+
+        use_prev = bend_start_freq
+        if use_prev is None and prev_freq is not None and start_sample - prev_end_sample <= int(0.25 * sample_rate):
+            use_prev = prev_freq
+
         note_audio = synthesize_patch_note(
             patch_name,
             freq,
@@ -473,6 +597,14 @@ def _render_track_patch_voice(
         prev_freq = freq
         prev_end_sample = start_sample + dur_samples
 
+    # Apply smooth interpolated CC11 expression curve across track when present
+    if len(cc11_points) >= 2:
+        cc11_points.sort(key=lambda item: item[0])
+        xs = np.array([p[0] for p in cc11_points], dtype=np.float64)
+        ys = np.array([p[1] for p in cc11_points], dtype=np.float64)
+        env = np.interp(np.arange(total_samples, dtype=np.float64), xs, ys)
+        buf *= env
+
     return buf
 
 
@@ -488,6 +620,65 @@ def _to_stereo(audio: np.ndarray, pan: float = 0.0) -> np.ndarray:
         return out
     angle = (max(-1.0, min(1.0, pan)) + 1.0) * 0.25 * np.pi
     return np.stack([audio * np.cos(angle), audio * np.sin(angle)], axis=1)
+
+
+def _apply_genre_reverb(
+    stereo: np.ndarray,
+    *,
+    sample_rate: int,
+    wet: float,
+    decay_s: float,
+) -> np.ndarray:
+    """Apply warm, band-limited stereo acoustic room/spring/hall cohesion."""
+    if wet <= 0.01 or stereo.shape[0] < 256:
+        return stereo
+    ir_len = max(512, min(int(decay_s * sample_rate), int(1.8 * sample_rate)))
+    t = np.arange(ir_len, dtype=np.float64) / float(sample_rate)
+    rng = np.random.default_rng(1337)
+    decay = np.exp(-6.2 * t / max(0.2, decay_s))
+    ir_l = rng.standard_normal(ir_len) * decay
+    ir_r = rng.standard_normal(ir_len) * decay
+    # Early reflections + warm low-pass damping so reverb never adds high-end hiss
+    for tap_ms, gain in ((14.0, 0.45), (27.0, 0.32), (43.0, 0.22)):
+        idx = int(tap_ms * sample_rate / 1000.0)
+        if idx < ir_len:
+            ir_l[idx] += gain
+            ir_r[min(ir_len - 1, idx + 45)] += gain * 0.92
+    ir_l = _sos_filter(ir_l, 3200.0, sample_rate, btype="low", order=2)
+    ir_r = _sos_filter(ir_r, 3200.0, sample_rate, btype="low", order=2)
+    ir_l = _sos_filter(ir_l, 180.0, sample_rate, btype="high", order=2)
+    ir_r = _sos_filter(ir_r, 180.0, sample_rate, btype="high", order=2)
+    norm_l = float(np.sqrt(np.sum(ir_l * ir_l))) + 1e-9
+    norm_r = float(np.sqrt(np.sum(ir_r * ir_r))) + 1e-9
+    ir_l /= norm_l
+    ir_r /= norm_r
+
+    wet_l = scipy_signal.fftconvolve(stereo[:, 0], ir_l, mode="full")[: stereo.shape[0]]
+    wet_r = scipy_signal.fftconvolve(stereo[:, 1], ir_r, mode="full")[: stereo.shape[0]]
+    wet_sig = np.stack([wet_l, wet_r], axis=1)
+    return (1.0 - wet * 0.4) * stereo + wet * wet_sig
+
+
+def _apply_drum_sidechain(
+    target_bus: np.ndarray,
+    drum_bus: np.ndarray,
+    *,
+    sample_rate: int,
+    depth: float,
+) -> np.ndarray:
+    """Gentle kick-band sidechain ducking for club/house pumping cohesion."""
+    if depth <= 0.01 or drum_bus.shape[0] != target_bus.shape[0]:
+        return target_bus
+    kick_band = _sos_filter(drum_bus.mean(axis=1), 140.0, sample_rate, btype="low", order=2)
+    env = np.abs(kick_band)
+    # Fast low-pass envelope smoother (~18 Hz = ~55ms release pump)
+    env = _sos_filter(env, 12.0, sample_rate, btype="low", order=1)
+    peak = float(np.max(env))
+    if peak < 1e-6:
+        return target_bus
+    norm_env = np.clip(env / peak, 0.0, 1.0)
+    gain = 1.0 - min(0.45, depth) * norm_env
+    return target_bus * gain[:, None]
 
 
 def _rms_active(audio: np.ndarray) -> float:
@@ -673,20 +864,19 @@ def render_hybrid_stems(
 
     mix = np.zeros((total_samples, 2), dtype=np.float64)
     has_any_audio = False
+    staged_buses: Dict[str, np.ndarray] = {}
 
     for role, stems in role_buffers.items():
         if not stems:
             continue
         bus = np.zeros((total_samples, 2), dtype=np.float64)
         for stem_audio, _ in stems:
-            # Normalize individual sub-stems inside the same role gently so dual leads sit evenly
             s_rms = _rms_active(stem_audio)
             if s_rms > 1e-5:
                 bus += stem_audio * (base_bus_rms / max(s_rms, 1e-4))
         if float(np.max(np.abs(bus))) < 1e-6:
             continue
 
-        # Spectral hygiene per bus
         if role == "drums":
             bus = _sos_filter(bus, profile.drum_highpass_hz, sample_rate, btype="high", order=2)
             bus = _sos_filter(bus, profile.drum_lowpass_hz, sample_rate, btype="low", order=2)
@@ -705,19 +895,41 @@ def render_hybrid_stems(
             bus = _sos_filter(bus, 150.0, sample_rate, btype="high", order=2)
             bus = _sos_filter(bus, 4400.0, sample_rate, btype="low", order=2)
 
-        # For impulsive drums use full-track RMS so kick/snare/hat punch isn't squashed
+        # Genre acoustic space on melodic/ethio stems (keeps drums & sub bass tight and focused)
+        if role in ("chords", "lead", "ethio") and profile.reverb_wet > 0.01:
+            bus = _apply_genre_reverb(
+                bus,
+                sample_rate=sample_rate,
+                wet=profile.reverb_wet,
+                decay_s=profile.reverb_decay_s,
+            )
+
         if role == "drums":
             bus_rms = float(np.sqrt(np.mean(bus * bus)))
         else:
             bus_rms = _rms_active(bus)
         if bus_rms > 1e-5:
             target = base_bus_rms * role_weights.get(role, 0.55)
-            bus = bus * (target / bus_rms)
-            mix += bus
+            staged_buses[role] = bus * (target / bus_rms)
             has_any_audio = True
 
     if not has_any_audio:
         return None, diagnostics, "none"
+
+    # Optional kick-triggered sidechain pumping on chords/pads (e.g., house)
+    drum_ref = staged_buses.get("drums")
+    if drum_ref is not None and profile.sidechain_depth > 0.01:
+        for sc_role in ("chords", "lead"):
+            if sc_role in staged_buses:
+                staged_buses[sc_role] = _apply_drum_sidechain(
+                    staged_buses[sc_role],
+                    drum_ref,
+                    sample_rate=sample_rate,
+                    depth=profile.sidechain_depth,
+                )
+
+    for bus_audio in staged_buses.values():
+        mix += bus_audio
 
     # Master bus hygiene: DC remove, gentle top-end rolloff, soft peak limiting preserving dynamic range
     mix = mix - np.mean(mix, axis=0, keepdims=True)
