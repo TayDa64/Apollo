@@ -20,7 +20,7 @@ ControlsWindow::ControlsWindow()
     auto* panel = new ControlsPanel();
     setContentOwned(panel, true);
 
-    centreWithSize(520, 420);
+    centreWithSize(540, 620);
     setVisible(false);
 }
 

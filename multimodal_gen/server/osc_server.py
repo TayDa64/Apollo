@@ -413,6 +413,8 @@ class MusicGenOSCServer:
                 "style_preset",
                 "production_preset",
                 "orchestral_stage_preset",
+                "neural_planner",
+                "use_neural_planner",
                 "seed",
             ):
                 if k in data and k not in options:
@@ -956,6 +958,8 @@ class MusicGenOSCServer:
                 "style_preset",
                 "production_preset",
                 "orchestral_stage_preset",
+                "neural_planner",
+                "use_neural_planner",
                 "duration_bars",
                 "seed",
                 "num_takes",

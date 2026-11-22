@@ -17,8 +17,8 @@ cmake_minimum_required(VERSION 3.22)
 
 # Project definition
 project(MultimodalMusicGen
-    VERSION 1.0.0
-    DESCRIPTION "AI-Powered Music Generation with Real-Time Visualization"
+    VERSION 2.0.0
+    DESCRIPTION "Apollo - Neural-First AI Music Generation Workstation"
     LANGUAGES CXX
 )
 
@@ -71,9 +71,9 @@ add_subdirectory(${JUCE_DIR} ${CMAKE_BINARY_DIR}/JUCE EXCLUDE_FROM_ALL)
 
 juce_add_gui_app(MultimodalMusicGen
     # Application identity
-    PRODUCT_NAME "AI Music Generator"
-    COMPANY_NAME "Multimodal Audio"
-    BUNDLE_ID "com.multimodal.aimusicgen"
+    PRODUCT_NAME "Apollo"
+    COMPANY_NAME "Apollo Audio"
+    BUNDLE_ID "com.apollo.musicgen"
     
     # Version
     VERSION "${PROJECT_VERSION}"

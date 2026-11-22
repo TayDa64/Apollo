@@ -1292,6 +1292,9 @@ class MusicGenJSONRPCServer:
 
         raw_options = params.get("options", {})
         options: Dict[str, Any] = dict(raw_options) if isinstance(raw_options, dict) else {}
+        for k in ("neural_planner", "use_neural_planner"):
+            if k in params and k not in options:
+                options[k] = params.get(k)
 
         duration_bars = int(params.get("duration_bars", params.get("bars", options.get("duration_bars", options.get("bars", 8)))))
 

@@ -14,8 +14,9 @@ const repoRoot = path.resolve(__dirname, '..');
 const recvHost = process.env.MMG_OSC_HOST || '127.0.0.1';
 const recvPort = Number(process.env.MMG_OSC_PORT || 9000);
 const serverReadyTimeoutMs = Number(process.env.MMG_SERVER_READY_TIMEOUT_MS || 45000);
-const pythonExe = process.env.PYTHON || 'python';
-const appExe = path.join(repoRoot, 'juce', 'build', 'MultimodalMusicGen_artefacts', 'Release', 'AI Music Generator.exe');
+const venvPython = path.join(repoRoot, '.venv', 'Scripts', 'python.exe');
+const pythonExe = process.env.PYTHON || (fs.existsSync(venvPython) ? venvPython : 'python');
+const appExe = path.join(repoRoot, 'juce', 'build', 'MultimodalMusicGen_artefacts', 'Release', 'Apollo.exe');
 
 function runtimeLogPath() {
   const runtimeDir = path.join(repoRoot, 'output', '_runtime');
@@ -36,7 +37,7 @@ function startDetachedProcess(command, args, options = {}) {
 }
 
 function isAppAlreadyRunning() {
-  const result = childProcess.spawnSync('tasklist', ['/FI', 'IMAGENAME eq AI Music Generator.exe'], {
+  const result = childProcess.spawnSync('tasklist', ['/FI', 'IMAGENAME eq Apollo.exe'], {
     encoding: 'utf8',
     windowsHide: true,
     shell: false,
@@ -45,7 +46,7 @@ function isAppAlreadyRunning() {
   if (result.error || result.status !== 0)
     return false;
 
-  return /AI Music Generator\.exe/i.test(result.stdout || '');
+  return /Apollo\.exe/i.test(result.stdout || '');
 }
 
 function startServerWindow() {
@@ -72,7 +73,7 @@ function startServerWindow() {
 
 function startApp() {
   if (isAppAlreadyRunning()) {
-    console.log('AI Music Generator app already appears to be running; not launching a duplicate window.');
+    console.log('Apollo app already appears to be running; not launching a duplicate window.');
     console.log('If the existing app is frozen, run `npm run stop` first, then retry `npm run start:all`.');
     return;
   }
@@ -83,7 +84,7 @@ function startApp() {
     process.exit(1);
   }
 
-  console.log('Starting AI Music Generator app...');
+  console.log('Starting Apollo app...');
   try {
     startDetachedProcess(appExe, [], { stdio: 'ignore', windowsHide: false });
   } catch (err) {

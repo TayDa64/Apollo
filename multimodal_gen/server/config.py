@@ -53,6 +53,13 @@ class ServerConfig:
     # Logging
     verbose: bool = False
     log_file: Optional[str] = None
+
+    # Apollo Neural Planner (Phase C: optional local Gemma 4 GGUF / remote HTTP)
+    neural_planner_mode: str = "auto"  # "auto" | "on" | "off" | "local_gguf" | "remote_http"
+    neural_model_path: Optional[str] = None
+    neural_endpoint_url: Optional[str] = None
+    llama_server_bin: Optional[str] = None
+    llama_server_port: int = 8091
     
     def __post_init__(self):
         """Set computed defaults after initialization."""
@@ -84,6 +91,11 @@ class ServerConfig:
             default_soundfont=os.getenv("MMG_SOUNDFONT"),
             verbose=os.getenv("MMG_VERBOSE", "").lower() in ("1", "true", "yes"),
             log_file=os.getenv("MMG_LOG_FILE") or None,
+            neural_planner_mode=os.getenv("APOLLO_NEURAL_PLANNER", "auto"),
+            neural_model_path=os.getenv("APOLLO_NEURAL_MODEL") or None,
+            neural_endpoint_url=os.getenv("APOLLO_NEURAL_ENDPOINT") or None,
+            llama_server_bin=os.getenv("APOLLO_LLAMA_SERVER_BIN") or None,
+            llama_server_port=int(os.getenv("APOLLO_LLAMA_PORT", 8091)),
         )
 
 
@@ -185,6 +197,7 @@ class GenerationStep:
     Used for progress reporting with consistent step names.
     """
     INITIALIZING = "initializing"
+    PLANNING = "planning"
     PARSING = "parsing"
     ARRANGING = "arranging"
     GENERATING_MIDI = "generating_midi"
@@ -198,6 +211,7 @@ class GenerationStep:
     # Progress percentages for each step
     PROGRESS_MAP = {
         INITIALIZING: 0.0,
+        PLANNING: 0.03,
         PARSING: 0.05,
         ARRANGING: 0.15,
         GENERATING_MIDI: 0.35,

@@ -80,6 +80,10 @@ private:
     juce::ComboBox orchestralStagePresetCombo;
     juce::Label orchestralStageReadoutLabel;
 
+    juce::Label neuralPlannerLabel;
+    juce::ComboBox neuralPlannerCombo;
+    juce::Label neuralPlannerReadoutLabel;
+
     juce::Label seedLabel;
     juce::TextEditor seedEditor;
 
@@ -102,6 +106,10 @@ private:
     void loadPersistentStageSelection();
     void savePersistentStageSelection();
     void updateStageReadout();
+
+    void loadPersistentNeuralSelection();
+    void savePersistentNeuralSelection();
+    void updateNeuralReadout();
 
     juce::var buildOverrides() const;
 };

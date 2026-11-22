@@ -184,6 +184,30 @@ ControlsPanel::ControlsPanel()
     loadPersistentStageSelection();
     updateStageReadout();
 
+    neuralPlannerLabel.setText("Apollo Neural Planner", juce::dontSendNotification);
+    styleLabel(neuralPlannerLabel);
+    addAndMakeVisible(neuralPlannerLabel);
+
+    neuralPlannerCombo.addItem("Auto (Gemma 4 if local)", 1);
+    neuralPlannerCombo.addItem("Gemma 4 Neural", 2);
+    neuralPlannerCombo.addItem("Deterministic", 3);
+    neuralPlannerCombo.setSelectedId(1);
+    neuralPlannerCombo.setTooltip("Choose whether generation uses the local Apollo Gemma 4 GGUF planner (with automatic deterministic fallback if offline) or deterministic planning only.");
+    neuralPlannerCombo.onChange = [this]() {
+        savePersistentNeuralSelection();
+        updateNeuralReadout();
+    };
+    styleCombo(neuralPlannerCombo);
+    addAndMakeVisible(neuralPlannerCombo);
+
+    neuralPlannerReadoutLabel.setJustificationType(juce::Justification::centredLeft);
+    neuralPlannerReadoutLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+    neuralPlannerReadoutLabel.setFont(juce::Font(Layout::fontSizeXS));
+    addAndMakeVisible(neuralPlannerReadoutLabel);
+
+    loadPersistentNeuralSelection();
+    updateNeuralReadout();
+
     seedLabel.setText("Seed", juce::dontSendNotification);
     styleLabel(seedLabel);
     addAndMakeVisible(seedLabel);
@@ -298,6 +322,45 @@ void ControlsPanel::updateStageReadout()
     orchestralStageReadoutLabel.setText(readout, juce::dontSendNotification);
 }
 
+void ControlsPanel::loadPersistentNeuralSelection()
+{
+    if (!settings)
+        return;
+
+    const auto mode = settings->getValue("neuralPlannerMode", "auto").trim().toLowerCase();
+    if (mode == "on")
+        neuralPlannerCombo.setSelectedId(2, juce::dontSendNotification);
+    else if (mode == "off")
+        neuralPlannerCombo.setSelectedId(3, juce::dontSendNotification);
+    else
+        neuralPlannerCombo.setSelectedId(1, juce::dontSendNotification);
+}
+
+void ControlsPanel::savePersistentNeuralSelection()
+{
+    if (!settings)
+        return;
+
+    const auto id = neuralPlannerCombo.getSelectedId();
+    const juce::String mode = (id == 2 ? "on" : (id == 3 ? "off" : "auto"));
+    settings->setValue("neuralPlannerMode", mode);
+    settings->saveIfNeeded();
+}
+
+void ControlsPanel::updateNeuralReadout()
+{
+    const auto id = neuralPlannerCombo.getSelectedId();
+    juce::String readout;
+    if (id == 2)
+        readout = "Planner: Gemma 4 Neural · local GGUF / endpoint (fallback if offline)";
+    else if (id == 3)
+        readout = "Planner: Deterministic · fast rule-based arrangement (no LLM)";
+    else
+        readout = "Planner: Auto · uses local Gemma 4 when present, else deterministic";
+
+    neuralPlannerReadoutLabel.setText(readout, juce::dontSendNotification);
+}
+
 void ControlsPanel::addListener(Listener* listener)
 {
     listeners.add(listener);
@@ -341,7 +404,7 @@ void ControlsPanel::paint(juce::Graphics& g)
 
     auto area = getLocalBounds().reduced(Layout::paddingLG).toFloat();
     area.removeFromTop(34.0f);
-    auto intentSection = area.removeFromTop(10.0f * (float) (Layout::panelRowHeight + Layout::componentGapMD) + 32.0f);
+    auto intentSection = area.removeFromTop(11.0f * (float) (Layout::panelRowHeight + Layout::componentGapMD) + 60.0f);
     drawSection(g, intentSection.expanded(4.0f, 2.0f), "CREATIVE INTENT + PRESETS");
 
     area.removeFromTop(8.0f);
@@ -394,6 +457,13 @@ juce::var ControlsPanel::buildOverrides() const
             overrides->setProperty("orchestral_stage_preset", preset);
     }
 
+    // neural_planner (Phase C: auto | on | off)
+    {
+        const auto selectedId = neuralPlannerCombo.getSelectedId();
+        const juce::String mode = (selectedId == 2 ? "on" : (selectedId == 3 ? "off" : "auto"));
+        overrides->setProperty("neural_planner", mode);
+    }
+
     // seed
     if (seedEditor.getText().trim().isNotEmpty())
     {
@@ -433,6 +503,9 @@ void ControlsPanel::resized()
     row(productionPresetLabel, productionPresetEditor);
     row(orchestralStagePresetLabel, orchestralStagePresetCombo);
     orchestralStageReadoutLabel.setBounds(area.removeFromTop(20));
+    area.removeFromTop(Layout::componentGapMD);
+    row(neuralPlannerLabel, neuralPlannerCombo);
+    neuralPlannerReadoutLabel.setBounds(area.removeFromTop(20));
     area.removeFromTop(Layout::componentGapMD);
     row(seedLabel, seedEditor);
     row(durationBarsLabel, durationBarsSlider);

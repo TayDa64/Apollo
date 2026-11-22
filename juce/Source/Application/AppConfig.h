@@ -13,9 +13,9 @@
 namespace AppConfig
 {
     // Application identity
-    static constexpr const char* appName = "AI Music Generator";
-    static constexpr const char* companyName = "Multimodal Audio";
-    static constexpr const char* versionString = "1.0.0";
+    static constexpr const char* appName = "Apollo";
+    static constexpr const char* companyName = "Apollo Audio";
+    static constexpr const char* versionString = "2.0.0";
     
     // Server configuration
     static constexpr int defaultServerPort = 9000;

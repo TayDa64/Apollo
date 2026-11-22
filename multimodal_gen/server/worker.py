@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .config import GenerationStep, ErrorCode, SCHEMA_VERSION
+from .neural_planner import ApolloNeuralPlanner, normalize_neural_planner_mode
 
 
 class TaskStatus(Enum):
@@ -487,6 +488,7 @@ class GenerationWorker:
         progress_callback: Optional[ProgressCallback] = None,
         completion_callback: Optional[Callable[[GenerationResult], None]] = None,
         error_callback: Optional[Callable[[int, str], None]] = None,
+        neural_planner: Optional[ApolloNeuralPlanner] = None,
     ):
         """
         Initialize the generation worker.
@@ -496,11 +498,13 @@ class GenerationWorker:
             progress_callback: Called with (step, percent, message)
             completion_callback: Called with GenerationResult on completion
             error_callback: Called with (error_code, message) on error
+            neural_planner: Optional ApolloNeuralPlanner (auto-configured from env when omitted)
         """
         self.max_workers = max_workers
         self.progress_callback = progress_callback
         self.completion_callback = completion_callback
         self.error_callback = error_callback
+        self._neural_planner: Optional[ApolloNeuralPlanner] = neural_planner
         
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
@@ -510,6 +514,73 @@ class GenerationWorker:
         self._lock = threading.Lock()
         self._current_task_id: Optional[str] = None
         self._shutdown_requested = False
+
+    def _get_neural_planner(self) -> ApolloNeuralPlanner:
+        with self._lock:
+            if self._neural_planner is None:
+                self._neural_planner = ApolloNeuralPlanner()
+            return self._neural_planner
+
+    def get_neural_planner_status(self) -> Dict[str, Any]:
+        """Return honest availability status of the Apollo neural planner."""
+        return self._get_neural_planner().probe()
+
+    def _resolve_neural_score_plan(
+        self,
+        task: Task,
+        progress_cb: ProgressCallback,
+        seed: Optional[int] = None,
+    ) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+        """Optionally plan a strict ``ScorePlanV1`` via Apollo Gemma 4 with graceful fallback."""
+        if task.request.score_plan is not None:
+            return task.request.score_plan, {
+                "mode": "caller_supplied",
+                "attempted": False,
+                "used": False,
+                "fallback_used": False,
+                "transport": "caller_score_plan",
+                "skip_reason": None,
+                "error_message": None,
+            }
+
+        options = task.request.options if isinstance(task.request.options, dict) else {}
+        if options.get("regeneration"):
+            return None, {
+                "mode": "off",
+                "attempted": False,
+                "used": False,
+                "fallback_used": False,
+                "transport": "disabled",
+                "skip_reason": "regeneration_request",
+                "error_message": None,
+            }
+
+        raw_mode = options.get("neural_planner")
+        if raw_mode is None and "use_neural_planner" in options:
+            raw_mode = options.get("use_neural_planner")
+        mode_override = normalize_neural_planner_mode(raw_mode) if raw_mode is not None else None
+
+        planner = self._get_neural_planner()
+        # Preserve Gemma 4's multi-section bar count unless user explicitly overrode duration_bars
+        explicit_bars = 0
+        if "duration_bars" in options or "bars" in options:
+            explicit_bars = int(task.request.duration_bars or 0)
+        elif task.request.duration_bars and int(task.request.duration_bars) != 8:
+            explicit_bars = int(task.request.duration_bars)
+
+        outcome = planner.plan_score(
+            request_id=task.request_id or task.id,
+            prompt=task.request.prompt,
+            genre=task.request.genre or task.request.reference_genre,
+            bpm=int(task.request.bpm or task.request.reference_bpm or 0),
+            key=task.request.key or task.request.reference_key,
+            mode=task.request.mode,
+            duration_bars=explicit_bars,
+            seed=seed,
+            mode_override=mode_override,
+            progress_callback=progress_cb,
+        )
+        return outcome.score_plan, outcome.diagnostics
     
     def submit(self, request: GenerationRequest) -> str:
         """
@@ -618,6 +689,11 @@ class GenerationWorker:
                     task.cancel_requested = True
         
         self._executor.shutdown(wait=wait, cancel_futures=not wait)
+        if self._neural_planner is not None:
+            try:
+                self._neural_planner.shutdown()
+            except Exception:
+                pass
     
     def _execute_task(self, task: Task) -> GenerationResult:
         """
@@ -675,6 +751,23 @@ class GenerationWorker:
                 progress_callback=progress_with_cancel_check,
             )
 
+            # Phase C: Optionally plan ScorePlanV1 via local/remote Apollo Gemma 4
+            # with automatic deterministic fallback if offline, disabled, or errored.
+            resolved_plan, neural_diag = self._resolve_neural_score_plan(
+                task,
+                progress_with_cancel_check,
+                seed=kwargs.get("seed"),
+            )
+            if resolved_plan is not None:
+                kwargs["score_plan"] = resolved_plan
+                # Prevent legacy Ethiopian agent overlay from duplicating SOT binder tracks
+                if "use_agents" not in kwargs:
+                    kwargs["use_agents"] = False
+
+            # Check for cancellation after neural planning
+            if task.cancel_requested:
+                raise InterruptedError("Generation cancelled by user")
+
             # Execute generation
             results = run_generation(**kwargs)
             
@@ -720,6 +813,7 @@ class GenerationWorker:
                     "sections": results.get("sections", []),
                     "orchestral_stage_preset": results.get("orchestral_stage_preset", ""),
                     "orchestral_stage_preset_resolved": results.get("orchestral_stage_preset_resolved", ""),
+                    "neural_planner": neural_diag,
                 },
                 samples_generated=len(results.get("samples", [])),
                 instruments_used=results.get("instruments_used", []),

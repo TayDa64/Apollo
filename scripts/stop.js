@@ -10,7 +10,7 @@
 const childProcess = require('child_process');
 
 const recvPort = Number(process.env.MMG_OSC_PORT || 9000);
-const appImageName = 'AI Music Generator.exe';
+const appImageNames = ['Apollo.exe', 'AI Music Generator.exe'];
 
 function run(command, args, options = {}) {
   const result = childProcess.spawnSync(command, args, {
@@ -29,21 +29,23 @@ function run(command, args, options = {}) {
 }
 
 function stopApp() {
-  const result = run('taskkill', ['/IM', appImageName, '/F']);
-  const output = `${result.stdout}${result.stderr}`.trim();
+  for (const appImageName of appImageNames) {
+    const result = run('taskkill', ['/IM', appImageName, '/F']);
+    const output = `${result.stdout}${result.stderr}`.trim();
 
-  if (result.status === 0) {
-    console.log(`Stopped ${appImageName}.`);
-    if (output) console.log(output);
-    return;
+    if (result.status === 0) {
+      console.log(`Stopped ${appImageName}.`);
+      if (output) console.log(output);
+      continue;
+    }
+
+    if (/not found|no tasks are running/i.test(output)) {
+      console.log(`${appImageName} was not running.`);
+      continue;
+    }
+
+    console.warn(`Could not stop ${appImageName}: ${output || result.error?.message || 'unknown error'}`);
   }
-
-  if (/not found|no tasks are running/i.test(output)) {
-    console.log(`${appImageName} was not running.`);
-    return;
-  }
-
-  console.warn(`Could not stop ${appImageName}: ${output || result.error?.message || 'unknown error'}`);
 }
 
 function pidsOwningUdpPort(port) {

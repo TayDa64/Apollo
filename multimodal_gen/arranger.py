@@ -284,6 +284,12 @@ class Arrangement:
     
     # Score Plan: optional external chord map (tick → chord symbol)
     chord_map: Dict[int, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if getattr(self, "score_plan_context", None) is None and self.sections:
+            ctx = getattr(self.sections[0], "_score_plan_context", None)
+            if ctx is not None:
+                setattr(self, "score_plan_context", ctx)
     
     def duration_seconds(self) -> float:
         return ticks_to_seconds(self.total_ticks, self.bpm)

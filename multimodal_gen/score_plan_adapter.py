@@ -132,6 +132,7 @@ def score_plan_to_parsed_prompt(plan: Dict[str, Any], parser: Optional[PromptPar
                 drum for drum in parsed.drum_elements if drum not in parsed.excluded_drums
             ]
 
+    setattr(parsed, "_apollo_hybrid_stems", True)
     return parsed
 
 
@@ -246,6 +247,18 @@ def score_plan_to_performance_score(plan: Dict[str, Any]) -> PerformanceScore:
         ]
         if section_tensions:
             score.tension_curve = section_tensions
+
+    # Attach full ScorePlanExecutionContext onto sections[0] so callers that
+    # construct Arrangement(sections=score.sections, ...) (such as main.py)
+    # automatically engage Apollo's Phase B/B.5 SOT MIDI binder without monolith edits.
+    if score.sections:
+        try:
+            bound = build_arrangement_from_plan(plan, score_plan_to_parsed_prompt(plan))
+            ctx = getattr(bound, "score_plan_context", None)
+            if ctx is not None:
+                setattr(score.sections[0], "_score_plan_context", ctx)
+        except Exception:
+            pass
 
     return score
 
