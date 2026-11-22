@@ -19,7 +19,7 @@ import mido
 import numpy as np
 from scipy import signal as scipy_signal
 
-from .patch_voice_synth import synthesize_patch_note
+from .patch_voice_synth import synthesize_patch_note, synthesize_warm_kebero_hit
 from .utils import SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
@@ -109,22 +109,58 @@ GENRE_HYBRID_PROFILES: Dict[str, HybridMixProfile] = {
         reverb_decay_s=0.40,
     ),
     "ethio_jazz": HybridMixProfile(
-        drums_weight=1.28,
-        bass_weight=0.45,
-        chords_weight=0.68,
-        lead_weight=0.60,
-        ethio_weight=0.52,
-        master_lowpass_hz=8800.0,
-        drum_highpass_hz=115.0,
-        drum_lowpass_hz=8200.0,
+        drums_weight=1.24,
+        bass_weight=0.52,
+        chords_weight=0.72,
+        lead_weight=0.74,
+        ethio_weight=0.44,
+        master_lowpass_hz=6800.0,
+        drum_highpass_hz=105.0,
+        drum_lowpass_hz=5800.0,
         chords_highpass_hz=160.0,
-        chords_lowpass_hz=4200.0,
+        chords_lowpass_hz=3200.0,
         lead_highpass_hz=200.0,
-        lead_lowpass_hz=4200.0,
-        bass_lowpass_hz=400.0,
+        lead_lowpass_hz=3600.0,
+        bass_lowpass_hz=380.0,
         bass_sub_boost_db=-6.5,
+        reverb_wet=0.20,
+        reverb_decay_s=1.05,
+    ),
+    "ethiopian_traditional": HybridMixProfile(
+        drums_weight=1.02,
+        bass_weight=0.48,
+        chords_weight=0.68,
+        lead_weight=0.78,
+        ethio_weight=0.68,
+        master_lowpass_hz=6200.0,
+        drum_highpass_hz=75.0,
+        drum_lowpass_hz=3600.0,
+        chords_highpass_hz=150.0,
+        chords_lowpass_hz=3000.0,
+        lead_highpass_hz=200.0,
+        lead_lowpass_hz=3400.0,
+        bass_lowpass_hz=360.0,
+        bass_sub_boost_db=-4.0,
+        reverb_wet=0.22,
+        reverb_decay_s=1.10,
+    ),
+    "eskista": HybridMixProfile(
+        drums_weight=1.24,
+        bass_weight=0.52,
+        chords_weight=0.66,
+        lead_weight=0.74,
+        ethio_weight=0.64,
+        master_lowpass_hz=7400.0,
+        drum_highpass_hz=75.0,
+        drum_lowpass_hz=5600.0,
+        chords_highpass_hz=150.0,
+        chords_lowpass_hz=3400.0,
+        lead_highpass_hz=200.0,
+        lead_lowpass_hz=3800.0,
+        bass_lowpass_hz=380.0,
+        bass_sub_boost_db=-3.0,
         reverb_wet=0.16,
-        reverb_decay_s=0.85,
+        reverb_decay_s=0.75,
     ),
     "trap_soul": HybridMixProfile(
         drums_weight=1.22,
@@ -334,8 +370,13 @@ def classify_midi_tracks(
         }
 
         patch_family: Optional[str] = None
+        is_ethio_genre = genre_key in {"ethio_jazz", "ethiopian", "ethiopian_traditional", "eskista"}
         if has_ethio_prog or has_ethio_token:
-            backend = "procedural"
+            if is_ethio_genre and ("krar" in name_low or 110 in progs):
+                backend = "patch_voice"
+                patch_family = "krar_warm"
+            else:
+                backend = "procedural"
         elif role == "drums":
             if has_kebero_notes and not fluidsynth_available:
                 backend = "procedural"
@@ -608,6 +649,29 @@ def _render_track_patch_voice(
     return buf
 
 
+def _render_track_warm_kebero(
+    track: mido.MidiTrack,
+    tempo_map: Any,
+    *,
+    total_samples: int,
+    sample_rate: int,
+) -> np.ndarray:
+    """Render an Ethiopian kebero percussion track with warm goatskin synthesis."""
+    buf = np.zeros(total_samples, dtype=np.float64)
+    current_tick = 0
+    for msg in track:
+        current_tick += msg.time
+        if msg.type == "note_on" and msg.velocity > 0:
+            start_sample = tempo_map.tick_to_sample(current_tick, sample_rate)
+            if start_sample >= total_samples:
+                continue
+            hit = synthesize_warm_kebero_hit(msg.note, msg.velocity / 127.0, sample_rate)
+            end_sample = min(total_samples, start_sample + hit.size)
+            if end_sample > start_sample:
+                buf[start_sample:end_sample] += hit[: end_sample - start_sample]
+    return buf
+
+
 def _to_stereo(audio: np.ndarray, pan: float = 0.0) -> np.ndarray:
     """Convert mono or stereo buffer to stereo float64 with constant-power pan (-1..+1)."""
     if audio.ndim == 2:
@@ -832,12 +896,25 @@ def render_hybrid_stems(
                 }
             )
         else:
-            mono = render_procedural_track_fn(
-                track,
-                midi.ticks_per_beat,
-                total_samples,
-                tempo_map=tempo_map,
+            is_warm_kebero = (
+                route.role == "drums"
+                and "kebero" in route.track_name.lower()
+                and genre_key in {"ethio_jazz", "ethiopian", "ethiopian_traditional", "eskista"}
             )
+            if is_warm_kebero:
+                mono = _render_track_warm_kebero(
+                    track,
+                    tempo_map,
+                    total_samples=total_samples,
+                    sample_rate=sample_rate,
+                )
+            else:
+                mono = render_procedural_track_fn(
+                    track,
+                    midi.ticks_per_beat,
+                    total_samples,
+                    tempo_map=tempo_map,
+                )
             if mono is not None and float(np.max(np.abs(mono))) > 1e-6:
                 pan = 0.14 if route.role == "ethio" else (0.0 if route.role in ("drums", "bass") else -0.08)
                 role_buffers[route.role].append((_to_stereo(np.asarray(mono, dtype=np.float64), pan=pan), pan))
@@ -847,6 +924,7 @@ def render_hybrid_stems(
                         "track": route.track_name,
                         "role": route.role,
                         "backend": "procedural",
+                        "patch_family": "kebero_warm" if is_warm_kebero else None,
                         "programs": list(route.programs),
                         "notes": route.note_count,
                     }
@@ -892,8 +970,13 @@ def render_hybrid_stems(
             bus = _sos_filter(bus, profile.lead_highpass_hz, sample_rate, btype="high", order=2)
             bus = _sos_filter(bus, profile.lead_lowpass_hz, sample_rate, btype="low", order=2)
         elif role == "ethio":
+            ethio_lp = (
+                3200.0
+                if genre_key in {"ethio_jazz", "ethiopian", "ethiopian_traditional", "eskista"}
+                else 4400.0
+            )
             bus = _sos_filter(bus, 150.0, sample_rate, btype="high", order=2)
-            bus = _sos_filter(bus, 4400.0, sample_rate, btype="low", order=2)
+            bus = _sos_filter(bus, ethio_lp, sample_rate, btype="low", order=2)
 
         # Genre acoustic space on melodic/ethio stems (keeps drums & sub bass tight and focused)
         if role in ("chords", "lead", "ethio") and profile.reverb_wet > 0.01:

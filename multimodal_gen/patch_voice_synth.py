@@ -428,6 +428,83 @@ def synthesize_clean_808_tone(
     return _finalize(sig, vel, target_peak=0.86)
 
 
+def synthesize_warm_krar_tone(
+    freq_hz: float,
+    duration: float,
+    velocity: float = 0.75,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Warm, naturally ringing nylon/gut Ethiopian krar bowl-lyre tone.
+
+    Unlike raw short-truncated Karplus-Strong plucks, this enforces a natural
+    open-string acoustic ring (>= 1.15s) with warm wooden-bowl body formants
+    (340 Hz & 720 Hz) and smooth low-pass damping so plucks sound organic & lush.
+    """
+    # Open lyre strings ring naturally even when MIDI note_off arrives early!
+    ring_dur = max(1.15, float(duration) + 0.45)
+    n = max(64, int(ring_dur * sample_rate))
+    t = np.arange(n, dtype=np.float64) / float(sample_rate)
+    vel = max(0.1, min(1.0, float(velocity)))
+
+    # Nylon/gut plucked string harmonics (strong warm fundamental + 2nd/3rd, fast high-harmonic decay)
+    p = 2.0 * math.pi * freq_hz * t
+    sig = (
+        0.58 * np.sin(p) * np.exp(-t / 0.72)
+        + 0.28 * np.sin(2.0 * p) * np.exp(-t / 0.42)
+        + 0.14 * np.sin(3.0 * p) * np.exp(-t / 0.24)
+        + 0.07 * np.sin(4.0 * p) * np.exp(-t / 0.14)
+        + 0.03 * np.sin(5.0 * p) * np.exp(-t / 0.08)
+    )
+    # Soft finger/plectrum thumb attack transient (warm, band-limited 400-1800 Hz — zero harsh buzz)
+    rng = np.random.default_rng(int(freq_hz * 100) & 0xFFFFFFFF)
+    pluck = _bandpass_formant(rng.standard_normal(n), 950.0, 1.8, sample_rate)
+    pluck *= 0.12 * vel * np.exp(-t / 0.014)
+
+    # Goatskin-covered wooden bowl resonance (warm midrange body)
+    body = _bandpass_formant(sig, 360.0, 2.2, sample_rate) * 0.32 + _bandpass_formant(
+        sig, 740.0, 2.5, sample_rate
+    ) * 0.20
+    raw = (sig + body + pluck) * np.clip(t / 0.005, 0.0, 1.0)
+    raw = _butter_filter(raw, 1950.0 + 650.0 * vel, sample_rate, btype="low", order=2)
+    raw = _soft_saturate(raw, drive=0.07, mix=0.14)
+    return _finalize(raw, vel, target_peak=0.66)
+
+
+def synthesize_warm_kebero_hit(
+    pitch: int,
+    velocity: float = 0.8,
+    sample_rate: int = SAMPLE_RATE,
+) -> np.ndarray:
+    """Warm organic goatskin Ethiopian kebero drum (deep doom 63/50 or warm hand slap 62/51)."""
+    vel = max(0.1, min(1.0, float(velocity)))
+    is_slap = pitch in (51, 52, 60, 62)
+    dur = 0.24 if is_slap else 0.44
+    n = max(64, int(dur * sample_rate))
+    t = np.arange(n, dtype=np.float64) / float(sample_rate)
+
+    if is_slap:
+        # Warm dry goatskin hand slap (NO harsh >3kHz white-noise hiss)
+        f_env = 220.0 + 180.0 * np.exp(-t / 0.016)
+        phase = 2.0 * math.pi * np.cumsum(f_env) / float(sample_rate)
+        skin = np.sin(phase) * np.exp(-t / 0.065)
+        rng = np.random.default_rng((pitch * 997 + int(vel * 100)) & 0xFFFFFFFF)
+        palm = _bandpass_formant(rng.standard_normal(n), 1050.0, 1.6, sample_rate) * np.exp(-t / 0.022)
+        sig = 0.65 * skin + 0.35 * palm
+        sig = _butter_filter(sig, 2400.0, sample_rate, btype="low", order=2)
+    else:
+        # Deep resonant kebero large goatskin head ("doom", ~96-145 Hz — warm & woody, not sub-808)
+        f_env = 96.0 + 68.0 * np.exp(-t / 0.026)
+        phase = 2.0 * math.pi * np.cumsum(f_env) / float(sample_rate)
+        body = (0.78 * np.sin(phase) + 0.22 * np.sin(1.58 * phase) * np.exp(-t / 0.09)) * np.exp(-t / 0.16)
+        rng = np.random.default_rng((pitch * 997 + int(vel * 100)) & 0xFFFFFFFF)
+        thump = _bandpass_formant(rng.standard_normal(n), 320.0, 1.5, sample_rate) * np.exp(-t / 0.018)
+        sig = body + 0.22 * thump
+        sig = _butter_filter(sig, 1200.0, sample_rate, btype="low", order=2)
+
+    sig *= np.clip(t / 0.0025, 0.0, 1.0)
+    return _finalize(sig, vel, target_peak=0.80)
+
+
 def synthesize_patch_note(
     patch_or_name: Union[InstrumentPatch, str],
     freq_hz: float,
@@ -464,6 +541,8 @@ def synthesize_patch_note(
         return synthesize_clean_808_tone(freq_hz, duration, velocity, sample_rate, distorted=False)
     if family == "pad":
         return synthesize_warm_pad_tone(freq_hz, duration, velocity, sample_rate, voice=voice)
+    if family in ("krar", "krar_warm"):
+        return synthesize_warm_krar_tone(freq_hz, duration, velocity, sample_rate)
 
     # Generic SynthesisVoice path
     dur = max(0.08, float(duration))
@@ -528,5 +607,7 @@ __all__ = [
     "synthesize_sax_tone",
     "synthesize_warm_pad_tone",
     "synthesize_clean_808_tone",
+    "synthesize_warm_krar_tone",
+    "synthesize_warm_kebero_hit",
     "synthesize_patch_note",
 ]

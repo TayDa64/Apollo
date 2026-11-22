@@ -239,6 +239,7 @@ def translate_and_express(
     bpm: float,
     channel: int,
     ticks_per_beat: int = TICKS_PER_BEAT,
+    allowed_pitch_classes: Optional[Sequence[int]] = None,
 ) -> Tuple[List[PhraseNote], List[MIDIControlEvent]]:
     """Translate abstract ``PhraseNote``s into physically idiomatic notes + MIDI CC curves.
 
@@ -342,18 +343,30 @@ def translate_and_express(
                 and st >= ms_to_ticks(45.0)
             ):
                 grace_ticks = ms_to_ticks(32.0)
-                grace_pitch = max(physics.min_midi, clamped_pitch - (2 if idiom.ornament_style == "qenet_grace" else 1))
-                translated.append(
-                    PhraseNote(
-                        pitch=grace_pitch,
-                        start_tick=st - grace_ticks,
-                        duration_ticks=grace_ticks,
-                        velocity=max(40, int(n.velocity * 0.72)),
-                        channel=channel,
-                        bar_1based=n.bar_1based,
-                        beat_in_bar=n.beat_in_bar,
+                if allowed_pitch_classes:
+                    allowed_set = {pc % 12 for pc in allowed_pitch_classes}
+                    grace_pitch = next(
+                        (
+                            p
+                            for p in range(clamped_pitch - 1, max(physics.min_midi - 1, clamped_pitch - 6), -1)
+                            if p >= physics.min_midi and (p % 12) in allowed_set
+                        ),
+                        clamped_pitch,
                     )
-                )
+                else:
+                    grace_pitch = max(physics.min_midi, clamped_pitch - (2 if idiom.ornament_style == "qenet_grace" else 1))
+                if grace_pitch != clamped_pitch:
+                    translated.append(
+                        PhraseNote(
+                            pitch=grace_pitch,
+                            start_tick=st - grace_ticks,
+                            duration_ticks=grace_ticks,
+                            velocity=max(40, int(n.velocity * 0.72)),
+                            channel=channel,
+                            bar_1based=n.bar_1based,
+                            beat_in_bar=n.beat_in_bar,
+                        )
+                    )
 
             translated.append(
                 PhraseNote(

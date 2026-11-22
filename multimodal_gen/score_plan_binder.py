@@ -27,6 +27,17 @@ from mido import MetaMessage, MidiFile, MidiTrack
 
 from .arranger import Arrangement, SectionType
 from .articulation_translator import build_expressive_midi_track, translate_and_express
+from .ethiopian_sot import (
+    compose_ethio_bass,
+    compose_ethio_drums,
+    compose_ethio_keys_bed,
+    compose_ethio_krar,
+    compose_ethio_lead,
+    is_ethiopian_genre,
+    qenet_pitch_classes,
+    sanitize_ethiopian_chord_map,
+    select_qenet,
+)
 from .genre_harmony import generate_section_chord_map, voice_lead_chord_sequence
 from .groove_clock import MasterGrooveClock
 from .groove_templates import GrooveTemplate
@@ -271,6 +282,7 @@ class ScorePlanExecutionContext:
     avoid_instruments: List[str] = field(default_factory=list)
     avoid_drums: List[str] = field(default_factory=list)
     max_polyphony: Optional[int] = None
+    qenet: Optional[str] = None
 
     def chord_for_bar(self, bar_1based: int) -> ParsedChord:
         if bar_1based in self.chord_map_by_bar:
@@ -501,14 +513,26 @@ def build_arrangement_from_plan(
             continue
 
     section_descriptors = [(sec.section_type.value, sec.bars) for sec in sections]
-    resolved_symbols_by_bar = generate_section_chord_map(
-        genre=genre_key,
-        key=key,
-        mode=mode,
-        sections=section_descriptors,
-        existing_chord_map=raw_chords_by_bar,
-        seed=seed,
-    )
+    active_qenet: Optional[str] = None
+    if is_ethiopian_genre(genre_key):
+        mood_str = str(plan.get("mood") or "").strip()
+        resolved_symbols_by_bar, active_qenet = sanitize_ethiopian_chord_map(
+            genre=genre_key,
+            key=key,
+            mode=mode,
+            mood=mood_str,
+            sections=section_descriptors,
+            existing_chord_map=raw_chords_by_bar,
+        )
+    else:
+        resolved_symbols_by_bar = generate_section_chord_map(
+            genre=genre_key,
+            key=key,
+            mode=mode,
+            sections=section_descriptors,
+            existing_chord_map=raw_chords_by_bar,
+            seed=seed,
+        )
 
     chord_map_by_bar: Dict[int, ParsedChord] = {}
     chord_map_by_tick: Dict[int, str] = {}
@@ -721,6 +745,7 @@ def build_arrangement_from_plan(
         avoid_instruments=avoid_instruments,
         avoid_drums=avoid_drums,
         max_polyphony=max_polyphony,
+        qenet=active_qenet,
     )
 
     arrangement = Arrangement(
@@ -769,53 +794,70 @@ def _build_drum_tracks(
     bd_bars = [c.bar for c in ctx.cue_points if c.cue_type == "breakdown"]
 
     bar_cursor = 1
+    ethio_mode = is_ethiopian_genre(ctx.genre)
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
         if spec.is_active_in_section(sec_name, sec_type):
             sec_energy = float(getattr(section.config, "energy_level", 0.7))
-            kit_sec, keb_sec = compose_drum_section(
-                genre=ctx.genre,
-                clock=clock,
-                section_start_tick=section.start_tick,
-                section_start_bar=bar_cursor,
-                bars=section.bars,
-                energy=sec_energy,
-                density=spec.density,
-                avoid_drums=ctx.avoid_drums,
-                breakdown_bars=bd_bars,
-                rng=rng,
-            )
+            if ethio_mode:
+                kit_sec, keb_sec = compose_ethio_drums(
+                    genre=ctx.genre,
+                    clock=clock,
+                    section_start_tick=section.start_tick,
+                    section_start_bar=bar_cursor,
+                    bars=section.bars,
+                    energy=sec_energy,
+                    density=spec.density,
+                    avoid_drums=ctx.avoid_drums,
+                    breakdown_bars=bd_bars,
+                    rng=rng,
+                )
+            else:
+                kit_sec, keb_sec = compose_drum_section(
+                    genre=ctx.genre,
+                    clock=clock,
+                    section_start_tick=section.start_tick,
+                    section_start_bar=bar_cursor,
+                    bars=section.bars,
+                    energy=sec_energy,
+                    density=spec.density,
+                    avoid_drums=ctx.avoid_drums,
+                    breakdown_bars=bd_bars,
+                    rng=rng,
+                )
             all_kit.extend(kit_sec)
             all_kebero.extend(keb_sec)
         bar_cursor += section.bars
 
     # Inject bar-aligned cue points (fill, build, drop) on the exact same MasterGrooveClock!
-    for cue in ctx.cue_points:
-        bar_start = cue.tick
-        if cue.cue_type == "fill":
-            fill_pitches = [38, 48, 45, 43, 38, 45, 43, 38]
-            for step_i, fp in enumerate(fill_pitches):
-                beat = 2.0 + step_i * 0.25
-                if beat >= clock.beats_per_bar:
-                    break
-                st = clock.resolve_tick(bar_start, beat, role="drums", limb="snare", jitter=True)
-                v = max(48, min(122, int((62 + step_i * 6) * (0.65 + 0.45 * cue.intensity))))
-                all_kit.append(PhraseNote(fp, st, TICKS_PER_16TH, v, GM_DRUM_CHANNEL, cue.bar, beat))
-        elif cue.cue_type == "build":
-            for step_i in range(12):
-                beat = 1.0 + step_i * 0.25
-                if beat >= clock.beats_per_bar:
-                    break
-                st = clock.resolve_tick(bar_start, beat, role="drums", limb="snare", jitter=True)
-                v = max(42, min(124, int((48 + step_i * 6) * (0.65 + 0.45 * cue.intensity))))
-                all_kit.append(PhraseNote(38, st, TICKS_PER_16TH, v, GM_DRUM_CHANNEL, cue.bar, beat))
-        elif cue.cue_type == "drop":
-            st = clock.resolve_tick(bar_start, 0.0, role="drums", limb="kick", jitter=False)
-            crash_v = max(72, min(124, int(92 * (0.7 + 0.35 * cue.intensity))))
-            kick_v = max(92, min(127, int(112 * (0.75 + 0.25 * cue.intensity))))
-            all_kit.append(PhraseNote(GM_DRUM_NOTES.get("crash", 49), st, TICKS_PER_BEAT, crash_v, GM_DRUM_CHANNEL, cue.bar, 0.0))
-            all_kit.append(PhraseNote(36, st, TICKS_PER_8TH, kick_v, GM_DRUM_CHANNEL, cue.bar, 0.0))
+    # Skip Western drum-kit fills for ethiopian_traditional (zero Western kit).
+    if ctx.genre != "ethiopian_traditional":
+        for cue in ctx.cue_points:
+            bar_start = cue.tick
+            if cue.cue_type == "fill":
+                fill_pitches = [38, 48, 45, 43, 38, 45, 43, 38]
+                for step_i, fp in enumerate(fill_pitches):
+                    beat = 2.0 + step_i * 0.25
+                    if beat >= clock.beats_per_bar:
+                        break
+                    st = clock.resolve_tick(bar_start, beat, role="drums", limb="snare", jitter=True)
+                    v = max(48, min(122, int((62 + step_i * 6) * (0.65 + 0.45 * cue.intensity))))
+                    all_kit.append(PhraseNote(fp, st, TICKS_PER_16TH, v, GM_DRUM_CHANNEL, cue.bar, beat))
+            elif cue.cue_type == "build":
+                for step_i in range(12):
+                    beat = 1.0 + step_i * 0.25
+                    if beat >= clock.beats_per_bar:
+                        break
+                    st = clock.resolve_tick(bar_start, beat, role="drums", limb="snare", jitter=True)
+                    v = max(42, min(124, int((48 + step_i * 6) * (0.65 + 0.45 * cue.intensity))))
+                    all_kit.append(PhraseNote(38, st, TICKS_PER_16TH, v, GM_DRUM_CHANNEL, cue.bar, beat))
+            elif cue.cue_type == "drop":
+                st = clock.resolve_tick(bar_start, 0.0, role="drums", limb="kick", jitter=False)
+                crash_v = max(72, min(124, int(92 * (0.7 + 0.35 * cue.intensity))))
+                kick_v = max(92, min(127, int(112 * (0.75 + 0.25 * cue.intensity))))
+                all_kit.append(PhraseNote(GM_DRUM_NOTES.get("crash", 49), st, TICKS_PER_BEAT, crash_v, GM_DRUM_CHANNEL, cue.bar, 0.0))
+                all_kit.append(PhraseNote(36, st, TICKS_PER_8TH, kick_v, GM_DRUM_CHANNEL, cue.bar, 0.0))
 
     # Deduplicate overlapping identical drum hits within 15 ticks
     dedup_kit: List[PhraseNote] = []
@@ -832,9 +874,11 @@ def _build_drum_tracks(
     if ctx.genre == "ethio_jazz" and "kebero" in kit_name.lower():
         kit_name = "Drums: jazz_kit"
 
-    tracks: List[MidiTrack] = [
-        build_expressive_midi_track(dedup_kit, [], track_name=kit_name, channel=GM_DRUM_CHANNEL, program=None)
-    ]
+    tracks: List[MidiTrack] = []
+    if dedup_kit or not all_kebero:
+        tracks.append(
+            build_expressive_midi_track(dedup_kit, [], track_name=kit_name, channel=GM_DRUM_CHANNEL, program=None)
+        )
     if all_kebero:
         tracks.append(
             build_expressive_midi_track(
@@ -857,34 +901,56 @@ def _build_bass_track(
     raw_notes: List[PhraseNote] = []
 
     bar_cursor = 1
+    ethio_mode = is_ethiopian_genre(ctx.genre)
+    active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
         if spec.is_active_in_section(sec_name, sec_type):
-            bar_triads = []
-            for b_off in range(section.bars):
-                ch = ctx.chord_for_bar(bar_cursor + b_off)
-                t_iv, f_iv = ch.third_and_fifth()
-                bar_triads.append((ch.bass_pc, t_iv, f_iv))
-            raw_notes.extend(
-                compose_bass_section(
-                    genre=ctx.genre,
-                    clock=clock,
-                    section_start_tick=section.start_tick,
-                    section_start_bar=bar_cursor,
-                    bars=section.bars,
-                    bar_roots_and_thirds=bar_triads,
-                    octave=octave,
-                    energy=float(getattr(section.config, "energy_level", 0.7)),
-                    density=spec.density,
-                    channel=spec.midi_channel,
-                    breakdown_bars=bd_bars,
-                    drop_bars=drop_bars,
-                    rng=rng,
+            if ethio_mode and active_qenet:
+                bar_root_pcs = [ctx.chord_for_bar(bar_cursor + b_off).bass_pc for b_off in range(section.bars)]
+                raw_notes.extend(
+                    compose_ethio_bass(
+                        genre=ctx.genre,
+                        key=ctx.key,
+                        qenet=active_qenet,
+                        clock=clock,
+                        section_start_tick=section.start_tick,
+                        section_start_bar=bar_cursor,
+                        bars=section.bars,
+                        bar_root_pcs=bar_root_pcs,
+                        energy=float(getattr(section.config, "energy_level", 0.7)),
+                        channel=spec.midi_channel,
+                        breakdown_bars=bd_bars,
+                        rng=rng,
+                    )
                 )
-            )
+            else:
+                bar_triads = []
+                for b_off in range(section.bars):
+                    ch = ctx.chord_for_bar(bar_cursor + b_off)
+                    t_iv, f_iv = ch.third_and_fifth()
+                    bar_triads.append((ch.bass_pc, t_iv, f_iv))
+                raw_notes.extend(
+                    compose_bass_section(
+                        genre=ctx.genre,
+                        clock=clock,
+                        section_start_tick=section.start_tick,
+                        section_start_bar=bar_cursor,
+                        bars=section.bars,
+                        bar_roots_and_thirds=bar_triads,
+                        octave=octave,
+                        energy=float(getattr(section.config, "energy_level", 0.7)),
+                        density=spec.density,
+                        channel=spec.midi_channel,
+                        breakdown_bars=bd_bars,
+                        drop_bars=drop_bars,
+                        rng=rng,
+                    )
+                )
         bar_cursor += section.bars
 
+    allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet) if (ethio_mode and active_qenet) else None
     translated, cc_events = translate_and_express(
         raw_notes,
         role="bass",
@@ -893,6 +959,7 @@ def _build_bass_track(
         genre=ctx.genre,
         bpm=ctx.bpm,
         channel=spec.midi_channel,
+        allowed_pitch_classes=allowed_pcs,
     )
     return build_expressive_midi_track(
         translated,
@@ -930,32 +997,68 @@ def _build_harmonic_track(
 
     raw_notes: List[PhraseNote] = []
     bar_cursor = 1
+    ethio_mode = is_ethiopian_genre(ctx.genre)
+    active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
+    is_ethio_lyre = "krar" in inst_tok or "begena" in inst_tok
+
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
         if spec.is_active_in_section(sec_name, sec_type):
-            sec_voicings = all_voicings[bar_cursor - 1 : bar_cursor - 1 + section.bars]
-            raw_notes.extend(
-                compose_harmony_section(
-                    genre=ctx.genre,
-                    role=spec.role,
-                    clock=clock,
-                    section_start_tick=section.start_tick,
-                    section_start_bar=bar_cursor,
-                    bars=section.bars,
-                    bar_voicings=sec_voicings,
-                    energy=float(getattr(section.config, "energy_level", 0.65)),
-                    density=spec.density,
-                    channel=spec.midi_channel,
-                    is_implicit_bed=spec.is_implicit_chord_bed,
-                    is_ostinato_instrument=is_ostinato,
-                    rng=rng,
-                    is_pfunk_skank=is_pfunk_skank,
+            sec_energy = float(getattr(section.config, "energy_level", 0.65))
+            if ethio_mode and active_qenet and is_ethio_lyre:
+                raw_notes.extend(
+                    compose_ethio_krar(
+                        genre=ctx.genre,
+                        key=ctx.key,
+                        qenet=active_qenet,
+                        clock=clock,
+                        section_start_tick=section.start_tick,
+                        section_start_bar=bar_cursor,
+                        bars=section.bars,
+                        energy=sec_energy,
+                        channel=spec.midi_channel,
+                        rng=rng,
+                    )
                 )
-            )
+            elif ethio_mode:
+                sec_voicings = all_voicings[bar_cursor - 1 : bar_cursor - 1 + section.bars]
+                raw_notes.extend(
+                    compose_ethio_keys_bed(
+                        clock=clock,
+                        section_start_tick=section.start_tick,
+                        section_start_bar=bar_cursor,
+                        bars=section.bars,
+                        bar_voicings=sec_voicings,
+                        energy=sec_energy,
+                        channel=spec.midi_channel,
+                        rng=rng,
+                    )
+                )
+            else:
+                sec_voicings = all_voicings[bar_cursor - 1 : bar_cursor - 1 + section.bars]
+                raw_notes.extend(
+                    compose_harmony_section(
+                        genre=ctx.genre,
+                        role=spec.role,
+                        clock=clock,
+                        section_start_tick=section.start_tick,
+                        section_start_bar=bar_cursor,
+                        bars=section.bars,
+                        bar_voicings=sec_voicings,
+                        energy=sec_energy,
+                        density=spec.density,
+                        channel=spec.midi_channel,
+                        is_implicit_bed=spec.is_implicit_chord_bed,
+                        is_ostinato_instrument=is_ostinato,
+                        rng=rng,
+                        is_pfunk_skank=is_pfunk_skank,
+                    )
+                )
         bar_cursor += section.bars
 
     raw_notes = _enforce_max_polyphony(raw_notes, ctx.max_polyphony)
+    allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet) if (ethio_mode and active_qenet and is_ethio_lyre) else None
     translated, cc_events = translate_and_express(
         raw_notes,
         role=spec.role,
@@ -964,6 +1067,7 @@ def _build_harmonic_track(
         genre=ctx.genre,
         bpm=ctx.bpm,
         channel=spec.midi_channel,
+        allowed_pitch_classes=allowed_pcs,
     )
     return build_expressive_midi_track(
         translated,
@@ -993,42 +1097,85 @@ def _build_lead_track(
 
     raw_notes: List[PhraseNote] = []
     bar_cursor = 1
+    ethio_mode = is_ethiopian_genre(ctx.genre)
+    active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
+    is_ethio_lyre = "krar" in inst_tok or "begena" in inst_tok
+
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
         if spec.is_active_in_section(sec_name, sec_type):
-            bar_pcs = [ctx.chord_for_bar(bar_cursor + b_off).pitch_classes() for b_off in range(section.bars)]
-            raw_notes.extend(
-                compose_melody_section(
-                    genre=ctx.genre,
-                    key=ctx.key,
-                    mode=ctx.mode,
-                    clock=clock,
-                    section_start_tick=section.start_tick,
-                    section_start_bar=bar_cursor,
-                    bars=section.bars,
-                    bar_chord_pcs=bar_pcs,
-                    octave=octave,
-                    energy=float(getattr(section.config, "energy_level", 0.65)),
-                    density=spec.density,
-                    channel=spec.midi_channel,
-                    section_type=sec_type,
-                    lead_slot_index=lead_slot_index,
-                    total_lead_tracks=total_lead_tracks,
-                    breakdown_bars=bd_bars,
-                    rng=rng,
+            sec_energy = float(getattr(section.config, "energy_level", 0.65))
+            if ethio_mode and active_qenet and is_ethio_lyre:
+                raw_notes.extend(
+                    compose_ethio_krar(
+                        genre=ctx.genre,
+                        key=ctx.key,
+                        qenet=active_qenet,
+                        clock=clock,
+                        section_start_tick=section.start_tick,
+                        section_start_bar=bar_cursor,
+                        bars=section.bars,
+                        energy=sec_energy,
+                        channel=spec.midi_channel,
+                        rng=rng,
+                    )
                 )
-            )
+            elif ethio_mode and active_qenet:
+                raw_notes.extend(
+                    compose_ethio_lead(
+                        genre=ctx.genre,
+                        key=ctx.key,
+                        qenet=active_qenet,
+                        clock=clock,
+                        section_start_tick=section.start_tick,
+                        section_start_bar=bar_cursor,
+                        bars=section.bars,
+                        octave=octave,
+                        energy=sec_energy,
+                        section_type=sec_type,
+                        channel=spec.midi_channel,
+                        breakdown_bars=bd_bars,
+                        rng=rng,
+                        lead_slot_index=lead_slot_index,
+                        total_lead_tracks=total_lead_tracks,
+                    )
+                )
+            else:
+                bar_pcs = [ctx.chord_for_bar(bar_cursor + b_off).pitch_classes() for b_off in range(section.bars)]
+                raw_notes.extend(
+                    compose_melody_section(
+                        genre=ctx.genre,
+                        key=ctx.key,
+                        mode=ctx.mode,
+                        clock=clock,
+                        section_start_tick=section.start_tick,
+                        section_start_bar=bar_cursor,
+                        bars=section.bars,
+                        bar_chord_pcs=bar_pcs,
+                        octave=octave,
+                        energy=sec_energy,
+                        density=spec.density,
+                        channel=spec.midi_channel,
+                        section_type=sec_type,
+                        lead_slot_index=lead_slot_index,
+                        total_lead_tracks=total_lead_tracks,
+                        breakdown_bars=bd_bars,
+                        rng=rng,
+                    )
+                )
         bar_cursor += section.bars
 
+    allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet) if (ethio_mode and active_qenet) else None
     translated, cc_events = translate_and_express(
         raw_notes,
-        role="lead",
+        role="strings" if is_ethio_lyre else "lead",
         instrument=spec.instrument,
         gm_program=spec.gm_program,
         genre=ctx.genre,
         bpm=ctx.bpm,
         channel=spec.midi_channel,
+        allowed_pitch_classes=allowed_pcs,
     )
     return build_expressive_midi_track(
         translated,
@@ -1070,7 +1217,12 @@ def generate_score_plan_midi(
     )
     mid.tracks.append(meta)
 
-    lead_specs = [s for s in ctx.track_specs if s.role == "lead"]
+    # Don't let an Ethiopian krar/begena tagged role="lead" consume a melodic horn call/response slot
+    def _is_lyre_spec(s: TrackSpec) -> bool:
+        tok = _norm_token(s.instrument)
+        return is_ethiopian_genre(ctx.genre) and ("krar" in tok or "begena" in tok)
+
+    lead_specs = [s for s in ctx.track_specs if s.role == "lead" and not _is_lyre_spec(s)]
     lead_counter = 0
 
     for spec in ctx.track_specs:
@@ -1082,6 +1234,7 @@ def generate_score_plan_midi(
         elif spec.role in ("keys", "pad", "strings"):
             mid.tracks.append(_build_harmonic_track(spec, arrangement, ctx, clock, rng))
         elif spec.role == "lead":
+            is_lyre = _is_lyre_spec(spec)
             mid.tracks.append(
                 _build_lead_track(
                     spec,
@@ -1089,11 +1242,12 @@ def generate_score_plan_midi(
                     ctx,
                     clock,
                     rng,
-                    lead_slot_index=lead_counter,
-                    total_lead_tracks=len(lead_specs),
+                    lead_slot_index=0 if is_lyre else lead_counter,
+                    total_lead_tracks=1 if is_lyre else max(1, len(lead_specs)),
                 )
             )
-            lead_counter += 1
+            if not is_lyre:
+                lead_counter += 1
         elif spec.role == "fx":
             fx_notes: List[PhraseNote] = []
             for cue in ctx.cue_points:
