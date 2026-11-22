@@ -386,8 +386,11 @@ def translate_and_express(
                 cc_events.append(MIDIControlEvent(st + vib_delay, channel, "cc", 1, idiom.vibrato_depth))
                 cc_events.append(MIDIControlEvent(st + dur, channel, "cc", 1, 0))
 
-            # Pitch-bend micro-slide approach (G-Funk leads, Ethio-Jazz/masenqo, UK Drill 808)
-            if v_i == 0 and physics.supports_pitch_bend and n.slide_from_semitones != 0:
+            # Pitch-bend micro-slide approach (avoid unnatural cartoon bends on FluidSynth acoustic reeds/sax)
+            allow_pb_here = physics.supports_pitch_bend and not (
+                physics.envelope_class == "wind_reed" and genre in ("ethio_jazz", "jazz")
+            )
+            if v_i == 0 and allow_pb_here and n.slide_from_semitones != 0:
                 bend_start = max(-8192, min(8191, int(n.slide_from_semitones * 2048)))
                 slide_len = min(int(dur * 0.35), ms_to_ticks(75.0))
                 cc_events.append(MIDIControlEvent(st, channel, "pitchwheel", 0, bend_start))

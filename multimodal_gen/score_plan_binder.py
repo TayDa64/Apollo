@@ -648,6 +648,35 @@ def build_arrangement_from_plan(
             )
         )
 
+    # G-Funk P-Funk / Funkadelic enrichment: add a tight Clavinet funk skank layer
+    # alongside Rhodes when no clavinet/guitar skank exists and clavinet isn't avoided.
+    has_pfunk_comp = any(
+        any(tok in _norm_token(s.instrument) for tok in ("clavinet", "guitar", "organ"))
+        for s in track_specs
+    )
+    if (
+        genre_key == "g_funk"
+        and not has_pfunk_comp
+        and not _is_instrument_avoided("clavinet", avoid_instruments)
+    ):
+        ch = available_channels[ch_cursor % len(available_channels)]
+        ch_cursor += 1
+        track_specs.append(
+            TrackSpec(
+                index=len(track_specs),
+                role="keys",
+                instrument="clavinet",
+                pattern_hint="pfunk_skank",
+                octave=4,
+                density=0.60,
+                activation={"intro": False, "outro": False},
+                gm_program=7,
+                midi_channel=ch,
+                track_name="Keys: clavinet [pfunk_skank]",
+                is_implicit_chord_bed=True,
+            )
+        )
+
     # Smart rhythm-bed fallback when a rhythmic genre plan omits drums and drums aren't excluded
     drums_excluded = "drums" in {_norm_token(d) for d in avoid_drums} or "drums" in {
         _norm_token(a) for a in avoid_instruments
@@ -883,6 +912,8 @@ def _build_harmonic_track(
 ) -> MidiTrack:
     octave = max(3, min(5, spec.octave if spec.octave is not None else 3))
     inst_tok = _norm_token(spec.instrument)
+    hint_tok = _norm_token(spec.pattern_hint or "")
+    is_pfunk_skank = "pfunk_skank" in hint_tok or (ctx.genre == "g_funk" and "clavinet" in inst_tok)
     is_ostinato = any(k in inst_tok for k in ("krar", "begena", "harp", "banjo", "sitar")) or (
         ctx.genre in ("ethio_jazz", "ethiopian_traditional", "eskista") and "guitar" in inst_tok
     )
@@ -919,6 +950,7 @@ def _build_harmonic_track(
                     is_implicit_bed=spec.is_implicit_chord_bed,
                     is_ostinato_instrument=is_ostinato,
                     rng=rng,
+                    is_pfunk_skank=is_pfunk_skank,
                 )
             )
         bar_cursor += section.bars

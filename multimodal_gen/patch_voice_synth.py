@@ -221,21 +221,23 @@ def synthesize_moog_bass_tone(
     saw2 = 0.22 * _bandlimited_saw(phase_det, freq_hz, sample_rate, max_harmonics=8)
     raw = sub + saw1 + saw2
 
-    # Two-band dynamic low-pass approximation (snappy filter pluck -> warm sustain)
+    # Two-band dynamic low-pass + resonant Minimoog "bwow" filter peak (P-Funk rubbery punch)
     t = np.arange(n, dtype=np.float64) / float(sample_rate)
-    bright_cutoff = min(1450.0, max(450.0, (680.0 + 480.0 * vel)))
+    bright_cutoff = min(1550.0, max(480.0, (720.0 + 540.0 * vel)))
     warm_cutoff = min(520.0, max(190.0, freq_hz * 3.8))
     if voice and voice.filter:
         warm_cutoff = min(650.0, max(180.0, voice.filter.cutoff_hz))
 
     sig_bright = _butter_filter(raw, bright_cutoff, sample_rate, btype="low", order=3)
     sig_warm = _butter_filter(raw, warm_cutoff, sample_rate, btype="low", order=3)
-    filt_env = np.exp(-t / 0.11)
-    sig = sig_warm * (1.0 - 0.58 * filt_env) + sig_bright * (0.58 * filt_env)
+    # Resonant analog filter quack on attack (adds Bernie Worrell / P-Funk bite without harshness)
+    res_peak = _bandpass_formant(raw, min(1100.0, max(280.0, freq_hz * 5.2)), 2.8, sample_rate)
+    filt_env = np.exp(-t / 0.12)
+    sig = sig_warm * (1.0 - 0.60 * filt_env) + sig_bright * (0.60 * filt_env) + res_peak * (0.28 * vel * filt_env)
 
-    env = _adsr_envelope(n, sample_rate, attack_ms=5.0, decay_ms=140.0, sustain_level=0.68, release_ms=95.0)
-    sig = _soft_saturate(sig * env, drive=0.14, mix=0.24)
-    return _finalize(sig, vel, target_peak=0.84)
+    env = _adsr_envelope(n, sample_rate, attack_ms=4.0, decay_ms=150.0, sustain_level=0.70, release_ms=95.0)
+    sig = _soft_saturate(sig * env, drive=0.16, mix=0.26)
+    return _finalize(sig, vel, target_peak=0.86)
 
 
 def synthesize_talkbox_tone(
@@ -302,18 +304,24 @@ def synthesize_whine_lead_tone(
         n,
         sample_rate,
         prev_freq=prev_freq,
-        glide_ms=65.0,
-        vibrato_hz=5.5,
-        vibrato_depth=0.010,
+        glide_ms=78.0,
+        vibrato_hz=5.4,
+        vibrato_depth=0.012,
     )
     phase = 2.0 * math.pi * np.cumsum(freqs) / float(sample_rate)
-    # Silky sine with tiny warm 2nd harmonic (keeps spectral centroid controlled)
-    sig = 0.86 * np.sin(phase) + 0.11 * np.sin(2.0 * phase) + 0.03 * np.sin(3.0 * phase)
+    phase_chorus = 2.0 * math.pi * np.cumsum(freqs * 1.003) / float(sample_rate)
+    # Silky G-Funk Minimoog whine: pure sine core + soft chorused 2nd harmonic + gentle sub-octave body
+    sig = (
+        0.72 * np.sin(phase)
+        + 0.16 * np.sin(phase_chorus)
+        + 0.10 * np.sin(2.0 * phase)
+        + 0.04 * np.sin(0.5 * phase)
+    )
     cutoff = voice.filter.cutoff_hz if (voice and voice.filter) else 3200.0
     sig = _butter_filter(sig, min(3400.0, max(1600.0, cutoff)), sample_rate, btype="low", order=2)
-    env = _adsr_envelope(n, sample_rate, attack_ms=14.0, decay_ms=100.0, sustain_level=0.82, release_ms=140.0)
-    sig = _soft_saturate(sig * env, drive=0.06, mix=0.12)
-    return _finalize(sig, vel, target_peak=0.58)
+    env = _adsr_envelope(n, sample_rate, attack_ms=16.0, decay_ms=110.0, sustain_level=0.84, release_ms=160.0)
+    sig = _soft_saturate(sig * env, drive=0.08, mix=0.16)
+    return _finalize(sig, vel, target_peak=0.64)
 
 
 def synthesize_sax_tone(

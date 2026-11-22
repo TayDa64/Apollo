@@ -121,24 +121,28 @@ def compose_drum_section(
             continue
 
         if g == "g_funk":
-            # Laid-back West Coast 8th-note bounce (locked to MasterGrooveClock swing_8)
+            # Laid-back West Coast 8th-note bounce + P-Funk pocket (locked to MasterGrooveClock swing_8)
             if not is_bd:
                 kicks = [0.0, 1.5, 2.5] if phase4 in (0, 2) else [0.0, 1.5, 2.5, 3.5]
                 for kb in kicks:
-                    add_hit(kit, b_off, kb, 36, 102 if kb == 0.0 else 86, "kick")
-                # Clean 8th hi-hats with bar-4 open-hat lift on beat 3.5
+                    add_hit(kit, b_off, kb, 36, 104 if kb == 0.0 else 86, "kick")
+                # Crisp audible 8th hi-hats with bar-2 & bar-4 open-hat funk lift
                 for step in range(8):
                     hb = step * 0.5
                     is_open = (phase4 == 3 and step == 7) or (phase4 == 1 and step == 3)
-                    add_hit(kit, b_off, hb, 46 if is_open else 42, 74 if step % 2 == 0 else 58, "hihat")
+                    add_hit(kit, b_off, hb, 46 if is_open else 42, 82 if step % 2 == 0 else 66, "hihat")
+                # Subtle P-Funk tambourine/shaker accent on backbeats during high-energy chorus
+                if energy >= 0.72 and "tambourine" not in avoid:
+                    for tb in (1.0, 3.0):
+                        add_hit(kit, b_off, tb, 54, 54, "hihat")
             # Snare + tight clap layer on 2 & 4
             for sb in (1.0, 3.0):
                 add_hit(kit, b_off, sb, 38, 96, "snare")
-                if not is_bd and energy >= 0.55:
-                    add_hit(kit, b_off, sb, 39, 76, "clap")
+                if not is_bd and energy >= 0.50:
+                    add_hit(kit, b_off, sb, 39, 78, "clap")
             if not is_bd and phase4 == 3:
-                # Subtle ghost snare pickup into bar 5
-                add_hit(kit, b_off, 3.5, 38, 56, "snare")
+                # Funky ghost snare pickup into bar 5
+                add_hit(kit, b_off, 3.5, 38, 60, "snare")
 
         elif g == "boom_bap" or g == "lofi":
             # Classic dusty MPC 16th pocket with ghost snares and 4-bar kick evolution
@@ -171,10 +175,8 @@ def compose_drum_section(
                         add_hit(kit, b_off, kb, 36, 86 if kb == 0.0 else 72, "kick")
                     for sb in (1.0, 3.0):
                         add_hit(kit, b_off, sb, 38, 82, "snare")
-                    # Classic swung ride pulse (1, 2, 2&, 3, 4, 4&) — all on MasterGrooveClock swing_8!
                     for rb in (0.0, 1.0, 1.5, 2.0, 3.0, 3.5):
                         add_hit(kit, b_off, rb, 51, 70 if rb in (0.0, 1.0, 2.0, 3.0) else 56, "ride")
-                    # Kebero locked to exact same downbeat & beat 3& accent
                     add_hit(kebero, b_off, 0.0, 63, 72, "kebero_bass")
                     if phase4 in (1, 3):
                         add_hit(kebero, b_off, 2.5, 62, 68, "kebero_slap")
@@ -359,14 +361,43 @@ def compose_bass_section(
 
         # 4-bar evolving rhythmic & melodic templates (beats are on canonical grid -> MasterGrooveClock swings uniformly!)
         if g == "g_funk":
+            # Parliament / Funkadelic "On The One" Moog groove: heavy beat-1 anchor,
+            # octave slap-pop, Dorian b7 bounce, and chromatic walk-up enclosures!
+            flat7_midi = root_midi + 10
             if phase4 == 0:
-                cells = [(0.0, 0.85, root_midi, 0, 0), (1.5, 0.55, fifth_midi, -6, 0), (2.5, 0.85, oct_midi, -4, 0)]
+                cells = [
+                    (0.0, 0.70, root_midi, 8, 0),
+                    (0.5, 0.35, oct_midi, -2, 0),
+                    (1.5, 0.45, fifth_midi, -4, 0),
+                    (2.5, 0.75, flat7_midi, -2, 0),
+                    (3.5, 0.40, root_midi, -6, 0),
+                ]
             elif phase4 == 1:
-                cells = [(0.0, 0.75, root_midi, 0, 0), (1.5, 0.45, root_midi, -8, 0), (2.5, 0.65, fifth_midi, -4, 0), (3.5, 0.45, approach, -5, -1)]
+                cells = [
+                    (0.0, 0.65, root_midi, 8, 0),
+                    (1.0, 0.38, third_midi, -6, 0),
+                    (1.5, 0.45, fifth_midi, -4, 0),
+                    (2.5, 0.55, oct_midi, -2, 0),
+                    (3.0, 0.40, flat7_midi, -6, 0),
+                    (3.5, 0.45, approach, -2, -1),
+                ]
             elif phase4 == 2:
-                cells = [(0.0, 0.85, root_midi, 0, 0), (1.5, 0.55, third_midi, -6, 0), (2.5, 0.75, fifth_midi, -4, 0), (3.0, 0.55, oct_midi, -6, 0)]
-            else:  # Bar 4 turnaround walk-up
-                cells = [(0.0, 0.75, root_midi, 0, 0), (1.5, 0.45, fifth_midi, -6, 0), (2.5, 0.45, oct_midi, -4, 0), (3.0, 0.45, fifth_midi, -6, 0), (3.5, 0.45, approach, -2, -2)]
+                cells = [
+                    (0.0, 0.75, root_midi, 8, 0),
+                    (0.5, 0.35, root_midi, -8, 0),
+                    (1.5, 0.50, third_midi, -4, 0),
+                    (2.5, 0.60, fifth_midi, -2, 0),
+                    (3.0, 0.45, oct_midi, -4, 0),
+                ]
+            else:  # Bar 4 Funkadelic chromatic enclosure walk-up into next phrase's "One"
+                cells = [
+                    (0.0, 0.65, root_midi, 8, 0),
+                    (1.5, 0.45, fifth_midi, -4, 0),
+                    (2.0, 0.40, flat7_midi, -4, 0),
+                    (2.5, 0.45, oct_midi, -2, 0),
+                    (3.0, 0.40, max(min_midi, next_root - 2), -4, 0),
+                    (3.5, 0.45, max(min_midi, next_root - 1), 0, -2),
+                ]
 
         elif g in ("boom_bap", "lofi", "rnb", "neo_soul"):
             if phase4 in (0, 2):
@@ -458,6 +489,7 @@ def compose_harmony_section(
     is_implicit_bed: bool,
     is_ostinato_instrument: bool,
     rng: random.Random,
+    is_pfunk_skank: bool = False,
 ) -> List[PhraseNote]:
     """Compose 4-bar-evolving chord comping or ostinato locked to ``MasterGrooveClock``."""
     g = normalize_genre(genre)
@@ -473,6 +505,34 @@ def compose_harmony_section(
         b_start = section_start_tick + b_off * bar_ticks
         voicing = bar_voicings[min(b_off, len(bar_voicings) - 1)]
         if not voicing:
+            continue
+
+        if is_pfunk_skank:
+            # Parliament / Funkadelic Clavinet offbeat skank (syncopated 8th-swing funk stabs!)
+            skank_map = {
+                0: [(0.5, 0.30, 0), (1.5, 0.28, -4), (2.5, 0.32, 2), (3.5, 0.28, -6)],
+                1: [(0.5, 0.28, -2), (1.5, 0.30, 2), (2.0, 0.24, -8), (3.5, 0.32, 4)],
+                2: [(0.5, 0.30, 0), (1.5, 0.28, -4), (2.5, 0.30, 2), (3.0, 0.24, -8), (3.5, 0.28, -2)],
+                3: [(0.5, 0.28, -2), (1.5, 0.30, 0), (2.5, 0.32, 4), (3.5, 0.35, 6)],
+            }
+            upper_voicing = voicing[-3:] if len(voicing) >= 3 else voicing
+            for stab_i, (beat, dur_b, v_delta) in enumerate(skank_map[phase4]):
+                st = clock.resolve_tick(b_start, beat, role="keys", jitter=True)
+                for v_idx, pitch in enumerate(upper_voicing):
+                    vel = max(46, min(112, int(base_vel * 0.92) + v_delta - v_idx * 2 + rng.randint(-3, 3)))
+                    notes.append(
+                        PhraseNote(
+                            pitch=min(84, pitch + 12) if pitch < 60 else pitch,
+                            start_tick=st,
+                            duration_ticks=max(70, int(dur_b * tpb)),
+                            velocity=vel,
+                            channel=channel,
+                            bar_1based=abs_bar,
+                            beat_in_bar=beat,
+                            is_accent=(stab_i == 2),
+                            is_chord_change=(stab_i == 0 and v_idx == 0),
+                        )
+                    )
             continue
 
         if is_ostinato_instrument:
@@ -642,12 +702,13 @@ def compose_melody_section(
     # Build a 2-bar seed motif A as (beat_in_bar, duration_beats, scale_degree_delta)
     # Deliberately leaves 25-45% negative space (rests) so phrases breathe naturally!
     if g == "g_funk":
-        motif_bar1 = [(0.0, 1.35, 0), (1.5, 0.85, 1), (2.5, 1.05, 2)]
-        motif_bar2 = [(0.5, 0.90, 1), (1.5, 1.25, 0)]  # Leaves beat 3-4 rest!
+        # Classic West Coast / P-Funk singing portamento hook (calls in bar 1, funky bend answer in bar 2)
+        motif_bar1 = [(0.0, 1.05, 0), (1.0, 0.55, 2), (1.5, 0.95, 3), (2.5, 1.15, 2)]
+        motif_bar2 = [(0.5, 0.75, 1), (1.5, 0.85, 2), (2.5, 1.10, 0)]
     elif g in ("ethio_jazz", "ethiopian_traditional", "eskista"):
-        # Vocalistic Qenet breathing phrase (call in bar 1, melodic response + rest in bar 2)
-        motif_bar1 = [(0.0, 0.85, 0), (1.0, 0.65, 2), (2.0, 1.15, 1)]
-        motif_bar2 = [(0.5, 0.75, 0), (1.5, 1.10, -1)]
+        # Expressive Mulatu Qenet horn/washint phrasing (singing 5-note Tizita/Bati arc + breath rest)
+        motif_bar1 = [(0.0, 0.80, 0), (1.0, 0.50, 2), (1.5, 0.95, 3), (2.5, 1.05, 2)]
+        motif_bar2 = [(0.0, 0.65, 1), (1.0, 0.85, 2), (2.0, 1.20, 0)]  # Beat 3-4 breath space!
     elif g in ("trap_soul", "rnb", "neo_soul", "lofi"):
         motif_bar1 = [(0.5, 0.95, 0), (1.75, 0.85, 1), (3.0, 0.80, -1)]
         motif_bar2 = [(0.0, 1.45, 0)]  # Generous negative space
