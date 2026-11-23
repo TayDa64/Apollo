@@ -181,6 +181,12 @@ public:
     
     /** Get the MixerGraph for UI access */
     Audio::MixerGraph& getMixerGraph() { return mixerGraph; }
+
+    /** Master output gain (0.0 to 1.5, default 1.0) and mute (applies to WAV and MIDI playback). */
+    void setMasterGain(float gain) { masterGain.store(juce::jlimit(0.0f, 1.5f, gain)); }
+    float getMasterGain() const { return masterGain.load(); }
+    void setMasterMuted(bool muted) { masterMuted.store(muted); }
+    bool isMasterMuted() const { return masterMuted.load(); }
     
     //==========================================================================
     // Offline Rendering
@@ -252,6 +258,7 @@ public:
         
         void prepareToPlay(double sampleRate, int samplesPerBlock);
         void releaseResources();
+        void allNotesOff(bool allowTailOff = false);
         void renderNextBlock(juce::AudioBuffer<float>& outputBuffer, int startSample, int numSamples);
         
         void noteOn(int note, float velocity);
@@ -486,6 +493,11 @@ private:
     std::unique_ptr<juce::AudioFormatReaderSource> audioReaderSource;
     juce::AudioTransportSource audioTransportSource;
     std::atomic<bool> audioFileLoaded { false };
+    std::atomic<bool> endOfStreamStopQueued { false };
+
+    // Master output controls
+    std::atomic<float> masterGain { 1.0f };
+    std::atomic<bool> masterMuted { false };
     
     // Mixer
     Audio::MixerGraph mixerGraph;
@@ -496,6 +508,7 @@ private:
     // Tracks
     std::vector<std::unique_ptr<Track>> tracks;
     juce::CriticalSection tracksLock;
+    void allTracksNotesOff(bool allowTailOff = false);
 
     // Master bus metering (written on audio thread, read on UI thread)
     std::atomic<float> masterRmsLevel { 0.0f };

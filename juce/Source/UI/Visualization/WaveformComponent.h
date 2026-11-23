@@ -120,6 +120,7 @@ private:
     std::array<float, bufferSize> leftBuffer;
     std::array<float, bufferSize> rightBuffer;
     std::atomic<int> writePosition { 0 };
+    int lastRenderedWritePosition = -1;
     
     // Display buffer (processed for rendering)
     std::vector<float> displayBufferLeft;

@@ -245,21 +245,22 @@ void AudioEngine::Track::prepareToPlay(double sampleRate, int samplesPerBlock)
         sfzInstrument->setSampleRate(sampleRate);
 }
 
-void AudioEngine::Track::releaseResources() 
+void AudioEngine::Track::allNotesOff(bool allowTailOff)
 {
-    {
-        const juce::ScopedLock sl(trackLock);
-        // Ensure any sustaining voices are released immediately.
-        midiBuffer.clear();
-        simpleSynth.allNotesOff(0, true);
-        sampler.allNotesOff(0, true);
-    }
-
-    sampler.releaseResources();
+    const juce::ScopedLock sl(trackLock);
+    midiBuffer.clear();
+    simpleSynth.allNotesOff(0, allowTailOff);
+    sampler.allNotesOff(0, allowTailOff);
     if (sf2Instrument)
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
         sfzInstrument->allNotesOff();
+}
+
+void AudioEngine::Track::releaseResources() 
+{
+    allNotesOff(false);
+    sampler.releaseResources();
 }
 
 void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer, int startSample, int numSamples)
@@ -639,12 +640,25 @@ void AudioEngine::play()
         DBG("  ABORT: not initialised");
         return;
     }
+
+    endOfStreamStopQueued.store(false);
         
     if (audioFileLoaded.load())
     {
-        if (audioTransportSource.getCurrentPosition() >= audioTransportSource.getLengthInSeconds())
+        const double totalLen = audioTransportSource.getLengthInSeconds();
+        if (totalLen > 0.0 && (audioTransportSource.getCurrentPosition() >= totalLen - 0.05
+                               || audioTransportSource.hasStreamFinished()))
+        {
             audioTransportSource.setPosition(0.0);
+        }
         audioTransportSource.start();
+    }
+    else if (midiPlayer.hasMidiLoaded())
+    {
+        const double totalLen = midiPlayer.getTotalDuration();
+        if (totalLen > 0.0 && midiPlayer.getPosition() >= totalLen - 0.05)
+            midiPlayer.setPosition(0.0);
+        midiPlayer.setPlaying(true);
     }
 
     setTransportState(TransportState::Starting);
@@ -657,11 +671,14 @@ void AudioEngine::pause()
     if (!initialised.load())
         return;
         
-    if (transportState.load() == TransportState::Playing)
+    const auto state = transportState.load();
+    if (state == TransportState::Playing || state == TransportState::Starting)
     {
         setTransportState(TransportState::Pausing);
-        audioTransportSource.stop();
+        if (audioFileLoaded.load())
+            audioTransportSource.stop();
         midiPlayer.setPlaying(false);
+        allTracksNotesOff(false);
         setTransportState(TransportState::Paused);
     }
 }
@@ -670,35 +687,45 @@ void AudioEngine::stop()
 {
     if (!initialised.load())
         return;
-        
-    auto currentState = transportState.load();
-    if (currentState != TransportState::Stopped)
+
+    endOfStreamStopQueued.store(false);
+    const auto currentState = transportState.load();
+    const bool hadNonZeroPos = getPlaybackPosition() > 0.001;
+
+    if (currentState != TransportState::Stopped || hadNonZeroPos)
     {
-        setTransportState(TransportState::Stopping);
+        if (currentState != TransportState::Stopped)
+            setTransportState(TransportState::Stopping);
 
         // Stop any always-on sources (e.g., test tone)
         setTestToneEnabled(false);
         
-        // Stop MIDI playback
+        // Stop audio & MIDI playback and rewind to start
         audioTransportSource.stop();
         audioTransportSource.setPosition(0.0);
         midiPlayer.setPlaying(false);
         midiPlayer.setPosition(0.0);
         
-        // Send all notes off to stop any sustaining sounds
-        {
-            const juce::ScopedLock sl(tracksLock);
-            for (auto& track : tracks)
-            {
-                if (track)
-                    track->releaseResources();
-            }
-        }
+        // Immediately silence any sustaining track voices
+        allTracksNotesOff(false);
         
         // Reset test tone
         testTonePhase = 0.0;
         
         setTransportState(TransportState::Stopped);
+        notifyListeners([](Listener* l) {
+            l->playbackPositionChanged(0.0);
+        });
+    }
+}
+
+void AudioEngine::allTracksNotesOff(bool allowTailOff)
+{
+    const juce::ScopedLock sl(tracksLock);
+    for (auto& track : tracks)
+    {
+        if (track)
+            track->allNotesOff(allowTailOff);
     }
 }
 
@@ -808,6 +835,18 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
     {
         audioTransportSource.getNextAudioBlock(bufferToFill);
 
+        if (looping.load())
+        {
+            const double loopStart = loopRegionStart.load();
+            const double loopEnd = loopRegionEnd.load();
+            if (loopStart >= 0.0 && loopEnd > loopStart
+                && audioTransportSource.getCurrentPosition() >= loopEnd)
+            {
+                audioTransportSource.setPosition(loopStart);
+                audioTransportSource.start();
+            }
+        }
+
         if (audioTransportSource.hasStreamFinished())
         {
             if (looping.load())
@@ -816,10 +855,11 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
                 audioTransportSource.setPosition(loopStart >= 0.0 ? loopStart : 0.0);
                 audioTransportSource.start();
             }
-            else
+            else if (!endOfStreamStopQueued.exchange(true))
             {
                 juce::MessageManager::callAsync([this]() {
-                    stop();
+                    if (endOfStreamStopQueued.exchange(false))
+                        stop();
                 });
             }
         }
@@ -887,11 +927,12 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
                 }
                 midiPlayer.setPlaying(true);
             }
-            else
+            else if (!endOfStreamStopQueued.exchange(true))
             {
                 // MIDI finished - stop transport
                 juce::MessageManager::callAsync([this]() {
-                    stop();
+                    if (endOfStreamStopQueued.exchange(false))
+                        stop();
                 });
             }
         }
@@ -958,6 +999,40 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         }
     }
     
+    // Apply master output gain / mute + soft safety limiter (prevents harsh digital clipping)
+    {
+        const float effectiveGain = masterMuted.load() ? 0.0f : masterGain.load();
+        if (effectiveGain <= 0.0001f)
+        {
+            bufferToFill.clearActiveBufferRegion();
+        }
+        else
+        {
+            if (std::abs(effectiveGain - 1.0f) > 0.0001f)
+                bufferToFill.buffer->applyGain(bufferToFill.startSample, bufferToFill.numSamples, effectiveGain);
+
+            // Transparent soft ceiling above 0.92 linear so multi-track previews never hard-clip
+            constexpr float threshold = 0.92f;
+            constexpr float headroom = 1.0f - threshold;
+            const int numCh = bufferToFill.buffer->getNumChannels();
+            for (int ch = 0; ch < numCh; ++ch)
+            {
+                auto* samples = bufferToFill.buffer->getWritePointer(ch, bufferToFill.startSample);
+                for (int i = 0; i < bufferToFill.numSamples; ++i)
+                {
+                    const float s = samples[i];
+                    const float absS = std::abs(s);
+                    if (absS > threshold)
+                    {
+                        const float excess = (absS - threshold) / headroom;
+                        const float limited = threshold + headroom * std::tanh(excess);
+                        samples[i] = (s < 0.0f) ? -limited : limited;
+                    }
+                }
+            }
+        }
+    }
+
     // Compute master bus RMS and peak for metering
     {
         float rms = 0.0f;
@@ -1309,10 +1384,23 @@ double AudioEngine::getPlaybackPosition() const
 
 void AudioEngine::setPlaybackPosition(double positionSeconds)
 {
-    if (audioFileLoaded.load())
-        audioTransportSource.setPosition(positionSeconds);
+    const double totalDur = getTotalDuration();
+    double clamped = juce::jmax(0.0, positionSeconds);
+    if (totalDur > 0.0)
+        clamped = juce::jmin(clamped, totalDur);
 
-    midiPlayer.setPosition(positionSeconds);
+    endOfStreamStopQueued.store(false);
+
+    if (audioFileLoaded.load())
+        audioTransportSource.setPosition(clamped);
+
+    midiPlayer.setPosition(clamped);
+    // Silence all sustaining track voices so scrubbing never leaves hanging notes or stacked distortion
+    allTracksNotesOff(false);
+
+    notifyListeners([clamped](Listener* l) {
+        l->playbackPositionChanged(clamped);
+    });
 }
 
 double AudioEngine::getTotalDuration() const

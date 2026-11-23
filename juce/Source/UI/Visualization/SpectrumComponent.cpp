@@ -211,10 +211,15 @@ float SpectrumComponent::applyEnvelope(float current, float target, int bandInde
 //==============================================================================
 void SpectrumComponent::timerCallback()
 {
+    if (!isShowing())
+        return;
+
+    bool anyActive = false;
     if (nextFFTBlockReady.load())
     {
         processFFT();
         nextFFTBlockReady = false;
+        anyActive = true;
     }
     else
     {
@@ -222,10 +227,16 @@ void SpectrumComponent::timerCallback()
         // This makes inactive frequencies smoothly return to zero
         for (int i = 0; i < numBands; ++i)
         {
-            // Apply release envelope toward zero when no new data
-            float decayed = applyEnvelope(spectrumData[i], 0.0f, i);
-            // Ensure value stays in valid range
-            spectrumData[i] = juce::jlimit(0.0f, 1.0f, decayed);
+            if (spectrumData[i] > 0.001f)
+            {
+                float decayed = applyEnvelope(spectrumData[i], 0.0f, i);
+                spectrumData[i] = decayed < 0.001f ? 0.0f : juce::jlimit(0.0f, 1.0f, decayed);
+                anyActive = true;
+            }
+            else
+            {
+                spectrumData[i] = 0.0f;
+            }
         }
     }
     
@@ -235,8 +246,9 @@ void SpectrumComponent::timerCallback()
         if (peakHoldCountdown[i] > 0)
         {
             peakHoldCountdown[i]--;
+            anyActive = true;
         }
-        else
+        else if (peakHoldData[i] > 0.0f)
         {
             // Smooth peak decay
             peakHoldData[i] *= peakDecayRate;
@@ -245,10 +257,12 @@ void SpectrumComponent::timerCallback()
             
             // Ensure peak value stays in valid range
             peakHoldData[i] = juce::jlimit(0.0f, 1.0f, peakHoldData[i]);
+            anyActive = true;
         }
     }
     
-    repaint();
+    if (anyActive)
+        repaint();
 }
 
 void SpectrumComponent::processFFT()

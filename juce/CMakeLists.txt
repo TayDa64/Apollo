@@ -273,6 +273,8 @@ target_compile_definitions(MultimodalMusicGen
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
+        # Use stable GDI software renderer on Windows (avoids JUCE 8 Direct2D swapchain leaks/blank windows)
+        JUCE_DIRECT2D=0
         
         # Application info
         JUCE_APPLICATION_NAME_STRING="$<TARGET_PROPERTY:MultimodalMusicGen,JUCE_PRODUCT_NAME>"

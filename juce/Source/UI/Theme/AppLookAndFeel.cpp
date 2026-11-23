@@ -81,8 +81,10 @@ void AppLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& butto
     auto cornerSize = 4.0f;
     
     juce::Colour baseColour = backgroundColour;
-    
-    if (shouldDrawButtonAsDown)
+
+    if (!button.isEnabled())
+        baseColour = baseColour.withMultipliedAlpha(0.32f);
+    else if (shouldDrawButtonAsDown)
         baseColour = AppColours::buttonPressed;
     else if (shouldDrawButtonAsHighlighted)
         baseColour = AppColours::buttonHover;
@@ -342,4 +344,12 @@ void AppLookAndFeel::drawPopupMenuItem(juce::Graphics& g, const juce::Rectangle<
             g.drawText(shortcutKeyText, textArea, juce::Justification::centredRight);
         }
     }
+}
+
+int AppLookAndFeel::getAlertBoxWindowFlags()
+{
+    return juce::ComponentPeer::windowHasTitleBar
+         | juce::ComponentPeer::windowHasCloseButton
+         | juce::ComponentPeer::windowHasDropShadow
+         | juce::ComponentPeer::windowAppearsOnTaskbar;
 }

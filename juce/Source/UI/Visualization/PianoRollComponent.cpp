@@ -432,7 +432,7 @@ void PianoRollComponent::updateTrackList()
     int numTracks = trackColors.size();
     if (trackSelector.getNumItems() == numTracks + 1) return;
     
-    trackSelector.clear();
+    trackSelector.clear(juce::dontSendNotification);
     trackSelector.addItem("All Tracks", 1);
     
     auto mixerNode = projectState ? projectState->getMixerNode() : juce::ValueTree();
@@ -1242,6 +1242,19 @@ void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
     {
         clickStartTime = juce::Time::currentTimeMillis();
 
+        // Top time ruler: click & drag to scrub playhead directly
+        const int rulerHeight = getEffectiveRulerHeight();
+        if (!embeddedMode && rulerHeight > 0 && event.y <= rulerHeight && event.x > getEffectiveKeyWidth())
+        {
+            isScrubbingRuler = true;
+            double time = juce::jmax(0.0, xToTime(event.position.x));
+            playheadPosition = time;
+            audioEngine.setPlaybackPosition(time);
+            listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, time);
+            repaint();
+            return;
+        }
+
         // Piano keys area: audition the clicked note.
         if (event.x <= getEffectiveKeyWidth())
         {
@@ -1355,6 +1368,16 @@ void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
 
 void PianoRollComponent::mouseDrag(const juce::MouseEvent& event)
 {
+    if (isScrubbingRuler)
+    {
+        double time = juce::jmax(0.0, xToTime(event.position.x));
+        playheadPosition = time;
+        audioEngine.setPlaybackPosition(time);
+        listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, time);
+        repaint();
+        return;
+    }
+
     if (isDraggingTrackSelector)
     {
         const int deltaX = event.x - trackSelectorDragStartX;
@@ -1548,6 +1571,12 @@ void PianoRollComponent::mouseDrag(const juce::MouseEvent& event)
 
 void PianoRollComponent::mouseUp(const juce::MouseEvent& event)
 {
+    if (isScrubbingRuler)
+    {
+        isScrubbingRuler = false;
+        return;
+    }
+
     if (isDraggingTrackSelector)
     {
         isDraggingTrackSelector = false;
@@ -1557,6 +1586,14 @@ void PianoRollComponent::mouseUp(const juce::MouseEvent& event)
     if (isSelecting)
     {
         isSelecting = false;
+        const bool wasSimpleClick = event.position.getDistanceFrom(dragStartPos) < 4.0f;
+        if (wasSimpleClick && event.x > getEffectiveKeyWidth() && selectedNotes.isEmpty())
+        {
+            double time = juce::jmax(0.0, xToTime(event.position.x));
+            playheadPosition = time;
+            audioEngine.setPlaybackPosition(time);
+            listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, time);
+        }
         repaint();
     }
     else if (!isMoving && !isResizing && !isDragging)
@@ -1564,9 +1601,11 @@ void PianoRollComponent::mouseUp(const juce::MouseEvent& event)
         // Simple click on empty space -> Seek
         if (event.x > getEffectiveKeyWidth() && selectedNotes.isEmpty())
         {
-            double time = xToTime(event.position.x);
+            double time = juce::jmax(0.0, xToTime(event.position.x));
+            playheadPosition = time;
             audioEngine.setPlaybackPosition(time);
             listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, time);
+            repaint();
         }
     }
     
@@ -1710,16 +1749,35 @@ void PianoRollComponent::mouseExit(const juce::MouseEvent& /*event*/)
 }
 
 //==============================================================================
-void PianoRollComponent::transportStateChanged(mmg::AudioEngine::TransportState /*newState*/) {}
+void PianoRollComponent::transportStateChanged(mmg::AudioEngine::TransportState newState)
+{
+    juce::Component::SafePointer<PianoRollComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, newState]() {
+        if (safeThis == nullptr)
+            return;
+        if (newState == mmg::AudioEngine::TransportState::Stopped)
+            safeThis->playheadPosition = 0.0;
+        else
+            safeThis->playheadPosition = safeThis->audioEngine.getPlaybackPosition();
+        safeThis->repaint();
+    });
+}
 
 void PianoRollComponent::playbackPositionChanged(double positionSeconds)
 {
     playheadPosition = positionSeconds;
-    juce::MessageManager::callAsync([this]() { repaint(); });
+    juce::Component::SafePointer<PianoRollComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]() {
+        if (safeThis != nullptr)
+            safeThis->repaint();
+    });
 }
 
 void PianoRollComponent::timerCallback()
 {
+    if (!isShowing())
+        return;
+
     if (audioEngine.isPlaying())
     {
         playheadPosition = audioEngine.getPlaybackPosition();

@@ -124,7 +124,7 @@ void GenreSelector::loadFromJSON(const juce::String& json)
     
     genres.clear();
     genreOrder.clear();
-    genreCombo.clear();
+    genreCombo.clear(juce::dontSendNotification);
     
     // Parse genres from manifest
     auto genresObj = parsed.getProperty("genres", juce::var());
@@ -160,7 +160,7 @@ void GenreSelector::loadDefaults()
 {
     genres.clear();
     genreOrder.clear();
-    genreCombo.clear();
+    genreCombo.clear(juce::dontSendNotification);
     
     // Hardcoded defaults matching genres.json
     struct DefaultGenre {

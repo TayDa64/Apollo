@@ -220,14 +220,63 @@ namespace UI
         }
     }
 
-    void MixerComponent::valueTreeChildAdded(juce::ValueTree& parentTree, juce::ValueTree& childWhichHasBeenAdded) {}
-    void MixerComponent::valueTreeChildRemoved(juce::ValueTree& parentTree, juce::ValueTree& childWhichHasBeenRemoved, int indexFromWhichChildWasRemoved) {}
+    void MixerComponent::valueTreeChildAdded(juce::ValueTree& /*parentTree*/, juce::ValueTree& childWhichHasBeenAdded)
+    {
+        if (childWhichHasBeenAdded.hasType(Project::IDs::TRACK) && projectState != nullptr)
+        {
+            juce::Component::SafePointer<MixerComponent> safeThis(this);
+            juce::MessageManager::callAsync([safeThis]() {
+                if (safeThis == nullptr || safeThis->projectState == nullptr)
+                    return;
+                juce::StringArray names;
+                auto mixerNode = safeThis->projectState->getMixerNode();
+                for (const auto& child : mixerNode)
+                    if (child.hasType(Project::IDs::TRACK))
+                        names.add(child.getProperty(Project::IDs::name).toString());
+                if (!names.isEmpty())
+                    safeThis->setTracks(names);
+            });
+        }
+    }
+
+    void MixerComponent::valueTreeChildRemoved(juce::ValueTree& /*parentTree*/, juce::ValueTree& childWhichHasBeenRemoved, int /*indexFromWhichChildWasRemoved*/)
+    {
+        if (childWhichHasBeenRemoved.hasType(Project::IDs::TRACK) && projectState != nullptr)
+        {
+            juce::Component::SafePointer<MixerComponent> safeThis(this);
+            juce::MessageManager::callAsync([safeThis]() {
+                if (safeThis == nullptr || safeThis->projectState == nullptr)
+                    return;
+                juce::StringArray names;
+                auto mixerNode = safeThis->projectState->getMixerNode();
+                for (const auto& child : mixerNode)
+                    if (child.hasType(Project::IDs::TRACK))
+                        names.add(child.getProperty(Project::IDs::name).toString());
+                if (!names.isEmpty())
+                    safeThis->setTracks(names);
+            });
+        }
+    }
     void MixerComponent::valueTreeChildOrderChanged(juce::ValueTree& parentTreeWhichHasChanged, int oldIndex, int newIndex) {}
     void MixerComponent::valueTreeParentChanged(juce::ValueTree& treeWhoseParentHasChanged) {}
 
     void MixerComponent::setAudioEngine(mmg::AudioEngine* engine)
     {
         audioEngine = engine;
+
+        if (masterStrip && audioEngine != nullptr)
+        {
+            masterStrip->getVolumeSlider().setValue(audioEngine->getMasterGain(), juce::dontSendNotification);
+            masterStrip->getVolumeSlider().onValueChange = [this]() {
+                if (audioEngine != nullptr && masterStrip != nullptr)
+                    audioEngine->setMasterGain((float)masterStrip->getVolumeSlider().getValue());
+            };
+            masterStrip->getMuteButton().setToggleState(audioEngine->isMasterMuted(), juce::dontSendNotification);
+            masterStrip->getMuteButton().onClick = [this]() {
+                if (audioEngine != nullptr && masterStrip != nullptr)
+                    audioEngine->setMasterMuted(masterStrip->getMuteButton().getToggleState());
+            };
+        }
         
         if (audioEngine != nullptr)
             startTimerHz(30); // 30 Hz meter polling — matches industry standard
@@ -237,7 +286,7 @@ namespace UI
 
     void MixerComponent::timerCallback()
     {
-        if (audioEngine == nullptr)
+        if (audioEngine == nullptr || !isShowing())
             return;
         
         // Check for solo state to zero non-soloed tracks

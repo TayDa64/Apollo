@@ -41,6 +41,95 @@ namespace Project
                 return names[program];
             return "GM Program " + juce::String(program);
         }
+
+        juce::String prettifyInstrumentToken(const juce::String& raw)
+        {
+            const auto trimmed = raw.trim();
+            if (trimmed.isEmpty())
+                return {};
+
+            const auto lower = trimmed.toLowerCase();
+            if (lower == "masenqo" || lower == "masinko") return "Masenqo";
+            if (lower == "krar") return "Krar";
+            if (lower == "washint") return "Washint";
+            if (lower == "kebero") return "Kebero";
+            if (lower == "begena") return "Begena";
+            if (lower == "atamo") return "Atamo";
+            if (lower == "rhodes") return "Rhodes";
+            if (lower == "epiano" || lower == "e_piano") return "Electric Piano";
+            if (lower == "808" || lower == "808_bass") return "808 Bass";
+            if (lower == "synth_lead") return "Synth Lead";
+            if (lower == "synth_bass") return "Synth Bass";
+
+            auto tokens = juce::StringArray::fromTokens(trimmed.replaceCharacter('_', ' '), " ", "");
+            juce::StringArray titled;
+            for (const auto& tok : tokens)
+            {
+                if (tok.isEmpty())
+                    continue;
+                titled.add(tok.substring(0, 1).toUpperCase() + tok.substring(1));
+            }
+            return titled.joinIntoString(" ");
+        }
+
+        struct ImportedTrackIdentity
+        {
+            juce::String displayTrackName;
+            juce::String instrumentDisplayName;
+            juce::String instrumentId;
+        };
+
+        ImportedTrackIdentity parseImportedTrackIdentity(const juce::String& rawTrackName,
+                                                         int firstProgram,
+                                                         bool isDrumChannel)
+        {
+            ImportedTrackIdentity result;
+
+            // Strip trailing bracketed cue/style tags like "[driving_raga_plucks]"
+            juce::String cleaned = rawTrackName.trim();
+            const int bracketPos = cleaned.indexOfChar('[');
+            if (bracketPos > 0)
+                cleaned = cleaned.substring(0, bracketPos).trim();
+
+            juce::String role;
+            juce::String namedInstrument;
+            const int colonPos = cleaned.indexOfChar(':');
+            if (colonPos > 0)
+            {
+                role = cleaned.substring(0, colonPos).trim();
+                namedInstrument = prettifyInstrumentToken(cleaned.substring(colonPos + 1));
+            }
+
+            if (namedInstrument.isNotEmpty())
+            {
+                if (role.isNotEmpty() && !namedInstrument.equalsIgnoreCase(role))
+                    result.displayTrackName = namedInstrument + " (" + role + ")";
+                else
+                    result.displayTrackName = namedInstrument;
+
+                // Keep the true generated instrument identity (e.g. Masenqo, Krar, Washint, Kebero)
+                // rather than misleading GM fallback names (e.g. Shanai / Tinkle Bell / Fiddle).
+                result.instrumentDisplayName = namedInstrument;
+                result.instrumentId = (firstProgram >= 0)
+                    ? ("gm_program:" + juce::String(firstProgram))
+                    : (isDrumChannel ? juce::String("gm_program:drums")
+                                     : ("gm_program:" + namedInstrument.toLowerCase().replaceCharacter(' ', '_')));
+                return result;
+            }
+
+            result.displayTrackName = cleaned.isNotEmpty() ? cleaned : rawTrackName;
+            if (firstProgram >= 0)
+            {
+                result.instrumentDisplayName = gmProgramDisplayName(firstProgram);
+                result.instrumentId = "gm_program:" + juce::String(firstProgram);
+            }
+            else if (isDrumChannel)
+            {
+                result.instrumentDisplayName = "Drums";
+                result.instrumentId = "gm_program:drums";
+            }
+            return result;
+        }
     }
 
     ProjectState::ProjectState()
@@ -782,17 +871,24 @@ namespace Project
 
                 int firstProgram = -1;
                 int trackNoteCount = 0;
+                bool isDrumChannel = false;
                 for (int i = 0; i < seq.getNumEvents(); ++i)
                 {
                     auto* ev = seq.getEventPointer(i);
                     if (firstProgram < 0 && ev->message.isProgramChange())
                         firstProgram = ev->message.getProgramChangeNumber();
                     if (ev->message.isNoteOn())
+                    {
                         ++trackNoteCount;
+                        if (ev->message.getChannel() == 10)
+                            isDrumChannel = true;
+                    }
                 }
 
                 if (trackNoteCount <= 0)
                     continue;
+
+                const auto identity = parseImportedTrackIdentity(trackName, firstProgram, isDrumChannel);
 
                 // Store note-bearing track names/program identity in the MIXER node for persistence.
                 auto mixerNode = getMixerNode();
@@ -817,14 +913,14 @@ namespace Project
                     }
 
                     ensureTrackDefaults(trackNode);
-                    trackNode.setProperty(IDs::name, trackName, &undoManager);
+                    trackNode.setProperty(IDs::name, identity.displayTrackName, &undoManager);
                     trackNode.setProperty(IDs::midiSourceTrackIndex, t, &undoManager);
                     if (firstProgram >= 0)
-                    {
                         trackNode.setProperty(IDs::midiProgram, firstProgram, &undoManager);
-                        trackNode.setProperty(IDs::midiInstrumentName, gmProgramDisplayName(firstProgram), &undoManager);
-                        trackNode.setProperty(IDs::instrumentId, "gm_program:" + juce::String(firstProgram), &undoManager);
-                    }
+                    if (identity.instrumentDisplayName.isNotEmpty())
+                        trackNode.setProperty(IDs::midiInstrumentName, identity.instrumentDisplayName, &undoManager);
+                    if (identity.instrumentId.isNotEmpty())
+                        trackNode.setProperty(IDs::instrumentId, identity.instrumentId, &undoManager);
                 }
 
                 for (int i = 0; i < seq.getNumEvents(); ++i)

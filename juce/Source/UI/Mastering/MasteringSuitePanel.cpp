@@ -1663,7 +1663,7 @@ StemSeparationPanel::StemSeparationPanel()
     backendCombo.setColour(juce::ComboBox::backgroundColourId, AppColours::inputBg);
     backendCombo.onChange = [this]() {
         // Update model options based on backend
-        modelCombo.clear();
+        modelCombo.clear(juce::dontSendNotification);
         if (backendCombo.getSelectedId() == 1) // Demucs
         {
             modelCombo.addItem("htdemucs (4-stem)", 1);

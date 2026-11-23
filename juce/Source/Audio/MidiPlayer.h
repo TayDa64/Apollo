@@ -206,6 +206,7 @@ private:
     bool midiLoaded { false };
     
     // Playback state
+    mutable juce::CriticalSection playbackLock;
     std::atomic<bool> playing { false };
     double currentPositionSeconds { 0.0 };
     int currentEventIndex { 0 };

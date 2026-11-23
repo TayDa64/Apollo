@@ -82,7 +82,9 @@ private:
 class ArrangementView : public juce::Component,
                         public TrackListComponent::Listener,
                         public juce::ValueTree::Listener,
-                        public juce::ScrollBar::Listener
+                        public juce::ScrollBar::Listener,
+                        public mmg::AudioEngine::Listener,
+                        private juce::Timer
 {
 public:
     ArrangementView(mmg::AudioEngine& engine);
@@ -147,10 +149,16 @@ public:
     
     //==============================================================================
     void paint(juce::Graphics& g) override;
-    void paintOverChildren(juce::Graphics& g) override;  // Draw unified grid lines
+    void paintOverChildren(juce::Graphics& g) override;  // Draw unified grid lines and playhead
     void resized() override;
     void mouseWheelMove(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel) override;
     void mouseDown(const juce::MouseEvent& event) override;
+    void mouseDrag(const juce::MouseEvent& event) override;
+    void mouseUp(const juce::MouseEvent& event) override;
+
+    // AudioEngine::Listener
+    void transportStateChanged(mmg::AudioEngine::TransportState newState) override;
+    void playbackPositionChanged(double positionSeconds) override;
     
     // TrackListComponent::Listener
     void trackSelectionChanged(int trackIndex) override;
@@ -198,6 +206,12 @@ private:
     
     // Scroll synchronization flag to prevent feedback loops
     bool isSyncingScroll = false;
+
+    // Playhead tracking & scrubbing
+    double playheadPosition = 0.0;
+    bool isScrubbingPlayhead = false;
+    void seekFromRulerX(float x);
+    void timerCallback() override;
     
     // Splitter for resizable track list
     juce::StretchableLayoutManager layoutManager;

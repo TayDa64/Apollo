@@ -153,12 +153,20 @@ ArrangementView::ArrangementView(mmg::AudioEngine& engine)
     lanesViewport.getHorizontalScrollBar().addListener(this);
     trackList.getViewport().getVerticalScrollBar().addListener(this);
     
+    // Listen to AudioEngine transport/position for playhead sync
+    audioEngine.addListener(this);
+    playheadPosition = audioEngine.getPlaybackPosition();
+    startTimerHz(30);
+
     // Create initial track lanes
     syncTrackLanes();
 }
 
 ArrangementView::~ArrangementView()
 {
+    stopTimer();
+    audioEngine.removeListener(this);
+
     // Remove scroll bar listeners
     lanesViewport.getVerticalScrollBar().removeListener(this);
     lanesViewport.getHorizontalScrollBar().removeListener(this);
@@ -260,23 +268,17 @@ void ArrangementView::paint(juce::Graphics& g)
     
     // Draw timeline ruler at top
     auto rulerBounds = getLocalBounds().removeFromTop(rulerHeight);
-    rulerBounds.removeFromLeft(trackListWidth);
+    auto headerCorner = rulerBounds.removeFromLeft(trackListWidth);
+    g.setColour(ThemeManager::getSurface());
+    g.fillRect(headerCorner);
+    g.setColour(ThemeManager::getCurrentScheme().outline);
+    g.drawLine((float)headerCorner.getX(), (float)headerCorner.getBottom(),
+               (float)headerCorner.getRight(), (float)headerCorner.getBottom());
+    g.setColour(ThemeManager::getCurrentScheme().textSecondary);
+    g.setFont(11.0f);
+    g.drawText("TIMELINE", headerCorner.reduced(8, 0), juce::Justification::centredLeft);
+
     drawTimelineRuler(g, rulerBounds);
-    
-    // Debug: Show total notes in ProjectState
-    if (projectState)
-    {
-        auto notesNode = projectState->getState().getChildWithName(Project::IDs::NOTES);
-        int totalNotes = notesNode.isValid() ? notesNode.getNumChildren() : -1;
-        juce::String nodeStatus = notesNode.isValid() ? "valid" : "INVALID";
-        
-        // Show notes count and last import stats
-        g.setColour(juce::Colours::yellow);
-        g.setFont(10.0f);
-        g.drawText("NOTES: " + juce::String(totalNotes) + " | " + projectState->getLastImportStats(), 
-                   rulerBounds.withX(trackListWidth + 10).withWidth(500), 
-                   juce::Justification::centredLeft);
-    }
     
     // Draw focus mode indicator
     if (hasFocusedTrack())
@@ -327,6 +329,89 @@ void ArrangementView::mouseDown(const juce::MouseEvent& event)
     if (event.mods.isPopupMenu())
     {
         showContextMenu(event);
+        return;
+    }
+
+    // Left-click in the timeline ruler scrubs the playhead immediately
+    if (event.mods.isLeftButtonDown() && event.y <= rulerHeight && event.x >= trackListWidth)
+    {
+        isScrubbingPlayhead = true;
+        seekFromRulerX(event.position.x);
+    }
+}
+
+void ArrangementView::mouseDrag(const juce::MouseEvent& event)
+{
+    if (isScrubbingPlayhead)
+        seekFromRulerX(event.position.x);
+}
+
+void ArrangementView::mouseUp(const juce::MouseEvent& /*event*/)
+{
+    if (isScrubbingPlayhead)
+    {
+        isScrubbingPlayhead = false;
+        repaint();
+    }
+}
+
+void ArrangementView::seekFromRulerX(float x)
+{
+    const float pixelsPerSecond = 100.0f * hZoom;
+    if (pixelsPerSecond <= 0.0f)
+        return;
+
+    const int viewportScrollX = lanesViewport.getViewPositionX();
+    double timeSeconds = ((double)(x - (float)trackListWidth) + (double)viewportScrollX) / (double)pixelsPerSecond;
+    timeSeconds = juce::jmax(0.0, timeSeconds);
+
+    const double totalDuration = audioEngine.getTotalDuration();
+    if (totalDuration > 0.0)
+        timeSeconds = juce::jmin(timeSeconds, totalDuration);
+
+    playheadPosition = timeSeconds;
+    audioEngine.setPlaybackPosition(timeSeconds);
+    repaint();
+}
+
+void ArrangementView::transportStateChanged(mmg::AudioEngine::TransportState newState)
+{
+    juce::Component::SafePointer<ArrangementView> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, newState]() {
+        if (safeThis == nullptr)
+            return;
+        if (newState == mmg::AudioEngine::TransportState::Stopped)
+            safeThis->playheadPosition = 0.0;
+        else
+            safeThis->playheadPosition = safeThis->audioEngine.getPlaybackPosition();
+        safeThis->repaint();
+    });
+}
+
+void ArrangementView::playbackPositionChanged(double positionSeconds)
+{
+    juce::Component::SafePointer<ArrangementView> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, positionSeconds]() {
+        if (safeThis == nullptr)
+            return;
+        safeThis->playheadPosition = positionSeconds;
+        safeThis->repaint();
+    });
+}
+
+void ArrangementView::timerCallback()
+{
+    if (!isShowing())
+        return;
+
+    if (audioEngine.isPlaying() && !isScrubbingPlayhead)
+    {
+        const double pos = audioEngine.getPlaybackPosition();
+        if (std::abs(pos - playheadPosition) > 0.005)
+        {
+            playheadPosition = pos;
+            repaint();
+        }
     }
 }
 
@@ -788,6 +873,56 @@ void ArrangementView::paintOverChildren(juce::Graphics& g)
             // Subdivision line - very light, only through lanes
             g.setColour(ThemeManager::getCurrentScheme().outline.withAlpha(0.12f));
             g.drawVerticalLine((int)x, (float)rulerHeight, (float)lanesBottom);
+        }
+    }
+
+    // Draw playhead handle in ruler + full-height vertical playhead line across all track lanes
+    {
+        const float playheadX = (float)gridArea.getX() + (float)(playheadPosition * pixelsPerSecond) - (float)viewportScrollX;
+        if (playheadX >= (float)gridArea.getX() - 8.0f && playheadX <= (float)gridArea.getRight() + 8.0f)
+        {
+            juce::Graphics::ScopedSaveState clipState(g);
+            g.reduceClipRegion(gridArea);
+
+            const auto accent = ThemeManager::getCurrentScheme().accent;
+
+            // Vertical playhead line extending from ruler down through all lanes
+            g.setColour(accent);
+            g.drawLine(playheadX, (float)rulerTop + 10.0f, playheadX, (float)lanesBottom, 2.0f);
+
+            // Draggable playhead cap/triangle at top of ruler
+            juce::Path handle;
+            handle.startNewSubPath(playheadX - 7.0f, (float)rulerTop + 1.0f);
+            handle.lineTo(playheadX + 7.0f, (float)rulerTop + 1.0f);
+            handle.lineTo(playheadX + 7.0f, (float)rulerTop + 8.0f);
+            handle.lineTo(playheadX, (float)rulerTop + 15.0f);
+            handle.lineTo(playheadX - 7.0f, (float)rulerTop + 8.0f);
+            handle.closeSubPath();
+
+            g.setColour(accent);
+            g.fillPath(handle);
+            g.setColour(juce::Colours::white.withAlpha(0.85f));
+            g.strokePath(handle, juce::PathStrokeType(1.0f));
+
+            // Compact time pill while scrubbing
+            if (isScrubbingPlayhead)
+            {
+                const int secs = juce::jmax(0, (int)playheadPosition);
+                const juce::String pill = juce::String(secs / 60) + ":" + juce::String(secs % 60).paddedLeft('0', 2);
+                const int pillW = 42;
+                const int pillH = 16;
+                int pillX = (int)playheadX + 10;
+                if (pillX + pillW > gridArea.getRight() - 4)
+                    pillX = (int)playheadX - pillW - 10;
+                juce::Rectangle<int> pillRect(pillX, rulerTop + 4, pillW, pillH);
+                g.setColour(ThemeManager::getSurface().brighter(0.15f));
+                g.fillRoundedRectangle(pillRect.toFloat(), 4.0f);
+                g.setColour(accent);
+                g.drawRoundedRectangle(pillRect.toFloat(), 4.0f, 1.0f);
+                g.setColour(ThemeManager::getCurrentScheme().text);
+                g.setFont(10.0f);
+                g.drawText(pill, pillRect, juce::Justification::centred);
+            }
         }
     }
 }

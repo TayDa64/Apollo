@@ -9,6 +9,7 @@
 */
 
 #include "MainComponent.h"
+#include "UI/GenerationSummaryDialog.h"
 #include "UI/Theme/ColourScheme.h"
 #include "UI/Theme/LayoutConstants.h"
 
@@ -326,31 +327,96 @@ std::vector<juce::String> preferredCategoriesForTrack(const juce::String& trackN
     return { "synth", "keys", "pad", "strings", "brass", "bass" };
 }
 
+juce::var findMetadataEntryForMidi(const juce::File& midiFile)
+{
+    auto metadataFile = midiFile.getParentDirectory().getChildFile("project_metadata.json");
+    if (!metadataFile.existsAsFile())
+        return {};
+
+    auto json = juce::JSON::parse(metadataFile);
+    auto* obj = json.getDynamicObject();
+    if (obj == nullptr)
+        return {};
+
+    auto matchesMidi = [&midiFile](const juce::var& entry) -> bool {
+        if (auto* entryObj = entry.getDynamicObject())
+        {
+            auto outputs = entryObj->getProperty("outputs");
+            if (auto* outputsObj = outputs.getDynamicObject())
+            {
+                auto midiRel = outputsObj->getProperty("midi").toString();
+                if (midiRel.isNotEmpty() && midiFile.getFileName().equalsIgnoreCase(juce::File(midiRel).getFileName()))
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    auto current = obj->getProperty("current");
+    if (matchesMidi(current))
+        return current;
+
+    auto history = obj->getProperty("history");
+    if (auto* arr = history.getArray())
+    {
+        for (int i = arr->size() - 1; i >= 0; --i)
+        {
+            if (matchesMidi((*arr)[i]))
+                return (*arr)[i];
+        }
+    }
+
+    return {};
+}
+
 juce::var loadGeneratedOutputPropertyForCurrentMidi(const juce::String& midiPath,
                                                     const juce::String& propertyName)
 {
     if (midiPath.isEmpty())
         return {};
 
-    auto midiFile = juce::File(midiPath);
-    auto metadataFile = midiFile.getParentDirectory().getChildFile("project_metadata.json");
-    if (!metadataFile.existsAsFile())
+    auto entry = findMetadataEntryForMidi(juce::File(midiPath));
+    if (auto* entryObj = entry.getDynamicObject())
+    {
+        auto outputs = entryObj->getProperty("outputs");
+        if (auto* outputsObj = outputs.getDynamicObject())
+            return outputsObj->getProperty(juce::Identifier(propertyName));
+    }
+
+    return {};
+}
+
+juce::File findSiblingMasteredAudioForMidi(const juce::File& midiFile)
+{
+    if (!midiFile.existsAsFile())
         return {};
 
-    auto json = juce::JSON::parse(metadataFile);
-    if (auto* obj = json.getDynamicObject())
+    // 1. Check project_metadata.json outputs.audio first
+    auto entry = findMetadataEntryForMidi(midiFile);
+    if (auto* entryObj = entry.getDynamicObject())
     {
-        auto current = obj->getProperty("current");
-        if (auto* currentObj = current.getDynamicObject())
+        auto outputs = entryObj->getProperty("outputs");
+        if (auto* outputsObj = outputs.getDynamicObject())
         {
-            auto outputs = currentObj->getProperty("outputs");
-            if (auto* outputsObj = outputs.getDynamicObject())
+            auto audioRel = outputsObj->getProperty("audio").toString().trim();
+            if (audioRel.isNotEmpty())
             {
-                auto midiRel = outputsObj->getProperty("midi").toString();
-                if (midiRel.isNotEmpty() && midiFile.getFileName() == juce::File(midiRel).getFileName())
-                    return outputsObj->getProperty(juce::Identifier(propertyName));
+                juce::File direct(audioRel);
+                if (direct.existsAsFile())
+                    return direct;
+                auto inSameDir = midiFile.getParentDirectory().getChildFile(juce::File(audioRel).getFileName());
+                if (inSameDir.existsAsFile())
+                    return inSameDir;
             }
         }
+    }
+
+    // 2. Fall back to sibling audio file sharing the exact same basename
+    for (const auto* ext : { ".wav", ".wave", ".flac", ".aiff", ".aif" })
+    {
+        auto candidate = midiFile.withFileExtension(ext);
+        if (candidate.existsAsFile())
+            return candidate;
     }
 
     return {};
@@ -1076,6 +1142,19 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
     // Create UI components
     transportBar = std::make_unique<TransportComponent>(appState, audioEngine);
     transportBar->addListener(this);  // Listen for Tools menu
+    transportBar->setToolActiveProvider([this](int toolId) -> bool {
+        switch (toolId)
+        {
+            case 1: return instrumentsWindow != nullptr && instrumentsWindow->isVisible();
+            case 2: return bottomPanelVisible && currentBottomTool == 2;
+            case 3: return expansionsWindow != nullptr && expansionsWindow->isVisible();
+            case 4: return bottomPanelVisible && currentBottomTool == 4;
+            case 5: return bottomPanelVisible && currentBottomTool == 5;
+            case 6: return controlsWindow != nullptr && controlsWindow->isVisible();
+            case 7: return masteringWindow != nullptr && masteringWindow->isVisible();
+            default: return false;
+        }
+    });
     transportBar->setVisible(true);
     addAndMakeVisible(*transportBar);
     
@@ -1147,6 +1226,7 @@ MainComponent::~MainComponent()
     instrumentsWindow.reset();
     expansionsWindow.reset();
     controlsWindow.reset();
+    masteringWindow.reset();
     
     // Send graceful shutdown to Python server before cleaning up
     stopPythonServer();
@@ -1549,9 +1629,8 @@ void MainComponent::setupBottomPanel()
     
     // FX Chain Panel - shown in bottom panel when triggered
     fxChainPanel = std::make_unique<FXChainPanel>();
-    fxChainPanel->setVisible(false);
     fxChainPanel->setProjectState(&appState.getProjectState());
-    addAndMakeVisible(*fxChainPanel);
+    addChildComponent(*fxChainPanel);
     
     // Expansion Browser Panel - will be shown in floating window
     expansionBrowser = std::make_unique<ExpansionBrowserPanel>();
@@ -1559,7 +1638,6 @@ void MainComponent::setupBottomPanel()
     
     // Mixer Component - shown in bottom panel when triggered
     mixerComponent = std::make_unique<UI::MixerComponent>();
-    mixerComponent->setVisible(false);
     mixerComponent->bindToProject(appState.getProjectState());
     mixerComponent->setAudioEngine(&audioEngine);
     
@@ -1577,12 +1655,11 @@ void MainComponent::setupBottomPanel()
             trackNames.add("Track " + juce::String(i + 1));
     }
     mixerComponent->setTracks(trackNames);
-    addAndMakeVisible(*mixerComponent);
+    addChildComponent(*mixerComponent);
     
     // Take Lane Panel - shown in bottom panel when triggered
     takeLanePanel = std::make_unique<TakeLanePanel>();
-    takeLanePanel->setVisible(false);
-    addAndMakeVisible(*takeLanePanel);
+    addChildComponent(*takeLanePanel);
     
     // Now add listeners AFTER all components are created
     genreSelector->addListener(this);
@@ -1606,7 +1683,8 @@ void MainComponent::toolsMenuItemSelected(int itemId)
 
 void MainComponent::showToolWindow(int toolId)
 {
-    // 1 = Instruments (floating), 2 = FX Chain (bottom), 3 = Expansions (floating), 4 = Mixer (bottom), 5 = Takes (bottom)
+    // 1 = Instruments (floating), 2 = FX Chain (bottom), 3 = Expansions (floating),
+    // 4 = Mixer (bottom), 5 = Takes (bottom), 6 = Controls (floating), 7 = Mastering Suite (floating)
     
     switch (toolId)
     {
@@ -1618,11 +1696,8 @@ void MainComponent::showToolWindow(int toolId)
                     "Instruments",
                     AppColours::background,
                     instrumentBrowser.get());
-                instrumentsWindow->setResizable(true, false);
-                instrumentsWindow->centreWithSize(600, 500);
             }
-            instrumentsWindow->setVisible(true);
-            instrumentsWindow->toFront(true);
+            instrumentsWindow->present(600, 500, this);
             
             // Request data if needed
             if (instrumentBrowser)
@@ -1656,11 +1731,8 @@ void MainComponent::showToolWindow(int toolId)
                     "Expansions",
                     AppColours::background,
                     expansionBrowser.get());
-                expansionsWindow->setResizable(true, false);
-                expansionsWindow->centreWithSize(700, 500);
             }
-            expansionsWindow->setVisible(true);
-            expansionsWindow->toFront(true);
+            expansionsWindow->present(700, 500, this);
             
             // Request expansion list
             if (expansionBrowser)
@@ -1678,8 +1750,7 @@ void MainComponent::showToolWindow(int toolId)
             }
 
             updateControlsNextOverridesUi();
-            controlsWindow->setVisible(true);
-            controlsWindow->toFront(true);
+            controlsWindow->present(this);
             break;
         }
         
@@ -1733,11 +1804,8 @@ void MainComponent::showToolWindow(int toolId)
                     "Mastering Suite",
                     AppColours::background,
                     masteringSuitePanel.get());
-                masteringWindow->setResizable(true, false);
-                masteringWindow->centreWithSize(900, 700);
             }
-            masteringWindow->setVisible(true);
-            masteringWindow->toFront(true);
+            masteringWindow->present(900, 680, this);
             break;
         }
     }
@@ -2415,67 +2483,14 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
             }
         }
         
-        // Show compact completion summary and lightweight output actions.
+        // Show compact, monitor-clamped completion summary with Close button, X button, Escape, and click-away dismissal.
         // Full diagnostics are kept in the persistent Last Generation banner/status.
-        juce::String message = "Generation complete.\n\n";
-        message += "Details are shown in the Last Generation banner.\n";
-        message += "Use the actions below to open or reveal generated files.\n\n";
-        if (result.audioPath.isNotEmpty())
-            message += "Audio: " + juce::File(result.audioPath).getFileName() + "\n";
-        if (result.midiPath.isNotEmpty())
-            message += "MIDI: " + juce::File(result.midiPath).getFileName() + "\n";
-        if (result.duration > 0.0)
-            message += "Duration: " + juce::String(result.duration, 1) + "s\n";
-        if (result.orchestralStagePresetResolved.isNotEmpty())
-            message += "Stage: " + result.orchestralStagePresetResolved + "\n";
-        message += "Recent Files updated.";
-
-        juce::StringArray actions;
-        auto options = juce::MessageBoxOptions()
-            .withIconType(juce::MessageBoxIconType::InfoIcon)
-            .withTitle("Generation Summary")
-            .withMessage(message);
-
-        if (result.audioPath.isNotEmpty() && juce::File(result.audioPath).existsAsFile())
-        {
-            actions.add("open_audio");
-            options = options.withButton("Open Audio");
-        }
-
-        juce::File revealTarget(result.audioPath.isNotEmpty() ? result.audioPath : result.midiPath);
-        if (revealTarget.existsAsFile())
-        {
-            actions.add("reveal_folder");
-            options = options.withButton("Reveal Folder");
-        }
-
-        if (result.midiPath.isNotEmpty() && juce::File(result.midiPath).existsAsFile())
-        {
-            actions.add("open_midi");
-            options = options.withButton("Open MIDI");
-        }
-
-        actions.add("ok");
-        options = options.withButton("Close");
-
-        juce::AlertWindow::showAsync(options, [actions, result](int buttonIndex)
-        {
-            const int actionIndex = buttonIndex - 1;
-            if (actionIndex < 0 || actionIndex >= actions.size())
-                return;
-
-            const auto action = actions[actionIndex];
-            if (action == "open_audio")
-                juce::File(result.audioPath).startAsProcess();
-            else if (action == "open_midi")
-                juce::File(result.midiPath).startAsProcess();
-            else if (action == "reveal_folder")
-            {
-                juce::File target(result.audioPath.isNotEmpty() ? result.audioPath : result.midiPath);
-                if (target.existsAsFile())
-                    target.revealToUser();
-            }
-        });
+        GenerationSummaryDialog::Details summaryDetails;
+        summaryDetails.audioPath = result.audioPath;
+        summaryDetails.midiPath = result.midiPath;
+        summaryDetails.durationSeconds = result.duration;
+        summaryDetails.stagePreset = result.orchestralStagePresetResolved;
+        GenerationSummaryDialog::showAsync(summaryDetails, this);
         
         repaint();
     });
@@ -2837,20 +2852,109 @@ void MainComponent::cancelRequested()
 // VisualizationPanel::Listener
 void MainComponent::fileSelected(const juce::File& file)
 {
+    // Suppress queued ProjectState note-add sync callbacks triggered by VisualizationPanel::loadMidiFile
+    // so they never re-export stripped MIDI back over AudioEngine or clear the mastered WAV reference.
+    suppressProjectMidiSync = true;
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]() {
+        if (safeThis != nullptr)
+            safeThis->suppressProjectMidiSync = false;
+    });
+
     if (file.hasFileExtension(".wav;.wave;.aiff;.aif;.flac;.mp3;.ogg"))
-        currentStatus = "Loaded audio file/reference: " + file.getFileName();
-    else if (file.hasFileExtension(".mid;.midi"))
-        currentStatus = "Loaded dry/unmastered MIDI preview/fallback: " + file.getFileName()
-                        + " (no live FX/mastering)";
-    else
-        currentStatus = "Loaded: " + file.getFileName();
-    
-    // Note: VisualizationPanel already handles loading MIDI files into piano roll
-    // We just update the status here
-    
-    juce::MessageManager::callAsync([this]()
     {
-        repaint();
+        if (audioEngine.loadAudioFile(file))
+        {
+            appState.setOutputFile(file);
+            currentStatus = "Loaded audio file/reference: " + file.getFileName();
+            if (visualizationPanel)
+            {
+                visualizationPanel->setGenerationResultSummary(
+                    "Audio reference",
+                    file.getFileName(),
+                    {},
+                    {},
+                    "Loaded audio file directly from Files");
+            }
+        }
+        else
+        {
+            currentStatus = "Failed to load audio file: " + file.getFileName();
+        }
+    }
+    else if (file.hasFileExtension(".mid;.midi"))
+    {
+        // Hydrate saved metadata from project_metadata.json (current or history)
+        GenerationResult hydrated;
+        hydrated.midiPath = file.getFullPathName();
+        hydrated.genre = currentGenre;
+
+        juce::String rendererBadge;
+        juce::String stageBadge;
+        if (auto entry = findMetadataEntryForMidi(file); auto* entryObj = entry.getDynamicObject())
+        {
+            if (auto parsed = entryObj->getProperty("parsed"); auto* parsedObj = parsed.getDynamicObject())
+            {
+                const auto parsedGenre = parsedObj->getProperty("genre").toString().trim();
+                if (parsedGenre.isNotEmpty())
+                    hydrated.genre = parsedGenre;
+            }
+            if (auto outputs = entryObj->getProperty("outputs"); auto* outputsObj = outputs.getDynamicObject())
+            {
+                hydrated.instrumentsUsed = outputsObj->getProperty("instruments_used");
+                hydrated.instrumentPatches = outputsObj->getProperty("instrument_patches");
+                hydrated.rendererPath = outputsObj->getProperty("renderer_path").toString().trim();
+                hydrated.orchestralStagePresetResolved = outputsObj->getProperty("orchestral_stage_preset_resolved").toString().trim();
+                rendererBadge = compactRendererBadgeText(hydrated.rendererPath);
+                stageBadge = hydrated.orchestralStagePresetResolved;
+            }
+        }
+
+        // Restore sample & patch preview bindings for MIDI fallback
+        applyGeneratedInstrumentSamples(hydrated);
+        applyGeneratedInstrumentPatchSubset(hydrated);
+
+        // Prefer the sibling mastered WAV for authentic playback while keeping MIDI loaded in Arrange/Piano Roll
+        const auto siblingAudio = findSiblingMasteredAudioForMidi(file);
+        if (siblingAudio.existsAsFile() && audioEngine.loadAudioFile(siblingAudio))
+        {
+            appState.setOutputFile(siblingAudio);
+            currentStatus = "Loaded backend mastered reference: " + siblingAudio.getFileNameWithoutExtension();
+            if (visualizationPanel)
+            {
+                visualizationPanel->setGenerationResultSummary(
+                    "Backend mastered reference",
+                    siblingAudio.getFileName(),
+                    rendererBadge,
+                    stageBadge,
+                    "Loaded from Files with original mastered WAV & Arrange tracks");
+            }
+        }
+        else
+        {
+            appState.setOutputFile(file);
+            currentStatus = "Loaded dry/unmastered MIDI preview/fallback: " + file.getFileName()
+                            + " (no live FX/mastering)";
+            if (visualizationPanel)
+            {
+                visualizationPanel->setGenerationResultSummary(
+                    "Dry MIDI fallback",
+                    file.getFileName(),
+                    rendererBadge,
+                    stageBadge,
+                    "No sibling mastered WAV found; playing dry MIDI preview");
+            }
+        }
+    }
+    else
+    {
+        currentStatus = "Loaded: " + file.getFileName();
+    }
+
+    juce::MessageManager::callAsync([safeThis]()
+    {
+        if (safeThis != nullptr)
+            safeThis->repaint();
     });
 }
 

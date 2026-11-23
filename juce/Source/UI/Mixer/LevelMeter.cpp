@@ -24,12 +24,26 @@ namespace UI
 
     void LevelMeter::timerCallback()
     {
+        if (!isShowing())
+            return;
+
+        if (currentLevel <= 0.0005f && currentPeak <= 0.0005f)
+        {
+            if (currentLevel != 0.0f || currentPeak != 0.0f)
+            {
+                currentLevel = 0.0f;
+                currentPeak = 0.0f;
+                repaint();
+            }
+            return;
+        }
+
         // Decay
         currentLevel *= 0.9f; // Simple exponential decay
         currentPeak -= 0.01f; // Linear decay for peak hold
         
-        if (currentLevel < 0.0f) currentLevel = 0.0f;
-        if (currentPeak < 0.0f) currentPeak = 0.0f;
+        if (currentLevel < 0.0005f) currentLevel = 0.0f;
+        if (currentPeak < 0.0005f) currentPeak = 0.0f;
 
         repaint();
     }

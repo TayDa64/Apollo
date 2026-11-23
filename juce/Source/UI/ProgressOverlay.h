@@ -29,6 +29,8 @@ public:
     //==============================================================================
     void paint(juce::Graphics&) override;
     void resized() override;
+    void mouseDown(const juce::MouseEvent& event) override;
+    bool keyPressed(const juce::KeyPress& key) override;
     
     //==============================================================================
     /** Listener for overlay events */
@@ -81,6 +83,7 @@ private:
     float fadeAlpha = 0.0f;
     bool fadingIn = false;
     bool fadingOut = false;
+    bool dismissible = false;
     double startTimeSeconds = 0.0;
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ProgressOverlay)

@@ -10,6 +10,7 @@
 
 #include "AudioSettingsDialog.h"
 #include "Theme/ColourScheme.h"
+#include "WindowUtils.h"
 
 //==============================================================================
 AudioSettingsDialog::AudioSettingsDialog(mmg::AudioEngine& engine)
@@ -139,15 +140,17 @@ void AudioSettingsDialog::resized()
 void AudioSettingsDialog::showDialog(mmg::AudioEngine& engine, juce::Component* parent)
 {
     auto* dialog = new AudioSettingsDialog(engine);
-    
+    auto* anchor = (parent != nullptr) ? parent->getTopLevelComponent() : nullptr;
+
     juce::DialogWindow::LaunchOptions options;
     options.dialogTitle = "Audio Settings";
     options.dialogBackgroundColour = AppColours::background;
     options.content.setOwned(dialog);
-    options.componentToCentreAround = parent;
+    options.componentToCentreAround = anchor;
     options.escapeKeyTriggersCloseButton = true;
     options.useNativeTitleBar = true;
     options.resizable = false;
-    
-    options.launchAsync();
+
+    if (auto* dw = options.launchAsync())
+        WindowUtils::fitAndCentreWindow(*dw, 450, 400, anchor);
 }

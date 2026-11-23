@@ -45,18 +45,26 @@ ProgressOverlay::ProgressOverlay(AppState& state)
     percentLabel.setJustificationType(juce::Justification::centred);
     addAndMakeVisible(percentLabel);
     
-    // Cancel button - more prominent
+    // Cancel / Close button - more prominent
     cancelButton.setColour(juce::TextButton::buttonColourId, AppColours::error);
     cancelButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
     cancelButton.onClick = [this] {
+        if (dismissible)
+        {
+            hide();
+            return;
+        }
+
         // Immediately start hiding and notify listeners
         stepLabel.setText("Cancelling...", juce::dontSendNotification);
         cancelButton.setEnabled(false);
         listeners.call(&Listener::cancelRequested);
         
         // Hide after a brief delay
-        juce::Timer::callAfterDelay(500, [this] {
-            hide();
+        juce::Component::SafePointer<ProgressOverlay> safeThis(this);
+        juce::Timer::callAfterDelay(500, [safeThis] {
+            if (safeThis != nullptr)
+                safeThis->hide();
         });
     };
     addAndMakeVisible(cancelButton);
@@ -150,6 +158,27 @@ void ProgressOverlay::resized()
     cancelButton.setBounds(juce::Rectangle<int>(100, 32).withCentre({ centerX, cardBounds.getBottom() - 35 }));
 }
 
+void ProgressOverlay::mouseDown(const juce::MouseEvent& event)
+{
+    if (!dismissible)
+        return;
+
+    auto bounds = getLocalBounds();
+    auto cardBounds = juce::Rectangle<int>(300, 280).withCentre(bounds.getCentre());
+    if (!cardBounds.contains(event.getPosition()))
+        hide();
+}
+
+bool ProgressOverlay::keyPressed(const juce::KeyPress& key)
+{
+    if (dismissible && key.isKeyCode(juce::KeyPress::escapeKey))
+    {
+        hide();
+        return true;
+    }
+    return false;
+}
+
 //==============================================================================
 void ProgressOverlay::show()
 {
@@ -157,10 +186,13 @@ void ProgressOverlay::show()
     currentStep = "Initializing...";
     currentDetail = "";
     lastProgressSeconds = 0.0;
+    dismissible = false;
     stepLabel.setText(currentStep, juce::dontSendNotification);
     stepLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     detailLabel.setText("", juce::dontSendNotification);
     percentLabel.setText("0%", juce::dontSendNotification);
+    cancelButton.setButtonText("Cancel");
+    cancelButton.setColour(juce::TextButton::buttonColourId, AppColours::error);
     cancelButton.setEnabled(true);
     startTimeSeconds = juce::Time::getCurrentTime().toMilliseconds() / 1000.0;
     
@@ -177,60 +209,86 @@ void ProgressOverlay::hide()
 {
     fadingIn = false;
     fadingOut = true;
+    dismissible = false;
     // Re-enable cancel button for next time
+    cancelButton.setButtonText("Cancel");
+    cancelButton.setColour(juce::TextButton::buttonColourId, AppColours::error);
     cancelButton.setEnabled(true);
 }
 
 //==============================================================================
 void ProgressOverlay::onGenerationStarted()
 {
-    juce::MessageManager::callAsync([this] {
-        show();
+    juce::Component::SafePointer<ProgressOverlay> safeThis(this);
+    juce::MessageManager::callAsync([safeThis] {
+        if (safeThis != nullptr)
+            safeThis->show();
     });
 }
 
 void ProgressOverlay::onGenerationProgress(const GenerationProgress& progress)
 {
-    juce::MessageManager::callAsync([this, progress] {
-        currentProgress = progress.progress;
-        currentStep = progress.stepName.isNotEmpty() ? progress.stepName : "Working...";
-        currentDetail = progress.message;
-        lastProgressSeconds = juce::Time::getCurrentTime().toMilliseconds() / 1000.0;
+    juce::Component::SafePointer<ProgressOverlay> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, progress] {
+        if (safeThis == nullptr)
+            return;
+        safeThis->currentProgress = progress.progress;
+        safeThis->currentStep = progress.stepName.isNotEmpty() ? progress.stepName : "Working...";
+        safeThis->currentDetail = progress.message;
+        safeThis->lastProgressSeconds = juce::Time::getCurrentTime().toMilliseconds() / 1000.0;
         
-        stepLabel.setText(currentStep, juce::dontSendNotification);
-        detailLabel.setText(currentDetail, juce::dontSendNotification);
-        const int pct = (int)(currentProgress * 100.0);
-        percentLabel.setText(juce::String(pct) + "%", juce::dontSendNotification);
-        repaint();
+        safeThis->stepLabel.setText(safeThis->currentStep, juce::dontSendNotification);
+        safeThis->detailLabel.setText(safeThis->currentDetail, juce::dontSendNotification);
+        const int pct = (int)(safeThis->currentProgress * 100.0);
+        safeThis->percentLabel.setText(juce::String(pct) + "%", juce::dontSendNotification);
+        safeThis->repaint();
     });
 }
 
 void ProgressOverlay::onGenerationCompleted(const juce::File& /*outputFile*/)
 {
-    juce::MessageManager::callAsync([this] {
-        currentProgress = 1.0;
-        stepLabel.setText("Complete!", juce::dontSendNotification);
-        detailLabel.setText("", juce::dontSendNotification);
-        percentLabel.setText("100%", juce::dontSendNotification);
+    juce::Component::SafePointer<ProgressOverlay> safeThis(this);
+    juce::MessageManager::callAsync([safeThis] {
+        if (safeThis == nullptr)
+            return;
+        safeThis->currentProgress = 1.0;
+        safeThis->dismissible = true;
+        safeThis->stepLabel.setText("Complete!", juce::dontSendNotification);
+        safeThis->detailLabel.setText("", juce::dontSendNotification);
+        safeThis->percentLabel.setText("100%", juce::dontSendNotification);
+        safeThis->cancelButton.setButtonText("Close");
+        safeThis->cancelButton.setColour(juce::TextButton::buttonColourId, AppColours::primary);
+        safeThis->cancelButton.setEnabled(true);
         
         // Delay hide for visual feedback
-        juce::Timer::callAfterDelay(500, [this] {
-            hide();
+        juce::Timer::callAfterDelay(350, [safeThis] {
+            if (safeThis != nullptr)
+                safeThis->hide();
         });
     });
 }
 
 void ProgressOverlay::onGenerationError(const juce::String& error)
 {
-    juce::MessageManager::callAsync([this, error] {
-        stepLabel.setText("Error: " + error, juce::dontSendNotification);
-        detailLabel.setText("", juce::dontSendNotification);
-        stepLabel.setColour(juce::Label::textColourId, AppColours::error);
+    juce::Component::SafePointer<ProgressOverlay> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, error] {
+        if (safeThis == nullptr)
+            return;
+        safeThis->dismissible = true;
+        safeThis->stepLabel.setText("Error: " + error, juce::dontSendNotification);
+        safeThis->detailLabel.setText("Click Close or outside to dismiss", juce::dontSendNotification);
+        safeThis->stepLabel.setColour(juce::Label::textColourId, AppColours::error);
+        safeThis->cancelButton.setButtonText("Close");
+        safeThis->cancelButton.setColour(juce::TextButton::buttonColourId, AppColours::primary);
+        safeThis->cancelButton.setEnabled(true);
         
         // Delay hide for user to see error
-        juce::Timer::callAfterDelay(2000, [this] {
-            hide();
-            stepLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+        juce::Timer::callAfterDelay(2000, [safeThis] {
+            if (safeThis != nullptr)
+            {
+                safeThis->hide();
+                safeThis->stepLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            }
         });
     });
 }

@@ -109,6 +109,15 @@ void WaveformComponent::setStereoMode(bool stereo)
 //==============================================================================
 void WaveformComponent::timerCallback()
 {
+    if (!isShowing())
+        return;
+
+    const int currentWritePos = writePosition.load();
+    const bool active = (peakLeft >= 0.001f || peakRight >= 0.001f || currentWritePos != lastRenderedWritePosition);
+    if (!active)
+        return;
+    lastRenderedWritePosition = currentWritePos;
+
     processSamplesForDisplay();
     
     // Apply peak release (envelope follower style)

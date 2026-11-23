@@ -70,22 +70,27 @@ void TransportComponent::setupButtons()
     toolsButton.setColour(juce::TextButton::buttonColourId, AppColours::surface.brighter(0.1f));
     toolsButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     toolsButton.onClick = [this] {
+        auto isTicked = [this](int toolId) -> bool {
+            return toolActiveProvider ? toolActiveProvider(toolId) : false;
+        };
+
         juce::PopupMenu menu;
-        menu.addItem(1, "Instruments", true, false);
-        menu.addItem(2, "FX Chain", true, false);
-        menu.addItem(3, "Expansions", true, false);
-        menu.addItem(4, "Mixer", true, false);
-        menu.addItem(5, "Takes", true, false);
-        menu.addItem(6, "Controls", true, false);
+        menu.addItem(1, "Instruments", true, isTicked(1));
+        menu.addItem(2, "FX Chain", true, isTicked(2));
+        menu.addItem(3, "Expansions", true, isTicked(3));
+        menu.addItem(4, "Mixer", true, isTicked(4));
+        menu.addItem(5, "Takes", true, isTicked(5));
+        menu.addItem(6, "Controls", true, isTicked(6));
         menu.addSeparator();
-        menu.addItem(7, "Mastering Suite", true, false);  // New 8-feature mastering suite
+        menu.addItem(7, "Mastering Suite", true, isTicked(7));  // New 8-feature mastering suite
         
+        juce::Component::SafePointer<TransportComponent> safeThis(this);
         menu.showMenuAsync(juce::PopupMenu::Options()
             .withTargetComponent(&toolsButton)
-            .withMinimumWidth(140),
-            [this](int result) {
-                if (result > 0)
-                    listeners.call(&Listener::toolsMenuItemSelected, result);
+            .withMinimumWidth(160),
+            [safeThis](int result) {
+                if (safeThis != nullptr && result > 0)
+                    safeThis->listeners.call(&Listener::toolsMenuItemSelected, result);
             });
     };
     addAndMakeVisible(toolsButton);
@@ -93,16 +98,38 @@ void TransportComponent::setupButtons()
 
 void TransportComponent::setupSliders()
 {
-    // Position slider
+    // Position slider - allow click-to-jump and drag scrubbing while playing, paused, or stopped
     positionSlider.setSliderStyle(juce::Slider::LinearHorizontal);
     positionSlider.setTextBoxStyle(juce::Slider::NoTextBox, true, 0, 0);
-    positionSlider.setRange(0.0, 1.0, 0.001);
-    positionSlider.setValue(0.0);
-    positionSlider.onValueChange = [this] {
-        if (!isPlaying)
+    positionSlider.setRange(0.0, 1.0, 0.0005);
+    positionSlider.setValue(0.0, juce::dontSendNotification);
+    positionSlider.setSliderSnapsToMousePosition(true);
+    positionSlider.setTooltip("Click or drag to scrub playback position");
+    positionSlider.onDragStart = [this] {
+        isScrubbingSlider = true;
+    };
+    positionSlider.onDragEnd = [this] {
+        isScrubbingSlider = false;
+        if (totalDuration > 0.0)
         {
             currentPosition = positionSlider.getValue() * totalDuration;
+            audioEngine.setPlaybackPosition(currentPosition);
             updateTimeDisplay();
+            updateButtonStates();
+            listeners.call(&TransportComponent::Listener::transportPositionChanged, currentPosition);
+        }
+    };
+    positionSlider.onValueChange = [this] {
+        const double dur = audioEngine.getTotalDuration();
+        if (dur > 0.0)
+            totalDuration = dur;
+
+        if (totalDuration > 0.0)
+        {
+            currentPosition = positionSlider.getValue() * totalDuration;
+            audioEngine.setPlaybackPosition(currentPosition);
+            updateTimeDisplay();
+            updateButtonStates();
             listeners.call(&TransportComponent::Listener::transportPositionChanged, currentPosition);
         }
     };
@@ -302,12 +329,12 @@ void TransportComponent::resized()
     auto leftSection = bounds.removeFromLeft(leftSectionWidth);
     leftFlex.performLayout(leftSection.withY(centerY).withHeight(buttonHeight));
     
-    // Right section - Status, BPM, test tone. Keep BPM/test-tone fixed and let
-    // the truthful mastered/unmastered status label expand when room permits.
+    // Right section - Status, BPM, test tone. Keep BPM/test-tone fixed and preserve
+    // generous width for the center time readout + position scrub bar.
     const int fixedRightControlsWidth = 35 + 100 + 8 + 90 + 8;
-    const int minStatusLabelWidth = 180;
-    const int maxStatusLabelWidth = 320;
-    const int minCenterSectionWidth = 220;
+    const int minStatusLabelWidth = 110;
+    const int maxStatusLabelWidth = 220;
+    const int minCenterSectionWidth = 300;
     const int minRightSectionWidth = fixedRightControlsWidth + minStatusLabelWidth;
     const int maxRightSectionWidth = fixedRightControlsWidth + maxStatusLabelWidth;
     const int availableForRight = bounds.getWidth() - minCenterSectionWidth;
@@ -350,19 +377,20 @@ void TransportComponent::resized()
 void TransportComponent::updateButtonStates()
 {
     // Enable play if the engine has MIDI or an audio file loaded.
-    bool hasAudio = audioEngine.hasAudioFileLoaded() || audioEngine.hasMidiLoaded();
+    const bool hasAudio = audioEngine.hasAudioFileLoaded() || audioEngine.hasMidiLoaded();
+    isPlaying = audioEngine.isPlaying();
     
     playButton.setEnabled(hasAudio && !isPlaying);
     pauseButton.setEnabled(hasAudio && isPlaying);
-    stopButton.setEnabled(hasAudio && (isPlaying || currentPosition > 0));
+    stopButton.setEnabled(hasAudio && (isPlaying || currentPosition > 0.001 || audioEngine.getTransportState() == mmg::AudioEngine::TransportState::Paused));
     positionSlider.setEnabled(hasAudio);
 }
 
 void TransportComponent::updateTimeDisplay()
 {
     // Format time as M:SS
-    int currentSecs = (int)currentPosition;
-    int totalSecs = (int)totalDuration;
+    int currentSecs = juce::jmax(0, (int)currentPosition);
+    int totalSecs = juce::jmax(0, (int)totalDuration);
     
     juce::String currentStr = juce::String(currentSecs / 60) + ":" + 
                               juce::String(currentSecs % 60).paddedLeft('0', 2);
@@ -377,7 +405,7 @@ void TransportComponent::updateTimeDisplay()
     if (bpm > 0)
     {
         double secondsPerBeat = 60.0 / bpm;
-        double totalBeats = currentPosition / secondsPerBeat;
+        double totalBeats = juce::jmax(0.0, currentPosition) / secondsPerBeat;
         
         int bar = (int)(totalBeats / 4.0) + 1;  // 4 beats per bar
         int beat = (int)std::fmod(totalBeats, 4.0) + 1;
@@ -386,8 +414,11 @@ void TransportComponent::updateTimeDisplay()
                                juce::dontSendNotification);
     }
     
-    if (totalDuration > 0)
-        positionSlider.setValue(currentPosition / totalDuration, juce::dontSendNotification);
+    if (totalDuration > 0.0 && !isScrubbingSlider && !positionSlider.isMouseButtonDown())
+    {
+        const double normalized = juce::jlimit(0.0, 1.0, currentPosition / totalDuration);
+        positionSlider.setValue(normalized, juce::dontSendNotification);
+    }
 }
 
 //==============================================================================
@@ -500,35 +531,35 @@ void TransportComponent::onConnectionStatusChanged(bool /*connected*/)
 // AudioEngine::Listener
 void TransportComponent::transportStateChanged(mmg::AudioEngine::TransportState newState)
 {
-    juce::MessageManager::callAsync([this, newState] {
+    juce::Component::SafePointer<TransportComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, newState] {
+        if (safeThis == nullptr)
+            return;
+
         using State = mmg::AudioEngine::TransportState;
         
         switch (newState)
         {
             case State::Playing:
-                isPlaying = true;
-                playButton.setEnabled(false);
-                pauseButton.setEnabled(true);
-                stopButton.setEnabled(true);
+                safeThis->isPlaying = true;
+                safeThis->updateButtonStates();
                 break;
                 
             case State::Paused:
-                isPlaying = false;
-                playButton.setEnabled(true);
-                pauseButton.setEnabled(false);
-                stopButton.setEnabled(true);
+                safeThis->isPlaying = false;
+                safeThis->currentPosition = safeThis->audioEngine.getPlaybackPosition();
+                safeThis->updateTimeDisplay();
+                safeThis->updateButtonStates();
                 break;
                 
             case State::Stopped:
-                isPlaying = false;
-                playButton.setEnabled(true);
-                pauseButton.setEnabled(false);
-                stopButton.setEnabled(false);
-                currentPosition = 0.0;
-                updateTimeDisplay();
+                safeThis->isPlaying = false;
+                safeThis->currentPosition = 0.0;
+                safeThis->updateTimeDisplay();
+                safeThis->updateButtonStates();
                 // Sync test tone button state AND engine state
-                audioEngine.setTestToneEnabled(false);
-                testToneButton.setToggleState(false, juce::dontSendNotification);
+                safeThis->audioEngine.setTestToneEnabled(false);
+                safeThis->testToneButton.setToggleState(false, juce::dontSendNotification);
                 break;
                 
             default:
@@ -543,6 +574,23 @@ void TransportComponent::audioDeviceChanged()
     DBG("TransportComponent: Audio device changed");
 }
 
+void TransportComponent::playbackPositionChanged(double positionSeconds)
+{
+    juce::Component::SafePointer<TransportComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, positionSeconds] {
+        if (safeThis == nullptr)
+            return;
+
+        const double dur = safeThis->audioEngine.getTotalDuration();
+        if (dur > 0.0)
+            safeThis->totalDuration = dur;
+
+        safeThis->currentPosition = positionSeconds;
+        safeThis->updateTimeDisplay();
+        safeThis->updateButtonStates();
+    });
+}
+
 //==============================================================================
 void TransportComponent::timerCallback()
 {
@@ -551,11 +599,24 @@ void TransportComponent::timerCallback()
     const bool hasMidi = audioEngine.hasMidiLoaded();
     const bool hasPlayableMedia = hasLoadedAudio || hasMidi;
 
+    if (hasPlayableMedia)
+    {
+        const double dur = audioEngine.getTotalDuration();
+        if (dur > 0.0 && std::abs(dur - totalDuration) > 0.05)
+        {
+            totalDuration = dur;
+            updateTimeDisplay();
+        }
+    }
+
     if (audioEngine.isPlaying() && hasPlayableMedia)
     {
-        currentPosition = audioEngine.getPlaybackPosition();
-        totalDuration = audioEngine.getTotalDuration();
-        updateTimeDisplay();
+        if (!isScrubbingSlider && !positionSlider.isMouseButtonDown())
+        {
+            currentPosition = audioEngine.getPlaybackPosition();
+            totalDuration = audioEngine.getTotalDuration();
+            updateTimeDisplay();
+        }
         
         // Show detailed playback debug status with honest mastering-path labeling.
         setStatusText(juce::String(hasLoadedAudio
@@ -564,11 +625,27 @@ void TransportComponent::timerCallback()
                           + audioEngine.getPlaybackDebugStatus(),
                       AppColours::success);
     }
+    else if (hasPlayableMedia && !isScrubbingSlider && !positionSlider.isMouseButtonDown())
+    {
+        const double enginePos = audioEngine.getPlaybackPosition();
+        if (std::abs(enginePos - currentPosition) > 0.02)
+        {
+            currentPosition = enginePos;
+            updateTimeDisplay();
+            updateButtonStates();
+        }
+    }
     
-    // Check if button states need update (e.g. if MIDI was loaded externally)
+    // Check if button states need update (e.g. if MIDI/audio was loaded externally)
     if (hasPlayableMedia != lastHasAudioState)
     {
         lastHasAudioState = hasPlayableMedia;
+        if (hasPlayableMedia)
+        {
+            totalDuration = audioEngine.getTotalDuration();
+            currentPosition = audioEngine.getPlaybackPosition();
+            updateTimeDisplay();
+        }
         updateButtonStates();
         
         // Update status when playable media is loaded

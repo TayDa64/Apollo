@@ -52,6 +52,9 @@ public:
     void addListener(Listener* listener);
     void removeListener(Listener* listener);
 
+    /** Optional provider used by the Tools menu to display checkmarks for open tools. */
+    void setToolActiveProvider(std::function<bool(int)> provider) { toolActiveProvider = std::move(provider); }
+
 private:
     //==============================================================================
     void setupButtons();
@@ -78,6 +81,7 @@ private:
     // AudioEngine::Listener
     void transportStateChanged(mmg::AudioEngine::TransportState newState) override;
     void audioDeviceChanged() override;
+    void playbackPositionChanged(double positionSeconds) override;
     
     // Timer
     void timerCallback() override;
@@ -125,9 +129,11 @@ private:
     
     // State
     bool isPlaying = false;
+    bool isScrubbingSlider = false;
     double currentPosition = 0.0;
     double totalDuration = 0.0;
     bool lastHasAudioState = false;
+    std::function<bool(int)> toolActiveProvider;
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TransportComponent)
 };

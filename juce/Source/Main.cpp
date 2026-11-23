@@ -21,10 +21,10 @@
 // Application info (replaces auto-generated ProjectInfo)
 namespace ProjectInfo
 {
-    static constexpr const char* projectName = "AI Music Generator";
-    static constexpr const char* companyName = "Multimodal AI";
-    static constexpr const char* versionString = "1.0.0";
-    static constexpr int versionNumber = 0x10000;
+    static constexpr const char* projectName = "Apollo";
+    static constexpr const char* companyName = "Apollo Audio";
+    static constexpr const char* versionString = "2.0.0";
+    static constexpr int versionNumber = 0x20000;
 }
 
 //==============================================================================

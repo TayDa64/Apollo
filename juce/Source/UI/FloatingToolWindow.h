@@ -21,5 +21,12 @@ public:
                        juce::Colour backgroundColour,
                        juce::Component* content);
 
+    void present(int preferredWidth,
+                 int preferredHeight,
+                 juce::Component* referenceComponent = nullptr);
+
     void closeButtonPressed() override;
+
+private:
+    bool hasBeenPresented = false;
 };

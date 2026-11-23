@@ -7,6 +7,27 @@
 */
 
 #include "ControlsWindow.h"
+#include "WindowUtils.h"
+
+ControlsWindow::ScrollableHost::ScrollableHost(ControlsPanel* panelToOwn)
+    : panel(panelToOwn)
+{
+    viewport.setViewedComponent(panel, true);
+    viewport.setScrollBarsShown(true, false);
+    addAndMakeVisible(viewport);
+}
+
+void ControlsWindow::ScrollableHost::resized()
+{
+    viewport.setBounds(getLocalBounds());
+    if (panel != nullptr)
+    {
+        const int scrollW = viewport.getScrollBarThickness();
+        const int contentW = juce::jmax(460, getWidth() - scrollW);
+        const int contentH = juce::jmax(620, getHeight());
+        panel->setBounds(0, 0, contentW, contentH);
+    }
+}
 
 ControlsWindow::ControlsWindow()
     : juce::DocumentWindow(
@@ -17,11 +38,37 @@ ControlsWindow::ControlsWindow()
     setUsingNativeTitleBar(true);
     setResizable(true, false);
 
-    auto* panel = new ControlsPanel();
-    setContentOwned(panel, true);
+    auto* host = new ScrollableHost(new ControlsPanel());
+    host->setSize(540, 620);
+    setContentOwned(host, true);
 
-    centreWithSize(540, 620);
+    WindowUtils::fitAndCentreWindow(*this, 540, 620, nullptr);
     setVisible(false);
+}
+
+void ControlsWindow::present(juce::Component* referenceComponent)
+{
+    if (isMinimised())
+        setMinimised(false);
+
+    if (!hasBeenPresented)
+    {
+        WindowUtils::fitAndCentreWindow(*this, 540, 620, referenceComponent);
+        hasBeenPresented = true;
+    }
+    else
+    {
+        WindowUtils::constrainWindowToMonitor(*this, referenceComponent);
+    }
+
+    setVisible(true);
+    resized();
+    toFront(true);
+}
+
+void ControlsWindow::resized()
+{
+    juce::DocumentWindow::resized();
 }
 
 void ControlsWindow::closeButtonPressed()
@@ -31,5 +78,7 @@ void ControlsWindow::closeButtonPressed()
 
 ControlsPanel* ControlsWindow::getControlsPanel() const
 {
-    return dynamic_cast<ControlsPanel*>(getContentComponent());
+    if (auto* host = dynamic_cast<ScrollableHost*>(getContentComponent()))
+        return host->getPanel();
+    return nullptr;
 }

@@ -1136,7 +1136,7 @@ void FXChainPanel::populatePresetComboBox()
     availablePresets = { "trap", "trap_soul", "lofi", "boom_bap", "house", 
                          "drill", "g_funk", "rnb", "ethiopian_traditional", "eskista" };
     
-    presetComboBox.clear();
+    presetComboBox.clear(juce::dontSendNotification);
     int id = 1;
     for (const auto& preset : availablePresets)
     {

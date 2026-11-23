@@ -756,7 +756,8 @@ void PromptPanel::showAnalyzeUrlDialog()
 {
     auto* dialog = new juce::AlertWindow("Analyze URL", 
         "Enter a URL to analyze (YouTube, SoundCloud, etc.)",
-        juce::MessageBoxIconType::QuestionIcon);
+        juce::MessageBoxIconType::QuestionIcon,
+        this);
     
     dialog->addTextEditor("url", "", "URL:");
     dialog->addButton("Analyze", 1, juce::KeyPress(juce::KeyPress::returnKey));

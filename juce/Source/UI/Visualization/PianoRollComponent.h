@@ -292,6 +292,7 @@ private:
     bool isResizing = false;
     bool isMoving = false;
     bool isSelecting = false;
+    bool isScrubbingRuler = false;
     juce::Rectangle<int> selectionRect;
     juce::Point<float> dragStartPos;
     double dragStartNoteStart = 0.0;

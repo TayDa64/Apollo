@@ -516,7 +516,7 @@ void TrackHeaderComponent::setAdditionalInstrumentMenuItems(const std::vector<In
 
 void TrackHeaderComponent::rebuildInstrumentCombo()
 {
-    instrumentCombo.clear();
+    instrumentCombo.clear(juce::dontSendNotification);
     instrumentItems.clear();
     compactComboInstrumentIndexById.clear();
 
@@ -560,7 +560,7 @@ void TrackHeaderComponent::rebuildInstrumentCombo()
 
     // Compact root list: current/default selection plus actions only. The full
     // catalog stays in instrumentItems and is exposed through the browser menu.
-    instrumentCombo.clear();
+    instrumentCombo.clear(juce::dontSendNotification);
     instrumentCombo.addSectionHeading("Track Instrument");
 
     const auto defaultIndex = findInstrumentItemIndex("default_sine");

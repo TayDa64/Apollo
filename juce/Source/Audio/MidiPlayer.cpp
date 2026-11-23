@@ -349,6 +349,7 @@ void MidiPlayer::extractMetadata()
 //==============================================================================
 void MidiPlayer::setPlaying(bool shouldPlay)
 {
+    const juce::ScopedLock sl(playbackLock);
     if (shouldPlay && !midiLoaded)
     {
         DBG("MidiPlayer: Cannot play - no MIDI loaded");
@@ -357,8 +358,8 @@ void MidiPlayer::setPlaying(bool shouldPlay)
     
     if (!shouldPlay)
     {
-        // Turn off all notes when stopping
-        synth.allNotesOff(0, true);
+        // Turn off all notes immediately when stopping/pausing
+        synth.allNotesOff(0, false);
     }
     
     playing = shouldPlay;
@@ -366,6 +367,7 @@ void MidiPlayer::setPlaying(bool shouldPlay)
 
 void MidiPlayer::setPosition(double positionInSeconds)
 {
+    const juce::ScopedLock sl(playbackLock);
     // Clamp to valid range
     currentPositionSeconds = juce::jlimit(0.0, totalDurationSeconds, positionInSeconds);
     
@@ -385,13 +387,14 @@ void MidiPlayer::setPosition(double positionInSeconds)
     // Conservatively rebuild bank state from the start of the file up to the seek point.
     rebuildBankSelectStateUpToEventIndex(currentEventIndex);
     
-    // Turn off all notes when seeking
-    synth.allNotesOff(0, true);
+    // Turn off all notes immediately when seeking so voices never hang or stack
+    synth.allNotesOff(0, false);
 }
 
 //==============================================================================
 void MidiPlayer::renderNextBlock(juce::AudioBuffer<float>& buffer, int numSamples)
 {
+    const juce::ScopedLock sl(playbackLock);
     if (!playing || !midiLoaded)
     {
         buffer.clear();

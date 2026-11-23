@@ -546,7 +546,12 @@ void RecentFilesPanel::loadSelectedFile()
         if (info.file.hasFileExtension(".mid;.midi"))
         {
             bool loaded = audioEngine.loadMidiFile(info.file);
-            DBG("  AudioEngine load result: " << (loaded ? "SUCCESS" : "FAILED"));
+            DBG("  AudioEngine MIDI load result: " << (loaded ? "SUCCESS" : "FAILED"));
+        }
+        else if (info.file.hasFileExtension(".wav;.wave;.aiff;.aif;.flac;.mp3;.ogg"))
+        {
+            bool loaded = audioEngine.loadAudioFile(info.file);
+            DBG("  AudioEngine audio load result: " << (loaded ? "SUCCESS" : "FAILED"));
         }
         
         // Always notify listeners so piano roll can load the file directly too

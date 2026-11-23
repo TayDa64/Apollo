@@ -75,6 +75,10 @@ public:
                           const juce::String& text, const juce::String& shortcutKeyText,
                           const juce::Drawable* icon, const juce::Colour* textColour) override;
 
+    //==============================================================================
+    // Alert windows (ensure native close button is available)
+    int getAlertBoxWindowFlags() override;
+
 private:
     //==============================================================================
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AppLookAndFeel)
