@@ -364,11 +364,20 @@ public:
     /** Load instrument manifest from JSON (received via OSC) */
     void loadFromJSON(const juce::String& json);
     
-    /** Request instrument data from Python backend */
-    void requestInstrumentData();
+    /** Request instrument data from Python backend (skips duplicate request if already scanning unless forced). */
+    void requestInstrumentData(bool force = false);
+
+    /** Update live scan progress from backend (resets inactivity timeout and updates status text). */
+    void updateScanProgress(float percent, const juce::String& message);
 
     /** Notify UI that a scan could not start or failed (re-enables Scan button). */
     void notifyScanFailed(const juce::String& reason);
+
+    /** True while an instrument library scan is currently in flight. */
+    bool isScanInProgress() const { return isScanning; }
+
+    /** True once at least one instrument category has been loaded. */
+    bool hasLoadedInstruments() const { return !instrumentsByCategory.empty(); }
     
     /** Filter instruments by search text */
     void setSearchFilter(const juce::String& searchText);
@@ -414,7 +423,10 @@ private:
     juce::Label statusLabel { {}, "" };
     bool isScanning = false;
     float scanAnimPhase = 0.0f;
+    float scanProgressPercent = -1.0f;
     juce::int64 scanStartTimeMs = 0;
+    juce::int64 lastScanActivityMs = 0;
+    bool hasReceivedProgressMessage = false;
     
     // Category tabs
     CategoryTabBar categoryTabs;

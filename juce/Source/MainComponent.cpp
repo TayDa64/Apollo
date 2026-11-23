@@ -1729,8 +1729,8 @@ void MainComponent::showToolWindow(int toolId)
             }
             instrumentsWindow->present(600, 500, this);
             
-            // Request data if needed
-            if (instrumentBrowser)
+            // Only trigger scan if not already scanning and no instruments are loaded yet
+            if (instrumentBrowser && !instrumentBrowser->isScanInProgress() && !instrumentBrowser->hasLoadedInstruments())
                 instrumentBrowser->requestInstrumentData();
             break;
         }
@@ -2348,10 +2348,47 @@ void MainComponent::onConnectionStatusChanged(bool connected)
             DBG("MainComponent: Auto-scanning expansions...");
             // Request list first (in case server already scanned)
             requestExpansionListOSC();
-            // Also trigger a scan of the default expansions directory to be safe
-            // This ensures new files (like the .xpj) are picked up if added while server was off
-            // Use ../expansions because server runs in multimodal-ai-music-gen subdir
-            requestScanExpansionsOSC("../expansions"); 
+
+            // Scan first valid local/user/sibling expansions directory instead of legacy ../expansions
+            juce::File expansionsDir;
+            auto savedFolders = juce::StringArray::fromTokens(appState.getLastInstrumentPath(), ";", "");
+            for (const auto& saved : savedFolders)
+            {
+                juce::File dir(saved.trim());
+                if (dir.isDirectory())
+                {
+                    expansionsDir = dir;
+                    break;
+                }
+            }
+            if (!expansionsDir.isDirectory())
+            {
+                auto dir = juce::File::getCurrentWorkingDirectory();
+                for (int depth = 0; depth < 6 && dir.exists(); ++depth)
+                {
+                    auto candidate = dir.getChildFile("expansions");
+                    if (candidate.isDirectory())
+                    {
+                        expansionsDir = candidate;
+                        break;
+                    }
+                    dir = dir.getParentDirectory();
+                }
+            }
+            if (!expansionsDir.isDirectory())
+            {
+                for (const auto* siblingPath : { "C:/dev/MUSE-ai/expansions", "C:/dev/AI Music Generator/expansions" })
+                {
+                    juce::File siblingDir(siblingPath);
+                    if (siblingDir.isDirectory())
+                    {
+                        expansionsDir = siblingDir;
+                        break;
+                    }
+                }
+            }
+            if (expansionsDir.isDirectory())
+                requestScanExpansionsOSC(expansionsDir.getFullPathName());
         }
         
         initialInstrumentsRequested = true;
@@ -2365,6 +2402,18 @@ void MainComponent::onConnectionStatusChanged(bool connected)
 
 void MainComponent::onProgress(float percent, const juce::String& step, const juce::String& message)
 {
+    if (step == "discovering_instruments")
+    {
+        if (instrumentBrowser)
+            instrumentBrowser->updateScanProgress(percent, message);
+        currentStatus = message.isNotEmpty() ? message : "Scanning instrument library...";
+        juce::MessageManager::callAsync([this]()
+        {
+            repaint();
+        });
+        return;
+    }
+
     currentProgress = percent;
     currentStatus = message;
 
@@ -2557,8 +2606,6 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
 
 void MainComponent::onError(int code, const juce::String& message)
 {
-    juce::ignoreUnused(code);
-
     if (takeRenderPending)
     {
         takeRenderPending = false;
@@ -2582,6 +2629,19 @@ void MainComponent::onError(int code, const juce::String& message)
         {
             if (expansionBrowser)
                 expansionBrowser->showResolutionFailure(message);
+            repaint();
+        });
+        return;
+    }
+
+    if (instrumentBrowser && instrumentBrowser->isScanInProgress()
+        && (code == 400 || code == 401 || (code == 102 && message.containsIgnoreCase("instrument"))))
+    {
+        currentStatus = "Instrument scan failed: " + message;
+        juce::MessageManager::callAsync([this, message]()
+        {
+            if (instrumentBrowser)
+                instrumentBrowser->notifyScanFailed(message);
             repaint();
         });
         return;

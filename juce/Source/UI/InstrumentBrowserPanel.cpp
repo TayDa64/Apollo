@@ -11,6 +11,8 @@
 #include "InstrumentBrowserPanel.h"
 #include "Theme/ColourScheme.h"
 #include "Theme/LayoutConstants.h"
+#include <set>
+#include <string>
 
 namespace
 {
@@ -370,10 +372,25 @@ void CategoryTabBar::setCategories(const juce::Array<InstrumentCategory>& cats)
         addAndMakeVisible(btn);
     }
 
-    if (tabButtons.size() > 0 && selectedCategory.isEmpty())
+    if (tabButtons.size() > 0)
     {
-        selectedCategory = categories[0].name;
-        tabButtons[0]->setToggleState(true, juce::dontSendNotification);
+        int selectedIndex = -1;
+        for (int i = 0; i < categories.size(); ++i)
+        {
+            if (categories[i].name == selectedCategory)
+            {
+                selectedIndex = i;
+                break;
+            }
+        }
+
+        if (selectedIndex < 0)
+        {
+            selectedIndex = 0;
+            selectedCategory = categories[0].name;
+        }
+
+        tabButtons[selectedIndex]->setToggleState(true, juce::dontSendNotification);
     }
 
     updateTabs();
@@ -756,17 +773,26 @@ void InstrumentBrowserPanel::paint(juce::Graphics& g)
 
     if (isScanning)
     {
-        // Sleek indeterminate progress bar directly below the search/scan toolbar
+        // Progress bar directly below the search/scan toolbar (determinate when backend streams progress)
         auto bar = juce::Rectangle<float>(10.0f, 40.0f, juce::jmax(20.0f, (float)getWidth() - 20.0f), 3.0f);
         g.setColour(AppColours::surfaceAlt);
         g.fillRoundedRectangle(bar, 1.5f);
 
-        const float segW = bar.getWidth() * 0.28f;
-        const float travel = bar.getWidth() + segW;
-        const float segX = bar.getX() + scanAnimPhase * travel - segW;
-        auto seg = juce::Rectangle<float>(segX, bar.getY(), segW, bar.getHeight()).getIntersection(bar);
-        g.setColour(AppColours::primary);
-        g.fillRoundedRectangle(seg, 1.5f);
+        if (scanProgressPercent > 0.0f && scanProgressPercent <= 1.0f)
+        {
+            auto fill = bar.withWidth(juce::jmax(6.0f, bar.getWidth() * scanProgressPercent));
+            g.setColour(AppColours::primary);
+            g.fillRoundedRectangle(fill, 1.5f);
+        }
+        else
+        {
+            const float segW = bar.getWidth() * 0.28f;
+            const float travel = bar.getWidth() + segW;
+            const float segX = bar.getX() + scanAnimPhase * travel - segW;
+            auto seg = juce::Rectangle<float>(segX, bar.getY(), segW, bar.getHeight()).getIntersection(bar);
+            g.setColour(AppColours::primary);
+            g.fillRoundedRectangle(seg, 1.5f);
+        }
     }
 }
 
@@ -888,32 +914,45 @@ void InstrumentBrowserPanel::loadFromJSON(const juce::String& json)
     // If current category isn't present, fall back to the first available category.
     if (instrumentsByCategory.find(currentCategory) == instrumentsByCategory.end() && !instrumentsByCategory.empty())
         currentCategory = instrumentsByCategory.begin()->first;
+    categoryTabs.setSelectedCategory(currentCategory);
+
+    scanProgressPercent = -1.0f;
+    hasReceivedProgressMessage = false;
 
     updateInstrumentList();
 
-    if (count > 0)
+    if (searchFilter.isEmpty() && genreFilter.isEmpty())
     {
-        juce::String summary = "Loaded " + juce::String(count) + " instruments";
-        if (sourceCount > 0)
-            summary += " from " + juce::String(sourceCount) + (sourceCount == 1 ? " folder" : " folders");
-        statusLabel.setColour(juce::Label::textColourId, AppColours::success);
-        statusLabel.setText(summary, juce::dontSendNotification);
-    }
-    else
-    {
-        statusLabel.setColour(juce::Label::textColourId, AppColours::warning);
-        statusLabel.setText("0 instruments found — click 'Add Folder...' to select your sample/expansion directory", juce::dontSendNotification);
+        if (count > 0)
+        {
+            juce::String summary = "Loaded " + juce::String(count) + " instruments";
+            if (sourceCount > 0)
+                summary += " from " + juce::String(sourceCount) + (sourceCount == 1 ? " folder" : " folders");
+            statusLabel.setColour(juce::Label::textColourId, AppColours::success);
+            statusLabel.setText(summary, juce::dontSendNotification);
+        }
+        else
+        {
+            statusLabel.setColour(juce::Label::textColourId, AppColours::warning);
+            statusLabel.setText("0 instruments found — click 'Add Folder...' to select your sample/expansion directory", juce::dontSendNotification);
+        }
     }
     repaint();
 }
 
-void InstrumentBrowserPanel::requestInstrumentData()
+void InstrumentBrowserPanel::requestInstrumentData(bool force)
 {
+    if (isScanning && !force)
+        return;
+
     isScanning = true;
     scanAnimPhase = 0.0f;
+    scanProgressPercent = -1.0f;
+    hasReceivedProgressMessage = false;
     scanStartTimeMs = juce::Time::currentTimeMillis();
+    lastScanActivityMs = scanStartTimeMs;
     statusLabel.setColour(juce::Label::textColourId, AppColours::primary);
-    statusLabel.setText("Scanning configured instrument & expansion folders...", juce::dontSendNotification);
+    statusLabel.setText("Scanning configured instrument & expansion folders (first cold scan may take a minute)...", juce::dontSendNotification);
     scanButton.setButtonText("Scanning...");
     scanButton.setEnabled(false);
     startTimerHz(30);
@@ -922,9 +961,34 @@ void InstrumentBrowserPanel::requestInstrumentData()
     listeners.call([&](Listener& l) { l.requestLibraryInstruments(); });
 }
 
+void InstrumentBrowserPanel::updateScanProgress(float percent, const juce::String& message)
+{
+    if (!isScanning)
+        return;
+
+    lastScanActivityMs = juce::Time::currentTimeMillis();
+    if (percent >= 0.0f && percent <= 1.0f)
+        scanProgressPercent = percent;
+
+    hasReceivedProgressMessage = true;
+    statusLabel.setColour(juce::Label::textColourId, AppColours::primary);
+
+    juce::String text = message.trim();
+    if (text.isEmpty())
+        text = "Scanning instrument library...";
+    if (percent > 0.0f && percent <= 1.0f)
+        text = juce::String((int)std::round(percent * 100.0f)) + "% — " + text;
+
+    statusLabel.setText(text, juce::dontSendNotification);
+    if (isShowing())
+        repaint(0, 38, getWidth(), 8);
+}
+
 void InstrumentBrowserPanel::notifyScanFailed(const juce::String& reason)
 {
     isScanning = false;
+    scanProgressPercent = -1.0f;
+    hasReceivedProgressMessage = false;
     stopTimer();
     scanButton.setButtonText("Scan");
     scanButton.setEnabled(true);
@@ -945,11 +1009,24 @@ void InstrumentBrowserPanel::timerCallback()
     if (scanAnimPhase > 1.0f)
         scanAnimPhase -= 1.0f;
 
-    const auto elapsedMs = juce::Time::currentTimeMillis() - scanStartTimeMs;
-    if (elapsedMs > 45000)
+    const auto nowMs = juce::Time::currentTimeMillis();
+    const auto idleMs = nowMs - lastScanActivityMs;
+    // Allow long cold WAV scans as long as backend is sending progress; only time out after 120s of silence
+    if (idleMs > 120000)
     {
-        notifyScanFailed("Scan timed out — check server connection or click Scan to retry");
+        notifyScanFailed("Scan timed out (no backend progress for 120s) — check server or click Scan to retry");
         return;
+    }
+
+    if (!hasReceivedProgressMessage)
+    {
+        const int elapsedSec = (int)((nowMs - scanStartTimeMs) / 1000);
+        if (elapsedSec >= 3)
+        {
+            statusLabel.setText(
+                "Scanning configured instrument & expansion folders (" + juce::String(elapsedSec) + "s)...",
+                juce::dontSendNotification);
+        }
     }
 
     if (isShowing())
@@ -959,7 +1036,7 @@ void InstrumentBrowserPanel::timerCallback()
 void InstrumentBrowserPanel::browseAndAddFolder()
 {
     auto chooser = std::make_shared<juce::FileChooser>(
-        "Select Instrument / Sample Library Folder",
+        "Select Instrument / Expansion Folder (folders only — WAV samples inside are scanned automatically)",
         juce::File::getSpecialLocation(juce::File::userHomeDirectory));
 
     juce::Component::SafePointer<InstrumentBrowserPanel> safeThis(this);
@@ -974,14 +1051,14 @@ void InstrumentBrowserPanel::browseAndAddFolder()
                 safeThis->listeners.call([&](Listener& l) {
                     l.addInstrumentFolderRequested(folder);
                 });
-                safeThis->requestInstrumentData();
+                safeThis->requestInstrumentData(true);
             }
         });
 }
 
 void InstrumentBrowserPanel::setSearchFilter(const juce::String& searchText)
 {
-    searchFilter = searchText.toLowerCase();
+    searchFilter = searchText.trim().toLowerCase();
     applyFilters();
 }
 
@@ -1010,6 +1087,7 @@ void InstrumentBrowserPanel::instrumentSelected(const InstrumentInfo& info)
     auto status = "Previewing manual browse selection: " + info.name;
     if (source.isNotEmpty())
         status << " (" << source << ")";
+    statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     statusLabel.setText(status, juce::dontSendNotification);
 }
 
@@ -1019,80 +1097,105 @@ void InstrumentBrowserPanel::instrumentActivated(const InstrumentInfo& info)
     auto status = "Chosen from manual browse: " + info.name;
     if (source.isNotEmpty())
         status << " (" << source << ")";
+    statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     statusLabel.setText(status, juce::dontSendNotification);
     listeners.call([&](Listener& l) { l.instrumentChosen(info); });
 }
 
 void InstrumentBrowserPanel::updateInstrumentList()
 {
-    auto it = instrumentsByCategory.find(currentCategory);
-
-    if (it != instrumentsByCategory.end())
-    {
-        instrumentList.setEmptyStateMessage("No " + displayCategoryName(currentCategory).toLowerCase()
-                                            + " instruments are available for manual browse. Click Scan to refresh the library.");
-        instrumentList.setInstruments(it->second);
-        statusLabel.setText("Browsing " + juce::String(it->second.size()) + " "
-                            + displayCategoryName(currentCategory).toLowerCase() + " instruments",
-                            juce::dontSendNotification);
-    }
-    else
-    {
-        instrumentList.setEmptyStateMessage("No instruments are currently loaded for " + displayCategoryName(currentCategory)
-                                            + ". Click Scan to refresh the library. No fallback/default instrument is assumed.");
-        instrumentList.clearInstruments();
-        statusLabel.setText("No manual-browse instruments loaded for " + displayCategoryName(currentCategory),
-                            juce::dontSendNotification);
-    }
-
     applyFilters();
 }
 
 void InstrumentBrowserPanel::applyFilters()
 {
-    // For now, just reload. In a full implementation, we'd filter the list
-    // based on searchFilter and genreFilter
-
-    auto it = instrumentsByCategory.find(currentCategory);
-    if (it == instrumentsByCategory.end())
+    if (instrumentsByCategory.empty())
     {
-        instrumentList.setEmptyStateMessage("No instruments are currently loaded for " + displayCategoryName(currentCategory)
-                                            + ". Click Scan to refresh the library. No fallback/default instrument is assumed.");
+        if (isScanning)
+        {
+            instrumentList.setEmptyStateMessage("Scanning configured instrument & expansion folders — results will appear automatically once the scan finishes.");
+        }
+        else
+        {
+            instrumentList.setEmptyStateMessage("No instruments are loaded yet. Click 'Add Folder...' or 'Scan' to discover your sample/expansion libraries.");
+            statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            statusLabel.setText("No instruments loaded yet", juce::dontSendNotification);
+        }
         instrumentList.clearInstruments();
-        statusLabel.setText("No manual-browse instruments loaded for " + displayCategoryName(currentCategory),
-                            juce::dontSendNotification);
         return;
     }
 
+    // When no search/genre filter is active, browse the selected category tab
     if (searchFilter.isEmpty() && genreFilter.isEmpty())
     {
+        auto it = instrumentsByCategory.find(currentCategory);
+        if (it == instrumentsByCategory.end())
+        {
+            instrumentList.setEmptyStateMessage("No instruments are currently loaded for " + displayCategoryName(currentCategory)
+                                                + ". Click Scan to refresh the library. No fallback/default instrument is assumed.");
+            instrumentList.clearInstruments();
+            statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            statusLabel.setText("No manual-browse instruments loaded for " + displayCategoryName(currentCategory),
+                                juce::dontSendNotification);
+            return;
+        }
+
         instrumentList.setEmptyStateMessage("No " + displayCategoryName(currentCategory).toLowerCase()
                                             + " instruments are available for manual browse. Click Scan to refresh the library.");
         instrumentList.setInstruments(it->second);
+        statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
         statusLabel.setText("Browsing " + juce::String(it->second.size()) + " "
                             + displayCategoryName(currentCategory).toLowerCase() + " instruments",
                             juce::dontSendNotification);
         return;
     }
 
+    // Cross-category search: tokenize query and match across name, originalName, filename, category, subcategory, tags, and path/pack folder
+    juce::StringArray tokens;
+    tokens.addTokens(searchFilter, " \t\r\n", "\"'");
+    tokens.removeEmptyStrings();
+
     juce::Array<InstrumentInfo> filtered;
+    std::set<std::string> seenKeys;
 
-    for (const auto& inst : it->second)
+    for (const auto& [catKey, catList] : instrumentsByCategory)
     {
-        bool matchesSearch = searchFilter.isEmpty() ||
-                             inst.name.toLowerCase().contains(searchFilter) ||
-                             inst.subcategory.toLowerCase().contains(searchFilter) ||
-                             inst.tags.joinIntoString(" ").toLowerCase().contains(searchFilter);
+        for (const auto& inst : catList)
+        {
+            bool matchesSearch = tokens.isEmpty();
+            if (!matchesSearch)
+            {
+                const auto haystack = (inst.name + " " + inst.originalName + " " + inst.filename + " "
+                                       + inst.category + " " + catKey + " " + inst.subcategory + " "
+                                       + inst.tags.joinIntoString(" ") + " " + inst.path + " " + inst.absolutePath).toLowerCase();
+                matchesSearch = true;
+                for (const auto& token : tokens)
+                {
+                    if (!haystack.contains(token))
+                    {
+                        matchesSearch = false;
+                        break;
+                    }
+                }
+            }
 
-        bool matchesGenre = genreFilter.isEmpty() ||
-                            inst.genreHints.contains(genreFilter, true);
+            bool matchesGenre = genreFilter.isEmpty() ||
+                                inst.genreHints.contains(genreFilter, true);
 
-        if (matchesSearch && matchesGenre)
-            filtered.add(inst);
+            if (matchesSearch && matchesGenre)
+            {
+                const auto dedupKey = (inst.absolutePath.isNotEmpty() ? inst.absolutePath : (inst.id + "|" + inst.name))
+                                          .toLowerCase().toStdString();
+                if (seenKeys.insert(dedupKey).second)
+                    filtered.add(inst);
+            }
+        }
     }
 
-    instrumentList.setEmptyStateMessage("No instruments match the current search or genre filter. Try another category or keep browsing manually — no fallback/default instrument was selected.");
+    instrumentList.setEmptyStateMessage("No instruments match \"" + searchBox.getText().trim()
+                                        + "\" across any category. Clear Search to browse by tab, or click Add Folder... to scan another library.");
     instrumentList.setInstruments(filtered);
-    statusLabel.setText("Showing " + juce::String(filtered.size()) + " filtered manual-browse results",
+    statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+    statusLabel.setText("Showing " + juce::String(filtered.size()) + " matches across all categories (clear Search to browse by tab)",
                         juce::dontSendNotification);
 }

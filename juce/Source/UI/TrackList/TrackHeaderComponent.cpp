@@ -890,8 +890,6 @@ void TrackHeaderComponent::showInstrumentSearchDialog()
                 else
                     safeThis->showInstrumentBrowserMenu();
             }
-
-            delete dialog;
         }), true);
 }
 
@@ -910,7 +908,7 @@ void TrackHeaderComponent::showInstrumentSearchResults(const juce::String& query
         if (!isBrowseCatalogItem(item))
             continue;
 
-        const auto haystack = (item.name + " " + item.category).toLowerCase();
+        const auto haystack = (item.name + " " + item.category + " " + item.collection).toLowerCase();
         bool matches = true;
         for (const auto& token : tokens)
         {
