@@ -99,10 +99,152 @@ juce::String cleanInstrumentMenuDisplayName(juce::String name, const juce::Strin
     return displayName.isNotEmpty() ? displayName : originalName;
 }
 
+juce::String normalizeInstrumentTypeLabel(const juce::String& rawCategory)
+{
+    auto clean = rawCategory.fromLastOccurrenceOf("·", false, false).trim();
+    if (clean.isEmpty())
+        clean = rawCategory.trim();
+    const auto lower = clean.toLowerCase();
+
+    if (lower.contains("drum") || lower.contains("perc") || lower.contains("kit")) return "Drums";
+    if (lower.contains("bass") || lower.contains("808")) return "Bass";
+    if (lower.contains("key") || lower.contains("piano") || lower.contains("organ") || lower.contains("rhodes")) return "Keys";
+    if (lower.contains("guitar") || lower.contains("gtr")) return "Guitar";
+    if (lower.contains("string") || lower.contains("violin") || lower.contains("cello")) return "Strings";
+    if (lower.contains("brass") || lower.contains("horn") || lower.contains("sax") || lower.contains("trumpet")) return "Brass";
+    if (lower.contains("synth") || lower.contains("lead") || lower.contains("pluck") || lower.contains("arp")) return "Synth";
+    if (lower.contains("pad") || lower.contains("choir") || lower.contains("vocal")) return "Pad";
+    if (lower.contains("ethio") || lower.contains("krar") || lower.contains("masenqo") || lower.contains("washint") || lower.contains("kebero")) return "Ethiopian";
+    if (lower == "fx" || lower.contains("sfx") || lower.contains("effect")) return "FX";
+    return clean.isNotEmpty() ? (clean.substring(0, 1).toUpperCase() + clean.substring(1)) : juce::String("Other");
+}
+
+int instrumentTypeOrderRank(const juce::String& typeLabel)
+{
+    if (typeLabel == "Drums") return 0;
+    if (typeLabel == "Bass") return 1;
+    if (typeLabel == "Keys") return 2;
+    if (typeLabel == "Guitar") return 3;
+    if (typeLabel == "Strings") return 4;
+    if (typeLabel == "Brass") return 5;
+    if (typeLabel == "Synth") return 6;
+    if (typeLabel == "Pad") return 7;
+    if (typeLabel == "Ethiopian") return 8;
+    if (typeLabel == "FX") return 9;
+    return 10;
+}
+
 juce::String displayCategoryOrOther(const juce::String& category)
 {
-    const auto trimmed = category.trim();
-    return trimmed.isNotEmpty() ? trimmed : juce::String("Other");
+    return normalizeInstrumentTypeLabel(category);
+}
+
+void appendAlphabeticalPagedItems(juce::PopupMenu& targetMenu,
+                                  const std::vector<int>& itemIndexes,
+                                  const std::vector<InstrumentMenuItem>& allItems,
+                                  const juce::String& selectedInstrumentId,
+                                  int baseMenuId)
+{
+    constexpr size_t kPageSize = 22;
+    if (itemIndexes.size() <= kPageSize)
+    {
+        for (const int idx : itemIndexes)
+        {
+            const auto& item = allItems[(size_t)idx];
+            targetMenu.addItem(baseMenuId + idx, item.name, true, item.id == selectedInstrumentId);
+        }
+        return;
+    }
+
+    for (size_t start = 0; start < itemIndexes.size(); start += kPageSize)
+    {
+        const size_t end = std::min(itemIndexes.size(), start + kPageSize);
+        const auto firstChar = allItems[(size_t)itemIndexes[start]].name.substring(0, 1).toUpperCase();
+        const auto lastChar = allItems[(size_t)itemIndexes[end - 1]].name.substring(0, 1).toUpperCase();
+        juce::String pageLabel = firstChar + "–" + lastChar + " (" + juce::String((int)(end - start)) + ")";
+
+        juce::PopupMenu pageMenu;
+        for (size_t i = start; i < end; ++i)
+        {
+            const int idx = itemIndexes[i];
+            const auto& item = allItems[(size_t)idx];
+            pageMenu.addItem(baseMenuId + idx, item.name, true, item.id == selectedInstrumentId);
+        }
+        targetMenu.addSubMenu(pageLabel, pageMenu, true);
+    }
+}
+
+void appendMultiLayerCatalogSubmenus(juce::PopupMenu& rootMenu,
+                                     const std::vector<InstrumentMenuItem>& allItems,
+                                     const juce::String& selectedInstrumentId,
+                                     int baseMenuId)
+{
+    // Layer 1: Instrument Type -> Layer 2: Collection -> Layer 3: Instruments (auto-paged if > 22)
+    std::map<juce::String, std::map<juce::String, std::vector<int>>> byTypeAndCollection;
+    juce::StringArray seenIds;
+
+    for (int i = 0; i < (int)allItems.size(); ++i)
+    {
+        const auto& item = allItems[(size_t)i];
+        if (item.id.isEmpty() || item.id == "default_sine" || item.id.startsWith("gm_program:") || seenIds.contains(item.id))
+            continue;
+
+        const auto typeLabel = normalizeInstrumentTypeLabel(item.category);
+        const auto collectionLabel = item.collection.trim().isNotEmpty()
+            ? item.collection.trim()
+            : juce::String("User Library");
+
+        byTypeAndCollection[typeLabel][collectionLabel].push_back(i);
+        seenIds.add(item.id);
+    }
+
+    if (byTypeAndCollection.empty())
+    {
+        rootMenu.addItem(baseMenuId - 5, "No scanned instruments yet (use Tools -> Instruments)", false, false);
+        return;
+    }
+
+    std::vector<juce::String> sortedTypes;
+    sortedTypes.reserve(byTypeAndCollection.size());
+    for (const auto& [typeLabel, _] : byTypeAndCollection)
+        sortedTypes.push_back(typeLabel);
+
+    std::sort(sortedTypes.begin(), sortedTypes.end(), [](const juce::String& a, const juce::String& b) {
+        const int ra = instrumentTypeOrderRank(a);
+        const int rb = instrumentTypeOrderRank(b);
+        if (ra != rb) return ra < rb;
+        return a.compareIgnoreCase(b) < 0;
+    });
+
+    for (const auto& typeLabel : sortedTypes)
+    {
+        auto& collections = byTypeAndCollection[typeLabel];
+        int totalInType = 0;
+        for (auto& [_, idxs] : collections)
+        {
+            std::sort(idxs.begin(), idxs.end(), [&allItems](int a, int b) {
+                return allItems[(size_t)a].name.compareIgnoreCase(allItems[(size_t)b].name) < 0;
+            });
+            totalInType += (int)idxs.size();
+        }
+
+        juce::PopupMenu typeMenu;
+        if (collections.size() == 1 && totalInType <= 22)
+        {
+            appendAlphabeticalPagedItems(typeMenu, collections.begin()->second, allItems, selectedInstrumentId, baseMenuId);
+        }
+        else
+        {
+            for (const auto& [collectionName, idxs] : collections)
+            {
+                juce::PopupMenu collectionMenu;
+                appendAlphabeticalPagedItems(collectionMenu, idxs, allItems, selectedInstrumentId, baseMenuId);
+                typeMenu.addSubMenu(collectionName + " (" + juce::String((int)idxs.size()) + ")", collectionMenu, true);
+            }
+        }
+
+        rootMenu.addSubMenu(typeLabel + " (" + juce::String(totalInType) + ")", typeMenu, true);
+    }
 }
 
 bool isGeneratedMidiInstrumentId(const juce::String& instrumentId)
@@ -492,7 +634,7 @@ void TrackHeaderComponent::setAvailableInstruments(const std::map<juce::String, 
 {
     expansionInstrumentItems.clear();
     
-    // Add instruments from each category
+    // Add instruments from each category with collection (expansion pack name) metadata
     for (const auto& [category, instruments] : byCategory)
     {
         for (const auto* inst : instruments)
@@ -500,7 +642,10 @@ void TrackHeaderComponent::setAvailableInstruments(const std::map<juce::String, 
             InstrumentMenuItem item;
             item.id = inst->id;
             item.name = cleanInstrumentMenuDisplayName(inst->name, category);
-            item.category = category;
+            item.category = normalizeInstrumentTypeLabel(category);
+            item.collection = inst->expansionName.trim().isNotEmpty()
+                ? inst->expansionName.trim()
+                : juce::String("Expansions");
             expansionInstrumentItems.push_back(item);
         }
     }
@@ -558,48 +703,49 @@ void TrackHeaderComponent::rebuildInstrumentCombo()
         }
     }
 
-    // Compact root list: current/default selection plus actions only. The full
-    // catalog stays in instrumentItems and is exposed through the browser menu.
+    // Multi-layer root dropdown: Current/Default -> Search -> Instrument Type -> Collection -> Instrument -> External SF2/SFZ
     instrumentCombo.clear(juce::dontSendNotification);
-    instrumentCombo.addSectionHeading("Track Instrument");
-
-    const auto defaultIndex = findInstrumentItemIndex("default_sine");
-    if (defaultIndex >= 0)
+    auto* rootMenu = instrumentCombo.getRootMenu();
+    if (rootMenu != nullptr)
     {
-        instrumentCombo.addItem("Default (Sine)", kDefaultInstrumentComboId);
-        compactComboInstrumentIndexById[kDefaultInstrumentComboId] = defaultIndex;
-    }
+        rootMenu->addSectionHeader("Track Instrument");
 
-    const auto currentIndex = findInstrumentItemIndex(selectedInstrumentId);
-    if (currentIndex >= 0 && !isDefaultInstrumentId(selectedInstrumentId) && !hasGeneratedMidiProgram)
-    {
-        instrumentCombo.addSeparator();
-        instrumentCombo.addSectionHeading("Current Instrument");
-        instrumentCombo.addItem(currentInstrumentDisplayName(), kCurrentInstrumentComboId);
-        compactComboInstrumentIndexById[kCurrentInstrumentComboId] = currentIndex;
-    }
-    else if (hasGeneratedMidiProgram)
-    {
-        instrumentCombo.addSeparator();
-        instrumentCombo.addSectionHeading("Generated MIDI");
-        instrumentCombo.addItem(currentInstrumentDisplayName(), kGeneratedMidiDisplayComboId);
-    }
+        const auto defaultIndex = findInstrumentItemIndex("default_sine");
+        if (defaultIndex >= 0)
+        {
+            rootMenu->addItem(kDefaultInstrumentComboId, "Default (Sine)", true, isDefaultInstrumentId(selectedInstrumentId));
+            compactComboInstrumentIndexById[kDefaultInstrumentComboId] = defaultIndex;
+        }
 
-    instrumentCombo.addSeparator();
-    instrumentCombo.addSectionHeading("Instrument Catalog");
-    instrumentCombo.addItem("Browse/Search Instruments...", kBrowseInstrumentsComboId);
+        const auto currentIndex = findInstrumentItemIndex(selectedInstrumentId);
+        if (currentIndex >= 0 && !isDefaultInstrumentId(selectedInstrumentId) && !hasGeneratedMidiProgram)
+        {
+            rootMenu->addItem(kCurrentInstrumentComboId, currentInstrumentDisplayName(), true, true);
+            compactComboInstrumentIndexById[kCurrentInstrumentComboId] = currentIndex;
+        }
+        else if (hasGeneratedMidiProgram)
+        {
+            rootMenu->addItem(kGeneratedMidiDisplayComboId, currentInstrumentDisplayName(), true, true);
+        }
 
-    // Add SoundFont loading options
-    instrumentCombo.addSeparator();
-    instrumentCombo.addSectionHeading("External Instruments");
-    instrumentCombo.addItem("Load SF2/SoundFont...", kLoadSf2ComboId);  // Special ID for SF2
-    instrumentCombo.addItem("Load SFZ Instrument...", kLoadSfzComboId); // Special ID for SFZ
+        rootMenu->addSeparator();
+        rootMenu->addItem(kSearchMenuResultId, "Search Instruments...");
+        rootMenu->addSeparator();
+        rootMenu->addSectionHeader("Browse by Type -> Collection");
+
+        appendMultiLayerCatalogSubmenus(*rootMenu, instrumentItems, selectedInstrumentId, kInstrumentMenuItemBaseId);
+
+        rootMenu->addSeparator();
+        rootMenu->addSectionHeader("External Instruments");
+        rootMenu->addItem(kLoadSf2ComboId, "Load SF2/SoundFont...");
+        rootMenu->addItem(kLoadSfzComboId, "Load SFZ Instrument...");
+    }
     
     // Select the current instrument or default
     if (!selectedInstrumentId.isEmpty())
         setSelectedInstrument(selectedInstrumentId);
     else if (!instrumentItems.empty())
-        instrumentCombo.setSelectedId(1, juce::dontSendNotification);
+        instrumentCombo.setSelectedId(kDefaultInstrumentComboId, juce::dontSendNotification);
 }
 
 void TrackHeaderComponent::onInstrumentSelected()
@@ -611,6 +757,14 @@ void TrackHeaderComponent::onInstrumentSelected()
     if (auto mappedIndex = compactComboInstrumentIndexById.find(selectedId); mappedIndex != compactComboInstrumentIndexById.end())
     {
         selectInstrumentMenuItem(mappedIndex->second);
+        return;
+    }
+
+    if (selectedId == kSearchMenuResultId)
+    {
+        if (!selectedInstrumentId.isEmpty())
+            setSelectedInstrument(selectedInstrumentId);
+        showInstrumentSearchDialog();
         return;
     }
 
@@ -645,6 +799,12 @@ void TrackHeaderComponent::onInstrumentSelected()
         // Reset combo to previous selection
         if (!selectedInstrumentId.isEmpty())
             setSelectedInstrument(selectedInstrumentId);
+        return;
+    }
+
+    if (selectedId >= kInstrumentMenuItemBaseId && selectedId < kLoadSf2ComboId)
+    {
+        selectInstrumentMenuItem(selectedId - kInstrumentMenuItemBaseId);
         return;
     }
 }
@@ -687,40 +847,7 @@ void TrackHeaderComponent::showInstrumentBrowserMenu()
     menu.addItem(kSearchMenuResultId, "Search Instruments...");
     menu.addSeparator();
 
-    std::map<juce::String, std::vector<int>> itemsByCategory;
-    juce::StringArray seenIds;
-
-    for (int i = 0; i < (int)instrumentItems.size(); ++i)
-    {
-        const auto& item = instrumentItems[(size_t)i];
-        if (!isBrowseCatalogItem(item) || seenIds.contains(item.id))
-            continue;
-
-        itemsByCategory[displayCategoryOrOther(item.category)].push_back(i);
-        seenIds.add(item.id);
-    }
-
-    if (itemsByCategory.empty())
-    {
-        menu.addItem(kSearchMenuResultId + 1, "No catalog instruments available", false, false);
-    }
-    else
-    {
-        for (const auto& [category, itemIndexes] : itemsByCategory)
-        {
-            juce::PopupMenu categoryMenu;
-            for (const auto itemIndex : itemIndexes)
-            {
-                const auto& item = instrumentItems[(size_t)itemIndex];
-                categoryMenu.addItem(kInstrumentMenuItemBaseId + itemIndex,
-                                     item.name,
-                                     true,
-                                     item.id == selectedInstrumentId);
-            }
-
-            menu.addSubMenu(category, categoryMenu, true);
-        }
-    }
+    appendMultiLayerCatalogSubmenus(menu, instrumentItems, selectedInstrumentId, kInstrumentMenuItemBaseId);
 
     juce::Component::SafePointer<TrackHeaderComponent> safeThis(this);
     menu.showMenuAsync(juce::PopupMenu::Options()
@@ -736,7 +863,7 @@ void TrackHeaderComponent::showInstrumentBrowserMenu()
                 return;
             }
 
-            if (result >= kInstrumentMenuItemBaseId)
+            if (result >= kInstrumentMenuItemBaseId && result < kLoadSf2ComboId)
                 safeThis->selectInstrumentMenuItem(result - kInstrumentMenuItemBaseId);
         });
 }
@@ -745,7 +872,8 @@ void TrackHeaderComponent::showInstrumentSearchDialog()
 {
     auto* dialog = new juce::AlertWindow("Search Instruments",
         "Enter part of an instrument name or category. Multiple words narrow the search.",
-        juce::MessageBoxIconType::QuestionIcon);
+        juce::MessageBoxIconType::QuestionIcon,
+        this);
 
     dialog->addTextEditor("query", "", "Search:");
     dialog->addButton("Search", 1, juce::KeyPress(juce::KeyPress::returnKey));

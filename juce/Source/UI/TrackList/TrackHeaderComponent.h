@@ -43,6 +43,7 @@ struct InstrumentMenuItem
     juce::String id;
     juce::String name;
     juce::String category;
+    juce::String collection;
 };
 
 //==============================================================================

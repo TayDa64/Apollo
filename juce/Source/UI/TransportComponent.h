@@ -52,6 +52,9 @@ public:
     void addListener(Listener* listener);
     void removeListener(Listener* listener);
 
+    /** Sync the displayed BPM slider to a loaded or generated song's BPM. */
+    void setBPM(int bpm, bool sendNotification = false);
+
     /** Optional provider used by the Tools menu to display checkmarks for open tools. */
     void setToolActiveProvider(std::function<bool(int)> provider) { toolActiveProvider = std::move(provider); }
 

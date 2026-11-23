@@ -642,9 +642,16 @@ InstrumentBrowserPanel::InstrumentBrowserPanel(juce::AudioDeviceManager& deviceM
     searchBox.setColour(juce::TextEditor::textColourId, AppColours::textPrimary);
     searchBox.onTextChange = [this]() { setSearchFilter(searchBox.getText()); };
 
-    // Setup Scan Button
-    scanButton.setColour(juce::TextButton::buttonColourId, AppColours::buttonBg);
-    scanButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    // Setup Add Folder & Scan Buttons
+    addFolderButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    addFolderButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    addFolderButton.setTooltip("Choose a local folder containing WAV/sample instruments or expansion packs to scan");
+    addFolderButton.onClick = [this]() { browseAndAddFolder(); };
+    addAndMakeVisible(addFolderButton);
+
+    scanButton.setColour(juce::TextButton::buttonColourId, AppColours::primary);
+    scanButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+    scanButton.setTooltip("Rescan configured instrument & expansion folders");
     scanButton.onClick = [this]() { requestInstrumentData(); };
     addAndMakeVisible(scanButton);
 
@@ -732,7 +739,10 @@ InstrumentBrowserPanel::InstrumentBrowserPanel(juce::AudioDeviceManager& deviceM
     categories = defaultCategories;
 }
 
-InstrumentBrowserPanel::~InstrumentBrowserPanel() {}
+InstrumentBrowserPanel::~InstrumentBrowserPanel()
+{
+    stopTimer();
+}
 
 void InstrumentBrowserPanel::paint(juce::Graphics& g)
 {
@@ -743,6 +753,21 @@ void InstrumentBrowserPanel::paint(juce::Graphics& g)
     g.fillRoundedRectangle(bounds, Layout::borderRadiusLG);
     g.setColour(AppColours::borderSubtle);
     g.drawRoundedRectangle(bounds, Layout::borderRadiusLG, 1.0f);
+
+    if (isScanning)
+    {
+        // Sleek indeterminate progress bar directly below the search/scan toolbar
+        auto bar = juce::Rectangle<float>(10.0f, 40.0f, juce::jmax(20.0f, (float)getWidth() - 20.0f), 3.0f);
+        g.setColour(AppColours::surfaceAlt);
+        g.fillRoundedRectangle(bar, 1.5f);
+
+        const float segW = bar.getWidth() * 0.28f;
+        const float travel = bar.getWidth() + segW;
+        const float segX = bar.getX() + scanAnimPhase * travel - segW;
+        auto seg = juce::Rectangle<float>(segX, bar.getY(), segW, bar.getHeight()).getIntersection(bar);
+        g.setColour(AppColours::primary);
+        g.fillRoundedRectangle(seg, 1.5f);
+    }
 }
 
 void InstrumentBrowserPanel::resized()
@@ -750,14 +775,18 @@ void InstrumentBrowserPanel::resized()
     auto bounds = getLocalBounds();
 
     // Use FlexBox for search bar layout
-    auto searchArea = bounds.removeFromTop(40).reduced(Layout::paddingMD, Layout::paddingSM);
+    auto searchArea = bounds.removeFromTop(42).reduced(Layout::paddingMD, Layout::paddingSM);
 
     juce::FlexBox searchFlex = Layout::createRowFlex();
-    searchFlex.items.add(juce::FlexItem(searchLabel).withWidth(60.0f).withHeight(30.0f));
-    searchFlex.items.add(juce::FlexItem(searchBox).withFlex(1.0f).withHeight(30.0f).withMargin({0, Layout::paddingSM, 0, Layout::paddingSM}));
-    searchFlex.items.add(juce::FlexItem(statusLabel).withWidth(180.0f).withHeight(30.0f).withMargin({0, 0, 0, Layout::paddingSM}));
-    searchFlex.items.add(juce::FlexItem(scanButton).withWidth(70.0f).withHeight(30.0f));
+    searchFlex.items.add(juce::FlexItem(searchLabel).withWidth(52.0f).withHeight(28.0f));
+    searchFlex.items.add(juce::FlexItem(searchBox).withFlex(1.0f).withHeight(28.0f).withMargin({0, Layout::paddingSM, 0, Layout::paddingSM}));
+    searchFlex.items.add(juce::FlexItem(addFolderButton).withWidth(94.0f).withHeight(28.0f).withMargin({0, Layout::paddingSM, 0, 0}));
+    searchFlex.items.add(juce::FlexItem(scanButton).withWidth(84.0f).withHeight(28.0f));
     searchFlex.performLayout(searchArea);
+
+    // Status row directly below toolbar (always full width so scan progress / counts never clip)
+    bounds.removeFromTop(4);
+    statusLabel.setBounds(bounds.removeFromTop(20).reduced(Layout::paddingMD, 0));
 
     // Category tabs (adaptive height)
     int tabHeight = juce::jmax(32, juce::jmin(40, bounds.getHeight() / 10));
@@ -775,12 +804,16 @@ void InstrumentBrowserPanel::resized()
 
 void InstrumentBrowserPanel::loadFromJSON(const juce::String& json)
 {
+    isScanning = false;
+    stopTimer();
+    scanButton.setButtonText("Scan");
     scanButton.setEnabled(true);
 
     auto parsedJSON = juce::JSON::parse(json);
     if (parsedJSON.isVoid())
     {
-        statusLabel.setText("Invalid instrument data", juce::dontSendNotification);
+        statusLabel.setText("Invalid instrument data received from backend", juce::dontSendNotification);
+        repaint();
         return;
     }
 
@@ -848,24 +881,102 @@ void InstrumentBrowserPanel::loadFromJSON(const juce::String& json)
     }
 
     const int count = (int) parsedJSON.getProperty("count", 0);
-    if (count > 0)
-        statusLabel.setText("Loaded " + juce::String(count) + " manual-browse instruments", juce::dontSendNotification);
-    else
-        statusLabel.setText("No scanned instruments yet — use Scan to build the manual browse list", juce::dontSendNotification);
+    int sourceCount = 0;
+    if (auto* sourcesObj = parsedJSON.getProperty("sources", juce::var()).getDynamicObject())
+        sourceCount = sourcesObj->getProperties().size();
 
     // If current category isn't present, fall back to the first available category.
     if (instrumentsByCategory.find(currentCategory) == instrumentsByCategory.end() && !instrumentsByCategory.empty())
         currentCategory = instrumentsByCategory.begin()->first;
 
     updateInstrumentList();
+
+    if (count > 0)
+    {
+        juce::String summary = "Loaded " + juce::String(count) + " instruments";
+        if (sourceCount > 0)
+            summary += " from " + juce::String(sourceCount) + (sourceCount == 1 ? " folder" : " folders");
+        statusLabel.setColour(juce::Label::textColourId, AppColours::success);
+        statusLabel.setText(summary, juce::dontSendNotification);
+    }
+    else
+    {
+        statusLabel.setColour(juce::Label::textColourId, AppColours::warning);
+        statusLabel.setText("0 instruments found — click 'Add Folder...' to select your sample/expansion directory", juce::dontSendNotification);
+    }
+    repaint();
 }
 
 void InstrumentBrowserPanel::requestInstrumentData()
 {
-    statusLabel.setText("Scanning library for manual browse choices...", juce::dontSendNotification);
+    isScanning = true;
+    scanAnimPhase = 0.0f;
+    scanStartTimeMs = juce::Time::currentTimeMillis();
+    statusLabel.setColour(juce::Label::textColourId, AppColours::primary);
+    statusLabel.setText("Scanning configured instrument & expansion folders...", juce::dontSendNotification);
+    scanButton.setButtonText("Scanning...");
     scanButton.setEnabled(false);
+    startTimerHz(30);
+    repaint();
     // Request data from backend via listener
     listeners.call([&](Listener& l) { l.requestLibraryInstruments(); });
+}
+
+void InstrumentBrowserPanel::notifyScanFailed(const juce::String& reason)
+{
+    isScanning = false;
+    stopTimer();
+    scanButton.setButtonText("Scan");
+    scanButton.setEnabled(true);
+    statusLabel.setColour(juce::Label::textColourId, AppColours::warning);
+    statusLabel.setText(reason.isNotEmpty() ? reason : "Instrument scan could not complete", juce::dontSendNotification);
+    repaint();
+}
+
+void InstrumentBrowserPanel::timerCallback()
+{
+    if (!isScanning)
+    {
+        stopTimer();
+        return;
+    }
+
+    scanAnimPhase += 0.03f;
+    if (scanAnimPhase > 1.0f)
+        scanAnimPhase -= 1.0f;
+
+    const auto elapsedMs = juce::Time::currentTimeMillis() - scanStartTimeMs;
+    if (elapsedMs > 45000)
+    {
+        notifyScanFailed("Scan timed out — check server connection or click Scan to retry");
+        return;
+    }
+
+    if (isShowing())
+        repaint(0, 38, getWidth(), 8);
+}
+
+void InstrumentBrowserPanel::browseAndAddFolder()
+{
+    auto chooser = std::make_shared<juce::FileChooser>(
+        "Select Instrument / Sample Library Folder",
+        juce::File::getSpecialLocation(juce::File::userHomeDirectory));
+
+    juce::Component::SafePointer<InstrumentBrowserPanel> safeThis(this);
+    chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+        [safeThis, chooser](const juce::FileChooser& fc)
+        {
+            if (safeThis == nullptr)
+                return;
+            auto folder = fc.getResult();
+            if (folder.isDirectory())
+            {
+                safeThis->listeners.call([&](Listener& l) {
+                    l.addInstrumentFolderRequested(folder);
+                });
+                safeThis->requestInstrumentData();
+            }
+        });
 }
 
 void InstrumentBrowserPanel::setSearchFilter(const juce::String& searchText)

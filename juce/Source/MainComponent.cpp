@@ -188,6 +188,21 @@ juce::String libraryDropdownDisplayName(const InstrumentInfo& info, const juce::
     return cleanLibraryDropdownDisplayName(displayName, sectionCategory);
 }
 
+juce::String extractCollectionNameForSample(const juce::File& sampleFile)
+{
+    auto dir = sampleFile.getParentDirectory();
+    for (int depth = 0; depth < 4 && dir.exists(); ++depth)
+    {
+        auto parent = dir.getParentDirectory();
+        const auto parentName = parent.getFileName().toLowerCase();
+        if (parentName == "expansions" || parentName == "instruments" || parentName == "samples")
+            return dir.getFileName();
+        dir = parent;
+    }
+    const auto fallback = sampleFile.getParentDirectory().getFileName();
+    return fallback.isNotEmpty() ? fallback : juce::String("User Library");
+}
+
 std::vector<UI::InstrumentMenuItem> buildLibraryDropdownItemsFromCatalog(const juce::String& json)
 {
     std::vector<UI::InstrumentMenuItem> items;
@@ -231,7 +246,8 @@ std::vector<UI::InstrumentMenuItem> buildLibraryDropdownItemsFromCatalog(const j
             UI::InstrumentMenuItem item;
             item.id = itemId;
             item.name = libraryDropdownDisplayName(info, sampleFile, displayCategory);
-            item.category = "Library · " + displayCategory;
+            item.category = displayCategory;
+            item.collection = extractCollectionNameForSample(sampleFile);
             items.push_back(item);
         }
     }
@@ -1676,6 +1692,20 @@ void MainComponent::setupBottomPanel()
         instrumentBrowser->requestInstrumentData();
 }
 
+void MainComponent::transportBPMChanged(int newBPM)
+{
+    const int clamped = juce::jlimit(40, 240, newBPM);
+    audioEngine.setPlaybackBpm((double)clamped);
+
+    if (visualizationPanel)
+        visualizationPanel->setBPM(clamped);
+    if (timelineComponent)
+        timelineComponent->setBPM(clamped);
+
+    currentStatus = "Tempo: " + juce::String(clamped) + " BPM";
+    repaint();
+}
+
 void MainComponent::toolsMenuItemSelected(int itemId)
 {
     showToolWindow(itemId);
@@ -1975,18 +2005,31 @@ void MainComponent::scanLocalExpansions()
     
     DBG("MainComponent::scanLocalExpansions - Starting expansion scan");
     
-    // Try multiple possible expansion locations
-    juce::Array<juce::File> possibleExpansionDirs = {
-        // From Debug build output: .../juce/build/MultimodalMusicGen_artefacts/Debug/
-        // Need to go up 5 levels to get to "AI Music Generator"
+    // Try local repo, persisted user folders, and sibling expansion directories
+    juce::Array<juce::File> possibleExpansionDirs;
+    auto savedFolders = juce::StringArray::fromTokens(appState.getLastInstrumentPath(), ";", "");
+    for (const auto& saved : savedFolders)
+    {
+        juce::File dir(saved.trim());
+        if (dir.isDirectory())
+            possibleExpansionDirs.addIfNotAlreadyThere(dir);
+    }
+
+    possibleExpansionDirs.addIfNotAlreadyThere(
         appDir.getParentDirectory()  // MultimodalMusicGen_artefacts
               .getParentDirectory()  // build
-              .getParentDirectory()  // juce  
-              .getParentDirectory()  // multimodal-ai-music-gen
-              .getParentDirectory()  // AI Music Generator
-              .getChildFile("expansions"),
-        juce::File("C:/dev/AI Music Generator/expansions")  // Absolute fallback
-    };
+              .getParentDirectory()  // juce
+              .getParentDirectory()  // apollo
+              .getChildFile("expansions"));
+    possibleExpansionDirs.addIfNotAlreadyThere(
+        appDir.getParentDirectory()
+              .getParentDirectory()
+              .getParentDirectory()
+              .getParentDirectory()
+              .getParentDirectory()
+              .getChildFile("expansions"));
+    possibleExpansionDirs.addIfNotAlreadyThere(juce::File("C:/dev/MUSE-ai/expansions"));
+    possibleExpansionDirs.addIfNotAlreadyThere(juce::File("C:/dev/AI Music Generator/expansions"));
     
     for (auto& dir : possibleExpansionDirs)
     {
@@ -2409,6 +2452,22 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                                     + midiFile.getFileNameWithoutExtension()
                                     + " (no live FX/mastering)";
             }
+        }
+
+        // Sync native song BPM to AudioEngine, Transport BPM slider, and grids
+        {
+            double songBpm = audioEngine.getMidiPlayer().getBPM();
+            if (songBpm <= 0.0)
+                songBpm = (double)appState.getBPM();
+            const int roundedBpm = juce::jlimit(40, 240, (int)std::round(songBpm));
+            audioEngine.setNativeBpm(songBpm);
+            appState.setBPM(roundedBpm);
+            if (transportBar)
+                transportBar->setBPM(roundedBpm, false);
+            if (visualizationPanel)
+                visualizationPanel->setBPM(roundedBpm);
+            if (timelineComponent)
+                timelineComponent->setBPM(roundedBpm);
         }
 
         // Prefer the backend-rendered/mastered audio for playback, while keeping MIDI loaded above
@@ -2914,6 +2973,22 @@ void MainComponent::fileSelected(const juce::File& file)
         applyGeneratedInstrumentSamples(hydrated);
         applyGeneratedInstrumentPatchSubset(hydrated);
 
+        // Sync native song BPM to AudioEngine, Transport slider, and grids
+        {
+            double songBpm = audioEngine.getMidiPlayer().getBPM();
+            if (songBpm <= 0.0)
+                songBpm = (double)appState.getBPM();
+            const int roundedBpm = juce::jlimit(40, 240, (int)std::round(songBpm));
+            audioEngine.setNativeBpm(songBpm);
+            appState.setBPM(roundedBpm);
+            if (transportBar)
+                transportBar->setBPM(roundedBpm, false);
+            if (visualizationPanel)
+                visualizationPanel->setBPM(roundedBpm);
+            if (timelineComponent)
+                timelineComponent->setBPM(roundedBpm);
+        }
+
         // Prefer the sibling mastered WAV for authentic playback while keeping MIDI loaded in Arrange/Piano Roll
         const auto siblingAudio = findSiblingMasteredAudioForMidi(file);
         if (siblingAudio.existsAsFile() && audioEngine.loadAudioFile(siblingAudio))
@@ -3128,6 +3203,12 @@ void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& 
         repaint();
         return;
     }
+
+    // Ensure AudioEngine has enough tracks for generated multi-track songs (> 4 tracks)
+    while (trackIndex >= 0 && audioEngine.getNumTracks() <= trackIndex)
+        audioEngine.addTrack("Track " + juce::String(audioEngine.getNumTracks() + 1));
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
     
     // Load the instrument for this track
     if (isSampleInstrumentId(instrumentId))
@@ -3142,12 +3223,17 @@ void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& 
         currentStatus = "Loading sample...";
         repaint();
 
-        juce::Thread::launch([this, trackIndex, sampleFile]() {
-            audioEngine.loadInstrument(trackIndex, sampleFile, sampleFile.getFileNameWithoutExtension());
+        juce::Thread::launch([safeThis, trackIndex, sampleFile]() {
+            if (safeThis == nullptr)
+                return;
+            safeThis->audioEngine.loadInstrument(trackIndex, sampleFile, sampleFile.getFileNameWithoutExtension());
 
-            juce::MessageManager::callAsync([this, name = sampleFile.getFileNameWithoutExtension()]() {
-                currentStatus = "Ready (" + name + ")";
-                repaint();
+            juce::MessageManager::callAsync([safeThis, trackIndex, name = sampleFile.getFileNameWithoutExtension()]() {
+                if (safeThis == nullptr)
+                    return;
+                safeThis->audioEngine.playNote(trackIndex, 60, 0.75f, 0.3f);
+                safeThis->currentStatus = "Loaded " + name + " on Track " + juce::String(trackIndex + 1);
+                safeThis->repaint();
             });
         });
     }
@@ -3166,21 +3252,26 @@ void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& 
         repaint();
         
         // Load instrument asynchronously to avoid blocking UI
-        juce::Thread::launch([this, trackIndex, instrumentId]() {
-            bool success = audioEngine.loadTrackInstrument(trackIndex, instrumentId);
+        juce::Thread::launch([safeThis, trackIndex, instrumentId]() {
+            if (safeThis == nullptr)
+                return;
+            bool success = safeThis->audioEngine.loadTrackInstrument(trackIndex, instrumentId);
             
             // Update UI on message thread
-            juce::MessageManager::callAsync([this, success, instrumentId]() {
+            juce::MessageManager::callAsync([safeThis, trackIndex, success, instrumentId]() {
+                if (safeThis == nullptr)
+                    return;
                 if (success)
                 {
-                    currentStatus = "Ready";
+                    safeThis->audioEngine.playNote(trackIndex, 60, 0.75f, 0.3f);
+                    safeThis->currentStatus = "Loaded instrument on Track " + juce::String(trackIndex + 1);
                 }
                 else
                 {
-                    currentStatus = "Failed to load instrument";
+                    safeThis->currentStatus = "Failed to load instrument";
                     DBG("Failed to load instrument: " << instrumentId);
                 }
-                repaint();
+                safeThis->repaint();
             });
         });
     }
@@ -3350,38 +3441,109 @@ void MainComponent::onInstrumentsLoaded(const juce::String& json)
 void MainComponent::requestLibraryInstruments()
 {
     if (!ensureBackendConnected("Request instruments"))
+    {
+        if (instrumentBrowser)
+            instrumentBrowser->notifyScanFailed("Backend offline — waiting for server connection...");
         return;
+    }
 
     {
         DBG("MainComponent: Requesting library instruments");
 
-        auto findInstrumentsDirectory = []() -> juce::File {
-            juce::Array<juce::File> startPoints;
-            startPoints.add(juce::File::getCurrentWorkingDirectory());
-            startPoints.add(juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory());
-
-            for (auto start : startPoints)
-            {
-                auto dir = start;
-                for (int depth = 0; depth < 10 && dir.exists(); ++depth)
-                {
-                    auto instrumentsDir = dir.getChildFile("instruments");
-                    if (instrumentsDir.isDirectory())
-                        return instrumentsDir;
-                    dir = dir.getParentDirectory();
-                }
-            }
-            return {};
+        juce::StringArray paths;
+        std::set<std::string> seenPaths;
+        auto addDirectoryIfValid = [&paths, &seenPaths](const juce::File& dir) {
+            if (!dir.isDirectory())
+                return;
+            const auto full = dir.getFullPathName();
+            const auto key = full.toLowerCase().toStdString();
+            if (seenPaths.insert(key).second)
+                paths.add(full);
         };
 
-        juce::StringArray paths;
-        if (auto instrumentsDir = findInstrumentsDirectory(); instrumentsDir.isDirectory())
-            paths.add(instrumentsDir.getFullPathName());
+        // 1. User-configured folders saved via "Add Folder..."
+        auto savedFolders = juce::StringArray::fromTokens(appState.getLastInstrumentPath(), ";", "");
+        for (const auto& saved : savedFolders)
+        {
+            const auto trimmed = saved.trim();
+            if (trimmed.isNotEmpty())
+                addDirectoryIfValid(juce::File(trimmed));
+        }
 
-        // If we couldn't resolve a stable absolute path, fall back to the server-side defaults.
-        // (Server will error if it has no configured defaults.)
+        // 2. Repo-local instruments/ and expansions/ directories
+        bool hasLocalExpansions = false;
+        juce::Array<juce::File> startPoints;
+        startPoints.add(juce::File::getCurrentWorkingDirectory());
+        startPoints.add(juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory());
+
+        for (auto start : startPoints)
+        {
+            auto dir = start;
+            for (int depth = 0; depth < 8 && dir.exists(); ++depth)
+            {
+                addDirectoryIfValid(dir.getChildFile("instruments"));
+                auto expDir = dir.getChildFile("expansions");
+                if (expDir.isDirectory())
+                {
+                    addDirectoryIfValid(expDir);
+                    hasLocalExpansions = true;
+                }
+                dir = dir.getParentDirectory();
+            }
+        }
+
+        // 3. First available sibling local expansion library if no repo-local expansions exist (never bundled)
+        if (!hasLocalExpansions)
+        {
+            for (const auto* siblingPath : { "C:/dev/MUSE-ai/expansions", "C:/dev/AI Music Generator/expansions" })
+            {
+                juce::File siblingDir(siblingPath);
+                if (siblingDir.isDirectory())
+                {
+                    addDirectoryIfValid(siblingDir);
+                    break;
+                }
+            }
+        }
+
         oscBridge->sendGetInstruments(paths);
     }
+}
+
+void MainComponent::addInstrumentFolderRequested(const juce::File& folder)
+{
+    if (!folder.isDirectory())
+        return;
+
+    auto savedFolders = juce::StringArray::fromTokens(appState.getLastInstrumentPath(), ";", "");
+    savedFolders.removeEmptyStrings(true);
+    const auto fullPath = folder.getFullPathName();
+
+    bool alreadyPresent = false;
+    for (const auto& existing : savedFolders)
+    {
+        if (existing.trim().equalsIgnoreCase(fullPath))
+        {
+            alreadyPresent = true;
+            break;
+        }
+    }
+
+    if (!alreadyPresent)
+    {
+        savedFolders.add(fullPath);
+        appState.setLastInstrumentPath(savedFolders.joinIntoString(";"));
+        appState.saveSettings();
+    }
+
+    // Immediately scan local expansions inside the chosen folder for Arrange track dropdowns
+    audioEngine.scanExpansions(folder);
+    auto instrumentsByCategory = audioEngine.getInstrumentsByCategory();
+    if (!instrumentsByCategory.empty() && visualizationPanel)
+        visualizationPanel->setAvailableInstruments(instrumentsByCategory);
+
+    currentStatus = "Added instrument folder: " + folder.getFileName();
+    repaint();
 }
 
 //==============================================================================

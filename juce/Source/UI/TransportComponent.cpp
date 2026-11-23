@@ -138,8 +138,9 @@ void TransportComponent::setupSliders()
     // BPM slider
     bpmSlider.setSliderStyle(juce::Slider::LinearHorizontal);
     bpmSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 45, 20);
-    bpmSlider.setRange(60, 200, 1);
-    bpmSlider.setValue(appState.getBPM());
+    bpmSlider.setRange(40, 240, 1);
+    bpmSlider.setValue(appState.getBPM(), juce::dontSendNotification);
+    bpmSlider.setTooltip("Adjust live playback tempo (BPM) and grid speed");
     bpmSlider.onValueChange = [this] {
         int newBPM = (int)bpmSlider.getValue();
         appState.setBPM(newBPM);
@@ -674,4 +675,10 @@ void TransportComponent::addListener(Listener* listener)
 void TransportComponent::removeListener(Listener* listener)
 {
     listeners.remove(listener);
+}
+
+void TransportComponent::setBPM(int bpm, bool sendNotification)
+{
+    const int clamped = juce::jlimit(40, 240, bpm);
+    bpmSlider.setValue((double)clamped, sendNotification ? juce::sendNotificationSync : juce::dontSendNotification);
 }

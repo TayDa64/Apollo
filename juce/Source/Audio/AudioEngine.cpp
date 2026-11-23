@@ -796,8 +796,9 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     // Prepare MIDI player
     midiPlayer.prepareToPlay(sampleRate, samplesPerBlockExpected);
 
-    // Prepare audio-file transport
+    // Prepare audio-file transport + tempo resampling wrapper
     audioTransportSource.prepareToPlay(samplesPerBlockExpected, sampleRate);
+    audioResamplingSource.prepareToPlay(samplesPerBlockExpected, sampleRate);
     
     // Prepare Mixer
     mixerGraph.prepareToPlay(sampleRate, samplesPerBlockExpected);
@@ -812,6 +813,7 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
 
 void AudioEngine::releaseResources()
 {
+    audioResamplingSource.releaseResources();
     audioTransportSource.releaseResources();
     midiPlayer.releaseResources();
     mixerGraph.releaseResources();
@@ -833,7 +835,7 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
 
     if (shouldRenderAudioFile)
     {
-        audioTransportSource.getNextAudioBlock(bufferToFill);
+        audioResamplingSource.getNextAudioBlock(bufferToFill);
 
         if (looping.load())
         {
@@ -1236,7 +1238,12 @@ bool AudioEngine::loadAudioFile(const juce::File& audioFile)
     audioTransportSource.setPosition(0.0);
 
     if (currentSampleRate > 0.0 && currentBufferSize > 0)
+    {
         audioTransportSource.prepareToPlay(currentBufferSize, currentSampleRate);
+        audioResamplingSource.prepareToPlay(currentBufferSize, currentSampleRate);
+    }
+    audioResamplingSource.flushBuffers();
+    audioResamplingSource.setResamplingRatio(playbackRateRatio.load());
 
     audioFileLoaded = true;
 
@@ -1392,7 +1399,10 @@ void AudioEngine::setPlaybackPosition(double positionSeconds)
     endOfStreamStopQueued.store(false);
 
     if (audioFileLoaded.load())
+    {
         audioTransportSource.setPosition(clamped);
+        audioResamplingSource.flushBuffers();
+    }
 
     midiPlayer.setPosition(clamped);
     // Silence all sustaining track voices so scrubbing never leaves hanging notes or stacked distortion
@@ -1401,6 +1411,28 @@ void AudioEngine::setPlaybackPosition(double positionSeconds)
     notifyListeners([clamped](Listener* l) {
         l->playbackPositionChanged(clamped);
     });
+}
+
+void AudioEngine::setNativeBpm(double bpm)
+{
+    const double clampedBpm = juce::jlimit(30.0, 300.0, bpm > 0.0 ? bpm : 120.0);
+    nativeAudioBpm.store(clampedBpm);
+    playbackRateRatio.store(1.0);
+    midiPlayer.setTempoMultiplier(1.0);
+    audioResamplingSource.setResamplingRatio(1.0);
+}
+
+void AudioEngine::setPlaybackBpm(double targetBpm)
+{
+    double baseBpm = nativeAudioBpm.load();
+    if (baseBpm <= 0.0)
+        baseBpm = midiPlayer.getBPM() > 0.0 ? midiPlayer.getBPM() : 120.0;
+
+    const double clampedTarget = juce::jlimit(30.0, 300.0, targetBpm);
+    const double ratio = juce::jlimit(0.5, 2.0, clampedTarget / baseBpm);
+    playbackRateRatio.store(ratio);
+    midiPlayer.setTempoMultiplier(ratio);
+    audioResamplingSource.setResamplingRatio(ratio);
 }
 
 double AudioEngine::getTotalDuration() const

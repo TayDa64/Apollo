@@ -348,7 +348,8 @@ private:
 */
 class InstrumentBrowserPanel : public juce::Component,
                                 public CategoryTabBar::Listener,
-                                public InstrumentListComponent::Listener
+                                public InstrumentListComponent::Listener,
+                                private juce::Timer
 {
 public:
     //==============================================================================
@@ -365,6 +366,9 @@ public:
     
     /** Request instrument data from Python backend */
     void requestInstrumentData();
+
+    /** Notify UI that a scan could not start or failed (re-enables Scan button). */
+    void notifyScanFailed(const juce::String& reason);
     
     /** Filter instruments by search text */
     void setSearchFilter(const juce::String& searchText);
@@ -383,6 +387,7 @@ public:
         virtual ~Listener() = default;
         virtual void instrumentChosen(const InstrumentInfo& info) = 0;
         virtual void requestLibraryInstruments() {}
+        virtual void addInstrumentFolderRequested(const juce::File& folder) { juce::ignoreUnused(folder); }
     };
     
     void addListener(Listener* l) { listeners.add(l); }
@@ -393,17 +398,23 @@ private:
     void categorySelected(const juce::String& category) override;
     void instrumentSelected(const InstrumentInfo& info) override;
     void instrumentActivated(const InstrumentInfo& info) override;
+    void timerCallback() override;
     
     void updateInstrumentList();
     void applyFilters();
+    void browseAndAddFolder();
     
     //==============================================================================
     // Search bar
     juce::TextEditor searchBox;
     juce::Label searchLabel { {}, "Search" };
+    juce::TextButton addFolderButton { "Add Folder..." };
     juce::TextButton scanButton { "Scan" };
-    juce::Label helperLabel { {}, "Badges show origin only (Library / Expansion / Local). Browsing here is manual; empty/no-match states do not imply a smart fallback success." };
+    juce::Label helperLabel { {}, "Badges show origin only (Library / Expansion / Local). Add your own sample folders or click Scan to refresh." };
     juce::Label statusLabel { {}, "" };
+    bool isScanning = false;
+    float scanAnimPhase = 0.0f;
+    juce::int64 scanStartTimeMs = 0;
     
     // Category tabs
     CategoryTabBar categoryTabs;

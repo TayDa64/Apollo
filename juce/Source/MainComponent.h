@@ -132,6 +132,7 @@ public:
     // InstrumentBrowserPanel::Listener
     void instrumentChosen(const InstrumentInfo& info) override;
     void requestLibraryInstruments() override;
+    void addInstrumentFolderRequested(const juce::File& folder) override;
     
     //==============================================================================
     // FXChainPanel::Listener
@@ -186,7 +187,7 @@ public:
     void transportPauseRequested() override {}
     void transportStopRequested() override {}
     void transportPositionChanged(double newPosition) override {}
-    void transportBPMChanged(int newBPM) override {}
+    void transportBPMChanged(int newBPM) override;
     void toolsMenuItemSelected(int itemId) override;
 
     //==============================================================================

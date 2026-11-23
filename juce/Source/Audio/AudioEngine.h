@@ -175,6 +175,14 @@ public:
     
     /** Get total duration of loaded MIDI in seconds */
     double getTotalDuration() const;
+
+    /** Set the native BPM of the currently loaded song and reset playback tempo ratio to 1.0x. */
+    void setNativeBpm(double bpm);
+    double getNativeBpm() const { return nativeAudioBpm.load(); }
+
+    /** Adjust live playback tempo (both MIDI and mastered WAV) relative to native BPM. */
+    void setPlaybackBpm(double targetBpm);
+    double getPlaybackRateRatio() const { return playbackRateRatio.load(); }
     
     /** Get the MidiPlayer for direct access (advanced usage) */
     MidiPlayer& getMidiPlayer() { return midiPlayer; }
@@ -492,8 +500,11 @@ private:
     // Audio file playback (preferred over MIDI when loaded)
     std::unique_ptr<juce::AudioFormatReaderSource> audioReaderSource;
     juce::AudioTransportSource audioTransportSource;
+    juce::ResamplingAudioSource audioResamplingSource { &audioTransportSource, false, 2 };
     std::atomic<bool> audioFileLoaded { false };
     std::atomic<bool> endOfStreamStopQueued { false };
+    std::atomic<double> nativeAudioBpm { 120.0 };
+    std::atomic<double> playbackRateRatio { 1.0 };
 
     // Master output controls
     std::atomic<float> masterGain { 1.0f };
