@@ -215,9 +215,12 @@ private:
     
     //==============================================================================
     // UI Components
+    class SidebarResizeHandle;
     std::unique_ptr<TransportComponent> transportBar;
     std::unique_ptr<TimelineComponent> timelineComponent;
     std::unique_ptr<PromptPanel> promptPanel;
+    std::unique_ptr<SidebarResizeHandle> sidebarResizeHandle;
+    int customSidebarWidth = 360;  // Draggable width for the Agent Rail (clamped 280..560)
     std::unique_ptr<ProgressOverlay> progressOverlay;
     std::unique_ptr<VisualizationPanel> visualizationPanel;
     

@@ -202,6 +202,126 @@ private:
 };
 
 //==============================================================================
+// CollapseChevronButton — crisp vector double-chevron that never truncates
+//==============================================================================
+class PromptPanel::CollapseChevronButton : public juce::Button
+{
+public:
+    CollapseChevronButton() : juce::Button("CollapseSidebar") {}
+
+    void setPointingRight(bool right)
+    {
+        if (pointingRight != right)
+        {
+            pointingRight = right;
+            repaint();
+        }
+    }
+
+    void paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override
+    {
+        auto bounds = getLocalBounds().toFloat().reduced(0.5f);
+        auto bg = shouldDrawButtonAsDown ? AppColours::buttonPressed
+                : (shouldDrawButtonAsHighlighted ? AppColours::buttonHover : AppColours::surfaceAlt);
+        g.setColour(bg);
+        g.fillRoundedRectangle(bounds, 4.0f);
+        g.setColour(AppColours::border);
+        g.drawRoundedRectangle(bounds, 4.0f, 1.0f);
+
+        const float cx = bounds.getCentreX();
+        const float cy = bounds.getCentreY();
+        const float dir = pointingRight ? 1.0f : -1.0f;
+
+        auto drawChevron = [&](float offsetX)
+        {
+            juce::Path p;
+            p.startNewSubPath(cx + offsetX - dir * 2.5f, cy - 4.0f);
+            p.lineTo(cx + offsetX + dir * 2.0f, cy);
+            p.lineTo(cx + offsetX - dir * 2.5f, cy + 4.0f);
+            g.strokePath(p, juce::PathStrokeType(1.7f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        };
+
+        g.setColour(AppColours::textPrimary);
+        drawChevron(-2.5f);
+        drawChevron(2.5f);
+    }
+
+private:
+    bool pointingRight = false;
+};
+
+//==============================================================================
+// ComposerResizeHandle — horizontal drag splitter to resize the prompt input
+//==============================================================================
+class PromptPanel::ComposerResizeHandle : public juce::Component,
+                                          public juce::SettableTooltipClient
+{
+public:
+    ComposerResizeHandle()
+    {
+        setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
+        setTooltip("Drag up/down to resize prompt box (double-click to reset)");
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        const float cx = (float)getWidth() * 0.5f;
+        const float cy = (float)getHeight() * 0.5f;
+
+        g.setColour(dragging ? AppColours::primary.withAlpha(0.85f)
+                             : (hovered ? AppColours::textSecondary.withAlpha(0.65f)
+                                        : AppColours::border.withAlpha(0.55f)));
+        g.fillRoundedRectangle(8.0f, cy - 0.75f, (float)getWidth() - 16.0f, 1.5f, 0.75f);
+
+        // Center horizontal grip pill
+        g.setColour(dragging ? AppColours::primaryLight
+                             : (hovered ? AppColours::textPrimary
+                                        : AppColours::textSecondary.withAlpha(0.7f)));
+        g.fillRoundedRectangle(cx - 20.0f, cy - 2.0f, 40.0f, 4.0f, 2.0f);
+    }
+
+    void mouseEnter(const juce::MouseEvent&) override { hovered = true; repaint(); }
+    void mouseExit(const juce::MouseEvent&) override { hovered = false; repaint(); }
+
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        dragging = true;
+        dragStartScreenY = e.getScreenY();
+        if (onDragStarted)
+            onDragStarted();
+        repaint();
+    }
+
+    void mouseDrag(const juce::MouseEvent& e) override
+    {
+        // Dragging UP yields negative deltaY -> increase composer height
+        if (onDragged)
+            onDragged(dragStartScreenY - e.getScreenY());
+    }
+
+    void mouseUp(const juce::MouseEvent&) override
+    {
+        dragging = false;
+        repaint();
+    }
+
+    void mouseDoubleClick(const juce::MouseEvent&) override
+    {
+        if (onResetRequested)
+            onResetRequested();
+    }
+
+    std::function<void()> onDragStarted;
+    std::function<void(int)> onDragged;
+    std::function<void()> onResetRequested;
+
+private:
+    bool hovered = false;
+    bool dragging = false;
+    int dragStartScreenY = 0;
+};
+
+//==============================================================================
 PromptPanel::PromptPanel(AppState& state)
     : appState(state)
 {
@@ -230,15 +350,15 @@ PromptPanel::~PromptPanel()
 //==============================================================================
 void PromptPanel::setupHeaderControls()
 {
-    chatModeButton.setClickingTogglesState(false);
-    chatModeButton.setTooltip("Conversational Producer Agent thread + composer");
-    chatModeButton.onClick = [this]() { setViewMode(ViewMode::Chat); };
-    addAndMakeVisible(chatModeButton);
-
-    builderModeButton.setClickingTogglesState(false);
-    builderModeButton.setTooltip("Structured studio prompt form with quick-tag chips");
-    builderModeButton.onClick = [this]() { setViewMode(ViewMode::Builder); };
-    addAndMakeVisible(builderModeButton);
+    modeCombo.addItem("Chat", 1);
+    modeCombo.addItem("Builder", 2);
+    modeCombo.setSelectedId(1, juce::dontSendNotification);
+    modeCombo.setTooltip("Switch workspace mode (Chat Agent / Prompt Builder - extensible for future modes)");
+    modeCombo.onChange = [this]() {
+        const int id = modeCombo.getSelectedId();
+        setViewMode(id == 2 ? ViewMode::Builder : ViewMode::Chat);
+    };
+    addAndMakeVisible(modeCombo);
 
     providerIds = { "apollo_local", "claude_sdk", "openai_codex", "gemini_cli" };
     providerCombo.addItem("Apollo Local", 1);
@@ -247,19 +367,20 @@ void PromptPanel::setupHeaderControls()
     providerCombo.addItem("Gemini SDK", 4);
     providerCombo.setSelectedId(1, juce::dontSendNotification);
     providerCombo.setTooltip("Select Producer Agent provider (Apollo Local active; frontier SDK slots ready for subscription sign-in)");
+    providerCombo.onChange = [this]() { resized(); };
     addAndMakeVisible(providerCombo);
 
     clearChatButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
-    clearChatButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    clearChatButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     clearChatButton.setTooltip("Start a fresh conversation thread");
     clearChatButton.onClick = [this]() { clearChatThread(); };
     addAndMakeVisible(clearChatButton);
 
-    collapseButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
-    collapseButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
-    collapseButton.setTooltip("Collapse / expand Agent sidebar");
-    collapseButton.onClick = [this]() { setCollapsed(!collapsed); };
-    addAndMakeVisible(collapseButton);
+    collapseButton = std::make_unique<CollapseChevronButton>();
+    collapseButton->setPointingRight(false);
+    collapseButton->setTooltip("Collapse / expand Agent sidebar");
+    collapseButton->onClick = [this]() { setCollapsed(!collapsed); };
+    addAndMakeVisible(*collapseButton);
 }
 
 void PromptPanel::setupChatThread()
@@ -267,6 +388,30 @@ void PromptPanel::setupChatThread()
     chatViewport.setViewedComponent(&chatContainer, false);
     chatViewport.setScrollBarsShown(true, false);
     addAndMakeVisible(chatViewport);
+
+    composerResizeHandle = std::make_unique<ComposerResizeHandle>();
+    {
+        auto dragStartH = std::make_shared<int>(composerInputHeight);
+        composerResizeHandle->onDragStarted = [this, dragStartH]() {
+            *dragStartH = composerInputHeight;
+        };
+        composerResizeHandle->onDragged = [this, dragStartH](int deltaUp) {
+            // Intelligently cap height so the Producer Agent card thread always keeps >= 110px scrollable access
+            const int fixedChrome = 42 + 24 + 32 + 26 + 34 + (showExcludeInChat ? 32 : 0) + 110;
+            const int maxH = juce::jmax(96, getHeight() - fixedChrome);
+            const int clamped = juce::jlimit(54, maxH, *dragStartH + deltaUp);
+            if (clamped != composerInputHeight)
+            {
+                composerInputHeight = clamped;
+                resized();
+            }
+        };
+        composerResizeHandle->onResetRequested = [this]() {
+            composerInputHeight = 76;
+            resized();
+        };
+    }
+    addAndMakeVisible(*composerResizeHandle);
 }
 
 void PromptPanel::setupQuickTagChips()
@@ -344,8 +489,8 @@ void PromptPanel::setupNegativePromptInput()
 
     excludeToggleButton.setClickingTogglesState(true);
     excludeToggleButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
-    excludeToggleButton.setColour(juce::TextButton::buttonOnColourId, AppColours::primary.withAlpha(0.4f));
-    excludeToggleButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    excludeToggleButton.setColour(juce::TextButton::buttonOnColourId, AppColours::primary.withAlpha(0.45f));
+    excludeToggleButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     excludeToggleButton.setColour(juce::TextButton::textColourOnId, AppColours::textPrimary);
     excludeToggleButton.setTooltip("Show/hide Exclude (negative prompt) field");
     excludeToggleButton.onClick = [this]() {
@@ -417,7 +562,7 @@ void PromptPanel::setupDurationControls()
     };
     addAndMakeVisible(takesSlider);
 
-    // Compact pills for Chat composer
+    // Compact pills for Chat composer (re-fit pill widths whenever selection changes)
     for (int b : { 4, 8, 12, 16, 24, 32 })
         barsPillCombo.addItem(juce::String(b) + " bars", b);
     barsPillCombo.setSelectedId(juce::jlimit(4, 32, appState.getDurationBars()), juce::dontSendNotification);
@@ -428,6 +573,7 @@ void PromptPanel::setupDurationControls()
         {
             appState.setDurationBars(bars);
             durationSlider.setValue(bars, juce::dontSendNotification);
+            resized();
         }
     };
     addAndMakeVisible(barsPillCombo);
@@ -442,6 +588,7 @@ void PromptPanel::setupDurationControls()
         {
             appState.setNumTakes(takes);
             takesSlider.setValue(takes, juce::dontSendNotification);
+            resized();
         }
     };
     addAndMakeVisible(takesPillCombo);
@@ -539,13 +686,7 @@ void PromptPanel::setupStatusPanel()
 void PromptPanel::setViewMode(ViewMode newMode)
 {
     viewMode = newMode;
-    const bool isChat = (viewMode == ViewMode::Chat);
-
-    chatModeButton.setColour(juce::TextButton::buttonColourId, isChat ? AppColours::primary : AppColours::surfaceAlt);
-    chatModeButton.setColour(juce::TextButton::textColourOffId, isChat ? AppColours::textPrimary : AppColours::textSecondary);
-    builderModeButton.setColour(juce::TextButton::buttonColourId, !isChat ? AppColours::primary : AppColours::surfaceAlt);
-    builderModeButton.setColour(juce::TextButton::textColourOffId, !isChat ? AppColours::textPrimary : AppColours::textSecondary);
-
+    modeCombo.setSelectedId(viewMode == ViewMode::Builder ? 2 : 1, juce::dontSendNotification);
     resized();
     repaint();
 }
@@ -556,8 +697,11 @@ void PromptPanel::setCollapsed(bool shouldCollapse)
         return;
 
     collapsed = shouldCollapse;
-    collapseButton.setButtonText(collapsed ? ">>" : "<<");
-    collapseButton.setTooltip(collapsed ? "Expand Agent sidebar" : "Collapse Agent sidebar");
+    if (collapseButton != nullptr)
+    {
+        collapseButton->setPointingRight(collapsed);
+        collapseButton->setTooltip(collapsed ? "Expand Agent sidebar" : "Collapse Agent sidebar");
+    }
 
     listeners.call(&PromptPanel::Listener::sidebarCollapseToggled, collapsed);
     resized();
@@ -610,6 +754,8 @@ void PromptPanel::updateProvidersFromJson(const juce::String& json)
 
     if (providerIds.size() > 0)
         providerCombo.setSelectedItemIndex(selectedIndex, juce::dontSendNotification);
+
+    resized();
 }
 
 //==============================================================================
@@ -951,37 +1097,49 @@ void PromptPanel::resized()
 
     if (collapsed)
     {
-        // Hide everything except the expand toggle at top of the 34px rail
+        // Hide everything except the expand chevron at top of the 34px rail
         for (int i = 0; i < getNumChildComponents(); ++i)
             getChildComponent(i)->setVisible(false);
 
-        collapseButton.setVisible(true);
-        collapseButton.setBounds(bounds.reduced(3, 6).removeFromTop(28));
+        if (collapseButton != nullptr)
+        {
+            collapseButton->setVisible(true);
+            collapseButton->setBounds(bounds.reduced(3, 6).removeFromTop(28));
+        }
         return;
     }
 
-    // Top Header Bar (42 px)
-    auto header = bounds.removeFromTop(42).reduced(8, 7);
-    collapseButton.setVisible(true);
-    collapseButton.setBounds(header.removeFromRight(28));
-    header.removeFromRight(4);
+    auto fitComboWidth = [](const juce::ComboBox& box, int minW, int maxW) -> int {
+        const juce::String text = box.getText();
+        const int measured = juce::Font(13.0f).getStringWidth(text) + 32;
+        return juce::jlimit(minW, juce::jmax(minW, maxW), measured);
+    };
 
-    chatModeButton.setVisible(true);
-    builderModeButton.setVisible(true);
+    // Top Header Bar (42 px): content-fitted [Mode v] [Provider v]   ...   [New] [<<]
+    auto header = bounds.removeFromTop(42).reduced(8, 7);
+    if (collapseButton != nullptr)
+    {
+        collapseButton->setVisible(true);
+        collapseButton->setBounds(header.removeFromRight(28));
+        header.removeFromRight(4);
+    }
+
+    modeCombo.setVisible(true);
     providerCombo.setVisible(true);
     clearChatButton.setVisible(viewMode == ViewMode::Chat);
 
-    chatModeButton.setBounds(header.removeFromLeft(50));
-    header.removeFromLeft(3);
-    builderModeButton.setBounds(header.removeFromLeft(58));
-    header.removeFromLeft(6);
-
     if (viewMode == ViewMode::Chat)
     {
-        clearChatButton.setBounds(header.removeFromRight(40));
-        header.removeFromRight(4);
+        clearChatButton.setBounds(header.removeFromRight(44));
+        header.removeFromRight(6);
     }
-    providerCombo.setBounds(header);
+
+    const int modeW = fitComboWidth(modeCombo, 64, juce::jmin(110, header.getWidth() / 2));
+    modeCombo.setBounds(header.removeFromLeft(modeW));
+    header.removeFromLeft(6);
+
+    const int providerW = fitComboWidth(providerCombo, 84, header.getWidth());
+    providerCombo.setBounds(header.removeFromLeft(providerW));
 
     auto body = bounds.reduced(10, 8);
 
@@ -989,7 +1147,7 @@ void PromptPanel::resized()
     auto statusRow = body.removeFromBottom(20);
     generationStatusLabel.setVisible(true);
     generationDetailLabel.setVisible(true);
-    generationStatusLabel.setBounds(statusRow.removeFromLeft(118));
+    generationStatusLabel.setBounds(statusRow.removeFromLeft(116));
     generationDetailLabel.setBounds(statusRow);
     body.removeFromBottom(4);
 
@@ -997,6 +1155,8 @@ void PromptPanel::resized()
 
     // Toggle visibility of mode-specific components
     chatViewport.setVisible(isChat);
+    if (composerResizeHandle != nullptr)
+        composerResizeHandle->setVisible(isChat);
     barsPillCombo.setVisible(isChat);
     takesPillCombo.setVisible(isChat);
     excludeToggleButton.setVisible(isChat);
@@ -1019,21 +1179,34 @@ void PromptPanel::resized()
 
     if (isChat)
     {
-        // Bottom Composer Dock
+        // Primary Action Row: [Ask Agent] [Generate / Cancel]
         auto actionRow = body.removeFromBottom(32);
-        const int genW = juce::jmax(92, (actionRow.getWidth() - 12) / 2);
-        generateButton.setBounds(actionRow.removeFromRight(genW));
-        cancelButton.setBounds(generateButton.getBounds());
-        actionRow.removeFromRight(6);
-        askAgentButton.setBounds(actionRow.removeFromRight(58));
-        actionRow.removeFromRight(6);
-        const int auxW = juce::jmax(44, (actionRow.getWidth() - 4) / 2);
-        historyButton.setBounds(actionRow.removeFromLeft(auxW));
-        actionRow.removeFromLeft(4);
-        analyzeButton.setBounds(actionRow);
+        const int askW = juce::jmax(88, (actionRow.getWidth() - 6) * 42 / 100);
+        askAgentButton.setButtonText("Ask Agent");
+        askAgentButton.setBounds(actionRow.removeFromLeft(askW));
+        actionRow.removeFromLeft(6);
+        generateButton.setBounds(actionRow);
+        cancelButton.setBounds(actionRow);
 
         body.removeFromBottom(6);
-        promptInput.setBounds(body.removeFromBottom(68));
+
+        // Measure toolbar needs so we know exact remaining space for intelligent composer clamp
+        const int barsW = fitComboWidth(barsPillCombo, 68, 96);
+        const int takesW = fitComboWidth(takesPillCombo, 68, 96);
+        const int exclW = 62;
+        const int histW = 58;
+        const int analyzeW = 64;
+        const int singleRowNeeded = barsW + 4 + takesW + 10 + exclW + 4 + histW + 4 + analyzeW;
+        const bool singleToolbarRow = (body.getWidth() >= singleRowNeeded);
+        const int toolbarTotalH = singleToolbarRow ? 26 : (26 + 5 + 26);
+        const int excludeH = showExcludeInChat ? 32 : 0;
+        const int handleH = 12;
+
+        // Intelligently clamp composer input height so chatViewport always keeps >= 110px
+        const int maxInputH = juce::jmax(54, body.getHeight() - toolbarTotalH - excludeH - handleH - 12 - 110);
+        const int inputH = juce::jlimit(54, maxInputH, composerInputHeight);
+
+        promptInput.setBounds(body.removeFromBottom(inputH));
         body.removeFromBottom(6);
 
         if (showExcludeInChat)
@@ -1049,17 +1222,47 @@ void PromptPanel::resized()
             negativePromptInput.setVisible(false);
         }
 
-        auto pillRow = body.removeFromBottom(24);
-        excludeToggleButton.setBounds(pillRow.removeFromRight(54));
-        pillRow.removeFromRight(4);
-        const int pillW = (pillRow.getWidth() - 4) / 2;
-        barsPillCombo.setBounds(pillRow.removeFromLeft(pillW));
-        pillRow.removeFromLeft(4);
-        takesPillCombo.setBounds(pillRow);
+        // Compact pills on left; [Exclude] [History] [Analyze] aligned cleanly together
+        if (singleToolbarRow)
+        {
+            auto toolbarRow = body.removeFromBottom(26);
+            barsPillCombo.setBounds(toolbarRow.removeFromLeft(barsW));
+            toolbarRow.removeFromLeft(4);
+            takesPillCombo.setBounds(toolbarRow.removeFromLeft(takesW));
 
-        body.removeFromBottom(6);
+            analyzeButton.setBounds(toolbarRow.removeFromRight(analyzeW));
+            toolbarRow.removeFromRight(4);
+            historyButton.setBounds(toolbarRow.removeFromRight(histW));
+            toolbarRow.removeFromRight(4);
+            excludeToggleButton.setBounds(toolbarRow.removeFromRight(exclW));
+        }
+        else
+        {
+            auto toolsRow = body.removeFromBottom(26);
+            const int gap = 4;
+            const int thirdTools = (toolsRow.getWidth() - gap * 2) / 3;
+            excludeToggleButton.setBounds(toolsRow.removeFromLeft(thirdTools));
+            toolsRow.removeFromLeft(gap);
+            historyButton.setBounds(toolsRow.removeFromLeft(thirdTools));
+            toolsRow.removeFromLeft(gap);
+            analyzeButton.setBounds(toolsRow);
+            body.removeFromBottom(5);
 
-        // Chat thread fills all remaining vertical space
+            auto pillRow = body.removeFromBottom(26);
+            barsPillCombo.setBounds(pillRow.removeFromLeft(barsW));
+            pillRow.removeFromLeft(4);
+            takesPillCombo.setBounds(pillRow.removeFromLeft(takesW));
+        }
+
+        body.removeFromBottom(2);
+
+        // Horizontal drag splitter above composer dock
+        if (composerResizeHandle != nullptr)
+            composerResizeHandle->setBounds(body.removeFromBottom(handleH));
+
+        body.removeFromBottom(2);
+
+        // Chat thread fills all remaining vertical space (always >= 110px scrollable)
         chatViewport.setBounds(body);
         layoutChatCards(false);
     }
@@ -1072,18 +1275,17 @@ void PromptPanel::resized()
         promptLabel.setBounds(body.removeFromTop(20));
         body.removeFromTop(4);
 
-        const int reserved = 18 + 26 + 26 + 26 + 18 + 56 + 34 + 54;
+        const int reserved = 18 + 26 + 26 + 26 + 18 + 54 + 68 + 56;
         const int promptH = juce::jmax(64, body.getHeight() - reserved);
         promptInput.setBounds(body.removeFromTop(promptH));
         body.removeFromTop(8);
 
-        // Quick-tag studio chips (2 rows x 4)
+        // Quick-tag studio chips (2 rows x 2 columns — readable at any width)
         quickTagsLabel.setBounds(body.removeFromTop(18));
         body.removeFromTop(4);
         auto chipArea = body.removeFromTop(54);
         const int cols = 2;
-        const int rows = 4;
-        const int chipH = 22;
+        const int chipH = 24;
         const int chipGap = 4;
         const int chipW = (chipArea.getWidth() - chipGap) / cols;
         for (int i = 0; i < quickTagButtons.size() && i < 4; ++i)
@@ -1096,7 +1298,6 @@ void PromptPanel::resized()
         }
         for (int i = 4; i < quickTagButtons.size(); ++i)
             quickTagButtons[i]->setVisible(false);
-        juce::ignoreUnused(rows);
 
         body.removeFromTop(8);
 
@@ -1106,23 +1307,26 @@ void PromptPanel::resized()
         body.removeFromTop(8);
 
         auto durRow = body.removeFromTop(26);
-        durationLabel.setBounds(durRow.removeFromLeft(58));
+        durationLabel.setBounds(durRow.removeFromLeft(62));
         durationSlider.setBounds(durRow);
         body.removeFromTop(6);
 
         auto takesRow = body.removeFromTop(26);
-        takesLabel.setBounds(takesRow.removeFromLeft(58));
+        takesLabel.setBounds(takesRow.removeFromLeft(62));
         takesSlider.setBounds(takesRow);
         body.removeFromTop(10);
 
-        auto btnRow = body.removeFromTop(32);
-        const int thirdW = (btnRow.getWidth() - 12) / 3;
-        generateButton.setBounds(btnRow.removeFromLeft(juce::jmax(96, thirdW + 16)));
-        cancelButton.setBounds(generateButton.getBounds());
-        btnRow.removeFromLeft(6);
-        historyButton.setBounds(btnRow.removeFromLeft(juce::jmax(60, (btnRow.getWidth() - 6) / 2)));
-        btnRow.removeFromLeft(6);
-        analyzeButton.setBounds(btnRow);
+        // Full-width Generate/Cancel above History | Analyze so labels never clip
+        auto primaryRow = body.removeFromTop(32);
+        generateButton.setBounds(primaryRow);
+        cancelButton.setBounds(primaryRow);
+        body.removeFromTop(6);
+
+        auto auxRow = body.removeFromTop(26);
+        const int halfAux = (auxRow.getWidth() - 6) / 2;
+        historyButton.setBounds(auxRow.removeFromLeft(halfAux));
+        auxRow.removeFromLeft(6);
+        analyzeButton.setBounds(auxRow);
     }
 }
 

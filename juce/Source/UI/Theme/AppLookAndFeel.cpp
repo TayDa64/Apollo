@@ -294,6 +294,51 @@ void AppLookAndFeel::drawLabel(juce::Graphics& g, juce::Label& label)
     }
 }
 
+void AppLookAndFeel::drawComboBox(juce::Graphics& g, int width, int height, bool isButtonDown,
+                                  int buttonX, int buttonY, int buttonW, int buttonH,
+                                  juce::ComboBox& box)
+{
+    juce::ignoreUnused(buttonX, buttonY, buttonW, buttonH);
+
+    const float alphaScale = box.isEnabled() ? 1.0f : 0.45f;
+    auto bounds = juce::Rectangle<float>(0.5f, 0.5f, (float)width - 1.0f, (float)height - 1.0f);
+    const float cornerSize = 5.0f;
+
+    auto bg = box.findColour(juce::ComboBox::backgroundColourId);
+    if (isButtonDown)
+        bg = AppColours::buttonPressed;
+    else if (box.isMouseOver())
+        bg = bg.brighter(0.06f);
+
+    g.setColour(bg.withMultipliedAlpha(alphaScale));
+    g.fillRoundedRectangle(bounds, cornerSize);
+
+    auto outline = box.hasKeyboardFocus(true)
+        ? box.findColour(juce::ComboBox::focusedOutlineColourId)
+        : box.findColour(juce::ComboBox::outlineColourId);
+    g.setColour(outline.withMultipliedAlpha(alphaScale));
+    g.drawRoundedRectangle(bounds, cornerSize, 1.0f);
+
+    // Compact, crisp chevron snug against the right edge
+    const float arrowZoneW = 16.0f;
+    const float cx = (float)width - arrowZoneW * 0.5f - 3.0f;
+    const float cy = (float)height * 0.5f;
+
+    juce::Path chevron;
+    chevron.startNewSubPath(cx - 3.5f, cy - 1.8f);
+    chevron.lineTo(cx, cy + 2.0f);
+    chevron.lineTo(cx + 3.5f, cy - 1.8f);
+
+    g.setColour(box.findColour(juce::ComboBox::arrowColourId).withMultipliedAlpha(alphaScale));
+    g.strokePath(chevron, juce::PathStrokeType(1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+}
+
+void AppLookAndFeel::positionComboBoxText(juce::ComboBox& box, juce::Label& label)
+{
+    label.setBounds(6, 1, juce::jmax(10, box.getWidth() - 24), box.getHeight() - 2);
+    label.setFont(getComboBoxFont(box));
+}
+
 //==============================================================================
 void AppLookAndFeel::drawPopupMenuBackground(juce::Graphics& g, int width, int height)
 {

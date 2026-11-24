@@ -81,27 +81,31 @@ void GenreSelector::paint(juce::Graphics& g)
 
 void GenreSelector::resized()
 {
-    auto bounds = getLocalBounds().reduced(Layout::paddingMD, Layout::paddingSM);
+    auto bounds = getLocalBounds().reduced(Layout::paddingMD, 5);
     
-    // Layout: [Label][ColorIndicator][ComboBox] on top row
-    // [BPM Range][Swing][HiHat] on bottom row (info)
-    
-    auto topRow = bounds.removeFromTop(Layout::inputHeightMD);
+    // Compact responsive top row: [Genre] [dot] [content-fitted Genre pill]
+    auto topRow = bounds.removeFromTop(26);
     auto bottomRow = bounds;
     
-    // Top row
-    genreLabel.setBounds(topRow.removeFromLeft(58));
-    topRow.removeFromLeft(Layout::componentGapSM);
+    genreLabel.setJustificationType(juce::Justification::centredLeft);
+    genreLabel.setBounds(topRow.removeFromLeft(48));
+    topRow.removeFromLeft(4);
     
-    colorIndicator.setBounds(topRow.removeFromLeft(18).reduced(2));
-    topRow.removeFromLeft(Layout::componentGapSM);
+    colorIndicator.setBounds(topRow.removeFromLeft(12).withSizeKeepingCentre(10, 10));
+    topRow.removeFromLeft(6);
     
-    genreCombo.setBounds(topRow);
+    // Measure selected genre text so the dropdown hugs its content snugly
+    const juce::String selectedText = genreCombo.getText().isNotEmpty()
+        ? genreCombo.getText()
+        : juce::String("Auto");
+    const int textW = juce::Font(13.5f).getStringWidth(selectedText);
+    const int fittedComboW = juce::jlimit(76, juce::jmax(76, topRow.getWidth()), textW + 34);
+    genreCombo.setBounds(topRow.removeFromLeft(fittedComboW));
     
-    // Bottom row - info labels
+    // Bottom row - compact metadata readout
     if (bottomRow.getHeight() > 0)
     {
-        bottomRow.removeFromTop(Layout::componentGapSM);
+        bottomRow.removeFromTop(4);
         auto infoHeight = juce::jmin(16, bottomRow.getHeight());
         auto infoRow = bottomRow.removeFromTop(infoHeight);
         
@@ -153,6 +157,7 @@ void GenreSelector::loadFromJSON(const juce::String& json)
     }
     
     updateInfoDisplay();
+    resized();
     repaint();
 }
 
@@ -173,7 +178,7 @@ void GenreSelector::loadDefaults()
     };
     
     DefaultGenre defaults[] = {
-        { "auto",        "Auto (from prompt)",   "#607D8B", 60,  180, 100, 0.00f, false },  // Auto-detect from prompt
+        { "auto",        "Auto",                 "#607D8B", 60,  180, 100, 0.00f, false },  // Auto-detect from prompt
         { "trap",        "Trap",                 "#FF1744", 130, 160, 140, 0.00f, true  },
         { "trap_soul",   "Trap Soul",            "#E91E63", 70,  95,  82,  0.08f, false },
         { "g_funk",      "G-Funk",               "#9C27B0", 85,  105, 96,  0.15f, false },
@@ -241,6 +246,7 @@ void GenreSelector::setSelectedGenre(const juce::String& genreId)
     }
     
     updateInfoDisplay();
+    resized();
     repaint();
 }
 
@@ -315,6 +321,7 @@ void GenreSelector::comboBoxChanged(juce::ComboBox* comboBox)
     }
     
     updateInfoDisplay();
+    resized();
     notifyListeners();
     repaint();
 }

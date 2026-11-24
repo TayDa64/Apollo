@@ -109,6 +109,8 @@ private:
     enum class ViewMode { Chat, Builder };
 
     class ChatMessageCard;
+    class CollapseChevronButton;
+    class ComposerResizeHandle;
 
     //==============================================================================
     void setupHeaderControls();
@@ -146,11 +148,10 @@ private:
     juce::ListenerList<Listener> listeners;
 
     // Top Agent Rail header controls
-    juce::TextButton chatModeButton{ "Chat" };
-    juce::TextButton builderModeButton{ "Builder" };
+    juce::ComboBox modeCombo;
     juce::ComboBox providerCombo;
     juce::TextButton clearChatButton{ "New" };
-    juce::TextButton collapseButton{ "<<" };
+    std::unique_ptr<CollapseChevronButton> collapseButton;
     juce::StringArray providerIds;
     ViewMode viewMode = ViewMode::Chat;
     bool collapsed = false;
@@ -169,8 +170,10 @@ private:
     // Compact composer pills (Chat mode)
     juce::ComboBox barsPillCombo;
     juce::ComboBox takesPillCombo;
-    juce::TextButton excludeToggleButton{ "+ Excl" };
+    juce::TextButton excludeToggleButton{ "Exclude" };
     juce::TextButton askAgentButton{ "Ask" };
+    std::unique_ptr<ComposerResizeHandle> composerResizeHandle;
+    int composerInputHeight = 76;  // User-draggable height (always preserves scrollable chat thread)
     
     // Prompt input (main/positive prompt)
     juce::TextEditor promptInput;

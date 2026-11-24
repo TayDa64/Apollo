@@ -64,6 +64,14 @@ public:
     //==============================================================================
     // Labels
     void drawLabel(juce::Graphics& g, juce::Label& label) override;
+
+    //==============================================================================
+    // Combo boxes (compact pill styling with snug chevron)
+    void drawComboBox(juce::Graphics& g, int width, int height, bool isButtonDown,
+                      int buttonX, int buttonY, int buttonW, int buttonH,
+                      juce::ComboBox& box) override;
+
+    void positionComboBoxText(juce::ComboBox& box, juce::Label& label) override;
     
     //==============================================================================
     // Popup menu

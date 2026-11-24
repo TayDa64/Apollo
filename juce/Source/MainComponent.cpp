@@ -1139,6 +1139,76 @@ void drawStatusSegment(juce::Graphics& g,
 }
 
 //==============================================================================
+// Draggable vertical splitter between the full-vertical Agent Rail and Arrange
+//==============================================================================
+class MainComponent::SidebarResizeHandle : public juce::Component,
+                                           public juce::SettableTooltipClient
+{
+public:
+    SidebarResizeHandle()
+    {
+        setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
+        setTooltip("Drag to resize Agent sidebar (double-click to reset)");
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        const float cx = (float)getWidth() * 0.5f;
+        const float cy = (float)getHeight() * 0.5f;
+
+        g.setColour(dragging ? AppColours::primary
+                             : (hovered ? AppColours::textSecondary.withAlpha(0.75f)
+                                        : AppColours::border.withAlpha(0.55f)));
+        g.fillRoundedRectangle(cx - 1.0f, 8.0f, 2.0f, (float)getHeight() - 16.0f, 1.0f);
+
+        // Center grip indicator pill
+        g.setColour(dragging ? AppColours::primaryLight
+                             : (hovered ? AppColours::textPrimary
+                                        : AppColours::textSecondary.withAlpha(0.6f)));
+        g.fillRoundedRectangle(cx - 2.0f, cy - 20.0f, 4.0f, 40.0f, 2.0f);
+    }
+
+    void mouseEnter(const juce::MouseEvent&) override { hovered = true; repaint(); }
+    void mouseExit(const juce::MouseEvent&) override { hovered = false; repaint(); }
+
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        dragging = true;
+        dragStartScreenX = e.getScreenX();
+        if (onDragStarted)
+            onDragStarted();
+        repaint();
+    }
+
+    void mouseDrag(const juce::MouseEvent& e) override
+    {
+        if (onDragged)
+            onDragged(e.getScreenX() - dragStartScreenX);
+    }
+
+    void mouseUp(const juce::MouseEvent&) override
+    {
+        dragging = false;
+        repaint();
+    }
+
+    void mouseDoubleClick(const juce::MouseEvent&) override
+    {
+        if (onResetRequested)
+            onResetRequested();
+    }
+
+    std::function<void()> onDragStarted;
+    std::function<void(int)> onDragged;
+    std::function<void()> onResetRequested;
+
+private:
+    bool hovered = false;
+    bool dragging = false;
+    int dragStartScreenX = 0;
+};
+
+//==============================================================================
 MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
     : appState(state),
       audioEngine(engine)
@@ -1185,6 +1255,28 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
     promptPanel->addListener(this);
     promptPanel->setVisible(true);
     addAndMakeVisible(*promptPanel);
+
+    sidebarResizeHandle = std::make_unique<SidebarResizeHandle>();
+    {
+        auto dragStartWidth = std::make_shared<int>(customSidebarWidth);
+        sidebarResizeHandle->onDragStarted = [this, dragStartWidth]() {
+            *dragStartWidth = customSidebarWidth;
+        };
+        sidebarResizeHandle->onDragged = [this, dragStartWidth](int deltaX) {
+            const int maxW = juce::jmax(340, juce::jmin(560, getWidth() / 2));
+            const int clamped = juce::jlimit(280, maxW, *dragStartWidth + deltaX);
+            if (clamped != customSidebarWidth)
+            {
+                customSidebarWidth = clamped;
+                resized();
+            }
+        };
+        sidebarResizeHandle->onResetRequested = [this]() {
+            customSidebarWidth = 360;
+            resized();
+        };
+    }
+    addAndMakeVisible(*sidebarResizeHandle);
     
     // Visualization panel with tabbed interface (Piano Roll + Recent Files)
     visualizationPanel = std::make_unique<VisualizationPanel>(appState, audioEngine);
@@ -2261,11 +2353,13 @@ void MainComponent::resized()
     // Main content area below Transport and above Status Bar
     auto contentArea = bounds.reduced(adaptivePadding);
 
-    // Full-vertical Left Producer Agent Rail (collapsible to 34px edge rail)
+    // Full-vertical Left Producer Agent Rail (collapsible to 34px edge rail, draggable 280..560px)
     const bool sidebarCollapsed = (promptPanel != nullptr && promptPanel->isCollapsed());
+    const int maxSidebarWidth = juce::jmax(340, juce::jmin(560, contentArea.getWidth() / 2));
+    const int expandedSidebarWidth = juce::jlimit(280, maxSidebarWidth, customSidebarWidth);
     const int leftRailWidth = sidebarCollapsed
         ? PromptPanel::kCollapsedWidth
-        : juce::jmax(300, adaptiveSidebarWidth);
+        : expandedSidebarWidth;
     auto leftColumnBounds = contentArea.removeFromLeft(leftRailWidth);
 
     if (sidebarCollapsed)
@@ -2278,6 +2372,11 @@ void MainComponent::resized()
             promptPanel->setBounds(leftColumnBounds);
             promptPanel->setVisible(true);
         }
+
+        if (sidebarResizeHandle)
+            sidebarResizeHandle->setVisible(false);
+
+        contentArea.removeFromLeft(adaptivePadding);
     }
     else
     {
@@ -2296,10 +2395,15 @@ void MainComponent::resized()
             promptPanel->setBounds(leftColumnBounds);
             promptPanel->setVisible(true);
         }
-    }
 
-    // Gap between full-vertical Agent rail and main DAW workspace
-    contentArea.removeFromLeft(adaptivePadding);
+        // Draggable vertical splitter between Agent rail and main DAW workspace
+        auto splitterBounds = contentArea.removeFromLeft(juce::jmax(8, adaptivePadding));
+        if (sidebarResizeHandle)
+        {
+            sidebarResizeHandle->setBounds(splitterBounds);
+            sidebarResizeHandle->setVisible(true);
+        }
+    }
 
     // Right workspace: Bottom docked drawer (FX Chain / Mixer / Takes) sits below Arrange/Visualization
     if (bottomPanelVisible)
