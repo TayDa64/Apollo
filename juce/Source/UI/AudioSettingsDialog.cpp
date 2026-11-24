@@ -23,7 +23,7 @@ AudioSettingsDialog::AudioSettingsDialog(mmg::AudioEngine& engine)
     addAndMakeVisible(titleLabel);
     
     // Info label
-    infoLabel.setFont(juce::Font(12.0f));
+    infoLabel.setFont(juce::Font(12.5f));
     infoLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     infoLabel.setJustificationType(juce::Justification::topLeft);
     addAndMakeVisible(infoLabel);
@@ -33,6 +33,7 @@ AudioSettingsDialog::AudioSettingsDialog(mmg::AudioEngine& engine)
     
     // Close button
     closeButton.setColour(juce::TextButton::buttonColourId, AppColours::primary);
+    closeButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
     closeButton.onClick = [this]() {
         if (auto* parent = findParentComponentOfClass<juce::DialogWindow>())
             parent->closeButtonPressed();
@@ -44,8 +45,8 @@ AudioSettingsDialog::AudioSettingsDialog(mmg::AudioEngine& engine)
     // Update info
     updateInfoLabel();
     
-    // Set size
-    setSize(450, 380);
+    // Spacious default size so device/sample-rate/buffer controls never crowd
+    setSize(560, 520);
 }
 
 AudioSettingsDialog::~AudioSettingsDialog()
@@ -108,28 +109,38 @@ void AudioSettingsDialog::paint(juce::Graphics& g)
 {
     // Background
     g.fillAll(AppColours::background);
-    
-    // Border
-    g.setColour(AppColours::border);
-    g.drawRect(getLocalBounds(), 1);
+
+    // Subtle divider under title
+    g.setColour(AppColours::borderSubtle);
+    g.drawHorizontalLine(52, 16.0f, (float)getWidth() - 16.0f);
+
+    // Recessed card behind device info readout
+    if (!infoLabel.getBounds().isEmpty())
+    {
+        auto card = infoLabel.getBounds().expanded(10, 6).toFloat();
+        g.setColour(AppColours::surface);
+        g.fillRoundedRectangle(card, 6.0f);
+        g.setColour(AppColours::borderSubtle);
+        g.drawRoundedRectangle(card, 6.0f, 1.0f);
+    }
 }
 
 void AudioSettingsDialog::resized()
 {
-    auto bounds = getLocalBounds().reduced(16);
+    auto bounds = getLocalBounds().reduced(18);
     
     // Title at top
     titleLabel.setBounds(bounds.removeFromTop(30));
-    bounds.removeFromTop(8);
+    bounds.removeFromTop(12);
     
     // Close button at bottom
-    auto buttonArea = bounds.removeFromBottom(35);
-    closeButton.setBounds(buttonArea.removeFromRight(100).withHeight(30));
-    bounds.removeFromBottom(8);
+    auto buttonArea = bounds.removeFromBottom(36);
+    closeButton.setBounds(buttonArea.removeFromRight(108).withHeight(32));
+    bounds.removeFromBottom(12);
     
     // Info label at bottom (above button)
-    infoLabel.setBounds(bounds.removeFromBottom(80));
-    bounds.removeFromBottom(8);
+    infoLabel.setBounds(bounds.removeFromBottom(86).reduced(10, 4));
+    bounds.removeFromBottom(14);
     
     // Device selector takes remaining space
     if (deviceSelector)
@@ -149,8 +160,11 @@ void AudioSettingsDialog::showDialog(mmg::AudioEngine& engine, juce::Component* 
     options.componentToCentreAround = anchor;
     options.escapeKeyTriggersCloseButton = true;
     options.useNativeTitleBar = true;
-    options.resizable = false;
+    options.resizable = true;
 
     if (auto* dw = options.launchAsync())
-        WindowUtils::fitAndCentreWindow(*dw, 450, 400, anchor);
+    {
+        WindowUtils::fitAndCentreWindow(*dw, 560, 520, anchor);
+        WindowUtils::applyDarkTitleBar(*dw);
+    }
 }

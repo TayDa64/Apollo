@@ -16,7 +16,7 @@ namespace
     void styleLabel(juce::Label& label, bool emphasis = false)
     {
         label.setColour(juce::Label::textColourId, emphasis ? AppColours::textPrimary : AppColours::textSecondary);
-        label.setFont(juce::Font(emphasis ? Layout::fontSizeLG : Layout::fontSizeSM,
+        label.setFont(juce::Font(emphasis ? Layout::fontSizeTitle : Layout::fontSizeMD,
                                  emphasis ? juce::Font::bold : juce::Font::plain));
     }
 
@@ -58,12 +58,21 @@ namespace
 
     void drawSection(juce::Graphics& g, juce::Rectangle<float> bounds, const juce::String& title)
     {
-        juce::ignoreUnused(title);
-
-        g.setColour(AppColours::surfaceRaised.withAlpha(0.46f));
+        g.setColour(AppColours::surfaceRaised.withAlpha(0.54f));
         g.fillRoundedRectangle(bounds, Layout::borderRadiusMD);
         g.setColour(AppColours::borderSubtle);
         g.drawRoundedRectangle(bounds, Layout::borderRadiusMD, 1.0f);
+
+        if (title.isNotEmpty())
+        {
+            auto headerRect = bounds.reduced(12.0f, 6.0f).removeFromTop(18.0f);
+            g.setColour(AppColours::primaryLight);
+            g.setFont(juce::Font(11.5f, juce::Font::bold));
+            g.drawText(title, headerRect, juce::Justification::centredLeft, true);
+
+            g.setColour(AppColours::borderSubtle.withAlpha(0.8f));
+            g.drawHorizontalLine((int)(headerRect.getBottom() + 3.0f), bounds.getX() + 10.0f, bounds.getRight() - 10.0f);
+        }
     }
 
     juce::File controlsSettingsFile()
@@ -396,20 +405,27 @@ void ControlsPanel::setNextOverridesIndicator(bool forGenerate, bool forRegenera
 
 void ControlsPanel::paint(juce::Graphics& g)
 {
-    auto bounds = getLocalBounds().toFloat().reduced(1.0f);
-    g.setColour(AppColours::surface.withAlpha(0.82f));
-    g.fillRoundedRectangle(bounds, Layout::borderRadiusLG);
+    g.fillAll(AppColours::background);
+
+    auto outer = getLocalBounds().toFloat().reduced(8.0f);
+    g.setColour(AppColours::surface);
+    g.fillRoundedRectangle(outer, Layout::borderRadiusLG);
     g.setColour(AppColours::borderSubtle);
-    g.drawRoundedRectangle(bounds, Layout::borderRadiusLG, 1.0f);
+    g.drawRoundedRectangle(outer, Layout::borderRadiusLG, 1.0f);
 
-    auto area = getLocalBounds().reduced(Layout::paddingLG).toFloat();
-    area.removeFromTop(34.0f);
-    auto intentSection = area.removeFromTop(11.0f * (float) (Layout::panelRowHeight + Layout::componentGapMD) + 60.0f);
-    drawSection(g, intentSection.expanded(4.0f, 2.0f), "CREATIVE INTENT + PRESETS");
+    auto area = getLocalBounds().reduced(18).toFloat();
+    area.removeFromTop(38.0f); // Title + spacing
 
-    area.removeFromTop(8.0f);
-    auto scopeSection = area.removeFromTop(120.0f);
-    drawSection(g, scopeSection.expanded(4.0f, 2.0f), "OVERRIDE SCOPE");
+    // Section 1: Creative Intent & Presets (matches resized() geometry exactly)
+    const float sectionHeaderH = 30.0f;
+    const float intentBodyH = 10.0f * (float)(26 + 8) + 2.0f * (float)(20 + 8) + 12.0f;
+    auto intentSection = area.removeFromTop(sectionHeaderH + intentBodyH);
+    drawSection(g, intentSection, "CREATIVE INTENT & PRESETS");
+
+    area.removeFromTop(14.0f);
+    const float scopeBodyH = (float)(26 + 8) + (float)(20 + 10) + 2.0f * 32.0f + 8.0f + 14.0f;
+    auto scopeSection = area.removeFromTop(sectionHeaderH + scopeBodyH);
+    drawSection(g, scopeSection, "OVERRIDE SCOPE & ACTIONS");
 }
 
 juce::var ControlsPanel::buildOverrides() const
@@ -481,48 +497,63 @@ juce::var ControlsPanel::buildOverrides() const
 
 void ControlsPanel::resized()
 {
-    auto area = getLocalBounds().reduced(Layout::paddingLG);
+    auto area = getLocalBounds().reduced(18);
 
-    titleLabel.setBounds(area.removeFromTop(Layout::panelHeaderHeight));
-    area.removeFromTop(Layout::panelSectionGap);
-
-    auto row = [&](juce::Component& left, juce::Component& right, int height = Layout::panelRowHeight) {
-        auto r = area.removeFromTop(height);
-        auto leftW = (int) (r.getWidth() * 0.45f);
-        left.setBounds(r.removeFromLeft(leftW));
-        right.setBounds(r);
-        area.removeFromTop(Layout::componentGapMD);
-    };
-
-    row(tensionShapeLabel, tensionShapeCombo);
-    row(tensionIntensityLabel, tensionIntensitySlider);
-    row(motifModeLabel, motifModeCombo);
-    row(numMotifsLabel, numMotifsSlider);
-    row(presetLabel, presetEditor);
-    row(stylePresetLabel, stylePresetEditor);
-    row(productionPresetLabel, productionPresetEditor);
-    row(orchestralStagePresetLabel, orchestralStagePresetCombo);
-    orchestralStageReadoutLabel.setBounds(area.removeFromTop(20));
-    area.removeFromTop(Layout::componentGapMD);
-    row(neuralPlannerLabel, neuralPlannerCombo);
-    neuralPlannerReadoutLabel.setBounds(area.removeFromTop(20));
-    area.removeFromTop(Layout::componentGapMD);
-    row(seedLabel, seedEditor);
-    row(durationBarsLabel, durationBarsSlider);
-
+    titleLabel.setBounds(area.removeFromTop(30));
     area.removeFromTop(8);
 
-    row(nextScopeLabel, nextScopeCombo);
-    nextStatusLabel.setBounds(area.removeFromTop(20));
-    area.removeFromTop(10);
+    // Section 1: Creative Intent & Presets
+    constexpr int sectionHeaderH = 30;
+    constexpr int rowH = 26;
+    constexpr int rowGap = 8;
+    const int intentBodyH = 10 * (rowH + rowGap) + 2 * (20 + rowGap) + 12;
+    auto intentBox = area.removeFromTop(sectionHeaderH + intentBodyH);
+    intentBox.removeFromTop(sectionHeaderH);
+    auto intentInner = intentBox.reduced(12, 4);
 
-    auto row1 = area.removeFromTop(28);
+    auto placeRow = [&](juce::Rectangle<int>& container, juce::Component& left, juce::Component& right, int height = 26) {
+        auto r = container.removeFromTop(height);
+        auto leftW = (int)(r.getWidth() * 0.44f);
+        left.setBounds(r.removeFromLeft(leftW));
+        right.setBounds(r);
+        container.removeFromTop(rowGap);
+    };
+
+    placeRow(intentInner, tensionShapeLabel, tensionShapeCombo);
+    placeRow(intentInner, tensionIntensityLabel, tensionIntensitySlider);
+    placeRow(intentInner, motifModeLabel, motifModeCombo);
+    placeRow(intentInner, numMotifsLabel, numMotifsSlider);
+    placeRow(intentInner, presetLabel, presetEditor);
+    placeRow(intentInner, stylePresetLabel, stylePresetEditor);
+    placeRow(intentInner, productionPresetLabel, productionPresetEditor);
+    placeRow(intentInner, orchestralStagePresetLabel, orchestralStagePresetCombo);
+    orchestralStageReadoutLabel.setBounds(intentInner.removeFromTop(20));
+    intentInner.removeFromTop(rowGap);
+    placeRow(intentInner, neuralPlannerLabel, neuralPlannerCombo);
+    neuralPlannerReadoutLabel.setBounds(intentInner.removeFromTop(20));
+    intentInner.removeFromTop(rowGap);
+    placeRow(intentInner, seedLabel, seedEditor);
+    placeRow(intentInner, durationBarsLabel, durationBarsSlider);
+
+    area.removeFromTop(14);
+
+    // Section 2: Override Scope & Actions
+    const int scopeBodyH = (rowH + rowGap) + (20 + 10) + 2 * 32 + 8 + 14;
+    auto scopeBox = area.removeFromTop(sectionHeaderH + scopeBodyH);
+    scopeBox.removeFromTop(sectionHeaderH);
+    auto scopeInner = scopeBox.reduced(12, 4);
+
+    placeRow(scopeInner, nextScopeLabel, nextScopeCombo);
+    nextStatusLabel.setBounds(scopeInner.removeFromTop(20));
+    scopeInner.removeFromTop(10);
+
+    auto row1 = scopeInner.removeFromTop(32);
     applyGlobalButton.setBounds(row1.removeFromLeft((row1.getWidth() / 2) - 4));
     row1.removeFromLeft(8);
     clearGlobalButton.setBounds(row1);
 
-    area.removeFromTop(8);
-    auto row2 = area.removeFromTop(28);
+    scopeInner.removeFromTop(8);
+    auto row2 = scopeInner.removeFromTop(32);
     applyNextButton.setBounds(row2.removeFromLeft((row2.getWidth() / 2) - 4));
     row2.removeFromLeft(8);
     clearNextButton.setBounds(row2);

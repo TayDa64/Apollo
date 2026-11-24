@@ -16,6 +16,7 @@
 #include "Audio/AudioEngine.h"
 #include "UI/Theme/AppLookAndFeel.h"
 #include "UI/Theme/LayoutConstants.h"
+#include "UI/WindowUtils.h"
 
 //==============================================================================
 // Application info (replaces auto-generated ProjectInfo)
@@ -210,6 +211,7 @@ public:
             #endif
 
             setVisible(true);
+            WindowUtils::applyDarkTitleBar(*this);
         }
 
         void closeButtonPressed() override

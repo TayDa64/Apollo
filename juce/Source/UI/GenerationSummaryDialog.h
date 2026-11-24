@@ -175,8 +175,9 @@ private:
         auto* content = new Content(details, dismiss);
         setContentOwned(content, true);
 
-        WindowUtils::fitAndCentreWindow(*this, 500, 260, referenceComponent);
+        WindowUtils::fitAndCentreWindow(*this, 520, 270, referenceComponent);
         setVisible(true);
+        WindowUtils::applyDarkTitleBar(*this);
         toFront(true);
     }
 

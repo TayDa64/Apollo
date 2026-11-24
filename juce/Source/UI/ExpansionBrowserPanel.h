@@ -438,13 +438,15 @@ private:
     void onSearchChanged();
     
     //==============================================================================
-    // Toolbar
+    // Header & Toolbar
+    juce::Label headerTitleLabel { {}, "Expansion Packs" };
+    juce::Label headerSubtitleLabel { {}, "Import or scan MPC / sample expansion folders into Apollo's instrument catalog." };
     juce::TextButton importButton { "Import Expansion..." };
-    juce::TextButton scanButton { "Scan Folders" };
+    juce::TextButton scanButton { "Scan Folder..." };
     juce::TextButton refreshButton { "Refresh" };
     juce::TextEditor searchBox;
     juce::Label searchLabel { {}, "Search:" };
-    juce::Label statusLabel { {}, "Import/scan to load expansions. Resolution results call out matched, fallback/default/manual browse, or no match." };
+    juce::Label statusLabel { {}, "Import or scan an expansion folder to populate packs and instruments." };
     
     // Main content
     ExpansionListComponent expansionList;

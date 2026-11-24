@@ -1723,11 +1723,11 @@ void MainComponent::showToolWindow(int toolId)
             if (!instrumentsWindow)
             {
                 instrumentsWindow = std::make_unique<FloatingToolWindow>(
-                    "Instruments",
+                    "Instrument Library",
                     AppColours::background,
                     instrumentBrowser.get());
             }
-            instrumentsWindow->present(600, 500, this);
+            instrumentsWindow->present(860, 640, this);
             
             // Only trigger scan if not already scanning and no instruments are loaded yet
             if (instrumentBrowser && !instrumentBrowser->isScanInProgress() && !instrumentBrowser->hasLoadedInstruments())
@@ -1758,11 +1758,11 @@ void MainComponent::showToolWindow(int toolId)
             if (!expansionsWindow)
             {
                 expansionsWindow = std::make_unique<FloatingToolWindow>(
-                    "Expansions",
+                    "Expansion Packs",
                     AppColours::background,
                     expansionBrowser.get());
             }
-            expansionsWindow->present(700, 500, this);
+            expansionsWindow->present(900, 660, this);
             
             // Request expansion list
             if (expansionBrowser)
@@ -1835,7 +1835,7 @@ void MainComponent::showToolWindow(int toolId)
                     AppColours::background,
                     masteringSuitePanel.get());
             }
-            masteringWindow->present(900, 680, this);
+            masteringWindow->present(940, 700, this);
             break;
         }
     }
@@ -3688,11 +3688,22 @@ void MainComponent::requestImportExpansionOSC(const juce::String& path)
         return;
 
     DBG("MainComponent: Importing expansion from: " + path);
+
+    // Persist the user-selected expansion folder and immediately update local Arrange track dropdowns
+    juce::File folder(path);
+    if (folder.isDirectory())
+        addInstrumentFolderRequested(folder);
+
     oscBridge->sendExpansionImport(path);
 
-    // Refresh list after import
-    juce::Timer::callAfterDelay(1000, [this]() {
-        requestExpansionListOSC();
+    // Refresh expansion list and instrument catalog after import
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::Timer::callAfterDelay(1000, [safeThis]() {
+        if (safeThis == nullptr)
+            return;
+        safeThis->requestExpansionListOSC();
+        if (safeThis->instrumentBrowser && !safeThis->instrumentBrowser->isScanInProgress())
+            safeThis->instrumentBrowser->requestInstrumentData(true);
     });
 }
 
@@ -3702,11 +3713,19 @@ void MainComponent::requestScanExpansionsOSC(const juce::String& directory)
         return;
 
     DBG("MainComponent: Scanning expansions in: " + directory);
+
+    juce::File folder(directory);
+    if (folder.isDirectory())
+        addInstrumentFolderRequested(folder);
+
     oscBridge->sendExpansionScan(directory);
 
-    // Refresh list after scan
-    juce::Timer::callAfterDelay(2000, [this]() {
-        requestExpansionListOSC();
+    // Refresh expansion list after scan
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::Timer::callAfterDelay(2000, [safeThis]() {
+        if (safeThis == nullptr)
+            return;
+        safeThis->requestExpansionListOSC();
     });
 }
 

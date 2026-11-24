@@ -440,18 +440,38 @@ class ExpansionLoader:
         Returns:
             ExpansionPack or None if failed
         """
-        path = Path(path)
-        if not path.exists():
-            print(f"Expansion path not found: {path}")
+        root_path = Path(path)
+        if not root_path.exists():
+            print(f"Expansion path not found: {root_path}")
             return None
         
-        # Try to find manifest
-        manifest_path = path / "expansion.json"
+        # Try to find manifest at top level or nested inside wrapper folders (up to depth 4)
+        manifest_path = root_path / "expansion.json"
         if manifest_path.exists():
             return self._load_from_manifest(manifest_path)
+
+        nested_manifest = self._find_nested_manifest(root_path, max_depth=4)
+        if nested_manifest is not None:
+            return self._load_from_manifest(nested_manifest)
         
         # Auto-generate manifest from folder structure
-        return self._auto_discover(path)
+        return self._auto_discover(root_path)
+
+    def _find_nested_manifest(self, root: Path, max_depth: int = 4) -> Optional[Path]:
+        """Search subdirectories up to max_depth for a nested expansion.json manifest."""
+        try:
+            candidates = []
+            root_parts = len(root.parts)
+            for candidate in root.rglob("expansion.json"):
+                depth = len(candidate.parent.parts) - root_parts
+                if 1 <= depth <= max_depth:
+                    candidates.append((depth, candidate))
+            if candidates:
+                candidates.sort(key=lambda item: (item[0], str(item[1]).lower()))
+                return candidates[0][1]
+        except OSError:
+            pass
+        return None
     
     def _load_from_manifest(self, manifest_path: Path) -> Optional[ExpansionPack]:
         """Load expansion from a manifest file."""

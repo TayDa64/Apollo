@@ -9,6 +9,8 @@
 */
 
 #include "ExpansionBrowserPanel.h"
+#include "Theme/ColourScheme.h"
+#include "Theme/LayoutConstants.h"
 #include "Theme/ThemeManager.h"
 
 //==============================================================================
@@ -404,11 +406,13 @@ void ExpansionInstrumentList::cellDoubleClicked(int rowNumber, int columnId, con
 ResolutionTestPanel::ResolutionTestPanel()
 {
     // Setup UI
-    instructionLabel.setFont(juce::Font(12.0f).boldened());
+    instructionLabel.setText("Diagnostic: Test Backend Semantic Resolution (optional — not required to import)", juce::dontSendNotification);
+    instructionLabel.setFont(juce::Font(12.5f, juce::Font::bold));
+    instructionLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
     addAndMakeVisible(instructionLabel);
     
-    instrumentInput.setTextToShowWhenEmpty("Instrument name...", juce::Colours::grey);
-    instrumentInput.setFont(juce::Font(12.0f));
+    instrumentInput.setTextToShowWhenEmpty("Instrument name (e.g. krar, 808, synth bass)...", AppColours::textSecondary);
+    instrumentInput.setFont(juce::Font(12.5f));
     addAndMakeVisible(instrumentInput);
     
     // Add common genres
@@ -420,26 +424,29 @@ ResolutionTestPanel::ResolutionTestPanel()
     genreCombo.addItem("boom_bap", 6);
     genreCombo.addItem("house", 7);
     genreCombo.addItem("drill", 8);
+    genreCombo.addItem("ethio_jazz", 9);
     genreCombo.setSelectedId(1, juce::dontSendNotification);
     addAndMakeVisible(genreCombo);
     
+    testButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     testButton.onClick = [this] { onTestClicked(); };
     addAndMakeVisible(testButton);
     
     // Result labels
-    resultNameLabel.setFont(juce::Font(12.0f).boldened());
-    resultNameLabel.setColour(juce::Label::textColourId, ThemeManager::getCurrentScheme().accent);
+    resultNameLabel.setFont(juce::Font(12.5f, juce::Font::bold));
+    resultNameLabel.setColour(juce::Label::textColourId, AppColours::primaryLight);
     addAndMakeVisible(resultNameLabel);
     
-    resultMatchLabel.setFont(juce::Font(11.0f));
+    resultMatchLabel.setFont(juce::Font(12.0f));
+    resultMatchLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
     addAndMakeVisible(resultMatchLabel);
     
-    resultPathLabel.setFont(juce::Font(10.0f));
-    resultPathLabel.setColour(juce::Label::textColourId, ThemeManager::getCurrentScheme().textSecondary);
+    resultPathLabel.setFont(juce::Font(11.5f));
+    resultPathLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     addAndMakeVisible(resultPathLabel);
     
-    resultNoteLabel.setFont(juce::Font(10.0f));
-    resultNoteLabel.setColour(juce::Label::textColourId, ThemeManager::getCurrentScheme().textSecondary);
+    resultNoteLabel.setFont(juce::Font(11.5f));
+    resultNoteLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     addAndMakeVisible(resultNoteLabel);
 }
 
@@ -448,37 +455,37 @@ void ResolutionTestPanel::paint(juce::Graphics& g)
     auto bounds = getLocalBounds();
     
     // Background
-    g.setColour(ThemeManager::getCurrentScheme().panelBackground);
-    g.fillRoundedRectangle(bounds.toFloat(), 4.0f);
+    g.setColour(AppColours::surface);
+    g.fillRoundedRectangle(bounds.toFloat(), Layout::borderRadiusMD);
     
     // Border
-    g.setColour(ThemeManager::getCurrentScheme().outline);
-    g.drawRoundedRectangle(bounds.toFloat().reduced(0.5f), 4.0f, 1.0f);
+    g.setColour(AppColours::borderSubtle);
+    g.drawRoundedRectangle(bounds.toFloat().reduced(0.5f), Layout::borderRadiusMD, 1.0f);
 }
 
 void ResolutionTestPanel::resized()
 {
-    auto bounds = getLocalBounds().reduced(8);
+    auto bounds = getLocalBounds().reduced(12, 8);
     
     // Row 1: Title
     instructionLabel.setBounds(bounds.removeFromTop(20));
-    bounds.removeFromTop(4);
+    bounds.removeFromTop(6);
     
     // Row 2: Input controls
     auto inputRow = bounds.removeFromTop(28);
-    instrumentInput.setBounds(inputRow.removeFromLeft(150));
+    instrumentInput.setBounds(inputRow.removeFromLeft(240));
     inputRow.removeFromLeft(8);
-    genreCombo.setBounds(inputRow.removeFromLeft(100));
+    genreCombo.setBounds(inputRow.removeFromLeft(130));
     inputRow.removeFromLeft(8);
-    testButton.setBounds(inputRow.removeFromLeft(80));
+    testButton.setBounds(inputRow.removeFromLeft(96));
     
     bounds.removeFromTop(8);
     
     // Row 3: Results
     resultNameLabel.setBounds(bounds.removeFromTop(18));
-    resultMatchLabel.setBounds(bounds.removeFromTop(16));
-    resultPathLabel.setBounds(bounds.removeFromTop(14));
-    resultNoteLabel.setBounds(bounds.removeFromTop(14));
+    resultMatchLabel.setBounds(bounds.removeFromTop(17));
+    resultPathLabel.setBounds(bounds.removeFromTop(16));
+    resultNoteLabel.setBounds(bounds.removeFromTop(16));
 }
 
 void ResolutionTestPanel::showPending(const juce::String& instrument, const juce::String& genre)
@@ -570,24 +577,44 @@ void ResolutionTestPanel::onTestClicked()
 
 ExpansionBrowserPanel::ExpansionBrowserPanel()
 {
+    // Window header
+    headerTitleLabel.setFont(juce::Font(18.0f, juce::Font::bold));
+    headerTitleLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+    headerTitleLabel.setJustificationType(juce::Justification::centredLeft);
+    addAndMakeVisible(headerTitleLabel);
+
+    headerSubtitleLabel.setFont(juce::Font(12.0f));
+    headerSubtitleLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+    headerSubtitleLabel.setJustificationType(juce::Justification::centredLeft);
+    addAndMakeVisible(headerSubtitleLabel);
+
     // Toolbar buttons
+    importButton.setColour(juce::TextButton::buttonColourId, AppColours::primary);
+    importButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
     importButton.onClick = [this] { onImportClicked(); };
     addAndMakeVisible(importButton);
     
+    scanButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    scanButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     scanButton.onClick = [this] { onScanClicked(); };
     addAndMakeVisible(scanButton);
     
+    refreshButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    refreshButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     refreshButton.onClick = [this] { onRefreshClicked(); };
     addAndMakeVisible(refreshButton);
     
     // Search
+    searchLabel.setFont(juce::Font(12.5f));
+    searchLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     searchLabel.attachToComponent(&searchBox, true);
-    searchBox.setTextToShowWhenEmpty("Search instruments...", juce::Colours::grey);
+    searchBox.setFont(juce::Font(12.5f));
+    searchBox.setTextToShowWhenEmpty("Filter selected pack...", AppColours::textSecondary);
     searchBox.onTextChange = [this] { onSearchChanged(); };
     addAndMakeVisible(searchBox);
 
-    statusLabel.setFont(juce::Font(11.0f));
-    statusLabel.setColour(juce::Label::textColourId, ThemeManager::getCurrentScheme().textSecondary);
+    statusLabel.setFont(juce::Font(12.0f));
+    statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     statusLabel.setJustificationType(juce::Justification::centredLeft);
     statusLabel.setTooltip(statusLabel.getText());
     addAndMakeVisible(statusLabel);
@@ -612,39 +639,54 @@ ExpansionBrowserPanel::~ExpansionBrowserPanel()
 
 void ExpansionBrowserPanel::paint(juce::Graphics& g)
 {
-    g.fillAll(ThemeManager::getCurrentScheme().background);
+    g.fillAll(AppColours::background);
+
+    // Header bar background
+    auto headerBg = getLocalBounds().removeFromTop(56);
+    g.setColour(AppColours::surface);
+    g.fillRect(headerBg);
+    g.setColour(AppColours::borderSubtle);
+    g.drawHorizontalLine(55, 0.0f, (float)getWidth());
 }
 
 void ExpansionBrowserPanel::resized()
 {
-    auto bounds = getLocalBounds().reduced(4);
+    auto bounds = getLocalBounds();
+
+    // Header bar (56px)
+    auto headerArea = bounds.removeFromTop(56).reduced(14, 6);
+    headerTitleLabel.setBounds(headerArea.removeFromTop(24));
+    headerSubtitleLabel.setBounds(headerArea.removeFromTop(18));
+
+    bounds = bounds.reduced(12, 8);
     
     // Toolbar
-    auto toolbar = bounds.removeFromTop(36);
-    importButton.setBounds(toolbar.removeFromLeft(130));
+    auto toolbar = bounds.removeFromTop(32);
+    importButton.setBounds(toolbar.removeFromLeft(150));
     toolbar.removeFromLeft(8);
-    scanButton.setBounds(toolbar.removeFromLeft(100));
+    scanButton.setBounds(toolbar.removeFromLeft(120));
     toolbar.removeFromLeft(8);
-    refreshButton.setBounds(toolbar.removeFromLeft(80));
+    refreshButton.setBounds(toolbar.removeFromLeft(88));
     
     // Search on right side
-    auto searchArea = toolbar.removeFromRight(200);
-    searchBox.setBounds(searchArea.withTrimmedLeft(50));
+    auto searchArea = toolbar.removeFromRight(250);
+    searchBox.setBounds(searchArea.withTrimmedLeft(56));
 
-    statusLabel.setBounds(bounds.removeFromTop(20).reduced(4, 0));
+    bounds.removeFromTop(6);
+    statusLabel.setBounds(bounds.removeFromTop(22).reduced(2, 0));
     
     bounds.removeFromTop(8);
     
-    // Resolution panel at bottom
-    resolutionPanel.setBounds(bounds.removeFromBottom(110));
-    bounds.removeFromBottom(4);
+    // Resolution diagnostic panel at bottom
+    resolutionPanel.setBounds(bounds.removeFromBottom(140));
+    bounds.removeFromBottom(8);
     
     // Split remaining space between expansion list and instrument list
     auto contentBounds = bounds;
-    auto leftWidth = juce::jmin(280, contentBounds.getWidth() / 3);
+    auto leftWidth = juce::jlimit(220, 310, contentBounds.getWidth() / 3);
     
     expansionList.setBounds(contentBounds.removeFromLeft(leftWidth));
-    contentBounds.removeFromLeft(4);
+    contentBounds.removeFromLeft(8);
     instrumentList.setBounds(contentBounds);
 }
 
@@ -796,19 +838,23 @@ void ExpansionBrowserPanel::resolveRequested(const juce::String& instrument, con
 void ExpansionBrowserPanel::onImportClicked()
 {
     auto chooser = std::make_shared<juce::FileChooser>(
-        "Select Expansion Folder",
-        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
+        "Select Expansion Pack Folder (nested manifests are detected automatically)",
+        juce::File::getSpecialLocation(juce::File::userHomeDirectory),
         "",
         true);
     
+    juce::Component::SafePointer<ExpansionBrowserPanel> safeThis(this);
     chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
-        [this, chooser](const juce::FileChooser& fc)
+        [safeThis, chooser](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto results = fc.getResults();
             if (!results.isEmpty())
             {
                 auto folder = results[0];
-                listeners.call(&ExpansionBrowserPanel::Listener::requestImportExpansionOSC, folder.getFullPathName());
+                safeThis->statusLabel.setText("Importing expansion from " + folder.getFileName() + "...", juce::dontSendNotification);
+                safeThis->listeners.call(&ExpansionBrowserPanel::Listener::requestImportExpansionOSC, folder.getFullPathName());
             }
         });
 }
@@ -816,19 +862,23 @@ void ExpansionBrowserPanel::onImportClicked()
 void ExpansionBrowserPanel::onScanClicked()
 {
     auto chooser = std::make_shared<juce::FileChooser>(
-        "Select Expansions Directory",
-        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
+        "Select Expansions Directory to Scan",
+        juce::File::getSpecialLocation(juce::File::userHomeDirectory),
         "",
         true);
     
+    juce::Component::SafePointer<ExpansionBrowserPanel> safeThis(this);
     chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
-        [this, chooser](const juce::FileChooser& fc)
+        [safeThis, chooser](const juce::FileChooser& fc)
         {
+            if (safeThis == nullptr)
+                return;
             auto results = fc.getResults();
             if (!results.isEmpty())
             {
                 auto folder = results[0];
-                listeners.call(&ExpansionBrowserPanel::Listener::requestScanExpansionsOSC, folder.getFullPathName());
+                safeThis->statusLabel.setText("Scanning expansions in " + folder.getFileName() + "...", juce::dontSendNotification);
+                safeThis->listeners.call(&ExpansionBrowserPanel::Listener::requestScanExpansionsOSC, folder.getFullPathName());
             }
         });
 }

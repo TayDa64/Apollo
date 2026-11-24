@@ -417,15 +417,36 @@ juce::String CategoryTabBar::getSelectedCategory() const
 
 void CategoryTabBar::updateTabs()
 {
-    if (tabButtons.isEmpty()) return;
+    if (tabButtons.isEmpty() || getWidth() <= 0)
+        return;
 
-    int tabWidth = getWidth() / tabButtons.size();
-    int x = 0;
+    // Distribute widths proportionally to each tab's label text so longer names
+    // like "Ethiopian 120" never clip inside narrow equal-width slots.
+    const juce::Font measureFont(12.5f);
+    std::vector<int> desiredWidths;
+    desiredWidths.reserve((size_t)tabButtons.size());
+    int totalDesired = 0;
+    const int gap = 4;
+    const int padX = 18;
 
     for (auto* btn : tabButtons)
     {
-        btn->setBounds(x, 2, tabWidth - 2, getHeight() - 4);
-        x += tabWidth;
+        const int w = juce::jmax(64, measureFont.getStringWidth(btn->getButtonText()) + padX);
+        desiredWidths.push_back(w);
+        totalDesired += w;
+    }
+
+    const int availW = juce::jmax(1, getWidth() - 12 - gap * (tabButtons.size() - 1));
+    const float scale = (totalDesired > 0) ? ((float)availW / (float)totalDesired) : 1.0f;
+
+    int x = 6;
+    for (int i = 0; i < tabButtons.size(); ++i)
+    {
+        int w = juce::roundToInt((float)desiredWidths[(size_t)i] * scale);
+        if (i == tabButtons.size() - 1)
+            w = juce::jmax(48, getWidth() - 6 - x);
+        tabButtons[i]->setBounds(x, 3, juce::jmax(40, w), juce::jmax(20, getHeight() - 6));
+        x += w + gap;
     }
 }
 
@@ -651,8 +672,14 @@ void SamplePreviewPanel::timerCallback()
 InstrumentBrowserPanel::InstrumentBrowserPanel(juce::AudioDeviceManager& deviceManager)
     : previewPanel(deviceManager)
 {
+    headerTitleLabel.setFont(juce::Font(18.0f, juce::Font::bold));
+    headerTitleLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+    headerTitleLabel.setJustificationType(juce::Justification::centredLeft);
+    addAndMakeVisible(headerTitleLabel);
+
     // Search box
-    searchBox.setTextToShowWhenEmpty("Search instruments...", AppColours::textSecondary);
+    searchBox.setFont(juce::Font(13.0f));
+    searchBox.setTextToShowWhenEmpty("Search across all categories & packs...", AppColours::textSecondary);
     searchBox.setColour(juce::TextEditor::backgroundColourId, AppColours::inputBg);
     searchBox.setColour(juce::TextEditor::outlineColourId, AppColours::inputBorder);
     searchBox.setColour(juce::TextEditor::focusedOutlineColourId, AppColours::focusRing);
@@ -669,21 +696,22 @@ InstrumentBrowserPanel::InstrumentBrowserPanel(juce::AudioDeviceManager& deviceM
     scanButton.setColour(juce::TextButton::buttonColourId, AppColours::primary);
     scanButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
     scanButton.setTooltip("Rescan configured instrument & expansion folders");
-    scanButton.onClick = [this]() { requestInstrumentData(); };
+    scanButton.onClick = [this]() { requestInstrumentData(true); };
     addAndMakeVisible(scanButton);
 
+    searchLabel.setFont(juce::Font(12.5f));
     searchLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
 
-    helperLabel.setFont(juce::Font(11.0f));
-    helperLabel.setColour(juce::Label::textColourId, AppColours::textSecondary.withAlpha(0.95f));
+    helperLabel.setFont(juce::Font(11.5f));
+    helperLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     helperLabel.setJustificationType(juce::Justification::centredLeft);
-    helperLabel.setTooltip("Source badges show where a sample came from (Library, Expansion, Local). Manual browsing here does not imply a fallback/default match succeeded elsewhere.");
+    helperLabel.setTooltip("Source badges show where a sample came from (Library, Expansion, Local). Add folders or click Scan to refresh.");
     addAndMakeVisible(helperLabel);
 
-    statusLabel.setFont(juce::Font(12.0f));
+    statusLabel.setFont(juce::Font(12.5f));
     statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     statusLabel.setJustificationType(juce::Justification::centredLeft);
-    statusLabel.setText("Ready for manual browse", juce::dontSendNotification);
+    statusLabel.setText("Ready — click Scan or Add Folder... to browse your library", juce::dontSendNotification);
     addAndMakeVisible(statusLabel);
 
     addAndMakeVisible(searchLabel);
@@ -765,16 +793,17 @@ void InstrumentBrowserPanel::paint(juce::Graphics& g)
 {
     g.fillAll(AppColours::background);
 
-    auto bounds = getLocalBounds().toFloat().reduced(1.0f);
-    g.setColour(AppColours::surface.withAlpha(0.72f));
-    g.fillRoundedRectangle(bounds, Layout::borderRadiusLG);
+    // Header bar background
+    auto headerBg = getLocalBounds().removeFromTop(42);
+    g.setColour(AppColours::surface);
+    g.fillRect(headerBg);
     g.setColour(AppColours::borderSubtle);
-    g.drawRoundedRectangle(bounds, Layout::borderRadiusLG, 1.0f);
+    g.drawHorizontalLine(41, 0.0f, (float)getWidth());
 
     if (isScanning)
     {
         // Progress bar directly below the search/scan toolbar (determinate when backend streams progress)
-        auto bar = juce::Rectangle<float>(10.0f, 40.0f, juce::jmax(20.0f, (float)getWidth() - 20.0f), 3.0f);
+        auto bar = juce::Rectangle<float>(12.0f, 84.0f, juce::jmax(20.0f, (float)getWidth() - 24.0f), 3.0f);
         g.setColour(AppColours::surfaceAlt);
         g.fillRoundedRectangle(bar, 1.5f);
 
@@ -800,32 +829,35 @@ void InstrumentBrowserPanel::resized()
 {
     auto bounds = getLocalBounds();
 
-    // Use FlexBox for search bar layout
-    auto searchArea = bounds.removeFromTop(42).reduced(Layout::paddingMD, Layout::paddingSM);
+    // Header title bar (42px)
+    headerTitleLabel.setBounds(bounds.removeFromTop(42).reduced(14, 6));
+
+    // Search & folder/scan toolbar
+    auto searchArea = bounds.removeFromTop(42).reduced(12, 6);
 
     juce::FlexBox searchFlex = Layout::createRowFlex();
-    searchFlex.items.add(juce::FlexItem(searchLabel).withWidth(52.0f).withHeight(28.0f));
+    searchFlex.items.add(juce::FlexItem(searchLabel).withWidth(56.0f).withHeight(28.0f));
     searchFlex.items.add(juce::FlexItem(searchBox).withFlex(1.0f).withHeight(28.0f).withMargin({0, Layout::paddingSM, 0, Layout::paddingSM}));
-    searchFlex.items.add(juce::FlexItem(addFolderButton).withWidth(94.0f).withHeight(28.0f).withMargin({0, Layout::paddingSM, 0, 0}));
-    searchFlex.items.add(juce::FlexItem(scanButton).withWidth(84.0f).withHeight(28.0f));
+    searchFlex.items.add(juce::FlexItem(addFolderButton).withWidth(106.0f).withHeight(28.0f).withMargin({0, Layout::paddingSM, 0, 0}));
+    searchFlex.items.add(juce::FlexItem(scanButton).withWidth(92.0f).withHeight(28.0f));
     searchFlex.performLayout(searchArea);
 
     // Status row directly below toolbar (always full width so scan progress / counts never clip)
-    bounds.removeFromTop(4);
-    statusLabel.setBounds(bounds.removeFromTop(20).reduced(Layout::paddingMD, 0));
+    bounds.removeFromTop(6);
+    statusLabel.setBounds(bounds.removeFromTop(22).reduced(12, 0));
 
-    // Category tabs (adaptive height)
-    int tabHeight = juce::jmax(32, juce::jmin(40, bounds.getHeight() / 10));
+    // Category tabs (spacious height so proportional pills never clip)
+    int tabHeight = 36;
     categoryTabs.setBounds(bounds.removeFromTop(tabHeight));
 
-    helperLabel.setBounds(bounds.removeFromTop(18).reduced(Layout::paddingMD, 0));
+    helperLabel.setBounds(bounds.removeFromTop(20).reduced(12, 0));
 
     // Preview panel (bottom) - adaptive height based on available space
-    int previewHeight = juce::jmax(100, juce::jmin(150, bounds.getHeight() / 3));
+    int previewHeight = juce::jmax(110, juce::jmin(155, bounds.getHeight() / 3));
     previewPanel.setBounds(bounds.removeFromBottom(previewHeight));
 
     // Instrument list (remaining space)
-    instrumentList.setBounds(bounds.reduced(Layout::paddingSM));
+    instrumentList.setBounds(bounds.reduced(10, 6));
 }
 
 void InstrumentBrowserPanel::loadFromJSON(const juce::String& json)
@@ -981,7 +1013,7 @@ void InstrumentBrowserPanel::updateScanProgress(float percent, const juce::Strin
 
     statusLabel.setText(text, juce::dontSendNotification);
     if (isShowing())
-        repaint(0, 38, getWidth(), 8);
+        repaint(0, 82, getWidth(), 8);
 }
 
 void InstrumentBrowserPanel::notifyScanFailed(const juce::String& reason)
@@ -1030,7 +1062,7 @@ void InstrumentBrowserPanel::timerCallback()
     }
 
     if (isShowing())
-        repaint(0, 38, getWidth(), 8);
+        repaint(0, 82, getWidth(), 8);
 }
 
 void InstrumentBrowserPanel::browseAndAddFolder()

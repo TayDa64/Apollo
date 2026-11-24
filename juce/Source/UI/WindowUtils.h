@@ -17,6 +17,9 @@
 namespace WindowUtils
 {
 
+/** Apply native Windows DWM dark title bar + dark caption colour (no-op on non-Windows). */
+void applyDarkTitleBar(juce::TopLevelWindow& window);
+
 inline juce::Rectangle<int> getSafeMonitorArea(juce::Component* referenceComponent = nullptr)
 {
     auto& displays = juce::Desktop::getInstance().getDisplays();

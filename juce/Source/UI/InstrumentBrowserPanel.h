@@ -414,7 +414,8 @@ private:
     void browseAndAddFolder();
     
     //==============================================================================
-    // Search bar
+    // Search bar & header
+    juce::Label headerTitleLabel { {}, "Instrument Library" };
     juce::TextEditor searchBox;
     juce::Label searchLabel { {}, "Search" };
     juce::TextButton addFolderButton { "Add Folder..." };

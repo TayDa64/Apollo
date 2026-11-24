@@ -36,10 +36,10 @@ MasteringSuitePanel::MasteringSuitePanel()
     titleLabel.setTooltip(headerAvailabilityTooltip);
     addAndMakeVisible(titleLabel);
 
-    playbackPathNoticeLabel.setFont(juce::Font(11.0f));
+    playbackPathNoticeLabel.setFont(juce::Font(12.0f));
     playbackPathNoticeLabel.setColour(juce::Label::textColourId, AppColours::warning);
     playbackPathNoticeLabel.setJustificationType(juce::Justification::centredLeft);
-    playbackPathNoticeLabel.setText("WAV: backend mastered | Live MIDI: unmastered | Ref analyze only", juce::dontSendNotification);
+    playbackPathNoticeLabel.setText("WAV: backend mastered · Live MIDI: unmastered · Ref analyze active", juce::dontSendNotification);
     playbackPathNoticeLabel.setTooltip(headerAvailabilityTooltip);
     addAndMakeVisible(playbackPathNoticeLabel);
     
@@ -75,9 +75,9 @@ MasteringSuitePanel::MasteringSuitePanel()
         label.setJustificationType(juce::Justification::centred);
     };
     
-    setupMeterLabel(lufsLabelTitle, "LUFS-S", 10.0f, AppColours::textSecondary);
-    setupMeterLabel(lufsIntLabelTitle, "LUFS-I", 10.0f, AppColours::textSecondary);
-    setupMeterLabel(truePeakLabelTitle, "True Peak", 10.0f, AppColours::textSecondary);
+    setupMeterLabel(lufsLabelTitle, "LUFS-S", 11.5f, AppColours::textSecondary);
+    setupMeterLabel(lufsIntLabelTitle, "LUFS-I", 11.5f, AppColours::textSecondary);
+    setupMeterLabel(truePeakLabelTitle, "True Peak", 11.5f, AppColours::textSecondary);
     
     setupMeterLabel(lufsShortLabel, "-∞", 14.0f, AppColours::primary);
     setupMeterLabel(lufsIntegratedLabel, "-∞", 14.0f, AppColours::success);
@@ -179,22 +179,26 @@ void MasteringSuitePanel::createProcessorPanels()
 void MasteringSuitePanel::paint(juce::Graphics& g)
 {
     // Background
-    g.fillAll(AppColours::surface.darker(0.1f));
+    g.fillAll(AppColours::background);
     
     // Header background
-    auto headerArea = getLocalBounds().removeFromTop(50);
+    auto headerArea = getLocalBounds().removeFromTop(56);
     g.setColour(AppColours::surface);
     g.fillRect(headerArea);
+    g.setColour(AppColours::borderSubtle);
+    g.drawHorizontalLine(55, 0.0f, (float)getWidth());
     
     // Tab bar background
-    auto tabBarArea = getLocalBounds().withTrimmedTop(50).removeFromTop(36);
+    auto tabBarArea = getLocalBounds().withTrimmedTop(56).removeFromTop(38);
     g.setColour(AppColours::surfaceAlt.darker(0.1f));
     g.fillRect(tabBarArea);
     
     // Metering area background (right side of header)
-    auto meterBg = headerArea.removeFromRight(260).reduced(4);
-    g.setColour(juce::Colours::black.withAlpha(0.3f));
-    g.fillRoundedRectangle(meterBg.toFloat(), 4.0f);
+    auto meterBg = headerArea.removeFromRight(260).reduced(6);
+    g.setColour(AppColours::surfaceSunken);
+    g.fillRoundedRectangle(meterBg.toFloat(), 5.0f);
+    g.setColour(AppColours::borderSubtle);
+    g.drawRoundedRectangle(meterBg.toFloat(), 5.0f, 1.0f);
     
     // Draw True Peak indicator color based on level
     if (currentTruePeakL > -1.0f || currentTruePeakR > -1.0f)
@@ -218,33 +222,36 @@ void MasteringSuitePanel::resized()
 {
     auto bounds = getLocalBounds();
     
-    // Header (50px)
-    auto header = bounds.removeFromTop(50).reduced(8, 8);
+    // Header (56px)
+    auto header = bounds.removeFromTop(56).reduced(10, 8);
     
-    titleLabel.setBounds(header.removeFromLeft(150));
-    bypassButton.setBounds(header.removeFromLeft(80));
-    presetButton.setBounds(header.removeFromLeft(80));
+    titleLabel.setBounds(header.removeFromLeft(185));
+    header.removeFromLeft(6);
+    bypassButton.setBounds(header.removeFromLeft(82));
+    header.removeFromLeft(6);
+    presetButton.setBounds(header.removeFromLeft(88));
     
     // Metering section (right side of header)
-    auto meterArea = header.removeFromRight(240);
-    playbackPathNoticeLabel.setBounds(header.reduced(8, 0));
-    int meterWidth = 75;
+    auto meterArea = header.removeFromRight(246);
+    playbackPathNoticeLabel.setBounds(header.reduced(10, 0));
+    int meterWidth = 82;
     
     auto lufsShortArea = meterArea.removeFromLeft(meterWidth);
-    lufsLabelTitle.setBounds(lufsShortArea.removeFromTop(14));
+    lufsLabelTitle.setBounds(lufsShortArea.removeFromTop(15));
     lufsShortLabel.setBounds(lufsShortArea);
     
     auto lufsIntArea = meterArea.removeFromLeft(meterWidth);
-    lufsIntLabelTitle.setBounds(lufsIntArea.removeFromTop(14));
+    lufsIntLabelTitle.setBounds(lufsIntArea.removeFromTop(15));
     lufsIntegratedLabel.setBounds(lufsIntArea);
     
     auto truePeakArea = meterArea.removeFromLeft(meterWidth);
-    truePeakLabelTitle.setBounds(truePeakArea.removeFromTop(14));
+    truePeakLabelTitle.setBounds(truePeakArea.removeFromTop(15));
     truePeakLabel.setBounds(truePeakArea);
     
-    // Tab bar (36px)
-    auto tabBar = bounds.removeFromTop(36).reduced(4, 2);
-    int tabWidth = juce::jmin(90, tabBar.getWidth() / static_cast<int>(ProcessorTab::NumTabs));
+    // Tab bar (38px) - distribute evenly across width so tab titles never clip
+    auto tabBar = bounds.removeFromTop(38).reduced(6, 4);
+    const int numTabs = juce::jmax(1, static_cast<int>(ProcessorTab::NumTabs));
+    const int tabWidth = juce::jmin(140, tabBar.getWidth() / numTabs);
     
     for (auto* button : tabButtons)
     {

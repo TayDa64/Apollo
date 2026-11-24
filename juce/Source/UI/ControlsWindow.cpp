@@ -7,6 +7,7 @@
 */
 
 #include "ControlsWindow.h"
+#include "Theme/ColourScheme.h"
 #include "WindowUtils.h"
 
 ControlsWindow::ScrollableHost::ScrollableHost(ControlsPanel* panelToOwn)
@@ -23,26 +24,26 @@ void ControlsWindow::ScrollableHost::resized()
     if (panel != nullptr)
     {
         const int scrollW = viewport.getScrollBarThickness();
-        const int contentW = juce::jmax(460, getWidth() - scrollW);
-        const int contentH = juce::jmax(620, getHeight());
+        const int contentW = juce::jmax(520, getWidth() - scrollW);
+        const int contentH = juce::jmax(710, getHeight());
         panel->setBounds(0, 0, contentW, contentH);
     }
 }
 
 ControlsWindow::ControlsWindow()
     : juce::DocumentWindow(
-        "Controls",
-        juce::Colours::black,
+        "Generation Controls",
+        AppColours::background,
         juce::DocumentWindow::allButtons)
 {
     setUsingNativeTitleBar(true);
     setResizable(true, false);
 
     auto* host = new ScrollableHost(new ControlsPanel());
-    host->setSize(540, 620);
+    host->setSize(640, 700);
     setContentOwned(host, true);
 
-    WindowUtils::fitAndCentreWindow(*this, 540, 620, nullptr);
+    WindowUtils::fitAndCentreWindow(*this, 640, 700, nullptr);
     setVisible(false);
 }
 
@@ -53,7 +54,7 @@ void ControlsWindow::present(juce::Component* referenceComponent)
 
     if (!hasBeenPresented)
     {
-        WindowUtils::fitAndCentreWindow(*this, 540, 620, referenceComponent);
+        WindowUtils::fitAndCentreWindow(*this, 640, 700, referenceComponent);
         hasBeenPresented = true;
     }
     else
@@ -62,6 +63,7 @@ void ControlsWindow::present(juce::Component* referenceComponent)
     }
 
     setVisible(true);
+    WindowUtils::applyDarkTitleBar(*this);
     resized();
     toFront(true);
 }

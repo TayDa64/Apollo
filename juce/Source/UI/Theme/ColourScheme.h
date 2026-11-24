@@ -40,10 +40,10 @@ namespace AppColours
     inline const juce::Colour mpcAccentStrong { 0xFF18F0C8 };  // Brighter accent for selected control edges
     inline const juce::Colour mpcAmber        { 0xFFFFB74D };  // Warm pad/control highlight
     
-    // Text colours
-    inline const juce::Colour textPrimary     { 0xFFCCCCCC };  // Primary text
-    inline const juce::Colour textSecondary   { 0xFF858585 };  // Secondary text
-    inline const juce::Colour textDisabled    { 0xFF5A5A5A };  // Disabled text
+    // Text colours (WCAG AA+ contrast on dark surfaces)
+    inline const juce::Colour textPrimary     { 0xFFE6E6EC };  // Primary text
+    inline const juce::Colour textSecondary   { 0xFFA6A6B2 };  // Secondary text
+    inline const juce::Colour textDisabled    { 0xFF686874 };  // Disabled text
     
     // State colours
     inline const juce::Colour success         { 0xFF4CAF50 };  // Success/green
