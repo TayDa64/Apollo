@@ -160,6 +160,10 @@ class OSCAddresses:
     EXPANSION_IMPORT = "/expansion/import"
     EXPANSION_SCAN = "/expansion/scan"
     EXPANSION_ENABLE = "/expansion/enable"
+
+    # Producer Agent Bridge (JUCE → Python)
+    AGENT_CHAT = "/agent/chat"
+    AGENT_PROVIDERS = "/agent/providers"
     
     # Outgoing (Python → JUCE)
     PROGRESS = "/progress"
@@ -180,6 +184,10 @@ class OSCAddresses:
     EXPANSION_INSTRUMENTS_RESPONSE = "/expansion/instruments_response"
     EXPANSION_INSTRUMENTS_CHUNK = "/expansion/instruments_chunk"
     EXPANSION_RESOLVE_RESPONSE = "/expansion/resolve_response"
+
+    # Producer Agent Bridge responses (Python → JUCE)
+    AGENT_REPLY = "/agent/reply"
+    AGENT_PROVIDERS_RESPONSE = "/agent/providers_response"
 
     # Intelligence notifications (Python → JUCE, push)
     INTEL_GENRE_DNA = "/intel/genre_dna"             # Genre DNA computed

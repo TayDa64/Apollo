@@ -93,7 +93,7 @@ InstrumentCard::InstrumentCard(const InstrumentInfo& info)
         tooltip << "\nOriginal name: " << info.originalName;
     if (info.absolutePath.isNotEmpty())
         tooltip << "\nPath: " << info.absolutePath;
-    tooltip << "\nManual browse selection only — no smart fallback is implied here.";
+    tooltip << "\nManual browse selection only - no smart fallback is implied here.";
     setTooltip(tooltip);
 
     favoriteButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceRaised);
@@ -159,14 +159,14 @@ void InstrumentCard::paint(juce::Graphics& g)
 
     g.setColour(AppColours::textSecondary);
     g.setFont(Layout::fontSizeSM);
-    g.drawText(details.joinIntoString(" • "), textBounds.removeFromTop(18), juce::Justification::centredLeft);
+    g.drawText(details.joinIntoString(" | "), textBounds.removeFromTop(18), juce::Justification::centredLeft);
 
     // Tags
     if (instrumentInfo.tags.size() > 0)
     {
         g.setColour(AppColours::primaryLight.withAlpha(0.75f));
         g.setFont(Layout::fontSizeSM);
-        g.drawText(instrumentInfo.tags.joinIntoString(" • "),
+        g.drawText(instrumentInfo.tags.joinIntoString(" | "),
                    textBounds.removeFromTop(16),
                    juce::Justification::centredLeft);
     }
@@ -569,16 +569,16 @@ void SamplePreviewPanel::setInstrument(const InstrumentInfo& info)
 
     juce::String details;
     if (info.subcategory.isNotEmpty())
-        details += info.subcategory + "  •  ";
+        details += info.subcategory + "  |  ";
     if (info.key.isNotEmpty())
-        details += "Key: " + info.key + "  •  ";
+        details += "Key: " + info.key + "  |  ";
     if (info.durationSec > 0)
         details += juce::String(info.durationSec, 2) + "s";
     if (info.bpm > 0)
-        details += "  •  " + juce::String(info.bpm, 0) + " BPM";
+        details += "  |  " + juce::String(info.bpm, 0) + " BPM";
 
     detailsLabel.setText(details, juce::dontSendNotification);
-    tagsLabel.setText(info.tags.joinIntoString(" • "), juce::dontSendNotification);
+    tagsLabel.setText(info.tags.joinIntoString(" | "), juce::dontSendNotification);
 
     // Load audio for preview
     loadAudioFile(info.absolutePath);
@@ -711,7 +711,7 @@ InstrumentBrowserPanel::InstrumentBrowserPanel(juce::AudioDeviceManager& deviceM
     statusLabel.setFont(juce::Font(12.5f));
     statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     statusLabel.setJustificationType(juce::Justification::centredLeft);
-    statusLabel.setText("Ready — click Scan or Add Folder... to browse your library", juce::dontSendNotification);
+    statusLabel.setText("Ready - click Scan or Add Folder... to browse your library", juce::dontSendNotification);
     addAndMakeVisible(statusLabel);
 
     addAndMakeVisible(searchLabel);
@@ -966,7 +966,7 @@ void InstrumentBrowserPanel::loadFromJSON(const juce::String& json)
         else
         {
             statusLabel.setColour(juce::Label::textColourId, AppColours::warning);
-            statusLabel.setText("0 instruments found — click 'Add Folder...' to select your sample/expansion directory", juce::dontSendNotification);
+            statusLabel.setText("0 instruments found - click 'Add Folder...' to select your sample/expansion directory", juce::dontSendNotification);
         }
     }
     repaint();
@@ -1009,7 +1009,7 @@ void InstrumentBrowserPanel::updateScanProgress(float percent, const juce::Strin
     if (text.isEmpty())
         text = "Scanning instrument library...";
     if (percent > 0.0f && percent <= 1.0f)
-        text = juce::String((int)std::round(percent * 100.0f)) + "% — " + text;
+        text = juce::String((int)std::round(percent * 100.0f)) + "% - " + text;
 
     statusLabel.setText(text, juce::dontSendNotification);
     if (isShowing())
@@ -1046,7 +1046,7 @@ void InstrumentBrowserPanel::timerCallback()
     // Allow long cold WAV scans as long as backend is sending progress; only time out after 120s of silence
     if (idleMs > 120000)
     {
-        notifyScanFailed("Scan timed out (no backend progress for 120s) — check server or click Scan to retry");
+        notifyScanFailed("Scan timed out (no backend progress for 120s) - check server or click Scan to retry");
         return;
     }
 
@@ -1068,7 +1068,7 @@ void InstrumentBrowserPanel::timerCallback()
 void InstrumentBrowserPanel::browseAndAddFolder()
 {
     auto chooser = std::make_shared<juce::FileChooser>(
-        "Select Instrument / Expansion Folder (folders only — WAV samples inside are scanned automatically)",
+        "Select Instrument / Expansion Folder (folders only - WAV samples inside are scanned automatically)",
         juce::File::getSpecialLocation(juce::File::userHomeDirectory));
 
     juce::Component::SafePointer<InstrumentBrowserPanel> safeThis(this);
@@ -1145,7 +1145,7 @@ void InstrumentBrowserPanel::applyFilters()
     {
         if (isScanning)
         {
-            instrumentList.setEmptyStateMessage("Scanning configured instrument & expansion folders — results will appear automatically once the scan finishes.");
+            instrumentList.setEmptyStateMessage("Scanning configured instrument & expansion folders - results will appear automatically once the scan finishes.");
         }
         else
         {

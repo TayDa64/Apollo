@@ -406,7 +406,7 @@ void ExpansionInstrumentList::cellDoubleClicked(int rowNumber, int columnId, con
 ResolutionTestPanel::ResolutionTestPanel()
 {
     // Setup UI
-    instructionLabel.setText("Diagnostic: Test Backend Semantic Resolution (optional — not required to import)", juce::dontSendNotification);
+    instructionLabel.setText("Diagnostic: Test Backend Semantic Resolution (optional - not required to import)", juce::dontSendNotification);
     instructionLabel.setFont(juce::Font(12.5f, juce::Font::bold));
     instructionLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
     addAndMakeVisible(instructionLabel);
@@ -507,7 +507,7 @@ void ResolutionTestPanel::showResult(const ResolvedInstrumentInfo& result)
     {
         resultNameLabel.setColour(juce::Label::textColourId, juce::Colours::orange);
         resultNameLabel.setText("No expansion match found", juce::dontSendNotification);
-        resultMatchLabel.setText("No match — manual browse needed", juce::dontSendNotification);
+        resultMatchLabel.setText("No match - manual browse needed", juce::dontSendNotification);
         resultPathLabel.setText("", juce::dontSendNotification);
         resultNoteLabel.setText(result.note.isNotEmpty() ? result.note
                                                          : "Try another search term or browse the expansion/instrument lists manually.",
@@ -523,7 +523,7 @@ void ResolutionTestPanel::showResult(const ResolvedInstrumentInfo& result)
     
     // Format match type with confidence
     juce::String matchStr = isFallbackLike
-        ? ("Fallback/default result (" + juce::String(result.confidence * 100, 0) + "%) — manual browse may still be needed")
+        ? ("Fallback/default result (" + juce::String(result.confidence * 100, 0) + "%) - manual browse may still be needed")
         : ("Matched via " + result.matchType + " (" + juce::String(result.confidence * 100, 0) + "%)");
     resultMatchLabel.setText(matchStr, juce::dontSendNotification);
     
@@ -535,7 +535,7 @@ void ResolutionTestPanel::showResult(const ResolvedInstrumentInfo& result)
     
     auto note = result.note;
     if (note.isEmpty() && isFallbackLike)
-        note = "Fallback/default result — browse the expansion lists manually if this is not the instrument you wanted.";
+        note = "Fallback/default result - browse the expansion lists manually if this is not the instrument you wanted.";
     resultNoteLabel.setText(note, juce::dontSendNotification);
 }
 
@@ -764,9 +764,9 @@ void ExpansionBrowserPanel::showResolutionResult(const juce::String& json)
     const auto matchType = result.matchType.toLowerCase();
     const bool isFallbackLike = matchType == "default" || matchType.contains("fallback");
     if (result.path.isEmpty())
-        statusLabel.setText("Resolution: no match found — manual browse needed.", juce::dontSendNotification);
+        statusLabel.setText("Resolution: no match found - manual browse needed.", juce::dontSendNotification);
     else if (isFallbackLike)
-        statusLabel.setText("Resolution: fallback/default suggestion returned — manual browse may still be needed.", juce::dontSendNotification);
+        statusLabel.setText("Resolution: fallback/default suggestion returned - manual browse may still be needed.", juce::dontSendNotification);
     else
         statusLabel.setText("Resolution: matched " + result.name + " via " + result.matchType + ".", juce::dontSendNotification);
 

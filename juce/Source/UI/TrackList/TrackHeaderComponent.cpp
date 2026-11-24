@@ -52,7 +52,7 @@ bool stripLeadingDisplayToken(juce::String& displayName, const juce::String& tok
 
 juce::String menuCategoryLabel(juce::String category)
 {
-    auto label = category.fromLastOccurrenceOf("·", false, false).trim();
+    auto label = category.fromLastOccurrenceOf(juce::String::fromUTF8("\xC2\xB7"), false, false).trim();
     if (label.isEmpty())
         label = category.trim();
     return label.toLowerCase();
@@ -101,7 +101,7 @@ juce::String cleanInstrumentMenuDisplayName(juce::String name, const juce::Strin
 
 juce::String normalizeInstrumentTypeLabel(const juce::String& rawCategory)
 {
-    auto clean = rawCategory.fromLastOccurrenceOf("·", false, false).trim();
+    auto clean = rawCategory.fromLastOccurrenceOf(juce::String::fromUTF8("\xC2\xB7"), false, false).trim();
     if (clean.isEmpty())
         clean = rawCategory.trim();
     const auto lower = clean.toLowerCase();
@@ -161,7 +161,7 @@ void appendAlphabeticalPagedItems(juce::PopupMenu& targetMenu,
         const size_t end = std::min(itemIndexes.size(), start + kPageSize);
         const auto firstChar = allItems[(size_t)itemIndexes[start]].name.substring(0, 1).toUpperCase();
         const auto lastChar = allItems[(size_t)itemIndexes[end - 1]].name.substring(0, 1).toUpperCase();
-        juce::String pageLabel = firstChar + "–" + lastChar + " (" + juce::String((int)(end - start)) + ")";
+        juce::String pageLabel = firstChar + "-" + lastChar + " (" + juce::String((int)(end - start)) + ")";
 
         juce::PopupMenu pageMenu;
         for (size_t i = start; i < end; ++i)

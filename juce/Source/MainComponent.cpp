@@ -69,7 +69,7 @@ juce::var parseInstrumentCatalogPayload(const juce::String& json)
 
 int libraryDropdownCategoryRank(const juce::String& category)
 {
-    const auto label = category.fromLastOccurrenceOf("·", false, false).trim().toLowerCase();
+    const auto label = category.fromLastOccurrenceOf(juce::String::fromUTF8("\xC2\xB7"), false, false).trim().toLowerCase();
 
     if (label == "bass") return 0;
     if (label == "keys") return 1;
@@ -99,7 +99,7 @@ bool stripLeadingDisplayToken(juce::String& displayName, const juce::String& tok
 
 juce::String libraryDropdownCategoryLabel(juce::String category)
 {
-    auto label = category.fromLastOccurrenceOf("·", false, false).trim();
+    auto label = category.fromLastOccurrenceOf(juce::String::fromUTF8("\xC2\xB7"), false, false).trim();
     if (label.isEmpty())
         label = category.trim();
     return label.toLowerCase();
@@ -1028,7 +1028,7 @@ juce::String buildAnalyzeSummary(const AnalyzeResult& result)
     if (parts.isEmpty())
         return "Reference hints returned via /analyze.";
 
-    return parts.joinIntoString(" • ");
+    return parts.joinIntoString(" | ");
 }
 
 juce::String buildAnalyzeDetail(const AnalyzeResult& result)
@@ -1037,9 +1037,9 @@ juce::String buildAnalyzeDetail(const AnalyzeResult& result)
         return "Prompt hints: " + result.promptHints;
 
     if (result.styleTags.size() > 0)
-        return "Hints only — no settings have been auto-applied.";
+        return "Hints only - no settings have been auto-applied.";
 
-    return "Hints only — no auto-apply, no in-panel spectrum/apply path.";
+    return "Hints only - no auto-apply, no in-panel spectrum/apply path.";
 }
 
 bool isResolutionFallbackLike(const ResolvedInstrumentInfo& result)
@@ -1975,11 +1975,15 @@ void MainComponent::applyAnalysisResult(const AnalyzeResult& result)
         DBG("Applied genre from analysis: " << genreId);
     }
     
-    // Apply prompt hints to prompt panel
-    if (result.promptHints.isNotEmpty() && promptPanel)
+    // Apply prompt hints to prompt panel and log an analysis card in the Agent chat thread
+    if (promptPanel)
     {
-        promptPanel->appendToPrompt(result.promptHints);
-        DBG("Applied prompt hints: " << result.promptHints);
+        if (result.promptHints.isNotEmpty())
+        {
+            promptPanel->appendToPrompt(result.promptHints);
+            DBG("Applied prompt hints: " << result.promptHints);
+        }
+        promptPanel->appendReferenceAnalysisCard(buildAnalyzeSummary(result), result.promptHints);
     }
     
     // Persist analysis in ProjectState for save/load
@@ -2162,12 +2166,12 @@ void MainComponent::paint(juce::Graphics& g)
     juce::Colour connectionColour;
     if (serverConnected)
     {
-        connectionText = juce::String(juce::CharPointer_UTF8("● Server Connected"));
+        connectionText = juce::String(juce::CharPointer_UTF8("\xE2\x97\x8F Server Connected"));
         connectionColour = AppColours::success;
     }
     else
     {
-        connectionText = juce::String(juce::CharPointer_UTF8("○ Server Offline - Start with: python main.py --server"));
+        connectionText = juce::String(juce::CharPointer_UTF8("\xE2\x97\x8B Server Offline - Start with: python main.py --server"));
         connectionColour = AppColours::warning;
     }
     
@@ -2254,12 +2258,55 @@ void MainComponent::resized()
     // NO separate timeline - ArrangementView has its own ruler (MPC/ProTools style)
     // timelineComponent stays hidden
     
-    // Bottom panel with FX/Mixer/Takes - only when visible (toggle from Tools menu)
+    // Main content area below Transport and above Status Bar
+    auto contentArea = bounds.reduced(adaptivePadding);
+
+    // Full-vertical Left Producer Agent Rail (collapsible to 34px edge rail)
+    const bool sidebarCollapsed = (promptPanel != nullptr && promptPanel->isCollapsed());
+    const int leftRailWidth = sidebarCollapsed
+        ? PromptPanel::kCollapsedWidth
+        : juce::jmax(300, adaptiveSidebarWidth);
+    auto leftColumnBounds = contentArea.removeFromLeft(leftRailWidth);
+
+    if (sidebarCollapsed)
+    {
+        if (genreSelector)
+            genreSelector->setVisible(false);
+
+        if (promptPanel)
+        {
+            promptPanel->setBounds(leftColumnBounds);
+            promptPanel->setVisible(true);
+        }
+    }
+    else
+    {
+        // Genre selector docked at top of the full-vertical Agent rail
+        if (genreSelector)
+        {
+            genreSelector->setBounds(leftColumnBounds.removeFromTop(58));
+            genreSelector->setVisible(true);
+        }
+
+        leftColumnBounds.removeFromTop(adaptivePadding);
+
+        // Prompt / Agent panel fills full remaining vertical height
+        if (promptPanel)
+        {
+            promptPanel->setBounds(leftColumnBounds);
+            promptPanel->setVisible(true);
+        }
+    }
+
+    // Gap between full-vertical Agent rail and main DAW workspace
+    contentArea.removeFromLeft(adaptivePadding);
+
+    // Right workspace: Bottom docked drawer (FX Chain / Mixer / Takes) sits below Arrange/Visualization
     if (bottomPanelVisible)
     {
-        int bottomPanelHeight = Layout::getAdaptiveBottomPanelHeight(bounds.getHeight());
-        auto bottomArea = bounds.removeFromBottom(bottomPanelHeight);
-        bottomPanelArea = bottomArea.reduced(adaptivePadding, 0);
+        int bottomPanelHeight = Layout::getAdaptiveBottomPanelHeight(contentArea.getHeight());
+        bottomPanelArea = contentArea.removeFromBottom(bottomPanelHeight);
+        contentArea.removeFromBottom(adaptivePadding);
         
         if (fxChainPanel && currentBottomTool == 2)
             fxChainPanel->setBounds(bottomPanelArea);
@@ -2268,33 +2315,8 @@ void MainComponent::resized()
         if (takeLanePanel && currentBottomTool == 5)
             takeLanePanel->setBounds(bottomPanelArea);
     }
-    
-    // Main content area - use FlexBox for responsive layout
-    auto contentArea = bounds.reduced(adaptivePadding);
-    
-    // Left column container (genre selector + prompt panel)
-    auto leftColumnBounds = contentArea.removeFromLeft(adaptiveSidebarWidth);
-    
-    // Genre selector at top of left column (fixed height)
-    if (genreSelector)
-    {
-        genreSelector->setBounds(leftColumnBounds.removeFromTop(60));
-        genreSelector->setVisible(true);
-    }
-    
-    leftColumnBounds.removeFromTop(adaptivePadding);
-    
-    // Prompt panel fills the rest of left column
-    if (promptPanel)
-    {
-        promptPanel->setBounds(leftColumnBounds);
-        promptPanel->setVisible(true);
-    }
-    
-    // Gap between left column and visualization
-    contentArea.removeFromLeft(adaptivePadding);
-    
-    // Visualization panel takes remaining space (now much larger without bottom tabs)
+
+    // Visualization / Arrange panel takes remaining workspace space
     visualizationArea = contentArea;
     
     if (visualizationPanel)
@@ -2335,6 +2357,11 @@ void MainComponent::onConnectionStatusChanged(bool connected)
     serverConnected = connected;
     currentStatus = connected ? "Ready" : "Server not running";
     
+    if (connected && oscBridge)
+    {
+        oscBridge->sendAgentProvidersRequest();
+    }
+
     if (connected && !initialInstrumentsRequested)
     {
         if (instrumentBrowser)
@@ -2540,7 +2567,7 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                     if (stage.isNotEmpty())
                         provenance.add(juce::String("stage ") + stage);
                     if (!provenance.isEmpty())
-                        loadedMessage << " · " << provenance.joinIntoString(" · ");
+                        loadedMessage << " | " << provenance.joinIntoString(" | ");
                     currentStatus = loadedMessage;
                 }
                 else
@@ -2965,6 +2992,48 @@ void MainComponent::cancelRequested()
     {
         repaint();
     });
+}
+
+void MainComponent::agentChatRequested(const AgentChatRequest& request)
+{
+    if (!oscBridge || !serverConnected)
+        return;
+
+    AgentChatRequest enriched = request;
+    if (enriched.genre.isEmpty())
+        enriched.genre = currentGenre;
+    if (enriched.bpm <= 0)
+        enriched.bpm = appState.getBPM();
+    oscBridge->sendAgentChat(enriched);
+}
+
+void MainComponent::sidebarCollapseToggled(bool collapsed)
+{
+    juce::ignoreUnused(collapsed);
+    resized();
+    repaint();
+}
+
+void MainComponent::onAgentReplyReceived(const AgentChatReply& reply)
+{
+    if (promptPanel)
+        promptPanel->appendAgentReply(reply);
+
+    if (reply.suggestedBpm >= 40 && reply.suggestedBpm <= 240)
+    {
+        appState.setBPM(reply.suggestedBpm);
+        if (transportBar)
+            transportBar->setBPM(reply.suggestedBpm, false);
+    }
+
+    if (reply.suggestedGenre.isNotEmpty() && genreSelector)
+        genreSelector->setSelectedGenre(reply.suggestedGenre);
+}
+
+void MainComponent::onAgentProvidersReceived(const juce::String& json)
+{
+    if (promptPanel)
+        promptPanel->updateProvidersFromJson(json);
 }
 
 //==============================================================================
@@ -3503,7 +3572,7 @@ void MainComponent::requestLibraryInstruments()
     if (!ensureBackendConnected("Request instruments"))
     {
         if (instrumentBrowser)
-            instrumentBrowser->notifyScanFailed("Backend offline — waiting for server connection...");
+            instrumentBrowser->notifyScanFailed("Backend offline - waiting for server connection...");
         return;
     }
 

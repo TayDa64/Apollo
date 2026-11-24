@@ -94,7 +94,7 @@ ControlsPanel::ControlsPanel()
     options.osxLibrarySubFolder = "Application Support";
     settings = std::make_unique<juce::PropertiesFile>(controlsSettingsFile(), options);
 
-    titleLabel.setText("Generation Controls · Global + Next", juce::dontSendNotification);
+    titleLabel.setText("Generation Controls | Global + Next", juce::dontSendNotification);
     titleLabel.setJustificationType(juce::Justification::centredLeft);
     styleLabel(titleLabel, true);
     addAndMakeVisible(titleLabel);
@@ -320,13 +320,13 @@ void ControlsPanel::updateStageReadout()
     const auto preset = orchestralStagePresetCombo.getText().trim().toLowerCase();
     juce::String readout;
     if (preset == "chamber")
-        readout = "Stage: Chamber · narrower, intimate seating; softer beds";
+        readout = "Stage: Chamber | narrower, intimate seating; softer beds";
     else if (preset == "concert")
-        readout = "Stage: Concert · balanced seating baseline";
+        readout = "Stage: Concert | balanced seating baseline";
     else if (preset == "epic")
-        readout = "Stage: Epic · wider L/R seating; stronger support/lead separation";
+        readout = "Stage: Epic | wider L/R seating; stronger support/lead separation";
     else
-        readout = "Stage: Auto · prompt keywords choose chamber/concert/epic";
+        readout = "Stage: Auto | prompt keywords choose chamber/concert/epic";
 
     orchestralStageReadoutLabel.setText(readout, juce::dontSendNotification);
 }
@@ -361,11 +361,11 @@ void ControlsPanel::updateNeuralReadout()
     const auto id = neuralPlannerCombo.getSelectedId();
     juce::String readout;
     if (id == 2)
-        readout = "Planner: Gemma 4 Neural · local GGUF / endpoint (fallback if offline)";
+        readout = "Planner: Gemma 4 Neural | local GGUF / endpoint (fallback if offline)";
     else if (id == 3)
-        readout = "Planner: Deterministic · fast rule-based arrangement (no LLM)";
+        readout = "Planner: Deterministic | fast rule-based arrangement (no LLM)";
     else
-        readout = "Planner: Auto · uses local Gemma 4 when present, else deterministic";
+        readout = "Planner: Auto | uses local Gemma 4 when present, else deterministic";
 
     neuralPlannerReadoutLabel.setText(readout, juce::dontSendNotification);
 }

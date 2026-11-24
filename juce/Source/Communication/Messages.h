@@ -609,11 +609,96 @@ struct TakeRenderRequest
 
 //==============================================================================
 /**
+    Producer Agent Chat request & response payloads (additive on SCHEMA_VERSION = 1).
+*/
+struct AgentChatRequest
+{
+    juce::String requestId;
+    int schemaVersion = SCHEMA_VERSION;
+    juce::String providerId = "apollo_local";
+    juce::String mode = "chat";  // "chat" | "refine"
+    juce::String message;
+    juce::String activePrompt;
+    juce::String negativePrompt;
+    juce::String genre;
+    int bpm = 0;
+    juce::String key;
+    int bars = 8;
+    int numTakes = 1;
+
+    void generateRequestId()
+    {
+        requestId = juce::Uuid().toString();
+    }
+
+    juce::String toJson() const
+    {
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        obj->setProperty("request_id", requestId);
+        obj->setProperty("schema_version", schemaVersion);
+        obj->setProperty("provider_id", providerId);
+        obj->setProperty("mode", mode);
+        obj->setProperty("message", message);
+        obj->setProperty("active_prompt", activePrompt);
+        obj->setProperty("negative_prompt", negativePrompt);
+        obj->setProperty("genre", genre);
+        obj->setProperty("bpm", bpm);
+        obj->setProperty("key", key);
+        obj->setProperty("bars", bars);
+        obj->setProperty("num_takes", numTakes);
+        return juce::JSON::toString(juce::var(obj.get()), true);
+    }
+};
+
+struct AgentChatReply
+{
+    juce::String requestId;
+    juce::String providerId;
+    juce::String providerName;
+    juce::String replyText;
+    juce::String suggestedPrompt;
+    juce::String suggestedNegativePrompt;
+    juce::String suggestedAction;
+    juce::String suggestedGenre;
+    int suggestedBpm = 0;
+    int suggestedBars = 0;
+    juce::StringArray toolNotes;
+    juce::String status = "ok";
+
+    static AgentChatReply fromJson(const juce::String& jsonString)
+    {
+        AgentChatReply r;
+        auto parsed = juce::JSON::parse(jsonString);
+        if (auto* obj = parsed.getDynamicObject())
+        {
+            r.requestId = obj->getProperty("request_id").toString();
+            r.providerId = obj->getProperty("provider_id").toString();
+            r.providerName = obj->getProperty("provider_name").toString();
+            r.replyText = obj->getProperty("reply_text").toString();
+            r.suggestedPrompt = obj->getProperty("suggested_prompt").toString();
+            r.suggestedNegativePrompt = obj->getProperty("suggested_negative_prompt").toString();
+            r.suggestedAction = obj->getProperty("suggested_action").toString();
+            r.suggestedGenre = obj->getProperty("suggested_genre").toString();
+            r.suggestedBpm = (int)obj->getProperty("suggested_bpm");
+            r.suggestedBars = (int)obj->getProperty("suggested_bars");
+            r.status = obj->getProperty("status").toString();
+            if (auto* arr = obj->getProperty("tool_notes").getArray())
+            {
+                for (const auto& item : *arr)
+                    r.toolNotes.add(item.toString());
+            }
+        }
+        return r;
+    }
+};
+
+//==============================================================================
+/**
     OSC address constants (must match Python backend).
 */
 namespace OSCAddresses
 {
-    // Client → Server
+    // Client -> Server
     static constexpr const char* generate = "/generate";
     static constexpr const char* regenerate = "/regenerate";
     static constexpr const char* controlsSet = "/controls/set";
@@ -625,20 +710,24 @@ namespace OSCAddresses
     static constexpr const char* ping = "/ping";
     static constexpr const char* shutdown = "/shutdown";
     
-    // Take management (Client → Server)
+    // Take management (Client -> Server)
     static constexpr const char* selectTake = "/take/select";
     static constexpr const char* compTakes = "/take/comp";
     static constexpr const char* renderTake = "/take/render";
     
-    // Expansion management (Client → Server)
+    // Expansion management (Client -> Server)
     static constexpr const char* expansionList = "/expansion/list";
     static constexpr const char* expansionInstruments = "/expansion/instruments";
     static constexpr const char* expansionResolve = "/expansion/resolve";
     static constexpr const char* expansionImport = "/expansion/import";
     static constexpr const char* expansionScan = "/expansion/scan";
     static constexpr const char* expansionEnable = "/expansion/enable";
+
+    // Producer Agent Bridge (Client -> Server)
+    static constexpr const char* agentChat = "/agent/chat";
+    static constexpr const char* agentProviders = "/agent/providers";
     
-    // Server → Client
+    // Server -> Client
     static constexpr const char* progress = "/progress";
     static constexpr const char* complete = "/complete";
     static constexpr const char* analyzeResult = "/analyze_result";
@@ -647,14 +736,18 @@ namespace OSCAddresses
     static constexpr const char* status = "/status";
     static constexpr const char* instrumentsLoaded = "/instruments_loaded";
     
-    // Take responses (Server → Client)
+    // Take responses (Server -> Client)
     static constexpr const char* takesAvailable = "/takes/available";
     static constexpr const char* takeSelected = "/take/selected";
     static constexpr const char* takeRendered = "/take/rendered";
     
-    // Expansion responses (Server → Client)
+    // Expansion responses (Server -> Client)
     static constexpr const char* expansionListResponse = "/expansion/list_response";
     static constexpr const char* expansionInstrumentsResponse = "/expansion/instruments_response";
     static constexpr const char* expansionInstrumentsChunk = "/expansion/instruments_chunk";
     static constexpr const char* expansionResolveResponse = "/expansion/resolve_response";
+
+    // Producer Agent Bridge responses (Server -> Client)
+    static constexpr const char* agentReply = "/agent/reply";
+    static constexpr const char* agentProvidersResponse = "/agent/providers_response";
 }

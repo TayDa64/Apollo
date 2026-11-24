@@ -117,9 +117,9 @@ private:
     juce::ComboBox presetCombo;
     
     // Metering section (always visible)
-    juce::Label lufsShortLabel { {}, "-∞" };
-    juce::Label lufsIntegratedLabel { {}, "-∞" };
-    juce::Label truePeakLabel { {}, "-∞ dB" };
+    juce::Label lufsShortLabel { {}, juce::String::fromUTF8("-\xE2\x88\x9E") };
+    juce::Label lufsIntegratedLabel { {}, juce::String::fromUTF8("-\xE2\x88\x9E") };
+    juce::Label truePeakLabel { {}, juce::String::fromUTF8("-\xE2\x88\x9E dB") };
     juce::Label lufsLabelTitle { {}, "LUFS-S" };
     juce::Label lufsIntLabelTitle { {}, "LUFS-I" };
     juce::Label truePeakLabelTitle { {}, "True Peak" };

@@ -3,7 +3,11 @@
 
     PromptPanel.h
     
-    Text input panel for entering generation prompts.
+    Full-vertical, collapsible Producer Agent Rail supporting dual modes:
+    - Chat mode: conversational thread with provider selector, orchestration
+      cards, clickable Generate/Refine actions, and compact bottom composer.
+    - Builder mode: structured studio prompt form with clickable quick-tag chips.
+    Supports drag-and-drop audio file analysis and prompt history with favorites.
 
   ==============================================================================
 */
@@ -12,20 +16,18 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "../Application/AppState.h"
+#include "../Communication/Messages.h"
 #include "PromptHistoryManager.h"
 
 //==============================================================================
-/**
-    Panel for entering prompts and configuring generation parameters.
-    Supports drag-and-drop of audio files for analysis.
-    Includes prompt history with favorites.
-*/
 class PromptPanel  : public juce::Component,
                     public juce::FileDragAndDropTarget,
                     public PromptHistoryComponent::Listener,
                     private AppState::Listener
 {
 public:
+    static constexpr int kCollapsedWidth = 34;
+
     //==============================================================================
     PromptPanel(AppState& state);
     ~PromptPanel() override;
@@ -33,9 +35,10 @@ public:
     //==============================================================================
     void paint(juce::Graphics&) override;
     void resized() override;
+    void mouseDown(const juce::MouseEvent& event) override;
     
     //==============================================================================
-    /** Listener for prompt panel events */
+    /** Listener for prompt/agent panel events */
     class Listener
     {
     public:
@@ -44,6 +47,8 @@ public:
         virtual void cancelRequested() = 0;
         virtual void analyzeFileRequested(const juce::File& file) = 0;
         virtual void analyzeUrlRequested(const juce::String& url) = 0;
+        virtual void agentChatRequested(const AgentChatRequest& request) { juce::ignoreUnused(request); }
+        virtual void sidebarCollapseToggled(bool collapsed) { juce::ignoreUnused(collapsed); }
     };
     
     void addListener(Listener* listener);
@@ -69,6 +74,22 @@ public:
     
     /** Enable/disable the generate button */
     void setGenerateEnabled(bool enabled);
+
+    /** Collapse/expand the full-vertical Agent Rail */
+    void setCollapsed(bool shouldCollapse);
+    bool isCollapsed() const { return collapsed; }
+
+    /** Currently selected agent provider ID (e.g. "apollo_local", "claude_sdk") */
+    juce::String getSelectedProviderId() const;
+
+    /** Push an incoming Agent Bridge reply into the conversation thread */
+    void appendAgentReply(const AgentChatReply& reply);
+
+    /** Push a reference audio analysis summary card into the conversation thread */
+    void appendReferenceAnalysisCard(const juce::String& summary, const juce::String& promptHints);
+
+    /** Update provider selector options from /agent/providers_response JSON */
+    void updateProvidersFromJson(const juce::String& json);
     
     /** Get the prompt history manager */
     PromptHistoryManager& getHistoryManager() { return historyManager; }
@@ -85,7 +106,14 @@ public:
     void filesDropped(const juce::StringArray& files, int x, int y) override;
 
 private:
+    enum class ViewMode { Chat, Builder };
+
+    class ChatMessageCard;
+
     //==============================================================================
+    void setupHeaderControls();
+    void setupChatThread();
+    void setupQuickTagChips();
     void setupPromptInput();
     void setupNegativePromptInput();
     void setupGenreSelector();
@@ -96,6 +124,15 @@ private:
     void updateGenrePresets();
     void showHistoryPopup();
     void updateGenerationStatus(const juce::String& status, const juce::String& detail = {});
+    void setViewMode(ViewMode newMode);
+    void triggerGenerate(const juce::String& promptOverride = {});
+    void triggerAskAgent();
+    void addUserCard(const juce::String& text);
+    void addSystemCard(const juce::String& title, const juce::String& body,
+                       const juce::String& actionPrompt = {}, const juce::String& actionLabel = {});
+    void addWelcomeCard();
+    void clearChatThread();
+    void layoutChatCards(bool scrollToBottom = false);
     
     // AppState::Listener
     void onGenerationStarted() override;
@@ -107,6 +144,33 @@ private:
     //==============================================================================
     AppState& appState;
     juce::ListenerList<Listener> listeners;
+
+    // Top Agent Rail header controls
+    juce::TextButton chatModeButton{ "Chat" };
+    juce::TextButton builderModeButton{ "Builder" };
+    juce::ComboBox providerCombo;
+    juce::TextButton clearChatButton{ "New" };
+    juce::TextButton collapseButton{ "<<" };
+    juce::StringArray providerIds;
+    ViewMode viewMode = ViewMode::Chat;
+    bool collapsed = false;
+    bool showExcludeInChat = false;
+
+    // Chat thread viewport
+    juce::Viewport chatViewport;
+    juce::Component chatContainer;
+    juce::OwnedArray<ChatMessageCard> chatCards;
+    juce::String lastActivePrompt;
+
+    // Quick-tag studio chips (Builder mode)
+    juce::Label quickTagsLabel;
+    juce::OwnedArray<juce::TextButton> quickTagButtons;
+
+    // Compact composer pills (Chat mode)
+    juce::ComboBox barsPillCombo;
+    juce::ComboBox takesPillCombo;
+    juce::TextButton excludeToggleButton{ "+ Excl" };
+    juce::TextButton askAgentButton{ "Ask" };
     
     // Prompt input (main/positive prompt)
     juce::TextEditor promptInput;
@@ -116,11 +180,11 @@ private:
     juce::TextEditor negativePromptInput;
     juce::Label negativePromptLabel;
     
-    // Genre selector
+    // Genre selector (legacy hidden internal list)
     juce::ComboBox genreSelector;
     juce::Label genreLabel;
     
-    // Duration control
+    // Duration control (Builder mode sliders, synced with Chat pills)
     juce::Slider durationSlider;
     juce::Label durationLabel;
     juce::Label durationValueLabel;
@@ -134,7 +198,7 @@ private:
     juce::TextButton cancelButton{ "Cancel" };
     
     // Analyze Reference button
-    juce::TextButton analyzeButton{ "Analyze Reference..." };
+    juce::TextButton analyzeButton{ "Analyze" };
     
     // History button and popup
     juce::TextButton historyButton{ "History" };
@@ -158,13 +222,16 @@ private:
     {
         juce::String name;
         juce::String promptSuffix;
-        int suggestedBPM;
+        int defaultBPM;
     };
     std::vector<GenrePreset> genrePresets;
     
-    // Helper to check if file is audio
+    // Helper to check if file is supported audio
     bool isAudioFile(const juce::File& file) const;
+    
+    // Show URL input dialog
     void showAnalyzeUrlDialog();
     
+    //==============================================================================
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PromptPanel)
 };

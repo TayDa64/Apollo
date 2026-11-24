@@ -89,17 +89,17 @@ void RecentFilesPanel::FileListBox::paintListBoxItem(int rowNumber, juce::Graphi
         details += juce::String(info.bpm) + " BPM";
     if (info.key.isNotEmpty())
     {
-        if (details.isNotEmpty()) details += "  •  ";
+        if (details.isNotEmpty()) details += "  |  ";
         details += info.key;
     }
     if (info.seed != 0)
     {
-        if (details.isNotEmpty()) details += "  •  ";
+        if (details.isNotEmpty()) details += "  |  ";
         details += "seed " + juce::String(info.seed);
     }
     if (info.promptSnippet.isNotEmpty())
     {
-        if (details.isNotEmpty()) details += "  •  ";
+        if (details.isNotEmpty()) details += "  |  ";
         details += info.promptSnippet;
     }
     g.drawText(details, bounds, juce::Justification::centredLeft);

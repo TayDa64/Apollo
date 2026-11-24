@@ -114,6 +114,8 @@ public:
     void generateRequested(const juce::String& prompt) override;
     void cancelRequested() override;
     void analyzeUrlRequested(const juce::String& url) override;
+    void agentChatRequested(const AgentChatRequest& request) override;
+    void sidebarCollapseToggled(bool collapsed) override;
     
     //==============================================================================
     // VisualizationPanel::Listener
@@ -158,6 +160,11 @@ public:
     void onTakesAvailable(const juce::String& json) override;
     void onTakeSelected(const juce::String& track, const juce::String& takeId) override;
     void onTakeRendered(const juce::String& track, const juce::String& outputPath) override;
+
+    //==============================================================================
+    // OSCBridge::Listener Producer Agent Bridge callbacks
+    void onAgentReplyReceived(const AgentChatReply& reply) override;
+    void onAgentProvidersReceived(const juce::String& json) override;
     
     //==============================================================================
     // TakeLanePanel::Listener

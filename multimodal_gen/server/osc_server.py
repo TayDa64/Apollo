@@ -162,6 +162,10 @@ class MusicGenOSCServer:
         self._dispatcher.map(OSCAddresses.EXPANSION_IMPORT, self._handle_expansion_import)
         self._dispatcher.map(OSCAddresses.EXPANSION_SCAN, self._handle_expansion_scan)
         self._dispatcher.map(OSCAddresses.EXPANSION_ENABLE, self._handle_expansion_enable)
+
+        # Producer Agent Bridge handlers
+        self._dispatcher.map(OSCAddresses.AGENT_CHAT, self._handle_agent_chat)
+        self._dispatcher.map(OSCAddresses.AGENT_PROVIDERS, self._handle_agent_providers)
         
         # Default handler for unknown messages
         self._dispatcher.set_default_handler(self._handle_unknown)
@@ -2082,6 +2086,54 @@ class MusicGenOSCServer:
         """Push exploration suggestion to JUCE display."""
         self._send_message(OSCAddresses.INTEL_EXPLORATION, json.dumps(suggestion))
         self._log(f"🎲 Exploration pushed: {suggestion.get('dimension', '?')}")
+
+    # =========================================================================
+    # Producer Agent Bridge Handlers
+    # =========================================================================
+
+    def _handle_agent_providers(self, address: str, *args):
+        """Return available and pluggable Producer Agent provider adapters."""
+        try:
+            from ..agent_bridge import get_agent_bridge
+
+            providers = get_agent_bridge().list_providers()
+            self._send_message(
+                OSCAddresses.AGENT_PROVIDERS_RESPONSE,
+                json.dumps({"providers": providers}),
+            )
+        except Exception as e:
+            self._send_message(
+                OSCAddresses.AGENT_PROVIDERS_RESPONSE,
+                json.dumps({"providers": [], "error": str(e)}),
+            )
+
+    def _handle_agent_chat(self, address: str, *args):
+        """Handle a conversational turn on the provider-agnostic Producer Agent Bridge."""
+        raw_payload = args[0] if args else "{}"
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+        except Exception:
+            payload = {"message": str(raw_payload)}
+
+        def _worker():
+            try:
+                from ..agent_bridge import get_agent_bridge
+
+                reply = get_agent_bridge().handle_turn(payload)
+                self._send_message(OSCAddresses.AGENT_REPLY, json.dumps(reply))
+            except Exception as e:
+                fallback = {
+                    "request_id": str(payload.get("request_id", "")),
+                    "provider_id": str(payload.get("provider_id", "apollo_local")),
+                    "provider_name": "Apollo Local",
+                    "reply_text": f"Agent bridge error: {e}",
+                    "suggested_prompt": str(payload.get("message", "")),
+                    "suggested_action": "none",
+                    "status": "error",
+                }
+                self._send_message(OSCAddresses.AGENT_REPLY, json.dumps(fallback))
+
+        threading.Thread(target=_worker, name="AgentBridgeTurn", daemon=True).start()
     
     # =========================================================================
     # Utilities

@@ -164,7 +164,7 @@ private:
     // UI Components
     juce::Label nameLabel;
     juce::ComboBox instrumentCombo;  // MPC-style instrument/kit selector
-    juce::TextButton expandButton { "▶" };
+    juce::TextButton expandButton { ">" };
     juce::TextButton armButton { "R" };
     juce::TextButton muteButton { "M" };
     juce::TextButton soloButton { "S" };

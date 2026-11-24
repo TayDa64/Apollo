@@ -175,7 +175,7 @@ private:
     bool selected = false;
     Listener* listener = nullptr;
     
-    juce::TextButton favoriteButton { "★" };
+    juce::TextButton favoriteButton { juce::CharPointer_UTF8("\xE2\x98\x85") };
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(InstrumentCard)
 };

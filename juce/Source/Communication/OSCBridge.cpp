@@ -317,6 +317,21 @@ void OSCBridge::sendRenderTake(const TakeRenderRequest& request)
     sendMessage(OSCAddresses::renderTake, mutableRequest.toJson());
 }
 
+void OSCBridge::sendAgentChat(const AgentChatRequest& request)
+{
+    AgentChatRequest mutableRequest = request;
+    if (mutableRequest.requestId.isEmpty())
+        mutableRequest.generateRequestId();
+
+    DBG("OSCBridge: Sending /agent/chat via provider=" << mutableRequest.providerId);
+    sendMessage(OSCAddresses::agentChat, mutableRequest.toJson());
+}
+
+void OSCBridge::sendAgentProvidersRequest()
+{
+    sendMessage(OSCAddresses::agentProviders, "{}");
+}
+
 //==============================================================================
 void OSCBridge::addListener(Listener* listener)
 {
@@ -366,6 +381,11 @@ void OSCBridge::oscMessageReceived(const juce::OSCMessage& message)
         handleTakeSelected(message);
     else if (address == OSCAddresses::takeRendered)
         handleTakeRendered(message);
+    // Producer Agent Bridge responses
+    else if (address == OSCAddresses::agentReply)
+        handleAgentReply(message);
+    else if (address == OSCAddresses::agentProvidersResponse)
+        handleAgentProviders(message);
     else
         DBG("OSCBridge: Unknown address: " << address);
 }
@@ -720,6 +740,31 @@ void OSCBridge::handleTakeRendered(const juce::OSCMessage& message)
             l.onTakeRendered(track, outputPath);
         });
     }
+}
+
+void OSCBridge::handleAgentReply(const juce::OSCMessage& message)
+{
+    if (message.isEmpty())
+        return;
+
+    auto jsonStr = message[0].getString();
+    auto reply = AgentChatReply::fromJson(jsonStr);
+    listeners.call([&](Listener& l)
+    {
+        l.onAgentReplyReceived(reply);
+    });
+}
+
+void OSCBridge::handleAgentProviders(const juce::OSCMessage& message)
+{
+    if (message.isEmpty())
+        return;
+
+    auto jsonStr = message[0].getString();
+    listeners.call([&](Listener& l)
+    {
+        l.onAgentProvidersReceived(jsonStr);
+    });
 }
 
 //==============================================================================

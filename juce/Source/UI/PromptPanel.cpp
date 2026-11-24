@@ -3,7 +3,8 @@
 
     PromptPanel.cpp
     
-    Implementation of prompt input panel.
+    Implementation of the full-vertical, collapsible Chat|Builder Producer
+    Agent Rail.
 
   ==============================================================================
 */
@@ -13,9 +14,200 @@
 #include "Theme/LayoutConstants.h"
 
 //==============================================================================
+// ChatMessageCard — compact, dark-themed card for User / Agent / Result turns
+//==============================================================================
+class PromptPanel::ChatMessageCard : public juce::Component
+{
+public:
+    enum class Role { User, Agent, System, Welcome };
+
+    ChatMessageCard(Role r, const juce::String& header, const juce::String& bodyText,
+                    const juce::String& suggestedPromptText = {},
+                    const juce::String& primaryActionText = {},
+                    const juce::String& secondaryActionText = {})
+        : role(r), headerText(header), body(bodyText), suggestedPrompt(suggestedPromptText)
+    {
+        if (primaryActionText.isNotEmpty())
+        {
+            primaryBtn = std::make_unique<juce::TextButton>(primaryActionText);
+            primaryBtn->setColour(juce::TextButton::buttonColourId, AppColours::primary);
+            primaryBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            primaryBtn->onClick = [this]() { if (onPrimaryAction) onPrimaryAction(); };
+            addAndMakeVisible(*primaryBtn);
+        }
+        if (secondaryActionText.isNotEmpty())
+        {
+            secondaryBtn = std::make_unique<juce::TextButton>(secondaryActionText);
+            secondaryBtn->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+            secondaryBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            secondaryBtn->onClick = [this]() { if (onSecondaryAction) onSecondaryAction(); };
+            addAndMakeVisible(*secondaryBtn);
+        }
+    }
+
+    void addStarterChip(const juce::String& label, std::function<void()> onClickCb)
+    {
+        auto* btn = starterButtons.add(new juce::TextButton(label));
+        btn->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+        btn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+        btn->onClick = std::move(onClickCb);
+        addAndMakeVisible(btn);
+    }
+
+    int getPreferredHeight(int width) const
+    {
+        const int innerW = juce::jmax(120, width - 22);
+        const int bodyLines = estimateWrappedLines(body, innerW, 12.5f);
+        int h = 10 + 18 + (bodyLines * 17) + 8;
+
+        if (suggestedPrompt.isNotEmpty())
+        {
+            const int promptLines = estimateWrappedLines(suggestedPrompt, innerW - 14, 11.5f);
+            h += 12 + (promptLines * 16) + 8;
+        }
+        if (primaryBtn != nullptr || secondaryBtn != nullptr)
+            h += 30;
+        if (!starterButtons.isEmpty())
+            h += starterButtons.size() * 28 + 4;
+
+        return juce::jmax(56, h);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        auto bounds = getLocalBounds().toFloat().reduced(2.0f, 2.0f);
+
+        juce::Colour bg = AppColours::surfaceAlt;
+        juce::Colour border = AppColours::border;
+        juce::Colour accent = AppColours::primary;
+
+        if (role == Role::User)
+        {
+            bg = AppColours::primary.withAlpha(0.16f);
+            border = AppColours::primary.withAlpha(0.45f);
+            accent = AppColours::primaryLight;
+        }
+        else if (role == Role::System)
+        {
+            bg = AppColours::surface.brighter(0.05f);
+            border = AppColours::success.withAlpha(0.45f);
+            accent = AppColours::success;
+        }
+        else if (role == Role::Welcome)
+        {
+            bg = AppColours::surface.brighter(0.04f);
+            border = AppColours::border;
+            accent = AppColours::accent;
+        }
+
+        g.setColour(bg);
+        g.fillRoundedRectangle(bounds, 7.0f);
+        g.setColour(border);
+        g.drawRoundedRectangle(bounds.reduced(0.5f), 7.0f, 1.0f);
+
+        // Left vertical accent stripe
+        g.setColour(accent);
+        g.fillRoundedRectangle(bounds.getX() + 1.0f, bounds.getY() + 6.0f, 3.0f, bounds.getHeight() - 12.0f, 1.5f);
+
+        auto textArea = getLocalBounds().reduced(12, 8);
+        textArea.removeFromLeft(4);
+
+        // Header badge
+        g.setColour(accent);
+        g.setFont(juce::Font(11.5f, juce::Font::bold));
+        g.drawFittedText(headerText, textArea.removeFromTop(18), juce::Justification::centredLeft, 1);
+
+        // Body text
+        const int bodyLines = estimateWrappedLines(body, textArea.getWidth(), 12.5f);
+        auto bodyArea = textArea.removeFromTop(bodyLines * 17 + 4);
+        g.setColour(AppColours::textPrimary);
+        g.setFont(juce::Font(12.5f));
+        g.drawMultiLineText(body, bodyArea.getX(), bodyArea.getY() + 13, bodyArea.getWidth());
+
+        // Optional suggested prompt preview box
+        if (suggestedPrompt.isNotEmpty())
+        {
+            textArea.removeFromTop(4);
+            const int promptLines = estimateWrappedLines(suggestedPrompt, textArea.getWidth() - 12, 11.5f);
+            auto boxArea = textArea.removeFromTop(promptLines * 16 + 12);
+            g.setColour(AppColours::background.withAlpha(0.75f));
+            g.fillRoundedRectangle(boxArea.toFloat(), 5.0f);
+            g.setColour(AppColours::border);
+            g.drawRoundedRectangle(boxArea.toFloat().reduced(0.5f), 5.0f, 1.0f);
+            g.setColour(AppColours::textSecondary);
+            g.setFont(juce::Font(11.5f));
+            g.drawMultiLineText(suggestedPrompt, boxArea.getX() + 7, boxArea.getY() + 14, boxArea.getWidth() - 14);
+        }
+    }
+
+    void resized() override
+    {
+        auto area = getLocalBounds().reduced(12, 8);
+        area.removeFromLeft(4);
+
+        if (primaryBtn != nullptr || secondaryBtn != nullptr)
+        {
+            auto btnRow = area.removeFromBottom(26);
+            if (primaryBtn != nullptr)
+            {
+                primaryBtn->setBounds(btnRow.removeFromLeft(112));
+                btnRow.removeFromLeft(6);
+            }
+            if (secondaryBtn != nullptr)
+            {
+                secondaryBtn->setBounds(btnRow.removeFromLeft(112));
+            }
+        }
+
+        if (!starterButtons.isEmpty())
+        {
+            auto chipStack = area.removeFromBottom(starterButtons.size() * 28);
+            for (auto* btn : starterButtons)
+            {
+                btn->setBounds(chipStack.removeFromTop(24));
+                chipStack.removeFromTop(4);
+            }
+        }
+    }
+
+    std::function<void()> onPrimaryAction;
+    std::function<void()> onSecondaryAction;
+
+private:
+    static int estimateWrappedLines(const juce::String& text, int availWidth, float fontSize)
+    {
+        if (text.isEmpty() || availWidth <= 20)
+            return 1;
+        const float approxCharW = fontSize * 0.54f;
+        const int charsPerLine = juce::jmax(12, (int)((float)availWidth / approxCharW));
+        int totalLines = 0;
+        auto paragraphs = juce::StringArray::fromLines(text);
+        for (const auto& para : paragraphs)
+        {
+            if (para.isEmpty())
+                totalLines += 1;
+            else
+                totalLines += juce::jmax(1, (para.length() + charsPerLine - 1) / charsPerLine);
+        }
+        return juce::jlimit(1, 14, totalLines);
+    }
+
+    Role role;
+    juce::String headerText;
+    juce::String body;
+    juce::String suggestedPrompt;
+    std::unique_ptr<juce::TextButton> primaryBtn;
+    std::unique_ptr<juce::TextButton> secondaryBtn;
+    juce::OwnedArray<juce::TextButton> starterButtons;
+};
+
+//==============================================================================
 PromptPanel::PromptPanel(AppState& state)
     : appState(state)
 {
+    setupHeaderControls();
+    setupChatThread();
+    setupQuickTagChips();
     setupPromptInput();
     setupNegativePromptInput();
     setupGenreSelector();
@@ -23,6 +215,9 @@ PromptPanel::PromptPanel(AppState& state)
     setupGenerateButton();
     setupHistoryButton();
     setupStatusPanel();
+
+    setViewMode(ViewMode::Chat);
+    addWelcomeCard();
     
     appState.addListener(this);
 }
@@ -33,28 +228,93 @@ PromptPanel::~PromptPanel()
 }
 
 //==============================================================================
+void PromptPanel::setupHeaderControls()
+{
+    chatModeButton.setClickingTogglesState(false);
+    chatModeButton.setTooltip("Conversational Producer Agent thread + composer");
+    chatModeButton.onClick = [this]() { setViewMode(ViewMode::Chat); };
+    addAndMakeVisible(chatModeButton);
+
+    builderModeButton.setClickingTogglesState(false);
+    builderModeButton.setTooltip("Structured studio prompt form with quick-tag chips");
+    builderModeButton.onClick = [this]() { setViewMode(ViewMode::Builder); };
+    addAndMakeVisible(builderModeButton);
+
+    providerIds = { "apollo_local", "claude_sdk", "openai_codex", "gemini_cli" };
+    providerCombo.addItem("Apollo Local", 1);
+    providerCombo.addItem("Claude SDK", 2);
+    providerCombo.addItem("Codex SDK", 3);
+    providerCombo.addItem("Gemini SDK", 4);
+    providerCombo.setSelectedId(1, juce::dontSendNotification);
+    providerCombo.setTooltip("Select Producer Agent provider (Apollo Local active; frontier SDK slots ready for subscription sign-in)");
+    addAndMakeVisible(providerCombo);
+
+    clearChatButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    clearChatButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    clearChatButton.setTooltip("Start a fresh conversation thread");
+    clearChatButton.onClick = [this]() { clearChatThread(); };
+    addAndMakeVisible(clearChatButton);
+
+    collapseButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    collapseButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    collapseButton.setTooltip("Collapse / expand Agent sidebar");
+    collapseButton.onClick = [this]() { setCollapsed(!collapsed); };
+    addAndMakeVisible(collapseButton);
+}
+
+void PromptPanel::setupChatThread()
+{
+    chatViewport.setViewedComponent(&chatContainer, false);
+    chatViewport.setScrollBarsShown(true, false);
+    addAndMakeVisible(chatViewport);
+}
+
+void PromptPanel::setupQuickTagChips()
+{
+    quickTagsLabel.setText("Quick Tags", juce::dontSendNotification);
+    quickTagsLabel.setFont(juce::Font(11.5f, juce::Font::bold));
+    quickTagsLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+    addAndMakeVisible(quickTagsLabel);
+
+    const juce::StringArray tags = {
+        "warm analog", "dark moody", "swung pocket", "808 glide",
+        "rhodes chords", "cinematic", "vinyl warmth", "sparse space"
+    };
+    for (const auto& tag : tags)
+    {
+        auto* btn = quickTagButtons.add(new juce::TextButton("+ " + tag));
+        btn->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+        btn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+        btn->onClick = [this, tag]() {
+            appendToPrompt(tag + ",");
+            promptInput.grabKeyboardFocus();
+        };
+        addAndMakeVisible(btn);
+    }
+}
+
 void PromptPanel::setupPromptInput()
 {
-    // Label
     promptLabel.setText("Prompt", juce::dontSendNotification);
-    promptLabel.setFont(juce::Font(14.0f, juce::Font::bold));
+    promptLabel.setFont(juce::Font(13.0f, juce::Font::bold));
+    promptLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
     addAndMakeVisible(promptLabel);
     
-    // Text editor
     promptInput.setMultiLine(true);
     promptInput.setReturnKeyStartsNewLine(false);
     promptInput.setScrollbarsShown(true);
     promptInput.setPopupMenuEnabled(true);
-    promptInput.setTextToShowWhenEmpty("Describe the music you want to generate (genre, mood, instruments, BPM)...", 
+    promptInput.setTextToShowWhenEmpty("Describe your track or ask the Producer Agent...",
                                        AppColours::textSecondary);
-    promptInput.setFont(juce::Font(14.0f));
+    promptInput.setFont(juce::Font(13.5f));
     
-    // Handle Enter key to generate
     promptInput.onReturnKey = [this] {
-        if (!isGenerating && isConnected && promptInput.getText().isNotEmpty())
-        {
-            listeners.call(&PromptPanel::Listener::generateRequested, getCombinedPrompt());
-        }
+        if (isGenerating || promptInput.getText().trim().isEmpty())
+            return;
+        if (viewMode == ViewMode::Chat)
+            triggerAskAgent();
+        else
+            triggerGenerate();
     };
     
     addAndMakeVisible(promptInput);
@@ -62,49 +322,49 @@ void PromptPanel::setupPromptInput()
 
 void PromptPanel::setupNegativePromptInput()
 {
-    // Label with muted styling
     negativePromptLabel.setText("Exclude (optional)", juce::dontSendNotification);
     negativePromptLabel.setFont(juce::Font(12.0f));
     negativePromptLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     addAndMakeVisible(negativePromptLabel);
     
-    // Compact text editor for negative prompt
     negativePromptInput.setMultiLine(false);
     negativePromptInput.setReturnKeyStartsNewLine(false);
     negativePromptInput.setScrollbarsShown(false);
     negativePromptInput.setPopupMenuEnabled(true);
-    negativePromptInput.setTextToShowWhenEmpty("e.g. rolling notes, hi-hat rolls, 808...", 
-                                               AppColours::textSecondary.withAlpha(0.6f));
-    negativePromptInput.setFont(juce::Font(13.0f));
-    
-    // Slightly darker background to differentiate from main prompt
-    negativePromptInput.setColour(juce::TextEditor::backgroundColourId, 
+    negativePromptInput.setTextToShowWhenEmpty("Exclude e.g. hi-hat rolls, 808, brass...",
+                                               AppColours::textSecondary.withAlpha(0.75f));
+    negativePromptInput.setFont(juce::Font(12.5f));
+    negativePromptInput.setColour(juce::TextEditor::backgroundColourId,
                                   AppColours::surface.darker(0.15f));
-    
-    // Handle Enter key - also triggers generate
     negativePromptInput.onReturnKey = [this] {
-        if (!isGenerating && isConnected && promptInput.getText().isNotEmpty())
-        {
-            listeners.call(&PromptPanel::Listener::generateRequested, getCombinedPrompt());
-        }
+        if (!isGenerating && promptInput.getText().trim().isNotEmpty())
+            triggerGenerate();
     };
-    
     addAndMakeVisible(negativePromptInput);
+
+    excludeToggleButton.setClickingTogglesState(true);
+    excludeToggleButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    excludeToggleButton.setColour(juce::TextButton::buttonOnColourId, AppColours::primary.withAlpha(0.4f));
+    excludeToggleButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    excludeToggleButton.setColour(juce::TextButton::textColourOnId, AppColours::textPrimary);
+    excludeToggleButton.setTooltip("Show/hide Exclude (negative prompt) field");
+    excludeToggleButton.onClick = [this]() {
+        showExcludeInChat = excludeToggleButton.getToggleState();
+        resized();
+    };
+    addAndMakeVisible(excludeToggleButton);
 }
 
 void PromptPanel::setupGenreSelector()
 {
-    // Genre selection is now handled by the main GenreSelector component
-    // This section is hidden but kept for potential future use
     genreLabel.setText("Genre", juce::dontSendNotification);
     genreLabel.setFont(juce::Font(12.0f));
     genreLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-    genreLabel.setVisible(false);  // Hidden - using main GenreSelector
-    addAndMakeVisible(genreLabel);
+    genreLabel.setVisible(false);
+    addChildComponent(genreLabel);
     
-    // Setup genre presets (kept for internal use but combo box hidden)
     genrePresets = {
-        { "G-Funk",     "",    92 },   // Empty suffix - genre set via GenreSelector
+        { "G-Funk",     "",    92 },
         { "Trap",       "",    140 },
         { "Boom Bap",   "",    90 },
         { "Lo-Fi",      "",    85 },
@@ -114,136 +374,139 @@ void PromptPanel::setupGenreSelector()
         { "Custom",     "",    100 }
     };
     
-    // Populate combo box but keep it hidden
     for (int i = 0; i < (int)genrePresets.size(); ++i)
-    {
         genreSelector.addItem(genrePresets[i].name, i + 1);
-    }
-    
     genreSelector.setSelectedId(1);
-    genreSelector.setVisible(false);  // Hidden - using main GenreSelector
-    addAndMakeVisible(genreSelector);
+    genreSelector.setVisible(false);
+    addChildComponent(genreSelector);
 }
 
 void PromptPanel::setupDurationControls()
 {
-    // Label
     durationLabel.setText("Duration", juce::dontSendNotification);
     durationLabel.setFont(juce::Font(12.0f));
     durationLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     addAndMakeVisible(durationLabel);
     
-    // Slider with text box showing value
     durationSlider.setSliderStyle(juce::Slider::LinearHorizontal);
     durationSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
     durationSlider.setRange(4, 32, 4);
-    durationSlider.setValue(appState.getDurationBars());
+    durationSlider.setValue(appState.getDurationBars(), juce::dontSendNotification);
     durationSlider.setTextValueSuffix(" bars");
     durationSlider.onValueChange = [this] {
         int bars = (int)durationSlider.getValue();
         appState.setDurationBars(bars);
+        barsPillCombo.setSelectedId(bars, juce::dontSendNotification);
     };
     addAndMakeVisible(durationSlider);
 
-    // Takes label
     takesLabel.setText("Takes", juce::dontSendNotification);
     takesLabel.setFont(juce::Font(12.0f));
     takesLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     addAndMakeVisible(takesLabel);
 
-    // Takes slider
     takesSlider.setSliderStyle(juce::Slider::LinearHorizontal);
     takesSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
     takesSlider.setRange(1, 8, 1);
-    takesSlider.setValue(appState.getNumTakes());
+    takesSlider.setValue(appState.getNumTakes(), juce::dontSendNotification);
     takesSlider.setTextValueSuffix(" takes");
     takesSlider.onValueChange = [this] {
         int takes = (int)takesSlider.getValue();
         appState.setNumTakes(takes);
+        takesPillCombo.setSelectedId(takes, juce::dontSendNotification);
     };
     addAndMakeVisible(takesSlider);
+
+    // Compact pills for Chat composer
+    for (int b : { 4, 8, 12, 16, 24, 32 })
+        barsPillCombo.addItem(juce::String(b) + " bars", b);
+    barsPillCombo.setSelectedId(juce::jlimit(4, 32, appState.getDurationBars()), juce::dontSendNotification);
+    barsPillCombo.setTooltip("Generation length in bars");
+    barsPillCombo.onChange = [this]() {
+        int bars = barsPillCombo.getSelectedId();
+        if (bars > 0)
+        {
+            appState.setDurationBars(bars);
+            durationSlider.setValue(bars, juce::dontSendNotification);
+        }
+    };
+    addAndMakeVisible(barsPillCombo);
+
+    for (int t = 1; t <= 8; ++t)
+        takesPillCombo.addItem(juce::String(t) + (t == 1 ? " take" : " takes"), t);
+    takesPillCombo.setSelectedId(juce::jlimit(1, 8, appState.getNumTakes()), juce::dontSendNotification);
+    takesPillCombo.setTooltip("Number of comping takes per track");
+    takesPillCombo.onChange = [this]() {
+        int takes = takesPillCombo.getSelectedId();
+        if (takes > 0)
+        {
+            appState.setNumTakes(takes);
+            takesSlider.setValue(takes, juce::dontSendNotification);
+        }
+    };
+    addAndMakeVisible(takesPillCombo);
     
-    // Value label no longer needed since slider shows it
     durationValueLabel.setVisible(false);
 }
 
 void PromptPanel::setupGenerateButton()
 {
-    // Generate button - always visible when not generating
+    askAgentButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    askAgentButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    askAgentButton.setTooltip("Send to Producer Agent for orchestration advice, prompt refinement, or draft creation (Enter)");
+    askAgentButton.onClick = [this]() { triggerAskAgent(); };
+    addAndMakeVisible(askAgentButton);
+
     generateButton.setColour(juce::TextButton::buttonColourId, AppColours::primary);
     generateButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     generateButton.setButtonText("Generate");
-    generateButton.onClick = [this] {
-        if (!isGenerating && promptInput.getText().isNotEmpty())
-        {
-            // Use combined prompt (main + negative) - genre is passed separately via GenreSelector
-            juce::String finalPrompt = getCombinedPrompt();
-            
-            // Save to history before generating
-            int selectedGenreIdx = genreSelector.getSelectedId() - 1;
-            juce::String genreName = "";
-            if (selectedGenreIdx >= 0 && selectedGenreIdx < (int)genrePresets.size())
-                genreName = genrePresets[selectedGenreIdx].name;
-            
-            historyManager.addPrompt(
-                promptInput.getText(),  // Save main prompt only (not combined)
-                genreName,
-                appState.getBPM(),
-                appState.getKey()
-            );
-            
-            appState.setPrompt(finalPrompt);
-            listeners.call(&PromptPanel::Listener::generateRequested, finalPrompt);
-        }
-    };
-    // Enable button even when disconnected - will show error message if clicked
+    generateButton.onClick = [this] { triggerGenerate(); };
     generateButton.setEnabled(true);
     generateButton.setVisible(true);
     addAndMakeVisible(generateButton);
     
-    // Cancel button - only shown during generation
     cancelButton.setColour(juce::TextButton::buttonColourId, AppColours::error);
     cancelButton.onClick = [this] {
         listeners.call(&PromptPanel::Listener::cancelRequested);
     };
     cancelButton.setVisible(false);
-    addChildComponent(cancelButton); // Use addChildComponent since it starts hidden
+    addChildComponent(cancelButton);
     
-    // Analyze Reference button - opens file chooser or URL dialog
     analyzeButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     analyzeButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     analyzeButton.setTooltip("Analyze a reference audio file or URL to extract BPM, key, and prompt hints");
     analyzeButton.onClick = [this] {
-        // Show popup menu with File/URL options
         juce::PopupMenu menu;
         menu.addItem(1, "Analyze Local File...");
         menu.addItem(2, "Analyze URL...");
         menu.addSeparator();
-        menu.addItem(3, "Drop audio file here", false, false); // Hint item, disabled
+        menu.addItem(3, "Tip: Drag & drop audio anywhere on this panel", false, false);
         
-        menu.showMenuAsync(juce::PopupMenu::Options()
-            .withTargetComponent(&analyzeButton),
-            [this](int result) {
-                if (result == 1) {
-                    // Open file chooser
-                    auto chooser = std::make_unique<juce::FileChooser>(
+        juce::Component::SafePointer<PromptPanel> safeThis(this);
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&analyzeButton),
+            [safeThis](int result) {
+                if (safeThis == nullptr)
+                    return;
+                if (result == 1)
+                {
+                    auto chooser = std::make_shared<juce::FileChooser>(
                         "Select Audio File to Analyze",
                         juce::File::getSpecialLocation(juce::File::userMusicDirectory),
                         "*.wav;*.mp3;*.flac;*.aiff;*.ogg;*.m4a;*.mid;*.midi");
                     
-                    chooser->launchAsync(juce::FileBrowserComponent::openMode | 
-                                        juce::FileBrowserComponent::canSelectFiles,
-                        [this](const juce::FileChooser& fc) {
+                    chooser->launchAsync(juce::FileBrowserComponent::openMode
+                                         | juce::FileBrowserComponent::canSelectFiles,
+                        [safeThis, chooser](const juce::FileChooser& fc) {
+                            if (safeThis == nullptr)
+                                return;
                             auto file = fc.getResult();
-                            if (file.existsAsFile()) {
-                                listeners.call(&PromptPanel::Listener::analyzeFileRequested, file);
-                            }
+                            if (file.existsAsFile())
+                                safeThis->listeners.call(&PromptPanel::Listener::analyzeFileRequested, file);
                         });
-                    // Keep chooser alive until dialog closes
-                    juce::MessageManager::callAsync([c = std::move(chooser)]() mutable { c.reset(); });
                 }
-                else if (result == 2) {
-                    showAnalyzeUrlDialog();
+                else if (result == 2)
+                {
+                    safeThis->showAnalyzeUrlDialog();
                 }
             });
     };
@@ -252,34 +515,327 @@ void PromptPanel::setupGenerateButton()
 
 void PromptPanel::setupHistoryButton()
 {
-    // History button - shows recent prompts dropdown
     historyButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     historyButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     historyButton.setTooltip("Show recent prompts (favorites and history)");
-    historyButton.onClick = [this] {
-        showHistoryPopup();
-    };
+    historyButton.onClick = [this] { showHistoryPopup(); };
     addAndMakeVisible(historyButton);
 }
 
 void PromptPanel::setupStatusPanel()
 {
     generationStatusLabel.setText("Generation: Idle", juce::dontSendNotification);
-    generationStatusLabel.setFont(juce::Font(12.0f, juce::Font::bold));
+    generationStatusLabel.setFont(juce::Font(11.5f, juce::Font::bold));
     generationStatusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     addAndMakeVisible(generationStatusLabel);
 
-    generationDetailLabel.setText("No request yet", juce::dontSendNotification);
-    generationDetailLabel.setFont(juce::Font(12.0f));
+    generationDetailLabel.setText("Ready", juce::dontSendNotification);
+    generationDetailLabel.setFont(juce::Font(11.5f));
     generationDetailLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     addAndMakeVisible(generationDetailLabel);
 }
 
+//==============================================================================
+void PromptPanel::setViewMode(ViewMode newMode)
+{
+    viewMode = newMode;
+    const bool isChat = (viewMode == ViewMode::Chat);
+
+    chatModeButton.setColour(juce::TextButton::buttonColourId, isChat ? AppColours::primary : AppColours::surfaceAlt);
+    chatModeButton.setColour(juce::TextButton::textColourOffId, isChat ? AppColours::textPrimary : AppColours::textSecondary);
+    builderModeButton.setColour(juce::TextButton::buttonColourId, !isChat ? AppColours::primary : AppColours::surfaceAlt);
+    builderModeButton.setColour(juce::TextButton::textColourOffId, !isChat ? AppColours::textPrimary : AppColours::textSecondary);
+
+    resized();
+    repaint();
+}
+
+void PromptPanel::setCollapsed(bool shouldCollapse)
+{
+    if (collapsed == shouldCollapse)
+        return;
+
+    collapsed = shouldCollapse;
+    collapseButton.setButtonText(collapsed ? ">>" : "<<");
+    collapseButton.setTooltip(collapsed ? "Expand Agent sidebar" : "Collapse Agent sidebar");
+
+    listeners.call(&PromptPanel::Listener::sidebarCollapseToggled, collapsed);
+    resized();
+    repaint();
+}
+
+juce::String PromptPanel::getSelectedProviderId() const
+{
+    const int idx = providerCombo.getSelectedItemIndex();
+    if (idx >= 0 && idx < providerIds.size())
+        return providerIds[idx];
+    return "apollo_local";
+}
+
+void PromptPanel::updateProvidersFromJson(const juce::String& json)
+{
+    auto parsed = juce::JSON::parse(json);
+    auto* obj = parsed.getDynamicObject();
+    if (obj == nullptr)
+        return;
+
+    auto* arr = obj->getProperty("providers").getArray();
+    if (arr == nullptr || arr->isEmpty())
+        return;
+
+    const juce::String previousId = getSelectedProviderId();
+    providerCombo.clear(juce::dontSendNotification);
+    providerIds.clear();
+
+    int selectedIndex = 0;
+    for (int i = 0; i < arr->size(); ++i)
+    {
+        if (auto* p = (*arr)[i].getDynamicObject())
+        {
+            const juce::String id = p->getProperty("provider_id").toString();
+            const juce::String name = p->getProperty("display_name").toString();
+            const bool avail = (bool)p->getProperty("available");
+            if (id.isEmpty())
+                continue;
+
+            providerIds.add(id);
+            juce::String label = name.isNotEmpty() ? name : id;
+            if (!avail && id != "apollo_local")
+                label += " (Sign in)";
+            providerCombo.addItem(label, providerIds.size());
+            if (id == previousId)
+                selectedIndex = providerIds.size() - 1;
+        }
+    }
+
+    if (providerIds.size() > 0)
+        providerCombo.setSelectedItemIndex(selectedIndex, juce::dontSendNotification);
+}
+
+//==============================================================================
+void PromptPanel::triggerGenerate(const juce::String& promptOverride)
+{
+    if (isGenerating)
+        return;
+
+    juce::String mainPrompt = promptOverride.trim().isNotEmpty()
+        ? promptOverride.trim()
+        : promptInput.getText().trim();
+
+    if (mainPrompt.isEmpty())
+        return;
+
+    if (promptOverride.trim().isNotEmpty())
+        promptInput.setText(mainPrompt, false);
+
+    lastActivePrompt = mainPrompt;
+    juce::String finalPrompt = getCombinedPrompt();
+
+    historyManager.addPrompt(mainPrompt, "", appState.getBPM(), appState.getKey());
+    appState.setPrompt(finalPrompt);
+
+    if (viewMode == ViewMode::Chat)
+        addUserCard("Generate: " + mainPrompt);
+
+    listeners.call(&PromptPanel::Listener::generateRequested, finalPrompt);
+}
+
+void PromptPanel::triggerAskAgent()
+{
+    const juce::String message = promptInput.getText().trim();
+    if (message.isEmpty())
+        return;
+
+    addUserCard(message);
+    promptInput.clear();
+
+    AgentChatRequest req;
+    req.generateRequestId();
+    req.providerId = getSelectedProviderId();
+    req.mode = lastActivePrompt.isNotEmpty() ? "refine" : "chat";
+    req.message = message;
+    req.activePrompt = lastActivePrompt;
+    req.negativePrompt = negativePromptInput.getText().trim();
+    req.bpm = appState.getBPM();
+    req.key = appState.getKey();
+    req.bars = appState.getDurationBars();
+    req.numTakes = appState.getNumTakes();
+
+    if (!isConnected)
+    {
+        // Local offline response so Chat still works smoothly even before server connects
+        AgentChatReply offlineReply;
+        offlineReply.providerId = req.providerId;
+        offlineReply.providerName = "Apollo Local (Offline)";
+        offlineReply.replyText = "Backend is currently offline. Prepared your prompt draft below - start or reconnect the server, then click Generate This.";
+        offlineReply.suggestedPrompt = lastActivePrompt.isNotEmpty()
+            ? (lastActivePrompt + ", " + message)
+            : message;
+        offlineReply.suggestedAction = "generate";
+        appendAgentReply(offlineReply);
+        return;
+    }
+
+    listeners.call(&PromptPanel::Listener::agentChatRequested, req);
+}
+
+void PromptPanel::addUserCard(const juce::String& text)
+{
+    auto* card = chatCards.add(new ChatMessageCard(ChatMessageCard::Role::User, "You", text));
+    chatContainer.addAndMakeVisible(card);
+    layoutChatCards(true);
+}
+
+void PromptPanel::addSystemCard(const juce::String& title, const juce::String& body,
+                                const juce::String& actionPrompt, const juce::String& actionLabel)
+{
+    auto* card = chatCards.add(new ChatMessageCard(
+        ChatMessageCard::Role::System,
+        title,
+        body,
+        actionPrompt,
+        actionLabel.isNotEmpty() ? actionLabel : (actionPrompt.isNotEmpty() ? "New Variation" : ""),
+        actionPrompt.isNotEmpty() ? "Use in Composer" : ""));
+
+    if (actionPrompt.isNotEmpty())
+    {
+        card->onPrimaryAction = [this, actionPrompt]() { triggerGenerate(actionPrompt); };
+        card->onSecondaryAction = [this, actionPrompt]() {
+            promptInput.setText(actionPrompt, false);
+            promptInput.grabKeyboardFocus();
+        };
+    }
+
+    chatContainer.addAndMakeVisible(card);
+    layoutChatCards(true);
+}
+
+void PromptPanel::addWelcomeCard()
+{
+    auto* card = chatCards.add(new ChatMessageCard(
+        ChatMessageCard::Role::Welcome,
+        "Apollo Producer Agent",
+        "Ask for arrangement ideas, refine your active track, or drop a reference audio file. Pick a starter below or type below:"));
+
+    struct Starter { const char* label; const char* prompt; };
+    const Starter starters[] = {
+        { "Ethiopian Jazz (104 BPM)", "ethiopian tezeta jazz groove with krar, washint flute, masenqo, and warm upright bass at 104 bpm" },
+        { "West Coast G-Funk (92 BPM)", "laid back west coast g-funk beat at 92 bpm with moog sine lead, rhodes chords, and deep synth bass" },
+        { "Dark Atmospheric Trap (140 BPM)", "dark atmospheric trap beat at 140 bpm with 808 glides, crisp hats, and eerie bell melody" }
+    };
+
+    for (const auto& s : starters)
+    {
+        juce::String promptStr(s.prompt);
+        card->addStarterChip(s.label, [this, promptStr]() {
+            promptInput.setText(promptStr, false);
+            lastActivePrompt = promptStr;
+            triggerGenerate(promptStr);
+        });
+    }
+
+    chatContainer.addAndMakeVisible(card);
+    layoutChatCards(false);
+}
+
+void PromptPanel::clearChatThread()
+{
+    chatCards.clear();
+    lastActivePrompt.clear();
+    addWelcomeCard();
+    layoutChatCards(false);
+}
+
+void PromptPanel::appendAgentReply(const AgentChatReply& reply)
+{
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, reply]() {
+        if (safeThis == nullptr)
+            return;
+
+        juce::String header = reply.providerName.isNotEmpty() ? reply.providerName : "Apollo Agent";
+        if (reply.status == "auth_required")
+            header += " [Sign-in Required]";
+
+        juce::String body = reply.replyText;
+        if (!reply.toolNotes.isEmpty())
+            body << "\n(" << reply.toolNotes.joinIntoString(" | ") << ")";
+
+        if (reply.suggestedNegativePrompt.isNotEmpty())
+            safeThis->negativePromptInput.setText(reply.suggestedNegativePrompt, false);
+
+        if (reply.suggestedBars >= 4 && reply.suggestedBars <= 32)
+        {
+            safeThis->appState.setDurationBars(reply.suggestedBars);
+            safeThis->durationSlider.setValue(reply.suggestedBars, juce::dontSendNotification);
+            safeThis->barsPillCombo.setSelectedId(reply.suggestedBars, juce::dontSendNotification);
+        }
+
+        if (reply.suggestedPrompt.isNotEmpty())
+            safeThis->lastActivePrompt = reply.suggestedPrompt;
+
+        const bool hasPrompt = reply.suggestedPrompt.isNotEmpty();
+        auto* card = safeThis->chatCards.add(new ChatMessageCard(
+            ChatMessageCard::Role::Agent,
+            header,
+            body,
+            reply.suggestedPrompt,
+            hasPrompt ? "Generate This" : "",
+            hasPrompt ? "Edit Prompt" : ""));
+
+        if (hasPrompt)
+        {
+            const juce::String promptCopy = reply.suggestedPrompt;
+            card->onPrimaryAction = [safeThis, promptCopy]() {
+                if (safeThis != nullptr)
+                    safeThis->triggerGenerate(promptCopy);
+            };
+            card->onSecondaryAction = [safeThis, promptCopy]() {
+                if (safeThis != nullptr)
+                {
+                    safeThis->promptInput.setText(promptCopy, false);
+                    safeThis->promptInput.grabKeyboardFocus();
+                }
+            };
+        }
+
+        safeThis->chatContainer.addAndMakeVisible(card);
+        safeThis->layoutChatCards(true);
+    });
+}
+
+void PromptPanel::appendReferenceAnalysisCard(const juce::String& summary, const juce::String& promptHints)
+{
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, summary, promptHints]() {
+        if (safeThis == nullptr)
+            return;
+        safeThis->addSystemCard("Reference Analysis", summary, promptHints, "Generate From Hints");
+    });
+}
+
+void PromptPanel::layoutChatCards(bool scrollToBottom)
+{
+    const int viewW = juce::jmax(160, chatViewport.getWidth() - 10);
+    int y = 4;
+    for (auto* card : chatCards)
+    {
+        const int h = card->getPreferredHeight(viewW);
+        card->setBounds(2, y, viewW - 4, h);
+        y += h + 6;
+    }
+
+    const int contentH = juce::jmax(chatViewport.getHeight(), y + 4);
+    chatContainer.setBounds(0, 0, viewW, contentH);
+
+    if (scrollToBottom && contentH > chatViewport.getHeight())
+        chatViewport.setViewPosition(0, contentH - chatViewport.getHeight());
+}
+
+//==============================================================================
 void PromptPanel::showHistoryPopup()
 {
-    // Create popup menu with history items
     juce::PopupMenu menu;
-    
     auto prompts = historyManager.getRecentPrompts(15);
     
     if (prompts.empty())
@@ -288,7 +844,6 @@ void PromptPanel::showHistoryPopup()
     }
     else
     {
-        // Favorites section
         auto favorites = historyManager.getFavorites();
         if (!favorites.empty())
         {
@@ -296,94 +851,49 @@ void PromptPanel::showHistoryPopup()
             for (int i = 0; i < (int)favorites.size() && i < 5; i++)
             {
                 juce::String displayText = favorites[i].prompt;
-                if (displayText.length() > 50)
-                    displayText = displayText.substring(0, 47) + "...";
-                
-                // Use star emoji for favorites
-                menu.addItem(1000 + i, juce::String::fromUTF8("\xe2\x98\x85 ") + displayText);
+                if (displayText.length() > 48)
+                    displayText = displayText.substring(0, 45) + "...";
+                menu.addItem(100 + i, "* " + displayText);
             }
             menu.addSeparator();
         }
         
-        // Recent section
-        menu.addSectionHeader("Recent");
-        int itemId = 1;
-        for (const auto& entry : prompts)
+        menu.addSectionHeader("Recent Prompts");
+        for (int i = 0; i < (int)prompts.size(); i++)
         {
-            if (!entry.isFavorite)  // Skip favorites (already shown above)
-            {
-                juce::String displayText = entry.prompt;
-                if (displayText.length() > 50)
-                    displayText = displayText.substring(0, 47) + "...";
-                
-                juce::String metaInfo = " [" + juce::String(entry.bpm) + " BPM";
-                if (entry.genre.isNotEmpty())
-                    metaInfo += ", " + entry.genre;
-                metaInfo += "]";
-                
-                menu.addItem(itemId, displayText + metaInfo);
-                itemId++;
-                
-                if (itemId > 10) break;  // Limit non-favorites shown
-            }
+            juce::String displayText = prompts[i].prompt;
+            if (displayText.length() > 48)
+                displayText = displayText.substring(0, 45) + "...";
+            if (prompts[i].bpm > 0)
+                displayText += " (" + juce::String(prompts[i].bpm) + " BPM)";
+            menu.addItem(200 + i, displayText);
         }
         
         menu.addSeparator();
-        menu.addItem(-2, "Clear History...", historyManager.getHistorySize() > historyManager.getFavoritesCount());
+        menu.addItem(999, "Clear History");
     }
     
-    menu.showMenuAsync(juce::PopupMenu::Options()
-        .withTargetComponent(&historyButton)
-        .withMinimumWidth(300),
-        [this, prompts](int result) {
-            if (result > 0)
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&historyButton),
+        [safeThis, prompts](int result) {
+            if (safeThis == nullptr || result <= 0)
+                return;
+            if (result == 999)
             {
-                // Find and apply the selected prompt
-                const PromptEntry* selected = nullptr;
-                
-                if (result >= 1000)
-                {
-                    // Favorite was selected
-                    auto favorites = historyManager.getFavorites();
-                    int favIndex = result - 1000;
-                    if (favIndex < (int)favorites.size())
-                        selected = &favorites[favIndex];
-                }
-                else
-                {
-                    // Recent was selected
-                    int nonFavIndex = 0;
-                    for (const auto& entry : prompts)
-                    {
-                        if (!entry.isFavorite)
-                        {
-                            nonFavIndex++;
-                            if (nonFavIndex == result)
-                            {
-                                selected = &entry;
-                                break;
-                            }
-                        }
-                    }
-                }
-                
-                if (selected)
-                {
-                    promptSelected(*selected);
-                }
+                safeThis->historyManager.clearHistory();
             }
-            else if (result == -2)
+            else if (result >= 100 && result < 200)
             {
-                // Clear history
-                juce::AlertWindow::showOkCancelBox(
-                    juce::MessageBoxIconType::QuestionIcon,
-                    "Clear History",
-                    "Clear all prompt history? Favorites will be kept.",
-                    "Clear", "Cancel", this,
-                    juce::ModalCallbackFunction::create([this](int r) {
-                        if (r == 1)
-                            historyManager.clearHistory();
-                    }));
+                auto favorites = safeThis->historyManager.getFavorites();
+                int idx = result - 100;
+                if (idx >= 0 && idx < (int)favorites.size())
+                    safeThis->promptSelected(favorites[idx]);
+            }
+            else if (result >= 200 && result < 999)
+            {
+                int idx = result - 200;
+                if (idx >= 0 && idx < (int)prompts.size())
+                    safeThis->promptSelected(prompts[idx]);
             }
         });
 }
@@ -391,107 +901,229 @@ void PromptPanel::showHistoryPopup()
 //==============================================================================
 void PromptPanel::paint(juce::Graphics& g)
 {
-    // Background
     g.setColour(AppColours::surface);
     g.fillRoundedRectangle(getLocalBounds().toFloat(), 8.0f);
     
-    // Border - highlight when dragging audio file over
     if (isDragOver)
     {
         g.setColour(AppColours::accent);
         g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(1.5f), 8.0f, 3.0f);
-        
-        // Draw drop hint overlay
-        g.setColour(AppColours::accent.withAlpha(0.1f));
+        g.setColour(AppColours::accent.withAlpha(0.12f));
         g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(2.0f), 8.0f);
-        
-        // Drop hint text
         g.setColour(AppColours::accent);
-        g.setFont(juce::Font(16.0f, juce::Font::bold));
+        g.setFont(juce::Font(15.0f, juce::Font::bold));
         g.drawText("Drop audio file to analyze", getLocalBounds(), juce::Justification::centred);
+        return;
     }
-    else
+
+    g.setColour(AppColours::border);
+    g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 8.0f, 1.0f);
+
+    if (collapsed)
     {
-        g.setColour(AppColours::border);
-        g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 8.0f, 1.0f);
+        // Vertical label on minimized rail
+        g.saveState();
+        const float cx = (float)getWidth() * 0.5f;
+        const float cy = (float)getHeight() * 0.5f + 16.0f;
+        g.addTransform(juce::AffineTransform::rotation(-juce::MathConstants<float>::halfPi, cx, cy));
+        g.setColour(AppColours::textSecondary);
+        g.setFont(juce::Font(12.0f, juce::Font::bold));
+        g.drawText("APOLLO AGENT", (int)(cx - 70.0f), (int)(cy - 10.0f), 140, 20, juce::Justification::centred);
+        g.restoreState();
+        return;
     }
+
+    // Header separator
+    g.setColour(AppColours::border.withAlpha(0.75f));
+    g.drawHorizontalLine(42, 8.0f, (float)getWidth() - 8.0f);
+}
+
+void PromptPanel::mouseDown(const juce::MouseEvent& event)
+{
+    juce::ignoreUnused(event);
+    if (collapsed)
+        setCollapsed(false);
 }
 
 void PromptPanel::resized()
 {
-    auto bounds = getLocalBounds().reduced(Layout::paddingXL);
-    const int windowHeight = getParentHeight();
-    
-    // Use FlexBox for vertical layout to handle variable heights gracefully
-    juce::FlexBox mainFlex = Layout::createColumnFlex();
-    mainFlex.justifyContent = juce::FlexBox::JustifyContent::flexStart;
-    
-    // Title row (fixed height)
-    auto titleRow = bounds.removeFromTop(20);
-    promptLabel.setBounds(titleRow);
-    bounds.removeFromTop(Layout::paddingSM);
-    
-    // Calculate available height for prompt input
-    // Reserve: negative prompt label (18) + input (26) + gap +
-    //          duration row (26) + takes row (26) + gap + button row (34)
-    //          + status row (22) + margins
-    int reservedHeight = 18 + 26 + 10 + 26 + 26 + 10 + 34 + 22 + Layout::paddingMD * 3;
-    int availableForPrompt = bounds.getHeight() - reservedHeight;
-    
-    // Prompt input - use more space on taller windows
-    int promptHeight = juce::jmax(50, availableForPrompt);
-    promptInput.setBounds(bounds.removeFromTop(promptHeight));
-    bounds.removeFromTop(Layout::paddingMD);
-    
-    // Negative prompt section
-    negativePromptLabel.setBounds(bounds.removeFromTop(18));
-    bounds.removeFromTop(2);
-    negativePromptInput.setBounds(bounds.removeFromTop(26));
-    bounds.removeFromTop(Layout::paddingMD);
-    
-    // Duration row using FlexBox for responsive spacing
-    auto durationRow = bounds.removeFromTop(26);
-    
-    juce::FlexBox durationFlex = Layout::createRowFlex();
-    durationFlex.items.add(juce::FlexItem(durationLabel).withWidth(60.0f).withHeight(26.0f));
-    durationFlex.items.add(juce::FlexItem(durationSlider).withFlex(1.0f).withHeight(26.0f));
-    durationFlex.performLayout(durationRow);
-    
-    bounds.removeFromTop(Layout::paddingMD);
+    auto bounds = getLocalBounds();
 
-    // Takes row
-    auto takesRow = bounds.removeFromTop(26);
-    juce::FlexBox takesFlex = Layout::createRowFlex();
-    takesFlex.items.add(juce::FlexItem(takesLabel).withWidth(60.0f).withHeight(26.0f));
-    takesFlex.items.add(juce::FlexItem(takesSlider).withFlex(1.0f).withHeight(26.0f));
-    takesFlex.performLayout(takesRow);
+    if (collapsed)
+    {
+        // Hide everything except the expand toggle at top of the 34px rail
+        for (int i = 0; i < getNumChildComponents(); ++i)
+            getChildComponent(i)->setVisible(false);
 
-    bounds.removeFromTop(Layout::paddingMD);
-    
-    // Button row - Generate + History + Analyze buttons using FlexBox
-    auto buttonRow = bounds.removeFromTop(Layout::buttonHeightLG);
-    int generateWidth = juce::jmin(120, (buttonRow.getWidth() - Layout::paddingMD * 2) / 3);
-    int historyWidth = juce::jmin(80, (buttonRow.getWidth() - Layout::paddingMD * 2) / 3);
-    int analyzeWidth = juce::jmin(140, (buttonRow.getWidth() - Layout::paddingMD * 2) / 3);
-    
-    juce::FlexBox buttonFlex = Layout::createRowFlex(juce::FlexBox::JustifyContent::center);
-    buttonFlex.items.add(juce::FlexItem(generateButton).withWidth((float)generateWidth).withHeight((float)Layout::buttonHeightMD));
-    buttonFlex.items.add(juce::FlexItem().withWidth((float)Layout::paddingSM)); // Spacer
-    buttonFlex.items.add(juce::FlexItem(historyButton).withWidth((float)historyWidth).withHeight((float)Layout::buttonHeightMD));
-    buttonFlex.items.add(juce::FlexItem().withWidth((float)Layout::paddingSM)); // Spacer
-    buttonFlex.items.add(juce::FlexItem(analyzeButton).withWidth((float)analyzeWidth).withHeight((float)Layout::buttonHeightMD));
-    buttonFlex.performLayout(buttonRow);
-    
-    // Cancel button shares position with generate button
-    cancelButton.setBounds(generateButton.getBounds());
+        collapseButton.setVisible(true);
+        collapseButton.setBounds(bounds.reduced(3, 6).removeFromTop(28));
+        return;
+    }
 
-    bounds.removeFromTop(Layout::paddingSM);
+    // Top Header Bar (42 px)
+    auto header = bounds.removeFromTop(42).reduced(8, 7);
+    collapseButton.setVisible(true);
+    collapseButton.setBounds(header.removeFromRight(28));
+    header.removeFromRight(4);
 
-    // Status row
-    auto statusRow = bounds.removeFromTop(22);
-    auto statusLeft = statusRow.removeFromLeft(140);
-    generationStatusLabel.setBounds(statusLeft);
+    chatModeButton.setVisible(true);
+    builderModeButton.setVisible(true);
+    providerCombo.setVisible(true);
+    clearChatButton.setVisible(viewMode == ViewMode::Chat);
+
+    chatModeButton.setBounds(header.removeFromLeft(50));
+    header.removeFromLeft(3);
+    builderModeButton.setBounds(header.removeFromLeft(58));
+    header.removeFromLeft(6);
+
+    if (viewMode == ViewMode::Chat)
+    {
+        clearChatButton.setBounds(header.removeFromRight(40));
+        header.removeFromRight(4);
+    }
+    providerCombo.setBounds(header);
+
+    auto body = bounds.reduced(10, 8);
+
+    // Status row anchored at bottom in both modes
+    auto statusRow = body.removeFromBottom(20);
+    generationStatusLabel.setVisible(true);
+    generationDetailLabel.setVisible(true);
+    generationStatusLabel.setBounds(statusRow.removeFromLeft(118));
     generationDetailLabel.setBounds(statusRow);
+    body.removeFromBottom(4);
+
+    const bool isChat = (viewMode == ViewMode::Chat);
+
+    // Toggle visibility of mode-specific components
+    chatViewport.setVisible(isChat);
+    barsPillCombo.setVisible(isChat);
+    takesPillCombo.setVisible(isChat);
+    excludeToggleButton.setVisible(isChat);
+    askAgentButton.setVisible(isChat);
+
+    promptLabel.setVisible(!isChat);
+    durationLabel.setVisible(!isChat);
+    durationSlider.setVisible(!isChat);
+    takesLabel.setVisible(!isChat);
+    takesSlider.setVisible(!isChat);
+    quickTagsLabel.setVisible(!isChat);
+    for (auto* btn : quickTagButtons)
+        btn->setVisible(!isChat);
+
+    promptInput.setVisible(true);
+    analyzeButton.setVisible(true);
+    historyButton.setVisible(true);
+    generateButton.setVisible(!isGenerating);
+    cancelButton.setVisible(isGenerating);
+
+    if (isChat)
+    {
+        // Bottom Composer Dock
+        auto actionRow = body.removeFromBottom(32);
+        const int genW = juce::jmax(92, (actionRow.getWidth() - 12) / 2);
+        generateButton.setBounds(actionRow.removeFromRight(genW));
+        cancelButton.setBounds(generateButton.getBounds());
+        actionRow.removeFromRight(6);
+        askAgentButton.setBounds(actionRow.removeFromRight(58));
+        actionRow.removeFromRight(6);
+        const int auxW = juce::jmax(44, (actionRow.getWidth() - 4) / 2);
+        historyButton.setBounds(actionRow.removeFromLeft(auxW));
+        actionRow.removeFromLeft(4);
+        analyzeButton.setBounds(actionRow);
+
+        body.removeFromBottom(6);
+        promptInput.setBounds(body.removeFromBottom(68));
+        body.removeFromBottom(6);
+
+        if (showExcludeInChat)
+        {
+            negativePromptLabel.setVisible(false);
+            negativePromptInput.setVisible(true);
+            negativePromptInput.setBounds(body.removeFromBottom(26));
+            body.removeFromBottom(6);
+        }
+        else
+        {
+            negativePromptLabel.setVisible(false);
+            negativePromptInput.setVisible(false);
+        }
+
+        auto pillRow = body.removeFromBottom(24);
+        excludeToggleButton.setBounds(pillRow.removeFromRight(54));
+        pillRow.removeFromRight(4);
+        const int pillW = (pillRow.getWidth() - 4) / 2;
+        barsPillCombo.setBounds(pillRow.removeFromLeft(pillW));
+        pillRow.removeFromLeft(4);
+        takesPillCombo.setBounds(pillRow);
+
+        body.removeFromBottom(6);
+
+        // Chat thread fills all remaining vertical space
+        chatViewport.setBounds(body);
+        layoutChatCards(false);
+    }
+    else
+    {
+        // Builder mode — structured studio form
+        negativePromptLabel.setVisible(true);
+        negativePromptInput.setVisible(true);
+
+        promptLabel.setBounds(body.removeFromTop(20));
+        body.removeFromTop(4);
+
+        const int reserved = 18 + 26 + 26 + 26 + 18 + 56 + 34 + 54;
+        const int promptH = juce::jmax(64, body.getHeight() - reserved);
+        promptInput.setBounds(body.removeFromTop(promptH));
+        body.removeFromTop(8);
+
+        // Quick-tag studio chips (2 rows x 4)
+        quickTagsLabel.setBounds(body.removeFromTop(18));
+        body.removeFromTop(4);
+        auto chipArea = body.removeFromTop(54);
+        const int cols = 2;
+        const int rows = 4;
+        const int chipH = 22;
+        const int chipGap = 4;
+        const int chipW = (chipArea.getWidth() - chipGap) / cols;
+        for (int i = 0; i < quickTagButtons.size() && i < 4; ++i)
+        {
+            int r = i / cols;
+            int c = i % cols;
+            quickTagButtons[i]->setBounds(chipArea.getX() + c * (chipW + chipGap),
+                                          chipArea.getY() + r * (chipH + chipGap),
+                                          chipW, chipH);
+        }
+        for (int i = 4; i < quickTagButtons.size(); ++i)
+            quickTagButtons[i]->setVisible(false);
+        juce::ignoreUnused(rows);
+
+        body.removeFromTop(8);
+
+        negativePromptLabel.setBounds(body.removeFromTop(18));
+        body.removeFromTop(2);
+        negativePromptInput.setBounds(body.removeFromTop(26));
+        body.removeFromTop(8);
+
+        auto durRow = body.removeFromTop(26);
+        durationLabel.setBounds(durRow.removeFromLeft(58));
+        durationSlider.setBounds(durRow);
+        body.removeFromTop(6);
+
+        auto takesRow = body.removeFromTop(26);
+        takesLabel.setBounds(takesRow.removeFromLeft(58));
+        takesSlider.setBounds(takesRow);
+        body.removeFromTop(10);
+
+        auto btnRow = body.removeFromTop(32);
+        const int thirdW = (btnRow.getWidth() - 12) / 3;
+        generateButton.setBounds(btnRow.removeFromLeft(juce::jmax(96, thirdW + 16)));
+        cancelButton.setBounds(generateButton.getBounds());
+        btnRow.removeFromLeft(6);
+        historyButton.setBounds(btnRow.removeFromLeft(juce::jmax(60, (btnRow.getWidth() - 6) / 2)));
+        btnRow.removeFromLeft(6);
+        analyzeButton.setBounds(btnRow);
+    }
 }
 
 //==============================================================================
@@ -507,15 +1139,13 @@ juce::String PromptPanel::getNegativePromptText() const
 
 juce::String PromptPanel::getCombinedPrompt() const
 {
-    juce::String combined = promptInput.getText();
+    juce::String combined = promptInput.getText().trim();
+    if (combined.isEmpty())
+        combined = lastActivePrompt;
+
     juce::String negative = negativePromptInput.getText().trim();
-    
-    // Only append negative prompt section if user entered something
     if (negative.isNotEmpty())
-    {
-        // Use the established "negative prompt:" syntax for Python backend
         combined += " negative prompt: " + negative;
-    }
     
     return combined;
 }
@@ -523,6 +1153,8 @@ juce::String PromptPanel::getCombinedPrompt() const
 void PromptPanel::setPromptText(const juce::String& text)
 {
     promptInput.setText(text);
+    if (text.trim().isNotEmpty())
+        lastActivePrompt = text.trim();
 }
 
 void PromptPanel::appendToPrompt(const juce::String& text)
@@ -546,35 +1178,31 @@ void PromptPanel::setGenerateEnabled(bool enabled)
 //==============================================================================
 void PromptPanel::promptSelected(const PromptEntry& entry)
 {
-    // Apply the selected prompt to the input fields
     setPromptText(entry.prompt);
-    
-    // Update app state with the stored parameters
     if (entry.bpm > 0)
         appState.setBPM(entry.bpm);
-    
     if (entry.key.isNotEmpty())
         appState.setKey(entry.key);
-    
-    // Note: Genre is handled separately by the main GenreSelector
-    // We could emit a signal to update it, but for now just apply prompt
-    
-    DBG("Prompt selected from history: " + entry.prompt);
 }
 
 //==============================================================================
 void PromptPanel::onGenerationStarted()
 {
-    juce::MessageManager::callAsync([this] {
-        isGenerating = true;
-        hasAck = false;
-        generateButton.setVisible(false);
-        cancelButton.setVisible(true);
-        promptInput.setEnabled(false);
-        negativePromptInput.setEnabled(false);
-        genreSelector.setEnabled(false);
-        durationSlider.setEnabled(false);
-        updateGenerationStatus("Request sent", "Waiting for server response...");
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis] {
+        if (safeThis == nullptr)
+            return;
+        safeThis->isGenerating = true;
+        safeThis->hasAck = false;
+        safeThis->generateButton.setVisible(false);
+        safeThis->cancelButton.setVisible(!safeThis->collapsed);
+        safeThis->promptInput.setEnabled(false);
+        safeThis->negativePromptInput.setEnabled(false);
+        safeThis->durationSlider.setEnabled(false);
+        safeThis->barsPillCombo.setEnabled(false);
+        safeThis->takesPillCombo.setEnabled(false);
+        safeThis->askAgentButton.setEnabled(false);
+        safeThis->updateGenerationStatus("Generating", "Waiting for backend...");
     });
 }
 
@@ -584,109 +1212,108 @@ void PromptPanel::onGenerationProgress(const GenerationProgress& progress)
     if (!hasAck)
     {
         hasAck = true;
-        updateGenerationStatus("Ack received", progress.message.isNotEmpty() ? progress.message : "Generation started");
+        updateGenerationStatus("Active", progress.message.isNotEmpty() ? progress.message : "Generation started");
         return;
     }
 
     juce::String detail = progress.stepName;
     if (progress.progress > 0.0f)
-    {
         detail += " (" + juce::String((int)(progress.progress * 100.0f)) + "%)";
-    }
     if (progress.message.isNotEmpty())
-    {
         detail += " - " + progress.message;
-    }
     updateGenerationStatus("Generating", detail);
 }
 
 void PromptPanel::onGenerationCompleted(const juce::File& outputFile)
 {
-    juce::MessageManager::callAsync([this, outputFile] {
-        DBG("PromptPanel::onGenerationCompleted - resetting UI state");
-        isGenerating = false;
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, outputFile] {
+        if (safeThis == nullptr)
+            return;
+        safeThis->isGenerating = false;
         juce::String detail = outputFile.existsAsFile()
             ? ("Saved: " + outputFile.getFileName())
             : "Generation finished";
-        updateGenerationStatus("Complete", detail);
+        safeThis->updateGenerationStatus("Complete", detail);
         
-        // Restore Generate button
-        generateButton.setVisible(true);
-        generateButton.setEnabled(true);
-        generateButton.setButtonText(isConnected ? "Generate" : "Generate (Offline)");
+        safeThis->generateButton.setVisible(!safeThis->collapsed);
+        safeThis->generateButton.setEnabled(true);
+        safeThis->generateButton.setButtonText(safeThis->isConnected ? "Generate" : "Generate (Offline)");
+        safeThis->cancelButton.setVisible(false);
         
-        // Hide Cancel button
-        cancelButton.setVisible(false);
-        
-        // Re-enable all input controls
-        promptInput.setEnabled(true);
-        negativePromptInput.setEnabled(true);
-        genreSelector.setEnabled(true);
-        durationSlider.setEnabled(true);
-        
-        // Force repaint to ensure UI updates
-        repaint();
+        safeThis->promptInput.setEnabled(true);
+        safeThis->negativePromptInput.setEnabled(true);
+        safeThis->durationSlider.setEnabled(true);
+        safeThis->barsPillCombo.setEnabled(true);
+        safeThis->takesPillCombo.setEnabled(true);
+        safeThis->askAgentButton.setEnabled(true);
+
+        if (safeThis->viewMode == ViewMode::Chat)
+        {
+            safeThis->addSystemCard("Generation Complete",
+                                    detail + "\nType a follow-up to refine, or generate another variation.",
+                                    safeThis->lastActivePrompt,
+                                    "New Variation");
+        }
+        safeThis->repaint();
     });
 }
 
 void PromptPanel::onGenerationError(const juce::String& error)
 {
-    juce::MessageManager::callAsync([this, error] {
-        DBG("PromptPanel::onGenerationError - resetting UI state");
-        isGenerating = false;
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, error] {
+        if (safeThis == nullptr)
+            return;
+        safeThis->isGenerating = false;
         juce::String detail = error.isNotEmpty() ? error : "Generation failed or cancelled";
-        updateGenerationStatus("Error", detail);
+        safeThis->updateGenerationStatus("Error", detail);
         
-        // Restore Generate button
-        generateButton.setVisible(true);
-        generateButton.setEnabled(true);
-        generateButton.setButtonText(isConnected ? "Generate" : "Generate (Offline)");
+        safeThis->generateButton.setVisible(!safeThis->collapsed);
+        safeThis->generateButton.setEnabled(true);
+        safeThis->generateButton.setButtonText(safeThis->isConnected ? "Generate" : "Generate (Offline)");
+        safeThis->cancelButton.setVisible(false);
         
-        // Hide Cancel button
-        cancelButton.setVisible(false);
-        
-        // Re-enable all input controls
-        promptInput.setEnabled(true);
-        negativePromptInput.setEnabled(true);
-        genreSelector.setEnabled(true);
-        durationSlider.setEnabled(true);
-        
-        // Force repaint
-        repaint();
+        safeThis->promptInput.setEnabled(true);
+        safeThis->negativePromptInput.setEnabled(true);
+        safeThis->durationSlider.setEnabled(true);
+        safeThis->barsPillCombo.setEnabled(true);
+        safeThis->takesPillCombo.setEnabled(true);
+        safeThis->askAgentButton.setEnabled(true);
+        safeThis->repaint();
     });
 }
 
 void PromptPanel::onConnectionStatusChanged(bool connected)
 {
-    juce::MessageManager::callAsync([this, connected] {
-        isConnected = connected;
-        // Keep button enabled - clicking when disconnected shows helpful error message
-        generateButton.setEnabled(!isGenerating);
-        generateButton.setButtonText(connected ? "Generate" : "Generate (Offline)");
-        if (!connected && !isGenerating)
-        {
-            updateGenerationStatus("Offline", "Server not connected");
-        }
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, connected] {
+        if (safeThis == nullptr)
+            return;
+        safeThis->isConnected = connected;
+        safeThis->generateButton.setEnabled(!safeThis->isGenerating);
+        safeThis->generateButton.setButtonText(connected ? "Generate" : "Generate (Offline)");
+        if (!connected && !safeThis->isGenerating)
+            safeThis->updateGenerationStatus("Offline", "Server not connected");
+        else if (connected && !safeThis->isGenerating)
+            safeThis->updateGenerationStatus("Ready", "Connected to backend");
     });
 }
 
 void PromptPanel::updateGenerationStatus(const juce::String& status, const juce::String& detail)
 {
-    juce::MessageManager::callAsync([this, status, detail] {
-        generationStatusLabel.setText("Generation: " + status, juce::dontSendNotification);
-        generationDetailLabel.setText(detail.isNotEmpty() ? detail : " ", juce::dontSendNotification);
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, status, detail] {
+        if (safeThis == nullptr)
+            return;
+        safeThis->generationStatusLabel.setText("Status: " + status, juce::dontSendNotification);
+        safeThis->generationDetailLabel.setText(detail.isNotEmpty() ? detail : " ", juce::dontSendNotification);
         if (status == "Error")
-        {
-            generationStatusLabel.setColour(juce::Label::textColourId, AppColours::error);
-        }
-        else if (status == "Complete")
-        {
-            generationStatusLabel.setColour(juce::Label::textColourId, AppColours::success);
-        }
+            safeThis->generationStatusLabel.setColour(juce::Label::textColourId, AppColours::error);
+        else if (status == "Complete" || status == "Ready")
+            safeThis->generationStatusLabel.setColour(juce::Label::textColourId, AppColours::success);
         else
-        {
-            generationStatusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-        }
+            safeThis->generationStatusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     });
 }
 
@@ -702,37 +1329,33 @@ void PromptPanel::removeListener(Listener* listener)
 }
 
 //==============================================================================
-// FileDragAndDropTarget implementation
 bool PromptPanel::isInterestedInFileDrag(const juce::StringArray& files)
 {
-    // Accept drag if any file is an audio/MIDI file
     for (const auto& path : files)
     {
-        juce::File file(path);
-        if (isAudioFile(file))
+        if (isAudioFile(juce::File(path)))
             return true;
     }
     return false;
 }
 
-void PromptPanel::fileDragEnter(const juce::StringArray& /*files*/, int /*x*/, int /*y*/)
+void PromptPanel::fileDragEnter(const juce::StringArray&, int, int)
 {
     isDragOver = true;
     repaint();
 }
 
-void PromptPanel::fileDragExit(const juce::StringArray& /*files*/)
+void PromptPanel::fileDragExit(const juce::StringArray&)
 {
     isDragOver = false;
     repaint();
 }
 
-void PromptPanel::filesDropped(const juce::StringArray& files, int /*x*/, int /*y*/)
+void PromptPanel::filesDropped(const juce::StringArray& files, int, int)
 {
     isDragOver = false;
     repaint();
     
-    // Analyze the first valid audio file
     for (const auto& path : files)
     {
         juce::File file(path);
@@ -747,14 +1370,14 @@ void PromptPanel::filesDropped(const juce::StringArray& files, int /*x*/, int /*
 bool PromptPanel::isAudioFile(const juce::File& file) const
 {
     auto ext = file.getFileExtension().toLowerCase();
-    return ext == ".wav" || ext == ".mp3" || ext == ".flac" || 
-           ext == ".aiff" || ext == ".aif" || ext == ".ogg" || 
-           ext == ".m4a" || ext == ".mid" || ext == ".midi";
+    return ext == ".wav" || ext == ".mp3" || ext == ".flac"
+        || ext == ".aiff" || ext == ".aif" || ext == ".ogg"
+        || ext == ".m4a" || ext == ".mid" || ext == ".midi";
 }
 
 void PromptPanel::showAnalyzeUrlDialog()
 {
-    auto* dialog = new juce::AlertWindow("Analyze URL", 
+    auto* dialog = new juce::AlertWindow("Analyze URL",
         "Enter a URL to analyze (YouTube, SoundCloud, etc.)",
         juce::MessageBoxIconType::QuestionIcon,
         this);
@@ -763,15 +1386,14 @@ void PromptPanel::showAnalyzeUrlDialog()
     dialog->addButton("Analyze", 1, juce::KeyPress(juce::KeyPress::returnKey));
     dialog->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
     
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
     dialog->enterModalState(true, juce::ModalCallbackFunction::create(
-        [this, dialog](int result) {
-            if (result == 1)
+        [safeThis, dialog](int result) {
+            if (safeThis != nullptr && result == 1)
             {
                 auto url = dialog->getTextEditorContents("url").trim();
                 if (url.isNotEmpty())
-                {
-                    listeners.call(&PromptPanel::Listener::analyzeUrlRequested, url);
-                }
+                    safeThis->listeners.call(&PromptPanel::Listener::analyzeUrlRequested, url);
             }
             delete dialog;
         }), true);

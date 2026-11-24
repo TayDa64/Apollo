@@ -98,6 +98,10 @@ public:
         virtual void onTakesAvailable(const juce::String& json) {}
         virtual void onTakeSelected(const juce::String& track, const juce::String& takeId) {}
         virtual void onTakeRendered(const juce::String& track, const juce::String& outputPath) {}
+
+        // Producer Agent Bridge callbacks
+        virtual void onAgentReplyReceived(const AgentChatReply& reply) { juce::ignoreUnused(reply); }
+        virtual void onAgentProvidersReceived(const juce::String& json) { juce::ignoreUnused(json); }
     };
     
     //==============================================================================
@@ -153,6 +157,10 @@ public:
     void sendSelectTake(const juce::String& track, const juce::String& takeId);
     void sendCompTakes(const TakeCompRequest& request);
     void sendRenderTake(const TakeRenderRequest& request);
+
+    // Producer Agent Bridge
+    void sendAgentChat(const AgentChatRequest& request);
+    void sendAgentProvidersRequest();
     
     //==============================================================================
     // Listeners
@@ -191,6 +199,10 @@ private:
     void handleTakesAvailable(const juce::OSCMessage& message);
     void handleTakeSelected(const juce::OSCMessage& message);
     void handleTakeRendered(const juce::OSCMessage& message);
+
+    // Producer Agent Bridge handlers
+    void handleAgentReply(const juce::OSCMessage& message);
+    void handleAgentProviders(const juce::OSCMessage& message);
     
     //==============================================================================
     void sendMessage(const juce::String& address, const juce::String& jsonPayload = {});

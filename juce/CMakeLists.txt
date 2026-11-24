@@ -310,6 +310,9 @@ if(WIN32)
         UNICODE
         WIN32_LEAN_AND_MEAN
     )
+    if(MSVC)
+        target_compile_options(MultimodalMusicGen PRIVATE /utf-8)
+    endif()
     
     # Link Windows libraries
     target_link_libraries(MultimodalMusicGen PRIVATE

@@ -39,7 +39,7 @@ MasteringSuitePanel::MasteringSuitePanel()
     playbackPathNoticeLabel.setFont(juce::Font(12.0f));
     playbackPathNoticeLabel.setColour(juce::Label::textColourId, AppColours::warning);
     playbackPathNoticeLabel.setJustificationType(juce::Justification::centredLeft);
-    playbackPathNoticeLabel.setText("WAV: backend mastered · Live MIDI: unmastered · Ref analyze active", juce::dontSendNotification);
+    playbackPathNoticeLabel.setText("WAV: backend mastered | Live MIDI: unmastered | Ref analyze active", juce::dontSendNotification);
     playbackPathNoticeLabel.setTooltip(headerAvailabilityTooltip);
     addAndMakeVisible(playbackPathNoticeLabel);
     
@@ -79,9 +79,9 @@ MasteringSuitePanel::MasteringSuitePanel()
     setupMeterLabel(lufsIntLabelTitle, "LUFS-I", 11.5f, AppColours::textSecondary);
     setupMeterLabel(truePeakLabelTitle, "True Peak", 11.5f, AppColours::textSecondary);
     
-    setupMeterLabel(lufsShortLabel, "-∞", 14.0f, AppColours::primary);
-    setupMeterLabel(lufsIntegratedLabel, "-∞", 14.0f, AppColours::success);
-    setupMeterLabel(truePeakLabel, "-∞ dB", 14.0f, AppColours::warning);
+    setupMeterLabel(lufsShortLabel, juce::String::fromUTF8("-\xE2\x88\x9E"), 14.0f, AppColours::primary);
+    setupMeterLabel(lufsIntegratedLabel, juce::String::fromUTF8("-\xE2\x88\x9E"), 14.0f, AppColours::success);
+    setupMeterLabel(truePeakLabel, juce::String::fromUTF8("-\xE2\x88\x9E dB"), 14.0f, AppColours::warning);
     
     addAndMakeVisible(lufsLabelTitle);
     addAndMakeVisible(lufsIntLabelTitle);
@@ -347,13 +347,13 @@ void MasteringSuitePanel::timerCallback()
     // Update meter displays
     auto formatLufs = [](float lufs) -> juce::String {
         if (lufs <= -70.0f || std::isinf(lufs))
-            return juce::String::fromUTF8("-∞");
+            return juce::String::fromUTF8("-\xE2\x88\x9E");
         return juce::String(lufs, 1);
     };
     
     auto formatTruePeak = [](float peak) -> juce::String {
         if (peak <= -70.0f || std::isinf(peak))
-            return juce::String::fromUTF8("-∞ dB");
+            return juce::String::fromUTF8("-\xE2\x88\x9E dB");
         return juce::String(peak, 1) + " dB";
     };
     
@@ -1514,7 +1514,7 @@ void ReferenceMatchingPanel::setAnalysisResult(const juce::String& summary, cons
         summaryText << "\n" << detail;
 
     analysisSummaryLabel.setText(summaryText, juce::dontSendNotification);
-    analysisSummaryLabel.setTooltip(summaryText + "\n\nHints only — nothing has been auto-applied.");
+    analysisSummaryLabel.setTooltip(summaryText + "\n\nHints only - nothing has been auto-applied.");
 }
 
 void ReferenceMatchingPanel::setAnalysisFailure(const juce::String& message)
@@ -1526,7 +1526,7 @@ void ReferenceMatchingPanel::setAnalysisFailure(const juce::String& message)
     auto summary = message;
     if (!summary.endsWithChar('.'))
         summary << ".";
-    summary << " Hints only — apply matching and spectrum comparison remain unavailable.";
+    summary << " Hints only - apply matching and spectrum comparison remain unavailable.";
     analysisSummaryLabel.setText(summary, juce::dontSendNotification);
     analysisSummaryLabel.setTooltip(summary);
 }
