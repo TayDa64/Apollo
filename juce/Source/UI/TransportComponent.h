@@ -123,7 +123,7 @@ private:
     juce::Label durationDisplay;
     
     // Audio settings button
-    juce::TextButton audioSettingsButton{ juce::String(juce::CharPointer_UTF8("\xE2\x9A\x99")) }; // Gear icon
+    juce::TextButton audioSettingsButton{ "Audio" };
     
     // Status
     juce::Label statusLabel;

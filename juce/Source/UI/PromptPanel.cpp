@@ -210,8 +210,8 @@ void PromptPanel::setupGenerateButton()
     addChildComponent(cancelButton); // Use addChildComponent since it starts hidden
     
     // Analyze Reference button - opens file chooser or URL dialog
-    analyzeButton.setColour(juce::TextButton::buttonColourId, AppColours::surface.brighter(0.1f));
-    analyzeButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    analyzeButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    analyzeButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     analyzeButton.setTooltip("Analyze a reference audio file or URL to extract BPM, key, and prompt hints");
     analyzeButton.onClick = [this] {
         // Show popup menu with File/URL options
@@ -253,8 +253,8 @@ void PromptPanel::setupGenerateButton()
 void PromptPanel::setupHistoryButton()
 {
     // History button - shows recent prompts dropdown
-    historyButton.setColour(juce::TextButton::buttonColourId, AppColours::surface.brighter(0.1f));
-    historyButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    historyButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    historyButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     historyButton.setTooltip("Show recent prompts (favorites and history)");
     historyButton.onClick = [this] {
         showHistoryPopup();
@@ -270,7 +270,7 @@ void PromptPanel::setupStatusPanel()
     addAndMakeVisible(generationStatusLabel);
 
     generationDetailLabel.setText("No request yet", juce::dontSendNotification);
-    generationDetailLabel.setFont(juce::Font(11.0f));
+    generationDetailLabel.setFont(juce::Font(12.0f));
     generationDetailLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     addAndMakeVisible(generationDetailLabel);
 }

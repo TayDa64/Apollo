@@ -18,15 +18,19 @@
 TakeLaneItem::TakeLaneItem(const TakeLane& take)
     : takeLane(take)
 {
-    playButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff3498db));
-    stopButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xffc0392b));
+    playButton.setColour(juce::TextButton::buttonColourId, AppColours::primary);
+    stopButton.setColour(juce::TextButton::buttonColourId, AppColours::error.withAlpha(0.85f));
 
     for (auto* b : { &muteButton, &soloButton, &keepButton, &favoriteButton })
     {
         b->setClickingTogglesState(true);
-        b->setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2c3e50));
-        b->setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff34495e));
+        b->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+        b->setColour(juce::TextButton::buttonOnColourId, AppColours::primary);
     }
+    muteButton.setColour(juce::TextButton::buttonOnColourId, AppColours::error);
+    soloButton.setColour(juce::TextButton::buttonOnColourId, AppColours::warning);
+    keepButton.setColour(juce::TextButton::buttonOnColourId, AppColours::success);
+    favoriteButton.setColour(juce::TextButton::buttonOnColourId, AppColours::accent);
 
     muteButton.setTooltip("Mute this take");
     soloButton.setTooltip("Solo this take");
@@ -84,70 +88,92 @@ void TakeLaneItem::paint(juce::Graphics& g)
     
     // Background
     juce::Colour bgColour;
-    if (selected)
-        bgColour = juce::Colour(0xff2980b9).withAlpha(0.4f);
-    else if (hovered)
-        bgColour = juce::Colour(0xff3498db).withAlpha(0.2f);
-    else
-        bgColour = juce::Colour(0xff2c3e50);
-
     if (playing)
-        bgColour = juce::Colour(0xff16a085).withAlpha(selected ? 0.40f : 0.25f);
+        bgColour = AppColours::success.withAlpha(selected ? 0.28f : 0.18f);
+    else if (selected)
+        bgColour = AppColours::primary.withAlpha(0.22f);
+    else if (hovered)
+        bgColour = AppColours::surfaceAlt.brighter(0.08f);
+    else
+        bgColour = AppColours::surfaceAlt;
     
     g.setColour(bgColour);
-    g.fillRoundedRectangle(bounds.reduced(1), Layout::borderRadiusSM);
+    g.fillRoundedRectangle(bounds.reduced(1.0f), Layout::borderRadiusSM);
+
+    g.setColour(selected ? AppColours::primary.withAlpha(0.65f) : AppColours::border);
+    g.drawRoundedRectangle(bounds.reduced(1.0f), Layout::borderRadiusSM, 1.0f);
     
-    // Selection indicator
+    // Selection indicator bar
     if (selected)
     {
-        g.setColour(juce::Colour(0xff2980b9));
-        g.fillRoundedRectangle(bounds.removeFromLeft(4).reduced(0, 2), 2.0f);
+        g.setColour(AppColours::primary);
+        g.fillRoundedRectangle(bounds.withWidth(4.0f).reduced(0.0f, 3.0f), 2.0f);
     }
 
-    // Keep/Favorite mini indicators
-    auto indicatorArea = bounds.removeFromRight(52).reduced(0, 6);
-    if (kept)
+    // Dynamic middle content region between left Play/Stop and right M/S/K/F buttons
+    auto contentArea = getLocalBounds().withTrimmedLeft(102).withTrimmedRight(120);
+
+    // Keep/Favorite mini pills on right edge of content area
+    if (kept || favorite)
     {
-        g.setColour(juce::Colour(0xfff1c40f).withAlpha(0.9f));
-        g.setFont(Layout::fontSizeXS);
-        g.drawText("K", indicatorArea.removeFromLeft(16), juce::Justification::centred);
-    }
-    if (favorite)
-    {
-        g.setColour(juce::Colour(0xfff39c12).withAlpha(0.9f));
-        g.setFont(Layout::fontSizeXS);
-        g.drawText("F", indicatorArea.removeFromLeft(16), juce::Justification::centred);
+        auto indicatorArea = contentArea.removeFromRight(42).reduced(0, 6);
+        g.setFont(juce::Font(11.0f, juce::Font::bold));
+        if (kept)
+        {
+            g.setColour(AppColours::success);
+            g.drawText("K", indicatorArea.removeFromLeft(18), juce::Justification::centred);
+        }
+        if (favorite)
+        {
+            g.setColour(AppColours::warning);
+            g.drawText("F", indicatorArea.removeFromLeft(18), juce::Justification::centred);
+        }
     }
     
     // Take ID
-    g.setColour(muted ? juce::Colours::grey : juce::Colours::white);
-    g.setFont(Layout::fontSizeMD);
-    g.drawText(takeLane.takeId, 98, 0, 120, getHeight(), juce::Justification::centredLeft);
+    const int idWidth = juce::jmin(140, juce::jmax(80, contentArea.getWidth() / 2));
+    auto idArea = contentArea.removeFromLeft(idWidth);
+    g.setColour(muted ? AppColours::textDisabled : AppColours::textPrimary);
+    g.setFont(juce::Font(13.0f, juce::Font::bold));
+    g.drawFittedText(takeLane.takeId, idArea, juce::Justification::centredLeft, 1);
+
+    contentArea.removeFromLeft(6);
     
     // Variation type badge
-    auto badgeBounds = juce::Rectangle<float>(220, (getHeight() - 18) / 2.0f, 70, 18);
-    juce::Colour badgeColour;
+    if (contentArea.getWidth() >= 68)
+    {
+        auto badgeArea = contentArea.removeFromLeft(72);
+        auto badgeBounds = badgeArea.withSizeKeepingCentre(68, 20).toFloat();
+        juce::Colour badgeColour;
+        
+        if (takeLane.variationType == "rhythm")
+            badgeColour = AppColours::error;
+        else if (takeLane.variationType == "pitch")
+            badgeColour = AppColours::primary;
+        else if (takeLane.variationType == "timing")
+            badgeColour = AppColours::success;
+        else
+            badgeColour = AppColours::accent;
+        
+        g.setColour(badgeColour.withAlpha(0.25f));
+        g.fillRoundedRectangle(badgeBounds, 4.0f);
+        g.setColour(badgeColour.withAlpha(0.8f));
+        g.drawRoundedRectangle(badgeBounds, 4.0f, 1.0f);
+        
+        g.setColour(AppColours::textPrimary);
+        g.setFont(juce::Font(11.5f, juce::Font::bold));
+        g.drawText(takeLane.variationType, badgeBounds, juce::Justification::centred);
+
+        contentArea.removeFromLeft(8);
+    }
     
-    if (takeLane.variationType == "rhythm")
-        badgeColour = juce::Colour(0xffe74c3c);
-    else if (takeLane.variationType == "pitch")
-        badgeColour = juce::Colour(0xff3498db);
-    else if (takeLane.variationType == "timing")
-        badgeColour = juce::Colour(0xff2ecc71);
-    else
-        badgeColour = juce::Colour(0xff9b59b6);
-    
-    g.setColour(badgeColour.withAlpha(0.8f));
-    g.fillRoundedRectangle(badgeBounds, 3.0f);
-    
-    g.setColour(juce::Colours::white);
-    g.setFont(Layout::fontSizeXS);
-    g.drawText(takeLane.variationType, badgeBounds, juce::Justification::centred);
-    
-    // Seed (smaller, dimmed)
-    g.setColour(juce::Colours::grey);
-    g.setFont(Layout::fontSizeXS);
-    g.drawText("seed: " + juce::String(takeLane.seed), 295, 0, 90, getHeight(), juce::Justification::centredLeft);
+    // Seed (readable secondary text)
+    if (contentArea.getWidth() >= 60)
+    {
+        g.setColour(AppColours::textSecondary);
+        g.setFont(juce::Font(11.5f));
+        g.drawFittedText("seed: " + juce::String(takeLane.seed), contentArea, juce::Justification::centredLeft, 1);
+    }
 }
 
 void TakeLaneItem::resized()
@@ -237,8 +263,8 @@ TrackTakeLaneContainer::TrackTakeLaneContainer(const juce::String& name)
     : trackName(name)
 {
     headerLabel.setText(trackName.toUpperCase(), juce::dontSendNotification);
-    headerLabel.setFont(juce::Font(Layout::fontSizeLG).boldened());
-    headerLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    headerLabel.setFont(juce::Font(13.0f, juce::Font::bold));
+    headerLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
     addAndMakeVisible(headerLabel);
 }
 
@@ -254,11 +280,13 @@ void TrackTakeLaneContainer::paint(juce::Graphics& g)
     auto bounds = getLocalBounds().toFloat();
     
     // Container background
-    g.setColour(juce::Colour(0xff1e272e).withAlpha(0.5f));
+    g.setColour(AppColours::surface);
     g.fillRoundedRectangle(bounds, Layout::borderRadiusMD);
+    g.setColour(AppColours::border);
+    g.drawRoundedRectangle(bounds.reduced(0.5f), Layout::borderRadiusMD, 1.0f);
     
     // Header separator
-    g.setColour(juce::Colour(0xff3498db).withAlpha(0.3f));
+    g.setColour(AppColours::border.brighter(0.15f));
     g.fillRect(Layout::paddingMD, headerHeight - 1, getWidth() - Layout::paddingMD * 2, 1);
 }
 
@@ -389,44 +417,44 @@ void TrackTakeLaneContainer::handleTakeSelected(const juce::String& takeId, cons
 TakeLanePanel::TakeLanePanel()
 {
     titleLabel.setText("Take Lanes", juce::dontSendNotification);
-    titleLabel.setFont(juce::Font(Layout::fontSizeXL).boldened());
-    titleLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    titleLabel.setFont(juce::Font(18.0f, juce::Font::bold));
+    titleLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
     addAndMakeVisible(titleLabel);
 
     helperLabel.setText("Render sends the current selected-takes comp arrangement only. Commit/Revert affect local comp state only.",
                         juce::dontSendNotification);
-    helperLabel.setFont(juce::Font(Layout::fontSizeSM));
-    helperLabel.setColour(juce::Label::textColourId, juce::Colours::lightgrey.withAlpha(0.9f));
+    helperLabel.setFont(juce::Font(12.0f));
+    helperLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     helperLabel.setJustificationType(juce::Justification::centredLeft);
     helperLabel.setTooltip("Render Current Comp requests a backend render of the current selected-takes arrangement only. Commit/Revert only affect local comp state in the app.");
     addAndMakeVisible(helperLabel);
 
-    statusLabel.setFont(juce::Font(Layout::fontSizeSM, juce::Font::bold));
+    statusLabel.setFont(juce::Font(12.0f, juce::Font::bold));
     statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     statusLabel.setJustificationType(juce::Justification::centredLeft);
     statusLabel.setText("Select takes per track to build the local comp.", juce::dontSendNotification);
     statusLabel.setTooltip("Select takes per track to build the local comp.");
     addAndMakeVisible(statusLabel);
     
-    renderButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff27ae60));
+    renderButton.setColour(juce::TextButton::buttonColourId, AppColours::success);
     renderButton.setTooltip("Render the current selected-takes comp arrangement through the existing backend contract. This is not arbitrary row export.");
     renderButton.onClick = [this]() { handleRenderClicked(); };
     addAndMakeVisible(renderButton);
 
-    commitButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff2980b9));
+    commitButton.setColour(juce::TextButton::buttonColourId, AppColours::primary);
     commitButton.setTooltip("Commit the current local comp state in the app. This does not publish or export audio.");
     commitButton.onClick = [this]() { handleCommitClicked(); };
     addAndMakeVisible(commitButton);
 
-    revertButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff8e44ad));
+    revertButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     revertButton.setTooltip("Revert the local comp state back to the pre-selection notes. This does not undo a backend render/export.");
     revertButton.onClick = [this]() { handleRevertClicked(); };
     addAndMakeVisible(revertButton);
     
     emptyLabel.setText("Generate music with multiple takes to see options here.\nThis panel builds a local comp; Render Current Comp sends only that arrangement.",
                        juce::dontSendNotification);
-    emptyLabel.setFont(Layout::fontSizeMD);
-    emptyLabel.setColour(juce::Label::textColourId, juce::Colours::grey);
+    emptyLabel.setFont(juce::Font(13.5f));
+    emptyLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     emptyLabel.setJustificationType(juce::Justification::centred);
     addAndMakeVisible(emptyLabel);
     
@@ -441,7 +469,13 @@ TakeLanePanel::~TakeLanePanel()
 
 void TakeLanePanel::paint(juce::Graphics& g)
 {
-    g.fillAll(juce::Colour(0xff1a1a2e));
+    g.fillAll(AppColours::background);
+
+    // Header surface & divider
+    g.setColour(AppColours::surface);
+    g.fillRect(0, 0, getWidth(), 78);
+    g.setColour(AppColours::border);
+    g.drawHorizontalLine(78, 0.0f, (float)getWidth());
 }
 
 void TakeLanePanel::resized()
@@ -449,8 +483,8 @@ void TakeLanePanel::resized()
     auto bounds = getLocalBounds();
     
     // Header
-    auto headerBounds = bounds.removeFromTop(68).reduced(Layout::paddingMD, Layout::paddingSM);
-    auto buttonRow = headerBounds.removeFromTop(32);
+    auto headerBounds = bounds.removeFromTop(78).reduced(Layout::paddingMD, Layout::paddingSM);
+    auto buttonRow = headerBounds.removeFromTop(30);
     titleLabel.setBounds(buttonRow.removeFromLeft(180));
     renderButton.setBounds(buttonRow.removeFromRight(180).reduced(0, 1));
     buttonRow.removeFromRight(Layout::paddingSM);
@@ -458,11 +492,12 @@ void TakeLanePanel::resized()
     buttonRow.removeFromRight(Layout::paddingSM);
     commitButton.setBounds(buttonRow.removeFromRight(140).reduced(0, 1));
 
-    helperLabel.setBounds(headerBounds.removeFromTop(14));
+    headerBounds.removeFromTop(4);
+    helperLabel.setBounds(headerBounds.removeFromTop(16));
     statusLabel.setBounds(headerBounds.removeFromTop(16));
     
     // Main content area
-    bounds.reduce(Layout::paddingMD, 0);
+    bounds.reduce(Layout::paddingMD, Layout::paddingSM);
     
     if (trackContainers.isEmpty())
     {

@@ -714,10 +714,10 @@ void TransientShaperPanel::loadFromJSON(const juce::var& json)
 MultibandDynamicsPanel::MultibandDynamicsPanel()
 {
     titleLabel.setFont(juce::Font(16.0f, juce::Font::bold));
-    titleLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    titleLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
     addAndMakeVisible(titleLabel);
     
-    subtitleLabel.setFont(juce::Font(11.0f));
+    subtitleLabel.setFont(juce::Font(12.0f));
     subtitleLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     addAndMakeVisible(subtitleLabel);
     
@@ -728,12 +728,12 @@ MultibandDynamicsPanel::MultibandDynamicsPanel()
     // Crossover sliders
     auto setupCrossSlider = [this](juce::Slider& slider, double min, double max, double def) {
         slider.setSliderStyle(juce::Slider::LinearHorizontal);
-        slider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 55, 18);
+        slider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 58, 20);
         slider.setRange(min, max, 1.0);
         slider.setValue(def);
         slider.setTextValueSuffix(" Hz");
         slider.setSkewFactorFromMidPoint(std::sqrt(min * max));
-        slider.setColour(juce::Slider::trackColourId, AppColours::primary.withAlpha(0.6f));
+        slider.setColour(juce::Slider::trackColourId, AppColours::primary.withAlpha(0.75f));
         slider.setColour(juce::Slider::thumbColourId, AppColours::primaryLight);
         slider.onValueChange = [this]() { if (onSettingsChanged) onSettingsChanged(); };
         addAndMakeVisible(slider);
@@ -770,43 +770,53 @@ void MultibandDynamicsPanel::setupBandControls()
         auto& band = bands[i];
         
         band.nameLabel.setText(bandNames[i], juce::dontSendNotification);
-        band.nameLabel.setFont(juce::Font(11.0f, juce::Font::bold));
+        band.nameLabel.setFont(juce::Font(12.5f, juce::Font::bold));
+        band.nameLabel.setJustificationType(juce::Justification::centred);
         band.nameLabel.setColour(juce::Label::textColourId, bandColours[i]);
         addAndMakeVisible(band.nameLabel);
         
         band.thresholdSlider.setSliderStyle(juce::Slider::LinearVertical);
-        band.thresholdSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 50, 16);
+        band.thresholdSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 52, 18);
         band.thresholdSlider.setRange(-60.0, 0.0, 0.5);
         band.thresholdSlider.setValue(-20.0);
         band.thresholdSlider.setTextValueSuffix(" dB");
-        band.thresholdSlider.setColour(juce::Slider::trackColourId, bandColours[i].withAlpha(0.6f));
+        band.thresholdSlider.setColour(juce::Slider::trackColourId, bandColours[i].withAlpha(0.75f));
+        band.thresholdSlider.setColour(juce::Slider::thumbColourId, bandColours[i]);
+        band.thresholdSlider.setTooltip(bandNames[i] + " Threshold");
         band.thresholdSlider.onValueChange = [this]() { if (onSettingsChanged) onSettingsChanged(); };
         addAndMakeVisible(band.thresholdSlider);
         
         band.ratioSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-        band.ratioSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 40, 14);
+        band.ratioSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 44, 18);
         band.ratioSlider.setRange(1.0, 20.0, 0.1);
         band.ratioSlider.setValue(4.0);
         band.ratioSlider.setColour(juce::Slider::rotarySliderFillColourId, bandColours[i]);
+        band.ratioSlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
+        band.ratioSlider.setTooltip(bandNames[i] + " Compression Ratio");
         band.ratioSlider.onValueChange = [this]() { if (onSettingsChanged) onSettingsChanged(); };
         addAndMakeVisible(band.ratioSlider);
         
         band.gainSlider.setSliderStyle(juce::Slider::LinearVertical);
-        band.gainSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 50, 16);
+        band.gainSlider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 52, 18);
         band.gainSlider.setRange(-12.0, 12.0, 0.1);
         band.gainSlider.setValue(0.0);
         band.gainSlider.setTextValueSuffix(" dB");
-        band.gainSlider.setColour(juce::Slider::trackColourId, bandColours[i].withAlpha(0.6f));
+        band.gainSlider.setColour(juce::Slider::trackColourId, bandColours[i].withAlpha(0.75f));
+        band.gainSlider.setColour(juce::Slider::thumbColourId, bandColours[i]);
+        band.gainSlider.setTooltip(bandNames[i] + " Makeup Gain");
         band.gainSlider.onValueChange = [this]() { if (onSettingsChanged) onSettingsChanged(); };
         addAndMakeVisible(band.gainSlider);
         
-        band.soloButton.setButtonText("S");
+        band.soloButton.setButtonText("Solo");
         band.soloButton.setColour(juce::ToggleButton::textColourId, AppColours::textSecondary);
         band.soloButton.setColour(juce::ToggleButton::tickColourId, AppColours::warning);
+        band.soloButton.onClick = [this]() { if (onSettingsChanged) onSettingsChanged(); };
         addAndMakeVisible(band.soloButton);
         
-        band.bypassButton.setButtonText("B");
+        band.bypassButton.setButtonText("Bypass");
         band.bypassButton.setColour(juce::ToggleButton::textColourId, AppColours::textSecondary);
+        band.bypassButton.setColour(juce::ToggleButton::tickColourId, AppColours::primary);
+        band.bypassButton.onClick = [this]() { if (onSettingsChanged) onSettingsChanged(); };
         addAndMakeVisible(band.bypassButton);
     }
 }
@@ -815,15 +825,28 @@ void MultibandDynamicsPanel::paint(juce::Graphics& g)
 {
     g.fillAll(AppColours::surface);
     
-    // Draw band separators
-    auto bandArea = getLocalBounds().withTrimmedTop(120).withTrimmedBottom(10).reduced(12, 0);
-    int bandWidth = bandArea.getWidth() / 4;
+    // Draw band separators and column captions (Thresh / Ratio / Gain)
+    auto bandArea = getLocalBounds().reduced(12).withTrimmedTop(120);
+    const int bandWidth = bandArea.getWidth() / 4;
     
-    g.setColour(AppColours::border.withAlpha(0.3f));
+    g.setColour(AppColours::border.withAlpha(0.45f));
     for (int i = 1; i < 4; ++i)
     {
         int x = bandArea.getX() + i * bandWidth;
         g.drawVerticalLine(x, (float)bandArea.getY(), (float)bandArea.getBottom());
+    }
+
+    g.setFont(juce::Font(11.0f));
+    g.setColour(AppColours::textSecondary);
+    for (int i = 0; i < 4; ++i)
+    {
+        auto bandBounds = juce::Rectangle<int>(bandArea.getX() + i * bandWidth, bandArea.getY(), bandWidth, bandArea.getHeight()).reduced(6, 0);
+        bandBounds.removeFromTop(24); // nameLabel
+        auto captionRow = bandBounds.removeFromTop(16);
+        const int colW = captionRow.getWidth() / 3;
+        g.drawText("Thresh", captionRow.removeFromLeft(colW), juce::Justification::centred);
+        g.drawText("Ratio", captionRow.removeFromLeft(colW), juce::Justification::centred);
+        g.drawText("Gain", captionRow, juce::Justification::centred);
     }
 }
 
@@ -836,39 +859,45 @@ void MultibandDynamicsPanel::resized()
     bounds.removeFromTop(12);
     
     // Crossover section
-    auto crossSection = bounds.removeFromTop(50);
-    crossLabel.setBounds(crossSection.removeFromTop(18));
+    auto crossSection = bounds.removeFromTop(54);
+    crossLabel.setBounds(crossSection.removeFromTop(20));
     
     auto crossSliders = crossSection;
-    int sliderWidth = (crossSliders.getWidth() - 100) / 3;
+    int sliderWidth = (crossSliders.getWidth() - 120) / 3;
     lowMidSlider.setBounds(crossSliders.removeFromLeft(sliderWidth));
     crossSliders.removeFromLeft(10);
     midHighSlider.setBounds(crossSliders.removeFromLeft(sliderWidth));
     crossSliders.removeFromLeft(10);
     highSlider.setBounds(crossSliders.removeFromLeft(sliderWidth));
-    processingModeCombo.setBounds(crossSliders.reduced(5, 4));
+    processingModeCombo.setBounds(crossSliders.reduced(4, 3));
     
     bounds.removeFromTop(12);
     
     // Band controls
     auto bandArea = bounds;
-    int bandWidth = bandArea.getWidth() / 4;
+    const int bandWidth = bandArea.getWidth() / 4;
     
     for (int i = 0; i < 4; ++i)
     {
         auto& band = bands[i];
-        auto bandBounds = bandArea.removeFromLeft(bandWidth).reduced(4, 0);
+        auto bandBounds = bandArea.removeFromLeft(bandWidth).reduced(6, 0);
         
-        band.nameLabel.setBounds(bandBounds.removeFromTop(20));
+        band.nameLabel.setBounds(bandBounds.removeFromTop(22));
+        bandBounds.removeFromTop(18); // Space for painted Thresh / Ratio / Gain captions
+
+        auto footer = bandBounds.removeFromBottom(26);
+        const int halfFooter = footer.getWidth() / 2;
+        band.soloButton.setBounds(footer.removeFromLeft(halfFooter));
+        band.bypassButton.setBounds(footer);
+        bandBounds.removeFromBottom(4);
         
         auto sliderArea = bandBounds;
-        int sliderCol = sliderArea.getWidth() / 3;
+        const int sliderCol = sliderArea.getWidth() / 3;
         
-        band.thresholdSlider.setBounds(sliderArea.removeFromLeft(sliderCol));
-        band.ratioSlider.setBounds(sliderArea.removeFromLeft(sliderCol).reduced(5));
-        band.gainSlider.setBounds(sliderArea.removeFromLeft(sliderCol));
-        
-        // Solo/Bypass at bottom (would need adjustment)
+        band.thresholdSlider.setBounds(sliderArea.removeFromLeft(sliderCol).reduced(2, 0));
+        band.ratioSlider.setBounds(sliderArea.removeFromLeft(sliderCol).withSizeKeepingCentre(
+            juce::jmin(sliderCol - 6, 72), juce::jmin(sliderArea.getHeight(), 86)));
+        band.gainSlider.setBounds(sliderArea.reduced(2, 0));
     }
 }
 

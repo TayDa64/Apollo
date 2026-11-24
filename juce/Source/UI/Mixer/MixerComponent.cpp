@@ -6,8 +6,8 @@ namespace UI
 {
     MixerComponent::MixerComponent()
     {
-        scopeNoticeLabel.setFont(juce::Font(11.0f));
-        scopeNoticeLabel.setColour(juce::Label::textColourId, AppColours::textSecondary.withAlpha(0.9f));
+        scopeNoticeLabel.setFont(juce::Font(12.0f));
+        scopeNoticeLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
         scopeNoticeLabel.setJustificationType(juce::Justification::centredLeft);
         scopeNoticeLabel.setText("Scope: FX chain affects backend/offline render parity; live MIDI preview stays dry/unmastered.",
                                  juce::dontSendNotification);
@@ -33,14 +33,20 @@ namespace UI
 
     void MixerComponent::paint(juce::Graphics& g)
     {
-        g.fillAll(AppColours::surface.darker(0.15f));
+        g.fillAll(AppColours::background);
+
+        // Top notice bar subtle divider
+        g.setColour(AppColours::surface);
+        g.fillRect(0, 0, getWidth(), 26);
+        g.setColour(AppColours::border);
+        g.drawHorizontalLine(26, 0.0f, (float)getWidth());
         
         // Draw separator line before master strip
         if (masterStrip)
         {
             auto masterBounds = masterStrip->getBounds();
             g.setColour(AppColours::border.brighter(0.2f));
-            g.drawVerticalLine(masterBounds.getX() - 2, 0.0f, (float)getHeight());
+            g.drawVerticalLine(masterBounds.getX() - 2, 26.0f, (float)getHeight());
         }
     }
 
@@ -48,12 +54,12 @@ namespace UI
     {
         auto area = getLocalBounds();
 
-        auto noticeArea = area.removeFromTop(20).reduced(8, 0);
+        auto noticeArea = area.removeFromTop(26).reduced(10, 0);
         scopeNoticeLabel.setBounds(noticeArea);
         area.removeFromTop(4);
         
-        // Reserve space for master strip on the right (80px + 2px separator)
-        static constexpr int masterStripWidth = 82;
+        // Reserve space for master strip on the right (88px + 2px separator)
+        static constexpr int masterStripWidth = 90;
         auto masterArea = area.removeFromRight(masterStripWidth);
         masterArea.removeFromLeft(2); // separator gap
         if (masterStrip)
@@ -65,11 +71,11 @@ namespace UI
         // Update container size
         if (strips.size() > 0)
         {
-            int stripWidth = 80;
+            int stripWidth = 86;
             int totalWidth = strips.size() * stripWidth;
             
             // Ensure minimum height for strips to be usable
-            int minHeight = 280;
+            int minHeight = 300;
             int containerHeight = juce::jmax(minHeight, viewport.getHeight() - 16); // -16 for scrollbar
             
             container.setBounds(0, 0, totalWidth, containerHeight);

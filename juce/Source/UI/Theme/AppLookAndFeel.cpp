@@ -145,56 +145,74 @@ void AppLookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int width
                                      float sliderPos, float minSliderPos, float maxSliderPos,
                                      const juce::Slider::SliderStyle style, juce::Slider& slider)
 {
-    auto trackWidth = juce::jmin(6.0f, slider.isHorizontal() ? (float)height * 0.25f : (float)width * 0.25f);
+    juce::ignoreUnused(minSliderPos, maxSliderPos, style);
+
+    const bool isHoriz = slider.isHorizontal();
+    const float trackWidth = juce::jlimit(4.0f, 6.0f,
+        isHoriz ? (float)height * 0.25f : (float)width * 0.25f);
     
-    juce::Point<float> startPoint(slider.isHorizontal() ? (float)x : (float)x + (float)width * 0.5f,
-                                 slider.isHorizontal() ? (float)y + (float)height * 0.5f : (float)(height + y));
+    const juce::Point<float> startPoint(isHoriz ? (float)x : (float)x + (float)width * 0.5f,
+                                        isHoriz ? (float)y + (float)height * 0.5f : (float)(height + y));
     
-    juce::Point<float> endPoint(slider.isHorizontal() ? (float)(width + x) : startPoint.x,
-                               slider.isHorizontal() ? startPoint.y : (float)y);
+    const juce::Point<float> endPoint(isHoriz ? (float)(width + x) : startPoint.x,
+                                      isHoriz ? startPoint.y : (float)y);
+
+    const float alphaScale = slider.isEnabled() ? 1.0f : 0.4f;
+    const auto bgColour = slider.findColour(juce::Slider::backgroundColourId).withMultipliedAlpha(alphaScale);
+    const auto trackColour = slider.findColour(juce::Slider::trackColourId).withMultipliedAlpha(alphaScale);
+    const auto thumbColour = slider.findColour(juce::Slider::thumbColourId).withMultipliedAlpha(alphaScale);
     
     // Background track
     juce::Path backgroundTrack;
     backgroundTrack.startNewSubPath(startPoint);
     backgroundTrack.lineTo(endPoint);
-    g.setColour(AppColours::surfaceAlt);
+    g.setColour(bgColour);
     g.strokePath(backgroundTrack, { trackWidth, juce::PathStrokeType::curved, juce::PathStrokeType::rounded });
     
     // Value track
     juce::Path valueTrack;
-    juce::Point<float> thumbPoint(slider.isHorizontal() ? sliderPos : ((float)x + (float)width * 0.5f),
-                                 slider.isHorizontal() ? ((float)y + (float)height * 0.5f) : sliderPos);
+    const juce::Point<float> thumbPoint(isHoriz ? sliderPos : ((float)x + (float)width * 0.5f),
+                                        isHoriz ? ((float)y + (float)height * 0.5f) : sliderPos);
     
     valueTrack.startNewSubPath(startPoint);
     valueTrack.lineTo(thumbPoint);
-    g.setColour(AppColours::primary);
+    g.setColour(trackColour);
     g.strokePath(valueTrack, { trackWidth, juce::PathStrokeType::curved, juce::PathStrokeType::rounded });
     
-    // Thumb
-    auto thumbWidth = slider.isHorizontal() ? trackWidth * 2.0f : (float)width;
-    auto thumbHeight = slider.isHorizontal() ? (float)height : trackWidth * 2.0f;
+    // Uniform circular thumb for both horizontal and vertical linear sliders
+    const float maxThumbForBounds = juce::jmax(8.0f, (isHoriz ? (float)height : (float)width) - 2.0f);
+    const float thumbDiameter = juce::jmin(maxThumbForBounds, juce::jlimit(10.0f, 13.0f, trackWidth * 2.2f));
+    const auto thumbBounds = juce::Rectangle<float>(thumbDiameter, thumbDiameter).withCentre(thumbPoint);
     
-    g.setColour(AppColours::primary);
-    g.fillEllipse(juce::Rectangle<float>(thumbWidth, thumbWidth).withCentre(thumbPoint));
+    g.setColour(thumbColour);
+    g.fillEllipse(thumbBounds);
     
-    g.setColour(AppColours::textPrimary);
-    g.drawEllipse(juce::Rectangle<float>(thumbWidth, thumbWidth).withCentre(thumbPoint), 1.0f);
+    g.setColour(AppColours::textPrimary.withMultipliedAlpha(alphaScale));
+    g.drawEllipse(thumbBounds, 1.0f);
 }
 
 void AppLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
                                      float sliderPosProportional, float rotaryStartAngle,
                                      float rotaryEndAngle, juce::Slider& slider)
 {
-    auto radius = (float)juce::jmin(width / 2, height / 2) - 4.0f;
-    auto centreX = (float)x + (float)width * 0.5f;
-    auto centreY = (float)y + (float)height * 0.5f;
-    auto rx = centreX - radius;
-    auto ry = centreY - radius;
-    auto rw = radius * 2.0f;
-    auto angle = rotaryStartAngle + sliderPosProportional * (rotaryEndAngle - rotaryStartAngle);
+    const float radius = juce::jmax(6.0f, (float)juce::jmin(width / 2, height / 2) - 4.0f);
+    const float centreX = (float)x + (float)width * 0.5f;
+    const float centreY = (float)y + (float)height * 0.5f;
+    const float rx = centreX - radius;
+    const float ry = centreY - radius;
+    const float rw = radius * 2.0f;
+    const float angle = rotaryStartAngle + sliderPosProportional * (rotaryEndAngle - rotaryStartAngle);
+
+    const float alphaScale = slider.isEnabled() ? 1.0f : 0.4f;
+    const auto fillColour = slider.isColourSpecified(juce::Slider::rotarySliderFillColourId)
+        ? slider.findColour(juce::Slider::rotarySliderFillColourId)
+        : AppColours::primary;
+    const auto pointerColour = slider.isColourSpecified(juce::Slider::thumbColourId)
+        ? slider.findColour(juce::Slider::thumbColourId)
+        : AppColours::textPrimary;
     
     // Background
-    g.setColour(AppColours::surfaceAlt);
+    g.setColour(AppColours::surfaceAlt.withMultipliedAlpha(alphaScale));
     g.fillEllipse(rx, ry, rw, rw);
     
     // Arc
@@ -202,17 +220,17 @@ void AppLookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int width
     arc.addCentredArc(centreX, centreY, radius - 2.0f, radius - 2.0f, 0.0f,
                      rotaryStartAngle, angle, true);
     
-    g.setColour(AppColours::primary);
+    g.setColour(fillColour.withMultipliedAlpha(alphaScale));
     g.strokePath(arc, juce::PathStrokeType(3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     
     // Pointer
     juce::Path pointer;
-    auto pointerLength = radius * 0.6f;
-    auto pointerThickness = 3.0f;
-    pointer.addRectangle(-pointerThickness * 0.5f, -radius + 4.0f, pointerThickness, pointerLength);
+    const float pointerLength = radius * 0.6f;
+    const float pointerThickness = 2.5f;
+    pointer.addRoundedRectangle(-pointerThickness * 0.5f, -radius + 4.0f, pointerThickness, pointerLength, 1.0f);
     pointer.applyTransform(juce::AffineTransform::rotation(angle).translated(centreX, centreY));
     
-    g.setColour(AppColours::textPrimary);
+    g.setColour(pointerColour.withMultipliedAlpha(alphaScale));
     g.fillPath(pointer);
 }
 

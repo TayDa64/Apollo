@@ -160,26 +160,26 @@ RecentFilesPanel::RecentFilesPanel(AppState& state, mmg::AudioEngine& engine)
       audioEngine(engine)
 {
     // Title
-    titleLabel.setFont(juce::Font(16.0f, juce::Font::bold));
+    titleLabel.setFont(juce::Font(15.0f, juce::Font::bold));
     titleLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
     addAndMakeVisible(titleLabel);
     
     // Refresh button
-    refreshButton.setColour(juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
-    refreshButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    refreshButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    refreshButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     refreshButton.setTooltip("Refresh file list");
     refreshButton.onClick = [this] { refresh(); };
     addAndMakeVisible(refreshButton);
     
     // Open folder button
-    openFolderButton.setColour(juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
-    openFolderButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    openFolderButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    openFolderButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     openFolderButton.setTooltip("Open output folder in Explorer");
     openFolderButton.onClick = [this] { revealInExplorer(); };
     addAndMakeVisible(openFolderButton);
     
     // Delete button
-    deleteButton.setColour(juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
+    deleteButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     deleteButton.setColour(juce::TextButton::textColourOffId, AppColours::error);
     deleteButton.setTooltip("Delete selected file");
     deleteButton.onClick = [this] { deleteSelectedFile(); };
@@ -226,6 +226,10 @@ void RecentFilesPanel::paint(juce::Graphics& g)
     // Border
     g.setColour(AppColours::border);
     g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 8.0f, 1.0f);
+
+    // Subtle header divider
+    g.setColour(AppColours::border.withAlpha(0.75f));
+    g.drawHorizontalLine(44, 12.0f, (float)getWidth() - 12.0f);
 }
 
 void RecentFilesPanel::resized()
@@ -234,16 +238,18 @@ void RecentFilesPanel::resized()
     
     // Header row
     auto headerRow = bounds.removeFromTop(28);
-    titleLabel.setBounds(headerRow.removeFromLeft(120));
     
-    // Buttons on the right
-    deleteButton.setBounds(headerRow.removeFromRight(32).withHeight(24));
+    // Compact action buttons on the right
+    deleteButton.setBounds(headerRow.removeFromRight(36).withSizeKeepingCentre(36, 24));
     headerRow.removeFromRight(4);
-    openFolderButton.setBounds(headerRow.removeFromRight(32).withHeight(24));
+    openFolderButton.setBounds(headerRow.removeFromRight(44).withSizeKeepingCentre(44, 24));
     headerRow.removeFromRight(4);
-    refreshButton.setBounds(headerRow.removeFromRight(32).withHeight(24));
+    refreshButton.setBounds(headerRow.removeFromRight(44).withSizeKeepingCentre(44, 24));
+    headerRow.removeFromRight(6);
+
+    titleLabel.setBounds(headerRow);
     
-    bounds.removeFromTop(8);
+    bounds.removeFromTop(10);
     
     // File list fills remaining space
     fileList->setBounds(bounds);

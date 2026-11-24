@@ -130,9 +130,9 @@ private:
     //==============================================================================
     // UI Components
     juce::Label titleLabel { {}, "Recent Files" };
-    juce::TextButton refreshButton { juce::CharPointer_UTF8("\xe2\x9f\xb3") }; // ⟳ refresh icon
-    juce::TextButton openFolderButton { juce::CharPointer_UTF8("\xf0\x9f\x93\x82") }; // 📂 folder icon
-    juce::TextButton deleteButton { juce::CharPointer_UTF8("\xf0\x9f\x97\x91") }; // 🗑 delete icon
+    juce::TextButton refreshButton { "Sync" };
+    juce::TextButton openFolderButton { "Open" };
+    juce::TextButton deleteButton { "Del" };
     std::unique_ptr<FileListBox> fileList;
     juce::Label emptyLabel { {}, "No files found.\nGenerate some music!" };
     

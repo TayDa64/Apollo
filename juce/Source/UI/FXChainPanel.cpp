@@ -9,8 +9,119 @@
 */
 
 #include "FXChainPanel.h"
+#include "Theme/ColourScheme.h"
 #include "Theme/LayoutConstants.h"
 #include "../Project/ProjectState.h"
+
+namespace
+{
+void drawFXVectorIcon(juce::Graphics& g, const juce::String& type,
+                      juce::Rectangle<float> area, juce::Colour colour)
+{
+    g.setColour(colour);
+    const float cx = area.getCentreX();
+    const float cy = area.getCentreY();
+    const float w = juce::jmin(area.getWidth(), 24.0f);
+    const float h = juce::jmin(area.getHeight(), 16.0f);
+    const float left = cx - w * 0.5f;
+    const float right = cx + w * 0.5f;
+    const float top = cy - h * 0.5f;
+    const float bottom = cy + h * 0.5f;
+
+    juce::Path p;
+    const juce::PathStrokeType stroke(1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
+
+    if (type == "eq" || type == "equalizer")
+    {
+        // Smooth bell/shelf EQ curve
+        p.startNewSubPath(left, cy + h * 0.2f);
+        p.cubicTo(left + w * 0.25f, cy + h * 0.2f, left + w * 0.30f, top, cx, top + h * 0.1f);
+        p.cubicTo(right - w * 0.30f, top, right - w * 0.25f, bottom - h * 0.1f, right, cy);
+        g.strokePath(p, stroke);
+    }
+    else if (type == "compressor" || type == "comp")
+    {
+        // Dynamics knee transfer curve
+        p.startNewSubPath(left, bottom);
+        p.lineTo(cx, cy - h * 0.1f);
+        p.lineTo(right, top + h * 0.15f);
+        g.strokePath(p, stroke);
+        g.fillEllipse(cx - 2.2f, cy - h * 0.1f - 2.2f, 4.4f, 4.4f);
+    }
+    else if (type == "reverb" || type == "rev")
+    {
+        // Concentric acoustic reflections
+        const float r1 = juce::jmin(w, h) * 0.22f;
+        const float r2 = juce::jmin(w, h) * 0.48f;
+        g.fillEllipse(cx - 2.0f, cy - 2.0f, 4.0f, 4.0f);
+        g.drawEllipse(cx - r1, cy - r1, r1 * 2.0f, r1 * 2.0f, 1.4f);
+        g.setColour(colour.withAlpha(0.6f));
+        g.drawEllipse(cx - r2, cy - r2, r2 * 2.0f, r2 * 2.0f, 1.3f);
+    }
+    else if (type == "delay")
+    {
+        // Decaying echo bars
+        const float barW = 2.6f;
+        const float heights[4] = { h, h * 0.72f, h * 0.48f, h * 0.28f };
+        for (int i = 0; i < 4; ++i)
+        {
+            const float bx = left + i * (w - barW) / 3.0f;
+            g.setColour(colour.withAlpha(1.0f - i * 0.18f));
+            g.fillRoundedRectangle(bx, bottom - heights[i], barW, heights[i], 1.0f);
+        }
+    }
+    else if (type == "saturation" || type == "sat" || type == "distortion")
+    {
+        // Soft-clipping S-curve
+        p.startNewSubPath(left, bottom);
+        p.cubicTo(left + w * 0.35f, bottom, left + w * 0.35f, top, right, top);
+        g.strokePath(p, stroke);
+    }
+    else if (type == "limiter")
+    {
+        // Brickwall ceiling line + clipped signal
+        g.setColour(colour.withAlpha(0.55f));
+        g.drawHorizontalLine((int)(top + 1.0f), left, right);
+        g.setColour(colour);
+        p.startNewSubPath(left, bottom);
+        p.lineTo(cx - w * 0.1f, top + 2.0f);
+        p.lineTo(right, top + 2.0f);
+        g.strokePath(p, stroke);
+    }
+    else if (type == "chorus")
+    {
+        // Dual detuned sine waves
+        p.startNewSubPath(left, cy);
+        p.cubicTo(left + w * 0.25f, top, right - w * 0.25f, bottom, right, cy);
+        g.strokePath(p, stroke);
+
+        juce::Path p2;
+        p2.startNewSubPath(left, cy + 2.5f);
+        p2.cubicTo(left + w * 0.25f, top + 2.5f, right - w * 0.25f, bottom + 2.5f, right, cy + 2.5f);
+        g.setColour(colour.withAlpha(0.55f));
+        g.strokePath(p2, stroke);
+    }
+    else if (type == "filter")
+    {
+        // Low-pass filter slope with slight resonance peak
+        p.startNewSubPath(left, cy);
+        p.lineTo(cx - w * 0.08f, cy);
+        p.quadraticTo(cx + w * 0.05f, top, cx + w * 0.16f, cy);
+        p.lineTo(right, bottom);
+        g.strokePath(p, stroke);
+    }
+    else
+    {
+        // Generic FX node diamond
+        p.startNewSubPath(cx, top);
+        p.lineTo(right - w * 0.15f, cy);
+        p.lineTo(cx, bottom);
+        p.lineTo(left + w * 0.15f, cy);
+        p.closeSubPath();
+        g.strokePath(p, stroke);
+    }
+}
+} // namespace
 
 //==============================================================================
 // FXUnitComponent
@@ -76,54 +187,52 @@ juce::String FXUnitComponent::getTypeIcon() const
 void FXUnitComponent::paint(juce::Graphics& g)
 {
     auto bounds = getLocalBounds().reduced(2);
+    auto cardBounds = bounds.toFloat();
     
-    juce::Colour bgColor = getTypeColor();
-    if (!fxUnit.enabled)
-        bgColor = bgColor.withAlpha(0.3f);
+    const juce::Colour accentColour = getTypeColor();
+    const juce::Colour activeAccent = fxUnit.enabled ? accentColour : accentColour.withAlpha(0.35f);
     
-    // Background
-    g.setColour(bgColor.darker(0.3f));
-    g.fillRoundedRectangle(bounds.toFloat(), 8.0f);
-    
-    // Gradient overlay
-    g.setGradientFill(juce::ColourGradient(
-        bgColor.brighter(0.2f), (float)bounds.getX(), (float)bounds.getY(),
-        bgColor.darker(0.2f), (float)bounds.getX(), (float)bounds.getBottom(),
-        false
-    ));
-    g.fillRoundedRectangle(bounds.reduced(1).toFloat(), 7.0f);
-    
-    // Selection border
+    // Dark card background with subtle type-color tint
+    g.setColour(fxUnit.enabled ? AppColours::surfaceAlt.interpolatedWith(accentColour, 0.14f)
+                               : AppColours::surface.darker(0.15f));
+    g.fillRoundedRectangle(cardBounds, 6.0f);
+
+    // Colored top accent bar
+    g.setColour(activeAccent);
+    g.fillRoundedRectangle(cardBounds.getX() + 1.0f, cardBounds.getY() + 1.0f,
+                           cardBounds.getWidth() - 2.0f, 3.5f, 2.0f);
+
+    // Card border / selection ring
     if (selected)
     {
-        g.setColour(juce::Colours::white);
-        g.drawRoundedRectangle(bounds.toFloat(), 8.0f, 2.0f);
+        g.setColour(AppColours::textPrimary);
+        g.drawRoundedRectangle(cardBounds.reduced(0.5f), 6.0f, 1.8f);
+    }
+    else
+    {
+        g.setColour(fxUnit.enabled ? activeAccent.withAlpha(0.45f) : AppColours::border);
+        g.drawRoundedRectangle(cardBounds.reduced(0.5f), 6.0f, 1.0f);
     }
     
     // Draw drag hover indicator
     if (dragHover)
     {
-        g.setColour(juce::Colours::cyan);
+        g.setColour(AppColours::primaryLight);
         if (dragHoverLeft)
-        {
-            // Draw indicator on left side
             g.fillRect(bounds.getX() - 4, bounds.getY(), 4, bounds.getHeight());
-        }
         else
-        {
-            // Draw indicator on right side  
             g.fillRect(bounds.getRight(), bounds.getY(), 4, bounds.getHeight());
-        }
     }
     
-    // Icon
-    g.setColour(fxUnit.enabled ? juce::Colours::white : juce::Colours::grey);
-    g.setFont(20.0f);
-    g.drawText(getTypeIcon(), bounds.removeFromTop(30), juce::Justification::centred);
+    // Content region above enable toggle button
+    auto contentBounds = bounds.withTrimmedTop(5).withTrimmedBottom(20);
+    auto iconBounds = contentBounds.removeFromTop(juce::jmax(18, contentBounds.getHeight() / 2)).toFloat().reduced(4.0f, 2.0f);
+    drawFXVectorIcon(g, fxUnit.type, iconBounds, fxUnit.enabled ? accentColour.brighter(0.25f) : AppColours::textDisabled);
     
     // Name
-    g.setFont(11.0f);
-    g.drawText(fxUnit.displayName, bounds.reduced(2, 0), juce::Justification::centred);
+    g.setColour(fxUnit.enabled ? AppColours::textPrimary : AppColours::textDisabled);
+    g.setFont(juce::Font(11.5f, juce::Font::bold));
+    g.drawFittedText(fxUnit.displayName, contentBounds.reduced(2, 0), juce::Justification::centred, 1);
 }
 
 void FXUnitComponent::resized()
@@ -240,10 +349,11 @@ void FXUnitComponent::setDragHover(bool hover, bool isLeft)
 FXChainStrip::FXChainStrip()
 {
     busLabel.setFont(juce::Font(13.0f, juce::Font::bold));
-    busLabel.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
+    busLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
     addAndMakeVisible(busLabel);
     
-    addButton.setColour(juce::TextButton::buttonColourId, juce::Colour(60, 60, 70));
+    addButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    addButton.setTooltip("Add effect to this bus");
     addButton.onClick = [this]() {
         // Show FX selection menu
         juce::PopupMenu menu;
@@ -256,9 +366,10 @@ FXChainStrip::FXChainStrip()
         menu.addItem(7, "Chorus");
         menu.addItem(8, "Filter");
         
-        menu.showMenuAsync(juce::PopupMenu::Options(),
-            [this](int result) {
-                if (result > 0)
+        juce::Component::SafePointer<FXChainStrip> safeThis(this);
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&addButton),
+            [safeThis](int result) {
+                if (safeThis != nullptr && result > 0)
                 {
                     FXUnit newUnit;
                     newUnit.id = juce::Uuid().toString();
@@ -275,7 +386,7 @@ FXChainStrip::FXChainStrip()
                         case 8: newUnit.type = "filter"; newUnit.displayName = "Filter"; break;
                     }
                     
-                    addFXUnit(newUnit);
+                    safeThis->addFXUnit(newUnit);
                 }
             });
     };
@@ -289,13 +400,15 @@ void FXChainStrip::paint(juce::Graphics& g)
     auto bounds = getLocalBounds();
     
     // Background
-    g.setColour(juce::Colour(35, 35, 40));
-    g.fillRoundedRectangle(bounds.toFloat(), 4.0f);
+    g.setColour(AppColours::surface);
+    g.fillRoundedRectangle(bounds.toFloat(), 6.0f);
+    g.setColour(AppColours::border);
+    g.drawRoundedRectangle(bounds.toFloat().reduced(0.5f), 6.0f, 1.0f);
     
     // Draw connection lines between FX units
     if (fxUnits.size() > 1)
     {
-        g.setColour(juce::Colour(80, 80, 90));
+        g.setColour(AppColours::textSecondary.withAlpha(0.6f));
         
         auto chainBounds = bounds;
         chainBounds.removeFromLeft(70);  // Bus label
@@ -311,7 +424,7 @@ void FXChainStrip::paint(juce::Graphics& g)
             int x2 = x1 + spacing;
             
             // Arrow line
-            g.drawArrow(juce::Line<float>((float)x1, (float)y, (float)x2, (float)y), 2.0f, 8.0f, 6.0f);
+            g.drawArrow(juce::Line<float>((float)x1, (float)y, (float)x2, (float)y), 1.8f, 7.0f, 5.5f);
         }
     }
     
@@ -326,7 +439,7 @@ void FXChainStrip::paint(juce::Graphics& g)
         int spacing = 15;
         int x = chainBounds.getX() + (int)fxUnits.size() * (unitWidth + spacing);
         
-        g.setColour(juce::Colours::cyan);
+        g.setColour(AppColours::primaryLight);
         g.fillRect(x, bounds.getY() + 5, 4, bounds.getHeight() - 10);
     }
 }
@@ -604,7 +717,7 @@ void FXChainStrip::clearDragHovers()
 FXParameterPanel::FXParameterPanel()
 {
     titleLabel.setFont(juce::Font(14.0f, juce::Font::bold));
-    titleLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    titleLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
     titleLabel.setText("Select an effect to edit", juce::dontSendNotification);
     addAndMakeVisible(titleLabel);
 }
@@ -613,12 +726,12 @@ void FXParameterPanel::paint(juce::Graphics& g)
 {
     auto bounds = getLocalBounds();
     
-    g.setColour(juce::Colour(30, 30, 35));
+    g.setColour(AppColours::surface);
     g.fillRoundedRectangle(bounds.toFloat(), 4.0f);
     
     // Top border
-    g.setColour(juce::Colour(50, 50, 60));
-    g.drawLine(0, 0, getWidth(), 0, 1.0f);
+    g.setColour(AppColours::border);
+    g.drawLine(0.0f, 0.5f, (float)getWidth(), 0.5f, 1.0f);
 }
 
 void FXParameterPanel::resized()
@@ -775,8 +888,8 @@ void FXParameterPanel::updateSliders()
 FXChainPanel::FXChainPanel()
 {
     titleLabel.setText("FX Chain", juce::dontSendNotification);
-    titleLabel.setFont(juce::Font(16.0f, juce::Font::bold));
-    titleLabel.setColour(juce::Label::textColourId, juce::Colours::white);
+    titleLabel.setFont(juce::Font(18.0f, juce::Font::bold));
+    titleLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
     
     presetComboBox.setTextWhenNothingSelected("Select Preset...");
     presetComboBox.onChange = [this]() {
@@ -785,14 +898,14 @@ FXChainPanel::FXChainPanel()
             loadPreset(availablePresets[idx]);
     };
     
-    resetButton.setColour(juce::TextButton::buttonColourId, juce::Colour(80, 50, 50));
+    resetButton.setColour(juce::TextButton::buttonColourId, AppColours::error.withAlpha(0.75f));
     resetButton.onClick = [this]() { resetToDefault(); };
     
-    copyButton.setColour(juce::TextButton::buttonColourId, juce::Colour(50, 70, 80));
+    copyButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     copyButton.setTooltip("Copy current FX chain to clipboard");
     copyButton.onClick = [this]() { copyChainToClipboard(); };
     
-    pasteButton.setColour(juce::TextButton::buttonColourId, juce::Colour(50, 80, 70));
+    pasteButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     pasteButton.setTooltip("Paste FX chain from clipboard");
     pasteButton.onClick = [this]() { pasteChainFromClipboard(); };
     pasteButton.setEnabled(false);  // Disabled until something is copied
@@ -830,11 +943,13 @@ FXChainPanel::~FXChainPanel() {}
 
 void FXChainPanel::paint(juce::Graphics& g)
 {
-    g.fillAll(juce::Colour(25, 25, 30));
+    g.fillAll(AppColours::background);
     
-    // Header background
-    g.setColour(juce::Colour(35, 35, 40));
-    g.fillRect(0, 0, getWidth(), 40);
+    // Header background + subtle bottom divider
+    g.setColour(AppColours::surface);
+    g.fillRect(0, 0, getWidth(), 48);
+    g.setColour(AppColours::border);
+    g.drawHorizontalLine(48, 0.0f, (float)getWidth());
 }
 
 void FXChainPanel::resized()
@@ -842,15 +957,15 @@ void FXChainPanel::resized()
     auto bounds = getLocalBounds();
     
     // Header using FlexBox for responsive layout
-    auto header = bounds.removeFromTop(40).reduced(Layout::paddingMD, Layout::paddingSM);
+    auto header = bounds.removeFromTop(48).reduced(Layout::paddingMD, Layout::paddingSM);
     
     juce::FlexBox headerFlex = Layout::createRowFlex(juce::FlexBox::JustifyContent::spaceBetween);
-    headerFlex.items.add(juce::FlexItem(titleLabel).withWidth(80.0f).withHeight(30.0f));
+    headerFlex.items.add(juce::FlexItem(titleLabel).withWidth(110.0f).withHeight(30.0f));
     headerFlex.items.add(juce::FlexItem().withFlex(1.0f));  // Spacer
-    headerFlex.items.add(juce::FlexItem(presetComboBox).withWidth(140.0f).withHeight(30.0f).withMargin({0, Layout::paddingSM, 0, 0}));
-    headerFlex.items.add(juce::FlexItem(copyButton).withWidth(50.0f).withHeight(30.0f).withMargin({0, Layout::paddingSM, 0, Layout::paddingSM}));
-    headerFlex.items.add(juce::FlexItem(pasteButton).withWidth(50.0f).withHeight(30.0f).withMargin({0, Layout::paddingSM, 0, 0}));
-    headerFlex.items.add(juce::FlexItem(resetButton).withWidth(50.0f).withHeight(30.0f));
+    headerFlex.items.add(juce::FlexItem(presetComboBox).withWidth(160.0f).withHeight(30.0f).withMargin({0, Layout::paddingSM, 0, 0}));
+    headerFlex.items.add(juce::FlexItem(copyButton).withWidth(56.0f).withHeight(30.0f).withMargin({0, Layout::paddingSM, 0, Layout::paddingSM}));
+    headerFlex.items.add(juce::FlexItem(pasteButton).withWidth(56.0f).withHeight(30.0f).withMargin({0, Layout::paddingSM, 0, 0}));
+    headerFlex.items.add(juce::FlexItem(resetButton).withWidth(56.0f).withHeight(30.0f));
     headerFlex.performLayout(header);
     
     // Parameter panel (bottom) - adaptive height

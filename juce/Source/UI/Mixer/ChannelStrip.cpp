@@ -17,9 +17,10 @@ namespace UI
         volumeSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
         volumeSlider.setRange(0.0, 1.0); // Linear gain for now
         volumeSlider.setValue(0.8);
-        volumeSlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
-        volumeSlider.setColour(juce::Slider::trackColourId, AppColours::primary.withAlpha(0.8f));
-        volumeSlider.setColour(juce::Slider::backgroundColourId, AppColours::surface.darker(0.25f));
+        volumeSlider.setColour(juce::Slider::thumbColourId, AppColours::primary);
+        volumeSlider.setColour(juce::Slider::trackColourId, AppColours::primary.withAlpha(0.85f));
+        volumeSlider.setColour(juce::Slider::backgroundColourId, AppColours::surfaceAlt);
+        volumeSlider.setTooltip("Channel Volume");
         addAndMakeVisible(volumeSlider);
 
         // Pan
@@ -86,8 +87,9 @@ namespace UI
         
         // Separator lines
         g.setColour(AppColours::border.withAlpha(0.6f));
-        // Line below width
-        g.drawHorizontalLine(89, 5.0f, (float)getWidth() - 5.0f);
+        const int sepY = muteButton.getBottom() + 4;
+        if (sepY > 10 && sepY < getHeight() - 30)
+            g.drawHorizontalLine(sepY, 5.0f, (float)getWidth() - 5.0f);
         // Line above name
         g.drawHorizontalLine(getHeight() - 25, 5.0f, (float)getWidth() - 5.0f);
     }

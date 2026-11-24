@@ -252,8 +252,8 @@ void TransportComponent::setupLabels()
     setStatusText("Ready", AppColours::textSecondary);
     addAndMakeVisible(statusLabel);
 
-    capabilityLabel.setFont(juce::Font(10.0f));
-    capabilityLabel.setColour(juce::Label::textColourId, AppColours::textSecondary.withAlpha(0.9f));
+    capabilityLabel.setFont(juce::Font(11.0f));
+    capabilityLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     capabilityLabel.setJustificationType(juce::Justification::centredLeft);
     capabilityLabel.setText(getCapabilityHelperText(), juce::dontSendNotification);
     capabilityLabel.setTooltip(buildStatusTooltip("Playback scope reference"));
@@ -300,7 +300,7 @@ void TransportComponent::paint(juce::Graphics& g)
 void TransportComponent::resized()
 {
     auto bounds = getLocalBounds().reduced(Layout::paddingMD, 2);
-    auto helperArea = bounds.removeFromBottom(12);
+    auto helperArea = bounds.removeFromBottom(14);
     capabilityLabel.setBounds(helperArea);
 
     const int buttonHeight = Layout::buttonHeightMD;
@@ -321,12 +321,12 @@ void TransportComponent::resized()
     leftFlex.items.add(juce::FlexItem().withWidth(8.0f));
     leftFlex.items.add(juce::FlexItem(loadMidiButton).withWidth(70.0f).withHeight((float)buttonHeight));
     leftFlex.items.add(juce::FlexItem().withWidth(4.0f));
-    leftFlex.items.add(juce::FlexItem(audioSettingsButton).withWidth(30.0f).withHeight((float)buttonHeight));
-    leftFlex.items.add(juce::FlexItem().withWidth(12.0f));  // Larger gap before Tools
+    leftFlex.items.add(juce::FlexItem(audioSettingsButton).withWidth(52.0f).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem().withWidth(10.0f));  // Larger gap before Tools
     leftFlex.items.add(juce::FlexItem(toolsButton).withWidth(60.0f).withHeight((float)buttonHeight));  // Tools dropdown
     
-    // Calculate left section width (increased to accommodate Tools)
-    int leftSectionWidth = juce::jmin(440, bounds.getWidth() / 2);
+    // Calculate left section width (increased to accommodate Audio + Tools)
+    int leftSectionWidth = juce::jmin(462, bounds.getWidth() / 2);
     auto leftSection = bounds.removeFromLeft(leftSectionWidth);
     leftFlex.performLayout(leftSection.withY(centerY).withHeight(buttonHeight));
     
