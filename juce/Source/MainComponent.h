@@ -139,6 +139,7 @@ public:
     //==============================================================================
     // FXChainPanel::Listener
     void fxChainChanged(FXChainPanel* panel) override;
+    void fxChainPopOutRequested(bool shouldPopOut) override;
     
     //==============================================================================
     // ExpansionBrowserPanel::Listener
@@ -236,6 +237,8 @@ private:
     // Floating windows for Instruments and Expansions (MPC-style)
     std::unique_ptr<FloatingToolWindow> instrumentsWindow;
     std::unique_ptr<FloatingToolWindow> expansionsWindow;
+    std::unique_ptr<FloatingToolWindow> fxChainWindow;
+    bool fxChainPoppedOut = false;
     std::unique_ptr<ControlsWindow> controlsWindow;
     std::unique_ptr<FloatingToolWindow> masteringWindow;  // Mastering Suite floating window
     std::unique_ptr<MasteringSuitePanel> masteringSuitePanel;

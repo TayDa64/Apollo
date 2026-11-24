@@ -1354,6 +1354,9 @@ MainComponent::~MainComponent()
     if (instrumentBrowser)
         instrumentBrowser->removeListener(this);
     
+    if (fxChainWindow)
+        fxChainWindow.reset();
+
     if (fxChainPanel)
         fxChainPanel->removeListener(this);
     
@@ -1827,9 +1830,18 @@ void MainComponent::showToolWindow(int toolId)
             break;
         }
         
-        case 2: // FX Chain - bottom panel
+        case 2: // FX Chain - bottom drawer (or floating when popped out)
         {
-            if (currentBottomTool == 2 && bottomPanelVisible)
+            if (fxChainPoppedOut && fxChainWindow)
+            {
+                if (fxChainWindow->isVisible())
+                    fxChainWindow->toFront(true);
+                else
+                    fxChainWindow->present(920, 520, this);
+                if (fxChainPanel)
+                    fxChainPanel->refreshTracksFromProjectState();
+            }
+            else if (currentBottomTool == 2 && bottomPanelVisible)
             {
                 hideBottomPanel();
             }
@@ -1837,7 +1849,11 @@ void MainComponent::showToolWindow(int toolId)
             {
                 bottomPanelVisible = true;
                 currentBottomTool = 2;
-                if (fxChainPanel) fxChainPanel->setVisible(true);
+                if (fxChainPanel)
+                {
+                    fxChainPanel->refreshTracksFromProjectState();
+                    fxChainPanel->setVisible(true);
+                }
                 if (mixerComponent) mixerComponent->setVisible(false);
                 if (takeLanePanel) takeLanePanel->setVisible(false);
                 resized();
@@ -1886,7 +1902,7 @@ void MainComponent::showToolWindow(int toolId)
             {
                 bottomPanelVisible = true;
                 currentBottomTool = 4;
-                if (fxChainPanel) fxChainPanel->setVisible(false);
+                if (fxChainPanel && !fxChainPoppedOut) fxChainPanel->setVisible(false);
                 if (mixerComponent) mixerComponent->setVisible(true);
                 if (takeLanePanel) takeLanePanel->setVisible(false);
                 resized();
@@ -1904,7 +1920,7 @@ void MainComponent::showToolWindow(int toolId)
             {
                 bottomPanelVisible = true;
                 currentBottomTool = 5;
-                if (fxChainPanel) fxChainPanel->setVisible(false);
+                if (fxChainPanel && !fxChainPoppedOut) fxChainPanel->setVisible(false);
                 if (mixerComponent) mixerComponent->setVisible(false);
                 if (takeLanePanel) takeLanePanel->setVisible(true);
                 resized();
@@ -2409,10 +2425,13 @@ void MainComponent::resized()
     if (bottomPanelVisible)
     {
         int bottomPanelHeight = Layout::getAdaptiveBottomPanelHeight(contentArea.getHeight());
+        if (currentBottomTool == 2 && !fxChainPoppedOut)
+            bottomPanelHeight = juce::jlimit(268, juce::jmax(280, (contentArea.getHeight() * 46) / 100), 300);
+
         bottomPanelArea = contentArea.removeFromBottom(bottomPanelHeight);
         contentArea.removeFromBottom(adaptivePadding);
         
-        if (fxChainPanel && currentBottomTool == 2)
+        if (fxChainPanel && currentBottomTool == 2 && !fxChainPoppedOut)
             fxChainPanel->setBounds(bottomPanelArea);
         if (mixerComponent && currentBottomTool == 4)
             mixerComponent->setBounds(bottomPanelArea);
@@ -3816,6 +3835,68 @@ void MainComponent::fxChainChanged(FXChainPanel* panel)
     }
     
     repaint();
+}
+
+void MainComponent::fxChainPopOutRequested(bool shouldPopOut)
+{
+    if (!fxChainPanel || shouldPopOut == fxChainPoppedOut)
+        return;
+
+    if (shouldPopOut)
+    {
+        removeChildComponent(fxChainPanel.get());
+        fxChainPoppedOut = true;
+        fxChainPanel->setPoppedOutState(true);
+
+        if (currentBottomTool == 2 && bottomPanelVisible)
+        {
+            bottomPanelVisible = false;
+            currentBottomTool = 0;
+        }
+
+        if (!fxChainWindow)
+        {
+            fxChainWindow = std::make_unique<FloatingToolWindow>(
+                "FX Chain Rack",
+                AppColours::background,
+                fxChainPanel.get());
+
+            juce::Component::SafePointer<MainComponent> safeThis(this);
+            fxChainWindow->onWindowClosed = [safeThis]() {
+                if (safeThis != nullptr && safeThis->fxChainPoppedOut)
+                    safeThis->fxChainPopOutRequested(false);
+            };
+        }
+        else
+        {
+            fxChainPanel->setVisible(true);
+            fxChainWindow->setContentNonOwned(fxChainPanel.get(), false);
+        }
+
+        fxChainPanel->refreshTracksFromProjectState();
+        fxChainWindow->present(920, 520, this);
+        resized();
+    }
+    else
+    {
+        if (fxChainWindow)
+        {
+            fxChainWindow->setVisible(false);
+            fxChainWindow->clearContentComponent();
+        }
+
+        fxChainPoppedOut = false;
+        fxChainPanel->setPoppedOutState(false);
+        addChildComponent(*fxChainPanel);
+
+        bottomPanelVisible = true;
+        currentBottomTool = 2;
+        fxChainPanel->refreshTracksFromProjectState();
+        fxChainPanel->setVisible(true);
+        if (mixerComponent) mixerComponent->setVisible(false);
+        if (takeLanePanel) takeLanePanel->setVisible(false);
+        resized();
+    }
 }
 
 //==============================================================================

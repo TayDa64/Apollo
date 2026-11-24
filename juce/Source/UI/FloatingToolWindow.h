@@ -27,6 +27,8 @@ public:
 
     void closeButtonPressed() override;
 
+    std::function<void()> onWindowClosed;
+
 private:
     bool hasBeenPresented = false;
 };

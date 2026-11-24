@@ -108,4 +108,6 @@ void FloatingToolWindow::closeButtonPressed()
 {
     // Graceful exit: hide the tool window, keep app running.
     setVisible(false);
+    if (onWindowClosed)
+        onWindowClosed();
 }

@@ -3,8 +3,11 @@
 
     FXChainPanel.h
     
-    Visual FX chain editor with genre-aware presets.
-    Part of NB Phase 2: JUCE Framework & UI Standardization.
+    Pro DAW FX Chain Rack with:
+    - Left Bus/Track selector sidebar (Master, Drums, Bass, Melodic + synced Arrange Tracks)
+    - Focused horizontal drag-and-drop FX rack with vector icons, bypass & delete
+    - Pro rotary knob inspector + interactive live DSP curve visualizer (EQ, Comp, Sat, etc.)
+    - Per-track FX persistence via ProjectState and Dock / Pop-Out toggle
 
   ==============================================================================
 */
@@ -12,6 +15,8 @@
 #pragma once
 
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <map>
+#include <vector>
 
 // Forward declaration
 namespace Project { class ProjectState; }
@@ -34,7 +39,9 @@ struct FXUnit
     {
         FXUnit fx;
         fx.id = json.getProperty("id", "").toString();
-        fx.type = json.getProperty("type", "").toString();
+        if (fx.id.isEmpty())
+            fx.id = juce::Uuid().toString();
+        fx.type = json.getProperty("type", "").toString().toLowerCase();
         fx.displayName = json.getProperty("display_name", fx.type).toString();
         fx.enabled = json.getProperty("enabled", true);
         
@@ -72,10 +79,9 @@ struct FXUnit
 struct FXChainPreset
 {
     juce::String name;
-    juce::String bus;  // "master", "drums", "bass", "melodic"
+    juce::String bus;
     juce::Array<FXUnit> chain;
     
-    /** Parse from JSON */
     static FXChainPreset fromJSON(const juce::var& json)
     {
         FXChainPreset preset;
@@ -94,8 +100,8 @@ struct FXChainPreset
 
 //==============================================================================
 /**
-    Visual component for a single FX unit in the chain.
-    Supports drag-and-drop for reordering.
+    Visual card for a single FX unit in the focused horizontal rack.
+    Supports drag-and-drop reordering, bypass LED toggle, delete (x), and context menu.
 */
 class FXUnitComponent : public juce::Component,
                          public juce::DragAndDropTarget
@@ -117,6 +123,7 @@ public:
     
     const FXUnit& getFXUnit() const { return fxUnit; }
     void setFXUnit(const FXUnit& unit);
+    void setParameter(const juce::String& paramName, float value);
     
     void setSelected(bool selected);
     bool isSelected() const { return selected; }
@@ -136,6 +143,8 @@ public:
         virtual void fxUnitToggled(FXUnitComponent* unit, bool enabled) = 0;
         virtual void fxUnitDragStarted(FXUnitComponent* unit) = 0;
         virtual void fxUnitDropped(FXUnitComponent* source, FXUnitComponent* target, bool dropLeft) = 0;
+        virtual void fxUnitRemoveRequested(FXUnitComponent* unit) { juce::ignoreUnused(unit); }
+        virtual void fxUnitDuplicateRequested(FXUnitComponent* unit) { juce::ignoreUnused(unit); }
     };
     
     void setListener(Listener* l) { listener = l; }
@@ -147,18 +156,19 @@ private:
     FXUnit fxUnit;
     bool selected = false;
     bool dragHover = false;
-    bool dragHoverLeft = false;  // True if hovering left side, false for right
+    bool dragHoverLeft = false;
     Listener* listener = nullptr;
     
-    juce::ToggleButton enableButton;
+    juce::TextButton bypassButton { "ON" };
+    juce::TextButton removeButton { "x" };
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(FXUnitComponent)
 };
 
 //==============================================================================
 /**
-    FX chain strip showing a horizontal chain of effects.
-    Supports drag-and-drop reordering of FX units.
+    Focused horizontal FX chain strip supporting drag-and-drop reordering,
+    horizontal scrolling, and adding/removing/duplicating effects.
 */
 class FXChainStrip : public juce::Component,
                       public FXUnitComponent::Listener,
@@ -179,25 +189,24 @@ public:
     void itemDragExit(const juce::DragAndDropTarget::SourceDetails& details) override;
     void itemDropped(const juce::DragAndDropTarget::SourceDetails& details) override;
     
-    void setChain(const juce::Array<FXUnit>& chain);
+    void setChain(const juce::Array<FXUnit>& chain, bool notify = true);
     void addFXUnit(const FXUnit& unit);
     void insertFXUnit(const FXUnit& unit, int index);
     void removeFXUnit(int index);
     void removeFXUnitById(const juce::String& id);
     void clearChain();
     void moveUnit(int fromIndex, int toIndex);
+    bool updateUnitParameter(const juce::String& fxId, const juce::String& paramName, float value);
+    void selectFirstUnit();
+    void clearSelection();
     
     void setBusName(const juce::String& name);
     juce::String getBusName() const { return busName; }
     
-    /** Get the current chain */
     juce::Array<FXUnit> getChain() const;
-    
-    /** Get index of unit in chain */
     int getIndexOfUnit(FXUnitComponent* unit) const;
-    
-    /** Get unit at index */
     FXUnitComponent* getUnitAtIndex(int index) const;
+    FXUnitComponent* getSelectedUnit() const { return selectedUnit; }
     
     /** Listener for chain changes */
     class Listener
@@ -212,11 +221,12 @@ public:
     void removeListener(Listener* l) { listeners.remove(l); }
     
 private:
-    // FXUnitComponent::Listener implementation
     void fxUnitClicked(FXUnitComponent* unit) override;
     void fxUnitToggled(FXUnitComponent* unit, bool enabled) override;
     void fxUnitDragStarted(FXUnitComponent* unit) override;
     void fxUnitDropped(FXUnitComponent* source, FXUnitComponent* target, bool dropLeft) override;
+    void fxUnitRemoveRequested(FXUnitComponent* unit) override;
+    void fxUnitDuplicateRequested(FXUnitComponent* unit) override;
     
     void updateLayout();
     void clearDragHovers();
@@ -225,12 +235,11 @@ private:
     juce::OwnedArray<FXUnitComponent> fxUnits;
     FXUnitComponent* selectedUnit = nullptr;
     
-    // Drag state
     bool dragHoverAtEnd = false;
-    int dropIndicatorIndex = -1;  // Index where drop indicator is shown
+    int dropIndicatorIndex = -1;
     
     juce::Label busLabel;
-    juce::TextButton addButton { "+" };
+    juce::TextButton addButton { "+ Add FX" };
     
     juce::ListenerList<Listener> listeners;
     
@@ -239,7 +248,8 @@ private:
 
 //==============================================================================
 /**
-    FX parameter editor panel for the selected effect.
+    Pro FX parameter inspector featuring rotary knobs with formatted unit readouts
+    and an interactive live DSP curve visualizer (EQ, Compressor, Saturation, etc.).
 */
 class FXParameterPanel : public juce::Component
 {
@@ -266,14 +276,33 @@ public:
     void removeListener(Listener* l) { listeners.remove(l); }
     
 private:
-    void updateSliders();
+    struct ParamSpec
+    {
+        juce::String displayLabel;
+        juce::String paramKey;
+        juce::String suffix;
+        float minVal = 0.0f;
+        float maxVal = 1.0f;
+        float defaultVal = 0.5f;
+        int decimals = 1;
+    };
+
+    void updateControls();
+    void paintCurveVisualizer(juce::Graphics& g, juce::Rectangle<float> area) const;
+    float getParamValue(const juce::String& key, float fallback) const;
+    juce::Colour getActiveAccentColour() const;
+    static juce::String formatParamValue(float val, const ParamSpec& spec);
     
     FXUnit currentUnit;
     bool hasUnit = false;
     
     juce::Label titleLabel;
-    juce::OwnedArray<juce::Slider> sliders;
-    juce::OwnedArray<juce::Label> labels;
+    juce::Label subtitleLabel;
+    juce::Rectangle<float> visualizerBounds;
+    std::vector<ParamSpec> paramSpecs;
+    juce::OwnedArray<juce::Slider> knobs;
+    juce::OwnedArray<juce::Label> nameLabels;
+    juce::OwnedArray<juce::Label> valueLabels;
     
     juce::ListenerList<Listener> listeners;
     
@@ -282,32 +311,16 @@ private:
 
 //==============================================================================
 /**
-    Main FX Chain Panel with multiple bus strips and genre presets.
-    
-    Layout:
-    ┌─────────────────────────────────────────────────────────────┐
-    │ FX Chain                      [Genre Preset ▼] [Reset]      │
-    ├─────────────────────────────────────────────────────────────┤
-    │ Master: [EQ]──>[Comp]──>[Sat]──>[Limiter]     [+]           │
-    │ ─────────────────────────────────────────────────────────── │
-    │ Drums:  [EQ]──>[Comp]──>[Sat]                 [+]           │
-    │ ─────────────────────────────────────────────────────────── │
-    │ Bass:   [EQ]──>[Comp]                         [+]           │
-    │ ─────────────────────────────────────────────────────────── │
-    │ Melodic:[EQ]──>[Rev]──>[Delay]                [+]           │
-    ├─────────────────────────────────────────────────────────────┤
-    │ Selected: Compressor                                        │
-    │ ┌─────────────────────────────────────────────────────────┐ │
-    │ │ Threshold: [=======|===] -12dB                          │ │
-    │ │ Ratio:     [====|======] 4:1                            │ │
-    │ │ Attack:    [==|========] 10ms                           │ │
-    │ │ Release:   [=====|=====] 100ms                          │ │
-    │ └─────────────────────────────────────────────────────────┘ │
-    └─────────────────────────────────────────────────────────────┘
+    Main Pro FX Chain Panel:
+    - Left Bus & Track selector sidebar with active FX count badges
+    - Focused horizontal FX rack strip for the active bus or track
+    - Pro rotary knob + live DSP curve inspector
+    - Genre presets, Copy/Paste/Reset, and Dock / Pop-Out toggle
 */
 class FXChainPanel : public juce::Component,
                       public FXChainStrip::Listener,
-                      public FXParameterPanel::Listener
+                      public FXParameterPanel::Listener,
+                      public juce::ValueTree::Listener
 {
 public:
     FXChainPanel();
@@ -322,80 +335,111 @@ public:
     /** Load specific preset */
     void loadPreset(const juce::String& presetName);
     
-    /** Reset to default (no FX) */
+    /** Reset active target or all buses to default (no FX) */
     void resetToDefault();
     
-    /** Copy the current FX chain to clipboard */
+    /** Copy the current FX chains to clipboard */
     void copyChainToClipboard();
     
-    /** Paste FX chain from clipboard */
+    /** Paste FX chains from clipboard */
     void pasteChainFromClipboard();
     
-    /** Get current FX chain for a bus */
+    /** Get current FX chain for a bus ("master", "drums", "bass", "melodic") or track key ("track_0") */
     juce::Array<FXUnit> getChainForBus(const juce::String& bus) const;
+
+    /** Get current FX chain for a specific Arrange track index */
+    juce::Array<FXUnit> getChainForTrack(int trackIndex) const;
+
+    /** Refresh track list from ProjectState (also auto-updated via ValueTree::Listener) */
+    void refreshTracksFromProjectState();
+
+    /** Reflect whether this panel is currently popped out in a floating window */
+    void setPoppedOutState(bool isPoppedOut);
     
-    /** Get all chains as JSON for OSC transmission */
+    /** Get all chains (buses + per-track) as JSON for OSC transmission */
     juce::String toJSON() const;
     
     //==============================================================================
     // ProjectState Integration
-    
-    /** Connect to ProjectState for persistence */
     void setProjectState(Project::ProjectState* state);
-    
-    /** Save current FX chains to ProjectState */
     void saveToProjectState();
-    
-    /** Load FX chains from ProjectState */
     void loadFromProjectState();
     
-    /** Listener for FX chain changes */
+    /** Listener for FX chain events */
     class Listener
     {
     public:
         virtual ~Listener() = default;
         virtual void fxChainChanged(FXChainPanel* panel) = 0;
+        virtual void fxChainPopOutRequested(bool shouldPopOut) { juce::ignoreUnused(shouldPopOut); }
     };
     
     void addListener(Listener* l) { listeners.add(l); }
     void removeListener(Listener* l) { listeners.remove(l); }
     
 private:
+    class TargetRowButton;
+
+    // FXChainStrip::Listener
     void chainChanged(FXChainStrip* strip) override;
     void fxUnitSelected(FXChainStrip* strip, FXUnitComponent* unit) override;
+
+    // FXParameterPanel::Listener
     void parameterChanged(const juce::String& fxId, 
                           const juce::String& paramName, 
                           float value) override;
+
+    // ValueTree::Listener (syncs Arrange tracks into sidebar)
+    void valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property) override;
+    void valueTreeChildAdded(juce::ValueTree& parent, juce::ValueTree& child) override;
+    void valueTreeChildRemoved(juce::ValueTree& parent, juce::ValueTree& child, int index) override;
+    void valueTreeChildOrderChanged(juce::ValueTree&, int, int) override {}
+    void valueTreeParentChanged(juce::ValueTree&) override {}
     
     void applyGenrePreset(const juce::String& genreId);
     void populatePresetComboBox();
+    void rebuildSidebarTargets();
+    void selectTarget(const juce::String& targetKey);
+    void syncActiveStripToStorage();
+    juce::String displayTitleForTarget(const juce::String& targetKey) const;
     
     // Header
     juce::Label titleLabel;
+    juce::Label activeTargetBadge;
     juce::ComboBox presetComboBox;
-    juce::TextButton resetButton { "Reset" };
     juce::TextButton copyButton { "Copy" };
     juce::TextButton pasteButton { "Paste" };
+    juce::TextButton resetButton { "Reset" };
+    juce::TextButton popOutButton { "Pop Out" };
+    bool poppedOut = false;
     
-    // Bus strips
-    FXChainStrip masterStrip;
-    FXChainStrip drumsStrip;
-    FXChainStrip bassStrip;
-    FXChainStrip melodicStrip;
+    // Left Bus & Track selector sidebar
+    juce::Viewport sidebarViewport;
+    juce::Component sidebarContainer;
+    juce::OwnedArray<juce::Component> sidebarRows;
     
-    // Parameter editor
+    // Focused horizontal rack for active target
+    FXChainStrip activeStrip;
+    
+    // Pro Knob + Curve inspector
     FXParameterPanel parameterPanel;
     
-    // Current genre
+    // Chain storage keyed by bus ("master","drums","bass","melodic") or track ("track_0", ...)
+    std::map<juce::String, juce::Array<FXUnit>> chainsByTarget;
+    juce::String activeTargetKey = "master";
+
+    struct TrackEntry
+    {
+        int index = 0;
+        juce::String key;
+        juce::String name;
+        juce::Colour colour;
+    };
+    std::vector<TrackEntry> trackEntries;
+    
     juce::String currentGenre;
-    
-    // Available presets
     juce::StringArray availablePresets;
-    
-    // Clipboard for copy/paste
     juce::String clipboardJSON;
-    
-    // ProjectState for persistence
     Project::ProjectState* projectState = nullptr;
     
     juce::ListenerList<Listener> listeners;
