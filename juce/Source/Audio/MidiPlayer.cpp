@@ -18,6 +18,9 @@ MidiPlayer::MidiPlayer()
 {
     setupSynthesiser();
     resetBankSelectState();
+    initialChannelProgram.fill(-1);
+    initialChannelBank.fill(0);
+    initialChannelBank[9] = 128;
 }
 
 //==============================================================================
@@ -312,36 +315,82 @@ void MidiPlayer::clearMidiFile()
     synth.allNotesOff(0, true);
 }
 
+int MidiPlayer::getInitialChannelProgram(int channelIndex) const
+{
+    if (channelIndex < 0 || channelIndex >= numMidiChannels)
+        return -1;
+    return initialChannelProgram[(size_t)channelIndex];
+}
+
+int MidiPlayer::getInitialChannelBank(int channelIndex) const
+{
+    if (channelIndex < 0 || channelIndex >= numMidiChannels)
+        return 0;
+    return initialChannelBank[(size_t)channelIndex];
+}
+
 void MidiPlayer::extractMetadata()
 {
     // Default values
     bpm = 120.0;
     timeSignatureNumerator = 4;
     timeSignatureDenominator = 4;
+    initialChannelProgram.fill(-1);
+    initialChannelBank.fill(0);
+    initialChannelBank[9] = 128; // GM Drums on MIDI channel 10 (0-based 9)
     
     // Look for tempo and time signature in track 0 (conductor track)
     const auto* track0 = midiFile.getTrack(0);
-    if (track0 == nullptr)
-        return;
-    
-    for (int i = 0; i < track0->getNumEvents(); ++i)
+    if (track0 != nullptr)
     {
-        auto& midiEvent = track0->getEventPointer(i)->message;
-        
-        if (midiEvent.isTempoMetaEvent())
+        for (int i = 0; i < track0->getNumEvents(); ++i)
         {
-            double secondsPerQuarterNote = midiEvent.getTempoSecondsPerQuarterNote();
-            if (secondsPerQuarterNote > 0)
+            auto& midiEvent = track0->getEventPointer(i)->message;
+            
+            if (midiEvent.isTempoMetaEvent())
             {
-                bpm = 60.0 / secondsPerQuarterNote;
+                double secondsPerQuarterNote = midiEvent.getTempoSecondsPerQuarterNote();
+                if (secondsPerQuarterNote > 0)
+                {
+                    bpm = 60.0 / secondsPerQuarterNote;
+                }
+            }
+            else if (midiEvent.isTimeSignatureMetaEvent())
+            {
+                int numerator, denominator;
+                midiEvent.getTimeSignatureInfo(numerator, denominator);
+                timeSignatureNumerator = numerator;
+                timeSignatureDenominator = denominator;
             }
         }
-        else if (midiEvent.isTimeSignatureMetaEvent())
+    }
+
+    // Extract initial Bank Select (CC0/CC32) + Program Change per MIDI channel
+    std::array<int, numMidiChannels> msb {};
+    std::array<int, numMidiChannels> lsb {};
+    for (int i = 0; i < combinedSequence.getNumEvents(); ++i)
+    {
+        const auto& msg = combinedSequence.getEventPointer(i)->message;
+        if (msg.isMetaEvent())
+            continue;
+
+        const int ch = msg.getChannel() - 1;
+        if (ch < 0 || ch >= numMidiChannels)
+            continue;
+
+        if (msg.isController())
         {
-            int numerator, denominator;
-            midiEvent.getTimeSignatureInfo(numerator, denominator);
-            timeSignatureNumerator = numerator;
-            timeSignatureDenominator = denominator;
+            const int cc = msg.getControllerNumber();
+            if (cc == 0)
+                msb[(size_t)ch] = juce::jlimit(0, 127, msg.getControllerValue());
+            else if (cc == 32)
+                lsb[(size_t)ch] = juce::jlimit(0, 127, msg.getControllerValue());
+        }
+        else if (msg.isProgramChange() && initialChannelProgram[(size_t)ch] < 0)
+        {
+            initialChannelProgram[(size_t)ch] = msg.getProgramChangeNumber();
+            const int explicitBank = (msb[(size_t)ch] << 7) | lsb[(size_t)ch];
+            initialChannelBank[(size_t)ch] = (ch == 9 && explicitBank == 0) ? 128 : explicitBank;
         }
     }
 }

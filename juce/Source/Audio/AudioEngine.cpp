@@ -44,7 +44,8 @@ struct DefaultSynthVoice : public juce::SynthesiserVoice
         lfoPhase = 0.0;
         currentFreqHz = juce::MidiMessage::getMidiNoteInHertz(midiNoteNumber);
         noteVelocityNormalized = juce::jlimit(0.0f, 1.0f, velocity);
-        level = noteVelocityNormalized * 0.8;
+        // Clean per-voice headroom so multi-track polyphonic chords never clip the master bus
+        level = noteVelocityNormalized * 0.22;
         lpLast = 0.0f;
 
         juce::ADSR::Parameters envParams;
@@ -236,13 +237,18 @@ AudioEngine::Track::~Track() {}
 
 void AudioEngine::Track::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    simpleSynth.setCurrentPlaybackSampleRate(sampleRate);
-    sampler.prepareToPlay(sampleRate, samplesPerBlock);
+    if (sampleRate > 0.0)
+        currentSampleRate = sampleRate;
+    if (samplesPerBlock > 0)
+        currentBufferSize = samplesPerBlock;
+
+    simpleSynth.setCurrentPlaybackSampleRate(currentSampleRate);
+    sampler.prepareToPlay(currentSampleRate, currentBufferSize);
     
     if (sf2Instrument)
-        sf2Instrument->setSampleRate(sampleRate);
+        sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
     if (sfzInstrument)
-        sfzInstrument->setSampleRate(sampleRate);
+        sfzInstrument->setSampleRate(currentSampleRate);
 }
 
 void AudioEngine::Track::allNotesOff(bool allowTailOff)
@@ -257,6 +263,25 @@ void AudioEngine::Track::allNotesOff(bool allowTailOff)
         sfzInstrument->allNotesOff();
 }
 
+void AudioEngine::Track::discardPendingMidiAndSilence()
+{
+    rmsLevel.store(0.0f);
+    peakLevel.store(0.0f);
+
+    const juce::ScopedLock sl(trackLock);
+    midiBuffer.clear();
+    if (!wasSilencedByMix)
+    {
+        simpleSynth.allNotesOff(0, false);
+        sampler.allNotesOff(0, false);
+        if (sf2Instrument)
+            sf2Instrument->allNotesOff();
+        if (sfzInstrument)
+            sfzInstrument->allNotesOff();
+        wasSilencedByMix = true;
+    }
+}
+
 void AudioEngine::Track::releaseResources() 
 {
     allNotesOff(false);
@@ -267,11 +292,11 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
 {
     if (muted.load())
     {
-        // Zero out metering when muted
-        rmsLevel.store(0.0f);
-        peakLevel.store(0.0f);
+        discardPendingMidiAndSilence();
         return;
     }
+
+    wasSilencedByMix = false;
         
     // Render synth to a temp buffer
     juce::AudioBuffer<float> tempBuffer(outputBuffer.getNumChannels(), numSamples);
@@ -307,13 +332,28 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
             case InstrumentType::None:
             default:
                 simpleSynth.renderNextBlock(tempBuffer, midiBuffer, 0, numSamples);
+                if (usingSingleSample)
+                    tempBuffer.applyGain(0.45f);
                 break;
         }
         midiBuffer.clear();
     }
     
-    // Apply volume
-    tempBuffer.applyGain(volume.load());
+    // Apply volume + equal-power stereo pan (0 dB center)
+    const float vol = volume.load();
+    const float p = juce::jlimit(-1.0f, 1.0f, pan.load());
+    if (tempBuffer.getNumChannels() >= 2 && std::abs(p) > 0.001f)
+    {
+        const float angle = (p + 1.0f) * (juce::MathConstants<float>::pi * 0.25f);
+        const float leftGain  = vol * std::cos(angle) * 1.41421356f;
+        const float rightGain = vol * std::sin(angle) * 1.41421356f;
+        tempBuffer.applyGain(0, 0, numSamples, leftGain);
+        tempBuffer.applyGain(1, 0, numSamples, rightGain);
+    }
+    else
+    {
+        tempBuffer.applyGain(vol);
+    }
     
     // Compute RMS and peak for metering (average across channels)
     {
@@ -392,10 +432,17 @@ void AudioEngine::Track::handleProgramChange(int programNumber, int bankNumber)
     if (activeInstrumentType != InstrumentType::SF2 || sf2Instrument == nullptr || !sf2Instrument->isLoaded())
         return;
 
-    const int presetIndex = sf2Instrument->findPreset(bankNumber, programNumber);
+    // MIDI channel 10 (0-based track index 9) uses GM Drum Bank 128 by default.
+    const int effectiveBank = (id == 9 && bankNumber == 0) ? 128 : bankNumber;
+    int presetIndex = sf2Instrument->findPreset(effectiveBank, programNumber);
+    if (presetIndex < 0 && effectiveBank == 128)
+        presetIndex = sf2Instrument->findPreset(128, 0);
+    if (presetIndex < 0 && effectiveBank != 0)
+        presetIndex = sf2Instrument->findPreset(0, programNumber);
+
     if (presetIndex < 0)
     {
-        DBG("Track " << id << ": SF2 preset not found for bank " << bankNumber
+        DBG("Track " << id << ": SF2 preset not found for bank " << effectiveBank
             << " program " << programNumber << " - keeping current preset");
         return;
     }
@@ -408,10 +455,11 @@ void AudioEngine::Track::handleProgramChange(int programNumber, int bankNumber)
         currentInstrumentName = presetInfo.name;
 
     DBG("Track " << id << ": Program change switched SF2 preset to index " << presetIndex
-        << " (bank=" << bankNumber << ", program=" << programNumber << ")");
+        << " (bank=" << effectiveBank << ", program=" << programNumber << ")");
 }
 
-void AudioEngine::Track::setVolume(float newVolume) { volume = newVolume; }
+void AudioEngine::Track::setVolume(float newVolume) { volume = juce::jlimit(0.0f, 1.5f, newVolume); }
+void AudioEngine::Track::setPan(float newPan) { pan = juce::jlimit(-1.0f, 1.0f, newPan); }
 void AudioEngine::Track::setMute(bool shouldMute) { muted = shouldMute; }
 void AudioEngine::Track::setSolo(bool shouldSolo) { soloed = shouldSolo; }
 
@@ -427,12 +475,21 @@ bool AudioEngine::Track::loadInstrumentById(const juce::String& instrumentId,
     }
     
     const juce::ScopedLock sl(trackLock);
+    midiBuffer.clear();
+    simpleSynth.allNotesOff(0, false);
+    if (sf2Instrument)
+        sf2Instrument->allNotesOff();
+    if (sfzInstrument)
+        sfzInstrument->allNotesOff();
     
     if (sampler.loadFromDefinition(*instrument, fmtManager))
     {
+        if (currentSampleRate > 0.0)
+            sampler.prepareToPlay(currentSampleRate, currentBufferSize);
         currentInstrumentId = instrumentId;
         currentInstrumentName = instrument->name;
         useSimpleSynth = false;
+        usingSingleSample = false;
         activeInstrumentType = InstrumentType::ExpansionSampler;
         
         DBG("Track " << id << ": Loaded " << instrument->name);
@@ -446,12 +503,21 @@ bool AudioEngine::Track::loadInstrumentById(const juce::String& instrumentId,
 bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset)
 {
     const juce::ScopedLock sl(trackLock);
+    midiBuffer.clear();
+    simpleSynth.allNotesOff(0, false);
+    sampler.allNotesOff(0, false);
     
     if (!sf2Instrument)
         sf2Instrument = std::make_unique<SF2Instrument>();
     
+    if (currentSampleRate > 0.0)
+        sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
+
     if (sf2Instrument->load(sf2File))
     {
+        if (currentSampleRate > 0.0)
+            sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
+
         // Set the preset if specified
         if (preset >= 0 && preset < sf2Instrument->getNumPresets())
             sf2Instrument->setActivePreset(preset);
@@ -459,7 +525,7 @@ bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset)
         currentInstrumentId = "sf2:" + sf2File.getFileNameWithoutExtension();
         currentInstrumentName = sf2File.getFileNameWithoutExtension();
         
-        if (sf2Instrument->getNumPresets() > preset)
+        if (preset >= 0 && sf2Instrument->getNumPresets() > preset)
         {
             auto presetInfo = sf2Instrument->getPresetInfo(preset);
             if (presetInfo.name.isNotEmpty())
@@ -468,6 +534,7 @@ bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset)
         
         activeInstrumentType = InstrumentType::SF2;
         useSimpleSynth = false;
+        usingSingleSample = false;
         
         DBG("Track " << id << ": Loaded SF2 " << sf2File.getFileName() << " preset " << preset);
         return true;
@@ -477,19 +544,67 @@ bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset)
     return false;
 }
 
+bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank, int program)
+{
+    const juce::ScopedLock sl(trackLock);
+    midiBuffer.clear();
+    simpleSynth.allNotesOff(0, false);
+    sampler.allNotesOff(0, false);
+    if (sfzInstrument)
+        sfzInstrument->allNotesOff();
+
+    if (!sf2Instrument)
+        sf2Instrument = std::make_unique<SF2Instrument>();
+
+    if (!sf2Instrument->loadFromShared(masterSf2))
+        return false;
+
+    if (currentSampleRate > 0.0)
+        sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
+
+    const int effectiveBank = (id == 9 && bank == 0) ? 128 : bank;
+    const int safeProg = juce::jlimit(0, 127, program >= 0 ? program : 0);
+    int presetIndex = sf2Instrument->findPreset(effectiveBank, safeProg);
+    if (presetIndex < 0 && effectiveBank == 128)
+        presetIndex = sf2Instrument->findPreset(128, 0);
+    if (presetIndex < 0)
+        presetIndex = sf2Instrument->findPreset(0, safeProg);
+    if (presetIndex < 0)
+        presetIndex = 0;
+
+    sf2Instrument->setActivePreset(presetIndex);
+
+    currentInstrumentId = (effectiveBank == 128)
+        ? "midi:drums"
+        : ("gm_program:" + juce::String(safeProg));
+    auto presetInfo = sf2Instrument->getPresetInfo(presetIndex);
+    currentInstrumentName = presetInfo.name.isNotEmpty() ? presetInfo.name : juce::String("GM Program " + juce::String(safeProg));
+
+    activeInstrumentType = InstrumentType::SF2;
+    useSimpleSynth = false;
+    usingSingleSample = false;
+    return true;
+}
+
 bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile)
 {
     const juce::ScopedLock sl(trackLock);
+    midiBuffer.clear();
+    simpleSynth.allNotesOff(0, false);
+    sampler.allNotesOff(0, false);
     
     if (!sfzInstrument)
         sfzInstrument = std::make_unique<SFZInstrument>();
     
     if (sfzInstrument->loadFromFile(sfzFile))
     {
+        if (currentSampleRate > 0.0)
+            sfzInstrument->setSampleRate(currentSampleRate);
         currentInstrumentId = "sfz:" + sfzFile.getFileNameWithoutExtension();
         currentInstrumentName = sfzFile.getFileNameWithoutExtension();
         activeInstrumentType = InstrumentType::SFZ;
         useSimpleSynth = false;
+        usingSingleSample = false;
         
         DBG("Track " << id << ": Loaded SFZ " << sfzFile.getFileName() << 
             " with " << sfzInstrument->getNumRegions() << " regions");
@@ -501,9 +616,112 @@ bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile)
     return false;
 }
 
+void AudioEngine::Track::resetToDefaultSynth()
+{
+    const juce::ScopedLock sl(trackLock);
+    midiBuffer.clear();
+    sampler.allNotesOff(0, false);
+    if (sf2Instrument)
+        sf2Instrument->allNotesOff();
+    if (sfzInstrument)
+        sfzInstrument->allNotesOff();
+
+    simpleSynth.clearSounds();
+    simpleSynth.clearVoices();
+    for (int i = 0; i < 8; ++i)
+        simpleSynth.addVoice(new DefaultSynthVoice(defaultSynth));
+    simpleSynth.addSound(new DefaultSynthSound());
+    if (currentSampleRate > 0.0)
+        simpleSynth.setCurrentPlaybackSampleRate(currentSampleRate);
+
+    useSimpleSynth = true;
+    usingSingleSample = false;
+    activeInstrumentType = InstrumentType::SimpleSynth;
+    currentInstrumentId = "default_sine";
+    currentInstrumentName = "Default (Sine)";
+}
+
+namespace
+{
+// Parse a trailing musical note name like "C1", "F#2", "Bb3", "A0" from a sample filename
+// (using C3 = 60 convention common in MPC/DAW expansions). Returns 60 if none found.
+int inferRootNoteFromSampleName(const juce::String& fileNameWithoutExt)
+{
+    auto tokens = juce::StringArray::fromTokens(fileNameWithoutExt, " _-.", "");
+    for (int i = tokens.size() - 1; i >= 0; --i)
+    {
+        auto tok = tokens[i].trim();
+        if (tok.length() < 2 || tok.length() > 4)
+            continue;
+
+        const juce::juce_wchar letter = juce::CharacterFunctions::toUpperCase(tok[0]);
+        int semitone = -1;
+        switch (letter)
+        {
+            case 'C': semitone = 0; break;
+            case 'D': semitone = 2; break;
+            case 'E': semitone = 4; break;
+            case 'F': semitone = 5; break;
+            case 'G': semitone = 7; break;
+            case 'A': semitone = 9; break;
+            case 'B': semitone = 11; break;
+            default: break;
+        }
+        if (semitone < 0)
+            continue;
+
+        int pos = 1;
+        if (pos < tok.length() && (tok[pos] == '#' || tok[pos] == 's' || tok[pos] == 'S'))
+        {
+            semitone += 1;
+            ++pos;
+        }
+        else if (pos < tok.length() && (tok[pos] == 'b' || tok[pos] == 'B'))
+        {
+            semitone -= 1;
+            ++pos;
+        }
+
+        auto octaveStr = tok.substring(pos);
+        if (octaveStr.isEmpty())
+            continue;
+
+        bool validOctave = true;
+        for (int c = 0; c < octaveStr.length(); ++c)
+        {
+            if (c == 0 && octaveStr[c] == '-' && octaveStr.length() > 1)
+                continue;
+            if (!juce::CharacterFunctions::isDigit(octaveStr[c]))
+            {
+                validOctave = false;
+                break;
+            }
+        }
+        if (!validOctave)
+            continue;
+
+        const int octave = octaveStr.getIntValue();
+        if (octave < -2 || octave > 8)
+            continue;
+
+        // C3 = MIDI 60 (C0 = 24, C1 = 36, C2 = 48, C3 = 60, C4 = 72)
+        const int midiNote = (octave + 2) * 12 + semitone;
+        if (midiNote >= 12 && midiNote <= 108)
+            return midiNote;
+    }
+    return 60;
+}
+} // namespace
+
 void AudioEngine::Track::loadSample(const juce::File& file, juce::AudioFormatManager& fmtManager)
 {
     const juce::ScopedLock sl(trackLock);
+    midiBuffer.clear();
+    sampler.allNotesOff(0, false);
+    if (sf2Instrument)
+        sf2Instrument->allNotesOff();
+    if (sfzInstrument)
+        sfzInstrument->allNotesOff();
     
     std::unique_ptr<juce::AudioFormatReader> reader(fmtManager.createReaderFor(file));
     if (reader)
@@ -515,20 +733,23 @@ void AudioEngine::Track::loadSample(const juce::File& file, juce::AudioFormatMan
         juce::BigInteger allNotes;
         allNotes.setRange(0, 128, true);
         
-        // Create SamplerSound
-        // Base note 60 (C3), Attack 0.0s, Release 0.1s, Max length 10.0s
-        simpleSynth.addSound(new juce::SamplerSound("Sample", *reader, allNotes, 60, 0.0, 0.1, 10.0));
+        const int rootNote = inferRootNoteFromSampleName(file.getFileNameWithoutExtension());
+        // Create SamplerSound (anti-click 2ms attack, 120ms release, max length 10s)
+        simpleSynth.addSound(new juce::SamplerSound("Sample", *reader, allNotes, rootNote, 0.002, 0.12, 10.0));
         
         // Add SamplerVoices
         for (int i = 0; i < 8; ++i)
             simpleSynth.addVoice(new juce::SamplerVoice());
+        if (currentSampleRate > 0.0)
+            simpleSynth.setCurrentPlaybackSampleRate(currentSampleRate);
         
         useSimpleSynth = true;
+        usingSingleSample = true;
         activeInstrumentType = InstrumentType::SimpleSynth;
-        currentInstrumentId.clear();
+        currentInstrumentId = "sample:" + file.getFullPathName();
         currentInstrumentName = file.getFileNameWithoutExtension();
             
-        DBG("Track " << id << ": Loaded sample " << file.getFileName());
+        DBG("Track " << id << ": Loaded sample " << file.getFileName() << " (rootNote=" << rootNote << ")");
     }
     else
     {
@@ -556,8 +777,8 @@ AudioEngine::AudioEngine()
     for (auto& listener : visualizationListeners)
         listener.store(nullptr);
         
-    // Initialize Tracks
-    for (int i = 0; i < 4; ++i)
+    // Initialize 16 tracks (covering all 16 MIDI channels including Ch 10 Drums)
+    for (int i = 0; i < 16; ++i)
     {
         addTrack("Track " + juce::String(i + 1));
     }
@@ -642,22 +863,46 @@ void AudioEngine::play()
     }
 
     endOfStreamStopQueued.store(false);
+
+    const double loopStart = loopRegionStart.load();
+    const double loopEnd = loopRegionEnd.load();
+    const bool hasActiveLoopRegion = looping.load() && loopStart >= 0.0 && loopEnd > loopStart;
         
-    if (audioFileLoaded.load())
+    if (isUsingAudioFilePlayback())
     {
         const double totalLen = audioTransportSource.getLengthInSeconds();
-        if (totalLen > 0.0 && (audioTransportSource.getCurrentPosition() >= totalLen - 0.05
-                               || audioTransportSource.hasStreamFinished()))
+        const double curPos = audioTransportSource.getCurrentPosition();
+        if (hasActiveLoopRegion && (curPos < loopStart - 0.01 || curPos >= loopEnd - 0.01))
+        {
+            audioTransportSource.setPosition(loopStart);
+            audioResamplingSource.flushBuffers();
+            midiPlayer.setPosition(loopStart);
+        }
+        else if (totalLen > 0.0 && (curPos >= totalLen - 0.05
+                                    || audioTransportSource.hasStreamFinished()))
         {
             audioTransportSource.setPosition(0.0);
+            audioResamplingSource.flushBuffers();
+            midiPlayer.setPosition(0.0);
         }
         audioTransportSource.start();
     }
     else if (midiPlayer.hasMidiLoaded())
     {
         const double totalLen = midiPlayer.getTotalDuration();
-        if (totalLen > 0.0 && midiPlayer.getPosition() >= totalLen - 0.05)
+        const double curPos = midiPlayer.getPosition();
+        if (hasActiveLoopRegion && (curPos < loopStart - 0.01 || curPos >= loopEnd - 0.01))
+        {
+            midiPlayer.setPosition(loopStart);
+            if (audioFileLoaded.load())
+                audioTransportSource.setPosition(loopStart);
+        }
+        else if (totalLen > 0.0 && curPos >= totalLen - 0.05)
+        {
             midiPlayer.setPosition(0.0);
+            if (audioFileLoaded.load())
+                audioTransportSource.setPosition(0.0);
+        }
         midiPlayer.setPlaying(true);
     }
 
@@ -765,6 +1010,59 @@ void AudioEngine::setLooping(bool shouldLoop)
 {
     looping = shouldLoop;
     DBG("AudioEngine: Looping " << (shouldLoop ? "enabled" : "disabled"));
+
+    if (shouldLoop && isPlaying())
+    {
+        const double loopStart = loopRegionStart.load();
+        const double loopEnd = loopRegionEnd.load();
+        if (loopStart >= 0.0 && loopEnd > loopStart)
+        {
+            const double curPos = getPlaybackPosition();
+            if (curPos < loopStart - 0.01 || curPos >= loopEnd - 0.01)
+                setPlaybackPosition(loopStart);
+        }
+    }
+}
+
+void AudioEngine::setPreferLiveTracksMix(bool preferLive)
+{
+    if (preferLiveTracksMix.load() == preferLive)
+        return;
+
+    const double pos = getPlaybackPosition();
+    const bool wasPlaying = isPlaying();
+
+    // Align both playback sources BEFORE flipping preferLiveTracksMix so the audio thread
+    // never renders a stale block from position 0.0 during the handoff.
+    if (preferLive)
+    {
+        if (midiPlayer.hasMidiLoaded())
+        {
+            midiPlayer.setPlaying(false);
+            midiPlayer.setPosition(pos);
+        }
+        allTracksNotesOff(false);
+        preferLiveTracksMix.store(true);
+        audioTransportSource.stop();
+        if (wasPlaying && midiPlayer.hasMidiLoaded())
+            midiPlayer.setPlaying(true);
+    }
+    else
+    {
+        if (audioFileLoaded.load())
+        {
+            audioTransportSource.setPosition(pos);
+            audioResamplingSource.flushBuffers();
+        }
+        midiPlayer.setPlaying(false);
+        allTracksNotesOff(false);
+        preferLiveTracksMix.store(false);
+        if (wasPlaying && isUsingAudioFilePlayback())
+            audioTransportSource.start();
+    }
+
+    DBG("AudioEngine: Playback source switched to "
+        << (isUsingAudioFilePlayback() ? "Master WAV" : "Live Tracks Mix"));
 }
 
 void AudioEngine::setLoopRegion(double startSeconds, double endSeconds)
@@ -831,7 +1129,7 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
     // NOTE: We want to hear live notes even if transport is stopped!
     
     const bool isTransportPlaying = transportState.load() == TransportState::Playing;
-    const bool shouldRenderAudioFile = isTransportPlaying && audioFileLoaded.load() && !testToneEnabled.load();
+    const bool shouldRenderAudioFile = isTransportPlaying && isUsingAudioFilePlayback() && !testToneEnabled.load();
 
     if (shouldRenderAudioFile)
     {
@@ -841,10 +1139,12 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         {
             const double loopStart = loopRegionStart.load();
             const double loopEnd = loopRegionEnd.load();
+            const double curPos = audioTransportSource.getCurrentPosition();
             if (loopStart >= 0.0 && loopEnd > loopStart
-                && audioTransportSource.getCurrentPosition() >= loopEnd)
+                && (curPos < loopStart - 0.02 || curPos >= loopEnd))
             {
                 audioTransportSource.setPosition(loopStart);
+                audioResamplingSource.flushBuffers();
                 audioTransportSource.start();
             }
         }
@@ -947,7 +1247,7 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
             if (loopStart >= 0 && loopEnd > loopStart)
             {
                 double currentPos = midiPlayer.getPosition();
-                if (currentPos >= loopEnd)
+                if (currentPos < loopStart - 0.02 || currentPos >= loopEnd)
                 {
                     midiPlayer.setPosition(loopStart);
                 }
@@ -968,7 +1268,11 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         for (auto& track : tracks)
         {
             if (anySolo && !track->isSoloed())
+            {
+                // Drain queued MIDI and silence voices so un-soloing never blasts stacked notes
+                track->discardPendingMidiAndSilence();
                 continue;
+            }
                 
             track->renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples);
         }
@@ -1001,34 +1305,43 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         }
     }
     
-    // Apply master output gain / mute + soft safety limiter (prevents harsh digital clipping)
+    // Apply master output gain / mute + transparent stereo-linked peak limiter
+    // (smooth gain reduction prevents harsh clipping without static waveshaper fuzz)
     {
         const float effectiveGain = masterMuted.load() ? 0.0f : masterGain.load();
         if (effectiveGain <= 0.0001f)
         {
             bufferToFill.clearActiveBufferRegion();
+            limiterGain = 1.0f;
         }
         else
         {
             if (std::abs(effectiveGain - 1.0f) > 0.0001f)
                 bufferToFill.buffer->applyGain(bufferToFill.startSample, bufferToFill.numSamples, effectiveGain);
 
-            // Transparent soft ceiling above 0.92 linear so multi-track previews never hard-clip
-            constexpr float threshold = 0.92f;
-            constexpr float headroom = 1.0f - threshold;
+            constexpr float ceiling = 0.90f;
+            const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
+            const float releaseCoeff = std::exp(-1.0f / (float)(0.12 * sr));
             const int numCh = bufferToFill.buffer->getNumChannels();
-            for (int ch = 0; ch < numCh; ++ch)
+
+            for (int i = 0; i < bufferToFill.numSamples; ++i)
             {
-                auto* samples = bufferToFill.buffer->getWritePointer(ch, bufferToFill.startSample);
-                for (int i = 0; i < bufferToFill.numSamples; ++i)
+                float samplePeak = 0.0f;
+                for (int ch = 0; ch < numCh; ++ch)
+                    samplePeak = juce::jmax(samplePeak, std::abs(bufferToFill.buffer->getSample(ch, bufferToFill.startSample + i)));
+
+                const float targetGain = (samplePeak > ceiling) ? (ceiling / samplePeak) : 1.0f;
+                if (targetGain < limiterGain)
+                    limiterGain = targetGain; // instant attack catches transients cleanly
+                else
+                    limiterGain = targetGain + releaseCoeff * (limiterGain - targetGain);
+
+                if (limiterGain < 0.9999f)
                 {
-                    const float s = samples[i];
-                    const float absS = std::abs(s);
-                    if (absS > threshold)
+                    for (int ch = 0; ch < numCh; ++ch)
                     {
-                        const float excess = (absS - threshold) / headroom;
-                        const float limited = threshold + headroom * std::tanh(excess);
-                        samples[i] = (s < 0.0f) ? -limited : limited;
+                        float* ptr = bufferToFill.buffer->getWritePointer(ch, bufferToFill.startSample);
+                        ptr[i] = juce::jlimit(-0.99f, 0.99f, ptr[i] * limiterGain);
                     }
                 }
             }
@@ -1103,12 +1416,29 @@ void AudioEngine::changeListenerCallback(juce::ChangeBroadcaster* source)
 
 void AudioEngine::midiNoteOn(int channel, int note, float velocity)
 {
-    // Route MIDI note-on to the appropriate Track
-    // Channel/track index comes from MidiPlayer (0-based)
-    if (auto* track = getTrack(channel))
+    // Route MIDI note-on to the appropriate Track, skipping muted or solo-bypassed
+    // tracks so SF2/SFZ/Sampler voices never pile up and explode on unmute/unsolo.
+    const juce::ScopedLock sl(tracksLock);
+    if (channel < 0 || channel >= (int)tracks.size())
+        return;
+
+    auto* track = tracks[(size_t)channel].get();
+    if (track == nullptr || track->isMuted())
+        return;
+
+    bool anySolo = false;
+    for (const auto& t : tracks)
     {
-        track->noteOn(note, velocity);
+        if (t && t->isSoloed())
+        {
+            anySolo = true;
+            break;
+        }
     }
+    if (anySolo && !track->isSoloed())
+        return;
+
+    track->noteOn(note, velocity);
 }
 
 void AudioEngine::midiNoteOff(int channel, int note)
@@ -1192,11 +1522,28 @@ bool AudioEngine::loadMidiFile(const juce::File& midiFile)
     // Stop playback first
     stop();
     clearLoadedAudioFile();
+    preferLiveTracksMix = false;
+
+    // Reset per-track mix states so mute/solo/pan from a previous song never leak
+    {
+        const juce::ScopedLock sl(tracksLock);
+        for (auto& track : tracks)
+        {
+            if (track)
+            {
+                track->setVolume(0.8f);
+                track->setPan(0.0f);
+                track->setMute(false);
+                track->setSolo(false);
+            }
+        }
+    }
     
     bool success = midiPlayer.loadMidiFile(midiFile);
     
     if (success)
     {
+        applyDefaultGmPresetsForLoadedMidi();
         DBG("AudioEngine: Loaded MIDI file - " << midiFile.getFileName());
         DBG("  Duration: " << midiPlayer.getTotalDuration() << "s");
         DBG("  BPM: " << midiPlayer.getBPM());
@@ -1246,6 +1593,7 @@ bool AudioEngine::loadAudioFile(const juce::File& audioFile)
     audioResamplingSource.setResamplingRatio(playbackRateRatio.load());
 
     audioFileLoaded = true;
+    preferLiveTracksMix = false;
 
     DBG("AudioEngine: Loaded audio file - " << audioFile.getFileName()
         << " (" << audioTransportSource.getLengthInSeconds() << "s)");
@@ -1383,7 +1731,7 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
 
 double AudioEngine::getPlaybackPosition() const
 {
-    if (audioFileLoaded.load())
+    if (isUsingAudioFilePlayback())
         return audioTransportSource.getCurrentPosition();
 
     return midiPlayer.getPosition();
@@ -1437,7 +1785,7 @@ void AudioEngine::setPlaybackBpm(double targetBpm)
 
 double AudioEngine::getTotalDuration() const
 {
-    if (audioFileLoaded.load())
+    if (isUsingAudioFilePlayback())
     {
         const double audioLength = audioTransportSource.getLengthInSeconds();
         if (audioLength > 0.0)
@@ -1524,9 +1872,128 @@ bool AudioEngine::loadTrackInstrument(int trackIndex, const juce::String& instru
 {
     if (auto* track = getTrack(trackIndex))
     {
+        if (instrumentId.isEmpty() || instrumentId == "default_sine")
+        {
+            track->resetToDefaultSynth();
+            return true;
+        }
         return track->loadInstrumentById(instrumentId, expansionLoader, formatManager);
     }
     return false;
+}
+
+juce::File AudioEngine::findDefaultGmSoundFontFile()
+{
+    auto envPath = juce::SystemStats::getEnvironmentVariable("APOLLO_SOUNDFONT_PATH", "").trim();
+    if (envPath.isNotEmpty())
+    {
+        juce::File envFile(envPath);
+        if (envFile.existsAsFile())
+            return envFile;
+    }
+
+    auto searchFromRoot = [](juce::File dir, int maxDepth) -> juce::File
+    {
+        for (int i = 0; i < maxDepth && dir.exists(); ++i)
+        {
+            auto candidate = dir.getChildFile("assets").getChildFile("soundfonts").getChildFile("FluidR3_GM.sf2");
+            if (candidate.existsAsFile())
+                return candidate;
+            auto parent = dir.getParentDirectory();
+            if (parent == dir)
+                break;
+            dir = parent;
+        }
+        return {};
+    };
+
+    if (auto found = searchFromRoot(juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory(), 7);
+        found.existsAsFile())
+        return found;
+
+    return searchFromRoot(juce::File::getCurrentWorkingDirectory(), 5);
+}
+
+bool AudioEngine::ensureDefaultGmSoundFontLoaded()
+{
+    const juce::ScopedLock sl(defaultGmSf2Lock);
+    if (defaultGmSf2 && defaultGmSf2->isLoaded())
+        return true;
+
+    if (defaultGmSf2SearchAttempted)
+        return false;
+
+    defaultGmSf2SearchAttempted = true;
+    auto sf2File = findDefaultGmSoundFontFile();
+    if (!sf2File.existsAsFile())
+    {
+        DBG("AudioEngine: Default GM SoundFont (FluidR3_GM.sf2) not found; Live Mix will use Default Synth.");
+        return false;
+    }
+
+    auto master = std::make_unique<SF2Instrument>();
+    if (currentSampleRate > 0.0)
+        master->prepareToPlay(currentSampleRate, currentBufferSize > 0 ? currentBufferSize : 512);
+
+    if (master->load(sf2File))
+    {
+        defaultGmSf2 = std::move(master);
+        DBG("AudioEngine: Loaded shared default GM SoundFont: " << sf2File.getFullPathName());
+        return true;
+    }
+
+    DBG("AudioEngine: Failed to load default GM SoundFont: " << sf2File.getFullPathName());
+    return false;
+}
+
+bool AudioEngine::hasDefaultGmSoundFontLoaded() const
+{
+    const juce::ScopedLock sl(defaultGmSf2Lock);
+    return defaultGmSf2 != nullptr && defaultGmSf2->isLoaded();
+}
+
+void AudioEngine::applyDefaultGmPresetsForLoadedMidi()
+{
+    const bool hasGm = ensureDefaultGmSoundFontLoaded();
+
+    const juce::ScopedLock sl(tracksLock);
+    const juce::ScopedLock sfSl(defaultGmSf2Lock);
+    for (int ch = 0; ch < (int)tracks.size(); ++ch)
+    {
+        auto* track = tracks[(size_t)ch].get();
+        if (!track)
+            continue;
+
+        if (hasGm && defaultGmSf2 && defaultGmSf2->isLoaded())
+        {
+            const int prog = midiPlayer.getInitialChannelProgram(ch);
+            const int bank = midiPlayer.getInitialChannelBank(ch);
+            track->loadSharedSF2(*defaultGmSf2, bank, prog >= 0 ? prog : 0);
+        }
+        else
+        {
+            track->resetToDefaultSynth();
+        }
+    }
+}
+
+bool AudioEngine::restoreTrackGmInstrument(int trackIndex)
+{
+    if (!ensureDefaultGmSoundFontLoaded())
+    {
+        if (auto* track = getTrack(trackIndex))
+            track->resetToDefaultSynth();
+        return false;
+    }
+
+    const juce::ScopedLock sl(tracksLock);
+    const juce::ScopedLock sfSl(defaultGmSf2Lock);
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || !tracks[(size_t)trackIndex])
+        return false;
+
+    const int prog = midiPlayer.getInitialChannelProgram(trackIndex);
+    const int bank = midiPlayer.getInitialChannelBank(trackIndex);
+    return tracks[(size_t)trackIndex]->loadSharedSF2(*defaultGmSf2, bank, prog >= 0 ? prog : 0);
 }
 
 void AudioEngine::setTrackDefaultSynthWaveform(int trackIndex, DefaultSynthWaveform waveform)

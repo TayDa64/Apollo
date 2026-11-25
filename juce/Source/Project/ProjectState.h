@@ -68,6 +68,7 @@ namespace Project
         static const juce::Identifier midiProgram("midiProgram");
         static const juce::Identifier midiInstrumentName("midiInstrumentName");
         static const juce::Identifier midiSourceTrackIndex("midiSourceTrackIndex");
+        static const juce::Identifier midiChannel("midiChannel");
 
         // Default Synth (per-track)
         static const juce::Identifier defaultSynthWaveform("defaultSynthWaveform");

@@ -86,6 +86,12 @@ public:
     /** Get/set arm state. */
     void setArmed(bool isArmed);
     bool isArmed() const { return armed; }
+
+    /** Update live peak meter readout (0.0 .. 1.0). */
+    void setMeterLevel(float level);
+    bool isMuted() const { return muted; }
+    bool isSoloed() const { return soloed; }
+    float getVolume() const { return (float)volumeSlider.getValue(); }
     
     /** Bind to a project state track node. */
     void bindToTrackNode(juce::ValueTree trackNode);
@@ -123,6 +129,10 @@ public:
         virtual void trackInstrumentChanged(TrackHeaderComponent* track, const juce::String& instrumentId) = 0;
         virtual void trackLoadSF2Requested(TrackHeaderComponent* track) {}
         virtual void trackLoadSFZRequested(TrackHeaderComponent* track) {}
+        virtual void trackDuplicateRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
+        virtual void trackMoveRequested(TrackHeaderComponent* track, int delta) { juce::ignoreUnused(track, delta); }
+        virtual void trackOpenPianoRollRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
+        virtual void trackColourChanged(TrackHeaderComponent* track, juce::Colour newColour) { juce::ignoreUnused(track, newColour); }
     };
     
     void addListener(Listener* listener);
@@ -132,6 +142,8 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent& event) override;
+    void mouseDrag(const juce::MouseEvent& event) override;
+    void mouseUp(const juce::MouseEvent& event) override;
     void mouseDoubleClick(const juce::MouseEvent& event) override;
     
     // ValueTree::Listener
@@ -151,6 +163,9 @@ private:
     bool armed = false;
     bool muted = false;
     bool soloed = false;
+    float meterLevel = 0.0f;
+    bool draggingReorder = false;
+    int dragStartScreenY = 0;
     
     juce::ValueTree boundTrackNode;
     
@@ -163,14 +178,17 @@ private:
     
     // UI Components
     juce::Label nameLabel;
-    juce::ComboBox instrumentCombo;  // MPC-style instrument/kit selector
+    juce::ComboBox instrumentCombo;  // Cascading 3-layer instrument/kit selector
     juce::TextButton expandButton { ">" };
     juce::TextButton armButton { "R" };
     juce::TextButton muteButton { "M" };
     juce::TextButton soloButton { "S" };
+    juce::Slider volumeSlider;
+    juce::Slider panSlider;
     
     // Track areas (for paint)
-    juce::Rectangle<int> trackNumberBounds;  // MPC-style colored track number box
+    juce::Rectangle<int> trackNumberBounds;  // Colored track number badge (also vertical drag handle)
+    juce::Rectangle<int> meterBounds;        // Inline live peak meter bar
     
     juce::ListenerList<Listener> listeners;
     
@@ -245,6 +263,15 @@ public:
     
     /** Add a new track. */
     void addTrack(TrackType type = TrackType::MIDI, const juce::String& name = "");
+
+    /** Duplicate an existing track (header + metadata). */
+    void duplicateTrack(int index);
+
+    /** Move a track from one index to another. */
+    void moveTrack(int fromIndex, int toIndex);
+
+    /** Expand or collapse inline Piano Roll across all tracks. */
+    void setAllTracksExpanded(bool shouldExpand);
     
     /** Remove a track. */
     void removeTrack(int index);
@@ -267,9 +294,10 @@ public:
     /** Set additional/manual catalog instruments for all tracks. */
     void setAdditionalInstrumentMenuItems(const std::vector<InstrumentMenuItem>& items);
     
-    /** Get uniform track height for all tracks. */
+    /** Get collapsed track height or per-track dynamic height (expanded vs clip mode). */
     int getTrackHeight() const { return trackHeight; }
-    void setTrackHeight(int height) { trackHeight = height; }
+    int getTrackHeightFor(int index) const;
+    void setTrackHeight(int height) { trackHeight = height; updateLayout(); }
     
     /** Get section header height for layout alignment. */
     int getSectionHeaderHeight() const { return sectionHeaderHeight; }
@@ -289,6 +317,9 @@ public:
         virtual void trackInstrumentSelected(int trackIndex, const juce::String& instrumentId) {}
         virtual void trackLoadSF2Requested(int trackIndex) {}
         virtual void trackLoadSFZRequested(int trackIndex) {}
+        virtual void trackOpenPianoRollRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
+        virtual void trackOrderChanged(int fromIndex, int toIndex) { juce::ignoreUnused(fromIndex, toIndex); }
+        virtual void trackColourChanged(int trackIndex, juce::Colour newColour) { juce::ignoreUnused(trackIndex, newColour); }
     };
     
     void addListener(Listener* listener);
@@ -309,6 +340,10 @@ public:
     void trackInstrumentChanged(TrackHeaderComponent* track, const juce::String& instrumentId) override;
     void trackLoadSF2Requested(TrackHeaderComponent* track) override;
     void trackLoadSFZRequested(TrackHeaderComponent* track) override;
+    void trackDuplicateRequested(TrackHeaderComponent* track) override;
+    void trackMoveRequested(TrackHeaderComponent* track, int delta) override;
+    void trackOpenPianoRollRequested(TrackHeaderComponent* track) override;
+    void trackColourChanged(TrackHeaderComponent* track, juce::Colour newColour) override;
 
 private:
     juce::OwnedArray<TrackHeaderComponent> trackHeaders;
@@ -319,26 +354,27 @@ private:
     std::vector<InstrumentMenuItem> additionalInstrumentMenuItems;
     
     int selectedTrackIndex = 0;
-    int trackHeight = 120;          // Uniform track height for all tracks
-    int sectionHeaderHeight = 18;   // MPC-style section header height
+    int trackHeight = 92;           // Sleek hybrid clip row height
+    int expandedTrackHeight = 216;  // Expanded inline Piano Roll height
+    int sectionHeaderHeight = 18;   // Section header height
     
-    // MPC-style section headers
+    // Section headers
     std::unique_ptr<TrackSectionHeader> midiSectionHeader;
     std::unique_ptr<TrackSectionHeader> audioSectionHeader;
     
-    // Track colors palette (MPC-style cyan/red scheme)
+    // Track colors palette
     juce::Array<juce::Colour> trackColours = {
-        juce::Colour(0xFF00D4AA),  // Cyan/teal (MPC MIDI)
+        juce::Colour(0xFF00D4AA),  // Teal
         juce::Colour(0xFF2196F3),  // Blue
         juce::Colour(0xFF4CAF50),  // Green
         juce::Colour(0xFFFF6B00),  // Orange
         juce::Colour(0xFF9C27B0),  // Purple
         juce::Colour(0xFFE91E63),  // Pink
-        juce::Colour(0xFFFFEB3B),  // Yellow
+        juce::Colour(0xFFFFCA28),  // Amber
         juce::Colour(0xFFF44336),  // Red
     };
     
-    juce::TextButton addTrackButton { "+" };
+    juce::TextButton addTrackButton { "+ Add Track" };
     
     juce::Viewport viewport;
     juce::Component contentComponent;

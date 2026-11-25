@@ -62,6 +62,10 @@ public:
         @param size Size in bytes
         @returns true if loaded successfully */
     bool loadFromMemory(const void* data, int size);
+
+    /** Create a lightweight voice-independent clone sharing sample memory with another SF2Instrument.
+        Uses TinySoundFont's reference-counted tsf_copy() so multiple tracks share one SF2 in RAM. */
+    bool loadFromShared(const SF2Instrument& source);
     
     /** Unload the current soundfont. */
     void unload();
@@ -154,6 +158,7 @@ private:
     int currentBufferSize = 512;
     int activePreset = 0;
     float gain = 1.0f;
+    float globalVolumeDb = -6.0f;
     
     // Render buffer for interleaved audio
     std::vector<float> renderBuffer;

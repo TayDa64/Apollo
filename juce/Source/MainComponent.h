@@ -258,6 +258,7 @@ private:
 
     //==============================================================================
     void syncTrackAudioFromProjectState();
+    int resolveAudioTrackIndexForProjectTrack(int projectTrackIndex) const;
     void applyDefaultSynthSettingsForTrackFromProjectState(int trackIndex);
     void applyGeneratedInstrumentSamples(const GenerationResult& result);
     void applyGeneratedInstrumentPatchSubset(const GenerationResult& result);
@@ -271,6 +272,10 @@ private:
     float currentProgress = 0.0f;
     juce::String currentStatus = "Ready";
     juce::String currentGenre = "auto";  // Default genre (synced with GenreSelector)
+    juce::String currentSongPrompt;
+    juce::String currentSongGenre;
+    juce::String currentSongKey;
+    juce::String currentSongMode;
     bool initialInstrumentsRequested = false;
     AnalyzeResult lastAnalyzeResult;  // Store last analysis for Apply action
 
@@ -302,6 +307,7 @@ private:
     bool takeRenderPending = false;
     bool expansionResolvePending = false;
     bool suppressProjectMidiSync = false;
+    bool applyingGeneratedInstruments = false;
     
     //==============================================================================
     void startPythonServer();

@@ -17,6 +17,16 @@
 namespace mmg
 {
 
+namespace
+{
+// Protects TinySoundFont's shared refCount in tsf_copy() / tsf_close().
+juce::CriticalSection& getTsfRefCountLock()
+{
+    static juce::CriticalSection sharedLock;
+    return sharedLock;
+}
+} // namespace
+
 //==============================================================================
 SF2Instrument::SF2Instrument()
 {
@@ -54,12 +64,9 @@ bool SF2Instrument::load(const juce::File& sf2File)
     
     filePath = sf2File.getFullPathName();
     
-    // Configure output
+    // Configure output with clean multi-track headroom (-6 dB) to prevent polyphonic clipping
     tsf_set_output(soundFont, TSF_STEREO_INTERLEAVED, 
-                   static_cast<int>(currentSampleRate), 0.0f);
-    
-    // Apply gain boost for better audibility (SF2 samples are often quiet)
-    tsf_set_volume(soundFont, 4.0f);  // +12dB boost
+                   static_cast<int>(currentSampleRate), globalVolumeDb);
     
     DBG("SF2Instrument: Loaded " << sf2File.getFileName() 
         << " with " << getNumPresets() << " presets");
@@ -84,9 +91,34 @@ bool SF2Instrument::loadFromMemory(const void* data, int size)
     filePath = "<memory>";
     
     tsf_set_output(soundFont, TSF_STEREO_INTERLEAVED,
-                   static_cast<int>(currentSampleRate), 0.0f);
-    tsf_set_volume(soundFont, 4.0f);  // +12dB boost
+                   static_cast<int>(currentSampleRate), globalVolumeDb);
     
+    return true;
+}
+
+bool SF2Instrument::loadFromShared(const SF2Instrument& source)
+{
+    if (&source == this)
+        return isLoaded();
+
+    unload();
+
+    const juce::ScopedLock sl(lock);
+    const juce::ScopedLock refSl(getTsfRefCountLock());
+
+    if (source.soundFont == nullptr)
+        return false;
+
+    soundFont = tsf_copy(source.soundFont);
+    if (soundFont == nullptr)
+        return false;
+
+    filePath = source.filePath;
+    activePreset = 0;
+
+    tsf_set_output(soundFont, TSF_STEREO_INTERLEAVED,
+                   static_cast<int>(currentSampleRate), globalVolumeDb);
+
     return true;
 }
 
@@ -96,6 +128,7 @@ void SF2Instrument::unload()
     
     if (soundFont != nullptr)
     {
+        const juce::ScopedLock refSl(getTsfRefCountLock());
         tsf_close(soundFont);
         soundFont = nullptr;
     }
@@ -166,36 +199,41 @@ void SF2Instrument::setActivePreset(int presetIndex)
 
 void SF2Instrument::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    currentSampleRate = sampleRate;
-    currentBufferSize = samplesPerBlock;
-    
-    // Resize render buffer for interleaved stereo
-    renderBuffer.resize(samplesPerBlock * 2, 0.0f);
-    
     const juce::ScopedLock sl(lock);
+
+    if (sampleRate > 0.0)
+        currentSampleRate = sampleRate;
+    if (samplesPerBlock > 0)
+        currentBufferSize = samplesPerBlock;
+    
+    // Resize render buffer for interleaved stereo under lock
+    if (currentBufferSize > 0)
+        renderBuffer.resize(static_cast<size_t>(currentBufferSize) * 2, 0.0f);
     
     if (soundFont != nullptr)
     {
         tsf_set_output(soundFont, TSF_STEREO_INTERLEAVED,
-                       static_cast<int>(sampleRate), 0.0f);
+                       static_cast<int>(currentSampleRate), globalVolumeDb);
     }
 }
 
 void SF2Instrument::setSampleRate(double sampleRate)
 {
-    currentSampleRate = sampleRate;
-    
     const juce::ScopedLock sl(lock);
+
+    if (sampleRate > 0.0)
+        currentSampleRate = sampleRate;
     
     if (soundFont != nullptr)
     {
         tsf_set_output(soundFont, TSF_STEREO_INTERLEAVED,
-                       static_cast<int>(sampleRate), 0.0f);
+                       static_cast<int>(currentSampleRate), globalVolumeDb);
     }
 }
 
 void SF2Instrument::releaseResources()
 {
+    const juce::ScopedLock sl(lock);
     renderBuffer.clear();
     renderBuffer.shrink_to_fit();
 }
@@ -297,11 +335,12 @@ void SF2Instrument::renderNextBlock(juce::AudioBuffer<float>& buffer, int startS
 void SF2Instrument::setGlobalVolumeDb(float db)
 {
     const juce::ScopedLock sl(lock);
+    globalVolumeDb = db;
     
     if (soundFont != nullptr)
     {
-        float linear = juce::Decibels::decibelsToGain(db);
-        tsf_set_volume(soundFont, linear);
+        tsf_set_output(soundFont, TSF_STEREO_INTERLEAVED,
+                       static_cast<int>(currentSampleRate), globalVolumeDb);
     }
 }
 

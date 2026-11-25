@@ -102,7 +102,13 @@ public:
     float getHorizontalZoom() const { return hZoom; }
     float getVerticalZoom() const { return vZoom; }
     void zoomToFit();
-    void resetInitialZoom() { hasInitialZoom = false; }  // Reset so next setProjectState triggers zoomToFit
+    /** Frame initial vertical viewport on this track's notes without truncating playable keys. */
+    void fitVerticalToNotes();
+    /** Set this track's full playable MIDI note range (expanded automatically if notes fall outside). */
+    void setPlayableRange(int minPlayableNote, int maxPlayableNote);
+    int getPlayableMinNote() const { return getEffectiveMinNote(); }
+    int getPlayableMaxNote() const { return getEffectiveMaxNote(); }
+    void resetInitialZoom() { hasInitialZoom = false; hasInitialVerticalFit = false; }  // Reset so next setProjectState triggers zoomToFit
     
     // Scroll controls (for sync with ArrangementView)
     void setScrollX(double scrollSeconds);
@@ -254,6 +260,15 @@ private:
     // Note range
     static constexpr int minNote = 21;   // A0
     static constexpr int maxNote = 108;  // C8
+    int playableMinNote = minNote;       // Per-track full playable lower bound (never truncates keys)
+    int playableMaxNote = maxNote;       // Per-track full playable upper bound (never truncates keys)
+    int embeddedMinNote = minNote;       // Effective lower bound in embedded mode (playable U track notes)
+    int embeddedMaxNote = maxNote;       // Effective upper bound in embedded mode (playable U track notes)
+    bool hasInitialVerticalFit = false;
+    int getEffectiveMinNote() const { return embeddedMode ? embeddedMinNote : minNote; }
+    int getEffectiveMaxNote() const { return embeddedMode ? embeddedMaxNote : maxNote; }
+    int clampScrollY(int targetScrollY) const;
+    int resolveAudioTrackIndex(int projectTrackIndex) const;
     
     // Track colors and visibility
     juce::Array<juce::Colour> trackColors;

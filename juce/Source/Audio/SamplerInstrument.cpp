@@ -86,19 +86,21 @@ void ZonedSamplerVoice::startNote(int midiNoteNumber, float velocity,
         // Calculate pitch ratio based on distance from root note
         double rootFreq = juce::MidiMessage::getMidiNoteInHertz(sound->midiRootNote);
         double noteFreq = juce::MidiMessage::getMidiNoteInHertz(midiNoteNumber);
+        const double playbackSr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
+        const double sourceSr = sound->sourceSampleRate > 0.0 ? sound->sourceSampleRate : playbackSr;
         
-        pitchRatio = noteFreq / rootFreq * (sound->sourceSampleRate / getSampleRate());
+        pitchRatio = noteFreq / rootFreq * (sourceSr / playbackSr);
         
         sourceSamplePosition = 0.0;
         
-        // Velocity-sensitive gain with stereo spread
-        // Apply velocity curve and boost for better audibility
-        // Using a power curve for more natural velocity response
-        // Boost by ~4x (12dB) to compensate for quiet sample levels
-        float velocityCurve = std::pow(velocity, 0.6f);  // Even softer velocity curve for louder low-velocity hits
-        float gainBoost = 4.0f;  // +12dB boost
-        lgain = velocityCurve * gainBoost;
-        rgain = velocityCurve * gainBoost;
+        // Clean velocity-sensitive gain with polyphonic multi-track headroom.
+        // Normalized WAV expansion samples already peak near 0 dBFS, so a +12 dB
+        // boost would clip single notes and distort the entire mix.
+        const float clampedVel = juce::jlimit(0.0f, 1.0f, velocity);
+        const float velocityCurve = std::pow(clampedVel, 0.85f);
+        constexpr float headroomGain = 0.65f;
+        lgain = velocityCurve * headroomGain;
+        rgain = velocityCurve * headroomGain;
         
         // Setup and trigger envelope
         adsr.setParameters(sound->adsrParams);

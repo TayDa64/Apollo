@@ -151,6 +151,12 @@ public:
     
     /** Get BPM (detected or from MIDI) */
     double getBPM() const { return bpm; }
+
+    /** Get initial GM program number (0-127, or -1 if none) for a 0-based MIDI channel. */
+    int getInitialChannelProgram(int channelIndex) const;
+
+    /** Get initial bank number (default 0, or 128 for drum channel 9) for a 0-based MIDI channel. */
+    int getInitialChannelBank(int channelIndex) const;
     
     /** Get last max sample level (for debug display) */
     float getLastMaxSample() const { return lastMaxSample.load(); }
@@ -240,6 +246,8 @@ private:
     static constexpr int numMidiChannels { 16 };
     std::array<std::atomic<int>, numMidiChannels> bankSelectMsb;
     std::array<std::atomic<int>, numMidiChannels> bankSelectLsb;
+    std::array<int, numMidiChannels> initialChannelProgram;
+    std::array<int, numMidiChannels> initialChannelBank;
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MidiPlayer)
 };

@@ -514,12 +514,12 @@ void OSCBridge::handleStatus(const juce::OSCMessage& message)
         juce::String reqId = obj->getProperty("request_id");
         juce::String taskId = obj->getProperty("task_id");
         
-        if (status == "generation_started")
+        if (status == "generation_started" || status == "regeneration_started")
         {
             if (reqId == currentRequestId)
             {
                 isRequestAcknowledged = true;
-                DBG("OSCBridge: Generation request acknowledged");
+                DBG("OSCBridge: " << status << " acknowledged");
                 listeners.call([reqId, taskId](Listener& l)
                 {
                     l.onGenerationAcknowledged(reqId, taskId);

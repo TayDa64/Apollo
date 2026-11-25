@@ -825,6 +825,38 @@ namespace Project
             int timeFormat = midi.getTimeFormat();
             double ticksPerBeat = (timeFormat > 0) ? (double)timeFormat : 960.0;
 
+            // Preserve the MIDI file's native tempo so exportToMidiFile() round-trips BPM cleanly
+            double importedBpm = 0.0;
+            for (int t = 0; t < midi.getNumTracks() && importedBpm <= 0.0; ++t)
+            {
+                if (const auto* track = midi.getTrack(t))
+                {
+                    for (int i = 0; i < track->getNumEvents(); ++i)
+                    {
+                        const auto& msg = track->getEventPointer(i)->message;
+                        if (msg.isTempoMetaEvent())
+                        {
+                            const double spqn = msg.getTempoSecondsPerQuarterNote();
+                            if (spqn > 0.0)
+                            {
+                                importedBpm = 60.0 / spqn;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (importedBpm > 0.0)
+            {
+                auto genNode = projectTree.getChildWithName(IDs::GENERATION);
+                if (!genNode.isValid())
+                {
+                    genNode = juce::ValueTree(IDs::GENERATION);
+                    projectTree.addChild(genNode, -1, nullptr);
+                }
+                genNode.setProperty(IDs::bpm, importedBpm, nullptr);
+            }
+
             undoManager.beginNewTransaction("Import MIDI");
             clearNotes();
             
@@ -870,6 +902,7 @@ namespace Project
                 }
 
                 int firstProgram = -1;
+                int firstMidiChannel = -1;
                 int trackNoteCount = 0;
                 bool isDrumChannel = false;
                 for (int i = 0; i < seq.getNumEvents(); ++i)
@@ -880,6 +913,8 @@ namespace Project
                     if (ev->message.isNoteOn())
                     {
                         ++trackNoteCount;
+                        if (firstMidiChannel < 0)
+                            firstMidiChannel = juce::jlimit(0, 15, ev->message.getChannel() - 1);
                         if (ev->message.getChannel() == 10)
                             isDrumChannel = true;
                     }
@@ -915,6 +950,8 @@ namespace Project
                     ensureTrackDefaults(trackNode);
                     trackNode.setProperty(IDs::name, identity.displayTrackName, &undoManager);
                     trackNode.setProperty(IDs::midiSourceTrackIndex, t, &undoManager);
+                    if (firstMidiChannel >= 0)
+                        trackNode.setProperty(IDs::midiChannel, firstMidiChannel, &undoManager);
                     if (firstProgram >= 0)
                         trackNode.setProperty(IDs::midiProgram, firstProgram, &undoManager);
                     if (identity.instrumentDisplayName.isNotEmpty())
@@ -962,6 +999,43 @@ namespace Project
         midi.setTicksPerQuarterNote(960);
         
         juce::MidiMessageSequence seq;
+
+        // Emit native song tempo so Live Mix edits never snap back to 120 BPM
+        double exportBpm = 120.0;
+        if (auto genNode = projectTree.getChildWithName(IDs::GENERATION); genNode.isValid() && genNode.hasProperty(IDs::bpm))
+        {
+            const double storedBpm = (double)genNode.getProperty(IDs::bpm);
+            if (storedBpm > 20.0 && storedBpm <= 320.0)
+                exportBpm = storedBpm;
+        }
+        const int microsecondsPerQuarterNote = juce::jmax(1, (int)std::round(60000000.0 / exportBpm));
+        seq.addEvent(juce::MidiMessage::tempoMetaEvent(microsecondsPerQuarterNote), 0.0);
+
+        // Map compact project trackIndex -> actual 0-based MIDI channel (e.g. Drums stay on Ch 10 = 9)
+        // and emit initial GM program changes so SF2 presets stay intact across note edits.
+        std::map<int, int> trackToMidiChannel;
+        auto mixerNode = getMixerNode();
+        if (mixerNode.isValid())
+        {
+            for (const auto& child : mixerNode)
+            {
+                if (!child.hasType(IDs::TRACK))
+                    continue;
+                const int idx = (int)child.getProperty(IDs::index, -1);
+                if (idx < 0)
+                    continue;
+                const int midiCh0 = child.hasProperty(IDs::midiChannel)
+                    ? juce::jlimit(0, 15, (int)child.getProperty(IDs::midiChannel))
+                    : juce::jlimit(0, 15, idx);
+                trackToMidiChannel[idx] = midiCh0;
+
+                if (child.hasProperty(IDs::midiProgram))
+                {
+                    const int prog = juce::jlimit(0, 127, (int)child.getProperty(IDs::midiProgram));
+                    seq.addEvent(juce::MidiMessage::programChange(midiCh0 + 1, prog), 0.0);
+                }
+            }
+        }
         
         auto notesNode = projectTree.getChildWithName(IDs::NOTES);
         if (notesNode.isValid())
@@ -974,15 +1048,10 @@ namespace Project
                     double start = note.getProperty(IDs::start);
                     double length = note.getProperty(IDs::length);
                     int vel = note.getProperty(IDs::velocity);
-                    // IDs::channel is a 0-based track index in our model.
-                    // JUCE MIDI channels are 1..16, and MidiPlayer maps (channel - 1) back to track index.
                     int trackIndex = (int) note.getProperty(IDs::channel);
-                    int ch = juce::jlimit(1, 16, trackIndex + 1);
-                    
-                    // Convert beats to ticks
-                    // juce::MidiFile expects ticks if we don't use setTicksPerQuarterNote?
-                    // Actually, if we use addEvent with timestamp, we need to know the unit.
-                    // If we setTicksPerQuarterNote(960), then timestamp 960 = 1 beat.
+                    auto chIt = trackToMidiChannel.find(trackIndex);
+                    const int midiCh0 = (chIt != trackToMidiChannel.end()) ? chIt->second : trackIndex;
+                    int ch = juce::jlimit(1, 16, midiCh0 + 1);
                     
                     int startTicks = (int)(start * 960.0);
                     int endTicks = (int)((start + length) * 960.0);

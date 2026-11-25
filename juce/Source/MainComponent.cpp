@@ -36,7 +36,8 @@ bool isDefaultSynthInstrumentId(const juce::String& instrumentId)
 
 bool isGeneratedMidiProgramInstrumentId(const juce::String& instrumentId)
 {
-    return instrumentId.startsWithIgnoreCase("gm_program:");
+    return instrumentId.startsWithIgnoreCase("gm_program:")
+        || instrumentId.startsWithIgnoreCase("midi:");
 }
 
 juce::File sampleFileFromInstrumentId(const juce::String& instrumentId)
@@ -1394,8 +1395,21 @@ void MainComponent::syncTrackAudioFromProjectState()
             instrumentId = "default_sine";
 
         // Reuse the same codepath as user selection so behavior stays consistent.
+        juce::ScopedValueSetter<bool> guard(applyingGeneratedInstruments, true);
         trackInstrumentSelected(trackIndex, instrumentId);
     }
+}
+
+int MainComponent::resolveAudioTrackIndexForProjectTrack(int projectTrackIndex) const
+{
+    if (projectTrackIndex < 0)
+        return projectTrackIndex;
+
+    auto trackNode = const_cast<AppState&>(appState).getProjectState().getTrackNode(projectTrackIndex);
+    if (trackNode.isValid() && trackNode.hasProperty(Project::IDs::midiChannel))
+        return (int)trackNode.getProperty(Project::IDs::midiChannel);
+
+    return projectTrackIndex;
 }
 
 void MainComponent::applyDefaultSynthSettingsForTrackFromProjectState(int trackIndex)
@@ -1404,6 +1418,7 @@ void MainComponent::applyDefaultSynthSettingsForTrackFromProjectState(int trackI
     if (!trackNode.isValid())
         return;
 
+    const int audioTrackIndex = resolveAudioTrackIndexForProjectTrack(trackIndex);
     const int wfId = (int)trackNode.getProperty(Project::IDs::defaultSynthWaveform, 1);
     mmg::AudioEngine::DefaultSynthWaveform waveformEnum = mmg::AudioEngine::DefaultSynthWaveform::Sine;
     switch (wfId)
@@ -1415,36 +1430,37 @@ void MainComponent::applyDefaultSynthSettingsForTrackFromProjectState(int trackI
         default: waveformEnum = mmg::AudioEngine::DefaultSynthWaveform::Sine; break;
     }
 
-    audioEngine.setTrackDefaultSynthWaveform(trackIndex, waveformEnum);
+    audioEngine.setTrackDefaultSynthWaveform(audioTrackIndex, waveformEnum);
 
-    audioEngine.setTrackDefaultSynthParam(trackIndex,
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
                                           mmg::AudioEngine::DefaultSynthParam::AttackSeconds,
                                           (float)trackNode.getProperty(Project::IDs::defaultSynthAttack, 0.001f));
-    audioEngine.setTrackDefaultSynthParam(trackIndex,
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
                                           mmg::AudioEngine::DefaultSynthParam::DecaySeconds,
                                           (float)trackNode.getProperty(Project::IDs::defaultSynthDecay, 0.0f));
-    audioEngine.setTrackDefaultSynthParam(trackIndex,
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
                                           mmg::AudioEngine::DefaultSynthParam::SustainLevel,
                                           (float)trackNode.getProperty(Project::IDs::defaultSynthSustain, 1.0f));
-    audioEngine.setTrackDefaultSynthParam(trackIndex,
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
                                           mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds,
                                           (float)trackNode.getProperty(Project::IDs::defaultSynthRelease, 0.2f));
-    audioEngine.setTrackDefaultSynthParam(trackIndex,
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
                                           mmg::AudioEngine::DefaultSynthParam::CutoffHz,
                                           (float)trackNode.getProperty(Project::IDs::defaultSynthCutoff, 16000.0f));
-    audioEngine.setTrackDefaultSynthParam(trackIndex,
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
                                           mmg::AudioEngine::DefaultSynthParam::CutoffVelocityDeltaHz,
                                           (float)trackNode.getProperty(Project::IDs::defaultSynthCutoffVelocityDelta, 0.0f));
-    audioEngine.setTrackDefaultSynthParam(trackIndex,
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
                                           mmg::AudioEngine::DefaultSynthParam::LfoRateHz,
                                           (float)trackNode.getProperty(Project::IDs::defaultSynthLfoRate, 5.0f));
-    audioEngine.setTrackDefaultSynthParam(trackIndex,
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
                                           mmg::AudioEngine::DefaultSynthParam::LfoDepth,
                                           (float)trackNode.getProperty(Project::IDs::defaultSynthLfoDepth, 0.0f));
 }
 
 void MainComponent::applyGeneratedInstrumentSamples(const GenerationResult& result)
 {
+    juce::ScopedValueSetter<bool> guard(applyingGeneratedInstruments, true);
     juce::var instrumentsVar = result.instrumentsUsed;
 
     // Fallback to project_metadata.json if result didn't include instruments or sent an empty list.
@@ -1490,8 +1506,13 @@ void MainComponent::applyGeneratedInstrumentSamples(const GenerationResult& resu
 
         const int trackIndex = (int)child.getProperty(Project::IDs::index, 0);
         const auto trackName = child.getProperty(Project::IDs::name).toString();
+        const bool isDrumChannelTrack = child.hasProperty(Project::IDs::midiChannel)
+            && (int)child.getProperty(Project::IDs::midiChannel) == 9;
         auto existingId = child.getProperty(Project::IDs::instrumentId).toString();
-        if (!isDefaultSynthInstrumentId(existingId))
+        if (!isDefaultSynthInstrumentId(existingId) && !isGeneratedMidiProgramInstrumentId(existingId))
+            continue;
+        // Keep full GM Drum Kit on Channel 10 rather than mapping one single-shot WAV across all pads
+        if (isDrumChannelTrack)
             continue;
 
         juce::var selected;
@@ -1548,6 +1569,7 @@ void MainComponent::applyGeneratedInstrumentSamples(const GenerationResult& resu
 
 void MainComponent::applyGeneratedInstrumentPatchSubset(const GenerationResult& result)
 {
+    juce::ScopedValueSetter<bool> guard(applyingGeneratedInstruments, true);
     juce::var patchesVar = result.instrumentPatches;
 
     // Fallback to project_metadata.json if result didn't include patches or sent an empty list.
@@ -1578,7 +1600,7 @@ void MainComponent::applyGeneratedInstrumentPatchSubset(const GenerationResult& 
             continue;
 
         const auto instrumentId = child.getProperty(Project::IDs::instrumentId).toString();
-        if (!isDefaultSynthInstrumentId(instrumentId))
+        if (!isDefaultSynthInstrumentId(instrumentId) && !isGeneratedMidiProgramInstrumentId(instrumentId))
             continue;
 
         eligibleTracks.push_back({
@@ -1677,6 +1699,11 @@ void MainComponent::applyGeneratedInstrumentPatchSubset(const GenerationResult& 
             DBG("MainComponent: InstrumentPatch sample hint missing for track " << track.index
                 << ": " << samplePathHint);
         }
+
+        // Keep shared FluidR3_GM SoundFont audio intact when available; only fall back
+        // to Default Synth patch approximation if no GM SoundFont is loaded.
+        if (audioEngine.hasDefaultGmSoundFontLoaded())
+            continue;
 
         const auto subset = buildDefaultSynthPreviewSubset(matchedPatchVar);
         if (!subset.hasAnyValue())
@@ -2653,8 +2680,41 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
             }
         }
 
-        // Sync native song BPM to AudioEngine, Transport BPM slider, and grids
+        // Sync native song BPM and song context (genre / key / mode) for Regenerate parity
         {
+            if (result.genre.trim().isNotEmpty() && !result.genre.trim().equalsIgnoreCase("auto"))
+                currentSongGenre = result.genre.trim();
+            if (result.key.trim().isNotEmpty())
+            {
+                currentSongKey = result.key.trim();
+                appState.setKey(currentSongKey);
+            }
+            if (result.midiPath.isNotEmpty())
+            {
+                if (auto entry = findMetadataEntryForMidi(juce::File(result.midiPath));
+                    auto* entryObj = entry.getDynamicObject())
+                {
+                    const auto savedPrompt = entryObj->getProperty("prompt").toString().trim();
+                    if (savedPrompt.isNotEmpty())
+                        currentSongPrompt = savedPrompt;
+                    if (auto parsed = entryObj->getProperty("parsed"); auto* parsedObj = parsed.getDynamicObject())
+                    {
+                        const auto g = parsedObj->getProperty("genre").toString().trim();
+                        if (g.isNotEmpty() && !g.equalsIgnoreCase("auto"))
+                            currentSongGenre = g;
+                        const auto k = parsedObj->getProperty("key").toString().trim();
+                        if (k.isNotEmpty())
+                        {
+                            currentSongKey = k;
+                            appState.setKey(k);
+                        }
+                        const auto s = parsedObj->getProperty("scale").toString().trim();
+                        if (s.isNotEmpty())
+                            currentSongMode = s;
+                    }
+                }
+            }
+
             double songBpm = audioEngine.getMidiPlayer().getBPM();
             if (songBpm <= 0.0)
                 songBpm = (double)appState.getBPM();
@@ -3023,6 +3083,14 @@ void MainComponent::generateRequested(const juce::String& prompt)
         request.numTakes = appState.getNumTakes();
         request.renderAudio = true;
 
+        if (prompt.trim().isNotEmpty())
+        {
+            currentSongPrompt = prompt.trim();
+            appState.setPrompt(currentSongPrompt);
+        }
+        if (currentGenre.trim().isNotEmpty() && !currentGenre.trim().equalsIgnoreCase("auto"))
+            currentSongGenre = currentGenre.trim();
+
         auto outputDir = resolveDefaultOutputDir();
         request.outputDir = outputDir.getFullPathName();
         appendGenerateLog(outputDir, request.requestId, request.prompt);
@@ -3195,6 +3263,12 @@ void MainComponent::fileSelected(const juce::File& file)
     }
     else if (file.hasFileExtension(".mid;.midi"))
     {
+        // Clear previous song's context before hydrating metadata for the newly selected file
+        currentSongPrompt.clear();
+        currentSongGenre.clear();
+        currentSongKey.clear();
+        currentSongMode.clear();
+
         // Hydrate saved metadata from project_metadata.json (current or history)
         GenerationResult hydrated;
         hydrated.midiPath = file.getFullPathName();
@@ -3204,11 +3278,28 @@ void MainComponent::fileSelected(const juce::File& file)
         juce::String stageBadge;
         if (auto entry = findMetadataEntryForMidi(file); auto* entryObj = entry.getDynamicObject())
         {
+            const auto savedPrompt = entryObj->getProperty("prompt").toString().trim();
+            if (savedPrompt.isNotEmpty())
+                currentSongPrompt = savedPrompt;
+
             if (auto parsed = entryObj->getProperty("parsed"); auto* parsedObj = parsed.getDynamicObject())
             {
                 const auto parsedGenre = parsedObj->getProperty("genre").toString().trim();
                 if (parsedGenre.isNotEmpty())
+                {
                     hydrated.genre = parsedGenre;
+                    if (!parsedGenre.equalsIgnoreCase("auto"))
+                        currentSongGenre = parsedGenre;
+                }
+                const auto parsedKey = parsedObj->getProperty("key").toString().trim();
+                if (parsedKey.isNotEmpty())
+                {
+                    currentSongKey = parsedKey;
+                    appState.setKey(parsedKey);
+                }
+                const auto parsedScale = parsedObj->getProperty("scale").toString().trim();
+                if (parsedScale.isNotEmpty())
+                    currentSongMode = parsedScale;
             }
             if (auto outputs = entryObj->getProperty("outputs"); auto* outputsObj = outputs.getDynamicObject())
             {
@@ -3313,6 +3404,12 @@ void MainComponent::regenerateRequested(int startBar, int endBar, const juce::St
 {
     DBG("MainComponent: Regenerate requested bars " << startBar << "-" << endBar);
 
+    if (appState.isGenerating())
+    {
+        DBG("Generation/regeneration already in progress, ignoring request");
+        return;
+    }
+
     if (!ensureBackendConnected("Regenerate"))
         return;
 
@@ -3324,22 +3421,104 @@ void MainComponent::regenerateRequested(int startBar, int endBar, const juce::St
         request.tracks = tracks;
         request.seedStrategy = "new";
         
-        // Get current context from app state
-        request.bpm = appState.getBPM();
-        request.key = appState.getKey();
-        request.genre = currentGenre;
+        // Pass user's active prompt, BPM, key, mode, and genre choices.
+        // Prefer the actual text currently typed in PromptPanel (not stale lastActivePrompt
+        // from an earlier song), then fall back to the loaded song's prompt.
+        juce::String typedPrompt;
+        juce::String negativePrompt;
+        if (promptPanel)
+        {
+            typedPrompt = promptPanel->getPromptText().trim();
+            negativePrompt = promptPanel->getNegativePromptText().trim();
+        }
+        const bool userTypedNewPrompt = typedPrompt.isNotEmpty()
+            && !typedPrompt.equalsIgnoreCase(currentSongPrompt.trim());
 
-        // Apply-once per-request overrides (merged into options)
+        juce::String activePrompt = typedPrompt;
+        if (activePrompt.isEmpty())
+            activePrompt = currentSongPrompt.trim();
+        if (activePrompt.isEmpty() && promptPanel)
+            activePrompt = promptPanel->getCombinedPrompt().trim();
+        if (activePrompt.isEmpty())
+            activePrompt = appState.getPrompt().trim();
+        if (negativePrompt.isNotEmpty() && !activePrompt.containsIgnoreCase("negative prompt:"))
+            activePrompt += " negative prompt: " + negativePrompt;
+        request.prompt = activePrompt;
+
+        request.bpm = appState.getBPM();
+        request.key = appState.getKey().trim().isNotEmpty()
+            ? appState.getKey().trim()
+            : currentSongKey.trim();
+        request.mode = currentSongMode.trim();
+
+        const bool hasExplicitSelectedGenre = currentGenre.trim().isNotEmpty()
+            && !currentGenre.trim().equalsIgnoreCase("auto")
+            && !currentGenre.trim().equalsIgnoreCase("auto-detect")
+            && !currentGenre.trim().equalsIgnoreCase("auto_detect");
+        if (hasExplicitSelectedGenre)
+            request.genre = currentGenre.trim();
+        else if (!userTypedNewPrompt && currentSongGenre.trim().isNotEmpty() && !currentSongGenre.trim().equalsIgnoreCase("auto"))
+            request.genre = currentSongGenre.trim();
+        else
+            request.genre = currentGenre.trim();
+
+        // Build extraOptions with output_dir, active track instruments, and any armed overrides
+        juce::DynamicObject::Ptr mergedOptions = new juce::DynamicObject();
+        auto outputDir = resolveDefaultOutputDir();
+        mergedOptions->setProperty("output_dir", outputDir.getFullPathName());
+        mergedOptions->setProperty("render_audio", true);
+
+        juce::Array<juce::var> instPaths;
+        juce::StringArray seenInstPaths;
+        auto addUniqueInstPath = [&instPaths, &seenInstPaths](const juce::String& pathStr) {
+            const auto trimmed = pathStr.trim();
+            if (trimmed.isNotEmpty() && !seenInstPaths.contains(trimmed, true))
+            {
+                seenInstPaths.add(trimmed);
+                instPaths.add(trimmed);
+            }
+        };
+        auto mixerNode = appState.getProjectState().getMixerNode();
+        for (const auto& child : mixerNode)
+        {
+            if (child.hasType(Project::IDs::TRACK))
+            {
+                addUniqueInstPath(child.getProperty(Project::IDs::path).toString());
+                const auto instId = child.getProperty(Project::IDs::instrumentId).toString();
+                if (instId.startsWithIgnoreCase(kSampleInstrumentPrefix))
+                    addUniqueInstPath(instId.fromFirstOccurrenceOf(":", false, false));
+            }
+        }
+        if (!instPaths.isEmpty())
+            mergedOptions->setProperty("instruments", instPaths);
+
+        // Apply-once per-request overrides (merged on top so explicit overrides win)
         if (nextRegenerateOverrides.isObject())
         {
-            request.extraOptions = nextRegenerateOverrides;
+            if (auto* extraObj = nextRegenerateOverrides.getDynamicObject())
+            {
+                for (const auto& prop : extraObj->getProperties())
+                    mergedOptions->setProperty(prop.name, prop.value);
+            }
             nextRegenerateOverrides = juce::var();
             updateControlsNextOverridesUi();
         }
+        request.extraOptions = juce::var(mergedOptions.get());
+
+        generationStatus = GenerationStatus::RequestSent;
+        generationRequestId = request.requestId;
+        generationTaskId.clear();
+        jsonRpcPollInFlight = false;
+        lastJsonRpcPollMs = 0;
+        jsonRpcMissingResultPolls = 0;
+        generationRequestTime = juce::Time::getCurrentTime();
         
         oscBridge->sendRegenerate(request);
+        appState.setGenerating(true);
         
-        currentStatus = "Regenerating bars " + juce::String(startBar) + "-" + juce::String(endBar) + "...";
+        currentStatus = "Regenerating bars " + juce::String(startBar + 1) + "-" + juce::String(endBar)
+                      + (request.genre.isNotEmpty() ? (" (" + request.genre + " @ " + juce::String(request.bpm) + " BPM)") : "")
+                      + "...";
         repaint();
     }
 }
@@ -3441,24 +3620,40 @@ void MainComponent::separateStemsRequested(const juce::File& file)
 
 void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& instrumentId)
 {
-    DBG("MainComponent: Track " << trackIndex << " instrument selected: " << instrumentId);
+    const int audioTrackIndex = resolveAudioTrackIndexForProjectTrack(trackIndex);
+    const bool isUserAction = !applyingGeneratedInstruments && !suppressProjectMidiSync;
+    DBG("MainComponent: Track " << trackIndex << " (MIDI ch " << audioTrackIndex << ") instrument selected: " << instrumentId);
+
+    // Ensure AudioEngine has enough tracks for generated multi-track songs (0..15)
+    while (audioTrackIndex >= 0 && audioEngine.getNumTracks() <= audioTrackIndex)
+        audioEngine.addTrack("Track " + juce::String(audioEngine.getNumTracks() + 1));
 
     if (isGeneratedMidiProgramInstrumentId(instrumentId))
     {
+        audioEngine.restoreTrackGmInstrument(audioTrackIndex);
         auto trackNode = appState.getProjectState().getTrackNode(trackIndex);
         const auto gmName = trackNode.isValid()
             ? trackNode.getProperty(Project::IDs::midiInstrumentName).toString()
             : juce::String();
-        currentStatus = gmName.isNotEmpty()
-            ? ("Generated MIDI instrument: " + gmName + " (backend WAV remains reference)")
-            : "Generated MIDI instrument retained (backend WAV remains reference)";
-        repaint();
+        if (isUserAction)
+        {
+            currentStatus = gmName.isNotEmpty()
+                ? ("Restored GM instrument: " + gmName + " on Track " + juce::String(trackIndex + 1))
+                : ("Restored GM instrument on Track " + juce::String(trackIndex + 1));
+            repaint();
+        }
         return;
     }
 
-    // Ensure AudioEngine has enough tracks for generated multi-track songs (> 4 tracks)
-    while (trackIndex >= 0 && audioEngine.getNumTracks() <= trackIndex)
-        audioEngine.addTrack("Track " + juce::String(audioEngine.getNumTracks() + 1));
+    auto maybeEnableLiveMixForUserInstrument = [this, isUserAction]() {
+        if (isUserAction
+            && audioEngine.hasAudioFileLoaded()
+            && audioEngine.hasMidiLoaded()
+            && !audioEngine.isPreferLiveTracksMix())
+        {
+            audioEngine.setPreferLiveTracksMix(true);
+        }
+    };
 
     juce::Component::SafePointer<MainComponent> safeThis(this);
     
@@ -3472,55 +3667,83 @@ void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& 
             return;
         }
 
-        currentStatus = "Loading sample...";
-        repaint();
+        if (isUserAction)
+        {
+            currentStatus = "Loading sample...";
+            repaint();
+        }
 
-        juce::Thread::launch([safeThis, trackIndex, sampleFile]() {
+        juce::Thread::launch([safeThis, trackIndex, audioTrackIndex, sampleFile, isUserAction]() {
             if (safeThis == nullptr)
                 return;
-            safeThis->audioEngine.loadInstrument(trackIndex, sampleFile, sampleFile.getFileNameWithoutExtension());
+            safeThis->audioEngine.loadInstrument(audioTrackIndex, sampleFile, sampleFile.getFileNameWithoutExtension());
 
-            juce::MessageManager::callAsync([safeThis, trackIndex, name = sampleFile.getFileNameWithoutExtension()]() {
+            juce::MessageManager::callAsync([safeThis, trackIndex, audioTrackIndex, isUserAction, name = sampleFile.getFileNameWithoutExtension()]() {
                 if (safeThis == nullptr)
                     return;
-                safeThis->audioEngine.playNote(trackIndex, 60, 0.75f, 0.3f);
-                safeThis->currentStatus = "Loaded " + name + " on Track " + juce::String(trackIndex + 1);
-                safeThis->repaint();
+                if (isUserAction)
+                {
+                    if (safeThis->audioEngine.hasAudioFileLoaded()
+                        && safeThis->audioEngine.hasMidiLoaded()
+                        && !safeThis->audioEngine.isPreferLiveTracksMix())
+                    {
+                        safeThis->audioEngine.setPreferLiveTracksMix(true);
+                    }
+                    if (!safeThis->audioEngine.isPlaying())
+                        safeThis->audioEngine.playNote(audioTrackIndex, 60, 0.70f, 0.28f);
+                    safeThis->currentStatus = "Loaded " + name + " on Track " + juce::String(trackIndex + 1) + " (Live Mix)";
+                    safeThis->repaint();
+                }
             });
         });
     }
     else if (instrumentId == "default_sine")
     {
         // Reset to simple sine synth (quick operation, no async needed)
-        audioEngine.loadTrackInstrument(trackIndex, "");
+        audioEngine.loadTrackInstrument(audioTrackIndex, "");
 
         // Apply persisted Default Synth settings immediately (so playback matches without selecting tracks).
         applyDefaultSynthSettingsForTrackFromProjectState(trackIndex);
+        maybeEnableLiveMixForUserInstrument();
     }
     else
     {
         // Show loading status
-        currentStatus = "Loading instrument...";
-        repaint();
+        if (isUserAction)
+        {
+            currentStatus = "Loading instrument...";
+            repaint();
+        }
         
         // Load instrument asynchronously to avoid blocking UI
-        juce::Thread::launch([safeThis, trackIndex, instrumentId]() {
+        juce::Thread::launch([safeThis, trackIndex, audioTrackIndex, instrumentId, isUserAction]() {
             if (safeThis == nullptr)
                 return;
-            bool success = safeThis->audioEngine.loadTrackInstrument(trackIndex, instrumentId);
+            bool success = safeThis->audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId);
             
             // Update UI on message thread
-            juce::MessageManager::callAsync([safeThis, trackIndex, success, instrumentId]() {
+            juce::MessageManager::callAsync([safeThis, trackIndex, audioTrackIndex, success, instrumentId, isUserAction]() {
                 if (safeThis == nullptr)
                     return;
                 if (success)
                 {
-                    safeThis->audioEngine.playNote(trackIndex, 60, 0.75f, 0.3f);
-                    safeThis->currentStatus = "Loaded instrument on Track " + juce::String(trackIndex + 1);
+                    if (isUserAction)
+                    {
+                        if (safeThis->audioEngine.hasAudioFileLoaded()
+                            && safeThis->audioEngine.hasMidiLoaded()
+                            && !safeThis->audioEngine.isPreferLiveTracksMix())
+                        {
+                            safeThis->audioEngine.setPreferLiveTracksMix(true);
+                        }
+                        if (!safeThis->audioEngine.isPlaying())
+                            safeThis->audioEngine.playNote(audioTrackIndex, 60, 0.70f, 0.28f);
+                        safeThis->currentStatus = "Loaded instrument on Track " + juce::String(trackIndex + 1) + " (Live Mix)";
+                    }
                 }
                 else
                 {
-                    safeThis->currentStatus = "Failed to load instrument";
+                    if (isUserAction)
+                        safeThis->currentStatus = "Failed to load instrument";
                     DBG("Failed to load instrument: " << instrumentId);
                 }
                 safeThis->repaint();
@@ -3531,7 +3754,8 @@ void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& 
 
 void MainComponent::trackLoadSF2Requested(int trackIndex)
 {
-    DBG("MainComponent: Track " << trackIndex << " load SF2 requested");
+    const int audioTrackIndex = resolveAudioTrackIndexForProjectTrack(trackIndex);
+    DBG("MainComponent: Track " << trackIndex << " (MIDI ch " << audioTrackIndex << ") load SF2 requested");
     
     auto fileChooser = std::make_shared<juce::FileChooser>(
         "Load SoundFont (SF2)",
@@ -3540,7 +3764,7 @@ void MainComponent::trackLoadSF2Requested(int trackIndex)
     );
     
     fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-        [this, trackIndex, fileChooser](const juce::FileChooser& chooser) {
+        [this, trackIndex, audioTrackIndex, fileChooser](const juce::FileChooser& chooser) {
             auto result = chooser.getResult();
             if (result.existsAsFile())
             {
@@ -3548,15 +3772,23 @@ void MainComponent::trackLoadSF2Requested(int trackIndex)
                 repaint();
                 
                 // Load SF2 on background thread
-                juce::Thread::launch([this, trackIndex, file = result]() {
-                    if (auto* track = audioEngine.getTrack(trackIndex))
+                juce::Thread::launch([this, audioTrackIndex, file = result]() {
+                    while (audioTrackIndex >= 0 && audioEngine.getNumTracks() <= audioTrackIndex)
+                        audioEngine.addTrack("Track " + juce::String(audioEngine.getNumTracks() + 1));
+                    if (auto* track = audioEngine.getTrack(audioTrackIndex))
                     {
                         bool success = track->loadSF2(file);
                         
                         juce::MessageManager::callAsync([this, success, fileName = file.getFileName()]() {
                             if (success)
                             {
-                                currentStatus = "Loaded: " + fileName;
+                                if (audioEngine.hasAudioFileLoaded()
+                                    && audioEngine.hasMidiLoaded()
+                                    && !audioEngine.isPreferLiveTracksMix())
+                                {
+                                    audioEngine.setPreferLiveTracksMix(true);
+                                }
+                                currentStatus = "Loaded: " + fileName + " (Live Mix)";
                             }
                             else
                             {
@@ -3572,7 +3804,8 @@ void MainComponent::trackLoadSF2Requested(int trackIndex)
 
 void MainComponent::trackLoadSFZRequested(int trackIndex)
 {
-    DBG("MainComponent: Track " << trackIndex << " load SFZ requested");
+    const int audioTrackIndex = resolveAudioTrackIndexForProjectTrack(trackIndex);
+    DBG("MainComponent: Track " << trackIndex << " (MIDI ch " << audioTrackIndex << ") load SFZ requested");
     
     auto fileChooser = std::make_shared<juce::FileChooser>(
         "Load SFZ Instrument",
@@ -3581,7 +3814,7 @@ void MainComponent::trackLoadSFZRequested(int trackIndex)
     );
     
     fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-        [this, trackIndex, fileChooser](const juce::FileChooser& chooser) {
+        [this, trackIndex, audioTrackIndex, fileChooser](const juce::FileChooser& chooser) {
             auto result = chooser.getResult();
             if (result.existsAsFile())
             {
@@ -3589,15 +3822,23 @@ void MainComponent::trackLoadSFZRequested(int trackIndex)
                 repaint();
                 
                 // Load SFZ on background thread
-                juce::Thread::launch([this, trackIndex, file = result]() {
-                    if (auto* track = audioEngine.getTrack(trackIndex))
+                juce::Thread::launch([this, audioTrackIndex, file = result]() {
+                    while (audioTrackIndex >= 0 && audioEngine.getNumTracks() <= audioTrackIndex)
+                        audioEngine.addTrack("Track " + juce::String(audioEngine.getNumTracks() + 1));
+                    if (auto* track = audioEngine.getTrack(audioTrackIndex))
                     {
                         bool success = track->loadSFZ(file);
                         
                         juce::MessageManager::callAsync([this, success, fileName = file.getFileName()]() {
                             if (success)
                             {
-                                currentStatus = "Loaded: " + fileName;
+                                if (audioEngine.hasAudioFileLoaded()
+                                    && audioEngine.hasMidiLoaded()
+                                    && !audioEngine.isPreferLiveTracksMix())
+                                {
+                                    audioEngine.setPreferLiveTracksMix(true);
+                                }
+                                currentStatus = "Loaded: " + fileName + " (Live Mix)";
                             }
                             else
                             {
@@ -3651,15 +3892,27 @@ void MainComponent::instrumentChosen(const InstrumentInfo& info)
         int trackIndex = 0;
         if (mixerComponent)
             trackIndex = mixerComponent->getSelectedTrackIndex();
-            
-        audioEngine.loadInstrument(trackIndex, sampleFile, info.name);
-        currentStatus = "Loaded " + info.name + " to Track " + juce::String(trackIndex + 1);
+
+        const int audioTrackIndex = resolveAudioTrackIndexForProjectTrack(trackIndex);
+        while (audioTrackIndex >= 0 && audioEngine.getNumTracks() <= audioTrackIndex)
+            audioEngine.addTrack("Track " + juce::String(audioEngine.getNumTracks() + 1));
+
+        audioEngine.loadInstrument(audioTrackIndex, sampleFile, info.name);
+        if (audioEngine.hasAudioFileLoaded()
+            && audioEngine.hasMidiLoaded()
+            && !audioEngine.isPreferLiveTracksMix())
+        {
+            audioEngine.setPreferLiveTracksMix(true);
+        }
+        currentStatus = "Loaded " + info.name + " to Track " + juce::String(trackIndex + 1) + " (Live Mix)";
         
-        // Update ProjectState to reflect the change in the mixer
+        // Update ProjectState to reflect the change in the mixer and track header
         auto trackNode = appState.getProjectState().getTrackNode(trackIndex);
         if (trackNode.isValid())
         {
-            trackNode.setProperty(Project::IDs::name, info.name, nullptr);
+            trackNode.setProperty(Project::IDs::instrumentId,
+                                  juce::String(kSampleInstrumentPrefix) + sampleFile.getFullPathName(),
+                                  nullptr);
             // Also store the path for persistence
             trackNode.setProperty(Project::IDs::path, info.absolutePath, nullptr);
         }
@@ -4340,15 +4593,42 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
 {
     if (tree.hasType(Project::IDs::TRACK))
     {
-        int index = tree.getProperty(Project::IDs::index);
-        if (auto* track = audioEngine.getTrack(index))
+        const bool isMixProp = (property == Project::IDs::volume
+                             || property == Project::IDs::pan
+                             || property == Project::IDs::mute
+                             || property == Project::IDs::solo);
+        if (isMixProp)
         {
-            if (property == Project::IDs::volume)
-                track->setVolume(tree.getProperty(property));
-            else if (property == Project::IDs::mute)
-                track->setMute(tree.getProperty(property));
-            else if (property == Project::IDs::solo)
-                track->setSolo(tree.getProperty(property));
+            const int audioTrackIndex = tree.hasProperty(Project::IDs::midiChannel)
+                ? (int)tree.getProperty(Project::IDs::midiChannel)
+                : (int)tree.getProperty(Project::IDs::index);
+
+            while (audioTrackIndex >= 0 && audioEngine.getNumTracks() <= audioTrackIndex)
+                audioEngine.addTrack("Track " + juce::String(audioEngine.getNumTracks() + 1));
+
+            if (auto* track = audioEngine.getTrack(audioTrackIndex))
+            {
+                if (property == Project::IDs::volume)
+                    track->setVolume((float)(double)tree.getProperty(property));
+                else if (property == Project::IDs::pan)
+                    track->setPan((float)(double)tree.getProperty(property));
+                else if (property == Project::IDs::mute)
+                    track->setMute((bool)tree.getProperty(property));
+                else if (property == Project::IDs::solo)
+                    track->setSolo((bool)tree.getProperty(property));
+            }
+
+            // Option A: Auto-switch from stereo Master WAV to live per-track MIDI mix
+            // when the user edits a track's Vol / Pan / Mute / Solo so controls are heard live.
+            if (!suppressProjectMidiSync
+                && audioEngine.hasAudioFileLoaded()
+                && audioEngine.hasMidiLoaded()
+                && !audioEngine.isPreferLiveTracksMix())
+            {
+                audioEngine.setPreferLiveTracksMix(true);
+                currentStatus = "Live Mix active (per-track Vol / Pan / M / S enabled; click Master WAV to A/B)";
+                repaint();
+            }
         }
     }
     else if (tree.hasType(Project::IDs::NOTE))
@@ -4357,7 +4637,7 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
         juce::MessageManager::callAsync([this]() {
             if (suppressProjectMidiSync)
                 return;
-            if (audioEngine.hasAudioFileLoaded())
+            if (audioEngine.isUsingAudioFilePlayback())
                 return;
 
             auto midi = appState.getProjectState().exportToMidiFile();

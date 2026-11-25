@@ -328,19 +328,105 @@ void PianoRollComponent::zoomToFit()
     {
         scrollY = (minNoteFound + maxNoteFound) / 2;
         
-        // In embedded mode, auto-fit vertical zoom to show all notes
-        if (embeddedMode && getHeight() > 0)
-        {
-            int noteRange = maxNoteFound - minNoteFound + 1;
-            noteRange = juce::jmax(noteRange, 12);  // Minimum 1 octave visible
-            
-            float availableHeight = (float)getHeight();
-            float targetNoteHeight = availableHeight / (float)noteRange;
-            vZoom = juce::jlimit(0.3f, 4.0f, targetNoteHeight / (float)whiteKeyHeight);
-        }
+        // In embedded mode, tighten vertical zoom & playable range to this track's notes
+        if (embeddedMode)
+            fitVerticalToNotes();
     }
     
     scrollX = 0.0;
+}
+
+void PianoRollComponent::setPlayableRange(int minPlayableNote, int maxPlayableNote)
+{
+    const int lo = juce::jlimit(0, 127, juce::jmin(minPlayableNote, maxPlayableNote));
+    const int hi = juce::jlimit(lo + 11, 127, juce::jmax(minPlayableNote, maxPlayableNote));
+    playableMinNote = lo;
+    playableMaxNote = hi;
+    if (embeddedMode)
+        fitVerticalToNotes();
+}
+
+int PianoRollComponent::clampScrollY(int targetScrollY) const
+{
+    const int effMin = getEffectiveMinNote();
+    const int effMax = getEffectiveMaxNote();
+    if (getHeight() <= 0)
+        return juce::jlimit(effMin, effMax, targetScrollY);
+
+    const float noteHeight = juce::jmax(1.0f, whiteKeyHeight * vZoom);
+    const int halfVisible = juce::jmax(1, (int)std::floor((float)getHeight() / (2.0f * noteHeight)));
+    const int minScroll = effMin + halfVisible;
+    const int maxScroll = effMax - halfVisible;
+    if (minScroll <= maxScroll)
+        return juce::jlimit(minScroll, maxScroll, targetScrollY);
+
+    return (effMin + effMax) / 2;
+}
+
+int PianoRollComponent::resolveAudioTrackIndex(int projectTrackIndex) const
+{
+    if (projectState != nullptr && projectTrackIndex >= 0)
+    {
+        auto trackNode = projectState->getTrackNode(projectTrackIndex);
+        if (trackNode.isValid() && trackNode.hasProperty(Project::IDs::midiChannel))
+            return (int)trackNode.getProperty(Project::IDs::midiChannel);
+    }
+    return projectTrackIndex;
+}
+
+void PianoRollComponent::fitVerticalToNotes()
+{
+    int minNoteFound = 127;
+    int maxNoteFound = 0;
+
+    for (const auto& note : notes)
+    {
+        if (soloedTrack >= 0 && note.trackIndex != soloedTrack)
+            continue;
+        minNoteFound = juce::jmin(minNoteFound, note.noteNumber);
+        maxNoteFound = juce::jmax(maxNoteFound, note.noteNumber);
+    }
+
+    // Never truncate playable keys: embeddedMinNote/MaxNote spans the instrument's
+    // full playable range unioned with any notes present in this track.
+    const int hardFloor = drumMode ? 0 : minNote;
+    const int hardCeil = drumMode ? 127 : maxNote;
+    int rangeLow = juce::jlimit(hardFloor, hardCeil, playableMinNote);
+    int rangeHigh = juce::jlimit(hardFloor, hardCeil, playableMaxNote);
+
+    if (minNoteFound <= maxNoteFound)
+    {
+        rangeLow = juce::jmin(rangeLow, juce::jlimit(hardFloor, hardCeil, minNoteFound - 2));
+        rangeHigh = juce::jmax(rangeHigh, juce::jlimit(hardFloor, hardCeil, maxNoteFound + 2));
+    }
+    embeddedMinNote = rangeLow;
+    embeddedMaxNote = rangeHigh;
+
+    // Frame the initial viewport cleanly on the played notes (without locking out
+    // the rest of the playable keyboard, which remains scrollable above/below).
+    if (minNoteFound <= maxNoteFound)
+    {
+        const int activeLow = juce::jlimit(embeddedMinNote, embeddedMaxNote, minNoteFound - 2);
+        const int activeHigh = juce::jlimit(embeddedMinNote, embeddedMaxNote, maxNoteFound + 2);
+        const int activeSpan = juce::jmax(12, activeHigh - activeLow + 1);
+
+        if (embeddedMode && getHeight() > 0)
+        {
+            const float targetNoteHeight = (float)getHeight() / (float)activeSpan;
+            vZoom = juce::jlimit(0.70f, 1.50f, targetNoteHeight / (float)whiteKeyHeight);
+        }
+
+        scrollY = clampScrollY((activeLow + activeHigh) / 2);
+    }
+    else
+    {
+        if (embeddedMode && getHeight() > 0)
+            vZoom = 1.0f;
+        scrollY = clampScrollY(drumMode ? 42 : juce::jlimit(embeddedMinNote, embeddedMaxNote, 60));
+    }
+
+    hasInitialVerticalFit = (getHeight() > 0);
+    repaint();
 }
 
 //==============================================================================
@@ -499,16 +585,110 @@ void PianoRollComponent::drawBackground(juce::Graphics& g)
     int visibleNotes = (int)(getHeight() / noteHeight) + 2;
     int startNote = scrollY - visibleNotes / 2;
     
+    const int effMinNote = getEffectiveMinNote();
+    const int effMaxNote = getEffectiveMaxNote();
+
+    // In embedded mode (inside ArrangementView's horizontal Viewport), pin pitch labels
+    // and the subtle vertical playable-range indicator to the visible horizontal slice.
+    int visibleLeftX = noteArea.getX();
+    int visibleRightX = noteArea.getRight();
+    if (embeddedMode)
+    {
+        if (auto* vp = findParentComponentOfClass<juce::Viewport>())
+        {
+            if (auto* viewed = vp->getViewedComponent())
+            {
+                const auto localVis = getLocalArea(viewed, vp->getViewArea());
+                visibleLeftX = juce::jmax(noteArea.getX(), localVis.getX());
+                visibleRightX = juce::jmin(noteArea.getRight(), localVis.getRight());
+            }
+        }
+    }
+
     for (int i = 0; i < visibleNotes; ++i)
     {
         int noteNum = startNote + i;
-        if (noteNum < minNote || noteNum > maxNote) continue;
+        if (noteNum < effMinNote || noteNum > effMaxNote) continue;
         
         float y = noteToY(noteNum);
         bool isBlackKey = juce::MidiMessage::isMidiNoteBlack(noteNum);
         
         g.setColour(isBlackKey ? AppColours::surface.darker(0.1f) : AppColours::surface);
         g.fillRect(noteArea.getX(), (int)y, noteArea.getWidth(), (int)noteHeight);
+
+        if (embeddedMode && noteHeight >= 9.0f)
+        {
+            const bool isOctaveC = (noteNum % 12 == 0);
+            if (drumMode || isOctaveC || noteNum == effMinNote || noteNum == effMaxNote)
+            {
+                juce::String label;
+                if (drumMode)
+                {
+                    switch (noteNum)
+                    {
+                        case 35: label = "Kick 2"; break;
+                        case 36: label = "Kick"; break;
+                        case 37: label = "Rim"; break;
+                        case 38: label = "Snare"; break;
+                        case 39: label = "Clap"; break;
+                        case 40: label = "Snare 2"; break;
+                        case 41: label = "Fl Tom"; break;
+                        case 42: label = "CHat"; break;
+                        case 43: label = "Hi Fl Tom"; break;
+                        case 44: label = "PHat"; break;
+                        case 45: label = "Lo Tom"; break;
+                        case 46: label = "OHat"; break;
+                        case 47: label = "Mid Tom"; break;
+                        case 48: label = "Hi Tom"; break;
+                        case 49: label = "Crash"; break;
+                        case 51: label = "Ride"; break;
+                        default:
+                            if (isOctaveC)
+                                label = juce::MidiMessage::getMidiNoteName(noteNum, true, true, 3);
+                            break;
+                    }
+                }
+                else
+                {
+                    label = juce::MidiMessage::getMidiNoteName(noteNum, true, true, 3);
+                }
+
+                if (label.isNotEmpty())
+                {
+                    g.setColour(AppColours::textSecondary.withAlpha(isOctaveC ? 0.65f : 0.45f));
+                    g.setFont(juce::jmin(9.5f, noteHeight - 1.5f));
+                    g.drawText(label, visibleLeftX + 4, (int)y, 52, (int)noteHeight,
+                               juce::Justification::centredLeft, false);
+                }
+            }
+        }
+    }
+
+    // Subtle vertical playable-range indicator on the visible right edge in embedded mode
+    // so users immediately see that full playable keys are scrollable above/below.
+    if (embeddedMode && visibleRightX - visibleLeftX > 80 && effMaxNote > effMinNote && getHeight() > 24)
+    {
+        const float totalKeys = (float)(effMaxNote - effMinNote + 1);
+        const float visibleKeySpan = juce::jmin(totalKeys, (float)getHeight() / juce::jmax(1.0f, noteHeight));
+        if (visibleKeySpan < totalKeys - 0.5f)
+        {
+            const float trackTop = 4.0f;
+            const float trackH = (float)getHeight() - 8.0f;
+            const float thumbFrac = juce::jlimit(0.10f, 1.0f, visibleKeySpan / totalKeys);
+            const float thumbH = juce::jmax(14.0f, trackH * thumbFrac);
+
+            const float topVisibleNote = juce::jlimit((float)effMinNote, (float)effMaxNote,
+                                                      (float)scrollY + visibleKeySpan * 0.5f);
+            const float maxScrollSpan = juce::jmax(1.0f, totalKeys - visibleKeySpan);
+            const float posFrac = juce::jlimit(0.0f, 1.0f, ((float)effMaxNote - topVisibleNote) / maxScrollSpan);
+            const float thumbY = trackTop + posFrac * (trackH - thumbH);
+
+            const float barX = (float)(visibleRightX - 7);
+            g.setColour(AppColours::background.withAlpha(0.35f));
+            g.fillRoundedRectangle(barX, trackTop, 4.0f, trackH, 2.0f);
+            g.setColour(AppColours::textSecondary.withAlpha(0.45f));
+            g.fillRoundedRectangle(barX, thumbY, 4.0f, thumbH, 2.0f);
+        }
     }
 }
 
@@ -706,10 +886,12 @@ void PianoRollComponent::drawPianoKeys(juce::Graphics& g)
     int visibleNotes = (int)(getHeight() / noteHeight) + 2;
     int startNote = scrollY - visibleNotes / 2;
     
+    const int effMinNote = getEffectiveMinNote();
+    const int effMaxNote = getEffectiveMaxNote();
     for (int i = 0; i < visibleNotes; ++i)
     {
         int noteNum = startNote + i;
-        if (noteNum < minNote || noteNum > maxNote) continue;
+        if (noteNum < effMinNote || noteNum > effMaxNote) continue;
         
         float y = noteToY(noteNum);
         bool isBlackKey = juce::MidiMessage::isMidiNoteBlack(noteNum);
@@ -1064,9 +1246,9 @@ float PianoRollComponent::noteToY(int noteNumber) const
 
 int PianoRollComponent::yToNote(float y) const
 {
-    float noteHeight = whiteKeyHeight * vZoom;
-    int noteOffset = (int)((getHeight() / 2.0f - y) / noteHeight);
-    return scrollY + noteOffset;
+    float noteHeight = juce::jmax(1.0f, whiteKeyHeight * vZoom);
+    int noteOffset = (int)std::floor((y - getHeight() / 2.0f) / noteHeight);
+    return juce::jlimit(getEffectiveMinNote(), getEffectiveMaxNote(), scrollY - noteOffset);
 }
 
 //==============================================================================
@@ -1216,6 +1398,13 @@ void PianoRollComponent::resized()
         const int y = juce::jmax(margin, (rulerHeight - selectorH) / 2);
         trackSelector.setBounds(x, y, selectorW, selectorH);
     }
+    else
+    {
+        if (!hasInitialVerticalFit)
+            fitVerticalToNotes();
+        else
+            scrollY = clampScrollY(scrollY);
+    }
 }
 
 void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
@@ -1260,7 +1449,7 @@ void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
         {
             const int noteNum = yToNote(event.position.y);
             const int targetTrack = (soloedTrack >= 0) ? soloedTrack : lastAuditionTrackIndex;
-            audioEngine.playNote(targetTrack, noteNum, 0.85f);
+            audioEngine.playNote(resolveAudioTrackIndex(targetTrack), noteNum, 0.85f);
             return;
         }
         
@@ -1276,8 +1465,8 @@ void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
                     note->stateNode = resolved;
             }
 
-            // Play the note for feedback
-            audioEngine.playNote(note->trackIndex, note->noteNumber, note->velocity / 127.0f);
+            // Play the note for feedback on the track's actual MIDI audio channel
+            audioEngine.playNote(resolveAudioTrackIndex(note->trackIndex), note->noteNumber, note->velocity / 127.0f);
             lastAuditionTrackIndex = note->trackIndex;
 
             // Clicked on a note
@@ -1393,7 +1582,7 @@ void PianoRollComponent::mouseDrag(const juce::MouseEvent& event)
         float deltaY = event.position.y - lastMousePos.y;
         scrollX = juce::jmax(0.0, scrollX - deltaX / (100.0f * hZoom));
         float noteHeight = whiteKeyHeight * vZoom;
-        scrollY = juce::jlimit(minNote, maxNote, scrollY + (int)(deltaY / noteHeight));
+        scrollY = clampScrollY(scrollY + (int)(deltaY / noteHeight));
         lastMousePos = event.position;
         repaint();
         return;
@@ -1638,8 +1827,8 @@ void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& event)
     projectState->getUndoManager().beginNewTransaction("Add Note");
     projectState->addNote(noteNum, beat, 1.0, 100, targetTrack);
     
-    // Play the new note
-    audioEngine.playNote(targetTrack, noteNum, 100.0f / 127.0f);
+    // Play the new note on the track's actual MIDI audio channel
+    audioEngine.playNote(resolveAudioTrackIndex(targetTrack), noteNum, 100.0f / 127.0f);
 }
 
 bool PianoRollComponent::keyPressed(const juce::KeyPress& key)
@@ -1725,15 +1914,37 @@ void PianoRollComponent::mouseWheelMove(const juce::MouseEvent& event, const juc
         // Shift+scroll = vertical zoom (note height)
         float zoomFactor = wheel.deltaY > 0 ? 1.15f : 0.87f;
         vZoom = juce::jlimit(0.5f, 4.0f, vZoom * zoomFactor);
+        scrollY = clampScrollY(scrollY);
         repaint();
     }
     else
     {
+        if (embeddedMode)
+        {
+            if (std::abs(wheel.deltaY) > 0.0001f)
+            {
+                const int step = (wheel.deltaY > 0.0f ? 1 : -1)
+                               * juce::jmax(1, (int)std::round(std::abs(wheel.deltaY) * 6.0f));
+                const int nextScrollY = clampScrollY(scrollY + step);
+                if (nextScrollY != scrollY)
+                {
+                    scrollY = nextScrollY;
+                    repaint();
+                    return;
+                }
+            }
+
+            // Already at top/bottom boundary of this track's playable keys: forward to ArrangementView
+            if (auto* parent = getParentComponent())
+                parent->mouseWheelMove(event.getEventRelativeTo(parent), wheel);
+            return;
+        }
+
         if (std::abs(wheel.deltaX) > 0.001f)
             scrollX = juce::jmax(0.0, scrollX - wheel.deltaX * 2.0);
         
         int scrollAmount = (int)(wheel.deltaY * 8);
-        scrollY = juce::jlimit(minNote, maxNote, scrollY - scrollAmount);
+        scrollY = clampScrollY(scrollY + scrollAmount);
         repaint();
     }
 }

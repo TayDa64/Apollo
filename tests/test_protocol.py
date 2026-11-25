@@ -1122,7 +1122,177 @@ class TestPhase1ProtocolDriftFixes:
         assert len(statuses) == 1
         assert statuses[0]["status"] == "regeneration_started"
         assert statuses[0]["request_id"] == "regen-1"
+        assert statuses[0]["task_id"] == "task-regen-1"
         assert fake_worker.submit.called
+
+    def test_regenerate_with_empty_prompt_respects_user_options_not_trap_soul_87bpm(self):
+        server = _create_test_osc_server()
+        fake_worker = MagicMock()
+        fake_worker.is_busy.return_value = False
+        fake_worker.submit.return_value = "task-regen-2"
+        server._gen_worker = fake_worker
+
+        server._handle_regenerate(
+            OSCAddresses.REGENERATE,
+            json.dumps(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "request_id": "regen-2",
+                    "start_bar": 8,
+                    "end_bar": 16,
+                    "tracks": [],
+                    "prompt": "",
+                    "options": {
+                        "bpm": 128,
+                        "key": "F",
+                        "mode": "major",
+                        "genre": "house",
+                    },
+                }
+            ),
+        )
+
+        errors = _sent_payloads(server, OSCAddresses.ERROR)
+        assert errors == []
+        assert fake_worker.submit.called
+        submitted = fake_worker.submit.call_args[0][0]
+        assert submitted.bpm == 128
+        assert submitted.genre == "house"
+        assert submitted.key == "F"
+        assert submitted.mode == "major"
+        assert submitted.duration_bars == 8
+        assert submitted.prompt != ""
+        assert "trap_soul" not in submitted.genre.lower()
+
+    def test_regenerate_inherits_prior_generation_context_when_genre_is_auto(self):
+        server = _create_test_osc_server()
+        fake_worker = MagicMock()
+        fake_worker.is_busy.return_value = False
+        fake_worker.submit.side_effect = ["task-gen-1", "task-regen-3"]
+        server._gen_worker = fake_worker
+
+        server._handle_generate(
+            OSCAddresses.GENERATE,
+            json.dumps(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "request_id": "gen-1",
+                    "prompt": "west coast g-funk with talkbox lead",
+                    "genre": "g_funk",
+                    "bpm": 96,
+                    "key": "G",
+                    "mode": "minor",
+                    "bars": 16,
+                }
+            ),
+        )
+
+        server._handle_regenerate(
+            OSCAddresses.REGENERATE,
+            json.dumps(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "request_id": "regen-3",
+                    "start_bar": 4,
+                    "end_bar": 8,
+                    "tracks": ["bass"],
+                    "prompt": "",
+                    "options": {
+                        "bpm": 102,
+                        "key": "G",
+                        "mode": "",
+                        "genre": "auto",
+                    },
+                }
+            ),
+        )
+
+        submitted = fake_worker.submit.call_args_list[1][0][0]
+        assert submitted.bpm == 102
+        assert submitted.genre == "g_funk"
+        assert submitted.key == "G"
+        assert submitted.mode == "minor"
+        assert "g-funk" in submitted.prompt.lower()
+        assert submitted.duration_bars == 4
+
+    def test_regenerate_generic_prompt_does_not_shadow_prior_genre_bpm_key_with_trap_soul_87(self):
+        server = _create_test_osc_server()
+        fake_worker = MagicMock()
+        fake_worker.is_busy.return_value = False
+        fake_worker.submit.side_effect = ["task-gen-2", "task-regen-4", "task-regen-5"]
+        server._gen_worker = fake_worker
+
+        server._handle_generate(
+            OSCAddresses.GENERATE,
+            json.dumps(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "request_id": "gen-2",
+                    "prompt": "warm electric piano chords",
+                    "genre": "house",
+                    "bpm": 128,
+                    "key": "F",
+                    "mode": "major",
+                    "bars": 16,
+                }
+            ),
+        )
+
+        # Regenerate with unset/auto fields and empty prompt: must keep house/128/F/major,
+        # NOT collapse to PromptParser defaults (trap_soul / 87 / C / minor).
+        server._handle_regenerate(
+            OSCAddresses.REGENERATE,
+            json.dumps(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "request_id": "regen-4",
+                    "start_bar": 4,
+                    "end_bar": 8,
+                    "tracks": [],
+                    "prompt": "",
+                    "options": {
+                        "bpm": 0,
+                        "key": "",
+                        "mode": "",
+                        "genre": "auto",
+                    },
+                }
+            ),
+        )
+
+        submitted = fake_worker.submit.call_args_list[1][0][0]
+        assert submitted.genre == "house"
+        assert submitted.bpm == 128
+        assert submitted.key == "F"
+        assert submitted.mode == "major"
+        assert submitted.prompt == "warm electric piano chords"
+
+        # New explicit prompt naming a different genre and BPM should override prior defaults
+        server._handle_regenerate(
+            OSCAddresses.REGENERATE,
+            json.dumps(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "request_id": "regen-5",
+                    "start_bar": 8,
+                    "end_bar": 12,
+                    "tracks": [],
+                    "prompt": "boom bap dusty drums 92 bpm",
+                    "options": {
+                        "bpm": 0,
+                        "key": "",
+                        "mode": "",
+                        "genre": "auto",
+                    },
+                }
+            ),
+        )
+
+        submitted2 = fake_worker.submit.call_args_list[2][0][0]
+        assert submitted2.genre == "boom_bap"
+        assert submitted2.bpm == 92
+        assert submitted2.key == "F"
+        assert submitted2.mode == "major"
 
     def test_analyze_accepts_legacy_file_path_alias(self, tmp_path):
         server = _create_test_osc_server()
