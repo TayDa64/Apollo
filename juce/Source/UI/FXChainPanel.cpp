@@ -1734,40 +1734,37 @@ void FXChainPanel::parameterChanged(const juce::String& fxId,
     listeners.call([this](Listener& l) { l.fxChainChanged(this); });
 }
 
+void FXChainPanel::scheduleTrackRefresh()
+{
+    if (pendingTrackRefresh)
+        return;
+
+    pendingTrackRefresh = true;
+    juce::Component::SafePointer<FXChainPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]() {
+        if (safeThis == nullptr)
+            return;
+        safeThis->pendingTrackRefresh = false;
+        safeThis->refreshTracksFromProjectState();
+    });
+}
+
 void FXChainPanel::valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property)
 {
     if (tree.hasType(Project::IDs::TRACK) && property == Project::IDs::name)
-    {
-        juce::Component::SafePointer<FXChainPanel> safeThis(this);
-        juce::MessageManager::callAsync([safeThis]() {
-            if (safeThis != nullptr)
-                safeThis->refreshTracksFromProjectState();
-        });
-    }
+        scheduleTrackRefresh();
 }
 
 void FXChainPanel::valueTreeChildAdded(juce::ValueTree&, juce::ValueTree& child)
 {
-    if (child.hasType(Project::IDs::TRACK))
-    {
-        juce::Component::SafePointer<FXChainPanel> safeThis(this);
-        juce::MessageManager::callAsync([safeThis]() {
-            if (safeThis != nullptr)
-                safeThis->refreshTracksFromProjectState();
-        });
-    }
+    if (child.hasType(Project::IDs::TRACK) || child.hasType(Project::IDs::MIXER))
+        scheduleTrackRefresh();
 }
 
 void FXChainPanel::valueTreeChildRemoved(juce::ValueTree&, juce::ValueTree& child, int)
 {
     if (child.hasType(Project::IDs::TRACK))
-    {
-        juce::Component::SafePointer<FXChainPanel> safeThis(this);
-        juce::MessageManager::callAsync([safeThis]() {
-            if (safeThis != nullptr)
-                safeThis->refreshTracksFromProjectState();
-        });
-    }
+        scheduleTrackRefresh();
 }
 
 void FXChainPanel::applyGenrePreset(const juce::String& genreId)

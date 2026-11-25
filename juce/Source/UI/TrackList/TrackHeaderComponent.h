@@ -18,7 +18,13 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "../../Project/ProjectState.h"
 #include "../../Audio/ExpansionInstrumentLoader.h"
+#include <functional>
 #include <map>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace UI
 {
@@ -44,6 +50,26 @@ struct InstrumentMenuItem
     juce::String name;
     juce::String category;
     juce::String collection;
+};
+
+//==============================================================================
+/**
+    Pre-deduplicated, pre-grouped immutable instrument catalog shared across all
+    TrackHeaderComponent instances so song switches never copy/dedup/sort thousands
+    of instruments per track header.
+*/
+struct SharedInstrumentCatalog
+{
+    struct TypeGroup
+    {
+        juce::String typeLabel;
+        int totalCount = 0;
+        std::vector<std::pair<juce::String, std::vector<int>>> collections;
+    };
+
+    std::vector<InstrumentMenuItem> items;
+    std::unordered_map<std::string, int> indexById;
+    std::vector<TypeGroup> browseGroups;
 };
 
 //==============================================================================
@@ -105,6 +131,18 @@ public:
 
     /** Set additional catalog instruments to append after expansion-loader instruments. */
     void setAdditionalInstrumentMenuItems(const std::vector<InstrumentMenuItem>& items);
+
+    /** Set both expansion and additional instrument catalogs in one rebuild pass. */
+    void setInstrumentCatalog(const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory,
+                              const std::vector<InstrumentMenuItem>& additionalItems);
+
+    /** Attach a pre-built shared instrument catalog (O(1), zero per-header catalog copying). */
+    void setSharedInstrumentCatalog(std::shared_ptr<const SharedInstrumentCatalog> catalog);
+
+    /** Build a deduplicated, pre-grouped catalog once for sharing across track headers. */
+    static std::shared_ptr<const SharedInstrumentCatalog> buildSharedInstrumentCatalog(
+        const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory,
+        const std::vector<InstrumentMenuItem>& additionalItems);
     
     /** Get currently selected instrument ID. */
     juce::String getSelectedInstrumentId() const { return selectedInstrumentId; }
@@ -173,12 +211,25 @@ private:
     juce::String selectedInstrumentId;
     std::vector<InstrumentMenuItem> expansionInstrumentItems;
     std::vector<InstrumentMenuItem> additionalInstrumentItems;
-    std::vector<InstrumentMenuItem> instrumentItems;  // Flattened current combo list for combo indexing
+    std::shared_ptr<const SharedInstrumentCatalog> sharedCatalog;
     std::map<int, int> compactComboInstrumentIndexById;
+    bool catalogPopupPopulated = false;
     
+    class LazyCatalogComboBox : public juce::ComboBox
+    {
+    public:
+        std::function<void()> onBeforeShowPopup;
+        void showPopup() override
+        {
+            if (onBeforeShowPopup)
+                onBeforeShowPopup();
+            juce::ComboBox::showPopup();
+        }
+    };
+
     // UI Components
     juce::Label nameLabel;
-    juce::ComboBox instrumentCombo;  // Cascading 3-layer instrument/kit selector
+    LazyCatalogComboBox instrumentCombo;  // Cascading 3-layer instrument/kit selector (lazily populated on popup)
     juce::TextButton expandButton { ">" };
     juce::TextButton armButton { "R" };
     juce::TextButton muteButton { "M" };
@@ -196,7 +247,8 @@ private:
     void syncToProjectState();
     void onNameEdited();
     void onInstrumentSelected();
-    void rebuildInstrumentCombo();
+    void rebuildInstrumentCombo(bool includeCatalogSubmenus = false);
+    void ensureCatalogPopupPopulated();
     void showInstrumentBrowserMenu();
     void showInstrumentSearchDialog();
     void showInstrumentSearchResults(const juce::String& query);
@@ -349,9 +401,11 @@ private:
     juce::OwnedArray<TrackHeaderComponent> trackHeaders;
     Project::ProjectState* projectState = nullptr;
     
-    // Available instruments for track selection (cached for new tracks)
+    // Available instruments for track selection (cached and shared across all headers)
     std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>> availableInstruments;
     std::vector<InstrumentMenuItem> additionalInstrumentMenuItems;
+    std::shared_ptr<const SharedInstrumentCatalog> sharedCatalog;
+    void rebuildSharedCatalog();
     
     int selectedTrackIndex = 0;
     int trackHeight = 92;           // Sleek hybrid clip row height

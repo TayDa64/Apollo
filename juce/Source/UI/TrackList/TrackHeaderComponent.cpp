@@ -11,6 +11,8 @@
 #include "TrackHeaderComponent.h"
 #include "../Theme/ThemeManager.h"
 #include "../Theme/LayoutConstants.h"
+#include <algorithm>
+#include <unordered_set>
 
 namespace UI
 {
@@ -174,21 +176,45 @@ void appendAlphabeticalPagedItems(juce::PopupMenu& targetMenu,
     }
 }
 
-void appendMultiLayerCatalogSubmenus(juce::PopupMenu& rootMenu,
-                                     const std::vector<InstrumentMenuItem>& allItems,
-                                     const juce::String& selectedInstrumentId,
-                                     int baseMenuId)
+std::shared_ptr<const SharedInstrumentCatalog> buildCatalogFromItemLists(
+    const std::vector<InstrumentMenuItem>& expansionItems,
+    const std::vector<InstrumentMenuItem>& additionalItems)
 {
-    // Layer 1: Instrument Type -> Layer 2: Collection -> Layer 3: Instruments (auto-paged if > 22)
-    std::map<juce::String, std::map<juce::String, std::vector<int>>> byTypeAndCollection;
-    juce::StringArray seenIds;
+    auto catalog = std::make_shared<SharedInstrumentCatalog>();
+    catalog->items.reserve(1 + expansionItems.size() + additionalItems.size());
+    catalog->indexById.reserve(1 + expansionItems.size() + additionalItems.size());
 
-    for (int i = 0; i < (int)allItems.size(); ++i)
+    std::unordered_set<std::string> seenLowerIds;
+    seenLowerIds.reserve(1 + expansionItems.size() + additionalItems.size());
+
+    auto appendIfUnique = [&](const InstrumentMenuItem& item)
     {
-        const auto& item = allItems[(size_t)i];
+        if (item.id.isEmpty())
+            return;
+
+        // Match previous juce::StringArray::contains() case-insensitive uniqueness semantics in O(1)
+        const auto lowerKey = item.id.toLowerCase().toStdString();
+        if (!seenLowerIds.insert(lowerKey).second)
+            return;
+
+        const int idx = (int)catalog->items.size();
+        catalog->items.push_back(item);
+        catalog->indexById[item.id.toStdString()] = idx;
+    };
+
+    appendIfUnique(makeDefaultInstrumentMenuItem());
+    for (const auto& item : expansionItems)
+        appendIfUnique(item);
+    for (const auto& item : additionalItems)
+        appendIfUnique(item);
+
+    // Pre-group & pre-sort Layer 1 (Type) -> Layer 2 (Collection) -> Layer 3 (Instrument indices)
+    std::map<juce::String, std::map<juce::String, std::vector<int>>> byTypeAndCollection;
+    for (int i = 0; i < (int)catalog->items.size(); ++i)
+    {
+        const auto& item = catalog->items[(size_t)i];
         if (item.id.isEmpty() || item.id == "default_sine"
-            || item.id.startsWith("gm_program:") || item.id.startsWith("midi:")
-            || seenIds.contains(item.id))
+            || item.id.startsWith("gm_program:") || item.id.startsWith("midi:"))
             continue;
 
         const auto typeLabel = normalizeInstrumentTypeLabel(item.category);
@@ -197,13 +223,6 @@ void appendMultiLayerCatalogSubmenus(juce::PopupMenu& rootMenu,
             : juce::String("User Library");
 
         byTypeAndCollection[typeLabel][collectionLabel].push_back(i);
-        seenIds.add(item.id);
-    }
-
-    if (byTypeAndCollection.empty())
-    {
-        rootMenu.addItem(baseMenuId - 5, "No scanned instruments yet (use Tools -> Instruments)", false, false);
-        return;
     }
 
     std::vector<juce::String> sortedTypes;
@@ -218,34 +237,62 @@ void appendMultiLayerCatalogSubmenus(juce::PopupMenu& rootMenu,
         return a.compareIgnoreCase(b) < 0;
     });
 
+    catalog->browseGroups.reserve(sortedTypes.size());
     for (const auto& typeLabel : sortedTypes)
     {
+        SharedInstrumentCatalog::TypeGroup group;
+        group.typeLabel = typeLabel;
         auto& collections = byTypeAndCollection[typeLabel];
-        int totalInType = 0;
-        for (auto& [_, idxs] : collections)
+        group.collections.reserve(collections.size());
+        for (auto& [collectionName, idxs] : collections)
         {
-            std::sort(idxs.begin(), idxs.end(), [&allItems](int a, int b) {
-                return allItems[(size_t)a].name.compareIgnoreCase(allItems[(size_t)b].name) < 0;
+            std::sort(idxs.begin(), idxs.end(), [&catalog](int a, int b) {
+                return catalog->items[(size_t)a].name.compareIgnoreCase(catalog->items[(size_t)b].name) < 0;
             });
-            totalInType += (int)idxs.size();
+            group.totalCount += (int)idxs.size();
+            group.collections.emplace_back(collectionName, std::move(idxs));
         }
+        catalog->browseGroups.push_back(std::move(group));
+    }
 
+    return catalog;
+}
+
+const std::shared_ptr<const SharedInstrumentCatalog>& getDefaultSharedCatalog()
+{
+    static const auto defaultCatalog = buildCatalogFromItemLists({}, {});
+    return defaultCatalog;
+}
+
+void appendMultiLayerCatalogSubmenus(juce::PopupMenu& rootMenu,
+                                     const SharedInstrumentCatalog& catalog,
+                                     const juce::String& selectedInstrumentId,
+                                     int baseMenuId)
+{
+    if (catalog.browseGroups.empty())
+    {
+        rootMenu.addItem(baseMenuId - 5, "No scanned instruments yet (use Tools -> Instruments)", false, false);
+        return;
+    }
+
+    for (const auto& group : catalog.browseGroups)
+    {
         juce::PopupMenu typeMenu;
-        if (collections.size() == 1 && totalInType <= 22)
+        if (group.collections.size() == 1 && group.totalCount <= 22)
         {
-            appendAlphabeticalPagedItems(typeMenu, collections.begin()->second, allItems, selectedInstrumentId, baseMenuId);
+            appendAlphabeticalPagedItems(typeMenu, group.collections.front().second, catalog.items, selectedInstrumentId, baseMenuId);
         }
         else
         {
-            for (const auto& [collectionName, idxs] : collections)
+            for (const auto& [collectionName, idxs] : group.collections)
             {
                 juce::PopupMenu collectionMenu;
-                appendAlphabeticalPagedItems(collectionMenu, idxs, allItems, selectedInstrumentId, baseMenuId);
+                appendAlphabeticalPagedItems(collectionMenu, idxs, catalog.items, selectedInstrumentId, baseMenuId);
                 typeMenu.addSubMenu(collectionName + " (" + juce::String((int)idxs.size()) + ")", collectionMenu, true);
             }
         }
 
-        rootMenu.addSubMenu(typeLabel + " (" + juce::String(totalInType) + ")", typeMenu, true);
+        rootMenu.addSubMenu(group.typeLabel + " (" + juce::String(group.totalCount) + ")", typeMenu, true);
     }
 }
 
@@ -281,7 +328,8 @@ juce::String searchSummaryLabel(const juce::String& query, int shown, int total)
 //==============================================================================
 
 TrackHeaderComponent::TrackHeaderComponent(int index)
-    : trackIndex(index)
+    : trackIndex(index),
+      sharedCatalog(getDefaultSharedCatalog())
 {
     trackName = "Track " + juce::String(index + 1);
     
@@ -296,7 +344,7 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     nameLabel.onTextChange = [this]() { onNameEdited(); };
     addAndMakeVisible(nameLabel);
     
-    // Instrument/Kit dropdown (MPC style) 
+    // Instrument/Kit dropdown (MPC style; full catalog submenus populated lazily on click)
     instrumentCombo.setTextWhenNothingSelected("Select Instrument...");
     instrumentCombo.addItem("Default (Sine)", kDefaultInstrumentComboId);
     instrumentCombo.setSelectedId(kDefaultInstrumentComboId, juce::dontSendNotification);
@@ -305,6 +353,7 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     instrumentCombo.setColour(juce::ComboBox::outlineColourId, AppColours::mpcControlBorder.withAlpha(0.85f));
     instrumentCombo.setColour(juce::ComboBox::focusedOutlineColourId, AppColours::mpcAccentStrong);
     instrumentCombo.setColour(juce::ComboBox::arrowColourId, AppColours::mpcAccentStrong);
+    instrumentCombo.onBeforeShowPopup = [this]() { ensureCatalogPopupPopulated(); };
     instrumentCombo.onChange = [this]() { onInstrumentSelected(); };
     addAndMakeVisible(instrumentCombo);
     
@@ -765,6 +814,36 @@ void TrackHeaderComponent::onNameEdited()
     syncToProjectState();
 }
 
+std::shared_ptr<const SharedInstrumentCatalog> TrackHeaderComponent::buildSharedInstrumentCatalog(
+    const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory,
+    const std::vector<InstrumentMenuItem>& additionalItems)
+{
+    std::vector<InstrumentMenuItem> expansionItems;
+    size_t estimatedExpansionCount = 0;
+    for (const auto& [_, instruments] : byCategory)
+        estimatedExpansionCount += instruments.size();
+    expansionItems.reserve(estimatedExpansionCount);
+
+    for (const auto& [category, instruments] : byCategory)
+    {
+        for (const auto* inst : instruments)
+        {
+            if (inst == nullptr)
+                continue;
+            InstrumentMenuItem item;
+            item.id = inst->id;
+            item.name = cleanInstrumentMenuDisplayName(inst->name, category);
+            item.category = normalizeInstrumentTypeLabel(category);
+            item.collection = inst->expansionName.trim().isNotEmpty()
+                ? inst->expansionName.trim()
+                : juce::String("Expansions");
+            expansionItems.push_back(std::move(item));
+        }
+    }
+
+    return buildCatalogFromItemLists(expansionItems, additionalItems);
+}
+
 void TrackHeaderComponent::setAvailableInstruments(const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory)
 {
     expansionInstrumentItems.clear();
@@ -774,6 +853,8 @@ void TrackHeaderComponent::setAvailableInstruments(const std::map<juce::String, 
     {
         for (const auto* inst : instruments)
         {
+            if (inst == nullptr)
+                continue;
             InstrumentMenuItem item;
             item.id = inst->id;
             item.name = cleanInstrumentMenuDisplayName(inst->name, category);
@@ -781,65 +862,72 @@ void TrackHeaderComponent::setAvailableInstruments(const std::map<juce::String, 
             item.collection = inst->expansionName.trim().isNotEmpty()
                 ? inst->expansionName.trim()
                 : juce::String("Expansions");
-            expansionInstrumentItems.push_back(item);
+            expansionInstrumentItems.push_back(std::move(item));
         }
     }
     
-    rebuildInstrumentCombo();
+    setSharedInstrumentCatalog(buildCatalogFromItemLists(expansionInstrumentItems, additionalInstrumentItems));
 }
 
 void TrackHeaderComponent::setAdditionalInstrumentMenuItems(const std::vector<InstrumentMenuItem>& items)
 {
     additionalInstrumentItems = items;
-    rebuildInstrumentCombo();
+    setSharedInstrumentCatalog(buildCatalogFromItemLists(expansionInstrumentItems, additionalInstrumentItems));
 }
 
-void TrackHeaderComponent::rebuildInstrumentCombo()
+void TrackHeaderComponent::setInstrumentCatalog(
+    const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory,
+    const std::vector<InstrumentMenuItem>& additionalItems)
 {
+    expansionInstrumentItems.clear();
+    for (const auto& [category, instruments] : byCategory)
+    {
+        for (const auto* inst : instruments)
+        {
+            if (inst == nullptr)
+                continue;
+            InstrumentMenuItem item;
+            item.id = inst->id;
+            item.name = cleanInstrumentMenuDisplayName(inst->name, category);
+            item.category = normalizeInstrumentTypeLabel(category);
+            item.collection = inst->expansionName.trim().isNotEmpty()
+                ? inst->expansionName.trim()
+                : juce::String("Expansions");
+            expansionInstrumentItems.push_back(std::move(item));
+        }
+    }
+
+    additionalInstrumentItems = additionalItems;
+    setSharedInstrumentCatalog(buildCatalogFromItemLists(expansionInstrumentItems, additionalInstrumentItems));
+}
+
+void TrackHeaderComponent::setSharedInstrumentCatalog(std::shared_ptr<const SharedInstrumentCatalog> catalog)
+{
+    sharedCatalog = catalog ? std::move(catalog) : getDefaultSharedCatalog();
+    catalogPopupPopulated = false;
+    rebuildInstrumentCombo(false);
+}
+
+void TrackHeaderComponent::ensureCatalogPopupPopulated()
+{
+    if (!catalogPopupPopulated)
+        rebuildInstrumentCombo(true);
+}
+
+void TrackHeaderComponent::rebuildInstrumentCombo(bool includeCatalogSubmenus)
+{
+    if (!sharedCatalog)
+        sharedCatalog = getDefaultSharedCatalog();
+
     instrumentCombo.clear(juce::dontSendNotification);
-    instrumentItems.clear();
     compactComboInstrumentIndexById.clear();
+    catalogPopupPopulated = includeCatalogSubmenus;
 
     const bool hasGeneratedMidiProgram = isGeneratedMidiInstrumentId(selectedInstrumentId);
     const auto generatedMidiInstrumentName = boundTrackNode.isValid()
         ? boundTrackNode.getProperty(Project::IDs::midiInstrumentName).toString()
         : juce::String();
-    juce::StringArray seenIds;
 
-    auto appendItemIfUnique = [this, &seenIds](const InstrumentMenuItem& item)
-    {
-        if (item.id.isEmpty() || seenIds.contains(item.id))
-            return;
-
-        instrumentItems.push_back(item);
-        seenIds.add(item.id);
-    };
-
-    appendItemIfUnique(makeDefaultInstrumentMenuItem());
-
-    for (const auto& item : expansionInstrumentItems)
-        appendItemIfUnique(item);
-
-    for (const auto& item : additionalInstrumentItems)
-        appendItemIfUnique(item);
-
-    if (hasGeneratedMidiProgram)
-    {
-        InstrumentMenuItem generatedItem;
-        generatedItem.id = selectedInstrumentId;
-        generatedItem.name = generatedMidiInstrumentName.isNotEmpty()
-            ? (generatedMidiInstrumentName + " (GM)")
-            : (selectedInstrumentId.fromFirstOccurrenceOf(":", false, false) + " (GM)");
-        generatedItem.category = "Generated MIDI";
-        if (!seenIds.contains(generatedItem.id))
-        {
-            instrumentItems.push_back(generatedItem);
-            seenIds.add(generatedItem.id);
-        }
-    }
-
-    // Multi-layer root dropdown: Song Chosen Instrument -> Default -> Search -> Type -> Collection -> Instrument -> External SF2/SFZ
-    instrumentCombo.clear(juce::dontSendNotification);
     auto* rootMenu = instrumentCombo.getRootMenu();
     if (rootMenu != nullptr)
     {
@@ -869,23 +957,26 @@ void TrackHeaderComponent::rebuildInstrumentCombo()
             compactComboInstrumentIndexById[kDefaultInstrumentComboId] = defaultIndex;
         }
 
-        rootMenu->addSeparator();
-        rootMenu->addItem(kSearchMenuResultId, "Search Instruments...");
-        rootMenu->addSeparator();
-        rootMenu->addSectionHeader("Browse by Type -> Collection");
+        if (includeCatalogSubmenus)
+        {
+            rootMenu->addSeparator();
+            rootMenu->addItem(kSearchMenuResultId, "Search Instruments...");
+            rootMenu->addSeparator();
+            rootMenu->addSectionHeader("Browse by Type -> Collection");
 
-        appendMultiLayerCatalogSubmenus(*rootMenu, instrumentItems, selectedInstrumentId, kInstrumentMenuItemBaseId);
+            appendMultiLayerCatalogSubmenus(*rootMenu, *sharedCatalog, selectedInstrumentId, kInstrumentMenuItemBaseId);
 
-        rootMenu->addSeparator();
-        rootMenu->addSectionHeader("External Instruments");
-        rootMenu->addItem(kLoadSf2ComboId, "Load SF2/SoundFont...");
-        rootMenu->addItem(kLoadSfzComboId, "Load SFZ Instrument...");
+            rootMenu->addSeparator();
+            rootMenu->addSectionHeader("External Instruments");
+            rootMenu->addItem(kLoadSf2ComboId, "Load SF2/SoundFont...");
+            rootMenu->addItem(kLoadSfzComboId, "Load SFZ Instrument...");
+        }
     }
     
     // Select the current instrument or default
     if (!selectedInstrumentId.isEmpty())
         setSelectedInstrument(selectedInstrumentId);
-    else if (!instrumentItems.empty())
+    else if (!sharedCatalog->items.empty())
         instrumentCombo.setSelectedId(kDefaultInstrumentComboId, juce::dontSendNotification);
 }
 
@@ -1031,11 +1122,14 @@ void TrackHeaderComponent::setSelectedInstrument(const juce::String& instrumentI
 
 void TrackHeaderComponent::showInstrumentBrowserMenu()
 {
+    if (!sharedCatalog)
+        sharedCatalog = getDefaultSharedCatalog();
+
     juce::PopupMenu menu;
     menu.addItem(kSearchMenuResultId, "Search Instruments...");
     menu.addSeparator();
 
-    appendMultiLayerCatalogSubmenus(menu, instrumentItems, selectedInstrumentId, kInstrumentMenuItemBaseId);
+    appendMultiLayerCatalogSubmenus(menu, *sharedCatalog, selectedInstrumentId, kInstrumentMenuItemBaseId);
 
     juce::Component::SafePointer<TrackHeaderComponent> safeThis(this);
     menu.showMenuAsync(juce::PopupMenu::Options()
@@ -1083,6 +1177,10 @@ void TrackHeaderComponent::showInstrumentSearchDialog()
 
 void TrackHeaderComponent::showInstrumentSearchResults(const juce::String& query)
 {
+    if (!sharedCatalog)
+        sharedCatalog = getDefaultSharedCatalog();
+    const auto& catalogItems = sharedCatalog->items;
+
     juce::StringArray tokens;
     tokens.addTokens(query.toLowerCase(), " \t\r\n", "\"'");
     tokens.removeEmptyStrings();
@@ -1090,9 +1188,9 @@ void TrackHeaderComponent::showInstrumentSearchResults(const juce::String& query
     std::map<juce::String, std::vector<int>> matchesByCategory;
     int totalMatches = 0;
 
-    for (int i = 0; i < (int)instrumentItems.size(); ++i)
+    for (int i = 0; i < (int)catalogItems.size(); ++i)
     {
-        const auto& item = instrumentItems[(size_t)i];
+        const auto& item = catalogItems[(size_t)i];
         if (!isBrowseCatalogItem(item))
             continue;
 
@@ -1133,7 +1231,7 @@ void TrackHeaderComponent::showInstrumentSearchResults(const juce::String& query
             juce::PopupMenu categoryMenu;
             for (const auto itemIndex : itemIndexes)
             {
-                const auto& item = instrumentItems[(size_t)itemIndex];
+                const auto& item = catalogItems[(size_t)itemIndex];
                 categoryMenu.addItem(kInstrumentMenuItemBaseId + itemIndex,
                                      item.name,
                                      true,
@@ -1174,15 +1272,17 @@ void TrackHeaderComponent::showInstrumentSearchResults(const juce::String& query
 
 void TrackHeaderComponent::selectInstrumentMenuItem(int instrumentItemIndex)
 {
-    if (instrumentItemIndex < 0 || instrumentItemIndex >= (int)instrumentItems.size())
+    if (!sharedCatalog)
+        sharedCatalog = getDefaultSharedCatalog();
+    if (instrumentItemIndex < 0 || instrumentItemIndex >= (int)sharedCatalog->items.size())
         return;
 
-    const auto& item = instrumentItems[(size_t)instrumentItemIndex];
+    const auto& item = sharedCatalog->items[(size_t)instrumentItemIndex];
     if (item.id.isEmpty() || isGeneratedMidiInstrumentId(item.id))
         return;
 
     selectedInstrumentId = item.id;
-    rebuildInstrumentCombo();
+    rebuildInstrumentCombo(false);
     setSelectedInstrument(selectedInstrumentId);
     listeners.call(&Listener::trackInstrumentChanged, this, selectedInstrumentId);
     syncToProjectState();
@@ -1190,16 +1290,11 @@ void TrackHeaderComponent::selectInstrumentMenuItem(int instrumentItemIndex)
 
 int TrackHeaderComponent::findInstrumentItemIndex(const juce::String& instrumentId) const
 {
-    if (instrumentId.isEmpty())
+    if (instrumentId.isEmpty() || !sharedCatalog)
         return -1;
 
-    for (size_t i = 0; i < instrumentItems.size(); ++i)
-    {
-        if (instrumentItems[i].id == instrumentId)
-            return (int)i;
-    }
-
-    return -1;
+    const auto it = sharedCatalog->indexById.find(instrumentId.toStdString());
+    return it != sharedCatalog->indexById.end() ? it->second : -1;
 }
 
 juce::String TrackHeaderComponent::currentInstrumentDisplayName() const
@@ -1215,8 +1310,8 @@ juce::String TrackHeaderComponent::currentInstrumentDisplayName() const
     }
 
     const auto index = findInstrumentItemIndex(selectedInstrumentId);
-    if (index >= 0)
-        return instrumentItems[(size_t)index].name;
+    if (index >= 0 && sharedCatalog && index < (int)sharedCatalog->items.size())
+        return sharedCatalog->items[(size_t)index].name;
 
     if (isDefaultInstrumentId(selectedInstrumentId) || selectedInstrumentId.isEmpty())
         return "Default (Sine)";
@@ -1288,11 +1383,9 @@ void TrackListComponent::setTrackCount(int count)
         header->addListener(this);
         contentComponent.addAndMakeVisible(header);
         
-        // Set available instruments if we have them
-        if (!availableInstruments.empty())
-            header->setAvailableInstruments(availableInstruments);
-        if (!additionalInstrumentMenuItems.empty())
-            header->setAdditionalInstrumentMenuItems(additionalInstrumentMenuItems);
+        // Attach shared pre-built instrument catalog in O(1)
+        if (sharedCatalog)
+            header->setSharedInstrumentCatalog(sharedCatalog);
     }
     
     updateLayout();
@@ -1314,11 +1407,9 @@ void TrackListComponent::addTrack(TrackType type, const juce::String& name)
     header->addListener(this);
     contentComponent.addAndMakeVisible(header);
     
-    // Set available instruments if we have them
-    if (!availableInstruments.empty())
-        header->setAvailableInstruments(availableInstruments);
-    if (!additionalInstrumentMenuItems.empty())
-        header->setAdditionalInstrumentMenuItems(additionalInstrumentMenuItems);
+    // Attach shared pre-built instrument catalog in O(1)
+    if (sharedCatalog)
+        header->setSharedInstrumentCatalog(sharedCatalog);
     
     // Also add to project state if bound
     if (projectState)
@@ -1626,26 +1717,26 @@ void TrackListComponent::trackColourChanged(TrackHeaderComponent* track, juce::C
         listeners.call(&Listener::trackColourChanged, track->getTrackIndex(), newColour);
 }
 
+void TrackListComponent::rebuildSharedCatalog()
+{
+    sharedCatalog = TrackHeaderComponent::buildSharedInstrumentCatalog(
+        availableInstruments,
+        additionalInstrumentMenuItems);
+
+    for (auto* header : trackHeaders)
+        header->setSharedInstrumentCatalog(sharedCatalog);
+}
+
 void TrackListComponent::setAvailableInstruments(const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory)
 {
     availableInstruments = byCategory;
-    
-    // Propagate to all track headers
-    for (auto* header : trackHeaders)
-    {
-        header->setAvailableInstruments(byCategory);
-    }
+    rebuildSharedCatalog();
 }
 
 void TrackListComponent::setAdditionalInstrumentMenuItems(const std::vector<InstrumentMenuItem>& items)
 {
     additionalInstrumentMenuItems = items;
-
-    // Propagate to all track headers
-    for (auto* header : trackHeaders)
-    {
-        header->setAdditionalInstrumentMenuItems(items);
-    }
+    rebuildSharedCatalog();
 }
 
 //==============================================================================

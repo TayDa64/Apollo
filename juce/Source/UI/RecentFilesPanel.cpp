@@ -207,13 +207,15 @@ RecentFilesPanel::RecentFilesPanel(AppState& state, mmg::AudioEngine& engine)
         setOutputDirectory(possibleOutputDir);
     }
     
-    // Start auto-refresh timer (check every 2 seconds for new files)
-    startTimer(2000);
+    // Start gentle auto-refresh timer (only polls asynchronously when the Files tab is visible)
+    startTimer(3000);
 }
 
 RecentFilesPanel::~RecentFilesPanel()
 {
     stopTimer();
+    ++scanGeneration;
+    scanPool.removeAllJobs(true, 2000);
 }
 
 //==============================================================================
@@ -261,6 +263,16 @@ void RecentFilesPanel::resized()
     emptyLabel.setVisible(!hasFiles);
 }
 
+void RecentFilesPanel::visibilityChanged()
+{
+    if (isShowing() && outputDirectory.isDirectory())
+    {
+        const auto now = juce::Time::getCurrentTime();
+        if (lastScanTime == juce::Time() || (now - lastScanTime).inSeconds() >= 1.0)
+            scanDirectory(false);
+    }
+}
+
 //==============================================================================
 void RecentFilesPanel::setOutputDirectory(const juce::File& directory)
 {
@@ -268,168 +280,373 @@ void RecentFilesPanel::setOutputDirectory(const juce::File& directory)
     {
         outputDirectory = directory;
         DBG("RecentFilesPanel: Set output directory to " << directory.getFullPathName());
-        scanDirectory();
+        scanDirectory(true);
     }
 }
 
 void RecentFilesPanel::refresh()
 {
     DBG("RecentFilesPanel: Manual refresh triggered");
-    scanDirectory();
+    scanDirectory(true);
 }
 
-void RecentFilesPanel::scanDirectory()
+namespace
+{
+juce::String extractFileNameFromPath(const juce::String& path)
+{
+    const int lastSlash = path.lastIndexOfAnyOf("\\/");
+    return lastSlash >= 0 ? path.substring(lastSlash + 1) : path;
+}
+} // namespace
+
+void RecentFilesPanel::ensureMetadataIndexLoaded(ScanCache& cache, const juce::File& directory)
+{
+    const auto metadataFile = directory.getChildFile("project_metadata.json");
+    if (!metadataFile.existsAsFile())
+    {
+        if (!cache.metadataByMidiLower.empty() || cache.metadataSize != -1)
+        {
+            cache.metadataPath.clear();
+            cache.metadataModTimeMs = 0;
+            cache.metadataSize = -1;
+            ++cache.metadataVersion;
+            cache.metadataByMidiLower.clear();
+        }
+        return;
+    }
+
+    const auto fullPath = metadataFile.getFullPathName();
+    const auto modTimeMs = metadataFile.getLastModificationTime().toMilliseconds();
+    const auto fileSize = metadataFile.getSize();
+    if (cache.metadataPath == fullPath
+        && cache.metadataModTimeMs == modTimeMs
+        && cache.metadataSize == fileSize)
+    {
+        return; // Cached index is still fresh
+    }
+
+    cache.metadataPath = fullPath;
+    cache.metadataModTimeMs = modTimeMs;
+    cache.metadataSize = fileSize;
+    ++cache.metadataVersion;
+    cache.metadataByMidiLower.clear();
+
+    juce::var json;
+    if (auto stream = std::unique_ptr<juce::FileInputStream>(metadataFile.createInputStream()))
+        json = juce::JSON::parse(stream->readEntireStreamAsString());
+
+    auto* rootObj = json.getDynamicObject();
+    if (rootObj == nullptr)
+        return;
+
+    auto indexEntry = [&cache](const juce::var& entry)
+    {
+        auto* entryObj = entry.getDynamicObject();
+        if (entryObj == nullptr)
+            return;
+
+        auto outputs = entryObj->getProperty("outputs");
+        auto* outputsObj = outputs.getDynamicObject();
+        if (outputsObj == nullptr)
+            return;
+
+        const auto midiPath = outputsObj->getProperty("midi").toString().trim();
+        if (midiPath.isEmpty())
+            return;
+
+        const auto midiKey = extractFileNameFromPath(midiPath).toLowerCase().toStdString();
+        if (midiKey.empty())
+            return;
+
+        CachedMetadataEntry meta;
+        const auto promptStr = entryObj->getProperty("prompt").toString().trim();
+        if (promptStr.isNotEmpty())
+            meta.promptSnippet = promptStr.substring(0, 70);
+
+        if (entryObj->hasProperty("seed"))
+        {
+            auto seedVar = entryObj->getProperty("seed");
+            if (seedVar.isInt() || seedVar.isInt64())
+                meta.seed = (juce::int64)seedVar;
+            else if (seedVar.isDouble())
+                meta.seed = (juce::int64)(double)seedVar;
+        }
+
+        meta.generatedAtIso = entryObj->getProperty("generated_at").toString().trim();
+
+        if (auto* parsedObj = entryObj->getProperty("parsed").getDynamicObject())
+        {
+            const auto parsedGenre = parsedObj->getProperty("genre").toString().trim();
+            const auto parsedKey = parsedObj->getProperty("key").toString().trim();
+            auto bpmVar = parsedObj->getProperty("bpm");
+            if (parsedGenre.isNotEmpty() && !parsedGenre.equalsIgnoreCase("auto"))
+                meta.genre = parsedGenre;
+            if (bpmVar.isInt())
+                meta.bpm = (int)bpmVar;
+            else if (bpmVar.isDouble())
+                meta.bpm = (int)std::round((double)bpmVar);
+            if (parsedKey.isNotEmpty())
+                meta.key = parsedKey;
+        }
+
+        cache.metadataByMidiLower[midiKey] = std::move(meta);
+    };
+
+    for (const auto& histKey : { juce::Identifier("history"), juce::Identifier("generation_history") })
+    {
+        auto hist = rootObj->getProperty(histKey);
+        if (auto* arr = hist.getArray())
+        {
+            for (const auto& entry : *arr)
+                indexEntry(entry);
+        }
+    }
+
+    indexEntry(rootObj->getProperty("current"));
+}
+
+void RecentFilesPanel::scanDirectory(bool forceReload)
 {
     if (!outputDirectory.isDirectory())
     {
         DBG("RecentFilesPanel: Output directory not set or invalid");
         return;
     }
-    
-    files.clear();
 
-    // Find only MIDI files (WAV can be exported on demand)
-    auto foundFiles = outputDirectory.findChildFiles(
-        juce::File::findFiles,
-        false,
-        "*.mid;*.midi");
+    if (!forceReload && scanInFlight.load())
+        return;
 
-    DBG("RecentFilesPanel: Found " << foundFiles.size() << " MIDI files in " << outputDirectory.getFullPathName());
+    const auto dir = outputDirectory;
+    const auto cache = scanCache;
+    const uint64_t expectedGen = ++scanGeneration;
+    scanInFlight.store(true);
 
-    // Sort by date (newest first)
-    foundFiles.sort();
-    std::sort(foundFiles.begin(), foundFiles.end(),
-              [](const juce::File& a, const juce::File& b) {
-                  return a.getLastModificationTime() > b.getLastModificationTime();
-              });
-
-    // Limit to most recent 50 files
-    int maxFiles = juce::jmin(50, foundFiles.size());
-
-    for (int i = 0; i < maxFiles; ++i)
-        files.add(parseFileInfo(foundFiles[i]));
-
-    lastScanTime = juce::Time::getCurrentTime();
-    lastFileCount = foundFiles.size();
-    
-    if (fileList)
+    juce::Component::SafePointer<RecentFilesPanel> safeThis(this);
+    scanPool.addJob([safeThis, dir, cache, expectedGen, forceReload]()
     {
-        fileList->updateContent();
-        fileList->repaint();
-    }
-    
-    // Update empty state visibility
-    bool hasFiles = !files.isEmpty();
-    if (fileList) fileList->setVisible(hasFiles);
-    emptyLabel.setVisible(!hasFiles);
-    
-    DBG("RecentFilesPanel: Scan complete, showing " << files.size() << " files");
-}
-
-RecentFilesPanel::FileInfo RecentFilesPanel::parseFileInfo(const juce::File& file)
-{
-    FileInfo info;
-    info.file = file;
-    info.lastModified = file.getLastModificationTime();
-    info.dateString = formatRelativeDate(info.lastModified);
-    info.sizeString = formatFileSize(file.getSize());
-    
-    // Try to read project_metadata.json for a richer display name
-    const auto metadataFile = file.getParentDirectory().getChildFile("project_metadata.json");
-    bool metadataUsed = false;
-    if (metadataFile.existsAsFile())
-    {
-        juce::var json;
-        if (auto stream = std::unique_ptr<juce::FileInputStream>(metadataFile.createInputStream()))
+        struct DirEntry
         {
-            auto text = stream->readEntireStreamAsString();
-            json = juce::JSON::parse(text);
+            juce::File file;
+            juce::Time lastModified;
+            juce::int64 size = 0;
+            juce::int64 reportModMs = 0;
+            juce::int64 reportSize = -1;
+        };
+
+        std::vector<DirEntry> entries;
+        entries.reserve(64);
+
+        for (const auto& iter : juce::RangedDirectoryIterator(dir, false, "*.mid;*.midi", juce::File::findFiles))
+        {
+            entries.push_back({
+                iter.getFile(),
+                iter.getModificationTime(),
+                iter.getFileSize(),
+                0,
+                -1
+            });
         }
 
-        if (json.isObject())
+        std::sort(entries.begin(), entries.end(),
+                  [](const DirEntry& a, const DirEntry& b)
+                  {
+                      if (a.lastModified != b.lastModified)
+                          return a.lastModified > b.lastModified;
+                      return a.file.getFileName().compareIgnoreCase(b.file.getFileName()) < 0;
+                  });
+
+        const int totalFoundCount = (int)entries.size();
+        const int maxFiles = juce::jmin(50, totalFoundCount);
+
+        // Build lightweight directory signature (including sibling *_render_report.json stat)
+        // so background polls skip UI updates when unchanged yet still detect async render reports.
+        const auto metadataFile = dir.getChildFile("project_metadata.json");
+        const bool metadataExists = metadataFile.existsAsFile();
+        const juce::int64 metadataModMs = metadataExists
+            ? metadataFile.getLastModificationTime().toMilliseconds()
+            : 0;
+        const juce::int64 metadataSize = metadataExists ? metadataFile.getSize() : -1;
+        juce::String signature;
+        signature.preallocateBytes((size_t)(maxFiles * 64 + 64));
+        signature << totalFoundCount << "|" << metadataModMs << "|" << metadataSize;
+        for (int i = 0; i < maxFiles; ++i)
         {
-            auto hist = json.getProperty("generation_history", juce::var());
-            if (hist.isArray())
+            auto& e = entries[(size_t)i];
+            const auto reportFile = e.file.getSiblingFile(e.file.getFileNameWithoutExtension() + "_render_report.json");
+            if (reportFile.existsAsFile())
             {
-                auto* arr = hist.getArray();
-                for (const auto& entry : *arr)
+                e.reportModMs = reportFile.getLastModificationTime().toMilliseconds();
+                e.reportSize = reportFile.getSize();
+            }
+            signature << "|" << e.file.getFileName()
+                      << ":" << e.lastModified.toMilliseconds()
+                      << ":" << e.size
+                      << ":" << e.reportModMs
+                      << ":" << e.reportSize;
+        }
+
+        juce::Array<FileInfo> scannedFiles;
+        bool shouldDeliver = true;
+        {
+            const juce::ScopedLock sl(cache->lock);
+            if (!forceReload && cache->lastDirectorySignature == signature)
+            {
+                shouldDeliver = false;
+            }
+            else
+            {
+                ensureMetadataIndexLoaded(*cache, dir);
+
+                const auto now = juce::Time::getCurrentTime();
+                scannedFiles.ensureStorageAllocated(maxFiles);
+
+                for (int i = 0; i < maxFiles; ++i)
                 {
-                    if (!entry.isObject()) continue;
-                    auto outputs = entry.getProperty("outputs", juce::var());
-                    if (outputs.isObject())
+                    const auto& e = entries[(size_t)i];
+                    const auto fullPathStd = e.file.getFullPathName().toStdString();
+                    const juce::int64 fileModMs = e.lastModified.toMilliseconds();
+
+                    auto it = cache->fileCache.find(fullPathStd);
+                    if (it != cache->fileCache.end()
+                        && it->second.fileModTimeMs == fileModMs
+                        && it->second.fileSize == e.size
+                        && it->second.metadataVersion == cache->metadataVersion
+                        && it->second.reportModTimeMs == e.reportModMs
+                        && it->second.reportSize == e.reportSize)
                     {
-                        auto midiPathVar = outputs.getProperty("midi", juce::String());
-                        juce::String midiPath = midiPathVar.toString();
-                        if (midiPath.isNotEmpty() && file.getFileName().equalsIgnoreCase(juce::File(midiPath).getFileName()))
-                        {
-                            juce::String promptStr = entry.getProperty("prompt", juce::String()).toString();
-                            if (promptStr.isNotEmpty())
-                            {
-                                // Keep the title unique and scannable in a list:
-                                // show filename as title; show prompt as detail snippet.
-                                info.promptSnippet = promptStr.substring(0, 70);
-                                metadataUsed = true;
-                            }
-                            // Seed + timestamp help distinguish multiple renders with same prompt.
-                            if (entry.hasProperty("seed"))
-                            {
-                                auto seedVar = entry.getProperty("seed", 0);
-                                if (seedVar.isInt() || seedVar.isInt64())
-                                    info.seed = (juce::int64) seedVar;
-                                else if (seedVar.isDouble())
-                                    info.seed = (juce::int64) (double) seedVar;
-                            }
-                            info.generatedAtIso = entry.getProperty("generated_at", juce::String()).toString();
-                            auto parsedVar = entry.getProperty("parsed", juce::var());
-                            if (auto* parsedObj = parsedVar.getDynamicObject())
-                            {
-                                auto genreVar = parsedObj->getProperty("genre");
-                                auto bpmVar = parsedObj->getProperty("bpm");
-                                auto keyVar = parsedObj->getProperty("key");
-                                auto parsedGenre = genreVar.toString();
-                                auto parsedKey = keyVar.toString();
-                                if (parsedGenre.isNotEmpty()) info.genre = parsedGenre;
-                                if (bpmVar.isInt()) info.bpm = (int)bpmVar;
-                                else if (bpmVar.isDouble()) info.bpm = (int)bpmVar;
-                                if (parsedKey.isNotEmpty()) info.key = parsedKey;
-                            }
-                            break;
-                        }
+                        FileInfo cachedInfo = it->second.info;
+                        cachedInfo.dateString = formatRelativeDate(e.lastModified, now);
+                        scannedFiles.add(std::move(cachedInfo));
+                    }
+                    else
+                    {
+                        FileInfo built = buildFileInfo(e.file, e.lastModified, e.size, *cache, now);
+                        CachedFileRecord rec;
+                        rec.fileModTimeMs = fileModMs;
+                        rec.fileSize = e.size;
+                        rec.metadataVersion = cache->metadataVersion;
+                        rec.reportModTimeMs = e.reportModMs;
+                        rec.reportSize = e.reportSize;
+                        rec.info = built;
+                        cache->fileCache[fullPathStd] = std::move(rec);
+                        scannedFiles.add(std::move(built));
                     }
                 }
+
+                cache->lastDirectorySignature = signature;
+            }
+        }
+
+        juce::MessageManager::callAsync([safeThis, expectedGen, shouldDeliver,
+                                         scannedFiles = std::move(scannedFiles), totalFoundCount]() mutable
+        {
+            if (safeThis == nullptr)
+                return;
+
+            if (safeThis->scanGeneration.load() != expectedGen)
+                return;
+
+            safeThis->scanInFlight.store(false);
+            safeThis->lastScanTime = juce::Time::getCurrentTime();
+
+            if (shouldDeliver)
+                safeThis->applyScanResults(std::move(scannedFiles), totalFoundCount);
+        });
+    });
+}
+
+void RecentFilesPanel::applyScanResults(juce::Array<FileInfo> scannedFiles, int totalFoundCount)
+{
+    juce::String previouslySelectedPath;
+    if (selectedRow >= 0 && selectedRow < files.size())
+        previouslySelectedPath = files[selectedRow].file.getFullPathName();
+
+    files = std::move(scannedFiles);
+    lastFileCount = totalFoundCount;
+
+    selectedRow = -1;
+    if (previouslySelectedPath.isNotEmpty())
+    {
+        for (int i = 0; i < files.size(); ++i)
+        {
+            if (files[i].file.getFullPathName() == previouslySelectedPath)
+            {
+                selectedRow = i;
+                break;
             }
         }
     }
 
-    // Parse filename fallback: genre_bpm_key_timestamp.mid
+    if (fileList)
+    {
+        fileList->updateContent();
+        if (selectedRow >= 0)
+            fileList->selectRow(selectedRow, false, true);
+        fileList->repaint();
+    }
+
+    bool hasFiles = !files.isEmpty();
+    if (fileList) fileList->setVisible(hasFiles);
+    emptyLabel.setVisible(!hasFiles);
+
+    DBG("RecentFilesPanel: Async scan complete, showing " << files.size() << " of " << totalFoundCount << " files");
+}
+
+RecentFilesPanel::FileInfo RecentFilesPanel::buildFileInfo(const juce::File& file,
+                                                           const juce::Time& lastModified,
+                                                           juce::int64 fileSize,
+                                                           const ScanCache& cache,
+                                                           const juce::Time& now)
+{
+    FileInfo info;
+    info.file = file;
+    info.lastModified = lastModified;
+    info.dateString = formatRelativeDate(lastModified, now);
+    info.sizeString = formatFileSize(fileSize);
+
+    // O(1) lookup in the pre-parsed project_metadata.json index
+    const auto midiKey = file.getFileName().toLowerCase().toStdString();
+    bool metadataUsed = false;
+    if (auto it = cache.metadataByMidiLower.find(midiKey); it != cache.metadataByMidiLower.end())
+    {
+        const auto& meta = it->second;
+        info.promptSnippet = meta.promptSnippet;
+        info.generatedAtIso = meta.generatedAtIso;
+        info.seed = meta.seed;
+        if (meta.genre.isNotEmpty()) info.genre = meta.genre;
+        if (meta.bpm > 0) info.bpm = meta.bpm;
+        if (meta.key.isNotEmpty()) info.key = meta.key;
+        metadataUsed = info.promptSnippet.isNotEmpty();
+    }
+
+    // Parse filename fallback for any fields not provided by metadata:
     // Example: trap_soul_92.0bpm_Gminor_20251209_125555.mid
     auto nameWithoutExt = file.getFileNameWithoutExtension();
     auto parts = juce::StringArray::fromTokens(nameWithoutExt, "_", "");
     
     if (parts.size() >= 1)
     {
-        // First part(s) are genre
-        juce::String genreParts;
-        int i = 0;
-        while (i < parts.size() && !parts[i].containsAnyOf("0123456789"))
+        if (info.genre.isEmpty())
         {
-            if (genreParts.isNotEmpty()) genreParts += " ";
-            genreParts += parts[i];
-            ++i;
+            juce::String genreParts;
+            int i = 0;
+            while (i < parts.size() && !parts[i].containsAnyOf("0123456789"))
+            {
+                if (genreParts.isNotEmpty()) genreParts += " ";
+                genreParts += parts[i];
+                ++i;
+            }
+            info.genre = genreParts.isEmpty() ? "Unknown" : genreParts;
         }
-        info.genre = genreParts.isEmpty() ? "Unknown" : genreParts;
         
-        // Look for BPM (contains "bpm")
         for (const auto& part : parts)
         {
-            if (part.containsIgnoreCase("bpm"))
+            if (info.bpm <= 0 && part.containsIgnoreCase("bpm"))
             {
                 info.bpm = part.getIntValue();
             }
-            // Look for key (contains "major" or "minor")
-            else if (part.containsIgnoreCase("major") || part.containsIgnoreCase("minor"))
+            else if (info.key.isEmpty() && (part.containsIgnoreCase("major") || part.containsIgnoreCase("minor")))
             {
-                // Convert "Cminor" to "C minor", "Csharpminor" to "C# minor"
                 juce::String keyStr = part;
                 keyStr = keyStr.replace("sharp", "#");
                 keyStr = keyStr.replace("minor", " minor");
@@ -439,43 +656,23 @@ RecentFilesPanel::FileInfo RecentFilesPanel::parseFileInfo(const juce::File& fil
         }
     }
     
-    // Create display name (prefer metadata prompt; otherwise genre)
-    if (!metadataUsed)
-    {
-        // Use a unique, human-readable fallback so multiple "ambient" renders don't all look identical.
-        // Filename is already structured: genre_bpm_key_timestamp.mid
-        auto base = file.getFileNameWithoutExtension().replaceCharacter('_', ' ').trim();
-        if (base.isEmpty())
-            base = info.genre;
+    // Create unique, scannable display name from filename (prompt snippet appears on details line)
+    auto base = nameWithoutExt.replaceCharacter('_', ' ').trim();
+    if (base.isEmpty())
+        base = (metadataUsed && info.promptSnippet.isNotEmpty()) ? info.promptSnippet : info.genre;
 
-        info.displayName = base;
-        if (info.displayName.length() > 0)
-            info.displayName = info.displayName.substring(0, 1).toUpperCase()
-                             + info.displayName.substring(1);
-    }
-    else
-    {
-        // When metadata matches, keep the *title* stable/unique by using the filename
-        // (it already includes timestamp/seed/bpm/key), and show prompt snippet on the details line.
-        auto base = file.getFileNameWithoutExtension().replaceCharacter('_', ' ').trim();
-        if (base.isEmpty())
-            base = info.promptSnippet.isNotEmpty() ? info.promptSnippet : info.genre;
-
-        info.displayName = base.trim();
-        if (info.displayName.length() > 0)
-            info.displayName = info.displayName.substring(0, 1).toUpperCase()
-                             + info.displayName.substring(1);
-    }
+    info.displayName = base.trim();
+    if (info.displayName.length() > 0)
+        info.displayName = info.displayName.substring(0, 1).toUpperCase()
+                         + info.displayName.substring(1);
 
     // Render report (optional): provide analysis proof for quality gating.
-    auto reportFile = file.getSiblingFile(file.getFileNameWithoutExtension() + "_render_report.json");
+    auto reportFile = file.getSiblingFile(nameWithoutExt + "_render_report.json");
     if (reportFile.existsAsFile())
     {
         juce::var reportJson;
         if (auto stream = std::unique_ptr<juce::FileInputStream>(reportFile.createInputStream()))
-        {
             reportJson = juce::JSON::parse(stream->readEntireStreamAsString());
-        }
 
         if (auto* reportObj = reportJson.getDynamicObject())
         {
@@ -488,9 +685,7 @@ RecentFilesPanel::FileInfo RecentFilesPanel::parseFileInfo(const juce::File& fil
 
                 auto drumsVar = analysisObj->getProperty("drums");
                 if (auto* drumsObj = drumsVar.getDynamicObject())
-                {
                     info.drumsPresent = (bool) drumsObj->getProperty("drums_present");
-                }
 
                 info.hasAnalysis = (info.genreMatchScore >= 0.0);
             }
@@ -500,10 +695,9 @@ RecentFilesPanel::FileInfo RecentFilesPanel::parseFileInfo(const juce::File& fil
     return info;
 }
 
-juce::String RecentFilesPanel::formatRelativeDate(const juce::Time& time)
+juce::String RecentFilesPanel::formatRelativeDate(const juce::Time& time, const juce::Time& now)
 {
-    auto now = juce::Time::getCurrentTime();
-    auto diff = juce::RelativeTime(now.toMilliseconds() - time.toMilliseconds());
+    auto diff = now - time;
     
     if (diff.inDays() < 1)
     {
@@ -542,30 +736,47 @@ juce::String RecentFilesPanel::formatFileSize(juce::int64 bytes)
 
 void RecentFilesPanel::loadSelectedFile()
 {
+    if (isLoadingFile)
+        return;
+
     DBG("RecentFilesPanel::loadSelectedFile - selectedRow=" << selectedRow);
     
     if (selectedRow >= 0 && selectedRow < files.size())
     {
-        auto& info = files[selectedRow];
+        juce::ScopedValueSetter<bool> loadingGuard(isLoadingFile, true);
+        const auto info = files[selectedRow];
         DBG("  Loading file: " << info.file.getFullPathName());
-        
-        if (info.file.hasFileExtension(".mid;.midi"))
+
+        if (!info.file.existsAsFile())
         {
-            bool loaded = audioEngine.loadMidiFile(info.file);
+            DBG("  File no longer exists on disk, refreshing list...");
+            refresh();
+            return;
+        }
+        
+        const bool isMidi = info.file.hasFileExtension(".mid;.midi");
+        const bool isAudio = info.file.hasFileExtension(".wav;.wave;.aiff;.aif;.flac;.mp3;.ogg");
+
+        if (isMidi)
+        {
+            const bool loaded = audioEngine.loadMidiFile(info.file);
+            juce::ignoreUnused(loaded);
             DBG("  AudioEngine MIDI load result: " << (loaded ? "SUCCESS" : "FAILED"));
         }
-        else if (info.file.hasFileExtension(".wav;.wave;.aiff;.aif;.flac;.mp3;.ogg"))
+        else if (isAudio && listeners.isEmpty())
         {
-            bool loaded = audioEngine.loadAudioFile(info.file);
+            // When listeners are attached (MainComponent), MainComponent::fileSelected loads the audio file once.
+            const bool loaded = audioEngine.loadAudioFile(info.file);
+            juce::ignoreUnused(loaded);
             DBG("  AudioEngine audio load result: " << (loaded ? "SUCCESS" : "FAILED"));
         }
         
-        // Always notify listeners so piano roll can load the file directly too
+        // Notify listeners so Arrange/Piano Roll/MainComponent hydrate metadata, tracks, BPM, and mastered WAV
         listeners.call(&Listener::fileSelected, info.file);
         DBG("  Notified listeners");
         
-        // Update app state with BPM if parsed
-        if (info.bpm > 0)
+        // Only apply filename BPM fallback if the MIDI file itself didn't provide native tempo
+        if (info.bpm > 0 && (!isMidi || audioEngine.getMidiPlayer().getBPM() <= 0.0))
             appState.setBPM(info.bpm);
     }
     else
@@ -893,22 +1104,12 @@ void RecentFilesPanel::deleteAllFiles()
 //==============================================================================
 void RecentFilesPanel::timerCallback()
 {
-    // Check if directory has new files by counting
-    if (outputDirectory.isDirectory())
-    {
-        auto foundFiles = outputDirectory.findChildFiles(
-            juce::File::findFiles,
-            false,
-            "*.mid;*.midi");
+    // Avoid disk polling on the UI thread when the Files tab is hidden;
+    // visibilityChanged() and refresh() trigger immediate async scans when needed.
+    if (!isShowing() || !outputDirectory.isDirectory())
+        return;
 
-        // Refresh if file count changed
-        if (foundFiles.size() != lastFileCount)
-        {
-            DBG("RecentFilesPanel: File count changed from " << lastFileCount 
-                << " to " << foundFiles.size() << ", refreshing...");
-            scanDirectory();
-        }
-    }
+    scanDirectory(false);
 }
 
 //==============================================================================

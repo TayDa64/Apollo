@@ -312,7 +312,9 @@ private:
     bool takeRenderPending = false;
     bool expansionResolvePending = false;
     bool suppressProjectMidiSync = false;
+    bool pendingProjectMidiSync = false;
     bool applyingGeneratedInstruments = false;
+    void scheduleProjectMidiSync();
     
     //==============================================================================
     void startPythonServer();

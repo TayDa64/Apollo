@@ -19,6 +19,10 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "../Application/AppState.h"
 #include "../Audio/AudioEngine.h"
+#include <atomic>
+#include <memory>
+#include <string>
+#include <unordered_map>
 
 //==============================================================================
 /**
@@ -77,6 +81,7 @@ public:
     //==============================================================================
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void visibilityChanged() override;
     
     //==============================================================================
     /** Set the directory to scan for files */
@@ -143,12 +148,57 @@ private:
     juce::Time lastScanTime;
     int selectedRow = -1;
     int lastFileCount = 0;  // Track file count for change detection
+    bool isLoadingFile = false;
+
+    // Background scan infrastructure (keeps disk/JSON I/O completely off the UI thread)
+    struct CachedMetadataEntry
+    {
+        juce::String promptSnippet;
+        juce::String generatedAtIso;
+        juce::int64 seed = 0;
+        juce::String genre;
+        int bpm = 0;
+        juce::String key;
+    };
+
+    struct CachedFileRecord
+    {
+        juce::int64 fileModTimeMs = 0;
+        juce::int64 fileSize = 0;
+        uint64_t metadataVersion = 0;
+        juce::int64 reportModTimeMs = 0;
+        juce::int64 reportSize = -1;
+        FileInfo info;
+    };
+
+    struct ScanCache
+    {
+        juce::CriticalSection lock;
+        juce::String metadataPath;
+        juce::int64 metadataModTimeMs = 0;
+        juce::int64 metadataSize = -1;
+        uint64_t metadataVersion = 0;
+        std::unordered_map<std::string, CachedMetadataEntry> metadataByMidiLower;
+        std::unordered_map<std::string, CachedFileRecord> fileCache;
+        juce::String lastDirectorySignature;
+    };
+
+    std::shared_ptr<ScanCache> scanCache { std::make_shared<ScanCache>() };
+    std::atomic<uint64_t> scanGeneration { 0 };
+    std::atomic<bool> scanInFlight { false };
+    juce::ThreadPool scanPool { 1 };
     
     //==============================================================================
-    void scanDirectory();
-    FileInfo parseFileInfo(const juce::File& file);
-    juce::String formatRelativeDate(const juce::Time& time);
-    juce::String formatFileSize(juce::int64 bytes);
+    void scanDirectory(bool forceReload = true);
+    static void ensureMetadataIndexLoaded(ScanCache& cache, const juce::File& directory);
+    static FileInfo buildFileInfo(const juce::File& file,
+                                  const juce::Time& lastModified,
+                                  juce::int64 fileSize,
+                                  const ScanCache& cache,
+                                  const juce::Time& now);
+    static juce::String formatRelativeDate(const juce::Time& time, const juce::Time& now);
+    static juce::String formatFileSize(juce::int64 bytes);
+    void applyScanResults(juce::Array<FileInfo> scannedFiles, int totalFoundCount);
     void loadSelectedFile();
     
     // File management operations

@@ -398,6 +398,7 @@ private:
     
     void applyGenrePreset(const juce::String& genreId);
     void populatePresetComboBox();
+    void scheduleTrackRefresh();
     void rebuildSidebarTargets();
     void selectTarget(const juce::String& targetKey);
     void syncActiveStripToStorage();
@@ -412,6 +413,7 @@ private:
     juce::TextButton resetButton { "Reset" };
     juce::TextButton popOutButton { "Pop Out" };
     bool poppedOut = false;
+    bool pendingTrackRefresh = false;
     
     // Left Bus & Track selector sidebar
     juce::Viewport sidebarViewport;

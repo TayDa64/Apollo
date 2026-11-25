@@ -556,11 +556,20 @@ bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank,
     if (!sf2Instrument)
         sf2Instrument = std::make_unique<SF2Instrument>();
 
-    if (!sf2Instrument->loadFromShared(masterSf2))
-        return false;
+    // Reuse existing shared SoundFont clone if already attached to the same SF2 file
+    // (avoids redundant tsf_close/tsf_copy/tsf_set_output on every song switch).
+    if (sf2Instrument->isLoaded() && sf2Instrument->getFilePath() == masterSf2.getFilePath())
+    {
+        sf2Instrument->allNotesOff();
+    }
+    else
+    {
+        if (!sf2Instrument->loadFromShared(masterSf2))
+            return false;
 
-    if (currentSampleRate > 0.0)
-        sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
+        if (currentSampleRate > 0.0)
+            sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
+    }
 
     const int effectiveBank = (id == 9 && bank == 0) ? 128 : bank;
     const int safeProg = juce::jlimit(0, 127, program >= 0 ? program : 0);
@@ -786,6 +795,11 @@ AudioEngine::AudioEngine()
 
 AudioEngine::~AudioEngine()
 {
+    if (aliveToken)
+        aliveToken->store(false);
+    shuttingDown.store(true);
+    waitForDefaultGmPreloadIfNeeded();
+
     shutdown();
     deviceManager.removeChangeListener(this);
 }
@@ -826,6 +840,7 @@ juce::String AudioEngine::initialise()
     }
     
     initialised = true;
+    preloadDefaultGmSoundFontAsync();
     return {};
 }
 
@@ -889,6 +904,9 @@ void AudioEngine::play()
     }
     else if (midiPlayer.hasMidiLoaded())
     {
+        if (defaultGmSf2Loading.load() || pendingGmPresetApplication.load())
+            applyDefaultGmPresetsForLoadedMidi(true, true);
+
         const double totalLen = midiPlayer.getTotalDuration();
         const double curPos = midiPlayer.getPosition();
         if (hasActiveLoopRegion && (curPos < loopStart - 0.01 || curPos >= loopEnd - 0.01))
@@ -1036,6 +1054,11 @@ void AudioEngine::setPreferLiveTracksMix(bool preferLive)
     // never renders a stale block from position 0.0 during the handoff.
     if (preferLive)
     {
+        // If FluidR3_GM.sf2 was still preloading in the background during song load,
+        // wait briefly and finish applying GM presets before starting Live Mix playback.
+        if (midiPlayer.hasMidiLoaded() && (defaultGmSf2Loading.load() || pendingGmPresetApplication.load()))
+            applyDefaultGmPresetsForLoadedMidi(true, true);
+
         if (midiPlayer.hasMidiLoaded())
         {
             midiPlayer.setPlaying(false);
@@ -1543,7 +1566,9 @@ bool AudioEngine::loadMidiFile(const juce::File& midiFile)
     
     if (success)
     {
-        applyDefaultGmPresetsForLoadedMidi();
+        // Non-blocking: apply GM SoundFont presets immediately if already preloaded,
+        // otherwise queue application for when background FluidR3_GM.sf2 preload completes.
+        applyDefaultGmPresetsForLoadedMidi(false, false);
         DBG("AudioEngine: Loaded MIDI file - " << midiFile.getFileName());
         DBG("  Duration: " << midiPlayer.getTotalDuration() << "s");
         DBG("  BPM: " << midiPlayer.getBPM());
@@ -1934,63 +1959,149 @@ juce::File AudioEngine::findDefaultGmSoundFontFile()
     return searchFromRoot(juce::File::getCurrentWorkingDirectory(), 5);
 }
 
-bool AudioEngine::ensureDefaultGmSoundFontLoaded()
+void AudioEngine::preloadDefaultGmSoundFontAsync()
 {
-    const juce::ScopedLock sl(defaultGmSf2Lock);
-    if (defaultGmSf2 && defaultGmSf2->isLoaded())
-        return true;
+    if (shuttingDown.load() || defaultGmSf2Ready.load())
+        return;
 
-    if (defaultGmSf2SearchAttempted)
-        return false;
+    if (defaultGmSf2SearchAttempted.exchange(true))
+        return;
 
-    defaultGmSf2SearchAttempted = true;
     auto sf2File = findDefaultGmSoundFontFile();
     if (!sf2File.existsAsFile())
     {
         DBG("AudioEngine: Default GM SoundFont (FluidR3_GM.sf2) not found; Live Mix will use Default Synth.");
-        return false;
+        return;
     }
 
-    auto master = std::make_unique<SF2Instrument>();
-    if (currentSampleRate > 0.0)
-        master->prepareToPlay(currentSampleRate, currentBufferSize > 0 ? currentBufferSize : 512);
+    const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
+    const int bs = currentBufferSize > 0 ? currentBufferSize : 512;
 
-    if (master->load(sf2File))
+    const juce::ScopedLock threadSl(defaultGmThreadLock);
+    if (shuttingDown.load())
+        return;
+
+    const auto token = aliveToken;
     {
-        defaultGmSf2 = std::move(master);
-        DBG("AudioEngine: Loaded shared default GM SoundFont: " << sf2File.getFullPathName());
-        return true;
+        const juce::ScopedLock sfSl(defaultGmSf2Lock);
+        defaultGmSf2Loading.store(true);
     }
+    defaultGmPreloadThread = std::thread([this, token, sf2File, sr, bs]()
+    {
+        auto master = std::make_unique<SF2Instrument>();
+        master->prepareToPlay(sr, bs);
 
-    DBG("AudioEngine: Failed to load default GM SoundFont: " << sf2File.getFullPathName());
-    return false;
+        const bool ok = !shuttingDown.load() && master->load(sf2File);
+        bool loadedOk = false;
+        bool shouldApplyPendingAsync = false;
+        {
+            const juce::ScopedLock sfSl(defaultGmSf2Lock);
+            if (ok && !shuttingDown.load())
+            {
+                defaultGmSf2 = std::move(master);
+                defaultGmSf2Ready.store(true);
+                loadedOk = true;
+            }
+            defaultGmSf2Loading.store(false);
+            shouldApplyPendingAsync = loadedOk && !shuttingDown.load() && pendingGmPresetApplication.load();
+        }
+
+        if (loadedOk)
+        {
+            DBG("AudioEngine: Preloaded shared default GM SoundFont on background thread: "
+                << sf2File.getFullPathName());
+        }
+        else if (!shuttingDown.load())
+        {
+            DBG("AudioEngine: Failed to load default GM SoundFont: " << sf2File.getFullPathName());
+        }
+
+        if (shouldApplyPendingAsync)
+        {
+            if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+            {
+                juce::MessageManager::callAsync([this, token]()
+                {
+                    if (token && token->load() && !shuttingDown.load() && pendingGmPresetApplication.exchange(false))
+                        applyDefaultGmPresetsForLoadedMidi(false, true);
+                });
+            }
+        }
+    });
+}
+
+void AudioEngine::waitForDefaultGmPreloadIfNeeded()
+{
+    const juce::ScopedLock threadSl(defaultGmThreadLock);
+    if (defaultGmPreloadThread.joinable()
+        && defaultGmPreloadThread.get_id() != std::this_thread::get_id())
+    {
+        defaultGmPreloadThread.join();
+    }
+}
+
+bool AudioEngine::ensureDefaultGmSoundFontLoaded()
+{
+    if (defaultGmSf2Ready.load())
+        return true;
+
+    preloadDefaultGmSoundFontAsync();
+    waitForDefaultGmPreloadIfNeeded();
+    return defaultGmSf2Ready.load();
 }
 
 bool AudioEngine::hasDefaultGmSoundFontLoaded() const
 {
-    const juce::ScopedLock sl(defaultGmSf2Lock);
-    return defaultGmSf2 != nullptr && defaultGmSf2->isLoaded();
+    return defaultGmSf2Ready.load();
 }
 
-void AudioEngine::applyDefaultGmPresetsForLoadedMidi()
+bool AudioEngine::isDefaultGmSoundFontAvailableOrLoading() const
 {
-    const bool hasGm = ensureDefaultGmSoundFontLoaded();
+    return defaultGmSf2Ready.load() || defaultGmSf2Loading.load();
+}
+
+void AudioEngine::applyDefaultGmPresetsForLoadedMidi(bool waitForLoad, bool onlyDefaultSynthTracks)
+{
+    preloadDefaultGmSoundFontAsync();
+    if (waitForLoad)
+        waitForDefaultGmPreloadIfNeeded();
 
     const juce::ScopedLock sl(tracksLock);
     const juce::ScopedLock sfSl(defaultGmSf2Lock);
+
+    const bool hasGm = (defaultGmSf2 != nullptr && defaultGmSf2->isLoaded());
+    if (!hasGm && defaultGmSf2Loading.load())
+    {
+        pendingGmPresetApplication.store(true);
+        if (onlyDefaultSynthTracks)
+            return;
+
+        for (auto& trackPtr : tracks)
+        {
+            if (trackPtr)
+                trackPtr->resetToDefaultSynth();
+        }
+        return;
+    }
+
+    pendingGmPresetApplication.store(false);
+
     for (int ch = 0; ch < (int)tracks.size(); ++ch)
     {
         auto* track = tracks[(size_t)ch].get();
         if (!track)
             continue;
 
-        if (hasGm && defaultGmSf2 && defaultGmSf2->isLoaded())
+        if (onlyDefaultSynthTracks && !track->isUsingDefaultSynth())
+            continue;
+
+        if (hasGm)
         {
             const int prog = midiPlayer.getInitialChannelProgram(ch);
             const int bank = midiPlayer.getInitialChannelBank(ch);
             track->loadSharedSF2(*defaultGmSf2, bank, prog >= 0 ? prog : 0);
         }
-        else
+        else if (!onlyDefaultSynthTracks)
         {
             track->resetToDefaultSynth();
         }

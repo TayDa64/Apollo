@@ -64,7 +64,9 @@ namespace UI
         Project::ProjectState* projectState = nullptr;
         mmg::AudioEngine* audioEngine = nullptr;
         int selectedTrackIndex = 0;
+        bool pendingTrackSync = false;
         
+        void scheduleTrackSyncFromProject();
         void updateStripFromState(int index);
         void selectTrack(int index);
 

@@ -16,7 +16,9 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -350,41 +352,78 @@ juce::var findMetadataEntryForMidi(const juce::File& midiFile)
     if (!metadataFile.existsAsFile())
         return {};
 
-    auto json = juce::JSON::parse(metadataFile);
-    auto* obj = json.getDynamicObject();
-    if (obj == nullptr)
-        return {};
-
-    auto matchesMidi = [&midiFile](const juce::var& entry) -> bool {
-        if (auto* entryObj = entry.getDynamicObject())
-        {
-            auto outputs = entryObj->getProperty("outputs");
-            if (auto* outputsObj = outputs.getDynamicObject())
-            {
-                auto midiRel = outputsObj->getProperty("midi").toString();
-                if (midiRel.isNotEmpty() && midiFile.getFileName().equalsIgnoreCase(juce::File(midiRel).getFileName()))
-                    return true;
-            }
-        }
-        return false;
+    // Cache the parsed project_metadata.json index by (path, mtime, size) so loading a song
+    // performs O(1) hash lookups instead of re-reading and re-parsing 150KB+ JSON 4x per load.
+    struct ProjectMetadataIndexCache
+    {
+        juce::CriticalSection lock;
+        juce::String metadataPath;
+        juce::int64 modTimeMs = 0;
+        juce::int64 fileSize = -1;
+        std::unordered_map<std::string, juce::var> byMidiLower;
     };
 
-    auto current = obj->getProperty("current");
-    if (matchesMidi(current))
-        return current;
+    static ProjectMetadataIndexCache cache;
 
-    for (const auto& histKey : { juce::Identifier("generation_history"), juce::Identifier("history") })
+    const auto targetKey = midiFile.getFileName().toLowerCase().toStdString();
+    if (targetKey.empty())
+        return {};
+
+    const auto fullPath = metadataFile.getFullPathName();
+    const auto modTimeMs = metadataFile.getLastModificationTime().toMilliseconds();
+    const auto fileSize = metadataFile.getSize();
+
+    const juce::ScopedLock sl(cache.lock);
+    if (cache.metadataPath != fullPath
+        || cache.modTimeMs != modTimeMs
+        || cache.fileSize != fileSize)
     {
-        auto history = obj->getProperty(histKey);
-        if (auto* arr = history.getArray())
+        cache.metadataPath = fullPath;
+        cache.modTimeMs = modTimeMs;
+        cache.fileSize = fileSize;
+        cache.byMidiLower.clear();
+
+        auto json = juce::JSON::parse(metadataFile);
+        if (auto* obj = json.getDynamicObject())
         {
-            for (int i = arr->size() - 1; i >= 0; --i)
+            auto indexEntry = [&](const juce::var& entry)
             {
-                if (matchesMidi((*arr)[i]))
-                    return (*arr)[i];
+                if (auto* entryObj = entry.getDynamicObject())
+                {
+                    auto outputs = entryObj->getProperty("outputs");
+                    if (auto* outputsObj = outputs.getDynamicObject())
+                    {
+                        const auto midiRel = outputsObj->getProperty("midi").toString().trim();
+                        if (midiRel.isNotEmpty())
+                        {
+                            const int lastSlash = midiRel.lastIndexOfAnyOf("\\/");
+                            const auto fileName = lastSlash >= 0 ? midiRel.substring(lastSlash + 1) : midiRel;
+                            const auto key = fileName.toLowerCase().toStdString();
+                            if (!key.empty())
+                                cache.byMidiLower[key] = entry;
+                        }
+                    }
+                }
+            };
+
+            // Lowest priority first so newest generation_history entry and current always win
+            for (const auto& histKey : { juce::Identifier("history"), juce::Identifier("generation_history") })
+            {
+                auto history = obj->getProperty(histKey);
+                if (auto* arr = history.getArray())
+                {
+                    for (int i = 0; i < arr->size(); ++i)
+                        indexEntry((*arr)[i]);
+                }
             }
+
+            indexEntry(obj->getProperty("current"));
         }
     }
+
+    auto it = cache.byMidiLower.find(targetKey);
+    if (it != cache.byMidiLower.end())
+        return it->second;
 
     return {};
 }
@@ -1895,9 +1934,9 @@ void MainComponent::applyGeneratedInstrumentPatchSubset(const GenerationResult& 
                 << ": " << samplePathHint);
         }
 
-        // Keep shared FluidR3_GM SoundFont audio intact when available; only fall back
-        // to Default Synth patch approximation if no GM SoundFont is loaded.
-        if (audioEngine.hasDefaultGmSoundFontLoaded())
+        // Keep shared FluidR3_GM SoundFont audio intact when available (or preloading);
+        // only fall back to Default Synth patch approximation if no GM SoundFont is available.
+        if (audioEngine.isDefaultGmSoundFontAvailableOrLoading())
             continue;
 
         const auto subset = buildDefaultSynthPreviewSubset(matchedPatchVar);
@@ -4931,45 +4970,42 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
     {
         // Note changed (moved, resized) — update live MIDI sequence in place without
         // wiping the loaded Master WAV reference or resetting playhead position.
-        juce::Component::SafePointer<MainComponent> safeThis(this);
-        juce::MessageManager::callAsync([safeThis]() {
-            if (safeThis == nullptr || safeThis->suppressProjectMidiSync)
-                return;
-
-            auto midi = safeThis->appState.getProjectState().exportToMidiFile();
-            safeThis->audioEngine.updateMidiDataPreservingTransport(midi);
-        });
+        scheduleProjectMidiSync();
     }
+}
+
+void MainComponent::scheduleProjectMidiSync()
+{
+    if (suppressProjectMidiSync || pendingProjectMidiSync)
+        return;
+
+    pendingProjectMidiSync = true;
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]() {
+        if (safeThis == nullptr)
+            return;
+
+        safeThis->pendingProjectMidiSync = false;
+        if (safeThis->suppressProjectMidiSync)
+            return;
+
+        auto midi = safeThis->appState.getProjectState().exportToMidiFile();
+        safeThis->audioEngine.updateMidiDataPreservingTransport(midi);
+    });
 }
 
 void MainComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::ValueTree& child)
 {
+    juce::ignoreUnused(parent);
     if (child.hasType(Project::IDs::NOTE))
-    {
-        juce::Component::SafePointer<MainComponent> safeThis(this);
-        juce::MessageManager::callAsync([safeThis]() {
-            if (safeThis == nullptr || safeThis->suppressProjectMidiSync)
-                return;
-
-            auto midi = safeThis->appState.getProjectState().exportToMidiFile();
-            safeThis->audioEngine.updateMidiDataPreservingTransport(midi);
-        });
-    }
+        scheduleProjectMidiSync();
 }
 
 void MainComponent::valueTreeChildRemoved(juce::ValueTree& parent, juce::ValueTree& child, int index)
 {
+    juce::ignoreUnused(parent, index);
     if (child.hasType(Project::IDs::NOTE))
-    {
-        juce::Component::SafePointer<MainComponent> safeThis(this);
-        juce::MessageManager::callAsync([safeThis]() {
-            if (safeThis == nullptr || safeThis->suppressProjectMidiSync)
-                return;
-
-            auto midi = safeThis->appState.getProjectState().exportToMidiFile();
-            safeThis->audioEngine.updateMidiDataPreservingTransport(midi);
-        });
-    }
+        scheduleProjectMidiSync();
 }
 
 //==============================================================================

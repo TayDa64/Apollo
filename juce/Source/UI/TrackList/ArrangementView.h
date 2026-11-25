@@ -135,6 +135,8 @@ public:
     
     //==============================================================================
     void setProjectState(Project::ProjectState* state);
+    Project::ProjectState* getProjectState() const { return projectState; }
+    void refreshFromProjectState();
     void setBPM(int bpm);
     void setHorizontalZoom(float zoom);
     float getHorizontalZoom() const { return hZoom; }

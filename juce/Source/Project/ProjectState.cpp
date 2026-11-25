@@ -857,23 +857,22 @@ namespace Project
                 genNode.setProperty(IDs::bpm, importedBpm, nullptr);
             }
 
-            undoManager.beginNewTransaction("Import MIDI");
-            clearNotes();
-            
-            // Clear existing tracks from MIXER node before adding new ones
-            auto mixerNode = getMixerNode();
-            if (mixerNode.isValid())
+            // Build replacement MIXER and NOTES subtrees off-tree so ValueTree listeners
+            // fire once per subtree swap instead of O(N) per-note/per-track callbacks.
+            juce::ValueTree newMixer(IDs::MIXER);
+            auto oldMixer = getMixerNode();
+            if (oldMixer.isValid())
             {
-                // Remove all TRACK children
-                for (int i = mixerNode.getNumChildren() - 1; i >= 0; --i)
+                newMixer.copyPropertiesFrom(oldMixer, nullptr);
+                for (int i = 0; i < oldMixer.getNumChildren(); ++i)
                 {
-                    auto child = mixerNode.getChild(i);
-                    if (child.hasType(IDs::TRACK))
-                        mixerNode.removeChild(i, &undoManager);
+                    auto child = oldMixer.getChild(i);
+                    if (!child.hasType(IDs::TRACK))
+                        newMixer.addChild(child.createCopy(), -1, nullptr);
                 }
             }
-            
-            auto notesNode = projectTree.getChildWithName(IDs::NOTES);
+
+            juce::ValueTree newNotes(IDs::NOTES);
             int totalNotesAdded = 0;
             
             // Use MidiMessageSequence to pair notes.  Import only note-bearing
@@ -884,6 +883,9 @@ namespace Project
             for (int t = 0; t < midi.getNumTracks(); ++t)
             {
                 const auto* track = midi.getTrack(t);
+                if (track == nullptr)
+                    continue;
+
                 juce::MidiMessageSequence seq;
                 // IMPORTANT: Use a large end time to include ALL events, not just time 0!
                 seq.addSequence(*track, 0.0, 0.0, 1e10);
@@ -925,40 +927,21 @@ namespace Project
 
                 const auto identity = parseImportedTrackIdentity(trackName, firstProgram, isDrumChannel);
 
-                // Store note-bearing track names/program identity in the MIXER node for persistence.
-                auto mixerNode = getMixerNode();
-                if (mixerNode.isValid())
-                {
-                    // Find or create track node
-                    juce::ValueTree trackNode;
-                    for (auto child : mixerNode)
-                    {
-                        if (child.hasType(IDs::TRACK) && (int)child.getProperty(IDs::index) == displayTrackIndex)
-                        {
-                            trackNode = child;
-                            break;
-                        }
-                    }
-                    
-                    if (!trackNode.isValid())
-                    {
-                        trackNode = juce::ValueTree(IDs::TRACK);
-                        trackNode.setProperty(IDs::index, displayTrackIndex, nullptr);
-                        mixerNode.addChild(trackNode, -1, &undoManager);
-                    }
-
-                    ensureTrackDefaults(trackNode);
-                    trackNode.setProperty(IDs::name, identity.displayTrackName, &undoManager);
-                    trackNode.setProperty(IDs::midiSourceTrackIndex, t, &undoManager);
-                    if (firstMidiChannel >= 0)
-                        trackNode.setProperty(IDs::midiChannel, firstMidiChannel, &undoManager);
-                    if (firstProgram >= 0)
-                        trackNode.setProperty(IDs::midiProgram, firstProgram, &undoManager);
-                    if (identity.instrumentDisplayName.isNotEmpty())
-                        trackNode.setProperty(IDs::midiInstrumentName, identity.instrumentDisplayName, &undoManager);
-                    if (identity.instrumentId.isNotEmpty())
-                        trackNode.setProperty(IDs::instrumentId, identity.instrumentId, &undoManager);
-                }
+                // Store note-bearing track names/program identity in the off-tree MIXER node.
+                juce::ValueTree trackNode(IDs::TRACK);
+                trackNode.setProperty(IDs::index, displayTrackIndex, nullptr);
+                ensureTrackDefaults(trackNode);
+                trackNode.setProperty(IDs::name, identity.displayTrackName, nullptr);
+                trackNode.setProperty(IDs::midiSourceTrackIndex, t, nullptr);
+                if (firstMidiChannel >= 0)
+                    trackNode.setProperty(IDs::midiChannel, firstMidiChannel, nullptr);
+                if (firstProgram >= 0)
+                    trackNode.setProperty(IDs::midiProgram, firstProgram, nullptr);
+                if (identity.instrumentDisplayName.isNotEmpty())
+                    trackNode.setProperty(IDs::midiInstrumentName, identity.instrumentDisplayName, nullptr);
+                if (identity.instrumentId.isNotEmpty())
+                    trackNode.setProperty(IDs::instrumentId, identity.instrumentId, nullptr);
+                newMixer.addChild(trackNode, -1, nullptr);
 
                 for (int i = 0; i < seq.getNumEvents(); ++i)
                 {
@@ -970,18 +953,34 @@ namespace Project
                         
                         if (auto* noteOff = ev->noteOffObject)
                             length = (noteOff->message.getTimeStamp() - ev->message.getTimeStamp()) / ticksPerBeat;
-                            
-                        addNote(ev->message.getNoteNumber(), 
-                                start, 
-                                length, 
-                                ev->message.getVelocity(), 
-                                displayTrackIndex); // Compact editable track index
+
+                        juce::ValueTree note(IDs::NOTE);
+                        note.setProperty(IDs::noteNumber, ev->message.getNoteNumber(), nullptr);
+                        note.setProperty(IDs::start, start, nullptr);
+                        note.setProperty(IDs::length, length, nullptr);
+                        note.setProperty(IDs::velocity, ev->message.getVelocity(), nullptr);
+                        note.setProperty(IDs::channel, displayTrackIndex, nullptr);
+                        newNotes.addChild(note, -1, nullptr);
                         totalNotesAdded++;
                     }
                 }
 
                 ++displayTrackIndex;
             }
+
+            // Atomically swap MIXER first (so tracks are present when NOTES arrives), then NOTES.
+            const int mixerIdx = oldMixer.isValid() ? projectTree.indexOf(oldMixer) : -1;
+            if (oldMixer.isValid())
+                projectTree.removeChild(oldMixer, nullptr);
+            projectTree.addChild(newMixer, mixerIdx, nullptr);
+
+            auto oldNotes = projectTree.getChildWithName(IDs::NOTES);
+            const int notesIdx = oldNotes.isValid() ? projectTree.indexOf(oldNotes) : -1;
+            if (oldNotes.isValid())
+                projectTree.removeChild(oldNotes, nullptr);
+            projectTree.addChild(newNotes, notesIdx, nullptr);
+
+            undoManager.clearUndoHistory();
             
             // Store stats for debug display
             lastImportStats = "Imported " + juce::String(totalNotesAdded) + " notes from " + 

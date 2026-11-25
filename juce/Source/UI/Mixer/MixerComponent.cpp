@@ -212,56 +212,60 @@ namespace UI
         }
     }
 
+    void MixerComponent::scheduleTrackSyncFromProject()
+    {
+        if (projectState == nullptr || pendingTrackSync)
+            return;
+
+        pendingTrackSync = true;
+        juce::Component::SafePointer<MixerComponent> safeThis(this);
+        juce::MessageManager::callAsync([safeThis]() {
+            if (safeThis == nullptr)
+                return;
+            safeThis->pendingTrackSync = false;
+            if (safeThis->projectState == nullptr)
+                return;
+            juce::StringArray names;
+            auto mixerNode = safeThis->projectState->getMixerNode();
+            for (const auto& child : mixerNode)
+                if (child.hasType(Project::IDs::TRACK))
+                    names.add(child.getProperty(Project::IDs::name).toString());
+            if (!names.isEmpty())
+                safeThis->setTracks(names);
+        });
+    }
+
     // ProjectState::Listener overrides
     void MixerComponent::valueTreePropertyChanged(juce::ValueTree& treeWhosePropertyHasChanged, const juce::Identifier& property)
     {
+        juce::ignoreUnused(property);
         if (treeWhosePropertyHasChanged.hasType(Project::IDs::TRACK))
         {
             int index = treeWhosePropertyHasChanged.getProperty(Project::IDs::index);
             
             // We need to update on the message thread
-            juce::MessageManager::callAsync([this, index]() {
-                updateStripFromState(index);
+            juce::Component::SafePointer<MixerComponent> safeThis(this);
+            juce::MessageManager::callAsync([safeThis, index]() {
+                if (safeThis != nullptr)
+                    safeThis->updateStripFromState(index);
             });
         }
     }
 
     void MixerComponent::valueTreeChildAdded(juce::ValueTree& /*parentTree*/, juce::ValueTree& childWhichHasBeenAdded)
     {
-        if (childWhichHasBeenAdded.hasType(Project::IDs::TRACK) && projectState != nullptr)
+        if ((childWhichHasBeenAdded.hasType(Project::IDs::TRACK)
+             || childWhichHasBeenAdded.hasType(Project::IDs::MIXER))
+            && projectState != nullptr)
         {
-            juce::Component::SafePointer<MixerComponent> safeThis(this);
-            juce::MessageManager::callAsync([safeThis]() {
-                if (safeThis == nullptr || safeThis->projectState == nullptr)
-                    return;
-                juce::StringArray names;
-                auto mixerNode = safeThis->projectState->getMixerNode();
-                for (const auto& child : mixerNode)
-                    if (child.hasType(Project::IDs::TRACK))
-                        names.add(child.getProperty(Project::IDs::name).toString());
-                if (!names.isEmpty())
-                    safeThis->setTracks(names);
-            });
+            scheduleTrackSyncFromProject();
         }
     }
 
     void MixerComponent::valueTreeChildRemoved(juce::ValueTree& /*parentTree*/, juce::ValueTree& childWhichHasBeenRemoved, int /*indexFromWhichChildWasRemoved*/)
     {
         if (childWhichHasBeenRemoved.hasType(Project::IDs::TRACK) && projectState != nullptr)
-        {
-            juce::Component::SafePointer<MixerComponent> safeThis(this);
-            juce::MessageManager::callAsync([safeThis]() {
-                if (safeThis == nullptr || safeThis->projectState == nullptr)
-                    return;
-                juce::StringArray names;
-                auto mixerNode = safeThis->projectState->getMixerNode();
-                for (const auto& child : mixerNode)
-                    if (child.hasType(Project::IDs::TRACK))
-                        names.add(child.getProperty(Project::IDs::name).toString());
-                if (!names.isEmpty())
-                    safeThis->setTracks(names);
-            });
-        }
+            scheduleTrackSyncFromProject();
     }
     void MixerComponent::valueTreeChildOrderChanged(juce::ValueTree& parentTreeWhichHasChanged, int oldIndex, int newIndex) {}
     void MixerComponent::valueTreeParentChanged(juce::ValueTree& treeWhoseParentHasChanged) {}

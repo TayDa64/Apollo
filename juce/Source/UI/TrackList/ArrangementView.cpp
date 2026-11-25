@@ -537,6 +537,12 @@ void ArrangementView::setupToolbar()
 //==============================================================================
 void ArrangementView::setProjectState(Project::ProjectState* state)
 {
+    if (projectState == state && projectState != nullptr)
+    {
+        refreshFromProjectState();
+        return;
+    }
+
     if (projectState)
         projectState->removeStateListener(this);
     
@@ -545,19 +551,36 @@ void ArrangementView::setProjectState(Project::ProjectState* state)
     if (projectState)
     {
         projectState->addStateListener(this);
-        trackList.bindToProject(*projectState);
-        syncTrackLanes();
-        
         for (auto* lane : trackLanes)
-        {
             lane->setProjectState(projectState);
-            lane->setBPM(currentBPM);
-        }
-        syncLaneAppearances();
-        hasCustomLoopRange = false;
-        updateMixModeButtonState();
-        zoomToShowFullSong();
+        refreshFromProjectState();
     }
+}
+
+void ArrangementView::refreshFromProjectState()
+{
+    if (!projectState)
+        return;
+
+    // Pick up newly imported native song BPM before syncing lanes and fitting song zoom
+    if (auto genNode = projectState->getState().getChildWithName(Project::IDs::GENERATION);
+        genNode.isValid() && genNode.hasProperty(Project::IDs::bpm))
+    {
+        const int importedBpm = juce::jlimit(40, 240, (int)std::round((double)genNode.getProperty(Project::IDs::bpm)));
+        if (importedBpm >= 40 && importedBpm <= 240)
+            currentBPM = importedBpm;
+    }
+
+    trackList.bindToProject(*projectState);
+    syncTrackLanes();
+
+    for (auto* lane : trackLanes)
+        lane->setBPM(currentBPM);
+
+    syncLaneAppearances();
+    hasCustomLoopRange = false;
+    updateMixModeButtonState();
+    zoomToShowFullSong();
 }
 
 void ArrangementView::zoomToShowFullSong()
@@ -1255,7 +1278,13 @@ void ArrangementView::valueTreePropertyChanged(juce::ValueTree& tree, const juce
 
 void ArrangementView::valueTreeChildAdded(juce::ValueTree&, juce::ValueTree& child)
 {
-    if (child.hasType(Project::IDs::TRACK) && projectState)
+    if (child.hasType(Project::IDs::NOTES) && projectState)
+    {
+        // Atomic bulk import (MIXER already swapped immediately before NOTES):
+        // rebuild headers, lanes, mix button, and song zoom in one single pass.
+        refreshFromProjectState();
+    }
+    else if (child.hasType(Project::IDs::TRACK) && projectState)
     {
         trackList.bindToProject(*projectState);
         syncTrackLanes();

@@ -22,6 +22,7 @@
 #include "SamplerInstrument.h"
 #include "SF2Instrument.h"
 #include "SFZInstrument.h"
+#include <thread>
 
 namespace mmg // Multimodal Music Generator
 {
@@ -311,6 +312,7 @@ public:
         juce::String getInstrumentName() const { return currentInstrumentName; }
         bool hasInstrument() const { return sampler.isLoaded(); }
         bool isUsingSF2() const { return activeInstrumentType == InstrumentType::SF2 && sf2Instrument && sf2Instrument->isLoaded(); }
+        bool isUsingDefaultSynth() const { return activeInstrumentType == InstrumentType::SimpleSynth && !usingSingleSample; }
         
         void setVolume(float newVolume);
         float getVolume() const { return volume.load(); }
@@ -419,11 +421,17 @@ public:
     /** Load an expansion instrument into a track by instrument ID */
     bool loadTrackInstrument(int trackIndex, const juce::String& instrumentId);
 
+    /** Start loading the shared default GM SoundFont (FluidR3_GM.sf2) on a background thread. */
+    void preloadDefaultGmSoundFontAsync();
+
     /** Restore a track back to the shared General MIDI SoundFont preset for its loaded MIDI channel. */
     bool restoreTrackGmInstrument(int trackIndex);
 
     /** Check whether the shared default GM SoundFont (FluidR3_GM.sf2) is loaded. */
     bool hasDefaultGmSoundFontLoaded() const;
+
+    /** Check whether the shared default GM SoundFont is already loaded or currently preloading in the background. */
+    bool isDefaultGmSoundFontAvailableOrLoading() const;
     
     //==========================================================================
     // Expansion Instruments
@@ -502,7 +510,8 @@ private:
     void notifyListeners(std::function<void(Listener*)> callback);
     void clearLoadedAudioFile();
     bool ensureDefaultGmSoundFontLoaded();
-    void applyDefaultGmPresetsForLoadedMidi();
+    void waitForDefaultGmPreloadIfNeeded();
+    void applyDefaultGmPresetsForLoadedMidi(bool waitForLoad = false, bool onlyDefaultSynthTracks = false);
     static juce::File findDefaultGmSoundFontFile();
     
     //==========================================================================
@@ -549,10 +558,17 @@ private:
     std::atomic<bool> masterMuted { false };
     float limiterGain { 1.0f };
 
-    // Shared default GM SoundFont (loaded once; tracks attach lightweight tsf_copy clones)
+    // Shared default GM SoundFont (loaded once on background thread; tracks attach lightweight tsf_copy clones)
     std::unique_ptr<SF2Instrument> defaultGmSf2;
     mutable juce::CriticalSection defaultGmSf2Lock;
-    bool defaultGmSf2SearchAttempted { false };
+    juce::CriticalSection defaultGmThreadLock;
+    std::atomic<bool> defaultGmSf2SearchAttempted { false };
+    std::atomic<bool> defaultGmSf2Loading { false };
+    std::atomic<bool> defaultGmSf2Ready { false };
+    std::atomic<bool> pendingGmPresetApplication { false };
+    std::atomic<bool> shuttingDown { false };
+    std::shared_ptr<std::atomic<bool>> aliveToken { std::make_shared<std::atomic<bool>>(true) };
+    std::thread defaultGmPreloadThread;
     
     // Mixer
     Audio::MixerGraph mixerGraph;

@@ -75,7 +75,7 @@ void PianoRollComponent::syncNotesFromState()
     if (!projectState)
         return;
     
-    notes.clear();
+    notes.clearQuick();
     // Do NOT clear selection here, as it breaks drag operations.
     // Instead, we validate selection at the end.
     
@@ -84,6 +84,7 @@ void PianoRollComponent::syncNotesFromState()
         return;
     
     double secondsPerBeat = 60.0 / currentBPM;
+    totalDuration = 0.0;
     
     int maxTrackIndex = 0;
     
@@ -100,34 +101,46 @@ void PianoRollComponent::syncNotesFromState()
             }
         }
     }
+
+    const int numNoteChildren = notesNode.getNumChildren();
+    const bool filterToSoloTrack = embeddedMode && soloedTrack >= 0;
+    if (!filterToSoloTrack)
+        notes.ensureStorageAllocated(numNoteChildren);
     
-    for (const auto& child : notesNode)
+    for (int i = 0; i < numNoteChildren; ++i)
     {
+        auto child = notesNode.getChild(i);
         if (child.hasType(Project::IDs::NOTE))
         {
+            const int trackIdx = (int)child.getProperty(Project::IDs::channel);
+            const double startBeats = (double)child.getProperty(Project::IDs::start);
+            const double lengthBeats = (double)child.getProperty(Project::IDs::length);
+            const double endTime = (startBeats + lengthBeats) * secondsPerBeat;
+
+            totalDuration = juce::jmax(totalDuration, endTime);
+            maxTrackIndex = juce::jmax(maxTrackIndex, trackIdx);
+
+            if (filterToSoloTrack && trackIdx != soloedTrack)
+                continue;
+
             MidiNoteEvent note;
-            note.noteNumber = child.getProperty(Project::IDs::noteNumber);
-            note.velocity = child.getProperty(Project::IDs::velocity);
-            note.channel = child.getProperty(Project::IDs::channel); // This is actually track index in our model
-            
-            double startBeats = child.getProperty(Project::IDs::start);
-            double lengthBeats = child.getProperty(Project::IDs::length);
-            
+            note.noteNumber = (int)child.getProperty(Project::IDs::noteNumber);
+            note.velocity = (int)child.getProperty(Project::IDs::velocity);
+            note.channel = trackIdx; // This is actually track index in our model
             note.startTime = startBeats * secondsPerBeat;
-            note.endTime = (startBeats + lengthBeats) * secondsPerBeat;
-            note.trackIndex = note.channel; // Use channel as track index
+            note.endTime = endTime;
+            note.trackIndex = trackIdx;
             note.stateNode = child;
             
             notes.add(note);
-            totalDuration = juce::jmax(totalDuration, note.endTime);
-            maxTrackIndex = juce::jmax(maxTrackIndex, note.trackIndex);
         }
     }
     
-    // Validate selection - remove nodes that no longer exist
+    // Validate selection - remove nodes that no longer belong to the active NOTES tree
+    // (atomic NOTES subtree swaps detach the old NOTES container without unparenting its NOTE children)
     for (int i = selectedNotes.size() - 1; i >= 0; --i)
     {
-        if (!selectedNotes[i].isValid() || !selectedNotes[i].getParent().isValid())
+        if (!selectedNotes[i].isValid() || selectedNotes[i].getParent() != notesNode)
             selectedNotes.remove(i);
     }
     
@@ -251,7 +264,11 @@ void PianoRollComponent::clearNotes()
 
 void PianoRollComponent::setBPM(int bpm)
 {
-    currentBPM = juce::jlimit(30, 300, bpm);
+    const int clamped = juce::jlimit(30, 300, bpm);
+    if (clamped == currentBPM && !notes.isEmpty())
+        return;
+
+    currentBPM = clamped;
     // Re-sync to update seconds based on new BPM
     syncNotesFromState(); 
     repaint();
@@ -448,10 +465,19 @@ bool PianoRollComponent::isTrackVisible(int trackIndex) const
 
 void PianoRollComponent::soloTrack(int trackIndex)
 {
+    const bool changed = (soloedTrack != trackIndex);
     soloedTrack = trackIndex;
     if (soloedTrack >= 0)
         lastAuditionTrackIndex = soloedTrack;
-    repaint();
+    if (changed && embeddedMode && projectState != nullptr)
+    {
+        syncNotesFromState();
+        fitVerticalToNotes();
+    }
+    else
+    {
+        repaint();
+    }
 }
 
 void PianoRollComponent::setAuditionTrackIndex(int trackIndex)
@@ -1370,9 +1396,13 @@ juce::ValueTree PianoRollComponent::resolveNoteStateNode(const MidiNoteEvent& no
 //==============================================================================
 void PianoRollComponent::setEmbeddedMode(bool embedded)
 {
+    const bool changed = (embeddedMode != embedded);
     embeddedMode = embedded;
     trackSelector.setVisible(!embedded);
-    repaint();
+    if (changed && projectState != nullptr)
+        syncNotesFromState();
+    else
+        repaint();
 }
 
 void PianoRollComponent::resized() 
@@ -2005,7 +2035,8 @@ void PianoRollComponent::valueTreePropertyChanged(juce::ValueTree& tree, const j
 
 void PianoRollComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::ValueTree& child)
 {
-    if (child.hasType(Project::IDs::NOTE))
+    juce::ignoreUnused(parent);
+    if (child.hasType(Project::IDs::NOTE) || child.hasType(Project::IDs::NOTES))
         syncNotesFromState();
 }
 

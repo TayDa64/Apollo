@@ -530,8 +530,9 @@ void VisualizationPanel::loadMidiFile(const juce::File& midiFile)
         auto notesNode = ps.getState().getChildWithName(Project::IDs::NOTES);
         DBG("  After import: NOTES node has " << notesNode.getNumChildren() << " children");
         
-        // Rebind ArrangementView to pick up new tracks from ProjectState
-        if (arrangementView)
+        // Rebind ArrangementView only if not already listening to ProjectState
+        // (atomic importMidiFile() already refreshes bound ArrangementView once on NOTES swap).
+        if (arrangementView && arrangementView->getProjectState() != &appState.getProjectState())
         {
             DBG("  Rebinding ArrangementView...");
             arrangementView->setProjectState(&appState.getProjectState());
