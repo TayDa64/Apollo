@@ -150,6 +150,10 @@ public:
 
     /** Load MIDI data directly from memory */
     void loadMidiData(const juce::MidiFile& midi);
+
+    /** Update MIDI playback sequence in place (e.g. after Piano Roll note edits)
+        without clearing a loaded Master WAV or resetting playhead position. */
+    void updateMidiDataPreservingTransport(const juce::MidiFile& midi);
     
     /** Load an audio file for playback (WAV, AIFF, etc.)
         @returns true if loaded successfully */
@@ -377,7 +381,7 @@ public:
 
         DefaultSynthState defaultSynth;
         
-        std::atomic<float> volume { 1.0f };
+        std::atomic<float> volume { 0.8f };
         std::atomic<float> pan { 0.0f };
         std::atomic<bool> muted { false };
         std::atomic<bool> soloed { false };

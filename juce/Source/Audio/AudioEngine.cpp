@@ -1608,6 +1608,26 @@ void AudioEngine::loadMidiData(const juce::MidiFile& midi)
     DBG("AudioEngine: Loaded MIDI data from memory");
 }
 
+void AudioEngine::updateMidiDataPreservingTransport(const juce::MidiFile& midi)
+{
+    const bool wasPlaying = (transportState.load() == TransportState::Playing);
+    const double savedPos = getPlaybackPosition();
+
+    midiPlayer.setPlaying(false);
+    midiPlayer.setMidiData(midi);
+
+    const double totalDur = midiPlayer.getTotalDuration();
+    const double clampedPos = (totalDur > 0.0)
+        ? juce::jlimit(0.0, totalDur, savedPos)
+        : juce::jmax(0.0, savedPos);
+    midiPlayer.setPosition(clampedPos);
+
+    if (wasPlaying && !isUsingAudioFilePlayback())
+        midiPlayer.setPlaying(true);
+
+    DBG("AudioEngine: Updated MIDI data in place (preserving WAV & playhead @ " << clampedPos << "s)");
+}
+
 void AudioEngine::clearMidiFile()
 {
     stop();

@@ -768,8 +768,35 @@ class GenerationWorker:
             if task.cancel_requested:
                 raise InterruptedError("Generation cancelled by user")
 
-            # Execute generation
-            results = run_generation(**kwargs)
+            # Execute true bar-range / track-scoped sectional regeneration when a
+            # source MIDI arrangement exists; otherwise fall back to full generation.
+            req_options = task.request.options if isinstance(task.request.options, dict) else {}
+            source_midi = str(req_options.get("source_midi") or "").strip()
+            if req_options.get("regeneration") and source_midi and Path(source_midi).is_file():
+                from .section_regenerator import regenerate_section
+
+                start_bar = int(req_options.get("start_bar", 0) or 0)
+                end_bar = int(req_options.get("end_bar", start_bar + max(1, int(task.request.duration_bars or 4))) or (start_bar + 4))
+                target_tracks = req_options.get("target_tracks") or []
+                results = regenerate_section(
+                    source_midi_path=source_midi,
+                    start_bar=start_bar,
+                    end_bar=end_bar,
+                    output_dir=output_dir,
+                    target_tracks=list(target_tracks) if isinstance(target_tracks, (list, tuple)) else [],
+                    prompt=task.request.prompt,
+                    genre=task.request.genre,
+                    bpm=int(task.request.bpm or 0),
+                    key=task.request.key,
+                    mode=task.request.mode,
+                    seed=kwargs.get("seed"),
+                    soundfont_path=task.request.soundfont,
+                    render_audio=bool(task.request.render_audio),
+                    progress_callback=progress_with_cancel_check,
+                )
+            else:
+                # Execute full generation
+                results = run_generation(**kwargs)
             
             # Build result
             duration = time.time() - start_time

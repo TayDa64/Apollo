@@ -366,8 +366,8 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     volumeSlider.setSliderStyle(juce::Slider::LinearHorizontal);
     volumeSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     volumeSlider.setRange(0.0, 1.0, 0.01);
-    volumeSlider.setValue(0.85, juce::dontSendNotification);
-    volumeSlider.setDoubleClickReturnValue(true, 0.85);
+    volumeSlider.setValue(0.8, juce::dontSendNotification);
+    volumeSlider.setDoubleClickReturnValue(true, 0.8);
     volumeSlider.setColour(juce::Slider::trackColourId, AppColours::primary);
     volumeSlider.setColour(juce::Slider::thumbColourId, AppColours::primaryLight);
     volumeSlider.setTooltip("Track Volume (double-click to reset)");

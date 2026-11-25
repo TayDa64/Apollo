@@ -197,7 +197,7 @@ namespace UI
             
             // Update UI without triggering callbacks
             juce::ScopedValueSetter<std::function<void()>> volGuard(strip->getVolumeSlider().onValueChange, nullptr);
-            strip->getVolumeSlider().setValue(trackNode.getProperty(Project::IDs::volume, 1.0f));
+            strip->getVolumeSlider().setValue(trackNode.getProperty(Project::IDs::volume, 0.8f));
             
             juce::ScopedValueSetter<std::function<void()>> panGuard(strip->getPanSlider().onValueChange, nullptr);
             strip->getPanSlider().setValue(trackNode.getProperty(Project::IDs::pan, 0.0f));
@@ -272,6 +272,8 @@ namespace UI
 
         if (masterStrip && audioEngine != nullptr)
         {
+            masterStrip->getVolumeSlider().setRange(0.0, 1.25, 0.01);
+            masterStrip->getVolumeSlider().setDoubleClickReturnValue(true, 1.0);
             masterStrip->getVolumeSlider().setValue(audioEngine->getMasterGain(), juce::dontSendNotification);
             masterStrip->getVolumeSlider().onValueChange = [this]() {
                 if (audioEngine != nullptr && masterStrip != nullptr)

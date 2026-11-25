@@ -373,17 +373,212 @@ juce::var findMetadataEntryForMidi(const juce::File& midiFile)
     if (matchesMidi(current))
         return current;
 
-    auto history = obj->getProperty("history");
-    if (auto* arr = history.getArray())
+    for (const auto& histKey : { juce::Identifier("generation_history"), juce::Identifier("history") })
     {
-        for (int i = arr->size() - 1; i >= 0; --i)
+        auto history = obj->getProperty(histKey);
+        if (auto* arr = history.getArray())
         {
-            if (matchesMidi((*arr)[i]))
-                return (*arr)[i];
+            for (int i = arr->size() - 1; i >= 0; --i)
+            {
+                if (matchesMidi((*arr)[i]))
+                    return (*arr)[i];
+            }
         }
     }
 
     return {};
+}
+
+void parseSongContextFromFilename(const juce::File& midiFile,
+                                  juce::String& outGenre,
+                                  juce::String& outKey,
+                                  juce::String& outMode,
+                                  int* outBpm = nullptr)
+{
+    // Canonical Apollo/MUSE filename:
+    //   <genre>_<bpm>bpm_<key><scale>[_regen_bX-Y][_YYYYMMDD_HHMMSS]
+    const auto stem = midiFile.getFileNameWithoutExtension().trim();
+    if (stem.isEmpty())
+        return;
+
+    const auto tokens = juce::StringArray::fromTokens(stem, "_", "");
+    int bpmIdx = -1;
+    for (int i = 1; i < tokens.size(); ++i)
+    {
+        const auto tok = tokens[i].toLowerCase();
+        if (tok.endsWith("bpm") && tok.dropLastCharacters(3).containsOnly("0123456789") && tok.length() > 3)
+        {
+            bpmIdx = i;
+            break;
+        }
+    }
+    if (bpmIdx < 1)
+        return;
+
+    if (outBpm != nullptr && *outBpm <= 0)
+    {
+        const int parsedBpm = tokens[bpmIdx].dropLastCharacters(3).getIntValue();
+        if (parsedBpm >= 20 && parsedBpm <= 300)
+            *outBpm = parsedBpm;
+    }
+
+    if (outGenre.isEmpty())
+    {
+        juce::StringArray genreParts;
+        for (int i = 0; i < bpmIdx; ++i)
+            genreParts.add(tokens[i]);
+        const auto parsedGenre = genreParts.joinIntoString("_").trim();
+        if (parsedGenre.isNotEmpty() && !parsedGenre.equalsIgnoreCase("auto"))
+            outGenre = parsedGenre;
+    }
+
+    if (bpmIdx + 1 < tokens.size())
+    {
+        const auto keyScale = tokens[bpmIdx + 1].trim();
+        if (keyScale.isNotEmpty())
+        {
+            juce::String keyPart = keyScale.substring(0, 1).toUpperCase();
+            juce::String rest = keyScale.substring(1);
+            if (rest.startsWithIgnoreCase("sharp"))
+            {
+                keyPart += "#";
+                rest = rest.substring(5);
+            }
+            else if (rest.startsWithIgnoreCase("flat"))
+            {
+                keyPart += "b";
+                rest = rest.substring(4);
+            }
+            else if (rest.startsWith("#") || rest.startsWith("b"))
+            {
+                keyPart += rest.substring(0, 1);
+                rest = rest.substring(1);
+            }
+
+            if (outKey.isEmpty() && keyPart.isNotEmpty())
+                outKey = keyPart;
+            if (outMode.isEmpty() && rest.isNotEmpty())
+            {
+                auto modeText = rest.toLowerCase();
+                // Preserve two-part scale names split by underscore (e.g. pentatonic_major, tizita_major, harmonic_minor)
+                if (bpmIdx + 2 < tokens.size())
+                {
+                    const auto nextTok = tokens[bpmIdx + 2].toLowerCase();
+                    if (nextTok == "major" || nextTok == "minor")
+                        modeText << "_" << nextTok;
+                }
+                outMode = modeText;
+            }
+        }
+    }
+}
+
+void hydrateSongContextFromMidiFile(const juce::File& midiFile,
+                                    juce::String& outPrompt,
+                                    juce::String& outGenre,
+                                    juce::String& outKey,
+                                    juce::String& outMode,
+                                    GenerationResult* outHydrated = nullptr,
+                                    int* outBpm = nullptr)
+{
+    if (!midiFile.existsAsFile())
+        return;
+
+    // 1. project_metadata.json (current + generation_history)
+    if (auto entry = findMetadataEntryForMidi(midiFile); auto* entryObj = entry.getDynamicObject())
+    {
+        const auto savedPrompt = entryObj->getProperty("prompt").toString().trim();
+        if (savedPrompt.isNotEmpty())
+            outPrompt = savedPrompt;
+
+        if (auto parsed = entryObj->getProperty("parsed"); auto* parsedObj = parsed.getDynamicObject())
+        {
+            const auto parsedGenre = parsedObj->getProperty("genre").toString().trim();
+            if (parsedGenre.isNotEmpty() && !parsedGenre.equalsIgnoreCase("auto"))
+            {
+                outGenre = parsedGenre;
+                if (outHydrated != nullptr)
+                    outHydrated->genre = parsedGenre;
+            }
+            if (outBpm != nullptr && *outBpm <= 0)
+            {
+                const int parsedBpm = (int)std::round((double)parsedObj->getProperty("bpm"));
+                if (parsedBpm >= 20 && parsedBpm <= 300)
+                    *outBpm = parsedBpm;
+            }
+            const auto parsedKey = parsedObj->getProperty("key").toString().trim();
+            if (parsedKey.isNotEmpty())
+                outKey = parsedKey;
+            const auto parsedScale = parsedObj->getProperty("scale").toString().trim();
+            if (parsedScale.isNotEmpty())
+                outMode = parsedScale;
+        }
+        if (outHydrated != nullptr)
+        {
+            if (auto outputs = entryObj->getProperty("outputs"); auto* outputsObj = outputs.getDynamicObject())
+            {
+                outHydrated->instrumentsUsed = outputsObj->getProperty("instruments_used");
+                outHydrated->instrumentPatches = outputsObj->getProperty("instrument_patches");
+                outHydrated->rendererPath = outputsObj->getProperty("renderer_path").toString().trim();
+                outHydrated->orchestralStagePresetResolved = outputsObj->getProperty("orchestral_stage_preset_resolved").toString().trim();
+            }
+        }
+    }
+
+    // 2. Sibling *_render_report.json fallback
+    auto reportFile = midiFile.getParentDirectory().getChildFile(midiFile.getFileNameWithoutExtension() + "_render_report.json");
+    if (reportFile.existsAsFile())
+    {
+        auto reportJson = juce::JSON::parse(reportFile);
+        if (auto* reportObj = reportJson.getDynamicObject())
+        {
+            if (outGenre.isEmpty())
+            {
+                auto g = reportObj->getProperty("genre_normalized").toString().trim();
+                if (g.isEmpty())
+                {
+                    if (auto pm = reportObj->getProperty("prompt_meta"); auto* pmObj = pm.getDynamicObject())
+                        g = pmObj->getProperty("genre").toString().trim();
+                }
+                if (g.isNotEmpty() && !g.equalsIgnoreCase("auto"))
+                {
+                    outGenre = g;
+                    if (outHydrated != nullptr)
+                        outHydrated->genre = g;
+                }
+            }
+            if (outBpm != nullptr && *outBpm <= 0)
+            {
+                if (auto pm = reportObj->getProperty("prompt_meta"); auto* pmObj = pm.getDynamicObject())
+                {
+                    const int b = (int)std::round((double)pmObj->getProperty("bpm"));
+                    if (b >= 20 && b <= 300)
+                        *outBpm = b;
+                }
+            }
+            if (outKey.isEmpty())
+            {
+                if (auto pm = reportObj->getProperty("prompt_meta"); auto* pmObj = pm.getDynamicObject())
+                {
+                    const auto k = pmObj->getProperty("key").toString().trim();
+                    if (k.isNotEmpty())
+                        outKey = k;
+                }
+            }
+            if (outHydrated != nullptr)
+            {
+                if (outHydrated->rendererPath.isEmpty())
+                    outHydrated->rendererPath = reportObj->getProperty("renderer_path").toString().trim();
+                if (outHydrated->instrumentPatches.isVoid())
+                    outHydrated->instrumentPatches = reportObj->getProperty("instrument_patches");
+            }
+        }
+    }
+
+    // 3. Canonical filename fallback (<genre>_<bpm>bpm_<key><scale>_...)
+    parseSongContextFromFilename(midiFile, outGenre, outKey, outMode, outBpm);
+    if (outHydrated != nullptr && outGenre.isNotEmpty())
+        outHydrated->genre = outGenre;
 }
 
 juce::var loadGeneratedOutputPropertyForCurrentMidi(const juce::String& midiPath,
@@ -2649,12 +2844,49 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                 visualizationPanel->refreshRecentFiles();
             }
         
+        const bool wasRegen = lastRequestWasRegeneration;
+        const bool restoreLiveMix = wasRegen && preferLiveMixBeforeRegeneration;
+        lastRequestWasRegeneration = false;
+        preferLiveMixBeforeRegeneration = false;
+
+        struct TrackMixSnapshot {
+            float volume = 0.8f;
+            float pan = 0.0f;
+            bool mute = false;
+            bool solo = false;
+            juce::String instrumentId;
+            juce::String samplePath;
+        };
+        std::map<juce::String, TrackMixSnapshot> preRegenMixByName;
+        std::vector<TrackMixSnapshot> preRegenMixByIndex;
+        if (wasRegen)
+        {
+            auto mixerNode = appState.getProjectState().getMixerNode();
+            for (const auto& child : mixerNode)
+            {
+                if (!child.hasType(Project::IDs::TRACK))
+                    continue;
+                TrackMixSnapshot snap;
+                snap.volume = (float)(double)child.getProperty(Project::IDs::volume, 0.8f);
+                snap.pan = (float)(double)child.getProperty(Project::IDs::pan, 0.0f);
+                snap.mute = (bool)child.getProperty(Project::IDs::mute, false);
+                snap.solo = (bool)child.getProperty(Project::IDs::solo, false);
+                snap.instrumentId = child.getProperty(Project::IDs::instrumentId).toString();
+                snap.samplePath = child.getProperty(Project::IDs::path).toString();
+                const auto nameKey = child.getProperty(Project::IDs::name).toString().trim().toLowerCase();
+                if (nameKey.isNotEmpty())
+                    preRegenMixByName[nameKey] = snap;
+                preRegenMixByIndex.push_back(snap);
+            }
+        }
+
         // Load the generated MIDI file for visualization and as an unmastered preview/fallback.
         if (result.midiPath.isNotEmpty())
         {
             juce::File midiFile(result.midiPath);
             if (midiFile.existsAsFile())
             {
+                currentSongMidiPath = midiFile.getFullPathName();
                 audioEngine.loadMidiFile(midiFile);
                 // Also load into piano roll
                 if (visualizationPanel)
@@ -2665,13 +2897,52 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                     // or clear the backend mastered WAV reference.
                     suppressProjectMidiSync = true;
                     visualizationPanel->loadMidiFile(midiFile);
+
+                    // Apply backend sample/patch hints first, then re-apply the user's
+                    // pre-regeneration Vol/Pan/Mute/Solo & custom instrument overrides so
+                    // Live Mix customizations survive sectional regeneration.
+                    applyGeneratedInstrumentSamples(result);
+                    applyGeneratedInstrumentPatchSubset(result);
+
+                    if (wasRegen && (!preRegenMixByName.empty() || !preRegenMixByIndex.empty()))
+                    {
+                        auto mixerNode = appState.getProjectState().getMixerNode();
+                        size_t idx = 0;
+                        for (auto child : mixerNode)
+                        {
+                            if (!child.hasType(Project::IDs::TRACK))
+                                continue;
+                            const auto nameKey = child.getProperty(Project::IDs::name).toString().trim().toLowerCase();
+                            const TrackMixSnapshot* match = nullptr;
+                            if (auto it = preRegenMixByName.find(nameKey); it != preRegenMixByName.end())
+                                match = &it->second;
+                            else if (idx < preRegenMixByIndex.size())
+                                match = &preRegenMixByIndex[idx];
+                            if (match != nullptr)
+                            {
+                                child.setProperty(Project::IDs::volume, match->volume, nullptr);
+                                child.setProperty(Project::IDs::pan, match->pan, nullptr);
+                                child.setProperty(Project::IDs::mute, match->mute, nullptr);
+                                child.setProperty(Project::IDs::solo, match->solo, nullptr);
+                                if (match->instrumentId.isNotEmpty() && !match->instrumentId.equalsIgnoreCase("default_sine"))
+                                    child.setProperty(Project::IDs::instrumentId, match->instrumentId, nullptr);
+                                if (match->samplePath.isNotEmpty())
+                                    child.setProperty(Project::IDs::path, match->samplePath, nullptr);
+                            }
+                            ++idx;
+                        }
+                        syncTrackAudioFromProjectState();
+                    }
+
                     juce::MessageManager::callAsync([this]() {
                         suppressProjectMidiSync = false;
                     });
                 }
-
-                applyGeneratedInstrumentSamples(result);
-                applyGeneratedInstrumentPatchSubset(result);
+                else
+                {
+                    applyGeneratedInstrumentSamples(result);
+                    applyGeneratedInstrumentPatchSubset(result);
+                }
 
                 if (result.audioPath.isEmpty())
                     currentStatus = "Loaded dry/unmastered MIDI preview/fallback: "
@@ -2691,29 +2962,16 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
             }
             if (result.midiPath.isNotEmpty())
             {
-                if (auto entry = findMetadataEntryForMidi(juce::File(result.midiPath));
-                    auto* entryObj = entry.getDynamicObject())
-                {
-                    const auto savedPrompt = entryObj->getProperty("prompt").toString().trim();
-                    if (savedPrompt.isNotEmpty())
-                        currentSongPrompt = savedPrompt;
-                    if (auto parsed = entryObj->getProperty("parsed"); auto* parsedObj = parsed.getDynamicObject())
-                    {
-                        const auto g = parsedObj->getProperty("genre").toString().trim();
-                        if (g.isNotEmpty() && !g.equalsIgnoreCase("auto"))
-                            currentSongGenre = g;
-                        const auto k = parsedObj->getProperty("key").toString().trim();
-                        if (k.isNotEmpty())
-                        {
-                            currentSongKey = k;
-                            appState.setKey(k);
-                        }
-                        const auto s = parsedObj->getProperty("scale").toString().trim();
-                        if (s.isNotEmpty())
-                            currentSongMode = s;
-                    }
-                }
+                hydrateSongContextFromMidiFile(juce::File(result.midiPath),
+                                               currentSongPrompt,
+                                               currentSongGenre,
+                                               currentSongKey,
+                                               currentSongMode);
+                if (currentSongKey.isNotEmpty())
+                    appState.setKey(currentSongKey);
             }
+            promptSnapshotAtSongLoad = promptPanel ? promptPanel->getPromptText().trim() : juce::String();
+            genreSnapshotAtSongLoad = currentGenre.trim();
 
             double songBpm = audioEngine.getMidiPlayer().getBPM();
             if (songBpm <= 0.0)
@@ -2740,7 +2998,7 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                 if (audioEngine.loadAudioFile(audioFile))
                 {
                     backendMasteredReferenceLoaded = true;
-                    juce::String loadedMessage = "Loaded backend mastered reference: "
+                    juce::String loadedMessage = (wasRegen ? "Regenerated section loaded: " : "Loaded backend mastered reference: ")
                                                  + audioFile.getFileNameWithoutExtension();
                     juce::StringArray provenance;
                     const auto renderer = result.rendererPath.trim();
@@ -2762,11 +3020,19 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
             }
         }
 
+        if (restoreLiveMix && audioEngine.hasMidiLoaded())
+        {
+            audioEngine.setPreferLiveTracksMix(true);
+            currentStatus = "Regenerated section loaded in Live Mix mode (click Master WAV to A/B)";
+        }
+
         const auto renderSummary = summarizeRenderReport(result);
         if (visualizationPanel)
         {
-            auto playbackMode = backendMasteredReferenceLoaded ? juce::String("Backend mastered reference")
-                                                               : juce::String("Dry MIDI fallback");
+            auto playbackMode = (restoreLiveMix && audioEngine.hasMidiLoaded())
+                ? juce::String("Live Multi-Track Mix")
+                : (backendMasteredReferenceLoaded ? juce::String("Backend mastered reference")
+                                                  : juce::String("Dry MIDI fallback"));
             auto displayedFile = juce::File(backendMasteredReferenceLoaded && result.audioPath.isNotEmpty()
                                                 ? result.audioPath
                                                 : result.midiPath);
@@ -2882,6 +3148,8 @@ void MainComponent::onError(int code, const juce::String& message)
         appState.notifyGenerationError(message);
         
         // Then reset generating state
+        lastRequestWasRegeneration = false;
+        preferLiveMixBeforeRegeneration = false;
         appState.setGenerating(false);
         
         juce::AlertWindow::showMessageBoxAsync(
@@ -3095,6 +3363,8 @@ void MainComponent::generateRequested(const juce::String& prompt)
         request.outputDir = outputDir.getFullPathName();
         appendGenerateLog(outputDir, request.requestId, request.prompt);
 
+        lastRequestWasRegeneration = false;
+        preferLiveMixBeforeRegeneration = false;
         generationStatus = GenerationStatus::RequestSent;
         generationRequestId = request.requestId;
         generationTaskId.clear();
@@ -3176,6 +3446,8 @@ void MainComponent::cancelRequested()
     
     // Reset generating state immediately on user cancel
     appState.setGenerating(false);
+    lastRequestWasRegeneration = false;
+    preferLiveMixBeforeRegeneration = false;
     currentStatus = "Generation cancelled";
     generationStatus = GenerationStatus::Cancelled;
     
@@ -3245,6 +3517,42 @@ void MainComponent::fileSelected(const juce::File& file)
         if (audioEngine.loadAudioFile(file))
         {
             appState.setOutputFile(file);
+            const auto siblingMidi = file.withFileExtension(".mid");
+            currentSongPrompt.clear();
+            currentSongGenre.clear();
+            currentSongKey.clear();
+            currentSongMode.clear();
+            if (siblingMidi.existsAsFile())
+            {
+                currentSongMidiPath = siblingMidi.getFullPathName();
+                int hydratedBpm = 0;
+                hydrateSongContextFromMidiFile(siblingMidi,
+                                               currentSongPrompt,
+                                               currentSongGenre,
+                                               currentSongKey,
+                                               currentSongMode,
+                                               nullptr,
+                                               &hydratedBpm);
+                if (currentSongKey.isNotEmpty())
+                    appState.setKey(currentSongKey);
+                if (hydratedBpm >= 40 && hydratedBpm <= 240)
+                {
+                    audioEngine.setNativeBpm((double)hydratedBpm);
+                    appState.setBPM(hydratedBpm);
+                    if (transportBar)
+                        transportBar->setBPM(hydratedBpm, false);
+                    if (visualizationPanel)
+                        visualizationPanel->setBPM(hydratedBpm);
+                    if (timelineComponent)
+                        timelineComponent->setBPM(hydratedBpm);
+                }
+            }
+            else
+            {
+                currentSongMidiPath.clear();
+            }
+            promptSnapshotAtSongLoad = promptPanel ? promptPanel->getPromptText().trim() : juce::String();
+            genreSnapshotAtSongLoad = currentGenre.trim();
             currentStatus = "Loaded audio file/reference: " + file.getFileName();
             if (visualizationPanel)
             {
@@ -3268,49 +3576,27 @@ void MainComponent::fileSelected(const juce::File& file)
         currentSongGenre.clear();
         currentSongKey.clear();
         currentSongMode.clear();
+        currentSongMidiPath = file.getFullPathName();
 
-        // Hydrate saved metadata from project_metadata.json (current or history)
+        // Hydrate saved metadata from project_metadata.json (current / generation_history),
+        // sibling *_render_report.json, and canonical filename fallback.
         GenerationResult hydrated;
         hydrated.midiPath = file.getFullPathName();
         hydrated.genre = currentGenre;
 
-        juce::String rendererBadge;
-        juce::String stageBadge;
-        if (auto entry = findMetadataEntryForMidi(file); auto* entryObj = entry.getDynamicObject())
-        {
-            const auto savedPrompt = entryObj->getProperty("prompt").toString().trim();
-            if (savedPrompt.isNotEmpty())
-                currentSongPrompt = savedPrompt;
+        hydrateSongContextFromMidiFile(file,
+                                       currentSongPrompt,
+                                       currentSongGenre,
+                                       currentSongKey,
+                                       currentSongMode,
+                                       &hydrated);
+        if (currentSongKey.isNotEmpty())
+            appState.setKey(currentSongKey);
+        promptSnapshotAtSongLoad = promptPanel ? promptPanel->getPromptText().trim() : juce::String();
+        genreSnapshotAtSongLoad = currentGenre.trim();
 
-            if (auto parsed = entryObj->getProperty("parsed"); auto* parsedObj = parsed.getDynamicObject())
-            {
-                const auto parsedGenre = parsedObj->getProperty("genre").toString().trim();
-                if (parsedGenre.isNotEmpty())
-                {
-                    hydrated.genre = parsedGenre;
-                    if (!parsedGenre.equalsIgnoreCase("auto"))
-                        currentSongGenre = parsedGenre;
-                }
-                const auto parsedKey = parsedObj->getProperty("key").toString().trim();
-                if (parsedKey.isNotEmpty())
-                {
-                    currentSongKey = parsedKey;
-                    appState.setKey(parsedKey);
-                }
-                const auto parsedScale = parsedObj->getProperty("scale").toString().trim();
-                if (parsedScale.isNotEmpty())
-                    currentSongMode = parsedScale;
-            }
-            if (auto outputs = entryObj->getProperty("outputs"); auto* outputsObj = outputs.getDynamicObject())
-            {
-                hydrated.instrumentsUsed = outputsObj->getProperty("instruments_used");
-                hydrated.instrumentPatches = outputsObj->getProperty("instrument_patches");
-                hydrated.rendererPath = outputsObj->getProperty("renderer_path").toString().trim();
-                hydrated.orchestralStagePresetResolved = outputsObj->getProperty("orchestral_stage_preset_resolved").toString().trim();
-                rendererBadge = compactRendererBadgeText(hydrated.rendererPath);
-                stageBadge = hydrated.orchestralStagePresetResolved;
-            }
-        }
+        const auto rendererBadge = compactRendererBadgeText(hydrated.rendererPath);
+        const auto stageBadge = hydrated.orchestralStagePresetResolved;
 
         // Restore sample & patch preview bindings for MIDI fallback
         applyGeneratedInstrumentSamples(hydrated);
@@ -3422,8 +3708,8 @@ void MainComponent::regenerateRequested(int startBar, int endBar, const juce::St
         request.seedStrategy = "new";
         
         // Pass user's active prompt, BPM, key, mode, and genre choices.
-        // Prefer the actual text currently typed in PromptPanel (not stale lastActivePrompt
-        // from an earlier song), then fall back to the loaded song's prompt.
+        // Only treat PromptPanel text as an override if the user edited it after loading
+        // the current song; otherwise preserve the loaded song's hydrated prompt & genre.
         juce::String typedPrompt;
         juce::String negativePrompt;
         if (promptPanel)
@@ -3432,11 +3718,12 @@ void MainComponent::regenerateRequested(int startBar, int endBar, const juce::St
             negativePrompt = promptPanel->getNegativePromptText().trim();
         }
         const bool userTypedNewPrompt = typedPrompt.isNotEmpty()
+            && !typedPrompt.equalsIgnoreCase(promptSnapshotAtSongLoad.trim())
             && !typedPrompt.equalsIgnoreCase(currentSongPrompt.trim());
 
-        juce::String activePrompt = typedPrompt;
-        if (activePrompt.isEmpty())
-            activePrompt = currentSongPrompt.trim();
+        juce::String activePrompt = userTypedNewPrompt
+            ? typedPrompt
+            : (currentSongPrompt.trim().isNotEmpty() ? currentSongPrompt.trim() : typedPrompt);
         if (activePrompt.isEmpty() && promptPanel)
             activePrompt = promptPanel->getCombinedPrompt().trim();
         if (activePrompt.isEmpty())
@@ -3446,12 +3733,14 @@ void MainComponent::regenerateRequested(int startBar, int endBar, const juce::St
         request.prompt = activePrompt;
 
         request.bpm = appState.getBPM();
-        request.key = appState.getKey().trim().isNotEmpty()
-            ? appState.getKey().trim()
-            : currentSongKey.trim();
+        request.key = currentSongKey.trim().isNotEmpty()
+            ? currentSongKey.trim()
+            : appState.getKey().trim();
         request.mode = currentSongMode.trim();
 
-        const bool hasExplicitSelectedGenre = currentGenre.trim().isNotEmpty()
+        const bool userChangedGenreAfterSongLoad = currentGenre.trim().isNotEmpty()
+            && !currentGenre.trim().equalsIgnoreCase(genreSnapshotAtSongLoad.trim());
+        const bool hasExplicitSelectedGenre = userChangedGenreAfterSongLoad
             && !currentGenre.trim().equalsIgnoreCase("auto")
             && !currentGenre.trim().equalsIgnoreCase("auto-detect")
             && !currentGenre.trim().equalsIgnoreCase("auto_detect");
@@ -3459,14 +3748,19 @@ void MainComponent::regenerateRequested(int startBar, int endBar, const juce::St
             request.genre = currentGenre.trim();
         else if (!userTypedNewPrompt && currentSongGenre.trim().isNotEmpty() && !currentSongGenre.trim().equalsIgnoreCase("auto"))
             request.genre = currentSongGenre.trim();
+        else if (!userChangedGenreAfterSongLoad)
+            request.genre = "auto";
         else
             request.genre = currentGenre.trim();
 
-        // Build extraOptions with output_dir, active track instruments, and any armed overrides
+        // Build extraOptions with source_midi (for true bar-range splicing), output_dir,
+        // active track instruments, and any armed overrides.
         juce::DynamicObject::Ptr mergedOptions = new juce::DynamicObject();
         auto outputDir = resolveDefaultOutputDir();
         mergedOptions->setProperty("output_dir", outputDir.getFullPathName());
         mergedOptions->setProperty("render_audio", true);
+        if (currentSongMidiPath.isNotEmpty() && juce::File(currentSongMidiPath).existsAsFile())
+            mergedOptions->setProperty("source_midi", currentSongMidiPath);
 
         juce::Array<juce::var> instPaths;
         juce::StringArray seenInstPaths;
@@ -3505,6 +3799,8 @@ void MainComponent::regenerateRequested(int startBar, int endBar, const juce::St
         }
         request.extraOptions = juce::var(mergedOptions.get());
 
+        lastRequestWasRegeneration = true;
+        preferLiveMixBeforeRegeneration = audioEngine.isPreferLiveTracksMix();
         generationStatus = GenerationStatus::RequestSent;
         generationRequestId = request.requestId;
         generationTaskId.clear();
@@ -4633,15 +4929,15 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
     }
     else if (tree.hasType(Project::IDs::NOTE))
     {
-        // Note changed (moved, resized)
-        juce::MessageManager::callAsync([this]() {
-            if (suppressProjectMidiSync)
-                return;
-            if (audioEngine.isUsingAudioFilePlayback())
+        // Note changed (moved, resized) — update live MIDI sequence in place without
+        // wiping the loaded Master WAV reference or resetting playhead position.
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::MessageManager::callAsync([safeThis]() {
+            if (safeThis == nullptr || safeThis->suppressProjectMidiSync)
                 return;
 
-            auto midi = appState.getProjectState().exportToMidiFile();
-            audioEngine.loadMidiData(midi);
+            auto midi = safeThis->appState.getProjectState().exportToMidiFile();
+            safeThis->audioEngine.updateMidiDataPreservingTransport(midi);
         });
     }
 }
@@ -4650,14 +4946,13 @@ void MainComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::ValueTree
 {
     if (child.hasType(Project::IDs::NOTE))
     {
-        juce::MessageManager::callAsync([this]() {
-            if (suppressProjectMidiSync)
-                return;
-            if (audioEngine.hasAudioFileLoaded())
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::MessageManager::callAsync([safeThis]() {
+            if (safeThis == nullptr || safeThis->suppressProjectMidiSync)
                 return;
 
-            auto midi = appState.getProjectState().exportToMidiFile();
-            audioEngine.loadMidiData(midi);
+            auto midi = safeThis->appState.getProjectState().exportToMidiFile();
+            safeThis->audioEngine.updateMidiDataPreservingTransport(midi);
         });
     }
 }
@@ -4666,14 +4961,13 @@ void MainComponent::valueTreeChildRemoved(juce::ValueTree& parent, juce::ValueTr
 {
     if (child.hasType(Project::IDs::NOTE))
     {
-        juce::MessageManager::callAsync([this]() {
-            if (suppressProjectMidiSync)
-                return;
-            if (audioEngine.hasAudioFileLoaded())
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::MessageManager::callAsync([safeThis]() {
+            if (safeThis == nullptr || safeThis->suppressProjectMidiSync)
                 return;
 
-            auto midi = appState.getProjectState().exportToMidiFile();
-            audioEngine.loadMidiData(midi);
+            auto midi = safeThis->appState.getProjectState().exportToMidiFile();
+            safeThis->audioEngine.updateMidiDataPreservingTransport(midi);
         });
     }
 }

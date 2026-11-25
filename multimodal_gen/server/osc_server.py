@@ -829,21 +829,46 @@ class MusicGenOSCServer:
                 getattr(last_res, "metadata", None) if last_res is not None else None
             ) or {}
 
+            explicit_source_midi = str(
+                data.get("source_midi") or options.get("source_midi") or ""
+            ).strip()
+            fallback_source_midi = (
+                str(getattr(last_res, "midi_path", "") or "").strip()
+                if last_res is not None
+                else ""
+            )
+            source_midi_path = explicit_source_midi or fallback_source_midi
+            source_ctx: Dict[str, Any] = {}
+            if source_midi_path and Path(source_midi_path).is_file():
+                try:
+                    from .section_regenerator import infer_song_context_from_midi
+
+                    source_ctx = infer_song_context_from_midi(source_midi_path)
+                except Exception:
+                    source_ctx = {}
+
             explicit_prompt = str(prompt_override or options.get("prompt") or "").strip()
+            source_prompt = str(source_ctx.get("prompt") or "").strip()
             last_prompt = (
                 str(last_req.prompt).strip()
                 if last_req is not None and last_req.prompt
                 else ""
             )
-            prompt_text = explicit_prompt or last_prompt
+            base_song_prompt = source_prompt or last_prompt
+            prompt_text = explicit_prompt or base_song_prompt
             has_new_prompt_override = bool(
-                explicit_prompt and explicit_prompt.lower() != last_prompt.lower()
+                explicit_prompt and explicit_prompt.lower() != base_song_prompt.lower()
             )
 
             explicit_bpm = _positive_bpm(data.get("bpm")) or _positive_bpm(options.get("bpm"))
             explicit_genre = _normalize_genre(data.get("genre")) or _normalize_genre(options.get("genre"))
             explicit_key = str(data.get("key") or options.get("key") or "").strip()
             explicit_mode = str(data.get("mode") or options.get("mode") or "").strip()
+
+            source_genre = _normalize_genre(source_ctx.get("genre"))
+            source_bpm = _positive_bpm(source_ctx.get("bpm"))
+            source_key = str(source_ctx.get("key") or "").strip()
+            source_mode = str(source_ctx.get("mode") or "").strip()
 
             prior_genre = (
                 (_normalize_genre(last_req.genre) if last_req is not None else "")
@@ -876,7 +901,7 @@ class MusicGenOSCServer:
             )
             # PromptParser.parse() always falls back to trap_soul / 87 / C / minor when a
             # parameter is absent from the prompt text. Only allow prompt-parsed values to
-            # override prior song context when explicitly present in a new prompt override.
+            # override loaded/prior song context when explicitly present in a new prompt override.
             explicit_prompt_bpm = 0
             explicit_prompt_genre = ""
             if has_new_prompt_override and parsed is not None:
@@ -893,6 +918,7 @@ class MusicGenOSCServer:
             resolved_genre = (
                 explicit_genre
                 or explicit_prompt_genre
+                or source_genre
                 or prior_genre
                 or parsed_genre
             )
@@ -900,18 +926,21 @@ class MusicGenOSCServer:
             resolved_bpm = (
                 explicit_bpm
                 or explicit_prompt_bpm
+                or source_bpm
                 or prior_bpm
                 or (_positive_bpm(getattr(parsed, "bpm", 0)) if parsed is not None else 0)
             )
 
             resolved_key = (
                 explicit_key
+                or source_key
                 or prior_key
                 or (str(getattr(parsed, "key", "") or "").strip() if parsed is not None else "")
             )
 
             resolved_mode = (
                 explicit_mode
+                or source_mode
                 or prior_mode
                 or parsed_mode
             )
@@ -936,10 +965,18 @@ class MusicGenOSCServer:
                 "target_tracks": tracks,
                 "seed_strategy": seed_strategy,
             }
+            if source_midi_path:
+                regen_options["source_midi"] = source_midi_path
             if seed_strategy == "new" and (
                 "seed" not in regen_options or regen_options.get("seed") is None
             ):
                 regen_options["seed"] = int(time.time() * 1000) % (2**31)
+
+            self._log(
+                f"   Resolved regen context: genre={resolved_genre or 'auto'}, "
+                f"bpm={resolved_bpm}, key={resolved_key} {resolved_mode}, "
+                f"source_midi={Path(source_midi_path).name if source_midi_path else 'none'}"
+            )
 
             output_dir = str(
                 data.get("output_dir")

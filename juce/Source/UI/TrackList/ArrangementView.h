@@ -169,6 +169,7 @@ public:
     void mouseDown(const juce::MouseEvent& event) override;
     void mouseDrag(const juce::MouseEvent& event) override;
     void mouseUp(const juce::MouseEvent& event) override;
+    void mouseDoubleClick(const juce::MouseEvent& event) override;
 
     // AudioEngine::Listener
     void transportStateChanged(mmg::AudioEngine::TransportState newState) override;
@@ -246,6 +247,10 @@ private:
     // Playhead tracking & scrubbing
     double playheadPosition = 0.0;
     bool isScrubbingPlayhead = false;
+    int preDragSelectionStartBar = 0;
+    int preDragSelectionEndBar = 4;
+    bool preDragHasCustomLoopRange = false;
+    bool capturedPreDragSelection = false;
     double snapTimeSeconds(double rawSeconds) const;
     int barIndexFromRulerX(float x) const;
     void seekFromRulerX(float x);

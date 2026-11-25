@@ -462,7 +462,7 @@ void ArrangementView::setupToolbar()
     rangeReadoutLabel.setFont(juce::Font(11.5f, juce::Font::bold));
     rangeReadoutLabel.setColour(juce::Label::textColourId, AppColours::primaryLight);
     rangeReadoutLabel.setJustificationType(juce::Justification::centred);
-    rangeReadoutLabel.setTooltip("Active bar range for Loop & Regenerate (drag top strip of ruler to change)");
+    rangeReadoutLabel.setTooltip("Active bar range for Loop & Regenerate (drag top strip of ruler to select bars; double-click ruler to move playhead)");
     addAndMakeVisible(rangeReadoutLabel);
 
     regenerateRangeButton.setColour(juce::TextButton::buttonColourId, AppColours::primary);
@@ -739,6 +739,13 @@ void ArrangementView::mouseDown(const juce::MouseEvent& event)
         // Top 16px of ruler (section/loop strip) or Shift-click sets bar range for Loop & Regenerate
         if (event.y < rulerTop + 16 || event.mods.isShiftDown())
         {
+            if (event.getNumberOfClicks() <= 1)
+            {
+                preDragSelectionStartBar = selectionStartBar;
+                preDragSelectionEndBar = selectionEndBar;
+                preDragHasCustomLoopRange = hasCustomLoopRange;
+                capturedPreDragSelection = true;
+            }
             isDraggingRange = true;
             hasCustomLoopRange = true;
             rangeDragAnchorBar = barIndexFromRulerX(event.position.x);
@@ -750,9 +757,45 @@ void ArrangementView::mouseDown(const juce::MouseEvent& event)
         }
         else
         {
-            isScrubbingPlayhead = true;
-            seekFromRulerX(event.position.x);
+            capturedPreDragSelection = false;
+            // Playhead is activated via double-click in the timeline ruler, or by grabbing
+            // directly on the playhead handle itself to scrub smoothly.
+            const double pixelsPerSecond = 100.0 * (double)hZoom;
+            const double playheadScreenX = (double)trackListWidth
+                                         + playheadPosition * pixelsPerSecond
+                                         - (double)lanesViewport.getViewPositionX();
+            if (std::abs((double)event.position.x - playheadScreenX) <= 12.0)
+            {
+                isScrubbingPlayhead = true;
+                seekFromRulerX(event.position.x);
+            }
         }
+    }
+}
+
+void ArrangementView::mouseDoubleClick(const juce::MouseEvent& event)
+{
+    const int rulerTop = toolbarHeight;
+    const int rulerBottom = toolbarHeight + rulerHeight;
+    if (event.mods.isLeftButtonDown()
+        && event.y >= rulerTop && event.y <= rulerBottom
+        && event.x >= trackListWidth)
+    {
+        // Double-click in the timeline ruler activates/moves the playhead to that position.
+        // If the first click landed in the top 16px loop strip, restore the previous bar
+        // range so double-clicking to move the playhead never destroys a highlighted chorus.
+        isDraggingRange = false;
+        if (capturedPreDragSelection)
+        {
+            selectionStartBar = preDragSelectionStartBar;
+            selectionEndBar = preDragSelectionEndBar;
+            hasCustomLoopRange = preDragHasCustomLoopRange;
+            capturedPreDragSelection = false;
+            updateRangeReadout();
+            syncLoopRegionToEngine(false);
+        }
+        seekFromRulerX(event.position.x);
+        repaint();
     }
 }
 

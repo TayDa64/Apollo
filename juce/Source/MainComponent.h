@@ -276,6 +276,11 @@ private:
     juce::String currentSongGenre;
     juce::String currentSongKey;
     juce::String currentSongMode;
+    juce::String currentSongMidiPath;
+    juce::String promptSnapshotAtSongLoad;
+    juce::String genreSnapshotAtSongLoad;
+    bool lastRequestWasRegeneration = false;
+    bool preferLiveMixBeforeRegeneration = false;
     bool initialInstrumentsRequested = false;
     AnalyzeResult lastAnalyzeResult;  // Store last analysis for Apply action
 

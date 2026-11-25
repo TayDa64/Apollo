@@ -15,8 +15,9 @@ namespace UI
         // Volume
         volumeSlider.setSliderStyle(juce::Slider::LinearVertical);
         volumeSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-        volumeSlider.setRange(0.0, 1.0); // Linear gain for now
-        volumeSlider.setValue(0.8);
+        volumeSlider.setRange(0.0, 1.0, 0.01); // Linear gain for now
+        volumeSlider.setValue(0.8, juce::dontSendNotification);
+        volumeSlider.setDoubleClickReturnValue(true, 0.8);
         volumeSlider.setColour(juce::Slider::thumbColourId, AppColours::primary);
         volumeSlider.setColour(juce::Slider::trackColourId, AppColours::primary.withAlpha(0.85f));
         volumeSlider.setColour(juce::Slider::backgroundColourId, AppColours::surfaceAlt);

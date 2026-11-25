@@ -1431,16 +1431,20 @@ void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
     {
         clickStartTime = juce::Time::currentTimeMillis();
 
-        // Top time ruler: click & drag to scrub playhead directly
+        // Top time ruler (standalone mode): grab playhead handle to scrub; double-click ruler to move playhead.
         const int rulerHeight = getEffectiveRulerHeight();
         if (!embeddedMode && rulerHeight > 0 && event.y <= rulerHeight && event.x > getEffectiveKeyWidth())
         {
-            isScrubbingRuler = true;
-            double time = juce::jmax(0.0, xToTime(event.position.x));
-            playheadPosition = time;
-            audioEngine.setPlaybackPosition(time);
-            listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, time);
-            repaint();
+            const float playheadX = timeToX(playheadPosition);
+            if (std::abs(event.position.x - playheadX) <= 12.0f)
+            {
+                isScrubbingRuler = true;
+                double time = juce::jmax(0.0, xToTime(event.position.x));
+                playheadPosition = time;
+                audioEngine.setPlaybackPosition(time);
+                listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, time);
+                repaint();
+            }
             return;
         }
 
@@ -1543,8 +1547,6 @@ void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
             isSelecting = true;
             selectionRect.setPosition(event.position.toInt());
             selectionRect.setSize(0, 0);
-            
-            // Seek if simple click (handled in mouseUp to distinguish from drag)
         }
         
         repaint();
@@ -1775,27 +1777,7 @@ void PianoRollComponent::mouseUp(const juce::MouseEvent& event)
     if (isSelecting)
     {
         isSelecting = false;
-        const bool wasSimpleClick = event.position.getDistanceFrom(dragStartPos) < 4.0f;
-        if (wasSimpleClick && event.x > getEffectiveKeyWidth() && selectedNotes.isEmpty())
-        {
-            double time = juce::jmax(0.0, xToTime(event.position.x));
-            playheadPosition = time;
-            audioEngine.setPlaybackPosition(time);
-            listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, time);
-        }
         repaint();
-    }
-    else if (!isMoving && !isResizing && !isDragging)
-    {
-        // Simple click on empty space -> Seek
-        if (event.x > getEffectiveKeyWidth() && selectedNotes.isEmpty())
-        {
-            double time = juce::jmax(0.0, xToTime(event.position.x));
-            playheadPosition = time;
-            audioEngine.setPlaybackPosition(time);
-            listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, time);
-            repaint();
-        }
     }
     
     isMoving = false;
@@ -1805,8 +1787,21 @@ void PianoRollComponent::mouseUp(const juce::MouseEvent& event)
 
 void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& event)
 {
-    if (!projectState) return;
     if (event.x <= getEffectiveKeyWidth()) return;
+
+    // Standalone timeline ruler: double-click activates/moves playhead (never adds a note)
+    const int rulerHeight = getEffectiveRulerHeight();
+    if (!embeddedMode && rulerHeight > 0 && event.y <= rulerHeight)
+    {
+        double time = juce::jmax(0.0, xToTime(event.position.x));
+        playheadPosition = time;
+        audioEngine.setPlaybackPosition(time);
+        listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, time);
+        repaint();
+        return;
+    }
+
+    if (!projectState) return;
     
     // Only allow adding notes if a specific track is selected (to know where to put it)
     // Or default to track 0 if "All" is selected?

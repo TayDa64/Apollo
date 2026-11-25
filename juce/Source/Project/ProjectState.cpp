@@ -170,7 +170,7 @@ namespace Project
         if (!trackNode.hasProperty(IDs::name))
             trackNode.setProperty(IDs::name, "Track " + juce::String((int)trackNode.getProperty(IDs::index, 0) + 1), nullptr);
         if (!trackNode.hasProperty(IDs::volume))
-            trackNode.setProperty(IDs::volume, 1.0f, nullptr);
+            trackNode.setProperty(IDs::volume, 0.8f, nullptr);
         if (!trackNode.hasProperty(IDs::pan))
             trackNode.setProperty(IDs::pan, 0.0f, nullptr);
         if (!trackNode.hasProperty(IDs::stereoWidth))
