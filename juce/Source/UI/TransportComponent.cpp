@@ -21,6 +21,7 @@ TransportComponent::TransportComponent(AppState& state, mmg::AudioEngine& engine
     setupButtons();
     setupSliders();
     setupLabels();
+    updateSaveButtonState(true);
     
     appState.addListener(this);
     audioEngine.addListener(this);
@@ -29,6 +30,7 @@ TransportComponent::TransportComponent(AppState& state, mmg::AudioEngine& engine
 
 TransportComponent::~TransportComponent()
 {
+    saveButton.removeMouseListener(this);
     appState.removeListener(this);
     audioEngine.removeListener(this);
     stopTimer();
@@ -167,14 +169,23 @@ void TransportComponent::setupSliders()
     };
     addAndMakeVisible(testToneButton);
     
-    // Save As button (slightly smaller font; reflects unsaved changes with "Save As *" + accent highlight)
+    // Contextual Save / Save As button:
+    // - Untitled project: "Save As" / "Save As*" (left-click opens Save As)
+    // - Existing .mmg project: "Save" / "Save *" (left-click quick-saves)
+    // - Shift+click or right-click opens Save / Save As... / Export MIDI (.mid)... menu
     saveButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     saveButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     saveButton.getProperties().set("fontSize", 12.0f);
-    saveButton.setTooltip("Save As Apollo project (.mmg) or MIDI (.mid) [Ctrl+Shift+S]. Use Ctrl+S for quick save.");
     saveButton.onClick = [this] {
-        listeners.call(&Listener::transportSaveRequested, true, false);
+        if (juce::ModifierKeys::getCurrentModifiers().isShiftDown())
+        {
+            showSaveOptionsMenu();
+            return;
+        }
+        const bool hasProjectFile = appState.getCurrentProjectFile().existsAsFile();
+        listeners.call(&Listener::transportSaveRequested, !hasProjectFile, false);
     };
+    saveButton.addMouseListener(this, false);
     addAndMakeVisible(saveButton);
 
     // Open MIDI / Apollo Project button
@@ -385,6 +396,73 @@ void TransportComponent::updateButtonStates()
     positionSlider.setEnabled(hasAudio);
 }
 
+void TransportComponent::mouseDown(const juce::MouseEvent& event)
+{
+    if (event.eventComponent == &saveButton && event.mods.isPopupMenu())
+    {
+        showSaveOptionsMenu();
+        return;
+    }
+    juce::Component::mouseDown(event);
+}
+
+void TransportComponent::updateSaveButtonState(bool force)
+{
+    const bool dirty = appState.hasUnsavedChanges();
+    const bool hasProjectFile = appState.getCurrentProjectFile().existsAsFile();
+
+    if (!force && dirty == lastUnsavedChangesState && hasProjectFile == lastHasProjectFileState)
+        return;
+
+    lastUnsavedChangesState = dirty;
+    lastHasProjectFileState = hasProjectFile;
+
+    if (hasProjectFile)
+    {
+        saveButton.setButtonText(dirty ? "Save *" : "Save");
+        saveButton.setTooltip("Save changes to " + appState.getCurrentProjectFile().getFileName()
+                              + " [Ctrl+S]. Shift+click or right-click for Save As / Export MIDI.");
+    }
+    else
+    {
+        saveButton.setButtonText(dirty ? "Save As*" : "Save As");
+        saveButton.setTooltip("Save As Apollo project (.mmg) or MIDI (.mid) [Ctrl+Shift+S]. Shift+click or right-click for menu.");
+    }
+
+    saveButton.setColour(juce::TextButton::buttonColourId,
+                         dirty ? AppColours::primary : AppColours::surfaceAlt);
+    saveButton.setColour(juce::TextButton::textColourOffId,
+                         dirty ? juce::Colours::white : AppColours::textPrimary);
+    saveButton.repaint();
+}
+
+void TransportComponent::showSaveOptionsMenu()
+{
+    const bool hasProjectFile = appState.getCurrentProjectFile().existsAsFile();
+
+    juce::PopupMenu menu;
+    menu.addItem(1, "Save", hasProjectFile);
+    menu.addItem(2, "Save As...");
+    menu.addSeparator();
+    menu.addItem(3, "Export MIDI (.mid)...");
+
+    juce::Component::SafePointer<TransportComponent> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options()
+        .withTargetComponent(&saveButton)
+        .withMinimumWidth(160),
+        [safeThis](int result)
+        {
+            if (safeThis == nullptr || result <= 0)
+                return;
+            if (result == 1)
+                safeThis->listeners.call(&Listener::transportSaveRequested, false, false);
+            else if (result == 2)
+                safeThis->listeners.call(&Listener::transportSaveRequested, true, false);
+            else if (result == 3)
+                safeThis->listeners.call(&Listener::transportSaveRequested, true, true);
+        });
+}
+
 void TransportComponent::updateTimeDisplay()
 {
     // Format time as M:SS
@@ -593,18 +671,8 @@ void TransportComponent::playbackPositionChanged(double positionSeconds)
 //==============================================================================
 void TransportComponent::timerCallback()
 {
-    // Sync Save As button visual indicator whenever unsaved changes state flips
-    const bool dirty = appState.hasUnsavedChanges();
-    if (dirty != lastUnsavedChangesState)
-    {
-        lastUnsavedChangesState = dirty;
-        saveButton.setButtonText(dirty ? "Save As*" : "Save As");
-        saveButton.setColour(juce::TextButton::buttonColourId,
-                             dirty ? AppColours::primary : AppColours::surfaceAlt);
-        saveButton.setColour(juce::TextButton::textColourOffId,
-                             dirty ? juce::Colours::white : AppColours::textPrimary);
-        saveButton.repaint();
-    }
+    // Sync contextual Save / Save As button whenever dirty or project-file state changes
+    updateSaveButtonState(false);
 
     // Update playback position if playing
     const bool hasLoadedAudio = audioEngine.hasAudioFileLoaded();

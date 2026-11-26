@@ -4,14 +4,19 @@
     MpcPadSampler.h
 
     Real-time 16-pad Akai MPC-style polyphonic sampler engine with per-pad
-    sample/instrument loading, key & MIDI note mapping, and .xpm kit parsing.
+    sample/instrument loading, key & MIDI note mapping, sample chopping,
+    mute/choke groups, ADSR + filter DSP, and .xpm kit import/export.
 
-    Phase 1 foundation (Round 2 Part 1, Slice 2):
-    - 16 Bank A pads (architecturally ready for multi-bank expansion)
-    - Per-pad WAV/AIFF/FLAC/OGG/MP3 sample playback with volume, pan, tune
-    - Expansion instrument zone assignment per pad
-    - Akai MPC .xpm DrumProgram & Keygroup kit loader
-    - Staged Phase 2 fields: chop start/end fractions, mute/choke group
+    Round 2 Part 2, Slice 2A:
+    - Shared zero-copy chop source buffers (kMaxChopSourceSeconds = 120.0)
+    - Exact int64_t sliceStartSample/sliceEndSample bounds + synced fractional coords
+    - 3 ms anti-click end-of-slice ramp, safe interpolation bounds, Reverse playback
+    - Per-pad ADSR (attackMs, decayMs, releaseMs) & 2-pole LPF (16-Level Filter)
+    - Mute Groups (0=Off, 1..32 .xpm compatible) with 4 ms click-free choke fade
+    - Per-pad Polyphony (Poly/Mono), unilateral muteTargets[4], padMuted,
+      and Play Mode (OneShot vs NoteOn gated)
+    - Canonical-path decodedCache in loadXpmKit() + extended .xpm tag import
+      + Akai MPC 2.x Variant B .xpm export
 
   ==============================================================================
 */
@@ -21,8 +26,11 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "ExpansionInstrumentLoader.h"
+#include "MpcSampleChopper.h"
 #include <array>
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace mmg
 {
@@ -33,6 +41,28 @@ enum class MpcPadSourceType
     TrackNote = 0,   // Triggers active Piano Roll track at pad's MIDI note
     SampleFile = 1,  // Plays loaded audio file sample
     Instrument = 2   // Plays sample zone from expansion/catalog instrument
+};
+
+//==============================================================================
+enum class MpcPadPlayMode
+{
+    OneShot = 0,     // Plays full slice to end (ignores NoteOff)
+    NoteOn  = 1      // Gated: NoteOff triggers release envelope
+};
+
+//==============================================================================
+enum class MpcPadPolyphonyMode
+{
+    Poly = 0,        // Multiple overlapping voices allowed for this pad
+    Mono = 1         // Retriggering this pad chokes its previous active voice(s) with 4 ms fade
+};
+
+//==============================================================================
+struct MpcVoiceOverride
+{
+    float tuneSemitonesOffset = 0.0f;    // Added to pad's tuneSemitones (e.g. 16-Level Tune)
+    float decayMsOverride = -1.0f;       // >= 0 overrides pad's decayMs (e.g. 16-Level Decay)
+    float filterCutoffHzOverride = -1.0f; // > 0 overrides pad's filterCutoffHz (e.g. 16-Level Filter)
 };
 
 //==============================================================================
@@ -48,12 +78,25 @@ struct MpcPadConfig
     int rootNote = 36;                // Natural pitch MIDI note for sample/instrument
     float volume = 1.0f;              // 0.0 .. 1.5
     float pan = 0.0f;                 // -1.0 (L) .. 0.0 (C) .. +1.0 (R)
-    float tuneSemitones = 0.0f;       // -12.0 .. +12.0 semitones
+    float tuneSemitones = 0.0f;       // -24.0 .. +24.0 semitones
 
-    // Staged cleanly for Round 2 Part 2 (sample chopping & choke groups)
-    int muteGroup = 0;                // 0 = none (preserved from .xpm)
-    float sampleStartFrac = 0.0f;     // 0.0 .. 1.0
+    // Round 2 Part 2 (chopping, voice control, mute/choke, ADSR & filter)
+    int muteGroup = 0;                // 0 = Off, 1..32 (.xpm compatible)
+    std::array<int, 4> muteTargets { -1, -1, -1, -1 }; // Unilateral target pad indices (0..15, -1=Off)
+    MpcPadPlayMode playMode = MpcPadPlayMode::OneShot;
+    MpcPadPolyphonyMode polyphonyMode = MpcPadPolyphonyMode::Poly;
+    bool padMuted = false;
+    bool reverse = false;
+
+    int64_t sliceStartSample = 0;     // Exact sample start bound (>= 0)
+    int64_t sliceEndSample = 0;       // Exact sample end bound (<= 0 => full sample / use fractional bounds)
+    float sampleStartFrac = 0.0f;     // 0.0 .. 1.0 (kept in sync with exact slice bounds)
     float sampleEndFrac = 1.0f;       // 0.0 .. 1.0
+
+    float attackMs = 1.5f;            // 0.0 .. 5000.0 ms (anti-click minimum enforced in voice)
+    float decayMs = 0.0f;             // 0.0 = Off (full sustain); >0 = percussive decay in ms
+    float releaseMs = 25.0f;          // 2.0 .. 5000.0 ms (for NoteOn gated mode release)
+    float filterCutoffHz = 20000.0f;  // 80.0 .. 20000.0 Hz (>= 19500 bypassed)
 };
 
 //==============================================================================
@@ -83,6 +126,10 @@ class MpcPadSampler
 public:
     static constexpr int numPads = 16;
     static constexpr int maxVoices = 32;
+    static constexpr int kMaxMuteGroup = 32;
+    static constexpr int kNumMuteTargets = 4;
+    static constexpr double kMaxPadSampleSeconds = 20.0;
+    static constexpr double kMaxChopSourceSeconds = 120.0;
 
     MpcPadSampler();
     ~MpcPadSampler() = default;
@@ -110,6 +157,14 @@ public:
     /** Short badge label for the pad's ten-key numpad key (e.g. "0", "2", ".", "ENT", "/", "*", "-", "+"). */
     static juce::String getNumpadKeyBadgeForPad(int padIndex);
 
+    /** Canonical path cache key so identical files share one decoded buffer zero-copy. */
+    static juce::String makeCanonicalSampleCacheKey(const juce::File& file);
+
+    /** Decode an audio file into an immutable shared MpcPadSampleData buffer. */
+    static std::shared_ptr<const MpcPadSampleData> decodeSampleFile(const juce::File& file,
+                                                                    juce::AudioFormatManager& formatManager,
+                                                                    double maxSeconds = kMaxChopSourceSeconds);
+
     void resetAllPadsToDefaults();
     void clearPadToTrackNote(int padIndex);
     void clearAllCustomSamples();
@@ -121,6 +176,17 @@ public:
     void setPadMidiNote(int padIndex, int midiNote);
     void setPadRootNote(int padIndex, int rootNote);
     void setPadMuteGroup(int padIndex, int muteGroup);
+    void setPadMuteTargets(int padIndex, const std::array<int, kNumMuteTargets>& targets);
+    void setPadMuteTarget(int padIndex, int slotIndex, int targetPadIndex);
+    void setPadPlayMode(int padIndex, MpcPadPlayMode mode);
+    void setPadPolyphonyMode(int padIndex, MpcPadPolyphonyMode mode);
+    void setPadMuted(int padIndex, bool muted);
+    bool isPadMuted(int padIndex) const;
+    void setPadReverse(int padIndex, bool reverse);
+    void setPadSliceBounds(int padIndex, int64_t startSample, int64_t endSample);
+    void setPadSliceFractions(int padIndex, float startFrac, float endFrac);
+    void setPadEnvelope(int padIndex, float attackMs, float decayMs, float releaseMs);
+    void setPadFilterCutoffHz(int padIndex, float cutoffHz);
     void setPadKeyCode(int padIndex, int keyCode);
     void setPadVolume(int padIndex, float volume);
     void setPadPan(int padIndex, float pan);
@@ -128,6 +194,8 @@ public:
 
     bool hasCustomSample(int padIndex) const;
     bool hasAnyCustomSamples() const;
+    std::shared_ptr<const MpcPadSampleData> getPadSampleData(int padIndex) const;
+    int getActiveVoiceCount() const;
 
     /** Find pad index mapped to midiNote, or -1 if none. */
     int findPadIndexForMidiNote(int midiNote) const;
@@ -136,13 +204,30 @@ public:
     int findPadIndexForKeyCode(int keyCode) const;
 
     //==========================================================================
-    // Sample / Instrument / .XPM loading (call from UI or worker thread)
+    // Sample / Instrument / Chop / .XPM loading & export (UI or worker thread)
     //==========================================================================
     bool loadSampleForPad(int padIndex,
                           const juce::File& audioFile,
                           juce::AudioFormatManager& formatManager,
                           const juce::String& customName = {},
                           int customRootNote = -1);
+
+    /** Assign a pre-decoded immutable shared buffer to a pad (zero-copy for chops & cached reloads). */
+    bool loadSharedSampleForPad(int padIndex,
+                                std::shared_ptr<const MpcPadSampleData> sharedSample,
+                                int64_t sliceStartSample = 0,
+                                int64_t sliceEndSample = 0,
+                                const juce::String& customName = {},
+                                int customRootNote = -1);
+
+    /** Assign multiple chop slices from one shared zero-copy buffer across consecutive pads.
+        Returns number of pads populated. */
+    int applyChopsToPads(std::shared_ptr<const MpcPadSampleData> sharedSample,
+                         const std::vector<MpcChopSlice>& slices,
+                         int startPadIndex = 0,
+                         int muteGroupForChops = 1,
+                         float repitchSemitones = 0.0f,
+                         MpcPadPlayMode playMode = MpcPadPlayMode::OneShot);
 
     bool loadInstrumentForPad(int padIndex,
                               const juce::String& instrumentId,
@@ -152,19 +237,32 @@ public:
     MpcXpmLoadResult loadXpmKit(const juce::File& xpmFile,
                                 juce::AudioFormatManager& formatManager);
 
+    /** Export current 16-pad bank as an Akai MPC 2.x Variant B Drum Program (.xpm). */
+    bool exportXpmKit(const juce::File& xpmFile,
+                      const juce::String& programName = {},
+                      bool copySamplesAlongside = false) const;
+
     //==========================================================================
     // Triggering (real-time safe)
     //==========================================================================
-    /** Trigger a pad by index (0..15). Returns true if pad had a custom sample to play. */
-    bool triggerPad(int padIndex, float velocity = 0.9f);
+    /** Trigger a pad by index (0..15). Returns true if pad had an unmuted custom sample to play. */
+    bool triggerPad(int padIndex,
+                    float velocity = 0.9f,
+                    const MpcVoiceOverride& voiceOverride = {});
 
-    /** Release a pad by index (currently one-shot friendly; smoothly stops if gated). */
+    /** Release a pad by index (triggers release envelope on NoteOn-mode voices; OneShot rings out). */
     void releasePad(int padIndex);
 
-    /** Trigger any pad mapped to midiNote that has a custom sample loaded.
-        Returns true if at least one custom-sample pad was triggered. */
-    bool triggerByMidiNote(int midiNote, float velocity);
+    /** Apply choke-group / mute-target / mono-pad fade to active custom-sample voices matching sourcePadIndex. */
+    void chokeMatchingPads(int sourcePadIndex);
 
+    /** Trigger any unmuted pad mapped to midiNote that has a custom sample loaded.
+        Returns true if at least one custom-sample pad was triggered. */
+    bool triggerByMidiNote(int midiNote,
+                           float velocity,
+                           const MpcVoiceOverride& voiceOverride = {});
+
+    /** Release any NoteOn-mode voices mapped to midiNote. */
     void releaseByMidiNote(int midiNote);
 
 private:
@@ -179,25 +277,44 @@ private:
         bool active = false;
         int padIndex = -1;
         int midiNote = 36;
+        int muteGroup = 0;
+        MpcPadPlayMode playMode = MpcPadPlayMode::OneShot;
+        bool reverse = false;
         std::shared_ptr<const MpcPadSampleData> sample;
         double samplePosition = 0.0;
+        double sliceStartPosition = 0.0;
+        double sliceEndPosition = 0.0;
+        double endRampSamples = 132.0;
         double pitchRatio = 1.0;
-        double endSamplePosition = 0.0;
         float leftGain = 0.0f;
         float rightGain = 0.0f;
         int ageSamples = 0;
+        bool attackPhase = true;
+        bool hasDecay = false;
+        float decayCoeff = 1.0f;
         bool releasing = false;
+        bool choking = false;
         float envGain = 0.0f;
         float attackStep = 0.02f;
         float releaseStep = 0.002f;
+        float chokeStep = 0.0056f;
+        bool filterActive = false;
+        float filterAlpha = 1.0f;
+        float lpL1 = 0.0f;
+        float lpL2 = 0.0f;
+        float lpR1 = 0.0f;
+        float lpR2 = 0.0f;
     };
 
-    static std::shared_ptr<const MpcPadSampleData> decodeSampleFile(const juce::File& file,
-                                                                    juce::AudioFormatManager& formatManager);
     static juce::File resolveXpmSampleFile(const juce::File& xpmFile,
                                            const juce::String& rawPathOrName);
+    static void syncSliceBoundsAndFractions(MpcPadConfig& cfg, int totalLen);
 
-    void startVoiceLocked(int padIndex, const PadSlot& slot, float velocity);
+    void chokeVoicesLocked(int padIndex, const PadSlot& slot);
+    void startVoiceLocked(int padIndex,
+                          const PadSlot& slot,
+                          float velocity,
+                          const MpcVoiceOverride& voiceOverride);
 
     std::array<PadSlot, numPads> pads;
     std::array<PadVoice, maxVoices> voices;

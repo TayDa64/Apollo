@@ -174,16 +174,139 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
 
     stepRecToggle.setClickingTogglesState(true);
     stepRecToggle.setToggleState(stepRecordEnabled, juce::dontSendNotification);
-    stepRecToggle.setTooltip("Record / stamp pad hits onto the active Piano Roll track at the playhead");
+    stepRecToggle.setTooltip("Record: arm track recording (live Play + Rec, or step-record when stopped; works with Note Repeat)");
     stepRecToggle.onClick = [this]
     {
-        stepRecordEnabled = stepRecToggle.getToggleState();
-        audioEngine.setRecordingArmed(stepRecordEnabled);
-        updateToggleStyles();
-        syncHardwareLeds();
-        setStatusText(stepRecordEnabled ? "Pad Rec ON: pad hits stamp notes into active track" : "Pad Rec OFF: audition only");
+        const bool nextRec = stepRecToggle.getToggleState();
+        setRecordOverdubState(nextRec, false,
+            nextRec ? "Pad Rec ON: pad hits & Note Repeat record into active track"
+                    : "Pad Rec OFF: audition only");
     };
     addAndMakeVisible(stepRecToggle);
+
+    overdubToggle.setClickingTogglesState(true);
+    overdubToggle.setToggleState(overdubEnabled, juce::dontSendNotification);
+    overdubToggle.setTooltip("Overdub: layer new pad hits & Note Repeat rolls on top of existing notes (punch in/out live during playback)");
+    overdubToggle.onClick = [this]
+    {
+        const bool nextOvr = overdubToggle.getToggleState();
+        setRecordOverdubState(false, nextOvr,
+            nextOvr ? "Overdub ON: layering new hits & Note Repeat over existing track notes"
+                    : "Overdub OFF: playback continues");
+    };
+    addAndMakeVisible(overdubToggle);
+
+    // Performance row: Note Repeat Latch, Division (1/4..1/64T), Swing (50%..75%), 16L Mode, Quantize (TC)
+    noteRepeatToggle.setClickingTogglesState(true);
+    noteRepeatToggle.setTooltip("Note Repeat Latch (hold pad to roll on grid; MPC Studio: Shift+Note Repeat)");
+    noteRepeatToggle.onClick = [this]
+    {
+        const bool latched = noteRepeatToggle.getToggleState();
+        audioEngine.getMpcNoteRepeatEngine().setLatched(latched);
+        if (!latched)
+            audioEngine.getMpcNoteRepeatEngine().setHeld(false);
+        cachedNoteRepeatActive = audioEngine.getMpcNoteRepeatEngine().isActive();
+        updateToggleStyles();
+        syncHardwareLeds();
+        const auto divName = mmg::MpcNoteRepeatEngine::getDivisionDisplayName(audioEngine.getMpcNoteRepeatEngine().getDivision());
+        setStatusText(latched ? ("Note Repeat Latch ON (" + divName + ")") : "Note Repeat OFF");
+    };
+    addAndMakeVisible(noteRepeatToggle);
+
+    noteRepeatDivCombo.setTooltip("Note Repeat & Timing Correct grid division (1/4 .. 1/64T)");
+    noteRepeatDivCombo.setColour(juce::ComboBox::backgroundColourId, AppColours::mpcControlBg);
+    noteRepeatDivCombo.setColour(juce::ComboBox::textColourId, AppColours::textPrimary);
+    noteRepeatDivCombo.setColour(juce::ComboBox::outlineColourId, AppColours::border);
+    noteRepeatDivCombo.setColour(juce::ComboBox::arrowColourId, AppColours::textSecondary);
+    for (int d = 0; d < static_cast<int>(mmg::MpcNoteRepeatDivision::Count); ++d)
+        noteRepeatDivCombo.addItem(mmg::MpcNoteRepeatEngine::getDivisionDisplayName(static_cast<mmg::MpcNoteRepeatDivision>(d)), d + 1);
+    noteRepeatDivCombo.setSelectedId(static_cast<int>(mmg::MpcNoteRepeatDivision::Sixteenth) + 1, juce::dontSendNotification);
+    noteRepeatDivCombo.onChange = [this]
+    {
+        const int idx = juce::jlimit(0, static_cast<int>(mmg::MpcNoteRepeatDivision::Count) - 1,
+                                     noteRepeatDivCombo.getSelectedId() - 1);
+        cachedNoteRepeatDivIndex = idx;
+        const auto div = static_cast<mmg::MpcNoteRepeatDivision>(idx);
+        audioEngine.getMpcNoteRepeatEngine().setDivision(div);
+        setStatusText("Repeat/TC Division: " + mmg::MpcNoteRepeatEngine::getDivisionDisplayName(div));
+    };
+    addAndMakeVisible(noteRepeatDivCombo);
+
+    swingCombo.setTooltip("Classic MPC Swing (50% = straight .. 75% = hard swing), shared by Note Repeat & Quantize");
+    swingCombo.setColour(juce::ComboBox::backgroundColourId, AppColours::mpcControlBg);
+    swingCombo.setColour(juce::ComboBox::textColourId, AppColours::textPrimary);
+    swingCombo.setColour(juce::ComboBox::outlineColourId, AppColours::border);
+    swingCombo.setColour(juce::ComboBox::arrowColourId, AppColours::textSecondary);
+    static constexpr int kSwingPresets[] = { 50, 54, 58, 62, 66, 70, 75 };
+    for (int i = 0; i < (int)(sizeof(kSwingPresets) / sizeof(kSwingPresets[0])); ++i)
+        swingCombo.addItem("Sw " + juce::String(kSwingPresets[i]) + "%", kSwingPresets[i]);
+    swingCombo.setSelectedId(50, juce::dontSendNotification);
+    swingCombo.onChange = [this]
+    {
+        const int pct = juce::jlimit(50, 75, swingCombo.getSelectedId());
+        audioEngine.getMpcNoteRepeatEngine().setSwingPercent((double)pct);
+        setStatusText("MPC Swing: " + juce::String(pct) + "%");
+    };
+    addAndMakeVisible(swingCombo);
+
+    sixteenLevelModeButton.setTooltip("Toggle 16 Level (Shift+Click to cycle Velocity / Tune / Decay / Filter)");
+    sixteenLevelModeButton.onClick = [this]
+    {
+        if (juce::ModifierKeys::getCurrentModifiers().isShiftDown())
+        {
+            const int next = (static_cast<int>(sixteenLevelMode) + 1) % 4;
+            sixteenLevelMode = static_cast<mmg::MpcSixteenLevelMode>(next);
+            if (!sixteenLevelEnabled)
+            {
+                sixteenLevelEnabled = true;
+                sixteenLevelPadIndex = selectedPadIndex;
+            }
+            audioEngine.setMpcSixteenLevelMode(sixteenLevelMode);
+            audioEngine.setMpcSixteenLevelState(sixteenLevelEnabled, sixteenLevelPadIndex);
+        }
+        else
+        {
+            sixteenLevelEnabled = !sixteenLevelEnabled;
+            if (sixteenLevelEnabled)
+                sixteenLevelPadIndex = selectedPadIndex;
+            audioEngine.setMpcSixteenLevelMode(sixteenLevelMode);
+            audioEngine.setMpcSixteenLevelState(sixteenLevelEnabled, sixteenLevelPadIndex);
+        }
+        updateToggleStyles();
+        syncHardwareLeds();
+        setStatusText(sixteenLevelEnabled
+            ? ("16 Level ON (" + mmg::AkaiMpcController::getSixteenLevelModeName(sixteenLevelMode) + ") locked to "
+               + formatPadCode(sixteenLevelPadIndex, activeBankIndex))
+            : "16 Level OFF");
+        repaint();
+    };
+    addAndMakeVisible(sixteenLevelModeButton);
+
+    quantizeToggle.setClickingTogglesState(true);
+    quantizeToggle.setTooltip("MPC Timing Correct / Quantize (shares Division & Swing%; Shift+Click quantizes active track)");
+    quantizeToggle.onClick = [this]
+    {
+        auto& nr = audioEngine.getMpcNoteRepeatEngine();
+        if (juce::ModifierKeys::getCurrentModifiers().isShiftDown())
+        {
+            // Restore toggle state and quantize active track notes in one undoable batch
+            quantizeToggle.setToggleState(nr.isQuantizeEnabled(), juce::dontSendNotification);
+            listeners.call(&Listener::mpcQuantizeTrackRequested, nr.getDivision(), nr.getSwingPercent());
+            setStatusText("Timing Correct applied (" + mmg::MpcNoteRepeatEngine::getDivisionDisplayName(nr.getDivision())
+                          + " · Swing " + juce::String((int)std::round(nr.getSwingPercent())) + "%)");
+            return;
+        }
+        const bool q = quantizeToggle.getToggleState();
+        nr.setQuantizeEnabled(q);
+        cachedQuantizeEnabled = q;
+        updateToggleStyles();
+        syncHardwareLeds();
+        setStatusText(q
+            ? ("Timing Correct ON (" + mmg::MpcNoteRepeatEngine::getDivisionDisplayName(nr.getDivision())
+               + " · Swing " + juce::String((int)std::round(nr.getSwingPercent())) + "%)")
+            : "Timing Correct OFF");
+    };
+    addAndMakeVisible(quantizeToggle);
 
     // Selected-pad inspector buttons
     loadSampleButton.setTooltip("Load a WAV/AIFF/FLAC/OGG/MP3 sample onto the selected pad");
@@ -228,6 +351,77 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
         repaint();
     };
     addAndMakeVisible(clearPadButton);
+
+    // Selected-pad voice controls: Choke Group, Play Mode (1-Shot/Gate), Poly/Mono, Reverse
+    padMuteGroupCombo.setTooltip("Choke / Mute Group: pads sharing the same group (G1..G8) cut each other off");
+    padMuteGroupCombo.setColour(juce::ComboBox::backgroundColourId, AppColours::mpcControlBg);
+    padMuteGroupCombo.setColour(juce::ComboBox::textColourId, AppColours::textPrimary);
+    padMuteGroupCombo.setColour(juce::ComboBox::outlineColourId, AppColours::border);
+    padMuteGroupCombo.setColour(juce::ComboBox::arrowColourId, AppColours::textSecondary);
+    padMuteGroupCombo.addItem("Grp: Off", 1);
+    for (int g = 1; g <= 8; ++g)
+        padMuteGroupCombo.addItem("Choke G" + juce::String(g), 1 + g);
+    padMuteGroupCombo.setSelectedId(1, juce::dontSendNotification);
+    padMuteGroupCombo.onChange = [this]
+    {
+        if (updatingInspector) return;
+        const int mg = juce::jmax(0, padMuteGroupCombo.getSelectedId() - 1);
+        audioEngine.getMpcPadSampler().setPadMuteGroup(selectedPadIndex, mg);
+        savePadsToProjectState();
+        setStatusText(formatPadCode(selectedPadIndex, activeBankIndex)
+                      + (mg > 0 ? (" -> Choke Group G" + juce::String(mg)) : " -> Choke Group Off"));
+        repaint();
+    };
+    addAndMakeVisible(padMuteGroupCombo);
+
+    padPlayModeButton.setTooltip("Toggle Play Mode: 1-Shot (plays full sample) vs Gate / Note-On (stops when released)");
+    padPlayModeButton.onClick = [this]
+    {
+        auto& sampler = audioEngine.getMpcPadSampler();
+        const auto cur = sampler.getPadConfig(selectedPadIndex).playMode;
+        const auto next = (cur == mmg::MpcPadPlayMode::OneShot)
+            ? mmg::MpcPadPlayMode::NoteOn
+            : mmg::MpcPadPlayMode::OneShot;
+        sampler.setPadPlayMode(selectedPadIndex, next);
+        savePadsToProjectState();
+        syncInspectorFromSelectedPad();
+        setStatusText(formatPadCode(selectedPadIndex, activeBankIndex)
+                      + (next == mmg::MpcPadPlayMode::NoteOn ? " -> Note-On (Gated)" : " -> One-Shot"));
+        repaint();
+    };
+    addAndMakeVisible(padPlayModeButton);
+
+    padPolyModeButton.setTooltip("Toggle Polyphony: Poly (overlapping tails) vs Mono (self-chokes same pad)");
+    padPolyModeButton.onClick = [this]
+    {
+        auto& sampler = audioEngine.getMpcPadSampler();
+        const auto cur = sampler.getPadConfig(selectedPadIndex).polyphonyMode;
+        const auto next = (cur == mmg::MpcPadPolyphonyMode::Poly)
+            ? mmg::MpcPadPolyphonyMode::Mono
+            : mmg::MpcPadPolyphonyMode::Poly;
+        sampler.setPadPolyphonyMode(selectedPadIndex, next);
+        savePadsToProjectState();
+        syncInspectorFromSelectedPad();
+        setStatusText(formatPadCode(selectedPadIndex, activeBankIndex)
+                      + (next == mmg::MpcPadPolyphonyMode::Mono ? " -> Mono (Self-Choke)" : " -> Poly"));
+        repaint();
+    };
+    addAndMakeVisible(padPolyModeButton);
+
+    padReverseButton.setClickingTogglesState(true);
+    padReverseButton.setTooltip("Reverse sample playback on the selected pad");
+    padReverseButton.onClick = [this]
+    {
+        auto& sampler = audioEngine.getMpcPadSampler();
+        const bool nextRev = padReverseButton.getToggleState();
+        sampler.setPadReverse(selectedPadIndex, nextRev);
+        savePadsToProjectState();
+        syncInspectorFromSelectedPad();
+        setStatusText(formatPadCode(selectedPadIndex, activeBankIndex)
+                      + (nextRev ? " -> Reverse ON" : " -> Reverse OFF"));
+        repaint();
+    };
+    addAndMakeVisible(padReverseButton);
 
     auto configureSlider = [](juce::Slider& s, double minV, double maxV, double step, const juce::String& suffix)
     {
@@ -284,6 +478,17 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     syncHardwareLeds(true);
     installNumpadKeyboardHook();
 
+    // Prevent deck toolbar/inspector buttons from stealing Spacebar/Enter from DAW transport
+    for (auto* btn : { &loadXpmButton, &qwertyToggle, &fullLevelToggle, &stepRecToggle, &overdubToggle,
+                       &noteRepeatToggle, &sixteenLevelModeButton, &quantizeToggle,
+                       &loadSampleButton, &keyLearnButton, &midiLearnButton, &clearPadButton,
+                       &padPlayModeButton, &padPolyModeButton, &padReverseButton })
+    {
+        btn->setWantsKeyboardFocus(false);
+    }
+    for (auto* cb : { &midiInputSelector, &noteRepeatDivCombo, &swingCombo, &padMuteGroupCombo })
+        cb->setWantsKeyboardFocus(false);
+
     startTimerHz(30);
 }
 
@@ -336,6 +541,25 @@ void MpcPadDeckComponent::visibilityChanged()
     {
         cancelKeyLearn();
         cancelMidiLearn();
+        if (mouseHeldPadIndex >= 0)
+        {
+            const int p = mouseHeldPadIndex;
+            mouseHeldPadIndex = -1;
+            releasePadFromUI(p);
+        }
+        for (int i = 0; i < mmg::MpcPadSampler::numPads; ++i)
+        {
+            if (numpadPadHeld[(size_t)i])
+            {
+                numpadPadHeld[(size_t)i] = false;
+                releasePadFromUI(i);
+            }
+            if (qwertyHeldKeyCodes[(size_t)i] != 0)
+            {
+                qwertyHeldKeyCodes[(size_t)i] = 0;
+                releasePadFromUI(i);
+            }
+        }
     }
 }
 
@@ -356,6 +580,38 @@ void MpcPadDeckComponent::loadPadsFromProjectState()
         return;
 
     const int savedPlaybackTrack = (int)padsNode.getProperty(Project::IDs::playbackTrack, -1);
+    const juce::File projectFile = projectState->getCurrentFile();
+    const juce::File projectDir = (projectFile != juce::File()) ? projectFile.getParentDirectory() : juce::File();
+
+    // Canonical-path decoded cache so chopped pads sharing one WAV decode once zero-copy
+    std::map<juce::String, std::shared_ptr<const mmg::MpcPadSampleData>> decodedCache;
+    auto resolveAndDecodeCached = [&](const juce::String& rawPath) -> std::pair<juce::File, std::shared_ptr<const mmg::MpcPadSampleData>>
+    {
+        const auto trimmed = rawPath.trim();
+        if (trimmed.isEmpty())
+            return {};
+
+        juce::File resolvedFile;
+        if (juce::File::isAbsolutePath(trimmed))
+            resolvedFile = juce::File(trimmed);
+        else if (projectDir.exists())
+            resolvedFile = projectDir.getChildFile(trimmed);
+        else
+            resolvedFile = juce::File::getCurrentWorkingDirectory().getChildFile(trimmed);
+
+        if (!resolvedFile.existsAsFile())
+            return { resolvedFile, nullptr };
+
+        const auto cacheKey = mmg::MpcPadSampler::makeCanonicalSampleCacheKey(resolvedFile);
+        if (auto it = decodedCache.find(cacheKey); it != decodedCache.end())
+            return { resolvedFile, it->second };
+
+        auto decoded = mmg::MpcPadSampler::decodeSampleFile(resolvedFile,
+                                                            audioEngine.getAudioFormatManager(),
+                                                            mmg::MpcPadSampler::kMaxChopSourceSeconds);
+        decodedCache.emplace(cacheKey, decoded);
+        return { resolvedFile, decoded };
+    };
 
     for (const auto& child : padsNode)
     {
@@ -385,6 +641,38 @@ void MpcPadDeckComponent::loadPadsFromProjectState()
             cfg.rootNote = cfg.midiNote;
         if (child.hasProperty(Project::IDs::muteGroup))
             cfg.muteGroup = (int)child.getProperty(Project::IDs::muteGroup);
+        if (child.hasProperty(Project::IDs::playMode))
+            cfg.playMode = static_cast<mmg::MpcPadPlayMode>(juce::jlimit(0, 1, (int)child.getProperty(Project::IDs::playMode)));
+        if (child.hasProperty(Project::IDs::polyphonyMode))
+            cfg.polyphonyMode = static_cast<mmg::MpcPadPolyphonyMode>(juce::jlimit(0, 1, (int)child.getProperty(Project::IDs::polyphonyMode)));
+        if (child.hasProperty(Project::IDs::padMuted))
+            cfg.padMuted = (bool)child.getProperty(Project::IDs::padMuted);
+        if (child.hasProperty(Project::IDs::reverse))
+            cfg.reverse = (bool)child.getProperty(Project::IDs::reverse);
+        if (child.hasProperty(Project::IDs::sliceStartSample))
+            cfg.sliceStartSample = (int64_t)(juce::int64)child.getProperty(Project::IDs::sliceStartSample);
+        if (child.hasProperty(Project::IDs::sliceEndSample))
+            cfg.sliceEndSample = (int64_t)(juce::int64)child.getProperty(Project::IDs::sliceEndSample);
+        if (child.hasProperty(Project::IDs::sampleStartFrac))
+            cfg.sampleStartFrac = (float)child.getProperty(Project::IDs::sampleStartFrac);
+        if (child.hasProperty(Project::IDs::sampleEndFrac))
+            cfg.sampleEndFrac = (float)child.getProperty(Project::IDs::sampleEndFrac);
+        if (child.hasProperty(Project::IDs::attackMs))
+            cfg.attackMs = (float)child.getProperty(Project::IDs::attackMs);
+        if (child.hasProperty(Project::IDs::decayMs))
+            cfg.decayMs = (float)child.getProperty(Project::IDs::decayMs);
+        if (child.hasProperty(Project::IDs::releaseMs))
+            cfg.releaseMs = (float)child.getProperty(Project::IDs::releaseMs);
+        if (child.hasProperty(Project::IDs::filterCutoffHz))
+            cfg.filterCutoffHz = (float)child.getProperty(Project::IDs::filterCutoffHz);
+        if (child.hasProperty(Project::IDs::muteTarget0))
+            cfg.muteTargets[0] = (int)child.getProperty(Project::IDs::muteTarget0);
+        if (child.hasProperty(Project::IDs::muteTarget1))
+            cfg.muteTargets[1] = (int)child.getProperty(Project::IDs::muteTarget1);
+        if (child.hasProperty(Project::IDs::muteTarget2))
+            cfg.muteTargets[2] = (int)child.getProperty(Project::IDs::muteTarget2);
+        if (child.hasProperty(Project::IDs::muteTarget3))
+            cfg.muteTargets[3] = (int)child.getProperty(Project::IDs::muteTarget3);
 
         const int srcTypeInt = (int)child.getProperty(Project::IDs::sourceType, 0);
         const auto savedSourceType = static_cast<mmg::MpcPadSourceType>(juce::jlimit(0, 2, srcTypeInt));
@@ -403,26 +691,42 @@ void MpcPadDeckComponent::loadPadsFromProjectState()
             loadedAudio = audioEngine.loadMpcPadInstrument(padIdx, savedInstrumentId);
             if (!loadedAudio && savedSamplePath.isNotEmpty())
             {
-                juce::File f(savedSamplePath);
-                if (f.existsAsFile())
-                    loadedAudio = audioEngine.loadMpcPadSample(padIdx, f, cfg.name, cfg.rootNote);
+                auto [f, decoded] = resolveAndDecodeCached(savedSamplePath);
+                if (decoded != nullptr)
+                    loadedAudio = audioEngine.loadMpcPadSharedSample(padIdx, std::move(decoded),
+                                                                     cfg.sliceStartSample, cfg.sliceEndSample,
+                                                                     cfg.name, cfg.rootNote);
             }
         }
         else if (savedSourceType == mmg::MpcPadSourceType::SampleFile && savedSamplePath.isNotEmpty())
         {
-            juce::File f(savedSamplePath);
-            if (f.existsAsFile())
-                loadedAudio = audioEngine.loadMpcPadSample(padIdx, f, cfg.name, cfg.rootNote);
+            auto [f, decoded] = resolveAndDecodeCached(savedSamplePath);
+            if (decoded != nullptr)
+                loadedAudio = audioEngine.loadMpcPadSharedSample(padIdx, std::move(decoded),
+                                                                 cfg.sliceStartSample, cfg.sliceEndSample,
+                                                                 cfg.name, cfg.rootNote);
         }
 
-        // Re-apply user tuning/volume/pan/rootNote/muteGroup/keyCode/name after sample load
+        // Re-apply user parameters after sample load
         sampler.setPadVolume(padIdx, cfg.volume);
         sampler.setPadPan(padIdx, cfg.pan);
         sampler.setPadTuneSemitones(padIdx, cfg.tuneSemitones);
         sampler.setPadMidiNote(padIdx, cfg.midiNote);
         sampler.setPadRootNote(padIdx, cfg.rootNote);
         sampler.setPadMuteGroup(padIdx, cfg.muteGroup);
+        sampler.setPadMuteTargets(padIdx, cfg.muteTargets);
+        sampler.setPadPlayMode(padIdx, cfg.playMode);
+        sampler.setPadPolyphonyMode(padIdx, cfg.polyphonyMode);
+        sampler.setPadMuted(padIdx, cfg.padMuted);
+        sampler.setPadReverse(padIdx, cfg.reverse);
+        sampler.setPadEnvelope(padIdx, cfg.attackMs, cfg.decayMs, cfg.releaseMs);
+        sampler.setPadFilterCutoffHz(padIdx, cfg.filterCutoffHz);
+        if (cfg.sliceEndSample > cfg.sliceStartSample && cfg.sliceEndSample > 0)
+            sampler.setPadSliceBounds(padIdx, cfg.sliceStartSample, cfg.sliceEndSample);
+        else if (cfg.sampleStartFrac > 0.0f || cfg.sampleEndFrac < 1.0f)
+            sampler.setPadSliceFractions(padIdx, cfg.sampleStartFrac, cfg.sampleEndFrac);
         sampler.setPadKeyCode(padIdx, cfg.keyCode);
+
         if (loadedAudio && cfg.name.isNotEmpty())
             sampler.setPadName(padIdx, cfg.name);
         else if (!loadedAudio && savedSourceType != mmg::MpcPadSourceType::TrackNote)
@@ -479,6 +783,22 @@ void MpcPadDeckComponent::savePadsToProjectState()
         padTree.setProperty(Project::IDs::pan, cfg.pan, nullptr);
         padTree.setProperty(Project::IDs::tune, cfg.tuneSemitones, nullptr);
         padTree.setProperty(Project::IDs::muteGroup, cfg.muteGroup, nullptr);
+        padTree.setProperty(Project::IDs::playMode, (int)cfg.playMode, nullptr);
+        padTree.setProperty(Project::IDs::polyphonyMode, (int)cfg.polyphonyMode, nullptr);
+        padTree.setProperty(Project::IDs::padMuted, cfg.padMuted, nullptr);
+        padTree.setProperty(Project::IDs::reverse, cfg.reverse, nullptr);
+        padTree.setProperty(Project::IDs::sliceStartSample, (juce::int64)cfg.sliceStartSample, nullptr);
+        padTree.setProperty(Project::IDs::sliceEndSample, (juce::int64)cfg.sliceEndSample, nullptr);
+        padTree.setProperty(Project::IDs::sampleStartFrac, cfg.sampleStartFrac, nullptr);
+        padTree.setProperty(Project::IDs::sampleEndFrac, cfg.sampleEndFrac, nullptr);
+        padTree.setProperty(Project::IDs::attackMs, cfg.attackMs, nullptr);
+        padTree.setProperty(Project::IDs::decayMs, cfg.decayMs, nullptr);
+        padTree.setProperty(Project::IDs::releaseMs, cfg.releaseMs, nullptr);
+        padTree.setProperty(Project::IDs::filterCutoffHz, cfg.filterCutoffHz, nullptr);
+        padTree.setProperty(Project::IDs::muteTarget0, cfg.muteTargets[0], nullptr);
+        padTree.setProperty(Project::IDs::muteTarget1, cfg.muteTargets[1], nullptr);
+        padTree.setProperty(Project::IDs::muteTarget2, cfg.muteTargets[2], nullptr);
+        padTree.setProperty(Project::IDs::muteTarget3, cfg.muteTargets[3], nullptr);
     }
 }
 
@@ -535,6 +855,17 @@ void MpcPadDeckComponent::syncInspectorFromSelectedPad()
     padVolumeSlider.setValue((double)cfg.volume * 100.0, juce::dontSendNotification);
     padPanSlider.setValue((double)cfg.pan * 100.0, juce::dontSendNotification);
     padTuneSlider.setValue((double)cfg.tuneSemitones, juce::dontSendNotification);
+
+    const int mg = juce::jlimit(0, 32, cfg.muteGroup);
+    if (mg > 8 && padMuteGroupCombo.indexOfItemId(1 + mg) < 0)
+        padMuteGroupCombo.addItem("Choke G" + juce::String(mg), 1 + mg);
+    padMuteGroupCombo.setSelectedId(1 + mg, juce::dontSendNotification);
+
+    const bool isGated = (cfg.playMode == mmg::MpcPadPlayMode::NoteOn);
+    padPlayModeButton.setButtonText(isGated ? "Gate" : "1-Shot");
+    const bool isMono = (cfg.polyphonyMode == mmg::MpcPadPolyphonyMode::Mono);
+    padPolyModeButton.setButtonText(isMono ? "Mono" : "Poly");
+    padReverseButton.setToggleState(cfg.reverse, juce::dontSendNotification);
     updatingInspector = false;
 
     const bool hasCustom = audioEngine.getMpcPadSampler().hasCustomSample(selectedPadIndex);
@@ -558,6 +889,18 @@ void MpcPadDeckComponent::updateToggleStyles()
     stylePill(qwertyToggle, qwertyEnabled, AppColours::mpcAccent);
     stylePill(fullLevelToggle, fullLevelEnabled, AppColours::mpcAmber);
     stylePill(stepRecToggle, stepRecordEnabled, AppColours::error);
+    stylePill(overdubToggle, overdubEnabled, AppColours::mpcAmber);
+    const bool nrActive = audioEngine.getMpcNoteRepeatEngine().isActive();
+    const bool qEnabled = audioEngine.getMpcNoteRepeatEngine().isQuantizeEnabled();
+    noteRepeatToggle.setToggleState(nrActive, juce::dontSendNotification);
+    quantizeToggle.setToggleState(qEnabled, juce::dontSendNotification);
+    stylePill(noteRepeatToggle, nrActive, AppColours::mpcAccent);
+    stylePill(quantizeToggle, qEnabled, AppColours::success);
+
+    static constexpr const char* kShort16Labels[4] = { "16L:V", "16L:T", "16L:D", "16L:F" };
+    const int mIdx = juce::jlimit(0, 3, static_cast<int>(sixteenLevelMode));
+    sixteenLevelModeButton.setButtonText(sixteenLevelEnabled ? kShort16Labels[mIdx] : "16L");
+    stylePill(sixteenLevelModeButton, sixteenLevelEnabled, AppColours::secondary);
 
     const bool learningKey = (keyLearnPadIndex == selectedPadIndex && keyLearnPadIndex >= 0);
     keyLearnButton.setButtonText(learningKey ? "Press Key..." : "Key Learn");
@@ -572,6 +915,11 @@ void MpcPadDeckComponent::updateToggleStyles()
                               learningMidi ? AppColours::mpcAccent.withAlpha(0.32f) : AppColours::mpcControlRaised);
     midiLearnButton.setColour(juce::TextButton::textColourOffId,
                               learningMidi ? AppColours::mpcAccentStrong : AppColours::textPrimary);
+
+    const auto selCfg = audioEngine.getMpcPadSampler().getPadConfig(selectedPadIndex);
+    stylePill(padPlayModeButton, selCfg.playMode == mmg::MpcPadPlayMode::NoteOn, AppColours::mpcAccent);
+    stylePill(padPolyModeButton, selCfg.polyphonyMode == mmg::MpcPadPolyphonyMode::Mono, AppColours::mpcAmber);
+    stylePill(padReverseButton, selCfg.reverse, AppColours::secondary);
 }
 
 void MpcPadDeckComponent::setStatusText(const juce::String& text)
@@ -581,9 +929,33 @@ void MpcPadDeckComponent::setStatusText(const juce::String& text)
     repaint();
 }
 
+void MpcPadDeckComponent::setRecordOverdubState(bool recActive, bool ovrActive, const juce::String& statusMsg)
+{
+    stepRecordEnabled = recActive;
+    overdubEnabled = ovrActive && !recActive;
+    audioEngine.setRecordingArmed(isRecordingOrOverdubbing());
+    updateToggleStyles();
+    syncHardwareLeds();
+    if (statusMsg.isNotEmpty())
+        setStatusText(statusMsg);
+}
+
+void MpcPadDeckComponent::releaseAnyReleasedQwertyKeys()
+{
+    for (int i = 0; i < mmg::MpcPadSampler::numPads; ++i)
+    {
+        const int keyCode = qwertyHeldKeyCodes[(size_t)i];
+        if (keyCode != 0 && !juce::KeyPress::isKeyCurrentlyDown(keyCode))
+        {
+            qwertyHeldKeyCodes[(size_t)i] = 0;
+            releasePadFromUI(i);
+        }
+    }
+}
+
 void MpcPadDeckComponent::syncHardwareLeds(bool forceFullRefresh)
 {
-    audioEngine.syncMpcHardwareLeds(selectedPadIndex, stepRecordEnabled, midiLearnPadIndex, forceFullRefresh);
+    audioEngine.syncMpcHardwareLeds(selectedPadIndex, stepRecordEnabled, midiLearnPadIndex, forceFullRefresh, overdubEnabled);
 }
 
 bool MpcPadDeckComponent::isNumLockOff() const
@@ -601,7 +973,21 @@ bool MpcPadDeckComponent::handleWindowsNumpadKeyEvent(unsigned int scanCode,
                                                       bool isKeyUp,
                                                       bool isAutoRepeat)
 {
-    if (!isShowing() || !qwertyEnabled || keyLearnPadIndex >= 0 || !isNumLockOff())
+    const int padIdx = mmg::MpcPadSampler::findPadIndexForNumpadScanCode(scanCode, isExtended, virtualKey);
+
+    // Always release a numpad pad that we triggered, even if NumLock/modifier/focus changed mid-hold,
+    // while returning false so Windows key tracking never gets stuck.
+    if (isKeyUp)
+    {
+        if (padIdx >= 0 && padIdx < mmg::MpcPadSampler::numPads && numpadPadHeld[(size_t)padIdx])
+        {
+            numpadPadHeld[(size_t)padIdx] = false;
+            releasePadFromUI(padIdx);
+        }
+        return false;
+    }
+
+    if (padIdx < 0 || !isShowing() || !qwertyEnabled || keyLearnPadIndex >= 0 || !isNumLockOff())
         return false;
 
     if (juce::Component::getCurrentlyModalComponent() != nullptr)
@@ -635,20 +1021,13 @@ bool MpcPadDeckComponent::handleWindowsNumpadKeyEvent(unsigned int scanCode,
     }
 #endif
 
-    const int padIdx = mmg::MpcPadSampler::findPadIndexForNumpadScanCode(scanCode, isExtended, virtualKey);
-    if (padIdx < 0)
-        return false;
-
-    // Allow key-up through cleanly so Windows key tracking never gets stuck
-    if (isKeyUp)
-        return false;
-
     // Swallow OS auto-repeat silently to prevent machine-gun pad retriggers
     if (isAutoRepeat)
         return true;
 
+    numpadPadHeld[(size_t)padIdx] = true;
     const float vel = fullLevelEnabled ? (115.0f / 127.0f) : (98.0f / 127.0f);
-    triggerPadFromUI(padIdx, vel);
+    triggerPadFromUI(padIdx, vel, false);
     return true;
 }
 
@@ -758,35 +1137,69 @@ void MpcPadDeckComponent::selectPad(int padIndex)
     repaint();
 }
 
-void MpcPadDeckComponent::triggerPadFromUI(int padIndex, float velocity)
+void MpcPadDeckComponent::triggerPadFromUI(int padIndex, float velocity, bool autoReleaseTrackNote)
 {
     if (padIndex < 0 || padIndex >= mmg::MpcPadSampler::numPads)
         return;
 
-    const int sourcePad = sixteenLevelEnabled ? sixteenLevelPadIndex : padIndex;
-    const float effectiveVel = sixteenLevelEnabled
-        ? mmg::AkaiMpcController::computeSixteenLevelVelocity(padIndex)
-        : juce::jlimit(0.1f, 1.0f, velocity);
+    int sourcePad = padIndex;
+    int resolvedNote = 36;
+    float effectiveVel = 0.9f;
+    mmg::MpcVoiceOverride voiceOverride;
+    bool useSixteenVel = false;
+    audioEngine.resolveMpcPadPerformanceParams(padIndex,
+                                               velocity,
+                                               sourcePad,
+                                               resolvedNote,
+                                               effectiveVel,
+                                               voiceOverride,
+                                               useSixteenVel);
 
     if (!sixteenLevelEnabled)
         selectPad(padIndex);
+
+    if (audioEngine.getMpcPadSampler().isPadMuted(sourcePad))
+    {
+        repaint();
+        return;
+    }
+
     padFlash[(size_t)padIndex] = juce::jlimit(0.45f, 1.0f, effectiveVel);
     uiTriggeredLedFlash[(size_t)padIndex] = true;
 
-    audioEngine.triggerMpcPad(padIndex, effectiveVel, activeAudioTrackIndex);
+    audioEngine.triggerMpcPad(padIndex, velocity, activeAudioTrackIndex, autoReleaseTrackNote);
 
-    if (stepRecordEnabled)
+    // When Note Repeat is active, the lock-free audio-thread FIFO records sample-accurate
+    // repeat events (avoiding duplicate stamping here).
+    auto& nr = audioEngine.getMpcNoteRepeatEngine();
+    if (isRecordingOrOverdubbing() && !nr.isActive())
     {
-        const auto cfg = audioEngine.getMpcPadSampler().getPadConfig(sourcePad);
-        const int bankOffset = mmg::AkaiMpcController::bankIndexToTransposeSemitones(activeBankIndex);
-        const int recordedNote = audioEngine.getMpcPadSampler().hasCustomSample(sourcePad)
-            ? cfg.midiNote
-            : juce::jlimit(0, 127, cfg.midiNote + bankOffset);
         const int midiVel = juce::jlimit(1, 127, (int)std::round(effectiveVel * 127.0f));
-        listeners.call(&Listener::mpcPadNoteRecorded, recordedNote, midiVel);
+        if (nr.isQuantizeEnabled() && audioEngine.isPlaying())
+        {
+            const double bpm = juce::jmax(30.0, audioEngine.getNativeBpm());
+            const double rawBeat = juce::jmax(0.0, audioEngine.getPlaybackPosition() * (bpm / 60.0));
+            const double qBeat = mmg::MpcNoteRepeatEngine::quantizeBeatWithSwing(rawBeat, nr.getDivision(), nr.getSwingPercent());
+            const double lenBeats = mmg::MpcNoteRepeatEngine::getDivisionBeats(nr.getDivision()) * (nr.getGatePercent() / 100.0);
+            std::vector<mmg::MpcRecordedNoteEvent> one { { resolvedNote, midiVel, qBeat, lenBeats, padIndex, true } };
+            listeners.call(&Listener::mpcPadNotesBatchRecorded, one, true);
+        }
+        else
+        {
+            listeners.call(&Listener::mpcPadNoteRecorded, resolvedNote, midiVel);
+        }
     }
 
     repaint();
+}
+
+void MpcPadDeckComponent::releasePadFromUI(int padIndex)
+{
+    if (padIndex < 0 || padIndex >= mmg::MpcPadSampler::numPads)
+        return;
+
+    uiTriggeredLedFlash[(size_t)padIndex] = false;
+    audioEngine.releaseMpcPad(padIndex, activeAudioTrackIndex);
 }
 
 //==============================================================================
@@ -840,14 +1253,25 @@ bool MpcPadDeckComponent::handleKeyPress(const juce::KeyPress& key)
     if (padIdx < 0)
         return false;
 
+    // Ignore OS key-repeat while already held so Note Repeat rolls & Gate envelopes stay smooth
+    if (qwertyHeldKeyCodes[(size_t)padIdx] != 0)
+        return true;
+
+    qwertyHeldKeyCodes[(size_t)padIdx] = key.getKeyCode();
     const float vel = fullLevelEnabled ? (115.0f / 127.0f) : (98.0f / 127.0f);
-    triggerPadFromUI(padIdx, vel);
+    triggerPadFromUI(padIdx, vel, false);
     return true;
 }
 
 bool MpcPadDeckComponent::keyPressed(const juce::KeyPress& key)
 {
     return handleKeyPress(key);
+}
+
+bool MpcPadDeckComponent::keyStateChanged(bool /*isKeyDown*/)
+{
+    releaseAnyReleasedQwertyKeys();
+    return false;
 }
 
 //==============================================================================
@@ -874,7 +1298,7 @@ void MpcPadDeckComponent::hardwareMidiNoteReceived(int noteNumber, float velocit
         padFlash[(size_t)targetPad] = 1.0f;
         uiTriggeredLedFlash[(size_t)targetPad] = true;
         syncHardwareLeds();
-        audioEngine.triggerMpcPad(targetPad, juce::jlimit(0.25f, 1.0f, velocity), activeAudioTrackIndex);
+        audioEngine.triggerMpcPad(targetPad, juce::jlimit(0.25f, 1.0f, velocity), activeAudioTrackIndex, true);
         setStatusText("MIDI Learned " + formatPadCode(targetPad, activeBankIndex) + " -> " + formatMidiNoteShort(noteNumber));
         repaint();
         return;
@@ -887,7 +1311,7 @@ void MpcPadDeckComponent::hardwareMidiNoteReceived(int noteNumber, float velocit
         repaint();
     }
 
-    if (stepRecordEnabled)
+    if (isRecordingOrOverdubbing())
     {
         const int midiVel = juce::jlimit(1, 127, (int)std::round(juce::jlimit(0.1f, 1.0f, velocity) * 127.0f));
         listeners.call(&Listener::mpcPadNoteRecorded, noteNumber, midiVel);
@@ -910,10 +1334,23 @@ void MpcPadDeckComponent::mpcHardwarePadTriggered(int padIndex,
     padFlash[(size_t)padIndex] = juce::jlimit(0.45f, 1.0f, velocity);
     uiTriggeredLedFlash[(size_t)padIndex] = false;
 
-    if (stepRecordEnabled)
+    auto& nr = audioEngine.getMpcNoteRepeatEngine();
+    if (isRecordingOrOverdubbing() && !nr.isActive())
     {
         const int midiVel = juce::jlimit(1, 127, (int)std::round(juce::jlimit(0.05f, 1.0f, velocity) * 127.0f));
-        listeners.call(&Listener::mpcPadNoteRecorded, resolvedMidiNote, midiVel);
+        if (nr.isQuantizeEnabled() && audioEngine.isPlaying())
+        {
+            const double bpm = juce::jmax(30.0, audioEngine.getNativeBpm());
+            const double rawBeat = juce::jmax(0.0, audioEngine.getPlaybackPosition() * (bpm / 60.0));
+            const double qBeat = mmg::MpcNoteRepeatEngine::quantizeBeatWithSwing(rawBeat, nr.getDivision(), nr.getSwingPercent());
+            const double lenBeats = mmg::MpcNoteRepeatEngine::getDivisionBeats(nr.getDivision()) * (nr.getGatePercent() / 100.0);
+            std::vector<mmg::MpcRecordedNoteEvent> one { { resolvedMidiNote, midiVel, qBeat, lenBeats, padIndex, true } };
+            listeners.call(&Listener::mpcPadNotesBatchRecorded, one, true);
+        }
+        else
+        {
+            listeners.call(&Listener::mpcPadNoteRecorded, resolvedMidiNote, midiVel);
+        }
     }
 
     repaint(padGridBounds);
@@ -925,11 +1362,47 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
 {
     using Action = mmg::MpcHardwareAction;
 
-    if (action == Action::Shift || action == Action::NoteRepeat)
+    if (action == Action::Shift)
     {
         syncHardwareLeds();
         return;
     }
+
+    if (action == Action::NoteRepeat)
+    {
+        auto& nr = audioEngine.getMpcNoteRepeatEngine();
+        cachedNoteRepeatActive = nr.isActive();
+        updateToggleStyles();
+        syncHardwareLeds();
+        const auto divName = mmg::MpcNoteRepeatEngine::getDivisionDisplayName(nr.getDivision());
+        if (nr.isLatched())
+            setStatusText("MPC Note Repeat LATCH ON (" + divName + " · Sw " + juce::String((int)std::round(nr.getSwingPercent())) + "%)");
+        else if (nr.isHeld())
+            setStatusText("MPC Note Repeat HELD (" + divName + ")");
+        else
+            setStatusText("MPC Note Repeat OFF");
+        return;
+    }
+
+    if (action == Action::TouchStripValue)
+    {
+        auto& nr = audioEngine.getMpcNoteRepeatEngine();
+        if (nr.isActive())
+        {
+            const auto div = nr.getDivision();
+            const int idx = static_cast<int>(div);
+            if (idx != cachedNoteRepeatDivIndex)
+            {
+                cachedNoteRepeatDivIndex = idx;
+                noteRepeatDivCombo.setSelectedId(idx + 1, juce::dontSendNotification);
+            }
+            setStatusText("MPC Touch Strip -> Repeat " + mmg::MpcNoteRepeatEngine::getDivisionDisplayName(div));
+        }
+        return;
+    }
+
+    if (action == Action::TouchStripTouch)
+        return;
 
     if (!isPressed)
         return;
@@ -942,27 +1415,65 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
             audioEngine.setMpcFullLevelEnabled(fullLevelEnabled);
             updateToggleStyles();
             syncHardwareLeds();
-            setStatusText(fullLevelEnabled ? "MPC Full Level: ON (127)" : "MPC Full Level: OFF (Velocity sensitive)");
+            setStatusText(fullLevelEnabled ? "MPC Full Level: ON (127)" : "MPC Full Level: OFF (Velocity / Aftertouch)");
             break;
         }
         case Action::SixteenLevel:
         {
-            sixteenLevelEnabled = !sixteenLevelEnabled;
-            if (sixteenLevelEnabled)
-                sixteenLevelPadIndex = selectedPadIndex;
+            if (audioEngine.isMpcShiftHeld())
+            {
+                const int nextMode = (static_cast<int>(sixteenLevelMode) + 1) % 4;
+                sixteenLevelMode = static_cast<mmg::MpcSixteenLevelMode>(nextMode);
+                if (!sixteenLevelEnabled)
+                {
+                    sixteenLevelEnabled = true;
+                    sixteenLevelPadIndex = selectedPadIndex;
+                }
+            }
+            else
+            {
+                sixteenLevelEnabled = !sixteenLevelEnabled;
+                if (sixteenLevelEnabled)
+                    sixteenLevelPadIndex = selectedPadIndex;
+            }
+            audioEngine.setMpcSixteenLevelMode(sixteenLevelMode);
             audioEngine.setMpcSixteenLevelState(sixteenLevelEnabled, sixteenLevelPadIndex);
+            updateToggleStyles();
             syncHardwareLeds();
             if (sixteenLevelEnabled)
             {
                 const auto lockedCfg = audioEngine.getMpcPadSampler().getPadConfig(sixteenLevelPadIndex);
-                setStatusText("MPC 16 Level ON: " + formatPadCode(sixteenLevelPadIndex, activeBankIndex)
-                              + " (" + lockedCfg.name + ") velocity ramp across 16 pads");
+                setStatusText("MPC 16 Level ON (" + mmg::AkaiMpcController::getSixteenLevelModeName(sixteenLevelMode)
+                              + "): " + formatPadCode(sixteenLevelPadIndex, activeBankIndex) + " (" + lockedCfg.name + ")");
             }
             else
             {
                 setStatusText("MPC 16 Level OFF: normal 16-pad kit mode");
             }
             repaint();
+            break;
+        }
+        case Action::Quantize:
+        {
+            auto& nr = audioEngine.getMpcNoteRepeatEngine();
+            if (audioEngine.isMpcShiftHeld())
+            {
+                listeners.call(&Listener::mpcQuantizeTrackRequested, nr.getDivision(), nr.getSwingPercent());
+                setStatusText("MPC Timing Correct applied (" + mmg::MpcNoteRepeatEngine::getDivisionDisplayName(nr.getDivision())
+                              + " · Sw " + juce::String((int)std::round(nr.getSwingPercent())) + "%)");
+            }
+            else
+            {
+                const bool nextQ = !nr.isQuantizeEnabled();
+                nr.setQuantizeEnabled(nextQ);
+                cachedQuantizeEnabled = nextQ;
+                updateToggleStyles();
+                syncHardwareLeds();
+                setStatusText(nextQ
+                    ? ("MPC Timing Correct ON (" + mmg::MpcNoteRepeatEngine::getDivisionDisplayName(nr.getDivision())
+                       + " · Sw " + juce::String((int)std::round(nr.getSwingPercent())) + "%)")
+                    : "MPC Timing Correct OFF");
+            }
             break;
         }
         case Action::BankA:
@@ -1000,13 +1511,19 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
             break;
         }
         case Action::Record:
+        {
+            const bool nextRec = !stepRecordEnabled;
+            setRecordOverdubState(nextRec, false,
+                nextRec ? "MPC Rec ON: pad hits & Note Repeat record into active track"
+                        : "MPC Rec OFF");
+            break;
+        }
         case Action::Overdub:
         {
-            stepRecordEnabled = !stepRecordEnabled;
-            audioEngine.setRecordingArmed(stepRecordEnabled);
-            updateToggleStyles();
-            syncHardwareLeds();
-            setStatusText(stepRecordEnabled ? "MPC Rec ON: pad hits stamp into active track" : "MPC Rec OFF");
+            const bool nextOvr = !overdubEnabled;
+            setRecordOverdubState(false, nextOvr,
+                nextOvr ? "MPC Overdub ON: layering new hits & Note Repeat over existing track"
+                        : "MPC Overdub OFF");
             break;
         }
         case Action::Erase:
@@ -1073,8 +1590,29 @@ void MpcPadDeckComponent::mpcHardwareConnectionChanged(bool connected, const juc
 void MpcPadDeckComponent::timerCallback()
 {
     bool needsRepaint = false;
+    releaseAnyReleasedQwertyKeys();
+    auto& nr = audioEngine.getMpcNoteRepeatEngine();
+
+    // Drain sample-accurate Note Repeat recorded events from lock-free audio-thread FIFO
+    if (nr.getNumPendingRecordedEvents() > 0)
+    {
+        std::vector<mmg::MpcRecordedNoteEvent> batch;
+        if (nr.drainRecordedEvents(batch) > 0)
+            listeners.call(&Listener::mpcPadNotesBatchRecorded, batch, false);
+    }
+
+    // Consume audio-thread Note Repeat visual flash pulses & sync hardware state changes
     for (int i = 0; i < mmg::MpcPadSampler::numPads; ++i)
     {
+        const float repVel = nr.consumeRepeatFlashVelocity(i);
+        if (repVel > 0.01f)
+        {
+            padFlash[(size_t)i] = juce::jlimit(0.45f, 1.0f, repVel);
+            uiTriggeredLedFlash[(size_t)i] = true;
+            audioEngine.flashMpcHardwarePad(i, repVel, true);
+            needsRepaint = true;
+        }
+
         float& f = padFlash[(size_t)i];
         if (f > 0.01f)
         {
@@ -1088,6 +1626,21 @@ void MpcPadDeckComponent::timerCallback()
                 f = 0.0f;
             needsRepaint = true;
         }
+    }
+
+    const int liveDiv = static_cast<int>(nr.getDivision());
+    const bool liveNrActive = nr.isActive();
+    const bool liveQuantize = nr.isQuantizeEnabled();
+    if (liveDiv != cachedNoteRepeatDivIndex)
+    {
+        cachedNoteRepeatDivIndex = liveDiv;
+        noteRepeatDivCombo.setSelectedId(liveDiv + 1, juce::dontSendNotification);
+    }
+    if (liveNrActive != cachedNoteRepeatActive || liveQuantize != cachedQuantizeEnabled)
+    {
+        cachedNoteRepeatActive = liveNrActive;
+        cachedQuantizeEnabled = liveQuantize;
+        updateToggleStyles();
     }
 
     const bool nowNumLockOff = isNumLockOff();
@@ -1152,7 +1705,20 @@ void MpcPadDeckComponent::mouseDown(const juce::MouseEvent& event)
             // Higher on pad = harder hit (authentic drum-pad feel)
             vel = juce::jmap(1.0f - relY, 0.35f, 1.0f);
         }
-        triggerPadFromUI(padIdx, vel);
+        if (mouseHeldPadIndex >= 0 && mouseHeldPadIndex != padIdx)
+            releasePadFromUI(mouseHeldPadIndex);
+        mouseHeldPadIndex = padIdx;
+        triggerPadFromUI(padIdx, vel, false);
+    }
+}
+
+void MpcPadDeckComponent::mouseUp(const juce::MouseEvent&)
+{
+    if (mouseHeldPadIndex >= 0)
+    {
+        const int releasedPad = mouseHeldPadIndex;
+        mouseHeldPadIndex = -1;
+        releasePadFromUI(releasedPad);
     }
 }
 
@@ -1253,6 +1819,24 @@ void MpcPadDeckComponent::showPadContextMenu(int padIndex, juce::Point<int> scre
     menu.addItem(10, "Key Learn (Map Computer Key)...");
     menu.addItem(11, "MIDI Learn (Map Hardware Note)...");
 
+    // Pad Playback & Choke Settings
+    juce::PopupMenu modeMenu;
+    modeMenu.addItem(40, "Play Mode: One-Shot", true, cfg.playMode == mmg::MpcPadPlayMode::OneShot);
+    modeMenu.addItem(41, "Play Mode: Note-On (Gated)", true, cfg.playMode == mmg::MpcPadPlayMode::NoteOn);
+    modeMenu.addSeparator();
+    modeMenu.addItem(42, "Polyphony: Poly", true, cfg.polyphonyMode == mmg::MpcPadPolyphonyMode::Poly);
+    modeMenu.addItem(43, "Polyphony: Mono (Self-Choke)", true, cfg.polyphonyMode == mmg::MpcPadPolyphonyMode::Mono);
+    modeMenu.addSeparator();
+    modeMenu.addItem(44, "Reverse Playback", true, cfg.reverse);
+    modeMenu.addItem(45, "Mute Pad", true, cfg.padMuted);
+    menu.addSubMenu("Pad Playback Mode", modeMenu);
+
+    juce::PopupMenu mgMenu;
+    mgMenu.addItem(300, "Off", true, cfg.muteGroup == 0);
+    for (int g = 1; g <= 16; ++g)
+        mgMenu.addItem(300 + g, "Group " + juce::String(g), true, cfg.muteGroup == g);
+    menu.addSubMenu("Mute Group (" + (cfg.muteGroup > 0 ? ("Grp " + juce::String(cfg.muteGroup)) : juce::String("Off")) + ")", mgMenu);
+
     // Quick MIDI Note adjustment submenu
     juce::PopupMenu noteMenu;
     noteMenu.addItem(20, "Octave Down (-12)");
@@ -1268,6 +1852,7 @@ void MpcPadDeckComponent::showPadContextMenu(int padIndex, juce::Point<int> scre
     menu.addSubMenu("Set MIDI Note (" + formatMidiNoteShort(cfg.midiNote) + ")", noteMenu);
 
     menu.addSeparator();
+    menu.addItem(3, "Export MPC Kit (.xpm)...", audioEngine.getMpcPadSampler().hasAnyCustomSamples());
     menu.addItem(30, "Reset Pad to Track Note", audioEngine.getMpcPadSampler().hasCustomSample(padIndex));
     menu.addItem(31, "Reset All 16 Pads to Defaults");
 
@@ -1285,10 +1870,54 @@ void MpcPadDeckComponent::showPadContextMenu(int padIndex, juce::Point<int> scre
                                safeThis->browseAndLoadSampleForPad(padIndex);
                            else if (chosen == 2)
                                safeThis->browseAndLoadXpmKit();
+                           else if (chosen == 3)
+                               safeThis->browseAndExportXpmKit();
                            else if (chosen == 10)
                                safeThis->beginKeyLearn(padIndex);
                            else if (chosen == 11)
                                safeThis->beginMidiLearn(padIndex);
+                           else if (chosen == 40 || chosen == 41)
+                           {
+                               sampler.setPadPlayMode(padIndex, chosen == 40 ? mmg::MpcPadPlayMode::OneShot : mmg::MpcPadPlayMode::NoteOn);
+                               safeThis->savePadsToProjectState();
+                               safeThis->syncInspectorFromSelectedPad();
+                               safeThis->setStatusText(formatPadCode(padIndex, safeThis->activeBankIndex) + (chosen == 40 ? " -> One-Shot" : " -> Note-On (Gated)"));
+                               safeThis->repaint();
+                           }
+                           else if (chosen == 42 || chosen == 43)
+                           {
+                               sampler.setPadPolyphonyMode(padIndex, chosen == 42 ? mmg::MpcPadPolyphonyMode::Poly : mmg::MpcPadPolyphonyMode::Mono);
+                               safeThis->savePadsToProjectState();
+                               safeThis->syncInspectorFromSelectedPad();
+                               safeThis->setStatusText(formatPadCode(padIndex, safeThis->activeBankIndex) + (chosen == 42 ? " -> Poly" : " -> Mono"));
+                               safeThis->repaint();
+                           }
+                           else if (chosen == 44)
+                           {
+                               sampler.setPadReverse(padIndex, !currentCfg.reverse);
+                               safeThis->savePadsToProjectState();
+                               safeThis->syncInspectorFromSelectedPad();
+                               safeThis->setStatusText(formatPadCode(padIndex, safeThis->activeBankIndex) + (!currentCfg.reverse ? " -> Reverse ON" : " -> Reverse OFF"));
+                               safeThis->repaint();
+                           }
+                           else if (chosen == 45)
+                           {
+                               sampler.setPadMuted(padIndex, !currentCfg.padMuted);
+                               safeThis->savePadsToProjectState();
+                               safeThis->syncHardwareLeds();
+                               safeThis->setStatusText(formatPadCode(padIndex, safeThis->activeBankIndex) + (!currentCfg.padMuted ? " -> Muted" : " -> Unmuted"));
+                               safeThis->repaint();
+                           }
+                           else if (chosen >= 300 && chosen <= 332)
+                           {
+                               const int mg = chosen - 300;
+                               sampler.setPadMuteGroup(padIndex, mg);
+                               safeThis->savePadsToProjectState();
+                               safeThis->syncInspectorFromSelectedPad();
+                               safeThis->setStatusText(formatPadCode(padIndex, safeThis->activeBankIndex)
+                                                       + (mg > 0 ? (" -> Choke Group G" + juce::String(mg)) : " -> Choke Group Off"));
+                               safeThis->repaint();
+                           }
                            else if (chosen == 20)
                            {
                                sampler.setPadMidiNote(padIndex, currentCfg.midiNote - 12);
@@ -1394,6 +2023,33 @@ void MpcPadDeckComponent::browseAndLoadXpmKit()
                                        auto file = chooser.getResult();
                                        if (file.existsAsFile())
                                            safeThis->loadXpmKitFile(file);
+                                   });
+}
+
+void MpcPadDeckComponent::browseAndExportXpmKit()
+{
+    activeFileChooser = std::make_unique<juce::FileChooser>(
+        "Export Akai MPC 2.x Drum Program (.xpm)",
+        juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile("apollo_kit.xpm"),
+        "*.xpm");
+
+    juce::Component::SafePointer<MpcPadDeckComponent> safeThis(this);
+    activeFileChooser->launchAsync(juce::FileBrowserComponent::saveMode
+                                       | juce::FileBrowserComponent::canSelectFiles
+                                       | juce::FileBrowserComponent::warnAboutOverwriting,
+                                   [safeThis](const juce::FileChooser& chooser)
+                                   {
+                                       if (safeThis == nullptr)
+                                           return;
+                                       auto file = chooser.getResult();
+                                       if (file == juce::File())
+                                           return;
+                                       if (!file.hasFileExtension(".xpm"))
+                                           file = file.withFileExtension(".xpm");
+                                       const bool ok = safeThis->audioEngine.getMpcPadSampler().exportXpmKit(file, {}, true);
+                                       safeThis->setStatusText(ok
+                                           ? ("Exported XPM: " + file.getFileName())
+                                           : ("Failed to export XPM: " + file.getFileName()));
                                    });
 }
 
@@ -1577,17 +2233,32 @@ void MpcPadDeckComponent::resized()
     loadXpmButton.setBounds(headerRow.removeFromRight(76).reduced(0, 1));
     area.removeFromTop(5);
 
-    // Routing row (MIDI In selector + Keys / Full / Rec pills)
+    // Routing row (MIDI In selector + Keys / Full / Rec / Ovr pills)
     auto routeRow = area.removeFromTop(24);
-    stepRecToggle.setBounds(routeRow.removeFromRight(36).reduced(1, 1));
-    fullLevelToggle.setBounds(routeRow.removeFromRight(38).reduced(1, 1));
-    qwertyToggle.setBounds(routeRow.removeFromRight(42).reduced(1, 1));
+    overdubToggle.setBounds(routeRow.removeFromRight(34).reduced(1, 1));
+    stepRecToggle.setBounds(routeRow.removeFromRight(34).reduced(1, 1));
+    fullLevelToggle.setBounds(routeRow.removeFromRight(34).reduced(1, 1));
+    qwertyToggle.setBounds(routeRow.removeFromRight(38).reduced(1, 1));
     routeRow.removeFromRight(4);
     midiInputSelector.setBounds(routeRow.reduced(0, 1));
-    area.removeFromTop(6);
+    area.removeFromTop(4);
+
+    // Performance row (Note Repeat, Division, Swing, 16L Mode, Timing Correct)
+    auto perfRow = area.removeFromTop(22);
+    noteRepeatToggle.setBounds(perfRow.removeFromLeft(34).reduced(1, 1));
+    perfRow.removeFromLeft(3);
+    quantizeToggle.setBounds(perfRow.removeFromRight(30).reduced(1, 1));
+    perfRow.removeFromRight(3);
+    sixteenLevelModeButton.setBounds(perfRow.removeFromRight(46).reduced(1, 1));
+    perfRow.removeFromRight(3);
+    const int divW = juce::jmax(54, (perfRow.getWidth() - 3) / 2);
+    noteRepeatDivCombo.setBounds(perfRow.removeFromLeft(divW).reduced(0, 1));
+    perfRow.removeFromLeft(3);
+    swingCombo.setBounds(perfRow.reduced(0, 1));
+    area.removeFromTop(5);
 
     // Bottom selected-pad inspector (fixed height with comfortable breathing room)
-    const int inspectorH = 122;
+    const int inspectorH = 146;
     inspectorBounds = area.removeFromBottom(inspectorH);
     area.removeFromBottom(6);
 
@@ -1628,6 +2299,18 @@ void MpcPadDeckComponent::resized()
     midiLearnButton.setBounds(actionRow.removeFromLeft(btnW));
     actionRow.removeFromLeft(3);
     clearPadButton.setBounds(actionRow);
+
+    insp.removeFromTop(4);
+    auto voiceRow = insp.removeFromTop(20);
+    const int grpW = juce::jmax(76, (voiceRow.getWidth() - 9) * 34 / 100);
+    padMuteGroupCombo.setBounds(voiceRow.removeFromLeft(grpW));
+    voiceRow.removeFromLeft(3);
+    const int pillW = (voiceRow.getWidth() - 6) / 3;
+    padPlayModeButton.setBounds(voiceRow.removeFromLeft(pillW));
+    voiceRow.removeFromLeft(3);
+    padPolyModeButton.setBounds(voiceRow.removeFromLeft(pillW));
+    voiceRow.removeFromLeft(3);
+    padReverseButton.setBounds(voiceRow);
 
     insp.removeFromTop(5);
 
@@ -1821,17 +2504,55 @@ void MpcPadDeckComponent::paint(juce::Graphics& g)
             g.drawText(npLabel, npPill, juce::Justification::centred, false);
         }
 
-        // Bottom row inside pad: MIDI note (transposed for Bank B/C/D TrackNote pads) left + Source tag right
+        // Bottom row inside pad: MIDI note (or 16-Level readout) left + Source/Mute tag right
         auto bottomRow = inner.removeFromBottom(12);
         const int bankOffset = mmg::AkaiMpcController::bankIndexToTransposeSemitones(activeBankIndex);
         const int displayNote = hasAudio
             ? cfg.midiNote
             : juce::jlimit(0, 127, cfg.midiNote + bankOffset);
-        const juce::String bottomLeftText = isMidiLearning
-            ? juce::String("MIDI?")
-            : (sixteenLevelEnabled
-                ? ("VEL " + juce::String((int)std::round(mmg::AkaiMpcController::computeSixteenLevelVelocity(i) * 127.0f)))
-                : formatMidiNoteShort(displayNote));
+
+        juce::String bottomLeftText;
+        if (isMidiLearning)
+        {
+            bottomLeftText = "MIDI?";
+        }
+        else if (sixteenLevelEnabled)
+        {
+            switch (sixteenLevelMode)
+            {
+                case mmg::MpcSixteenLevelMode::Velocity:
+                    bottomLeftText = "VEL " + juce::String((int)std::round(mmg::AkaiMpcController::computeSixteenLevelVelocity(i) * 127.0f));
+                    break;
+                case mmg::MpcSixteenLevelMode::Tune:
+                {
+                    const int st = (int)std::round(mmg::AkaiMpcController::computeSixteenLevelTuneSemitones(i));
+                    bottomLeftText = (st >= 0 ? "+" : "") + juce::String(st) + "st";
+                    break;
+                }
+                case mmg::MpcSixteenLevelMode::Decay:
+                    bottomLeftText = juce::String((int)std::round(mmg::AkaiMpcController::computeSixteenLevelDecayMs(i))) + "ms";
+                    break;
+                case mmg::MpcSixteenLevelMode::Filter:
+                {
+                    const float hz = mmg::AkaiMpcController::computeSixteenLevelFilterCutoffHz(i);
+                    bottomLeftText = (hz >= 1000.0f)
+                        ? (juce::String(hz / 1000.0f, 1) + "k")
+                        : (juce::String((int)std::round(hz)) + "Hz");
+                    break;
+                }
+            }
+        }
+        else
+        {
+            bottomLeftText = formatMidiNoteShort(displayNote);
+        }
+
+        if (cfg.padMuted)
+        {
+            sourceTag = "MUTE";
+            ledColour = AppColours::error.withAlpha(0.75f);
+        }
+
         g.setColour(isMidiLearning ? AppColours::mpcAccentStrong : AppColours::textSecondary.withAlpha(0.75f));
         g.setFont(juce::Font(juce::FontOptions(8.5f, isMidiLearning ? juce::Font::bold : juce::Font::plain)));
         g.drawText(bottomLeftText,
@@ -1844,7 +2565,9 @@ void MpcPadDeckComponent::paint(juce::Graphics& g)
         g.drawText(sourceTag, bottomRow, juce::Justification::centredRight, false);
 
         // Center pad name
-        g.setColour(flash > 0.35f ? juce::Colours::white : AppColours::textPrimary);
+        g.setColour(cfg.padMuted
+                        ? AppColours::textDisabled
+                        : (flash > 0.35f ? juce::Colours::white : AppColours::textPrimary));
         g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
         g.drawText(cfg.name, inner, juce::Justification::centred, true);
     }
@@ -1876,7 +2599,7 @@ void MpcPadDeckComponent::paint(juce::Graphics& g)
         g.drawText(activeTrackName, titleLine, juce::Justification::centredRight, true);
 
         // Slider labels (aligned with resized() positions)
-        insp.removeFromTop(22 + 4 + 5);
+        insp.removeFromTop(22 + 4 + 20 + 4 + 5);
         auto sliderRow1 = insp.removeFromTop(18);
         const int halfW = (sliderRow1.getWidth() - 6) / 2;
         auto volLbl = sliderRow1.removeFromLeft(halfW).removeFromLeft(24);

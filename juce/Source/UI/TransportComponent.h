@@ -34,6 +34,7 @@ public:
     //==============================================================================
     void paint(juce::Graphics&) override;
     void resized() override;
+    void mouseDown(const juce::MouseEvent& event) override;
     
     //==============================================================================
     /** Listener for transport events */
@@ -69,6 +70,8 @@ private:
     juce::String getCapabilityHelperText() const;
     juce::String buildStatusTooltip(const juce::String& status) const;
     void updateButtonStates();
+    void updateSaveButtonState(bool force = false);
+    void showSaveOptionsMenu();
     void updateTimeDisplay();
     
     // Button callbacks
@@ -140,6 +143,7 @@ private:
     double totalDuration = 0.0;
     bool lastHasAudioState = false;
     bool lastUnsavedChangesState = false;
+    bool lastHasProjectFileState = false;
     std::function<bool(int)> toolActiveProvider;
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TransportComponent)

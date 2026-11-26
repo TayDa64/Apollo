@@ -143,6 +143,9 @@ private:
 
     // MpcPadDeckComponent::Listener
     void mpcPadNoteRecorded(int midiNote, int velocity) override;
+    void mpcPadNotesBatchRecorded(const std::vector<mmg::MpcRecordedNoteEvent>& events,
+                                  bool startNewTransaction) override;
+    void mpcQuantizeTrackRequested(mmg::MpcNoteRepeatDivision division, double swingPercent) override;
     void mpcPadStatusMessage(const juce::String& message) override;
     
     // ArrangementView::Listener

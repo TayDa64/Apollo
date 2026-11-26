@@ -123,6 +123,10 @@ public:
     
     /** Simplified note off using active preset. */
     void noteOff(int midiNoteNumber);
+
+    /** Immediately choke all active voices for midiNoteNumber (fast anti-click cut, ideal for MPC mute groups). */
+    void chokeNote(int channel, int midiNoteNumber);
+    void chokeNote(int midiNoteNumber);
     
     /** Stop all notes. */
     void allNotesOff();

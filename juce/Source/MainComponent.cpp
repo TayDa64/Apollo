@@ -5641,8 +5641,8 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
     // Undo/Redo (Standard shortcuts)
     // ==========================================================================
     
-    // Undo: Ctrl+Z (or Cmd+Z on Mac)
-    if (key.isKeyCode('z') && key.getModifiers().isCommandDown())
+    // Undo: Ctrl+Z / Redo: Ctrl+Shift+Z (match both uppercase VK_Z on Windows and lowercase 'z')
+    if (key.getModifiers().isCommandDown() && (key.getKeyCode() == 'Z' || key.getKeyCode() == 'z'))
     {
         if (key.getModifiers().isShiftDown())
         {
@@ -5660,8 +5660,8 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
         return true;
     }
     
-    // Redo: Ctrl+Y (Windows standard)
-    if (key.isKeyCode('y') && key.getModifiers().isCommandDown())
+    // Redo: Ctrl+Y (Windows standard; match both uppercase VK_Y and lowercase 'y')
+    if (key.getModifiers().isCommandDown() && (key.getKeyCode() == 'Y' || key.getKeyCode() == 'y'))
     {
         appState.getProjectState().redo();
         currentStatus = "Redo";

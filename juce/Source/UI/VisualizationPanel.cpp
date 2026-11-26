@@ -933,6 +933,19 @@ void VisualizationPanel::mpcPadNoteRecorded(int midiNote, int velocity)
         pianoRoll->insertNoteAtPlayhead(midiNote, velocity);
 }
 
+void VisualizationPanel::mpcPadNotesBatchRecorded(const std::vector<mmg::MpcRecordedNoteEvent>& events,
+                                                  bool startNewTransaction)
+{
+    if (pianoRoll)
+        pianoRoll->insertRecordedNotesBatch(events, "MPC Note Repeat", startNewTransaction);
+}
+
+void VisualizationPanel::mpcQuantizeTrackRequested(mmg::MpcNoteRepeatDivision division, double swingPercent)
+{
+    if (pianoRoll)
+        pianoRoll->quantizeActiveTrackNotes(division, swingPercent);
+}
+
 void VisualizationPanel::mpcPadStatusMessage(const juce::String& message)
 {
     if (currentTab == 1)

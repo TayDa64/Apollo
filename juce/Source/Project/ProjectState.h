@@ -92,6 +92,22 @@ namespace Project
         static const juce::Identifier rootNote("rootNote");
         static const juce::Identifier tune("tune");
         static const juce::Identifier muteGroup("muteGroup");
+        static const juce::Identifier playMode("playMode");
+        static const juce::Identifier polyphonyMode("polyphonyMode");
+        static const juce::Identifier padMuted("padMuted");
+        static const juce::Identifier reverse("reverse");
+        static const juce::Identifier sliceStartSample("sliceStartSample");
+        static const juce::Identifier sliceEndSample("sliceEndSample");
+        static const juce::Identifier sampleStartFrac("sampleStartFrac");
+        static const juce::Identifier sampleEndFrac("sampleEndFrac");
+        static const juce::Identifier attackMs("attackMs");
+        static const juce::Identifier decayMs("decayMs");
+        static const juce::Identifier releaseMs("releaseMs");
+        static const juce::Identifier filterCutoffHz("filterCutoffHz");
+        static const juce::Identifier muteTarget0("muteTarget0");
+        static const juce::Identifier muteTarget1("muteTarget1");
+        static const juce::Identifier muteTarget2("muteTarget2");
+        static const juce::Identifier muteTarget3("muteTarget3");
 
         static const juce::Identifier path("path");
         static const juce::Identifier id("id");

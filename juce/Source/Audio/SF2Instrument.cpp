@@ -284,6 +284,28 @@ void SF2Instrument::noteOff(int midiNoteNumber)
     noteOff(-1, midiNoteNumber);
 }
 
+void SF2Instrument::chokeNote(int channel, int midiNoteNumber)
+{
+    const juce::ScopedLock sl(lock);
+
+    if (soundFont == nullptr || soundFont->voices == nullptr)
+        return;
+
+    const int targetPreset = (channel < 0) ? activePreset : channel;
+    struct tsf_voice* v = soundFont->voices;
+    struct tsf_voice* vEnd = v + soundFont->voiceNum;
+    for (; v != vEnd; ++v)
+    {
+        if (v->playingPreset == targetPreset && v->playingKey == midiNoteNumber)
+            tsf_voice_endquick(soundFont, v);
+    }
+}
+
+void SF2Instrument::chokeNote(int midiNoteNumber)
+{
+    chokeNote(-1, midiNoteNumber);
+}
+
 void SF2Instrument::allNotesOff()
 {
     const juce::ScopedLock sl(lock);

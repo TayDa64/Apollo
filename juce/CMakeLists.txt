@@ -126,6 +126,10 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/Audio/ExpansionInstrumentLoader.h
     Source/Audio/MpcPadSampler.cpp
     Source/Audio/MpcPadSampler.h
+    Source/Audio/MpcSampleChopper.cpp
+    Source/Audio/MpcSampleChopper.h
+    Source/Audio/MpcNoteRepeatEngine.cpp
+    Source/Audio/MpcNoteRepeatEngine.h
     Source/Audio/AkaiMpcController.cpp
     Source/Audio/AkaiMpcController.h
     Source/Audio/SamplerInstrument.cpp
@@ -390,6 +394,10 @@ target_sources(ApolloMpcHardwareTests PRIVATE
     Source/Audio/AkaiMpcController.h
     Source/Audio/MpcPadSampler.cpp
     Source/Audio/MpcPadSampler.h
+    Source/Audio/MpcSampleChopper.cpp
+    Source/Audio/MpcSampleChopper.h
+    Source/Audio/MpcNoteRepeatEngine.cpp
+    Source/Audio/MpcNoteRepeatEngine.h
     Source/Audio/ExpansionInstrumentLoader.cpp
     Source/Audio/ExpansionInstrumentLoader.h
 )
@@ -469,6 +477,60 @@ if(WIN32)
         target_compile_options(ApolloTonalBalanceTests PRIVATE /utf-8)
     endif()
     target_link_libraries(ApolloTonalBalanceTests PRIVATE ole32)
+endif()
+
+# ==============================================================================
+# Headless C++ Unit Tests (Round 2 Part 2, Slice 2A: Sampler DSP, Chopper,
+# Note Repeat, Swing/Gate/Quantize, Aftertouch/TouchStrip, 16-Level, XPM & ProjectState)
+# ==============================================================================
+juce_add_console_app(ApolloMpcSlice2ATests
+    PRODUCT_NAME "ApolloMpcSlice2ATests"
+)
+
+target_sources(ApolloMpcSlice2ATests PRIVATE
+    tests/MpcSlice2ATests.cpp
+    Source/Audio/MpcPadSampler.cpp
+    Source/Audio/MpcPadSampler.h
+    Source/Audio/MpcSampleChopper.cpp
+    Source/Audio/MpcSampleChopper.h
+    Source/Audio/MpcNoteRepeatEngine.cpp
+    Source/Audio/MpcNoteRepeatEngine.h
+    Source/Audio/AkaiMpcController.cpp
+    Source/Audio/AkaiMpcController.h
+    Source/Audio/ExpansionInstrumentLoader.cpp
+    Source/Audio/ExpansionInstrumentLoader.h
+    Source/Project/ProjectState.cpp
+    Source/Project/ProjectState.h
+)
+
+target_include_directories(ApolloMpcSlice2ATests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_link_libraries(ApolloMpcSlice2ATests PRIVATE
+    juce::juce_core
+    juce::juce_data_structures
+    juce::juce_events
+    juce::juce_audio_basics
+    juce::juce_audio_devices
+    juce::juce_audio_formats
+    PUBLIC
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)
+
+target_compile_definitions(ApolloMpcSlice2ATests PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_DIRECT2D=0
+)
+
+if(WIN32)
+    target_compile_definitions(ApolloMpcSlice2ATests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        target_compile_options(ApolloMpcSlice2ATests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(ApolloMpcSlice2ATests PRIVATE winmm)
 endif()
 
 # ==============================================================================

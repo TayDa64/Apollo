@@ -1,0 +1,356 @@
+/*
+  ==============================================================================
+
+    MpcSampleChopper.cpp
+
+    Implementation of pure Akai MPC sample chopping DSP helpers.
+
+  ==============================================================================
+*/
+
+#include "MpcSampleChopper.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace mmg
+{
+
+namespace
+{
+inline float monoSampleAt(const juce::AudioBuffer<float>& buffer, int numCh, int64_t idx) noexcept
+{
+    const int i = static_cast<int>(idx);
+    if (numCh <= 1)
+        return buffer.getSample(0, i);
+
+    float sum = 0.0f;
+    for (int ch = 0; ch < numCh; ++ch)
+        sum += buffer.getSample(ch, i);
+    return sum / (float)numCh;
+}
+} // namespace
+
+//==============================================================================
+int64_t MpcSampleChopper::snapToZeroCrossing(const juce::AudioBuffer<float>& buffer,
+                                             int64_t sampleIndex,
+                                             int maxSearchRadius,
+                                             int64_t validLength)
+{
+    const int numCh = buffer.getNumChannels();
+    const int64_t bufLen = static_cast<int64_t>(buffer.getNumSamples());
+    const int64_t effLen = (validLength >= 0) ? juce::jmin(bufLen, validLength) : bufLen;
+
+    if (numCh <= 0 || effLen <= 0)
+        return 0;
+
+    const int64_t center = juce::jlimit<int64_t>(0, effLen - 1, sampleIndex);
+    const int radius = juce::jmax(0, maxSearchRadius);
+    if (radius == 0 || effLen <= 1)
+        return center;
+
+    const int64_t lo = juce::jmax<int64_t>(0, center - radius);
+    const int64_t hi = juce::jmin<int64_t>(effLen - 1, center + radius);
+
+    // 1. Prefer the closest true sign change (zero crossing) to center
+    int64_t bestCrossIdx = -1;
+    int64_t bestCrossDist = std::numeric_limits<int64_t>::max();
+    float bestCrossMag = std::numeric_limits<float>::max();
+
+    for (int64_t i = juce::jmax<int64_t>(1, lo); i <= hi; ++i)
+    {
+        const float prev = monoSampleAt(buffer, numCh, i - 1);
+        const float curr = monoSampleAt(buffer, numCh, i);
+
+        const bool crosses = (prev < 0.0f && curr >= 0.0f)
+                          || (prev > 0.0f && curr <= 0.0f)
+                          || (prev == 0.0f && curr != 0.0f)
+                          || (curr == 0.0f && prev != 0.0f);
+        if (!crosses)
+            continue;
+
+        // Pick whichever side of the straddling pair is closer to zero
+        const int64_t candidate = (std::abs(prev) < std::abs(curr) && (i - 1) >= lo) ? (i - 1) : i;
+        const int64_t dist = std::abs(candidate - center);
+        const float mag = std::abs(monoSampleAt(buffer, numCh, candidate));
+
+        if (dist < bestCrossDist || (dist == bestCrossDist && mag < bestCrossMag))
+        {
+            bestCrossDist = dist;
+            bestCrossMag = mag;
+            bestCrossIdx = candidate;
+        }
+    }
+
+    if (bestCrossIdx >= 0)
+        return bestCrossIdx;
+
+    // 2. Fallback: if signal has DC offset or no sign change inside window, pick smallest magnitude
+    int64_t minMagIdx = center;
+    float minMag = std::abs(monoSampleAt(buffer, numCh, center));
+    bool anyNonZero = (minMag > 0.0f);
+
+    for (int64_t i = lo; i <= hi; ++i)
+    {
+        const float m = std::abs(monoSampleAt(buffer, numCh, i));
+        if (m > 0.0f)
+            anyNonZero = true;
+        if (m < minMag || (m == minMag && std::abs(i - center) < std::abs(minMagIdx - center)))
+        {
+            minMag = m;
+            minMagIdx = i;
+        }
+    }
+
+    return anyNonZero ? minMagIdx : center;
+}
+
+//==============================================================================
+std::vector<MpcChopSlice> MpcSampleChopper::chopByThreshold(const juce::AudioBuffer<float>& buffer,
+                                                            double sampleRate,
+                                                            int64_t lengthInSamples,
+                                                            float sensitivity,
+                                                            float minSliceMs,
+                                                            int maxSlices,
+                                                            bool snapZeroCrossings)
+{
+    std::vector<MpcChopSlice> slices;
+    const int numCh = buffer.getNumChannels();
+    const int64_t effLen = juce::jmin<int64_t>(lengthInSamples, (int64_t)buffer.getNumSamples());
+
+    if (numCh <= 0 || effLen <= 1 || sampleRate <= 0.0 || maxSlices <= 0)
+        return slices;
+
+    const float clampedSens = juce::jlimit(0.0f, 1.0f, sensitivity);
+    const int64_t minSliceSamples = juce::jmax<int64_t>(1, (int64_t)std::llround(juce::jmax(1.0f, minSliceMs) * 0.001 * sampleRate));
+
+    // Compute short-window RMS envelope (2 ms window, 1 ms hop)
+    const int hopSamples = juce::jmax(1, (int)std::round(0.001 * sampleRate));
+    const int winSamples = juce::jmax(hopSamples, (int)std::round(0.002 * sampleRate));
+    const int numFrames = (int)((effLen + hopSamples - 1) / hopSamples);
+    if (numFrames <= 0)
+        return slices;
+
+    std::vector<float> env((size_t)numFrames, 0.0f);
+    float globalPeak = 0.0f;
+
+    for (int f = 0; f < numFrames; ++f)
+    {
+        const int64_t start = (int64_t)f * hopSamples;
+        const int64_t end = juce::jmin(effLen, start + winSamples);
+        float sumSq = 0.0f;
+        float framePeak = 0.0f;
+        const int64_t count = juce::jmax<int64_t>(1, end - start);
+        for (int64_t s = start; s < end; ++s)
+        {
+            const float v = std::abs(monoSampleAt(buffer, numCh, s));
+            sumSq += v * v;
+            if (v > framePeak)
+                framePeak = v;
+        }
+        const float rms = std::sqrt(sumSq / (float)count);
+        // Blend RMS with peak so ultra-short sharp transients (impulses/rimshots) register clearly
+        const float level = 0.65f * rms + 0.35f * framePeak;
+        env[(size_t)f] = level;
+        if (level > globalPeak)
+            globalPeak = level;
+    }
+
+    if (globalPeak < 1.0e-5f)
+        return slices;
+
+    // Exponential sensitivity curve:
+    // sens = 0.0 -> 0.75 * peak (strongest peaks only)
+    // sens = 0.5 -> 0.15 * peak (balanced drum hits)
+    // sens = 1.0 -> 0.03 * peak (soft ghost hits)
+    const float threshold = globalPeak * (0.75f * std::pow(0.04f, clampedSens));
+    const float rearmFloor = threshold * 0.45f;
+
+    struct CandidateOnset
+    {
+        int64_t sample = 0;
+        float strength = 0.0f;
+    };
+    std::vector<CandidateOnset> candidates;
+
+    bool armed = true;
+    int64_t lastOnsetSample = -minSliceSamples * 2;
+
+    for (int f = 0; f < numFrames; ++f)
+    {
+        const float curr = env[(size_t)f];
+        const float prev = (f > 0) ? env[(size_t)f - 1] : 0.0f;
+
+        if (!armed && curr < rearmFloor)
+            armed = true;
+
+        const bool risingJump = (f == 0 && curr >= threshold)
+                             || (curr >= threshold && (armed || curr > prev * 1.35f));
+
+        if (!risingJump)
+            continue;
+
+        const int64_t frameStart = (int64_t)f * hopSamples;
+        if (frameStart - lastOnsetSample < minSliceSamples)
+            continue;
+
+        // Refine onset position: walk backward inside the window to find the leading attack edge
+        const int64_t searchStart = juce::jmax<int64_t>(0, frameStart - hopSamples);
+        const int64_t searchEnd = juce::jmin(effLen, frameStart + winSamples);
+        float localPeak = 0.0f;
+        for (int64_t s = searchStart; s < searchEnd; ++s)
+            localPeak = juce::jmax(localPeak, std::abs(monoSampleAt(buffer, numCh, s)));
+
+        const float edgeThresh = localPeak * 0.15f;
+        int64_t refined = frameStart;
+        for (int64_t s = searchStart; s < searchEnd; ++s)
+        {
+            if (std::abs(monoSampleAt(buffer, numCh, s)) >= edgeThresh)
+            {
+                refined = s;
+                break;
+            }
+        }
+
+        if (snapZeroCrossings && refined > 0)
+            refined = snapToZeroCrossing(buffer, refined, kDefaultZeroCrossRadius, effLen);
+
+        if (!candidates.empty() && refined <= candidates.back().sample)
+            continue;
+
+        if (refined - lastOnsetSample < minSliceSamples && !candidates.empty())
+            continue;
+
+        // Look ahead slightly for local strength ranking
+        float strength = curr;
+        const int lookAheadEnd = juce::jmin(numFrames, f + 4);
+        for (int k = f; k < lookAheadEnd; ++k)
+            strength = juce::jmax(strength, env[(size_t)k]);
+
+        candidates.push_back({ refined, strength });
+        lastOnsetSample = refined;
+        armed = false;
+    }
+
+    if (candidates.empty())
+        return slices;
+
+    // If more onsets than maxSlices, keep the strongest maxSlices sorted chronologically
+    if ((int)candidates.size() > maxSlices)
+    {
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const CandidateOnset& a, const CandidateOnset& b) {
+                      return a.strength > b.strength;
+                  });
+        candidates.resize((size_t)maxSlices);
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const CandidateOnset& a, const CandidateOnset& b) {
+                      return a.sample < b.sample;
+                  });
+    }
+
+    slices.reserve(candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i)
+    {
+        const int64_t start = juce::jlimit<int64_t>(0, effLen - 1, candidates[i].sample);
+        const int64_t end = (i + 1 < candidates.size())
+            ? juce::jlimit<int64_t>(start + 1, effLen, candidates[i + 1].sample)
+            : effLen;
+        if (end > start)
+            slices.push_back({ start, end });
+    }
+
+    return slices;
+}
+
+//==============================================================================
+std::vector<MpcChopSlice> MpcSampleChopper::chopByRegions(int64_t lengthInSamples,
+                                                          int numRegions,
+                                                          const juce::AudioBuffer<float>* bufferForZeroSnap,
+                                                          bool snapZeroCrossings)
+{
+    std::vector<MpcChopSlice> slices;
+    if (lengthInSamples <= 0 || numRegions <= 0)
+        return slices;
+
+    const int count = juce::jlimit(1, 64, numRegions);
+    const int effectiveCount = (int)juce::jmin<int64_t>((int64_t)count, lengthInSamples);
+
+    std::vector<int64_t> boundaries((size_t)effectiveCount + 1, 0);
+    boundaries[0] = 0;
+    boundaries[(size_t)effectiveCount] = lengthInSamples;
+
+    for (int i = 1; i < effectiveCount; ++i)
+    {
+        int64_t b = (int64_t)std::llround(((double)i * (double)lengthInSamples) / (double)effectiveCount);
+        if (snapZeroCrossings && bufferForZeroSnap != nullptr)
+            b = snapToZeroCrossing(*bufferForZeroSnap, b, kDefaultZeroCrossRadius, lengthInSamples);
+        const int64_t minAllowed = boundaries[(size_t)i - 1] + 1;
+        const int64_t maxAllowed = lengthInSamples - (effectiveCount - i);
+        boundaries[(size_t)i] = juce::jlimit(minAllowed, maxAllowed, b);
+    }
+
+    slices.reserve((size_t)effectiveCount);
+    for (int i = 0; i < effectiveCount; ++i)
+    {
+        if (boundaries[(size_t)i + 1] > boundaries[(size_t)i])
+            slices.push_back({ boundaries[(size_t)i], boundaries[(size_t)i + 1] });
+    }
+    return slices;
+}
+
+//==============================================================================
+std::vector<MpcChopSlice> MpcSampleChopper::chopByBpmGrid(int64_t lengthInSamples,
+                                                          double sampleRate,
+                                                          double sampleBpm,
+                                                          double beatsPerSlice,
+                                                          int maxSlices,
+                                                          const juce::AudioBuffer<float>* bufferForZeroSnap,
+                                                          bool snapZeroCrossings)
+{
+    std::vector<MpcChopSlice> slices;
+    if (lengthInSamples <= 0 || sampleRate <= 0.0 || sampleBpm <= 0.0
+        || beatsPerSlice <= 0.0 || maxSlices <= 0)
+    {
+        return slices;
+    }
+
+    const double samplesPerBeat = sampleRate * (60.0 / sampleBpm);
+    const double sliceLenSamples = samplesPerBeat * beatsPerSlice;
+    if (sliceLenSamples < 1.0)
+        return slices;
+
+    const int cappedMax = juce::jlimit(1, 64, maxSlices);
+    int64_t prevEnd = 0;
+
+    for (int i = 0; i < cappedMax; ++i)
+    {
+        const int64_t start = prevEnd;
+        if (start >= lengthInSamples)
+            break;
+
+        int64_t rawEnd = (int64_t)std::llround((double)(i + 1) * sliceLenSamples);
+        rawEnd = juce::jmin(lengthInSamples, rawEnd);
+
+        if (rawEnd < lengthInSamples && snapZeroCrossings && bufferForZeroSnap != nullptr)
+            rawEnd = snapToZeroCrossing(*bufferForZeroSnap, rawEnd, kDefaultZeroCrossRadius, lengthInSamples);
+
+        const int64_t end = juce::jlimit<int64_t>(start + 1, lengthInSamples, rawEnd);
+        slices.push_back({ start, end });
+        prevEnd = end;
+    }
+
+    return slices;
+}
+
+//==============================================================================
+float MpcSampleChopper::computeAutoRepitchSemitones(double projectBpm, double sampleBpm)
+{
+    if (projectBpm <= 0.0 || sampleBpm <= 0.0)
+        return 0.0f;
+
+    const double semitones = 12.0 * std::log2(projectBpm / sampleBpm);
+    return (float)juce::jlimit(-36.0, 36.0, semitones);
+}
+
+} // namespace mmg

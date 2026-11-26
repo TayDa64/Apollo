@@ -158,9 +158,10 @@ MpcHardwareAction AkaiMpcController::mapChannel1NoteToAction(int midiNote)
         case kBtnBrowse:        return MpcHardwareAction::Browse;
         case kBtnMain:          return MpcHardwareAction::Main;
         case kBtnLocate:        return MpcHardwareAction::Locate;
-        case kBtnCopy:          return MpcHardwareAction::Copy;
-        case kBtnJogPress:      return MpcHardwareAction::JogPress;
-        default:                return MpcHardwareAction::UnmappedButton;
+        case kBtnCopy:            return MpcHardwareAction::Copy;
+        case kBtnJogPress:        return MpcHardwareAction::JogPress;
+        case kBtnTouchStripTouch: return MpcHardwareAction::TouchStripTouch;
+        default:                  return MpcHardwareAction::UnmappedButton;
     }
 }
 
@@ -190,6 +191,38 @@ float AkaiMpcController::computeSixteenLevelVelocity(int padIndex)
 {
     const int idx = juce::jlimit(0, MpcPadSampler::numPads - 1, padIndex);
     return (float)(idx + 1) / (float)MpcPadSampler::numPads; // 0.0625 .. 1.0
+}
+
+float AkaiMpcController::computeSixteenLevelTuneSemitones(int padIndex)
+{
+    const int idx = juce::jlimit(0, MpcPadSampler::numPads - 1, padIndex);
+    return (float)(idx - 7); // -7 .. +8 semitones (Pad 8 / index 7 = 0 st center)
+}
+
+float AkaiMpcController::computeSixteenLevelDecayMs(int padIndex)
+{
+    const int idx = juce::jlimit(0, MpcPadSampler::numPads - 1, padIndex);
+    const float t = (float)idx / (float)(MpcPadSampler::numPads - 1);
+    return 25.0f * std::pow(80.0f, t); // 25 ms .. 2000 ms logarithmic ramp
+}
+
+float AkaiMpcController::computeSixteenLevelFilterCutoffHz(int padIndex)
+{
+    const int idx = juce::jlimit(0, MpcPadSampler::numPads - 1, padIndex);
+    const float t = (float)idx / (float)(MpcPadSampler::numPads - 1);
+    return 220.0f * std::pow(20000.0f / 220.0f, t); // 220 Hz .. 20000 Hz logarithmic ramp
+}
+
+juce::String AkaiMpcController::getSixteenLevelModeName(MpcSixteenLevelMode mode)
+{
+    switch (mode)
+    {
+        case MpcSixteenLevelMode::Velocity: return "Velocity";
+        case MpcSixteenLevelMode::Tune:     return "Tune";
+        case MpcSixteenLevelMode::Decay:    return "Decay";
+        case MpcSixteenLevelMode::Filter:   return "Filter";
+        default:                            return "Velocity";
+    }
 }
 
 bool AkaiMpcController::isDualColorButtonLed(int buttonNote)
@@ -256,16 +289,31 @@ MpcPadRgb AkaiMpcController::computeRestingPadRgb(int padIndex, const MpcLedSurf
 
     if (state.isSixteenLevel)
     {
-        // Smooth 16-step velocity ramp across pads 0..15 tinted with the locked pad's source hue
+        // Smooth 16-step ramp across pads 0..15 tinted by 16-Level mode (or locked pad source for Velocity)
         const int srcIdx = juce::jlimit(0, MpcPadSampler::numPads - 1, state.sixteenLevelPadIndex);
         const bool srcHasCustom = state.padHasCustomSample[(size_t)srcIdx];
         const auto srcType = state.padSourceTypes[(size_t)srcIdx];
 
         MpcPadRgb peak { 127, 68, 12 }; // Warm MPC amber default
-        if (srcHasCustom && srcType == MpcPadSourceType::SampleFile)
-            peak = { 16, 116, 127 };    // Cyan for WAV sample
-        else if (srcHasCustom && srcType == MpcPadSourceType::Instrument)
-            peak = { 112, 42, 127 };    // Violet for instrument zone
+        if (state.sixteenLevelMode == MpcSixteenLevelMode::Velocity)
+        {
+            if (srcHasCustom && srcType == MpcPadSourceType::SampleFile)
+                peak = { 16, 116, 127 };    // Cyan for WAV sample
+            else if (srcHasCustom && srcType == MpcPadSourceType::Instrument)
+                peak = { 112, 42, 127 };    // Violet for instrument zone
+        }
+        else if (state.sixteenLevelMode == MpcSixteenLevelMode::Tune)
+        {
+            peak = (idx == 7) ? MpcPadRgb { 127, 127, 127 } : MpcPadRgb { 34, 124, 72 }; // Emerald + white center
+        }
+        else if (state.sixteenLevelMode == MpcSixteenLevelMode::Decay)
+        {
+            peak = { 127, 48, 22 }; // Warm coral/orange for Decay
+        }
+        else if (state.sixteenLevelMode == MpcSixteenLevelMode::Filter)
+        {
+            peak = { 24, 92, 127 }; // Electric cyan-blue for Filter
+        }
 
         const float scale = 0.14f + 0.86f * computeSixteenLevelVelocity(idx);
         return {
@@ -274,6 +322,9 @@ MpcPadRgb AkaiMpcController::computeRestingPadRgb(int padIndex, const MpcLedSurf
             clamp7Bit((int)std::round((float)peak.b * scale))
         };
     }
+
+    if (state.padMuted[(size_t)idx])
+        return { 18, 4, 4 }; // Dim muted pad indicator
 
     const bool selected = (state.selectedPadIndex == idx);
     const bool hasCustom = state.padHasCustomSample[(size_t)idx];
@@ -584,15 +635,16 @@ uint8_t AkaiMpcController::computeRestingButtonLedForState(int buttonNote, const
         case kBtnPlay:         return s.isPlaying ? kLedFull : kLedDim;
         case kBtnStop:         return s.isPlaying ? kLedDim : kLedFull;
         case kBtnRecord:       return s.isRecording ? kLedFull : kLedDim;
-        case kBtnOverdub:      return s.isRecording ? kLedFull : kLedDim;
-        case kBtnFullLevel:    return (s.isFullLevel && !s.isSixteenLevel) ? kLedFull : kLedDim;
+        case kBtnOverdub:      return s.isOverdubbing ? kLedFull : kLedDim;
+        case kBtnFullLevel:    return (s.isFullLevel && !(s.isSixteenLevel && s.sixteenLevelMode == MpcSixteenLevelMode::Velocity)) ? kLedFull : kLedDim;
         case kBtnSixteenLevel: return s.isSixteenLevel ? kLedFull : kLedDim;
         case kBtnBankA:        return (s.activeBank == 0) ? kLedFull : kLedDim;
         case kBtnBankB:        return (s.activeBank == 1) ? kLedFull : kLedDim;
         case kBtnBankC:        return (s.activeBank == 2) ? kLedFull : kLedDim;
         case kBtnBankD:        return (s.activeBank == 3) ? kLedFull : kLedDim;
         case kBtnShift:        return s.isShiftHeld ? kLedFull : kLedDim;
-        case kBtnNoteRepeat:   return s.isNoteRepeatHeld ? kLedFull : kLedDim;
+        case kBtnNoteRepeat:   return (s.isNoteRepeatHeld || s.isNoteRepeatLatched) ? kLedFull : kLedDim;
+        case kBtnQuantize:     return encodeButtonLedState(kBtnQuantize, s.isQuantizeEnabled, false);
         default:               return encodeButtonLedState(buttonNote, false, false);
     }
 }

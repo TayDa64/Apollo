@@ -42,6 +42,17 @@ public:
         {
             juce::ignoreUnused(midiNote, velocity);
         }
+        /** Fired when sample-accurate Note Repeat or swung Timing Correct records exact-beat notes. */
+        virtual void mpcPadNotesBatchRecorded(const std::vector<mmg::MpcRecordedNoteEvent>& events,
+                                              bool startNewTransaction)
+        {
+            juce::ignoreUnused(events, startNewTransaction);
+        }
+        /** Fired when Shift+Quantize applies MPC Timing Correct to active track notes. */
+        virtual void mpcQuantizeTrackRequested(mmg::MpcNoteRepeatDivision division, double swingPercent)
+        {
+            juce::ignoreUnused(division, swingPercent);
+        }
         /** Fired for status bar feedback if desired. */
         virtual void mpcPadStatusMessage(const juce::String& message)
         {
@@ -84,9 +95,11 @@ public:
     void resized() override;
     void visibilityChanged() override;
     void mouseDown(const juce::MouseEvent& event) override;
+    void mouseUp(const juce::MouseEvent& event) override;
     void mouseMove(const juce::MouseEvent& event) override;
     void mouseExit(const juce::MouseEvent& event) override;
     bool keyPressed(const juce::KeyPress& key) override;
+    bool keyStateChanged(bool isKeyDown) override;
 
     //==========================================================================
     // FileDragAndDropTarget overrides
@@ -110,10 +123,12 @@ private:
     // Internal helpers
     int getPadIndexAt(juce::Point<int> point) const;
     void selectPad(int padIndex);
-    void triggerPadFromUI(int padIndex, float velocity);
+    void triggerPadFromUI(int padIndex, float velocity, bool autoReleaseTrackNote = false);
+    void releasePadFromUI(int padIndex);
     void showPadContextMenu(int padIndex, juce::Point<int> screenPos);
     void browseAndLoadSampleForPad(int padIndex);
     void browseAndLoadXpmKit();
+    void browseAndExportXpmKit();
     void loadXpmKitFile(const juce::File& xpmFile);
     void loadSampleFileForPad(int padIndex, const juce::File& file);
     void loadCatalogInstrumentForPad(int padIndex, const juce::String& instrumentId, const juce::String& displayName);
@@ -128,6 +143,9 @@ private:
     void syncHardwareLeds(bool forceFullRefresh = false);
     void updateToggleStyles();
     void setStatusText(const juce::String& text);
+    void setRecordOverdubState(bool recActive, bool ovrActive, const juce::String& statusMsg);
+    bool isRecordingOrOverdubbing() const { return stepRecordEnabled || overdubEnabled; }
+    void releaseAnyReleasedQwertyKeys();
     bool isNumLockOff() const;
     void installNumpadKeyboardHook();
     void removeNumpadKeyboardHook();
@@ -147,12 +165,26 @@ private:
     juce::TextButton qwertyToggle { "Keys" };
     juce::TextButton fullLevelToggle { "Full" };
     juce::TextButton stepRecToggle { "Rec" };
+    juce::TextButton overdubToggle { "Ovr" };
+
+    // Performance row (Note Repeat, Division, Swing, Gate, 16-Level Mode, Quantize/TC)
+    juce::TextButton noteRepeatToggle { "NR" };
+    juce::ComboBox noteRepeatDivCombo;
+    juce::ComboBox swingCombo;
+    juce::TextButton sixteenLevelModeButton { "16L" };
+    juce::TextButton quantizeToggle { "TC" };
 
     // Selected-pad inspector controls
     juce::TextButton loadSampleButton { "Sample..." };
     juce::TextButton keyLearnButton { "Key Learn" };
     juce::TextButton midiLearnButton { "MIDI Learn" };
     juce::TextButton clearPadButton { "Clear" };
+
+    // Selected-pad voice & chop controls (Choke Group, One-Shot/Gate, Poly/Mono, Reverse)
+    juce::ComboBox padMuteGroupCombo;
+    juce::TextButton padPlayModeButton { "1-Shot" };
+    juce::TextButton padPolyModeButton { "Poly" };
+    juce::TextButton padReverseButton { "Rev" };
 
     juce::Slider padVolumeSlider;
     juce::Slider padPanSlider;
@@ -170,20 +202,28 @@ private:
     std::array<juce::Rectangle<int>, mmg::MpcPadSampler::numPads> padBounds;
     std::array<float, mmg::MpcPadSampler::numPads> padFlash { {} };
     std::array<bool, mmg::MpcPadSampler::numPads> uiTriggeredLedFlash { {} };
+    std::array<bool, mmg::MpcPadSampler::numPads> numpadPadHeld { {} };
+    std::array<int, mmg::MpcPadSampler::numPads> qwertyHeldKeyCodes { {} };
     juce::Rectangle<int> padGridBounds;
     juce::Rectangle<int> inspectorBounds;
 
     int selectedPadIndex = 0;
     int hoveredPadIndex = -1;
+    int mouseHeldPadIndex = -1;
     int keyLearnPadIndex = -1;
     int midiLearnPadIndex = -1;
     int activeBankIndex = 0; // 0=A, 1=B, 2=C, 3=D
     int sixteenLevelPadIndex = 0;
+    mmg::MpcSixteenLevelMode sixteenLevelMode = mmg::MpcSixteenLevelMode::Velocity;
+    int cachedNoteRepeatDivIndex = static_cast<int>(mmg::MpcNoteRepeatDivision::Sixteenth);
+    bool cachedNoteRepeatActive = false;
+    bool cachedQuantizeEnabled = false;
 
     bool qwertyEnabled = true;
     bool fullLevelEnabled = true;
     bool sixteenLevelEnabled = false;
     bool stepRecordEnabled = false;
+    bool overdubEnabled = false;
     bool cachedNumLockOff = false;
 
     // Drag-and-drop visual state

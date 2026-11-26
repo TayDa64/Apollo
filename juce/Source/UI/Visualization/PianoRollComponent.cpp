@@ -613,7 +613,7 @@ void PianoRollComponent::insertNoteAtPlayhead(int noteNumber,
     if (!audioEngine.isPlaying() && advancePlayheadWhenStopped)
     {
         playheadPosition = (startBeat + stepBeats) * secondsPerBeat;
-        audioEngine.setPlaybackPosition(playheadPosition);
+        audioEngine.setPlaybackPosition(playheadPosition, false);
         listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, playheadPosition);
 
         // Keep newly stepped notes in view as recording extends past bar 1
@@ -627,6 +627,115 @@ void PianoRollComponent::insertNoteAtPlayhead(int noteNumber,
             }
         }
     }
+    repaint();
+}
+
+void PianoRollComponent::insertRecordedNotesBatch(const std::vector<mmg::MpcRecordedNoteEvent>& events,
+                                                  const juce::String& transactionName,
+                                                  bool startNewTransaction)
+{
+    if (projectState == nullptr || events.empty())
+        return;
+
+    const int targetTrack = juce::jmax(0, getActiveEditTrackIndex());
+    bool beganFirst = false;
+    if (startNewTransaction)
+    {
+        projectState->getUndoManager().beginNewTransaction(transactionName);
+        beganFirst = true;
+    }
+
+    double maxStoppedAdvanceBeat = -1.0;
+    for (size_t i = 0; i < events.size(); ++i)
+    {
+        const auto& ev = events[i];
+        if (ev.startsNewUndoTransaction && !(beganFirst && i == 0))
+            projectState->getUndoManager().beginNewTransaction(transactionName);
+
+        // Intentionally bypass snapBeatsToGrid() to preserve exact swung / 1/32..1/64T Note Repeat timing
+        const double exactStartBeats = juce::jmax(0.0, ev.startBeats);
+        const double exactLenBeats = juce::jmax(1.0 / 96.0, ev.lengthBeats);
+        projectState->addNote(juce::jlimit(0, 127, ev.midiNote),
+                              exactStartBeats,
+                              exactLenBeats,
+                              juce::jlimit(1, 127, ev.velocity),
+                              targetTrack);
+
+        if (ev.fromStoppedClock)
+        {
+            const double stepBeats = mmg::MpcNoteRepeatEngine::getDivisionBeats(
+                audioEngine.getMpcNoteRepeatEngine().getDivision());
+            maxStoppedAdvanceBeat = juce::jmax(maxStoppedAdvanceBeat, exactStartBeats + juce::jmax(stepBeats, exactLenBeats));
+        }
+    }
+
+    if (maxStoppedAdvanceBeat >= 0.0 && !audioEngine.isPlaying())
+    {
+        const double secondsPerBeat = getSecondsPerBeat();
+        if (secondsPerBeat > 0.0)
+        {
+            playheadPosition = maxStoppedAdvanceBeat * secondsPerBeat;
+            audioEngine.setPlaybackPosition(playheadPosition, false);
+            listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, playheadPosition);
+
+            if (!embeddedMode && getWidth() > getEffectiveKeyWidth() + 40)
+            {
+                const float px = timeToX(playheadPosition);
+                if (px > (float)getWidth() - 36.0f)
+                {
+                    const double visibleSeconds = (double)(getWidth() - getEffectiveKeyWidth()) / (100.0 * (double)hZoom);
+                    scrollX = juce::jmax(0.0, playheadPosition - visibleSeconds * 0.25);
+                }
+            }
+        }
+    }
+
+    repaint();
+}
+
+void PianoRollComponent::quantizeActiveTrackNotes(mmg::MpcNoteRepeatDivision division, double swingPercent)
+{
+    if (projectState == nullptr)
+        return;
+
+    auto notesNode = projectState->getState().getChildWithName(Project::IDs::NOTES);
+    if (!notesNode.isValid())
+        return;
+
+    const int targetTrack = juce::jmax(0, getActiveEditTrackIndex());
+    juce::Array<juce::ValueTree> targets;
+
+    if (!selectedNotes.isEmpty())
+    {
+        for (const auto& sel : selectedNotes)
+        {
+            if (sel.isValid() && sel.isAChildOf(notesNode))
+                targets.add(sel);
+        }
+    }
+    else
+    {
+        for (int i = 0; i < notesNode.getNumChildren(); ++i)
+        {
+            auto child = notesNode.getChild(i);
+            if (child.hasType(Project::IDs::NOTE) && (int)child.getProperty(Project::IDs::channel) == targetTrack)
+                targets.add(child);
+        }
+    }
+
+    if (targets.isEmpty())
+        return;
+
+    projectState->getUndoManager().beginNewTransaction("MPC Timing Correct");
+    for (auto& node : targets)
+    {
+        const double rawStart = (double)node.getProperty(Project::IDs::start, 0.0);
+        const int noteNum = (int)node.getProperty(Project::IDs::noteNumber, 60);
+        const double quantized = mmg::MpcNoteRepeatEngine::quantizeBeatWithSwing(rawStart, division, swingPercent);
+        if (std::abs(quantized - rawStart) > 1.0e-6)
+            projectState->moveNote(node, quantized, noteNum);
+    }
+
     repaint();
 }
 

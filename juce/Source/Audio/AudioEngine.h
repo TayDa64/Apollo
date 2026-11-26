@@ -21,6 +21,7 @@
 #include "Processors/TonalBalanceEQProcessor.h"
 #include "ExpansionInstrumentLoader.h"
 #include "MpcPadSampler.h"
+#include "MpcNoteRepeatEngine.h"
 #include "AkaiMpcController.h"
 #include "SamplerInstrument.h"
 #include "SF2Instrument.h"
@@ -211,8 +212,8 @@ public:
     /** Get current playback position in seconds */
     double getPlaybackPosition() const;
     
-    /** Set playback position in seconds */
-    void setPlaybackPosition(double positionSeconds);
+    /** Set playback position in seconds (pass silenceVoices=false for step-record playhead advance). */
+    void setPlaybackPosition(double positionSeconds, bool silenceVoices = true);
     
     /** Get total duration of loaded MIDI in seconds */
     double getTotalDuration() const;
@@ -269,15 +270,33 @@ public:
     MpcPadSampler& getMpcPadSampler() { return mpcPadSampler; }
     const MpcPadSampler& getMpcPadSampler() const { return mpcPadSampler; }
 
+    MpcNoteRepeatEngine& getMpcNoteRepeatEngine() { return mpcNoteRepeatEngine; }
+    const MpcNoteRepeatEngine& getMpcNoteRepeatEngine() const { return mpcNoteRepeatEngine; }
+
+    juce::AudioFormatManager& getAudioFormatManager() { return formatManager; }
+
     bool loadMpcPadSample(int padIndex,
                           const juce::File& audioFile,
                           const juce::String& customName = {},
                           int customRootNote = -1);
+    bool loadMpcPadSharedSample(int padIndex,
+                                std::shared_ptr<const MpcPadSampleData> sharedSample,
+                                int64_t sliceStartSample = 0,
+                                int64_t sliceEndSample = 0,
+                                const juce::String& customName = {},
+                                int customRootNote = -1);
     bool loadMpcPadInstrument(int padIndex, const juce::String& instrumentId);
     MpcXpmLoadResult loadMpcPadXpmKit(const juce::File& xpmFile);
 
-    /** Trigger a pad (0..15). Plays its custom sample if loaded, otherwise triggers fallbackAudioTrackIndex. */
-    void triggerMpcPad(int padIndex, float velocity = 0.9f, int fallbackAudioTrackIndex = -1);
+    /** Trigger a pad (0..15). Plays its custom sample if loaded, otherwise triggers fallbackAudioTrackIndex.
+        When Note Repeat is active, registers the held pad with MpcNoteRepeatEngine. */
+    void triggerMpcPad(int padIndex,
+                       float velocity = 0.9f,
+                       int fallbackAudioTrackIndex = -1,
+                       bool autoReleaseTrackNote = false);
+
+    /** Release a pad (0..15) from UI mouseUp / ten-key numpad keyUp / Note Repeat release. */
+    void releaseMpcPad(int padIndex, int fallbackAudioTrackIndex = -1);
 
     /** Active audio track index (0..15) for auditioning TrackNote pads & unmapped hardware MIDI input. */
     void setMpcPadMidiTrack(int audioTrackIndex) { mpcPadMidiTrack.store(audioTrackIndex); }
@@ -313,6 +332,24 @@ public:
     bool isMpcSixteenLevelEnabled() const { return mpcSixteenLevelEnabled.load(); }
     int getMpcSixteenLevelPadIndex() const { return mpcSixteenLevelPadIndex.load(); }
 
+    void setMpcSixteenLevelMode(MpcSixteenLevelMode mode)
+    {
+        mpcSixteenLevelMode.store(juce::jlimit(0, 3, static_cast<int>(mode)));
+    }
+    MpcSixteenLevelMode getMpcSixteenLevelMode() const
+    {
+        return static_cast<MpcSixteenLevelMode>(juce::jlimit(0, 3, mpcSixteenLevelMode.load()));
+    }
+
+    /** Compute resolved source pad, MIDI note, velocity, and voice override under current 16-Level / Full Level / Bank state. */
+    void resolveMpcPadPerformanceParams(int physicalPadIndex,
+                                        float rawVelocity,
+                                        int& outSourcePadIndex,
+                                        int& outResolvedMidiNote,
+                                        float& outEffectiveVelocity,
+                                        MpcVoiceOverride& outVoiceOverride,
+                                        bool& outUseSixteenLevelVelocity) const;
+
     void setMpcPadBank(int bankIndex) { mpcPadBank.store(juce::jlimit(0, 3, bankIndex)); }
     int getMpcPadBank() const { return mpcPadBank.load(); }
     bool isMpcShiftHeld() const { return mpcShiftHeld.load(); }
@@ -320,7 +357,8 @@ public:
     void syncMpcHardwareLeds(int selectedPadIndex,
                              bool stepRecordEnabled,
                              int midiLearnPadIndex,
-                             bool forceFullRefresh = false);
+                             bool forceFullRefresh = false,
+                             bool overdubEnabled = false);
     void flashMpcHardwarePad(int padIndex, float velocity, bool active);
     void stopAllLiveNotes();
 
@@ -384,8 +422,9 @@ public:
         void discardPendingMidiAndSilence();
         void renderNextBlock(juce::AudioBuffer<float>& outputBuffer, int startSample, int numSamples);
         
-        void noteOn(int note, float velocity);
-        void noteOff(int note);
+        void noteOn(int note, float velocity, int sampleOffset = 0);
+        void noteOff(int note, int sampleOffset = 0);
+        void chokeNote(int note, int sampleOffset = 0);
         void handleProgramChange(int programNumber, int bankNumber = 0);
         
         // Load a sample file (WAV, AIFF, etc.) - legacy simple sample loading
@@ -695,23 +734,34 @@ private:
     // Expansion instruments
     ExpansionInstrumentLoader expansionLoader;
 
-    // MPC 16-Pad Sampler & Hardware MIDI Input / Akai MPC Controller state
+    // MPC 16-Pad Sampler, Sample-Accurate Note Repeat & Akai MPC Controller state
     MpcPadSampler mpcPadSampler;
+    MpcNoteRepeatEngine mpcNoteRepeatEngine;
     AkaiMpcController mpcController;
     std::atomic<int> mpcPadMidiTrack { 0 };
     std::atomic<int> mpcPadPlaybackTrack { -1 };
     std::atomic<bool> midiLearnActive { false };
     std::atomic<bool> mpcFullLevelEnabled { true };
     std::atomic<bool> mpcSixteenLevelEnabled { false };
+    std::atomic<int> mpcSixteenLevelMode { static_cast<int>(MpcSixteenLevelMode::Velocity) };
     std::atomic<int> mpcSixteenLevelPadIndex { 0 };
     std::atomic<int> mpcPadBank { 0 }; // 0=A, 1=B, 2=C, 3=D
     std::atomic<bool> mpcShiftHeld { false };
     std::atomic<bool> mpcNoteRepeatHeld { false };
+    std::atomic<bool> mpcTouchStripTouched { false };
+    std::atomic<bool> mpcTouchStripSeenTouchEvent { false };
     std::array<int, MpcPadSampler::numPads> activeMpcPadTrackNotes {};
     std::array<int, MpcPadSampler::numPads> activeMpcPadTrackIndices {};
     std::array<int, MpcPadSampler::numPads> activeMpcPadSourceIndices {};
+    std::array<int, MpcPadSampler::numPads> lastMpcPadTrackNotes {};
+    std::array<int, MpcPadSampler::numPads> lastMpcPadTrackIndices {};
+    std::array<int, MpcPadSampler::numPads> lastMpcPadSourceIndices {};
+    std::array<uint32_t, MpcPadSampler::numPads> activeMpcPadAutoReleaseTokens {};
     mutable juce::CriticalSection midiInputLock;
     juce::String selectedMidiInputId; // "" = all devices, "none" = off, otherwise device identifier
+
+    void chokeMpcTrackPadsLocked(int triggeredSourcePad, int triggeredPhysicalPad, int sampleOffset = 0);
+    void ensureBlankMidiSeededForRecording();
     
     // Tracks
     std::vector<std::unique_ptr<Track>> tracks;

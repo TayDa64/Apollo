@@ -144,6 +144,15 @@ public:
     /** Insert a note into the active track at the current playhead (quantized to grid). */
     void insertNoteAtPlayhead(int noteNumber, int velocity, double lengthBeats = 0.25, bool advancePlayheadWhenStopped = true);
 
+    /** Insert a batch of recorded notes directly at their exact beat positions (bypassing visual grid snap)
+        so swung and 1/32..1/64T Note Repeat rolls record accurately and group into one Undo transaction. */
+    void insertRecordedNotesBatch(const std::vector<mmg::MpcRecordedNoteEvent>& events,
+                                  const juce::String& transactionName = "MPC Note Repeat",
+                                  bool startNewTransaction = true);
+
+    /** Apply MPC Timing Correct (sharing Note Repeat division & Swing%) to selected or active-track notes. */
+    void quantizeActiveTrackNotes(mmg::MpcNoteRepeatDivision division, double swingPercent);
+
     //==============================================================================
     // Drum mode (labels keys with drum names)
     void setDrumMode(bool enabled);

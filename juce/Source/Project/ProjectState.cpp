@@ -9,6 +9,7 @@
 */
 
 #include "ProjectState.h"
+#include <map>
 
 namespace Project
 {
@@ -467,6 +468,101 @@ namespace Project
                         destDir = soundfontsDir;
                     
                     child.setProperty(IDs::path, copyAndRelativize(srcFile.getFullPathName(), destDir), nullptr);
+                }
+            }
+        }
+
+        // Collect unique MPC_PADS sample files into <project>_files/audio/samples/ and relativize them
+        auto mpcPadsNode = projectTree.getChildWithName(IDs::MPC_PADS);
+        if (mpcPadsNode.isValid())
+        {
+            auto samplesDir = audioDir.getChildFile("samples");
+            bool samplesDirCreated = false;
+            std::map<juce::String, juce::String> collectedCanonicalToRel;
+            std::map<juce::String, juce::String> destNameToCanonical;
+
+            auto makeCanonKey = [](const juce::File& f) -> juce::String
+            {
+                auto target = f.isSymbolicLink() ? f.getLinkedTarget() : f;
+                auto p = target.getFullPathName().replaceCharacter('\\', '/');
+               #if JUCE_WINDOWS || JUCE_MAC
+                p = p.toLowerCase();
+               #endif
+                return p;
+            };
+
+            const juce::File prevProjectDir = (currentFile != juce::File())
+                ? currentFile.getParentDirectory()
+                : projectDir;
+
+            for (auto child : mpcPadsNode)
+            {
+                if (!child.hasType(IDs::PAD))
+                    continue;
+
+                const juce::String samplePathStr = child.getProperty(IDs::samplePath).toString().trim();
+                if (samplePathStr.isEmpty())
+                    continue;
+
+                juce::File srcFile;
+                if (juce::File::isAbsolutePath(samplePathStr))
+                {
+                    srcFile = juce::File(samplePathStr);
+                }
+                else
+                {
+                    srcFile = projectDir.getChildFile(samplePathStr);
+                    if (!srcFile.existsAsFile() && prevProjectDir != projectDir)
+                        srcFile = prevProjectDir.getChildFile(samplePathStr);
+                }
+
+                if (!srcFile.existsAsFile())
+                    continue;
+
+                const juce::String canonKey = makeCanonKey(srcFile);
+                if (auto it = collectedCanonicalToRel.find(canonKey); it != collectedCanonicalToRel.end())
+                {
+                    child.setProperty(IDs::samplePath, it->second, nullptr);
+                    continue;
+                }
+
+                if (!samplesDirCreated)
+                {
+                    samplesDir.createDirectory();
+                    samplesDirCreated = true;
+                }
+
+                // Resolve destination filename without clobbering a distinct file of the same leaf name
+                const juce::String baseStem = srcFile.getFileNameWithoutExtension();
+                const juce::String ext = srcFile.getFileExtension();
+                juce::File destFile = samplesDir.getChildFile(srcFile.getFileName());
+                int suffix = 1;
+                while (true)
+                {
+                    const juce::String destKey = destFile.getFileName().toLowerCase();
+                    auto usedIt = destNameToCanonical.find(destKey);
+                    if (usedIt == destNameToCanonical.end() || usedIt->second == canonKey)
+                        break;
+                    destFile = samplesDir.getChildFile(baseStem + "_" + juce::String(suffix++) + ext);
+                }
+
+                bool ok = false;
+                if (makeCanonKey(destFile) == canonKey)
+                {
+                    ok = true;
+                }
+                else if (srcFile.copyFileTo(destFile))
+                {
+                    ok = true;
+                    ++filesCopied;
+                }
+
+                if (ok)
+                {
+                    const juce::String relPath = destFile.getRelativePathFrom(projectDir).replaceCharacter('\\', '/');
+                    collectedCanonicalToRel.emplace(canonKey, relPath);
+                    destNameToCanonical.emplace(destFile.getFileName().toLowerCase(), canonKey);
+                    child.setProperty(IDs::samplePath, relPath, nullptr);
                 }
             }
         }

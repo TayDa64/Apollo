@@ -42,6 +42,15 @@ enum class MpcHardwareModel
 };
 
 //==============================================================================
+enum class MpcSixteenLevelMode
+{
+    Velocity = 0,   // Pad 0..15 -> 1/16 .. 16/16 velocity
+    Tune     = 1,   // Pad 0..15 -> chromatic pitch spread (-7 .. +8 semitones)
+    Decay    = 2,   // Pad 0..15 -> tight (25 ms) .. open (2000 ms) decay
+    Filter   = 3    // Pad 0..15 -> warm LPF (220 Hz) .. wide open (20000 Hz)
+};
+
+//==============================================================================
 enum class MpcHardwareAction
 {
     None = 0,
@@ -59,8 +68,8 @@ enum class MpcHardwareAction
     Shift,          // Ch1 Note 49
     Undo,           // Ch1 Note 67 (Shift+Undo = Redo)
     Erase,          // Ch1 Note 9  (Clear selected pad; Shift+Erase = All Notes Off)
-    NoteRepeat,     // Ch1 Note 11
-    Quantize,       // Ch1 Note 12
+    NoteRepeat,     // Ch1 Note 11 (Shift+NoteRepeat = Latch)
+    Quantize,       // Ch1 Note 12 (Timing Correct sharing Swing%)
     TrackSelect,    // Ch1 Note 13 (Next track; Shift+Track = Prev track)
     ProgramSelect,  // Ch1 Note 14 (Cycle Bank A..D; Shift+Prog = Load .XPM)
     PadMute,        // Ch1 Note 4  (Mute active track; Shift+PadMute = Solo)
@@ -70,6 +79,8 @@ enum class MpcHardwareAction
     Copy,           // Ch1 Note 122
     JogPress,       // Ch1 Note 111 (Jog wheel push: toggle MPC Pad Deck)
     JogWheelDelta,  // Ch1 CC 100  (relative delta: +N CW, -N CCW)
+    TouchStripTouch,// Ch1 Note 78 (MPC Studio Mk2 touch strip finger touch on/off)
+    TouchStripValue,// Ch1 CC 33   (MPC Studio Mk2 touch strip position 0..127)
     UnmappedButton  // Any other Ch1 hardware button (acknowledged visually, never plays synth)
 };
 
@@ -96,16 +107,21 @@ struct MpcLedSurfaceState
 {
     std::array<MpcPadSourceType, MpcPadSampler::numPads> padSourceTypes {};
     std::array<bool, MpcPadSampler::numPads> padHasCustomSample {};
+    std::array<bool, MpcPadSampler::numPads> padMuted {};
     int selectedPadIndex = 0;
     int midiLearnPadIndex = -1;
     int activeBank = 0; // 0=A, 1=B, 2=C, 3=D
     bool isPlaying = false;
     bool isRecording = false;
+    bool isOverdubbing = false;
     bool isFullLevel = true;
     bool isSixteenLevel = false;
+    MpcSixteenLevelMode sixteenLevelMode = MpcSixteenLevelMode::Velocity;
     int sixteenLevelPadIndex = 0;
     bool isShiftHeld = false;
     bool isNoteRepeatHeld = false;
+    bool isNoteRepeatLatched = false;
+    bool isQuantizeEnabled = false;
 };
 
 //==============================================================================
@@ -131,6 +147,7 @@ public:
     static constexpr int kBtnUndo          = 67;
     static constexpr int kBtnLocate        = 70;
     static constexpr int kBtnRecord        = 73;
+    static constexpr int kBtnTouchStripTouch = 78; // MPC Studio Mk2 touch strip finger touch
     static constexpr int kBtnOverdub       = 80;
     static constexpr int kBtnStop          = 81;
     static constexpr int kBtnPlay          = 82;
@@ -138,6 +155,7 @@ public:
     static constexpr int kBtnJogPress      = 111; // Push encoder switch (no LED)
     static constexpr int kBtnCopy          = 122;
 
+    static constexpr int kCcTouchStripValue = 33;  // MPC Studio Mk2 touch strip CC (0..127)
     static constexpr int kCcJogWheel       = 100;
 
     // Single-color button LED brightness states (Channel 1 CC value)
@@ -185,6 +203,18 @@ public:
     /** Velocity scalar (1/16 .. 1.0) for 16-Level Velocity mode on padIndex (0..15). */
     static float computeSixteenLevelVelocity(int padIndex);
 
+    /** Semitone offset (-7 .. +8 st, 0 st at pad 7) for 16-Level Tune mode on padIndex (0..15). */
+    static float computeSixteenLevelTuneSemitones(int padIndex);
+
+    /** Percussive decay duration (25 ms .. 2000 ms) for 16-Level Decay mode on padIndex (0..15). */
+    static float computeSixteenLevelDecayMs(int padIndex);
+
+    /** Low-pass filter cutoff (220 Hz .. 20000 Hz) for 16-Level Filter mode on padIndex (0..15). */
+    static float computeSixteenLevelFilterCutoffHz(int padIndex);
+
+    /** Human-readable label for a 16-Level mode ("Velocity", "Tune", "Decay", "Filter"). */
+    static juce::String getSixteenLevelModeName(MpcSixteenLevelMode mode);
+
     /** Returns true if buttonNote addresses a dual-color (Red/White) LED on MPC Studio Mk2. */
     static bool isDualColorButtonLed(int buttonNote);
 
@@ -200,6 +230,7 @@ public:
     /** Compute resting and hit-flash RGB colors (7-bit 0..127) for a pad. */
     static MpcPadRgb computeRestingPadRgb(int padIndex, const MpcLedSurfaceState& state);
     static MpcPadRgb computeHitPadRgb(int padIndex, const MpcLedSurfaceState& state, float velocity);
+    static uint8_t computeRestingButtonLedForState(int buttonNote, const MpcLedSurfaceState& state);
 
     static const std::array<int, 23>& getKnownButtonLedNumbers();
 
@@ -242,7 +273,6 @@ private:
     void sendAllLedsLocked();
     void turnOffAllLedsLocked();
     uint8_t computeRestingButtonLedLocked(int buttonNote) const;
-    static uint8_t computeRestingButtonLedForState(int buttonNote, const MpcLedSurfaceState& state);
 
     mutable juce::CriticalSection outputLock;
     std::unique_ptr<juce::MidiOutput> midiOutput;
