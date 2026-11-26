@@ -72,11 +72,20 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     waveform->setDisplayMode(WaveformComponent::DisplayMode::Filled);
     addChildComponent(*waveform);
     
-    // Create spectrum analyzer
+    // Create Tonal Balance Control 3-inspired Spectrum & Corrective EQ suite
     spectrum = std::make_unique<SpectrumComponent>();
     spectrum->setDisplayMode(SpectrumComponent::DisplayMode::Glow);
     spectrum->setFrequencyScale(SpectrumComponent::FrequencyScale::Logarithmic);
+    spectrum->setEQProcessor(&audioEngine.getTonalBalanceEQ());
+    spectrum->setPopOutCallback([this]() {
+        listeners.call(&Listener::spectrumPopOutRequested);
+    });
     addChildComponent(*spectrum);
+
+    spectrumPoppedOutLabel.setFont(juce::Font(13.0f));
+    spectrumPoppedOutLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+    spectrumPoppedOutLabel.setJustificationType(juce::Justification::centred);
+    addChildComponent(spectrumPoppedOutLabel);
     
     // Create recent files panel
     recentFiles = std::make_unique<RecentFilesPanel>(appState, audioEngine);
@@ -503,8 +512,9 @@ void VisualizationPanel::resized()
     }
     if (waveform)
         waveform->setBounds(contentArea);
-    if (spectrum)
+    if (spectrum && !spectrumPoppedOut)
         spectrum->setBounds(contentArea);
+    spectrumPoppedOutLabel.setBounds(contentArea);
     if (recentFiles)
         recentFiles->setBounds(contentArea);
 
@@ -653,6 +663,32 @@ void VisualizationPanel::setOutputDirectory(const juce::File& directory)
 {
     if (recentFiles)
         recentFiles->setOutputDirectory(directory);
+    if (spectrum && directory.isDirectory())
+        spectrum->setCustomCurvesDirectory(directory.getChildFile("tonal_curves"));
+}
+
+void VisualizationPanel::setSpectrumPoppedOut(bool poppedOut)
+{
+    if (spectrumPoppedOut == poppedOut || spectrum == nullptr)
+        return;
+
+    spectrumPoppedOut = poppedOut;
+    if (poppedOut)
+    {
+        removeChildComponent(spectrum.get());
+        spectrum->setPoppedOutState(true);
+        spectrum->setVisible(true);
+    }
+    else
+    {
+        addChildComponent(*spectrum);
+        spectrum->setPoppedOutState(false);
+        spectrum->setVisible(currentTab == 3);
+    }
+
+    spectrumPoppedOutLabel.setVisible(spectrumPoppedOut && currentTab == 3);
+    resized();
+    repaint();
 }
 
 void VisualizationPanel::refreshRecentFiles()
@@ -671,7 +707,8 @@ void VisualizationPanel::showTab(int index)
     if (pianoRoll) pianoRoll->setVisible(currentTab == 1);
     if (mpcPadDeck) mpcPadDeck->setVisible(currentTab == 1 && mpcPadDeckVisible);
     if (waveform) waveform->setVisible(currentTab == 2);
-    if (spectrum) spectrum->setVisible(currentTab == 3);
+    if (spectrum && !spectrumPoppedOut) spectrum->setVisible(currentTab == 3);
+    spectrumPoppedOutLabel.setVisible(spectrumPoppedOut && currentTab == 3);
     if (recentFiles) recentFiles->setVisible(currentTab == 4);
     
     // Sync track count, active track focus, drum mode, and MPC pad routing when switching to Piano Roll
@@ -702,7 +739,7 @@ void VisualizationPanel::showTab(int index)
             infoLabel.setText("Real-time waveform", juce::dontSendNotification);
             break;
         case 3:
-            infoLabel.setText("Spectrum analyzer", juce::dontSendNotification);
+            infoLabel.setText("Tonal Balance & Dynamic EQ", juce::dontSendNotification);
             break;
         case 4:
             infoLabel.setText("", juce::dontSendNotification);
@@ -727,6 +764,8 @@ void VisualizationPanel::setGenre(const juce::String& genre)
     auto newTheme = GenreTheme::getThemeForGenre(genre);
     themeManager.transitionTo(newTheme, 0.5f);
     updateTheme();
+    if (spectrum)
+        spectrum->setGenreHint(genre);
     
     DBG("VisualizationPanel: Set genre theme to " << newTheme.name);
 }
@@ -812,7 +851,11 @@ void VisualizationPanel::audioSamplesReady(const float* leftSamples,
     if (waveform)
         waveform->pushSamples(leftSamples, rightSamples, numSamples);
     if (spectrum)
+    {
+        spectrum->setSampleRate(audioEngine.getSampleRate());
+        spectrum->setDirectVocalTrackRms(audioEngine.getDirectVocalTrackRms());
         spectrum->pushSamples(leftSamples, rightSamples, numSamples);
+    }
 }
 
 //==============================================================================

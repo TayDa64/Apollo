@@ -125,6 +125,7 @@ public:
     void trackInstrumentSelected(int trackIndex, const juce::String& instrumentId) override;
     void trackLoadSF2Requested(int trackIndex) override;
     void trackLoadSFZRequested(int trackIndex) override;
+    void spectrumPopOutRequested() override;
     
     //==============================================================================
     // GenreSelector::Listener
@@ -250,6 +251,8 @@ private:
     std::unique_ptr<ControlsWindow> controlsWindow;
     std::unique_ptr<FloatingToolWindow> masteringWindow;  // Mastering Suite floating window
     std::unique_ptr<MasteringSuitePanel> masteringSuitePanel;
+    std::unique_ptr<FloatingToolWindow> spectrumWindow;   // Spectrum / Tonal Balance floating window
+    bool spectrumPoppedOut = false;
     
     // Bottom panel visibility state (for FX Chain and Mixer)
     bool bottomPanelVisible = false;

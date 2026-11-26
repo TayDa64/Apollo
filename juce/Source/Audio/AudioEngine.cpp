@@ -186,6 +186,7 @@ struct DefaultSynthVoice : public juce::SynthesiserVoice
 AudioEngine::Track::Track(int id, const juce::String& name, juce::AudioFormatManager& formatMgr)
     : id(id), name(name), formatManager(formatMgr)
 {
+    setName(name);
     // Setup simple sine synth as fallback
     simpleSynth.clearVoices();
     for (int i = 0; i < 8; ++i)
@@ -1188,8 +1189,9 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     audioTransportSource.prepareToPlay(samplesPerBlockExpected, sampleRate);
     audioResamplingSource.prepareToPlay(samplesPerBlockExpected, sampleRate);
     
-    // Prepare Mixer
+    // Prepare Mixer & Tonal Balance live bus EQ
     mixerGraph.prepareToPlay(sampleRate, samplesPerBlockExpected);
+    tonalBalanceEQ.prepare(sampleRate, samplesPerBlockExpected);
     
     // Prepare Tracks
     const juce::ScopedLock sl(tracksLock);
@@ -1208,6 +1210,7 @@ void AudioEngine::releaseResources()
     audioTransportSource.releaseResources();
     midiPlayer.releaseResources();
     mixerGraph.releaseResources();
+    tonalBalanceEQ.reset();
     mpcPadSampler.releaseResources();
     DBG("AudioEngine::releaseResources");
 }
@@ -1359,6 +1362,7 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         for (auto& track : tracks)
             if (track->isSoloed()) { anySolo = true; break; }
             
+        float vocalRmsSqSum = 0.0f;
         for (auto& track : tracks)
         {
             if (anySolo && !track->isSoloed())
@@ -1369,7 +1373,17 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
             }
                 
             track->renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples);
+            if (!track->isMuted() && track->isVocalTrackHint())
+            {
+                const float r = track->getRmsLevel();
+                vocalRmsSqSum += r * r;
+            }
         }
+        directVocalTrackRms.store(std::sqrt(vocalRmsSqSum), std::memory_order_relaxed);
+    }
+    else
+    {
+        directVocalTrackRms.store(0.0f, std::memory_order_relaxed);
     }
 
     // Always render MPC 16-Pad Sampler so live pad hits & finger-drumming work
@@ -1403,6 +1417,11 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         }
     }
     
+    // Apply live Tonal Balance 6-band Parametric + Dynamic EQ on the playback bus
+    // (skip when dry test tone is active so hardware calibration tone stays unaltered)
+    if (!testToneEnabled.load())
+        tonalBalanceEQ.processBlock(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples);
+
     // Apply master output gain / mute + transparent stereo-linked peak limiter
     // (smooth gain reduction prevents harsh clipping without static waveshaper fuzz)
     {

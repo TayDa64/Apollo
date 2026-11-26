@@ -1473,6 +1473,7 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
             case 5: return bottomPanelVisible && currentBottomTool == 5;
             case 6: return controlsWindow != nullptr && controlsWindow->isVisible();
             case 7: return masteringWindow != nullptr && masteringWindow->isVisible();
+            case 8: return spectrumPoppedOut && spectrumWindow != nullptr && spectrumWindow->isVisible();
             default: return false;
         }
     });
@@ -1571,6 +1572,15 @@ MainComponent::~MainComponent()
     expansionsWindow.reset();
     controlsWindow.reset();
     masteringWindow.reset();
+    if (spectrumWindow)
+    {
+        spectrumWindow->setVisible(false);
+        spectrumWindow->clearContentComponent();
+        spectrumWindow.reset();
+    }
+    if (spectrumPoppedOut && visualizationPanel)
+        visualizationPanel->setSpectrumPoppedOut(false);
+    spectrumPoppedOut = false;
     
     // Send graceful shutdown to Python server before cleaning up
     stopPythonServer();
@@ -2334,6 +2344,66 @@ void MainComponent::showToolWindow(int toolId)
             masteringWindow->present(940, 700, this);
             break;
         }
+
+        case 8: // Spectrum / Tonal Balance - standalone floating window
+        {
+            if (!visualizationPanel || visualizationPanel->getSpectrumComponent() == nullptr)
+                break;
+
+            if (spectrumPoppedOut && spectrumWindow && spectrumWindow->isVisible())
+            {
+                spectrumWindow->toFront(true);
+                break;
+            }
+
+            visualizationPanel->setSpectrumPoppedOut(true);
+            spectrumPoppedOut = true;
+
+            if (!spectrumWindow)
+            {
+                spectrumWindow = std::make_unique<FloatingToolWindow>(
+                    "Apollo Spectrum — Tonal Balance Control",
+                    AppColours::background,
+                    visualizationPanel->getSpectrumComponent());
+
+                juce::Component::SafePointer<MainComponent> safeThis(this);
+                spectrumWindow->onWindowClosed = [safeThis]() {
+                    if (safeThis == nullptr)
+                        return;
+                    if (safeThis->spectrumWindow)
+                        safeThis->spectrumWindow->clearContentComponent();
+                    safeThis->spectrumPoppedOut = false;
+                    if (safeThis->visualizationPanel)
+                        safeThis->visualizationPanel->setSpectrumPoppedOut(false);
+                };
+            }
+            else
+            {
+                spectrumWindow->setContentNonOwned(visualizationPanel->getSpectrumComponent(), false);
+            }
+
+            spectrumWindow->present(1080, 640, this);
+            break;
+        }
+    }
+}
+
+void MainComponent::spectrumPopOutRequested()
+{
+    if (spectrumPoppedOut)
+    {
+        if (spectrumWindow)
+        {
+            spectrumWindow->setVisible(false);
+            spectrumWindow->clearContentComponent();
+        }
+        spectrumPoppedOut = false;
+        if (visualizationPanel)
+            visualizationPanel->setSpectrumPoppedOut(false);
+    }
+    else
+    {
+        showToolWindow(8);
     }
 }
 

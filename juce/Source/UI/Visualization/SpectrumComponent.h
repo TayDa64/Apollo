@@ -2,11 +2,25 @@
   ==============================================================================
 
     SpectrumComponent.h
-    
-    Real-time FFT spectrum analyzer visualization.
-    Displays frequency content with smooth animation and genre-themed colors.
-    
-    Phase 7: Waveform & Spectrum Visualization
+
+    Tonal Balance Control 3-inspired Spectrum & Mixing Analysis Suite for Apollo.
+
+    Key Technical Features:
+    - Spectral Balance vs Curated Genre Target Curves (Fine 31-band 1/3-oct,
+      Broad 4-band TBC view, and Classic 64-band FFT mode)
+    - Target Blender (morph smoothly between Target A and Target B, 0..100%)
+    - Built-in 6-Band Parametric + Dynamic EQ with direct interactive canvas
+      nodes, live dynamic excursion curve, Band Inspector, and Auto-Match
+    - Enhanced Real-Time Metering Dock:
+      * Vocal Balance (Mid-band vocal formant DSP + direct vocal stem RMS)
+      * Dynamics Meter (Full-band & Low-End Crest Factor, Punch vs Density)
+      * Stereo Width (4-band spectral M/S width map + Phase Correlation)
+    - Reference Workflow:
+      * Capture custom target curves from live Apollo project
+      * Import & profile offline audio reference files (WAV/MP3/FLAC/AIFF/OGG)
+      * Profile external system audio (Spotify, YouTube, browser) via native
+        Windows WASAPI Loopback
+      * Pop-out standalone floating window support
 
   ==============================================================================
 */
@@ -15,178 +29,220 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_audio_basics/juce_audio_basics.h>
-#include <juce_dsp/juce_dsp.h>
 #include "GenreTheme.h"
+#include "../../Audio/TonalBalanceAnalyzer.h"
+#include "../../Audio/Processors/TonalBalanceEQProcessor.h"
+#include "../../Audio/WasapiLoopbackCapture.h"
+#include <array>
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <vector>
 
-//==============================================================================
-/**
-    Real-time spectrum analyzer component.
-    
-    Features:
-    - FFT-based frequency analysis
-    - Genre-aware color theming with frequency gradients
-    - Multiple display modes (bars, line, filled)
-    - Smooth animation with configurable decay
-    - Peak hold indicators
-    - Logarithmic or linear frequency scale
-    
-    Performance:
-    - Uses JUCE DSP FFT for efficient processing
-    - Lock-free sample input from audio thread
-    - Renders at 60fps with minimal CPU
-*/
 class SpectrumComponent : public juce::Component,
                           private juce::Timer
 {
 public:
     //==========================================================================
-    /** FFT order determines resolution (2^order samples) */
-    static constexpr int fftOrder = 11;  // 2048 samples
-    static constexpr int fftSize = 1 << fftOrder;
-    
-    //==========================================================================
-    /** Display modes for the spectrum */
+    // Legacy compatibility enums (preserved for existing callers)
     enum class DisplayMode
     {
-        Bars,           // Classic bar graph
-        Line,           // Smooth line
-        Filled,         // Filled curve
-        Glow            // Bars with glow effect
+        Bars,
+        Line,
+        Filled,
+        Glow
     };
-    
-    /** Frequency scale modes */
+
     enum class FrequencyScale
     {
-        Linear,         // Linear frequency distribution
-        Logarithmic     // Log scale (more like human hearing)
+        Linear,
+        Logarithmic
     };
-    
+
+    // TBC3-inspired primary view modes
+    enum class BalanceViewMode
+    {
+        Fine = 0,     // 31-band 1/3-octave spline vs target corridor
+        Broad = 1,    // 4-band TBC broad zones (Low / Low-Mid / High-Mid / High)
+        Classic = 2   // Classic 64-band glowing FFT bars + target & EQ overlay
+    };
+
+    enum class InputSource
+    {
+        ApolloMix = 0,
+        ExternalSystemAudio = 1
+    };
+
     //==========================================================================
     SpectrumComponent();
     ~SpectrumComponent() override;
-    
+
     //==========================================================================
-    /** Push audio samples for analysis (call from audio thread) */
+    // Audio input (called from audio thread)
     void pushSamples(const float* samples, int numSamples);
-    
-    /** Push stereo audio samples (averages L+R) */
     void pushSamples(const float* leftSamples, const float* rightSamples, int numSamples);
-    
-    /** Clear spectrum data */
     void clear();
-    
+
+    void setSampleRate(double sampleRate);
+    void setDirectVocalTrackRms(float rmsLinear);
+
     //==========================================================================
-    // Visual settings
-    
-    /** Set the display mode */
+    // Engine & workspace bindings
+    void setEQProcessor(Audio::TonalBalanceEQProcessor* eqProcessor);
+    void setCustomCurvesDirectory(const juce::File& directory);
+    void setGenreHint(const juce::String& genreName);
+
+    void setPopOutCallback(std::function<void()> callback) { popOutCallback = std::move(callback); }
+    void setPoppedOutState(bool isPoppedOut);
+
+    // Legacy setters preserved for compatibility
     void setDisplayMode(DisplayMode mode);
-    DisplayMode getDisplayMode() const { return displayMode; }
-    
-    /** Set the frequency scale */
+    DisplayMode getDisplayMode() const { return legacyDisplayMode; }
     void setFrequencyScale(FrequencyScale scale);
     FrequencyScale getFrequencyScale() const { return frequencyScale; }
-    
-    /** Set the genre theme for coloring */
     void setTheme(const GenreTheme& theme);
-    
-    /** Set smoothing factor (0.0 = no smoothing, 1.0 = infinite smoothing) */
-    void setSmoothing(float smoothing);
-    
-    /** Set decay rate for bars (higher = slower decay) */
-    void setDecayRate(float rate);
-    
-    /** Enable/disable peak hold indicators */
     void setPeakHoldEnabled(bool enabled);
     bool isPeakHoldEnabled() const { return peakHoldEnabled; }
-    
-    /** Set number of display bands */
-    void setNumBands(int bands);
-    int getNumBands() const { return numBands; }
-    
+
     //==========================================================================
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void mouseDown(const juce::MouseEvent& e) override;
+    void mouseDrag(const juce::MouseEvent& e) override;
+    void mouseUp(const juce::MouseEvent& e) override;
+    void mouseMove(const juce::MouseEvent& e) override;
+    void mouseExit(const juce::MouseEvent& e) override;
+    void mouseDoubleClick(const juce::MouseEvent& e) override;
+    void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override;
 
 private:
     //==========================================================================
     void timerCallback() override;
-    
-    // FFT processing
-    void processFFT();
-    float getFrequencyForBin(int bin) const;
-    int getBinForFrequency(float frequency) const;
-    float getMagnitudeForFrequencyRange(float lowFreq, float highFreq) const;
-    
-    // Drawing helpers
-    void drawBackground(juce::Graphics& g);
-    void drawFrequencyLabels(juce::Graphics& g);
-    void drawSpectrumBars(juce::Graphics& g);
-    void drawSpectrumLine(juce::Graphics& g);
-    void drawSpectrumFilled(juce::Graphics& g);
-    void drawSpectrumGlow(juce::Graphics& g);
-    void drawPeakHold(juce::Graphics& g);
-    
-    // Utility
-    juce::Colour getColourForBand(int band) const;
-    float getFrequencyForBand(int band) const;
-    
+
+    // Target curve management
+    void reloadTargetCurves(const juce::String& selectCurveIdA = {},
+                            const juce::String& selectCurveIdB = {});
+    void rebuildActiveBlendedTarget();
+    void setBalanceViewMode(BalanceViewMode mode);
+    void setInputSource(InputSource source);
+    void toggleLiveCapture();
+    void importReferenceAudioFile();
+    void applyAutoMatchEQ();
+
+    // EQ inspector sync
+    void selectEQBand(int bandIndex);
+    void syncInspectorFromSelectedBand();
+    void updateEQHeaderButtons();
+
+    // Coordinate mapping for Spectrum + EQ canvas (20 Hz .. 20 kHz, -15 dB .. +15 dB)
+    float freqToCanvasX(float freqHz) const;
+    float canvasXToFreq(float x) const;
+    float relativeDbToCanvasY(float db) const;
+    float canvasYToRelativeDb(float y) const;
+    int hitTestEQNode(juce::Point<float> pt) const;
+    static juce::Colour getBandColour(int bandIndex);
+
+    // Rendering helpers
+    void drawCanvasBackground(juce::Graphics& g, const juce::Rectangle<float>& area) const;
+    void drawFineTargetAndSpectrum(juce::Graphics& g, const juce::Rectangle<float>& area) const;
+    void drawBroadTargetAndSpectrum(juce::Graphics& g, const juce::Rectangle<float>& area) const;
+    void drawClassicSpectrum(juce::Graphics& g, const juce::Rectangle<float>& area) const;
+    void drawEQOverlay(juce::Graphics& g, const juce::Rectangle<float>& area) const;
+    void drawHoverReadout(juce::Graphics& g, const juce::Rectangle<float>& area) const;
+    void drawMeteringDock(juce::Graphics& g, const juce::Rectangle<float>& area) const;
+    void drawVocalBalanceCard(juce::Graphics& g, const juce::Rectangle<float>& card) const;
+    void drawDynamicsCard(juce::Graphics& g, const juce::Rectangle<float>& card) const;
+    void drawStereoWidthCard(juce::Graphics& g, const juce::Rectangle<float>& card) const;
+    void drawInspectorBackground(juce::Graphics& g, const juce::Rectangle<float>& area) const;
+
     //==========================================================================
-    // FFT processor
-    juce::dsp::FFT forwardFFT;
-    juce::dsp::WindowingFunction<float> window;
-    
-    // Input buffer (ring buffer for audio thread)
-    std::array<float, fftSize * 2> fifo;
-    std::array<float, fftSize * 2> fftData;
-    int fifoIndex = 0;
-    std::atomic<bool> nextFFTBlockReady { false };
-    
-    // Output data
-    std::vector<float> spectrumData;      // Current smoothed levels
-    std::vector<float> rawSpectrumData;   // Raw FFT output
-    std::vector<float> peakHoldData;      // Peak hold levels
-    std::vector<int> peakHoldCountdown;   // Frames until peak decay
-    
-    // Settings
-    DisplayMode displayMode = DisplayMode::Glow;
+    // Core DSP & Capture
+    Audio::TonalBalanceAnalyzer analyzer;
+    Audio::TonalBalanceEQProcessor* eqProcessor = nullptr;
+    Audio::WasapiLoopbackCapture loopbackCapture;
+    std::atomic<double> apolloSampleRate { 44100.0 };
+    std::atomic<int> inputSourceAtomic { static_cast<int>(InputSource::ApolloMix) };
+
+    // Target Curves & Blender state
+    juce::File customCurvesDir;
+    std::vector<Audio::TonalTargetCurve> allCurves;
+    int targetAIndex = 0;
+    int targetBIndex = 1;
+    float targetBlendMix = 0.0f;
+    bool userPinnedTargetA = false;
+    Audio::TonalTargetCurve activeTargetCurve;
+
+    // Visual state
+    BalanceViewMode viewMode = BalanceViewMode::Fine;
+    DisplayMode legacyDisplayMode = DisplayMode::Glow;
     FrequencyScale frequencyScale = FrequencyScale::Logarithmic;
     GenreTheme theme = GenreTheme::defaultTheme();
-    float smoothingFactor = 0.7f;
-    float decayRate = 0.92f;
     bool peakHoldEnabled = true;
-    int numBands = 64;
-    
-    // Audio info
-    double currentSampleRate = 44100.0;
-    
-    // Peak hold timing
-    static constexpr int peakHoldFrames = 30;  // ~0.5 sec at 60fps
-    static constexpr float peakDecayRate = 0.95f;
-    
+    bool poppedOut = false;
+    std::function<void()> popOutCallback;
+
+    // Layout rects
+    juce::Rectangle<int> canvasBounds;
+    juce::Rectangle<int> inspectorBounds;
+    juce::Rectangle<int> meterDockBounds;
+
+    // Interactive EQ canvas state
+    int selectedBandIndex = 0;
+    int draggingBandIndex = -1;
+    int hoveredBandIndex = -1;
+    bool mouseInCanvas = false;
+    juce::Point<float> lastMousePos;
+    bool syncingInspector = false;
+
+    // Async reference import state
+    std::unique_ptr<juce::FileChooser> importFileChooser;
+    juce::ThreadPool referenceImportPool { 1 };
+    juce::String transientStatusText;
+    int transientStatusFrames = 0;
+
     //==========================================================================
-    // Production-grade envelope follower parameters
-    // Attack: fast response to transients (~5ms)
-    // Release: smooth decay (~300ms)
-    static constexpr float defaultAttackMs = 5.0f;
-    static constexpr float defaultReleaseMs = 300.0f;
-    float attackCoeff = 0.0f;   // Calculated from attack time
-    float releaseCoeff = 0.0f;  // Calculated from release time
-    
-    // Noise floor gate - prevents flickering on silent frequencies
-    static constexpr float noiseFloorDb = -80.0f;
-    static constexpr float gateThreshold = 0.00001f;  // ~-100dB linear
-    
-    // Multi-frame averaging for smoother display
-    static constexpr int averagingFrames = 3;
-    std::vector<std::vector<float>> averagingBuffer;
-    int averagingIndex = 0;
-    
-    // Envelope state per band (for attack/release ballistics)
-    std::vector<float> envelopeState;
-    
-    void calculateBallistics(double sampleRate, float attackMs, float releaseMs);
-    float applyEnvelope(float current, float target, int bandIndex);
-    
+    // Top Toolbar Row 1 Controls (View + Target Blender + Averaging + Pop Out)
+    juce::TextButton fineViewBtn { "Fine" };
+    juce::TextButton broadViewBtn { "Broad" };
+    juce::TextButton classicViewBtn { "Classic" };
+
+    juce::ComboBox targetACombo;
+    juce::Slider targetBlendSlider;
+    juce::Label blendPercentLabel;
+    juce::ComboBox targetBCombo;
+
+    juce::ComboBox averagingCombo;
+    juce::TextButton resetAvgBtn { "Rst" };
+    juce::TextButton popOutBtn { "Pop Out" };
+
+    // Top Toolbar Row 2 Controls (Source + Reference Workflow + EQ Master)
+    juce::TextButton sourceApolloBtn { "Apollo Mix" };
+    juce::TextButton sourceExternalBtn { "External Audio" };
+    juce::Label sourceStatusLabel;
+
+    juce::TextButton captureRefBtn { "Capture Curve" };
+    juce::TextButton importRefBtn { "Import Ref..." };
+
+    juce::TextButton eqEnableBtn { "EQ On" };
+    juce::TextButton autoMatchBtn { "Auto-Match" };
+    juce::TextButton resetEqBtn { "Reset EQ" };
+
+    // Bottom EQ Band Inspector Strip Controls
+    std::array<juce::TextButton, Audio::TonalBalanceEQProcessor::numBands> bandSelectBtns;
+    juce::ToggleButton bandEnabledToggle { "On" };
+    juce::ComboBox bandTypeCombo;
+    juce::Label bandFreqLabel { {}, "Freq" };
+    juce::Slider bandFreqSlider;
+    juce::Label bandGainLabel { {}, "Gain" };
+    juce::Slider bandGainSlider;
+    juce::Label bandQLabel { {}, "Q" };
+    juce::Slider bandQSlider;
+    juce::TextButton bandDynToggle { "Dyn" };
+    juce::Label bandThreshLabel { {}, "Thr" };
+    juce::Slider bandThreshSlider;
+    juce::Label bandRangeLabel { {}, "Rng" };
+    juce::Slider bandRangeSlider;
+    juce::Label bandDynReadoutLabel;
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SpectrumComponent)
 };
-

@@ -18,6 +18,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "MidiPlayer.h"
 #include "MixerGraph.h"
+#include "Processors/TonalBalanceEQProcessor.h"
 #include "ExpansionInstrumentLoader.h"
 #include "MpcPadSampler.h"
 #include "AkaiMpcController.h"
@@ -230,6 +231,13 @@ public:
     /** Get the MixerGraph for UI access */
     Audio::MixerGraph& getMixerGraph() { return mixerGraph; }
 
+    /** Get the live playback bus 6-band Parametric + Dynamic EQ (Tonal Balance suite). */
+    Audio::TonalBalanceEQProcessor& getTonalBalanceEQ() { return tonalBalanceEQ; }
+    const Audio::TonalBalanceEQProcessor& getTonalBalanceEQ() const { return tonalBalanceEQ; }
+
+    /** Direct RMS of any active vocal/lead track in live MIDI mix (0.0 when unavailable). */
+    float getDirectVocalTrackRms() const { return directVocalTrackRms.load(std::memory_order_relaxed); }
+
     /** Master output gain (0.0 to 1.5, default 1.0) and mute (applies to WAV and MIDI playback). */
     void setMasterGain(float gain) { masterGain.store(juce::jlimit(0.0f, 1.5f, gain)); }
     float getMasterGain() const { return masterGain.load(); }
@@ -427,7 +435,16 @@ public:
         
         int getId() const { return id; }
         juce::String getName() const { return name; }
-        void setName(const juce::String& newName) { name = newName; }
+        void setName(const juce::String& newName)
+        {
+            name = newName;
+            const auto lower = newName.toLowerCase();
+            vocalTrackHint.store(lower.contains("vocal") || lower.contains("vox")
+                                 || lower.contains("voice") || lower.contains("sing")
+                                 || lower.contains("lead"),
+                                 std::memory_order_relaxed);
+        }
+        bool isVocalTrackHint() const { return vocalTrackHint.load(std::memory_order_relaxed); }
 
         struct DefaultSynthState
         {
@@ -480,6 +497,7 @@ public:
         std::atomic<float> pan { 0.0f };
         std::atomic<bool> muted { false };
         std::atomic<bool> soloed { false };
+        std::atomic<bool> vocalTrackHint { false };
         
         // Level metering (written on audio thread, read on UI thread)
         std::atomic<float> rmsLevel { 0.0f };
@@ -669,8 +687,10 @@ private:
     std::shared_ptr<std::atomic<bool>> aliveToken { std::make_shared<std::atomic<bool>>(true) };
     std::thread defaultGmPreloadThread;
     
-    // Mixer
+    // Mixer & Live Tonal Balance Parametric/Dynamic EQ
     Audio::MixerGraph mixerGraph;
+    Audio::TonalBalanceEQProcessor tonalBalanceEQ;
+    std::atomic<float> directVocalTrackRms { 0.0f };
     
     // Expansion instruments
     ExpansionInstrumentLoader expansionLoader;

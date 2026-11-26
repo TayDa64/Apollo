@@ -147,6 +147,12 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/Audio/Processors/PanProcessor.h
     Source/Audio/Processors/MSProcessor.cpp
     Source/Audio/Processors/MSProcessor.h
+    Source/Audio/Processors/TonalBalanceEQProcessor.cpp
+    Source/Audio/Processors/TonalBalanceEQProcessor.h
+    Source/Audio/TonalBalanceAnalyzer.cpp
+    Source/Audio/TonalBalanceAnalyzer.h
+    Source/Audio/WasapiLoopbackCapture.cpp
+    Source/Audio/WasapiLoopbackCapture.h
     Source/Audio/MixerGraph.cpp
     Source/Audio/MixerGraph.h
 
@@ -325,6 +331,7 @@ if(WIN32)
         ws2_32      # Winsock for OSC
         winmm       # Windows Multimedia
         version     # Version info
+        ole32       # COM / WASAPI Loopback
     )
     
 elseif(APPLE)
@@ -415,6 +422,53 @@ if(WIN32)
         target_compile_options(ApolloMpcHardwareTests PRIVATE /utf-8)
     endif()
     target_link_libraries(ApolloMpcHardwareTests PRIVATE winmm)
+endif()
+
+# ==============================================================================
+# Headless C++ Unit Tests (Tonal Balance DSP, Dynamic EQ, Target Blender, WASAPI)
+# ==============================================================================
+juce_add_console_app(ApolloTonalBalanceTests
+    PRODUCT_NAME "ApolloTonalBalanceTests"
+)
+
+target_sources(ApolloTonalBalanceTests PRIVATE
+    tests/TonalBalanceTests.cpp
+    Source/Audio/Processors/TonalBalanceEQProcessor.cpp
+    Source/Audio/Processors/TonalBalanceEQProcessor.h
+    Source/Audio/TonalBalanceAnalyzer.cpp
+    Source/Audio/TonalBalanceAnalyzer.h
+    Source/Audio/WasapiLoopbackCapture.cpp
+    Source/Audio/WasapiLoopbackCapture.h
+)
+
+target_include_directories(ApolloTonalBalanceTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_link_libraries(ApolloTonalBalanceTests PRIVATE
+    juce::juce_core
+    juce::juce_data_structures
+    juce::juce_events
+    juce::juce_audio_basics
+    juce::juce_audio_formats
+    juce::juce_dsp
+    PUBLIC
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)
+
+target_compile_definitions(ApolloTonalBalanceTests PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_DIRECT2D=0
+)
+
+if(WIN32)
+    target_compile_definitions(ApolloTonalBalanceTests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        target_compile_options(ApolloTonalBalanceTests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(ApolloTonalBalanceTests PRIVATE ole32)
 endif()
 
 # ==============================================================================

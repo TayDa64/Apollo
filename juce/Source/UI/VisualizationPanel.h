@@ -105,6 +105,11 @@ public:
 
     /** Reload persisted MPC pad assignments after loading/creating a project. */
     void refreshMpcPadsFromProjectState();
+
+    /** Access the Spectrum / Tonal Balance suite component for pop-out floating window docking. */
+    SpectrumComponent* getSpectrumComponent() { return spectrum.get(); }
+    void setSpectrumPoppedOut(bool poppedOut);
+    bool isSpectrumPoppedOut() const { return spectrumPoppedOut; }
     
     //==============================================================================
     // Forward listener interface
@@ -118,6 +123,7 @@ public:
         virtual void trackInstrumentSelected(int trackIndex, const juce::String& instrumentId) { juce::ignoreUnused(trackIndex, instrumentId); }
         virtual void trackLoadSF2Requested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void trackLoadSFZRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
+        virtual void spectrumPopOutRequested() {}
     };
     
     void addListener(Listener* listener);
@@ -177,6 +183,8 @@ private:
     bool mpcPadDeckVisible = false;
     std::unique_ptr<WaveformComponent> waveform;
     std::unique_ptr<SpectrumComponent> spectrum;
+    bool spectrumPoppedOut = false;
+    juce::Label spectrumPoppedOutLabel { {}, "Spectrum / Tonal Balance is open in a floating window.\nClose the floating window or click Dock to return it here." };
     std::unique_ptr<RecentFilesPanel> recentFiles;
     
     // Track info label (shows hovered note info or visualization mode)

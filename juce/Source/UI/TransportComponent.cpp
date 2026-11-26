@@ -83,6 +83,7 @@ void TransportComponent::setupButtons()
         menu.addItem(6, "Controls", true, isTicked(6));
         menu.addSeparator();
         menu.addItem(7, "Mastering Suite", true, isTicked(7));  // New 8-feature mastering suite
+        menu.addItem(8, "Spectrum / Tonal Balance", true, isTicked(8));
         
         juce::Component::SafePointer<TransportComponent> safeThis(this);
         menu.showMenuAsync(juce::PopupMenu::Options()
