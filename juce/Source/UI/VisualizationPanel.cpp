@@ -282,6 +282,9 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     syncMpcPadDeckTrackContext();
     
     // Set default theme
+    // Register for Akai MPC hardware workspace controls (Main, Browse, Track Select, Undo, Jog)
+    audioEngine.addListener(this);
+
     themeManager.setTheme(GenreTheme::defaultTheme());
     updateTheme();
 }
@@ -408,6 +411,7 @@ void VisualizationPanel::refreshMpcPadsFromProjectState()
 VisualizationPanel::~VisualizationPanel()
 {
     // Unregister from audio engine
+    audioEngine.removeListener(this);
     audioEngine.removeVisualizationListener(this);
     
     if (arrangementView)
@@ -885,6 +889,134 @@ void VisualizationPanel::mpcPadStatusMessage(const juce::String& message)
 {
     if (currentTab == 1)
         infoLabel.setText(message, juce::dontSendNotification);
+}
+
+void VisualizationPanel::mpcHardwareActionReceived(mmg::MpcHardwareAction action, int value, bool isPressed)
+{
+    if (!isPressed)
+        return;
+
+    using Action = mmg::MpcHardwareAction;
+    switch (action)
+    {
+        case Action::Main:
+            showTab(currentTab == 1 ? 0 : 1);
+            infoLabel.setText(currentTab == 1 ? "MPC Main: Piano Roll" : "MPC Main: Arrange View", juce::dontSendNotification);
+            break;
+
+        case Action::Browse:
+            if (!audioEngine.isMpcShiftHeld())
+            {
+                showTab(4); // Files / Browser tab
+                infoLabel.setText("MPC Browse: Files", juce::dontSendNotification);
+            }
+            break;
+
+        case Action::TrackSelect:
+        {
+            const int trackCount = arrangementView ? arrangementView->getTrackList().getTrackCount() : 0;
+            if (trackCount > 0)
+            {
+                const int cur = juce::jlimit(0, trackCount - 1, selectedTrackIndex);
+                const int dir = audioEngine.isMpcShiftHeld() ? -1 : 1;
+                const int nextTrack = (cur + dir + trackCount) % trackCount;
+                arrangementView->getTrackList().selectTrack(nextTrack);
+                arrangementTrackSelected(nextTrack);
+                infoLabel.setText("MPC Track: " + juce::String(nextTrack + 1) + "/" + juce::String(trackCount),
+                                  juce::dontSendNotification);
+            }
+            break;
+        }
+
+        case Action::PadMute:
+        {
+            const int trackCount = arrangementView ? arrangementView->getTrackList().getTrackCount() : 0;
+            if (trackCount > 0)
+            {
+                const int idx = juce::jlimit(0, trackCount - 1, selectedTrackIndex);
+                auto trackNode = appState.getProjectState().getTrackNode(idx);
+                if (trackNode.isValid())
+                {
+                    if (audioEngine.isMpcShiftHeld())
+                    {
+                        const bool nextSolo = !(bool)trackNode.getProperty(Project::IDs::solo, false);
+                        appState.getProjectState().setTrackSolo(idx, nextSolo);
+                        if (auto* t = audioEngine.getTrack(idx))
+                            t->setSolo(nextSolo);
+                        infoLabel.setText("MPC Track " + juce::String(idx + 1) + (nextSolo ? " Solo ON" : " Solo OFF"),
+                                          juce::dontSendNotification);
+                    }
+                    else
+                    {
+                        const bool nextMute = !(bool)trackNode.getProperty(Project::IDs::mute, false);
+                        appState.getProjectState().setTrackMute(idx, nextMute);
+                        if (auto* t = audioEngine.getTrack(idx))
+                            t->setMute(nextMute);
+                        infoLabel.setText("MPC Track " + juce::String(idx + 1) + (nextMute ? " Muted" : " Unmuted"),
+                                          juce::dontSendNotification);
+                    }
+                }
+            }
+            break;
+        }
+
+        case Action::Locate:
+            infoLabel.setText("MPC Locate: 0.00s", juce::dontSendNotification);
+            break;
+
+        case Action::JogPress:
+        {
+            if (audioEngine.isMpcShiftHeld())
+            {
+                if (audioEngine.isPlaying())
+                    audioEngine.pause();
+                else
+                    audioEngine.play();
+                infoLabel.setText(audioEngine.isPlaying() ? "MPC Play" : "MPC Pause", juce::dontSendNotification);
+            }
+            else
+            {
+                if (currentTab != 1)
+                    showTab(1);
+                const bool nextVisible = !mpcPadDeckVisible;
+                if (pianoRoll)
+                    pianoRoll->setPadDeckVisible(nextVisible);
+                pianoRollPadDeckToggled(nextVisible);
+                infoLabel.setText(nextVisible ? "MPC Pad Deck: Open" : "MPC Pad Deck: Hidden",
+                                  juce::dontSendNotification);
+            }
+            break;
+        }
+
+        case Action::Undo:
+            if (audioEngine.isMpcShiftHeld())
+            {
+                appState.getProjectState().redo();
+                infoLabel.setText("MPC Redo", juce::dontSendNotification);
+            }
+            else
+            {
+                appState.getProjectState().undo();
+                infoLabel.setText("MPC Undo", juce::dontSendNotification);
+            }
+            break;
+
+        case Action::JogWheelDelta:
+        {
+            const double stepSec = 0.5 * (double)value;
+            const double curPos = audioEngine.getPlaybackPosition();
+            const double totalLen = audioEngine.getTotalDuration();
+            const double nextPos = (totalLen > 0.0)
+                ? juce::jlimit(0.0, totalLen, curPos + stepSec)
+                : juce::jmax(0.0, curPos + stepSec);
+            audioEngine.setPlaybackPosition(nextPos);
+            infoLabel.setText("MPC Jog: " + juce::String(nextPos, 2) + "s", juce::dontSendNotification);
+            break;
+        }
+
+        default:
+            break;
+    }
 }
 
 void VisualizationPanel::arrangementTrackSelected(int trackIndex)

@@ -126,6 +126,8 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/Audio/ExpansionInstrumentLoader.h
     Source/Audio/MpcPadSampler.cpp
     Source/Audio/MpcPadSampler.h
+    Source/Audio/AkaiMpcController.cpp
+    Source/Audio/AkaiMpcController.h
     Source/Audio/SamplerInstrument.cpp
     Source/Audio/SamplerInstrument.h
     
@@ -367,6 +369,53 @@ install(TARGETS MultimodalMusicGen
     RUNTIME DESTINATION bin
     BUNDLE DESTINATION .
 )
+
+# ==============================================================================
+# Headless C++ Unit Tests (MPC Hardware Protocol & Ten-Key Numpad Mapping)
+# ==============================================================================
+juce_add_console_app(ApolloMpcHardwareTests
+    PRODUCT_NAME "ApolloMpcHardwareTests"
+)
+
+target_sources(ApolloMpcHardwareTests PRIVATE
+    tests/MpcHardwareAndNumpadTests.cpp
+    Source/Audio/AkaiMpcController.cpp
+    Source/Audio/AkaiMpcController.h
+    Source/Audio/MpcPadSampler.cpp
+    Source/Audio/MpcPadSampler.h
+    Source/Audio/ExpansionInstrumentLoader.cpp
+    Source/Audio/ExpansionInstrumentLoader.h
+)
+
+target_include_directories(ApolloMpcHardwareTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_link_libraries(ApolloMpcHardwareTests PRIVATE
+    juce::juce_core
+    juce::juce_data_structures
+    juce::juce_events
+    juce::juce_audio_basics
+    juce::juce_audio_devices
+    juce::juce_audio_formats
+    PUBLIC
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)
+
+target_compile_definitions(ApolloMpcHardwareTests PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_DIRECT2D=0
+)
+
+if(WIN32)
+    target_compile_definitions(ApolloMpcHardwareTests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        target_compile_options(ApolloMpcHardwareTests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(ApolloMpcHardwareTests PRIVATE winmm)
+endif()
 
 # ==============================================================================
 # Summary

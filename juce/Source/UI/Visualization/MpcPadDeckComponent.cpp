@@ -12,8 +12,30 @@
 #include "../Theme/ColourScheme.h"
 #include <cmath>
 
+#if JUCE_WINDOWS
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+#endif
+
 namespace
 {
+#if JUCE_WINDOWS
+MpcPadDeckComponent* gActiveMpcPadDeckForHook = nullptr;
+HHOOK gMpcNumpadKeyboardHook = nullptr;
+
+bool isTextEditorFocused()
+{
+    for (auto* c = juce::Component::getCurrentlyFocusedComponent(); c != nullptr; c = c->getParentComponent())
+    {
+        if (dynamic_cast<juce::TextEditor*>(c) != nullptr)
+            return true;
+    }
+    return false;
+}
+#endif
+
 bool isSupportedAudioPath(const juce::String& path)
 {
     const auto lower = path.toLowerCase();
@@ -32,9 +54,17 @@ juce::String formatMidiNoteShort(int midiNote)
          + "·" + juce::String(midiNote);
 }
 
-juce::String formatPadCode(int padIndex)
+juce::String formatPadCode(int padIndex, int bankIndex = 0)
 {
-    return "A" + juce::String(padIndex + 1).paddedLeft('0', 2);
+    static constexpr char kBankLetters[4] = { 'A', 'B', 'C', 'D' };
+    const char bankChar = kBankLetters[juce::jlimit(0, 3, bankIndex)];
+    return juce::String::charToString(bankChar) + juce::String(padIndex + 1).paddedLeft('0', 2);
+}
+
+juce::String formatBankLabel(int bankIndex)
+{
+    static constexpr const char* kBankLabels[4] = { "BANK A", "BANK B", "BANK C", "BANK D" };
+    return kBankLabels[juce::jlimit(0, 3, bankIndex)];
 }
 
 juce::String formatKeyBadge(int keyCode)
@@ -118,22 +148,27 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     // Routing row: QWERTY / Full Level / Step Rec toggles
     qwertyToggle.setClickingTogglesState(true);
     qwertyToggle.setToggleState(qwertyEnabled, juce::dontSendNotification);
-    qwertyToggle.setTooltip("Enable computer keyboard pad triggering (default 1234 / QWER / ASDF / ZXCV)");
+    qwertyToggle.setTooltip("Enable computer keyboard pad triggering (QWERTY 1234/QWER/ASDF/ZXCV + Ten-Key Numpad when NumLock is OFF)");
     qwertyToggle.onClick = [this]
     {
         qwertyEnabled = qwertyToggle.getToggleState();
         updateToggleStyles();
-        setStatusText(qwertyEnabled ? "QWERTY pad keys ON (1-4 / Q-R / A-F / Z-V)" : "QWERTY pad keys OFF");
+        setStatusText(qwertyEnabled
+            ? (cachedNumLockOff ? "Pad Keys ON (QWERTY + Ten-Key Numpad active)" : "Pad Keys ON (QWERTY · turn NumLock OFF for 10-Key Pads)")
+            : "Pad Keys OFF");
+        repaint();
     };
     addAndMakeVisible(qwertyToggle);
 
     fullLevelToggle.setClickingTogglesState(true);
     fullLevelToggle.setToggleState(fullLevelEnabled, juce::dontSendNotification);
-    fullLevelToggle.setTooltip("Full Level ON: consistent punchy hits (vel 115). OFF: vertical click position controls velocity");
+    fullLevelToggle.setTooltip("Full Level ON: consistent punchy hits (vel 115 / HW 127). OFF: vertical click position / pad pressure controls velocity");
     fullLevelToggle.onClick = [this]
     {
         fullLevelEnabled = fullLevelToggle.getToggleState();
+        audioEngine.setMpcFullLevelEnabled(fullLevelEnabled);
         updateToggleStyles();
+        syncHardwareLeds();
     };
     addAndMakeVisible(fullLevelToggle);
 
@@ -144,6 +179,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     {
         stepRecordEnabled = stepRecToggle.getToggleState();
         updateToggleStyles();
+        syncHardwareLeds();
         setStatusText(stepRecordEnabled ? "Pad Rec ON: pad hits stamp notes into active track" : "Pad Rec OFF: audition only");
     };
     addAndMakeVisible(stepRecToggle);
@@ -186,7 +222,8 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
             audioEngine.setMpcPadPlaybackTrack(-1);
         savePadsToProjectState();
         syncInspectorFromSelectedPad();
-        setStatusText("Reset " + formatPadCode(selectedPadIndex) + " to active track note");
+        syncHardwareLeds();
+        setStatusText("Reset " + formatPadCode(selectedPadIndex, activeBankIndex) + " to active track note");
         repaint();
     };
     addAndMakeVisible(clearPadButton);
@@ -235,10 +272,16 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     };
     addAndMakeVisible(padTuneSlider);
 
+    audioEngine.setMpcFullLevelEnabled(fullLevelEnabled);
+    audioEngine.setMpcPadBank(activeBankIndex);
+    cachedNumLockOff = isNumLockOff();
+
     refreshMidiInputSelector();
     loadPadsFromProjectState();
     syncInspectorFromSelectedPad();
     updateToggleStyles();
+    syncHardwareLeds(true);
+    installNumpadKeyboardHook();
 
     startTimerHz(30);
 }
@@ -246,6 +289,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
 MpcPadDeckComponent::~MpcPadDeckComponent()
 {
     stopTimer();
+    removeNumpadKeyboardHook();
     cancelMidiLearn();
     audioEngine.removeListener(this);
 }
@@ -388,6 +432,8 @@ void MpcPadDeckComponent::loadPadsFromProjectState()
         audioEngine.setMpcPadPlaybackTrack(savedPlaybackTrack >= 0 ? savedPlaybackTrack : activeAudioTrackIndex);
     else
         audioEngine.setMpcPadPlaybackTrack(-1);
+
+    syncHardwareLeds(true);
 }
 
 void MpcPadDeckComponent::savePadsToProjectState()
@@ -479,10 +525,6 @@ void MpcPadDeckComponent::refreshMidiInputSelector()
             targetComboId = 10 + idx;
     }
     midiInputSelector.setSelectedId(targetComboId, juce::dontSendNotification);
-
-    // Keep newly plugged USB MIDI controllers live automatically when in "All" mode
-    if (selectedId.isEmpty())
-        audioEngine.refreshMidiInputDevices();
 }
 
 void MpcPadDeckComponent::syncInspectorFromSelectedPad()
@@ -538,6 +580,124 @@ void MpcPadDeckComponent::setStatusText(const juce::String& text)
     repaint();
 }
 
+void MpcPadDeckComponent::syncHardwareLeds(bool forceFullRefresh)
+{
+    audioEngine.syncMpcHardwareLeds(selectedPadIndex, stepRecordEnabled, midiLearnPadIndex, forceFullRefresh);
+}
+
+bool MpcPadDeckComponent::isNumLockOff() const
+{
+#if JUCE_WINDOWS
+    return (GetKeyState(VK_NUMLOCK) & 0x0001) == 0;
+#else
+    return false;
+#endif
+}
+
+bool MpcPadDeckComponent::handleWindowsNumpadKeyEvent(unsigned int scanCode,
+                                                      bool isExtended,
+                                                      unsigned int virtualKey,
+                                                      bool isKeyUp,
+                                                      bool isAutoRepeat)
+{
+    if (!isShowing() || !qwertyEnabled || keyLearnPadIndex >= 0 || !isNumLockOff())
+        return false;
+
+    if (juce::Component::getCurrentlyModalComponent() != nullptr)
+        return false;
+
+#if JUCE_WINDOWS
+    if (!juce::Process::isForegroundProcess() || isTextEditorFocused())
+        return false;
+
+    // Ensure the active Win32 window and keyboard focus actually belong to our top-level
+    // JUCE window so native File Open dialogs, pop-out FX/Mixer windows, and popup menus
+    // are NEVER hijacked by the thread-local numpad hook.
+    auto* topLevel = getTopLevelComponent();
+    if (topLevel == nullptr)
+        return false;
+
+    HWND topHwnd = static_cast<HWND>(topLevel->getWindowHandle());
+    if (topHwnd == nullptr || GetActiveWindow() != topHwnd)
+        return false;
+
+    if (HWND focusedHwnd = GetFocus(); focusedHwnd != nullptr && focusedHwnd != topHwnd && !IsChild(topHwnd, focusedHwnd))
+        return false;
+
+    // Never hijack Ctrl/Alt/Win chords
+    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0
+        || (GetKeyState(VK_MENU) & 0x8000) != 0
+        || (GetKeyState(VK_LWIN) & 0x8000) != 0
+        || (GetKeyState(VK_RWIN) & 0x8000) != 0)
+    {
+        return false;
+    }
+#endif
+
+    const int padIdx = mmg::MpcPadSampler::findPadIndexForNumpadScanCode(scanCode, isExtended, virtualKey);
+    if (padIdx < 0)
+        return false;
+
+    // Allow key-up through cleanly so Windows key tracking never gets stuck
+    if (isKeyUp)
+        return false;
+
+    // Swallow OS auto-repeat silently to prevent machine-gun pad retriggers
+    if (isAutoRepeat)
+        return true;
+
+    const float vel = fullLevelEnabled ? (115.0f / 127.0f) : (98.0f / 127.0f);
+    triggerPadFromUI(padIdx, vel);
+    return true;
+}
+
+#if JUCE_WINDOWS
+static LRESULT CALLBACK mpcNumpadKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode == HC_ACTION && gActiveMpcPadDeckForHook != nullptr)
+    {
+        const auto flags = static_cast<uintptr_t>(lParam);
+        const bool isKeyUp = (flags & (uintptr_t(1) << 31)) != 0;
+        const bool isAutoRepeat = (flags & (uintptr_t(1) << 30)) != 0;
+        const bool isExtended = (flags & (uintptr_t(1) << 24)) != 0;
+        const unsigned int scanCode = static_cast<unsigned int>((flags >> 16) & 0xFFu);
+        const unsigned int vk = static_cast<unsigned int>(wParam & 0xFFFFu);
+
+        if (gActiveMpcPadDeckForHook->handleWindowsNumpadKeyEvent(scanCode, isExtended, vk, isKeyUp, isAutoRepeat))
+            return 1;
+    }
+    return CallNextHookEx(gMpcNumpadKeyboardHook, nCode, wParam, lParam);
+}
+#endif
+
+void MpcPadDeckComponent::installNumpadKeyboardHook()
+{
+#if JUCE_WINDOWS
+    if (winKeyboardHookHandle != nullptr)
+        return;
+
+    gActiveMpcPadDeckForHook = this;
+    HHOOK hook = SetWindowsHookExW(WH_KEYBOARD, &mpcNumpadKeyboardHookProc, nullptr, GetCurrentThreadId());
+    gMpcNumpadKeyboardHook = hook;
+    winKeyboardHookHandle = (void*)hook;
+#endif
+}
+
+void MpcPadDeckComponent::removeNumpadKeyboardHook()
+{
+#if JUCE_WINDOWS
+    if (winKeyboardHookHandle != nullptr)
+    {
+        UnhookWindowsHookEx((HHOOK)winKeyboardHookHandle);
+        if (gMpcNumpadKeyboardHook == (HHOOK)winKeyboardHookHandle)
+            gMpcNumpadKeyboardHook = nullptr;
+        winKeyboardHookHandle = nullptr;
+    }
+    if (gActiveMpcPadDeckForHook == this)
+        gActiveMpcPadDeckForHook = nullptr;
+#endif
+}
+
 //==============================================================================
 void MpcPadDeckComponent::beginKeyLearn(int padIndex)
 {
@@ -567,7 +727,8 @@ void MpcPadDeckComponent::beginMidiLearn(int padIndex)
     midiLearnPadIndex = padIndex;
     audioEngine.setMidiLearnActive(true);
     updateToggleStyles();
-    setStatusText("MIDI Learn " + formatPadCode(padIndex) + ": hit a hardware MIDI pad/key (Esc cancels)");
+    syncHardwareLeds();
+    setStatusText("MIDI Learn " + formatPadCode(padIndex, activeBankIndex) + ": hit a hardware MIDI pad/key (Esc cancels)");
     repaint();
 }
 
@@ -578,6 +739,7 @@ void MpcPadDeckComponent::cancelMidiLearn()
     midiLearnPadIndex = -1;
     audioEngine.setMidiLearnActive(false);
     updateToggleStyles();
+    syncHardwareLeds();
     setStatusText("MIDI Learn cancelled");
     repaint();
 }
@@ -591,6 +753,7 @@ void MpcPadDeckComponent::selectPad(int padIndex)
 
     selectedPadIndex = clamped;
     syncInspectorFromSelectedPad();
+    syncHardwareLeds();
     repaint();
 }
 
@@ -599,17 +762,27 @@ void MpcPadDeckComponent::triggerPadFromUI(int padIndex, float velocity)
     if (padIndex < 0 || padIndex >= mmg::MpcPadSampler::numPads)
         return;
 
-    const float clampedVel = juce::jlimit(0.1f, 1.0f, velocity);
-    selectPad(padIndex);
-    padFlash[(size_t)padIndex] = 1.0f;
+    const int sourcePad = sixteenLevelEnabled ? sixteenLevelPadIndex : padIndex;
+    const float effectiveVel = sixteenLevelEnabled
+        ? mmg::AkaiMpcController::computeSixteenLevelVelocity(padIndex)
+        : juce::jlimit(0.1f, 1.0f, velocity);
 
-    audioEngine.triggerMpcPad(padIndex, clampedVel, activeAudioTrackIndex);
+    if (!sixteenLevelEnabled)
+        selectPad(padIndex);
+    padFlash[(size_t)padIndex] = juce::jlimit(0.45f, 1.0f, effectiveVel);
+    uiTriggeredLedFlash[(size_t)padIndex] = true;
+
+    audioEngine.triggerMpcPad(padIndex, effectiveVel, activeAudioTrackIndex);
 
     if (stepRecordEnabled)
     {
-        const auto cfg = audioEngine.getMpcPadSampler().getPadConfig(padIndex);
-        const int midiVel = juce::jlimit(1, 127, (int)std::round(clampedVel * 127.0f));
-        listeners.call(&Listener::mpcPadNoteRecorded, cfg.midiNote, midiVel);
+        const auto cfg = audioEngine.getMpcPadSampler().getPadConfig(sourcePad);
+        const int bankOffset = mmg::AkaiMpcController::bankIndexToTransposeSemitones(activeBankIndex);
+        const int recordedNote = audioEngine.getMpcPadSampler().hasCustomSample(sourcePad)
+            ? cfg.midiNote
+            : juce::jlimit(0, 127, cfg.midiNote + bankOffset);
+        const int midiVel = juce::jlimit(1, 127, (int)std::round(effectiveVel * 127.0f));
+        listeners.call(&Listener::mpcPadNoteRecorded, recordedNote, midiVel);
     }
 
     repaint();
@@ -698,8 +871,10 @@ void MpcPadDeckComponent::hardwareMidiNoteReceived(int noteNumber, float velocit
 
         // Audition & flash the newly learned pad
         padFlash[(size_t)targetPad] = 1.0f;
+        uiTriggeredLedFlash[(size_t)targetPad] = true;
+        syncHardwareLeds();
         audioEngine.triggerMpcPad(targetPad, juce::jlimit(0.25f, 1.0f, velocity), activeAudioTrackIndex);
-        setStatusText("MIDI Learned " + formatPadCode(targetPad) + " -> " + formatMidiNoteShort(noteNumber));
+        setStatusText("MIDI Learned " + formatPadCode(targetPad, activeBankIndex) + " -> " + formatMidiNoteShort(noteNumber));
         repaint();
         return;
     }
@@ -711,30 +886,225 @@ void MpcPadDeckComponent::hardwareMidiNoteReceived(int noteNumber, float velocit
         repaint();
     }
 
-    if (stepRecordEnabled && isShowing())
+    if (stepRecordEnabled)
     {
         const int midiVel = juce::jlimit(1, 127, (int)std::round(juce::jlimit(0.1f, 1.0f, velocity) * 127.0f));
         listeners.call(&Listener::mpcPadNoteRecorded, noteNumber, midiVel);
     }
 }
 
+void MpcPadDeckComponent::mpcHardwarePadTriggered(int padIndex,
+                                                  int resolvedMidiNote,
+                                                  float velocity,
+                                                  bool isNoteOn)
+{
+    if (padIndex < 0 || padIndex >= mmg::MpcPadSampler::numPads)
+        return;
+
+    if (!isNoteOn)
+        return;
+
+    if (!sixteenLevelEnabled)
+        selectPad(padIndex);
+    padFlash[(size_t)padIndex] = juce::jlimit(0.45f, 1.0f, velocity);
+    uiTriggeredLedFlash[(size_t)padIndex] = false;
+
+    if (stepRecordEnabled)
+    {
+        const int midiVel = juce::jlimit(1, 127, (int)std::round(juce::jlimit(0.05f, 1.0f, velocity) * 127.0f));
+        listeners.call(&Listener::mpcPadNoteRecorded, resolvedMidiNote, midiVel);
+    }
+
+    repaint(padGridBounds);
+}
+
+void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction action,
+                                                    int value,
+                                                    bool isPressed)
+{
+    using Action = mmg::MpcHardwareAction;
+
+    if (action == Action::Shift || action == Action::NoteRepeat)
+    {
+        syncHardwareLeds();
+        return;
+    }
+
+    if (!isPressed)
+        return;
+
+    switch (action)
+    {
+        case Action::FullLevel:
+        {
+            fullLevelEnabled = !fullLevelEnabled;
+            audioEngine.setMpcFullLevelEnabled(fullLevelEnabled);
+            updateToggleStyles();
+            syncHardwareLeds();
+            setStatusText(fullLevelEnabled ? "MPC Full Level: ON (127)" : "MPC Full Level: OFF (Velocity sensitive)");
+            break;
+        }
+        case Action::SixteenLevel:
+        {
+            sixteenLevelEnabled = !sixteenLevelEnabled;
+            if (sixteenLevelEnabled)
+                sixteenLevelPadIndex = selectedPadIndex;
+            audioEngine.setMpcSixteenLevelState(sixteenLevelEnabled, sixteenLevelPadIndex);
+            syncHardwareLeds();
+            if (sixteenLevelEnabled)
+            {
+                const auto lockedCfg = audioEngine.getMpcPadSampler().getPadConfig(sixteenLevelPadIndex);
+                setStatusText("MPC 16 Level ON: " + formatPadCode(sixteenLevelPadIndex, activeBankIndex)
+                              + " (" + lockedCfg.name + ") velocity ramp across 16 pads");
+            }
+            else
+            {
+                setStatusText("MPC 16 Level OFF: normal 16-pad kit mode");
+            }
+            repaint();
+            break;
+        }
+        case Action::BankA:
+        case Action::BankB:
+        case Action::BankC:
+        case Action::BankD:
+        {
+            activeBankIndex = (action == Action::BankA) ? 0
+                            : (action == Action::BankB) ? 1
+                            : (action == Action::BankC) ? 2 : 3;
+            audioEngine.setMpcPadBank(activeBankIndex);
+            syncHardwareLeds();
+            const int st = mmg::AkaiMpcController::bankIndexToTransposeSemitones(activeBankIndex);
+            const juce::String stText = (st == 0) ? "0 st" : ((st > 0 ? "+" : "") + juce::String(st) + " st");
+            setStatusText("MPC " + formatBankLabel(activeBankIndex) + " (" + stText + ")");
+            repaint();
+            break;
+        }
+        case Action::ProgramSelect:
+        {
+            if (audioEngine.isMpcShiftHeld())
+            {
+                browseAndLoadXpmKit();
+            }
+            else
+            {
+                activeBankIndex = (activeBankIndex + 1) % 4;
+                audioEngine.setMpcPadBank(activeBankIndex);
+                syncHardwareLeds();
+                const int st = mmg::AkaiMpcController::bankIndexToTransposeSemitones(activeBankIndex);
+                const juce::String stText = (st == 0) ? "0 st" : ((st > 0 ? "+" : "") + juce::String(st) + " st");
+                setStatusText("MPC " + formatBankLabel(activeBankIndex) + " (" + stText + ")");
+                repaint();
+            }
+            break;
+        }
+        case Action::Record:
+        case Action::Overdub:
+        {
+            stepRecordEnabled = !stepRecordEnabled;
+            updateToggleStyles();
+            syncHardwareLeds();
+            setStatusText(stepRecordEnabled ? "MPC Rec ON: pad hits stamp into active track" : "MPC Rec OFF");
+            break;
+        }
+        case Action::Erase:
+        {
+            if (audioEngine.isMpcShiftHeld())
+            {
+                audioEngine.stopAllLiveNotes();
+                setStatusText("MPC Shift+Erase: All Notes Off");
+            }
+            else
+            {
+                auto& sampler = audioEngine.getMpcPadSampler();
+                sampler.clearPadToTrackNote(selectedPadIndex);
+                if (!sampler.hasAnyCustomSamples())
+                    audioEngine.setMpcPadPlaybackTrack(-1);
+                savePadsToProjectState();
+                syncInspectorFromSelectedPad();
+                syncHardwareLeds();
+                setStatusText("MPC Erase: Reset " + formatPadCode(selectedPadIndex, activeBankIndex) + " to track note");
+                repaint();
+            }
+            break;
+        }
+        case Action::Browse:
+        {
+            if (audioEngine.isMpcShiftHeld())
+                browseAndLoadXpmKit();
+            break;
+        }
+        case Action::Locate:
+            setStatusText("MPC Locate: Playhead reset to 0.00s");
+            break;
+        case Action::Play:
+            setStatusText("MPC Play / Pause");
+            break;
+        case Action::PlayStart:
+            setStatusText("MPC Play From Start");
+            break;
+        case Action::Stop:
+            setStatusText("MPC Stop");
+            break;
+        case Action::UnmappedButton:
+            setStatusText("MPC Control Button #" + juce::String(value) + " (hardware control)");
+            break;
+        default:
+            break;
+    }
+}
+
+void MpcPadDeckComponent::mpcHardwareConnectionChanged(bool connected, const juce::String& deviceName)
+{
+    if (connected)
+    {
+        syncHardwareLeds(true);
+        setStatusText("Akai MPC Connected: " + deviceName + " (LEDs active)");
+    }
+    else
+    {
+        setStatusText("Akai MPC LED output disconnected");
+    }
+    repaint();
+}
+
 void MpcPadDeckComponent::timerCallback()
 {
     bool needsRepaint = false;
-    for (float& f : padFlash)
+    for (int i = 0; i < mmg::MpcPadSampler::numPads; ++i)
     {
+        float& f = padFlash[(size_t)i];
         if (f > 0.01f)
         {
             f *= 0.80f;
+            if (f < 0.15f && uiTriggeredLedFlash[(size_t)i])
+            {
+                uiTriggeredLedFlash[(size_t)i] = false;
+                audioEngine.flashMpcHardwarePad(i, 0.0f, false);
+            }
             if (f < 0.02f)
                 f = 0.0f;
             needsRepaint = true;
         }
     }
 
+    const bool nowNumLockOff = isNumLockOff();
+    if (nowNumLockOff != cachedNumLockOff)
+    {
+        cachedNumLockOff = nowNumLockOff;
+        if (isShowing() && qwertyEnabled)
+        {
+            setStatusText(cachedNumLockOff
+                ? "NumLock OFF: Ten-Key Numpad 16-Pad Mode ACTIVE (QWERTY keys still active)"
+                : "NumLock ON: Ten-Key Numpad restored to numeric input");
+        }
+        repaint();
+    }
+
     if (++midiRefreshTickCounter >= 45) // ~1.5s hot-plug MIDI device poll
     {
         midiRefreshTickCounter = 0;
+        audioEngine.refreshMidiInputDevices();
         if (isShowing())
             refreshMidiInputSelector();
     }
@@ -959,7 +1329,8 @@ void MpcPadDeckComponent::showPadContextMenu(int padIndex, juce::Point<int> scre
                                    safeThis->audioEngine.setMpcPadPlaybackTrack(-1);
                                safeThis->savePadsToProjectState();
                                safeThis->syncInspectorFromSelectedPad();
-                               safeThis->setStatusText("Reset " + formatPadCode(padIndex) + " to track note");
+                               safeThis->syncHardwareLeds();
+                               safeThis->setStatusText("Reset " + formatPadCode(padIndex, safeThis->activeBankIndex) + " to track note");
                                safeThis->repaint();
                            }
                            else if (chosen == 31)
@@ -968,6 +1339,7 @@ void MpcPadDeckComponent::showPadContextMenu(int padIndex, juce::Point<int> scre
                                safeThis->audioEngine.setMpcPadPlaybackTrack(-1);
                                safeThis->savePadsToProjectState();
                                safeThis->syncInspectorFromSelectedPad();
+                               safeThis->syncHardwareLeds(true);
                                safeThis->setStatusText("Reset all 16 pads to Bank A defaults");
                                safeThis->repaint();
                            }
@@ -1031,9 +1403,11 @@ void MpcPadDeckComponent::loadSampleFileForPad(int padIndex, const juce::File& f
         savePadsToProjectState();
         selectPad(padIndex);
         syncInspectorFromSelectedPad();
+        syncHardwareLeds();
         padFlash[(size_t)padIndex] = 1.0f;
+        uiTriggeredLedFlash[(size_t)padIndex] = true;
         audioEngine.triggerMpcPad(padIndex, 0.9f, activeAudioTrackIndex);
-        setStatusText("Loaded " + file.getFileName() + " -> " + formatPadCode(padIndex));
+        setStatusText("Loaded " + file.getFileName() + " -> " + formatPadCode(padIndex, activeBankIndex));
     }
     else
     {
@@ -1058,9 +1432,11 @@ void MpcPadDeckComponent::loadCatalogInstrumentForPad(int padIndex,
                 savePadsToProjectState();
                 selectPad(padIndex);
                 syncInspectorFromSelectedPad();
+                syncHardwareLeds();
                 padFlash[(size_t)padIndex] = 1.0f;
+                uiTriggeredLedFlash[(size_t)padIndex] = true;
                 audioEngine.triggerMpcPad(padIndex, 0.9f, activeAudioTrackIndex);
-                setStatusText("Assigned " + displayName + " -> " + formatPadCode(padIndex));
+                setStatusText("Assigned " + displayName + " -> " + formatPadCode(padIndex, activeBankIndex));
                 repaint();
                 return;
             }
@@ -1073,9 +1449,11 @@ void MpcPadDeckComponent::loadCatalogInstrumentForPad(int padIndex,
         savePadsToProjectState();
         selectPad(padIndex);
         syncInspectorFromSelectedPad();
+        syncHardwareLeds();
         padFlash[(size_t)padIndex] = 1.0f;
+        uiTriggeredLedFlash[(size_t)padIndex] = true;
         audioEngine.triggerMpcPad(padIndex, 0.9f, activeAudioTrackIndex);
-        setStatusText("Assigned " + displayName + " -> " + formatPadCode(padIndex));
+        setStatusText("Assigned " + displayName + " -> " + formatPadCode(padIndex, activeBankIndex));
     }
     else
     {
@@ -1092,6 +1470,7 @@ void MpcPadDeckComponent::loadXpmKitFile(const juce::File& xpmFile)
         audioEngine.setMpcPadPlaybackTrack(activeAudioTrackIndex);
         savePadsToProjectState();
         syncInspectorFromSelectedPad();
+        syncHardwareLeds(true);
         for (int i = 0; i < mmg::MpcPadSampler::numPads; ++i)
         {
             if (audioEngine.getMpcPadSampler().hasCustomSample(i))
@@ -1274,20 +1653,60 @@ void MpcPadDeckComponent::paint(juce::Graphics& g)
     g.setColour(AppColours::border);
     g.drawVerticalLine(0, 0.0f, (float)getHeight());
 
-    // Header title + Bank A badge
+    // Header title + dynamic Bank badge + NumLock-OFF 10-Key & Akai MPC HW status pills
     auto headerArea = getLocalBounds().reduced(8, 6).removeFromTop(24);
+    headerArea.removeFromRight(80); // Leave clean room for Load .XPM button
     g.setColour(AppColours::textPrimary);
-    g.setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
-    g.drawText("MPC 16 PADS", headerArea.removeFromLeft(88), juce::Justification::centredLeft, false);
+    g.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
+    g.drawText("MPC 16 PADS", headerArea.removeFromLeft(84), juce::Justification::centredLeft, false);
 
-    auto bankBadge = headerArea.removeFromLeft(52).reduced(0, 3);
+    auto bankBadge = headerArea.removeFromLeft(48).reduced(0, 3);
     g.setColour(AppColours::mpcAccent.withAlpha(0.18f));
     g.fillRoundedRectangle(bankBadge.toFloat(), 4.0f);
     g.setColour(AppColours::mpcAccent.withAlpha(0.75f));
     g.drawRoundedRectangle(bankBadge.toFloat(), 4.0f, 1.0f);
     g.setColour(AppColours::mpcAccentStrong);
-    g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
-    g.drawText("BANK A", bankBadge, juce::Justification::centred, false);
+    g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+    g.drawText(formatBankLabel(activeBankIndex), bankBadge, juce::Justification::centred, false);
+
+    if (cachedNumLockOff && qwertyEnabled && headerArea.getWidth() >= 36)
+    {
+        headerArea.removeFromLeft(4);
+        auto numBadge = headerArea.removeFromLeft(34).reduced(0, 3);
+        g.setColour(AppColours::mpcAmber.withAlpha(0.22f));
+        g.fillRoundedRectangle(numBadge.toFloat(), 4.0f);
+        g.setColour(AppColours::mpcAmber.withAlpha(0.85f));
+        g.drawRoundedRectangle(numBadge.toFloat(), 4.0f, 1.0f);
+        g.setColour(AppColours::mpcAmber);
+        g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+        g.drawText("10K", numBadge, juce::Justification::centred, false);
+    }
+
+    if (sixteenLevelEnabled && headerArea.getWidth() >= 36)
+    {
+        headerArea.removeFromLeft(4);
+        auto lvlBadge = headerArea.removeFromLeft(34).reduced(0, 3);
+        g.setColour(AppColours::secondary.withAlpha(0.24f));
+        g.fillRoundedRectangle(lvlBadge.toFloat(), 4.0f);
+        g.setColour(AppColours::secondary.withAlpha(0.88f));
+        g.drawRoundedRectangle(lvlBadge.toFloat(), 4.0f, 1.0f);
+        g.setColour(AppColours::secondary);
+        g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+        g.drawText("16L", lvlBadge, juce::Justification::centred, false);
+    }
+
+    if (audioEngine.isMpcHardwareConnected() && headerArea.getWidth() >= 38)
+    {
+        headerArea.removeFromLeft(4);
+        auto hwBadge = headerArea.removeFromLeft(36).reduced(0, 3);
+        g.setColour(AppColours::success.withAlpha(0.22f));
+        g.fillRoundedRectangle(hwBadge.toFloat(), 4.0f);
+        g.setColour(AppColours::success.withAlpha(0.85f));
+        g.drawRoundedRectangle(hwBadge.toFloat(), 4.0f, 1.0f);
+        g.setColour(AppColours::success);
+        g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
+        g.drawText("MPC", hwBadge, juce::Justification::centred, false);
+    }
 
     // Draw 16 tactile Akai MPC pads
     const auto& sampler = audioEngine.getMpcPadSampler();
@@ -1367,16 +1786,16 @@ void MpcPadDeckComponent::paint(juce::Graphics& g)
         g.setColour(borderCol);
         g.drawRoundedRectangle(r.reduced(0.5f), 6.0f, borderThickness);
 
-        // Top row inside pad: Pad code (A01) left + QWERTY key pill right
+        // Top row inside pad: Pad code (A01) left + QWERTY key pill (+ optional 10-Key pill when NumLock OFF) right
         auto inner = bounds.reduced(5, 9);
         auto topRow = inner.removeFromTop(14);
 
         g.setColour(AppColours::textSecondary.withAlpha(0.85f));
         g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
-        g.drawText(formatPadCode(i), topRow.removeFromLeft(26), juce::Justification::centredLeft, false);
+        g.drawText(formatPadCode(i, activeBankIndex), topRow.removeFromLeft(24), juce::Justification::centredLeft, false);
 
         const auto keyLabel = isKeyLearning ? juce::String("?") : formatKeyBadge(cfg.keyCode);
-        auto keyPill = topRow.removeFromRight(juce::jlimit(18, 28, keyLabel.length() * 7 + 8));
+        auto keyPill = topRow.removeFromRight(juce::jlimit(16, 26, keyLabel.length() * 6 + 7));
         g.setColour(isKeyLearning
                         ? AppColours::mpcAmber.withAlpha(0.35f)
                         : (qwertyEnabled ? AppColours::mpcControlBg.withAlpha(0.90f) : AppColours::mpcControlBg.withAlpha(0.45f)));
@@ -1384,14 +1803,36 @@ void MpcPadDeckComponent::paint(juce::Graphics& g)
         g.setColour(isKeyLearning
                         ? AppColours::mpcAmber
                         : (qwertyEnabled ? AppColours::textPrimary.withAlpha(0.92f) : AppColours::textDisabled));
-        g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+        g.setFont(juce::Font(juce::FontOptions(8.5f, juce::Font::bold)));
         g.drawText(keyLabel, keyPill, juce::Justification::centred, false);
 
-        // Bottom row inside pad: MIDI note left + Source tag right
+        if (cachedNumLockOff && qwertyEnabled && !isKeyLearning && topRow.getWidth() >= 18)
+        {
+            topRow.removeFromRight(2);
+            const auto npLabel = mmg::MpcPadSampler::getNumpadKeyBadgeForPad(i);
+            const int npW = juce::jmin(topRow.getWidth(), juce::jlimit(16, 26, npLabel.length() * 6 + 6));
+            auto npPill = topRow.removeFromRight(npW);
+            g.setColour(AppColours::mpcAmber.withAlpha(0.24f));
+            g.fillRoundedRectangle(npPill.toFloat(), 3.0f);
+            g.setColour(AppColours::mpcAmber);
+            g.setFont(juce::Font(juce::FontOptions(8.0f, juce::Font::bold)));
+            g.drawText(npLabel, npPill, juce::Justification::centred, false);
+        }
+
+        // Bottom row inside pad: MIDI note (transposed for Bank B/C/D TrackNote pads) left + Source tag right
         auto bottomRow = inner.removeFromBottom(12);
+        const int bankOffset = mmg::AkaiMpcController::bankIndexToTransposeSemitones(activeBankIndex);
+        const int displayNote = hasAudio
+            ? cfg.midiNote
+            : juce::jlimit(0, 127, cfg.midiNote + bankOffset);
+        const juce::String bottomLeftText = isMidiLearning
+            ? juce::String("MIDI?")
+            : (sixteenLevelEnabled
+                ? ("VEL " + juce::String((int)std::round(mmg::AkaiMpcController::computeSixteenLevelVelocity(i) * 127.0f)))
+                : formatMidiNoteShort(displayNote));
         g.setColour(isMidiLearning ? AppColours::mpcAccentStrong : AppColours::textSecondary.withAlpha(0.75f));
         g.setFont(juce::Font(juce::FontOptions(8.5f, isMidiLearning ? juce::Font::bold : juce::Font::plain)));
-        g.drawText(isMidiLearning ? "MIDI?" : formatMidiNoteShort(cfg.midiNote),
+        g.drawText(bottomLeftText,
                    bottomRow.removeFromLeft(juce::jmax(28, bottomRow.getWidth() - 26)),
                    juce::Justification::centredLeft,
                    true);
@@ -1417,9 +1858,13 @@ void MpcPadDeckComponent::paint(juce::Graphics& g)
         auto insp = inspectorBounds.reduced(6, 5);
         auto titleLine = insp.removeFromTop(18);
         const auto selCfg = sampler.getPadConfig(selectedPadIndex);
+        const int selBankOffset = mmg::AkaiMpcController::bankIndexToTransposeSemitones(activeBankIndex);
+        const int selDisplayNote = sampler.hasCustomSample(selectedPadIndex)
+            ? selCfg.midiNote
+            : juce::jlimit(0, 127, selCfg.midiNote + selBankOffset);
 
-        juce::String headerInfo = formatPadCode(selectedPadIndex) + " · " + selCfg.name
-                                + "  (" + formatMidiNoteShort(selCfg.midiNote) + ")";
+        juce::String headerInfo = formatPadCode(selectedPadIndex, activeBankIndex) + " · " + selCfg.name
+                                + "  (" + formatMidiNoteShort(selDisplayNote) + ")";
         g.setColour(AppColours::textPrimary);
         g.setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
         g.drawText(headerInfo, titleLine.removeFromLeft(titleLine.getWidth() - 74), juce::Justification::centredLeft, true);

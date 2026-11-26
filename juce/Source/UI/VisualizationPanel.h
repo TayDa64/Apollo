@@ -39,6 +39,7 @@ class VisualizationPanel : public juce::Component,
                            public PianoRollComponent::Listener,
                            public MpcPadDeckComponent::Listener,
                            public UI::ArrangementView::Listener,
+                           private mmg::AudioEngine::Listener,
                            private mmg::AudioEngine::VisualizationListener
 {
 public:
@@ -146,6 +147,9 @@ private:
     void arrangementTrackLoadSF2Requested(int trackIndex) override;
     void arrangementTrackLoadSFZRequested(int trackIndex) override;
     
+    // AudioEngine::Listener (Akai MPC hardware workspace controls)
+    void mpcHardwareActionReceived(mmg::MpcHardwareAction action, int value, bool isPressed) override;
+
     // AudioEngine::VisualizationListener (called from audio thread)
     void audioSamplesReady(const float* leftSamples, 
                            const float* rightSamples, 

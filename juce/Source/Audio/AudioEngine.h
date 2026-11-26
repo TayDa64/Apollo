@@ -20,6 +20,7 @@
 #include "MixerGraph.h"
 #include "ExpansionInstrumentLoader.h"
 #include "MpcPadSampler.h"
+#include "AkaiMpcController.h"
 #include "SamplerInstrument.h"
 #include "SF2Instrument.h"
 #include "SFZInstrument.h"
@@ -81,6 +82,24 @@ public:
         virtual void hardwareMidiNoteReceived(int noteNumber, float velocity, bool isNoteOn)
         {
             juce::ignoreUnused(noteNumber, velocity, isNoteOn);
+        }
+
+        /** Called when an Akai MPC hardware pad (0..15) is pressed or released (on message thread). */
+        virtual void mpcHardwarePadTriggered(int padIndex, int resolvedMidiNote, float velocity, bool isNoteOn)
+        {
+            juce::ignoreUnused(padIndex, resolvedMidiNote, velocity, isNoteOn);
+        }
+
+        /** Called when an Akai MPC hardware control button or jog wheel is used (on message thread). */
+        virtual void mpcHardwareActionReceived(MpcHardwareAction action, int value, bool isPressed)
+        {
+            juce::ignoreUnused(action, value, isPressed);
+        }
+
+        /** Called when Akai MPC hardware LED output connection changes (on message thread). */
+        virtual void mpcHardwareConnectionChanged(bool connected, const juce::String& deviceName)
+        {
+            juce::ignoreUnused(connected, deviceName);
         }
     };
     
@@ -268,6 +287,34 @@ public:
     void refreshMidiInputDevices();
     void setMidiLearnActive(bool active) { midiLearnActive.store(active); }
     bool isMidiLearnActive() const { return midiLearnActive.load(); }
+
+    /** Akai MPC hardware controller LED & performance state synchronization. */
+    AkaiMpcController& getAkaiMpcController() { return mpcController; }
+    const AkaiMpcController& getAkaiMpcController() const { return mpcController; }
+    bool isMpcHardwareConnected() const { return mpcController.isConnected(); }
+    juce::String getMpcHardwareDeviceName() const { return mpcController.getConnectedDeviceName(); }
+
+    void setMpcFullLevelEnabled(bool enabled) { mpcFullLevelEnabled.store(enabled); }
+    bool isMpcFullLevelEnabled() const { return mpcFullLevelEnabled.load(); }
+
+    void setMpcSixteenLevelState(bool enabled, int sourcePadIndex)
+    {
+        mpcSixteenLevelPadIndex.store(juce::jlimit(0, MpcPadSampler::numPads - 1, sourcePadIndex));
+        mpcSixteenLevelEnabled.store(enabled);
+    }
+    bool isMpcSixteenLevelEnabled() const { return mpcSixteenLevelEnabled.load(); }
+    int getMpcSixteenLevelPadIndex() const { return mpcSixteenLevelPadIndex.load(); }
+
+    void setMpcPadBank(int bankIndex) { mpcPadBank.store(juce::jlimit(0, 3, bankIndex)); }
+    int getMpcPadBank() const { return mpcPadBank.load(); }
+    bool isMpcShiftHeld() const { return mpcShiftHeld.load(); }
+
+    void syncMpcHardwareLeds(int selectedPadIndex,
+                             bool stepRecordEnabled,
+                             int midiLearnPadIndex,
+                             bool forceFullRefresh = false);
+    void flashMpcHardwarePad(int padIndex, float velocity, bool active);
+    void stopAllLiveNotes();
 
     /** Set looping state */
     void setLooping(bool shouldLoop);
@@ -623,11 +670,21 @@ private:
     // Expansion instruments
     ExpansionInstrumentLoader expansionLoader;
 
-    // MPC 16-Pad Sampler & Hardware MIDI Input state
+    // MPC 16-Pad Sampler & Hardware MIDI Input / Akai MPC Controller state
     MpcPadSampler mpcPadSampler;
+    AkaiMpcController mpcController;
     std::atomic<int> mpcPadMidiTrack { 0 };
     std::atomic<int> mpcPadPlaybackTrack { -1 };
     std::atomic<bool> midiLearnActive { false };
+    std::atomic<bool> mpcFullLevelEnabled { true };
+    std::atomic<bool> mpcSixteenLevelEnabled { false };
+    std::atomic<int> mpcSixteenLevelPadIndex { 0 };
+    std::atomic<int> mpcPadBank { 0 }; // 0=A, 1=B, 2=C, 3=D
+    std::atomic<bool> mpcShiftHeld { false };
+    std::atomic<bool> mpcNoteRepeatHeld { false };
+    std::array<int, MpcPadSampler::numPads> activeMpcPadTrackNotes {};
+    std::array<int, MpcPadSampler::numPads> activeMpcPadTrackIndices {};
+    std::array<int, MpcPadSampler::numPads> activeMpcPadSourceIndices {};
     mutable juce::CriticalSection midiInputLock;
     juce::String selectedMidiInputId; // "" = all devices, "none" = off, otherwise device identifier
     

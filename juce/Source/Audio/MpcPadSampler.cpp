@@ -109,6 +109,66 @@ juce::String MpcPadSampler::keyCodeToDisplayName(int keyCode)
     return "#" + juce::String(norm);
 }
 
+int MpcPadSampler::findPadIndexForNumpadScanCode(unsigned int scanCode,
+                                                 bool isExtended,
+                                                 unsigned int virtualKey)
+{
+    // Physical 16-key ten-key numpad visual 4x4 alignment (NumLock OFF):
+    //   Row 3 (top, A13..A16):    7   /   *   -
+    //   Row 2      (A09..A12):    4   8   9   +
+    //   Row 1      (A05..A08):    1   5   6   3
+    //   Row 0 (bot, A01..A04):    0   2   .  ENT
+    //
+    // Dedicated navigation keys (Home/Up/PgUp/Left/Right/End/Down/PgDn/Ins/Del)
+    // always have isExtended == true on Windows, whereas Numpad 0-9 and '.' have
+    // isExtended == false. Conversely, Numpad Enter (0x1C) and Numpad '/' (0x35)
+    // have isExtended == true, while Main Enter and Main '/' have isExtended == false.
+    if (isExtended)
+    {
+        if (scanCode == 0x1C && (virtualKey == 0 || virtualKey == 0x0D)) // VK_RETURN (Numpad Enter)
+            return 3;  // A04
+        if (scanCode == 0x35 && (virtualKey == 0 || virtualKey == 0x6F)) // VK_DIVIDE (Numpad /)
+            return 13; // A14
+        return -1;
+    }
+
+    switch (scanCode)
+    {
+        case 0x52: return 0;  // Numpad 0  -> A01
+        case 0x50: return 1;  // Numpad 2  -> A02
+        case 0x53: return 2;  // Numpad .  -> A03
+        case 0x4F: return 4;  // Numpad 1  -> A05
+        case 0x4C: return 5;  // Numpad 5  -> A06 (VK_CLEAR when NumLock OFF)
+        case 0x4D: return 6;  // Numpad 6  -> A07
+        case 0x51: return 7;  // Numpad 3  -> A08
+        case 0x4B: return 8;  // Numpad 4  -> A09
+        case 0x48: return 9;  // Numpad 8  -> A10
+        case 0x49: return 10; // Numpad 9  -> A11
+        case 0x4E: return 11; // Numpad +  -> A12
+        case 0x47: return 12; // Numpad 7  -> A13
+        case 0x37:
+            // Guard against PrintScreen (VK_SNAPSHOT = 0x2C); Numpad '*' is VK_MULTIPLY (0x6A)
+            if (virtualKey != 0 && virtualKey != 0x6A)
+                return -1;
+            return 14;        // Numpad *  -> A15
+        case 0x4A: return 15; // Numpad -  -> A16
+        default:   return -1;
+    }
+}
+
+juce::String MpcPadSampler::getNumpadKeyBadgeForPad(int padIndex)
+{
+    static constexpr const char* kBadges[numPads] = {
+        "0",   "2",  ".",  "ENT", // A01..A04
+        "1",   "5",  "6",  "3",   // A05..A08
+        "4",   "8",  "9",  "+",   // A09..A12
+        "7",   "/",  "*",  "-"    // A13..A16
+    };
+    if (padIndex < 0 || padIndex >= numPads)
+        return "--";
+    return kBadges[padIndex];
+}
+
 void MpcPadSampler::resetAllPadsToDefaults()
 {
     const juce::ScopedLock sl(samplerLock);

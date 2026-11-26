@@ -101,6 +101,15 @@ public:
     static MpcPadConfig createDefaultPadConfig(int padIndex);
     static juce::String keyCodeToDisplayName(int keyCode);
 
+    /** Map a physical Windows ten-key numpad scan code + extended flag (when NumLock is OFF)
+        to its visual 4x4 MPC pad index (0..15), or -1 if not one of the 16 numpad keys. */
+    static int findPadIndexForNumpadScanCode(unsigned int scanCode,
+                                             bool isExtended,
+                                             unsigned int virtualKey = 0);
+
+    /** Short badge label for the pad's ten-key numpad key (e.g. "0", "2", ".", "ENT", "/", "*", "-", "+"). */
+    static juce::String getNumpadKeyBadgeForPad(int padIndex);
+
     void resetAllPadsToDefaults();
     void clearPadToTrackNote(int padIndex);
     void clearAllCustomSamples();

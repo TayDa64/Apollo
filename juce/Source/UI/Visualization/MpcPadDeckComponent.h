@@ -62,6 +62,13 @@ public:
     /** Handle QWERTY pad trigger or active Key Learn capture. Returns true if consumed. */
     bool handleKeyPress(const juce::KeyPress& key);
 
+    /** Handle Windows ten-key numpad scan-code event when NumLock is OFF. Returns true if consumed. */
+    bool handleWindowsNumpadKeyEvent(unsigned int scanCode,
+                                     bool isExtended,
+                                     unsigned int virtualKey,
+                                     bool isKeyUp,
+                                     bool isAutoRepeat);
+
     /** Sync persisted pad configs from ProjectState into MpcPadSampler. */
     void loadPadsFromProjectState();
 
@@ -92,8 +99,11 @@ public:
 private:
     // AudioEngine::Listener
     void hardwareMidiNoteReceived(int noteNumber, float velocity, bool isNoteOn) override;
+    void mpcHardwarePadTriggered(int padIndex, int resolvedMidiNote, float velocity, bool isNoteOn) override;
+    void mpcHardwareActionReceived(mmg::MpcHardwareAction action, int value, bool isPressed) override;
+    void mpcHardwareConnectionChanged(bool connected, const juce::String& deviceName) override;
 
-    // Timer (glow decay + MIDI device list refresh)
+    // Timer (glow decay + NumLock state + MIDI device list refresh)
     void timerCallback() override;
 
     //==========================================================================
@@ -115,8 +125,12 @@ private:
 
     void refreshMidiInputSelector();
     void syncInspectorFromSelectedPad();
+    void syncHardwareLeds(bool forceFullRefresh = false);
     void updateToggleStyles();
     void setStatusText(const juce::String& text);
+    bool isNumLockOff() const;
+    void installNumpadKeyboardHook();
+    void removeNumpadKeyboardHook();
 
     //==========================================================================
     mmg::AudioEngine& audioEngine;
@@ -155,6 +169,7 @@ private:
     // Interactive pad state
     std::array<juce::Rectangle<int>, mmg::MpcPadSampler::numPads> padBounds;
     std::array<float, mmg::MpcPadSampler::numPads> padFlash { {} };
+    std::array<bool, mmg::MpcPadSampler::numPads> uiTriggeredLedFlash { {} };
     juce::Rectangle<int> padGridBounds;
     juce::Rectangle<int> inspectorBounds;
 
@@ -162,10 +177,14 @@ private:
     int hoveredPadIndex = -1;
     int keyLearnPadIndex = -1;
     int midiLearnPadIndex = -1;
+    int activeBankIndex = 0; // 0=A, 1=B, 2=C, 3=D
+    int sixteenLevelPadIndex = 0;
 
     bool qwertyEnabled = true;
     bool fullLevelEnabled = true;
+    bool sixteenLevelEnabled = false;
     bool stepRecordEnabled = false;
+    bool cachedNumLockOff = false;
 
     // Drag-and-drop visual state
     bool isFileDragOver = false;
@@ -176,7 +195,10 @@ private:
     juce::StringArray cachedMidiDeviceIds;
     int midiRefreshTickCounter = 0;
 
-    juce::String statusText { "Drop WAV/XPM on pads · Right-click for instruments" };
+    // Windows thread-local WH_KEYBOARD handle for NumLock-OFF ten-key pad capture
+    void* winKeyboardHookHandle = nullptr;
+
+    juce::String statusText { "Drop WAV/XPM on pads · NumLock OFF = 10-Key Pads · Right-click for instruments" };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MpcPadDeckComponent)
 };

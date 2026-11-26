@@ -785,6 +785,10 @@ AudioEngine::AudioEngine()
     // Initialize visualization listeners to nullptr
     for (auto& listener : visualizationListeners)
         listener.store(nullptr);
+
+    activeMpcPadTrackNotes.fill(-1);
+    activeMpcPadTrackIndices.fill(-1);
+    activeMpcPadSourceIndices.fill(-1);
         
     // Initialize 16 tracks (covering all 16 MIDI channels including Ch 10 Drums)
     for (int i = 0; i < 16; ++i)
@@ -855,6 +859,7 @@ void AudioEngine::shutdown()
     
     stop();
     
+    mpcController.shutdown();
     deviceManager.removeMidiInputDeviceCallback({}, this);
     sourcePlayer.setSource(nullptr);
     deviceManager.removeAudioCallback(&sourcePlayer);
@@ -1003,6 +1008,8 @@ void AudioEngine::setTransportState(TransportState newState)
     if (transportState.load() != newState)
     {
         transportState = newState;
+        const bool nowPlaying = (newState == TransportState::Playing || newState == TransportState::Starting);
+        mpcController.setTransportPlaying(nowPlaying);
         
         // Notify listeners on message thread
         notifyListeners([newState](Listener* l) {
@@ -1451,12 +1458,239 @@ void AudioEngine::changeListenerCallback(juce::ChangeBroadcaster* source)
 // MidiInputCallback Implementation (hardware MIDI controllers / pad decks)
 //==============================================================================
 
-void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* /*source*/,
+void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* source,
                                             const juce::MidiMessage& message)
 {
     if (shuttingDown.load() || !initialised.load())
         return;
 
+    // Enforce the user's MIDI Input selector filter here so we never need to synchronously
+    // close Akai MPC WinMM input handles on Windows when toggling "MIDI: Off" or switching ports.
+    {
+        const juce::ScopedLock sl(midiInputLock);
+        if (selectedMidiInputId == "none")
+            return;
+        if (selectedMidiInputId.isNotEmpty()
+            && source != nullptr
+            && source->getIdentifier() != selectedMidiInputId)
+        {
+            return;
+        }
+    }
+
+    const juce::String sourceName = (source != nullptr) ? source->getName() : juce::String{};
+    const bool fromMpcControlPort = AkaiMpcController::isMpcControlPortName(sourceName);
+
+    // =========================================================================
+    // PATH 1: Dedicated Akai MPC Studio Control Surface (e.g. "MPC Studio mk2 Public")
+    //   - Channel 10: 16 velocity-sensitive physical pads -> mapped 1:1 to Apollo pads A01..A16
+    //   - Channel 1 : Hardware control buttons & jog wheel -> Apollo transport/deck actions + LEDs
+    //   - NEVER leaks hardware control button presses into the selected track synthesizer!
+    // =========================================================================
+    if (fromMpcControlPort)
+    {
+        const auto model = AkaiMpcController::detectModelFromPortName(sourceName);
+        const int channel = message.getChannel(); // 1..16
+
+        // ---------------------------------------------------------------------
+        // Channel 10: Physical 16 Pads
+        // ---------------------------------------------------------------------
+        if (channel == 10)
+        {
+            const bool isNoteOn = message.isNoteOn() && message.getVelocity() > 0;
+            const bool isNoteOff = message.isNoteOff() || (message.isNoteOn() && message.getVelocity() == 0);
+            if (!isNoteOn && !isNoteOff)
+                return; // Ignore polyphonic aftertouch cleanly
+
+            const int rawNote = message.getNoteNumber();
+            const float rawVel = isNoteOn ? message.getFloatVelocity() : 0.0f;
+
+            int padIdx = AkaiMpcController::mapHardwarePadNoteToPadIndex(rawNote, model);
+            if (padIdx < 0)
+                padIdx = mpcPadSampler.findPadIndexForMidiNote(rawNote);
+
+            if (midiLearnActive.load())
+            {
+                if (isNoteOn)
+                {
+                    // On Akai MPC Studio, raw hardware pad notes (e.g. Pad 1=37, Pad 4=82) are fixed
+                    // firmware codes rather than musical drum notes; pass the pad's musical note so
+                    // tapping an MPC pad during MIDI Learn never corrupts Pad A01 Kick (36) to 37/82.
+                    const int learnNote = (padIdx >= 0 && padIdx < MpcPadSampler::numPads)
+                        ? mpcPadSampler.getPadConfig(padIdx).midiNote
+                        : rawNote;
+                    const float learnVel = mpcFullLevelEnabled.load() ? 1.0f : rawVel;
+                    notifyListeners([learnNote, learnVel](Listener* l) {
+                        l->hardwareMidiNoteReceived(learnNote, learnVel, true);
+                    });
+                }
+                return;
+            }
+
+            if (padIdx < 0 || padIdx >= MpcPadSampler::numPads)
+                return;
+
+            const bool sixteenLevel = mpcSixteenLevelEnabled.load();
+            const int sourcePad = sixteenLevel
+                ? juce::jlimit(0, MpcPadSampler::numPads - 1, mpcSixteenLevelPadIndex.load())
+                : padIdx;
+            const float effectiveVel = !isNoteOn
+                ? 0.0f
+                : (sixteenLevel
+                    ? AkaiMpcController::computeSixteenLevelVelocity(padIdx)
+                    : (mpcFullLevelEnabled.load() ? 1.0f : rawVel));
+
+            // Instant hardware RGB LED hit flash / release restore on the struck physical pad
+            mpcController.setPadHitFlash(padIdx, effectiveVel, isNoteOn);
+
+            const auto cfg = mpcPadSampler.getPadConfig(sourcePad);
+            const bool hasCustomSample = mpcPadSampler.hasCustomSample(sourcePad);
+            const int bankOffset = AkaiMpcController::bankIndexToTransposeSemitones(mpcPadBank.load());
+            // Custom sample pads keep their mapped MIDI note across banks so recorded notes play back accurately
+            const int resolvedNote = hasCustomSample
+                ? cfg.midiNote
+                : juce::jlimit(0, 127, cfg.midiNote + bankOffset);
+
+            if (isNoteOn)
+            {
+                const bool playedCustomSample = mpcPadSampler.triggerPad(sourcePad, effectiveVel);
+                if (playedCustomSample)
+                {
+                    const juce::ScopedLock sl(tracksLock);
+                    activeMpcPadSourceIndices[(size_t)padIdx] = sourcePad;
+                    activeMpcPadTrackIndices[(size_t)padIdx] = -1;
+                    activeMpcPadTrackNotes[(size_t)padIdx] = -1;
+                }
+                else
+                {
+                    const int targetTrack = juce::jmax(0, mpcPadMidiTrack.load());
+                    const juce::ScopedLock sl(tracksLock);
+                    if (targetTrack >= 0 && targetTrack < (int)tracks.size() && tracks[(size_t)targetTrack] != nullptr)
+                    {
+                        // Release any previously held note on this physical pad before retriggering
+                        const int prevTrack = activeMpcPadTrackIndices[(size_t)padIdx];
+                        const int prevNote = activeMpcPadTrackNotes[(size_t)padIdx];
+                        if (prevTrack >= 0 && prevTrack < (int)tracks.size() && prevNote >= 0 && tracks[(size_t)prevTrack] != nullptr)
+                            tracks[(size_t)prevTrack]->noteOff(prevNote);
+
+                        tracks[(size_t)targetTrack]->noteOn(resolvedNote, effectiveVel);
+                        activeMpcPadSourceIndices[(size_t)padIdx] = sourcePad;
+                        activeMpcPadTrackIndices[(size_t)padIdx] = targetTrack;
+                        activeMpcPadTrackNotes[(size_t)padIdx] = resolvedNote;
+                    }
+                }
+            }
+            else
+            {
+                int releaseSourcePad = sourcePad;
+                {
+                    const juce::ScopedLock sl(tracksLock);
+                    if (activeMpcPadSourceIndices[(size_t)padIdx] >= 0)
+                        releaseSourcePad = activeMpcPadSourceIndices[(size_t)padIdx];
+
+                    const int heldTrack = activeMpcPadTrackIndices[(size_t)padIdx];
+                    const int heldNote = activeMpcPadTrackNotes[(size_t)padIdx];
+                    if (heldTrack >= 0 && heldTrack < (int)tracks.size() && heldNote >= 0 && tracks[(size_t)heldTrack] != nullptr)
+                        tracks[(size_t)heldTrack]->noteOff(heldNote);
+                    activeMpcPadTrackIndices[(size_t)padIdx] = -1;
+                    activeMpcPadTrackNotes[(size_t)padIdx] = -1;
+                    activeMpcPadSourceIndices[(size_t)padIdx] = -1;
+                }
+                mpcPadSampler.releasePad(releaseSourcePad);
+            }
+
+            notifyListeners([padIdx, resolvedNote, effectiveVel, isNoteOn](Listener* l) {
+                l->mpcHardwarePadTriggered(padIdx, resolvedNote, effectiveVel, isNoteOn);
+            });
+            return;
+        }
+
+        // ---------------------------------------------------------------------
+        // Channel 1: Hardware Control Buttons & Jog Wheel (NEVER plays synth!)
+        // ---------------------------------------------------------------------
+        if (channel == 1)
+        {
+            if (message.isController())
+            {
+                if (message.getControllerNumber() == AkaiMpcController::kCcJogWheel)
+                {
+                    const int delta = AkaiMpcController::decodeJogWheelDelta(message.getControllerValue());
+                    if (delta != 0)
+                    {
+                        notifyListeners([delta](Listener* l) {
+                            l->mpcHardwareActionReceived(MpcHardwareAction::JogWheelDelta, delta, true);
+                        });
+                    }
+                }
+                return;
+            }
+
+            const bool isPressed = message.isNoteOn() && message.getVelocity() > 0;
+            const bool isReleased = message.isNoteOff() || (message.isNoteOn() && message.getVelocity() == 0);
+            if (!isPressed && !isReleased)
+                return;
+
+            const int btnNote = message.getNoteNumber();
+            const auto action = AkaiMpcController::mapChannel1NoteToAction(btnNote);
+
+            if (action == MpcHardwareAction::Shift)
+                mpcShiftHeld.store(isPressed);
+            else if (action == MpcHardwareAction::NoteRepeat)
+                mpcNoteRepeatHeld.store(isPressed);
+
+            // Instant tactile hardware LED feedback on the pressed/released button
+            mpcController.pulseButtonLed(btnNote, isPressed);
+
+            // Handle core transport actions directly on message thread so Play/Stop/PlayStart/Locate
+            // work even when the MPC Pad Deck is closed or Arrange view is active.
+            if (isPressed && (action == MpcHardwareAction::Play
+                              || action == MpcHardwareAction::PlayStart
+                              || action == MpcHardwareAction::Stop
+                              || action == MpcHardwareAction::Locate))
+            {
+                auto alive = aliveToken;
+                juce::MessageManager::callAsync([this, alive, action]()
+                {
+                    if (!alive || !alive->load() || shuttingDown.load())
+                        return;
+
+                    if (action == MpcHardwareAction::Play)
+                    {
+                        if (isPlaying())
+                            pause();
+                        else
+                            play();
+                    }
+                    else if (action == MpcHardwareAction::PlayStart)
+                    {
+                        setPlaybackPosition(0.0);
+                        play();
+                    }
+                    else if (action == MpcHardwareAction::Stop)
+                    {
+                        stop();
+                    }
+                    else if (action == MpcHardwareAction::Locate)
+                    {
+                        setPlaybackPosition(0.0);
+                    }
+                });
+            }
+
+            notifyListeners([action, btnNote, isPressed](Listener* l) {
+                l->mpcHardwareActionReceived(action, btnNote, isPressed);
+            });
+            return;
+        }
+
+        // Ignore any other channel/SysEx/touch-strip message from MPC control port
+        return;
+    }
+
+    // =========================================================================
+    // PATH 2: Standard MIDI Keyboard / External MIDI Controller
+    // (e.g. Focusrite USB MIDI, USB MIDI Keyboard, or MPC 3.5mm TRS "MIDI Port")
+    // =========================================================================
     const bool isNoteOn = message.isNoteOn() && message.getVelocity() > 0;
     const bool isNoteOff = message.isNoteOff() || (message.isNoteOn() && message.getVelocity() == 0);
     if (!isNoteOn && !isNoteOff)
@@ -1465,15 +1699,21 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* /*source*/,
     const int noteNum = message.getNoteNumber();
     const float velocity = isNoteOn ? message.getFloatVelocity() : 0.0f;
 
-    // Ultra-low-latency audio trigger directly on MIDI input thread (bypassed during MIDI Learn)
+    // Ultra-low-latency audio trigger directly on MIDI input thread (bypassed during MIDI Learn).
+    // Only route keyboard notes to custom MPC pad samples when the active focus track IS the
+    // MPC kit track — otherwise the external MIDI keyboard plays the selected instrument across
+    // all octaves without notes 36..51 being hijacked by a drum kit on another track!
     if (!midiLearnActive.load())
     {
+        const int targetTrack = juce::jmax(0, mpcPadMidiTrack.load());
+        const int kitTrack = mpcPadPlaybackTrack.load();
+        const bool routeKeyboardToCustomKit = (kitTrack >= 0 && targetTrack == kitTrack);
+
         if (isNoteOn)
         {
-            const bool playedPadSample = mpcPadSampler.triggerByMidiNote(noteNum, velocity);
+            const bool playedPadSample = routeKeyboardToCustomKit && mpcPadSampler.triggerByMidiNote(noteNum, velocity);
             if (!playedPadSample)
             {
-                const int targetTrack = juce::jmax(0, mpcPadMidiTrack.load());
                 const juce::ScopedLock sl(tracksLock);
                 if (targetTrack >= 0 && targetTrack < (int)tracks.size() && tracks[(size_t)targetTrack] != nullptr)
                     tracks[(size_t)targetTrack]->noteOn(noteNum, velocity);
@@ -1481,8 +1721,8 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* /*source*/,
         }
         else
         {
-            mpcPadSampler.releaseByMidiNote(noteNum);
-            const int targetTrack = juce::jmax(0, mpcPadMidiTrack.load());
+            if (routeKeyboardToCustomKit)
+                mpcPadSampler.releaseByMidiNote(noteNum);
             const juce::ScopedLock sl(tracksLock);
             if (targetTrack >= 0 && targetTrack < (int)tracks.size() && tracks[(size_t)targetTrack] != nullptr)
                 tracks[(size_t)targetTrack]->noteOff(noteNum);
@@ -1584,20 +1824,29 @@ void AudioEngine::removeVisualizationListener(VisualizationListener* listener)
 
 void AudioEngine::notifyListeners(std::function<void(Listener*)> callback)
 {
+    if (shuttingDown.load())
+        return;
+
     // Ensure we're on the message thread for listener callbacks
-    if (juce::MessageManager::getInstance()->isThisTheMessageThread())
+    if (auto* mm = juce::MessageManager::getInstanceWithoutCreating())
     {
-        for (int i = listeners.size(); --i >= 0;)
-            if (auto* l = listeners.getListeners()[i])
-                callback(l);
-    }
-    else
-    {
-        juce::MessageManager::callAsync([this, callback]() {
+        if (mm->isThisTheMessageThread())
+        {
             for (int i = listeners.size(); --i >= 0;)
                 if (auto* l = listeners.getListeners()[i])
                     callback(l);
-        });
+        }
+        else
+        {
+            auto alive = aliveToken;
+            juce::MessageManager::callAsync([this, alive, callback]() {
+                if (!alive || !alive->load() || shuttingDown.load())
+                    return;
+                for (int i = listeners.size(); --i >= 0;)
+                    if (auto* l = listeners.getListeners()[i])
+                        callback(l);
+            });
+        }
     }
 }
 
@@ -1993,14 +2242,69 @@ MpcXpmLoadResult AudioEngine::loadMpcPadXpmKit(const juce::File& xpmFile)
 
 void AudioEngine::triggerMpcPad(int padIndex, float velocity, int fallbackAudioTrackIndex)
 {
-    if (mpcPadSampler.triggerPad(padIndex, velocity))
+    const bool sixteenLevel = mpcSixteenLevelEnabled.load();
+    const int sourcePad = sixteenLevel
+        ? juce::jlimit(0, MpcPadSampler::numPads - 1, mpcSixteenLevelPadIndex.load())
+        : juce::jlimit(0, MpcPadSampler::numPads - 1, padIndex);
+    const float clampedVel = sixteenLevel
+        ? AkaiMpcController::computeSixteenLevelVelocity(padIndex)
+        : juce::jlimit(0.05f, 1.0f, velocity);
+    mpcController.setPadHitFlash(padIndex, clampedVel, true);
+
+    if (mpcPadSampler.triggerPad(sourcePad, clampedVel))
         return;
 
-    const auto cfg = mpcPadSampler.getPadConfig(padIndex);
+    const auto cfg = mpcPadSampler.getPadConfig(sourcePad);
+    const int bankOffset = AkaiMpcController::bankIndexToTransposeSemitones(mpcPadBank.load());
+    const int outNote = juce::jlimit(0, 127, cfg.midiNote + bankOffset);
     const int targetTrack = (fallbackAudioTrackIndex >= 0)
         ? fallbackAudioTrackIndex
         : juce::jmax(0, mpcPadMidiTrack.load());
-    playNote(targetTrack, cfg.midiNote, juce::jlimit(0.05f, 1.0f, velocity), 0.28f);
+    playNote(targetTrack, outNote, clampedVel, 0.28f);
+}
+
+void AudioEngine::syncMpcHardwareLeds(int selectedPadIndex,
+                                      bool stepRecordEnabled,
+                                      int midiLearnPadIndex,
+                                      bool forceFullRefresh)
+{
+    MpcLedSurfaceState state;
+    for (int i = 0; i < MpcPadSampler::numPads; ++i)
+    {
+        const auto cfg = mpcPadSampler.getPadConfig(i);
+        state.padSourceTypes[(size_t)i] = cfg.sourceType;
+        state.padHasCustomSample[(size_t)i] = mpcPadSampler.hasCustomSample(i);
+    }
+    state.selectedPadIndex = juce::jlimit(0, MpcPadSampler::numPads - 1, selectedPadIndex);
+    state.midiLearnPadIndex = midiLearnPadIndex;
+    state.activeBank = mpcPadBank.load();
+    state.isPlaying = isPlaying();
+    state.isRecording = stepRecordEnabled;
+    state.isFullLevel = mpcFullLevelEnabled.load();
+    state.isSixteenLevel = mpcSixteenLevelEnabled.load();
+    state.sixteenLevelPadIndex = mpcSixteenLevelPadIndex.load();
+    state.isShiftHeld = mpcShiftHeld.load();
+    state.isNoteRepeatHeld = mpcNoteRepeatHeld.load();
+
+    mpcController.updateSurfaceState(state, forceFullRefresh);
+}
+
+void AudioEngine::flashMpcHardwarePad(int padIndex, float velocity, bool active)
+{
+    mpcController.setPadHitFlash(padIndex, velocity, active);
+}
+
+void AudioEngine::stopAllLiveNotes()
+{
+    allTracksNotesOff(false);
+    mpcPadSampler.allNotesOff();
+    {
+        const juce::ScopedLock sl(tracksLock);
+        activeMpcPadTrackNotes.fill(-1);
+        activeMpcPadTrackIndices.fill(-1);
+        activeMpcPadSourceIndices.fill(-1);
+    }
+    mpcController.clearHeldPadsAndRefresh();
 }
 
 juce::Array<juce::MidiDeviceInfo> AudioEngine::getAvailableMidiInputDevices() const
@@ -2031,14 +2335,46 @@ void AudioEngine::refreshMidiInputDevices()
         targetId = selectedMidiInputId;
     }
 
+    bool allowMpcLedOutput = (targetId != "none") && targetId.isEmpty();
     const auto devices = juce::MidiInput::getAvailableDevices();
     for (const auto& dev : devices)
     {
         const bool shouldEnable = (targetId != "none")
             && (targetId.isEmpty() || dev.identifier == targetId);
 
-        if (deviceManager.isMidiInputDeviceEnabled(dev.identifier) != shouldEnable)
-            deviceManager.setMidiInputDeviceEnabled(dev.identifier, shouldEnable);
+        const bool isMpcPort = AkaiMpcController::isMpcControlPortName(dev.name);
+        if (shouldEnable && isMpcPort)
+            allowMpcLedOutput = true;
+
+        const bool isEnabled = deviceManager.isMidiInputDeviceEnabled(dev.identifier);
+        if (shouldEnable && !isEnabled)
+        {
+            deviceManager.setMidiInputDeviceEnabled(dev.identifier, true);
+        }
+        else if (!shouldEnable && isEnabled)
+        {
+           #if JUCE_WINDOWS
+            // On Windows, closing an Akai MPC WinMM input port synchronously on the UI thread
+            // can intermittently stall inside midiInClose(). Keep MPC ports open while attached
+            // and enforce selectedMidiInputId cleanly inside handleIncomingMidiMessage().
+            if (!isMpcPort)
+                deviceManager.setMidiInputDeviceEnabled(dev.identifier, false);
+           #else
+            deviceManager.setMidiInputDeviceEnabled(dev.identifier, false);
+           #endif
+        }
+    }
+
+    const bool wasConnected = mpcController.isConnected();
+    const juce::String prevName = mpcController.getConnectedDeviceName();
+    const bool nowConnected = mpcController.refreshOutputDevice(allowMpcLedOutput);
+    const juce::String nowName = mpcController.getConnectedDeviceName();
+
+    if (wasConnected != nowConnected || prevName != nowName)
+    {
+        notifyListeners([nowConnected, nowName](Listener* l) {
+            l->mpcHardwareConnectionChanged(nowConnected, nowName);
+        });
     }
 }
 
