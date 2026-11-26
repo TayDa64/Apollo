@@ -19,6 +19,7 @@
 #include "MidiPlayer.h"
 #include "MixerGraph.h"
 #include "ExpansionInstrumentLoader.h"
+#include "MpcPadSampler.h"
 #include "SamplerInstrument.h"
 #include "SF2Instrument.h"
 #include "SFZInstrument.h"
@@ -44,6 +45,7 @@ namespace mmg // Multimodal Music Generator
 */
 class AudioEngine : public juce::AudioSource,
                     public juce::ChangeListener,
+                    public juce::MidiInputCallback,
                     public MidiPlayerListener  // Receive MIDI events from MidiPlayer
 {
 public:
@@ -74,6 +76,12 @@ public:
         
         /** Called with current playback position in seconds (on message thread) */
         virtual void playbackPositionChanged(double positionSeconds) {}
+
+        /** Called when a hardware MIDI input note-on/off arrives (on message thread) */
+        virtual void hardwareMidiNoteReceived(int noteNumber, float velocity, bool isNoteOn)
+        {
+            juce::ignoreUnused(noteNumber, velocity, isNoteOn);
+        }
     };
     
     //==========================================================================
@@ -226,6 +234,40 @@ public:
     
     /** Trigger a note for preview (fire and forget, auto-release) */
     void playNote(int trackIndex, int noteNumber, float velocity, float durationSeconds = 0.2f);
+
+    //==========================================================================
+    // Akai MPC 16-Pad Sampler & Hardware MIDI Input Routing
+    //==========================================================================
+
+    MpcPadSampler& getMpcPadSampler() { return mpcPadSampler; }
+    const MpcPadSampler& getMpcPadSampler() const { return mpcPadSampler; }
+
+    bool loadMpcPadSample(int padIndex,
+                          const juce::File& audioFile,
+                          const juce::String& customName = {},
+                          int customRootNote = -1);
+    bool loadMpcPadInstrument(int padIndex, const juce::String& instrumentId);
+    MpcXpmLoadResult loadMpcPadXpmKit(const juce::File& xpmFile);
+
+    /** Trigger a pad (0..15). Plays its custom sample if loaded, otherwise triggers fallbackAudioTrackIndex. */
+    void triggerMpcPad(int padIndex, float velocity = 0.9f, int fallbackAudioTrackIndex = -1);
+
+    /** Active audio track index (0..15) for auditioning TrackNote pads & unmapped hardware MIDI input. */
+    void setMpcPadMidiTrack(int audioTrackIndex) { mpcPadMidiTrack.store(audioTrackIndex); }
+    int getMpcPadMidiTrack() const { return mpcPadMidiTrack.load(); }
+
+    /** Sequencer playback track/channel (0..15, or -1 if unbound) that plays custom MPC pad samples.
+        Kept separate from active UI track focus so inspecting another track never hijacks its notes. */
+    void setMpcPadPlaybackTrack(int audioTrackIndex) { mpcPadPlaybackTrack.store(audioTrackIndex); }
+    int getMpcPadPlaybackTrack() const { return mpcPadPlaybackTrack.load(); }
+
+    /** Hardware MIDI input device management. "" = All connected devices, "none" = Off. */
+    juce::Array<juce::MidiDeviceInfo> getAvailableMidiInputDevices() const;
+    juce::String getSelectedMidiInputId() const;
+    void setSelectedMidiInputId(const juce::String& deviceId);
+    void refreshMidiInputDevices();
+    void setMidiLearnActive(bool active) { midiLearnActive.store(active); }
+    bool isMidiLearnActive() const { return midiLearnActive.load(); }
 
     /** Set looping state */
     void setLooping(bool shouldLoop);
@@ -496,6 +538,11 @@ private:
     void changeListenerCallback(juce::ChangeBroadcaster* source) override;
     
     //==========================================================================
+    // MidiInputCallback Implementation (hardware MIDI controllers / pad decks)
+    //==========================================================================
+    void handleIncomingMidiMessage(juce::MidiInput* source, const juce::MidiMessage& message) override;
+
+    //==========================================================================
     // MidiPlayerListener Implementation (for routing MIDI to Tracks)
     //==========================================================================
     void midiNoteOn(int channel, int note, float velocity) override;
@@ -575,6 +622,14 @@ private:
     
     // Expansion instruments
     ExpansionInstrumentLoader expansionLoader;
+
+    // MPC 16-Pad Sampler & Hardware MIDI Input state
+    MpcPadSampler mpcPadSampler;
+    std::atomic<int> mpcPadMidiTrack { 0 };
+    std::atomic<int> mpcPadPlaybackTrack { -1 };
+    std::atomic<bool> midiLearnActive { false };
+    mutable juce::CriticalSection midiInputLock;
+    juce::String selectedMidiInputId; // "" = all devices, "none" = off, otherwise device identifier
     
     // Tracks
     std::vector<std::unique_ptr<Track>> tracks;

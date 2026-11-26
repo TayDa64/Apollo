@@ -826,6 +826,10 @@ juce::String AudioEngine::initialise()
     // Connect audio source player to device manager
     deviceManager.addAudioCallback(&sourcePlayer);
     sourcePlayer.setSource(this);
+
+    // Register hardware MIDI input listener and enable connected MIDI controllers
+    deviceManager.addMidiInputDeviceCallback({}, this);
+    refreshMidiInputDevices();
     
     // Get initial audio settings
     if (auto* device = deviceManager.getCurrentAudioDevice())
@@ -851,6 +855,7 @@ void AudioEngine::shutdown()
     
     stop();
     
+    deviceManager.removeMidiInputDeviceCallback({}, this);
     sourcePlayer.setSource(nullptr);
     deviceManager.removeAudioCallback(&sourcePlayer);
     deviceManager.closeAudioDevice();
@@ -969,8 +974,9 @@ void AudioEngine::stop()
         midiPlayer.setPlaying(false);
         midiPlayer.setPosition(0.0);
         
-        // Immediately silence any sustaining track voices
+        // Immediately silence any sustaining track voices and MPC pads
         allTracksNotesOff(false);
+        mpcPadSampler.allNotesOff();
         
         // Reset test tone
         testTonePhase = 0.0;
@@ -1128,6 +1134,9 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     const juce::ScopedLock sl(tracksLock);
     for (auto& track : tracks)
         track->prepareToPlay(sampleRate, samplesPerBlockExpected);
+
+    // Prepare MPC 16-Pad Sampler
+    mpcPadSampler.prepareToPlay(sampleRate, samplesPerBlockExpected);
     
     DBG("AudioEngine::prepareToPlay - SR: " << sampleRate << ", Block: " << samplesPerBlockExpected);
 }
@@ -1138,6 +1147,7 @@ void AudioEngine::releaseResources()
     audioTransportSource.releaseResources();
     midiPlayer.releaseResources();
     mixerGraph.releaseResources();
+    mpcPadSampler.releaseResources();
     DBG("AudioEngine::releaseResources");
 }
 
@@ -1300,6 +1310,10 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
             track->renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples);
         }
     }
+
+    // Always render MPC 16-Pad Sampler so live pad hits & finger-drumming work
+    // whether transport is stopped, playing Master WAV, or playing Live MIDI Mix.
+    mpcPadSampler.renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples);
     
     // Test tone generation (for verification) - only if no MIDI or test tone enabled
     if (testToneEnabled.load() && currentSampleRate > 0)
@@ -1434,6 +1448,54 @@ void AudioEngine::changeListenerCallback(juce::ChangeBroadcaster* source)
 }
 
 //==============================================================================
+// MidiInputCallback Implementation (hardware MIDI controllers / pad decks)
+//==============================================================================
+
+void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* /*source*/,
+                                            const juce::MidiMessage& message)
+{
+    if (shuttingDown.load() || !initialised.load())
+        return;
+
+    const bool isNoteOn = message.isNoteOn() && message.getVelocity() > 0;
+    const bool isNoteOff = message.isNoteOff() || (message.isNoteOn() && message.getVelocity() == 0);
+    if (!isNoteOn && !isNoteOff)
+        return;
+
+    const int noteNum = message.getNoteNumber();
+    const float velocity = isNoteOn ? message.getFloatVelocity() : 0.0f;
+
+    // Ultra-low-latency audio trigger directly on MIDI input thread (bypassed during MIDI Learn)
+    if (!midiLearnActive.load())
+    {
+        if (isNoteOn)
+        {
+            const bool playedPadSample = mpcPadSampler.triggerByMidiNote(noteNum, velocity);
+            if (!playedPadSample)
+            {
+                const int targetTrack = juce::jmax(0, mpcPadMidiTrack.load());
+                const juce::ScopedLock sl(tracksLock);
+                if (targetTrack >= 0 && targetTrack < (int)tracks.size() && tracks[(size_t)targetTrack] != nullptr)
+                    tracks[(size_t)targetTrack]->noteOn(noteNum, velocity);
+            }
+        }
+        else
+        {
+            mpcPadSampler.releaseByMidiNote(noteNum);
+            const int targetTrack = juce::jmax(0, mpcPadMidiTrack.load());
+            const juce::ScopedLock sl(tracksLock);
+            if (targetTrack >= 0 && targetTrack < (int)tracks.size() && tracks[(size_t)targetTrack] != nullptr)
+                tracks[(size_t)targetTrack]->noteOff(noteNum);
+        }
+    }
+
+    // Notify UI on message thread (pad glow, MIDI Learn, optional Step Rec)
+    notifyListeners([noteNum, velocity, isNoteOn](Listener* l) {
+        l->hardwareMidiNoteReceived(noteNum, velocity, isNoteOn);
+    });
+}
+
+//==============================================================================
 // MidiPlayerListener Implementation (for routing MIDI to Tracks)
 //==============================================================================
 
@@ -1459,6 +1521,11 @@ void AudioEngine::midiNoteOn(int channel, int note, float velocity)
         }
     }
     if (anySolo && !track->isSoloed())
+        return;
+
+    // If this track owns the active MPC Pad custom kit and a custom pad sample owns this note, play it!
+    const int kitTrack = mpcPadPlaybackTrack.load();
+    if (kitTrack >= 0 && channel == kitTrack && mpcPadSampler.triggerByMidiNote(note, velocity))
         return;
 
     track->noteOn(note, velocity);
@@ -1891,6 +1958,88 @@ void AudioEngine::playNote(int trackIndex, int noteNumber, float velocity, float
         if (auto* track = getTrack(trackIndex))
             track->noteOff(noteNumber);
     });
+}
+
+//==============================================================================
+// Akai MPC 16-Pad Sampler & Hardware MIDI Input Helpers
+//==============================================================================
+
+bool AudioEngine::loadMpcPadSample(int padIndex,
+                                   const juce::File& audioFile,
+                                   const juce::String& customName,
+                                   int customRootNote)
+{
+    const bool ok = mpcPadSampler.loadSampleForPad(padIndex, audioFile, formatManager, customName, customRootNote);
+    if (ok && mpcPadPlaybackTrack.load() < 0)
+        mpcPadPlaybackTrack.store(juce::jmax(0, mpcPadMidiTrack.load()));
+    return ok;
+}
+
+bool AudioEngine::loadMpcPadInstrument(int padIndex, const juce::String& instrumentId)
+{
+    const bool ok = mpcPadSampler.loadInstrumentForPad(padIndex, instrumentId, expansionLoader, formatManager);
+    if (ok && mpcPadPlaybackTrack.load() < 0)
+        mpcPadPlaybackTrack.store(juce::jmax(0, mpcPadMidiTrack.load()));
+    return ok;
+}
+
+MpcXpmLoadResult AudioEngine::loadMpcPadXpmKit(const juce::File& xpmFile)
+{
+    auto res = mpcPadSampler.loadXpmKit(xpmFile, formatManager);
+    if (res.success && mpcPadPlaybackTrack.load() < 0)
+        mpcPadPlaybackTrack.store(juce::jmax(0, mpcPadMidiTrack.load()));
+    return res;
+}
+
+void AudioEngine::triggerMpcPad(int padIndex, float velocity, int fallbackAudioTrackIndex)
+{
+    if (mpcPadSampler.triggerPad(padIndex, velocity))
+        return;
+
+    const auto cfg = mpcPadSampler.getPadConfig(padIndex);
+    const int targetTrack = (fallbackAudioTrackIndex >= 0)
+        ? fallbackAudioTrackIndex
+        : juce::jmax(0, mpcPadMidiTrack.load());
+    playNote(targetTrack, cfg.midiNote, juce::jlimit(0.05f, 1.0f, velocity), 0.28f);
+}
+
+juce::Array<juce::MidiDeviceInfo> AudioEngine::getAvailableMidiInputDevices() const
+{
+    return juce::MidiInput::getAvailableDevices();
+}
+
+juce::String AudioEngine::getSelectedMidiInputId() const
+{
+    const juce::ScopedLock sl(midiInputLock);
+    return selectedMidiInputId;
+}
+
+void AudioEngine::setSelectedMidiInputId(const juce::String& deviceId)
+{
+    {
+        const juce::ScopedLock sl(midiInputLock);
+        selectedMidiInputId = deviceId;
+    }
+    refreshMidiInputDevices();
+}
+
+void AudioEngine::refreshMidiInputDevices()
+{
+    juce::String targetId;
+    {
+        const juce::ScopedLock sl(midiInputLock);
+        targetId = selectedMidiInputId;
+    }
+
+    const auto devices = juce::MidiInput::getAvailableDevices();
+    for (const auto& dev : devices)
+    {
+        const bool shouldEnable = (targetId != "none")
+            && (targetId.isEmpty() || dev.identifier == targetId);
+
+        if (deviceManager.isMidiInputDeviceEnabled(dev.identifier) != shouldEnable)
+            deviceManager.setMidiInputDeviceEnabled(dev.identifier, shouldEnable);
+    }
 }
 
 void AudioEngine::loadInstrument(int trackIndex, const juce::File& sampleFile, const juce::String& instrumentName)

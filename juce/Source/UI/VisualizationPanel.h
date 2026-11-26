@@ -14,6 +14,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "Visualization/PianoRollComponent.h"
+#include "Visualization/MpcPadDeckComponent.h"
 #include "Visualization/WaveformComponent.h"
 #include "Visualization/SpectrumComponent.h"
 #include "Visualization/GenreTheme.h"
@@ -36,6 +37,7 @@
 class VisualizationPanel : public juce::Component,
                            public RecentFilesPanel::Listener,
                            public PianoRollComponent::Listener,
+                           public MpcPadDeckComponent::Listener,
                            public UI::ArrangementView::Listener,
                            private mmg::AudioEngine::VisualizationListener
 {
@@ -79,19 +81,29 @@ public:
     void setLoopRegion(double startSeconds, double endSeconds);
     void clearLoopRegion();
     
-    /** Set available instruments for track selection. */
+    /** Set available instruments for track selection and MPC pad assignment. */
     void setAvailableInstruments(const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory)
     {
         if (arrangementView)
             arrangementView->setAvailableInstruments(byCategory);
+        if (mpcPadDeck)
+            mpcPadDeck->setAvailableInstruments(byCategory);
     }
 
-    /** Set additional/manual catalog instruments for track dropdowns. */
+    /** Set additional/manual catalog instruments for track dropdowns and MPC pad assignment. */
     void setAdditionalInstrumentMenuItems(const std::vector<UI::InstrumentMenuItem>& items)
     {
         if (arrangementView)
             arrangementView->setAdditionalInstrumentMenuItems(items);
+        if (mpcPadDeck)
+            mpcPadDeck->setAdditionalInstrumentMenuItems(items);
     }
+
+    /** Route QWERTY key presses to the MPC 16-Pad Deck when Piano Roll + Pad Deck are active. */
+    bool handlePadKeyPressed(const juce::KeyPress& key);
+
+    /** Reload persisted MPC pad assignments after loading/creating a project. */
+    void refreshMpcPadsFromProjectState();
     
     //==============================================================================
     // Forward listener interface
@@ -120,6 +132,11 @@ private:
     void pianoRollNoteHovered(const MidiNoteEvent* note) override;
     void pianoRollSeekRequested(double positionSeconds) override;
     void pianoRollSoloTrackChanged(int soloedTrack) override;
+    void pianoRollPadDeckToggled(bool visible) override;
+
+    // MpcPadDeckComponent::Listener
+    void mpcPadNoteRecorded(int midiNote, int velocity) override;
+    void mpcPadStatusMessage(const juce::String& message) override;
     
     // ArrangementView::Listener
     void arrangementTrackSelected(int trackIndex) override;
@@ -152,6 +169,8 @@ private:
     // Content panels
     std::unique_ptr<UI::ArrangementView> arrangementView;
     std::unique_ptr<PianoRollComponent> pianoRoll;
+    std::unique_ptr<MpcPadDeckComponent> mpcPadDeck;
+    bool mpcPadDeckVisible = false;
     std::unique_ptr<WaveformComponent> waveform;
     std::unique_ptr<SpectrumComponent> spectrum;
     std::unique_ptr<RecentFilesPanel> recentFiles;
@@ -208,6 +227,7 @@ private:
     void updateTheme();
 
     void updatePianoRollDrumModeForCurrentSoloTrack();
+    void syncMpcPadDeckTrackContext();
     
     static constexpr int tabHeight = 28;
     static constexpr int generationResultSummaryHeight = 76;

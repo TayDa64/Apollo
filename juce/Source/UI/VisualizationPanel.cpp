@@ -61,6 +61,11 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     pianoRoll->setBPM(appState.getBPM());
     pianoRoll->setProjectState(&appState.getProjectState()); // Connect to project state
     addChildComponent(*pianoRoll);  // Hidden by default, Arrange tab is first
+
+    // Create togglable Akai MPC 16-Pad Deck (docks cleanly inside Piano Roll tab)
+    mpcPadDeck = std::make_unique<MpcPadDeckComponent>(audioEngine, &appState.getProjectState());
+    mpcPadDeck->addListener(this);
+    addChildComponent(*mpcPadDeck);
     
     // Create waveform visualizer
     waveform = std::make_unique<WaveformComponent>();
@@ -272,6 +277,9 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     // Load initial values from ProjectState (track 0) and apply to engine
     syncDefaultSynthControlsFromProject(selectedTrackIndex);
     applyDefaultSynthControlsToEngine(selectedTrackIndex);
+    if (pianoRoll)
+        pianoRoll->soloTrack(selectedTrackIndex);
+    syncMpcPadDeckTrackContext();
     
     // Set default theme
     themeManager.setTheme(GenreTheme::defaultTheme());
@@ -337,9 +345,64 @@ void VisualizationPanel::updatePianoRollDrumModeForCurrentSoloTrack()
     const int solo = pianoRoll->getSoloedTrack();
     bool shouldBeDrum = false;
     if (solo >= 0 && solo < trackIsDrumKit.size())
+    {
         shouldBeDrum = trackIsDrumKit[solo];
+    }
+
+    // Also infer drum mode from ProjectState track metadata (MIDI channel 9 / track name)
+    if (!shouldBeDrum && solo >= 0)
+    {
+        auto trackNode = appState.getProjectState().getTrackNode(solo);
+        if (trackNode.isValid())
+        {
+            const int midiCh = (int)trackNode.getProperty(Project::IDs::midiChannel, -1);
+            const auto trackName = trackNode.getProperty(Project::IDs::name).toString();
+            if (midiCh == 9 || trackName.containsIgnoreCase("drum") || trackName.containsIgnoreCase("kit") || trackName.containsIgnoreCase("perc"))
+                shouldBeDrum = true;
+        }
+    }
 
     pianoRoll->setDrumMode(shouldBeDrum);
+}
+
+void VisualizationPanel::syncMpcPadDeckTrackContext()
+{
+    if (!mpcPadDeck)
+        return;
+
+    const int projTrack = (pianoRoll && pianoRoll->getSoloedTrack() >= 0)
+        ? pianoRoll->getSoloedTrack()
+        : juce::jmax(0, selectedTrackIndex);
+
+    int audioTrack = projTrack;
+    juce::String trackName = "Track " + juce::String(projTrack + 1);
+    auto trackNode = appState.getProjectState().getTrackNode(projTrack);
+    if (trackNode.isValid())
+    {
+        if (trackNode.hasProperty(Project::IDs::midiChannel))
+            audioTrack = (int)trackNode.getProperty(Project::IDs::midiChannel);
+        const auto nameProp = trackNode.getProperty(Project::IDs::name).toString();
+        if (nameProp.isNotEmpty())
+            trackName = nameProp;
+    }
+
+    mpcPadDeck->setActiveTrackContext(projTrack, audioTrack, trackName);
+}
+
+bool VisualizationPanel::handlePadKeyPressed(const juce::KeyPress& key)
+{
+    if (currentTab == 1 && mpcPadDeckVisible && mpcPadDeck != nullptr)
+        return mpcPadDeck->handleKeyPress(key);
+    return false;
+}
+
+void VisualizationPanel::refreshMpcPadsFromProjectState()
+{
+    if (mpcPadDeck)
+    {
+        mpcPadDeck->setProjectState(&appState.getProjectState());
+        syncMpcPadDeckTrackContext();
+    }
 }
 
 VisualizationPanel::~VisualizationPanel()
@@ -351,6 +414,8 @@ VisualizationPanel::~VisualizationPanel()
         arrangementView->removeListener(this);
     if (pianoRoll)
         pianoRoll->removeListener(this);
+    if (mpcPadDeck)
+        mpcPadDeck->removeListener(this);
     if (recentFiles)
         recentFiles->removeListener(this);
 }
@@ -409,7 +474,24 @@ void VisualizationPanel::resized()
     if (arrangementView)
         arrangementView->setBounds(contentArea);
     if (pianoRoll)
-        pianoRoll->setBounds(contentArea);
+    {
+        if (currentTab == 1 && mpcPadDeckVisible && mpcPadDeck != nullptr)
+        {
+            auto splitArea = contentArea;
+            const int totalW = splitArea.getWidth();
+            int deckW = (totalW >= 540)
+                ? juce::jlimit(296, 360, totalW * 34 / 100)
+                : juce::jmin(260, totalW / 2);
+            deckW = juce::jlimit(180, juce::jmax(180, totalW - 220), deckW);
+            auto padArea = splitArea.removeFromRight(deckW);
+            pianoRoll->setBounds(splitArea);
+            mpcPadDeck->setBounds(padArea);
+        }
+        else
+        {
+            pianoRoll->setBounds(contentArea);
+        }
+    }
     if (waveform)
         waveform->setBounds(contentArea);
     if (spectrum)
@@ -539,6 +621,15 @@ void VisualizationPanel::loadMidiFile(const juce::File& midiFile)
             DBG("  ArrangementView rebound");
         }
         
+        // Keep Piano Roll focused on Track 0 (clean single-track view) after loading a new song
+        if (pianoRoll)
+        {
+            selectedTrackIndex = 0;
+            pianoRoll->soloTrack(0);
+            updatePianoRollDrumModeForCurrentSoloTrack();
+            syncMpcPadDeckTrackContext();
+        }
+
         // Switch to Arrange view to show all tracks
         showTab(0);
         DBG("  Switched to Arrange tab");
@@ -569,16 +660,23 @@ void VisualizationPanel::showTab(int index)
     // Update visibility
     if (arrangementView) arrangementView->setVisible(currentTab == 0);
     if (pianoRoll) pianoRoll->setVisible(currentTab == 1);
+    if (mpcPadDeck) mpcPadDeck->setVisible(currentTab == 1 && mpcPadDeckVisible);
     if (waveform) waveform->setVisible(currentTab == 2);
     if (spectrum) spectrum->setVisible(currentTab == 3);
     if (recentFiles) recentFiles->setVisible(currentTab == 4);
     
-    // Sync track count when switching to Piano Roll
+    // Sync track count, active track focus, drum mode, and MPC pad routing when switching to Piano Roll
     if (currentTab == 1 && pianoRoll && arrangementView)
     {
         int trackCount = arrangementView->getTrackList().getTrackCount();
         pianoRoll->setTrackCount(trackCount);
+        if (pianoRoll->getSoloedTrack() >= trackCount && trackCount > 0)
+            pianoRoll->soloTrack(0);
+        updatePianoRollDrumModeForCurrentSoloTrack();
+        syncMpcPadDeckTrackContext();
     }
+
+    resized();
     
     updateTabButtons();
     
@@ -730,7 +828,7 @@ void VisualizationPanel::analyzeFileRequested(const juce::File& file)
 
 void VisualizationPanel::pianoRollNoteHovered(const MidiNoteEvent* note)
 {
-    if (currentTab == 0)
+    if (currentTab == 1)
     {
         if (note != nullptr)
         {
@@ -754,7 +852,7 @@ void VisualizationPanel::pianoRollSeekRequested(double positionSeconds)
 void VisualizationPanel::pianoRollSoloTrackChanged(int soloedTrack)
 {
     // When the user selects a specific track in the Piano Roll, treat it as the active track
-    // for Default Synth controls and per-track UI context.
+    // for Default Synth controls, MPC Pad Deck routing, and per-track UI context.
     if (soloedTrack >= 0)
     {
         selectedTrackIndex = soloedTrack;
@@ -763,6 +861,30 @@ void VisualizationPanel::pianoRollSoloTrackChanged(int soloedTrack)
         applyDefaultSynthControlsToEngine(soloedTrack);
         updatePianoRollDrumModeForCurrentSoloTrack();
     }
+    syncMpcPadDeckTrackContext();
+}
+
+void VisualizationPanel::pianoRollPadDeckToggled(bool visible)
+{
+    mpcPadDeckVisible = visible;
+    if (mpcPadDeck)
+        mpcPadDeck->setVisible(currentTab == 1 && mpcPadDeckVisible);
+
+    syncMpcPadDeckTrackContext();
+    resized();
+    repaint();
+}
+
+void VisualizationPanel::mpcPadNoteRecorded(int midiNote, int velocity)
+{
+    if (pianoRoll)
+        pianoRoll->insertNoteAtPlayhead(midiNote, velocity);
+}
+
+void VisualizationPanel::mpcPadStatusMessage(const juce::String& message)
+{
+    if (currentTab == 1)
+        infoLabel.setText(message, juce::dontSendNotification);
 }
 
 void VisualizationPanel::arrangementTrackSelected(int trackIndex)
@@ -779,18 +901,28 @@ void VisualizationPanel::arrangementTrackSelected(int trackIndex)
 
     pianoRoll->setAuditionTrackIndex(trackIndex);
 
-    // In "All Tracks" mode, keep key labels aligned with the active track.
-    if (pianoRoll->getSoloedTrack() < 0)
+    // Keep Piano Roll single-track focus synchronized with the selected track in Arrange
+    // (unless the user explicitly chose "All Tracks (Overlay)").
+    if (pianoRoll->getSoloedTrack() >= 0)
+    {
+        pianoRoll->soloTrack(trackIndex);
+        updatePianoRollDrumModeForCurrentSoloTrack();
+    }
+    else
     {
         const bool isKit = (trackIndex >= 0 && trackIndex < trackIsDrumKit.size()) ? trackIsDrumKit[trackIndex] : false;
         pianoRoll->setDrumMode(isKit);
     }
+
+    syncMpcPadDeckTrackContext();
 }
 
 void VisualizationPanel::arrangementTrackPianoRollRequested(int trackIndex)
 {
     DBG("ArrangementView requested Piano Roll for track " << trackIndex);
     
+    selectedTrackIndex = trackIndex;
+
     // Switch to Piano Roll tab and solo the requested track
     showTab(1);  // Piano Roll is tab 1
     
@@ -798,6 +930,7 @@ void VisualizationPanel::arrangementTrackPianoRollRequested(int trackIndex)
     {
         pianoRoll->soloTrack(trackIndex);
         updatePianoRollDrumModeForCurrentSoloTrack();
+        syncMpcPadDeckTrackContext();
         infoLabel.setText("Editing Track " + juce::String(trackIndex + 1), juce::dontSendNotification);
     }
 }

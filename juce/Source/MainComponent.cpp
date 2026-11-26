@@ -1604,11 +1604,16 @@ MainComponent::~MainComponent()
 void MainComponent::onNewProjectCreated()
 {
     syncTrackAudioFromProjectState();
+    audioEngine.getMpcPadSampler().resetAllPadsToDefaults();
+    if (visualizationPanel)
+        visualizationPanel->refreshMpcPadsFromProjectState();
 }
 
 void MainComponent::onProjectLoaded(const juce::File& /*file*/)
 {
     syncTrackAudioFromProjectState();
+    if (visualizationPanel)
+        visualizationPanel->refreshMpcPadsFromProjectState();
 }
 
 //==============================================================================
@@ -5274,6 +5279,10 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
         // Don't consume any other keys - let TextEditor handle them
         return false;
     }
+
+    // Route QWERTY pad keys & active Key Learn capture to the MPC 16-Pad Deck when visible
+    if (visualizationPanel && visualizationPanel->handlePadKeyPressed(key))
+        return true;
     
     // ==========================================================================
     // Transport Controls (DAW-standard shortcuts)

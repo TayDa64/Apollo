@@ -1,0 +1,182 @@
+/*
+  ==============================================================================
+
+    MpcPadDeckComponent.h
+
+    Togglable 16-pad Akai MPC-style Bank A pad deck for the Piano Roll.
+
+    Phase 1 foundation (Round 2 Part 1, Slice 2):
+    - 4x4 Akai MPC pad layout (A01..A16, bottom-left to top-right)
+    - Ergonomic QWERTY key mapping (1234 / QWER / ASDF / ZXCV) + Key Learn
+    - Hardware MIDI input selector + per-pad MIDI Learn + live visual feedback
+    - Per-pad audio sample loading (.wav/.aif/.flac/.ogg/.mp3), drag-and-drop,
+      expansion/library instrument assignment, and .xpm kit loading
+    - Per-pad Level, Pan, Tune controls + optional Step/Live Rec to Piano Roll
+    - ProjectState persistence (<MPC_PADS>)
+
+  ==============================================================================
+*/
+
+#pragma once
+
+#include <juce_gui_basics/juce_gui_basics.h>
+#include "../../Audio/AudioEngine.h"
+#include "../../Project/ProjectState.h"
+#include "../TrackList/TrackHeaderComponent.h"
+#include <array>
+#include <map>
+#include <vector>
+
+class MpcPadDeckComponent : public juce::Component,
+                            public juce::FileDragAndDropTarget,
+                            private mmg::AudioEngine::Listener,
+                            private juce::Timer
+{
+public:
+    class Listener
+    {
+    public:
+        virtual ~Listener() = default;
+        /** Fired when a pad (or hardware MIDI note) is triggered while Step/Live Rec is enabled. */
+        virtual void mpcPadNoteRecorded(int midiNote, int velocity)
+        {
+            juce::ignoreUnused(midiNote, velocity);
+        }
+        /** Fired for status bar feedback if desired. */
+        virtual void mpcPadStatusMessage(const juce::String& message)
+        {
+            juce::ignoreUnused(message);
+        }
+    };
+
+    MpcPadDeckComponent(mmg::AudioEngine& engine, Project::ProjectState* state);
+    ~MpcPadDeckComponent() override;
+
+    //==========================================================================
+    void setProjectState(Project::ProjectState* state);
+    void setActiveTrackContext(int projectTrackIndex, int audioTrackIndex, const juce::String& trackName);
+
+    void setAvailableInstruments(const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory);
+    void setAdditionalInstrumentMenuItems(const std::vector<UI::InstrumentMenuItem>& items);
+
+    /** Handle QWERTY pad trigger or active Key Learn capture. Returns true if consumed. */
+    bool handleKeyPress(const juce::KeyPress& key);
+
+    /** Sync persisted pad configs from ProjectState into MpcPadSampler. */
+    void loadPadsFromProjectState();
+
+    /** Save current pad configs into ProjectState (<MPC_PADS>). */
+    void savePadsToProjectState();
+
+    void addListener(Listener* listener) { listeners.add(listener); }
+    void removeListener(Listener* listener) { listeners.remove(listener); }
+
+    //==========================================================================
+    // Component overrides
+    void paint(juce::Graphics& g) override;
+    void resized() override;
+    void visibilityChanged() override;
+    void mouseDown(const juce::MouseEvent& event) override;
+    void mouseMove(const juce::MouseEvent& event) override;
+    void mouseExit(const juce::MouseEvent& event) override;
+    bool keyPressed(const juce::KeyPress& key) override;
+
+    //==========================================================================
+    // FileDragAndDropTarget overrides
+    bool isInterestedInFileDrag(const juce::StringArray& files) override;
+    void fileDragEnter(const juce::StringArray& files, int x, int y) override;
+    void fileDragMove(const juce::StringArray& files, int x, int y) override;
+    void fileDragExit(const juce::StringArray& files) override;
+    void filesDropped(const juce::StringArray& files, int x, int y) override;
+
+private:
+    // AudioEngine::Listener
+    void hardwareMidiNoteReceived(int noteNumber, float velocity, bool isNoteOn) override;
+
+    // Timer (glow decay + MIDI device list refresh)
+    void timerCallback() override;
+
+    //==========================================================================
+    // Internal helpers
+    int getPadIndexAt(juce::Point<int> point) const;
+    void selectPad(int padIndex);
+    void triggerPadFromUI(int padIndex, float velocity);
+    void showPadContextMenu(int padIndex, juce::Point<int> screenPos);
+    void browseAndLoadSampleForPad(int padIndex);
+    void browseAndLoadXpmKit();
+    void loadXpmKitFile(const juce::File& xpmFile);
+    void loadSampleFileForPad(int padIndex, const juce::File& file);
+    void loadCatalogInstrumentForPad(int padIndex, const juce::String& instrumentId, const juce::String& displayName);
+
+    void beginKeyLearn(int padIndex);
+    void cancelKeyLearn();
+    void beginMidiLearn(int padIndex);
+    void cancelMidiLearn();
+
+    void refreshMidiInputSelector();
+    void syncInspectorFromSelectedPad();
+    void updateToggleStyles();
+    void setStatusText(const juce::String& text);
+
+    //==========================================================================
+    mmg::AudioEngine& audioEngine;
+    Project::ProjectState* projectState = nullptr;
+    juce::ListenerList<Listener> listeners;
+
+    int activeProjectTrackIndex = 0;
+    int activeAudioTrackIndex = 0;
+    juce::String activeTrackName { "Track 1" };
+
+    // Header & routing controls
+    juce::TextButton loadXpmButton { "Load .XPM" };
+    juce::ComboBox midiInputSelector;
+    juce::TextButton qwertyToggle { "Keys" };
+    juce::TextButton fullLevelToggle { "Full" };
+    juce::TextButton stepRecToggle { "Rec" };
+
+    // Selected-pad inspector controls
+    juce::TextButton loadSampleButton { "Sample..." };
+    juce::TextButton keyLearnButton { "Key Learn" };
+    juce::TextButton midiLearnButton { "MIDI Learn" };
+    juce::TextButton clearPadButton { "Clear" };
+
+    juce::Slider padVolumeSlider;
+    juce::Slider padPanSlider;
+    juce::Slider padTuneSlider;
+    bool updatingInspector = false;
+
+    // File chooser kept alive for async native dialog
+    std::unique_ptr<juce::FileChooser> activeFileChooser;
+
+    // Available instruments for right-click assignment menu
+    std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>> availableInstruments;
+    std::vector<UI::InstrumentMenuItem> additionalInstrumentMenuItems;
+
+    // Interactive pad state
+    std::array<juce::Rectangle<int>, mmg::MpcPadSampler::numPads> padBounds;
+    std::array<float, mmg::MpcPadSampler::numPads> padFlash { {} };
+    juce::Rectangle<int> padGridBounds;
+    juce::Rectangle<int> inspectorBounds;
+
+    int selectedPadIndex = 0;
+    int hoveredPadIndex = -1;
+    int keyLearnPadIndex = -1;
+    int midiLearnPadIndex = -1;
+
+    bool qwertyEnabled = true;
+    bool fullLevelEnabled = true;
+    bool stepRecordEnabled = false;
+
+    // Drag-and-drop visual state
+    bool isFileDragOver = false;
+    bool fileDragIsXpm = false;
+    int fileDragHoverPad = -1;
+
+    // MIDI device refresh tracking
+    juce::StringArray cachedMidiDeviceIds;
+    int midiRefreshTickCounter = 0;
+
+    juce::String statusText { "Drop WAV/XPM on pads · Right-click for instruments" };
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MpcPadDeckComponent)
+};

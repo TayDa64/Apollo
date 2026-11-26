@@ -549,6 +549,17 @@ namespace Project
         return node;
     }
 
+    juce::ValueTree ProjectState::getMpcPadsNode()
+    {
+        auto node = projectTree.getChildWithName(IDs::MPC_PADS);
+        if (!node.isValid())
+        {
+            node = juce::ValueTree(IDs::MPC_PADS);
+            projectTree.addChild(node, -1, nullptr);
+        }
+        return node;
+    }
+
     void ProjectState::setTrackVolume(int trackIndex, float volume)
     {
         auto track = getTrackNode(trackIndex);

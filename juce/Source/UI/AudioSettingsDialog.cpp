@@ -72,7 +72,7 @@ void AudioSettingsDialog::setupDeviceSelector()
         audioEngine.getDeviceManager(),
         0, 0,     // No input channels
         1, 2,     // 1-2 output channels (mono/stereo)
-        false,    // No MIDI input
+        true,     // Show MIDI input options (hardware pad controllers / keyboards)
         false,    // No MIDI output
         true,     // Show stereo pairs
         false     // Don't hide advanced options (show sample rate, buffer)

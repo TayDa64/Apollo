@@ -127,6 +127,23 @@ public:
     /** In "All Tracks" mode, set which track should receive piano-key auditions. */
     void setAuditionTrackIndex(int trackIndex);
 
+    /** Enable/disable translucent non-editable ghost notes from other tracks (standalone single-track mode). */
+    void setShowGhostNotes(bool show);
+    bool isShowingGhostNotes() const { return showGhostNotes; }
+
+    /** Sync visual state of the standalone 16-Pad MPC Deck toggle button. */
+    void setPadDeckVisible(bool visible);
+    bool isPadDeckVisible() const { return padDeckVisible; }
+
+    /** Return the active project track index for editing/recording (never negative if tracks exist). */
+    int getActiveEditTrackIndex() const { return (soloedTrack >= 0) ? soloedTrack : lastAuditionTrackIndex; }
+
+    /** Resolve project track index to AudioEngine MIDI channel / audio track index. */
+    int getActiveAudioTrackIndex() const { return resolveAudioTrackIndex(getActiveEditTrackIndex()); }
+
+    /** Insert a note into the active track at the current playhead (quantized to grid). */
+    void insertNoteAtPlayhead(int noteNumber, int velocity, double lengthBeats = 0.25, bool advancePlayheadWhenStopped = true);
+
     //==============================================================================
     // Drum mode (labels keys with drum names)
     void setDrumMode(bool enabled);
@@ -161,6 +178,8 @@ public:
         virtual void pianoRollHorizontalZoomRequested(float newZoom) {}  // For embedded mode sync
         /** Called when the Piano Roll's track selector changes. -1 means "All Tracks". */
         virtual void pianoRollSoloTrackChanged(int soloedTrack) { juce::ignoreUnused(soloedTrack); }
+        /** Called when the user toggles the 16-Pad MPC Deck button in the Piano Roll toolbar. */
+        virtual void pianoRollPadDeckToggled(bool visible) { juce::ignoreUnused(visible); }
     };
     
     void addListener(Listener* listener);
@@ -186,11 +205,13 @@ private:
     
     //==============================================================================
     // Drawing methods
+    void drawStandaloneToolbar(juce::Graphics& g);
     void drawBackground(juce::Graphics& g);
     void drawTimeRuler(juce::Graphics& g);  // Bar:Beat timeline ruler
     void drawPianoKeys(juce::Graphics& g);
     void drawGridLines(juce::Graphics& g);
     void drawLoopRegion(juce::Graphics& g);
+    void drawLoopBrackets(juce::Graphics& g);
     void drawNotes(juce::Graphics& g);
     void drawPlayhead(juce::Graphics& g);
     void drawNoteTooltip(juce::Graphics& g);
@@ -249,13 +270,20 @@ private:
     static constexpr int pianoKeyWidth = 60;
     static constexpr int whiteKeyHeight = 12;
     static constexpr int blackKeyWidth = 35;
-    static constexpr int timeRulerHeight = 24;  // Height of bar:beat time ruler
+    static constexpr int standaloneToolbarHeight = 30; // Track Focus, Ghost Notes, 16 Pads bar
+    static constexpr int timeRulerHeight = 24;         // Height of bar:beat time ruler
     
     // Get effective key width (0 in embedded mode to maximize note area)
     int getEffectiveKeyWidth() const { return embeddedMode ? 0 : pianoKeyWidth; }
     
-    // Get effective ruler height (shows in all modes for bar:beat display)
+    // Get effective toolbar height (standalone mode only)
+    int getEffectiveToolbarHeight() const { return embeddedMode ? 0 : standaloneToolbarHeight; }
+
+    // Get effective ruler height (standalone mode only)
     int getEffectiveRulerHeight() const { return embeddedMode ? 0 : timeRulerHeight; }
+
+    // Total vertical chrome above note grid
+    int getEffectiveTopOffset() const { return getEffectiveToolbarHeight() + getEffectiveRulerHeight(); }
     
     // Note range
     static constexpr int minNote = 21;   // A0
@@ -273,7 +301,9 @@ private:
     // Track colors and visibility
     juce::Array<juce::Colour> trackColors;
     juce::Array<bool> trackVisible;
-    int soloedTrack = -1;  // -1 = none
+    int soloedTrack = 0;   // Default to Track 0 (industry-standard single-track focus; -1 = All Tracks overlay)
+    bool showGhostNotes = true;  // Show translucent non-editable reference notes from other tracks
+    bool padDeckVisible = false; // Togglable 16-pad Akai MPC Deck
 
     // Audition routing in "All Tracks" mode
     int lastAuditionTrackIndex = 0;
@@ -281,10 +311,16 @@ private:
     // Drum-mode labelling (for drum kits)
     bool drumMode = false;
     
-    // Track Selection UI
+    // Standalone Toolbar UI
     juce::ComboBox trackSelector;
+    juce::TextButton ghostNotesButton { "Ghost" };
+    juce::TextButton padDeckToggleButton { "16 Pads" };
+    juce::StringArray lastTrackSelectorLabels;
     void updateTrackList();
-    bool embeddedMode = false;  // When true, hides track selector (for ArrangementView)
+    void updateToolbarButtonStyles();
+    void centerVerticalOnTrackNotes(int trackIndex);
+    bool needsStandaloneVerticalCenter = true;
+    bool embeddedMode = false;  // When true, hides toolbar & track selector (for ArrangementView)
     
     // Mouse interaction
     MidiNoteEvent* hoveredNote = nullptr;

@@ -124,6 +124,8 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/Audio/SimpleSynthVoice.h
     Source/Audio/ExpansionInstrumentLoader.cpp
     Source/Audio/ExpansionInstrumentLoader.h
+    Source/Audio/MpcPadSampler.cpp
+    Source/Audio/MpcPadSampler.h
     Source/Audio/SamplerInstrument.cpp
     Source/Audio/SamplerInstrument.h
     
@@ -213,6 +215,8 @@ target_sources(MultimodalMusicGen PRIVATE
     # Visualization Components
     Source/UI/Visualization/PianoRollComponent.cpp
     Source/UI/Visualization/PianoRollComponent.h
+    Source/UI/Visualization/MpcPadDeckComponent.cpp
+    Source/UI/Visualization/MpcPadDeckComponent.h
     Source/UI/Visualization/WaveformComponent.cpp
     Source/UI/Visualization/WaveformComponent.h
     Source/UI/Visualization/SpectrumComponent.cpp

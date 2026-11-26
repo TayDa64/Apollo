@@ -81,6 +81,18 @@ namespace Project
         static const juce::Identifier defaultSynthLfoRate("defaultSynthLfoRate");
         static const juce::Identifier defaultSynthLfoDepth("defaultSynthLfoDepth");
         
+        // MPC 16-Pad Deck
+        static const juce::Identifier MPC_PADS("MPC_PADS");
+        static const juce::Identifier PAD("PAD");
+        static const juce::Identifier playbackTrack("playbackTrack");
+        static const juce::Identifier midiNote("midiNote");
+        static const juce::Identifier keyCode("keyCode");
+        static const juce::Identifier sourceType("sourceType");
+        static const juce::Identifier samplePath("samplePath");
+        static const juce::Identifier rootNote("rootNote");
+        static const juce::Identifier tune("tune");
+        static const juce::Identifier muteGroup("muteGroup");
+
         static const juce::Identifier path("path");
         static const juce::Identifier id("id");
         static const juce::Identifier bus("bus");
@@ -168,6 +180,7 @@ namespace Project
         juce::ValueTree getTrackNode(int index);
         juce::ValueTree getInstrumentsNode();
         juce::ValueTree getFXChainsNode();
+        juce::ValueTree getMpcPadsNode();
         
         //==============================================================================
         // FX Chain Management
