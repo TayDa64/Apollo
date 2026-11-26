@@ -126,6 +126,10 @@ public:
     
     /** Set tempo multiplier (1.0 = normal speed) */
     void setTempoMultiplier(double multiplier) { tempoMultiplier = multiplier; }
+
+    /** Allow playback/seeking past totalDurationSeconds (e.g. while recording new bars). */
+    void setExtendBeyondEnd(bool shouldExtend) { extendBeyondEnd.store(shouldExtend); }
+    bool isExtendBeyondEnd() const { return extendBeyondEnd.load(); }
     
     //==========================================================================
     // Audio Rendering
@@ -234,6 +238,8 @@ private:
 
     // Whether to render internal fallback synth audio
     std::atomic<bool> renderInternalSynth { true };
+    // Whether playback/position can extend past totalDurationSeconds while recording
+    std::atomic<bool> extendBeyondEnd { false };
     
     // Voice count
     static constexpr int numVoices { 16 };

@@ -417,8 +417,11 @@ void MidiPlayer::setPlaying(bool shouldPlay)
 void MidiPlayer::setPosition(double positionInSeconds)
 {
     const juce::ScopedLock sl(playbackLock);
-    // Clamp to valid range
-    currentPositionSeconds = juce::jlimit(0.0, totalDurationSeconds, positionInSeconds);
+    // Allow advancing past current end when recording/step-recording new bars
+    if (extendBeyondEnd.load() || totalDurationSeconds <= 0.0)
+        currentPositionSeconds = juce::jmax(0.0, positionInSeconds);
+    else
+        currentPositionSeconds = juce::jlimit(0.0, totalDurationSeconds, positionInSeconds);
     
     // Find the event index for this position
     currentEventIndex = 0;
@@ -536,8 +539,8 @@ void MidiPlayer::renderNextBlock(juce::AudioBuffer<float>& buffer, int numSample
     // Update position
     currentPositionSeconds = endPositionSeconds;
     
-    // Check for end of file
-    if (currentPositionSeconds >= totalDurationSeconds)
+    // Check for end of file (keep running freely when recording is armed so tracks aren't capped to 1 bar)
+    if (!extendBeyondEnd.load() && currentPositionSeconds >= totalDurationSeconds)
     {
         playing = false;
         currentPositionSeconds = 0.0;

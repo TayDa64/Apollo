@@ -172,6 +172,8 @@ namespace Project
         // Import/Export
         void importMidiFile(const juce::File& midiFile);
         juce::MidiFile exportToMidiFile();
+
+        void markClean() { isDirty = false; }
         
         // Debug: last import stats
         juce::String getLastImportStats() const { return lastImportStats; }

@@ -401,9 +401,14 @@ bool VisualizationPanel::handlePadKeyPressed(const juce::KeyPress& key)
 
 void VisualizationPanel::refreshMpcPadsFromProjectState()
 {
+    auto& state = appState.getProjectState();
+    if (arrangementView)
+        arrangementView->setProjectState(&state);
+    if (pianoRoll)
+        pianoRoll->setProjectState(&state);
     if (mpcPadDeck)
     {
-        mpcPadDeck->setProjectState(&appState.getProjectState());
+        mpcPadDeck->setProjectState(&state);
         syncMpcPadDeckTrackContext();
     }
 }

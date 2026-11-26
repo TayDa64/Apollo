@@ -202,6 +202,25 @@ bool AppState::saveProject()
 
 bool AppState::saveProjectAs(const juce::File& file)
 {
+    // Direct MIDI export when user saves with .mid / .midi extension
+    if (file.hasFileExtension(".mid;.midi"))
+    {
+        auto midi = projectState.exportToMidiFile();
+        file.deleteFile();
+        if (auto outStream = std::unique_ptr<juce::FileOutputStream>(file.createOutputStream()))
+        {
+            if (midi.writeTo(*outStream))
+            {
+                outStream->flush();
+                unsavedChanges = false;
+                projectState.markClean();
+                addRecentFile(file);
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Ensure ProjectState is up to date
     projectState.setGenerationData(currentGeneration.prompt, currentGeneration.bpm, currentGeneration.key, currentGeneration.genre);
     
@@ -257,6 +276,32 @@ bool AppState::saveProjectAs(const juce::File& file)
     }
     
     return false;
+}
+
+juce::File AppState::getDefaultSaveDirectory() const
+{
+    auto lastOut = getLastOutputPath();
+    if (lastOut.isNotEmpty())
+    {
+        juce::File dir(lastOut);
+        if (dir.isDirectory())
+            return dir;
+    }
+
+    auto exeDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
+    auto cur = exeDir;
+    for (int i = 0; i < 6 && cur.exists(); ++i)
+    {
+        auto candidate = cur.getChildFile("output");
+        if (candidate.isDirectory())
+            return candidate;
+        auto parent = cur.getParentDirectory();
+        if (parent == cur)
+            break;
+        cur = parent;
+    }
+
+    return juce::File::getSpecialLocation(juce::File::userDocumentsDirectory);
 }
 
 //==============================================================================

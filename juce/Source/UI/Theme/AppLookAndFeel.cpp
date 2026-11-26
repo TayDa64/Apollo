@@ -103,6 +103,12 @@ void AppLookAndFeel::drawButtonText(juce::Graphics& g, juce::TextButton& button,
                                    bool shouldDrawButtonAsDown)
 {
     auto font = getTextButtonFont(button, button.getHeight());
+    if (button.getProperties().contains("fontSize"))
+    {
+        const float customSize = (float)button.getProperties().getWithDefault("fontSize", 0.0);
+        if (customSize > 4.0f)
+            font = font.withHeight(customSize);
+    }
     g.setFont(font);
     
     auto textColour = button.findColour(button.getToggleState() 

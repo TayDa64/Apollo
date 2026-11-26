@@ -56,6 +56,7 @@ public:
         double genreMatchScore = -1.0;
         bool drumsPresent = false;
         bool hasAnalysis = false;
+        bool isProject = false;
         
         // Parsed from filename
         juce::String genre;

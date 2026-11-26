@@ -51,17 +51,18 @@ void RecentFilesPanel::FileListBox::paintListBoxItem(int rowNumber, juce::Graphi
     
     bounds = bounds.reduced(8, 4);
     
-    // Left side - Icon with genre abbreviation
+    // Left side - Icon with project or genre abbreviation
     auto iconArea = bounds.removeFromLeft(44);
-    g.setColour(AppColours::primary.withAlpha(0.8f));
+    g.setColour((info.isProject ? AppColours::mpcAccent : AppColours::primary).withAlpha(0.85f));
     g.fillRoundedRectangle(iconArea.reduced(4).toFloat(), 8.0f);
     
-    // Genre abbreviation as icon
-    g.setColour(AppColours::textPrimary);
+    // Project badge ("PRJ") or genre abbreviation as icon
+    g.setColour(info.isProject ? AppColours::background : AppColours::textPrimary);
     g.setFont(juce::Font(11.0f, juce::Font::bold));
-    juce::String genreAbbrev = info.genre.substring(0, 3).toUpperCase();
-    if (genreAbbrev.isEmpty()) genreAbbrev = "???";
-    g.drawText(genreAbbrev, iconArea, juce::Justification::centred);
+    juce::String badgeText = info.isProject ? juce::String("PRJ")
+                                            : info.genre.substring(0, 3).toUpperCase();
+    if (badgeText.isEmpty()) badgeText = "???";
+    g.drawText(badgeText, iconArea, juce::Justification::centred);
     
     bounds.removeFromLeft(8);
     
@@ -81,12 +82,17 @@ void RecentFilesPanel::FileListBox::paintListBoxItem(int rowNumber, juce::Graphi
     g.setFont(juce::Font(14.0f, juce::Font::bold));
     g.drawText(info.displayName, nameArea, juce::Justification::centredLeft, true);
     
-    // Details line (BPM, Key, Seed, Prompt snippet)
+    // Details line (Project tag, BPM, Key, Seed, Prompt snippet)
     g.setColour(AppColours::textSecondary);
     g.setFont(juce::Font(12.0f));
     juce::String details;
+    if (info.isProject)
+        details += "Apollo Project";
     if (info.bpm > 0)
+    {
+        if (details.isNotEmpty()) details += "  |  ";
         details += juce::String(info.bpm) + " BPM";
+    }
     if (info.key.isNotEmpty())
     {
         if (details.isNotEmpty()) details += "  |  ";
@@ -436,7 +442,7 @@ void RecentFilesPanel::scanDirectory(bool forceReload)
         std::vector<DirEntry> entries;
         entries.reserve(64);
 
-        for (const auto& iter : juce::RangedDirectoryIterator(dir, false, "*.mid;*.midi", juce::File::findFiles))
+        for (const auto& iter : juce::RangedDirectoryIterator(dir, false, "*.mid;*.midi;*.mmg", juce::File::findFiles))
         {
             entries.push_back({
                 iter.getFile(),
@@ -603,10 +609,37 @@ RecentFilesPanel::FileInfo RecentFilesPanel::buildFileInfo(const juce::File& fil
     info.lastModified = lastModified;
     info.dateString = formatRelativeDate(lastModified, now);
     info.sizeString = formatFileSize(fileSize);
+    info.isProject = file.hasFileExtension(".mmg");
+
+    // Extract generation metadata from Apollo project (.mmg XML) files
+    bool metadataUsed = false;
+    if (info.isProject)
+    {
+        if (auto xml = juce::XmlDocument::parse(file))
+        {
+            if (auto* genEl = xml->getChildByName("GENERATION"))
+            {
+                const auto p = genEl->getStringAttribute("prompt").trim();
+                const auto g = genEl->getStringAttribute("genre").trim();
+                const auto k = genEl->getStringAttribute("key").trim();
+                const int b = genEl->getIntAttribute("bpm", 0);
+                if (p.isNotEmpty())
+                {
+                    info.promptSnippet = p.substring(0, 70);
+                    metadataUsed = true;
+                }
+                if (g.isNotEmpty() && !g.equalsIgnoreCase("auto")) info.genre = g;
+                if (b > 0) info.bpm = b;
+                if (k.isNotEmpty()) info.key = k;
+            }
+        }
+        if (info.genre.isEmpty())
+            info.genre = "Project";
+    }
 
     // O(1) lookup in the pre-parsed project_metadata.json index
     const auto midiKey = file.getFileName().toLowerCase().toStdString();
-    bool metadataUsed = false;
+    if (!info.isProject)
     if (auto it = cache.metadataByMidiLower.find(midiKey); it != cache.metadataByMidiLower.end())
     {
         const auto& meta = it->second;
@@ -754,6 +787,7 @@ void RecentFilesPanel::loadSelectedFile()
             return;
         }
         
+        const bool isProject = info.file.hasFileExtension(".mmg");
         const bool isMidi = info.file.hasFileExtension(".mid;.midi");
         const bool isAudio = info.file.hasFileExtension(".wav;.wave;.aiff;.aif;.flac;.mp3;.ogg");
 
@@ -771,12 +805,12 @@ void RecentFilesPanel::loadSelectedFile()
             DBG("  AudioEngine audio load result: " << (loaded ? "SUCCESS" : "FAILED"));
         }
         
-        // Notify listeners so Arrange/Piano Roll/MainComponent hydrate metadata, tracks, BPM, and mastered WAV
+        // Notify listeners so Arrange/Piano Roll/MainComponent hydrate metadata, tracks, BPM, and mastered WAV (or load .mmg project)
         listeners.call(&Listener::fileSelected, info.file);
         DBG("  Notified listeners");
         
-        // Only apply filename BPM fallback if the MIDI file itself didn't provide native tempo
-        if (info.bpm > 0 && (!isMidi || audioEngine.getMidiPlayer().getBPM() <= 0.0))
+        // Only apply filename BPM fallback if the file isn't a project and MIDI didn't provide native tempo
+        if (!isProject && info.bpm > 0 && (!isMidi || audioEngine.getMidiPlayer().getBPM() <= 0.0))
             appState.setBPM(info.bpm);
     }
     else
@@ -797,11 +831,11 @@ void RecentFilesPanel::showContextMenu(int row)
     const auto& info = files[row];
     
     juce::PopupMenu menu;
-    menu.addItem(1, "Load File", true);
-    menu.addItem(8, "Export to WAV...", true);  // New option
+    menu.addItem(1, info.isProject ? "Open Project" : "Load File", true);
+    menu.addItem(8, "Export to WAV...", !info.isProject);
     menu.addSeparator();
     menu.addItem(2, "Show in Explorer", true);
-    menu.addItem(3, "Export MIDI to...", true);
+    menu.addItem(3, info.isProject ? "Export Project to..." : "Export MIDI to...", true);
     menu.addItem(4, "Rename...", true);
     menu.addSeparator();
     menu.addItem(5, "Delete", true);
@@ -1018,8 +1052,9 @@ void RecentFilesPanel::renameSelectedFile()
                 auto newName = aw->getTextEditorContents("newName").trim();
                 if (newName.isNotEmpty())
                 {
+                    const auto ext = info.file.getFileExtension();
                     auto newFile = info.file.getParentDirectory()
-                                       .getChildFile(newName + ".mid");
+                                       .getChildFile(newName + (ext.isNotEmpty() ? ext : ".mid"));
                     
                     if (newFile.exists())
                     {
@@ -1065,7 +1100,7 @@ void RecentFilesPanel::deleteAllFiles()
         juce::MessageBoxOptions()
             .withIconType(juce::MessageBoxIconType::WarningIcon)
             .withTitle("Delete All Files")
-            .withMessage("Are you sure you want to delete ALL " + juce::String(fileCount) + " MIDI files?\n\n"
+            .withMessage("Are you sure you want to delete ALL " + juce::String(fileCount) + " files?\n\n"
                         "Files will be moved to the Recycle Bin.")
             .withButton("Delete All")
             .withButton("Cancel"),

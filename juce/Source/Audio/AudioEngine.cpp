@@ -11,7 +11,9 @@
 
 #include "AudioEngine.h"
 
+#include <chrono>
 #include <cmath>
+#include <future>
 
 namespace mmg
 {
@@ -774,7 +776,7 @@ AudioEngine::AudioEngine()
     DBG("AudioEngine: Registered " << formatManager.getNumKnownFormats() << " audio formats");
     
     // Register as listener for device changes
-    deviceManager.addChangeListener(this);
+    deviceManager->addChangeListener(this);
     
     // Register as MIDI listener to route notes to Track instruments
     midiPlayer.setMidiListener(this);
@@ -805,7 +807,29 @@ AudioEngine::~AudioEngine()
     waitForDefaultGmPreloadIfNeeded();
 
     shutdown();
-    deviceManager.removeChangeListener(this);
+    if (deviceManager != nullptr)
+    {
+        deviceManager->removeChangeListener(this);
+       #if JUCE_WINDOWS
+        // On Windows, Akai's WinMM driver (MPC Studio Mk2) can intermittently stall
+        // indefinitely inside midiInClose() during ~AudioDeviceManager(), leaving a
+        // windowless zombie Apollo.exe that blocks single-instance relaunch. Tear down
+        // deviceManager on a bounded worker thread (audio device & MPC LEDs are already closed).
+        auto done = std::make_shared<std::promise<void>>();
+        auto fut = done->get_future();
+        auto dm = std::move(deviceManager);
+        std::thread closer([dm = std::move(dm), done]() mutable {
+            dm.reset();
+            try { done->set_value(); } catch (...) {}
+        });
+        if (fut.wait_for(std::chrono::milliseconds(400)) == std::future_status::ready)
+            closer.join();
+        else
+            closer.detach();
+       #else
+        deviceManager.reset();
+       #endif
+    }
 }
 
 //==============================================================================
@@ -816,10 +840,12 @@ juce::String AudioEngine::initialise()
 {
     if (initialised.load())
         return {}; // Already initialized
+    if (deviceManager == nullptr)
+        deviceManager = std::make_unique<juce::AudioDeviceManager>();
     
     // Initialize with default devices
     // 0 input channels, 2 output channels (stereo)
-    auto result = deviceManager.initialiseWithDefaultDevices(0, 2);
+    auto result = deviceManager->initialiseWithDefaultDevices(0, 2);
     
     if (result.isNotEmpty())
     {
@@ -828,15 +854,15 @@ juce::String AudioEngine::initialise()
     }
     
     // Connect audio source player to device manager
-    deviceManager.addAudioCallback(&sourcePlayer);
+    deviceManager->addAudioCallback(&sourcePlayer);
     sourcePlayer.setSource(this);
 
     // Register hardware MIDI input listener and enable connected MIDI controllers
-    deviceManager.addMidiInputDeviceCallback({}, this);
+    deviceManager->addMidiInputDeviceCallback({}, this);
     refreshMidiInputDevices();
     
     // Get initial audio settings
-    if (auto* device = deviceManager.getCurrentAudioDevice())
+    if (auto* device = deviceManager->getCurrentAudioDevice())
     {
         currentSampleRate = device->getCurrentSampleRate();
         currentBufferSize = device->getCurrentBufferSizeSamples();
@@ -860,10 +886,17 @@ void AudioEngine::shutdown()
     stop();
     
     mpcController.shutdown();
-    deviceManager.removeMidiInputDeviceCallback({}, this);
-    sourcePlayer.setSource(nullptr);
-    deviceManager.removeAudioCallback(&sourcePlayer);
-    deviceManager.closeAudioDevice();
+    if (deviceManager != nullptr)
+    {
+        deviceManager->removeMidiInputDeviceCallback({}, this);
+        sourcePlayer.setSource(nullptr);
+        deviceManager->removeAudioCallback(&sourcePlayer);
+        deviceManager->closeAudioDevice();
+    }
+    else
+    {
+        sourcePlayer.setSource(nullptr);
+    }
     
     initialised = false;
     DBG("AudioEngine: Shutdown complete");
@@ -912,26 +945,41 @@ void AudioEngine::play()
         }
         audioTransportSource.start();
     }
-    else if (midiPlayer.hasMidiLoaded())
+    else
     {
-        if (defaultGmSf2Loading.load() || pendingGmPresetApplication.load())
-            applyDefaultGmPresetsForLoadedMidi(true, true);
+        if (!midiPlayer.hasMidiLoaded() && recordingArmed.load())
+        {
+            // Seed a minimal empty tempo-bearing MIDI sequence so Play + Rec runs freely on blank tracks
+            juce::MidiFile blankMidi;
+            blankMidi.setTicksPerQuarterNote(960);
+            juce::MidiMessageSequence seq;
+            const double bpm = juce::jlimit(30.0, 300.0, nativeAudioBpm.load());
+            seq.addEvent(juce::MidiMessage::tempoMetaEvent(juce::jmax(1, (int)std::round(60000000.0 / bpm))), 0.0);
+            blankMidi.addTrack(seq);
+            midiPlayer.setMidiData(blankMidi);
+        }
 
-        const double totalLen = midiPlayer.getTotalDuration();
-        const double curPos = midiPlayer.getPosition();
-        if (hasActiveLoopRegion && (curPos < loopStart - 0.01 || curPos >= loopEnd - 0.01))
+        if (midiPlayer.hasMidiLoaded())
         {
-            midiPlayer.setPosition(loopStart);
-            if (audioFileLoaded.load())
-                audioTransportSource.setPosition(loopStart);
+            if (defaultGmSf2Loading.load() || pendingGmPresetApplication.load())
+                applyDefaultGmPresetsForLoadedMidi(true, true);
+
+            const double totalLen = midiPlayer.getTotalDuration();
+            const double curPos = midiPlayer.getPosition();
+            if (hasActiveLoopRegion && (curPos < loopStart - 0.01 || curPos >= loopEnd - 0.01))
+            {
+                midiPlayer.setPosition(loopStart);
+                if (audioFileLoaded.load())
+                    audioTransportSource.setPosition(loopStart);
+            }
+            else if (!recordingArmed.load() && totalLen > 0.0 && curPos >= totalLen - 0.05)
+            {
+                midiPlayer.setPosition(0.0);
+                if (audioFileLoaded.load())
+                    audioTransportSource.setPosition(0.0);
+            }
+            midiPlayer.setPlaying(true);
         }
-        else if (totalLen > 0.0 && curPos >= totalLen - 0.05)
-        {
-            midiPlayer.setPosition(0.0);
-            if (audioFileLoaded.load())
-                audioTransportSource.setPosition(0.0);
-        }
-        midiPlayer.setPlaying(true);
     }
 
     setTransportState(TransportState::Starting);
@@ -1035,6 +1083,12 @@ void AudioEngine::setTestToneEnabled(bool shouldBeEnabled)
     {
         DBG("AudioEngine: Test tone disabled");
     }
+}
+
+void AudioEngine::setRecordingArmed(bool armed)
+{
+    recordingArmed.store(armed);
+    midiPlayer.setExtendBeyondEnd(armed);
 }
 
 void AudioEngine::setLooping(bool shouldLoop)
@@ -1434,10 +1488,10 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
 
 void AudioEngine::changeListenerCallback(juce::ChangeBroadcaster* source)
 {
-    if (source == &deviceManager)
+    if (deviceManager != nullptr && source == deviceManager.get())
     {
         // Audio device changed - update our cached values
-        if (auto* device = deviceManager.getCurrentAudioDevice())
+        if (auto* device = deviceManager->getCurrentAudioDevice())
         {
             currentSampleRate = device->getCurrentSampleRate();
             currentBufferSize = device->getCurrentBufferSizeSamples();
@@ -2100,16 +2154,21 @@ double AudioEngine::getPlaybackPosition() const
 
 void AudioEngine::setPlaybackPosition(double positionSeconds)
 {
-    const double totalDur = getTotalDuration();
     double clamped = juce::jmax(0.0, positionSeconds);
-    if (totalDur > 0.0)
-        clamped = juce::jmin(clamped, totalDur);
+    if (isUsingAudioFilePlayback())
+    {
+        const double totalDur = getTotalDuration();
+        if (totalDur > 0.0)
+            clamped = juce::jmin(clamped, totalDur);
+    }
 
     endOfStreamStopQueued.store(false);
 
     if (audioFileLoaded.load())
     {
-        audioTransportSource.setPosition(clamped);
+        const double audioLen = audioTransportSource.getLengthInSeconds();
+        const double audioPos = (audioLen > 0.0) ? juce::jmin(clamped, audioLen) : clamped;
+        audioTransportSource.setPosition(audioPos);
         audioResamplingSource.flushBuffers();
     }
 
@@ -2346,10 +2405,12 @@ void AudioEngine::refreshMidiInputDevices()
         if (shouldEnable && isMpcPort)
             allowMpcLedOutput = true;
 
-        const bool isEnabled = deviceManager.isMidiInputDeviceEnabled(dev.identifier);
+        if (deviceManager == nullptr)
+            continue;
+        const bool isEnabled = deviceManager->isMidiInputDeviceEnabled(dev.identifier);
         if (shouldEnable && !isEnabled)
         {
-            deviceManager.setMidiInputDeviceEnabled(dev.identifier, true);
+            deviceManager->setMidiInputDeviceEnabled(dev.identifier, true);
         }
         else if (!shouldEnable && isEnabled)
         {
@@ -2358,9 +2419,9 @@ void AudioEngine::refreshMidiInputDevices()
             // can intermittently stall inside midiInClose(). Keep MPC ports open while attached
             // and enforce selectedMidiInputId cleanly inside handleIncomingMidiMessage().
             if (!isMpcPort)
-                deviceManager.setMidiInputDeviceEnabled(dev.identifier, false);
+                deviceManager->setMidiInputDeviceEnabled(dev.identifier, false);
            #else
-            deviceManager.setMidiInputDeviceEnabled(dev.identifier, false);
+            deviceManager->setMidiInputDeviceEnabled(dev.identifier, false);
            #endif
         }
     }

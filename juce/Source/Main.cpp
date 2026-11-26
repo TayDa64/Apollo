@@ -112,13 +112,13 @@ public:
     //==============================================================================
     void systemRequestedQuit() override
     {
-        // Check for unsaved changes
+        // Check for unsaved changes (recorded notes, track edits, FX, or MPC pads)
         if (appState && appState->hasUnsavedChanges())
         {
             auto options = juce::MessageBoxOptions()
                 .withIconType(juce::MessageBoxIconType::QuestionIcon)
                 .withTitle("Unsaved Changes")
-                .withMessage("You have unsaved changes. Do you want to save before quitting?")
+                .withMessage("You have unsaved changes (recorded notes or project edits). Do you want to save before quitting?")
                 .withButton("Save")
                 .withButton("Don't Save")
                 .withButton("Cancel");
@@ -127,14 +127,26 @@ public:
             {
                 if (result == 1) // Save
                 {
-                    appState->saveProject();
-                    quit();
+                    if (mainWindow != nullptr)
+                    {
+                        if (auto* mc = mainWindow->getMainComponent())
+                        {
+                            mc->promptSaveProject(false, false, [this](bool saved)
+                            {
+                                if (saved)
+                                    quit();
+                            });
+                            return;
+                        }
+                    }
+                    if (appState && appState->saveProject())
+                        quit();
                 }
                 else if (result == 2) // Don't Save
                 {
                     quit();
                 }
-                // Cancel - do nothing
+                // Cancel (0 or 3) - keep Apollo open
             });
         }
         else
@@ -213,6 +225,8 @@ public:
             setVisible(true);
             WindowUtils::applyDarkTitleBar(*this);
         }
+
+        MainComponent* getMainComponent() { return dynamic_cast<MainComponent*>(getContentComponent()); }
 
         void closeButtonPressed() override
         {

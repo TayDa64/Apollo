@@ -92,8 +92,10 @@ public:
     bool saveProject();
     bool saveProjectAs(const juce::File& file);
     
-    bool hasUnsavedChanges() const { return unsavedChanges; }
+    bool hasUnsavedChanges() const { return unsavedChanges || projectState.hasUnsavedChanges(); }
+    void markClean() { unsavedChanges = false; projectState.markClean(); }
     juce::File getCurrentProjectFile() const { return currentProjectFile; }
+    juce::File getDefaultSaveDirectory() const;
     
     //==============================================================================
     // Recent files

@@ -992,6 +992,7 @@ namespace Project
             projectTree.addChild(newNotes, notesIdx, nullptr);
 
             undoManager.clearUndoHistory();
+            isDirty = false;
             
             // Store stats for debug display
             lastImportStats = "Imported " + juce::String(totalNotesAdded) + " notes from " + 

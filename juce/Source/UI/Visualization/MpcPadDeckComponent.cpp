@@ -178,6 +178,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     stepRecToggle.onClick = [this]
     {
         stepRecordEnabled = stepRecToggle.getToggleState();
+        audioEngine.setRecordingArmed(stepRecordEnabled);
         updateToggleStyles();
         syncHardwareLeds();
         setStatusText(stepRecordEnabled ? "Pad Rec ON: pad hits stamp notes into active track" : "Pad Rec OFF: audition only");
@@ -1002,6 +1003,7 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
         case Action::Overdub:
         {
             stepRecordEnabled = !stepRecordEnabled;
+            audioEngine.setRecordingArmed(stepRecordEnabled);
             updateToggleStyles();
             syncHardwareLeds();
             setStatusText(stepRecordEnabled ? "MPC Rec ON: pad hits stamp into active track" : "MPC Rec OFF");

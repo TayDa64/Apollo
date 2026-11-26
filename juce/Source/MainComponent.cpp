@@ -1522,10 +1522,11 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
     // Set output directory for visualization panel - use a more reliable path
     auto appDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
     
-    // Try multiple possible output locations
+    // Try multiple possible output locations (including AppState's canonical save directory)
     juce::Array<juce::File> possibleOutputDirs = {
         appDir.getParentDirectory().getParentDirectory().getParentDirectory().getParentDirectory().getChildFile("output"),
         appDir.getSiblingFile("output"),
+        appState.getDefaultSaveDirectory(),
         juce::File("C:/dev/AI Music Generator/multimodal-ai-music-gen/output")
     };
     
@@ -1609,11 +1610,39 @@ void MainComponent::onNewProjectCreated()
         visualizationPanel->refreshMpcPadsFromProjectState();
 }
 
-void MainComponent::onProjectLoaded(const juce::File& /*file*/)
+void MainComponent::onProjectLoaded(const juce::File& file)
 {
+    suppressProjectMidiSync = true;
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]() {
+        if (safeThis != nullptr)
+        {
+            safeThis->suppressProjectMidiSync = false;
+            safeThis->appState.markClean();
+        }
+    });
+
+    auto& projectState = appState.getProjectState();
+    const int loadedBpm = juce::jlimit(40, 240, appState.getBPM());
+    audioEngine.setNativeBpm((double)loadedBpm);
+
+    auto midi = projectState.exportToMidiFile();
+    audioEngine.loadMidiData(midi);
     syncTrackAudioFromProjectState();
+
+    if (transportBar)
+        transportBar->setBPM(loadedBpm, false);
     if (visualizationPanel)
+    {
+        visualizationPanel->setBPM(loadedBpm);
         visualizationPanel->refreshMpcPadsFromProjectState();
+    }
+    if (timelineComponent)
+        timelineComponent->setBPM(loadedBpm);
+
+    appState.markClean();
+    currentStatus = "Opened project: " + file.getFileName();
+    repaint();
 }
 
 //==============================================================================
@@ -2070,6 +2099,99 @@ void MainComponent::transportBPMChanged(int newBPM)
 void MainComponent::toolsMenuItemSelected(int itemId)
 {
     showToolWindow(itemId);
+}
+
+void MainComponent::transportSaveRequested(bool forceSaveAs, bool exportMidiOnly)
+{
+    promptSaveProject(forceSaveAs, exportMidiOnly);
+}
+
+void MainComponent::transportOpenFileRequested(const juce::File& file)
+{
+    if (!file.existsAsFile())
+        return;
+
+    if (file.hasFileExtension(".mmg"))
+    {
+        if (!appState.loadProject(file))
+        {
+            currentStatus = "Failed to open project: " + file.getFileName();
+            repaint();
+        }
+        return;
+    }
+
+    if (file.hasFileExtension(".mid;.midi"))
+    {
+        audioEngine.loadMidiFile(file);
+        if (visualizationPanel)
+            visualizationPanel->loadMidiFile(file);
+    }
+    fileSelected(file);
+}
+
+void MainComponent::promptSaveProject(bool forceSaveAs,
+                                      bool exportMidiOnly,
+                                      std::function<void(bool)> onComplete)
+{
+    if (!forceSaveAs && !exportMidiOnly && appState.getCurrentProjectFile().existsAsFile())
+    {
+        const bool ok = appState.saveProject();
+        currentStatus = ok
+            ? ("Saved project: " + appState.getCurrentProjectFile().getFileName())
+            : "Failed to save project";
+        if (ok && visualizationPanel)
+            visualizationPanel->refreshRecentFiles();
+        repaint();
+        if (onComplete)
+            onComplete(ok);
+        return;
+    }
+
+    const juce::String defaultExt = exportMidiOnly ? ".mid" : ".mmg";
+    const juce::String wildcard = exportMidiOnly ? "*.mid" : "*.mmg;*.mid";
+    const juce::String title = exportMidiOnly
+        ? "Export Recorded MIDI..."
+        : "Save Apollo Project (.mmg) or MIDI (.mid)...";
+
+    juce::File suggestedDir = appState.getDefaultSaveDirectory();
+    juce::String baseName = appState.getCurrentProjectFile().existsAsFile()
+        ? appState.getCurrentProjectFile().getFileNameWithoutExtension()
+        : ("apollo_session_" + juce::Time::getCurrentTime().formatted("%Y%m%d_%H%M%S"));
+    juce::File initialTarget = suggestedDir.getChildFile(baseName + defaultExt);
+
+    saveProjectFileChooser = std::make_unique<juce::FileChooser>(title, initialTarget, wildcard);
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    auto chooserFlags = juce::FileBrowserComponent::saveMode
+                      | juce::FileBrowserComponent::canSelectFiles
+                      | juce::FileBrowserComponent::warnAboutOverwriting;
+
+    saveProjectFileChooser->launchAsync(chooserFlags, [safeThis, defaultExt, onComplete](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
+
+        auto chosen = fc.getResult();
+        if (chosen == juce::File())
+        {
+            if (onComplete)
+                onComplete(false);
+            return;
+        }
+
+        if (!chosen.hasFileExtension(".mmg;.mid;.midi"))
+            chosen = chosen.withFileExtension(defaultExt);
+
+        const bool ok = safeThis->appState.saveProjectAs(chosen);
+        safeThis->currentStatus = ok
+            ? ("Saved: " + chosen.getFileName())
+            : ("Failed to save: " + chosen.getFileName());
+        if (ok && safeThis->visualizationPanel)
+            safeThis->visualizationPanel->refreshRecentFiles();
+        safeThis->repaint();
+
+        if (onComplete)
+            onComplete(ok);
+    });
 }
 
 void MainComponent::showToolWindow(int toolId)
@@ -3547,13 +3669,26 @@ void MainComponent::onAgentProvidersReceived(const juce::String& json)
 // VisualizationPanel::Listener
 void MainComponent::fileSelected(const juce::File& file)
 {
+    if (file.hasFileExtension(".mmg"))
+    {
+        if (!appState.loadProject(file))
+        {
+            currentStatus = "Failed to open project: " + file.getFileName();
+            repaint();
+        }
+        return;
+    }
+
     // Suppress queued ProjectState note-add sync callbacks triggered by VisualizationPanel::loadMidiFile
     // so they never re-export stripped MIDI back over AudioEngine or clear the mastered WAV reference.
     suppressProjectMidiSync = true;
     juce::Component::SafePointer<MainComponent> safeThis(this);
     juce::MessageManager::callAsync([safeThis]() {
         if (safeThis != nullptr)
+        {
             safeThis->suppressProjectMidiSync = false;
+            safeThis->appState.markClean();
+        }
     });
 
     if (file.hasFileExtension(".wav;.wave;.aiff;.aif;.flac;.mp3;.ogg"))
@@ -5261,6 +5396,13 @@ void MainComponent::timerCallback()
 //==============================================================================
 bool MainComponent::keyPressed(const juce::KeyPress& key)
 {
+    // Ctrl+S / Ctrl+Shift+S: Save Project / Save As (works anywhere in the window)
+    if (key.getModifiers().isCommandDown() && (key.getKeyCode() == 'S' || key.getKeyCode() == 's'))
+    {
+        promptSaveProject(key.getModifiers().isShiftDown(), false);
+        return true;
+    }
+
     // ==========================================================================
     // Skip global shortcuts if a TextEditor has keyboard focus
     // This allows normal text editing (paste, cut, copy, etc.)

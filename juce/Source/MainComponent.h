@@ -197,6 +197,13 @@ public:
     void transportPositionChanged(double newPosition) override {}
     void transportBPMChanged(int newBPM) override;
     void toolsMenuItemSelected(int itemId) override;
+    void transportSaveRequested(bool forceSaveAs, bool exportMidiOnly) override;
+    void transportOpenFileRequested(const juce::File& file) override;
+
+    /** Save current project (.mmg) or recorded MIDI (.mid), prompting Save As when untitled. */
+    void promptSaveProject(bool forceSaveAs = false,
+                           bool exportMidiOnly = false,
+                           std::function<void(bool)> onComplete = {});
 
     //==============================================================================
     // Timer callback for UI updates
@@ -218,6 +225,7 @@ private:
     // UI Components
     class SidebarResizeHandle;
     std::unique_ptr<TransportComponent> transportBar;
+    std::unique_ptr<juce::FileChooser> saveProjectFileChooser;
     std::unique_ptr<TimelineComponent> timelineComponent;
     std::unique_ptr<PromptPanel> promptPanel;
     std::unique_ptr<SidebarResizeHandle> sidebarResizeHandle;

@@ -615,6 +615,17 @@ void PianoRollComponent::insertNoteAtPlayhead(int noteNumber,
         playheadPosition = (startBeat + stepBeats) * secondsPerBeat;
         audioEngine.setPlaybackPosition(playheadPosition);
         listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, playheadPosition);
+
+        // Keep newly stepped notes in view as recording extends past bar 1
+        if (!embeddedMode && getWidth() > getEffectiveKeyWidth() + 40)
+        {
+            const float px = timeToX(playheadPosition);
+            if (px > (float)getWidth() - 36.0f)
+            {
+                const double visibleSeconds = (double)(getWidth() - getEffectiveKeyWidth()) / (100.0 * (double)hZoom);
+                scrollX = juce::jmax(0.0, playheadPosition - visibleSeconds * 0.25);
+            }
+        }
     }
     repaint();
 }

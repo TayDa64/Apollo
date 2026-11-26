@@ -126,7 +126,7 @@ public:
     //==========================================================================
     
     /** Get the AudioDeviceManager for settings UI */
-    juce::AudioDeviceManager& getDeviceManager() { return deviceManager; }
+    juce::AudioDeviceManager& getDeviceManager() { return *deviceManager; }
     
     /** Get current sample rate */
     double getSampleRate() const { return currentSampleRate; }
@@ -315,6 +315,10 @@ public:
                              bool forceFullRefresh = false);
     void flashMpcHardwarePad(int padIndex, float velocity, bool active);
     void stopAllLiveNotes();
+
+    /** Enable/disable recording-armed mode so transport & step-recording can extend past 4 beats freely. */
+    void setRecordingArmed(bool armed);
+    bool isRecordingArmed() const { return recordingArmed.load(); }
 
     /** Set looping state */
     void setLooping(bool shouldLoop);
@@ -612,14 +616,15 @@ private:
     // Members
     //==========================================================================
     
-    // Device management
-    juce::AudioDeviceManager deviceManager;
+    // Device management (heap-owned so Windows teardown can bound WinMM midiInClose stalls)
+    std::unique_ptr<juce::AudioDeviceManager> deviceManager { std::make_unique<juce::AudioDeviceManager>() };
     juce::AudioFormatManager formatManager; // Added for file loading
     juce::AudioSourcePlayer sourcePlayer;
     
     // State
     std::atomic<bool> initialised { false };
     std::atomic<TransportState> transportState { TransportState::Stopped };
+    std::atomic<bool> recordingArmed { false };
     std::atomic<bool> looping { false };
     std::atomic<double> loopRegionStart { -1.0 };
     std::atomic<double> loopRegionEnd { -1.0 };

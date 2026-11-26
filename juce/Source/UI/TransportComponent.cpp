@@ -166,15 +166,25 @@ void TransportComponent::setupSliders()
     };
     addAndMakeVisible(testToneButton);
     
-    // Load MIDI button (for testing MIDI playback)
-    loadMidiButton.setColour(juce::TextButton::buttonColourId, AppColours::primary);
-    loadMidiButton.setTooltip("Load a MIDI file for dry/unmastered preview only (no live FX/mastering).");
+    // Save As button (slightly smaller font; reflects unsaved changes with "Save As *" + accent highlight)
+    saveButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    saveButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    saveButton.getProperties().set("fontSize", 12.0f);
+    saveButton.setTooltip("Save As Apollo project (.mmg) or MIDI (.mid) [Ctrl+Shift+S]. Use Ctrl+S for quick save.");
+    saveButton.onClick = [this] {
+        listeners.call(&Listener::transportSaveRequested, true, false);
+    };
+    addAndMakeVisible(saveButton);
+
+    // Open MIDI / Apollo Project button
+    loadMidiButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    loadMidiButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    loadMidiButton.setTooltip("Open an Apollo project (.mmg) or MIDI file (.mid).");
     loadMidiButton.onClick = [this] {
-        // Open file chooser for MIDI files
         auto chooser = std::make_shared<juce::FileChooser>(
-            "Select a MIDI file...",
-            juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
-            "*.mid;*.midi"
+            "Open Apollo Project or MIDI File...",
+            appState.getDefaultSaveDirectory(),
+            "*.mmg;*.mid;*.midi"
         );
         
         chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
@@ -183,24 +193,9 @@ void TransportComponent::setupSliders()
                 auto file = fc.getResult();
                 if (file.existsAsFile())
                 {
-                    if (audioEngine.loadMidiFile(file))
-                    {
-                        totalDuration = audioEngine.getTotalDuration();
-                        currentPosition = 0.0;
-                        updateTimeDisplay();
-                        updateButtonStates();
-                        setStatusText("Loaded dry/unmastered MIDI preview: " + file.getFileName()
-                                          + " (no live FX/mastering)",
-                                      AppColours::success);
-                        
-                        // Disable test tone when loading MIDI
-                        testToneButton.setToggleState(false, juce::dontSendNotification);
-                        audioEngine.setTestToneEnabled(false);
-                    }
-                    else
-                    {
-                        setStatusText("Failed to load MIDI", AppColours::error);
-                    }
+                    testToneButton.setToggleState(false, juce::dontSendNotification);
+                    audioEngine.setTestToneEnabled(false);
+                    listeners.call(&Listener::transportOpenFileRequested, file);
                 }
             });
     };
@@ -319,14 +314,16 @@ void TransportComponent::resized()
     leftFlex.items.add(juce::FlexItem().withWidth(4.0f));
     leftFlex.items.add(juce::FlexItem(loopButton).withWidth((float)smallButtonWidth).withHeight((float)buttonHeight));
     leftFlex.items.add(juce::FlexItem().withWidth(8.0f));
-    leftFlex.items.add(juce::FlexItem(loadMidiButton).withWidth(70.0f).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem(saveButton).withWidth(62.0f).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem().withWidth(4.0f));
+    leftFlex.items.add(juce::FlexItem(loadMidiButton).withWidth(52.0f).withHeight((float)buttonHeight));
     leftFlex.items.add(juce::FlexItem().withWidth(4.0f));
     leftFlex.items.add(juce::FlexItem(audioSettingsButton).withWidth(52.0f).withHeight((float)buttonHeight));
-    leftFlex.items.add(juce::FlexItem().withWidth(10.0f));  // Larger gap before Tools
-    leftFlex.items.add(juce::FlexItem(toolsButton).withWidth(60.0f).withHeight((float)buttonHeight));  // Tools dropdown
+    leftFlex.items.add(juce::FlexItem().withWidth(8.0f));
+    leftFlex.items.add(juce::FlexItem(toolsButton).withWidth(58.0f).withHeight((float)buttonHeight));  // Tools dropdown
     
-    // Calculate left section width (increased to accommodate Audio + Tools)
-    int leftSectionWidth = juce::jmin(462, bounds.getWidth() / 2);
+    // Calculate left section width (accommodates Transport + Save As + Open + Audio + Tools)
+    int leftSectionWidth = juce::jmin(506, bounds.getWidth() / 2);
     auto leftSection = bounds.removeFromLeft(leftSectionWidth);
     leftFlex.performLayout(leftSection.withY(centerY).withHeight(buttonHeight));
     
@@ -595,6 +592,19 @@ void TransportComponent::playbackPositionChanged(double positionSeconds)
 //==============================================================================
 void TransportComponent::timerCallback()
 {
+    // Sync Save As button visual indicator whenever unsaved changes state flips
+    const bool dirty = appState.hasUnsavedChanges();
+    if (dirty != lastUnsavedChangesState)
+    {
+        lastUnsavedChangesState = dirty;
+        saveButton.setButtonText(dirty ? "Save As*" : "Save As");
+        saveButton.setColour(juce::TextButton::buttonColourId,
+                             dirty ? AppColours::primary : AppColours::surfaceAlt);
+        saveButton.setColour(juce::TextButton::textColourOffId,
+                             dirty ? juce::Colours::white : AppColours::textPrimary);
+        saveButton.repaint();
+    }
+
     // Update playback position if playing
     const bool hasLoadedAudio = audioEngine.hasAudioFileLoaded();
     const bool hasMidi = audioEngine.hasMidiLoaded();

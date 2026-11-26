@@ -46,7 +46,9 @@ public:
         virtual void transportStopRequested() = 0;
         virtual void transportPositionChanged(double newPosition) = 0;
         virtual void transportBPMChanged(int newBPM) = 0;
-          virtual void toolsMenuItemSelected(int itemId) {}  // 1=Instruments, 2=FX, 3=Expansions, 4=Mixer, 5=Takes, 6=Controls
+        virtual void toolsMenuItemSelected(int itemId) {}  // 1=Instruments, 2=FX, 3=Expansions, 4=Mixer, 5=Takes, 6=Controls
+        virtual void transportSaveRequested(bool forceSaveAs, bool exportMidiOnly) { juce::ignoreUnused(forceSaveAs, exportMidiOnly); }
+        virtual void transportOpenFileRequested(const juce::File& file) { juce::ignoreUnused(file); }
     };
     
     void addListener(Listener* listener);
@@ -111,8 +113,9 @@ private:
     // Test tone (for audio verification)
     juce::ToggleButton testToneButton{ "Test Tone" };
     
-    // Load MIDI button (for testing)
-    juce::TextButton loadMidiButton{ "Load MIDI" };
+    // Save As & Open project/MIDI buttons
+    juce::TextButton saveButton{ "Save As" };
+    juce::TextButton loadMidiButton{ "Open" };
     
     // Tools dropdown (replaces bottom tabs)
     juce::TextButton toolsButton{ "Tools" };
@@ -136,6 +139,7 @@ private:
     double currentPosition = 0.0;
     double totalDuration = 0.0;
     bool lastHasAudioState = false;
+    bool lastUnsavedChangesState = false;
     std::function<bool(int)> toolActiveProvider;
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TransportComponent)
