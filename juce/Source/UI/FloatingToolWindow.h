@@ -26,8 +26,12 @@ public:
                  juce::Component* referenceComponent = nullptr);
 
     void closeButtonPressed() override;
+    bool keyPressed(const juce::KeyPress& key) override;
+    bool keyStateChanged(bool isKeyDown) override;
 
     std::function<void()> onWindowClosed;
+    std::function<bool(const juce::KeyPress&)> onKeyPressed;
+    std::function<bool(bool)> onKeyStateChanged;
 
 private:
     bool hasBeenPresented = false;

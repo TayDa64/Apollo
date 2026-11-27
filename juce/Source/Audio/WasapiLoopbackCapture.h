@@ -16,12 +16,22 @@
 
 #include <juce_core/juce_core.h>
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace Audio
 {
+
+struct WasapiAudioAppInfo
+{
+    uint32_t processId = 0;
+    juce::String processName;   // e.g. "chrome.exe", "Spotify.exe"
+    juce::String displayLabel;  // e.g. "Google Chrome — YouTube", "Spotify"
+    bool isActive = false;      // Currently producing audio
+};
 
 class WasapiLoopbackCapture
 {
@@ -37,8 +47,22 @@ public:
     /** Returns true on Windows where WASAPI loopback capture is supported. */
     static bool isSupportedOnThisPlatform() noexcept;
 
-    /** Start capturing default Windows playback endpoint via WASAPI loopback. */
+    /** Returns true if Windows 10 (20348+) / Windows 11 per-process loopback API is available. */
+    static bool isProcessLoopbackSupported() noexcept;
+
+    /** Enumerate desktop applications with active/registered Windows audio sessions (excluding self). */
+    static std::vector<WasapiAudioAppInfo> enumerateAudioApps();
+
+    /** Start capturing default Windows playback endpoint via WASAPI loopback (all system audio). */
     bool start(SampleCallback callback);
+
+    /** Start capturing a specific Windows application's process tree (includeProcessTree=true)
+        or all system audio excluding targetPid (includeProcessTree=false, e.g. excluding Apollo).
+        When includeProcessTree=false and process loopback is unavailable, falls back to default endpoint loopback. */
+    bool startProcessLoopback(uint32_t targetPid,
+                              bool includeProcessTree,
+                              const juce::String& sourceLabel,
+                              SampleCallback callback);
 
     /** Stop capture cleanly and wait briefly for worker thread teardown. */
     void stop();
@@ -49,7 +73,17 @@ public:
     juce::String getLastError() const;
 
 private:
-    void captureThreadMain(SampleCallback callback);
+    enum class CaptureMode
+    {
+        DefaultEndpoint = 0,
+        ProcessIncludeTree,
+        ProcessExcludeTree
+    };
+
+    void captureThreadMain(CaptureMode mode,
+                           uint32_t targetPid,
+                           juce::String sourceLabel,
+                           SampleCallback callback);
     void setStatus(const juce::String& status, const juce::String& error = {});
 
     std::atomic<bool> stopRequested { false };

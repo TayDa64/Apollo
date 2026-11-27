@@ -21,6 +21,7 @@ namespace
 {
 constexpr int kDefaultInstrumentComboId = 1;
 constexpr int kCurrentInstrumentComboId = 2;
+constexpr int kMpcSampleTrackComboId = 3;
 constexpr int kLoadSf2ComboId = 1000000;
 constexpr int kLoadSfzComboId = 1000001;
 constexpr int kBrowseInstrumentsComboId = 1000002;
@@ -553,16 +554,30 @@ void TrackHeaderComponent::paint(juce::Graphics& g)
     g.fillRoundedRectangle(rowBounds, 4.0f);
     
     // Left colored Track # badge (also serves as vertical drag-reorder handle)
+    const bool isMpcSample = (selectedInstrumentId == "mpc_pads");
     trackNumberBounds = bounds.removeFromLeft(22).reduced(2, 3);
-    g.setColour(draggingReorder ? trackColour.brighter(0.25f) : trackColour.darker(0.10f));
+    const auto badgeBase = isMpcSample ? AppColours::mpcAccent : trackColour;
+    g.setColour(draggingReorder ? badgeBase.brighter(0.25f) : badgeBase.darker(0.10f));
     g.fillRoundedRectangle(trackNumberBounds.toFloat(), 4.0f);
-    g.setColour(trackColour.brighter(0.25f));
+    g.setColour(badgeBase.brighter(0.25f));
     g.drawRoundedRectangle(trackNumberBounds.toFloat().reduced(0.5f), 4.0f, 1.0f);
     
     g.setColour(juce::Colours::white);
-    g.setFont(juce::Font(11.5f, juce::Font::bold));
-    g.drawText(juce::String(trackIndex + 1), trackNumberBounds.withHeight(juce::jmin(84, trackNumberBounds.getHeight())),
-               juce::Justification::centred);
+    auto numArea = trackNumberBounds.withHeight(juce::jmin(84, trackNumberBounds.getHeight()));
+    if (isMpcSample && numArea.getHeight() >= 42)
+    {
+        g.setFont(juce::Font(11.0f, juce::Font::bold));
+        g.drawText(juce::String(trackIndex + 1), numArea.removeFromTop(numArea.getHeight() / 2 + 4),
+                   juce::Justification::centredBottom);
+        g.setColour(juce::Colours::white.withAlpha(0.92f));
+        g.setFont(juce::Font(7.0f, juce::Font::bold));
+        g.drawText("SMP", numArea, juce::Justification::centredTop);
+    }
+    else
+    {
+        g.setFont(juce::Font(11.5f, juce::Font::bold));
+        g.drawText(juce::String(trackIndex + 1), numArea, juce::Justification::centred);
+    }
 
     // Recessed inline live peak meter bar
     if (!meterBounds.isEmpty())
@@ -942,13 +957,16 @@ void TrackHeaderComponent::rebuildInstrumentCombo(bool includeCatalogSubmenus)
             rootMenu->addItem(kGeneratedMidiDisplayComboId, gmLabel, true, hasGeneratedMidiProgram);
         }
 
+        const bool isMpcSample = (selectedInstrumentId == "mpc_pads");
         const auto currentIndex = findInstrumentItemIndex(selectedInstrumentId);
-        if (!selectedInstrumentId.isEmpty() && !isDefaultInstrumentId(selectedInstrumentId) && !hasGeneratedMidiProgram)
+        if (!selectedInstrumentId.isEmpty() && !isDefaultInstrumentId(selectedInstrumentId) && !hasGeneratedMidiProgram && !isMpcSample)
         {
             rootMenu->addItem(kCurrentInstrumentComboId, currentInstrumentDisplayName(), true, true);
             if (currentIndex >= 0)
                 compactComboInstrumentIndexById[kCurrentInstrumentComboId] = currentIndex;
         }
+
+        rootMenu->addItem(kMpcSampleTrackComboId, "MPC Sample Track", true, isMpcSample);
 
         const auto defaultIndex = findInstrumentItemIndex("default_sine");
         if (defaultIndex >= 0)
@@ -996,6 +1014,16 @@ void TrackHeaderComponent::onInstrumentSelected()
     if (auto mappedIndex = compactComboInstrumentIndexById.find(selectedId); mappedIndex != compactComboInstrumentIndexById.end())
     {
         selectInstrumentMenuItem(mappedIndex->second);
+        return;
+    }
+
+    if (selectedId == kMpcSampleTrackComboId)
+    {
+        selectedInstrumentId = "mpc_pads";
+        rebuildInstrumentCombo(false);
+        setSelectedInstrument(selectedInstrumentId);
+        listeners.call(&Listener::trackInstrumentChanged, this, selectedInstrumentId);
+        syncToProjectState();
         return;
     }
 
@@ -1078,6 +1106,18 @@ void TrackHeaderComponent::setSelectedInstrument(const juce::String& instrumentI
     const bool changed = (selectedInstrumentId != instrumentId);
     selectedInstrumentId = instrumentId;
 
+    if (instrumentId == "mpc_pads")
+    {
+        if (instrumentCombo.indexOfItemId(kMpcSampleTrackComboId) < 0 && changed)
+        {
+            rebuildInstrumentCombo();
+            return;
+        }
+        instrumentCombo.setSelectedId(kMpcSampleTrackComboId, juce::dontSendNotification);
+        repaint();
+        return;
+    }
+
     if (isDefaultInstrumentId(instrumentId))
     {
         if (instrumentCombo.indexOfItemId(kDefaultInstrumentComboId) < 0 && changed)
@@ -1087,6 +1127,8 @@ void TrackHeaderComponent::setSelectedInstrument(const juce::String& instrumentI
         }
         if (compactComboInstrumentIndexById.count(kDefaultInstrumentComboId) > 0)
             instrumentCombo.setSelectedId(kDefaultInstrumentComboId, juce::dontSendNotification);
+        if (changed)
+            repaint();
         return;
     }
 
@@ -1098,6 +1140,8 @@ void TrackHeaderComponent::setSelectedInstrument(const juce::String& instrumentI
             return;
         }
         instrumentCombo.setSelectedId(kGeneratedMidiDisplayComboId, juce::dontSendNotification);
+        if (changed)
+            repaint();
         return;
     }
 
@@ -1299,6 +1343,9 @@ int TrackHeaderComponent::findInstrumentItemIndex(const juce::String& instrument
 
 juce::String TrackHeaderComponent::currentInstrumentDisplayName() const
 {
+    if (selectedInstrumentId == "mpc_pads")
+        return "MPC Sample Track";
+
     if (isGeneratedMidiInstrumentId(selectedInstrumentId))
     {
         const auto generatedMidiInstrumentName = boundTrackNode.isValid()

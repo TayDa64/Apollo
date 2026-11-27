@@ -353,4 +353,162 @@ float MpcSampleChopper::computeAutoRepitchSemitones(double projectBpm, double sa
     return (float)juce::jlimit(-36.0, 36.0, semitones);
 }
 
+//==============================================================================
+int MpcSampleChopper::insertManualSplit(std::vector<MpcChopSlice>& slices,
+                                        int64_t splitSample,
+                                        int64_t lengthInSamples,
+                                        int maxSlices,
+                                        const juce::AudioBuffer<float>* bufferForZeroSnap,
+                                        bool snapZeroCrossings)
+{
+    if (lengthInSamples <= 2 || maxSlices <= 0 || (int)slices.size() >= maxSlices)
+        return -1;
+
+    int64_t pos = juce::jlimit<int64_t>(1, lengthInSamples - 1, splitSample);
+    if (snapZeroCrossings && bufferForZeroSnap != nullptr)
+        pos = juce::jlimit<int64_t>(1, lengthInSamples - 1,
+                                    snapToZeroCrossing(*bufferForZeroSnap, pos, kDefaultZeroCrossRadius, lengthInSamples));
+
+    if (slices.empty())
+    {
+        slices.push_back({ 0, pos });
+        if ((int)slices.size() < maxSlices && pos < lengthInSamples)
+        {
+            slices.push_back({ pos, lengthInSamples });
+            return 1;
+        }
+        return 0;
+    }
+
+    // Find containing slice
+    for (size_t i = 0; i < slices.size(); ++i)
+    {
+        if (pos > slices[i].startSample + 1 && pos < slices[i].endSample - 1)
+        {
+            const int64_t origEnd = slices[i].endSample;
+            slices[i].endSample = pos;
+            slices.insert(slices.begin() + (std::ptrdiff_t)(i + 1), MpcChopSlice { pos, origEnd });
+            return (int)(i + 1);
+        }
+    }
+
+    // Otherwise append if split lies in an uncovered tail after the last slice
+    if (pos > slices.back().endSample && pos < lengthInSamples)
+    {
+        slices.push_back({ pos, lengthInSamples });
+        return (int)slices.size() - 1;
+    }
+
+    return -1;
+}
+
+//==============================================================================
+void MpcSampleChopper::moveSliceBoundary(std::vector<MpcChopSlice>& slices,
+                                         int sliceIndex,
+                                         bool moveStart,
+                                         int64_t targetSample,
+                                         int64_t lengthInSamples,
+                                         bool linkAdjacent,
+                                         const juce::AudioBuffer<float>* bufferForZeroSnap,
+                                         bool snapZeroCrossings)
+{
+    if (lengthInSamples <= 1 || sliceIndex < 0 || sliceIndex >= (int)slices.size())
+        return;
+
+    int64_t pos = juce::jlimit<int64_t>(0, lengthInSamples, targetSample);
+    if (snapZeroCrossings && bufferForZeroSnap != nullptr && pos > 0 && pos < lengthInSamples)
+        pos = snapToZeroCrossing(*bufferForZeroSnap, pos, kDefaultZeroCrossRadius, lengthInSamples);
+
+    auto& cur = slices[(size_t)sliceIndex];
+    if (moveStart)
+    {
+        int64_t minStart = 0;
+        if (linkAdjacent && sliceIndex > 0)
+            minStart = slices[(size_t)(sliceIndex - 1)].startSample + 1;
+        const int64_t maxStart = juce::jmax<int64_t>(minStart, cur.endSample - 1);
+        const int64_t clamped = juce::jlimit(minStart, maxStart, pos);
+        const int64_t oldStart = cur.startSample;
+        cur.startSample = clamped;
+
+        if (linkAdjacent && sliceIndex > 0 && slices[(size_t)(sliceIndex - 1)].endSample == oldStart)
+            slices[(size_t)(sliceIndex - 1)].endSample = clamped;
+    }
+    else
+    {
+        int64_t maxEnd = lengthInSamples;
+        if (linkAdjacent && sliceIndex + 1 < (int)slices.size())
+            maxEnd = slices[(size_t)(sliceIndex + 1)].endSample - 1;
+        const int64_t minEnd = juce::jmin<int64_t>(maxEnd, cur.startSample + 1);
+        const int64_t clamped = juce::jlimit(minEnd, maxEnd, pos);
+        const int64_t oldEnd = cur.endSample;
+        cur.endSample = clamped;
+
+        if (linkAdjacent && sliceIndex + 1 < (int)slices.size() && slices[(size_t)(sliceIndex + 1)].startSample == oldEnd)
+            slices[(size_t)(sliceIndex + 1)].startSample = clamped;
+    }
+}
+
+//==============================================================================
+void MpcLazyChopSession::reset(int64_t totalLengthSamples,
+                               double sampleRate,
+                               int maxSlices,
+                               float minSliceMs)
+{
+    totalLength = juce::jmax<int64_t>(0, totalLengthSamples);
+    maxSlicesLimit = juce::jlimit(1, 64, maxSlices);
+    const double sr = (sampleRate > 0.0) ? sampleRate : 44100.0;
+    minSpacingSamples = juce::jmax<int64_t>(1, (int64_t)std::llround(juce::jmax(1.0f, minSliceMs) * 0.001 * sr));
+    markers.clear();
+    active = (totalLength > 1);
+}
+
+bool MpcLazyChopSession::recordTap(int64_t playheadSample,
+                                   const juce::AudioBuffer<float>* bufferForZeroSnap,
+                                   bool snapZeroCrossings)
+{
+    if (!active || totalLength <= 1 || (int)markers.size() >= maxSlicesLimit)
+        return false;
+
+    int64_t pos = juce::jlimit<int64_t>(0, totalLength - 1, playheadSample);
+    if (snapZeroCrossings && bufferForZeroSnap != nullptr && pos > 0)
+        pos = MpcSampleChopper::snapToZeroCrossing(*bufferForZeroSnap, pos,
+                                                   MpcSampleChopper::kDefaultZeroCrossRadius, totalLength);
+
+    if (!markers.empty())
+    {
+        if (pos <= markers.back() || (pos - markers.back()) < minSpacingSamples)
+            return false;
+    }
+
+    markers.push_back(pos);
+    return true;
+}
+
+bool MpcLazyChopSession::undoLastTap()
+{
+    if (markers.empty())
+        return false;
+    markers.pop_back();
+    return true;
+}
+
+std::vector<MpcChopSlice> MpcLazyChopSession::buildSlices() const
+{
+    std::vector<MpcChopSlice> result;
+    if (markers.empty() || totalLength <= 1)
+        return result;
+
+    result.reserve(markers.size());
+    for (size_t i = 0; i < markers.size(); ++i)
+    {
+        const int64_t start = juce::jlimit<int64_t>(0, totalLength - 1, markers[i]);
+        const int64_t end = (i + 1 < markers.size())
+            ? juce::jlimit<int64_t>(start + 1, totalLength, markers[i + 1])
+            : totalLength;
+        if (end > start)
+            result.push_back({ start, end });
+    }
+    return result;
+}
+
 } // namespace mmg

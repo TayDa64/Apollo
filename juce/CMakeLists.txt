@@ -128,6 +128,8 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/Audio/MpcPadSampler.h
     Source/Audio/MpcSampleChopper.cpp
     Source/Audio/MpcSampleChopper.h
+    Source/Audio/MpcSampleCaptureEngine.cpp
+    Source/Audio/MpcSampleCaptureEngine.h
     Source/Audio/MpcNoteRepeatEngine.cpp
     Source/Audio/MpcNoteRepeatEngine.h
     Source/Audio/AkaiMpcController.cpp
@@ -229,6 +231,8 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/UI/Visualization/PianoRollComponent.h
     Source/UI/Visualization/MpcPadDeckComponent.cpp
     Source/UI/Visualization/MpcPadDeckComponent.h
+    Source/UI/Visualization/MpcSampleChopComponent.cpp
+    Source/UI/Visualization/MpcSampleChopComponent.h
     Source/UI/Visualization/WaveformComponent.cpp
     Source/UI/Visualization/WaveformComponent.h
     Source/UI/Visualization/SpectrumComponent.cpp
@@ -531,6 +535,86 @@ if(WIN32)
         target_compile_options(ApolloMpcSlice2ATests PRIVATE /utf-8)
     endif()
     target_link_libraries(ApolloMpcSlice2ATests PRIVATE winmm)
+endif()
+
+# ==============================================================================
+# Headless C++ Unit Tests (Round 2 Part 2, Slice 2B: Sample Chop Editor DSP,
+# Lazy Chop, Chop Preview Voice, Pad Mute LEDs, Master Resample, WASAPI Process Loopback)
+# ==============================================================================
+juce_add_console_app(ApolloMpcSlice2BTests
+    PRODUCT_NAME "ApolloMpcSlice2BTests"
+)
+
+target_sources(ApolloMpcSlice2BTests PRIVATE
+    tests/MpcSlice2BTests.cpp
+    Source/Audio/AudioEngine.cpp
+    Source/Audio/AudioEngine.h
+    Source/Audio/MidiPlayer.cpp
+    Source/Audio/MidiPlayer.h
+    Source/Audio/SimpleSynthVoice.h
+    Source/Audio/SamplerInstrument.cpp
+    Source/Audio/SamplerInstrument.h
+    Source/Audio/SF2Instrument.cpp
+    Source/Audio/SF2Instrument.h
+    Source/Audio/SFZParser.cpp
+    Source/Audio/SFZParser.h
+    Source/Audio/SFZInstrument.cpp
+    Source/Audio/SFZInstrument.h
+    Source/Audio/MixerGraph.cpp
+    Source/Audio/MixerGraph.h
+    Source/Audio/Processors/GainProcessor.cpp
+    Source/Audio/Processors/PanProcessor.cpp
+    Source/Audio/Processors/MSProcessor.cpp
+    Source/Audio/Processors/TonalBalanceEQProcessor.cpp
+    Source/Audio/MpcNoteRepeatEngine.cpp
+    Source/Audio/MpcNoteRepeatEngine.h
+    Source/Audio/MpcPadSampler.cpp
+    Source/Audio/MpcPadSampler.h
+    Source/Audio/MpcSampleChopper.cpp
+    Source/Audio/MpcSampleChopper.h
+    Source/Audio/MpcSampleCaptureEngine.cpp
+    Source/Audio/MpcSampleCaptureEngine.h
+    Source/Audio/AkaiMpcController.cpp
+    Source/Audio/AkaiMpcController.h
+    Source/Audio/WasapiLoopbackCapture.cpp
+    Source/Audio/WasapiLoopbackCapture.h
+    Source/Audio/ExpansionInstrumentLoader.cpp
+    Source/Audio/ExpansionInstrumentLoader.h
+)
+
+target_include_directories(ApolloMpcSlice2BTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_link_libraries(ApolloMpcSlice2BTests PRIVATE
+    juce::juce_core
+    juce::juce_data_structures
+    juce::juce_events
+    juce::juce_audio_basics
+    juce::juce_audio_devices
+    juce::juce_audio_formats
+    juce::juce_audio_processors
+    juce::juce_audio_utils
+    juce::juce_dsp
+    juce::juce_graphics
+    juce::juce_gui_basics
+    PUBLIC
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)
+
+target_compile_definitions(ApolloMpcSlice2BTests PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_DIRECT2D=0
+)
+
+if(WIN32)
+    target_compile_definitions(ApolloMpcSlice2BTests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        target_compile_options(ApolloMpcSlice2BTests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(ApolloMpcSlice2BTests PRIVATE winmm ole32)
 endif()
 
 # ==============================================================================

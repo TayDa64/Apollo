@@ -143,6 +143,15 @@ private:
 
     // MpcPadDeckComponent::Listener
     void mpcPadNoteRecorded(int midiNote, int velocity) override;
+    void mpcPadHeldNoteCommitted(int midiNote,
+                                 int velocity,
+                                 double startBeats,
+                                 double lengthBeats,
+                                 bool advanceStoppedPlayhead) override;
+    void mpcPadLiveHoldPreviewsChanged(const std::vector<MpcPadDeckComponent::LiveRecordedHoldPreview>& previews) override;
+    double mpcPadRequestStepRecordAnchorBeat() override;
+    double mpcPadRequestGridStepBeats() override;
+    void mpcChopsAppliedToTrack(const juce::String& sampleName, bool createNewSampleTrack) override;
     void mpcPadNotesBatchRecorded(const std::vector<mmg::MpcRecordedNoteEvent>& events,
                                   bool startNewTransaction) override;
     void mpcQuantizeTrackRequested(mmg::MpcNoteRepeatDivision division, double swingPercent) override;

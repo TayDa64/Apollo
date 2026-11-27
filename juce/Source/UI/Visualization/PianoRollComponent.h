@@ -144,6 +144,28 @@ public:
     /** Insert a note into the active track at the current playhead (quantized to grid). */
     void insertNoteAtPlayhead(int noteNumber, int velocity, double lengthBeats = 0.25, bool advancePlayheadWhenStopped = true);
 
+    /** Live visual preview of a pad/key currently being held down during Rec/Overdub before release commits it. */
+    struct LiveRecordedNotePreview
+    {
+        int midiNote = 36;
+        double startBeats = 0.0;
+        double lengthBeats = 0.25;
+    };
+
+    /** Update live-held recording preview overlays on the Piano Roll (does not mutate ProjectState). */
+    void setLiveRecordedNotePreviews(const std::vector<LiveRecordedNotePreview>& previews);
+
+    /** Commit a single held-to-release recorded note at its exact [startBeats, lengthBeats] in one Undo step. */
+    void commitHeldRecordedNote(int noteNumber,
+                                int velocity,
+                                double startBeats,
+                                double lengthBeats,
+                                bool advancePlayheadWhenStopped = true);
+
+    /** Current snapped beat anchor for stopped step-record and current grid step duration in beats. */
+    double getStepRecordAnchorBeat() const;
+    double getGridStepBeats() const;
+
     /** Insert a batch of recorded notes directly at their exact beat positions (bypassing visual grid snap)
         so swung and 1/32..1/64T Note Repeat rolls record accurately and group into one Undo transaction. */
     void insertRecordedNotesBatch(const std::vector<mmg::MpcRecordedNoteEvent>& events,
@@ -243,6 +265,7 @@ private:
     double getSecondsPerBeat() const;
     int getGridDivisionsPerBeat() const;
     double snapBeatsToGrid(double beats) const;
+    void ensurePlayheadVisible(bool alignLeftWhenBehind = false);
     
     // Note hit testing
     MidiNoteEvent* getNoteAt(juce::Point<float> position);
@@ -258,6 +281,7 @@ private:
     
     // MIDI data
     juce::Array<MidiNoteEvent> notes;
+    std::vector<LiveRecordedNotePreview> liveRecordedPreviews;
     double totalDuration = 60.0;
     double minimumDuration = 600.0;  // 10 minutes minimum for professional workflow
     int currentBPM = 120;

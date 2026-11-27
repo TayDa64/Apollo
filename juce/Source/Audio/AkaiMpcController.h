@@ -108,6 +108,7 @@ struct MpcLedSurfaceState
     std::array<MpcPadSourceType, MpcPadSampler::numPads> padSourceTypes {};
     std::array<bool, MpcPadSampler::numPads> padHasCustomSample {};
     std::array<bool, MpcPadSampler::numPads> padMuted {};
+    std::array<bool, MpcPadSampler::numPads> padLazyChopAssigned {};
     int selectedPadIndex = 0;
     int midiLearnPadIndex = -1;
     int activeBank = 0; // 0=A, 1=B, 2=C, 3=D
@@ -122,6 +123,8 @@ struct MpcLedSurfaceState
     bool isNoteRepeatHeld = false;
     bool isNoteRepeatLatched = false;
     bool isQuantizeEnabled = false;
+    bool isPadMuteMode = false;
+    bool isLazyChopMode = false;
 };
 
 //==============================================================================

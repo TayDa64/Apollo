@@ -379,6 +379,10 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                 }
                 break;
                 
+            case InstrumentType::MpcSampleTrack:
+                // Audio is rendered exclusively by MpcPadSampler — never emit Default Sine!
+                break;
+
             case InstrumentType::SimpleSynth:
             case InstrumentType::None:
             default:
@@ -459,6 +463,10 @@ void AudioEngine::Track::noteOn(int note, float velocity, int sampleOffset)
             }
             break;
             
+        case InstrumentType::MpcSampleTrack:
+            // Dedicated MPC Sample Track: MpcPadSampler owns all voices; ignore Track synth notes
+            break;
+
         default:
             midiBuffer.addEvent(juce::MidiMessage::noteOn(1, note, velocity), clampedOffset);
             break;
@@ -492,6 +500,9 @@ void AudioEngine::Track::noteOff(int note, int sampleOffset)
             }
             break;
             
+        case InstrumentType::MpcSampleTrack:
+            break;
+
         default:
             midiBuffer.addEvent(juce::MidiMessage::noteOff(1, note), clampedOffset);
             break;
@@ -523,6 +534,9 @@ void AudioEngine::Track::chokeNote(int note, int sampleOffset)
                 else
                     sfzInstrument->noteOff(note);
             }
+            break;
+
+        case InstrumentType::MpcSampleTrack:
             break;
 
         default:
@@ -754,6 +768,35 @@ void AudioEngine::Track::resetToDefaultSynth()
     activeInstrumentType = InstrumentType::SimpleSynth;
     currentInstrumentId = "default_sine";
     currentInstrumentName = "Default (Sine)";
+}
+
+void AudioEngine::Track::setMpcSampleTrack(bool enabled)
+{
+    const juce::ScopedLock sl(trackLock);
+    midiBuffer.clear();
+    simpleSynth.allNotesOff(0, false);
+    sampler.allNotesOff(0, false);
+    if (sf2Instrument)
+        sf2Instrument->allNotesOff();
+    if (sfzInstrument)
+        sfzInstrument->allNotesOff();
+
+    if (enabled)
+    {
+        useSimpleSynth = false;
+        usingSingleSample = false;
+        activeInstrumentType = InstrumentType::MpcSampleTrack;
+        currentInstrumentId = "mpc_pads";
+        currentInstrumentName = "MPC Sample Track";
+    }
+    else if (activeInstrumentType == InstrumentType::MpcSampleTrack)
+    {
+        useSimpleSynth = true;
+        usingSingleSample = false;
+        activeInstrumentType = InstrumentType::SimpleSynth;
+        currentInstrumentId = "default_sine";
+        currentInstrumentName = "Default (Sine)";
+    }
 }
 
 namespace
@@ -1529,7 +1572,7 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         {
             const auto& ev = repeatEvents[(size_t)e];
             if (ev.isNoteOn)
-                chokeMpcTrackPadsLocked(ev.sourcePadIndex, ev.physicalPadIndex, ev.sampleOffset);
+                chokeMpcTrackPadsLocked(ev.sourcePadIndex, ev.physicalPadIndex, ev.sampleOffset, !ev.isCustomSample);
 
             if (ev.isCustomSample)
                 continue;
@@ -1857,6 +1900,34 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* source,
             if (padIdx < 0 || padIdx >= MpcPadSampler::numPads)
                 return;
 
+            // Priority 1: Lazy Chop mode (Sample Chop Editor) — physical pad taps drop slice markers live
+            if (mpcLazyChopMode.load())
+            {
+                mpcController.setPadHitFlash(padIdx, isNoteOn ? 1.0f : 0.0f, isNoteOn);
+                if (isNoteOn)
+                {
+                    notifyListeners([padIdx](Listener* l) {
+                        l->mpcLazyChopPadTapped(padIdx);
+                    });
+                }
+                return;
+            }
+
+            // Priority 2: Live Pad Mute mode (MPC Studio Mk2 PAD MUTE button) — pad taps toggle per-track mute
+            if (mpcPadMuteMode.load())
+            {
+                if (isNoteOn)
+                {
+                    const int activeTrack = juce::jlimit(0, 15, mpcPadMidiTrack.load());
+                    const bool nowMuted = !isMpcPadMutedForTrack(activeTrack, padIdx);
+                    setMpcPadMutedForTrack(activeTrack, padIdx, nowMuted);
+                    notifyListeners([padIdx, nowMuted](Listener* l) {
+                        l->mpcPadMuteToggled(padIdx, nowMuted);
+                    });
+                }
+                return;
+            }
+
             int sourcePad = padIdx;
             int resolvedNote = 36;
             float effectiveVel = 0.0f;
@@ -1872,7 +1943,8 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* source,
             if (!isNoteOn)
                 effectiveVel = 0.0f;
 
-            if (isNoteOn && mpcPadSampler.isPadMuted(sourcePad))
+            const int activeTrackForMute = juce::jlimit(0, 15, mpcPadMidiTrack.load());
+            if (isNoteOn && isMpcPadMutedForTrack(activeTrackForMute, sourcePad))
                 return;
 
             // Instant hardware RGB LED hit flash / release restore on the struck physical pad
@@ -1909,7 +1981,10 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* source,
                     const bool playedCustomSample = mpcPadSampler.triggerPad(sourcePad, effectiveVel, voiceOverride);
                     {
                         const juce::ScopedLock sl(tracksLock);
-                        chokeMpcTrackPadsLocked(sourcePad, padIdx);
+                        // If triggerPad() just started a custom sample voice, startVoiceLocked() ALREADY
+                        // choked prior matching sampler voices BEFORE allocating the new voice; never
+                        // call chokeMatchingPads() afterward or Mono / Choke-Group pads choke themselves!
+                        chokeMpcTrackPadsLocked(sourcePad, padIdx, 0, !playedCustomSample);
                         if (playedCustomSample)
                         {
                             activeMpcPadSourceIndices[(size_t)padIdx] = sourcePad;
@@ -2011,6 +2086,7 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* source,
             const int btnNote = message.getNoteNumber();
             const auto action = AkaiMpcController::mapChannel1NoteToAction(btnNote);
 
+            int actionValue = btnNote;
             if (action == MpcHardwareAction::Shift)
             {
                 mpcShiftHeld.store(isPressed);
@@ -2036,6 +2112,33 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* source,
                     mpcNoteRepeatEngine.setHeld(isPressed);
                 }
                 mpcNoteRepeatHeld.store(mpcNoteRepeatEngine.isActive());
+            }
+            else if (action == MpcHardwareAction::PadMute && isPressed)
+            {
+                if (mpcShiftHeld.load())
+                {
+                    // Authoritatively unmute all pads on the active track here so listener order never causes
+                    // VisualizationPanel to also toggle Track Solo after MpcPadDeckComponent unmutes,
+                    // while preserving other tracks' independent pad mutes!
+                    const int activeTrack = juce::jlimit(0, 15, mpcPadMidiTrack.load());
+                    bool unmutedAny = (getMpcTrackPadMuteMask(activeTrack) != 0);
+                    setMpcTrackPadMuteMask(activeTrack, 0);
+                    for (int p = 0; p < MpcPadSampler::numPads; ++p)
+                    {
+                        if (mpcPadSampler.isPadMuted(p))
+                        {
+                            mpcPadSampler.setPadMuted(p, false);
+                            unmutedAny = true;
+                        }
+                    }
+                    actionValue = unmutedAny ? 1 : 0;
+                }
+                else
+                {
+                    const bool nextMode = !mpcPadMuteMode.load();
+                    mpcPadMuteMode.store(nextMode);
+                    actionValue = nextMode ? 1 : 0;
+                }
             }
 
             // Instant tactile hardware LED feedback on the pressed/released button
@@ -2078,8 +2181,8 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* source,
                 });
             }
 
-            notifyListeners([action, btnNote, isPressed](Listener* l) {
-                l->mpcHardwareActionReceived(action, btnNote, isPressed);
+            notifyListeners([action, actionValue, isPressed](Listener* l) {
+                l->mpcHardwareActionReceived(action, actionValue, isPressed);
             });
             return;
         }
@@ -2108,25 +2211,24 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* source,
     {
         const int targetTrack = juce::jmax(0, mpcPadMidiTrack.load());
         const int kitTrack = mpcPadPlaybackTrack.load();
-        const bool routeKeyboardToCustomKit = (kitTrack >= 0 && targetTrack == kitTrack);
+        const bool sampleOnlyTrack = isTrackMpcSampleOnly(targetTrack);
+        const bool routeKeyboardToCustomKit = sampleOnlyTrack || (kitTrack >= 0 && targetTrack == kitTrack);
+        const bool padMuteApplies = routeKeyboardToCustomKit || (kitTrack < 0);
 
         if (isNoteOn)
         {
-            const bool playedPadSample = routeKeyboardToCustomKit && mpcPadSampler.triggerByMidiNote(noteNum, velocity);
-            if (!playedPadSample)
+            const bool blockedByMutedPad = padMuteApplies && isMpcMidiNoteMutedForTrack(targetTrack, noteNum);
+            if (!blockedByMutedPad)
             {
-                bool blockedByMutedPad = false;
-                if (routeKeyboardToCustomKit)
-                {
-                    const int mappedPad = mpcPadSampler.findPadIndexForMidiNote(noteNum);
-                    if (mappedPad >= 0 && mpcPadSampler.isPadMuted(mappedPad))
-                        blockedByMutedPad = true;
-                }
-                if (!blockedByMutedPad)
+                const bool playedPadSample = routeKeyboardToCustomKit && mpcPadSampler.triggerByMidiNote(noteNum, velocity);
+                if (!playedPadSample && !sampleOnlyTrack)
                 {
                     const juce::ScopedLock sl(tracksLock);
-                    if (targetTrack >= 0 && targetTrack < (int)tracks.size() && tracks[(size_t)targetTrack] != nullptr)
+                    if (targetTrack >= 0 && targetTrack < (int)tracks.size() && tracks[(size_t)targetTrack] != nullptr
+                        && !tracks[(size_t)targetTrack]->isMpcSampleTrack())
+                    {
                         tracks[(size_t)targetTrack]->noteOn(noteNum, velocity);
+                    }
                 }
             }
         }
@@ -2206,10 +2308,24 @@ void AudioEngine::midiNoteOn(int channel, int note, float velocity)
 
     if (kitTrack >= 0 && channel == kitTrack)
     {
+        if (isMpcMidiNoteMutedForTrack(channel, note))
+            return;
         if (mpcPadSampler.triggerByMidiNote(note, velocity))
             return;
-        const int mappedPad = mpcPadSampler.findPadIndexForMidiNote(note);
-        if (mappedPad >= 0 && mpcPadSampler.isPadMuted(mappedPad))
+        if (track->isMpcSampleTrack())
+            return;
+    }
+    else if (track->isMpcSampleTrack())
+    {
+        // Dedicated Sample Track never leaks fallback Default Sine even if kitTrack was rebound
+        if (!isMpcMidiNoteMutedForTrack(channel, note))
+            mpcPadSampler.triggerByMidiNote(note, velocity);
+        return;
+    }
+    else if (kitTrack < 0 && channel == activeMpcTrack)
+    {
+        // Live Pad Mute also suppresses sequenced TrackNote pads when no custom WAV kit is bound
+        if (isMpcMidiNoteMutedForTrack(channel, note))
             return;
     }
 
@@ -2218,13 +2334,14 @@ void AudioEngine::midiNoteOn(int channel, int note, float velocity)
 
 void AudioEngine::midiNoteOff(int channel, int note)
 {
-    // Release gated NoteOn custom pad voices when sequenced MIDI note-off arrives on the kit track
+    // Release gated NoteOn custom pad voices when sequenced MIDI note-off arrives on the kit/sample track
     const int kitTrack = mpcPadPlaybackTrack.load();
-    if (kitTrack >= 0 && channel == kitTrack)
+    auto* track = getTrack(channel);
+    if ((kitTrack >= 0 && channel == kitTrack) || (track != nullptr && track->isMpcSampleTrack()))
         mpcPadSampler.releaseByMidiNote(note);
 
     // Route MIDI note-off to the appropriate Track
-    if (auto* track = getTrack(channel))
+    if (track != nullptr)
     {
         track->noteOff(note);
     }
@@ -2384,6 +2501,10 @@ bool AudioEngine::loadAudioFile(const juce::File& audioFile)
     audioResamplingSource.setResamplingRatio(playbackRateRatio.load());
 
     audioFileLoaded = true;
+    {
+        const juce::ScopedLock sl(midiInputLock);
+        loadedAudioFile = audioFile;
+    }
     preferLiveTracksMix = false;
 
     DBG("AudioEngine: Loaded audio file - " << audioFile.getFileName()
@@ -2431,6 +2552,10 @@ void AudioEngine::clearLoadedAudioFile()
     audioTransportSource.setSource(nullptr);
     audioReaderSource.reset();
     audioFileLoaded = false;
+    {
+        const juce::ScopedLock sl(midiInputLock);
+        loadedAudioFile = juce::File();
+    }
 }
 
 bool AudioEngine::hasMidiLoaded() const
@@ -2648,16 +2773,40 @@ int AudioEngine::getNumTracks() const
 
 void AudioEngine::playNote(int trackIndex, int noteNumber, float velocity, float durationSeconds)
 {
+    const float effectiveDurationSeconds = (durationSeconds > 0.0f ? durationSeconds : 0.25f);
+    const int delayMs = juce::jlimit(1, 60 * 1000, (int)std::round(effectiveDurationSeconds * 1000.0f));
+
+    // If auditioning on the MPC Sample / Kit track, play the custom pad sample (and never leak Default Sine on muted pads!)
+    const int kitTrack = mpcPadPlaybackTrack.load();
+    const bool sampleOnlyTrack = isTrackMpcSampleOnly(trackIndex);
+    if ((kitTrack >= 0 && trackIndex == kitTrack) || sampleOnlyTrack)
+    {
+        if (isMpcMidiNoteMutedForTrack(trackIndex, noteNumber))
+            return;
+
+        if (mpcPadSampler.triggerByMidiNote(noteNumber, velocity))
+        {
+            auto alive = aliveToken;
+            juce::Timer::callAfterDelay(delayMs, [this, alive, noteNumber]() {
+                if (!alive || !alive->load() || shuttingDown.load() || !initialised.load())
+                    return;
+                mpcPadSampler.releaseByMidiNote(noteNumber);
+            });
+            return;
+        }
+
+        if (sampleOnlyTrack)
+            return;
+    }
+
     if (auto* track = getTrack(trackIndex))
         track->noteOn(noteNumber, velocity);
 
     // Fire-and-forget preview notes must be turned off, otherwise they can sustain indefinitely.
     // If durationSeconds isn't provided, use a short default so clicks on keys/notes don't stick.
-    const float effectiveDurationSeconds = (durationSeconds > 0.0f ? durationSeconds : 0.25f);
-    const int delayMs = juce::jlimit(1, 60 * 1000, (int)std::round(effectiveDurationSeconds * 1000.0f));
-
-    juce::Timer::callAfterDelay(delayMs, [this, trackIndex, noteNumber]() {
-        if (!initialised.load())
+    auto alive = aliveToken;
+    juce::Timer::callAfterDelay(delayMs, [this, alive, trackIndex, noteNumber]() {
+        if (!alive || !alive->load() || shuttingDown.load() || !initialised.load())
             return;
 
         if (auto* track = getTrack(trackIndex))
@@ -2783,13 +2932,16 @@ void AudioEngine::resolveMpcPadPerformanceParams(int physicalPadIndex,
 
 void AudioEngine::chokeMpcTrackPadsLocked(int triggeredSourcePad,
                                           int triggeredPhysicalPad,
-                                          int sampleOffset)
+                                          int sampleOffset,
+                                          bool chokeSamplerVoices)
 {
     if (triggeredSourcePad < 0 || triggeredSourcePad >= MpcPadSampler::numPads)
         return;
 
-    // Always choke matching custom-sample voices in MpcPadSampler (cross-choke TrackNote -> WAV)
-    mpcPadSampler.chokeMatchingPads(triggeredSourcePad);
+    // Cross-choke TrackNote -> WAV only when MpcPadSampler did not just start a voice itself
+    // (startVoiceLocked() already chokes prior matching sampler voices BEFORE allocating the new voice).
+    if (chokeSamplerVoices)
+        mpcPadSampler.chokeMatchingPads(triggeredSourcePad);
 
     const auto srcCfg = mpcPadSampler.getPadConfig(triggeredSourcePad);
     const int mg = srcCfg.muteGroup;
@@ -2877,15 +3029,16 @@ void AudioEngine::triggerMpcPad(int padIndex,
                                    voiceOverride,
                                    useSixteenLevelVel);
 
-    if (mpcPadSampler.isPadMuted(sourcePad))
+    const int targetTrack = (fallbackAudioTrackIndex >= 0)
+        ? fallbackAudioTrackIndex
+        : juce::jmax(0, mpcPadMidiTrack.load());
+
+    if (isMpcPadMutedForTrack(targetTrack, sourcePad))
         return;
 
     mpcController.setPadHitFlash(padIndex, effectiveVel, true);
 
     const bool hasCustomSample = mpcPadSampler.hasCustomSample(sourcePad);
-    const int targetTrack = (fallbackAudioTrackIndex >= 0)
-        ? fallbackAudioTrackIndex
-        : juce::jmax(0, mpcPadMidiTrack.load());
 
     if (mpcNoteRepeatEngine.isActive())
     {
@@ -2906,7 +3059,9 @@ void AudioEngine::triggerMpcPad(int padIndex,
     if (mpcPadSampler.triggerPad(sourcePad, effectiveVel, voiceOverride))
     {
         const juce::ScopedLock sl(tracksLock);
-        chokeMpcTrackPadsLocked(sourcePad, padIndex);
+        // startVoiceLocked() already choked prior matching sampler voices BEFORE starting this voice;
+        // pass chokeSamplerVoices=false so we only cross-choke Track synth notes and never choke ourselves!
+        chokeMpcTrackPadsLocked(sourcePad, padIndex, 0, false);
         activeMpcPadSourceIndices[(size_t)padIndex] = sourcePad;
         activeMpcPadTrackIndices[(size_t)padIndex] = -1;
         activeMpcPadTrackNotes[(size_t)padIndex] = -1;
@@ -2986,19 +3141,102 @@ void AudioEngine::releaseMpcPad(int padIndex, int /*fallbackAudioTrackIndex*/)
     mpcPadSampler.releasePad(releaseSourcePad);
 }
 
+void AudioEngine::setMpcPadMuted(int padIndex, bool muted)
+{
+    setMpcPadMutedForTrack(mpcPadMidiTrack.load(), padIndex, muted);
+}
+
+void AudioEngine::setMpcPadMutedForTrack(int trackIndex, int padIndex, bool muted)
+{
+    if (padIndex < 0 || padIndex >= MpcPadSampler::numPads)
+        return;
+
+    const int tIdx = juce::jlimit(0, 15, trackIndex);
+    const uint16_t bit = static_cast<uint16_t>(1u << padIndex);
+    if (muted)
+        perTrackPadMuteMasks[(size_t)tIdx].fetch_or(bit, std::memory_order_relaxed);
+    else
+        perTrackPadMuteMasks[(size_t)tIdx].fetch_and(static_cast<uint16_t>(~bit), std::memory_order_relaxed);
+
+    // Clear any legacy global sampler mute flag on unmute so per-track mask stays authoritative
+    if (!muted && mpcPadSampler.isPadMuted(padIndex))
+        mpcPadSampler.setPadMuted(padIndex, false);
+
+    if (muted)
+    {
+        mpcNoteRepeatEngine.notePadReleased(padIndex);
+        mpcPadSampler.chokePadVoices(padIndex);
+        const int padNote = mpcPadSampler.getPadConfig(padIndex).midiNote;
+        const juce::ScopedLock sl(tracksLock);
+        if (tIdx >= 0 && tIdx < (int)tracks.size() && tracks[(size_t)tIdx] != nullptr)
+            tracks[(size_t)tIdx]->chokeNote(padNote);
+    }
+}
+
+bool AudioEngine::isMpcPadMutedForTrack(int trackIndex, int padIndex) const
+{
+    if (padIndex < 0 || padIndex >= MpcPadSampler::numPads)
+        return false;
+    const int tIdx = juce::jlimit(0, 15, trackIndex);
+    const uint16_t bit = static_cast<uint16_t>(1u << padIndex);
+    if ((perTrackPadMuteMasks[(size_t)tIdx].load(std::memory_order_relaxed) & bit) != 0)
+        return true;
+    return mpcPadSampler.isPadMuted(padIndex);
+}
+
+bool AudioEngine::isMpcMidiNoteMutedForTrack(int trackIndex, int midiNote) const
+{
+    const int tIdx = juce::jlimit(0, 15, trackIndex);
+    const uint16_t mask = perTrackPadMuteMasks[(size_t)tIdx].load(std::memory_order_relaxed);
+    bool foundMuted = false;
+    for (int i = 0; i < MpcPadSampler::numPads; ++i)
+    {
+        const auto cfg = mpcPadSampler.getPadConfig(i);
+        if (cfg.midiNote != midiNote)
+            continue;
+        const bool muted = ((mask & static_cast<uint16_t>(1u << i)) != 0) || cfg.padMuted;
+        if (!muted && mpcPadSampler.hasCustomSample(i))
+            return false;
+        if (muted)
+            foundMuted = true;
+    }
+    return foundMuted;
+}
+
+void AudioEngine::setMpcTrackPadMuteMask(int trackIndex, uint16_t mask)
+{
+    const int tIdx = juce::jlimit(0, 15, trackIndex);
+    perTrackPadMuteMasks[(size_t)tIdx].store(mask, std::memory_order_relaxed);
+}
+
+uint16_t AudioEngine::getMpcTrackPadMuteMask(int trackIndex) const
+{
+    const int tIdx = juce::jlimit(0, 15, trackIndex);
+    return perTrackPadMuteMasks[(size_t)tIdx].load(std::memory_order_relaxed);
+}
+
+void AudioEngine::clearAllMpcTrackPadMutes()
+{
+    for (auto& m : perTrackPadMuteMasks)
+        m.store(0, std::memory_order_relaxed);
+}
+
 void AudioEngine::syncMpcHardwareLeds(int selectedPadIndex,
                                       bool stepRecordEnabled,
                                       int midiLearnPadIndex,
                                       bool forceFullRefresh,
-                                      bool overdubEnabled)
+                                      bool overdubEnabled,
+                                      int lazyChopAssignedCount)
 {
     MpcLedSurfaceState state;
+    const int activeTrack = juce::jlimit(0, 15, mpcPadMidiTrack.load());
     for (int i = 0; i < MpcPadSampler::numPads; ++i)
     {
         const auto cfg = mpcPadSampler.getPadConfig(i);
         state.padSourceTypes[(size_t)i] = cfg.sourceType;
         state.padHasCustomSample[(size_t)i] = mpcPadSampler.hasCustomSample(i);
-        state.padMuted[(size_t)i] = cfg.padMuted;
+        state.padMuted[(size_t)i] = isMpcPadMutedForTrack(activeTrack, i);
+        state.padLazyChopAssigned[(size_t)i] = (i < lazyChopAssignedCount);
     }
     state.selectedPadIndex = juce::jlimit(0, MpcPadSampler::numPads - 1, selectedPadIndex);
     state.midiLearnPadIndex = midiLearnPadIndex;
@@ -3014,6 +3252,8 @@ void AudioEngine::syncMpcHardwareLeds(int selectedPadIndex,
     state.isNoteRepeatHeld = mpcNoteRepeatEngine.isHeld();
     state.isNoteRepeatLatched = mpcNoteRepeatEngine.isLatched();
     state.isQuantizeEnabled = mpcNoteRepeatEngine.isQuantizeEnabled();
+    state.isPadMuteMode = mpcPadMuteMode.load();
+    state.isLazyChopMode = mpcLazyChopMode.load();
 
     mpcController.updateSurfaceState(state, forceFullRefresh);
 }
@@ -3139,6 +3379,13 @@ bool AudioEngine::loadTrackInstrument(int trackIndex, const juce::String& instru
 {
     if (auto* track = getTrack(trackIndex))
     {
+        if (instrumentId == "mpc_pads")
+        {
+            track->setMpcSampleTrack(true);
+            if (mpcPadPlaybackTrack.load() < 0 && mpcPadSampler.hasAnyCustomSamples())
+                mpcPadPlaybackTrack.store(trackIndex);
+            return true;
+        }
         if (instrumentId.isEmpty() || instrumentId == "default_sine")
         {
             track->resetToDefaultSynth();
@@ -3359,6 +3606,26 @@ void AudioEngine::setTrackDefaultSynthParam(int trackIndex, DefaultSynthParam pa
 {
     if (auto* track = getTrack(trackIndex))
         track->setDefaultSynthParam(param, value);
+}
+
+void AudioEngine::setTrackMpcSampleOnly(int trackIndex, bool enabled)
+{
+    if (trackIndex < 0)
+        return;
+
+    while (enabled && getNumTracks() <= trackIndex)
+        addTrack("Track " + juce::String(getNumTracks() + 1));
+
+    if (auto* track = getTrack(trackIndex))
+        track->setMpcSampleTrack(enabled);
+}
+
+bool AudioEngine::isTrackMpcSampleOnly(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size())
+        return false;
+    return tracks[(size_t)trackIndex] != nullptr && tracks[(size_t)trackIndex]->isMpcSampleTrack();
 }
 
 const InstrumentDefinition* AudioEngine::getInstrumentDefinition(const juce::String& instrumentId) const

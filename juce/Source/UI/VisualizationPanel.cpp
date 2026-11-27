@@ -369,7 +369,10 @@ void VisualizationPanel::updatePianoRollDrumModeForCurrentSoloTrack()
         {
             const int midiCh = (int)trackNode.getProperty(Project::IDs::midiChannel, -1);
             const auto trackName = trackNode.getProperty(Project::IDs::name).toString();
-            if (midiCh == 9 || trackName.containsIgnoreCase("drum") || trackName.containsIgnoreCase("kit") || trackName.containsIgnoreCase("perc"))
+            const auto instId = trackNode.getProperty(Project::IDs::instrumentId).toString();
+            if (midiCh == 9 || instId == "mpc_pads"
+                || trackName.containsIgnoreCase("drum") || trackName.containsIgnoreCase("kit")
+                || trackName.containsIgnoreCase("perc") || trackName.containsIgnoreCase("sample"))
                 shouldBeDrum = true;
         }
     }
@@ -403,7 +406,7 @@ void VisualizationPanel::syncMpcPadDeckTrackContext()
 
 bool VisualizationPanel::handlePadKeyPressed(const juce::KeyPress& key)
 {
-    if (currentTab == 1 && mpcPadDeckVisible && mpcPadDeck != nullptr)
+    if (mpcPadDeck != nullptr && ((currentTab == 1 && mpcPadDeckVisible) || mpcPadDeck->isChopPoppedOut()))
         return mpcPadDeck->handleKeyPress(key);
     return false;
 }
@@ -415,11 +418,41 @@ void VisualizationPanel::refreshMpcPadsFromProjectState()
         arrangementView->setProjectState(&state);
     if (pianoRoll)
         pianoRoll->setProjectState(&state);
+
+    // Re-apply MPC Sample Track silence on any track saved with instrumentId == "mpc_pads"
+    if (auto mixerNode = state.getMixerNode(); mixerNode.isValid())
+    {
+        for (const auto& child : mixerNode)
+        {
+            if (!child.hasType(Project::IDs::TRACK))
+                continue;
+            const int idx = (int)child.getProperty(Project::IDs::index, -1);
+            if (idx < 0)
+                continue;
+            const auto instId = child.getProperty(Project::IDs::instrumentId).toString();
+            const int audioCh = child.hasProperty(Project::IDs::midiChannel)
+                ? juce::jlimit(0, 15, (int)child.getProperty(Project::IDs::midiChannel))
+                : idx;
+            if (instId == "mpc_pads")
+            {
+                audioEngine.setTrackMpcSampleOnly(audioCh, true);
+                while (trackInstrumentIds.size() <= idx)
+                    trackInstrumentIds.add("default_sine");
+                trackInstrumentIds.set(idx, "mpc_pads");
+                while (trackIsDrumKit.size() <= idx)
+                    trackIsDrumKit.add(false);
+                trackIsDrumKit.set(idx, true);
+            }
+        }
+    }
+
     if (mpcPadDeck)
     {
         mpcPadDeck->setProjectState(&state);
         syncMpcPadDeckTrackContext();
     }
+    updateDefaultSynthControlsVisibility();
+    updatePianoRollDrumModeForCurrentSoloTrack();
 }
 
 VisualizationPanel::~VisualizationPanel()
@@ -933,6 +966,178 @@ void VisualizationPanel::mpcPadNoteRecorded(int midiNote, int velocity)
         pianoRoll->insertNoteAtPlayhead(midiNote, velocity);
 }
 
+void VisualizationPanel::mpcPadHeldNoteCommitted(int midiNote,
+                                                 int velocity,
+                                                 double startBeats,
+                                                 double lengthBeats,
+                                                 bool advanceStoppedPlayhead)
+{
+    if (pianoRoll)
+        pianoRoll->commitHeldRecordedNote(midiNote, velocity, startBeats, lengthBeats, advanceStoppedPlayhead);
+}
+
+void VisualizationPanel::mpcPadLiveHoldPreviewsChanged(const std::vector<MpcPadDeckComponent::LiveRecordedHoldPreview>& previews)
+{
+    if (!pianoRoll)
+        return;
+
+    std::vector<PianoRollComponent::LiveRecordedNotePreview> converted;
+    converted.reserve(previews.size());
+    for (const auto& p : previews)
+        converted.push_back({ p.midiNote, p.startBeats, p.lengthBeats });
+    pianoRoll->setLiveRecordedNotePreviews(converted);
+}
+
+double VisualizationPanel::mpcPadRequestStepRecordAnchorBeat()
+{
+    return pianoRoll ? pianoRoll->getStepRecordAnchorBeat() : -1.0;
+}
+
+double VisualizationPanel::mpcPadRequestGridStepBeats()
+{
+    return pianoRoll ? pianoRoll->getGridStepBeats() : 0.25;
+}
+
+void VisualizationPanel::mpcChopsAppliedToTrack(const juce::String& sampleName, bool createNewSampleTrack)
+{
+    auto& state = appState.getProjectState();
+    const juce::String cleanSample = sampleName.trim();
+    const juce::String sampleTrackName = cleanSample.isNotEmpty()
+        ? ("Sample: " + cleanSample.substring(0, 20))
+        : juce::String("MPC Sample Track");
+
+    if (createNewSampleTrack && arrangementView != nullptr)
+    {
+        // Pick the first free 0-based MIDI channel (0..15), preferring non-drum channels first
+        std::array<bool, 16> usedCh {};
+        if (auto mixerNode = state.getMixerNode(); mixerNode.isValid())
+        {
+            for (const auto& child : mixerNode)
+            {
+                if (!child.hasType(Project::IDs::TRACK))
+                    continue;
+                const int idx = (int)child.getProperty(Project::IDs::index, -1);
+                const int ch = child.hasProperty(Project::IDs::midiChannel)
+                    ? juce::jlimit(0, 15, (int)child.getProperty(Project::IDs::midiChannel))
+                    : juce::jlimit(0, 15, juce::jmax(0, idx));
+                usedCh[(size_t)ch] = true;
+            }
+        }
+
+        int freeCh = -1;
+        for (int ch = 0; ch < 16; ++ch)
+        {
+            if (ch != 9 && !usedCh[(size_t)ch])
+            {
+                freeCh = ch;
+                break;
+            }
+        }
+        if (freeCh < 0 && !usedCh[9])
+            freeCh = 9;
+        if (freeCh < 0)
+            freeCh = 15;
+
+        auto& trackList = arrangementView->getTrackList();
+        trackList.addTrack(UI::TrackType::MIDI, sampleTrackName);
+        const int newTrackIdx = trackList.getTrackCount() - 1;
+
+        auto newTrackNode = state.getTrackNode(newTrackIdx);
+        if (newTrackNode.isValid())
+        {
+            newTrackNode.setProperty(Project::IDs::name, sampleTrackName, nullptr);
+            newTrackNode.setProperty(Project::IDs::midiChannel, freeCh, nullptr);
+            newTrackNode.setProperty(Project::IDs::instrumentId, "mpc_pads", nullptr);
+        }
+
+        if (auto* hdr = trackList.getTrackHeader(newTrackIdx))
+        {
+            hdr->setTrackName(sampleTrackName);
+            hdr->setSelectedInstrument("mpc_pads");
+        }
+
+        audioEngine.setTrackMpcSampleOnly(freeCh, true);
+        audioEngine.setMpcPadPlaybackTrack(freeCh);
+        audioEngine.setMpcPadMidiTrack(freeCh);
+
+        while (trackIsDrumKit.size() <= newTrackIdx)
+            trackIsDrumKit.add(false);
+        trackIsDrumKit.set(newTrackIdx, true);
+
+        while (trackInstrumentIds.size() <= newTrackIdx)
+            trackInstrumentIds.add("default_sine");
+        trackInstrumentIds.set(newTrackIdx, "mpc_pads");
+
+        selectedTrackIndex = newTrackIdx;
+        if (pianoRoll != nullptr)
+        {
+            pianoRoll->setTrackCount(trackList.getTrackCount());
+            pianoRoll->soloTrack(newTrackIdx);
+        }
+        trackList.selectTrack(newTrackIdx);
+
+        // Link directly into current Apollo song playback if a Master WAV is loaded alongside MIDI
+        if (audioEngine.hasAudioFileLoaded() && audioEngine.hasMidiLoaded() && !audioEngine.isPreferLiveTracksMix())
+            audioEngine.setPreferLiveTracksMix(true);
+
+        updateDefaultSynthControlsVisibility();
+        updatePianoRollDrumModeForCurrentSoloTrack();
+        syncMpcPadDeckTrackContext();
+        return;
+    }
+
+    // Applying onto active track: if it is still on Default (Sine), promote it to MPC Sample Track
+    // so Pad Mute never falls through to the Default Sine synth!
+    const int projTrack = (pianoRoll && pianoRoll->getSoloedTrack() >= 0)
+        ? pianoRoll->getSoloedTrack()
+        : juce::jmax(0, selectedTrackIndex);
+
+    int audioTrack = projTrack;
+    auto trackNode = state.getTrackNode(projTrack);
+    if (trackNode.isValid())
+    {
+        if (trackNode.hasProperty(Project::IDs::midiChannel))
+            audioTrack = juce::jlimit(0, 15, (int)trackNode.getProperty(Project::IDs::midiChannel));
+
+        const auto curInst = trackNode.getProperty(Project::IDs::instrumentId).toString();
+        if (curInst.isEmpty() || curInst == "default_sine" || curInst == "mpc_pads")
+        {
+            trackNode.setProperty(Project::IDs::instrumentId, "mpc_pads", nullptr);
+            audioEngine.setTrackMpcSampleOnly(audioTrack, true);
+
+            const auto curName = trackNode.getProperty(Project::IDs::name).toString();
+            if (cleanSample.isNotEmpty() && (curName.isEmpty() || curName.startsWith("Track ")))
+            {
+                trackNode.setProperty(Project::IDs::name, sampleTrackName, nullptr);
+                if (arrangementView != nullptr)
+                {
+                    if (auto* hdr = arrangementView->getTrackList().getTrackHeader(projTrack))
+                        hdr->setTrackName(sampleTrackName);
+                }
+            }
+
+            if (arrangementView != nullptr)
+            {
+                if (auto* hdr = arrangementView->getTrackList().getTrackHeader(projTrack))
+                    hdr->setSelectedInstrument("mpc_pads");
+            }
+
+            while (trackIsDrumKit.size() <= projTrack)
+                trackIsDrumKit.add(false);
+            trackIsDrumKit.set(projTrack, true);
+
+            while (trackInstrumentIds.size() <= projTrack)
+                trackInstrumentIds.add("default_sine");
+            trackInstrumentIds.set(projTrack, "mpc_pads");
+        }
+    }
+
+    audioEngine.setMpcPadPlaybackTrack(audioTrack);
+    updateDefaultSynthControlsVisibility();
+    updatePianoRollDrumModeForCurrentSoloTrack();
+    syncMpcPadDeckTrackContext();
+}
+
 void VisualizationPanel::mpcPadNotesBatchRecorded(const std::vector<mmg::MpcRecordedNoteEvent>& events,
                                                   bool startNewTransaction)
 {
@@ -991,14 +1196,22 @@ void VisualizationPanel::mpcHardwareActionReceived(mmg::MpcHardwareAction action
 
         case Action::PadMute:
         {
-            const int trackCount = arrangementView ? arrangementView->getTrackList().getTrackCount() : 0;
-            if (trackCount > 0)
+            if (audioEngine.isMpcShiftHeld())
             {
-                const int idx = juce::jlimit(0, trackCount - 1, selectedTrackIndex);
-                auto trackNode = appState.getProjectState().getTrackNode(idx);
-                if (trackNode.isValid())
+                // AudioEngine authoritatively unmuted all pads if any were muted (value != 0).
+                // Only toggle active track Solo when no pads were muted (value == 0).
+                if (value != 0)
                 {
-                    if (audioEngine.isMpcShiftHeld())
+                    infoLabel.setText("MPC Shift+Pad Mute: All Pads Unmuted", juce::dontSendNotification);
+                    break;
+                }
+
+                const int trackCount = arrangementView ? arrangementView->getTrackList().getTrackCount() : 0;
+                if (trackCount > 0)
+                {
+                    const int idx = juce::jlimit(0, trackCount - 1, selectedTrackIndex);
+                    auto trackNode = appState.getProjectState().getTrackNode(idx);
+                    if (trackNode.isValid())
                     {
                         const bool nextSolo = !(bool)trackNode.getProperty(Project::IDs::solo, false);
                         appState.getProjectState().setTrackSolo(idx, nextSolo);
@@ -1007,16 +1220,15 @@ void VisualizationPanel::mpcHardwareActionReceived(mmg::MpcHardwareAction action
                         infoLabel.setText("MPC Track " + juce::String(idx + 1) + (nextSolo ? " Solo ON" : " Solo OFF"),
                                           juce::dontSendNotification);
                     }
-                    else
-                    {
-                        const bool nextMute = !(bool)trackNode.getProperty(Project::IDs::mute, false);
-                        appState.getProjectState().setTrackMute(idx, nextMute);
-                        if (auto* t = audioEngine.getTrack(idx))
-                            t->setMute(nextMute);
-                        infoLabel.setText("MPC Track " + juce::String(idx + 1) + (nextMute ? " Muted" : " Unmuted"),
-                                          juce::dontSendNotification);
-                    }
                 }
+            }
+            else
+            {
+                // Live Pad Mute mode on Akai MPC Studio Mk2 is toggled authoritatively in AudioEngine
+                infoLabel.setText(audioEngine.isMpcPadMuteMode()
+                                      ? "MPC Pad Mute Mode: ON (tap pads to mute/unmute)"
+                                      : "MPC Pad Mute Mode: OFF",
+                                  juce::dontSendNotification);
             }
             break;
         }
@@ -1142,12 +1354,47 @@ void VisualizationPanel::arrangementTrackInstrumentSelected(int trackIndex, cons
 {
     DBG("Track " << trackIndex << " instrument selected: " << instrumentId);
 
-    // Persist instrument selection at the track level
+    // Resolve audio MIDI channel for this project track
+    int audioTrackIndex = trackIndex;
     {
         auto trackNode = appState.getProjectState().getTrackNode(trackIndex);
         if (trackNode.isValid())
+        {
             trackNode.setProperty(Project::IDs::instrumentId, instrumentId.isEmpty() ? "default_sine" : instrumentId, nullptr);
+            if (trackNode.hasProperty(Project::IDs::midiChannel))
+                audioTrackIndex = juce::jlimit(0, 15, (int)trackNode.getProperty(Project::IDs::midiChannel));
+        }
     }
+
+    // Handle dedicated MPC Sample Track ("mpc_pads") locally without falling through to Default Sine
+    if (instrumentId == "mpc_pads")
+    {
+        audioEngine.setTrackMpcSampleOnly(audioTrackIndex, true);
+        audioEngine.setMpcPadPlaybackTrack(audioTrackIndex);
+        if (audioEngine.hasAudioFileLoaded() && audioEngine.hasMidiLoaded() && !audioEngine.isPreferLiveTracksMix())
+            audioEngine.setPreferLiveTracksMix(true);
+
+        if (trackIndex >= 0)
+        {
+            while (trackIsDrumKit.size() <= trackIndex)
+                trackIsDrumKit.add(false);
+            trackIsDrumKit.set(trackIndex, true);
+
+            while (trackInstrumentIds.size() <= trackIndex)
+                trackInstrumentIds.add("default_sine");
+            trackInstrumentIds.set(trackIndex, instrumentId);
+        }
+
+        if (trackIndex == selectedTrackIndex)
+            updateDefaultSynthControlsVisibility();
+        if (pianoRoll && pianoRoll->getSoloedTrack() == trackIndex)
+            updatePianoRollDrumModeForCurrentSoloTrack();
+        syncMpcPadDeckTrackContext();
+        return;
+    }
+
+    if (audioEngine.isTrackMpcSampleOnly(audioTrackIndex))
+        audioEngine.setTrackMpcSampleOnly(audioTrackIndex, false);
 
     // Update local per-track mode (drum kit vs chromatic) so Piano Roll can label keys appropriately.
     bool isDrumKit = false;

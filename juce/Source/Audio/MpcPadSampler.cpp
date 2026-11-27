@@ -410,6 +410,9 @@ void MpcPadSampler::allNotesOff()
         v.active = false;
         v.sample.reset();
     }
+    chopPreview.active = false;
+    chopPreview.sample.reset();
+    chopPreviewActive.store(false, std::memory_order_relaxed);
 }
 
 //==============================================================================
@@ -692,6 +695,113 @@ bool MpcPadSampler::hasAnyCustomSamples() const
     return false;
 }
 
+bool MpcPadSampler::isMidiNoteMuted(int midiNote) const
+{
+    const juce::ScopedLock sl(samplerLock);
+    bool anyMuted = false;
+    for (const auto& slot : pads)
+    {
+        if (slot.config.midiNote != midiNote)
+            continue;
+        if (!slot.config.padMuted && slot.sample != nullptr && slot.sample->lengthInSamples > 0)
+            return false;
+        if (slot.config.padMuted)
+            anyMuted = true;
+    }
+    return anyMuted;
+}
+
+double MpcPadSampler::getPadSliceDurationSeconds(int padIndex) const
+{
+    if (padIndex < 0 || padIndex >= numPads)
+        return 0.0;
+
+    const juce::ScopedLock sl(samplerLock);
+    const auto& slot = pads[(size_t)padIndex];
+    if (slot.sample == nullptr || slot.sample->lengthInSamples <= 0 || slot.sample->sampleRate <= 0.0)
+        return 0.0;
+
+    const int totalLen = slot.sample->lengthInSamples;
+    double startPos = 0.0;
+    double endPos = (double)totalLen;
+    if (slot.config.sliceEndSample > slot.config.sliceStartSample && slot.config.sliceEndSample > 0)
+    {
+        startPos = juce::jlimit(0.0, (double)juce::jmax(0, totalLen - 1), (double)slot.config.sliceStartSample);
+        endPos = juce::jlimit(startPos + 1.0, (double)totalLen, (double)slot.config.sliceEndSample);
+    }
+    else
+    {
+        startPos = juce::jlimit(0.0, (double)juce::jmax(0, totalLen - 1),
+                                (double)slot.config.sampleStartFrac * (double)totalLen);
+        endPos = juce::jlimit(startPos + 1.0, (double)totalLen,
+                              (double)slot.config.sampleEndFrac * (double)totalLen);
+    }
+
+    const double semitoneOffset = (double)(slot.config.midiNote - slot.config.rootNote)
+                                + (double)slot.config.tuneSemitones;
+    const double pitchMul = juce::jmax(1.0e-4, std::pow(2.0, semitoneOffset / 12.0));
+    return juce::jmax(0.0, (endPos - startPos) / (slot.sample->sampleRate * pitchMul));
+}
+
+double MpcPadSampler::computeHeldRecordedDurationBeats(double heldBeats,
+                                                       double minBeats,
+                                                       double maxSliceBeats,
+                                                       bool isGatedPlayMode) noexcept
+{
+    const double safeMin = juce::jmax(1.0 / 32.0, minBeats);
+    double dur = juce::jmax(0.0, heldBeats);
+
+    if (isGatedPlayMode)
+    {
+        // Gated / Hold mode: honor exact hold duration down to a crisp 1/32 minimum tap floor
+        dur = juce::jmax(1.0 / 32.0, dur);
+    }
+    else
+    {
+        // One-Shot mode: quick tap records at least one grid step; holding extends up to slice end
+        dur = juce::jmax(safeMin, dur);
+    }
+
+    if (maxSliceBeats > 0.0)
+    {
+        // Cap at the sample slice's natural end so holding past end-of-sample doesn't record dead silence
+        const double cap = juce::jmax(1.0 / 32.0, maxSliceBeats);
+        dur = juce::jmin(dur, cap);
+    }
+
+    return dur;
+}
+
+juce::File MpcPadSampler::getDefaultUserKitsDirectory()
+{
+    return juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+        .getChildFile("Apollo")
+        .getChildFile("UserKits");
+}
+
+std::vector<juce::File> MpcPadSampler::scanSavedUserKits(const juce::File& kitsDir)
+{
+    std::vector<juce::File> results;
+    const juce::File dir = (kitsDir != juce::File()) ? kitsDir : getDefaultUserKitsDirectory();
+    if (!dir.isDirectory())
+        return results;
+
+    juce::Array<juce::File> found;
+    dir.findChildFiles(found, juce::File::findFiles, true, "*.xpm");
+    results.reserve((size_t)found.size());
+    for (const auto& f : found)
+    {
+        if (f.existsAsFile())
+            results.push_back(f);
+    }
+
+    std::sort(results.begin(), results.end(),
+              [](const juce::File& a, const juce::File& b) {
+                  return a.getFileNameWithoutExtension().compareIgnoreCase(b.getFileNameWithoutExtension()) < 0;
+              });
+    return results;
+}
+
 std::shared_ptr<const MpcPadSampleData> MpcPadSampler::getPadSampleData(int padIndex) const
 {
     if (padIndex < 0 || padIndex >= numPads)
@@ -865,11 +975,39 @@ int MpcPadSampler::applyChopsToPads(std::shared_ptr<const MpcPadSampleData> shar
         slot.config.muteGroup = clampedMg;
         slot.config.playMode = playMode;
         slot.config.polyphonyMode = MpcPadPolyphonyMode::Mono;
+        slot.config.padMuted = false;
+        if (slot.config.volume <= 0.01f)
+            slot.config.volume = 1.0f;
         slot.config.reverse = false;
         slot.config.sliceStartSample = juce::jlimit<int64_t>(0, totalLen - 1, slice.startSample);
         slot.config.sliceEndSample = juce::jlimit<int64_t>(slot.config.sliceStartSample + 1, totalLen, slice.endSample);
         syncSliceBoundsAndFractions(slot.config, totalLen);
         ++assigned;
+    }
+
+    // When replacing a full bank from A01, clear any stale custom samples left on trailing pads
+    // (preserving user MIDI note & QWERTY bindings) so old kits never bleed or get saved into UserKits.
+    if (startIdx == 0 && assigned > 0)
+    {
+        for (int padIdx = assigned; padIdx < numPads; ++padIdx)
+        {
+            auto& slot = pads[(size_t)padIdx];
+            if (slot.sample != nullptr || slot.config.sourceType != MpcPadSourceType::TrackNote)
+            {
+                const int keptMidiNote = slot.config.midiNote;
+                const int keptKeyCode = slot.config.keyCode;
+                slot.config = createDefaultPadConfig(padIdx);
+                slot.config.midiNote = keptMidiNote;
+                slot.config.rootNote = keptMidiNote;
+                slot.config.keyCode = keptKeyCode;
+                slot.sample.reset();
+            }
+        }
+        for (auto& v : voices)
+        {
+            if (v.active)
+                v.choking = true;
+        }
     }
 
     return assigned;
@@ -1697,6 +1835,7 @@ bool MpcPadSampler::exportXpmKit(const juce::File& xpmFile,
     auto* instrumentsEl = programEl->createNewChildElement("Instruments");
     std::map<juce::String, juce::String> copiedCanonicalToRel;
     std::map<juce::String, juce::String> destNameToCanonical;
+    std::map<const MpcPadSampleData*, juce::String> exportedInMemToRel;
 
     for (int i = 0; i < numPads; ++i)
     {
@@ -1779,6 +1918,51 @@ bool MpcPadSampler::exportXpmKit(const juce::File& xpmFile,
             else
             {
                 exportedSampleRef = srcFile.getFullPathName();
+            }
+        }
+        else if (copySamplesAlongside && slot.sample != nullptr && slot.sample->lengthInSamples > 0)
+        {
+            // Fallback for in-memory samples (or moved/deleted source WAVs): write 24-bit WAV alongside the XPM
+            // so the saved User Kit is ALWAYS 100% self-contained!
+            if (auto it = exportedInMemToRel.find(slot.sample.get()); it != exportedInMemToRel.end())
+            {
+                exportedSampleRef = it->second;
+            }
+            else
+            {
+                auto samplesDir = xpmDir.getChildFile("Samples");
+                samplesDir.createDirectory();
+                juce::String rawStem = slot.sample->sampleName.trim();
+                if (rawStem.isEmpty())
+                    rawStem = "pad_" + juce::String(i + 1) + "_sample";
+                juce::String safeStem;
+                for (auto ch : rawStem)
+                    safeStem += (juce::CharacterFunctions::isLetterOrDigit(ch) || ch == '_' || ch == '-') ? ch : '_';
+                if (safeStem.isEmpty())
+                    safeStem = "sample";
+
+                juce::File destFile = samplesDir.getChildFile(safeStem + ".wav");
+                int suffix = 1;
+                while (destNameToCanonical.count(destFile.getFileName().toLowerCase()) > 0)
+                    destFile = samplesDir.getChildFile(safeStem + "_" + juce::String(suffix++) + ".wav");
+
+                destFile.deleteFile();
+                if (auto outStream = std::unique_ptr<juce::FileOutputStream>(destFile.createOutputStream()))
+                {
+                    juce::WavAudioFormat wavFormat;
+                    const double sr = (slot.sample->sampleRate > 0.0) ? slot.sample->sampleRate : 44100.0;
+                    const unsigned int numCh = (unsigned int)juce::jlimit(1, 2, slot.sample->buffer.getNumChannels());
+                    if (auto writer = std::unique_ptr<juce::AudioFormatWriter>(
+                            wavFormat.createWriterFor(outStream.get(), sr, numCh, 24, {}, 0)))
+                    {
+                        outStream.release();
+                        writer->writeFromAudioSampleBuffer(slot.sample->buffer, 0, slot.sample->lengthInSamples);
+                        exportedSampleRef = destFile.getRelativePathFrom(xpmDir).replaceCharacter('\\', '/');
+                        exportedInMemToRel.emplace(slot.sample.get(), exportedSampleRef);
+                        destNameToCanonical.emplace(destFile.getFileName().toLowerCase(),
+                                                    makeCanonicalSampleCacheKey(destFile));
+                    }
+                }
             }
         }
 
@@ -2031,6 +2215,19 @@ void MpcPadSampler::chokeMatchingPads(int sourcePadIndex)
     chokeVoicesLocked(sourcePadIndex, pads[(size_t)sourcePadIndex]);
 }
 
+void MpcPadSampler::chokePadVoices(int padIndex)
+{
+    if (padIndex < 0 || padIndex >= numPads)
+        return;
+
+    const juce::ScopedLock sl(samplerLock);
+    for (auto& v : voices)
+    {
+        if (v.active && v.padIndex == padIndex)
+            v.choking = true;
+    }
+}
+
 bool MpcPadSampler::triggerByMidiNote(int midiNote, float velocity, const MpcVoiceOverride& voiceOverride)
 {
     const juce::ScopedLock sl(samplerLock);
@@ -2066,12 +2263,65 @@ void MpcPadSampler::releaseByMidiNote(int midiNote)
 }
 
 //==============================================================================
+void MpcPadSampler::startChopPreview(std::shared_ptr<const MpcPadSampleData> sharedSample,
+                                     int64_t startSample,
+                                     int64_t endSample,
+                                     bool loop,
+                                     float gain)
+{
+    const juce::ScopedLock sl(samplerLock);
+    if (sharedSample == nullptr || sharedSample->lengthInSamples <= 1)
+    {
+        chopPreview.active = false;
+        chopPreview.sample.reset();
+        chopPreviewActive.store(false, std::memory_order_relaxed);
+        chopPreviewSamplePos.store(0, std::memory_order_relaxed);
+        return;
+    }
+
+    const int64_t totalLen = static_cast<int64_t>(sharedSample->lengthInSamples);
+    const int64_t s = juce::jlimit<int64_t>(0, totalLen - 1, startSample);
+    const int64_t e = (endSample > s) ? juce::jmin(totalLen, endSample) : totalLen;
+
+    const double sr = (currentSampleRate > 0.0) ? currentSampleRate : 44100.0;
+    const double srcSr = (sharedSample->sampleRate > 0.0) ? sharedSample->sampleRate : sr;
+
+    chopPreview.sample = std::move(sharedSample);
+    chopPreview.startPosition = static_cast<double>(s);
+    chopPreview.endPosition = static_cast<double>(e);
+    chopPreview.samplePosition = static_cast<double>(s);
+    chopPreview.pitchRatio = juce::jlimit(0.1, 8.0, srcSr / sr);
+    chopPreview.loop = loop;
+    chopPreview.gain = juce::jlimit(0.0f, 1.5f, gain);
+    chopPreview.envGain = 0.0f;
+    chopPreview.attackStep = 1.0f / (float)juce::jmax(1.0, 0.0015 * sr);
+    chopPreview.endRampSamples = juce::jmax(16.0, 0.003 * sr);
+    chopPreview.active = true;
+
+    chopPreviewSamplePos.store(s, std::memory_order_relaxed);
+    chopPreviewActive.store(true, std::memory_order_relaxed);
+}
+
+void MpcPadSampler::stopChopPreview()
+{
+    const juce::ScopedLock sl(samplerLock);
+    chopPreview.active = false;
+    chopPreview.sample.reset();
+    chopPreviewActive.store(false, std::memory_order_relaxed);
+}
+
+//==============================================================================
 void MpcPadSampler::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                                     int startSample,
                                     int numSamples)
 {
-    if (numSamples <= 0 || outputBuffer.getNumChannels() <= 0)
+    if (numSamples <= 0 || outputBuffer.getNumChannels() <= 0 || startSample < 0)
         return;
+
+    const int available = outputBuffer.getNumSamples() - startSample;
+    if (available <= 0)
+        return;
+    numSamples = juce::jmin(numSamples, available);
 
     const juce::ScopedLock sl(samplerLock);
 
@@ -2206,6 +2456,77 @@ void MpcPadSampler::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
 
             voice.samplePosition += voice.reverse ? -voice.pitchRatio : voice.pitchRatio;
             voice.ageSamples++;
+        }
+    }
+
+    // Render Chop Editor preview / Lazy Chop audition voice if active
+    if (chopPreview.active && chopPreview.sample != nullptr)
+    {
+        const auto& sampleBuf = chopPreview.sample->buffer;
+        const int totalLen = chopPreview.sample->lengthInSamples;
+        const int maxValidIdx = totalLen - 1;
+        if (maxValidIdx < 0)
+        {
+            chopPreview.active = false;
+            chopPreviewActive.store(false, std::memory_order_relaxed);
+        }
+        else
+        {
+            const int minIdx = juce::jlimit(0, maxValidIdx, (int)std::floor(chopPreview.startPosition));
+            const int maxIdx = juce::jlimit(minIdx, maxValidIdx, (int)std::ceil(chopPreview.endPosition) - 1);
+            const float* inL = sampleBuf.getReadPointer(0);
+            const float* inR = (sampleBuf.getNumChannels() > 1) ? sampleBuf.getReadPointer(1) : inL;
+
+            for (int i = 0; i < numSamples; ++i)
+            {
+                if (chopPreview.samplePosition >= chopPreview.endPosition)
+                {
+                    if (chopPreview.loop)
+                    {
+                        chopPreview.samplePosition = chopPreview.startPosition;
+                        chopPreview.envGain = 0.0f;
+                    }
+                    else
+                    {
+                        chopPreview.active = false;
+                        chopPreviewActive.store(false, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+
+                if (chopPreview.envGain < 1.0f)
+                    chopPreview.envGain = juce::jmin(1.0f, chopPreview.envGain + chopPreview.attackStep);
+
+                const double remOut = (chopPreview.endPosition - chopPreview.samplePosition) / chopPreview.pitchRatio;
+                float endRamp = 1.0f;
+                if (chopPreview.endRampSamples > 0.0 && remOut < chopPreview.endRampSamples)
+                    endRamp = juce::jlimit(0.0f, 1.0f, (float)(remOut / chopPreview.endRampSamples));
+
+                const double clampedPos = juce::jlimit((double)minIdx, (double)maxIdx, chopPreview.samplePosition);
+                const int idx0 = juce::jlimit(minIdx, maxIdx, (int)std::floor(clampedPos));
+                const int idx1 = juce::jmin(idx0 + 1, maxIdx);
+                const float frac = (float)(clampedPos - (double)idx0);
+                const float invFrac = 1.0f - frac;
+
+                const float sL = (inL[idx0] * invFrac + inL[idx1] * frac) * chopPreview.gain * chopPreview.envGain * endRamp;
+                const float sR = (inR[idx0] * invFrac + inR[idx1] * frac) * chopPreview.gain * chopPreview.envGain * endRamp;
+
+                if (outR != nullptr)
+                {
+                    outL[i] += sL;
+                    outR[i] += sR;
+                }
+                else
+                {
+                    outL[i] += (sL + sR) * 0.5f;
+                }
+
+                chopPreview.samplePosition += chopPreview.pitchRatio;
+            }
+
+            chopPreviewSamplePos.store(
+                juce::jlimit<int64_t>(0, (int64_t)totalLen, (int64_t)std::llround(chopPreview.samplePosition)),
+                std::memory_order_relaxed);
         }
     }
 }

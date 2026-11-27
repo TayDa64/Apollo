@@ -23,8 +23,11 @@
 #include "../../Audio/AudioEngine.h"
 #include "../../Project/ProjectState.h"
 #include "../TrackList/TrackHeaderComponent.h"
+#include "../FloatingToolWindow.h"
+#include "MpcSampleChopComponent.h"
 #include <array>
 #include <map>
+#include <memory>
 #include <vector>
 
 class MpcPadDeckComponent : public juce::Component,
@@ -33,6 +36,13 @@ class MpcPadDeckComponent : public juce::Component,
                             private juce::Timer
 {
 public:
+    struct LiveRecordedHoldPreview
+    {
+        int midiNote = 36;
+        double startBeats = 0.0;
+        double lengthBeats = 0.25;
+    };
+
     class Listener
     {
     public:
@@ -41,6 +51,29 @@ public:
         virtual void mpcPadNoteRecorded(int midiNote, int velocity)
         {
             juce::ignoreUnused(midiNote, velocity);
+        }
+        /** Fired when a held pad/key is released during Rec/Overdub to commit its exact hold duration. */
+        virtual void mpcPadHeldNoteCommitted(int midiNote,
+                                             int velocity,
+                                             double startBeats,
+                                             double lengthBeats,
+                                             bool advanceStoppedPlayhead)
+        {
+            juce::ignoreUnused(midiNote, velocity, startBeats, lengthBeats, advanceStoppedPlayhead);
+        }
+        /** Live visual preview of pads/keys currently held during Rec/Overdub. */
+        virtual void mpcPadLiveHoldPreviewsChanged(const std::vector<LiveRecordedHoldPreview>& previews)
+        {
+            juce::ignoreUnused(previews);
+        }
+        /** Query Piano Roll's current snapped stopped-mode step-record anchor beat. */
+        virtual double mpcPadRequestStepRecordAnchorBeat() { return -1.0; }
+        /** Query Piano Roll's current grid step duration in beats (e.g. 0.25 for 1/16). */
+        virtual double mpcPadRequestGridStepBeats() { return 0.25; }
+        /** Fired when Sample Chop Editor applies chops (optionally requesting a brand-new Sample Track). */
+        virtual void mpcChopsAppliedToTrack(const juce::String& sampleName, bool createNewSampleTrack)
+        {
+            juce::ignoreUnused(sampleName, createNewSampleTrack);
         }
         /** Fired when sample-accurate Note Repeat or swung Timing Correct records exact-beat notes. */
         virtual void mpcPadNotesBatchRecorded(const std::vector<mmg::MpcRecordedNoteEvent>& events,
@@ -86,6 +119,9 @@ public:
     /** Save current pad configs into ProjectState (<MPC_PADS>). */
     void savePadsToProjectState();
 
+    /** True while the Sample Chop Editor is popped out in its floating window. */
+    bool isChopPoppedOut() const { return chopEditor != nullptr && chopEditor->isPoppedOut() && chopPopOutWindow != nullptr && chopPopOutWindow->isVisible(); }
+
     void addListener(Listener* listener) { listeners.add(listener); }
     void removeListener(Listener* listener) { listeners.remove(listener); }
 
@@ -115,6 +151,8 @@ private:
     void mpcHardwarePadTriggered(int padIndex, int resolvedMidiNote, float velocity, bool isNoteOn) override;
     void mpcHardwareActionReceived(mmg::MpcHardwareAction action, int value, bool isPressed) override;
     void mpcHardwareConnectionChanged(bool connected, const juce::String& deviceName) override;
+    void mpcPadMuteToggled(int padIndex, bool isMuted) override;
+    void mpcLazyChopPadTapped(int padIndex) override;
 
     // Timer (glow decay + NumLock state + MIDI device list refresh)
     void timerCallback() override;
@@ -126,9 +164,10 @@ private:
     void triggerPadFromUI(int padIndex, float velocity, bool autoReleaseTrackNote = false);
     void releasePadFromUI(int padIndex);
     void showPadContextMenu(int padIndex, juce::Point<int> screenPos);
+    void showXpmKitMenu();
     void browseAndLoadSampleForPad(int padIndex);
     void browseAndLoadXpmKit();
-    void browseAndExportXpmKit();
+    void browseAndExportXpmKit(const juce::String& suggestedKitName = {});
     void loadXpmKitFile(const juce::File& xpmFile);
     void loadSampleFileForPad(int padIndex, const juce::File& file);
     void loadCatalogInstrumentForPad(int padIndex, const juce::String& instrumentId, const juce::String& displayName);
@@ -144,8 +183,22 @@ private:
     void updateToggleStyles();
     void setStatusText(const juce::String& text);
     void setRecordOverdubState(bool recActive, bool ovrActive, const juce::String& statusMsg);
+    void setChopViewVisible(bool showChop);
+    void setChopPoppedOut(bool popOut);
+    void openPadSampleInChopEditor(int padIndex);
+    void setPadMuteMode(bool enabled);
+    void unmuteAllPads();
+    bool hasAnyMutedPads() const;
     bool isRecordingOrOverdubbing() const { return stepRecordEnabled || overdubEnabled; }
     void releaseAnyReleasedQwertyKeys();
+    void beginRecordedHoldForPad(int padIndex, int sourcePad, int resolvedNote, int midiVel);
+    void finishRecordedHoldForPad(int padIndex);
+    void beginRecordedHoldForExternalMidi(int midiNote, int midiVel);
+    void finishRecordedHoldForExternalMidi(int midiNote);
+    void finalizeAllRecordedHolds();
+    void updateLiveRecordedHoldPreviews();
+    double getStepRecordAnchorBeatFromHost() const;
+    double getGridStepBeatsFromHost() const;
     bool isNumLockOff() const;
     void installNumpadKeyboardHook();
     void removeNumpadKeyboardHook();
@@ -160,17 +213,20 @@ private:
     juce::String activeTrackName { "Track 1" };
 
     // Header & routing controls
-    juce::TextButton loadXpmButton { "Load .XPM" };
+    juce::TextButton padsViewButton { "Pads" };
+    juce::TextButton chopViewButton { "Chop" };
+    juce::TextButton loadXpmButton { "XPM" };
     juce::ComboBox midiInputSelector;
     juce::TextButton qwertyToggle { "Keys" };
     juce::TextButton fullLevelToggle { "Full" };
     juce::TextButton stepRecToggle { "Rec" };
     juce::TextButton overdubToggle { "Ovr" };
 
-    // Performance row (Note Repeat, Division, Swing, Gate, 16-Level Mode, Quantize/TC)
+    // Performance row (Note Repeat, Division, Swing, Pad Mute, 16-Level Mode, Quantize/TC)
     juce::TextButton noteRepeatToggle { "NR" };
     juce::ComboBox noteRepeatDivCombo;
     juce::ComboBox swingCombo;
+    juce::TextButton padMuteToggle { "Mute" };
     juce::TextButton sixteenLevelModeButton { "16L" };
     juce::TextButton quantizeToggle { "TC" };
 
@@ -204,6 +260,22 @@ private:
     std::array<bool, mmg::MpcPadSampler::numPads> uiTriggeredLedFlash { {} };
     std::array<bool, mmg::MpcPadSampler::numPads> numpadPadHeld { {} };
     std::array<int, mmg::MpcPadSampler::numPads> qwertyHeldKeyCodes { {} };
+
+    struct ActiveRecordedHold
+    {
+        bool active = false;
+        int midiNote = 36;
+        int velocity = 100;
+        int sourcePadIndex = -1;
+        double startBeat = 0.0;
+        double pressWallSeconds = 0.0;
+        double maxDurationBeats = 0.0;
+        bool isGatedPlayMode = true;
+        bool startedWhilePlaying = false;
+    };
+    std::array<ActiveRecordedHold, mmg::MpcPadSampler::numPads> activeRecordedPadHolds {};
+    std::map<int, ActiveRecordedHold> activeRecordedExternalMidiHolds;
+    bool hadLiveHoldPreviews = false;
     juce::Rectangle<int> padGridBounds;
     juce::Rectangle<int> inspectorBounds;
 
@@ -222,9 +294,16 @@ private:
     bool qwertyEnabled = true;
     bool fullLevelEnabled = true;
     bool sixteenLevelEnabled = false;
+    bool padMuteModeEnabled = false;
+    bool showingChopView = false;
     bool stepRecordEnabled = false;
     bool overdubEnabled = false;
     bool cachedNumLockOff = false;
+
+    // Sample Chop Editor (docked in [Pads | Chop] OR popped out into FloatingToolWindow)
+    // Declared BEFORE chopPopOutWindow so reverse destruction destroys the window first.
+    std::unique_ptr<MpcSampleChopComponent> chopEditor;
+    std::unique_ptr<FloatingToolWindow> chopPopOutWindow;
 
     // Drag-and-drop visual state
     bool isFileDragOver = false;

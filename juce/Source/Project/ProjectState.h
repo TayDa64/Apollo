@@ -85,6 +85,7 @@ namespace Project
         static const juce::Identifier MPC_PADS("MPC_PADS");
         static const juce::Identifier PAD("PAD");
         static const juce::Identifier playbackTrack("playbackTrack");
+        static const juce::Identifier trackMuteMasks("trackMuteMasks");
         static const juce::Identifier midiNote("midiNote");
         static const juce::Identifier keyCode("keyCode");
         static const juce::Identifier sourceType("sourceType");

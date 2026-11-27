@@ -111,3 +111,17 @@ void FloatingToolWindow::closeButtonPressed()
     if (onWindowClosed)
         onWindowClosed();
 }
+
+bool FloatingToolWindow::keyPressed(const juce::KeyPress& key)
+{
+    if (onKeyPressed && onKeyPressed(key))
+        return true;
+    return juce::DocumentWindow::keyPressed(key);
+}
+
+bool FloatingToolWindow::keyStateChanged(bool isKeyDown)
+{
+    if (onKeyStateChanged && onKeyStateChanged(isKeyDown))
+        return true;
+    return juce::DocumentWindow::keyStateChanged(isKeyDown);
+}

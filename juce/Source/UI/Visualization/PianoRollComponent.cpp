@@ -582,6 +582,74 @@ void PianoRollComponent::centerVerticalOnTrackNotes(int trackIndex)
         scrollY = clampScrollY((minFound + maxFound) / 2);
 }
 
+void PianoRollComponent::setLiveRecordedNotePreviews(const std::vector<LiveRecordedNotePreview>& previews)
+{
+    if (liveRecordedPreviews.empty() && previews.empty())
+        return;
+    liveRecordedPreviews = previews;
+    repaint();
+}
+
+double PianoRollComponent::getStepRecordAnchorBeat() const
+{
+    const double secondsPerBeat = getSecondsPerBeat();
+    if (secondsPerBeat <= 0.0)
+        return 0.0;
+    const double currentPos = audioEngine.isPlaying() ? audioEngine.getPlaybackPosition() : playheadPosition;
+    return snapBeatsToGrid(juce::jmax(0.0, currentPos / secondsPerBeat));
+}
+
+double PianoRollComponent::getGridStepBeats() const
+{
+    const int gridDiv = juce::jmax(1, getGridDivisionsPerBeat());
+    return 1.0 / (double)gridDiv;
+}
+
+void PianoRollComponent::commitHeldRecordedNote(int noteNumber,
+                                                int velocity,
+                                                double startBeats,
+                                                double lengthBeats,
+                                                bool advancePlayheadWhenStopped)
+{
+    if (projectState == nullptr)
+        return;
+
+    const double secondsPerBeat = getSecondsPerBeat();
+    if (secondsPerBeat <= 0.0)
+        return;
+
+    const int targetTrack = juce::jmax(0, getActiveEditTrackIndex());
+    const double exactStartBeats = juce::jmax(0.0, startBeats);
+    const double exactLenBeats = juce::jmax(1.0 / 32.0, lengthBeats);
+
+    projectState->getUndoManager().beginNewTransaction("MPC Pad Note");
+    projectState->addNote(juce::jlimit(0, 127, noteNumber),
+                          exactStartBeats,
+                          exactLenBeats,
+                          juce::jlimit(1, 127, velocity),
+                          targetTrack);
+
+    if (!audioEngine.isPlaying() && advancePlayheadWhenStopped)
+    {
+        const double stepBeats = getGridStepBeats();
+        const double advanceBeats = juce::jmax(stepBeats, exactLenBeats);
+        playheadPosition = juce::jmax(playheadPosition, (exactStartBeats + advanceBeats) * secondsPerBeat);
+        audioEngine.setPlaybackPosition(playheadPosition, false);
+        listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, playheadPosition);
+
+        if (!embeddedMode && getWidth() > getEffectiveKeyWidth() + 40)
+        {
+            const float px = timeToX(playheadPosition);
+            if (px > (float)getWidth() - 36.0f)
+            {
+                const double visibleSeconds = (double)(getWidth() - getEffectiveKeyWidth()) / (100.0 * (double)hZoom);
+                scrollX = juce::jmax(0.0, playheadPosition - visibleSeconds * 0.25);
+            }
+        }
+    }
+    repaint();
+}
+
 void PianoRollComponent::insertNoteAtPlayhead(int noteNumber,
                                               int velocity,
                                               double lengthBeats,
@@ -1613,6 +1681,31 @@ void PianoRollComponent::drawNotes(juce::Graphics& g)
         g.setColour(noteColour.brighter(0.4f));
         g.fillRect(x + 1, y + 2 + (noteHeight - 4 - velocityHeight), 2.0f, velocityHeight);
     }
+
+    // Pass 3: Glowing live-held recording preview bars (stretch in real time as pad/key is held)
+    if (!liveRecordedPreviews.empty())
+    {
+        const double secondsPerBeat = getSecondsPerBeat();
+        if (secondsPerBeat > 0.0)
+        {
+            for (const auto& lp : liveRecordedPreviews)
+            {
+                const float x = timeToX(lp.startBeats * secondsPerBeat);
+                const float endX = timeToX((lp.startBeats + juce::jmax(1.0 / 32.0, lp.lengthBeats)) * secondsPerBeat);
+                const float width = juce::jmax(6.0f, endX - x);
+                const float y = noteToY(lp.midiNote);
+
+                if (x + width < keyWidth || x > getWidth() || y + noteHeight < topOffset || y > getHeight())
+                    continue;
+
+                const juce::Rectangle<float> liveRect(x, y + 1.0f, width, noteHeight - 2.0f);
+                g.setColour(AppColours::error.withAlpha(0.55f));
+                g.fillRoundedRectangle(liveRect, 2.5f);
+                g.setColour(AppColours::mpcAmber);
+                g.drawRoundedRectangle(liveRect, 2.5f, 1.4f);
+            }
+        }
+    }
 }
 
 void PianoRollComponent::drawSelectionRect(juce::Graphics& g)
@@ -2389,6 +2482,15 @@ void PianoRollComponent::mouseWheelMove(const juce::MouseEvent& event, const juc
             return;
         }
 
+        if (event.mods.isAltDown())
+        {
+            // Alt+scroll = horizontal pan for standard vertical mouse wheels
+            const double deltaSec = -(double)wheel.deltaY * (2.5 / juce::jmax(0.1, (double)hZoom));
+            scrollX = juce::jmax(0.0, scrollX + deltaSec);
+            repaint();
+            return;
+        }
+
         if (std::abs(wheel.deltaX) > 0.001f)
             scrollX = juce::jmax(0.0, scrollX - wheel.deltaX * 2.0);
         
@@ -2409,6 +2511,33 @@ void PianoRollComponent::mouseExit(const juce::MouseEvent& /*event*/)
 }
 
 //==============================================================================
+void PianoRollComponent::ensurePlayheadVisible(bool alignLeftWhenBehind)
+{
+    if (embeddedMode)
+        return;
+
+    const int viewW = getWidth() - getEffectiveKeyWidth();
+    if (viewW <= 40)
+        return;
+
+    const double pixelsPerSecond = 100.0 * (double)juce::jmax(0.1f, hZoom);
+    const double visibleSeconds = (double)viewW / pixelsPerSecond;
+    if (visibleSeconds <= 0.0)
+        return;
+
+    if (playheadPosition < scrollX)
+    {
+        if (playheadPosition <= 0.01 || alignLeftWhenBehind)
+            scrollX = juce::jmax(0.0, playheadPosition);
+        else
+            scrollX = juce::jmax(0.0, playheadPosition - visibleSeconds * 0.12);
+    }
+    else if (playheadPosition > scrollX + visibleSeconds * 0.90)
+    {
+        scrollX = juce::jmax(0.0, playheadPosition - visibleSeconds * 0.15);
+    }
+}
+
 void PianoRollComponent::transportStateChanged(mmg::AudioEngine::TransportState newState)
 {
     juce::Component::SafePointer<PianoRollComponent> safeThis(this);
@@ -2416,9 +2545,19 @@ void PianoRollComponent::transportStateChanged(mmg::AudioEngine::TransportState 
         if (safeThis == nullptr)
             return;
         if (newState == mmg::AudioEngine::TransportState::Stopped)
+        {
             safeThis->playheadPosition = 0.0;
+            safeThis->ensurePlayheadVisible(true);
+        }
         else
+        {
             safeThis->playheadPosition = safeThis->audioEngine.getPlaybackPosition();
+            if (newState == mmg::AudioEngine::TransportState::Playing
+                || newState == mmg::AudioEngine::TransportState::Starting)
+            {
+                safeThis->ensurePlayheadVisible(false);
+            }
+        }
         safeThis->repaint();
     });
 }
@@ -2429,7 +2568,11 @@ void PianoRollComponent::playbackPositionChanged(double positionSeconds)
     juce::Component::SafePointer<PianoRollComponent> safeThis(this);
     juce::MessageManager::callAsync([safeThis]() {
         if (safeThis != nullptr)
+        {
+            if (!safeThis->isScrubbingRuler)
+                safeThis->ensurePlayheadVisible(safeThis->playheadPosition <= 0.01);
             safeThis->repaint();
+        }
     });
 }
 
@@ -2441,6 +2584,7 @@ void PianoRollComponent::timerCallback()
     if (audioEngine.isPlaying())
     {
         playheadPosition = audioEngine.getPlaybackPosition();
+        ensurePlayheadVisible(false);
         repaint();
     }
 }

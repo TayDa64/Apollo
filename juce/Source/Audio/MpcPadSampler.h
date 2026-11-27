@@ -28,6 +28,7 @@
 #include "ExpansionInstrumentLoader.h"
 #include "MpcSampleChopper.h"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -194,6 +195,19 @@ public:
 
     bool hasCustomSample(int padIndex) const;
     bool hasAnyCustomSamples() const;
+    /** Returns true if at least one pad mapped to midiNote is muted and no unmuted custom-sample pad owns midiNote. */
+    bool isMidiNoteMuted(int midiNote) const;
+    /** Effective playback duration of a pad's custom sample slice in seconds (accounting for pitch/tune), or 0.0 if none. */
+    double getPadSliceDurationSeconds(int padIndex) const;
+    /** Compute final recorded MIDI note length in beats from hold duration, minimum step/tap floor, and optional slice cap. */
+    static double computeHeldRecordedDurationBeats(double heldBeats,
+                                                   double minBeats,
+                                                   double maxSliceBeats,
+                                                   bool isGatedPlayMode) noexcept;
+    /** Canonical directory for user-saved reusable MPC Sample Kits / Instruments (.xpm). */
+    static juce::File getDefaultUserKitsDirectory();
+    /** Scan a user kits directory (defaults to Documents/Apollo/UserKits) for saved .xpm instruments. */
+    static std::vector<juce::File> scanSavedUserKits(const juce::File& kitsDir = {});
     std::shared_ptr<const MpcPadSampleData> getPadSampleData(int padIndex) const;
     int getActiveVoiceCount() const;
 
@@ -256,6 +270,9 @@ public:
     /** Apply choke-group / mute-target / mono-pad fade to active custom-sample voices matching sourcePadIndex. */
     void chokeMatchingPads(int sourcePadIndex);
 
+    /** Immediately choke all active voices currently sounding for a specific padIndex (e.g. live per-track Pad Mute). */
+    void chokePadVoices(int padIndex);
+
     /** Trigger any unmuted pad mapped to midiNote that has a custom sample loaded.
         Returns true if at least one custom-sample pad was triggered. */
     bool triggerByMidiNote(int midiNote,
@@ -264,6 +281,25 @@ public:
 
     /** Release any NoteOn-mode voices mapped to midiNote. */
     void releaseByMidiNote(int midiNote);
+
+    //==========================================================================
+    // Chop Editor Audition & Lazy Chop Preview Voice (thread-safe)
+    //==========================================================================
+    /** Start playing [startSample, endSample) of sharedSample for Chop Editor audition or Lazy Chop. */
+    void startChopPreview(std::shared_ptr<const MpcPadSampleData> sharedSample,
+                          int64_t startSample = 0,
+                          int64_t endSample = 0,
+                          bool loop = false,
+                          float gain = 0.9f);
+
+    /** Stop any active Chop Editor preview voice cleanly. */
+    void stopChopPreview();
+
+    /** Lock-free check whether Chop Editor preview is currently playing. */
+    bool isChopPreviewPlaying() const noexcept { return chopPreviewActive.load(std::memory_order_relaxed); }
+
+    /** Lock-free current sample position inside the previewed buffer (for waveform playhead & Lazy Chop). */
+    int64_t getChopPreviewSamplePosition() const noexcept { return chopPreviewSamplePos.load(std::memory_order_relaxed); }
 
 private:
     struct PadSlot
@@ -316,8 +352,26 @@ private:
                           float velocity,
                           const MpcVoiceOverride& voiceOverride);
 
+    struct ChopPreviewVoice
+    {
+        bool active = false;
+        bool loop = false;
+        std::shared_ptr<const MpcPadSampleData> sample;
+        double samplePosition = 0.0;
+        double startPosition = 0.0;
+        double endPosition = 0.0;
+        double pitchRatio = 1.0;
+        float gain = 0.9f;
+        float envGain = 0.0f;
+        float attackStep = 0.02f;
+        double endRampSamples = 132.0;
+    };
+
     std::array<PadSlot, numPads> pads;
     std::array<PadVoice, maxVoices> voices;
+    ChopPreviewVoice chopPreview;
+    std::atomic<bool> chopPreviewActive { false };
+    std::atomic<int64_t> chopPreviewSamplePos { 0 };
     double currentSampleRate = 44100.0;
     mutable juce::CriticalSection samplerLock;
 

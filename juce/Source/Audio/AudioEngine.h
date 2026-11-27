@@ -103,6 +103,18 @@ public:
         {
             juce::ignoreUnused(connected, deviceName);
         }
+
+        /** Called when a pad's live mute state is toggled from MPC hardware Pad Mute mode (on message thread). */
+        virtual void mpcPadMuteToggled(int padIndex, bool isMuted)
+        {
+            juce::ignoreUnused(padIndex, isMuted);
+        }
+
+        /** Called when a physical MPC hardware pad is tapped during Lazy Chop mode (on message thread). */
+        virtual void mpcLazyChopPadTapped(int padIndex)
+        {
+            juce::ignoreUnused(padIndex);
+        }
     };
     
     //==========================================================================
@@ -197,6 +209,13 @@ public:
 
     /** Check if an audio file is loaded */
     bool hasAudioFileLoaded() const { return audioFileLoaded.load(); }
+
+    /** Get the currently loaded song/reference audio file (empty if none loaded). */
+    juce::File getLoadedAudioFile() const
+    {
+        const juce::ScopedLock sl(midiInputLock);
+        return loadedAudioFile;
+    }
 
     /** Toggle between Mastered WAV playback (false) and Live per-track MIDI mix (true). */
     void setPreferLiveTracksMix(bool preferLive);
@@ -354,11 +373,30 @@ public:
     int getMpcPadBank() const { return mpcPadBank.load(); }
     bool isMpcShiftHeld() const { return mpcShiftHeld.load(); }
 
+    /** Live Pad Mute mode (Akai MPC Studio Mk2 PAD MUTE button): pad taps toggle per-pad mute. */
+    void setMpcPadMuteMode(bool enabled) { mpcPadMuteMode.store(enabled); }
+    bool isMpcPadMuteMode() const { return mpcPadMuteMode.load(); }
+
+    /** Set a pad's mute state for the currently active MPC track (or a specific track index)
+        and immediately choke any ringing sampler or track-synth voice on that pad. */
+    void setMpcPadMuted(int padIndex, bool muted);
+    void setMpcPadMutedForTrack(int trackIndex, int padIndex, bool muted);
+    bool isMpcPadMutedForTrack(int trackIndex, int padIndex) const;
+    bool isMpcMidiNoteMutedForTrack(int trackIndex, int midiNote) const;
+    void setMpcTrackPadMuteMask(int trackIndex, uint16_t mask);
+    uint16_t getMpcTrackPadMuteMask(int trackIndex) const;
+    void clearAllMpcTrackPadMutes();
+
+    /** Lazy Chop mode (Sample Chop Editor): pad taps drop slice markers live at audition playhead. */
+    void setMpcLazyChopMode(bool enabled) { mpcLazyChopMode.store(enabled); }
+    bool isMpcLazyChopMode() const { return mpcLazyChopMode.load(); }
+
     void syncMpcHardwareLeds(int selectedPadIndex,
                              bool stepRecordEnabled,
                              int midiLearnPadIndex,
                              bool forceFullRefresh = false,
-                             bool overdubEnabled = false);
+                             bool overdubEnabled = false,
+                             int lazyChopAssignedCount = 0);
     void flashMpcHardwarePad(int padIndex, float velocity, bool active);
     void stopAllLiveNotes();
 
@@ -446,6 +484,10 @@ public:
 
         // Reset track back to clean default synth voices
         void resetToDefaultSynth();
+
+        // Mark track as an MPC Sample Track (audio is rendered exclusively by MpcPadSampler; default sine never plays)
+        void setMpcSampleTrack(bool enabled);
+        bool isMpcSampleTrack() const { return activeInstrumentType == InstrumentType::MpcSampleTrack; }
         
         // Get currently loaded instrument info
         juce::String getInstrumentId() const { return currentInstrumentId; }
@@ -508,7 +550,7 @@ public:
         juce::AudioFormatManager& formatManager;
         
         // Instrument type enumeration
-        enum class InstrumentType { None, SimpleSynth, ExpansionSampler, SF2, SFZ };
+        enum class InstrumentType { None, SimpleSynth, ExpansionSampler, SF2, SFZ, MpcSampleTrack };
         InstrumentType activeInstrumentType = InstrumentType::SimpleSynth;
         
         // Sampler instrument (for expansion instruments)
@@ -564,6 +606,10 @@ public:
 
     /** Set a numeric parameter on a track's Default Synth ("Default (Sine)"). */
     void setTrackDefaultSynthParam(int trackIndex, DefaultSynthParam param, float value);
+
+    /** Enable/disable MPC Sample Track mode on a track (silences fallback Default Sine synth). */
+    void setTrackMpcSampleOnly(int trackIndex, bool enabled);
+    bool isTrackMpcSampleOnly(int trackIndex) const;
     
     /** Load an instrument sample into a track */
     void loadInstrument(int trackIndex, const juce::File& sampleFile, const juce::String& instrumentName);
@@ -704,6 +750,7 @@ private:
     juce::AudioTransportSource audioTransportSource;
     juce::ResamplingAudioSource audioResamplingSource { &audioTransportSource, false, 2 };
     std::atomic<bool> audioFileLoaded { false };
+    juce::File loadedAudioFile;
     std::atomic<bool> preferLiveTracksMix { false };
     std::atomic<bool> endOfStreamStopQueued { false };
     std::atomic<double> nativeAudioBpm { 120.0 };
@@ -748,6 +795,10 @@ private:
     std::atomic<int> mpcPadBank { 0 }; // 0=A, 1=B, 2=C, 3=D
     std::atomic<bool> mpcShiftHeld { false };
     std::atomic<bool> mpcNoteRepeatHeld { false };
+    std::atomic<bool> mpcPadMuteMode { false };
+    std::atomic<bool> mpcLazyChopMode { false };
+    // Per-track 16-pad mute bitmasks (track 0..15, bit p = pad p muted on that track)
+    std::array<std::atomic<uint16_t>, 16> perTrackPadMuteMasks {};
     std::atomic<bool> mpcTouchStripTouched { false };
     std::atomic<bool> mpcTouchStripSeenTouchEvent { false };
     std::array<int, MpcPadSampler::numPads> activeMpcPadTrackNotes {};
@@ -760,7 +811,10 @@ private:
     mutable juce::CriticalSection midiInputLock;
     juce::String selectedMidiInputId; // "" = all devices, "none" = off, otherwise device identifier
 
-    void chokeMpcTrackPadsLocked(int triggeredSourcePad, int triggeredPhysicalPad, int sampleOffset = 0);
+    void chokeMpcTrackPadsLocked(int triggeredSourcePad,
+                                 int triggeredPhysicalPad,
+                                 int sampleOffset = 0,
+                                 bool chokeSamplerVoices = true);
     void ensureBlankMidiSeededForRecording();
     
     // Tracks

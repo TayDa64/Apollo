@@ -1,0 +1,254 @@
+/*
+  ==============================================================================
+
+    MpcSampleChopComponent.h
+
+    Akai MPC-style Sample Chop Editor & Live Sampling Studio:
+    - Dockable inside MpcPadDeckComponent ([Pads | Chop]) OR popped out into a
+      spacious FloatingToolWindow while keeping the 16 pads visible.
+    - Interactive zoomable stereo waveform with draggable slice handles,
+      pad badges (A01..A16), zero-crossing snap, manual double-click splits,
+      and click-to-audition.
+    - 4 Chop modes: Threshold (transient onset), Regions (4/8/16), BPM Grid +
+      MPC Auto-Repitch, and Lazy Chop (live pad-tap slicing via MPC Studio Mk2,
+      QWERTY, 10-Key Numpad, or mouse).
+    - 3 Live Sampling capture workflows straight into the Chop Editor:
+      1. App / System Audio (Windows WASAPI Process Loopback: YouTube in Chrome/Edge,
+         Spotify, Apple Music, Tidal, VLC, or All System Audio excl. Apollo)
+         with threshold auto-start + pre-roll + live peak meter.
+      2. Master Resample (Free / 2 / 4 / 8 Bars locked to Project BPM).
+      3. Direct YouTube / Audio URL Sample Grab (yt-dlp + ffmpeg).
+
+  ==============================================================================
+*/
+
+#pragma once
+
+#include <juce_gui_basics/juce_gui_basics.h>
+#include "../../Audio/AudioEngine.h"
+#include "../../Audio/MpcSampleChopper.h"
+#include "../../Audio/MpcSampleCaptureEngine.h"
+#include "../../Audio/WasapiLoopbackCapture.h"
+#include "../../Project/ProjectState.h"
+#include <functional>
+#include <memory>
+#include <vector>
+
+class MpcSampleChopComponent : public juce::Component,
+                               public juce::FileDragAndDropTarget,
+                               private mmg::AudioEngine::VisualizationListener,
+                               private juce::Timer
+{
+public:
+    enum class ChopMode
+    {
+        Threshold = 0,
+        Regions   = 1,
+        BpmGrid   = 2,
+        LazyChop  = 3
+    };
+
+    enum class CaptureTab
+    {
+        AppOrSystem = 0,
+        MasterResample = 1,
+        YouTubeUrl = 2
+    };
+
+    MpcSampleChopComponent(mmg::AudioEngine& engine, Project::ProjectState* state);
+    ~MpcSampleChopComponent() override;
+
+    //==========================================================================
+    void setProjectState(Project::ProjectState* state);
+    void setActiveAudioTrackIndex(int audioTrackIndex) { activeAudioTrackIndex = juce::jmax(0, audioTrackIndex); }
+    void setPoppedOutState(bool poppedOut);
+    bool isPoppedOut() const noexcept { return poppedOut; }
+
+    /** Load an audio file from disk directly into the Chop Editor. */
+    bool loadAudioFile(const juce::File& file);
+
+    /** Load an already-decoded immutable shared sample buffer (e.g. from a pad or capture). */
+    void loadSharedSample(std::shared_ptr<const mmg::MpcPadSampleData> sample,
+                          double hintBpm = 0.0,
+                          const juce::String& statusMsg = {});
+
+    /** Called by MpcPadDeckComponent / AudioEngine when a pad is tapped during Lazy Chop mode. */
+    bool handleLazyChopPadTap(int padIndex);
+    bool isLazyChopActive() const noexcept { return lazyChopSession.isActive(); }
+    int getLazyChopAssignedCount() const noexcept { return lazyChopSession.getNumDroppedSlices(); }
+    void stopLazyChop(bool keepSlices = true);
+
+    /** Stop any active preview playback or live capture cleanly. */
+    void stopAllActivity();
+
+    // Callbacks to parent MpcPadDeckComponent
+    std::function<void(bool shouldPopOut)> onPopOutRequested;
+    std::function<void(int padsAssigned,
+                       const juce::String& sampleName,
+                       bool createNewSampleTrack,
+                       const juce::String& summary)> onChopsApplied;
+    std::function<void(const juce::String& suggestedKitName)> onSaveKitRequested;
+    std::function<void(bool lazyActive, int assignedCount)> onLazyChopStateChanged;
+    std::function<void(const juce::String& status)> onStatusMessage;
+
+    //==========================================================================
+    // Component overrides
+    void paint(juce::Graphics& g) override;
+    void resized() override;
+    void mouseDown(const juce::MouseEvent& event) override;
+    void mouseDrag(const juce::MouseEvent& event) override;
+    void mouseUp(const juce::MouseEvent& event) override;
+    void mouseMove(const juce::MouseEvent& event) override;
+    void mouseDoubleClick(const juce::MouseEvent& event) override;
+    void mouseWheelMove(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel) override;
+
+    //==========================================================================
+    // FileDragAndDropTarget overrides
+    bool isInterestedInFileDrag(const juce::StringArray& files) override;
+    void fileDragEnter(const juce::StringArray& files, int x, int y) override;
+    void fileDragExit(const juce::StringArray& files) override;
+    void filesDropped(const juce::StringArray& files, int x, int y) override;
+
+private:
+    // AudioEngine::VisualizationListener (audio thread -> lock-free Master Resample tap)
+    void audioSamplesReady(const float* leftSamples, const float* rightSamples, int numSamples) override;
+
+    // Timer (30 Hz playhead, capture metering, auto-stop finalization)
+    void timerCallback() override;
+
+    //==========================================================================
+    // Internal helpers
+    void browseAndLoadAudioFile();
+    void refreshAudioAppsList();
+    void setCaptureTab(CaptureTab tab);
+    void setChopMode(ChopMode mode);
+    void runCurrentAutoChop();
+    void startLazyChop();
+    bool applySlicesToPads(bool createNewSampleTrack = false);
+    juce::File resolveCurrentSongAudioFile() const;
+    void openAudioFileBrowser();
+    void auditionSlice(int sliceIndex);
+    void auditionFullSample();
+    void handleCaptureCompleted(mmg::MpcCaptureResult result);
+
+    // Waveform geometry & rendering cache
+    void rebuildWaveformCache();
+    int64_t xToSample(int x) const;
+    float sampleToX(int64_t sampleIndex) const;
+    int findSliceAtSample(int64_t sampleIndex) const;
+    struct BoundaryHit { int sliceIndex = -1; bool isStart = true; };
+    BoundaryHit hitTestSliceBoundary(juce::Point<int> pt) const;
+    void showWaveformContextMenu(juce::Point<int> screenPos, int64_t clickSample, int clickedSlice);
+
+    void updateControlVisibilityAndStyles();
+    void dismissTextEditorFocus();
+    void emitStatus(const juce::String& text);
+    double getProjectBpm() const;
+
+    //==========================================================================
+    mmg::AudioEngine& audioEngine;
+    Project::ProjectState* projectState = nullptr;
+    int activeAudioTrackIndex = 0;
+    bool poppedOut = false;
+
+    // Loaded chop source & slices
+    std::shared_ptr<const mmg::MpcPadSampleData> loadedSample;
+    std::vector<mmg::MpcChopSlice> slices;
+    int selectedSliceIndex = -1;
+    mmg::MpcLazyChopSession lazyChopSession;
+
+    // Live capture engine (App/System WASAPI Loopback, Master Resample, YouTube URL)
+    mmg::MpcSampleCaptureEngine captureEngine;
+    std::vector<Audio::WasapiAudioAppInfo> detectedAudioApps;
+    bool visualizationListenerAttached = false;
+    std::atomic<bool> captureCompletionPending { false };
+    std::mutex pendingResultMutex;
+    mmg::MpcCaptureResult pendingCaptureResult;
+
+    // Waveform zoom/scroll & cached min/max peaks
+    double viewStartFrac = 0.0;
+    double viewEndFrac = 1.0;
+    std::vector<float> peakMinCache;
+    std::vector<float> peakMaxCache;
+    int cachedPeakWidth = 0;
+    double cachedPeakStartFrac = -1.0;
+    double cachedPeakEndFrac = -1.0;
+    const mmg::MpcPadSampleData* cachedPeakSamplePtr = nullptr;
+
+    // Interactive mouse drag state on waveform
+    juce::Rectangle<int> waveformBounds;
+    juce::Rectangle<int> captureStripBounds;
+    juce::Rectangle<int> meterBounds;
+    BoundaryHit draggedBoundary;
+    BoundaryHit hoveredBoundary;
+    bool draggingWaveformPan = false;
+    int panAnchorX = 0;
+    double panAnchorStartFrac = 0.0;
+    bool isFileDragOver = false;
+
+    // Top bar controls
+    juce::TextButton loadFileButton { "Load Audio..." };
+    juce::TextButton tabAppButton { "App / Sys" };
+    juce::TextButton tabResampleButton { "Resample" };
+    juce::TextButton tabUrlButton { "YouTube" };
+    juce::TextButton popOutButton { "Pop Out" };
+
+    // Capture strip: App / System Loopback
+    juce::ComboBox appSourceCombo;
+    juce::TextButton refreshAppsButton { "Scan" };
+    juce::TextButton threshAutoToggle { "Auto" };
+    juce::TextButton appRecordButton { "Sample" };
+
+    // Capture strip: Master Resample
+    juce::ComboBox resampleBarsCombo;
+    juce::TextButton resampleButton { "Resample" };
+
+    // Capture strip: YouTube / Audio URL
+    juce::TextEditor urlEditor;
+    juce::TextEditor urlStartEditor;
+    juce::ComboBox urlDurationCombo;
+    juce::TextButton urlGrabButton { "Grab" };
+
+    // Waveform toolbar controls
+    juce::TextButton playPreviewButton { "Play" };
+    juce::TextButton zoomInButton { "+" };
+    juce::TextButton zoomOutButton { "-" };
+    juce::TextButton zoomFitButton { "Fit" };
+    juce::TextButton zeroSnapToggle { "Z-Snap" };
+
+    // Chop mode controls
+    juce::ComboBox chopModeCombo;
+    juce::Slider thresholdSensSlider;
+    juce::ComboBox minSliceMsCombo;
+    juce::ComboBox regionCountCombo;
+    juce::Slider sampleBpmSlider;
+    juce::ComboBox beatsPerSliceCombo;
+    juce::TextButton autoRepitchToggle { "Repitch" };
+    juce::TextButton sliceNowButton { "Chop" };
+
+    // Lazy chop controls
+    juce::TextButton lazyStartButton { "Start Lazy" };
+    juce::TextButton lazyTapButton { "Tap Slice" };
+    juce::TextButton lazyUndoButton { "Undo" };
+
+    // Apply row controls
+    juce::ComboBox applyChokeCombo;
+    juce::TextButton applyPlayModeButton { "Hold" };
+    juce::TextButton applyToPadsButton { "Apply" };
+    juce::TextButton applyToNewTrackButton { "+ Sample Trk" };
+    juce::TextButton saveKitButton { "Save Kit" };
+
+    CaptureTab activeCaptureTab = CaptureTab::AppOrSystem;
+    ChopMode activeChopMode = ChopMode::Threshold;
+    bool zeroSnapEnabled = true;
+    bool autoRepitchEnabled = false;
+    bool thresholdAutoStartEnabled = true;
+    bool wasPlayingPreview = false;
+    bool wasCaptureBusy = false;
+    mmg::MpcPadPlayMode applyPlayMode = mmg::MpcPadPlayMode::NoteOn;
+
+    std::unique_ptr<juce::FileChooser> activeFileChooser;
+    juce::String statusText { "Load WAV, record YouTube/Spotify via App Loopback, grab URL, or Resample Master" };
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MpcSampleChopComponent)
+};

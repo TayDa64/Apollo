@@ -71,6 +71,63 @@ public:
 
     /** Classic Akai MPC Auto-Repitch pitch shift in semitones: 12 * log2(projectBpm / sampleBpm). */
     static float computeAutoRepitchSemitones(double projectBpm, double sampleBpm);
+
+    /** Insert a manual split point inside an existing slice list (or seed a first slice if empty).
+        Returns the index of the newly created slice, or -1 if ignored (at capacity or too close). */
+    static int insertManualSplit(std::vector<MpcChopSlice>& slices,
+                                 int64_t splitSample,
+                                 int64_t lengthInSamples,
+                                 int maxSlices = 16,
+                                 const juce::AudioBuffer<float>* bufferForZeroSnap = nullptr,
+                                 bool snapZeroCrossings = true);
+
+    /** Move a slice start or end boundary safely within [0, lengthInSamples], optionally keeping
+        adjacent slices contiguous when linkAdjacent is true. */
+    static void moveSliceBoundary(std::vector<MpcChopSlice>& slices,
+                                  int sliceIndex,
+                                  bool moveStart,
+                                  int64_t targetSample,
+                                  int64_t lengthInSamples,
+                                  bool linkAdjacent = true,
+                                  const juce::AudioBuffer<float>* bufferForZeroSnap = nullptr,
+                                  bool snapZeroCrossings = true);
+};
+
+//==============================================================================
+/** Stateful, pure-C++ helper for Akai MPC Lazy Chop live pad-tap slicing. */
+class MpcLazyChopSession
+{
+public:
+    void reset(int64_t totalLengthSamples,
+               double sampleRate,
+               int maxSlices = 16,
+               float minSliceMs = 25.0f);
+
+    void stop() noexcept { active = false; }
+    bool isActive() const noexcept { return active; }
+
+    /** Drop a slice start marker at playheadSample (snapped to zero-crossing if enabled).
+        Returns true if a new slice marker was accepted. */
+    bool recordTap(int64_t playheadSample,
+                   const juce::AudioBuffer<float>* bufferForZeroSnap = nullptr,
+                   bool snapZeroCrossings = true);
+
+    /** Remove the most recently dropped marker. Returns true if one was removed. */
+    bool undoLastTap();
+
+    int getNumDroppedSlices() const noexcept { return (int)markers.size(); }
+    int getMaxSlices() const noexcept { return maxSlicesLimit; }
+    const std::vector<int64_t>& getMarkers() const noexcept { return markers; }
+
+    /** Convert dropped markers into contiguous [start, end) slices spanning up to totalLength. */
+    std::vector<MpcChopSlice> buildSlices() const;
+
+private:
+    bool active = false;
+    int64_t totalLength = 0;
+    int64_t minSpacingSamples = 1;
+    int maxSlicesLimit = 16;
+    std::vector<int64_t> markers;
 };
 
 } // namespace mmg

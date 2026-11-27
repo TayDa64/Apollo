@@ -287,6 +287,23 @@ MpcPadRgb AkaiMpcController::computeRestingPadRgb(int padIndex, const MpcLedSurf
     if (state.midiLearnPadIndex == idx)
         return { 127, 24, 118 }; // Vivid magenta for active MIDI Learn target
 
+    if (state.isLazyChopMode)
+    {
+        if (state.padLazyChopAssigned[(size_t)idx])
+            return { 12, 118, 127 }; // Vivid cyan for pads with a Lazy Chop slice dropped
+        if (state.selectedPadIndex == idx)
+            return { 127, 92, 24 };  // Bright amber-white for next target slice pad
+        return { 14, 16, 22 };       // Dim idle pad
+    }
+
+    if (state.isPadMuteMode)
+    {
+        const bool selected = (state.selectedPadIndex == idx);
+        if (state.padMuted[(size_t)idx])
+            return selected ? MpcPadRgb { 72, 8, 8 } : MpcPadRgb { 40, 4, 4 };    // Dim crimson = muted
+        return selected ? MpcPadRgb { 28, 127, 64 } : MpcPadRgb { 12, 110, 38 };  // Vivid emerald = unmuted / live
+    }
+
     if (state.isSixteenLevel)
     {
         // Smooth 16-step ramp across pads 0..15 tinted by 16-Level mode (or locked pad source for Velocity)
@@ -645,6 +662,7 @@ uint8_t AkaiMpcController::computeRestingButtonLedForState(int buttonNote, const
         case kBtnShift:        return s.isShiftHeld ? kLedFull : kLedDim;
         case kBtnNoteRepeat:   return (s.isNoteRepeatHeld || s.isNoteRepeatLatched) ? kLedFull : kLedDim;
         case kBtnQuantize:     return encodeButtonLedState(kBtnQuantize, s.isQuantizeEnabled, false);
+        case kBtnPadMute:      return encodeButtonLedState(kBtnPadMute, s.isPadMuteMode, false);
         default:               return encodeButtonLedState(buttonNote, false, false);
     }
 }
