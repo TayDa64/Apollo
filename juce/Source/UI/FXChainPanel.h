@@ -334,6 +334,15 @@ public:
     
     /** Load specific preset */
     void loadPreset(const juce::String& presetName);
+
+    /** Build the 1-click studio Vocal Chain preset (Vocal EQ -> Vocal Comp -> Vocal Plate). */
+    static juce::Array<FXUnit> makeVocalChainPreset();
+
+    /** Apply the 1-click studio Vocal Chain preset to the currently selected bus or track. */
+    void applyVocalChainToActiveTarget();
+
+    /** Focus the FX Chain rack on a specific Arrange / ProjectState track index ("track_<index>"). */
+    void selectTrackTarget(int trackIndex);
     
     /** Reset active target or all buses to default (no FX) */
     void resetToDefault();
@@ -349,6 +358,10 @@ public:
 
     /** Get current FX chain for a specific Arrange track index */
     juce::Array<FXUnit> getChainForTrack(int trackIndex) const;
+
+    /** Get current FX chain for a linear Audio Track by its stable audioTrackId */
+    juce::Array<FXUnit> getChainForAudioTrack(int audioTrackId) const;
+    bool hasChainEntryForAudioTrack(int audioTrackId) const;
 
     /** Refresh track list from ProjectState (also auto-updated via ValueTree::Listener) */
     void refreshTracksFromProjectState();
@@ -401,12 +414,15 @@ private:
     void scheduleTrackRefresh();
     void rebuildSidebarTargets();
     void selectTarget(const juce::String& targetKey);
+    bool isTargetKeyValid(const juce::String& targetKey) const;
+    void saveTargetToProjectState(const juce::String& targetKey);
     void syncActiveStripToStorage();
     juce::String displayTitleForTarget(const juce::String& targetKey) const;
     
     // Header
     juce::Label titleLabel;
     juce::Label activeTargetBadge;
+    juce::TextButton vocalChainButton { "Vocal Chain" };
     juce::ComboBox presetComboBox;
     juce::TextButton copyButton { "Copy" };
     juce::TextButton pasteButton { "Paste" };
@@ -433,9 +449,11 @@ private:
     struct TrackEntry
     {
         int index = 0;
+        int audioTrackId = -1;
         juce::String key;
         juce::String name;
         juce::Colour colour;
+        bool isAudioTrack = false;
     };
     std::vector<TrackEntry> trackEntries;
     

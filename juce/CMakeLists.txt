@@ -119,6 +119,10 @@ target_sources(MultimodalMusicGen PRIVATE
     # Audio Engine
     Source/Audio/AudioEngine.cpp
     Source/Audio/AudioEngine.h
+    Source/Audio/AudioTrackEngine.cpp
+    Source/Audio/AudioTrackEngine.h
+    Source/Audio/IndependentAudioInput.cpp
+    Source/Audio/IndependentAudioInput.h
     Source/Audio/MidiPlayer.cpp
     Source/Audio/MidiPlayer.h
     Source/Audio/SimpleSynthVoice.h
@@ -329,6 +333,7 @@ if(WIN32)
         _UNICODE
         UNICODE
         WIN32_LEAN_AND_MEAN
+        JUCE_ASIO=1
     )
     if(MSVC)
         target_compile_options(MultimodalMusicGen PRIVATE /utf-8)
@@ -549,6 +554,10 @@ target_sources(ApolloMpcSlice2BTests PRIVATE
     tests/MpcSlice2BTests.cpp
     Source/Audio/AudioEngine.cpp
     Source/Audio/AudioEngine.h
+    Source/Audio/AudioTrackEngine.cpp
+    Source/Audio/AudioTrackEngine.h
+    Source/Audio/IndependentAudioInput.cpp
+    Source/Audio/IndependentAudioInput.h
     Source/Audio/MidiPlayer.cpp
     Source/Audio/MidiPlayer.h
     Source/Audio/SimpleSynthVoice.h
@@ -610,11 +619,97 @@ target_compile_definitions(ApolloMpcSlice2BTests PRIVATE
 )
 
 if(WIN32)
-    target_compile_definitions(ApolloMpcSlice2BTests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN)
+    target_compile_definitions(ApolloMpcSlice2BTests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN JUCE_ASIO=1)
     if(MSVC)
         target_compile_options(ApolloMpcSlice2BTests PRIVATE /utf-8)
     endif()
     target_link_libraries(ApolloMpcSlice2BTests PRIVATE winmm ole32)
+endif()
+
+# ==============================================================================
+# Headless C++ Unit Tests (Audio Tracks Slice A: AudioTrackEngine DSP, Clip
+# Scheduling & SRC, Multi-Track 24-Bit WAV Recording & Latency Compensation,
+# Metronome Click, Full-Duplex AudioEngine, Unified Solo, & ProjectState .mmg)
+# ==============================================================================
+juce_add_console_app(ApolloAudioTrackTests
+    PRODUCT_NAME "ApolloAudioTrackTests"
+)
+
+target_sources(ApolloAudioTrackTests PRIVATE
+    tests/AudioTrackTests.cpp
+    Source/Audio/AudioTrackEngine.cpp
+    Source/Audio/AudioTrackEngine.h
+    Source/Audio/IndependentAudioInput.cpp
+    Source/Audio/IndependentAudioInput.h
+    Source/Audio/AudioEngine.cpp
+    Source/Audio/AudioEngine.h
+    Source/Audio/MidiPlayer.cpp
+    Source/Audio/MidiPlayer.h
+    Source/Audio/SimpleSynthVoice.h
+    Source/Audio/SamplerInstrument.cpp
+    Source/Audio/SamplerInstrument.h
+    Source/Audio/SF2Instrument.cpp
+    Source/Audio/SF2Instrument.h
+    Source/Audio/SFZParser.cpp
+    Source/Audio/SFZParser.h
+    Source/Audio/SFZInstrument.cpp
+    Source/Audio/SFZInstrument.h
+    Source/Audio/MixerGraph.cpp
+    Source/Audio/MixerGraph.h
+    Source/Audio/Processors/GainProcessor.cpp
+    Source/Audio/Processors/PanProcessor.cpp
+    Source/Audio/Processors/MSProcessor.cpp
+    Source/Audio/Processors/TonalBalanceEQProcessor.cpp
+    Source/Audio/MpcNoteRepeatEngine.cpp
+    Source/Audio/MpcNoteRepeatEngine.h
+    Source/Audio/MpcPadSampler.cpp
+    Source/Audio/MpcPadSampler.h
+    Source/Audio/MpcSampleChopper.cpp
+    Source/Audio/MpcSampleChopper.h
+    Source/Audio/AkaiMpcController.cpp
+    Source/Audio/AkaiMpcController.h
+    Source/Audio/ExpansionInstrumentLoader.cpp
+    Source/Audio/ExpansionInstrumentLoader.h
+    Source/Project/ProjectState.cpp
+    Source/Project/ProjectState.h
+    Source/Application/AppState.cpp
+    Source/Application/AppState.h
+    Source/Application/AppConfig.h
+)
+
+target_include_directories(ApolloAudioTrackTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_link_libraries(ApolloAudioTrackTests PRIVATE
+    juce::juce_core
+    juce::juce_data_structures
+    juce::juce_events
+    juce::juce_audio_basics
+    juce::juce_audio_devices
+    juce::juce_audio_formats
+    juce::juce_audio_processors
+    juce::juce_audio_utils
+    juce::juce_dsp
+    juce::juce_graphics
+    juce::juce_gui_basics
+    PUBLIC
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)
+
+target_compile_definitions(ApolloAudioTrackTests PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_DIRECT2D=0
+)
+
+if(WIN32)
+    target_compile_definitions(ApolloAudioTrackTests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN JUCE_ASIO=1)
+    if(MSVC)
+        target_compile_options(ApolloAudioTrackTests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(ApolloAudioTrackTests PRIVATE winmm ole32)
 endif()
 
 # ==============================================================================

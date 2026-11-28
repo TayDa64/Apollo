@@ -55,6 +55,15 @@ public:
         YouTubeUrl = 2
     };
 
+    enum class ResampleSource
+    {
+        MicLineStereo = 0,
+        MicCh1Mono = 1,
+        MicCh2Mono = 2,
+        MasterMix = 3,
+        MasterPlusMic = 4
+    };
+
     MpcSampleChopComponent(mmg::AudioEngine& engine, Project::ProjectState* state);
     ~MpcSampleChopComponent() override;
 
@@ -70,7 +79,14 @@ public:
     /** Load an already-decoded immutable shared sample buffer (e.g. from a pad or capture). */
     void loadSharedSample(std::shared_ptr<const mmg::MpcPadSampleData> sample,
                           double hintBpm = 0.0,
-                          const juce::String& statusMsg = {});
+                          const juce::String& statusMsg = {},
+                          bool autoSliceOnLoad = true);
+
+    /** Delete/merge the currently selected slice (returns true if a slice was removed). */
+    bool deleteSelectedSlice();
+
+    /** Discard current sample from editor (and remove unsaved temp capture WAV if applicable). */
+    void discardCurrentSample(bool deleteTempWavFile = true);
 
     /** Called by MpcPadDeckComponent / AudioEngine when a pad is tapped during Lazy Chop mode. */
     bool handleLazyChopPadTap(int padIndex);
@@ -110,8 +126,13 @@ public:
     void filesDropped(const juce::StringArray& files, int x, int y) override;
 
 private:
-    // AudioEngine::VisualizationListener (audio thread -> lock-free Master Resample tap)
+    // AudioEngine::VisualizationListener (audio thread -> lock-free click-free Master & Mic/Line tap)
     void audioSamplesReady(const float* leftSamples, const float* rightSamples, int numSamples) override;
+    void audioSamplesAndInputReady(const float* masterLeft,
+                                   const float* masterRight,
+                                   const juce::AudioBuffer<float>* hardwareInput,
+                                   int inputStartSample,
+                                   int numSamples) override;
 
     // Timer (30 Hz playhead, capture metering, auto-stop finalization)
     void timerCallback() override;
@@ -130,6 +151,10 @@ private:
     void auditionSlice(int sliceIndex);
     void auditionFullSample();
     void handleCaptureCompleted(mmg::MpcCaptureResult result);
+    void splitAtPlayheadOrSelectedMidpoint();
+    void resetToSingleWholeSlice();
+    void startResampleOrMicCapture();
+    void stopResampleTransportIfOwned();
 
     // Waveform geometry & rendering cache
     void rebuildWaveformCache();
@@ -189,7 +214,7 @@ private:
     // Top bar controls
     juce::TextButton loadFileButton { "Load Audio..." };
     juce::TextButton tabAppButton { "App / Sys" };
-    juce::TextButton tabResampleButton { "Resample" };
+    juce::TextButton tabResampleButton { "Mic / Resample" };
     juce::TextButton tabUrlButton { "YouTube" };
     juce::TextButton popOutButton { "Pop Out" };
 
@@ -199,9 +224,19 @@ private:
     juce::TextButton threshAutoToggle { "Auto" };
     juce::TextButton appRecordButton { "Sample" };
 
-    // Capture strip: Master Resample
+    // Capture strip: Mic / Line & Master Resample (click-free)
+    juce::ComboBox resampleSourceCombo;
     juce::ComboBox resampleBarsCombo;
-    juce::TextButton resampleButton { "Resample" };
+    juce::TextButton retakeButton { "Retake" };
+    juce::TextButton resampleButton { "Rec Mic" };
+
+    // Pre-allocated audio-thread scratch for Mic / Master+Mic routing (zero allocs)
+    std::atomic<int> activeResampleSource { (int)ResampleSource::MicLineStereo };
+    std::vector<float> resampleScratchL;
+    std::vector<float> resampleScratchR;
+    bool startedTransportForResample = false;
+    juce::File lastCapturedWavFile;
+    bool lastCaptureSavedOrApplied = false;
 
     // Capture strip: YouTube / Audio URL
     juce::TextEditor urlEditor;
@@ -211,10 +246,14 @@ private:
 
     // Waveform toolbar controls
     juce::TextButton playPreviewButton { "Play" };
+    juce::TextButton splitSliceButton { "+ Split" };
+    juce::TextButton deleteSliceButton { "Del Slice" };
+    juce::TextButton clearSlicesButton { "1 Whole" };
+    juce::TextButton discardSampleButton { "Discard" };
     juce::TextButton zoomInButton { "+" };
     juce::TextButton zoomOutButton { "-" };
     juce::TextButton zoomFitButton { "Fit" };
-    juce::TextButton zeroSnapToggle { "Z-Snap" };
+    juce::TextButton zeroSnapToggle { "No-Click" };
 
     // Chop mode controls
     juce::ComboBox chopModeCombo;
@@ -224,7 +263,7 @@ private:
     juce::Slider sampleBpmSlider;
     juce::ComboBox beatsPerSliceCombo;
     juce::TextButton autoRepitchToggle { "Repitch" };
-    juce::TextButton sliceNowButton { "Chop" };
+    juce::TextButton sliceNowButton { "Auto-Chop" };
 
     // Lazy chop controls
     juce::TextButton lazyStartButton { "Start Lazy" };

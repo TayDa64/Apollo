@@ -113,8 +113,24 @@ public:
     void setArmed(bool isArmed);
     bool isArmed() const { return armed; }
 
+    /** Get/set Audio Track monitor mode (0 = Off, 1 = Auto, 2 = In). */
+    void setMonitorMode(int mode);
+    int getMonitorMode() const { return monitorMode; }
+
+    /** Get/set Audio Track hardware input channel & mono/stereo flag. */
+    void setAudioInput(int channelIndex, bool isStereo);
+    int getInputChannelIndex() const { return inputChannelIndex; }
+    bool isStereoInput() const { return stereoInput; }
+
+    /** Provider returning available hardware input channel names from AudioEngine. */
+    void setInputChannelNamesProvider(std::function<juce::StringArray()> provider);
+
+    /** Refresh Audio Track hardware input dropdown after audio device/mode changes. */
+    void refreshAudioInputOptions();
+
     /** Update live peak meter readout (0.0 .. 1.0). */
     void setMeterLevel(float level);
+    void setMeterLevels(float rms, float peak);
     bool isMuted() const { return muted; }
     bool isSoloed() const { return soloed; }
     float getVolume() const { return (float)volumeSlider.getValue(); }
@@ -171,6 +187,14 @@ public:
         virtual void trackMoveRequested(TrackHeaderComponent* track, int delta) { juce::ignoreUnused(track, delta); }
         virtual void trackOpenPianoRollRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
         virtual void trackColourChanged(TrackHeaderComponent* track, juce::Colour newColour) { juce::ignoreUnused(track, newColour); }
+        virtual void trackMonitorModeChanged(TrackHeaderComponent* track, int monitorMode) { juce::ignoreUnused(track, monitorMode); }
+        virtual void trackAudioInputChanged(TrackHeaderComponent* track, int inputChannelIndex, bool isStereo, bool forceRetry)
+        {
+            juce::ignoreUnused(track, inputChannelIndex, isStereo, forceRetry);
+        }
+        virtual void trackImportAudioRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
+        virtual void trackAudioControlsRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
+        virtual void trackOpenFxChainRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
     };
     
     void addListener(Listener* listener);
@@ -201,11 +225,16 @@ private:
     bool armed = false;
     bool muted = false;
     bool soloed = false;
+    int monitorMode = 1; // 0 = Off, 1 = Auto, 2 = In
+    int inputChannelIndex = 0;
+    bool stereoInput = false;
     float meterLevel = 0.0f;
+    float meterPeak = 0.0f;
     bool draggingReorder = false;
     int dragStartScreenY = 0;
     
     juce::ValueTree boundTrackNode;
+    std::function<juce::StringArray()> inputChannelNamesProvider;
     
     // Instrument selection
     juce::String selectedInstrumentId;
@@ -229,9 +258,13 @@ private:
 
     // UI Components
     juce::Label nameLabel;
-    LazyCatalogComboBox instrumentCombo;  // Cascading 3-layer instrument/kit selector (lazily populated on popup)
+    LazyCatalogComboBox instrumentCombo;  // Cascading 3-layer instrument/kit selector (MIDI tracks)
+    LazyCatalogComboBox inputCombo;       // Hardware input selector (Audio tracks)
+    juce::TextButton fxButton { "FX" };   // Quick live vocal FX chain button (Audio tracks)
+    juce::TextButton importAudioButton { "+ Audio" }; // Import audio file button (Audio tracks)
     juce::TextButton expandButton { ">" };
     juce::TextButton armButton { "R" };
+    juce::TextButton monitorButton { "I" };
     juce::TextButton muteButton { "M" };
     juce::TextButton soloButton { "S" };
     juce::Slider volumeSlider;
@@ -245,6 +278,10 @@ private:
     
     void updateFromBoundNode();
     void syncToProjectState();
+    void updateControlsForTrackType();
+    void updateMonitorButtonAppearance();
+    void rebuildInputCombo();
+    void onInputComboChanged();
     void onNameEdited();
     void onInstrumentSelected();
     void rebuildInstrumentCombo(bool includeCatalogSubmenus = false);
@@ -315,6 +352,35 @@ public:
     
     /** Add a new track. */
     void addTrack(TrackType type = TrackType::MIDI, const juce::String& name = "");
+    void addAudioTrack(bool stereoInput, const juce::String& name = "");
+    void addMpcSampleTrack(const juce::String& name = "MPC Sample Track");
+
+    /** Provider returning available hardware input channel names from AudioEngine. */
+    void setInputChannelNamesProvider(std::function<juce::StringArray()> provider);
+
+    /** Refresh Audio Track hardware input dropdown after audio device/mode changes. */
+    void refreshAudioInputOptions();
+
+    /** Section-ordered vertical layout shared by TrackListComponent & ArrangementView. */
+    struct TrackVerticalLayout
+    {
+        int trackIndex = -1;
+        int y = 0;
+        int height = 0;
+        bool isAudio = false;
+    };
+
+    struct SectionLayoutSummary
+    {
+        bool hasMidi = false;
+        int midiHeaderY = 0;
+        bool hasAudio = false;
+        int audioHeaderY = 0;
+        int totalHeight = 0;
+        std::vector<TrackVerticalLayout> tracks;
+    };
+
+    SectionLayoutSummary computeVerticalLayout() const;
 
     /** Duplicate an existing track (header + metadata). */
     void duplicateTrack(int index);
@@ -372,6 +438,14 @@ public:
         virtual void trackOpenPianoRollRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void trackOrderChanged(int fromIndex, int toIndex) { juce::ignoreUnused(fromIndex, toIndex); }
         virtual void trackColourChanged(int trackIndex, juce::Colour newColour) { juce::ignoreUnused(trackIndex, newColour); }
+        virtual void trackArmChanged(int trackIndex, bool armed) { juce::ignoreUnused(trackIndex, armed); }
+        virtual void trackMonitorModeChanged(int trackIndex, int monitorMode) { juce::ignoreUnused(trackIndex, monitorMode); }
+        virtual void trackAudioInputChanged(int trackIndex, int inputChannelIndex, bool isStereo, bool forceRetry)
+        {
+            juce::ignoreUnused(trackIndex, inputChannelIndex, isStereo, forceRetry);
+        }
+        virtual void trackImportAudioRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
+        virtual void trackOpenFxChainRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
     };
     
     void addListener(Listener* listener);
@@ -396,10 +470,17 @@ public:
     void trackMoveRequested(TrackHeaderComponent* track, int delta) override;
     void trackOpenPianoRollRequested(TrackHeaderComponent* track) override;
     void trackColourChanged(TrackHeaderComponent* track, juce::Colour newColour) override;
+    void trackMonitorModeChanged(TrackHeaderComponent* track, int monitorMode) override;
+    void trackAudioInputChanged(TrackHeaderComponent* track, int inputChannelIndex, bool isStereo, bool forceRetry) override;
+    void trackImportAudioRequested(TrackHeaderComponent* track) override;
+    void trackAudioControlsRequested(TrackHeaderComponent* track) override;
+    void trackOpenFxChainRequested(TrackHeaderComponent* track) override;
 
 private:
     juce::OwnedArray<TrackHeaderComponent> trackHeaders;
     Project::ProjectState* projectState = nullptr;
+    std::function<juce::StringArray()> inputChannelNamesProvider;
+    void showAddTrackMenu();
     
     // Available instruments for track selection (cached and shared across all headers)
     std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>> availableInstruments;

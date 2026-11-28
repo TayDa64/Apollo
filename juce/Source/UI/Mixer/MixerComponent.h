@@ -51,6 +51,7 @@ namespace UI
 
         int getSelectedTrackIndex() const { return selectedTrackIndex; }
         std::function<void(int)> onTrackSelected;
+        std::function<void(int)> onTrackFxRequested;
 
     private:
         juce::Label scopeNoticeLabel;

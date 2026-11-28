@@ -659,7 +659,10 @@ bool MpcSampleCaptureEngine::startAppOrSystemCapture(uint32_t targetPid,
     return true;
 }
 
-bool MpcSampleCaptureEngine::startMasterResample(int numBars, double projectBpm, double sampleRate)
+bool MpcSampleCaptureEngine::startMasterResample(int numBars,
+                                                 double projectBpm,
+                                                 double sampleRate,
+                                                 const juce::String& sourcePrefix)
 {
     cancelAll();
 
@@ -667,12 +670,13 @@ bool MpcSampleCaptureEngine::startMasterResample(int numBars, double projectBpm,
     const double bpm = (projectBpm > 0.0) ? projectBpm : 120.0;
     const int64_t targetFrames = (numBars > 0) ? computeBarResampleSampleCount(numBars, bpm, sr) : 0;
     const int64_t maxFrames = (targetFrames > 0) ? targetFrames : (int64_t)std::llround(kMaxCaptureSeconds * sr);
+    const juce::String cleanPrefix = sourcePrefix.trim().isNotEmpty() ? sourcePrefix.trim() : juce::String("Master_Resample");
 
     {
         std::lock_guard<std::mutex> lock(captureMutex);
         activeSourceName = (numBars > 0)
-            ? ("Master_Resample_" + juce::String(numBars) + "Bars_" + juce::String((int)std::round(bpm)) + "BPM")
-            : juce::String("Master_Resample");
+            ? (cleanPrefix + "_" + juce::String(numBars) + "Bars_" + juce::String((int)std::round(bpm)) + "BPM")
+            : cleanPrefix;
         activeMasterBars = juce::jmax(0, numBars);
         activeMasterBpm = bpm;
         hintBpm = bpm;
@@ -682,9 +686,10 @@ bool MpcSampleCaptureEngine::startMasterResample(int numBars, double projectBpm,
 
     usingRealLoopback.store(false, std::memory_order_relaxed);
     state.store(MpcCaptureState::RecordingMaster, std::memory_order_relaxed);
+    const juce::String niceLabel = cleanPrefix.replaceCharacter('_', ' ');
     setStatusText(numBars > 0
-        ? ("Resampling Master (" + juce::String(numBars) + " Bars @ " + juce::String((int)std::round(bpm)) + " BPM)...")
-        : "Resampling Apollo Master Bus...");
+        ? ("Recording " + niceLabel + " (" + juce::String(numBars) + " Bars @ " + juce::String((int)std::round(bpm)) + " BPM)...")
+        : ("Recording " + niceLabel + "..."));
     return true;
 }
 

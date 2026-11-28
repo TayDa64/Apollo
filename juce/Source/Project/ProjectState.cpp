@@ -163,13 +163,74 @@ namespace Project
         projectTree.removeListener(listener);
     }
 
+    bool ProjectState::isAudioTrack(const juce::ValueTree& trackNode)
+    {
+        return trackNode.isValid()
+            && trackNode.hasType(IDs::TRACK)
+            && trackNode.getProperty(IDs::trackType).toString().equalsIgnoreCase("audio");
+    }
+
+    bool ProjectState::isTrackAudio(int trackIndex) const
+    {
+        auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
+        if (!mixerNode.isValid())
+            return false;
+
+        for (const auto& child : mixerNode)
+        {
+            if (child.hasType(IDs::TRACK) && (int)child.getProperty(IDs::index, -1) == trackIndex)
+                return isAudioTrack(child);
+        }
+        return false;
+    }
+
+    int ProjectState::getAudioTrackId(int trackIndex) const
+    {
+        auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
+        if (!mixerNode.isValid())
+            return -1;
+
+        for (const auto& child : mixerNode)
+        {
+            if (child.hasType(IDs::TRACK) && (int)child.getProperty(IDs::index, -1) == trackIndex)
+            {
+                if (!isAudioTrack(child))
+                    return -1;
+                return (int)child.getProperty(IDs::audioTrackId, -1);
+            }
+        }
+        return -1;
+    }
+
+    int ProjectState::getNextAudioTrackId() const
+    {
+        int maxId = 0;
+        auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
+        if (mixerNode.isValid())
+        {
+            for (const auto& child : mixerNode)
+            {
+                if (isAudioTrack(child))
+                    maxId = juce::jmax(maxId, (int)child.getProperty(IDs::audioTrackId, 0));
+            }
+        }
+        return maxId + 1;
+    }
+
     void ProjectState::ensureTrackDefaults(juce::ValueTree& trackNode)
     {
         if (!trackNode.isValid() || !trackNode.hasType(IDs::TRACK))
             return;
 
+        if (!trackNode.hasProperty(IDs::trackType))
+            trackNode.setProperty(IDs::trackType, "midi", nullptr);
+
+        const bool audioTrack = isAudioTrack(trackNode);
+
         if (!trackNode.hasProperty(IDs::name))
-            trackNode.setProperty(IDs::name, "Track " + juce::String((int)trackNode.getProperty(IDs::index, 0) + 1), nullptr);
+            trackNode.setProperty(IDs::name,
+                                  (audioTrack ? "Audio " : "Track ") + juce::String((int)trackNode.getProperty(IDs::index, 0) + 1),
+                                  nullptr);
         if (!trackNode.hasProperty(IDs::volume))
             trackNode.setProperty(IDs::volume, 0.8f, nullptr);
         if (!trackNode.hasProperty(IDs::pan))
@@ -181,7 +242,30 @@ namespace Project
         if (!trackNode.hasProperty(IDs::solo))
             trackNode.setProperty(IDs::solo, false, nullptr);
 
-        // Default instrument
+        if (audioTrack)
+        {
+            if (!trackNode.hasProperty(IDs::audioTrackId) || (int)trackNode.getProperty(IDs::audioTrackId, 0) <= 0)
+                trackNode.setProperty(IDs::audioTrackId, getNextAudioTrackId(), nullptr);
+            if (!trackNode.hasProperty(IDs::inputChannel))
+                trackNode.setProperty(IDs::inputChannel, 0, nullptr);
+            if (!trackNode.hasProperty(IDs::stereoInput))
+                trackNode.setProperty(IDs::stereoInput, false, nullptr);
+            if (!trackNode.hasProperty(IDs::monitorMode))
+                trackNode.setProperty(IDs::monitorMode, 1, nullptr); // 1 = Auto
+            if (!trackNode.hasProperty(IDs::inputTrimDb))
+                trackNode.setProperty(IDs::inputTrimDb, 0.0f, nullptr);
+            if (!trackNode.hasProperty(IDs::hpfMode))
+                trackNode.setProperty(IDs::hpfMode, 0, nullptr); // 0 = Off
+            if (!trackNode.hasProperty(IDs::phaseInvert))
+                trackNode.setProperty(IDs::phaseInvert, false, nullptr);
+            if (!trackNode.hasProperty(IDs::armed))
+                trackNode.setProperty(IDs::armed, false, nullptr);
+            if (!trackNode.getChildWithName(IDs::AUDIO_CLIPS).isValid())
+                trackNode.addChild(juce::ValueTree(IDs::AUDIO_CLIPS), -1, nullptr);
+            return;
+        }
+
+        // Default instrument (MIDI tracks only)
         if (!trackNode.hasProperty(IDs::instrumentId))
             trackNode.setProperty(IDs::instrumentId, "default_sine", nullptr);
 
@@ -294,7 +378,7 @@ namespace Project
                     {
                         for (const auto& child : mixerNode)
                         {
-                            if (child.hasType(IDs::TRACK))
+                            if (child.hasType(IDs::TRACK) && !isAudioTrack(child))
                             {
                                 int idx = (int)child.getProperty(IDs::index);
                                 trackCount = juce::jmax(trackCount, idx + 1);
@@ -425,13 +509,110 @@ namespace Project
             }
         }
         
-        // Collect TRACK instrument paths
+        // Collect TRACK instrument paths and Audio Track AUDIO_CLIP files
         auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
         if (mixerNode.isValid())
         {
+            auto recordingsDir = audioDir.getChildFile("recordings");
+            bool recordingsDirCreated = false;
+            std::map<juce::String, juce::String> collectedClipCanonToRel;
+            std::map<juce::String, juce::String> clipDestNameToCanon;
+
+            auto makeClipCanonKey = [](const juce::File& f) -> juce::String
+            {
+                auto target = f.isSymbolicLink() ? f.getLinkedTarget() : f;
+                auto p = target.getFullPathName().replaceCharacter('\\', '/');
+               #if JUCE_WINDOWS || JUCE_MAC
+                p = p.toLowerCase();
+               #endif
+                return p;
+            };
+
+            const juce::File prevProjDir = (currentFile != juce::File())
+                ? currentFile.getParentDirectory()
+                : projectDir;
+
             for (auto child : mixerNode)
             {
                 if (!child.hasType(IDs::TRACK)) continue;
+
+                if (isAudioTrack(child))
+                {
+                    auto clipsNode = child.getChildWithName(IDs::AUDIO_CLIPS);
+                    if (clipsNode.isValid())
+                    {
+                        for (auto clipNode : clipsNode)
+                        {
+                            if (!clipNode.hasType(IDs::AUDIO_CLIP))
+                                continue;
+
+                            const juce::String clipPathStr = clipNode.getProperty(IDs::path).toString().trim();
+                            if (clipPathStr.isEmpty())
+                                continue;
+
+                            juce::File srcFile;
+                            if (juce::File::isAbsolutePath(clipPathStr))
+                            {
+                                srcFile = juce::File(clipPathStr);
+                            }
+                            else
+                            {
+                                srcFile = projectDir.getChildFile(clipPathStr);
+                                if (!srcFile.existsAsFile() && prevProjDir != projectDir)
+                                    srcFile = prevProjDir.getChildFile(clipPathStr);
+                            }
+
+                            if (!srcFile.existsAsFile())
+                                continue;
+
+                            const juce::String canonKey = makeClipCanonKey(srcFile);
+                            if (auto it = collectedClipCanonToRel.find(canonKey); it != collectedClipCanonToRel.end())
+                            {
+                                clipNode.setProperty(IDs::path, it->second, nullptr);
+                                continue;
+                            }
+
+                            if (!recordingsDirCreated)
+                            {
+                                recordingsDir.createDirectory();
+                                recordingsDirCreated = true;
+                            }
+
+                            const juce::String baseStem = srcFile.getFileNameWithoutExtension();
+                            const juce::String ext = srcFile.getFileExtension();
+                            juce::File destFile = recordingsDir.getChildFile(srcFile.getFileName());
+                            int suffix = 1;
+                            while (true)
+                            {
+                                const juce::String destKey = destFile.getFileName().toLowerCase();
+                                auto usedIt = clipDestNameToCanon.find(destKey);
+                                if (usedIt == clipDestNameToCanon.end() || usedIt->second == canonKey)
+                                    break;
+                                destFile = recordingsDir.getChildFile(baseStem + "_" + juce::String(suffix++) + ext);
+                            }
+
+                            bool ok = false;
+                            if (makeClipCanonKey(destFile) == canonKey)
+                            {
+                                ok = true;
+                            }
+                            else if (srcFile.copyFileTo(destFile))
+                            {
+                                ok = true;
+                                ++filesCopied;
+                            }
+
+                            if (ok)
+                            {
+                                const juce::String relPath = destFile.getRelativePathFrom(projectDir).replaceCharacter('\\', '/');
+                                collectedClipCanonToRel.emplace(canonKey, relPath);
+                                clipDestNameToCanon.emplace(destFile.getFileName().toLowerCase(), canonKey);
+                                clipNode.setProperty(IDs::path, relPath, nullptr);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 
                 juce::String pathStr = child.getProperty(IDs::path).toString();
                 if (pathStr.isNotEmpty())
@@ -603,6 +784,19 @@ namespace Project
         return projectTree.getChildWithName(IDs::MIXER);
     }
 
+    juce::ValueTree ProjectState::findTrackNode(int index) const
+    {
+        auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
+        if (!mixerNode.isValid()) return {};
+
+        for (auto child : mixerNode)
+        {
+            if (child.hasType(IDs::TRACK) && (int)child.getProperty(IDs::index, -1) == index)
+                return child;
+        }
+        return {};
+    }
+
     juce::ValueTree ProjectState::getTrackNode(int index)
     {
         auto mixerNode = getMixerNode();
@@ -703,6 +897,422 @@ namespace Project
         {
             track.setProperty(IDs::stereoWidth, juce::jlimit(0.0f, 2.0f, width), &undoManager);
         }
+    }
+
+    //==============================================================================
+    // Linear Audio Tracks & Audio Clips CRUD (UndoManager-backed)
+    juce::ValueTree ProjectState::addMidiTrack(const juce::String& name,
+                                               const juce::String& instrumentId)
+    {
+        auto mixerNode = getMixerNode();
+        if (!mixerNode.isValid())
+        {
+            mixerNode = juce::ValueTree(IDs::MIXER);
+            projectTree.addChild(mixerNode, -1, &undoManager);
+        }
+
+        int nextTrackIndex = 0;
+        for (const auto& child : mixerNode)
+        {
+            if (child.hasType(IDs::TRACK))
+                nextTrackIndex = juce::jmax(nextTrackIndex, (int)child.getProperty(IDs::index, -1) + 1);
+        }
+
+        juce::ValueTree trackNode(IDs::TRACK);
+        trackNode.setProperty(IDs::index, nextTrackIndex, nullptr);
+        trackNode.setProperty(IDs::trackType, "midi", nullptr);
+        trackNode.setProperty(IDs::name, name.isNotEmpty() ? name : ("Track " + juce::String(nextTrackIndex + 1)), nullptr);
+        if (instrumentId.isNotEmpty())
+            trackNode.setProperty(IDs::instrumentId, instrumentId, nullptr);
+        ensureTrackDefaults(trackNode);
+
+        undoManager.beginNewTransaction("Add MIDI Track");
+        mixerNode.addChild(trackNode, -1, &undoManager);
+        return trackNode;
+    }
+
+    juce::ValueTree ProjectState::addAudioTrack(const juce::String& name,
+                                                int inputChannelIndex,
+                                                bool stereoInput)
+    {
+        auto mixerNode = getMixerNode();
+        if (!mixerNode.isValid())
+        {
+            mixerNode = juce::ValueTree(IDs::MIXER);
+            projectTree.addChild(mixerNode, -1, &undoManager);
+        }
+
+        int nextTrackIndex = 0;
+        int audioCount = 0;
+        for (const auto& child : mixerNode)
+        {
+            if (child.hasType(IDs::TRACK))
+            {
+                nextTrackIndex = juce::jmax(nextTrackIndex, (int)child.getProperty(IDs::index, -1) + 1);
+                if (isAudioTrack(child))
+                    ++audioCount;
+            }
+        }
+
+        const int newAudioId = getNextAudioTrackId();
+        juce::ValueTree trackNode(IDs::TRACK);
+        trackNode.setProperty(IDs::index, nextTrackIndex, nullptr);
+        trackNode.setProperty(IDs::trackType, "audio", nullptr);
+        trackNode.setProperty(IDs::audioTrackId, newAudioId, nullptr);
+        trackNode.setProperty(IDs::name, name.isNotEmpty() ? name : ("Audio " + juce::String(audioCount + 1)), nullptr);
+        trackNode.setProperty(IDs::inputChannel, juce::jmax(0, inputChannelIndex), nullptr);
+        trackNode.setProperty(IDs::stereoInput, stereoInput, nullptr);
+        ensureTrackDefaults(trackNode);
+
+        undoManager.beginNewTransaction("Add Audio Track");
+        mixerNode.addChild(trackNode, -1, &undoManager);
+        return trackNode;
+    }
+
+    bool ProjectState::removeTrack(int trackIndex)
+    {
+        auto mixerNode = getMixerNode();
+        if (!mixerNode.isValid())
+            return false;
+
+        int totalTracks = 0;
+        juce::ValueTree targetTrack;
+        for (const auto& child : mixerNode)
+        {
+            if (child.hasType(IDs::TRACK))
+            {
+                ++totalTracks;
+                if ((int)child.getProperty(IDs::index, -1) == trackIndex)
+                    targetTrack = child;
+            }
+        }
+
+        if (!targetTrack.isValid() || totalTracks <= 1)
+            return false;
+
+        const bool removedIsAudio = isAudioTrack(targetTrack);
+        undoManager.beginNewTransaction(removedIsAudio ? "Delete Audio Track" : "Delete Track");
+
+        // Clean up MIDI notes belonging to removed MIDI track & shift notes on higher indices
+        auto notesNode = projectTree.getChildWithName(IDs::NOTES);
+        if (notesNode.isValid())
+        {
+            for (int i = notesNode.getNumChildren() - 1; i >= 0; --i)
+            {
+                auto n = notesNode.getChild(i);
+                if (!n.hasType(IDs::NOTE))
+                    continue;
+                const int ch = (int)n.getProperty(IDs::channel, 0);
+                if (!removedIsAudio && ch == trackIndex)
+                    notesNode.removeChild(i, &undoManager);
+                else if (ch > trackIndex)
+                    n.setProperty(IDs::channel, ch - 1, &undoManager);
+            }
+        }
+
+        mixerNode.removeChild(targetTrack, &undoManager);
+
+        // Re-index remaining tracks with index > trackIndex
+        for (int i = 0; i < mixerNode.getNumChildren(); ++i)
+        {
+            auto child = mixerNode.getChild(i);
+            if (!child.hasType(IDs::TRACK))
+                continue;
+            const int idx = (int)child.getProperty(IDs::index, -1);
+            if (idx > trackIndex)
+                child.setProperty(IDs::index, idx - 1, &undoManager);
+        }
+
+        return true;
+    }
+
+    juce::ValueTree ProjectState::getAudioTrackNodeByAudioId(int audioTrackId) const
+    {
+        auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
+        if (!mixerNode.isValid())
+            return {};
+
+        for (const auto& child : mixerNode)
+        {
+            if (isAudioTrack(child) && (int)child.getProperty(IDs::audioTrackId, -1) == audioTrackId)
+                return child;
+        }
+        return {};
+    }
+
+    juce::ValueTree ProjectState::getAudioClipsNode(juce::ValueTree trackNode)
+    {
+        if (!isAudioTrack(trackNode))
+            return {};
+
+        auto clipsNode = trackNode.getChildWithName(IDs::AUDIO_CLIPS);
+        if (!clipsNode.isValid())
+        {
+            clipsNode = juce::ValueTree(IDs::AUDIO_CLIPS);
+            trackNode.addChild(clipsNode, -1, nullptr);
+        }
+        return clipsNode;
+    }
+
+    juce::ValueTree ProjectState::findAudioClipNode(const juce::String& clipId) const
+    {
+        if (clipId.isEmpty())
+            return {};
+
+        auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
+        if (!mixerNode.isValid())
+            return {};
+
+        for (const auto& track : mixerNode)
+        {
+            if (!isAudioTrack(track))
+                continue;
+            auto clipsNode = track.getChildWithName(IDs::AUDIO_CLIPS);
+            if (!clipsNode.isValid())
+                continue;
+            for (const auto& clip : clipsNode)
+            {
+                if (clip.hasType(IDs::AUDIO_CLIP) && clip.getProperty(IDs::clipId).toString() == clipId)
+                    return clip;
+            }
+        }
+        return {};
+    }
+
+    juce::ValueTree ProjectState::addAudioClip(int trackIndex,
+                                               const juce::String& clipId,
+                                               const juce::String& name,
+                                               const juce::String& filePath,
+                                               double startBeats,
+                                               double recordedBpm,
+                                               double sourceOffsetSeconds,
+                                               double durationSeconds,
+                                               float gainDb,
+                                               double fadeInSeconds,
+                                               double fadeOutSeconds,
+                                               bool clipMuted,
+                                               uint32_t colour,
+                                               bool beginTransaction)
+    {
+        auto trackNode = findTrackNode(trackIndex);
+        if (!isAudioTrack(trackNode))
+            return {};
+
+        auto clipsNode = getAudioClipsNode(trackNode);
+        if (!clipsNode.isValid())
+            return {};
+
+        const juce::String effectiveId = clipId.isNotEmpty() ? clipId : juce::Uuid().toString();
+        juce::ValueTree clipNode(IDs::AUDIO_CLIP);
+        clipNode.setProperty(IDs::clipId, effectiveId, nullptr);
+        clipNode.setProperty(IDs::name, name, nullptr);
+        clipNode.setProperty(IDs::path, filePath, nullptr);
+        clipNode.setProperty(IDs::startBeats, juce::jmax(0.0, startBeats), nullptr);
+        clipNode.setProperty(IDs::recordedBpm, recordedBpm > 0.0 ? recordedBpm : 120.0, nullptr);
+        clipNode.setProperty(IDs::sourceOffsetSeconds, juce::jmax(0.0, sourceOffsetSeconds), nullptr);
+        clipNode.setProperty(IDs::durationSeconds, juce::jmax(0.0, durationSeconds), nullptr);
+        clipNode.setProperty(IDs::gainDb, juce::jlimit(-60.0f, 24.0f, gainDb), nullptr);
+        clipNode.setProperty(IDs::fadeInSeconds, juce::jmax(0.0, fadeInSeconds), nullptr);
+        clipNode.setProperty(IDs::fadeOutSeconds, juce::jmax(0.0, fadeOutSeconds), nullptr);
+        clipNode.setProperty(IDs::clipMuted, clipMuted, nullptr);
+        clipNode.setProperty(IDs::colour, static_cast<juce::int64>(colour), nullptr);
+
+        if (beginTransaction)
+            undoManager.beginNewTransaction("Add Audio Clip");
+        clipsNode.addChild(clipNode, -1, &undoManager);
+        return clipNode;
+    }
+
+    bool ProjectState::moveAudioClip(const juce::String& clipId, double newStartBeats, int newTrackIndex)
+    {
+        auto clipNode = findAudioClipNode(clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        juce::ValueTree dstClips;
+        auto curParentClips = clipNode.getParent();
+        if (newTrackIndex >= 0)
+        {
+            auto dstTrack = findTrackNode(newTrackIndex);
+            if (!isAudioTrack(dstTrack))
+                return false;
+            dstClips = getAudioClipsNode(dstTrack);
+            if (!dstClips.isValid())
+                return false;
+        }
+
+        undoManager.beginNewTransaction("Move Audio Clip");
+        clipNode.setProperty(IDs::startBeats, juce::jmax(0.0, newStartBeats), &undoManager);
+
+        if (dstClips.isValid() && dstClips != curParentClips)
+        {
+            auto copy = clipNode.createCopy();
+            curParentClips.removeChild(clipNode, &undoManager);
+            dstClips.addChild(copy, -1, &undoManager);
+        }
+        return true;
+    }
+
+    bool ProjectState::trimAudioClip(const juce::String& clipId,
+                                     double newStartBeats,
+                                     double newSourceOffsetSeconds,
+                                     double newDurationSeconds)
+    {
+        auto clipNode = findAudioClipNode(clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        const double safeDur = juce::jmax(0.0, newDurationSeconds);
+        double fadeIn = juce::jlimit(0.0, safeDur, (double)clipNode.getProperty(IDs::fadeInSeconds, 0.0));
+        double fadeOut = juce::jlimit(0.0, safeDur, (double)clipNode.getProperty(IDs::fadeOutSeconds, 0.0));
+        if (fadeIn + fadeOut > safeDur)
+            fadeOut = juce::jmax(0.0, safeDur - fadeIn);
+
+        undoManager.beginNewTransaction("Trim Audio Clip");
+        clipNode.setProperty(IDs::startBeats, juce::jmax(0.0, newStartBeats), &undoManager);
+        clipNode.setProperty(IDs::sourceOffsetSeconds, juce::jmax(0.0, newSourceOffsetSeconds), &undoManager);
+        clipNode.setProperty(IDs::durationSeconds, safeDur, &undoManager);
+        clipNode.setProperty(IDs::fadeInSeconds, fadeIn, &undoManager);
+        clipNode.setProperty(IDs::fadeOutSeconds, fadeOut, &undoManager);
+        return true;
+    }
+
+    bool ProjectState::splitAudioClip(const juce::String& clipId, double splitBeat, double songBpm)
+    {
+        auto clipNode = findAudioClipNode(clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        auto clipsParent = clipNode.getParent();
+        if (!clipsParent.isValid())
+            return false;
+
+        const double safeBpm = juce::jlimit(20.0, 320.0, songBpm > 0.0 ? songBpm : 120.0);
+        const double secPerBeat = 60.0 / safeBpm;
+        const double startBeats = (double)clipNode.getProperty(IDs::startBeats, 0.0);
+        const double srcOffset = juce::jmax(0.0, (double)clipNode.getProperty(IDs::sourceOffsetSeconds, 0.0));
+        const double duration = juce::jmax(0.0, (double)clipNode.getProperty(IDs::durationSeconds, 0.0));
+        constexpr double minDur = 0.05;
+
+        const double splitOffsetSec = (splitBeat - startBeats) * secPerBeat;
+        const double rightDurSec = duration - splitOffsetSec;
+        if (splitOffsetSec < minDur || rightDurSec < minDur)
+            return false;
+
+        const double leftFadeIn = juce::jlimit(0.0, splitOffsetSec, (double)clipNode.getProperty(IDs::fadeInSeconds, 0.0));
+        const double rightFadeOut = juce::jlimit(0.0, rightDurSec, (double)clipNode.getProperty(IDs::fadeOutSeconds, 0.0));
+
+        auto rightNode = clipNode.createCopy();
+        rightNode.setProperty(IDs::clipId, juce::Uuid().toString(), nullptr);
+        rightNode.setProperty(IDs::startBeats, splitBeat, nullptr);
+        rightNode.setProperty(IDs::sourceOffsetSeconds, srcOffset + splitOffsetSec, nullptr);
+        rightNode.setProperty(IDs::durationSeconds, rightDurSec, nullptr);
+        rightNode.setProperty(IDs::fadeInSeconds, 0.0, nullptr);
+        rightNode.setProperty(IDs::fadeOutSeconds, rightFadeOut, nullptr);
+
+        undoManager.beginNewTransaction("Split Audio Clip");
+        clipNode.setProperty(IDs::durationSeconds, splitOffsetSec, &undoManager);
+        clipNode.setProperty(IDs::fadeInSeconds, leftFadeIn, &undoManager);
+        clipNode.setProperty(IDs::fadeOutSeconds, 0.0, &undoManager);
+        clipsParent.addChild(rightNode, -1, &undoManager);
+        return true;
+    }
+
+    juce::ValueTree ProjectState::duplicateAudioClip(const juce::String& clipId, double newStartBeats)
+    {
+        auto clipNode = findAudioClipNode(clipId);
+        if (!clipNode.isValid())
+            return {};
+
+        auto clipsParent = clipNode.getParent();
+        if (!clipsParent.isValid())
+            return {};
+
+        auto dup = clipNode.createCopy();
+        dup.setProperty(IDs::clipId, juce::Uuid().toString(), nullptr);
+        dup.setProperty(IDs::startBeats, juce::jmax(0.0, newStartBeats), nullptr);
+
+        undoManager.beginNewTransaction("Duplicate Audio Clip");
+        clipsParent.addChild(dup, -1, &undoManager);
+        return dup;
+    }
+
+    bool ProjectState::setAudioClipFades(const juce::String& clipId, double fadeInSeconds, double fadeOutSeconds)
+    {
+        auto clipNode = findAudioClipNode(clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        const double dur = juce::jmax(0.0, (double)clipNode.getProperty(IDs::durationSeconds, 0.0));
+        double fi = juce::jmax(0.0, fadeInSeconds);
+        double fo = juce::jmax(0.0, fadeOutSeconds);
+        if (dur > 0.0)
+        {
+            fi = juce::jmin(fi, dur);
+            fo = juce::jmin(fo, dur);
+            if (fi + fo > dur)
+                fo = juce::jmax(0.0, dur - fi);
+        }
+
+        undoManager.beginNewTransaction("Set Audio Clip Fades");
+        clipNode.setProperty(IDs::fadeInSeconds, fi, &undoManager);
+        clipNode.setProperty(IDs::fadeOutSeconds, fo, &undoManager);
+        return true;
+    }
+
+    bool ProjectState::setAudioClipGain(const juce::String& clipId, float gainDb)
+    {
+        auto clipNode = findAudioClipNode(clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        undoManager.beginNewTransaction("Set Audio Clip Gain");
+        clipNode.setProperty(IDs::gainDb, juce::jlimit(-60.0f, 24.0f, gainDb), &undoManager);
+        return true;
+    }
+
+    bool ProjectState::setAudioClipMuted(const juce::String& clipId, bool muted)
+    {
+        auto clipNode = findAudioClipNode(clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        undoManager.beginNewTransaction("Toggle Audio Clip Mute");
+        clipNode.setProperty(IDs::clipMuted, muted, &undoManager);
+        return true;
+    }
+
+    bool ProjectState::deleteAudioClip(const juce::String& clipId)
+    {
+        auto clipNode = findAudioClipNode(clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        auto parent = clipNode.getParent();
+        if (!parent.isValid())
+            return false;
+
+        undoManager.beginNewTransaction("Delete Audio Clip");
+        parent.removeChild(clipNode, &undoManager);
+        return true;
+    }
+
+    bool ProjectState::setAudioTrackParam(int trackIndex, const juce::Identifier& property, const juce::var& value)
+    {
+        auto mixerNode = getMixerNode();
+        if (!mixerNode.isValid())
+            return false;
+
+        for (auto child : mixerNode)
+        {
+            if (isAudioTrack(child) && (int)child.getProperty(IDs::index, -1) == trackIndex)
+            {
+                undoManager.beginNewTransaction("Update Audio Track Parameter");
+                child.setProperty(property, value, &undoManager);
+                return true;
+            }
+        }
+        return false;
     }
     
     void ProjectState::setInstrument(int trackIndex, const juce::String& name, const juce::String& path)
@@ -966,7 +1576,9 @@ namespace Project
 
             // Build replacement MIXER and NOTES subtrees off-tree so ValueTree listeners
             // fire once per subtree swap instead of O(N) per-note/per-track callbacks.
+            // Preserve existing linear Audio Tracks (and their AUDIO_CLIPS) across MIDI imports!
             juce::ValueTree newMixer(IDs::MIXER);
+            juce::Array<juce::ValueTree> preservedAudioTracks;
             auto oldMixer = getMixerNode();
             if (oldMixer.isValid())
             {
@@ -976,6 +1588,8 @@ namespace Project
                     auto child = oldMixer.getChild(i);
                     if (!child.hasType(IDs::TRACK))
                         newMixer.addChild(child.createCopy(), -1, nullptr);
+                    else if (isAudioTrack(child))
+                        preservedAudioTracks.add(child.createCopy());
                 }
             }
 
@@ -1075,6 +1689,14 @@ namespace Project
                 ++displayTrackIndex;
             }
 
+            // Re-append preserved linear Audio Tracks after imported MIDI tracks with sequential indices
+            for (auto& audioTrack : preservedAudioTracks)
+            {
+                audioTrack.setProperty(IDs::index, displayTrackIndex++, nullptr);
+                ensureTrackDefaults(audioTrack);
+                newMixer.addChild(audioTrack, -1, nullptr);
+            }
+
             // Atomically swap MIXER first (so tracks are present when NOTES arrives), then NOTES.
             const int mixerIdx = oldMixer.isValid() ? projectTree.indexOf(oldMixer) : -1;
             if (oldMixer.isValid())
@@ -1126,7 +1748,7 @@ namespace Project
         {
             for (const auto& child : mixerNode)
             {
-                if (!child.hasType(IDs::TRACK))
+                if (!child.hasType(IDs::TRACK) || isAudioTrack(child))
                     continue;
                 const int idx = (int)child.getProperty(IDs::index, -1);
                 if (idx < 0)
@@ -1181,6 +1803,12 @@ namespace Project
     {
         auto fxChainsNode = getFXChainsNode();
         if (!fxChainsNode.isValid()) return;
+
+        // Avoid redundant undo transactions & ValueTree churn when the bus chain is unchanged
+        const juce::String normalizedIncoming = juce::JSON::toString(juce::JSON::parse(chainJSON), true);
+        const juce::String normalizedCurrent  = juce::JSON::toString(juce::JSON::parse(getFXChainForBus(busName)), true);
+        if (normalizedIncoming == normalizedCurrent)
+            return;
         
         // Find or create bus node
         juce::ValueTree busNode;
@@ -1193,14 +1821,14 @@ namespace Project
             }
         }
         
+        undoManager.beginNewTransaction("Update FX Chain");
+
         if (!busNode.isValid())
         {
             busNode = juce::ValueTree(IDs::FX_BUS);
             busNode.setProperty(IDs::bus, busName, nullptr);
             fxChainsNode.addChild(busNode, -1, &undoManager);
         }
-        
-        undoManager.beginNewTransaction("Update FX Chain");
         
         // Clear existing FX units
         busNode.removeAllChildren(&undoManager);
@@ -1226,6 +1854,20 @@ namespace Project
                 busNode.addChild(fxNode, -1, &undoManager);
             }
         }
+    }
+
+    juce::String ProjectState::getAudioTrackFXChain(int audioTrackId, int legacyTrackIndex) const
+    {
+        if (audioTrackId > 0)
+        {
+            const juce::String stableJson = getFXChainForBus(getAudioTrackFxBusKey(audioTrackId));
+            auto parsed = juce::JSON::parse(stableJson);
+            if (auto* arr = parsed.getArray(); arr != nullptr && !arr->isEmpty())
+                return stableJson;
+        }
+        if (legacyTrackIndex >= 0)
+            return getFXChainForBus("track_" + juce::String(legacyTrackIndex));
+        return "[]";
     }
     
     juce::String ProjectState::getFXChainForBus(const juce::String& busName) const

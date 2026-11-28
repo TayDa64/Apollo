@@ -1551,7 +1551,9 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
     resized();
     
     // Start timer for status updates (OSC setup happens in first timer callback)
-    startTimerHz(10);
+    // Start timer at 30 Hz so Count-In -> Recording transitions within ~16 ms
+    // and deferred AudioTrackEngine asset GC runs smoothly on the message thread.
+    startTimerHz(30);
     
     // Scan expansions immediately at startup
     scanLocalExpansions();
@@ -1608,12 +1610,18 @@ MainComponent::~MainComponent()
     
     if (expansionBrowser)
         expansionBrowser->removeListener(this);
+
+    if (mixExportThread.joinable())
+        mixExportThread.join();
 }
 
 //==============================================================================
 // AppState::Listener
 void MainComponent::onNewProjectCreated()
 {
+    audioEngine.getAudioTrackEngine().clearAllTracks();
+    if (fxChainPanel)
+        fxChainPanel->loadFromProjectState();
     syncTrackAudioFromProjectState();
     audioEngine.getMpcPadSampler().resetAllPadsToDefaults();
     if (visualizationPanel)
@@ -1638,6 +1646,9 @@ void MainComponent::onProjectLoaded(const juce::File& file)
 
     auto midi = projectState.exportToMidiFile();
     audioEngine.loadMidiData(midi);
+    audioEngine.getAudioTrackEngine().clearAllTracks();
+    if (fxChainPanel)
+        fxChainPanel->loadFromProjectState();
     syncTrackAudioFromProjectState();
 
     if (transportBar)
@@ -1656,6 +1667,140 @@ void MainComponent::onProjectLoaded(const juce::File& file)
 }
 
 //==============================================================================
+void MainComponent::hydrateAudioTracksFromProjectState(bool clearExisting)
+{
+    auto& audioTrackEngine = audioEngine.getAudioTrackEngine();
+    if (clearExisting)
+        audioTrackEngine.clearAllTracks();
+
+    auto mixerNode = appState.getProjectState().getMixerNode();
+    if (!mixerNode.isValid())
+        return;
+
+    auto projectFile = appState.getCurrentProjectFile();
+    auto projectDir = projectFile.existsAsFile() ? projectFile.getParentDirectory() : juce::File();
+
+    for (const auto& child : mixerNode)
+    {
+        if (!Project::ProjectState::isAudioTrack(child))
+            continue;
+
+        const int audioTrackId = (int)child.getProperty(Project::IDs::audioTrackId, -1);
+        if (audioTrackId <= 0)
+            continue;
+
+        mmg::AudioTrackConfig cfg;
+        cfg.trackId = audioTrackId;
+        cfg.name = child.getProperty(Project::IDs::name).toString();
+        cfg.volume = (float)(double)child.getProperty(Project::IDs::volume, 0.8f);
+        cfg.pan = (float)(double)child.getProperty(Project::IDs::pan, 0.0f);
+        cfg.muted = (bool)child.getProperty(Project::IDs::mute, false);
+        cfg.soloed = (bool)child.getProperty(Project::IDs::solo, false);
+        cfg.armed = (bool)child.getProperty(Project::IDs::armed, false);
+        cfg.inputTrimDb = (float)(double)child.getProperty(Project::IDs::inputTrimDb, 0.0f);
+        cfg.phaseInvert = (bool)child.getProperty(Project::IDs::phaseInvert, false);
+        cfg.hpfMode = static_cast<mmg::AudioHpfMode>((int)child.getProperty(Project::IDs::hpfMode, 0));
+        cfg.inputChannelIndex = (int)child.getProperty(Project::IDs::inputChannel, 0);
+        cfg.isStereoInput = (bool)child.getProperty(Project::IDs::stereoInput, false);
+        cfg.monitorMode = static_cast<mmg::AudioMonitorMode>((int)child.getProperty(Project::IDs::monitorMode, 1));
+        audioTrackEngine.addOrUpdateTrack(cfg);
+
+        auto clipsNode = child.getChildWithName(Project::IDs::AUDIO_CLIPS);
+        if (clipsNode.isValid())
+        {
+            for (const auto& clipNode : clipsNode)
+            {
+                if (!clipNode.hasType(Project::IDs::AUDIO_CLIP))
+                    continue;
+
+                mmg::AudioClipData clip;
+                clip.id = clipNode.getProperty(Project::IDs::clipId).toString();
+                clip.name = clipNode.getProperty(Project::IDs::name).toString();
+                juce::String pathStr = clipNode.getProperty(Project::IDs::path).toString();
+                if (pathStr.isNotEmpty() && !juce::File::isAbsolutePath(pathStr) && projectDir.isDirectory())
+                    pathStr = projectDir.getChildFile(pathStr).getFullPathName();
+                clip.filePath = pathStr;
+                clip.startBeats = (double)clipNode.getProperty(Project::IDs::startBeats, 0.0);
+                clip.recordedBpm = (double)clipNode.getProperty(Project::IDs::recordedBpm, 120.0);
+                clip.sourceOffsetSeconds = (double)clipNode.getProperty(Project::IDs::sourceOffsetSeconds, 0.0);
+                clip.durationSeconds = (double)clipNode.getProperty(Project::IDs::durationSeconds, 0.0);
+                clip.gainDb = (float)(double)clipNode.getProperty(Project::IDs::gainDb, 0.0f);
+                clip.fadeInSeconds = (double)clipNode.getProperty(Project::IDs::fadeInSeconds, 0.0);
+                clip.fadeOutSeconds = (double)clipNode.getProperty(Project::IDs::fadeOutSeconds, 0.0);
+                clip.muted = (bool)clipNode.getProperty(Project::IDs::clipMuted, false);
+                clip.colour = static_cast<uint32_t>((juce::int64)clipNode.getProperty(Project::IDs::colour, (juce::int64)0xff2ec4b6u));
+
+                audioTrackEngine.addClip(audioTrackId, clip, &audioEngine.getAudioFormatManager());
+            }
+        }
+
+        // Restore persisted per-track live FX insert chain into AudioTrackEngine
+        // (uses stable audio_track_<audioTrackId> with fallback to legacy positional track_<index>)
+        const int trackIdx = (int)child.getProperty(Project::IDs::index, -1);
+        const juce::String fxJson = appState.getProjectState().getAudioTrackFXChain(audioTrackId, trackIdx);
+        audioTrackEngine.setTrackFXChainFromJsonString(audioTrackId, fxJson);
+    }
+}
+
+void MainComponent::syncAllAudioTrackFxChainsToEngine()
+{
+    auto& ps = appState.getProjectState();
+    auto& audioTrackEngine = audioEngine.getAudioTrackEngine();
+    auto mixerNode = ps.getMixerNode();
+    if (!mixerNode.isValid())
+        return;
+
+    for (const auto& child : mixerNode)
+    {
+        if (!Project::ProjectState::isAudioTrack(child))
+            continue;
+
+        const int audioTrackId = (int)child.getProperty(Project::IDs::audioTrackId, -1);
+        const int trackIdx = (int)child.getProperty(Project::IDs::index, -1);
+        if (audioTrackId <= 0)
+            continue;
+
+        if (fxChainPanel != nullptr && fxChainPanel->hasChainEntryForAudioTrack(audioTrackId))
+        {
+            auto chain = fxChainPanel->getChainForAudioTrack(audioTrackId);
+            juce::Array<juce::var> chainArray;
+            for (const auto& fx : chain)
+                chainArray.add(fx.toJSON());
+            audioTrackEngine.setTrackFXChain(audioTrackId, juce::var(chainArray));
+        }
+        else
+        {
+            const juce::String fxJson = ps.getAudioTrackFXChain(audioTrackId, trackIdx);
+            audioTrackEngine.setTrackFXChainFromJsonString(audioTrackId, fxJson);
+        }
+    }
+}
+
+void MainComponent::openFxChainForTrack(int projectTrackIndex)
+{
+    if (!fxChainPanel)
+        return;
+
+    if (fxChainPoppedOut && fxChainWindow)
+    {
+        if (fxChainWindow->isVisible())
+            fxChainWindow->toFront(true);
+        else
+            fxChainWindow->present(920, 520, this);
+    }
+    else
+    {
+        bottomPanelVisible = true;
+        currentBottomTool = 2;
+        fxChainPanel->setVisible(true);
+        if (mixerComponent) mixerComponent->setVisible(false);
+        if (takeLanePanel) takeLanePanel->setVisible(false);
+        resized();
+    }
+
+    fxChainPanel->selectTrackTarget(projectTrackIndex);
+}
+
 void MainComponent::syncTrackAudioFromProjectState()
 {
     auto mixerNode = appState.getProjectState().getMixerNode();
@@ -1664,7 +1809,7 @@ void MainComponent::syncTrackAudioFromProjectState()
 
     for (const auto& child : mixerNode)
     {
-        if (!child.hasType(Project::IDs::TRACK))
+        if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
             continue;
 
         const int trackIndex = (int)child.getProperty(Project::IDs::index, 0);
@@ -1676,6 +1821,8 @@ void MainComponent::syncTrackAudioFromProjectState()
         juce::ScopedValueSetter<bool> guard(applyingGeneratedInstruments, true);
         trackInstrumentSelected(trackIndex, instrumentId);
     }
+
+    hydrateAudioTracksFromProjectState(false);
 }
 
 int MainComponent::resolveAudioTrackIndexForProjectTrack(int projectTrackIndex) const
@@ -1683,7 +1830,9 @@ int MainComponent::resolveAudioTrackIndexForProjectTrack(int projectTrackIndex) 
     if (projectTrackIndex < 0)
         return projectTrackIndex;
 
-    auto trackNode = const_cast<AppState&>(appState).getProjectState().getTrackNode(projectTrackIndex);
+    auto trackNode = appState.getProjectState().findTrackNode(projectTrackIndex);
+    if (Project::ProjectState::isAudioTrack(trackNode))
+        return -1;
     if (trackNode.isValid() && trackNode.hasProperty(Project::IDs::midiChannel))
         return (int)trackNode.getProperty(Project::IDs::midiChannel);
 
@@ -1692,8 +1841,8 @@ int MainComponent::resolveAudioTrackIndexForProjectTrack(int projectTrackIndex) 
 
 void MainComponent::applyDefaultSynthSettingsForTrackFromProjectState(int trackIndex)
 {
-    auto trackNode = appState.getProjectState().getTrackNode(trackIndex);
-    if (!trackNode.isValid())
+    auto trackNode = appState.getProjectState().findTrackNode(trackIndex);
+    if (!trackNode.isValid() || Project::ProjectState::isAudioTrack(trackNode))
         return;
 
     const int audioTrackIndex = resolveAudioTrackIndexForProjectTrack(trackIndex);
@@ -1779,7 +1928,7 @@ void MainComponent::applyGeneratedInstrumentSamples(const GenerationResult& resu
 
     for (const auto& child : mixerNode)
     {
-        if (!child.hasType(Project::IDs::TRACK))
+        if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
             continue;
 
         const int trackIndex = (int)child.getProperty(Project::IDs::index, 0);
@@ -1874,7 +2023,7 @@ void MainComponent::applyGeneratedInstrumentPatchSubset(const GenerationResult& 
     std::vector<EligibleDefaultSynthTrack> eligibleTracks;
     for (const auto& child : mixerNode)
     {
-        if (!child.hasType(Project::IDs::TRACK))
+        if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
             continue;
 
         const auto instrumentId = child.getProperty(Project::IDs::instrumentId).toString();
@@ -2071,6 +2220,9 @@ void MainComponent::setupBottomPanel()
             trackNames.add("Track " + juce::String(i + 1));
     }
     mixerComponent->setTracks(trackNames);
+    mixerComponent->onTrackFxRequested = [this](int trackIdx) {
+        openFxChainForTrack(trackIdx);
+    };
     addChildComponent(*mixerComponent);
     
     // Take Lane Panel - shown in bottom panel when triggered
@@ -2090,6 +2242,213 @@ void MainComponent::setupBottomPanel()
     // Request initial instrument data
     if (instrumentBrowser)
         instrumentBrowser->requestInstrumentData();
+}
+
+void MainComponent::statusMessageRequested(const juce::String& message, bool isError)
+{
+    currentStatus = message;
+    if (transportBar)
+        transportBar->showTransientStatus(message, isError ? AppColours::error : AppColours::primaryLight);
+    repaint();
+}
+
+void MainComponent::transportStopRequested()
+{
+    if (audioEngine.getAudioTrackEngine().isCountingIn() || pendingAudioRecordAfterCountIn)
+    {
+        audioEngine.getAudioTrackEngine().cancelCountIn();
+        pendingAudioRecordAfterCountIn = false;
+        currentStatus = "Count-In cancelled";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::textSecondary);
+        repaint();
+        return;
+    }
+
+    if (audioEngine.isAudioRecording())
+        stopAndCommitAudioRecording(false); // TransportComponent::stopClicked() stops audioEngine right after
+}
+
+void MainComponent::transportRecordRequested()
+{
+    toggleGlobalAudioRecord();
+}
+
+void MainComponent::transportClickToggled(bool enabled)
+{
+    currentStatus = enabled ? "Metronome Click ON" : "Metronome Click OFF";
+    repaint();
+}
+
+void MainComponent::transportCountInChanged(int bars)
+{
+    currentStatus = (bars > 0)
+        ? ("Count-In: " + juce::String(bars) + " Bar" + (bars > 1 ? "s" : ""))
+        : "Count-In: Off";
+    repaint();
+}
+
+void MainComponent::toggleGlobalAudioRecord()
+{
+    auto& ate = audioEngine.getAudioTrackEngine();
+
+    // 1. Pressing Rec during Count-In cancels Count-In cleanly
+    if (ate.isCountingIn() || pendingAudioRecordAfterCountIn)
+    {
+        ate.cancelCountIn();
+        pendingAudioRecordAfterCountIn = false;
+        currentStatus = "Count-In cancelled";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::textSecondary);
+        repaint();
+        return;
+    }
+
+    // 2. Pressing Rec while recording finishes & commits clips (stops transport for single-pass,
+    //    or punches out cleanly while continuing playback if punched in mid-play)
+    if (audioEngine.isAudioRecording())
+    {
+        stopAndCommitAudioRecording(audioRecordStartedFromStopped);
+        return;
+    }
+
+    // 3. Ensure at least one Audio Track is armed; if none armed, auto-arm currently selected Audio Track
+    auto& ps = appState.getProjectState();
+    if (!ate.hasAnyArmedTrack())
+    {
+        const int selIdx = visualizationPanel ? visualizationPanel->getSelectedTrackIndex() : -1;
+        if (selIdx >= 0 && ps.isTrackAudio(selIdx))
+        {
+            ps.setAudioTrackParam(selIdx, Project::IDs::armed, true);
+        }
+        else
+        {
+            const juce::String msg = "Arm an Audio Track [R] (or open 16-Pad Deck Rec) to record";
+            currentStatus = msg;
+            if (transportBar)
+                transportBar->showTransientStatus(msg, AppColours::warning);
+            repaint();
+            return;
+        }
+    }
+
+    // 4. Activate full-duplex audio input on demand with non-blocking error feedback
+    const int requiredInCh = ate.getRequiredInputChannelsForArmedTracks();
+    const juce::String inErr = audioEngine.ensureAudioInputOpen(requiredInCh, false);
+    if (inErr.isNotEmpty())
+    {
+        currentStatus = inErr;
+        if (transportBar)
+            transportBar->showTransientStatus(inErr, AppColours::error);
+        repaint();
+        return;
+    }
+
+    audioRecordStartedFromStopped = !audioEngine.isPlaying();
+
+    // 5. Run Count-In when configured and starting from stopped; punch-in immediately if already playing
+    const int ciBars = ate.getCountInBars();
+    if (ciBars > 0 && !audioEngine.isPlaying())
+    {
+        pendingAudioRecordAfterCountIn = true;
+        const double bpm = juce::jlimit(40.0, 240.0, (double)appState.getBPM());
+        ate.startCountIn(ciBars, bpm);
+        currentStatus = "Count-In (" + juce::String(ciBars) + " bar" + (ciBars > 1 ? "s" : "") + ")...";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::warning);
+        repaint();
+        return;
+    }
+
+    beginAudioRecordingNow();
+}
+
+void MainComponent::beginAudioRecordingNow()
+{
+    pendingAudioRecordAfterCountIn = false;
+
+    juce::File recordingsDir;
+    const auto projFile = appState.getCurrentProjectFile();
+    if (projFile.existsAsFile())
+    {
+        recordingsDir = projFile.getParentDirectory()
+                            .getChildFile(projFile.getFileNameWithoutExtension() + "_files")
+                            .getChildFile("audio")
+                            .getChildFile("recordings");
+    }
+
+    if (!audioEngine.startAudioRecording(recordingsDir))
+    {
+        const auto err = audioEngine.getLastAudioInputError();
+        currentStatus = err.isNotEmpty() ? err : "Could not start Audio Track recording";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::error);
+        repaint();
+        return;
+    }
+
+    currentStatus = "Recording Audio Track(s)...";
+    if (transportBar)
+        transportBar->showTransientStatus(currentStatus, AppColours::error);
+    repaint();
+}
+
+void MainComponent::stopAndCommitAudioRecording(bool stopTransport)
+{
+    pendingAudioRecordAfterCountIn = false;
+    audioEngine.getAudioTrackEngine().cancelCountIn();
+
+    auto createdClips = audioEngine.stopAudioRecording(true);
+    if (stopTransport && audioEngine.isPlaying())
+        audioEngine.stop();
+
+    if (!createdClips.empty())
+    {
+        auto& ps = appState.getProjectState();
+        ps.getUndoManager().beginNewTransaction("Record Audio Take");
+
+        int committed = 0;
+        for (const auto& [audioTrackId, clip] : createdClips)
+        {
+            auto trackNode = ps.getAudioTrackNodeByAudioId(audioTrackId);
+            if (!trackNode.isValid())
+                continue;
+            const int trackIdx = (int)trackNode.getProperty(Project::IDs::index, -1);
+            if (trackIdx < 0)
+                continue;
+
+            ps.addAudioClip(trackIdx,
+                            clip.id,
+                            clip.name,
+                            clip.filePath,
+                            clip.startBeats,
+                            clip.recordedBpm,
+                            clip.sourceOffsetSeconds,
+                            clip.durationSeconds,
+                            clip.gainDb,
+                            clip.fadeInSeconds,
+                            clip.fadeOutSeconds,
+                            clip.muted,
+                            clip.colour,
+                            /*beginTransaction=*/false);
+            ++committed;
+        }
+
+        currentStatus = "Recorded " + juce::String(committed) + " audio clip" + (committed != 1 ? "s" : "");
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::success);
+        if (visualizationPanel)
+            visualizationPanel->refreshArrangementView();
+    }
+    else
+    {
+        currentStatus = "Recording stopped (no audio captured)";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::textSecondary);
+    }
+
+    audioRecordStartedFromStopped = false;
+    repaint();
 }
 
 void MainComponent::transportBPMChanged(int newBPM)
@@ -2114,6 +2473,111 @@ void MainComponent::toolsMenuItemSelected(int itemId)
 void MainComponent::transportSaveRequested(bool forceSaveAs, bool exportMidiOnly)
 {
     promptSaveProject(forceSaveAs, exportMidiOnly);
+}
+
+void MainComponent::transportExportMixWavRequested()
+{
+    promptExportMixWav();
+}
+
+void MainComponent::promptExportMixWav()
+{
+    if (mixExportInProgress.load())
+    {
+        currentStatus = "Mixdown WAV export already in progress...";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::warning);
+        repaint();
+        return;
+    }
+
+    if (audioEngine.isAudioRecording() || audioEngine.getAudioTrackEngine().isCountingIn())
+    {
+        currentStatus = "Stop audio recording before exporting Mix WAV.";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::warning);
+        repaint();
+        return;
+    }
+
+    if (!audioEngine.hasPlayableContent() || audioEngine.getTotalDuration() <= 0.0001)
+    {
+        currentStatus = "Nothing to export - generate, load, or record audio first.";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::error);
+        repaint();
+        return;
+    }
+
+    juce::File suggestedDir = appState.getDefaultSaveDirectory();
+    juce::String projectName = appState.getCurrentProjectFile().existsAsFile()
+        ? appState.getCurrentProjectFile().getFileNameWithoutExtension()
+        : ("apollo_session_" + juce::Time::getCurrentTime().formatted("%Y%m%d_%H%M%S"));
+    juce::File initialTarget = suggestedDir.getChildFile(projectName + "_mix.wav");
+
+    exportMixWavChooser = std::make_unique<juce::FileChooser>(
+        "Export Mix WAV (24-bit Stereo)...",
+        initialTarget,
+        "*.wav");
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    auto chooserFlags = juce::FileBrowserComponent::saveMode
+                      | juce::FileBrowserComponent::canSelectFiles
+                      | juce::FileBrowserComponent::warnAboutOverwriting;
+
+    exportMixWavChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
+
+        auto chosen = fc.getResult();
+        if (chosen == juce::File())
+            return;
+
+        if (!chosen.hasFileExtension(".wav"))
+            chosen = chosen.withFileExtension(".wav");
+
+        if (safeThis->mixExportInProgress.exchange(true))
+            return;
+
+        const double sr = safeThis->audioEngine.getSampleRate() > 0.0
+            ? safeThis->audioEngine.getSampleRate()
+            : 44100.0;
+
+        safeThis->currentStatus = "Exporting 24-bit Mix WAV: " + chosen.getFileName() + "...";
+        if (safeThis->transportBar)
+            safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::primary);
+        safeThis->repaint();
+
+        if (safeThis->mixExportThread.joinable())
+            safeThis->mixExportThread.join();
+
+        mmg::AudioEngine* enginePtr = &safeThis->audioEngine;
+        safeThis->mixExportThread = std::thread([safeThis, enginePtr, chosen, sr]() {
+            const bool ok = enginePtr->renderToWavFile(chosen, sr, 24);
+
+            juce::MessageManager::callAsync([safeThis, chosen, ok]() {
+                if (safeThis == nullptr)
+                    return;
+
+                safeThis->mixExportInProgress.store(false);
+                if (ok)
+                {
+                    safeThis->currentStatus = "Exported 24-bit Mix WAV: " + chosen.getFileName();
+                    if (safeThis->transportBar)
+                        safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::success);
+                    if (safeThis->visualizationPanel)
+                        safeThis->visualizationPanel->refreshRecentFiles();
+                }
+                else
+                {
+                    safeThis->currentStatus = "Failed to export Mix WAV: " + chosen.getFileName();
+                    if (safeThis->transportBar)
+                        safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::error);
+                }
+                safeThis->repaint();
+            });
+        });
+    });
 }
 
 void MainComponent::transportOpenFileRequested(const juce::File& file)
@@ -3100,7 +3564,7 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
             auto mixerNode = appState.getProjectState().getMixerNode();
             for (const auto& child : mixerNode)
             {
-                if (!child.hasType(Project::IDs::TRACK))
+                if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
                     continue;
                 TrackMixSnapshot snap;
                 snap.volume = (float)(double)child.getProperty(Project::IDs::volume, 0.8f);
@@ -3146,7 +3610,7 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                         size_t idx = 0;
                         for (auto child : mixerNode)
                         {
-                            if (!child.hasType(Project::IDs::TRACK))
+                            if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
                                 continue;
                             const auto nameKey = child.getProperty(Project::IDs::name).toString().trim().toLowerCase();
                             const TrackMixSnapshot* match = nullptr;
@@ -3639,7 +4103,7 @@ void MainComponent::generateRequested(const juce::String& prompt)
         
         for (const auto& child : mixerNode)
         {
-            if (child.hasType(Project::IDs::TRACK))
+            if (child.hasType(Project::IDs::TRACK) && !Project::ProjectState::isAudioTrack(child))
             {
                 juce::String instrumentPath = child.getProperty(Project::IDs::path).toString();
                 if (instrumentPath.isNotEmpty())
@@ -4024,7 +4488,7 @@ void MainComponent::regenerateRequested(int startBar, int endBar, const juce::St
         auto mixerNode = appState.getProjectState().getMixerNode();
         for (const auto& child : mixerNode)
         {
-            if (child.hasType(Project::IDs::TRACK))
+            if (child.hasType(Project::IDs::TRACK) && !Project::ProjectState::isAudioTrack(child))
             {
                 addUniqueInstPath(child.getProperty(Project::IDs::path).toString());
                 const auto instId = child.getProperty(Project::IDs::instrumentId).toString();
@@ -4165,6 +4629,9 @@ void MainComponent::separateStemsRequested(const juce::File& file)
 
 void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& instrumentId)
 {
+    if (appState.getProjectState().isTrackAudio(trackIndex))
+        return;
+
     const int audioTrackIndex = resolveAudioTrackIndexForProjectTrack(trackIndex);
     const bool isUserAction = !applyingGeneratedInstruments && !suppressProjectMidiSync;
     DBG("MainComponent: Track " << trackIndex << " (MIDI ch " << audioTrackIndex << ") instrument selected: " << instrumentId);
@@ -4299,6 +4766,9 @@ void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& 
 
 void MainComponent::trackLoadSF2Requested(int trackIndex)
 {
+    if (appState.getProjectState().isTrackAudio(trackIndex))
+        return;
+
     const int audioTrackIndex = resolveAudioTrackIndexForProjectTrack(trackIndex);
     DBG("MainComponent: Track " << trackIndex << " (MIDI ch " << audioTrackIndex << ") load SF2 requested");
     
@@ -4349,6 +4819,9 @@ void MainComponent::trackLoadSF2Requested(int trackIndex)
 
 void MainComponent::trackLoadSFZRequested(int trackIndex)
 {
+    if (appState.getProjectState().isTrackAudio(trackIndex))
+        return;
+
     const int audioTrackIndex = resolveAudioTrackIndexForProjectTrack(trackIndex);
     DBG("MainComponent: Track " << trackIndex << " (MIDI ch " << audioTrackIndex << ") load SFZ requested");
     
@@ -4603,12 +5076,10 @@ void MainComponent::fxChainChanged(FXChainPanel* panel)
     if (panel == nullptr) return;
     
     DBG("FX chain updated");
-    currentStatus = "FX chain updated for backend render parity only; live MIDI preview stays dry/unmastered";
     
-    // Apply FX chain to real-time MixerGraph
+    // Apply bus FX chains to real-time MixerGraph
     auto& mixerGraph = audioEngine.getMixerGraph();
     
-    // Get chains for each bus and apply to MixerGraph
     juce::StringArray buses = { "master", "drums", "bass", "melodic" };
     for (const auto& bus : buses)
     {
@@ -4623,6 +5094,14 @@ void MainComponent::fxChainChanged(FXChainPanel* panel)
         
         mixerGraph.setFXChainForBus(bus, juce::var(chainArray));
     }
+
+    // Forward per-track live FX insert chains to AudioTrackEngine (real-time vocal/audio FX)
+    syncAllAudioTrackFxChainsToEngine();
+
+    const bool hasAudioTracks = audioEngine.getAudioTrackEngine().getNumTracks() > 0;
+    currentStatus = hasAudioTracks
+        ? "Live Audio Track FX inserts updated (bus FX synced for backend render)"
+        : "FX chain updated for backend render parity; live Audio Track inserts active when Audio Tracks exist";
     
     // Also send to Python backend for offline render parity
     if (oscBridge && oscBridge->isConnected())
@@ -4633,6 +5112,11 @@ void MainComponent::fxChainChanged(FXChainPanel* panel)
     }
     
     repaint();
+}
+
+void MainComponent::trackOpenFxChainRequested(int trackIndex)
+{
+    openFxChainForTrack(trackIndex);
 }
 
 void MainComponent::fxChainPopOutRequested(bool shouldPopOut)
@@ -5078,7 +5562,7 @@ int MainComponent::resolveTrackIndexForName(const juce::String& trackName)
     {
         for (auto child : mixerNode)
         {
-            if (!child.hasType(Project::IDs::TRACK))
+            if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
                 continue;
             auto n = child.getProperty(Project::IDs::name).toString().trim().toLowerCase();
             if (n.isNotEmpty() && n == nameLower)
@@ -5138,6 +5622,45 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
 {
     if (tree.hasType(Project::IDs::TRACK))
     {
+        if (Project::ProjectState::isAudioTrack(tree))
+        {
+            // Route Audio Track parameters directly to AudioTrackEngine — NEVER touch MIDI tracks
+            // and NEVER auto-switch Master WAV into Live MIDI Mix!
+            const int audioTrackId = (int)tree.getProperty(Project::IDs::audioTrackId, -1);
+            if (audioTrackId > 0)
+            {
+                auto& ate = audioEngine.getAudioTrackEngine();
+                if (!ate.hasTrack(audioTrackId))
+                    hydrateAudioTracksFromProjectState(false);
+
+                if (property == Project::IDs::volume)
+                    ate.setTrackVolume(audioTrackId, (float)(double)tree.getProperty(property));
+                else if (property == Project::IDs::pan)
+                    ate.setTrackPan(audioTrackId, (float)(double)tree.getProperty(property));
+                else if (property == Project::IDs::mute)
+                    ate.setTrackMute(audioTrackId, (bool)tree.getProperty(property));
+                else if (property == Project::IDs::solo)
+                    ate.setTrackSolo(audioTrackId, (bool)tree.getProperty(property));
+                else if (property == Project::IDs::name)
+                    ate.setTrackName(audioTrackId, tree.getProperty(property).toString());
+                else if (property == Project::IDs::armed)
+                    ate.setTrackArmed(audioTrackId, (bool)tree.getProperty(property));
+                else if (property == Project::IDs::inputTrimDb)
+                    ate.setTrackInputTrimDb(audioTrackId, (float)(double)tree.getProperty(property));
+                else if (property == Project::IDs::phaseInvert)
+                    ate.setTrackPhaseInvert(audioTrackId, (bool)tree.getProperty(property));
+                else if (property == Project::IDs::hpfMode)
+                    ate.setTrackHpfMode(audioTrackId, static_cast<mmg::AudioHpfMode>((int)tree.getProperty(property)));
+                else if (property == Project::IDs::inputChannel || property == Project::IDs::stereoInput)
+                    ate.setTrackInputChannel(audioTrackId,
+                                             (int)tree.getProperty(Project::IDs::inputChannel, 0),
+                                             (bool)tree.getProperty(Project::IDs::stereoInput, false));
+                else if (property == Project::IDs::monitorMode)
+                    ate.setTrackMonitorMode(audioTrackId, static_cast<mmg::AudioMonitorMode>((int)tree.getProperty(property)));
+            }
+            return;
+        }
+
         const bool isMixProp = (property == Project::IDs::volume
                              || property == Project::IDs::pan
                              || property == Project::IDs::mute
@@ -5164,7 +5687,7 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
             }
 
             // Option A: Auto-switch from stereo Master WAV to live per-track MIDI mix
-            // when the user edits a track's Vol / Pan / Mute / Solo so controls are heard live.
+            // when the user edits a MIDI track's Vol / Pan / Mute / Solo so controls are heard live.
             if (!suppressProjectMidiSync
                 && audioEngine.hasAudioFileLoaded()
                 && audioEngine.hasMidiLoaded()
@@ -5173,6 +5696,43 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
                 audioEngine.setPreferLiveTracksMix(true);
                 currentStatus = "Live Mix active (per-track Vol / Pan / M / S enabled; click Master WAV to A/B)";
                 repaint();
+            }
+        }
+    }
+    else if (tree.hasType(Project::IDs::AUDIO_CLIP))
+    {
+        auto clipsParent = tree.getParent();
+        auto trackParent = clipsParent.isValid() ? clipsParent.getParent() : juce::ValueTree();
+        if (Project::ProjectState::isAudioTrack(trackParent))
+        {
+            const int audioTrackId = (int)trackParent.getProperty(Project::IDs::audioTrackId, -1);
+            if (audioTrackId > 0)
+            {
+                mmg::AudioClipData clip;
+                clip.id = tree.getProperty(Project::IDs::clipId).toString();
+                clip.name = tree.getProperty(Project::IDs::name).toString();
+                juce::String pathStr = tree.getProperty(Project::IDs::path).toString();
+                if (pathStr.isNotEmpty() && !juce::File::isAbsolutePath(pathStr))
+                {
+                    auto projectFile = appState.getCurrentProjectFile();
+                    if (projectFile != juce::File())
+                    {
+                        auto projectDir = projectFile.getParentDirectory();
+                        if (projectDir.isDirectory())
+                            pathStr = projectDir.getChildFile(pathStr).getFullPathName();
+                    }
+                }
+                clip.filePath = pathStr;
+                clip.startBeats = (double)tree.getProperty(Project::IDs::startBeats, 0.0);
+                clip.recordedBpm = (double)tree.getProperty(Project::IDs::recordedBpm, 120.0);
+                clip.sourceOffsetSeconds = (double)tree.getProperty(Project::IDs::sourceOffsetSeconds, 0.0);
+                clip.durationSeconds = (double)tree.getProperty(Project::IDs::durationSeconds, 0.0);
+                clip.gainDb = (float)(double)tree.getProperty(Project::IDs::gainDb, 0.0f);
+                clip.fadeInSeconds = (double)tree.getProperty(Project::IDs::fadeInSeconds, 0.0);
+                clip.fadeOutSeconds = (double)tree.getProperty(Project::IDs::fadeOutSeconds, 0.0);
+                clip.muted = (bool)tree.getProperty(Project::IDs::clipMuted, false);
+                clip.colour = static_cast<uint32_t>((juce::int64)tree.getProperty(Project::IDs::colour, (juce::int64)0xff2ec4b6u));
+                audioEngine.getAudioTrackEngine().updateClip(audioTrackId, clip);
             }
         }
     }
@@ -5206,16 +5766,43 @@ void MainComponent::scheduleProjectMidiSync()
 
 void MainComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::ValueTree& child)
 {
-    juce::ignoreUnused(parent);
     if (child.hasType(Project::IDs::NOTE))
+    {
         scheduleProjectMidiSync();
+    }
+    else if (Project::ProjectState::isAudioTrack(child)
+             || child.hasType(Project::IDs::AUDIO_CLIP)
+             || child.hasType(Project::IDs::MIXER))
+    {
+        juce::ignoreUnused(parent);
+        hydrateAudioTracksFromProjectState(false);
+    }
 }
 
 void MainComponent::valueTreeChildRemoved(juce::ValueTree& parent, juce::ValueTree& child, int index)
 {
-    juce::ignoreUnused(parent, index);
+    juce::ignoreUnused(index);
     if (child.hasType(Project::IDs::NOTE))
+    {
         scheduleProjectMidiSync();
+    }
+    else if (Project::ProjectState::isAudioTrack(child))
+    {
+        const int audioTrackId = (int)child.getProperty(Project::IDs::audioTrackId, -1);
+        if (audioTrackId > 0)
+            audioEngine.getAudioTrackEngine().removeTrack(audioTrackId);
+    }
+    else if (child.hasType(Project::IDs::AUDIO_CLIP) && parent.hasType(Project::IDs::AUDIO_CLIPS))
+    {
+        auto trackParent = parent.getParent();
+        if (Project::ProjectState::isAudioTrack(trackParent))
+        {
+            const int audioTrackId = (int)trackParent.getProperty(Project::IDs::audioTrackId, -1);
+            const juce::String clipId = child.getProperty(Project::IDs::clipId).toString();
+            if (audioTrackId > 0 && clipId.isNotEmpty())
+                audioEngine.getAudioTrackEngine().removeClip(audioTrackId, clipId);
+        }
+    }
 }
 
 //==============================================================================
@@ -5422,6 +6009,16 @@ void MainComponent::pollJsonRpcStatus()
 //==============================================================================
 void MainComponent::timerCallback()
 {
+    // 1. Check Count-In completion (30 Hz -> launches audio recording cleanly on downbeat)
+    auto& ate = audioEngine.getAudioTrackEngine();
+    if (pendingAudioRecordAfterCountIn && ate.consumeCountInFinishedFlag())
+    {
+        beginAudioRecordingNow();
+    }
+
+    // 2. Collect retired AudioTrackEngine buffers safely on the message thread
+    ate.collectRetiredAssets();
+
     // Delayed OSC setup on first timer call
     static bool expansionsScanned = false;
     
@@ -5445,10 +6042,11 @@ void MainComponent::timerCallback()
         expansionsScanned = true;
     }
     
-    // Periodic health check
-    if (!oscBridge->isConnected())
+    // Periodic health check (throttled to ~500 ms so 30 Hz timer never spams OSC connects)
+    const auto nowMs = juce::Time::currentTimeMillis();
+    if (!oscBridge->isConnected() && (nowMs - lastOscReconnectAttemptMs >= 500))
     {
-        // Try to reconnect
+        lastOscReconnectAttemptMs = nowMs;
         oscBridge->connect();
     }
 
@@ -5457,7 +6055,6 @@ void MainComponent::timerCallback()
     if ((generationStatus == GenerationStatus::RequestSent || generationStatus == GenerationStatus::Acknowledged)
         && generationTaskId.isNotEmpty())
     {
-        const auto nowMs = juce::Time::currentTimeMillis();
         if (!jsonRpcPollInFlight && (lastJsonRpcPollMs == 0 || nowMs - lastJsonRpcPollMs >= jsonRpcPollIntervalMs))
             pollJsonRpcStatus();
     }
@@ -5500,9 +6097,22 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
     // Transport Controls (DAW-standard shortcuts)
     // ==========================================================================
     
-    // Space: Toggle Play/Pause
+    // Space: Toggle Play/Pause (or stop & commit active Audio Track recording / cancel Count-In)
     if (key.isKeyCode(juce::KeyPress::spaceKey))
     {
+        if (audioEngine.getAudioTrackEngine().isCountingIn() || pendingAudioRecordAfterCountIn)
+        {
+            audioEngine.getAudioTrackEngine().cancelCountIn();
+            pendingAudioRecordAfterCountIn = false;
+            currentStatus = "Count-In cancelled";
+            repaint();
+            return true;
+        }
+        if (audioEngine.isAudioRecording())
+        {
+            stopAndCommitAudioRecording(true);
+            return true;
+        }
         if (audioEngine.isPlaying())
             audioEngine.pause();
         else
@@ -5569,12 +6179,46 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
         return true;
     }
     
+    // R: Global Audio Track Record toggle (guarded above against TextEditor & MPC QWERTY pad keys)
+    if ((key.getKeyCode() == 'R' || key.getKeyCode() == 'r')
+        && !key.getModifiers().isCommandDown() && !key.getModifiers().isAltDown())
+    {
+        toggleGlobalAudioRecord();
+        return true;
+    }
+
+    // C: Metronome Click toggle
+    if ((key.getKeyCode() == 'C' || key.getKeyCode() == 'c')
+        && !key.getModifiers().isCommandDown() && !key.getModifiers().isAltDown())
+    {
+        auto& ate = audioEngine.getAudioTrackEngine();
+        const bool nextClick = !ate.isClickEnabled();
+        ate.setClickEnabled(nextClick);
+        currentStatus = nextClick ? "Metronome Click ON" : "Metronome Click OFF";
+        if (transportBar)
+        {
+            transportBar->syncClickAndCountInFromEngine();
+            transportBar->showTransientStatus(currentStatus, AppColours::primaryLight);
+        }
+        repaint();
+        return true;
+    }
+
     // L: Toggle loop on/off
     if (key.isKeyCode('l') && !key.getModifiers().isCommandDown())
     {
         bool currentLooping = audioEngine.isLooping();
         audioEngine.setLooping(!currentLooping);
         currentStatus = audioEngine.isLooping() ? "Loop ON" : "Loop OFF";
+        return true;
+    }
+
+    // Delete/Backspace: Delete selected Audio Clip first if one is selected in Arrange View
+    if ((key.isKeyCode(juce::KeyPress::deleteKey) || key.isKeyCode(juce::KeyPress::backspaceKey))
+        && visualizationPanel && visualizationPanel->deleteSelectedAudioClip())
+    {
+        currentStatus = "Deleted audio clip";
+        repaint();
         return true;
     }
     
@@ -5685,9 +6329,22 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
         return true;
     }
     
-    // Escape: Stop playback or cancel generation
+    // Escape: Stop playback / recording or cancel count-in
     if (key.isKeyCode(juce::KeyPress::escapeKey))
     {
+        if (audioEngine.getAudioTrackEngine().isCountingIn() || pendingAudioRecordAfterCountIn)
+        {
+            audioEngine.getAudioTrackEngine().cancelCountIn();
+            pendingAudioRecordAfterCountIn = false;
+            currentStatus = "Count-In cancelled";
+            repaint();
+            return true;
+        }
+        if (audioEngine.isAudioRecording())
+        {
+            stopAndCommitAudioRecording(true);
+            return true;
+        }
         if (audioEngine.isPlaying())
         {
             audioEngine.stop();

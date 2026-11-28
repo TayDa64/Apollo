@@ -26,22 +26,30 @@ namespace UI
         void updateLevel(float level);
         
         void setName(const juce::String& newName);
+        void setIsAudioTrack(bool isAudio);
+        bool isAudioTrack() const { return audioTrack; }
+        void setInstrumentLabel(const juce::String& text);
         
         void setSelected(bool selected);
         bool isSelected() const { return selected; }
         
         std::function<void()> onSelectionChange;
+        std::function<void()> onFxClicked;
 
     private:
         juce::Label nameLabel;
+        juce::Label instrumentLabel;
         juce::Slider volumeSlider;
         juce::Slider panSlider;
         juce::Slider widthSlider;
+        juce::TextButton fxButton { "FX" };
         juce::ToggleButton muteButton;
         juce::ToggleButton soloButton;
         LevelMeter levelMeter;
         
         bool selected = false;
+        bool audioTrack = false;
+        juce::Rectangle<int> audioBadgeBounds;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ChannelStrip)
     };

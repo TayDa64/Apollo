@@ -1299,6 +1299,12 @@ FXChainPanel::FXChainPanel()
     activeTargetBadge.setColour(juce::Label::textColourId, AppColours::primaryLight);
     activeTargetBadge.setJustificationType(juce::Justification::centredLeft);
     addAndMakeVisible(activeTargetBadge);
+
+    vocalChainButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF1976D2));
+    vocalChainButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+    vocalChainButton.setTooltip("1-click Studio Vocal Chain (Presence EQ -> Vocal Comp -> Subtle Plate Reverb) on the active track/bus");
+    vocalChainButton.onClick = [this]() { applyVocalChainToActiveTarget(); };
+    addAndMakeVisible(vocalChainButton);
     
     presetComboBox.setTextWhenNothingSelected("Genre Preset...");
     presetComboBox.onChange = [this]() {
@@ -1390,22 +1396,26 @@ void FXChainPanel::resized()
 
     // Header Bar (42 px)
     auto header = bounds.removeFromTop(42).reduced(10, 7);
-    titleLabel.setBounds(header.removeFromLeft(82));
+    titleLabel.setBounds(header.removeFromLeft(78));
     header.removeFromLeft(6);
 
-    popOutButton.setBounds(header.removeFromRight(68));
+    const bool narrow = (getWidth() < 660);
+    popOutButton.setBounds(header.removeFromRight(narrow ? 56 : 68));
+    header.removeFromRight(4);
+    resetButton.setBounds(header.removeFromRight(narrow ? 44 : 52));
+    header.removeFromRight(4);
+    pasteButton.setBounds(header.removeFromRight(narrow ? 44 : 52));
+    header.removeFromRight(4);
+    copyButton.setBounds(header.removeFromRight(narrow ? 42 : 50));
     header.removeFromRight(6);
-    resetButton.setBounds(header.removeFromRight(52));
-    header.removeFromRight(4);
-    pasteButton.setBounds(header.removeFromRight(52));
-    header.removeFromRight(4);
-    copyButton.setBounds(header.removeFromRight(50));
-    header.removeFromRight(8);
 
-    const int presetW = juce::jlimit(110, 155, header.getWidth() / 2);
+    const int presetW = juce::jlimit(narrow ? 84 : 104, 145, header.getWidth() / 3);
     presetComboBox.setBounds(header.removeFromRight(presetW));
-    header.removeFromRight(8);
-    activeTargetBadge.setBounds(header);
+    header.removeFromRight(5);
+    const int vocalW = narrow ? 74 : 84;
+    vocalChainButton.setBounds(header.removeFromRight(juce::jmin(vocalW, juce::jmax(0, header.getWidth()))));
+    header.removeFromRight(6);
+    activeTargetBadge.setBounds(header.getWidth() > 24 ? header : juce::Rectangle<int>());
 
     // Body: Left Bus/Track Selector + Right Rack & Inspector
     const int sidebarW = juce::jlimit(148, 196, getWidth() / 5);
@@ -1434,7 +1444,11 @@ juce::String FXChainPanel::displayTitleForTarget(const juce::String& targetKey) 
     for (const auto& t : trackEntries)
     {
         if (t.key == targetKey)
+        {
+            if (t.isAudioTrack)
+                return "Audio Track " + juce::String(t.index + 1) + ": " + t.name + " (LIVE FX)";
             return "Track " + juce::String(t.index + 1) + ": " + t.name;
+        }
     }
     return targetKey;
 }
@@ -1487,7 +1501,10 @@ void FXChainPanel::rebuildSidebarTargets()
     else
     {
         for (const auto& t : trackEntries)
-            addTargetRow(t.key, juce::String(t.index + 1) + ". " + t.name, t.colour);
+        {
+            const juce::String prefix = t.isAudioTrack ? "[AUD] " : (juce::String(t.index + 1) + ". ");
+            addTargetRow(t.key, prefix + t.name, t.colour);
+        }
     }
 
     sidebarContainer.setSize(rowW, juce::jmax(sidebarViewport.getHeight(), y + 6));
@@ -1522,6 +1539,18 @@ void FXChainPanel::syncActiveStripToStorage()
     chainsByTarget[activeTargetKey] = activeStrip.getChain();
 }
 
+bool FXChainPanel::isTargetKeyValid(const juce::String& targetKey) const
+{
+    if (targetKey == "master" || targetKey == "drums" || targetKey == "bass" || targetKey == "melodic")
+        return true;
+    for (const auto& t : trackEntries)
+    {
+        if (t.key == targetKey)
+            return true;
+    }
+    return false;
+}
+
 void FXChainPanel::refreshTracksFromProjectState()
 {
     trackEntries.clear();
@@ -1542,15 +1571,19 @@ void FXChainPanel::refreshTracksFromProjectState()
 
             TrackEntry entry;
             entry.index = trackIdx;
-            entry.key = "track_" + juce::String(trackIdx);
+            entry.isAudioTrack = Project::ProjectState::isAudioTrack(child);
+            entry.audioTrackId = entry.isAudioTrack ? (int)child.getProperty(Project::IDs::audioTrackId, -1) : -1;
+            entry.key = Project::ProjectState::getTrackFxBusKey(child);
             entry.name = name;
-            entry.colour = trackPaletteColour(trackIdx);
+            entry.colour = entry.isAudioTrack ? juce::Colour(0xFF2196F3) : trackPaletteColour(trackIdx);
             trackEntries.push_back(entry);
 
             // Hydrate saved per-track FX chain if present and not yet loaded
             if (chainsByTarget.find(entry.key) == chainsByTarget.end())
             {
-                auto savedJson = projectState->getFXChainForBus(entry.key);
+                const juce::String savedJson = entry.isAudioTrack
+                    ? projectState->getAudioTrackFXChain(entry.audioTrackId, trackIdx)
+                    : projectState->getFXChainForBus(entry.key);
                 auto parsed = juce::JSON::parse(savedJson);
                 juce::Array<FXUnit> loaded;
                 if (auto* arr = parsed.getArray())
@@ -1562,7 +1595,83 @@ void FXChainPanel::refreshTracksFromProjectState()
         }
     }
 
+    if (!isTargetKeyValid(activeTargetKey))
+    {
+        selectTarget("master");
+        return;
+    }
+
+    activeTargetBadge.setText(displayTitleForTarget(activeTargetKey), juce::dontSendNotification);
     rebuildSidebarTargets();
+}
+
+juce::Array<FXUnit> FXChainPanel::makeVocalChainPreset()
+{
+    juce::Array<FXUnit> chain;
+
+    // 1. Presence & Low-Cut Vocal EQ
+    FXUnit eq;
+    eq.id = juce::Uuid().toString();
+    eq.type = "eq";
+    eq.displayName = "Vocal EQ";
+    eq.enabled = true;
+    eq.parameters["low_gain"]  = -3.0f;
+    eq.parameters["mid_gain"]  =  1.5f;
+    eq.parameters["high_gain"] =  3.0f;
+    eq.parameters["low_freq"]  = 160.0f;
+    eq.parameters["high_freq"] = 5000.0f;
+    chain.add(eq);
+
+    // 2. Smooth Vocal Compressor
+    FXUnit comp;
+    comp.id = juce::Uuid().toString();
+    comp.type = "compressor";
+    comp.displayName = "Vocal Comp";
+    comp.enabled = true;
+    comp.parameters["threshold"] = -18.0f;
+    comp.parameters["ratio"]     =   3.5f;
+    comp.parameters["attack"]    =   8.0f;
+    comp.parameters["release"]   = 120.0f;
+    comp.parameters["makeup"]    =   2.5f;
+    chain.add(comp);
+
+    // 3. Subtle Vocal Plate / Room Reverb
+    FXUnit rev;
+    rev.id = juce::Uuid().toString();
+    rev.type = "reverb";
+    rev.displayName = "Vocal Plate";
+    rev.enabled = true;
+    rev.parameters["room_size"] =  0.45f;
+    rev.parameters["decay"]     =  1.6f;
+    rev.parameters["damping"]   =  0.55f;
+    rev.parameters["mix"]       =  0.20f;
+    rev.parameters["pre_delay"] = 18.0f;
+    chain.add(rev);
+
+    return chain;
+}
+
+void FXChainPanel::applyVocalChainToActiveTarget()
+{
+    chainsByTarget[activeTargetKey] = makeVocalChainPreset();
+    selectTarget(activeTargetKey);
+    saveTargetToProjectState(activeTargetKey);
+    listeners.call([this](Listener& l) { l.fxChainChanged(this); });
+}
+
+void FXChainPanel::selectTrackTarget(int trackIndex)
+{
+    refreshTracksFromProjectState();
+    const int clampedIdx = juce::jmax(0, trackIndex);
+    for (const auto& t : trackEntries)
+    {
+        if (t.index == clampedIdx)
+        {
+            selectTarget(t.key);
+            return;
+        }
+    }
+    selectTarget("track_" + juce::String(clampedIdx));
 }
 
 //==============================================================================
@@ -1604,6 +1713,11 @@ void FXChainPanel::loadFromGenre(const juce::String& genreId, const juce::var& f
 
 void FXChainPanel::loadPreset(const juce::String& presetName)
 {
+    if (presetName == "vocal_chain")
+    {
+        applyVocalChainToActiveTarget();
+        return;
+    }
     applyGenrePreset(presetName);
 }
 
@@ -1613,7 +1727,7 @@ void FXChainPanel::resetToDefault()
     activeStrip.clearChain();
     parameterPanel.clearFXUnit();
     rebuildSidebarTargets();
-    saveToProjectState();
+    saveTargetToProjectState(activeTargetKey);
     listeners.call([this](Listener& l) { l.fxChainChanged(this); });
 }
 
@@ -1655,6 +1769,12 @@ void FXChainPanel::pasteChainFromClipboard()
             chainsByTarget["track_" + prop.name.toString()] = parseFXChain(prop.value);
     }
 
+    if (auto* audioTracksObj = parsed.getProperty("audio_tracks", juce::var()).getDynamicObject())
+    {
+        for (const auto& prop : audioTracksObj->getProperties())
+            chainsByTarget["audio_track_" + prop.name.toString()] = parseFXChain(prop.value);
+    }
+
     selectTarget(activeTargetKey);
     saveToProjectState();
     listeners.call([this](Listener& l) { l.fxChainChanged(this); });
@@ -1673,6 +1793,20 @@ juce::Array<FXUnit> FXChainPanel::getChainForTrack(int trackIndex) const
     return getChainForBus("track_" + juce::String(trackIndex));
 }
 
+juce::Array<FXUnit> FXChainPanel::getChainForAudioTrack(int audioTrackId) const
+{
+    if (audioTrackId <= 0)
+        return {};
+    return getChainForBus(Project::ProjectState::getAudioTrackFxBusKey(audioTrackId));
+}
+
+bool FXChainPanel::hasChainEntryForAudioTrack(int audioTrackId) const
+{
+    if (audioTrackId <= 0)
+        return false;
+    return chainsByTarget.find(Project::ProjectState::getAudioTrackFxBusKey(audioTrackId)) != chainsByTarget.end();
+}
+
 juce::String FXChainPanel::toJSON() const
 {
     auto* root = new juce::DynamicObject();
@@ -1689,10 +1823,18 @@ juce::String FXChainPanel::toJSON() const
     root->setProperty("melodic", chainToVar(getChainForBus("melodic")));
 
     auto* tracksObj = new juce::DynamicObject();
+    auto* audioTracksObj = new juce::DynamicObject();
     bool hasTrackChains = false;
+    bool hasAudioTrackChains = false;
     for (const auto& [key, chain] : chainsByTarget)
     {
-        if (key.startsWith("track_") && !chain.isEmpty())
+        if (key.startsWith("audio_track_") && !chain.isEmpty())
+        {
+            audioTracksObj->setProperty(juce::Identifier(key.fromFirstOccurrenceOf("audio_track_", false, false)),
+                                        chainToVar(chain));
+            hasAudioTrackChains = true;
+        }
+        else if (key.startsWith("track_") && !chain.isEmpty())
         {
             tracksObj->setProperty(juce::Identifier(key.fromFirstOccurrenceOf("track_", false, false)),
                                    chainToVar(chain));
@@ -1704,6 +1846,11 @@ juce::String FXChainPanel::toJSON() const
     else
         delete tracksObj;
 
+    if (hasAudioTrackChains)
+        root->setProperty("audio_tracks", juce::var(audioTracksObj));
+    else
+        delete audioTracksObj;
+
     return juce::JSON::toString(juce::var(root));
 }
 
@@ -1711,7 +1858,7 @@ void FXChainPanel::chainChanged(FXChainStrip*)
 {
     syncActiveStripToStorage();
     rebuildSidebarTargets();
-    saveToProjectState();
+    saveTargetToProjectState(activeTargetKey);
     listeners.call([this](Listener& l) { l.fxChainChanged(this); });
 }
 
@@ -1730,7 +1877,7 @@ void FXChainPanel::parameterChanged(const juce::String& fxId,
     // Persist live rotary knob change into the active FXUnit & storage
     activeStrip.updateUnitParameter(fxId, paramName, value);
     syncActiveStripToStorage();
-    saveToProjectState();
+    saveTargetToProjectState(activeTargetKey);
     listeners.call([this](Listener& l) { l.fxChainChanged(this); });
 }
 
@@ -1846,15 +1993,18 @@ void FXChainPanel::applyGenrePreset(const juce::String& genreId)
 
 void FXChainPanel::populatePresetComboBox()
 {
-    availablePresets = { "trap", "trap_soul", "lofi", "boom_bap", "house",
+    availablePresets = { "vocal_chain", "trap", "trap_soul", "lofi", "boom_bap", "house",
                          "drill", "g_funk", "rnb", "ethiopian_traditional", "eskista" };
     
     presetComboBox.clear(juce::dontSendNotification);
     int id = 1;
     for (const auto& preset : availablePresets)
     {
-        juce::String displayName = preset.replace("_", " ");
-        displayName = displayName.substring(0, 1).toUpperCase() + displayName.substring(1);
+        juce::String displayName = (preset == "vocal_chain")
+            ? juce::String("Vocal Chain (Active Track)")
+            : preset.replace("_", " ");
+        if (preset != "vocal_chain")
+            displayName = displayName.substring(0, 1).toUpperCase() + displayName.substring(1);
         presetComboBox.addItem(displayName, id++);
     }
 }
@@ -1876,20 +2026,31 @@ void FXChainPanel::setProjectState(Project::ProjectState* state)
     }
 }
 
+void FXChainPanel::saveTargetToProjectState(const juce::String& targetKey)
+{
+    if (projectState == nullptr || targetKey.isEmpty())
+        return;
+
+    auto it = chainsByTarget.find(targetKey);
+    juce::Array<juce::var> arr;
+    if (it != chainsByTarget.end())
+    {
+        for (const auto& unit : it->second)
+            arr.add(unit.toJSON());
+    }
+    projectState->setFXChainForBus(targetKey, juce::JSON::toString(juce::var(arr)));
+}
+
 void FXChainPanel::saveToProjectState()
 {
     if (projectState == nullptr)
         return;
 
-    auto chainToJSON = [](const juce::Array<FXUnit>& chain) -> juce::String {
-        juce::Array<juce::var> arr;
-        for (const auto& unit : chain)
-            arr.add(unit.toJSON());
-        return juce::JSON::toString(juce::var(arr));
-    };
-
     for (const auto& [key, chain] : chainsByTarget)
-        projectState->setFXChainForBus(key, chainToJSON(chain));
+    {
+        juce::ignoreUnused(chain);
+        saveTargetToProjectState(key);
+    }
 }
 
 void FXChainPanel::loadFromProjectState()
@@ -1920,6 +2081,15 @@ void FXChainPanel::loadFromProjectState()
         chainsByTarget["melodic"] = melodicChain;
     }
 
+    // Clear stale per-track entries so newly loaded project's saved track_*/audio_track_* chains hydrate cleanly
+    for (auto it = chainsByTarget.begin(); it != chainsByTarget.end(); )
+    {
+        if (it->first.startsWith("track_") || it->first.startsWith("audio_track_"))
+            it = chainsByTarget.erase(it);
+        else
+            ++it;
+    }
+
     refreshTracksFromProjectState();
-    selectTarget(activeTargetKey);
+    selectTarget(isTargetKeyValid(activeTargetKey) ? activeTargetKey : juce::String("master"));
 }

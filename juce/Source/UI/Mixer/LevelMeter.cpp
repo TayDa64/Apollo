@@ -1,4 +1,5 @@
 #include "LevelMeter.h"
+#include <cmath>
 
 namespace UI
 {
@@ -38,9 +39,9 @@ namespace UI
             return;
         }
 
-        // Decay
-        currentLevel *= 0.9f; // Simple exponential decay
-        currentPeak -= 0.01f; // Linear decay for peak hold
+        // Exponential decay (consistent with logarithmic -60..0 dB display across quiet mic levels)
+        currentLevel *= 0.90f;
+        currentPeak *= 0.96f;
         
         if (currentLevel < 0.0005f) currentLevel = 0.0f;
         if (currentPeak < 0.0005f) currentPeak = 0.0f;
@@ -56,25 +57,35 @@ namespace UI
         g.setColour(juce::Colours::black.withAlpha(0.5f));
         g.fillRect(bounds);
 
-        // Meter
-        // Convert linear to dB-like scale for visualization (or just linear for now)
-        // Let's use a simple log-like mapping or just linear for simplicity first
-        // Usually meters are logarithmic.
-        
-        // Map 0..1 to 0..height
-        float normalizedLevel = std::min(currentLevel, 1.0f);
-        float meterHeight = bounds.getHeight() * normalizedLevel;
-        
-        g.setColour(juce::Colours::green);
-        if (normalizedLevel > 0.8f) g.setColour(juce::Colours::orange);
-        if (normalizedLevel > 0.95f) g.setColour(juce::Colours::red);
+        // Logarithmic dB scale (-60 dB .. 0 dB) so quiet vocal/mic signals are clearly visible
+        auto linearToDbNorm = [](float linear) -> float
+        {
+            if (linear <= 1e-4f)
+                return 0.0f;
+            const float db = juce::jmax(-60.0f, 20.0f * std::log10(linear));
+            return juce::jlimit(0.0f, 1.0f, (db + 60.0f) / 60.0f);
+        };
 
-        g.fillRect(bounds.removeFromBottom(meterHeight));
+        const float normalizedLevel = linearToDbNorm(currentLevel);
+        const float normalizedPeak = linearToDbNorm(currentPeak);
+        const float totalHeight = bounds.getHeight();
 
-        // Peak hold
-        float peakY = bounds.getHeight() * (1.0f - std::min(currentPeak, 1.0f));
-        g.setColour(juce::Colours::white);
-        g.fillRect(0.0f, peakY, bounds.getWidth(), 2.0f);
+        if (normalizedLevel > 0.004f)
+        {
+            const float meterHeight = totalHeight * normalizedLevel;
+            g.setColour(juce::Colours::green);
+            if (normalizedLevel > 0.85f) g.setColour(juce::Colours::orange);
+            if (normalizedLevel > 0.96f) g.setColour(juce::Colours::red);
+            g.fillRect(bounds.getX(), bounds.getBottom() - meterHeight, bounds.getWidth(), meterHeight);
+        }
+
+        if (normalizedPeak > 0.004f)
+        {
+            const float peakY = juce::jlimit(bounds.getY(), bounds.getBottom() - 2.0f,
+                                             bounds.getBottom() - totalHeight * normalizedPeak);
+            g.setColour(normalizedPeak > 0.96f ? juce::Colours::red : juce::Colours::white);
+            g.fillRect(bounds.getX(), peakY, bounds.getWidth(), 2.0f);
+        }
     }
 
     void LevelMeter::resized()

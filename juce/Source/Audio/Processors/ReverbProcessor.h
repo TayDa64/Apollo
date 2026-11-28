@@ -29,6 +29,7 @@ namespace Audio
             spec.numChannels = 2;
             
             reverb.prepare(spec);
+            updateReverb();
         }
 
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
@@ -39,6 +40,11 @@ namespace Audio
             juce::dsp::AudioBlock<float> block(buffer);
             juce::dsp::ProcessContextReplacing<float> context(block);
             reverb.process(context);
+        }
+
+        void reset() override
+        {
+            reverb.reset();
         }
 
         // Parameters

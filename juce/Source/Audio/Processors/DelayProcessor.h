@@ -61,6 +61,11 @@ namespace Audio
             }
         }
 
+        void reset() override
+        {
+            delayLine.reset();
+        }
+
         // Parameters
         void setDelayTime(float timeMs)
         {

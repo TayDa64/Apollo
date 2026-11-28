@@ -18,6 +18,11 @@
 #include "UI/Theme/LayoutConstants.h"
 #include "UI/WindowUtils.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+
 //==============================================================================
 // Application info (replaces auto-generated ProjectInfo)
 namespace ProjectInfo
@@ -89,6 +94,22 @@ public:
     void shutdown() override
     {
         DBG("=== AI Music Generator Shutting Down ===");
+
+        // Hard-exit watchdog started BEFORE mainWindow destruction so even if
+        // ~MainComponent(), Python server stop, or a wedged Windows USB/ASIO/WASAPI/WinMM
+        // driver hangs teardown, Apollo.exe can NEVER linger as a windowless zombie.
+        std::atomic<bool> shutdownDone { false };
+        std::thread exitWatchdog([&shutdownDone]()
+        {
+            for (int i = 0; i < 80; ++i) // 4.0 s grace window for clean shutdown
+            {
+                if (shutdownDone.load(std::memory_order_acquire))
+                    return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (!shutdownDone.load(std::memory_order_acquire))
+                std::_Exit(0);
+        });
         
         // Save application state
         if (appState)
@@ -107,6 +128,20 @@ public:
         // Reset look and feel
         juce::LookAndFeel::setDefaultLookAndFeel(nullptr);
         lookAndFeel = nullptr;
+
+        shutdownDone.store(true, std::memory_order_release);
+        if (exitWatchdog.joinable())
+            exitWatchdog.join();
+
+        // Post-shutdown CRT/DLL guard: if a detached third-party WinMM/ASIO/WASAPI driver
+        // thread blocks Windows DLL_PROCESS_DETACH after WinMain returns, terminate cleanly.
+       #if JUCE_WINDOWS
+        std::thread([]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+            std::_Exit(0);
+        }).detach();
+       #endif
     }
 
     //==============================================================================

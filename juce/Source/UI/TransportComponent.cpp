@@ -12,6 +12,255 @@
 #include "Theme/ColourScheme.h"
 #include "Theme/LayoutConstants.h"
 #include "AudioSettingsDialog.h"
+#include <cmath>
+
+//==============================================================================
+// Custom Vector Metronome Pendulum Button
+//==============================================================================
+TransportComponent::MetronomeButton::MetronomeButton()
+    : juce::Button("Metronome")
+{
+    setClickingTogglesState(true);
+    setMouseCursor(juce::MouseCursor::PointingHandCursor);
+}
+
+void TransportComponent::MetronomeButton::mouseDown(const juce::MouseEvent& event)
+{
+    if (event.mods.isPopupMenu())
+    {
+        if (onRightClick)
+            onRightClick();
+        return;
+    }
+    juce::Button::mouseDown(event);
+}
+
+void TransportComponent::MetronomeButton::setAnimationState(float pendulumAngleRadians,
+                                                            float beatPulse,
+                                                            bool countingIn)
+{
+    const float clampedPulse = juce::jlimit(0.0f, 1.0f, beatPulse);
+    const bool changed = (std::abs(pendulumAngle - pendulumAngleRadians) > 0.01f)
+                         || (std::abs(pulseAmount - clampedPulse) > 0.02f)
+                         || (isCountingIn != countingIn);
+    if (!changed)
+        return;
+
+    pendulumAngle = pendulumAngleRadians;
+    pulseAmount = clampedPulse;
+    isCountingIn = countingIn;
+    repaint();
+}
+
+void TransportComponent::MetronomeButton::paintButton(juce::Graphics& g,
+                                                      bool isMouseOver,
+                                                      bool isButtonDown)
+{
+    const auto bounds = getLocalBounds().toFloat().reduced(0.5f);
+    const float corner = 4.0f;
+    const bool isOn = getToggleState();
+
+    // Background & border colours clearly distinguish OFF (muted grey) vs ON (cyan) vs Count-In (amber)
+    juce::Colour bgColour = AppColours::surfaceAlt;
+    juce::Colour borderColour = AppColours::border;
+    juce::Colour bodyColour = AppColours::textSecondary;
+    juce::Colour armColour = AppColours::textSecondary.brighter(0.15f);
+
+    if (isCountingIn)
+    {
+        bgColour = AppColours::warning.withAlpha(0.24f + 0.22f * pulseAmount);
+        borderColour = AppColours::warning;
+        bodyColour = AppColours::mpcAmber;
+        armColour = AppColours::warning.brighter(0.25f);
+    }
+    else if (isOn)
+    {
+        bgColour = AppColours::mpcAccent.withAlpha(0.18f + 0.16f * pulseAmount);
+        borderColour = AppColours::mpcAccent.interpolatedWith(AppColours::mpcAccentStrong, pulseAmount);
+        bodyColour = AppColours::mpcAccent;
+        armColour = AppColours::mpcAccentStrong;
+    }
+
+    if (isButtonDown)
+        bgColour = isOn || isCountingIn ? bgColour.darker(0.25f) : AppColours::buttonPressed;
+    else if (isMouseOver)
+        bgColour = isOn || isCountingIn ? bgColour.brighter(0.14f) : AppColours::buttonHover;
+
+    if (!isEnabled())
+    {
+        bgColour = bgColour.withMultipliedAlpha(0.35f);
+        bodyColour = AppColours::textDisabled;
+        armColour = AppColours::textDisabled;
+    }
+
+    g.setColour(bgColour);
+    g.fillRoundedRectangle(bounds, corner);
+
+    g.setColour(borderColour);
+    g.drawRoundedRectangle(bounds, corner, (isOn || isCountingIn) ? 1.25f : 1.0f);
+
+    // Classic metronome pyramid/trapezoid body + base line + angled pendulum arm & sliding weight
+    const float iconH = juce::jmax(12.0f, bounds.getHeight() - 9.0f);
+    const float iconW = juce::jmin(bounds.getWidth() - 8.0f, iconH * 0.92f);
+    const float cx = bounds.getCentreX();
+    const float topY = bounds.getCentreY() - iconH * 0.5f + 0.5f;
+    const float botY = bounds.getCentreY() + iconH * 0.5f + 0.5f;
+    const float topHalfW = iconW * 0.22f;
+    const float botHalfW = iconW * 0.48f;
+
+    juce::Path body;
+    body.startNewSubPath(cx - topHalfW, topY);
+    body.lineTo(cx + topHalfW, topY);
+    body.lineTo(cx + botHalfW, botY);
+    body.lineTo(cx - botHalfW, botY);
+    body.closeSubPath();
+    auto roundedBody = body.createPathWithRoundedCorners(1.4f);
+
+    g.setColour(bodyColour.withAlpha((isOn || isCountingIn) ? 0.22f : 0.12f));
+    g.fillPath(roundedBody);
+
+    g.setColour(bodyColour);
+    g.strokePath(roundedBody, juce::PathStrokeType(1.4f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
+
+    // Inner lower faceplate bar
+    const float baseLineY = botY - iconH * 0.25f;
+    const float tBase = (baseLineY - topY) / juce::jmax(1.0f, iconH);
+    const float baseHalfW = topHalfW + (botHalfW - topHalfW) * tBase - 0.8f;
+    g.setColour(bodyColour.withAlpha(0.75f));
+    g.drawLine(cx - baseHalfW, baseLineY, cx + baseHalfW, baseLineY, 1.1f);
+
+    // Pendulum arm pivoting from lower center
+    const float pivotX = cx;
+    const float pivotY = baseLineY;
+    const float armLen = iconH * 0.78f;
+    const float sinA = std::sin(pendulumAngle);
+    const float cosA = std::cos(pendulumAngle);
+    const float tipX = pivotX + sinA * armLen;
+    const float tipY = pivotY - cosA * armLen;
+
+    // Subtle beat pulse glow behind the pendulum weight when ON / counting in
+    if ((isOn || isCountingIn) && pulseAmount > 0.05f)
+    {
+        const float wx = pivotX + sinA * (armLen * 0.62f);
+        const float wy = pivotY - cosA * (armLen * 0.62f);
+        const float glowR = 4.5f + 2.5f * pulseAmount;
+        g.setColour(armColour.withAlpha(0.32f * pulseAmount));
+        g.fillEllipse(wx - glowR, wy - glowR, glowR * 2.0f, glowR * 2.0f);
+    }
+
+    g.setColour(armColour);
+    g.drawLine(pivotX, pivotY, tipX, tipY, 1.6f);
+
+    // Sliding trapezoidal weight along the pendulum arm
+    const float weightDist = armLen * 0.62f;
+    const float wx = pivotX + sinA * weightDist;
+    const float wy = pivotY - cosA * weightDist;
+    juce::Path weight;
+    weight.addRoundedRectangle(-2.6f, -1.7f, 5.2f, 3.4f, 0.9f);
+    weight.applyTransform(juce::AffineTransform::rotation(pendulumAngle).translated(wx, wy));
+    g.setColour(armColour);
+    g.fillPath(weight);
+
+    // Small pivot dot
+    g.fillEllipse(pivotX - 1.3f, pivotY - 1.3f, 2.6f, 2.6f);
+}
+
+//==============================================================================
+// Ultra-Compact Count-In Badge Pill ("CI" / "1B" / "2B")
+//==============================================================================
+TransportComponent::CountInPillButton::CountInPillButton()
+    : juce::Button("CountIn")
+{
+    setMouseCursor(juce::MouseCursor::PointingHandCursor);
+}
+
+void TransportComponent::CountInPillButton::mouseDown(const juce::MouseEvent& event)
+{
+    if (event.mods.isPopupMenu())
+    {
+        if (onRightClick)
+            onRightClick();
+        return;
+    }
+    juce::Button::mouseDown(event);
+}
+
+void TransportComponent::CountInPillButton::setCountInBars(int bars)
+{
+    const int clamped = juce::jlimit(0, 4, bars);
+    if (countInBars != clamped)
+    {
+        countInBars = clamped;
+        repaint();
+    }
+}
+
+void TransportComponent::CountInPillButton::setCountdownState(bool countingIn,
+                                                              int remainingBeats,
+                                                              float beatPulse)
+{
+    const float clampedPulse = juce::jlimit(0.0f, 1.0f, beatPulse);
+    const bool changed = (isCountingIn != countingIn)
+                         || (countdownBeats != remainingBeats)
+                         || (std::abs(pulseAmount - clampedPulse) > 0.03f);
+    if (!changed)
+        return;
+
+    isCountingIn = countingIn;
+    countdownBeats = remainingBeats;
+    pulseAmount = clampedPulse;
+    repaint();
+}
+
+void TransportComponent::CountInPillButton::paintButton(juce::Graphics& g,
+                                                        bool isMouseOver,
+                                                        bool isButtonDown)
+{
+    const auto bounds = getLocalBounds().toFloat().reduced(0.5f);
+    const float corner = 4.0f;
+    const bool active = (countInBars > 0);
+
+    juce::Colour bgColour = AppColours::surfaceAlt;
+    juce::Colour borderColour = AppColours::border;
+    juce::Colour textColour = AppColours::textSecondary;
+    juce::String labelText = "CI";
+
+    if (isCountingIn)
+    {
+        bgColour = AppColours::warning.withAlpha(0.82f + 0.18f * pulseAmount);
+        borderColour = AppColours::warning.brighter(0.25f);
+        textColour = juce::Colours::black;
+        labelText = "-" + juce::String(juce::jmax(1, countdownBeats));
+    }
+    else if (active)
+    {
+        bgColour = AppColours::mpcAmber.withAlpha(countInBars >= 2 ? 0.28f : 0.20f);
+        borderColour = AppColours::mpcAmber.withAlpha(0.9f);
+        textColour = AppColours::mpcAmber.brighter(0.25f);
+        labelText = juce::String(countInBars) + "B";
+    }
+
+    if (isButtonDown)
+        bgColour = (active || isCountingIn) ? bgColour.darker(0.25f) : AppColours::buttonPressed;
+    else if (isMouseOver)
+        bgColour = (active || isCountingIn) ? bgColour.brighter(0.14f) : AppColours::buttonHover;
+
+    if (!isEnabled())
+    {
+        bgColour = bgColour.withMultipliedAlpha(0.35f);
+        textColour = AppColours::textDisabled;
+    }
+
+    g.setColour(bgColour);
+    g.fillRoundedRectangle(bounds, corner);
+
+    g.setColour(borderColour);
+    g.drawRoundedRectangle(bounds, corner, (active || isCountingIn) ? 1.2f : 1.0f);
+
+    g.setColour(textColour);
+    g.setFont(juce::Font((active || isCountingIn) ? 11.5f : 10.5f, juce::Font::bold));
+    g.drawText(labelText, getLocalBounds(), juce::Justification::centred, false);
+}
 
 //==============================================================================
 TransportComponent::TransportComponent(AppState& state, mmg::AudioEngine& engine)
@@ -41,36 +290,77 @@ void TransportComponent::setupButtons()
 {
     // Play button
     playButton.setColour(juce::TextButton::buttonColourId, AppColours::success);
+    playButton.getProperties().set("fontSize", 12.5f);
     playButton.setTooltip("Play the loaded audio file/reference or dry MIDI preview.");
     playButton.onClick = [this] { playClicked(); };
     addAndMakeVisible(playButton);
     
     // Pause button
     pauseButton.setColour(juce::TextButton::buttonColourId, AppColours::warning);
+    pauseButton.getProperties().set("fontSize", 12.5f);
     pauseButton.setTooltip("Pause the current audio file/reference or dry MIDI preview.");
     pauseButton.onClick = [this] { pauseClicked(); };
     pauseButton.setEnabled(false);
     addAndMakeVisible(pauseButton);
     
     // Stop button
-    stopButton.setColour(juce::TextButton::buttonColourId, AppColours::error);
-    stopButton.setTooltip("Stop playback and return to the start of the current audio file/reference or dry MIDI preview.");
+    stopButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    stopButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    stopButton.getProperties().set("fontSize", 12.5f);
+    stopButton.setTooltip("Stop playback / recording and return to start.");
     stopButton.onClick = [this] { stopClicked(); };
     stopButton.setEnabled(false);
     addAndMakeVisible(stopButton);
 
-    // Loop button
-    loopButton.setColour(juce::ToggleButton::textColourId, AppColours::textSecondary);
-    loopButton.setColour(juce::ToggleButton::tickColourId, AppColours::primary);
-    loopButton.setTooltip("Loop the currently loaded preview/reference.");
+    // Global Record button (Audio Track recording with Count-In / punch-in)
+    recButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF6E2228));
+    recButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+    recButton.getProperties().set("fontSize", 12.5f);
+    recButton.setTooltip("Record armed Audio Tracks [R]. Auto-arms selected Audio Track if none armed.");
+    recButton.onClick = [this] {
+        listeners.call(&Listener::transportRecordRequested);
+    };
+    addAndMakeVisible(recButton);
+
+    // Loop toggle button (sleek DAW pill button so "Loop" never truncates)
+    loopButton.setClickingTogglesState(true);
+    loopButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    loopButton.setColour(juce::TextButton::buttonOnColourId, AppColours::primary);
+    loopButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    loopButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+    loopButton.getProperties().set("fontSize", 12.5f);
+    loopButton.setTooltip("Loop the currently loaded preview/reference [L].");
     loopButton.onClick = [this] {
         audioEngine.setLooping(loopButton.getToggleState());
     };
     addAndMakeVisible(loopButton);
+
+    // Custom vector Metronome Pendulum icon button (left-click toggles click, right-click opens Count-In menu)
+    metronomeButton.onClick = [this] {
+        setClickEnabled(metronomeButton.getToggleState(), true);
+    };
+    metronomeButton.onRightClick = [this] {
+        showCountInMenu(&metronomeButton);
+    };
+    addAndMakeVisible(metronomeButton);
+
+    // Ultra-compact Count-In badge pill (left-click cycles Off -> 1B -> 2B -> Off, right-click opens menu)
+    countInButton.onClick = [this] {
+        const int cur = getCountInBars();
+        const int next = (cur == 0) ? 1 : ((cur == 1) ? 2 : 0);
+        setCountInBars(next, true);
+    };
+    countInButton.onRightClick = [this] {
+        showCountInMenu(&countInButton);
+    };
+    addAndMakeVisible(countInButton);
+    syncClickAndCountInFromEngine();
+    updateMetronomeAndCountInTooltips();
     
     // Tools dropdown button (MPC-style - replaces bottom tabs)
     toolsButton.setColour(juce::TextButton::buttonColourId, AppColours::surface.brighter(0.1f));
     toolsButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    toolsButton.getProperties().set("fontSize", 12.5f);
     toolsButton.onClick = [this] {
         auto isTicked = [this](int toolId) -> bool {
             return toolActiveProvider ? toolActiveProvider(toolId) : false;
@@ -152,8 +442,12 @@ void TransportComponent::setupSliders()
     addAndMakeVisible(bpmSlider);
     
     // Test tone toggle (for verifying audio output works)
-    testToneButton.setColour(juce::ToggleButton::textColourId, AppColours::textSecondary);
-    testToneButton.setColour(juce::ToggleButton::tickColourId, AppColours::primary);
+    testToneButton.setClickingTogglesState(true);
+    testToneButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    testToneButton.setColour(juce::TextButton::buttonOnColourId, AppColours::primary);
+    testToneButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    testToneButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+    testToneButton.getProperties().set("fontSize", 11.5f);
     testToneButton.setTooltip("Play a dry test tone through the audio device. This does not use live FX or mastering.");
     testToneButton.onClick = [this] {
         bool enabled = testToneButton.getToggleState();
@@ -191,6 +485,7 @@ void TransportComponent::setupSliders()
     // Open MIDI / Apollo Project button
     loadMidiButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     loadMidiButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    loadMidiButton.getProperties().set("fontSize", 12.5f);
     loadMidiButton.setTooltip("Open an Apollo project (.mmg) or MIDI file (.mid).");
     loadMidiButton.onClick = [this] {
         auto chooser = std::make_shared<juce::FileChooser>(
@@ -215,6 +510,7 @@ void TransportComponent::setupSliders()
     
     // Audio settings button
     audioSettingsButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    audioSettingsButton.getProperties().set("fontSize", 12.5f);
     audioSettingsButton.setTooltip("Audio Settings");
     audioSettingsButton.onClick = [this] {
         AudioSettingsDialog::showDialog(audioEngine, this);
@@ -231,18 +527,23 @@ void TransportComponent::setupLabels()
     
     // BPM label
     bpmLabel.setText("BPM", juce::dontSendNotification);
+    bpmLabel.setFont(juce::Font(12.0f));
+    bpmLabel.setBorderSize(juce::BorderSize<int>(0, 2, 0, 2));
+    bpmLabel.setJustificationType(juce::Justification::centredRight);
     bpmLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     addAndMakeVisible(bpmLabel);
     
     // Time display
     timeDisplay.setText("0:00", juce::dontSendNotification);
-    timeDisplay.setFont(juce::Font(16.0f, juce::Font::bold));
+    timeDisplay.setFont(juce::Font(14.5f, juce::Font::bold));
+    timeDisplay.setBorderSize(juce::BorderSize<int>(0, 2, 0, 2));
     timeDisplay.setJustificationType(juce::Justification::centredRight);
     addAndMakeVisible(timeDisplay);
     
     // Bar:Beat display
     barBeatDisplay.setText("1:1", juce::dontSendNotification);
-    barBeatDisplay.setFont(juce::Font(12.0f));
+    barBeatDisplay.setFont(juce::Font(12.0f, juce::Font::bold));
+    barBeatDisplay.setBorderSize(juce::BorderSize<int>(0, 2, 0, 2));
     barBeatDisplay.setColour(juce::Label::textColourId, AppColours::primary);
     barBeatDisplay.setJustificationType(juce::Justification::centred);
     barBeatDisplay.setTooltip("Bar : Beat");
@@ -250,6 +551,8 @@ void TransportComponent::setupLabels()
     
     // Duration display
     durationDisplay.setText("/ 0:00", juce::dontSendNotification);
+    durationDisplay.setFont(juce::Font(12.5f));
+    durationDisplay.setBorderSize(juce::BorderSize<int>(0, 1, 0, 2));
     durationDisplay.setColour(juce::Label::textColourId, AppColours::textSecondary);
     durationDisplay.setJustificationType(juce::Justification::centredLeft);
     addAndMakeVisible(durationDisplay);
@@ -306,94 +609,283 @@ void TransportComponent::paint(juce::Graphics& g)
 
 void TransportComponent::resized()
 {
-    auto bounds = getLocalBounds().reduced(Layout::paddingMD, 2);
+    const int totalW = getWidth();
+    const int horizPad = (totalW < 950) ? Layout::paddingSM : Layout::paddingMD;
+    auto bounds = getLocalBounds().reduced(horizPad, 2);
     auto helperArea = bounds.removeFromBottom(14);
     capabilityLabel.setBounds(helperArea);
 
-    const int buttonHeight = Layout::buttonHeightMD;
-    const int buttonWidth = 60;
-    const int smallButtonWidth = 50;
+    const int buttonHeight = juce::jmin(Layout::buttonHeightMD, juce::jmax(22, bounds.getHeight()));
     const int centerY = bounds.getCentreY() - buttonHeight / 2;
-    
-    // Use FlexBox for responsive layout
-    // Left section - transport buttons + Tools dropdown
+    const int compactRowHeight = juce::jmin(22, buttonHeight);
+    const int compactY = bounds.getCentreY() - compactRowHeight / 2;
+
+    // Left section - transport buttons (Play/Pause/Stop/Rec/Loop + Metronome/Count-In + Save/Open/Audio/Tools)
+    // Fixed non-truncating widths summing to exactly 524px so "Loop" (50px), "Save As*" (60px), etc. NEVER truncate.
+    // Width math: 44+3 + 48+3 + 44+3 + 44+4 + 50+4 + 30+2 + 28+6 + 60+3 + 46+3 + 48+3 + 48 = 524px.
+    constexpr int kLeftSectionWidth = 524;
     juce::FlexBox leftFlex = Layout::createRowFlex();
-    leftFlex.items.add(juce::FlexItem(playButton).withWidth((float)buttonWidth).withHeight((float)buttonHeight));
-    leftFlex.items.add(juce::FlexItem().withWidth(4.0f));  // Gap
-    leftFlex.items.add(juce::FlexItem(pauseButton).withWidth((float)buttonWidth).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem(playButton).withWidth(44.0f).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem().withWidth(3.0f));
+    leftFlex.items.add(juce::FlexItem(pauseButton).withWidth(48.0f).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem().withWidth(3.0f));
+    leftFlex.items.add(juce::FlexItem(stopButton).withWidth(44.0f).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem().withWidth(3.0f));
+    leftFlex.items.add(juce::FlexItem(recButton).withWidth(44.0f).withHeight((float)buttonHeight));
     leftFlex.items.add(juce::FlexItem().withWidth(4.0f));
-    leftFlex.items.add(juce::FlexItem(stopButton).withWidth((float)buttonWidth).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem(loopButton).withWidth(50.0f).withHeight((float)buttonHeight));
     leftFlex.items.add(juce::FlexItem().withWidth(4.0f));
-    leftFlex.items.add(juce::FlexItem(loopButton).withWidth((float)smallButtonWidth).withHeight((float)buttonHeight));
-    leftFlex.items.add(juce::FlexItem().withWidth(8.0f));
-    leftFlex.items.add(juce::FlexItem(saveButton).withWidth(62.0f).withHeight((float)buttonHeight));
-    leftFlex.items.add(juce::FlexItem().withWidth(4.0f));
-    leftFlex.items.add(juce::FlexItem(loadMidiButton).withWidth(52.0f).withHeight((float)buttonHeight));
-    leftFlex.items.add(juce::FlexItem().withWidth(4.0f));
-    leftFlex.items.add(juce::FlexItem(audioSettingsButton).withWidth(52.0f).withHeight((float)buttonHeight));
-    leftFlex.items.add(juce::FlexItem().withWidth(8.0f));
-    leftFlex.items.add(juce::FlexItem(toolsButton).withWidth(58.0f).withHeight((float)buttonHeight));  // Tools dropdown
-    
-    // Calculate left section width (accommodates Transport + Save As + Open + Audio + Tools)
-    int leftSectionWidth = juce::jmin(506, bounds.getWidth() / 2);
-    auto leftSection = bounds.removeFromLeft(leftSectionWidth);
+    leftFlex.items.add(juce::FlexItem(metronomeButton).withWidth(30.0f).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem().withWidth(2.0f));
+    leftFlex.items.add(juce::FlexItem(countInButton).withWidth(28.0f).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem().withWidth(6.0f));
+    leftFlex.items.add(juce::FlexItem(saveButton).withWidth(60.0f).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem().withWidth(3.0f));
+    leftFlex.items.add(juce::FlexItem(loadMidiButton).withWidth(46.0f).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem().withWidth(3.0f));
+    leftFlex.items.add(juce::FlexItem(audioSettingsButton).withWidth(48.0f).withHeight((float)buttonHeight));
+    leftFlex.items.add(juce::FlexItem().withWidth(3.0f));
+    leftFlex.items.add(juce::FlexItem(toolsButton).withWidth(48.0f).withHeight((float)buttonHeight));
+
+    const int actualLeftWidth = juce::jmin(kLeftSectionWidth, bounds.getWidth());
+    auto leftSection = bounds.removeFromLeft(actualLeftWidth);
     leftFlex.performLayout(leftSection.withY(centerY).withHeight(buttonHeight));
-    
-    // Right section - Status, BPM, test tone. Keep BPM/test-tone fixed and preserve
-    // generous width for the center time readout + position scrub bar.
-    const int fixedRightControlsWidth = 35 + 100 + 8 + 90 + 8;
-    const int minStatusLabelWidth = 110;
-    const int maxStatusLabelWidth = 220;
-    const int minCenterSectionWidth = 300;
-    const int minRightSectionWidth = fixedRightControlsWidth + minStatusLabelWidth;
-    const int maxRightSectionWidth = fixedRightControlsWidth + maxStatusLabelWidth;
-    const int availableForRight = bounds.getWidth() - minCenterSectionWidth;
-    int rightSectionWidth = juce::jlimit(minRightSectionWidth,
-                                        maxRightSectionWidth,
-                                        juce::jmax(minRightSectionWidth, availableForRight));
-    rightSectionWidth = juce::jmin(rightSectionWidth, bounds.getWidth());
-    const float statusLabelWidth = (float)juce::jmax(0, rightSectionWidth - fixedRightControlsWidth);
+
+    // Right section - BPM, Test Tone, and adaptive Status label.
+    // Keep BPM + Test Tone always readable without truncation and protect generous space for the center scrubber.
+    const int bpmLabelW = 30;
+    const int bpmSliderW = (totalW < 950) ? 78 : 88;
+    const int testToneW = 68;
+    const int fixedRightControlsWidth = bpmLabelW + bpmSliderW + 4 + testToneW; // 180px (<950) or 190px (>=950)
+    constexpr int statusGap = 6;
+    constexpr int minVisibleStatusWidth = 60;
+    constexpr int maxStatusLabelWidth = 210;
+    constexpr int timeSectionWidth = 122;
+    constexpr int centerPaddingTotal = Layout::paddingSM * 3; // 12px
+    constexpr int minScrubberWidth = 116;
+    constexpr int minCenterSectionWidth = timeSectionWidth + centerPaddingTotal + minScrubberWidth; // 250px
+
+    const int remainingForCenterAndRight = bounds.getWidth();
+    const int rawStatusSpace = remainingForCenterAndRight - minCenterSectionWidth - fixedRightControlsWidth - statusGap;
+    const bool showStatus = (rawStatusSpace >= minVisibleStatusWidth);
+    const int statusLabelWidth = showStatus ? juce::jlimit(minVisibleStatusWidth, maxStatusLabelWidth, rawStatusSpace) : 0;
+    const int rightSectionWidth = juce::jmin(
+        remainingForCenterAndRight,
+        fixedRightControlsWidth + (showStatus ? (statusGap + statusLabelWidth) : 0));
+
     auto rightSection = bounds.removeFromRight(rightSectionWidth);
-    
+    statusLabel.setVisible(showStatus);
+
     juce::FlexBox rightFlex = Layout::createRowFlex(juce::FlexBox::JustifyContent::flexEnd);
-    rightFlex.items.add(juce::FlexItem(bpmLabel).withWidth(35.0f).withHeight(20.0f));
-    rightFlex.items.add(juce::FlexItem(bpmSlider).withWidth(100.0f).withHeight(20.0f));
-    rightFlex.items.add(juce::FlexItem().withWidth(8.0f));
-    rightFlex.items.add(juce::FlexItem(testToneButton).withWidth(90.0f).withHeight(20.0f));
-    rightFlex.items.add(juce::FlexItem().withWidth(8.0f));
-    rightFlex.items.add(juce::FlexItem(statusLabel).withWidth(statusLabelWidth).withHeight(20.0f));
-    rightFlex.performLayout(rightSection.withY(centerY + 4).withHeight(20));
-    
-    // Center section - time display and position slider
-    bounds.removeFromLeft(Layout::paddingLG);
-    bounds.removeFromRight(Layout::paddingLG);
-    
-    // Time display section (fixed width)
-    auto timeSection = bounds.removeFromLeft(130);
-    
+    rightFlex.items.add(juce::FlexItem(bpmLabel).withWidth((float)bpmLabelW).withHeight((float)compactRowHeight));
+    rightFlex.items.add(juce::FlexItem(bpmSlider).withWidth((float)bpmSliderW).withHeight((float)compactRowHeight));
+    rightFlex.items.add(juce::FlexItem().withWidth(4.0f));
+    rightFlex.items.add(juce::FlexItem(testToneButton).withWidth((float)testToneW).withHeight((float)compactRowHeight));
+    if (showStatus)
+    {
+        rightFlex.items.add(juce::FlexItem().withWidth((float)statusGap));
+        rightFlex.items.add(juce::FlexItem(statusLabel).withWidth((float)statusLabelWidth).withHeight((float)compactRowHeight));
+    }
+    rightFlex.performLayout(rightSection.withY(compactY).withHeight(compactRowHeight));
+
+    // Center section - time display, bar:beat, and flexing position scrubber
+    bounds.removeFromLeft(Layout::paddingSM);
+    bounds.removeFromRight(Layout::paddingSM);
+
+    auto timeSection = bounds.removeFromLeft(juce::jmin(timeSectionWidth, bounds.getWidth()));
     juce::FlexBox timeFlex = Layout::createRowFlex();
-    timeFlex.items.add(juce::FlexItem(timeDisplay).withWidth(45.0f).withHeight(20.0f));
-    timeFlex.items.add(juce::FlexItem(durationDisplay).withWidth(45.0f).withHeight(20.0f));
-    timeFlex.items.add(juce::FlexItem(barBeatDisplay).withFlex(1.0f).withHeight(20.0f));
-    timeFlex.performLayout(timeSection.withY(centerY + 4).withHeight(20));
-    
-    bounds.removeFromLeft(Layout::paddingMD);
-    
-    // Position slider (fills remaining space)
-    positionSlider.setBounds(bounds.withY(centerY + 4).withHeight(20));
+    timeFlex.items.add(juce::FlexItem(timeDisplay).withWidth(40.0f).withHeight((float)compactRowHeight));
+    timeFlex.items.add(juce::FlexItem(durationDisplay).withWidth(42.0f).withHeight((float)compactRowHeight));
+    timeFlex.items.add(juce::FlexItem(barBeatDisplay).withFlex(1.0f).withHeight((float)compactRowHeight));
+    timeFlex.performLayout(timeSection.withY(compactY).withHeight(compactRowHeight));
+
+    bounds.removeFromLeft(Layout::paddingSM);
+
+    // Position slider fills all remaining center width
+    positionSlider.setBounds(bounds.withY(compactY).withHeight(compactRowHeight));
 }
 
 //==============================================================================
 void TransportComponent::updateButtonStates()
 {
-    // Enable play if the engine has MIDI or an audio file loaded.
-    const bool hasAudio = audioEngine.hasAudioFileLoaded() || audioEngine.hasMidiLoaded();
+    // Enable play if the engine has Master WAV, MIDI, Audio Clips, armed/active audio recording, or Metronome Click.
+    // ALWAYS keep Stop & Pause enabled whenever transport is playing/paused/counting-in/recording/test-tone
+    // (even on a blank project with free-running transport!).
+    const bool hasAudio = audioEngine.hasPlayableContent();
+    const bool isCountingIn = audioEngine.getAudioTrackEngine().isCountingIn();
+    const bool isRec = audioEngine.isAudioRecording();
+    const bool isPaused = (audioEngine.getTransportState() == mmg::AudioEngine::TransportState::Paused);
+    const bool isTestTone = audioEngine.isTestToneEnabled();
+    const bool isClickOn = audioEngine.getAudioTrackEngine().isClickEnabled();
     isPlaying = audioEngine.isPlaying();
     
-    playButton.setEnabled(hasAudio && !isPlaying);
-    pauseButton.setEnabled(hasAudio && isPlaying);
-    stopButton.setEnabled(hasAudio && (isPlaying || currentPosition > 0.001 || audioEngine.getTransportState() == mmg::AudioEngine::TransportState::Paused));
-    positionSlider.setEnabled(hasAudio);
+    playButton.setEnabled((hasAudio || isClickOn) && !isPlaying && !isCountingIn);
+    pauseButton.setEnabled(isPlaying);
+    stopButton.setEnabled(isCountingIn || isRec || isPlaying || isPaused || isTestTone || currentPosition > 0.001);
+    positionSlider.setEnabled((hasAudio || isPlaying || currentPosition > 0.001) && !isCountingIn);
+
+    if (isCountingIn)
+    {
+        recButton.setButtonText("CI..");
+        recButton.setColour(juce::TextButton::buttonColourId, AppColours::warning);
+        recButton.setColour(juce::TextButton::textColourOffId, juce::Colours::black);
+    }
+    else if (isRec)
+    {
+        recButton.setButtonText("REC");
+        recButton.setColour(juce::TextButton::buttonColourId, AppColours::error);
+        recButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+    }
+    else
+    {
+        recButton.setButtonText("Rec");
+        recButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF6E2228));
+        recButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+    }
+}
+
+void TransportComponent::showTransientStatus(const juce::String& text, juce::Colour colour)
+{
+    setStatusText(text, colour);
+}
+
+void TransportComponent::syncClickAndCountInFromEngine()
+{
+    auto& ate = audioEngine.getAudioTrackEngine();
+    const bool clickOn = ate.isClickEnabled();
+    const int ciBars = ate.getCountInBars();
+    bool changed = false;
+
+    if (metronomeButton.getToggleState() != clickOn)
+    {
+        metronomeButton.setToggleState(clickOn, juce::dontSendNotification);
+        metronomeButton.repaint();
+        changed = true;
+    }
+
+    if (countInButton.getCountInBars() != ciBars)
+    {
+        countInButton.setCountInBars(ciBars);
+        changed = true;
+    }
+
+    if (changed)
+        updateMetronomeAndCountInTooltips();
+}
+
+void TransportComponent::setClickEnabled(bool enabled, bool notifyListeners)
+{
+    audioEngine.getAudioTrackEngine().setClickEnabled(enabled);
+    metronomeButton.setToggleState(enabled, juce::dontSendNotification);
+    metronomeButton.repaint();
+    updateMetronomeAndCountInTooltips();
+
+    if (notifyListeners)
+    {
+        setStatusText(enabled ? "Metronome Click ON" : "Metronome Click OFF",
+                      enabled ? AppColours::mpcAccent : AppColours::textSecondary);
+        listeners.call(&TransportComponent::Listener::transportClickToggled, enabled);
+    }
+}
+
+bool TransportComponent::isClickEnabled() const
+{
+    return audioEngine.getAudioTrackEngine().isClickEnabled();
+}
+
+void TransportComponent::setCountInBars(int bars, bool notifyListeners)
+{
+    const int clamped = juce::jlimit(0, 4, bars);
+    audioEngine.getAudioTrackEngine().setCountInBars(clamped);
+    countInButton.setCountInBars(clamped);
+    updateMetronomeAndCountInTooltips();
+
+    if (notifyListeners)
+    {
+        const juce::String msg = (clamped > 0)
+            ? ("Count-In: " + juce::String(clamped) + " Bar" + (clamped > 1 ? "s" : ""))
+            : "Count-In: Off";
+        setStatusText(msg, clamped > 0 ? AppColours::mpcAmber : AppColours::textSecondary);
+        listeners.call(&TransportComponent::Listener::transportCountInChanged, clamped);
+    }
+}
+
+int TransportComponent::getCountInBars() const
+{
+    return audioEngine.getAudioTrackEngine().getCountInBars();
+}
+
+void TransportComponent::setAudioRecordingActive(bool isRecording)
+{
+    juce::ignoreUnused(isRecording);
+    updateButtonStates();
+}
+
+void TransportComponent::setCountInStatus(bool isCountingIn, int remainingBeats)
+{
+    countInButton.setCountdownState(isCountingIn, remainingBeats, isCountingIn ? 0.6f : 0.0f);
+    if (!isCountingIn)
+        metronomeButton.setAnimationState(0.38f, 0.0f, false);
+    updateButtonStates();
+}
+
+void TransportComponent::showCountInMenu(juce::Component* target)
+{
+    auto& ate = audioEngine.getAudioTrackEngine();
+    const int currentBars = ate.getCountInBars();
+    const bool clickOn = ate.isClickEnabled();
+
+    juce::PopupMenu menu;
+    menu.addSectionHeader("Recording Count-In");
+    menu.addItem(1, "Count-In: Off", true, currentBars == 0);
+    menu.addItem(2, "Count-In: 1 Bar", true, currentBars == 1);
+    menu.addItem(3, "Count-In: 2 Bars", true, currentBars >= 2);
+    menu.addSeparator();
+    menu.addItem(10, "Metronome Click (C)", true, clickOn);
+
+    juce::Component::SafePointer<TransportComponent> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options()
+        .withTargetComponent(target != nullptr ? target : static_cast<juce::Component*>(&countInButton))
+        .withMinimumWidth(170),
+        [safeThis](int result)
+        {
+            if (safeThis == nullptr || result <= 0)
+                return;
+
+            if (result == 1)
+                safeThis->setCountInBars(0, true);
+            else if (result == 2)
+                safeThis->setCountInBars(1, true);
+            else if (result == 3)
+                safeThis->setCountInBars(2, true);
+            else if (result == 10)
+                safeThis->setClickEnabled(!safeThis->isClickEnabled(), true);
+        });
+}
+
+void TransportComponent::updateMetronomeAndCountInTooltips()
+{
+    const bool clickOn = isClickEnabled();
+    const int bars = getCountInBars();
+
+    metronomeButton.setTooltip(
+        juce::String("Metronome Click (C): ") + (clickOn ? "ON" : "OFF")
+        + " - Right-click for Count-In");
+
+    if (bars <= 0)
+    {
+        countInButton.setTooltip(
+            "Count-In: Off - Click to cycle (Off / 1 Bar / 2 Bars) or right-click to choose. "
+            "Plays click bars before audio recording begins.");
+    }
+    else
+    {
+        const juce::String barLabel = juce::String(bars) + (bars == 1 ? " Bar" : " Bars");
+        countInButton.setTooltip(
+            "Count-In: " + barLabel
+            + " - Click to cycle (Off / 1 Bar / 2 Bars) or right-click to choose. "
+            "Plays " + barLabel + " of click before audio recording begins.");
+    }
 }
 
 void TransportComponent::mouseDown(const juce::MouseEvent& event)
@@ -421,12 +913,12 @@ void TransportComponent::updateSaveButtonState(bool force)
     {
         saveButton.setButtonText(dirty ? "Save *" : "Save");
         saveButton.setTooltip("Save changes to " + appState.getCurrentProjectFile().getFileName()
-                              + " [Ctrl+S]. Shift+click or right-click for Save As / Export MIDI.");
+                              + " [Ctrl+S]. Shift+click or right-click for Save As / Export MIDI / Export Mix WAV.");
     }
     else
     {
         saveButton.setButtonText(dirty ? "Save As*" : "Save As");
-        saveButton.setTooltip("Save As Apollo project (.mmg) or MIDI (.mid) [Ctrl+Shift+S]. Shift+click or right-click for menu.");
+        saveButton.setTooltip("Save As Apollo project (.mmg) or MIDI (.mid) [Ctrl+Shift+S]. Shift+click or right-click for Export Mix WAV menu.");
     }
 
     saveButton.setColour(juce::TextButton::buttonColourId,
@@ -439,17 +931,19 @@ void TransportComponent::updateSaveButtonState(bool force)
 void TransportComponent::showSaveOptionsMenu()
 {
     const bool hasProjectFile = appState.getCurrentProjectFile().existsAsFile();
+    const bool canExportMix = audioEngine.hasPlayableContent();
 
     juce::PopupMenu menu;
     menu.addItem(1, "Save", hasProjectFile);
     menu.addItem(2, "Save As...");
     menu.addSeparator();
     menu.addItem(3, "Export MIDI (.mid)...");
+    menu.addItem(4, "Export Mix WAV (.wav)...", canExportMix);
 
     juce::Component::SafePointer<TransportComponent> safeThis(this);
     menu.showMenuAsync(juce::PopupMenu::Options()
         .withTargetComponent(&saveButton)
-        .withMinimumWidth(160),
+        .withMinimumWidth(185),
         [safeThis](int result)
         {
             if (safeThis == nullptr || result <= 0)
@@ -460,6 +954,8 @@ void TransportComponent::showSaveOptionsMenu()
                 safeThis->listeners.call(&Listener::transportSaveRequested, true, false);
             else if (result == 3)
                 safeThis->listeners.call(&Listener::transportSaveRequested, true, true);
+            else if (result == 4)
+                safeThis->listeners.call(&Listener::transportExportMixWavRequested);
         });
 }
 
@@ -504,9 +1000,10 @@ void TransportComponent::playClicked()
     // Debug: Show state before playing
     bool hasLoadedAudio = audioEngine.hasAudioFileLoaded();
     bool hasMidi = audioEngine.hasMidiLoaded();
+    bool hasPlayable = audioEngine.hasPlayableContent();
     double duration = audioEngine.getTotalDuration();
     
-    if (!hasLoadedAudio && !hasMidi)
+    if (!hasPlayable)
     {
         setStatusText("No audio or MIDI loaded - generate or load a file first", AppColours::error);
         return;
@@ -518,9 +1015,10 @@ void TransportComponent::playClicked()
     
     setStatusText(juce::String(hasLoadedAudio
                                    ? "Playing loaded audio file/reference... (dur: "
-                                   : "Playing dry/unmastered MIDI preview... (dur: ")
+                                   : (hasMidi ? "Playing dry/unmastered MIDI preview... (dur: "
+                                              : "Playing Audio Tracks... (dur: "))
                       + juce::String(duration, 1)
-                      + (hasLoadedAudio ? "s)" : "s, no live FX/mastering)"),
+                      + (hasLoadedAudio || !hasMidi ? "s)" : "s, no live FX/mastering)"),
                   AppColours::success);
     
     listeners.call(&TransportComponent::Listener::transportPlayRequested);
@@ -536,12 +1034,13 @@ void TransportComponent::pauseClicked()
 
 void TransportComponent::stopClicked()
 {
+    // Notify listeners first so active audio recording / count-in is cleanly finalized & committed
+    listeners.call(&TransportComponent::Listener::transportStopRequested);
     audioEngine.stop();
     isPlaying = false;
     currentPosition = 0.0;
     updateTimeDisplay();
     updateButtonStates();
-    listeners.call(&TransportComponent::Listener::transportStopRequested);
 }
 
 //==============================================================================
@@ -574,8 +1073,8 @@ void TransportComponent::onGenerationCompleted(const juce::File& outputFile)
                    : "Ready: " + outputFile.getFileName());
         setStatusText(readyStatus, AppColours::success);
         
-        // Get actual duration from AudioEngine if MIDI or audio is loaded
-        if (audioEngine.hasAudioFileLoaded() || audioEngine.hasMidiLoaded())
+        // Get actual duration from AudioEngine if MIDI, WAV, or Audio Clips are loaded
+        if (audioEngine.hasPlayableContent())
         {
             totalDuration = audioEngine.getTotalDuration();
         }
@@ -668,16 +1167,76 @@ void TransportComponent::playbackPositionChanged(double positionSeconds)
     });
 }
 
+void TransportComponent::audioRecordingStateChanged(bool /*isRecording*/)
+{
+    juce::Component::SafePointer<TransportComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis] {
+        if (safeThis == nullptr)
+            return;
+        safeThis->updateButtonStates();
+    });
+}
+
 //==============================================================================
 void TransportComponent::timerCallback()
 {
     // Sync contextual Save / Save As button whenever dirty or project-file state changes
     updateSaveButtonState(false);
 
+    // Sync Loop toggle, Metronome Click & Count-In pill if toggled via keyboard shortcut
+    if (loopButton.getToggleState() != audioEngine.isLooping())
+        loopButton.setToggleState(audioEngine.isLooping(), juce::dontSendNotification);
+    syncClickAndCountInFromEngine();
+
+    auto& ate = audioEngine.getAudioTrackEngine();
+    const bool isCountingIn = ate.isCountingIn();
+    const bool isRec = audioEngine.isAudioRecording();
+
+    if (isCountingIn)
+    {
+        const double remBeats = ate.getRemainingCountInBeats();
+        const int beatCountdown = juce::jmax(1, (int)std::ceil(remBeats));
+        const double beatFrac = remBeats - std::floor(remBeats);
+        const float pulse = juce::jlimit(0.0f, 1.0f, 1.0f - (float)(1.0 - beatFrac) * 3.2f);
+        const float swingPhase = (float)std::fmod(juce::jmax(0.0, remBeats), 2.0);
+        const float angle = 0.42f * std::cos(swingPhase * juce::MathConstants<float>::pi);
+
+        metronomeButton.setAnimationState(angle, pulse, true);
+        countInButton.setCountdownState(true, beatCountdown, pulse);
+
+        barBeatDisplay.setColour(juce::Label::textColourId, AppColours::warning);
+        barBeatDisplay.setText("CI -" + juce::String(beatCountdown), juce::dontSendNotification);
+        setStatusText("Count-In: " + juce::String(beatCountdown) + " beat" + (beatCountdown > 1 ? "s" : "") + "...",
+                      AppColours::warning);
+        updateButtonStates();
+        return;
+    }
+    else
+    {
+        countInButton.setCountdownState(false, 0, 0.0f);
+        barBeatDisplay.setColour(juce::Label::textColourId, isRec ? AppColours::error : AppColours::primary);
+
+        // Animate metronome pendulum cleanly in sync with BPM when playing with click ON
+        if (audioEngine.isPlaying() && ate.isClickEnabled())
+        {
+            const int bpm = juce::jmax(40, appState.getBPM());
+            const double totalBeats = juce::jmax(0.0, audioEngine.getPlaybackPosition()) / (60.0 / (double)bpm);
+            const double beatFrac = totalBeats - std::floor(totalBeats);
+            const float pulse = juce::jlimit(0.0f, 1.0f, 1.0f - (float)beatFrac * 3.5f);
+            const float swingPhase = (float)std::fmod(totalBeats, 2.0);
+            const float angle = -0.42f * std::cos(swingPhase * juce::MathConstants<float>::pi);
+            metronomeButton.setAnimationState(angle, pulse, false);
+        }
+        else
+        {
+            metronomeButton.setAnimationState(0.38f, 0.0f, false);
+        }
+    }
+
     // Update playback position if playing
     const bool hasLoadedAudio = audioEngine.hasAudioFileLoaded();
     const bool hasMidi = audioEngine.hasMidiLoaded();
-    const bool hasPlayableMedia = hasLoadedAudio || hasMidi;
+    const bool hasPlayableMedia = audioEngine.hasPlayableContent();
 
     if (hasPlayableMedia)
     {
@@ -698,12 +1257,21 @@ void TransportComponent::timerCallback()
             updateTimeDisplay();
         }
         
-        // Show detailed playback debug status with honest mastering-path labeling.
-        setStatusText(juce::String(hasLoadedAudio
-                                       ? "Playing loaded audio file/reference: "
-                                       : "Playing dry/unmastered MIDI preview (no live FX/mastering): ")
-                          + audioEngine.getPlaybackDebugStatus(),
-                      AppColours::success);
+        if (isRec)
+        {
+            setStatusText("Recording Audio Track(s)... press Stop or Rec [R] to finish", AppColours::error);
+        }
+        else
+        {
+            // Show detailed playback debug status with honest mastering-path labeling.
+            setStatusText(juce::String(hasLoadedAudio
+                                           ? "Playing loaded audio file/reference: "
+                                           : (hasMidi ? "Playing dry/unmastered MIDI preview (no live FX/mastering): "
+                                                      : "Playing Audio Tracks: "))
+                              + audioEngine.getPlaybackDebugStatus(),
+                          AppColours::success);
+        }
+        updateButtonStates();
     }
     else if (hasPlayableMedia && !isScrubbingSlider && !positionSlider.isMouseButtonDown())
     {

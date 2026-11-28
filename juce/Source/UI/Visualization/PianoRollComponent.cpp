@@ -64,7 +64,7 @@ PianoRollComponent::PianoRollComponent(mmg::AudioEngine& engine)
 
     padDeckToggleButton.setClickingTogglesState(true);
     padDeckToggleButton.setToggleState(padDeckVisible, juce::dontSendNotification);
-    padDeckToggleButton.setTooltip("Toggle 16-Pad Akai MPC Deck (samples, .xpm kits, QWERTY key mapping & hardware MIDI)");
+    padDeckToggleButton.setTooltip("Toggle 16-Pad Sample Deck (samples, .xpm kits, live chopping, QWERTY & MIDI controllers)");
     padDeckToggleButton.onClick = [this] {
         padDeckVisible = padDeckToggleButton.getToggleState();
         updateToolbarButtonStyles();

@@ -424,7 +424,7 @@ void VisualizationPanel::refreshMpcPadsFromProjectState()
     {
         for (const auto& child : mixerNode)
         {
-            if (!child.hasType(Project::IDs::TRACK))
+            if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
                 continue;
             const int idx = (int)child.getProperty(Project::IDs::index, -1);
             if (idx < 0)
@@ -1004,7 +1004,14 @@ void VisualizationPanel::mpcChopsAppliedToTrack(const juce::String& sampleName, 
     const juce::String cleanSample = sampleName.trim();
     const juce::String sampleTrackName = cleanSample.isNotEmpty()
         ? ("Sample: " + cleanSample.substring(0, 20))
-        : juce::String("MPC Sample Track");
+        : juce::String("Sample Pad Track");
+
+    // Never overwrite a linear Audio Track with an MPC Sample MIDI track
+    const int activeProjTrack = (pianoRoll && pianoRoll->getSoloedTrack() >= 0)
+        ? pianoRoll->getSoloedTrack()
+        : juce::jmax(0, selectedTrackIndex);
+    if (!createNewSampleTrack && state.isTrackAudio(activeProjTrack))
+        createNewSampleTrack = true;
 
     if (createNewSampleTrack && arrangementView != nullptr)
     {
@@ -1014,7 +1021,7 @@ void VisualizationPanel::mpcChopsAppliedToTrack(const juce::String& sampleName, 
         {
             for (const auto& child : mixerNode)
             {
-                if (!child.hasType(Project::IDs::TRACK))
+                if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
                     continue;
                 const int idx = (int)child.getProperty(Project::IDs::index, -1);
                 const int ch = child.hasProperty(Project::IDs::midiChannel)
@@ -1215,8 +1222,20 @@ void VisualizationPanel::mpcHardwareActionReceived(mmg::MpcHardwareAction action
                     {
                         const bool nextSolo = !(bool)trackNode.getProperty(Project::IDs::solo, false);
                         appState.getProjectState().setTrackSolo(idx, nextSolo);
-                        if (auto* t = audioEngine.getTrack(idx))
-                            t->setSolo(nextSolo);
+                        if (Project::ProjectState::isAudioTrack(trackNode))
+                        {
+                            const int audioTrackId = (int)trackNode.getProperty(Project::IDs::audioTrackId, -1);
+                            if (audioTrackId > 0)
+                                audioEngine.getAudioTrackEngine().setTrackSolo(audioTrackId, nextSolo);
+                        }
+                        else
+                        {
+                            const int midiCh = trackNode.hasProperty(Project::IDs::midiChannel)
+                                ? (int)trackNode.getProperty(Project::IDs::midiChannel)
+                                : idx;
+                            if (auto* t = audioEngine.getTrack(midiCh))
+                                t->setSolo(nextSolo);
+                        }
                         infoLabel.setText("MPC Track " + juce::String(idx + 1) + (nextSolo ? " Solo ON" : " Solo OFF"),
                                           juce::dontSendNotification);
                     }
@@ -1297,6 +1316,10 @@ void VisualizationPanel::arrangementTrackSelected(int trackIndex)
     selectedTrackIndex = trackIndex;
     updateDefaultSynthControlsVisibility();
 
+    // Linear Audio Tracks do not use Default Synth controls, Piano Roll, or MPC MIDI track routing
+    if (appState.getProjectState().isTrackAudio(trackIndex))
+        return;
+
     // Sync Default Synth controls from saved per-track state
     syncDefaultSynthControlsFromProject(trackIndex);
     applyDefaultSynthControlsToEngine(trackIndex);
@@ -1327,6 +1350,14 @@ void VisualizationPanel::arrangementTrackPianoRollRequested(int trackIndex)
     DBG("ArrangementView requested Piano Roll for track " << trackIndex);
     
     selectedTrackIndex = trackIndex;
+
+    if (appState.getProjectState().isTrackAudio(trackIndex))
+    {
+        updateDefaultSynthControlsVisibility();
+        infoLabel.setText("Audio Track " + juce::String(trackIndex + 1) + " selected (linear audio - no Piano Roll)",
+                          juce::dontSendNotification);
+        return;
+    }
 
     // Switch to Piano Roll tab and solo the requested track
     showTab(1);  // Piano Roll is tab 1
@@ -1446,10 +1477,17 @@ void VisualizationPanel::updateDefaultSynthControlsVisibility()
         auto trackNode = appState.getProjectState().getTrackNode(selectedTrackIndex);
         if (trackNode.isValid())
         {
-            auto id = trackNode.getProperty(Project::IDs::instrumentId).toString();
-            if (id.isEmpty())
-                id = "default_sine";
-            isDefaultSynth = (id.isEmpty() || id == "default_sine");
+            if (Project::ProjectState::isAudioTrack(trackNode))
+            {
+                isDefaultSynth = false;
+            }
+            else
+            {
+                auto id = trackNode.getProperty(Project::IDs::instrumentId).toString();
+                if (id.isEmpty())
+                    id = "default_sine";
+                isDefaultSynth = (id.isEmpty() || id == "default_sine");
+            }
         }
         else if (selectedTrackIndex < trackInstrumentIds.size())
         {
@@ -1497,6 +1535,21 @@ void VisualizationPanel::arrangementTrackLoadSFZRequested(int trackIndex)
     DBG("Track " << trackIndex << " SFZ load requested");
     listeners.call([trackIndex](Listener& l) {
         l.trackLoadSFZRequested(trackIndex);
+    });
+}
+
+void VisualizationPanel::arrangementTrackOpenFxChainRequested(int trackIndex)
+{
+    listeners.call([trackIndex](Listener& l) {
+        l.trackOpenFxChainRequested(trackIndex);
+    });
+}
+
+void VisualizationPanel::arrangementStatusMessage(const juce::String& message, bool isError)
+{
+    infoLabel.setText(message, juce::dontSendNotification);
+    listeners.call([&message, isError](Listener& l) {
+        l.statusMessageRequested(message, isError);
     });
 }
 

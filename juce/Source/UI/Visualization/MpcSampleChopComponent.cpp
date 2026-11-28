@@ -105,8 +105,14 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
     tabAppButton.onClick = [this] { setCaptureTab(CaptureTab::AppOrSystem); };
     addAndMakeVisible(tabAppButton);
 
-    tabResampleButton.setTooltip("Resample Apollo's own master mix output (2/4/8 Bars or Free) directly into the Chop Editor");
-    tabResampleButton.onClick = [this] { setCaptureTab(CaptureTab::MasterResample); };
+    tabResampleButton.setTooltip("Record live Mic/Line vocals or resample Apollo's click-free Master Mix (2/4/8 Bars or Free) directly into the Chop Editor");
+    tabResampleButton.onClick = [this]
+    {
+        setCaptureTab(CaptureTab::MasterResample);
+        const auto src = static_cast<ResampleSource>(activeResampleSource.load(std::memory_order_relaxed));
+        if (src != ResampleSource::MasterMix && audioEngine.getActiveInputChannelCount() == 0)
+            audioEngine.ensureAudioInputOpen(2, false);
+    };
     addAndMakeVisible(tabResampleButton);
 
     tabUrlButton.setTooltip("Paste a YouTube or audio URL to grab a section straight into the Chop Editor");
@@ -184,9 +190,38 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
     };
     addAndMakeVisible(appRecordButton);
 
-    // Master Resample controls
+    // Pre-allocate audio-thread scratch buffers for click-free Mic / Master+Mic routing (zero allocs)
+    resampleScratchL.assign(8192, 0.0f);
+    resampleScratchR.assign(8192, 0.0f);
+
+    // Mic / Line & Master Resample controls
+    styleCombo(resampleSourceCombo);
+    resampleSourceCombo.setTooltip("Select live audio source (Metronome Click is automatically excluded so only clean vocals/mix are captured)");
+    resampleSourceCombo.addItem("Mic / Line (1-2)", 1);
+    resampleSourceCombo.addItem("Mic Ch 1 (Mono)", 2);
+    resampleSourceCombo.addItem("Mic Ch 2 (Mono)", 3);
+    resampleSourceCombo.addItem("Master Mix", 4);
+    resampleSourceCombo.addItem("Master + Mic", 5);
+    resampleSourceCombo.setSelectedId(1, juce::dontSendNotification);
+    resampleSourceCombo.onChange = [this]
+    {
+        const int idx = juce::jlimit(0, 4, resampleSourceCombo.getSelectedId() - 1);
+        activeResampleSource.store(idx, std::memory_order_release);
+        const auto src = static_cast<ResampleSource>(idx);
+        if (src != ResampleSource::MasterMix && audioEngine.getActiveInputChannelCount() == 0)
+        {
+            const juce::String inErr = audioEngine.ensureAudioInputOpen(2, false);
+            if (inErr.isNotEmpty())
+                emitStatus("Audio input unavailable: " + inErr);
+            else
+                emitStatus("Mic / Line input ready (" + audioEngine.getActiveInputDeviceName() + ")");
+        }
+        updateControlVisibilityAndStyles();
+    };
+    addChildComponent(resampleSourceCombo);
+
     styleCombo(resampleBarsCombo);
-    resampleBarsCombo.setTooltip("Resample length locked to Apollo's project BPM");
+    resampleBarsCombo.setTooltip("Capture length locked to Apollo's project BPM (or Free manual stop)");
     resampleBarsCombo.addItem("2 Bars", 2);
     resampleBarsCombo.addItem("4 Bars", 4);
     resampleBarsCombo.addItem("8 Bars", 8);
@@ -194,7 +229,19 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
     resampleBarsCombo.setSelectedId(4, juce::dontSendNotification);
     addChildComponent(resampleBarsCombo);
 
-    resampleButton.setTooltip("Record Apollo's master mix bus straight into the Chop Editor");
+    retakeButton.setTooltip("Try Again: discard this take (deleting unsaved temp file) and immediately start a fresh Mic/Resample recording");
+    retakeButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcAmber.withAlpha(0.24f));
+    retakeButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAmber);
+    retakeButton.onClick = [this]
+    {
+        if (captureEngine.getState() == mmg::MpcCaptureState::RecordingMaster)
+            return;
+        discardCurrentSample(true);
+        startResampleOrMicCapture();
+    };
+    addChildComponent(retakeButton);
+
+    resampleButton.setTooltip("Record selected Mic/Line or click-free Master Mix straight into the Chop Editor (metronome stays audible in headphones, never recorded)");
     resampleButton.onClick = [this]
     {
         if (captureEngine.getState() == mmg::MpcCaptureState::RecordingMaster)
@@ -205,31 +252,11 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
                 audioEngine.removeVisualizationListener(this);
                 visualizationListenerAttached = false;
             }
+            stopResampleTransportIfOwned();
         }
         else
         {
-            stopLazyChop(true);
-            audioEngine.getMpcPadSampler().stopChopPreview();
-            if (projectState != nullptr)
-                captureEngine.setOutputDirectory(mmg::MpcSampleCaptureEngine::resolveCapturedSamplesDirectory(projectState->getCurrentFile()));
-
-            const int sel = resampleBarsCombo.getSelectedId();
-            const int numBars = (sel == 100) ? 0 : sel;
-            const double bpm = getProjectBpm();
-            const double sr = (audioEngine.getSampleRate() > 0.0) ? audioEngine.getSampleRate() : 44100.0;
-
-            if (!visualizationListenerAttached)
-            {
-                audioEngine.addVisualizationListener(this);
-                visualizationListenerAttached = true;
-            }
-
-            if (captureEngine.startMasterResample(numBars, bpm, sr))
-            {
-                if (!audioEngine.isPlaying())
-                    audioEngine.play();
-                emitStatus(captureEngine.getStatusText());
-            }
+            startResampleOrMicCapture();
         }
         updateControlVisibilityAndStyles();
     };
@@ -362,13 +389,71 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
         repaint();
     });
 
+    splitSliceButton.setTooltip("Insert a slice cut at the current audition playhead (or split selected slice in half; double-clicking waveform also splits)");
+    splitSliceButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcControlRaised);
+    splitSliceButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    splitSliceButton.onClick = [this]
+    {
+        dismissTextEditorFocus();
+        splitAtPlayheadOrSelectedMidpoint();
+    };
+    addAndMakeVisible(splitSliceButton);
+
+    deleteSliceButton.setTooltip("Delete / merge the selected chop slice into its neighbor (Delete / Backspace key also works)");
+    deleteSliceButton.setColour(juce::TextButton::buttonColourId, AppColours::error.withAlpha(0.22f));
+    deleteSliceButton.setColour(juce::TextButton::textColourOffId, AppColours::error.brighter(0.25f));
+    deleteSliceButton.onClick = [this]
+    {
+        dismissTextEditorFocus();
+        deleteSelectedSlice();
+    };
+    addAndMakeVisible(deleteSliceButton);
+
+    clearSlicesButton.setTooltip("Reset all chops back to 1 clean whole sample (A01) - great for full vocal phrases or starting fresh");
+    clearSlicesButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcControlRaised);
+    clearSlicesButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    clearSlicesButton.onClick = [this]
+    {
+        dismissTextEditorFocus();
+        resetToSingleWholeSlice();
+    };
+    addAndMakeVisible(clearSlicesButton);
+
+    discardSampleButton.setTooltip("Discard this sample from the editor (safely deletes unsaved temporary recording from disk)");
+    discardSampleButton.setColour(juce::TextButton::buttonColourId, AppColours::error.withAlpha(0.18f));
+    discardSampleButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    discardSampleButton.onClick = [this]
+    {
+        dismissTextEditorFocus();
+        discardCurrentSample(true);
+    };
+    addAndMakeVisible(discardSampleButton);
+
     zeroSnapToggle.setClickingTogglesState(true);
     zeroSnapToggle.setToggleState(zeroSnapEnabled, juce::dontSendNotification);
-    zeroSnapToggle.setTooltip("Snap chop markers to nearest zero-crossing (+/- 128 samples) to eliminate clicks");
+    zeroSnapToggle.setTooltip("No-Click (Zero-Crossing Snap): ON gently nudges slice edges to silent zero-crossings so pads never click or pop when triggered");
     zeroSnapToggle.onClick = [this]
     {
         zeroSnapEnabled = zeroSnapToggle.getToggleState();
         updateControlVisibilityAndStyles();
+        if (zeroSnapEnabled && loadedSample != nullptr && !slices.empty())
+        {
+            const int64_t len = loadedSample->lengthInSamples;
+            for (int i = 0; i < (int)slices.size(); ++i)
+            {
+                mmg::MpcSampleChopper::moveSliceBoundary(slices, i, true,
+                    slices[(size_t)i].startSample, len, true,
+                    &loadedSample->buffer, true);
+            }
+            emitStatus("No-Click ON: snapped " + juce::String((int)slices.size()) + " slice edges to silent points (prevents pops)");
+            repaint();
+        }
+        else
+        {
+            emitStatus(zeroSnapEnabled
+                ? "No-Click ON: future slice edges snap to silent zero-crossings"
+                : "No-Click OFF: exact sample slice boundaries");
+        }
     };
     addAndMakeVisible(zeroSnapToggle);
 
@@ -403,21 +488,24 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
     addAndMakeVisible(thresholdSensSlider);
 
     styleCombo(minSliceMsCombo);
-    minSliceMsCombo.setTooltip("Minimum spacing between detected transient slices");
+    minSliceMsCombo.setTooltip("Minimum spacing between auto-detected chops (60ms for drums, 250-500ms for vocal phrases)");
     minSliceMsCombo.addItem("40ms", 40);
     minSliceMsCombo.addItem("60ms", 60);
     minSliceMsCombo.addItem("100ms", 100);
     minSliceMsCombo.addItem("160ms", 160);
+    minSliceMsCombo.addItem("250ms", 250);
+    minSliceMsCombo.addItem("500ms", 500);
     minSliceMsCombo.setSelectedId(60, juce::dontSendNotification);
     minSliceMsCombo.onChange = [this] { if (activeChopMode == ChopMode::Threshold && loadedSample != nullptr) runCurrentAutoChop(); };
     addAndMakeVisible(minSliceMsCombo);
 
     styleCombo(regionCountCombo);
     regionCountCombo.setTooltip("Equal region slices across the full sample");
+    regionCountCombo.addItem("2 Slices", 2);
     regionCountCombo.addItem("4 Slices", 4);
     regionCountCombo.addItem("8 Slices", 8);
     regionCountCombo.addItem("16 Slices", 16);
-    regionCountCombo.setSelectedId(16, juce::dontSendNotification);
+    regionCountCombo.setSelectedId(4, juce::dontSendNotification);
     regionCountCombo.onChange = [this] { if (activeChopMode == ChopMode::Regions && loadedSample != nullptr) runCurrentAutoChop(); };
     addChildComponent(regionCountCombo);
 
@@ -426,7 +514,7 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
     sampleBpmSlider.setRange(50.0, 200.0, 0.5);
     sampleBpmSlider.setValue(getProjectBpm(), juce::dontSendNotification);
     sampleBpmSlider.setTextValueSuffix("bpm");
-    sampleBpmSlider.setTooltip("Original tempo of the loaded sample (used for BPM Grid slicing & MPC Auto-Repitch)");
+    sampleBpmSlider.setTooltip("Original tempo of the loaded sample (used for BPM Grid slicing & Auto-Repitch)");
     sampleBpmSlider.setColour(juce::Slider::trackColourId, AppColours::mpcAmber.withAlpha(0.75f));
     sampleBpmSlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
     sampleBpmSlider.setColour(juce::Slider::backgroundColourId, AppColours::mpcControlBg);
@@ -447,7 +535,7 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
     addChildComponent(beatsPerSliceCombo);
 
     autoRepitchToggle.setClickingTogglesState(true);
-    autoRepitchToggle.setTooltip("Classic MPC Auto-Repitch: shifts applied chop pitch by 12*log2(ProjectBPM / SampleBPM) to lock tempo");
+    autoRepitchToggle.setTooltip("Auto-Repitch: shifts applied chop pitch by 12*log2(ProjectBPM / SampleBPM) to lock tempo");
     autoRepitchToggle.onClick = [this]
     {
         autoRepitchEnabled = autoRepitchToggle.getToggleState();
@@ -460,7 +548,7 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
     };
     addChildComponent(autoRepitchToggle);
 
-    sliceNowButton.setTooltip("Generate chop slices using current mode & parameters");
+    sliceNowButton.setTooltip("Auto-Chop: automatically re-slice the waveform using the selected mode (Threshold / Regions / BPM Grid)");
     sliceNowButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcControlRaised);
     sliceNowButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     sliceNowButton.onClick = [this]
@@ -527,19 +615,19 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
     };
     addAndMakeVisible(applyPlayModeButton);
 
-    applyToPadsButton.setTooltip("Apply chops zero-copy to MPC Pads A01..A16 on the active track (promotes Default Sine track to Sample Track)");
+    applyToPadsButton.setTooltip("Apply chops zero-copy to Pads A01..A16 on the active track (promotes Default Sine track to Sample Pad Track)");
     applyToPadsButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcAccent.withAlpha(0.28f));
     applyToPadsButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAccentStrong);
     applyToPadsButton.onClick = [this] { applySlicesToPads(false); };
     addAndMakeVisible(applyToPadsButton);
 
-    applyToNewTrackButton.setTooltip("Create a dedicated new MPC Sample Track in the current Apollo song and apply these chops to it");
+    applyToNewTrackButton.setTooltip("Create a dedicated new Sample Pad Track in the current Apollo song and apply these chops to it");
     applyToNewTrackButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcAmber.withAlpha(0.24f));
     applyToNewTrackButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAmber);
     applyToNewTrackButton.onClick = [this] { applySlicesToPads(true); };
     addAndMakeVisible(applyToNewTrackButton);
 
-    saveKitButton.setTooltip("Save these chopped pads as a permanent reusable MPC Instrument / Kit (.xpm + bundled WAV) in UserKits");
+    saveKitButton.setTooltip("Save these chopped pads as a permanent reusable Sample Kit / Instrument (.xpm + bundled WAV) in UserKits");
     saveKitButton.setColour(juce::TextButton::buttonColourId, AppColours::primary.withAlpha(0.24f));
     saveKitButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     saveKitButton.onClick = [this]
@@ -551,8 +639,9 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
 
     // Prevent toolbar buttons/sliders from hijacking Spacebar DAW transport
     for (auto* b : { &loadFileButton, &tabAppButton, &tabResampleButton, &tabUrlButton, &popOutButton,
-                     &refreshAppsButton, &threshAutoToggle, &appRecordButton, &resampleButton, &urlGrabButton,
-                     &playPreviewButton, &zoomInButton, &zoomOutButton, &zoomFitButton, &zeroSnapToggle,
+                     &refreshAppsButton, &threshAutoToggle, &appRecordButton, &retakeButton, &resampleButton, &urlGrabButton,
+                     &playPreviewButton, &splitSliceButton, &deleteSliceButton, &clearSlicesButton, &discardSampleButton,
+                     &zoomInButton, &zoomOutButton, &zoomFitButton, &zeroSnapToggle,
                      &autoRepitchToggle, &sliceNowButton, &lazyStartButton, &lazyTapButton, &lazyUndoButton,
                      &applyPlayModeButton, &applyToPadsButton, &applyToNewTrackButton, &saveKitButton })
     {
@@ -585,7 +674,7 @@ void MpcSampleChopComponent::setPoppedOutState(bool isPopped)
     poppedOut = isPopped;
     popOutButton.setButtonText(poppedOut ? "Dock" : "Pop Out");
     popOutButton.setTooltip(poppedOut
-        ? "Dock Sample Chop Editor back inside the MPC Pad Deck"
+        ? "Dock Sample Chop Editor back inside the 16-Pad Deck"
         : "Pop Chop Editor into a large floating window so you can see both the 16 pads and full waveform");
     resized();
     repaint();
@@ -619,6 +708,75 @@ void MpcSampleChopComponent::emitStatus(const juce::String& text)
     repaint();
 }
 
+void MpcSampleChopComponent::stopResampleTransportIfOwned()
+{
+    if (startedTransportForResample)
+    {
+        startedTransportForResample = false;
+        if (audioEngine.isPlaying())
+            audioEngine.stop();
+    }
+}
+
+void MpcSampleChopComponent::startResampleOrMicCapture()
+{
+    stopLazyChop(true);
+    audioEngine.getMpcPadSampler().stopChopPreview();
+    if (projectState != nullptr)
+        captureEngine.setOutputDirectory(mmg::MpcSampleCaptureEngine::resolveCapturedSamplesDirectory(projectState->getCurrentFile()));
+
+    const auto src = static_cast<ResampleSource>(juce::jlimit(0, 4, resampleSourceCombo.getSelectedId() - 1));
+    activeResampleSource.store(static_cast<int>(src), std::memory_order_release);
+
+    if (src != ResampleSource::MasterMix)
+    {
+        const int reqCh = (src == ResampleSource::MicCh1Mono) ? 1 : 2;
+        if (audioEngine.getActiveInputChannelCount() < reqCh)
+        {
+            const juce::String inErr = audioEngine.ensureAudioInputOpen(reqCh, false);
+            if (inErr.isNotEmpty())
+            {
+                emitStatus("Cannot capture Mic/Line: " + inErr);
+                updateControlVisibilityAndStyles();
+                return;
+            }
+        }
+    }
+
+    const int sel = resampleBarsCombo.getSelectedId();
+    const int numBars = (sel == 100) ? 0 : sel;
+    const double bpm = getProjectBpm();
+    const double sr = (audioEngine.getSampleRate() > 0.0) ? audioEngine.getSampleRate() : 48000.0;
+
+    juce::String prefix = "Master_Resample";
+    if (src == ResampleSource::MicLineStereo)      prefix = "Mic_Line_Sample";
+    else if (src == ResampleSource::MicCh1Mono)    prefix = "Mic_Ch1_Sample";
+    else if (src == ResampleSource::MicCh2Mono)    prefix = "Mic_Ch2_Sample";
+    else if (src == ResampleSource::MasterPlusMic) prefix = "Master_Mic_Sample";
+
+    if (!visualizationListenerAttached)
+    {
+        audioEngine.addVisualizationListener(this);
+        visualizationListenerAttached = true;
+    }
+
+    if (captureEngine.startMasterResample(numBars, bpm, sr, prefix))
+    {
+        startedTransportForResample = false;
+        const bool needTransport = (numBars > 0)
+                                || (src == ResampleSource::MasterMix)
+                                || (src == ResampleSource::MasterPlusMic)
+                                || audioEngine.getAudioTrackEngine().isClickEnabled();
+        if (needTransport && !audioEngine.isPlaying())
+        {
+            audioEngine.play();
+            startedTransportForResample = true;
+        }
+        emitStatus(captureEngine.getStatusText());
+    }
+    updateControlVisibilityAndStyles();
+}
+
 void MpcSampleChopComponent::stopAllActivity()
 {
     stopLazyChop(true);
@@ -629,7 +787,112 @@ void MpcSampleChopComponent::stopAllActivity()
         visualizationListenerAttached = false;
     }
     captureEngine.cancelAll();
+    stopResampleTransportIfOwned();
     updateControlVisibilityAndStyles();
+}
+
+void MpcSampleChopComponent::discardCurrentSample(bool deleteTempWavFile)
+{
+    stopLazyChop(false);
+    audioEngine.getMpcPadSampler().stopChopPreview();
+
+    bool removedTempFile = false;
+    if (deleteTempWavFile && !lastCaptureSavedOrApplied && lastCapturedWavFile.existsAsFile())
+    {
+        removedTempFile = lastCapturedWavFile.deleteFile();
+    }
+
+    lastCapturedWavFile = juce::File();
+    lastCaptureSavedOrApplied = false;
+    loadedSample.reset();
+    slices.clear();
+    selectedSliceIndex = -1;
+    viewStartFrac = 0.0;
+    viewEndFrac = 1.0;
+    rebuildWaveformCache();
+    updateControlVisibilityAndStyles();
+    emitStatus(removedTempFile
+        ? "Discarded take and cleaned up temp WAV - ready to record again"
+        : "Cleared sample from Chop Editor");
+    repaint();
+}
+
+bool MpcSampleChopComponent::deleteSelectedSlice()
+{
+    if (loadedSample == nullptr || slices.size() <= 1)
+    {
+        emitStatus("At least 1 slice must remain (use Discard to clear the sample)");
+        return false;
+    }
+
+    const int idx = (selectedSliceIndex >= 0 && selectedSliceIndex < (int)slices.size())
+        ? selectedSliceIndex
+        : ((int)slices.size() - 1);
+
+    if (idx > 0)
+        slices[(size_t)(idx - 1)].endSample = slices[(size_t)idx].endSample;
+    else if (slices.size() > 1)
+        slices[1].startSample = slices[0].startSample;
+
+    slices.erase(slices.begin() + idx);
+    selectedSliceIndex = juce::jlimit(0, (int)slices.size() - 1, idx - 1);
+    updateControlVisibilityAndStyles();
+    emitStatus("Removed slice (" + juce::String((int)slices.size()) + " remaining)");
+    repaint();
+    return true;
+}
+
+void MpcSampleChopComponent::splitAtPlayheadOrSelectedMidpoint()
+{
+    if (loadedSample == nullptr || loadedSample->lengthInSamples <= 2)
+        return;
+
+    const int64_t len = loadedSample->lengthInSamples;
+    int64_t splitPos = len / 2;
+
+    auto& sampler = audioEngine.getMpcPadSampler();
+    if (sampler.isChopPreviewPlaying())
+    {
+        splitPos = juce::jlimit<int64_t>(1, len - 1, sampler.getChopPreviewSamplePosition());
+    }
+    else if (selectedSliceIndex >= 0 && selectedSliceIndex < (int)slices.size())
+    {
+        const auto& s = slices[(size_t)selectedSliceIndex];
+        splitPos = s.startSample + (s.endSample - s.startSample) / 2;
+    }
+    else if (!slices.empty())
+    {
+        const auto& s = slices.back();
+        splitPos = s.startSample + (s.endSample - s.startSample) / 2;
+    }
+
+    const int created = mmg::MpcSampleChopper::insertManualSplit(
+        slices, splitPos, len, mmg::MpcPadSampler::numPads,
+        &loadedSample->buffer, zeroSnapEnabled);
+    if (created >= 0)
+    {
+        selectedSliceIndex = created;
+        auditionSlice(created);
+        updateControlVisibilityAndStyles();
+        emitStatus("Split into " + juce::String((int)slices.size()) + " slices (selected " + formatPadBadge(created) + ")");
+    }
+    else
+    {
+        emitStatus("Could not split here (max 16 slices or slice too short)");
+    }
+}
+
+void MpcSampleChopComponent::resetToSingleWholeSlice()
+{
+    if (loadedSample == nullptr || loadedSample->lengthInSamples <= 1)
+        return;
+
+    slices.clear();
+    slices.push_back({ 0, loadedSample->lengthInSamples });
+    selectedSliceIndex = 0;
+    updateControlVisibilityAndStyles();
+    emitStatus("Reset to 1 whole slice (A01) - double-click waveform or click + Split to place custom chops");
+    repaint();
 }
 
 //==============================================================================
@@ -647,14 +910,17 @@ bool MpcSampleChopComponent::loadAudioFile(const juce::File& file)
         return false;
     }
 
+    lastCapturedWavFile = juce::File();
+    lastCaptureSavedOrApplied = true; // User-loaded file on disk must NEVER be deleted by Discard/Retake!
     loadSharedSample(decoded, 0.0, "Loaded " + file.getFileName() + " ("
-                     + formatDurationSec((double)decoded->lengthInSamples / decoded->sampleRate) + ")");
+                     + formatDurationSec((double)decoded->lengthInSamples / decoded->sampleRate) + ")", true);
     return true;
 }
 
 void MpcSampleChopComponent::loadSharedSample(std::shared_ptr<const mmg::MpcPadSampleData> sample,
                                               double hintBpm,
-                                              const juce::String& statusMsg)
+                                              const juce::String& statusMsg,
+                                              bool autoSliceOnLoad)
 {
     stopLazyChop(false);
     audioEngine.getMpcPadSampler().stopChopPreview();
@@ -674,10 +940,15 @@ void MpcSampleChopComponent::loadSharedSample(std::shared_ptr<const mmg::MpcPadS
 
     if (loadedSample != nullptr && loadedSample->lengthInSamples > 1)
     {
-        if (activeChopMode != ChopMode::LazyChop)
+        if (autoSliceOnLoad && activeChopMode != ChopMode::LazyChop)
+        {
             runCurrentAutoChop();
+        }
         else
+        {
             slices.push_back({ 0, loadedSample->lengthInSamples });
+            selectedSliceIndex = 0;
+        }
     }
 
     updateControlVisibilityAndStyles();
@@ -801,12 +1072,13 @@ void MpcSampleChopComponent::runCurrentAutoChop()
         if (autoRepitchEnabled)
         {
             const float st = mmg::MpcSampleChopper::computeAutoRepitchSemitones(getProjectBpm(), sampleBpm);
-            msg += " · Repitch " + juce::String(st >= 0.0f ? "+" : "") + juce::String(st, 1) + " st";
+            msg += " | Repitch " + juce::String(st >= 0.0f ? "+" : "") + juce::String(st, 1) + " st";
         }
         emitStatus(msg);
     }
 
     selectedSliceIndex = slices.empty() ? -1 : 0;
+    updateControlVisibilityAndStyles();
     repaint();
 }
 
@@ -934,16 +1206,17 @@ bool MpcSampleChopComponent::applySlicesToPads(bool createNewSampleTrack)
                                                                          applyPlayMode);
     if (assigned > 0)
     {
+        lastCaptureSavedOrApplied = true;
         if (!createNewSampleTrack)
             audioEngine.setMpcPadPlaybackTrack(activeAudioTrackIndex);
 
         juce::String summary = "Applied " + juce::String(assigned) + " chops (" + loadedSample->sampleName + ") to A01.."
                              + formatPadBadge(assigned - 1)
-                             + (applyPlayMode == mmg::MpcPadPlayMode::NoteOn ? " · Hold" : " · 1-Shot");
+                             + (applyPlayMode == mmg::MpcPadPlayMode::NoteOn ? " | Hold" : " | 1-Shot");
         if (chokeGroup > 0)
-            summary += " · Choke G" + juce::String(chokeGroup);
+            summary += " | Choke G" + juce::String(chokeGroup);
         if (std::abs(repitchSt) > 0.05f)
-            summary += " · " + juce::String(repitchSt >= 0.0f ? "+" : "") + juce::String(repitchSt, 1) + "st";
+            summary += " | " + juce::String(repitchSt >= 0.0f ? "+" : "") + juce::String(repitchSt, 1) + "st";
 
         emitStatus(summary);
         if (onChopsApplied)
@@ -963,6 +1236,10 @@ void MpcSampleChopComponent::auditionSlice(int sliceIndex)
     selectedSliceIndex = sliceIndex;
     const auto& s = slices[(size_t)sliceIndex];
     audioEngine.getMpcPadSampler().startChopPreview(loadedSample, s.startSample, s.endSample, false, 0.92f);
+    const double dur = (double)(s.endSample - s.startSample) / juce::jmax(1.0, loadedSample->sampleRate);
+    emitStatus("Selected " + formatPadBadge(sliceIndex) + " (" + formatDurationSec(dur)
+               + ") | drag line to trim, double-click / + Split to cut, Del Slice to remove");
+    updateControlVisibilityAndStyles();
     repaint();
 }
 
@@ -982,13 +1259,86 @@ void MpcSampleChopComponent::audioSamplesReady(const float* leftSamples,
                                                const float* rightSamples,
                                                int numSamples)
 {
-    if (captureEngine.getState() == mmg::MpcCaptureState::RecordingMaster)
+    audioSamplesAndInputReady(leftSamples, rightSamples, nullptr, 0, numSamples);
+}
+
+void MpcSampleChopComponent::audioSamplesAndInputReady(const float* masterLeft,
+                                                       const float* masterRight,
+                                                       const juce::AudioBuffer<float>* hardwareInput,
+                                                       int inputStartSample,
+                                                       int numSamples)
+{
+    if (captureEngine.getState() != mmg::MpcCaptureState::RecordingMaster || numSamples <= 0)
+        return;
+
+    const double sr = audioEngine.getSampleRate();
+    const auto src = static_cast<ResampleSource>(activeResampleSource.load(std::memory_order_acquire));
+
+    if (src == ResampleSource::MasterMix)
     {
-        captureEngine.pushMasterAudioBlock(leftSamples,
-                                           rightSamples,
-                                           numSamples,
-                                           audioEngine.getSampleRate());
+        captureEngine.pushMasterAudioBlock(masterLeft, masterRight, numSamples, sr);
+        return;
     }
+
+    const int n = juce::jmin(numSamples, static_cast<int>(resampleScratchL.size()));
+    if (n <= 0)
+        return;
+
+    const bool hasInput = (hardwareInput != nullptr
+                           && hardwareInput->getNumChannels() > 0
+                           && inputStartSample >= 0
+                           && inputStartSample + n <= hardwareInput->getNumSamples());
+
+    float* outL = resampleScratchL.data();
+    float* outR = resampleScratchR.data();
+
+    if (src == ResampleSource::MicLineStereo)
+    {
+        if (hasInput)
+        {
+            const float* in0 = hardwareInput->getReadPointer(0, inputStartSample);
+            const float* in1 = (hardwareInput->getNumChannels() > 1)
+                ? hardwareInput->getReadPointer(1, inputStartSample)
+                : in0;
+            captureEngine.pushMasterAudioBlock(in0, in1, n, sr);
+            return;
+        }
+        std::fill_n(outL, n, 0.0f);
+        std::fill_n(outR, n, 0.0f);
+        captureEngine.pushMasterAudioBlock(outL, outR, n, sr);
+        return;
+    }
+
+    if (src == ResampleSource::MicCh1Mono || src == ResampleSource::MicCh2Mono)
+    {
+        const int chIdx = (src == ResampleSource::MicCh2Mono) ? 1 : 0;
+        if (hasInput && chIdx < hardwareInput->getNumChannels())
+        {
+            const float* inMono = hardwareInput->getReadPointer(chIdx, inputStartSample);
+            captureEngine.pushMasterAudioBlock(inMono, inMono, n, sr);
+            return;
+        }
+        std::fill_n(outL, n, 0.0f);
+        std::fill_n(outR, n, 0.0f);
+        captureEngine.pushMasterAudioBlock(outL, outR, n, sr);
+        return;
+    }
+
+    // Master + Mic (click-free master mix summed with live hardware inputs 1-2)
+    const float* in0 = hasInput ? hardwareInput->getReadPointer(0, inputStartSample) : nullptr;
+    const float* in1 = (hasInput && hardwareInput->getNumChannels() > 1)
+        ? hardwareInput->getReadPointer(1, inputStartSample)
+        : in0;
+    for (int i = 0; i < n; ++i)
+    {
+        const float ml = (masterLeft != nullptr) ? masterLeft[i] : 0.0f;
+        const float mr = (masterRight != nullptr) ? masterRight[i] : ml;
+        const float il = (in0 != nullptr) ? in0[i] : 0.0f;
+        const float ir = (in1 != nullptr) ? in1[i] : 0.0f;
+        outL[i] = juce::jlimit(-1.0f, 1.0f, ml + il);
+        outR[i] = juce::jlimit(-1.0f, 1.0f, mr + ir);
+    }
+    captureEngine.pushMasterAudioBlock(outL, outR, n, sr);
 }
 
 void MpcSampleChopComponent::handleCaptureCompleted(mmg::MpcCaptureResult result)
@@ -998,14 +1348,25 @@ void MpcSampleChopComponent::handleCaptureCompleted(mmg::MpcCaptureResult result
         audioEngine.removeVisualizationListener(this);
         visualizationListenerAttached = false;
     }
+    stopResampleTransportIfOwned();
 
     if (result.success && result.sampleData != nullptr)
     {
+        lastCapturedWavFile = result.savedWavFile;
+        lastCaptureSavedOrApplied = false;
+
+        // Fresh Mic / Vocal captures stay as 1 clean whole phrase (A01) instead of shredding
+        // vocal vibrato into 16 slivers; users can split phrases manually (+ Split / double-click)
+        // or click Auto-Chop anytime!
+        const bool isMicTake = result.sourceName.startsWithIgnoreCase("Mic_");
+
         const double sec = (double)result.sampleData->lengthInSamples / juce::jmax(1.0, result.sampleData->sampleRate);
-        juce::String msg = "Sampled " + formatDurationSec(sec) + " (" + result.sourceName + ")";
-        if (result.savedWavFile.existsAsFile())
-            msg += " · saved " + result.savedWavFile.getFileName();
-        loadSharedSample(result.sampleData, result.detectedOrHintBpm, msg);
+        juce::String msg = isMicTake
+            ? ("Recorded " + formatDurationSec(sec) + " vocal (1 slice A01) - double-click/+ Split to chop, Retake to retry, or Apply")
+            : ("Sampled " + formatDurationSec(sec) + " (" + result.sourceName + ")");
+        if (!isMicTake && result.savedWavFile.existsAsFile())
+            msg += " | saved " + result.savedWavFile.getFileName();
+        loadSharedSample(result.sampleData, result.detectedOrHintBpm, msg, !isMicTake);
     }
     else if (result.errorMessage.isNotEmpty())
     {
@@ -1054,6 +1415,13 @@ void MpcSampleChopComponent::timerCallback()
     else if (busy || playingPreview)
     {
         repaint();
+    }
+    else if (activeCaptureTab == CaptureTab::MasterResample
+             && activeResampleSource.load(std::memory_order_relaxed) != (int)ResampleSource::MasterMix
+             && audioEngine.getActiveInputChannelCount() > 0
+             && !meterBounds.isEmpty())
+    {
+        repaint(meterBounds.expanded(2));
     }
 }
 
@@ -1514,7 +1882,9 @@ void MpcSampleChopComponent::updateControlVisibilityAndStyles()
     appRecordButton.setButtonText(appActive ? "Stop" : (thresholdAutoStartEnabled ? "Arm" : "Rec"));
     stylePillButton(appRecordButton, appActive, AppColours::error);
 
-    resampleButton.setButtonText(masterActive ? "Stop" : "Resample");
+    const auto resSrc = static_cast<ResampleSource>(activeResampleSource.load(std::memory_order_relaxed));
+    const juce::String idleResText = (resSrc == ResampleSource::MasterMix) ? "Resample" : "Rec Mic";
+    resampleButton.setButtonText(masterActive ? "Stop" : idleResText);
     stylePillButton(resampleButton, masterActive, AppColours::error);
 
     urlGrabButton.setButtonText(urlActive ? "Cancel" : "Grab");
@@ -1540,7 +1910,9 @@ void MpcSampleChopComponent::updateControlVisibilityAndStyles()
     threshAutoToggle.setVisible(showApp);
     appRecordButton.setVisible(showApp);
 
+    resampleSourceCombo.setVisible(showRes);
     resampleBarsCombo.setVisible(showRes);
+    retakeButton.setVisible(showRes);
     resampleButton.setVisible(showRes);
 
     urlEditor.setVisible(showUrl);
@@ -1568,6 +1940,11 @@ void MpcSampleChopComponent::updateControlVisibilityAndStyles()
 
     const bool hasSample = (loadedSample != nullptr && loadedSample->lengthInSamples > 1);
     playPreviewButton.setEnabled(hasSample);
+    splitSliceButton.setEnabled(hasSample && slices.size() < (size_t)mmg::MpcPadSampler::numPads);
+    deleteSliceButton.setEnabled(hasSample && slices.size() > 1);
+    clearSlicesButton.setEnabled(hasSample && slices.size() > 1);
+    discardSampleButton.setEnabled(hasSample && !captureEngine.isBusy());
+    retakeButton.setEnabled(hasSample && !masterActive);
     applyToPadsButton.setEnabled(hasSample);
     applyToNewTrackButton.setEnabled(hasSample);
     saveKitButton.setEnabled(hasSample);
@@ -1616,11 +1993,16 @@ void MpcSampleChopComponent::resized()
     }
     else if (activeCaptureTab == CaptureTab::MasterResample)
     {
-        resampleButton.setBounds(capInner.removeFromRight(wide ? 86 : 68));
+        resampleButton.setBounds(capInner.removeFromRight(wide ? 78 : 60));
+        capInner.removeFromRight(3);
+        retakeButton.setBounds(capInner.removeFromRight(wide ? 58 : 48));
         capInner.removeFromRight(4);
-        resampleBarsCombo.setBounds(capInner.removeFromLeft(wide ? 110 : 88));
+        resampleSourceCombo.setBounds(capInner.removeFromLeft(wide ? 128 : 98));
+        capInner.removeFromLeft(4);
+        resampleBarsCombo.setBounds(capInner.removeFromLeft(wide ? 78 : 64));
         capInner.removeFromLeft(6);
-        meterBounds = capInner.reduced(0, 3);
+        if (capInner.getWidth() >= 20)
+            meterBounds = capInner.reduced(0, 3);
     }
     else // YouTube URL
     {
@@ -1696,9 +2078,9 @@ void MpcSampleChopComponent::resized()
         chopArea.removeFromTop(4);
         auto cr2 = chopArea;
 
-        chopModeCombo.setBounds(cr1.removeFromLeft(94));
+        chopModeCombo.setBounds(cr1.removeFromLeft(90));
         cr1.removeFromLeft(4);
-        sliceNowButton.setBounds(cr1.removeFromRight(48));
+        sliceNowButton.setBounds(cr1.removeFromRight(66));
         cr1.removeFromRight(4);
         if (activeChopMode == ChopMode::Threshold)
         {
@@ -1720,7 +2102,7 @@ void MpcSampleChopComponent::resized()
 
         if (activeChopMode == ChopMode::Threshold)
         {
-            sliceNowButton.setBounds(chopArea.removeFromRight(52));
+            sliceNowButton.setBounds(chopArea.removeFromRight(72));
             chopArea.removeFromRight(4);
             minSliceMsCombo.setBounds(chopArea.removeFromRight(68));
             chopArea.removeFromRight(4);
@@ -1728,13 +2110,13 @@ void MpcSampleChopComponent::resized()
         }
         else if (activeChopMode == ChopMode::Regions)
         {
-            sliceNowButton.setBounds(chopArea.removeFromRight(56));
+            sliceNowButton.setBounds(chopArea.removeFromRight(72));
             chopArea.removeFromRight(4);
             regionCountCombo.setBounds(chopArea);
         }
         else if (activeChopMode == ChopMode::BpmGrid)
         {
-            sliceNowButton.setBounds(chopArea.removeFromRight(52));
+            sliceNowButton.setBounds(chopArea.removeFromRight(72));
             chopArea.removeFromRight(4);
             autoRepitchToggle.setBounds(chopArea.removeFromRight(62));
             chopArea.removeFromRight(4);
@@ -1755,16 +2137,24 @@ void MpcSampleChopComponent::resized()
     }
     area.removeFromBottom(4);
 
-    // Waveform transport & zoom bar (20px)
+    // Waveform transport, slice editing & zoom bar (20px)
     auto waveBar = area.removeFromBottom(20);
-    playPreviewButton.setBounds(waveBar.removeFromLeft(50));
-    waveBar.removeFromLeft(4);
-    zeroSnapToggle.setBounds(waveBar.removeFromLeft(52));
-    zoomFitButton.setBounds(waveBar.removeFromRight(32));
+    playPreviewButton.setBounds(waveBar.removeFromLeft(wide ? 46 : 38));
+    waveBar.removeFromLeft(3);
+    splitSliceButton.setBounds(waveBar.removeFromLeft(wide ? 54 : 44));
+    waveBar.removeFromLeft(3);
+    deleteSliceButton.setBounds(waveBar.removeFromLeft(wide ? 64 : 52));
+    waveBar.removeFromLeft(3);
+    clearSlicesButton.setBounds(waveBar.removeFromLeft(wide ? 58 : 48));
+    waveBar.removeFromLeft(3);
+    zeroSnapToggle.setBounds(waveBar.removeFromLeft(wide ? 60 : 50));
+    waveBar.removeFromLeft(3);
+    discardSampleButton.setBounds(waveBar.removeFromLeft(wide ? 58 : 46));
+    zoomFitButton.setBounds(waveBar.removeFromRight(30));
     waveBar.removeFromRight(2);
-    zoomOutButton.setBounds(waveBar.removeFromRight(24));
+    zoomOutButton.setBounds(waveBar.removeFromRight(22));
     waveBar.removeFromRight(2);
-    zoomInButton.setBounds(waveBar.removeFromRight(24));
+    zoomInButton.setBounds(waveBar.removeFromRight(22));
     area.removeFromBottom(4);
 
     // Remaining vertical space -> Waveform Canvas (never overflow into lower toolbars)
@@ -1784,8 +2174,15 @@ void MpcSampleChopComponent::paint(juce::Graphics& g)
     g.setColour(recording ? AppColours::error.withAlpha(0.75f) : AppColours::borderSubtle);
     g.drawRoundedRectangle(captureStripBounds.toFloat(), 4.0f, 1.0f);
 
-    // Live input level meter inside capture strip (wide / Resample dedicated bar, or slim bottom strip in narrow docked mode)
-    const float peak = juce::jlimit(0.0f, 1.0f, captureEngine.getInputPeakLevel());
+    // Live input level meter inside capture strip (shows live hardware Mic/Line pre-meter on Mic/Resample tab even before pressing Record!)
+    float rawPeak = captureEngine.getInputPeakLevel();
+    if (!recording
+        && activeCaptureTab == CaptureTab::MasterResample
+        && activeResampleSource.load(std::memory_order_relaxed) != (int)ResampleSource::MasterMix)
+    {
+        rawPeak = audioEngine.getLiveInputPeakLevel();
+    }
+    const float peak = juce::jlimit(0.0f, 1.0f, rawPeak);
     if (!meterBounds.isEmpty())
     {
         g.setColour(AppColours::surfaceSunken);
@@ -1913,8 +2310,8 @@ void MpcSampleChopComponent::paint(juce::Graphics& g)
 
         // Sample metadata overlay bottom-right of waveform
         const double totalSec = (double)loadedSample->lengthInSamples / juce::jmax(1.0, loadedSample->sampleRate);
-        const juce::String meta = loadedSample->sampleName + " · " + formatDurationSec(totalSec)
-                                + " · " + juce::String((int)slices.size()) + " slices";
+        const juce::String meta = loadedSample->sampleName + " | " + formatDurationSec(totalSec)
+                                + " | " + juce::String((int)slices.size()) + " slices";
         auto metaBox = waveformBounds.reduced(6, 4).removeFromBottom(14);
         g.setColour(AppColours::textSecondary.withAlpha(0.85f));
         g.setFont(juce::Font(juce::FontOptions(9.5f)));
@@ -1927,12 +2324,12 @@ void MpcSampleChopComponent::paint(juce::Graphics& g)
         // Empty waveform prompt
         g.setColour(AppColours::textSecondary);
         g.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
-        g.drawText("Drop Audio Here · Sample YouTube / Spotify · or Resample Master",
+        g.drawText("Drop Audio Here | Sample App/YouTube | or Record Mic / Resample",
                    waveformBounds.reduced(12).translated(0, -8),
                    juce::Justification::centred, true);
         g.setColour(AppColours::textDisabled);
         g.setFont(juce::Font(juce::FontOptions(9.8f)));
-        g.drawText("Pick Chrome/Spotify in App/Sys -> Arm -> hit Play, or paste a YouTube URL",
+        g.drawText("Pick Mic / Line in Mic/Resample -> Rec Mic (click stays out of recording), or sample YouTube/Spotify",
                    waveformBounds.reduced(12).translated(0, 10),
                    juce::Justification::centred, true);
     }
@@ -1943,7 +2340,7 @@ void MpcSampleChopComponent::paint(juce::Graphics& g)
         const auto capState = captureEngine.getState();
         juce::String badgeText;
         if (capState == mmg::MpcCaptureState::ArmedWaitingForAudio)
-            badgeText = "ARMED — waiting for audio...";
+            badgeText = "ARMED - waiting for audio...";
         else if (capState == mmg::MpcCaptureState::DownloadingUrl)
             badgeText = "DOWNLOADING URL AUDIO...";
         else

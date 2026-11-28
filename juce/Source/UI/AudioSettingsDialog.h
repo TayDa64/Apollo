@@ -2,11 +2,10 @@
   ==============================================================================
 
     AudioSettingsDialog.h
-    
-    Audio device settings dialog for output device selection, sample rate,
-    and buffer size configuration.
-    
-    Task 4.6: Audio device settings
+
+    Audio I/O settings dialog for output device selection, sample rate,
+    buffer size, independent cross-device/cross-sample-rate Windows WASAPI
+    input capture, live input level metering, and latency/driver diagnostics.
 
   ==============================================================================
 */
@@ -17,63 +16,82 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "../Audio/AudioEngine.h"
 
+#include <vector>
+
 //==============================================================================
-/**
-    Dialog window for configuring audio output settings.
-    
-    Provides:
-    - Output device selection
-    - Sample rate selection
-    - Buffer size configuration
-    - ASIO support (Windows)
-*/
-class AudioSettingsDialog : public juce::Component
+class AudioSettingsDialog : public juce::Component,
+                            private juce::ChangeListener,
+                            private mmg::AudioEngine::Listener,
+                            private juce::Timer
 {
 public:
-    //==============================================================================
-    AudioSettingsDialog(mmg::AudioEngine& engine);
+    explicit AudioSettingsDialog(mmg::AudioEngine& engine);
     ~AudioSettingsDialog() override;
 
-    //==============================================================================
     void paint(juce::Graphics& g) override;
     void resized() override;
-    
-    //==============================================================================
-    /** Show the dialog as a modal window */
+
+    /** Show the dialog as a non-modal window. */
     static void showDialog(mmg::AudioEngine& engine, juce::Component* parent);
-    
-    /** Get the recommended minimum size for this dialog */
-    static juce::Rectangle<int> getRecommendedSize() { return { 0, 0, 450, 380 }; }
+
+    /** Recommended minimum size for this dialog. */
+    static juce::Rectangle<int> getRecommendedSize() { return { 0, 0, 640, 720 }; }
 
 private:
-    //==============================================================================
-    mmg::AudioEngine& audioEngine;
-    
-    // JUCE's built-in audio device selector
-    std::unique_ptr<juce::AudioDeviceSelectorComponent> deviceSelector;
-    
-    // Info labels
-    juce::Label titleLabel;
-    juce::Label infoLabel;
-    
-    // Close button
-    juce::TextButton closeButton { "Close" };
-    
-    // Layout
+    void changeListenerCallback(juce::ChangeBroadcaster* source) override;
+    void audioDeviceChanged() override;
+    void timerCallback() override;
+
     void setupDeviceSelector();
+    void refreshIndependentInputList();
+    void onIndependentInputComboChanged();
     void updateInfoLabel();
-    
+    void drawInputLevelMeter(juce::Graphics& g, juce::Rectangle<int> bounds) const;
+
+    mmg::AudioEngine& audioEngine;
+
+    // JUCE's built-in audio device selector (Output, Driver, Sample Rate, Buffer Size, MIDI)
+    std::unique_ptr<juce::AudioDeviceSelectorComponent> deviceSelector;
+
+    // Header
+    juce::Label titleLabel;
+
+    // Independent Cross-Device / Cross-Sample-Rate Input Capture strip
+    juce::Label inputSectionLabel;
+    juce::Label inputDeviceLabel;
+    juce::ComboBox inputDeviceCombo;
+    juce::TextButton refreshDevicesButton { "Refresh" };
+    juce::Label inputMeterLabel;
+    juce::Label inputLevelDbLabel;
+    juce::TextButton retryInputButton { "Test / Retry" };
+
+    std::vector<mmg::CaptureDeviceInfo> cachedCaptureDevices;
+    bool syncingInputCombo = false;
+
+    // Live 30 Hz input level meter state
+    juce::Rectangle<int> inputCardBounds;
+    juce::Rectangle<int> inputMeterBounds;
+    juce::Rectangle<int> infoCardBounds;
+    float meterSmoothedRms = 0.0f;
+    float meterPeakHold = 0.0f;
+    bool lastActiveInputState = false;
+    juce::String lastDisplayedInputError;
+
+    // Status & smart diagnostic hints
+    juce::Label infoLabel;
+    juce::Label hintLabel;
+
+    // Bottom close button
+    juce::TextButton closeButton { "Close" };
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AudioSettingsDialog)
 };
 
 //==============================================================================
-/**
-    Dialog window wrapper for AudioSettingsDialog.
-*/
 class AudioSettingsWindow : public juce::DocumentWindow
 {
 public:
-    AudioSettingsWindow(mmg::AudioEngine& engine)
+    explicit AudioSettingsWindow(mmg::AudioEngine& engine)
         : juce::DocumentWindow("Audio Settings",
                                juce::Desktop::getInstance().getDefaultLookAndFeel()
                                    .findColour(juce::ResizableWindow::backgroundColourId),
@@ -81,11 +99,11 @@ public:
     {
         setUsingNativeTitleBar(true);
         setContentOwned(new AudioSettingsDialog(engine), true);
-        setResizable(false, false);
+        setResizable(true, true);
         centreWithSize(getWidth(), getHeight());
         setVisible(true);
     }
-    
+
     void closeButtonPressed() override
     {
         delete this;

@@ -17,6 +17,8 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "MidiPlayer.h"
+#include "AudioTrackEngine.h"
+#include "IndependentAudioInput.h"
 #include "MixerGraph.h"
 #include "Processors/TonalBalanceEQProcessor.h"
 #include "ExpansionInstrumentLoader.h"
@@ -47,6 +49,7 @@ namespace mmg // Multimodal Music Generator
     - Use atomics/locks for shared state
 */
 class AudioEngine : public juce::AudioSource,
+                    public juce::AudioIODeviceCallback,
                     public juce::ChangeListener,
                     public juce::MidiInputCallback,
                     public MidiPlayerListener  // Receive MIDI events from MidiPlayer
@@ -115,6 +118,12 @@ public:
         {
             juce::ignoreUnused(padIndex);
         }
+
+        /** Called when linear Audio Track recording starts or stops (on message thread). */
+        virtual void audioRecordingStateChanged(bool isRecording)
+        {
+            juce::ignoreUnused(isRecording);
+        }
     };
     
     //==========================================================================
@@ -125,9 +134,10 @@ public:
     // Initialization
     //==========================================================================
     
-    /** Initialize the audio device with default settings.
+    /** Initialize the audio device with safe (0, 2) output-only defaults unless
+        saved preferences explicitly request duplex input channels.
         @returns Error message if failed, empty string on success */
-    juce::String initialise();
+    juce::String initialise(const juce::XmlElement* savedAudioState = nullptr);
     
     /** Shutdown audio and release resources */
     void shutdown();
@@ -136,7 +146,7 @@ public:
     bool isInitialised() const { return initialised; }
     
     //==========================================================================
-    // Device Management
+    // Device Management & On-Demand Full-Duplex Windows WASAPI I/O
     //==========================================================================
     
     /** Get the AudioDeviceManager for settings UI */
@@ -147,6 +157,67 @@ public:
     
     /** Get current buffer size */
     int getBufferSize() const { return currentBufferSize; }
+
+    /** On-demand full-duplex activation (0..16 inputs). Automatically falls back
+        to safe (0, 2) output-only if no input device is available or duplex fails.
+        Caches recently-failed stalled Windows WASAPI capture probes for 10 s unless
+        forceRetry=true so repeated arm clicks never spawn unbounded probe threads.
+        @returns Empty string on success, or human-readable error message on fallback. */
+    juce::String ensureAudioInputOpen(int minInputChannels = 1, bool forceRetry = false);
+
+    /** Clear cached failed Windows WASAPI capture device probes (e.g. for explicit user retry). */
+    void clearFailedAudioInputProbeCache();
+
+    static constexpr juce::int64 kAudioInputProbeCooldownMs = 10000;
+
+    /** Available hardware input channel names on the active/default audio device. */
+    juce::StringArray getAvailableInputChannelNames() const;
+
+    /** Enumerate active Windows WASAPI capture endpoints for Independent Cross-Device Input. */
+    std::vector<CaptureDeviceInfo> getAvailableIndependentInputDevices() const;
+
+    /** Select an independent cross-device / cross-sample-rate audio input endpoint by ID or name.
+        Pass empty string to return to "Same as Output (Low-Latency Duplex)" mode.
+        Keeps AudioDeviceManager safely on stereo output without disturbing WinMM MIDI ports.
+        @returns Empty string on success, or human-readable error message on failure. */
+    juce::String setIndependentInputDevice(const juce::String& deviceIdOrName);
+
+    /** Currently selected independent input ID or name (empty = Same-Device Duplex mode). */
+    juce::String getSelectedIndependentInputId() const;
+
+    /** True when independent cross-device WASAPI/ASIO (or synthetic test) input is actively supplying audio. */
+    bool isUsingIndependentInput() const;
+
+    /** True when independent input is streaming via a native Windows ASIO driver. */
+    bool isUsingAsioIndependentInput() const;
+
+    /** Active input device friendly name, native sample rate, and channel count (duplex or independent). */
+    juce::String getActiveInputDeviceName() const;
+    double getActiveInputSampleRate() const;
+    int getActiveInputChannelCount() const;
+
+    /** Live hardware input peak, RMS, and hottest active channel (0-based, or -1 if silent). */
+    float getLiveInputPeakLevel() const;
+    float getLiveInputRmsLevel() const;
+    int getLiveInputPeakChannel() const;
+
+    /** Direct access to IndependentAudioInput (for diagnostics and headless unit tests). */
+    IndependentAudioInput& getIndependentAudioInput() { return independentAudioInput; }
+    const IndependentAudioInput& getIndependentAudioInput() const { return independentAudioInput; }
+
+    /** Heuristic check for Bluetooth audio endpoints (A2DP / HFP / headsets). */
+    static bool isLikelyBluetoothDeviceName(const juce::String& deviceName);
+
+    /** Driver input / output latency in samples and combined round-trip latency in ms. */
+    int getInputLatencySamples() const;
+    int getOutputLatencySamples() const;
+    double getRoundTripLatencyMs() const;
+
+    /** Last error encountered during ensureAudioInputOpen() (empty if healthy). */
+    juce::String getLastAudioInputError() const;
+
+    /** Override reported hardware latency in headless unit tests (pass < 0 to clear). */
+    void setSimulatedLatencyForTesting(int inputSamples, int outputSamples);
     
     //==========================================================================
     // Transport Controls
@@ -210,6 +281,19 @@ public:
     /** Check if an audio file is loaded */
     bool hasAudioFileLoaded() const { return audioFileLoaded.load(); }
 
+    /** True if Master WAV, MIDI, linear Audio Clips, or armed/active audio recording is present. */
+    bool hasPlayableContent() const;
+
+    /** Access the decoupled linear Audio Track engine (multi-clip playback, recording, click). */
+    AudioTrackEngine& getAudioTrackEngine() { return audioTrackEngine; }
+    const AudioTrackEngine& getAudioTrackEngine() const { return audioTrackEngine; }
+
+    /** Start/stop linear Audio Track recording (independent of MIDI recordingArmed;
+        NEVER force-switches Master WAV into Live MIDI Mix). */
+    bool startAudioRecording(const juce::File& recordingsDir = {});
+    std::vector<std::pair<int, AudioClipData>> stopAudioRecording(bool autoAddClips = true);
+    bool isAudioRecording() const { return audioRecordingActive.load(); }
+
     /** Get the currently loaded song/reference audio file (empty if none loaded). */
     juce::File getLoadedAudioFile() const
     {
@@ -268,12 +352,15 @@ public:
     // Offline Rendering
     //==========================================================================
     
-    /** Render the currently loaded MIDI to a WAV file.
+    /** Render a true offline full mixdown (Master WAV or Live MIDI Tracks + MPC Pad Sampler
+        + all Linear Audio Tracks with per-track live FX inserts + Tonal Balance 6-band EQ
+        + Master Gain & Limiter + 1.0 s reverb/release tail) to a stereo WAV file without
+        printing live microphone input or metronome click. Restores live engine state afterward.
         @param outputFile The destination WAV file
         @param sampleRate Sample rate for rendering (default 44100)
-        @param bitDepth Bit depth (16 or 24, default 16)
+        @param bitDepth Bit depth (16, 24, or 32; default 24)
         @returns true if rendering succeeded */
-    bool renderToWavFile(const juce::File& outputFile, double sampleRate = 44100.0, int bitDepth = 16);
+    bool renderToWavFile(const juce::File& outputFile, double sampleRate = 44100.0, int bitDepth = 24);
     
     //==========================================================================
     // Live Synthesis (Preview)
@@ -662,6 +749,19 @@ public:
         virtual void audioSamplesReady(const float* leftSamples, 
                                        const float* rightSamples, 
                                        int numSamples) = 0;
+
+        /** Optional extended tap delivering BOTH the clean click-free Master Bus
+            AND the live hardware audio input buffer on the same audio-thread block.
+            Default implementation delegates directly to audioSamplesReady(). */
+        virtual void audioSamplesAndInputReady(const float* masterLeft,
+                                               const float* masterRight,
+                                               const juce::AudioBuffer<float>* hardwareInput,
+                                               int inputStartSample,
+                                               int numSamples)
+        {
+            juce::ignoreUnused(hardwareInput, inputStartSample);
+            audioSamplesReady(masterLeft, masterRight, numSamples);
+        }
     };
     
     /** Add a visualization listener (lock-free, call from message thread) */
@@ -678,12 +778,27 @@ public:
     void removeListener(Listener* listener);
     
     //==========================================================================
-    // AudioSource Implementation
+    // AudioSource & AudioIODeviceCallback Implementation
     //==========================================================================
     
     void prepareToPlay(int samplesPerBlockExpected, double sampleRate) override;
     void releaseResources() override;
     void getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill) override;
+
+    /** Unified full-duplex render entry point (used by AudioIODeviceCallback, getNextAudioBlock,
+        and headless unit tests supplying synthetic live input buffers). */
+    void processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
+                           int inputStartSample,
+                           const juce::AudioSourceChannelInfo& bufferToFill);
+
+    void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
+    void audioDeviceStopped() override;
+    void audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
+                                          int numInputChannels,
+                                          float* const* outputChannelData,
+                                          int numOutputChannels,
+                                          int numSamples,
+                                          const juce::AudioIODeviceCallbackContext& context) override;
 
 private:
     //==========================================================================
@@ -722,7 +837,29 @@ private:
     // Device management (heap-owned so Windows teardown can bound WinMM midiInClose stalls)
     std::unique_ptr<juce::AudioDeviceManager> deviceManager { std::make_unique<juce::AudioDeviceManager>() };
     juce::AudioFormatManager formatManager; // Added for file loading
-    juce::AudioSourcePlayer sourcePlayer;
+
+    // Linear Audio Tracks engine (unlimited tracks, independent of 16 MIDI tracks)
+    AudioTrackEngine audioTrackEngine;
+    IndependentAudioInput independentAudioInput;
+    std::atomic<bool> audioRecordingActive { false };
+    std::atomic<double> freeRunningPositionSeconds { 0.0 };
+    std::atomic<bool> usingFreeRunningClock { false };
+    std::atomic<int> cachedInputLatencySamples { 0 };
+    std::atomic<int> cachedOutputLatencySamples { 0 };
+    std::atomic<int> simulatedInputLatencySamples { -1 };
+    std::atomic<int> simulatedOutputLatencySamples { -1 };
+    std::atomic<float> duplexInputPeak { 0.0f };
+    std::atomic<float> duplexInputRms { 0.0f };
+    std::atomic<int> duplexInputPeakChannel { -1 };
+    juce::AudioBuffer<float> callbackInputScratch;
+    juce::AudioBuffer<float> callbackOutputScratch;
+    mutable juce::CriticalSection audioInputStatusLock;
+    juce::String selectedIndependentInputId;
+    juce::String suspendedIndepAsioId;
+    juce::String lastAudioInputError;
+    std::atomic<bool> inSetIndependentInput { false };
+    std::map<juce::String, std::pair<juce::int64, juce::String>> failedWasapiProbeCache;
+    juce::String tryFallbackIndependentInput(const juce::String& deviceIdOrName);
     
     // State
     std::atomic<bool> initialised { false };
@@ -760,6 +897,11 @@ private:
     std::atomic<float> masterGain { 1.0f };
     std::atomic<bool> masterMuted { false };
     float limiterGain { 1.0f };
+
+    // Offline full-mixdown synchronization (prevents live audio callback races during bounce)
+    std::atomic<bool> offlineRendering { false };
+    std::atomic<int> activeAudioCallbacks { 0 };
+    juce::CriticalSection offlineRenderLock;
 
     // Shared default GM SoundFont (loaded once on background thread; tracks attach lightweight tsf_copy clones)
     std::unique_ptr<SF2Instrument> defaultGmSf2;

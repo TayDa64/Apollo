@@ -30,6 +30,11 @@ constexpr int kSearchMenuResultId = 1000004;
 constexpr int kInstrumentMenuItemBaseId = 200000;
 constexpr int kMaxSearchResults = 120;
 
+// Audio input selector ComboBox IDs
+constexpr int kAudioInputMonoBaseId = 100;   // 100 + channelIndex (0..15)
+constexpr int kAudioInputStereoBaseId = 200; // 200 + channelIndex (0..14)
+constexpr int kAudioInputRetryId = 900;      // Explicit manual retry / open audio input
+
 InstrumentMenuItem makeDefaultInstrumentMenuItem()
 {
     InstrumentMenuItem defaultItem;
@@ -357,8 +362,41 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     instrumentCombo.onBeforeShowPopup = [this]() { ensureCatalogPopupPopulated(); };
     instrumentCombo.onChange = [this]() { onInstrumentSelected(); };
     addAndMakeVisible(instrumentCombo);
+
+    // Hardware Input selector (shown ONLY on Audio Tracks)
+    inputCombo.setTextWhenNothingSelected("In 1 (Mono)");
+    inputCombo.setColour(juce::ComboBox::backgroundColourId, AppColours::mpcControlBg);
+    inputCombo.setColour(juce::ComboBox::textColourId, AppColours::textPrimary);
+    inputCombo.setColour(juce::ComboBox::outlineColourId, juce::Colour(0xFF2196F3).withAlpha(0.55f));
+    inputCombo.setColour(juce::ComboBox::focusedOutlineColourId, juce::Colour(0xFF2196F3));
+    inputCombo.setColour(juce::ComboBox::arrowColourId, juce::Colour(0xFF2196F3));
+    inputCombo.setTooltip("Select Mono or Stereo hardware audio input channel");
+    inputCombo.onBeforeShowPopup = [this]() { rebuildInputCombo(); };
+    inputCombo.onChange = [this]() { onInputComboChanged(); };
+    inputCombo.setVisible(false);
+    addChildComponent(inputCombo);
+
+    // Quick live Vocal FX insert rack button (shown ONLY on Audio Tracks)
+    fxButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF7B1FA2).withAlpha(0.32f));
+    fxButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xFFE1BEE7));
+    fxButton.setTooltip("Open Live Vocal FX Insert Chain for this Audio Track");
+    fxButton.onClick = [this]() {
+        listeners.call(&Listener::trackOpenFxChainRequested, this);
+    };
+    fxButton.setVisible(false);
+    addChildComponent(fxButton);
+
+    // Compact "+ Audio" import button (shown ONLY on Audio Tracks)
+    importAudioButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF2196F3).withAlpha(0.24f));
+    importAudioButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xFF90CAF9));
+    importAudioButton.setTooltip("Import Audio File... (.wav, .aif, .aiff, .flac, .mp3, .ogg)");
+    importAudioButton.onClick = [this]() {
+        listeners.call(&Listener::trackImportAudioRequested, this);
+    };
+    importAudioButton.setVisible(false);
+    addChildComponent(importAudioButton);
     
-    // Inline expand/collapse toggle for hybrid Clip <-> Piano Roll editing
+    // Inline expand/collapse toggle for hybrid Clip <-> Piano Roll (or Audio Controls) editing
     expandButton.setButtonText(">");
     expandButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     expandButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
@@ -369,20 +407,37 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     };
     addAndMakeVisible(expandButton);
     
-    // Arm button (hidden in compact DAW header)
+    // Arm button (explicitly shown ONLY on Audio Tracks)
     armButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     armButton.setColour(juce::TextButton::buttonOnColourId, AppColours::error);
     armButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
     armButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
     armButton.setClickingTogglesState(true);
-    armButton.setTooltip("Record Arm");
+    armButton.setTooltip("Record Arm Audio Track [R]");
     armButton.onClick = [this]() {
         armed = armButton.getToggleState();
+        if (boundTrackNode.isValid())
+            boundTrackNode.setProperty(Project::IDs::armed, armed, nullptr);
         listeners.call(&Listener::trackArmToggled, this, armed);
-        syncToProjectState();
+        repaint();
     };
     armButton.setVisible(false);
-    addAndMakeVisible(armButton);
+    addChildComponent(armButton);
+
+    // Input Monitor cycling pill button (Off -> Auto -> In -> Off, shown ONLY on Audio Tracks)
+    monitorButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    monitorButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    monitorButton.onClick = [this]() {
+        const int nextMode = (monitorMode + 1) % 3;
+        setMonitorMode(nextMode);
+        if (boundTrackNode.isValid())
+            boundTrackNode.setProperty(Project::IDs::monitorMode, monitorMode, nullptr);
+        listeners.call(&Listener::trackMonitorModeChanged, this, monitorMode);
+    };
+    monitorButton.setVisible(false);
+    addChildComponent(monitorButton);
+    updateMonitorButtonAppearance();
+    rebuildInputCombo();
     
     // Mute button
     muteButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
@@ -468,8 +523,177 @@ void TrackHeaderComponent::setTrackName(const juce::String& name)
 
 void TrackHeaderComponent::setTrackType(TrackType type)
 {
-    trackType = type;
+    if (trackType != type)
+    {
+        trackType = type;
+        updateControlsForTrackType();
+        resized();
+        repaint();
+    }
+    else
+    {
+        updateControlsForTrackType();
+    }
+}
+
+void TrackHeaderComponent::updateControlsForTrackType()
+{
+    const bool isAudio = (trackType == TrackType::Audio);
+    instrumentCombo.setVisible(!isAudio);
+    inputCombo.setVisible(isAudio);
+    fxButton.setVisible(isAudio);
+    importAudioButton.setVisible(isAudio);
+    armButton.setVisible(isAudio);
+    monitorButton.setVisible(isAudio);
+
+    expandButton.setTooltip(isAudio
+        ? "Expand / collapse tall Audio Waveform & Input Trim / HPF / Phase controls"
+        : "Expand / collapse inline Piano Roll (double-click clip also toggles)");
+
+    if (isAudio)
+    {
+        updateMonitorButtonAppearance();
+        rebuildInputCombo();
+    }
+}
+
+void TrackHeaderComponent::setMonitorMode(int mode)
+{
+    monitorMode = juce::jlimit(0, 2, mode);
+    updateMonitorButtonAppearance();
     repaint();
+}
+
+void TrackHeaderComponent::updateMonitorButtonAppearance()
+{
+    if (monitorMode == 0)
+    {
+        monitorButton.setButtonText("I");
+        monitorButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+        monitorButton.setColour(juce::TextButton::textColourOffId, AppColours::textDisabled);
+        monitorButton.setTooltip("Input Monitor: Off (click to cycle Off -> Auto -> In)");
+    }
+    else if (monitorMode == 1)
+    {
+        monitorButton.setButtonText("I:A");
+        monitorButton.setColour(juce::TextButton::buttonColourId, AppColours::warning.withAlpha(0.28f));
+        monitorButton.setColour(juce::TextButton::textColourOffId, AppColours::warning.brighter(0.25f));
+        monitorButton.setTooltip("Input Monitor: Auto - live mic heard when Armed & stopped/recording (click to cycle)");
+    }
+    else
+    {
+        monitorButton.setButtonText("I:In");
+        monitorButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF2196F3));
+        monitorButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+        monitorButton.setTooltip("Input Monitor: In - always monitor live hardware input (click to cycle)");
+    }
+}
+
+void TrackHeaderComponent::setAudioInput(int channelIndex, bool isStereo)
+{
+    inputChannelIndex = juce::jmax(0, channelIndex);
+    stereoInput = isStereo;
+    rebuildInputCombo();
+}
+
+void TrackHeaderComponent::setInputChannelNamesProvider(std::function<juce::StringArray()> provider)
+{
+    inputChannelNamesProvider = std::move(provider);
+    if (trackType == TrackType::Audio)
+        rebuildInputCombo();
+}
+
+void TrackHeaderComponent::refreshAudioInputOptions()
+{
+    if (trackType == TrackType::Audio)
+        rebuildInputCombo();
+}
+
+void TrackHeaderComponent::rebuildInputCombo()
+{
+    juce::StringArray hwNames;
+    if (inputChannelNamesProvider)
+        hwNames = inputChannelNamesProvider();
+
+    const int numChannels = juce::jlimit(2, 16, juce::jmax(hwNames.size(), inputChannelIndex + (stereoInput ? 2 : 1)));
+
+    inputCombo.clear(juce::dontSendNotification);
+    auto* root = inputCombo.getRootMenu();
+    if (root != nullptr)
+    {
+        root->addSectionHeader("Mono Inputs");
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            juce::String label = "In " + juce::String(ch + 1) + " (Mono)";
+            if (ch < hwNames.size() && hwNames[ch].trim().isNotEmpty())
+            {
+                auto shortName = hwNames[ch].trim();
+                if (shortName.length() > 14)
+                    shortName = shortName.substring(0, 14) + "...";
+                label = "In " + juce::String(ch + 1) + ": " + shortName;
+            }
+            root->addItem(kAudioInputMonoBaseId + ch, label, true, !stereoInput && inputChannelIndex == ch);
+        }
+
+        root->addSeparator();
+        root->addSectionHeader("Stereo Pairs");
+        for (int ch = 0; ch + 1 < numChannels; ch += 2)
+        {
+            const juce::String label = "In " + juce::String(ch + 1) + "-" + juce::String(ch + 2) + " (Stereo)";
+            root->addItem(kAudioInputStereoBaseId + ch, label, true, stereoInput && inputChannelIndex == ch);
+        }
+        // Also ensure odd-anchored stereo pair appears if explicitly configured
+        if (stereoInput && (inputChannelIndex % 2) == 1 && inputChannelIndex + 1 < numChannels)
+        {
+            const juce::String label = "In " + juce::String(inputChannelIndex + 1) + "-" + juce::String(inputChannelIndex + 2) + " (Stereo)";
+            root->addItem(kAudioInputStereoBaseId + inputChannelIndex, label, true, true);
+        }
+
+        root->addSeparator();
+        root->addItem(kAudioInputRetryId, "Retry / Open Audio Input...");
+    }
+
+    const int targetId = stereoInput
+        ? (kAudioInputStereoBaseId + inputChannelIndex)
+        : (kAudioInputMonoBaseId + inputChannelIndex);
+    inputCombo.setSelectedId(targetId, juce::dontSendNotification);
+}
+
+void TrackHeaderComponent::onInputComboChanged()
+{
+    const int selId = inputCombo.getSelectedId();
+    if (selId == 0)
+        return;
+
+    if (selId == kAudioInputRetryId)
+    {
+        // Restore current display item and ask owner to force-retry duplex capture
+        rebuildInputCombo();
+        listeners.call(&Listener::trackAudioInputChanged, this, inputChannelIndex, stereoInput, true);
+        return;
+    }
+
+    if (selId >= kAudioInputStereoBaseId && selId < kAudioInputStereoBaseId + 16)
+    {
+        inputChannelIndex = selId - kAudioInputStereoBaseId;
+        stereoInput = true;
+    }
+    else if (selId >= kAudioInputMonoBaseId && selId < kAudioInputMonoBaseId + 16)
+    {
+        inputChannelIndex = selId - kAudioInputMonoBaseId;
+        stereoInput = false;
+    }
+    else
+    {
+        return;
+    }
+
+    if (boundTrackNode.isValid())
+    {
+        boundTrackNode.setProperty(Project::IDs::inputChannel, inputChannelIndex, nullptr);
+        boundTrackNode.setProperty(Project::IDs::stereoInput, stereoInput, nullptr);
+    }
+    listeners.call(&Listener::trackAudioInputChanged, this, inputChannelIndex, stereoInput, false);
 }
 
 void TrackHeaderComponent::setTrackColour(juce::Colour colour)
@@ -508,10 +732,35 @@ void TrackHeaderComponent::setArmed(bool isArmed)
 
 void TrackHeaderComponent::setMeterLevel(float level)
 {
-    const float clamped = juce::jlimit(0.0f, 1.0f, level);
-    if (std::abs(clamped - meterLevel) > 0.015f)
+    setMeterLevels(level, level);
+}
+
+void TrackHeaderComponent::setMeterLevels(float rms, float peak)
+{
+    auto linearToDbNorm = [](float linear) -> float
     {
-        meterLevel = clamped;
+        if (linear <= 1e-4f)
+            return 0.0f;
+        const float db = juce::Decibels::gainToDecibels(linear, -60.0f);
+        return juce::jlimit(0.0f, 1.0f, (db + 60.0f) / 60.0f);
+    };
+
+    const float rmsNorm = linearToDbNorm(rms);
+    const float peakNorm = linearToDbNorm(peak);
+
+    float nextRms = (rmsNorm > meterLevel) ? rmsNorm : (meterLevel * 0.84f);
+    if (nextRms < 0.004f)
+        nextRms = 0.0f;
+
+    float nextPeak = (peakNorm > meterPeak) ? peakNorm : (meterPeak * 0.92f);
+    if (nextPeak < 0.004f)
+        nextPeak = 0.0f;
+
+    if (std::abs(nextRms - meterLevel) > 0.006f || std::abs(nextPeak - meterPeak) > 0.006f
+        || (nextRms == 0.0f && meterLevel > 0.0f) || (nextPeak == 0.0f && meterPeak > 0.0f))
+    {
+        meterLevel = nextRms;
+        meterPeak = nextPeak;
         if (!meterBounds.isEmpty())
             repaint(meterBounds.expanded(1));
     }
@@ -554,9 +803,12 @@ void TrackHeaderComponent::paint(juce::Graphics& g)
     g.fillRoundedRectangle(rowBounds, 4.0f);
     
     // Left colored Track # badge (also serves as vertical drag-reorder handle)
-    const bool isMpcSample = (selectedInstrumentId == "mpc_pads");
+    const bool isAudioTrack = (trackType == TrackType::Audio);
+    const bool isMpcSample = (!isAudioTrack && selectedInstrumentId == "mpc_pads");
     trackNumberBounds = bounds.removeFromLeft(22).reduced(2, 3);
-    const auto badgeBase = isMpcSample ? AppColours::mpcAccent : trackColour;
+    const auto badgeBase = isAudioTrack
+        ? juce::Colour(0xFF2196F3)
+        : (isMpcSample ? AppColours::mpcAccent : trackColour);
     g.setColour(draggingReorder ? badgeBase.brighter(0.25f) : badgeBase.darker(0.10f));
     g.fillRoundedRectangle(trackNumberBounds.toFloat(), 4.0f);
     g.setColour(badgeBase.brighter(0.25f));
@@ -564,14 +816,14 @@ void TrackHeaderComponent::paint(juce::Graphics& g)
     
     g.setColour(juce::Colours::white);
     auto numArea = trackNumberBounds.withHeight(juce::jmin(84, trackNumberBounds.getHeight()));
-    if (isMpcSample && numArea.getHeight() >= 42)
+    if ((isAudioTrack || isMpcSample) && numArea.getHeight() >= 42)
     {
         g.setFont(juce::Font(11.0f, juce::Font::bold));
         g.drawText(juce::String(trackIndex + 1), numArea.removeFromTop(numArea.getHeight() / 2 + 4),
                    juce::Justification::centredBottom);
-        g.setColour(juce::Colours::white.withAlpha(0.92f));
+        g.setColour(juce::Colours::white.withAlpha(0.95f));
         g.setFont(juce::Font(7.0f, juce::Font::bold));
-        g.drawText("SMP", numArea, juce::Justification::centredTop);
+        g.drawText(isAudioTrack ? "AUD" : "SMP", numArea, juce::Justification::centredTop);
     }
     else
     {
@@ -579,21 +831,30 @@ void TrackHeaderComponent::paint(juce::Graphics& g)
         g.drawText(juce::String(trackIndex + 1), numArea, juce::Justification::centred);
     }
 
-    // Recessed inline live peak meter bar
+    // Recessed inline live RMS + Peak meter bar
     if (!meterBounds.isEmpty())
     {
         auto mb = meterBounds.toFloat();
         g.setColour(AppColours::background);
         g.fillRoundedRectangle(mb, 2.5f);
-        if (meterLevel > 0.01f && !muted)
+        const bool showMeter = !muted || (isAudioTrack && (armed || monitorMode != 0));
+        if (showMeter && (meterLevel > 0.004f || meterPeak > 0.004f))
         {
-            const float fillW = mb.getWidth() * meterLevel;
-            auto fillRect = mb.withWidth(fillW);
-            auto meterCol = (meterLevel > 0.85f) ? AppColours::error
-                          : (meterLevel > 0.65f) ? AppColours::warning
-                                                 : AppColours::success;
-            g.setColour(meterCol);
-            g.fillRoundedRectangle(fillRect, 2.5f);
+            const float rmsW = mb.getWidth() * meterLevel;
+            if (rmsW > 0.5f)
+            {
+                auto meterCol = (meterPeak > 0.97f) ? AppColours::error
+                              : (meterPeak > 0.88f) ? AppColours::warning
+                                                    : (isAudioTrack ? juce::Colour(0xFF29B6F6) : AppColours::success);
+                g.setColour(meterCol);
+                g.fillRoundedRectangle(mb.withWidth(rmsW), 2.5f);
+            }
+            if (meterPeak > meterLevel + 0.015f)
+            {
+                const float peakX = mb.getX() + juce::jlimit(1.0f, mb.getWidth() - 1.5f, mb.getWidth() * meterPeak);
+                g.setColour(meterPeak > 0.97f ? AppColours::error : juce::Colours::white.withAlpha(0.85f));
+                g.fillRect(peakX - 1.0f, mb.getY() + 0.5f, 2.0f, mb.getHeight() - 1.0f);
+            }
         }
         g.setColour(AppColours::border.withAlpha(0.7f));
         g.drawRoundedRectangle(mb, 2.5f, 0.8f);
@@ -617,33 +878,64 @@ void TrackHeaderComponent::resized()
     // Keep the 3-row header controls pinned cleanly in the top 88 px even when expanded
     auto headerArea = bounds.removeFromTop(juce::jmin(88, bounds.getHeight())).reduced(5, 4);
 
-    // Row 1 (24 px): [>] [Track Name] [M] [S]
+    const bool isAudio = (trackType == TrackType::Audio);
+
+    // Row 1 (24 px):
+    //   MIDI : [>] [Track Name] [M] [S]
+    //   Audio: [>] [Track Name] [R] [I] [M] [S]
     auto row1 = headerArea.removeFromTop(24);
-    expandButton.setBounds(row1.removeFromLeft(22).withSizeKeepingCentre(20, 20));
-    row1.removeFromLeft(3);
-    soloButton.setBounds(row1.removeFromRight(22).withSizeKeepingCentre(21, 20));
+    expandButton.setBounds(row1.removeFromLeft(20).withSizeKeepingCentre(19, 20));
+    row1.removeFromLeft(2);
+    soloButton.setBounds(row1.removeFromRight(20).withSizeKeepingCentre(19, 20));
+    row1.removeFromRight(2);
+    muteButton.setBounds(row1.removeFromRight(20).withSizeKeepingCentre(19, 20));
+    if (isAudio)
+    {
+        row1.removeFromRight(2);
+        monitorButton.setBounds(row1.removeFromRight(28).withSizeKeepingCentre(27, 20));
+        row1.removeFromRight(2);
+        armButton.setBounds(row1.removeFromRight(20).withSizeKeepingCentre(19, 20));
+    }
+    else
+    {
+        armButton.setBounds(0, 0, 0, 0);
+        monitorButton.setBounds(0, 0, 0, 0);
+    }
     row1.removeFromRight(3);
-    muteButton.setBounds(row1.removeFromRight(22).withSizeKeepingCentre(21, 20));
-    row1.removeFromRight(4);
     nameLabel.setBounds(row1);
 
     headerArea.removeFromTop(4);
 
-    // Row 2 (24 px): Cascading 3-layer Instrument selector
+    // Row 2 (24 px):
+    //   MIDI : Cascading 3-layer Instrument selector
+    //   Audio: Hardware Input selector + compact "FX" button + "+ Audio" import button
     auto row2 = headerArea.removeFromTop(24);
-    instrumentCombo.setBounds(row2);
+    if (isAudio)
+    {
+        instrumentCombo.setBounds(0, 0, 0, 0);
+        importAudioButton.setBounds(row2.removeFromRight(50));
+        row2.removeFromRight(3);
+        fxButton.setBounds(row2.removeFromRight(28));
+        row2.removeFromRight(3);
+        inputCombo.setBounds(row2);
+    }
+    else
+    {
+        inputCombo.setBounds(0, 0, 0, 0);
+        fxButton.setBounds(0, 0, 0, 0);
+        importAudioButton.setBounds(0, 0, 0, 0);
+        instrumentCombo.setBounds(row2);
+    }
 
     headerArea.removeFromTop(4);
 
-    // Row 3 (24 px): [Vol slider] [Pan knob] [Peak meter]
+    // Row 3 (24 px): [Vol slider] [Pan knob] [Peak/RMS meter]
     auto row3 = headerArea.removeFromTop(22);
-    meterBounds = row3.removeFromRight(42).withSizeKeepingCentre(40, 8);
+    meterBounds = row3.removeFromRight(44).withSizeKeepingCentre(42, 9);
     row3.removeFromRight(4);
     panSlider.setBounds(row3.removeFromRight(24).withSizeKeepingCentre(22, 22));
     row3.removeFromRight(4);
     volumeSlider.setBounds(row3);
-
-    armButton.setBounds(0, 0, 0, 0);
 }
 
 void TrackHeaderComponent::mouseDown(const juce::MouseEvent& event)
@@ -662,15 +954,32 @@ void TrackHeaderComponent::mouseDown(const juce::MouseEvent& event)
             colourMenu.addItem(100 + i, swatches[i].name, true, trackColour == juce::Colour(swatches[i].argb));
 
         juce::PopupMenu menu;
-        menu.addItem(1, "Rename Track");
-        menu.addItem(2, "Duplicate Track");
-        menu.addSubMenu("Track Color", colourMenu);
-        menu.addSeparator();
-        menu.addItem(3, "Move Track Up");
-        menu.addItem(4, "Move Track Down");
-        menu.addItem(5, "Open in Full Piano Roll");
-        menu.addSeparator();
-        menu.addItem(6, "Delete Track");
+        if (trackType == TrackType::Audio)
+        {
+            menu.addItem(10, "Import Audio File...");
+            menu.addItem(12, "Open Vocal FX Chain...");
+            menu.addItem(11, "Input Trim / HPF / Phase...");
+            menu.addSeparator();
+            menu.addItem(1, "Rename Track");
+            menu.addSubMenu("Track Color", colourMenu);
+            menu.addSeparator();
+            menu.addItem(3, "Move Track Up");
+            menu.addItem(4, "Move Track Down");
+            menu.addSeparator();
+            menu.addItem(6, "Delete Audio Track");
+        }
+        else
+        {
+            menu.addItem(1, "Rename Track");
+            menu.addItem(2, "Duplicate Track");
+            menu.addSubMenu("Track Color", colourMenu);
+            menu.addSeparator();
+            menu.addItem(3, "Move Track Up");
+            menu.addItem(4, "Move Track Down");
+            menu.addItem(5, "Open in Full Piano Roll");
+            menu.addSeparator();
+            menu.addItem(6, "Delete Track");
+        }
         
         juce::Component::SafePointer<TrackHeaderComponent> safeThis(this);
         menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(
@@ -690,6 +999,12 @@ void TrackHeaderComponent::mouseDown(const juce::MouseEvent& event)
                     safeThis->listeners.call(&Listener::trackOpenPianoRollRequested, safeThis.getComponent());
                 else if (result == 6)
                     safeThis->listeners.call(&Listener::trackDeleteRequested, safeThis.getComponent());
+                else if (result == 10)
+                    safeThis->listeners.call(&Listener::trackImportAudioRequested, safeThis.getComponent());
+                else if (result == 11)
+                    safeThis->listeners.call(&Listener::trackAudioControlsRequested, safeThis.getComponent());
+                else if (result == 12)
+                    safeThis->listeners.call(&Listener::trackOpenFxChainRequested, safeThis.getComponent());
                 else if (result >= 100 && result < 108)
                 {
                     static const juce::uint32 argbs[] = {
@@ -764,6 +1079,21 @@ void TrackHeaderComponent::updateFromBoundNode()
 {
     if (!boundTrackNode.isValid())
         return;
+
+    // Track type (MIDI vs Audio)
+    const TrackType nodeType = Project::ProjectState::isAudioTrack(boundTrackNode)
+        ? TrackType::Audio
+        : TrackType::MIDI;
+    if (trackType != nodeType)
+    {
+        trackType = nodeType;
+        updateControlsForTrackType();
+        resized();
+    }
+    else
+    {
+        updateControlsForTrackType();
+    }
     
     // Update name
     juce::String name = boundTrackNode.getProperty(Project::IDs::name);
@@ -785,7 +1115,22 @@ void TrackHeaderComponent::updateFromBoundNode()
     if (boundTrackNode.hasProperty(Project::IDs::pan))
         panSlider.setValue((double)boundTrackNode.getProperty(Project::IDs::pan), juce::dontSendNotification);
 
-    // Update instrument selection (rebuild root menu so MIDI/assigned items exist before selecting)
+    if (trackType == TrackType::Audio)
+    {
+        armed = (bool)boundTrackNode.getProperty(Project::IDs::armed, false);
+        armButton.setToggleState(armed, juce::dontSendNotification);
+
+        monitorMode = juce::jlimit(0, 2, (int)boundTrackNode.getProperty(Project::IDs::monitorMode, 1));
+        updateMonitorButtonAppearance();
+
+        inputChannelIndex = juce::jmax(0, (int)boundTrackNode.getProperty(Project::IDs::inputChannel, 0));
+        stereoInput = (bool)boundTrackNode.getProperty(Project::IDs::stereoInput, false);
+        rebuildInputCombo();
+        repaint();
+        return;
+    }
+
+    // Update instrument selection (MIDI tracks only)
     auto instIdVar = boundTrackNode.getProperty(Project::IDs::instrumentId);
     juce::String instId = instIdVar.toString();
     if (instId.isEmpty())
@@ -817,6 +1162,18 @@ void TrackHeaderComponent::syncToProjectState()
         boundTrackNode.setProperty(Project::IDs::mute, muted, nullptr);
     if ((bool)boundTrackNode.getProperty(Project::IDs::solo) != soloed)
         boundTrackNode.setProperty(Project::IDs::solo, soloed, nullptr);
+    if (trackType == TrackType::Audio)
+    {
+        if ((bool)boundTrackNode.getProperty(Project::IDs::armed, false) != armed)
+            boundTrackNode.setProperty(Project::IDs::armed, armed, nullptr);
+        if ((int)boundTrackNode.getProperty(Project::IDs::monitorMode, 1) != monitorMode)
+            boundTrackNode.setProperty(Project::IDs::monitorMode, monitorMode, nullptr);
+        if ((int)boundTrackNode.getProperty(Project::IDs::inputChannel, 0) != inputChannelIndex)
+            boundTrackNode.setProperty(Project::IDs::inputChannel, inputChannelIndex, nullptr);
+        if ((bool)boundTrackNode.getProperty(Project::IDs::stereoInput, false) != stereoInput)
+            boundTrackNode.setProperty(Project::IDs::stereoInput, stereoInput, nullptr);
+        return;
+    }
     if (!selectedInstrumentId.isEmpty()
         && boundTrackNode.getProperty(Project::IDs::instrumentId).toString() != selectedInstrumentId)
         boundTrackNode.setProperty(Project::IDs::instrumentId, selectedInstrumentId, nullptr);
@@ -966,7 +1323,7 @@ void TrackHeaderComponent::rebuildInstrumentCombo(bool includeCatalogSubmenus)
                 compactComboInstrumentIndexById[kCurrentInstrumentComboId] = currentIndex;
         }
 
-        rootMenu->addItem(kMpcSampleTrackComboId, "MPC Sample Track", true, isMpcSample);
+        rootMenu->addItem(kMpcSampleTrackComboId, "Sample Pad Track", true, isMpcSample);
 
         const auto defaultIndex = findInstrumentItemIndex("default_sine");
         if (defaultIndex >= 0)
@@ -1344,7 +1701,7 @@ int TrackHeaderComponent::findInstrumentItemIndex(const juce::String& instrument
 juce::String TrackHeaderComponent::currentInstrumentDisplayName() const
 {
     if (selectedInstrumentId == "mpc_pads")
-        return "MPC Sample Track";
+        return "Sample Pad Track";
 
     if (isGeneratedMidiInstrumentId(selectedInstrumentId))
     {
@@ -1392,12 +1749,12 @@ TrackListComponent::TrackListComponent()
     contentComponent.addAndMakeVisible(*audioSectionHeader);
     audioSectionHeader->setVisible(false);  // Hidden until we have audio tracks
     
-    // Add track button - clean DAW style
+    // Add track button - opens MIDI / Audio (Mono/Stereo) / MPC Sample Track menu
     addTrackButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     addTrackButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
-    addTrackButton.setTooltip("Add a new MIDI track");
+    addTrackButton.setTooltip("Add a new MIDI, Audio (Mono/Stereo), or Sample Pad Track");
     addTrackButton.onClick = [this]() {
-        addTrack(TrackType::MIDI);
+        showAddTrackMenu();
     };
     addAndMakeVisible(addTrackButton);
     
@@ -1433,14 +1790,126 @@ void TrackListComponent::setTrackCount(int count)
         // Attach shared pre-built instrument catalog in O(1)
         if (sharedCatalog)
             header->setSharedInstrumentCatalog(sharedCatalog);
+        if (inputChannelNamesProvider)
+            header->setInputChannelNamesProvider(inputChannelNamesProvider);
     }
     
     updateLayout();
     listeners.call(&Listener::trackCountChanged, count);
 }
 
+void TrackListComponent::showAddTrackMenu()
+{
+    juce::PopupMenu menu;
+    menu.addItem(1, "+ MIDI Track");
+    menu.addSeparator();
+    menu.addItem(2, "+ Audio Track (Mono)");
+    menu.addItem(3, "+ Audio Track (Stereo)");
+    menu.addSeparator();
+    menu.addItem(4, "+ Sample Pad Track");
+
+    juce::Component::SafePointer<TrackListComponent> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options()
+        .withTargetComponent(&addTrackButton)
+        .withMinimumWidth(190),
+        [safeThis](int result) {
+            if (safeThis == nullptr || result <= 0)
+                return;
+            if (result == 1)
+                safeThis->addTrack(TrackType::MIDI);
+            else if (result == 2)
+                safeThis->addAudioTrack(false);
+            else if (result == 3)
+                safeThis->addAudioTrack(true);
+            else if (result == 4)
+                safeThis->addMpcSampleTrack();
+        });
+}
+
+void TrackListComponent::setInputChannelNamesProvider(std::function<juce::StringArray()> provider)
+{
+    inputChannelNamesProvider = std::move(provider);
+    for (auto* header : trackHeaders)
+        header->setInputChannelNamesProvider(inputChannelNamesProvider);
+}
+
+void TrackListComponent::refreshAudioInputOptions()
+{
+    for (auto* header : trackHeaders)
+        header->refreshAudioInputOptions();
+}
+
+void TrackListComponent::addAudioTrack(bool stereoInput, const juce::String& name)
+{
+    if (projectState != nullptr)
+    {
+        auto trackNode = projectState->addAudioTrack(name, 0, stereoInput);
+        if (trackNode.isValid())
+        {
+            const int newIdx = (int)trackNode.getProperty(Project::IDs::index, trackHeaders.size());
+            bindToProject(*projectState);
+            selectTrack(newIdx);
+            return;
+        }
+    }
+
+    int index = trackHeaders.size();
+    auto* header = trackHeaders.add(new TrackHeaderComponent(index));
+    header->setTrackType(TrackType::Audio);
+    header->setAudioInput(0, stereoInput);
+    header->setTrackColour(juce::Colour(0xFF2196F3));
+    header->setTrackName(name.isNotEmpty() ? name : ("Audio " + juce::String(index + 1)));
+    header->addListener(this);
+    if (inputChannelNamesProvider)
+        header->setInputChannelNamesProvider(inputChannelNamesProvider);
+    contentComponent.addAndMakeVisible(header);
+    updateLayout();
+    selectTrack(index);
+    listeners.call(&Listener::trackCountChanged, trackHeaders.size());
+}
+
+void TrackListComponent::addMpcSampleTrack(const juce::String& name)
+{
+    if (projectState != nullptr)
+    {
+        auto trackNode = projectState->addMidiTrack(name.isNotEmpty() ? name : "Sample Pad Track", "mpc_pads");
+        if (trackNode.isValid())
+        {
+            const int newIdx = (int)trackNode.getProperty(Project::IDs::index, trackHeaders.size());
+            bindToProject(*projectState);
+            selectTrack(newIdx);
+            listeners.call(&Listener::trackInstrumentSelected, newIdx, juce::String("mpc_pads"));
+            return;
+        }
+    }
+
+    addTrack(TrackType::MIDI, name.isNotEmpty() ? name : "Sample Pad Track");
+    const int newIdx = trackHeaders.size() - 1;
+    if (auto* h = getTrackHeader(newIdx))
+        h->setSelectedInstrument("mpc_pads");
+    listeners.call(&Listener::trackInstrumentSelected, newIdx, juce::String("mpc_pads"));
+}
+
 void TrackListComponent::addTrack(TrackType type, const juce::String& name)
 {
+    if (type == TrackType::Audio)
+    {
+        addAudioTrack(false, name);
+        return;
+    }
+
+    if (projectState != nullptr)
+    {
+        auto trackNode = projectState->addMidiTrack(name);
+        if (trackNode.isValid())
+        {
+            const int newIdx = (int)trackNode.getProperty(Project::IDs::index, trackHeaders.size());
+            bindToProject(*projectState);
+            selectTrack(newIdx);
+            return;
+        }
+    }
+
     int index = trackHeaders.size();
     auto* header = trackHeaders.add(new TrackHeaderComponent(index));
     header->setTrackType(type);
@@ -1457,21 +1926,11 @@ void TrackListComponent::addTrack(TrackType type, const juce::String& name)
     // Attach shared pre-built instrument catalog in O(1)
     if (sharedCatalog)
         header->setSharedInstrumentCatalog(sharedCatalog);
-    
-    // Also add to project state if bound
-    if (projectState)
-    {
-        // getTrackNode will create the track if it doesn't exist
-        auto trackNode = projectState->getTrackNode(index);
-        if (trackNode.isValid())
-        {
-            // Set the track name in the project state
-            trackNode.setProperty(Project::IDs::name, header->getTrackName(), nullptr);
-            header->bindToTrackNode(trackNode);
-        }
-    }
+    if (inputChannelNamesProvider)
+        header->setInputChannelNamesProvider(inputChannelNamesProvider);
     
     updateLayout();
+    selectTrack(index);
     listeners.call(&Listener::trackCountChanged, trackHeaders.size());
 }
 
@@ -1560,6 +2019,16 @@ int TrackListComponent::getTrackHeightFor(int index) const
 
 void TrackListComponent::removeTrack(int index)
 {
+    if (projectState != nullptr)
+    {
+        if (projectState->removeTrack(index))
+        {
+            bindToProject(*projectState);
+            return;
+        }
+        return;
+    }
+
     if (index >= 0 && index < trackHeaders.size())
     {
         trackHeaders[index]->removeListener(this);
@@ -1603,39 +2072,64 @@ void TrackListComponent::selectTrack(int index)
 void TrackListComponent::bindToProject(Project::ProjectState& state)
 {
     projectState = &state;
+    const int prevSelected = selectedTrackIndex;
+
+    // Preserve expanded state by track index across rebinds
+    std::vector<bool> prevExpanded((size_t)trackHeaders.size(), false);
+    for (int i = 0; i < trackHeaders.size(); ++i)
+        prevExpanded[(size_t)i] = trackHeaders[i]->isExpanded();
     
-    // Get tracks from project state
+    // Collect tracks from project state ordered by IDs::index
     auto mixerNode = state.getMixerNode();
-    juce::StringArray trackNames;
-    
-    for (const auto& child : mixerNode)
+    std::vector<juce::ValueTree> trackNodes;
+    if (mixerNode.isValid())
     {
-        if (child.hasType(Project::IDs::TRACK))
-            trackNames.add(child.getProperty(Project::IDs::name));
+        for (const auto& child : mixerNode)
+            if (child.hasType(Project::IDs::TRACK))
+                trackNodes.push_back(child);
     }
+
+    std::stable_sort(trackNodes.begin(), trackNodes.end(), [](const juce::ValueTree& a, const juce::ValueTree& b) {
+        return (int)a.getProperty(Project::IDs::index, 0) < (int)b.getProperty(Project::IDs::index, 0);
+    });
     
-    // If no tracks, create defaults
-    if (trackNames.isEmpty())
+    // If no tracks, create 4 defaults via getTrackNode
+    if (trackNodes.empty())
     {
         for (int i = 0; i < 4; ++i)
-            trackNames.add("Track " + juce::String(i + 1));
+        {
+            auto node = state.getTrackNode(i);
+            if (node.isValid())
+                trackNodes.push_back(node);
+        }
     }
     
     // Update track count and bind to nodes
-    setTrackCount(trackNames.size());
+    setTrackCount((int)trackNodes.size());
     
     for (int i = 0; i < trackHeaders.size(); ++i)
     {
-        trackHeaders[i]->setTrackName(trackNames[i]);
-        
-        auto trackNode = state.getTrackNode(i);
+        auto trackNode = trackNodes[(size_t)i];
+        trackHeaders[i]->setTrackIndex(i);
+        if (inputChannelNamesProvider)
+            trackHeaders[i]->setInputChannelNamesProvider(inputChannelNamesProvider);
         if (trackNode.isValid())
+        {
+            const bool isAudio = Project::ProjectState::isAudioTrack(trackNode);
+            trackHeaders[i]->setTrackType(isAudio ? TrackType::Audio : TrackType::MIDI);
+            if (isAudio)
+                trackHeaders[i]->setTrackColour(juce::Colour(0xFF2196F3));
             trackHeaders[i]->bindToTrackNode(trackNode);
+        }
+        if ((size_t)i < prevExpanded.size())
+            trackHeaders[i]->setExpanded(prevExpanded[(size_t)i]);
     }
     
-    // Select first track
+    updateLayout();
+
+    // Preserve selection if still valid, else select first track
     if (!trackHeaders.isEmpty())
-        selectTrack(0);
+        selectTrack(juce::jlimit(0, trackHeaders.size() - 1, prevSelected));
 }
 
 //==============================================================================
@@ -1682,7 +2176,10 @@ void TrackListComponent::trackExpandToggled(TrackHeaderComponent* track, bool ex
 
 void TrackListComponent::trackArmToggled(TrackHeaderComponent* track, bool armed)
 {
+    if (track == nullptr)
+        return;
     DBG("Track " + juce::String(track->getTrackIndex() + 1) + " arm: " + (armed ? "ON" : "OFF"));
+    listeners.call(&Listener::trackArmChanged, track->getTrackIndex(), armed);
 }
 
 void TrackListComponent::trackMuteToggled(TrackHeaderComponent* track, bool muted)
@@ -1764,6 +2261,43 @@ void TrackListComponent::trackColourChanged(TrackHeaderComponent* track, juce::C
         listeners.call(&Listener::trackColourChanged, track->getTrackIndex(), newColour);
 }
 
+void TrackListComponent::trackMonitorModeChanged(TrackHeaderComponent* track, int monitorMode)
+{
+    if (track != nullptr)
+        listeners.call(&Listener::trackMonitorModeChanged, track->getTrackIndex(), monitorMode);
+}
+
+void TrackListComponent::trackAudioInputChanged(TrackHeaderComponent* track, int inputChannelIndex, bool isStereo, bool forceRetry)
+{
+    if (track != nullptr)
+        listeners.call(&Listener::trackAudioInputChanged, track->getTrackIndex(), inputChannelIndex, isStereo, forceRetry);
+}
+
+void TrackListComponent::trackImportAudioRequested(TrackHeaderComponent* track)
+{
+    if (track != nullptr)
+        listeners.call(&Listener::trackImportAudioRequested, track->getTrackIndex());
+}
+
+void TrackListComponent::trackAudioControlsRequested(TrackHeaderComponent* track)
+{
+    if (track == nullptr)
+        return;
+    if (!track->isExpanded())
+    {
+        track->setExpanded(true);
+        updateLayout();
+        listeners.call(&Listener::trackExpandedChanged, track->getTrackIndex(), true);
+    }
+    selectTrack(track->getTrackIndex());
+}
+
+void TrackListComponent::trackOpenFxChainRequested(TrackHeaderComponent* track)
+{
+    if (track != nullptr)
+        listeners.call(&Listener::trackOpenFxChainRequested, track->getTrackIndex());
+}
+
 void TrackListComponent::rebuildSharedCatalog()
 {
     sharedCatalog = TrackHeaderComponent::buildSharedInstrumentCatalog(
@@ -1787,66 +2321,93 @@ void TrackListComponent::setAdditionalInstrumentMenuItems(const std::vector<Inst
 }
 
 //==============================================================================
-void TrackListComponent::updateLayout()
+TrackListComponent::SectionLayoutSummary TrackListComponent::computeVerticalLayout() const
 {
+    SectionLayoutSummary summary;
     int y = 0;
-    int width = viewport.getWidth() - viewport.getScrollBarThickness();
-    if (width <= 0) width = 240;  // Fallback width
-    
-    // Count MIDI and Audio tracks
+
     int midiCount = 0;
     int audioCount = 0;
     for (auto* header : trackHeaders)
     {
         if (header->getTrackType() == TrackType::Audio)
-            audioCount++;
+            ++audioCount;
         else
-            midiCount++;
+            ++midiCount;
     }
-    
-    // MIDI section header
+
     if (midiCount > 0)
     {
-        midiSectionHeader->setVisible(true);
-        midiSectionHeader->setBounds(0, y, width, sectionHeaderHeight);
+        summary.hasMidi = true;
+        summary.midiHeaderY = y;
         y += sectionHeaderHeight;
-        
+
         for (int i = 0; i < trackHeaders.size(); ++i)
         {
-            auto* header = trackHeaders[i];
-            if (header->getTrackType() != TrackType::Audio)
+            if (trackHeaders[i]->getTrackType() != TrackType::Audio)
             {
                 const int h = getTrackHeightFor(i);
-                header->setBounds(0, y, width, h);
+                summary.tracks.push_back({ i, y, h, false });
                 y += h;
             }
         }
     }
-    
-    // AUDIO section header
+
     if (audioCount > 0)
     {
-        audioSectionHeader->setVisible(true);
-        audioSectionHeader->setBounds(0, y, width, sectionHeaderHeight);
+        summary.hasAudio = true;
+        summary.audioHeaderY = y;
         y += sectionHeaderHeight;
-        
+
         for (int i = 0; i < trackHeaders.size(); ++i)
         {
-            auto* header = trackHeaders[i];
-            if (header->getTrackType() == TrackType::Audio)
+            if (trackHeaders[i]->getTrackType() == TrackType::Audio)
             {
                 const int h = getTrackHeightFor(i);
-                header->setBounds(0, y, width, h);
+                summary.tracks.push_back({ i, y, h, true });
                 y += h;
             }
         }
+    }
+
+    summary.totalHeight = y;
+    return summary;
+}
+
+void TrackListComponent::updateLayout()
+{
+    int width = viewport.getWidth() - viewport.getScrollBarThickness();
+    if (width <= 0) width = 240;  // Fallback width
+
+    const auto layout = computeVerticalLayout();
+
+    if (layout.hasMidi)
+    {
+        midiSectionHeader->setVisible(true);
+        midiSectionHeader->setBounds(0, layout.midiHeaderY, width, sectionHeaderHeight);
+    }
+    else
+    {
+        midiSectionHeader->setVisible(false);
+    }
+
+    if (layout.hasAudio)
+    {
+        audioSectionHeader->setVisible(true);
+        audioSectionHeader->setBounds(0, layout.audioHeaderY, width, sectionHeaderHeight);
     }
     else
     {
         audioSectionHeader->setVisible(false);
     }
-    
-    contentComponent.setSize(width, y);
+
+    for (const auto& entry : layout.tracks)
+    {
+        if (entry.trackIndex >= 0 && entry.trackIndex < trackHeaders.size())
+            trackHeaders[entry.trackIndex]->setBounds(0, entry.y, width, entry.height);
+    }
+
+    contentComponent.setSize(width, layout.totalHeight);
 }
 
 juce::Colour TrackListComponent::getNextTrackColour()

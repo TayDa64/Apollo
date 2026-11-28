@@ -119,11 +119,15 @@ public:
                                  bool waitForThreshold = true,
                                  float thresholdLinear = kDefaultThresholdLinear);
 
-    /** Start recording Apollo's own master bus output.
-        @param numBars     0 = free length (manual stop); 2 / 4 / 8 = exact bar-locked auto-stop
-        @param projectBpm  Current Apollo project BPM
-        @param sampleRate  Current AudioEngine sample rate */
-    bool startMasterResample(int numBars, double projectBpm, double sampleRate);
+    /** Start recording Apollo's master bus or direct hardware Mic/Line input.
+        @param numBars       0 = free length (manual stop); 2 / 4 / 8 = exact bar-locked auto-stop
+        @param projectBpm    Current Apollo project BPM
+        @param sampleRate    Current AudioEngine sample rate
+        @param sourcePrefix  Clean filename/status prefix (e.g. "Master_Resample", "Mic_Sample", "MasterMic_Sample") */
+    bool startMasterResample(int numBars,
+                             double projectBpm,
+                             double sampleRate,
+                             const juce::String& sourcePrefix = "Master_Resample");
 
     /** Push audio frames from Apollo's master bus (called from AudioEngine::VisualizationListener).
         Also callable directly from headless unit tests. */

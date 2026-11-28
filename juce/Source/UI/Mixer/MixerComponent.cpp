@@ -1,6 +1,8 @@
 #include "MixerComponent.h"
 #include "../Theme/ColourScheme.h"
 #include "../../Audio/AudioEngine.h"
+#include <algorithm>
+#include <vector>
 
 namespace UI
 {
@@ -9,9 +11,9 @@ namespace UI
         scopeNoticeLabel.setFont(juce::Font(12.0f));
         scopeNoticeLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
         scopeNoticeLabel.setJustificationType(juce::Justification::centredLeft);
-        scopeNoticeLabel.setText("Scope: FX chain affects backend/offline render parity; live MIDI preview stays dry/unmastered.",
+        scopeNoticeLabel.setText("Scope: Audio Track FX inserts & Tonal Balance EQ run LIVE; MIDI bus FX targets offline backend render.",
                                  juce::dontSendNotification);
-        scopeNoticeLabel.setTooltip("Mixer and FX settings target backend/offline render parity. Live MIDI preview remains dry/unmastered with no live mastering path in this build.");
+        scopeNoticeLabel.setTooltip("Linear Audio Track FX inserts and Tonal Balance 6-band EQ run in real time and print into Export Mix WAV. Bus FX targets backend render parity.");
         addAndMakeVisible(scopeNoticeLabel);
 
         addAndMakeVisible(viewport);
@@ -98,9 +100,14 @@ namespace UI
             container.addAndMakeVisible(strip);
             strips.add(strip);
             
-            // Selection logic
+            // Selection & Audio Track Live FX shortcut
             strip->onSelectionChange = [this, i]() {
                 selectTrack(i);
+            };
+            strip->onFxClicked = [this, i]() {
+                selectTrack(i);
+                if (onTrackFxRequested)
+                    onTrackFxRequested(i);
             };
             
             if (projectState)
@@ -209,6 +216,24 @@ namespace UI
             strip->getSoloButton().setToggleState(trackNode.getProperty(Project::IDs::solo, false), juce::dontSendNotification);
             
             strip->setName(trackNode.getProperty(Project::IDs::name));
+
+            const bool isAudio = Project::ProjectState::isAudioTrack(trackNode);
+            strip->setIsAudioTrack(isAudio);
+            if (!isAudio)
+            {
+                juce::String instText = trackNode.getProperty(Project::IDs::midiInstrumentName).toString();
+                if (instText.isEmpty())
+                {
+                    const auto instId = trackNode.getProperty(Project::IDs::instrumentId).toString();
+                    if (instId == "mpc_pads")
+                        instText = "Sample Pads";
+                }
+                strip->setInstrumentLabel(instText);
+            }
+            else
+            {
+                strip->setInstrumentLabel({});
+            }
         }
     }
 
@@ -225,11 +250,17 @@ namespace UI
             safeThis->pendingTrackSync = false;
             if (safeThis->projectState == nullptr)
                 return;
-            juce::StringArray names;
+            std::vector<juce::ValueTree> tracks;
             auto mixerNode = safeThis->projectState->getMixerNode();
             for (const auto& child : mixerNode)
                 if (child.hasType(Project::IDs::TRACK))
-                    names.add(child.getProperty(Project::IDs::name).toString());
+                    tracks.push_back(child);
+            std::stable_sort(tracks.begin(), tracks.end(), [](const juce::ValueTree& a, const juce::ValueTree& b) {
+                return (int)a.getProperty(Project::IDs::index, 0) < (int)b.getProperty(Project::IDs::index, 0);
+            });
+            juce::StringArray names;
+            for (const auto& t : tracks)
+                names.add(t.getProperty(Project::IDs::name).toString());
             if (!names.isEmpty())
                 safeThis->setTracks(names);
         });
@@ -301,35 +332,66 @@ namespace UI
         if (audioEngine == nullptr || !isShowing())
             return;
         
-        // Check for solo state to zero non-soloed tracks
-        bool anySolo = false;
-        int numTracks = audioEngine->getNumTracks();
+        // Check unified global solo state (MIDI tracks OR linear Audio Tracks)
+        bool anySolo = audioEngine->getAudioTrackEngine().hasAnySoloedTrack();
+        int numMidiTracks = audioEngine->getNumTracks();
         
-        for (int i = 0; i < numTracks; ++i)
+        if (!anySolo)
         {
-            if (auto* track = audioEngine->getTrack(i))
+            for (int i = 0; i < numMidiTracks; ++i)
             {
-                if (track->isSoloed())
+                if (auto* track = audioEngine->getTrack(i))
                 {
-                    anySolo = true;
-                    break;
+                    if (track->isSoloed())
+                    {
+                        anySolo = true;
+                        break;
+                    }
                 }
             }
         }
         
-        // Update per-track meters
-        for (int i = 0; i < strips.size() && i < numTracks; ++i)
+        // Update per-track meters (route Audio Tracks to AudioTrackEngine, MIDI tracks to AudioEngine::Track)
+        for (int i = 0; i < strips.size(); ++i)
         {
-            if (auto* track = audioEngine->getTrack(i))
+            if (projectState != nullptr && projectState->isTrackAudio(i))
+            {
+                const int audioTrackId = projectState->getAudioTrackId(i);
+                float level = 0.0f;
+                if (audioTrackId > 0)
+                {
+                    const auto meters = audioEngine->getAudioTrackEngine().getTrackMeters(audioTrackId);
+                    mmg::AudioTrackConfig cfg;
+                    const bool hasCfg = audioEngine->getAudioTrackEngine().getTrackConfig(audioTrackId, cfg);
+                    const bool showLiveInput = hasCfg && (cfg.armed || cfg.monitorMode != mmg::AudioMonitorMode::Off);
+                    const float rms = showLiveInput ? juce::jmax(meters.outputRms, meters.inputRms) : meters.outputRms;
+                    const float peak = showLiveInput ? juce::jmax(meters.outputPeak, meters.inputPeak) : meters.outputPeak;
+                    level = juce::jmax(rms, peak * 0.85f);
+                }
+                strips[i]->updateLevel(level);
+                continue;
+            }
+
+            int midiCh = i;
+            if (projectState != nullptr)
+            {
+                auto trackNode = projectState->findTrackNode(i);
+                if (trackNode.isValid() && trackNode.hasProperty(Project::IDs::midiChannel))
+                    midiCh = (int)trackNode.getProperty(Project::IDs::midiChannel);
+            }
+
+            if (auto* track = audioEngine->getTrack(midiCh))
             {
                 float level = 0.0f;
-                
                 if (anySolo && !track->isSoloed())
                     level = 0.0f; // Muted by solo — show 0
                 else
                     level = track->getRmsLevel();
-                
                 strips[i]->updateLevel(level);
+            }
+            else
+            {
+                strips[i]->updateLevel(0.0f);
             }
         }
         

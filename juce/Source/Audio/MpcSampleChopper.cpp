@@ -175,17 +175,29 @@ std::vector<MpcChopSlice> MpcSampleChopper::chopByThreshold(const juce::AudioBuf
 
     bool armed = true;
     int64_t lastOnsetSample = -minSliceSamples * 2;
+    constexpr int kTrailingAvgFrames = 12; // 12 ms local envelope window filters out vocal vibrato/fundamental ripples
 
     for (int f = 0; f < numFrames; ++f)
     {
         const float curr = env[(size_t)f];
-        const float prev = (f > 0) ? env[(size_t)f - 1] : 0.0f;
 
         if (!armed && curr < rearmFloor)
             armed = true;
 
+        float trailingAvg = 0.0f;
+        if (f > 0)
+        {
+            const int winStart = juce::jmax(0, f - kTrailingAvgFrames);
+            float sum = 0.0f;
+            for (int k = winStart; k < f; ++k)
+                sum += env[(size_t)k];
+            trailingAvg = sum / (float)(f - winStart);
+        }
+
+        // Sharp percussive attacks jump well above the 12 ms local envelope (>1.85x),
+        // whereas sustained vocal vibrato stays near 1.0x-1.35x and won't be shredded into micro-slices.
         const bool risingJump = (f == 0 && curr >= threshold)
-                             || (curr >= threshold && (armed || curr > prev * 1.35f));
+                             || (curr >= threshold && (armed || (trailingAvg > 1e-6f && curr > trailingAvg * 1.85f)));
 
         if (!risingJump)
             continue;

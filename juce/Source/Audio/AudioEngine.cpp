@@ -15,6 +15,16 @@
 #include <cmath>
 #include <future>
 
+#if JUCE_WINDOWS
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <windows.h>
+  #include <mmdeviceapi.h>
+  #include <audioclient.h>
+  #include <propsys.h>
+#endif
+
 namespace mmg
 {
 
@@ -987,16 +997,65 @@ AudioEngine::~AudioEngine()
 // Initialization
 //==============================================================================
 
-juce::String AudioEngine::initialise()
+namespace
+{
+#if JUCE_WINDOWS
+juce::String probeWindowsWasapiCaptureResponsive(const juce::String& targetDeviceName, int timeoutMs);
+#endif
+} // namespace
+
+juce::String AudioEngine::initialise(const juce::XmlElement* savedAudioState)
 {
     if (initialised.load())
         return {}; // Already initialized
     if (deviceManager == nullptr)
         deviceManager = std::make_unique<juce::AudioDeviceManager>();
     
-    // Initialize with default devices
-    // 0 input channels, 2 output channels (stereo)
-    auto result = deviceManager->initialiseWithDefaultDevices(0, 2);
+    // Safe (0, 2) output-only default boot unless saved preferences explicitly request duplex
+    juce::String result;
+    if (savedAudioState != nullptr && savedAudioState->hasTagName("DEVICESETUP"))
+    {
+        const juce::String savedCombinedDev = savedAudioState->getStringAttribute("audioDeviceName");
+        const juce::String savedInputDev = savedCombinedDev.isNotEmpty()
+            ? savedCombinedDev
+            : savedAudioState->getStringAttribute("audioInputDeviceName");
+        const bool hasExplicitInChans = savedAudioState->hasAttribute("audioDeviceInChans");
+        const juce::String savedInChans = savedAudioState->getStringAttribute("audioDeviceInChans");
+        const juce::String savedDeviceType = savedAudioState->getStringAttribute("deviceType");
+        const bool isSavedAsio = savedDeviceType.equalsIgnoreCase("ASIO");
+        const bool requestsInputs = savedInputDev.isNotEmpty()
+            && (!hasExplicitInChans || savedInChans.containsChar('1'));
+
+        bool inputProbeOk = true;
+       #if JUCE_WINDOWS
+        if (requestsInputs && !isSavedAsio)
+        {
+            const juce::String probeErr = probeWindowsWasapiCaptureResponsive(savedInputDev, 1500);
+            if (probeErr.isNotEmpty())
+            {
+                inputProbeOk = false;
+                result = probeErr;
+                DBG("AudioEngine: Saved duplex input probe failed (" + probeErr + "); falling back to safe (0, 2)");
+            }
+        }
+       #endif
+
+        if (inputProbeOk)
+        {
+            // Never pass selectDefaultDeviceOnFailure=true with 16 inputs; handle fallback explicitly to (0, 2)
+            result = deviceManager->initialise(requestsInputs ? 16 : 0, 2, savedAudioState, false);
+        }
+
+        if (result.isNotEmpty() || deviceManager->getCurrentAudioDevice() == nullptr)
+        {
+            DBG("AudioEngine: Saved audio state failed (" + result + "); falling back to safe (0, 2)");
+            result = deviceManager->initialiseWithDefaultDevices(0, 2);
+        }
+    }
+    else
+    {
+        result = deviceManager->initialiseWithDefaultDevices(0, 2);
+    }
     
     if (result.isNotEmpty())
     {
@@ -1004,19 +1063,20 @@ juce::String AudioEngine::initialise()
         return result;
     }
     
-    // Connect audio source player to device manager
-    deviceManager->addAudioCallback(&sourcePlayer);
-    sourcePlayer.setSource(this);
+    // Register full-duplex AudioIODeviceCallback directly on AudioDeviceManager
+    deviceManager->addAudioCallback(this);
 
     // Register hardware MIDI input listener and enable connected MIDI controllers
     deviceManager->addMidiInputDeviceCallback({}, this);
     refreshMidiInputDevices();
     
-    // Get initial audio settings
+    // Get initial audio settings & latency
     if (auto* device = deviceManager->getCurrentAudioDevice())
     {
         currentSampleRate = device->getCurrentSampleRate();
         currentBufferSize = device->getCurrentBufferSizeSamples();
+        cachedInputLatencySamples.store(juce::jmax(0, device->getInputLatencyInSamples()));
+        cachedOutputLatencySamples.store(juce::jmax(0, device->getOutputLatencyInSamples()));
         
         DBG("AudioEngine: Initialized successfully");
         DBG("  Sample Rate: " << currentSampleRate);
@@ -1031,26 +1091,1006 @@ juce::String AudioEngine::initialise()
 
 void AudioEngine::shutdown()
 {
+    if (audioRecordingActive.load())
+        stopAudioRecording(false);
+
+    // Always stop independent capture BEFORE closing AudioDeviceManager
+    independentAudioInput.stop();
+
     if (!initialised.load())
         return;
-    
+
     stop();
-    
+
+    // Mark uninitialized BEFORE tearing down device callbacks so any late WinMM MIDI
+    // packet immediately returns from handleIncomingMidiMessage().
+    initialised = false;
+
     mpcController.shutdown();
     if (deviceManager != nullptr)
     {
-        deviceManager->removeMidiInputDeviceCallback({}, this);
-        sourcePlayer.setSource(nullptr);
-        deviceManager->removeAudioCallback(&sourcePlayer);
+        // Always release audio hardware callbacks & close WASAPI/ASIO immediately.
+        deviceManager->removeAudioCallback(this);
         deviceManager->closeAudioDevice();
+
+       #if !JUCE_WINDOWS
+        deviceManager->removeMidiInputDeviceCallback({}, this);
+       #else
+        // On Windows, Akai's WinMM driver (MPC Studio Mk2) can hang indefinitely inside
+        // midiInClose() triggered by removeMidiInputDeviceCallback(). Leave WinMM handle
+        // teardown to ~AudioEngine()'s bounded 400 ms worker thread (handleIncomingMidiMessage
+        // already no-ops while initialised == false / shuttingDown == true).
+       #endif
     }
-    else
-    {
-        sourcePlayer.setSource(nullptr);
-    }
-    
-    initialised = false;
+
     DBG("AudioEngine: Shutdown complete");
+}
+
+//==============================================================================
+// On-Demand Full-Duplex Windows WASAPI Activation & Latency Queries
+//==============================================================================
+
+namespace
+{
+#if JUCE_WINDOWS
+// Bounded Windows WASAPI capture health probe. Some USB audio / Bluetooth HFP drivers
+// can wedge indefinitely inside IAudioClient::Initialize/Start; probing on a detached
+// worker thread with a hard timeout ensures Apollo's UI thread & (0, 2) stereo output
+// never freeze when an input endpoint is stalled.
+juce::String probeWindowsWasapiCaptureResponsive(const juce::String& targetDeviceName, int timeoutMs)
+{
+    auto prom = std::make_shared<std::promise<juce::String>>();
+    auto fut = prom->get_future();
+
+    std::thread worker([targetDeviceName, prom]()
+    {
+        juce::String result;
+        const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool comInitHere = SUCCEEDED(hrCom);
+
+        IMMDeviceEnumerator* enumerator = nullptr;
+        IMMDevice* captureDevice = nullptr;
+        IAudioClient* audioClient = nullptr;
+        WAVEFORMATEX* mixFormat = nullptr;
+
+        do
+        {
+            HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                          __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+            if (FAILED(hr) || enumerator == nullptr)
+            {
+                result = "WASAPI enumerator unavailable";
+                break;
+            }
+
+            // PKEY_Device_FriendlyName (defined inline to avoid extra propsys GUID lib linkage)
+            static constexpr PROPERTYKEY kPkeyFriendlyName = {
+                { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14
+            };
+
+            if (targetDeviceName.isNotEmpty())
+            {
+                IMMDeviceCollection* col = nullptr;
+                if (SUCCEEDED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &col)) && col != nullptr)
+                {
+                    UINT count = 0;
+                    col->GetCount(&count);
+                    for (UINT i = 0; i < count; ++i)
+                    {
+                        IMMDevice* dev = nullptr;
+                        if (SUCCEEDED(col->Item(i, &dev)) && dev != nullptr)
+                        {
+                            IPropertyStore* store = nullptr;
+                            if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &store)) && store != nullptr)
+                            {
+                                PROPVARIANT var;
+                                PropVariantInit(&var);
+                                if (SUCCEEDED(store->GetValue(kPkeyFriendlyName, &var))
+                                    && var.vt == VT_LPWSTR && var.pwszVal != nullptr)
+                                {
+                                    if (juce::String(var.pwszVal).equalsIgnoreCase(targetDeviceName))
+                                    {
+                                        captureDevice = dev;
+                                        dev = nullptr;
+                                    }
+                                }
+                                PropVariantClear(&var);
+                                store->Release();
+                            }
+                            if (dev != nullptr)
+                                dev->Release();
+                            if (captureDevice != nullptr)
+                                break;
+                        }
+                    }
+                    col->Release();
+                }
+            }
+
+            if (captureDevice == nullptr)
+            {
+                hr = enumerator->GetDefaultAudioEndpoint(eCapture, eMultimedia, &captureDevice);
+                if (FAILED(hr) || captureDevice == nullptr)
+                {
+                    result = "No active Windows audio capture endpoint";
+                    break;
+                }
+            }
+
+            hr = captureDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                         reinterpret_cast<void**>(&audioClient));
+            if (FAILED(hr) || audioClient == nullptr)
+            {
+                result = "Could not activate WASAPI capture client";
+                break;
+            }
+
+            hr = audioClient->GetMixFormat(&mixFormat);
+            if (FAILED(hr) || mixFormat == nullptr)
+            {
+                result = "Could not query WASAPI capture mix format";
+                break;
+            }
+
+            hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200000, 0, mixFormat, nullptr);
+            if (FAILED(hr))
+            {
+                result = "WASAPI capture initialize failed (hr=0x" + juce::String::toHexString(static_cast<int>(hr)) + ")";
+                break;
+            }
+
+            hr = audioClient->Start();
+            if (FAILED(hr))
+            {
+                result = "WASAPI capture start failed (hr=0x" + juce::String::toHexString(static_cast<int>(hr)) + ")";
+                break;
+            }
+
+            audioClient->Stop();
+        } while (false);
+
+        if (mixFormat != nullptr) CoTaskMemFree(mixFormat);
+        if (audioClient != nullptr) audioClient->Release();
+        if (captureDevice != nullptr) captureDevice->Release();
+        if (enumerator != nullptr) enumerator->Release();
+        if (comInitHere) CoUninitialize();
+
+        try { prom->set_value(result); } catch (...) {}
+    });
+
+    if (fut.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::ready)
+    {
+        worker.join();
+        return fut.get();
+    }
+
+    worker.detach();
+    return "Audio input device '" + targetDeviceName + "' did not respond within "
+         + juce::String(timeoutMs) + " ms (Windows capture driver stalled)";
+}
+#endif
+} // namespace
+
+void AudioEngine::clearFailedAudioInputProbeCache()
+{
+    const juce::ScopedLock sl(audioInputStatusLock);
+    failedWasapiProbeCache.clear();
+}
+
+std::vector<CaptureDeviceInfo> AudioEngine::getAvailableIndependentInputDevices() const
+{
+    juce::StringArray skipAsioDrivers;
+    if (deviceManager != nullptr)
+    {
+        if (auto* curDevice = deviceManager->getCurrentAudioDevice())
+        {
+            const juce::String curName = curDevice->getName().trim();
+            if (curName.isNotEmpty())
+                skipAsioDrivers.add(curName);
+
+            // CRITICAL: On Windows, calling IASIO::init() on the SAME USB hardware interface's
+            // ASIO driver while its WDM/WASAPI output stream is open (e.g. Focusrite USB ASIO
+            // while Speakers (Focusrite USB Audio) WASAPI is active) invalidates the active
+            // WASAPI render client! Skip probing any ASIO driver sharing the active output's
+            // hardware interface token (users can switch the main Audio Device Type to ASIO
+            // directly in Audio Settings for same-device ASIO duplex).
+            const int openParen = curName.lastIndexOfChar('(');
+            const int closeParen = curName.lastIndexOfChar(')');
+            if (openParen >= 0 && closeParen > openParen + 2)
+            {
+                juce::String iface = curName.substring(openParen + 1, closeParen).trim();
+                // Strip Windows numeric USB port prefix such as "2- Focusrite USB Audio" -> "Focusrite USB Audio"
+                const int dashIdx = iface.indexOfChar('-');
+                if (dashIdx > 0 && dashIdx <= 3 && iface.substring(0, dashIdx).containsOnly("0123456789"))
+                    iface = iface.substring(dashIdx + 1).trim();
+
+                if (iface.isNotEmpty())
+                    skipAsioDrivers.addIfNotAlreadyThere(iface);
+                const juce::String vendorToken = iface.upToFirstOccurrenceOf(" ", false, false).trim();
+                if (vendorToken.length() >= 4)
+                    skipAsioDrivers.addIfNotAlreadyThere(vendorToken);
+            }
+        }
+    }
+    return IndependentAudioInput::enumerateWindowsCaptureDevices(
+        IndependentAudioInput::kDefaultStartupTimeoutMs, skipAsioDrivers);
+}
+
+bool AudioEngine::isLikelyBluetoothDeviceName(const juce::String& deviceName)
+{
+    return IndependentAudioInput::isLikelyBluetoothDeviceName(deviceName);
+}
+
+juce::String AudioEngine::getSelectedIndependentInputId() const
+{
+    const juce::ScopedLock sl(audioInputStatusLock);
+    return selectedIndependentInputId;
+}
+
+bool AudioEngine::isUsingIndependentInput() const
+{
+    return independentAudioInput.isActive();
+}
+
+bool AudioEngine::isUsingAsioIndependentInput() const
+{
+    return independentAudioInput.isUsingAsio();
+}
+
+juce::String AudioEngine::getActiveInputDeviceName() const
+{
+    if (independentAudioInput.isActive())
+        return independentAudioInput.getActiveDeviceName();
+
+    if (deviceManager != nullptr)
+    {
+        if (auto* device = deviceManager->getCurrentAudioDevice())
+        {
+            if (device->getActiveInputChannels().countNumberOfSetBits() > 0)
+            {
+                const auto setup = deviceManager->getAudioDeviceSetup();
+                return setup.inputDeviceName.isNotEmpty() ? setup.inputDeviceName : device->getName();
+            }
+        }
+    }
+    return {};
+}
+
+double AudioEngine::getActiveInputSampleRate() const
+{
+    if (independentAudioInput.isActive())
+        return independentAudioInput.getNativeSampleRate();
+
+    if (deviceManager != nullptr)
+    {
+        if (auto* device = deviceManager->getCurrentAudioDevice())
+        {
+            if (device->getActiveInputChannels().countNumberOfSetBits() > 0)
+                return device->getCurrentSampleRate();
+        }
+    }
+    return 0.0;
+}
+
+int AudioEngine::getActiveInputChannelCount() const
+{
+    if (independentAudioInput.isActive())
+        return independentAudioInput.getNumChannels();
+
+    if (deviceManager != nullptr)
+    {
+        if (auto* device = deviceManager->getCurrentAudioDevice())
+            return device->getActiveInputChannels().countNumberOfSetBits();
+    }
+    return 0;
+}
+
+float AudioEngine::getLiveInputPeakLevel() const
+{
+    if (independentAudioInput.isActive())
+        return independentAudioInput.getLiveInputPeak();
+    return duplexInputPeak.load(std::memory_order_relaxed);
+}
+
+float AudioEngine::getLiveInputRmsLevel() const
+{
+    if (independentAudioInput.isActive())
+        return independentAudioInput.getLiveInputRms();
+    return duplexInputRms.load(std::memory_order_relaxed);
+}
+
+int AudioEngine::getLiveInputPeakChannel() const
+{
+    if (independentAudioInput.isActive())
+        return independentAudioInput.getActivePeakChannelIndex();
+    return duplexInputPeakChannel.load(std::memory_order_relaxed);
+}
+
+juce::String AudioEngine::setIndependentInputDevice(const juce::String& deviceIdOrName)
+{
+    const juce::String target = deviceIdOrName.trim();
+
+    if (target.isEmpty())
+    {
+        independentAudioInput.stop();
+        independentAudioInput.clearLastError();
+        {
+            const juce::ScopedLock sl(audioInputStatusLock);
+            selectedIndependentInputId.clear();
+            suspendedIndepAsioId.clear();
+            lastAudioInputError.clear();
+        }
+        notifyListeners([](Listener* l) { l->audioDeviceChanged(); });
+        return {};
+    }
+
+    // Stop any existing independent stream before mutating AudioDeviceManager or opening the next driver
+    independentAudioInput.stop();
+
+    {
+        const juce::ScopedLock sl(audioInputStatusLock);
+        selectedIndependentInputId = target;
+        suspendedIndepAsioId.clear();
+    }
+
+    // Keep AudioDeviceManager safely on output-only (0, 2) via setAudioDeviceSetup()
+    // (NEVER initialise(), preserving open Akai MPC WinMM MIDI handles and avoiding Bluetooth HFP).
+    if (deviceManager != nullptr)
+    {
+        if (auto* curDevice = deviceManager->getCurrentAudioDevice())
+        {
+            const bool isAsioMain = curDevice->getTypeName().equalsIgnoreCase("ASIO");
+            if (curDevice->getActiveInputChannels().countNumberOfSetBits() > 0)
+            {
+                auto safeSetup = deviceManager->getAudioDeviceSetup();
+                if (!isAsioMain)
+                    safeSetup.inputDeviceName.clear();
+                safeSetup.inputChannels.clear();
+                safeSetup.useDefaultInputChannels = false;
+                if (safeSetup.outputChannels.countNumberOfSetBits() == 0)
+                {
+                    safeSetup.useDefaultOutputChannels = false;
+                    safeSetup.outputChannels.setRange(0, 2, true);
+                }
+                inSetIndependentInput.store(true, std::memory_order_release);
+                struct FlagGuard
+                {
+                    std::atomic<bool>& flag;
+                    ~FlagGuard() noexcept { flag.store(false, std::memory_order_release); }
+                } guard { inSetIndependentInput };
+                deviceManager->setAudioDeviceSetup(safeSetup, true);
+            }
+        }
+    }
+
+    const juce::String err = independentAudioInput.start(target, IndependentAudioInput::kDefaultStartupTimeoutMs);
+    {
+        const juce::ScopedLock sl(audioInputStatusLock);
+        lastAudioInputError = err;
+    }
+
+    if (err.isEmpty())
+    {
+        const double destSr = (currentSampleRate > 0.0) ? currentSampleRate : 48000.0;
+        cachedInputLatencySamples.store(independentAudioInput.getEstimatedInputLatencySamples(destSr));
+        DBG("AudioEngine::setIndependentInputDevice: Active on " << independentAudioInput.getActiveDeviceName()
+            << " (" << independentAudioInput.getNativeSampleRate() << " Hz, "
+            << independentAudioInput.getNumChannels() << " ch -> engine " << destSr << " Hz)");
+    }
+
+    notifyListeners([](Listener* l) { l->audioDeviceChanged(); });
+    return err;
+}
+
+juce::String AudioEngine::tryFallbackIndependentInput(const juce::String& deviceIdOrName)
+{
+    juce::String prevSelected;
+    {
+        const juce::ScopedLock sl(audioInputStatusLock);
+        prevSelected = selectedIndependentInputId;
+    }
+
+    const juce::String err = setIndependentInputDevice(deviceIdOrName);
+    if (err.isNotEmpty())
+    {
+        // Never leave selectedIndependentInputId polluted by a failed automatic fallback candidate
+        const juce::ScopedLock sl(audioInputStatusLock);
+        selectedIndependentInputId = prevSelected;
+    }
+    return err;
+}
+
+juce::String AudioEngine::ensureAudioInputOpen(int minInputChannels, bool forceRetry)
+{
+    const int reqInputs = juce::jlimit(1, 16, minInputChannels);
+    if (forceRetry)
+        clearFailedAudioInputProbeCache();
+
+    // 1. If independent cross-device capture is already running, we're ready immediately
+    if (independentAudioInput.isRunning())
+    {
+        const juce::ScopedLock sl(audioInputStatusLock);
+        lastAudioInputError.clear();
+        return {};
+    }
+
+    // 2. If user explicitly selected an independent capture device, open/retry it without touching output.
+    //    If that previously selected device was physically unplugged / is no longer present, clear the
+    //    stale selection and fall through cleanly to same-device duplex so the user isn't trapped!
+    juce::String explicitIndepId;
+    {
+        const juce::ScopedLock sl(audioInputStatusLock);
+        explicitIndepId = selectedIndependentInputId;
+    }
+    if (explicitIndepId.isNotEmpty())
+    {
+        const juce::String indepErr = setIndependentInputDevice(explicitIndepId);
+        if (indepErr.isEmpty())
+            return {};
+
+        const juce::String lowerErr = indepErr.toLowerCase();
+        const bool likelyUnplugged = lowerErr.contains("not found")
+                                  || lowerErr.contains("disconnected")
+                                  || lowerErr.contains("could not activate")
+                                  || lowerErr.contains("could not initialize")
+                                  || lowerErr.contains("no active");
+        if (!likelyUnplugged)
+            return indepErr;
+
+        {
+            const juce::ScopedLock sl(audioInputStatusLock);
+            if (selectedIndependentInputId == explicitIndepId)
+                selectedIndependentInputId.clear();
+        }
+    }
+
+    if (deviceManager == nullptr)
+    {
+        const juce::String err = "Audio device manager is unavailable.";
+        const juce::ScopedLock sl(audioInputStatusLock);
+        lastAudioInputError = err;
+        return err;
+    }
+
+    if (auto* curDevice = deviceManager->getCurrentAudioDevice())
+    {
+        const int activeIn = curDevice->getActiveInputChannels().countNumberOfSetBits();
+        const int activeOut = curDevice->getActiveOutputChannels().countNumberOfSetBits();
+        if (activeIn >= reqInputs && activeOut >= 1)
+        {
+            cachedInputLatencySamples.store(juce::jmax(0, curDevice->getInputLatencyInSamples()));
+            cachedOutputLatencySamples.store(juce::jmax(0, curDevice->getOutputLatencyInSamples()));
+            const juce::ScopedLock sl(audioInputStatusLock);
+            lastAudioInputError.clear();
+            return {};
+        }
+    }
+
+    auto restoreSafeOutputOnly = [&](const juce::AudioDeviceManager::AudioDeviceSetup& prevSetup,
+                                     const juce::String& reason,
+                                     bool recordError) -> juce::String
+    {
+        // IMPORTANT: Use setAudioDeviceSetup() — NEVER initialise()/initialiseWithDefaultDevices() —
+        // so open WinMM MIDI input handles (e.g., Akai MPC Studio Mk2) are never torn down mid-session.
+        auto safeSetup = prevSetup;
+        safeSetup.inputDeviceName.clear();
+        safeSetup.inputChannels.clear();
+        safeSetup.useDefaultInputChannels = false;
+        if (safeSetup.outputChannels.countNumberOfSetBits() == 0)
+        {
+            safeSetup.useDefaultOutputChannels = false;
+            safeSetup.outputChannels.setRange(0, 2, true);
+        }
+
+        deviceManager->setAudioDeviceSetup(safeSetup, true);
+
+        if (auto* dev = deviceManager->getCurrentAudioDevice())
+        {
+            currentSampleRate = dev->getCurrentSampleRate();
+            currentBufferSize = dev->getCurrentBufferSizeSamples();
+            cachedInputLatencySamples.store(juce::jmax(0, dev->getInputLatencyInSamples()));
+            cachedOutputLatencySamples.store(juce::jmax(0, dev->getOutputLatencyInSamples()));
+        }
+
+        const juce::String msg = "Could not open audio input (" + reason + "). Reverted to stereo output.";
+        if (recordError)
+        {
+            const juce::ScopedLock sl(audioInputStatusLock);
+            lastAudioInputError = msg;
+            DBG("AudioEngine::ensureAudioInputOpen: " << msg);
+        }
+        return msg;
+    };
+
+    const auto prevSetup = deviceManager->getAudioDeviceSetup();
+
+    // 3. Bluetooth output protection: NEVER force same-device duplex on a Bluetooth playback endpoint
+    //    (opening the headset mic causes Windows to degrade stereo A2DP to muffled 16 kHz HFP mono!).
+    //    Instead, keep Bluetooth strictly output-only and capture from the best wired/USB mic independently.
+    if (isLikelyBluetoothDeviceName(prevSetup.outputDeviceName))
+    {
+       #if JUCE_WINDOWS
+        const auto captureDevices = getAvailableIndependentInputDevices();
+        for (const auto& dev : captureDevices)
+        {
+            if (dev.isBluetoothHint)
+                continue;
+            if (dev.isAsio && dev.name.toLowerCase().contains("realtek"))
+                continue;
+            const juce::String indepErr = tryFallbackIndependentInput(dev.id.isNotEmpty() ? dev.id : dev.name);
+            if (indepErr.isEmpty())
+                return {};
+        }
+       #endif
+        const juce::String btErr = "Bluetooth output kept at stereo A2DP (avoiding 16 kHz HFP). "
+                                   "Connect or select a wired/USB microphone in Audio Settings.";
+        {
+            const juce::ScopedLock sl(audioInputStatusLock);
+            lastAudioInputError = btErr;
+        }
+        return btErr;
+    }
+
+    auto* devType = deviceManager->getCurrentDeviceTypeObject();
+    if (devType == nullptr)
+        return restoreSafeOutputOnly(prevSetup, "No audio driver type available", true);
+
+    const bool isAsioDeviceType = devType->getTypeName().equalsIgnoreCase("ASIO");
+
+    auto tryDuplexSetup = [&](const juce::String& inputDevName, int numInCh, bool autoRate) -> juce::String
+    {
+        auto duplexSetup = prevSetup;
+        duplexSetup.inputDeviceName = inputDevName;
+        duplexSetup.useDefaultInputChannels = false;
+        duplexSetup.inputChannels.clear();
+        duplexSetup.inputChannels.setRange(0, juce::jlimit(1, 16, numInCh), true);
+        if (duplexSetup.outputChannels.countNumberOfSetBits() == 0)
+        {
+            duplexSetup.useDefaultOutputChannels = false;
+            duplexSetup.outputChannels.setRange(0, 2, true);
+        }
+        if (autoRate)
+        {
+            duplexSetup.sampleRate = 0.0;
+            duplexSetup.bufferSize = 0;
+        }
+
+        const juce::String err = deviceManager->setAudioDeviceSetup(duplexSetup, true);
+        if (err.isNotEmpty())
+            return err;
+
+        auto* dev = deviceManager->getCurrentAudioDevice();
+        if (dev == nullptr
+            || dev->getActiveInputChannels().countNumberOfSetBits() < 1
+            || dev->getActiveOutputChannels().countNumberOfSetBits() < 1)
+        {
+            return "Audio device opened without active input and output channels";
+        }
+        return {};
+    };
+
+    // 4. Native ASIO main device path: open input channels on the active ASIO interface directly
+    //    (NEVER run WASAPI capture probes against an ASIO driver!).
+    if (isAsioDeviceType)
+    {
+        auto* curDev = deviceManager->getCurrentAudioDevice();
+        const juce::String asioDevName = prevSetup.outputDeviceName.isNotEmpty()
+            ? prevSetup.outputDeviceName
+            : (curDev != nullptr ? curDev->getName() : juce::String());
+        const int availAsioIn = (curDev != nullptr) ? curDev->getInputChannelNames().size() : 0;
+        const int desiredAsioIn = juce::jlimit(reqInputs, 16,
+            (availAsioIn > 0) ? availAsioIn : juce::jmax(reqInputs, 2));
+
+        juce::String asioErr;
+        if (asioDevName.isNotEmpty())
+        {
+            asioErr = tryDuplexSetup(asioDevName, desiredAsioIn, false);
+            if (asioErr.isNotEmpty() && desiredAsioIn != reqInputs)
+                asioErr = tryDuplexSetup(asioDevName, reqInputs, false);
+        }
+        else
+        {
+            asioErr = "No ASIO device selected";
+        }
+
+        auto* reopened = deviceManager->getCurrentAudioDevice();
+        if (asioErr.isEmpty() && reopened != nullptr
+            && reopened->getActiveInputChannels().countNumberOfSetBits() >= 1)
+        {
+            currentSampleRate = reopened->getCurrentSampleRate();
+            currentBufferSize = reopened->getCurrentBufferSizeSamples();
+            cachedInputLatencySamples.store(juce::jmax(0, reopened->getInputLatencyInSamples()));
+            cachedOutputLatencySamples.store(juce::jmax(0, reopened->getOutputLatencyInSamples()));
+            {
+                const juce::ScopedLock sl(audioInputStatusLock);
+                lastAudioInputError.clear();
+            }
+            DBG("AudioEngine::ensureAudioInputOpen: ASIO duplex active on " << reopened->getName()
+                << " (" << reopened->getActiveInputChannels().countNumberOfSetBits() << " in / "
+                << reopened->getActiveOutputChannels().countNumberOfSetBits() << " out)");
+            return {};
+        }
+
+        // If main ASIO output device has no inputs, fall back to any live independent capture device
+       #if JUCE_WINDOWS
+        const auto indepDevices = getAvailableIndependentInputDevices();
+        for (const auto& dev : indepDevices)
+        {
+            if (dev.isBluetoothHint)
+                continue;
+            if (dev.isAsio && dev.name.toLowerCase().contains("realtek"))
+                continue;
+            const juce::String indepErr = tryFallbackIndependentInput(dev.id.isNotEmpty() ? dev.id : dev.name);
+            if (indepErr.isEmpty())
+                return {};
+            asioErr = indepErr;
+        }
+       #endif
+
+        return restoreSafeOutputOnly(prevSetup, asioErr.isNotEmpty() ? asioErr : "ASIO input unavailable", true);
+    }
+
+    devType->scanForDevices();
+    const auto inputDevices = devType->getDeviceNames(true);
+    if (inputDevices.isEmpty())
+    {
+       #if JUCE_WINDOWS
+        // Even when no WASAPI capture endpoint is active (e.g. Tascam Portacapture X8 using ASIO-only driver),
+        // check for live Windows ASIO capture interfaces via IndependentAudioInput!
+        const auto indepDevices = getAvailableIndependentInputDevices();
+        for (const auto& dev : indepDevices)
+        {
+            if (dev.isBluetoothHint)
+                continue;
+            // Never auto-probe onboard Realtek ASIO while a WASAPI output is running
+            // (its init can disrupt active WASAPI streams; users can still pick it manually in Audio Settings).
+            if (dev.isAsio && dev.name.toLowerCase().contains("realtek"))
+                continue;
+            const juce::String indepErr = tryFallbackIndependentInput(dev.id.isNotEmpty() ? dev.id : dev.name);
+            if (indepErr.isEmpty())
+                return {};
+        }
+       #endif
+        return restoreSafeOutputOnly(prevSetup, "No microphone or line-in device detected", true);
+    }
+
+    // Helper: detect if capture endpoint belongs to the same hardware audio interface as output
+    auto isSameHardwareInterface = [](const juce::String& outName, const juce::String& inName) -> bool
+    {
+        const int openParen = outName.lastIndexOfChar('(');
+        if (openParen < 0)
+            return false;
+        const auto ifaceSuffix = outName.substring(openParen).trim();
+        return ifaceSuffix.length() >= 4 && inName.endsWithIgnoreCase(ifaceSuffix);
+    };
+
+    // Build ordered candidate input devices:
+    //   1. Same hardware interface as active output (e.g. Speakers (2- Focusrite USB Audio)
+    //      -> Analogue 1 + 2 (2- Focusrite USB Audio)) so "Same as Output" truly picks the
+    //      matching interface FIRST instead of an unrelated/unplugged OS default mic!
+    //   2. Existing selection
+    //   3. OS default capture device
+    //   4. First available capture device
+    juce::StringArray candidates;
+    auto addCandidate = [&](const juce::String& name)
+    {
+        if (name.isNotEmpty() && inputDevices.contains(name) && !candidates.contains(name))
+            candidates.add(name);
+    };
+
+    for (const auto& inName : inputDevices)
+    {
+        if (isSameHardwareInterface(prevSetup.outputDeviceName, inName))
+            addCandidate(inName);
+    }
+    addCandidate(prevSetup.inputDeviceName);
+    const int defaultInIdx = devType->getDefaultDeviceIndex(true);
+    if (defaultInIdx >= 0 && defaultInIdx < inputDevices.size())
+        addCandidate(inputDevices[defaultInIdx]);
+    addCandidate(inputDevices[0]);
+
+    juce::String lastErr;
+    bool opened = false;
+    juce::StringArray responsiveCrossDeviceCandidates;
+
+    for (const auto& candidate : candidates)
+    {
+       #if JUCE_WINDOWS
+        const juce::String cacheKey = candidate.toLowerCase();
+        const juce::int64 nowMs = juce::Time::currentTimeMillis();
+        {
+            const juce::ScopedLock sl(audioInputStatusLock);
+            auto it = failedWasapiProbeCache.find(cacheKey);
+            if (it != failedWasapiProbeCache.end())
+            {
+                const juce::int64 elapsed = nowMs - it->second.first;
+                if (elapsed >= 0 && elapsed < kAudioInputProbeCooldownMs)
+                {
+                    const int waitSec = juce::jmax(1, (int)((kAudioInputProbeCooldownMs - elapsed + 999) / 1000));
+                    lastErr = it->second.second + " (cooldown " + juce::String(waitSec) + "s; retry via Audio Settings)";
+                    continue;
+                }
+                failedWasapiProbeCache.erase(it);
+            }
+        }
+
+        // Bounded driver health probe BEFORE touching AudioDeviceManager so a stalled
+        // Windows capture driver never freezes the UI thread or interrupts (0, 2) output.
+        const juce::String probeErr = probeWindowsWasapiCaptureResponsive(candidate, 1500);
+        if (probeErr.isNotEmpty())
+        {
+            {
+                const juce::ScopedLock sl(audioInputStatusLock);
+                failedWasapiProbeCache[cacheKey] = { juce::Time::currentTimeMillis(), probeErr };
+            }
+            lastErr = probeErr;
+            continue;
+        }
+        else
+        {
+            const juce::ScopedLock sl(audioInputStatusLock);
+            failedWasapiProbeCache.erase(cacheKey);
+        }
+       #endif
+
+        const bool sameInterface = isSameHardwareInterface(prevSetup.outputDeviceName, candidate);
+        if (!sameInterface)
+            responsiveCrossDeviceCandidates.addIfNotAlreadyThere(candidate);
+
+        // Open at least stereo (2 ch) first so both In 1 and In 2 of interfaces like Focusrite
+        // Analogue 1 + 2 are immediately active and metered; fall back to mono if 2 ch fails.
+        const int preferredInCh = juce::jmax(reqInputs, 2);
+        lastErr = tryDuplexSetup(candidate, preferredInCh, false);
+        if (lastErr.isEmpty()) { opened = true; break; }
+
+        if (reqInputs < preferredInCh)
+        {
+            lastErr = tryDuplexSetup(candidate, reqInputs, false);
+            if (lastErr.isEmpty()) { opened = true; break; }
+        }
+
+        if (sameInterface)
+        {
+            // Safe to renegotiate sample rate only when input and output share the same hardware interface
+            lastErr = tryDuplexSetup(candidate, preferredInCh, true);
+            if (lastErr.isEmpty()) { opened = true; break; }
+        }
+        else
+        {
+            // Cross-device duplex failed (typically sample-rate mismatch, e.g. Focusrite 48 kHz +
+            // Tascam Portacapture X8 96 kHz): restore safe (0, 2) output and immediately fall back
+            // to Independent Cross-Sample-Rate Capture at the input device's native mix format!
+            restoreSafeOutputOnly(prevSetup, lastErr, false);
+            const juce::String indepErr = independentAudioInput.start(
+                candidate, IndependentAudioInput::kDefaultStartupTimeoutMs);
+            if (indepErr.isEmpty())
+            {
+                const double destSr = (currentSampleRate > 0.0) ? currentSampleRate : 48000.0;
+                cachedInputLatencySamples.store(independentAudioInput.getEstimatedInputLatencySamples(destSr));
+                {
+                    const juce::ScopedLock sl(audioInputStatusLock);
+                    lastAudioInputError.clear();
+                }
+                DBG("AudioEngine::ensureAudioInputOpen: Cross-device independent input active on "
+                    << independentAudioInput.getActiveDeviceName() << " ("
+                    << independentAudioInput.getNativeSampleRate() << " Hz -> " << destSr << " Hz)");
+                notifyListeners([](Listener* l) { l->audioDeviceChanged(); });
+                return {};
+            }
+            lastErr = indepErr;
+        }
+    }
+
+    auto* newDevice = deviceManager->getCurrentAudioDevice();
+    if (!opened || newDevice == nullptr)
+    {
+        // Final fallback: restore safe (0, 2) output and try Independent Capture (WASAPI or ASIO)
+        restoreSafeOutputOnly(prevSetup,
+                              lastErr.isNotEmpty() ? lastErr : "Input device could not start in duplex mode",
+                              false);
+
+       #if JUCE_WINDOWS
+        for (const auto& candidate : candidates)
+        {
+            const juce::String cacheKey = candidate.toLowerCase();
+            bool inCooldown = false;
+            {
+                const juce::ScopedLock sl(audioInputStatusLock);
+                auto it = failedWasapiProbeCache.find(cacheKey);
+                if (it != failedWasapiProbeCache.end()
+                    && (juce::Time::currentTimeMillis() - it->second.first) < kAudioInputProbeCooldownMs)
+                {
+                    inCooldown = true;
+                }
+            }
+            if (inCooldown)
+                continue;
+
+            const juce::String indepErr = independentAudioInput.start(
+                candidate, IndependentAudioInput::kDefaultStartupTimeoutMs);
+            if (indepErr.isEmpty())
+            {
+                const double destSr = (currentSampleRate > 0.0) ? currentSampleRate : 48000.0;
+                cachedInputLatencySamples.store(independentAudioInput.getEstimatedInputLatencySamples(destSr));
+                {
+                    const juce::ScopedLock sl(audioInputStatusLock);
+                    lastAudioInputError.clear();
+                }
+                notifyListeners([](Listener* l) { l->audioDeviceChanged(); });
+                return {};
+            }
+            lastErr = indepErr;
+        }
+
+        // Also check live independent ASIO capture interfaces (e.g. Portacapture X8)
+        const auto indepDevices = getAvailableIndependentInputDevices();
+        for (const auto& dev : indepDevices)
+        {
+            if (!dev.isAsio || dev.isBluetoothHint || dev.name.toLowerCase().contains("realtek"))
+                continue;
+            const juce::String indepErr = tryFallbackIndependentInput(dev.id.isNotEmpty() ? dev.id : dev.name);
+            if (indepErr.isEmpty())
+                return {};
+            lastErr = indepErr;
+        }
+       #endif
+
+        return restoreSafeOutputOnly(prevSetup,
+                                     lastErr.isNotEmpty() ? lastErr : "Input device could not start in duplex mode",
+                                     true);
+    }
+
+    currentSampleRate = newDevice->getCurrentSampleRate();
+    currentBufferSize = newDevice->getCurrentBufferSizeSamples();
+    cachedInputLatencySamples.store(juce::jmax(0, newDevice->getInputLatencyInSamples()));
+    cachedOutputLatencySamples.store(juce::jmax(0, newDevice->getOutputLatencyInSamples()));
+
+    independentAudioInput.clearLastError();
+    {
+        const juce::ScopedLock sl(audioInputStatusLock);
+        lastAudioInputError.clear();
+    }
+
+    DBG("AudioEngine::ensureAudioInputOpen: Full-duplex active on " << newDevice->getName()
+        << " (" << newDevice->getActiveInputChannels().countNumberOfSetBits() << " in / "
+        << newDevice->getActiveOutputChannels().countNumberOfSetBits() << " out)");
+    return {};
+}
+
+juce::StringArray AudioEngine::getAvailableInputChannelNames() const
+{
+    if (independentAudioInput.isActive())
+        return independentAudioInput.getChannelNames();
+
+    if (deviceManager == nullptr)
+        return {};
+
+    if (auto* device = deviceManager->getCurrentAudioDevice())
+    {
+        auto names = device->getInputChannelNames();
+        if (!names.isEmpty())
+            return names;
+    }
+
+    return {};
+}
+
+int AudioEngine::getInputLatencySamples() const
+{
+    const int sim = simulatedInputLatencySamples.load(std::memory_order_relaxed);
+    if (sim >= 0)
+        return sim;
+
+    if (independentAudioInput.isActive())
+    {
+        const double destSr = (currentSampleRate > 0.0) ? currentSampleRate : 48000.0;
+        return independentAudioInput.getEstimatedInputLatencySamples(destSr);
+    }
+
+    if (deviceManager != nullptr)
+    {
+        if (auto* device = deviceManager->getCurrentAudioDevice())
+            return juce::jmax(0, device->getInputLatencyInSamples());
+    }
+    return cachedInputLatencySamples.load(std::memory_order_relaxed);
+}
+
+int AudioEngine::getOutputLatencySamples() const
+{
+    const int sim = simulatedOutputLatencySamples.load(std::memory_order_relaxed);
+    if (sim >= 0)
+        return sim;
+
+    if (deviceManager != nullptr)
+    {
+        if (auto* device = deviceManager->getCurrentAudioDevice())
+            return juce::jmax(0, device->getOutputLatencyInSamples());
+    }
+    return cachedOutputLatencySamples.load(std::memory_order_relaxed);
+}
+
+double AudioEngine::getRoundTripLatencyMs() const
+{
+    const double sr = (currentSampleRate > 0.0) ? currentSampleRate : 44100.0;
+    const int totalSamples = getInputLatencySamples() + getOutputLatencySamples();
+    return (static_cast<double>(totalSamples) / sr) * 1000.0;
+}
+
+juce::String AudioEngine::getLastAudioInputError() const
+{
+    {
+        const juce::ScopedLock sl(audioInputStatusLock);
+        if (lastAudioInputError.isNotEmpty())
+            return lastAudioInputError;
+    }
+    return independentAudioInput.getLastError();
+}
+
+void AudioEngine::setSimulatedLatencyForTesting(int inputSamples, int outputSamples)
+{
+    simulatedInputLatencySamples.store(inputSamples, std::memory_order_relaxed);
+    simulatedOutputLatencySamples.store(outputSamples, std::memory_order_relaxed);
+}
+
+bool AudioEngine::hasPlayableContent() const
+{
+    return audioFileLoaded.load()
+        || midiPlayer.hasMidiLoaded()
+        || audioTrackEngine.hasAnyClips()
+        || audioTrackEngine.hasAnyArmedTrack()
+        || audioRecordingActive.load();
+}
+
+bool AudioEngine::startAudioRecording(const juce::File& recordingsDir)
+{
+    if (audioRecordingActive.load())
+        return true;
+
+    if (!audioTrackEngine.hasAnyArmedTrack())
+        return false;
+
+    // When running against live audio hardware, activate duplex input on demand
+    // with enough channels to cover the highest armed track's mono/stereo input routing
+    if (initialised.load())
+    {
+        const int requiredInCh = audioTrackEngine.getRequiredInputChannelsForArmedTracks();
+        const auto err = ensureAudioInputOpen(requiredInCh);
+        if (err.isNotEmpty())
+            return false;
+    }
+
+    const double sr = (currentSampleRate > 0.0) ? currentSampleRate : 44100.0;
+    const double bpm = juce::jlimit(30.0, 300.0, nativeAudioBpm.load() > 0.0 ? nativeAudioBpm.load() : 120.0);
+    const double startBeats = juce::jmax(0.0, getPlaybackPosition()) * (bpm / 60.0);
+    const int rtLatencySamples = getInputLatencySamples() + getOutputLatencySamples();
+
+    if (!audioTrackEngine.startRecording(recordingsDir, startBeats, bpm, sr, rtLatencySamples))
+        return false;
+
+    // Independent of MIDI recordingArmed — NEVER switches Master WAV into Live MIDI Mix!
+    audioRecordingActive.store(true);
+
+    if (!isPlaying())
+        play();
+
+    notifyListeners([](Listener* l) {
+        l->audioRecordingStateChanged(true);
+    });
+    return true;
+}
+
+std::vector<std::pair<int, AudioClipData>> AudioEngine::stopAudioRecording(bool autoAddClips)
+{
+    const bool wasRecording = audioRecordingActive.exchange(false);
+    auto clips = audioTrackEngine.finishRecording(autoAddClips);
+
+    if (wasRecording)
+    {
+        notifyListeners([](Listener* l) {
+            l->audioRecordingStateChanged(false);
+        });
+    }
+    return clips;
 }
 
 //==============================================================================
@@ -1063,38 +2103,60 @@ void AudioEngine::play()
     DBG("  initialised: " << (initialised.load() ? "YES" : "NO"));
     DBG("  hasMidiLoaded: " << (midiPlayer.hasMidiLoaded() ? "YES" : "NO"));
     DBG("  hasAudioFileLoaded: " << (audioFileLoaded.load() ? "YES" : "NO"));
+    DBG("  hasAudioClips: " << (audioTrackEngine.hasAnyClips() ? "YES" : "NO"));
     DBG("  testToneEnabled: " << (testToneEnabled.load() ? "YES" : "NO"));
     
-    if (!initialised.load())
+    if (!initialised.load() && currentSampleRate <= 0.0)
     {
         DBG("  ABORT: not initialised");
         return;
     }
 
     endOfStreamStopQueued.store(false);
+    audioTrackEngine.resetClickPhase();
 
     const double loopStart = loopRegionStart.load();
     const double loopEnd = loopRegionEnd.load();
     const bool hasActiveLoopRegion = looping.load() && loopStart >= 0.0 && loopEnd > loopStart;
+    const double overallTotalDur = getTotalDuration();
         
     if (isUsingAudioFilePlayback())
     {
-        const double totalLen = audioTransportSource.getLengthInSeconds();
-        const double curPos = audioTransportSource.getCurrentPosition();
+        const double wavLen = audioTransportSource.getLengthInSeconds();
+        const double curPos = getPlaybackPosition();
+
         if (hasActiveLoopRegion && (curPos < loopStart - 0.01 || curPos >= loopEnd - 0.01))
         {
-            audioTransportSource.setPosition(loopStart);
+            usingFreeRunningClock.store(false);
+            freeRunningPositionSeconds.store(loopStart);
+            audioTransportSource.setPosition(juce::jmin(loopStart, wavLen));
             audioResamplingSource.flushBuffers();
             midiPlayer.setPosition(loopStart);
+            audioTransportSource.start();
         }
-        else if (totalLen > 0.0 && (curPos >= totalLen - 0.05
-                                    || audioTransportSource.hasStreamFinished()))
+        else if (!audioRecordingActive.load() && overallTotalDur > 0.0 && curPos >= overallTotalDur - 0.05)
         {
+            usingFreeRunningClock.store(false);
+            freeRunningPositionSeconds.store(0.0);
             audioTransportSource.setPosition(0.0);
             audioResamplingSource.flushBuffers();
             midiPlayer.setPosition(0.0);
+            audioTransportSource.start();
         }
-        audioTransportSource.start();
+        else if (curPos >= wavLen - 0.01 && (audioRecordingActive.load() || overallTotalDur > wavLen + 0.02))
+        {
+            // Playhead is past Master WAV end while Audio Clips or live recording continue
+            usingFreeRunningClock.store(true);
+            freeRunningPositionSeconds.store(curPos);
+        }
+        else
+        {
+            usingFreeRunningClock.store(false);
+            if (wavLen > 0.0 && audioTransportSource.hasStreamFinished() && curPos < wavLen - 0.05)
+                audioTransportSource.setPosition(curPos);
+            freeRunningPositionSeconds.store(audioTransportSource.getCurrentPosition());
+            audioTransportSource.start();
+        }
     }
     else
     {
@@ -1106,21 +2168,49 @@ void AudioEngine::play()
             if (defaultGmSf2Loading.load() || pendingGmPresetApplication.load())
                 applyDefaultGmPresetsForLoadedMidi(true, true);
 
-            const double totalLen = midiPlayer.getTotalDuration();
-            const double curPos = midiPlayer.getPosition();
+            const double midiLen = midiPlayer.getTotalDuration();
+            const double curPos = getPlaybackPosition();
             if (hasActiveLoopRegion && (curPos < loopStart - 0.01 || curPos >= loopEnd - 0.01))
             {
+                usingFreeRunningClock.store(false);
+                freeRunningPositionSeconds.store(loopStart);
                 midiPlayer.setPosition(loopStart);
                 if (audioFileLoaded.load())
                     audioTransportSource.setPosition(loopStart);
+                midiPlayer.setPlaying(true);
             }
-            else if (!recordingArmed.load() && totalLen > 0.0 && curPos >= totalLen - 0.05)
+            else if (!recordingArmed.load() && !audioRecordingActive.load()
+                     && overallTotalDur > 0.0 && curPos >= overallTotalDur - 0.05)
             {
+                usingFreeRunningClock.store(false);
+                freeRunningPositionSeconds.store(0.0);
                 midiPlayer.setPosition(0.0);
                 if (audioFileLoaded.load())
                     audioTransportSource.setPosition(0.0);
+                midiPlayer.setPlaying(true);
             }
-            midiPlayer.setPlaying(true);
+            else if (curPos >= midiLen - 0.01 && (audioRecordingActive.load() || overallTotalDur > midiLen + 0.02))
+            {
+                usingFreeRunningClock.store(true);
+                freeRunningPositionSeconds.store(curPos);
+            }
+            else
+            {
+                usingFreeRunningClock.store(false);
+                freeRunningPositionSeconds.store(midiPlayer.getPosition());
+                midiPlayer.setPlaying(true);
+            }
+        }
+        else
+        {
+            // Audio-only free-running sample-accurate transport clock
+            usingFreeRunningClock.store(true);
+            const double curPos = freeRunningPositionSeconds.load();
+            if (hasActiveLoopRegion && (curPos < loopStart - 0.01 || curPos >= loopEnd - 0.01))
+                freeRunningPositionSeconds.store(loopStart);
+            else if (!audioRecordingActive.load() && !recordingArmed.load()
+                     && overallTotalDur > 0.0 && curPos >= overallTotalDur - 0.05)
+                freeRunningPositionSeconds.store(0.0);
         }
     }
 
@@ -1131,13 +2221,14 @@ void AudioEngine::play()
 
 void AudioEngine::pause()
 {
-    if (!initialised.load())
+    if (!initialised.load() && currentSampleRate <= 0.0)
         return;
         
     const auto state = transportState.load();
     if (state == TransportState::Playing || state == TransportState::Starting)
     {
         setTransportState(TransportState::Pausing);
+        freeRunningPositionSeconds.store(getPlaybackPosition());
         if (audioFileLoaded.load())
             audioTransportSource.stop();
         midiPlayer.setPlaying(false);
@@ -1148,12 +2239,15 @@ void AudioEngine::pause()
 
 void AudioEngine::stop()
 {
-    if (!initialised.load())
+    if (!initialised.load() && currentSampleRate <= 0.0)
         return;
 
     endOfStreamStopQueued.store(false);
     const auto currentState = transportState.load();
     const bool hadNonZeroPos = getPlaybackPosition() > 0.001;
+
+    if (audioRecordingActive.load())
+        stopAudioRecording(true);
 
     if (currentState != TransportState::Stopped || hadNonZeroPos)
     {
@@ -1168,6 +2262,10 @@ void AudioEngine::stop()
         audioTransportSource.setPosition(0.0);
         midiPlayer.setPlaying(false);
         midiPlayer.setPosition(0.0);
+        freeRunningPositionSeconds.store(0.0);
+        usingFreeRunningClock.store(false);
+        audioTrackEngine.resetClickPhase();
+        audioTrackEngine.requestAllTrackDspReset();
         
         // Immediately silence any sustaining track voices and MPC pads
         allTracksNotesOff(false);
@@ -1320,21 +2418,40 @@ void AudioEngine::setPreferLiveTracksMix(bool preferLive)
         allTracksNotesOff(false);
         preferLiveTracksMix.store(true);
         audioTransportSource.stop();
-        if (wasPlaying && midiPlayer.hasMidiLoaded())
-            midiPlayer.setPlaying(true);
+        if (midiPlayer.hasMidiLoaded())
+        {
+            const double midiLen = midiPlayer.getTotalDuration();
+            const bool pastMidiEnd = (!recordingArmed.load() && midiLen <= 0.0)
+                                  || (midiLen > 0.0 && pos >= midiLen - 0.005);
+            usingFreeRunningClock.store(pastMidiEnd);
+            if (wasPlaying && !pastMidiEnd)
+                midiPlayer.setPlaying(true);
+        }
+        else
+        {
+            usingFreeRunningClock.store(true);
+        }
     }
     else
     {
         if (audioFileLoaded.load())
         {
-            audioTransportSource.setPosition(pos);
+            const double wavLen = audioTransportSource.getLengthInSeconds();
+            const double clampedWavPos = (wavLen > 0.0) ? juce::jmin(pos, wavLen) : pos;
+            audioTransportSource.setPosition(clampedWavPos);
             audioResamplingSource.flushBuffers();
         }
         midiPlayer.setPlaying(false);
         allTracksNotesOff(false);
         preferLiveTracksMix.store(false);
-        if (wasPlaying && isUsingAudioFilePlayback())
-            audioTransportSource.start();
+        if (isUsingAudioFilePlayback())
+        {
+            const double wavLen = audioTransportSource.getLengthInSeconds();
+            const bool pastWavEnd = (wavLen > 0.0 && pos >= wavLen - 0.005);
+            usingFreeRunningClock.store(pastWavEnd);
+            if (wasPlaying && !pastWavEnd)
+                audioTransportSource.start();
+        }
     }
 
     DBG("AudioEngine: Playback source switched to "
@@ -1359,13 +2476,17 @@ void AudioEngine::setLoopRegion(double startSeconds, double endSeconds)
 }
 
 //==============================================================================
-// AudioSource Implementation
+// AudioSource & AudioIODeviceCallback Implementation
 //==============================================================================
 
 void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
 {
     currentSampleRate = sampleRate;
     currentBufferSize = samplesPerBlockExpected;
+
+    const int scratchLen = juce::jmax(2048, samplesPerBlockExpected * 2);
+    callbackInputScratch.setSize(16, scratchLen, false, true, true);
+    callbackOutputScratch.setSize(2, scratchLen, false, true, true);
     
     // Prepare MIDI player
     midiPlayer.prepareToPlay(sampleRate, samplesPerBlockExpected);
@@ -1373,6 +2494,9 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     // Prepare audio-file transport + tempo resampling wrapper
     audioTransportSource.prepareToPlay(samplesPerBlockExpected, sampleRate);
     audioResamplingSource.prepareToPlay(samplesPerBlockExpected, sampleRate);
+
+    // Prepare linear Audio Track engine
+    audioTrackEngine.prepareToPlay(sampleRate, samplesPerBlockExpected);
     
     // Prepare Mixer & Tonal Balance live bus EQ
     mixerGraph.prepareToPlay(sampleRate, samplesPerBlockExpected);
@@ -1395,31 +2519,250 @@ void AudioEngine::releaseResources()
     audioResamplingSource.releaseResources();
     audioTransportSource.releaseResources();
     midiPlayer.releaseResources();
+    audioTrackEngine.releaseResources();
     mixerGraph.releaseResources();
     tonalBalanceEQ.reset();
     mpcPadSampler.releaseResources();
     DBG("AudioEngine::releaseResources");
 }
 
+void AudioEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
+{
+    if (device == nullptr)
+        return;
+
+    const double sr = device->getCurrentSampleRate();
+    const int bs = device->getCurrentBufferSizeSamples();
+    cachedInputLatencySamples.store(juce::jmax(0, device->getInputLatencyInSamples()));
+    cachedOutputLatencySamples.store(juce::jmax(0, device->getOutputLatencyInSamples()));
+
+    // If main AudioDeviceManager just opened an ASIO device or enabled duplex input channels,
+    // discard any suspended independent ASIO capture so JUCE owns ASIO/duplex cleanly.
+    const bool isAsioMain = device->getTypeName().equalsIgnoreCase("ASIO");
+    const int activeIn = device->getActiveInputChannels().countNumberOfSetBits();
+    if (isAsioMain || activeIn > 0)
+    {
+        const juce::ScopedLock sl(audioInputStatusLock);
+        if (suspendedIndepAsioId.isNotEmpty())
+        {
+            suspendedIndepAsioId.clear();
+            selectedIndependentInputId.clear();
+        }
+    }
+
+    prepareToPlay(bs, sr);
+}
+
+void AudioEngine::audioDeviceStopped()
+{
+    releaseResources();
+
+    // SYNCHRONOUSLY release any active Independent ASIO capture before JUCE opens the
+    // next audio device (e.g., when switching AudioDeviceManager from WASAPI to ASIO or
+    // selecting the same ASIO driver in Audio Settings). If the user only changed WASAPI
+    // buffer size / sample rate / speakers with 0 duplex inputs, changeListenerCallback()
+    // will automatically resume suspendedIndepAsioId.
+    if (!shuttingDown.load(std::memory_order_acquire)
+        && !inSetIndependentInput.load(std::memory_order_acquire)
+        && independentAudioInput.isUsingAsio())
+    {
+        const juce::String activeAsioId = independentAudioInput.getActiveDeviceId();
+        {
+            const juce::ScopedLock sl(audioInputStatusLock);
+            suspendedIndepAsioId = activeAsioId.isNotEmpty() ? activeAsioId : selectedIndependentInputId;
+        }
+        independentAudioInput.stop();
+    }
+}
+
+void AudioEngine::audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
+                                                   int numInputChannels,
+                                                   float* const* outputChannelData,
+                                                   int numOutputChannels,
+                                                   int numSamples,
+                                                   const juce::AudioIODeviceCallbackContext& /*context*/)
+{
+    if (numSamples <= 0)
+        return;
+
+    auto clearOutputs = [&]()
+    {
+        if (outputChannelData == nullptr)
+            return;
+        for (int ch = 0; ch < numOutputChannels; ++ch)
+        {
+            if (outputChannelData[ch] != nullptr)
+                juce::FloatVectorOperations::clear(outputChannelData[ch], numSamples);
+        }
+    };
+
+    if (offlineRendering.load(std::memory_order_acquire))
+    {
+        clearOutputs();
+        return;
+    }
+
+    activeAudioCallbacks.fetch_add(1, std::memory_order_acq_rel);
+    struct CallbackCountGuard
+    {
+        std::atomic<int>& counter;
+        ~CallbackCountGuard() { counter.fetch_sub(1, std::memory_order_release); }
+    } callbackGuard { activeAudioCallbacks };
+
+    if (offlineRendering.load(std::memory_order_acquire))
+    {
+        clearOutputs();
+        return;
+    }
+
+    // Pull active hardware input (either Independent Cross-Device WASAPI/ASIO Capture or same-device duplex)
+    // into pre-allocated callbackInputScratch and wrap an exact-channel non-owning view.
+    float* activeInPtrs[16] {};
+    juce::AudioBuffer<float> inputViewStorage;
+    const juce::AudioBuffer<float>* inputView = nullptr;
+
+    if (independentAudioInput.isActive())
+    {
+        if (callbackInputScratch.getNumChannels() < IndependentAudioInput::kMaxChannels
+            || callbackInputScratch.getNumSamples() < numSamples)
+        {
+            callbackInputScratch.setSize(IndependentAudioInput::kMaxChannels,
+                                         juce::jmax(numSamples, 1024), false, false, true);
+        }
+        const double destSr = (currentSampleRate > 0.0) ? currentSampleRate : 48000.0;
+        const int indepCh = independentAudioInput.pullResampledBlock(callbackInputScratch, numSamples, destSr);
+        if (indepCh > 0)
+        {
+            const int clampedCh = juce::jmin(16, indepCh);
+            for (int ch = 0; ch < clampedCh; ++ch)
+                activeInPtrs[ch] = callbackInputScratch.getWritePointer(ch);
+            inputViewStorage.setDataToReferTo(activeInPtrs, clampedCh, juce::jmin(numSamples, callbackInputScratch.getNumSamples()));
+            inputView = &inputViewStorage;
+        }
+        duplexInputPeak.store(0.0f, std::memory_order_relaxed);
+        duplexInputRms.store(0.0f, std::memory_order_relaxed);
+        duplexInputPeakChannel.store(-1, std::memory_order_relaxed);
+    }
+    else if (inputChannelData != nullptr && numInputChannels > 0)
+    {
+        const int clampedInCh = juce::jmin(16, numInputChannels);
+        if (callbackInputScratch.getNumChannels() < clampedInCh || callbackInputScratch.getNumSamples() < numSamples)
+            callbackInputScratch.setSize(clampedInCh, numSamples, false, false, true);
+
+        float peak = 0.0f;
+        int bestCh = -1;
+        float rmsAccum = 0.0f;
+        for (int ch = 0; ch < clampedInCh; ++ch)
+        {
+            if (inputChannelData[ch] != nullptr)
+                callbackInputScratch.copyFrom(ch, 0, inputChannelData[ch], numSamples);
+            else
+                callbackInputScratch.clear(ch, 0, numSamples);
+            activeInPtrs[ch] = callbackInputScratch.getWritePointer(ch);
+            const float chPeak = callbackInputScratch.getMagnitude(ch, 0, numSamples);
+            if (chPeak > peak)
+            {
+                peak = chPeak;
+                bestCh = ch;
+            }
+            rmsAccum += callbackInputScratch.getRMSLevel(ch, 0, numSamples);
+        }
+        duplexInputPeak.store(peak, std::memory_order_relaxed);
+        duplexInputRms.store(rmsAccum / static_cast<float>(clampedInCh), std::memory_order_relaxed);
+        duplexInputPeakChannel.store((peak > 1e-5f) ? bestCh : -1, std::memory_order_relaxed);
+
+        inputViewStorage.setDataToReferTo(activeInPtrs, clampedInCh, numSamples);
+        inputView = &inputViewStorage;
+    }
+    else
+    {
+        duplexInputPeak.store(0.0f, std::memory_order_relaxed);
+        duplexInputRms.store(0.0f, std::memory_order_relaxed);
+        duplexInputPeakChannel.store(-1, std::memory_order_relaxed);
+    }
+
+    // Zero any extra output channels (> 2)
+    for (int ch = 2; ch < numOutputChannels; ++ch)
+    {
+        if (outputChannelData != nullptr && outputChannelData[ch] != nullptr)
+            juce::FloatVectorOperations::clear(outputChannelData[ch], numSamples);
+    }
+
+    // Fast path: directly wrap stereo hardware output buffers when both L & R pointers are valid
+    if (outputChannelData != nullptr && numOutputChannels >= 2
+        && outputChannelData[0] != nullptr && outputChannelData[1] != nullptr)
+    {
+        float* stereoPtrs[2] = { outputChannelData[0], outputChannelData[1] };
+        juce::AudioBuffer<float> outputWrapper(stereoPtrs, 2, numSamples);
+        juce::AudioSourceChannelInfo info(&outputWrapper, 0, numSamples);
+        processAudioBlock(inputView, 0, info);
+        return;
+    }
+
+    // Fallback for mono or sparse output channel layouts
+    if (callbackOutputScratch.getNumSamples() < numSamples)
+        callbackOutputScratch.setSize(2, numSamples, false, false, true);
+    juce::AudioSourceChannelInfo info(&callbackOutputScratch, 0, numSamples);
+    processAudioBlock(inputView, 0, info);
+
+    if (outputChannelData != nullptr && numOutputChannels > 0)
+    {
+        if (numOutputChannels == 1 && outputChannelData[0] != nullptr)
+        {
+            const float* srcL = callbackOutputScratch.getReadPointer(0);
+            const float* srcR = callbackOutputScratch.getReadPointer(1);
+            float* dst = outputChannelData[0];
+            for (int i = 0; i < numSamples; ++i)
+                dst[i] = 0.5f * (srcL[i] + srcR[i]);
+        }
+        else
+        {
+            for (int ch = 0; ch < juce::jmin(2, numOutputChannels); ++ch)
+            {
+                if (outputChannelData[ch] != nullptr)
+                    juce::FloatVectorOperations::copy(outputChannelData[ch],
+                                                      callbackOutputScratch.getReadPointer(ch),
+                                                      numSamples);
+            }
+        }
+    }
+}
+
 void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill)
+{
+    processAudioBlock(nullptr, 0, bufferToFill);
+}
+
+void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
+                                    int inputStartSample,
+                                    const juce::AudioSourceChannelInfo& bufferToFill)
 {
     // Clear the buffer first
     bufferToFill.clearActiveBufferRegion();
     
-    // Only produce audio if playing
-    // if (transportState.load() != TransportState::Playing)
-    //    return;
-    // NOTE: We want to hear live notes even if transport is stopped!
-    
     const bool isTransportPlaying = transportState.load() == TransportState::Playing;
-    const bool shouldRenderAudioFile = isTransportPlaying && isUsingAudioFilePlayback() && !testToneEnabled.load();
-    const bool shouldRenderMidiTrack = !shouldRenderAudioFile && isTransportPlaying && midiPlayer.hasMidiLoaded() && !testToneEnabled.load();
-    // Capture transport position BEFORE audioResamplingSource / midiPlayer advance it for this block
+    const bool testToneOn = testToneEnabled.load();
+    const bool audioRecActive = audioRecordingActive.load();
+    const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
+    const double ratio = playbackRateRatio.load();
+    const double blockAdvanceNativeSec = (static_cast<double>(bufferToFill.numSamples) / sr) * ratio;
+
+    const bool anyAudioSolo = audioTrackEngine.hasAnySoloedTrack();
+    const bool usingFreeClock = usingFreeRunningClock.load();
+
+    const bool shouldRenderAudioFile = isTransportPlaying && isUsingAudioFilePlayback() && !testToneOn && !usingFreeClock;
+    const bool shouldRenderMidiTrack = !shouldRenderAudioFile && isTransportPlaying && midiPlayer.hasMidiLoaded() && !testToneOn && !usingFreeClock;
+
+    // Capture transport position BEFORE audioResamplingSource / midiPlayer / free-running clock advance it
     const double blockStartTransportSec = getPlaybackPosition();
 
     if (shouldRenderAudioFile)
     {
         audioResamplingSource.getNextAudioBlock(bufferToFill);
+
+        // If an Audio Track is soloed, silence Master WAV while keeping its transport clock advancing
+        if (anyAudioSolo)
+            bufferToFill.clearActiveBufferRegion();
 
         if (looping.load())
         {
@@ -1432,20 +2775,36 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
                 audioTransportSource.setPosition(loopStart);
                 audioResamplingSource.flushBuffers();
                 audioTransportSource.start();
+                audioTrackEngine.resetClickPhase();
             }
         }
 
+        const double wavPos = audioTransportSource.getCurrentPosition();
+        freeRunningPositionSeconds.store(wavPos);
+
         if (audioTransportSource.hasStreamFinished())
         {
-            if (looping.load())
+            const double wavLen = audioTransportSource.getLengthInSeconds();
+            const double overallDur = getTotalDuration();
+            if (looping.load() && !audioRecActive && overallDur <= wavLen + 0.02)
             {
                 double loopStart = loopRegionStart.load();
                 audioTransportSource.setPosition(loopStart >= 0.0 ? loopStart : 0.0);
                 audioTransportSource.start();
+                audioTrackEngine.resetClickPhase();
+            }
+            else if (audioRecActive || overallDur > wavLen + 0.02)
+            {
+                // Suppress Master WAV EOS auto-stop while audio recording is active or Audio Clips extend past WAV
+                freeRunningPositionSeconds.store(juce::jmax(wavLen, blockStartTransportSec + blockAdvanceNativeSec));
+                usingFreeRunningClock.store(true);
             }
             else if (!endOfStreamStopQueued.exchange(true))
             {
-                juce::MessageManager::callAsync([this]() {
+                auto alive = aliveToken;
+                juce::MessageManager::callAsync([this, alive]() {
+                    if (!alive || !alive->load() || shuttingDown.load())
+                        return;
                     if (endOfStreamStopQueued.exchange(false))
                         stop();
                 });
@@ -1453,15 +2812,9 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         }
     }
 
-    // MIDI playback (renders to buffer) - fallback only when no audio file is loaded
-    if (!shouldRenderAudioFile && isTransportPlaying && midiPlayer.hasMidiLoaded() && !testToneEnabled.load())
+    // MIDI playback (renders to buffer) - fallback only when no audio file is driving
+    if (shouldRenderMidiTrack)
     {
-        // Render MIDI directly to the output buffer's active region
-        auto* leftChannel = bufferToFill.buffer->getWritePointer(0, bufferToFill.startSample);
-        auto* rightChannel = bufferToFill.buffer->getNumChannels() > 1
-                           ? bufferToFill.buffer->getWritePointer(1, bufferToFill.startSample)
-                           : nullptr;
-        
         // Create temporary buffer for MIDI rendering
         juce::AudioBuffer<float> midiBuffer(bufferToFill.buffer->getNumChannels(), bufferToFill.numSamples);
         midiBuffer.clear();
@@ -1475,50 +2828,38 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
             auto* src = midiBuffer.getReadPointer(ch);
             auto* dst = bufferToFill.buffer->getWritePointer(ch, bufferToFill.startSample);
             for (int i = 0; i < bufferToFill.numSamples; ++i)
-            {
                 dst[i] = src[i];
-            }
         }
-        
-        // Debug: track max sample in MIDI output
-        static int midiDebugCounter = 0;
-        if (++midiDebugCounter % 500 == 0)
-        {
-            float maxSample = 0.0f;
-            for (int ch = 0; ch < midiBuffer.getNumChannels(); ++ch)
-            {
-                auto* data = midiBuffer.getReadPointer(ch);
-                for (int i = 0; i < bufferToFill.numSamples; ++i)
-                    maxSample = juce::jmax(maxSample, std::abs(data[i]));
-            }
-            DBG("AudioEngine: MIDI rendered, maxSample=" << maxSample);
-        }
+
+        freeRunningPositionSeconds.store(midiPlayer.getPosition());
         
         // Check if playback finished
         if (!midiPlayer.isPlaying())
         {
-            if (looping.load())
+            const double midiLen = midiPlayer.getTotalDuration();
+            const double overallDur = getTotalDuration();
+            if (looping.load() && !audioRecActive && overallDur <= midiLen + 0.02)
             {
-                // Check for custom loop region
                 double loopStart = loopRegionStart.load();
                 double loopEnd = loopRegionEnd.load();
-                
                 if (loopStart >= 0 && loopEnd > loopStart)
-                {
-                    // Loop to region start
                     midiPlayer.setPosition(loopStart);
-                }
                 else
-                {
-                    // Loop to beginning
                     midiPlayer.setPosition(0.0);
-                }
                 midiPlayer.setPlaying(true);
+                audioTrackEngine.resetClickPhase();
+            }
+            else if (audioRecActive || overallDur > midiLen + 0.02)
+            {
+                freeRunningPositionSeconds.store(juce::jmax(midiLen, blockStartTransportSec + blockAdvanceNativeSec));
+                usingFreeRunningClock.store(true);
             }
             else if (!endOfStreamStopQueued.exchange(true))
             {
-                // MIDI finished - stop transport
-                juce::MessageManager::callAsync([this]() {
+                auto alive = aliveToken;
+                juce::MessageManager::callAsync([this, alive]() {
+                    if (!alive || !alive->load() || shuttingDown.load())
+                        return;
                     if (endOfStreamStopQueued.exchange(false))
                         stop();
                 });
@@ -1526,19 +2867,94 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         }
         else if (looping.load())
         {
-            // Check if we've reached the loop end point
             double loopStart = loopRegionStart.load();
             double loopEnd = loopRegionEnd.load();
-            
             if (loopStart >= 0 && loopEnd > loopStart)
             {
                 double currentPos = midiPlayer.getPosition();
                 if (currentPos < loopStart - 0.02 || currentPos >= loopEnd)
                 {
                     midiPlayer.setPosition(loopStart);
+                    audioTrackEngine.resetClickPhase();
                 }
             }
         }
+    }
+
+    // Free-running sample-accurate transport clock (Audio-only projects or continuation past WAV/MIDI end)
+    if (!shouldRenderAudioFile && !shouldRenderMidiTrack && isTransportPlaying && !testToneOn)
+    {
+        usingFreeRunningClock.store(true);
+        double nextPos = blockStartTransportSec + blockAdvanceNativeSec;
+
+        if (looping.load())
+        {
+            const double loopStart = loopRegionStart.load();
+            const double loopEnd = loopRegionEnd.load();
+            if (loopStart >= 0.0 && loopEnd > loopStart)
+            {
+                if (nextPos < loopStart - 0.02 || nextPos >= loopEnd)
+                {
+                    nextPos = loopStart;
+                    audioTrackEngine.resetClickPhase();
+                    if (isUsingAudioFilePlayback() && loopStart < audioTransportSource.getLengthInSeconds())
+                    {
+                        usingFreeRunningClock.store(false);
+                        audioTransportSource.setPosition(loopStart);
+                        audioResamplingSource.flushBuffers();
+                        audioTransportSource.start();
+                    }
+                    else if (midiPlayer.hasMidiLoaded() && loopStart < midiPlayer.getTotalDuration())
+                    {
+                        usingFreeRunningClock.store(false);
+                        midiPlayer.setPosition(loopStart);
+                        midiPlayer.setPlaying(true);
+                    }
+                }
+            }
+            else
+            {
+                const double overallDur = getTotalDuration();
+                if (overallDur > 0.0 && nextPos >= overallDur)
+                {
+                    nextPos = 0.0;
+                    audioTrackEngine.resetClickPhase();
+                    if (isUsingAudioFilePlayback())
+                    {
+                        usingFreeRunningClock.store(false);
+                        audioTransportSource.setPosition(0.0);
+                        audioResamplingSource.flushBuffers();
+                        audioTransportSource.start();
+                    }
+                    else if (midiPlayer.hasMidiLoaded())
+                    {
+                        usingFreeRunningClock.store(false);
+                        midiPlayer.setPosition(0.0);
+                        midiPlayer.setPlaying(true);
+                    }
+                }
+            }
+        }
+        else if (!audioRecActive && !recordingArmed.load())
+        {
+            const double overallDur = getTotalDuration();
+            if (overallDur > 0.0 && nextPos >= overallDur)
+            {
+                nextPos = overallDur;
+                if (!endOfStreamStopQueued.exchange(true))
+                {
+                    auto alive = aliveToken;
+                    juce::MessageManager::callAsync([this, alive]() {
+                        if (!alive || !alive->load() || shuttingDown.load())
+                            return;
+                        if (endOfStreamStopQueued.exchange(false))
+                            stop();
+                    });
+                }
+            }
+        }
+
+        freeRunningPositionSeconds.store(nextPos);
     }
     
     // Run sample-accurate MPC Note Repeat Engine BEFORE the tracks loop so sub-block
@@ -1551,11 +2967,11 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         MpcNoteRepeatEngine::BlockClockContext repeatCtx;
         repeatCtx.sampleRate = currentSampleRate;
         repeatCtx.numSamples = bufferToFill.numSamples;
-        repeatCtx.useTransportClock = shouldRenderAudioFile || shouldRenderMidiTrack;
+        repeatCtx.useTransportClock = shouldRenderAudioFile || shouldRenderMidiTrack || (isTransportPlaying && usingFreeRunningClock.load());
         repeatCtx.transportPosSeconds = blockStartTransportSec;
         repeatCtx.stoppedRecordAnchorBeat = juce::jmax(0.0, blockStartTransportSec) * (juce::jlimit(30.0, 300.0, nativeBpmVal > 0.0 ? nativeBpmVal : 120.0) / 60.0);
         repeatCtx.nativeBpm = nativeBpmVal;
-        repeatCtx.playbackRateRatio = playbackRateRatio.load();
+        repeatCtx.playbackRateRatio = ratio;
         repeatCtx.fullLevelEnabled = mpcFullLevelEnabled.load();
         repeatCtx.recordEnabled = recordingArmed.load();
 
@@ -1600,20 +3016,21 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         }
     }
 
-    // Process Tracks. Skip while the mastered audio file is playing to avoid doubling MIDI-rendered tracks.
+    // Check MIDI solo state (unified with AudioTrackEngine solo)
+    bool anyMidiSolo = false;
+    float midiVocalRmsSqSum = 0.0f;
     if (!shouldRenderAudioFile)
     {
         const juce::ScopedLock sl(tracksLock);
         
-        // Check for solo
-        bool anySolo = false;
         for (auto& track : tracks)
-            if (track->isSoloed()) { anySolo = true; break; }
+            if (track->isSoloed()) { anyMidiSolo = true; break; }
+
+        const bool anyGlobalSolo = anyMidiSolo || anyAudioSolo;
             
-        float vocalRmsSqSum = 0.0f;
         for (auto& track : tracks)
         {
-            if (anySolo && !track->isSoloed())
+            if (anyGlobalSolo && !track->isSoloed())
             {
                 // Drain queued MIDI and silence voices so un-soloing never blasts stacked notes
                 track->discardPendingMidiAndSilence();
@@ -1624,15 +3041,61 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
             if (!track->isMuted() && track->isVocalTrackHint())
             {
                 const float r = track->getRmsLevel();
-                vocalRmsSqSum += r * r;
+                midiVocalRmsSqSum += r * r;
             }
         }
-        directVocalTrackRms.store(std::sqrt(vocalRmsSqSum), std::memory_order_relaxed);
     }
-    else
+
+    // ALWAYS render linear Audio Tracks simultaneously alongside Master WAV & Live MIDI Mix
+    // (feeds into tonalBalanceEQ -> Master Gain/Limiter -> visualizationListeners).
+    // Metronome Click is intentionally deferred until AFTER visualizationListeners so live
+    // headphone click never leaks into MPC Resample, Spectrum, Tonal Balance, or Master Limiter.
+    float audioVocalRmsSqSum = 0.0f;
+    float* pulledInPtrs[16] {};
+    juce::AudioBuffer<float> pulledInView;
+    const juce::AudioBuffer<float>* effectiveInputBuffer = inputBuffer;
+    int effectiveInputStartSample = inputStartSample;
+    AudioTrackEngine::RenderContext audioCtx;
+    audioCtx.sampleRate = sr;
+    audioCtx.numSamples = bufferToFill.numSamples;
+    audioCtx.transportPlaying = isTransportPlaying;
+    audioCtx.blockStartSeconds = blockStartTransportSec;
+    audioCtx.nativeBpm = nativeAudioBpm.load();
+    audioCtx.playbackRateRatio = ratio;
+    audioCtx.anySoloExternal = anyMidiSolo;
+    audioCtx.audioRecordingActive = audioRecActive;
+    audioCtx.renderMetronome = false;
+
+    if (!testToneOn)
     {
-        directVocalTrackRms.store(0.0f, std::memory_order_relaxed);
+        // Support pulling IndependentAudioInput directly when called via getNextAudioBlock()
+        // (e.g. headless unit tests exercising synthetic cross-rate input without live hardware callbacks).
+        if (effectiveInputBuffer == nullptr
+            && independentAudioInput.isActive()
+            && !offlineRendering.load(std::memory_order_acquire)
+            && callbackInputScratch.getNumChannels() > 0
+            && callbackInputScratch.getNumSamples() >= bufferToFill.numSamples)
+        {
+            const int pulledCh = independentAudioInput.pullResampledBlock(
+                callbackInputScratch, bufferToFill.numSamples, sr);
+            if (pulledCh > 0)
+            {
+                const int clampedCh = juce::jmin(16, pulledCh);
+                for (int ch = 0; ch < clampedCh; ++ch)
+                    pulledInPtrs[ch] = callbackInputScratch.getWritePointer(ch);
+                pulledInView.setDataToReferTo(pulledInPtrs, clampedCh, bufferToFill.numSamples);
+                effectiveInputBuffer = &pulledInView;
+                effectiveInputStartSample = 0;
+            }
+        }
+
+        audioCtx.inputBuffer = effectiveInputBuffer;
+        audioCtx.inputStartSample = effectiveInputStartSample;
+
+        audioTrackEngine.renderNextBlock(audioCtx, *bufferToFill.buffer, bufferToFill.startSample, &audioVocalRmsSqSum);
     }
+
+    directVocalTrackRms.store(std::sqrt(midiVocalRmsSqSum + audioVocalRmsSqSum), std::memory_order_relaxed);
 
     // Always render MPC 16-Pad Sampler so live pad hits & finger-drumming work
     // whether transport is stopped, playing Master WAV, or playing Live MIDI Mix.
@@ -1713,7 +3176,6 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
                 bufferToFill.buffer->applyGain(bufferToFill.startSample, bufferToFill.numSamples, effectiveGain);
 
             constexpr float ceiling = 0.90f;
-            const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
             const float releaseCoeff = std::exp(-1.0f / (float)(0.12 * sr));
             const int numCh = bufferToFill.buffer->getNumChannels();
 
@@ -1760,7 +3222,7 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         masterPeakLevel.store(peak);
     }
     
-    // Send audio samples to visualization listeners (lock-free)
+    // Send clean click-free master audio + live hardware input to visualization/resample listeners (lock-free)
     {
         auto* leftChannel = bufferToFill.buffer->getReadPointer(0, bufferToFill.startSample);
         auto* rightChannel = bufferToFill.buffer->getNumChannels() > 1
@@ -1771,10 +3233,19 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
         {
             if (auto* listener = listenerPtr.load())
             {
-                listener->audioSamplesReady(leftChannel, rightChannel, bufferToFill.numSamples);
+                listener->audioSamplesAndInputReady(leftChannel,
+                                                    rightChannel,
+                                                    effectiveInputBuffer,
+                                                    effectiveInputStartSample,
+                                                    bufferToFill.numSamples);
             }
         }
     }
+
+    // Mix Metronome Click / Count-In strictly post-tap for live headphone monitoring
+    // (never baked into MPC Resample, Spectrum, Tonal Balance, or offline WAV bounce).
+    if (!testToneOn && !offlineRendering.load(std::memory_order_acquire))
+        audioTrackEngine.renderMetronomeOnly(audioCtx, *bufferToFill.buffer, bufferToFill.startSample);
 }
 
 //==============================================================================
@@ -1785,16 +3256,65 @@ void AudioEngine::changeListenerCallback(juce::ChangeBroadcaster* source)
 {
     if (deviceManager != nullptr && source == deviceManager.get())
     {
+        juce::String asioToResume;
+
         // Audio device changed - update our cached values
         if (auto* device = deviceManager->getCurrentAudioDevice())
         {
             currentSampleRate = device->getCurrentSampleRate();
             currentBufferSize = device->getCurrentBufferSizeSamples();
+            cachedOutputLatencySamples.store(juce::jmax(0, device->getOutputLatencyInSamples()));
+
+            const bool isAsioMain = device->getTypeName().equalsIgnoreCase("ASIO");
+            const int activeDuplexIn = device->getActiveInputChannels().countNumberOfSetBits();
+
+            // If user explicitly enabled same-device duplex input via AudioDeviceSelectorComponent,
+            // stop independent capture so both paths never double-capture.
+            if (activeDuplexIn > 0 && independentAudioInput.isRunning())
+            {
+                independentAudioInput.stop();
+                const juce::ScopedLock sl(audioInputStatusLock);
+                selectedIndependentInputId.clear();
+                suspendedIndepAsioId.clear();
+            }
+
+            // If an independent ASIO input was suspended synchronously in audioDeviceStopped()
+            // during a main device reconfiguration: resume it automatically when the main device
+            // stayed non-ASIO with 0 duplex inputs (e.g. WASAPI buffer size / speaker change),
+            // or discard it cleanly if the user switched to ASIO or enabled duplex inputs.
+            {
+                const juce::ScopedLock sl(audioInputStatusLock);
+                if (suspendedIndepAsioId.isNotEmpty())
+                {
+                    if (!isAsioMain && activeDuplexIn == 0 && !shuttingDown.load(std::memory_order_acquire))
+                        asioToResume = suspendedIndepAsioId;
+                    else
+                        selectedIndependentInputId.clear();
+                    suspendedIndepAsioId.clear();
+                }
+            }
+
+            if (independentAudioInput.isActive())
+                cachedInputLatencySamples.store(independentAudioInput.getEstimatedInputLatencySamples(
+                    currentSampleRate > 0.0 ? currentSampleRate : 48000.0));
+            else
+                cachedInputLatencySamples.store(juce::jmax(0, device->getInputLatencyInSamples()));
             
             DBG("AudioEngine: Device changed");
             DBG("  Sample Rate: " << currentSampleRate);
             DBG("  Buffer Size: " << currentBufferSize);
             DBG("  Device: " << device->getName());
+        }
+        else
+        {
+            const juce::ScopedLock sl(audioInputStatusLock);
+            suspendedIndepAsioId.clear();
+        }
+
+        if (asioToResume.isNotEmpty())
+        {
+            setIndependentInputDevice(asioToResume);
+            return;
         }
         
         notifyListeners([](Listener* l) {
@@ -2264,13 +3784,16 @@ void AudioEngine::midiNoteOn(int channel, int note, float velocity)
     if (track == nullptr || track->isMuted())
         return;
 
-    bool anySolo = false;
-    for (const auto& t : tracks)
+    bool anySolo = audioTrackEngine.hasAnySoloedTrack();
+    if (!anySolo)
     {
-        if (t && t->isSoloed())
+        for (const auto& t : tracks)
         {
-            anySolo = true;
-            break;
+            if (t && t->isSoloed())
+            {
+                anySolo = true;
+                break;
+            }
         }
     }
     if (anySolo && !track->isSoloed())
@@ -2578,105 +4101,416 @@ juce::String AudioEngine::getPlaybackDebugStatus() const
 
 bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRate, int bitDepth)
 {
-    if (!midiPlayer.hasMidiLoaded())
+    if (outputFile == juce::File())
     {
-        DBG("AudioEngine::renderToWavFile - No MIDI loaded");
+        DBG("AudioEngine::renderToWavFile - Empty output file path");
         return false;
     }
-    
-    // Create a temporary MidiPlayer for offline rendering
-    MidiPlayer renderPlayer;
-    renderPlayer.prepareToPlay(sampleRate, 512);
-    
-    // Copy MIDI data from current player
-    auto loadedFile = midiPlayer.getLoadedFile();
-    if (!loadedFile.existsAsFile())
+
+    if (audioRecordingActive.load())
     {
-        DBG("AudioEngine::renderToWavFile - MIDI file not found");
+        DBG("AudioEngine::renderToWavFile - Cannot bounce while audio recording is active");
         return false;
     }
-    
-    if (!renderPlayer.loadMidiFile(loadedFile))
+
+    const juce::ScopedLock renderLock(offlineRenderLock);
+
+    // Pause live audio device callbacks safely while we run deterministic offline DSP
+    offlineRendering.store(true, std::memory_order_release);
+    const juce::int64 waitStartMs = juce::Time::getMillisecondCounter();
+    while (activeAudioCallbacks.load(std::memory_order_acquire) > 0
+           && (juce::Time::getMillisecondCounter() - waitStartMs) < 500)
     {
-        DBG("AudioEngine::renderToWavFile - Failed to load MIDI for rendering");
-        return false;
+        std::this_thread::yield();
     }
-    
-    double totalDuration = renderPlayer.getTotalDuration();
-    int totalSamples = static_cast<int>(totalDuration * sampleRate) + static_cast<int>(sampleRate); // Add 1 second for tail
-    
-    DBG("AudioEngine::renderToWavFile - Rendering " << totalDuration << "s to " << outputFile.getFullPathName());
-    
-    // Create output buffer
-    juce::AudioBuffer<float> outputBuffer(2, totalSamples);
-    outputBuffer.clear();
-    
-    // Render in blocks
-    const int blockSize = 512;
-    renderPlayer.setPlaying(true);
-    renderPlayer.setPosition(0.0);
-    
-    for (int pos = 0; pos < totalSamples && renderPlayer.isPlaying(); pos += blockSize)
+
+    // Snapshot all live playback/transport/DSP state and guarantee restoration on ANY exit path
+    const TransportState savedTransportState = transportState.load();
+    const double savedSampleRate = currentSampleRate;
+    const int savedBufferSize = currentBufferSize;
+    const bool savedUsingFreeClock = usingFreeRunningClock.load();
+    const double savedFreeRunningPos = freeRunningPositionSeconds.load();
+    const float savedLimiterGain = limiterGain;
+    const bool savedMidiPlaying = midiPlayer.isPlaying();
+    const double savedMidiPosition = midiPlayer.getPosition();
+    const bool savedMidiExtendBeyondEnd = midiPlayer.isExtendBeyondEnd();
+    const double savedRateRatio = playbackRateRatio.load();
+    const double savedNativeBpm = nativeAudioBpm.load();
+
+    struct LiveStateRestorer
     {
-        int numSamples = juce::jmin(blockSize, totalSamples - pos);
-        
-        // Create a sub-buffer for this block
-        juce::AudioBuffer<float> blockBuffer(2, numSamples);
-        blockBuffer.clear();
-        
-        renderPlayer.renderNextBlock(blockBuffer, numSamples);
-        
-        // Copy to output buffer
-        for (int ch = 0; ch < 2; ++ch)
+        AudioEngine& engine;
+        TransportState transportState;
+        double sampleRate;
+        int bufferSize;
+        bool usingFreeClock;
+        double freeRunningPos;
+        float limiterGain;
+        bool midiPlaying;
+        double midiPosition;
+        bool midiExtendBeyondEnd;
+        double rateRatio;
+        bool needsDspRestore = false;
+
+        ~LiveStateRestorer()
         {
-            outputBuffer.copyFrom(ch, pos, blockBuffer, ch, 0, numSamples);
+            if (needsDspRestore)
+            {
+                engine.allTracksNotesOff(false);
+                engine.mpcPadSampler.allNotesOff();
+                engine.audioTrackEngine.resetAllTrackDspStates();
+                engine.audioTrackEngine.resetClickPhase();
+                engine.tonalBalanceEQ.reset();
+
+                if (sampleRate > 0.0 && bufferSize > 0)
+                {
+                    engine.midiPlayer.prepareToPlay(sampleRate, bufferSize);
+                    {
+                        const juce::ScopedLock sl(engine.tracksLock);
+                        for (auto& track : engine.tracks)
+                        {
+                            if (track)
+                                track->prepareToPlay(sampleRate, bufferSize);
+                        }
+                    }
+                    engine.mpcPadSampler.prepareToPlay(sampleRate, bufferSize);
+                    engine.audioTrackEngine.prepareToPlay(sampleRate, bufferSize);
+                    engine.tonalBalanceEQ.prepare(sampleRate, bufferSize);
+                }
+
+                engine.midiPlayer.setExtendBeyondEnd(midiExtendBeyondEnd);
+                engine.midiPlayer.setTempoMultiplier(rateRatio);
+                engine.midiPlayer.setPosition(midiPosition);
+                engine.midiPlayer.setPlaying(midiPlaying);
+                engine.usingFreeRunningClock.store(usingFreeClock);
+                engine.freeRunningPositionSeconds.store(freeRunningPos);
+                engine.limiterGain = limiterGain;
+                engine.transportState.store(transportState);
+            }
+            engine.offlineRendering.store(false, std::memory_order_release);
+        }
+    } restorer {
+        *this,
+        savedTransportState,
+        savedSampleRate,
+        savedBufferSize,
+        savedUsingFreeClock,
+        savedFreeRunningPos,
+        savedLimiterGain,
+        savedMidiPlaying,
+        savedMidiPosition,
+        savedMidiExtendBeyondEnd,
+        savedRateRatio,
+        false
+    };
+
+    const double renderSr = (sampleRate > 0.0)
+        ? sampleRate
+        : (savedSampleRate > 0.0 ? savedSampleRate : 44100.0);
+    const int clampedBits = (bitDepth == 16 || bitDepth == 24 || bitDepth == 32) ? bitDepth : 24;
+    const double safeRatio = juce::jlimit(0.25, 4.0, savedRateRatio > 0.0 ? savedRateRatio : 1.0);
+    const double safeBpm = juce::jlimit(20.0, 320.0, savedNativeBpm > 0.0 ? savedNativeBpm : 120.0);
+
+    const bool useMasterWav = isUsingAudioFilePlayback();
+    const bool useMidi = !useMasterWav && midiPlayer.hasMidiLoaded();
+    const bool hasClips = audioTrackEngine.hasAnyClips();
+
+    if (!useMasterWav && !useMidi && !hasClips)
+    {
+        DBG("AudioEngine::renderToWavFile - No playable content (Master WAV, MIDI, or Audio Clips)");
+        return false;
+    }
+
+    // Ensure GM SoundFont presets finish loading before offline MIDI mixdown so we never fall back to sine
+    if (useMidi && (defaultGmSf2Loading.load() || pendingGmPresetApplication.load()))
+        applyDefaultGmPresetsForLoadedMidi(true, true);
+
+    // Prepare dedicated offline Master WAV reader (never touches live audioTransportSource!)
+    std::unique_ptr<juce::AudioFormatReaderSource> offlineWavSource;
+    std::unique_ptr<juce::ResamplingAudioSource> offlineWavResampler;
+    double offlineWavWallDurationSec = 0.0;
+    if (useMasterWav)
+    {
+        const juce::File wavFile = getLoadedAudioFile();
+        if (wavFile.existsAsFile())
+        {
+            std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(wavFile));
+            if (reader != nullptr && reader->lengthInSamples > 0 && reader->sampleRate > 0.0)
+            {
+                const double srcSr = reader->sampleRate;
+                const double srcLenSec = static_cast<double>(reader->lengthInSamples) / srcSr;
+                offlineWavWallDurationSec = srcLenSec / safeRatio;
+
+                offlineWavSource = std::make_unique<juce::AudioFormatReaderSource>(reader.release(), true);
+                offlineWavSource->setLooping(false);
+                offlineWavResampler = std::make_unique<juce::ResamplingAudioSource>(offlineWavSource.get(), false, 2);
+                offlineWavResampler->setResamplingRatio((srcSr / renderSr) * safeRatio);
+                offlineWavResampler->prepareToPlay(512, renderSr);
+            }
+        }
+
+        if (offlineWavResampler == nullptr && !hasClips)
+        {
+            DBG("AudioEngine::renderToWavFile - Backing Master WAV is missing or unreadable and no Audio Clips exist");
+            return false;
         }
     }
-    
-    // Write to WAV file
+
+    const double nativeDurationSec = getTotalDuration();
+    const double wallContentDurationSec = nativeDurationSec / safeRatio;
+    if (wallContentDurationSec <= 0.0001)
+    {
+        DBG("AudioEngine::renderToWavFile - Zero total duration");
+        return false;
+    }
+
+    // Add clean 1.0 s reverb / release tail so vocal reverb & synth releases never clip off abruptly
+    constexpr double kTailSeconds = 1.0;
+    const int64_t totalRenderSamples = static_cast<int64_t>(std::ceil((wallContentDurationSec + kTailSeconds) * renderSr));
+    if (totalRenderSamples <= 0)
+        return false;
+
+    DBG("AudioEngine::renderToWavFile - Full mixdown " << wallContentDurationSec << "s (+1.0s tail) @ "
+        << renderSr << " Hz / " << clampedBits << "-bit to " << outputFile.getFullPathName());
+
+    // Prepare output file & streaming WAV writer before touching DSP state
+    outputFile.getParentDirectory().createDirectory();
     outputFile.deleteFile();
     std::unique_ptr<juce::FileOutputStream> outStream(outputFile.createOutputStream());
-    
-    if (outStream == nullptr)
+    if (outStream == nullptr || !outStream->openedOk())
     {
         DBG("AudioEngine::renderToWavFile - Could not create output file");
         return false;
     }
-    
+
     juce::WavAudioFormat wavFormat;
     std::unique_ptr<juce::AudioFormatWriter> writer(
-        wavFormat.createWriterFor(outStream.get(), sampleRate, 2, bitDepth, {}, 0));
-    
+        wavFormat.createWriterFor(outStream.get(), renderSr, 2, clampedBits, {}, 0));
     if (writer == nullptr)
     {
         DBG("AudioEngine::renderToWavFile - Could not create WAV writer");
         return false;
     }
-    
-    outStream.release(); // Writer takes ownership
-    
-    if (!writer->writeFromAudioSampleBuffer(outputBuffer, 0, outputBuffer.getNumSamples()))
+    outStream.release(); // writer now owns outStream
+
+    // Prepare all live engine DSP modules cleanly for deterministic offline bounce at renderSr
+    constexpr int kBlockSize = 512;
+    restorer.needsDspRestore = true;
+
+    allTracksNotesOff(false);
+    mpcPadSampler.allNotesOff();
+    audioTrackEngine.resetAllTrackDspStates();
+    tonalBalanceEQ.reset();
+
+    midiPlayer.prepareToPlay(renderSr, kBlockSize);
     {
-        DBG("AudioEngine::renderToWavFile - Failed to write audio data");
+        const juce::ScopedLock sl(tracksLock);
+        for (auto& track : tracks)
+        {
+            if (track)
+                track->prepareToPlay(renderSr, kBlockSize);
+        }
+    }
+    mpcPadSampler.prepareToPlay(renderSr, kBlockSize);
+    audioTrackEngine.prepareToPlay(renderSr, kBlockSize);
+    tonalBalanceEQ.prepare(renderSr, kBlockSize);
+
+    if (useMidi)
+    {
+        midiPlayer.setExtendBeyondEnd(false);
+        midiPlayer.setTempoMultiplier(safeRatio);
+        midiPlayer.setPosition(0.0);
+        midiPlayer.setPlaying(true);
+    }
+
+    const bool anyAudioSolo = audioTrackEngine.hasAnySoloedTrack();
+    bool anyMidiSolo = false;
+    if (!useMasterWav)
+    {
+        const juce::ScopedLock sl(tracksLock);
+        for (const auto& track : tracks)
+        {
+            if (track && track->isSoloed())
+            {
+                anyMidiSolo = true;
+                break;
+            }
+        }
+    }
+    const bool anyGlobalSolo = anyAudioSolo || anyMidiSolo;
+
+    juce::AudioBuffer<float> blockBuffer(2, kBlockSize);
+    juce::AudioBuffer<float> midiScratch(2, kBlockSize);
+    float bounceLimiterGain = 1.0f;
+    const float limiterReleaseCoeff = std::exp(-1.0f / static_cast<float>(0.12 * renderSr));
+    constexpr float kLimiterCeiling = 0.90f;
+
+    double wallElapsedSec = 0.0;
+    double blockStartNativeSec = 0.0;
+    bool midiReleasedForTail = false;
+    bool writeOk = true;
+
+    for (int64_t samplePos = 0; samplePos < totalRenderSamples; samplePos += kBlockSize)
+    {
+        const int numSamples = static_cast<int>(juce::jmin<int64_t>(kBlockSize, totalRenderSamples - samplePos));
+        blockBuffer.clear(0, numSamples);
+
+        // 1. Active Backing Source: Master WAV OR Live MIDI Tracks + MPC Pad Sampler
+        if (useMasterWav)
+        {
+            if (offlineWavResampler != nullptr && wallElapsedSec < offlineWavWallDurationSec + (2.0 / renderSr))
+            {
+                juce::AudioSourceChannelInfo info(&blockBuffer, 0, numSamples);
+                offlineWavResampler->getNextAudioBlock(info);
+
+                // Hard-zero any samples past the exact Master WAV end so tail is pure reverb/clips
+                const double blockEndWallSec = wallElapsedSec + static_cast<double>(numSamples) / renderSr;
+                if (blockEndWallSec > offlineWavWallDurationSec)
+                {
+                    const int validSamples = juce::jlimit(
+                        0, numSamples,
+                        static_cast<int>(std::floor((offlineWavWallDurationSec - wallElapsedSec) * renderSr)));
+                    if (validSamples < numSamples)
+                        blockBuffer.clear(validSamples, numSamples - validSamples);
+                }
+
+                // Honor Audio Track solo: silence Master WAV if an Audio Track is soloed
+                if (anyAudioSolo)
+                    blockBuffer.clear(0, numSamples);
+            }
+        }
+        else
+        {
+            if (useMidi)
+            {
+                if (midiPlayer.isPlaying())
+                {
+                    midiScratch.clear(0, numSamples);
+                    midiPlayer.renderNextBlock(midiScratch, numSamples);
+                    for (int ch = 0; ch < 2; ++ch)
+                        blockBuffer.addFrom(ch, 0, midiScratch, ch, 0, numSamples);
+                }
+                else if (!midiReleasedForTail)
+                {
+                    // Release sustaining MIDI notes cleanly when entering tail / Audio-clip-only continuation
+                    allTracksNotesOff(true);
+                    midiReleasedForTail = true;
+                }
+            }
+
+            {
+                const juce::ScopedLock sl(tracksLock);
+                for (auto& track : tracks)
+                {
+                    if (!track)
+                        continue;
+                    if (anyGlobalSolo && !track->isSoloed())
+                    {
+                        track->discardPendingMidiAndSilence();
+                        continue;
+                    }
+                    track->renderNextBlock(blockBuffer, 0, numSamples);
+                }
+            }
+
+            // Render MPC 16-Pad Sampler voices triggered by sequenced MIDI
+            mpcPadSampler.renderNextBlock(blockBuffer, 0, numSamples);
+        }
+
+        // 2. All Linear Audio Tracks (clips, fades, gain, Trim/Phase/HPF, per-track live FX inserts,
+        //    Vol/Pan, unified Mute/Solo — NEVER live mic input and NEVER metronome click!)
+        {
+            AudioTrackEngine::RenderContext audioCtx;
+            audioCtx.sampleRate = renderSr;
+            audioCtx.numSamples = numSamples;
+            audioCtx.transportPlaying = true;
+            audioCtx.blockStartSeconds = blockStartNativeSec;
+            audioCtx.nativeBpm = safeBpm;
+            audioCtx.playbackRateRatio = safeRatio;
+            audioCtx.anySoloExternal = anyMidiSolo;
+            audioCtx.audioRecordingActive = false;
+            audioCtx.renderMetronome = false;
+            audioCtx.inputBuffer = nullptr;
+            audioCtx.inputStartSample = 0;
+
+            audioTrackEngine.renderNextBlock(audioCtx, blockBuffer, 0, nullptr);
+        }
+
+        // 3. Live Tonal Balance Control 3 6-band Parametric + Dynamic EQ
+        tonalBalanceEQ.processBlock(blockBuffer, 0, numSamples);
+
+        // 4. Master Gain / Mute + Transparent Stereo-Linked Peak Limiter
+        const float effectiveGain = masterMuted.load() ? 0.0f : masterGain.load();
+        if (effectiveGain <= 0.0001f)
+        {
+            blockBuffer.clear(0, numSamples);
+            bounceLimiterGain = 1.0f;
+        }
+        else
+        {
+            if (std::abs(effectiveGain - 1.0f) > 0.0001f)
+                blockBuffer.applyGain(0, numSamples, effectiveGain);
+
+            float* ptrL = blockBuffer.getWritePointer(0);
+            float* ptrR = blockBuffer.getWritePointer(1);
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const float samplePeak = juce::jmax(std::abs(ptrL[i]), std::abs(ptrR[i]));
+                const float targetGain = (samplePeak > kLimiterCeiling) ? (kLimiterCeiling / samplePeak) : 1.0f;
+                if (targetGain < bounceLimiterGain)
+                    bounceLimiterGain = targetGain;
+                else
+                    bounceLimiterGain = targetGain + limiterReleaseCoeff * (bounceLimiterGain - targetGain);
+
+                if (bounceLimiterGain < 0.9999f)
+                {
+                    ptrL[i] = juce::jlimit(-0.99f, 0.99f, ptrL[i] * bounceLimiterGain);
+                    ptrR[i] = juce::jlimit(-0.99f, 0.99f, ptrR[i] * bounceLimiterGain);
+                }
+            }
+        }
+
+        if (!writer->writeFromAudioSampleBuffer(blockBuffer, 0, numSamples))
+        {
+            DBG("AudioEngine::renderToWavFile - Failed to write audio block");
+            writeOk = false;
+            break;
+        }
+
+        const double blockWallSec = static_cast<double>(numSamples) / renderSr;
+        wallElapsedSec += blockWallSec;
+        blockStartNativeSec += blockWallSec * safeRatio;
+    }
+
+    writer.reset(); // Flush & finalize WAV RIFF header cleanly
+    if (!writeOk)
+    {
+        outputFile.deleteFile();
         return false;
     }
-    
-    DBG("AudioEngine::renderToWavFile - Successfully rendered to " << outputFile.getFullPathName());
+
+    DBG("AudioEngine::renderToWavFile - Successfully rendered full mixdown to " << outputFile.getFullPathName());
     return true;
 }
 
 double AudioEngine::getPlaybackPosition() const
 {
+    if (usingFreeRunningClock.load())
+        return freeRunningPositionSeconds.load();
+
     if (isUsingAudioFilePlayback())
         return audioTransportSource.getCurrentPosition();
 
-    return midiPlayer.getPosition();
+    if (midiPlayer.hasMidiLoaded())
+        return midiPlayer.getPosition();
+
+    return freeRunningPositionSeconds.load();
 }
 
 void AudioEngine::setPlaybackPosition(double positionSeconds, bool silenceVoices)
 {
     double clamped = juce::jmax(0.0, positionSeconds);
-    if (isUsingAudioFilePlayback())
+    if (!audioRecordingActive.load() && !recordingArmed.load())
     {
         const double totalDur = getTotalDuration();
         if (totalDur > 0.0)
@@ -2684,6 +4518,8 @@ void AudioEngine::setPlaybackPosition(double positionSeconds, bool silenceVoices
     }
 
     endOfStreamStopQueued.store(false);
+    freeRunningPositionSeconds.store(clamped);
+    audioTrackEngine.resetClickPhase();
 
     if (audioFileLoaded.load())
     {
@@ -2691,12 +4527,31 @@ void AudioEngine::setPlaybackPosition(double positionSeconds, bool silenceVoices
         const double audioPos = (audioLen > 0.0) ? juce::jmin(clamped, audioLen) : clamped;
         audioTransportSource.setPosition(audioPos);
         audioResamplingSource.flushBuffers();
+        if (isUsingAudioFilePlayback())
+            usingFreeRunningClock.store(audioLen > 0.0 && clamped >= audioLen - 0.005);
     }
 
-    midiPlayer.setPosition(clamped);
+    if (midiPlayer.hasMidiLoaded())
+    {
+        midiPlayer.setPosition(clamped);
+        if (!isUsingAudioFilePlayback())
+        {
+            const double midiLen = midiPlayer.getTotalDuration();
+            usingFreeRunningClock.store((!recordingArmed.load() && midiLen <= 0.0)
+                                        || (midiLen > 0.0 && clamped >= midiLen - 0.005));
+        }
+    }
+    else if (!isUsingAudioFilePlayback())
+    {
+        usingFreeRunningClock.store(true);
+    }
+
     // Silence all sustaining track voices so scrubbing never leaves hanging notes or stacked distortion
     if (silenceVoices)
+    {
         allTracksNotesOff(false);
+        audioTrackEngine.requestAllTrackDspReset();
+    }
 
     notifyListeners([clamped](Listener* l) {
         l->playbackPositionChanged(clamped);
@@ -2727,14 +4582,22 @@ void AudioEngine::setPlaybackBpm(double targetBpm)
 
 double AudioEngine::getTotalDuration() const
 {
+    double baseDuration = 0.0;
     if (isUsingAudioFilePlayback())
     {
         const double audioLength = audioTransportSource.getLengthInSeconds();
         if (audioLength > 0.0)
-            return audioLength;
+            baseDuration = audioLength;
+    }
+    else if (midiPlayer.hasMidiLoaded())
+    {
+        baseDuration = midiPlayer.getTotalDuration();
     }
 
-    return midiPlayer.getTotalDuration();
+    const double audioTracksDuration = audioTrackEngine.getTotalDurationSeconds(
+        nativeAudioBpm.load(), playbackRateRatio.load());
+
+    return juce::jmax(baseDuration, audioTracksDuration);
 }
 
 AudioEngine::Track* AudioEngine::addTrack(const juce::String& name)

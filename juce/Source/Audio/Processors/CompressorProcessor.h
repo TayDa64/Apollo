@@ -41,6 +41,11 @@ namespace Audio
             compressor.process(context);
         }
 
+        void reset() override
+        {
+            compressor.reset();
+        }
+
         // Parameters
         void setThreshold(float thresholdDb)
         {

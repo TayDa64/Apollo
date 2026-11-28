@@ -108,7 +108,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     audioEngine.addListener(this);
 
     // Header: [Pads | Chop] view toggle + Load .XPM Kit button
-    padsViewButton.setTooltip("Show 16-Pad MPC Performance Deck");
+    padsViewButton.setTooltip("Show 16-Pad Performance Deck");
     padsViewButton.onClick = [this] { setChopViewVisible(false); };
     addAndMakeVisible(padsViewButton);
 
@@ -246,7 +246,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     };
     addAndMakeVisible(noteRepeatDivCombo);
 
-    swingCombo.setTooltip("Classic MPC Swing (50% = straight .. 75% = hard swing), shared by Note Repeat & Quantize");
+    swingCombo.setTooltip("Groove Swing (50% = straight .. 75% = hard swing), shared by Note Repeat & Quantize");
     swingCombo.setColour(juce::ComboBox::backgroundColourId, AppColours::mpcControlBg);
     swingCombo.setColour(juce::ComboBox::textColourId, AppColours::textPrimary);
     swingCombo.setColour(juce::ComboBox::outlineColourId, AppColours::border);
@@ -259,7 +259,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     {
         const int pct = juce::jlimit(50, 75, swingCombo.getSelectedId());
         audioEngine.getMpcNoteRepeatEngine().setSwingPercent((double)pct);
-        setStatusText("MPC Swing: " + juce::String(pct) + "%");
+        setStatusText("Swing: " + juce::String(pct) + "%");
     };
     addAndMakeVisible(swingCombo);
 
@@ -311,7 +311,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     addAndMakeVisible(sixteenLevelModeButton);
 
     quantizeToggle.setClickingTogglesState(true);
-    quantizeToggle.setTooltip("MPC Timing Correct / Quantize (shares Division & Swing%; Shift+Click quantizes active track)");
+    quantizeToggle.setTooltip("Timing Correct / Quantize (shares Division & Swing%; Shift+Click quantizes active track)");
     quantizeToggle.onClick = [this]
     {
         auto& nr = audioEngine.getMpcNoteRepeatEngine();
@@ -1105,7 +1105,7 @@ void MpcPadDeckComponent::setChopPoppedOut(bool popOut)
         if (chopPopOutWindow == nullptr)
         {
             chopPopOutWindow = std::make_unique<FloatingToolWindow>(
-                "Apollo — MPC Sample Chop Editor & Live Sampler",
+                "Apollo - Sample Chop Editor & Live Sampler",
                 AppColours::surfaceSunken,
                 chopEditor.get());
             chopPopOutWindow->onWindowClosed = [this]
@@ -1114,6 +1114,12 @@ void MpcPadDeckComponent::setChopPoppedOut(bool popOut)
             };
             chopPopOutWindow->onKeyPressed = [this](const juce::KeyPress& key)
             {
+                if (chopEditor != nullptr
+                    && (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey))
+                {
+                    if (chopEditor->deleteSelectedSlice())
+                        return true;
+                }
                 return handleKeyPress(key);
             };
             chopPopOutWindow->onKeyStateChanged = [this](bool)
@@ -2395,7 +2401,7 @@ void MpcPadDeckComponent::showPadContextMenu(int padIndex, juce::Point<int> scre
     menu.addItem(4, audioEngine.getMpcPadSampler().hasCustomSample(padIndex)
                     ? "Edit / Chop Sample in Chop Editor..."
                     : "Open Sample Chop Editor & Live Sampler...");
-    menu.addItem(2, "Load MPC Kit (.xpm)...");
+    menu.addItem(2, "Load Pad Kit (.xpm)...");
 
     // Instrument assignment submenu (expansions + library items)
     juce::PopupMenu instMenu;
@@ -2498,7 +2504,7 @@ void MpcPadDeckComponent::showPadContextMenu(int padIndex, juce::Point<int> scre
     menu.addSubMenu("Set MIDI Note (" + formatMidiNoteShort(cfg.midiNote) + ")", noteMenu);
 
     menu.addSeparator();
-    menu.addItem(3, "Export MPC Kit (.xpm)...", audioEngine.getMpcPadSampler().hasAnyCustomSamples());
+    menu.addItem(3, "Export Pad Kit (.xpm)...", audioEngine.getMpcPadSampler().hasAnyCustomSamples());
     menu.addItem(30, "Reset Pad to Track Note", audioEngine.getMpcPadSampler().hasCustomSample(padIndex));
     menu.addItem(31, "Reset All 16 Pads to Defaults");
 
@@ -2663,7 +2669,7 @@ void MpcPadDeckComponent::showXpmKitMenu()
     juce::PopupMenu menu;
     const bool hasSamples = audioEngine.getMpcPadSampler().hasAnyCustomSamples();
     menu.addItem(1, "Save Current Pads as Reusable Kit / Instrument (.xpm)...", hasSamples);
-    menu.addItem(2, "Load MPC Kit / Instrument (.xpm)...");
+    menu.addItem(2, "Load Pad Kit / Instrument (.xpm)...");
 
     const auto savedKits = mmg::MpcPadSampler::scanSavedUserKits();
     if (!savedKits.empty())
@@ -2715,7 +2721,7 @@ void MpcPadDeckComponent::browseAndLoadXpmKit()
         startDir = juce::File::getSpecialLocation(juce::File::userHomeDirectory);
 
     activeFileChooser = std::make_unique<juce::FileChooser>(
-        "Load Akai MPC Program (.xpm)",
+        "Load Pad Kit Program (.xpm)",
         startDir,
         "*.xpm");
 
@@ -2751,7 +2757,7 @@ void MpcPadDeckComponent::browseAndExportXpmKit(const juce::String& suggestedKit
         preCreatedDir.createDirectory();
 
     activeFileChooser = std::make_unique<juce::FileChooser>(
-        "Save Reusable MPC Sample Kit / Instrument (.xpm + bundled WAV)",
+        "Save Reusable Sample Kit / Instrument (.xpm + bundled WAV)",
         defaultFile,
         "*.xpm");
 
@@ -3105,8 +3111,8 @@ void MpcPadDeckComponent::paint(juce::Graphics& g)
     headerArea.removeFromRight(138); // Leave clean room for [Pads | Chop] + XPM buttons
     g.setColour(AppColours::textPrimary);
     g.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
-    g.drawText(showingChopView ? "MPC CHOP" : "MPC 16 PADS",
-               headerArea.removeFromLeft(showingChopView ? 72 : 84),
+    g.drawText(showingChopView ? "SAMPLE CHOP" : "16-PAD DECK",
+               headerArea.removeFromLeft(showingChopView ? 90 : 88),
                juce::Justification::centredLeft, false);
 
     if (!showingChopView)

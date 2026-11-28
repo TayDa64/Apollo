@@ -41,6 +41,11 @@ namespace Audio
             limiter.process(context);
         }
 
+        void reset() override
+        {
+            limiter.reset();
+        }
+
         // Parameters
         void setThreshold(float thresholdDb)
         {

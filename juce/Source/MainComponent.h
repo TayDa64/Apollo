@@ -125,7 +125,9 @@ public:
     void trackInstrumentSelected(int trackIndex, const juce::String& instrumentId) override;
     void trackLoadSF2Requested(int trackIndex) override;
     void trackLoadSFZRequested(int trackIndex) override;
+    void trackOpenFxChainRequested(int trackIndex) override;
     void spectrumPopOutRequested() override;
+    void statusMessageRequested(const juce::String& message, bool isError) override;
     
     //==============================================================================
     // GenreSelector::Listener
@@ -194,17 +196,24 @@ public:
     // TransportComponent::Listener overrides
     void transportPlayRequested() override {}
     void transportPauseRequested() override {}
-    void transportStopRequested() override {}
+    void transportStopRequested() override;
+    void transportRecordRequested() override;
+    void transportClickToggled(bool enabled) override;
+    void transportCountInChanged(int bars) override;
     void transportPositionChanged(double newPosition) override {}
     void transportBPMChanged(int newBPM) override;
     void toolsMenuItemSelected(int itemId) override;
     void transportSaveRequested(bool forceSaveAs, bool exportMidiOnly) override;
+    void transportExportMixWavRequested() override;
     void transportOpenFileRequested(const juce::File& file) override;
 
     /** Save current project (.mmg) or recorded MIDI (.mid), prompting Save As when untitled. */
     void promptSaveProject(bool forceSaveAs = false,
                            bool exportMidiOnly = false,
                            std::function<void(bool)> onComplete = {});
+
+    /** Export a 24-bit stereo full mixdown WAV (backing + Audio Tracks + FX + Tonal Balance EQ). */
+    void promptExportMixWav();
 
     //==============================================================================
     // Timer callback for UI updates
@@ -227,6 +236,9 @@ private:
     class SidebarResizeHandle;
     std::unique_ptr<TransportComponent> transportBar;
     std::unique_ptr<juce::FileChooser> saveProjectFileChooser;
+    std::unique_ptr<juce::FileChooser> exportMixWavChooser;
+    std::atomic<bool> mixExportInProgress { false };
+    std::thread mixExportThread;
     std::unique_ptr<TimelineComponent> timelineComponent;
     std::unique_ptr<PromptPanel> promptPanel;
     std::unique_ptr<SidebarResizeHandle> sidebarResizeHandle;
@@ -269,6 +281,12 @@ private:
 
     //==============================================================================
     void syncTrackAudioFromProjectState();
+    void hydrateAudioTracksFromProjectState(bool clearExisting = true);
+    void syncAllAudioTrackFxChainsToEngine();
+    void openFxChainForTrack(int projectTrackIndex);
+    void toggleGlobalAudioRecord();
+    void beginAudioRecordingNow();
+    void stopAndCommitAudioRecording(bool stopTransport);
     int resolveAudioTrackIndexForProjectTrack(int projectTrackIndex) const;
     void applyDefaultSynthSettingsForTrackFromProjectState(int trackIndex);
     void applyGeneratedInstrumentSamples(const GenerationResult& result);
@@ -325,6 +343,9 @@ private:
     bool suppressProjectMidiSync = false;
     bool pendingProjectMidiSync = false;
     bool applyingGeneratedInstruments = false;
+    bool pendingAudioRecordAfterCountIn = false;
+    bool audioRecordStartedFromStopped = false;
+    juce::int64 lastOscReconnectAttemptMs = 0;
     void scheduleProjectMidiSync();
     
     //==============================================================================

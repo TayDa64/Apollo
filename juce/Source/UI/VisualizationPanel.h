@@ -106,6 +106,25 @@ public:
     /** Reload persisted MPC pad assignments after loading/creating a project. */
     void refreshMpcPadsFromProjectState();
 
+    /** Currently selected track index in ArrangementView. */
+    int getSelectedTrackIndex() const
+    {
+        return arrangementView ? arrangementView->getSelectedTrackIndex() : selectedTrackIndex;
+    }
+
+    /** Delete the currently selected Audio Clip in ArrangementView (if any). */
+    bool deleteSelectedAudioClip()
+    {
+        return arrangementView ? arrangementView->deleteSelectedAudioClip() : false;
+    }
+
+    /** Refresh ArrangementView layout & waveform clips after recording or project changes. */
+    void refreshArrangementView()
+    {
+        if (arrangementView)
+            arrangementView->repaint();
+    }
+
     /** Access the Spectrum / Tonal Balance suite component for pop-out floating window docking. */
     SpectrumComponent* getSpectrumComponent() { return spectrum.get(); }
     void setSpectrumPoppedOut(bool poppedOut);
@@ -123,7 +142,12 @@ public:
         virtual void trackInstrumentSelected(int trackIndex, const juce::String& instrumentId) { juce::ignoreUnused(trackIndex, instrumentId); }
         virtual void trackLoadSF2Requested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void trackLoadSFZRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
+        virtual void trackOpenFxChainRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void spectrumPopOutRequested() {}
+        virtual void statusMessageRequested(const juce::String& message, bool isError)
+        {
+            juce::ignoreUnused(message, isError);
+        }
     };
     
     void addListener(Listener* listener);
@@ -164,6 +188,8 @@ private:
     void arrangementTrackInstrumentSelected(int trackIndex, const juce::String& instrumentId) override;
     void arrangementTrackLoadSF2Requested(int trackIndex) override;
     void arrangementTrackLoadSFZRequested(int trackIndex) override;
+    void arrangementTrackOpenFxChainRequested(int trackIndex) override;
+    void arrangementStatusMessage(const juce::String& message, bool isError) override;
     
     // AudioEngine::Listener (Akai MPC hardware workspace controls)
     void mpcHardwareActionReceived(mmg::MpcHardwareAction action, int value, bool isPressed) override;

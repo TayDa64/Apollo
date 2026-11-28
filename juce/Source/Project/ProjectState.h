@@ -110,6 +110,30 @@ namespace Project
         static const juce::Identifier muteTarget2("muteTarget2");
         static const juce::Identifier muteTarget3("muteTarget3");
 
+        // Audio Tracks & Linear Audio Clips
+        static const juce::Identifier trackType("trackType"); // "midi" | "audio"
+        static const juce::Identifier audioTrackId("audioTrackId");
+        static const juce::Identifier inputChannel("inputChannel");
+        static const juce::Identifier stereoInput("stereoInput");
+        static const juce::Identifier monitorMode("monitorMode");
+        static const juce::Identifier inputTrimDb("inputTrimDb");
+        static const juce::Identifier hpfMode("hpfMode");
+        static const juce::Identifier phaseInvert("phaseInvert");
+        static const juce::Identifier armed("armed");
+
+        static const juce::Identifier AUDIO_CLIPS("AUDIO_CLIPS");
+        static const juce::Identifier AUDIO_CLIP("AUDIO_CLIP");
+        static const juce::Identifier clipId("clipId");
+        static const juce::Identifier startBeats("startBeats");
+        static const juce::Identifier recordedBpm("recordedBpm");
+        static const juce::Identifier sourceOffsetSeconds("sourceOffsetSeconds");
+        static const juce::Identifier durationSeconds("durationSeconds");
+        static const juce::Identifier gainDb("gainDb");
+        static const juce::Identifier fadeInSeconds("fadeInSeconds");
+        static const juce::Identifier fadeOutSeconds("fadeOutSeconds");
+        static const juce::Identifier clipMuted("clipMuted");
+        static const juce::Identifier colour("colour");
+
         static const juce::Identifier path("path");
         static const juce::Identifier id("id");
         static const juce::Identifier bus("bus");
@@ -167,6 +191,49 @@ namespace Project
         void setTrackMute(int trackIndex, bool mute);
         void setTrackSolo(int trackIndex, bool solo);
         void setTrackStereoWidth(int trackIndex, float width);
+
+        // Linear Audio Tracks & Audio Clips (with UndoManager support)
+        static bool isAudioTrack(const juce::ValueTree& trackNode);
+        bool isTrackAudio(int trackIndex) const;
+        int getAudioTrackId(int trackIndex) const;
+        int getNextAudioTrackId() const;
+
+        juce::ValueTree addMidiTrack(const juce::String& name = {},
+                                     const juce::String& instrumentId = "default_sine");
+        juce::ValueTree addAudioTrack(const juce::String& name = {},
+                                      int inputChannelIndex = 0,
+                                      bool stereoInput = false);
+        bool removeTrack(int trackIndex);
+        juce::ValueTree getAudioTrackNodeByAudioId(int audioTrackId) const;
+        juce::ValueTree getAudioClipsNode(juce::ValueTree trackNode);
+        juce::ValueTree findAudioClipNode(const juce::String& clipId) const;
+
+        juce::ValueTree addAudioClip(int trackIndex,
+                                     const juce::String& clipId,
+                                     const juce::String& name,
+                                     const juce::String& filePath,
+                                     double startBeats,
+                                     double recordedBpm,
+                                     double sourceOffsetSeconds,
+                                     double durationSeconds,
+                                     float gainDb = 0.0f,
+                                     double fadeInSeconds = 0.0,
+                                     double fadeOutSeconds = 0.0,
+                                     bool clipMuted = false,
+                                     uint32_t colour = 0xff2ec4b6u,
+                                     bool beginTransaction = true);
+        bool moveAudioClip(const juce::String& clipId, double newStartBeats, int newTrackIndex = -1);
+        bool trimAudioClip(const juce::String& clipId,
+                           double newStartBeats,
+                           double newSourceOffsetSeconds,
+                           double newDurationSeconds);
+        bool splitAudioClip(const juce::String& clipId, double splitBeat, double songBpm);
+        juce::ValueTree duplicateAudioClip(const juce::String& clipId, double newStartBeats);
+        bool setAudioClipFades(const juce::String& clipId, double fadeInSeconds, double fadeOutSeconds);
+        bool setAudioClipGain(const juce::String& clipId, float gainDb);
+        bool setAudioClipMuted(const juce::String& clipId, bool muted);
+        bool deleteAudioClip(const juce::String& clipId);
+        bool setAudioTrackParam(int trackIndex, const juce::Identifier& property, const juce::var& value);
         
         // Instrument Data
         void setInstrument(int trackIndex, const juce::String& name, const juce::String& path);
@@ -196,6 +263,7 @@ namespace Project
         juce::String getLastImportStats() const { return lastImportStats; }
 
         juce::ValueTree getMixerNode();
+        juce::ValueTree findTrackNode(int index) const;
         juce::ValueTree getTrackNode(int index);
         juce::ValueTree getInstrumentsNode();
         juce::ValueTree getFXChainsNode();
@@ -211,11 +279,35 @@ namespace Project
         void setFXChainForBus(const juce::String& busName, const juce::String& chainJSON);
         
         /**
-         * Get the FX chain for a specific bus.
-         * @param busName "master", "drums", "bass", or "melodic"
+         * Get the FX chain for a specific bus or track key.
+         * @param busName "master", "drums", "bass", "melodic", "track_<idx>", or "audio_track_<audioTrackId>"
          * @return JSON string of the FX chain array
          */
         juce::String getFXChainForBus(const juce::String& busName) const;
+
+        /** Stable FX bus key for a linear Audio Track ("audio_track_<audioTrackId>"), immune to
+            positional track re-indexing on MIDI import or earlier-track deletion. */
+        static juce::String getAudioTrackFxBusKey(int audioTrackId)
+        {
+            return "audio_track_" + juce::String(audioTrackId);
+        }
+
+        /** Resolve the FX bus key for a MIXER TRACK ValueTree node. */
+        static juce::String getTrackFxBusKey(const juce::ValueTree& trackNode)
+        {
+            if (isAudioTrack(trackNode))
+            {
+                const int audioId = (int)trackNode.getProperty(IDs::audioTrackId, -1);
+                if (audioId > 0)
+                    return getAudioTrackFxBusKey(audioId);
+            }
+            const int trackIdx = (int)trackNode.getProperty(IDs::index, 0);
+            return "track_" + juce::String(juce::jmax(0, trackIdx));
+        }
+
+        /** Look up the persisted FX chain for an Audio Track using its stable audioTrackId,
+            with transparent backward-compatible fallback to legacy positional "track_<trackIdx>". */
+        juce::String getAudioTrackFXChain(int audioTrackId, int legacyTrackIndex = -1) const;
         
         /**
          * Get all FX chains as a single JSON object.

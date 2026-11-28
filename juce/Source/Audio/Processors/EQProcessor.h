@@ -49,6 +49,13 @@ namespace Audio
             highShelf.process(context);
         }
 
+        void reset() override
+        {
+            lowShelf.reset();
+            midPeak.reset();
+            highShelf.reset();
+        }
+
         // Parameters
         void setLowGain(float gainDb)
         {
@@ -67,6 +74,18 @@ namespace Audio
             highGainDb = juce::jlimit(-12.0f, 12.0f, gainDb);
             updateFilters();
         }
+
+        void setLowFreq(float freqHz)
+        {
+            lowFreqHz = juce::jlimit(40.0f, 800.0f, freqHz);
+            updateFilters();
+        }
+
+        void setHighFreq(float freqHz)
+        {
+            highFreqHz = juce::jlimit(1200.0f, 16000.0f, freqHz);
+            updateFilters();
+        }
         
         void setEnabled(bool e) { enabled = e; }
         bool isEnabled() const { return enabled; }
@@ -76,18 +95,22 @@ namespace Audio
         {
             if (currentSampleRate <= 0.0)
                 return;
+
+            const float nyquistGuard = static_cast<float>(currentSampleRate * 0.45);
+            const float safeLowFreq = juce::jlimit(30.0f, nyquistGuard, lowFreqHz);
+            const float safeHighFreq = juce::jlimit(200.0f, nyquistGuard, highFreqHz);
                 
-            // Low shelf at 200 Hz
+            // Low shelf
             *lowShelf.state = *juce::dsp::IIR::Coefficients<float>::makeLowShelf(
-                currentSampleRate, 200.0f, 0.707f, juce::Decibels::decibelsToGain(lowGainDb));
+                currentSampleRate, safeLowFreq, 0.707f, juce::Decibels::decibelsToGain(lowGainDb));
             
             // Mid peak at 1 kHz
             *midPeak.state = *juce::dsp::IIR::Coefficients<float>::makePeakFilter(
                 currentSampleRate, 1000.0f, 1.0f, juce::Decibels::decibelsToGain(midGainDb));
             
-            // High shelf at 5 kHz
+            // High shelf
             *highShelf.state = *juce::dsp::IIR::Coefficients<float>::makeHighShelf(
-                currentSampleRate, 5000.0f, 0.707f, juce::Decibels::decibelsToGain(highGainDb));
+                currentSampleRate, safeHighFreq, 0.707f, juce::Decibels::decibelsToGain(highGainDb));
         }
         
         juce::dsp::ProcessorDuplicator<juce::dsp::IIR::Filter<float>, juce::dsp::IIR::Coefficients<float>> lowShelf;
@@ -95,6 +118,8 @@ namespace Audio
         juce::dsp::ProcessorDuplicator<juce::dsp::IIR::Filter<float>, juce::dsp::IIR::Coefficients<float>> highShelf;
         
         double currentSampleRate = 44100.0;
+        float lowFreqHz = 200.0f;
+        float highFreqHz = 5000.0f;
         float lowGainDb = 0.0f;
         float midGainDb = 0.0f;
         float highGainDb = 0.0f;

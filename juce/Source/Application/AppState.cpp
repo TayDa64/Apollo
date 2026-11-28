@@ -116,7 +116,7 @@ bool AppState::loadProject(const juce::File& file)
                 currentGeneration.audioFile = projectDir.getChildFile(audioPath);
         }
         
-        // Resolve TRACK paths: relative → absolute
+        // Resolve TRACK paths (and nested AUDIO_CLIP paths): relative → absolute
         auto mixerNode = projectState.getMixerNode();
         if (mixerNode.isValid())
         {
@@ -129,6 +129,22 @@ bool AppState::loadProject(const juce::File& file)
                     {
                         auto resolved = projectDir.getChildFile(pathStr);
                         child.setProperty(Project::IDs::path, resolved.getFullPathName(), nullptr);
+                    }
+
+                    auto clipsNode = child.getChildWithName(Project::IDs::AUDIO_CLIPS);
+                    if (clipsNode.isValid())
+                    {
+                        for (auto clipNode : clipsNode)
+                        {
+                            if (!clipNode.hasType(Project::IDs::AUDIO_CLIP))
+                                continue;
+                            const juce::String clipPath = clipNode.getProperty(Project::IDs::path).toString();
+                            if (clipPath.isNotEmpty() && !juce::File::isAbsolutePath(clipPath))
+                            {
+                                auto resolved = projectDir.getChildFile(clipPath);
+                                clipNode.setProperty(Project::IDs::path, resolved.getFullPathName(), nullptr);
+                            }
+                        }
                     }
                 }
             }
@@ -232,6 +248,10 @@ bool AppState::saveProjectAs(const juce::File& file)
     
     // Convert TRACK and INSTRUMENT paths to relative before saving
     auto projectDir = file.getParentDirectory();
+    const juce::File prevProjectDir = (currentProjectFile != juce::File())
+        ? currentProjectFile.getParentDirectory()
+        : projectDir;
+    std::vector<std::pair<juce::ValueTree, juce::String>> audioClipAbsolutePathsToRestore;
     
     auto mixerNode = projectState.getMixerNode();
     if (mixerNode.isValid())
@@ -245,6 +265,28 @@ bool AppState::saveProjectAs(const juce::File& file)
                 {
                     auto relative = juce::File(absPath).getRelativePathFrom(projectDir);
                     child.setProperty(Project::IDs::path, relative, nullptr);
+                }
+
+                auto clipsNode = child.getChildWithName(Project::IDs::AUDIO_CLIPS);
+                if (clipsNode.isValid())
+                {
+                    for (auto clipNode : clipsNode)
+                    {
+                        if (!clipNode.hasType(Project::IDs::AUDIO_CLIP))
+                            continue;
+                        const juce::String clipPath = clipNode.getProperty(Project::IDs::path).toString();
+                        if (clipPath.isNotEmpty())
+                        {
+                            juce::File absFile = juce::File::isAbsolutePath(clipPath)
+                                ? juce::File(clipPath)
+                                : prevProjectDir.getChildFile(clipPath);
+                            const juce::String resolvedAbs = absFile.getFullPathName();
+                            audioClipAbsolutePathsToRestore.emplace_back(clipNode, resolvedAbs);
+
+                            auto relative = absFile.getRelativePathFrom(projectDir).replaceCharacter('\\', '/');
+                            clipNode.setProperty(Project::IDs::path, relative, nullptr);
+                        }
+                    }
                 }
             }
         }
@@ -267,8 +309,16 @@ bool AppState::saveProjectAs(const juce::File& file)
         }
     }
 
-    if (projectState.saveProject(file))
+    const bool saved = projectState.saveProject(file);
+
+    // Keep live in-memory AUDIO_CLIP paths resolved as absolute so live playback and
+    // subsequent Save As calls to other directories never see stale relative paths.
+    for (auto& [clipNode, resolvedAbs] : audioClipAbsolutePathsToRestore)
+        clipNode.setProperty(Project::IDs::path, resolvedAbs, nullptr);
+
+    if (saved)
     {
+        projectState.markClean();
         currentProjectFile = file;
         unsavedChanges = false;
         addRecentFile(file);

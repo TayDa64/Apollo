@@ -21,49 +21,95 @@
 #include "../../Audio/AudioEngine.h"
 #include "../../Audio/ExpansionInstrumentLoader.h"
 #include "../../Project/ProjectState.h"
+#include <unordered_map>
 
 namespace UI
 {
 
 //==============================================================================
 /**
+    Cached mono/stereo min-max waveform envelope per audio clip asset.
+    Computed once from AudioTrackEngine's decoded buffer (or AudioFormatManager fallback)
+    and never re-decoded on paint().
+*/
+class AudioWaveformPeakCache
+{
+public:
+    struct PeakEnvelope
+    {
+        std::vector<std::pair<float, float>> ch0;
+        std::vector<std::pair<float, float>> ch1;
+        double durationSeconds = 0.0;
+        double sampleRate = 44100.0;
+        bool isStereo = false;
+    };
+
+    const PeakEnvelope* getOrCompute(int audioTrackId,
+                                     const juce::String& clipId,
+                                     const juce::String& filePath,
+                                     mmg::AudioEngine& engine);
+    void clear();
+
+private:
+    std::unordered_map<std::string, PeakEnvelope> cache;
+};
+
+//==============================================================================
+/**
     Track lane component - renders sleek colored MIDI Clip Blocks with mini-note
-    silhouettes in collapsed mode, and expands cleanly to a live editable inline
-    PianoRollComponent on chevron toggle or clip double-click.
+    silhouettes in collapsed mode, expands cleanly to a live editable inline
+    PianoRollComponent on MIDI tracks, OR renders interactive non-destructive
+    mono/stereo Waveform Audio Clips + live recording waveform overlay + expanded
+    Input Trim / HPF / Phase / Monitor strip on Audio tracks.
 */
 class TrackLaneContent : public juce::Component,
                          public PianoRollComponent::Listener
 {
 public:
-    TrackLaneContent(int trackIndex, mmg::AudioEngine& engine);
+    TrackLaneContent(int trackIndex, mmg::AudioEngine& engine, AudioWaveformPeakCache* peakCache = nullptr);
     ~TrackLaneContent() override;
     
     void setTrackIndex(int index);
     int getTrackIndex() const { return trackIndex; }
     
     void setTrackType(TrackType type);
+    TrackType getTrackType() const { return trackType; }
     void setTrackAppearance(const juce::String& name, juce::Colour colour, bool isSelected);
     void setBPM(int bpm);
+    void setSnapDivisionPerBar(int divPerBar) { snapDivisionPerBar = divPerBar; }
+    void setPlayheadPositionSeconds(double posSec) { playheadPositionSeconds = posSec; }
+    void setSelectedClipId(const juce::String& clipId);
+    juce::String getSelectedClipId() const { return selectedClipId; }
 
-    /** Toggle between Hybrid Clip Blocks (false) and Expanded Inline Piano Roll (true). */
+    /** Toggle between Hybrid Clip Blocks (false) and Expanded Inline Piano Roll / Audio Controls (true). */
     void setExpanded(bool shouldExpand);
     bool isExpanded() const { return expanded; }
     
     void setProjectState(Project::ProjectState* state);
     void setHorizontalZoom(float zoom);
     void setScrollX(double scrollX);
+    void setViewportVisibleHorizontalRange(int viewX, int viewW);
+    void syncAudioControlsFromProject();
     
     // Callbacks to parent ArrangementView
     std::function<void(float)> onZoomRequested;
     std::function<void(int)> onTrackClicked;
     std::function<void(int)> onClipDoubleClicked;
+    std::function<void(int, const juce::String&)> onAudioClipSelected;
+    std::function<void(int, double)> onImportAudioAtBeatRequested;
+    std::function<void(int)> onDeleteAudioTrackRequested;
+    std::function<void(int, int)> onMonitorModeChangedFromStrip;
     
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void mouseMove(const juce::MouseEvent& event) override;
     void mouseDown(const juce::MouseEvent& event) override;
+    void mouseDrag(const juce::MouseEvent& event) override;
+    void mouseUp(const juce::MouseEvent& event) override;
     void mouseDoubleClick(const juce::MouseEvent& event) override;
     void mouseEnter(const juce::MouseEvent& event) override;
     void mouseExit(const juce::MouseEvent& event) override;
+    bool keyPressed(const juce::KeyPress& key) override;
     
     // PianoRollComponent::Listener
     void pianoRollHorizontalZoomRequested(float newZoom) override;
@@ -76,7 +122,39 @@ private:
         int pitch = 60;
     };
 
+    enum class ClipDragMode
+    {
+        None,
+        Move,
+        TrimLeft,
+        TrimRight,
+        FadeIn,
+        FadeOut
+    };
+
+    struct AudioClipHit
+    {
+        juce::String clipId;
+        ClipDragMode mode = ClipDragMode::None;
+        mmg::AudioClipData clip;
+        juce::Rectangle<float> rect;
+    };
+
+    static constexpr int kAudioControlsStripHeight = 36;
+
+    void setupAudioControlsStrip();
+    void layoutAudioControlsStrip();
     void paintHybridClips(juce::Graphics& g);
+    void paintAudioClips(juce::Graphics& g);
+    juce::Rectangle<float> getAudioClipArea() const;
+    juce::Rectangle<float> getClipRectForData(const mmg::AudioClipData& clip) const;
+    std::vector<mmg::AudioClipData> collectAudioClipsFromProject() const;
+    AudioClipHit hitTestAudioClip(juce::Point<float> pos) const;
+    double snapBeats(double rawBeats) const;
+    double getMaxSourceDurationForClip(const mmg::AudioClipData& clip) const;
+    void showAudioClipContextMenu(const mmg::AudioClipData& clip, const juce::MouseEvent& event);
+    void showCustomClipGainDialog(const mmg::AudioClipData& clip);
+    void showEmptyAudioLaneContextMenu(double clickedBeat, const juce::MouseEvent& event);
 
     int trackIndex = 0;
     TrackType trackType = TrackType::MIDI;
@@ -86,15 +164,40 @@ private:
     bool expanded = false;
     bool hovered = false;
     int currentBPM = 120;
+    int snapDivisionPerBar = 4;
+    double playheadPositionSeconds = 0.0;
 
     mmg::AudioEngine& audioEngine;
     Project::ProjectState* projectState = nullptr;
+    AudioWaveformPeakCache* waveformCache = nullptr;
     
-    // Embedded Piano Roll (shown when expanded == true)
+    // Embedded Piano Roll (shown when expanded == true && trackType != Audio)
     std::unique_ptr<PianoRollComponent> pianoRoll;
+
+    // Inline Audio Controls Strip (shown when expanded == true && trackType == Audio)
+    juce::Label trimLabel { {}, "Trim" };
+    juce::Slider trimSlider;
+    juce::Label hpfLabel { {}, "HPF" };
+    juce::ComboBox hpfCombo;
+    juce::TextButton phaseButton { juce::String::fromUTF8("\xC3\x98 Phase") };
+    juce::Label monitorLabel { {}, "Monitor" };
+    juce::ComboBox monitorCombo;
+    bool syncingAudioControls = false;
+
+    // Interactive Audio Clip editing state
+    juce::String selectedClipId;
+    ClipDragMode activeDragMode = ClipDragMode::None;
+    juce::String draggingClipId;
+    mmg::AudioClipData dragStartClip;
+    mmg::AudioClipData dragPreviewClip;
+    double dragStartMouseX = 0.0;
+    double dragMaxSourceDurationSec = 0.0;
+    bool dragModifiedClip = false;
     
     float hZoom = 1.0f;
     double scrollPosX = 0.0;
+    int viewportVisibleX = 0;
+    int viewportVisibleW = 800;
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TrackLaneContent)
 };
@@ -103,9 +206,10 @@ private:
 //==============================================================================
 /**
     Arrangement view - main DAW-style editor combining toolbar, timeline/sections,
-    upgraded track list headers, and hybrid clip/piano-roll lanes.
+    upgraded track list headers, and hybrid MIDI / interactive Audio Waveform lanes.
 */
 class ArrangementView : public juce::Component,
+                        public juce::FileDragAndDropTarget,
                         public TrackListComponent::Listener,
                         public juce::ValueTree::Listener,
                         public juce::ScrollBar::Listener,
@@ -128,6 +232,11 @@ public:
         virtual void arrangementTrackInstrumentSelected(int trackIndex, const juce::String& instrumentId) {}
         virtual void arrangementTrackLoadSF2Requested(int trackIndex) {}
         virtual void arrangementTrackLoadSFZRequested(int trackIndex) {}
+        virtual void arrangementTrackOpenFxChainRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
+        virtual void arrangementStatusMessage(const juce::String& message, bool isError)
+        {
+            juce::ignoreUnused(message, isError);
+        }
     };
     
     void addListener(Listener* listener) { listeners.add(listener); }
@@ -155,6 +264,10 @@ public:
     }
 
     int getSelectedTrackIndex() const { return trackList.getSelectedTrackIndex(); }
+    juce::String getSelectedAudioClipId() const { return selectedAudioClipId; }
+    bool deleteSelectedAudioClip();
+    void importAudioFileToTrack(int trackIndex, double targetBeat = -1.0);
+    bool importAudioFileDirect(int trackIndex, const juce::File& audioFile, double targetBeat = -1.0);
     
     //==============================================================================
     // Focused Track View
@@ -172,9 +285,18 @@ public:
     void mouseDrag(const juce::MouseEvent& event) override;
     void mouseUp(const juce::MouseEvent& event) override;
     void mouseDoubleClick(const juce::MouseEvent& event) override;
+    bool keyPressed(const juce::KeyPress& key) override;
+
+    // FileDragAndDropTarget (drag audio files onto Audio Track lanes or empty space below)
+    bool isInterestedInFileDrag(const juce::StringArray& files) override;
+    void fileDragEnter(const juce::StringArray& files, int x, int y) override;
+    void fileDragMove(const juce::StringArray& files, int x, int y) override;
+    void fileDragExit(const juce::StringArray& files) override;
+    void filesDropped(const juce::StringArray& files, int x, int y) override;
 
     // AudioEngine::Listener
     void transportStateChanged(mmg::AudioEngine::TransportState newState) override;
+    void audioDeviceChanged() override;
     void playbackPositionChanged(double positionSeconds) override;
     
     // TrackListComponent::Listener
@@ -187,6 +309,11 @@ public:
     void trackOpenPianoRollRequested(int trackIndex) override;
     void trackOrderChanged(int fromIndex, int toIndex) override;
     void trackColourChanged(int trackIndex, juce::Colour newColour) override;
+    void trackArmChanged(int trackIndex, bool armed) override;
+    void trackMonitorModeChanged(int trackIndex, int monitorMode) override;
+    void trackAudioInputChanged(int trackIndex, int inputChannelIndex, bool isStereo, bool forceRetry) override;
+    void trackImportAudioRequested(int trackIndex) override;
+    void trackOpenFxChainRequested(int trackIndex) override;
     
     // ValueTree::Listener
     void valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property) override;
@@ -235,10 +362,31 @@ private:
     // Timeline ruler (top 16px = Sections + Loop Brace, bottom 20px = Bar numbers + Playhead)
     int rulerHeight = 36;
     
-    // Main content - track lanes
+    // Main content - track lanes + section banners
+    class LanesCanvasComponent : public juce::Component
+    {
+    public:
+        TrackListComponent::SectionLayoutSummary sectionLayout;
+        int sectionHeaderHeight = 18;
+        void paint(juce::Graphics& g) override;
+    };
+
+    AudioWaveformPeakCache waveformPeakCache;
     juce::OwnedArray<TrackLaneContent> trackLanes;
     juce::Viewport lanesViewport;
-    juce::Component lanesContent;
+    LanesCanvasComponent lanesContent;
+    juce::String selectedAudioClipId;
+    std::unique_ptr<juce::FileChooser> importAudioChooser;
+
+    // External audio file drag-and-drop highlight state
+    bool fileDragActive = false;
+    int fileDragTargetTrackIndex = -1; // -1 = create new Audio Track
+    int fileDragMouseX = 0;
+    int fileDragMouseY = 0;
+    static bool isSupportedAudioFile(const juce::File& file);
+    int resolveTrackIndexAtArrangementY(int arrangementY) const;
+    double beatFromArrangementX(float arrangementX) const;
+    void ensureAudioInputForTrackWithFeedback(int trackIndex, bool forceRetry);
     
     double scrollX = 0.0;
     float hZoom = 1.0f;
