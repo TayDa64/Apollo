@@ -253,7 +253,7 @@ def build_sections_from_plan(
     for entry in plan.get("sections", []):
         section_type_str = str(entry.get("type", "verse"))
         section_type = _section_type_from_str(section_type_str)
-        bars = int(entry.get("bars", 4))
+        bars = max(1, int(entry.get("bars", 4)))
         ticks = bars_to_ticks(bars, time_signature)
 
         base_config: SectionConfig = SECTION_CONFIGS.get(section_type, SectionConfig())
@@ -289,13 +289,14 @@ def score_plan_to_performance_score(plan: Dict[str, Any]) -> PerformanceScore:
 
     bpm = float(plan.get("bpm", 120))
     key = str(plan.get("key", "C")).strip()
-    time_signature = (4, 4)
+    parsed_for_score = score_plan_to_parsed_prompt(plan)
+    time_signature: Tuple[int, int] = parsed_for_score.time_signature or (4, 4)
     if plan.get("time_signature"):
         try:
             ts = plan["time_signature"]
             time_signature = (int(ts[0]), int(ts[1]))
         except Exception:
-            time_signature = (4, 4)
+            pass
 
     sections = build_sections_from_plan(plan, time_signature=time_signature)
 
@@ -303,7 +304,6 @@ def score_plan_to_performance_score(plan: Dict[str, Any]) -> PerformanceScore:
     score.sections = sections
     score.tempo_map = {0: bpm}
     score.key_map = {0: key}
-    parsed_for_score = score_plan_to_parsed_prompt(plan)
     score.genre = resolve_score_plan_genre(plan, parsed_genre=parsed_for_score.genre).strip().lower()
     score.mood = str(plan.get("mood", "neutral")).strip().lower()
 

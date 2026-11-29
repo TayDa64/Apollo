@@ -58,6 +58,7 @@ from .agent_runtime.settings import (
     AcpHostConfig,
     AgentSettingsStore,
     ProviderInstanceConfig,
+    build_model_storage_snapshot,
     default_provider_registry_entries,
     resolve_agent_config_dir,
 )
@@ -1764,6 +1765,7 @@ class AgentBridgeRegistry:
                     item.setdefault("auth_methods", [])
                 enriched.append(item)
             data["provider_instances"] = enriched
+        data["model_storage"] = build_model_storage_snapshot(self.settings_store.get().model_storage)
         return data
 
     def update_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:

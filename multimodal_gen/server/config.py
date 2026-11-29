@@ -53,6 +53,8 @@ class ServerConfig:
     # Logging
     verbose: bool = False
     log_file: Optional[str] = None
+    log_max_bytes: int = 5 * 1024 * 1024  # 5 MB bounded rotating log cap
+    log_backup_count: int = 3
 
     # Apollo Neural Planner (Phase C: optional local Gemma 4 GGUF / remote HTTP)
     neural_planner_mode: str = "auto"  # "auto" | "on" | "off" | "local_gguf" | "remote_http"
@@ -91,6 +93,8 @@ class ServerConfig:
             default_soundfont=os.getenv("MMG_SOUNDFONT"),
             verbose=os.getenv("MMG_VERBOSE", "").lower() in ("1", "true", "yes"),
             log_file=os.getenv("MMG_LOG_FILE") or None,
+            log_max_bytes=int(os.getenv("MMG_LOG_MAX_BYTES", str(5 * 1024 * 1024))),
+            log_backup_count=int(os.getenv("MMG_LOG_BACKUP_COUNT", "3")),
             neural_planner_mode=os.getenv("APOLLO_NEURAL_PLANNER", "auto"),
             neural_model_path=os.getenv("APOLLO_NEURAL_MODEL") or None,
             neural_endpoint_url=os.getenv("APOLLO_NEURAL_ENDPOINT") or None,

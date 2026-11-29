@@ -806,8 +806,10 @@ class Arranger:
         # Get template for genre
         template = self._get_template(parsed.genre, parsed.section_hints)
 
+        time_sig = parsed.time_signature or (4, 4)
+
         # Adjust template to meet target duration
-        template = self._adjust_to_duration(template, parsed.bpm)
+        template = self._adjust_to_duration(template, parsed.bpm, time_sig)
         
         # Build sections
         sections = []
@@ -818,8 +820,8 @@ class Arranger:
             # Get base config
             config = self._get_section_config(section_type, parsed)
             
-            # Calculate ticks
-            ticks = bars_to_ticks(bars)
+            # Calculate ticks using the prompt's actual time signature (e.g. 6/8, 12/8, 3/4, 4/4)
+            ticks = bars_to_ticks(bars, time_sig)
             
             # Create section
             section = SongSection(
@@ -1012,7 +1014,8 @@ class Arranger:
     def _adjust_to_duration(
         self,
         template: List[Tuple[SectionType, int]],
-        bpm: float
+        bpm: float,
+        time_signature: Tuple[int, int] = (4, 4),
     ) -> List[Tuple[SectionType, int]]:
         """Adjust template bars to meet target duration."""
         if self.target_duration is None:
@@ -1022,7 +1025,7 @@ class Arranger:
         
         # Calculate current duration
         total_bars = sum(bars for _, bars in template)
-        current_duration = ticks_to_seconds(bars_to_ticks(total_bars), bpm)
+        current_duration = ticks_to_seconds(bars_to_ticks(total_bars, time_signature), bpm)
         
         # Scale factor
         scale = self.target_duration / current_duration

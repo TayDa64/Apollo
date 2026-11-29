@@ -29,6 +29,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ..agent_runtime.settings import (
+    AgentSettingsStore,
+    ModelStorageConfig,
+    discover_local_models,
+)
 from ..synthesizers.neural_runtime import (
     NeuralBackendConfig,
     NeuralGenerationRequest,
@@ -88,6 +93,75 @@ def normalize_neural_planner_mode(value: Any, default: str = "auto") -> str:
     return default
 
 
+def _load_default_model_storage() -> ModelStorageConfig:
+    """Load persisted model_storage settings safely without polluting isolated pytest runs."""
+    if os.getenv("PYTEST_CURRENT_TEST") and not os.getenv("APOLLO_AGENT_CONFIG_DIR", "").strip():
+        return ModelStorageConfig()
+    try:
+        return AgentSettingsStore().get().model_storage
+    except Exception:
+        return ModelStorageConfig()
+
+
+def _infer_model_id_from_path(model_path: str) -> str:
+    name_low = Path(str(model_path or "")).name.lower()
+    if "26b" in name_low:
+        return "apollo-gemma-4-26b-a4b"
+    return "apollo-gemma-4-e4b-q4km"
+
+
+def _resolve_model_storage_routing(
+    base_mode: str,
+    *,
+    model_storage: Optional[ModelStorageConfig] = None,
+    repo_models_dir: Optional[Path] = None,
+) -> Tuple[str, str, Optional[str], str]:
+    """Resolve (mode, model_path, endpoint_url, model_id) honoring env overrides first, then model_storage."""
+    env_model = (os.getenv("APOLLO_NEURAL_MODEL") or "").strip()
+    env_endpoint = (os.getenv("APOLLO_NEURAL_ENDPOINT") or "").strip()
+    env_model_id = (os.getenv("APOLLO_NEURAL_MODEL_ID") or "").strip()
+
+    if env_endpoint:
+        return (
+            base_mode,
+            env_model or str(_DEFAULT_MODEL_PATH),
+            env_endpoint,
+            env_model_id or "apollo-gemma-4-e4b-q4km",
+        )
+
+    if env_model:
+        return (
+            base_mode,
+            env_model,
+            None,
+            env_model_id or _infer_model_id_from_path(env_model),
+        )
+
+    storage = model_storage if model_storage is not None else _load_default_model_storage()
+    active_tier = storage.active_tier
+
+    if active_tier == "remote_http":
+        remote_ep = storage.remote_endpoint.strip() or None
+        remote_mid = env_model_id or storage.remote_model_id.strip() or "gemma-4-26b-a4b"
+        effective_mode = base_mode if (base_mode == "off" or remote_ep) else "remote_http"
+        return (effective_mode, str(_DEFAULT_MODEL_PATH), remote_ep, remote_mid)
+
+    discovered = discover_local_models(storage, repo_models_dir=repo_models_dir)
+    matched = next((m for m in discovered if m.get("tier") == active_tier), None)
+    if matched is not None:
+        matched_path = str(matched["path"])
+        model_id = env_model_id or (
+            "apollo-gemma-4-26b-a4b" if active_tier == "local_26b" else "apollo-gemma-4-e4b-q4km"
+        )
+        return (base_mode, matched_path, None, model_id)
+
+    if active_tier == "local_26b":
+        fallback_26b = str(Path(storage.effective_models_dir()) / "gemma-4-26B-A4B-it.Q4_K_M.gguf")
+        return (base_mode, fallback_26b, None, env_model_id or "apollo-gemma-4-26b-a4b")
+
+    return (base_mode, str(_DEFAULT_MODEL_PATH), None, env_model_id or "apollo-gemma-4-e4b-q4km")
+
+
 @dataclass
 class NeuralPlannerConfig:
     """Configuration for the Apollo local/remote neural planner."""
@@ -110,13 +184,20 @@ class NeuralPlannerConfig:
     log_dir: Optional[str] = None
 
     @classmethod
-    def from_env(cls) -> "NeuralPlannerConfig":
-        """Build planner configuration from environment variables with repo defaults."""
-        mode = normalize_neural_planner_mode(os.getenv("APOLLO_NEURAL_PLANNER", "auto"), default="auto")
-        model_path = os.getenv("APOLLO_NEURAL_MODEL") or str(_DEFAULT_MODEL_PATH)
+    def from_env(
+        cls,
+        *,
+        model_storage: Optional[ModelStorageConfig] = None,
+        repo_models_dir: Optional[Path] = None,
+    ) -> "NeuralPlannerConfig":
+        """Build planner configuration from env vars, falling back to persisted model_storage."""
+        base_mode = normalize_neural_planner_mode(os.getenv("APOLLO_NEURAL_PLANNER", "auto"), default="auto")
+        mode, model_path, endpoint, model_id = _resolve_model_storage_routing(
+            base_mode,
+            model_storage=model_storage,
+            repo_models_dir=repo_models_dir,
+        )
         server_bin = os.getenv("APOLLO_LLAMA_SERVER_BIN") or str(_DEFAULT_SERVER_BIN)
-        endpoint = (os.getenv("APOLLO_NEURAL_ENDPOINT") or "").strip() or None
-        model_id = os.getenv("APOLLO_NEURAL_MODEL_ID") or "apollo-gemma-4-e4b-q4km"
         api_key_env = (os.getenv("APOLLO_NEURAL_API_KEY_ENV") or "").strip() or None
         try:
             port = int(os.getenv("APOLLO_LLAMA_PORT", "8091"))
@@ -361,10 +442,50 @@ class ApolloNeuralPlanner:
         *,
         runtime_factory: Optional[Callable[[NeuralBackendConfig], NeuralRuntimeProtocol]] = None,
         server_manager: Optional[LocalLlamaServerManager] = None,
+        model_storage: Optional[ModelStorageConfig] = None,
+        repo_models_dir: Optional[Path] = None,
     ) -> None:
-        self.config = config or NeuralPlannerConfig.from_env()
+        self.config = config or NeuralPlannerConfig.from_env(
+            model_storage=model_storage,
+            repo_models_dir=repo_models_dir,
+        )
         self._runtime_factory = runtime_factory or create_neural_runtime
         self._server_manager = server_manager or LocalLlamaServerManager(self.config)
+
+    def apply_model_storage(
+        self,
+        model_storage: Any,
+        *,
+        repo_models_dir: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Re-resolve active GGUF path / remote endpoint from updated model_storage settings."""
+        storage_cfg = (
+            model_storage
+            if isinstance(model_storage, ModelStorageConfig)
+            else ModelStorageConfig.from_dict(model_storage if isinstance(model_storage, dict) else None)
+        )
+        base_mode = (
+            "off"
+            if self.config.mode == "off"
+            else normalize_neural_planner_mode(os.getenv("APOLLO_NEURAL_PLANNER", "auto"), default="auto")
+        )
+        new_mode, new_model_path, new_endpoint, new_model_id = _resolve_model_storage_routing(
+            base_mode,
+            model_storage=storage_cfg,
+            repo_models_dir=repo_models_dir,
+        )
+        changed = (
+            new_model_path != self.config.model_path
+            or new_endpoint != self.config.endpoint_url
+        )
+        if changed:
+            self._server_manager.stop()
+        self.config.mode = new_mode
+        self.config.model_path = new_model_path
+        self.config.endpoint_url = new_endpoint
+        self.config.model_id = new_model_id
+        self._server_manager.config = self.config
+        return self.probe()
 
     def probe(self, mode_override: Optional[str] = None) -> Dict[str, Any]:
         """Report honest availability & chosen transport without starting subprocesses."""

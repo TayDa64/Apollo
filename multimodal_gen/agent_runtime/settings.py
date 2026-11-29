@@ -13,8 +13,10 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .contracts import AGENT_RUNTIME_SCHEMA_VERSION, AgencyMode
 from .secrets import strip_secret_fields
@@ -386,6 +388,273 @@ class TelemetryPrivacyConfig:
             include_prompt_content=False,
             retention_days=int(data.get("retention_days", 90) or 90),
         )
+
+
+VALID_MODEL_TIERS: Tuple[str, ...] = ("local_e4b", "local_26b", "remote_http")
+DEFAULT_REMOTE_MODEL_ID = "gemma-4-26b-a4b"
+
+_VRAM_CACHE_LOCK = threading.Lock()
+_VRAM_CACHE_MB: Optional[int] = None
+
+
+def resolve_repo_models_dir() -> Path:
+    """Return the repository-local ``models/`` directory."""
+    return Path(__file__).resolve().parents[2] / "models"
+
+
+def resolve_default_models_dir(override_dir: Optional[Path] = None) -> Path:
+    """Resolve the default external directory for large Apollo GGUF model weights."""
+    if override_dir is not None:
+        return Path(override_dir).expanduser()
+    env_dir = os.getenv("APOLLO_MODELS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return resolve_agent_config_dir() / "models"
+
+
+def classify_gguf_tier(filename: str) -> str:
+    """Classify a discovered GGUF weight file into an Apollo model tier."""
+    low = str(filename or "").strip().lower()
+    if "26b" in low:
+        return "local_26b"
+    if "e4b" in low or "4b" in low:
+        return "local_e4b"
+    return "custom"
+
+
+def probe_gpu_vram_mb(*, force_refresh: bool = False) -> int:
+    """Safely probe total GPU VRAM in MB via nvidia-smi (cached, never raises)."""
+    global _VRAM_CACHE_MB
+    with _VRAM_CACHE_LOCK:
+        if _VRAM_CACHE_MB is not None and not force_refresh:
+            return _VRAM_CACHE_MB
+
+    detected = 0
+    try:
+        nvidia_smi = shutil.which("nvidia-smi")
+        if nvidia_smi:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            proc = subprocess.run(
+                [nvidia_smi, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                creationflags=creationflags,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                vals: List[int] = []
+                for line in proc.stdout.splitlines():
+                    token = line.strip().split(",")[0].strip()
+                    if not token:
+                        continue
+                    try:
+                        val = int(float(token))
+                        if val > 0:
+                            vals.append(val)
+                    except ValueError:
+                        continue
+                if vals:
+                    detected = max(vals)
+    except Exception:
+        detected = 0
+
+    with _VRAM_CACHE_LOCK:
+        _VRAM_CACHE_MB = detected
+    return detected
+
+
+@dataclass
+class ModelStorageConfig:
+    """Persistent configuration for external GGUF model storage & neural tier routing."""
+
+    models_dir: str = ""
+    active_tier: str = "local_e4b"  # "local_e4b" | "local_26b" | "remote_http"
+    remote_endpoint: str = ""
+    remote_model_id: str = DEFAULT_REMOTE_MODEL_ID
+
+    def __post_init__(self) -> None:
+        self.models_dir = str(self.models_dir or "").strip()
+        tier = str(self.active_tier or "local_e4b").strip().lower()
+        self.active_tier = tier if tier in VALID_MODEL_TIERS else "local_e4b"
+        self.remote_endpoint = str(self.remote_endpoint or "").strip()
+        self.remote_model_id = str(self.remote_model_id or "").strip() or DEFAULT_REMOTE_MODEL_ID
+
+    def effective_models_dir(self) -> str:
+        """Resolve effective models directory honoring APOLLO_MODELS_DIR and persisted path."""
+        configured = self.models_dir
+        env_dir = os.getenv("APOLLO_MODELS_DIR", "").strip()
+        default_fallback = resolve_agent_config_dir() / "models"
+        if configured:
+            if env_dir:
+                try:
+                    if Path(configured).expanduser().resolve() == default_fallback.resolve():
+                        return str(Path(env_dir).expanduser())
+                except OSError:
+                    pass
+            return str(Path(configured).expanduser())
+        if env_dir:
+            return str(Path(env_dir).expanduser())
+        return str(default_fallback)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "models_dir": self.models_dir,
+            "active_tier": self.active_tier,
+            "remote_endpoint": self.remote_endpoint,
+            "remote_model_id": self.remote_model_id,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "ModelStorageConfig":
+        if not isinstance(data, dict):
+            return cls()
+        clean = strip_secret_fields(dict(data))
+        return cls(
+            models_dir=str(clean.get("models_dir", "") or "").strip(),
+            active_tier=str(clean.get("active_tier", "local_e4b") or "local_e4b").strip().lower(),
+            remote_endpoint=str(clean.get("remote_endpoint", "") or "").strip(),
+            remote_model_id=str(clean.get("remote_model_id", DEFAULT_REMOTE_MODEL_ID) or DEFAULT_REMOTE_MODEL_ID).strip(),
+        )
+
+
+def _canonical_path_key(path: Path) -> str:
+    try:
+        resolved = str(path.resolve())
+    except OSError:
+        resolved = str(path)
+    return resolved.lower() if os.name == "nt" else resolved
+
+
+def discover_local_models(
+    config: Optional[ModelStorageConfig] = None,
+    *,
+    repo_models_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Scan configured models_dir, APOLLO_MODELS_DIR, and repo models/ for GGUF files (deduplicated)."""
+    cfg = config or ModelStorageConfig()
+    search_dirs: List[Path] = [Path(cfg.effective_models_dir())]
+    env_dir = os.getenv("APOLLO_MODELS_DIR", "").strip()
+    if env_dir:
+        search_dirs.append(Path(env_dir).expanduser())
+    search_dirs.append(repo_models_dir if repo_models_dir is not None else resolve_repo_models_dir())
+
+    seen_dirs: set[str] = set()
+    seen_paths: set[str] = set()
+    seen_filenames: set[str] = set()
+    discovered: List[Dict[str, Any]] = []
+
+    for directory in search_dirs:
+        dir_key = _canonical_path_key(directory)
+        if dir_key in seen_dirs:
+            continue
+        seen_dirs.add(dir_key)
+        try:
+            if not directory.exists() or not directory.is_dir():
+                continue
+            entries = sorted(
+                (p for p in directory.iterdir() if p.is_file() and p.suffix.lower() == ".gguf"),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError:
+            continue
+
+        for entry in entries:
+            path_key = _canonical_path_key(entry)
+            fname_key = entry.name.lower()
+            if path_key in seen_paths or fname_key in seen_filenames:
+                continue
+            try:
+                size_bytes = entry.stat().st_size
+                resolved_str = str(entry.resolve())
+            except OSError:
+                continue
+            seen_paths.add(path_key)
+            seen_filenames.add(fname_key)
+            discovered.append(
+                {
+                    "filename": entry.name,
+                    "path": resolved_str,
+                    "size_mb": round(size_bytes / (1024.0 * 1024.0), 1),
+                    "tier": classify_gguf_tier(entry.name),
+                    "active": False,
+                    "_size_bytes": size_bytes,
+                }
+            )
+
+    # Mark active GGUF model (explicit env override first, else active_tier match)
+    env_model = (os.getenv("APOLLO_NEURAL_MODEL") or "").strip()
+    active_marked = False
+    if env_model:
+        env_key = _canonical_path_key(Path(env_model).expanduser())
+        for item in discovered:
+            if _canonical_path_key(Path(item["path"])) == env_key:
+                item["active"] = True
+                active_marked = True
+                break
+
+    if not active_marked and cfg.active_tier in ("local_e4b", "local_26b"):
+        for item in discovered:
+            if item["tier"] == cfg.active_tier:
+                item["active"] = True
+                break
+
+    return discovered
+
+
+def build_model_storage_snapshot(
+    config: Optional[ModelStorageConfig] = None,
+    *,
+    repo_models_dir: Optional[Path] = None,
+    vram_hint_mb: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Build the frozen `/agent/settings_response` `model_storage` wire payload."""
+    cfg = config or ModelStorageConfig()
+    raw_models = discover_local_models(cfg, repo_models_dir=repo_models_dir)
+    total_bytes = sum(int(m.get("_size_bytes", 0)) for m in raw_models)
+    discovered_models: List[Dict[str, Any]] = [
+        {
+            "filename": str(m["filename"]),
+            "path": str(m["path"]),
+            "size_mb": float(m["size_mb"]),
+            "tier": str(m["tier"]),
+            "active": bool(m["active"]),
+        }
+        for m in raw_models
+    ]
+
+    has_e4b = any(m["tier"] == "local_e4b" for m in discovered_models)
+    has_26b = any(m["tier"] == "local_26b" for m in discovered_models)
+    has_remote = bool(cfg.remote_endpoint.strip())
+
+    tiers: List[Dict[str, Any]] = [
+        {
+            "tier_id": "local_e4b",
+            "label": "Local Standard (Gemma 4 E4B, ~5 GB / 8-12 GB VRAM)",
+            "available": has_e4b,
+        },
+        {
+            "tier_id": "local_26b",
+            "label": "Local Pro (Gemma 4 26B-A4B MoE, ~17 GB / 24 GB+ VRAM)",
+            "available": has_26b,
+        },
+        {
+            "tier_id": "remote_http",
+            "label": "Remote HTTP 26B (0 GB local disk)",
+            "available": has_remote,
+        },
+    ]
+
+    vram_mb = int(vram_hint_mb) if vram_hint_mb is not None else probe_gpu_vram_mb()
+    return {
+        "models_dir": cfg.effective_models_dir(),
+        "active_tier": cfg.active_tier,
+        "remote_endpoint": cfg.remote_endpoint,
+        "remote_model_id": cfg.remote_model_id,
+        "total_local_models_mb": round(total_bytes / (1024.0 * 1024.0), 1),
+        "discovered_models": discovered_models,
+        "tiers": tiers,
+        "vram_hint_mb": max(0, vram_mb),
+    }
 
 
 def default_skills() -> List[SkillSetting]:
@@ -917,6 +1186,7 @@ class AgentUserSettings:
     acp_hosts: List[AcpHostConfig] = field(default_factory=default_acp_hosts)
     provider_instances: List[ProviderInstanceConfig] = field(default_factory=default_provider_instances)
     telemetry: TelemetryPrivacyConfig = field(default_factory=TelemetryPrivacyConfig)
+    model_storage: ModelStorageConfig = field(default_factory=ModelStorageConfig)
 
     def __post_init__(self) -> None:
         _sync_instances_and_acp_hosts(self.acp_hosts, self.provider_instances)
@@ -934,6 +1204,7 @@ class AgentUserSettings:
             "acp_hosts": [h.to_dict() for h in self.acp_hosts],
             "provider_instances": [p.to_dict() for p in self.provider_instances],
             "telemetry": self.telemetry.to_dict(),
+            "model_storage": self.model_storage.to_dict(),
         }
 
     @classmethod
@@ -982,6 +1253,7 @@ class AgentUserSettings:
             acp_hosts=acp_hosts,
             provider_instances=provider_instances,
             telemetry=TelemetryPrivacyConfig.from_dict(data.get("telemetry")),
+            model_storage=ModelStorageConfig.from_dict(data.get("model_storage")),
         )
 
 
@@ -1098,6 +1370,15 @@ class AgentSettingsStore:
                 current_t = self._settings.telemetry.to_dict()
                 current_t.update(patch["telemetry"])
                 self._settings.telemetry = TelemetryPrivacyConfig.from_dict(current_t)
+
+            if isinstance(patch.get("model_storage"), dict):
+                current_ms = self._settings.model_storage.to_dict()
+                current_ms.update(strip_secret_fields(dict(patch["model_storage"])))
+                self._settings.model_storage = ModelStorageConfig.from_dict(current_ms)
+            if isinstance(patch.get("update_model_storage"), dict):
+                current_ms = self._settings.model_storage.to_dict()
+                current_ms.update(strip_secret_fields(dict(patch["update_model_storage"])))
+                self._settings.model_storage = ModelStorageConfig.from_dict(current_ms)
 
             # Support convenient targeted mutations
             if isinstance(patch.get("toggle_skill"), dict):

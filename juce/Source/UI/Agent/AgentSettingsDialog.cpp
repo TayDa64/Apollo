@@ -11,6 +11,7 @@
 #include "AgentSettingsDialog.h"
 #include "../Theme/ColourScheme.h"
 #include <cmath>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -143,11 +144,18 @@ public:
     static constexpr int64_t kProbeTimeoutMs = 25000;
     static constexpr int64_t kLoginTimeoutMs = 15000;
 
-    explicit ProvidersAuthTab(AgentSettingsContent& p) : owner(p)
+    explicit ProvidersAuthTab(AgentSettingsContent& p)
+        : owner(p), modelStorageCard(*this, p)
     {
         viewport.setViewedComponent(&listContainer, false);
         viewport.setScrollBarsShown(true, false);
         addAndMakeVisible(viewport);
+
+        modelStorageHeader.setText("Local Model Storage & Tiers (External GGUF / Remote 26B)", juce::dontSendNotification);
+        modelStorageHeader.setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
+        modelStorageHeader.setColour(juce::Label::textColourId, AppColours::accent);
+        listContainer.addAndMakeVisible(modelStorageHeader);
+        listContainer.addAndMakeVisible(modelStorageCard);
 
         // --- Add BYOK / Remote Model Instance form ---
         addByokLabel.setText("Add BYOK / Remote Model Instance", juce::dontSendNotification);
@@ -287,13 +295,37 @@ public:
         return {};
     }
 
+    juce::String getModelStorageDir() const { return modelStorageCard.getModelsDir(); }
+    juce::String getModelStorageActiveTier() const { return modelStorageCard.getActiveTierId(); }
+    juce::String getModelStorageRemoteEndpoint() const { return modelStorageCard.getRemoteEndpoint(); }
+    juce::String getModelStorageRemoteModelId() const { return modelStorageCard.getRemoteModelId(); }
+    juce::String getModelStorageStatusSummary() const { return modelStorageCard.getStatusSummaryText(); }
+    juce::String getModelStorageDiscoveredSummary() const { return modelStorageCard.getDiscoveredSummaryText(); }
+    int getModelStorageDiscoveredCount() const { return modelStorageCard.getDiscoveredCount(); }
+    int getModelStorageTierCount() const { return modelStorageCard.getTierCount(); }
+    bool isModelStorageRemoteConfigVisible() const { return modelStorageCard.isRemoteConfigVisible(); }
+
+    void setModelStorageInputsForTesting(const juce::String& modelsDir,
+                                         const juce::String& activeTier,
+                                         const juce::String& remoteEndpoint,
+                                         const juce::String& remoteModelId)
+    {
+        modelStorageCard.setInputsForTesting(modelsDir, activeTier, remoteEndpoint, remoteModelId);
+    }
+
+    void triggerSaveModelStorageForTesting()
+    {
+        modelStorageCard.saveModelStorage();
+    }
+
     void updateSettingsFromJson(const juce::var& parsed)
     {
+        for (auto* c : rows)
+            listContainer.removeChildComponent(c);
         rows.clear();
         rowHeights.clear();
         byokRowLookup.clear();
         acpRowLookup.clear();
-        listContainer.removeAllChildren();
         byokRowCount = 0;
         acpRowCount = 0;
 
@@ -423,6 +455,9 @@ public:
                 }
             }
         }
+
+        if (obj->hasProperty("model_storage"))
+            modelStorageCard.updateFromJson(obj->getProperty("model_storage"));
 
         resized();
     }
@@ -638,6 +673,17 @@ public:
             rows[i]->setBounds(4, y, rowW - 8, h);
             y += h + 4;
         }
+
+        if (!rows.isEmpty())
+            y += 4;
+
+        modelStorageHeader.setBounds(4, y, rowW - 8, 22);
+        y += 26;
+
+        const int storageCardH = modelStorageCard.getPreferredHeight();
+        modelStorageCard.setBounds(4, y, rowW - 8, storageCardH);
+        y += storageCardH + 6;
+
         listContainer.setBounds(0, 0, rowW, juce::jmax(viewport.getHeight(), y + 6));
     }
 
@@ -1039,6 +1085,426 @@ private:
         juce::TextButton removeBtn { "Remove" };
     };
 
+    class ModelStorageCard : public juce::Component
+    {
+    public:
+        struct TierEntry
+        {
+            juce::String tierId;
+            juce::String label;
+            bool available = false;
+        };
+
+        struct DiscoveredModelEntry
+        {
+            juce::String filename;
+            juce::String path;
+            double sizeMb = 0.0;
+            juce::String tier;
+            bool active = false;
+        };
+
+        ModelStorageCard(ProvidersAuthTab& tabParent, AgentSettingsContent& contentOwner)
+            : tab(tabParent), owner(contentOwner)
+        {
+            tierLabel.setText("Active Tier:", juce::dontSendNotification);
+            tierLabel.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
+            tierLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(tierLabel);
+
+            tierCombo.onChange = [this]() {
+                updateRemoteFieldsVisibility(true);
+            };
+            addAndMakeVisible(tierCombo);
+
+            modelsDirLabel.setText("Models Folder:", juce::dontSendNotification);
+            modelsDirLabel.setFont(juce::Font(juce::FontOptions(12.0f)));
+            modelsDirLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(modelsDirLabel);
+
+            styleEditor(modelsDirInput, "External GGUF folder (e.g. D:\\ApolloModels)");
+            addAndMakeVisible(modelsDirInput);
+
+            styleButton(browseBtn, false);
+            browseBtn.onClick = [this]() { browseForModelsDir(); };
+            addAndMakeVisible(browseBtn);
+
+            remoteLabel.setText("Remote 26B:", juce::dontSendNotification);
+            remoteLabel.setFont(juce::Font(juce::FontOptions(12.0f)));
+            remoteLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addChildComponent(remoteLabel);
+
+            styleEditor(remoteEndpointInput, "Remote Endpoint URL (e.g. http://127.0.0.1:8080/v1)");
+            addChildComponent(remoteEndpointInput);
+
+            styleEditor(remoteModelIdInput, "Remote Model ID (e.g. gemma-4-26b-it)");
+            addChildComponent(remoteModelIdInput);
+
+            statusSummaryLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            statusSummaryLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            statusSummaryLabel.setJustificationType(juce::Justification::centredLeft);
+            addAndMakeVisible(statusSummaryLabel);
+
+            styleButton(saveBtn, true);
+            saveBtn.onClick = [this]() { saveModelStorage(); };
+            addAndMakeVisible(saveBtn);
+
+            discoveredModelsLabel.setFont(juce::Font(juce::FontOptions(11.0f)));
+            discoveredModelsLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            discoveredModelsLabel.setJustificationType(juce::Justification::topLeft);
+            discoveredModelsLabel.setMinimumHorizontalScale(0.95f);
+            addAndMakeVisible(discoveredModelsLabel);
+
+            populateDefaultTiers();
+            refreshSummaryLabels();
+            updateRemoteFieldsVisibility(false);
+        }
+
+        void updateFromJson(const juce::var& msVar)
+        {
+            auto* ms = msVar.getDynamicObject();
+            if (!ms)
+                return;
+
+            auto getStr = [ms](const char* key) -> juce::String {
+                if (!ms->hasProperty(key))
+                    return {};
+                const auto v = ms->getProperty(key);
+                return (v.isVoid() || v.isUndefined()) ? juce::String() : v.toString();
+            };
+
+            const juce::String modelsDir = getStr("models_dir");
+            const juce::String activeTier = getStr("active_tier").trim();
+            const juce::String remoteEndpoint = getStr("remote_endpoint");
+            const juce::String remoteModelId = getStr("remote_model_id");
+
+            totalLocalModelsMb = ms->hasProperty("total_local_models_mb")
+                ? (double)ms->getProperty("total_local_models_mb")
+                : 0.0;
+            vramHintMb = ms->hasProperty("vram_hint_mb")
+                ? (int)ms->getProperty("vram_hint_mb")
+                : 0;
+
+            std::vector<TierEntry> incomingTiers;
+            if (auto* arr = ms->getProperty("tiers").getArray())
+            {
+                for (const auto& item : *arr)
+                {
+                    if (auto* t = item.getDynamicObject())
+                    {
+                        const auto tid = t->getProperty("tier_id").toString().trim();
+                        if (tid.isEmpty())
+                            continue;
+                        TierEntry entry;
+                        entry.tierId = tid;
+                        entry.label = t->getProperty("label").toString().trim();
+                        if (entry.label.isEmpty())
+                            entry.label = defaultLabelForTier(tid);
+                        entry.available = (bool)t->getProperty("available");
+                        incomingTiers.push_back(entry);
+                    }
+                }
+            }
+
+            if (!incomingTiers.empty())
+                applyTierEntries(incomingTiers);
+            else if (tierEntries.empty())
+                populateDefaultTiers();
+
+            selectTierById(activeTier.isNotEmpty() ? activeTier : juce::String("local_e4b"));
+
+            modelsDirInput.setText(modelsDir, juce::dontSendNotification);
+            remoteEndpointInput.setText(remoteEndpoint, juce::dontSendNotification);
+            remoteModelIdInput.setText(remoteModelId, juce::dontSendNotification);
+
+            discoveredModels.clear();
+            if (auto* arr = ms->getProperty("discovered_models").getArray())
+            {
+                for (const auto& item : *arr)
+                {
+                    if (auto* m = item.getDynamicObject())
+                    {
+                        DiscoveredModelEntry entry;
+                        entry.filename = m->getProperty("filename").toString().trim();
+                        entry.path = m->getProperty("path").toString().trim();
+                        if (entry.filename.isEmpty() && entry.path.isNotEmpty())
+                            entry.filename = juce::File(entry.path).getFileName();
+                        entry.sizeMb = m->hasProperty("size_mb") ? (double)m->getProperty("size_mb") : 0.0;
+                        entry.tier = m->getProperty("tier").toString().trim();
+                        entry.active = (bool)m->getProperty("active");
+                        if (entry.filename.isNotEmpty())
+                            discoveredModels.push_back(entry);
+                    }
+                }
+            }
+
+            refreshSummaryLabels();
+            updateRemoteFieldsVisibility(false);
+            resized();
+        }
+
+        void saveModelStorage()
+        {
+            const auto tierId = getActiveTierId();
+            juce::DynamicObject::Ptr msObj = new juce::DynamicObject();
+            msObj->setProperty("models_dir", modelsDirInput.getText().trim());
+            msObj->setProperty("active_tier", tierId);
+            msObj->setProperty("remote_endpoint", remoteEndpointInput.getText().trim());
+            msObj->setProperty("remote_model_id", remoteModelIdInput.getText().trim());
+
+            juce::DynamicObject::Ptr patch = new juce::DynamicObject();
+            patch->setProperty("update_model_storage", juce::var(msObj.get()));
+
+            if (owner.onUpdateSettings)
+                owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
+
+            tab.setFeedbackMessage("Saved model storage settings (tier: " + tierId + ").", AppColours::success);
+        }
+
+        void setInputsForTesting(const juce::String& modelsDir,
+                                 const juce::String& activeTier,
+                                 const juce::String& remoteEndpoint,
+                                 const juce::String& remoteModelId)
+        {
+            modelsDirInput.setText(modelsDir, juce::dontSendNotification);
+            remoteEndpointInput.setText(remoteEndpoint, juce::dontSendNotification);
+            remoteModelIdInput.setText(remoteModelId, juce::dontSendNotification);
+            selectTierById(activeTier);
+            updateRemoteFieldsVisibility(true);
+        }
+
+        juce::String getModelsDir() const { return modelsDirInput.getText().trim(); }
+        juce::String getRemoteEndpoint() const { return remoteEndpointInput.getText().trim(); }
+        juce::String getRemoteModelId() const { return remoteModelIdInput.getText().trim(); }
+        juce::String getStatusSummaryText() const { return statusSummaryLabel.getText(); }
+        juce::String getDiscoveredSummaryText() const { return discoveredModelsLabel.getText(); }
+        int getDiscoveredCount() const { return (int)discoveredModels.size(); }
+        int getTierCount() const { return (int)tierEntries.size(); }
+
+        bool isRemoteConfigVisible() const
+        {
+            return remoteEndpointInput.isVisible() && remoteEndpointInput.isEnabled()
+                && remoteModelIdInput.isVisible() && remoteModelIdInput.isEnabled();
+        }
+
+        juce::String getActiveTierId() const
+        {
+            const int idx = tierCombo.getSelectedItemIndex();
+            if (idx >= 0 && idx < (int)tierEntries.size())
+                return tierEntries[(size_t)idx].tierId;
+            return "local_e4b";
+        }
+
+        int getPreferredHeight() const
+        {
+            const bool isRemote = (getActiveTierId() == "remote_http");
+            return isRemote ? 164 : 134;
+        }
+
+        void paint(juce::Graphics& g) override
+        {
+            auto bounds = getLocalBounds().toFloat();
+            g.setColour(AppColours::surface.brighter(0.04f));
+            g.fillRoundedRectangle(bounds, 5.0f);
+            g.setColour(AppColours::border.withAlpha(0.7f));
+            g.drawRoundedRectangle(bounds.reduced(0.5f), 5.0f, 1.0f);
+        }
+
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced(8, 8);
+            const int labelW = 96;
+
+            // Row 1: Active Tier ComboBox
+            auto tierRow = r.removeFromTop(24);
+            tierLabel.setBounds(tierRow.removeFromLeft(labelW));
+            tierRow.removeFromLeft(6);
+            tierCombo.setBounds(tierRow);
+            r.removeFromTop(6);
+
+            // Row 2: External Models Folder + Browse...
+            auto dirRow = r.removeFromTop(24);
+            modelsDirLabel.setBounds(dirRow.removeFromLeft(labelW));
+            dirRow.removeFromLeft(6);
+            browseBtn.setBounds(dirRow.removeFromRight(78));
+            dirRow.removeFromRight(6);
+            modelsDirInput.setBounds(dirRow);
+            r.removeFromTop(6);
+
+            // Row 3 (conditional): Remote 26B Endpoint & Model ID
+            if (remoteEndpointInput.isVisible())
+            {
+                auto remoteRow = r.removeFromTop(24);
+                remoteLabel.setBounds(remoteRow.removeFromLeft(labelW));
+                remoteRow.removeFromLeft(6);
+                const int endpointW = juce::jmax(140, remoteRow.getWidth() * 58 / 100);
+                remoteEndpointInput.setBounds(remoteRow.removeFromLeft(endpointW));
+                remoteRow.removeFromLeft(6);
+                remoteModelIdInput.setBounds(remoteRow);
+                r.removeFromTop(6);
+            }
+
+            // Row 4: Compact VRAM/Storage status + Save Model Storage button
+            auto actionRow = r.removeFromTop(24);
+            saveBtn.setBounds(actionRow.removeFromRight(138));
+            actionRow.removeFromRight(8);
+            statusSummaryLabel.setBounds(actionRow);
+            r.removeFromTop(4);
+
+            // Row 5: Discovered .gguf files summary
+            discoveredModelsLabel.setBounds(r);
+        }
+
+    private:
+        static juce::String defaultLabelForTier(const juce::String& tierId)
+        {
+            if (tierId == "local_e4b")
+                return "Local Standard (E4B ~5 GB)";
+            if (tierId == "local_26b")
+                return "Local Pro (26B ~17 GB, 24GB+ VRAM)";
+            if (tierId == "remote_http")
+                return "Remote 26B HTTP (0 GB local)";
+            return tierId;
+        }
+
+        static juce::String formatSizeMb(double sizeMb)
+        {
+            if (sizeMb >= 1024.0)
+                return juce::String(sizeMb / 1024.0, 1) + " GB";
+            return juce::String(sizeMb, 0) + " MB";
+        }
+
+        void populateDefaultTiers()
+        {
+            std::vector<TierEntry> defaults;
+            defaults.push_back({ "local_e4b", defaultLabelForTier("local_e4b"), true });
+            defaults.push_back({ "local_26b", defaultLabelForTier("local_26b"), false });
+            defaults.push_back({ "remote_http", defaultLabelForTier("remote_http"), true });
+            applyTierEntries(defaults);
+            selectTierById("local_e4b");
+        }
+
+        void applyTierEntries(const std::vector<TierEntry>& entries)
+        {
+            tierEntries = entries;
+            tierCombo.clear(juce::dontSendNotification);
+            int id = 1;
+            for (const auto& e : tierEntries)
+                tierCombo.addItem(e.label, id++);
+        }
+
+        void selectTierById(const juce::String& tierId)
+        {
+            for (size_t i = 0; i < tierEntries.size(); ++i)
+            {
+                if (tierEntries[i].tierId == tierId)
+                {
+                    tierCombo.setSelectedId((int)i + 1, juce::dontSendNotification);
+                    return;
+                }
+            }
+            if (!tierEntries.empty())
+                tierCombo.setSelectedId(1, juce::dontSendNotification);
+        }
+
+        void updateRemoteFieldsVisibility(bool notifyParentLayout)
+        {
+            const bool isRemote = (getActiveTierId() == "remote_http");
+            remoteLabel.setVisible(isRemote);
+            remoteEndpointInput.setVisible(isRemote);
+            remoteEndpointInput.setEnabled(isRemote);
+            remoteModelIdInput.setVisible(isRemote);
+            remoteModelIdInput.setEnabled(isRemote);
+            resized();
+            if (notifyParentLayout)
+                tab.resized();
+        }
+
+        void refreshSummaryLabels()
+        {
+            juce::String status;
+            if (vramHintMb > 0)
+                status << "GPU VRAM: " << juce::String((double)vramHintMb / 1024.0, 1) << " GB";
+            else
+                status << "GPU VRAM: Unknown";
+            status << " | Local GGUFs: " << juce::String(totalLocalModelsMb / 1024.0, 1) << " GB";
+            statusSummaryLabel.setText(status, juce::dontSendNotification);
+
+            if (discoveredModels.empty())
+            {
+                discoveredModelsLabel.setText("Discovered GGUFs: None in folder", juce::dontSendNotification);
+            }
+            else
+            {
+                juce::StringArray parts;
+                for (const auto& m : discoveredModels)
+                {
+                    juce::String item = m.filename + " (" + formatSizeMb(m.sizeMb);
+                    if (m.active)
+                        item += ", active";
+                    item += ")";
+                    parts.add(item);
+                }
+                discoveredModelsLabel.setText("Discovered GGUFs: " + parts.joinIntoString(" | "),
+                                              juce::dontSendNotification);
+            }
+        }
+
+        void browseForModelsDir()
+        {
+            juce::File initialDir = juce::File::getSpecialLocation(juce::File::userHomeDirectory);
+            const auto currentPath = modelsDirInput.getText().trim();
+            if (currentPath.isNotEmpty())
+            {
+                juce::File candidate(currentPath);
+                if (candidate.isDirectory())
+                    initialDir = candidate;
+            }
+
+            auto chooser = std::make_shared<juce::FileChooser>(
+                "Select External GGUF Models Folder",
+                initialDir,
+                "",
+                true);
+
+            juce::Component::SafePointer<ModelStorageCard> safeThis(this);
+            chooser->launchAsync(
+                juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                [safeThis, chooser](const juce::FileChooser& fc)
+                {
+                    if (safeThis == nullptr)
+                        return;
+                    auto folder = fc.getResult();
+                    if (folder.isDirectory())
+                    {
+                        safeThis->modelsDirInput.setText(folder.getFullPathName(), juce::dontSendNotification);
+                        safeThis->tab.setFeedbackMessage(
+                            "Selected external models folder: " + folder.getFullPathName(),
+                            AppColours::textSecondary);
+                    }
+                });
+        }
+
+        ProvidersAuthTab& tab;
+        AgentSettingsContent& owner;
+        std::vector<TierEntry> tierEntries;
+        std::vector<DiscoveredModelEntry> discoveredModels;
+        double totalLocalModelsMb = 0.0;
+        int vramHintMb = 0;
+
+        juce::Label tierLabel;
+        juce::ComboBox tierCombo;
+        juce::Label modelsDirLabel;
+        juce::TextEditor modelsDirInput;
+        juce::TextButton browseBtn { "Browse..." };
+        juce::Label remoteLabel;
+        juce::TextEditor remoteEndpointInput;
+        juce::TextEditor remoteModelIdInput;
+        juce::Label statusSummaryLabel;
+        juce::TextButton saveBtn { "Save Model Storage" };
+        juce::Label discoveredModelsLabel;
+    };
+
     juce::String getSelectedByokPresetKey() const
     {
         switch (byokPresetCombo.getSelectedId())
@@ -1240,6 +1706,8 @@ private:
     juce::Component listContainer;
     juce::OwnedArray<juce::Component> rows;
     std::vector<int> rowHeights;
+    juce::Label modelStorageHeader;
+    ModelStorageCard modelStorageCard;
     std::unordered_map<std::string, ByokProviderRow*> byokRowLookup;
     std::unordered_map<std::string, AcpProviderRow*> acpRowLookup;
     std::unordered_map<std::string, juce::String> cachedAuthMethodIds;
@@ -2041,6 +2509,66 @@ juce::String AgentSettingsContent::getProviderLoginButtonLabel(const juce::Strin
 juce::String AgentSettingsContent::getProviderTestButtonLabel(const juce::String& providerId) const
 {
     return providersAuthTab != nullptr ? providersAuthTab->getProviderTestButtonLabel(providerId) : juce::String();
+}
+
+juce::String AgentSettingsContent::getModelStorageDir() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getModelStorageDir() : juce::String();
+}
+
+juce::String AgentSettingsContent::getModelStorageActiveTier() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getModelStorageActiveTier() : juce::String();
+}
+
+juce::String AgentSettingsContent::getModelStorageRemoteEndpoint() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getModelStorageRemoteEndpoint() : juce::String();
+}
+
+juce::String AgentSettingsContent::getModelStorageRemoteModelId() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getModelStorageRemoteModelId() : juce::String();
+}
+
+juce::String AgentSettingsContent::getModelStorageStatusSummary() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getModelStorageStatusSummary() : juce::String();
+}
+
+juce::String AgentSettingsContent::getModelStorageDiscoveredSummary() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getModelStorageDiscoveredSummary() : juce::String();
+}
+
+int AgentSettingsContent::getModelStorageDiscoveredCount() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getModelStorageDiscoveredCount() : 0;
+}
+
+int AgentSettingsContent::getModelStorageTierCount() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getModelStorageTierCount() : 0;
+}
+
+bool AgentSettingsContent::isModelStorageRemoteConfigVisible() const
+{
+    return providersAuthTab != nullptr && providersAuthTab->isModelStorageRemoteConfigVisible();
+}
+
+void AgentSettingsContent::setModelStorageInputsForTesting(const juce::String& modelsDir,
+                                                           const juce::String& activeTier,
+                                                           const juce::String& remoteEndpoint,
+                                                           const juce::String& remoteModelId)
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->setModelStorageInputsForTesting(modelsDir, activeTier, remoteEndpoint, remoteModelId);
+}
+
+void AgentSettingsContent::triggerSaveModelStorageForTesting()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerSaveModelStorageForTesting();
 }
 
 void AgentSettingsContent::updateSettingsJson(const juce::String& json)

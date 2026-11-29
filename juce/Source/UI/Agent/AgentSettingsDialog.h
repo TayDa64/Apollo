@@ -50,6 +50,22 @@ public:
     juce::String getProviderLoginButtonLabel(const juce::String& providerId) const;
     juce::String getProviderTestButtonLabel(const juce::String& providerId) const;
 
+    // Model Storage & Tiers inspection/testing helpers (P2)
+    juce::String getModelStorageDir() const;
+    juce::String getModelStorageActiveTier() const;
+    juce::String getModelStorageRemoteEndpoint() const;
+    juce::String getModelStorageRemoteModelId() const;
+    juce::String getModelStorageStatusSummary() const;
+    juce::String getModelStorageDiscoveredSummary() const;
+    int getModelStorageDiscoveredCount() const;
+    int getModelStorageTierCount() const;
+    bool isModelStorageRemoteConfigVisible() const;
+    void setModelStorageInputsForTesting(const juce::String& modelsDir,
+                                         const juce::String& activeTier,
+                                         const juce::String& remoteEndpoint,
+                                         const juce::String& remoteModelId);
+    void triggerSaveModelStorageForTesting();
+
     std::function<void(const juce::String& patchJson)> onUpdateSettings;
     std::function<void(const juce::String& hostId)> onResetUsage;
     std::function<void(const juce::String& feedbackJson)> onMemoryFeedback;

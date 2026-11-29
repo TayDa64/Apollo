@@ -1808,6 +1808,141 @@ void testP1HardeningDebounceConnectingAndFallbackReason()
         panel.removeListener(&agyListener);
     }
 }
+
+void testP2ModelStorageAndTiersUi()
+{
+    std::cout << "[TEST] P2 Local Model Storage & Tiers UI parsing, remote toggle, and update_model_storage save..." << std::endl;
+
+    AgentSettingsContent settingsUi;
+    settingsUi.setSize(680, 560);
+
+    // 5-tab bar remains clean and uncluttered
+    EXPECT(settingsUi.getTabCount() == 5);
+
+    juce::StringArray emittedPatches;
+    settingsUi.onUpdateSettings = [&emittedPatches](const juce::String& patchJson)
+    {
+        emittedPatches.add(patchJson);
+    };
+
+    // 1. Incoming /agent/settings_response with model_storage + existing P1 providers
+    const juce::String settingsJson = R"json({
+        "provider_instances": [
+            {"provider_id": "gemini_api", "display_name": "Gemini AI Studio", "driver_kind": "byok_http", "provider_preset": "gemini_api", "auth_status": "ready", "requires_api_key": true, "has_api_key": true, "model_id": "gemini-2.5-flash", "enabled": true, "custom": false},
+            {"provider_id": "gemini_cli", "display_name": "Gemini CLI (ACP)", "driver_kind": "acp_stdio", "command": "gemini", "args": ["--acp", "-e", "none"], "auth_status": "ready", "enabled": true, "custom": false}
+        ],
+        "model_storage": {
+            "models_dir": "D:\\ApolloModels",
+            "active_tier": "local_e4b",
+            "remote_endpoint": "http://192.168.1.50:8080/v1",
+            "remote_model_id": "gemma-4-26b-it",
+            "total_local_models_mb": 5120.0,
+            "vram_hint_mb": 10240,
+            "discovered_models": [
+                {"filename": "gemma-4-e4b-it-Q4_K_M.gguf", "path": "D:\\ApolloModels\\gemma-4-e4b-it-Q4_K_M.gguf", "size_mb": 5120.0, "tier": "local_e4b", "active": true},
+                {"filename": "gemma-4-26b-it-Q4_K_M.gguf", "path": "D:\\ApolloModels\\gemma-4-26b-it-Q4_K_M.gguf", "size_mb": 17408.0, "tier": "local_26b", "active": false}
+            ],
+            "tiers": [
+                {"tier_id": "local_e4b", "label": "Local Standard (E4B ~5 GB)", "available": true},
+                {"tier_id": "local_26b", "label": "Local Pro (26B ~17 GB, 24GB+ VRAM)", "available": true},
+                {"tier_id": "remote_http", "label": "Remote 26B HTTP (0 GB local)", "available": true}
+            ]
+        },
+        "skills": [],
+        "knowledgebases": [],
+        "tools": [],
+        "telemetry": {"usage_tracking_local_enabled": true, "external_telemetry_opt_in": false},
+        "progressive_learning_enabled": true
+    })json";
+
+    settingsUi.updateSettingsJson(settingsJson);
+
+    // Zero regression on P1 BYOK / ACP rows
+    EXPECT(settingsUi.getByokRowCount() == 1);
+    EXPECT(settingsUi.getAcpRowCount() == 1);
+
+    // Model storage parsed cleanly
+    EXPECT(settingsUi.getModelStorageDir() == "D:\\ApolloModels");
+    EXPECT(settingsUi.getModelStorageActiveTier() == "local_e4b");
+    EXPECT(settingsUi.getModelStorageRemoteEndpoint() == "http://192.168.1.50:8080/v1");
+    EXPECT(settingsUi.getModelStorageRemoteModelId() == "gemma-4-26b-it");
+    EXPECT(settingsUi.getModelStorageTierCount() == 3);
+    EXPECT(settingsUi.getModelStorageDiscoveredCount() == 2);
+    EXPECT(settingsUi.getModelStorageStatusSummary().contains("GPU VRAM: 10.0 GB"));
+    EXPECT(settingsUi.getModelStorageStatusSummary().contains("Local GGUFs: 5.0 GB"));
+    EXPECT(settingsUi.getModelStorageDiscoveredSummary().contains("gemma-4-e4b-it-Q4_K_M.gguf"));
+    EXPECT(settingsUi.getModelStorageDiscoveredSummary().contains("5.0 GB, active"));
+    EXPECT(settingsUi.getModelStorageDiscoveredSummary().contains("gemma-4-26b-it-Q4_K_M.gguf"));
+    EXPECT(settingsUi.isModelStorageRemoteConfigVisible() == false);
+
+    // 2. Switching to remote_http reveals/enables Remote 26B inputs and Save emits valid update_model_storage JSON
+    settingsUi.setModelStorageInputsForTesting(
+        "E:\\ExternalGGUFs",
+        "remote_http",
+        "http://10.0.0.12:8080/v1",
+        "gemma-4-26b-it-q4");
+
+    EXPECT(settingsUi.getModelStorageActiveTier() == "remote_http");
+    EXPECT(settingsUi.isModelStorageRemoteConfigVisible() == true);
+
+    settingsUi.triggerSaveModelStorageForTesting();
+    EXPECT(emittedPatches.size() == 1);
+
+    auto parsedPatch = juce::JSON::parse(emittedPatches[0]);
+    EXPECT(parsedPatch.isObject());
+    auto* patchObj = parsedPatch.getDynamicObject();
+    EXPECT(patchObj != nullptr);
+    auto* updateObj = patchObj->getProperty("update_model_storage").getDynamicObject();
+    EXPECT(updateObj != nullptr);
+    EXPECT(updateObj->getProperty("models_dir").toString() == "E:\\ExternalGGUFs");
+    EXPECT(updateObj->getProperty("active_tier").toString() == "remote_http");
+    EXPECT(updateObj->getProperty("remote_endpoint").toString() == "http://10.0.0.12:8080/v1");
+    EXPECT(updateObj->getProperty("remote_model_id").toString() == "gemma-4-26b-it-q4");
+    EXPECT(settingsUi.getFeedbackBannerText().contains("remote_http"));
+
+    // 3. Switching back to local_26b hides remote inputs while preserving remote values on Save
+    settingsUi.setModelStorageInputsForTesting(
+        "E:\\ExternalGGUFs",
+        "local_26b",
+        "http://10.0.0.12:8080/v1",
+        "gemma-4-26b-it-q4");
+    EXPECT(settingsUi.isModelStorageRemoteConfigVisible() == false);
+
+    settingsUi.triggerSaveModelStorageForTesting();
+    EXPECT(emittedPatches.size() == 2);
+    auto parsedPatch2 = juce::JSON::parse(emittedPatches[1]);
+    EXPECT(parsedPatch2.isObject());
+    auto* updateObj2 = parsedPatch2.getDynamicObject()->getProperty("update_model_storage").getDynamicObject();
+    EXPECT(updateObj2 != nullptr);
+    EXPECT(updateObj2->getProperty("active_tier").toString() == "local_26b");
+    EXPECT(updateObj2->getProperty("remote_endpoint").toString() == "http://10.0.0.12:8080/v1");
+    EXPECT(updateObj2->getProperty("remote_model_id").toString() == "gemma-4-26b-it-q4");
+
+    // 4. Empty discovered_models & unknown VRAM render cleanly without crashing
+    const juce::String emptyStorageJson = R"json({
+        "provider_instances": [],
+        "model_storage": {
+            "models_dir": "",
+            "active_tier": "local_e4b",
+            "remote_endpoint": "",
+            "remote_model_id": "",
+            "total_local_models_mb": 0.0,
+            "vram_hint_mb": 0,
+            "discovered_models": [],
+            "tiers": []
+        },
+        "skills": [],
+        "knowledgebases": [],
+        "tools": [],
+        "telemetry": {"usage_tracking_local_enabled": true, "external_telemetry_opt_in": false},
+        "progressive_learning_enabled": true
+    })json";
+    settingsUi.updateSettingsJson(emptyStorageJson);
+    EXPECT(settingsUi.getModelStorageDiscoveredCount() == 0);
+    EXPECT(settingsUi.getModelStorageTierCount() == 3);
+    EXPECT(settingsUi.getModelStorageStatusSummary().contains("GPU VRAM: Unknown"));
+    EXPECT(settingsUi.getModelStorageDiscoveredSummary().contains("None in folder"));
+}
 } // namespace
 
 int main()
@@ -1824,6 +1959,7 @@ int main()
     testSlice11ConnectionContextSafeguardAndThreadHygiene();
     testP1ProvidersFallbackChunkingAndSettings();
     testP1HardeningDebounceConnectingAndFallbackReason();
+    testP2ModelStorageAndTiersUi();
 
     if (gFailures == 0)
     {

@@ -18,6 +18,7 @@ any protected monoliths or breaking the frozen ``ScorePlanV1`` JSON Schema:
 
 from __future__ import annotations
 
+import math
 import random
 import re
 from dataclasses import dataclass, field
@@ -790,29 +791,217 @@ def _enforce_max_polyphony(notes: List[PhraseNote], max_poly: Optional[int]) -> 
     return kept
 
 
+def _resolve_section_anchor_fallbacks(
+    arrangement: Arrangement,
+    ctx: ScorePlanExecutionContext,
+) -> Dict[int, int]:
+    """Ensure every section keeps at least one musical anchor (preventing all-silent sections).
+
+    Returns a mapping ``sec_idx -> track_spec.index`` ONLY for sections where
+    ``activation`` overrides would otherwise leave zero continuous anchor tracks
+    (``keys``/``pad``/``strings``/``bass``, or ``drums`` in rhythmic genres).
+    Valid per-track mutes are 100% preserved whenever another anchor track is active.
+    """
+    fallbacks: Dict[int, int] = {}
+    if not ctx.track_specs:
+        return fallbacks
+
+    # Priority order for a subtle breakdown/continuity anchor
+    preferred_anchor: Optional[TrackSpec] = (
+        next((s for s in ctx.track_specs if s.is_implicit_chord_bed), None)
+        or next((s for s in ctx.track_specs if s.role in ("pad", "strings", "keys")), None)
+        or next((s for s in ctx.track_specs if s.role == "bass"), None)
+        or next((s for s in ctx.track_specs if s.role == "drums"), None)
+    )
+    if preferred_anchor is None:
+        return fallbacks
+
+    rhythmic_drums_anchor = ctx.genre not in ("ambient", "cinematic")
+    for sec_idx, section in enumerate(arrangement.sections):
+        sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
+        sec_type = section.section_type.value
+        active_specs = [s for s in ctx.track_specs if s.is_active_in_section(sec_name, sec_type)]
+        has_anchor = any(
+            s.role in ("keys", "pad", "strings", "bass") or (s.role == "drums" and rhythmic_drums_anchor)
+            for s in active_specs
+        )
+        if not has_anchor:
+            fallbacks[sec_idx] = preferred_anchor.index
+    return fallbacks
+
+
+def _compose_soft_harmonic_anchor(
+    *,
+    clock: MasterGrooveClock,
+    section_start_tick: int,
+    section_start_bar: int,
+    bars: int,
+    bar_voicings: Sequence[List[int]],
+    channel: int,
+    rng: random.Random,
+    allowed_pcs: Optional[Sequence[int]] = None,
+) -> List[PhraseNote]:
+    """Compose a low-energy sustained chord bed to keep breakdowns/transitions alive."""
+    tpb = clock.ticks_per_beat
+    bar_ticks = clock.ticks_per_bar
+    dur_ticks = max(180, int(max(0.75, clock.beats_per_bar - 0.15) * tpb))
+    allowed_set = set(allowed_pcs) if allowed_pcs else None
+    notes: List[PhraseNote] = []
+
+    for b_off in range(bars):
+        abs_bar = section_start_bar + b_off
+        b_start = section_start_tick + b_off * bar_ticks
+        voicing = list(bar_voicings[min(b_off, len(bar_voicings) - 1)]) if bar_voicings else []
+        if allowed_set is not None and voicing:
+            q_voiced = [p for p in voicing if (p % 12) in allowed_set]
+            if not q_voiced:
+                q_voiced = [min((p for p in range(48, 72) if (p % 12) in allowed_set), default=voicing[0])]
+            voicing = q_voiced
+        if not voicing:
+            continue
+        st = clock.resolve_tick(b_start, 0.0, role="pad", jitter=False)
+        for v_i, pitch in enumerate(voicing):
+            vel = max(38, min(64, 52 - v_i * 2 + rng.randint(-2, 2)))
+            notes.append(
+                PhraseNote(
+                    pitch=pitch,
+                    start_tick=st,
+                    duration_ticks=dur_ticks,
+                    velocity=vel,
+                    channel=channel,
+                    bar_1based=abs_bar,
+                    beat_in_bar=0.0,
+                    is_accent=(v_i == 0),
+                    is_chord_change=(v_i == 0),
+                )
+            )
+    return notes
+
+
+def _compose_soft_bass_anchor(
+    *,
+    clock: MasterGrooveClock,
+    section_start_tick: int,
+    section_start_bar: int,
+    bars: int,
+    bar_root_pcs: Sequence[int],
+    octave: int,
+    channel: int,
+    rng: random.Random,
+) -> List[PhraseNote]:
+    """Compose a gentle sustained root pulse when bass is the sole available section anchor."""
+    tpb = clock.ticks_per_beat
+    bar_ticks = clock.ticks_per_bar
+    dur_ticks = max(240, int(max(0.75, clock.beats_per_bar - 0.25) * tpb))
+    notes: List[PhraseNote] = []
+    for b_off in range(bars):
+        abs_bar = section_start_bar + b_off
+        b_start = section_start_tick + b_off * bar_ticks
+        root_pc = bar_root_pcs[min(b_off, len(bar_root_pcs) - 1)] if bar_root_pcs else 0
+        pitch = max(36, min(55, (octave + 1) * 12 + root_pc))
+        st = clock.resolve_tick(b_start, 0.0, role="bass", jitter=False)
+        vel = max(48, min(68, 58 + rng.randint(-2, 2)))
+        notes.append(
+            PhraseNote(
+                pitch=pitch,
+                start_tick=st,
+                duration_ticks=dur_ticks,
+                velocity=vel,
+                channel=channel,
+                bar_1based=abs_bar,
+                beat_in_bar=0.0,
+                is_accent=True,
+                is_chord_change=True,
+            )
+        )
+    return notes
+
+
+def _compose_soft_drum_anchor(
+    *,
+    genre: str,
+    clock: MasterGrooveClock,
+    section_start_tick: int,
+    section_start_bar: int,
+    bars: int,
+    avoid_drums: Sequence[str],
+    rng: random.Random,
+) -> Tuple[List[PhraseNote], List[PhraseNote]]:
+    """Compose a soft minimal pulse when drums are the sole available section anchor."""
+    avoid = {_norm_token(d) for d in avoid_drums}
+    tpb = clock.ticks_per_beat
+    bar_ticks = clock.ticks_per_bar
+    ethio_mode = is_ethiopian_genre(genre)
+    kit: List[PhraseNote] = []
+    kebero: List[PhraseNote] = []
+    pulse_beats = [0.0, round(clock.beats_per_bar * 0.5, 2)]
+
+    for b_off in range(bars):
+        abs_bar = section_start_bar + b_off
+        b_start = section_start_tick + b_off * bar_ticks
+        for beat in pulse_beats:
+            if beat >= clock.beats_per_bar:
+                continue
+            if ethio_mode and "kebero" not in avoid:
+                st = clock.resolve_tick(b_start, beat, role="drums", limb="kebero_bass", jitter=False)
+                kebero.append(
+                    PhraseNote(
+                        pitch=63 if beat == 0.0 else 62,
+                        start_tick=st,
+                        duration_ticks=max(80, int(0.30 * tpb)),
+                        velocity=max(42, min(60, 52 + rng.randint(-2, 2))),
+                        channel=GM_DRUM_CHANNEL,
+                        bar_1based=abs_bar,
+                        beat_in_bar=beat,
+                        is_accent=(beat == 0.0),
+                    )
+                )
+            else:
+                pitch = 51 if "ride" not in avoid else (37 if "snare" not in avoid else 36)
+                limb = "ride" if pitch == 51 else ("snare" if pitch == 37 else "kick")
+                st = clock.resolve_tick(b_start, beat, role="drums", limb=limb, jitter=False)
+                kit.append(
+                    PhraseNote(
+                        pitch=pitch,
+                        start_tick=st,
+                        duration_ticks=max(80, int(0.30 * tpb)),
+                        velocity=max(38, min(58, 48 + rng.randint(-2, 2))),
+                        channel=GM_DRUM_CHANNEL,
+                        bar_1based=abs_bar,
+                        beat_in_bar=beat,
+                        is_accent=(beat == 0.0),
+                    )
+                )
+    return kit, kebero
+
+
 def _build_drum_tracks(
     spec: TrackSpec,
     arrangement: Arrangement,
     ctx: ScorePlanExecutionContext,
     clock: MasterGrooveClock,
     rng: random.Random,
+    *,
+    anchor_fallbacks: Optional[Dict[int, int]] = None,
 ) -> List[MidiTrack]:
     all_kit: List[PhraseNote] = []
     all_kebero: List[PhraseNote] = []
     bd_bars = [c.bar for c in ctx.cue_points if c.cue_type == "breakdown"]
+    fallbacks = anchor_fallbacks or {}
 
     bar_cursor = 1
     ethio_mode = is_ethiopian_genre(ctx.genre)
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
+        sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
         if spec.is_active_in_section(sec_name, sec_type):
             sec_energy = float(getattr(section.config, "energy_level", 0.7))
             if ethio_mode:
                 kit_sec, keb_sec = compose_ethio_drums(
                     genre=ctx.genre,
                     clock=clock,
-                    section_start_tick=section.start_tick,
+                    section_start_tick=sec_start_tick,
                     section_start_bar=bar_cursor,
                     bars=section.bars,
                     energy=sec_energy,
@@ -825,7 +1014,7 @@ def _build_drum_tracks(
                 kit_sec, keb_sec = compose_drum_section(
                     genre=ctx.genre,
                     clock=clock,
-                    section_start_tick=section.start_tick,
+                    section_start_tick=sec_start_tick,
                     section_start_bar=bar_cursor,
                     bars=section.bars,
                     energy=sec_energy,
@@ -836,13 +1025,25 @@ def _build_drum_tracks(
                 )
             all_kit.extend(kit_sec)
             all_kebero.extend(keb_sec)
+        elif fallbacks.get(sec_idx) == spec.index:
+            kit_sec, keb_sec = _compose_soft_drum_anchor(
+                genre=ctx.genre,
+                clock=clock,
+                section_start_tick=sec_start_tick,
+                section_start_bar=bar_cursor,
+                bars=section.bars,
+                avoid_drums=ctx.avoid_drums,
+                rng=rng,
+            )
+            all_kit.extend(kit_sec)
+            all_kebero.extend(keb_sec)
         bar_cursor += section.bars
 
     # Inject bar-aligned cue points (fill, build, drop) on the exact same MasterGrooveClock!
     # Skip Western drum-kit fills for ethiopian_traditional (zero Western kit).
     if ctx.genre != "ethiopian_traditional":
         for cue in ctx.cue_points:
-            bar_start = cue.tick
+            bar_start = (cue.bar - 1) * clock.ticks_per_bar
             if cue.cue_type == "fill":
                 fill_pitches = [38, 48, 45, 43, 38, 45, 43, 38]
                 for step_i, fp in enumerate(fill_pitches):
@@ -902,10 +1103,13 @@ def _build_bass_track(
     ctx: ScorePlanExecutionContext,
     clock: MasterGrooveClock,
     rng: random.Random,
+    *,
+    anchor_fallbacks: Optional[Dict[int, int]] = None,
 ) -> MidiTrack:
     octave = max(1, min(3, spec.octave if spec.octave is not None else 2))
     bd_bars = [c.bar for c in ctx.cue_points if c.cue_type == "breakdown"]
     drop_bars = [c.bar for c in ctx.cue_points if c.cue_type == "drop"]
+    fallbacks = anchor_fallbacks or {}
     raw_notes: List[PhraseNote] = []
 
     bar_cursor = 1
@@ -914,6 +1118,7 @@ def _build_bass_track(
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
+        sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
         if spec.is_active_in_section(sec_name, sec_type):
             if ethio_mode and active_qenet:
                 bar_root_pcs = [ctx.chord_for_bar(bar_cursor + b_off).bass_pc for b_off in range(section.bars)]
@@ -923,7 +1128,7 @@ def _build_bass_track(
                         key=ctx.key,
                         qenet=active_qenet,
                         clock=clock,
-                        section_start_tick=section.start_tick,
+                        section_start_tick=sec_start_tick,
                         section_start_bar=bar_cursor,
                         bars=section.bars,
                         bar_root_pcs=bar_root_pcs,
@@ -943,7 +1148,7 @@ def _build_bass_track(
                     compose_bass_section(
                         genre=ctx.genre,
                         clock=clock,
-                        section_start_tick=section.start_tick,
+                        section_start_tick=sec_start_tick,
                         section_start_bar=bar_cursor,
                         bars=section.bars,
                         bar_roots_and_thirds=bar_triads,
@@ -956,6 +1161,20 @@ def _build_bass_track(
                         rng=rng,
                     )
                 )
+        elif fallbacks.get(sec_idx) == spec.index:
+            bar_root_pcs = [ctx.chord_for_bar(bar_cursor + b_off).bass_pc for b_off in range(section.bars)]
+            raw_notes.extend(
+                _compose_soft_bass_anchor(
+                    clock=clock,
+                    section_start_tick=sec_start_tick,
+                    section_start_bar=bar_cursor,
+                    bars=section.bars,
+                    bar_root_pcs=bar_root_pcs,
+                    octave=octave,
+                    channel=spec.midi_channel,
+                    rng=rng,
+                )
+            )
         bar_cursor += section.bars
 
     allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet) if (ethio_mode and active_qenet) else None
@@ -984,6 +1203,8 @@ def _build_harmonic_track(
     ctx: ScorePlanExecutionContext,
     clock: MasterGrooveClock,
     rng: random.Random,
+    *,
+    anchor_fallbacks: Optional[Dict[int, int]] = None,
 ) -> MidiTrack:
     octave = max(3, min(5, spec.octave if spec.octave is not None else 3))
     inst_tok = _norm_token(spec.instrument)
@@ -992,6 +1213,7 @@ def _build_harmonic_track(
     is_ostinato = any(k in inst_tok for k in ("krar", "begena", "harp", "banjo", "sitar")) or (
         ctx.genre in ("ethio_jazz", "ethiopian_traditional", "eskista") and "guitar" in inst_tok
     )
+    fallbacks = anchor_fallbacks or {}
 
     # Voice-lead the ENTIRE song's chord sequence continuously via HarmonicBrain!
     all_symbols = [ctx.chord_for_bar(b).symbol for b in range(1, ctx.total_bars + 1)]
@@ -1008,10 +1230,13 @@ def _build_harmonic_track(
     ethio_mode = is_ethiopian_genre(ctx.genre)
     active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
     is_ethio_lyre = "krar" in inst_tok or "begena" in inst_tok
+    allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet) if (ethio_mode and active_qenet and is_ethio_lyre) else None
 
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
+        sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
+        sec_voicings = all_voicings[bar_cursor - 1 : bar_cursor - 1 + section.bars]
         if spec.is_active_in_section(sec_name, sec_type):
             sec_energy = float(getattr(section.config, "energy_level", 0.65))
             if ethio_mode and active_qenet and is_ethio_lyre:
@@ -1021,7 +1246,7 @@ def _build_harmonic_track(
                         key=ctx.key,
                         qenet=active_qenet,
                         clock=clock,
-                        section_start_tick=section.start_tick,
+                        section_start_tick=sec_start_tick,
                         section_start_bar=bar_cursor,
                         bars=section.bars,
                         energy=sec_energy,
@@ -1030,11 +1255,10 @@ def _build_harmonic_track(
                     )
                 )
             elif ethio_mode:
-                sec_voicings = all_voicings[bar_cursor - 1 : bar_cursor - 1 + section.bars]
                 raw_notes.extend(
                     compose_ethio_keys_bed(
                         clock=clock,
-                        section_start_tick=section.start_tick,
+                        section_start_tick=sec_start_tick,
                         section_start_bar=bar_cursor,
                         bars=section.bars,
                         bar_voicings=sec_voicings,
@@ -1044,13 +1268,12 @@ def _build_harmonic_track(
                     )
                 )
             else:
-                sec_voicings = all_voicings[bar_cursor - 1 : bar_cursor - 1 + section.bars]
                 raw_notes.extend(
                     compose_harmony_section(
                         genre=ctx.genre,
                         role=spec.role,
                         clock=clock,
-                        section_start_tick=section.start_tick,
+                        section_start_tick=sec_start_tick,
                         section_start_bar=bar_cursor,
                         bars=section.bars,
                         bar_voicings=sec_voicings,
@@ -1063,10 +1286,22 @@ def _build_harmonic_track(
                         is_pfunk_skank=is_pfunk_skank,
                     )
                 )
+        elif fallbacks.get(sec_idx) == spec.index:
+            raw_notes.extend(
+                _compose_soft_harmonic_anchor(
+                    clock=clock,
+                    section_start_tick=sec_start_tick,
+                    section_start_bar=bar_cursor,
+                    bars=section.bars,
+                    bar_voicings=sec_voicings,
+                    channel=spec.midi_channel,
+                    rng=rng,
+                    allowed_pcs=allowed_pcs,
+                )
+            )
         bar_cursor += section.bars
 
     raw_notes = _enforce_max_polyphony(raw_notes, ctx.max_polyphony)
-    allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet) if (ethio_mode and active_qenet and is_ethio_lyre) else None
     translated, cc_events = translate_and_express(
         raw_notes,
         role=spec.role,
@@ -1112,6 +1347,7 @@ def _build_lead_track(
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
+        sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
         if spec.is_active_in_section(sec_name, sec_type):
             sec_energy = float(getattr(section.config, "energy_level", 0.65))
             if ethio_mode and active_qenet and is_ethio_lyre:
@@ -1121,7 +1357,7 @@ def _build_lead_track(
                         key=ctx.key,
                         qenet=active_qenet,
                         clock=clock,
-                        section_start_tick=section.start_tick,
+                        section_start_tick=sec_start_tick,
                         section_start_bar=bar_cursor,
                         bars=section.bars,
                         energy=sec_energy,
@@ -1136,7 +1372,7 @@ def _build_lead_track(
                         key=ctx.key,
                         qenet=active_qenet,
                         clock=clock,
-                        section_start_tick=section.start_tick,
+                        section_start_tick=sec_start_tick,
                         section_start_bar=bar_cursor,
                         bars=section.bars,
                         octave=octave,
@@ -1157,7 +1393,7 @@ def _build_lead_track(
                         key=ctx.key,
                         mode=ctx.mode,
                         clock=clock,
-                        section_start_tick=section.start_tick,
+                        section_start_tick=sec_start_tick,
                         section_start_bar=bar_cursor,
                         bars=section.bars,
                         bar_chord_pcs=bar_pcs,
@@ -1194,6 +1430,361 @@ def _build_lead_track(
     )
 
 
+# =============================================================================
+# REUSABLE MIDI CONTINUITY & DEAD-AIR VERIFIER
+# =============================================================================
+
+@dataclass(frozen=True)
+class SilentGap:
+    """Full-ensemble silent span measured in quarter-note beats."""
+
+    start_beat: float
+    end_beat: float
+    duration_beats: float
+    start_bar: int
+    end_bar: int
+
+
+@dataclass(frozen=True)
+class BarContinuityMetrics:
+    """Per-bar active ensemble note coverage metrics."""
+
+    bar: int
+    start_beat: float
+    end_beat: float
+    active_tracks: int
+    note_onsets: int
+    covered_beats: float
+    coverage_ratio: float
+
+
+@dataclass(frozen=True)
+class MidiContinuityReport:
+    """Full-ensemble continuity & dead-air audit report for any ``mido.MidiFile``."""
+
+    ticks_per_beat: int
+    time_signature: Tuple[int, int]
+    beats_per_bar: float
+    total_bars: int
+    total_beats: float
+    musical_tracks: int
+    per_bar: List[BarContinuityMetrics]
+    silent_gaps: List[SilentGap]
+    max_silent_gap_beats: float
+    empty_bars: List[int]
+    passed: bool
+
+
+def _merge_intervals(intervals: Sequence[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals, key=lambda iv: (iv[0], iv[1]))
+    merged: List[List[float]] = [[ordered[0][0], ordered[0][1]]]
+    for s, e in ordered[1:]:
+        if s <= merged[-1][1] + 1e-6:
+            if e > merged[-1][1]:
+                merged[-1][1] = e
+        else:
+            merged.append([s, e])
+    return [(s, e) for s, e in merged]
+
+
+def audit_midi_continuity(
+    mid: MidiFile,
+    *,
+    max_allowed_gap_beats: float = 2.5,
+    expected_bars: Optional[int] = None,
+    time_signature: Optional[Tuple[int, int]] = None,
+) -> MidiContinuityReport:
+    """Audit per-bar active note coverage and full-ensemble dead-air gaps in a MIDI file.
+
+    Measures the union of sounding note intervals across all musical tracks so that
+    intentional call-and-response rests on individual lead instruments are preserved
+    while unintended full-ensemble silence (> ``max_allowed_gap_beats``) is flagged.
+    """
+    tpb = int(mid.ticks_per_beat or TICKS_PER_BEAT)
+    resolved_ts: Tuple[int, int] = time_signature or (4, 4)
+    if time_signature is None:
+        for tr in mid.tracks:
+            found_ts = False
+            for msg in tr:
+                if getattr(msg, "is_meta", False) and getattr(msg, "type", "") == "time_signature":
+                    num = max(1, int(getattr(msg, "numerator", 4)))
+                    den = max(1, int(getattr(msg, "denominator", 4)))
+                    resolved_ts = (num, den)
+                    found_ts = True
+                    break
+            if found_ts:
+                break
+
+    beats_per_bar = float(resolved_ts[0]) * (4.0 / float(max(1, resolved_ts[1])))
+    track_intervals: List[List[Tuple[float, float]]] = []
+    all_intervals: List[Tuple[float, float]] = []
+    last_note_end_beat = 0.0
+
+    for tr in mid.tracks:
+        cur_tick = 0
+        active: Dict[Tuple[int, int], int] = {}
+        ivs: List[Tuple[float, float]] = []
+        for msg in tr:
+            cur_tick += int(getattr(msg, "time", 0))
+            if getattr(msg, "is_meta", False):
+                continue
+            mtype = getattr(msg, "type", "")
+            if mtype == "note_on" and int(getattr(msg, "velocity", 0)) > 0:
+                key = (int(getattr(msg, "channel", 0)), int(getattr(msg, "note", 0)))
+                prev_start = active.pop(key, None)
+                if prev_start is not None:
+                    end_t = max(prev_start + 1, cur_tick)
+                    ivs.append((prev_start / float(tpb), end_t / float(tpb)))
+                active[key] = cur_tick
+            elif mtype == "note_off" or (mtype == "note_on" and int(getattr(msg, "velocity", 0)) == 0):
+                key = (int(getattr(msg, "channel", 0)), int(getattr(msg, "note", 0)))
+                start_t = active.pop(key, None)
+                if start_t is not None:
+                    end_t = max(start_t + 1, cur_tick)
+                    ivs.append((start_t / float(tpb), end_t / float(tpb)))
+        # Close any dangling notes cleanly at track end
+        for start_t in active.values():
+            end_t = max(start_t + 1, cur_tick)
+            ivs.append((start_t / float(tpb), end_t / float(tpb)))
+        if ivs:
+            track_intervals.append(ivs)
+            all_intervals.extend(ivs)
+            tr_end = max(e for _, e in ivs)
+            if tr_end > last_note_end_beat:
+                last_note_end_beat = tr_end
+
+    if expected_bars is not None:
+        total_bars = max(1, int(expected_bars))
+        total_beats = total_bars * beats_per_bar
+    elif last_note_end_beat > 0.0:
+        total_bars = max(1, int(math.ceil((last_note_end_beat - 1e-6) / beats_per_bar)))
+        total_beats = last_note_end_beat
+    else:
+        total_bars = 1
+        total_beats = beats_per_bar
+
+    merged = _merge_intervals(all_intervals)
+    raw_gaps: List[Tuple[float, float]] = []
+    if not merged:
+        raw_gaps.append((0.0, total_beats))
+    else:
+        if merged[0][0] > 1e-4:
+            raw_gaps.append((0.0, merged[0][0]))
+        for (_, prev_end), (next_start, _) in zip(merged, merged[1:]):
+            if next_start - prev_end > 1e-4:
+                raw_gaps.append((prev_end, next_start))
+        if expected_bars is not None and total_beats - merged[-1][1] > 1e-4:
+            raw_gaps.append((merged[-1][1], total_beats))
+
+    silent_gaps: List[SilentGap] = []
+    max_gap = 0.0
+    for g_start, g_end in raw_gaps:
+        dur = max(0.0, g_end - g_start)
+        if dur > max_gap:
+            max_gap = dur
+        if dur >= 0.25:
+            s_bar = max(1, min(total_bars, int(g_start // beats_per_bar) + 1))
+            e_bar = max(1, min(total_bars, int(max(0.0, g_end - 1e-6) // beats_per_bar) + 1))
+            silent_gaps.append(
+                SilentGap(
+                    start_beat=round(g_start, 4),
+                    end_beat=round(g_end, 4),
+                    duration_beats=round(dur, 4),
+                    start_bar=s_bar,
+                    end_bar=e_bar,
+                )
+            )
+
+    per_bar: List[BarContinuityMetrics] = []
+    empty_bars: List[int] = []
+    for b_idx in range(total_bars):
+        b0 = b_idx * beats_per_bar
+        b1 = (b_idx + 1) * beats_per_bar
+        bar_num = b_idx + 1
+        active_tr = 0
+        onsets = 0
+        for ivs in track_intervals:
+            tr_sounding = False
+            for s, e in ivs:
+                if b0 <= s < b1:
+                    onsets += 1
+                if e > b0 + 1e-6 and s < b1 - 1e-6:
+                    tr_sounding = True
+            if tr_sounding:
+                active_tr += 1
+
+        covered = 0.0
+        for s, e in merged:
+            if e <= b0:
+                continue
+            if s >= b1:
+                break
+            covered += max(0.0, min(b1, e) - max(b0, s))
+        ratio = min(1.0, covered / max(1e-6, beats_per_bar))
+        if covered <= 1e-4:
+            empty_bars.append(bar_num)
+        per_bar.append(
+            BarContinuityMetrics(
+                bar=bar_num,
+                start_beat=round(b0, 4),
+                end_beat=round(b1, 4),
+                active_tracks=active_tr,
+                note_onsets=onsets,
+                covered_beats=round(covered, 4),
+                coverage_ratio=round(ratio, 4),
+            )
+        )
+
+    passed = (
+        len(track_intervals) > 0
+        and max_gap <= float(max_allowed_gap_beats)
+        and len(empty_bars) == 0
+    )
+    return MidiContinuityReport(
+        ticks_per_beat=tpb,
+        time_signature=resolved_ts,
+        beats_per_bar=beats_per_bar,
+        total_bars=total_bars,
+        total_beats=round(total_beats, 4),
+        musical_tracks=len(track_intervals),
+        per_bar=per_bar,
+        silent_gaps=silent_gaps,
+        max_silent_gap_beats=round(max_gap, 4),
+        empty_bars=empty_bars,
+        passed=passed,
+    )
+
+
+def _ensure_ensemble_continuity(
+    mid: MidiFile,
+    ctx: ScorePlanExecutionContext,
+    clock: MasterGrooveClock,
+    *,
+    max_gap_beats: float = 2.0,
+) -> MidiFile:
+    """Post-composition dead-air guard: bridge any unintended full-ensemble silent gap.
+
+    Only engages when ``audit_midi_continuity`` detects a full-ensemble gap exceeding
+    ``max_gap_beats`` or an completely silent bar. Never touches active sections or
+    individual lead call-and-response rests while the rhythm/harmonic bed is playing.
+    """
+    report = audit_midi_continuity(
+        mid,
+        max_allowed_gap_beats=max_gap_beats,
+        expected_bars=ctx.total_bars,
+        time_signature=ctx.time_signature,
+    )
+    if report.passed:
+        return mid
+
+    gaps_to_fill: List[Tuple[float, float]] = [
+        (g.start_beat, g.end_beat)
+        for g in report.silent_gaps
+        if g.duration_beats > max_gap_beats
+    ]
+    for bar_num in report.empty_bars:
+        b0 = (bar_num - 1) * clock.beats_per_bar
+        b1 = bar_num * clock.beats_per_bar
+        if not any(s <= b0 + 1e-4 and e >= b1 - 1e-4 for s, e in gaps_to_fill):
+            gaps_to_fill.append((b0, b1))
+
+    if not gaps_to_fill:
+        return mid
+
+    merged_gaps = _merge_intervals(gaps_to_fill)
+    all_symbols = [ctx.chord_for_bar(b).symbol for b in range(1, ctx.total_bars + 1)]
+    all_voicings = voice_lead_chord_sequence(
+        all_symbols,
+        key=ctx.key,
+        genre=ctx.genre,
+        octave=3,
+        max_polyphony=ctx.max_polyphony,
+    )
+
+    ethio_mode = is_ethiopian_genre(ctx.genre)
+    active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
+    allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet) if (ethio_mode and active_qenet) else None
+    allowed_set = set(allowed_pcs) if allowed_pcs else None
+
+    used_channels = {s.midi_channel for s in ctx.track_specs} | {GM_DRUM_CHANNEL}
+    free_channel = next((ch for ch in range(16) if ch not in used_channels), 15)
+
+    bed_inst, bed_prog = _IMPLICIT_CHORD_INSTRUMENT_BY_GENRE.get(ctx.genre, ("rhodes", 4))
+    if _is_instrument_avoided(bed_inst, ctx.avoid_instruments):
+        bed_inst, bed_prog = ("warm_pad", 89)
+        if _is_instrument_avoided(bed_inst, ctx.avoid_instruments):
+            bed_inst, bed_prog = ("piano", 0)
+
+    tpb = clock.ticks_per_beat
+    anchor_notes: List[PhraseNote] = []
+
+    for g_start, g_end in merged_gaps:
+        start_bar = max(1, int(g_start // clock.beats_per_bar) + 1)
+        end_bar = min(ctx.total_bars, int(max(0.0, g_end - 1e-6) // clock.beats_per_bar) + 1)
+        for bar_num in range(start_bar, end_bar + 1):
+            b0 = (bar_num - 1) * clock.beats_per_bar
+            b1 = bar_num * clock.beats_per_bar
+            seg_s = max(g_start, b0)
+            seg_e = min(g_end, b1)
+            dur_b = seg_e - seg_s
+            if dur_b < 0.25:
+                continue
+            voicing = list(all_voicings[min(bar_num - 1, len(all_voicings) - 1)])
+            if allowed_set is not None:
+                voicing = [p for p in voicing if (p % 12) in allowed_set]
+                if not voicing:
+                    voicing = [min((p for p in range(48, 72) if (p % 12) in allowed_set), default=60)]
+            if ctx.max_polyphony is not None and ctx.max_polyphony > 0:
+                voicing = voicing[: ctx.max_polyphony]
+            if not voicing:
+                continue
+
+            beat_in_bar = max(0.0, seg_s - b0)
+            start_tick = int(round(seg_s * tpb))
+            dur_ticks = max(180, int(round(max(0.35, dur_b - 0.12) * tpb)))
+            for v_i, pitch in enumerate(voicing):
+                anchor_notes.append(
+                    PhraseNote(
+                        pitch=pitch,
+                        start_tick=start_tick,
+                        duration_ticks=dur_ticks,
+                        velocity=max(40, min(60, 52 - v_i * 2)),
+                        channel=free_channel,
+                        bar_1based=bar_num,
+                        beat_in_bar=beat_in_bar,
+                        is_accent=(v_i == 0),
+                        is_chord_change=(v_i == 0),
+                    )
+                )
+
+    if not anchor_notes:
+        return mid
+
+    anchor_notes = _enforce_max_polyphony(anchor_notes, ctx.max_polyphony)
+    translated, cc_events = translate_and_express(
+        anchor_notes,
+        role="pad",
+        instrument=bed_inst,
+        gm_program=bed_prog,
+        genre=ctx.genre,
+        bpm=ctx.bpm,
+        channel=free_channel,
+        allowed_pitch_classes=allowed_pcs,
+    )
+    mid.tracks.append(
+        build_expressive_midi_track(
+            translated,
+            cc_events,
+            track_name=f"Keys: {bed_inst} [continuity_anchor]",
+            channel=free_channel,
+            program=bed_prog,
+        )
+    )
+    return mid
+
+
 def generate_score_plan_midi(
     arrangement: Arrangement,
     parsed: ParsedPrompt,
@@ -1225,6 +1816,8 @@ def generate_score_plan_midi(
     )
     mid.tracks.append(meta)
 
+    anchor_fallbacks = _resolve_section_anchor_fallbacks(arrangement, ctx)
+
     # Don't let an Ethiopian krar/begena tagged role="lead" consume a melodic horn call/response slot
     def _is_lyre_spec(s: TrackSpec) -> bool:
         tok = _norm_token(s.instrument)
@@ -1235,12 +1828,18 @@ def generate_score_plan_midi(
 
     for spec in ctx.track_specs:
         if spec.role == "drums":
-            for d_trk in _build_drum_tracks(spec, arrangement, ctx, clock, rng):
+            for d_trk in _build_drum_tracks(
+                spec, arrangement, ctx, clock, rng, anchor_fallbacks=anchor_fallbacks
+            ):
                 mid.tracks.append(d_trk)
         elif spec.role == "bass":
-            mid.tracks.append(_build_bass_track(spec, arrangement, ctx, clock, rng))
+            mid.tracks.append(
+                _build_bass_track(spec, arrangement, ctx, clock, rng, anchor_fallbacks=anchor_fallbacks)
+            )
         elif spec.role in ("keys", "pad", "strings"):
-            mid.tracks.append(_build_harmonic_track(spec, arrangement, ctx, clock, rng))
+            mid.tracks.append(
+                _build_harmonic_track(spec, arrangement, ctx, clock, rng, anchor_fallbacks=anchor_fallbacks)
+            )
         elif spec.role == "lead":
             is_lyre = _is_lyre_spec(spec)
             mid.tracks.append(
@@ -1260,7 +1859,8 @@ def generate_score_plan_midi(
             fx_notes: List[PhraseNote] = []
             for cue in ctx.cue_points:
                 if cue.cue_type == "drop":
-                    st = clock.resolve_tick(cue.tick, 0.0, role="drums", jitter=False)
+                    bar_start = (cue.bar - 1) * clock.ticks_per_bar
+                    st = clock.resolve_tick(bar_start, 0.0, role="drums", jitter=False)
                     fx_notes.append(PhraseNote(49, st, TICKS_PER_BEAT, int(84 * cue.intensity), GM_DRUM_CHANNEL, cue.bar, 0.0))
             if fx_notes:
                 mid.tracks.append(
@@ -1269,7 +1869,7 @@ def generate_score_plan_midi(
                     )
                 )
 
-    return mid
+    return _ensure_ensemble_continuity(mid, ctx, clock, max_gap_beats=2.0)
 
 
 __all__ = [
@@ -1277,8 +1877,12 @@ __all__ = [
     "TrackSpec",
     "CuePointSpec",
     "ScorePlanExecutionContext",
+    "SilentGap",
+    "BarContinuityMetrics",
+    "MidiContinuityReport",
     "parse_chord_symbol",
     "voice_chord",
     "build_arrangement_from_plan",
+    "audit_midi_continuity",
     "generate_score_plan_midi",
 ]

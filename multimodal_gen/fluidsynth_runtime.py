@@ -54,34 +54,39 @@ def resolve_fluidsynth_executable() -> Optional[str]:
     """Resolve the FluidSynth executable to an absolute path, or None if unavailable.
 
     Search order:
-    1) MUSE_FLUIDSYNTH_EXE override
-    2) system PATH (fluidsynth / fluidsynth.exe)
-    3) workspace-local tools fallback: ../tools/fluidsynth*/bin/fluidsynth.exe
-    4) repo-local fallback: tools/**/bin/fluidsynth.exe
+    1) Explicit env override: APOLLO_FLUIDSYNTH_EXE or MUSE_FLUIDSYNTH_EXE
+    2) Repo-local tools/: <repo_root>/tools/**/bin/fluidsynth(.exe)
+    3) System PATH (fluidsynth / fluidsynth.exe)
+    4) Workspace-local sibling tools fallback: ../tools/fluidsynth*/bin/fluidsynth(.exe)
     """
-    env_override = _resolve_explicit_override(os.environ.get("MUSE_FLUIDSYNTH_EXE", ""))
-    if env_override:
-        return env_override
+    for env_var in ("APOLLO_FLUIDSYNTH_EXE", "MUSE_FLUIDSYNTH_EXE"):
+        env_override = _resolve_explicit_override(os.environ.get(env_var, ""))
+        if env_override:
+            return env_override
+
+    repo_root = _get_repo_root()
+    exe_names = ("fluidsynth.exe", "fluidsynth") if os.name == "nt" else ("fluidsynth", "fluidsynth.exe")
+
+    repo_tools_root = repo_root / "tools"
+    if repo_tools_root.exists():
+        for exe_name in exe_names:
+            for candidate in sorted(repo_tools_root.glob(f"**/bin/{exe_name}"), reverse=True):
+                resolved = _normalize_candidate_path(candidate)
+                if resolved:
+                    return resolved
 
     for command_name in ("fluidsynth", "fluidsynth.exe"):
         which_match = shutil.which(command_name)
         if which_match:
             return str(Path(which_match).resolve())
 
-    repo_root = _get_repo_root()
     workspace_tools_root = repo_root.parent / "tools"
     if workspace_tools_root.exists():
-        for candidate in sorted(workspace_tools_root.glob("fluidsynth*/bin/fluidsynth.exe")):
-            resolved = _normalize_candidate_path(candidate)
-            if resolved:
-                return resolved
-
-    repo_tools_root = repo_root / "tools"
-    if repo_tools_root.exists():
-        for candidate in sorted(repo_tools_root.glob("**/bin/fluidsynth.exe")):
-            resolved = _normalize_candidate_path(candidate)
-            if resolved:
-                return resolved
+        for exe_name in exe_names:
+            for candidate in sorted(workspace_tools_root.glob(f"fluidsynth*/bin/{exe_name}"), reverse=True):
+                resolved = _normalize_candidate_path(candidate)
+                if resolved:
+                    return resolved
 
     return None
 

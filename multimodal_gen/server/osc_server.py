@@ -8,6 +8,8 @@ Handles incoming OSC messages and dispatches responses.
 from __future__ import annotations
 
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import re
 import signal
 import sys
@@ -119,6 +121,9 @@ class MusicGenOSCServer:
         self._running = False
         self._server_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._log_lock = threading.Lock()
+        self._file_log_handler: Optional[RotatingFileHandler] = None
+        self._file_log_path: Optional[Path] = None
         self._current_request_id: Optional[str] = None  # Track current request for correlation
         self._current_fx_chain: Dict[str, Any] = {}     # FX chain configuration for render parity
         # Phase 5.2: persisted control overrides (merged into /generate + /regenerate)
@@ -267,6 +272,7 @@ class MusicGenOSCServer:
             self._server.shutdown()
         
         self._log("Server stopped.")
+        self.close_log_handler()
     
     def is_running(self) -> bool:
         """Check if server is running."""
@@ -2409,6 +2415,11 @@ class MusicGenOSCServer:
 
             bridge = get_agent_bridge()
             updated = bridge.update_settings(patch)
+            if isinstance(patch, dict) and ("update_model_storage" in patch or "model_storage" in patch):
+                if self._gen_worker is not None:
+                    planner = getattr(self._gen_worker, "_neural_planner", None)
+                    if planner is not None and hasattr(planner, "apply_model_storage"):
+                        planner.apply_model_storage(bridge.settings_store.get().model_storage)
             self._send_agent_json(OSCAddresses.AGENT_SETTINGS_RESPONSE, updated)
             self._send_agent_json(
                 OSCAddresses.AGENT_PROVIDERS_RESPONSE,
@@ -2668,6 +2679,61 @@ class MusicGenOSCServer:
     # Utilities
     # =========================================================================
     
+    def _ensure_file_log_handler_locked(self) -> Optional[RotatingFileHandler]:
+        """Lazily open a bounded UTF-8 RotatingFileHandler for ``self.config.log_file``."""
+        raw_log_file = str(self.config.log_file or "").strip()
+        if not raw_log_file:
+            if self._file_log_handler is not None:
+                try:
+                    self._file_log_handler.close()
+                except Exception:
+                    pass
+                self._file_log_handler = None
+                self._file_log_path = None
+            return None
+
+        target_path = Path(raw_log_file)
+        if self._file_log_handler is not None and self._file_log_path == target_path:
+            return self._file_log_handler
+
+        if self._file_log_handler is not None:
+            try:
+                self._file_log_handler.close()
+            except Exception:
+                pass
+            self._file_log_handler = None
+            self._file_log_path = None
+
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        max_bytes = max(64, int(getattr(self.config, "log_max_bytes", 5 * 1024 * 1024) or (5 * 1024 * 1024)))
+        backup_count = max(0, int(getattr(self.config, "log_backup_count", 3)))
+        handler = RotatingFileHandler(
+            str(target_path),
+            mode="a",
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+            delay=False,
+        )
+        handler.terminator = ""
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        self._file_log_handler = handler
+        self._file_log_path = target_path
+        return handler
+
+    def close_log_handler(self) -> None:
+        """Flush and close the active rotating file log handler, if any."""
+        with self._log_lock:
+            handler = self._file_log_handler
+            self._file_log_handler = None
+            self._file_log_path = None
+            if handler is not None:
+                try:
+                    handler.flush()
+                    handler.close()
+                except Exception:
+                    pass
+
     def _log(self, message: str, end: str = "\n"):
         """Log a message if verbose mode is enabled or it's important."""
         # Always log important messages (errors, status changes)
@@ -2676,15 +2742,23 @@ class MusicGenOSCServer:
         if self.config.verbose or important:
             print(message, end=end, flush=True)
 
-        # Always append to a log file if configured (helps when embedded in a GUI app).
+        # Always write to a bounded rotating log file if configured (helps when embedded in a GUI app).
         if self.config.log_file:
             try:
-                from pathlib import Path
-
-                log_path = Path(self.config.log_file)
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                with log_path.open("a", encoding="utf-8") as f:
-                    f.write(f"{message}{end if end != '' else ''}")
+                text = f"{message}{end if end != '' else ''}"
+                with self._log_lock:
+                    handler = self._ensure_file_log_handler_locked()
+                    if handler is not None:
+                        record = logging.LogRecord(
+                            name="apollo.osc_server",
+                            level=logging.INFO,
+                            pathname=__file__,
+                            lineno=0,
+                            msg=text,
+                            args=(),
+                            exc_info=None,
+                        )
+                        handler.emit(record)
             except Exception:
                 pass
     
