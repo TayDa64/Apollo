@@ -682,6 +682,7 @@ struct AgentChatReply
     juce::StringArray toolNotes;
     std::vector<ToolActivityItem> toolActivities;
     std::vector<AgentActionCardData> actionCards;
+    std::vector<DawActionSpec> dawActions;
     bool hasUsage = false;
     TokenUsageInfo usage;
     juce::StringArray memoryApplied;
@@ -733,6 +734,11 @@ struct AgentChatReply
             {
                 for (const auto& item : *cardArr)
                     r.actionCards.push_back(AgentActionCardData::fromVar(item));
+            }
+            if (auto* dawArr = obj->getProperty("daw_actions").getArray())
+            {
+                for (const auto& item : *dawArr)
+                    r.dawActions.push_back(DawActionSpec::fromVar(item));
             }
             if (auto usageVar = obj->getProperty("usage"); usageVar.isObject())
             {

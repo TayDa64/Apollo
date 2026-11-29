@@ -128,6 +128,8 @@ public:
     void agentProviderKeyDeleteRequested(const juce::String& providerId) override;
     void agentRegistryGetRequested() override;
     void agentApplyParametersRequested(int bpm, const juce::String& genre, bool undoable) override;
+    void agentApplyDawActionsRequested(const std::vector<DawActionSpec>& actions,
+                                       const juce::String& transactionName) override;
     void agentUndoRequested() override;
     void sidebarCollapseToggled(bool collapsed) override;
     

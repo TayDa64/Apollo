@@ -59,6 +59,49 @@ inline juce::String agencyModeToDisplayName(AgencyMode mode)
 }
 
 //==============================================================================
+struct DawActionSpec
+{
+    juce::String actionId;
+    juce::String toolName;
+    juce::String category; // transport | mixer | fx | midi
+    juce::String target;
+    juce::String summary;
+    juce::var params;      // JSON object
+
+    static DawActionSpec fromVar(const juce::var& v)
+    {
+        DawActionSpec spec;
+        if (auto* obj = v.getDynamicObject())
+        {
+            spec.actionId = obj->getProperty("action_id").toString();
+            spec.toolName = obj->getProperty("tool_name").toString().trim().toLowerCase();
+            spec.category = obj->getProperty("category").toString().trim().toLowerCase();
+            spec.target = obj->getProperty("target").toString();
+            spec.summary = obj->getProperty("summary").toString();
+            auto p = obj->getProperty("params");
+            if (p.isObject())
+                spec.params = p;
+        }
+        return spec;
+    }
+
+    juce::var toVar() const
+    {
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        obj->setProperty("action_id", actionId);
+        obj->setProperty("tool_name", toolName);
+        obj->setProperty("category", category);
+        obj->setProperty("target", target);
+        obj->setProperty("summary", summary);
+        if (params.isObject())
+            obj->setProperty("params", params);
+        else
+            obj->setProperty("params", juce::var(new juce::DynamicObject()));
+        return juce::var(obj.get());
+    }
+};
+
+//==============================================================================
 struct SessionContextSnapshot
 {
     bool attached = true;
@@ -72,6 +115,7 @@ struct SessionContextSnapshot
     juce::String selectedClip;
     juce::String activeBrowserUrl;
     juce::String projectName;
+    juce::var dawState; // Optional structured Slice 2 DAW state snapshot
 
     juce::var toJsonVar() const
     {
@@ -93,6 +137,8 @@ struct SessionContextSnapshot
             if (t.isNotEmpty())
                 tracksArr.add(t);
         obj->setProperty("tracks", tracksArr);
+        if (dawState.isObject())
+            obj->setProperty("daw_state", dawState);
         return juce::var(obj.get());
     }
 

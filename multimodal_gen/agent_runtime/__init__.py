@@ -67,6 +67,19 @@ from .acp_client import (
     resolve_acp_command,
 )
 from .modules import AgentModuleRegistry
+from .daw_tools import (
+    DAW_TOOL_SPECS,
+    DESTRUCTIVE_DAW_TOOLS,
+    MAX_DAW_ACTIONS_PER_TURN,
+    DawToolSpec,
+    build_daw_action_card,
+    build_daw_tools_prompt_instructions,
+    extract_and_strip_daw_actions,
+    format_daw_state_for_prompt,
+    infer_offline_daw_actions,
+    is_song_generation_request,
+    validate_daw_actions,
+)
 
 __all__ = [
     "AGENT_RUNTIME_SCHEMA_VERSION",
@@ -121,4 +134,15 @@ __all__ = [
     "normalize_acp_auth_methods",
     "resolve_acp_command",
     "AgentModuleRegistry",
+    "DAW_TOOL_SPECS",
+    "DESTRUCTIVE_DAW_TOOLS",
+    "MAX_DAW_ACTIONS_PER_TURN",
+    "DawToolSpec",
+    "build_daw_action_card",
+    "build_daw_tools_prompt_instructions",
+    "extract_and_strip_daw_actions",
+    "format_daw_state_for_prompt",
+    "infer_offline_daw_actions",
+    "is_song_generation_request",
+    "validate_daw_actions",
 ]

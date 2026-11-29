@@ -51,6 +51,8 @@ namespace Project
         static const juce::Identifier bpm("bpm");
         static const juce::Identifier key("key");
         static const juce::Identifier genre("genre");
+        static const juce::Identifier bars("bars");
+        static const juce::Identifier masteringPreset("masteringPreset");
         static const juce::Identifier prompt("prompt");
         static const juce::Identifier midiPath("midiPath");
         static const juce::Identifier audioPath("audioPath");
@@ -158,6 +160,7 @@ namespace Project
         static const juce::Identifier tokensEstimated("tokensEstimated");
         static const juce::Identifier toolActivitiesJson("toolActivitiesJson");
         static const juce::Identifier actionCardsJson("actionCardsJson");
+        static const juce::Identifier dawActionsJson("dawActionsJson");
     }
 
     //==============================================================================

@@ -76,6 +76,11 @@ public:
         {
             juce::ignoreUnused(bpm, genre, undoable);
         }
+        virtual void agentApplyDawActionsRequested(const std::vector<DawActionSpec>& actions,
+                                                   const juce::String& transactionName)
+        {
+            juce::ignoreUnused(actions, transactionName);
+        }
         virtual void agentUndoRequested() {}
         virtual void sidebarCollapseToggled(bool collapsed) { juce::ignoreUnused(collapsed); }
     };

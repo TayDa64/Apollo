@@ -9,6 +9,7 @@
 */
 
 #include "MainComponent.h"
+#include "Project/DawToolExecutor.h"
 #include "UI/GenerationSummaryDialog.h"
 #include "UI/Theme/ColourScheme.h"
 #include "UI/Theme/LayoutConstants.h"
@@ -4314,14 +4315,81 @@ void MainComponent::agentApplyParametersRequested(int bpm, const juce::String& g
     }
 }
 
+void MainComponent::agentApplyDawActionsRequested(const std::vector<DawActionSpec>& actions,
+                                                  const juce::String& transactionName)
+{
+    if (actions.empty())
+        return;
+
+    const auto result = Project::DawToolExecutor::executeBatch(appState, actions, transactionName);
+
+    if (result.bpmChanged && result.newBpm >= 40 && result.newBpm <= 240)
+    {
+        audioEngine.setPlaybackBpm((double)result.newBpm);
+        if (transportBar)
+            transportBar->setBPM(result.newBpm, false);
+        if (visualizationPanel)
+            visualizationPanel->setBPM(result.newBpm);
+        if (timelineComponent)
+            timelineComponent->setBPM(result.newBpm);
+    }
+
+    if (result.genreChanged && result.newGenre.isNotEmpty())
+    {
+        currentGenre = result.newGenre;
+        if (genreSelector)
+            genreSelector->setSelectedGenre(result.newGenre);
+        if (visualizationPanel)
+            visualizationPanel->setGenre(result.newGenre);
+    }
+
+    if (result.fxChanged)
+    {
+        if (fxChainPanel)
+            fxChainPanel->loadFromProjectState();
+        syncAllAudioTrackFxChainsToEngine();
+        if (oscBridge && serverConnected)
+            oscBridge->sendFXChain(appState.getProjectState().getAllFXChainsJSON());
+    }
+
+    if (result.midiChanged)
+    {
+        scheduleProjectMidiSync();
+        if (visualizationPanel)
+            visualizationPanel->refreshArrangementView();
+    }
+
+    if (result.appliedCount > 0)
+    {
+        currentStatus = "Applied " + juce::String(result.appliedCount)
+            + (result.appliedCount == 1 ? " DAW action" : " DAW actions")
+            + " (Ctrl+Z to undo)";
+        if (result.masteringPresetChanged && result.masteringPreset.isNotEmpty())
+            currentStatus += " | Mastering: " + result.masteringPreset;
+    }
+    else if (!result.rejectedReasons.isEmpty())
+    {
+        currentStatus = "DAW actions skipped: " + result.rejectedReasons[0];
+    }
+    repaint();
+}
+
 void MainComponent::agentUndoRequested()
 {
     appState.getProjectState().undo();
-    appState.syncGenerationFromProjectState();
+    Project::DawToolExecutor::syncAppStateFromProjectState(appState);
 
     const int restoredBpm = juce::jlimit(40, 240, appState.getBPM());
+    audioEngine.setPlaybackBpm((double)restoredBpm);
     if (transportBar)
         transportBar->setBPM(restoredBpm, false);
+    if (visualizationPanel)
+    {
+        visualizationPanel->setBPM(restoredBpm);
+        visualizationPanel->refreshArrangementView();
+    }
+    if (timelineComponent)
+        timelineComponent->setBPM(restoredBpm);
 
     const auto restoredGenre = appState.getGenre();
     if (restoredGenre.isNotEmpty())
@@ -4329,7 +4397,19 @@ void MainComponent::agentUndoRequested()
         currentGenre = restoredGenre;
         if (genreSelector)
             genreSelector->setSelectedGenre(restoredGenre);
+        if (visualizationPanel)
+            visualizationPanel->setGenre(restoredGenre);
     }
+
+    if (fxChainPanel)
+        fxChainPanel->loadFromProjectState();
+    syncAllAudioTrackFxChainsToEngine();
+    if (oscBridge && serverConnected)
+        oscBridge->sendFXChain(appState.getProjectState().getAllFXChainsJSON());
+
+    scheduleProjectMidiSync();
+    currentStatus = "Undid last Apollo Agent action";
+    repaint();
 }
 
 void MainComponent::sidebarCollapseToggled(bool collapsed)

@@ -26,9 +26,11 @@
 #include "Communication/OSCBridge.h"
 #include "Project/ProjectState.h"
 #include "Project/AgentThreadState.h"
+#include "Project/DawToolExecutor.h"
 #include "UI/Agent/AgentTypes.h"
 #include "UI/PromptPanel.h"
 
+#include <cmath>
 #include <iostream>
 
 namespace
@@ -1943,6 +1945,331 @@ void testP2ModelStorageAndTiersUi()
     EXPECT(settingsUi.getModelStorageStatusSummary().contains("GPU VRAM: Unknown"));
     EXPECT(settingsUi.getModelStorageDiscoveredSummary().contains("None in folder"));
 }
+
+void testSlice2DawToolExecutorAndUndoBatch()
+{
+    std::cout << "[TEST] Slice 2 DawToolExecutor, captureDawStateVar, atomic single-Undo batch, destructive rejection, & PromptPanel agency/.mmg..." << std::endl;
+
+    // 1. Setup realistic multi-track project with FX chains & MIDI notes
+    AppState appState;
+    auto& ps = appState.getProjectState();
+    appState.setBPM(104);
+    appState.setKey("C minor");
+    appState.setGenre("ethio_jazz");
+    appState.setDurationBars(8);
+
+    // Name tracks 0..2: Drums, Upright Bass, Rhodes (Keys)
+    auto t0 = ps.getTrackNode(0);
+    t0.setProperty(Project::IDs::name, "Drums", nullptr);
+    t0.setProperty(Project::IDs::midiChannel, 9, nullptr);
+    t0.setProperty(Project::IDs::volume, 0.85f, nullptr);
+
+    auto t1 = ps.getTrackNode(1);
+    t1.setProperty(Project::IDs::name, "Upright Bass", nullptr);
+    t1.setProperty(Project::IDs::midiChannel, 1, nullptr);
+    t1.setProperty(Project::IDs::volume, 0.8f, nullptr);
+    t1.setProperty(Project::IDs::pan, 0.0f, nullptr);
+    t1.setProperty(Project::IDs::stereoWidth, 1.0f, nullptr);
+    t1.setProperty(Project::IDs::mute, false, nullptr);
+    t1.setProperty(Project::IDs::solo, false, nullptr);
+
+    auto t2 = ps.getTrackNode(2);
+    t2.setProperty(Project::IDs::name, "Rhodes (Keys)", nullptr);
+    t2.setProperty(Project::IDs::midiChannel, 2, nullptr);
+    t2.setProperty(Project::IDs::volume, 0.75f, nullptr);
+    t2.setProperty(Project::IDs::pan, 0.0f, nullptr);
+    t2.setProperty(Project::IDs::stereoWidth, 1.0f, nullptr);
+    t2.setProperty(Project::IDs::mute, false, nullptr);
+    t2.setProperty(Project::IDs::solo, false, nullptr);
+
+    // Add MIDI notes on Bass (track index 1) and Rhodes (track index 2)
+    ps.addNote(48, 0.0, 1.0, 100, 1);
+    ps.addNote(51, 1.0, 1.0, 80, 1);
+    ps.addNote(60, 0.19, 0.5, 90, 2);
+    ps.addNote(64, 0.53, 0.5, 95, 2);
+
+    // Add Master FX chain (Reverb + Compressor)
+    ps.setFXChainForBus("master", R"json([
+        {"id":"fx_rev_1","type":"reverb","display_name":"Reverb","enabled":true,"parameters":{"mix":0.3,"decay":1.8}},
+        {"id":"fx_cmp_1","type":"compressor","display_name":"Compressor","enabled":true,"parameters":{"threshold":-14.0,"ratio":3.0}}
+    ])json");
+
+    // Clear undo history so the batch is cleanly isolated
+    ps.getUndoManager().clearUndoHistory();
+
+    // 2. Verify captureDawStateVar matches frozen wire schema
+    auto dawStateVar = Project::DawToolExecutor::captureDawStateVar(appState);
+    EXPECT(dawStateVar.isObject());
+    auto* dsObj = dawStateVar.getDynamicObject();
+    EXPECT(dsObj != nullptr);
+    EXPECT((int)dsObj->getProperty("bpm") == 104);
+    EXPECT(dsObj->getProperty("key").toString() == "C minor");
+    EXPECT(dsObj->getProperty("genre").toString() == "ethio_jazz");
+    EXPECT((int)dsObj->getProperty("bars") == 8);
+    EXPECT(dsObj->getProperty("mastering_preset").toString() == "Clean");
+
+    auto* tracksArr = dsObj->getProperty("tracks").getArray();
+    EXPECT(tracksArr != nullptr && tracksArr->size() >= 3);
+    auto* bassTrackObj = (*tracksArr)[1].getDynamicObject();
+    EXPECT(bassTrackObj != nullptr);
+    EXPECT((int)bassTrackObj->getProperty("index") == 1);
+    EXPECT(bassTrackObj->getProperty("name").toString() == "Upright Bass");
+    EXPECT(bassTrackObj->getProperty("track_type").toString() == "midi");
+    EXPECT(std::abs((double)bassTrackObj->getProperty("volume") - 0.8) < 0.01);
+    EXPECT(std::abs((double)bassTrackObj->getProperty("volume_db") - (-1.9)) < 0.2);
+    EXPECT((int)bassTrackObj->getProperty("note_count") == 2);
+
+    auto* fxArr = dsObj->getProperty("fx_buses").getArray();
+    EXPECT(fxArr != nullptr && fxArr->size() == 1);
+    auto* masterBusObj = (*fxArr)[0].getDynamicObject();
+    EXPECT(masterBusObj != nullptr);
+    EXPECT(masterBusObj->getProperty("bus").toString() == "master");
+    auto* unitsArr = masterBusObj->getProperty("units").getArray();
+    EXPECT(unitsArr != nullptr && unitsArr->size() == 2);
+    EXPECT((*unitsArr)[0].getDynamicObject()->getProperty("type").toString() == "reverb");
+    EXPECT((bool)(*unitsArr)[0].getDynamicObject()->getProperty("enabled") == true);
+
+    // 3. Verify destructive ops are explicitly rejected without mutating state
+    {
+        auto makeSpec = [](const juce::String& tool, const juce::String& paramsJson) {
+            DawActionSpec s;
+            s.actionId = "act_" + tool;
+            s.toolName = tool;
+            s.params = juce::JSON::parse(paramsJson);
+            return s;
+        };
+
+        std::vector<DawActionSpec> destructiveBatch = {
+            makeSpec("delete_track", R"({"track": "Bass"})"),
+            makeSpec("delete_audio_clip", R"({"clip_id": "c1"})"),
+            makeSpec("format_hard_drive", R"({})")
+        };
+        const int tracksBefore = ps.getMixerNode().getNumChildren();
+        auto badRes = Project::DawToolExecutor::executeBatch(appState, destructiveBatch);
+        EXPECT(badRes.appliedCount == 0);
+        EXPECT(badRes.skippedCount == 3);
+        EXPECT(badRes.rejectedReasons.size() == 3);
+        EXPECT(ps.getMixerNode().getNumChildren() == tracksBefore);
+        EXPECT(!ps.getUndoManager().canUndo());
+    }
+
+    // 4. Execute multi-category batch (Transport + Mixer + FX + MIDI) in ONE transaction
+    const juce::String batchReplyJson = R"json({
+        "request_id": "req-s2-batch",
+        "thread_id": "default",
+        "provider_id": "apollo_local",
+        "provider_name": "Apollo Local",
+        "reply_text": "Tightened the mix and lifted the Rhodes.",
+        "status": "ok",
+        "daw_actions": [
+            {"action_id":"d1","tool_name":"set_bpm","category":"transport","target":"session","summary":"Set BPM to 112","params":{"bpm":112}},
+            {"action_id":"d2","tool_name":"set_key","category":"transport","target":"session","summary":"Set key to D minor","params":{"key":"D minor"}},
+            {"action_id":"d3","tool_name":"set_genre","category":"transport","target":"session","summary":"Set genre to g_funk","params":{"genre":"g_funk"}},
+            {"action_id":"d4","tool_name":"set_bars","category":"transport","target":"session","summary":"Set length to 16 bars","params":{"bars":16}},
+            {"action_id":"d5","tool_name":"set_mastering_preset","category":"transport","target":"master","summary":"Set mastering preset Warm Tape","params":{"preset":"Warm Tape"}},
+            {"action_id":"d6","tool_name":"set_track_volume","category":"mixer","target":"Bass","summary":"Lower Bass -3 dB","params":{"track":"Bass","delta_db":-3.0}},
+            {"action_id":"d7","tool_name":"set_track_pan","category":"mixer","target":"Rhodes","summary":"Pan Rhodes right","params":{"track":"Rhodes","pan":0.45}},
+            {"action_id":"d8","tool_name":"set_track_stereo_width","category":"mixer","target":"Rhodes","summary":"Widen Rhodes to 150%","params":{"track":"Rhodes","width":1.5}},
+            {"action_id":"d9","tool_name":"set_track_mute","category":"mixer","target":"Drums","summary":"Mute Drums","params":{"track":0,"muted":true}},
+            {"action_id":"d10","tool_name":"set_track_solo","category":"mixer","target":"Rhodes","summary":"Solo Rhodes","params":{"track":"Rhodes","solo":true}},
+            {"action_id":"d11","tool_name":"set_fx_enabled","category":"fx","target":"master","summary":"Bypass Master Reverb","params":{"bus":"master","fx":"reverb","enabled":false}},
+            {"action_id":"d12","tool_name":"set_fx_param","category":"fx","target":"master","summary":"Set Reverb mix 0.55","params":{"bus":"master","fx":"reverb","param":"mix","value":0.55}},
+            {"action_id":"d13","tool_name":"transpose_track_notes","category":"midi","target":"Rhodes","summary":"Transpose Rhodes +3 st","params":{"track":"Rhodes","semitones":3}},
+            {"action_id":"d14","tool_name":"scale_track_velocity","category":"midi","target":"Bass","summary":"Scale Bass velocity 80%","params":{"track":"Bass","factor":0.8}},
+            {"action_id":"d15","tool_name":"quantize_track_notes","category":"midi","target":"Rhodes","summary":"Quantize Rhodes 1/16","params":{"track":"Rhodes","grid_beats":0.25,"strength":1.0}}
+        ]
+    })json";
+
+    auto parsedReply = AgentChatReply::fromJson(batchReplyJson);
+    EXPECT(parsedReply.dawActions.size() == 15);
+    EXPECT(parsedReply.dawActions[5].toolName == "set_track_volume");
+
+    auto batchRes = Project::DawToolExecutor::executeBatch(appState, parsedReply.dawActions, "Slice 2 Test Batch");
+    EXPECT(batchRes.appliedCount == 15);
+    EXPECT(batchRes.skippedCount == 0);
+    EXPECT(batchRes.bpmChanged && batchRes.newBpm == 112);
+    EXPECT(batchRes.keyChanged && batchRes.newKey == "D minor");
+    EXPECT(batchRes.genreChanged && batchRes.newGenre == "g_funk");
+    EXPECT(batchRes.barsChanged && batchRes.newBars == 16);
+    EXPECT(batchRes.masteringPresetChanged && batchRes.masteringPreset == "Warm Tape");
+    EXPECT(batchRes.mixerChanged);
+    EXPECT(batchRes.fxChanged);
+    EXPECT(batchRes.midiChanged);
+
+    // Verify all 15 mutations landed cleanly
+    EXPECT(appState.getBPM() == 112);
+    EXPECT(appState.getKey() == "D minor");
+    EXPECT(appState.getGenre() == "g_funk");
+    EXPECT(appState.getDurationBars() == 16);
+    auto genNode = ps.getState().getChildWithName(Project::IDs::GENERATION);
+    EXPECT(genNode.getProperty(Project::IDs::masteringPreset).toString() == "Warm Tape");
+
+    EXPECT((bool)ps.findTrackNode(0).getProperty(Project::IDs::mute) == true);
+    const float expectedBassVol = 0.8f * juce::Decibels::decibelsToGain(-3.0f);
+    EXPECT(std::abs((float)(double)ps.findTrackNode(1).getProperty(Project::IDs::volume) - expectedBassVol) < 0.01f);
+    EXPECT(std::abs((float)(double)ps.findTrackNode(2).getProperty(Project::IDs::pan) - 0.45f) < 0.001f);
+    EXPECT(std::abs((float)(double)ps.findTrackNode(2).getProperty(Project::IDs::stereoWidth) - 1.5f) < 0.001f);
+    EXPECT((bool)ps.findTrackNode(2).getProperty(Project::IDs::solo) == true);
+
+    auto masterFxAfter = juce::JSON::parse(ps.getFXChainForBus("master"));
+    EXPECT(masterFxAfter.isArray() && masterFxAfter.size() == 2);
+    EXPECT((bool)masterFxAfter[0].getDynamicObject()->getProperty("enabled") == false);
+    EXPECT(std::abs((double)masterFxAfter[0].getDynamicObject()->getProperty("parameters").getDynamicObject()->getProperty("mix") - 0.55) < 0.001);
+
+    auto notesNode = ps.getState().getChildWithName(Project::IDs::NOTES);
+    EXPECT((int)notesNode.getChild(0).getProperty(Project::IDs::velocity) == 80); // 100 * 0.8
+    EXPECT((int)notesNode.getChild(1).getProperty(Project::IDs::velocity) == 64); // 80 * 0.8
+    EXPECT((int)notesNode.getChild(2).getProperty(Project::IDs::noteNumber) == 63); // 60 + 3
+    EXPECT((int)notesNode.getChild(3).getProperty(Project::IDs::noteNumber) == 67); // 64 + 3
+    EXPECT(std::abs((double)notesNode.getChild(2).getProperty(Project::IDs::start) - 0.25) < 0.001);
+    EXPECT(std::abs((double)notesNode.getChild(3).getProperty(Project::IDs::start) - 0.50) < 0.001);
+
+    // 5. ONE SINGLE projectState.undo() must revert ALL 15 mutations atomically!
+    EXPECT(ps.getUndoManager().canUndo());
+    ps.undo();
+    Project::DawToolExecutor::syncAppStateFromProjectState(appState);
+
+    EXPECT(appState.getBPM() == 104);
+    EXPECT(appState.getKey() == "C minor");
+    EXPECT(appState.getGenre() == "ethio_jazz");
+    EXPECT(appState.getDurationBars() == 8);
+    EXPECT(genNode.getProperty(Project::IDs::masteringPreset).toString() == "Clean");
+    EXPECT((bool)ps.findTrackNode(0).getProperty(Project::IDs::mute) == false);
+    EXPECT(std::abs((float)(double)ps.findTrackNode(1).getProperty(Project::IDs::volume) - 0.8f) < 0.001f);
+    EXPECT(std::abs((float)(double)ps.findTrackNode(2).getProperty(Project::IDs::pan) - 0.0f) < 0.001f);
+    EXPECT(std::abs((float)(double)ps.findTrackNode(2).getProperty(Project::IDs::stereoWidth) - 1.0f) < 0.001f);
+    EXPECT((bool)ps.findTrackNode(2).getProperty(Project::IDs::solo) == false);
+
+    auto masterFxUndone = juce::JSON::parse(ps.getFXChainForBus("master"));
+    EXPECT((bool)masterFxUndone[0].getDynamicObject()->getProperty("enabled") == true);
+    EXPECT(std::abs((double)masterFxUndone[0].getDynamicObject()->getProperty("parameters").getDynamicObject()->getProperty("mix") - 0.3) < 0.001);
+
+    EXPECT((int)notesNode.getChild(0).getProperty(Project::IDs::velocity) == 100);
+    EXPECT((int)notesNode.getChild(1).getProperty(Project::IDs::velocity) == 80);
+    EXPECT((int)notesNode.getChild(2).getProperty(Project::IDs::noteNumber) == 60);
+    EXPECT((int)notesNode.getChild(3).getProperty(Project::IDs::noteNumber) == 64);
+    EXPECT(std::abs((double)notesNode.getChild(2).getProperty(Project::IDs::start) - 0.19) < 0.001);
+    EXPECT(std::abs((double)notesNode.getChild(3).getProperty(Project::IDs::start) - 0.53) < 0.001);
+    EXPECT(!ps.getUndoManager().canUndo());
+
+    // 6. PromptPanel Ask / 1-Click / Auto DAW action card behavior + session_context daw_state + .mmg round-trip
+    PromptPanel panel(appState);
+    panel.setSize(360, 680);
+
+    // SessionContextSnapshot attaches daw_state when attached, omits when detached
+    panel.setSessionContextAttached(true, false);
+    auto attachedCtx = panel.getSessionContext().toJsonVar();
+    EXPECT(attachedCtx.getDynamicObject()->getProperty("daw_state").isObject());
+    panel.setSessionContextAttached(false, false);
+    auto detachedCtx = panel.getSessionContext().toJsonVar();
+    EXPECT(!detachedCtx.getDynamicObject()->hasProperty("daw_state"));
+    panel.setSessionContextAttached(true, false);
+
+    struct DawProbeListener : public PromptPanel::Listener
+    {
+        int dawApplyCount = 0;
+        int lastActionCount = 0;
+        int undoCount = 0;
+
+        void generateRequested(const juce::String&) override {}
+        void cancelRequested() override {}
+        void analyzeFileRequested(const juce::File&) override {}
+        void analyzeUrlRequested(const juce::String&) override {}
+        void agentApplyDawActionsRequested(const std::vector<DawActionSpec>& actions, const juce::String&) override
+        {
+            ++dawApplyCount;
+            lastActionCount = (int)actions.size();
+        }
+        void agentUndoRequested() override { ++undoCount; }
+    } probe;
+    panel.addListener(&probe);
+
+    auto makeTwoActionReply = [&](const juce::String& reqId) {
+        AgentChatReply r;
+        r.requestId = reqId;
+        r.threadId = panel.getActiveThreadId();
+        r.providerId = "apollo_local";
+        r.providerName = "Apollo Local";
+        r.replyText = "Proposed mix tweaks ready.";
+        r.status = "ok";
+
+        DawActionSpec a1;
+        a1.actionId = "a1";
+        a1.toolName = "set_track_volume";
+        a1.category = "mixer";
+        a1.target = "Bass";
+        a1.summary = "Lower Bass -2.5 dB";
+        a1.params = juce::JSON::parse(R"({"track":"Bass","delta_db":-2.5})");
+
+        DawActionSpec a2;
+        a2.actionId = "a2";
+        a2.toolName = "set_track_mute";
+        a2.category = "mixer";
+        a2.target = "Rhodes";
+        a2.summary = "Mute Rhodes";
+        a2.params = juce::JSON::parse(R"({"track":"Rhodes","muted":true})");
+
+        r.dawActions = { a1, a2 };
+        return r;
+    };
+
+    // 6a. Ask mode: NEVER auto-executes; renders Confirm & Apply (2), then offers Undo after click
+    panel.setAgencyMode(AgencyMode::Ask, true);
+    panel.appendAgentReply(makeTwoActionReply("req-daw-ask"));
+    EXPECT(probe.dawApplyCount == 0);
+    EXPECT(panel.getLastCardBodyText().contains("[DAW Actions: Lower Bass -2.5 dB | Mute Rhodes]"));
+    EXPECT(panel.getLastCardPrimaryActionLabel() == "Confirm & Apply (2)");
+    panel.triggerLastCardPrimaryAction();
+    EXPECT(probe.dawApplyCount == 1);
+    EXPECT(probe.lastActionCount == 2);
+    EXPECT(panel.getLastCardSecondaryActionLabel() == "Undo");
+    panel.triggerLastCardSecondaryAction();
+    EXPECT(probe.undoCount == 1);
+
+    // 6b. 1-Click mode: NEVER auto-executes; renders Apply 2 DAW Actions + Undo
+    panel.setAgencyMode(AgencyMode::OneClick, true);
+    panel.appendAgentReply(makeTwoActionReply("req-daw-1click"));
+    EXPECT(probe.dawApplyCount == 1);
+    EXPECT(panel.getLastCardPrimaryActionLabel() == "Apply 2 DAW Actions");
+    EXPECT(panel.getLastCardSecondaryActionLabel() == "Undo");
+    panel.triggerLastCardPrimaryAction();
+    EXPECT(probe.dawApplyCount == 2);
+    panel.triggerLastCardSecondaryAction();
+    EXPECT(probe.undoCount == 2);
+
+    // 6c. Auto mode: auto-fires immediately, appends auto-applied line, renders Undo Auto
+    panel.setAgencyMode(AgencyMode::Auto, true);
+    panel.appendAgentReply(makeTwoActionReply("req-daw-auto"));
+    EXPECT(probe.dawApplyCount == 3);
+    EXPECT(panel.getLastCardBodyText().contains("[Auto-applied 2 DAW actions - Undo available]"));
+    EXPECT(panel.getLastCardPrimaryActionLabel() == "Undo Auto");
+    panel.triggerLastCardPrimaryAction();
+    EXPECT(probe.undoCount == 3);
+
+    // 6d. .mmg save/reload round-trip preserves dawActions without auto-executing on load
+    panel.setAgencyMode(AgencyMode::OneClick, true);
+    auto tmpMmg = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                      .getChildFile("apollo_slice2_daw_actions_" + juce::Uuid().toString().substring(0, 8) + ".mmg");
+    EXPECT(appState.saveProjectAs(tmpMmg));
+
+    AppState appStateReloaded;
+    PromptPanel panelReloaded(appStateReloaded);
+    panelReloaded.setSize(360, 680);
+    DawProbeListener reloadProbe;
+    panelReloaded.addListener(&reloadProbe);
+    EXPECT(appStateReloaded.loadProject(tmpMmg));
+    EXPECT(reloadProbe.dawApplyCount == 0); // NEVER auto-executes on .mmg load
+    EXPECT(panelReloaded.getLastCardBodyText().contains("[DAW Actions: Lower Bass -2.5 dB | Mute Rhodes]"));
+    EXPECT(panelReloaded.getLastCardPrimaryActionLabel() == "Apply 2 DAW Actions");
+    EXPECT(panelReloaded.getLastCardSecondaryActionLabel() == "Undo");
+    panelReloaded.triggerLastCardPrimaryAction();
+    EXPECT(reloadProbe.dawApplyCount == 1);
+    EXPECT(reloadProbe.lastActionCount == 2);
+    panelReloaded.removeListener(&reloadProbe);
+
+    panel.removeListener(&probe);
+    tmpMmg.deleteFile();
+}
 } // namespace
 
 int main()
@@ -1960,6 +2287,7 @@ int main()
     testP1ProvidersFallbackChunkingAndSettings();
     testP1HardeningDebounceConnectingAndFallbackReason();
     testP2ModelStorageAndTiersUi();
+    testSlice2DawToolExecutorAndUndoBatch();
 
     if (gFailures == 0)
     {

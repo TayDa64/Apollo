@@ -88,25 +88,56 @@ class SessionContextSnapshot:
     selected_clip: str = ""
     active_browser_url: str = ""
     project_name: str = ""
+    daw_state: Optional[Dict[str, Any]] = None
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "SessionContextSnapshot":
         if not isinstance(data, dict):
             return cls()
+        raw_daw = data.get("daw_state")
+        daw_state: Optional[Dict[str, Any]] = dict(raw_daw) if isinstance(raw_daw, dict) else None
         raw_tracks = data.get("tracks") or []
         tracks = [str(t).strip() for t in raw_tracks if str(t).strip()][:32]
+        if not tracks and daw_state is not None and isinstance(daw_state.get("tracks"), list):
+            tracks = [
+                str(t.get("name", "")).strip()
+                for t in daw_state["tracks"]
+                if isinstance(t, dict) and str(t.get("name", "")).strip()
+            ][:32]
+        bpm = int(data.get("bpm", 0) or 0)
+        if bpm <= 0 and daw_state is not None and daw_state.get("bpm"):
+            try:
+                bpm = int(round(float(daw_state["bpm"])))
+            except (TypeError, ValueError):
+                bpm = 0
+        key = str(data.get("key", "")).strip()
+        if not key and daw_state is not None and daw_state.get("key"):
+            key = str(daw_state["key"]).strip()
+        genre = str(data.get("genre", "")).strip()
+        if not genre and daw_state is not None and daw_state.get("genre"):
+            genre = str(daw_state["genre"]).strip()
+        if "bars" in data and data.get("bars"):
+            bars = int(data.get("bars", 8) or 8)
+        elif daw_state is not None and daw_state.get("bars"):
+            try:
+                bars = int(round(float(daw_state["bars"])))
+            except (TypeError, ValueError):
+                bars = 8
+        else:
+            bars = 8
         return cls(
             attached=bool(data.get("attached", True)),
-            bpm=int(data.get("bpm", 0) or 0),
+            bpm=bpm,
             reference_bpm=int(data.get("reference_bpm", 0) or 0),
-            key=str(data.get("key", "")).strip(),
-            genre=str(data.get("genre", "")).strip(),
-            bars=int(data.get("bars", 8) or 8),
+            key=key,
+            genre=genre,
+            bars=bars,
             num_takes=int(data.get("num_takes", 1) or 1),
             tracks=tracks,
             selected_clip=str(data.get("selected_clip", "")).strip(),
             active_browser_url=str(data.get("active_browser_url", "")).strip(),
             project_name=str(data.get("project_name", "")).strip(),
+            daw_state=daw_state,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -124,6 +155,8 @@ class SessionContextSnapshot:
         }
         if self.reference_bpm >= 40:
             out["reference_bpm"] = self.reference_bpm
+        if self.daw_state is not None:
+            out["daw_state"] = dict(self.daw_state)
         return out
 
     def format_prompt_block(self) -> str:
@@ -424,6 +457,7 @@ class AgentTurnRequest:
                 tracks=tracks,
                 selected_clip=str(data.get("selected_clip", "")).strip(),
                 active_browser_url=str(data.get("active_browser_url", "")).strip(),
+                daw_state=dict(data["daw_state"]) if isinstance(data.get("daw_state"), dict) else None,
             )
 
         # Backfill top-level fields from attached session_context when omitted
@@ -569,7 +603,7 @@ class AgentTurnResponse:
     reply_text: str
     suggested_prompt: str = ""
     suggested_negative_prompt: str = ""
-    suggested_action: str = "none"  # "none" | "generate" | "regenerate" | "analyze"
+    suggested_action: str = "none"  # "none" | "generate" | "regenerate" | "analyze" | "apply_daw_actions"
     suggested_genre: str = ""
     suggested_bpm: int = 0
     suggested_bars: int = 0
@@ -578,6 +612,7 @@ class AgentTurnResponse:
     thread_id: str = "default"
     agency_mode: str = AgencyMode.ONE_CLICK.value
     action_cards: List[AgentActionCard] = field(default_factory=list)
+    daw_actions: List[Dict[str, Any]] = field(default_factory=list)
     tool_activities: List[ToolActivityEvent] = field(default_factory=list)
     usage: Optional[TokenUsageRecord] = None
     memory_applied: List[str] = field(default_factory=list)
@@ -617,6 +652,7 @@ class AgentTurnResponse:
             "tool_notes": list(self.tool_notes),
             "tool_activities": [t.to_dict() for t in self.tool_activities],
             "action_cards": [c.to_dict() for c in self.action_cards],
+            "daw_actions": [dict(a) for a in self.daw_actions if isinstance(a, dict)],
             "usage": self.usage.to_dict() if self.usage is not None else None,
             "memory_applied": list(self.memory_applied),
             "streamed": self.streamed,

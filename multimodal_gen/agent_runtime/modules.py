@@ -75,15 +75,20 @@ class AgentModuleRegistry:
                 description="Strictly numeric per-ACP-host token accounting with opt-in external telemetry guard.",
                 slice_target="slice_1",
             ),
-            # Reserved clean extension slots for Slices 2-4 (disabled until implemented)
             AgentModuleManifest(
                 module_id="daw.tools_slice2",
                 display_name="DAW Direct Tool Executor",
-                version="0.1.0",
+                version="1.0.0",
                 kind="tool",
-                enabled=False,
-                capabilities=["mixer_control", "track_mutations", "undoable_transactions"],
-                description="Reserved modular boundary for Slice 2 direct DAW tool execution.",
+                enabled=True,
+                capabilities=[
+                    "transport_control",
+                    "mixer_control",
+                    "fx_control",
+                    "midi_edits",
+                    "undoable_transactions",
+                ],
+                description="Direct undoable DAW tool execution for transport, mixer, FX, and safe MIDI edits.",
                 slice_target="slice_2",
             ),
             AgentModuleManifest(

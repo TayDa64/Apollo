@@ -61,6 +61,30 @@ namespace Project
             }
             return out;
         }
+
+        juce::String serializeDawActions(const std::vector<DawActionSpec>& actions)
+        {
+            if (actions.empty())
+                return {};
+            juce::Array<juce::var> arr;
+            for (const auto& a : actions)
+                arr.add(a.toVar());
+            return juce::JSON::toString(juce::var(arr), true);
+        }
+
+        std::vector<DawActionSpec> deserializeDawActions(const juce::String& jsonStr)
+        {
+            std::vector<DawActionSpec> out;
+            if (jsonStr.isEmpty())
+                return out;
+            auto parsed = juce::JSON::parse(jsonStr);
+            if (auto* arr = parsed.getArray())
+            {
+                for (const auto& item : *arr)
+                    out.push_back(DawActionSpec::fromVar(item));
+            }
+            return out;
+        }
     }
 
     AgentThreadState::AgentThreadState(ProjectState& ps)
@@ -326,6 +350,7 @@ namespace Project
             msg.tokensEstimated = (bool)child.getProperty(IDs::tokensEstimated, false);
             msg.toolActivities = deserializeToolActivities(child.getProperty(IDs::toolActivitiesJson).toString());
             msg.actionCards = deserializeActionCards(child.getProperty(IDs::actionCardsJson).toString());
+            msg.dawActions = deserializeDawActions(child.getProperty(IDs::dawActionsJson).toString());
             messages.push_back(std::move(msg));
         }
         return messages;
@@ -374,6 +399,9 @@ namespace Project
         const auto actionsJson = serializeActionCards(message.actionCards);
         if (actionsJson.isNotEmpty())
             msgNode.setProperty(IDs::actionCardsJson, actionsJson, nullptr);
+        const auto dawActionsJsonStr = serializeDawActions(message.dawActions);
+        if (dawActionsJsonStr.isNotEmpty())
+            msgNode.setProperty(IDs::dawActionsJson, dawActionsJsonStr, nullptr);
 
         threadNode.addChild(msgNode, -1, nullptr);
         threadNode.setProperty(IDs::updatedAt, nowIso, nullptr);

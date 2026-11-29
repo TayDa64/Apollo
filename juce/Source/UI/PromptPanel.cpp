@@ -12,6 +12,7 @@
 */
 
 #include "PromptPanel.h"
+#include "../Project/DawToolExecutor.h"
 #include "Theme/ColourScheme.h"
 #include "Theme/LayoutConstants.h"
 
@@ -309,7 +310,7 @@ public:
                          + (secondaryBtn != nullptr ? 1 : 0)
                          + (tertiaryBtn != nullptr ? 1 : 0);
             const int gap = 5;
-            const int maxPer = btnCount > 0 ? juce::jmin(116, (btnRow.getWidth() - gap * (btnCount - 1)) / btnCount) : 100;
+            const int maxPer = btnCount > 0 ? juce::jmin(156, (btnRow.getWidth() - gap * (btnCount - 1)) / btnCount) : 100;
 
             if (primaryBtn != nullptr)
             {
@@ -1158,6 +1159,9 @@ SessionContextSnapshot PromptPanel::buildCurrentContextSnapshot() const
     if (projFile.existsAsFile())
         snap.projectName = projFile.getFileNameWithoutExtension();
 
+    if (snap.attached)
+        snap.dawState = Project::DawToolExecutor::captureDawStateVar(appState);
+
     return snap;
 }
 
@@ -1462,13 +1466,37 @@ void PromptPanel::renderPersistedThread(const juce::String& threadId)
                 genBpmCopy = cardBpm;
 
             const bool hasPrompt = resolvedPrompt.isNotEmpty();
+            const bool hasDawActions = !m.dawActions.empty();
+            const int dawCount = (int)m.dawActions.size();
             if (hasPrompt)
                 lastActivePrompt = resolvedPrompt;
 
-            juce::String primaryLbl = hasPrompt
-                ? (agencyMode == AgencyMode::Ask ? "Confirm & Generate" : "Generate This")
-                : "";
-            juce::String secondaryLbl = hasPrompt ? "Edit Prompt" : "";
+            juce::String primaryLbl;
+            juce::String secondaryLbl;
+            juce::String tertiaryLbl;
+            const juce::String genActionLbl = (agencyMode == AgencyMode::Ask) ? "Confirm & Generate" : "Generate This";
+
+            if (hasDawActions)
+            {
+                if (agencyMode == AgencyMode::Ask)
+                {
+                    primaryLbl = "Confirm & Apply (" + juce::String(dawCount) + ")";
+                    secondaryLbl = hasPrompt ? genActionLbl : juce::String();
+                }
+                else
+                {
+                    primaryLbl = "Apply " + juce::String(dawCount)
+                        + (dawCount == 1 ? " DAW Action" : " DAW Actions");
+                    secondaryLbl = "Undo";
+                    tertiaryLbl = hasPrompt ? genActionLbl : juce::String();
+                }
+            }
+            else
+            {
+                primaryLbl = hasPrompt ? genActionLbl : juce::String();
+                secondaryLbl = hasPrompt ? "Edit Prompt" : juce::String();
+                tertiaryLbl = bpmActionLabel;
+            }
 
             auto* card = chatCards.add(new ChatMessageCard(
                 ChatMessageCard::Role::Agent,
@@ -1477,8 +1505,8 @@ void PromptPanel::renderPersistedThread(const juce::String& threadId)
                 resolvedPrompt,
                 primaryLbl,
                 secondaryLbl));
-            if (bpmActionLabel.isNotEmpty())
-                card->setButtons(primaryLbl, secondaryLbl, bpmActionLabel);
+            if (tertiaryLbl.isNotEmpty())
+                card->setButtons(primaryLbl, secondaryLbl, tertiaryLbl);
 
             card->setToolActivities(m.toolActivities);
             if (m.totalTokens > 0)
@@ -1493,38 +1521,89 @@ void PromptPanel::renderPersistedThread(const juce::String& threadId)
             card->onLayoutChanged = [this]() { layoutChatCards(false); };
 
             juce::Component::SafePointer<PromptPanel> safeThis(this);
-            if (hasPrompt)
+            const juce::String promptCopy = resolvedPrompt;
+            auto makePersistedGenCb = [safeThis, promptCopy, negCopy, genBpmCopy, barsCopy, genreCopy]() {
+                if (safeThis == nullptr)
+                    return;
+                if (negCopy.isNotEmpty())
+                    safeThis->negativePromptInput.setText(negCopy, false);
+                if (barsCopy >= 4 && barsCopy <= 32)
+                {
+                    safeThis->appState.setDurationBars(barsCopy);
+                    safeThis->durationSlider.setValue(barsCopy, juce::dontSendNotification);
+                    safeThis->barsPillCombo.setSelectedId(barsCopy, juce::dontSendNotification);
+                }
+                if ((genBpmCopy >= 40 && genBpmCopy <= 240) || genreCopy.isNotEmpty())
+                    safeThis->listeners.call(&PromptPanel::Listener::agentApplyParametersRequested, genBpmCopy, genreCopy, true);
+                safeThis->triggerGenerate(promptCopy);
+            };
+
+            if (hasDawActions)
             {
-                const juce::String promptCopy = resolvedPrompt;
-                card->onPrimaryAction = [safeThis, promptCopy, negCopy, genBpmCopy, barsCopy, genreCopy]() {
-                    if (safeThis == nullptr)
-                        return;
-                    if (negCopy.isNotEmpty())
-                        safeThis->negativePromptInput.setText(negCopy, false);
-                    if (barsCopy >= 4 && barsCopy <= 32)
-                    {
-                        safeThis->appState.setDurationBars(barsCopy);
-                        safeThis->durationSlider.setValue(barsCopy, juce::dontSendNotification);
-                        safeThis->barsPillCombo.setSelectedId(barsCopy, juce::dontSendNotification);
-                    }
-                    if ((genBpmCopy >= 40 && genBpmCopy <= 240) || genreCopy.isNotEmpty())
-                        safeThis->listeners.call(&PromptPanel::Listener::agentApplyParametersRequested, genBpmCopy, genreCopy, true);
-                    safeThis->triggerGenerate(promptCopy);
-                };
-                card->onSecondaryAction = [safeThis, promptCopy]() {
-                    if (safeThis != nullptr)
-                    {
-                        safeThis->promptInput.setText(promptCopy, false);
-                        safeThis->promptInput.grabKeyboardFocus();
-                    }
-                };
+                const auto dawActionsCopy = m.dawActions;
+                if (agencyMode == AgencyMode::Ask)
+                {
+                    juce::Component::SafePointer<ChatMessageCard> safeCard(card);
+                    card->onPrimaryAction = [safeThis, safeCard, dawActionsCopy, dawCount, hasPrompt, genActionLbl, makePersistedGenCb]() {
+                        if (safeThis == nullptr)
+                            return;
+                        safeThis->listeners.call(&PromptPanel::Listener::agentApplyDawActionsRequested,
+                                                 dawActionsCopy,
+                                                 juce::String("Apollo Agent DAW Actions"));
+                        if (safeCard != nullptr)
+                        {
+                            safeCard->setButtons("Applied (" + juce::String(dawCount) + ")",
+                                                 "Undo",
+                                                 hasPrompt ? genActionLbl : juce::String());
+                            safeCard->onSecondaryAction = [safeThis]() {
+                                if (safeThis != nullptr)
+                                    safeThis->listeners.call(&PromptPanel::Listener::agentUndoRequested);
+                            };
+                            if (hasPrompt)
+                                safeCard->onTertiaryAction = makePersistedGenCb;
+                        }
+                    };
+                    if (hasPrompt)
+                        card->onSecondaryAction = makePersistedGenCb;
+                }
+                else
+                {
+                    card->onPrimaryAction = [safeThis, dawActionsCopy]() {
+                        if (safeThis != nullptr)
+                        {
+                            safeThis->listeners.call(&PromptPanel::Listener::agentApplyDawActionsRequested,
+                                                     dawActionsCopy,
+                                                     juce::String("Apollo Agent DAW Actions"));
+                        }
+                    };
+                    card->onSecondaryAction = [safeThis]() {
+                        if (safeThis != nullptr)
+                            safeThis->listeners.call(&PromptPanel::Listener::agentUndoRequested);
+                    };
+                    if (hasPrompt)
+                        card->onTertiaryAction = makePersistedGenCb;
+                }
             }
-            if (bpmActionLabel.isNotEmpty() && cardBpm >= 40)
+            else
             {
-                card->onTertiaryAction = [safeThis, cardBpm, genreCopy]() {
-                    if (safeThis != nullptr)
-                        safeThis->listeners.call(&PromptPanel::Listener::agentApplyParametersRequested, cardBpm, genreCopy, true);
-                };
+                if (hasPrompt)
+                {
+                    card->onPrimaryAction = makePersistedGenCb;
+                    card->onSecondaryAction = [safeThis, promptCopy]() {
+                        if (safeThis != nullptr)
+                        {
+                            safeThis->promptInput.setText(promptCopy, false);
+                            safeThis->promptInput.grabKeyboardFocus();
+                        }
+                    };
+                }
+                if (bpmActionLabel.isNotEmpty() && cardBpm >= 40)
+                {
+                    card->onTertiaryAction = [safeThis, cardBpm, genreCopy]() {
+                        if (safeThis != nullptr)
+                            safeThis->listeners.call(&PromptPanel::Listener::agentApplyParametersRequested, cardBpm, genreCopy, true);
+                    };
+                }
             }
             chatContainer.addAndMakeVisible(card);
         }
@@ -2091,14 +2170,31 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
 
     const bool hasPrompt = reply.suggestedPrompt.isNotEmpty();
     const bool hasSuggestedBpm = (reply.suggestedBpm >= 40 && reply.suggestedBpm <= 240);
+    const bool hasDawActions = !reply.dawActions.empty();
+    const int dawActionCount = (int)reply.dawActions.size();
+
+    if (hasDawActions)
+    {
+        const auto dawSummaryLine = Project::DawToolExecutor::formatActionsSummaryLine(reply.dawActions);
+        if (dawSummaryLine.isNotEmpty() && !body.contains(dawSummaryLine))
+            body << (body.isNotEmpty() ? "\n" : "") << dawSummaryLine;
+    }
+
+    const bool autoExecutedDawActions = belongsToActiveThread
+        && (agencyMode == AgencyMode::Auto)
+        && hasDawActions
+        && reply.status != "auth_required"
+        && reply.status != "missing_key";
+
     const bool autoExecutedParams = belongsToActiveThread
         && (agencyMode == AgencyMode::Auto)
+        && !autoExecutedDawActions
         && (hasSuggestedBpm || reply.suggestedGenre.isNotEmpty());
 
     // Respect Agency Modes:
-    // - Ask: never auto-mutates negativePrompt, bars, BPM, or genre without explicit confirmation
-    // - 1-Click: updates draft helpers & offers clickable 1-click action cards (including Set BPM)
-    // - Auto: applies safe undoable parameters automatically + surfaces inline Undo Auto button
+    // - Ask: never auto-mutates negativePrompt, bars, BPM, genre, or DAW state without explicit confirmation
+    // - 1-Click: updates draft helpers & offers clickable 1-click action cards (including DAW actions & Set BPM)
+    // - Auto: applies safe undoable parameters / DAW actions automatically + surfaces inline Undo Auto button
     if (belongsToActiveThread && agencyMode != AgencyMode::Ask)
     {
         if (reply.suggestedNegativePrompt.isNotEmpty())
@@ -2112,7 +2208,16 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         }
     }
 
-    if (autoExecutedParams)
+    if (autoExecutedDawActions)
+    {
+        listeners.call(&PromptPanel::Listener::agentApplyDawActionsRequested,
+                       reply.dawActions,
+                       juce::String("Apollo Agent Auto DAW Actions"));
+        body << "\n[Auto-applied " << juce::String(dawActionCount)
+             << (dawActionCount == 1 ? " DAW action" : " DAW actions")
+             << " - Undo available]";
+    }
+    else if (autoExecutedParams)
     {
         listeners.call(&PromptPanel::Listener::agentApplyParametersRequested,
                        reply.suggestedBpm, reply.suggestedGenre, true);
@@ -2137,6 +2242,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         msg.suggestedPrompt = reply.suggestedPrompt;
         msg.providerId = reply.providerId;
         msg.toolActivities = reply.toolActivities;
+        msg.dawActions = reply.dawActions;
 
         // Normalize persisted action cards so both explicit actionCards and top-level
         // suggested_* fields (prompt, negativePrompt, genre, BPM, bars) survive .mmg reload.
@@ -2244,6 +2350,35 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
             tertiaryText = "Edit Prompt";
         }
     }
+    else if (hasDawActions)
+    {
+        if (agencyMode == AgencyMode::Ask)
+        {
+            primaryText = "Confirm & Apply (" + juce::String(dawActionCount) + ")";
+            if (hasPrompt)
+            {
+                secondaryText = genActionLabel;
+                tertiaryText = "Edit Prompt";
+            }
+        }
+        else if (agencyMode == AgencyMode::Auto)
+        {
+            primaryText = "Undo Auto";
+            if (hasPrompt)
+            {
+                secondaryText = genActionLabel;
+                tertiaryText = "Edit Prompt";
+            }
+        }
+        else
+        {
+            primaryText = "Apply " + juce::String(dawActionCount)
+                + (dawActionCount == 1 ? " DAW Action" : " DAW Actions");
+            secondaryText = "Undo";
+            if (hasPrompt)
+                tertiaryText = genActionLabel;
+        }
+    }
     else
     {
         if (hasPrompt)
@@ -2345,6 +2480,79 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
                     safeThis->promptInput.grabKeyboardFocus();
                 }
             };
+        }
+    }
+    else if (hasDawActions)
+    {
+        const auto dawActionsCopy = reply.dawActions;
+        if (agencyMode == AgencyMode::Ask)
+        {
+            juce::Component::SafePointer<ChatMessageCard> safeCard(card);
+            card->onPrimaryAction = [safeThis, safeCard, dawActionsCopy, dawActionCount, hasPrompt, genActionLabel, makeGenerateCallback]() {
+                if (safeThis == nullptr)
+                    return;
+                safeThis->listeners.call(&PromptPanel::Listener::agentApplyDawActionsRequested,
+                                         dawActionsCopy,
+                                         juce::String("Apollo Agent DAW Actions"));
+                if (safeCard != nullptr)
+                {
+                    safeCard->setButtons("Applied (" + juce::String(dawActionCount) + ")",
+                                         "Undo",
+                                         hasPrompt ? genActionLabel : juce::String());
+                    safeCard->onSecondaryAction = [safeThis]() {
+                        if (safeThis != nullptr)
+                            safeThis->listeners.call(&PromptPanel::Listener::agentUndoRequested);
+                    };
+                    if (hasPrompt)
+                        safeCard->onTertiaryAction = makeGenerateCallback;
+                }
+            };
+            if (hasPrompt)
+            {
+                card->onSecondaryAction = makeGenerateCallback;
+                card->onTertiaryAction = [safeThis, promptCopy]() {
+                    if (safeThis != nullptr)
+                    {
+                        safeThis->promptInput.setText(promptCopy, false);
+                        safeThis->promptInput.grabKeyboardFocus();
+                    }
+                };
+            }
+        }
+        else if (agencyMode == AgencyMode::Auto)
+        {
+            card->onPrimaryAction = [safeThis]() {
+                if (safeThis != nullptr)
+                    safeThis->listeners.call(&PromptPanel::Listener::agentUndoRequested);
+            };
+            if (hasPrompt)
+            {
+                card->onSecondaryAction = makeGenerateCallback;
+                card->onTertiaryAction = [safeThis, promptCopy]() {
+                    if (safeThis != nullptr)
+                    {
+                        safeThis->promptInput.setText(promptCopy, false);
+                        safeThis->promptInput.grabKeyboardFocus();
+                    }
+                };
+            }
+        }
+        else
+        {
+            card->onPrimaryAction = [safeThis, dawActionsCopy]() {
+                if (safeThis != nullptr)
+                {
+                    safeThis->listeners.call(&PromptPanel::Listener::agentApplyDawActionsRequested,
+                                             dawActionsCopy,
+                                             juce::String("Apollo Agent DAW Actions"));
+                }
+            };
+            card->onSecondaryAction = [safeThis]() {
+                if (safeThis != nullptr)
+                    safeThis->listeners.call(&PromptPanel::Listener::agentUndoRequested);
+            };
+            if (hasPrompt)
+                card->onTertiaryAction = makeGenerateCallback;
         }
     }
     else

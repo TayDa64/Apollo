@@ -766,6 +766,42 @@ def default_tools() -> List[ToolSetting]:
             builtin=True,
         ),
         ToolSetting(
+            tool_id="daw_transport_control",
+            name="DAW Transport & Global Controls",
+            description="Sets project BPM, musical key, genre, bar count, and mastering preset.",
+            enabled=True,
+            permission_policy="allow",
+            category="daw",
+            builtin=True,
+        ),
+        ToolSetting(
+            tool_id="daw_mixer_control",
+            name="DAW Mixer Controls",
+            description="Adjusts track volume, pan, stereo width, mute, and solo states.",
+            enabled=True,
+            permission_policy="allow",
+            category="daw",
+            builtin=True,
+        ),
+        ToolSetting(
+            tool_id="daw_fx_control",
+            name="DAW FX & Bus Controls",
+            description="Enables, bypasses, and adjusts parameters on master and track FX units.",
+            enabled=True,
+            permission_policy="allow",
+            category="daw",
+            builtin=True,
+        ),
+        ToolSetting(
+            tool_id="daw_midi_edit",
+            name="DAW MIDI Note Editing",
+            description="Performs undoable MIDI note edits: transpose, velocity scaling, and quantization.",
+            enabled=True,
+            permission_policy="allow",
+            category="daw",
+            builtin=True,
+        ),
+        ToolSetting(
             tool_id="reference_analyzer",
             name="Reference Audio Analyzer",
             description="Analyzes dropped audio files or reference URLs for tempo, key, and style hints.",
@@ -1148,6 +1184,30 @@ def _ensure_builtin_antigravity_host(
     return True
 
 
+_SLICE2_DAW_TOOL_IDS: Tuple[str, ...] = (
+    "daw_transport_control",
+    "daw_mixer_control",
+    "daw_fx_control",
+    "daw_midi_edit",
+)
+
+
+def _ensure_builtin_daw_tools(tools: List[ToolSetting]) -> bool:
+    """
+    Auto-migrate existing saved settings to register the 4 Slice 2 built-in DAW
+    control tools in Setup -> Tools if absent, preserving all existing tool policies.
+    """
+    existing_ids = {t.tool_id for t in tools}
+    missing_ids = [tid for tid in _SLICE2_DAW_TOOL_IDS if tid not in existing_ids]
+    if not missing_ids:
+        return False
+    defaults_by_id = {t.tool_id: t for t in default_tools()}
+    for tid in missing_ids:
+        if tid in defaults_by_id:
+            tools.append(defaults_by_id[tid])
+    return True
+
+
 def _sync_instances_and_acp_hosts(
     acp_hosts: List[AcpHostConfig],
     provider_instances: List[ProviderInstanceConfig],
@@ -1190,6 +1250,7 @@ class AgentUserSettings:
 
     def __post_init__(self) -> None:
         _sync_instances_and_acp_hosts(self.acp_hosts, self.provider_instances)
+        _ensure_builtin_daw_tools(self.tools)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1287,7 +1348,20 @@ class AgentSettingsStore:
                         isinstance(h, dict) and str(h.get("host_id", "")).strip() == "antigravity_cli"
                         for h in raw_hosts
                     )
-                    if had_legacy_gemini or missing_antigravity:
+                    raw_tools = raw.get("tools")
+                    existing_raw_tool_ids = (
+                        {
+                            str(t.get("tool_id", "")).strip()
+                            for t in raw_tools
+                            if isinstance(t, dict) and str(t.get("tool_id", "")).strip()
+                        }
+                        if isinstance(raw_tools, list)
+                        else set()
+                    )
+                    missing_daw_tools = isinstance(raw_tools, list) and any(
+                        tid not in existing_raw_tool_ids for tid in _SLICE2_DAW_TOOL_IDS
+                    )
+                    if had_legacy_gemini or missing_antigravity or missing_daw_tools:
                         self._settings = loaded
                         try:
                             self._save_locked()

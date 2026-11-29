@@ -35,6 +35,7 @@ namespace Project
         bool tokensEstimated = false;
         std::vector<ToolActivityItem> toolActivities;
         std::vector<AgentActionCardData> actionCards;
+        std::vector<DawActionSpec> dawActions;
     };
 
     struct PersistedAgentThreadSummary

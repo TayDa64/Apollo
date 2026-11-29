@@ -51,6 +51,15 @@ from .agent_runtime.contracts import (
     ToolActivityEvent,
     chunk_text_for_stream,
 )
+from .agent_runtime.daw_tools import (
+    build_daw_action_card,
+    build_daw_tools_prompt_instructions,
+    extract_and_strip_daw_actions,
+    format_daw_state_for_prompt,
+    infer_offline_daw_actions,
+    is_song_generation_request,
+    validate_daw_actions,
+)
 from .agent_runtime.memory import AgentMemoryStore
 from .agent_runtime.modules import AgentModuleRegistry
 from .agent_runtime.secrets import SecretStore, create_default_secret_store
@@ -330,11 +339,13 @@ class ApolloLocalAdapter(AgentProviderAdapter):
         urlopen_fn: Optional[Callable[..., Any]] = None,
         connect_timeout: float = 0.25,
         read_timeout: float = 15.0,
+        settings_store: Optional[AgentSettingsStore] = None,
     ) -> None:
         self._endpoint_url = endpoint_url
         self._urlopen = urlopen_fn or urllib.request.urlopen
         self._connect_timeout = max(0.05, float(connect_timeout))
         self._read_timeout = max(1.0, float(read_timeout))
+        self._settings = settings_store
         self.model_id = os.getenv("APOLLO_NEURAL_MODEL", "").strip() or "apollo_local_orchestrator"
 
     def is_available(self) -> bool:
@@ -537,7 +548,7 @@ class ApolloLocalAdapter(AgentProviderAdapter):
         sections: List[str] = [
             "You are Apollo's built-in DAW Producer Agent (powered by local Gemma 4).",
             f"Current local date and time: {date_str}.",
-            f"Agency mode: {request.agency_mode}. Respond in plain English only (no tool calls, no code fences, no special control tags). Keep replies concise, accurate, and directly helpful.",
+            f"Agency mode: {request.agency_mode}. Respond concisely in plain English (no raw tool-call XML or special control tags; only use a fenced daw_actions JSON block when applying DAW edits). Keep replies accurate and directly helpful.",
         ]
 
         if request.session_context.attached:
@@ -558,6 +569,10 @@ class ApolloLocalAdapter(AgentProviderAdapter):
                     ctx_block = "[Session Context] " + " | ".join(fallback_parts)
             if ctx_block:
                 sections.append(ctx_block)
+            if request.session_context.daw_state:
+                daw_block = format_daw_state_for_prompt(request.session_context.daw_state)
+                if daw_block:
+                    sections.append(daw_block)
         else:
             sections.append("[Session Context] Detached by user.")
 
@@ -565,6 +580,14 @@ class ApolloLocalAdapter(AgentProviderAdapter):
             sections.append(f"[Active Prompt] {request.active_prompt}")
         if request.negative_prompt and intent in ("refine", "create"):
             sections.append(f"[Exclude] {request.negative_prompt}")
+
+        active_settings = (context_bundle or {}).get("settings_store")
+        daw_instructions = build_daw_tools_prompt_instructions(
+            enabled_tool_ids=request.enabled_tool_ids,
+            settings_store=active_settings if isinstance(active_settings, AgentSettingsStore) else None,
+        )
+        if daw_instructions:
+            sections.append(daw_instructions)
 
         if context_bundle:
             if context_bundle.get("skill_prompt_block"):
@@ -574,7 +597,13 @@ class ApolloLocalAdapter(AgentProviderAdapter):
             if context_bundle.get("memory_prompt_block"):
                 sections.append("[Learned Studio Memory]\n" + str(context_bundle["memory_prompt_block"]))
 
-        if intent == "conversational":
+        if intent == "daw_edit":
+            sections.append(
+                "The user is requesting direct DAW edits (mixer, transport, FX, or MIDI). "
+                "Confirm the edits concisely and append the matching fenced `daw_actions` JSON array. "
+                "Do NOT output a `PROMPT:` line and do NOT suggest clicking 'Generate This'."
+            )
+        elif intent == "conversational":
             sections.append(
                 "The user is asking a conversational, general, date/time, session-inspection, or music-theory question. "
                 "Answer directly and concisely in plain text. When asked about BPM, key, genre, or tracks, always report the live values from [Session Context] above (they override earlier chat turns). "
@@ -596,13 +625,15 @@ class ApolloLocalAdapter(AgentProviderAdapter):
         has_explicit_bpm: bool,
         kb_entry: Optional[Dict[str, Any]],
     ) -> str:
-        """Classify a turn into 'conversational' | 'orchestration_question' | 'refine' | 'create'."""
+        """Classify a turn into 'daw_edit' | 'conversational' | 'orchestration_question' | 'refine' | 'create'."""
         if _GREETING_RE.match(lower):
             return "conversational"
         if _DATE_TIME_RE.search(lower):
             return "conversational"
         if _SESSION_INFO_RE.search(lower):
             return "conversational"
+        if infer_offline_daw_actions(msg, request.session_context.daw_state) and not is_song_generation_request(msg):
+            return "daw_edit"
 
         is_question = (
             msg.endswith("?")
@@ -789,6 +820,130 @@ class ApolloLocalAdapter(AgentProviderAdapter):
                 elapsed_ms=0,
             ))
 
+        raw_settings_store = (context_bundle or {}).get("settings_store")
+        active_settings: Optional[AgentSettingsStore] = (
+            raw_settings_store if isinstance(raw_settings_store, AgentSettingsStore) else self._settings
+        )
+
+        # ------------------------------------------------------------------
+        # Direct DAW studio edit path (Slice 2)
+        # Never falsely emits 'Generate This' when user only asked for DAW edits.
+        # ------------------------------------------------------------------
+        if intent == "daw_edit":
+            offline_raw_actions = infer_offline_daw_actions(msg, request.session_context.daw_state)
+            llm_daw_result: Optional[Dict[str, Any]] = None
+            if allow_llm:
+                endpoint = self._resolve_llm_endpoint(probe_loopback=True)
+                if endpoint:
+                    llm_daw_result = self._query_local_gemma4(endpoint, request, context_bundle, intent="daw_edit")
+
+            llm_clean_reply = ""
+            raw_to_validate = offline_raw_actions
+            model_used = "apollo_local_orchestrator"
+            usage_estimated = True
+            in_tok = estimate_token_count(msg)
+            out_tok = 0
+            total_tok = 0
+
+            if llm_daw_result is not None:
+                no_daw_txt, llm_raw_actions = extract_and_strip_daw_actions(llm_daw_result["content"])
+                llm_clean_reply = _strip_prompt_lines(no_daw_txt)
+                if llm_raw_actions:
+                    raw_to_validate = llm_raw_actions
+                model_used = str(llm_daw_result.get("model_id") or "gemma-4-e4b-it")
+                llm_ms = int(llm_daw_result.get("latency_ms", 0))
+                raw_usage = llm_daw_result.get("usage") or {}
+                has_real_usage = bool(
+                    raw_usage.get("prompt_tokens")
+                    or raw_usage.get("completion_tokens")
+                    or raw_usage.get("total_tokens")
+                )
+                if has_real_usage:
+                    in_tok = int(raw_usage.get("prompt_tokens", 0))
+                    out_tok = int(raw_usage.get("completion_tokens", 0))
+                    total_tok = int(raw_usage.get("total_tokens", 0))
+                    usage_estimated = False
+                tool_notes = [f"Local Gemma 4 ({model_used}) DAW edit turn"]
+                tool_activities.append(ToolActivityEvent(
+                    title="Local Gemma 4",
+                    name="local_gemma4_chat",
+                    kind="analyze",
+                    status="completed",
+                    summary=f"{model_used} DAW edit reply ({llm_ms}ms)",
+                    elapsed_ms=llm_ms,
+                ))
+            else:
+                tool_notes = ["Apollo Local DAW Direct Tool Executor"]
+
+            valid_actions, daw_activities = validate_daw_actions(
+                raw_to_validate,
+                settings_store=active_settings,
+                agency_mode=agency,
+                enabled_tool_ids=request.enabled_tool_ids,
+            )
+            tool_activities.extend(daw_activities)
+
+            if valid_actions:
+                summaries = "; ".join(str(a["summary"]) for a in valid_actions[:4])
+                if len(valid_actions) > 4:
+                    summaries += f" (+{len(valid_actions) - 4} more)"
+                default_reply = (
+                    f"Prepared {len(valid_actions)} DAW action"
+                    + ("s" if len(valid_actions) != 1 else "")
+                    + f": {summaries}."
+                )
+                reply = llm_clean_reply or default_reply
+                daw_card = build_daw_action_card(valid_actions, agency, settings_store=active_settings)
+                action_cards = [daw_card] if daw_card is not None else []
+                suggested_action = "apply_daw_actions"
+            else:
+                denied_notes = [ev.summary for ev in daw_activities if ev.status in ("denied", "error")]
+                reply = (
+                    llm_clean_reply
+                    or (
+                        "DAW action was not applied: " + "; ".join(denied_notes[:3]) + "."
+                        if denied_notes
+                        else "No valid DAW actions could be prepared for that request."
+                    )
+                )
+                action_cards = []
+                suggested_action = "none"
+
+            if usage_estimated:
+                out_tok = estimate_token_count(reply)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            usage = TokenUsageRecord(
+                provider_id=self.provider_id,
+                acp_host_id="apollo_local",
+                model_id=model_used,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                total_tokens=total_tok,
+                latency_ms=elapsed_ms,
+                estimated=usage_estimated,
+            )
+            return AgentTurnResponse(
+                request_id=request.request_id,
+                thread_id=request.thread_id,
+                provider_id=self.provider_id,
+                provider_name=self.display_name,
+                agency_mode=agency.value,
+                reply_text=reply,
+                suggested_prompt="",
+                suggested_negative_prompt="",
+                suggested_action=suggested_action,
+                suggested_genre="",
+                suggested_bpm=0,
+                suggested_bars=0,
+                tool_notes=tool_notes,
+                tool_activities=tool_activities,
+                action_cards=action_cards,
+                daw_actions=valid_actions,
+                usage=usage,
+                memory_applied=applied_memories,
+                status="ok",
+            )
+
         # ------------------------------------------------------------------
         # Conversational / general / session-inspection / theory path
         # Never emits Generate This / Set BPM action cards.
@@ -800,9 +955,14 @@ class ApolloLocalAdapter(AgentProviderAdapter):
                 if endpoint:
                     llm_result = self._query_local_gemma4(endpoint, request, context_bundle, intent="conversational")
 
+            conv_daw_actions: List[Dict[str, Any]] = []
+            conv_action_cards: List[AgentActionCard] = []
+            conv_suggested_action = "none"
+
             if llm_result is not None:
+                no_daw_txt, llm_raw_actions = extract_and_strip_daw_actions(llm_result["content"])
                 # Strip any accidental PROMPT: line (plain or markdown-decorated) so conversational turns stay pure chat
-                reply = _strip_prompt_lines(llm_result["content"])
+                reply = _strip_prompt_lines(no_daw_txt)
                 if not reply:
                     reply = self._build_offline_conversational_reply(msg, lower, request)
                 model_used = str(llm_result.get("model_id") or "gemma-4-e4b-it")
@@ -822,6 +982,19 @@ class ApolloLocalAdapter(AgentProviderAdapter):
                     summary=f"{model_used} conversational reply ({llm_ms}ms)",
                     elapsed_ms=llm_ms,
                 ))
+                if llm_raw_actions:
+                    conv_daw_actions, conv_daw_acts = validate_daw_actions(
+                        llm_raw_actions,
+                        settings_store=active_settings,
+                        agency_mode=agency,
+                        enabled_tool_ids=request.enabled_tool_ids,
+                    )
+                    tool_activities.extend(conv_daw_acts)
+                    if conv_daw_actions:
+                        conv_suggested_action = "apply_daw_actions"
+                        daw_card = build_daw_action_card(conv_daw_actions, agency, settings_store=active_settings)
+                        if daw_card is not None:
+                            conv_action_cards.append(daw_card)
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 usage = TokenUsageRecord(
                     provider_id=self.provider_id,
@@ -856,13 +1029,14 @@ class ApolloLocalAdapter(AgentProviderAdapter):
                 reply_text=reply,
                 suggested_prompt="",
                 suggested_negative_prompt="",
-                suggested_action="none",
+                suggested_action=conv_suggested_action,
                 suggested_genre="",
                 suggested_bpm=0,
                 suggested_bars=0,
                 tool_notes=tool_notes,
                 tool_activities=tool_activities,
-                action_cards=[],
+                action_cards=conv_action_cards,
+                daw_actions=conv_daw_actions,
                 usage=usage,
                 memory_applied=applied_memories,
                 status="ok",
@@ -971,18 +1145,20 @@ class ApolloLocalAdapter(AgentProviderAdapter):
         in_tok = estimate_token_count(msg + " " + request.active_prompt)
         out_tok = estimate_token_count(reply + " " + suggested_prompt)
         total_tok = 0
+        llm_raw_daw_actions: List[Dict[str, Any]] = []
+        llm_extracted_prompt = ""
 
         if allow_llm:
             endpoint = self._resolve_llm_endpoint(probe_loopback=True)
             if endpoint:
                 llm_result = self._query_local_gemma4(endpoint, request, context_bundle, intent=intent)
                 if llm_result is not None:
-                    raw_content = llm_result["content"]
-                    extracted = _extract_prompt_line(raw_content)
-                    if extracted:
-                        suggested_prompt = extracted
+                    raw_content, llm_raw_daw_actions = extract_and_strip_daw_actions(llm_result["content"])
+                    llm_extracted_prompt = _extract_prompt_line(raw_content)
+                    if llm_extracted_prompt:
+                        suggested_prompt = llm_extracted_prompt
                         if not explicit_bpm:
-                            llm_bpm = self._extract_bpm(extracted.lower(), fallback=0)
+                            llm_bpm = self._extract_bpm(llm_extracted_prompt.lower(), fallback=0)
                             if llm_bpm >= 40:
                                 final_bpm = llm_bpm
                     clean_reply = _strip_prompt_lines(raw_content)
@@ -1012,6 +1188,15 @@ class ApolloLocalAdapter(AgentProviderAdapter):
                         elapsed_ms=llm_ms,
                     ))
 
+        raw_daw_for_turn = llm_raw_daw_actions or infer_offline_daw_actions(msg, request.session_context.daw_state)
+        valid_daw_actions, daw_activities = validate_daw_actions(
+            raw_daw_for_turn,
+            settings_store=active_settings,
+            agency_mode=agency,
+            enabled_tool_ids=request.enabled_tool_ids,
+        )
+        tool_activities.extend(daw_activities)
+
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         usage = TokenUsageRecord(
             provider_id=self.provider_id,
@@ -1024,6 +1209,31 @@ class ApolloLocalAdapter(AgentProviderAdapter):
             estimated=usage_estimated,
         )
 
+        daw_card = build_daw_action_card(valid_daw_actions, agency, settings_store=active_settings)
+        if valid_daw_actions and not is_song_generation_request(msg) and not llm_extracted_prompt:
+            # Pure DAW edit inferred by LLM (user did not ask to generate a brand-new song)
+            return AgentTurnResponse(
+                request_id=request.request_id,
+                thread_id=request.thread_id,
+                provider_id=self.provider_id,
+                provider_name=self.display_name,
+                agency_mode=agency.value,
+                reply_text=reply,
+                suggested_prompt="",
+                suggested_negative_prompt="",
+                suggested_action="apply_daw_actions",
+                suggested_genre="",
+                suggested_bpm=0,
+                suggested_bars=0,
+                tool_notes=tool_notes,
+                tool_activities=tool_activities,
+                action_cards=[daw_card] if daw_card is not None else [],
+                daw_actions=valid_daw_actions,
+                usage=usage,
+                memory_applied=applied_memories,
+                status="ok",
+            )
+
         action_cards = _build_action_cards(
             agency_mode=agency,
             suggested_prompt=suggested_prompt,
@@ -1033,6 +1243,8 @@ class ApolloLocalAdapter(AgentProviderAdapter):
             suggested_bars=extracted_bars,
             suggested_action="generate",
         )
+        if daw_card is not None:
+            action_cards.insert(0, daw_card)
 
         return AgentTurnResponse(
             request_id=request.request_id,
@@ -1050,6 +1262,7 @@ class ApolloLocalAdapter(AgentProviderAdapter):
             tool_notes=tool_notes,
             tool_activities=tool_activities,
             action_cards=action_cards,
+            daw_actions=valid_daw_actions,
             usage=usage,
             memory_applied=applied_memories,
             status="ok",
@@ -1295,6 +1508,7 @@ class AcpStdioAdapter(AgentProviderAdapter):
                     *local_draft.tool_activities,
                 ],
                 action_cards=local_draft.action_cards,
+                daw_actions=local_draft.daw_actions,
                 usage=TokenUsageRecord(
                     provider_id="apollo_local",
                     acp_host_id="apollo_local",
@@ -1389,6 +1603,7 @@ class AcpStdioAdapter(AgentProviderAdapter):
                 tool_notes=[f"ACP Host fallback: {outcome.error_message[:120]}"],
                 tool_activities=outcome.tool_activities + local_draft.tool_activities,
                 action_cards=local_draft.action_cards,
+                daw_actions=local_draft.daw_actions,
                 usage=TokenUsageRecord(
                     provider_id="apollo_local",
                     acp_host_id="apollo_local",
@@ -1406,15 +1621,62 @@ class AcpStdioAdapter(AgentProviderAdapter):
         if outcome.model_id:
             self._cached_model_id = outcome.model_id
 
-        extracted_prompt = self._extract_suggested_prompt(outcome.reply_text) or local_draft.suggested_prompt
-        action_cards = _build_action_cards(
+        raw_settings_store = (context_bundle or {}).get("settings_store")
+        active_settings: Optional[AgentSettingsStore] = (
+            raw_settings_store if isinstance(raw_settings_store, AgentSettingsStore) else self._settings
+        )
+        clean_reply, raw_daw_actions = extract_and_strip_daw_actions(outcome.reply_text)
+        valid_daw_actions, daw_activities = validate_daw_actions(
+            raw_daw_actions,
+            settings_store=active_settings,
             agency_mode=agency,
-            suggested_prompt=extracted_prompt,
-            suggested_negative_prompt=local_draft.suggested_negative_prompt,
-            suggested_genre=local_draft.suggested_genre,
-            suggested_bpm=local_draft.suggested_bpm,
-            suggested_bars=local_draft.suggested_bars,
-            suggested_action="generate" if extracted_prompt else "none",
+            enabled_tool_ids=request.enabled_tool_ids,
+        )
+        daw_card = build_daw_action_card(valid_daw_actions, agency, settings_store=active_settings)
+        extracted_prompt = self._extract_suggested_prompt(clean_reply)
+        song_req = is_song_generation_request(request.message)
+
+        if valid_daw_actions and not song_req and not extracted_prompt:
+            final_suggested_prompt = ""
+            final_suggested_negative = ""
+            final_suggested_action = "apply_daw_actions"
+            final_suggested_genre = ""
+            final_suggested_bpm = 0
+            final_suggested_bars = 0
+            action_cards = [daw_card] if daw_card is not None else []
+        elif raw_daw_actions and not valid_daw_actions and not song_req and not extracted_prompt:
+            final_suggested_prompt = ""
+            final_suggested_negative = ""
+            final_suggested_action = "none"
+            final_suggested_genre = ""
+            final_suggested_bpm = 0
+            final_suggested_bars = 0
+            action_cards = []
+        else:
+            final_suggested_prompt = extracted_prompt or local_draft.suggested_prompt
+            final_suggested_negative = local_draft.suggested_negative_prompt
+            final_suggested_genre = local_draft.suggested_genre
+            final_suggested_bpm = local_draft.suggested_bpm
+            final_suggested_bars = local_draft.suggested_bars
+            final_suggested_action = "generate" if final_suggested_prompt else "none"
+            action_cards = _build_action_cards(
+                agency_mode=agency,
+                suggested_prompt=final_suggested_prompt,
+                suggested_negative_prompt=final_suggested_negative,
+                suggested_genre=final_suggested_genre,
+                suggested_bpm=final_suggested_bpm,
+                suggested_bars=final_suggested_bars,
+                suggested_action=final_suggested_action,
+            )
+            if daw_card is not None:
+                action_cards.insert(0, daw_card)
+
+        default_daw_reply = (
+            f"Prepared {len(valid_daw_actions)} DAW action"
+            + ("s" if len(valid_daw_actions) != 1 else "")
+            + "."
+            if valid_daw_actions
+            else local_draft.reply_text
         )
 
         return AgentTurnResponse(
@@ -1427,16 +1689,17 @@ class AcpStdioAdapter(AgentProviderAdapter):
             fallback_used=False,
             fallback_reason="",
             agency_mode=agency.value,
-            reply_text=outcome.reply_text or local_draft.reply_text,
-            suggested_prompt=extracted_prompt,
-            suggested_negative_prompt=local_draft.suggested_negative_prompt,
-            suggested_action="generate" if extracted_prompt else "none",
-            suggested_genre=local_draft.suggested_genre,
-            suggested_bpm=local_draft.suggested_bpm,
-            suggested_bars=local_draft.suggested_bars,
+            reply_text=clean_reply or default_daw_reply,
+            suggested_prompt=final_suggested_prompt,
+            suggested_negative_prompt=final_suggested_negative,
+            suggested_action=final_suggested_action,
+            suggested_genre=final_suggested_genre,
+            suggested_bpm=final_suggested_bpm,
+            suggested_bars=final_suggested_bars,
             tool_notes=[f"ACP Host: {self.display_name} ({outcome.model_id or self._host.command})"],
-            tool_activities=outcome.tool_activities,
+            tool_activities=list(outcome.tool_activities) + daw_activities,
             action_cards=action_cards,
+            daw_actions=valid_daw_actions,
             usage=outcome.usage,
             memory_applied=local_draft.memory_applied,
             streamed=on_chunk is not None,
@@ -1456,10 +1719,21 @@ class AcpStdioAdapter(AgentProviderAdapter):
             ctx = request.session_context.format_prompt_block()
             if ctx:
                 sections.append(ctx)
+            if request.session_context.daw_state:
+                daw_block = format_daw_state_for_prompt(request.session_context.daw_state)
+                if daw_block:
+                    sections.append(daw_block)
         if request.active_prompt:
             sections.append(f"[Active Prompt] {request.active_prompt}")
         if request.negative_prompt:
             sections.append(f"[Exclude] {request.negative_prompt}")
+        active_settings = (context_bundle or {}).get("settings_store")
+        daw_instructions = build_daw_tools_prompt_instructions(
+            enabled_tool_ids=request.enabled_tool_ids,
+            settings_store=active_settings if isinstance(active_settings, AgentSettingsStore) else None,
+        )
+        if daw_instructions:
+            sections.append(daw_instructions)
         if context_bundle:
             if context_bundle.get("skill_prompt_block"):
                 sections.append("[Enabled Skills]\n" + str(context_bundle["skill_prompt_block"]))
@@ -1472,7 +1746,8 @@ class AcpStdioAdapter(AgentProviderAdapter):
             sections.append("[Recent Thread]\n" + "\n".join(hist_lines))
         sections.append(
             "[User Request]\n" + request.message
-            + "\n\nIf proposing a generation prompt, include a line starting with `PROMPT:`."
+            + "\n\nIf proposing a generation prompt, include a line starting with `PROMPT:`. "
+            "If applying DAW mix/track/FX/MIDI edits, append a fenced `daw_actions` JSON block."
         )
         return "\n\n".join(sections)
 
@@ -1538,6 +1813,7 @@ class FrontierSDKStubAdapter(AgentProviderAdapter):
             tool_notes=[f"Provider: {self.display_name} (pending sign-in)", *local_fallback.tool_notes],
             tool_activities=local_fallback.tool_activities,
             action_cards=local_fallback.action_cards,
+            daw_actions=local_fallback.daw_actions,
             status="auth_required",
         )
 
@@ -1586,11 +1862,15 @@ class AgentBridgeRegistry:
             prev_adapters = dict(self._adapters)
             settings = self.settings_store.get()
             adapters: Dict[str, AgentProviderAdapter] = {}
-            adapters["apollo_local"] = ApolloLocalAdapter()
+            adapters["apollo_local"] = ApolloLocalAdapter(settings_store=self.settings_store)
 
             for inst in settings.provider_instances:
                 if inst.driver_kind == "byok_http":
-                    byok = ByokHttpAdapter(inst, secret_store=self.secret_store)
+                    byok = ByokHttpAdapter(
+                        inst,
+                        secret_store=self.secret_store,
+                        settings_store=self.settings_store,
+                    )
                     prev = prev_adapters.get(inst.provider_id)
                     if isinstance(prev, ByokHttpAdapter):
                         byok._cached_auth_status = prev._cached_auth_status
@@ -1817,6 +2097,7 @@ class AgentBridgeRegistry:
             enabled_kb_ids=req.enabled_kb_ids,
             enabled_tool_ids=req.enabled_tool_ids,
         )
+        context_bundle["settings_store"] = self.settings_store
 
         applied_memories: List[str] = []
         if settings.progressive_learning_enabled:

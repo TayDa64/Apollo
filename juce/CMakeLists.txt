@@ -117,6 +117,8 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/Project/ProjectState.h
     Source/Project/AgentThreadState.cpp
     Source/Project/AgentThreadState.h
+    Source/Project/DawToolExecutor.cpp
+    Source/Project/DawToolExecutor.h
     
     # Audio Engine
     Source/Audio/AudioEngine.cpp
@@ -734,6 +736,8 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/Project/ProjectState.h
     Source/Project/AgentThreadState.cpp
     Source/Project/AgentThreadState.h
+    Source/Project/DawToolExecutor.cpp
+    Source/Project/DawToolExecutor.h
     Source/Communication/Messages.h
     Source/Communication/OSCBridge.cpp
     Source/Communication/OSCBridge.h

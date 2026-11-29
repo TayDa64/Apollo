@@ -38,8 +38,14 @@ from .contracts import (
     normalize_auth_method,
     sanitize_metric_identifier,
 )
+from .daw_tools import (
+    build_daw_action_card,
+    extract_and_strip_daw_actions,
+    is_song_generation_request,
+    validate_daw_actions,
+)
 from .secrets import SecretStore, redact_secrets
-from .settings import ProviderInstanceConfig
+from .settings import AgentSettingsStore, ProviderInstanceConfig
 from .usage import estimate_token_count
 
 
@@ -158,10 +164,12 @@ class ByokHttpAdapter(AgentProviderAdapter):
         config: ProviderInstanceConfig,
         secret_store: SecretStore,
         urlopen_fn: Optional[Callable[..., Any]] = None,
+        settings_store: Optional[AgentSettingsStore] = None,
     ) -> None:
         self._config = config
         self._secrets = secret_store
         self._urlopen = urlopen_fn or urllib.request.urlopen
+        self._settings = settings_store
 
         self.provider_id = config.provider_id
         self.display_name = config.display_name
@@ -465,13 +473,48 @@ class ByokHttpAdapter(AgentProviderAdapter):
 
         self._cached_auth_status = "ready"
         raw_reply = _strip_think_blocks(stream_res.reply_text)
+        clean_no_daw, raw_daw_actions = extract_and_strip_daw_actions(raw_reply)
+        raw_settings_store = (context_bundle or {}).get("settings_store")
+        active_settings: Optional[AgentSettingsStore] = (
+            raw_settings_store if isinstance(raw_settings_store, AgentSettingsStore) else self._settings
+        )
+        valid_daw_actions, daw_activities = validate_daw_actions(
+            raw_daw_actions,
+            settings_store=active_settings,
+            agency_mode=agency,
+            enabled_tool_ids=request.enabled_tool_ids,
+        )
+        daw_card = build_daw_action_card(valid_daw_actions, agency, settings_store=active_settings)
         resolved_model = sanitize_metric_identifier(
             stream_res.model_id or self.model_id or self.provider_preset,
             default=self.provider_id,
         )
+        extracted_prompt = _extract_prompt_line(clean_no_daw)
+        song_req = is_song_generation_request(msg)
 
-        if intent == "conversational":
-            reply_text = _strip_prompt_lines(raw_reply) or local_draft.reply_text
+        if valid_daw_actions and not song_req and not extracted_prompt:
+            default_daw_reply = (
+                f"Prepared {len(valid_daw_actions)} DAW action"
+                + ("s" if len(valid_daw_actions) != 1 else "")
+                + "."
+            )
+            reply_text = _strip_prompt_lines(clean_no_daw) or default_daw_reply
+            suggested_prompt = ""
+            suggested_action = "apply_daw_actions"
+            suggested_genre = ""
+            suggested_bpm = 0
+            suggested_bars = 0
+            action_cards = [daw_card] if daw_card is not None else []
+        elif intent == "daw_edit" or (raw_daw_actions and not valid_daw_actions and not song_req and not extracted_prompt):
+            reply_text = _strip_prompt_lines(clean_no_daw) or local_draft.reply_text
+            suggested_prompt = ""
+            suggested_action = "none"
+            suggested_genre = ""
+            suggested_bpm = 0
+            suggested_bars = 0
+            action_cards = []
+        elif intent == "conversational":
+            reply_text = _strip_prompt_lines(clean_no_daw) or local_draft.reply_text
             suggested_prompt = ""
             suggested_action = "none"
             suggested_genre = ""
@@ -479,9 +522,8 @@ class ByokHttpAdapter(AgentProviderAdapter):
             suggested_bars = 0
             action_cards = []
         else:
-            extracted_prompt = _extract_prompt_line(raw_reply)
             suggested_prompt = extracted_prompt or local_draft.suggested_prompt
-            reply_text = _strip_prompt_lines(raw_reply) or local_draft.reply_text
+            reply_text = _strip_prompt_lines(clean_no_daw) or local_draft.reply_text
             suggested_bpm = local_draft.suggested_bpm
             if extracted_prompt and not explicit_bpm:
                 llm_bpm = ApolloLocalAdapter._extract_bpm(extracted_prompt.lower(), fallback=0)
@@ -499,6 +541,8 @@ class ByokHttpAdapter(AgentProviderAdapter):
                 suggested_bars=suggested_bars,
                 suggested_action=suggested_action,
             )
+            if daw_card is not None:
+                action_cards.insert(0, daw_card)
 
         usage = TokenUsageRecord(
             provider_id=self.provider_id,
@@ -540,7 +584,8 @@ class ByokHttpAdapter(AgentProviderAdapter):
                 status="completed",
                 summary=f"{resolved_model} ({stream_res.latency_ms}ms)",
                 elapsed_ms=stream_res.latency_ms,
-            )
+            ),
+            *daw_activities,
         ]
 
         return AgentTurnResponse(
@@ -555,7 +600,7 @@ class ByokHttpAdapter(AgentProviderAdapter):
             agency_mode=agency.value,
             reply_text=reply_text,
             suggested_prompt=suggested_prompt,
-            suggested_negative_prompt=local_draft.suggested_negative_prompt if suggested_action != "none" else "",
+            suggested_negative_prompt=local_draft.suggested_negative_prompt if suggested_action in ("generate", "regenerate") else "",
             suggested_action=suggested_action,
             suggested_genre=suggested_genre,
             suggested_bpm=suggested_bpm,
@@ -563,6 +608,7 @@ class ByokHttpAdapter(AgentProviderAdapter):
             tool_notes=[f"BYOK HTTP: {self.display_name} ({resolved_model})"],
             tool_activities=tool_activities,
             action_cards=action_cards,
+            daw_actions=valid_daw_actions,
             usage=usage,
             memory_applied=local_draft.memory_applied,
             streamed=on_chunk is not None,
@@ -611,6 +657,7 @@ class ByokHttpAdapter(AgentProviderAdapter):
                 *local_draft.tool_activities,
             ],
             action_cards=local_draft.action_cards,
+            daw_actions=local_draft.daw_actions,
             usage=TokenUsageRecord(
                 provider_id="apollo_local",
                 acp_host_id="apollo_local",

@@ -506,11 +506,11 @@ Response with scanned sample instruments.
 - `/take/rendered`: `{"schema_version": 1, "request_id": "...", "track": "...", "take_id": "...", "output_path": "...", "success": true}`
 
 ### Producer Agent Bridge (Client → Server, additive on `SCHEMA_VERSION = 1`)
-- `/agent/chat`: Send conversational turn (`request_id`, `thread_id`, `project_id`, `provider_id`, `agency_mode`: `"ask"|"one_click"|"auto"`, `message`, `active_prompt`, `negative_prompt`, `session_context`, `stream`, `history`)
+- `/agent/chat`: Send conversational turn (`request_id`, `thread_id`, `project_id`, `provider_id`, `agency_mode`: `"ask"|"one_click"|"auto"`, `message`, `active_prompt`, `negative_prompt`, `session_context`, `stream`, `history`). When session context is attached, `session_context` carries an optional Slice 2 `daw_state` snapshot (`bpm`, `key`, `genre`, `bars`, `mastering_preset`, `tracks`: `[{"index", "name", "track_type", "volume", "volume_db", "pan", "stereo_width", "mute", "solo", "midi_channel", "note_count"}]`, `fx_buses`: `[{"bus", "units": [{"type", "display_name", "enabled"}]}]`).
 - `/agent/cancel`: Cancel in-flight streaming agent turn (`request_id`)
 - `/agent/providers`: Query installed/pluggable local, BYOK HTTP & Universal ACP stdio providers + module manifests
-- `/agent/settings/get`: Fetch persistent user settings (skills, knowledgebases, tools, `provider_instances`, ACP hosts, telemetry opt-in flags)
-- `/agent/settings/update`: Patch & persist user settings (supports `upsert_provider_instance`, `remove_provider_instance`, `toggle_provider_instance` alongside `upsert_acp_host`, `remove_acp_host`, `toggle_acp_host`)
+- `/agent/settings/get`: Fetch persistent user settings (skills, knowledgebases, tools, `provider_instances`, ACP hosts, `model_storage`, telemetry opt-in flags)
+- `/agent/settings/update`: Patch & persist user settings (supports `upsert_provider_instance`, `remove_provider_instance`, `toggle_provider_instance`, `update_model_storage`, alongside `upsert_acp_host`, `remove_acp_host`, `toggle_acp_host`)
 - `/agent/usage/get`: Fetch local per-ACP-host numeric token usage breakdown (zero user content)
 - `/agent/usage/reset`: Reset local usage stats (optional `host_id`)
 - `/agent/memory/get`: Fetch persistent/progressive memory items & thread summaries
@@ -523,7 +523,12 @@ Response with scanned sample instruments.
 
 ### Producer Agent Bridge Responses (Server → Client)
 - `/agent/stream`: Real-time streaming chunks (`seq`, `kind`: `"text"|"thought"|"tool_call"|"tool_update"|"usage"|"done"`, `delta`, `tool_activity`, `usage`, `done`)
-- `/agent/reply`: Final structured reply (`reply_text`, `suggested_prompt`, `action_cards`, `tool_activities`, `usage`, `memory_applied`, `status`, plus additive P1 fields: `actual_provider_id`, `actual_model_id`, `fallback_used`, `fallback_reason`, `auth_methods`)
+- `/agent/reply`: Final structured reply (`reply_text`, `suggested_prompt`, `action_cards`, `tool_activities`, `usage`, `memory_applied`, `status`, plus additive P1 fields: `actual_provider_id`, `actual_model_id`, `fallback_used`, `fallback_reason`, `auth_methods`, plus additive Slice 2 field: `daw_actions` — array of up to 16 validated Tier 1 / Safe Tier 2 DAW actions `{"action_id", "tool_name", "category", "target", "summary", "params"}` executed atomically in one `UndoManager` transaction on JUCE):
+  - Transport (`daw_transport_control`): `set_bpm` (`bpm` 40..240), `set_key` (`key`), `set_genre` (`genre`), `set_bars` (`bars` 4..32), `set_mastering_preset` (`preset`)
+  - Mixer (`daw_mixer_control`): `set_track_volume` (`track`, `volume_db` -60..6 | `delta_db` -24..12 | `volume` 0..1.5), `set_track_pan` (`track`, `pan` -1..1), `set_track_stereo_width` (`track`, `width` 0..2), `set_track_mute` (`track`, `muted`), `set_track_solo` (`track`, `solo`)
+  - FX (`daw_fx_control`): `set_fx_enabled` (`bus`, `fx`, `enabled`), `set_fx_param` (`bus`, `fx`, `param`, `value`)
+  - Safe Tier 2 MIDI (`daw_midi_edit`): `transpose_track_notes` (`track`, `semitones` -24..24), `scale_track_velocity` (`track`, `factor` 0.1..2.0 | `delta` -64..64), `quantize_track_notes` (`track`, `grid_beats` 0.0625..2.0, `strength` 0..1)
+  - Destructive ops (`delete_track`, `delete_audio_clip`, etc.) are explicitly rejected on both Python and JUCE sides.
 - `/agent/providers_response`: `{"providers": [...], "modules": [...]}` (each provider includes additive P1 fields: `driver_kind`, `provider_preset`, `auth_status`, `requires_api_key`, `has_api_key`, `base_url`, `model_id`, `custom`, `auth_methods`)
 - `/agent/settings_response`: Persistent user settings JSON (includes `provider_instances` with zero plaintext secrets)
 - `/agent/usage_response`: Per-ACP-host numeric token usage breakdown + telemetry opt-in status
