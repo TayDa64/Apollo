@@ -12,7 +12,10 @@
 
 #include <juce_osc/juce_osc.h>
 #include <juce_core/juce_core.h>
+#include <cstdint>
+#include <functional>
 #include <unordered_map>
+#include <vector>
 #include "Messages.h"
 
 //==============================================================================
@@ -100,8 +103,12 @@ public:
         virtual void onTakeRendered(const juce::String& track, const juce::String& outputPath) {}
 
         // Producer Agent Bridge callbacks
+        virtual void onAgentStreamChunkReceived(const AgentStreamChunk& chunk) { juce::ignoreUnused(chunk); }
         virtual void onAgentReplyReceived(const AgentChatReply& reply) { juce::ignoreUnused(reply); }
         virtual void onAgentProvidersReceived(const juce::String& json) { juce::ignoreUnused(json); }
+        virtual void onAgentSettingsReceived(const juce::String& json) { juce::ignoreUnused(json); }
+        virtual void onAgentUsageReceived(const juce::String& json) { juce::ignoreUnused(json); }
+        virtual void onAgentMemoryReceived(const juce::String& json) { juce::ignoreUnused(json); }
     };
     
     //==============================================================================
@@ -160,12 +167,31 @@ public:
 
     // Producer Agent Bridge
     void sendAgentChat(const AgentChatRequest& request);
+    void sendAgentCancel(const juce::String& requestId);
     void sendAgentProvidersRequest();
+    void sendAgentSettingsGet();
+    void sendAgentSettingsUpdate(const juce::String& patchJson);
+    void sendAgentUsageGet();
+    void sendAgentUsageReset(const juce::String& hostId = {});
+    void sendAgentMemoryGet(const juce::String& projectId = {});
+    void sendAgentMemoryFeedback(const juce::String& feedbackJson);
     
     //==============================================================================
     // Listeners
     void addListener(Listener* listener);
     void removeListener(Listener* listener);
+
+    /** Feed a constructed OSC message directly into the receive pipeline (headless tests/diagnostics). */
+    void processIncomingOscMessage(const juce::OSCMessage& message) { oscMessageReceived(message); }
+
+    /** Number of currently buffered partial /agent/chunk transfers (diagnostics/tests). */
+    size_t getPendingAgentChunkTransferCount() const { return agentChunkAssembly.size(); }
+
+    /** Override monotonic chunk eviction clock for deterministic stale-transfer tests. */
+    void setChunkClockForTesting(std::function<int64_t()> clockFn) { chunkClockProvider = std::move(clockFn); }
+
+    /** Bind only the UDP OSCReceiver on a local port without starting reconnect/ping timers (tests). */
+    bool bindReceiverForTesting(int port) { return receiver.connect(port); }
     
 private:
     //==============================================================================
@@ -201,8 +227,16 @@ private:
     void handleTakeRendered(const juce::OSCMessage& message);
 
     // Producer Agent Bridge handlers
+    void handleAgentStream(const juce::OSCMessage& message);
     void handleAgentReply(const juce::OSCMessage& message);
     void handleAgentProviders(const juce::OSCMessage& message);
+    void handleAgentSettings(const juce::OSCMessage& message);
+    void handleAgentUsage(const juce::OSCMessage& message);
+    void handleAgentMemory(const juce::OSCMessage& message);
+    void handleAgentChunk(const juce::OSCMessage& message);
+    void dispatchAgentJsonPayload(const juce::String& targetAddress, const juce::String& jsonStr);
+    static bool isSupportedAgentChunkTarget(const juce::String& targetAddress);
+    int64_t getChunkNowMs() const;
     
     //==============================================================================
     void sendMessage(const juce::String& address, const juce::String& jsonPayload = {});
@@ -231,9 +265,15 @@ private:
         int totalChunks = 0;
         int receivedChunks = 0;
         juce::StringArray chunks;
+        std::vector<uint8_t> received;
+        int64_t lastUpdatedMs = 0;
+        uint64_t lastUpdatedSeq = 0;
     };
 
     std::unordered_map<std::string, ChunkAssembly> expansionInstrumentsChunkAssembly;
+    std::unordered_map<std::string, ChunkAssembly> agentChunkAssembly;
+    uint64_t chunkUpdateSequence = 0;
+    std::function<int64_t()> chunkClockProvider;
     
     // Timing
     std::atomic<int64_t> lastPongTime { 0 };

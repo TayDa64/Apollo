@@ -327,9 +327,53 @@ void OSCBridge::sendAgentChat(const AgentChatRequest& request)
     sendMessage(OSCAddresses::agentChat, mutableRequest.toJson());
 }
 
+void OSCBridge::sendAgentCancel(const juce::String& requestId)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("schema_version", SCHEMA_VERSION);
+    obj->setProperty("request_id", requestId);
+    sendMessage(OSCAddresses::agentCancel, juce::JSON::toString(juce::var(obj.get()), true));
+}
+
 void OSCBridge::sendAgentProvidersRequest()
 {
     sendMessage(OSCAddresses::agentProviders, "{}");
+}
+
+void OSCBridge::sendAgentSettingsGet()
+{
+    sendMessage(OSCAddresses::agentSettingsGet, "{}");
+}
+
+void OSCBridge::sendAgentSettingsUpdate(const juce::String& patchJson)
+{
+    sendMessage(OSCAddresses::agentSettingsUpdate, patchJson.isNotEmpty() ? patchJson : "{}");
+}
+
+void OSCBridge::sendAgentUsageGet()
+{
+    sendMessage(OSCAddresses::agentUsageGet, "{}");
+}
+
+void OSCBridge::sendAgentUsageReset(const juce::String& hostId)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    if (hostId.isNotEmpty())
+        obj->setProperty("host_id", hostId);
+    sendMessage(OSCAddresses::agentUsageReset, juce::JSON::toString(juce::var(obj.get()), true));
+}
+
+void OSCBridge::sendAgentMemoryGet(const juce::String& projectId)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    if (projectId.isNotEmpty())
+        obj->setProperty("project_id", projectId);
+    sendMessage(OSCAddresses::agentMemoryGet, juce::JSON::toString(juce::var(obj.get()), true));
+}
+
+void OSCBridge::sendAgentMemoryFeedback(const juce::String& feedbackJson)
+{
+    sendMessage(OSCAddresses::agentMemoryFeedback, feedbackJson.isNotEmpty() ? feedbackJson : "{}");
 }
 
 //==============================================================================
@@ -382,10 +426,20 @@ void OSCBridge::oscMessageReceived(const juce::OSCMessage& message)
     else if (address == OSCAddresses::takeRendered)
         handleTakeRendered(message);
     // Producer Agent Bridge responses
+    else if (address == OSCAddresses::agentStream)
+        handleAgentStream(message);
     else if (address == OSCAddresses::agentReply)
         handleAgentReply(message);
     else if (address == OSCAddresses::agentProvidersResponse)
         handleAgentProviders(message);
+    else if (address == OSCAddresses::agentSettingsResponse)
+        handleAgentSettings(message);
+    else if (address == OSCAddresses::agentUsageResponse)
+        handleAgentUsage(message);
+    else if (address == OSCAddresses::agentMemoryResponse)
+        handleAgentMemory(message);
+    else if (address == OSCAddresses::agentChunk)
+        handleAgentChunk(message);
     else
         DBG("OSCBridge: Unknown address: " << address);
 }
@@ -742,9 +796,22 @@ void OSCBridge::handleTakeRendered(const juce::OSCMessage& message)
     }
 }
 
+void OSCBridge::handleAgentStream(const juce::OSCMessage& message)
+{
+    if (message.isEmpty() || !message[0].isString())
+        return;
+
+    auto jsonStr = message[0].getString();
+    auto chunk = AgentStreamChunk::fromJson(jsonStr);
+    listeners.call([&](Listener& l)
+    {
+        l.onAgentStreamChunkReceived(chunk);
+    });
+}
+
 void OSCBridge::handleAgentReply(const juce::OSCMessage& message)
 {
-    if (message.isEmpty())
+    if (message.isEmpty() || !message[0].isString())
         return;
 
     auto jsonStr = message[0].getString();
@@ -757,7 +824,7 @@ void OSCBridge::handleAgentReply(const juce::OSCMessage& message)
 
 void OSCBridge::handleAgentProviders(const juce::OSCMessage& message)
 {
-    if (message.isEmpty())
+    if (message.isEmpty() || !message[0].isString())
         return;
 
     auto jsonStr = message[0].getString();
@@ -765,6 +832,187 @@ void OSCBridge::handleAgentProviders(const juce::OSCMessage& message)
     {
         l.onAgentProvidersReceived(jsonStr);
     });
+}
+
+void OSCBridge::handleAgentSettings(const juce::OSCMessage& message)
+{
+    if (message.isEmpty() || !message[0].isString())
+        return;
+
+    auto jsonStr = message[0].getString();
+    listeners.call([&](Listener& l)
+    {
+        l.onAgentSettingsReceived(jsonStr);
+    });
+}
+
+void OSCBridge::handleAgentUsage(const juce::OSCMessage& message)
+{
+    if (message.isEmpty() || !message[0].isString())
+        return;
+
+    auto jsonStr = message[0].getString();
+    listeners.call([&](Listener& l)
+    {
+        l.onAgentUsageReceived(jsonStr);
+    });
+}
+
+void OSCBridge::handleAgentMemory(const juce::OSCMessage& message)
+{
+    if (message.isEmpty() || !message[0].isString())
+        return;
+
+    auto jsonStr = message[0].getString();
+    listeners.call([&](Listener& l)
+    {
+        l.onAgentMemoryReceived(jsonStr);
+    });
+}
+
+void OSCBridge::dispatchAgentJsonPayload(const juce::String& targetAddress, const juce::String& jsonStr)
+{
+    if (targetAddress == OSCAddresses::agentStream)
+    {
+        auto chunk = AgentStreamChunk::fromJson(jsonStr);
+        listeners.call([&](Listener& l) { l.onAgentStreamChunkReceived(chunk); });
+    }
+    else if (targetAddress == OSCAddresses::agentReply)
+    {
+        auto reply = AgentChatReply::fromJson(jsonStr);
+        listeners.call([&](Listener& l) { l.onAgentReplyReceived(reply); });
+    }
+    else if (targetAddress == OSCAddresses::agentProvidersResponse)
+    {
+        listeners.call([&](Listener& l) { l.onAgentProvidersReceived(jsonStr); });
+    }
+    else if (targetAddress == OSCAddresses::agentSettingsResponse)
+    {
+        listeners.call([&](Listener& l) { l.onAgentSettingsReceived(jsonStr); });
+    }
+    else if (targetAddress == OSCAddresses::agentUsageResponse)
+    {
+        listeners.call([&](Listener& l) { l.onAgentUsageReceived(jsonStr); });
+    }
+    else if (targetAddress == OSCAddresses::agentMemoryResponse)
+    {
+        listeners.call([&](Listener& l) { l.onAgentMemoryReceived(jsonStr); });
+    }
+}
+
+bool OSCBridge::isSupportedAgentChunkTarget(const juce::String& targetAddress)
+{
+    return targetAddress == OSCAddresses::agentStream
+        || targetAddress == OSCAddresses::agentReply
+        || targetAddress == OSCAddresses::agentProvidersResponse
+        || targetAddress == OSCAddresses::agentSettingsResponse
+        || targetAddress == OSCAddresses::agentUsageResponse
+        || targetAddress == OSCAddresses::agentMemoryResponse;
+}
+
+int64_t OSCBridge::getChunkNowMs() const
+{
+    if (chunkClockProvider)
+        return chunkClockProvider();
+    return static_cast<int64_t>(juce::Time::getMillisecondCounterHiRes());
+}
+
+void OSCBridge::handleAgentChunk(const juce::OSCMessage& message)
+{
+    // Expected args: targetAddress (string), transferId (string), chunkIndex (int32), totalChunks (int32), chunkPayload (string)
+    if (message.size() < 5)
+        return;
+
+    if (!message[0].isString() || !message[1].isString()
+        || !message[2].isInt32() || !message[3].isInt32()
+        || !message[4].isString())
+    {
+        return;
+    }
+
+    const auto targetAddress = message[0].getString();
+    const auto transferId = message[1].getString();
+    const int chunkIndex = message[2].getInt32();
+    const int totalChunks = message[3].getInt32();
+    const auto chunkPayload = message[4].getString();
+
+    if (!isSupportedAgentChunkTarget(targetAddress) || transferId.isEmpty()
+        || totalChunks <= 0 || totalChunks > 512
+        || chunkIndex < 0 || chunkIndex >= totalChunks)
+    {
+        return;
+    }
+
+    const int64_t nowMs = getChunkNowMs();
+    constexpr int64_t kStaleTransferTimeoutMs = 15000;
+    constexpr size_t kMaxPendingTransfers = 32;
+    const std::string transferKey = (targetAddress + "|" + transferId).toStdString();
+
+    // Evict stale (>15s) partial transfers without disturbing active healthy transfers
+    for (auto it = agentChunkAssembly.begin(); it != agentChunkAssembly.end(); )
+    {
+        if (it->first != transferKey
+            && (nowMs - it->second.lastUpdatedMs) > kStaleTransferTimeoutMs)
+        {
+            it = agentChunkAssembly.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    // If still at capacity when starting a new transfer, evict strictly the oldest partial transfer
+    if (agentChunkAssembly.find(transferKey) == agentChunkAssembly.end())
+    {
+        while (agentChunkAssembly.size() >= kMaxPendingTransfers)
+        {
+            auto oldestIt = agentChunkAssembly.begin();
+            for (auto it = agentChunkAssembly.begin(); it != agentChunkAssembly.end(); ++it)
+            {
+                if (it->second.lastUpdatedMs < oldestIt->second.lastUpdatedMs
+                    || (it->second.lastUpdatedMs == oldestIt->second.lastUpdatedMs
+                        && it->second.lastUpdatedSeq < oldestIt->second.lastUpdatedSeq))
+                {
+                    oldestIt = it;
+                }
+            }
+            agentChunkAssembly.erase(oldestIt);
+        }
+    }
+
+    auto& assembly = agentChunkAssembly[transferKey];
+    if (assembly.totalChunks != totalChunks || assembly.received.size() != static_cast<size_t>(totalChunks))
+    {
+        assembly.totalChunks = totalChunks;
+        assembly.receivedChunks = 0;
+        assembly.chunks.clear();
+        assembly.chunks.ensureStorageAllocated(totalChunks);
+        for (int i = 0; i < totalChunks; ++i)
+            assembly.chunks.add({});
+        assembly.received.assign(static_cast<size_t>(totalChunks), 0);
+    }
+
+    assembly.lastUpdatedMs = nowMs;
+    assembly.lastUpdatedSeq = ++chunkUpdateSequence;
+
+    const size_t idx = static_cast<size_t>(chunkIndex);
+    if (assembly.received[idx] == 0)
+    {
+        assembly.received[idx] = 1;
+        assembly.receivedChunks++;
+        assembly.chunks.set(chunkIndex, chunkPayload);
+    }
+
+    if (assembly.receivedChunks < assembly.totalChunks)
+        return;
+
+    juce::String fullJson;
+    for (const auto& part : assembly.chunks)
+        fullJson += part;
+
+    agentChunkAssembly.erase(transferKey);
+    dispatchAgentJsonPayload(targetAddress, fullJson);
 }
 
 //==============================================================================

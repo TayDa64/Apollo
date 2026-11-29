@@ -137,6 +137,27 @@ namespace Project
         static const juce::Identifier path("path");
         static const juce::Identifier id("id");
         static const juce::Identifier bus("bus");
+
+        // Producer Agent Chat Threads & History (Slice 1 .mmg persistence)
+        static const juce::Identifier AGENT_CHAT("AGENT_CHAT");
+        static const juce::Identifier AGENT_THREAD("AGENT_THREAD");
+        static const juce::Identifier AGENT_MESSAGE("AGENT_MESSAGE");
+        static const juce::Identifier activeThreadId("activeThreadId");
+        static const juce::Identifier threadId("threadId");
+        static const juce::Identifier title("title");
+        static const juce::Identifier providerId("providerId");
+        static const juce::Identifier agencyMode("agencyMode");
+        static const juce::Identifier attachContext("attachContext");
+        static const juce::Identifier role("role");
+        static const juce::Identifier body("body");
+        static const juce::Identifier suggestedPrompt("suggestedPrompt");
+        static const juce::Identifier updatedAt("updatedAt");
+        static const juce::Identifier inputTokens("inputTokens");
+        static const juce::Identifier outputTokens("outputTokens");
+        static const juce::Identifier totalTokens("totalTokens");
+        static const juce::Identifier tokensEstimated("tokensEstimated");
+        static const juce::Identifier toolActivitiesJson("toolActivitiesJson");
+        static const juce::Identifier actionCardsJson("actionCardsJson");
     }
 
     //==============================================================================
@@ -268,6 +289,7 @@ namespace Project
         juce::ValueTree getInstrumentsNode();
         juce::ValueTree getFXChainsNode();
         juce::ValueTree getMpcPadsNode();
+        juce::ValueTree getAgentChatNode();
         
         //==============================================================================
         // FX Chain Management

@@ -115,6 +115,15 @@ public:
     void cancelRequested() override;
     void analyzeUrlRequested(const juce::String& url) override;
     void agentChatRequested(const AgentChatRequest& request) override;
+    void agentCancelRequested(const juce::String& requestId) override;
+    void agentSettingsGetRequested() override;
+    void agentSettingsUpdateRequested(const juce::String& patchJson) override;
+    void agentUsageGetRequested() override;
+    void agentUsageResetRequested(const juce::String& hostId) override;
+    void agentMemoryGetRequested(const juce::String& projectId) override;
+    void agentMemoryFeedbackRequested(const juce::String& feedbackJson) override;
+    void agentApplyParametersRequested(int bpm, const juce::String& genre, bool undoable) override;
+    void agentUndoRequested() override;
     void sidebarCollapseToggled(bool collapsed) override;
     
     //==============================================================================
@@ -167,8 +176,12 @@ public:
 
     //==============================================================================
     // OSCBridge::Listener Producer Agent Bridge callbacks
+    void onAgentStreamChunkReceived(const AgentStreamChunk& chunk) override;
     void onAgentReplyReceived(const AgentChatReply& reply) override;
     void onAgentProvidersReceived(const juce::String& json) override;
+    void onAgentSettingsReceived(const juce::String& json) override;
+    void onAgentUsageReceived(const juce::String& json) override;
+    void onAgentMemoryReceived(const juce::String& json) override;
     
     //==============================================================================
     // TakeLanePanel::Listener
@@ -298,6 +311,7 @@ private:
     //==============================================================================
     // State
     bool serverConnected = false;
+    bool notifyingConnectionStatus = false;
     float currentProgress = 0.0f;
     juce::String currentStatus = "Ready";
     juce::String currentGenre = "auto";  // Default genre (synced with GenreSelector)

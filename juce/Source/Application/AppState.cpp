@@ -15,10 +15,12 @@
 AppState::AppState()
 {
     loadSettings();
+    projectState.addStateListener(this);
 }
 
 AppState::~AppState()
 {
+    projectState.removeStateListener(this);
     saveSettings();
 }
 
@@ -83,9 +85,12 @@ void AppState::newProject()
     projectState.newProject();
     currentProjectFile = juce::File();
     currentGeneration = GenerationState();
+    hasGeneratedContent = false;
+    referenceBpm = 0;
     unsavedChanges = false;
 
     listeners.call(&Listener::onNewProjectCreated);
+    listeners.call(&Listener::onSessionContextChanged);
 }
 
 bool AppState::loadProject(const juce::File& file)
@@ -97,13 +102,17 @@ bool AppState::loadProject(const juce::File& file)
     if (projectState.loadProject(file))
     {
         auto projectDir = file.getParentDirectory();
-        
+        currentGeneration = GenerationState();
+        hasGeneratedContent = false;
+        referenceBpm = 0;
+
         // Sync legacy state from ProjectState
         auto genNode = projectState.getState().getChildWithName(Project::IDs::GENERATION);
         if (genNode.isValid())
         {
             currentGeneration.prompt = genNode.getProperty(Project::IDs::prompt);
-            currentGeneration.bpm = genNode.getProperty(Project::IDs::bpm);
+            const int loadedBpm = (int)genNode.getProperty(Project::IDs::bpm, 90);
+            currentGeneration.bpm = (loadedBpm >= 40 && loadedBpm <= 240) ? loadedBpm : 90;
             currentGeneration.key = genNode.getProperty(Project::IDs::key);
             currentGeneration.genre = genNode.getProperty(Project::IDs::genre);
             
@@ -170,9 +179,14 @@ bool AppState::loadProject(const juce::File& file)
         
         currentProjectFile = file;
         unsavedChanges = false;
+        hasGeneratedContent = hasGeneratedOrLoadedContent();
+        referenceBpm = (hasGeneratedContent && currentGeneration.bpm >= 40 && currentGeneration.bpm <= 240)
+            ? currentGeneration.bpm
+            : 0;
         addRecentFile(file);
 
         listeners.call(&Listener::onProjectLoaded, file);
+        listeners.call(&Listener::onSessionContextChanged);
         return true;
     }
     
@@ -183,8 +197,13 @@ bool AppState::loadProject(const juce::File& file)
         auto* obj = json.getDynamicObject();
         if (obj)
         {
+            currentGeneration = GenerationState();
+            hasGeneratedContent = false;
+            referenceBpm = 0;
+
             currentGeneration.prompt = obj->getProperty("prompt").toString();
-            currentGeneration.bpm = obj->getProperty("bpm");
+            const int loadedBpm = (int)obj->getProperty("bpm");
+            currentGeneration.bpm = (loadedBpm >= 40 && loadedBpm <= 240) ? loadedBpm : 90;
             currentGeneration.key = obj->getProperty("key").toString();
             currentGeneration.genre = obj->getProperty("genre").toString();
             
@@ -200,7 +219,13 @@ bool AppState::loadProject(const juce::File& file)
             
             currentProjectFile = file;
             unsavedChanges = false;
+            hasGeneratedContent = hasGeneratedOrLoadedContent();
+            referenceBpm = (hasGeneratedContent && currentGeneration.bpm >= 40 && currentGeneration.bpm <= 240)
+                ? currentGeneration.bpm
+                : 0;
             addRecentFile(file);
+            listeners.call(&Listener::onProjectLoaded, file);
+            listeners.call(&Listener::onSessionContextChanged);
             return true;
         }
     }
@@ -427,6 +452,15 @@ void AppState::setServerPort(int port)
 
 //==============================================================================
 // Generation parameter accessors
+void AppState::notifyGenerationCompleted(const juce::File& f)
+{
+    hasGeneratedContent = true;
+    if (currentGeneration.bpm >= 40 && currentGeneration.bpm <= 240)
+        referenceBpm = currentGeneration.bpm;
+    listeners.call(&Listener::onGenerationCompleted, f);
+    listeners.call(&Listener::onSessionContextChanged);
+}
+
 int AppState::getBPM() const
 {
     return currentGeneration.bpm;
@@ -437,6 +471,8 @@ void AppState::setBPM(int newBPM)
     currentGeneration.bpm = newBPM;
     projectState.setGenerationData(currentGeneration.prompt, currentGeneration.bpm, currentGeneration.key, currentGeneration.genre);
     unsavedChanges = true;
+    listeners.call(&Listener::onTransportBpmChanged, newBPM);
+    listeners.call(&Listener::onSessionContextChanged);
 }
 
 juce::String AppState::getKey() const
@@ -449,6 +485,114 @@ void AppState::setKey(const juce::String& newKey)
     currentGeneration.key = newKey;
     projectState.setGenerationData(currentGeneration.prompt, currentGeneration.bpm, currentGeneration.key, currentGeneration.genre);
     unsavedChanges = true;
+    listeners.call(&Listener::onSessionContextChanged);
+}
+
+juce::String AppState::getGenre() const
+{
+    return currentGeneration.genre;
+}
+
+void AppState::setGenre(const juce::String& newGenre)
+{
+    currentGeneration.genre = newGenre;
+    projectState.setGenerationData(currentGeneration.prompt, currentGeneration.bpm, currentGeneration.key, currentGeneration.genre);
+    unsavedChanges = true;
+    listeners.call(&Listener::onSessionContextChanged);
+}
+
+void AppState::applyGenerationParameters(int bpm, const juce::String& genre)
+{
+    const bool hasValidBpm = (bpm >= 40 && bpm <= 240);
+    if (hasValidBpm)
+        currentGeneration.bpm = bpm;
+    if (genre.isNotEmpty())
+        currentGeneration.genre = genre;
+    projectState.setGenerationData(currentGeneration.prompt, currentGeneration.bpm, currentGeneration.key, currentGeneration.genre);
+    unsavedChanges = true;
+    if (hasValidBpm)
+        listeners.call(&Listener::onTransportBpmChanged, currentGeneration.bpm);
+    listeners.call(&Listener::onSessionContextChanged);
+}
+
+void AppState::syncGenerationFromProjectState()
+{
+    auto genNode = projectState.getState().getChildWithName(Project::IDs::GENERATION);
+    if (!genNode.isValid())
+        return;
+    const int restoredBpm = (int)genNode.getProperty(Project::IDs::bpm, currentGeneration.bpm);
+    if (restoredBpm >= 40 && restoredBpm <= 240)
+        currentGeneration.bpm = restoredBpm;
+    currentGeneration.prompt = genNode.getProperty(Project::IDs::prompt, currentGeneration.prompt).toString();
+    currentGeneration.key = genNode.getProperty(Project::IDs::key, currentGeneration.key).toString();
+    currentGeneration.genre = genNode.getProperty(Project::IDs::genre, currentGeneration.genre).toString();
+    listeners.call(&Listener::onTransportBpmChanged, currentGeneration.bpm);
+    listeners.call(&Listener::onSessionContextChanged);
+}
+
+void AppState::setReferenceBPM(int bpm)
+{
+    if (bpm >= 40 && bpm <= 240)
+    {
+        referenceBpm = bpm;
+        hasGeneratedContent = true;
+        listeners.call(&Listener::onSessionContextChanged);
+    }
+}
+
+void AppState::setBPMAndReference(int bpm)
+{
+    const int clamped = juce::jlimit(40, 240, bpm);
+    currentGeneration.bpm = clamped;
+    referenceBpm = clamped;
+    hasGeneratedContent = true;
+    projectState.setGenerationData(currentGeneration.prompt, currentGeneration.bpm, currentGeneration.key, currentGeneration.genre);
+    unsavedChanges = true;
+    listeners.call(&Listener::onTransportBpmChanged, clamped);
+    listeners.call(&Listener::onSessionContextChanged);
+}
+
+void AppState::clearReferenceBPM()
+{
+    referenceBpm = 0;
+    hasGeneratedContent = false;
+    listeners.call(&Listener::onSessionContextChanged);
+}
+
+bool AppState::hasGeneratedOrLoadedContent() const
+{
+    if (hasGeneratedContent)
+        return true;
+    if (currentGeneration.midiFile.existsAsFile() || currentGeneration.audioFile.existsAsFile())
+        return true;
+
+    const auto root = const_cast<Project::ProjectState&>(projectState).getState();
+    const auto notesNode = root.getChildWithName(Project::IDs::NOTES);
+    if (notesNode.isValid() && notesNode.getNumChildren() > 0)
+        return true;
+
+    const auto mixerNode = root.getChildWithName(Project::IDs::MIXER);
+    if (mixerNode.isValid())
+    {
+        for (int i = 0; i < mixerNode.getNumChildren(); ++i)
+        {
+            const auto trackNode = mixerNode.getChild(i);
+            if (!trackNode.hasType(Project::IDs::TRACK))
+                continue;
+            const auto clipsNode = trackNode.getChildWithName(Project::IDs::AUDIO_CLIPS);
+            if (clipsNode.isValid() && clipsNode.getNumChildren() > 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool AppState::isBpmDivergedFromReference() const
+{
+    return referenceBpm >= 40
+        && currentGeneration.bpm >= 40
+        && currentGeneration.bpm != referenceBpm
+        && hasGeneratedOrLoadedContent();
 }
 
 int AppState::getDurationBars() const
@@ -460,6 +604,7 @@ void AppState::setDurationBars(int bars)
 {
     durationBars = bars;
     unsavedChanges = true;
+    listeners.call(&Listener::onSessionContextChanged);
 }
 
 int AppState::getNumTakes() const
@@ -471,6 +616,7 @@ void AppState::setNumTakes(int takes)
 {
     numTakes = juce::jmax(1, takes);
     unsavedChanges = true;
+    listeners.call(&Listener::onSessionContextChanged);
 }
 
 juce::String AppState::getPrompt() const
@@ -561,4 +707,34 @@ void AppState::clearPendingReference()
     lastAnalysisBpm = 0;
     lastAnalysisKey = "";
     lastAnalysisGenre = "";
+}
+
+//==============================================================================
+// ValueTree::Listener (reactive workspace context sync)
+void AppState::valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property)
+{
+    if (tree.hasType(Project::IDs::TRACK) && property == Project::IDs::name)
+        listeners.call(&Listener::onSessionContextChanged);
+}
+
+void AppState::valueTreeChildAdded(juce::ValueTree& parent, juce::ValueTree& child)
+{
+    if (parent.hasType(Project::IDs::MIXER)
+        || child.hasType(Project::IDs::MIXER)
+        || child.hasType(Project::IDs::TRACK)
+        || child.hasType(Project::IDs::AUDIO_CLIP))
+    {
+        listeners.call(&Listener::onSessionContextChanged);
+    }
+}
+
+void AppState::valueTreeChildRemoved(juce::ValueTree& parent, juce::ValueTree& child, int /*index*/)
+{
+    if (parent.hasType(Project::IDs::MIXER)
+        || child.hasType(Project::IDs::MIXER)
+        || child.hasType(Project::IDs::TRACK)
+        || child.hasType(Project::IDs::AUDIO_CLIP))
+    {
+        listeners.call(&Listener::onSessionContextChanged);
+    }
 }

@@ -79,6 +79,10 @@ public:
     /** Optional provider used by the Tools menu to display checkmarks for open tools. */
     void setToolActiveProvider(std::function<bool(int)> provider) { toolActiveProvider = std::move(provider); }
 
+    /** Inspection helpers for BPM change safeguard state & diagnostics. */
+    bool isBpmSafeguardWarningActive() const noexcept { return bpmDivergedWarning; }
+    juce::String getBpmControlTooltip() { return bpmSlider.getTooltip(); }
+
 private:
     //==============================================================================
     /** Custom vector-drawn Metronome Pendulum icon button (left-click toggles click, right-click opens Count-In menu). */
@@ -133,6 +137,7 @@ private:
     void showCountInMenu(juce::Component* target);
     void updateMetronomeAndCountInTooltips();
     void updateTimeDisplay();
+    void updateBpmSafeguardHighlight();
     
     // Button callbacks
     void playClicked();
@@ -140,11 +145,15 @@ private:
     void stopClicked();
     
     // AppState::Listener
+    void onNewProjectCreated() override;
+    void onProjectLoaded(const juce::File& file) override;
     void onGenerationStarted() override;
     void onGenerationProgress(const GenerationProgress& progress) override;
     void onGenerationCompleted(const juce::File& outputFile) override;
     void onGenerationError(const juce::String& error) override;
     void onConnectionStatusChanged(bool connected) override;
+    void onSessionContextChanged() override;
+    void onTransportBpmChanged(int newBpm) override;
     
     // AudioEngine::Listener
     void transportStateChanged(mmg::AudioEngine::TransportState newState) override;
@@ -208,6 +217,9 @@ private:
     bool lastHasAudioState = false;
     bool lastUnsavedChangesState = false;
     bool lastHasProjectFileState = false;
+    bool bpmDivergedWarning = false;
+    int lastReferenceBpmShown = 0;
+    int lastCurrentBpmShown = 0;
     std::function<bool(int)> toolActiveProvider;
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TransportComponent)

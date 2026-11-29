@@ -163,7 +163,14 @@ class OSCAddresses:
 
     # Producer Agent Bridge (JUCE → Python)
     AGENT_CHAT = "/agent/chat"
+    AGENT_CANCEL = "/agent/cancel"
     AGENT_PROVIDERS = "/agent/providers"
+    AGENT_SETTINGS_GET = "/agent/settings/get"
+    AGENT_SETTINGS_UPDATE = "/agent/settings/update"
+    AGENT_USAGE_GET = "/agent/usage/get"
+    AGENT_USAGE_RESET = "/agent/usage/reset"
+    AGENT_MEMORY_GET = "/agent/memory/get"
+    AGENT_MEMORY_FEEDBACK = "/agent/memory/feedback"
     
     # Outgoing (Python → JUCE)
     PROGRESS = "/progress"
@@ -186,8 +193,13 @@ class OSCAddresses:
     EXPANSION_RESOLVE_RESPONSE = "/expansion/resolve_response"
 
     # Producer Agent Bridge responses (Python → JUCE)
+    AGENT_STREAM = "/agent/stream"
     AGENT_REPLY = "/agent/reply"
     AGENT_PROVIDERS_RESPONSE = "/agent/providers_response"
+    AGENT_SETTINGS_RESPONSE = "/agent/settings_response"
+    AGENT_USAGE_RESPONSE = "/agent/usage_response"
+    AGENT_MEMORY_RESPONSE = "/agent/memory_response"
+    AGENT_CHUNK = "/agent/chunk"
 
     # Intelligence notifications (Python → JUCE, push)
     INTEL_GENRE_DNA = "/intel/genre_dna"             # Genre DNA computed

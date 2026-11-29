@@ -166,7 +166,14 @@ class MusicGenOSCServer:
 
         # Producer Agent Bridge handlers
         self._dispatcher.map(OSCAddresses.AGENT_CHAT, self._handle_agent_chat)
+        self._dispatcher.map(OSCAddresses.AGENT_CANCEL, self._handle_agent_cancel)
         self._dispatcher.map(OSCAddresses.AGENT_PROVIDERS, self._handle_agent_providers)
+        self._dispatcher.map(OSCAddresses.AGENT_SETTINGS_GET, self._handle_agent_settings_get)
+        self._dispatcher.map(OSCAddresses.AGENT_SETTINGS_UPDATE, self._handle_agent_settings_update)
+        self._dispatcher.map(OSCAddresses.AGENT_USAGE_GET, self._handle_agent_usage_get)
+        self._dispatcher.map(OSCAddresses.AGENT_USAGE_RESET, self._handle_agent_usage_reset)
+        self._dispatcher.map(OSCAddresses.AGENT_MEMORY_GET, self._handle_agent_memory_get)
+        self._dispatcher.map(OSCAddresses.AGENT_MEMORY_FEEDBACK, self._handle_agent_memory_feedback)
         
         # Default handler for unknown messages
         self._dispatcher.set_default_handler(self._handle_unknown)
@@ -2282,39 +2289,215 @@ class MusicGenOSCServer:
     # Producer Agent Bridge Handlers
     # =========================================================================
 
+    def _send_agent_json(self, address: str, payload_obj: Any, max_chunk_bytes: int = 6000) -> None:
+        """
+        Send a Producer Agent JSON payload safely over UDP.
+        Payloads <= max_chunk_bytes (UTF-8) are sent directly to `address`
+        (100% backward compatible). Larger payloads are split cleanly into
+        UTF-8-safe `/agent/chunk` frames with gentle pacing so Windows' 64 KB
+        UDP socket receive buffer never drops burst packets or hits WinError 10040.
+        """
+        payload_str = payload_obj if isinstance(payload_obj, str) else json.dumps(payload_obj)
+        if len(payload_str.encode("utf-8")) <= max_chunk_bytes:
+            self._send_message(address, payload_str)
+            return
+
+        # Split on character boundaries keeping each chunk <= max_chunk_bytes UTF-8 bytes
+        chunks: List[str] = []
+        buf: List[str] = []
+        buf_bytes = 0
+        for ch in payload_str:
+            ch_bytes = len(ch.encode("utf-8"))
+            if buf and buf_bytes + ch_bytes > max_chunk_bytes:
+                chunks.append("".join(buf))
+                buf = [ch]
+                buf_bytes = ch_bytes
+            else:
+                buf.append(ch)
+                buf_bytes += ch_bytes
+        if buf:
+            chunks.append("".join(buf))
+
+        transfer_id = uuid.uuid4().hex[:12]
+        total = len(chunks)
+        for idx, chunk in enumerate(chunks):
+            self._send_message(OSCAddresses.AGENT_CHUNK, address, transfer_id, idx, total, chunk)
+            if total > 1 and idx + 1 < total:
+                time.sleep(0.001)
+
     def _handle_agent_providers(self, address: str, *args):
         """Return available and pluggable Producer Agent provider adapters."""
         try:
             from ..agent_bridge import get_agent_bridge
 
-            providers = get_agent_bridge().list_providers()
-            self._send_message(
+            bridge = get_agent_bridge()
+            providers = bridge.list_providers()
+            modules = bridge.list_modules().get("modules", [])
+            self._send_agent_json(
                 OSCAddresses.AGENT_PROVIDERS_RESPONSE,
-                json.dumps({"providers": providers}),
+                {"providers": providers, "modules": modules},
             )
         except Exception as e:
-            self._send_message(
+            self._send_agent_json(
                 OSCAddresses.AGENT_PROVIDERS_RESPONSE,
-                json.dumps({"providers": [], "error": str(e)}),
+                {"providers": [], "error": str(e)},
             )
 
+    def _handle_agent_cancel(self, address: str, *args):
+        """Cancel an in-flight streaming Producer Agent turn."""
+        raw_payload = args[0] if args else "{}"
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+        except Exception:
+            payload = {}
+        request_id = str(payload.get("request_id", ""))
+        try:
+            from ..agent_bridge import get_agent_bridge
+
+            cancelled = get_agent_bridge().cancel_turn(request_id)
+            self._send_message(
+                OSCAddresses.STATUS,
+                json.dumps({
+                    "schema_version": SCHEMA_VERSION,
+                    "status": "agent_cancelled" if cancelled else "agent_cancel_ignored",
+                    "request_id": request_id,
+                }),
+            )
+        except Exception as e:
+            self._log(f"⚠️ Agent cancel error: {e}")
+
+    def _handle_agent_settings_get(self, address: str, *args):
+        """Return persistent user settings (skills, knowledgebases, tools, ACP hosts, privacy)."""
+        try:
+            from ..agent_bridge import get_agent_bridge
+
+            settings_dict = get_agent_bridge().get_settings()
+            self._send_agent_json(OSCAddresses.AGENT_SETTINGS_RESPONSE, settings_dict)
+        except Exception as e:
+            self._send_agent_json(OSCAddresses.AGENT_SETTINGS_RESPONSE, {"error": str(e)})
+
+    def _handle_agent_settings_update(self, address: str, *args):
+        """Update persistent user settings and push refreshed provider & usage views."""
+        raw_payload = args[0] if args else "{}"
+        try:
+            patch = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+        except Exception:
+            patch = {}
+        try:
+            from ..agent_bridge import get_agent_bridge
+
+            bridge = get_agent_bridge()
+            updated = bridge.update_settings(patch)
+            self._send_agent_json(OSCAddresses.AGENT_SETTINGS_RESPONSE, updated)
+            self._send_agent_json(
+                OSCAddresses.AGENT_PROVIDERS_RESPONSE,
+                {"providers": bridge.list_providers(), "modules": bridge.list_modules().get("modules", [])},
+            )
+            self._send_agent_json(
+                OSCAddresses.AGENT_USAGE_RESPONSE,
+                bridge.get_usage_breakdown(),
+            )
+        except Exception as e:
+            self._send_agent_json(OSCAddresses.AGENT_SETTINGS_RESPONSE, {"error": str(e)})
+
+    def _handle_agent_usage_get(self, address: str, *args):
+        """Return privacy-first per-ACP-host token usage breakdown."""
+        try:
+            from ..agent_bridge import get_agent_bridge
+
+            usage_dict = get_agent_bridge().get_usage_breakdown()
+            self._send_agent_json(OSCAddresses.AGENT_USAGE_RESPONSE, usage_dict)
+        except Exception as e:
+            self._send_agent_json(OSCAddresses.AGENT_USAGE_RESPONSE, {"error": str(e)})
+
+    def _handle_agent_usage_reset(self, address: str, *args):
+        """Reset local usage stats (all or single ACP host) and emit updated snapshot."""
+        raw_payload = args[0] if args else "{}"
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+        except Exception:
+            payload = {}
+        host_id = str(payload.get("host_id", "")).strip() or None
+        try:
+            from ..agent_bridge import get_agent_bridge
+
+            bridge = get_agent_bridge()
+            bridge.reset_usage(host_id=host_id)
+            self._send_agent_json(
+                OSCAddresses.AGENT_USAGE_RESPONSE,
+                bridge.get_usage_breakdown(),
+            )
+        except Exception as e:
+            self._send_agent_json(OSCAddresses.AGENT_USAGE_RESPONSE, {"error": str(e)})
+
+    def _handle_agent_memory_get(self, address: str, *args):
+        """Return persistent progressive memory items and thread summaries."""
+        raw_payload = args[0] if args else "{}"
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+        except Exception:
+            payload = {}
+        project_id = str(payload.get("project_id", "")).strip()
+        try:
+            from ..agent_bridge import get_agent_bridge
+
+            snap = get_agent_bridge().get_memory_snapshot(project_id=project_id)
+            self._send_agent_json(OSCAddresses.AGENT_MEMORY_RESPONSE, snap)
+        except Exception as e:
+            self._send_agent_json(OSCAddresses.AGENT_MEMORY_RESPONSE, {"error": str(e)})
+
+    def _handle_agent_memory_feedback(self, address: str, *args):
+        """Record remember/forget/accept/reject feedback and return refreshed memory snapshot."""
+        raw_payload = args[0] if args else "{}"
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+        except Exception:
+            payload = {}
+        try:
+            from ..agent_bridge import get_agent_bridge
+
+            bridge = get_agent_bridge()
+            result = bridge.record_memory_feedback(payload)
+            snap = bridge.get_memory_snapshot(project_id=str(payload.get("project_id", "")).strip())
+            snap["feedback_result"] = result
+            self._send_agent_json(OSCAddresses.AGENT_MEMORY_RESPONSE, snap)
+        except Exception as e:
+            self._send_agent_json(OSCAddresses.AGENT_MEMORY_RESPONSE, {"error": str(e)})
+
     def _handle_agent_chat(self, address: str, *args):
-        """Handle a conversational turn on the provider-agnostic Producer Agent Bridge."""
+        """Handle a conversational turn on the provider-agnostic Producer Agent Bridge with live streaming."""
         raw_payload = args[0] if args else "{}"
         try:
             payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
         except Exception:
             payload = {"message": str(raw_payload)}
 
+        def _on_stream_chunk(chunk_event: Any) -> None:
+            try:
+                self._send_agent_json(OSCAddresses.AGENT_STREAM, chunk_event.to_dict())
+            except Exception:
+                pass
+
         def _worker():
             try:
                 from ..agent_bridge import get_agent_bridge
 
-                reply = get_agent_bridge().handle_turn(payload)
-                self._send_message(OSCAddresses.AGENT_REPLY, json.dumps(reply))
+                bridge = get_agent_bridge()
+                stream_enabled = bool(payload.get("stream", True))
+                reply = bridge.handle_turn_stream(
+                    payload,
+                    on_chunk=_on_stream_chunk if stream_enabled else None,
+                )
+                self._send_agent_json(OSCAddresses.AGENT_REPLY, reply)
+                # Push updated usage metrics asynchronously so UI stays fresh
+                self._send_agent_json(
+                    OSCAddresses.AGENT_USAGE_RESPONSE,
+                    bridge.get_usage_breakdown(),
+                )
             except Exception as e:
                 fallback = {
                     "request_id": str(payload.get("request_id", "")),
+                    "thread_id": str(payload.get("thread_id", "default")),
                     "provider_id": str(payload.get("provider_id", "apollo_local")),
                     "provider_name": "Apollo Local",
                     "reply_text": f"Agent bridge error: {e}",
@@ -2322,7 +2505,7 @@ class MusicGenOSCServer:
                     "suggested_action": "none",
                     "status": "error",
                 }
-                self._send_message(OSCAddresses.AGENT_REPLY, json.dumps(fallback))
+                self._send_agent_json(OSCAddresses.AGENT_REPLY, fallback)
 
         threading.Thread(target=_worker, name="AgentBridgeTurn", daemon=True).start()
     

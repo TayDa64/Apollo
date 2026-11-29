@@ -141,3 +141,83 @@ def test_score_plan_applies_section_energy_and_tension():
     assert score.sections[1].config.energy_level == pytest.approx(0.94)
     assert score.tension_curve == [0.15, 0.88]
 
+
+def test_score_plan_system_prompt_requests_genre_field():
+    from multimodal_gen.synthesizers.neural_runtime import _build_score_plan_system_prompt
+
+    prompt = _build_score_plan_system_prompt()
+    assert "genre" in prompt.lower()
+
+
+def test_omitted_plan_genre_does_not_stamp_trap_soul_on_neutral_cmajor_groove():
+    from multimodal_gen.score_plan_adapter import build_arrangement_from_plan
+
+    plan = {
+        "schema_version": "score_plan_v1",
+        "prompt": "warm upbeat piece in C major with rhodes and moog bass",
+        "bpm": 100,
+        "key": "C",
+        "mode": "major",
+        "time_signature": [4, 4],
+        "sections": [
+            {"name": "intro", "type": "intro", "bars": 4},
+            {"name": "main", "type": "chorus", "bars": 8},
+        ],
+        "tracks": [
+            {"role": "drums", "instrument": "drums"},
+            {"role": "bass", "instrument": "moog_bass"},
+            {"role": "keys", "instrument": "rhodes"},
+            {"role": "lead", "instrument": "synth_lead"},
+        ],
+    }
+
+    parsed = score_plan_to_parsed_prompt(plan)
+    assert parsed.genre != "trap_soul"
+    assert parsed.genre == "soul"
+
+    score = score_plan_to_performance_score(plan)
+    assert score.genre == "soul"
+
+    arr = build_arrangement_from_plan(plan, parsed)
+    ctx = getattr(arr, "score_plan_context")
+    assert ctx.genre == "soul"
+
+
+def test_explicit_trap_soul_prompt_still_resolves_trap_soul_when_plan_genre_omitted():
+    plan = {
+        "schema_version": "score_plan_v1",
+        "prompt": "late night trap soul ballad with 808 and rhodes",
+        "bpm": 86,
+        "key": "C",
+        "mode": "minor",
+        "sections": [{"name": "verse", "type": "verse", "bars": 8}],
+        "tracks": [
+            {"role": "drums", "instrument": "drums"},
+            {"role": "bass", "instrument": "808"},
+            {"role": "keys", "instrument": "rhodes"},
+        ],
+    }
+
+    parsed = score_plan_to_parsed_prompt(plan)
+    assert parsed.genre == "trap_soul"
+
+
+def test_non_trap_prompt_mentioning_808_does_not_force_trap_soul_on_cmajor_groove():
+    plan = {
+        "schema_version": "score_plan_v1",
+        "prompt": "upbeat electro funk with 808 cowbell in C major",
+        "bpm": 118,
+        "key": "C",
+        "mode": "major",
+        "sections": [{"name": "chorus", "type": "chorus", "bars": 8}],
+        "tracks": [
+            {"role": "drums", "instrument": "drums"},
+            {"role": "bass", "instrument": "moog_bass"},
+            {"role": "keys", "instrument": "rhodes"},
+        ],
+    }
+
+    parsed = score_plan_to_parsed_prompt(plan)
+    assert parsed.genre != "trap_soul"
+    assert parsed.genre == "soul"
+

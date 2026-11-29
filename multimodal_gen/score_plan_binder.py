@@ -397,6 +397,8 @@ _IMPLICIT_CHORD_INSTRUMENT_BY_GENRE: Dict[str, Tuple[str, int]] = {
     "cinematic": ("strings", 48),
     "ambient": ("warm_pad", 89),
     "pop": ("piano", 0),
+    "soul": ("rhodes", 4),
+    "instrumental": ("piano", 0),
     "trap": ("rhodes", 4),
     "drill": ("piano", 0),
     "ethiopian_traditional": ("krar", 110),
@@ -405,7 +407,7 @@ _IMPLICIT_CHORD_INSTRUMENT_BY_GENRE: Dict[str, Tuple[str, int]] = {
 
 _RHYTHMIC_GENRES = frozenset({
     "g_funk", "boom_bap", "ethio_jazz", "trap_soul", "house",
-    "trap", "drill", "hip_hop", "rnb", "neo_soul", "lofi", "eskista",
+    "trap", "drill", "hip_hop", "rnb", "neo_soul", "soul", "lofi", "eskista",
     "jazz", "rock", "pop", "ethiopian_traditional",
 })
 
@@ -471,7 +473,12 @@ def build_arrangement_from_plan(
     parsed: ParsedPrompt,
 ) -> Arrangement:
     """Build a fully bound ``Arrangement`` with SOT harmony, groove context & track specs."""
-    from .score_plan_adapter import build_sections_from_plan, extract_seed, validate_score_plan
+    from .score_plan_adapter import (
+        build_sections_from_plan,
+        extract_seed,
+        resolve_score_plan_genre,
+        validate_score_plan,
+    )
 
     validate_score_plan(plan)
 
@@ -483,7 +490,8 @@ def build_arrangement_from_plan(
     total_bars = sum(s.bars for s in sections)
     total_ticks = sections[-1].end_tick
     ticks_per_bar = get_ticks_per_bar(time_sig)
-    genre_key = normalize_genre(str(plan.get("genre") or parsed.genre or "pop"))
+    resolved_genre = resolve_score_plan_genre(plan, parsed_genre=parsed.genre)
+    genre_key = normalize_genre(resolved_genre or "pop")
     key = str(plan.get("key") or parsed.key or "C").strip()
     mode = str(plan.get("mode") or "minor").strip().lower()
     bpm = float(plan.get("bpm") or parsed.bpm or 120.0)

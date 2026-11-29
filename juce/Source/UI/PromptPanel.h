@@ -3,11 +3,13 @@
 
     PromptPanel.h
     
-    Full-vertical, collapsible Producer Agent Rail supporting dual modes:
-    - Chat mode: conversational thread with provider selector, orchestration
-      cards, clickable Generate/Refine actions, and compact bottom composer.
+    Full-vertical, collapsible Producer Agent Rail supporting modular modes:
+    - Chat mode: live-streaming conversational threads (persisted in .mmg),
+      universal ACP provider selector, Agency Mode switcher (Ask | 1-Click | Auto),
+      collapsible tool activity pills, toggleable session context chip, and
+      modular Agent Settings/Usage/Memory dialog.
     - Builder mode: structured studio prompt form with clickable quick-tag chips.
-    Supports drag-and-drop audio file analysis and prompt history with favorites.
+    - Reserved modular ViewMode slot for Slice 3 internal Browser tab.
 
   ==============================================================================
 */
@@ -17,6 +19,9 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "../Application/AppState.h"
 #include "../Communication/Messages.h"
+#include "../Project/AgentThreadState.h"
+#include "Agent/AgentTypes.h"
+#include "Agent/AgentSettingsDialog.h"
 #include "PromptHistoryManager.h"
 
 //==============================================================================
@@ -48,6 +53,18 @@ public:
         virtual void analyzeFileRequested(const juce::File& file) = 0;
         virtual void analyzeUrlRequested(const juce::String& url) = 0;
         virtual void agentChatRequested(const AgentChatRequest& request) { juce::ignoreUnused(request); }
+        virtual void agentCancelRequested(const juce::String& requestId) { juce::ignoreUnused(requestId); }
+        virtual void agentSettingsGetRequested() {}
+        virtual void agentSettingsUpdateRequested(const juce::String& patchJson) { juce::ignoreUnused(patchJson); }
+        virtual void agentUsageGetRequested() {}
+        virtual void agentUsageResetRequested(const juce::String& hostId) { juce::ignoreUnused(hostId); }
+        virtual void agentMemoryGetRequested(const juce::String& projectId) { juce::ignoreUnused(projectId); }
+        virtual void agentMemoryFeedbackRequested(const juce::String& feedbackJson) { juce::ignoreUnused(feedbackJson); }
+        virtual void agentApplyParametersRequested(int bpm, const juce::String& genre, bool undoable)
+        {
+            juce::ignoreUnused(bpm, genre, undoable);
+        }
+        virtual void agentUndoRequested() {}
         virtual void sidebarCollapseToggled(bool collapsed) { juce::ignoreUnused(collapsed); }
     };
     
@@ -81,8 +98,29 @@ public:
 
     /** Currently selected agent provider ID (e.g. "apollo_local", "claude_sdk") */
     juce::String getSelectedProviderId() const;
+    bool selectProviderById(const juce::String& providerId);
 
-    /** Push an incoming Agent Bridge reply into the conversation thread */
+    /** Agency mode (Ask | 1-Click | Auto) */
+    AgencyMode getAgencyMode() const { return agencyMode; }
+    void setAgencyMode(AgencyMode mode, bool persist = true);
+
+    /** Session context chip state */
+    bool isSessionContextAttached() const { return sessionContext.attached; }
+    void setSessionContextAttached(bool attached, bool persist = true);
+    void setSessionContext(const SessionContextSnapshot& snapshot);
+    SessionContextSnapshot getSessionContext() const { return buildCurrentContextSnapshot(); }
+
+    /** Thread & .mmg persistence control */
+    juce::String getActiveThreadId() const { return activeThreadId; }
+    void selectThread(const juce::String& threadId) { switchToThread(threadId); }
+    juce::String createOrReuseNewThread();
+    bool deleteCurrentThread();
+    void reloadThreadsFromProjectState();
+
+    /** Push a live streaming chunk into the active chat card */
+    void appendAgentStreamChunk(const AgentStreamChunk& chunk);
+
+    /** Push an incoming finalized Agent Bridge reply into the conversation thread */
     void appendAgentReply(const AgentChatReply& reply);
 
     /** Push a reference audio analysis summary card into the conversation thread */
@@ -90,6 +128,33 @@ public:
 
     /** Update provider selector options from /agent/providers_response JSON */
     void updateProvidersFromJson(const juce::String& json);
+
+    /** Update cached settings/usage/memory JSON and refresh open settings dialog */
+    void updateAgentSettingsFromJson(const juce::String& json);
+    void updateAgentUsageFromJson(const juce::String& json);
+    void updateAgentMemoryFromJson(const juce::String& json);
+
+    /** Open the modular Agent Settings / Usage / Memory dialog */
+    void openAgentSettingsDialog();
+
+    /** Stop an active agent stream turn, finalizing the partial card and ignoring late chunks/replies */
+    bool stopActiveAgentStream();
+
+    /** Inspection helpers for unit testing and diagnostics */
+    bool isBackendConnected() const { return isConnected; }
+    juce::String getContextChipLabel() const { return contextChipButton.getButtonText(); }
+    juce::String getContextChipTooltip() { return contextChipButton.getTooltip(); }
+    int getChatCardCount() const { return chatCards.size(); }
+    bool isAgentStreamActive() const { return isAgentStreaming; }
+    juce::String getLastCardBodyText() const;
+    int getLastCardToolCount() const;
+    bool isLastCardToolsExpanded() const;
+    void toggleLastCardToolsExpanded();
+    juce::String getLastCardPrimaryActionLabel() const;
+    juce::String getLastCardTertiaryActionLabel() const;
+    void triggerLastCardPrimaryAction();
+    void triggerLastCardTertiaryAction();
+    void triggerGenerateForTesting() { triggerGenerate(); }
     
     /** Get the prompt history manager */
     PromptHistoryManager& getHistoryManager() { return historyManager; }
@@ -123,25 +188,40 @@ private:
     void setupGenerateButton();
     void setupHistoryButton();
     void setupStatusPanel();
-    void updateGenrePresets();
     void showHistoryPopup();
+    void showThreadsPopup();
+    void updateContextChipAppearance();
     void updateGenerationStatus(const juce::String& status, const juce::String& detail = {});
     void setViewMode(ViewMode newMode);
     void triggerGenerate(const juce::String& promptOverride = {});
     void triggerAskAgent();
-    void addUserCard(const juce::String& text);
+    void addUserCard(const juce::String& text, bool persistToProject = true);
     void addSystemCard(const juce::String& title, const juce::String& body,
-                       const juce::String& actionPrompt = {}, const juce::String& actionLabel = {});
+                       const juce::String& actionPrompt = {}, const juce::String& actionLabel = {},
+                       bool persistToProject = false);
     void addWelcomeCard();
     void clearChatThread();
+    void switchToThread(const juce::String& threadId);
+    void renderPersistedThread(const juce::String& threadId);
+    void applyStreamChunkOnMessageThread(const AgentStreamChunk& chunk);
+    void applyAgentReplyOnMessageThread(const AgentChatReply& reply);
     void layoutChatCards(bool scrollToBottom = false);
+    ChatMessageCard* findStreamingCard(const juce::String& requestId) const;
+    void cancelActiveStreamIfNeeded();
+    void recordCancelledStreamRequest(const juce::String& requestId);
+    bool isStreamRequestCancelled(const juce::String& requestId) const;
+    SessionContextSnapshot buildCurrentContextSnapshot() const;
     
     // AppState::Listener
+    void onNewProjectCreated() override;
+    void onProjectLoaded(const juce::File& file) override;
     void onGenerationStarted() override;
     void onGenerationProgress(const GenerationProgress& progress) override;
     void onGenerationCompleted(const juce::File& outputFile) override;
     void onGenerationError(const juce::String& error) override;
     void onConnectionStatusChanged(bool connected) override;
+    void onSessionContextChanged() override;
+    void onTransportBpmChanged(int newBpm) override;
     
     //==============================================================================
     AppState& appState;
@@ -150,12 +230,35 @@ private:
     // Top Agent Rail header controls
     juce::ComboBox modeCombo;
     juce::ComboBox providerCombo;
-    juce::TextButton clearChatButton{ "New" };
+    juce::ComboBox agencyCombo;
+    juce::TextButton threadsButton{ "Threads" };
+    juce::TextButton settingsButton{ "Setup" };
     std::unique_ptr<CollapseChevronButton> collapseButton;
     juce::StringArray providerIds;
+    juce::String pendingProviderId;
+    juce::String lastSelectedProviderId { "apollo_local" };
+    juce::String lastSelectedProviderLabel { "Apollo Local" };
     ViewMode viewMode = ViewMode::Chat;
+    AgencyMode agencyMode = AgencyMode::OneClick;
     bool collapsed = false;
     bool showExcludeInChat = false;
+
+    // Thread & live streaming state
+    static constexpr int kMaxCancelledStreamIds = 16;
+    juce::String activeThreadId { "default" };
+    juce::String activeStreamRequestId;
+    juce::StringArray cancelledStreamRequestIds;
+    bool isAgentStreaming = false;
+    SessionContextSnapshot sessionContext;
+
+    // Toggleable auto-attached Session Context chip
+    juce::TextButton contextChipButton;
+
+    // Cached JSON for Settings / Usage / Memory dialog
+    juce::String lastSettingsJson;
+    juce::String lastUsageJson;
+    juce::String lastMemoryJson;
+    std::unique_ptr<AgentSettingsDialogWindow> settingsWindow;
 
     // Chat thread viewport
     juce::Viewport chatViewport;
@@ -173,7 +276,7 @@ private:
     juce::TextButton excludeToggleButton{ "Exclude" };
     juce::TextButton askAgentButton{ "Ask" };
     std::unique_ptr<ComposerResizeHandle> composerResizeHandle;
-    int composerInputHeight = 76;  // User-draggable height (always preserves scrollable chat thread)
+    int composerInputHeight = 76;
     
     // Prompt input (main/positive prompt)
     juce::TextEditor promptInput;

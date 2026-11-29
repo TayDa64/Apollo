@@ -685,7 +685,9 @@ def _build_score_plan_system_prompt() -> str:
         "You are Apollo's symbolic music planner. Return ONLY a single valid JSON object "
         "conforming strictly to schema_version='score_plan_v1' with required keys: "
         "schema_version, prompt, bpm (30..220), key (A-G with optional #/b), mode "
-        "(major|minor|dorian|phrygian|lydian|mixolydian|locrian), sections (non-empty list of "
+        "(major|minor|dorian|phrygian|lydian|mixolydian|locrian), genre (descriptive style "
+        "matching the arrangement, e.g. soul, pop, rnb, jazz, lofi, g_funk, boom_bap, trap, "
+        "house, rock, cinematic, ambient, ethio_jazz, instrumental), sections (non-empty list of "
         "{name, type, bars[, energy, tension]}), and tracks (non-empty list of {role, instrument}). "
         "Respect genre-authentic instrumentation and constraints. Do not emit unknown keys or prose."
     )

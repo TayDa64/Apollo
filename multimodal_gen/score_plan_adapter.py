@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import ValidationError
 
-from .prompt_parser import PromptParser, ParsedPrompt
+from .prompt_parser import GENRE_KEYWORDS, PromptParser, ParsedPrompt
 from .utils import bars_to_ticks, ScaleType
 from .arranger import SectionType, SectionConfig, SECTION_CONFIGS, SongSection
 from .agents.context import PerformanceScore
@@ -63,6 +63,105 @@ def validate_score_plan(plan: Dict[str, Any], schema_path: Optional[Path] = None
     return validated
 
 
+def _prompt_explicitly_mentions_trap_soul(prompt_text: str) -> bool:
+    """Return True if *prompt_text* explicitly requests trap_soul or hi-hat-roll trap-soul idioms."""
+    low = str(prompt_text or "").strip().lower()
+    if not low:
+        return False
+    trap_soul_terms = list(GENRE_KEYWORDS.get("trap_soul", [])) + [
+        "trap_soul",
+        "hihat roll",
+        "hi-hat roll",
+    ]
+    return any(term in low for term in trap_soul_terms)
+
+
+def infer_neutral_genre_from_plan(plan: Dict[str, Any]) -> str:
+    """Infer a fitting neutral genre from a ScorePlan's tracks, mode, and BPM.
+
+    Used when ``plan.get("genre")`` is omitted and the prompt contains no explicit
+    genre keywords, avoiding blind ``trap_soul`` stamping onto non-trap grooves.
+    """
+    tracks = plan.get("tracks") or []
+    instruments = {
+        str(t.get("instrument", "")).strip().lower().replace("-", "_").replace(" ", "_")
+        for t in tracks
+        if isinstance(t, dict) and str(t.get("instrument", "")).strip()
+    }
+    roles = {
+        str(t.get("role", "")).strip().lower()
+        for t in tracks
+        if isinstance(t, dict) and str(t.get("role", "")).strip()
+    }
+    mode = str(plan.get("mode", "major") or "major").strip().lower()
+    try:
+        bpm = float(plan.get("bpm", 100.0) or 100.0)
+    except (TypeError, ValueError):
+        bpm = 100.0
+
+    def _has_any(tokens: Tuple[str, ...]) -> bool:
+        return any(any(tok in inst for tok in tokens) for inst in instruments)
+
+    if _has_any(("krar", "masenqo", "washint", "kebero", "begena")):
+        if _has_any(("rhodes", "sax", "trumpet", "upright_bass", "jazz")):
+            return "ethio_jazz"
+        return "ethiopian_traditional"
+
+    if _has_any(("808",)):
+        if bpm >= 125.0:
+            return "trap"
+        if mode == "minor" and bpm < 115.0 and ("keys" in roles or "pad" in roles):
+            return "trap_soul"
+        return "rnb"
+
+    if _has_any(("upright_bass", "acoustic_bass", "contrabass", "sax", "saxophone", "trumpet", "vibraphone", "jazz_guitar")):
+        return "jazz"
+
+    if "drums" not in roles:
+        if _has_any(("strings", "string_ensemble", "violin", "viola", "cello", "harp", "brass", "french_horn", "choir", "timpani")):
+            return "cinematic"
+        if "pad" in roles or _has_any(("pad", "warm_pad", "synth_pad")):
+            return "ambient"
+        return "instrumental"
+
+    if _has_any(("overdrive_guitar", "distortion_guitar", "electric_guitar")):
+        return "rock"
+
+    if _has_any(("rhodes", "electric_piano", "epiano", "wurlitzer", "clavinet", "hammond", "organ", "moog", "moog_bass")):
+        if mode == "major" and 80.0 <= bpm <= 124.0:
+            return "soul"
+        if 64.0 <= bpm <= 108.0:
+            return "rnb" if mode in ("minor", "dorian", "phrygian") else "soul"
+        return "pop" if mode == "major" else "rnb"
+
+    if mode == "major" and 90.0 <= bpm <= 136.0 and ("keys" in roles or "lead" in roles or "pad" in roles):
+        return "pop"
+
+    if 65.0 <= bpm <= 92.0 and ("keys" in roles or "pad" in roles):
+        return "rnb" if mode == "minor" else "soul"
+
+    return "pop" if mode == "major" else "instrumental"
+
+
+def resolve_score_plan_genre(
+    plan: Dict[str, Any],
+    parsed_genre: Optional[str] = None,
+) -> str:
+    """Resolve the effective genre for a ScorePlan without blind ``trap_soul`` fallback."""
+    explicit_plan_genre = str(plan.get("genre") or "").strip()
+    if explicit_plan_genre and explicit_plan_genre.lower() != "auto":
+        return explicit_plan_genre
+
+    candidate = str(parsed_genre or "").strip()
+    prompt_text = str(plan.get("prompt", "") or "")
+    if candidate and candidate.lower() != "trap_soul":
+        return candidate
+    if candidate.lower() == "trap_soul" and _prompt_explicitly_mentions_trap_soul(prompt_text):
+        return "trap_soul"
+
+    return infer_neutral_genre_from_plan(plan)
+
+
 def score_plan_to_parsed_prompt(plan: Dict[str, Any], parser: Optional[PromptParser] = None) -> ParsedPrompt:
     """Apply score plan overrides onto a ParsedPrompt."""
     validate_score_plan(plan)
@@ -83,8 +182,7 @@ def score_plan_to_parsed_prompt(plan: Dict[str, Any], parser: Optional[PromptPar
         except Exception:
             pass
 
-    if plan.get("genre"):
-        parsed.genre = str(plan["genre"])
+    parsed.genre = resolve_score_plan_genre(plan, parsed_genre=parsed.genre)
 
     if plan.get("mood"):
         parsed.mood = str(plan["mood"])
@@ -205,7 +303,8 @@ def score_plan_to_performance_score(plan: Dict[str, Any]) -> PerformanceScore:
     score.sections = sections
     score.tempo_map = {0: bpm}
     score.key_map = {0: key}
-    score.genre = str(plan.get("genre", "")).strip().lower()
+    parsed_for_score = score_plan_to_parsed_prompt(plan)
+    score.genre = resolve_score_plan_genre(plan, parsed_genre=parsed_for_score.genre).strip().lower()
     score.mood = str(plan.get("mood", "neutral")).strip().lower()
 
     # Chord map from bar-indexed entries
@@ -253,7 +352,7 @@ def score_plan_to_performance_score(plan: Dict[str, Any]) -> PerformanceScore:
     # automatically engage Apollo's Phase B/B.5 SOT MIDI binder without monolith edits.
     if score.sections:
         try:
-            bound = build_arrangement_from_plan(plan, score_plan_to_parsed_prompt(plan))
+            bound = build_arrangement_from_plan(plan, parsed_for_score)
             ctx = getattr(bound, "score_plan_context", None)
             if ctx is not None:
                 setattr(score.sections[0], "_score_plan_context", ctx)

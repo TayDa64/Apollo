@@ -1662,6 +1662,7 @@ void MainComponent::onProjectLoaded(const juce::File& file)
         timelineComponent->setBPM(loadedBpm);
 
     appState.markClean();
+    appState.notifySessionContextChanged();
     currentStatus = "Opened project: " + file.getFileName();
     repaint();
 }
@@ -3399,12 +3400,20 @@ void MainComponent::drawPlaceholder(juce::Graphics& g, juce::Rectangle<int> area
 //==============================================================================
 void MainComponent::onConnectionStatusChanged(bool connected)
 {
+    if (notifyingConnectionStatus)
+        return;
+
+    juce::ScopedValueSetter<bool> reentrancyGuard(notifyingConnectionStatus, true);
     serverConnected = connected;
     currentStatus = connected ? "Ready" : "Server not running";
+    appState.notifyConnectionStatusChanged(connected, static_cast<AppState::Listener*>(this));
     
     if (connected && oscBridge)
     {
         oscBridge->sendAgentProvidersRequest();
+        oscBridge->sendAgentSettingsGet();
+        oscBridge->sendAgentUsageGet();
+        oscBridge->sendAgentMemoryGet(appState.getCurrentProjectFile().getFileNameWithoutExtension());
     }
 
     if (connected && !initialInstrumentsRequested)
@@ -3678,13 +3687,16 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                 songBpm = (double)appState.getBPM();
             const int roundedBpm = juce::jlimit(40, 240, (int)std::round(songBpm));
             audioEngine.setNativeBpm(songBpm);
-            appState.setBPM(roundedBpm);
+            if (currentSongGenre.isNotEmpty())
+                appState.setGenre(currentSongGenre);
+            appState.setBPMAndReference(roundedBpm);
             if (transportBar)
                 transportBar->setBPM(roundedBpm, false);
             if (visualizationPanel)
                 visualizationPanel->setBPM(roundedBpm);
             if (timelineComponent)
                 timelineComponent->setBPM(roundedBpm);
+            appState.notifySessionContextChanged();
         }
 
         // Prefer the backend-rendered/mastered audio for playback, while keeping MIDI loaded above
@@ -4046,7 +4058,40 @@ void MainComponent::generateRequested(const juce::String& prompt)
         request.generateRequestId();
         request.prompt = prompt;
         request.genre = currentGenre;  // Pass genre from GenreSelector
-        request.bpm = appState.getBPM();
+        int effectiveBpm = appState.getBPM();
+        {
+            // If user explicitly typed a BPM in the prompt (e.g. "96 bpm"), respect it over the passive Transport BPM
+            auto lowerPrompt = prompt.toLowerCase();
+            int searchPos = 0;
+            while (searchPos < lowerPrompt.length())
+            {
+                const int bpmIdx = lowerPrompt.indexOf(searchPos, "bpm");
+                if (bpmIdx < 0)
+                    break;
+                const bool afterOk = (bpmIdx + 3 >= lowerPrompt.length())
+                    || !juce::CharacterFunctions::isLetterOrDigit(lowerPrompt[bpmIdx + 3]);
+                int endNum = bpmIdx - 1;
+                while (endNum >= 0 && juce::CharacterFunctions::isWhitespace(lowerPrompt[endNum]))
+                    --endNum;
+                int startNum = endNum;
+                while (startNum >= 0 && juce::CharacterFunctions::isDigit(lowerPrompt[startNum]))
+                    --startNum;
+                ++startNum;
+                const bool beforeOk = (startNum <= 0)
+                    || !juce::CharacterFunctions::isLetterOrDigit(lowerPrompt[startNum - 1]);
+                if (afterOk && beforeOk && startNum <= endNum)
+                {
+                    const int parsedBpm = lowerPrompt.substring(startNum, endNum + 1).getIntValue();
+                    if (parsedBpm >= 40 && parsedBpm <= 240)
+                    {
+                        effectiveBpm = parsedBpm;
+                        break;
+                    }
+                }
+                searchPos = bpmIdx + 3;
+            }
+        }
+        request.bpm = effectiveBpm;
         request.bars = appState.getDurationBars();
         request.numTakes = appState.getNumTakes();
         request.renderAudio = true;
@@ -4167,7 +4212,93 @@ void MainComponent::agentChatRequested(const AgentChatRequest& request)
         enriched.genre = currentGenre;
     if (enriched.bpm <= 0)
         enriched.bpm = appState.getBPM();
+    if (enriched.sessionContext.attached)
+    {
+        if (enriched.sessionContext.genre.isEmpty())
+            enriched.sessionContext.genre = currentGenre;
+        if (enriched.sessionContext.bpm <= 0)
+            enriched.sessionContext.bpm = appState.getBPM();
+        if (enriched.sessionContext.key.isEmpty())
+            enriched.sessionContext.key = appState.getKey();
+    }
     oscBridge->sendAgentChat(enriched);
+}
+
+void MainComponent::agentCancelRequested(const juce::String& requestId)
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendAgentCancel(requestId);
+}
+
+void MainComponent::agentSettingsGetRequested()
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendAgentSettingsGet();
+}
+
+void MainComponent::agentSettingsUpdateRequested(const juce::String& patchJson)
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendAgentSettingsUpdate(patchJson);
+}
+
+void MainComponent::agentUsageGetRequested()
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendAgentUsageGet();
+}
+
+void MainComponent::agentUsageResetRequested(const juce::String& hostId)
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendAgentUsageReset(hostId);
+}
+
+void MainComponent::agentMemoryGetRequested(const juce::String& projectId)
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendAgentMemoryGet(projectId);
+}
+
+void MainComponent::agentMemoryFeedbackRequested(const juce::String& feedbackJson)
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendAgentMemoryFeedback(feedbackJson);
+}
+
+void MainComponent::agentApplyParametersRequested(int bpm, const juce::String& genre, bool undoable)
+{
+    juce::ignoreUnused(undoable);
+    const juce::String effectiveGenre = genre.isNotEmpty() ? genre : currentGenre;
+    appState.applyGenerationParameters(bpm, effectiveGenre);
+
+    if (bpm >= 40 && bpm <= 240 && transportBar)
+        transportBar->setBPM(bpm, false);
+
+    if (genre.isNotEmpty())
+    {
+        currentGenre = genre;
+        if (genreSelector)
+            genreSelector->setSelectedGenre(genre);
+    }
+}
+
+void MainComponent::agentUndoRequested()
+{
+    appState.getProjectState().undo();
+    appState.syncGenerationFromProjectState();
+
+    const int restoredBpm = juce::jlimit(40, 240, appState.getBPM());
+    if (transportBar)
+        transportBar->setBPM(restoredBpm, false);
+
+    const auto restoredGenre = appState.getGenre();
+    if (restoredGenre.isNotEmpty())
+    {
+        currentGenre = restoredGenre;
+        if (genreSelector)
+            genreSelector->setSelectedGenre(restoredGenre);
+    }
 }
 
 void MainComponent::sidebarCollapseToggled(bool collapsed)
@@ -4177,26 +4308,44 @@ void MainComponent::sidebarCollapseToggled(bool collapsed)
     repaint();
 }
 
-void MainComponent::onAgentReplyReceived(const AgentChatReply& reply)
+void MainComponent::onAgentStreamChunkReceived(const AgentStreamChunk& chunk)
 {
     if (promptPanel)
+        promptPanel->appendAgentStreamChunk(chunk);
+}
+
+void MainComponent::onAgentReplyReceived(const AgentChatReply& reply)
+{
+    // Agency Modes are enforced inside PromptPanel::applyAgentReplyOnMessageThread:
+    // - Ask: never auto-mutates transport/BPM/genre; requires explicit confirmation
+    // - 1-Click: renders clickable action cards (e.g. Set BPM / Generate This) without silent mutation
+    // - Auto: calls agentApplyParametersRequested (single undoable transaction) + surfaces Undo Auto
+    if (promptPanel)
         promptPanel->appendAgentReply(reply);
-
-    if (reply.suggestedBpm >= 40 && reply.suggestedBpm <= 240)
-    {
-        appState.setBPM(reply.suggestedBpm);
-        if (transportBar)
-            transportBar->setBPM(reply.suggestedBpm, false);
-    }
-
-    if (reply.suggestedGenre.isNotEmpty() && genreSelector)
-        genreSelector->setSelectedGenre(reply.suggestedGenre);
 }
 
 void MainComponent::onAgentProvidersReceived(const juce::String& json)
 {
     if (promptPanel)
         promptPanel->updateProvidersFromJson(json);
+}
+
+void MainComponent::onAgentSettingsReceived(const juce::String& json)
+{
+    if (promptPanel)
+        promptPanel->updateAgentSettingsFromJson(json);
+}
+
+void MainComponent::onAgentUsageReceived(const juce::String& json)
+{
+    if (promptPanel)
+        promptPanel->updateAgentUsageFromJson(json);
+}
+
+void MainComponent::onAgentMemoryReceived(const juce::String& json)
+{
+    if (promptPanel)
+        promptPanel->updateAgentMemoryFromJson(json);
 }
 
 //==============================================================================
@@ -4248,10 +4397,12 @@ void MainComponent::fileSelected(const juce::File& file)
                                                &hydratedBpm);
                 if (currentSongKey.isNotEmpty())
                     appState.setKey(currentSongKey);
+                if (currentSongGenre.isNotEmpty())
+                    appState.setGenre(currentSongGenre);
                 if (hydratedBpm >= 40 && hydratedBpm <= 240)
                 {
                     audioEngine.setNativeBpm((double)hydratedBpm);
-                    appState.setBPM(hydratedBpm);
+                    appState.setBPMAndReference(hydratedBpm);
                     if (transportBar)
                         transportBar->setBPM(hydratedBpm, false);
                     if (visualizationPanel)
@@ -4322,13 +4473,16 @@ void MainComponent::fileSelected(const juce::File& file)
                 songBpm = (double)appState.getBPM();
             const int roundedBpm = juce::jlimit(40, 240, (int)std::round(songBpm));
             audioEngine.setNativeBpm(songBpm);
-            appState.setBPM(roundedBpm);
+            if (currentSongGenre.isNotEmpty())
+                appState.setGenre(currentSongGenre);
+            appState.setBPMAndReference(roundedBpm);
             if (transportBar)
                 transportBar->setBPM(roundedBpm, false);
             if (visualizationPanel)
                 visualizationPanel->setBPM(roundedBpm);
             if (timelineComponent)
                 timelineComponent->setBPM(roundedBpm);
+            appState.notifySessionContextChanged();
         }
 
         // Prefer the sibling mastered WAV for authentic playback while keeping MIDI loaded in Arrange/Piano Roll
@@ -4889,8 +5043,9 @@ void MainComponent::genreChanged(const juce::String& genreId, const GenreTemplat
     DBG("Genre changed to: " + genreId);
     applyGenreTheme(genreId);
     
-    // Update app state BPM based on genre template
+    // Update app state BPM & genre based on genre template
     int midBpm = (genre.bpmMin + genre.bpmMax) / 2;
+    appState.setGenre(genreId);
     appState.setBPM(midBpm);
     
     currentStatus = "Genre: " + genre.displayName;

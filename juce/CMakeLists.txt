@@ -115,6 +115,8 @@ target_sources(MultimodalMusicGen PRIVATE
     # Project Management
     Source/Project/ProjectState.cpp
     Source/Project/ProjectState.h
+    Source/Project/AgentThreadState.cpp
+    Source/Project/AgentThreadState.h
     
     # Audio Engine
     Source/Audio/AudioEngine.cpp
@@ -178,6 +180,9 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/UI/TransportComponent.h
     Source/UI/PromptPanel.cpp
     Source/UI/PromptPanel.h
+    Source/UI/Agent/AgentTypes.h
+    Source/UI/Agent/AgentSettingsDialog.cpp
+    Source/UI/Agent/AgentSettingsDialog.h
     Source/UI/ProgressOverlay.cpp
     Source/UI/ProgressOverlay.h
     Source/UI/RecentFilesPanel.cpp
@@ -710,6 +715,68 @@ if(WIN32)
         target_compile_options(ApolloAudioTrackTests PRIVATE /utf-8)
     endif()
     target_link_libraries(ApolloAudioTrackTests PRIVATE winmm ole32)
+endif()
+
+# ==============================================================================
+# Headless C++ Unit Tests (Producer Agent Slice 1: ACP/Types JSON, .mmg Thread
+# Persistence, Live Streaming Cards, Tool Activity Pills, Ask/1-Click/Auto)
+# ==============================================================================
+juce_add_console_app(ApolloAgentSlice1Tests
+    PRODUCT_NAME "ApolloAgentSlice1Tests"
+)
+
+target_sources(ApolloAgentSlice1Tests PRIVATE
+    tests/AgentSlice1Tests.cpp
+    Source/Application/AppState.cpp
+    Source/Application/AppState.h
+    Source/Application/AppConfig.h
+    Source/Project/ProjectState.cpp
+    Source/Project/ProjectState.h
+    Source/Project/AgentThreadState.cpp
+    Source/Project/AgentThreadState.h
+    Source/Communication/Messages.h
+    Source/Communication/OSCBridge.cpp
+    Source/Communication/OSCBridge.h
+    Source/UI/Agent/AgentTypes.h
+    Source/UI/Agent/AgentSettingsDialog.cpp
+    Source/UI/Agent/AgentSettingsDialog.h
+    Source/UI/PromptHistoryManager.cpp
+    Source/UI/PromptHistoryManager.h
+    Source/UI/PromptPanel.cpp
+    Source/UI/PromptPanel.h
+)
+
+target_include_directories(ApolloAgentSlice1Tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_link_libraries(ApolloAgentSlice1Tests PRIVATE
+    juce::juce_core
+    juce::juce_data_structures
+    juce::juce_events
+    juce::juce_audio_basics
+    juce::juce_audio_formats
+    juce::juce_graphics
+    juce::juce_gui_basics
+    juce::juce_osc
+    PUBLIC
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)
+
+target_compile_definitions(ApolloAgentSlice1Tests PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_DIRECT2D=0
+    JUCE_USE_OSC=1
+)
+
+if(WIN32)
+    target_compile_definitions(ApolloAgentSlice1Tests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        target_compile_options(ApolloAgentSlice1Tests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(ApolloAgentSlice1Tests PRIVATE ws2_32 winmm ole32)
 endif()
 
 # ==============================================================================

@@ -375,9 +375,24 @@ def build_run_generation_kwargs(
             orchestral_stage_preset_opt = None
     use_agents_opt = _as_bool(_opt("use_agents")) if "use_agents" in options else None
 
-    # TASK 3: Determine BPM override - prefer explicit request.bpm, then pre-analyzed reference_bpm
+    # TASK 3: Determine BPM override - if user's prompt explicitly names a BPM (e.g. "96 bpm"),
+    # respect it unless an explicit options["bpm"] override was set; otherwise fall back to request.bpm / reference_bpm.
+    prompt_explicit_bpm = None
+    if request.prompt:
+        import re as _re
+        _bpm_match = _re.search(r"\b(\d{2,3})\s*bpm\b", str(request.prompt), flags=_re.IGNORECASE)
+        if _bpm_match:
+            _candidate_bpm = int(_bpm_match.group(1))
+            if 40 <= _candidate_bpm <= 240:
+                prompt_explicit_bpm = _candidate_bpm
+
+    explicit_bpm_opt = _as_int(_opt("bpm"))
     bpm_override = None
-    if request.bpm and request.bpm > 0:
+    if explicit_bpm_opt and 40 <= explicit_bpm_opt <= 240:
+        bpm_override = explicit_bpm_opt
+    elif prompt_explicit_bpm is not None:
+        bpm_override = prompt_explicit_bpm
+    elif request.bpm and request.bpm > 0:
         bpm_override = request.bpm
     elif request.reference_bpm and request.reference_bpm > 0:
         # Use pre-analyzed BPM from JUCE frontend (avoids re-downloading YouTube)

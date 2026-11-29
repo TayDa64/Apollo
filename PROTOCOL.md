@@ -505,6 +505,26 @@ Response with scanned sample instruments.
 - `/take/selected`: `{"schema_version": 1, "request_id": "...", "track": "...", "take_id": "...", "success": true}`
 - `/take/rendered`: `{"schema_version": 1, "request_id": "...", "track": "...", "take_id": "...", "output_path": "...", "success": true}`
 
+### Producer Agent Bridge (Client → Server, additive on `SCHEMA_VERSION = 1`)
+- `/agent/chat`: Send conversational turn (`request_id`, `thread_id`, `project_id`, `provider_id`, `agency_mode`: `"ask"|"one_click"|"auto"`, `message`, `active_prompt`, `negative_prompt`, `session_context`, `stream`, `history`)
+- `/agent/cancel`: Cancel in-flight streaming agent turn (`request_id`)
+- `/agent/providers`: Query installed/pluggable local & Universal ACP stdio providers + module manifests
+- `/agent/settings/get`: Fetch persistent user settings (skills, knowledgebases, tools, ACP hosts, telemetry opt-in flags)
+- `/agent/settings/update`: Patch & persist user settings
+- `/agent/usage/get`: Fetch local per-ACP-host numeric token usage breakdown (zero user content)
+- `/agent/usage/reset`: Reset local usage stats (optional `host_id`)
+- `/agent/memory/get`: Fetch persistent/progressive memory items & thread summaries
+- `/agent/memory/feedback`: Record `remember` | `forget` | `clear` | `accept` | `reject` learning signal
+
+### Producer Agent Bridge Responses (Server → Client)
+- `/agent/stream`: Real-time streaming chunks (`seq`, `kind`: `"text"|"thought"|"tool_call"|"tool_update"|"usage"|"done"`, `delta`, `tool_activity`, `usage`, `done`)
+- `/agent/reply`: Final structured reply (`reply_text`, `suggested_prompt`, `action_cards`, `tool_activities`, `usage`, `memory_applied`, `status`)
+- `/agent/providers_response`: `{"providers": [...], "modules": [...]}`
+- `/agent/settings_response`: Persistent user settings JSON
+- `/agent/usage_response`: Per-ACP-host numeric token usage breakdown + telemetry opt-in status
+- `/agent/memory_response`: Progressive memory items & thread summaries
+- `/agent/chunk`: Automatic UDP-safe chunked framing (`target_address`, `transfer_id`, `chunk_index`, `total_chunks`, `chunk_payload`) when any `/agent/*` JSON response exceeds 6 KB UTF-8
+
 ### Intelligence Push Notifications (`/intel/*`)
 Server-initiated push notifications emitted by `MusicGenOSCServer.notify_*`:
 - `/intel/genre_dna`: `{"genre": "...", "vector": {...}}`

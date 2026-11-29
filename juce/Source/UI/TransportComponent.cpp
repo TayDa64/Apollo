@@ -271,6 +271,7 @@ TransportComponent::TransportComponent(AppState& state, mmg::AudioEngine& engine
     setupSliders();
     setupLabels();
     updateSaveButtonState(true);
+    updateBpmSafeguardHighlight();
     
     appState.addListener(this);
     audioEngine.addListener(this);
@@ -601,6 +602,19 @@ void TransportComponent::paint(juce::Graphics& g)
     // Background
     g.setColour(AppColours::surface);
     g.fillRect(getLocalBounds());
+
+    // BPM Change Safeguard Highlight ring when user diverges from generated/loaded tempo
+    if (bpmDivergedWarning)
+    {
+        auto bpmBounds = bpmLabel.getBounds().getUnion(bpmSlider.getBounds()).toFloat().expanded(2.0f, 1.5f);
+        if (!bpmBounds.isEmpty())
+        {
+            g.setColour(AppColours::warning.withAlpha(0.16f));
+            g.fillRoundedRectangle(bpmBounds, 5.0f);
+            g.setColour(AppColours::warning.interpolatedWith(AppColours::error, 0.35f));
+            g.drawRoundedRectangle(bpmBounds, 5.0f, 1.8f);
+        }
+    }
     
     // Bottom border
     g.setColour(AppColours::border);
@@ -652,11 +666,12 @@ void TransportComponent::resized()
     leftFlex.performLayout(leftSection.withY(centerY).withHeight(buttonHeight));
 
     // Right section - BPM, Test Tone, and adaptive Status label.
-    // Keep BPM + Test Tone always readable without truncation and protect generous space for the center scrubber.
-    const int bpmLabelW = 30;
+    // Keep BPM + Test Tone always readable without truncation (40px accommodates bold "BPM!" safeguard badge)
+    // and protect generous space for the center scrubber.
+    const int bpmLabelW = 40;
     const int bpmSliderW = (totalW < 950) ? 78 : 88;
     const int testToneW = 68;
-    const int fixedRightControlsWidth = bpmLabelW + bpmSliderW + 4 + testToneW; // 180px (<950) or 190px (>=950)
+    const int fixedRightControlsWidth = bpmLabelW + bpmSliderW + 4 + testToneW; // 190px (<950) or 200px (>=950)
     constexpr int statusGap = 6;
     constexpr int minVisibleStatusWidth = 60;
     constexpr int maxStatusLabelWidth = 210;
@@ -1044,6 +1059,107 @@ void TransportComponent::stopClicked()
 }
 
 //==============================================================================
+void TransportComponent::updateBpmSafeguardHighlight()
+{
+    const bool diverged = appState.isBpmDivergedFromReference();
+    const int curBpm = appState.getBPM();
+    const int refBpm = appState.getReferenceBPM();
+
+    bpmDivergedWarning = diverged;
+    lastCurrentBpmShown = curBpm;
+    lastReferenceBpmShown = refBpm;
+
+    if (diverged)
+    {
+        const juce::String warnTip =
+            "Tempo changed to " + juce::String(curBpm) + " BPM (was " + juce::String(refBpm) + " BPM). "
+            "MIDI tracks and metronome adapt live, while rendered audio/sample clips stay at "
+            + juce::String(refBpm) + " BPM until regenerated or re-recorded. "
+            "Return to " + juce::String(refBpm) + " BPM or generate a new track to clear.";
+        bpmLabel.setText("BPM!", juce::dontSendNotification);
+        bpmLabel.setFont(juce::Font(12.0f, juce::Font::bold));
+        bpmLabel.setColour(juce::Label::textColourId, AppColours::warning);
+        bpmLabel.setTooltip(warnTip);
+        bpmSlider.setColour(juce::Slider::textBoxOutlineColourId, AppColours::warning);
+        bpmSlider.setColour(juce::Slider::textBoxTextColourId, AppColours::warning.brighter(0.2f));
+        bpmSlider.setTooltip(warnTip);
+    }
+    else
+    {
+        const juce::String normalTip = "Adjust live playback tempo (BPM) and grid speed";
+        bpmLabel.setText("BPM", juce::dontSendNotification);
+        bpmLabel.setFont(juce::Font(12.0f));
+        bpmLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+        bpmLabel.setTooltip(normalTip);
+        bpmSlider.removeColour(juce::Slider::textBoxOutlineColourId);
+        bpmSlider.removeColour(juce::Slider::textBoxTextColourId);
+        bpmSlider.setTooltip(normalTip);
+    }
+
+    repaint();
+}
+
+void TransportComponent::onNewProjectCreated()
+{
+    if (juce::MessageManager::existsAndIsCurrentThread())
+    {
+        updateBpmSafeguardHighlight();
+        return;
+    }
+    juce::Component::SafePointer<TransportComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis] {
+        if (safeThis != nullptr)
+            safeThis->updateBpmSafeguardHighlight();
+    });
+}
+
+void TransportComponent::onProjectLoaded(const juce::File& /*file*/)
+{
+    if (juce::MessageManager::existsAndIsCurrentThread())
+    {
+        updateBpmSafeguardHighlight();
+        return;
+    }
+    juce::Component::SafePointer<TransportComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis] {
+        if (safeThis != nullptr)
+            safeThis->updateBpmSafeguardHighlight();
+    });
+}
+
+void TransportComponent::onSessionContextChanged()
+{
+    if (juce::MessageManager::existsAndIsCurrentThread())
+    {
+        updateBpmSafeguardHighlight();
+        return;
+    }
+    juce::Component::SafePointer<TransportComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis] {
+        if (safeThis != nullptr)
+            safeThis->updateBpmSafeguardHighlight();
+    });
+}
+
+void TransportComponent::onTransportBpmChanged(int newBpm)
+{
+    if (juce::MessageManager::existsAndIsCurrentThread())
+    {
+        if (newBpm >= 40 && newBpm <= 240 && (int)bpmSlider.getValue() != newBpm)
+            bpmSlider.setValue((double)newBpm, juce::dontSendNotification);
+        updateBpmSafeguardHighlight();
+        return;
+    }
+    juce::Component::SafePointer<TransportComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, newBpm] {
+        if (safeThis == nullptr)
+            return;
+        if (newBpm >= 40 && newBpm <= 240 && (int)safeThis->bpmSlider.getValue() != newBpm)
+            safeThis->bpmSlider.setValue((double)newBpm, juce::dontSendNotification);
+        safeThis->updateBpmSafeguardHighlight();
+    });
+}
+
 void TransportComponent::onGenerationStarted()
 {
     juce::MessageManager::callAsync([this] {
@@ -1087,6 +1203,7 @@ void TransportComponent::onGenerationCompleted(const juce::File& outputFile)
         currentPosition = 0.0;
         updateTimeDisplay();
         updateButtonStates();
+        updateBpmSafeguardHighlight();
     });
 }
 
@@ -1328,4 +1445,5 @@ void TransportComponent::setBPM(int bpm, bool sendNotification)
 {
     const int clamped = juce::jlimit(40, 240, bpm);
     bpmSlider.setValue((double)clamped, sendNotification ? juce::sendNotificationSync : juce::dontSendNotification);
+    updateBpmSafeguardHighlight();
 }

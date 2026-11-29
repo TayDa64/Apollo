@@ -1,0 +1,365 @@
+"""
+Privacy-First Per-ACP-Host Token Usage Tracker & Telemetry Opt-In Exporter.
+
+Addresses Future-Proof Consideration #3:
+- Granular per-ACP-host & per-model token usage breakdown (input, output, cached,
+  reasoning, total tokens, turn counts, tool calls, avg latency, estimated cost)
+- Strictly numeric / non-PII storage schema — NEVER stores prompts, replies,
+  file paths, project names, URLs, or user identifiers
+- Strict opt-in guard for any external telemetry export (default OFF)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import threading
+from typing import Any, Dict, List, Optional
+
+from .contracts import (
+    AGENT_RUNTIME_SCHEMA_VERSION,
+    TokenUsageRecord,
+    sanitize_metric_identifier,
+    utc_now_iso,
+)
+from .settings import TelemetryPrivacyConfig, resolve_agent_config_dir
+
+
+# Strict allowlist of keys permitted in usage persistence and telemetry exports
+_SAFE_HOST_METRIC_KEYS = frozenset({
+    "acp_host_id",
+    "provider_id",
+    "turn_count",
+    "streamed_turn_count",
+    "tool_call_count",
+    "error_count",
+    "input_tokens",
+    "output_tokens",
+    "cached_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+    "estimated_cost_usd",
+    "total_latency_ms",
+    "avg_latency_ms",
+    "estimated_turns",
+    "models",
+    "daily",
+    "last_used_utc",
+})
+
+
+@dataclass
+class HostUsageAggregate:
+    acp_host_id: str
+    provider_id: str = ""
+    turn_count: int = 0
+    streamed_turn_count: int = 0
+    tool_call_count: int = 0
+    error_count: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    total_latency_ms: int = 0
+    estimated_turns: int = 0
+    models: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    daily: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    last_used_utc: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.provider_id:
+            self.provider_id = self.acp_host_id
+
+    @property
+    def avg_latency_ms(self) -> int:
+        if self.turn_count <= 0:
+            return 0
+        return int(round(self.total_latency_ms / self.turn_count))
+
+    def to_dict(self, include_models: bool = True) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "acp_host_id": self.acp_host_id,
+            "provider_id": self.provider_id,
+            "turn_count": self.turn_count,
+            "streamed_turn_count": self.streamed_turn_count,
+            "tool_call_count": self.tool_call_count,
+            "error_count": self.error_count,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cached_tokens": self.cached_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "total_tokens": self.total_tokens,
+            "estimated_cost_usd": round(self.estimated_cost_usd, 6),
+            "avg_latency_ms": self.avg_latency_ms,
+            "estimated_turns": self.estimated_turns,
+            "daily": dict(self.daily),
+            "last_used_utc": self.last_used_utc,
+        }
+        if include_models:
+            out["models"] = {k: dict(v) for k, v in self.models.items()}
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "HostUsageAggregate":
+        models_clean: Dict[str, Dict[str, int]] = {}
+        raw_models = data.get("models")
+        if isinstance(raw_models, dict):
+            for m_name, m_stats in raw_models.items():
+                if isinstance(m_stats, dict):
+                    safe_m = sanitize_metric_identifier(m_name, default="default", max_len=80)
+                    models_clean[safe_m] = {
+                        "turns": int(m_stats.get("turns", 0) or 0),
+                        "input_tokens": int(m_stats.get("input_tokens", 0) or 0),
+                        "output_tokens": int(m_stats.get("output_tokens", 0) or 0),
+                        "total_tokens": int(m_stats.get("total_tokens", 0) or 0),
+                    }
+        daily_clean: Dict[str, Dict[str, int]] = {}
+        raw_daily = data.get("daily")
+        if isinstance(raw_daily, dict):
+            for day_key, d_stats in raw_daily.items():
+                if isinstance(d_stats, dict) and len(str(day_key)) == 10:
+                    daily_clean[str(day_key)] = {
+                        "turns": int(d_stats.get("turns", 0) or 0),
+                        "total_tokens": int(d_stats.get("total_tokens", 0) or 0),
+                    }
+        turn_count = max(0, int(data.get("turn_count", 0) or 0))
+        total_latency = max(0, int(data.get("total_latency_ms", 0) or 0))
+        if total_latency == 0 and turn_count > 0 and data.get("avg_latency_ms"):
+            total_latency = int(data.get("avg_latency_ms", 0)) * turn_count
+        safe_host = sanitize_metric_identifier(data.get("acp_host_id", "apollo_local"), default="apollo_local", max_len=64)
+        safe_prov = sanitize_metric_identifier(data.get("provider_id", safe_host), default=safe_host, max_len=64)
+        return cls(
+            acp_host_id=safe_host,
+            provider_id=safe_prov,
+            turn_count=turn_count,
+            streamed_turn_count=max(0, int(data.get("streamed_turn_count", 0) or 0)),
+            tool_call_count=max(0, int(data.get("tool_call_count", 0) or 0)),
+            error_count=max(0, int(data.get("error_count", 0) or 0)),
+            input_tokens=max(0, int(data.get("input_tokens", 0) or 0)),
+            output_tokens=max(0, int(data.get("output_tokens", 0) or 0)),
+            cached_tokens=max(0, int(data.get("cached_tokens", 0) or 0)),
+            reasoning_tokens=max(0, int(data.get("reasoning_tokens", 0) or 0)),
+            total_tokens=max(0, int(data.get("total_tokens", 0) or 0)),
+            estimated_cost_usd=max(0.0, float(data.get("estimated_cost_usd", 0.0) or 0.0)),
+            total_latency_ms=total_latency,
+            estimated_turns=max(0, int(data.get("estimated_turns", 0) or 0)),
+            models=models_clean,
+            daily=daily_clean,
+            last_used_utc=str(data.get("last_used_utc", ""))[:40],
+        )
+
+
+def estimate_token_count(text: str) -> int:
+    """Fast, offline token approximation (~4 chars/token) used ONLY when host omits exact counts."""
+    clean = (text or "").strip()
+    if not clean:
+        return 0
+    return max(1, (len(clean) + 3) // 4)
+
+
+class AgentUsageTracker:
+    """
+    Thread-safe local usage ledger broken down per ACP host.
+    Guarantees zero user content retention and strict external telemetry opt-in.
+    """
+
+    def __init__(self, storage_path: Optional[Path] = None) -> None:
+        self._lock = threading.RLock()
+        self._path = Path(storage_path) if storage_path is not None else (resolve_agent_config_dir() / "agent_usage.json")
+        self._hosts: Dict[str, HostUsageAggregate] = {}
+        self._load()
+
+    @property
+    def storage_path(self) -> Path:
+        return self._path
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                hosts_raw = raw.get("hosts")
+                if isinstance(hosts_raw, dict):
+                    for hid, hdata in hosts_raw.items():
+                        if isinstance(hdata, dict):
+                            agg = HostUsageAggregate.from_dict(hdata)
+                            self._hosts[hid] = agg
+        except Exception:
+            self._hosts = {}
+
+    def _save_locked(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": AGENT_RUNTIME_SCHEMA_VERSION,
+            "privacy_guarantee": "strictly_numeric_no_user_content",
+            "updated_at": utc_now_iso(),
+            "hosts": {
+                hid: {
+                    **agg.to_dict(include_models=True),
+                    "total_latency_ms": agg.total_latency_ms,
+                }
+                for hid, agg in self._hosts.items()
+            },
+        }
+        tmp = self._path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(self._path)
+
+    def record_turn_usage(
+        self,
+        record: TokenUsageRecord,
+        privacy: TelemetryPrivacyConfig,
+        streamed: bool = False,
+        tool_call_count: int = 0,
+        is_error: bool = False,
+    ) -> Optional[HostUsageAggregate]:
+        """Record strictly numeric usage counters if local tracking is enabled."""
+        if not privacy.usage_tracking_local_enabled:
+            return None
+
+        host_id = sanitize_metric_identifier(record.acp_host_id or record.provider_id, default="apollo_local", max_len=64)
+        prov_id = sanitize_metric_identifier(record.provider_id or host_id, default=host_id, max_len=64)
+        now_utc = datetime.now(timezone.utc)
+        day_key = now_utc.strftime("%Y-%m-%d")
+
+        with self._lock:
+            agg = self._hosts.get(host_id)
+            if agg is None:
+                agg = HostUsageAggregate(acp_host_id=host_id, provider_id=prov_id)
+                self._hosts[host_id] = agg
+
+            agg.turn_count += 1
+            if streamed:
+                agg.streamed_turn_count += 1
+            agg.tool_call_count += max(0, int(tool_call_count))
+            if is_error:
+                agg.error_count += 1
+            agg.input_tokens += record.input_tokens
+            agg.output_tokens += record.output_tokens
+            agg.cached_tokens += record.cached_tokens
+            agg.reasoning_tokens += record.reasoning_tokens
+            agg.total_tokens += record.total_tokens
+            agg.estimated_cost_usd += record.estimated_cost_usd
+            agg.total_latency_ms += record.latency_ms
+            if record.estimated:
+                agg.estimated_turns += 1
+            agg.last_used_utc = record.timestamp_utc
+
+            model_key = sanitize_metric_identifier(record.model_id, default="default", max_len=80)
+            if privacy.include_model_names:
+                m_bucket = agg.models.setdefault(
+                    model_key,
+                    {"turns": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                )
+                m_bucket["turns"] += 1
+                m_bucket["input_tokens"] += record.input_tokens
+                m_bucket["output_tokens"] += record.output_tokens
+                m_bucket["total_tokens"] += record.total_tokens
+
+            d_bucket = agg.daily.setdefault(day_key, {"turns": 0, "total_tokens": 0})
+            d_bucket["turns"] += 1
+            d_bucket["total_tokens"] += record.total_tokens
+
+            # Enforce retention_days by both calendar date cutoff and bucket count
+            cutoff_day = (now_utc - timedelta(days=privacy.retention_days)).strftime("%Y-%m-%d")
+            for existing_day in list(agg.daily.keys()):
+                if existing_day < cutoff_day:
+                    agg.daily.pop(existing_day, None)
+            if len(agg.daily) > privacy.retention_days:
+                for old_day in sorted(agg.daily.keys())[:-privacy.retention_days]:
+                    agg.daily.pop(old_day, None)
+
+            self._save_locked()
+            return HostUsageAggregate.from_dict(agg.to_dict(include_models=True))
+
+    def get_local_breakdown(self, privacy: TelemetryPrivacyConfig) -> Dict[str, Any]:
+        """Return transparent per-ACP-host usage breakdown for the local UI."""
+        with self._lock:
+            hosts_list: List[Dict[str, Any]] = []
+            totals = {
+                "turn_count": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cached_tokens": 0,
+                "reasoning_tokens": 0,
+                "total_tokens": 0,
+                "tool_call_count": 0,
+                "estimated_cost_usd": 0.0,
+            }
+            for agg in sorted(self._hosts.values(), key=lambda a: a.total_tokens, reverse=True):
+                hosts_list.append(agg.to_dict(include_models=privacy.include_model_names))
+                totals["turn_count"] += agg.turn_count
+                totals["input_tokens"] += agg.input_tokens
+                totals["output_tokens"] += agg.output_tokens
+                totals["cached_tokens"] += agg.cached_tokens
+                totals["reasoning_tokens"] += agg.reasoning_tokens
+                totals["total_tokens"] += agg.total_tokens
+                totals["tool_call_count"] += agg.tool_call_count
+                totals["estimated_cost_usd"] = round(
+                    totals["estimated_cost_usd"] + agg.estimated_cost_usd, 6
+                )
+            return {
+                "schema_version": AGENT_RUNTIME_SCHEMA_VERSION,
+                "local_tracking_enabled": bool(privacy.usage_tracking_local_enabled),
+                "external_telemetry_opt_in": bool(privacy.external_telemetry_opt_in),
+                "privacy_guarantee": "No prompts, replies, file paths, project names, or user identifiers are ever stored or exported.",
+                "totals": totals,
+                "hosts": hosts_list,
+            }
+
+    def build_telemetry_export(self, privacy: TelemetryPrivacyConfig) -> Dict[str, Any]:
+        """
+        Build an anonymized, strictly numeric telemetry bundle ONLY when the user
+        explicitly opted in (`external_telemetry_opt_in == True`).
+        Never includes prompt text, replies, paths, project names, or PII.
+        """
+        if not privacy.external_telemetry_opt_in:
+            return {
+                "opted_in": False,
+                "exported": False,
+                "payload": None,
+                "reason": "External telemetry is disabled (opt-in required).",
+            }
+
+        with self._lock:
+            sanitized_hosts: List[Dict[str, Any]] = []
+            for agg in self._hosts.values():
+                raw = agg.to_dict(include_models=privacy.include_model_names)
+                safe: Dict[str, Any] = {k: v for k, v in raw.items() if k in _SAFE_HOST_METRIC_KEYS}
+                safe["acp_host_id"] = sanitize_metric_identifier(safe.get("acp_host_id"), default="custom_acp", max_len=64)
+                safe["provider_id"] = sanitize_metric_identifier(safe.get("provider_id"), default=safe["acp_host_id"], max_len=64)
+                if "models" in safe and isinstance(safe["models"], dict):
+                    safe["models"] = {
+                        sanitize_metric_identifier(mk, default="default", max_len=80): dict(mv)
+                        for mk, mv in safe["models"].items()
+                        if isinstance(mv, dict)
+                    }
+                sanitized_hosts.append(safe)
+
+            return {
+                "opted_in": True,
+                "exported": True,
+                "payload": {
+                    "schema_version": AGENT_RUNTIME_SCHEMA_VERSION,
+                    "generated_at_utc": utc_now_iso(),
+                    "contains_user_data": False,
+                    "hosts": sanitized_hosts,
+                },
+            }
+
+    def reset(self, host_id: Optional[str] = None) -> Dict[str, Any]:
+        """Clear usage stats globally or for a single ACP host."""
+        with self._lock:
+            if host_id:
+                existed = self._hosts.pop(host_id.strip(), None) is not None
+                self._save_locked()
+                return {"status": "ok", "scope": host_id, "cleared": existed}
+            count = len(self._hosts)
+            self._hosts.clear()
+            self._save_locked()
+            return {"status": "ok", "scope": "all", "cleared_hosts": count}

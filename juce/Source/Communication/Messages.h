@@ -11,6 +11,7 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include "../UI/Agent/AgentTypes.h"
 
 //==============================================================================
 /**
@@ -615,8 +616,11 @@ struct AgentChatRequest
 {
     juce::String requestId;
     int schemaVersion = SCHEMA_VERSION;
+    juce::String threadId = "default";
+    juce::String projectId;
     juce::String providerId = "apollo_local";
     juce::String mode = "chat";  // "chat" | "refine"
+    AgencyMode agencyMode = AgencyMode::OneClick;
     juce::String message;
     juce::String activePrompt;
     juce::String negativePrompt;
@@ -625,6 +629,9 @@ struct AgentChatRequest
     juce::String key;
     int bars = 8;
     int numTakes = 1;
+    bool stream = true;
+    SessionContextSnapshot sessionContext;
+    juce::Array<juce::var> history;
 
     void generateRequestId()
     {
@@ -636,8 +643,12 @@ struct AgentChatRequest
         juce::DynamicObject::Ptr obj = new juce::DynamicObject();
         obj->setProperty("request_id", requestId);
         obj->setProperty("schema_version", schemaVersion);
+        obj->setProperty("thread_id", threadId.isNotEmpty() ? threadId : juce::String("default"));
+        if (projectId.isNotEmpty())
+            obj->setProperty("project_id", projectId);
         obj->setProperty("provider_id", providerId);
         obj->setProperty("mode", mode);
+        obj->setProperty("agency_mode", agencyModeToWireString(agencyMode));
         obj->setProperty("message", message);
         obj->setProperty("active_prompt", activePrompt);
         obj->setProperty("negative_prompt", negativePrompt);
@@ -646,6 +657,10 @@ struct AgentChatRequest
         obj->setProperty("key", key);
         obj->setProperty("bars", bars);
         obj->setProperty("num_takes", numTakes);
+        obj->setProperty("stream", stream);
+        obj->setProperty("session_context", sessionContext.toJsonVar());
+        if (!history.isEmpty())
+            obj->setProperty("history", history);
         return juce::JSON::toString(juce::var(obj.get()), true);
     }
 };
@@ -653,8 +668,10 @@ struct AgentChatRequest
 struct AgentChatReply
 {
     juce::String requestId;
+    juce::String threadId = "default";
     juce::String providerId;
     juce::String providerName;
+    AgencyMode agencyMode = AgencyMode::OneClick;
     juce::String replyText;
     juce::String suggestedPrompt;
     juce::String suggestedNegativePrompt;
@@ -663,6 +680,12 @@ struct AgentChatReply
     int suggestedBpm = 0;
     int suggestedBars = 0;
     juce::StringArray toolNotes;
+    std::vector<ToolActivityItem> toolActivities;
+    std::vector<AgentActionCardData> actionCards;
+    bool hasUsage = false;
+    TokenUsageInfo usage;
+    juce::StringArray memoryApplied;
+    bool streamed = false;
     juce::String status = "ok";
 
     static AgentChatReply fromJson(const juce::String& jsonString)
@@ -672,8 +695,12 @@ struct AgentChatReply
         if (auto* obj = parsed.getDynamicObject())
         {
             r.requestId = obj->getProperty("request_id").toString();
+            r.threadId = obj->getProperty("thread_id").toString();
+            if (r.threadId.isEmpty())
+                r.threadId = "default";
             r.providerId = obj->getProperty("provider_id").toString();
             r.providerName = obj->getProperty("provider_name").toString();
+            r.agencyMode = agencyModeFromWireString(obj->getProperty("agency_mode").toString());
             r.replyText = obj->getProperty("reply_text").toString();
             r.suggestedPrompt = obj->getProperty("suggested_prompt").toString();
             r.suggestedNegativePrompt = obj->getProperty("suggested_negative_prompt").toString();
@@ -681,11 +708,32 @@ struct AgentChatReply
             r.suggestedGenre = obj->getProperty("suggested_genre").toString();
             r.suggestedBpm = (int)obj->getProperty("suggested_bpm");
             r.suggestedBars = (int)obj->getProperty("suggested_bars");
+            r.streamed = (bool)obj->getProperty("streamed");
             r.status = obj->getProperty("status").toString();
             if (auto* arr = obj->getProperty("tool_notes").getArray())
             {
                 for (const auto& item : *arr)
                     r.toolNotes.add(item.toString());
+            }
+            if (auto* actArr = obj->getProperty("tool_activities").getArray())
+            {
+                for (const auto& item : *actArr)
+                    r.toolActivities.push_back(ToolActivityItem::fromVar(item));
+            }
+            if (auto* cardArr = obj->getProperty("action_cards").getArray())
+            {
+                for (const auto& item : *cardArr)
+                    r.actionCards.push_back(AgentActionCardData::fromVar(item));
+            }
+            if (auto usageVar = obj->getProperty("usage"); usageVar.isObject())
+            {
+                r.hasUsage = true;
+                r.usage = TokenUsageInfo::fromVar(usageVar);
+            }
+            if (auto* memArr = obj->getProperty("memory_applied").getArray())
+            {
+                for (const auto& item : *memArr)
+                    r.memoryApplied.add(item.toString());
             }
         }
         return r;
@@ -725,7 +773,14 @@ namespace OSCAddresses
 
     // Producer Agent Bridge (Client -> Server)
     static constexpr const char* agentChat = "/agent/chat";
+    static constexpr const char* agentCancel = "/agent/cancel";
     static constexpr const char* agentProviders = "/agent/providers";
+    static constexpr const char* agentSettingsGet = "/agent/settings/get";
+    static constexpr const char* agentSettingsUpdate = "/agent/settings/update";
+    static constexpr const char* agentUsageGet = "/agent/usage/get";
+    static constexpr const char* agentUsageReset = "/agent/usage/reset";
+    static constexpr const char* agentMemoryGet = "/agent/memory/get";
+    static constexpr const char* agentMemoryFeedback = "/agent/memory/feedback";
     
     // Server -> Client
     static constexpr const char* progress = "/progress";
@@ -748,6 +803,11 @@ namespace OSCAddresses
     static constexpr const char* expansionResolveResponse = "/expansion/resolve_response";
 
     // Producer Agent Bridge responses (Server -> Client)
+    static constexpr const char* agentStream = "/agent/stream";
     static constexpr const char* agentReply = "/agent/reply";
     static constexpr const char* agentProvidersResponse = "/agent/providers_response";
+    static constexpr const char* agentSettingsResponse = "/agent/settings_response";
+    static constexpr const char* agentUsageResponse = "/agent/usage_response";
+    static constexpr const char* agentMemoryResponse = "/agent/memory_response";
+    static constexpr const char* agentChunk = "/agent/chunk";
 }

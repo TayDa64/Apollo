@@ -1,122 +1,56 @@
 """
-Provider-Agnostic Producer Agent Bridge for Apollo.
+Provider-Agnostic Producer Agent Bridge for Apollo (Slice 1 Foundation).
 
-Provides a clean adapter interface so Apollo's desktop Chat|Builder Agent Rail
-works immediately with Apollo's built-in local orchestrator (PromptParser +
-Genre DNA + optional Gemma 4 neural planner) while exposing modular slots for
-frontier provider Agent SDKs (Claude Agent SDK, OpenAI Codex SDK, Gemini CLI/SDK)
-with user subscription authentication.
+Facade & orchestration layer connecting Apollo's desktop Chat|Builder Agent Rail
+to:
+- Built-in `ApolloLocalAdapter` (PromptParser + Genre DNA KB + optional Gemma 4)
+- Universal ACP (Agent Client Protocol) stdio client (`AcpStdioAdapter`) spawning
+  any user-installed ACP-capable CLI agent (Gemini CLI, Claude Code ACP, Codex
+  ACP, Copilot CLI, or custom ACP commands) using existing subscription logins
+- Persistent multi-thread history & progressive learning (`AgentMemoryStore`)
+- User settings for Skills, Knowledgebases, Tools, ACP Hosts & Telemetry Opt-Ins
+- Privacy-first per-ACP-host token usage tracking (`AgentUsageTracker`)
+- Modular extension registry (`AgentModuleRegistry`) for Slices 2-4+
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from datetime import datetime
+import json
 import os
+from pathlib import Path
 import re
 import shutil
-from typing import Any, Dict, List, Optional
+import socket
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
 
-
-@dataclass
-class AgentTurnRequest:
-    """Normalized request for a single producer-agent conversation turn."""
-
-    request_id: str = ""
-    message: str = ""
-    provider_id: str = "apollo_local"
-    mode: str = "chat"  # "chat" | "refine" | "plan"
-    active_prompt: str = ""
-    negative_prompt: str = ""
-    genre: str = ""
-    bpm: int = 0
-    key: str = ""
-    bars: int = 8
-    num_takes: int = 1
-    tracks: List[str] = field(default_factory=list)
-    history: List[Dict[str, str]] = field(default_factory=list)
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "AgentTurnRequest":
-        raw_tracks = data.get("tracks") or []
-        tracks = [str(t) for t in raw_tracks if str(t).strip()]
-        raw_history = data.get("history") or []
-        history: List[Dict[str, str]] = []
-        for item in raw_history[-8:]:
-            if isinstance(item, dict):
-                history.append({
-                    "role": str(item.get("role", "user")),
-                    "text": str(item.get("text", ""))[:400],
-                })
-        return cls(
-            request_id=str(data.get("request_id", "")),
-            message=str(data.get("message", "")).strip(),
-            provider_id=str(data.get("provider_id", "apollo_local")).strip() or "apollo_local",
-            mode=str(data.get("mode", "chat")).strip() or "chat",
-            active_prompt=str(data.get("active_prompt", "")).strip(),
-            negative_prompt=str(data.get("negative_prompt", "")).strip(),
-            genre=str(data.get("genre", "")).strip(),
-            bpm=int(data.get("bpm", 0) or 0),
-            key=str(data.get("key", "")).strip(),
-            bars=int(data.get("bars", 8) or 8),
-            num_takes=int(data.get("num_takes", 1) or 1),
-            tracks=tracks,
-            history=history,
-        )
-
-
-@dataclass
-class AgentTurnResponse:
-    """Structured reply returned to the desktop Agent Rail."""
-
-    request_id: str
-    provider_id: str
-    provider_name: str
-    reply_text: str
-    suggested_prompt: str = ""
-    suggested_negative_prompt: str = ""
-    suggested_action: str = "none"  # "none" | "generate" | "regenerate" | "analyze"
-    suggested_genre: str = ""
-    suggested_bpm: int = 0
-    suggested_bars: int = 0
-    tool_notes: List[str] = field(default_factory=list)
-    status: str = "ok"  # "ok" | "auth_required" | "error"
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "request_id": self.request_id,
-            "provider_id": self.provider_id,
-            "provider_name": self.provider_name,
-            "reply_text": self.reply_text,
-            "suggested_prompt": self.suggested_prompt,
-            "suggested_negative_prompt": self.suggested_negative_prompt,
-            "suggested_action": self.suggested_action,
-            "suggested_genre": self.suggested_genre,
-            "suggested_bpm": self.suggested_bpm,
-            "suggested_bars": self.suggested_bars,
-            "tool_notes": list(self.tool_notes),
-            "status": self.status,
-        }
-
-
-@dataclass
-class ProviderInfo:
-    """Metadata describing an installed or pluggable Agent provider adapter."""
-
-    provider_id: str
-    display_name: str
-    auth_mode: str  # "local" | "subscription_sdk" | "api_key"
-    available: bool
-    status_detail: str
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "provider_id": self.provider_id,
-            "display_name": self.display_name,
-            "auth_mode": self.auth_mode,
-            "available": self.available,
-            "status_detail": self.status_detail,
-        }
+from .agent_runtime.acp_client import AcpStdioSession, resolve_acp_command
+from .agent_runtime.contracts import (
+    AgencyMode,
+    AgentActionCard,
+    AgentTurnRequest,
+    AgentTurnResponse,
+    ProviderInfo,
+    StreamCallback,
+    StreamChunkEvent,
+    TokenUsageRecord,
+    ToolActivityEvent,
+)
+from .agent_runtime.memory import AgentMemoryStore
+from .agent_runtime.modules import AgentModuleRegistry
+from .agent_runtime.settings import (
+    AcpHostConfig,
+    AgentSettingsStore,
+    resolve_agent_config_dir,
+)
+from .agent_runtime.usage import AgentUsageTracker, estimate_token_count
 
 
 class AgentProviderAdapter(ABC):
@@ -125,6 +59,9 @@ class AgentProviderAdapter(ABC):
     provider_id: str = ""
     display_name: str = ""
     auth_mode: str = "local"
+    transport: str = "local"
+    acp_host_id: str = ""
+    command: str = ""
 
     @abstractmethod
     def is_available(self) -> bool:
@@ -138,6 +75,67 @@ class AgentProviderAdapter(ABC):
     def run_turn(self, request: AgentTurnRequest) -> AgentTurnResponse:
         """Process one user turn and return a structured response."""
 
+    def run_turn_stream(
+        self,
+        request: AgentTurnRequest,
+        on_chunk: Optional[StreamCallback] = None,
+        context_bundle: Optional[Dict[str, Any]] = None,
+    ) -> AgentTurnResponse:
+        """
+        Process one turn with optional live streaming callbacks.
+        Adapters without native streaming fall back to `run_turn()` + chunked emission.
+        """
+        resp = self.run_turn(request)
+        if on_chunk is not None and resp.reply_text:
+            seq = 1
+            for tool_ev in resp.tool_activities:
+                on_chunk(StreamChunkEvent(
+                    request_id=request.request_id,
+                    thread_id=request.thread_id,
+                    provider_id=self.provider_id,
+                    seq=seq,
+                    kind="tool_call",
+                    tool_activity=tool_ev,
+                    done=False,
+                ))
+                seq += 1
+            for piece in _chunk_text_for_stream(resp.reply_text):
+                on_chunk(StreamChunkEvent(
+                    request_id=request.request_id,
+                    thread_id=request.thread_id,
+                    provider_id=self.provider_id,
+                    seq=seq,
+                    kind="text",
+                    delta=piece,
+                    done=False,
+                ))
+                seq += 1
+            if resp.usage is not None:
+                on_chunk(StreamChunkEvent(
+                    request_id=request.request_id,
+                    thread_id=request.thread_id,
+                    provider_id=self.provider_id,
+                    seq=seq,
+                    kind="usage",
+                    usage=resp.usage,
+                    done=False,
+                ))
+                seq += 1
+            on_chunk(StreamChunkEvent(
+                request_id=request.request_id,
+                thread_id=request.thread_id,
+                provider_id=self.provider_id,
+                seq=seq,
+                kind="done",
+                done=True,
+            ))
+            resp.streamed = True
+        return resp
+
+    def cancel_active(self, request_id: str) -> bool:
+        """Optional hook to cancel an in-flight streaming turn."""
+        return False
+
     def info(self) -> ProviderInfo:
         return ProviderInfo(
             provider_id=self.provider_id,
@@ -145,7 +143,35 @@ class AgentProviderAdapter(ABC):
             auth_mode=self.auth_mode,
             available=self.is_available(),
             status_detail=self.status_detail(),
+            transport=self.transport,
+            acp_host_id=self.acp_host_id or self.provider_id,
+            command=self.command,
+            supports_streaming=True,
+            capabilities=["chat", "refine", "streaming", "tool_pills", "action_cards"],
         )
+
+
+def _chunk_text_for_stream(text: str, max_chunk_chars: int = 96) -> List[str]:
+    """Split text on natural word boundaries into compact UDP-safe stream deltas."""
+    if not text:
+        return []
+    words = text.split(" ")
+    chunks: List[str] = []
+    buf: List[str] = []
+    buf_len = 0
+    for idx, word in enumerate(words):
+        sep = " " if idx < len(words) - 1 else ""
+        piece = word + sep
+        if buf and buf_len + len(piece) > max_chunk_chars:
+            chunks.append("".join(buf))
+            buf = [piece]
+            buf_len = len(piece)
+        else:
+            buf.append(piece)
+            buf_len += len(piece)
+    if buf:
+        chunks.append("".join(buf))
+    return chunks
 
 
 # Curated music-production orchestration cues for fast, deterministic offline advice
@@ -199,58 +225,756 @@ _REFINE_VERBS = (
 )
 
 _QUESTION_STARTERS = (
-    "what ", "how ", "why ", "which ", "suggest ", "recommend ", "can you explain",
-    "help me ", "ideas for", "tips for",
+    "what ", "what's ", "whats ", "how ", "why ", "which ", "who ", "where ", "when ",
+    "suggest ", "recommend ", "can you ", "could you ", "would you ", "do you ", "is ", "are ",
+    "help me ", "ideas for", "tips for", "explain ", "define ", "tell me ",
 )
+
+_EXPLANATION_STARTERS = (
+    "how does ", "how do ", "what is ", "what are ", "what's ", "whats ",
+    "why does ", "why is ", "why do ", "explain ", "can you explain",
+    "tell me about ", "define ", "difference between ", "who are you",
+    "what can you do",
+)
+
+_ORCHESTRATION_QUERY_TOKENS = (
+    "instrument", "instruments", "chord", "chords", "progression",
+    "groove", "vibe", "arrangement", "drum", "drums", "bass",
+    "melody", "lead", "sound", "fit", "fits", "work well", "use for", "go with",
+)
+
+_GREETING_RE = re.compile(
+    r"^\s*(?:hi|hello|hey|yo|sup|howdy|thanks|thank\s+you|thx|ok|okay|cool|nice|got\s+it|"
+    r"awesome|great|sounds\s+(?:good|great|awesome|cool)|good\s+job|nice\s+job|"
+    r"test(?:ing)?(?:\s+\d+)?|ping|help|"
+    r"good\s+morning|good\s+afternoon|good\s+evening|bye|goodbye)"
+    r"(?:\s+(?:so\s+much|a\s+lot|man|bro|buddy|apollo|there|again|for\s+the\s+help))?[!.?\s]*$",
+    re.IGNORECASE,
+)
+
+_DATE_TIME_RE = re.compile(
+    r"\b(?:what\s+day|what\s+date|today'?s\s+date|current\s+date|what\s+time|"
+    r"current\s+time|day\s+of\s+the\s+week|what\s+year|what\s+month|is\s+it\s+today)\b",
+    re.IGNORECASE,
+)
+
+_SESSION_INFO_RE = re.compile(
+    r"\b(?:what(?:'s|s|\s+is|\s+are)?\s+(?:my|the|our|current)\s+"
+    r"(?:bpm|tempo|key|scale|genre|tracks?|bars?|project|session|clip)|"
+    r"what\s+(?:bpm|tempo|key|scale|genre)(?:\s+(?:am\s+i|is\s+this|are\s+we))?(?:[?\s]*$|\b)|"
+    r"(?:my|current)\s+(?:bpm|tempo|key|scale|genre|tracks?|session|project)\s*[?]?$|"
+    r"how\s+many\s+tracks|list\s+(?:my\s+)?tracks|"
+    r"show\s+(?:my\s+)?(?:session|context|bpm|key|tracks))\b",
+    re.IGNORECASE,
+)
+
+_CREATE_ACTION_RE = re.compile(
+    r"\b(?:make|create|generate|build|compose|write|craft|render|produce|draft|cook\s+up|lay\s+down)\b"
+    r".*\b(?:beat|track|song|groove|loop|melody|bassline|chord|progression|arrangement|piece|vibe|instrumental|pad|synth)\b",
+    re.IGNORECASE,
+)
+
+_DEFAULT_LOCAL_LLM_URL = "http://127.0.0.1:8091/v1/chat/completions"
+
+_PROMPT_LINE_RE = re.compile(
+    r"(?im)^\s*(?:[-*>]\s*)?(?:`+PROMPT\s*:`+|(?:\*{1,2}|`+)?PROMPT(?:\*{1,2}|`+)?\s*:\s*(?:\*{1,2})?)\s*(.+?)\s*$"
+)
+
+_PROMPT_LINE_STRIP_RE = re.compile(
+    r"(?im)^\s*(?:[-*>]\s*)?(?:`+PROMPT\s*:`+|(?:\*{1,2}|`+)?PROMPT(?:\*{1,2}|`+)?\s*:).*$"
+)
+
+_AUDIO_CONCEPT_ANSWERS: List[Tuple[Tuple[str, ...], str]] = [
+    (
+        ("sidechain",),
+        "Sidechain compression uses an external key signal (usually the kick drum) to trigger gain reduction on another track (like bass or pads). Each time the kick hits, the compressor briefly ducks the bass, clearing low-end masking and creating a rhythmic pumping pocket. Start with a 3:1 to 6:1 ratio, fast attack (1-10 ms), and a release timed to the groove (around 40-120 ms or synced to an 8th/16th note).",
+    ),
+    (
+        ("compression", "compressor"),
+        "A compressor reduces dynamic range by attenuating audio that rises above your threshold according to the ratio. Attack controls how fast it grabs transients (slower lets punch through; faster tames peaks), release controls how quickly gain recovers, and makeup gain restores perceived loudness.",
+    ),
+    (
+        ("eq", "equaliz", "high-pass", "high pass", "low-pass", "low pass"),
+        "EQ shapes tonal balance and carves space between overlapping instruments. A good starting point is high-passing non-bass elements around 80-120 Hz so kick and sub stay clean, making subtle subtractive cuts in muddy 200-400 Hz buildup, and adding gentle air above 8-10 kHz where needed.",
+    ),
+    (
+        ("lufs", "mastering", "headroom", "ceiling", "limiter"),
+        "For clean mastering translation, leave roughly -6 dBFS of peak headroom on your mix bus before limiting. Streaming targets typically sit around -14 LUFS integrated (with -1.0 dBTP true-peak ceiling), while club/hip-hop masters often sit louder around -9 to -11 LUFS if the dynamics hold up.",
+    ),
+    (
+        ("reverb", "delay"),
+        "Use send/return buses for reverb and delay so your dry signal stays upfront. High-pass the reverb return around 150-250 Hz and low-pass around 6-8 kHz to prevent mud, and set pre-delay (15-40 ms) so vocal or lead transients stay crisp before the tail blooms.",
+    ),
+    (
+        ("swing", "groove", "humaniz"),
+        "Swing delays off-beat subdivisions (typically the second 8th or 16th note) to create a relaxed, head-nod bounce. Even subtle 54-60% swing paired with slight velocity variation and micro-timing offsets keeps programmed drums and keys feeling alive.",
+    ),
+]
+
+
+def _normalize_chat_endpoint(raw_url: str) -> str:
+    url = str(raw_url or "").strip().rstrip("/")
+    if not url:
+        return ""
+    if url.endswith("/chat/completions"):
+        return url
+    if url.endswith("/v1"):
+        return f"{url}/chat/completions"
+    return f"{url}/v1/chat/completions"
+
+
+def _is_tcp_endpoint_reachable(url: str, timeout: float = 0.25) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname
+        if not host:
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=max(0.05, timeout)):
+            return True
+    except OSError:
+        return False
+
+
+def _strip_think_blocks(text: str) -> str:
+    cleaned = str(text or "")
+    # Strip standard <think>...</think> reasoning tags
+    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    # Strip Gemma 4 native thought/tool blocks (<|channel>thought...<channel|>, <|tool_call>...<tool_call|>)
+    cleaned = re.sub(r"<\|channel>thought.*?<channel\|>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"<\|tool_call>.*?<tool_call\|>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"<\|tool_response>.*?<tool_response\|>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    # Truncate at any remaining leaked Gemma 4 control tokens
+    cleaned = re.split(r"<\|(?:turn|channel|tool_call|tool_response)>|<(?:turn|channel|tool_call|tool_response)\|>", cleaned, maxsplit=1)[0]
+    cleaned = cleaned.replace('<|"|>', '"')
+    return cleaned.strip()
+
+
+def _extract_prompt_line(text: str) -> str:
+    """Extract a `PROMPT:` line even if wrapped in markdown bold/backticks/bullets."""
+    m = _PROMPT_LINE_RE.search(text or "")
+    if not m:
+        return ""
+    val = m.group(1).strip()
+    # Strip matching markdown/quote wrappers cleanly
+    while len(val) >= 2 and (
+        (val.startswith("**") and val.endswith("**"))
+        or (val.startswith("`") and val.endswith("`"))
+        or (val.startswith('"') and val.endswith('"'))
+        or (val.startswith("'") and val.endswith("'"))
+    ):
+        if val.startswith("**") and val.endswith("**"):
+            val = val[2:-2].strip()
+        else:
+            val = val[1:-1].strip()
+    return val
+
+
+def _strip_prompt_lines(text: str) -> str:
+    """Remove any `PROMPT:` lines (plain or markdown-decorated) from reply prose."""
+    return _PROMPT_LINE_STRIP_RE.sub("", text or "").strip()
+
+
+def _build_action_cards(
+    agency_mode: AgencyMode,
+    suggested_prompt: str,
+    suggested_negative_prompt: str,
+    suggested_genre: str,
+    suggested_bpm: int,
+    suggested_bars: int,
+    suggested_action: str,
+) -> List[AgentActionCard]:
+    """Construct mode-aware clickable/auto-executable action cards for the JUCE rail."""
+    cards: List[AgentActionCard] = []
+    requires_confirm = agency_mode == AgencyMode.ASK
+    if suggested_prompt and suggested_action in ("generate", "regenerate"):
+        label = "Confirm & Generate" if requires_confirm else "Generate This"
+        cards.append(AgentActionCard(
+            action_type=suggested_action,
+            label=label,
+            description=f"Render {suggested_bars or 8} bars"
+                        + (f" at {suggested_bpm} BPM" if suggested_bpm else ""),
+            params={
+                "prompt": suggested_prompt,
+                "negative_prompt": suggested_negative_prompt,
+                "genre": suggested_genre,
+                "bpm": suggested_bpm,
+                "bars": suggested_bars,
+            },
+            requires_confirmation=requires_confirm,
+            undoable=True,
+        ))
+    if suggested_bpm >= 40:
+        cards.append(AgentActionCard(
+            action_type="set_bpm",
+            label=f"Set {suggested_bpm} BPM",
+            description="Update project transport tempo (undoable)",
+            params={"bpm": suggested_bpm},
+            requires_confirmation=requires_confirm,
+            undoable=True,
+        ))
+    return cards
 
 
 class ApolloLocalAdapter(AgentProviderAdapter):
-    """Built-in local Apollo producer orchestrator (always available offline)."""
+    """Built-in local Apollo producer orchestrator (Gemma 4 via llama-server + offline fallback)."""
 
     provider_id = "apollo_local"
     display_name = "Apollo Local"
     auth_mode = "local"
+    transport = "local"
+    acp_host_id = "apollo_local"
+    command = "builtin"
+
+    def __init__(
+        self,
+        endpoint_url: Optional[str] = None,
+        urlopen_fn: Optional[Callable[..., Any]] = None,
+        connect_timeout: float = 0.25,
+        read_timeout: float = 15.0,
+    ) -> None:
+        self._endpoint_url = endpoint_url
+        self._urlopen = urlopen_fn or urllib.request.urlopen
+        self._connect_timeout = max(0.05, float(connect_timeout))
+        self._read_timeout = max(1.0, float(read_timeout))
 
     def is_available(self) -> bool:
         return True
 
     def status_detail(self) -> str:
-        if os.getenv("APOLLO_NEURAL_MODEL") or os.getenv("APOLLO_NEURAL_ENDPOINT"):
+        if self._resolve_llm_endpoint(probe_loopback=False):
+            return "Ready (Local Orchestrator + Gemma 4)"
+        if os.getenv("APOLLO_NEURAL_MODEL"):
+            return "Ready (Local Orchestrator + Gemma 4)"
+        if not os.getenv("PYTEST_CURRENT_TEST") and _is_tcp_endpoint_reachable(_DEFAULT_LOCAL_LLM_URL, timeout=0.15):
             return "Ready (Local Orchestrator + Gemma 4)"
         return "Ready (Built-in Music Knowledge & Parser)"
 
     def run_turn(self, request: AgentTurnRequest) -> AgentTurnResponse:
+        return self._execute_local(request, context_bundle=None)
+
+    def run_turn_stream(
+        self,
+        request: AgentTurnRequest,
+        on_chunk: Optional[StreamCallback] = None,
+        context_bundle: Optional[Dict[str, Any]] = None,
+    ) -> AgentTurnResponse:
+        resp = self._execute_local(request, context_bundle=context_bundle)
+        if on_chunk is not None:
+            seq = 1
+            for ev in resp.tool_activities:
+                on_chunk(StreamChunkEvent(
+                    request_id=request.request_id,
+                    thread_id=request.thread_id,
+                    provider_id=self.provider_id,
+                    seq=seq,
+                    kind="tool_call",
+                    tool_activity=ev,
+                    done=False,
+                ))
+                seq += 1
+            for delta in _chunk_text_for_stream(resp.reply_text):
+                on_chunk(StreamChunkEvent(
+                    request_id=request.request_id,
+                    thread_id=request.thread_id,
+                    provider_id=self.provider_id,
+                    seq=seq,
+                    kind="text",
+                    delta=delta,
+                    done=False,
+                ))
+                seq += 1
+            if resp.usage is not None:
+                on_chunk(StreamChunkEvent(
+                    request_id=request.request_id,
+                    thread_id=request.thread_id,
+                    provider_id=self.provider_id,
+                    seq=seq,
+                    kind="usage",
+                    usage=resp.usage,
+                    done=False,
+                ))
+                seq += 1
+            on_chunk(StreamChunkEvent(
+                request_id=request.request_id,
+                thread_id=request.thread_id,
+                provider_id=self.provider_id,
+                seq=seq,
+                kind="done",
+                done=True,
+            ))
+            resp.streamed = True
+        return resp
+
+    def _resolve_llm_endpoint(self, *, probe_loopback: bool = True) -> Optional[str]:
+        explicit = str(self._endpoint_url or "").strip()
+        if explicit:
+            return _normalize_chat_endpoint(explicit)
+
+        env_ep = os.getenv("APOLLO_NEURAL_ENDPOINT", "").strip()
+        if env_ep:
+            return _normalize_chat_endpoint(env_ep)
+
+        if not probe_loopback:
+            return None
+
+        # Avoid accidental live localhost probes during isolated pytest runs unless opted in
+        if os.getenv("PYTEST_CURRENT_TEST") and os.getenv("APOLLO_LOCAL_LLM_AUTODETECT", "").strip() != "1":
+            return None
+
+        if _is_tcp_endpoint_reachable(_DEFAULT_LOCAL_LLM_URL, timeout=self._connect_timeout):
+            return _DEFAULT_LOCAL_LLM_URL
+        return None
+
+    def _query_local_gemma4(
+        self,
+        endpoint: str,
+        request: AgentTurnRequest,
+        context_bundle: Optional[Dict[str, Any]],
+        intent: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Query local Gemma 4 / OpenAI-compatible chat endpoint with bounded timeout."""
+        model_id = os.getenv("APOLLO_NEURAL_MODEL", "").strip() or "gemma-4-e4b-it"
+        system_prompt = self._build_local_llm_system_prompt(request, context_bundle, intent)
+        messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+
+        for turn in (request.history or [])[-6:]:
+            if not isinstance(turn, dict):
+                continue
+            role_raw = str(turn.get("role", "user")).strip().lower()
+            text_raw = str(turn.get("text", "")).strip()
+            if not text_raw:
+                continue
+            if role_raw in ("agent", "assistant"):
+                messages.append({"role": "assistant", "content": text_raw[:500]})
+            elif role_raw == "user":
+                messages.append({"role": "user", "content": text_raw[:500]})
+
+        messages.append({"role": "user", "content": request.message.strip()})
+
+        body: Dict[str, Any] = {
+            "model": model_id,
+            "messages": messages,
+            "temperature": 0.4,
+            "max_tokens": 512,
+            "stop": ["<|turn>", "<turn|>"],
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        api_key = os.getenv("APOLLO_NEURAL_API_KEY", "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        def _post(payload_dict: Dict[str, Any]) -> bytes:
+            http_req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(payload_dict).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with self._urlopen(http_req, timeout=self._read_timeout) as resp:
+                return resp.read()
+
+        t_llm = time.monotonic()
+        try:
+            try:
+                raw_bytes = _post(body)
+            except urllib.error.HTTPError as http_exc:
+                # Some strict OpenAI-compatible servers reject unknown `chat_template_kwargs` with 400/422
+                if http_exc.code in (400, 422) and "chat_template_kwargs" in body:
+                    retry_body = {k: v for k, v in body.items() if k != "chat_template_kwargs"}
+                    raw_bytes = _post(retry_body)
+                else:
+                    raise
+            latency_ms = int((time.monotonic() - t_llm) * 1000)
+            envelope = json.loads(raw_bytes.decode("utf-8"))
+            choices = envelope.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                return None
+            msg_obj = choices[0].get("message") or {}
+            content = _strip_think_blocks(str(msg_obj.get("content") or ""))
+            if not content:
+                return None
+            raw_usage = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
+            return {
+                "content": content,
+                "model_id": str(envelope.get("model") or model_id),
+                "usage": raw_usage,
+                "latency_ms": latency_ms,
+            }
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, json.JSONDecodeError):
+            return None
+
+    @staticmethod
+    def _build_local_llm_system_prompt(
+        request: AgentTurnRequest,
+        context_bundle: Optional[Dict[str, Any]],
+        intent: str,
+    ) -> str:
+        now_local = datetime.now().astimezone()
+        tz_label = now_local.strftime("%Z").strip()
+        date_str = now_local.strftime("%A, %B %d, %Y at %I:%M %p")
+        if tz_label:
+            date_str = f"{date_str} ({tz_label})"
+
+        sections: List[str] = [
+            "You are Apollo's built-in DAW Producer Agent (powered by local Gemma 4).",
+            f"Current local date and time: {date_str}.",
+            f"Agency mode: {request.agency_mode}. Respond in plain English only (no tool calls, no code fences, no special control tags). Keep replies concise, accurate, and directly helpful.",
+        ]
+
+        if request.session_context.attached:
+            ctx_block = request.session_context.format_prompt_block()
+            if not ctx_block:
+                fallback_parts: List[str] = []
+                if request.bpm > 0:
+                    fallback_parts.append(f"BPM={request.bpm}")
+                if request.key:
+                    fallback_parts.append(f"Key={request.key}")
+                if request.genre:
+                    fallback_parts.append(f"Genre={request.genre}")
+                if request.bars > 0:
+                    fallback_parts.append(f"Bars={request.bars}")
+                if request.tracks:
+                    fallback_parts.append("Tracks=" + ", ".join(request.tracks[:12]))
+                if fallback_parts:
+                    ctx_block = "[Session Context] " + " | ".join(fallback_parts)
+            if ctx_block:
+                sections.append(ctx_block)
+        else:
+            sections.append("[Session Context] Detached by user.")
+
+        if request.active_prompt and intent in ("refine", "create"):
+            sections.append(f"[Active Prompt] {request.active_prompt}")
+        if request.negative_prompt and intent in ("refine", "create"):
+            sections.append(f"[Exclude] {request.negative_prompt}")
+
+        if context_bundle:
+            if context_bundle.get("skill_prompt_block"):
+                sections.append("[Enabled Skills]\n" + str(context_bundle["skill_prompt_block"]))
+            if context_bundle.get("kb_prompt_block"):
+                sections.append("[Enabled Knowledgebases]\n" + str(context_bundle["kb_prompt_block"]))
+            if context_bundle.get("memory_prompt_block"):
+                sections.append("[Learned Studio Memory]\n" + str(context_bundle["memory_prompt_block"]))
+
+        if intent == "conversational":
+            sections.append(
+                "The user is asking a conversational, general, date/time, session-inspection, or music-theory question. "
+                "Answer directly and concisely in plain text. When asked about BPM, key, genre, or tracks, always report the live values from [Session Context] above (they override earlier chat turns). "
+                "Do NOT output a `PROMPT:` line and do NOT suggest clicking 'Generate This'."
+            )
+        else:
+            sections.append(
+                "The user wants music creation, arrangement orchestration, or prompt refinement. "
+                "Give a concise producer response and include a single line starting with `PROMPT:` containing the ready-to-render prompt."
+            )
+
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def _classify_intent(
+        msg: str,
+        lower: str,
+        request: AgentTurnRequest,
+        has_explicit_bpm: bool,
+        kb_entry: Optional[Dict[str, Any]],
+    ) -> str:
+        """Classify a turn into 'conversational' | 'orchestration_question' | 'refine' | 'create'."""
+        if _GREETING_RE.match(lower):
+            return "conversational"
+        if _DATE_TIME_RE.search(lower):
+            return "conversational"
+        if _SESSION_INFO_RE.search(lower):
+            return "conversational"
+
+        is_question = (
+            msg.endswith("?")
+            or any(lower.startswith(q) for q in _QUESTION_STARTERS)
+            or any(lower.startswith(q) for q in _EXPLANATION_STARTERS)
+        )
+        if is_question:
+            is_explainer = any(
+                lower.startswith(e)
+                for e in ("how does ", "how do ", "what is ", "what are ", "what's ", "whats ", "why does ", "why is ", "why do ", "explain ", "define ", "difference between ", "who are you")
+            )
+            if _CREATE_ACTION_RE.search(lower) and not is_explainer:
+                if request.active_prompt and any(v in lower for v in _REFINE_VERBS):
+                    return "refine"
+                return "create"
+            if (
+                kb_entry is not None
+                and any(tok in lower for tok in _ORCHESTRATION_QUERY_TOKENS)
+                and not is_explainer
+            ):
+                return "orchestration_question"
+            return "conversational"
+
+        if any(lower.startswith(e) for e in ("explain ", "define ", "tell me about ", "tell me a joke", "who are you")):
+            return "conversational"
+
+        if bool(request.active_prompt) and (
+            any(v in lower for v in _REFINE_VERBS)
+            or has_explicit_bpm
+            or request.mode == "refine"
+        ):
+            return "refine"
+
+        return "create"
+
+    @staticmethod
+    def _build_offline_conversational_reply(msg: str, lower: str, request: AgentTurnRequest) -> str:
+        """Deterministic, direct answer for general/session/theory questions when llama-server is offline."""
+        if _GREETING_RE.match(lower):
+            return "Hey! I'm Apollo's local Producer Agent. Ask me about your current session, mixing or theory questions, or describe a track you want to build."
+
+        if _DATE_TIME_RE.search(lower):
+            now_local = datetime.now().astimezone()
+            tz_label = now_local.strftime("%Z").strip()
+            formatted = now_local.strftime("%A, %B %d, %Y (%I:%M %p")
+            formatted += f" {tz_label})" if tz_label else ")"
+            return f"Today is {formatted}."
+
+        if _SESSION_INFO_RE.search(lower):
+            ctx = request.session_context
+            if not ctx.attached:
+                return (
+                    "Session Context is currently detached (click the Context chip above the composer to attach it). "
+                    + (f"Last known transport tempo: {request.bpm} BPM." if request.bpm > 0 else "Attach it so I can read your live BPM, key, and tracks.")
+                )
+            bpm = ctx.bpm or request.bpm
+            ref_bpm = ctx.reference_bpm
+            key = ctx.key or request.key
+            genre = ctx.genre or request.genre
+            bars = ctx.bars or request.bars
+            tracks = ctx.tracks or request.tracks
+
+            if ("bpm" in lower or "tempo" in lower) and "track" not in lower and "key" not in lower:
+                if bpm > 0:
+                    if ref_bpm >= 40 and ref_bpm != bpm:
+                        return f"Your current session tempo is {bpm} BPM (generated/loaded at {ref_bpm} BPM)."
+                    return f"Your current session tempo is {bpm} BPM."
+                return "No active BPM is currently attached in your session context."
+
+            if ("key" in lower or "scale" in lower) and "bpm" not in lower and "track" not in lower:
+                if key:
+                    return f"Your current session key is {key}."
+                return "No musical key is currently set in your session context."
+
+            if "track" in lower and "bpm" not in lower and "key" not in lower:
+                if tracks:
+                    return f"Your session has {len(tracks)} track(s): {', '.join(tracks)}."
+                return "There are currently no named tracks in your attached session context."
+
+            parts: List[str] = []
+            if bpm > 0:
+                parts.append(f"{bpm} BPM")
+            if key:
+                parts.append(f"key {key}")
+            if genre:
+                parts.append(f"genre {genre}")
+            if bars > 0:
+                parts.append(f"{bars} bars")
+            if tracks:
+                parts.append(f"{len(tracks)} tracks ({', '.join(tracks[:8])})")
+            if parts:
+                return "Your current session context: " + ", ".join(parts) + "."
+            return "Your session context is attached, but no BPM, key, or tracks are populated yet."
+
+        for keywords, explanation in _AUDIO_CONCEPT_ANSWERS:
+            if any(k in lower for k in keywords):
+                return explanation
+
+        if "who are you" in lower or "what can you do" in lower:
+            return (
+                "I'm Apollo's built-in Producer Agent. I can inspect your live session context (BPM, key, tracks), "
+                "answer music production and mixing questions, craft generation prompts, or refine your active arrangement."
+            )
+
+        return (
+            "Local Gemma 4 (llama-server) is currently offline, so I'm running in lightweight offline mode. "
+            "Start llama-server on port 8091 (or switch to an ACP CLI host) for open-ended chat, "
+            "or ask me about your session BPM/key/tracks, mixing concepts, or a track idea to produce."
+        )
+
+    def _execute_local(
+        self,
+        request: AgentTurnRequest,
+        context_bundle: Optional[Dict[str, Any]] = None,
+        *,
+        allow_llm: bool = True,
+    ) -> AgentTurnResponse:
+        t0 = time.monotonic()
+        agency = AgencyMode.parse(request.agency_mode)
         msg = request.message.strip()
         if not msg:
             return AgentTurnResponse(
                 request_id=request.request_id,
+                thread_id=request.thread_id,
                 provider_id=self.provider_id,
                 provider_name=self.display_name,
+                agency_mode=agency.value,
                 reply_text="Tell me what vibe, genre, instruments, or arrangement tweaks you want, and I'll craft a ready-to-render prompt or refine your current track.",
                 status="ok",
             )
 
         lower = msg.lower()
         tool_notes: List[str] = ["Tool: Apollo PromptParser + Genre DNA KB"]
+        tool_activities: List[ToolActivityEvent] = []
+        active_tool_ids = set(
+            t["tool_id"] for t in (context_bundle or {}).get("tools", []) if isinstance(t, dict)
+        ) if context_bundle else None
+        active_kb_ids = set(
+            k["kb_id"] for k in (context_bundle or {}).get("knowledgebases", []) if isinstance(k, dict)
+        ) if context_bundle else None
 
-        # Extract explicit BPM / bars if user typed them
-        extracted_bpm = self._extract_bpm(lower, fallback=request.bpm)
+        # Extract explicit BPM / bars / genre from the user's message first
+        explicit_bpm = self._extract_bpm(lower, fallback=0)
+        extracted_bpm = explicit_bpm or request.bpm
         extracted_bars = self._extract_bars(lower, fallback=request.bars)
-        matched_genre = self._match_genre(lower, fallback=request.genre)
+        explicit_genre = self._match_genre(lower, fallback="")
+        matched_genre = explicit_genre or request.genre
 
-        # Optionally consult PromptParser for key/BPM/instrument cues
-        parsed_summary = self._try_parse_prompt(msg)
-        if parsed_summary:
-            if not extracted_bpm and parsed_summary.get("bpm"):
-                extracted_bpm = int(parsed_summary["bpm"])
-            if not matched_genre and parsed_summary.get("genre"):
-                matched_genre = str(parsed_summary["genre"])
-
-        is_question = msg.endswith("?") or any(lower.startswith(q) for q in _QUESTION_STARTERS)
-        is_refinement = bool(request.active_prompt) and (
-            request.mode == "refine"
-            or any(v in lower for v in _REFINE_VERBS)
+        kb_enabled = (active_kb_ids is None or "apollo_genre_dna_kb" in active_kb_ids)
+        explicit_kb_entry = (
+            _GENRE_ORCHESTRATION_KB.get(explicit_genre.lower().replace("-", "_").replace(" ", "_"))
+            if (kb_enabled and explicit_genre)
+            else None
         )
+
+        intent = self._classify_intent(
+            msg=msg,
+            lower=lower,
+            request=request,
+            has_explicit_bpm=bool(explicit_bpm),
+            kb_entry=explicit_kb_entry,
+        )
+
+        if request.session_context.attached:
+            ctx_line = request.session_context.format_prompt_block()
+            if ctx_line:
+                tool_activities.append(ToolActivityEvent(
+                    title="Attached Session Context",
+                    name="session_context",
+                    kind="read",
+                    status="completed",
+                    summary=ctx_line.replace("[Session Context] ", "")[:140],
+                    elapsed_ms=0,
+                ))
+
+        applied_memories: List[str] = list((context_bundle or {}).get("memory_applied", []))
+        if applied_memories:
+            tool_activities.append(ToolActivityEvent(
+                title="Progressive Studio Memory",
+                name="progressive_memory",
+                kind="memory",
+                status="completed",
+                summary="; ".join(applied_memories[:3])[:160],
+                elapsed_ms=0,
+            ))
+
+        # ------------------------------------------------------------------
+        # Conversational / general / session-inspection / theory path
+        # Never emits Generate This / Set BPM action cards.
+        # ------------------------------------------------------------------
+        if intent == "conversational":
+            llm_result: Optional[Dict[str, Any]] = None
+            if allow_llm:
+                endpoint = self._resolve_llm_endpoint(probe_loopback=True)
+                if endpoint:
+                    llm_result = self._query_local_gemma4(endpoint, request, context_bundle, intent="conversational")
+
+            if llm_result is not None:
+                # Strip any accidental PROMPT: line (plain or markdown-decorated) so conversational turns stay pure chat
+                reply = _strip_prompt_lines(llm_result["content"])
+                if not reply:
+                    reply = self._build_offline_conversational_reply(msg, lower, request)
+                model_used = str(llm_result.get("model_id") or "gemma-4-e4b-it")
+                llm_ms = int(llm_result.get("latency_ms", 0))
+                raw_usage = llm_result.get("usage") or {}
+                has_real_usage = bool(
+                    raw_usage.get("prompt_tokens")
+                    or raw_usage.get("completion_tokens")
+                    or raw_usage.get("total_tokens")
+                )
+                tool_notes = [f"Local Gemma 4 ({model_used}) conversational turn"]
+                tool_activities.append(ToolActivityEvent(
+                    title="Local Gemma 4",
+                    name="local_gemma4_chat",
+                    kind="analyze",
+                    status="completed",
+                    summary=f"{model_used} conversational reply ({llm_ms}ms)",
+                    elapsed_ms=llm_ms,
+                ))
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                usage = TokenUsageRecord(
+                    provider_id=self.provider_id,
+                    acp_host_id="apollo_local",
+                    model_id=model_used,
+                    input_tokens=int(raw_usage.get("prompt_tokens", 0)) if has_real_usage else estimate_token_count(msg),
+                    output_tokens=int(raw_usage.get("completion_tokens", 0)) if has_real_usage else estimate_token_count(reply),
+                    total_tokens=int(raw_usage.get("total_tokens", 0)) if has_real_usage else 0,
+                    latency_ms=elapsed_ms,
+                    estimated=not has_real_usage,
+                )
+            else:
+                reply = self._build_offline_conversational_reply(msg, lower, request)
+                tool_notes = ["Apollo Local conversational fallback (no action cards)"]
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                usage = TokenUsageRecord(
+                    provider_id=self.provider_id,
+                    acp_host_id="apollo_local",
+                    model_id="apollo_local_orchestrator",
+                    input_tokens=estimate_token_count(msg),
+                    output_tokens=estimate_token_count(reply),
+                    latency_ms=elapsed_ms,
+                    estimated=True,
+                )
+
+            return AgentTurnResponse(
+                request_id=request.request_id,
+                thread_id=request.thread_id,
+                provider_id=self.provider_id,
+                provider_name=self.display_name,
+                agency_mode=agency.value,
+                reply_text=reply,
+                suggested_prompt="",
+                suggested_negative_prompt="",
+                suggested_action="none",
+                suggested_genre="",
+                suggested_bpm=0,
+                suggested_bars=0,
+                tool_notes=tool_notes,
+                tool_activities=tool_activities,
+                action_cards=[],
+                usage=usage,
+                memory_applied=applied_memories,
+                status="ok",
+            )
+
+        # ------------------------------------------------------------------
+        # Music creation, refinement, and genre orchestration path
+        # ------------------------------------------------------------------
+        if active_tool_ids is None or "prompt_parser" in active_tool_ids:
+            t_parse = time.monotonic()
+            parsed_summary = self._try_parse_prompt(msg)
+            parse_ms = int((time.monotonic() - t_parse) * 1000)
+            if parsed_summary:
+                if not extracted_bpm and parsed_summary.get("bpm"):
+                    extracted_bpm = int(parsed_summary["bpm"])
+                parsed_genre = str(parsed_summary.get("genre") or "").strip()
+                if not matched_genre and parsed_genre:
+                    if parsed_genre.lower() != "trap_soul" or self._explicitly_mentions_trap_soul(lower):
+                        matched_genre = parsed_genre
+            tool_activities.append(ToolActivityEvent(
+                title="Apollo Prompt Parser",
+                name="prompt_parser",
+                kind="analyze",
+                status="completed",
+                summary=f"genre={matched_genre or 'auto'}, bpm={extracted_bpm or 'auto'}, bars={extracted_bars}",
+                elapsed_ms=parse_ms,
+            ))
+
+        is_refinement = (intent == "refine")
 
         # Handle exclusion phrasing ("no hi-hat rolls", "without brass")
         suggested_negative = request.negative_prompt
@@ -263,45 +987,34 @@ class ApolloLocalAdapter(AgentProviderAdapter):
                 )
                 tool_notes.append(f"Negative prompt updated: {neg_phrase}")
 
-        kb_entry = _GENRE_ORCHESTRATION_KB.get(matched_genre.lower().replace("-", "_").replace(" ", "_"))
+        kb_entry = (
+            _GENRE_ORCHESTRATION_KB.get(matched_genre.lower().replace("-", "_").replace(" ", "_"))
+            if (kb_enabled and matched_genre)
+            else None
+        )
+        if kb_entry is not None:
+            tool_activities.append(ToolActivityEvent(
+                title="Genre DNA KB Lookup",
+                name="genre_dna_lookup",
+                kind="read",
+                status="completed",
+                summary=f"Matched {matched_genre} (~{kb_entry['bpm']} BPM)",
+                elapsed_ms=1,
+            ))
 
-        if is_question and not is_refinement:
-            if kb_entry:
-                inst_list = ", ".join(kb_entry["instruments"])
-                target_bpm = extracted_bpm or kb_entry["bpm"]
-                suggested_prompt = (
-                    f"{matched_genre.replace('_', ' ')} arrangement at {target_bpm} BPM "
-                    f"featuring {inst_list}, balanced stereo width and dynamic sections"
-                )
-                reply = (
-                    f"For {matched_genre.replace('_', ' ')} (~{target_bpm} BPM), try pairing {inst_list}. "
-                    f"{kb_entry['notes']} Click 'Generate This' below to audition a draft right away."
-                )
-            else:
-                target_bpm = extracted_bpm or 96
-                suggested_prompt = f"{msg.rstrip('?')} at {target_bpm} BPM with clear rhythm section, warm harmonic bed, and expressive lead"
-                reply = (
-                    "Here's a structured arrangement direction you can audition immediately: "
-                    "keep bass and kick locked in mono below 120 Hz, separate your chord bed and lead in different octaves, "
-                    "and leave space between phrases. Click 'Generate This' to render a draft."
-                )
-
-            return AgentTurnResponse(
-                request_id=request.request_id,
-                provider_id=self.provider_id,
-                provider_name=self.display_name,
-                reply_text=reply,
-                suggested_prompt=suggested_prompt,
-                suggested_negative_prompt=suggested_negative,
-                suggested_action="generate",
-                suggested_genre=matched_genre,
-                suggested_bpm=extracted_bpm or (kb_entry["bpm"] if kb_entry else 0),
-                suggested_bars=extracted_bars,
-                tool_notes=tool_notes,
-                status="ok",
+        if intent == "orchestration_question" and kb_entry is not None:
+            inst_list = ", ".join(kb_entry["instruments"])
+            target_bpm = extracted_bpm or kb_entry["bpm"]
+            deterministic_prompt = (
+                f"{matched_genre.replace('_', ' ')} arrangement at {target_bpm} BPM "
+                f"featuring {inst_list}, balanced stereo width and dynamic sections"
             )
-
-        if is_refinement:
+            deterministic_reply = (
+                f"For {matched_genre.replace('_', ' ')} (~{target_bpm} BPM), try pairing {inst_list}. "
+                f"{kb_entry['notes']} Click 'Generate This' below to audition a draft right away."
+            )
+            final_bpm = extracted_bpm or kb_entry["bpm"]
+        elif is_refinement:
             base = request.active_prompt.strip().rstrip(".")
             merged = f"{base}, {msg}"
             if extracted_bpm and f"{extracted_bpm} bpm" not in merged.lower():
@@ -309,52 +1022,119 @@ class ApolloLocalAdapter(AgentProviderAdapter):
                 if f"{extracted_bpm} bpm" not in merged.lower():
                     merged = f"{merged}, {extracted_bpm} BPM"
             tool_notes.append("Action: Merged refinement onto active prompt")
-            reply = (
+            deterministic_reply = (
                 f"Refined your active prompt with: \"{msg}\"."
                 + (f" Target tempo: {extracted_bpm} BPM." if extracted_bpm else "")
                 + " Click 'Generate This' to render the updated version."
             )
-            return AgentTurnResponse(
-                request_id=request.request_id,
-                provider_id=self.provider_id,
-                provider_name=self.display_name,
-                reply_text=reply,
-                suggested_prompt=merged,
-                suggested_negative_prompt=suggested_negative,
-                suggested_action="generate",
-                suggested_genre=matched_genre,
-                suggested_bpm=extracted_bpm,
-                suggested_bars=extracted_bars,
-                tool_notes=tool_notes,
-                status="ok",
+            deterministic_prompt = merged
+            final_bpm = extracted_bpm
+        else:
+            polished = msg
+            if kb_entry and not any(inst.split()[0].lower() in lower for inst in kb_entry["instruments"]):
+                polished = f"{msg} (with {', '.join(kb_entry['instruments'][:3])})"
+            if extracted_bpm and "bpm" not in lower:
+                polished = f"{polished}, {extracted_bpm} BPM"
+
+            deterministic_reply = (
+                f"Prepared production prompt"
+                + (f" [{matched_genre.replace('_', ' ')}]" if matched_genre else "")
+                + (f" at {extracted_bpm} BPM" if extracted_bpm else "")
+                + f" ({extracted_bars} bars)."
+                + (f" Tip: {kb_entry['notes']}" if kb_entry else " Ready to generate or refine further.")
             )
+            deterministic_prompt = polished
+            final_bpm = extracted_bpm
 
-        # Fresh music generation prompt: structure & polish while preserving user intent
-        polished = msg
-        if kb_entry and not any(inst.split()[0].lower() in lower for inst in kb_entry["instruments"]):
-            polished = f"{msg} (with {', '.join(kb_entry['instruments'][:3])})"
-        if extracted_bpm and "bpm" not in lower:
-            polished = f"{polished}, {extracted_bpm} BPM"
+        # Optionally enhance music reply & prompt via local Gemma 4 when reachable
+        reply = deterministic_reply
+        suggested_prompt = deterministic_prompt
+        model_used = "apollo_local_orchestrator"
+        usage_estimated = True
+        in_tok = estimate_token_count(msg + " " + request.active_prompt)
+        out_tok = estimate_token_count(reply + " " + suggested_prompt)
+        total_tok = 0
 
-        reply = (
-            f"Prepared production prompt"
-            + (f" [{matched_genre.replace('_', ' ')}]" if matched_genre else "")
-            + (f" at {extracted_bpm} BPM" if extracted_bpm else "")
-            + f" ({extracted_bars} bars)."
-            + (f" Tip: {kb_entry['notes']}" if kb_entry else " Ready to generate or refine further.")
+        if allow_llm:
+            endpoint = self._resolve_llm_endpoint(probe_loopback=True)
+            if endpoint:
+                llm_result = self._query_local_gemma4(endpoint, request, context_bundle, intent=intent)
+                if llm_result is not None:
+                    raw_content = llm_result["content"]
+                    extracted = _extract_prompt_line(raw_content)
+                    if extracted:
+                        suggested_prompt = extracted
+                        if not explicit_bpm:
+                            llm_bpm = self._extract_bpm(extracted.lower(), fallback=0)
+                            if llm_bpm >= 40:
+                                final_bpm = llm_bpm
+                    clean_reply = _strip_prompt_lines(raw_content)
+                    reply = clean_reply or deterministic_reply
+                    model_used = str(llm_result.get("model_id") or "gemma-4-e4b-it")
+                    llm_ms = int(llm_result.get("latency_ms", 0))
+                    raw_usage = llm_result.get("usage") or {}
+                    has_real_usage = bool(
+                        raw_usage.get("prompt_tokens")
+                        or raw_usage.get("completion_tokens")
+                        or raw_usage.get("total_tokens")
+                    )
+                    if has_real_usage:
+                        in_tok = int(raw_usage.get("prompt_tokens", 0))
+                        out_tok = int(raw_usage.get("completion_tokens", 0))
+                        total_tok = int(raw_usage.get("total_tokens", 0))
+                        usage_estimated = False
+                    else:
+                        out_tok = estimate_token_count(reply + " " + suggested_prompt)
+                    tool_notes.append(f"Local Gemma 4 ({model_used})")
+                    tool_activities.append(ToolActivityEvent(
+                        title="Local Gemma 4",
+                        name="local_gemma4_chat",
+                        kind="analyze",
+                        status="completed",
+                        summary=f"{model_used} music turn ({llm_ms}ms)",
+                        elapsed_ms=llm_ms,
+                    ))
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        usage = TokenUsageRecord(
+            provider_id=self.provider_id,
+            acp_host_id="apollo_local",
+            model_id=model_used,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            total_tokens=total_tok,
+            latency_ms=elapsed_ms,
+            estimated=usage_estimated,
         )
+
+        action_cards = _build_action_cards(
+            agency_mode=agency,
+            suggested_prompt=suggested_prompt,
+            suggested_negative_prompt=suggested_negative,
+            suggested_genre=matched_genre,
+            suggested_bpm=final_bpm,
+            suggested_bars=extracted_bars,
+            suggested_action="generate",
+        )
+
         return AgentTurnResponse(
             request_id=request.request_id,
+            thread_id=request.thread_id,
             provider_id=self.provider_id,
             provider_name=self.display_name,
+            agency_mode=agency.value,
             reply_text=reply,
-            suggested_prompt=polished,
+            suggested_prompt=suggested_prompt,
             suggested_negative_prompt=suggested_negative,
             suggested_action="generate",
             suggested_genre=matched_genre,
-            suggested_bpm=extracted_bpm,
+            suggested_bpm=final_bpm,
             suggested_bars=extracted_bars,
             tool_notes=tool_notes,
+            tool_activities=tool_activities,
+            action_cards=action_cards,
+            usage=usage,
+            memory_applied=applied_memories,
             status="ok",
         )
 
@@ -396,6 +1176,13 @@ class ApolloLocalAdapter(AgentProviderAdapter):
         return fallback
 
     @staticmethod
+    def _explicitly_mentions_trap_soul(text_lower: str) -> bool:
+        return any(
+            tok in text_lower
+            for tok in ("trap soul", "trap-soul", "trap_soul", "trapsoul", "bryson", "6lack", "sza")
+        )
+
+    @staticmethod
     def _try_parse_prompt(prompt: str) -> Dict[str, Any]:
         try:
             from multimodal_gen.prompt_parser import PromptParser
@@ -410,13 +1197,254 @@ class ApolloLocalAdapter(AgentProviderAdapter):
             return {}
 
 
+class AcpStdioAdapter(AgentProviderAdapter):
+    """
+    Universal ACP (Agent Client Protocol) stdio provider adapter.
+
+    Spawns any configured ACP-capable CLI agent reusing the user's existing
+    subscription login, streams live tokens & tool calls, tracks per-host token
+    usage, and gracefully prepares a local Apollo draft if the CLI is missing
+    or requires sign-in.
+    """
+
+    def __init__(
+        self,
+        host_config: AcpHostConfig,
+        settings_store: Optional[AgentSettingsStore] = None,
+    ) -> None:
+        self._host = host_config
+        self._settings = settings_store
+        self.provider_id = host_config.host_id
+        self.display_name = host_config.display_name
+        self.auth_mode = "subscription_acp"
+        self.transport = "custom_acp" if host_config.custom else "acp_stdio"
+        self.acp_host_id = host_config.host_id
+        self.command = " ".join([host_config.command, *host_config.args]).strip()
+        self._active_lock = threading.Lock()
+        self._active_sessions: Dict[str, AcpStdioSession] = {}
+
+    @property
+    def host_config(self) -> AcpHostConfig:
+        return self._host
+
+    def is_available(self) -> bool:
+        return self._host.enabled and (resolve_acp_command(self._host) is not None)
+
+    def status_detail(self) -> str:
+        if not self._host.enabled:
+            return "Disabled in Agent Settings"
+        cmd = resolve_acp_command(self._host)
+        if cmd:
+            return f"ACP CLI ready ({Path(cmd[0]).name})"
+        return f"Not installed - {self._host.auth_hint or self._host.command}"
+
+    def cancel_active(self, request_id: str) -> bool:
+        with self._active_lock:
+            sess = self._active_sessions.get(request_id)
+        if sess is not None:
+            sess.cancel()
+            return True
+        return False
+
+    def run_turn(self, request: AgentTurnRequest) -> AgentTurnResponse:
+        return self.run_turn_stream(request, on_chunk=None, context_bundle=None)
+
+    def run_turn_stream(
+        self,
+        request: AgentTurnRequest,
+        on_chunk: Optional[StreamCallback] = None,
+        context_bundle: Optional[Dict[str, Any]] = None,
+    ) -> AgentTurnResponse:
+        agency = AgencyMode.parse(request.agency_mode)
+        local_draft = ApolloLocalAdapter()._execute_local(
+            request, context_bundle=context_bundle, allow_llm=False
+        )
+
+        if not self.is_available():
+            return AgentTurnResponse(
+                request_id=request.request_id,
+                thread_id=request.thread_id,
+                provider_id=self.provider_id,
+                provider_name=self.display_name,
+                agency_mode=agency.value,
+                reply_text=(
+                    f"{self.display_name} ACP host is not connected yet ({self._host.auth_hint}). "
+                    f"Prepared a local Apollo draft in the meantime:\n\n{local_draft.reply_text}"
+                ),
+                suggested_prompt=local_draft.suggested_prompt,
+                suggested_negative_prompt=local_draft.suggested_negative_prompt,
+                suggested_action=local_draft.suggested_action,
+                suggested_genre=local_draft.suggested_genre,
+                suggested_bpm=local_draft.suggested_bpm,
+                suggested_bars=local_draft.suggested_bars,
+                tool_notes=[f"ACP Host: {self.display_name} (CLI not detected)", *local_draft.tool_notes],
+                tool_activities=[
+                    ToolActivityEvent(
+                        title=f"ACP Probe: {self.display_name}",
+                        name="acp_probe",
+                        kind="tool",
+                        status="error",
+                        summary=f"CLI '{self._host.command}' not found; fell back to Apollo Local",
+                    ),
+                    *local_draft.tool_activities,
+                ],
+                action_cards=local_draft.action_cards,
+                usage=TokenUsageRecord(
+                    provider_id="apollo_local",
+                    acp_host_id="apollo_local",
+                    model_id="apollo_local_fallback",
+                    input_tokens=local_draft.usage.input_tokens if local_draft.usage else 0,
+                    output_tokens=local_draft.usage.output_tokens if local_draft.usage else 0,
+                    latency_ms=local_draft.usage.latency_ms if local_draft.usage else 0,
+                    estimated=True,
+                ),
+                memory_applied=local_draft.memory_applied,
+                status="auth_required",
+            )
+
+        composed_prompt = self._compose_acp_prompt(request, context_bundle)
+
+        def _eval_perm(tool_name: str, tool_kind: str) -> str:
+            if request.enabled_tool_ids is not None and tool_name not in request.enabled_tool_ids:
+                return "deny"
+            if self._settings is not None:
+                return self._settings.is_tool_allowed(tool_name, agency, tool_kind=tool_kind)
+            if agency == AgencyMode.AUTO:
+                return "allow"
+            if agency == AgencyMode.ONE_CLICK and tool_kind in ("read", "search", "analyze"):
+                return "allow"
+            return "ask"
+
+        session = AcpStdioSession(host=self._host, permission_evaluator=_eval_perm)
+        if request.request_id:
+            with self._active_lock:
+                self._active_sessions[request.request_id] = session
+
+        try:
+            outcome = session.run_prompt(
+                prompt_text=composed_prompt,
+                request_id=request.request_id,
+                thread_id=request.thread_id,
+                agency_mode=agency,
+                on_chunk=on_chunk,
+            )
+        finally:
+            if request.request_id:
+                with self._active_lock:
+                    self._active_sessions.pop(request.request_id, None)
+
+        if outcome.status == "cancelled":
+            return AgentTurnResponse(
+                request_id=request.request_id,
+                thread_id=request.thread_id,
+                provider_id=self.provider_id,
+                provider_name=self.display_name,
+                agency_mode=agency.value,
+                reply_text="Generation turn cancelled.",
+                tool_activities=outcome.tool_activities,
+                status="cancelled",
+            )
+
+        if not outcome.success:
+            return AgentTurnResponse(
+                request_id=request.request_id,
+                thread_id=request.thread_id,
+                provider_id=self.provider_id,
+                provider_name=self.display_name,
+                agency_mode=agency.value,
+                reply_text=(
+                    f"{self.display_name} returned {outcome.status}: {outcome.error_message}\n\n"
+                    f"Local Apollo draft ready below:\n{local_draft.reply_text}"
+                ),
+                suggested_prompt=local_draft.suggested_prompt,
+                suggested_negative_prompt=local_draft.suggested_negative_prompt,
+                suggested_action=local_draft.suggested_action,
+                suggested_genre=local_draft.suggested_genre,
+                suggested_bpm=local_draft.suggested_bpm,
+                suggested_bars=local_draft.suggested_bars,
+                tool_notes=[f"ACP Host fallback: {outcome.error_message[:120]}"],
+                tool_activities=outcome.tool_activities + local_draft.tool_activities,
+                action_cards=local_draft.action_cards,
+                usage=outcome.usage,
+                memory_applied=local_draft.memory_applied,
+                status=outcome.status if outcome.status in ("auth_required", "error") else "error",
+            )
+
+        extracted_prompt = self._extract_suggested_prompt(outcome.reply_text) or local_draft.suggested_prompt
+        action_cards = _build_action_cards(
+            agency_mode=agency,
+            suggested_prompt=extracted_prompt,
+            suggested_negative_prompt=local_draft.suggested_negative_prompt,
+            suggested_genre=local_draft.suggested_genre,
+            suggested_bpm=local_draft.suggested_bpm,
+            suggested_bars=local_draft.suggested_bars,
+            suggested_action="generate" if extracted_prompt else "none",
+        )
+
+        return AgentTurnResponse(
+            request_id=request.request_id,
+            thread_id=request.thread_id,
+            provider_id=self.provider_id,
+            provider_name=self.display_name,
+            agency_mode=agency.value,
+            reply_text=outcome.reply_text or local_draft.reply_text,
+            suggested_prompt=extracted_prompt,
+            suggested_negative_prompt=local_draft.suggested_negative_prompt,
+            suggested_action="generate" if extracted_prompt else "none",
+            suggested_genre=local_draft.suggested_genre,
+            suggested_bpm=local_draft.suggested_bpm,
+            suggested_bars=local_draft.suggested_bars,
+            tool_notes=[f"ACP Host: {self.display_name} ({outcome.model_id or self._host.command})"],
+            tool_activities=outcome.tool_activities,
+            action_cards=action_cards,
+            usage=outcome.usage,
+            memory_applied=local_draft.memory_applied,
+            streamed=on_chunk is not None,
+            status="ok",
+        )
+
+    @staticmethod
+    def _compose_acp_prompt(
+        request: AgentTurnRequest,
+        context_bundle: Optional[Dict[str, Any]],
+    ) -> str:
+        sections: List[str] = [
+            "You are the Apollo DAW Producer Agent helping craft music arrangements, prompts, and mix decisions.",
+            f"Agency mode: {request.agency_mode}. Keep replies concise and actionable.",
+        ]
+        if request.session_context.attached:
+            ctx = request.session_context.format_prompt_block()
+            if ctx:
+                sections.append(ctx)
+        if request.active_prompt:
+            sections.append(f"[Active Prompt] {request.active_prompt}")
+        if request.negative_prompt:
+            sections.append(f"[Exclude] {request.negative_prompt}")
+        if context_bundle:
+            if context_bundle.get("skill_prompt_block"):
+                sections.append("[Enabled Skills]\n" + str(context_bundle["skill_prompt_block"]))
+            if context_bundle.get("kb_prompt_block"):
+                sections.append("[Enabled Knowledgebases]\n" + str(context_bundle["kb_prompt_block"]))
+            if context_bundle.get("memory_prompt_block"):
+                sections.append("[Learned Studio Memory]\n" + str(context_bundle["memory_prompt_block"]))
+        if request.history:
+            hist_lines = [f"{h.get('role', 'user')}: {h.get('text', '')}" for h in request.history[-6:]]
+            sections.append("[Recent Thread]\n" + "\n".join(hist_lines))
+        sections.append(
+            "[User Request]\n" + request.message
+            + "\n\nIf proposing a generation prompt, include a line starting with `PROMPT:`."
+        )
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def _extract_suggested_prompt(reply_text: str) -> str:
+        return _extract_prompt_line(reply_text)
+
+
 class FrontierSDKStubAdapter(AgentProviderAdapter):
     """
-    Modular placeholder adapter for frontier subscription Agent SDKs
-    (Claude Agent SDK, OpenAI Codex SDK, Gemini CLI/SDK).
-
-    Detects local CLI/env availability and returns clear sign-in guidance
-    until the dedicated provider SDK integration phase is connected.
+    Backward-compatible placeholder adapter retained for callers/tests referencing
+    `FrontierSDKStubAdapter` directly.
     """
 
     def __init__(
@@ -430,6 +1458,9 @@ class FrontierSDKStubAdapter(AgentProviderAdapter):
         self.provider_id = provider_id
         self.display_name = display_name
         self.auth_mode = "subscription_sdk"
+        self.transport = "acp_stdio"
+        self.acp_host_id = provider_id
+        self.command = cli_binary
         self._cli_binary = cli_binary
         self._env_var = env_var
         self._auth_hint = auth_hint
@@ -439,17 +1470,17 @@ class FrontierSDKStubAdapter(AgentProviderAdapter):
 
     def status_detail(self) -> str:
         if self.is_available():
-            return f"CLI/Key detected - SDK adapter ready to connect ({self._auth_hint})"
+            return f"CLI/Key detected - ACP/SDK adapter ready ({self._auth_hint})"
         return f"Not connected - {self._auth_hint}"
 
     def run_turn(self, request: AgentTurnRequest) -> AgentTurnResponse:
-        # Delegate prompt preparation to ApolloLocal so the user still gets an actionable
-        # draft immediately, while clearly flagging that subscription SDK sign-in is pending.
         local_fallback = ApolloLocalAdapter().run_turn(request)
         return AgentTurnResponse(
             request_id=request.request_id,
+            thread_id=request.thread_id,
             provider_id=self.provider_id,
             provider_name=self.display_name,
+            agency_mode=request.agency_mode,
             reply_text=(
                 f"{self.display_name} subscription bridge is not signed in yet ({self._auth_hint}). "
                 f"Prepared a local Apollo draft in the meantime:\n\n{local_fallback.reply_text}"
@@ -460,58 +1491,186 @@ class FrontierSDKStubAdapter(AgentProviderAdapter):
             suggested_genre=local_fallback.suggested_genre,
             suggested_bpm=local_fallback.suggested_bpm,
             suggested_bars=local_fallback.suggested_bars,
-            tool_notes=[f"Provider: {self.display_name} (pending SDK sign-in)", *local_fallback.tool_notes],
+            tool_notes=[f"Provider: {self.display_name} (pending sign-in)", *local_fallback.tool_notes],
+            tool_activities=local_fallback.tool_activities,
+            action_cards=local_fallback.action_cards,
             status="auth_required",
         )
 
 
-class AgentBridgeRegistry:
-    """Registry managing active and pluggable Producer Agent providers."""
+def _default_runtime_dir(config_dir: Optional[Path] = None) -> Path:
+    if config_dir is not None:
+        return Path(config_dir)
+    if os.getenv("APOLLO_AGENT_CONFIG_DIR", "").strip():
+        return resolve_agent_config_dir()
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        # Keep unit tests strictly isolated from the user's real ~/.apollo files
+        return Path(tempfile.mkdtemp(prefix="apollo_agent_test_"))
+    return resolve_agent_config_dir()
 
-    def __init__(self) -> None:
+
+class AgentBridgeRegistry:
+    """
+    Central coordinator managing:
+    - Active & pluggable Producer Agent providers (Apollo Local + Universal ACP hosts)
+    - User settings (Skills, Knowledgebases, Tools, ACP Hosts, Telemetry Opt-Ins)
+    - Multi-thread history & progressive learning memory
+    - Privacy-first per-ACP-host token usage ledger
+    - Modular extension registry
+    """
+
+    def __init__(self, config_dir: Optional[Path] = None) -> None:
+        base_dir = _default_runtime_dir(config_dir)
+        self.settings_store = AgentSettingsStore(base_dir / "agent_settings.json")
+        self.memory_store = AgentMemoryStore(base_dir / "agent_memory.json")
+        self.usage_tracker = AgentUsageTracker(base_dir / "agent_usage.json")
+        self.module_registry = AgentModuleRegistry()
+
+        self._lock = threading.RLock()
         self._adapters: Dict[str, AgentProviderAdapter] = {}
-        self.register(ApolloLocalAdapter())
-        self.register(
-            FrontierSDKStubAdapter(
-                provider_id="claude_sdk",
-                display_name="Claude Agent SDK",
-                cli_binary="claude",
-                env_var="ANTHROPIC_API_KEY",
-                auth_hint="connect Claude subscription / Agent SDK",
-            )
-        )
-        self.register(
-            FrontierSDKStubAdapter(
-                provider_id="openai_codex",
-                display_name="OpenAI Codex SDK",
-                cli_binary="codex",
-                env_var="OPENAI_API_KEY",
-                auth_hint="connect ChatGPT/Codex subscription SDK",
-            )
-        )
-        self.register(
-            FrontierSDKStubAdapter(
-                provider_id="gemini_cli",
-                display_name="Gemini SDK / CLI",
-                cli_binary="gemini",
-                env_var="GEMINI_API_KEY",
-                auth_hint="connect Gemini subscription / CLI",
-            )
-        )
+        self._custom_adapters: Dict[str, AgentProviderAdapter] = {}
+        self._rebuild_adapters_from_settings()
+
+    def _rebuild_adapters_from_settings(self) -> None:
+        with self._lock:
+            adapters: Dict[str, AgentProviderAdapter] = {}
+            adapters["apollo_local"] = ApolloLocalAdapter()
+            for host in self.settings_store.get().acp_hosts:
+                adapters[host.host_id] = AcpStdioAdapter(host, settings_store=self.settings_store)
+            for pid, custom in self._custom_adapters.items():
+                adapters[pid] = custom
+            self._adapters = adapters
 
     def register(self, adapter: AgentProviderAdapter) -> None:
-        self._adapters[adapter.provider_id] = adapter
+        with self._lock:
+            self._custom_adapters[adapter.provider_id] = adapter
+            self._adapters[adapter.provider_id] = adapter
 
     def list_providers(self) -> List[Dict[str, Any]]:
-        return [adapter.info().to_dict() for adapter in self._adapters.values()]
+        with self._lock:
+            return [adapter.info().to_dict() for adapter in self._adapters.values()]
 
     def get(self, provider_id: str) -> AgentProviderAdapter:
-        return self._adapters.get(provider_id) or self._adapters["apollo_local"]
+        with self._lock:
+            return self._adapters.get(provider_id) or self._adapters["apollo_local"]
 
+    def cancel_turn(self, request_id: str) -> bool:
+        if not request_id:
+            return False
+        with self._lock:
+            adapters = list(self._adapters.values())
+        for adapter in adapters:
+            if adapter.cancel_active(request_id):
+                return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Settings, Usage & Memory API (for OSC / JSON-RPC / Desktop UI)
+    # ------------------------------------------------------------------
+    def get_settings(self) -> Dict[str, Any]:
+        return self.settings_store.to_dict()
+
+    def update_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        updated = self.settings_store.update(patch)
+        self._rebuild_adapters_from_settings()
+        return updated.to_dict()
+
+    def get_usage_breakdown(self) -> Dict[str, Any]:
+        privacy = self.settings_store.get().telemetry
+        return self.usage_tracker.get_local_breakdown(privacy)
+
+    def build_telemetry_export(self) -> Dict[str, Any]:
+        privacy = self.settings_store.get().telemetry
+        return self.usage_tracker.build_telemetry_export(privacy)
+
+    def reset_usage(self, host_id: Optional[str] = None) -> Dict[str, Any]:
+        return self.usage_tracker.reset(host_id=host_id)
+
+    def get_memory_snapshot(self, project_id: str = "") -> Dict[str, Any]:
+        return self.memory_store.snapshot_dict(project_id=project_id)
+
+    def record_memory_feedback(self, signal: Dict[str, Any]) -> Dict[str, Any]:
+        return self.memory_store.record_feedback(signal)
+
+    def list_modules(self) -> Dict[str, Any]:
+        return self.module_registry.summary()
+
+    # ------------------------------------------------------------------
+    # Turn Execution (Synchronous & Streaming)
+    # ------------------------------------------------------------------
     def handle_turn(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self.handle_turn_stream(payload, on_chunk=None)
+
+    def handle_turn_stream(
+        self,
+        payload: Dict[str, Any],
+        on_chunk: Optional[StreamCallback] = None,
+    ) -> Dict[str, Any]:
         req = AgentTurnRequest.from_dict(payload)
+        settings = self.settings_store.get()
+
+        # Merge stored thread history if client did not inline history
+        if not req.history and req.thread_id:
+            req.history = self.memory_store.get_thread_history(req.thread_id, max_turns=10)
+
+        # Resolve active skills, knowledgebases, tools, and progressive memories
+        context_bundle = self.settings_store.resolve_active_context_bundle(
+            enabled_skill_ids=req.enabled_skill_ids,
+            enabled_kb_ids=req.enabled_kb_ids,
+            enabled_tool_ids=req.enabled_tool_ids,
+        )
+
+        applied_memories: List[str] = []
+        if settings.progressive_learning_enabled:
+            relevant = self.memory_store.retrieve_relevant_memories(
+                query=f"{req.message} {req.genre} {req.active_prompt}",
+                project_id=req.project_id,
+                max_items=5,
+            )
+            if relevant:
+                applied_memories = [f"{m.value} ({int(m.confidence * 100)}%)" for m in relevant]
+                context_bundle["memory_applied"] = applied_memories
+                context_bundle["memory_prompt_block"] = "\n".join(f"- {m.value}" for m in relevant)
+
         adapter = self.get(req.provider_id)
-        resp = adapter.run_turn(req)
+        if on_chunk is not None and req.stream:
+            resp = adapter.run_turn_stream(req, on_chunk=on_chunk, context_bundle=context_bundle)
+        else:
+            resp = adapter.run_turn_stream(req, on_chunk=None, context_bundle=context_bundle)
+
+        if applied_memories and not resp.memory_applied:
+            resp.memory_applied = applied_memories
+
+        # Persist thread turn & observe progressive learning signals
+        if req.message:
+            self.memory_store.record_turn(
+                thread_id=req.thread_id,
+                user_text=req.message,
+                agent_text=resp.reply_text,
+                provider_id=resp.provider_id,
+                suggested_prompt=resp.suggested_prompt,
+                agency_mode=resp.agency_mode,
+                project_id=req.project_id,
+            )
+            if settings.progressive_learning_enabled and resp.status in ("ok", "auth_required"):
+                self.memory_store.observe_turn_for_learning(
+                    user_message=req.message,
+                    negative_prompt=resp.suggested_negative_prompt or req.negative_prompt,
+                    matched_genre=resp.suggested_genre or req.genre,
+                    bpm=resp.suggested_bpm or req.bpm,
+                    project_id=req.project_id,
+                )
+
+        # Record strictly numeric per-ACP-host usage (respecting local tracking setting)
+        if resp.usage is not None:
+            self.usage_tracker.record_turn_usage(
+                record=resp.usage,
+                privacy=settings.telemetry,
+                streamed=resp.streamed,
+                tool_call_count=len(resp.tool_activities),
+                is_error=(resp.status == "error"),
+            )
+
         return resp.to_dict()
 
 

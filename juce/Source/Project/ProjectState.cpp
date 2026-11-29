@@ -850,6 +850,17 @@ namespace Project
         return node;
     }
 
+    juce::ValueTree ProjectState::getAgentChatNode()
+    {
+        auto node = projectTree.getChildWithName(IDs::AGENT_CHAT);
+        if (!node.isValid())
+        {
+            node = juce::ValueTree(IDs::AGENT_CHAT);
+            projectTree.addChild(node, -1, nullptr);
+        }
+        return node;
+    }
+
     void ProjectState::setTrackVolume(int trackIndex, float volume)
     {
         auto track = getTrackNode(trackIndex);

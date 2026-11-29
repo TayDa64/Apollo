@@ -1,0 +1,1363 @@
+/*
+  ==============================================================================
+
+    AgentSlice1Tests.cpp
+
+    Headless C++ unit tests for Producer Agent Slice 1:
+    1. AgentTypes & Messages.h JSON serialization/deserialization (AgencyMode,
+       SessionContextSnapshot, ToolActivityItem, AgentActionCardData,
+       TokenUsageInfo, AgentStreamChunk, AgentChatRequest, AgentChatReply)
+    2. Project::AgentThreadState multi-thread CRUD, `.mmg` XML save/load
+       round-trip, legacy `.mmg` backward compatibility, and non-interference
+       with tracks/notes/FX chains
+    3. PromptPanel live token streaming accumulation, collapsible tool activity
+       pills, Ask / 1-Click / Auto agency modes, toggleable session context chip,
+       and automatic `.mmg` thread restoration on project load
+
+  ==============================================================================
+*/
+
+#include <juce_core/juce_core.h>
+#include <juce_events/juce_events.h>
+#include <juce_gui_basics/juce_gui_basics.h>
+#include <juce_osc/juce_osc.h>
+#include "Application/AppState.h"
+#include "Communication/Messages.h"
+#include "Communication/OSCBridge.h"
+#include "Project/ProjectState.h"
+#include "Project/AgentThreadState.h"
+#include "UI/Agent/AgentTypes.h"
+#include "UI/PromptPanel.h"
+
+#include <iostream>
+
+namespace
+{
+int gFailures = 0;
+
+void expect(bool condition, const char* expr, int line)
+{
+    if (!condition)
+    {
+        std::cerr << "[FAIL] Line " << line << ": " << expr << std::endl;
+        ++gFailures;
+    }
+}
+
+#define EXPECT(cond) expect((cond), #cond, __LINE__)
+
+void testAgentTypesAndMessagesJson()
+{
+    std::cout << "[TEST] AgentTypes & Messages.h JSON round-trip..." << std::endl;
+
+    EXPECT(agencyModeToWireString(AgencyMode::Ask) == "ask");
+    EXPECT(agencyModeToWireString(AgencyMode::OneClick) == "one_click");
+    EXPECT(agencyModeToWireString(AgencyMode::Auto) == "auto");
+    EXPECT(agencyModeFromWireString("ask") == AgencyMode::Ask);
+    EXPECT(agencyModeFromWireString("1-click") == AgencyMode::OneClick);
+    EXPECT(agencyModeFromWireString("auto") == AgencyMode::Auto);
+    EXPECT(agencyModeFromWireString("unknown_val") == AgencyMode::OneClick);
+
+    SessionContextSnapshot ctx;
+    ctx.attached = true;
+    ctx.bpm = 104;
+    ctx.key = "A minor";
+    ctx.genre = "ethiopian";
+    ctx.bars = 16;
+    ctx.trackNames = { "Drums", "Bass", "Krar" };
+    ctx.selectedClip = "Vocal_Take_1";
+    ctx.activeBrowserUrl = "https://example.com/ref";
+
+    auto chipText = ctx.formatChipLabel();
+    EXPECT(chipText.contains("104 BPM"));
+    EXPECT(chipText.contains("A minor"));
+    EXPECT(chipText.contains("3 tracks"));
+    EXPECT(chipText.contains("Web"));
+
+    ctx.attached = false;
+    EXPECT(ctx.formatChipLabel().contains("Detached"));
+    ctx.attached = true;
+
+    AgentChatRequest req;
+    req.requestId = "req-cpp-1";
+    req.threadId = "thread-alpha";
+    req.providerId = "gemini_cli";
+    req.agencyMode = AgencyMode::Auto;
+    req.message = "Make a Tezeta jazz groove";
+    req.sessionContext = ctx;
+    req.stream = true;
+
+    auto reqParsed = juce::JSON::parse(req.toJson());
+    EXPECT(reqParsed.isObject());
+    auto* reqObj = reqParsed.getDynamicObject();
+    EXPECT(reqObj != nullptr);
+    EXPECT(reqObj->getProperty("thread_id").toString() == "thread-alpha");
+    EXPECT(reqObj->getProperty("agency_mode").toString() == "auto");
+    EXPECT((bool)reqObj->getProperty("stream") == true);
+    auto ctxObj = reqObj->getProperty("session_context").getDynamicObject();
+    EXPECT(ctxObj != nullptr);
+    EXPECT((int)ctxObj->getProperty("bpm") == 104);
+    EXPECT(ctxObj->getProperty("active_browser_url").toString() == "https://example.com/ref");
+
+    const juce::String streamJson = R"({
+        "request_id": "req-cpp-1",
+        "thread_id": "thread-alpha",
+        "provider_id": "gemini_cli",
+        "seq": 3,
+        "kind": "tool_call",
+        "delta": "",
+        "done": false,
+        "tool_activity": {
+            "tool_call_id": "tc_1",
+            "title": "Genre DNA Lookup",
+            "name": "genre_dna_lookup",
+            "kind": "read",
+            "status": "completed",
+            "summary": "Tezeta pentatonic matched",
+            "elapsed_ms": 12
+        }
+    })";
+    auto chunk = AgentStreamChunk::fromJson(streamJson);
+    EXPECT(chunk.requestId == "req-cpp-1");
+    EXPECT(chunk.seq == 3);
+    EXPECT(chunk.kind == "tool_call");
+    EXPECT(chunk.hasToolActivity);
+    EXPECT(chunk.toolActivity.title == "Genre DNA Lookup");
+    EXPECT(chunk.toolActivity.elapsedMs == 12);
+
+    const juce::String replyJson = R"json({
+        "request_id": "req-cpp-1",
+        "thread_id": "thread-alpha",
+        "provider_id": "gemini_cli",
+        "provider_name": "Gemini CLI (ACP)",
+        "agency_mode": "one_click",
+        "reply_text": "Warm Tezeta groove ready.",
+        "suggested_prompt": "ethiopian tezeta jazz at 104 bpm",
+        "suggested_action": "generate",
+        "suggested_genre": "ethiopian",
+        "suggested_bpm": 104,
+        "suggested_bars": 16,
+        "tool_activities": [
+            {"tool_call_id": "tc_1", "title": "Prompt Parser", "name": "prompt_parser", "status": "completed", "summary": "104 BPM"}
+        ],
+        "action_cards": [
+            {"action_id": "a1", "action_type": "generate", "label": "Generate This", "requires_confirmation": false, "undoable": true, "params": {"prompt": "ethiopian tezeta jazz at 104 bpm", "bpm": 104, "bars": 16}}
+        ],
+        "usage": {"provider_id": "gemini_cli", "acp_host_id": "gemini_cli", "input_tokens": 220, "output_tokens": 80, "total_tokens": 300, "estimated": false},
+        "memory_applied": ["Likes using krar (72%)"],
+        "streamed": true,
+        "status": "ok"
+    })json";
+    auto reply = AgentChatReply::fromJson(replyJson);
+    EXPECT(reply.status == "ok");
+    EXPECT(reply.threadId == "thread-alpha");
+    EXPECT(reply.toolActivities.size() == 1);
+    EXPECT(reply.actionCards.size() == 1);
+    EXPECT(reply.hasUsage);
+    EXPECT(reply.usage.totalTokens == 300);
+    EXPECT(reply.usage.formatCompactBadge().contains("300 tok"));
+    EXPECT(reply.memoryApplied.size() == 1);
+}
+
+void testMmgThreadPersistenceRoundTrip()
+{
+    std::cout << "[TEST] Project::AgentThreadState .mmg save/load round-trip..." << std::endl;
+
+    auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                      .getChildFile("apollo_agent_slice1_test_" + juce::Uuid().toString().substring(0, 8));
+    tmpDir.createDirectory();
+    auto mmgFile = tmpDir.getChildFile("session_with_threads.mmg");
+
+    {
+        Project::ProjectState ps;
+        ps.setGenerationData("ethiopian jazz", 104, "A minor", "ethiopian");
+        ps.addNote(60, 0.0, 1.0, 100, 0);
+
+        Project::AgentThreadState ts(ps);
+        ts.setSavedAgencyMode(AgencyMode::Auto);
+        ts.setAttachSessionContext(false);
+
+        auto t1 = ts.createThread("Tezeta Session", "gemini_cli", AgencyMode::Auto);
+        Project::PersistedAgentMessage uMsg;
+        uMsg.role = "user";
+        uMsg.header = "You";
+        uMsg.body = "Make a 104 BPM Ethiopian Tezeta groove with krar";
+        ts.appendMessage(t1, uMsg);
+
+        Project::PersistedAgentMessage aMsg;
+        aMsg.role = "agent";
+        aMsg.header = "Gemini CLI (ACP)";
+        aMsg.body = "Prepared a warm Tezeta arrangement.";
+        aMsg.suggestedPrompt = "ethiopian tezeta groove at 104 bpm with krar";
+        aMsg.providerId = "gemini_cli";
+        aMsg.inputTokens = 180;
+        aMsg.outputTokens = 65;
+        aMsg.totalTokens = 245;
+        ToolActivityItem tool;
+        tool.toolCallId = "tc_mmg_1";
+        tool.title = "Genre DNA KB";
+        tool.name = "genre_dna_lookup";
+        tool.status = "completed";
+        tool.summary = "Tezeta pentatonic";
+        aMsg.toolActivities.push_back(tool);
+        ts.appendMessage(t1, aMsg);
+
+        auto t2 = ts.createThread("Mix Tweaks", "apollo_local", AgencyMode::Ask);
+        Project::PersistedAgentMessage u2;
+        u2.role = "user";
+        u2.header = "You";
+        u2.body = "Tighten the kick low end";
+        ts.appendMessage(t2, u2);
+        ts.setActiveThreadId(t1);
+
+        EXPECT(ps.saveProject(mmgFile));
+        EXPECT(mmgFile.existsAsFile());
+    }
+
+    // Reload into a brand-new ProjectState and verify everything survived intact
+    {
+        Project::ProjectState reloaded;
+        EXPECT(reloaded.loadProject(mmgFile));
+        EXPECT(reloaded.getState().getChildWithName(Project::IDs::NOTES).getNumChildren() == 1);
+
+        Project::AgentThreadState ts(reloaded);
+        EXPECT(ts.getSavedAgencyMode() == AgencyMode::Auto);
+        EXPECT(ts.getAttachSessionContext() == false);
+
+        auto threads = ts.listThreads();
+        EXPECT(threads.size() == 2);
+
+        const auto activeId = ts.getActiveThreadId();
+        auto msgs = ts.getMessages(activeId);
+        EXPECT(msgs.size() == 2);
+        EXPECT(msgs[0].role == "user");
+        EXPECT(msgs[1].role == "agent");
+        EXPECT(msgs[1].suggestedPrompt == "ethiopian tezeta groove at 104 bpm with krar");
+        EXPECT(msgs[1].totalTokens == 245);
+        EXPECT(msgs[1].toolActivities.size() == 1);
+        EXPECT(msgs[1].toolActivities[0].title == "Genre DNA KB");
+
+        auto history = ts.buildRecentHistoryVar(activeId, 5);
+        EXPECT(history.size() == 2);
+    }
+
+    // Legacy .mmg file without AGENT_CHAT node loads cleanly
+    {
+        auto legacyFile = tmpDir.getChildFile("legacy_no_chat.mmg");
+        juce::ValueTree legacyRoot(Project::IDs::PROJECT);
+        legacyRoot.setProperty(Project::IDs::version, "1.0.0", nullptr);
+        legacyRoot.addChild(juce::ValueTree(Project::IDs::MIXER), -1, nullptr);
+        if (auto xml = legacyRoot.createXml())
+            xml->writeTo(legacyFile);
+
+        Project::ProjectState legacyPs;
+        EXPECT(legacyPs.loadProject(legacyFile));
+        Project::AgentThreadState legacyTs(legacyPs);
+        auto defaultTid = legacyTs.ensureDefaultThread();
+        EXPECT(defaultTid.isNotEmpty());
+        EXPECT(legacyTs.getSavedAgencyMode() == AgencyMode::OneClick);
+        EXPECT(legacyTs.getAttachSessionContext() == true);
+    }
+
+    tmpDir.deleteRecursively();
+}
+
+void testPromptPanelStreamingToolPillsAgencyAndMmgReload()
+{
+    std::cout << "[TEST] PromptPanel live streaming, tool pills, agency modes & .mmg reload..." << std::endl;
+
+    AppState appState;
+    PromptPanel panel(appState);
+    panel.setSize(340, 680);
+
+    // Default agency mode is 1-Click; context chip attached by default
+    EXPECT(panel.getAgencyMode() == AgencyMode::OneClick);
+    EXPECT(panel.isSessionContextAttached() == true);
+
+    // Verify all 3 agency modes switch cleanly and persist
+    panel.setAgencyMode(AgencyMode::Ask, true);
+    EXPECT(panel.getAgencyMode() == AgencyMode::Ask);
+    panel.setAgencyMode(AgencyMode::Auto, true);
+    EXPECT(panel.getAgencyMode() == AgencyMode::Auto);
+    panel.setAgencyMode(AgencyMode::OneClick, true);
+    EXPECT(panel.getAgencyMode() == AgencyMode::OneClick);
+
+    // Toggle session context chip
+    panel.setSessionContextAttached(false, true);
+    EXPECT(panel.isSessionContextAttached() == false);
+    panel.setSessionContextAttached(true, true);
+    EXPECT(panel.isSessionContextAttached() == true);
+
+    // Stream chunks live into a card
+    AgentStreamChunk c1;
+    c1.requestId = "stream-test-1";
+    c1.providerId = "gemini_cli";
+    c1.seq = 1;
+    c1.kind = "text";
+    c1.delta = "Warm G-Funk ";
+    panel.appendAgentStreamChunk(c1);
+
+    AgentStreamChunk c2;
+    c2.requestId = "stream-test-1";
+    c2.providerId = "gemini_cli";
+    c2.seq = 2;
+    c2.kind = "text";
+    c2.delta = "arrangement at 92 BPM.";
+    panel.appendAgentStreamChunk(c2);
+
+    AgentStreamChunk toolChunk;
+    toolChunk.requestId = "stream-test-1";
+    toolChunk.providerId = "gemini_cli";
+    toolChunk.seq = 3;
+    toolChunk.kind = "tool_call";
+    toolChunk.hasToolActivity = true;
+    toolChunk.toolActivity.toolCallId = "tc_live_1";
+    toolChunk.toolActivity.title = "Apollo Prompt Parser";
+    toolChunk.toolActivity.status = "completed";
+    toolChunk.toolActivity.summary = "92 BPM G-Funk";
+    panel.appendAgentStreamChunk(toolChunk);
+
+    EXPECT(panel.getLastCardBodyText() == "Warm G-Funk arrangement at 92 BPM.");
+    EXPECT(panel.getLastCardToolCount() == 1);
+    EXPECT(panel.isLastCardToolsExpanded() == false);
+
+    // Expand and collapse tool activity pill
+    panel.toggleLastCardToolsExpanded();
+    EXPECT(panel.isLastCardToolsExpanded() == true);
+    panel.toggleLastCardToolsExpanded();
+    EXPECT(panel.isLastCardToolsExpanded() == false);
+
+    // Finalize reply (persists into .mmg ProjectState)
+    AgentChatReply finalReply;
+    finalReply.requestId = "stream-test-1";
+    finalReply.providerId = "gemini_cli";
+    finalReply.providerName = "Gemini CLI (ACP)";
+    finalReply.replyText = "Warm G-Funk arrangement at 92 BPM. Ready to render.";
+    finalReply.suggestedPrompt = "laid back g-funk beat at 92 bpm with moog sine lead";
+    finalReply.suggestedAction = "generate";
+    finalReply.suggestedBpm = 92;
+    finalReply.toolActivities.push_back(toolChunk.toolActivity);
+    finalReply.hasUsage = true;
+    finalReply.usage.inputTokens = 120;
+    finalReply.usage.outputTokens = 45;
+    finalReply.usage.totalTokens = 165;
+    panel.appendAgentReply(finalReply);
+
+    EXPECT(panel.getLastCardBodyText().contains("Ready to render."));
+
+    // Save project to .mmg, reload into a fresh AppState + PromptPanel, verify thread restored!
+    auto tmpFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                       .getChildFile("apollo_panel_reload_" + juce::Uuid().toString().substring(0, 8) + ".mmg");
+    EXPECT(appState.saveProjectAs(tmpFile));
+
+    AppState appState2;
+    PromptPanel panel2(appState2);
+    panel2.setSize(340, 680);
+    EXPECT(appState2.loadProject(tmpFile));
+    EXPECT(panel2.getChatCardCount() >= 1);
+    EXPECT(panel2.getLastCardBodyText().contains("Ready to render."));
+    EXPECT(panel2.getLastCardToolCount() == 1);
+
+    tmpFile.deleteFile();
+}
+
+void testAgencyModesUndoAndThreadIsolation()
+{
+    std::cout << "[TEST] Agency modes (Ask/1-Click/Auto), single-step Undo Auto, & thread isolation..." << std::endl;
+
+    AppState appState;
+    appState.applyGenerationParameters(120, "g_funk");
+    EXPECT(appState.getBPM() == 120);
+    EXPECT(appState.getGenre() == "g_funk");
+
+    PromptPanel panel(appState);
+    panel.setSize(340, 680);
+
+    struct ProbeListener : public PromptPanel::Listener
+    {
+        int applyCount = 0;
+        int lastBpm = 0;
+        juce::String lastGenre;
+        int undoCount = 0;
+
+        void generateRequested(const juce::String&) override {}
+        void cancelRequested() override {}
+        void analyzeFileRequested(const juce::File&) override {}
+        void analyzeUrlRequested(const juce::String&) override {}
+        void agentApplyParametersRequested(int bpm, const juce::String& genre, bool) override
+        {
+            ++applyCount;
+            lastBpm = bpm;
+            lastGenre = genre;
+        }
+        void agentUndoRequested() override { ++undoCount; }
+    } listener;
+    panel.addListener(&listener);
+
+    // 1. In 1-Click mode, receiving a reply with suggestedBpm MUST NOT auto-apply BPM
+    panel.setAgencyMode(AgencyMode::OneClick, true);
+    AgentChatReply oneClickReply;
+    oneClickReply.requestId = "req-oneclick-1";
+    oneClickReply.threadId = panel.getActiveThreadId();
+    oneClickReply.providerId = "apollo_local";
+    oneClickReply.providerName = "Apollo Local";
+    oneClickReply.replyText = "Try 94 BPM G-Funk.";
+    oneClickReply.suggestedPrompt = "g-funk beat at 94 bpm";
+    oneClickReply.suggestedBpm = 94;
+    oneClickReply.suggestedGenre = "g_funk";
+    panel.appendAgentReply(oneClickReply);
+    EXPECT(listener.applyCount == 0);
+
+    // 2. In Ask mode, receiving a reply MUST NOT mutate bars or negative prompt or apply BPM
+    appState.setDurationBars(8);
+    panel.setAgencyMode(AgencyMode::Ask, true);
+    AgentChatReply askReply;
+    askReply.requestId = "req-ask-1";
+    askReply.threadId = panel.getActiveThreadId();
+    askReply.providerName = "Apollo Local";
+    askReply.replyText = "Suggested 16 bars at 140 BPM.";
+    askReply.suggestedPrompt = "trap beat 140 bpm";
+    askReply.suggestedNegativePrompt = "brass";
+    askReply.suggestedBpm = 140;
+    askReply.suggestedBars = 16;
+    panel.appendAgentReply(askReply);
+    EXPECT(listener.applyCount == 0);
+    EXPECT(appState.getDurationBars() == 8);
+    EXPECT(panel.getNegativePromptText().isEmpty());
+
+    // 3. In Auto mode, receiving a reply auto-applies parameters & single Undo restores BPM + genre
+    panel.setAgencyMode(AgencyMode::Auto, true);
+    AgentChatReply autoReply;
+    autoReply.requestId = "req-auto-1";
+    autoReply.threadId = panel.getActiveThreadId();
+    autoReply.providerName = "Apollo Local";
+    autoReply.replyText = "Auto-applying 104 BPM Ethiopian Tezeta.";
+    autoReply.suggestedPrompt = "ethiopian tezeta 104 bpm";
+    autoReply.suggestedBpm = 104;
+    autoReply.suggestedGenre = "ethiopian";
+    panel.appendAgentReply(autoReply);
+    EXPECT(listener.applyCount == 1);
+    EXPECT(listener.lastBpm == 104);
+    EXPECT(listener.lastGenre == "ethiopian");
+
+    // Simulate MainComponent::agentApplyParametersRequested + agentUndoRequested
+    appState.applyGenerationParameters(104, "ethiopian");
+    EXPECT(appState.getBPM() == 104);
+    EXPECT(appState.getGenre() == "ethiopian");
+    EXPECT(appState.getProjectState().getUndoManager().canUndo());
+    appState.getProjectState().undo();
+    appState.syncGenerationFromProjectState();
+    EXPECT(appState.getBPM() == 120);
+    EXPECT(appState.getGenre() == "g_funk");
+
+    // 4. Thread isolation: chunk & reply belonging to Thread B while Thread A is active
+    Project::AgentThreadState ts(appState.getProjectState());
+    const auto threadA = panel.getActiveThreadId();
+    const auto threadB = ts.createThread("Other Thread", "apollo_local", AgencyMode::OneClick);
+    ts.setActiveThreadId(threadA);
+    const int cardsBefore = panel.getChatCardCount();
+
+    AgentStreamChunk otherChunk;
+    otherChunk.requestId = "req-other-thread";
+    otherChunk.threadId = threadB;
+    otherChunk.providerId = "gemini_cli";
+    otherChunk.kind = "text";
+    otherChunk.delta = "Should not appear in Thread A!";
+    panel.appendAgentStreamChunk(otherChunk);
+    EXPECT(panel.getChatCardCount() == cardsBefore);
+
+    AgentChatReply otherReply;
+    otherReply.requestId = "req-other-thread";
+    otherReply.threadId = threadB;
+    otherReply.providerId = "gemini_cli";
+    otherReply.providerName = "Gemini CLI (ACP)";
+    otherReply.replyText = "Belongs strictly to Thread B.";
+    panel.appendAgentReply(otherReply);
+    EXPECT(panel.getChatCardCount() == cardsBefore);
+    auto threadBMessages = ts.getMessages(threadB);
+    EXPECT(threadBMessages.size() == 1);
+    EXPECT(threadBMessages[0].body.contains("Belongs strictly to Thread B."));
+
+    // 5. AgentSettingsContent consumes settings, per-model usage, and memory JSON cleanly
+    AgentSettingsContent settingsUi;
+    settingsUi.setSize(620, 460);
+    settingsUi.updateSettingsJson(R"({"skills":[{"skill_id":"s1","name":"Custom","description":"d","enabled":true,"builtin":false}],"knowledgebases":[],"tools":[],"acp_hosts":[{"host_id":"c1","display_name":"My ACP","command":"my-acp","enabled":true,"custom":true}],"telemetry":{"usage_tracking_local_enabled":true,"external_telemetry_opt_in":false},"progressive_learning_enabled":true})");
+    settingsUi.updateUsageJson(R"({"totals":{"turn_count":2,"total_tokens":500,"input_tokens":350,"output_tokens":150,"cached_tokens":0,"estimated_cost_usd":0.0012},"hosts":[{"acp_host_id":"gemini_cli","turn_count":2,"total_tokens":500,"input_tokens":350,"output_tokens":150,"tool_call_count":1,"avg_latency_ms":210,"models":{"gemini-2.5-pro":{"turns":2,"input_tokens":350,"output_tokens":150,"total_tokens":500}}}],"external_telemetry_opt_in":false})");
+    settingsUi.updateMemoryJson(R"({"memories":[{"memory_id":"m1","value":"Leave -6 dB headroom","source":"explicit_user","confidence":0.95}]})");
+
+    panel.removeListener(&listener);
+}
+
+void testOscBridgeAgentChunkReassemblyAndHardening()
+{
+    std::cout << "[TEST] OSCBridge /agent/chunk reassembly, duplicate/empty guard, malformed rejection & eviction..." << std::endl;
+
+    OSCBridge bridge(0, 0, "127.0.0.1");
+
+    struct ChunkProbeListener : public OSCBridge::Listener
+    {
+        int settingsCount = 0;
+        juce::String lastSettingsJson;
+        int replyCount = 0;
+        AgentChatReply lastReply;
+
+        void onAgentSettingsReceived(const juce::String& json) override
+        {
+            ++settingsCount;
+            lastSettingsJson = json;
+        }
+
+        void onAgentReplyReceived(const AgentChatReply& reply) override
+        {
+            ++replyCount;
+            lastReply = reply;
+        }
+    } listener;
+    bridge.addListener(&listener);
+
+    // 1. Malformed packets must be safely rejected without triggering JUCE assertions
+    {
+        juce::OSCMessage tooFew(OSCAddresses::agentChunk);
+        tooFew.addString(OSCAddresses::agentSettingsResponse);
+        tooFew.addString("bad_tx");
+        tooFew.addInt32(0);
+        bridge.processIncomingOscMessage(tooFew);
+
+        juce::OSCMessage wrongArg0(OSCAddresses::agentChunk);
+        wrongArg0.addInt32(123);
+        wrongArg0.addString("bad_tx");
+        wrongArg0.addInt32(0);
+        wrongArg0.addInt32(2);
+        wrongArg0.addString("{}");
+        bridge.processIncomingOscMessage(wrongArg0);
+
+        juce::OSCMessage wrongArg2(OSCAddresses::agentChunk);
+        wrongArg2.addString(OSCAddresses::agentSettingsResponse);
+        wrongArg2.addString("bad_tx");
+        wrongArg2.addString("not_an_int");
+        wrongArg2.addInt32(2);
+        wrongArg2.addString("{}");
+        bridge.processIncomingOscMessage(wrongArg2);
+
+        juce::OSCMessage wrongArg4(OSCAddresses::agentChunk);
+        wrongArg4.addString(OSCAddresses::agentSettingsResponse);
+        wrongArg4.addString("bad_tx");
+        wrongArg4.addInt32(0);
+        wrongArg4.addInt32(2);
+        wrongArg4.addInt32(999);
+        bridge.processIncomingOscMessage(wrongArg4);
+
+        juce::OSCMessage badBounds(OSCAddresses::agentChunk);
+        badBounds.addString(OSCAddresses::agentSettingsResponse);
+        badBounds.addString("bad_tx");
+        badBounds.addInt32(5);
+        badBounds.addInt32(2);
+        badBounds.addString("{}");
+        bridge.processIncomingOscMessage(badBounds);
+
+        // Unsupported target address or recursive /agent/chunk must not buffer or evict transfers
+        juce::OSCMessage unsupportedTarget(OSCAddresses::agentChunk);
+        unsupportedTarget.addString("/bogus/route");
+        unsupportedTarget.addString("bad_tx");
+        unsupportedTarget.addInt32(0);
+        unsupportedTarget.addInt32(2);
+        unsupportedTarget.addString("{}");
+        bridge.processIncomingOscMessage(unsupportedTarget);
+
+        juce::OSCMessage recursiveTarget(OSCAddresses::agentChunk);
+        recursiveTarget.addString(OSCAddresses::agentChunk);
+        recursiveTarget.addString("bad_tx");
+        recursiveTarget.addInt32(0);
+        recursiveTarget.addInt32(2);
+        recursiveTarget.addString("{}");
+        bridge.processIncomingOscMessage(recursiveTarget);
+
+        EXPECT(listener.settingsCount == 0);
+        EXPECT(listener.replyCount == 0);
+        EXPECT(bridge.getPendingAgentChunkTransferCount() == 0);
+    }
+
+    auto makeChunkMsg = [](const juce::String& targetAddr, const juce::String& txId,
+                           int idx, int total, const juce::String& payload)
+    {
+        juce::OSCMessage msg(OSCAddresses::agentChunk);
+        msg.addString(targetAddr);
+        msg.addString(txId);
+        msg.addInt32(idx);
+        msg.addInt32(total);
+        msg.addString(payload);
+        return msg;
+    };
+
+    // 2. Oversized multi-chunk JSON (>20 KB) delivered out-of-order (2, 0, 3, 1) -> onAgentSettingsReceived
+    {
+        juce::String bigPayload = "{\"skills\":[";
+        for (int i = 0; i < 200; ++i)
+        {
+            if (i > 0)
+                bigPayload += ",";
+            bigPayload += "{\"skill_id\":\"s_" + juce::String(i) + "\",\"desc\":\"" + juce::String::repeatedString("a", 95) + "\"}";
+        }
+        bigPayload += "]}";
+        EXPECT(bigPayload.length() > 20000);
+
+        const int total = 4;
+        const int partLen = (bigPayload.length() + total - 1) / total;
+        juce::StringArray parts;
+        for (int i = 0; i < total; ++i)
+            parts.add(bigPayload.substring(i * partLen, (i + 1) * partLen));
+
+        const int order[] = { 2, 0, 3, 1 };
+        for (int step = 0; step < total; ++step)
+        {
+            const int idx = order[step];
+            bridge.processIncomingOscMessage(makeChunkMsg(
+                OSCAddresses::agentSettingsResponse, "tx_big_settings", idx, total, parts[idx]));
+            if (step < total - 1)
+                EXPECT(listener.settingsCount == 0);
+        }
+
+        EXPECT(listener.settingsCount == 1);
+        EXPECT(listener.lastSettingsJson == bigPayload);
+        EXPECT(bridge.getPendingAgentChunkTransferCount() == 0);
+        auto parsed = juce::JSON::parse(listener.lastSettingsJson);
+        EXPECT(parsed.isObject());
+        EXPECT(parsed.getDynamicObject()->getProperty("skills").getArray()->size() == 200);
+    }
+
+    // 3. Duplicate chunks (including duplicate empty chunk "") must not corrupt receivedChunks
+    {
+        const juce::String replyJson =
+            R"json({"request_id":"chunk-reply-1","thread_id":"t1","provider_id":"apollo_local","provider_name":"Apollo Local","reply_text":"Chunked reply ok","suggested_prompt":"ethiopian jazz","suggested_bpm":98,"status":"ok"})json";
+        const int splitAt = replyJson.length() / 2;
+        const juce::String p0 = "";
+        const juce::String p1 = replyJson.substring(0, splitAt);
+        const juce::String p2 = replyJson.substring(splitAt);
+
+        // Send empty chunk 0 three times and chunk 1 twice
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentReply, "tx_dup_reply", 0, 3, p0));
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentReply, "tx_dup_reply", 0, 3, p0));
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentReply, "tx_dup_reply", 0, 3, p0));
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentReply, "tx_dup_reply", 1, 3, p1));
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentReply, "tx_dup_reply", 1, 3, p1));
+        EXPECT(listener.replyCount == 0);
+
+        // Final missing chunk completes transfer and dispatches into onAgentReplyReceived
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentReply, "tx_dup_reply", 2, 3, p2));
+        EXPECT(listener.replyCount == 1);
+        EXPECT(listener.lastReply.requestId == "chunk-reply-1");
+        EXPECT(listener.lastReply.suggestedBpm == 98);
+        EXPECT(listener.lastReply.replyText == "Chunked reply ok");
+        EXPECT(bridge.getPendingAgentChunkTransferCount() == 0);
+    }
+
+    // 4. Cross-address transferId collision must not mix payloads across routes
+    {
+        const int settingsBefore = listener.settingsCount;
+        const int repliesBefore = listener.replyCount;
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentSettingsResponse, "shared_tx", 0, 2, "{\"route\":"));
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentReply, "shared_tx", 0, 2, "{\"request_id\":\"r_shared\","));
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentSettingsResponse, "shared_tx", 1, 2, "\"settings\"}"));
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentReply, "shared_tx", 1, 2, "\"reply_text\":\"reply_ok\",\"status\":\"ok\"}"));
+        EXPECT(listener.settingsCount == settingsBefore + 1);
+        EXPECT(listener.lastSettingsJson == "{\"route\":\"settings\"}");
+        EXPECT(listener.replyCount == repliesBefore + 1);
+        EXPECT(listener.lastReply.requestId == "r_shared");
+        EXPECT(listener.lastReply.replyText == "reply_ok");
+        EXPECT(bridge.getPendingAgentChunkTransferCount() == 0);
+    }
+
+    // 5. Same-millisecond capacity eviction (>32 pending transfers) uses sequence tiebreaker so
+    //    strictly oldest transfers are evicted while a more recent healthy transfer survives
+    {
+        int64_t fakeClockMs = 1000;
+        bridge.setChunkClockForTesting([&fakeClockMs]() { return fakeClockMs; });
+
+        const int settingsBefore = listener.settingsCount;
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentSettingsResponse, "oldest_tx_0", 0, 2, "{"));
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentSettingsResponse, "oldest_tx_1", 0, 2, "{"));
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentSettingsResponse, "healthy_tx", 0, 2, "{\"healthy\":"));
+        // Insert 31 fillers all at the EXACT same fakeClockMs=1000 -> total 34 inserted -> oldest_tx_0 & oldest_tx_1 evicted
+        for (int i = 1; i <= 31; ++i)
+        {
+            bridge.processIncomingOscMessage(makeChunkMsg(
+                OSCAddresses::agentSettingsResponse, "filler_tx_" + juce::String(i), 0, 2, "{"));
+        }
+        EXPECT(bridge.getPendingAgentChunkTransferCount() == 32);
+
+        // Completing healthy_tx must still succeed even though all transfers shared the same millisecond
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentSettingsResponse, "healthy_tx", 1, 2, "true}"));
+        EXPECT(listener.settingsCount == settingsBefore + 1);
+        EXPECT(listener.lastSettingsJson == "{\"healthy\":true}");
+        EXPECT(bridge.getPendingAgentChunkTransferCount() == 31);
+
+        // 6. Stale (>15s) eviction removes all 31 aged transfers without wiping a fresh transfer
+        fakeClockMs = 17500;
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentSettingsResponse, "fresh_tx", 0, 2, "{\"fresh\":"));
+        EXPECT(bridge.getPendingAgentChunkTransferCount() == 1);
+        bridge.processIncomingOscMessage(makeChunkMsg(OSCAddresses::agentSettingsResponse, "fresh_tx", 1, 2, "1}"));
+        EXPECT(listener.settingsCount == settingsBefore + 2);
+        EXPECT(listener.lastSettingsJson == "{\"fresh\":1}");
+        EXPECT(bridge.getPendingAgentChunkTransferCount() == 0);
+
+        bridge.setChunkClockForTesting({});
+    }
+
+    // 7. Live loopback UDP socket reassembly (juce::OSCSender -> OSCBridge UDP receiver -> Listener)
+    {
+        struct UdpLoopbackListener : public OSCBridge::Listener, public juce::Timer
+        {
+            int settingsCount = 0;
+            juce::String lastSettingsJson;
+
+            void onAgentSettingsReceived(const juce::String& json) override
+            {
+                ++settingsCount;
+                lastSettingsJson = json;
+                stopTimer();
+                juce::MessageManager::getInstance()->stopDispatchLoop();
+            }
+
+            void timerCallback() override
+            {
+                stopTimer();
+                juce::MessageManager::getInstance()->stopDispatchLoop();
+            }
+        };
+
+        OSCBridge udpBridge(0, 0, "127.0.0.1");
+        UdpLoopbackListener udpListener;
+        udpBridge.addListener(&udpListener);
+
+        int boundPort = 0;
+        for (int candidate = 19241; candidate < 19280; ++candidate)
+        {
+            if (udpBridge.bindReceiverForTesting(candidate))
+            {
+                boundPort = candidate;
+                break;
+            }
+        }
+        EXPECT(boundPort > 0);
+
+        juce::OSCSender sender;
+        EXPECT(sender.connect("127.0.0.1", boundPort));
+
+        juce::String udpPayload = "{\"loopback_items\":[";
+        for (int i = 0; i < 160; ++i)
+        {
+            if (i > 0)
+                udpPayload += ",";
+            udpPayload += "{\"id\":" + juce::String(i) + ",\"blob\":\"" + juce::String::repeatedString("z", 96) + "\"}";
+        }
+        udpPayload += "]}";
+        EXPECT(udpPayload.length() > 16000);
+
+        const int total = 4;
+        const int partLen = (udpPayload.length() + total - 1) / total;
+        const int order[] = { 3, 1, 0, 2 };
+        for (int step = 0; step < total; ++step)
+        {
+            const int idx = order[step];
+            auto msg = makeChunkMsg(
+                OSCAddresses::agentSettingsResponse,
+                "udp_loopback_tx",
+                idx,
+                total,
+                udpPayload.substring(idx * partLen, (idx + 1) * partLen));
+            EXPECT(sender.send(msg));
+        }
+
+        udpListener.startTimer(3000);
+        juce::MessageManager::getInstance()->runDispatchLoop();
+        udpListener.stopTimer();
+
+        EXPECT(udpListener.settingsCount == 1);
+        EXPECT(udpListener.lastSettingsJson == udpPayload);
+        EXPECT(udpBridge.getPendingAgentChunkTransferCount() == 0);
+
+        sender.disconnect();
+        udpBridge.removeListener(&udpListener);
+    }
+
+    bridge.removeListener(&listener);
+}
+
+void testPersistedActionCardsRoundTrip()
+{
+    std::cout << "[TEST] Persisted actionCards (set_bpm + generate params) survive .mmg save/load and thread switch..." << std::endl;
+
+    AppState appState;
+    PromptPanel panel(appState);
+    panel.setSize(340, 680);
+    panel.setAgencyMode(AgencyMode::OneClick, true);
+
+    AgentChatReply reply;
+    reply.requestId = "req-action-cards-1";
+    reply.threadId = panel.getActiveThreadId();
+    reply.providerId = "apollo_local";
+    reply.providerName = "Apollo Local";
+    reply.replyText = "Laid back 92 BPM West Coast G-Funk ready.";
+    reply.suggestedPrompt = "laid back g-funk beat at 92 bpm with moog sine lead";
+    reply.suggestedNegativePrompt = "harsh brass";
+    reply.suggestedGenre = "g_funk";
+    reply.suggestedBpm = 92;
+    reply.suggestedBars = 16;
+
+    AgentActionCardData genCard;
+    genCard.actionId = "act_gen_1";
+    genCard.actionType = "generate";
+    genCard.label = "Generate This";
+    genCard.prompt = reply.suggestedPrompt;
+    genCard.negativePrompt = "harsh brass";
+    genCard.genre = "g_funk";
+    genCard.bpm = 92;
+    genCard.bars = 16;
+    reply.actionCards.push_back(genCard);
+
+    AgentActionCardData bpmCard;
+    bpmCard.actionId = "act_bpm_1";
+    bpmCard.actionType = "set_bpm";
+    bpmCard.label = "Set 92 BPM";
+    bpmCard.bpm = 92;
+    reply.actionCards.push_back(bpmCard);
+
+    panel.appendAgentReply(reply);
+    EXPECT(panel.getLastCardPrimaryActionLabel() == "Generate This");
+    EXPECT(panel.getLastCardTertiaryActionLabel() == "Set 92 BPM");
+
+    auto tmpFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                       .getChildFile("apollo_action_cards_" + juce::Uuid().toString().substring(0, 8) + ".mmg");
+    EXPECT(appState.saveProjectAs(tmpFile));
+
+    // Reload into fresh AppState + PromptPanel
+    AppState appState2;
+    appState2.setDurationBars(8);
+    PromptPanel panel2(appState2);
+    panel2.setSize(340, 680);
+
+    struct ActionProbeListener : public PromptPanel::Listener
+    {
+        int applyCount = 0;
+        int lastBpm = 0;
+        juce::String lastGenre;
+        int generateCount = 0;
+        juce::String lastPrompt;
+
+        void generateRequested(const juce::String& prompt) override
+        {
+            ++generateCount;
+            lastPrompt = prompt;
+        }
+        void cancelRequested() override {}
+        void analyzeFileRequested(const juce::File&) override {}
+        void analyzeUrlRequested(const juce::String&) override {}
+        void agentApplyParametersRequested(int bpm, const juce::String& genre, bool) override
+        {
+            ++applyCount;
+            lastBpm = bpm;
+            lastGenre = genre;
+        }
+    } listener;
+    panel2.addListener(&listener);
+
+    EXPECT(appState2.loadProject(tmpFile));
+    EXPECT(panel2.getLastCardPrimaryActionLabel() == "Generate This");
+    EXPECT(panel2.getLastCardTertiaryActionLabel() == "Set 92 BPM");
+
+    // Verify real thread switch away and back restores persisted action cards identically
+    const auto primaryThreadId = panel2.getActiveThreadId();
+    Project::AgentThreadState ts2(appState2.getProjectState());
+    const auto secondThreadId = ts2.createThread("Second Thread", "apollo_local", AgencyMode::OneClick);
+    panel2.selectThread(secondThreadId);
+    EXPECT(panel2.getActiveThreadId() == secondThreadId);
+    EXPECT(panel2.getLastCardTertiaryActionLabel().isEmpty());
+
+    // Also verify a reply WITHOUT explicit actionCards (only top-level suggested_* fields)
+    // synthesizes persisted action cards that survive switching away and back
+    AgentChatReply synthReply;
+    synthReply.requestId = "req-synth-cards-2";
+    synthReply.threadId = secondThreadId;
+    synthReply.providerId = "apollo_local";
+    synthReply.providerName = "Apollo Local";
+    synthReply.replyText = "Tezeta 104 BPM draft without explicit actionCards.";
+    synthReply.suggestedPrompt = "ethiopian tezeta jazz at 104 bpm with krar";
+    synthReply.suggestedNegativePrompt = "trap hi-hats";
+    synthReply.suggestedGenre = "ethiopian";
+    synthReply.suggestedBpm = 104;
+    synthReply.suggestedBars = 12;
+    panel2.appendAgentReply(synthReply);
+    EXPECT(panel2.getLastCardTertiaryActionLabel() == "Set 104 BPM");
+
+    // Switch back to primary thread and confirm Set 92 BPM + Generate This are restored
+    panel2.selectThread(primaryThreadId);
+    EXPECT(panel2.getActiveThreadId() == primaryThreadId);
+    EXPECT(panel2.getLastCardPrimaryActionLabel() == "Generate This");
+    EXPECT(panel2.getLastCardTertiaryActionLabel() == "Set 92 BPM");
+
+    // Verify restored tertiary button ("Set 92 BPM") fires parameter apply callback
+    panel2.triggerLastCardTertiaryAction();
+    EXPECT(listener.applyCount == 1);
+    EXPECT(listener.lastBpm == 92);
+    EXPECT(listener.lastGenre == "g_funk");
+
+    // Verify restored primary button ("Generate This") restores negativePrompt, bars, BPM, genre and triggers generate
+    panel2.triggerLastCardPrimaryAction();
+    EXPECT(appState2.getDurationBars() == 16);
+    EXPECT(panel2.getNegativePromptText() == "harsh brass");
+    EXPECT(listener.applyCount == 2);
+    EXPECT(listener.generateCount == 1);
+    EXPECT(listener.lastPrompt.contains("laid back g-funk beat at 92 bpm"));
+    EXPECT(listener.lastPrompt.contains("harsh brass"));
+
+    // Switch back to second thread and confirm synthesized Set 104 BPM & params survived round-trip
+    panel2.selectThread(secondThreadId);
+    EXPECT(panel2.getLastCardPrimaryActionLabel() == "Generate This");
+    EXPECT(panel2.getLastCardTertiaryActionLabel() == "Set 104 BPM");
+    panel2.triggerLastCardTertiaryAction();
+    EXPECT(listener.lastBpm == 104);
+    EXPECT(listener.lastGenre == "ethiopian");
+
+    panel2.removeListener(&listener);
+    tmpFile.deleteFile();
+}
+
+void testStopPreventsZombieAndDuplicateCards()
+{
+    std::cout << "[TEST] PromptPanel Stop ignores late stream chunks and late cancelled replies..." << std::endl;
+
+    AppState appState;
+    PromptPanel panel(appState);
+    panel.setSize(340, 680);
+
+    struct StopProbeListener : public PromptPanel::Listener
+    {
+        int cancelCount = 0;
+        juce::String lastCancelledReqId;
+        int applyCount = 0;
+
+        void generateRequested(const juce::String&) override {}
+        void cancelRequested() override {}
+        void analyzeFileRequested(const juce::File&) override {}
+        void analyzeUrlRequested(const juce::String&) override {}
+        void agentCancelRequested(const juce::String& requestId) override
+        {
+            ++cancelCount;
+            lastCancelledReqId = requestId;
+        }
+        void agentApplyParametersRequested(int, const juce::String&, bool) override
+        {
+            ++applyCount;
+        }
+    } listener;
+    panel.addListener(&listener);
+
+    const int cardsBefore = panel.getChatCardCount();
+
+    // Start streaming turn
+    AgentStreamChunk c1;
+    c1.requestId = "req-stop-race-1";
+    c1.threadId = panel.getActiveThreadId();
+    c1.providerId = "gemini_cli";
+    c1.seq = 1;
+    c1.kind = "text";
+    c1.delta = "Drafting groove...";
+    panel.appendAgentStreamChunk(c1);
+
+    EXPECT(panel.isAgentStreamActive() == true);
+    EXPECT(panel.getChatCardCount() == cardsBefore + 1);
+    const int cardsAfterStart = panel.getChatCardCount();
+
+    // User clicks Stop
+    EXPECT(panel.stopActiveAgentStream() == true);
+    EXPECT(panel.isAgentStreamActive() == false);
+    EXPECT(listener.cancelCount == 1);
+    EXPECT(listener.lastCancelledReqId == "req-stop-race-1");
+    EXPECT(panel.getLastCardBodyText().contains("[Cancelled]"));
+    EXPECT(panel.getChatCardCount() == cardsAfterStart);
+
+    // Late stream chunk arrives over UDP after Stop -> MUST NOT spawn zombie card or mutate body
+    AgentStreamChunk lateChunk;
+    lateChunk.requestId = "req-stop-race-1";
+    lateChunk.threadId = panel.getActiveThreadId();
+    lateChunk.providerId = "gemini_cli";
+    lateChunk.seq = 2;
+    lateChunk.kind = "text";
+    lateChunk.delta = " ZOMBIE DELTA";
+    panel.appendAgentStreamChunk(lateChunk);
+    EXPECT(panel.getChatCardCount() == cardsAfterStart);
+    EXPECT(!panel.getLastCardBodyText().contains("ZOMBIE DELTA"));
+    EXPECT(panel.isAgentStreamActive() == false);
+
+    // Late cancelled AgentChatReply arrives -> MUST NOT spawn duplicate card
+    AgentChatReply lateCancelledReply;
+    lateCancelledReply.requestId = "req-stop-race-1";
+    lateCancelledReply.threadId = panel.getActiveThreadId();
+    lateCancelledReply.providerId = "gemini_cli";
+    lateCancelledReply.providerName = "Gemini CLI (ACP)";
+    lateCancelledReply.replyText = "Generation turn cancelled.";
+    lateCancelledReply.status = "cancelled";
+    panel.appendAgentReply(lateCancelledReply);
+    EXPECT(panel.getChatCardCount() == cardsAfterStart);
+    EXPECT(!panel.getLastCardBodyText().contains("Generation turn cancelled."));
+
+    // Even a late racing 'ok' reply for the stopped request must be ignored
+    panel.setAgencyMode(AgencyMode::Auto, true);
+    AgentChatReply lateRacingOkReply;
+    lateRacingOkReply.requestId = "req-stop-race-1";
+    lateRacingOkReply.threadId = panel.getActiveThreadId();
+    lateRacingOkReply.providerId = "gemini_cli";
+    lateRacingOkReply.providerName = "Gemini CLI (ACP)";
+    lateRacingOkReply.replyText = "Late racing ok reply";
+    lateRacingOkReply.suggestedBpm = 155;
+    lateRacingOkReply.status = "ok";
+    panel.appendAgentReply(lateRacingOkReply);
+    EXPECT(panel.getChatCardCount() == cardsAfterStart);
+    EXPECT(listener.applyCount == 0);
+
+    // Subsequent new request works normally, even while late chunks/replies from the stopped
+    // request continue arriving concurrently
+    panel.setAgencyMode(AgencyMode::OneClick, true);
+    AgentStreamChunk nextChunk;
+    nextChunk.requestId = "req-after-stop-2";
+    nextChunk.threadId = panel.getActiveThreadId();
+    nextChunk.providerId = "apollo_local";
+    nextChunk.seq = 1;
+    nextChunk.kind = "text";
+    nextChunk.delta = "Fresh response";
+    panel.appendAgentStreamChunk(nextChunk);
+    EXPECT(panel.getChatCardCount() == cardsAfterStart + 1);
+    EXPECT(panel.isAgentStreamActive() == true);
+
+    // Late chunk & cancelled reply for old stopped request arriving mid-stream of req-after-stop-2
+    panel.appendAgentStreamChunk(lateChunk);
+    panel.appendAgentReply(lateCancelledReply);
+    EXPECT(panel.getChatCardCount() == cardsAfterStart + 1);
+    EXPECT(panel.isAgentStreamActive() == true);
+    EXPECT(panel.getLastCardBodyText() == "Fresh response");
+
+    AgentChatReply nextReply;
+    nextReply.requestId = "req-after-stop-2";
+    nextReply.threadId = panel.getActiveThreadId();
+    nextReply.providerId = "apollo_local";
+    nextReply.providerName = "Apollo Local";
+    nextReply.replyText = "Fresh response finalized.";
+    nextReply.status = "ok";
+    panel.appendAgentReply(nextReply);
+    EXPECT(panel.getChatCardCount() == cardsAfterStart + 1);
+    EXPECT(panel.getLastCardBodyText().contains("Fresh response finalized."));
+
+    // Orphan status="cancelled" reply (e.g. after >16 stops evicted the ID) must never spawn a duplicate card
+    const int cardsBeforeOrphan = panel.getChatCardCount();
+    AgentChatReply orphanCancelled;
+    orphanCancelled.requestId = "req-evicted-long-ago";
+    orphanCancelled.threadId = panel.getActiveThreadId();
+    orphanCancelled.providerId = "gemini_cli";
+    orphanCancelled.providerName = "Gemini CLI (ACP)";
+    orphanCancelled.replyText = "Generation turn cancelled.";
+    orphanCancelled.status = "cancelled";
+    panel.appendAgentReply(orphanCancelled);
+    EXPECT(panel.getChatCardCount() == cardsBeforeOrphan);
+
+    // Mid-stream project reload / thread switch cancels active stream so late chunks cannot spawn zombie cards
+    AgentStreamChunk midStreamChunk;
+    midStreamChunk.requestId = "req-mid-reload-3";
+    midStreamChunk.threadId = "default";
+    midStreamChunk.providerId = "gemini_cli";
+    midStreamChunk.seq = 1;
+    midStreamChunk.kind = "text";
+    midStreamChunk.delta = "In-flight before reload";
+    panel.appendAgentStreamChunk(midStreamChunk);
+    EXPECT(panel.isAgentStreamActive() == true);
+
+    const int cancelsBeforeReload = listener.cancelCount;
+    panel.reloadThreadsFromProjectState();
+    EXPECT(panel.isAgentStreamActive() == false);
+    EXPECT(listener.cancelCount == cancelsBeforeReload + 1);
+    EXPECT(listener.lastCancelledReqId == "req-mid-reload-3");
+
+    const int cardsAfterReload = panel.getChatCardCount();
+    AgentStreamChunk postReloadZombie;
+    postReloadZombie.requestId = "req-mid-reload-3";
+    postReloadZombie.threadId = "default";
+    postReloadZombie.providerId = "gemini_cli";
+    postReloadZombie.seq = 2;
+    postReloadZombie.kind = "text";
+    postReloadZombie.delta = "POST RELOAD ZOMBIE";
+    panel.appendAgentStreamChunk(postReloadZombie);
+    EXPECT(panel.getChatCardCount() == cardsAfterReload);
+    EXPECT(!panel.getLastCardBodyText().contains("POST RELOAD ZOMBIE"));
+
+    panel.removeListener(&listener);
+}
+
+void testSlice11ConnectionContextSafeguardAndThreadHygiene()
+{
+    std::cout << "[TEST] Slice 1.1: connection wiring, live context sync, BPM safeguard & thread hygiene..." << std::endl;
+
+    AppState appState;
+    PromptPanel panel(appState);
+    panel.setSize(340, 680);
+
+    // 1. PromptPanel::isConnected wiring via AppState::notifyConnectionStatusChanged
+    EXPECT(panel.isBackendConnected() == false);
+    appState.notifyConnectionStatusChanged(true);
+    EXPECT(appState.isServerConnected() == true);
+    EXPECT(panel.isBackendConnected() == true);
+
+    // A newly constructed panel while already connected inherits live connection status
+    {
+        PromptPanel latePanel(appState);
+        EXPECT(latePanel.isBackendConnected() == true);
+    }
+
+    appState.notifyConnectionStatusChanged(false);
+    EXPECT(panel.isBackendConnected() == false);
+
+    // 2. Live Workspace Context Chip Sync (never pinned to stale setSessionContext values)
+    SessionContextSnapshot stale;
+    stale.attached = true;
+    stale.bpm = 90;
+    stale.key = "A minor";
+    stale.genre = "trap_soul";
+    stale.trackNames = { "OldTrack1" };
+    panel.setSessionContext(stale);
+
+    appState.setBPM(116);
+    appState.setKey("D minor");
+    appState.setGenre("soul");
+    auto liveCtx = panel.getSessionContext();
+    EXPECT(liveCtx.bpm == 116);
+    EXPECT(liveCtx.key == "D minor");
+    EXPECT(liveCtx.genre == "soul");
+    EXPECT(panel.getContextChipLabel().contains("116 BPM"));
+    EXPECT(panel.getContextChipLabel().contains("D minor"));
+    EXPECT(panel.getContextChipLabel().contains("4 tracks"));
+
+    // Adding a track to MIXER updates the Context chip live
+    auto mixerNode = appState.getProjectState().getMixerNode();
+    juce::ValueTree extraTrack(Project::IDs::TRACK);
+    extraTrack.setProperty(Project::IDs::index, 4, nullptr);
+    extraTrack.setProperty(Project::IDs::name, "Lead Synth", nullptr);
+    mixerNode.addChild(extraTrack, -1, nullptr);
+    EXPECT(panel.getSessionContext().trackNames.size() == 5);
+    EXPECT(panel.getContextChipLabel().contains("5 tracks"));
+
+    // 3. BPM Change Safeguard Highlight:
+    // Blank project (no generated content) must NOT show divergence warning when changing BPM
+    appState.newProject();
+    appState.setBPM(105);
+    EXPECT(appState.isBpmDivergedFromReference() == false);
+    EXPECT(!panel.getContextChipLabel().contains("(was "));
+
+    // After generation completes at 90 BPM, changing BPM to 87 triggers safeguard highlight + tooltip
+    appState.setKey("C");
+    appState.setBPM(90);
+    appState.notifyGenerationCompleted(juce::File());
+    EXPECT(appState.getReferenceBPM() == 90);
+    EXPECT(appState.isBpmDivergedFromReference() == false);
+
+    appState.setBPM(87);
+    EXPECT(appState.isBpmDivergedFromReference() == true);
+    EXPECT(panel.getContextChipLabel().contains("87 BPM (was 90)"));
+    EXPECT(panel.getContextChipLabel().contains("C"));
+    EXPECT(panel.getContextChipLabel().contains("4 tracks"));
+    EXPECT(panel.getContextChipTooltip().contains("MIDI"));
+    EXPECT(panel.getContextChipTooltip().contains("rendered audio"));
+
+    // Returning BPM to reference clears safeguard automatically
+    appState.setBPM(90);
+    EXPECT(appState.isBpmDivergedFromReference() == false);
+    EXPECT(!panel.getContextChipLabel().contains("(was "));
+
+    // Diverging again and regenerating at new BPM clears safeguard automatically
+    appState.setBPM(87);
+    EXPECT(appState.isBpmDivergedFromReference() == true);
+    appState.setReferenceBPM(87);
+    EXPECT(appState.isBpmDivergedFromReference() == false);
+    EXPECT(!panel.getContextChipLabel().contains("(was "));
+
+    // 4. Thread Hygiene:
+    // + New Thread reuses existing empty thread instead of duplicating empty threads
+    appState.newProject();
+    Project::AgentThreadState ts(appState.getProjectState());
+    const auto initialThreads = ts.listThreads();
+    EXPECT(initialThreads.size() == 1);
+
+    const auto reused1 = panel.createOrReuseNewThread();
+    const auto reused2 = panel.createOrReuseNewThread();
+    EXPECT(reused1 == reused2);
+    EXPECT(ts.listThreads().size() == 1);
+
+    // Cannot delete the sole remaining thread
+    EXPECT(panel.deleteCurrentThread() == false);
+    EXPECT(ts.listThreads().size() == 1);
+
+    // Once active thread has a message, + New Thread creates a distinct 2nd thread
+    EXPECT(panel.selectProviderById("gemini_cli") == true);
+    panel.setAgencyMode(AgencyMode::Auto, true);
+    ts.updateThreadMetadata(reused1, "gemini_cli", AgencyMode::Auto);
+
+    Project::PersistedAgentMessage msg1;
+    msg1.role = "user";
+    msg1.header = "You";
+    msg1.body = "Build a C major Rhodes soul groove";
+    ts.appendMessage(reused1, msg1);
+
+    const auto thread2 = panel.createOrReuseNewThread();
+    EXPECT(thread2 != reused1);
+    EXPECT(ts.listThreads().size() == 2);
+
+    // Configure thread2 with a different provider & agency mode
+    EXPECT(panel.selectProviderById("apollo_local") == true);
+    panel.setAgencyMode(AgencyMode::Ask, true);
+    ts.updateThreadMetadata(thread2, "apollo_local", AgencyMode::Ask);
+
+    // Calling + New Thread again while thread2 is empty reuses thread2 (no 3rd empty thread)
+    const auto reusedThread2 = panel.createOrReuseNewThread();
+    EXPECT(reusedThread2 == thread2);
+    EXPECT(ts.listThreads().size() == 2);
+
+    // Switching back to thread1 restores its saved providerId & agencyMode
+    panel.selectThread(reused1);
+    EXPECT(panel.getActiveThreadId() == reused1);
+    EXPECT(panel.getSelectedProviderId() == "gemini_cli");
+    EXPECT(panel.getAgencyMode() == AgencyMode::Auto);
+
+    // Switching to thread2 restores thread2's saved providerId & agencyMode
+    panel.selectThread(thread2);
+    EXPECT(panel.getActiveThreadId() == thread2);
+    EXPECT(panel.getSelectedProviderId() == "apollo_local");
+    EXPECT(panel.getAgencyMode() == AgencyMode::Ask);
+
+    // Switch back to thread1 and Delete Current Thread -> removes thread1 and switches cleanly to thread2
+    panel.selectThread(reused1);
+    EXPECT(panel.deleteCurrentThread() == true);
+    EXPECT(ts.listThreads().size() == 1);
+    EXPECT(panel.getActiveThreadId() == thread2);
+    EXPECT(panel.getSelectedProviderId() == "apollo_local");
+    EXPECT(panel.getAgencyMode() == AgencyMode::Ask);
+
+    // 5. Regression checks:
+    // (a) Clearing key/genre via newProject() must NEVER leak stale sessionContext ghosts
+    {
+        SessionContextSnapshot ghost;
+        ghost.attached = true;
+        ghost.key = "F# minor";
+        ghost.genre = "trap_soul";
+        ghost.trackNames = { "GhostTrack" };
+        panel.setSessionContext(ghost);
+        appState.newProject();
+        auto freshCtx = panel.getSessionContext();
+        EXPECT(freshCtx.key.isEmpty());
+        EXPECT(freshCtx.genre.isEmpty());
+        EXPECT(!panel.getContextChipLabel().contains("F# minor"));
+
+        // Removing all tracks from MIXER must show 0 tracks rather than falling back to GhostTrack
+        auto mx = appState.getProjectState().getMixerNode();
+        mx.removeAllChildren(nullptr);
+        EXPECT(panel.getSessionContext().trackNames.isEmpty());
+        EXPECT(!panel.getContextChipLabel().contains("1 track"));
+    }
+
+    // (b) Loading an empty .mmg project after a prior generation must reset hasGeneratedContent & referenceBpm
+    {
+        AppState emptySaver;
+        emptySaver.newProject();
+        emptySaver.setBPM(100);
+        auto emptyProjFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                 .getChildFile("apollo_empty_proj_" + juce::Uuid().toString().substring(0, 8) + ".mmg");
+        EXPECT(emptySaver.saveProjectAs(emptyProjFile));
+
+        appState.setBPMAndReference(95);
+        EXPECT(appState.hasGeneratedOrLoadedContent() == true);
+        EXPECT(appState.getReferenceBPM() == 95);
+        EXPECT(appState.isBpmDivergedFromReference() == false);
+
+        EXPECT(appState.loadProject(emptyProjFile));
+        EXPECT(appState.hasGeneratedOrLoadedContent() == false);
+        EXPECT(appState.getReferenceBPM() == 0);
+        appState.setBPM(108);
+        EXPECT(appState.isBpmDivergedFromReference() == false);
+        EXPECT(!panel.getContextChipLabel().contains("(was "));
+
+        emptyProjFile.deleteFile();
+    }
+
+    // (c) Deferred custom providerId on a thread is restored once updateProvidersFromJson arrives
+    {
+        appState.newProject();
+        Project::AgentThreadState tsCustom(appState.getProjectState());
+        const auto tid = panel.getActiveThreadId();
+        tsCustom.updateThreadMetadata(tid, "my_custom_acp", AgencyMode::Auto);
+        panel.reloadThreadsFromProjectState();
+        panel.updateProvidersFromJson(R"({"providers":[{"provider_id":"apollo_local","display_name":"Apollo Local","available":true},{"provider_id":"my_custom_acp","display_name":"My Custom ACP","available":true}]})");
+        EXPECT(panel.getSelectedProviderId() == "my_custom_acp");
+    }
+
+    // (d) Dual-inheriting AppState::Listener + OSCBridge::Listener (like MainComponent) must NOT
+    //     recursively stack-overflow when forwarding onConnectionStatusChanged to AppState
+    {
+        struct DualListenerStub : public AppState::Listener, public OSCBridge::Listener
+        {
+            AppState& state;
+            int callCount = 0;
+            bool notifying = false;
+
+            explicit DualListenerStub(AppState& s) : state(s) { state.addListener(this); }
+            ~DualListenerStub() override { state.removeListener(this); }
+
+            void onConnectionStatusChanged(bool connected) override
+            {
+                if (notifying)
+                    return;
+                juce::ScopedValueSetter<bool> guard(notifying, true);
+                ++callCount;
+                state.notifyConnectionStatusChanged(connected, static_cast<AppState::Listener*>(this));
+            }
+        } dualStub(appState);
+
+        appState.notifyConnectionStatusChanged(false);
+        EXPECT(panel.isBackendConnected() == false);
+
+        const int beforeCalls = dualStub.callCount;
+        // Simulate OSCBridge firing onConnectionStatusChanged(true) on MainComponent
+        static_cast<OSCBridge::Listener*>(&dualStub)->onConnectionStatusChanged(true);
+
+        EXPECT(dualStub.callCount == beforeCalls + 1);
+        EXPECT(appState.isServerConnected() == true);
+        EXPECT(panel.isBackendConnected() == true);
+    }
+
+    // (e) Chat mode Generate clears promptInput cleanly and preserves lastActivePrompt
+    {
+        panel.setPromptText("major Rhodes groove at 96 bpm");
+        EXPECT(panel.getPromptText() == "major Rhodes groove at 96 bpm");
+        panel.triggerGenerateForTesting();
+        EXPECT(panel.getPromptText().isEmpty());
+    }
+}
+} // namespace
+
+int main()
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+
+    testAgentTypesAndMessagesJson();
+    testMmgThreadPersistenceRoundTrip();
+    testPromptPanelStreamingToolPillsAgencyAndMmgReload();
+    testAgencyModesUndoAndThreadIsolation();
+    testOscBridgeAgentChunkReassemblyAndHardening();
+    testPersistedActionCardsRoundTrip();
+    testStopPreventsZombieAndDuplicateCards();
+    testSlice11ConnectionContextSafeguardAndThreadHygiene();
+
+    if (gFailures == 0)
+    {
+        std::cout << "[PASS] All ApolloAgentSlice1Tests passed!" << std::endl;
+        return 0;
+    }
+
+    std::cerr << "[FAIL] ApolloAgentSlice1Tests had " << gFailures << " failure(s)." << std::endl;
+    return 1;
+}

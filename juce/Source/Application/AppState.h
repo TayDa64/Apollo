@@ -40,12 +40,12 @@ struct GenerationState
 /**
     Application state manager with listener pattern for UI updates.
 */
-class AppState
+class AppState : private juce::ValueTree::Listener
 {
 public:
     //==============================================================================
     AppState();
-    ~AppState();
+    ~AppState() override;
     
     //==============================================================================
     /** Listener interface for state change notifications */
@@ -62,6 +62,8 @@ public:
         virtual void onGenerationCompleted(const juce::File& outputFile) { juce::ignoreUnused(outputFile); }
         virtual void onGenerationError(const juce::String& error) { juce::ignoreUnused(error); }
         virtual void onConnectionStatusChanged(bool connected) { juce::ignoreUnused(connected); }
+        virtual void onSessionContextChanged() {}
+        virtual void onTransportBpmChanged(int newBpm) { juce::ignoreUnused(newBpm); }
     };
     
     void addListener(Listener* listener);
@@ -71,9 +73,19 @@ public:
     // Notify listeners
     void notifyGenerationStarted() { listeners.call(&Listener::onGenerationStarted); }
     void notifyGenerationProgress(const GenerationProgress& p) { listeners.call(&Listener::onGenerationProgress, p); }
-    void notifyGenerationCompleted(const juce::File& f) { listeners.call(&Listener::onGenerationCompleted, f); }
+    void notifyGenerationCompleted(const juce::File& f);
     void notifyGenerationError(const juce::String& e) { listeners.call(&Listener::onGenerationError, e); }
-    void notifyConnectionStatusChanged(bool c) { listeners.call(&Listener::onConnectionStatusChanged, c); }
+    void notifyConnectionStatusChanged(bool c, Listener* excludeListener = nullptr)
+    {
+        serverConnected = c;
+        if (excludeListener != nullptr)
+            listeners.callExcluding(excludeListener, &Listener::onConnectionStatusChanged, c);
+        else
+            listeners.call(&Listener::onConnectionStatusChanged, c);
+    }
+    void notifySessionContextChanged() { listeners.call(&Listener::onSessionContextChanged); }
+    void notifyTransportBpmChanged(int newBpm) { listeners.call(&Listener::onTransportBpmChanged, newBpm); }
+    bool isServerConnected() const { return serverConnected; }
     
     //==============================================================================
     // Settings persistence
@@ -113,6 +125,19 @@ public:
     
     juce::String getKey() const;
     void setKey(const juce::String& k);
+
+    juce::String getGenre() const;
+    void setGenre(const juce::String& g);
+    void applyGenerationParameters(int bpm, const juce::String& genre);
+    void syncGenerationFromProjectState();
+
+    // Reference / generated BPM tracking for live tempo-change safeguard highlight
+    int getReferenceBPM() const { return referenceBpm; }
+    void setReferenceBPM(int bpm);
+    void setBPMAndReference(int bpm);
+    void clearReferenceBPM();
+    bool hasGeneratedOrLoadedContent() const;
+    bool isBpmDivergedFromReference() const;
     
     int getDurationBars() const;
     void setDurationBars(int bars);
@@ -173,6 +198,9 @@ private:
     int durationBars = 8;
     int numTakes = 1;
     bool generating = false;
+    bool serverConnected = false;
+    bool hasGeneratedContent = false;
+    int referenceBpm = 0;
     GenerationProgress currentProgress;
     
     // Pending reference from analysis
@@ -181,6 +209,14 @@ private:
     int lastAnalysisBpm = 0;
     juce::String lastAnalysisGenre;
     
+    //==============================================================================
+    // ValueTree::Listener (reactive context sync on track / audio-clip mutations)
+    void valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property) override;
+    void valueTreeChildAdded(juce::ValueTree& parent, juce::ValueTree& child) override;
+    void valueTreeChildRemoved(juce::ValueTree& parent, juce::ValueTree& child, int index) override;
+    void valueTreeChildOrderChanged(juce::ValueTree&, int, int) override {}
+    void valueTreeParentChanged(juce::ValueTree&) override {}
+
     //==============================================================================
     juce::File getSettingsFile() const;
     
