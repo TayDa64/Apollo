@@ -174,6 +174,11 @@ class MusicGenOSCServer:
         self._dispatcher.map(OSCAddresses.AGENT_USAGE_RESET, self._handle_agent_usage_reset)
         self._dispatcher.map(OSCAddresses.AGENT_MEMORY_GET, self._handle_agent_memory_get)
         self._dispatcher.map(OSCAddresses.AGENT_MEMORY_FEEDBACK, self._handle_agent_memory_feedback)
+        self._dispatcher.map(OSCAddresses.AGENT_PROVIDER_PROBE, self._handle_agent_provider_probe)
+        self._dispatcher.map(OSCAddresses.AGENT_PROVIDER_LOGIN, self._handle_agent_provider_login)
+        self._dispatcher.map(OSCAddresses.AGENT_PROVIDER_KEY_SET, self._handle_agent_provider_key_set)
+        self._dispatcher.map(OSCAddresses.AGENT_PROVIDER_KEY_DELETE, self._handle_agent_provider_key_delete)
+        self._dispatcher.map(OSCAddresses.AGENT_REGISTRY_GET, self._handle_agent_registry_get)
         
         # Default handler for unknown messages
         self._dispatcher.set_default_handler(self._handle_unknown)
@@ -2289,16 +2294,32 @@ class MusicGenOSCServer:
     # Producer Agent Bridge Handlers
     # =========================================================================
 
-    def _send_agent_json(self, address: str, payload_obj: Any, max_chunk_bytes: int = 6000) -> None:
+    def _send_agent_json(
+        self,
+        address: str,
+        payload_obj: Any,
+        max_chunk_bytes: int = 6000,
+        direct_threshold_bytes: Optional[int] = None,
+    ) -> None:
         """
         Send a Producer Agent JSON payload safely over UDP.
-        Payloads <= max_chunk_bytes (UTF-8) are sent directly to `address`
-        (100% backward compatible). Larger payloads are split cleanly into
-        UTF-8-safe `/agent/chunk` frames with gentle pacing so Windows' 64 KB
-        UDP socket receive buffer never drops burst packets or hits WinError 10040.
+        Payloads <= direct_threshold_bytes (default 16 KB, well below JUCE's 65,535-byte
+        OSCReceiver buffer) are sent directly to `address` (100% backward compatible).
+        Larger payloads are split cleanly into UTF-8-safe `<= max_chunk_bytes` (6 KB)
+        `/agent/chunk` frames with gentle pacing so Windows' 64 KB UDP socket receive
+        buffer never drops burst packets or hits WinError 10040.
         """
-        payload_str = payload_obj if isinstance(payload_obj, str) else json.dumps(payload_obj)
-        if len(payload_str.encode("utf-8")) <= max_chunk_bytes:
+        payload_str = (
+            payload_obj
+            if isinstance(payload_obj, str)
+            else json.dumps(payload_obj, separators=(",", ":"))
+        )
+        direct_limit = (
+            int(direct_threshold_bytes)
+            if direct_threshold_bytes is not None
+            else (16000 if max_chunk_bytes == 6000 else max_chunk_bytes)
+        )
+        if len(payload_str.encode("utf-8")) <= direct_limit:
             self._send_message(address, payload_str)
             return
 
@@ -2500,6 +2521,11 @@ class MusicGenOSCServer:
                     "thread_id": str(payload.get("thread_id", "default")),
                     "provider_id": str(payload.get("provider_id", "apollo_local")),
                     "provider_name": "Apollo Local",
+                    "actual_provider_id": "apollo_local",
+                    "actual_model_id": "",
+                    "fallback_used": False,
+                    "fallback_reason": str(e),
+                    "auth_methods": [],
                     "reply_text": f"Agent bridge error: {e}",
                     "suggested_prompt": str(payload.get("message", "")),
                     "suggested_action": "none",
@@ -2508,6 +2534,135 @@ class MusicGenOSCServer:
                 self._send_agent_json(OSCAddresses.AGENT_REPLY, fallback)
 
         threading.Thread(target=_worker, name="AgentBridgeTurn", daemon=True).start()
+
+    def _handle_agent_provider_probe(self, address: str, *args):
+        """Probe a single BYOK or ACP provider asynchronously and return normalized diagnostics."""
+        raw_payload = args[0] if args else "{}"
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+        except Exception:
+            payload = {}
+        provider_id = str(payload.get("provider_id", "")).strip()
+
+        def _worker():
+            try:
+                from ..agent_bridge import get_agent_bridge
+
+                bridge = get_agent_bridge()
+                result = bridge.probe_provider(provider_id)
+                self._send_agent_json(
+                    OSCAddresses.AGENT_PROVIDERS_RESPONSE,
+                    {"providers": bridge.list_providers(), "modules": bridge.list_modules().get("modules", [])},
+                )
+                self._send_agent_json(OSCAddresses.AGENT_PROVIDER_PROBE_RESPONSE, result)
+            except Exception as e:
+                self._send_agent_json(
+                    OSCAddresses.AGENT_PROVIDER_PROBE_RESPONSE,
+                    {
+                        "provider_id": provider_id,
+                        "driver_kind": "unknown",
+                        "available": False,
+                        "auth_status": "error",
+                        "status_detail": str(e),
+                        "model_id": "",
+                        "auth_methods": [],
+                        "latency_ms": 0,
+                    },
+                )
+
+        threading.Thread(target=_worker, name="AgentProviderProbe", daemon=True).start()
+
+    def _handle_agent_provider_login(self, address: str, *args):
+        """Run ACP authenticate RPC or launch a non-blocking terminal login window."""
+        raw_payload = args[0] if args else "{}"
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+        except Exception:
+            payload = {}
+        provider_id = str(payload.get("provider_id", "")).strip()
+        method_id = str(payload.get("method_id", "")).strip()
+
+        def _worker():
+            try:
+                from ..agent_bridge import get_agent_bridge
+
+                bridge = get_agent_bridge()
+                result = bridge.login_provider(provider_id, method_id=method_id)
+                self._send_agent_json(OSCAddresses.AGENT_PROVIDER_LOGIN_RESPONSE, result)
+                if result.get("status") == "authenticated":
+                    self._send_agent_json(OSCAddresses.AGENT_SETTINGS_RESPONSE, bridge.get_settings())
+                    self._send_agent_json(
+                        OSCAddresses.AGENT_PROVIDERS_RESPONSE,
+                        {"providers": bridge.list_providers(), "modules": bridge.list_modules().get("modules", [])},
+                    )
+            except Exception as e:
+                self._send_agent_json(
+                    OSCAddresses.AGENT_PROVIDER_LOGIN_RESPONSE,
+                    {
+                        "provider_id": provider_id,
+                        "method_id": method_id,
+                        "status": "error",
+                        "message": str(e),
+                    },
+                )
+
+        threading.Thread(target=_worker, name="AgentProviderLogin", daemon=True).start()
+
+    def _handle_agent_provider_key_set(self, address: str, *args):
+        """Store a BYOK API key securely in OS Credential Manager (never persisted in JSON or echoed)."""
+        raw_payload = args[0] if args else "{}"
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+        except Exception:
+            payload = {}
+        provider_id = str(payload.get("provider_id", "")).strip()
+        api_key = str(payload.get("api_key", "")).strip()
+        try:
+            from ..agent_bridge import get_agent_bridge
+
+            bridge = get_agent_bridge()
+            bridge.set_provider_api_key(provider_id, api_key)
+            self._send_agent_json(OSCAddresses.AGENT_SETTINGS_RESPONSE, bridge.get_settings())
+            self._send_agent_json(
+                OSCAddresses.AGENT_PROVIDERS_RESPONSE,
+                {"providers": bridge.list_providers(), "modules": bridge.list_modules().get("modules", [])},
+            )
+        except Exception as e:
+            self._send_agent_json(OSCAddresses.AGENT_SETTINGS_RESPONSE, {"error": str(e)})
+
+    def _handle_agent_provider_key_delete(self, address: str, *args):
+        """Delete a BYOK API key from OS Credential Manager and refresh settings & providers."""
+        raw_payload = args[0] if args else "{}"
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else {}
+        except Exception:
+            payload = {}
+        provider_id = str(payload.get("provider_id", "")).strip()
+        try:
+            from ..agent_bridge import get_agent_bridge
+
+            bridge = get_agent_bridge()
+            bridge.delete_provider_api_key(provider_id)
+            self._send_agent_json(OSCAddresses.AGENT_SETTINGS_RESPONSE, bridge.get_settings())
+            self._send_agent_json(
+                OSCAddresses.AGENT_PROVIDERS_RESPONSE,
+                {"providers": bridge.list_providers(), "modules": bridge.list_modules().get("modules", [])},
+            )
+        except Exception as e:
+            self._send_agent_json(OSCAddresses.AGENT_SETTINGS_RESPONSE, {"error": str(e)})
+
+    def _handle_agent_registry_get(self, address: str, *args):
+        """Return the Zed-style ACP CLI & BYOK provider registry catalog."""
+        try:
+            from ..agent_bridge import get_agent_bridge
+
+            bridge = get_agent_bridge()
+            self._send_agent_json(OSCAddresses.AGENT_REGISTRY_RESPONSE, bridge.get_provider_registry())
+        except Exception as e:
+            self._send_agent_json(
+                OSCAddresses.AGENT_REGISTRY_RESPONSE,
+                {"schema_version": 1, "entries": [], "error": str(e)},
+            )
     
     # =========================================================================
     # Utilities

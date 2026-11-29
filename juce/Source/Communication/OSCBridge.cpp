@@ -376,6 +376,41 @@ void OSCBridge::sendAgentMemoryFeedback(const juce::String& feedbackJson)
     sendMessage(OSCAddresses::agentMemoryFeedback, feedbackJson.isNotEmpty() ? feedbackJson : "{}");
 }
 
+void OSCBridge::sendAgentProviderProbe(const juce::String& providerId)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("provider_id", providerId);
+    sendMessage(OSCAddresses::agentProviderProbe, juce::JSON::toString(juce::var(obj.get()), true));
+}
+
+void OSCBridge::sendAgentProviderLogin(const juce::String& providerId, const juce::String& methodId)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("provider_id", providerId);
+    obj->setProperty("method_id", methodId);
+    sendMessage(OSCAddresses::agentProviderLogin, juce::JSON::toString(juce::var(obj.get()), true));
+}
+
+void OSCBridge::sendAgentProviderKeySet(const juce::String& providerId, const juce::String& apiKey)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("provider_id", providerId);
+    obj->setProperty("api_key", apiKey);
+    sendMessage(OSCAddresses::agentProviderKeySet, juce::JSON::toString(juce::var(obj.get()), true));
+}
+
+void OSCBridge::sendAgentProviderKeyDelete(const juce::String& providerId)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("provider_id", providerId);
+    sendMessage(OSCAddresses::agentProviderKeyDelete, juce::JSON::toString(juce::var(obj.get()), true));
+}
+
+void OSCBridge::sendAgentRegistryGet()
+{
+    sendMessage(OSCAddresses::agentRegistryGet, "{}");
+}
+
 //==============================================================================
 void OSCBridge::addListener(Listener* listener)
 {
@@ -438,6 +473,12 @@ void OSCBridge::oscMessageReceived(const juce::OSCMessage& message)
         handleAgentUsage(message);
     else if (address == OSCAddresses::agentMemoryResponse)
         handleAgentMemory(message);
+    else if (address == OSCAddresses::agentProviderProbeResponse)
+        handleAgentProviderProbe(message);
+    else if (address == OSCAddresses::agentProviderLoginResponse)
+        handleAgentProviderLogin(message);
+    else if (address == OSCAddresses::agentRegistryResponse)
+        handleAgentRegistry(message);
     else if (address == OSCAddresses::agentChunk)
         handleAgentChunk(message);
     else
@@ -870,6 +911,42 @@ void OSCBridge::handleAgentMemory(const juce::OSCMessage& message)
     });
 }
 
+void OSCBridge::handleAgentProviderProbe(const juce::OSCMessage& message)
+{
+    if (message.isEmpty() || !message[0].isString())
+        return;
+
+    auto jsonStr = message[0].getString();
+    listeners.call([&](Listener& l)
+    {
+        l.onAgentProviderProbeReceived(jsonStr);
+    });
+}
+
+void OSCBridge::handleAgentProviderLogin(const juce::OSCMessage& message)
+{
+    if (message.isEmpty() || !message[0].isString())
+        return;
+
+    auto jsonStr = message[0].getString();
+    listeners.call([&](Listener& l)
+    {
+        l.onAgentProviderLoginReceived(jsonStr);
+    });
+}
+
+void OSCBridge::handleAgentRegistry(const juce::OSCMessage& message)
+{
+    if (message.isEmpty() || !message[0].isString())
+        return;
+
+    auto jsonStr = message[0].getString();
+    listeners.call([&](Listener& l)
+    {
+        l.onAgentRegistryReceived(jsonStr);
+    });
+}
+
 void OSCBridge::dispatchAgentJsonPayload(const juce::String& targetAddress, const juce::String& jsonStr)
 {
     if (targetAddress == OSCAddresses::agentStream)
@@ -898,6 +975,18 @@ void OSCBridge::dispatchAgentJsonPayload(const juce::String& targetAddress, cons
     {
         listeners.call([&](Listener& l) { l.onAgentMemoryReceived(jsonStr); });
     }
+    else if (targetAddress == OSCAddresses::agentProviderProbeResponse)
+    {
+        listeners.call([&](Listener& l) { l.onAgentProviderProbeReceived(jsonStr); });
+    }
+    else if (targetAddress == OSCAddresses::agentProviderLoginResponse)
+    {
+        listeners.call([&](Listener& l) { l.onAgentProviderLoginReceived(jsonStr); });
+    }
+    else if (targetAddress == OSCAddresses::agentRegistryResponse)
+    {
+        listeners.call([&](Listener& l) { l.onAgentRegistryReceived(jsonStr); });
+    }
 }
 
 bool OSCBridge::isSupportedAgentChunkTarget(const juce::String& targetAddress)
@@ -907,7 +996,10 @@ bool OSCBridge::isSupportedAgentChunkTarget(const juce::String& targetAddress)
         || targetAddress == OSCAddresses::agentProvidersResponse
         || targetAddress == OSCAddresses::agentSettingsResponse
         || targetAddress == OSCAddresses::agentUsageResponse
-        || targetAddress == OSCAddresses::agentMemoryResponse;
+        || targetAddress == OSCAddresses::agentMemoryResponse
+        || targetAddress == OSCAddresses::agentProviderProbeResponse
+        || targetAddress == OSCAddresses::agentProviderLoginResponse
+        || targetAddress == OSCAddresses::agentRegistryResponse;
 }
 
 int64_t OSCBridge::getChunkNowMs() const

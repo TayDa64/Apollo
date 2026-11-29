@@ -1337,6 +1337,477 @@ void testSlice11ConnectionContextSafeguardAndThreadHygiene()
         EXPECT(panel.getPromptText().isEmpty());
     }
 }
+
+void testP1ProvidersFallbackChunkingAndSettings()
+{
+    std::cout << "[TEST] P1 Providers: fallback attribution, picker sync, Sign In, chunking & Setup UI..." << std::endl;
+
+    // 1. AgentChatReply JSON parsing of P1 additive fields (fallback + auth_methods)
+    {
+        const juce::String p1ReplyJson = R"json({
+            "request_id": "req-p1-fallback-1",
+            "thread_id": "default",
+            "provider_id": "gemini_cli",
+            "provider_name": "Gemini CLI (ACP)",
+            "actual_provider_id": "apollo_local",
+            "actual_model_id": "apollo_local_fallback",
+            "fallback_used": true,
+            "fallback_reason": "Gemini CLI requires login",
+            "status": "auth_required",
+            "reply_text": "Gemini CLI needs authentication. Apollo Local prepared a draft below.",
+            "suggested_prompt": "warm neo-soul rhodes groove at 88 bpm",
+            "suggested_bpm": 88,
+            "auth_methods": [
+                {
+                    "id": "oauth_browser",
+                    "name": "Sign in with Google",
+                    "description": "Authenticate Gemini CLI via browser OAuth",
+                    "kind": "terminal",
+                    "command": "gemini",
+                    "args": ["auth", "login"]
+                }
+            ]
+        })json";
+
+        auto parsed = AgentChatReply::fromJson(p1ReplyJson);
+        EXPECT(parsed.providerId == "gemini_cli");
+        EXPECT(parsed.actualProviderId == "apollo_local");
+        EXPECT(parsed.actualModelId == "apollo_local_fallback");
+        EXPECT(parsed.fallbackUsed == true);
+        EXPECT(parsed.fallbackReason == "Gemini CLI requires login");
+        EXPECT(parsed.status == "auth_required");
+        EXPECT(parsed.authMethods.size() == 1);
+        EXPECT(parsed.authMethods[0].id == "oauth_browser");
+        EXPECT(parsed.authMethods[0].name == "Sign in with Google");
+        EXPECT(parsed.authMethods[0].kind == "terminal");
+        EXPECT(parsed.authMethods[0].command == "gemini");
+        EXPECT(parsed.authMethods[0].args.size() == 2);
+        EXPECT(parsed.authMethods[0].args[0] == "auth");
+        EXPECT(parsed.authMethods[0].args[1] == "login");
+    }
+
+    // 2. PromptPanel provider suffixes, fallback attribution, picker auto-sync & Sign In button
+    {
+        AppState appState;
+        PromptPanel panel(appState);
+        panel.setSize(360, 680);
+
+        struct P1ProbeListener : public PromptPanel::Listener
+        {
+            int loginCount = 0;
+            juce::String lastLoginProvider;
+            juce::String lastLoginMethod;
+            int generateCount = 0;
+
+            void generateRequested(const juce::String&) override { ++generateCount; }
+            void cancelRequested() override {}
+            void analyzeFileRequested(const juce::File&) override {}
+            void analyzeUrlRequested(const juce::String&) override {}
+            void agentProviderLoginRequested(const juce::String& providerId, const juce::String& methodId) override
+            {
+                ++loginCount;
+                lastLoginProvider = providerId;
+                lastLoginMethod = methodId;
+            }
+        } listener;
+        panel.addListener(&listener);
+
+        const juce::String providersJson = R"json({
+            "providers": [
+                {"provider_id": "apollo_local", "display_name": "Apollo Local", "driver_kind": "apollo_local", "available": true, "auth_status": "ready"},
+                {"provider_id": "gemini_api", "display_name": "Gemini AI Studio", "driver_kind": "byok_http", "available": false, "auth_status": "missing_key", "requires_api_key": true, "has_api_key": false},
+                {"provider_id": "gemini_cli", "display_name": "Gemini CLI (ACP)", "driver_kind": "acp_stdio", "available": false, "auth_status": "auth_required"},
+                {"provider_id": "claude_sdk", "display_name": "Claude Code (ACP)", "driver_kind": "acp_stdio", "available": false, "auth_status": "not_installed"}
+            ]
+        })json";
+        panel.updateProvidersFromJson(providersJson);
+
+        EXPECT(panel.getProviderDisplayLabel("apollo_local") == "Apollo Local");
+        EXPECT(panel.getProviderDisplayLabel("gemini_api").contains("[BYOK Key Needed]"));
+        EXPECT(panel.getProviderDisplayLabel("gemini_cli").contains("[Sign In]"));
+        EXPECT(panel.getProviderDisplayLabel("claude_sdk").contains("[Setup]"));
+
+        // User selects gemini_cli and receives an auth_required fallback handled by apollo_local
+        EXPECT(panel.selectProviderById("gemini_cli") == true);
+        EXPECT(panel.getSelectedProviderId() == "gemini_cli");
+
+        AgentChatReply authFallback;
+        authFallback.requestId = "req-auth-fb-1";
+        authFallback.threadId = panel.getActiveThreadId();
+        authFallback.providerId = "gemini_cli";
+        authFallback.providerName = "Gemini CLI (ACP)";
+        authFallback.actualProviderId = "apollo_local";
+        authFallback.actualModelId = "apollo_local_fallback";
+        authFallback.fallbackUsed = true;
+        authFallback.fallbackReason = "ACP sign-in required";
+        authFallback.status = "auth_required";
+        authFallback.replyText = "Gemini CLI requires login. Handled locally.";
+        authFallback.suggestedPrompt = "lofi rhodes beat at 86 bpm";
+        AuthMethodInfo m;
+        m.id = "oauth_browser";
+        m.name = "Browser OAuth";
+        m.kind = "terminal";
+        authFallback.authMethods.push_back(m);
+
+        panel.appendAgentReply(authFallback);
+
+        // Picker auto-synced to actual_provider_id (apollo_local)
+        EXPECT(panel.getSelectedProviderId() == "apollo_local");
+
+        // Header unambiguously attributes fallback
+        const auto header = panel.getLastCardHeaderText();
+        EXPECT(header == "Gemini CLI (ACP) [Auth Required -> Handled by Apollo Local]");
+
+        // Inline Sign In & Open Setup buttons wired cleanly
+        EXPECT(panel.getLastCardPrimaryActionLabel() == "Sign In");
+        EXPECT(panel.getLastCardSecondaryActionLabel() == "Open Setup");
+        EXPECT(panel.getLastCardTertiaryActionLabel() == "Generate This");
+
+        panel.triggerLastCardPrimaryAction();
+        EXPECT(listener.loginCount == 1);
+        EXPECT(listener.lastLoginProvider == "gemini_cli");
+        EXPECT(listener.lastLoginMethod == "oauth_browser");
+
+        panel.removeListener(&listener);
+    }
+
+    // 3. OSCBridge /agent/chunk reassembly for P1 probe, login, and registry responses
+    {
+        OSCBridge bridge(0, 0, "127.0.0.1");
+
+        struct P1OscListener : public OSCBridge::Listener
+        {
+            int probeCount = 0;
+            juce::String lastProbeJson;
+            int loginCount = 0;
+            juce::String lastLoginJson;
+            int registryCount = 0;
+            juce::String lastRegistryJson;
+
+            void onAgentProviderProbeReceived(const juce::String& json) override
+            {
+                ++probeCount;
+                lastProbeJson = json;
+            }
+            void onAgentProviderLoginReceived(const juce::String& json) override
+            {
+                ++loginCount;
+                lastLoginJson = json;
+            }
+            void onAgentRegistryReceived(const juce::String& json) override
+            {
+                ++registryCount;
+                lastRegistryJson = json;
+            }
+        } listener;
+        bridge.addListener(&listener);
+
+        auto sendTwoChunks = [&](const juce::String& targetAddr, const juce::String& txId, const juce::String& fullPayload)
+        {
+            const int mid = fullPayload.length() / 2;
+            juce::OSCMessage m1(OSCAddresses::agentChunk);
+            m1.addString(targetAddr);
+            m1.addString(txId);
+            m1.addInt32(1);
+            m1.addInt32(2);
+            m1.addString(fullPayload.substring(mid));
+            bridge.processIncomingOscMessage(m1);
+
+            juce::OSCMessage m0(OSCAddresses::agentChunk);
+            m0.addString(targetAddr);
+            m0.addString(txId);
+            m0.addInt32(0);
+            m0.addInt32(2);
+            m0.addString(fullPayload.substring(0, mid));
+            bridge.processIncomingOscMessage(m0);
+        };
+
+        const juce::String probeJson = R"json({"provider_id":"gemini_cli","driver_kind":"acp_stdio","available":true,"auth_status":"ready","status_detail":"Authenticated","model_id":"gemini-2.5-pro","auth_methods":[],"latency_ms":142})json";
+        const juce::String loginJson = R"json({"provider_id":"gemini_cli","method_id":"oauth_browser","status":"launched_terminal","message":"Opened terminal to complete sign-in."})json";
+        const juce::String registryJson = R"json({"schema_version":1,"entries":[{"registry_id":"gemini_cli","display_name":"Gemini CLI","driver_kind":"acp_stdio","provider_preset":"","command":"gemini","args":["--experimental-acp"],"base_url":"","default_model":"","auth_hint":"Sign in with Google","description":"Google Gemini ACP CLI","installed":true},{"registry_id":"remote_gemma","display_name":"Remote Gemma 26B","driver_kind":"byok_http","provider_preset":"openai_compatible","command":"","args":[],"base_url":"http://127.0.0.1:8080/v1","default_model":"gemma-4-26b-it","auth_hint":"Optional bearer key","description":"OpenAI-compatible remote Gemma endpoint","installed":false}]})json";
+
+        sendTwoChunks(OSCAddresses::agentProviderProbeResponse, "tx_p1_probe", probeJson);
+        sendTwoChunks(OSCAddresses::agentProviderLoginResponse, "tx_p1_login", loginJson);
+        sendTwoChunks(OSCAddresses::agentRegistryResponse, "tx_p1_registry", registryJson);
+
+        EXPECT(listener.probeCount == 1);
+        EXPECT(listener.lastProbeJson == probeJson);
+        EXPECT(listener.loginCount == 1);
+        EXPECT(listener.lastLoginJson == loginJson);
+        EXPECT(listener.registryCount == 1);
+        EXPECT(listener.lastRegistryJson == registryJson);
+        EXPECT(bridge.getPendingAgentChunkTransferCount() == 0);
+
+        bridge.removeListener(&listener);
+    }
+
+    // 4. AgentSettingsContent consumes P1 provider_instances, registry, probe & login JSON cleanly
+    {
+        AgentSettingsContent settingsUi;
+        settingsUi.setSize(680, 560);
+        EXPECT(settingsUi.getTabCount() == 5);
+
+        const juce::String settingsJson = R"json({
+            "provider_instances": [
+                {"provider_id": "apollo_local", "display_name": "Apollo Local", "driver_kind": "apollo_local", "auth_status": "ready", "enabled": true, "custom": false},
+                {"provider_id": "gemini_api", "display_name": "Gemini AI Studio", "driver_kind": "byok_http", "provider_preset": "gemini_api", "auth_status": "ready", "requires_api_key": true, "has_api_key": true, "base_url": "https://generativelanguage.googleapis.com/v1beta", "model_id": "gemini-2.5-flash", "enabled": true, "custom": false},
+                {"provider_id": "remote_gemma", "display_name": "Remote Gemma 26B", "driver_kind": "byok_http", "provider_preset": "openai_compatible", "auth_status": "missing_key", "requires_api_key": false, "has_api_key": false, "base_url": "http://127.0.0.1:8080/v1", "model_id": "gemma-4-26b-it", "enabled": true, "custom": true},
+                {"provider_id": "gemini_cli", "display_name": "Gemini CLI (ACP)", "driver_kind": "acp_stdio", "command": "gemini", "args": ["--experimental-acp"], "auth_status": "auth_required", "enabled": true, "custom": false, "auth_methods": [{"id": "oauth_browser", "name": "Browser OAuth", "kind": "terminal"}]}
+            ],
+            "skills": [],
+            "knowledgebases": [],
+            "tools": [{"tool_id": "t1", "name": "Prompt Parser", "enabled": true, "permission_policy": "allow"}],
+            "telemetry": {"usage_tracking_local_enabled": true, "external_telemetry_opt_in": false},
+            "progressive_learning_enabled": true
+        })json";
+        settingsUi.updateSettingsJson(settingsJson);
+        EXPECT(settingsUi.getByokRowCount() == 2);
+        EXPECT(settingsUi.getAcpRowCount() == 1);
+
+        const juce::String registryJson = R"json({
+            "schema_version": 1,
+            "entries": [
+                {"registry_id": "gemini_cli", "display_name": "Gemini CLI", "driver_kind": "acp_stdio", "provider_preset": "", "command": "gemini", "args": ["--experimental-acp"], "base_url": "", "default_model": "", "auth_hint": "OAuth", "description": "Gemini ACP", "installed": true},
+                {"registry_id": "openai_api", "display_name": "OpenAI", "driver_kind": "byok_http", "provider_preset": "openai_api", "command": "", "args": [], "base_url": "https://api.openai.com/v1", "default_model": "gpt-4o-mini", "auth_hint": "API Key", "description": "OpenAI BYOK", "installed": false}
+            ]
+        })json";
+        settingsUi.updateRegistryJson(registryJson);
+        EXPECT(settingsUi.getRegistryEntryCount() == 2);
+
+        settingsUi.updateProbeResultJson(R"json({"provider_id":"gemini_api","driver_kind":"byok_http","available":true,"auth_status":"ready","status_detail":"Connected to Gemini AI Studio","model_id":"gemini-2.5-flash","auth_methods":[],"latency_ms":95})json");
+        EXPECT(settingsUi.getFeedbackBannerText().contains("gemini_api"));
+        EXPECT(settingsUi.getFeedbackBannerText().contains("ready"));
+        EXPECT(settingsUi.getFeedbackBannerText().contains("95ms"));
+
+        settingsUi.updateLoginResultJson(R"json({"provider_id":"gemini_cli","method_id":"oauth_browser","status":"launched_terminal","message":"Terminal opened for Gemini sign-in"})json");
+        EXPECT(settingsUi.getFeedbackBannerText().contains("gemini_cli"));
+        EXPECT(settingsUi.getFeedbackBannerText().contains("launched_terminal"));
+        EXPECT(settingsUi.getFeedbackBannerText().contains("Terminal opened"));
+    }
+}
+
+void testP1HardeningDebounceConnectingAndFallbackReason()
+{
+    std::cout << "[TEST] P1 Hardening: Connecting placeholder, Stop cancel, fallbackReason & Sign In/Test debounce..." << std::endl;
+
+    // 1. PromptPanel "Connecting to <Provider>...", immediate Stop cancel, fallbackReason & Sign In debounce
+    {
+        AppState appState;
+        appState.notifyConnectionStatusChanged(true);
+        PromptPanel panel(appState);
+        panel.setSize(360, 680);
+
+        struct HardeningListener : public PromptPanel::Listener
+        {
+            int chatCount = 0;
+            int cancelCount = 0;
+            juce::String lastCancelReqId;
+            int loginCount = 0;
+
+            void generateRequested(const juce::String&) override {}
+            void cancelRequested() override {}
+            void analyzeFileRequested(const juce::File&) override {}
+            void analyzeUrlRequested(const juce::String&) override {}
+            void agentChatRequested(const AgentChatRequest&) override { ++chatCount; }
+            void agentCancelRequested(const juce::String& reqId) override
+            {
+                ++cancelCount;
+                lastCancelReqId = reqId;
+            }
+            void agentProviderLoginRequested(const juce::String&, const juce::String&) override { ++loginCount; }
+        } listener;
+        panel.addListener(&listener);
+
+        panel.updateProvidersFromJson(R"json({
+            "providers": [
+                {"provider_id": "apollo_local", "display_name": "Apollo Local", "driver_kind": "apollo_local", "available": true, "auth_status": "ready"},
+                {"provider_id": "gemini_cli", "display_name": "Gemini CLI (ACP)", "driver_kind": "acp_stdio", "available": true, "auth_status": "ready"}
+            ]
+        })json");
+        EXPECT(panel.selectProviderById("gemini_cli") == true);
+
+        // Start a chat turn -> placeholder card immediately displays "Connecting to Gemini CLI (ACP)..."
+        panel.setPromptText("Write a 96 BPM neo-soul chord progression");
+        panel.triggerAskAgentForTesting();
+        EXPECT(listener.chatCount == 1);
+        EXPECT(panel.isAgentStreamActive() == true);
+        EXPECT(panel.getLastCardBodyText() == "Connecting to Gemini CLI (ACP)...");
+
+        // User clicks Stop immediately while ACP is still connecting -> cancels cleanly
+        EXPECT(panel.stopActiveAgentStream() == true);
+        EXPECT(panel.isAgentStreamActive() == false);
+        EXPECT(listener.cancelCount == 1);
+        EXPECT(listener.lastCancelReqId.isNotEmpty());
+        EXPECT(panel.getLastCardBodyText().contains("[Cancelled]"));
+
+        // Fallback reply renders fallbackReason clearly alongside [Auth Required -> Handled by Apollo Local]
+        EXPECT(panel.selectProviderById("gemini_cli") == true);
+        AgentChatReply fbReply;
+        fbReply.requestId = "req-hardening-fb-1";
+        fbReply.threadId = panel.getActiveThreadId();
+        fbReply.providerId = "gemini_cli";
+        fbReply.providerName = "Gemini CLI (ACP)";
+        fbReply.actualProviderId = "apollo_local";
+        fbReply.actualModelId = "apollo_local_fallback";
+        fbReply.fallbackUsed = true;
+        fbReply.fallbackReason = "GOOGLE_CLOUD_PROJECT not configured";
+        fbReply.status = "auth_required";
+        fbReply.replyText = "Gemini CLI timed out during auth. Apollo Local answered instead.";
+        fbReply.suggestedPrompt = "neo-soul rhodes groove at 96 bpm";
+        AuthMethodInfo authMethod;
+        authMethod.id = "oauth_browser";
+        authMethod.name = "Browser OAuth";
+        authMethod.kind = "terminal";
+        fbReply.authMethods.push_back(authMethod);
+
+        panel.appendAgentReply(fbReply);
+        EXPECT(panel.getSelectedProviderId() == "apollo_local");
+        EXPECT(panel.getLastCardHeaderText() == "Gemini CLI (ACP) [Auth Required -> Handled by Apollo Local]");
+        EXPECT(panel.getLastCardBodyText().contains("GOOGLE_CLOUD_PROJECT not configured"));
+        EXPECT(panel.getLastCardBodyText().contains("[Fallback Reason: GOOGLE_CLOUD_PROJECT not configured]"));
+        EXPECT(panel.getLastCardPrimaryActionLabel() == "Sign In");
+        EXPECT(panel.getLastCardSecondaryActionLabel() == "Open Setup");
+
+        // Rapid double-click on inline Sign In is debounced until login response clears it
+        panel.triggerLastCardPrimaryAction();
+        panel.triggerLastCardPrimaryAction();
+        EXPECT(listener.loginCount == 1);
+        panel.updateAgentProviderLoginFromJson(R"json({"provider_id":"gemini_cli","method_id":"oauth_browser","status":"launched_terminal","message":"Opened terminal."})json");
+        panel.triggerLastCardPrimaryAction();
+        EXPECT(listener.loginCount == 2);
+
+        panel.removeListener(&listener);
+    }
+
+    // 2. AgentSettingsContent Sign In ("Opening...") & Test ("Testing...") in-flight debounce + re-enable
+    {
+        AgentSettingsContent settingsUi;
+        settingsUi.setSize(680, 560);
+
+        int loginCalls = 0;
+        int probeCalls = 0;
+        settingsUi.onLoginProvider = [&loginCalls](const juce::String&, const juce::String&) { ++loginCalls; };
+        settingsUi.onProbeProvider = [&probeCalls](const juce::String&) { ++probeCalls; };
+
+        const juce::String settingsJson = R"json({
+            "provider_instances": [
+                {"provider_id": "gemini_api", "display_name": "Gemini AI Studio", "driver_kind": "byok_http", "provider_preset": "gemini_api", "auth_status": "ready", "requires_api_key": true, "has_api_key": true, "model_id": "gemini-2.5-flash", "enabled": true, "custom": false},
+                {"provider_id": "gemini_cli", "display_name": "Gemini CLI (ACP)", "driver_kind": "acp_stdio", "command": "gemini", "args": ["--acp", "-e", "none"], "auth_status": "auth_required", "enabled": true, "custom": false, "auth_methods": [{"id": "oauth_browser", "name": "Browser OAuth", "kind": "terminal"}]}
+            ],
+            "skills": [],
+            "knowledgebases": [],
+            "tools": [],
+            "telemetry": {"usage_tracking_local_enabled": true, "external_telemetry_opt_in": false},
+            "progressive_learning_enabled": true
+        })json";
+        settingsUi.updateSettingsJson(settingsJson);
+
+        // Initial button labels
+        EXPECT(settingsUi.getProviderLoginButtonLabel("gemini_cli") == "Sign In");
+        EXPECT(settingsUi.getProviderTestButtonLabel("gemini_api") == "Test");
+        EXPECT(settingsUi.isProviderLoginInFlight("gemini_cli") == false);
+        EXPECT(settingsUi.isProviderProbeInFlight("gemini_api") == false);
+
+        // First Sign In triggers callback & transitions to "Opening..." (debouncing duplicate clicks)
+        EXPECT(settingsUi.triggerProviderLoginForTesting("gemini_cli") == true);
+        EXPECT(loginCalls == 1);
+        EXPECT(settingsUi.isProviderLoginInFlight("gemini_cli") == true);
+        EXPECT(settingsUi.getProviderLoginButtonLabel("gemini_cli") == "Opening...");
+
+        // Duplicate click while in-flight is rejected (no second terminal!)
+        EXPECT(settingsUi.triggerProviderLoginForTesting("gemini_cli") == false);
+        EXPECT(loginCalls == 1);
+
+        // Background settings refresh while in-flight preserves disabled "Opening..." state
+        settingsUi.updateSettingsJson(settingsJson);
+        EXPECT(settingsUi.isProviderLoginInFlight("gemini_cli") == true);
+        EXPECT(settingsUi.getProviderLoginButtonLabel("gemini_cli") == "Opening...");
+
+        // Login result re-enables Sign In and updates feedback banner
+        settingsUi.updateLoginResultJson(R"json({"provider_id":"gemini_cli","method_id":"oauth_browser","status":"launched_terminal","message":"Sign-in terminal opened."})json");
+        EXPECT(settingsUi.isProviderLoginInFlight("gemini_cli") == false);
+        EXPECT(settingsUi.getProviderLoginButtonLabel("gemini_cli") == "Sign In");
+        EXPECT(settingsUi.getFeedbackBannerText().contains("Sign-in terminal opened."));
+
+        // Same per-action debounce for Test ("Testing...") on BYOK & ACP
+        EXPECT(settingsUi.triggerProviderProbeForTesting("gemini_api") == true);
+        EXPECT(probeCalls == 1);
+        EXPECT(settingsUi.isProviderProbeInFlight("gemini_api") == true);
+        EXPECT(settingsUi.getProviderTestButtonLabel("gemini_api") == "Testing...");
+        EXPECT(settingsUi.triggerProviderProbeForTesting("gemini_api") == false);
+        EXPECT(probeCalls == 1);
+
+        settingsUi.updateProbeResultJson(R"json({"provider_id":"gemini_api","driver_kind":"byok_http","available":true,"auth_status":"ready","status_detail":"API reachable","model_id":"gemini-2.5-flash","auth_methods":[],"latency_ms":84})json");
+        EXPECT(settingsUi.isProviderProbeInFlight("gemini_api") == false);
+        EXPECT(settingsUi.getProviderTestButtonLabel("gemini_api") == "Test");
+        EXPECT(settingsUi.getFeedbackBannerText().contains("API reachable"));
+    }
+
+    // 3. Antigravity CLI (antigravity_cli) first-class default selection, auth_required fallback & Sign In trigger
+    {
+        AppState appState;
+        PromptPanel panel(appState);
+        panel.setSize(360, 680);
+
+        struct AgyLoginListener : public PromptPanel::Listener
+        {
+            int loginCount = 0;
+            juce::String lastProviderId;
+            juce::String lastMethodId;
+
+            void generateRequested(const juce::String&) override {}
+            void cancelRequested() override {}
+            void analyzeFileRequested(const juce::File&) override {}
+            void analyzeUrlRequested(const juce::String&) override {}
+            void agentProviderLoginRequested(const juce::String& providerId, const juce::String& methodId) override
+            {
+                ++loginCount;
+                lastProviderId = providerId;
+                lastMethodId = methodId;
+            }
+        } agyListener;
+        panel.addListener(&agyListener);
+
+        // Built-in default includes antigravity_cli out of the box before backend provider list arrives
+        EXPECT(panel.selectProviderById("antigravity_cli") == true);
+        EXPECT(panel.getSelectedProviderId() == "antigravity_cli");
+        EXPECT(panel.getProviderDisplayLabel("antigravity_cli") == "Antigravity ACP");
+
+        AgentChatReply agyAuthFallback;
+        agyAuthFallback.requestId = "req-agy-auth-1";
+        agyAuthFallback.threadId = panel.getActiveThreadId();
+        agyAuthFallback.providerId = "antigravity_cli";
+        agyAuthFallback.providerName = "Antigravity CLI (ACP)";
+        agyAuthFallback.actualProviderId = "apollo_local";
+        agyAuthFallback.actualModelId = "apollo_local_fallback";
+        agyAuthFallback.fallbackUsed = true;
+        agyAuthFallback.fallbackReason = "Run agy acp --login to sign in";
+        agyAuthFallback.status = "auth_required";
+        agyAuthFallback.replyText = "Antigravity CLI requires login. Handled locally.";
+        agyAuthFallback.suggestedPrompt = "warm rhodes jazz beat at 96 bpm";
+        AuthMethodInfo agyMethod;
+        agyMethod.id = "agy_terminal_login";
+        agyMethod.name = "Antigravity CLI Login";
+        agyMethod.kind = "terminal";
+        agyMethod.command = "agy";
+        agyMethod.args = { "acp", "--login" };
+        agyAuthFallback.authMethods.push_back(agyMethod);
+
+        panel.appendAgentReply(agyAuthFallback);
+
+        EXPECT(panel.getSelectedProviderId() == "apollo_local");
+        EXPECT(panel.getLastCardHeaderText() == "Antigravity CLI (ACP) [Auth Required -> Handled by Apollo Local]");
+        EXPECT(panel.getLastCardBodyText().contains("Run agy acp --login to sign in"));
+        EXPECT(panel.getLastCardPrimaryActionLabel() == "Sign In");
+
+        panel.triggerLastCardPrimaryAction();
+        EXPECT(agyListener.loginCount == 1);
+        EXPECT(agyListener.lastProviderId == "antigravity_cli");
+        EXPECT(agyListener.lastMethodId == "agy_terminal_login");
+
+        panel.removeListener(&agyListener);
+    }
+}
 } // namespace
 
 int main()
@@ -1351,6 +1822,8 @@ int main()
     testPersistedActionCardsRoundTrip();
     testStopPreventsZombieAndDuplicateCards();
     testSlice11ConnectionContextSafeguardAndThreadHygiene();
+    testP1ProvidersFallbackChunkingAndSettings();
+    testP1HardeningDebounceConnectingAndFallbackReason();
 
     if (gFailures == 0)
     {

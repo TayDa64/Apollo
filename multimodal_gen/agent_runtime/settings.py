@@ -17,6 +17,7 @@ import threading
 from typing import Any, Dict, List, Optional
 
 from .contracts import AGENT_RUNTIME_SCHEMA_VERSION, AgencyMode
+from .secrets import strip_secret_fields
 
 
 def resolve_agent_config_dir(override_dir: Optional[Path] = None) -> Path:
@@ -144,6 +145,22 @@ class ToolSetting:
         )
 
 
+def _clean_env_overrides(raw: Any) -> Dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for k, v in raw.items():
+        key = str(k or "").strip()
+        if not key:
+            continue
+        # Never persist obvious raw API key env overrides in settings JSON
+        low = key.lower()
+        if any(tok in low for tok in ("api_key", "apikey", "secret", "token", "password")):
+            continue
+        out[key] = str(v if v is not None else "")
+    return out
+
+
 @dataclass
 class AcpHostConfig:
     """Configuration for a universal ACP stdio CLI host."""
@@ -153,6 +170,8 @@ class AcpHostConfig:
     command: str
     args: List[str] = field(default_factory=list)
     fallback_commands: List[str] = field(default_factory=list)
+    env_overrides: Dict[str, str] = field(default_factory=dict)
+    model_id: str = ""
     auth_hint: str = ""
     enabled: bool = True
     custom: bool = False
@@ -166,6 +185,8 @@ class AcpHostConfig:
             "command": self.command,
             "args": list(self.args),
             "fallback_commands": list(self.fallback_commands),
+            "env_overrides": dict(self.env_overrides),
+            "model_id": self.model_id,
             "auth_hint": self.auth_hint,
             "enabled": bool(self.enabled),
             "custom": bool(self.custom),
@@ -175,17 +196,153 @@ class AcpHostConfig:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AcpHostConfig":
+        clean = strip_secret_fields(dict(data))
         return cls(
-            host_id=str(data.get("host_id", "")).strip(),
-            display_name=str(data.get("display_name", "")).strip(),
-            command=str(data.get("command", "")).strip(),
-            args=[str(a) for a in (data.get("args") or []) if str(a).strip()],
-            fallback_commands=[str(c).strip() for c in (data.get("fallback_commands") or []) if str(c).strip()],
-            auth_hint=str(data.get("auth_hint", "")).strip(),
-            enabled=bool(data.get("enabled", True)),
-            custom=bool(data.get("custom", False)),
-            timeout_seconds=max(5.0, float(data.get("timeout_seconds", 90.0) or 90.0)),
-            init_timeout_seconds=max(5.0, float(data.get("init_timeout_seconds", 45.0) or 45.0)),
+            host_id=str(clean.get("host_id") or clean.get("provider_id") or "").strip(),
+            display_name=str(clean.get("display_name", "")).strip(),
+            command=str(clean.get("command", "")).strip(),
+            args=[str(a) for a in (clean.get("args") or []) if str(a).strip()]
+            if isinstance(clean.get("args"), list)
+            else [],
+            fallback_commands=[str(c).strip() for c in (clean.get("fallback_commands") or []) if str(c).strip()]
+            if isinstance(clean.get("fallback_commands"), list)
+            else [],
+            env_overrides=_clean_env_overrides(clean.get("env_overrides")),
+            model_id=str(clean.get("model_id", "")).strip(),
+            auth_hint=str(clean.get("auth_hint", "")).strip(),
+            enabled=bool(clean.get("enabled", True)),
+            custom=bool(clean.get("custom", False)),
+            timeout_seconds=max(5.0, float(clean.get("timeout_seconds", 90.0) or 90.0)),
+            init_timeout_seconds=max(5.0, float(clean.get("init_timeout_seconds", 45.0) or 45.0)),
+        )
+
+
+@dataclass
+class ProviderInstanceConfig:
+    """
+    t3code-style Driver -> Instance configuration for BYOK HTTP and ACP stdio providers.
+    SECURITY INVARIANT: Never stores raw API keys (secrets live exclusively in OS CredMan).
+    """
+
+    provider_id: str
+    display_name: str
+    driver_kind: str = "byok_http"  # "apollo_local" | "byok_http" | "acp_stdio"
+    provider_preset: str = ""  # "" | "gemini_api" | "anthropic_api" | "openai_api" | "openai_compatible"
+    base_url: str = ""
+    model_id: str = ""
+    requires_api_key: bool = True
+    api_key_env: str = ""
+    command: str = ""
+    args: List[str] = field(default_factory=list)
+    fallback_commands: List[str] = field(default_factory=list)
+    env_overrides: Dict[str, str] = field(default_factory=dict)
+    auth_hint: str = ""
+    enabled: bool = True
+    custom: bool = False
+    timeout_seconds: float = 90.0
+    init_timeout_seconds: float = 45.0
+
+    def __post_init__(self) -> None:
+        if self.driver_kind not in ("apollo_local", "byok_http", "acp_stdio"):
+            self.driver_kind = "byok_http"
+        if self.driver_kind == "acp_stdio":
+            self.requires_api_key = False
+            self.provider_preset = ""
+        elif self.driver_kind == "byok_http":
+            if self.provider_preset not in ("gemini_api", "anthropic_api", "openai_api", "openai_compatible"):
+                self.provider_preset = "openai_compatible"
+        self.env_overrides = _clean_env_overrides(self.env_overrides)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "provider_id": self.provider_id,
+            "display_name": self.display_name,
+            "driver_kind": self.driver_kind,
+            "provider_preset": self.provider_preset,
+            "base_url": self.base_url,
+            "model_id": self.model_id,
+            "requires_api_key": bool(self.requires_api_key),
+            "api_key_env": self.api_key_env,
+            "command": self.command,
+            "args": list(self.args),
+            "fallback_commands": list(self.fallback_commands),
+            "env_overrides": dict(self.env_overrides),
+            "auth_hint": self.auth_hint,
+            "enabled": bool(self.enabled),
+            "custom": bool(self.custom),
+            "timeout_seconds": float(self.timeout_seconds),
+            "init_timeout_seconds": float(self.init_timeout_seconds),
+        }
+
+    def to_acp_host_config(self) -> AcpHostConfig:
+        return AcpHostConfig(
+            host_id=self.provider_id,
+            display_name=self.display_name,
+            command=self.command,
+            args=list(self.args),
+            fallback_commands=list(self.fallback_commands),
+            env_overrides=dict(self.env_overrides),
+            model_id=self.model_id,
+            auth_hint=self.auth_hint,
+            enabled=bool(self.enabled),
+            custom=bool(self.custom),
+            timeout_seconds=float(self.timeout_seconds),
+            init_timeout_seconds=float(self.init_timeout_seconds),
+        )
+
+    @classmethod
+    def from_acp_host_config(cls, host: AcpHostConfig) -> "ProviderInstanceConfig":
+        return cls(
+            provider_id=host.host_id,
+            display_name=host.display_name,
+            driver_kind="acp_stdio",
+            provider_preset="",
+            base_url="",
+            model_id=host.model_id,
+            requires_api_key=False,
+            api_key_env="",
+            command=host.command,
+            args=list(host.args),
+            fallback_commands=list(host.fallback_commands),
+            env_overrides=dict(host.env_overrides),
+            auth_hint=host.auth_hint,
+            enabled=bool(host.enabled),
+            custom=bool(host.custom),
+            timeout_seconds=float(host.timeout_seconds),
+            init_timeout_seconds=float(host.init_timeout_seconds),
+        )
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ProviderInstanceConfig":
+        clean = strip_secret_fields(dict(data))
+        driver = str(clean.get("driver_kind", "")).strip().lower()
+        if not driver:
+            driver = "acp_stdio" if clean.get("command") else "byok_http"
+        preset = str(clean.get("provider_preset", "")).strip().lower()
+        default_req_key = (driver == "byok_http") and (preset != "openai_compatible")
+        req_key = bool(clean.get("requires_api_key", default_req_key))
+        return cls(
+            provider_id=str(clean.get("provider_id") or clean.get("host_id") or "").strip(),
+            display_name=str(clean.get("display_name", "")).strip(),
+            driver_kind=driver,
+            provider_preset=preset,
+            base_url=str(clean.get("base_url", "")).strip(),
+            model_id=str(clean.get("model_id") or clean.get("default_model") or "").strip(),
+            requires_api_key=req_key,
+            api_key_env=str(clean.get("api_key_env", "")).strip(),
+            command=str(clean.get("command", "")).strip(),
+            args=[str(a) for a in (clean.get("args") or []) if str(a).strip()]
+            if isinstance(clean.get("args"), list)
+            else [],
+            fallback_commands=[str(c).strip() for c in (clean.get("fallback_commands") or []) if str(c).strip()]
+            if isinstance(clean.get("fallback_commands"), list)
+            else [],
+            env_overrides=_clean_env_overrides(clean.get("env_overrides")),
+            auth_hint=str(clean.get("auth_hint", "")).strip(),
+            enabled=bool(clean.get("enabled", True)),
+            custom=bool(clean.get("custom", False)),
+            timeout_seconds=max(5.0, float(clean.get("timeout_seconds", 90.0) or 90.0)),
+            init_timeout_seconds=max(5.0, float(clean.get("init_timeout_seconds", 45.0) or 45.0)),
         )
 
 
@@ -387,12 +544,22 @@ def default_acp_hosts() -> List[AcpHostConfig]:
             custom=False,
         ),
         AcpHostConfig(
+            host_id="antigravity_cli",
+            display_name="Antigravity CLI (ACP)",
+            command="agy",
+            args=["acp"],
+            fallback_commands=[],
+            auth_hint="Install: irm https://antigravity.google/cli/install.ps1 | iex, then click Sign In (agy acp --login)",
+            enabled=True,
+            custom=False,
+        ),
+        AcpHostConfig(
             host_id="gemini_cli",
             display_name="Gemini CLI (ACP)",
             command="gemini",
-            args=["--experimental-acp"],
+            args=["--acp", "-e", "none"],
             fallback_commands=[],
-            auth_hint="Sign in with Gemini CLI (`gemini --experimental-acp`)",
+            auth_hint="Sign in with Gemini CLI (`gemini -e none`)",
             enabled=True,
             custom=False,
         ),
@@ -409,6 +576,332 @@ def default_acp_hosts() -> List[AcpHostConfig]:
     ]
 
 
+def default_byok_providers() -> List[ProviderInstanceConfig]:
+    """
+    Built-in BYOK Direct HTTP provider instances (zero third-party deps).
+    API keys are stored exclusively in OS Credential Manager (or env vars).
+    """
+    return [
+        ProviderInstanceConfig(
+            provider_id="gemini_api",
+            display_name="Gemini AI Studio (BYOK)",
+            driver_kind="byok_http",
+            provider_preset="gemini_api",
+            base_url="https://generativelanguage.googleapis.com",
+            model_id="gemini-2.5-flash",
+            requires_api_key=True,
+            api_key_env="GEMINI_API_KEY",
+            auth_hint="Save a Google AI Studio API key (free tier available) or set GEMINI_API_KEY",
+            enabled=True,
+            custom=False,
+        ),
+        ProviderInstanceConfig(
+            provider_id="anthropic_api",
+            display_name="Anthropic Claude (BYOK)",
+            driver_kind="byok_http",
+            provider_preset="anthropic_api",
+            base_url="https://api.anthropic.com",
+            model_id="claude-sonnet-4-20250514",
+            requires_api_key=True,
+            api_key_env="ANTHROPIC_API_KEY",
+            auth_hint="Save an Anthropic API key or set ANTHROPIC_API_KEY",
+            enabled=True,
+            custom=False,
+        ),
+        ProviderInstanceConfig(
+            provider_id="openai_api",
+            display_name="OpenAI (BYOK)",
+            driver_kind="byok_http",
+            provider_preset="openai_api",
+            base_url="https://api.openai.com/v1",
+            model_id="gpt-4.1-mini",
+            requires_api_key=True,
+            api_key_env="OPENAI_API_KEY",
+            auth_hint="Save an OpenAI API key or set OPENAI_API_KEY",
+            enabled=True,
+            custom=False,
+        ),
+        ProviderInstanceConfig(
+            provider_id="remote_gemma_26b",
+            display_name="Remote Gemma 4 / OpenAI-Compatible",
+            driver_kind="byok_http",
+            provider_preset="openai_compatible",
+            base_url="http://127.0.0.1:11434/v1",
+            model_id="gemma4:26b",
+            requires_api_key=False,
+            api_key_env="",
+            auth_hint="Set Base URL to Ollama, vLLM, llama-server, or OpenRouter (API key optional for local endpoints)",
+            enabled=True,
+            custom=False,
+        ),
+    ]
+
+
+def default_provider_instances() -> List[ProviderInstanceConfig]:
+    """Combined default BYOK HTTP + ACP stdio provider instances."""
+    return [
+        *default_byok_providers(),
+        *[ProviderInstanceConfig.from_acp_host_config(h) for h in default_acp_hosts()],
+    ]
+
+
+def default_provider_registry_entries() -> List[Dict[str, Any]]:
+    """
+    Zed-style ACP CLI Registry + curated BYOK HTTP preset templates returned
+    by `/agent/registry/get` -> `/agent/registry_response`.
+    """
+    return [
+        {
+            "registry_id": "antigravity_cli",
+            "display_name": "Antigravity CLI (ACP)",
+            "driver_kind": "acp_stdio",
+            "provider_preset": "",
+            "command": "agy",
+            "args": ["acp"],
+            "base_url": "",
+            "default_model": "gemini-2.5-pro",
+            "auth_hint": "Install: irm https://antigravity.google/cli/install.ps1 | iex, then click Sign In (agy acp --login)",
+            "description": "Google Antigravity CLI over Agent Client Protocol (official successor to Gemini CLI).",
+            "installed": False,
+        },
+        {
+            "registry_id": "gemini_cli",
+            "display_name": "Gemini CLI (ACP)",
+            "driver_kind": "acp_stdio",
+            "provider_preset": "",
+            "command": "gemini",
+            "args": ["--acp", "-e", "none"],
+            "base_url": "",
+            "default_model": "gemini-2.5-pro",
+            "auth_hint": "Run `gemini -e none` to sign in with Google",
+            "description": "Google Gemini CLI over Agent Client Protocol (reuses your Google login).",
+            "installed": False,
+        },
+        {
+            "registry_id": "claude_code_acp",
+            "display_name": "Claude Code (ACP)",
+            "driver_kind": "acp_stdio",
+            "provider_preset": "",
+            "command": "claude-code-acp",
+            "args": [],
+            "base_url": "",
+            "default_model": "claude-sonnet-4",
+            "auth_hint": "Install `npx @zed-industries/claude-code-acp` and run `claude auth login`",
+            "description": "Anthropic Claude Code CLI over Agent Client Protocol.",
+            "installed": False,
+        },
+        {
+            "registry_id": "codex_acp",
+            "display_name": "OpenAI Codex (ACP)",
+            "driver_kind": "acp_stdio",
+            "provider_preset": "",
+            "command": "codex-acp",
+            "args": [],
+            "base_url": "",
+            "default_model": "codex",
+            "auth_hint": "Run `codex login` with your ChatGPT/Codex subscription",
+            "description": "OpenAI Codex CLI adapter over Agent Client Protocol.",
+            "installed": False,
+        },
+        {
+            "registry_id": "copilot_cli",
+            "display_name": "GitHub Copilot CLI (ACP)",
+            "driver_kind": "acp_stdio",
+            "provider_preset": "",
+            "command": "copilot",
+            "args": ["--acp"],
+            "base_url": "",
+            "default_model": "copilot",
+            "auth_hint": "Run `copilot login` with your GitHub account",
+            "description": "GitHub Copilot CLI over Agent Client Protocol.",
+            "installed": False,
+        },
+        {
+            "registry_id": "opencode_acp",
+            "display_name": "OpenCode (ACP)",
+            "driver_kind": "acp_stdio",
+            "provider_preset": "",
+            "command": "opencode",
+            "args": ["acp"],
+            "base_url": "",
+            "default_model": "",
+            "auth_hint": "Install OpenCode CLI (`opencode acp`)",
+            "description": "OpenCode multi-provider CLI agent over Agent Client Protocol.",
+            "installed": False,
+        },
+        {
+            "registry_id": "goose_acp",
+            "display_name": "Goose (ACP)",
+            "driver_kind": "acp_stdio",
+            "provider_preset": "",
+            "command": "goose",
+            "args": ["acp"],
+            "base_url": "",
+            "default_model": "",
+            "auth_hint": "Install Block Goose CLI (`goose acp`)",
+            "description": "Block Goose CLI agent over Agent Client Protocol.",
+            "installed": False,
+        },
+        {
+            "registry_id": "gemini_api",
+            "display_name": "Gemini AI Studio (BYOK)",
+            "driver_kind": "byok_http",
+            "provider_preset": "gemini_api",
+            "command": "",
+            "args": [],
+            "base_url": "https://generativelanguage.googleapis.com",
+            "default_model": "gemini-2.5-flash",
+            "auth_hint": "Requires Google AI Studio API key (free tier available)",
+            "description": "Direct HTTPS streaming to Google Gemini AI Studio.",
+            "installed": True,
+        },
+        {
+            "registry_id": "anthropic_api",
+            "display_name": "Anthropic Claude (BYOK)",
+            "driver_kind": "byok_http",
+            "provider_preset": "anthropic_api",
+            "command": "",
+            "args": [],
+            "base_url": "https://api.anthropic.com",
+            "default_model": "claude-sonnet-4-20250514",
+            "auth_hint": "Requires Anthropic API key",
+            "description": "Direct HTTPS streaming to Anthropic Messages API.",
+            "installed": True,
+        },
+        {
+            "registry_id": "openai_api",
+            "display_name": "OpenAI (BYOK)",
+            "driver_kind": "byok_http",
+            "provider_preset": "openai_api",
+            "command": "",
+            "args": [],
+            "base_url": "https://api.openai.com/v1",
+            "default_model": "gpt-4.1-mini",
+            "auth_hint": "Requires OpenAI API key",
+            "description": "Direct HTTPS streaming to OpenAI Chat Completions API.",
+            "installed": True,
+        },
+        {
+            "registry_id": "openrouter_api",
+            "display_name": "OpenRouter (BYOK)",
+            "driver_kind": "byok_http",
+            "provider_preset": "openai_compatible",
+            "command": "",
+            "args": [],
+            "base_url": "https://openrouter.ai/api/v1",
+            "default_model": "google/gemma-4-26b-a4b-it",
+            "auth_hint": "Requires OpenRouter API key (or OPENROUTER_API_KEY)",
+            "description": "OpenRouter unified OpenAI-compatible gateway for frontier and open models.",
+            "installed": True,
+        },
+        {
+            "registry_id": "ollama_local",
+            "display_name": "Ollama Local (OpenAI-Compatible)",
+            "driver_kind": "byok_http",
+            "provider_preset": "openai_compatible",
+            "command": "",
+            "args": [],
+            "base_url": "http://127.0.0.1:11434/v1",
+            "default_model": "gemma4:26b",
+            "auth_hint": "No API key required for local Ollama",
+            "description": "Local Ollama OpenAI-compatible server for Gemma 4, Qwen, Llama, and Mistral.",
+            "installed": True,
+        },
+    ]
+
+
+def _is_gemini_cli_command(command: str, host_or_provider_id: str = "") -> bool:
+    cmd = str(command or "").strip()
+    if cmd:
+        first_tok = cmd.split()[0].strip("\"'")
+        stem = Path(first_tok).stem.lower()
+        if stem == "gemini":
+            return True
+    return str(host_or_provider_id or "").strip().lower() == "gemini_cli"
+
+
+def _migrate_legacy_gemini_args(
+    acp_hosts: List[AcpHostConfig],
+    provider_instances: List[ProviderInstanceConfig],
+) -> bool:
+    """
+    Auto-migrate legacy Gemini CLI `["--experimental-acp"]` saved settings to
+    `["--acp", "-e", "none"]` (Gemini CLI 0.71+ native ACP + skip slow extensions).
+    Returns True if any entry was migrated.
+    """
+    changed = False
+    for host in acp_hosts:
+        if _is_gemini_cli_command(host.command, host.host_id) and host.args == ["--experimental-acp"]:
+            host.args = ["--acp", "-e", "none"]
+            if "--experimental-acp" in host.auth_hint:
+                host.auth_hint = "Sign in with Gemini CLI (`gemini -e none`)"
+            changed = True
+    for inst in provider_instances:
+        if (
+            inst.driver_kind == "acp_stdio"
+            and _is_gemini_cli_command(inst.command, inst.provider_id)
+            and inst.args == ["--experimental-acp"]
+        ):
+            inst.args = ["--acp", "-e", "none"]
+            if "--experimental-acp" in inst.auth_hint:
+                inst.auth_hint = "Sign in with Gemini CLI (`gemini -e none`)"
+            changed = True
+    return changed
+
+
+def _ensure_builtin_antigravity_host(
+    acp_hosts: List[AcpHostConfig],
+    provider_instances: List[ProviderInstanceConfig],
+) -> bool:
+    """
+    Auto-migrate existing saved settings to include built-in `antigravity_cli`
+    right ahead of `gemini_cli` if absent, preserving all existing user entries.
+    """
+    has_host = any(h.host_id == "antigravity_cli" for h in acp_hosts)
+    has_inst = any(p.provider_id == "antigravity_cli" for p in provider_instances)
+    if has_host and has_inst:
+        return False
+
+    builtin_host = next(h for h in default_acp_hosts() if h.host_id == "antigravity_cli")
+    if not has_host:
+        gem_idx = next((i for i, h in enumerate(acp_hosts) if h.host_id == "gemini_cli"), None)
+        if gem_idx is not None:
+            acp_hosts.insert(gem_idx, builtin_host)
+        else:
+            acp_hosts.append(builtin_host)
+    if not has_inst:
+        mirrored = ProviderInstanceConfig.from_acp_host_config(builtin_host)
+        gem_inst_idx = next((i for i, p in enumerate(provider_instances) if p.provider_id == "gemini_cli"), None)
+        if gem_inst_idx is not None:
+            provider_instances.insert(gem_inst_idx, mirrored)
+        else:
+            provider_instances.append(mirrored)
+    return True
+
+
+def _sync_instances_and_acp_hosts(
+    acp_hosts: List[AcpHostConfig],
+    provider_instances: List[ProviderInstanceConfig],
+) -> None:
+    """Keep `acp_hosts` and `acp_stdio` entries in `provider_instances` synchronized."""
+    _migrate_legacy_gemini_args(acp_hosts, provider_instances)
+    _ensure_builtin_antigravity_host(acp_hosts, provider_instances)
+    inst_by_id = {p.provider_id: idx for idx, p in enumerate(provider_instances)}
+    for host in acp_hosts:
+        mirrored = ProviderInstanceConfig.from_acp_host_config(host)
+        if host.host_id in inst_by_id:
+            provider_instances[inst_by_id[host.host_id]] = mirrored
+        else:
+            inst_by_id[host.host_id] = len(provider_instances)
+            provider_instances.append(mirrored)
+
+    host_by_id = {h.host_id: idx for idx, h in enumerate(acp_hosts)}
+    for inst in provider_instances:
+        if inst.driver_kind == "acp_stdio" and inst.provider_id not in host_by_id:
+            host_by_id[inst.provider_id] = len(acp_hosts)
+            acp_hosts.append(inst.to_acp_host_config())
+
+
 @dataclass
 class AgentUserSettings:
     """Complete persistent user settings document."""
@@ -422,7 +915,11 @@ class AgentUserSettings:
     knowledgebases: List[KnowledgeBaseSetting] = field(default_factory=default_knowledgebases)
     tools: List[ToolSetting] = field(default_factory=default_tools)
     acp_hosts: List[AcpHostConfig] = field(default_factory=default_acp_hosts)
+    provider_instances: List[ProviderInstanceConfig] = field(default_factory=default_provider_instances)
     telemetry: TelemetryPrivacyConfig = field(default_factory=TelemetryPrivacyConfig)
+
+    def __post_init__(self) -> None:
+        _sync_instances_and_acp_hosts(self.acp_hosts, self.provider_instances)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -435,6 +932,7 @@ class AgentUserSettings:
             "knowledgebases": [kb.to_dict() for kb in self.knowledgebases],
             "tools": [t.to_dict() for t in self.tools],
             "acp_hosts": [h.to_dict() for h in self.acp_hosts],
+            "provider_instances": [p.to_dict() for p in self.provider_instances],
             "telemetry": self.telemetry.to_dict(),
         }
 
@@ -446,6 +944,26 @@ class AgentUserSettings:
         kbs_raw = data.get("knowledgebases")
         tools_raw = data.get("tools")
         hosts_raw = data.get("acp_hosts")
+        instances_raw = data.get("provider_instances")
+
+        acp_hosts = (
+            [AcpHostConfig.from_dict(x) for x in hosts_raw if isinstance(x, dict) and (x.get("host_id") or x.get("provider_id"))]
+            if isinstance(hosts_raw, list) and hosts_raw
+            else default_acp_hosts()
+        )
+        if isinstance(instances_raw, list) and instances_raw:
+            provider_instances = [
+                ProviderInstanceConfig.from_dict(x)
+                for x in instances_raw
+                if isinstance(x, dict) and (x.get("provider_id") or x.get("host_id"))
+            ]
+        else:
+            # Backward-compatible upgrade for pre-P1 agent_settings.json files
+            provider_instances = [
+                *default_byok_providers(),
+                *[ProviderInstanceConfig.from_acp_host_config(h) for h in acp_hosts],
+            ]
+
         return cls(
             schema_version=int(data.get("schema_version", AGENT_RUNTIME_SCHEMA_VERSION) or AGENT_RUNTIME_SCHEMA_VERSION),
             default_provider_id=str(data.get("default_provider_id", "apollo_local")).strip() or "apollo_local",
@@ -461,15 +979,14 @@ class AgentUserSettings:
             tools=[ToolSetting.from_dict(x) for x in tools_raw if isinstance(x, dict) and x.get("tool_id")]
             if isinstance(tools_raw, list) and tools_raw
             else default_tools(),
-            acp_hosts=[AcpHostConfig.from_dict(x) for x in hosts_raw if isinstance(x, dict) and x.get("host_id")]
-            if isinstance(hosts_raw, list) and hosts_raw
-            else default_acp_hosts(),
+            acp_hosts=acp_hosts,
+            provider_instances=provider_instances,
             telemetry=TelemetryPrivacyConfig.from_dict(data.get("telemetry")),
         )
 
 
 class AgentSettingsStore:
-    """Thread-safe JSON persistence for skills, knowledgebases, tools, ACP hosts, and privacy settings."""
+    """Thread-safe JSON persistence for skills, knowledgebases, tools, providers, ACP hosts, and privacy settings."""
 
     def __init__(self, storage_path: Optional[Path] = None) -> None:
         self._lock = threading.RLock()
@@ -484,7 +1001,27 @@ class AgentSettingsStore:
         if self._path.exists():
             try:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
-                return AgentUserSettings.from_dict(raw)
+                loaded = AgentUserSettings.from_dict(raw)
+                # Persist legacy Gemini `--experimental-acp` -> `--acp -e none` & missing `antigravity_cli` migrations atomically
+                if isinstance(raw, dict):
+                    raw_hosts = raw.get("acp_hosts")
+                    had_legacy_gemini = isinstance(raw_hosts, list) and any(
+                        isinstance(h, dict)
+                        and _is_gemini_cli_command(str(h.get("command", "")), str(h.get("host_id", "")))
+                        and h.get("args") == ["--experimental-acp"]
+                        for h in raw_hosts
+                    )
+                    missing_antigravity = isinstance(raw_hosts, list) and not any(
+                        isinstance(h, dict) and str(h.get("host_id", "")).strip() == "antigravity_cli"
+                        for h in raw_hosts
+                    )
+                    if had_legacy_gemini or missing_antigravity:
+                        self._settings = loaded
+                        try:
+                            self._save_locked()
+                        except Exception:
+                            pass
+                return loaded
             except Exception:
                 return AgentUserSettings()
         return AgentUserSettings()
@@ -536,11 +1073,27 @@ class AgentSettingsStore:
                     key_attr="tool_id",
                 )
             if isinstance(patch.get("acp_hosts"), list):
+                incoming_hosts = [
+                    AcpHostConfig.from_dict(x)
+                    for x in patch["acp_hosts"]
+                    if isinstance(x, dict) and (x.get("host_id") or x.get("provider_id"))
+                ]
+                self._merge_list(self._settings.acp_hosts, incoming_hosts, key_attr="host_id")
                 self._merge_list(
-                    self._settings.acp_hosts,
-                    [AcpHostConfig.from_dict(x) for x in patch["acp_hosts"] if isinstance(x, dict) and x.get("host_id")],
-                    key_attr="host_id",
+                    self._settings.provider_instances,
+                    [ProviderInstanceConfig.from_acp_host_config(h) for h in incoming_hosts],
+                    key_attr="provider_id",
                 )
+            if isinstance(patch.get("provider_instances"), list):
+                incoming_insts = [
+                    ProviderInstanceConfig.from_dict(x)
+                    for x in patch["provider_instances"]
+                    if isinstance(x, dict) and (x.get("provider_id") or x.get("host_id"))
+                ]
+                self._merge_list(self._settings.provider_instances, incoming_insts, key_attr="provider_id")
+                acp_from_insts = [p.to_acp_host_config() for p in incoming_insts if p.driver_kind == "acp_stdio"]
+                if acp_from_insts:
+                    self._merge_list(self._settings.acp_hosts, acp_from_insts, key_attr="host_id")
             if isinstance(patch.get("telemetry"), dict):
                 current_t = self._settings.telemetry.to_dict()
                 current_t.update(patch["telemetry"])
@@ -593,25 +1146,87 @@ class AgentSettingsStore:
             if isinstance(patch.get("remove_kb"), str):
                 rem_kb = patch["remove_kb"].strip()
                 self._settings.knowledgebases = [kb for kb in self._settings.knowledgebases if not (kb.kb_id == rem_kb and not kb.builtin)]
+
+            # Legacy ACP host targeted mutations (synced to provider_instances)
             if isinstance(patch.get("toggle_acp_host"), dict):
                 hid = str(patch["toggle_acp_host"].get("host_id", "")).strip()
                 for h in self._settings.acp_hosts:
                     if h.host_id == hid:
                         h.enabled = bool(patch["toggle_acp_host"].get("enabled", h.enabled))
+                        for p in self._settings.provider_instances:
+                            if p.provider_id == hid:
+                                p.enabled = h.enabled
             if isinstance(patch.get("upsert_acp_host"), dict) and patch["upsert_acp_host"].get("host_id"):
-                incoming = patch["upsert_acp_host"]
+                incoming = strip_secret_fields(dict(patch["upsert_acp_host"]))
                 hid = str(incoming.get("host_id", "")).strip()
                 existing = next((h for h in self._settings.acp_hosts if h.host_id == hid), None)
                 if existing is not None:
                     merged = existing.to_dict()
                     merged.update(incoming)
-                    self._merge_list(self._settings.acp_hosts, [AcpHostConfig.from_dict(merged)], "host_id")
+                    host_obj = AcpHostConfig.from_dict(merged)
                 else:
-                    self._merge_list(self._settings.acp_hosts, [AcpHostConfig.from_dict(incoming)], "host_id")
+                    host_obj = AcpHostConfig.from_dict(incoming)
+                self._merge_list(self._settings.acp_hosts, [host_obj], "host_id")
+                self._merge_list(
+                    self._settings.provider_instances,
+                    [ProviderInstanceConfig.from_acp_host_config(host_obj)],
+                    "provider_id",
+                )
             if isinstance(patch.get("remove_acp_host"), str):
                 rem = patch["remove_acp_host"].strip()
+                removed_any = any(h.host_id == rem and h.custom for h in self._settings.acp_hosts)
                 self._settings.acp_hosts = [h for h in self._settings.acp_hosts if not (h.host_id == rem and h.custom)]
+                if removed_any:
+                    self._settings.provider_instances = [
+                        p for p in self._settings.provider_instances
+                        if not (p.provider_id == rem and p.custom)
+                    ]
 
+            # P1 Driver -> Instance targeted mutations (BYOK HTTP + multi-account ACP)
+            if isinstance(patch.get("toggle_provider_instance"), dict):
+                pid = str(patch["toggle_provider_instance"].get("provider_id", "")).strip()
+                for p in self._settings.provider_instances:
+                    if p.provider_id == pid:
+                        p.enabled = bool(patch["toggle_provider_instance"].get("enabled", p.enabled))
+                        if p.driver_kind == "acp_stdio":
+                            for h in self._settings.acp_hosts:
+                                if h.host_id == pid:
+                                    h.enabled = p.enabled
+            if isinstance(patch.get("upsert_provider_instance"), dict):
+                raw_inst = strip_secret_fields(dict(patch["upsert_provider_instance"]))
+                pid = str(raw_inst.get("provider_id") or raw_inst.get("host_id") or "").strip()
+                if pid:
+                    raw_inst["provider_id"] = pid
+                    existing_p = next((p for p in self._settings.provider_instances if p.provider_id == pid), None)
+                    if existing_p is not None:
+                        merged_p = existing_p.to_dict()
+                        merged_p.update(raw_inst)
+                        inst_obj = ProviderInstanceConfig.from_dict(merged_p)
+                    else:
+                        if "custom" not in raw_inst:
+                            raw_inst["custom"] = True
+                        inst_obj = ProviderInstanceConfig.from_dict(raw_inst)
+                    self._merge_list(self._settings.provider_instances, [inst_obj], "provider_id")
+                    if inst_obj.driver_kind == "acp_stdio":
+                        self._merge_list(self._settings.acp_hosts, [inst_obj.to_acp_host_config()], "host_id")
+            if "remove_provider_instance" in patch:
+                raw_rem = patch["remove_provider_instance"]
+                rem_pid = (
+                    str(raw_rem.get("provider_id", "")).strip()
+                    if isinstance(raw_rem, dict)
+                    else str(raw_rem or "").strip()
+                )
+                if rem_pid:
+                    self._settings.provider_instances = [
+                        p for p in self._settings.provider_instances
+                        if not (p.provider_id == rem_pid and p.custom)
+                    ]
+                    self._settings.acp_hosts = [
+                        h for h in self._settings.acp_hosts
+                        if not (h.host_id == rem_pid and h.custom)
+                    ]
+
+            _sync_instances_and_acp_hosts(self._settings.acp_hosts, self._settings.provider_instances)
             self._save_locked()
             return AgentUserSettings.from_dict(self._settings.to_dict())
 

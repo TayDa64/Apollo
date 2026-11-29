@@ -508,21 +508,29 @@ Response with scanned sample instruments.
 ### Producer Agent Bridge (Client → Server, additive on `SCHEMA_VERSION = 1`)
 - `/agent/chat`: Send conversational turn (`request_id`, `thread_id`, `project_id`, `provider_id`, `agency_mode`: `"ask"|"one_click"|"auto"`, `message`, `active_prompt`, `negative_prompt`, `session_context`, `stream`, `history`)
 - `/agent/cancel`: Cancel in-flight streaming agent turn (`request_id`)
-- `/agent/providers`: Query installed/pluggable local & Universal ACP stdio providers + module manifests
-- `/agent/settings/get`: Fetch persistent user settings (skills, knowledgebases, tools, ACP hosts, telemetry opt-in flags)
-- `/agent/settings/update`: Patch & persist user settings
+- `/agent/providers`: Query installed/pluggable local, BYOK HTTP & Universal ACP stdio providers + module manifests
+- `/agent/settings/get`: Fetch persistent user settings (skills, knowledgebases, tools, `provider_instances`, ACP hosts, telemetry opt-in flags)
+- `/agent/settings/update`: Patch & persist user settings (supports `upsert_provider_instance`, `remove_provider_instance`, `toggle_provider_instance` alongside `upsert_acp_host`, `remove_acp_host`, `toggle_acp_host`)
 - `/agent/usage/get`: Fetch local per-ACP-host numeric token usage breakdown (zero user content)
 - `/agent/usage/reset`: Reset local usage stats (optional `host_id`)
 - `/agent/memory/get`: Fetch persistent/progressive memory items & thread summaries
 - `/agent/memory/feedback`: Record `remember` | `forget` | `clear` | `accept` | `reject` learning signal
+- `/agent/provider/probe`: Live probe of a provider's availability, auth status, and supported auth methods (`{"provider_id": str}`)
+- `/agent/provider/login`: Launch or invoke an authentication method for a provider (`{"provider_id": str, "method_id": str}`)
+- `/agent/provider/key_set`: Store a BYOK API key in the OS Credential Manager (`{"provider_id": str, "api_key": str}`; never persisted in settings JSON or echoed back; server emits updated `/agent/settings_response` and `/agent/providers_response`)
+- `/agent/provider/key_delete`: Delete a stored BYOK API key from the OS Credential Manager (`{"provider_id": str}`; server emits updated `/agent/settings_response` and `/agent/providers_response`)
+- `/agent/registry/get`: Query the curated Zed-style BYOK & ACP provider registry (`{}`)
 
 ### Producer Agent Bridge Responses (Server → Client)
 - `/agent/stream`: Real-time streaming chunks (`seq`, `kind`: `"text"|"thought"|"tool_call"|"tool_update"|"usage"|"done"`, `delta`, `tool_activity`, `usage`, `done`)
-- `/agent/reply`: Final structured reply (`reply_text`, `suggested_prompt`, `action_cards`, `tool_activities`, `usage`, `memory_applied`, `status`)
-- `/agent/providers_response`: `{"providers": [...], "modules": [...]}`
-- `/agent/settings_response`: Persistent user settings JSON
+- `/agent/reply`: Final structured reply (`reply_text`, `suggested_prompt`, `action_cards`, `tool_activities`, `usage`, `memory_applied`, `status`, plus additive P1 fields: `actual_provider_id`, `actual_model_id`, `fallback_used`, `fallback_reason`, `auth_methods`)
+- `/agent/providers_response`: `{"providers": [...], "modules": [...]}` (each provider includes additive P1 fields: `driver_kind`, `provider_preset`, `auth_status`, `requires_api_key`, `has_api_key`, `base_url`, `model_id`, `custom`, `auth_methods`)
+- `/agent/settings_response`: Persistent user settings JSON (includes `provider_instances` with zero plaintext secrets)
 - `/agent/usage_response`: Per-ACP-host numeric token usage breakdown + telemetry opt-in status
 - `/agent/memory_response`: Progressive memory items & thread summaries
+- `/agent/provider/probe_response`: Live probe result (`{"provider_id", "driver_kind", "available", "auth_status", "status_detail", "model_id", "auth_methods": [{"id", "name", "description", "kind", "command", "args"}], "latency_ms"}`)
+- `/agent/provider/login_response`: Login result (`{"provider_id", "method_id", "status": "launched_terminal"|"authenticated"|"needs_api_key"|"error", "message"}`)
+- `/agent/registry_response`: Curated registry catalog (`{"schema_version": 1, "entries": [{"registry_id", "display_name", "driver_kind", "provider_preset", "command", "args", "base_url", "default_model", "auth_hint", "description", "installed"}]}`)
 - `/agent/chunk`: Automatic UDP-safe chunked framing (`target_address`, `transfer_id`, `chunk_index`, `total_chunks`, `chunk_payload`) when any `/agent/*` JSON response exceeds 6 KB UTF-8
 
 ### Intelligence Push Notifications (`/intel/*`)

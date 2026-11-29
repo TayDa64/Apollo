@@ -505,12 +505,12 @@ def test_user_settings_skills_kb_tools_and_hard_privacy_invariant(tmp_path: Path
     assert reloaded.get().default_agency_mode == "auto"
     assert reloaded.get().telemetry.include_prompt_content is False
 
-    # Toggling an ACP host preserves its configured CLI args (e.g. --experimental-acp)
+    # Toggling an ACP host preserves its configured CLI args (e.g. --acp -e none)
     reloaded.update({"toggle_acp_host": {"host_id": "gemini_cli", "enabled": False}})
     reloaded.update({"toggle_acp_host": {"host_id": "gemini_cli", "enabled": True}})
     gemini = next(h for h in reloaded.get().acp_hosts if h.host_id == "gemini_cli")
     assert gemini.enabled is True
-    assert gemini.args == ["--experimental-acp"]
+    assert gemini.args == ["--acp", "-e", "none"]
 
 
 # =============================================================================

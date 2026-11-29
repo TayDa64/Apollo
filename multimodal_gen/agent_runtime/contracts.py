@@ -11,6 +11,7 @@ Designed for Slice 1 and forward-compatible expansion across Slices 2-4:
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -473,6 +474,91 @@ class AgentTurnRequest:
         )
 
 
+def normalize_auth_method(
+    raw: Dict[str, Any],
+    default_command: str = "",
+    default_args: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Normalize an ACP/BYOK auth method descriptor into the frozen wire shape:
+    `{"id": str, "name": str, "description": str, "kind": "agent"|"terminal"|"api_key", "command": str, "args": [str]}`.
+    """
+    method_id = str(raw.get("id") or raw.get("methodId") or "default").strip() or "default"
+    name = str(raw.get("name") or raw.get("title") or method_id).strip()
+    description = str(raw.get("description") or "").strip()
+
+    raw_meta = raw.get("_meta")
+    if not isinstance(raw_meta, dict):
+        raw_meta = raw.get("meta")
+    meta: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+    term_meta = (
+        meta.get("terminal-auth")
+        or meta.get("terminalAuth")
+        or raw.get("terminal-auth")
+        or raw.get("terminalAuth")
+        or raw.get("terminal_auth")
+    )
+    raw_kind = str(raw.get("kind") or raw.get("type") or "").strip().lower()
+
+    if isinstance(term_meta, dict) or raw_kind in ("terminal", "terminal-auth", "terminal_auth"):
+        kind = "terminal"
+        cmd = str(
+            (term_meta.get("command") if isinstance(term_meta, dict) else "")
+            or raw.get("command")
+            or default_command
+            or ""
+        ).strip()
+        raw_args = (
+            term_meta.get("args")
+            if isinstance(term_meta, dict) and isinstance(term_meta.get("args"), list)
+            else raw.get("args")
+        )
+        if isinstance(raw_args, list):
+            args = [str(a) for a in raw_args if str(a).strip()]
+        else:
+            args = list(default_args or [])
+    elif raw_kind in ("api_key", "apikey", "env_var") or "api_key" in method_id.lower() or "api-key" in method_id.lower():
+        kind = "api_key"
+        cmd = ""
+        args = []
+    else:
+        kind = "agent"
+        cmd = ""
+        args = []
+
+    return {
+        "id": method_id,
+        "name": name,
+        "description": description,
+        "kind": kind,
+        "command": cmd,
+        "args": args,
+    }
+
+
+def chunk_text_for_stream(text: str, max_chunk_chars: int = 96) -> List[str]:
+    """Split text on natural word boundaries into compact UDP-safe stream deltas."""
+    if not text:
+        return []
+    words = text.split(" ")
+    chunks: List[str] = []
+    buf: List[str] = []
+    buf_len = 0
+    for idx, word in enumerate(words):
+        sep = " " if idx < len(words) - 1 else ""
+        piece = word + sep
+        if buf and buf_len + len(piece) > max_chunk_chars:
+            chunks.append("".join(buf))
+            buf = [piece]
+            buf_len = len(piece)
+        else:
+            buf.append(piece)
+            buf_len += len(piece)
+    if buf:
+        chunks.append("".join(buf))
+    return chunks
+
+
 @dataclass
 class AgentTurnResponse:
     """Structured reply returned to the desktop Agent Rail (additive on SCHEMA_VERSION=1)."""
@@ -496,6 +582,17 @@ class AgentTurnResponse:
     usage: Optional[TokenUsageRecord] = None
     memory_applied: List[str] = field(default_factory=list)
     streamed: bool = False
+    actual_provider_id: str = ""
+    actual_model_id: str = ""
+    fallback_used: bool = False
+    fallback_reason: str = ""
+    auth_methods: List[Dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.actual_provider_id:
+            self.actual_provider_id = self.provider_id
+        if not self.actual_model_id and self.usage is not None and self.usage.model_id:
+            self.actual_model_id = self.usage.model_id
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -504,6 +601,11 @@ class AgentTurnResponse:
             "thread_id": self.thread_id,
             "provider_id": self.provider_id,
             "provider_name": self.provider_name,
+            "actual_provider_id": self.actual_provider_id or self.provider_id,
+            "actual_model_id": self.actual_model_id or (self.usage.model_id if self.usage is not None else ""),
+            "fallback_used": bool(self.fallback_used),
+            "fallback_reason": self.fallback_reason,
+            "auth_methods": [normalize_auth_method(m) for m in self.auth_methods if isinstance(m, dict)],
             "agency_mode": self.agency_mode,
             "reply_text": self.reply_text,
             "suggested_prompt": self.suggested_prompt,
@@ -531,11 +633,20 @@ class ProviderInfo:
     auth_mode: str  # "local" | "subscription_acp" | "subscription_sdk" | "api_key"
     available: bool
     status_detail: str
-    transport: str = "local"  # "local" | "acp_stdio" | "custom_acp"
+    transport: str = "local"  # "local" | "byok_http" | "acp_stdio" | "custom_acp"
     acp_host_id: str = ""
     command: str = ""
     supports_streaming: bool = True
     capabilities: List[str] = field(default_factory=list)
+    driver_kind: str = "apollo_local"  # "apollo_local" | "byok_http" | "acp_stdio"
+    provider_preset: str = ""  # "" | "gemini_api" | "anthropic_api" | "openai_api" | "openai_compatible"
+    auth_status: str = "ready"  # "ready" | "auth_required" | "missing_key" | "not_installed" | "disabled"
+    requires_api_key: bool = False
+    has_api_key: bool = False
+    base_url: str = ""
+    model_id: str = ""
+    custom: bool = False
+    auth_methods: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -549,4 +660,149 @@ class ProviderInfo:
             "command": self.command,
             "supports_streaming": self.supports_streaming,
             "capabilities": list(self.capabilities),
+            "driver_kind": self.driver_kind,
+            "provider_preset": self.provider_preset,
+            "auth_status": self.auth_status,
+            "requires_api_key": bool(self.requires_api_key),
+            "has_api_key": bool(self.has_api_key),
+            "base_url": self.base_url,
+            "model_id": self.model_id,
+            "custom": bool(self.custom),
+            "auth_methods": [normalize_auth_method(m) for m in self.auth_methods if isinstance(m, dict)],
         }
+
+
+class AgentProviderAdapter(ABC):
+    """Base contract for pluggable Producer Agent providers."""
+
+    provider_id: str = ""
+    display_name: str = ""
+    auth_mode: str = "local"
+    transport: str = "local"
+    driver_kind: str = "apollo_local"
+    provider_preset: str = ""
+    acp_host_id: str = ""
+    command: str = ""
+    base_url: str = ""
+    model_id: str = ""
+    requires_api_key: bool = False
+    custom: bool = False
+
+    @abstractmethod
+    def is_available(self) -> bool:
+        """Return True if this provider is authenticated/ready to handle turns."""
+
+    @abstractmethod
+    def status_detail(self) -> str:
+        """Short human-readable status shown in the Provider selector."""
+
+    @abstractmethod
+    def run_turn(self, request: AgentTurnRequest) -> AgentTurnResponse:
+        """Process one user turn and return a structured response."""
+
+    def has_api_key(self) -> bool:
+        return False
+
+    def auth_status(self) -> str:
+        return "ready" if self.is_available() else "auth_required"
+
+    def cached_auth_methods(self) -> List[Dict[str, Any]]:
+        return []
+
+    def probe(self, timeout_seconds: float = 15.0) -> Dict[str, Any]:
+        """Default lightweight availability probe for custom or local adapters."""
+        avail = self.is_available()
+        return {
+            "provider_id": self.provider_id,
+            "driver_kind": self.driver_kind,
+            "available": avail,
+            "auth_status": self.auth_status(),
+            "status_detail": self.status_detail(),
+            "model_id": self.model_id,
+            "auth_methods": self.cached_auth_methods(),
+            "latency_ms": 0,
+        }
+
+    def run_turn_stream(
+        self,
+        request: AgentTurnRequest,
+        on_chunk: Optional[StreamCallback] = None,
+        context_bundle: Optional[Dict[str, Any]] = None,
+    ) -> AgentTurnResponse:
+        """
+        Process one turn with optional live streaming callbacks.
+        Adapters without native streaming fall back to `run_turn()` + chunked emission.
+        """
+        resp = self.run_turn(request)
+        if on_chunk is not None and resp.reply_text:
+            seq = 1
+            for tool_ev in resp.tool_activities:
+                on_chunk(StreamChunkEvent(
+                    request_id=request.request_id,
+                    thread_id=request.thread_id,
+                    provider_id=self.provider_id,
+                    seq=seq,
+                    kind="tool_call",
+                    tool_activity=tool_ev,
+                    done=False,
+                ))
+                seq += 1
+            for piece in chunk_text_for_stream(resp.reply_text):
+                on_chunk(StreamChunkEvent(
+                    request_id=request.request_id,
+                    thread_id=request.thread_id,
+                    provider_id=self.provider_id,
+                    seq=seq,
+                    kind="text",
+                    delta=piece,
+                    done=False,
+                ))
+                seq += 1
+            if resp.usage is not None:
+                on_chunk(StreamChunkEvent(
+                    request_id=request.request_id,
+                    thread_id=request.thread_id,
+                    provider_id=self.provider_id,
+                    seq=seq,
+                    kind="usage",
+                    usage=resp.usage,
+                    done=False,
+                ))
+                seq += 1
+            on_chunk(StreamChunkEvent(
+                request_id=request.request_id,
+                thread_id=request.thread_id,
+                provider_id=self.provider_id,
+                seq=seq,
+                kind="done",
+                done=True,
+            ))
+            resp.streamed = True
+        return resp
+
+    def cancel_active(self, request_id: str) -> bool:
+        """Optional hook to cancel an in-flight streaming turn."""
+        return False
+
+    def info(self) -> ProviderInfo:
+        return ProviderInfo(
+            provider_id=self.provider_id,
+            display_name=self.display_name,
+            auth_mode=self.auth_mode,
+            available=self.is_available(),
+            status_detail=self.status_detail(),
+            transport=self.transport,
+            acp_host_id=self.acp_host_id or self.provider_id,
+            command=self.command,
+            supports_streaming=True,
+            capabilities=["chat", "refine", "streaming", "tool_pills", "action_cards"],
+            driver_kind=self.driver_kind,
+            provider_preset=self.provider_preset,
+            auth_status=self.auth_status(),
+            requires_api_key=self.requires_api_key,
+            has_api_key=self.has_api_key(),
+            base_url=self.base_url,
+            model_id=self.model_id,
+            custom=self.custom,
+            auth_methods=self.cached_auth_methods(),
+        )

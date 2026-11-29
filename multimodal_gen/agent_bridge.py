@@ -15,7 +15,6 @@ to:
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 from datetime import datetime
 import json
 import os
@@ -31,10 +30,18 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .agent_runtime.acp_client import AcpStdioSession, resolve_acp_command
+from .agent_runtime.acp_client import (
+    AcpStdioSession,
+    default_terminal_auth_method,
+    is_login_terminal_active,
+    launch_terminal_login,
+    resolve_acp_command,
+)
+from .agent_runtime.byok_http import ByokHttpAdapter
 from .agent_runtime.contracts import (
     AgencyMode,
     AgentActionCard,
+    AgentProviderAdapter,
     AgentTurnRequest,
     AgentTurnResponse,
     ProviderInfo,
@@ -42,136 +49,22 @@ from .agent_runtime.contracts import (
     StreamChunkEvent,
     TokenUsageRecord,
     ToolActivityEvent,
+    chunk_text_for_stream,
 )
 from .agent_runtime.memory import AgentMemoryStore
 from .agent_runtime.modules import AgentModuleRegistry
+from .agent_runtime.secrets import SecretStore, create_default_secret_store
 from .agent_runtime.settings import (
     AcpHostConfig,
     AgentSettingsStore,
+    ProviderInstanceConfig,
+    default_provider_registry_entries,
     resolve_agent_config_dir,
 )
 from .agent_runtime.usage import AgentUsageTracker, estimate_token_count
 
 
-class AgentProviderAdapter(ABC):
-    """Base contract for pluggable Producer Agent providers."""
-
-    provider_id: str = ""
-    display_name: str = ""
-    auth_mode: str = "local"
-    transport: str = "local"
-    acp_host_id: str = ""
-    command: str = ""
-
-    @abstractmethod
-    def is_available(self) -> bool:
-        """Return True if this provider is authenticated/ready to handle turns."""
-
-    @abstractmethod
-    def status_detail(self) -> str:
-        """Short human-readable status shown in the Provider selector."""
-
-    @abstractmethod
-    def run_turn(self, request: AgentTurnRequest) -> AgentTurnResponse:
-        """Process one user turn and return a structured response."""
-
-    def run_turn_stream(
-        self,
-        request: AgentTurnRequest,
-        on_chunk: Optional[StreamCallback] = None,
-        context_bundle: Optional[Dict[str, Any]] = None,
-    ) -> AgentTurnResponse:
-        """
-        Process one turn with optional live streaming callbacks.
-        Adapters without native streaming fall back to `run_turn()` + chunked emission.
-        """
-        resp = self.run_turn(request)
-        if on_chunk is not None and resp.reply_text:
-            seq = 1
-            for tool_ev in resp.tool_activities:
-                on_chunk(StreamChunkEvent(
-                    request_id=request.request_id,
-                    thread_id=request.thread_id,
-                    provider_id=self.provider_id,
-                    seq=seq,
-                    kind="tool_call",
-                    tool_activity=tool_ev,
-                    done=False,
-                ))
-                seq += 1
-            for piece in _chunk_text_for_stream(resp.reply_text):
-                on_chunk(StreamChunkEvent(
-                    request_id=request.request_id,
-                    thread_id=request.thread_id,
-                    provider_id=self.provider_id,
-                    seq=seq,
-                    kind="text",
-                    delta=piece,
-                    done=False,
-                ))
-                seq += 1
-            if resp.usage is not None:
-                on_chunk(StreamChunkEvent(
-                    request_id=request.request_id,
-                    thread_id=request.thread_id,
-                    provider_id=self.provider_id,
-                    seq=seq,
-                    kind="usage",
-                    usage=resp.usage,
-                    done=False,
-                ))
-                seq += 1
-            on_chunk(StreamChunkEvent(
-                request_id=request.request_id,
-                thread_id=request.thread_id,
-                provider_id=self.provider_id,
-                seq=seq,
-                kind="done",
-                done=True,
-            ))
-            resp.streamed = True
-        return resp
-
-    def cancel_active(self, request_id: str) -> bool:
-        """Optional hook to cancel an in-flight streaming turn."""
-        return False
-
-    def info(self) -> ProviderInfo:
-        return ProviderInfo(
-            provider_id=self.provider_id,
-            display_name=self.display_name,
-            auth_mode=self.auth_mode,
-            available=self.is_available(),
-            status_detail=self.status_detail(),
-            transport=self.transport,
-            acp_host_id=self.acp_host_id or self.provider_id,
-            command=self.command,
-            supports_streaming=True,
-            capabilities=["chat", "refine", "streaming", "tool_pills", "action_cards"],
-        )
-
-
-def _chunk_text_for_stream(text: str, max_chunk_chars: int = 96) -> List[str]:
-    """Split text on natural word boundaries into compact UDP-safe stream deltas."""
-    if not text:
-        return []
-    words = text.split(" ")
-    chunks: List[str] = []
-    buf: List[str] = []
-    buf_len = 0
-    for idx, word in enumerate(words):
-        sep = " " if idx < len(words) - 1 else ""
-        piece = word + sep
-        if buf and buf_len + len(piece) > max_chunk_chars:
-            chunks.append("".join(buf))
-            buf = [piece]
-            buf_len = len(piece)
-        else:
-            buf.append(piece)
-            buf_len += len(piece)
-    if buf:
-        chunks.append("".join(buf))
-    return chunks
+_chunk_text_for_stream = chunk_text_for_stream
 
 
 # Curated music-production orchestration cues for fast, deterministic offline advice
@@ -423,8 +316,12 @@ class ApolloLocalAdapter(AgentProviderAdapter):
     display_name = "Apollo Local"
     auth_mode = "local"
     transport = "local"
+    driver_kind = "apollo_local"
+    provider_preset = ""
     acp_host_id = "apollo_local"
     command = "builtin"
+    requires_api_key = False
+    custom = False
 
     def __init__(
         self,
@@ -437,9 +334,28 @@ class ApolloLocalAdapter(AgentProviderAdapter):
         self._urlopen = urlopen_fn or urllib.request.urlopen
         self._connect_timeout = max(0.05, float(connect_timeout))
         self._read_timeout = max(1.0, float(read_timeout))
+        self.model_id = os.getenv("APOLLO_NEURAL_MODEL", "").strip() or "apollo_local_orchestrator"
 
     def is_available(self) -> bool:
         return True
+
+    def auth_status(self) -> str:
+        return "ready"
+
+    def probe(self, timeout_seconds: float = 8.0) -> Dict[str, Any]:
+        t0 = time.monotonic()
+        ep = self._resolve_llm_endpoint(probe_loopback=True)
+        model = os.getenv("APOLLO_NEURAL_MODEL", "").strip() or ("gemma-4-e4b-it" if ep else "apollo_local_orchestrator")
+        return {
+            "provider_id": self.provider_id,
+            "driver_kind": "apollo_local",
+            "available": True,
+            "auth_status": "ready",
+            "status_detail": self.status_detail(),
+            "model_id": model,
+            "auth_methods": [],
+            "latency_ms": int((time.monotonic() - t0) * 1000),
+        }
 
     def status_detail(self) -> str:
         if self._resolve_llm_endpoint(probe_loopback=False):
@@ -1218,10 +1134,17 @@ class AcpStdioAdapter(AgentProviderAdapter):
         self.display_name = host_config.display_name
         self.auth_mode = "subscription_acp"
         self.transport = "custom_acp" if host_config.custom else "acp_stdio"
+        self.driver_kind = "acp_stdio"
+        self.provider_preset = ""
         self.acp_host_id = host_config.host_id
         self.command = " ".join([host_config.command, *host_config.args]).strip()
+        self.requires_api_key = False
+        self.custom = bool(host_config.custom)
         self._active_lock = threading.Lock()
         self._active_sessions: Dict[str, AcpStdioSession] = {}
+        self._cached_auth_status: Optional[str] = None
+        self._cached_auth_methods: List[Dict[str, Any]] = []
+        self._cached_model_id: str = ""
 
     @property
     def host_config(self) -> AcpHostConfig:
@@ -1230,13 +1153,85 @@ class AcpStdioAdapter(AgentProviderAdapter):
     def is_available(self) -> bool:
         return self._host.enabled and (resolve_acp_command(self._host) is not None)
 
+    def auth_status(self) -> str:
+        if not self._host.enabled:
+            return "disabled"
+        if resolve_acp_command(self._host) is None:
+            return "not_installed"
+        if self._cached_auth_status in ("ready", "auth_required"):
+            return self._cached_auth_status
+        return "ready"
+
+    def cached_auth_methods(self) -> List[Dict[str, Any]]:
+        return list(self._cached_auth_methods)
+
     def status_detail(self) -> str:
         if not self._host.enabled:
             return "Disabled in Agent Settings"
         cmd = resolve_acp_command(self._host)
         if cmd:
+            if self._cached_auth_status == "auth_required":
+                return f"Sign in required ({Path(cmd[0]).name})"
             return f"ACP CLI ready ({Path(cmd[0]).name})"
         return f"Not installed - {self._host.auth_hint or self._host.command}"
+
+    def info(self) -> ProviderInfo:
+        self.model_id = self._cached_model_id
+        return super().info()
+
+    def probe(self, timeout_seconds: float = 15.0) -> Dict[str, Any]:
+        session = AcpStdioSession(host=self._host)
+        res = session.probe(timeout_seconds=timeout_seconds)
+        if res.get("auth_status") in ("ready", "auth_required"):
+            self._cached_auth_status = str(res["auth_status"])
+        if isinstance(res.get("auth_methods"), list):
+            self._cached_auth_methods = list(res["auth_methods"])
+        if res.get("model_id"):
+            self._cached_model_id = str(res["model_id"])
+        return res
+
+    def authenticate(self, method_id: str, timeout_seconds: float = 30.0) -> Dict[str, Any]:
+        session = AcpStdioSession(host=self._host)
+        res = session.authenticate(method_id=method_id, timeout_seconds=timeout_seconds)
+        if res.get("status") == "authenticated":
+            self._cached_auth_status = "ready"
+        return res
+
+    def launch_login(self, method_id: str = "") -> Dict[str, Any]:
+        if is_login_terminal_active(self.provider_id):
+            return {
+                "provider_id": self.provider_id,
+                "method_id": method_id or "terminal_login",
+                "status": "launched_terminal",
+                "message": f"Sign-in terminal is already open for {self.display_name}. Complete sign-in there, then click Test.",
+            }
+
+        methods = list(self._cached_auth_methods)
+        if not methods and self.is_available():
+            probe_res = self.probe(timeout_seconds=10.0)
+            if isinstance(probe_res.get("auth_methods"), list):
+                methods = list(probe_res["auth_methods"])
+
+        chosen: Optional[Dict[str, Any]] = None
+        if method_id:
+            chosen = next((m for m in methods if str(m.get("id", "")) == method_id), None)
+        if chosen is None and methods:
+            chosen = methods[0]
+
+        if chosen is not None:
+            kind = str(chosen.get("kind", "agent")).lower()
+            if kind == "api_key":
+                return {
+                    "provider_id": self.provider_id,
+                    "method_id": str(chosen.get("id") or method_id or "api_key"),
+                    "status": "needs_api_key",
+                    "message": str(chosen.get("description") or self._host.auth_hint or "Configure an API key in Setup."),
+                }
+            if kind == "agent" and str(chosen.get("id", "")).strip():
+                return self.authenticate(str(chosen["id"]), timeout_seconds=20.0)
+            return launch_terminal_login(self._host, method=chosen)
+
+        return launch_terminal_login(self._host, method=default_terminal_auth_method(self._host))
 
     def cancel_active(self, request_id: str) -> bool:
         with self._active_lock:
@@ -1261,11 +1256,21 @@ class AcpStdioAdapter(AgentProviderAdapter):
         )
 
         if not self.is_available():
+            fallback_reason = (
+                "Provider disabled in Agent Settings"
+                if not self._host.enabled
+                else f"CLI '{self._host.command}' not installed"
+            )
             return AgentTurnResponse(
                 request_id=request.request_id,
                 thread_id=request.thread_id,
                 provider_id=self.provider_id,
                 provider_name=self.display_name,
+                actual_provider_id="apollo_local",
+                actual_model_id="apollo_local_fallback",
+                fallback_used=True,
+                fallback_reason=fallback_reason,
+                auth_methods=[default_terminal_auth_method(self._host)],
                 agency_mode=agency.value,
                 reply_text=(
                     f"{self.display_name} ACP host is not connected yet ({self._host.auth_hint}). "
@@ -1339,6 +1344,10 @@ class AcpStdioAdapter(AgentProviderAdapter):
                 thread_id=request.thread_id,
                 provider_id=self.provider_id,
                 provider_name=self.display_name,
+                actual_provider_id=self.provider_id,
+                actual_model_id=self._cached_model_id,
+                fallback_used=False,
+                fallback_reason="",
                 agency_mode=agency.value,
                 reply_text="Generation turn cancelled.",
                 tool_activities=outcome.tool_activities,
@@ -1346,11 +1355,25 @@ class AcpStdioAdapter(AgentProviderAdapter):
             )
 
         if not outcome.success:
+            final_status = outcome.status if outcome.status in ("auth_required", "error") else "error"
+            norm_methods = list(outcome.auth_methods)
+            if final_status == "auth_required":
+                self._cached_auth_status = "auth_required"
+                if not norm_methods:
+                    norm_methods = [default_terminal_auth_method(self._host)]
+                self._cached_auth_methods = norm_methods
+
+            fallback_reason = (outcome.error_message or f"ACP {final_status}")[:200]
             return AgentTurnResponse(
                 request_id=request.request_id,
                 thread_id=request.thread_id,
                 provider_id=self.provider_id,
                 provider_name=self.display_name,
+                actual_provider_id="apollo_local",
+                actual_model_id="apollo_local_fallback",
+                fallback_used=True,
+                fallback_reason=fallback_reason,
+                auth_methods=norm_methods,
                 agency_mode=agency.value,
                 reply_text=(
                     f"{self.display_name} returned {outcome.status}: {outcome.error_message}\n\n"
@@ -1365,10 +1388,22 @@ class AcpStdioAdapter(AgentProviderAdapter):
                 tool_notes=[f"ACP Host fallback: {outcome.error_message[:120]}"],
                 tool_activities=outcome.tool_activities + local_draft.tool_activities,
                 action_cards=local_draft.action_cards,
-                usage=outcome.usage,
+                usage=TokenUsageRecord(
+                    provider_id="apollo_local",
+                    acp_host_id="apollo_local",
+                    model_id="apollo_local_fallback",
+                    input_tokens=local_draft.usage.input_tokens if local_draft.usage else 0,
+                    output_tokens=local_draft.usage.output_tokens if local_draft.usage else 0,
+                    latency_ms=local_draft.usage.latency_ms if local_draft.usage else 0,
+                    estimated=True,
+                ),
                 memory_applied=local_draft.memory_applied,
-                status=outcome.status if outcome.status in ("auth_required", "error") else "error",
+                status=final_status,
             )
+
+        self._cached_auth_status = "ready"
+        if outcome.model_id:
+            self._cached_model_id = outcome.model_id
 
         extracted_prompt = self._extract_suggested_prompt(outcome.reply_text) or local_draft.suggested_prompt
         action_cards = _build_action_cards(
@@ -1386,6 +1421,10 @@ class AcpStdioAdapter(AgentProviderAdapter):
             thread_id=request.thread_id,
             provider_id=self.provider_id,
             provider_name=self.display_name,
+            actual_provider_id=self.provider_id,
+            actual_model_id=outcome.model_id or (outcome.usage.model_id if outcome.usage else ""),
+            fallback_used=False,
+            fallback_reason="",
             agency_mode=agency.value,
             reply_text=outcome.reply_text or local_draft.reply_text,
             suggested_prompt=extracted_prompt,
@@ -1480,6 +1519,10 @@ class FrontierSDKStubAdapter(AgentProviderAdapter):
             thread_id=request.thread_id,
             provider_id=self.provider_id,
             provider_name=self.display_name,
+            actual_provider_id="apollo_local",
+            actual_model_id="apollo_local_fallback",
+            fallback_used=True,
+            fallback_reason="Pending sign-in",
             agency_mode=request.agency_mode,
             reply_text=(
                 f"{self.display_name} subscription bridge is not signed in yet ({self._auth_hint}). "
@@ -1512,19 +1555,25 @@ def _default_runtime_dir(config_dir: Optional[Path] = None) -> Path:
 class AgentBridgeRegistry:
     """
     Central coordinator managing:
-    - Active & pluggable Producer Agent providers (Apollo Local + Universal ACP hosts)
-    - User settings (Skills, Knowledgebases, Tools, ACP Hosts, Telemetry Opt-Ins)
+    - Active & pluggable Producer Agent providers (Apollo Local + BYOK HTTP + Universal ACP hosts)
+    - User settings (Skills, Knowledgebases, Tools, Provider Instances, ACP Hosts, Telemetry Opt-Ins)
+    - OS Credential Store for BYOK API keys (never persisted in JSON settings)
     - Multi-thread history & progressive learning memory
-    - Privacy-first per-ACP-host token usage ledger
+    - Privacy-first per-provider token usage ledger
     - Modular extension registry
     """
 
-    def __init__(self, config_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        config_dir: Optional[Path] = None,
+        secret_store: Optional[SecretStore] = None,
+    ) -> None:
         base_dir = _default_runtime_dir(config_dir)
         self.settings_store = AgentSettingsStore(base_dir / "agent_settings.json")
         self.memory_store = AgentMemoryStore(base_dir / "agent_memory.json")
         self.usage_tracker = AgentUsageTracker(base_dir / "agent_usage.json")
         self.module_registry = AgentModuleRegistry()
+        self.secret_store: SecretStore = secret_store or create_default_secret_store()
 
         self._lock = threading.RLock()
         self._adapters: Dict[str, AgentProviderAdapter] = {}
@@ -1533,10 +1582,28 @@ class AgentBridgeRegistry:
 
     def _rebuild_adapters_from_settings(self) -> None:
         with self._lock:
+            prev_adapters = dict(self._adapters)
+            settings = self.settings_store.get()
             adapters: Dict[str, AgentProviderAdapter] = {}
             adapters["apollo_local"] = ApolloLocalAdapter()
-            for host in self.settings_store.get().acp_hosts:
-                adapters[host.host_id] = AcpStdioAdapter(host, settings_store=self.settings_store)
+
+            for inst in settings.provider_instances:
+                if inst.driver_kind == "byok_http":
+                    byok = ByokHttpAdapter(inst, secret_store=self.secret_store)
+                    prev = prev_adapters.get(inst.provider_id)
+                    if isinstance(prev, ByokHttpAdapter):
+                        byok._cached_auth_status = prev._cached_auth_status
+                    adapters[inst.provider_id] = byok
+
+            for host in settings.acp_hosts:
+                acp = AcpStdioAdapter(host, settings_store=self.settings_store)
+                prev = prev_adapters.get(host.host_id)
+                if isinstance(prev, AcpStdioAdapter):
+                    acp._cached_auth_status = prev._cached_auth_status
+                    acp._cached_auth_methods = list(prev._cached_auth_methods)
+                    acp._cached_model_id = prev._cached_model_id
+                adapters[host.host_id] = acp
+
             for pid, custom in self._custom_adapters.items():
                 adapters[pid] = custom
             self._adapters = adapters
@@ -1565,15 +1632,144 @@ class AgentBridgeRegistry:
         return False
 
     # ------------------------------------------------------------------
+    # P1 Provider Probe, Auth/Login, Secrets & Registry API
+    # ------------------------------------------------------------------
+    def probe_provider(self, provider_id: str, timeout_seconds: float = 15.0) -> Dict[str, Any]:
+        pid = str(provider_id or "").strip()
+        with self._lock:
+            adapter = self._adapters.get(pid)
+        if adapter is None:
+            return {
+                "provider_id": pid,
+                "driver_kind": "unknown",
+                "available": False,
+                "auth_status": "error",
+                "status_detail": f"Unknown provider '{pid}'.",
+                "model_id": "",
+                "auth_methods": [],
+                "latency_ms": 0,
+            }
+        return adapter.probe(timeout_seconds=timeout_seconds)
+
+    def login_provider(self, provider_id: str, method_id: str = "") -> Dict[str, Any]:
+        pid = str(provider_id or "").strip()
+        mid = str(method_id or "").strip()
+        with self._lock:
+            adapter = self._adapters.get(pid)
+        if adapter is None:
+            return {
+                "provider_id": pid,
+                "method_id": mid,
+                "status": "error",
+                "message": f"Unknown provider '{pid}'.",
+            }
+        if isinstance(adapter, AcpStdioAdapter):
+            return adapter.launch_login(method_id=mid)
+        if isinstance(adapter, ByokHttpAdapter):
+            if adapter.has_api_key() or not adapter.requires_api_key:
+                return {
+                    "provider_id": pid,
+                    "method_id": mid or "api_key",
+                    "status": "authenticated",
+                    "message": f"{adapter.display_name} API key is configured. Click Test to verify connectivity.",
+                }
+            return {
+                "provider_id": pid,
+                "method_id": mid or "api_key",
+                "status": "needs_api_key",
+                "message": adapter.config.auth_hint or f"Enter and save an API key for {adapter.display_name} in Setup.",
+            }
+        return {
+            "provider_id": pid,
+            "method_id": mid,
+            "status": "authenticated",
+            "message": f"{adapter.display_name} does not require sign-in.",
+        }
+
+    def set_provider_api_key(self, provider_id: str, api_key: str) -> Dict[str, Any]:
+        pid = str(provider_id or "").strip()
+        if not pid:
+            raise ValueError("provider_id is required")
+        cleaned_key = str(api_key or "").strip()
+        if not cleaned_key:
+            self.secret_store.delete_secret(pid)
+            has_key = False
+        else:
+            self.secret_store.set_secret(pid, cleaned_key)
+            has_key = True
+        with self._lock:
+            adapter = self._adapters.get(pid)
+            if isinstance(adapter, ByokHttpAdapter):
+                adapter._cached_auth_status = None
+        return {"provider_id": pid, "has_api_key": has_key}
+
+    def delete_provider_api_key(self, provider_id: str) -> Dict[str, Any]:
+        pid = str(provider_id or "").strip()
+        if not pid:
+            raise ValueError("provider_id is required")
+        self.secret_store.delete_secret(pid)
+        with self._lock:
+            adapter = self._adapters.get(pid)
+            if isinstance(adapter, ByokHttpAdapter):
+                adapter._cached_auth_status = None
+            has_key = adapter.has_api_key() if adapter is not None else self.secret_store.has_secret(pid)
+        return {"provider_id": pid, "has_api_key": has_key}
+
+    def get_provider_registry(self) -> Dict[str, Any]:
+        entries = default_provider_registry_entries()
+        out: List[Dict[str, Any]] = []
+        for entry in entries:
+            item = dict(entry)
+            if item.get("driver_kind") == "acp_stdio":
+                probe_host = AcpHostConfig(
+                    host_id=str(item.get("registry_id", "")),
+                    display_name=str(item.get("display_name", "")),
+                    command=str(item.get("command", "")),
+                    args=list(item.get("args") or []),
+                )
+                item["installed"] = resolve_acp_command(probe_host) is not None
+            else:
+                item["installed"] = True
+            out.append(item)
+        return {"schema_version": 1, "entries": out}
+
+    # ------------------------------------------------------------------
     # Settings, Usage & Memory API (for OSC / JSON-RPC / Desktop UI)
     # ------------------------------------------------------------------
     def get_settings(self) -> Dict[str, Any]:
-        return self.settings_store.to_dict()
+        data = self.settings_store.to_dict()
+        instances = data.get("provider_instances")
+        if isinstance(instances, list):
+            enriched: List[Dict[str, Any]] = []
+            with self._lock:
+                adapters = dict(self._adapters)
+            for inst in instances:
+                if not isinstance(inst, dict):
+                    continue
+                item = dict(inst)
+                pid = str(item.get("provider_id", ""))
+                adapter = adapters.get(pid)
+                if adapter is not None:
+                    info = adapter.info().to_dict()
+                    item["has_api_key"] = info["has_api_key"]
+                    item["auth_status"] = info["auth_status"]
+                    item["available"] = info["available"]
+                    item["status_detail"] = info["status_detail"]
+                    item["auth_methods"] = info["auth_methods"]
+                else:
+                    item.setdefault("has_api_key", self.secret_store.has_secret(pid))
+                    item.setdefault("auth_status", "disabled" if not item.get("enabled", True) else "ready")
+                    item.setdefault("available", False)
+                    item.setdefault("status_detail", "")
+                    item.setdefault("auth_methods", [])
+                enriched.append(item)
+            data["provider_instances"] = enriched
+        return data
 
     def update_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
-        updated = self.settings_store.update(patch)
+        self.settings_store.update(patch)
         self._rebuild_adapters_from_settings()
-        return updated.to_dict()
+        return self.get_settings()
 
     def get_usage_breakdown(self) -> Dict[str, Any]:
         privacy = self.settings_store.get().telemetry

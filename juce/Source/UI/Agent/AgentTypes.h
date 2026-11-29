@@ -284,6 +284,51 @@ struct TokenUsageInfo
 };
 
 //==============================================================================
+struct AuthMethodInfo
+{
+    juce::String id;
+    juce::String name;
+    juce::String description;
+    juce::String kind; // "agent" | "terminal" | "api_key"
+    juce::String command;
+    juce::StringArray args;
+
+    static AuthMethodInfo fromVar(const juce::var& v)
+    {
+        AuthMethodInfo m;
+        if (auto* obj = v.getDynamicObject())
+        {
+            m.id = obj->getProperty("id").toString();
+            m.name = obj->getProperty("name").toString();
+            m.description = obj->getProperty("description").toString();
+            m.kind = obj->getProperty("kind").toString();
+            m.command = obj->getProperty("command").toString();
+            if (auto* arr = obj->getProperty("args").getArray())
+            {
+                for (const auto& item : *arr)
+                    m.args.add(item.toString());
+            }
+        }
+        return m;
+    }
+
+    juce::var toVar() const
+    {
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        obj->setProperty("id", id);
+        obj->setProperty("name", name);
+        obj->setProperty("description", description);
+        obj->setProperty("kind", kind);
+        obj->setProperty("command", command);
+        juce::Array<juce::var> argsArr;
+        for (const auto& a : args)
+            argsArr.add(a);
+        obj->setProperty("args", argsArr);
+        return juce::var(obj.get());
+    }
+};
+
+//==============================================================================
 struct AgentStreamChunk
 {
     juce::String requestId;

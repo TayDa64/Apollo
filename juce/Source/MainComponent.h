@@ -122,6 +122,11 @@ public:
     void agentUsageResetRequested(const juce::String& hostId) override;
     void agentMemoryGetRequested(const juce::String& projectId) override;
     void agentMemoryFeedbackRequested(const juce::String& feedbackJson) override;
+    void agentProviderProbeRequested(const juce::String& providerId) override;
+    void agentProviderLoginRequested(const juce::String& providerId, const juce::String& methodId) override;
+    void agentProviderKeySetRequested(const juce::String& providerId, const juce::String& apiKey) override;
+    void agentProviderKeyDeleteRequested(const juce::String& providerId) override;
+    void agentRegistryGetRequested() override;
     void agentApplyParametersRequested(int bpm, const juce::String& genre, bool undoable) override;
     void agentUndoRequested() override;
     void sidebarCollapseToggled(bool collapsed) override;
@@ -182,6 +187,9 @@ public:
     void onAgentSettingsReceived(const juce::String& json) override;
     void onAgentUsageReceived(const juce::String& json) override;
     void onAgentMemoryReceived(const juce::String& json) override;
+    void onAgentProviderProbeReceived(const juce::String& json) override;
+    void onAgentProviderLoginReceived(const juce::String& json) override;
+    void onAgentRegistryReceived(const juce::String& json) override;
     
     //==============================================================================
     // TakeLanePanel::Listener

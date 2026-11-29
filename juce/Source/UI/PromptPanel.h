@@ -17,6 +17,7 @@
 #pragma once
 
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <unordered_map>
 #include "../Application/AppState.h"
 #include "../Communication/Messages.h"
 #include "../Project/AgentThreadState.h"
@@ -60,6 +61,17 @@ public:
         virtual void agentUsageResetRequested(const juce::String& hostId) { juce::ignoreUnused(hostId); }
         virtual void agentMemoryGetRequested(const juce::String& projectId) { juce::ignoreUnused(projectId); }
         virtual void agentMemoryFeedbackRequested(const juce::String& feedbackJson) { juce::ignoreUnused(feedbackJson); }
+        virtual void agentProviderProbeRequested(const juce::String& providerId) { juce::ignoreUnused(providerId); }
+        virtual void agentProviderLoginRequested(const juce::String& providerId, const juce::String& methodId)
+        {
+            juce::ignoreUnused(providerId, methodId);
+        }
+        virtual void agentProviderKeySetRequested(const juce::String& providerId, const juce::String& apiKey)
+        {
+            juce::ignoreUnused(providerId, apiKey);
+        }
+        virtual void agentProviderKeyDeleteRequested(const juce::String& providerId) { juce::ignoreUnused(providerId); }
+        virtual void agentRegistryGetRequested() {}
         virtual void agentApplyParametersRequested(int bpm, const juce::String& genre, bool undoable)
         {
             juce::ignoreUnused(bpm, genre, undoable);
@@ -129,13 +141,16 @@ public:
     /** Update provider selector options from /agent/providers_response JSON */
     void updateProvidersFromJson(const juce::String& json);
 
-    /** Update cached settings/usage/memory JSON and refresh open settings dialog */
+    /** Update cached settings/usage/memory/registry/probe/login JSON and refresh open settings dialog */
     void updateAgentSettingsFromJson(const juce::String& json);
     void updateAgentUsageFromJson(const juce::String& json);
     void updateAgentMemoryFromJson(const juce::String& json);
+    void updateAgentRegistryFromJson(const juce::String& json);
+    void updateAgentProviderProbeFromJson(const juce::String& json);
+    void updateAgentProviderLoginFromJson(const juce::String& json);
 
-    /** Open the modular Agent Settings / Usage / Memory dialog */
-    void openAgentSettingsDialog();
+    /** Open the modular Agent Settings / Auth / Usage / Memory dialog */
+    void openAgentSettingsDialog(bool focusProvidersTab = false);
 
     /** Stop an active agent stream turn, finalizing the partial card and ignoring late chunks/replies */
     bool stopActiveAgentStream();
@@ -146,14 +161,19 @@ public:
     juce::String getContextChipTooltip() { return contextChipButton.getTooltip(); }
     int getChatCardCount() const { return chatCards.size(); }
     bool isAgentStreamActive() const { return isAgentStreaming; }
+    juce::String getLastCardHeaderText() const;
     juce::String getLastCardBodyText() const;
     int getLastCardToolCount() const;
     bool isLastCardToolsExpanded() const;
     void toggleLastCardToolsExpanded();
     juce::String getLastCardPrimaryActionLabel() const;
+    juce::String getLastCardSecondaryActionLabel() const;
     juce::String getLastCardTertiaryActionLabel() const;
     void triggerLastCardPrimaryAction();
+    void triggerLastCardSecondaryAction();
     void triggerLastCardTertiaryAction();
+    juce::String getProviderDisplayLabel(const juce::String& providerId) const;
+    void triggerAskAgentForTesting() { triggerAskAgent(); }
     void triggerGenerateForTesting() { triggerGenerate(); }
     
     /** Get the prompt history manager */
@@ -210,6 +230,8 @@ private:
     void cancelActiveStreamIfNeeded();
     void recordCancelledStreamRequest(const juce::String& requestId);
     bool isStreamRequestCancelled(const juce::String& requestId) const;
+    void updateAskButtonStreamingStyle();
+    juce::String resolveProviderDisplayName(const juce::String& providerId) const;
     SessionContextSnapshot buildCurrentContextSnapshot() const;
     
     // AppState::Listener
@@ -235,6 +257,7 @@ private:
     juce::TextButton settingsButton{ "Setup" };
     std::unique_ptr<CollapseChevronButton> collapseButton;
     juce::StringArray providerIds;
+    std::unordered_map<std::string, juce::String> providerBaseNames;
     juce::String pendingProviderId;
     juce::String lastSelectedProviderId { "apollo_local" };
     juce::String lastSelectedProviderLabel { "Apollo Local" };
@@ -254,10 +277,14 @@ private:
     // Toggleable auto-attached Session Context chip
     juce::TextButton contextChipButton;
 
-    // Cached JSON for Settings / Usage / Memory dialog
+    // Cached JSON for Settings / Auth / Usage / Memory dialog
     juce::String lastSettingsJson;
     juce::String lastUsageJson;
     juce::String lastMemoryJson;
+    juce::String lastRegistryJson;
+    juce::String lastProbeJson;
+    juce::String lastLoginJson;
+    std::unordered_map<std::string, int64_t> recentCardLoginClickMs;
     std::unique_ptr<AgentSettingsDialogWindow> settingsWindow;
 
     // Chat thread viewport

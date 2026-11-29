@@ -109,6 +109,9 @@ public:
         virtual void onAgentSettingsReceived(const juce::String& json) { juce::ignoreUnused(json); }
         virtual void onAgentUsageReceived(const juce::String& json) { juce::ignoreUnused(json); }
         virtual void onAgentMemoryReceived(const juce::String& json) { juce::ignoreUnused(json); }
+        virtual void onAgentProviderProbeReceived(const juce::String& json) { juce::ignoreUnused(json); }
+        virtual void onAgentProviderLoginReceived(const juce::String& json) { juce::ignoreUnused(json); }
+        virtual void onAgentRegistryReceived(const juce::String& json) { juce::ignoreUnused(json); }
     };
     
     //==============================================================================
@@ -175,6 +178,11 @@ public:
     void sendAgentUsageReset(const juce::String& hostId = {});
     void sendAgentMemoryGet(const juce::String& projectId = {});
     void sendAgentMemoryFeedback(const juce::String& feedbackJson);
+    void sendAgentProviderProbe(const juce::String& providerId);
+    void sendAgentProviderLogin(const juce::String& providerId, const juce::String& methodId = {});
+    void sendAgentProviderKeySet(const juce::String& providerId, const juce::String& apiKey);
+    void sendAgentProviderKeyDelete(const juce::String& providerId);
+    void sendAgentRegistryGet();
     
     //==============================================================================
     // Listeners
@@ -233,6 +241,9 @@ private:
     void handleAgentSettings(const juce::OSCMessage& message);
     void handleAgentUsage(const juce::OSCMessage& message);
     void handleAgentMemory(const juce::OSCMessage& message);
+    void handleAgentProviderProbe(const juce::OSCMessage& message);
+    void handleAgentProviderLogin(const juce::OSCMessage& message);
+    void handleAgentRegistry(const juce::OSCMessage& message);
     void handleAgentChunk(const juce::OSCMessage& message);
     void dispatchAgentJsonPayload(const juce::String& targetAddress, const juce::String& jsonStr);
     static bool isSupportedAgentChunkTarget(const juce::String& targetAddress);

@@ -3414,6 +3414,7 @@ void MainComponent::onConnectionStatusChanged(bool connected)
         oscBridge->sendAgentSettingsGet();
         oscBridge->sendAgentUsageGet();
         oscBridge->sendAgentMemoryGet(appState.getCurrentProjectFile().getFileNameWithoutExtension());
+        oscBridge->sendAgentRegistryGet();
     }
 
     if (connected && !initialInstrumentsRequested)
@@ -4266,6 +4267,36 @@ void MainComponent::agentMemoryFeedbackRequested(const juce::String& feedbackJso
         oscBridge->sendAgentMemoryFeedback(feedbackJson);
 }
 
+void MainComponent::agentProviderProbeRequested(const juce::String& providerId)
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendAgentProviderProbe(providerId);
+}
+
+void MainComponent::agentProviderLoginRequested(const juce::String& providerId, const juce::String& methodId)
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendAgentProviderLogin(providerId, methodId);
+}
+
+void MainComponent::agentProviderKeySetRequested(const juce::String& providerId, const juce::String& apiKey)
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendAgentProviderKeySet(providerId, apiKey);
+}
+
+void MainComponent::agentProviderKeyDeleteRequested(const juce::String& providerId)
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendAgentProviderKeyDelete(providerId);
+}
+
+void MainComponent::agentRegistryGetRequested()
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendAgentRegistryGet();
+}
+
 void MainComponent::agentApplyParametersRequested(int bpm, const juce::String& genre, bool undoable)
 {
     juce::ignoreUnused(undoable);
@@ -4346,6 +4377,24 @@ void MainComponent::onAgentMemoryReceived(const juce::String& json)
 {
     if (promptPanel)
         promptPanel->updateAgentMemoryFromJson(json);
+}
+
+void MainComponent::onAgentProviderProbeReceived(const juce::String& json)
+{
+    if (promptPanel)
+        promptPanel->updateAgentProviderProbeFromJson(json);
+}
+
+void MainComponent::onAgentProviderLoginReceived(const juce::String& json)
+{
+    if (promptPanel)
+        promptPanel->updateAgentProviderLoginFromJson(json);
+}
+
+void MainComponent::onAgentRegistryReceived(const juce::String& json)
+{
+    if (promptPanel)
+        promptPanel->updateAgentRegistryFromJson(json);
 }
 
 //==============================================================================

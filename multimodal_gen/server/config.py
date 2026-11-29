@@ -171,6 +171,11 @@ class OSCAddresses:
     AGENT_USAGE_RESET = "/agent/usage/reset"
     AGENT_MEMORY_GET = "/agent/memory/get"
     AGENT_MEMORY_FEEDBACK = "/agent/memory/feedback"
+    AGENT_PROVIDER_PROBE = "/agent/provider/probe"
+    AGENT_PROVIDER_LOGIN = "/agent/provider/login"
+    AGENT_PROVIDER_KEY_SET = "/agent/provider/key_set"
+    AGENT_PROVIDER_KEY_DELETE = "/agent/provider/key_delete"
+    AGENT_REGISTRY_GET = "/agent/registry/get"
     
     # Outgoing (Python → JUCE)
     PROGRESS = "/progress"
@@ -200,6 +205,9 @@ class OSCAddresses:
     AGENT_USAGE_RESPONSE = "/agent/usage_response"
     AGENT_MEMORY_RESPONSE = "/agent/memory_response"
     AGENT_CHUNK = "/agent/chunk"
+    AGENT_PROVIDER_PROBE_RESPONSE = "/agent/provider/probe_response"
+    AGENT_PROVIDER_LOGIN_RESPONSE = "/agent/provider/login_response"
+    AGENT_REGISTRY_RESPONSE = "/agent/registry_response"
 
     # Intelligence notifications (Python → JUCE, push)
     INTEL_GENRE_DNA = "/intel/genre_dna"             # Genre DNA computed

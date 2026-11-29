@@ -3,13 +3,16 @@
 
     AgentSettingsDialog.cpp
 
-    Implementation of the 4-tab native JUCE Agent Settings / Usage / Memory dialog.
+    Implementation of the 5-tab native JUCE Agent Settings / Auth / Usage / Memory dialog.
 
   ==============================================================================
 */
 
 #include "AgentSettingsDialog.h"
 #include "../Theme/ColourScheme.h"
+#include <cmath>
+#include <unordered_map>
+#include <vector>
 
 namespace
 {
@@ -30,7 +33,58 @@ namespace
         ed.setColour(juce::TextEditor::backgroundColourId, AppColours::surface.darker(0.15f));
         ed.setColour(juce::TextEditor::textColourId, AppColours::textPrimary);
         ed.setColour(juce::TextEditor::outlineColourId, AppColours::border);
-        ed.setFont(juce::Font(juce::FontOptions(12.5f)));
+        ed.setFont(juce::Font(juce::FontOptions(12.0f)));
+    }
+
+    juce::String makeSlugId(const juce::String& name, const juce::String& prefix)
+    {
+        juce::String slug = name.toLowerCase()
+            .retainCharacters("abcdefghijklmnopqrstuvwxyz0123456789_ -")
+            .replaceCharacter(' ', '_')
+            .replaceCharacter('-', '_');
+        while (slug.contains("__"))
+            slug = slug.replace("__", "_");
+        slug = slug.trimCharactersAtStart("_").trimCharactersAtEnd("_");
+        if (slug.isEmpty())
+            slug = prefix + "_" + juce::Uuid().toString().substring(0, 6);
+        return slug;
+    }
+
+    juce::String extractFirstAuthMethodId(const juce::var& authMethodsVar)
+    {
+        if (auto* arr = authMethodsVar.getArray())
+        {
+            for (const auto& item : *arr)
+            {
+                if (auto* obj = item.getDynamicObject())
+                {
+                    const auto id = obj->getProperty("id").toString().trim();
+                    if (id.isNotEmpty())
+                        return id;
+                }
+            }
+        }
+        return {};
+    }
+
+    juce::var parseEnvOverrides(const juce::String& raw)
+    {
+        juce::DynamicObject::Ptr envObj = new juce::DynamicObject();
+        const juce::String normalized = raw.replace("\r\n", ";").replace("\n", ";").replace(",", ";");
+        auto pairs = juce::StringArray::fromTokens(normalized, ";", "\"");
+        for (const auto& pairRaw : pairs)
+        {
+            const auto pair = pairRaw.trim();
+            const int eqIdx = pair.indexOfChar('=');
+            if (eqIdx > 0)
+            {
+                const auto k = pair.substring(0, eqIdx).trim();
+                const auto v = pair.substring(eqIdx + 1).trim().unquoted();
+                if (k.isNotEmpty())
+                    envObj->setProperty(k, v);
+            }
+        }
+        return juce::var(envObj.get());
     }
 
     class RemovableToggleRow : public juce::Component
@@ -80,7 +134,1144 @@ namespace
 }
 
 //==============================================================================
-// Tab 1: Skills & Knowledgebases
+// Tab 1: Providers & Auth (BYOK Direct HTTP, ACP CLI Hosts, Zed-style Registry)
+//==============================================================================
+class AgentSettingsContent::ProvidersAuthTab : public juce::Component,
+                                             private juce::Timer
+{
+public:
+    static constexpr int64_t kProbeTimeoutMs = 25000;
+    static constexpr int64_t kLoginTimeoutMs = 15000;
+
+    explicit ProvidersAuthTab(AgentSettingsContent& p) : owner(p)
+    {
+        viewport.setViewedComponent(&listContainer, false);
+        viewport.setScrollBarsShown(true, false);
+        addAndMakeVisible(viewport);
+
+        // --- Add BYOK / Remote Model Instance form ---
+        addByokLabel.setText("Add BYOK / Remote Model Instance", juce::dontSendNotification);
+        addByokLabel.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
+        addByokLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+        addAndMakeVisible(addByokLabel);
+
+        styleEditor(byokNameInput, "Instance name (e.g. Remote Gemma 26B)");
+        addAndMakeVisible(byokNameInput);
+
+        byokPresetCombo.addItem("Gemini AI Studio", 1);
+        byokPresetCombo.addItem("Anthropic Claude", 2);
+        byokPresetCombo.addItem("OpenAI", 3);
+        byokPresetCombo.addItem("OpenAI-Compatible / Remote", 4);
+        byokPresetCombo.setSelectedId(1, juce::dontSendNotification);
+        byokPresetCombo.onChange = [this]() { applyByokPresetDefaults(); };
+        addAndMakeVisible(byokPresetCombo);
+
+        styleEditor(byokModelInput, "Model ID (e.g. gemini-2.5-flash)");
+        addAndMakeVisible(byokModelInput);
+
+        styleEditor(byokBaseUrlInput, "Base URL (e.g. https://generativelanguage.googleapis.com/v1beta)");
+        addAndMakeVisible(byokBaseUrlInput);
+
+        styleButton(addByokBtn, true);
+        addByokBtn.onClick = [this]() { handleAddByokInstance(); };
+        addAndMakeVisible(addByokBtn);
+
+        // --- ACP Registry & Custom ACP Host form ---
+        addAcpLabel.setText("ACP Registry & Custom ACP Stdio Host", juce::dontSendNotification);
+        addAcpLabel.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
+        addAcpLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+        addAndMakeVisible(addAcpLabel);
+
+        registryCombo.setTextWhenNothingSelected("Loading ACP / BYOK Registry...");
+        addAndMakeVisible(registryCombo);
+
+        styleButton(addRegistryBtn, false);
+        addRegistryBtn.onClick = [this]() { handleAddFromRegistry(); };
+        addAndMakeVisible(addRegistryBtn);
+
+        styleEditor(acpNameInput, "Custom ACP name");
+        styleEditor(acpCmdInput, "CLI command (e.g. agy acp or gemini --acp -e none)");
+        styleEditor(acpEnvInput, "Env overrides (e.g. GEMINI_CONFIG_DIR=C:\\path)");
+        addAndMakeVisible(acpNameInput);
+        addAndMakeVisible(acpCmdInput);
+        addAndMakeVisible(acpEnvInput);
+
+        styleButton(addAcpBtn, true);
+        addAcpBtn.onClick = [this]() { handleAddCustomAcp(); };
+        addAndMakeVisible(addAcpBtn);
+
+        // --- Live probe/login feedback banner ---
+        feedbackLabel.setText(
+            "API keys are stored in OS Credential Manager (never in settings JSON). Click Test or Sign In to verify.",
+            juce::dontSendNotification);
+        feedbackLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
+        feedbackLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+        feedbackLabel.setColour(juce::Label::backgroundColourId, AppColours::surface.darker(0.18f));
+        feedbackLabel.setColour(juce::Label::outlineColourId, AppColours::border);
+        feedbackLabel.setJustificationType(juce::Justification::centredLeft);
+        addAndMakeVisible(feedbackLabel);
+
+        applyByokPresetDefaults();
+    }
+
+    ~ProvidersAuthTab() override
+    {
+        stopTimer();
+    }
+
+    int getByokCount() const { return byokRowCount; }
+    int getAcpCount() const { return acpRowCount; }
+    int getRegistryCount() const { return (int)registryEntries.size(); }
+    juce::String getFeedbackText() const { return feedbackLabel.getText(); }
+
+    bool isProbeInFlight(const juce::String& providerId) const
+    {
+        const auto it = inFlightProbeUntilMs.find(providerId.toStdString());
+        return it != inFlightProbeUntilMs.end() && juce::Time::currentTimeMillis() < it->second;
+    }
+
+    bool isLoginInFlight(const juce::String& providerId) const
+    {
+        const auto it = inFlightLoginUntilMs.find(providerId.toStdString());
+        return it != inFlightLoginUntilMs.end() && juce::Time::currentTimeMillis() < it->second;
+    }
+
+    void markProbeInFlight(const juce::String& providerId)
+    {
+        if (providerId.isEmpty())
+            return;
+        inFlightProbeUntilMs[providerId.toStdString()] = juce::Time::currentTimeMillis() + kProbeTimeoutMs;
+        if (!isTimerRunning())
+            startTimer(500);
+    }
+
+    void markLoginInFlight(const juce::String& providerId)
+    {
+        if (providerId.isEmpty())
+            return;
+        inFlightLoginUntilMs[providerId.toStdString()] = juce::Time::currentTimeMillis() + kLoginTimeoutMs;
+        if (!isTimerRunning())
+            startTimer(500);
+    }
+
+    bool triggerProviderLoginForTesting(const juce::String& providerId)
+    {
+        auto it = acpRowLookup.find(providerId.toStdString());
+        if (it == acpRowLookup.end() || it->second == nullptr)
+            return false;
+        return it->second->triggerLoginAction();
+    }
+
+    bool triggerProviderProbeForTesting(const juce::String& providerId)
+    {
+        if (auto it = byokRowLookup.find(providerId.toStdString()); it != byokRowLookup.end() && it->second != nullptr)
+            return it->second->triggerTestAction();
+        if (auto it = acpRowLookup.find(providerId.toStdString()); it != acpRowLookup.end() && it->second != nullptr)
+            return it->second->triggerTestAction();
+        return false;
+    }
+
+    juce::String getProviderLoginButtonLabel(const juce::String& providerId) const
+    {
+        if (auto it = acpRowLookup.find(providerId.toStdString()); it != acpRowLookup.end() && it->second != nullptr)
+            return it->second->getSignInButtonText();
+        return {};
+    }
+
+    juce::String getProviderTestButtonLabel(const juce::String& providerId) const
+    {
+        if (auto it = byokRowLookup.find(providerId.toStdString()); it != byokRowLookup.end() && it->second != nullptr)
+            return it->second->getTestButtonText();
+        if (auto it = acpRowLookup.find(providerId.toStdString()); it != acpRowLookup.end() && it->second != nullptr)
+            return it->second->getTestButtonText();
+        return {};
+    }
+
+    void updateSettingsFromJson(const juce::var& parsed)
+    {
+        rows.clear();
+        rowHeights.clear();
+        byokRowLookup.clear();
+        acpRowLookup.clear();
+        listContainer.removeAllChildren();
+        byokRowCount = 0;
+        acpRowCount = 0;
+
+        auto* obj = parsed.getDynamicObject();
+        if (!obj)
+            return;
+
+        auto addHeader = [this](const juce::String& title) {
+            auto* lbl = new juce::Label({}, title);
+            lbl->setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
+            lbl->setColour(juce::Label::textColourId, AppColours::accent);
+            rows.add(lbl);
+            rowHeights.push_back(22);
+            listContainer.addAndMakeVisible(lbl);
+        };
+
+        std::vector<juce::var> byokItems;
+        std::vector<juce::var> acpItems;
+        bool usingProviderInstances = false;
+
+        if (auto* arr = obj->getProperty("provider_instances").getArray())
+        {
+            usingProviderInstances = true;
+            for (const auto& item : *arr)
+            {
+                if (auto* inst = item.getDynamicObject())
+                {
+                    const auto pid = inst->getProperty("provider_id").toString();
+                    const auto driver = inst->getProperty("driver_kind").toString().toLowerCase();
+                    if (pid == "apollo_local" || driver == "apollo_local")
+                        continue;
+
+                    const auto firstMethod = extractFirstAuthMethodId(inst->getProperty("auth_methods"));
+                    if (pid.isNotEmpty() && firstMethod.isNotEmpty())
+                        cachedAuthMethodIds[pid.toStdString()] = firstMethod;
+
+                    if (driver == "byok_http")
+                        byokItems.push_back(item);
+                    else if (driver == "acp_stdio")
+                        acpItems.push_back(item);
+                }
+            }
+        }
+
+        // Backward-compatible fallback if older server only sends acp_hosts
+        if (!usingProviderInstances)
+        {
+            if (auto* arr = obj->getProperty("acp_hosts").getArray())
+            {
+                for (const auto& item : *arr)
+                    acpItems.push_back(item);
+            }
+        }
+
+        addHeader("BYOK Direct HTTP Providers (OS Credential Manager)");
+        if (byokItems.empty())
+        {
+            auto* emptyLbl = new juce::Label({}, "No BYOK HTTP providers configured yet. Add one below or from the Registry.");
+            emptyLbl->setFont(juce::Font(juce::FontOptions(11.5f)));
+            emptyLbl->setColour(juce::Label::textColourId, AppColours::textSecondary);
+            rows.add(emptyLbl);
+            rowHeights.push_back(22);
+            listContainer.addAndMakeVisible(emptyLbl);
+        }
+        else
+        {
+            for (const auto& item : byokItems)
+            {
+                if (auto* inst = item.getDynamicObject())
+                {
+                    const auto pid = inst->getProperty("provider_id").toString();
+                    const auto name = inst->getProperty("display_name").toString();
+                    const auto modelId = inst->getProperty("model_id").toString();
+                    const auto authStatus = inst->getProperty("auth_status").toString().toLowerCase();
+                    const bool enabled = inst->hasProperty("enabled") ? (bool)inst->getProperty("enabled") : true;
+                    const bool requiresKey = inst->hasProperty("requires_api_key") ? (bool)inst->getProperty("requires_api_key") : true;
+                    const bool hasKey = (bool)inst->getProperty("has_api_key");
+                    const bool isCustom = (bool)inst->getProperty("custom");
+
+                    auto* row = new ByokProviderRow(*this, owner, pid, name, modelId, authStatus, enabled, requiresKey, hasKey, isCustom);
+                    if (isProbeInFlight(pid))
+                        row->setTestInFlight(true);
+                    rows.add(row);
+                    rowHeights.push_back(62);
+                    listContainer.addAndMakeVisible(row);
+                    byokRowLookup[pid.toStdString()] = row;
+                    ++byokRowCount;
+                }
+            }
+        }
+
+        addHeader("ACP Stdio CLI Hosts (Reuses Subscription CLI Login)");
+        if (acpItems.empty())
+        {
+            auto* emptyLbl = new juce::Label({}, "No ACP CLI hosts configured. Add from Registry or define a custom ACP CLI below.");
+            emptyLbl->setFont(juce::Font(juce::FontOptions(11.5f)));
+            emptyLbl->setColour(juce::Label::textColourId, AppColours::textSecondary);
+            rows.add(emptyLbl);
+            rowHeights.push_back(22);
+            listContainer.addAndMakeVisible(emptyLbl);
+        }
+        else
+        {
+            for (const auto& item : acpItems)
+            {
+                if (auto* inst = item.getDynamicObject())
+                {
+                    const bool isLegacyHost = !inst->hasProperty("provider_id");
+                    const auto pid = isLegacyHost ? inst->getProperty("host_id").toString()
+                                                  : inst->getProperty("provider_id").toString();
+                    const auto name = inst->getProperty("display_name").toString();
+                    const auto cmd = inst->getProperty("command").toString();
+                    const auto authStatus = inst->getProperty("auth_status").toString().toLowerCase();
+                    const bool enabled = inst->hasProperty("enabled") ? (bool)inst->getProperty("enabled") : true;
+                    const bool isCustom = (bool)inst->getProperty("custom");
+
+                    auto* row = new AcpProviderRow(*this, owner, pid, name, cmd, authStatus, enabled, isCustom, isLegacyHost);
+                    if (isProbeInFlight(pid))
+                        row->setTestInFlight(true);
+                    if (isLoginInFlight(pid))
+                        row->setLoginInFlight(true);
+                    rows.add(row);
+                    rowHeights.push_back(32);
+                    listContainer.addAndMakeVisible(row);
+                    acpRowLookup[pid.toStdString()] = row;
+                    ++acpRowCount;
+                }
+            }
+        }
+
+        resized();
+    }
+
+    void updateRegistryFromJson(const juce::var& parsed)
+    {
+        registryEntries.clear();
+        registryCombo.clear(juce::dontSendNotification);
+
+        auto* obj = parsed.getDynamicObject();
+        if (!obj)
+            return;
+
+        if (auto* arr = obj->getProperty("entries").getArray())
+        {
+            int idx = 1;
+            for (const auto& item : *arr)
+            {
+                if (auto* e = item.getDynamicObject())
+                {
+                    RegistryEntry entry;
+                    entry.registryId = e->getProperty("registry_id").toString();
+                    entry.displayName = e->getProperty("display_name").toString();
+                    entry.driverKind = e->getProperty("driver_kind").toString();
+                    entry.providerPreset = e->getProperty("provider_preset").toString();
+                    entry.command = e->getProperty("command").toString();
+                    entry.baseUrl = e->getProperty("base_url").toString();
+                    entry.defaultModel = e->getProperty("default_model").toString();
+                    entry.authHint = e->getProperty("auth_hint").toString();
+                    entry.description = e->getProperty("description").toString();
+                    entry.installed = (bool)e->getProperty("installed");
+                    if (auto* argsArr = e->getProperty("args").getArray())
+                    {
+                        for (const auto& a : *argsArr)
+                            entry.args.add(a.toString());
+                    }
+
+                    if (entry.registryId.isEmpty())
+                        continue;
+
+                    juce::String label = entry.displayName.isNotEmpty() ? entry.displayName : entry.registryId;
+                    if (entry.driverKind == "byok_http")
+                        label += " [BYOK]";
+                    else if (entry.driverKind == "acp_stdio")
+                        label += " [ACP]";
+                    if (entry.installed)
+                        label += " (Added)";
+
+                    registryEntries.push_back(entry);
+                    registryCombo.addItem(label, idx++);
+                }
+            }
+        }
+
+        if (!registryEntries.empty())
+            registryCombo.setSelectedId(1, juce::dontSendNotification);
+        else
+            registryCombo.setTextWhenNothingSelected("No registry entries available");
+    }
+
+    void updateProbeResultFromJson(const juce::var& parsed)
+    {
+        auto* obj = parsed.getDynamicObject();
+        if (!obj)
+            return;
+
+        const auto pid = obj->getProperty("provider_id").toString();
+        const bool avail = (bool)obj->getProperty("available");
+        const auto authStatus = obj->getProperty("auth_status").toString().toLowerCase();
+        const auto detail = obj->getProperty("status_detail").toString();
+        const int latencyMs = (int)obj->getProperty("latency_ms");
+
+        const auto firstMethod = extractFirstAuthMethodId(obj->getProperty("auth_methods"));
+        if (pid.isNotEmpty() && firstMethod.isNotEmpty())
+            cachedAuthMethodIds[pid.toStdString()] = firstMethod;
+
+        juce::String msg = "Probe " + (pid.isNotEmpty() ? pid : juce::String("provider"));
+        if (authStatus.isNotEmpty())
+            msg << " [" << authStatus << "]";
+        if (detail.isNotEmpty())
+            msg << ": " << detail;
+        if (latencyMs > 0)
+            msg << " (" << juce::String(latencyMs) << "ms)";
+
+        juce::Colour colour = AppColours::textPrimary;
+        if (avail && authStatus == "ready")
+            colour = AppColours::success;
+        else if (authStatus == "auth_required" || authStatus == "missing_key")
+            colour = AppColours::warning;
+        else if (!avail || authStatus == "error" || authStatus == "not_installed")
+            colour = AppColours::error;
+
+        setFeedbackMessage(msg, colour);
+
+        inFlightProbeUntilMs.erase(pid.toStdString());
+        if (inFlightProbeUntilMs.empty() && inFlightLoginUntilMs.empty())
+            stopTimer();
+
+        if (auto it = byokRowLookup.find(pid.toStdString()); it != byokRowLookup.end() && it->second != nullptr)
+        {
+            it->second->setTestInFlight(false);
+            it->second->applyLiveStatus(authStatus, avail);
+        }
+        if (auto it = acpRowLookup.find(pid.toStdString()); it != acpRowLookup.end() && it->second != nullptr)
+        {
+            it->second->setTestInFlight(false);
+            it->second->applyLiveStatus(authStatus, avail);
+        }
+    }
+
+    void updateLoginResultFromJson(const juce::var& parsed)
+    {
+        auto* obj = parsed.getDynamicObject();
+        if (!obj)
+            return;
+
+        const auto pid = obj->getProperty("provider_id").toString();
+        const auto status = obj->getProperty("status").toString().toLowerCase();
+        const auto message = obj->getProperty("message").toString();
+
+        juce::String text = "Login " + (pid.isNotEmpty() ? pid : juce::String("provider"));
+        if (status.isNotEmpty())
+            text << " [" << status << "]";
+        if (message.isNotEmpty())
+            text << ": " << message;
+
+        juce::Colour colour = AppColours::textPrimary;
+        if (status == "authenticated" || status == "launched_terminal")
+            colour = AppColours::success;
+        else if (status == "needs_api_key")
+            colour = AppColours::warning;
+        else if (status == "error")
+            colour = AppColours::error;
+
+        setFeedbackMessage(text, colour);
+
+        inFlightLoginUntilMs.erase(pid.toStdString());
+        if (inFlightProbeUntilMs.empty() && inFlightLoginUntilMs.empty())
+            stopTimer();
+
+        if (auto it = acpRowLookup.find(pid.toStdString()); it != acpRowLookup.end() && it->second != nullptr)
+            it->second->setLoginInFlight(false);
+    }
+
+    juce::String getPreferredAuthMethodId(const juce::String& providerId) const
+    {
+        auto it = cachedAuthMethodIds.find(providerId.toStdString());
+        return it != cachedAuthMethodIds.end() ? it->second : juce::String();
+    }
+
+    void setFeedbackMessage(const juce::String& text, juce::Colour colour)
+    {
+        feedbackLabel.setText(text, juce::dontSendNotification);
+        feedbackLabel.setColour(juce::Label::textColourId, colour);
+    }
+
+    void resized() override
+    {
+        auto b = getLocalBounds().reduced(10);
+
+        // Bottom feedback banner
+        feedbackLabel.setBounds(b.removeFromBottom(24));
+        b.removeFromBottom(6);
+
+        // ACP Registry & Custom ACP form
+        auto acpForm = b.removeFromBottom(74);
+        addAcpLabel.setBounds(acpForm.removeFromTop(16));
+        acpForm.removeFromTop(3);
+        auto regRow = acpForm.removeFromTop(24);
+        addRegistryBtn.setBounds(regRow.removeFromRight(126));
+        regRow.removeFromRight(6);
+        registryCombo.setBounds(regRow);
+        acpForm.removeFromTop(5);
+        auto customAcpRow = acpForm.removeFromTop(24);
+        addAcpBtn.setBounds(customAcpRow.removeFromRight(74));
+        customAcpRow.removeFromRight(6);
+        const int nameW = juce::jmax(100, customAcpRow.getWidth() * 26 / 100);
+        const int cmdW = juce::jmax(130, customAcpRow.getWidth() * 39 / 100);
+        acpNameInput.setBounds(customAcpRow.removeFromLeft(nameW));
+        customAcpRow.removeFromLeft(5);
+        acpCmdInput.setBounds(customAcpRow.removeFromLeft(cmdW));
+        customAcpRow.removeFromLeft(5);
+        acpEnvInput.setBounds(customAcpRow);
+
+        b.removeFromBottom(8);
+
+        // Add BYOK / Remote Model Instance form
+        auto byokForm = b.removeFromBottom(74);
+        addByokLabel.setBounds(byokForm.removeFromTop(16));
+        byokForm.removeFromTop(3);
+        auto byokRow1 = byokForm.removeFromTop(24);
+        const int byokNameW = juce::jmax(120, byokRow1.getWidth() * 34 / 100);
+        const int presetW = juce::jmax(130, byokRow1.getWidth() * 34 / 100);
+        byokNameInput.setBounds(byokRow1.removeFromLeft(byokNameW));
+        byokRow1.removeFromLeft(5);
+        byokPresetCombo.setBounds(byokRow1.removeFromLeft(presetW));
+        byokRow1.removeFromLeft(5);
+        byokModelInput.setBounds(byokRow1);
+        byokForm.removeFromTop(5);
+        auto byokRow2 = byokForm.removeFromTop(24);
+        addByokBtn.setBounds(byokRow2.removeFromRight(84));
+        byokRow2.removeFromRight(6);
+        byokBaseUrlInput.setBounds(byokRow2);
+
+        b.removeFromBottom(8);
+        viewport.setBounds(b);
+
+        const int rowW = juce::jmax(240, viewport.getWidth() - 18);
+        int y = 4;
+        for (int i = 0; i < rows.size(); ++i)
+        {
+            const int h = (i < (int)rowHeights.size()) ? rowHeights[(size_t)i] : 28;
+            rows[i]->setBounds(4, y, rowW - 8, h);
+            y += h + 4;
+        }
+        listContainer.setBounds(0, 0, rowW, juce::jmax(viewport.getHeight(), y + 6));
+    }
+
+private:
+    struct RegistryEntry
+    {
+        juce::String registryId;
+        juce::String displayName;
+        juce::String driverKind;
+        juce::String providerPreset;
+        juce::String command;
+        juce::StringArray args;
+        juce::String baseUrl;
+        juce::String defaultModel;
+        juce::String authHint;
+        juce::String description;
+        bool installed = false;
+    };
+
+    class ByokProviderRow : public juce::Component
+    {
+    public:
+        ByokProviderRow(ProvidersAuthTab& tabParent, AgentSettingsContent& contentOwner,
+                        const juce::String& id, const juce::String& name, const juce::String& modelId,
+                        const juce::String& authStatus, bool enabled, bool reqKey, bool hasKey, bool removable)
+            : tab(tabParent), owner(contentOwner), providerId(id), displayName(name),
+              requiresApiKey(reqKey), hasApiKey(hasKey), canRemove(removable)
+        {
+            juce::String title = displayName.isNotEmpty() ? displayName : providerId;
+            if (modelId.isNotEmpty())
+                title += " (" + modelId + ")";
+            toggle.setButtonText(title);
+            toggle.setToggleState(enabled, juce::dontSendNotification);
+            toggle.setColour(juce::ToggleButton::textColourId, AppColours::textPrimary);
+            toggle.onClick = [this]() {
+                juce::DynamicObject::Ptr tObj = new juce::DynamicObject();
+                tObj->setProperty("provider_id", providerId);
+                tObj->setProperty("enabled", toggle.getToggleState());
+                juce::DynamicObject::Ptr patch = new juce::DynamicObject();
+                patch->setProperty("toggle_provider_instance", juce::var(tObj.get()));
+                if (owner.onUpdateSettings)
+                    owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
+            };
+            addAndMakeVisible(toggle);
+
+            statusLabel.setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
+            statusLabel.setJustificationType(juce::Justification::centredRight);
+            addAndMakeVisible(statusLabel);
+            refreshBadge(authStatus, enabled);
+
+            if (canRemove)
+            {
+                styleButton(removeBtn, false);
+                removeBtn.onClick = [this]() {
+                    juce::DynamicObject::Ptr patch = new juce::DynamicObject();
+                    patch->setProperty("remove_provider_instance", providerId);
+                    if (owner.onUpdateSettings)
+                        owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
+                };
+                addAndMakeVisible(removeBtn);
+            }
+
+            // Masked API key editor - NEVER pre-filled or persisted in JUCE settings
+            keyInput.setPasswordCharacter('*');
+            styleEditor(keyInput, hasApiKey
+                ? "Key saved in OS Credential Manager (enter new to replace)"
+                : "Paste API key (stored in OS Credential Manager)");
+            addAndMakeVisible(keyInput);
+
+            styleButton(saveKeyBtn, true);
+            saveKeyBtn.onClick = [this]() {
+                const auto secretKey = keyInput.getText().trim();
+                if (secretKey.isEmpty())
+                    return;
+                keyInput.clear();
+                tab.setFeedbackMessage("Saving API key for " + displayName + "...", AppColours::textSecondary);
+                if (owner.onSetProviderKey)
+                    owner.onSetProviderKey(providerId, secretKey);
+            };
+            addAndMakeVisible(saveKeyBtn);
+
+            styleButton(clearKeyBtn, false);
+            clearKeyBtn.setEnabled(hasApiKey);
+            clearKeyBtn.onClick = [this]() {
+                keyInput.clear();
+                tab.setFeedbackMessage("Clearing API key for " + displayName + "...", AppColours::textSecondary);
+                if (owner.onDeleteProviderKey)
+                    owner.onDeleteProviderKey(providerId);
+            };
+            addAndMakeVisible(clearKeyBtn);
+
+            styleButton(testBtn, false);
+            testBtn.onClick = [this]() { triggerTestAction(); };
+            addAndMakeVisible(testBtn);
+        }
+
+        bool triggerTestAction()
+        {
+            if (tab.isProbeInFlight(providerId))
+                return false;
+            tab.markProbeInFlight(providerId);
+            setTestInFlight(true);
+            tab.setFeedbackMessage("Testing " + displayName + "...", AppColours::textSecondary);
+            if (owner.onProbeProvider)
+                owner.onProbeProvider(providerId);
+            return true;
+        }
+
+        void setTestInFlight(bool inFlight)
+        {
+            testBtn.setEnabled(!inFlight);
+            testBtn.setButtonText(inFlight ? "Testing..." : "Test");
+        }
+
+        juce::String getTestButtonText() const { return testBtn.getButtonText(); }
+
+        void applyLiveStatus(const juce::String& authStatus, bool available)
+        {
+            if (authStatus == "ready" && available)
+            {
+                statusLabel.setText(hasApiKey ? "[Key Saved | Ready]" : "[Ready]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::success);
+            }
+            else if (authStatus == "missing_key")
+            {
+                statusLabel.setText("[Missing Key]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::warning);
+            }
+            else if (authStatus == "auth_required")
+            {
+                statusLabel.setText("[Auth Failed]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::warning);
+            }
+            else if (authStatus == "error")
+            {
+                statusLabel.setText("[Error]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::error);
+            }
+        }
+
+        void paint(juce::Graphics& g) override
+        {
+            auto bounds = getLocalBounds().toFloat();
+            g.setColour(AppColours::surface.brighter(0.04f));
+            g.fillRoundedRectangle(bounds, 5.0f);
+            g.setColour(AppColours::border.withAlpha(0.7f));
+            g.drawRoundedRectangle(bounds.reduced(0.5f), 5.0f, 1.0f);
+        }
+
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced(6, 4);
+            auto top = r.removeFromTop(24);
+            if (canRemove)
+            {
+                removeBtn.setBounds(top.removeFromRight(62).reduced(0, 1));
+                top.removeFromRight(6);
+            }
+            statusLabel.setBounds(top.removeFromRight(124));
+            top.removeFromRight(6);
+            toggle.setBounds(top);
+
+            r.removeFromTop(4);
+            auto bottom = r.removeFromTop(24);
+            testBtn.setBounds(bottom.removeFromRight(68));
+            bottom.removeFromRight(4);
+            clearKeyBtn.setBounds(bottom.removeFromRight(68));
+            bottom.removeFromRight(4);
+            saveKeyBtn.setBounds(bottom.removeFromRight(68));
+            bottom.removeFromRight(6);
+            keyInput.setBounds(bottom);
+        }
+
+    private:
+        void refreshBadge(const juce::String& authStatus, bool enabled)
+        {
+            if (!enabled || authStatus == "disabled")
+            {
+                statusLabel.setText("[Disabled]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            }
+            else if (hasApiKey)
+            {
+                statusLabel.setText("[Key Saved]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::success);
+            }
+            else if (requiresApiKey || authStatus == "missing_key")
+            {
+                statusLabel.setText("[Missing Key]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::warning);
+            }
+            else
+            {
+                statusLabel.setText("[Key Optional]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::success);
+            }
+        }
+
+        ProvidersAuthTab& tab;
+        AgentSettingsContent& owner;
+        juce::String providerId;
+        juce::String displayName;
+        bool requiresApiKey = true;
+        bool hasApiKey = false;
+        bool canRemove = false;
+
+        juce::ToggleButton toggle;
+        juce::Label statusLabel;
+        juce::TextEditor keyInput;
+        juce::TextButton saveKeyBtn { "Save Key" };
+        juce::TextButton clearKeyBtn { "Clear Key" };
+        juce::TextButton testBtn { "Test" };
+        juce::TextButton removeBtn { "Remove" };
+    };
+
+    class AcpProviderRow : public juce::Component
+    {
+    public:
+        AcpProviderRow(ProvidersAuthTab& tabParent, AgentSettingsContent& contentOwner,
+                       const juce::String& id, const juce::String& name, const juce::String& cmd,
+                       const juce::String& authStatus, bool enabled, bool removable, bool legacyHost)
+            : tab(tabParent), owner(contentOwner), providerId(id), displayName(name),
+              canRemove(removable), isLegacyAcpHost(legacyHost)
+        {
+            juce::String title = displayName.isNotEmpty() ? displayName : providerId;
+            if (cmd.isNotEmpty())
+                title += "  [" + cmd + "]";
+            toggle.setButtonText(title);
+            toggle.setToggleState(enabled, juce::dontSendNotification);
+            toggle.setColour(juce::ToggleButton::textColourId, AppColours::textPrimary);
+            toggle.onClick = [this]() {
+                juce::DynamicObject::Ptr tObj = new juce::DynamicObject();
+                juce::DynamicObject::Ptr patch = new juce::DynamicObject();
+                if (isLegacyAcpHost)
+                {
+                    tObj->setProperty("host_id", providerId);
+                    tObj->setProperty("enabled", toggle.getToggleState());
+                    patch->setProperty("toggle_acp_host", juce::var(tObj.get()));
+                }
+                else
+                {
+                    tObj->setProperty("provider_id", providerId);
+                    tObj->setProperty("enabled", toggle.getToggleState());
+                    patch->setProperty("toggle_provider_instance", juce::var(tObj.get()));
+                }
+                if (owner.onUpdateSettings)
+                    owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
+            };
+            addAndMakeVisible(toggle);
+
+            statusLabel.setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
+            statusLabel.setJustificationType(juce::Justification::centredRight);
+            addAndMakeVisible(statusLabel);
+            applyStatusBadge(authStatus, enabled);
+
+            styleButton(testBtn, false);
+            testBtn.onClick = [this]() { triggerTestAction(); };
+            addAndMakeVisible(testBtn);
+
+            styleButton(signInBtn, true);
+            signInBtn.onClick = [this]() { triggerLoginAction(); };
+            addAndMakeVisible(signInBtn);
+
+            if (canRemove)
+            {
+                styleButton(removeBtn, false);
+                removeBtn.onClick = [this]() {
+                    juce::DynamicObject::Ptr patch = new juce::DynamicObject();
+                    patch->setProperty(isLegacyAcpHost ? "remove_acp_host" : "remove_provider_instance", providerId);
+                    if (owner.onUpdateSettings)
+                        owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
+                };
+                addAndMakeVisible(removeBtn);
+            }
+        }
+
+        bool triggerTestAction()
+        {
+            if (tab.isProbeInFlight(providerId))
+                return false;
+            tab.markProbeInFlight(providerId);
+            setTestInFlight(true);
+            tab.setFeedbackMessage("Probing " + displayName + "...", AppColours::textSecondary);
+            if (owner.onProbeProvider)
+                owner.onProbeProvider(providerId);
+            return true;
+        }
+
+        bool triggerLoginAction()
+        {
+            if (tab.isLoginInFlight(providerId))
+                return false;
+            tab.markLoginInFlight(providerId);
+            setLoginInFlight(true);
+            const auto methodId = tab.getPreferredAuthMethodId(providerId);
+            tab.setFeedbackMessage("Launching Sign In for " + displayName + "...", AppColours::textSecondary);
+            if (owner.onLoginProvider)
+                owner.onLoginProvider(providerId, methodId);
+            return true;
+        }
+
+        void setTestInFlight(bool inFlight)
+        {
+            testBtn.setEnabled(!inFlight);
+            testBtn.setButtonText(inFlight ? "Testing..." : "Test");
+        }
+
+        void setLoginInFlight(bool inFlight)
+        {
+            signInBtn.setEnabled(!inFlight);
+            signInBtn.setButtonText(inFlight ? "Opening..." : "Sign In");
+        }
+
+        juce::String getTestButtonText() const { return testBtn.getButtonText(); }
+        juce::String getSignInButtonText() const { return signInBtn.getButtonText(); }
+
+        void applyLiveStatus(const juce::String& authStatus, bool available)
+        {
+            if (authStatus == "ready" && available)
+            {
+                statusLabel.setText("[Ready]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::success);
+            }
+            else if (authStatus == "auth_required")
+            {
+                statusLabel.setText("[Sign In]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::warning);
+            }
+            else if (authStatus == "not_installed")
+            {
+                statusLabel.setText("[Not Installed]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::error);
+            }
+            else if (authStatus == "error")
+            {
+                statusLabel.setText("[Error]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::error);
+            }
+        }
+
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced(2, 2);
+            if (canRemove)
+            {
+                removeBtn.setBounds(r.removeFromRight(62));
+                r.removeFromRight(4);
+            }
+            signInBtn.setBounds(r.removeFromRight(74));
+            r.removeFromRight(4);
+            testBtn.setBounds(r.removeFromRight(68));
+            r.removeFromRight(6);
+            statusLabel.setBounds(r.removeFromRight(88));
+            r.removeFromRight(6);
+            toggle.setBounds(r);
+        }
+
+    private:
+        void applyStatusBadge(const juce::String& authStatus, bool enabled)
+        {
+            if (!enabled || authStatus == "disabled")
+            {
+                statusLabel.setText("[Disabled]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            }
+            else if (authStatus == "ready")
+            {
+                statusLabel.setText("[Ready]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::success);
+            }
+            else if (authStatus == "auth_required")
+            {
+                statusLabel.setText("[Sign In]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::warning);
+            }
+            else if (authStatus == "not_installed")
+            {
+                statusLabel.setText("[Not Installed]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::error);
+            }
+            else
+            {
+                statusLabel.setText("[Setup]", juce::dontSendNotification);
+                statusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            }
+        }
+
+        ProvidersAuthTab& tab;
+        AgentSettingsContent& owner;
+        juce::String providerId;
+        juce::String displayName;
+        bool canRemove = false;
+        bool isLegacyAcpHost = false;
+
+        juce::ToggleButton toggle;
+        juce::Label statusLabel;
+        juce::TextButton testBtn { "Test" };
+        juce::TextButton signInBtn { "Sign In" };
+        juce::TextButton removeBtn { "Remove" };
+    };
+
+    juce::String getSelectedByokPresetKey() const
+    {
+        switch (byokPresetCombo.getSelectedId())
+        {
+            case 2:  return "anthropic_api";
+            case 3:  return "openai_api";
+            case 4:  return "openai_compatible";
+            case 1:
+            default: return "gemini_api";
+        }
+    }
+
+    void applyByokPresetDefaults()
+    {
+        const auto preset = getSelectedByokPresetKey();
+        if (preset == "gemini_api")
+        {
+            byokBaseUrlInput.setTextToShowWhenEmpty("Base URL (default: https://generativelanguage.googleapis.com/v1beta)", AppColours::textSecondary.withAlpha(0.75f));
+            byokModelInput.setTextToShowWhenEmpty("Model ID (default: gemini-2.5-flash)", AppColours::textSecondary.withAlpha(0.75f));
+        }
+        else if (preset == "anthropic_api")
+        {
+            byokBaseUrlInput.setTextToShowWhenEmpty("Base URL (default: https://api.anthropic.com/v1)", AppColours::textSecondary.withAlpha(0.75f));
+            byokModelInput.setTextToShowWhenEmpty("Model ID (default: claude-sonnet-4-20250514)", AppColours::textSecondary.withAlpha(0.75f));
+        }
+        else if (preset == "openai_api")
+        {
+            byokBaseUrlInput.setTextToShowWhenEmpty("Base URL (default: https://api.openai.com/v1)", AppColours::textSecondary.withAlpha(0.75f));
+            byokModelInput.setTextToShowWhenEmpty("Model ID (default: gpt-4o-mini)", AppColours::textSecondary.withAlpha(0.75f));
+        }
+        else
+        {
+            byokBaseUrlInput.setTextToShowWhenEmpty("Base URL (e.g. http://127.0.0.1:8080/v1)", AppColours::textSecondary.withAlpha(0.75f));
+            byokModelInput.setTextToShowWhenEmpty("Model ID (e.g. gemma-4-26b-it)", AppColours::textSecondary.withAlpha(0.75f));
+        }
+    }
+
+    void handleAddByokInstance()
+    {
+        const auto name = byokNameInput.getText().trim();
+        if (name.isEmpty())
+            return;
+
+        const auto preset = getSelectedByokPresetKey();
+        juce::String baseUrl = byokBaseUrlInput.getText().trim();
+        juce::String modelId = byokModelInput.getText().trim();
+
+        if (baseUrl.isEmpty())
+        {
+            if (preset == "gemini_api")         baseUrl = "https://generativelanguage.googleapis.com/v1beta";
+            else if (preset == "anthropic_api") baseUrl = "https://api.anthropic.com/v1";
+            else if (preset == "openai_api")    baseUrl = "https://api.openai.com/v1";
+            else                                baseUrl = "http://127.0.0.1:8080/v1";
+        }
+        if (modelId.isEmpty())
+        {
+            if (preset == "gemini_api")         modelId = "gemini-2.5-flash";
+            else if (preset == "anthropic_api") modelId = "claude-sonnet-4-20250514";
+            else if (preset == "openai_api")    modelId = "gpt-4o-mini";
+            else                                modelId = "gemma-4-26b-it";
+        }
+
+        const bool localCompat = (preset == "openai_compatible")
+            && (baseUrl.startsWithIgnoreCase("http://127.0.0.1") || baseUrl.startsWithIgnoreCase("http://localhost"));
+
+        juce::DynamicObject::Ptr instObj = new juce::DynamicObject();
+        instObj->setProperty("provider_id", makeSlugId(name, "byok"));
+        instObj->setProperty("display_name", name);
+        instObj->setProperty("driver_kind", "byok_http");
+        instObj->setProperty("provider_preset", preset);
+        instObj->setProperty("base_url", baseUrl);
+        instObj->setProperty("model_id", modelId);
+        instObj->setProperty("requires_api_key", !localCompat);
+        instObj->setProperty("enabled", true);
+        instObj->setProperty("custom", true);
+
+        juce::DynamicObject::Ptr patch = new juce::DynamicObject();
+        patch->setProperty("upsert_provider_instance", juce::var(instObj.get()));
+        if (owner.onUpdateSettings)
+            owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
+
+        setFeedbackMessage("Added BYOK provider instance: " + name, AppColours::success);
+        byokNameInput.clear();
+        byokModelInput.clear();
+        byokBaseUrlInput.clear();
+    }
+
+    void handleAddFromRegistry()
+    {
+        const int idx = registryCombo.getSelectedItemIndex();
+        if (idx < 0 || idx >= (int)registryEntries.size())
+            return;
+
+        const auto& entry = registryEntries[(size_t)idx];
+        juce::DynamicObject::Ptr instObj = new juce::DynamicObject();
+        instObj->setProperty("provider_id", entry.registryId);
+        instObj->setProperty("display_name", entry.displayName);
+        instObj->setProperty("driver_kind", entry.driverKind);
+        instObj->setProperty("provider_preset", entry.providerPreset);
+        instObj->setProperty("command", entry.command);
+        juce::Array<juce::var> argsArr;
+        for (const auto& a : entry.args)
+            argsArr.add(a);
+        instObj->setProperty("args", argsArr);
+        instObj->setProperty("base_url", entry.baseUrl);
+        instObj->setProperty("model_id", entry.defaultModel);
+        instObj->setProperty("requires_api_key", entry.driverKind == "byok_http" && entry.providerPreset != "openai_compatible");
+        instObj->setProperty("enabled", true);
+        instObj->setProperty("custom", true);
+
+        juce::DynamicObject::Ptr patch = new juce::DynamicObject();
+        patch->setProperty("upsert_provider_instance", juce::var(instObj.get()));
+        if (owner.onUpdateSettings)
+            owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
+
+        setFeedbackMessage("Added from Registry: " + entry.displayName, AppColours::success);
+    }
+
+    void handleAddCustomAcp()
+    {
+        const auto name = acpNameInput.getText().trim();
+        const auto rawCmd = acpCmdInput.getText().trim();
+        if (name.isEmpty() || rawCmd.isEmpty())
+            return;
+
+        auto tokens = juce::StringArray::fromTokens(rawCmd, " ", "\"");
+        if (tokens.isEmpty())
+            return;
+
+        const juce::String exe = tokens[0].unquoted();
+        juce::Array<juce::var> argsArr;
+        for (int i = 1; i < tokens.size(); ++i)
+            argsArr.add(tokens[i].unquoted());
+
+        juce::DynamicObject::Ptr instObj = new juce::DynamicObject();
+        instObj->setProperty("provider_id", makeSlugId(name, "acp"));
+        instObj->setProperty("display_name", name);
+        instObj->setProperty("driver_kind", "acp_stdio");
+        instObj->setProperty("command", exe);
+        instObj->setProperty("args", argsArr);
+        const auto rawEnv = acpEnvInput.getText().trim();
+        if (rawEnv.isNotEmpty())
+            instObj->setProperty("env_overrides", parseEnvOverrides(rawEnv));
+        instObj->setProperty("enabled", true);
+        instObj->setProperty("custom", true);
+
+        juce::DynamicObject::Ptr patch = new juce::DynamicObject();
+        patch->setProperty("upsert_provider_instance", juce::var(instObj.get()));
+        if (owner.onUpdateSettings)
+            owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
+
+        setFeedbackMessage("Added custom ACP host: " + name, AppColours::success);
+        acpNameInput.clear();
+        acpCmdInput.clear();
+        acpEnvInput.clear();
+    }
+
+    void timerCallback() override
+    {
+        const int64_t nowMs = juce::Time::currentTimeMillis();
+        for (auto it = inFlightProbeUntilMs.begin(); it != inFlightProbeUntilMs.end(); )
+        {
+            if (nowMs >= it->second)
+            {
+                const std::string pid = it->first;
+                it = inFlightProbeUntilMs.erase(it);
+                if (auto rowIt = byokRowLookup.find(pid); rowIt != byokRowLookup.end() && rowIt->second != nullptr)
+                    rowIt->second->setTestInFlight(false);
+                if (auto rowIt = acpRowLookup.find(pid); rowIt != acpRowLookup.end() && rowIt->second != nullptr)
+                    rowIt->second->setTestInFlight(false);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+
+        for (auto it = inFlightLoginUntilMs.begin(); it != inFlightLoginUntilMs.end(); )
+        {
+            if (nowMs >= it->second)
+            {
+                const std::string pid = it->first;
+                it = inFlightLoginUntilMs.erase(it);
+                if (auto rowIt = acpRowLookup.find(pid); rowIt != acpRowLookup.end() && rowIt->second != nullptr)
+                    rowIt->second->setLoginInFlight(false);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+
+        if (inFlightProbeUntilMs.empty() && inFlightLoginUntilMs.empty())
+            stopTimer();
+    }
+
+    AgentSettingsContent& owner;
+    juce::Viewport viewport;
+    juce::Component listContainer;
+    juce::OwnedArray<juce::Component> rows;
+    std::vector<int> rowHeights;
+    std::unordered_map<std::string, ByokProviderRow*> byokRowLookup;
+    std::unordered_map<std::string, AcpProviderRow*> acpRowLookup;
+    std::unordered_map<std::string, juce::String> cachedAuthMethodIds;
+    std::unordered_map<std::string, int64_t> inFlightProbeUntilMs;
+    std::unordered_map<std::string, int64_t> inFlightLoginUntilMs;
+    std::vector<RegistryEntry> registryEntries;
+    int byokRowCount = 0;
+    int acpRowCount = 0;
+
+    // BYOK form
+    juce::Label addByokLabel;
+    juce::TextEditor byokNameInput;
+    juce::ComboBox byokPresetCombo;
+    juce::TextEditor byokModelInput;
+    juce::TextEditor byokBaseUrlInput;
+    juce::TextButton addByokBtn { "Add BYOK" };
+
+    // Registry + custom ACP form
+    juce::Label addAcpLabel;
+    juce::ComboBox registryCombo;
+    juce::TextButton addRegistryBtn { "Add from Registry" };
+    juce::TextEditor acpNameInput;
+    juce::TextEditor acpCmdInput;
+    juce::TextEditor acpEnvInput;
+    juce::TextButton addAcpBtn { "Add ACP" };
+
+    // Live feedback banner
+    juce::Label feedbackLabel;
+};
+
+//==============================================================================
+// Tab 2: Skills & Knowledgebases
 //==============================================================================
 class AgentSettingsContent::SkillsKbTab : public juce::Component
 {
@@ -320,62 +1511,16 @@ private:
 };
 
 //==============================================================================
-// Tab 2: Tools & Universal ACP Hosts
+// Tab 3: Tools & Permission Policies
 //==============================================================================
-class AgentSettingsContent::ToolsAcpTab : public juce::Component
+class AgentSettingsContent::ToolsTab : public juce::Component
 {
 public:
-    explicit ToolsAcpTab(AgentSettingsContent& p) : owner(p)
+    explicit ToolsTab(AgentSettingsContent& p) : owner(p)
     {
         viewport.setViewedComponent(&listContainer, false);
         viewport.setScrollBarsShown(true, false);
         addAndMakeVisible(viewport);
-
-        addHostLabel.setText("Add Custom ACP Stdio CLI Host", juce::dontSendNotification);
-        addHostLabel.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
-        addHostLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
-        addAndMakeVisible(addHostLabel);
-
-        styleEditor(hostNameInput, "Display name (e.g. Local Claude ACP)");
-        styleEditor(hostCmdInput, "CLI command (e.g. gemini --experimental-acp)");
-        addAndMakeVisible(hostNameInput);
-        addAndMakeVisible(hostCmdInput);
-
-        styleButton(addHostBtn, true);
-        addHostBtn.onClick = [this]() {
-            const auto name = hostNameInput.getText().trim();
-            const auto rawCmd = hostCmdInput.getText().trim();
-            if (name.isEmpty() || rawCmd.isEmpty())
-                return;
-
-            auto tokens = juce::StringArray::fromTokens(rawCmd, " ", "\"");
-            if (tokens.isEmpty())
-                return;
-            const juce::String exe = tokens[0].unquoted();
-            juce::Array<juce::var> argsArr;
-            for (int i = 1; i < tokens.size(); ++i)
-                argsArr.add(tokens[i].unquoted());
-
-            juce::String hid = name.toLowerCase().retainCharacters("abcdefghijklmnopqrstuvwxyz0123456789_ ").replaceCharacter(' ', '_');
-            if (hid.isEmpty())
-                hid = "acp_" + juce::Uuid().toString().substring(0, 6);
-
-            juce::DynamicObject::Ptr hObj = new juce::DynamicObject();
-            hObj->setProperty("host_id", hid);
-            hObj->setProperty("display_name", name);
-            hObj->setProperty("command", exe);
-            hObj->setProperty("args", argsArr);
-            hObj->setProperty("enabled", true);
-            hObj->setProperty("custom", true);
-
-            juce::DynamicObject::Ptr patch = new juce::DynamicObject();
-            patch->setProperty("upsert_acp_host", juce::var(hObj.get()));
-            if (owner.onUpdateSettings)
-                owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
-            hostNameInput.clear();
-            hostCmdInput.clear();
-        };
-        addAndMakeVisible(addHostBtn);
     }
 
     void updateFromJson(const juce::var& parsed)
@@ -386,15 +1531,12 @@ public:
         if (!obj)
             return;
 
-        auto addHeader = [this](const juce::String& title) {
-            auto* lbl = new juce::Label({}, title);
-            lbl->setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
-            lbl->setColour(juce::Label::textColourId, AppColours::accent);
-            rows.add(lbl);
-            listContainer.addAndMakeVisible(lbl);
-        };
+        auto* lbl = new juce::Label({}, "Tools & Permission Policies");
+        lbl->setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
+        lbl->setColour(juce::Label::textColourId, AppColours::accent);
+        rows.add(lbl);
+        listContainer.addAndMakeVisible(lbl);
 
-        addHeader("Tools & Permission Policies");
         if (auto* arr = obj->getProperty("tools").getArray())
         {
             for (const auto& item : *arr)
@@ -413,61 +1555,12 @@ public:
             }
         }
 
-        addHeader("Universal ACP Stdio Hosts (Reuses Subscription CLI Login)");
-        if (auto* arr = obj->getProperty("acp_hosts").getArray())
-        {
-            for (const auto& item : *arr)
-            {
-                if (auto* h = item.getDynamicObject())
-                {
-                    const auto name = h->getProperty("display_name").toString();
-                    const auto cmd = h->getProperty("command").toString();
-                    const bool enabled = (bool)h->getProperty("enabled");
-                    const bool isCustom = (bool)h->getProperty("custom");
-                    const auto hid = h->getProperty("host_id").toString();
-
-                    auto* row = new RemovableToggleRow(
-                        name + "  [" + cmd + "]",
-                        enabled,
-                        isCustom,
-                        [this, hid](bool isNowEnabled) {
-                            juce::DynamicObject::Ptr hObj = new juce::DynamicObject();
-                            hObj->setProperty("host_id", hid);
-                            hObj->setProperty("enabled", isNowEnabled);
-                            juce::DynamicObject::Ptr patch = new juce::DynamicObject();
-                            patch->setProperty("toggle_acp_host", juce::var(hObj.get()));
-                            if (owner.onUpdateSettings)
-                                owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
-                        },
-                        [this, hid]() {
-                            juce::DynamicObject::Ptr patch = new juce::DynamicObject();
-                            patch->setProperty("remove_acp_host", hid);
-                            if (owner.onUpdateSettings)
-                                owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
-                        });
-                    rows.add(row);
-                    listContainer.addAndMakeVisible(row);
-                }
-            }
-        }
-
         resized();
     }
 
     void resized() override
     {
         auto b = getLocalBounds().reduced(10);
-        auto form = b.removeFromBottom(52);
-        addHostLabel.setBounds(form.removeFromTop(18));
-        form.removeFromTop(4);
-        addHostBtn.setBounds(form.removeFromRight(84));
-        form.removeFromRight(6);
-        const int halfW = (form.getWidth() - 6) / 2;
-        hostNameInput.setBounds(form.removeFromLeft(halfW));
-        form.removeFromLeft(6);
-        hostCmdInput.setBounds(form);
-
-        b.removeFromBottom(8);
         viewport.setBounds(b);
 
         const int rowW = juce::jmax(200, viewport.getWidth() - 18);
@@ -537,15 +1630,10 @@ private:
     juce::Viewport viewport;
     juce::Component listContainer;
     juce::OwnedArray<juce::Component> rows;
-
-    juce::Label addHostLabel;
-    juce::TextEditor hostNameInput;
-    juce::TextEditor hostCmdInput;
-    juce::TextButton addHostBtn { "Add Host" };
 };
 
 //==============================================================================
-// Tab 3: Per-ACP-Host Token Usage & Privacy-First Telemetry Opt-In
+// Tab 4: Per-ACP-Host Token Usage & Privacy-First Telemetry Opt-In
 //==============================================================================
 class AgentSettingsContent::UsagePrivacyTab : public juce::Component
 {
@@ -704,7 +1792,7 @@ private:
 };
 
 //==============================================================================
-// Tab 4: Persistent & Progressive Memory
+// Tab 5: Persistent & Progressive Memory
 //==============================================================================
 class AgentSettingsContent::MemoryTab : public juce::Component
 {
@@ -874,18 +1962,20 @@ private:
 //==============================================================================
 AgentSettingsContent::AgentSettingsContent()
 {
+    providersAuthTab = new ProvidersAuthTab(*this);
     skillsKbTab = new SkillsKbTab(*this);
-    toolsAcpTab = new ToolsAcpTab(*this);
+    toolsTab = new ToolsTab(*this);
     usagePrivacyTab = new UsagePrivacyTab(*this);
     memoryTab = new MemoryTab(*this);
 
+    tabs.addTab("Providers & Auth", AppColours::surface, providersAuthTab, true);
     tabs.addTab("Skills & KB", AppColours::surface, skillsKbTab, true);
-    tabs.addTab("Tools & ACP", AppColours::surface, toolsAcpTab, true);
+    tabs.addTab("Tools", AppColours::surface, toolsTab, true);
     tabs.addTab("Usage & Privacy", AppColours::surface, usagePrivacyTab, true);
     tabs.addTab("Memory", AppColours::surface, memoryTab, true);
     addAndMakeVisible(tabs);
 
-    setSize(620, 460);
+    setSize(680, 560);
 }
 
 void AgentSettingsContent::paint(juce::Graphics& g)
@@ -898,13 +1988,69 @@ void AgentSettingsContent::resized()
     tabs.setBounds(getLocalBounds().reduced(6));
 }
 
+void AgentSettingsContent::selectProvidersTab()
+{
+    tabs.setCurrentTabIndex(0);
+}
+
+int AgentSettingsContent::getByokRowCount() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getByokCount() : 0;
+}
+
+int AgentSettingsContent::getAcpRowCount() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getAcpCount() : 0;
+}
+
+int AgentSettingsContent::getRegistryEntryCount() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getRegistryCount() : 0;
+}
+
+juce::String AgentSettingsContent::getFeedbackBannerText() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getFeedbackText() : juce::String();
+}
+
+bool AgentSettingsContent::triggerProviderLoginForTesting(const juce::String& providerId)
+{
+    return providersAuthTab != nullptr && providersAuthTab->triggerProviderLoginForTesting(providerId);
+}
+
+bool AgentSettingsContent::triggerProviderProbeForTesting(const juce::String& providerId)
+{
+    return providersAuthTab != nullptr && providersAuthTab->triggerProviderProbeForTesting(providerId);
+}
+
+bool AgentSettingsContent::isProviderLoginInFlight(const juce::String& providerId) const
+{
+    return providersAuthTab != nullptr && providersAuthTab->isLoginInFlight(providerId);
+}
+
+bool AgentSettingsContent::isProviderProbeInFlight(const juce::String& providerId) const
+{
+    return providersAuthTab != nullptr && providersAuthTab->isProbeInFlight(providerId);
+}
+
+juce::String AgentSettingsContent::getProviderLoginButtonLabel(const juce::String& providerId) const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getProviderLoginButtonLabel(providerId) : juce::String();
+}
+
+juce::String AgentSettingsContent::getProviderTestButtonLabel(const juce::String& providerId) const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getProviderTestButtonLabel(providerId) : juce::String();
+}
+
 void AgentSettingsContent::updateSettingsJson(const juce::String& json)
 {
     auto parsed = juce::JSON::parse(json);
     if (!parsed.isObject())
         return;
+    if (providersAuthTab) providersAuthTab->updateSettingsFromJson(parsed);
     if (skillsKbTab) skillsKbTab->updateFromJson(parsed);
-    if (toolsAcpTab) toolsAcpTab->updateFromJson(parsed);
+    if (toolsTab) toolsTab->updateFromJson(parsed);
     if (usagePrivacyTab) usagePrivacyTab->updateSettingsFromJson(parsed);
     if (memoryTab) memoryTab->updateSettingsFromJson(parsed);
 }
@@ -923,6 +2069,27 @@ void AgentSettingsContent::updateMemoryJson(const juce::String& json)
         memoryTab->updateMemoryFromJson(parsed);
 }
 
+void AgentSettingsContent::updateRegistryJson(const juce::String& json)
+{
+    auto parsed = juce::JSON::parse(json);
+    if (parsed.isObject() && providersAuthTab)
+        providersAuthTab->updateRegistryFromJson(parsed);
+}
+
+void AgentSettingsContent::updateProbeResultJson(const juce::String& json)
+{
+    auto parsed = juce::JSON::parse(json);
+    if (parsed.isObject() && providersAuthTab)
+        providersAuthTab->updateProbeResultFromJson(parsed);
+}
+
+void AgentSettingsContent::updateLoginResultJson(const juce::String& json)
+{
+    auto parsed = juce::JSON::parse(json);
+    if (parsed.isObject() && providersAuthTab)
+        providersAuthTab->updateLoginResultFromJson(parsed);
+}
+
 //==============================================================================
 AgentSettingsDialogWindow::AgentSettingsDialogWindow()
     : juce::DialogWindow("Apollo Producer Agent Settings", AppColours::background, true, true)
@@ -930,7 +2097,7 @@ AgentSettingsDialogWindow::AgentSettingsDialogWindow()
     content = new AgentSettingsContent();
     setContentOwned(content, true);
     setResizable(true, true);
-    centreWithSize(640, 480);
+    centreWithSize(680, 560);
 }
 
 void AgentSettingsDialogWindow::closeButtonPressed()

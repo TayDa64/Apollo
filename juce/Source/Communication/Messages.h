@@ -687,6 +687,11 @@ struct AgentChatReply
     juce::StringArray memoryApplied;
     bool streamed = false;
     juce::String status = "ok";
+    juce::String actualProviderId;
+    juce::String actualModelId;
+    bool fallbackUsed = false;
+    juce::String fallbackReason;
+    std::vector<AuthMethodInfo> authMethods;
 
     static AgentChatReply fromJson(const juce::String& jsonString)
     {
@@ -710,6 +715,10 @@ struct AgentChatReply
             r.suggestedBars = (int)obj->getProperty("suggested_bars");
             r.streamed = (bool)obj->getProperty("streamed");
             r.status = obj->getProperty("status").toString();
+            r.actualProviderId = obj->getProperty("actual_provider_id").toString();
+            r.actualModelId = obj->getProperty("actual_model_id").toString();
+            r.fallbackUsed = (bool)obj->getProperty("fallback_used");
+            r.fallbackReason = obj->getProperty("fallback_reason").toString();
             if (auto* arr = obj->getProperty("tool_notes").getArray())
             {
                 for (const auto& item : *arr)
@@ -734,6 +743,11 @@ struct AgentChatReply
             {
                 for (const auto& item : *memArr)
                     r.memoryApplied.add(item.toString());
+            }
+            if (auto* authArr = obj->getProperty("auth_methods").getArray())
+            {
+                for (const auto& item : *authArr)
+                    r.authMethods.push_back(AuthMethodInfo::fromVar(item));
             }
         }
         return r;
@@ -781,6 +795,11 @@ namespace OSCAddresses
     static constexpr const char* agentUsageReset = "/agent/usage/reset";
     static constexpr const char* agentMemoryGet = "/agent/memory/get";
     static constexpr const char* agentMemoryFeedback = "/agent/memory/feedback";
+    static constexpr const char* agentProviderProbe = "/agent/provider/probe";
+    static constexpr const char* agentProviderLogin = "/agent/provider/login";
+    static constexpr const char* agentProviderKeySet = "/agent/provider/key_set";
+    static constexpr const char* agentProviderKeyDelete = "/agent/provider/key_delete";
+    static constexpr const char* agentRegistryGet = "/agent/registry/get";
     
     // Server -> Client
     static constexpr const char* progress = "/progress";
@@ -809,5 +828,8 @@ namespace OSCAddresses
     static constexpr const char* agentSettingsResponse = "/agent/settings_response";
     static constexpr const char* agentUsageResponse = "/agent/usage_response";
     static constexpr const char* agentMemoryResponse = "/agent/memory_response";
+    static constexpr const char* agentProviderProbeResponse = "/agent/provider/probe_response";
+    static constexpr const char* agentProviderLoginResponse = "/agent/provider/login_response";
+    static constexpr const char* agentRegistryResponse = "/agent/registry_response";
     static constexpr const char* agentChunk = "/agent/chunk";
 }
