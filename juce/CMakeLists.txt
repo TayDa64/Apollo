@@ -88,6 +88,7 @@ juce_add_gui_app(MultimodalMusicGen
     # App characteristics
     NEEDS_MIDI_INPUT TRUE
     NEEDS_MIDI_OUTPUT TRUE
+    NEEDS_WEBVIEW2 TRUE
     IS_SYNTH FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     
@@ -185,6 +186,8 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/UI/Agent/AgentTypes.h
     Source/UI/Agent/AgentSettingsDialog.cpp
     Source/UI/Agent/AgentSettingsDialog.h
+    Source/UI/Browser/StudioBrowserComponent.cpp
+    Source/UI/Browser/StudioBrowserComponent.h
     Source/UI/ProgressOverlay.cpp
     Source/UI/ProgressOverlay.h
     Source/UI/RecentFilesPanel.cpp
@@ -301,7 +304,7 @@ target_link_libraries(MultimodalMusicGen
 target_compile_definitions(MultimodalMusicGen
     PRIVATE
         # JUCE configuration
-        JUCE_WEB_BROWSER=0
+        JUCE_WEB_BROWSER=1
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
         # Use stable GDI software renderer on Windows (avoids JUCE 8 Direct2D swapchain leaks/blank windows)
@@ -341,6 +344,8 @@ if(WIN32)
         UNICODE
         WIN32_LEAN_AND_MEAN
         JUCE_ASIO=1
+        JUCE_USE_WIN_WEBVIEW2=1
+        JUCE_USE_WIN_WEBVIEW2_WITH_STATIC_LINKING=1
     )
     if(MSVC)
         target_compile_options(MultimodalMusicGen PRIVATE /utf-8)
@@ -744,6 +749,8 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/UI/Agent/AgentTypes.h
     Source/UI/Agent/AgentSettingsDialog.cpp
     Source/UI/Agent/AgentSettingsDialog.h
+    Source/UI/Browser/StudioBrowserComponent.cpp
+    Source/UI/Browser/StudioBrowserComponent.h
     Source/UI/PromptHistoryManager.cpp
     Source/UI/PromptHistoryManager.h
     Source/UI/PromptPanel.cpp

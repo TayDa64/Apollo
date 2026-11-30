@@ -1584,6 +1584,17 @@ MainComponent::~MainComponent()
     if (spectrumPoppedOut && visualizationPanel)
         visualizationPanel->setSpectrumPoppedOut(false);
     spectrumPoppedOut = false;
+    if (browserWindow)
+    {
+        if (visualizationPanel && visualizationPanel->getStudioBrowserComponent() != nullptr)
+            visualizationPanel->getStudioBrowserComponent()->prepareForPeerReparent();
+        browserWindow->setVisible(false);
+        browserWindow->clearContentComponent();
+        browserWindow.reset();
+    }
+    if (browserPoppedOut && visualizationPanel)
+        visualizationPanel->setBrowserPoppedOut(false);
+    browserPoppedOut = false;
     
     // Send graceful shutdown to Python server before cleaning up
     stopPythonServer();
@@ -2873,6 +2884,103 @@ void MainComponent::spectrumPopOutRequested()
     }
 }
 
+void MainComponent::browserPopOutRequested()
+{
+    if (!visualizationPanel)
+        return;
+
+    auto* browser = visualizationPanel->getStudioBrowserComponent();
+    if (browser == nullptr)
+        return;
+
+    if (browserPoppedOut)
+    {
+        browser->prepareForPeerReparent();
+        if (browserWindow)
+        {
+            browserWindow->setVisible(false);
+            browserWindow->clearContentComponent();
+        }
+        browserPoppedOut = false;
+        visualizationPanel->setBrowserPoppedOut(false);
+        // Explicitly clicking Dock always brings the docked Browser tab into view!
+        visualizationPanel->showBrowserTab();
+        return;
+    }
+
+    // Tear down any WebView2 child HWND attached to MainComponent BEFORE moving to FloatingToolWindow
+    browser->prepareForPeerReparent();
+    visualizationPanel->setBrowserPoppedOut(true);
+    browserPoppedOut = true;
+
+    if (!browserWindow)
+    {
+        browserWindow = std::make_unique<FloatingToolWindow>(
+            "Apollo Studio Browser",
+            AppColours::background,
+            browser);
+        browserWindow->setColour(juce::ResizableWindow::backgroundColourId, AppColours::background);
+
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        browserWindow->onWindowClosed = [safeThis]() {
+            if (safeThis == nullptr)
+                return;
+            if (safeThis->visualizationPanel)
+            {
+                if (auto* b = safeThis->visualizationPanel->getStudioBrowserComponent())
+                    b->prepareForPeerReparent();
+            }
+            if (safeThis->browserWindow)
+                safeThis->browserWindow->clearContentComponent();
+            safeThis->browserPoppedOut = false;
+            if (safeThis->visualizationPanel)
+                safeThis->visualizationPanel->setBrowserPoppedOut(false);
+        };
+    }
+    else
+    {
+        browserWindow->setColour(juce::ResizableWindow::backgroundColourId, AppColours::background);
+        browserWindow->setContentNonOwned(browser, false);
+    }
+
+    browserWindow->present(1120, 720, this);
+    if (!browser->isActivated())
+        browser->activateBrowser();
+    else
+        browser->reattachWebViewsForNewPeer();
+}
+
+void MainComponent::browserAnalyzeUrlRequested(const juce::String& url)
+{
+    analyzeUrlRequested(url);
+}
+
+void MainComponent::browserAttachUrlChanged(bool attached, const juce::String& url)
+{
+    if (promptPanel)
+        promptPanel->setActiveBrowserUrl(attached ? url : juce::String());
+}
+
+void MainComponent::browserAskAgentRequested(const juce::String& url, const juce::String& note)
+{
+    if (promptPanel)
+        promptPanel->prefillComposerForBrowserReference(url, note);
+}
+
+void MainComponent::browserSendToSamplerRequested(const juce::String& url)
+{
+    if (visualizationPanel && visualizationPanel->sendUrlToSampler(url))
+    {
+        currentStatus = "Sent URL to Live Sampler -> " + url;
+        repaint();
+    }
+    else
+    {
+        currentStatus = "Could not open Live Sampler URL input";
+        repaint();
+    }
+}
+
 void MainComponent::controlsApplyGlobalRequested(const juce::var& overrides)
 {
     if (!ensureBackendConnected("Apply global controls"))
@@ -3416,6 +3524,7 @@ void MainComponent::onConnectionStatusChanged(bool connected)
         oscBridge->sendAgentUsageGet();
         oscBridge->sendAgentMemoryGet(appState.getCurrentProjectFile().getFileNameWithoutExtension());
         oscBridge->sendAgentRegistryGet();
+        oscBridge->sendAgentBrowserInfoGet();
     }
 
     if (connected && !initialInstrumentsRequested)
@@ -4475,6 +4584,15 @@ void MainComponent::onAgentRegistryReceived(const juce::String& json)
 {
     if (promptPanel)
         promptPanel->updateAgentRegistryFromJson(json);
+}
+
+void MainComponent::onAgentBrowserInfoReceived(const juce::String& json)
+{
+    if (visualizationPanel)
+    {
+        if (auto* browser = visualizationPanel->getStudioBrowserComponent())
+            browser->updateBrowserInfoFromJson(json);
+    }
 }
 
 //==============================================================================

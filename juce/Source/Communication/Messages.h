@@ -806,6 +806,7 @@ namespace OSCAddresses
     static constexpr const char* agentProviderKeySet = "/agent/provider/key_set";
     static constexpr const char* agentProviderKeyDelete = "/agent/provider/key_delete";
     static constexpr const char* agentRegistryGet = "/agent/registry/get";
+    static constexpr const char* agentBrowserInfo = "/agent/browser/info";
     
     // Server -> Client
     static constexpr const char* progress = "/progress";
@@ -837,5 +838,6 @@ namespace OSCAddresses
     static constexpr const char* agentProviderProbeResponse = "/agent/provider/probe_response";
     static constexpr const char* agentProviderLoginResponse = "/agent/provider/login_response";
     static constexpr const char* agentRegistryResponse = "/agent/registry_response";
+    static constexpr const char* agentBrowserInfoResponse = "/agent/browser/info_response";
     static constexpr const char* agentChunk = "/agent/chunk";
 }

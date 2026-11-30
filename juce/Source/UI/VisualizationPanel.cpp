@@ -91,6 +91,33 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     recentFiles = std::make_unique<RecentFilesPanel>(appState, audioEngine);
     recentFiles->addListener(this);
     addChildComponent(*recentFiles);
+
+    // Create strictly lazy Studio Browser & Sandbox Host (0 WebView2 instances at startup)
+    studioBrowser = std::make_unique<StudioBrowserComponent>();
+    studioBrowser->onPopOutRequested = [this]() {
+        listeners.call(&Listener::browserPopOutRequested);
+    };
+    studioBrowser->onSendToSamplerRequested = [this](const juce::String& url) {
+        listeners.call([&](Listener& l) { l.browserSendToSamplerRequested(url); });
+    };
+    studioBrowser->onAnalyzeUrlRequested = [this](const juce::String& url) {
+        listeners.call([&](Listener& l) { l.browserAnalyzeUrlRequested(url); });
+    };
+    studioBrowser->onAttachUrlChanged = [this](bool attached, const juce::String& url) {
+        listeners.call([&](Listener& l) { l.browserAttachUrlChanged(attached, url); });
+    };
+    studioBrowser->onAskAgentRequested = [this](const juce::String& url, const juce::String& note) {
+        listeners.call([&](Listener& l) { l.browserAskAgentRequested(url, note); });
+    };
+    studioBrowser->onStatusMessage = [this](const juce::String& message, bool isError) {
+        listeners.call([&](Listener& l) { l.statusMessageRequested(message, isError); });
+    };
+    addChildComponent(*studioBrowser);
+
+    browserPoppedOutLabel.setFont(juce::Font(13.0f));
+    browserPoppedOutLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+    browserPoppedOutLabel.setJustificationType(juce::Justification::centred);
+    addChildComponent(browserPoppedOutLabel);
     
     // Register for audio samples
     audioEngine.addVisualizationListener(this);
@@ -111,6 +138,7 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     setupTab(waveformTab, "Waveform", 2);
     setupTab(spectrumTab, "Spectrum", 3);
     setupTab(recentFilesTab, "Files", 4);
+    setupTab(browserTab, "Browser", 5);
     
     // Info label
     infoLabel.setFont(juce::Font(11.0f));
@@ -508,6 +536,7 @@ void VisualizationPanel::resized()
     waveformTab.setBounds(tabBar.removeFromLeft(tabWidth).reduced(2, 2));
     spectrumTab.setBounds(tabBar.removeFromLeft(tabWidth).reduced(2, 2));
     recentFilesTab.setBounds(tabBar.removeFromLeft(tabWidth).reduced(2, 2));
+    browserTab.setBounds(tabBar.removeFromLeft(tabWidth).reduced(2, 2));
     
     // Info label on right side of tab bar
     infoLabel.setBounds(tabBar.removeFromRight(200).reduced(4, 2));
@@ -550,6 +579,9 @@ void VisualizationPanel::resized()
     spectrumPoppedOutLabel.setBounds(contentArea);
     if (recentFiles)
         recentFiles->setBounds(contentArea);
+    if (studioBrowser && !browserPoppedOut)
+        studioBrowser->setBounds(contentArea);
+    browserPoppedOutLabel.setBounds(contentArea);
 
     if (synthStripHeight > 0)
     {
@@ -724,6 +756,114 @@ void VisualizationPanel::setSpectrumPoppedOut(bool poppedOut)
     repaint();
 }
 
+void VisualizationPanel::setBrowserPoppedOut(bool poppedOut)
+{
+    if (browserPoppedOut == poppedOut || studioBrowser == nullptr)
+        return;
+
+    browserPoppedOut = poppedOut;
+    if (poppedOut)
+    {
+        removeChildComponent(studioBrowser.get());
+        studioBrowser->setPoppedOutState(true);
+        studioBrowser->setVisible(true);
+    }
+    else
+    {
+        addChildComponent(*studioBrowser);
+        studioBrowser->setPoppedOutState(false);
+        studioBrowser->setVisible(currentTab == 5);
+    }
+
+    browserPoppedOutLabel.setVisible(browserPoppedOut && currentTab == 5);
+    resized();
+    if (!poppedOut && studioBrowser->isActivated())
+        studioBrowser->reattachWebViewsForNewPeer();
+    repaint();
+}
+
+bool VisualizationPanel::sendUrlToSampler(const juce::String& url)
+{
+    const auto trimmed = url.trim();
+    if (trimmed.isEmpty() || mpcPadDeck == nullptr)
+        return false;
+
+    showTab(1);
+    if (pianoRoll != nullptr)
+        pianoRoll->setPadDeckVisible(true);
+    pianoRollPadDeckToggled(true);
+
+    // Activate Chop view on the MPC Pad Deck
+    for (int i = 0; i < mpcPadDeck->getNumChildComponents(); ++i)
+    {
+        if (auto* btn = dynamic_cast<juce::TextButton*>(mpcPadDeck->getChildComponent(i)))
+        {
+            if (btn->getButtonText().equalsIgnoreCase("Chop"))
+            {
+                btn->triggerClick();
+                break;
+            }
+        }
+    }
+
+    // Locate MpcSampleChopComponent (docked child of mpcPadDeck or popped-out top-level window)
+    MpcSampleChopComponent* chopComp = nullptr;
+    for (int i = 0; i < mpcPadDeck->getNumChildComponents(); ++i)
+    {
+        if (auto* found = dynamic_cast<MpcSampleChopComponent*>(mpcPadDeck->getChildComponent(i)))
+        {
+            chopComp = found;
+            break;
+        }
+    }
+    if (chopComp == nullptr)
+    {
+        auto& desktop = juce::Desktop::getInstance();
+        for (int i = 0; i < desktop.getNumComponents(); ++i)
+        {
+            if (auto* win = dynamic_cast<juce::DocumentWindow*>(desktop.getComponent(i)))
+            {
+                if (auto* found = dynamic_cast<MpcSampleChopComponent*>(win->getContentComponent()))
+                {
+                    chopComp = found;
+                    break;
+                }
+            }
+        }
+    }
+    if (chopComp == nullptr)
+        return false;
+
+    // Switch to YouTube / URL capture tab and prefill URL input
+    for (int i = 0; i < chopComp->getNumChildComponents(); ++i)
+    {
+        if (auto* btn = dynamic_cast<juce::TextButton*>(chopComp->getChildComponent(i)))
+        {
+            if (btn->getButtonText().equalsIgnoreCase("YouTube"))
+            {
+                btn->triggerClick();
+                break;
+            }
+        }
+    }
+
+    for (int i = 0; i < chopComp->getNumChildComponents(); ++i)
+    {
+        if (auto* editor = dynamic_cast<juce::TextEditor*>(chopComp->getChildComponent(i)))
+        {
+            if (editor->getTextToShowWhenEmpty().containsIgnoreCase("YouTube")
+                || editor->getTextToShowWhenEmpty().containsIgnoreCase("URL"))
+            {
+                editor->setText(trimmed, true);
+                editor->grabKeyboardFocus();
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 void VisualizationPanel::refreshRecentFiles()
 {
     if (recentFiles)
@@ -743,6 +883,10 @@ void VisualizationPanel::showTab(int index)
     if (spectrum && !spectrumPoppedOut) spectrum->setVisible(currentTab == 3);
     spectrumPoppedOutLabel.setVisible(spectrumPoppedOut && currentTab == 3);
     if (recentFiles) recentFiles->setVisible(currentTab == 4);
+    if (studioBrowser && !browserPoppedOut) studioBrowser->setVisible(currentTab == 5);
+    browserPoppedOutLabel.setVisible(browserPoppedOut && currentTab == 5);
+    if (currentTab == 5 && studioBrowser != nullptr)
+        studioBrowser->activateBrowser();
     
     // Sync track count, active track focus, drum mode, and MPC pad routing when switching to Piano Roll
     if (currentTab == 1 && pianoRoll && arrangementView)
@@ -776,6 +920,9 @@ void VisualizationPanel::showTab(int index)
             break;
         case 4:
             infoLabel.setText("", juce::dontSendNotification);
+            break;
+        case 5:
+            infoLabel.setText("Studio Browser & Sandbox", juce::dontSendNotification);
             break;
     }
     
@@ -863,6 +1010,7 @@ void VisualizationPanel::updateTabButtons()
     styleTab(waveformTab, currentTab == 2);
     styleTab(spectrumTab, currentTab == 3);
     styleTab(recentFilesTab, currentTab == 4);
+    styleTab(browserTab, currentTab == 5);
 }
 
 void VisualizationPanel::updateTheme()

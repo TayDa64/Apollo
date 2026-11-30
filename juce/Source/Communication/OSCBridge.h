@@ -112,6 +112,7 @@ public:
         virtual void onAgentProviderProbeReceived(const juce::String& json) { juce::ignoreUnused(json); }
         virtual void onAgentProviderLoginReceived(const juce::String& json) { juce::ignoreUnused(json); }
         virtual void onAgentRegistryReceived(const juce::String& json) { juce::ignoreUnused(json); }
+        virtual void onAgentBrowserInfoReceived(const juce::String& json) { juce::ignoreUnused(json); }
     };
     
     //==============================================================================
@@ -183,6 +184,7 @@ public:
     void sendAgentProviderKeySet(const juce::String& providerId, const juce::String& apiKey);
     void sendAgentProviderKeyDelete(const juce::String& providerId);
     void sendAgentRegistryGet();
+    void sendAgentBrowserInfoGet();
     
     //==============================================================================
     // Listeners
@@ -244,6 +246,7 @@ private:
     void handleAgentProviderProbe(const juce::OSCMessage& message);
     void handleAgentProviderLogin(const juce::OSCMessage& message);
     void handleAgentRegistry(const juce::OSCMessage& message);
+    void handleAgentBrowserInfo(const juce::OSCMessage& message);
     void handleAgentChunk(const juce::OSCMessage& message);
     void dispatchAgentJsonPayload(const juce::String& targetAddress, const juce::String& jsonStr);
     static bool isSupportedAgentChunkTarget(const juce::String& targetAddress);

@@ -20,6 +20,7 @@
 #include "Visualization/GenreTheme.h"
 #include "TrackList/ArrangementView.h"
 #include "RecentFilesPanel.h"
+#include "Browser/StudioBrowserComponent.h"
 #include "../Application/AppState.h"
 #include "../Audio/AudioEngine.h"
 #include "../Audio/ExpansionInstrumentLoader.h"
@@ -129,6 +130,16 @@ public:
     SpectrumComponent* getSpectrumComponent() { return spectrum.get(); }
     void setSpectrumPoppedOut(bool poppedOut);
     bool isSpectrumPoppedOut() const { return spectrumPoppedOut; }
+
+    /** Access the lazy Studio Browser component for pop-out floating window docking & info updates. */
+    StudioBrowserComponent* getStudioBrowserComponent() { return studioBrowser.get(); }
+    void setBrowserPoppedOut(bool poppedOut);
+    bool isBrowserPoppedOut() const { return browserPoppedOut; }
+    void showBrowserTab() { showTab(5); }
+    int getCurrentTab() const noexcept { return currentTab; }
+
+    /** Open the MPC Live Sampler YouTube/URL tab and prefill it with the given browser URL. */
+    bool sendUrlToSampler(const juce::String& url);
     
     //==============================================================================
     // Forward listener interface
@@ -144,6 +155,17 @@ public:
         virtual void trackLoadSFZRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void trackOpenFxChainRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void spectrumPopOutRequested() {}
+        virtual void browserPopOutRequested() {}
+        virtual void browserAnalyzeUrlRequested(const juce::String& url) { juce::ignoreUnused(url); }
+        virtual void browserAttachUrlChanged(bool attached, const juce::String& url)
+        {
+            juce::ignoreUnused(attached, url);
+        }
+        virtual void browserAskAgentRequested(const juce::String& url, const juce::String& note)
+        {
+            juce::ignoreUnused(url, note);
+        }
+        virtual void browserSendToSamplerRequested(const juce::String& url) { juce::ignoreUnused(url); }
         virtual void statusMessageRequested(const juce::String& message, bool isError)
         {
             juce::ignoreUnused(message, isError);
@@ -213,6 +235,7 @@ private:
     juce::TextButton waveformTab { "Waveform" };
     juce::TextButton spectrumTab { "Spectrum" };
     juce::TextButton recentFilesTab { "Files" };
+    juce::TextButton browserTab { "Browser" };
     
     // Content panels
     std::unique_ptr<UI::ArrangementView> arrangementView;
@@ -224,6 +247,9 @@ private:
     bool spectrumPoppedOut = false;
     juce::Label spectrumPoppedOutLabel { {}, "Spectrum / Tonal Balance is open in a floating window.\nClose the floating window or click Dock to return it here." };
     std::unique_ptr<RecentFilesPanel> recentFiles;
+    std::unique_ptr<StudioBrowserComponent> studioBrowser;
+    bool browserPoppedOut = false;
+    juce::Label browserPoppedOutLabel { {}, "Studio Browser is open in a floating window.\nClose the floating window or click Dock to return it here." };
     
     // Track info label (shows hovered note info or visualization mode)
     juce::Label infoLabel;
@@ -281,7 +307,7 @@ private:
     
     static constexpr int tabHeight = 28;
     static constexpr int generationResultSummaryHeight = 76;
-    static constexpr int numTabs = 5;
+    static constexpr int numTabs = 6;
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(VisualizationPanel)
 };

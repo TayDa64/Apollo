@@ -143,6 +143,11 @@ public:
     void trackLoadSFZRequested(int trackIndex) override;
     void trackOpenFxChainRequested(int trackIndex) override;
     void spectrumPopOutRequested() override;
+    void browserPopOutRequested() override;
+    void browserAnalyzeUrlRequested(const juce::String& url) override;
+    void browserAttachUrlChanged(bool attached, const juce::String& url) override;
+    void browserAskAgentRequested(const juce::String& url, const juce::String& note) override;
+    void browserSendToSamplerRequested(const juce::String& url) override;
     void statusMessageRequested(const juce::String& message, bool isError) override;
     
     //==============================================================================
@@ -192,6 +197,7 @@ public:
     void onAgentProviderProbeReceived(const juce::String& json) override;
     void onAgentProviderLoginReceived(const juce::String& json) override;
     void onAgentRegistryReceived(const juce::String& json) override;
+    void onAgentBrowserInfoReceived(const juce::String& json) override;
     
     //==============================================================================
     // TakeLanePanel::Listener
@@ -288,6 +294,8 @@ private:
     std::unique_ptr<MasteringSuitePanel> masteringSuitePanel;
     std::unique_ptr<FloatingToolWindow> spectrumWindow;   // Spectrum / Tonal Balance floating window
     bool spectrumPoppedOut = false;
+    std::unique_ptr<FloatingToolWindow> browserWindow;    // Studio Browser floating window
+    bool browserPoppedOut = false;
     
     // Bottom panel visibility state (for FX Chain and Mixer)
     bool bottomPanelVisible = false;

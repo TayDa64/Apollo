@@ -1086,6 +1086,36 @@ void PromptPanel::setSessionContext(const SessionContextSnapshot& snapshot)
     updateContextChipAppearance();
 }
 
+void PromptPanel::setActiveBrowserUrl(const juce::String& url)
+{
+    const auto cleaned = url.trim();
+    if (sessionContext.activeBrowserUrl == cleaned)
+        return;
+    sessionContext.activeBrowserUrl = cleaned;
+    updateContextChipAppearance();
+}
+
+void PromptPanel::prefillComposerForBrowserReference(const juce::String& url,
+                                                     const juce::String& promptSuffix)
+{
+    if (collapsed)
+        setCollapsed(false);
+    if (viewMode != ViewMode::Chat)
+        setViewMode(ViewMode::Chat);
+
+    const auto cleanedUrl = url.trim();
+    const auto cleanedSuffix = promptSuffix.trim();
+    juce::String prefill;
+    if (cleanedUrl.isNotEmpty())
+        prefill = "Reference page: " + cleanedUrl + " - ";
+    if (cleanedSuffix.isNotEmpty())
+        prefill += cleanedSuffix;
+
+    promptInput.setText(prefill, juce::dontSendNotification);
+    promptInput.moveCaretToEnd();
+    promptInput.grabKeyboardFocus();
+}
+
 void PromptPanel::updateContextChipAppearance()
 {
     auto live = buildCurrentContextSnapshot();

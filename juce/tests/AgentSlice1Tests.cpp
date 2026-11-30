@@ -28,6 +28,7 @@
 #include "Project/AgentThreadState.h"
 #include "Project/DawToolExecutor.h"
 #include "UI/Agent/AgentTypes.h"
+#include "UI/Browser/StudioBrowserComponent.h"
 #include "UI/PromptPanel.h"
 
 #include <cmath>
@@ -2270,6 +2271,294 @@ void testSlice2DawToolExecutorAndUndoBatch()
     panel.removeListener(&probe);
     tmpMmg.deleteFile();
 }
+
+void testSlice3BrowserStateBridgesAndSandboxContract()
+{
+    std::cout << "[TEST] Slice 3 StudioBrowserComponent lazy init, URL safety, sandbox origin, bridges & OSC..." << std::endl;
+
+    // 1. Strictly lazy-initialized on construction (ZERO WebView2 instances allocated)
+    StudioBrowserComponent browser;
+    browser.setSize(960, 620);
+    EXPECT(!browser.isActivated());
+    EXPECT(!browser.isWebInstanceCreated());
+    EXPECT(!browser.isSandboxInstanceCreated());
+    EXPECT(browser.getSubTab() == StudioBrowserComponent::SubTab::Web);
+    EXPECT(browser.getWebUserDataPath() != browser.getSandboxUserDataPath());
+    EXPECT(browser.getWebUserDataPath().contains("WebView2"));
+    EXPECT(browser.getSandboxUserDataPath().contains("Sandbox"));
+
+    // 2. URL normalization & unsafe scheme blocking
+    bool safe = false;
+    EXPECT(StudioBrowserComponent::normalizeUrl("youtube.com", safe) == "https://youtube.com");
+    EXPECT(safe);
+    EXPECT(StudioBrowserComponent::normalizeUrl("youtube.com/watch?v=dQw4w9WgXcQ", safe) == "https://youtube.com/watch?v=dQw4w9WgXcQ");
+    EXPECT(safe);
+    EXPECT(StudioBrowserComponent::normalizeUrl("HTTP://127.0.0.1:18421/docs", safe) == "http://127.0.0.1:18421/docs");
+    EXPECT(safe);
+    EXPECT(StudioBrowserComponent::normalizeUrl("localhost:18422/sandbox", safe) == "http://localhost:18422/sandbox");
+    EXPECT(safe);
+
+    // Unsafe schemes MUST be strictly blocked
+    EXPECT(StudioBrowserComponent::normalizeUrl("javascript:alert(1)", safe).isEmpty());
+    EXPECT(!safe);
+    EXPECT(StudioBrowserComponent::normalizeUrl("JAVASCRIPT:void(0)", safe).isEmpty());
+    EXPECT(!safe);
+    EXPECT(StudioBrowserComponent::normalizeUrl("file:///C:/Windows/win.ini", safe).isEmpty());
+    EXPECT(!safe);
+    EXPECT(StudioBrowserComponent::normalizeUrl("data:text/html,<script>alert(1)</script>", safe).isEmpty());
+    EXPECT(!safe);
+    EXPECT(StudioBrowserComponent::normalizeUrl("vbscript:msgbox(1)", safe).isEmpty());
+    EXPECT(!safe);
+    EXPECT(StudioBrowserComponent::normalizeUrl("https://example.com\r\nX-Injected: 1", safe).isEmpty());
+    EXPECT(!safe);
+
+    const auto prevWebUrl = browser.getCurrentWebUrl();
+    EXPECT(!browser.navigateToUrl("javascript:alert(1)"));
+    EXPECT(browser.getCurrentWebUrl() == prevWebUrl);
+    EXPECT(browser.getLastErrorMessage().containsIgnoreCase("Blocked"));
+
+    // 3. updateBrowserInfoFromJson() parsing docs_url, sandbox_url, sandbox_origin, bookmarks, coop_coep_enabled
+    const juce::String infoJson = R"JSON({
+        "schema_version": 1,
+        "docs_url": "http://127.0.0.1:18421/docs",
+        "sandbox_url": "http://127.0.0.1:18422/sandbox",
+        "sandbox_origin": "http://127.0.0.1:18422",
+        "sandbox_dir": "C:\\Users\\Test\\.apollo\\sandboxes",
+        "unkernel_installed": false,
+        "coop_coep_enabled": true,
+        "bookmarks": [
+            {"label": "YouTube", "url": "https://www.youtube.com"},
+            {"label": "Splice", "url": "https://splice.com/sounds"},
+            {"label": "Freesound", "url": "https://freesound.org"},
+            {"label": "Apollo Docs", "url": "http://127.0.0.1:18421/docs"},
+            {"label": "BadLink", "url": "javascript:evil()"}
+        ]
+    })JSON";
+    EXPECT(browser.updateBrowserInfoFromJson(infoJson));
+    const auto& info = browser.getBrowserHostInfo();
+    EXPECT(info.schemaVersion == 1);
+    EXPECT(info.docsUrl == "http://127.0.0.1:18421/docs");
+    EXPECT(info.sandboxUrl == "http://127.0.0.1:18422/sandbox");
+    EXPECT(info.sandboxOrigin == "http://127.0.0.1:18422");
+    EXPECT(info.sandboxDir.contains("sandboxes"));
+    EXPECT(!info.unkernelInstalled);
+    EXPECT(info.coopCoepEnabled);
+    EXPECT(browser.getBookmarks().size() == 4); // Unsafe bookmark filtered out
+    EXPECT(StudioBrowserComponent::extractOrigin(info.docsUrl) != StudioBrowserComponent::extractOrigin(info.sandboxUrl));
+    EXPECT(StudioBrowserComponent::extractOrigin(info.sandboxUrl) == info.sandboxOrigin);
+    EXPECT(browser.getSandboxStatusText().contains("COOP/COEP Isolated Origin"));
+    EXPECT(browser.getSandboxStatusText().contains("unkernel-ready"));
+
+    // 4. Lazy activation creates ONLY Web instance; switching to Sandbox lazily creates Sandbox instance
+    browser.activateBrowser();
+    EXPECT(browser.isActivated());
+    EXPECT(browser.isWebInstanceCreated());
+    EXPECT(!browser.isSandboxInstanceCreated());
+
+    browser.setSubTab(StudioBrowserComponent::SubTab::Sandbox);
+    EXPECT(browser.getSubTab() == StudioBrowserComponent::SubTab::Sandbox);
+    EXPECT(browser.isSandboxInstanceCreated());
+    EXPECT(browser.getCurrentUrl() == "http://127.0.0.1:18422/sandbox");
+
+    // Sandbox JS->C++ bridge events (sandbox_ready, ask_agent, midi_handoff)
+    juce::String lastAskUrl;
+    juce::String lastAskNote;
+    juce::String lastHandoffType;
+    browser.onAskAgentRequested = [&](const juce::String& url, const juce::String& note) {
+        lastAskUrl = url;
+        lastAskNote = note;
+    };
+    browser.onSandboxHandoff = [&](const juce::String& type, const juce::var&) {
+        lastHandoffType = type;
+    };
+
+    EXPECT(browser.getSandboxSubTabLabel() == "Sandbox");
+    browser.handleSandboxBridgeEvent("sandbox_ready", juce::JSON::parse(R"({"crossOriginIsolated":true,"sharedArrayBuffer":true,"jspi":true})"));
+    EXPECT(browser.isSandboxBridgeReady());
+    EXPECT(browser.isSandboxCrossOriginIsolated());
+    EXPECT(browser.getSandboxSubTabLabel() == "Sandbox [OK]");
+    EXPECT(browser.getSandboxStatusText().contains("Bridge: Connected"));
+    EXPECT(browser.getSandboxPingCount() == 0);
+
+    // Sandbox ping round-trip (sandbox_ready with ping=true + seq + nonce -> pong reply)
+    browser.handleSandboxBridgeEvent("sandbox_ready", juce::JSON::parse(R"({"type":"sandbox_ready","ping":true,"seq":7,"nonce":"n-7","crossOriginIsolated":true,"sharedArrayBuffer":true,"jspi":true})"));
+    EXPECT(browser.getSandboxPingCount() == 1);
+    EXPECT(browser.getSandboxStatusText().contains("Bridge: Pong #1"));
+    EXPECT(browser.getLastSandboxReply().isObject());
+    if (auto* pongObj = browser.getLastSandboxReply().getDynamicObject())
+    {
+        EXPECT(pongObj->getProperty("type").toString() == "pong");
+        EXPECT((int)pongObj->getProperty("seq") == 7);
+        EXPECT(pongObj->getProperty("nonce").toString() == "n-7");
+        EXPECT(pongObj->getProperty("status").toString() == "connected");
+        EXPECT(pongObj->getProperty("origin").toString() == "http://127.0.0.1:18422");
+    }
+
+    // Legacy apollo_sandbox wrapper ping also resolves cleanly
+    browser.handleSandboxBridgeEvent("apollo_sandbox", juce::JSON::parse(R"({"type":"sandbox_ping","seq":8})"));
+    EXPECT(browser.getSandboxPingCount() == 2);
+    EXPECT(browser.getSandboxStatusText().contains("Bridge: Pong #2"));
+
+    browser.handleSandboxBridgeEvent("ask_agent", juce::JSON::parse(R"({"prompt":"Inspect sandbox synth patch"})"));
+    EXPECT(lastAskUrl == "http://127.0.0.1:18422/sandbox");
+    EXPECT(lastAskNote == "Inspect sandbox synth patch");
+
+    browser.handleSandboxBridgeEvent("midi_handoff", juce::JSON::parse(R"({"notes":16})"));
+    EXPECT(lastHandoffType == "midi_handoff");
+
+    // Pop-out state toggling + clean Win32/WebView2 peer reparent lifecycle
+    browser.setVisible(true);
+    EXPECT(!browser.isPoppedOut());
+    browser.setPoppedOutState(true);
+    EXPECT(browser.isPoppedOut());
+    browser.prepareForPeerReparent();
+    EXPECT(!browser.isWebInstanceCreated());
+    EXPECT(!browser.isSandboxInstanceCreated());
+    EXPECT(browser.isPendingReattachOnShow());
+    EXPECT(browser.isActivated());
+    EXPECT(browser.getSubTab() == StudioBrowserComponent::SubTab::Sandbox);
+    EXPECT(browser.getCurrentSandboxUrl() == "http://127.0.0.1:18422/sandbox");
+    browser.reattachWebViewsForNewPeer();
+    EXPECT(!browser.isPendingReattachOnShow());
+    EXPECT(browser.isSandboxInstanceCreated());
+    EXPECT(!browser.isWebInstanceCreated());
+    EXPECT(browser.getCurrentSandboxUrl() == "http://127.0.0.1:18422/sandbox");
+
+    // Hidden-dock deferred reattach: if docked while on Arrange/Piano Roll (hidden),
+    // WebView2 recreation defers via pendingReattachOnShow until Browser tab becomes visible!
+    browser.setVisible(false);
+    browser.prepareForPeerReparent();
+    browser.reattachWebViewsForNewPeer();
+    EXPECT(browser.isPendingReattachOnShow());
+    EXPECT(!browser.isSandboxInstanceCreated());
+    EXPECT(!browser.isWebInstanceCreated());
+    EXPECT(browser.getCurrentSandboxUrl() == "http://127.0.0.1:18422/sandbox");
+    browser.setVisible(true); // visibilityChanged() triggers deferred reattach automatically!
+    EXPECT(!browser.isPendingReattachOnShow());
+    EXPECT(browser.isSandboxInstanceCreated());
+    EXPECT(browser.getCurrentSandboxUrl() == "http://127.0.0.1:18422/sandbox");
+    browser.setPoppedOutState(false);
+    EXPECT(!browser.isPoppedOut());
+
+    // 5. Attach URL, SPA URL sync (YouTube pushState), & Ask Agent bridge into PromptPanel
+    AppState appState;
+    appState.setBPM(98);
+    appState.setKey("F minor");
+    PromptPanel promptPanel(appState);
+    promptPanel.setSize(360, 680);
+    promptPanel.setSessionContextAttached(true, false);
+
+    browser.onAttachUrlChanged = [&](bool attached, const juce::String& url) {
+        promptPanel.setActiveBrowserUrl(attached ? url : juce::String());
+    };
+    browser.setSubTab(StudioBrowserComponent::SubTab::Web);
+    EXPECT(browser.navigateToUrl("https://www.youtube.com/watch?v=ethio123"));
+    EXPECT(promptPanel.getContextChipLabel().contains("| Web"));
+    EXPECT(promptPanel.getSessionContext().activeBrowserUrl == "https://www.youtube.com/watch?v=ethio123");
+    EXPECT(promptPanel.getSessionContext().toJsonVar().getDynamicObject()->getProperty("active_browser_url").toString()
+           == "https://www.youtube.com/watch?v=ethio123");
+
+    // Simulated SPA navigation (e.g. YouTube search -> video watch URL via history.pushState)
+    EXPECT(browser.syncLiveWebUrlFromBrowser("https://www.youtube.com/watch?v=spaLive999"));
+    EXPECT(browser.getCurrentWebUrl() == "https://www.youtube.com/watch?v=spaLive999");
+    EXPECT(browser.getAddressBarText() == "https://www.youtube.com/watch?v=spaLive999");
+    EXPECT(promptPanel.getSessionContext().activeBrowserUrl == "https://www.youtube.com/watch?v=spaLive999");
+    EXPECT(!browser.syncLiveWebUrlFromBrowser("javascript:alert(1)"));
+    EXPECT(browser.getCurrentWebUrl() == "https://www.youtube.com/watch?v=spaLive999");
+
+    // Peer reparent on Web sub-tab preserves the live SPA URL across Pop Out / Dock (both visible and hidden-dock)
+    browser.setVisible(false);
+    browser.prepareForPeerReparent();
+    browser.reattachWebViewsForNewPeer();
+    EXPECT(browser.isPendingReattachOnShow());
+    EXPECT(!browser.isWebInstanceCreated());
+    EXPECT(browser.getCurrentWebUrl() == "https://www.youtube.com/watch?v=spaLive999");
+    EXPECT(browser.isAttachUrlEnabled());
+    browser.setVisible(true);
+    EXPECT(!browser.isPendingReattachOnShow());
+    EXPECT(browser.isWebInstanceCreated());
+    EXPECT(browser.getCurrentWebUrl() == "https://www.youtube.com/watch?v=spaLive999");
+    EXPECT(browser.getAddressBarText() == "https://www.youtube.com/watch?v=spaLive999");
+
+    // Verify zero button truncation at narrow (650px) and wide (960px) widths
+    for (int testW : { 650, 960 })
+    {
+        browser.setSize(testW, 620);
+        for (int i = 0; i < browser.getNumChildComponents(); ++i)
+        {
+            if (auto* btn = dynamic_cast<juce::TextButton*>(browser.getChildComponent(i)))
+            {
+                if (btn->isVisible() && btn->getButtonText().length() >= 7)
+                    EXPECT(btn->getWidth() >= 68);
+                if (btn->getButtonText() == "Attach URL")
+                    EXPECT(btn->getWidth() >= 86);
+                if (btn->getButtonText() == "Send to Sampler")
+                    EXPECT(btn->getWidth() >= 110);
+            }
+        }
+    }
+
+    // Detaching URL removes "| Web" and clears activeBrowserUrl
+    browser.setAttachUrlEnabled(false);
+    EXPECT(!promptPanel.getContextChipLabel().contains("| Web"));
+    EXPECT(promptPanel.getSessionContext().activeBrowserUrl.isEmpty());
+
+    // Re-attaching restores "| Web"
+    browser.setAttachUrlEnabled(true);
+    EXPECT(promptPanel.getContextChipLabel().contains("| Web"));
+    EXPECT(promptPanel.getSessionContext().activeBrowserUrl == "https://www.youtube.com/watch?v=spaLive999");
+
+    // Ask Agent composer prefill
+    promptPanel.prefillComposerForBrowserReference(browser.getCurrentUrl());
+    EXPECT(promptPanel.getPromptText() == "Reference page: https://www.youtube.com/watch?v=spaLive999 - ");
+
+    // 6. OSCBridge /agent/browser/info_response direct delivery + /agent/chunk reassembly
+    OSCBridge bridge(0, 0, "127.0.0.1");
+    struct BrowserOscProbe : public OSCBridge::Listener
+    {
+        int directCount = 0;
+        juce::String lastJson;
+        void onAgentBrowserInfoReceived(const juce::String& json) override
+        {
+            ++directCount;
+            lastJson = json;
+        }
+    } oscProbe;
+    bridge.addListener(&oscProbe);
+
+    // Direct message
+    juce::OSCMessage directMsg(OSCAddresses::agentBrowserInfoResponse);
+    directMsg.addString(infoJson);
+    bridge.processIncomingOscMessage(directMsg);
+    EXPECT(oscProbe.directCount == 1);
+    EXPECT(oscProbe.lastJson == infoJson);
+
+    // Chunked delivery via /agent/chunk
+    const int splitIdx = infoJson.length() / 2;
+    const juce::String part0 = infoJson.substring(0, splitIdx);
+    const juce::String part1 = infoJson.substring(splitIdx);
+
+    juce::OSCMessage chunk0(OSCAddresses::agentChunk);
+    chunk0.addString(OSCAddresses::agentBrowserInfoResponse);
+    chunk0.addString("xfer-browser-info-1");
+    chunk0.addInt32(0);
+    chunk0.addInt32(2);
+    chunk0.addString(part0);
+    bridge.processIncomingOscMessage(chunk0);
+    EXPECT(oscProbe.directCount == 1);
+
+    juce::OSCMessage chunk1(OSCAddresses::agentChunk);
+    chunk1.addString(OSCAddresses::agentBrowserInfoResponse);
+    chunk1.addString("xfer-browser-info-1");
+    chunk1.addInt32(1);
+    chunk1.addInt32(2);
+    chunk1.addString(part1);
+    bridge.processIncomingOscMessage(chunk1);
+    EXPECT(oscProbe.directCount == 2);
+    EXPECT(oscProbe.lastJson == infoJson);
+
+    bridge.removeListener(&oscProbe);
+}
 } // namespace
 
 int main()
@@ -2288,6 +2577,7 @@ int main()
     testP1HardeningDebounceConnectingAndFallbackReason();
     testP2ModelStorageAndTiersUi();
     testSlice2DawToolExecutorAndUndoBatch();
+    testSlice3BrowserStateBridgesAndSandboxContract();
 
     if (gFailures == 0)
     {

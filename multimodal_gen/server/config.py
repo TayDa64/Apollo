@@ -62,6 +62,11 @@ class ServerConfig:
     neural_endpoint_url: Optional[str] = None
     llama_server_bin: Optional[str] = None
     llama_server_port: int = 8091
+
+    # Studio Browser Docs & Isolated COOP/COEP Sandbox Host (Slice 3)
+    browser_docs_port: int = 18421
+    browser_sandbox_port: int = 18422
+    browser_sandbox_dir: Optional[str] = None
     
     def __post_init__(self):
         """Set computed defaults after initialization."""
@@ -100,6 +105,9 @@ class ServerConfig:
             neural_endpoint_url=os.getenv("APOLLO_NEURAL_ENDPOINT") or None,
             llama_server_bin=os.getenv("APOLLO_LLAMA_SERVER_BIN") or None,
             llama_server_port=int(os.getenv("APOLLO_LLAMA_PORT", 8091)),
+            browser_docs_port=int(os.getenv("APOLLO_DOCS_PORT", 18421)),
+            browser_sandbox_port=int(os.getenv("APOLLO_SANDBOX_PORT", 18422)),
+            browser_sandbox_dir=os.getenv("APOLLO_SANDBOX_DIR") or None,
         )
 
 
@@ -180,6 +188,7 @@ class OSCAddresses:
     AGENT_PROVIDER_KEY_SET = "/agent/provider/key_set"
     AGENT_PROVIDER_KEY_DELETE = "/agent/provider/key_delete"
     AGENT_REGISTRY_GET = "/agent/registry/get"
+    AGENT_BROWSER_INFO = "/agent/browser/info"
     
     # Outgoing (Python → JUCE)
     PROGRESS = "/progress"
@@ -212,6 +221,7 @@ class OSCAddresses:
     AGENT_PROVIDER_PROBE_RESPONSE = "/agent/provider/probe_response"
     AGENT_PROVIDER_LOGIN_RESPONSE = "/agent/provider/login_response"
     AGENT_REGISTRY_RESPONSE = "/agent/registry_response"
+    AGENT_BROWSER_INFO_RESPONSE = "/agent/browser/info_response"
 
     # Intelligence notifications (Python → JUCE, push)
     INTEL_GENRE_DNA = "/intel/genre_dna"             # Genre DNA computed

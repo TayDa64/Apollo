@@ -43,6 +43,7 @@ from .worker import (
     GenerationResult,
     InstrumentScanWorker,
 )
+from ..agent_runtime.browser_host import BrowserHostServer
 
 # Try to import expansion manager
 try:
@@ -134,6 +135,8 @@ class MusicGenOSCServer:
         self._last_generation_request: Optional[GenerationRequest] = None
         self._last_render_context: Optional[Dict[str, Any]] = None
         self._owned_task_ids: Set[str] = set()
+        self._browser_host: Optional[BrowserHostServer] = None
+        self._browser_host_lock = threading.Lock()
         
         # Callbacks for external integration (optional)
         self.on_generation_start: Optional[Callable[..., Any]] = None
@@ -184,6 +187,7 @@ class MusicGenOSCServer:
         self._dispatcher.map(OSCAddresses.AGENT_PROVIDER_KEY_SET, self._handle_agent_provider_key_set)
         self._dispatcher.map(OSCAddresses.AGENT_PROVIDER_KEY_DELETE, self._handle_agent_provider_key_delete)
         self._dispatcher.map(OSCAddresses.AGENT_REGISTRY_GET, self._handle_agent_registry_get)
+        self._dispatcher.map(OSCAddresses.AGENT_BROWSER_INFO, self._handle_agent_browser_info)
         
         # Default handler for unknown messages
         self._dispatcher.set_default_handler(self._handle_unknown)
@@ -255,10 +259,14 @@ class MusicGenOSCServer:
     def stop(self):
         """Stop the server gracefully."""
         if not self._running:
+            self._stop_browser_host()
             return
         
         self._log("Shutting down server...")
         self._running = False
+        
+        # Shutdown isolated local Docs & COOP/COEP Sandbox HTTP host
+        self._stop_browser_host()
         
         # Shutdown workers
         if self._gen_worker:
@@ -278,6 +286,30 @@ class MusicGenOSCServer:
         """Check if server is running."""
         return self._running
     
+    def _ensure_browser_host(self) -> BrowserHostServer:
+        """Lazily create and start the isolated Docs & COOP/COEP Sandbox HTTP origins."""
+        with self._browser_host_lock:
+            if self._browser_host is None:
+                self._browser_host = BrowserHostServer(
+                    host="127.0.0.1",
+                    docs_port=self.config.browser_docs_port,
+                    sandbox_port=self.config.browser_sandbox_port,
+                    sandbox_dir=self.config.browser_sandbox_dir,
+                )
+            self._browser_host.ensure_started()
+            return self._browser_host
+
+    def _stop_browser_host(self) -> None:
+        """Stop the isolated Docs & COOP/COEP Sandbox HTTP origins cleanly."""
+        with self._browser_host_lock:
+            host = self._browser_host
+            self._browser_host = None
+        if host is not None:
+            try:
+                host.stop()
+            except Exception as e:
+                self._log(f"⚠️ Browser host stop error: {e}")
+
     def _initialize(self):
         """Initialize server components."""
         # Create OSC server
@@ -306,6 +338,14 @@ class MusicGenOSCServer:
             error_callback=self._on_error,
             progress_callback=self._on_progress,
         )
+
+        # Start isolated local Docs & COOP/COEP Sandbox HTTP origins
+        try:
+            browser_host = self._ensure_browser_host()
+            self._log(f"   Docs origin: {browser_host.docs_url}")
+            self._log(f"   Sandbox origin (COOP/COEP): {browser_host.sandbox_url}")
+        except Exception as e:
+            self._log(f"⚠️ Failed to start BrowserHostServer: {e}")
     
     # =========================================================================
     # OSC Message Handlers
@@ -2673,6 +2713,28 @@ class MusicGenOSCServer:
             self._send_agent_json(
                 OSCAddresses.AGENT_REGISTRY_RESPONSE,
                 {"schema_version": 1, "entries": [], "error": str(e)},
+            )
+
+    def _handle_agent_browser_info(self, address: str, *args):
+        """Return local Studio Docs & isolated COOP/COEP Sandbox origin info."""
+        try:
+            browser_host = self._ensure_browser_host()
+            info = browser_host.get_browser_info()
+            self._send_agent_json(OSCAddresses.AGENT_BROWSER_INFO_RESPONSE, info)
+        except Exception as e:
+            self._send_agent_json(
+                OSCAddresses.AGENT_BROWSER_INFO_RESPONSE,
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "docs_url": "",
+                    "sandbox_url": "",
+                    "sandbox_origin": "",
+                    "sandbox_dir": "",
+                    "unkernel_installed": False,
+                    "coop_coep_enabled": False,
+                    "bookmarks": [],
+                    "error": str(e),
+                },
             )
     
     # =========================================================================

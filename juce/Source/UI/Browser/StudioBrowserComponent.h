@@ -1,0 +1,243 @@
+/*
+  ==============================================================================
+
+    StudioBrowserComponent.h
+
+    Slice 3 Lazy Edge WebView2 Studio Browser & unkernel Sandbox Host UI.
+
+    Key guarantees:
+    - Strictly lazy-initialized: ZERO WebView2 instances allocated on construction.
+      Web instance is created only on activateBrowser(); Sandbox instance is created
+      only when switching to the Sandbox sub-tab while activated.
+    - Two strictly isolated WebView2 instances with separate user-data directories:
+      * Web sub-tab (Apollo/WebView2/Web): native integration DISABLED, studio
+        bookmarks, URL normalization with unsafe-scheme blocking, Back/Forward/Reload,
+        and SPA URL tracking (YouTube search/video navigation updates address bar
+        and Attach URL automatically).
+      * Sandbox sub-tab (Apollo/WebView2/Sandbox): COOP/COEP isolated origin,
+        native JS<->C++ event bridge (sandbox_ready, sandbox_ping -> apollo_sandbox_reply
+        pong + onHostReply, ask_agent, midi_handoff, audio_handoff), plus automatic
+        1-shot reload / ExecuteScript fallback bridge to eliminate JUCE 8.0.11
+        AddScriptToExecuteOnDocumentCreated vs Navigate races on loopback COOP/COEP.
+    - Clean Win32/WebView2 peer reparenting (prepareForPeerReparent /
+      reattachWebViewsForNewPeer with pendingReattachOnShow deferral when docked
+      while hidden) for 1-click Pop Out / Dock with zero orphaned HWNDs.
+    - 4 Studio DAW Bridges: Send to Sampler, Analyze Ref, Attach URL, Ask Agent.
+    - Compiles headlessly when JUCE_WEB_BROWSER == 0 (for unit tests) while keeping
+      all URL validation, SPA sync, peer reparent deferral, info parsing, and
+      bridges testable.
+
+  ==============================================================================
+*/
+
+#pragma once
+
+#include <juce_gui_basics/juce_gui_basics.h>
+#if JUCE_WEB_BROWSER
+ #include <juce_gui_extra/juce_gui_extra.h>
+#endif
+
+#include <functional>
+#include <memory>
+#include <vector>
+
+//==============================================================================
+class StudioBrowserComponent : public juce::Component,
+                               private juce::Timer
+{
+public:
+    enum class SubTab
+    {
+        Web = 0,
+        Sandbox = 1
+    };
+
+    struct Bookmark
+    {
+        juce::String label;
+        juce::String url;
+    };
+
+    struct BrowserHostInfo
+    {
+        int schemaVersion = 1;
+        juce::String docsUrl;
+        juce::String sandboxUrl;
+        juce::String sandboxOrigin;
+        juce::String sandboxDir;
+        bool unkernelInstalled = false;
+        bool coopCoepEnabled = false;
+        std::vector<Bookmark> bookmarks;
+    };
+
+    StudioBrowserComponent();
+    ~StudioBrowserComponent() override;
+
+    //==========================================================================
+    // Lazy lifecycle & sub-tab control
+    void activateBrowser();
+    bool isActivated() const noexcept { return browserActivated; }
+
+    /** Strictly false until activateBrowser() lazily creates the Web instance. */
+    bool isWebInstanceCreated() const noexcept { return webInstanceCreated; }
+
+    /** Strictly false until user switches to Sandbox sub-tab while activated. */
+    bool isSandboxInstanceCreated() const noexcept { return sandboxInstanceCreated; }
+
+    /** True when compiled with Windows Edge Chromium WebView2 support (and runtime available). */
+    bool isUsingWebView2Backend() const noexcept;
+
+    void setSubTab(SubTab tab);
+    SubTab getSubTab() const noexcept { return activeSubTab; }
+
+    //==========================================================================
+    // Clean Win32/WebView2 top-level peer reparenting (Pop Out <-> Dock)
+    /** Preserve all URL/tab/bridge state and tear down live WebView2 HWNDs before moving peer. */
+    void prepareForPeerReparent();
+
+    /** Recreate active WebView2 on the new top-level peer (or defer via pendingReattachOnShow if hidden). */
+    void reattachWebViewsForNewPeer();
+
+    /** True when peer reparenting deferred WebView2 recreation until the component becomes visible. */
+    bool isPendingReattachOnShow() const noexcept { return pendingReattachOnShow; }
+
+    //==========================================================================
+    // Navigation & URL validation
+    /** Normalize user input to an http/https URL; sets isSafeOut=false on blocked schemes. */
+    static juce::String normalizeUrl(const juce::String& rawInput, bool& isSafeOut);
+
+    /** Extract normalized lowercase "scheme://host[:port]" origin, or empty string if invalid. */
+    static juce::String extractOrigin(const juce::String& url);
+
+    /** Navigate the Web sub-tab (returns false if URL is blocked/invalid). */
+    bool navigateToUrl(const juce::String& rawInput);
+
+    /** Sync a live URL observed from SPA navigation (e.g. YouTube history.pushState). */
+    bool syncLiveWebUrlFromBrowser(const juce::String& liveUrl);
+
+    void goBack();
+    void goForward();
+    void reloadCurrentView();
+
+    juce::String getCurrentUrl() const;
+    juce::String getCurrentWebUrl() const { return currentWebUrl; }
+    juce::String getCurrentSandboxUrl() const { return currentSandboxUrl; }
+    juce::String getAddressBarText() const { return addressBar.getText(); }
+    juce::String getSandboxSubTabLabel() const { return sandboxSubTabButton.getButtonText(); }
+    juce::String getWebUserDataPath() const { return webUserDataDir.getFullPathName(); }
+    juce::String getSandboxUserDataPath() const { return sandboxUserDataDir.getFullPathName(); }
+
+    //==========================================================================
+    // Backend /agent/browser/info_response integration
+    bool updateBrowserInfoFromJson(const juce::String& json);
+    const BrowserHostInfo& getBrowserHostInfo() const noexcept { return hostInfo; }
+    const std::vector<Bookmark>& getBookmarks() const noexcept { return bookmarks; }
+
+    //==========================================================================
+    // Pop-out & Studio DAW Bridges
+    void setPoppedOutState(bool poppedOut);
+    bool isPoppedOut() const noexcept { return poppedOutState; }
+
+    void setAttachUrlEnabled(bool enabled);
+    bool isAttachUrlEnabled() const noexcept { return attachUrlEnabled; }
+
+    /** Handle a native JS->C++ event from the isolated Sandbox origin (also callable in tests). */
+    void handleSandboxBridgeEvent(const juce::String& eventId, const juce::var& payload);
+    bool isSandboxBridgeReady() const noexcept { return sandboxBridgeReady; }
+    bool isSandboxCrossOriginIsolated() const noexcept { return sandboxCrossOriginIsolated; }
+    int getSandboxPingCount() const noexcept { return sandboxPingCount; }
+    juce::var getLastSandboxReply() const { return lastSandboxReply; }
+    juce::String getSandboxStatusText() const { return sandboxStatusLabel.getText(); }
+    juce::String getLastErrorMessage() const { return lastErrorMessage; }
+
+    // Callbacks wired by VisualizationPanel / MainComponent
+    std::function<void()> onPopOutRequested;
+    std::function<void(const juce::String& url)> onSendToSamplerRequested;
+    std::function<void(const juce::String& url)> onAnalyzeUrlRequested;
+    std::function<void(bool attached, const juce::String& url)> onAttachUrlChanged;
+    std::function<void(const juce::String& url, const juce::String& note)> onAskAgentRequested;
+    std::function<void(const juce::String& eventType, const juce::var& payload)> onSandboxHandoff;
+    std::function<void(const juce::String& message, bool isError)> onStatusMessage;
+
+    //==========================================================================
+    void paint(juce::Graphics& g) override;
+    void resized() override;
+    void visibilityChanged() override;
+    void parentHierarchyChanged() override;
+
+private:
+    class IsolatedWebView;
+
+    void timerCallback() override;
+    void updateActivePollTimer();
+    void handleSandboxPageFinished(const juce::String& url);
+    void installSandboxEvalBridge();
+    void setupDefaultBookmarks();
+    void rebuildBookmarkButtons();
+    void ensureWebInstanceCreated();
+    void ensureSandboxInstanceCreated();
+    void updateSubTabAppearance();
+    void updateAttachButtonAppearance();
+    void updateSandboxStatusBanner();
+    void notifyAttachedUrlIfEnabled();
+    void handleAddressBarReturn();
+    int computeChromeHeightForWidth(int width) const;
+
+    //==========================================================================
+    BrowserHostInfo hostInfo;
+    std::vector<Bookmark> bookmarks;
+
+    juce::File webUserDataDir;
+    juce::File sandboxUserDataDir;
+
+    SubTab activeSubTab = SubTab::Web;
+    bool browserActivated = false;
+    bool webInstanceCreated = false;
+    bool sandboxInstanceCreated = false;
+    bool pendingReattachOnShow = false;
+    bool poppedOutState = false;
+    bool attachUrlEnabled = true;
+    bool spaPollInFlight = false;
+    bool sandboxDrainInFlight = false;
+    bool sandboxReloadedForBridge = false;
+    bool sandboxUsingEvalBridge = false;
+
+    bool sandboxBridgeReady = false;
+    bool sandboxCrossOriginIsolated = false;
+    bool sandboxSharedArrayBuffer = false;
+    bool sandboxJspiSupported = false;
+    int sandboxPingCount = 0;
+    juce::var lastSandboxReply;
+
+    juce::String currentWebUrl { "https://www.youtube.com" };
+    juce::String currentSandboxUrl;
+    juce::String lastErrorMessage;
+
+    // Top bar: sub-tabs + nav + address bar + pop-out
+    juce::TextButton webSubTabButton { "Web" };
+    juce::TextButton sandboxSubTabButton { "Sandbox" };
+    juce::TextButton backButton { "<" };
+    juce::TextButton forwardButton { ">" };
+    juce::TextButton reloadButton { "R" };
+    juce::TextEditor addressBar;
+    juce::TextButton goButton { "Go" };
+    juce::TextButton popOutButton { "Pop Out" };
+
+    // Second row (or wrapped 2nd+3rd rows when narrow): bookmarks / status + 4 DAW bridges
+    juce::OwnedArray<juce::TextButton> bookmarkButtons;
+    juce::Label sandboxStatusLabel;
+    juce::TextButton sendToSamplerButton { "Send to Sampler" };
+    juce::TextButton analyzeRefButton { "Analyze Ref" };
+    juce::TextButton attachUrlButton { "Attach URL" };
+    juce::TextButton askAgentButton { "Ask Agent" };
+
+    // Lazy placeholder shown before activation, during peer re-attach, or in headless tests
+    juce::Label placeholderLabel;
+
+#if JUCE_WEB_BROWSER
+    std::unique_ptr<IsolatedWebView> webView;
+    std::unique_ptr<IsolatedWebView> sandboxView;
+#endif
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(StudioBrowserComponent)
+};

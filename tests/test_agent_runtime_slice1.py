@@ -599,7 +599,8 @@ def test_modular_registry_exposes_slice1_and_reserved_future_slots():
 
     enabled_ids = {m["module_id"] for m in reg.list_modules(enabled_only=True)}
     assert "rail_tab.chat" in enabled_ids
-    assert "rail_tab.browser_webview2" not in enabled_ids
+    assert "rail_tab.browser_webview2" in enabled_ids
+    assert "walkthrough.guided_slice4" not in enabled_ids
 
     reg.register(AgentModuleManifest(
         module_id="plugin.custom_synth_advisor",

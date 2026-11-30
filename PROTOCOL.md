@@ -520,6 +520,7 @@ Response with scanned sample instruments.
 - `/agent/provider/key_set`: Store a BYOK API key in the OS Credential Manager (`{"provider_id": str, "api_key": str}`; never persisted in settings JSON or echoed back; server emits updated `/agent/settings_response` and `/agent/providers_response`)
 - `/agent/provider/key_delete`: Delete a stored BYOK API key from the OS Credential Manager (`{"provider_id": str}`; server emits updated `/agent/settings_response` and `/agent/providers_response`)
 - `/agent/registry/get`: Query the curated Zed-style BYOK & ACP provider registry (`{}`)
+- `/agent/browser/info`: Query local Studio Docs & COOP/COEP isolated Sandbox Host URLs, origin metadata, `unkernel` asset readiness, and default Studio bookmarks (`{}`)
 
 ### Producer Agent Bridge Responses (Server → Client)
 - `/agent/stream`: Real-time streaming chunks (`seq`, `kind`: `"text"|"thought"|"tool_call"|"tool_update"|"usage"|"done"`, `delta`, `tool_activity`, `usage`, `done`)
@@ -536,6 +537,7 @@ Response with scanned sample instruments.
 - `/agent/provider/probe_response`: Live probe result (`{"provider_id", "driver_kind", "available", "auth_status", "status_detail", "model_id", "auth_methods": [{"id", "name", "description", "kind", "command", "args"}], "latency_ms"}`)
 - `/agent/provider/login_response`: Login result (`{"provider_id", "method_id", "status": "launched_terminal"|"authenticated"|"needs_api_key"|"error", "message"}`)
 - `/agent/registry_response`: Curated registry catalog (`{"schema_version": 1, "entries": [{"registry_id", "display_name", "driver_kind", "provider_preset", "command", "args", "base_url", "default_model", "auth_hint", "description", "installed"}]}`)
+- `/agent/browser/info_response`: Local Studio Browser & Sandbox Host metadata (`{"schema_version": 1, "docs_url": "http://127.0.0.1:<docs_port>/docs", "sandbox_url": "http://127.0.0.1:<sandbox_port>/sandbox", "sandbox_origin": "http://127.0.0.1:<sandbox_port>", "sandbox_dir": "<path>", "unkernel_installed": false, "coop_coep_enabled": true, "bookmarks": [{"label": "YouTube", "url": "https://www.youtube.com"}, ...]}`); supported by `/agent/chunk` reassembly.
 - `/agent/chunk`: Automatic UDP-safe chunked framing (`target_address`, `transfer_id`, `chunk_index`, `total_chunks`, `chunk_payload`) when any `/agent/*` JSON response exceeds 6 KB UTF-8
 
 ### Intelligence Push Notifications (`/intel/*`)

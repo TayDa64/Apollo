@@ -125,6 +125,8 @@ public:
     bool isSessionContextAttached() const { return sessionContext.attached; }
     void setSessionContextAttached(bool attached, bool persist = true);
     void setSessionContext(const SessionContextSnapshot& snapshot);
+    void setActiveBrowserUrl(const juce::String& url);
+    void prefillComposerForBrowserReference(const juce::String& url, const juce::String& promptSuffix = {});
     SessionContextSnapshot getSessionContext() const { return buildCurrentContextSnapshot(); }
 
     /** Thread & .mmg persistence control */

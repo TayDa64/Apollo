@@ -411,6 +411,11 @@ void OSCBridge::sendAgentRegistryGet()
     sendMessage(OSCAddresses::agentRegistryGet, "{}");
 }
 
+void OSCBridge::sendAgentBrowserInfoGet()
+{
+    sendMessage(OSCAddresses::agentBrowserInfo, "{}");
+}
+
 //==============================================================================
 void OSCBridge::addListener(Listener* listener)
 {
@@ -479,6 +484,8 @@ void OSCBridge::oscMessageReceived(const juce::OSCMessage& message)
         handleAgentProviderLogin(message);
     else if (address == OSCAddresses::agentRegistryResponse)
         handleAgentRegistry(message);
+    else if (address == OSCAddresses::agentBrowserInfoResponse)
+        handleAgentBrowserInfo(message);
     else if (address == OSCAddresses::agentChunk)
         handleAgentChunk(message);
     else
@@ -947,6 +954,18 @@ void OSCBridge::handleAgentRegistry(const juce::OSCMessage& message)
     });
 }
 
+void OSCBridge::handleAgentBrowserInfo(const juce::OSCMessage& message)
+{
+    if (message.isEmpty() || !message[0].isString())
+        return;
+
+    auto jsonStr = message[0].getString();
+    listeners.call([&](Listener& l)
+    {
+        l.onAgentBrowserInfoReceived(jsonStr);
+    });
+}
+
 void OSCBridge::dispatchAgentJsonPayload(const juce::String& targetAddress, const juce::String& jsonStr)
 {
     if (targetAddress == OSCAddresses::agentStream)
@@ -987,6 +1006,10 @@ void OSCBridge::dispatchAgentJsonPayload(const juce::String& targetAddress, cons
     {
         listeners.call([&](Listener& l) { l.onAgentRegistryReceived(jsonStr); });
     }
+    else if (targetAddress == OSCAddresses::agentBrowserInfoResponse)
+    {
+        listeners.call([&](Listener& l) { l.onAgentBrowserInfoReceived(jsonStr); });
+    }
 }
 
 bool OSCBridge::isSupportedAgentChunkTarget(const juce::String& targetAddress)
@@ -999,7 +1022,8 @@ bool OSCBridge::isSupportedAgentChunkTarget(const juce::String& targetAddress)
         || targetAddress == OSCAddresses::agentMemoryResponse
         || targetAddress == OSCAddresses::agentProviderProbeResponse
         || targetAddress == OSCAddresses::agentProviderLoginResponse
-        || targetAddress == OSCAddresses::agentRegistryResponse;
+        || targetAddress == OSCAddresses::agentRegistryResponse
+        || targetAddress == OSCAddresses::agentBrowserInfoResponse;
 }
 
 int64_t OSCBridge::getChunkNowMs() const
