@@ -45,6 +45,9 @@ Start a music generation request.
   "key": "A",
   "mode": "minor",
   "duration_bars": 8,
+  "duration_seconds": 180.0,
+  "explicit_duration": false,
+  "vocal_pocket": false,
   "num_takes": 1,
   "output_dir": "",
   "soundfont": "",
@@ -75,6 +78,10 @@ Start a music generation request.
 **Notes:**
 - `prompt` is required unless a valid `score_plan` (`score_plan_v1`) supplies the prompt/plan.
 - `bars` is accepted as a backward-compatible alias for `duration_bars` (sent by JUCE `GenerationRequest::toJson()`).
+- **Slice 5B Duration Precedence (additive on `SCHEMA_VERSION = 1`)**:
+  - `duration_seconds` (optional float, top-level and/or in `options["duration_seconds"]`): explicit requested song length in seconds; converted via BPM & meter-aware bar math (`beats_per_bar = num * (4.0 / den)`, `bar_sec = beats_per_bar * (60.0 / bpm)`, phrase-snapped within `[4, 256]`).
+  - `explicit_duration` (optional bool, top-level and/or in `options["explicit_duration"]`; alias `options["duration_override_explicit"]`): `true` when the user or prompt explicitly selected a duration/bar count. When `false` and the prompt states an explicit duration (e.g. `"3 min"`, `"2:30"`, `"180s"`), the default `duration_bars = 8` MUST NOT clobber the prompt's computed bar count. `duration_bars <= 0` also indicates `"Auto (Prompt)"`.
+  - `vocal_pocket` (optional bool, top-level and/or in `options["vocal_pocket"]`): when `true`, enables proactive vocal-ready pocket carving.
 - Server-persisted `/controls/set` overrides are merged beneath per-request `options` (explicit request fields take precedence).
 
 ### `/cancel`
@@ -534,6 +541,9 @@ Response with scanned sample instruments.
     - `author_score_plan` (`policy="auto"`): builds and validates a strict `ScorePlanV1` (`score_plan.v1.schema.json`) conditioned by a Tier-1 `GenrePack v1` brief via `genre_pack_adapter`.
     - `verify_score_plan_and_midi` (`policy="auto"`): runs pure-Python deterministic verification (`apollo_colab_kit.verifiers.rewards.evaluate_with_diagnostics()`) and returns a `VerifierDiagnosticV1` (`apollo_diag_v1`) dictionary (`genre_id`, `genre_pack_resolved`, `hard_gate_passed`, `composite_reward`, `hard_gates`, `faults`, `repair_hints`).
     - `regenerate_section` (`policy="one_click"`): delegates bar- and track-scoped surgical repair to `multimodal_gen/server/section_regenerator.py`.
+  - Slice 5B Genre Mix & Vocal Overdub Server Tools (`multimodal_gen/agent_runtime/daw_tools.py`, additive on `SCHEMA_VERSION = 1`):
+    - `compose_genre_mix` (`policy="auto"`): builds & validates a pure-Python Role-Slot `GenreMixRecipeV1` (`genre_mix_v1`) via `genre_pack_adapter` / `apollo_colab_kit.genre_mix` without mutating source YAML packs, returning merged pack metadata + Tier-1 brief.
+    - `orchestrate_vocal_overdub` (`policy="one_click"`): runs the 4-specialist vocal overdub orchestrator (`RhythmGrooveSpecialist`, `HarmonyChordSpecialist`, `VocalPocketSpecialist`, `MixHeadroomCritic`) in either proactive `vocal_ready` mode (`wav_path = null`) or reactive recorded-take analysis mode (`wav_path`), returning `vocal_analysis`, per-specialist rationales, `headroom_score`, `collision_score`, undoable `daw_actions` (`<= 16`), optional `score_plan_patch`, and `section_regenerator_targets`.
   - Additive Slice 5A `/agent/reply` & `/complete` diagnostic field: optional `verifier_diagnostic` (`apollo_diag_v1`) rendered in the JUCE Agent Rail (`PromptPanel`) as a compact badge (`[Genre OK | Score 0.89]`, `[Genre Warn | Score 0.74]`, or `[Gate Fail | Score 0.21]`) with a 1-click `Repair` button whenever `hard_gate_passed == false` or `faults` is non-empty.
   - Destructive ops (`delete_track`, `delete_audio_clip`, etc.) are explicitly rejected on both Python and JUCE sides.
 - `/agent/providers_response`: `{"providers": [...], "modules": [...]}` (each provider includes additive P1 fields: `driver_kind`, `provider_preset`, `auth_status`, `requires_api_key`, `has_api_key`, `base_url`, `model_id`, `custom`, `auth_methods`)
@@ -604,6 +614,10 @@ In addition to OSC, MUSE exposes an HTTP JSON-RPC 2.0 server (`multimodal_gen/se
 | `rsi/approve_proposal` | Explicit human-gated promotion of a pending proposal (`schema_version: 1`, `proposal_id`; zero silent auto-approval) -> writes immutable semver YAML into `~/.apollo/genre_packs/` with backup history |
 | `rsi/reject_proposal` | Mark a pending proposal rejected (`schema_version: 1`, `proposal_id`, optional `reason`) |
 | `rsi/rollback_pack` | Roll back a promoted `GenrePack v1` to a prior version (`schema_version: 1`, `genre_id`, optional `target_version`) |
+| `genre/compose_mix` | Compose a transient Role-Slot hybrid `GenrePack v1` from `GenreMixRecipeV1` (`schema_version: 1`, `base_genre`, optional `slots`: `{rhythm, harmony, bass, lead, form, mix_targets}`, optional `blend_weights`: `{genre_id: float}`, optional `display_name`, `mix_id`; alias `tools/compose_genre_mix`) -> `{schema_version: 1, status, tool_name, policy, mix_id, display_name, base_genre, slots, blend_weights, merged_pack, tier1_brief}` |
+| `vocal/orchestrate_overdub` | Run 4-specialist Vocal Overdub Orchestrator (`schema_version: 1`, optional `wav_path`, `genre_id`, `bpm`, `time_signature`: `[num, den]`, `total_bars`, `score_plan`, `daw_state`, `vocal_pocket`: `bool \| VocalPocketConfig`; alias `tools/orchestrate_vocal_overdub`) -> `{schema_version: 1, status, tool_name, policy, mode, vocal_analysis, vocal_pocket, specialists, headroom_score, collision_score, daw_actions, score_plan_patch, section_regenerator_targets, summary}` |
+| `threads/save` | Atomically persist chat threads to `~/.apollo/agent_threads.json` (`schema_version: 1`, `active_thread_id`, `threads`: `[{thread_id, title, created_at, updated_at, messages: [{role, text, ...}]}]`, optional `storage_path`) -> `{schema_version: 1, status, saved, thread_count, active_thread_id, storage_path, updated_at}` |
+| `threads/load` | Load persisted chat threads from `~/.apollo/agent_threads.json` (`schema_version: 1`, optional `storage_path`) -> `{schema_version: 1, status, exists, thread_count, active_thread_id, threads, storage_path, updated_at}` |
 | `ping` / `shutdown` | Health check and graceful server shutdown |
 
 ### Slice 5A RSI ProposalCard & VerifierDiagnostic Payloads (Additive on `SCHEMA_VERSION = 1`)

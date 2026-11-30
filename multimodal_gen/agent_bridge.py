@@ -15,7 +15,7 @@ to:
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -53,6 +53,7 @@ from .agent_runtime.contracts import (
 )
 from .agent_runtime.daw_tools import (
     DAW_TOOL_SPECS,
+    SERVER_BRIDGE_TOOLS,
     SERVER_SCORE_PLAN_TOOLS,
     build_daw_action_card,
     build_daw_tools_prompt_instructions,
@@ -1858,6 +1859,8 @@ class AgentBridgeRegistry:
         secret_store: Optional[SecretStore] = None,
     ) -> None:
         base_dir = _default_runtime_dir(config_dir)
+        self.config_dir = base_dir
+        self.threads_path = base_dir / "agent_threads.json"
         self.settings_store = AgentSettingsStore(base_dir / "agent_settings.json")
         self.memory_store = AgentMemoryStore(base_dir / "agent_memory.json")
         self.usage_tracker = AgentUsageTracker(base_dir / "agent_usage.json")
@@ -2211,6 +2214,136 @@ class AgentBridgeRegistry:
         res = self.gepa_evolver.rollback_genre_pack(genre_id, target_version=target_version)
         return {"schema_version": 1, **res}
 
+    # ------------------------------------------------------------------
+    # Slice 5B Genre Mix, Vocal Overdub Orchestration & Durable Threads
+    # ------------------------------------------------------------------
+    def compose_genre_mix(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``genre/compose_mix`` (SCHEMA_VERSION = 1)."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        res = self.dispatch_server_tool(
+            "compose_genre_mix",
+            payload,
+            agency_mode=str(payload.get("agency_mode") or AgencyMode.ONE_CLICK.value),
+        )
+        return {"schema_version": 1, **res}
+
+    def orchestrate_vocal_overdub(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``vocal/orchestrate_overdub`` (SCHEMA_VERSION = 1)."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        res = self.dispatch_server_tool(
+            "orchestrate_vocal_overdub",
+            payload,
+            agency_mode=str(payload.get("agency_mode") or AgencyMode.ONE_CLICK.value),
+        )
+        return {"schema_version": 1, **res}
+
+    def _resolve_threads_path(self, params: Optional[Dict[str, Any]] = None) -> Path:
+        raw_override = str((params or {}).get("storage_path") or "").strip()
+        if raw_override:
+            return Path(raw_override).expanduser()
+        return self.threads_path
+
+    def save_threads(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``threads/save`` with atomic temp-file rename (SCHEMA_VERSION = 1)."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        raw_threads = payload.get("threads")
+        if not isinstance(raw_threads, list):
+            return {
+                "schema_version": 1,
+                "status": "error",
+                "saved": False,
+                "error": "threads must be a list of thread objects",
+            }
+
+        clean_threads = [dict(t) for t in raw_threads if isinstance(t, dict)]
+        active_thread_id = str(payload.get("active_thread_id") or "").strip()
+        if not active_thread_id and clean_threads:
+            active_thread_id = str(clean_threads[0].get("thread_id") or "").strip()
+        updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        target_path = self._resolve_threads_path(payload)
+
+        doc: Dict[str, Any] = {
+            "schema_version": 1,
+            "active_thread_id": active_thread_id,
+            "updated_at": updated_at,
+            "threads": clean_threads,
+        }
+
+        try:
+            with self._lock:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = target_path.with_name(f".{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp_path.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+                os.replace(str(tmp_path), str(target_path))
+        except Exception as exc:
+            return {
+                "schema_version": 1,
+                "status": "error",
+                "saved": False,
+                "storage_path": str(target_path),
+                "error": str(exc),
+            }
+
+        return {
+            "schema_version": 1,
+            "status": "ok",
+            "saved": True,
+            "thread_count": len(clean_threads),
+            "active_thread_id": active_thread_id,
+            "storage_path": str(target_path),
+            "updated_at": updated_at,
+        }
+
+    def load_threads(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``threads/load`` from durable local JSON backup (SCHEMA_VERSION = 1)."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        target_path = self._resolve_threads_path(payload)
+        if not target_path.exists() or not target_path.is_file():
+            return {
+                "schema_version": 1,
+                "status": "ok",
+                "exists": False,
+                "thread_count": 0,
+                "active_thread_id": "",
+                "threads": [],
+                "storage_path": str(target_path),
+                "updated_at": "",
+            }
+
+        try:
+            with self._lock:
+                raw_text = target_path.read_text(encoding="utf-8")
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                raise ValueError("agent_threads.json root must be a JSON object")
+            raw_threads = parsed.get("threads")
+            threads = [dict(t) for t in raw_threads if isinstance(t, dict)] if isinstance(raw_threads, list) else []
+            active_thread_id = str(parsed.get("active_thread_id") or "").strip()
+            updated_at = str(parsed.get("updated_at") or "").strip()
+        except Exception as exc:
+            return {
+                "schema_version": 1,
+                "status": "error",
+                "exists": True,
+                "thread_count": 0,
+                "active_thread_id": "",
+                "threads": [],
+                "storage_path": str(target_path),
+                "updated_at": "",
+                "error": str(exc),
+            }
+
+        return {
+            "schema_version": 1,
+            "status": "ok",
+            "exists": True,
+            "thread_count": len(threads),
+            "active_thread_id": active_thread_id,
+            "threads": threads,
+            "storage_path": str(target_path),
+            "updated_at": updated_at,
+        }
+
     def handle_jsonrpc(
         self,
         method: str,
@@ -2219,14 +2352,17 @@ class AgentBridgeRegistry:
         regenerator_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Dispatch additive Slice 5A JSON-RPC methods (strictly ``SCHEMA_VERSION = 1``):
+        Dispatch additive Slice 5A/5B JSON-RPC methods (strictly ``SCHEMA_VERSION = 1``):
         - ``rsi/record_feedback``
         - ``rsi/list_proposals``
         - ``rsi/generate_proposals``
         - ``rsi/approve_proposal``
         - ``rsi/reject_proposal``
         - ``rsi/rollback_pack``
+        - ``genre/compose_mix`` | ``vocal/orchestrate_overdub``
+        - ``threads/save`` | ``threads/load``
         - ``tools/author_score_plan`` | ``tools/verify_score_plan_and_midi`` | ``tools/regenerate_section``
+          | ``tools/compose_genre_mix`` | ``tools/orchestrate_vocal_overdub``
         """
         m = str(method or "").strip()
         p = dict(params) if isinstance(params, dict) else {}
@@ -2242,7 +2378,21 @@ class AgentBridgeRegistry:
             return self.reject_rsi_proposal(p)
         if m == "rsi/rollback_pack":
             return self.rollback_genre_pack(p)
-        if m in ("tools/author_score_plan", "tools/verify_score_plan_and_midi", "tools/regenerate_section"):
+        if m == "genre/compose_mix":
+            return self.compose_genre_mix(p)
+        if m == "vocal/orchestrate_overdub":
+            return self.orchestrate_vocal_overdub(p)
+        if m == "threads/save":
+            return self.save_threads(p)
+        if m == "threads/load":
+            return self.load_threads(p)
+        if m in (
+            "tools/author_score_plan",
+            "tools/verify_score_plan_and_midi",
+            "tools/regenerate_section",
+            "tools/compose_genre_mix",
+            "tools/orchestrate_vocal_overdub",
+        ):
             tname = m.split("/", 1)[1]
             res = self.dispatch_server_tool(
                 tname,
@@ -2322,14 +2472,14 @@ class AgentBridgeRegistry:
         if applied_memories and not resp.memory_applied:
             resp.memory_applied = applied_memories
 
-        # Auto-dispatch `policy == "auto"` Slice 5A server tools emitted in daw_actions
+        # Auto-dispatch `policy == "auto"` Slice 5A/5B server tools emitted in daw_actions
         server_tool_results: List[Dict[str, Any]] = []
         latest_score_plan: Optional[Dict[str, Any]] = None
         latest_verifier_diag: Optional[Dict[str, Any]] = None
         agency = AgencyMode.parse(req.agency_mode)
         for act in list(resp.daw_actions):
             tname = str(act.get("tool_name") or "").strip().lower()
-            if tname not in SERVER_SCORE_PLAN_TOOLS:
+            if tname not in SERVER_BRIDGE_TOOLS:
                 continue
             spec = DAW_TOOL_SPECS.get(tname)
             if spec is None:

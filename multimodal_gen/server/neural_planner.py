@@ -38,6 +38,7 @@ from ..agent_runtime.settings import (
     ModelStorageConfig,
     discover_local_models,
 )
+from ..prompt_parser import PromptParser, compute_bars_for_duration
 from ..synthesizers.neural_runtime import (
     NeuralBackendConfig,
     NeuralGenerationRequest,
@@ -385,6 +386,204 @@ def _parse_key_and_mode_override(raw_key: str, raw_mode: str) -> Tuple[Optional[
     return (k or None), mode_clean
 
 
+def scale_score_plan_sections(
+    sections: List[Dict[str, Any]],
+    target_bars: int,
+    *,
+    phrase_unit_bars: int = 4,
+) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    """Scale a ScorePlanV1 section list cleanly up to 256 bars on 4-bar phrase units.
+
+    Returns ``(scaled_sections, clone_source_map)`` where ``clone_source_map`` maps
+    any newly added repeated section name to the original section name it cloned
+    so track activation flags remain consistent across full-length songs.
+    """
+    if not sections:
+        return [], {}
+
+    target = max(4, min(256, int(target_bars)))
+    unit = max(1, int(phrase_unit_bars))
+    work = [copy.deepcopy(s) for s in sections if isinstance(s, dict)]
+    if not work:
+        return [], {}
+
+    cur_total = sum(max(1, int(s.get("bars", 4))) for s in work)
+    if cur_total == target:
+        return work, {}
+
+    clone_source_map: Dict[str, str] = {}
+    used_names: Dict[str, int] = {}
+
+    def _register_name(name: str) -> str:
+        clean = str(name or "Section").strip() or "Section"
+        if clean not in used_names:
+            used_names[clean] = 1
+            return clean
+        idx = used_names[clean] + 1
+        while f"{clean} {idx}" in used_names:
+            idx += 1
+        used_names[clean] = idx
+        new_name = f"{clean} {idx}"
+        used_names[new_name] = 1
+        return new_name
+
+    for sec in work:
+        _register_name(str(sec.get("name", "Section")))
+
+    # Separate leading intro & trailing outro when expanding for multi-minute songs
+    has_intro = len(work) > 1 and str(work[0].get("type", "")).lower() == "intro"
+    has_outro = len(work) > 1 and str(work[-1].get("type", "")).lower() == "outro"
+
+    intro_sec = work[0] if has_intro else None
+    outro_sec = work[-1] if has_outro else None
+    body_secs = work[1 if has_intro else 0 : (-1 if has_outro else len(work))]
+    if not body_secs:
+        body_secs = list(work)
+        intro_sec = None
+        outro_sec = None
+
+    if target > cur_total:
+        if intro_sec is not None:
+            intro_sec["bars"] = 8 if target >= 64 else max(unit, int(intro_sec.get("bars", 4)))
+        if outro_sec is not None:
+            outro_sec["bars"] = 8 if target >= 64 else max(unit, int(outro_sec.get("bars", 4)))
+
+        # Build reusable body cycle templates (verse / pre_chorus / chorus / drop / bridge)
+        def _find_by_types(types: Tuple[str, ...]) -> Optional[Dict[str, Any]]:
+            for sec in body_secs:
+                if str(sec.get("type", "")).lower() in types:
+                    return sec
+            return None
+
+        verse_tmpl = _find_by_types(("verse",)) or body_secs[0]
+        pre_tmpl = _find_by_types(("pre_chorus",))
+        climax_tmpl = _find_by_types(("chorus", "drop")) or body_secs[-1]
+        bridge_tmpl = _find_by_types(("bridge", "breakdown"))
+
+        def _clone_sec(src: Dict[str, Any], bars: int, override_type: Optional[str] = None) -> Dict[str, Any]:
+            orig_name = str(src.get("name", "Section"))
+            cloned = copy.deepcopy(src)
+            if override_type is not None:
+                cloned["type"] = override_type
+                base_label = override_type.replace("_", " ").title()
+            else:
+                base_label = orig_name
+            new_name = _register_name(base_label)
+            cloned["name"] = new_name
+            cloned["bars"] = max(unit, bars)
+            clone_source_map[new_name] = orig_name
+            return cloned
+
+        def _assembled_bars() -> int:
+            total = sum(int(s.get("bars", 4)) for s in body_secs)
+            if intro_sec is not None:
+                total += int(intro_sec.get("bars", 4))
+            if outro_sec is not None:
+                total += int(outro_sec.get("bars", 4))
+            return total
+
+        # Expand form cleanly with additional song cycles before stretching individual sections
+        has_bridge_already = any(str(s.get("type", "")).lower() in ("bridge", "breakdown") for s in body_secs)
+        max_sections = 24
+        cycle_idx = 0
+        while _assembled_bars() + 16 <= target and (len(body_secs) + (1 if intro_sec else 0) + (1 if outro_sec else 0)) < max_sections - 2:
+            if not has_bridge_already and _assembled_bars() >= target // 2:
+                bridge_src = bridge_tmpl or verse_tmpl
+                body_secs.append(_clone_sec(bridge_src, 8, override_type="bridge" if bridge_tmpl is None else None))
+                body_secs.append(_clone_sec(climax_tmpl, 8))
+                has_bridge_already = True
+            else:
+                body_secs.append(_clone_sec(verse_tmpl, 8))
+                if pre_tmpl is not None and _assembled_bars() + 12 <= target:
+                    body_secs.append(_clone_sec(pre_tmpl, 4))
+                if _assembled_bars() + 8 <= target:
+                    body_secs.append(_clone_sec(climax_tmpl, 8))
+            cycle_idx += 1
+            if cycle_idx > 12:
+                break
+
+        assembled: List[Dict[str, Any]] = []
+        if intro_sec is not None:
+            assembled.append(intro_sec)
+        assembled.extend(body_secs)
+        if outro_sec is not None:
+            assembled.append(outro_sec)
+
+        # Snap all sections to phrase_unit_bars and distribute remaining bars evenly across body sections
+        snap_unit = unit if (target % unit == 0 and target >= unit) else 1
+        if snap_unit > 1:
+            for sec in assembled:
+                sec["bars"] = max(snap_unit, int(round(int(sec.get("bars", snap_unit)) / snap_unit)) * snap_unit)
+
+        diff = target - sum(int(s.get("bars", 4)) for s in assembled)
+        priority_indices = [
+            i for i, s in enumerate(assembled)
+            if str(s.get("type", "")).lower() in ("chorus", "drop", "verse")
+        ] or list(range(len(assembled)))
+        secondary_indices = [
+            i for i, s in enumerate(assembled)
+            if str(s.get("type", "")).lower() in ("bridge", "breakdown", "pre_chorus")
+        ]
+        ordered_indices = priority_indices + secondary_indices + [
+            i for i in range(len(assembled)) if i not in priority_indices and i not in secondary_indices
+        ]
+
+        step = snap_unit if snap_unit > 1 else 1
+        guard = 0
+        while diff != 0 and guard < 512:
+            guard += 1
+            if diff >= step:
+                idx = ordered_indices[(guard - 1) % len(ordered_indices)]
+                assembled[idx]["bars"] = int(assembled[idx]["bars"]) + step
+                diff -= step
+            elif diff <= -step:
+                shrunk = False
+                for idx in ordered_indices:
+                    if int(assembled[idx]["bars"]) - step >= step:
+                        assembled[idx]["bars"] = int(assembled[idx]["bars"]) - step
+                        diff += step
+                        shrunk = True
+                        break
+                if not shrunk:
+                    break
+            else:
+                idx = priority_indices[0]
+                assembled[idx]["bars"] = max(1, int(assembled[idx]["bars"]) + diff)
+                diff = 0
+
+        return assembled, clone_source_map
+
+    # Shrinking case (target < cur_total)
+    scale = target / float(cur_total)
+    snap_unit = unit if (target % unit == 0 and target >= unit * len(work)) else 1
+    scaled_bars: List[int] = []
+    for sec in work:
+        raw_b = int(sec.get("bars", 4)) * scale
+        if snap_unit > 1:
+            b = max(snap_unit, int(round(raw_b / snap_unit)) * snap_unit)
+        else:
+            b = max(1, int(round(raw_b)))
+        scaled_bars.append(b)
+
+    diff = target - sum(scaled_bars)
+    if diff != 0:
+        max_idx = max(range(len(scaled_bars)), key=lambda i: scaled_bars[i])
+        scaled_bars[max_idx] = max(1, scaled_bars[max_idx] + diff)
+        # If still over target because max_idx bottomed out, trim across sections
+        while sum(scaled_bars) > target:
+            i_max = max(range(len(scaled_bars)), key=lambda i: scaled_bars[i])
+            if scaled_bars[i_max] <= 1:
+                break
+            scaled_bars[i_max] -= 1
+        while sum(scaled_bars) < target:
+            i_max = max(range(len(scaled_bars)), key=lambda i: scaled_bars[i])
+            scaled_bars[i_max] += 1
+
+    for sec, b in zip(work, scaled_bars):
+        sec["bars"] = b
+    return work, clone_source_map
+
+
 def apply_request_overrides_to_plan(
     plan: Dict[str, Any],
     *,
@@ -393,12 +592,14 @@ def apply_request_overrides_to_plan(
     key: str = "",
     mode: str = "",
     duration_bars: int = 0,
+    duration_seconds: Optional[float] = None,
+    time_signature: Optional[Tuple[int, int]] = None,
     seed: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Overlay explicit user UI overrides onto a validated ScorePlanV1 dict.
 
     Returns a freshly validated ``ScorePlanV1`` schema dict so explicit user
-    controls in JUCE (BPM, key, mode, genre, seed) are always honored.
+    controls in JUCE (BPM, key, mode, genre, seed, duration) are always honored.
     """
     updated = copy.deepcopy(plan)
 
@@ -415,26 +616,82 @@ def apply_request_overrides_to_plan(
     if parsed_mode:
         updated["mode"] = parsed_mode
 
+    if time_signature is not None and len(time_signature) == 2:
+        updated["time_signature"] = [int(time_signature[0]), int(time_signature[1])]
+
     if seed is not None:
         updated["seed"] = int(seed)
 
-    # Only override duration_bars if explicitly requested and valid
+    effective_target_bars = 0
     if duration_bars and int(duration_bars) >= 4:
-        target_bars = int(duration_bars)
+        effective_target_bars = min(256, int(duration_bars))
+    elif duration_seconds is not None and float(duration_seconds) > 0:
+        eff_bpm = float(updated.get("bpm") or 120.0)
+        raw_ts = updated.get("time_signature")
+        eff_ts = (int(raw_ts[0]), int(raw_ts[1])) if isinstance(raw_ts, (list, tuple)) and len(raw_ts) == 2 else (4, 4)
+        effective_target_bars = compute_bars_for_duration(
+            float(duration_seconds),
+            eff_bpm,
+            eff_ts,
+            phrase_unit_bars=4,
+            min_bars=4,
+            max_bars=256,
+        )
+
+    # Scale sections cleanly up to 256 bars on 4-bar phrase units
+    if effective_target_bars >= 4:
         sections = list(updated.get("sections") or [])
         cur_total = sum(int(s.get("bars", 0)) for s in sections if isinstance(s, dict))
-        if sections and cur_total > 0 and cur_total != target_bars:
-            scale = target_bars / float(cur_total)
-            scaled_bars = [max(1, int(round(int(s.get("bars", 4)) * scale))) for s in sections]
-            diff = target_bars - sum(scaled_bars)
-            # Absorb rounding delta into the largest section so total_bars matches exactly
-            if diff != 0:
-                max_idx = max(range(len(scaled_bars)), key=lambda i: scaled_bars[i])
-                scaled_bars[max_idx] = max(1, scaled_bars[max_idx] + diff)
-            for sec, b in zip(sections, scaled_bars):
-                sec["bars"] = b
-            updated["sections"] = sections
-            updated["duration_bars"] = sum(scaled_bars)
+        if sections and cur_total > 0 and cur_total != effective_target_bars:
+            scaled_sections, clone_map = scale_score_plan_sections(
+                sections,
+                effective_target_bars,
+                phrase_unit_bars=4,
+            )
+            updated["sections"] = scaled_sections
+            updated["duration_bars"] = sum(int(s["bars"]) for s in scaled_sections)
+
+            # Propagate track activation entries to cloned sections so no track goes silent
+            if clone_map and isinstance(updated.get("tracks"), list):
+                for tr in updated["tracks"]:
+                    if not isinstance(tr, dict):
+                        continue
+                    activations = tr.get("activation")
+                    if not isinstance(activations, list) or not activations:
+                        continue
+                    act_by_name = {
+                        str(a.get("section", "")): bool(a.get("active", True))
+                        for a in activations
+                        if isinstance(a, dict) and a.get("section")
+                    }
+                    for new_name, orig_name in clone_map.items():
+                        if new_name not in act_by_name:
+                            activations.append(
+                                {"section": new_name, "active": act_by_name.get(orig_name, True)}
+                            )
+
+            # Keep tension_curve aligned with section count if it originally matched sections
+            if isinstance(updated.get("tension_curve"), list) and len(updated["tension_curve"]) == len(sections):
+                new_curve: List[float] = []
+                for s in scaled_sections:
+                    t_val = s.get("tension")
+                    new_curve.append(float(t_val) if t_val is not None else 0.6)
+                updated["tension_curve"] = new_curve
+
+            # Prune cue_points / chord_map entries past new total_bars when shrinking
+            new_total = int(updated["duration_bars"])
+            if isinstance(updated.get("cue_points"), list):
+                updated["cue_points"] = [
+                    cp for cp in updated["cue_points"]
+                    if isinstance(cp, dict) and 1 <= int(cp.get("bar", 1)) <= new_total
+                ]
+            if isinstance(updated.get("chord_map"), list):
+                kept_chords = [
+                    cm for cm in updated["chord_map"]
+                    if isinstance(cm, dict) and 1 <= int(cm.get("bar", 1)) <= new_total
+                ]
+                if kept_chords:
+                    updated["chord_map"] = kept_chords
 
     validated = ScorePlanV1.model_validate(updated)
     return validated.to_schema_dict()
@@ -587,6 +844,8 @@ class ApolloNeuralPlanner:
         key: str = "",
         mode: str = "",
         duration_bars: int = 0,
+        duration_seconds: Optional[float] = None,
+        explicit_duration: bool = False,
         seed: Optional[int] = None,
         mode_override: Optional[str] = None,
         progress_callback: Optional[Callable[[str, float, str], None]] = None,
@@ -643,7 +902,47 @@ class ApolloNeuralPlanner:
                 )
             endpoint_url = self._server_manager.chat_endpoint
 
-        # Build concise prompt hint incorporating explicit UI genre/BPM/key when set
+        # Resolve effective target bars honoring prompt duration & explicit overrides (Finding #2)
+        parsed_prompt = PromptParser().parse(prompt) if prompt else None
+        eff_bpm = (
+            float(bpm)
+            if (bpm and 30 <= int(bpm) <= 220)
+            else (float(parsed_prompt.bpm) if parsed_prompt is not None else 120.0)
+        )
+        eff_time_sig = (
+            parsed_prompt.time_signature
+            if parsed_prompt is not None and parsed_prompt.time_signature
+            else (4, 4)
+        )
+
+        resolved_duration_bars = 0
+        if duration_seconds is not None and float(duration_seconds) > 0:
+            resolved_duration_bars = compute_bars_for_duration(
+                float(duration_seconds),
+                eff_bpm,
+                eff_time_sig,
+                phrase_unit_bars=4,
+                min_bars=4,
+                max_bars=256,
+            )
+        elif explicit_duration and duration_bars and int(duration_bars) >= 4:
+            resolved_duration_bars = min(256, int(duration_bars))
+        elif parsed_prompt is not None and parsed_prompt.has_explicit_duration:
+            if parsed_prompt.duration_source == "prompt_duration" and parsed_prompt.target_duration_seconds:
+                resolved_duration_bars = compute_bars_for_duration(
+                    float(parsed_prompt.target_duration_seconds),
+                    eff_bpm,
+                    eff_time_sig,
+                    phrase_unit_bars=4,
+                    min_bars=4,
+                    max_bars=256,
+                )
+            elif parsed_prompt.target_bars and int(parsed_prompt.target_bars) >= 4:
+                resolved_duration_bars = min(256, int(parsed_prompt.target_bars))
+        elif duration_bars and int(duration_bars) >= 4:
+            resolved_duration_bars = min(256, int(duration_bars))
+
+        # Build concise prompt hint incorporating explicit UI genre/BPM/key/duration when set
         prompt_parts = [prompt.strip()]
         genre_clean = str(genre or "").strip()
         if genre_clean.lower() not in _AUTO_GENRE_TOKENS:
@@ -653,6 +952,8 @@ class ApolloNeuralPlanner:
         parsed_key, parsed_mode = _parse_key_and_mode_override(key, mode)
         if parsed_key:
             prompt_parts.append(f"key: {parsed_key} {parsed_mode or ''}".strip())
+        if resolved_duration_bars >= 4:
+            prompt_parts.append(f"duration_bars: {resolved_duration_bars}")
         enriched_prompt = " | ".join(p for p in prompt_parts if p)
 
         req_payload = NeuralGenerationRequest(
@@ -662,7 +963,7 @@ class ApolloNeuralPlanner:
             bpm_hint=float(bpm) if (bpm and 30 <= int(bpm) <= 220) else None,
             key_hint=parsed_key,
             mode_hint=parsed_mode,  # type: ignore[arg-type]
-            duration_bars=int(duration_bars) if (duration_bars and int(duration_bars) >= 4) else None,
+            duration_bars=resolved_duration_bars if resolved_duration_bars >= 4 else None,
             seed=int(seed) if seed is not None else None,
             requested_outputs=("score_plan",),
         )
@@ -732,7 +1033,8 @@ class ApolloNeuralPlanner:
                     bpm=bpm,
                     key=key,
                     mode=mode,
-                    duration_bars=duration_bars,
+                    duration_bars=resolved_duration_bars,
+                    time_signature=eff_time_sig if eff_time_sig != (4, 4) else None,
                     seed=seed,
                 )
                 candidate_plans.append(plan_dict)
@@ -812,14 +1114,15 @@ class ApolloNeuralPlanner:
                     plan_id=req_payload.request_id,
                 )
                 selected_plan = fast_res.score_plan
-                if duration_bars and int(duration_bars) >= 4:
+                if resolved_duration_bars >= 4:
                     selected_plan = apply_request_overrides_to_plan(
                         selected_plan,
                         genre=genre,
                         bpm=bpm,
                         key=key,
                         mode=mode,
-                        duration_bars=duration_bars,
+                        duration_bars=resolved_duration_bars,
+                        time_signature=eff_time_sig if eff_time_sig != (4, 4) else None,
                         seed=seed,
                     )
                 verifier_diag_dict = fast_res.diagnostic.to_schema_dict()
@@ -899,5 +1202,6 @@ __all__ = [
     "LocalLlamaServerManager",
     "ApolloNeuralPlanner",
     "normalize_neural_planner_mode",
+    "scale_score_plan_sections",
     "apply_request_overrides_to_plan",
 ]

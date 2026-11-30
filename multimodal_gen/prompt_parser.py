@@ -19,6 +19,7 @@ Enhanced with Genre Intelligence:
 - Humanization profile selection
 """
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Tuple, Set, Any
@@ -181,7 +182,9 @@ class ParsedPrompt:
     
     # Duration
     target_duration_seconds: Optional[float] = None  # None = auto (2-4 minutes based on genre)
-    target_bars: Optional[int] = None  # Optional explicit bar count (CLI/JSON-RPC)
+    target_bars: Optional[int] = None  # Optional explicit bar count (CLI/JSON-RPC/prompt)
+    has_explicit_duration: bool = False  # True when prompt explicitly requested duration or bars
+    duration_source: str = 'auto'  # 'auto' | 'prompt_duration' | 'prompt_bars' | 'request'
     
     # === GENRE INTELLIGENCE ENHANCEMENTS ===
     
@@ -868,6 +871,194 @@ SONIC_ADJECTIVES: Dict[str, List[str]] = {
 
 
 # =============================================================================
+# DURATION & METER BAR MATH (SLICE 5B — FINDING #2)
+# =============================================================================
+
+_VALID_EXPLICIT_METERS: Set[Tuple[int, int]] = {
+    (2, 4),
+    (3, 4),
+    (4, 4),
+    (5, 4),
+    (6, 8),
+    (7, 8),
+    (9, 8),
+    (12, 8),
+}
+
+_DECADE_FOLLOW_WORDS = frozenset(
+    {
+        "boom", "hip", "hiphop", "hip-hop", "rock", "grunge", "funk", "gfunk", "g-funk",
+        "soul", "jazz", "rnb", "r&b", "pop", "house", "techno", "synth", "synthwave",
+        "disco", "punk", "metal", "alt", "alternative", "indie", "west", "east", "old",
+        "classic", "vintage", "retro", "style", "era", "vibe", "vibes", "sound", "feel",
+    }
+)
+
+
+def compute_bars_for_duration(
+    duration_seconds: float,
+    bpm: float,
+    time_signature: Tuple[int, int] = (4, 4),
+    phrase_unit_bars: int = 4,
+    min_bars: int = 4,
+    max_bars: int = 256,
+) -> int:
+    """Compute time-signature-aware bar count snapped to ``phrase_unit_bars``.
+
+    Formula (matches C++ ``std::round`` half-up identically):
+        ``beats_per_bar = numerator * (4.0 / denominator)``
+        ``bar_sec = beats_per_bar * (60.0 / bpm)``
+        ``raw_bars = duration_seconds / bar_sec``
+        ``snapped = int(math.floor(raw_bars / phrase_unit_bars + 0.5)) * phrase_unit_bars``
+    """
+    try:
+        dur = float(duration_seconds)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if not math.isfinite(dur) or dur <= 0.0:
+        return max(1, int(min_bars))
+
+    try:
+        safe_bpm = float(bpm)
+    except (TypeError, ValueError):
+        safe_bpm = 120.0
+    if not math.isfinite(safe_bpm) or safe_bpm <= 0.0:
+        safe_bpm = 120.0
+    safe_bpm = max(30.0, min(240.0, safe_bpm))
+
+    try:
+        num = int(time_signature[0])
+        den = int(time_signature[1])
+        if num <= 0 or den <= 0:
+            num, den = 4, 4
+    except Exception:
+        num, den = 4, 4
+
+    beats_per_bar = float(num) * (4.0 / float(den))
+    bar_sec = beats_per_bar * (60.0 / safe_bpm)
+    raw_bars = dur / bar_sec
+
+    unit = max(1, int(phrase_unit_bars))
+    lo = max(1, int(min_bars))
+    hi = max(lo, int(max_bars))
+
+    snapped = int(math.floor((raw_bars / float(unit)) + 0.5)) * unit
+    return max(lo, min(hi, snapped))
+
+
+def extract_time_signature(prompt: str) -> Optional[Tuple[int, int]]:
+    """Extract an explicit musical time signature (e.g. ``6/8``, ``3/4``, ``12/8``)."""
+    text = str(prompt or "")
+    for match in re.finditer(r"(?<![\d/])\b(2|3|4|5|6|7|9|12)/(4|8)\b(?![\d/])", text):
+        pair = (int(match.group(1)), int(match.group(2)))
+        if pair in _VALID_EXPLICIT_METERS:
+            return pair
+    return None
+
+
+def extract_duration_seconds(prompt: str) -> Optional[float]:
+    """Extract an explicit numeric song duration in seconds from a prompt.
+
+    Supports:
+    - Combined min+sec: ``"2m30s"``, ``"2m 30s"``, ``"2 min 30 sec"``
+    - Clock format: ``"2:30"``, ``"1:45"``, ``"3:00"``
+    - Minutes: ``"2 min"``, ``"3 minutes"``, ``"2.5 min"``, ``"3-minute"``, ``"4m"``
+    - Seconds: ``"90s"``, ``"180 seconds"``, ``"120 sec"`` (excluding decade cues like ``"90s boom bap"``)
+    """
+    text = str(prompt or "").strip()
+    if not text:
+        return None
+
+    # 1. Combined minutes + seconds (e.g. "2m30s", "2 min 30 sec", "3 minutes and 15 seconds")
+    combo_re = re.compile(
+        r"\b(\d{1,2})\s*(?:minutes?|mins?|min|m)\s*(?:and\s+)?(\d{1,2})\s*(?:seconds?|secs?|sec|s)\b",
+        re.IGNORECASE,
+    )
+    m_combo = combo_re.search(text)
+    if m_combo:
+        total = int(m_combo.group(1)) * 60 + int(m_combo.group(2))
+        if 10 <= total <= 900:
+            return float(total)
+
+    # 2. Clock mm:ss format (e.g. "2:30", "1:45", "3:00")
+    m_clock = re.search(r"\b(\d{1,2}):([0-5]\d)\b", text)
+    if m_clock:
+        total = int(m_clock.group(1)) * 60 + int(m_clock.group(2))
+        if 10 <= total <= 900:
+            return float(total)
+
+    # 3. Minutes (full word or abbreviation: "2 min", "3 minutes", "2.5 min", "3-minute", "2min")
+    m_min = re.search(
+        r"\b(\d+(?:\.\d+)?)\s*(?:-\s*)?(?:minutes?|mins?|min)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_min:
+        try:
+            mins = float(m_min.group(1))
+            if 0.25 <= mins <= 15.0:
+                return round(mins * 60.0, 3)
+        except ValueError:
+            pass
+
+    # 4. Compact minutes suffix (e.g. "4m", "2.5m") avoiding musical keys/chords
+    m_short_min = re.search(
+        r"(?<![A-Za-z0-9#b])\b(\d+(?:\.\d+)?)\s*m\b(?![A-Za-z0-9#b])",
+        text,
+        re.IGNORECASE,
+    )
+    if m_short_min:
+        try:
+            mins = float(m_short_min.group(1))
+            if 0.5 <= mins <= 10.0:
+                return round(mins * 60.0, 3)
+        except ValueError:
+            pass
+
+    # 5. Seconds ("180 seconds", "120 sec", "90s", "90-second")
+    sec_re = re.compile(
+        r"\b(\d+(?:\.\d+)?)\s*(?:-\s*)?(seconds?|secs?|sec|s)\b",
+        re.IGNORECASE,
+    )
+    for m_sec in sec_re.finditer(text):
+        try:
+            secs = float(m_sec.group(1))
+        except ValueError:
+            continue
+        if not (10.0 <= secs <= 900.0):
+            continue
+        unit_tok = m_sec.group(2).lower()
+        # Distinguish decade expressions ("90s boom bap", "80s rock") from duration ("90s", "90s track")
+        if unit_tok == "s" and secs in (50.0, 60.0, 70.0, 80.0, 90.0):
+            span_text = text[m_sec.start():m_sec.end()]
+            if " " not in span_text and "-" not in span_text:
+                after = text[m_sec.end():].lstrip()
+                next_word_m = re.match(r"([A-Za-z&\-]+)", after)
+                if next_word_m and next_word_m.group(1).lower() in _DECADE_FOLLOW_WORDS:
+                    continue
+        return round(secs, 3)
+
+    return None
+
+
+def extract_explicit_bars(prompt: str) -> Optional[int]:
+    """Extract an explicit bar/measure count from a prompt (e.g. ``"64 bars"``, ``"32-bar"``)."""
+    text = str(prompt or "").strip()
+    if not text:
+        return None
+    m = re.search(r"\b(\d{1,3})\s*(?:-\s*)?(?:bars?|measures?)\b", text, re.IGNORECASE)
+    if not m:
+        return None
+    try:
+        bars = int(m.group(1))
+    except ValueError:
+        return None
+    if 2 <= bars <= 256:
+        return bars
+    return None
+
+
+# =============================================================================
 # PARSER CLASS
 # =============================================================================
 
@@ -917,7 +1108,8 @@ class PromptParser:
         sections = self._extract_sections(prompt_lower)
         style_modifiers = self._extract_style_modifiers(prompt_lower)
         sonic_adjectives = self._extract_sonic_adjectives(prompt_lower)
-        duration = self._extract_duration(prompt_lower)
+        explicit_duration = extract_duration_seconds(prompt_lower)
+        explicit_bars = extract_explicit_bars(prompt_lower)
 
         preset, style_preset, production_preset = self._extract_presets(prompt_lower)
         
@@ -931,9 +1123,29 @@ class PromptParser:
                 genre_config = GENRE_DEFAULTS.get(genre, {})
                 bpm = genre_config.get('default_bpm', DEFAULT_CONFIG.default_bpm)
         
-        # Extract time_signature from genre defaults (critical for Ethiopian 6/8, 12/8)
+        # Extract time_signature: explicit meter in prompt wins over genre default
         genre_config = GENRE_DEFAULTS.get(genre, {})
-        time_sig = genre_config.get('time_signature', (4, 4))
+        explicit_time_sig = extract_time_signature(prompt_lower)
+        time_sig = explicit_time_sig if explicit_time_sig is not None else genre_config.get('time_signature', (4, 4))
+
+        # Resolve exact duration / target_bars & explicit flag (Slice 5B Finding #2)
+        duration: Optional[float] = None
+        target_bars: Optional[int] = None
+        has_explicit_duration = False
+        duration_source = 'auto'
+        if explicit_duration is not None:
+            duration = explicit_duration
+            target_bars = compute_bars_for_duration(explicit_duration, bpm, time_sig)
+            has_explicit_duration = True
+            duration_source = 'prompt_duration'
+        elif explicit_bars is not None:
+            target_bars = explicit_bars
+            beats_per_bar = float(time_sig[0]) * (4.0 / float(time_sig[1]))
+            duration = round(explicit_bars * beats_per_bar * (60.0 / max(30.0, float(bpm))), 3)
+            has_explicit_duration = True
+            duration_source = 'prompt_bars'
+        else:
+            duration = self._extract_keyword_duration(prompt_lower)
         
         # Check for sidechain keywords
         use_sidechain = any(
@@ -981,6 +1193,9 @@ class PromptParser:
             raw_prompt=prompt,
             negative_prompt=negative_prompt,
             target_duration_seconds=duration,
+            target_bars=target_bars,
+            has_explicit_duration=has_explicit_duration,
+            duration_source=duration_source,
         )
 
     def _extract_presets(self, prompt: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -1081,72 +1296,33 @@ class PromptParser:
                     continue
         return None
     
-    def _extract_duration(self, prompt: str) -> Optional[float]:
-        """
-        Extract target duration from prompt.
-        
-        Supports formats like:
-        - "2 minute song", "2 minutes", "2 min"
-        - "4 minute track", "4 minutes long"  
-        - "120 seconds", "120s"
-        - "2:30" (mm:ss format)
-        - "short" (~1:30), "long" (~4:00), "extended" (~5:00)
-        
-        Returns:
-            Duration in seconds, or None for auto/default
-        """
-        # Minutes patterns: "2 minute", "2 minutes", "2min", "2-minute"
-        minutes_patterns = [
-            r'(\d+(?:\.\d+)?)\s*(?:-?\s*)?(?:minute|minutes|min)\b',
-            r'(\d+(?:\.\d+)?)\s*(?:-?\s*)?(?:minute|minutes|min)\s+(?:song|track|beat|instrumental)',
-        ]
-        for pattern in minutes_patterns:
-            match = re.search(pattern, prompt, re.IGNORECASE)
-            if match:
-                try:
-                    minutes = float(match.group(1))
-                    if 0.5 <= minutes <= 10:  # Reasonable range: 30sec to 10min
-                        return minutes * 60
-                except (ValueError, IndexError):
-                    continue
-        
-        # Seconds patterns: "120 seconds", "120s", "90 sec"
-        seconds_patterns = [
-            r'(\d+)\s*(?:seconds?|secs?|s)\b',
-        ]
-        for pattern in seconds_patterns:
-            match = re.search(pattern, prompt, re.IGNORECASE)
-            if match:
-                try:
-                    seconds = float(match.group(1))
-                    if 30 <= seconds <= 600:  # 30sec to 10min
-                        return seconds
-                except (ValueError, IndexError):
-                    continue
-        
-        # Time format: "2:30" or "3:00"
-        time_pattern = r'\b(\d+):(\d{2})\b'
-        match = re.search(time_pattern, prompt)
-        if match:
-            try:
-                minutes = int(match.group(1))
-                seconds = int(match.group(2))
-                total = minutes * 60 + seconds
-                if 30 <= total <= 600:
-                    return float(total)
-            except (ValueError, IndexError):
-                pass
-        
-        # Keyword-based duration hints
+    def _extract_keyword_duration(self, prompt: str) -> Optional[float]:
+        """Extract soft keyword-based duration hints when no numeric duration is given."""
         if any(kw in prompt for kw in ['short', 'quick', 'brief', 'snippet']):
             return 90.0  # 1:30
         if any(kw in prompt for kw in ['extended', 'long version', 'full length']):
             return 300.0  # 5:00
         if 'long' in prompt and 'song' in prompt:
             return 240.0  # 4:00
-        
-        # No duration specified - return None for auto
         return None
+
+    def _extract_duration(self, prompt: str) -> Optional[float]:
+        """
+        Extract target duration from prompt.
+        
+        Supports formats like:
+        - "2 minute song", "2 minutes", "2 min", "2.5 min", "3-minute", "4m"
+        - "120 seconds", "120s", "90 sec", "2m30s"
+        - "2:30", "1:45" (mm:ss format)
+        - "short" (~1:30), "long" (~4:00), "extended" (~5:00)
+        
+        Returns:
+            Duration in seconds, or None for auto/default
+        """
+        explicit = extract_duration_seconds(prompt)
+        if explicit is not None:
+            return explicit
+        return self._extract_keyword_duration(prompt)
 
     def _normalize_key_root(self, raw_root: str) -> str:
         raw_root = raw_root.strip().replace('♯', '#').replace('♭', 'b')
@@ -1198,7 +1374,7 @@ class PromptParser:
                 root = self._normalize_key_root(match.group(1))
                 
                 # Determine scale type
-                scale_str = match.group(2) if match.lastindex >= 2 else None
+                scale_str = match.group(2) if (match.lastindex is not None and match.lastindex >= 2) else None
                 if scale_str:
                     scale_str = scale_str.lower()
                     if scale_str in ['major', 'maj']:

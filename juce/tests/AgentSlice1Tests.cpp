@@ -3290,27 +3290,435 @@ void testSlice5ARsiProposalCardAndFeedbackContracts()
         panel.removeListener(&listener);
     }
 }
+
+void testSlice5BThreadPersistenceDurationAndBridge()
+{
+    std::cout << "[TEST] Slice 5B Durable Thread Persistence, Duration Math & JSON-RPC Bridge Contracts..." << std::endl;
+
+    auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                      .getChildFile("apollo_slice5b_test_" + juce::Uuid().toString().substring(0, 8));
+    tmpDir.createDirectory();
+    auto threadStoreFile = tmpDir.getChildFile("agent_threads.json");
+
+    // -------------------------------------------------------------------------
+    // (a) Finding #1: Durable thread persistence across PromptPanel restarts
+    // -------------------------------------------------------------------------
+    {
+        juce::String thread1Id;
+        juce::String thread2Id;
+
+        {
+            AppState appState1;
+            PromptPanel panel1(appState1, threadStoreFile);
+            panel1.setSize(360, 720);
+
+            thread1Id = panel1.getActiveThreadId();
+            EXPECT(thread1Id.isNotEmpty());
+            EXPECT(panel1.renameThread(thread1Id, "Ethio Jazz 3 Min"));
+
+            // Trigger user message + assistant reply on Thread 1
+            panel1.setPromptText("Build a 3 minute ethio jazz track at 104 bpm");
+            panel1.triggerGenerateForTesting();
+
+            AgentChatReply reply1;
+            reply1.requestId = "req-5b-t1";
+            reply1.threadId = thread1Id;
+            reply1.providerId = "apollo_local";
+            reply1.providerName = "Apollo Local";
+            reply1.replyText = "Prepared Tezeta 6/8 arrangement for 104 bars.";
+            reply1.suggestedPrompt = "ethiopian tezeta 6/8 at 104 bpm for 3 minutes";
+            reply1.suggestedBars = 104;
+            ToolActivityItem tool1;
+            tool1.toolCallId = "tc_5b_1";
+            tool1.title = "Duration Planner";
+            tool1.name = "duration_planner";
+            tool1.status = "completed";
+            tool1.summary = "180s @ 104 BPM 6/8 -> 104 bars";
+            reply1.toolActivities.push_back(tool1);
+            panel1.appendAgentReply(reply1);
+
+            // Create Thread 2, rename it, append user + assistant turn
+            thread2Id = panel1.createOrReuseNewThread();
+            EXPECT(thread2Id.isNotEmpty());
+            EXPECT(thread2Id != thread1Id);
+            EXPECT(panel1.renameThread(thread2Id, "Vocal Overdub Session"));
+
+            panel1.setPromptText("Carve vocal pocket for baritone lead");
+            panel1.triggerAskAgentForTesting(); // Offline reply + user message persisted
+
+            AgentChatReply reply2;
+            reply2.requestId = "req-5b-t2";
+            reply2.threadId = thread2Id;
+            reply2.providerId = "gemini_cli";
+            reply2.providerName = "Gemini ACP";
+            reply2.replyText = "Vocal pocket carved across bars 5-12.";
+            panel1.appendAgentReply(reply2);
+
+            EXPECT(threadStoreFile.existsAsFile());
+        } // panel1 destroyed -> destructor flushes atomically
+
+        // Simulate fresh app restart: brand new AppState + PromptPanel pointing at same store file
+        {
+            AppState appState2;
+            PromptPanel panel2(appState2, threadStoreFile);
+            panel2.setSize(360, 720);
+
+            Project::AgentThreadState ts2(appState2.getProjectState());
+            const auto restoredThreads = ts2.listThreads();
+            EXPECT(restoredThreads.size() == 2);
+            EXPECT(panel2.getActiveThreadId() == thread2Id);
+            EXPECT(panel2.getLastCardBodyText().contains("Vocal pocket carved across bars 5-12."));
+
+            bool foundT1 = false;
+            bool foundT2 = false;
+            for (const auto& t : restoredThreads)
+            {
+                if (t.threadId == thread1Id)
+                {
+                    foundT1 = true;
+                    EXPECT(t.title == "Ethio Jazz 3 Min");
+                    EXPECT(t.messageCount == 2);
+                }
+                if (t.threadId == thread2Id)
+                {
+                    foundT2 = true;
+                    EXPECT(t.title == "Vocal Overdub Session");
+                    EXPECT(t.messageCount >= 2);
+                }
+            }
+            EXPECT(foundT1);
+            EXPECT(foundT2);
+
+            // Switch back to Thread 1 and confirm messages & tool activity survived restart
+            panel2.selectThread(thread1Id);
+            EXPECT(panel2.getActiveThreadId() == thread1Id);
+            EXPECT(panel2.getLastCardBodyText().contains("Prepared Tezeta 6/8 arrangement for 104 bars."));
+            EXPECT(panel2.getLastCardToolCount() == 1);
+
+            // Also verify setThreadStoreFileForTesting reloads cleanly on an already-constructed panel
+            AppState appState3;
+            PromptPanel panel3(appState3);
+            panel3.setThreadStoreFileForTesting(threadStoreFile);
+            Project::AgentThreadState ts3(appState3.getProjectState());
+            EXPECT(ts3.listThreads().size() == 2);
+            EXPECT(panel3.getActiveThreadId() == thread1Id);
+
+            // Verify .mmg project load restores project threads without corrupting disk store
+            auto mmgFile = tmpDir.getChildFile("isolated_project.mmg");
+            {
+                AppState mmgApp;
+                Project::AgentThreadState mmgTs(mmgApp.getProjectState());
+                auto mmgTid = mmgTs.createThread("MMG Only Thread", "apollo_local", AgencyMode::Ask);
+                Project::PersistedAgentMessage mmgMsg;
+                mmgMsg.role = "agent";
+                mmgMsg.header = "Apollo";
+                mmgMsg.body = "Loaded from .mmg project file.";
+                mmgTs.appendMessage(mmgTid, mmgMsg);
+                EXPECT(mmgApp.saveProjectAs(mmgFile));
+            }
+            EXPECT(appState3.loadProject(mmgFile));
+            EXPECT(panel3.getLastCardBodyText().contains("Loaded from .mmg project file."));
+            // Disk store must still contain the 2 global threads uncorrupted!
+            auto diskJson = juce::JSON::parse(threadStoreFile.loadFileAsString());
+            EXPECT(diskJson.isObject());
+            EXPECT(diskJson.getProperty("threads", {}).getArray() != nullptr);
+            EXPECT(diskJson.getProperty("threads", {}).getArray()->size() == 2);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // (b) Finding #2: Prompt-duration parser, BPM/meter bar math & dropdown UX
+    // -------------------------------------------------------------------------
+    {
+        EXPECT(std::abs(PromptPanel::extractRequestedDurationSeconds("make a 2 min neo soul beat") - 120.0) < 0.01);
+        EXPECT(std::abs(PromptPanel::extractRequestedDurationSeconds("3 minutes ethio jazz") - 180.0) < 0.01);
+        EXPECT(std::abs(PromptPanel::extractRequestedDurationSeconds("track length 2:30") - 150.0) < 0.01);
+        EXPECT(std::abs(PromptPanel::extractRequestedDurationSeconds("build a 90s intro") - 90.0) < 0.01);
+        EXPECT(std::abs(PromptPanel::extractRequestedDurationSeconds("3-minute deep house") - 180.0) < 0.01);
+        EXPECT(std::abs(PromptPanel::extractRequestedDurationSeconds("2.5 min jazz groove") - 150.0) < 0.01);
+        EXPECT(std::abs(PromptPanel::extractRequestedDurationSeconds("4m ambient suite") - 240.0) < 0.01);
+        EXPECT(PromptPanel::extractRequestedDurationSeconds("G-Funk at 92 BPM in A minor with 808s and 1990s vibe") == 0.0);
+
+        // Exact BPM & meter-aware bar math checkpoints (matching Python prompt_parser)
+        EXPECT(PromptPanel::computeBarsFromDuration(180.0, 120.0, 4, 4, 4) == 92);
+        EXPECT(PromptPanel::computeBarsFromDuration(180.0, 104.0, 6, 8, 4) == 104);
+        EXPECT(PromptPanel::computeBarsFromDuration(120.0, 120.0, 4, 4, 4) == 60);
+        EXPECT(PromptPanel::computeBarsFromDuration(240.0, 120.0, 4, 4, 4) == 120);
+
+        // Explicit prompt duration MUST NOT be clobbered by default 8 bars
+        AppState durState;
+        durState.setBPM(120);
+        durState.setDurationBars(8);
+        auto durStore = tmpDir.getChildFile("dur_threads.json");
+        PromptPanel durPanel(durState, durStore);
+        durPanel.setSize(360, 720);
+
+        EXPECT(durPanel.getSelectedDurationPresetId() == PromptPanel::kDurationAutoId);
+
+        struct DurListener : public PromptPanel::Listener
+        {
+            int genCount = 0;
+            int barsAtGenerate = 0;
+            AgentChatRequest lastChatReq;
+            AppState& st;
+            explicit DurListener(AppState& s) : st(s) {}
+            void generateRequested(const juce::String&) override
+            {
+                ++genCount;
+                barsAtGenerate = st.getDurationBars();
+            }
+            void cancelRequested() override {}
+            void analyzeFileRequested(const juce::File&) override {}
+            void analyzeUrlRequested(const juce::String&) override {}
+            void agentChatRequested(const AgentChatRequest& r) override { lastChatReq = r; }
+        } durListener(durState);
+        durPanel.addListener(&durListener);
+
+        durPanel.setPromptText("3 minute house groove at 120 bpm");
+        durPanel.triggerGenerateForTesting();
+        EXPECT(durListener.genCount == 1);
+        EXPECT(durListener.barsAtGenerate == 92);
+        EXPECT(durState.getDurationBars() == 92);
+        EXPECT(std::abs(durPanel.getLastResolvedDurationSeconds() - 180.0) < 0.01);
+        EXPECT(durPanel.wasLastDurationExplicit());
+
+        // Compound 6/8 Ethio-Jazz prompt duration
+        durPanel.setPromptText("3 minute ethio jazz at 104 bpm in 6/8");
+        durPanel.triggerGenerateForTesting();
+        EXPECT(durListener.genCount == 2);
+        EXPECT(durListener.barsAtGenerate == 104);
+        EXPECT(durState.getDurationBars() == 104);
+
+        // Musical duration dropdown presets compute exact BPM/meter-matched bars
+        durState.setGenre("house");
+        durState.setBPM(120);
+        durPanel.selectDurationPresetForTesting(PromptPanel::kDuration2MinId);
+        EXPECT(durState.getDurationBars() == 60);
+        durPanel.selectDurationPresetForTesting(PromptPanel::kDuration3MinId);
+        EXPECT(durState.getDurationBars() == 92);
+
+        // Changing BPM/genre dynamically updates minute-preset bars
+        durState.setGenre("tezeta_6_8");
+        durState.setBPM(104);
+        EXPECT(durState.getDurationBars() == 104);
+
+        // Bar presets still work directly
+        durPanel.selectDurationPresetForTesting(64);
+        EXPECT(durState.getDurationBars() == 64);
+
+        // Vocal Pocket hook & AgentChatRequest / GenerationRequest additive fields
+        durState.notifyConnectionStatusChanged(true);
+        durPanel.setVocalPocketEnabled(true);
+        EXPECT(durPanel.isVocalPocketEnabled());
+        EXPECT(durPanel.getContextChipLabel().contains("Vocal Pocket"));
+        durPanel.selectDurationPresetForTesting(PromptPanel::kDurationAutoId);
+        durPanel.setPromptText("2 min warm neo soul at 90 bpm");
+        durPanel.triggerAskAgentForTesting();
+        EXPECT(durListener.lastChatReq.vocalPocket == true);
+        EXPECT(std::abs(durListener.lastChatReq.durationSeconds - 120.0) < 0.01);
+        EXPECT(durListener.lastChatReq.explicitDuration == true);
+
+        GenerationRequest genReq;
+        genReq.generateRequestId();
+        genReq.prompt = "3 minute ethio jazz";
+        genReq.bpm = 104;
+        genReq.bars = 104;
+        genReq.durationSeconds = 180.0;
+        genReq.explicitDuration = true;
+        genReq.vocalPocket = true;
+        auto parsedGen = juce::JSON::parse(genReq.toJson());
+        EXPECT(parsedGen.isObject());
+        EXPECT((int)parsedGen.getProperty("schema_version", 0) == SCHEMA_VERSION);
+        EXPECT((int)parsedGen.getProperty("bars", 0) == 104);
+        EXPECT(std::abs((double)parsedGen.getProperty("duration_seconds", 0.0) - 180.0) < 0.01);
+        EXPECT((bool)parsedGen.getProperty("explicit_duration", false) == true);
+        EXPECT((bool)parsedGen.getProperty("vocal_pocket", false) == true);
+        auto opts = parsedGen.getProperty("options", {});
+        EXPECT(opts.isObject());
+        EXPECT(std::abs((double)opts.getProperty("duration_seconds", 0.0) - 180.0) < 0.01);
+        EXPECT((bool)opts.getProperty("explicit_duration", false) == true);
+        EXPECT((bool)opts.getProperty("vocal_pocket", false) == true);
+
+        durPanel.removeListener(&durListener);
+    }
+
+    // -------------------------------------------------------------------------
+    // (c) Slice 5B JSON-RPC payload serialization (genre/compose_mix, vocal/orchestrate_overdub, threads/*)
+    // -------------------------------------------------------------------------
+    {
+        struct CapturedRpc
+        {
+            juce::String method;
+            juce::var envelope;
+        };
+        std::vector<CapturedRpc> calls;
+
+        AgentBridgeClient client("http://127.0.0.1:8765");
+        client.setTransport([&calls](const juce::String& method,
+                                     const juce::var& envelope,
+                                     AgentBridgeClient::ResponseCallback cb) {
+            calls.push_back({ method, envelope });
+            if (cb)
+            {
+                AgentBridgeClient::RpcResponse r;
+                r.ok = true;
+                r.method = method;
+                r.requestId = envelope.getProperty("id", "").toString();
+                r.result = juce::JSON::parse(R"({"schema_version":1,"status":"ok"})");
+                cb(r);
+            }
+        });
+
+        GenreMixRecipeSpec mix;
+        mix.baseGenre = "ethio_jazz";
+        mix.slots.rhythm = "dark_trap";
+        mix.slots.harmony = "ethio_jazz";
+        mix.slots.bass = "g_funk";
+        mix.blendWeights = { { "ethio_jazz", 0.65 }, { "g_funk", 0.35 } };
+        mix.displayName = "Addis West Coast Trap";
+        mix.mixId = "mix_addis_gfunk";
+        client.composeGenreMix(mix);
+
+        VocalOverdubRequestSpec vocal;
+        vocal.wavPath = "C:/studio/takes/vocal_lead.wav";
+        vocal.genreId = "tezeta_6_8";
+        vocal.bpm = 104.0;
+        vocal.timeSigNum = 6;
+        vocal.timeSigDen = 8;
+        vocal.totalBars = 32;
+        vocal.useDetailedVocalPocket = true;
+        vocal.vocalPocket.enabled = true;
+        vocal.vocalPocket.carveLeadInVocalBars = true;
+        vocal.vocalPocket.leadVelocityScale = 0.55;
+        vocal.vocalPocket.midDensityCap = 0.45;
+        vocal.vocalPocket.callResponseInGaps = true;
+        vocal.vocalPocket.vocalRegisterMinMidi = 55;
+        vocal.vocalPocket.vocalRegisterMaxMidi = 79;
+        vocal.vocalPocket.keyHint = "A minor";
+        vocal.vocalPocket.targetHeadroomDb = -6.0;
+        client.orchestrateVocalOverdub(vocal);
+
+        auto savedThreadsVar = juce::JSON::parse(threadStoreFile.loadFileAsString());
+        client.saveThreadsToBridge(savedThreadsVar, threadStoreFile.getFullPathName());
+        client.loadThreadsFromBridge(threadStoreFile.getFullPathName());
+
+        EXPECT(calls.size() == 4);
+        EXPECT(calls[0].method == "genre/compose_mix");
+        EXPECT(calls[1].method == "vocal/orchestrate_overdub");
+        EXPECT(calls[2].method == "threads/save");
+        EXPECT(calls[3].method == "threads/load");
+
+        for (const auto& c : calls)
+        {
+            auto* env = c.envelope.getDynamicObject();
+            EXPECT(env != nullptr);
+            EXPECT(env->getProperty("jsonrpc").toString() == "2.0");
+            EXPECT(env->getProperty("method").toString() == c.method);
+            auto* p = env->getProperty("params").getDynamicObject();
+            EXPECT(p != nullptr);
+            EXPECT((int)p->getProperty("schema_version") == SCHEMA_VERSION);
+        }
+
+        // Inspect genre/compose_mix params
+        {
+            auto* p = calls[0].envelope.getProperty("params", {}).getDynamicObject();
+            EXPECT(p->getProperty("base_genre").toString() == "ethio_jazz");
+            EXPECT(p->getProperty("display_name").toString() == "Addis West Coast Trap");
+            EXPECT(p->getProperty("mix_id").toString() == "mix_addis_gfunk");
+            auto* slotsObj = p->getProperty("slots").getDynamicObject();
+            EXPECT(slotsObj != nullptr);
+            EXPECT(slotsObj->getProperty("rhythm").toString() == "dark_trap");
+            EXPECT(slotsObj->getProperty("harmony").toString() == "ethio_jazz");
+            EXPECT(slotsObj->getProperty("bass").toString() == "g_funk");
+            auto* wObj = p->getProperty("blend_weights").getDynamicObject();
+            EXPECT(wObj != nullptr);
+            EXPECT(std::abs((double)wObj->getProperty("ethio_jazz") - 0.65) < 0.001);
+            EXPECT(std::abs((double)wObj->getProperty("g_funk") - 0.35) < 0.001);
+        }
+
+        // Inspect vocal/orchestrate_overdub params
+        {
+            auto* p = calls[1].envelope.getProperty("params", {}).getDynamicObject();
+            EXPECT(p->getProperty("wav_path").toString() == "C:/studio/takes/vocal_lead.wav");
+            EXPECT(p->getProperty("genre_id").toString() == "tezeta_6_8");
+            EXPECT(std::abs((double)p->getProperty("bpm") - 104.0) < 0.01);
+            EXPECT((int)p->getProperty("total_bars") == 32);
+            auto* tsArr = p->getProperty("time_signature").getArray();
+            EXPECT(tsArr != nullptr && tsArr->size() == 2);
+            EXPECT((int)(*tsArr)[0] == 6 && (int)(*tsArr)[1] == 8);
+            auto* vpObj = p->getProperty("vocal_pocket").getDynamicObject();
+            EXPECT(vpObj != nullptr);
+            EXPECT((bool)vpObj->getProperty("enabled") == true);
+            EXPECT((bool)vpObj->getProperty("carve_lead_in_vocal_bars") == true);
+            EXPECT(std::abs((double)vpObj->getProperty("lead_velocity_scale") - 0.55) < 0.001);
+            EXPECT(vpObj->getProperty("key_hint").toString() == "A minor");
+        }
+
+        // Inspect threads/save & threads/load params
+        {
+            auto* pSave = calls[2].envelope.getProperty("params", {}).getDynamicObject();
+            EXPECT(pSave->getProperty("threads").isArray());
+            EXPECT(pSave->getProperty("threads").getArray()->size() == 2);
+            EXPECT(pSave->getProperty("storage_path").toString() == threadStoreFile.getFullPathName());
+
+            auto* pLoad = calls[3].envelope.getProperty("params", {}).getDynamicObject();
+            EXPECT(pLoad->getProperty("storage_path").toString() == threadStoreFile.getFullPathName());
+        }
+    }
+
+    tmpDir.deleteRecursively();
+}
 } // namespace
 
 int main()
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
 
+    // Isolate default PromptPanel disk thread store during headless tests
+    auto isolatedRoot = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                            .getChildFile("apollo_agent_tests_store_" + juce::Uuid().toString().substring(0, 8));
+    isolatedRoot.createDirectory();
+    auto isolatedStore = isolatedRoot.getChildFile("agent_threads.json");
+    auto resetStore = [&isolatedStore]() {
+        isolatedStore.deleteFile();
+        PromptPanel::setDefaultThreadStoreFileForTesting(isolatedStore);
+    };
+
+    resetStore();
     testAgentTypesAndMessagesJson();
+    resetStore();
     testMmgThreadPersistenceRoundTrip();
+    resetStore();
     testPromptPanelStreamingToolPillsAgencyAndMmgReload();
+    resetStore();
     testAgencyModesUndoAndThreadIsolation();
+    resetStore();
     testOscBridgeAgentChunkReassemblyAndHardening();
+    resetStore();
     testPersistedActionCardsRoundTrip();
+    resetStore();
     testStopPreventsZombieAndDuplicateCards();
+    resetStore();
     testSlice11ConnectionContextSafeguardAndThreadHygiene();
+    resetStore();
     testP1ProvidersFallbackChunkingAndSettings();
+    resetStore();
     testP1HardeningDebounceConnectingAndFallbackReason();
+    resetStore();
     testP2ModelStorageAndTiersUi();
+    resetStore();
     testSlice2DawToolExecutorAndUndoBatch();
+    resetStore();
     testSlice3BrowserStateBridgesAndSandboxContract();
+    resetStore();
     testSlice35UnkernelSandboxBridgeAndGuardrails();
+    resetStore();
     testSlice5ARsiProposalCardAndFeedbackContracts();
+    resetStore();
+    testSlice5BThreadPersistenceDurationAndBridge();
+
+    PromptPanel::setDefaultThreadStoreFileForTesting({});
+    isolatedRoot.deleteRecursively();
 
     if (gFailures == 0)
     {

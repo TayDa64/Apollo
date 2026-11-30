@@ -32,6 +32,9 @@ struct GenerationRequest
     juce::String genre;             // Genre ID from GenreSelector (e.g., "g_funk", "trap")
     int bpm = 0;                    // 0 = auto-detect
     int bars = 8;                   // Number of bars to generate
+    double durationSeconds = 0.0;   // Optional requested song duration in seconds (> 0 to emit)
+    bool explicitDuration = false;  // True when user/prompt explicitly chose duration/bars
+    bool vocalPocket = false;       // Optional vocal-ready pocket carving mode
     int numTakes = 1;               // Number of takes per track (1 = disabled)
     juce::String key;               // Empty = auto-detect
     juce::String mode;              // Optional scale mode (e.g., "minor", "major", "dorian")
@@ -67,6 +70,12 @@ struct GenerationRequest
         obj->setProperty("genre", genre);
         obj->setProperty("bpm", bpm);
         obj->setProperty("bars", bars);
+        if (durationSeconds > 0.0)
+            obj->setProperty("duration_seconds", durationSeconds);
+        if (explicitDuration)
+            obj->setProperty("explicit_duration", true);
+        if (vocalPocket)
+            obj->setProperty("vocal_pocket", true);
         obj->setProperty("num_takes", numTakes);
         obj->setProperty("key", key);
         if (mode.isNotEmpty())
@@ -86,8 +95,26 @@ struct GenerationRequest
             if (parsedPlan.isObject())
                 obj->setProperty("score_plan", parsedPlan);
         }
-        if (options.isObject() || options.isArray())
+        if (durationSeconds > 0.0 || explicitDuration || vocalPocket)
+        {
+            juce::DynamicObject::Ptr mergedOptions = new juce::DynamicObject();
+            if (auto* existingOpts = options.getDynamicObject())
+            {
+                for (const auto& prop : existingOpts->getProperties())
+                    mergedOptions->setProperty(prop.name, prop.value);
+            }
+            if (durationSeconds > 0.0)
+                mergedOptions->setProperty("duration_seconds", durationSeconds);
+            if (explicitDuration)
+                mergedOptions->setProperty("explicit_duration", true);
+            if (vocalPocket)
+                mergedOptions->setProperty("vocal_pocket", true);
+            obj->setProperty("options", juce::var(mergedOptions.get()));
+        }
+        else if (options.isObject() || options.isArray())
+        {
             obj->setProperty("options", options);
+        }
         obj->setProperty("render_audio", renderAudio);
         obj->setProperty("export_stems", exportStems);
         obj->setProperty("export_mpc", exportMpc);
@@ -638,6 +665,9 @@ struct AgentChatRequest
     int bpm = 0;
     juce::String key;
     int bars = 8;
+    double durationSeconds = 0.0;
+    bool explicitDuration = false;
+    bool vocalPocket = false;
     int numTakes = 1;
     bool stream = true;
     SessionContextSnapshot sessionContext;
@@ -666,6 +696,12 @@ struct AgentChatRequest
         obj->setProperty("bpm", bpm);
         obj->setProperty("key", key);
         obj->setProperty("bars", bars);
+        if (durationSeconds > 0.0)
+            obj->setProperty("duration_seconds", durationSeconds);
+        if (explicitDuration)
+            obj->setProperty("explicit_duration", true);
+        if (vocalPocket)
+            obj->setProperty("vocal_pocket", true);
         obj->setProperty("num_takes", numTakes);
         obj->setProperty("stream", stream);
         obj->setProperty("session_context", sessionContext.toJsonVar());

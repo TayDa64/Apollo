@@ -37,7 +37,15 @@ def _get_qenet_intervals() -> Dict[str, Tuple[int, ...]]:
 # OPTIONAL PURE-PYTHON ``apollo_colab_kit.genre_packs`` IMPORT
 # =============================================================================
 
+_PACK_TYPE: Optional[type] = None
+_RECIPE_TYPE: Optional[type] = None
+
 try:
+    from apollo_colab_kit.genre_mix import (
+        GenreMixRecipeV1,
+        GenreMixSlotsV1,
+        compose_genre_mix as _kit_compose_mix,
+    )
     from apollo_colab_kit.genre_packs import (
         GenrePackV1,
         clear_genre_pack_cache as _clear_kit_cache,
@@ -50,8 +58,13 @@ try:
         resolve_genre_pack as _kit_resolve_pack,
     )
 
+    _PACK_TYPE = GenrePackV1
+    _RECIPE_TYPE = GenreMixRecipeV1
     _GENRE_PACKS_AVAILABLE = True
 except Exception:  # pragma: no cover - defensive fallback if kit absent
+    GenreMixRecipeV1 = Any  # type: ignore[misc,assignment]
+    GenreMixSlotsV1 = Any  # type: ignore[misc,assignment]
+    _kit_compose_mix = None  # type: ignore[assignment]
     GenrePackV1 = Any  # type: ignore[misc,assignment]
     _clear_kit_cache = None  # type: ignore[assignment]
     _kit_compile_tier0 = None  # type: ignore[assignment]
@@ -140,15 +153,85 @@ def resolve_pack(
     return None
 
 
+GenreOrMixInput = Union[str, GenreMixRecipeV1, GenrePackV1, Dict[str, Any], None]
+
+
+def resolve_genre_or_mix(
+    genre_or_recipe: GenreOrMixInput,
+    *,
+    search_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    include_user_dir: bool = True,
+    strict: bool = False,
+) -> Optional[Any]:
+    """Resolve either a single genre string, a ``GenrePackV1``, or a ``GenreMixRecipeV1`` / dict.
+
+    Allows Tier-0/1/2 compilers and runtime strategies to consume single genres
+    and pure-Python role-slot mixed recipes interchangeably.
+    """
+    if not _GENRE_PACKS_AVAILABLE or genre_or_recipe is None:
+        return None
+
+    # Already a resolved GenrePackV1
+    if _PACK_TYPE is not None and isinstance(genre_or_recipe, _PACK_TYPE):
+        return genre_or_recipe
+
+    # Role-Slot GenreMixRecipeV1 or recipe dictionary
+    is_recipe_obj = _RECIPE_TYPE is not None and isinstance(genre_or_recipe, _RECIPE_TYPE)
+    if is_recipe_obj or isinstance(genre_or_recipe, dict):
+        if _kit_compose_mix is None:
+            return None
+        try:
+            recipe_arg: Any = genre_or_recipe
+            return _kit_compose_mix(
+                recipe_arg,
+                search_dirs=search_dirs,
+                include_user_dir=include_user_dir,
+            )
+        except Exception:
+            if strict:
+                raise
+            return None
+
+    if isinstance(genre_or_recipe, str):
+        if strict and _kit_resolve_pack is not None:
+            return _kit_resolve_pack(
+                genre_or_recipe,
+                search_dirs=search_dirs,
+                include_user_dir=include_user_dir,
+                strict=True,
+            )
+        return resolve_pack(
+            genre_or_recipe,
+            search_dirs=search_dirs,
+            include_user_dir=include_user_dir,
+        )
+
+    return None
+
+
 def get_runtime_spec(
-    genre_or_alias: Optional[str],
+    genre_or_alias: GenreOrMixInput,
     *,
     search_dirs: Optional[Sequence[Union[str, Path]]] = None,
     include_user_dir: bool = True,
 ) -> Optional[Dict[str, Any]]:
-    """Return the compiled Tier-2 runtime dictionary for *genre_or_alias*, or ``None``."""
+    """Return the compiled Tier-2 runtime dictionary for a genre or mix recipe, or ``None``."""
     if not _GENRE_PACKS_AVAILABLE or _kit_compile_tier2 is None:
         return None
+
+    if not isinstance(genre_or_alias, str):
+        pack = resolve_genre_or_mix(
+            genre_or_alias,
+            search_dirs=search_dirs,
+            include_user_dir=include_user_dir,
+        )
+        if pack is None:
+            return None
+        try:
+            return _kit_compile_tier2(pack)
+        except Exception:
+            return None
+
     key = _normalize_lookup(genre_or_alias)
     if not key:
         return None
@@ -181,15 +264,15 @@ def get_runtime_spec(
 
 
 def compile_local_brief(
-    genre_or_alias: Optional[str],
+    genre_or_alias: GenreOrMixInput,
     *,
     search_dirs: Optional[Sequence[Union[str, Path]]] = None,
     include_user_dir: bool = True,
 ) -> Optional[str]:
-    """Compile a Tier-0 (~150-220 token) Gemma 4 DNA card for *genre_or_alias*."""
+    """Compile a Tier-0 (~150-220 token) Gemma 4 DNA card for a genre or mix recipe."""
     if not _GENRE_PACKS_AVAILABLE or _kit_compile_tier0 is None:
         return None
-    pack = resolve_pack(
+    pack = resolve_genre_or_mix(
         genre_or_alias,
         search_dirs=search_dirs,
         include_user_dir=include_user_dir,
@@ -203,15 +286,15 @@ def compile_local_brief(
 
 
 def compile_frontier_brief(
-    genre_or_alias: Optional[str],
+    genre_or_alias: GenreOrMixInput,
     *,
     search_dirs: Optional[Sequence[Union[str, Path]]] = None,
     include_user_dir: bool = True,
 ) -> Optional[str]:
-    """Compile a Tier-1 (~450-650 token) Frontier ACP/BYOK producer brief."""
+    """Compile a Tier-1 (~450-650 token) Frontier ACP/BYOK producer brief for a genre or mix recipe."""
     if not _GENRE_PACKS_AVAILABLE or _kit_compile_tier1 is None:
         return None
-    pack = resolve_pack(
+    pack = resolve_genre_or_mix(
         genre_or_alias,
         search_dirs=search_dirs,
         include_user_dir=include_user_dir,
@@ -583,9 +666,13 @@ def extract_role_timelines(
 
 __all__ = [
     "ROCK_FAMILY_IDS",
+    "GenreMixRecipeV1",
+    "GenreMixSlotsV1",
+    "GenreOrMixInput",
     "is_genre_packs_available",
     "clear_adapter_cache",
     "resolve_pack",
+    "resolve_genre_or_mix",
     "get_runtime_spec",
     "compile_local_brief",
     "compile_frontier_brief",

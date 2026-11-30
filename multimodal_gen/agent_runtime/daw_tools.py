@@ -35,12 +35,19 @@ SERVER_SCORE_PLAN_TOOLS = frozenset({
     "regenerate_section",
 })
 
+SERVER_SLICE5B_TOOLS = frozenset({
+    "compose_genre_mix",
+    "orchestrate_vocal_overdub",
+})
+
+SERVER_BRIDGE_TOOLS = SERVER_SCORE_PLAN_TOOLS | SERVER_SLICE5B_TOOLS
+
 
 @dataclass(frozen=True)
 class DawToolSpec:
     tool_name: str
-    category: str  # "transport" | "mixer" | "fx" | "midi" | "sandbox" | "score_plan"
-    permission_tool_id: str  # "daw_transport_control" | "daw_mixer_control" | "daw_fx_control" | "daw_midi_edit" | "sandbox_exec" | "author_score_plan" | "verify_score_plan_and_midi" | "regenerate_section"
+    category: str  # "transport" | "mixer" | "fx" | "midi" | "sandbox" | "score_plan" | "genre_mix" | "vocal_orchestration"
+    permission_tool_id: str  # "daw_transport_control" | ... | "compose_genre_mix" | "orchestrate_vocal_overdub"
     description: str
     policy: str = "one_click"  # "auto" | "one_click" | "ask"
 
@@ -105,6 +112,21 @@ DAW_TOOL_SPECS: Dict[str, DawToolSpec] = {
         "score_plan",
         "regenerate_section",
         "Perform bar- and track-scoped surgical regeneration via Apollo's section regenerator",
+        policy="one_click",
+    ),
+    # Slice 5B Genre Mix & Vocal Overdub Multi-Agent Orchestrator Tools
+    "compose_genre_mix": DawToolSpec(
+        "compose_genre_mix",
+        "genre_mix",
+        "compose_genre_mix",
+        "Build and validate a Role-Slot GenreMixRecipeV1 returning merged pack metadata and Tier-1 brief",
+        policy="auto",
+    ),
+    "orchestrate_vocal_overdub": DawToolSpec(
+        "orchestrate_vocal_overdub",
+        "vocal_orchestration",
+        "orchestrate_vocal_overdub",
+        "Run 4-specialist vocal overdub orchestration (reactive WAV take or proactive vocal_ready pocket)",
         policy="one_click",
     ),
 }
@@ -307,6 +329,17 @@ def _default_summary(tool_name: str, params: Dict[str, Any]) -> str:
         trks = params.get("target_tracks") or []
         trk_note = f" [{', '.join(str(t) for t in trks[:3])}]" if trks else ""
         return f"Regenerate bars {sb}-{eb}{trk_note}"
+    if tool_name == "compose_genre_mix":
+        base = str(params.get("base_genre") or "").strip()
+        disp = str(params.get("display_name") or "").strip()
+        if disp:
+            return f"Compose genre mix: {disp} (base={base})"
+        return f"Compose genre mix (base={base})" if base else "Compose genre mix"
+    if tool_name == "orchestrate_vocal_overdub":
+        wav = str(params.get("wav_path") or "").strip()
+        if wav:
+            return f"Orchestrate vocal overdub ({Path(wav).name})"
+        return "Orchestrate proactive vocal-ready pocket"
     return tool_name
 
 
@@ -613,6 +646,84 @@ def _validate_single_action_params(
             out_r["render_audio"] = render_audio_r
         target_lbl = f"bars {start_bar + 1}-{end_bar}"
         return (out_r, target_lbl)
+
+    if tool_name == "compose_genre_mix":
+        base_genre = _clean_str(raw_params.get("base_genre") or raw_params.get("genre"), max_len=64)
+        if not base_genre:
+            return None
+        out_mix: Dict[str, Any] = {"base_genre": base_genre}
+        raw_slots = raw_params.get("slots")
+        if isinstance(raw_slots, dict):
+            allowed_slots = ("rhythm", "harmony", "bass", "lead", "form", "mix_targets")
+            clean_slots: Dict[str, str] = {}
+            for slot_k in allowed_slots:
+                val = _clean_str(raw_slots.get(slot_k), max_len=64)
+                if val:
+                    clean_slots[slot_k] = val
+            if clean_slots:
+                out_mix["slots"] = clean_slots
+        raw_weights = raw_params.get("blend_weights")
+        if isinstance(raw_weights, dict):
+            clean_weights: Dict[str, float] = {}
+            for wk, wv in raw_weights.items():
+                wk_clean = _clean_str(wk, max_len=64)
+                wf = _to_float(wv)
+                if wk_clean and wf is not None and wf > 0.0:
+                    clean_weights[wk_clean] = round(wf, 4)
+            if clean_weights:
+                out_mix["blend_weights"] = clean_weights
+        disp_name = _clean_str(raw_params.get("display_name"), max_len=96)
+        if disp_name:
+            out_mix["display_name"] = disp_name
+        mix_id = _clean_str(raw_params.get("mix_id"), max_len=64)
+        if mix_id:
+            out_mix["mix_id"] = mix_id
+        return (out_mix, disp_name or mix_id or base_genre)
+
+    if tool_name == "orchestrate_vocal_overdub":
+        out_voc: Dict[str, Any] = {}
+        wav_path = _clean_str(raw_params.get("wav_path"), max_len=512)
+        if wav_path:
+            out_voc["wav_path"] = wav_path
+        genre_id = _clean_str(raw_params.get("genre_id") or raw_params.get("genre"), max_len=64)
+        if genre_id:
+            out_voc["genre_id"] = genre_id
+        bpm_v = _clamp_float(raw_params.get("bpm"), 30.0, 260.0, ndigits=2)
+        if bpm_v is not None:
+            out_voc["bpm"] = bpm_v
+        raw_ts_v = raw_params.get("time_signature")
+        if isinstance(raw_ts_v, (list, tuple)) and len(raw_ts_v) == 2:
+            ts0_v = _clamp_int(raw_ts_v[0], 1, 32)
+            ts1_v = _clamp_int(raw_ts_v[1], 1, 32)
+            if ts0_v is not None and ts1_v is not None:
+                out_voc["time_signature"] = [ts0_v, ts1_v]
+        bars_v = _clamp_int(
+            raw_params.get("total_bars") if "total_bars" in raw_params else raw_params.get("bars"),
+            4,
+            256,
+        )
+        if bars_v is not None:
+            out_voc["total_bars"] = bars_v
+        raw_sp = raw_params.get("score_plan")
+        if isinstance(raw_sp, dict):
+            out_voc["score_plan"] = dict(raw_sp)
+        elif isinstance(raw_sp, str) and raw_sp.strip():
+            try:
+                dec_sp = json.loads(raw_sp)
+                if isinstance(dec_sp, dict):
+                    out_voc["score_plan"] = dec_sp
+            except json.JSONDecodeError:
+                return None
+        raw_ds = raw_params.get("daw_state")
+        if isinstance(raw_ds, dict):
+            out_voc["daw_state"] = dict(raw_ds)
+        raw_vp = raw_params.get("vocal_pocket")
+        if isinstance(raw_vp, bool):
+            out_voc["vocal_pocket"] = raw_vp
+        elif isinstance(raw_vp, dict):
+            out_voc["vocal_pocket"] = dict(raw_vp)
+        target_v = Path(wav_path).name if wav_path else "vocal_ready"
+        return (out_voc, target_v)
 
     return None
 
@@ -975,6 +1086,14 @@ def build_daw_tools_prompt_instructions(
     if _cat_active("regenerate_section"):
         tool_lines.append(
             "- Section Repair (1-click): regenerate_section{start_bar, end_bar, source_midi_path?, target_tracks?, prompt?, genre?}"
+        )
+    if _cat_active("compose_genre_mix"):
+        tool_lines.append(
+            "- Genre Mix (auto): compose_genre_mix{base_genre, slots?:{rhythm,harmony,bass,lead,form,mix_targets}, blend_weights?, display_name?}"
+        )
+    if _cat_active("orchestrate_vocal_overdub"):
+        tool_lines.append(
+            "- Vocal Overdub (1-click): orchestrate_vocal_overdub{wav_path?, genre_id?, bpm?, time_signature?, total_bars?, score_plan?, vocal_pocket?}"
         )
 
     if not tool_lines:
@@ -2186,6 +2305,200 @@ def execute_regenerate_section(
         }
 
 
+def execute_compose_genre_mix(params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Server-side executor for ``compose_genre_mix`` (policy="auto").
+    Builds and validates a Role-Slot ``GenreMixRecipeV1`` via
+    ``apollo_colab_kit.genre_mix`` / ``multimodal_gen.genre_pack_adapter``,
+    returning merged pack metadata and its compiled Tier-1 frontier brief.
+    """
+    import importlib
+
+    if not isinstance(params, dict):
+        return {
+            "status": "error",
+            "tool_name": "compose_genre_mix",
+            "policy": "auto",
+            "error": "params must be a dict",
+        }
+
+    base_genre = str(params.get("base_genre") or params.get("genre") or "").strip()
+    if not base_genre:
+        return {
+            "status": "error",
+            "tool_name": "compose_genre_mix",
+            "policy": "auto",
+            "error": "base_genre is required",
+        }
+
+    recipe_payload: Dict[str, Any] = {
+        "schema_version": "genre_mix_v1",
+        "base_genre": base_genre,
+    }
+    if isinstance(params.get("slots"), dict) and params["slots"]:
+        recipe_payload["slots"] = dict(params["slots"])
+    if isinstance(params.get("blend_weights"), dict) and params["blend_weights"]:
+        recipe_payload["blend_weights"] = dict(params["blend_weights"])
+    if params.get("display_name"):
+        recipe_payload["display_name"] = str(params["display_name"]).strip()
+    if params.get("mix_id"):
+        recipe_payload["mix_id"] = str(params["mix_id"]).strip()
+
+    try:
+        genre_mix_mod = importlib.import_module("apollo_colab_kit.genre_mix")
+        validate_fn = getattr(genre_mix_mod, "validate_genre_mix_recipe")
+        compose_fn = getattr(genre_mix_mod, "compose_genre_mix")
+        recipe_obj = validate_fn(recipe_payload)
+        merged_pack = compose_fn(recipe_obj)
+    except Exception as exc:
+        return {
+            "status": "error",
+            "tool_name": "compose_genre_mix",
+            "policy": "auto",
+            "base_genre": base_genre,
+            "error": str(exc),
+        }
+
+    # Compile Tier-1 brief via genre_pack_adapter (supports GenreMixRecipeV1/dict or GenrePackV1)
+    tier1_brief = ""
+    try:
+        from .. import genre_pack_adapter as _gpa
+
+        brief_fn = getattr(_gpa, "compile_frontier_brief", None)
+        if callable(brief_fn):
+            raw_brief = brief_fn(recipe_obj)
+            if isinstance(raw_brief, str) and raw_brief.strip():
+                tier1_brief = raw_brief
+            else:
+                raw_fallback = brief_fn(base_genre)
+                if isinstance(raw_fallback, str):
+                    tier1_brief = raw_fallback
+    except Exception:
+        tier1_brief = ""
+
+    soft_targets_summary: Dict[str, Any] = {}
+    verifiers_obj = getattr(merged_pack, "verifiers", None)
+    if verifiers_obj is not None and isinstance(getattr(verifiers_obj, "soft_targets", None), dict):
+        for k, band in verifiers_obj.soft_targets.items():
+            if hasattr(band, "model_dump"):
+                soft_targets_summary[str(k)] = band.model_dump(mode="json")
+            elif isinstance(band, dict):
+                soft_targets_summary[str(k)] = dict(band)
+
+    rhythm_obj = getattr(merged_pack, "rhythm", None)
+    harmony_obj = getattr(merged_pack, "harmony", None)
+    roles_obj = getattr(merged_pack, "roles", None)
+
+    merged_summary: Dict[str, Any] = {
+        "id": str(getattr(merged_pack, "id", base_genre)),
+        "version": str(getattr(merged_pack, "version", "1.0.0")),
+        "display_name": str(getattr(merged_pack, "display_name", base_genre)),
+        "bpm_range": list(getattr(rhythm_obj, "bpm_range", (85.0, 130.0))) if rhythm_obj is not None else [85.0, 130.0],
+        "default_bpm": float(getattr(rhythm_obj, "default_bpm", 105.0)) if rhythm_obj is not None else 105.0,
+        "default_meter": list(getattr(rhythm_obj, "default_meter", (4, 4))) if rhythm_obj is not None else [4, 4],
+        "feel": str(getattr(rhythm_obj, "feel", "straight")) if rhythm_obj is not None else "straight",
+        "preferred_keys": list(getattr(harmony_obj, "preferred_keys", [])) if harmony_obj is not None else [],
+        "primary_scale": str(getattr(getattr(merged_pack, "primary_scale", None), "name", "")),
+        "mandatory_roles": list(getattr(roles_obj, "mandatory_roles", [])) if roles_obj is not None else [],
+        "mandatory_instruments": list(getattr(roles_obj, "mandatory_instruments", [])) if roles_obj is not None else [],
+        "forbidden_instruments": list(getattr(roles_obj, "forbidden_instruments", [])) if roles_obj is not None else [],
+        "soft_targets": soft_targets_summary,
+    }
+
+    slots_out: Dict[str, str] = {}
+    if getattr(recipe_obj, "slots", None) is not None:
+        raw_s = recipe_obj.slots.model_dump(exclude_none=True)
+        slots_out = {str(k): str(v) for k, v in raw_s.items()}
+    weights_out: Dict[str, float] = {}
+    if getattr(recipe_obj, "blend_weights", None):
+        weights_out = {str(k): float(v) for k, v in recipe_obj.blend_weights.items()}
+
+    return {
+        "status": "ok",
+        "tool_name": "compose_genre_mix",
+        "policy": "auto",
+        "mix_id": merged_summary["id"],
+        "display_name": merged_summary["display_name"],
+        "base_genre": base_genre,
+        "slots": slots_out,
+        "blend_weights": weights_out,
+        "merged_pack": merged_summary,
+        "tier1_brief": tier1_brief,
+    }
+
+
+def execute_orchestrate_vocal_overdub(
+    params: Dict[str, Any],
+    *,
+    settings_store: Optional[AgentSettingsStore] = None,
+    agency_mode: Union[AgencyMode, str] = AgencyMode.ONE_CLICK,
+    enabled_tool_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Server-side executor for ``orchestrate_vocal_overdub`` (policy="one_click").
+    Runs the 4-specialist vocal overdub orchestrator in either reactive WAV
+    analysis mode or proactive ``vocal_ready`` mode.
+    """
+    from .vocal_orchestrator import orchestrate_vocal_overdub as _orchestrate_fn
+
+    if not isinstance(params, dict):
+        return {
+            "status": "error",
+            "tool_name": "orchestrate_vocal_overdub",
+            "policy": "one_click",
+            "error": "params must be a dict",
+        }
+
+    wav_path = str(params.get("wav_path") or "").strip() or None
+    genre_id = str(params.get("genre_id") or params.get("genre") or "pop").strip() or "pop"
+    raw_bpm = _to_float(params.get("bpm"))
+    bpm = raw_bpm if (raw_bpm is not None and raw_bpm > 0.0) else 120.0
+
+    ts: Tuple[int, int] = (4, 4)
+    raw_ts = params.get("time_signature")
+    if isinstance(raw_ts, (list, tuple)) and len(raw_ts) == 2:
+        t0 = _clamp_int(raw_ts[0], 1, 32)
+        t1 = _clamp_int(raw_ts[1], 1, 32)
+        if t0 is not None and t1 is not None:
+            ts = (t0, t1)
+
+    total_bars = _clamp_int(
+        params.get("total_bars") if "total_bars" in params else params.get("bars"),
+        4,
+        256,
+    )
+    score_plan = params.get("score_plan") if isinstance(params.get("score_plan"), dict) else None
+    daw_state = params.get("daw_state") if isinstance(params.get("daw_state"), dict) else None
+    vocal_pocket = params.get("vocal_pocket")
+
+    try:
+        res = _orchestrate_fn(
+            wav_path=wav_path,
+            genre_id=genre_id,
+            bpm=bpm,
+            time_signature=ts,
+            total_bars=total_bars,
+            score_plan=score_plan,
+            daw_state=daw_state,
+            vocal_pocket=vocal_pocket,
+            settings_store=settings_store,
+            agency_mode=agency_mode,
+            enabled_tool_ids=enabled_tool_ids,
+        )
+        return {
+            "tool_name": "orchestrate_vocal_overdub",
+            "policy": "one_click",
+            **res,
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "tool_name": "orchestrate_vocal_overdub",
+            "policy": "one_click",
+            "error": str(exc),
+        }
+
+
 def execute_server_tool(
     tool_name: str,
     params: Dict[str, Any],
@@ -2196,11 +2509,12 @@ def execute_server_tool(
     regenerator_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
-    Validate permissions & arguments and dispatch one of the 3 Slice 5A server tools:
-    ``author_score_plan``, ``verify_score_plan_and_midi``, ``regenerate_section``.
+    Validate permissions & arguments and dispatch a server bridge tool:
+    - Slice 5A: ``author_score_plan``, ``verify_score_plan_and_midi``, ``regenerate_section``
+    - Slice 5B: ``compose_genre_mix``, ``orchestrate_vocal_overdub``
     """
     norm_name = str(tool_name or "").strip().lower()
-    if norm_name not in SERVER_SCORE_PLAN_TOOLS:
+    if norm_name not in SERVER_BRIDGE_TOOLS:
         return {"status": "error", "tool_name": norm_name, "error": f"Unsupported server tool '{norm_name}'"}
 
     spec = DAW_TOOL_SPECS[norm_name]
@@ -2215,7 +2529,7 @@ def execute_server_tool(
         }
 
     if settings_store is not None:
-        decision = settings_store.is_tool_allowed(spec.permission_tool_id, agency, tool_kind="score_plan")
+        decision = settings_store.is_tool_allowed(spec.permission_tool_id, agency, tool_kind=spec.category)
         if decision == "deny":
             return {
                 "status": "denied",
@@ -2238,4 +2552,13 @@ def execute_server_tool(
         return execute_author_score_plan(clean_params)
     if norm_name == "verify_score_plan_and_midi":
         return execute_verify_score_plan_and_midi(clean_params)
+    if norm_name == "compose_genre_mix":
+        return execute_compose_genre_mix(clean_params)
+    if norm_name == "orchestrate_vocal_overdub":
+        return execute_orchestrate_vocal_overdub(
+            clean_params,
+            settings_store=settings_store,
+            agency_mode=agency,
+            enabled_tool_ids=enabled_tool_ids,
+        )
     return execute_regenerate_section(clean_params, regenerator_fn=regenerator_fn)

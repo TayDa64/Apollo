@@ -150,6 +150,55 @@ juce::var AgentBridgeClient::buildRollbackGenrePackParams(const juce::String& ge
     return juce::var(obj.get());
 }
 
+juce::var AgentBridgeClient::buildComposeGenreMixParams(const GenreMixRecipeSpec& recipe)
+{
+    return recipe.toVar(SCHEMA_VERSION);
+}
+
+juce::var AgentBridgeClient::buildOrchestrateVocalOverdubParams(const VocalOverdubRequestSpec& request)
+{
+    return request.toVar(SCHEMA_VERSION);
+}
+
+juce::var AgentBridgeClient::buildSaveThreadsParams(const juce::var& threadsPayload,
+                                                    const juce::String& storagePath)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("schema_version", SCHEMA_VERSION);
+
+    if (auto* srcObj = threadsPayload.getDynamicObject())
+    {
+        for (const auto& prop : srcObj->getProperties())
+        {
+            if (prop.name.toString() != "schema_version")
+                obj->setProperty(prop.name, prop.value);
+        }
+        if (!obj->hasProperty("threads"))
+            obj->setProperty("threads", juce::Array<juce::var>());
+    }
+    else if (threadsPayload.isArray())
+    {
+        obj->setProperty("threads", threadsPayload);
+    }
+    else
+    {
+        obj->setProperty("threads", juce::Array<juce::var>());
+    }
+
+    if (storagePath.isNotEmpty())
+        obj->setProperty("storage_path", storagePath);
+    return juce::var(obj.get());
+}
+
+juce::var AgentBridgeClient::buildLoadThreadsParams(const juce::String& storagePath)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("schema_version", SCHEMA_VERSION);
+    if (storagePath.isNotEmpty())
+        obj->setProperty("storage_path", storagePath);
+    return juce::var(obj.get());
+}
+
 std::vector<RsiProposalCardData> AgentBridgeClient::parseProposalsFromVar(const juce::var& payload)
 {
     std::vector<RsiProposalCardData> out;
@@ -244,6 +293,39 @@ juce::var AgentBridgeClient::rollbackGenrePack(const juce::String& genreId,
 {
     return dispatchRpc(kMethodRollbackGenrePack,
                        buildRollbackGenrePackParams(genreId, targetVersion),
+                       std::move(onResponse));
+}
+
+juce::var AgentBridgeClient::composeGenreMix(const GenreMixRecipeSpec& recipe,
+                                             ResponseCallback onResponse)
+{
+    return dispatchRpc(kMethodComposeGenreMix,
+                       buildComposeGenreMixParams(recipe),
+                       std::move(onResponse));
+}
+
+juce::var AgentBridgeClient::orchestrateVocalOverdub(const VocalOverdubRequestSpec& request,
+                                                     ResponseCallback onResponse)
+{
+    return dispatchRpc(kMethodOrchestrateVocalOverdub,
+                       buildOrchestrateVocalOverdubParams(request),
+                       std::move(onResponse));
+}
+
+juce::var AgentBridgeClient::saveThreadsToBridge(const juce::var& threadsPayload,
+                                                 const juce::String& storagePath,
+                                                 ResponseCallback onResponse)
+{
+    return dispatchRpc(kMethodSaveThreads,
+                       buildSaveThreadsParams(threadsPayload, storagePath),
+                       std::move(onResponse));
+}
+
+juce::var AgentBridgeClient::loadThreadsFromBridge(const juce::String& storagePath,
+                                                   ResponseCallback onResponse)
+{
+    return dispatchRpc(kMethodLoadThreads,
+                       buildLoadThreadsParams(storagePath),
                        std::move(onResponse));
 }
 

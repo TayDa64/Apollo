@@ -50,12 +50,16 @@ public:
                                             ResponseCallback onResponse)>;
 
     //==============================================================================
-    static constexpr const char* kMethodRecordRsiFeedback    = "rsi/record_feedback";
-    static constexpr const char* kMethodListRsiProposals     = "rsi/list_proposals";
-    static constexpr const char* kMethodGenerateRsiProposals = "rsi/generate_proposals";
-    static constexpr const char* kMethodApproveRsiProposal   = "rsi/approve_proposal";
-    static constexpr const char* kMethodRejectRsiProposal    = "rsi/reject_proposal";
-    static constexpr const char* kMethodRollbackGenrePack    = "rsi/rollback_pack";
+    static constexpr const char* kMethodRecordRsiFeedback      = "rsi/record_feedback";
+    static constexpr const char* kMethodListRsiProposals       = "rsi/list_proposals";
+    static constexpr const char* kMethodGenerateRsiProposals   = "rsi/generate_proposals";
+    static constexpr const char* kMethodApproveRsiProposal     = "rsi/approve_proposal";
+    static constexpr const char* kMethodRejectRsiProposal      = "rsi/reject_proposal";
+    static constexpr const char* kMethodRollbackGenrePack      = "rsi/rollback_pack";
+    static constexpr const char* kMethodComposeGenreMix        = "genre/compose_mix";
+    static constexpr const char* kMethodOrchestrateVocalOverdub = "vocal/orchestrate_overdub";
+    static constexpr const char* kMethodSaveThreads            = "threads/save";
+    static constexpr const char* kMethodLoadThreads            = "threads/load";
 
     explicit AgentBridgeClient(const juce::String& jsonRpcEndpoint = "http://127.0.0.1:8765");
     ~AgentBridgeClient();
@@ -97,6 +101,21 @@ public:
                                 ResponseCallback onResponse = {});
 
     //==============================================================================
+    // Additive Slice 5B JSON-RPC helpers (strictly SCHEMA_VERSION = 1)
+    juce::var composeGenreMix(const GenreMixRecipeSpec& recipe,
+                              ResponseCallback onResponse = {});
+
+    juce::var orchestrateVocalOverdub(const VocalOverdubRequestSpec& request,
+                                      ResponseCallback onResponse = {});
+
+    juce::var saveThreadsToBridge(const juce::var& threadsPayload,
+                                  const juce::String& storagePath = {},
+                                  ResponseCallback onResponse = {});
+
+    juce::var loadThreadsFromBridge(const juce::String& storagePath = {},
+                                    ResponseCallback onResponse = {});
+
+    //==============================================================================
     // Pure JSON-RPC 2.0 payload builders & parsers (SCHEMA_VERSION = 1)
     static juce::var buildJsonRpcEnvelope(const juce::String& method,
                                           const juce::var& params,
@@ -113,6 +132,11 @@ public:
                                                   const juce::String& reason = {});
     static juce::var buildRollbackGenrePackParams(const juce::String& genreId,
                                                   const juce::String& targetVersion = {});
+    static juce::var buildComposeGenreMixParams(const GenreMixRecipeSpec& recipe);
+    static juce::var buildOrchestrateVocalOverdubParams(const VocalOverdubRequestSpec& request);
+    static juce::var buildSaveThreadsParams(const juce::var& threadsPayload,
+                                            const juce::String& storagePath = {});
+    static juce::var buildLoadThreadsParams(const juce::String& storagePath = {});
 
     static std::vector<RsiProposalCardData> parseProposalsFromVar(const juce::var& payload);
     static std::vector<RsiProposalCardData> parseProposalsFromJson(const juce::String& jsonStr);

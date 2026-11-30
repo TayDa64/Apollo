@@ -15,6 +15,32 @@
 #include "../Project/DawToolExecutor.h"
 #include "Theme/ColourScheme.h"
 #include "Theme/LayoutConstants.h"
+#include <cmath>
+#include <string>
+
+namespace
+{
+juce::File& getStaticThreadStoreOverride()
+{
+    static juce::File overrideFile;
+    return overrideFile;
+}
+
+bool isAsciiAlpha(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+bool isAsciiDigit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+bool isAsciiAlnum(char c)
+{
+    return isAsciiAlpha(c) || isAsciiDigit(c);
+}
+} // namespace
 
 //==============================================================================
 // ChatMessageCard — live-streaming card with collapsible tool activity pill,
@@ -761,8 +787,11 @@ private:
 };
 
 //==============================================================================
-PromptPanel::PromptPanel(AppState& state)
-    : appState(state)
+PromptPanel::PromptPanel(AppState& state, const juce::File& threadStoreOverride)
+    : appState(state),
+      threadStoreFile(threadStoreOverride.getFullPathName().isNotEmpty()
+                          ? threadStoreOverride
+                          : getDefaultThreadStoreFile())
 {
     setupHeaderControls();
     setupChatThread();
@@ -778,6 +807,13 @@ PromptPanel::PromptPanel(AppState& state)
     setViewMode(ViewMode::Chat);
     isConnected = appState.isServerConnected();
     rsiBridgeClient.setNetworkEnabled(isConnected);
+
+    // Auto-load persisted local threads BEFORE creating an empty default thread
+    {
+        Project::AgentThreadState ts(appState.getProjectState());
+        if (ts.listThreads().empty())
+            loadThreadsFromDisk();
+    }
     reloadThreadsFromProjectState();
     
     appState.addListener(this);
@@ -786,6 +822,22 @@ PromptPanel::PromptPanel(AppState& state)
 PromptPanel::~PromptPanel()
 {
     appState.removeListener(this);
+    if (!threadsLoadedFromProjectFile)
+    {
+        bool hasAnyMessage = false;
+        Project::AgentThreadState ts(appState.getProjectState());
+        const auto threads = ts.listThreads();
+        for (const auto& t : threads)
+        {
+            if (t.messageCount > 0)
+            {
+                hasAnyMessage = true;
+                break;
+            }
+        }
+        if (threadStoreDirty || hasAnyMessage || threads.size() > 1)
+            saveThreadsToDisk();
+    }
     settingsWindow.reset();
 }
 
@@ -848,6 +900,7 @@ void PromptPanel::setupHeaderControls()
         {
             Project::AgentThreadState ts(appState.getProjectState());
             ts.updateThreadMetadata(activeThreadId, newId, agencyMode);
+            persistThreadsAfterMutation();
         }
         resized();
     };
@@ -871,7 +924,7 @@ void PromptPanel::setupHeaderControls()
 
     threadsButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     threadsButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
-    threadsButton.setTooltip("Switch or create conversation threads (saved inside .mmg project files)");
+    threadsButton.setTooltip("Switch or create conversation threads (auto-saved locally & inside .mmg projects)");
     threadsButton.onClick = [this]() { showThreadsPopup(); };
     addAndMakeVisible(threadsButton);
 
@@ -1049,13 +1102,15 @@ void PromptPanel::setupDurationControls()
     
     durationSlider.setSliderStyle(juce::Slider::LinearHorizontal);
     durationSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 20);
-    durationSlider.setRange(4, 32, 4);
+    durationSlider.setRange(4, 256, 4);
     durationSlider.setValue(appState.getDurationBars(), juce::dontSendNotification);
     durationSlider.setTextValueSuffix(" bars");
     durationSlider.onValueChange = [this] {
-        int bars = (int)durationSlider.getValue();
+        int bars = juce::jlimit(4, 256, (int)durationSlider.getValue());
+        durationExplicitlySelected = true;
+        selectedDurationSeconds = 0.0;
         appState.setDurationBars(bars);
-        barsPillCombo.setSelectedId(bars, juce::dontSendNotification);
+        syncDurationControlsFromBars(bars);
     };
     addAndMakeVisible(durationSlider);
 
@@ -1076,18 +1131,19 @@ void PromptPanel::setupDurationControls()
     };
     addAndMakeVisible(takesSlider);
 
-    for (int b : { 4, 8, 12, 16, 24, 32 })
+    barsPillCombo.addItem("Auto (Prompt)", kDurationAutoId);
+    barsPillCombo.addSeparator();
+    barsPillCombo.addItem("1 min", kDuration1MinId);
+    barsPillCombo.addItem("2 min", kDuration2MinId);
+    barsPillCombo.addItem("3 min", kDuration3MinId);
+    barsPillCombo.addItem("4 min", kDuration4MinId);
+    barsPillCombo.addSeparator();
+    for (int b : { 8, 16, 32, 64 })
         barsPillCombo.addItem(juce::String(b) + " bars", b);
-    barsPillCombo.setSelectedId(juce::jlimit(4, 32, appState.getDurationBars()), juce::dontSendNotification);
-    barsPillCombo.setTooltip("Generation length in bars");
+    barsPillCombo.setSelectedId(kDurationAutoId, juce::dontSendNotification);
+    barsPillCombo.setTooltip("Generation length: Auto (honors prompt duration), musical minutes, or explicit bar count");
     barsPillCombo.onChange = [this]() {
-        int bars = barsPillCombo.getSelectedId();
-        if (bars > 0)
-        {
-            appState.setDurationBars(bars);
-            durationSlider.setValue(bars, juce::dontSendNotification);
-            resized();
-        }
+        applySelectedDurationPreset(barsPillCombo.getSelectedId());
     };
     addAndMakeVisible(barsPillCombo);
 
@@ -1266,6 +1322,7 @@ void PromptPanel::setAgencyMode(AgencyMode mode, bool persist)
         ts.setSavedAgencyMode(mode);
         if (activeThreadId.isNotEmpty())
             ts.updateThreadMetadata(activeThreadId, getSelectedProviderId(), mode);
+        persistThreadsAfterMutation();
     }
     resized();
 }
@@ -1278,6 +1335,7 @@ void PromptPanel::setSessionContextAttached(bool attached, bool persist)
     {
         Project::AgentThreadState ts(appState.getProjectState());
         ts.setAttachSessionContext(attached);
+        persistThreadsAfterMutation();
     }
     updateContextChipAppearance();
 }
@@ -1368,6 +1426,8 @@ SessionContextSnapshot PromptPanel::buildCurrentContextSnapshot() const
     snap.key = appState.getKey().trim();
     snap.genre = appState.getGenre().trim();
     snap.bars = appState.getDurationBars();
+    snap.durationSeconds = selectedDurationSeconds > 0.0 ? selectedDurationSeconds : lastResolvedDurationSeconds;
+    snap.vocalPocket = vocalPocketEnabled;
     snap.numTakes = appState.getNumTakes();
 
     auto mixerNode = appState.getProjectState().getState().getChildWithName(Project::IDs::MIXER);
@@ -1608,6 +1668,751 @@ void PromptPanel::openAgentSettingsDialog(bool focusProvidersTab)
 }
 
 //==============================================================================
+// Slice 5B: Durable Local Thread Store (~/.apollo/agent_threads.json),
+// Accurate Duration Math, and Vocal Pocket / Bridge Helpers
+//==============================================================================
+juce::File PromptPanel::getDefaultThreadStoreFile()
+{
+    const auto& overrideFile = getStaticThreadStoreOverride();
+    if (overrideFile.getFullPathName().isNotEmpty())
+        return overrideFile;
+
+    return juce::File::getSpecialLocation(juce::File::userHomeDirectory)
+        .getChildFile(".apollo")
+        .getChildFile("agent_threads.json");
+}
+
+void PromptPanel::setDefaultThreadStoreFileForTesting(const juce::File& file)
+{
+    getStaticThreadStoreOverride() = file;
+}
+
+void PromptPanel::setThreadStoreFileForTesting(const juce::File& file)
+{
+    threadStoreFile = file;
+    threadsLoadedFromProjectFile = false;
+    threadStoreDirty = false;
+
+    if (file.existsAsFile() && loadThreadsFromDisk())
+        return;
+
+    // Fresh/missing store file: reset in-memory threads cleanly without touching disk yet
+    auto root = appState.getProjectState().getAgentChatNode();
+    root.removeAllChildren(nullptr);
+    root.removeProperty(Project::IDs::activeThreadId, nullptr);
+    activeThreadId.clear();
+    reloadThreadsFromProjectState();
+}
+
+juce::var PromptPanel::buildAgentThreadsJsonVar() const
+{
+    Project::AgentThreadState ts(appState.getProjectState());
+    const auto threads = ts.listThreads();
+    const juce::String curActive = ts.getActiveThreadId().isNotEmpty()
+        ? ts.getActiveThreadId()
+        : activeThreadId;
+
+    juce::DynamicObject::Ptr root = new juce::DynamicObject();
+    root->setProperty("schema_version", SCHEMA_VERSION);
+    root->setProperty("active_thread_id", curActive);
+    root->setProperty("agency_mode", agencyModeToWireString(ts.getSavedAgencyMode()));
+    root->setProperty("attach_session_context", ts.getAttachSessionContext());
+    root->setProperty("updated_at", juce::Time::getCurrentTime().toISO8601(true));
+
+    juce::Array<juce::var> threadsArr;
+    for (const auto& t : threads)
+    {
+        juce::DynamicObject::Ptr tObj = new juce::DynamicObject();
+        tObj->setProperty("thread_id", t.threadId);
+        tObj->setProperty("title", t.title);
+        tObj->setProperty("provider_id", t.providerId);
+        tObj->setProperty("agency_mode", agencyModeToWireString(t.agencyMode));
+        tObj->setProperty("created_at", t.updatedAtIso);
+        tObj->setProperty("updated_at", t.updatedAtIso);
+
+        juce::Array<juce::var> msgsArr;
+        const auto messages = ts.getMessages(t.threadId);
+        for (const auto& m : messages)
+        {
+            juce::DynamicObject::Ptr mObj = new juce::DynamicObject();
+            mObj->setProperty("message_id", m.messageId);
+            mObj->setProperty("role", m.role);
+            mObj->setProperty("header", m.header);
+            mObj->setProperty("text", m.body);
+            mObj->setProperty("body", m.body);
+            if (m.suggestedPrompt.isNotEmpty())
+                mObj->setProperty("suggested_prompt", m.suggestedPrompt);
+            if (m.providerId.isNotEmpty())
+                mObj->setProperty("provider_id", m.providerId);
+            if (m.timestampIso.isNotEmpty())
+                mObj->setProperty("timestamp", m.timestampIso);
+            if (m.totalTokens > 0 || m.inputTokens > 0 || m.outputTokens > 0)
+            {
+                mObj->setProperty("input_tokens", m.inputTokens);
+                mObj->setProperty("output_tokens", m.outputTokens);
+                mObj->setProperty("total_tokens", m.totalTokens);
+                mObj->setProperty("tokens_estimated", m.tokensEstimated);
+            }
+            if (!m.toolActivities.empty())
+            {
+                juce::Array<juce::var> arr;
+                for (const auto& item : m.toolActivities)
+                    arr.add(item.toVar());
+                mObj->setProperty("tool_activities", arr);
+            }
+            if (!m.actionCards.empty())
+            {
+                juce::Array<juce::var> arr;
+                for (const auto& item : m.actionCards)
+                    arr.add(item.toVar());
+                mObj->setProperty("action_cards", arr);
+            }
+            if (!m.dawActions.empty())
+            {
+                juce::Array<juce::var> arr;
+                for (const auto& item : m.dawActions)
+                    arr.add(item.toVar());
+                mObj->setProperty("daw_actions", arr);
+            }
+            msgsArr.add(juce::var(mObj.get()));
+        }
+        tObj->setProperty("messages", msgsArr);
+        threadsArr.add(juce::var(tObj.get()));
+    }
+
+    root->setProperty("threads", threadsArr);
+    return juce::var(root.get());
+}
+
+juce::String PromptPanel::saveAgentThreadsToJson() const
+{
+    return juce::JSON::toString(buildAgentThreadsJsonVar(), true);
+}
+
+bool PromptPanel::loadAgentThreadsFromVar(const juce::var& rootVar, bool persistToDisk)
+{
+    auto* rootObj = rootVar.getDynamicObject();
+    if (rootObj == nullptr)
+        return false;
+
+    auto* threadsArr = rootObj->getProperty("threads").getArray();
+    if (threadsArr == nullptr || threadsArr->isEmpty())
+        return false;
+
+    auto chatNode = appState.getProjectState().getAgentChatNode();
+    chatNode.removeAllChildren(nullptr);
+
+    const juce::String savedModeStr = rootObj->getProperty("agency_mode").toString();
+    if (savedModeStr.isNotEmpty())
+        chatNode.setProperty(Project::IDs::agencyMode, savedModeStr, nullptr);
+    if (rootObj->hasProperty("attach_session_context"))
+        chatNode.setProperty(Project::IDs::attachContext, (bool)rootObj->getProperty("attach_session_context"), nullptr);
+
+    juce::String firstThreadId;
+    juce::String requestedActive = rootObj->getProperty("active_thread_id").toString();
+    bool activeFound = false;
+    int loadedCount = 0;
+
+    for (const auto& tVar : *threadsArr)
+    {
+        auto* tObj = tVar.getDynamicObject();
+        if (tObj == nullptr)
+            continue;
+
+        juce::String tid = tObj->getProperty("thread_id").toString().trim();
+        if (tid.isEmpty())
+            tid = "thread_" + juce::Uuid().toString().substring(0, 8);
+
+        juce::String title = tObj->getProperty("title").toString();
+        if (title.isEmpty())
+            title = "Session Thread";
+        juce::String prov = tObj->getProperty("provider_id").toString();
+        if (prov.isEmpty())
+            prov = "apollo_local";
+        juce::String modeStr = tObj->getProperty("agency_mode").toString();
+        if (modeStr.isEmpty())
+            modeStr = savedModeStr.isNotEmpty() ? savedModeStr : juce::String("one_click");
+        juce::String updatedAt = tObj->getProperty("updated_at").toString();
+        if (updatedAt.isEmpty())
+            updatedAt = tObj->getProperty("created_at").toString();
+        if (updatedAt.isEmpty())
+            updatedAt = juce::Time::getCurrentTime().toISO8601(true);
+
+        juce::ValueTree threadNode(Project::IDs::AGENT_THREAD);
+        threadNode.setProperty(Project::IDs::threadId, tid, nullptr);
+        threadNode.setProperty(Project::IDs::title, title, nullptr);
+        threadNode.setProperty(Project::IDs::providerId, prov, nullptr);
+        threadNode.setProperty(Project::IDs::agencyMode, modeStr, nullptr);
+        threadNode.setProperty(Project::IDs::updatedAt, updatedAt, nullptr);
+
+        if (auto* msgsArr = tObj->getProperty("messages").getArray())
+        {
+            for (const auto& mVar : *msgsArr)
+            {
+                auto* mObj = mVar.getDynamicObject();
+                if (mObj == nullptr)
+                    continue;
+
+                juce::String mid = mObj->getProperty("message_id").toString();
+                if (mid.isEmpty())
+                    mid = juce::Uuid().toString();
+                juce::String role = mObj->getProperty("role").toString();
+                if (role.isEmpty())
+                    role = "agent";
+                juce::String header = mObj->getProperty("header").toString();
+                juce::String body = mObj->getProperty("body").toString();
+                if (body.isEmpty())
+                    body = mObj->getProperty("text").toString();
+                juce::String suggestedPrompt = mObj->getProperty("suggested_prompt").toString();
+                juce::String msgProv = mObj->getProperty("provider_id").toString();
+                juce::String tsIso = mObj->getProperty("timestamp").toString();
+                if (tsIso.isEmpty())
+                    tsIso = updatedAt;
+
+                juce::ValueTree msgNode(Project::IDs::AGENT_MESSAGE);
+                msgNode.setProperty(Project::IDs::id, mid, nullptr);
+                msgNode.setProperty(Project::IDs::role, role, nullptr);
+                msgNode.setProperty(Project::IDs::title, header, nullptr);
+                msgNode.setProperty(Project::IDs::body, body, nullptr);
+                if (suggestedPrompt.isNotEmpty())
+                    msgNode.setProperty(Project::IDs::suggestedPrompt, suggestedPrompt, nullptr);
+                if (msgProv.isNotEmpty())
+                    msgNode.setProperty(Project::IDs::providerId, msgProv, nullptr);
+                msgNode.setProperty(Project::IDs::updatedAt, tsIso, nullptr);
+
+                const int inTok = (int)mObj->getProperty("input_tokens");
+                const int outTok = (int)mObj->getProperty("output_tokens");
+                const int totTok = (int)mObj->getProperty("total_tokens");
+                if (totTok > 0 || inTok > 0 || outTok > 0)
+                {
+                    msgNode.setProperty(Project::IDs::inputTokens, inTok, nullptr);
+                    msgNode.setProperty(Project::IDs::outputTokens, outTok, nullptr);
+                    msgNode.setProperty(Project::IDs::totalTokens, totTok, nullptr);
+                    msgNode.setProperty(Project::IDs::tokensEstimated, (bool)mObj->getProperty("tokens_estimated"), nullptr);
+                }
+
+                if (auto toolsVar = mObj->getProperty("tool_activities"); toolsVar.isArray() && toolsVar.size() > 0)
+                    msgNode.setProperty(Project::IDs::toolActivitiesJson, juce::JSON::toString(toolsVar, true), nullptr);
+                if (auto cardsVar = mObj->getProperty("action_cards"); cardsVar.isArray() && cardsVar.size() > 0)
+                    msgNode.setProperty(Project::IDs::actionCardsJson, juce::JSON::toString(cardsVar, true), nullptr);
+                if (auto dawVar = mObj->getProperty("daw_actions"); dawVar.isArray() && dawVar.size() > 0)
+                    msgNode.setProperty(Project::IDs::dawActionsJson, juce::JSON::toString(dawVar, true), nullptr);
+
+                threadNode.addChild(msgNode, -1, nullptr);
+            }
+        }
+
+        chatNode.addChild(threadNode, -1, nullptr);
+        if (firstThreadId.isEmpty())
+            firstThreadId = tid;
+        if (requestedActive.isNotEmpty() && tid == requestedActive)
+            activeFound = true;
+        ++loadedCount;
+    }
+
+    if (loadedCount == 0)
+        return false;
+
+    const juce::String resolvedActive = activeFound ? requestedActive : firstThreadId;
+    chatNode.setProperty(Project::IDs::activeThreadId, resolvedActive, nullptr);
+    activeThreadId = resolvedActive;
+    reloadThreadsFromProjectState();
+
+    if (persistToDisk)
+        persistThreadsAfterMutation();
+
+    return true;
+}
+
+bool PromptPanel::loadAgentThreadsFromJson(const juce::String& jsonStr, bool persistToDisk)
+{
+    if (jsonStr.trim().isEmpty())
+        return false;
+    return loadAgentThreadsFromVar(juce::JSON::parse(jsonStr), persistToDisk);
+}
+
+bool PromptPanel::saveThreadsToDisk() const
+{
+    if (threadStoreFile.getFullPathName().isEmpty())
+        return false;
+
+    auto parentDir = threadStoreFile.getParentDirectory();
+    if (!parentDir.exists())
+        parentDir.createDirectory();
+
+    const juce::String json = saveAgentThreadsToJson();
+    auto tmpFile = threadStoreFile.getSiblingFile(
+        threadStoreFile.getFileName() + ".tmp." + juce::Uuid().toString().substring(0, 8));
+
+    if (!tmpFile.replaceWithText(json))
+    {
+        tmpFile.deleteFile();
+        return false;
+    }
+
+    if (!tmpFile.moveFileTo(threadStoreFile))
+    {
+        tmpFile.deleteFile();
+        return false;
+    }
+
+    return true;
+}
+
+bool PromptPanel::loadThreadsFromDisk()
+{
+    if (!threadStoreFile.existsAsFile())
+        return false;
+    const juce::String json = threadStoreFile.loadFileAsString();
+    return loadAgentThreadsFromJson(json, false);
+}
+
+void PromptPanel::persistThreadsAfterMutation()
+{
+    threadsLoadedFromProjectFile = false;
+    threadStoreDirty = true;
+    saveThreadsToDisk();
+}
+
+bool PromptPanel::renameThread(const juce::String& threadId, const juce::String& newTitle)
+{
+    const juce::String cleanTitle = newTitle.trim();
+    if (threadId.isEmpty() || cleanTitle.isEmpty())
+        return false;
+
+    auto chatNode = appState.getProjectState().getAgentChatNode();
+    for (int i = 0; i < chatNode.getNumChildren(); ++i)
+    {
+        auto child = chatNode.getChild(i);
+        if (child.hasType(Project::IDs::AGENT_THREAD)
+            && child.getProperty(Project::IDs::threadId).toString() == threadId)
+        {
+            child.setProperty(Project::IDs::title, cleanTitle, nullptr);
+            child.setProperty(Project::IDs::updatedAt, juce::Time::getCurrentTime().toISO8601(true), nullptr);
+            persistThreadsAfterMutation();
+            return true;
+        }
+    }
+    return false;
+}
+
+int PromptPanel::computeBarsFromDuration(double seconds,
+                                         double bpm,
+                                         int timeSigNum,
+                                         int timeSigDen,
+                                         int phraseUnit,
+                                         int minBars,
+                                         int maxBars)
+{
+    const int lo = juce::jmax(1, minBars);
+    const int hi = juce::jmax(lo, maxBars);
+    if (seconds <= 0.0 || bpm <= 0.0 || timeSigNum <= 0 || timeSigDen <= 0)
+        return juce::jlimit(lo, hi, 8);
+
+    const int unit = juce::jmax(1, phraseUnit);
+    const double beatsPerBar = (double)timeSigNum * (4.0 / (double)timeSigDen);
+    const double barSec = beatsPerBar * (60.0 / bpm);
+    if (barSec <= 0.0)
+        return juce::jlimit(lo, hi, 8);
+
+    const double rawBars = seconds / barSec;
+    const int snapped = (int)std::floor(rawBars / (double)unit + 0.5) * unit;
+    return juce::jlimit(lo, hi, snapped);
+}
+
+double PromptPanel::extractRequestedDurationSeconds(const juce::String& prompt)
+{
+    const std::string s = prompt.toLowerCase().toStdString();
+    const size_t n = s.size();
+
+    // 1. Check MM:SS patterns (e.g. "2:30", "1:45", "3:00")
+    for (size_t i = 1; i + 2 < n; ++i)
+    {
+        if (s[i] != ':')
+            continue;
+        if ((i >= 1 && s[i - 1] == ':') || (i + 1 < n && s[i + 1] == ':'))
+            continue;
+
+        // Digits to the left of ':'
+        size_t l = i;
+        while (l > 0 && isAsciiDigit(s[l - 1]))
+            --l;
+        const size_t mmLen = i - l;
+        if (mmLen < 1 || mmLen > 2)
+            continue;
+        if (l > 0 && (isAsciiAlnum(s[l - 1]) || s[l - 1] == ':' || s[l - 1] == '.'))
+            continue;
+
+        // Exactly 2 digits to the right of ':'
+        size_t r = i + 1;
+        while (r < n && isAsciiDigit(s[r]))
+            ++r;
+        const size_t ssLen = r - (i + 1);
+        if (ssLen != 2)
+            continue;
+        if (r < n && (isAsciiAlnum(s[r]) || s[r] == ':'))
+            continue;
+
+        const int mm = std::stoi(s.substr(l, mmLen));
+        const int ss = std::stoi(s.substr(i + 1, ssLen));
+        if (mm >= 0 && mm <= 30 && ss >= 0 && ss < 60)
+        {
+            const int total = mm * 60 + ss;
+            if (total > 0)
+                return (double)total;
+        }
+    }
+
+    // 2. Scan numeric duration expressions: "2 min", "3 minutes", "2.5 min", "3-minute", "4m", "90s", "180 seconds"
+    for (size_t i = 0; i < n; )
+    {
+        if (!isAsciiDigit(s[i]))
+        {
+            ++i;
+            continue;
+        }
+        if (i > 0 && (isAsciiAlnum(s[i - 1]) || s[i - 1] == '.' || s[i - 1] == '/' || s[i - 1] == ':'))
+        {
+            while (i < n && isAsciiDigit(s[i]))
+                ++i;
+            continue;
+        }
+
+        size_t numStart = i;
+        while (i < n && isAsciiDigit(s[i]))
+            ++i;
+        if (i + 1 < n && s[i] == '.' && isAsciiDigit(s[i + 1]))
+        {
+            ++i;
+            while (i < n && isAsciiDigit(s[i]))
+                ++i;
+        }
+        const std::string numStr = s.substr(numStart, i - numStart);
+
+        // Skip fraction denominators like 6/8 or 4/4
+        if (i < n && s[i] == '/')
+            continue;
+
+        size_t sepStart = i;
+        bool hasDash = false;
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '-'))
+        {
+            if (s[i] == '-')
+                hasDash = true;
+            ++i;
+        }
+        const bool hadSep = (i > sepStart);
+
+        size_t unitStart = i;
+        while (i < n && isAsciiAlpha(s[i]))
+            ++i;
+        if (i == unitStart)
+            continue;
+
+        const std::string unit = s.substr(unitStart, i - unitStart);
+        double val = 0.0;
+        try
+        {
+            val = std::stod(numStr);
+        }
+        catch (...)
+        {
+            continue;
+        }
+
+        if (unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes")
+        {
+            if (val > 0.0 && val <= 30.0)
+                return val * 60.0;
+        }
+        else if (unit == "m" && (!hadSep || hasDash))
+        {
+            if (val > 0.0 && val <= 30.0)
+                return val * 60.0;
+        }
+        else if (unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds")
+        {
+            if (val > 0.0 && val <= 1800.0)
+                return val;
+        }
+        else if (unit == "s" && !hadSep)
+        {
+            const int intVal = (int)std::round(val);
+            const bool isDrumMachine = (intVal == 303 || intVal == 606 || intVal == 707
+                                        || intVal == 808 || intVal == 909);
+            if (!isDrumMachine && val > 0.0 && val <= 600.0)
+                return val;
+        }
+    }
+
+    return 0.0;
+}
+
+int PromptPanel::extractRequestedBars(const juce::String& prompt)
+{
+    const std::string s = prompt.toLowerCase().toStdString();
+    const size_t n = s.size();
+
+    for (size_t i = 0; i < n; )
+    {
+        if (!isAsciiDigit(s[i]))
+        {
+            ++i;
+            continue;
+        }
+        if (i > 0 && (isAsciiAlnum(s[i - 1]) || s[i - 1] == '.' || s[i - 1] == '/'))
+        {
+            while (i < n && isAsciiDigit(s[i]))
+                ++i;
+            continue;
+        }
+
+        size_t numStart = i;
+        while (i < n && isAsciiDigit(s[i]))
+            ++i;
+        const std::string numStr = s.substr(numStart, i - numStart);
+
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '-'))
+            ++i;
+
+        size_t unitStart = i;
+        while (i < n && isAsciiAlpha(s[i]))
+            ++i;
+        if (i == unitStart)
+            continue;
+
+        const std::string unit = s.substr(unitStart, i - unitStart);
+        if (unit == "bar" || unit == "bars" || unit == "measure" || unit == "measures")
+        {
+            const int bars = std::stoi(numStr);
+            if (bars >= 4 && bars <= 256)
+                return bars;
+        }
+    }
+    return 0;
+}
+
+int PromptPanel::extractPromptBpm(const juce::String& prompt, int fallbackBpm)
+{
+    const auto lowerPrompt = prompt.toLowerCase();
+    int searchPos = 0;
+    while (searchPos < lowerPrompt.length())
+    {
+        const int bpmIdx = lowerPrompt.indexOf(searchPos, "bpm");
+        if (bpmIdx < 0)
+            break;
+        const bool afterOk = (bpmIdx + 3 >= lowerPrompt.length())
+            || !juce::CharacterFunctions::isLetterOrDigit(lowerPrompt[bpmIdx + 3]);
+        int endNum = bpmIdx - 1;
+        while (endNum >= 0 && juce::CharacterFunctions::isWhitespace(lowerPrompt[endNum]))
+            --endNum;
+        int startNum = endNum;
+        while (startNum >= 0 && juce::CharacterFunctions::isDigit(lowerPrompt[startNum]))
+            --startNum;
+        ++startNum;
+        const bool beforeOk = (startNum <= 0)
+            || !juce::CharacterFunctions::isLetterOrDigit(lowerPrompt[startNum - 1]);
+        if (afterOk && beforeOk && startNum <= endNum)
+        {
+            const int parsedBpm = lowerPrompt.substring(startNum, endNum + 1).getIntValue();
+            if (parsedBpm >= 40 && parsedBpm <= 240)
+                return parsedBpm;
+        }
+        searchPos = bpmIdx + 3;
+    }
+    return (fallbackBpm >= 40 && fallbackBpm <= 240) ? fallbackBpm : 120;
+}
+
+std::pair<int, int> PromptPanel::extractPromptTimeSignature(const juce::String& prompt,
+                                                            const juce::String& genre)
+{
+    const std::string s = prompt.toLowerCase().toStdString();
+    const size_t n = s.size();
+    for (size_t i = 1; i + 1 < n; ++i)
+    {
+        if (s[i] != '/')
+            continue;
+        size_t l = i;
+        while (l > 0 && isAsciiDigit(s[l - 1]))
+            --l;
+        size_t r = i + 1;
+        while (r < n && isAsciiDigit(s[r]))
+            ++r;
+        if (l == i || r == i + 1)
+            continue;
+        if (l > 0 && isAsciiAlnum(s[l - 1]))
+            continue;
+        if (r < n && isAsciiAlnum(s[r]))
+            continue;
+        const int num = std::stoi(s.substr(l, i - l));
+        const int den = std::stoi(s.substr(i + 1, r - (i + 1)));
+        if (num >= 2 && num <= 16 && (den == 2 || den == 4 || den == 8 || den == 16))
+            return { num, den };
+    }
+
+    const juce::String combined = (prompt + " " + genre).toLowerCase();
+    if (combined.contains("tezeta") || combined.contains("tizita")
+        || combined.contains("eskista") || combined.contains("ethio")
+        || combined.contains("bati") || combined.contains("ambassel")
+        || combined.contains("anchihoye"))
+    {
+        return { 6, 8 };
+    }
+
+    return { 4, 4 };
+}
+
+double PromptPanel::getPresetDurationSeconds(int presetId) const
+{
+    switch (presetId)
+    {
+        case kDuration1MinId: return 60.0;
+        case kDuration2MinId: return 120.0;
+        case kDuration3MinId: return 180.0;
+        case kDuration4MinId: return 240.0;
+        default:              return 0.0;
+    }
+}
+
+void PromptPanel::syncDurationControlsFromBars(int bars)
+{
+    const int clamped = juce::jlimit(4, 256, bars);
+    durationSlider.setValue(clamped, juce::dontSendNotification);
+    if (clamped == 8 || clamped == 16 || clamped == 32 || clamped == 64)
+        barsPillCombo.setSelectedId(clamped, juce::dontSendNotification);
+}
+
+void PromptPanel::applySelectedDurationPreset(int presetId)
+{
+    if (presetId <= 0)
+        return;
+
+    if (presetId == kDurationAutoId)
+    {
+        durationExplicitlySelected = false;
+        selectedDurationSeconds = 0.0;
+        resized();
+        return;
+    }
+
+    const double presetSec = getPresetDurationSeconds(presetId);
+    if (presetSec > 0.0)
+    {
+        durationExplicitlySelected = true;
+        selectedDurationSeconds = presetSec;
+        const int bpm = appState.getBPM() > 0 ? appState.getBPM() : 120;
+        const auto [num, den] = extractPromptTimeSignature(promptInput.getText(), appState.getGenre());
+        const int computedBars = computeBarsFromDuration(presetSec, (double)bpm, num, den, 4);
+        appState.setDurationBars(computedBars);
+        durationSlider.setValue(computedBars, juce::dontSendNotification);
+        resized();
+        return;
+    }
+
+    // Explicit bar preset (8, 16, 32, 64)
+    durationExplicitlySelected = true;
+    selectedDurationSeconds = 0.0;
+    const int clamped = juce::jlimit(4, 256, presetId);
+    appState.setDurationBars(clamped);
+    durationSlider.setValue(clamped, juce::dontSendNotification);
+    resized();
+}
+
+void PromptPanel::selectDurationPresetForTesting(int presetId)
+{
+    barsPillCombo.setSelectedId(presetId, juce::dontSendNotification);
+    applySelectedDurationPreset(presetId);
+}
+
+PromptPanel::ResolvedDuration PromptPanel::resolveDurationForPrompt(const juce::String& prompt) const
+{
+    ResolvedDuration res;
+    const int fallbackBpm = appState.getBPM() > 0 ? appState.getBPM() : 120;
+    const int effectiveBpm = extractPromptBpm(prompt, fallbackBpm);
+    const auto [meterNum, meterDen] = extractPromptTimeSignature(prompt, appState.getGenre());
+
+    // 1. Explicit minute preset selected in dropdown
+    if (durationExplicitlySelected && selectedDurationSeconds > 0.0)
+    {
+        res.durationSeconds = selectedDurationSeconds;
+        res.bars = computeBarsFromDuration(selectedDurationSeconds, (double)effectiveBpm, meterNum, meterDen, 4);
+        res.explicitDuration = true;
+        return res;
+    }
+
+    // 2. Auto (Prompt) or untouched default: honor prompt duration / explicit prompt bars first
+    if (!durationExplicitlySelected)
+    {
+        const double promptSec = extractRequestedDurationSeconds(prompt);
+        if (promptSec > 0.0)
+        {
+            res.durationSeconds = promptSec;
+            res.bars = computeBarsFromDuration(promptSec, (double)effectiveBpm, meterNum, meterDen, 4);
+            res.explicitDuration = true;
+            return res;
+        }
+
+        const int promptBars = extractRequestedBars(prompt);
+        if (promptBars > 0)
+        {
+            res.durationSeconds = 0.0;
+            res.bars = juce::jlimit(4, 256, promptBars);
+            res.explicitDuration = true;
+            return res;
+        }
+
+        res.durationSeconds = 0.0;
+        res.bars = juce::jlimit(4, 256, appState.getDurationBars());
+        res.explicitDuration = false;
+        return res;
+    }
+
+    // 3. Explicit bar preset / slider selected by user
+    res.durationSeconds = 0.0;
+    res.bars = juce::jlimit(4, 256, appState.getDurationBars());
+    res.explicitDuration = true;
+    return res;
+}
+
+void PromptPanel::setVocalPocketEnabled(bool enabled)
+{
+    if (vocalPocketEnabled == enabled)
+        return;
+    vocalPocketEnabled = enabled;
+    updateContextChipAppearance();
+}
+
+juce::var PromptPanel::requestComposeGenreMix(const GenreMixRecipeSpec& recipe,
+                                              AgentBridgeClient::ResponseCallback onResponse)
+{
+    return rsiBridgeClient.composeGenreMix(recipe, std::move(onResponse));
+}
+
+juce::var PromptPanel::requestOrchestrateVocalOverdub(const VocalOverdubRequestSpec& request,
+                                                      AgentBridgeClient::ResponseCallback onResponse)
+{
+    return rsiBridgeClient.orchestrateVocalOverdub(request, std::move(onResponse));
+}
+
+juce::var PromptPanel::syncThreadsToBridge(const juce::String& storagePath,
+                                           AgentBridgeClient::ResponseCallback onResponse)
+{
+    return rsiBridgeClient.saveThreadsToBridge(buildAgentThreadsJsonVar(), storagePath, std::move(onResponse));
+}
+
+juce::var PromptPanel::syncThreadsFromBridge(const juce::String& storagePath,
+                                             AgentBridgeClient::ResponseCallback onResponse)
+{
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    return rsiBridgeClient.loadThreadsFromBridge(storagePath, [safeThis, cb = std::move(onResponse)](const AgentBridgeClient::RpcResponse& resp) {
+        if (safeThis != nullptr && resp.ok && resp.result.isObject())
+            safeThis->loadAgentThreadsFromVar(resp.result, false);
+        if (cb)
+            cb(resp);
+    });
+}
+
+//==============================================================================
 void PromptPanel::reloadThreadsFromProjectState()
 {
     cancelActiveStreamIfNeeded();
@@ -1678,7 +2483,7 @@ void PromptPanel::renderPersistedThread(const juce::String& threadId)
                         genreCopy = ac.genre;
                     if (genBpmCopy <= 0 && ac.bpm >= 40 && ac.bpm <= 240)
                         genBpmCopy = ac.bpm;
-                    if (barsCopy <= 0 && ac.bars >= 4 && ac.bars <= 32)
+                    if (barsCopy <= 0 && ac.bars >= 4 && ac.bars <= 256)
                         barsCopy = ac.bars;
                 }
                 else if (ac.actionType == "set_bpm" && ac.bpm >= 40 && ac.bpm <= 240)
@@ -1761,11 +2566,10 @@ void PromptPanel::renderPersistedThread(const juce::String& threadId)
                     return;
                 if (negCopy.isNotEmpty())
                     safeThis->negativePromptInput.setText(negCopy, false);
-                if (barsCopy >= 4 && barsCopy <= 32)
+                if (barsCopy >= 4 && barsCopy <= 256)
                 {
                     safeThis->appState.setDurationBars(barsCopy);
-                    safeThis->durationSlider.setValue(barsCopy, juce::dontSendNotification);
-                    safeThis->barsPillCombo.setSelectedId(barsCopy, juce::dontSendNotification);
+                    safeThis->syncDurationControlsFromBars(barsCopy);
                 }
                 if ((genBpmCopy >= 40 && genBpmCopy <= 240) || genreCopy.isNotEmpty())
                     safeThis->listeners.call(&PromptPanel::Listener::agentApplyParametersRequested, genBpmCopy, genreCopy, true);
@@ -1868,6 +2672,7 @@ void PromptPanel::switchToThread(const juce::String& threadId)
 
     renderPersistedThread(threadId);
     updateContextChipAppearance();
+    persistThreadsAfterMutation();
 }
 
 juce::String PromptPanel::createOrReuseNewThread()
@@ -1882,6 +2687,7 @@ juce::String PromptPanel::createOrReuseNewThread()
     {
         renderPersistedThread(tid);
         updateContextChipAppearance();
+        persistThreadsAfterMutation();
     }
     return tid;
 }
@@ -1909,7 +2715,9 @@ void PromptPanel::showThreadsPopup()
     menu.addItem(2, "Clear Current Thread");
     menu.addItem(3, "Delete Current Thread", threads.size() > 1, false);
     menu.addSeparator();
-    menu.addSectionHeader("Project Threads (.mmg)");
+    menu.addItem(4, "Vocal Pocket Mode", true, vocalPocketEnabled);
+    menu.addSeparator();
+    menu.addSectionHeader("Saved Threads");
 
     for (int i = 0; i < (int)threads.size(); ++i)
     {
@@ -1935,6 +2743,10 @@ void PromptPanel::showThreadsPopup()
             {
                 safeThis->deleteCurrentThread();
             }
+            else if (result == 4)
+            {
+                safeThis->setVocalPocketEnabled(!safeThis->isVocalPocketEnabled());
+            }
             else if (result >= 100)
             {
                 const int idx = result - 100;
@@ -1959,6 +2771,13 @@ void PromptPanel::triggerGenerate(const juce::String& promptOverride)
 
     if (promptOverride.trim().isNotEmpty() && viewMode != ViewMode::Chat)
         promptInput.setText(mainPrompt, false);
+
+    // Slice 5B Finding #2: resolve accurate BPM/meter-matched duration before dispatching generate
+    const auto resolvedDuration = resolveDurationForPrompt(mainPrompt);
+    lastResolvedDurationSeconds = resolvedDuration.durationSeconds;
+    lastExplicitDuration = resolvedDuration.explicitDuration;
+    appState.setDurationBars(resolvedDuration.bars);
+    durationSlider.setValue(resolvedDuration.bars, juce::dontSendNotification);
 
     lastActivePrompt = mainPrompt;
     juce::String finalPrompt = mainPrompt;
@@ -1994,6 +2813,11 @@ void PromptPanel::triggerAskAgent()
     if (activeThreadId.isEmpty())
         activeThreadId = ts.ensureDefaultThread();
     ts.updateThreadMetadata(activeThreadId, getSelectedProviderId(), agencyMode);
+    persistThreadsAfterMutation();
+
+    const auto resolvedDuration = resolveDurationForPrompt(message);
+    lastResolvedDurationSeconds = resolvedDuration.durationSeconds;
+    lastExplicitDuration = resolvedDuration.explicitDuration;
 
     AgentChatRequest req;
     req.generateRequestId();
@@ -2008,7 +2832,10 @@ void PromptPanel::triggerAskAgent()
     req.bpm = appState.getBPM();
     req.key = appState.getKey();
     req.genre = appState.getGenre();
-    req.bars = appState.getDurationBars();
+    req.bars = resolvedDuration.bars;
+    req.durationSeconds = resolvedDuration.durationSeconds;
+    req.explicitDuration = resolvedDuration.explicitDuration;
+    req.vocalPocket = vocalPocketEnabled;
     req.numTakes = appState.getNumTakes();
     req.stream = true;
     req.sessionContext = buildCurrentContextSnapshot();
@@ -2067,6 +2894,7 @@ void PromptPanel::addUserCard(const juce::String& text, bool persistToProject)
         msg.body = text;
         msg.providerId = getSelectedProviderId();
         ts.appendMessage(activeThreadId, msg);
+        persistThreadsAfterMutation();
     }
 }
 
@@ -2105,6 +2933,7 @@ void PromptPanel::addSystemCard(const juce::String& title, const juce::String& b
         msg.body = body;
         msg.suggestedPrompt = actionPrompt;
         ts.appendMessage(activeThreadId, msg);
+        persistThreadsAfterMutation();
     }
 }
 
@@ -2152,6 +2981,7 @@ void PromptPanel::clearChatThread()
     Project::AgentThreadState ts(appState.getProjectState());
     if (activeThreadId.isNotEmpty())
         ts.clearThread(activeThreadId);
+    persistThreadsAfterMutation();
     chatCards.clear();
     lastActivePrompt.clear();
     isAgentStreaming = false;
@@ -2434,11 +3264,10 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         if (reply.suggestedNegativePrompt.isNotEmpty())
             negativePromptInput.setText(reply.suggestedNegativePrompt, false);
 
-        if (reply.suggestedBars >= 4 && reply.suggestedBars <= 32)
+        if (reply.suggestedBars >= 4 && reply.suggestedBars <= 256)
         {
             appState.setDurationBars(reply.suggestedBars);
-            durationSlider.setValue(reply.suggestedBars, juce::dontSendNotification);
-            barsPillCombo.setSelectedId(reply.suggestedBars, juce::dontSendNotification);
+            syncDurationControlsFromBars(reply.suggestedBars);
         }
     }
 
@@ -2496,7 +3325,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
                     ac.genre = reply.suggestedGenre;
                 if ((ac.bpm < 40 || ac.bpm > 240) && hasSuggestedBpm)
                     ac.bpm = reply.suggestedBpm;
-                if ((ac.bars < 4 || ac.bars > 32) && reply.suggestedBars >= 4 && reply.suggestedBars <= 32)
+                if ((ac.bars < 4 || ac.bars > 256) && reply.suggestedBars >= 4 && reply.suggestedBars <= 256)
                     ac.bars = reply.suggestedBars;
             }
             else if (ac.actionType == "set_bpm" && ac.bpm >= 40 && ac.bpm <= 240)
@@ -2518,7 +3347,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
             genCard.negativePrompt = reply.suggestedNegativePrompt;
             genCard.genre = reply.suggestedGenre;
             genCard.bpm = hasSuggestedBpm ? reply.suggestedBpm : 0;
-            genCard.bars = (reply.suggestedBars >= 4 && reply.suggestedBars <= 32) ? reply.suggestedBars : 0;
+            genCard.bars = (reply.suggestedBars >= 4 && reply.suggestedBars <= 256) ? reply.suggestedBars : 0;
             persistedCards.push_back(std::move(genCard));
         }
         if (hasSuggestedBpm && !hasSetBpmCard)
@@ -2540,6 +3369,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
             msg.tokensEstimated = reply.usage.estimated;
         }
         ts.appendMessage(persistTid, msg);
+        persistThreadsAfterMutation();
     }
 
     if (!belongsToActiveThread)
@@ -2699,11 +3529,10 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         makeFeedbackEmitter("kept", 1);
         if (negCopy.isNotEmpty())
             safeThis->negativePromptInput.setText(negCopy, false);
-        if (barsCopy >= 4 && barsCopy <= 32)
+        if (barsCopy >= 4 && barsCopy <= 256)
         {
             safeThis->appState.setDurationBars(barsCopy);
-            safeThis->durationSlider.setValue(barsCopy, juce::dontSendNotification);
-            safeThis->barsPillCombo.setSelectedId(barsCopy, juce::dontSendNotification);
+            safeThis->syncDurationControlsFromBars(barsCopy);
         }
         if ((bpmCopy >= 40 && bpmCopy <= 240) || genreCopy.isNotEmpty())
             safeThis->listeners.call(&PromptPanel::Listener::agentApplyParametersRequested, bpmCopy, genreCopy, true);
@@ -3471,7 +4300,7 @@ void PromptPanel::resized()
 
         body.removeFromBottom(6);
 
-        const int barsW = fitComboWidth(barsPillCombo, 68, 96);
+        const int barsW = fitComboWidth(barsPillCombo, 74, 118);
         const int takesW = fitComboWidth(takesPillCombo, 68, 96);
         const int exclW = 62;
         const int histW = 58;
@@ -3674,6 +4503,7 @@ void PromptPanel::onNewProjectCreated()
     const bool keepAttached = sessionContext.attached;
     sessionContext = SessionContextSnapshot();
     sessionContext.attached = keepAttached;
+    threadsLoadedFromProjectFile = true;
     reloadThreadsFromProjectState();
 }
 
@@ -3683,6 +4513,7 @@ void PromptPanel::onProjectLoaded(const juce::File& file)
     const bool keepAttached = sessionContext.attached;
     sessionContext = SessionContextSnapshot();
     sessionContext.attached = keepAttached;
+    threadsLoadedFromProjectFile = true;
     reloadThreadsFromProjectState();
 }
 
@@ -3834,8 +4665,18 @@ void PromptPanel::onSessionContextChanged()
     });
 }
 
-void PromptPanel::onTransportBpmChanged(int /*newBpm*/)
+void PromptPanel::onTransportBpmChanged(int newBpm)
 {
+    if (durationExplicitlySelected && selectedDurationSeconds > 0.0 && newBpm >= 40 && newBpm <= 240)
+    {
+        const auto [num, den] = extractPromptTimeSignature(promptInput.getText(), appState.getGenre());
+        const int recomputedBars = computeBarsFromDuration(selectedDurationSeconds, (double)newBpm, num, den, 4);
+        if (recomputedBars != appState.getDurationBars())
+        {
+            appState.setDurationBars(recomputedBars);
+            durationSlider.setValue(recomputedBars, juce::dontSendNotification);
+        }
+    }
     onSessionContextChanged();
 }
 

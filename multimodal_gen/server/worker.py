@@ -68,6 +68,8 @@ class GenerationRequest:
     key: str = ""
     mode: str = ""  # "major" or "minor"
     duration_bars: int = 8
+    duration_seconds: Optional[float] = None  # Optional explicit duration in seconds (Slice 5B)
+    explicit_duration: bool = False  # True when user explicitly set duration_bars / duration_seconds
     output_dir: str = ""
     instruments: List[str] = field(default_factory=list)
     soundfont: str = ""
@@ -97,6 +99,8 @@ class GenerationRequest:
             "key": self.key,
             "mode": self.mode,
             "duration_bars": self.duration_bars,
+            "duration_seconds": self.duration_seconds,
+            "explicit_duration": self.explicit_duration,
             "output_dir": self.output_dir,
             "instruments": self.instruments,
             "render_audio": self.render_audio,
@@ -345,6 +349,150 @@ def run_post_render_audio_audit(
         return None
 
 
+def resolve_effective_duration_bars(
+    request: GenerationRequest,
+    *,
+    bpm_override: Optional[int] = None,
+    genre_override: Optional[str] = None,
+    for_neural_planner: bool = False,
+) -> Optional[int]:
+    """Resolve effective bar count honoring prompt duration & explicit overrides (Finding #2).
+
+    Precedence:
+    1. Explicit ``request.duration_seconds`` (or ``options["duration_seconds"]``) -> BPM/meter bar math.
+    2. Explicit ``explicit_duration`` / ``options["duration_override_explicit"]`` with valid ``duration_bars``.
+    3. Explicit prompt duration or bar count (``ParsedPrompt.has_explicit_duration``) — NEVER clobbered
+       by the default UI widget ``duration_bars=8`` when ``explicit_duration`` is False.
+    4. Non-auto ``duration_bars`` (``> 0``) when prompt has no explicit duration; for neural planning,
+       a default untouched ``8`` returns ``None`` so the neural planner preserves its multi-section length.
+    """
+    from ..prompt_parser import PromptParser, compute_bars_for_duration, extract_time_signature
+    from ..utils import GENRE_DEFAULTS, normalize_genre
+
+    options = request.options if isinstance(request.options, dict) else {}
+
+    def _to_bool(v: Any) -> bool:
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, (int, float)):
+            return bool(v)
+        if isinstance(v, str):
+            return v.strip().lower() in {"1", "true", "yes", "on"}
+        return False
+
+    def _to_float(v: Any) -> Optional[float]:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            f = float(v)
+            return f if f > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _to_bars(v: Any) -> Optional[int]:
+        if v is None or isinstance(v, bool):
+            return None
+        if isinstance(v, str) and v.strip().lower() in {"", "auto", "none", "prompt"}:
+            return None
+        try:
+            b = int(v)
+            return b if b > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    parsed = PromptParser().parse(request.prompt) if request.prompt else None
+
+    # Resolve effective BPM for bar math
+    eff_bpm = float(bpm_override) if (bpm_override and int(bpm_override) > 0) else 0.0
+    if eff_bpm <= 0.0 and request.bpm and int(request.bpm) > 0:
+        eff_bpm = float(request.bpm)
+    if eff_bpm <= 0.0 and request.reference_bpm and int(request.reference_bpm) > 0:
+        eff_bpm = float(request.reference_bpm)
+    if eff_bpm <= 0.0 and parsed is not None:
+        eff_bpm = float(parsed.bpm)
+    if eff_bpm <= 0.0:
+        eff_bpm = 120.0
+
+    # Resolve effective time signature
+    eff_time_sig = (4, 4)
+    raw_ts = options.get("time_signature")
+    if isinstance(raw_ts, (list, tuple)) and len(raw_ts) == 2:
+        try:
+            ts_n, ts_d = int(raw_ts[0]), int(raw_ts[1])
+            if ts_n > 0 and ts_d > 0:
+                eff_time_sig = (ts_n, ts_d)
+        except (TypeError, ValueError):
+            eff_time_sig = (4, 4)
+    else:
+        prompt_ts = extract_time_signature(request.prompt) if request.prompt else None
+        if prompt_ts is not None:
+            eff_time_sig = prompt_ts
+        elif genre_override:
+            g_norm = normalize_genre(genre_override)
+            eff_time_sig = GENRE_DEFAULTS.get(g_norm, {}).get(
+                "time_signature",
+                parsed.time_signature if parsed is not None else (4, 4),
+            )
+        elif parsed is not None and parsed.time_signature:
+            eff_time_sig = parsed.time_signature
+
+    # Extract duration_seconds & explicit override flag from top-level or options
+    req_duration_sec = _to_float(request.duration_seconds)
+    if req_duration_sec is None:
+        req_duration_sec = _to_float(options.get("duration_seconds"))
+
+    explicit_override = (
+        bool(request.explicit_duration)
+        or _to_bool(options.get("explicit_duration"))
+        or _to_bool(options.get("duration_override_explicit"))
+    )
+
+    if "duration_bars" in options:
+        req_bars = _to_bars(options.get("duration_bars"))
+    elif "bars" in options:
+        req_bars = _to_bars(options.get("bars"))
+    else:
+        req_bars = _to_bars(request.duration_bars)
+
+    # 1. Explicit duration_seconds takes top precedence
+    if req_duration_sec is not None:
+        return compute_bars_for_duration(
+            req_duration_sec,
+            eff_bpm,
+            eff_time_sig,
+            phrase_unit_bars=4,
+            min_bars=4,
+            max_bars=256,
+        )
+
+    # 2. Explicit user bar-count override
+    if explicit_override and req_bars is not None:
+        return max(4, min(256, req_bars))
+
+    # 3. Explicit prompt duration or explicit bar count (NEVER clobbered by default 8 bars!)
+    if parsed is not None and parsed.has_explicit_duration:
+        if parsed.duration_source == "prompt_duration" and parsed.target_duration_seconds:
+            return compute_bars_for_duration(
+                float(parsed.target_duration_seconds),
+                eff_bpm,
+                eff_time_sig,
+                phrase_unit_bars=4,
+                min_bars=4,
+                max_bars=256,
+            )
+        if parsed.target_bars and int(parsed.target_bars) > 0:
+            return max(4, min(256, int(parsed.target_bars)))
+
+    # 4. Fallback when prompt has no explicit duration
+    if req_bars is None:
+        return None
+    if for_neural_planner:
+        if ("duration_bars" in options or "bars" in options) or req_bars != 8:
+            return max(4, min(256, req_bars))
+        return None
+    return req_bars
+
+
 def build_run_generation_kwargs(
     request: GenerationRequest,
     output_dir: str,
@@ -502,6 +650,13 @@ def build_run_generation_kwargs(
         # Use pre-analyzed genre from JUCE frontend
         genre_override = request.reference_genre
 
+    effective_duration_bars = resolve_effective_duration_bars(
+        request,
+        bpm_override=bpm_override,
+        genre_override=genre_override,
+        for_neural_planner=False,
+    )
+
     kwargs = {
         "prompt": request.prompt,
         "output_dir": output_dir,
@@ -521,7 +676,7 @@ def build_run_generation_kwargs(
         "preset": preset_opt,
         "style_preset": style_preset_opt,
         "production_preset": production_preset_opt,
-        "duration_bars": request.duration_bars,
+        "duration_bars": effective_duration_bars,
         "tension_arc_shape": tension_arc_shape_opt,
         "tension_intensity": tension_intensity_opt,
         "motif_mode": motif_mode_opt,
@@ -661,12 +816,27 @@ class GenerationWorker:
         mode_override = normalize_neural_planner_mode(raw_mode) if raw_mode is not None else None
 
         planner = self._get_neural_planner()
-        # Preserve Gemma 4's multi-section bar count unless user explicitly overrode duration_bars
-        explicit_bars = 0
-        if "duration_bars" in options or "bars" in options:
-            explicit_bars = int(task.request.duration_bars or 0)
-        elif task.request.duration_bars and int(task.request.duration_bars) != 8:
-            explicit_bars = int(task.request.duration_bars)
+        # Preserve Gemma 4's multi-section bar count unless user/prompt requested an explicit duration
+        resolved_bars = resolve_effective_duration_bars(
+            task.request,
+            bpm_override=int(task.request.bpm or task.request.reference_bpm or 0) or None,
+            genre_override=(task.request.genre or task.request.reference_genre or None),
+            for_neural_planner=True,
+        )
+        explicit_bars = int(resolved_bars) if (resolved_bars is not None and resolved_bars >= 4) else 0
+
+        req_dur_sec = task.request.duration_seconds
+        if req_dur_sec is None and options.get("duration_seconds") is not None:
+            try:
+                req_dur_sec = float(options.get("duration_seconds"))  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                req_dur_sec = None
+
+        explicit_flag = bool(
+            task.request.explicit_duration
+            or options.get("explicit_duration")
+            or options.get("duration_override_explicit")
+        )
 
         outcome = planner.plan_score(
             request_id=task.request_id or task.id,
@@ -676,6 +846,8 @@ class GenerationWorker:
             key=task.request.key or task.request.reference_key,
             mode=task.request.mode,
             duration_bars=explicit_bars,
+            duration_seconds=req_dur_sec,
+            explicit_duration=explicit_flag,
             seed=seed,
             mode_override=mode_override,
             progress_callback=progress_cb,

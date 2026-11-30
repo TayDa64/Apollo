@@ -20,7 +20,7 @@ import random
 import os
 import logging
 
-from .prompt_parser import ParsedPrompt
+from .prompt_parser import ParsedPrompt, compute_bars_for_duration
 
 # Conditional import for type checking
 if TYPE_CHECKING:
@@ -753,21 +753,22 @@ class Arranger:
         self,
         target_duration_seconds: Optional[float] = None,
         min_bars: int = 48,   # ~2 minutes at 90 BPM
-        max_bars: int = 128,  # ~4.5 minutes at 90 BPM
+        max_bars: int = 256,  # Full multi-minute songs (4+ min across 4/4, 6/8, 3/4, 12/8)
         config_loader: Optional["ConfigLoader"] = None,
     ):
         """
         Initialize the arranger.
         
         Args:
-            target_duration_seconds: Target song length (None = use DEFAULT_DURATION_SECONDS)
+            target_duration_seconds: Target song length (None = use parsed duration or DEFAULT_DURATION_SECONDS)
             min_bars: Minimum arrangement length in bars
-            max_bars: Maximum arrangement length in bars
+            max_bars: Maximum arrangement length in bars (up to 256)
             config_loader: Optional ConfigLoader for loading YAML templates.
                           If None and USE_CONFIG_DRIVEN is True, a default
                           loader will be created.
         """
-        # Use default duration if not specified
+        # Track whether caller passed an explicit target_duration_seconds override
+        self._explicit_target_duration: Optional[float] = target_duration_seconds
         self.target_duration = target_duration_seconds if target_duration_seconds is not None else self.DEFAULT_DURATION_SECONDS
         self.min_bars = min_bars
         self.max_bars = max_bars
@@ -808,8 +809,22 @@ class Arranger:
 
         time_sig = parsed.time_signature or (4, 4)
 
-        # Adjust template to meet target duration
-        template = self._adjust_to_duration(template, parsed.bpm, time_sig)
+        parsed_dur = getattr(parsed, "target_duration_seconds", None)
+        if self._explicit_target_duration is not None:
+            effective_duration = self._explicit_target_duration
+        elif parsed_dur is not None and float(parsed_dur) > 0:
+            effective_duration = float(parsed_dur)
+        else:
+            effective_duration = self.target_duration
+
+        # Adjust template to meet target bars or target duration
+        template = self._adjust_to_duration(
+            template,
+            parsed.bpm,
+            time_sig,
+            target_bars=self._min_bars_override,
+            effective_duration_seconds=effective_duration,
+        )
         
         # Build sections
         sections = []
@@ -1011,46 +1026,231 @@ class Arranger:
         
         return template
     
+    def _scale_template_to_bars(
+        self,
+        template: List[Tuple[SectionType, int]],
+        target_bars: int,
+        phrase_unit_bars: int = 4,
+    ) -> List[Tuple[SectionType, int]]:
+        """Distribute Intro / Verse / Pre-Chorus / Chorus / Bridge / Outro cleanly to ``target_bars``."""
+        if not template:
+            return [(SectionType.VERSE, max(4, int(target_bars)))]
+
+        target = max(4, min(max(self.max_bars, 256), int(target_bars)))
+        unit = max(1, int(phrase_unit_bars))
+        cur_total = sum(bars for _, bars in template)
+        if cur_total == target:
+            return list(template)
+
+        # Preserve leading INTRO and trailing OUTRO when present
+        has_intro = len(template) > 1 and template[0][0] == SectionType.INTRO
+        has_outro = len(template) > 1 and template[-1][0] == SectionType.OUTRO
+        intro_part: Optional[Tuple[SectionType, int]] = template[0] if has_intro else None
+        outro_part: Optional[Tuple[SectionType, int]] = template[-1] if has_outro else None
+        body: List[Tuple[SectionType, int]] = list(
+            template[1 if has_intro else 0 : (-1 if has_outro else len(template))]
+        )
+        if not body:
+            body = list(template)
+            intro_part = None
+            outro_part = None
+
+        if target > cur_total:
+            assembled: List[Tuple[SectionType, int]] = []
+            if intro_part is not None:
+                intro_bars = 8 if target >= 64 else max(unit, intro_part[1])
+                intro_part = (SectionType.INTRO, intro_bars)
+            if outro_part is not None:
+                outro_bars = 8 if target >= 64 else max(unit, outro_part[1])
+                outro_part = (SectionType.OUTRO, outro_bars)
+
+            expanded_body = list(body)
+
+            # For very long multi-minute arrangements (>128 bars), repeat only the
+            # genre's existing body sections so individual sections stay musical
+            # (8-16 bars) without ever inventing foreign section types.
+            if target > 128 and expanded_body:
+                max_sections = 24
+                body_cycle = list(body)
+                while (
+                    (intro_part[1] if intro_part else 0)
+                    + sum(b for _, b in expanded_body)
+                    + (outro_part[1] if outro_part else 0)
+                    + sum(b for _, b in body_cycle) // max(1, len(body_cycle))
+                    <= target
+                    and len(expanded_body) + (1 if intro_part else 0) + (1 if outro_part else 0) < max_sections
+                ):
+                    added_any = False
+                    for st, b in body_cycle:
+                        cur_sum = (
+                            (intro_part[1] if intro_part else 0)
+                            + sum(x for _, x in expanded_body)
+                            + (outro_part[1] if outro_part else 0)
+                        )
+                        if cur_sum + b <= target and (
+                            len(expanded_body) + (1 if intro_part else 0) + (1 if outro_part else 0) < max_sections
+                        ):
+                            expanded_body.append((st, b))
+                            added_any = True
+                    if not added_any:
+                        break
+
+            # Proportionally scale body sections to fill target - intro - outro on phrase boundaries
+            snap_unit = unit if (target % unit == 0 and target >= unit) else 1
+            bookend_bars = (intro_part[1] if intro_part else 0) + (outro_part[1] if outro_part else 0)
+            body_target = max(snap_unit * len(expanded_body), target - bookend_bars)
+            body_cur = max(1, sum(b for _, b in expanded_body))
+            body_scale = body_target / float(body_cur)
+
+            scaled_body: List[Tuple[SectionType, int]] = []
+            for st, b in expanded_body:
+                raw_b = b * body_scale
+                if snap_unit > 1:
+                    nb = max(snap_unit, int(round(raw_b / snap_unit)) * snap_unit)
+                else:
+                    nb = max(1, int(round(raw_b)))
+                scaled_body.append((st, nb))
+
+            if intro_part is not None:
+                assembled.append(intro_part)
+            assembled.extend(scaled_body)
+            if outro_part is not None:
+                assembled.append(outro_part)
+
+            diff = target - sum(b for _, b in assembled)
+            primary_idx = [
+                i for i, (st, _) in enumerate(assembled)
+                if st in (SectionType.VERSE, SectionType.CHORUS, SectionType.DROP, SectionType.VARIATION)
+            ] or list(range(len(assembled)))
+            secondary_idx = [
+                i for i, (st, _) in enumerate(assembled)
+                if st in (SectionType.BRIDGE, SectionType.BREAKDOWN, SectionType.PRE_CHORUS, SectionType.BUILDUP)
+            ]
+            ordered_idx = primary_idx + secondary_idx + [
+                i for i in range(len(assembled)) if i not in primary_idx and i not in secondary_idx
+            ]
+
+            step = snap_unit if snap_unit > 1 else 1
+            guard = 0
+            while diff != 0 and guard < 512:
+                guard += 1
+                if diff >= step:
+                    idx = ordered_idx[(guard - 1) % len(ordered_idx)]
+                    st, b = assembled[idx]
+                    assembled[idx] = (st, b + step)
+                    diff -= step
+                elif diff <= -step:
+                    shrunk = False
+                    for idx in ordered_idx:
+                        st, b = assembled[idx]
+                        if b - step >= step:
+                            assembled[idx] = (st, b - step)
+                            diff += step
+                            shrunk = True
+                            break
+                    if not shrunk:
+                        break
+                else:
+                    idx = primary_idx[0]
+                    st, b = assembled[idx]
+                    assembled[idx] = (st, max(1, b + diff))
+                    diff = 0
+
+            return assembled
+
+        # Shrinking case (target < cur_total): snap cleanly to phrase boundaries
+        assembled_short: List[Tuple[SectionType, int]] = list(template)
+        snap_unit = unit if (target % unit == 0 and target >= unit) else 1
+        # If template has more sections than target // snap_unit, trim repeated middle sections first
+        while snap_unit > 1 and len(assembled_short) > 1 and len(assembled_short) * snap_unit > target:
+            mid_idx = len(assembled_short) // 2
+            assembled_short.pop(mid_idx)
+
+        cur_short = sum(b for _, b in assembled_short)
+        scale = target / float(max(1, cur_short))
+        adjusted: List[Tuple[SectionType, int]] = []
+        for st, b in assembled_short:
+            raw_b = b * scale
+            if snap_unit > 1:
+                nb = max(snap_unit, int(round(raw_b / snap_unit)) * snap_unit)
+            else:
+                nb = max(1, int(round(raw_b)))
+            adjusted.append((st, nb))
+
+        diff = target - sum(b for _, b in adjusted)
+        step = snap_unit if snap_unit > 1 else 1
+        guard = 0
+        while diff != 0 and guard < 256:
+            guard += 1
+            if diff >= step:
+                idx = max(range(len(adjusted)), key=lambda i: adjusted[i][1])
+                st, b = adjusted[idx]
+                adjusted[idx] = (st, b + step)
+                diff -= step
+            elif diff <= -step:
+                candidates = [i for i, (_, b) in enumerate(adjusted) if b - step >= step]
+                if not candidates:
+                    break
+                idx = max(candidates, key=lambda i: adjusted[i][1])
+                st, b = adjusted[idx]
+                adjusted[idx] = (st, b - step)
+                diff += step
+            else:
+                idx = max(range(len(adjusted)), key=lambda i: adjusted[i][1])
+                st, b = adjusted[idx]
+                adjusted[idx] = (st, max(1, b + diff))
+                diff = 0
+
+        return adjusted
+
     def _adjust_to_duration(
         self,
         template: List[Tuple[SectionType, int]],
         bpm: float,
         time_signature: Tuple[int, int] = (4, 4),
+        *,
+        target_bars: Optional[int] = None,
+        effective_duration_seconds: Optional[float] = None,
     ) -> List[Tuple[SectionType, int]]:
-        """Adjust template bars to meet target duration."""
-        if self.target_duration is None:
-            return template
+        """Adjust template bars to meet exact target_bars or target duration (up to 256 bars)."""
         if self._preserve_template_bars:
             return template
-        
-        # Calculate current duration
-        total_bars = sum(bars for _, bars in template)
-        current_duration = ticks_to_seconds(bars_to_ticks(total_bars, time_signature), bpm)
-        
-        # Scale factor
-        scale = self.target_duration / current_duration
-        
-        # Apply scaling (round to nearest 4 bars)
-        adjusted = []
-        for section_type, bars in template:
-            new_bars = max(4, round(bars * scale / 4) * 4)
-            adjusted.append((section_type, new_bars))
-        
-        # Ensure within limits
-        total = sum(b for _, b in adjusted)
+
+        eff_max_bars = max(self.max_bars, 256)
+
+        # 1. Explicit target_bars takes direct precedence (exact BPM/meter bar count)
+        if target_bars is not None:
+            try:
+                tb = int(target_bars)
+            except (TypeError, ValueError):
+                tb = 0
+            if tb > 0:
+                if sum(b for _, b in template) == tb:
+                    return template
+                return self._scale_template_to_bars(template, min(eff_max_bars, max(4, tb)), phrase_unit_bars=4)
+
+        # 2. Duration-based bar math (time-signature aware across 4/4, 6/8, 3/4, 12/8)
+        dur = effective_duration_seconds if effective_duration_seconds is not None else self.target_duration
+        if dur is None:
+            return template
+
         min_bars_threshold = self.min_bars
         if self._min_bars_override is not None and self._min_bars_override > 0:
             min_bars_threshold = min(min_bars_threshold, self._min_bars_override)
-        if total < min_bars_threshold:
-            # Extend main sections
-            for i, (st, b) in enumerate(adjusted):
-                if st in [SectionType.DROP, SectionType.VERSE, SectionType.CHORUS]:
-                    adjusted[i] = (st, b + 8)
-                    total += 8
-                    if total >= min_bars_threshold:
-                        break
-        
-        return adjusted
+
+        computed_bars = compute_bars_for_duration(
+            float(dur),
+            float(bpm),
+            time_signature,
+            phrase_unit_bars=4,
+            min_bars=4,
+            max_bars=eff_max_bars,
+        )
+        # Honor short explicit durations (e.g. 30s smoke tests) without inflating to min_bars
+        if self._explicit_target_duration is None and computed_bars < min_bars_threshold:
+            computed_bars = min_bars_threshold
+
+        return self._scale_template_to_bars(template, computed_bars, phrase_unit_bars=4)
     
     def _get_section_config(
         self,

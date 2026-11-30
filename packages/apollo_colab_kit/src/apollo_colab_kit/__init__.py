@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from . import genre_packs, prompt_sweep, schemas, verifiers
+from . import genre_mix, genre_packs, prompt_sweep, schemas, verifiers
+from .genre_mix import (
+    GENRE_MIX_SCHEMA_VERSION,
+    GenreMixRecipeV1,
+    GenreMixSlotsV1,
+    compose_genre_mix,
+    validate_genre_mix_recipe,
+)
 from .genre_packs import (
     GenrePackRegistry,
     compile_genre_prompt,
@@ -22,6 +29,12 @@ __all__ = [
     "verifiers",
     "prompt_sweep",
     "genre_packs",
+    "genre_mix",
+    "GENRE_MIX_SCHEMA_VERSION",
+    "GenreMixSlotsV1",
+    "GenreMixRecipeV1",
+    "validate_genre_mix_recipe",
+    "compose_genre_mix",
     "GenrePackRegistry",
     "resolve_genre_pack",
     "list_genre_packs",

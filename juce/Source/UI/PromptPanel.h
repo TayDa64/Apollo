@@ -35,8 +35,22 @@ class PromptPanel  : public juce::Component,
 public:
     static constexpr int kCollapsedWidth = 34;
 
+    // Slice 5B Duration selector preset IDs (bar presets use their bar count directly)
+    static constexpr int kDurationAutoId = 1000;
+    static constexpr int kDuration1MinId = 1060;
+    static constexpr int kDuration2MinId = 1120;
+    static constexpr int kDuration3MinId = 1180;
+    static constexpr int kDuration4MinId = 1240;
+
+    struct ResolvedDuration
+    {
+        int bars = 8;
+        double durationSeconds = 0.0;
+        bool explicitDuration = false;
+    };
+
     //==============================================================================
-    PromptPanel(AppState& state);
+    explicit PromptPanel(AppState& state, const juce::File& threadStoreOverride = {});
     ~PromptPanel() override;
 
     //==============================================================================
@@ -144,12 +158,55 @@ public:
     void prefillComposerForBrowserReference(const juce::String& url, const juce::String& promptSuffix = {});
     SessionContextSnapshot getSessionContext() const { return buildCurrentContextSnapshot(); }
 
-    /** Thread & .mmg persistence control */
+    /** Thread & .mmg / durable local disk (~/.apollo/agent_threads.json) persistence control */
     juce::String getActiveThreadId() const { return activeThreadId; }
     void selectThread(const juce::String& threadId) { switchToThread(threadId); }
     juce::String createOrReuseNewThread();
+    bool renameThread(const juce::String& threadId, const juce::String& newTitle);
     bool deleteCurrentThread();
     void reloadThreadsFromProjectState();
+
+    static juce::File getDefaultThreadStoreFile();
+    static void setDefaultThreadStoreFileForTesting(const juce::File& file);
+    void setThreadStoreFileForTesting(const juce::File& file);
+    juce::File getThreadStoreFile() const { return threadStoreFile; }
+    juce::String saveAgentThreadsToJson() const;
+    juce::var buildAgentThreadsJsonVar() const;
+    bool loadAgentThreadsFromJson(const juce::String& jsonStr, bool persistToDisk = false);
+    bool loadAgentThreadsFromVar(const juce::var& rootVar, bool persistToDisk = false);
+    bool saveThreadsToDisk() const;
+    bool loadThreadsFromDisk();
+
+    /** Slice 5B: Accurate duration / BPM / meter helpers & prompt-duration respect */
+    static int computeBarsFromDuration(double seconds,
+                                       double bpm,
+                                       int timeSigNum = 4,
+                                       int timeSigDen = 4,
+                                       int phraseUnit = 4,
+                                       int minBars = 4,
+                                       int maxBars = 256);
+    static double extractRequestedDurationSeconds(const juce::String& prompt);
+    static int extractRequestedBars(const juce::String& prompt);
+    static int extractPromptBpm(const juce::String& prompt, int fallbackBpm);
+    static std::pair<int, int> extractPromptTimeSignature(const juce::String& prompt,
+                                                          const juce::String& genre = {});
+    ResolvedDuration resolveDurationForPrompt(const juce::String& prompt) const;
+    int getSelectedDurationPresetId() const { return barsPillCombo.getSelectedId(); }
+    void selectDurationPresetForTesting(int presetId);
+    double getLastResolvedDurationSeconds() const { return lastResolvedDurationSeconds; }
+    bool wasLastDurationExplicit() const { return lastExplicitDuration; }
+
+    /** Slice 5B: Compact Vocal Pocket mode & additive bridge helpers */
+    bool isVocalPocketEnabled() const { return vocalPocketEnabled; }
+    void setVocalPocketEnabled(bool enabled);
+    juce::var requestComposeGenreMix(const GenreMixRecipeSpec& recipe,
+                                     AgentBridgeClient::ResponseCallback onResponse = {});
+    juce::var requestOrchestrateVocalOverdub(const VocalOverdubRequestSpec& request,
+                                             AgentBridgeClient::ResponseCallback onResponse = {});
+    juce::var syncThreadsToBridge(const juce::String& storagePath = {},
+                                  AgentBridgeClient::ResponseCallback onResponse = {});
+    juce::var syncThreadsFromBridge(const juce::String& storagePath = {},
+                                    AgentBridgeClient::ResponseCallback onResponse = {});
 
     /** Push a live streaming chunk into the active chat card */
     void appendAgentStreamChunk(const AgentStreamChunk& chunk);
@@ -276,6 +333,10 @@ private:
     void clearChatThread();
     void switchToThread(const juce::String& threadId);
     void renderPersistedThread(const juce::String& threadId);
+    void persistThreadsAfterMutation();
+    void syncDurationControlsFromBars(int bars);
+    double getPresetDurationSeconds(int presetId) const;
+    void applySelectedDurationPreset(int presetId);
     void applyStreamChunkOnMessageThread(const AgentStreamChunk& chunk);
     void applyAgentReplyOnMessageThread(const AgentChatReply& reply);
     void layoutChatCards(bool scrollToBottom = false);
@@ -329,6 +390,18 @@ private:
     juce::StringArray cancelledStreamRequestIds;
     bool isAgentStreaming = false;
     SessionContextSnapshot sessionContext;
+
+    // Durable local thread store (~/.apollo/agent_threads.json)
+    juce::File threadStoreFile;
+    bool threadStoreDirty = false;
+    bool threadsLoadedFromProjectFile = false;
+
+    // Slice 5B duration & vocal pocket state
+    bool durationExplicitlySelected = false;
+    double selectedDurationSeconds = 0.0;
+    double lastResolvedDurationSeconds = 0.0;
+    bool lastExplicitDuration = false;
+    bool vocalPocketEnabled = false;
 
     // Toggleable auto-attached Session Context chip
     juce::TextButton contextChipButton;

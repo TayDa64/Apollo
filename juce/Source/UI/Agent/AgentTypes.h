@@ -110,6 +110,8 @@ struct SessionContextSnapshot
     juce::String key;
     juce::String genre;
     int bars = 8;
+    double durationSeconds = 0.0;
+    bool vocalPocket = false;
     int numTakes = 1;
     juce::StringArray trackNames;
     juce::String selectedClip;
@@ -127,6 +129,10 @@ struct SessionContextSnapshot
         obj->setProperty("key", key);
         obj->setProperty("genre", genre);
         obj->setProperty("bars", bars);
+        if (durationSeconds > 0.0)
+            obj->setProperty("duration_seconds", durationSeconds);
+        if (vocalPocket)
+            obj->setProperty("vocal_pocket", true);
         obj->setProperty("num_takes", numTakes);
         obj->setProperty("selected_clip", selectedClip);
         obj->setProperty("active_browser_url", activeBrowserUrl);
@@ -163,6 +169,8 @@ struct SessionContextSnapshot
             parts.add("Clip: " + selectedClip.substring(0, 16));
         if (activeBrowserUrl.isNotEmpty())
             parts.add("Web");
+        if (vocalPocket)
+            parts.add("Vocal Pocket");
 
         if (parts.isEmpty())
             return "Context: Attached (Session)";
@@ -930,6 +938,152 @@ struct ProducerFeedbackPayload
             obj->setProperty("verifier_reward", verifierReward);
         if (providerTag.isNotEmpty())
             obj->setProperty("provider_tag", providerTag);
+        return juce::var(obj.get());
+    }
+};
+
+//==============================================================================
+// Slice 5B: Role-Slot Genre Mix (genre_mix_v1) & Vocal Overdub Contracts
+//==============================================================================
+struct GenreMixSlotsSpec
+{
+    juce::String rhythm;
+    juce::String harmony;
+    juce::String bass;
+    juce::String lead;
+    juce::String form;
+    juce::String mixTargets;
+
+    bool isEmpty() const
+    {
+        return rhythm.isEmpty() && harmony.isEmpty() && bass.isEmpty()
+            && lead.isEmpty() && form.isEmpty() && mixTargets.isEmpty();
+    }
+
+    juce::var toVar() const
+    {
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        if (rhythm.isNotEmpty())
+            obj->setProperty("rhythm", rhythm);
+        if (harmony.isNotEmpty())
+            obj->setProperty("harmony", harmony);
+        if (bass.isNotEmpty())
+            obj->setProperty("bass", bass);
+        if (lead.isNotEmpty())
+            obj->setProperty("lead", lead);
+        if (form.isNotEmpty())
+            obj->setProperty("form", form);
+        if (mixTargets.isNotEmpty())
+            obj->setProperty("mix_targets", mixTargets);
+        return juce::var(obj.get());
+    }
+};
+
+struct GenreMixRecipeSpec
+{
+    juce::String baseGenre;
+    GenreMixSlotsSpec slots;
+    std::vector<std::pair<juce::String, double>> blendWeights;
+    juce::String displayName;
+    juce::String mixId;
+
+    juce::var toVar(int protocolSchemaVersion = 1) const
+    {
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        obj->setProperty("schema_version", protocolSchemaVersion);
+        obj->setProperty("base_genre", baseGenre);
+        if (!slots.isEmpty())
+            obj->setProperty("slots", slots.toVar());
+        if (!blendWeights.empty())
+        {
+            juce::DynamicObject::Ptr weightsObj = new juce::DynamicObject();
+            for (const auto& kv : blendWeights)
+            {
+                if (kv.first.isNotEmpty())
+                    weightsObj->setProperty(kv.first, kv.second);
+            }
+            obj->setProperty("blend_weights", juce::var(weightsObj.get()));
+        }
+        if (displayName.isNotEmpty())
+            obj->setProperty("display_name", displayName);
+        if (mixId.isNotEmpty())
+            obj->setProperty("mix_id", mixId);
+        return juce::var(obj.get());
+    }
+};
+
+struct VocalPocketOptionsSpec
+{
+    bool enabled = true;
+    bool carveLeadInVocalBars = true;
+    double leadVelocityScale = 0.55;
+    double midDensityCap = 0.45;
+    bool callResponseInGaps = true;
+    int vocalRegisterMinMidi = 55;
+    int vocalRegisterMaxMidi = 79;
+    juce::String keyHint;
+    double targetHeadroomDb = -6.0;
+
+    juce::var toVar() const
+    {
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        obj->setProperty("enabled", enabled);
+        obj->setProperty("carve_lead_in_vocal_bars", carveLeadInVocalBars);
+        obj->setProperty("lead_velocity_scale", leadVelocityScale);
+        obj->setProperty("mid_density_cap", midDensityCap);
+        obj->setProperty("call_response_in_gaps", callResponseInGaps);
+        juce::Array<juce::var> reg;
+        reg.add(vocalRegisterMinMidi);
+        reg.add(vocalRegisterMaxMidi);
+        obj->setProperty("vocal_register_midi", reg);
+        if (keyHint.isNotEmpty())
+            obj->setProperty("key_hint", keyHint);
+        obj->setProperty("target_headroom_db", targetHeadroomDb);
+        return juce::var(obj.get());
+    }
+};
+
+struct VocalOverdubRequestSpec
+{
+    juce::String wavPath;
+    juce::String genreId;
+    double bpm = 0.0;
+    int timeSigNum = 4;
+    int timeSigDen = 4;
+    int totalBars = 0;
+    juce::var scorePlan;
+    juce::var dawState;
+    bool useDetailedVocalPocket = false;
+    bool vocalPocketEnabled = true;
+    VocalPocketOptionsSpec vocalPocket;
+
+    juce::var toVar(int protocolSchemaVersion = 1) const
+    {
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        obj->setProperty("schema_version", protocolSchemaVersion);
+        if (wavPath.isNotEmpty())
+            obj->setProperty("wav_path", wavPath);
+        if (genreId.isNotEmpty())
+            obj->setProperty("genre_id", genreId);
+        if (bpm > 0.0)
+            obj->setProperty("bpm", bpm);
+        if (timeSigNum > 0 && timeSigDen > 0)
+        {
+            juce::Array<juce::var> ts;
+            ts.add(timeSigNum);
+            ts.add(timeSigDen);
+            obj->setProperty("time_signature", ts);
+        }
+        if (totalBars > 0)
+            obj->setProperty("total_bars", totalBars);
+        if (scorePlan.isObject())
+            obj->setProperty("score_plan", scorePlan);
+        if (dawState.isObject())
+            obj->setProperty("daw_state", dawState);
+        if (useDetailedVocalPocket)
+            obj->setProperty("vocal_pocket", vocalPocket.toVar());
+        else
+            obj->setProperty("vocal_pocket", vocalPocketEnabled);
         return juce::var(obj.get());
     }
 };
