@@ -134,7 +134,7 @@ SAMPLE_DAW_STATE: Dict[str, Any] = {
 # =============================================================================
 
 def test_validate_all_15_supported_daw_tools_and_wire_shape(tmp_path: Path):
-    assert len(DAW_TOOL_SPECS) == 16  # 15 Slice 2 DAW tools + Slice 3.5 sandbox_exec
+    assert len(DAW_TOOL_SPECS) == 19  # 15 Slice 2 DAW tools + Slice 3.5 sandbox_exec + 3 Slice 5A ScorePlan/Verifier/Regenerate tools
     store = AgentSettingsStore(storage_path=tmp_path / "settings.json")
 
     raw_actions = [

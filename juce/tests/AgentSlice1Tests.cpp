@@ -22,6 +22,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_osc/juce_osc.h>
 #include "Application/AppState.h"
+#include "Communication/AgentBridgeClient.h"
 #include "Communication/Messages.h"
 #include "Communication/OSCBridge.h"
 #include "Project/ProjectState.h"
@@ -2886,6 +2887,409 @@ void testSlice35UnkernelSandboxBridgeAndGuardrails()
 
     tempRoot.deleteRecursively();
 }
+
+void testSlice5ARsiProposalCardAndFeedbackContracts()
+{
+    std::cout << "[TEST] Slice 5A VerifierDiagnostic badge, GEPA Proposal Diff Card & kept/undone RSI feedback..." << std::endl;
+
+    // 1. AgentBridgeClient JSON-RPC 2.0 envelope & parameter contracts (all 6 additive rsi/* methods)
+    {
+        struct CapturedRpc
+        {
+            juce::String method;
+            juce::var envelope;
+        };
+        std::vector<CapturedRpc> calls;
+
+        AgentBridgeClient client("http://127.0.0.1:8765");
+        client.setTransport([&calls](const juce::String& method,
+                                     const juce::var& envelope,
+                                     AgentBridgeClient::ResponseCallback cb) {
+            calls.push_back({ method, envelope });
+            if (cb)
+            {
+                AgentBridgeClient::RpcResponse r;
+                r.ok = true;
+                r.method = method;
+                r.requestId = envelope.getProperty("id", "").toString();
+                r.result = juce::JSON::parse(R"({"schema_version":1,"status":"ok"})");
+                cb(r);
+            }
+        });
+
+        ProducerFeedbackPayload fb;
+        fb.sessionId = "sess_5a";
+        fb.genreId = "tezeta_6_8";
+        fb.signalType = "kept";
+        fb.binaryLabel = 1;
+        fb.dwellSeconds = 72.5;
+        fb.verifierReward = 0.91;
+        fb.providerTag = "apollo_local";
+
+        client.recordRsiFeedback(fb);
+        client.listRsiProposals("g_funk", "pending");
+        client.generateRsiProposals("g_funk", 5, 2);
+        client.approveRsiProposal("prop_001");
+        client.rejectRsiProposal("prop_002", "too much swing");
+        client.rollbackGenrePack("g_funk", "1.0.0");
+
+        EXPECT(calls.size() == 6);
+        EXPECT(calls[0].method == "rsi/record_feedback");
+        EXPECT(calls[1].method == "rsi/list_proposals");
+        EXPECT(calls[2].method == "rsi/generate_proposals");
+        EXPECT(calls[3].method == "rsi/approve_proposal");
+        EXPECT(calls[4].method == "rsi/reject_proposal");
+        EXPECT(calls[5].method == "rsi/rollback_pack");
+
+        for (const auto& c : calls)
+        {
+            auto* env = c.envelope.getDynamicObject();
+            EXPECT(env != nullptr);
+            EXPECT(env->getProperty("jsonrpc").toString() == "2.0");
+            EXPECT(env->getProperty("method").toString() == c.method);
+            EXPECT(env->getProperty("id").toString().isNotEmpty());
+            auto* p = env->getProperty("params").getDynamicObject();
+            EXPECT(p != nullptr);
+            EXPECT((int)p->getProperty("schema_version") == SCHEMA_VERSION);
+        }
+
+        auto* fbParams = calls[0].envelope.getProperty("params", {}).getDynamicObject();
+        EXPECT(fbParams->getProperty("session_id").toString() == "sess_5a");
+        EXPECT(fbParams->getProperty("genre_id").toString() == "tezeta_6_8");
+        EXPECT(fbParams->getProperty("signal_type").toString() == "kept");
+        EXPECT((int)fbParams->getProperty("binary_label") == 1);
+        EXPECT(std::abs((double)fbParams->getProperty("dwell_seconds") - 72.5) < 0.01);
+        EXPECT(std::abs((double)fbParams->getProperty("verifier_reward") - 0.91) < 0.001);
+        EXPECT(fbParams->getProperty("provider_tag").toString() == "apollo_local");
+
+        auto* genParams = calls[2].envelope.getProperty("params", {}).getDynamicObject();
+        EXPECT(genParams->getProperty("genre_id").toString() == "g_funk");
+        EXPECT((int)genParams->getProperty("min_signals") == 5);
+        EXPECT((int)genParams->getProperty("min_sessions") == 2);
+
+        auto* appParams = calls[3].envelope.getProperty("params", {}).getDynamicObject();
+        EXPECT(appParams->getProperty("proposal_id").toString() == "prop_001");
+
+        auto* rejParams = calls[4].envelope.getProperty("params", {}).getDynamicObject();
+        EXPECT(rejParams->getProperty("proposal_id").toString() == "prop_002");
+        EXPECT(rejParams->getProperty("reason").toString() == "too much swing");
+
+        auto* rbParams = calls[5].envelope.getProperty("params", {}).getDynamicObject();
+        EXPECT(rbParams->getProperty("genre_id").toString() == "g_funk");
+        EXPECT(rbParams->getProperty("target_version").toString() == "1.0.0");
+    }
+
+    // 2. VerifierDiagnostic badge formatting, Repair visibility & 1-click Repair dispatch
+    {
+        AppState appState;
+        appState.applyGenerationParameters(104, "tezeta_6_8");
+        PromptPanel panel(appState);
+        panel.setSize(360, 720);
+
+        struct DiagProbeListener : public PromptPanel::Listener
+        {
+            int repairCount = 0;
+            VerifierDiagnosticInfo lastDiag;
+            int feedbackCount = 0;
+            std::vector<ProducerFeedbackPayload> feedbacks;
+            int proposalActionCount = 0;
+            juce::String lastProposalMethod;
+            juce::String lastProposalId;
+            juce::String lastProposalGenre;
+
+            void generateRequested(const juce::String&) override {}
+            void cancelRequested() override {}
+            void analyzeFileRequested(const juce::File&) override {}
+            void analyzeUrlRequested(const juce::String&) override {}
+
+            void agentDiagnosticRepairRequested(const VerifierDiagnosticInfo& diag) override
+            {
+                ++repairCount;
+                lastDiag = diag;
+            }
+            void agentRsiFeedbackEmitted(const ProducerFeedbackPayload& fb) override
+            {
+                ++feedbackCount;
+                feedbacks.push_back(fb);
+            }
+            void agentRsiProposalActionDispatched(const juce::String& method,
+                                                  const juce::String& proposalId,
+                                                  const juce::String& genreId) override
+            {
+                ++proposalActionCount;
+                lastProposalMethod = method;
+                lastProposalId = proposalId;
+                lastProposalGenre = genreId;
+            }
+        } listener;
+        panel.addListener(&listener);
+
+        // Passing diagnostic -> [Genre OK | Score 0.89], Repair button HIDDEN
+        const juce::String okReplyJson = R"json({
+            "request_id": "req-diag-ok",
+            "thread_id": "default",
+            "provider_id": "gemini_cli",
+            "provider_name": "Gemini ACP",
+            "reply_text": "Tezeta 6/8 plan passed all hard gates.",
+            "suggested_prompt": "ethiopian tezeta 6/8 at 104 bpm",
+            "suggested_genre": "tezeta_6_8",
+            "verifier_diagnostic": {
+                "schema_version": "apollo_diag_v1",
+                "genre_id": "tezeta_6_8",
+                "genre_pack_resolved": true,
+                "hard_gate_passed": true,
+                "composite_reward": 0.89,
+                "faults": [],
+                "repair_hints": []
+            },
+            "status": "ok"
+        })json";
+        auto okReply = AgentChatReply::fromJson(okReplyJson);
+        EXPECT(okReply.hasVerifierDiagnostic);
+        EXPECT(okReply.verifierDiagnostic.hardGatePassed);
+        EXPECT(!okReply.verifierDiagnostic.needsRepair());
+        EXPECT(okReply.verifierDiagnostic.formatCompactBadge() == "[Genre OK | Score 0.89]");
+
+        panel.appendAgentReply(okReply);
+        EXPECT(panel.getLastCardDiagnosticBadgeText() == "[Genre OK | Score 0.89]");
+        EXPECT(!panel.isLastCardRepairButtonVisible());
+
+        // Hard-gate failed diagnostic -> [Gate Fail | Score 0.21], Repair button VISIBLE
+        const juce::String failReplyJson = R"json({
+            "request_id": "req-diag-fail",
+            "thread_id": "default",
+            "provider_id": "apollo_local",
+            "provider_name": "Apollo Local",
+            "reply_text": "Draft has a forbidden instrument fault.",
+            "suggested_genre": "tezeta_6_8",
+            "verifier_diagnostic": {
+                "schema_version": "apollo_diag_v1",
+                "genre_id": "tezeta_6_8",
+                "genre_pack_resolved": true,
+                "hard_gate_passed": false,
+                "composite_reward": 0.21,
+                "faults": [
+                    {
+                        "gate_id": "forbidden_instrument",
+                        "severity": "error",
+                        "message": "808_distorted forbidden in tezeta_6_8",
+                        "bar_indices": [1, 2],
+                        "track_role": "bass",
+                        "suggested_repair_tool": "regenerate_section"
+                    }
+                ],
+                "repair_hints": ["Replace 808_distorted with upright_bass"]
+            },
+            "status": "ok"
+        })json";
+        auto failReply = AgentChatReply::fromJson(failReplyJson);
+        EXPECT(failReply.hasVerifierDiagnostic);
+        EXPECT(!failReply.verifierDiagnostic.hardGatePassed);
+        EXPECT(failReply.verifierDiagnostic.needsRepair());
+        EXPECT(failReply.verifierDiagnostic.formatCompactBadge() == "[Gate Fail | Score 0.21]");
+
+        panel.appendAgentReply(failReply);
+        EXPECT(panel.getLastCardDiagnosticBadgeText() == "[Gate Fail | Score 0.21]");
+        EXPECT(panel.isLastCardRepairButtonVisible());
+
+        panel.triggerLastCardRepairAction();
+        EXPECT(listener.repairCount == 1);
+        EXPECT(listener.lastDiag.genreId == "tezeta_6_8");
+        EXPECT(listener.lastDiag.faults.size() == 1);
+        EXPECT(panel.getPromptText().contains("808_distorted"));
+
+        // GenerationResult additive verifier_diagnostic card
+        const juce::String genResJson = R"json({
+            "task_id": "task_5a",
+            "request_id": "req_5a",
+            "success": true,
+            "metadata": {"bpm": 92, "key": "A", "genre": "g_funk"},
+            "verifier_diagnostic": {
+                "schema_version": "apollo_diag_v1",
+                "genre_id": "g_funk",
+                "genre_pack_resolved": true,
+                "hard_gate_passed": true,
+                "composite_reward": 0.74,
+                "faults": [{"gate_id": "swing_target", "severity": "warning", "message": "swing below 0.14"}]
+            }
+        })json";
+        auto genRes = GenerationResult::fromJson(genResJson);
+        EXPECT(genRes.hasVerifierDiagnostic);
+        panel.appendGenerationDiagnosticCard(genRes);
+        EXPECT(panel.getLastCardDiagnosticBadgeText() == "[Genre Warn | Score 0.74]");
+        EXPECT(panel.isLastCardRepairButtonVisible());
+
+        // 3. Human-Gated GenrePack Proposal Diff Card + ZERO silent auto-approval + Approve/Reject/Rollback
+        std::vector<std::pair<juce::String, juce::var>> rpcLog;
+        const juce::String listResponseJson = R"json({
+            "schema_version": 1,
+            "status": "ok",
+            "count": 1,
+            "proposals": [
+                {
+                    "proposal_id": "prop_gfunk_001",
+                    "genre_id": "g_funk",
+                    "base_version": "1.0.0",
+                    "proposed_version": "1.0.1",
+                    "status": "pending",
+                    "created_utc": "2026-11-30T14:00:00Z",
+                    "signal_count": 6,
+                    "session_count": 2,
+                    "summary": "Increase laid-back swing pocket from 6 kept sessions.",
+                    "diff_lines": [
+                        "rhythm.swing_range: [0.14, 0.22] -> [0.16, 0.24]",
+                        "verifiers.soft_targets.bkas: [0.72, 0.84, 0.95] -> [0.75, 0.86, 0.96]"
+                    ],
+                    "pareto_scores": {
+                        "genre_adherence": 0.91,
+                        "producer_keep_rate": 0.85,
+                        "diversity_entropy": 0.78,
+                        "pareto_dominates": true,
+                        "zero_regression": true
+                    },
+                    "negative_pattern_notes": ["Avoid rigid 0.00 straight quantize on clap"],
+                    "requires_human_approval": true
+                }
+            ]
+        })json";
+
+        panel.getRsiBridgeClient().setTransport([&rpcLog, listResponseJson](const juce::String& method,
+                                                                            const juce::var& envelope,
+                                                                            AgentBridgeClient::ResponseCallback cb) {
+            rpcLog.emplace_back(method, envelope);
+            if (cb)
+            {
+                AgentBridgeClient::RpcResponse r;
+                r.ok = true;
+                r.method = method;
+                r.requestId = envelope.getProperty("id", "").toString();
+                if (method == "rsi/list_proposals")
+                    r.result = juce::JSON::parse(listResponseJson);
+                else
+                    r.result = juce::JSON::parse(R"({"schema_version":1,"status":"ok"})");
+                cb(r);
+            }
+        });
+
+        // Even in AgencyMode::Auto, proposals MUST NEVER auto-approve!
+        panel.setAgencyMode(AgencyMode::Auto, true);
+        panel.refreshRsiProposals("g_funk", "pending");
+        EXPECT(panel.getRsiProposalCardCount() == 1);
+        EXPECT(panel.getLastProposalCardStatus() == "pending");
+        EXPECT(panel.getLastProposalCardGenreId() == "g_funk");
+        EXPECT(panel.getLastCardHeaderText().contains("g_funk"));
+        EXPECT(panel.getLastCardHeaderText().contains("1.0.0 -> 1.0.1"));
+        EXPECT(panel.getLastCardBodyText().contains("6 signals across 2 sessions"));
+        EXPECT(panel.getLastProposalCardParetoSummary().contains("Adherence 0.91"));
+        EXPECT(panel.getLastProposalCardParetoSummary().contains("Keep 0.85"));
+        EXPECT(panel.getLastProposalCardParetoSummary().contains("Diversity 0.78"));
+        const auto diffs = panel.getLastProposalCardDiffLines();
+        EXPECT(diffs.size() == 2);
+        EXPECT(diffs[0] == "rhythm.swing_range: [0.14, 0.22] -> [0.16, 0.24]");
+        EXPECT(panel.getLastCardPrimaryActionLabel() == "Approve & Promote");
+        EXPECT(panel.getLastCardSecondaryActionLabel() == "Reject");
+        EXPECT(panel.getLastCardTertiaryActionLabel() == "Rollback");
+        EXPECT(rpcLog.size() == 1); // Only rsi/list_proposals, ZERO silent approve!
+
+        // Deduplication check: refreshing same proposal updates in place without duplicate card
+        panel.updateRsiProposalsFromJson(listResponseJson);
+        EXPECT(panel.getRsiProposalCardCount() == 1);
+
+        // Explicit human [Approve & Promote]
+        panel.triggerLastCardPrimaryAction();
+        EXPECT(panel.getLastProposalCardStatus() == "approved");
+        EXPECT(listener.lastProposalMethod == "rsi/approve_proposal");
+        EXPECT(listener.lastProposalId == "prop_gfunk_001");
+        EXPECT(rpcLog.back().first == "rsi/approve_proposal");
+        EXPECT(rpcLog.back().second.getProperty("params", {}).getProperty("proposal_id", "").toString() == "prop_gfunk_001");
+
+        // Explicit human [Rollback]
+        panel.triggerLastCardTertiaryAction();
+        EXPECT(panel.getLastProposalCardStatus() == "rolled_back");
+        EXPECT(listener.lastProposalMethod == "rsi/rollback_pack");
+        EXPECT(rpcLog.back().first == "rsi/rollback_pack");
+        EXPECT(rpcLog.back().second.getProperty("params", {}).getProperty("genre_id", "").toString() == "g_funk");
+        EXPECT(rpcLog.back().second.getProperty("params", {}).getProperty("target_version", "").toString() == "1.0.0");
+
+        // Second proposal -> explicit human [Reject]
+        RsiProposalCardData prop2;
+        prop2.proposalId = "prop_trap_002";
+        prop2.genreId = "dark_trap";
+        prop2.baseVersion = "1.0.0";
+        prop2.proposedVersion = "1.0.1";
+        prop2.signalCount = 5;
+        prop2.sessionCount = 2;
+        panel.appendRsiProposalCard(prop2);
+        EXPECT(panel.getRsiProposalCardCount() == 2);
+        EXPECT(panel.getLastProposalCardStatus() == "pending");
+        panel.triggerLastCardSecondaryAction();
+        EXPECT(panel.getLastProposalCardStatus() == "rejected");
+        EXPECT(listener.lastProposalMethod == "rsi/reject_proposal");
+        EXPECT(rpcLog.back().first == "rsi/reject_proposal");
+        EXPECT(rpcLog.back().second.getProperty("params", {}).getProperty("proposal_id", "").toString() == "prop_trap_002");
+
+        // 4. Non-blocking kept / undone feedback emission from AgentActionCard clicks
+        panel.setAgencyMode(AgencyMode::OneClick, true);
+        AgentChatReply dawReply;
+        dawReply.requestId = "req-daw-fb";
+        dawReply.threadId = panel.getActiveThreadId();
+        dawReply.providerId = "gemini_cli";
+        dawReply.providerName = "Gemini ACP";
+        dawReply.replyText = "Adjusted BPM to 94 for G-Funk pocket.";
+        dawReply.suggestedGenre = "g_funk";
+        dawReply.hasVerifierDiagnostic = true;
+        dawReply.verifierDiagnostic.genreId = "g_funk";
+        dawReply.verifierDiagnostic.hardGatePassed = true;
+        dawReply.verifierDiagnostic.compositeReward = 0.88;
+        DawActionSpec act;
+        act.actionId = "act_bpm_94";
+        act.toolName = "set_bpm";
+        act.category = "transport";
+        act.summary = "Set BPM to 94";
+        act.params = juce::JSON::parse(R"({"bpm":94})");
+        dawReply.dawActions.push_back(act);
+
+        const size_t rpcCountBeforeAction = rpcLog.size();
+        panel.appendAgentReply(dawReply);
+
+        // User accepts/applies action card -> emits kept (+1)
+        panel.triggerLastCardPrimaryAction();
+        EXPECT(rpcLog.size() == rpcCountBeforeAction + 1);
+        EXPECT(rpcLog.back().first == "rsi/record_feedback");
+        {
+            auto* p = rpcLog.back().second.getProperty("params", {}).getDynamicObject();
+            EXPECT(p != nullptr);
+            EXPECT((int)p->getProperty("schema_version") == SCHEMA_VERSION);
+            EXPECT(p->getProperty("signal_type").toString() == "kept");
+            EXPECT((int)p->getProperty("binary_label") == 1);
+            EXPECT(p->getProperty("genre_id").toString() == "g_funk");
+            EXPECT(p->getProperty("provider_tag").toString() == "gemini_cli");
+            EXPECT(std::abs((double)p->getProperty("verifier_reward") - 0.88) < 0.001);
+        }
+
+        // User clicks Undo on action card -> emits undone (-1)
+        panel.triggerLastCardSecondaryAction();
+        EXPECT(rpcLog.size() == rpcCountBeforeAction + 2);
+        EXPECT(rpcLog.back().first == "rsi/record_feedback");
+        {
+            auto* p = rpcLog.back().second.getProperty("params", {}).getDynamicObject();
+            EXPECT(p != nullptr);
+            EXPECT((int)p->getProperty("schema_version") == SCHEMA_VERSION);
+            EXPECT(p->getProperty("signal_type").toString() == "undone");
+            EXPECT((int)p->getProperty("binary_label") == -1);
+            EXPECT(p->getProperty("genre_id").toString() == "g_funk");
+        }
+        EXPECT(listener.feedbackCount == 2);
+
+        // Offline non-blocking safety: clearing custom transport with network disabled never hangs
+        panel.getRsiBridgeClient().setTransport({});
+        panel.getRsiBridgeClient().setNetworkEnabled(false);
+        panel.emitActionCardFeedback("kept", 1, "g_funk", "apollo_local", 0.90, 65.0);
+        EXPECT(listener.feedbackCount == 3);
+
+        panel.removeListener(&listener);
+    }
+}
 } // namespace
 
 int main()
@@ -2906,6 +3310,7 @@ int main()
     testSlice2DawToolExecutorAndUndoBatch();
     testSlice3BrowserStateBridgesAndSandboxContract();
     testSlice35UnkernelSandboxBridgeAndGuardrails();
+    testSlice5ARsiProposalCardAndFeedbackContracts();
 
     if (gFailures == 0)
     {

@@ -172,6 +172,8 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/Audio/MixerGraph.h
 
     # Communication with Python backend
+    Source/Communication/AgentBridgeClient.cpp
+    Source/Communication/AgentBridgeClient.h
     Source/Communication/OSCBridge.cpp
     Source/Communication/OSCBridge.h
     Source/Communication/Messages.h
@@ -743,6 +745,8 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/Project/AgentThreadState.h
     Source/Project/DawToolExecutor.cpp
     Source/Project/DawToolExecutor.h
+    Source/Communication/AgentBridgeClient.cpp
+    Source/Communication/AgentBridgeClient.h
     Source/Communication/Messages.h
     Source/Communication/OSCBridge.cpp
     Source/Communication/OSCBridge.h

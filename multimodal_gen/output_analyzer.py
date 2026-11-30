@@ -21,7 +21,7 @@ Architecture:
 import logging
 import numpy as np
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,10 @@ except ImportError:
     HAS_SCIPY = False
 
 from .utils import SAMPLE_RATE
+from .genre_pack_adapter import (
+    get_runtime_spec as _get_genre_pack_runtime_spec,
+    is_rock_family_genre as _is_rock_family_genre,
+)
 
 
 # =============================================================================
@@ -316,6 +320,8 @@ class SpectralFeatures:
     rms_max: float = 0.0
     dynamic_range_db: float = 0.0
     sub_bass_energy_ratio: float = 0.0
+    integrated_lufs: Optional[float] = None
+    silence_ratio: Optional[float] = None
 
 
 @dataclass
@@ -378,6 +384,7 @@ class OutputAnalysisReport:
     corrections: List[CorrectionSuggestion] = field(default_factory=list)
     passed: bool = False
     analysis_error: str = ""
+    genre_pack_mix_audit: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to dictionary for render report / JSON-RPC."""
@@ -388,7 +395,7 @@ class OutputAnalysisReport:
             "passed": self.passed,
         }
         if self.spectral:
-            result["spectral"] = {
+            spectral_dict: Dict[str, Any] = {
                 "centroid_hz": round(self.spectral.centroid_hz, 1),
                 "rolloff_hz": round(self.spectral.rolloff_hz, 1),
                 "bandwidth_hz": round(self.spectral.bandwidth_hz, 1),
@@ -399,6 +406,15 @@ class OutputAnalysisReport:
                 ),
                 "mfcc_variance": round(self.spectral.mfcc_variance, 2),
             }
+            if self.spectral.integrated_lufs is not None:
+                spectral_dict["integrated_lufs"] = round(
+                    float(self.spectral.integrated_lufs), 2
+                )
+            if self.spectral.silence_ratio is not None:
+                spectral_dict["silence_ratio"] = round(
+                    float(self.spectral.silence_ratio), 4
+                )
+            result["spectral"] = spectral_dict
         if self.drums:
             result["drums"] = {
                 "drums_present": self.drums.drums_present,
@@ -440,6 +456,8 @@ class OutputAnalysisReport:
             ]
         if self.analysis_error:
             result["analysis_error"] = self.analysis_error
+        if self.genre_pack_mix_audit is not None:
+            result["genre_pack_mix_audit"] = dict(self.genre_pack_mix_audit)
         return result
 
 
@@ -505,9 +523,43 @@ class OutputSpectralAnalyzer:
                 20.0 * np.log10(np.max(rms_nonzero) / np.min(rms_nonzero))
             )
 
+        # Silence ratio: fraction of frames below -60 dBFS (RMS < 1e-3)
+        if len(rms) > 0:
+            features.silence_ratio = float(np.mean(rms < 1e-3))
+        else:
+            features.silence_ratio = 1.0
+
+        # Integrated loudness estimate (ITU-R BS.1770 K-weighted approximation in LUFS)
+        audio_f64 = np.asarray(audio, dtype=np.float64)
+        audio_energy = float(np.sum(audio_f64 ** 2))
+        if audio_energy > 1e-12 and len(audio_f64) > 0:
+            weighted: np.ndarray = audio_f64
+            if HAS_SCIPY and sr > 1000:
+                try:
+                    nyq = sr / 2.0
+                    hp_b, hp_a = cast(
+                        Tuple[Any, Any],
+                        scipy_signal.butter(
+                            2, min(0.99, 38.0 / nyq), btype="high", output="ba"
+                        ),
+                    )
+                    filtered = scipy_signal.lfilter(hp_b, hp_a, weighted)
+                    if isinstance(filtered, tuple):
+                        filtered = filtered[0]
+                    weighted = np.asarray(filtered, dtype=np.float64)
+                except Exception:
+                    weighted = audio_f64
+            mean_sq = float(np.mean(weighted ** 2))
+            if mean_sq > 1e-12:
+                est_lufs = -0.691 + 10.0 * float(np.log10(mean_sq))
+                features.integrated_lufs = float(np.clip(est_lufs, -70.0, 0.0))
+            else:
+                features.integrated_lufs = -70.0
+        else:
+            features.integrated_lufs = -70.0
+
         # Sub-bass / 808 energy ratio: frequency-domain energy below ~90 Hz
         # divided by total spectral energy. Silence and near-silence fail open.
-        audio_energy = float(np.sum(np.asarray(audio, dtype=np.float64) ** 2))
         if audio_energy > 1e-12 and len(audio) > 0:
             spectrum = np.fft.rfft(audio)
             power = np.abs(spectrum) ** 2
@@ -563,8 +615,9 @@ class InstrumentDetector:
         # Kick detection — low-frequency transients (< 200 Hz)
         nyq = sr / 2.0
         if nyq > 200:
-            b, a = scipy_signal.butter(
-                4, 200 / nyq, btype="low", output="ba"
+            b, a = cast(
+                Tuple[Any, Any],
+                scipy_signal.butter(4, 200 / nyq, btype="low", output="ba"),
             )
             low_pass = scipy_signal.filtfilt(b, a, audio)
             low_onsets = librosa.onset.onset_detect(y=low_pass, sr=sr)
@@ -572,8 +625,9 @@ class InstrumentDetector:
 
         # Hi-hat detection — high-frequency transients (> 5000 Hz)
         if nyq > 5000:
-            b, a = scipy_signal.butter(
-                4, 5000 / nyq, btype="high", output="ba"
+            b, a = cast(
+                Tuple[Any, Any],
+                scipy_signal.butter(4, 5000 / nyq, btype="high", output="ba"),
             )
             high_pass = scipy_signal.filtfilt(b, a, percussive)
             high_onsets = librosa.onset.onset_detect(y=high_pass, sr=sr)
@@ -582,8 +636,11 @@ class InstrumentDetector:
 
         # Snare/clap — mid-frequency percussive energy (200–5000 Hz)
         if nyq > 5000:
-            b, a = scipy_signal.butter(
-                4, [200 / nyq, 5000 / nyq], btype="band", output="ba"
+            b, a = cast(
+                Tuple[Any, Any],
+                scipy_signal.butter(
+                    4, [200 / nyq, 5000 / nyq], btype="band", output="ba"
+                ),
             )
             mid_band = scipy_signal.filtfilt(b, a, percussive)
             mid_energy = float(np.sum(mid_band**2))
@@ -607,13 +664,19 @@ class InstrumentDetector:
                     )
 
                     if len(mid_onsets) > 0:
-                        b, a = scipy_signal.butter(
-                            4, 200 / nyq, btype="low", output="ba"
+                        b, a = cast(
+                            Tuple[Any, Any],
+                            scipy_signal.butter(
+                                4, 200 / nyq, btype="low", output="ba"
+                            ),
                         )
                         low_band = scipy_signal.filtfilt(b, a, percussive)
 
-                        b, a = scipy_signal.butter(
-                            4, 5000 / nyq, btype="high", output="ba"
+                        b, a = cast(
+                            Tuple[Any, Any],
+                            scipy_signal.butter(
+                                4, 5000 / nyq, btype="high", output="ba"
+                            ),
                         )
                         high_band = scipy_signal.filtfilt(b, a, percussive)
 
@@ -780,6 +843,324 @@ class InstrumentDetector:
 
 
 # =============================================================================
+# TIER-B GENRE PACK MIX-TARGET AUDIT (GenrePack.form.mix_targets)
+# =============================================================================
+
+
+def _resolve_pack_centroid_range(
+    mix_targets: Dict[str, Any],
+) -> Optional[Tuple[float, float]]:
+    """Resolve expected spectral centroid Hz band from GenrePack mix_targets."""
+    explicit = mix_targets.get("spectral_centroid_hz_range")
+    if isinstance(explicit, (list, tuple)) and len(explicit) == 2:
+        return (float(explicit[0]), float(explicit[1]))
+    brightness = mix_targets.get("brightness_range")
+    if isinstance(brightness, (list, tuple)) and len(brightness) == 2:
+        b_lo = max(0.0, min(1.0, float(brightness[0])))
+        b_hi = max(b_lo, min(1.0, float(brightness[1])))
+        lo_hz = round(250.0 + b_lo * 2200.0, 1)
+        hi_hz = round(600.0 + b_hi * 5500.0, 1)
+        return (lo_hz, max(lo_hz + 400.0, hi_hz))
+    return None
+
+
+def _build_legacy_target_from_genre_pack(
+    genre: str,
+    runtime_spec: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Synthesize a ``GenreMatchScorer`` target dict from a resolved ``GenrePackV1`` spec."""
+    form = runtime_spec.get("form") or {}
+    mix_targets = form.get("mix_targets") or {}
+    roles = runtime_spec.get("roles") or {}
+    target: Dict[str, Any] = {}
+
+    centroid = _resolve_pack_centroid_range(mix_targets)
+    if centroid is not None:
+        target["spectral_centroid_range"] = centroid
+
+    min_dr = mix_targets.get("min_dynamic_range_db")
+    if isinstance(min_dr, (int, float)) and not isinstance(min_dr, bool):
+        target["dynamic_range_min_db"] = float(min_dr)
+
+    requires_drums = bool(roles.get("requires_drums", True))
+    if not requires_drums:
+        target["drum_presence_max"] = 0.18
+        target["harmonic_ratio_min"] = 0.55
+    else:
+        target["drum_presence_range"] = (0.08, 0.65)
+        target["harmonic_ratio_min"] = 0.30
+
+    sub_presence = mix_targets.get("sub_bass_presence")
+    if (
+        _is_rock_family_genre(genre, runtime_spec)
+        and isinstance(sub_presence, (list, tuple))
+        and len(sub_presence) == 2
+    ):
+        target["sub_bass_energy_max"] = min(0.20, round(float(sub_presence[1]) * 0.30, 3))
+
+    return target
+
+
+def audit_genre_pack_mix_targets(
+    genre: str,
+    spectral: SpectralFeatures,
+    *,
+    runtime_spec: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Audit rendered audio spectral/loudness/silence metrics against ``GenrePack.form.mix_targets``.
+
+    Checks:
+    - Spectral centroid (Hz)
+    - Sub-bass energy ratio
+    - Integrated LUFS (when measured)
+    - Dynamic range (dB)
+    - Silence ratio (when measured)
+
+    Returns ``None`` when no ``GenrePack v1`` matches ``genre`` so callers
+    cleanly fall back to legacy behavior.
+    """
+    spec = runtime_spec if runtime_spec is not None else _get_genre_pack_runtime_spec(genre)
+    if not isinstance(spec, dict) or not spec:
+        return None
+
+    form = spec.get("form") or {}
+    mix_targets = form.get("mix_targets") or {}
+    if not isinstance(mix_targets, dict):
+        return None
+
+    pack_id = str(spec.get("id") or genre)
+    scores: List[float] = []
+    checks: Dict[str, Dict[str, Any]] = {}
+    issues: List[AnalysisIssue] = []
+    hard_fail = False
+
+    # 1. Spectral centroid
+    centroid_band = _resolve_pack_centroid_range(mix_targets)
+    if centroid_band is not None:
+        lo, hi = centroid_band
+        val = float(spectral.centroid_hz)
+        if lo <= val <= hi:
+            s = 1.0
+            ok = True
+        else:
+            dist = min(abs(val - lo), abs(val - hi))
+            s = max(0.0, 1.0 - dist / 2000.0)
+            ok = False
+            issues.append(
+                AnalysisIssue(
+                    severity="warning",
+                    category="genre",
+                    message=(
+                        f"GenrePack {pack_id} spectral centroid {val:.0f} Hz "
+                        f"outside mix_targets {lo:.0f}-{hi:.0f} Hz"
+                    ),
+                    metric_name="spectral_centroid",
+                    actual_value=val,
+                    expected_range=f"{lo:.0f}-{hi:.0f}",
+                )
+            )
+        scores.append(s)
+        checks["spectral_centroid_hz"] = {
+            "actual": round(val, 1),
+            "expected": [round(lo, 1), round(hi, 1)],
+            "score": round(s, 4),
+            "passed": ok,
+        }
+
+    # 2. Sub-bass ratio
+    sub_presence = mix_targets.get("sub_bass_presence")
+    if isinstance(sub_presence, (list, tuple)) and len(sub_presence) == 2:
+        p_lo, p_hi = float(sub_presence[0]), float(sub_presence[1])
+        is_rock = _is_rock_family_genre(pack_id, spec)
+        sub_max = min(0.20, round(p_hi * 0.30, 3)) if is_rock else min(1.0, round(p_hi * 0.70, 3))
+        sub_min = 0.0 if is_rock else (round(p_lo * 0.30, 3) if p_lo >= 0.55 else 0.0)
+        actual_sub = float(spectral.sub_bass_energy_ratio)
+        if sub_min <= actual_sub <= sub_max:
+            s = 1.0
+            ok = True
+        elif actual_sub > sub_max:
+            excess = actual_sub - sub_max
+            s = max(0.0, 1.0 - (excess / max(sub_max, 0.08)) * 1.5)
+            ok = False
+            issues.append(
+                AnalysisIssue(
+                    severity="error" if is_rock else "warning",
+                    category="bass",
+                    message=(
+                        f"GenrePack {pack_id} sub-bass ratio {actual_sub:.3f} "
+                        f"exceeds mix_targets ceiling {sub_max:.2f}"
+                    ),
+                    metric_name="sub_bass_energy_ratio",
+                    actual_value=actual_sub,
+                    expected_range=f"{sub_min:.2f}-{sub_max:.2f}",
+                )
+            )
+        else:
+            deficit = sub_min - actual_sub
+            s = max(0.0, 1.0 - (deficit / max(sub_min, 0.08)) * 1.5)
+            ok = False
+            issues.append(
+                AnalysisIssue(
+                    severity="warning",
+                    category="bass",
+                    message=(
+                        f"GenrePack {pack_id} sub-bass ratio {actual_sub:.3f} "
+                        f"below mix_targets floor {sub_min:.2f}"
+                    ),
+                    metric_name="sub_bass_energy_ratio",
+                    actual_value=actual_sub,
+                    expected_range=f"{sub_min:.2f}-{sub_max:.2f}",
+                )
+            )
+        scores.append(s)
+        checks["sub_bass_energy_ratio"] = {
+            "actual": round(actual_sub, 4),
+            "expected": [round(sub_min, 3), round(sub_max, 3)],
+            "score": round(s, 4),
+            "passed": ok,
+        }
+
+    # 3. Integrated LUFS (only when measured or explicitly populated)
+    lufs_range = mix_targets.get("target_lufs_range")
+    if (
+        spectral.integrated_lufs is not None
+        and isinstance(lufs_range, (list, tuple))
+        and len(lufs_range) == 2
+    ):
+        l_lo, l_hi = float(lufs_range[0]), float(lufs_range[1])
+        actual_lufs = float(spectral.integrated_lufs)
+        if l_lo <= actual_lufs <= l_hi:
+            s = 1.0
+            ok = True
+        else:
+            dist = min(abs(actual_lufs - l_lo), abs(actual_lufs - l_hi))
+            s = max(0.0, 1.0 - dist / 12.0)
+            ok = dist <= 2.0
+            if not ok:
+                direction = "above" if actual_lufs > l_hi else "below"
+                issues.append(
+                    AnalysisIssue(
+                        severity="warning",
+                        category="loudness",
+                        message=(
+                            f"GenrePack {pack_id} integrated loudness {actual_lufs:.1f} LUFS "
+                            f"is {direction} target range {l_lo:.1f} to {l_hi:.1f} LUFS"
+                        ),
+                        metric_name="integrated_lufs",
+                        actual_value=actual_lufs,
+                        expected_range=f"{l_lo:.1f}..{l_hi:.1f}",
+                    )
+                )
+        scores.append(s)
+        checks["integrated_lufs"] = {
+            "actual": round(actual_lufs, 2),
+            "expected": [round(l_lo, 1), round(l_hi, 1)],
+            "score": round(s, 4),
+            "passed": ok,
+        }
+
+    # 4. Dynamic range (dB)
+    min_dr = mix_targets.get("min_dynamic_range_db")
+    if isinstance(min_dr, (int, float)) and not isinstance(min_dr, bool):
+        min_dr_f = float(min_dr)
+        actual_dr = float(spectral.dynamic_range_db)
+        if actual_dr >= min_dr_f:
+            s = 1.0
+            ok = True
+        else:
+            s = max(0.0, actual_dr / max(min_dr_f, 1.0))
+            ok = actual_dr >= min_dr_f * 0.85
+            if not ok:
+                issues.append(
+                    AnalysisIssue(
+                        severity="warning",
+                        category="dynamics",
+                        message=(
+                            f"GenrePack {pack_id} dynamic range {actual_dr:.1f} dB "
+                            f"below mix_targets min {min_dr_f:.1f} dB"
+                        ),
+                        metric_name="dynamic_range_db",
+                        actual_value=actual_dr,
+                        expected_range=f">{min_dr_f:.1f}",
+                    )
+                )
+        scores.append(s)
+        checks["dynamic_range_db"] = {
+            "actual": round(actual_dr, 2),
+            "expected_min": round(min_dr_f, 1),
+            "score": round(s, 4),
+            "passed": ok,
+        }
+
+    # 5. Silence / dead-air check (only when measured or explicitly populated)
+    if spectral.silence_ratio is not None:
+        sil = max(0.0, min(1.0, float(spectral.silence_ratio)))
+        if sil >= 0.95:
+            s = 0.0
+            ok = False
+            hard_fail = True
+            issues.append(
+                AnalysisIssue(
+                    severity="error",
+                    category="silence",
+                    message=f"Rendered audio is silent or near-silent (silence_ratio={sil:.2%})",
+                    metric_name="silence_ratio",
+                    actual_value=sil,
+                    expected_range="0.00-0.35",
+                )
+            )
+        elif sil > 0.35:
+            s = max(0.0, 1.0 - (sil - 0.35) / 0.65)
+            ok = False
+            issues.append(
+                AnalysisIssue(
+                    severity="warning",
+                    category="silence",
+                    message=f"Excessive silence detected in rendered audio (silence_ratio={sil:.2%})",
+                    metric_name="silence_ratio",
+                    actual_value=sil,
+                    expected_range="0.00-0.35",
+                )
+            )
+        else:
+            s = 1.0
+            ok = True
+        scores.append(s)
+        checks["silence_ratio"] = {
+            "actual": round(sil, 4),
+            "expected_max": 0.35,
+            "score": round(s, 4),
+            "passed": ok,
+        }
+
+    audit_score = float(np.mean(scores)) if scores else 1.0
+    if hard_fail:
+        audit_score = 0.0
+    audit_passed = (not hard_fail) and (audit_score >= 0.60) and not any(
+        i.severity == "error" for i in issues
+    )
+
+    return {
+        "genre_pack_id": pack_id,
+        "production_preset": mix_targets.get("production_preset"),
+        "score": round(audit_score, 4),
+        "passed": audit_passed,
+        "checks": checks,
+        "issues": [
+            {
+                "severity": i.severity,
+                "category": i.category,
+                "metric_name": i.metric_name,
+                "message": i.message,
+                "actual_value": i.actual_value,
+                "expected_range": i.expected_range,
+            }
+            for i in issues
+        ],
+    }
+
+
+# =============================================================================
 # GENRE MATCH SCORER
 # =============================================================================
 
@@ -825,8 +1206,12 @@ class GenreMatchScorer:
         genre_key = genre.lower().replace("-", "_").replace(" ", "_")
         target = self.targets.get(genre_key)
         if target is None:
-            # Unknown genre — pass with neutral score
-            return 0.75, []
+            pack_spec = _get_genre_pack_runtime_spec(genre)
+            if pack_spec is not None:
+                target = _build_legacy_target_from_genre_pack(genre, pack_spec)
+            else:
+                # Unknown genre — pass with neutral score (legacy fallback)
+                return 0.75, []
 
         scores: List[float] = []
         score_caps: List[float] = []
@@ -1299,6 +1684,28 @@ def generate_corrections(
                 )
             )
 
+        elif issue.category == "loudness":
+            corrections.append(
+                CorrectionSuggestion(
+                    action="adjust_loudness",
+                    target="master",
+                    detail=issue.message
+                    or "Integrated loudness outside GenrePack target LUFS range.",
+                    priority=1,
+                )
+            )
+
+        elif issue.category == "silence":
+            corrections.append(
+                CorrectionSuggestion(
+                    action="re_render",
+                    target="master",
+                    detail=issue.message
+                    or "Rendered audio contains excessive silence; re-render arrangement.",
+                    priority=0,
+                )
+            )
+
     # Remove duplicate actions
     seen = set()
     unique: List[CorrectionSuggestion] = []
@@ -1368,7 +1775,8 @@ class OutputAnalyzer:
 
         # Load audio
         try:
-            audio, sr = librosa.load(audio_path, sr=self.sr, mono=False)
+            audio, sr_raw = librosa.load(audio_path, sr=self.sr, mono=False)
+            sr = int(sr_raw)
         except Exception as e:
             report.analysis_error = f"Failed to load audio: {e}"
             report.passed = True
@@ -1401,11 +1809,33 @@ class OutputAnalyzer:
         report.genre_match_score = score
         report.issues = issues
 
+        # --- Tier-B GenrePack.form.mix_targets audit (additive) ---
+        mix_audit = audit_genre_pack_mix_targets(target_genre, report.spectral)
+        report.genre_pack_mix_audit = mix_audit
+        hard_silence_fail = False
+        if isinstance(mix_audit, dict):
+            sil_check = (mix_audit.get("checks") or {}).get("silence_ratio")
+            if isinstance(sil_check, dict) and float(sil_check.get("actual", 0.0)) >= 0.95:
+                hard_silence_fail = True
+                report.issues.append(
+                    AnalysisIssue(
+                        severity="error",
+                        category="silence",
+                        message=(
+                            f"Rendered audio is silent or near-silent "
+                            f"(silence_ratio={float(sil_check['actual']):.2%})"
+                        ),
+                        metric_name="silence_ratio",
+                        actual_value=float(sil_check["actual"]),
+                        expected_range="0.00-0.35",
+                    )
+                )
+
         # --- Generate corrections ---
-        report.corrections = generate_corrections(issues)
+        report.corrections = generate_corrections(report.issues)
 
         # --- Pass/fail ---
-        report.passed = score >= self.pass_threshold
+        report.passed = (not hard_silence_fail) and (score >= self.pass_threshold)
 
         logger.info(
             "Output analysis complete: score=%.3f passed=%s issues=%d",
@@ -1463,7 +1893,29 @@ class OutputAnalyzer:
         )
         report.genre_match_score = score
         report.issues = issues
-        report.corrections = generate_corrections(issues)
-        report.passed = score >= self.pass_threshold
+
+        mix_audit = audit_genre_pack_mix_targets(target_genre, report.spectral)
+        report.genre_pack_mix_audit = mix_audit
+        hard_silence_fail = False
+        if isinstance(mix_audit, dict):
+            sil_check = (mix_audit.get("checks") or {}).get("silence_ratio")
+            if isinstance(sil_check, dict) and float(sil_check.get("actual", 0.0)) >= 0.95:
+                hard_silence_fail = True
+                report.issues.append(
+                    AnalysisIssue(
+                        severity="error",
+                        category="silence",
+                        message=(
+                            f"Rendered audio is silent or near-silent "
+                            f"(silence_ratio={float(sil_check['actual']):.2%})"
+                        ),
+                        metric_name="silence_ratio",
+                        actual_value=float(sil_check["actual"]),
+                        expected_range="0.00-0.35",
+                    )
+                )
+
+        report.corrections = generate_corrections(report.issues)
+        report.passed = (not hard_silence_fail) and (score >= self.pass_threshold)
 
         return report

@@ -23,7 +23,7 @@
 class PromptPanel::ChatMessageCard : public juce::Component
 {
 public:
-    enum class Role { User, Agent, System, Welcome };
+    enum class Role { User, Agent, System, Welcome, Proposal };
 
     ChatMessageCard(Role r, const juce::String& header, const juce::String& bodyText,
                     const juce::String& suggestedPromptText = {},
@@ -31,7 +31,8 @@ public:
                     const juce::String& secondaryActionText = {},
                     const juce::String& streamReqId = {})
         : role(r), headerText(header), body(bodyText),
-          suggestedPrompt(suggestedPromptText), streamingRequestId(streamReqId)
+          suggestedPrompt(suggestedPromptText), streamingRequestId(streamReqId),
+          createdAtMs(juce::Time::currentTimeMillis())
     {
         if (streamingRequestId.isNotEmpty())
         {
@@ -103,6 +104,89 @@ public:
         repaint();
     }
 
+    void setVerifierDiagnostic(const VerifierDiagnosticInfo& diag)
+    {
+        hasDiagnostic = true;
+        diagnostic = diag;
+        diagnosticBadgeText = diag.formatCompactBadge();
+        diagnosticFaultSummary = diag.formatRepairSummary();
+
+        if (diag.needsRepair())
+        {
+            if (repairBtn == nullptr)
+            {
+                repairBtn = std::make_unique<juce::TextButton>("Repair");
+                repairBtn->setColour(juce::TextButton::buttonColourId,
+                                     diag.hardGatePassed ? AppColours::warning.darker(0.35f) : AppColours::error.darker(0.2f));
+                repairBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+                repairBtn->setTooltip("1-click surgical repair for verifier diagnostic faults");
+                repairBtn->onClick = [this]() {
+                    if (onRepairAction)
+                        onRepairAction();
+                };
+                addAndMakeVisible(*repairBtn);
+            }
+            else
+            {
+                repairBtn->setVisible(true);
+            }
+        }
+        else
+        {
+            repairBtn.reset();
+        }
+        resized();
+        repaint();
+    }
+
+    void setProposalData(const RsiProposalCardData& data)
+    {
+        role = Role::Proposal;
+        proposalCard = true;
+        proposalData = data;
+        headerText = data.formatHeader();
+        body = data.formatSignalSummary();
+        if (data.summary.isNotEmpty())
+            body << "\n" << data.summary;
+
+        const bool pending = data.isPending();
+        rebuildActionButtons("Approve & Promote", "Reject", "Rollback");
+        if (primaryBtn != nullptr)
+        {
+            primaryBtn->setColour(juce::TextButton::buttonColourId,
+                                  pending ? AppColours::success.darker(0.2f) : AppColours::surfaceAlt);
+            primaryBtn->setEnabled(pending);
+        }
+        if (secondaryBtn != nullptr)
+        {
+            secondaryBtn->setColour(juce::TextButton::buttonColourId,
+                                    pending ? AppColours::error.darker(0.3f) : AppColours::surfaceAlt);
+            secondaryBtn->setEnabled(pending);
+        }
+        if (tertiaryBtn != nullptr)
+        {
+            tertiaryBtn->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+            tertiaryBtn->setEnabled(true);
+        }
+        resized();
+        repaint();
+    }
+
+    bool isRsiProposalCard() const { return proposalCard; }
+    const RsiProposalCardData& getProposalData() const { return proposalData; }
+    bool matchesProposalId(const juce::String& propId) const
+    {
+        return proposalCard && propId.isNotEmpty() && proposalData.proposalId == propId;
+    }
+
+    juce::String getDiagnosticBadgeText() const { return hasDiagnostic ? diagnosticBadgeText : juce::String(); }
+    bool isRepairButtonVisible() const { return repairBtn != nullptr && repairBtn->isVisible(); }
+    double getDwellSeconds() const
+    {
+        const int64_t elapsedMs = juce::jmax<int64_t>(0, juce::Time::currentTimeMillis() - createdAtMs);
+        return (double)elapsedMs / 1000.0;
+    }
+
     void finalizeContent(const juce::String& newHeader,
                          const juce::String& finalBody,
                          const juce::String& newSuggestedPrompt,
@@ -167,6 +251,20 @@ public:
             const int promptLines = estimateWrappedLines(suggestedPrompt, innerW - 14, 11.5f);
             h += 12 + (promptLines * 16) + 8;
         }
+        if (hasDiagnostic)
+        {
+            h += 26;
+            if (diagnosticFaultSummary.isNotEmpty())
+                h += 16;
+        }
+        if (proposalCard)
+        {
+            const int diffCount = (int)proposalData.diffLines.size() + proposalData.negativePatternNotes.size();
+            if (diffCount > 0)
+                h += juce::jmin(8, diffCount) * 16 + 14;
+            if (proposalData.hasPareto)
+                h += 18;
+        }
         if (usageBadgeText.isNotEmpty())
             h += 18;
         if (primaryBtn != nullptr || secondaryBtn != nullptr || tertiaryBtn != nullptr)
@@ -202,6 +300,13 @@ public:
             bg = AppColours::surface.brighter(0.04f);
             border = AppColours::border;
             accent = AppColours::accent;
+        }
+        else if (role == Role::Proposal)
+        {
+            bg = AppColours::surfaceRaised;
+            border = proposalData.isPending() ? AppColours::secondary.withAlpha(0.75f)
+                                              : AppColours::border;
+            accent = proposalData.isPending() ? AppColours::secondary : AppColours::textSecondary;
         }
 
         g.setColour(bg);
@@ -279,6 +384,82 @@ public:
             g.drawMultiLineText(suggestedPrompt, boxArea.getX() + 7, boxArea.getY() + 14, boxArea.getWidth() - 14);
         }
 
+        // Optional compact VerifierDiagnostic badge row (Slice 5A)
+        if (hasDiagnostic)
+        {
+            textArea.removeFromTop(4);
+            auto diagRow = textArea.removeFromTop(22);
+            const juce::Colour badgeTint = !diagnostic.hardGatePassed
+                ? AppColours::error
+                : (diagnostic.needsRepair() ? AppColours::warning : AppColours::success);
+            const int repairReserve = (repairBtn != nullptr && repairBtn->isVisible()) ? 64 : 0;
+            auto pillBounds = diagRow.withTrimmedRight(repairReserve).toFloat();
+            const float pillW = juce::jmin(pillBounds.getWidth(),
+                                           (float)juce::Font(11.0f, juce::Font::bold).getStringWidth(diagnosticBadgeText) + 16.0f);
+            pillBounds.setWidth(juce::jmax(88.0f, pillW));
+            g.setColour(badgeTint.withAlpha(0.18f));
+            g.fillRoundedRectangle(pillBounds, 4.0f);
+            g.setColour(badgeTint.withAlpha(0.8f));
+            g.drawRoundedRectangle(pillBounds.reduced(0.5f), 4.0f, 1.0f);
+            g.setColour(badgeTint.brighter(0.35f));
+            g.setFont(juce::Font(11.0f, juce::Font::bold));
+            g.drawFittedText(diagnosticBadgeText, pillBounds.toNearestInt().reduced(6, 1),
+                             juce::Justification::centredLeft, 1);
+
+            if (diagnosticFaultSummary.isNotEmpty())
+            {
+                g.setColour(AppColours::textSecondary);
+                g.setFont(juce::Font(10.5f));
+                g.drawFittedText(diagnosticFaultSummary, textArea.removeFromTop(16),
+                                 juce::Justification::centredLeft, 1);
+            }
+        }
+
+        // Optional Human-Gated GenrePack Proposal Diff Box & Pareto summary (Slice 5A)
+        if (proposalCard)
+        {
+            const int totalDiffLines = (int)proposalData.diffLines.size() + proposalData.negativePatternNotes.size();
+            if (totalDiffLines > 0)
+            {
+                textArea.removeFromTop(4);
+                const int visibleLines = juce::jmin(8, totalDiffLines);
+                auto diffBox = textArea.removeFromTop(visibleLines * 16 + 10);
+                g.setColour(AppColours::surfaceSunken);
+                g.fillRoundedRectangle(diffBox.toFloat(), 5.0f);
+                g.setColour(AppColours::border.withAlpha(0.85f));
+                g.drawRoundedRectangle(diffBox.toFloat().reduced(0.5f), 5.0f, 1.0f);
+
+                auto inner = diffBox.reduced(7, 5);
+                g.setFont(juce::Font(11.0f));
+                int drawn = 0;
+                for (const auto& d : proposalData.diffLines)
+                {
+                    if (drawn >= visibleLines)
+                        break;
+                    g.setColour(AppColours::textPrimary);
+                    g.drawFittedText(d.formatLine(), inner.removeFromTop(16), juce::Justification::centredLeft, 1);
+                    ++drawn;
+                }
+                for (const auto& note : proposalData.negativePatternNotes)
+                {
+                    if (drawn >= visibleLines)
+                        break;
+                    g.setColour(AppColours::warning.withAlpha(0.9f));
+                    g.drawFittedText("- " + note, inner.removeFromTop(16), juce::Justification::centredLeft, 1);
+                    ++drawn;
+                }
+            }
+
+            if (proposalData.hasPareto)
+            {
+                textArea.removeFromTop(2);
+                g.setColour(AppColours::mpcAccent);
+                g.setFont(juce::Font(10.5f, juce::Font::bold));
+                g.drawFittedText(proposalData.formatParetoSummary(), textArea.removeFromTop(16),
+                                 juce::Justification::centredLeft, 1);
+            }
+        }
+
         // Optional compact token usage footer
         if (usageBadgeText.isNotEmpty())
         {
@@ -295,12 +476,25 @@ public:
         area.removeFromLeft(4);
 
         // Position collapsible tool pill right beneath body text
+        const int bodyLines = estimateWrappedLines(body, area.getWidth(), 12.5f);
+        int cursorY = area.getY() + 18 + (bodyLines * 17) + 4;
         if (toolPillBtn != nullptr && !toolActivities.empty())
         {
-            const int bodyLines = estimateWrappedLines(body, area.getWidth(), 12.5f);
-            const int pillY = area.getY() + 18 + (bodyLines * 17) + 4;
             const int pillW = juce::jmin(area.getWidth(), 148);
-            toolPillBtn->setBounds(area.getX(), pillY, pillW, 20);
+            toolPillBtn->setBounds(area.getX(), cursorY, pillW, 20);
+            cursorY += 24;
+            if (toolsExpanded)
+                cursorY += (int)toolActivities.size() * 20 + 6;
+        }
+        if (suggestedPrompt.isNotEmpty())
+        {
+            const int promptLines = estimateWrappedLines(suggestedPrompt, area.getWidth() - 12, 11.5f);
+            cursorY += 4 + promptLines * 16 + 12;
+        }
+        if (hasDiagnostic && repairBtn != nullptr && repairBtn->isVisible())
+        {
+            const int btnW = 58;
+            repairBtn->setBounds(area.getRight() - btnW, cursorY + 4, btnW, 20);
         }
 
         if (primaryBtn != nullptr || secondaryBtn != nullptr || tertiaryBtn != nullptr)
@@ -342,6 +536,7 @@ public:
     std::function<void()> onPrimaryAction;
     std::function<void()> onSecondaryAction;
     std::function<void()> onTertiaryAction;
+    std::function<void()> onRepairAction;
     std::function<void()> onLayoutChanged;
 
 private:
@@ -428,11 +623,19 @@ private:
     juce::String suggestedPrompt;
     juce::String usageBadgeText;
     juce::String streamingRequestId;
+    int64_t createdAtMs = 0;
     bool streamingActive = false;
     bool awaitingFirstDelta = false;
     bool toolsExpanded = false;
+    bool hasDiagnostic = false;
+    VerifierDiagnosticInfo diagnostic;
+    juce::String diagnosticBadgeText;
+    juce::String diagnosticFaultSummary;
+    bool proposalCard = false;
+    RsiProposalCardData proposalData;
     std::vector<ToolActivityItem> toolActivities;
     std::unique_ptr<juce::TextButton> toolPillBtn;
+    std::unique_ptr<juce::TextButton> repairBtn;
     std::unique_ptr<juce::TextButton> primaryBtn;
     std::unique_ptr<juce::TextButton> secondaryBtn;
     std::unique_ptr<juce::TextButton> tertiaryBtn;
@@ -574,6 +777,7 @@ PromptPanel::PromptPanel(AppState& state)
 
     setViewMode(ViewMode::Chat);
     isConnected = appState.isServerConnected();
+    rsiBridgeClient.setNetworkEnabled(isConnected);
     reloadThreadsFromProjectState();
     
     appState.addListener(this);
@@ -2448,15 +2652,51 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         card->setUsageInfo(reply.usage);
 
     juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::Component::SafePointer<ChatMessageCard> safeDiagCard(card);
+    if (reply.hasVerifierDiagnostic)
+    {
+        const auto diagCopy = reply.verifierDiagnostic;
+        card->setVerifierDiagnostic(diagCopy);
+        card->onRepairAction = [safeThis, diagCopy]() {
+            if (safeThis == nullptr)
+                return;
+            const auto repairPrompt = diagCopy.buildRepairPrompt();
+            if (repairPrompt.isNotEmpty())
+                safeThis->promptInput.setText(repairPrompt, false);
+            safeThis->listeners.call(&PromptPanel::Listener::agentDiagnosticRepairRequested, diagCopy);
+        };
+    }
+
     const juce::String promptCopy = reply.suggestedPrompt;
     const juce::String negCopy = reply.suggestedNegativePrompt;
     const int bpmCopy = reply.suggestedBpm;
     const int barsCopy = reply.suggestedBars;
     const juce::String genreCopy = reply.suggestedGenre;
+    const juce::String feedbackGenre = genreCopy.isNotEmpty()
+        ? genreCopy
+        : (reply.hasVerifierDiagnostic && reply.verifierDiagnostic.genreId.isNotEmpty()
+            ? reply.verifierDiagnostic.genreId
+            : appState.getGenre());
+    const juce::String feedbackProvider = effectiveActualProviderId.isNotEmpty()
+        ? effectiveActualProviderId
+        : reply.providerId;
+    const double feedbackReward = reply.hasVerifierDiagnostic
+        ? reply.verifierDiagnostic.compositeReward
+        : -1.0;
 
-    auto makeGenerateCallback = [safeThis, promptCopy, negCopy, bpmCopy, barsCopy, genreCopy]() {
+    auto makeFeedbackEmitter = [safeThis, safeDiagCard, feedbackGenre, feedbackProvider, feedbackReward](
+        const juce::String& signalType, int binaryLabel)
+    {
         if (safeThis == nullptr)
             return;
+        const double dwell = (safeDiagCard != nullptr) ? safeDiagCard->getDwellSeconds() : 0.0;
+        safeThis->emitActionCardFeedback(signalType, binaryLabel, feedbackGenre, feedbackProvider, feedbackReward, dwell);
+    };
+
+    auto makeGenerateCallback = [safeThis, promptCopy, negCopy, bpmCopy, barsCopy, genreCopy, makeFeedbackEmitter]() {
+        if (safeThis == nullptr)
+            return;
+        makeFeedbackEmitter("kept", 1);
         if (negCopy.isNotEmpty())
             safeThis->negativePromptInput.setText(negCopy, false);
         if (barsCopy >= 4 && barsCopy <= 32)
@@ -2518,9 +2758,10 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         if (agencyMode == AgencyMode::Ask)
         {
             juce::Component::SafePointer<ChatMessageCard> safeCard(card);
-            card->onPrimaryAction = [safeThis, safeCard, dawActionsCopy, dawActionCount, hasPrompt, genActionLabel, makeGenerateCallback]() {
+            card->onPrimaryAction = [safeThis, safeCard, dawActionsCopy, dawActionCount, hasPrompt, genActionLabel, makeGenerateCallback, makeFeedbackEmitter]() {
                 if (safeThis == nullptr)
                     return;
+                makeFeedbackEmitter("kept", 1);
                 safeThis->listeners.call(&PromptPanel::Listener::agentApplyDawActionsRequested,
                                          dawActionsCopy,
                                          juce::String("Apollo Agent DAW Actions"));
@@ -2529,9 +2770,12 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
                     safeCard->setButtons("Applied (" + juce::String(dawActionCount) + ")",
                                          "Undo",
                                          hasPrompt ? genActionLabel : juce::String());
-                    safeCard->onSecondaryAction = [safeThis]() {
+                    safeCard->onSecondaryAction = [safeThis, makeFeedbackEmitter]() {
                         if (safeThis != nullptr)
+                        {
+                            makeFeedbackEmitter("undone", -1);
                             safeThis->listeners.call(&PromptPanel::Listener::agentUndoRequested);
+                        }
                     };
                     if (hasPrompt)
                         safeCard->onTertiaryAction = makeGenerateCallback;
@@ -2551,9 +2795,12 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         }
         else if (agencyMode == AgencyMode::Auto)
         {
-            card->onPrimaryAction = [safeThis]() {
+            card->onPrimaryAction = [safeThis, makeFeedbackEmitter]() {
                 if (safeThis != nullptr)
+                {
+                    makeFeedbackEmitter("undone", -1);
                     safeThis->listeners.call(&PromptPanel::Listener::agentUndoRequested);
+                }
             };
             if (hasPrompt)
             {
@@ -2569,17 +2816,21 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         }
         else
         {
-            card->onPrimaryAction = [safeThis, dawActionsCopy]() {
+            card->onPrimaryAction = [safeThis, dawActionsCopy, makeFeedbackEmitter]() {
                 if (safeThis != nullptr)
                 {
+                    makeFeedbackEmitter("kept", 1);
                     safeThis->listeners.call(&PromptPanel::Listener::agentApplyDawActionsRequested,
                                              dawActionsCopy,
                                              juce::String("Apollo Agent DAW Actions"));
                 }
             };
-            card->onSecondaryAction = [safeThis]() {
+            card->onSecondaryAction = [safeThis, makeFeedbackEmitter]() {
                 if (safeThis != nullptr)
+                {
+                    makeFeedbackEmitter("undone", -1);
                     safeThis->listeners.call(&PromptPanel::Listener::agentUndoRequested);
+                }
             };
             if (hasPrompt)
                 card->onTertiaryAction = makeGenerateCallback;
@@ -2601,19 +2852,29 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
 
         if (autoExecutedParams)
         {
-            card->onTertiaryAction = [safeThis]() {
+            card->onTertiaryAction = [safeThis, makeFeedbackEmitter]() {
                 if (safeThis != nullptr)
+                {
+                    makeFeedbackEmitter("undone", -1);
                     safeThis->listeners.call(&PromptPanel::Listener::agentUndoRequested);
+                }
             };
         }
         else if (bpmActionLabel.isNotEmpty() && cardBpm >= 40)
         {
-            card->onTertiaryAction = [safeThis, cardBpm, genreCopy]() {
+            card->onTertiaryAction = [safeThis, cardBpm, genreCopy, makeFeedbackEmitter]() {
                 if (safeThis != nullptr)
+                {
+                    makeFeedbackEmitter("kept", 1);
                     safeThis->listeners.call(&PromptPanel::Listener::agentApplyParametersRequested, cardBpm, genreCopy, true);
+                }
             };
         }
     }
+
+    // Surface any pending Human-Gated GenrePack proposals (NEVER auto-approved, even in Auto mode)
+    for (const auto& prop : reply.rsiProposals)
+        applyRsiProposalCardOnMessageThread(prop);
 
     layoutChatCards(true);
 }
@@ -2626,6 +2887,221 @@ void PromptPanel::appendReferenceAnalysisCard(const juce::String& summary, const
             return;
         safeThis->addSystemCard("Reference Analysis", summary, promptHints, "Generate From Hints", true);
     });
+}
+
+void PromptPanel::appendGenerationDiagnosticCard(const GenerationResult& result)
+{
+    if (!result.hasVerifierDiagnostic)
+        return;
+
+    auto apply = [this, result]() {
+        juce::String summary = "Generation audit";
+        if (result.genre.isNotEmpty())
+            summary += " for " + result.genre;
+        if (result.bpm > 0)
+            summary += " (" + juce::String(result.bpm) + " BPM)";
+
+        auto* card = chatCards.add(new ChatMessageCard(
+            ChatMessageCard::Role::System,
+            "Verifier Audit",
+            summary));
+        card->onLayoutChanged = [this]() { layoutChatCards(false); };
+        const auto diagCopy = result.verifierDiagnostic;
+        card->setVerifierDiagnostic(diagCopy);
+        juce::Component::SafePointer<PromptPanel> safeThis(this);
+        card->onRepairAction = [safeThis, diagCopy]() {
+            if (safeThis == nullptr)
+                return;
+            const auto repairPrompt = diagCopy.buildRepairPrompt();
+            if (repairPrompt.isNotEmpty())
+                safeThis->promptInput.setText(repairPrompt, false);
+            safeThis->listeners.call(&PromptPanel::Listener::agentDiagnosticRepairRequested, diagCopy);
+        };
+        chatContainer.addAndMakeVisible(card);
+        layoutChatCards(true);
+    };
+
+    if (juce::MessageManager::existsAndIsCurrentThread())
+    {
+        apply();
+        return;
+    }
+
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, result]() {
+        if (safeThis != nullptr)
+            safeThis->appendGenerationDiagnosticCard(result);
+    });
+}
+
+PromptPanel::ChatMessageCard* PromptPanel::findProposalCard(const juce::String& proposalId) const
+{
+    if (proposalId.isEmpty())
+        return nullptr;
+    for (int i = chatCards.size() - 1; i >= 0; --i)
+    {
+        if (chatCards[i]->matchesProposalId(proposalId))
+            return chatCards[i];
+    }
+    return nullptr;
+}
+
+void PromptPanel::wireProposalCardActions(ChatMessageCard* card, const RsiProposalCardData& proposal)
+{
+    if (card == nullptr)
+        return;
+
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::Component::SafePointer<ChatMessageCard> safeCard(card);
+    const auto propCopy = proposal;
+
+    // Human-gated actions ONLY (zero silent auto-approval)
+    card->onPrimaryAction = [safeThis, safeCard, propCopy]() {
+        if (safeThis == nullptr)
+            return;
+        auto updated = propCopy;
+        safeThis->rsiBridgeClient.approveRsiProposal(propCopy.proposalId);
+        updated.status = "approved";
+        if (safeCard != nullptr)
+        {
+            safeCard->setProposalData(updated);
+            safeThis->wireProposalCardActions(safeCard.getComponent(), updated);
+            safeThis->layoutChatCards(false);
+        }
+        safeThis->listeners.call(&PromptPanel::Listener::agentRsiProposalActionDispatched,
+                                 juce::String(AgentBridgeClient::kMethodApproveRsiProposal),
+                                 propCopy.proposalId,
+                                 propCopy.genreId);
+    };
+
+    card->onSecondaryAction = [safeThis, safeCard, propCopy]() {
+        if (safeThis == nullptr)
+            return;
+        auto updated = propCopy;
+        safeThis->rsiBridgeClient.rejectRsiProposal(propCopy.proposalId, "Rejected in Agent Rail");
+        updated.status = "rejected";
+        if (safeCard != nullptr)
+        {
+            safeCard->setProposalData(updated);
+            safeThis->wireProposalCardActions(safeCard.getComponent(), updated);
+            safeThis->layoutChatCards(false);
+        }
+        safeThis->listeners.call(&PromptPanel::Listener::agentRsiProposalActionDispatched,
+                                 juce::String(AgentBridgeClient::kMethodRejectRsiProposal),
+                                 propCopy.proposalId,
+                                 propCopy.genreId);
+    };
+
+    card->onTertiaryAction = [safeThis, safeCard, propCopy]() {
+        if (safeThis == nullptr)
+            return;
+        auto updated = propCopy;
+        safeThis->rsiBridgeClient.rollbackGenrePack(propCopy.genreId, propCopy.baseVersion);
+        updated.status = "rolled_back";
+        if (safeCard != nullptr)
+        {
+            safeCard->setProposalData(updated);
+            safeThis->wireProposalCardActions(safeCard.getComponent(), updated);
+            safeThis->layoutChatCards(false);
+        }
+        safeThis->listeners.call(&PromptPanel::Listener::agentRsiProposalActionDispatched,
+                                 juce::String(AgentBridgeClient::kMethodRollbackGenrePack),
+                                 propCopy.proposalId,
+                                 propCopy.genreId);
+    };
+}
+
+void PromptPanel::applyRsiProposalCardOnMessageThread(const RsiProposalCardData& proposal)
+{
+    auto* card = findProposalCard(proposal.proposalId);
+    if (card == nullptr)
+    {
+        card = chatCards.add(new ChatMessageCard(
+            ChatMessageCard::Role::Proposal,
+            proposal.formatHeader(),
+            proposal.formatSignalSummary()));
+        card->onLayoutChanged = [this]() { layoutChatCards(false); };
+        chatContainer.addAndMakeVisible(card);
+    }
+
+    card->setProposalData(proposal);
+    wireProposalCardActions(card, proposal);
+    layoutChatCards(true);
+}
+
+void PromptPanel::appendRsiProposalCard(const RsiProposalCardData& proposal)
+{
+    if (juce::MessageManager::existsAndIsCurrentThread())
+    {
+        applyRsiProposalCardOnMessageThread(proposal);
+        return;
+    }
+
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, proposal]() {
+        if (safeThis != nullptr)
+            safeThis->applyRsiProposalCardOnMessageThread(proposal);
+    });
+}
+
+void PromptPanel::updateRsiProposalsFromJson(const juce::String& json)
+{
+    const auto proposals = AgentBridgeClient::parseProposalsFromJson(json);
+    if (proposals.empty())
+        return;
+
+    auto applyAll = [this, proposals]() {
+        for (const auto& p : proposals)
+            applyRsiProposalCardOnMessageThread(p);
+    };
+
+    if (juce::MessageManager::existsAndIsCurrentThread())
+    {
+        applyAll();
+        return;
+    }
+
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, proposals]() {
+        if (safeThis == nullptr)
+            return;
+        for (const auto& p : proposals)
+            safeThis->applyRsiProposalCardOnMessageThread(p);
+    });
+}
+
+void PromptPanel::refreshRsiProposals(const juce::String& genreId, const juce::String& status)
+{
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    rsiBridgeClient.listRsiProposals(genreId, status, [safeThis](const AgentBridgeClient::RpcResponse& resp) {
+        if (safeThis == nullptr || !resp.ok)
+            return;
+        const auto proposals = AgentBridgeClient::parseProposalsFromVar(resp.result);
+        for (const auto& p : proposals)
+            safeThis->appendRsiProposalCard(p);
+    });
+}
+
+void PromptPanel::emitActionCardFeedback(const juce::String& signalType,
+                                         int binaryLabel,
+                                         const juce::String& genreId,
+                                         const juce::String& providerTag,
+                                         double verifierReward,
+                                         double dwellSeconds)
+{
+    ProducerFeedbackPayload fb;
+    fb.sessionId = activeThreadId.isNotEmpty() ? activeThreadId : juce::String("default");
+    fb.genreId = genreId.isNotEmpty()
+        ? genreId
+        : (appState.getGenre().isNotEmpty() ? appState.getGenre() : juce::String("unknown"));
+    fb.signalType = signalType.isNotEmpty() ? signalType : juce::String("kept");
+    fb.binaryLabel = binaryLabel;
+    fb.dwellSeconds = juce::jmax(0.0, dwellSeconds);
+    fb.verifierReward = verifierReward;
+    fb.providerTag = providerTag.isNotEmpty() ? providerTag : getSelectedProviderId();
+
+    rsiBridgeClient.recordRsiFeedback(fb);
+    listeners.call(&PromptPanel::Listener::agentRsiFeedbackEmitted, fb);
 }
 
 void PromptPanel::layoutChatCards(bool scrollToBottom)
@@ -2703,6 +3179,78 @@ void PromptPanel::triggerLastCardTertiaryAction()
 {
     if (!chatCards.isEmpty() && chatCards.getLast()->onTertiaryAction)
         chatCards.getLast()->onTertiaryAction();
+}
+
+juce::String PromptPanel::getLastCardDiagnosticBadgeText() const
+{
+    return chatCards.isEmpty() ? juce::String() : chatCards.getLast()->getDiagnosticBadgeText();
+}
+
+bool PromptPanel::isLastCardRepairButtonVisible() const
+{
+    return !chatCards.isEmpty() && chatCards.getLast()->isRepairButtonVisible();
+}
+
+void PromptPanel::triggerLastCardRepairAction()
+{
+    if (!chatCards.isEmpty() && chatCards.getLast()->onRepairAction)
+        chatCards.getLast()->onRepairAction();
+}
+
+int PromptPanel::getRsiProposalCardCount() const
+{
+    int count = 0;
+    for (auto* card : chatCards)
+    {
+        if (card != nullptr && card->isRsiProposalCard())
+            ++count;
+    }
+    return count;
+}
+
+juce::String PromptPanel::getLastProposalCardStatus() const
+{
+    for (int i = chatCards.size() - 1; i >= 0; --i)
+    {
+        if (chatCards[i]->isRsiProposalCard())
+            return chatCards[i]->getProposalData().status;
+    }
+    return {};
+}
+
+juce::String PromptPanel::getLastProposalCardGenreId() const
+{
+    for (int i = chatCards.size() - 1; i >= 0; --i)
+    {
+        if (chatCards[i]->isRsiProposalCard())
+            return chatCards[i]->getProposalData().genreId;
+    }
+    return {};
+}
+
+juce::String PromptPanel::getLastProposalCardParetoSummary() const
+{
+    for (int i = chatCards.size() - 1; i >= 0; --i)
+    {
+        if (chatCards[i]->isRsiProposalCard())
+            return chatCards[i]->getProposalData().formatParetoSummary();
+    }
+    return {};
+}
+
+juce::StringArray PromptPanel::getLastProposalCardDiffLines() const
+{
+    juce::StringArray out;
+    for (int i = chatCards.size() - 1; i >= 0; --i)
+    {
+        if (chatCards[i]->isRsiProposalCard())
+        {
+            for (const auto& d : chatCards[i]->getProposalData().diffLines)
+                out.add(d.formatLine());
+            break;
+        }
+    }
+    return out;
 }
 
 //==============================================================================
@@ -3242,6 +3790,7 @@ void PromptPanel::onConnectionStatusChanged(bool connected)
 {
     auto apply = [this, connected]() {
         isConnected = connected;
+        rsiBridgeClient.setNetworkEnabled(connected);
         generateButton.setEnabled(!isGenerating);
         generateButton.setButtonText(connected ? "Generate" : "Generate (Offline)");
         if (!connected && !isGenerating)
@@ -3261,6 +3810,7 @@ void PromptPanel::onConnectionStatusChanged(bool connected)
         if (safeThis == nullptr)
             return;
         safeThis->isConnected = connected;
+        safeThis->rsiBridgeClient.setNetworkEnabled(connected);
         safeThis->generateButton.setEnabled(!safeThis->isGenerating);
         safeThis->generateButton.setButtonText(connected ? "Generate" : "Generate (Offline)");
         if (!connected && !safeThis->isGenerating)

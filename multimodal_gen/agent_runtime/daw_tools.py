@@ -15,8 +15,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import math
+from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from .contracts import AgencyMode, AgentActionCard, ToolActivityEvent
 from .settings import AgentSettingsStore
@@ -28,13 +29,20 @@ SANDBOX_EXEC_MIN_TIMEOUT_S = 1
 SANDBOX_EXEC_MAX_TIMEOUT_S = 30
 SANDBOX_EXEC_DEFAULT_TIMEOUT_S = 15
 
+SERVER_SCORE_PLAN_TOOLS = frozenset({
+    "author_score_plan",
+    "verify_score_plan_and_midi",
+    "regenerate_section",
+})
+
 
 @dataclass(frozen=True)
 class DawToolSpec:
     tool_name: str
-    category: str  # "transport" | "mixer" | "fx" | "midi" | "sandbox"
-    permission_tool_id: str  # "daw_transport_control" | "daw_mixer_control" | "daw_fx_control" | "daw_midi_edit" | "sandbox_exec"
+    category: str  # "transport" | "mixer" | "fx" | "midi" | "sandbox" | "score_plan"
+    permission_tool_id: str  # "daw_transport_control" | "daw_mixer_control" | "daw_fx_control" | "daw_midi_edit" | "sandbox_exec" | "author_score_plan" | "verify_score_plan_and_midi" | "regenerate_section"
     description: str
+    policy: str = "one_click"  # "auto" | "one_click" | "ask"
 
 
 DAW_TOOL_SPECS: Dict[str, DawToolSpec] = {
@@ -75,6 +83,29 @@ DAW_TOOL_SPECS: Dict[str, DawToolSpec] = {
         "sandbox",
         "sandbox_exec",
         "Run an offline script (net=0) in Apollo's isolated unkernel Wasm Linux sandbox",
+        policy="ask",
+    ),
+    # Slice 5A Frontier / Local ScorePlan & Verifier Bridge Tools
+    "author_score_plan": DawToolSpec(
+        "author_score_plan",
+        "score_plan",
+        "author_score_plan",
+        "Build and validate a strict ScorePlanV1 conditioned by the active Tier-1 GenrePack brief",
+        policy="auto",
+    ),
+    "verify_score_plan_and_midi": DawToolSpec(
+        "verify_score_plan_and_midi",
+        "score_plan",
+        "verify_score_plan_and_midi",
+        "Run deterministic symbolic & MIR verifiers returning VerifierDiagnosticV1 faults and scores",
+        policy="auto",
+    ),
+    "regenerate_section": DawToolSpec(
+        "regenerate_section",
+        "score_plan",
+        "regenerate_section",
+        "Perform bar- and track-scoped surgical regeneration via Apollo's section regenerator",
+        policy="one_click",
     ),
 }
 
@@ -264,6 +295,18 @@ def _default_summary(tool_name: str, params: Dict[str, Any]) -> str:
         return f"Quantize {params['track']} to {grid_str} ({strength_pct}%)"
     if tool_name == "sandbox_exec":
         return f"Run offline sandbox script: {params['title']}"
+    if tool_name == "author_score_plan":
+        g = str(params.get("genre") or "").strip()
+        return f"Author ScorePlanV1 ({g})" if g else "Author ScorePlanV1"
+    if tool_name == "verify_score_plan_and_midi":
+        g = str(params.get("genre") or "").strip()
+        return f"Verify ScorePlan & MIDI ({g})" if g else "Verify ScorePlan & MIDI"
+    if tool_name == "regenerate_section":
+        sb = int(params.get("start_bar", 0)) + 1
+        eb = int(params.get("end_bar", sb))
+        trks = params.get("target_tracks") or []
+        trk_note = f" [{', '.join(str(t) for t in trks[:3])}]" if trks else ""
+        return f"Regenerate bars {sb}-{eb}{trk_note}"
     return tool_name
 
 
@@ -430,6 +473,146 @@ def _validate_single_action_params(
             },
             "unkernel",
         )
+
+    if tool_name == "author_score_plan":
+        raw_plan = raw_params.get("score_plan") if "score_plan" in raw_params else raw_params.get("plan")
+        plan_obj: Optional[Dict[str, Any]] = None
+        if isinstance(raw_plan, dict):
+            plan_obj = dict(raw_plan)
+        elif isinstance(raw_plan, str) and raw_plan.strip():
+            try:
+                decoded = json.loads(raw_plan)
+                if isinstance(decoded, dict):
+                    plan_obj = decoded
+            except json.JSONDecodeError:
+                return None
+
+        prompt = _clean_str(raw_params.get("prompt"), max_len=1000)
+        if not prompt and plan_obj is not None:
+            prompt = _clean_str(plan_obj.get("prompt"), max_len=1000)
+        if not prompt and plan_obj is None:
+            return None
+
+        genre = _clean_str(raw_params.get("genre") or (plan_obj.get("genre") if plan_obj else ""), max_len=64)
+        out_params: Dict[str, Any] = {}
+        if prompt:
+            out_params["prompt"] = prompt
+        if genre:
+            out_params["genre"] = genre
+        if plan_obj is not None:
+            out_params["score_plan"] = plan_obj
+        bpm_val = _clamp_float(raw_params.get("bpm"), 30.0, 220.0, ndigits=2)
+        if bpm_val is not None:
+            out_params["bpm"] = bpm_val
+        key_val = _clean_str(raw_params.get("key"), max_len=16)
+        if key_val:
+            out_params["key"] = key_val
+        mode_val = _clean_str(raw_params.get("mode"), max_len=24).lower()
+        if mode_val:
+            out_params["mode"] = mode_val
+        bars_val = _clamp_int(
+            raw_params.get("duration_bars") if "duration_bars" in raw_params else raw_params.get("bars"),
+            4,
+            256,
+        )
+        if bars_val is not None:
+            out_params["duration_bars"] = bars_val
+        if isinstance(raw_params.get("time_signature"), (list, tuple)) and len(raw_params["time_signature"]) == 2:
+            ts0 = _clamp_int(raw_params["time_signature"][0], 1, 32)
+            ts1 = _clamp_int(raw_params["time_signature"][1], 1, 32)
+            if ts0 is not None and ts1 is not None:
+                out_params["time_signature"] = [ts0, ts1]
+        if raw_params.get("seed") is not None:
+            seed_v = _clamp_int(raw_params.get("seed"), 0, 2_147_483_647)
+            if seed_v is not None:
+                out_params["seed"] = seed_v
+        mood_val = _clean_str(raw_params.get("mood"), max_len=64)
+        if mood_val:
+            out_params["mood"] = mood_val
+        if isinstance(raw_params.get("constraints"), dict):
+            out_params["constraints"] = dict(raw_params["constraints"])
+        return (out_params, genre or "ScorePlan")
+
+    if tool_name == "verify_score_plan_and_midi":
+        raw_plan = raw_params.get("score_plan") if "score_plan" in raw_params else raw_params.get("plan")
+        plan_obj_v: Optional[Dict[str, Any]] = None
+        if isinstance(raw_plan, dict):
+            plan_obj_v = dict(raw_plan)
+        elif isinstance(raw_plan, str) and raw_plan.strip():
+            try:
+                decoded_v = json.loads(raw_plan)
+                if isinstance(decoded_v, dict):
+                    plan_obj_v = decoded_v
+            except json.JSONDecodeError:
+                return None
+        if plan_obj_v is None:
+            return None
+
+        out_v: Dict[str, Any] = {"score_plan": plan_obj_v}
+        midi_path = _clean_str(raw_params.get("midi_path"), max_len=512)
+        if midi_path:
+            out_v["midi_path"] = midi_path
+        genre_v = _clean_str(raw_params.get("genre") or plan_obj_v.get("genre"), max_len=64)
+        if genre_v:
+            out_v["genre"] = genre_v
+        key_v = _clean_str(raw_params.get("key"), max_len=16)
+        if key_v:
+            out_v["key"] = key_v
+        scale_v = _clean_str(raw_params.get("scale"), max_len=32)
+        if scale_v:
+            out_v["scale"] = scale_v
+        tempo_v = _clamp_float(raw_params.get("tempo"), 30.0, 220.0, ndigits=2)
+        if tempo_v is not None:
+            out_v["tempo"] = tempo_v
+        plan_id = _clean_str(raw_params.get("plan_id"), max_len=80)
+        if plan_id:
+            out_v["plan_id"] = plan_id
+        return (out_v, genre_v or "Verifier")
+
+    if tool_name == "regenerate_section":
+        start_bar = _clamp_int(raw_params.get("start_bar"), 0, 255)
+        end_bar = _clamp_int(raw_params.get("end_bar"), 1, 256)
+        if start_bar is None or end_bar is None or end_bar <= start_bar:
+            return None
+        out_r: Dict[str, Any] = {
+            "start_bar": start_bar,
+            "end_bar": end_bar,
+        }
+        src_midi = _clean_str(raw_params.get("source_midi_path") or raw_params.get("midi_path"), max_len=512)
+        if src_midi:
+            out_r["source_midi_path"] = src_midi
+        out_dir = _clean_str(raw_params.get("output_dir"), max_len=512)
+        if out_dir:
+            out_r["output_dir"] = out_dir
+        raw_tracks = raw_params.get("target_tracks") if "target_tracks" in raw_params else raw_params.get("tracks")
+        if isinstance(raw_tracks, (list, tuple)):
+            tracks_clean = [_clean_str(t, max_len=64) for t in raw_tracks if _clean_str(t, max_len=64)]
+            out_r["target_tracks"] = tracks_clean
+        else:
+            out_r["target_tracks"] = []
+        prompt_r = _clean_str(raw_params.get("prompt"), max_len=1000)
+        if prompt_r:
+            out_r["prompt"] = prompt_r
+        genre_r = _clean_str(raw_params.get("genre"), max_len=64)
+        if genre_r:
+            out_r["genre"] = genre_r
+        bpm_r = _clamp_int(raw_params.get("bpm"), 30, 240)
+        if bpm_r is not None:
+            out_r["bpm"] = bpm_r
+        key_r = _clean_str(raw_params.get("key"), max_len=16)
+        if key_r:
+            out_r["key"] = key_r
+        mode_r = _clean_str(raw_params.get("mode"), max_len=32)
+        if mode_r:
+            out_r["mode"] = mode_r
+        seed_r = _clamp_int(raw_params.get("seed"), 0, 2_147_483_647)
+        if seed_r is not None:
+            out_r["seed"] = seed_r
+        render_audio_r = _to_bool(raw_params.get("render_audio"))
+        if render_audio_r is not None:
+            out_r["render_audio"] = render_audio_r
+        target_lbl = f"bars {start_bar + 1}-{end_bar}"
+        return (out_r, target_lbl)
 
     return None
 
@@ -780,6 +963,18 @@ def build_daw_tools_prompt_instructions(
     if _cat_active("sandbox_exec"):
         tool_lines.append(
             '- Sandbox (offline net=0 only): sandbox_exec{title, script (<=4000 chars), timeout_s:1..30, network:"offline"}'
+        )
+    if _cat_active("author_score_plan"):
+        tool_lines.append(
+            "- ScorePlan (auto): author_score_plan{prompt, genre?, bpm?, key?, mode?, duration_bars?, score_plan?}"
+        )
+    if _cat_active("verify_score_plan_and_midi"):
+        tool_lines.append(
+            "- Verifier (auto): verify_score_plan_and_midi{score_plan, midi_path?, genre?}"
+        )
+    if _cat_active("regenerate_section"):
+        tool_lines.append(
+            "- Section Repair (1-click): regenerate_section{start_bar, end_bar, source_midi_path?, target_tracks?, prompt?, genre?}"
         )
 
     if not tool_lines:
@@ -1430,3 +1625,617 @@ def infer_offline_daw_actions(
             if len(actions) >= MAX_DAW_ACTIONS_PER_TURN:
                 break
     return actions
+
+
+# =============================================================================
+# Slice 5A Server-Side ScorePlan, Verifier & Section-Repair Tool Executors
+# =============================================================================
+
+_VALID_SCORE_PLAN_MODES = frozenset({
+    "major",
+    "minor",
+    "dorian",
+    "phrygian",
+    "lydian",
+    "mixolydian",
+    "locrian",
+})
+
+_VALID_TRACK_ROLES = frozenset({
+    "drums",
+    "bass",
+    "keys",
+    "lead",
+    "strings",
+    "fx",
+    "pad",
+})
+
+_NOTE_NAMES_FLAT = ("C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+_KEY_TO_SEMITONE: Dict[str, int] = {
+    "C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3,
+    "E": 4, "F": 5, "F#": 6, "Gb": 6, "G": 7, "G#": 8,
+    "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11,
+}
+
+
+def _normalize_track_role(raw_role: str) -> str:
+    low = str(raw_role or "").strip().lower()
+    if low in _VALID_TRACK_ROLES:
+        return low
+    if any(k in low for k in ("drum", "perc", "kick", "snare", "hat", "kebero", "shaker")):
+        return "drums"
+    if any(k in low for k in ("bass", "808", "sub", "log_drum")):
+        return "bass"
+    if any(k in low for k in ("string", "violin", "cello", "masenqo", "orch")):
+        return "strings"
+    if any(k in low for k in ("pad", "atmos", "ambient", "drone", "choir")):
+        return "pad"
+    if any(k in low for k in ("fx", "riser", "sweep", "texture", "vinyl")):
+        return "fx"
+    if any(k in low for k in ("lead", "melod", "sax", "trumpet", "horn", "flute", "washint", "vocal", "whine", "solo")):
+        return "lead"
+    return "keys"
+
+
+def _normalize_score_plan_key(raw_key: Any, fallback: str = "C") -> str:
+    text = str(raw_key or "").strip()
+    if not text:
+        return fallback
+    token = text.split()[0]
+    m = re.match(r"^([A-Ga-g])(#|b)?", token)
+    if not m:
+        return fallback
+    return m.group(1).upper() + (m.group(2) or "")
+
+
+def _roman_to_chord_symbol(roman: str, root_key: str) -> str:
+    from ..genre_pack_adapter import parse_roman_numeral_symbol
+
+    parsed = parse_roman_numeral_symbol(roman)
+    if parsed is None:
+        return f"{root_key}m"
+    semi, quality, _fn = parsed
+    tonic = _KEY_TO_SEMITONE.get(root_key, 0)
+    chord_root = _NOTE_NAMES_FLAT[(tonic + semi) % 12]
+    return f"{chord_root}{quality}"
+
+
+def _build_conditioned_score_plan_dict(
+    params: Dict[str, Any],
+    *,
+    genre_id: Optional[str],
+    runtime_spec: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    prompt = str(params.get("prompt") or "").strip() or (
+        f"{(genre_id or 'modern').replace('_', ' ')} instrumental arrangement"
+    )
+    rhythm = (runtime_spec or {}).get("rhythm") or {}
+    harmony = (runtime_spec or {}).get("harmony") or {}
+    roles_cfg = (runtime_spec or {}).get("roles") or {}
+    form_cfg = (runtime_spec or {}).get("form") or {}
+
+    bpm_range = rhythm.get("bpm_range") or [85.0, 130.0]
+    default_bpm = float(rhythm.get("default_bpm") or 105.0)
+    raw_bpm = _to_float(params.get("bpm"))
+    if raw_bpm is not None and 30.0 <= raw_bpm <= 220.0:
+        bpm = raw_bpm
+    else:
+        bpm = default_bpm
+    # Keep BPM within pack bounds when no explicit out-of-range override was forced
+    if raw_bpm is None and isinstance(bpm_range, (list, tuple)) and len(bpm_range) == 2:
+        bpm = max(float(bpm_range[0]), min(float(bpm_range[1]), bpm))
+
+    pref_keys = harmony.get("preferred_keys") or ["A", "C", "D", "G"]
+    default_key = _normalize_score_plan_key(pref_keys[0] if pref_keys else "A", fallback="A")
+    key = _normalize_score_plan_key(params.get("key"), fallback=default_key)
+
+    pack_mode = str(harmony.get("score_plan_mode_fallback") or "minor").strip().lower()
+    raw_mode = str(params.get("mode") or "").strip().lower()
+    mode = raw_mode if raw_mode in _VALID_SCORE_PLAN_MODES else (
+        pack_mode if pack_mode in _VALID_SCORE_PLAN_MODES else "minor"
+    )
+
+    raw_ts = params.get("time_signature")
+    if isinstance(raw_ts, (list, tuple)) and len(raw_ts) == 2:
+        time_sig = [int(raw_ts[0]), int(raw_ts[1])]
+    else:
+        def_meter = rhythm.get("default_meter") or [4, 4]
+        time_sig = [int(def_meter[0]), int(def_meter[1])]
+
+    # Build sections honoring requested duration_bars and GenrePack form
+    target_bars = _clamp_int(params.get("duration_bars"), 8, 256)
+    raw_sections = form_cfg.get("sections") or []
+    sections: List[Dict[str, Any]] = []
+    if isinstance(raw_sections, list) and len(raw_sections) >= 2:
+        for idx_s, s in enumerate(raw_sections):
+            if not isinstance(s, dict):
+                continue
+            s_type = str(s.get("type") or "verse")
+            s_name = str(s.get("name") or f"{s_type}_{idx_s + 1}")
+            s_bars = max(2, int(s.get("bars") or 4))
+            er = s.get("energy_range") or [0.4, 0.8]
+            tr = s.get("tension_range") or [0.3, 0.8]
+            energy = round((float(er[0]) + float(er[1])) / 2.0, 3)
+            tension = round((float(tr[0]) + float(tr[1])) / 2.0, 3)
+            sections.append({
+                "name": s_name,
+                "type": s_type,
+                "bars": s_bars,
+                "energy": max(0.0, min(1.0, energy)),
+                "tension": max(0.0, min(1.0, tension)),
+            })
+
+    if len(sections) < 2:
+        sections = [
+            {"name": "intro", "type": "intro", "bars": 4, "energy": 0.35, "tension": 0.25},
+            {"name": "verse_1", "type": "verse", "bars": 8, "energy": 0.62, "tension": 0.55},
+            {"name": "chorus_1", "type": "chorus", "bars": 8, "energy": 0.88, "tension": 0.85},
+            {"name": "outro", "type": "outro", "bars": 4, "energy": 0.30, "tension": 0.20},
+        ]
+
+    if target_bars is not None:
+        current_total = sum(int(s["bars"]) for s in sections)
+        if current_total != target_bars:
+            if target_bars <= 16:
+                half = max(4, target_bars // 2)
+                rem = max(4, target_bars - half)
+                sections = [
+                    {"name": "verse_1", "type": "verse", "bars": half, "energy": 0.55, "tension": 0.40},
+                    {"name": "chorus_1", "type": "chorus", "bars": rem, "energy": 0.88, "tension": 0.85},
+                ]
+            else:
+                delta = target_bars - current_total
+                if delta > 0:
+                    sections[-1]["bars"] = int(sections[-1]["bars"]) + delta
+                else:
+                    # Proportionally shrink while keeping >= 2 bars per section
+                    trimmed: List[Dict[str, Any]] = []
+                    acc = 0
+                    for sec in sections:
+                        if acc >= target_bars:
+                            break
+                        take = min(int(sec["bars"]), target_bars - acc)
+                        if take >= 2:
+                            copy_s = dict(sec)
+                            copy_s["bars"] = take
+                            trimmed.append(copy_s)
+                            acc += take
+                    if acc < target_bars and trimmed:
+                        trimmed[-1]["bars"] = int(trimmed[-1]["bars"]) + (target_bars - acc)
+                    if len(trimmed) >= 2:
+                        sections = trimmed
+
+    total_bars = sum(int(s["bars"]) for s in sections)
+
+    # Build bar-level tension_curve with guaranteed dynamic arc (std >= 0.12)
+    tension_curve: List[float] = []
+    for sec in sections:
+        base_t = float(sec.get("tension", 0.5))
+        s_bars = int(sec["bars"])
+        for b_idx in range(s_bars):
+            ramp = 0.04 * (b_idx / float(max(1, s_bars - 1))) if s_bars > 1 else 0.0
+            tension_curve.append(round(max(0.05, min(0.98, base_t + ramp)), 3))
+    if len(tension_curve) >= 2:
+        mean_t = sum(tension_curve) / float(len(tension_curve))
+        var_t = sum((v - mean_t) ** 2 for v in tension_curve) / float(len(tension_curve))
+        if math.sqrt(var_t) < 0.10:
+            n_tc = len(tension_curve)
+            tension_curve = [
+                round(0.25 + 0.65 * math.sin(math.pi * (i + 0.5) / float(n_tc)), 3)
+                for i in range(n_tc)
+            ]
+
+    # Build chord_map (>= 1 chord every 2 bars, >= 2 distinct chords) from pack section_cycles
+    section_cycles = harmony.get("section_cycles") or {}
+    verse_romans = (section_cycles.get("verse") or [["i", "IV", "bVI", "V"]])[0]
+    chorus_romans = (section_cycles.get("chorus") or [["bVI", "bVII", "i", "V"]])[0]
+    chord_map: List[Dict[str, Any]] = []
+    bar_cursor = 1
+    for sec in sections:
+        s_type = str(sec.get("type") or "verse")
+        s_bars = int(sec["bars"])
+        cycle = chorus_romans if s_type in ("chorus", "drop") else verse_romans
+        if not cycle:
+            cycle = ["i", "IV", "bVI", "V"]
+        for offset in range(0, s_bars, 2):
+            roman = str(cycle[(offset // 2) % len(cycle)])
+            chord_map.append({
+                "bar": bar_cursor + offset,
+                "chord": _roman_to_chord_symbol(roman, key),
+            })
+        bar_cursor += s_bars
+
+    # Guarantee >= 2 distinct chords
+    if len({c["chord"] for c in chord_map}) < 2 and len(chord_map) >= 2:
+        chord_map[-1]["chord"] = _roman_to_chord_symbol("V7", key)
+
+    # Build GenrePack-faithful tracks (covering mandatory roles & mandatory instruments, avoiding forbidden)
+    forbidden_inst = {str(x).strip().lower() for x in (roles_cfg.get("forbidden_instruments") or [])}
+    forbidden_drums = {str(x).strip().lower() for x in (roles_cfg.get("forbidden_drums") or [])}
+    forbidden_all = forbidden_inst | forbidden_drums
+    role_specs = roles_cfg.get("role_specs") or {}
+    mandatory_roles = list(roles_cfg.get("mandatory_roles") or ["drums", "bass", "keys"])
+    optional_roles = list(roles_cfg.get("optional_roles") or ["lead"])
+    mandatory_instruments = list(roles_cfg.get("mandatory_instruments") or [])
+
+    tracks: List[Dict[str, Any]] = []
+    used_instruments: set[str] = set()
+    used_roles: set[str] = set()
+
+    ordered_roles = list(dict.fromkeys([*mandatory_roles, *optional_roles[:2]]))
+    for raw_r in ordered_roles:
+        norm_r = _normalize_track_role(raw_r)
+        rspec = role_specs.get(raw_r) or role_specs.get(norm_r) or {}
+        inst = str(rspec.get("default_instrument") or "").strip()
+        if not inst or inst.lower() in forbidden_all:
+            fallback_insts = {
+                "drums": "drum_kit",
+                "bass": "bass",
+                "keys": "rhodes",
+                "lead": "synth_lead",
+                "strings": "strings",
+                "pad": "warm_pad",
+                "fx": "fx_riser",
+            }
+            inst = fallback_insts.get(norm_r, "piano")
+        if inst.lower() in used_instruments:
+            continue
+        track_entry: Dict[str, Any] = {
+            "role": norm_r,
+            "instrument": inst,
+        }
+        hints = rspec.get("pattern_hints") or []
+        if hints:
+            track_entry["pattern_hint"] = str(hints[0])
+        if rspec.get("default_octave") is not None:
+            track_entry["octave"] = int(rspec["default_octave"])
+        dr = rspec.get("density_range")
+        if isinstance(dr, (list, tuple)) and len(dr) == 2:
+            track_entry["density"] = round((float(dr[0]) + float(dr[1])) / 2.0, 3)
+        tracks.append(track_entry)
+        used_instruments.add(inst.lower())
+        used_roles.add(norm_r)
+
+    # Ensure every mandatory instrument appears explicitly on a track
+    for req_inst in mandatory_instruments:
+        clean_req = str(req_inst or "").strip()
+        if not clean_req or clean_req.lower() in used_instruments or clean_req.lower() in forbidden_all:
+            continue
+        req_role = _normalize_track_role(clean_req)
+        rspec = role_specs.get(req_role) or {}
+        track_entry = {
+            "role": req_role,
+            "instrument": clean_req,
+        }
+        hints = rspec.get("pattern_hints") or []
+        if hints:
+            track_entry["pattern_hint"] = str(hints[0])
+        tracks.append(track_entry)
+        used_instruments.add(clean_req.lower())
+        used_roles.add(req_role)
+
+    if len(tracks) < 2:
+        if "drums" not in used_roles and bool(roles_cfg.get("requires_drums", True)):
+            tracks.append({"role": "drums", "instrument": "drum_kit"})
+        if "bass" not in used_roles:
+            tracks.append({"role": "bass", "instrument": "bass"})
+        if len(tracks) < 2:
+            tracks.append({"role": "keys", "instrument": "rhodes"})
+
+    # Mastering from pack mix_targets
+    mix_targets = form_cfg.get("mix_targets") or {}
+    lufs_r = mix_targets.get("target_lufs_range") or [-14.0, -10.0]
+    bright_r = mix_targets.get("brightness_range") or [0.35, 0.70]
+    warm_r = mix_targets.get("warmth_range") or [0.45, 0.85]
+    target_lufs = round(max(-30.0, min(-6.0, (float(lufs_r[0]) + float(lufs_r[1])) / 2.0)), 2)
+    mastering: Dict[str, Any] = {
+        "target_lufs": target_lufs,
+        "brightness_target": round((float(bright_r[0]) + float(bright_r[1])) / 2.0, 3),
+        "warmth_target": round((float(warm_r[0]) + float(warm_r[1])) / 2.0, 3),
+    }
+    if mix_targets.get("production_preset"):
+        mastering["production_preset"] = str(mix_targets["production_preset"])
+
+    # Constraints
+    raw_uc = params.get("constraints")
+    user_constraints: Dict[str, Any] = raw_uc if isinstance(raw_uc, dict) else {}
+    avoid_inst_list = list(dict.fromkeys([
+        *(str(x) for x in (roles_cfg.get("forbidden_instruments") or []) if str(x).strip()),
+        *(str(x) for x in (user_constraints.get("avoid_instruments") or []) if str(x).strip()),
+    ]))
+    avoid_drum_list = list(dict.fromkeys([
+        *(str(x) for x in (roles_cfg.get("forbidden_drums") or []) if str(x).strip()),
+        *(str(x) for x in (user_constraints.get("avoid_drums") or []) if str(x).strip()),
+    ]))
+    constraints: Optional[Dict[str, Any]] = None
+    if avoid_inst_list or avoid_drum_list or user_constraints.get("max_polyphony"):
+        constraints = {}
+        if avoid_inst_list:
+            constraints["avoid_instruments"] = avoid_inst_list
+        if avoid_drum_list:
+            constraints["avoid_drums"] = avoid_drum_list
+        if user_constraints.get("max_polyphony"):
+            constraints["max_polyphony"] = max(1, int(user_constraints["max_polyphony"]))
+
+    plan_dict: Dict[str, Any] = {
+        "schema_version": "score_plan_v1",
+        "prompt": prompt,
+        "bpm": round(float(bpm), 2),
+        "key": key,
+        "mode": mode,
+        "time_signature": time_sig,
+        "genre": genre_id or str(params.get("genre") or "pop"),
+        "duration_bars": total_bars,
+        "sections": sections,
+        "chord_map": chord_map,
+        "tension_curve": tension_curve,
+        "tracks": tracks,
+        "mastering": mastering,
+    }
+    if params.get("mood"):
+        plan_dict["mood"] = str(params["mood"])
+    if params.get("seed") is not None:
+        plan_dict["seed"] = int(params["seed"])
+    if constraints:
+        plan_dict["constraints"] = constraints
+    return plan_dict
+
+
+def execute_author_score_plan(params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Server-side executor for ``author_score_plan`` (policy="auto").
+    Builds and/or strictly validates a ``ScorePlanV1`` conditioned by the active
+    Tier-1 ``GenrePack v1`` brief via ``multimodal_gen.genre_pack_adapter``.
+    """
+    from apollo_colab_kit.schemas.score_plan import validate_score_plan
+    from ..genre_pack_adapter import (
+        compile_frontier_brief,
+        detect_genre_from_prompt,
+        get_runtime_spec,
+        resolve_pack,
+    )
+
+    if not isinstance(params, dict):
+        return {"status": "error", "tool_name": "author_score_plan", "policy": "auto", "error": "params must be a dict"}
+
+    raw_plan = params.get("score_plan") if isinstance(params.get("score_plan"), dict) else None
+    prompt_text = str(params.get("prompt") or (raw_plan.get("prompt") if raw_plan else "") or "").strip()
+    genre_hint = str(params.get("genre") or (raw_plan.get("genre") if raw_plan else "") or "").strip()
+
+    resolved_genre = detect_genre_from_prompt(prompt_text, genre_hint=genre_hint or None)
+    pack = resolve_pack(resolved_genre or genre_hint) if (resolved_genre or genre_hint) else None
+    canonical_genre = str(pack.id) if pack is not None else (resolved_genre or genre_hint or "pop")
+    tier1_brief = compile_frontier_brief(canonical_genre) or ""
+    runtime_spec = get_runtime_spec(canonical_genre)
+
+    candidate: Dict[str, Any]
+    if raw_plan is not None:
+        candidate = dict(raw_plan)
+        candidate.setdefault("schema_version", "score_plan_v1")
+        if canonical_genre and not candidate.get("genre"):
+            candidate["genre"] = canonical_genre
+        if prompt_text and not candidate.get("prompt"):
+            candidate["prompt"] = prompt_text
+    else:
+        candidate = _build_conditioned_score_plan_dict(
+            params,
+            genre_id=canonical_genre,
+            runtime_spec=runtime_spec,
+        )
+
+    try:
+        validated = validate_score_plan(candidate)
+    except Exception as exc:
+        return {
+            "status": "error",
+            "tool_name": "author_score_plan",
+            "policy": "auto",
+            "genre_id": canonical_genre,
+            "genre_pack_resolved": pack is not None,
+            "tier1_brief": tier1_brief,
+            "error": str(exc),
+        }
+
+    return {
+        "status": "ok",
+        "tool_name": "author_score_plan",
+        "policy": "auto",
+        "genre_id": canonical_genre,
+        "genre_pack_resolved": pack is not None,
+        "tier1_brief": tier1_brief,
+        "score_plan": validated.to_schema_dict(),
+    }
+
+
+def execute_verify_score_plan_and_midi(params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Server-side executor for ``verify_score_plan_and_midi`` (policy="auto").
+    Runs ``apollo_colab_kit.verifiers.rewards.evaluate_with_diagnostics()`` and
+    returns a ``VerifierDiagnosticV1`` dict.
+    """
+    from apollo_colab_kit.verifiers.rewards import evaluate_with_diagnostics
+
+    if not isinstance(params, dict):
+        return {
+            "status": "error",
+            "tool_name": "verify_score_plan_and_midi",
+            "policy": "auto",
+            "error": "params must be a dict",
+        }
+
+    plan = params.get("score_plan") if "score_plan" in params else params.get("plan")
+    if plan is None:
+        return {
+            "status": "error",
+            "tool_name": "verify_score_plan_and_midi",
+            "policy": "auto",
+            "error": "score_plan is required",
+        }
+
+    midi_path = params.get("midi_path") or None
+    if isinstance(midi_path, str) and midi_path.strip() and not Path(midi_path).exists():
+        return {
+            "status": "error",
+            "tool_name": "verify_score_plan_and_midi",
+            "policy": "auto",
+            "error": f"midi_path does not exist: {midi_path}",
+        }
+
+    try:
+        score, diags = evaluate_with_diagnostics(
+            plan,
+            midi_path=midi_path,
+            genre=str(params["genre"]) if params.get("genre") else None,
+            key=str(params["key"]) if params.get("key") else None,
+            scale=str(params["scale"]) if params.get("scale") else None,
+            tempo=float(params["tempo"]) if params.get("tempo") is not None else None,
+            plan_id=str(params["plan_id"]) if params.get("plan_id") else None,
+        )
+        diag = diags[0]
+        return {
+            "status": "ok",
+            "tool_name": "verify_score_plan_and_midi",
+            "policy": "auto",
+            "composite_reward": round(float(score), 6),
+            "hard_gate_passed": bool(diag.hard_gate_passed),
+            "verifier_diagnostic": diag.to_schema_dict(),
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "tool_name": "verify_score_plan_and_midi",
+            "policy": "auto",
+            "error": str(exc),
+        }
+
+
+def execute_regenerate_section(
+    params: Dict[str, Any],
+    *,
+    regenerator_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Server-side executor for ``regenerate_section`` (policy="one_click").
+    Delegates bar- and track-scoped repair cleanly to
+    ``multimodal_gen.server.section_regenerator.regenerate_section``.
+    """
+    if not isinstance(params, dict):
+        return {
+            "status": "error",
+            "tool_name": "regenerate_section",
+            "policy": "one_click",
+            "error": "params must be a dict",
+        }
+
+    src_midi = str(params.get("source_midi_path") or params.get("midi_path") or "").strip()
+    if not src_midi:
+        return {
+            "status": "error",
+            "tool_name": "regenerate_section",
+            "policy": "one_click",
+            "error": "source_midi_path is required",
+        }
+    start_bar = _clamp_int(params.get("start_bar"), 0, 255)
+    end_bar = _clamp_int(params.get("end_bar"), 1, 256)
+    if start_bar is None or end_bar is None or end_bar <= start_bar:
+        return {
+            "status": "error",
+            "tool_name": "regenerate_section",
+            "policy": "one_click",
+            "error": "valid start_bar < end_bar is required",
+        }
+
+    out_dir = str(params.get("output_dir") or "").strip() or str(Path(src_midi).parent)
+    raw_tracks = params.get("target_tracks") if "target_tracks" in params else params.get("tracks")
+    target_tracks = [str(t).strip() for t in (raw_tracks or []) if str(t).strip()] if isinstance(raw_tracks, (list, tuple)) else []
+
+    fn = regenerator_fn
+    if fn is None:
+        from ..server.section_regenerator import regenerate_section as _regen_fn
+
+        fn = _regen_fn
+
+    try:
+        res = fn(
+            source_midi_path=src_midi,
+            start_bar=start_bar,
+            end_bar=end_bar,
+            output_dir=out_dir,
+            target_tracks=target_tracks,
+            prompt=str(params.get("prompt") or ""),
+            genre=str(params.get("genre") or ""),
+            bpm=int(params.get("bpm") or 0),
+            key=str(params.get("key") or ""),
+            mode=str(params.get("mode") or ""),
+            seed=int(params["seed"]) if params.get("seed") is not None else None,
+            render_audio=bool(params.get("render_audio", False)),
+        )
+        return {
+            "status": "ok",
+            "tool_name": "regenerate_section",
+            "policy": "one_click",
+            "result": res,
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "tool_name": "regenerate_section",
+            "policy": "one_click",
+            "error": str(exc),
+        }
+
+
+def execute_server_tool(
+    tool_name: str,
+    params: Dict[str, Any],
+    *,
+    settings_store: Optional[AgentSettingsStore] = None,
+    agency_mode: Union[AgencyMode, str] = AgencyMode.ONE_CLICK,
+    enabled_tool_ids: Optional[Sequence[str]] = None,
+    regenerator_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Validate permissions & arguments and dispatch one of the 3 Slice 5A server tools:
+    ``author_score_plan``, ``verify_score_plan_and_midi``, ``regenerate_section``.
+    """
+    norm_name = str(tool_name or "").strip().lower()
+    if norm_name not in SERVER_SCORE_PLAN_TOOLS:
+        return {"status": "error", "tool_name": norm_name, "error": f"Unsupported server tool '{norm_name}'"}
+
+    spec = DAW_TOOL_SPECS[norm_name]
+    agency = AgencyMode.parse(agency_mode)
+
+    if enabled_tool_ids is not None and spec.permission_tool_id not in set(enabled_tool_ids):
+        return {
+            "status": "denied",
+            "tool_name": norm_name,
+            "policy": spec.policy,
+            "error": f"Tool '{norm_name}' is disabled in active tool filter",
+        }
+
+    if settings_store is not None:
+        decision = settings_store.is_tool_allowed(spec.permission_tool_id, agency, tool_kind="score_plan")
+        if decision == "deny":
+            return {
+                "status": "denied",
+                "tool_name": norm_name,
+                "policy": spec.policy,
+                "error": f"Tool '{norm_name}' is denied by Setup -> Tools policy",
+            }
+
+    validated = _validate_single_action_params(norm_name, params if isinstance(params, dict) else {})
+    if validated is None:
+        return {
+            "status": "error",
+            "tool_name": norm_name,
+            "policy": spec.policy,
+            "error": f"Invalid or missing parameters for '{norm_name}'",
+        }
+
+    clean_params, _target = validated
+    if norm_name == "author_score_plan":
+        return execute_author_score_plan(clean_params)
+    if norm_name == "verify_score_plan_and_midi":
+        return execute_verify_score_plan_and_midi(clean_params)
+    return execute_regenerate_section(clean_params, regenerator_fn=regenerator_fn)

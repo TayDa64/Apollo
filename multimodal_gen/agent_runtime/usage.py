@@ -14,9 +14,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
+import math
 from pathlib import Path
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .contracts import (
     AGENT_RUNTIME_SCHEMA_VERSION,
@@ -24,7 +25,7 @@ from .contracts import (
     sanitize_metric_identifier,
     utc_now_iso,
 )
-from .settings import TelemetryPrivacyConfig, resolve_agent_config_dir
+from .settings import RsiSettingsConfig, TelemetryPrivacyConfig, resolve_agent_config_dir
 
 
 # Strict allowlist of keys permitted in usage persistence and telemetry exports
@@ -171,6 +172,7 @@ class AgentUsageTracker:
         self._lock = threading.RLock()
         self._path = Path(storage_path) if storage_path is not None else (resolve_agent_config_dir() / "agent_usage.json")
         self._hosts: Dict[str, HostUsageAggregate] = {}
+        self._rsi_daily: Dict[str, Dict[str, Any]] = {}
         self._load()
 
     @property
@@ -189,8 +191,32 @@ class AgentUsageTracker:
                         if isinstance(hdata, dict):
                             agg = HostUsageAggregate.from_dict(hdata)
                             self._hosts[hid] = agg
+                rsi_raw = raw.get("rsi_daily")
+                if isinstance(rsi_raw, dict):
+                    cleaned_rsi: Dict[str, Dict[str, Any]] = {}
+                    for day_key, d_val in rsi_raw.items():
+                        if isinstance(d_val, dict) and len(str(day_key)) == 10:
+                            provs_clean: Dict[str, Dict[str, Any]] = {}
+                            raw_provs = d_val.get("providers")
+                            if isinstance(raw_provs, dict):
+                                for pid, pdata in raw_provs.items():
+                                    if isinstance(pdata, dict):
+                                        safe_p = sanitize_metric_identifier(pid, default="unknown", max_len=64)
+                                        provs_clean[safe_p] = {
+                                            "usd": max(0.0, float(pdata.get("usd", 0.0) or 0.0)),
+                                            "tokens": max(0, int(pdata.get("tokens", 0) or 0)),
+                                            "repairs": max(0, int(pdata.get("repairs", 0) or 0)),
+                                        }
+                            cleaned_rsi[str(day_key)] = {
+                                "usd": max(0.0, float(d_val.get("usd", 0.0) or 0.0)),
+                                "tokens": max(0, int(d_val.get("tokens", 0) or 0)),
+                                "repairs": max(0, int(d_val.get("repairs", 0) or 0)),
+                                "providers": provs_clean,
+                            }
+                    self._rsi_daily = cleaned_rsi
         except Exception:
             self._hosts = {}
+            self._rsi_daily = {}
 
     def _save_locked(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -204,6 +230,22 @@ class AgentUsageTracker:
                     "total_latency_ms": agg.total_latency_ms,
                 }
                 for hid, agg in self._hosts.items()
+            },
+            "rsi_daily": {
+                day_key: {
+                    "usd": round(float(entry.get("usd", 0.0)), 6),
+                    "tokens": int(entry.get("tokens", 0)),
+                    "repairs": int(entry.get("repairs", 0)),
+                    "providers": {
+                        pid: {
+                            "usd": round(float(pdata.get("usd", 0.0)), 6),
+                            "tokens": int(pdata.get("tokens", 0)),
+                            "repairs": int(pdata.get("repairs", 0)),
+                        }
+                        for pid, pdata in (entry.get("providers") or {}).items()
+                    },
+                }
+                for day_key, entry in self._rsi_daily.items()
             },
         }
         tmp = self._path.with_suffix(".json.tmp")
@@ -361,5 +403,172 @@ class AgentUsageTracker:
                 return {"status": "ok", "scope": host_id, "cleared": existed}
             count = len(self._hosts)
             self._hosts.clear()
+            self._rsi_daily.clear()
             self._save_locked()
             return {"status": "ok", "scope": "all", "cleared_hosts": count}
+
+    # ------------------------------------------------------------------
+    # Slice 5A RSI Repair Daily Budget Caps (Zero-PII, Strictly Numeric)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _today_utc_key() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def get_rsi_daily_usage(self, date_utc: Optional[str] = None) -> Dict[str, Any]:
+        """Return strictly numeric RSI repair spend totals for the requested UTC day."""
+        day_key = (date_utc or "").strip() or self._today_utc_key()
+        with self._lock:
+            entry = self._rsi_daily.get(day_key) or {}
+            providers = {
+                pid: dict(pdata)
+                for pid, pdata in (entry.get("providers") or {}).items()
+                if isinstance(pdata, dict)
+            }
+            return {
+                "date_utc": day_key,
+                "usd": round(float(entry.get("usd", 0.0)), 6),
+                "tokens": int(entry.get("tokens", 0)),
+                "repairs": int(entry.get("repairs", 0)),
+                "providers": providers,
+            }
+
+    def can_spend_rsi_repair(
+        self,
+        provider_id: str,
+        estimated_usd: float,
+        estimated_tokens: int,
+        *,
+        rsi_settings: Optional[RsiSettingsConfig] = None,
+        daily_usd_cap: Optional[float] = None,
+        daily_token_cap: Optional[int] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Check whether a Fast-Loop RSI repair call fits within today's daily USD and token caps.
+
+        Returns ``(allowed: bool, reason: str)``.
+        Local unmetered execution (``apollo_local`` with ``estimated_usd <= 0``) is always allowed.
+        """
+        safe_prov = sanitize_metric_identifier(provider_id, default="apollo_local", max_len=64)
+        est_usd = float(estimated_usd) if (not isinstance(estimated_usd, bool) and math.isfinite(float(estimated_usd))) else 0.0
+        est_tok = int(estimated_tokens) if not isinstance(estimated_tokens, bool) else 0
+        est_usd = max(0.0, est_usd)
+        est_tok = max(0, est_tok)
+
+        if safe_prov in ("apollo_local", "local") and est_usd <= 0.0:
+            return (True, "local_provider_unmetered")
+
+        cfg = rsi_settings or RsiSettingsConfig()
+        usd_cap = float(daily_usd_cap) if daily_usd_cap is not None else float(cfg.rsi_daily_usd_cap)
+        tok_cap = int(daily_token_cap) if daily_token_cap is not None else int(cfg.rsi_daily_token_cap)
+        usd_cap = max(0.0, usd_cap)
+        tok_cap = max(0, tok_cap)
+
+        day_key = self._today_utc_key()
+        with self._lock:
+            entry = self._rsi_daily.get(day_key) or {}
+            used_usd = float(entry.get("usd", 0.0))
+            used_tokens = int(entry.get("tokens", 0))
+
+        if (used_usd + est_usd) > (usd_cap + 1e-9):
+            return (
+                False,
+                f"daily_usd_cap_exceeded: used={used_usd:.4f} + est={est_usd:.4f} > cap={usd_cap:.4f}",
+            )
+        if (used_tokens + est_tok) > tok_cap:
+            return (
+                False,
+                f"daily_token_cap_exceeded: used={used_tokens} + est={est_tok} > cap={tok_cap}",
+            )
+        return (True, "within_daily_budget")
+
+    def record_rsi_repair_usage(
+        self,
+        provider_id: str,
+        usd: float,
+        tokens: int,
+    ) -> Dict[str, Any]:
+        """Record strictly numeric RSI repair spend against today's UTC budget ledger."""
+        safe_prov = sanitize_metric_identifier(provider_id, default="apollo_local", max_len=64)
+        spend_usd = float(usd) if (not isinstance(usd, bool) and math.isfinite(float(usd))) else 0.0
+        spend_tok = int(tokens) if not isinstance(tokens, bool) else 0
+        spend_usd = max(0.0, spend_usd)
+        spend_tok = max(0, spend_tok)
+
+        now_utc = datetime.now(timezone.utc)
+        day_key = now_utc.strftime("%Y-%m-%d")
+
+        with self._lock:
+            bucket = self._rsi_daily.setdefault(
+                day_key,
+                {"usd": 0.0, "tokens": 0, "repairs": 0, "providers": {}},
+            )
+            bucket["usd"] = round(float(bucket.get("usd", 0.0)) + spend_usd, 6)
+            bucket["tokens"] = int(bucket.get("tokens", 0)) + spend_tok
+            bucket["repairs"] = int(bucket.get("repairs", 0)) + 1
+
+            provs = bucket.setdefault("providers", {})
+            p_bucket = provs.setdefault(safe_prov, {"usd": 0.0, "tokens": 0, "repairs": 0})
+            p_bucket["usd"] = round(float(p_bucket.get("usd", 0.0)) + spend_usd, 6)
+            p_bucket["tokens"] = int(p_bucket.get("tokens", 0)) + spend_tok
+            p_bucket["repairs"] = int(p_bucket.get("repairs", 0)) + 1
+
+            # Retain up to 90 UTC days of RSI spend buckets
+            cutoff_day = (now_utc - timedelta(days=90)).strftime("%Y-%m-%d")
+            for existing_day in list(self._rsi_daily.keys()):
+                if existing_day < cutoff_day:
+                    self._rsi_daily.pop(existing_day, None)
+
+            self._save_locked()
+            return {
+                "date_utc": day_key,
+                "provider_id": safe_prov,
+                "daily_usd": bucket["usd"],
+                "daily_tokens": bucket["tokens"],
+                "daily_repairs": bucket["repairs"],
+            }
+
+
+_DEFAULT_RSI_USAGE_TRACKER_LOCK = threading.Lock()
+_DEFAULT_RSI_USAGE_TRACKER: Optional[AgentUsageTracker] = None
+
+
+def _get_default_rsi_tracker() -> AgentUsageTracker:
+    global _DEFAULT_RSI_USAGE_TRACKER
+    with _DEFAULT_RSI_USAGE_TRACKER_LOCK:
+        if _DEFAULT_RSI_USAGE_TRACKER is None:
+            _DEFAULT_RSI_USAGE_TRACKER = AgentUsageTracker()
+        return _DEFAULT_RSI_USAGE_TRACKER
+
+
+def can_spend_rsi_repair(
+    provider_id: str,
+    estimated_usd: float,
+    estimated_tokens: int,
+    *,
+    tracker: Optional[AgentUsageTracker] = None,
+    rsi_settings: Optional[RsiSettingsConfig] = None,
+    daily_usd_cap: Optional[float] = None,
+    daily_token_cap: Optional[int] = None,
+) -> Tuple[bool, str]:
+    """Module-level helper delegating to ``AgentUsageTracker.can_spend_rsi_repair``."""
+    active = tracker if tracker is not None else _get_default_rsi_tracker()
+    return active.can_spend_rsi_repair(
+        provider_id=provider_id,
+        estimated_usd=estimated_usd,
+        estimated_tokens=estimated_tokens,
+        rsi_settings=rsi_settings,
+        daily_usd_cap=daily_usd_cap,
+        daily_token_cap=daily_token_cap,
+    )
+
+
+def record_rsi_repair_usage(
+    provider_id: str,
+    usd: float,
+    tokens: int,
+    *,
+    tracker: Optional[AgentUsageTracker] = None,
+) -> Dict[str, Any]:
+    """Module-level helper delegating to ``AgentUsageTracker.record_rsi_repair_usage``."""
+    active = tracker if tracker is not None else _get_default_rsi_tracker()
+    return active.record_rsi_repair_usage(provider_id=provider_id, usd=usd, tokens=tokens)

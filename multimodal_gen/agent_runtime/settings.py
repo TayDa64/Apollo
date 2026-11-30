@@ -390,6 +390,102 @@ class TelemetryPrivacyConfig:
         )
 
 
+_RSI_FIELD_NAMES: Tuple[str, ...] = (
+    "rsi_fast_local_best_of_n",
+    "rsi_fast_local_max_repairs",
+    "rsi_fast_frontier_max_repairs",
+    "rsi_fast_frontier_hard_gate_only",
+    "rsi_daily_usd_cap",
+    "rsi_daily_token_cap",
+    "rsi_medium_feedback_enabled",
+    "rsi_frontier_distill_opt_in",
+    "rsi_distill_provider_allowlist",
+)
+
+
+@dataclass
+class RsiSettingsConfig:
+    """
+    Slice 5A Recursive Self-Improvement (RSI) settings with locked /grill-me defaults.
+    - Frontier distillation is STRICTLY opt-in OFF by default.
+    - Daily USD & token budget caps bound paid Frontier auto-repairs.
+    """
+
+    rsi_fast_local_best_of_n: int = 2
+    rsi_fast_local_max_repairs: int = 1
+    rsi_fast_frontier_max_repairs: int = 1
+    rsi_fast_frontier_hard_gate_only: bool = True
+    rsi_daily_usd_cap: float = 2.0
+    rsi_daily_token_cap: int = 250_000
+    rsi_medium_feedback_enabled: bool = True
+    rsi_frontier_distill_opt_in: bool = False
+    rsi_distill_provider_allowlist: Dict[str, bool] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.rsi_fast_local_best_of_n = max(1, min(4, int(self.rsi_fast_local_best_of_n)))
+        self.rsi_fast_local_max_repairs = max(0, min(3, int(self.rsi_fast_local_max_repairs)))
+        self.rsi_fast_frontier_max_repairs = max(0, min(2, int(self.rsi_fast_frontier_max_repairs)))
+        self.rsi_fast_frontier_hard_gate_only = bool(self.rsi_fast_frontier_hard_gate_only)
+        try:
+            usd_val = float(self.rsi_daily_usd_cap)
+            if usd_val != usd_val or usd_val < 0.0:
+                usd_val = 0.0
+        except (TypeError, ValueError):
+            usd_val = 2.0
+        self.rsi_daily_usd_cap = round(min(1000.0, usd_val), 4)
+        try:
+            tok_val = int(self.rsi_daily_token_cap)
+        except (TypeError, ValueError):
+            tok_val = 250_000
+        self.rsi_daily_token_cap = max(0, min(100_000_000, tok_val))
+        self.rsi_medium_feedback_enabled = bool(self.rsi_medium_feedback_enabled)
+        self.rsi_frontier_distill_opt_in = bool(self.rsi_frontier_distill_opt_in)
+        clean_allow: Dict[str, bool] = {}
+        if isinstance(self.rsi_distill_provider_allowlist, dict):
+            for k, v in self.rsi_distill_provider_allowlist.items():
+                key = str(k or "").strip()
+                if key:
+                    clean_allow[key] = bool(v)
+        self.rsi_distill_provider_allowlist = clean_allow
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "rsi_fast_local_best_of_n": self.rsi_fast_local_best_of_n,
+            "rsi_fast_local_max_repairs": self.rsi_fast_local_max_repairs,
+            "rsi_fast_frontier_max_repairs": self.rsi_fast_frontier_max_repairs,
+            "rsi_fast_frontier_hard_gate_only": bool(self.rsi_fast_frontier_hard_gate_only),
+            "rsi_daily_usd_cap": float(self.rsi_daily_usd_cap),
+            "rsi_daily_token_cap": int(self.rsi_daily_token_cap),
+            "rsi_medium_feedback_enabled": bool(self.rsi_medium_feedback_enabled),
+            "rsi_frontier_distill_opt_in": bool(self.rsi_frontier_distill_opt_in),
+            "rsi_distill_provider_allowlist": dict(self.rsi_distill_provider_allowlist),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "RsiSettingsConfig":
+        if not isinstance(data, dict):
+            return cls()
+        clean = strip_secret_fields(dict(data))
+        raw_allow = clean.get("rsi_distill_provider_allowlist")
+        allow_map: Dict[str, bool] = {}
+        if isinstance(raw_allow, dict):
+            for k, v in raw_allow.items():
+                key = str(k or "").strip()
+                if key:
+                    allow_map[key] = bool(v)
+        return cls(
+            rsi_fast_local_best_of_n=int(clean.get("rsi_fast_local_best_of_n", 2)),
+            rsi_fast_local_max_repairs=int(clean.get("rsi_fast_local_max_repairs", 1)),
+            rsi_fast_frontier_max_repairs=int(clean.get("rsi_fast_frontier_max_repairs", 1)),
+            rsi_fast_frontier_hard_gate_only=bool(clean.get("rsi_fast_frontier_hard_gate_only", True)),
+            rsi_daily_usd_cap=float(clean.get("rsi_daily_usd_cap", 2.0)),
+            rsi_daily_token_cap=int(clean.get("rsi_daily_token_cap", 250_000)),
+            rsi_medium_feedback_enabled=bool(clean.get("rsi_medium_feedback_enabled", True)),
+            rsi_frontier_distill_opt_in=bool(clean.get("rsi_frontier_distill_opt_in", False)),
+            rsi_distill_provider_allowlist=allow_map,
+        )
+
+
 VALID_MODEL_TIERS: Tuple[str, ...] = ("local_e4b", "local_26b", "remote_http")
 DEFAULT_REMOTE_MODEL_ID = "gemma-4-26b-a4b"
 
@@ -828,6 +924,33 @@ def default_tools() -> List[ToolSetting]:
             category="sandbox",
             builtin=True,
         ),
+        ToolSetting(
+            tool_id="author_score_plan",
+            name="Author ScorePlan V1",
+            description="Builds and validates a strict ScorePlanV1 conditioned by the active Tier-1 GenrePack brief.",
+            enabled=True,
+            permission_policy="allow",
+            category="score_plan",
+            builtin=True,
+        ),
+        ToolSetting(
+            tool_id="verify_score_plan_and_midi",
+            name="Verify ScorePlan & MIDI",
+            description="Runs deterministic MIR & symbolic verifiers returning VerifierDiagnosticV1 faults and scores.",
+            enabled=True,
+            permission_policy="allow",
+            category="score_plan",
+            builtin=True,
+        ),
+        ToolSetting(
+            tool_id="regenerate_section",
+            name="Regenerate Bar/Track Section",
+            description="Performs bar- and track-scoped surgical regeneration via Apollo's section regenerator.",
+            enabled=True,
+            permission_policy="allow",
+            category="score_plan",
+            builtin=True,
+        ),
     ]
 
 
@@ -1199,6 +1322,9 @@ _SLICE2_DAW_TOOL_IDS: Tuple[str, ...] = (
     "daw_fx_control",
     "daw_midi_edit",
     "sandbox_exec",
+    "author_score_plan",
+    "verify_score_plan_and_midi",
+    "regenerate_section",
 )
 
 
@@ -1258,10 +1384,85 @@ class AgentUserSettings:
     provider_instances: List[ProviderInstanceConfig] = field(default_factory=default_provider_instances)
     telemetry: TelemetryPrivacyConfig = field(default_factory=TelemetryPrivacyConfig)
     model_storage: ModelStorageConfig = field(default_factory=ModelStorageConfig)
+    rsi: RsiSettingsConfig = field(default_factory=RsiSettingsConfig)
 
     def __post_init__(self) -> None:
         _sync_instances_and_acp_hosts(self.acp_hosts, self.provider_instances)
         _ensure_builtin_daw_tools(self.tools)
+
+    @property
+    def rsi_fast_local_best_of_n(self) -> int:
+        return self.rsi.rsi_fast_local_best_of_n
+
+    @rsi_fast_local_best_of_n.setter
+    def rsi_fast_local_best_of_n(self, value: int) -> None:
+        self.rsi.rsi_fast_local_best_of_n = max(1, min(4, int(value)))
+
+    @property
+    def rsi_fast_local_max_repairs(self) -> int:
+        return self.rsi.rsi_fast_local_max_repairs
+
+    @rsi_fast_local_max_repairs.setter
+    def rsi_fast_local_max_repairs(self, value: int) -> None:
+        self.rsi.rsi_fast_local_max_repairs = max(0, min(3, int(value)))
+
+    @property
+    def rsi_fast_frontier_max_repairs(self) -> int:
+        return self.rsi.rsi_fast_frontier_max_repairs
+
+    @rsi_fast_frontier_max_repairs.setter
+    def rsi_fast_frontier_max_repairs(self, value: int) -> None:
+        self.rsi.rsi_fast_frontier_max_repairs = max(0, min(2, int(value)))
+
+    @property
+    def rsi_fast_frontier_hard_gate_only(self) -> bool:
+        return self.rsi.rsi_fast_frontier_hard_gate_only
+
+    @rsi_fast_frontier_hard_gate_only.setter
+    def rsi_fast_frontier_hard_gate_only(self, value: bool) -> None:
+        self.rsi.rsi_fast_frontier_hard_gate_only = bool(value)
+
+    @property
+    def rsi_daily_usd_cap(self) -> float:
+        return self.rsi.rsi_daily_usd_cap
+
+    @rsi_daily_usd_cap.setter
+    def rsi_daily_usd_cap(self, value: float) -> None:
+        self.rsi.rsi_daily_usd_cap = round(max(0.0, min(1000.0, float(value))), 4)
+
+    @property
+    def rsi_daily_token_cap(self) -> int:
+        return self.rsi.rsi_daily_token_cap
+
+    @rsi_daily_token_cap.setter
+    def rsi_daily_token_cap(self, value: int) -> None:
+        self.rsi.rsi_daily_token_cap = max(0, min(100_000_000, int(value)))
+
+    @property
+    def rsi_medium_feedback_enabled(self) -> bool:
+        return self.rsi.rsi_medium_feedback_enabled
+
+    @rsi_medium_feedback_enabled.setter
+    def rsi_medium_feedback_enabled(self, value: bool) -> None:
+        self.rsi.rsi_medium_feedback_enabled = bool(value)
+
+    @property
+    def rsi_frontier_distill_opt_in(self) -> bool:
+        return self.rsi.rsi_frontier_distill_opt_in
+
+    @rsi_frontier_distill_opt_in.setter
+    def rsi_frontier_distill_opt_in(self, value: bool) -> None:
+        self.rsi.rsi_frontier_distill_opt_in = bool(value)
+
+    @property
+    def rsi_distill_provider_allowlist(self) -> Dict[str, bool]:
+        return self.rsi.rsi_distill_provider_allowlist
+
+    @rsi_distill_provider_allowlist.setter
+    def rsi_distill_provider_allowlist(self, value: Dict[str, bool]) -> None:
+        self.rsi.rsi_distill_provider_allowlist = {
+            str(k).strip(): bool(v) for k, v in (value or {}).items() if str(k).strip()
+        }
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1277,6 +1478,7 @@ class AgentUserSettings:
             "provider_instances": [p.to_dict() for p in self.provider_instances],
             "telemetry": self.telemetry.to_dict(),
             "model_storage": self.model_storage.to_dict(),
+            "rsi": self.rsi.to_dict(),
         }
 
     @classmethod
@@ -1307,6 +1509,13 @@ class AgentUserSettings:
                 *[ProviderInstanceConfig.from_acp_host_config(h) for h in acp_hosts],
             ]
 
+        rsi_merged: Dict[str, Any] = {}
+        if isinstance(data.get("rsi"), dict):
+            rsi_merged.update(data["rsi"])
+        for fname in _RSI_FIELD_NAMES:
+            if fname in data:
+                rsi_merged[fname] = data[fname]
+
         return cls(
             schema_version=int(data.get("schema_version", AGENT_RUNTIME_SCHEMA_VERSION) or AGENT_RUNTIME_SCHEMA_VERSION),
             default_provider_id=str(data.get("default_provider_id", "apollo_local")).strip() or "apollo_local",
@@ -1326,6 +1535,7 @@ class AgentUserSettings:
             provider_instances=provider_instances,
             telemetry=TelemetryPrivacyConfig.from_dict(data.get("telemetry")),
             model_storage=ModelStorageConfig.from_dict(data.get("model_storage")),
+            rsi=RsiSettingsConfig.from_dict(rsi_merged),
         )
 
 
@@ -1464,6 +1674,19 @@ class AgentSettingsStore:
                 current_ms = self._settings.model_storage.to_dict()
                 current_ms.update(strip_secret_fields(dict(patch["update_model_storage"])))
                 self._settings.model_storage = ModelStorageConfig.from_dict(current_ms)
+
+            # Slice 5A RSI settings updates (nested `rsi` dict or top-level `rsi_*` keys)
+            rsi_patch_present = isinstance(patch.get("rsi"), dict) or any(
+                fname in patch for fname in _RSI_FIELD_NAMES
+            )
+            if rsi_patch_present:
+                current_rsi = self._settings.rsi.to_dict()
+                if isinstance(patch.get("rsi"), dict):
+                    current_rsi.update(strip_secret_fields(dict(patch["rsi"])))
+                for fname in _RSI_FIELD_NAMES:
+                    if fname in patch:
+                        current_rsi[fname] = patch[fname]
+                self._settings.rsi = RsiSettingsConfig.from_dict(current_rsi)
 
             # Support convenient targeted mutations
             if isinstance(patch.get("toggle_skill"), dict):

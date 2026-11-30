@@ -260,6 +260,91 @@ def extract_render_report_result_diagnostics(results: Dict[str, Any]) -> Dict[st
     return diagnostics
 
 
+def run_post_render_audio_audit(
+    audio_path: str,
+    target_genre: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Run Tier-B ``OutputAnalyzer`` GenrePack mix-target check on a rendered WAV.
+
+    Returns a compact additive metadata dictionary suitable for ``SCHEMA_VERSION = 1``
+    OSC/JSON-RPC payloads, or ``None`` if the audio file is absent or analysis
+    is unavailable. Never raises so post-render auditing cannot break generation.
+    """
+    raw_path = str(audio_path or "").strip()
+    if not raw_path:
+        return None
+    try:
+        audio_file = Path(raw_path)
+        if not audio_file.exists() or not audio_file.is_file():
+            return None
+        from ..output_analyzer import OutputAnalyzer
+
+        genre_arg = str(target_genre or "").strip() or "pop"
+        report = OutputAnalyzer().analyze(str(audio_file), target_genre=genre_arg)
+        if report.analysis_error:
+            return {
+                "passed": bool(report.passed),
+                "target_genre": report.target_genre,
+                "analysis_error": report.analysis_error,
+            }
+
+        mix_audit = report.genre_pack_mix_audit if isinstance(report.genre_pack_mix_audit, dict) else None
+        compact: Dict[str, Any] = {
+            "passed": bool(report.passed),
+            "target_genre": report.target_genre,
+            "genre_match_score": round(float(report.genre_match_score), 4),
+            "issue_count": len(report.issues),
+            "correction_count": len(report.corrections),
+        }
+        if mix_audit is not None:
+            compact["genre_pack_id"] = mix_audit.get("genre_pack_id")
+            compact["mix_audit_passed"] = bool(mix_audit.get("passed", False))
+            compact["mix_audit_score"] = round(float(mix_audit.get("score", 0.0)), 4)
+            if mix_audit.get("production_preset"):
+                compact["production_preset"] = mix_audit.get("production_preset")
+        if report.spectral is not None:
+            spec_compact: Dict[str, Any] = {
+                "centroid_hz": round(float(report.spectral.centroid_hz), 1),
+                "sub_bass_energy_ratio": round(float(report.spectral.sub_bass_energy_ratio), 4),
+                "dynamic_range_db": round(float(report.spectral.dynamic_range_db), 1),
+            }
+            if report.spectral.integrated_lufs is not None:
+                spec_compact["integrated_lufs"] = round(float(report.spectral.integrated_lufs), 2)
+            if report.spectral.silence_ratio is not None:
+                spec_compact["silence_ratio"] = round(float(report.spectral.silence_ratio), 4)
+            compact["spectral"] = spec_compact
+
+        combined_issues: List[Dict[str, Any]] = [
+            {
+                "severity": i.severity,
+                "category": i.category,
+                "metric_name": i.metric_name,
+                "message": i.message,
+            }
+            for i in report.issues[:6]
+        ]
+        if mix_audit is not None:
+            seen_msgs = {item["message"] for item in combined_issues}
+            for mi in mix_audit.get("issues") or []:
+                if len(combined_issues) >= 6:
+                    break
+                if isinstance(mi, dict) and mi.get("message") not in seen_msgs:
+                    combined_issues.append(
+                        {
+                            "severity": mi.get("severity", "warning"),
+                            "category": mi.get("category", "mix"),
+                            "metric_name": mi.get("metric_name", ""),
+                            "message": mi.get("message", ""),
+                        }
+                    )
+                    seen_msgs.add(str(mi.get("message", "")))
+        if combined_issues:
+            compact["issues"] = combined_issues
+        return compact
+    except Exception:
+        return None
+
+
 def build_run_generation_kwargs(
     request: GenerationRequest,
     output_dir: str,
@@ -816,6 +901,10 @@ class GenerationWorker:
             # Build result
             duration = time.time() - start_time
             render_diagnostics = extract_render_report_result_diagnostics(results)
+            audio_audit = run_post_render_audio_audit(
+                str(results.get("audio") or ""),
+                str(results.get("genre") or task.request.genre or ""),
+            )
             
             # Build takes list from the results dictionary for TakeLanePanel
             # Format: {track_name: [{take_id, midi_track_name, variation_type, seed, ...}, ...]}
@@ -840,6 +929,20 @@ class GenerationWorker:
                                 "seed": 0,
                             })
             
+            result_metadata: Dict[str, Any] = {
+                "bpm": results.get("bpm"),
+                "key": results.get("key"),
+                "genre": results.get("genre"),
+                "sections": results.get("sections", []),
+                "orchestral_stage_preset": results.get("orchestral_stage_preset", ""),
+                "orchestral_stage_preset_resolved": results.get("orchestral_stage_preset_resolved", ""),
+                "neural_planner": neural_diag,
+            }
+            if isinstance(neural_diag, dict) and isinstance(neural_diag.get("verifier_diagnostic"), dict):
+                result_metadata["verifier_diagnostic"] = neural_diag["verifier_diagnostic"]
+            if audio_audit is not None:
+                result_metadata["audio_audit"] = audio_audit
+
             result = GenerationResult(
                 task_id=task.id,
                 request_id=task.request_id,  # Include client's request_id for correlation
@@ -848,15 +951,7 @@ class GenerationWorker:
                 audio_path=results.get("audio", ""),
                 stems_path=results.get("stems", ""),
                 mpc_path=results.get("mpc", ""),
-                metadata={
-                    "bpm": results.get("bpm"),
-                    "key": results.get("key"),
-                    "genre": results.get("genre"),
-                    "sections": results.get("sections", []),
-                    "orchestral_stage_preset": results.get("orchestral_stage_preset", ""),
-                    "orchestral_stage_preset_resolved": results.get("orchestral_stage_preset_resolved", ""),
-                    "neural_planner": neural_diag,
-                },
+                metadata=result_metadata,
                 samples_generated=len(results.get("samples", [])),
                 instruments_used=results.get("instruments_used", []),
                 instrument_patches=results.get("instrument_patches", []),

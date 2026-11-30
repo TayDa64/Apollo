@@ -206,6 +206,10 @@ struct GenerationResult
     // Additive InstrumentPatch metadata (bounded preview/default-synth subset source)
     juce::var instrumentPatches;
 
+    // Additive Slice 5A verifier diagnostic payload (optional, SCHEMA_VERSION = 1 compatible)
+    bool hasVerifierDiagnostic = false;
+    VerifierDiagnosticInfo verifierDiagnostic;
+
     // Takes (for TakeLanePanel)
     juce::String takesJson;  // JSON array of take data
     
@@ -284,6 +288,12 @@ struct GenerationResult
 
         if (auto patches = obj->getProperty("instrument_patches"); patches.isArray())
             result.instrumentPatches = patches;
+
+        if (auto diagVar = obj->getProperty("verifier_diagnostic"); diagVar.isObject())
+        {
+            result.hasVerifierDiagnostic = true;
+            result.verifierDiagnostic = VerifierDiagnosticInfo::fromVar(diagVar);
+        }
         
         // Extract takes array as JSON string for TakeLanePanel
         if (auto takesArr = obj->getProperty("takes"); takesArr.isArray())
@@ -693,6 +703,9 @@ struct AgentChatReply
     bool fallbackUsed = false;
     juce::String fallbackReason;
     std::vector<AuthMethodInfo> authMethods;
+    bool hasVerifierDiagnostic = false;
+    VerifierDiagnosticInfo verifierDiagnostic;
+    std::vector<RsiProposalCardData> rsiProposals;
 
     static AgentChatReply fromJson(const juce::String& jsonString)
     {
@@ -754,6 +767,16 @@ struct AgentChatReply
             {
                 for (const auto& item : *authArr)
                     r.authMethods.push_back(AuthMethodInfo::fromVar(item));
+            }
+            if (auto diagVar = obj->getProperty("verifier_diagnostic"); diagVar.isObject())
+            {
+                r.hasVerifierDiagnostic = true;
+                r.verifierDiagnostic = VerifierDiagnosticInfo::fromVar(diagVar);
+            }
+            if (auto* propArr = obj->getProperty("rsi_proposals").getArray())
+            {
+                for (const auto& item : *propArr)
+                    r.rsiProposals.push_back(RsiProposalCardData::fromVar(item));
             }
         }
         return r;

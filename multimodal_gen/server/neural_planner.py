@@ -29,6 +29,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ..agent_runtime.rsi_fast_loop import (
+    RsiFastLoopConfig,
+    RsiFastLoopEngine,
+)
 from ..agent_runtime.settings import (
     AgentSettingsStore,
     ModelStorageConfig,
@@ -182,6 +186,9 @@ class NeuralPlannerConfig:
     boot_timeout_seconds: float = 90.0
     request_timeout_seconds: float = 120.0
     log_dir: Optional[str] = None
+    rsi_fast_loop_enabled: bool = True
+    rsi_best_of_n: Optional[int] = None
+    rsi_max_repairs: Optional[int] = None
 
     @classmethod
     def from_env(
@@ -444,6 +451,7 @@ class ApolloNeuralPlanner:
         server_manager: Optional[LocalLlamaServerManager] = None,
         model_storage: Optional[ModelStorageConfig] = None,
         repo_models_dir: Optional[Path] = None,
+        rsi_config: Optional[RsiFastLoopConfig] = None,
     ) -> None:
         self.config = config or NeuralPlannerConfig.from_env(
             model_storage=model_storage,
@@ -451,6 +459,7 @@ class ApolloNeuralPlanner:
         )
         self._runtime_factory = runtime_factory or create_neural_runtime
         self._server_manager = server_manager or LocalLlamaServerManager(self.config)
+        self._rsi_config = rsi_config or RsiFastLoopConfig()
 
     def apply_model_storage(
         self,
@@ -581,6 +590,9 @@ class ApolloNeuralPlanner:
         seed: Optional[int] = None,
         mode_override: Optional[str] = None,
         progress_callback: Optional[Callable[[str, float, str], None]] = None,
+        fast_loop: Optional[bool] = None,
+        best_of_n: Optional[int] = None,
+        max_repairs: Optional[int] = None,
     ) -> NeuralPlanOutcome:
         """Generate a validated ``ScorePlanV1`` dict or cleanly fall back to ``None``."""
         probe = self.probe(mode_override=mode_override)
@@ -655,14 +667,95 @@ class ApolloNeuralPlanner:
             requested_outputs=("score_plan",),
         )
 
-        resp = self._invoke_with_retry(
-            transport="remote_http" if transport in ("remote_http", "local_llama_server") else "local_gguf",
-            endpoint_url=endpoint_url,
-            request=req_payload,
+        use_fast_loop = (
+            self.config.rsi_fast_loop_enabled if fast_loop is None else bool(fast_loop)
         )
+        is_local_transport = transport in ("local_llama_server", "local_gguf")
+        if best_of_n is not None:
+            n_candidates = max(1, min(3, int(best_of_n)))
+        elif self.config.rsi_best_of_n is not None:
+            n_candidates = max(1, min(3, int(self.config.rsi_best_of_n)))
+        elif use_fast_loop and is_local_transport:
+            n_candidates = self._rsi_config.local_best_of_n
+        else:
+            n_candidates = 1
 
-        latency_ms = round(float(resp.latency_ms or 0.0), 1)
-        if not resp.success or resp.score_plan is None:
+        effective_transport = (
+            "remote_http" if transport in ("remote_http", "local_llama_server") else "local_gguf"
+        )
+        candidate_plans: List[Dict[str, Any]] = []
+        last_resp: Optional[NeuralGenerationResponse] = None
+        total_latency_ms = 0.0
+        merged_usage: Dict[str, Any] = {}
+        override_err: Optional[str] = None
+
+        for cand_idx in range(n_candidates):
+            cand_req = req_payload
+            cand_temp: Optional[float] = None
+            if cand_idx > 0:
+                cand_seed = (int(seed) + cand_idx) if seed is not None else None
+                cand_req = req_payload.model_copy(
+                    update={
+                        "request_id": f"{req_payload.request_id}-cand{cand_idx}",
+                        "seed": cand_seed,
+                    }
+                )
+                cand_temp = max(float(self.config.retry_temperature), 0.15)
+
+            resp = self._invoke_with_retry(
+                transport=effective_transport,
+                endpoint_url=endpoint_url,
+                request=cand_req,
+                temperature_override=cand_temp,
+            )
+            last_resp = resp
+            total_latency_ms += float(resp.latency_ms or 0.0)
+            for uk, uv in (resp.usage or {}).items():
+                if isinstance(uv, (int, float)) and not isinstance(uv, bool):
+                    merged_usage[uk] = merged_usage.get(uk, 0) + uv
+                else:
+                    merged_usage[uk] = uv
+
+            if not resp.success or resp.score_plan is None:
+                # Stop sampling extra candidates on transport/connection failure
+                if cand_idx == 0 and resp.skip_reason != "contract_validation_failed":
+                    break
+                continue
+
+            try:
+                plan_dict = resp.score_plan.to_schema_dict()
+                # Preserve the original clean user prompt while applying explicit UI overrides
+                plan_dict["prompt"] = prompt.strip() or plan_dict.get("prompt", "music track")
+                plan_dict = apply_request_overrides_to_plan(
+                    plan_dict,
+                    genre=genre,
+                    bpm=bpm,
+                    key=key,
+                    mode=mode,
+                    duration_bars=duration_bars,
+                    seed=seed,
+                )
+                candidate_plans.append(plan_dict)
+            except Exception as exc:
+                override_err = f"{type(exc).__name__}: {exc}"
+
+        latency_ms = round(total_latency_ms, 1)
+        if not candidate_plans:
+            if override_err is not None:
+                return NeuralPlanOutcome(
+                    score_plan=None,
+                    diagnostics={
+                        "mode": effective_mode,
+                        "attempted": True,
+                        "used": False,
+                        "fallback_used": True,
+                        "transport": transport,
+                        "model_id": (last_resp.model_id if last_resp else None) or self.config.model_id,
+                        "skip_reason": "override_validation_failed",
+                        "error_message": override_err,
+                        "latency_ms": latency_ms,
+                    },
+                )
             return NeuralPlanOutcome(
                 score_plan=None,
                 diagnostics={
@@ -671,56 +764,93 @@ class ApolloNeuralPlanner:
                     "used": False,
                     "fallback_used": True,
                     "transport": transport,
-                    "model_id": resp.model_id or self.config.model_id,
-                    "skip_reason": resp.skip_reason or "neural_plan_failed",
-                    "error_message": resp.error_message,
+                    "model_id": (last_resp.model_id if last_resp else None) or self.config.model_id,
+                    "skip_reason": (last_resp.skip_reason if last_resp else None) or "neural_plan_failed",
+                    "error_message": last_resp.error_message if last_resp else None,
                     "latency_ms": latency_ms,
                 },
             )
 
-        try:
-            plan_dict = resp.score_plan.to_schema_dict()
-            # Preserve the original clean user prompt while applying explicit UI overrides
-            plan_dict["prompt"] = prompt.strip() or plan_dict.get("prompt", "music track")
-            plan_dict = apply_request_overrides_to_plan(
-                plan_dict,
-                genre=genre,
-                bpm=bpm,
-                key=key,
-                mode=mode,
-                duration_bars=duration_bars,
-                seed=seed,
-            )
-        except Exception as exc:
-            return NeuralPlanOutcome(
-                score_plan=None,
-                diagnostics={
-                    "mode": effective_mode,
-                    "attempted": True,
-                    "used": False,
-                    "fallback_used": True,
-                    "transport": transport,
-                    "model_id": resp.model_id or self.config.model_id,
-                    "skip_reason": "override_validation_failed",
-                    "error_message": f"{type(exc).__name__}: {exc}",
-                    "latency_ms": latency_ms,
-                },
-            )
+        selected_plan = candidate_plans[0]
+        verifier_diag_dict: Optional[Dict[str, Any]] = None
+        rsi_meta: Optional[Dict[str, Any]] = None
+
+        if use_fast_loop:
+            try:
+                eff_max_repairs = (
+                    int(max_repairs)
+                    if max_repairs is not None
+                    else (
+                        int(self.config.rsi_max_repairs)
+                        if self.config.rsi_max_repairs is not None
+                        else self._rsi_config.local_max_repairs
+                    )
+                )
+                locked_overrides: Dict[str, Any] = {}
+                if genre_clean.lower() not in _AUTO_GENRE_TOKENS:
+                    locked_overrides["genre"] = normalize_genre(genre_clean)
+                if bpm and 30 <= int(bpm) <= 220:
+                    locked_overrides["bpm"] = float(bpm)
+                if parsed_key:
+                    locked_overrides["key"] = parsed_key
+                if parsed_mode:
+                    locked_overrides["mode"] = parsed_mode
+
+                loop_cfg = RsiFastLoopConfig(
+                    local_best_of_n=max(1, min(3, len(candidate_plans))),
+                    local_max_repairs=max(0, min(2, eff_max_repairs)),
+                    frontier_max_repairs=self._rsi_config.frontier_max_repairs,
+                    frontier_hard_gate_only=self._rsi_config.frontier_hard_gate_only,
+                    daily_usd_cap=self._rsi_config.daily_usd_cap,
+                    daily_token_cap=self._rsi_config.daily_token_cap,
+                )
+                fast_res = RsiFastLoopEngine(loop_cfg).run_plan_loop(
+                    candidate_plans,
+                    provider_kind="local",
+                    provider_id="apollo_local",
+                    locked_overrides=locked_overrides,
+                    plan_id=req_payload.request_id,
+                )
+                selected_plan = fast_res.score_plan
+                if duration_bars and int(duration_bars) >= 4:
+                    selected_plan = apply_request_overrides_to_plan(
+                        selected_plan,
+                        genre=genre,
+                        bpm=bpm,
+                        key=key,
+                        mode=mode,
+                        duration_bars=duration_bars,
+                        seed=seed,
+                    )
+                verifier_diag_dict = fast_res.diagnostic.to_schema_dict()
+                rsi_meta = fast_res.to_compact_dict()
+            except Exception as exc:
+                rsi_meta = {
+                    "provider_kind": "local",
+                    "repair_status": f"fast_loop_error:{type(exc).__name__}",
+                    "error_message": str(exc),
+                }
+
+        diag_out: Dict[str, Any] = {
+            "mode": effective_mode,
+            "attempted": True,
+            "used": True,
+            "fallback_used": False,
+            "transport": transport,
+            "model_id": (last_resp.model_id if last_resp else None) or self.config.model_id,
+            "skip_reason": None,
+            "error_message": None,
+            "latency_ms": latency_ms,
+            "usage": merged_usage,
+        }
+        if verifier_diag_dict is not None:
+            diag_out["verifier_diagnostic"] = verifier_diag_dict
+        if rsi_meta is not None:
+            diag_out["rsi_fast_loop"] = rsi_meta
 
         return NeuralPlanOutcome(
-            score_plan=plan_dict,
-            diagnostics={
-                "mode": effective_mode,
-                "attempted": True,
-                "used": True,
-                "fallback_used": False,
-                "transport": transport,
-                "model_id": resp.model_id or self.config.model_id,
-                "skip_reason": None,
-                "error_message": None,
-                "latency_ms": latency_ms,
-                "usage": dict(resp.usage or {}),
-            },
+            score_plan=selected_plan,
+            diagnostics=diag_out,
         )
 
     def _invoke_with_retry(
@@ -729,6 +859,7 @@ class ApolloNeuralPlanner:
         transport: str,
         endpoint_url: Optional[str],
         request: NeuralGenerationRequest,
+        temperature_override: Optional[float] = None,
     ) -> NeuralGenerationResponse:
         primary_cfg = NeuralBackendConfig(
             backend_name="apollo_gemma4_desktop",
@@ -738,7 +869,11 @@ class ApolloNeuralPlanner:
             model_path=self.config.model_path if transport == "local_gguf" else None,
             endpoint_url=endpoint_url if transport == "remote_http" else None,
             api_key_env=self.config.api_key_env,
-            temperature=self.config.temperature,
+            temperature=(
+                float(temperature_override)
+                if temperature_override is not None
+                else self.config.temperature
+            ),
             max_tokens=self.config.max_tokens,
             timeout_seconds=self.config.request_timeout_seconds,
         )

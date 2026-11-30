@@ -19,6 +19,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <unordered_map>
 #include "../Application/AppState.h"
+#include "../Communication/AgentBridgeClient.h"
 #include "../Communication/Messages.h"
 #include "../Project/AgentThreadState.h"
 #include "Agent/AgentTypes.h"
@@ -82,6 +83,20 @@ public:
             juce::ignoreUnused(actions, transactionName);
         }
         virtual void agentUndoRequested() {}
+        virtual void agentDiagnosticRepairRequested(const VerifierDiagnosticInfo& diagnostic)
+        {
+            juce::ignoreUnused(diagnostic);
+        }
+        virtual void agentRsiFeedbackEmitted(const ProducerFeedbackPayload& feedback)
+        {
+            juce::ignoreUnused(feedback);
+        }
+        virtual void agentRsiProposalActionDispatched(const juce::String& method,
+                                                      const juce::String& proposalId,
+                                                      const juce::String& genreId)
+        {
+            juce::ignoreUnused(method, proposalId, genreId);
+        }
         virtual void sidebarCollapseToggled(bool collapsed) { juce::ignoreUnused(collapsed); }
     };
     
@@ -145,6 +160,29 @@ public:
     /** Push a reference audio analysis summary card into the conversation thread */
     void appendReferenceAnalysisCard(const juce::String& summary, const juce::String& promptHints);
 
+    /** Push a generation result diagnostic card into the conversation thread (Slice 5A) */
+    void appendGenerationDiagnosticCard(const GenerationResult& result);
+
+    /** Render or update human-gated GenrePack proposal diff cards from rsi/list_proposals JSON */
+    void updateRsiProposalsFromJson(const juce::String& json);
+
+    /** Render or update a single human-gated GenrePack proposal diff card (never auto-approved) */
+    void appendRsiProposalCard(const RsiProposalCardData& proposal);
+
+    /** Query pending GenrePack proposals via AgentBridgeClient::listRsiProposals */
+    void refreshRsiProposals(const juce::String& genreId = {}, const juce::String& status = "pending");
+
+    /** Emit non-blocking kept/undone ProducerFeedbackV1 payload via AgentBridgeClient */
+    void emitActionCardFeedback(const juce::String& signalType,
+                                int binaryLabel,
+                                const juce::String& genreId = {},
+                                const juce::String& providerTag = {},
+                                double verifierReward = -1.0,
+                                double dwellSeconds = 0.0);
+
+    /** Access the additive Slice 5A JSON-RPC client (also injectable for headless tests) */
+    AgentBridgeClient& getRsiBridgeClient() { return rsiBridgeClient; }
+
     /** Update provider selector options from /agent/providers_response JSON */
     void updateProvidersFromJson(const juce::String& json);
 
@@ -179,6 +217,14 @@ public:
     void triggerLastCardPrimaryAction();
     void triggerLastCardSecondaryAction();
     void triggerLastCardTertiaryAction();
+    juce::String getLastCardDiagnosticBadgeText() const;
+    bool isLastCardRepairButtonVisible() const;
+    void triggerLastCardRepairAction();
+    int getRsiProposalCardCount() const;
+    juce::String getLastProposalCardStatus() const;
+    juce::String getLastProposalCardGenreId() const;
+    juce::String getLastProposalCardParetoSummary() const;
+    juce::StringArray getLastProposalCardDiffLines() const;
     juce::String getProviderDisplayLabel(const juce::String& providerId) const;
     void triggerAskAgentForTesting() { triggerAskAgent(); }
     void triggerGenerateForTesting() { triggerGenerate(); }
@@ -234,6 +280,9 @@ private:
     void applyAgentReplyOnMessageThread(const AgentChatReply& reply);
     void layoutChatCards(bool scrollToBottom = false);
     ChatMessageCard* findStreamingCard(const juce::String& requestId) const;
+    ChatMessageCard* findProposalCard(const juce::String& proposalId) const;
+    void applyRsiProposalCardOnMessageThread(const RsiProposalCardData& proposal);
+    void wireProposalCardActions(ChatMessageCard* card, const RsiProposalCardData& proposal);
     void cancelActiveStreamIfNeeded();
     void recordCancelledStreamRequest(const juce::String& requestId);
     bool isStreamRequestCancelled(const juce::String& requestId) const;
@@ -356,6 +405,7 @@ private:
     bool isConnected = false;
     bool hasAck = false;
     GenerationProgress lastProgress;
+    AgentBridgeClient rsiBridgeClient;
     
     // Genre presets
     struct GenrePreset

@@ -52,14 +52,18 @@ from .agent_runtime.contracts import (
     chunk_text_for_stream,
 )
 from .agent_runtime.daw_tools import (
+    DAW_TOOL_SPECS,
+    SERVER_SCORE_PLAN_TOOLS,
     build_daw_action_card,
     build_daw_tools_prompt_instructions,
+    execute_server_tool,
     extract_and_strip_daw_actions,
     format_daw_state_for_prompt,
     infer_offline_daw_actions,
     is_song_generation_request,
     validate_daw_actions,
 )
+from .agent_runtime.gepa_evolver import GepaGenrePackEvolver
 from .agent_runtime.memory import AgentMemoryStore
 from .agent_runtime.modules import AgentModuleRegistry
 from .agent_runtime.secrets import SecretStore, create_default_secret_store
@@ -590,6 +594,8 @@ class ApolloLocalAdapter(AgentProviderAdapter):
             sections.append(daw_instructions)
 
         if context_bundle:
+            if context_bundle.get("genre_pack_brief") and intent in ("create", "refine", "orchestration_question"):
+                sections.append("[Active GenrePack Tier-1 Brief]\n" + str(context_bundle["genre_pack_brief"]))
             if context_bundle.get("skill_prompt_block"):
                 sections.append("[Enabled Skills]\n" + str(context_bundle["skill_prompt_block"]))
             if context_bundle.get("kb_prompt_block"):
@@ -1735,6 +1741,12 @@ class AcpStdioAdapter(AgentProviderAdapter):
         if daw_instructions:
             sections.append(daw_instructions)
         if context_bundle:
+            if context_bundle.get("genre_pack_brief") and (
+                is_song_generation_request(request.message)
+                or request.mode in ("plan", "refine")
+                or bool(request.active_prompt)
+            ):
+                sections.append("[Active GenrePack Tier-1 Brief]\n" + str(context_bundle["genre_pack_brief"]))
             if context_bundle.get("skill_prompt_block"):
                 sections.append("[Enabled Skills]\n" + str(context_bundle["skill_prompt_block"]))
             if context_bundle.get("kb_prompt_block"):
@@ -1849,6 +1861,12 @@ class AgentBridgeRegistry:
         self.settings_store = AgentSettingsStore(base_dir / "agent_settings.json")
         self.memory_store = AgentMemoryStore(base_dir / "agent_memory.json")
         self.usage_tracker = AgentUsageTracker(base_dir / "agent_usage.json")
+        self.gepa_evolver = GepaGenrePackEvolver(
+            feedback_store=self.memory_store.feedback_store,
+            proposals_dir=base_dir / "rsi" / "proposals",
+            genre_packs_dir=base_dir / "genre_packs",
+            history_dir=base_dir / "rsi" / "pack_history",
+        )
         self.module_registry = AgentModuleRegistry()
         self.secret_store: SecretStore = secret_store or create_default_secret_store()
 
@@ -2074,6 +2092,172 @@ class AgentBridgeRegistry:
         return self.module_registry.summary()
 
     # ------------------------------------------------------------------
+    # Slice 5A Server-Side ScorePlan Tool Dispatch & RSI JSON-RPC Methods
+    # ------------------------------------------------------------------
+    def dispatch_server_tool(
+        self,
+        tool_name: str,
+        params: Dict[str, Any],
+        *,
+        agency_mode: AgencyMode | str = AgencyMode.ONE_CLICK,
+        enabled_tool_ids: Optional[List[str]] = None,
+        regenerator_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Dispatch one of the 3 Slice 5A server tools (author/verify/regenerate_section)."""
+        return execute_server_tool(
+            tool_name=tool_name,
+            params=params,
+            settings_store=self.settings_store,
+            agency_mode=agency_mode,
+            enabled_tool_ids=enabled_tool_ids,
+            regenerator_fn=regenerator_fn,
+        )
+
+    def record_rsi_feedback(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``rsi/record_feedback`` (SCHEMA_VERSION = 1, zero-PII)."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        settings = self.settings_store.get()
+        if not settings.rsi.rsi_medium_feedback_enabled:
+            return {
+                "schema_version": 1,
+                "status": "disabled",
+                "recorded": False,
+                "reason": "rsi_medium_feedback_enabled is False",
+            }
+        try:
+            rec = self.memory_store.record_producer_feedback(payload)
+        except Exception as exc:
+            return {
+                "schema_version": 1,
+                "status": "error",
+                "recorded": False,
+                "error": str(exc),
+            }
+        agg = self.memory_store.aggregate_producer_feedback(genre_id=str(rec.get("genre_id", "")))
+        return {
+            "schema_version": 1,
+            "status": "ok",
+            "recorded": True,
+            "feedback_id": rec["feedback_id"],
+            "genre_id": rec["genre_id"],
+            "signal_type": rec["signal_type"],
+            "binary_label": rec.get("binary_label"),
+            "genre_signal_count": agg["total_signals"],
+            "genre_session_count": agg["distinct_sessions"],
+        }
+
+    def list_rsi_proposals(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``rsi/list_proposals`` (SCHEMA_VERSION = 1)."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        genre_id = str(payload.get("genre_id") or "").strip()
+        status = str(payload.get("status") or "pending").strip() or "pending"
+        proposals = self.gepa_evolver.list_proposals(genre_id=genre_id, status=status)
+        return {
+            "schema_version": 1,
+            "status": "ok",
+            "count": len(proposals),
+            "proposals": proposals,
+        }
+
+    def generate_rsi_proposals(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``rsi/generate_proposals`` (SCHEMA_VERSION = 1)."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        genre_id = str(payload.get("genre_id") or "").strip()
+        raw_min_sig = payload.get("min_signals")
+        raw_min_sess = payload.get("min_sessions")
+        min_signals = int(raw_min_sig) if isinstance(raw_min_sig, int) and not isinstance(raw_min_sig, bool) else None
+        min_sessions = int(raw_min_sess) if isinstance(raw_min_sess, int) and not isinstance(raw_min_sess, bool) else None
+        raw_diags = payload.get("diagnostics")
+        diagnostics = [d for d in raw_diags if isinstance(d, dict)] if isinstance(raw_diags, list) else None
+        proposals = self.gepa_evolver.generate_proposals(
+            genre_id=genre_id,
+            diagnostics=diagnostics,
+            min_signals=min_signals,
+            min_sessions=min_sessions,
+        )
+        return {
+            "schema_version": 1,
+            "status": "ok",
+            "generated_count": len(proposals),
+            "proposals": proposals,
+        }
+
+    def approve_rsi_proposal(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``rsi/approve_proposal`` (mandatory human promotion gate)."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        proposal_id = str(payload.get("proposal_id") or "").strip()
+        if not proposal_id:
+            return {"schema_version": 1, "status": "error", "approved": False, "error": "proposal_id is required"}
+        res = self.gepa_evolver.approve_proposal(proposal_id)
+        return {"schema_version": 1, **res}
+
+    def reject_rsi_proposal(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``rsi/reject_proposal`` (SCHEMA_VERSION = 1)."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        proposal_id = str(payload.get("proposal_id") or "").strip()
+        if not proposal_id:
+            return {"schema_version": 1, "status": "error", "rejected": False, "error": "proposal_id is required"}
+        reason = str(payload.get("reason") or "").strip()
+        res = self.gepa_evolver.reject_proposal(proposal_id, reason=reason)
+        return {"schema_version": 1, **res}
+
+    def rollback_genre_pack(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``rsi/rollback_pack`` (SCHEMA_VERSION = 1)."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        genre_id = str(payload.get("genre_id") or "").strip()
+        if not genre_id:
+            return {"schema_version": 1, "status": "error", "rolled_back": False, "error": "genre_id is required"}
+        target_version = str(payload.get("target_version") or "").strip()
+        res = self.gepa_evolver.rollback_genre_pack(genre_id, target_version=target_version)
+        return {"schema_version": 1, **res}
+
+    def handle_jsonrpc(
+        self,
+        method: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        regenerator_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Dispatch additive Slice 5A JSON-RPC methods (strictly ``SCHEMA_VERSION = 1``):
+        - ``rsi/record_feedback``
+        - ``rsi/list_proposals``
+        - ``rsi/generate_proposals``
+        - ``rsi/approve_proposal``
+        - ``rsi/reject_proposal``
+        - ``rsi/rollback_pack``
+        - ``tools/author_score_plan`` | ``tools/verify_score_plan_and_midi`` | ``tools/regenerate_section``
+        """
+        m = str(method or "").strip()
+        p = dict(params) if isinstance(params, dict) else {}
+        if m == "rsi/record_feedback":
+            return self.record_rsi_feedback(p)
+        if m == "rsi/list_proposals":
+            return self.list_rsi_proposals(p)
+        if m == "rsi/generate_proposals":
+            return self.generate_rsi_proposals(p)
+        if m == "rsi/approve_proposal":
+            return self.approve_rsi_proposal(p)
+        if m == "rsi/reject_proposal":
+            return self.reject_rsi_proposal(p)
+        if m == "rsi/rollback_pack":
+            return self.rollback_genre_pack(p)
+        if m in ("tools/author_score_plan", "tools/verify_score_plan_and_midi", "tools/regenerate_section"):
+            tname = m.split("/", 1)[1]
+            res = self.dispatch_server_tool(
+                tname,
+                p,
+                agency_mode=str(p.get("agency_mode") or AgencyMode.ONE_CLICK.value),
+                regenerator_fn=regenerator_fn,
+            )
+            return {"schema_version": 1, **res}
+        return {
+            "schema_version": 1,
+            "status": "error",
+            "error": f"Unknown JSON-RPC method: {m}",
+        }
+
+    # ------------------------------------------------------------------
     # Turn Execution (Synchronous & Streaming)
     # ------------------------------------------------------------------
     def handle_turn(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -2112,6 +2296,24 @@ class AgentBridgeRegistry:
                 context_bundle["memory_prompt_block"] = "\n".join(f"- {m.value}" for m in relevant)
 
         adapter = self.get(req.provider_id)
+
+        # Inject Tier-1 GenrePack brief when Frontier ACP/BYOK plans songs
+        if getattr(adapter, "driver_kind", "apollo_local") in ("acp_stdio", "byok_http"):
+            try:
+                from .genre_pack_adapter import compile_frontier_brief, detect_genre_from_prompt
+
+                detected_genre = detect_genre_from_prompt(
+                    f"{req.message} {req.active_prompt}".strip(),
+                    genre_hint=req.genre or None,
+                )
+                if detected_genre:
+                    t1_brief = compile_frontier_brief(detected_genre)
+                    if t1_brief:
+                        context_bundle["genre_pack_id"] = detected_genre
+                        context_bundle["genre_pack_brief"] = t1_brief
+            except Exception:
+                pass
+
         if on_chunk is not None and req.stream:
             resp = adapter.run_turn_stream(req, on_chunk=on_chunk, context_bundle=context_bundle)
         else:
@@ -2119,6 +2321,43 @@ class AgentBridgeRegistry:
 
         if applied_memories and not resp.memory_applied:
             resp.memory_applied = applied_memories
+
+        # Auto-dispatch `policy == "auto"` Slice 5A server tools emitted in daw_actions
+        server_tool_results: List[Dict[str, Any]] = []
+        latest_score_plan: Optional[Dict[str, Any]] = None
+        latest_verifier_diag: Optional[Dict[str, Any]] = None
+        agency = AgencyMode.parse(req.agency_mode)
+        for act in list(resp.daw_actions):
+            tname = str(act.get("tool_name") or "").strip().lower()
+            if tname not in SERVER_SCORE_PLAN_TOOLS:
+                continue
+            spec = DAW_TOOL_SPECS.get(tname)
+            if spec is None:
+                continue
+            # Auto-execute policy="auto" tools (or any tool in AgencyMode.AUTO)
+            if spec.policy == "auto" or agency == AgencyMode.AUTO:
+                t_res = self.dispatch_server_tool(
+                    tname,
+                    dict(act.get("params") or {}),
+                    agency_mode=agency,
+                    enabled_tool_ids=req.enabled_tool_ids,
+                )
+                server_tool_results.append(t_res)
+                if t_res.get("score_plan"):
+                    latest_score_plan = t_res["score_plan"]
+                if t_res.get("verifier_diagnostic"):
+                    latest_verifier_diag = t_res["verifier_diagnostic"]
+                resp.tool_activities.append(ToolActivityEvent(
+                    title=f"Server Tool: {tname}",
+                    name=tname,
+                    kind="analyze" if tname == "verify_score_plan_and_midi" else "tool",
+                    status="completed" if t_res.get("status") == "ok" else "error",
+                    summary=(
+                        f"genre={t_res.get('genre_id', '')}, hard_gate={t_res.get('hard_gate_passed', '')}"
+                        if tname == "verify_score_plan_and_midi"
+                        else f"status={t_res.get('status')}"
+                    ),
+                ))
 
         # Persist thread turn & observe progressive learning signals
         if req.message:
@@ -2150,7 +2389,14 @@ class AgentBridgeRegistry:
                 is_error=(resp.status == "error"),
             )
 
-        return resp.to_dict()
+        out_dict = resp.to_dict()
+        if server_tool_results:
+            out_dict["server_tool_results"] = server_tool_results
+        if latest_score_plan is not None:
+            out_dict["score_plan"] = latest_score_plan
+        if latest_verifier_diag is not None:
+            out_dict["verifier_diagnostic"] = latest_verifier_diag
+        return out_dict
 
 
 _DEFAULT_REGISTRY: Optional[AgentBridgeRegistry] = None

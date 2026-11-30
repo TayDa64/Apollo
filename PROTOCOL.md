@@ -530,6 +530,11 @@ Response with scanned sample instruments.
   - FX (`daw_fx_control`): `set_fx_enabled` (`bus`, `fx`, `enabled`), `set_fx_param` (`bus`, `fx`, `param`, `value`)
   - Safe Tier 2 MIDI (`daw_midi_edit`): `transpose_track_notes` (`track`, `semitones` -24..24), `scale_track_velocity` (`track`, `factor` 0.1..2.0 | `delta` -64..64), `quantize_track_notes` (`track`, `grid_beats` 0.0625..2.0, `strength` 0..1)
   - Isolated Wasm Sandbox (Slice 3.5, `sandbox_exec`): `{"title": str, "script": str (1..4000 chars), "timeout_s": int (1..30), "network": "offline"}`. Never mutates `ProjectState` directly; validated by `DawToolExecutor::executeBatch()` (rejecting empty or `>4000` char scripts, clamping `timeout_s` to `1..30`, enforcing `network == "offline"`) and routed by `MainComponent` into `StudioBrowserComponent::runSandboxScript(...)` on the isolated `Sandbox` sub-tab.
+  - Slice 5A ScorePlan & RSI Fast-Loop Server Tools (`multimodal_gen/agent_runtime/daw_tools.py`, additive on `SCHEMA_VERSION = 1`):
+    - `author_score_plan` (`policy="auto"`): builds and validates a strict `ScorePlanV1` (`score_plan.v1.schema.json`) conditioned by a Tier-1 `GenrePack v1` brief via `genre_pack_adapter`.
+    - `verify_score_plan_and_midi` (`policy="auto"`): runs pure-Python deterministic verification (`apollo_colab_kit.verifiers.rewards.evaluate_with_diagnostics()`) and returns a `VerifierDiagnosticV1` (`apollo_diag_v1`) dictionary (`genre_id`, `genre_pack_resolved`, `hard_gate_passed`, `composite_reward`, `hard_gates`, `faults`, `repair_hints`).
+    - `regenerate_section` (`policy="one_click"`): delegates bar- and track-scoped surgical repair to `multimodal_gen/server/section_regenerator.py`.
+  - Additive Slice 5A `/agent/reply` & `/complete` diagnostic field: optional `verifier_diagnostic` (`apollo_diag_v1`) rendered in the JUCE Agent Rail (`PromptPanel`) as a compact badge (`[Genre OK | Score 0.89]`, `[Genre Warn | Score 0.74]`, or `[Gate Fail | Score 0.21]`) with a 1-click `Repair` button whenever `hard_gate_passed == false` or `faults` is non-empty.
   - Destructive ops (`delete_track`, `delete_audio_clip`, etc.) are explicitly rejected on both Python and JUCE sides.
 - `/agent/providers_response`: `{"providers": [...], "modules": [...]}` (each provider includes additive P1 fields: `driver_kind`, `provider_preset`, `auth_status`, `requires_api_key`, `has_api_key`, `base_url`, `model_id`, `custom`, `auth_methods`)
 - `/agent/settings_response`: Persistent user settings JSON (includes `provider_instances` with zero plaintext secrets)
@@ -593,7 +598,19 @@ In addition to OSC, MUSE exposes an HTTP JSON-RPC 2.0 server (`multimodal_gen/se
 | `search_assets` / `build_index` | Semantic asset search and embedding index build |
 | `get_preferences` / `record_preference` | Read or record user preference signals |
 | `analyze_output` | Run post-render audio/MIDI output analysis |
+| `rsi/record_feedback` | Record local-only, zero-PII `ProducerFeedbackV1` signal (`schema_version: 1`, `session_id`, `genre_id`, `signal_type`: `"kept"\|"exported"\|"undone"\|"regenerated"\|"take_selected"\|"manual_edit"\|"reference_analysis"`, optional `binary_label`, `dwell_seconds`, `plan_hash`, `chosen_plan_hash`, `rejected_plan_hash`, `verifier_reward`, `provider_tag`, `edit_deltas`, `reference_fingerprint`) |
+| `rsi/list_proposals` | List human-gated GEPA `GenrePack v1` evolution proposals (`schema_version: 1`, optional `genre_id`, `status`: `"pending"\|"approved"\|"rejected"\|"rolled_back"\|"all"`) -> `{schema_version: 1, status, count, proposals: [ProposalCard]}` |
+| `rsi/generate_proposals` | Trigger GEPA reflective proposal generation (`schema_version: 1`, optional `genre_id`, `min_signals` default `5`, `min_sessions` default `2`) -> `{schema_version: 1, status, generated_count, proposals: [ProposalCard]}` |
+| `rsi/approve_proposal` | Explicit human-gated promotion of a pending proposal (`schema_version: 1`, `proposal_id`; zero silent auto-approval) -> writes immutable semver YAML into `~/.apollo/genre_packs/` with backup history |
+| `rsi/reject_proposal` | Mark a pending proposal rejected (`schema_version: 1`, `proposal_id`, optional `reason`) |
+| `rsi/rollback_pack` | Roll back a promoted `GenrePack v1` to a prior version (`schema_version: 1`, `genre_id`, optional `target_version`) |
 | `ping` / `shutdown` | Health check and graceful server shutdown |
+
+### Slice 5A RSI ProposalCard & VerifierDiagnostic Payloads (Additive on `SCHEMA_VERSION = 1`)
+- **`ProposalCard`** (returned by `rsi/list_proposals` & `rsi/generate_proposals`, rendered as Human-Gated Diff Cards in the JUCE Agent Rail via `AgentBridgeClient` & `PromptPanel`):
+  `{"proposal_id", "genre_id", "base_version", "proposed_version", "status": "pending"|"approved"|"rejected"|"rolled_back", "created_utc", "signal_count", "session_count", "summary", "diff_lines": ["path: before -> after"], "before_fields": {}, "after_fields": {}, "pareto_scores": {"genre_adherence", "producer_keep_rate", "diversity_entropy", "pareto_dominates", "zero_regression"}, "negative_pattern_notes": [], "requires_human_approval": true}`
+- **`VerifierDiagnosticV1`** (`apollo_diag_v1`, returned by `verify_score_plan_and_midi` and optionally attached to `/agent/reply` or `/complete` as `verifier_diagnostic`):
+  `{"schema_version": "apollo_diag_v1", "genre_id", "genre_pack_resolved", "hard_gate_passed", "composite_reward", "hard_gates": {}, "faults": [{"gate_id", "severity", "message", "bar_indices", "track_role", "suggested_repair_tool", "repair_params"}], "repair_hints": []}`
 
 ---
 

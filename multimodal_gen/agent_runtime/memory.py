@@ -18,7 +18,7 @@ import threading
 from typing import Any, Dict, List, Optional
 import uuid
 
-from .contracts import AGENT_RUNTIME_SCHEMA_VERSION, utc_now_iso
+from .contracts import AGENT_RUNTIME_SCHEMA_VERSION, sanitize_metric_identifier, utc_now_iso
 from .settings import resolve_agent_config_dir
 
 
@@ -165,6 +165,7 @@ class AgentMemoryStore:
         self._path = Path(storage_path) if storage_path is not None else (resolve_agent_config_dir() / "agent_memory.json")
         self._threads: Dict[str, ThreadRecord] = {}
         self._memories: Dict[str, MemoryItem] = {}
+        self.feedback_store = ProducerFeedbackStore(self._path.parent / "rsi" / "feedback.jsonl")
         self._load()
 
     @property
@@ -592,3 +593,406 @@ class AgentMemoryStore:
             reverse=True,
         )
         self._memories = {m.memory_id: m for m in ordered[:self.MAX_MEMORY_ITEMS]}
+
+    # ------------------------------------------------------------------
+    # Slice 5A Local Zero-PII ProducerFeedbackV1 Forwarding
+    # ------------------------------------------------------------------
+    def record_producer_feedback(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate & append a strictly zero-PII ``ProducerFeedbackV1`` record to ``rsi/feedback.jsonl``."""
+        return self.feedback_store.record_producer_feedback(payload)
+
+    def query_producer_feedback(
+        self,
+        *,
+        genre_id: str = "",
+        session_id: str = "",
+        signal_type: str = "",
+        limit: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Query local ``ProducerFeedbackV1`` records filtered by genre, session, or signal type."""
+        return self.feedback_store.query(
+            genre_id=genre_id,
+            session_id=session_id,
+            signal_type=signal_type,
+            limit=limit,
+        )
+
+    def aggregate_producer_feedback(self, genre_id: str = "") -> Dict[str, Any]:
+        """Aggregate local ``ProducerFeedbackV1`` signals & edit deltas for GEPA reflection."""
+        return self.feedback_store.aggregate(genre_id=genre_id)
+
+
+# =============================================================================
+# Slice 5A Local Zero-PII ProducerFeedbackV1 Store (~/.apollo/rsi/feedback.jsonl)
+# =============================================================================
+
+_PII_PATH_RE = re.compile(r"(?:[A-Za-z]:\\[^\s,;]+|/(?:Users|home|var|tmp|mnt|etc)/[^\s,;]+)")
+_PII_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_PII_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+
+
+def _scrub_zero_pii_note(raw: Any, max_len: int = 120) -> Optional[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    text = _PII_URL_RE.sub("[redacted_url]", text)
+    text = _PII_EMAIL_RE.sub("[redacted_email]", text)
+    text = _PII_PATH_RE.sub("[redacted_path]", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:max_len] if text else None
+
+
+def _sanitize_hash_token(raw: Any) -> Optional[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    cleaned = re.sub(r"[^A-Za-z0-9_\-:]+", "", text)[:64]
+    return cleaned or None
+
+
+def _normalize_genre_token(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    if not text:
+        return "unknown"
+    text = re.sub(r"[^a-z0-9]+", "_", text)
+    text = re.sub(r"_+", "_", text).strip("_")
+    return text[:48] or "unknown"
+
+
+def _build_reference_delta(ref_fp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Convert a numeric `/analyze` reference fingerprint into a zero-PII ``ProducerEditDeltaV1`` dict."""
+    if not isinstance(ref_fp, dict) or not ref_fp:
+        return None
+    parts: List[str] = []
+    bpm_raw = ref_fp.get("bpm")
+    if isinstance(bpm_raw, (int, float)) and not isinstance(bpm_raw, bool) and 30 <= float(bpm_raw) <= 220:
+        parts.append(f"ref_bpm={round(float(bpm_raw), 1)}")
+    key_raw = str(ref_fp.get("key") or "").strip()
+    if key_raw and re.match(r"^[A-Ga-g](#|b)?$", key_raw):
+        parts.append(f"ref_key={key_raw}")
+    mode_raw = str(ref_fp.get("mode") or ref_fp.get("scale") or "").strip().lower()
+    if mode_raw and re.match(r"^[a-z0-9_]{2,24}$", mode_raw):
+        parts.append(f"ref_mode={mode_raw}")
+    for metric_k in ("warmth", "brightness", "swing", "energy", "sub_bass"):
+        val = ref_fp.get(metric_k)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            parts.append(f"{metric_k}={round(float(val), 3)}")
+    if not parts:
+        return None
+    delta: Dict[str, Any] = {
+        "target_role": "reference",
+        "notes": "; ".join(parts)[:120],
+    }
+    swing_delta = ref_fp.get("swing_delta")
+    if isinstance(swing_delta, (int, float)) and not isinstance(swing_delta, bool):
+        delta["swing_delta"] = max(-0.5, min(0.5, round(float(swing_delta), 4)))
+    bpm_delta = ref_fp.get("bpm_delta")
+    if isinstance(bpm_delta, (int, float)) and not isinstance(bpm_delta, bool):
+        delta["bpm_delta"] = max(-100.0, min(100.0, round(float(bpm_delta), 2)))
+    return delta
+
+
+class ProducerFeedbackStore:
+    """
+    Thread-safe, local-only, strictly zero-PII JSONL store for ``ProducerFeedbackV1``
+    records (default path: ``~/.apollo/rsi/feedback.jsonl``).
+
+    Captures:
+    - Binary keep/export (+1, dwell >= 60s) vs undo/regenerate (-1, dwell < 30s) outcomes
+    - Multi-take ``(chosen_plan_hash, rejected_plan_hash)`` DPO pairs
+    - ``ProducerEditDeltaV1`` structural manual edit diffs
+    - Reference ``/analyze`` acoustic fingerprints (strictly numeric/musical, zero file paths)
+    """
+
+    def __init__(self, feedback_path: Optional[Path] = None) -> None:
+        self._lock = threading.RLock()
+        self._path = (
+            Path(feedback_path)
+            if feedback_path is not None
+            else (resolve_agent_config_dir() / "rsi" / "feedback.jsonl")
+        )
+
+    @property
+    def storage_path(self) -> Path:
+        return self._path
+
+    def record_producer_feedback(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate, sanitize for zero-PII, and append a ``ProducerFeedbackV1`` line."""
+        from apollo_colab_kit.schemas.rsi_records import ProducerEditDeltaV1, ProducerFeedbackV1
+
+        if not isinstance(payload, dict):
+            raise ValueError("Producer feedback payload must be a dict")
+
+        raw_signal = str(payload.get("signal_type") or "").strip().lower()
+        dwell_raw = payload.get("dwell_seconds")
+        dwell_val: Optional[float] = None
+        if isinstance(dwell_raw, (int, float)) and not isinstance(dwell_raw, bool) and float(dwell_raw) >= 0.0:
+            dwell_val = round(float(dwell_raw), 3)
+
+        # Infer signal_type if omitted
+        if not raw_signal:
+            if payload.get("chosen_plan_hash") and payload.get("rejected_plan_hash"):
+                raw_signal = "take_selected"
+            elif payload.get("edit_deltas"):
+                raw_signal = "manual_edit"
+            elif payload.get("reference_fingerprint"):
+                raw_signal = "reference_analysis"
+            elif dwell_val is not None and dwell_val >= 60.0:
+                raw_signal = "kept"
+            elif dwell_val is not None and dwell_val < 30.0:
+                raw_signal = "undone"
+            else:
+                raw_signal = "kept"
+
+        # Determine binary_label (+1 kept/exported >= 60s; -1 undone/regenerated < 30s)
+        raw_binary = payload.get("binary_label")
+        binary_label: Optional[int] = None
+        if raw_binary in (1, -1) and not isinstance(raw_binary, bool):
+            binary_label = int(raw_binary)
+        elif raw_signal in ("kept", "exported"):
+            if dwell_val is None or dwell_val >= 60.0 or raw_signal == "exported":
+                binary_label = 1
+        elif raw_signal in ("undone", "regenerated"):
+            if dwell_val is None or dwell_val < 30.0:
+                binary_label = -1
+        elif raw_signal == "take_selected" and payload.get("chosen_plan_hash"):
+            binary_label = 1
+
+        # Sanitize edit_deltas strictly into ProducerEditDeltaV1
+        clean_deltas: List[ProducerEditDeltaV1] = []
+        raw_deltas = payload.get("edit_deltas")
+        if isinstance(raw_deltas, list):
+            for entry in raw_deltas[:16]:
+                if not isinstance(entry, dict):
+                    continue
+                d_kwargs: Dict[str, Any] = {}
+                if entry.get("target_role"):
+                    d_kwargs["target_role"] = sanitize_metric_identifier(entry["target_role"], default="track", max_len=32)
+                if entry.get("octave_shift") is not None and not isinstance(entry["octave_shift"], bool):
+                    d_kwargs["octave_shift"] = max(-4, min(4, int(entry["octave_shift"])))
+                if entry.get("density_ratio") is not None and not isinstance(entry["density_ratio"], bool):
+                    d_kwargs["density_ratio"] = max(0.0, min(4.0, round(float(entry["density_ratio"]), 4)))
+                if entry.get("swing_delta") is not None and not isinstance(entry["swing_delta"], bool):
+                    d_kwargs["swing_delta"] = max(-0.5, min(0.5, round(float(entry["swing_delta"]), 4)))
+                if entry.get("bpm_delta") is not None and not isinstance(entry["bpm_delta"], bool):
+                    d_kwargs["bpm_delta"] = max(-100.0, min(100.0, round(float(entry["bpm_delta"]), 2)))
+                if entry.get("instrument_from"):
+                    d_kwargs["instrument_from"] = sanitize_metric_identifier(entry["instrument_from"], default="inst", max_len=48)
+                if entry.get("instrument_to"):
+                    d_kwargs["instrument_to"] = sanitize_metric_identifier(entry["instrument_to"], default="inst", max_len=48)
+                br = entry.get("bar_range")
+                if isinstance(br, (list, tuple)) and len(br) == 2:
+                    if not isinstance(br[0], bool) and not isinstance(br[1], bool):
+                        a, b = int(br[0]), int(br[1])
+                        if 1 <= a <= b:
+                            d_kwargs["bar_range"] = (a, b)
+                clean_note = _scrub_zero_pii_note(entry.get("notes"))
+                if clean_note:
+                    d_kwargs["notes"] = clean_note
+                if d_kwargs:
+                    clean_deltas.append(ProducerEditDeltaV1.model_validate(d_kwargs))
+
+        # Convert optional reference_fingerprint safely into a zero-PII delta
+        ref_fp = payload.get("reference_fingerprint")
+        if isinstance(ref_fp, dict):
+            ref_delta_dict = _build_reference_delta(ref_fp)
+            if ref_delta_dict is not None:
+                clean_deltas.append(ProducerEditDeltaV1.model_validate(ref_delta_dict))
+
+        verifier_reward_raw = payload.get("verifier_reward")
+        verifier_reward: Optional[float] = None
+        if isinstance(verifier_reward_raw, (int, float)) and not isinstance(verifier_reward_raw, bool):
+            verifier_reward = max(0.0, min(1.0, round(float(verifier_reward_raw), 6)))
+
+        fb_id = sanitize_metric_identifier(
+            payload.get("feedback_id") or f"fb_{uuid.uuid4().hex[:12]}",
+            default=f"fb_{uuid.uuid4().hex[:12]}",
+            max_len=64,
+        )
+        sess_id = sanitize_metric_identifier(
+            payload.get("session_id") or "session_default",
+            default="session_default",
+            max_len=64,
+        )
+        genre_id = _normalize_genre_token(payload.get("genre_id") or "unknown")
+        prov_tag = (
+            sanitize_metric_identifier(payload.get("provider_tag"), default="apollo_local", max_len=64)
+            if payload.get("provider_tag")
+            else None
+        )
+
+        record = ProducerFeedbackV1.model_validate({
+            "schema_version": "apollo_feedback_v1",
+            "feedback_id": fb_id,
+            "session_id": sess_id,
+            "timestamp_utc": str(payload.get("timestamp_utc") or "").strip() or utc_now_iso(),
+            "genre_id": genre_id,
+            "signal_type": raw_signal,
+            "binary_label": binary_label,
+            "plan_hash": _sanitize_hash_token(payload.get("plan_hash")),
+            "chosen_plan_hash": _sanitize_hash_token(payload.get("chosen_plan_hash")),
+            "rejected_plan_hash": _sanitize_hash_token(payload.get("rejected_plan_hash")),
+            "dwell_seconds": dwell_val,
+            "edit_deltas": [d.model_dump(mode="json", exclude_none=True) for d in clean_deltas],
+            "verifier_reward": verifier_reward,
+            "provider_tag": prov_tag,
+        })
+
+        record_dict = record.to_schema_dict()
+        line = json.dumps(record_dict, ensure_ascii=True, separators=(",", ":"))
+        with self._lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            with self._path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        return record_dict
+
+    def _read_all_locked(self) -> List[Dict[str, Any]]:
+        if not self._path.exists():
+            return []
+        records: List[Dict[str, Any]] = []
+        try:
+            for raw_line in self._path.read_text(encoding="utf-8").splitlines():
+                s = raw_line.strip()
+                if not s:
+                    continue
+                try:
+                    parsed = json.loads(s)
+                    if isinstance(parsed, dict) and parsed.get("schema_version") == "apollo_feedback_v1":
+                        records.append(parsed)
+                except json.JSONDecodeError:
+                    continue
+        except OSError:
+            return []
+        return records
+
+    def query(
+        self,
+        *,
+        genre_id: str = "",
+        session_id: str = "",
+        signal_type: str = "",
+        limit: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Return matching ``ProducerFeedbackV1`` dicts (newest-last chronological order)."""
+        norm_genre = _normalize_genre_token(genre_id) if genre_id.strip() else ""
+        norm_sess = sanitize_metric_identifier(session_id, default="", max_len=64) if session_id.strip() else ""
+        norm_sig = signal_type.strip().lower()
+        with self._lock:
+            rows = self._read_all_locked()
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            if norm_genre and _normalize_genre_token(row.get("genre_id")) != norm_genre:
+                continue
+            if norm_sess and str(row.get("session_id") or "") != norm_sess:
+                continue
+            if norm_sig and str(row.get("signal_type") or "").lower() != norm_sig:
+                continue
+            out.append(row)
+        if limit > 0:
+            return out[-limit:]
+        return out
+
+    def list_genres(self) -> List[str]:
+        """Return sorted distinct genre IDs present in local feedback store."""
+        with self._lock:
+            rows = self._read_all_locked()
+        return sorted({
+            _normalize_genre_token(r.get("genre_id"))
+            for r in rows
+            if r.get("genre_id") and _normalize_genre_token(r.get("genre_id")) != "unknown"
+        })
+
+    def aggregate(self, genre_id: str = "") -> Dict[str, Any]:
+        """Aggregate signal counts, session diversity, keep rate, DPO pairs, and edit deltas."""
+        rows = self.query(genre_id=genre_id)
+        sessions: set[str] = set()
+        pos_count = 0
+        neg_count = 0
+        dpo_pairs = 0
+        manual_edits = 0
+        ref_count = 0
+        rewards: List[float] = []
+
+        swing_deltas: List[float] = []
+        bpm_deltas: List[float] = []
+        density_by_role: Dict[str, List[float]] = {}
+        octave_by_role: Dict[str, List[int]] = {}
+        instrument_swaps: Dict[str, int] = {}
+        negative_notes: List[str] = []
+
+        for row in rows:
+            sid = str(row.get("session_id") or "")
+            if sid:
+                sessions.add(sid)
+            lbl = row.get("binary_label")
+            if lbl == 1:
+                pos_count += 1
+            elif lbl == -1:
+                neg_count += 1
+            sig = str(row.get("signal_type") or "")
+            if sig == "take_selected" and row.get("chosen_plan_hash") and row.get("rejected_plan_hash"):
+                dpo_pairs += 1
+            elif sig == "manual_edit":
+                manual_edits += 1
+            elif sig == "reference_analysis":
+                ref_count += 1
+            rw = row.get("verifier_reward")
+            if isinstance(rw, (int, float)) and not isinstance(rw, bool):
+                rewards.append(float(rw))
+
+            for delta in (row.get("edit_deltas") or []):
+                if not isinstance(delta, dict):
+                    continue
+                role = str(delta.get("target_role") or "global").strip().lower()
+                if isinstance(delta.get("swing_delta"), (int, float)):
+                    swing_deltas.append(float(delta["swing_delta"]))
+                if isinstance(delta.get("bpm_delta"), (int, float)):
+                    bpm_deltas.append(float(delta["bpm_delta"]))
+                if isinstance(delta.get("density_ratio"), (int, float)):
+                    density_by_role.setdefault(role, []).append(float(delta["density_ratio"]))
+                if isinstance(delta.get("octave_shift"), int):
+                    octave_by_role.setdefault(role, []).append(int(delta["octave_shift"]))
+                inst_from = str(delta.get("instrument_from") or "").strip()
+                inst_to = str(delta.get("instrument_to") or "").strip()
+                if inst_from and inst_to:
+                    swap_key = f"{inst_from}->{inst_to}"
+                    instrument_swaps[swap_key] = instrument_swaps.get(swap_key, 0) + 1
+                note = str(delta.get("notes") or "").strip()
+                if note and lbl == -1:
+                    negative_notes.append(note)
+
+        labeled_total = pos_count + neg_count
+        keep_rate = round(pos_count / float(labeled_total), 4) if labeled_total > 0 else 0.5
+        avg_reward = round(sum(rewards) / float(len(rewards)), 4) if rewards else 0.0
+
+        return {
+            "genre_id": _normalize_genre_token(genre_id) if genre_id.strip() else "all",
+            "total_signals": len(rows),
+            "distinct_sessions": len(sessions),
+            "positive_count": pos_count,
+            "negative_count": neg_count,
+            "keep_rate": keep_rate,
+            "avg_verifier_reward": avg_reward,
+            "dpo_pair_count": dpo_pairs,
+            "manual_edit_count": manual_edits,
+            "reference_count": ref_count,
+            "edit_delta_summary": {
+                "mean_swing_delta": round(sum(swing_deltas) / len(swing_deltas), 4) if swing_deltas else 0.0,
+                "swing_samples": len(swing_deltas),
+                "mean_bpm_delta": round(sum(bpm_deltas) / len(bpm_deltas), 2) if bpm_deltas else 0.0,
+                "bpm_samples": len(bpm_deltas),
+                "mean_density_ratio_by_role": {
+                    r: round(sum(vals) / len(vals), 4)
+                    for r, vals in density_by_role.items()
+                    if vals
+                },
+                "mean_octave_shift_by_role": {
+                    r: round(sum(vals) / len(vals), 2)
+                    for r, vals in octave_by_role.items()
+                    if vals
+                },
+                "instrument_swaps": instrument_swaps,
+            },
+            "negative_notes": list(dict.fromkeys(negative_notes))[:8],
+            "eligible_for_gepa": len(rows) >= 5 and len(sessions) >= 2,
+        }

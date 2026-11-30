@@ -421,3 +421,515 @@ struct AgentStreamChunk
         return c;
     }
 };
+
+//==============================================================================
+// Slice 5A: VerifierDiagnosticV1 (apollo_diag_v1)
+//==============================================================================
+struct VerifierDiagnosticFault
+{
+    juce::String gateId;
+    juce::String severity = "error"; // error | warning | info
+    juce::String message;
+    juce::Array<int> barIndices;
+    juce::String trackRole;
+    juce::String metricName;
+    juce::String suggestedRepairTool;
+    juce::var repairParams;
+
+    static VerifierDiagnosticFault fromVar(const juce::var& v)
+    {
+        VerifierDiagnosticFault f;
+        if (auto* obj = v.getDynamicObject())
+        {
+            f.gateId = obj->getProperty("gate_id").toString();
+            f.severity = obj->getProperty("severity").toString();
+            if (f.severity.isEmpty())
+                f.severity = "error";
+            f.message = obj->getProperty("message").toString();
+            f.trackRole = obj->getProperty("track_role").toString();
+            f.metricName = obj->getProperty("metric_name").toString();
+            f.suggestedRepairTool = obj->getProperty("suggested_repair_tool").toString();
+            if (auto* bars = obj->getProperty("bar_indices").getArray())
+            {
+                for (const auto& b : *bars)
+                    f.barIndices.add((int)b);
+            }
+            auto rp = obj->getProperty("repair_params");
+            if (rp.isObject())
+                f.repairParams = rp;
+        }
+        return f;
+    }
+
+    juce::var toVar() const
+    {
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        obj->setProperty("gate_id", gateId);
+        obj->setProperty("severity", severity);
+        obj->setProperty("message", message);
+        juce::Array<juce::var> bars;
+        for (int b : barIndices)
+            bars.add(b);
+        obj->setProperty("bar_indices", bars);
+        if (trackRole.isNotEmpty())
+            obj->setProperty("track_role", trackRole);
+        if (metricName.isNotEmpty())
+            obj->setProperty("metric_name", metricName);
+        if (suggestedRepairTool.isNotEmpty())
+            obj->setProperty("suggested_repair_tool", suggestedRepairTool);
+        if (repairParams.isObject())
+            obj->setProperty("repair_params", repairParams);
+        return juce::var(obj.get());
+    }
+};
+
+struct VerifierDiagnosticInfo
+{
+    juce::String schemaVersion = "apollo_diag_v1";
+    juce::String genreId;
+    bool genrePackResolved = true;
+    bool hardGatePassed = true;
+    double compositeReward = 0.0;
+    std::vector<VerifierDiagnosticFault> faults;
+    juce::StringArray repairHints;
+    juce::String planId;
+    juce::String verifierVersion = "1.0.0";
+
+    bool needsRepair() const
+    {
+        return !hardGatePassed || !faults.empty();
+    }
+
+    juce::String formatCompactBadge() const
+    {
+        const double clampedScore = juce::jlimit(0.0, 1.0, compositeReward);
+        const juce::String scoreText = juce::String(clampedScore, 2);
+        if (!hardGatePassed)
+            return "[Gate Fail | Score " + scoreText + "]";
+        if (!faults.empty())
+            return "[Genre Warn | Score " + scoreText + "]";
+        return "[Genre OK | Score " + scoreText + "]";
+    }
+
+    juce::String formatRepairSummary() const
+    {
+        if (!faults.empty())
+        {
+            const auto& f = faults[0];
+            juce::String line = f.gateId.isNotEmpty() ? (f.gateId + ": " + f.message) : f.message;
+            if (faults.size() > 1)
+                line += " (+" + juce::String((int)faults.size() - 1) + " more)";
+            return line;
+        }
+        if (!repairHints.isEmpty())
+            return repairHints[0];
+        return {};
+    }
+
+    juce::String buildRepairPrompt() const
+    {
+        juce::String prompt = "Repair ";
+        prompt += genreId.isNotEmpty() ? genreId : juce::String("current");
+        prompt += " arrangement";
+        if (!faults.empty())
+        {
+            juce::StringArray parts;
+            const int maxFaults = juce::jmin(3, (int)faults.size());
+            for (int i = 0; i < maxFaults; ++i)
+            {
+                const auto& f = faults[(size_t)i];
+                if (f.message.isNotEmpty())
+                    parts.add(f.message);
+                else if (f.gateId.isNotEmpty())
+                    parts.add(f.gateId);
+            }
+            if (!parts.isEmpty())
+                prompt += ": fix " + parts.joinIntoString("; ");
+        }
+        else if (!repairHints.isEmpty())
+        {
+            prompt += ": " + repairHints[0];
+        }
+        return prompt;
+    }
+
+    static VerifierDiagnosticInfo fromVar(const juce::var& v)
+    {
+        VerifierDiagnosticInfo d;
+        if (auto* obj = v.getDynamicObject())
+        {
+            const auto sv = obj->getProperty("schema_version").toString();
+            if (sv.isNotEmpty())
+                d.schemaVersion = sv;
+            d.genreId = obj->getProperty("genre_id").toString();
+            if (obj->hasProperty("genre_pack_resolved"))
+                d.genrePackResolved = (bool)obj->getProperty("genre_pack_resolved");
+            if (obj->hasProperty("hard_gate_passed"))
+                d.hardGatePassed = (bool)obj->getProperty("hard_gate_passed");
+            d.compositeReward = (double)obj->getProperty("composite_reward");
+            d.planId = obj->getProperty("plan_id").toString();
+            const auto ver = obj->getProperty("verifier_version").toString();
+            if (ver.isNotEmpty())
+                d.verifierVersion = ver;
+            if (auto* faultArr = obj->getProperty("faults").getArray())
+            {
+                for (const auto& item : *faultArr)
+                    d.faults.push_back(VerifierDiagnosticFault::fromVar(item));
+            }
+            if (auto* hintArr = obj->getProperty("repair_hints").getArray())
+            {
+                for (const auto& item : *hintArr)
+                {
+                    const auto s = item.toString();
+                    if (s.isNotEmpty())
+                        d.repairHints.add(s);
+                }
+            }
+        }
+        return d;
+    }
+
+    juce::var toVar() const
+    {
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        obj->setProperty("schema_version", schemaVersion);
+        obj->setProperty("genre_id", genreId);
+        obj->setProperty("genre_pack_resolved", genrePackResolved);
+        obj->setProperty("hard_gate_passed", hardGatePassed);
+        obj->setProperty("composite_reward", compositeReward);
+        if (planId.isNotEmpty())
+            obj->setProperty("plan_id", planId);
+        obj->setProperty("verifier_version", verifierVersion);
+
+        juce::Array<juce::var> faultArr;
+        for (const auto& f : faults)
+            faultArr.add(f.toVar());
+        obj->setProperty("faults", faultArr);
+
+        juce::Array<juce::var> hintArr;
+        for (const auto& h : repairHints)
+            hintArr.add(h);
+        obj->setProperty("repair_hints", hintArr);
+        return juce::var(obj.get());
+    }
+};
+
+//==============================================================================
+// Slice 5A: Human-Gated GEPA GenrePack Proposal Diff Card Data
+//==============================================================================
+struct RsiProposalDiffLine
+{
+    juce::String path;
+    juce::String beforeValue;
+    juce::String afterValue;
+    juce::String rationale;
+    juce::String rawLine;
+
+    juce::String formatLine() const
+    {
+        if (rawLine.isNotEmpty())
+            return rawLine;
+        if (beforeValue.isEmpty() && afterValue.isEmpty())
+            return path;
+        juce::String out;
+        if (path.isNotEmpty())
+            out << path << ": ";
+        out << beforeValue << " -> " << afterValue;
+        return out;
+    }
+
+    static RsiProposalDiffLine fromVar(const juce::var& v)
+    {
+        RsiProposalDiffLine line;
+        if (auto* obj = v.getDynamicObject())
+        {
+            line.path = obj->getProperty("path").toString();
+            if (line.path.isEmpty())
+                line.path = obj->getProperty("field").toString();
+            if (line.path.isEmpty())
+                line.path = obj->getProperty("key").toString();
+
+            auto pickVal = [obj](const char* k1, const char* k2, const char* k3) -> juce::String {
+                if (obj->hasProperty(k1) && !obj->getProperty(k1).isVoid())
+                {
+                    auto val = obj->getProperty(k1);
+                    return (val.isObject() || val.isArray()) ? juce::JSON::toString(val, true) : val.toString();
+                }
+                if (obj->hasProperty(k2) && !obj->getProperty(k2).isVoid())
+                {
+                    auto val = obj->getProperty(k2);
+                    return (val.isObject() || val.isArray()) ? juce::JSON::toString(val, true) : val.toString();
+                }
+                if (obj->hasProperty(k3) && !obj->getProperty(k3).isVoid())
+                {
+                    auto val = obj->getProperty(k3);
+                    return (val.isObject() || val.isArray()) ? juce::JSON::toString(val, true) : val.toString();
+                }
+                return {};
+            };
+
+            line.beforeValue = pickVal("before", "old_value", "from");
+            line.afterValue = pickVal("after", "new_value", "to");
+            line.rationale = obj->getProperty("rationale").toString();
+            if (line.rationale.isEmpty())
+                line.rationale = obj->getProperty("reason").toString();
+        }
+        else if (v.isString())
+        {
+            line.rawLine = v.toString();
+        }
+        return line;
+    }
+
+    juce::var toVar() const
+    {
+        if (rawLine.isNotEmpty() && path.isEmpty() && beforeValue.isEmpty() && afterValue.isEmpty())
+            return juce::var(rawLine);
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        obj->setProperty("path", path);
+        obj->setProperty("before", beforeValue);
+        obj->setProperty("after", afterValue);
+        if (rationale.isNotEmpty())
+            obj->setProperty("rationale", rationale);
+        return juce::var(obj.get());
+    }
+};
+
+struct RsiProposalCardData
+{
+    juce::String proposalId;
+    juce::String genreId;
+    juce::String status = "pending"; // pending | approved | rejected | rolled_back
+    juce::String baseVersion;
+    juce::String proposedVersion;
+    juce::String createdUtc;
+    int signalCount = 0;
+    int sessionCount = 0;
+    juce::String summary;
+    std::vector<RsiProposalDiffLine> diffLines;
+    juce::var beforeFields;
+    juce::var afterFields;
+    bool hasPareto = false;
+    double genreAdherence = 0.0;
+    double producerKeepRate = 0.0;
+    double diversityEntropy = 0.0;
+    bool paretoDominates = false;
+    bool zeroRegression = true;
+    juce::StringArray negativePatternNotes;
+    bool requiresHumanApproval = true;
+
+    bool isPending() const
+    {
+        return status.equalsIgnoreCase("pending") || status.equalsIgnoreCase("proposed") || status.isEmpty();
+    }
+
+    juce::String formatHeader() const
+    {
+        juce::String hdr = "GenrePack Proposal: " + (genreId.isNotEmpty() ? genreId : juce::String("unknown"));
+        if (baseVersion.isNotEmpty() && proposedVersion.isNotEmpty())
+            hdr += " (" + baseVersion + " -> " + proposedVersion + ")";
+        else if (proposedVersion.isNotEmpty())
+            hdr += " (v" + proposedVersion + ")";
+        return hdr;
+    }
+
+    juce::String formatSignalSummary() const
+    {
+        juce::String s = juce::String(signalCount) + (signalCount == 1 ? " signal" : " signals");
+        if (sessionCount > 0)
+            s += " across " + juce::String(sessionCount) + (sessionCount == 1 ? " session" : " sessions");
+        s += " | Status: " + (status.isNotEmpty() ? status : juce::String("pending"));
+        return s;
+    }
+
+    juce::String formatParetoSummary() const
+    {
+        if (!hasPareto)
+            return {};
+        juce::String s = "Pareto: Adherence " + juce::String(genreAdherence, 2)
+                       + " | Keep " + juce::String(producerKeepRate, 2)
+                       + " | Diversity " + juce::String(diversityEntropy, 2);
+        if (paretoDominates)
+            s += " | Dominates";
+        if (zeroRegression)
+            s += " | 0-Reg";
+        return s;
+    }
+
+    static RsiProposalCardData fromVar(const juce::var& v)
+    {
+        RsiProposalCardData p;
+        if (auto* obj = v.getDynamicObject())
+        {
+            p.proposalId = obj->getProperty("proposal_id").toString();
+            if (p.proposalId.isEmpty())
+                p.proposalId = obj->getProperty("id").toString();
+            p.genreId = obj->getProperty("genre_id").toString();
+            p.status = obj->getProperty("status").toString();
+            if (p.status.isEmpty())
+                p.status = "pending";
+            p.baseVersion = obj->getProperty("base_version").toString();
+            if (p.baseVersion.isEmpty())
+                p.baseVersion = obj->getProperty("current_version").toString();
+            p.proposedVersion = obj->getProperty("proposed_version").toString();
+            if (p.proposedVersion.isEmpty())
+                p.proposedVersion = obj->getProperty("target_version").toString();
+            p.createdUtc = obj->getProperty("created_utc").toString();
+            p.signalCount = (int)obj->getProperty("signal_count");
+            if (p.signalCount <= 0)
+                p.signalCount = (int)obj->getProperty("supporting_signals");
+            p.sessionCount = (int)obj->getProperty("session_count");
+            if (p.sessionCount <= 0)
+                p.sessionCount = (int)obj->getProperty("distinct_sessions");
+            p.summary = obj->getProperty("summary").toString();
+            if (p.summary.isEmpty())
+                p.summary = obj->getProperty("rationale").toString();
+
+            auto bf = obj->getProperty("before_fields");
+            if (bf.isObject())
+                p.beforeFields = bf;
+            auto af = obj->getProperty("after_fields");
+            if (af.isObject())
+                p.afterFields = af;
+
+            auto parseDiffArray = [&](const juce::var& arrVar) {
+                if (auto* arr = arrVar.getArray())
+                {
+                    for (const auto& item : *arr)
+                        p.diffLines.push_back(RsiProposalDiffLine::fromVar(item));
+                }
+            };
+            if (obj->hasProperty("diff_lines"))
+                parseDiffArray(obj->getProperty("diff_lines"));
+            else if (obj->hasProperty("diffs"))
+                parseDiffArray(obj->getProperty("diffs"));
+            else if (obj->hasProperty("changes"))
+                parseDiffArray(obj->getProperty("changes"));
+
+            auto paretoVar = obj->getProperty("pareto_scores");
+            if (!paretoVar.isObject())
+                paretoVar = obj->getProperty("pareto");
+            if (auto* po = paretoVar.getDynamicObject())
+            {
+                p.hasPareto = true;
+                p.genreAdherence = (double)po->getProperty("genre_adherence");
+                p.producerKeepRate = (double)po->getProperty("producer_keep_rate");
+                p.diversityEntropy = (double)po->getProperty("diversity_entropy");
+                p.paretoDominates = (bool)po->getProperty("pareto_dominates");
+                if (po->hasProperty("zero_regression"))
+                    p.zeroRegression = (bool)po->getProperty("zero_regression");
+            }
+            else if (obj->hasProperty("genre_adherence") || obj->hasProperty("producer_keep_rate"))
+            {
+                p.hasPareto = true;
+                p.genreAdherence = (double)obj->getProperty("genre_adherence");
+                p.producerKeepRate = (double)obj->getProperty("producer_keep_rate");
+                p.diversityEntropy = (double)obj->getProperty("diversity_entropy");
+            }
+
+            if (auto* notesArr = obj->getProperty("negative_pattern_notes").getArray())
+            {
+                for (const auto& item : *notesArr)
+                {
+                    const auto note = item.toString();
+                    if (note.isNotEmpty())
+                        p.negativePatternNotes.add(note);
+                }
+            }
+            if (obj->hasProperty("requires_human_approval"))
+                p.requiresHumanApproval = (bool)obj->getProperty("requires_human_approval");
+        }
+        return p;
+    }
+
+    juce::var toVar() const
+    {
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        obj->setProperty("proposal_id", proposalId);
+        obj->setProperty("genre_id", genreId);
+        obj->setProperty("status", status);
+        if (baseVersion.isNotEmpty())
+            obj->setProperty("base_version", baseVersion);
+        if (proposedVersion.isNotEmpty())
+            obj->setProperty("proposed_version", proposedVersion);
+        if (createdUtc.isNotEmpty())
+            obj->setProperty("created_utc", createdUtc);
+        obj->setProperty("signal_count", signalCount);
+        obj->setProperty("session_count", sessionCount);
+        if (summary.isNotEmpty())
+            obj->setProperty("summary", summary);
+        juce::Array<juce::var> diffArr;
+        for (const auto& d : diffLines)
+            diffArr.add(d.formatLine());
+        obj->setProperty("diff_lines", diffArr);
+        if (beforeFields.isObject())
+            obj->setProperty("before_fields", beforeFields);
+        if (afterFields.isObject())
+            obj->setProperty("after_fields", afterFields);
+        if (hasPareto)
+        {
+            juce::DynamicObject::Ptr po = new juce::DynamicObject();
+            po->setProperty("genre_adherence", genreAdherence);
+            po->setProperty("producer_keep_rate", producerKeepRate);
+            po->setProperty("diversity_entropy", diversityEntropy);
+            po->setProperty("pareto_dominates", paretoDominates);
+            po->setProperty("zero_regression", zeroRegression);
+            obj->setProperty("pareto_scores", juce::var(po.get()));
+        }
+        if (!negativePatternNotes.isEmpty())
+        {
+            juce::Array<juce::var> notesArr;
+            for (const auto& n : negativePatternNotes)
+                notesArr.add(n);
+            obj->setProperty("negative_pattern_notes", notesArr);
+        }
+        obj->setProperty("requires_human_approval", requiresHumanApproval);
+        return juce::var(obj.get());
+    }
+};
+
+//==============================================================================
+// Slice 5A: Zero-PII ProducerFeedbackV1 (apollo_feedback_v1) Payload
+//==============================================================================
+struct ProducerFeedbackPayload
+{
+    juce::String feedbackId;
+    juce::String sessionId = "default";
+    juce::String timestampUtc;
+    juce::String genreId = "unknown";
+    juce::String signalType = "kept"; // kept | exported | undone | regenerated | take_selected | manual_edit | reference_analysis
+    int binaryLabel = 0; // +1 for kept/exported, -1 for undone/regenerated, 0 = omitted
+    juce::String planHash;
+    juce::String chosenPlanHash;
+    juce::String rejectedPlanHash;
+    double dwellSeconds = -1.0;
+    double verifierReward = -1.0;
+    juce::String providerTag;
+
+    juce::var toVar(int protocolSchemaVersion = 1) const
+    {
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        obj->setProperty("schema_version", protocolSchemaVersion);
+        if (feedbackId.isNotEmpty())
+            obj->setProperty("feedback_id", feedbackId);
+        obj->setProperty("session_id", sessionId.isNotEmpty() ? sessionId : juce::String("default"));
+        obj->setProperty("timestamp_utc", timestampUtc.isNotEmpty() ? timestampUtc : juce::Time::getCurrentTime().toISO8601(true));
+        obj->setProperty("genre_id", genreId.isNotEmpty() ? genreId : juce::String("unknown"));
+        obj->setProperty("signal_type", signalType.isNotEmpty() ? signalType : juce::String("kept"));
+        if (binaryLabel == 1 || binaryLabel == -1)
+            obj->setProperty("binary_label", binaryLabel);
+        if (planHash.isNotEmpty())
+            obj->setProperty("plan_hash", planHash);
+        if (chosenPlanHash.isNotEmpty())
+            obj->setProperty("chosen_plan_hash", chosenPlanHash);
+        if (rejectedPlanHash.isNotEmpty())
+            obj->setProperty("rejected_plan_hash", rejectedPlanHash);
+        if (dwellSeconds >= 0.0)
+            obj->setProperty("dwell_seconds", dwellSeconds);
+        if (verifierReward >= 0.0 && verifierReward <= 1.0)
+            obj->setProperty("verifier_reward", verifierReward);
+        if (providerTag.isNotEmpty())
+            obj->setProperty("provider_tag", providerTag);
+        return juce::var(obj.get());
+    }
+};
