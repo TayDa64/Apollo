@@ -1,0 +1,139 @@
+schema_version: genre_pack_v1
+id: boom_bap
+version: "1.0.0"
+display_name: Boom Bap / Classic Hip-Hop
+extends: base_hiphop
+family: hiphop
+aliases: ["boombap", "boom-bap", "boom bap", "golden_era", "east_coast", "90s_hip_hop", "classic_hip_hop", "old_school"]
+description: 1990s East Coast Boom Bap with MPC swing, punchy kick/snare backbeat, chopped jazz piano/Rhodes stabs, and staccato fingered bass.
+rhythm:
+  bpm_range: [84, 100]
+  default_bpm: 92
+  subdivision_grid: "16th"
+  feel: swing
+  swing_range: [0.08, 0.20]
+  default_swing: 0.14
+  backbeat_beats: [2.0, 4.0]
+  hihat_density: "8th"
+  hihat_rolls: false
+  half_time_snare: false
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 4.5
+    humanize_velocity_std: 0.14
+    role_pocket_ms:
+      drums: 0.0
+      bass: 5.0
+      keys: 8.0
+      lead: 10.0
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 14.0
+      clap: 12.0
+      hihat: 4.0
+      ghost_snare: 16.0
+  timelines:
+    - name: boom_bap_kick_snare
+      role: drums
+      step_grid: "X...O..xX.x.O..."
+      mandatory: true
+harmony:
+  preferred_keys: ["G", "A", "C", "D"]
+  scale_systems:
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 0.9
+  voicing:
+    style: rootless_shell
+    voices_range: [3, 4]
+    extensions: ["7", "9"]
+    allow_secondary_dominants: true
+    allow_tritone_sub: true
+    allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      verse: [["i9", "iv7", "bVII7", "bIIImaj9"], ["i9", "bVImaj7", "ii7b5", "V7"]]
+      chorus: [["iv9", "V7", "i9", "VI7"]]
+      bridge: [["bIIImaj9", "ii7b5", "V7", "bII7"]]
+roles:
+  requires_drums: true
+  bass_kick_mode: lock
+  mandatory_roles: ["drums", "bass"]
+  mandatory_instruments: ["kick", "snare", "bass"]
+  recommended_instruments: ["hihat", "piano", "rhodes", "sax", "brass", "strings"]
+  forbidden_instruments: ["808_glide", "808_slide", "808_distorted", "supersaw"]
+  forbidden_drums: ["hihat_roll", "hihat_triplet_roll", "trap_hihat_roll"]
+  forbidden_signatures:
+    - id: no_808_glide_in_boom_bap
+      severity: error
+      description: Gliding 808s and trap hi-hat rolls break authentic 90s boom bap
+      elements: ["808_glide", "808_slide", "808_portamento", "hihat_roll", "hihat_triplet_roll"]
+      patterns: ["trap_hihat_16th"]
+      repair_action: replace
+      replacement: bass_staccato
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.35, 0.78]
+      articulations: ["mpc_swing", "dusty_snare", "ghost_snare"]
+      pattern_hints: ["boom_bap_kick_snare", "mpc_swing_pocket"]
+    bass:
+      default_instrument: bass
+      midi_range: [28, 52]
+      default_octave: 2
+      density_range: [0.32, 0.72]
+      articulations: ["staccato_fingered", "muted_punch"]
+      pattern_hints: ["staccato_fingered_pocket"]
+    keys:
+      default_instrument: rhodes
+      allowed_instruments: ["rhodes", "piano"]
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.25, 0.62]
+      articulations: ["chopped_stabs", "dusty_sample"]
+      pattern_hints: ["chopped_jazz_stabs", "dusty_sample_chords"]
+    lead:
+      default_instrument: sax
+      allowed_instruments: ["sax", "trumpet", "piano"]
+      midi_range: [55, 84]
+      default_octave: 4
+      density_range: [0.20, 0.55]
+      articulations: ["smoky_horn_phrase"]
+      pattern_hints: ["smoky_horn_phrases"]
+form:
+  mix_targets:
+    production_preset: boom_bap_classic
+    target_lufs_range: [-13.5, -11.0]
+    brightness_range: [0.30, 0.55]
+    warmth_range: [0.68, 0.90]
+    sub_bass_presence: [0.42, 0.68]
+    min_dynamic_range_db: 7.0
+    forbidden_fx: ["brickwall_limiter", "multiband_limit"]
+verifiers:
+  soft_targets:
+    SC: { min: 0.82, ideal: 0.94, max: 1.00, weight: 1.1 }
+    PCE: { min: 1.8, ideal: 2.5, max: 3.1, weight: 0.9 }
+    BKAS: { min: 0.72, ideal: 0.88, max: 1.00, weight: 1.2 }
+    VLC: { min: 0.4, ideal: 1.9, max: 2.8, weight: 1.0 }
+    GPS: { min: 0.74, ideal: 0.86, max: 0.96, weight: 1.1 }
+exemplars:
+  - name: golden_era_nyc_headnod
+    description: 94bpm G minor boom bap with MPC swing, chopped Rhodes, and punchy bass
+    meter: [4, 4]
+    bpm: 94
+    key: G
+    scale: natural_minor
+    chords: ["Gm9", "Cm7", "F7", "Bbmaj9"]
+    step_grids:
+      drums: "X...S..xX.x.S..."
+      bass: "X......xX.x....."
+    pattern_hints:
+      drums: boom_bap_kick_snare
+      bass: staccato_fingered_pocket
+      keys: chopped_jazz_stabs

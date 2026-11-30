@@ -1,0 +1,63 @@
+schema_version: genre_pack_v1
+id: classic_rock
+version: "1.0.0"
+display_name: Classic Rock
+extends: rock
+family: rock
+aliases: ["classic-rock", "classic rock", "70s_rock", "1970s_rock", "arena_rock", "southern_rock"]
+description: 1970s Classic Rock with Mixolydian/blues-pentatonic riffs, warm crunchy open chords, Hammond organ sustain, and live acoustic backbeat.
+rhythm:
+  bpm_range: [88, 128]
+  default_bpm: 108
+  swing_range: [0.0, 0.08]
+  default_swing: 0.04
+harmony:
+  preferred_keys: ["A", "E", "G", "D"]
+  scale_systems:
+    - name: mixolydian
+      score_plan_mode_fallback: mixolydian
+      intervals: [0, 2, 4, 5, 7, 9, 10]
+      weight: 1.0
+    - name: blues
+      score_plan_mode_fallback: minor
+      intervals: [0, 3, 5, 6, 7, 10]
+      weight: 0.9
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 0.85
+  grammar:
+    section_cycles:
+      verse: [["I", "bVII", "IV", "I"], ["i", "bVII", "bVI", "bVII"]]
+      chorus: [["IV", "V", "I", "bVII"]]
+roles:
+  recommended_instruments:
+    $add: ["organ", "piano"]
+  role_specs:
+    keys:
+      default_instrument: guitar
+      midi_range: [40, 76]
+      default_octave: 3
+      density_range: [0.48, 0.82]
+      articulations: ["open_strum", "classic_riff"]
+      pattern_hints: ["classic_rock_open_riffs", "crunchy_power_chords"]
+form:
+  mix_targets:
+    brightness_range: [0.50, 0.76]
+    warmth_range: [0.55, 0.80]
+    spectral_centroid_hz_range: [1300.0, 3200.0]
+exemplars:
+  - name: seventies_arena_riff
+    description: 108bpm A Mixolydian classic rock groove with open power chords and live drums
+    meter: [4, 4]
+    bpm: 108
+    key: A
+    scale: mixolydian
+    chords: ["A", "G", "D", "A"]
+    step_grids:
+      drums: "X.x.S.x.X.x.S.x."
+      bass: "X.x.x.x.X.x.x.x."
+    pattern_hints:
+      drums: rock_driving_8th_kit
+      bass: picked_root_eighth_bass
+      keys: classic_rock_open_riffs

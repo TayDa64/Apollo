@@ -1,0 +1,87 @@
+schema_version: genre_pack_v1
+id: punk_rock
+version: "1.0.0"
+display_name: Punk Rock
+extends: rock
+family: rock
+aliases: ["punk-rock", "punk rock", "punk", "punk_band", "punk_song", "skate_punk", "pop_punk"]
+description: Fast, high-octane Punk Rock (150-190bpm) with relentless downstroke 8th power chords, driving straight-8th bass, and double-time snare punk beat.
+rhythm:
+  bpm_range: [140, 192]
+  default_bpm: 168
+  subdivision_grid: "8th"
+  feel: double_time
+  swing_range: [0.0, 0.02]
+  default_swing: 0.0
+  backbeat_beats: [2.0, 4.0]
+  groove_template:
+    resolution: 8
+    humanize_timing_ms: 2.0
+    humanize_velocity_std: 0.10
+  timelines:
+    - name: punk_skank_beat
+      role: drums
+      step_grid: "X.O.X.O.X.O.X.O."
+      mandatory: true
+harmony:
+  preferred_keys: ["E", "A", "C", "G", "D"]
+  scale_systems:
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 1.0
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 0.95
+  grammar:
+    section_cycles:
+      verse: [["I5", "V5", "vi5", "IV5"], ["i5", "bVI5", "bIII5", "bVII5"]]
+      chorus: [["I5", "IV5", "V5", "IV5"]]
+roles:
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.68, 0.96]
+      articulations: ["fast_punk_skank", "crash_wash"]
+      pattern_hints: ["punk_skank_beat", "rock_driving_8th_kit"]
+    bass:
+      default_instrument: bass
+      midi_range: [28, 55]
+      default_octave: 2
+      density_range: [0.72, 0.96]
+      articulations: ["fast_picked_eighth"]
+      pattern_hints: ["fast_punk_eighth_bass", "picked_root_eighth_bass"]
+    keys:
+      default_instrument: guitar
+      midi_range: [40, 74]
+      default_octave: 3
+      density_range: [0.72, 0.96]
+      articulations: ["downstroke_palm_mute", "fast_power_chord"]
+      pattern_hints: ["punk_downstroke_power_chords", "crunchy_power_chords"]
+form:
+  mix_targets:
+    target_lufs_range: [-10.5, -7.8]
+    brightness_range: [0.58, 0.85]
+    warmth_range: [0.35, 0.62]
+    spectral_centroid_hz_range: [1700.0, 4200.0]
+verifiers:
+  soft_targets:
+    GPS: { min: 0.78, ideal: 0.91, max: 0.99, weight: 1.1 }
+    BKAS: { min: 0.72, ideal: 0.88, max: 1.00, weight: 1.0 }
+exemplars:
+  - name: fast_garage_punk
+    description: 168bpm E minor high-energy punk rock with relentless downstroke power chords
+    meter: [4, 4]
+    bpm: 168
+    key: E
+    scale: natural_minor
+    chords: ["E5", "C5", "G5", "D5"]
+    step_grids:
+      drums: "X.S.X.S.X.S.X.S."
+      bass: "X.x.X.x.X.x.X.x."
+    pattern_hints:
+      drums: punk_skank_beat
+      bass: fast_punk_eighth_bass
+      keys: punk_downstroke_power_chords

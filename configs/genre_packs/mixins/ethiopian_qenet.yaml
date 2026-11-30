@@ -1,0 +1,49 @@
+schema_version: genre_pack_v1
+id: ethiopian_qenet
+version: "1.0.0"
+display_name: Ethiopian Qenet Mixin
+abstract: true
+description: Authoritative 5-note Ethiopian qenet interval systems matching ethiopian_sot.py SOT.
+provenance:
+  source: builtin
+  status: promoted
+  author: apollo
+harmony:
+  preferred_keys: ["A", "D", "E", "G", "C"]
+  scale_systems:
+    - name: tizita_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 7, 8]
+      weight: 1.0
+    - name: tizita_major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 7, 9]
+      weight: 0.9
+    - name: bati_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 3, 5, 7, 10]
+      weight: 0.85
+    - name: bati_major
+      score_plan_mode_fallback: major
+      intervals: [0, 4, 5, 7, 11]
+      weight: 0.8
+    - name: ambassel
+      score_plan_mode_fallback: phrygian
+      intervals: [0, 1, 5, 7, 8]
+      weight: 0.75
+    - name: anchihoye
+      score_plan_mode_fallback: phrygian
+      intervals: [0, 1, 5, 6, 9]
+      weight: 0.7
+  grammar:
+    qenet_mode: tizita_minor
+    section_cycles:
+      verse: [["i", "i", "bVImaj7", "Vsus4"]]
+      chorus: [["bVImaj7", "i", "bVImaj7", "Vsus4"]]
+      bridge: [["iv", "i", "bVImaj7", "Vsus4"]]
+    cadence_turnarounds: [["bVImaj7", "Vsus4", "i"]]
+verifiers:
+  hard_invariants:
+    min_scale_consistency: 0.88
+  soft_targets:
+    SC: { min: 0.88, ideal: 0.97, max: 1.00, weight: 1.4 }

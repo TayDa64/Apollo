@@ -1,0 +1,33 @@
+schema_version: genre_pack_v1
+id: rock
+version: "1.0.0"
+display_name: Rock
+extends: base_rock
+family: rock
+aliases: ["rock_band", "rock_song", "hard_rock", "90s_rock", "1990s_rock", "90's_rock", "1990's_rock"]
+description: Energetic live-band guitar rock with crunchy electric power chords, picked root-eighth bass, and driving acoustic drum kit.
+rhythm:
+  bpm_range: [92, 142]
+  default_bpm: 112
+  default_swing: 0.02
+  timelines:
+    - name: rock_driving_backbeat
+      role: drums
+      step_grid: "X.x.O.x.X.x.O.x."
+      mandatory: true
+exemplars:
+  - name: nineties_live_rock_band
+    description: 100bpm E minor 1990s rock song with crunchy electric guitar, picked bass, and live kit
+    meter: [4, 4]
+    bpm: 100
+    key: E
+    scale: natural_minor
+    chords: ["Em", "C", "G", "D"]
+    step_grids:
+      drums: "X.x.S.x.X.x.S.x."
+      bass: "X.x.x.x.X.x.x.x."
+    pattern_hints:
+      drums: rock_driving_8th_kit
+      bass: picked_root_eighth_bass
+      keys: crunchy_power_chords
+      lead: melodic_overdrive_hook

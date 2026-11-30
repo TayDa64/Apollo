@@ -1,0 +1,39 @@
+schema_version: genre_pack_v1
+id: rnb
+version: "1.0.0"
+display_name: R&B / Smooth Soul
+extends: base_rnb_soul
+family: rnb_soul
+aliases: ["r_and_b", "r_n_b", "r&b", "modern_rnb", "contemporary_rnb", "smooth_rnb", "slow_jam", "soul"]
+description: Silky modern and classic R&B with lush maj9/m9 Rhodes progressions, smooth pocket bass, and laid-back backbeat drums.
+rhythm:
+  bpm_range: [65, 104]
+  default_bpm: 84
+  default_swing: 0.10
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 3.5
+    humanize_velocity_std: 0.12
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 8.0
+      clap: 6.0
+      hihat: 3.0
+roles:
+  mandatory_instruments: ["rhodes", "bass", "snare"]
+  recommended_instruments: ["piano", "kick", "hihat", "rim", "pad", "guitar", "strings"]
+exemplars:
+  - name: velvet_slow_jam
+    description: 84bpm F# minor smooth R&B with lush Rhodes voicings and warm pocket bass
+    meter: [4, 4]
+    bpm: 84
+    key: F#
+    scale: natural_minor
+    chords: ["F#m9", "Dmaj9", "Bm9", "C#m7"]
+    step_grids:
+      drums: "X...S..x..x.S..."
+      bass: "X.....x...x....."
+    pattern_hints:
+      drums: soul_pocket_drums
+      bass: smooth_pocket_bass
+      keys: extended_maj9_voicings

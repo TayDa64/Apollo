@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .intelligence.harmonic_brain import HarmonicBrain, VoicedChord, VoicingConstraints
 from .utils import normalize_genre
@@ -68,6 +68,7 @@ class GenreHarmonyProfile:
         HarmonicDegree(7, "7", "D"),
     )
     qenet_mode: Optional[str] = None  # For Ethiopian genres
+    scale_intervals: Tuple[int, ...] = ()  # Authoritative scale/qenet intervals from GenrePack v1
 
 
 def _D(semi: int, qual: str, fn: str = "T") -> HarmonicDegree:
@@ -269,21 +270,213 @@ GENRE_HARMONY_PROFILES: Dict[str, GenreHarmonyProfile] = {
 }
 
 
-def get_genre_harmony_profile(genre: Optional[str]) -> GenreHarmonyProfile:
-    key = normalize_genre(str(genre or "").strip())
+_VOICING_STYLE_MAP: Dict[str, str] = {
+    "close": "close",
+    "open": "open",
+    "drop2": "drop2",
+    "rootless_shell": "shell",
+    "shell": "shell",
+    "quartal": "quartal",
+    "power": "power",
+    "dyad_sparse": "close",
+    "modal_pad": "open",
+}
+
+
+def _legacy_harmony_profile_lookup(key: str) -> GenreHarmonyProfile:
     if key in GENRE_HARMONY_PROFILES:
         return GENRE_HARMONY_PROFILES[key]
     if "ethio" in key and "trad" in key:
         return GENRE_HARMONY_PROFILES["ethiopian_traditional"]
-    if "ethio" in key:
+    if "ethio" in key or "tezeta" in key or "tizita" in key:
         return GENRE_HARMONY_PROFILES["ethio_jazz"]
     if "eskista" in key:
         return GENRE_HARMONY_PROFILES["eskista"]
-    if "rock" in key:
+    if "rock" in key or "grunge" in key or "punk" in key:
         return GENRE_HARMONY_PROFILES["rock"]
     if "classical" in key or "orchestr" in key:
         return GENRE_HARMONY_PROFILES["cinematic"]
     return GENRE_HARMONY_PROFILES["pop"]
+
+
+def _parse_pack_cycles(
+    raw_cycles: Sequence[Sequence[str]],
+) -> Tuple[Tuple[HarmonicDegree, ...], ...]:
+    from .genre_pack_adapter import parse_roman_numeral_symbol
+
+    parsed_cycles: List[Tuple[HarmonicDegree, ...]] = []
+    for cycle in raw_cycles:
+        degs: List[HarmonicDegree] = []
+        for tok in cycle:
+            res = parse_roman_numeral_symbol(tok)
+            if res is not None:
+                semi, qual, fn = res
+                degs.append(HarmonicDegree(semi, qual, fn))
+        if degs:
+            parsed_cycles.append(tuple(degs))
+    return tuple(parsed_cycles)
+
+
+def _is_major_cycle(cycle: Tuple[HarmonicDegree, ...]) -> bool:
+    for deg in cycle:
+        if deg.semitone_offset == 0:
+            return not deg.quality.startswith("m")
+    return False
+
+
+def _harmony_profile_from_runtime_spec(
+    runtime_spec: Dict[str, Any],
+    fallback: GenreHarmonyProfile,
+) -> GenreHarmonyProfile:
+    from .genre_pack_adapter import get_pack_scale_intervals, parse_roman_numeral_symbol
+
+    harmony = runtime_spec.get("harmony") or {}
+    voicing = harmony.get("voicing") or {}
+    raw_style = str(voicing.get("style") or fallback.voicing_style).strip().lower()
+    voicing_style = _VOICING_STYLE_MAP.get(raw_style, fallback.voicing_style)
+
+    voices_range = voicing.get("voices_range")
+    if isinstance(voices_range, (list, tuple)) and len(voices_range) == 2:
+        min_voices = max(1, int(voices_range[0]))
+        max_voices = max(min_voices, int(voices_range[1]))
+    else:
+        min_voices = fallback.min_voices
+        max_voices = fallback.max_voices
+
+    allow_sec_dom = bool(voicing.get("allow_secondary_dominants", fallback.allow_secondary_dominants))
+    allow_tritone = bool(voicing.get("allow_tritone_sub", fallback.allow_tritone_sub))
+    allow_modal = bool(voicing.get("allow_modal_interchange", fallback.allow_modal_interchange))
+
+    cycles = harmony.get("section_cycles") or {}
+    prim_mode = str(harmony.get("score_plan_mode_fallback") or "minor").strip().lower()
+    pack_prefers_major = prim_mode in ("major", "lydian", "mixolydian")
+
+    def _split_section(
+        sec_key: str,
+        fb_min: Tuple[Tuple[HarmonicDegree, ...], ...],
+        fb_maj: Tuple[Tuple[HarmonicDegree, ...], ...],
+    ) -> Tuple[Tuple[Tuple[HarmonicDegree, ...], ...], Tuple[Tuple[HarmonicDegree, ...], ...]]:
+        parsed = _parse_pack_cycles(cycles.get(sec_key) or [])
+        if not parsed:
+            return fb_min, fb_maj
+        maj_c = tuple(c for c in parsed if _is_major_cycle(c))
+        min_c = tuple(c for c in parsed if not _is_major_cycle(c))
+        if not min_c and not pack_prefers_major:
+            min_c = parsed
+        if not maj_c and pack_prefers_major:
+            maj_c = parsed
+        return (min_c or fb_min), (maj_c or fb_maj)
+
+    v_min, v_maj = _split_section("verse", fallback.verse_templates_minor, fallback.verse_templates_major)
+    c_min, c_maj = _split_section("chorus", fallback.chorus_templates_minor, fallback.chorus_templates_major)
+    b_min, b_maj = _split_section("bridge", fallback.bridge_templates_minor, fallback.bridge_templates_major)
+
+    turn_min = fallback.turnaround_minor
+    turn_maj = fallback.turnaround_major
+    raw_turns = harmony.get("cadence_turnarounds") or []
+    for raw_t in raw_turns:
+        parsed_t = [parse_roman_numeral_symbol(tok) for tok in raw_t]
+        degs = [HarmonicDegree(r[0], r[1], r[2]) for r in parsed_t if r is not None]
+        if len(degs) >= 2:
+            # Take the pre-cadence predominant -> dominant pair if a 3-chord cadence ends on tonic
+            pair = (degs[-3], degs[-2]) if (len(degs) >= 3 and degs[-1].semitone_offset == 0) else (degs[0], degs[1])
+            if pack_prefers_major:
+                turn_maj = pair
+            else:
+                turn_min = pair
+            break
+
+    qenet_mode = harmony.get("qenet_mode") or fallback.qenet_mode
+    scale_ivs = get_pack_scale_intervals(
+        str(runtime_spec.get("id") or fallback.genre),
+        runtime_spec=runtime_spec,
+    ) or ()
+    if qenet_mode:
+        from .ethiopian_sot import QENET_INTERVALS
+
+        if str(qenet_mode).lower() in QENET_INTERVALS:
+            scale_ivs = QENET_INTERVALS[str(qenet_mode).lower()]
+
+    return GenreHarmonyProfile(
+        genre=str(runtime_spec.get("id") or fallback.genre),
+        voicing_style=voicing_style,
+        min_voices=min_voices,
+        max_voices=max_voices,
+        allow_secondary_dominants=allow_sec_dom,
+        allow_tritone_sub=allow_tritone,
+        allow_modal_interchange=allow_modal,
+        verse_templates_minor=v_min,
+        chorus_templates_minor=c_min,
+        bridge_templates_minor=b_min,
+        verse_templates_major=v_maj,
+        chorus_templates_major=c_maj,
+        bridge_templates_major=b_maj,
+        turnaround_minor=turn_min,
+        turnaround_major=turn_maj,
+        qenet_mode=str(qenet_mode) if qenet_mode else None,
+        scale_intervals=tuple(scale_ivs),
+    )
+
+
+def get_genre_harmony_profile(
+    genre: Optional[str],
+    *,
+    runtime_spec: Optional[Dict[str, Any]] = None,
+) -> GenreHarmonyProfile:
+    """Resolve SOT harmony profile, consulting GenrePack v1 first before legacy dicts."""
+    key = normalize_genre(str(genre or "").strip())
+    fallback = _legacy_harmony_profile_lookup(key)
+
+    pack_spec = runtime_spec
+    if pack_spec is None and genre:
+        try:
+            from .genre_pack_adapter import get_runtime_spec
+
+            pack_spec = get_runtime_spec(genre)
+        except Exception:
+            pack_spec = None
+
+    if pack_spec is not None:
+        return _harmony_profile_from_runtime_spec(pack_spec, fallback)
+
+    return fallback
+
+
+def get_genre_scale_intervals(
+    genre: Optional[str],
+    mode: Optional[str] = None,
+    *,
+    runtime_spec: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, ...]:
+    """Return authoritative scale/qenet semitone intervals for *genre* (matching ``ethiopian_sot``)."""
+    try:
+        from .genre_pack_adapter import get_pack_scale_intervals
+
+        ivs = get_pack_scale_intervals(genre, mode=mode, runtime_spec=runtime_spec)
+        if ivs:
+            return ivs
+    except Exception:
+        pass
+
+    profile = get_genre_harmony_profile(genre, runtime_spec=runtime_spec)
+    if profile.qenet_mode:
+        from .ethiopian_sot import QENET_INTERVALS
+
+        if profile.qenet_mode.lower() in QENET_INTERVALS:
+            return QENET_INTERVALS[profile.qenet_mode.lower()]
+    if profile.scale_intervals:
+        return profile.scale_intervals
+
+    mode_map: Dict[str, Tuple[int, ...]] = {
+        "major": (0, 2, 4, 5, 7, 9, 11),
+        "minor": (0, 2, 3, 5, 7, 8, 10),
+        "dorian": (0, 2, 3, 5, 7, 9, 10),
+        "phrygian": (0, 1, 3, 5, 7, 8, 10),
+        "lydian": (0, 2, 4, 6, 7, 9, 11),
+        "mixolydian": (0, 2, 4, 5, 7, 9, 10),
+        "locrian": (0, 1, 3, 5, 6, 8, 10),
+    }
+    return mode_map.get(str(mode or "minor").strip().lower(), (0, 2, 3, 5, 7, 8, 10))
 
 
 def _degree_to_symbol(deg: HarmonicDegree, tonic_pc: int, use_flats: bool) -> str:
@@ -300,6 +493,7 @@ def generate_section_chord_map(
     sections: Sequence[Tuple[str, int]],  # [(section_type_str, bars), ...]
     existing_chord_map: Optional[Dict[int, str]] = None,
     seed: int = 20260401,
+    runtime_spec: Optional[Dict[str, Any]] = None,
 ) -> Dict[int, str]:
     """Produce a bar-indexed (1-based) functional chord progression across all sections.
 
@@ -309,7 +503,7 @@ def generate_section_chord_map(
       (with secondary dominants, modal interchange, and bar-4/8 turnarounds) when
       ``existing_chord_map`` is empty, partial, or collapses to a single static chord.
     """
-    profile = get_genre_harmony_profile(genre)
+    profile = get_genre_harmony_profile(genre, runtime_spec=runtime_spec)
     rng = random.Random(int(seed) ^ 0x9E3779B9)
 
     key_clean = key.strip()
@@ -385,13 +579,29 @@ def voice_lead_chord_sequence(
     genre: str,
     octave: int = 3,
     max_polyphony: Optional[int] = None,
+    runtime_spec: Optional[Dict[str, Any]] = None,
 ) -> List[List[int]]:
     """Voice-lead a sequence of chord symbols smoothly via ``HarmonicBrain``."""
-    profile = get_genre_harmony_profile(genre)
+    profile = get_genre_harmony_profile(genre, runtime_spec=runtime_spec)
     max_v = min(profile.max_voices, max_polyphony) if max_polyphony else profile.max_voices
     min_v = min(profile.min_voices, max_v)
     low_midi = max(45, (octave + 1) * 12 - 3)
     high_midi = min(84, low_midi + 22)
+
+    # Power-chord voicing fast-path (rock/punk/grunge): clean root + fifth (+ optional octave)
+    if profile.voicing_style == "power" or all(str(s).strip().endswith("5") for s in chord_symbols if s):
+        from .score_plan_binder import parse_chord_symbol
+
+        power_out: List[List[int]] = []
+        base_oct = max(3, octave)
+        for sym in chord_symbols:
+            ch = parse_chord_symbol(sym, fallback_key=key)
+            root = max(40, min(64, (base_oct + 1) * 12 + ch.root_pc))
+            notes = [root, min(76, root + 7)]
+            if max_v >= 3:
+                notes.append(min(84, root + 12))
+            power_out.append(notes[: max(1, max_v)])
+        return power_out
 
     style_map = {
         "drop2": "drop2",
@@ -420,6 +630,11 @@ def voice_lead_chord_sequence(
         result: List[List[int]] = []
         for vc in voiced:
             pitches = sorted(set(max(40, min(84, int(p))) for p in vc.midi_notes))
+            if len(pitches) < min_v and pitches:
+                # Gently add an octave doubling to meet pack voicing density (e.g. 4-5v drop2)
+                doubled = pitches[0] + 12
+                if doubled <= 84 and doubled not in pitches:
+                    pitches = sorted([*pitches, doubled])
             result.append(pitches[: max(1, max_v)])
         if len(result) == len(chord_symbols) and all(result):
             return result
@@ -444,6 +659,7 @@ __all__ = [
     "GenreHarmonyProfile",
     "GENRE_HARMONY_PROFILES",
     "get_genre_harmony_profile",
+    "get_genre_scale_intervals",
     "generate_section_chord_map",
     "voice_lead_chord_sequence",
 ]

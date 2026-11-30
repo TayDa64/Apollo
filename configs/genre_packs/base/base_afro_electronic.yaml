@@ -1,0 +1,50 @@
+schema_version: genre_pack_v1
+id: base_afro_electronic
+version: "1.0.0"
+display_name: Base Afro-Electronic
+abstract: true
+extends: base_electronic
+family: afro_electronic
+description: Abstract Afro-electronic shaker pocket and interwoven percussive bass foundation.
+provenance:
+  source: builtin
+  status: promoted
+  author: apollo
+rhythm:
+  bpm_range: [100, 122]
+  default_bpm: 112
+  subdivision_grid: "16th"
+  feel: afro_shaker
+  swing_range: [0.10, 0.26]
+  default_swing: 0.16
+  hihat_density: "16th_shaker"
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 3.2
+    humanize_velocity_std: 0.13
+    role_pocket_ms:
+      drums: 0.0
+      bass: 4.0
+      keys: 6.0
+      lead: 8.0
+    limb_pocket_ms:
+      kick: 0.0
+      shaker: 4.0
+      rim: 5.0
+roles:
+  bass_kick_mode: interweave
+  mandatory_instruments: ["kick", "shaker"]
+  recommended_instruments: ["rhodes", "rim", "log_drum", "pad", "bass"]
+  forbidden_instruments: ["808_distorted", "distorted_guitar", "supersaw"]
+  forbidden_drums: ["trap_hihat_roll", "hihat_roll"]
+  forbidden_signatures:
+    - id: no_trap_or_rock_distortion_in_afro
+      severity: error
+      description: Distorted 808s, trap rolls, and distorted guitars break Afro-electronic bounce
+      elements: ["808_distorted", "trap_hihat_roll", "hihat_roll", "distorted_guitar"]
+      patterns: ["trap_hihat_16th"]
+      repair_action: remove
+verifiers:
+  soft_targets:
+    BKAS: { min: 0.20, ideal: 0.42, max: 0.65, weight: 1.2 }
+    SYNC: { min: 0.28, ideal: 0.48, max: 0.72, weight: 1.1 }

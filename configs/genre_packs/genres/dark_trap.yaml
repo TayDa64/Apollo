@@ -1,0 +1,68 @@
+schema_version: genre_pack_v1
+id: dark_trap
+version: "1.0.0"
+display_name: Dark Trap
+extends: trap
+family: hiphop
+aliases: ["menacing_trap", "horrorcore_trap", "gothic_trap"]
+description: Phrygian and harmonic-minor dark trap with menacing sparse dyads and heavy sub lock.
+rhythm:
+  bpm_range: [132, 152]
+  default_bpm: 140
+  swing_range: [0.0, 0.04]
+  default_swing: 0.0
+harmony:
+  preferred_keys: ["F", "C", "D", "G"]
+  scale_systems:
+    - name: phrygian
+      score_plan_mode_fallback: phrygian
+      intervals: [0, 1, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: harmonic_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 11]
+      weight: 0.95
+  grammar:
+    section_cycles:
+      verse: [["i", "i", "bII", "i"], ["i", "bVI", "bII", "V"]]
+      chorus: [["i", "bII", "bVI", "V"]]
+roles:
+  recommended_instruments:
+    $add: ["bell", "choir", "strings"]
+  role_specs:
+    keys:
+      default_instrument: piano
+      midi_range: [48, 80]
+      default_octave: 4
+      density_range: [0.18, 0.48]
+      articulations: ["staccato_dark", "minor2nd_tension"]
+      pattern_hints: ["phrygian_dark_dyads", "sparse_dark_triads"]
+form:
+  mix_targets:
+    brightness_range: [0.32, 0.58]
+    warmth_range: [0.22, 0.45]
+    sub_bass_presence: [0.82, 0.98]
+verifiers:
+  hard_invariants:
+    min_scale_consistency: 0.85
+  soft_targets:
+    SC: { min: 0.85, ideal: 0.96, max: 1.00, weight: 1.3 }
+    PCE: { min: 1.2, ideal: 1.8, max: 2.4, weight: 1.0 }
+    BKAS: { min: 0.78, ideal: 0.92, max: 1.00, weight: 1.3 }
+    GPS: { min: 0.78, ideal: 0.90, max: 0.97, weight: 1.1 }
+    VLC: { min: 0.4, ideal: 2.2, max: 4.0, weight: 0.7 }
+exemplars:
+  - name: phrygian_dark_bounce
+    description: 140bpm F Phrygian dark trap vamp with bII tension and locked 808
+    meter: [4, 4]
+    bpm: 140
+    key: F
+    scale: phrygian
+    chords: ["Fm", "Fm", "Gb", "Fm"]
+    step_grids:
+      drums: "X.....x.S..x.x.."
+      bass: "X.....x...x....."
+    pattern_hints:
+      drums: trap_half_time_rolls
+      bass: half_time_sub_bounce
+      keys: phrygian_dark_dyads

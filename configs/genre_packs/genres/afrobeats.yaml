@@ -1,0 +1,95 @@
+schema_version: genre_pack_v1
+id: afrobeats
+version: "1.0.0"
+display_name: Afrobeats
+extends: base_afro_electronic
+family: afro_electronic
+aliases: ["afrobeat", "afropop", "afro_fusion", "lagos_afrobeats"]
+description: Syncopated 3-3-2 / shaker-driven Afrobeats with warm keys, plucked guitar, and interwoven bass groove.
+rhythm:
+  bpm_range: [98, 118]
+  default_bpm: 106
+  swing_range: [0.10, 0.22]
+  default_swing: 0.14
+  timelines:
+    - name: afrobeats_tresillo
+      role: drums
+      step_grid: "X..x..X...x.x..."
+      mandatory: true
+    - name: afro_shaker_16th
+      role: drums
+      step_grid: "x.xxx.xxx.xxx.xx"
+      mandatory: false
+harmony:
+  preferred_keys: ["F", "C", "G", "D", "A"]
+  scale_systems:
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 0.9
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 0.85
+  grammar:
+    section_cycles:
+      verse: [["i7", "bVImaj7", "bIIImaj7", "bVII7"], ["vi7", "IVmaj7", "Imaj7", "V7"]]
+      chorus: [["bVImaj7", "bVII7", "i7", "iv7"]]
+roles:
+  mandatory_roles: ["drums", "bass", "keys"]
+  mandatory_instruments: ["kick", "shaker", "bass"]
+  recommended_instruments: ["rim", "rhodes", "guitar", "sax", "pad", "log_drum"]
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.45, 0.82]
+      articulations: ["rimshot_tresillo", "shaker_16th"]
+      pattern_hints: ["afrobeats_tresillo", "afro_shaker_16th"]
+    bass:
+      default_instrument: bass
+      midi_range: [28, 52]
+      default_octave: 2
+      density_range: [0.35, 0.72]
+      articulations: ["interwoven_bounce", "warm_sub"]
+      pattern_hints: ["afro_interwoven_bass"]
+    keys:
+      default_instrument: rhodes
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.30, 0.65]
+      articulations: ["syncopated_chords", "warm_comping"]
+      pattern_hints: ["afro_rhodes_comp"]
+form:
+  mix_targets:
+    production_preset: wide_modern
+    target_lufs_range: [-11.5, -9.0]
+    brightness_range: [0.48, 0.72]
+    warmth_range: [0.62, 0.86]
+    sub_bass_presence: [0.55, 0.82]
+verifiers:
+  soft_targets:
+    SC: { min: 0.84, ideal: 0.95, max: 1.00, weight: 1.1 }
+    PCE: { min: 1.8, ideal: 2.5, max: 3.1, weight: 0.9 }
+    BKAS: { min: 0.25, ideal: 0.48, max: 0.72, weight: 1.1 }
+    VLC: { min: 0.4, ideal: 1.8, max: 2.8, weight: 1.0 }
+    SYNC: { min: 0.28, ideal: 0.48, max: 0.72, weight: 1.1 }
+exemplars:
+  - name: lagos_sunset_groove
+    description: 106bpm Afrobeats tresillo rimshot and shaker pocket with warm Rhodes
+    meter: [4, 4]
+    bpm: 106
+    key: F
+    scale: natural_minor
+    chords: ["Fm7", "Dbmaj7", "Abmaj7", "Eb7"]
+    step_grids:
+      drums: "X..r..X...r.x..."
+      bass: "..x..x..X...x..."
+    pattern_hints:
+      drums: afrobeats_tresillo
+      bass: afro_interwoven_bass
+      keys: afro_rhodes_comp

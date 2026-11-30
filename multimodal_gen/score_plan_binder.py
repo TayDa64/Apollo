@@ -284,6 +284,9 @@ class ScorePlanExecutionContext:
     avoid_drums: List[str] = field(default_factory=list)
     max_polyphony: Optional[int] = None
     qenet: Optional[str] = None
+    genre_pack_spec: Optional[Dict[str, Any]] = None
+    scale_intervals: Optional[Tuple[int, ...]] = None
+    bass_kick_mode: Optional[str] = None
 
     def chord_for_bar(self, bar_1based: int) -> ParsedChord:
         if bar_1based in self.chord_map_by_bar:
@@ -343,6 +346,7 @@ _INSTRUMENT_GM_PROGRAMS: Dict[str, int] = {
     "moog": 38,
     "sub_bass": 38,
     "808": 38,
+    "log_drum": 38,
     "violin": 40,
     "viola": 41,
     "cello": 42,
@@ -395,6 +399,14 @@ _IMPLICIT_CHORD_INSTRUMENT_BY_GENRE: Dict[str, Tuple[str, int]] = {
     "rnb": ("rhodes", 4),
     "lofi": ("rhodes", 4),
     "rock": ("electric_guitar", 29),
+    "classic_rock": ("electric_guitar", 29),
+    "grunge": ("distortion_guitar", 30),
+    "punk_rock": ("distortion_guitar", 30),
+    "indie_rock": ("electric_guitar", 27),
+    "alternative_rock": ("electric_guitar", 29),
+    "dark_trap": ("piano", 0),
+    "amapiano": ("rhodes", 4),
+    "tezeta_6_8": ("organ", 16),
     "cinematic": ("strings", 48),
     "ambient": ("warm_pad", 89),
     "pop": ("piano", 0),
@@ -408,8 +420,9 @@ _IMPLICIT_CHORD_INSTRUMENT_BY_GENRE: Dict[str, Tuple[str, int]] = {
 
 _RHYTHMIC_GENRES = frozenset({
     "g_funk", "boom_bap", "ethio_jazz", "trap_soul", "house",
-    "trap", "drill", "hip_hop", "rnb", "neo_soul", "soul", "lofi", "eskista",
-    "jazz", "rock", "pop", "ethiopian_traditional",
+    "trap", "dark_trap", "drill", "hip_hop", "rnb", "neo_soul", "soul", "lofi", "eskista",
+    "jazz", "rock", "classic_rock", "grunge", "punk_rock", "indie_rock", "alternative_rock",
+    "pop", "ethiopian_traditional", "tezeta_6_8", "amapiano", "afrobeats", "west_coast",
 })
 
 
@@ -474,6 +487,11 @@ def build_arrangement_from_plan(
     parsed: ParsedPrompt,
 ) -> Arrangement:
     """Build a fully bound ``Arrangement`` with SOT harmony, groove context & track specs."""
+    from .genre_pack_adapter import (
+        get_pack_scale_intervals,
+        get_runtime_spec,
+        is_ethiopian_pack,
+    )
     from .score_plan_adapter import (
         build_sections_from_plan,
         extract_seed,
@@ -483,7 +501,30 @@ def build_arrangement_from_plan(
 
     validate_score_plan(plan)
 
-    time_sig = parsed.time_signature or (4, 4)
+    resolved_genre = resolve_score_plan_genre(plan, parsed_genre=parsed.genre)
+    genre_key = normalize_genre(resolved_genre or "pop")
+    pack_spec = get_runtime_spec(resolved_genre) or get_runtime_spec(genre_key)
+    if pack_spec is not None:
+        pack_id = str(pack_spec.get("id") or "").strip()
+        if pack_id and genre_key not in (
+            "ethio_jazz", "ethiopian_traditional", "eskista", "ethiopian",
+            "g_funk", "boom_bap", "trap_soul", "house", "trap", "drill",
+            "lofi", "rnb", "neo_soul", "soul", "instrumental", "classical", "hip_hop",
+            "jazz", "rock", "pop", "ambient", "cinematic",
+        ):
+            genre_key = pack_id
+
+    if plan.get("time_signature"):
+        ts_raw = plan["time_signature"]
+        time_sig = (int(ts_raw[0]), int(ts_raw[1]))
+    elif parsed.time_signature and parsed.time_signature != (4, 4):
+        time_sig = parsed.time_signature
+    elif pack_spec is not None and (pack_spec.get("rhythm") or {}).get("default_meter"):
+        dm = pack_spec["rhythm"]["default_meter"]
+        time_sig = (int(dm[0]), int(dm[1]))
+    else:
+        time_sig = parsed.time_signature or (4, 4)
+
     sections = build_sections_from_plan(plan, time_signature=time_sig)
     if not sections:
         raise ValueError("ScorePlanV1 produced zero sections")
@@ -491,8 +532,6 @@ def build_arrangement_from_plan(
     total_bars = sum(s.bars for s in sections)
     total_ticks = sections[-1].end_tick
     ticks_per_bar = get_ticks_per_bar(time_sig)
-    resolved_genre = resolve_score_plan_genre(plan, parsed_genre=parsed.genre)
-    genre_key = normalize_genre(resolved_genre or "pop")
     key = str(plan.get("key") or parsed.key or "C").strip()
     mode = str(plan.get("mode") or "minor").strip().lower()
     bpm = float(plan.get("bpm") or parsed.bpm or 120.0)
@@ -508,7 +547,7 @@ def build_arrangement_from_plan(
         for i in range(len(sections))
     ]
 
-    # Parse any explicit chord_map, then enrich via 17-genre GenreHarmonyEngine when empty/static!
+    # Parse any explicit chord_map, then enrich via GenrePack v1 / GenreHarmonyEngine when empty/static!
     raw_chords_by_bar: Dict[int, str] = {}
     for entry in plan.get("chord_map") or []:
         if not isinstance(entry, dict):
@@ -523,10 +562,14 @@ def build_arrangement_from_plan(
 
     section_descriptors = [(sec.section_type.value, sec.bars) for sec in sections]
     active_qenet: Optional[str] = None
-    if is_ethiopian_genre(genre_key):
+    ethio_pack = is_ethiopian_pack(genre_key, pack_spec)
+    if ethio_pack:
         mood_str = str(plan.get("mood") or "").strip()
+        pack_qenet = (pack_spec.get("harmony") or {}).get("qenet_mode") if pack_spec else None
+        if pack_qenet and not mood_str:
+            mood_str = str(pack_qenet)
         resolved_symbols_by_bar, active_qenet = sanitize_ethiopian_chord_map(
-            genre=genre_key,
+            genre="ethio_jazz" if genre_key == "tezeta_6_8" else genre_key,
             key=key,
             mode=mode,
             mood=mood_str,
@@ -541,7 +584,11 @@ def build_arrangement_from_plan(
             sections=section_descriptors,
             existing_chord_map=raw_chords_by_bar,
             seed=seed,
+            runtime_spec=pack_spec,
         )
+
+    scale_intervals = get_pack_scale_intervals(genre_key, mode=mode, runtime_spec=pack_spec)
+    bass_kick_mode = str((pack_spec.get("roles") or {}).get("bass_kick_mode") or "") if pack_spec else None
 
     chord_map_by_bar: Dict[int, ParsedChord] = {}
     chord_map_by_tick: Dict[int, str] = {}
@@ -660,7 +707,13 @@ def build_arrangement_from_plan(
 
     # Smart chord-bed fallback when chord_map exists without keys/pad/strings
     if chord_map_by_bar and not has_harmonic_track:
-        bed_inst, bed_prog = _IMPLICIT_CHORD_INSTRUMENT_BY_GENRE.get(genre_key, ("rhodes", 4))
+        if genre_key in _IMPLICIT_CHORD_INSTRUMENT_BY_GENRE:
+            bed_inst, bed_prog = _IMPLICIT_CHORD_INSTRUMENT_BY_GENRE[genre_key]
+        elif pack_spec is not None and (pack_spec.get("roles") or {}).get("default_instruments_by_role", {}).get("keys"):
+            bed_inst = str(pack_spec["roles"]["default_instruments_by_role"]["keys"])
+            bed_prog = _resolve_gm_program("keys", bed_inst, None, genre_key)
+        else:
+            bed_inst, bed_prog = ("rhodes", 4)
         if _is_instrument_avoided(bed_inst, avoid_instruments):
             bed_inst, bed_prog = ("piano", 0)
         ch = available_channels[ch_cursor % len(available_channels)]
@@ -714,9 +767,14 @@ def build_arrangement_from_plan(
     drums_excluded = "drums" in {_norm_token(d) for d in avoid_drums} or "drums" in {
         _norm_token(a) for a in avoid_instruments
     }
+    pack_requires_drums = (
+        bool((pack_spec.get("roles") or {}).get("requires_drums", True))
+        if pack_spec is not None
+        else (genre_key in _RHYTHMIC_GENRES)
+    )
     if (
         not has_drums_track
-        and genre_key in _RHYTHMIC_GENRES
+        and pack_requires_drums
         and getattr(parsed, "allow_default_drums", True)
         and not drums_excluded
     ):
@@ -755,6 +813,9 @@ def build_arrangement_from_plan(
         avoid_drums=avoid_drums,
         max_polyphony=max_polyphony,
         qenet=active_qenet,
+        genre_pack_spec=pack_spec,
+        scale_intervals=scale_intervals,
+        bass_kick_mode=bass_kick_mode or None,
     )
 
     arrangement = Arrangement(
@@ -991,13 +1052,14 @@ def _build_drum_tracks(
 
     bar_cursor = 1
     ethio_mode = is_ethiopian_genre(ctx.genre)
+    use_ethio_sot_drums = ethio_mode and not spec.pattern_hint and ctx.genre != "tezeta_6_8"
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
         sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
         if spec.is_active_in_section(sec_name, sec_type):
             sec_energy = float(getattr(section.config, "energy_level", 0.7))
-            if ethio_mode:
+            if use_ethio_sot_drums:
                 kit_sec, keb_sec = compose_ethio_drums(
                     genre=ctx.genre,
                     clock=clock,
@@ -1022,6 +1084,8 @@ def _build_drum_tracks(
                     avoid_drums=ctx.avoid_drums,
                     breakdown_bars=bd_bars,
                     rng=rng,
+                    pattern_hint=spec.pattern_hint,
+                    runtime_spec=ctx.genre_pack_spec,
                 )
             all_kit.extend(kit_sec)
             all_kebero.extend(keb_sec)
@@ -1113,14 +1177,15 @@ def _build_bass_track(
     raw_notes: List[PhraseNote] = []
 
     bar_cursor = 1
-    ethio_mode = is_ethiopian_genre(ctx.genre)
+    ethio_mode = is_ethiopian_genre(ctx.genre) or bool(ctx.qenet)
     active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
+    use_ethio_sot_bass = is_ethiopian_genre(ctx.genre) and bool(active_qenet) and not spec.pattern_hint
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
         sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
         if spec.is_active_in_section(sec_name, sec_type):
-            if ethio_mode and active_qenet:
+            if use_ethio_sot_bass and active_qenet:
                 bar_root_pcs = [ctx.chord_for_bar(bar_cursor + b_off).bass_pc for b_off in range(section.bars)]
                 raw_notes.extend(
                     compose_ethio_bass(
@@ -1159,6 +1224,8 @@ def _build_bass_track(
                         breakdown_bars=bd_bars,
                         drop_bars=drop_bars,
                         rng=rng,
+                        pattern_hint=spec.pattern_hint,
+                        runtime_spec=ctx.genre_pack_spec,
                     )
                 )
         elif fallbacks.get(sec_idx) == spec.index:
@@ -1215,7 +1282,7 @@ def _build_harmonic_track(
     )
     fallbacks = anchor_fallbacks or {}
 
-    # Voice-lead the ENTIRE song's chord sequence continuously via HarmonicBrain!
+    # Voice-lead the ENTIRE song's chord sequence continuously via HarmonicBrain / GenrePack v1!
     all_symbols = [ctx.chord_for_bar(b).symbol for b in range(1, ctx.total_bars + 1)]
     all_voicings = voice_lead_chord_sequence(
         all_symbols,
@@ -1223,14 +1290,16 @@ def _build_harmonic_track(
         genre=ctx.genre,
         octave=octave,
         max_polyphony=ctx.max_polyphony,
+        runtime_spec=ctx.genre_pack_spec,
     )
 
     raw_notes: List[PhraseNote] = []
     bar_cursor = 1
-    ethio_mode = is_ethiopian_genre(ctx.genre)
+    ethio_mode = is_ethiopian_genre(ctx.genre) or bool(ctx.qenet)
     active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
     is_ethio_lyre = "krar" in inst_tok or "begena" in inst_tok
     allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet) if (ethio_mode and active_qenet and is_ethio_lyre) else None
+    use_ethio_keys_bed = is_ethiopian_genre(ctx.genre) and not spec.pattern_hint
 
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
@@ -1254,7 +1323,7 @@ def _build_harmonic_track(
                         rng=rng,
                     )
                 )
-            elif ethio_mode:
+            elif use_ethio_keys_bed:
                 raw_notes.extend(
                     compose_ethio_keys_bed(
                         clock=clock,
@@ -1284,6 +1353,8 @@ def _build_harmonic_track(
                         is_ostinato_instrument=is_ostinato,
                         rng=rng,
                         is_pfunk_skank=is_pfunk_skank,
+                        pattern_hint=spec.pattern_hint,
+                        runtime_spec=ctx.genre_pack_spec,
                     )
                 )
         elif fallbacks.get(sec_idx) == spec.index:
@@ -1340,9 +1411,10 @@ def _build_lead_track(
 
     raw_notes: List[PhraseNote] = []
     bar_cursor = 1
-    ethio_mode = is_ethiopian_genre(ctx.genre)
+    ethio_mode = is_ethiopian_genre(ctx.genre) or bool(ctx.qenet)
     active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
     is_ethio_lyre = "krar" in inst_tok or "begena" in inst_tok
+    use_ethio_sot_lead = is_ethiopian_genre(ctx.genre) and bool(active_qenet) and not spec.pattern_hint
 
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
@@ -1365,7 +1437,7 @@ def _build_lead_track(
                         rng=rng,
                     )
                 )
-            elif ethio_mode and active_qenet:
+            elif use_ethio_sot_lead and active_qenet:
                 raw_notes.extend(
                     compose_ethio_lead(
                         genre=ctx.genre,
@@ -1406,11 +1478,19 @@ def _build_lead_track(
                         total_lead_tracks=total_lead_tracks,
                         breakdown_bars=bd_bars,
                         rng=rng,
+                        pattern_hint=spec.pattern_hint,
+                        runtime_spec=ctx.genre_pack_spec,
+                        custom_scale_intervals=ctx.scale_intervals,
                     )
                 )
         bar_cursor += section.bars
 
-    allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet) if (ethio_mode and active_qenet) else None
+    allowed_pcs: Optional[Tuple[int, ...]] = None
+    if ethio_mode and active_qenet:
+        allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet)
+    elif ctx.scale_intervals and len(ctx.scale_intervals) < 7:
+        tonic_pc = _ROOT_TO_PC.get(ctx.key.strip(), _ROOT_TO_PC.get(ctx.key.strip()[:1].upper(), 0))
+        allowed_pcs = tuple((tonic_pc + iv) % 12 for iv in ctx.scale_intervals)
     translated, cc_events = translate_and_express(
         raw_notes,
         role="strings" if is_ethio_lyre else "lead",
@@ -1800,6 +1880,7 @@ def generate_score_plan_midi(
         time_signature=ctx.time_signature,
         ticks_per_beat=TICKS_PER_BEAT,
         seed=ctx.seed,
+        runtime_spec=ctx.genre_pack_spec,
     )
 
     mid = MidiFile(ticks_per_beat=TICKS_PER_BEAT)

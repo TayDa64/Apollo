@@ -1,0 +1,73 @@
+schema_version: genre_pack_v1
+id: indie_rock
+version: "1.0.0"
+display_name: Indie Rock
+extends: rock
+family: rock
+aliases: ["indie-rock", "indie rock", "indie_band", "garage_indie", "post_punk_revival"]
+description: Bright, jangly Indie Rock with arpeggiated add9/maj7 guitars, melodic driving basslines, and crisp tight live drums.
+rhythm:
+  bpm_range: [96, 138]
+  default_bpm: 118
+  swing_range: [0.0, 0.06]
+  default_swing: 0.02
+harmony:
+  preferred_keys: ["D", "A", "G", "E", "C"]
+  scale_systems:
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 1.0
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 0.9
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 0.8
+  voicing:
+    style: open
+    voices_range: [3, 4]
+    extensions: ["add9", "maj7", "sus2"]
+  grammar:
+    section_cycles:
+      verse: [["I", "vi7", "IVmaj7", "V"], ["i7", "bVImaj7", "bIIImaj7", "bVII"]]
+      chorus: [["IVmaj7", "I", "V", "vi7"]]
+roles:
+  role_specs:
+    keys:
+      default_instrument: guitar
+      midi_range: [45, 81]
+      default_octave: 4
+      density_range: [0.48, 0.84]
+      articulations: ["jangly_arpeggio", "bright_strum"]
+      pattern_hints: ["indie_jangly_arpeggio", "crunchy_power_chords"]
+    lead:
+      default_instrument: guitar
+      midi_range: [57, 88]
+      default_octave: 4
+      density_range: [0.35, 0.72]
+      articulations: ["bright_hook_riff", "chorus_clean"]
+      pattern_hints: ["indie_hook_lead", "melodic_overdrive_hook"]
+form:
+  mix_targets:
+    brightness_range: [0.56, 0.82]
+    warmth_range: [0.46, 0.72]
+    spectral_centroid_hz_range: [1500.0, 3700.0]
+exemplars:
+  - name: bright_jangle_anthem
+    description: 118bpm D major indie rock with jangly guitar arpeggios and melodic bassline
+    meter: [4, 4]
+    bpm: 118
+    key: D
+    scale: major
+    chords: ["D", "Bm7", "Gmaj7", "A"]
+    step_grids:
+      drums: "X.x.S.x.X.x.S.x."
+      bass: "X.x.x.x.X.x.x.x."
+    pattern_hints:
+      drums: rock_driving_8th_kit
+      bass: picked_root_eighth_bass
+      keys: indie_jangly_arpeggio
+      lead: indie_hook_lead

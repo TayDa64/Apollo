@@ -11,11 +11,42 @@ Replaces repetitive 1-bar loops with genuine 4-bar / 8-bar score architecture:
 from __future__ import annotations
 
 import random
+import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .groove_clock import MasterGrooveClock
 from .utils import GM_DRUM_CHANNEL, ScaleType, TICKS_PER_BEAT, get_scale_notes, normalize_genre
+
+_KEY_TO_PC: Dict[str, int] = {
+    "C": 0, "B#": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3,
+    "E": 4, "Fb": 4, "F": 5, "E#": 5, "F#": 6, "Gb": 6, "G": 7,
+    "G#": 8, "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11, "Cb": 11,
+}
+
+
+def _norm_hint(value: Optional[str]) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().lower()).strip("_")
+
+
+def _resolve_pack_spec(genre: str, runtime_spec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if runtime_spec is not None:
+        return runtime_spec
+    try:
+        from .genre_pack_adapter import get_runtime_spec
+
+        return get_runtime_spec(genre)
+    except Exception:
+        return None
+
+
+def _is_rock_family(g: str, spec: Optional[Dict[str, Any]]) -> bool:
+    try:
+        from .genre_pack_adapter import is_rock_family_genre
+
+        return is_rock_family_genre(g, spec)
+    except Exception:
+        return "rock" in g or g in ("grunge", "punk", "punk_rock")
 
 
 @dataclass
@@ -52,19 +83,50 @@ def compose_drum_section(
     avoid_drums: Sequence[str],
     breakdown_bars: Sequence[int],
     rng: random.Random,
+    pattern_hint: Optional[str] = None,
+    runtime_spec: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[PhraseNote], List[PhraseNote]]:
     """Compose a 4-bar-evolving drum groove strictly locked to ``MasterGrooveClock``.
+
+    Consults ``GenrePack v1`` Tier-2 runtime specs (timelines, backbeat, feel,
+    subgenre skeletons) and honors ``pattern_hint`` tokens across all genres.
 
     Returns ``(kit_notes, kebero_notes)`` where ``kebero_notes`` is populated ONLY
     for Ethiopian genres (and kept synchronized on the exact same clock — never
     duplicated by an independent second strategy).
     """
     g = normalize_genre(genre)
+    spec = _resolve_pack_spec(genre, runtime_spec)
+    hint = _norm_hint(pattern_hint)
     avoid = {str(d).strip().lower().replace("-", "_").replace(" ", "_") for d in avoid_drums}
     bd_set = set(breakdown_bars)
     tpb = clock.ticks_per_beat
     bar_ticks = clock.ticks_per_bar
+    max_b = clock.beats_per_bar
     vel_scale = (0.76 + 0.28 * density) * (0.80 + 0.28 * max(0.25, energy))
+
+    rhythm_spec = (spec.get("rhythm") or {}) if spec else {}
+    feel = str(rhythm_spec.get("feel") or "").strip().lower()
+    half_time_snare = bool(rhythm_spec.get("half_time_snare", False))
+    hihat_rolls = bool(rhythm_spec.get("hihat_rolls", False))
+    hihat_density = str(rhythm_spec.get("hihat_density") or "8th").strip().lower()
+
+    drum_timelines: List[Tuple[str, List[Tuple[float, float]], bool]] = []
+    if spec is not None:
+        try:
+            from .genre_pack_adapter import extract_role_timelines
+
+            drum_timelines = extract_role_timelines(spec, "drums", beats_per_bar=max_b)
+        except Exception:
+            drum_timelines = []
+
+    matched_timeline: Optional[Tuple[str, List[Tuple[float, float]], bool]] = None
+    if hint and drum_timelines:
+        for tl in drum_timelines:
+            tl_tok = _norm_hint(tl[0])
+            if tl_tok and (tl_tok == hint or tl_tok in hint or hint in tl_tok):
+                matched_timeline = tl
+                break
 
     kit: List[PhraseNote] = []
     kebero: List[PhraseNote] = []
@@ -78,6 +140,8 @@ def compose_drum_section(
         limb: str,
         dur_beats: float = 0.25,
     ) -> None:
+        if beat < 0.0 or beat >= max_b - 1e-4:
+            return
         if limb in avoid:
             return
         if limb == "hihat" and ("hihat" in avoid or "hihats" in avoid):
@@ -109,10 +173,156 @@ def compose_drum_section(
             )
         )
 
+    rock_family = _is_rock_family(g, spec)
+    known_legacy = frozenset(
+        {
+            "ambient",
+            "g_funk",
+            "boom_bap",
+            "lofi",
+            "ethio_jazz",
+            "ethiopian_traditional",
+            "eskista",
+            "trap_soul",
+            "house",
+            "drill",
+            "trap",
+            "jazz",
+            "rock",
+            "rnb",
+            "neo_soul",
+            "cinematic",
+            "pop",
+        }
+    )
+
     for b_off in range(bars):
         abs_bar = section_start_bar + b_off
         phase4 = b_off % 4  # 0=A, 1=A', 2=B, 3=Turnaround
         is_bd = abs_bar in bd_set
+
+        # Explicit pattern_hint overrides (closes the dropped pattern_hint gap!)
+        if hint and any(tok in hint for tok in ("kebero_6_8", "afro_bell", "compound_6_8")) or (
+            g == "tezeta_6_8" or (feel == "compound_3_3" and g not in ("ethiopian_traditional", "eskista"))
+        ):
+            # Compound 6/8 Tezeta Ethio-Jazz: 3+3 kebero + Euclidean E(7,12,0) Afro-bell + warm brush kit
+            if not is_bd:
+                keb_hits = next(
+                    (h for name, h, _ in drum_timelines if "kebero" in _norm_hint(name)),
+                    [(0.0, 1.0), (0.75, 0.62), (1.25, 0.78), (1.5, 1.0), (2.25, 0.62), (2.75, 0.78)],
+                )
+                for kb_beat, w in keb_hits:
+                    is_bass = w >= 0.90 or abs(kb_beat % 1.5) < 0.05
+                    add_hit(
+                        kebero,
+                        b_off,
+                        kb_beat,
+                        63 if is_bass else 62,
+                        int(92 * w),
+                        "kebero_bass" if is_bass else "kebero_slap",
+                    )
+                bell_hits = next(
+                    (h for name, h, _ in drum_timelines if "bell" in _norm_hint(name)),
+                    [(0.0, 1.0), (0.5, 0.74), (1.0, 0.74), (1.5, 0.88), (2.0, 0.74), (2.5, 0.74)],
+                )
+                for b_beat, w in bell_hits:
+                    add_hit(kit, b_off, b_beat, 51, int(68 * w), "ride")
+                add_hit(kit, b_off, 0.0, 36, 84, "kick")
+                if max_b >= 2.0:
+                    add_hit(kit, b_off, round(max_b * 0.5, 2), 38, 78, "snare")
+            else:
+                add_hit(kit, b_off, 0.0, 51, 58, "ride")
+            continue
+
+        if hint and any(tok in hint for tok in ("amapiano", "afro_shaker", "soft_four_on_floor")) or (
+            g == "amapiano" or feel == "afro_shaker"
+        ):
+            # Amapiano: soft 4-on-the-floor kick + 16th shaker groove + subtle rim/conga pocket
+            if not is_bd:
+                for kb in (0.0, 1.0, 2.0, 3.0):
+                    add_hit(kit, b_off, kb, 36, 90 if kb in (0.0, 2.0) else 82, "kick")
+                shaker_hits = next(
+                    (h for name, h, _ in drum_timelines if "shaker" in _norm_hint(name)),
+                    [(i * 0.25, 0.90 if i % 4 == 2 else 0.72) for i in range(16) if i not in (1, 5, 9, 13)],
+                )
+                for sb, w in shaker_hits:
+                    add_hit(kit, b_off, sb, 70, int(74 * w), "shaker", dur_beats=0.15)
+                if phase4 in (1, 3):
+                    add_hit(kit, b_off, 1.75, 37, 62, "snare")
+                    add_hit(kit, b_off, 3.5, 62, 64, "perc")
+            else:
+                for i in range(0, 16, 2):
+                    add_hit(kit, b_off, i * 0.25, 70, 56, "shaker", dur_beats=0.15)
+            continue
+
+        if hint and any(tok in hint for tok in ("half_time_snare", "trap_hat_rolls", "dark_trap")) or (
+            g == "dark_trap"
+        ):
+            # Dark Trap: strict half-time snare on beat 2.0 (beat 3), sparse sub kick, 16th + triplet hat rolls
+            if not is_bd:
+                kicks = [0.0, 1.75, 2.5] if phase4 % 2 == 0 else [0.0, 0.75, 2.75]
+                for kb in kicks:
+                    add_hit(kit, b_off, kb, 36, 110 if kb == 0.0 else 94, "kick")
+                for step in range(8):
+                    add_hit(kit, b_off, step * 0.5, 42, 74 if step % 2 == 0 else 56, "hihat")
+                if phase4 in (1, 3) or "roll" in hint or hihat_rolls:
+                    for rt in (2.5, 2.667, 2.833, 3.25, 3.5, 3.667, 3.833):
+                        add_hit(kit, b_off, rt, 42, 68, "hihat", dur_beats=0.12)
+            add_hit(kit, b_off, 2.0, 38, 106, "snare")
+            add_hit(kit, b_off, 2.0, 39, 88, "clap")
+            continue
+
+        if hint and any(tok in hint for tok in ("four_on_floor", "four_on_the_floor")):
+            if not is_bd:
+                for kb in (0.0, 1.0, 2.0, 3.0):
+                    add_hit(kit, b_off, kb, 36, 106, "kick")
+                for ob in (0.5, 1.5, 2.5, 3.5):
+                    add_hit(kit, b_off, ob, 46, 78, "open_hat", dur_beats=0.35)
+            for cb in (1.0, 3.0):
+                add_hit(kit, b_off, cb, 39, 92, "clap")
+            continue
+
+        if hint and any(tok in hint for tok in ("double_time", "driving_punk", "punk_kit")):
+            if not is_bd:
+                for kb in (0.0, 0.5, 1.5, 2.0, 2.5):
+                    add_hit(kit, b_off, kb, 36, 108, "kick")
+                for step in range(8):
+                    add_hit(kit, b_off, step * 0.5, 46 if step % 4 == 0 else 42, 86, "hihat")
+                if phase4 == 0:
+                    add_hit(kit, b_off, 0.0, 49, 96, "crash", dur_beats=0.5)
+            for sb in (1.0, 3.0):
+                add_hit(kit, b_off, sb, 38, 112, "snare")
+            continue
+
+        if hint and any(tok in hint for tok in ("swing_ride", "brush_kit", "jazz_ride")):
+            if not is_bd:
+                for rb in (0.0, 1.0, 1.5, 2.0, 3.0, 3.5):
+                    add_hit(kit, b_off, rb, 51, 74 if rb in (1.0, 3.0) else 62, "ride")
+                add_hit(kit, b_off, 1.0, 44, 62, "hihat")
+                add_hit(kit, b_off, 3.0, 44, 64, "hihat")
+                add_hit(kit, b_off, 0.0, 36, 64, "kick")
+            else:
+                add_hit(kit, b_off, 0.0, 51, 58, "ride")
+            continue
+
+        if hint and any(tok in hint for tok in ("sparse", "minimal", "half_time")):
+            if not is_bd:
+                add_hit(kit, b_off, 0.0, 36, 94, "kick")
+                if phase4 % 2 == 1:
+                    add_hit(kit, b_off, 2.5, 36, 80, "kick")
+                for step in range(4):
+                    add_hit(kit, b_off, step * 1.0, 42, 62, "hihat")
+            add_hit(kit, b_off, 2.0, 38, 92, "snare")
+            continue
+
+        if matched_timeline is not None and g not in known_legacy:
+            _, tl_hits, _ = matched_timeline
+            if not is_bd:
+                for beat, w in tl_hits:
+                    add_hit(kit, b_off, beat, 36 if w >= 0.90 else 42, int(98 * w), "kick" if w >= 0.90 else "hihat")
+            for sb in (rhythm_spec.get("backbeat_beats") or [2.0, 4.0]):
+                add_hit(kit, b_off, max(0.0, float(sb) - 1.0), 38, 96, "snare")
+            continue
 
         if g in ("ambient",):
             # Ambient: ultra-sparse organic pulse only if drums explicitly requested
@@ -182,7 +392,6 @@ def compose_drum_section(
                         add_hit(kebero, b_off, 2.5, 62, 68, "kebero_slap")
                 else:
                     # Ethiopian traditional / Eskista: energetic kebero + light kit support
-                    max_b = clock.beats_per_bar
                     add_hit(kebero, b_off, 0.0, 63, 96, "kebero_bass")
                     add_hit(kebero, b_off, min(max_b - 0.5, 1.5), 62, 86, "kebero_slap")
                     if max_b >= 3.0:
@@ -264,14 +473,36 @@ def compose_drum_section(
             else:
                 add_hit(kit, b_off, 0.0, 51, 60, "ride")
 
-        elif g == "rock":
+        elif rock_family:
+            # ALL 6 rock genres (rock, classic_rock, grunge, punk_rock, indie_rock, alternative_rock)
+            # resolve to authentic live-kit rock skeletons — NEVER falling into pop!
             if not is_bd:
-                for kb in ([0.0, 2.0, 2.5] if phase4 % 2 == 0 else [0.0, 0.5, 2.0, 2.5]):
-                    add_hit(kit, b_off, kb, 36, 104, "kick")
+                if g == "punk_rock":
+                    kicks = [0.0, 1.5, 2.0, 2.5] if phase4 % 2 == 0 else [0.0, 0.5, 1.5, 2.0, 2.5]
+                    hat_pitch = 46 if energy >= 0.70 else 42
+                elif g == "grunge":
+                    kicks = [0.0, 0.75, 2.0, 2.5] if phase4 % 2 == 0 else [0.0, 0.75, 2.0, 2.75]
+                    hat_pitch = 46 if energy >= 0.65 else 42
+                elif g == "classic_rock":
+                    kicks = [0.0, 1.75, 2.0, 2.5] if phase4 % 2 == 0 else [0.0, 2.0, 2.5, 3.5]
+                    hat_pitch = 51 if energy >= 0.72 else 42
+                elif g == "indie_rock":
+                    kicks = [0.0, 1.0, 2.0, 2.5] if phase4 % 2 == 0 else [0.0, 1.5, 2.0, 2.5]
+                    hat_pitch = 42 if energy < 0.80 else 51
+                else:  # rock / alternative_rock / custom rock pack
+                    kicks = [0.0, 2.0, 2.5] if phase4 % 2 == 0 else [0.0, 0.5, 2.0, 2.5]
+                    hat_pitch = 42 if energy < 0.75 else 51
+                for kb in kicks:
+                    add_hit(kit, b_off, kb, 36, 108 if kb == 0.0 else 98, "kick")
                 for step in range(8):
-                    add_hit(kit, b_off, step * 0.5, 42 if energy < 0.75 else 51, 80 if step % 2 == 0 else 64, "hihat")
+                    add_hit(kit, b_off, step * 0.5, hat_pitch, 82 if step % 2 == 0 else 66, "hihat")
+                if phase4 == 0 and energy >= 0.72:
+                    add_hit(kit, b_off, 0.0, 49, 96, "crash", dur_beats=0.5)
+                if phase4 == 3 and g in ("grunge", "classic_rock", "punk_rock"):
+                    add_hit(kit, b_off, 3.5, 45, 86, "tom")
+                    add_hit(kit, b_off, 3.75, 43, 90, "tom")
             for sb in (1.0, 3.0):
-                add_hit(kit, b_off, sb, 38, 106, "snare")
+                add_hit(kit, b_off, sb, 38, 108, "snare")
 
         elif g in ("rnb", "neo_soul"):
             if not is_bd:
@@ -291,6 +522,40 @@ def compose_drum_section(
                 if phase4 in (1, 3):
                     add_hit(kit, b_off, 2.5, 41, 78, "kick")  # Low floor tom pulse
                     add_hit(kit, b_off, 3.5, 43, 82, "kick")
+
+        elif spec is not None and g not in known_legacy:
+            # Declarative GenrePack v1 fallback for any custom drop-in YAML pack!
+            if not is_bd:
+                if drum_timelines:
+                    for tl_idx, (tl_name, tl_hits, _) in enumerate(drum_timelines):
+                        tl_low = _norm_hint(tl_name)
+                        for beat, w in tl_hits:
+                            if "shaker" in tl_low:
+                                add_hit(kit, b_off, beat, 70, int(74 * w), "shaker", dur_beats=0.15)
+                            elif "hat" in tl_low or "bell" in tl_low:
+                                add_hit(kit, b_off, beat, 42 if "hat" in tl_low else 51, int(76 * w), "hihat")
+                            elif "snare" in tl_low:
+                                add_hit(kit, b_off, beat, 38, int(100 * w), "snare")
+                            else:
+                                p = 36 if (tl_idx == 0 and w >= 0.85) else (38 if w >= 0.85 else 42)
+                                lmb = "kick" if p == 36 else ("snare" if p == 38 else "hihat")
+                                add_hit(kit, b_off, beat, p, int(100 * w), lmb)
+                else:
+                    kicks = [0.0, round(max_b * 0.5, 2)] if phase4 % 2 == 0 else [0.0, round(max_b * 0.375, 2), round(max_b * 0.625, 2)]
+                    for kb in kicks:
+                        add_hit(kit, b_off, kb, 36, 102 if kb == 0.0 else 86, "kick")
+                    hat_steps = 16 if "16" in hihat_density else (4 if "sparse" in hihat_density else 8)
+                    for s_i in range(hat_steps):
+                        hb = round(s_i * (max_b / float(hat_steps)), 4)
+                        add_hit(kit, b_off, hb, 42, 72 if s_i % 2 == 0 else 56, "hihat")
+                if hihat_rolls and phase4 == 3 and max_b >= 4.0:
+                    for rt in (3.25, 3.5, 3.667, 3.833):
+                        add_hit(kit, b_off, rt, 42, 64, "hihat", dur_beats=0.12)
+            raw_backbeats = rhythm_spec.get("backbeat_beats") or ([3.0] if half_time_snare else [2.0, 4.0])
+            for bb in raw_backbeats:
+                sb = max(0.0, float(bb) - 1.0)
+                if sb < max_b:
+                    add_hit(kit, b_off, sb, 38, 98, "snare")
 
         else:  # pop / default
             if not is_bd:
@@ -323,15 +588,58 @@ def compose_bass_section(
     breakdown_bars: Sequence[int],
     drop_bars: Sequence[int],
     rng: random.Random,
+    pattern_hint: Optional[str] = None,
+    runtime_spec: Optional[Dict[str, Any]] = None,
 ) -> List[PhraseNote]:
-    """Compose a 4-bar-evolving bassline locked strictly to ``MasterGrooveClock``."""
+    """Compose a 4-bar-evolving bassline locked strictly to ``MasterGrooveClock``.
+
+    Honors ``GenrePack v1`` Tier-2 specs (``bass_kick_mode``, timelines, rock subgenres,
+    Amapiano log-drum interweave, Dark Trap sub lock) and ``pattern_hint`` tokens.
+    """
     g = normalize_genre(genre)
+    spec = _resolve_pack_spec(genre, runtime_spec)
+    hint = _norm_hint(pattern_hint)
     tpb = clock.ticks_per_beat
     bar_ticks = clock.ticks_per_bar
+    max_b = clock.beats_per_bar
     bd_set = set(breakdown_bars)
     drop_set = set(drop_bars)
     base_vel = max(62, min(114, int(92 * (0.74 + 0.28 * max(0.3, energy)))))
     notes: List[PhraseNote] = []
+
+    roles_spec = (spec.get("roles") or {}) if spec else {}
+    bass_kick_mode = str(roles_spec.get("bass_kick_mode") or "").strip().lower()
+    rock_family = _is_rock_family(g, spec)
+
+    bass_timelines: List[Tuple[str, List[Tuple[float, float]], bool]] = []
+    if spec is not None:
+        try:
+            from .genre_pack_adapter import extract_role_timelines
+
+            bass_timelines = extract_role_timelines(spec, "bass", beats_per_bar=max_b)
+        except Exception:
+            bass_timelines = []
+
+    known_legacy = frozenset(
+        {
+            "g_funk",
+            "boom_bap",
+            "lofi",
+            "rnb",
+            "neo_soul",
+            "ethio_jazz",
+            "jazz",
+            "trap_soul",
+            "trap",
+            "drill",
+            "house",
+            "ambient",
+            "cinematic",
+            "pop",
+            "ethiopian_traditional",
+            "eskista",
+        }
+    )
 
     for b_off in range(bars):
         abs_bar = section_start_bar + b_off
@@ -341,7 +649,7 @@ def compose_bass_section(
         root_pc, third_iv, fifth_iv = bar_roots_and_thirds[min(b_off, len(bar_roots_and_thirds) - 1)]
         next_pc = bar_roots_and_thirds[min(b_off + 1, len(bar_roots_and_thirds) - 1)][0]
 
-        min_midi = 40 if g in ("ethio_jazz", "jazz", "ethiopian_traditional", "eskista") else 28
+        min_midi = 40 if g in ("ethio_jazz", "jazz", "ethiopian_traditional", "eskista", "tezeta_6_8") else 28
         root_midi = max(min_midi, min(52, (octave + 1) * 12 + root_pc))
         third_midi = root_midi + third_iv
         fifth_midi = root_midi + fifth_iv
@@ -353,14 +661,99 @@ def compose_bass_section(
         if abs_bar in bd_set:
             st = clock.resolve_tick(b_start, 0.0, role="bass", jitter=True)
             notes.append(
-                PhraseNote(root_midi, st, int(2.0 * tpb), int(base_vel * 0.72), channel, abs_bar, 0.0, True, True, True)
+                PhraseNote(root_midi, st, int(min(2.0, max_b - 0.15) * tpb), int(base_vel * 0.72), channel, abs_bar, 0.0, True, True, True)
             )
             continue
 
         boost = 10 if abs_bar in drop_set else 0
 
+        # Explicit pattern_hint & GenrePack bass_kick_mode / timeline routing
+        if (hint and any(tok in hint for tok in ("log_drum", "interweave", "amapiano"))) or (
+            g == "amapiano" or bass_kick_mode == "interweave"
+        ):
+            # Amapiano log-drum interweave: syncopated offbeats weaving BETWEEN 4-on-floor kicks!
+            tl_hits = bass_timelines[0][1] if bass_timelines else [
+                (0.5, 0.78), (1.25, 0.78), (1.75, 1.0), (2.5, 0.78), (3.0, 0.78), (3.25, 0.78)
+            ]
+            pitch_cycle = [root_midi, fifth_midi, oct_midi, root_midi, fifth_midi, approach if phase4 == 3 else third_midi]
+            cells = []
+            for h_i, (h_beat, w) in enumerate(tl_hits):
+                if h_beat >= max_b - 0.05:
+                    continue
+                # Add subtle bar-to-bar variation on bars 1 & 3
+                if phase4 in (1, 3) and h_i == len(tl_hits) - 1 and h_beat + 0.25 < max_b:
+                    cells.append((h_beat, 0.22, pitch_cycle[h_i % len(pitch_cycle)], int((w - 0.8) * 18), 0))
+                    cells.append((round(h_beat + 0.25, 4), 0.25, approach, 2, 0))
+                else:
+                    cells.append((h_beat, 0.30, pitch_cycle[(h_i + phase4) % len(pitch_cycle)], int((w - 0.8) * 18), 0))
+
+        elif hint and any(tok in hint for tok in ("walking", "walking_quarter")) or (
+            bass_kick_mode == "walking" and g not in known_legacy
+        ):
+            if phase4 in (0, 2):
+                cells = [(0.0, 0.92, root_midi, -4, 0), (1.0, 0.88, fifth_midi, -10, 0), (2.0, 0.92, third_midi, -8, 0), (3.0, 0.88, fifth_midi, -10, 0)]
+            else:
+                cells = [(0.0, 0.92, root_midi, -4, 0), (1.0, 0.88, third_midi, -10, 0), (2.0, 0.92, fifth_midi, -8, 0), (3.0, 0.88, approach, -6, 0)]
+
+        elif hint and any(tok in hint for tok in ("gliding", "slide", "808_slide")):
+            cells = [
+                (0.0, 1.40, root_midi, 4, 0),
+                (1.75, 0.50, fifth_midi, -4, 0),
+                (2.5, 0.80, oct_midi, 0, -2),
+                (3.5, 0.45, approach, -2, -2),
+            ]
+
+        elif hint and any(tok in hint for tok in ("pedal", "drone", "sustained", "clean_sustained")) or (
+            bass_kick_mode == "drone" and g not in known_legacy
+        ):
+            cells = [(0.0, max(0.75, max_b - 0.15), root_midi, -4, 0)]
+
+        elif hint and any(tok in hint for tok in ("picked_root_eighth", "eighth_drive", "driving_eighth", "punk_bass")):
+            # Steady driving 8th-note picked rock/punk bassline
+            step_pitches = (
+                [root_midi, root_midi, root_midi, fifth_midi, root_midi, root_midi, fifth_midi, approach if phase4 == 3 else root_midi]
+                if phase4 % 2 == 0
+                else [root_midi, fifth_midi, root_midi, fifth_midi, root_midi, third_midi, fifth_midi, approach]
+            )
+            cells = [(i * 0.5, 0.42, step_pitches[i], 4 if i % 2 == 0 else -4, 0) for i in range(8) if i * 0.5 < max_b]
+
+        elif hint and any(tok in hint for tok in ("ostinato", "hypnotic")) or g == "tezeta_6_8":
+            if max_b <= 3.25:
+                # 6/8 compound ostinato (3.0 quarter-note beats per bar)
+                cells = [
+                    (0.0, 0.70, root_midi, 4, 0),
+                    (1.25, 0.45, fifth_midi, -4, 0),
+                    (1.5, 0.65, root_midi, 2, 0),
+                    (2.25, 0.55, third_midi if phase4 % 2 == 0 else approach, -4, 0),
+                ]
+            else:
+                cells = [
+                    (0.0, 0.85, root_midi, 4, 0),
+                    (1.5, 0.55, fifth_midi, -4, 0),
+                    (2.0, 0.80, root_midi, 0, 0),
+                    (3.0, 0.70, third_midi if phase4 < 3 else approach, -4, 0),
+                ]
+
+        elif hint and any(tok in hint for tok in ("staccato", "pumping", "bouncy", "syncopated")):
+            cells = [
+                (0.0, 0.40, root_midi, 6, 0),
+                (0.75, 0.35, oct_midi, -4, 0),
+                (1.5, 0.40, fifth_midi, -2, 0),
+                (2.5, 0.40, root_midi, 2, 0),
+                (3.5, 0.35, approach if phase4 == 3 else fifth_midi, -4, 0),
+            ]
+
+        elif hint and any(tok in hint for tok in ("half_time", "sub_bounce")) or g == "dark_trap":
+            # Dark Trap locked half-time 808 sub
+            if phase4 in (0, 2):
+                cells = [(0.0, 1.65, root_midi, 6, 0), (1.75, 0.60, root_midi, -2, 0), (2.5, 1.25, root_midi if phase4 == 0 else fifth_midi, 0, 0)]
+            elif phase4 == 1:
+                cells = [(0.0, 1.45, root_midi, 6, 0), (0.75, 0.50, root_midi, -4, 0), (2.75, 1.05, fifth_midi, 0, 0)]
+            else:
+                cells = [(0.0, 1.45, root_midi, 6, 0), (1.75, 0.55, oct_midi, -2, -2), (2.5, 0.85, max(min_midi, root_midi + 1), 2, 0), (3.5, 0.45, approach, -4, 0)]
+
         # 4-bar evolving rhythmic & melodic templates (beats are on canonical grid -> MasterGrooveClock swings uniformly!)
-        if g == "g_funk":
+        elif g == "g_funk":
             # Parliament / Funkadelic "On The One" Moog groove: heavy beat-1 anchor,
             # octave slap-pop, Dorian b7 bounce, and chromatic walk-up enclosures!
             flat7_midi = root_midi + 10
@@ -432,10 +825,40 @@ def compose_bass_section(
                 cells = [(0.0, 0.45, root_midi, 0, 0), (0.75, 0.45, root_midi, -6, 0), (1.5, 0.45, third_midi, -4, 0), (2.25, 0.45, fifth_midi, -6, 0), (3.0, 0.45, oct_midi, -4, 0), (3.5, 0.45, approach, -2, 0)]
 
         elif g in ("ambient", "cinematic"):
-            cells = [(0.0, clock.beats_per_bar - 0.15, root_midi, -8, 0)]
+            cells = [(0.0, max_b - 0.15, root_midi, -8, 0)]
 
-        else:  # rock, pop, ethiopian_traditional, eskista
-            max_b = clock.beats_per_bar
+        elif rock_family:
+            # Authentic driving rock bass for ALL 6 rock genres (NEVER pop fallback!)
+            if g == "punk_rock":
+                pitches = [root_midi, root_midi, root_midi, root_midi, fifth_midi, fifth_midi, root_midi, approach if phase4 == 3 else root_midi]
+                cells = [(i * 0.5, 0.42, pitches[i], 6 if i % 2 == 0 else 0, 0) for i in range(8)]
+            elif g == "grunge":
+                cells = [
+                    (0.0, 0.65, root_midi, 6, 0),
+                    (0.75, 0.45, root_midi, 0, 0),
+                    (1.5, 0.45, fifth_midi, -2, 0),
+                    (2.0, 0.65, root_midi, 4, 0),
+                    (2.5, 0.55, root_midi + 10 if phase4 % 2 == 1 else fifth_midi, -2, 0),
+                    (3.5, 0.45, approach if phase4 == 3 else fifth_midi, 0, 0),
+                ]
+            else:  # classic_rock / indie_rock / alternative_rock / rock
+                pitches = (
+                    [root_midi, root_midi, fifth_midi, root_midi, root_midi, fifth_midi, root_midi, approach if phase4 == 3 else fifth_midi]
+                    if phase4 % 2 == 0
+                    else [root_midi, fifth_midi, root_midi, fifth_midi, root_midi, third_midi, fifth_midi, approach]
+                )
+                cells = [(i * 0.5, 0.44, pitches[i], 4 if i % 2 == 0 else -4, 0) for i in range(8)]
+
+        elif bass_timelines and g not in known_legacy:
+            tl_hits = bass_timelines[0][1]
+            pitch_cycle = [root_midi, fifth_midi, root_midi, third_midi, oct_midi, approach]
+            cells = [
+                (beat, 0.45, pitch_cycle[(i + phase4) % len(pitch_cycle)], int((w - 0.8) * 16), 0)
+                for i, (beat, w) in enumerate(tl_hits)
+                if beat < max_b - 0.05
+            ]
+
+        else:  # pop, ethiopian_traditional, eskista
             if phase4 in (0, 2):
                 cells = [(0.0, 0.90, root_midi, 0, 0), (min(max_b - 0.5, 1.5), 0.75, fifth_midi, -6, 0)]
                 if max_b >= 3.5:
@@ -446,6 +869,8 @@ def compose_bass_section(
                     cells.extend([(2.5, 0.65, fifth_midi, -4, 0), (3.5, 0.45, approach, -4, 0)])
 
         for c_i, (beat, dur_b, pitch, v_delta, slide) in enumerate(cells):
+            if beat < 0.0 or beat >= max_b - 1e-4:
+                continue
             if density < 0.45 and c_i > 0 and c_i == len(cells) - 1 and phase4 != 3:
                 continue
             st = clock.resolve_tick(b_start, beat, role="bass", jitter=True)
@@ -490,14 +915,31 @@ def compose_harmony_section(
     is_ostinato_instrument: bool,
     rng: random.Random,
     is_pfunk_skank: bool = False,
+    pattern_hint: Optional[str] = None,
+    runtime_spec: Optional[Dict[str, Any]] = None,
 ) -> List[PhraseNote]:
-    """Compose 4-bar-evolving chord comping or ostinato locked to ``MasterGrooveClock``."""
+    """Compose 4-bar-evolving chord comping or ostinato locked to ``MasterGrooveClock``.
+
+    Honors ``GenrePack v1`` Tier-2 specs (rock power-chord strumming for all 5 rock
+    subgenres, Amapiano lush drop-2 Rhodes, Dark Trap sparse dyads, Tezeta 6/8 modal
+    organ) and ``pattern_hint`` tokens (arpeggio, skank, stabs, power chords, pads).
+    """
     g = normalize_genre(genre)
+    spec = _resolve_pack_spec(genre, runtime_spec)
+    hint = _norm_hint(pattern_hint)
+    rock_family = _is_rock_family(g, spec)
     tpb = clock.ticks_per_beat
     bar_ticks = clock.ticks_per_bar
+    max_b = clock.beats_per_bar
     bed_scale = 0.84 if is_implicit_bed else 1.0
     base_vel = max(46, min(106, int(78 * bed_scale * (0.76 + 0.28 * max(0.3, energy)))))
     notes: List[PhraseNote] = []
+
+    effective_skank = is_pfunk_skank or any(tok in hint for tok in ("pfunk_skank", "skank", "offbeat"))
+    effective_arpeggio = (
+        is_ostinato_instrument
+        or any(tok in hint for tok in ("arpeggio", "broken_chord", "broken", "plucked", "ostinato"))
+    )
 
     for b_off in range(bars):
         abs_bar = section_start_bar + b_off
@@ -507,7 +949,7 @@ def compose_harmony_section(
         if not voicing:
             continue
 
-        if is_pfunk_skank:
+        if effective_skank:
             # Parliament / Funkadelic Clavinet offbeat skank (syncopated 8th-swing funk stabs!)
             skank_map = {
                 0: [(0.5, 0.30, 0), (1.5, 0.28, -4), (2.5, 0.32, 2), (3.5, 0.28, -6)],
@@ -517,6 +959,8 @@ def compose_harmony_section(
             }
             upper_voicing = voicing[-3:] if len(voicing) >= 3 else voicing
             for stab_i, (beat, dur_b, v_delta) in enumerate(skank_map[phase4]):
+                if beat >= max_b - 1e-4:
+                    continue
                 st = clock.resolve_tick(b_start, beat, role="keys", jitter=True)
                 for v_idx, pitch in enumerate(upper_voicing):
                     vel = max(46, min(112, int(base_vel * 0.92) + v_delta - v_idx * 2 + rng.randint(-3, 3)))
@@ -535,16 +979,24 @@ def compose_harmony_section(
                     )
             continue
 
-        if is_ostinato_instrument:
-            # Cyclical 4-bar evolving krar / harp / plucked ostinato (with breathing rests on bar 4)
-            ostinato_patterns = {
-                0: [(0.0, 0.55), (1.0, 0.45), (1.5, 0.50), (2.5, 0.55), (3.0, 0.55)],
-                1: [(0.0, 0.55), (1.5, 0.50), (2.0, 0.45), (3.0, 0.65)],
-                2: [(0.0, 0.55), (1.0, 0.45), (1.5, 0.50), (2.5, 0.55), (3.5, 0.45)],
-                3: [(0.0, 0.65), (1.5, 0.60), (2.5, 0.90)],  # Breathing cadence on bar 4
-            }
-            for step_i, (beat, dur_b) in enumerate(ostinato_patterns[phase4]):
-                if beat >= clock.beats_per_bar:
+        if effective_arpeggio:
+            # Cyclical 4-bar evolving plucked/arpeggiated chord pattern (distinct from block chords!)
+            if "arpeggio" in hint or "broken" in hint:
+                arp_steps = [
+                    (i * 0.5, 0.45) for i in range(int(max_b * 2))
+                ] if phase4 % 2 == 0 else [
+                    (0.0, 0.45), (0.5, 0.45), (1.0, 0.45), (1.5, 0.45), (2.0, 0.45), (2.5, 0.45), (3.0, 0.80)
+                ]
+            else:
+                ostinato_patterns = {
+                    0: [(0.0, 0.55), (1.0, 0.45), (1.5, 0.50), (2.5, 0.55), (3.0, 0.55)],
+                    1: [(0.0, 0.55), (1.5, 0.50), (2.0, 0.45), (3.0, 0.65)],
+                    2: [(0.0, 0.55), (1.0, 0.45), (1.5, 0.50), (2.5, 0.55), (3.5, 0.45)],
+                    3: [(0.0, 0.65), (1.5, 0.60), (2.5, 0.90)],  # Breathing cadence on bar 4
+                }
+                arp_steps = ostinato_patterns[phase4]
+            for step_i, (beat, dur_b) in enumerate(arp_steps):
+                if beat >= max_b - 1e-4:
                     continue
                 st = clock.resolve_tick(b_start, beat, role=role, jitter=True)
                 p = voicing[(step_i + phase4) % len(voicing)]
@@ -560,15 +1012,69 @@ def compose_harmony_section(
                         beat_in_bar=beat,
                         is_accent=(step_i == 0),
                         is_phrase_start=(step_i == 0),
-                        is_phrase_end=(step_i == len(ostinato_patterns[phase4]) - 1),
+                        is_phrase_end=(step_i == len(arp_steps) - 1),
                         is_chord_change=(step_i == 0),
                     )
                 )
             continue
 
-        if role in ("pad", "strings") and g not in ("house", "g_funk", "boom_bap"):
+        # Pattern-hint overrides for chord rhythm / articulation
+        if hint and any(tok in hint for tok in ("stab", "chopped", "staccato")):
+            stab_map = {
+                0: [(0.0, 0.45, 2), (0.75, 0.40, -6), (1.5, 0.45, -2), (2.5, 0.45, 0)],
+                1: [(0.0, 0.45, 2), (1.5, 0.40, -4), (2.25, 0.40, -6), (3.25, 0.45, -2)],
+                2: [(0.0, 0.45, 2), (0.75, 0.40, -6), (1.5, 0.45, -2), (2.5, 0.45, 0), (3.5, 0.35, -4)],
+                3: [(0.0, 0.45, 2), (1.0, 0.40, -4), (2.0, 0.45, 0), (3.0, 0.55, 2)],
+            }
+            stabs = stab_map[phase4]
+        elif hint and any(tok in hint for tok in ("power_chord", "crunchy", "palm_mute", "chug")) or rock_family:
+            # Authentic rock rhythm guitar strumming across ALL 6 rock genres (NEVER pop fallback!)
+            if g == "punk_rock":
+                stabs = [(i * 0.5, 0.42, 6 if i % 2 == 0 else -4) for i in range(8)]
+            elif g == "grunge":
+                stabs = (
+                    [(0.0, 0.48, 8), (0.5, 0.85, 2), (1.5, 0.45, 0), (2.0, 0.48, 6), (2.5, 0.85, 0), (3.5, 0.42, -2)]
+                    if phase4 % 2 == 0
+                    else [(0.0, 0.85, 8), (1.0, 0.45, 2), (1.5, 0.45, 0), (2.0, 0.85, 6), (3.0, 0.45, 2), (3.5, 0.42, 4)]
+                )
+            elif g == "indie_rock":
+                stabs = (
+                    [(0.0, 0.45, 4), (0.5, 0.42, -4), (1.0, 0.45, 2), (1.5, 0.42, -6), (2.0, 0.45, 4), (2.5, 0.42, -4), (3.0, 0.85, 2)]
+                    if phase4 % 2 == 0
+                    else [(0.0, 0.70, 4), (1.0, 0.45, 0), (1.5, 0.45, -2), (2.0, 0.70, 4), (3.0, 0.45, 0), (3.5, 0.42, 2)]
+                )
+            else:  # classic_rock / alternative_rock / rock / custom rock pack
+                stabs = (
+                    [(0.0, 0.90, 6), (1.0, 0.45, 0), (1.5, 0.45, -2), (2.0, 0.90, 6), (3.0, 0.45, 0), (3.5, 0.42, 2)]
+                    if phase4 % 2 == 0
+                    else [(0.0, 0.48, 6), (0.5, 0.45, -2), (1.5, 0.45, 0), (2.0, 0.88, 6), (3.0, 0.85, 2)]
+                )
+        elif hint and any(tok in hint for tok in ("sustained", "wash", "swell", "pad", "drone", "lush", "amapiano")) or (
+            g == "amapiano"
+        ):
+            if g == "amapiano":
+                stabs = (
+                    [(0.0, 3.25, -2), (3.5, 0.45, -8)]
+                    if phase4 in (1, 3)
+                    else [(0.0, max(0.75, max_b - 0.20), -2)]
+                )
+            else:
+                stabs = [(0.0, max(0.75, max_b - 0.12), -4)]
+        elif hint and any(tok in hint for tok in ("sparse", "dark_triad")) or g == "dark_trap":
+            stabs = [(0.0, 1.85, -2)] if phase4 % 2 == 0 else [(0.0, 1.45, -2), (2.5, 0.95, -8)]
+        elif g == "tezeta_6_8":
+            stabs = [(0.0, min(1.40, max_b * 0.48), -2), (round(max_b * 0.5, 2), min(1.35, max_b * 0.45), -6)]
+        elif hint and any(tok in hint for tok in ("comping", "rootless")):
+            stab_map = {
+                0: [(0.0, 1.20, 0), (2.5, 0.90, -6)],
+                1: [(0.5, 0.85, -4), (2.0, 1.10, -2)],
+                2: [(0.0, 1.10, 0), (1.5, 0.75, -6), (3.0, 0.80, -4)],
+                3: [(0.0, 1.40, -2), (2.5, 1.05, -4)],
+            }
+            stabs = stab_map[phase4]
+        elif role in ("pad", "strings") and g not in ("house", "g_funk", "boom_bap"):
             # Sustained orchestral / pad harmonic bed (ArticulationTranslator adds CC11 bow swells!)
-            stabs = [(0.0, clock.beats_per_bar - 0.12, -4)]
+            stabs = [(0.0, max_b - 0.12, -4)]
         elif g == "g_funk":
             stab_map = {
                 0: [(0.0, 1.35, 0), (2.5, 0.95, -6)],
@@ -612,10 +1118,10 @@ def compose_harmony_section(
             }
             stabs = stab_map[phase4]
         else:
-            stabs = [(0.0, clock.beats_per_bar - 0.15, 0)] if phase4 % 2 == 0 else [(0.0, 1.85, 0), (2.0, 1.85, -6)]
+            stabs = [(0.0, max_b - 0.15, 0)] if phase4 % 2 == 0 else [(0.0, min(1.85, max_b * 0.48), 0), (round(max_b * 0.5, 2), min(1.85, max_b * 0.45), -6)]
 
         for stab_i, (beat, dur_b, v_delta) in enumerate(stabs):
-            if beat >= clock.beats_per_bar:
+            if beat >= max_b - 1e-4:
                 continue
             st = clock.resolve_tick(b_start, beat, role=role, jitter=True)
             for v_idx, pitch in enumerate(voicing):
@@ -643,13 +1149,49 @@ def compose_harmony_section(
 # 4. 4/8-BAR A-A'-B-A'' MOTIF MELODY COMPOSER
 # =============================================================================
 
-def _scale_for_melody(genre: str, key: str, mode: str, octave: int) -> List[int]:
+def _scale_for_melody(
+    genre: str,
+    key: str,
+    mode: str,
+    octave: int,
+    *,
+    custom_scale_intervals: Optional[Sequence[int]] = None,
+    runtime_spec: Optional[Dict[str, Any]] = None,
+) -> List[int]:
     g = normalize_genre(genre)
-    if g in ("ethio_jazz", "ethiopian_traditional"):
-        st = ScaleType.TIZITA_MINOR if mode != "major" else ScaleType.TIZITA_MAJOR
-    elif g == "eskista":
-        st = ScaleType.BATI_MINOR if mode != "major" else ScaleType.BATI_MAJOR
-    elif g == "g_funk":
+    low = (octave + 1) * 12
+    high = low + 15
+
+    intervals: Optional[Tuple[int, ...]] = None
+    if custom_scale_intervals:
+        intervals = tuple(int(x) % 12 for x in custom_scale_intervals)
+    else:
+        try:
+            from .genre_pack_adapter import get_pack_scale_intervals
+
+            intervals = get_pack_scale_intervals(genre, mode=mode, runtime_spec=runtime_spec)
+        except Exception:
+            intervals = None
+
+    # Enforce authoritative ethiopian_sot QENET_INTERVALS for Ethiopian genres
+    if intervals is None and g in ("ethio_jazz", "ethiopian_traditional", "tezeta_6_8"):
+        from .ethiopian_sot import QENET_INTERVALS
+
+        intervals = QENET_INTERVALS["tizita_major" if mode == "major" else "tizita_minor"]
+    elif intervals is None and g == "eskista":
+        from .ethiopian_sot import QENET_INTERVALS
+
+        intervals = QENET_INTERVALS["bati_major" if mode == "major" else "bati_minor"]
+
+    if intervals:
+        k = str(key or "C").strip()
+        tonic_pc = _KEY_TO_PC.get(k, _KEY_TO_PC.get(k[:1].upper(), 0))
+        allowed_pcs = {(tonic_pc + iv) % 12 for iv in intervals}
+        filtered = [p for p in range(low, high + 1) if (p % 12) in allowed_pcs]
+        if filtered:
+            return filtered
+
+    if g == "g_funk":
         st = ScaleType.DORIAN if mode == "dorian" else ScaleType.MINOR
     else:
         st = {
@@ -662,8 +1204,6 @@ def _scale_for_melody(genre: str, key: str, mode: str, octave: int) -> List[int]
             "locrian": ScaleType.LOCRIAN,
         }.get(mode, ScaleType.MINOR)
     pool = get_scale_notes(key, st, octave=octave, num_octaves=2)
-    low = (octave + 1) * 12
-    high = low + 15
     filtered = [p for p in pool if low <= p <= high]
     return filtered or [low, low + 3, low + 5, low + 7, low + 10, low + 12]
 
@@ -687,28 +1227,71 @@ def compose_melody_section(
     total_lead_tracks: int,
     breakdown_bars: Sequence[int],
     rng: random.Random,
+    pattern_hint: Optional[str] = None,
+    runtime_spec: Optional[Dict[str, Any]] = None,
+    custom_scale_intervals: Optional[Sequence[int]] = None,
 ) -> List[PhraseNote]:
     """Compose a cohesive 4-bar A -> A' -> B -> A'' melodic phrase with rests & cadence."""
     g = normalize_genre(genre)
+    spec = _resolve_pack_spec(genre, runtime_spec)
+    hint = _norm_hint(pattern_hint)
+    rock_family = _is_rock_family(g, spec)
     tpb = clock.ticks_per_beat
     bar_ticks = clock.ticks_per_bar
+    max_b = clock.beats_per_bar
     bd_set = set(breakdown_bars)
-    scale_pool = _scale_for_melody(g, key, mode, octave)
+    scale_pool = _scale_for_melody(
+        genre,
+        key,
+        mode,
+        octave,
+        custom_scale_intervals=custom_scale_intervals,
+        runtime_spec=spec,
+    )
     base_vel = max(56, min(112, int(82 * (0.74 + 0.30 * max(0.3, energy)))))
 
     is_chorus = section_type in ("chorus", "drop")
     is_sparse = section_type in ("intro", "outro", "breakdown")
+    want_slide = g in ("g_funk", "ethio_jazz", "ethiopian_traditional", "tezeta_6_8") or any(
+        tok in hint for tok in ("whine", "portamento", "talkbox", "bend", "legato", "wide_leap")
+    )
 
     # Build a 2-bar seed motif A as (beat_in_bar, duration_beats, scale_degree_delta)
-    # Deliberately leaves 25-45% negative space (rests) so phrases breathe naturally!
-    if g == "g_funk":
+    # Pattern hints visibly shape rhythmic density, articulation, and melodic contour!
+    if hint and any(tok in hint for tok in ("arp", "plucky", "staccato", "bell", "spiccato")):
+        motif_bar1 = [(0.0, 0.35, 0), (0.5, 0.35, 2), (1.0, 0.35, 4), (1.5, 0.35, 2), (2.0, 0.35, 3), (2.5, 0.35, 1), (3.0, 0.45, 0)]
+        motif_bar2 = [(0.0, 0.35, 1), (0.5, 0.35, 3), (1.0, 0.35, 2), (1.5, 0.35, 0), (2.0, 0.65, 2)]
+    elif hint and any(tok in hint for tok in ("wide_leap", "legato", "lyrical", "whine", "portamento", "talkbox")):
+        if max_b <= 3.25:
+            motif_bar1 = [(0.0, 0.90, 0), (1.0, 0.65, 3), (1.75, 1.05, 2)]
+            motif_bar2 = [(0.0, 0.85, 4), (1.5, 1.15, 0)]
+        else:
+            motif_bar1 = [(0.0, 1.15, 0), (1.25, 0.85, 3), (2.25, 1.35, 2)]
+            motif_bar2 = [(0.5, 0.95, 4), (1.75, 0.90, 2), (2.75, 1.10, 0)]
+    elif hint and any(tok in hint for tok in ("sparse", "minimal", "call_response")):
+        motif_bar1 = [(0.5, 1.15, 0), (2.0, 1.10, 2)]
+        motif_bar2 = [(1.0, 1.40, 0)]
+    elif hint and any(tok in hint for tok in ("riff", "overdrive", "hook", "lick")) or rock_family:
+        motif_bar1 = [(0.0, 0.55, 0), (0.5, 0.45, 2), (1.0, 0.45, 3), (1.5, 0.85, 2), (2.5, 0.45, 1), (3.0, 0.70, 0)]
+        motif_bar2 = [(0.0, 0.55, 2), (0.75, 0.45, 3), (1.5, 0.85, 4), (2.5, 1.00, 0)]
+        want_slide = True
+    elif g == "g_funk":
         # Classic West Coast / P-Funk singing portamento hook (calls in bar 1, funky bend answer in bar 2)
         motif_bar1 = [(0.0, 1.05, 0), (1.0, 0.55, 2), (1.5, 0.95, 3), (2.5, 1.15, 2)]
         motif_bar2 = [(0.5, 0.75, 1), (1.5, 0.85, 2), (2.5, 1.10, 0)]
-    elif g in ("ethio_jazz", "ethiopian_traditional", "eskista"):
-        # Expressive Mulatu Qenet horn/washint phrasing (singing 5-note Tizita/Bati arc + breath rest)
-        motif_bar1 = [(0.0, 0.80, 0), (1.0, 0.50, 2), (1.5, 0.95, 3), (2.5, 1.05, 2)]
-        motif_bar2 = [(0.0, 0.65, 1), (1.0, 0.85, 2), (2.0, 1.20, 0)]  # Beat 3-4 breath space!
+    elif g in ("ethio_jazz", "ethiopian_traditional", "eskista", "tezeta_6_8"):
+        if max_b <= 3.25:
+            motif_bar1 = [(0.0, 0.75, 0), (1.0, 0.50, 2), (1.5, 0.95, 3)]
+            motif_bar2 = [(0.0, 0.65, 1), (1.0, 0.75, 2), (2.0, 0.90, 0)]
+        else:
+            motif_bar1 = [(0.0, 0.80, 0), (1.0, 0.50, 2), (1.5, 0.95, 3), (2.5, 1.05, 2)]
+            motif_bar2 = [(0.0, 0.65, 1), (1.0, 0.85, 2), (2.0, 1.20, 0)]  # Beat 3-4 breath space!
+    elif g == "dark_trap":
+        motif_bar1 = [(0.0, 0.50, 0), (0.75, 0.45, 1), (1.5, 0.65, 0), (2.5, 0.75, 3)]
+        motif_bar2 = [(0.0, 0.55, 1), (1.5, 0.95, 0)]
+    elif g == "amapiano":
+        motif_bar1 = [(0.5, 0.75, 0), (1.5, 0.65, 2), (2.5, 0.90, 3)]
+        motif_bar2 = [(0.75, 0.65, 2), (1.75, 0.75, 1), (2.75, 1.00, 0)]
     elif g in ("trap_soul", "rnb", "neo_soul", "lofi"):
         motif_bar1 = [(0.5, 0.95, 0), (1.75, 0.85, 1), (3.0, 0.80, -1)]
         motif_bar2 = [(0.0, 1.45, 0)]  # Generous negative space
@@ -760,7 +1343,7 @@ def compose_melody_section(
             cells = cells[:2]
 
         for c_i, (beat, dur_b, delta) in enumerate(cells):
-            if beat >= clock.beats_per_bar:
+            if beat >= max_b - 1e-4:
                 continue
             target_idx = max(0, min(len(scale_pool) - 1, anchor_idx + lift + delta))
             candidate = scale_pool[target_idx]
@@ -775,7 +1358,7 @@ def compose_melody_section(
             # Phrase velocity arch: gentle rise to middle, taper on resolution
             arch = 6 if (c_i == len(cells) // 2) else (-4 if c_i == len(cells) - 1 else 2)
             vel = max(50, min(115, base_vel + arch + rng.randint(-3, 3)))
-            slide = -2 if (g in ("g_funk", "ethio_jazz", "ethiopian_traditional") and c_i == 0 and phase4 in (0, 2)) else 0
+            slide = -2 if (want_slide and c_i == 0 and phase4 in (0, 2)) else 0
 
             notes.append(
                 PhraseNote(

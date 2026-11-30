@@ -680,8 +680,32 @@ def _coerce_generation_request(
     return NeuralGenerationRequest.model_validate(request)
 
 
-def _build_score_plan_system_prompt() -> str:
-    return (
+def _resolve_tier0_genre_pack_brief(req: Optional[NeuralGenerationRequest]) -> Optional[str]:
+    """Resolve and compile a compact Tier-0 (~150-220 token) GenrePack v1 brief for *req*."""
+    if req is None:
+        return None
+    try:
+        from ..genre_pack_adapter import compile_local_brief, detect_genre_from_prompt
+
+        session_genre: Optional[str] = None
+        if isinstance(req.session_context, dict):
+            raw_sg = req.session_context.get("genre")
+            if isinstance(raw_sg, str) and raw_sg.strip():
+                session_genre = raw_sg.strip()
+
+        genre_id = detect_genre_from_prompt(
+            req.prompt,
+            genre_hint=req.genre_hint or session_genre,
+        )
+        if not genre_id:
+            return None
+        return compile_local_brief(genre_id)
+    except Exception:
+        return None
+
+
+def _build_score_plan_system_prompt(req: Optional[NeuralGenerationRequest] = None) -> str:
+    base_prompt = (
         "You are Apollo's symbolic music planner. Return ONLY a single valid JSON object "
         "conforming strictly to schema_version='score_plan_v1' with required keys: "
         "schema_version, prompt, bpm (30..220), key (A-G with optional #/b), mode "
@@ -690,6 +714,16 @@ def _build_score_plan_system_prompt() -> str:
         "house, rock, cinematic, ambient, ethio_jazz, instrumental), sections (non-empty list of "
         "{name, type, bars[, energy, tension]}), and tracks (non-empty list of {role, instrument}). "
         "Respect genre-authentic instrumentation and constraints. Do not emit unknown keys or prose."
+    )
+    tier0_brief = _resolve_tier0_genre_pack_brief(req)
+    if not tier0_brief:
+        return base_prompt
+    return (
+        f"{base_prompt}\n\n"
+        "Active GenrePack v1 specification (honor BPM, meter, scale/mode fallback, "
+        "mandatory/forbidden roles & instruments, chord grammar, and pattern_hint tokens "
+        "while returning ONLY strict score_plan_v1 JSON):\n"
+        f"{tier0_brief}"
     )
 
 
@@ -1126,7 +1160,7 @@ class RemoteOpenAICompatibleNeuralAdapter:
             "max_tokens": self.config.max_tokens,
             "response_format": response_format,
             "messages": [
-                {"role": "system", "content": _build_score_plan_system_prompt()},
+                {"role": "system", "content": _build_score_plan_system_prompt(req)},
                 {"role": "user", "content": _build_user_message_content(req)},
             ],
         }
@@ -1315,7 +1349,7 @@ class LocalGGUFNeuralAdapter:
             llm = self._get_llama()
             kwargs: Dict[str, Any] = {
                 "messages": [
-                    {"role": "system", "content": _build_score_plan_system_prompt()},
+                    {"role": "system", "content": _build_score_plan_system_prompt(req)},
                     {"role": "user", "content": req.model_dump_json(exclude_none=True)},
                 ],
                 "temperature": self.config.temperature,

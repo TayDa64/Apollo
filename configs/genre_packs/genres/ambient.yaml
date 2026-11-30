@@ -1,0 +1,95 @@
+schema_version: genre_pack_v1
+id: ambient
+version: "1.0.0"
+display_name: Ambient / Atmospheric Soundscape
+extends: base_orchestral
+family: orchestral
+aliases: ["atmospheric", "soundscape", "drone", "meditation", "ethereal_ambient", "ambient_cinematic"]
+description: Drumless, spacious Ambient soundscapes with slowly evolving modal pads, distant reverberant piano/strings, and floating Lydian/minor harmonies.
+rhythm:
+  bpm_range: [52, 86]
+  default_bpm: 68
+  allowed_meters: [[4, 4], [3, 4]]
+  default_meter: [4, 4]
+  feel: rubato
+  swing_range: [0.0, 0.02]
+  default_swing: 0.0
+  groove_template:
+    resolution: 8
+    humanize_timing_ms: 8.0
+    humanize_velocity_std: 0.14
+harmony:
+  preferred_keys: ["C", "F", "G", "D", "A"]
+  scale_systems:
+    - name: lydian
+      score_plan_mode_fallback: lydian
+      intervals: [0, 2, 4, 6, 7, 9, 11]
+      weight: 1.0
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 0.95
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 0.85
+  harmonic_rhythm_bars: [2.0, 4.0]
+  voicing:
+    style: modal_pad
+    voices_range: [3, 5]
+    extensions: ["maj7", "sus2", "add9"]
+  grammar:
+    section_cycles:
+      verse: [["Imaj7", "II", "Imaj7", "vi7"], ["i9", "bVImaj7", "bVIIsus2", "i9"]]
+      chorus: [["IVmaj7", "Imaj7", "Vadd9", "Imaj7"]]
+roles:
+  requires_drums: false
+  bass_kick_mode: drone
+  mandatory_roles: ["pad"]
+  optional_roles: ["strings", "keys", "fx", "bass"]
+  forbidden_roles: ["drums"]
+  mandatory_instruments: ["pad"]
+  recommended_instruments: ["strings", "piano", "choir"]
+  forbidden_instruments: ["808", "808_distorted", "brass", "distorted_guitar"]
+  forbidden_drums: ["kick", "snare", "hihat", "clap", "hihat_roll"]
+  forbidden_signatures:
+    - id: no_percussive_kit_in_ambient
+      severity: error
+      description: Standard drum kits break pure ambient soundscape immersion
+      elements: ["kick", "snare", "hihat", "clap", "808"]
+      repair_action: remove
+form:
+  mix_targets:
+    production_preset: ambient_ethereal
+    target_lufs_range: [-19.0, -14.5]
+    brightness_range: [0.28, 0.65]
+    warmth_range: [0.62, 0.92]
+    sub_bass_presence: [0.25, 0.55]
+    min_dynamic_range_db: 11.0
+verifiers:
+  hard_invariants:
+    require_drums: false
+    max_empty_bar_ratio: 0.15
+    min_scale_consistency: 0.86
+    min_chord_changes: 1
+    min_tension_std: 0.04
+  soft_targets:
+    SC: { min: 0.86, ideal: 0.98, max: 1.00, weight: 1.3 }
+    PCE: { min: 1.4, ideal: 2.2, max: 3.0, weight: 0.9 }
+    EB: { min: 0.00, ideal: 0.00, max: 0.15, weight: 1.0 }
+    VLC: { min: 0.2, ideal: 1.4, max: 2.4, weight: 1.2 }
+    POLY: { min: 2.8, ideal: 4.2, max: 6.0, weight: 1.0 }
+exemplars:
+  - name: arctic_lydian_drift
+    description: 68bpm C minor/Lydian drumless ambient soundscape with evolving harmonic pads
+    meter: [4, 4]
+    bpm: 68
+    key: C
+    scale: natural_minor
+    chords: ["Cm9", "Abmaj7", "Bbsus2", "Cm9"]
+    step_grids:
+      pad: "X..............."
+    pattern_hints:
+      pad: slow_evolving_harmonics
+      strings: long_legato_swells
+      keys: sparse_reverberant_notes

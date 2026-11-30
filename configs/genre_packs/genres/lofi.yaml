@@ -1,0 +1,133 @@
+schema_version: genre_pack_v1
+id: lofi
+version: "1.0.0"
+display_name: Lo-Fi Hip-Hop
+extends: base_hiphop
+family: hiphop
+aliases: ["lo_fi", "lo-fi", "lo fi", "lofi_hip_hop", "chillhop", "jazzhop", "study_beats", "lofi_chill"]
+description: Dusty, warm Lo-Fi Hip-Hop with lazy swing pocket, jazz maj7/m9 Rhodes chords, round muted bass, and soft tape texture.
+rhythm:
+  bpm_range: [68, 94]
+  default_bpm: 82
+  subdivision_grid: "16th"
+  feel: swing
+  swing_range: [0.10, 0.24]
+  default_swing: 0.16
+  backbeat_beats: [2.0, 4.0]
+  hihat_density: "8th"
+  hihat_rolls: false
+  half_time_snare: false
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 5.5
+    humanize_velocity_std: 0.16
+    role_pocket_ms:
+      drums: 0.0
+      bass: 8.0
+      keys: 12.0
+      lead: 14.0
+      pad: 14.0
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 16.0
+      hihat: 6.0
+harmony:
+  preferred_keys: ["C", "A", "D", "F", "E"]
+  scale_systems:
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 1.0
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 0.95
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 0.85
+  voicing:
+    style: drop2
+    voices_range: [4, 5]
+    extensions: ["maj7", "m9", "13"]
+    allow_secondary_dominants: true
+    allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      verse: [["ii9", "V13", "Imaj9", "vi9"], ["i9", "iv9", "bVImaj9", "V7"]]
+      chorus: [["IVmaj9", "iii7", "ii9", "Imaj9"]]
+roles:
+  requires_drums: true
+  bass_kick_mode: lock
+  mandatory_roles: ["drums", "keys"]
+  mandatory_instruments: ["rhodes", "kick", "snare"]
+  recommended_instruments: ["piano", "bass", "guitar", "pad", "vinyl_crackle", "hihat"]
+  forbidden_instruments: ["supersaw", "synth_lead_bright", "808_distorted", "brass"]
+  forbidden_drums: ["hihat_roll", "hihat_triplet_roll", "trap_snare"]
+  forbidden_signatures:
+    - id: no_harsh_trap_in_lofi
+      severity: error
+      description: Dense trap hi-hat rolls and bright supersaws break the cozy lo-fi aesthetic
+      elements: ["hihat_roll", "hihat_triplet_roll", "trap_snare", "supersaw", "synth_lead_bright"]
+      patterns: ["trap_hihat_16th"]
+      repair_action: replace
+      replacement: rhodes
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.25, 0.60]
+      articulations: ["lazy_swing", "dusty_snare"]
+      pattern_hints: ["lofi_lazy_swing_kit"]
+    bass:
+      default_instrument: bass
+      midi_range: [28, 52]
+      default_octave: 2
+      density_range: [0.22, 0.55]
+      articulations: ["round_muted"]
+      pattern_hints: ["round_muted_bass"]
+    keys:
+      default_instrument: rhodes
+      allowed_instruments: ["rhodes", "piano"]
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.25, 0.60]
+      articulations: ["warm_maj7", "felt_upright"]
+      pattern_hints: ["warm_maj7_lofi_chords", "felt_upright_voicings"]
+    fx:
+      default_instrument: vinyl_crackle
+      midi_range: [36, 72]
+      density_range: [0.10, 0.30]
+      articulations: ["dust_bed"]
+      pattern_hints: ["continuous_dust_bed"]
+form:
+  mix_targets:
+    production_preset: lofi_chill
+    target_lufs_range: [-16.5, -13.5]
+    brightness_range: [0.20, 0.40]
+    warmth_range: [0.80, 0.96]
+    sub_bass_presence: [0.30, 0.55]
+    min_dynamic_range_db: 8.5
+    forbidden_fx: ["brickwall_limiter", "multiband_limit"]
+verifiers:
+  soft_targets:
+    SC: { min: 0.84, ideal: 0.95, max: 1.00, weight: 1.1 }
+    PCE: { min: 1.9, ideal: 2.6, max: 3.2, weight: 0.9 }
+    BKAS: { min: 0.62, ideal: 0.82, max: 0.96, weight: 0.9 }
+    VLC: { min: 0.3, ideal: 1.5, max: 2.4, weight: 1.2 }
+    POLY: { min: 3.0, ideal: 4.2, max: 5.5, weight: 1.0 }
+exemplars:
+  - name: rainy_cassette_study
+    description: 80bpm C major lofi beat with warm Rhodes maj7 chords and lazy swing drums
+    meter: [4, 4]
+    bpm: 80
+    key: C
+    scale: major
+    chords: ["Dm9", "G13", "Cmaj9", "Am9"]
+    step_grids:
+      drums: "X...S.....x.S..."
+      bass: "X.........x....."
+    pattern_hints:
+      drums: lofi_lazy_swing_kit
+      bass: round_muted_bass
+      keys: warm_maj7_lofi_chords

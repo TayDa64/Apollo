@@ -1,0 +1,30 @@
+schema_version: genre_pack_v1
+id: pfunk_synth_lead
+version: "1.0.0"
+display_name: P-Funk Synth Lead Mixin
+abstract: true
+description: West Coast portamento whine lead, talkbox phrasing, and clean funk skank comping.
+provenance:
+  source: builtin
+  status: promoted
+  author: apollo
+roles:
+  recommended_instruments:
+    $add: ["whine_lead", "talk_box", "rhodes", "clavinet", "brass"]
+  role_specs:
+    lead:
+      default_instrument: whine_lead
+      allowed_instruments: ["whine_lead", "synth_lead", "talk_box", "synth"]
+      midi_range: [67, 98]
+      default_octave: 5
+      density_range: [0.22, 0.58]
+      articulations: ["portamento", "pitch_bend", "legato_whine"]
+      pattern_hints: ["portamento_whine_lead", "talkbox_call_response", "whine"]
+    keys:
+      default_instrument: rhodes
+      allowed_instruments: ["rhodes", "clavinet", "organ", "guitar", "piano"]
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.30, 0.68]
+      articulations: ["funk_comping", "pfunk_skank"]
+      pattern_hints: ["pfunk_skank", "funky_comping_chords"]

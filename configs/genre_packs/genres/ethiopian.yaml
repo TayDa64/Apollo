@@ -1,0 +1,82 @@
+schema_version: genre_pack_v1
+id: ethiopian
+version: "1.0.0"
+display_name: Ethiopian (Habesha / Qenet)
+extends: base_jazz
+mixins: [ethiopian_qenet, compound_6_8]
+family: ethiopian
+aliases: ["ethio", "ethiopia", "habesha", "amharic", "tigrinya", "addis", "tizita", "azmari"]
+description: Ethiopian modal music rooted in authentic 5-note qenet scales, kebero hand drums, ringing 5-string krar, and vocalistic masenqo/washint phrasing.
+rhythm:
+  bpm_range: [88, 136]
+  default_bpm: 112
+  allowed_meters: [[6, 8], [12, 8], [4, 4]]
+  default_meter: [6, 8]
+  hihat_density: "none"
+roles:
+  requires_drums: true
+  bass_kick_mode: independent
+  mandatory_roles: ["drums", "lead"]
+  mandatory_instruments: ["krar", "kebero"]
+  recommended_instruments: ["masenqo", "washint", "begena", "bass", "organ"]
+  forbidden_instruments:
+    $add: ["808", "808_distorted", "synth_lead", "supersaw"]
+  forbidden_drums:
+    $add: ["808", "hihat_roll", "trap_hihat_roll"]
+  forbidden_signatures:
+    - id: no_808_or_synth_in_ethiopian
+      severity: error
+      description: Electronic 808s and modern synth leads break Ethiopian acoustic/qenet authenticity
+      elements: ["808", "808_distorted", "synth_lead", "supersaw"]
+      repair_action: remove
+  role_specs:
+    drums:
+      default_instrument: kebero
+      midi_range: [55, 70]
+      density_range: [0.32, 0.72]
+      articulations: ["kebero_bass", "kebero_slap"]
+      pattern_hints: ["kebero_6_8", "ethiopian_kebero"]
+    bass:
+      default_instrument: begena
+      allowed_instruments: ["begena", "bass"]
+      midi_range: [38, 57]
+      default_octave: 3
+      density_range: [0.22, 0.55]
+      articulations: ["resonant_drone_pulse"]
+      pattern_hints: ["resonant_drone_pulse"]
+    lead:
+      default_instrument: krar
+      allowed_instruments: ["krar", "washint", "masenqo"]
+      midi_range: [55, 84]
+      default_octave: 4
+      density_range: [0.30, 0.70]
+      articulations: ["open_string_ring", "ornamented_qenet"]
+      pattern_hints: ["pentatonic_plucked_theme", "ornamented_flute_melody"]
+form:
+  mix_targets:
+    production_preset: ethio_jazz
+    target_lufs_range: [-16.0, -12.5]
+    brightness_range: [0.40, 0.65]
+    warmth_range: [0.70, 0.90]
+    sub_bass_presence: [0.25, 0.50]
+verifiers:
+  soft_targets:
+    SC: { min: 0.88, ideal: 0.98, max: 1.00, weight: 1.4 }
+    PCE: { min: 1.6, ideal: 2.1, max: 2.6, weight: 1.0 }
+    BKAS: { min: 0.30, ideal: 0.55, max: 0.82, weight: 0.6 }
+    VLC: { min: 0.4, ideal: 1.9, max: 3.0, weight: 0.9 }
+    SYNC: { min: 0.22, ideal: 0.44, max: 0.68, weight: 1.0 }
+exemplars:
+  - name: habesha_tizita_6_8
+    description: 112bpm E Tizita Minor krar and kebero compound 6/8 ensemble
+    meter: [6, 8]
+    bpm: 112
+    key: E
+    scale: tizita_minor
+    chords: ["Em", "Em", "Cmaj7", "Bsus4"]
+    step_grids:
+      drums: "X..o.xX..o.x"
+      lead: "X.x.x.X..x.."
+    pattern_hints:
+      drums: kebero_6_8
+      lead: pentatonic_plucked_theme

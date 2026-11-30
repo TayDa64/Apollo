@@ -1,0 +1,150 @@
+schema_version: genre_pack_v1
+id: ethio_jazz
+version: "1.0.0"
+display_name: Ethio-Jazz
+extends: base_jazz
+mixins: [ethiopian_qenet]
+family: ethiopian
+aliases: ["ethio-jazz", "ethio jazz", "ethiopian_jazz", "addis_jazz", "swinging_addis", "mulatu", "ethiopiques"]
+description: Swinging Addis Ethio-Jazz (Mulatu Astatke / Hailu Mergia) combining 5-note qenet melodies over hypnotic jazz organ, sax, krar, and kebero.
+rhythm:
+  bpm_range: [88, 122]
+  default_bpm: 105
+  allowed_meters: [[4, 4], [6, 8], [12, 8]]
+  default_meter: [4, 4]
+  subdivision_grid: "8th"
+  feel: swing
+  swing_range: [0.12, 0.26]
+  default_swing: 0.18
+  backbeat_beats: [2.0, 4.0]
+  hihat_density: "ride_brushed"
+  groove_template:
+    resolution: 12
+    humanize_timing_ms: 4.5
+    humanize_velocity_std: 0.14
+    role_pocket_ms:
+      drums: 0.0
+      bass: -3.0
+      keys: 6.0
+      lead: 10.0
+      strings: 5.0
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 8.0
+      ride: 4.0
+      kebero_bass: 0.0
+      kebero_slap: 6.0
+harmony:
+  voicing:
+    style: rootless_shell
+    voices_range: [3, 4]
+    extensions: ["6", "7", "maj7", "sus4"]
+    allow_secondary_dominants: false
+    allow_tritone_sub: false
+    allow_modal_interchange: true
+roles:
+  requires_drums: true
+  bass_kick_mode: independent
+  mandatory_roles: ["drums", "bass", "keys", "lead"]
+  mandatory_instruments: ["kebero", "bass", "organ", "sax"]
+  recommended_instruments: ["krar", "washint", "rhodes", "kick", "snare", "trumpet"]
+  forbidden_instruments:
+    $add: ["808_distorted", "supersaw", "trap_hihat_roll"]
+  role_specs:
+    drums:
+      default_instrument: kebero
+      allowed_instruments: ["kebero", "drums"]
+      midi_range: [35, 70]
+      density_range: [0.30, 0.72]
+      articulations: ["kebero_hand", "brushed_ride"]
+      pattern_hints: ["ethio_afro_latin_kit", "kebero_groove"]
+    bass:
+      default_instrument: bass
+      midi_range: [40, 57]
+      default_octave: 2
+      density_range: [0.35, 0.70]
+      articulations: ["hypnotic_ostinato", "warm_electric"]
+      pattern_hints: ["ostinato_hypnotic", "hypnotic_ethio_groove_bass"]
+    keys:
+      default_instrument: organ
+      allowed_instruments: ["organ", "rhodes", "piano"]
+      midi_range: [48, 79]
+      default_octave: 4
+      density_range: [0.22, 0.55]
+      articulations: ["sustained_farfisa", "smoky_bed"]
+      pattern_hints: ["warm_farfisa_comping", "modal_vamp_voicings"]
+    lead:
+      default_instrument: sax
+      allowed_instruments: ["sax", "tenor_sax", "washint", "trumpet", "krar"]
+      midi_range: [55, 84]
+      default_octave: 4
+      density_range: [0.25, 0.65]
+      articulations: ["wide_leap_legato", "half_step_sigh"]
+      pattern_hints: ["wide_leap_legato", "smoky_pentatonic_melody", "breathy_modal_phrasing"]
+    strings:
+      default_instrument: krar
+      allowed_instruments: ["krar", "masenqo"]
+      midi_range: [55, 76]
+      default_octave: 4
+      density_range: [0.20, 0.55]
+      articulations: ["open_string_ring"]
+      pattern_hints: ["syncopated_qenet_ostinato"]
+form:
+  sections:
+    - name: Intro
+      type: intro
+      bars: 4
+      energy_range: [0.28, 0.45]
+      tension_range: [0.25, 0.42]
+    - name: Qenet Theme
+      type: verse
+      bars: 8
+      energy_range: [0.52, 0.70]
+      tension_range: [0.45, 0.65]
+    - name: Main Groove
+      type: chorus
+      bars: 8
+      energy_range: [0.76, 0.90]
+      tension_range: [0.68, 0.85]
+    - name: Horn Solo
+      type: bridge
+      bars: 4
+      energy_range: [0.50, 0.68]
+      tension_range: [0.52, 0.72]
+    - name: Finale Groove
+      type: chorus
+      bars: 8
+      energy_range: [0.80, 0.94]
+      tension_range: [0.72, 0.88]
+  mix_targets:
+    production_preset: ethio_jazz
+    target_lufs_range: [-15.0, -12.0]
+    brightness_range: [0.38, 0.62]
+    warmth_range: [0.72, 0.92]
+    sub_bass_presence: [0.35, 0.65]
+verifiers:
+  soft_targets:
+    SC: { min: 0.88, ideal: 0.97, max: 1.00, weight: 1.4 }
+    PCE: { min: 1.7, ideal: 2.2, max: 2.7, weight: 1.0 }
+    GPS: { min: 0.62, ideal: 0.78, max: 0.90, weight: 0.9 }
+    SYNC: { min: 0.25, ideal: 0.44, max: 0.64, weight: 1.0 }
+    EB: { min: 0.00, ideal: 0.00, max: 0.08, weight: 1.0 }
+    BKAS: { min: 0.40, ideal: 0.60, max: 0.80, weight: 0.8 }
+    VLC: { min: 0.4, ideal: 1.8, max: 2.8, weight: 1.1 }
+    POLY: { min: 2.4, ideal: 3.5, max: 4.8, weight: 0.8 }
+    ADC: { min: 0.35, ideal: 0.66, max: 1.00, weight: 0.8 }
+exemplars:
+  - name: addis_tizita_vamp
+    description: 105bpm A Tizita Minor 5-against-12 vamp with organ shell bed and hypnotic bass
+    meter: [4, 4]
+    bpm: 105
+    key: A
+    scale: tizita_minor
+    chords: ["Am", "Am", "Fmaj7", "Esus4"]
+    step_grids:
+      drums: "X...s..xX...s.x."
+      bass: "X.....x...x...x."
+    pattern_hints:
+      drums: kebero_groove
+      bass: ostinato_hypnotic
+      lead: wide_leap_legato

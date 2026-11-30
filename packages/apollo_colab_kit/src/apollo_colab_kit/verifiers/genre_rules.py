@@ -1,67 +1,110 @@
-"""
-Genre Rules DSL v2 - Enforced Pattern Constraints & Validation
+"""Genre Rules DSL v2 + GenrePack v1 Enforced Validation & Diagnostic Faults.
 
-This module extends the existing genres.json with:
-- mandatory_patterns: Named pattern constraints that MUST appear
-- forbidden_signatures: Element combinations that MUST NOT appear  
-- mix_rules: Spectral/frequency guardrails
-- validation_hooks: Auto-repair for violations
-
-The system upgrades genre handling from "recommendations" into
-**enforced constraints** so the arranger/generator doesn't produce
-genre-breaking artifacts.
-
-Per likuTasks.md Milestone B:
-- For at least 5 genres (trap, trap_soul, boom_bap, g_funk, lofi),
-  rules prevent clearly wrong outputs.
-- The system logs rule decisions into session_manifest.json.
-- If rules are missing for a genre, generation behaves as today.
-
-Usage:
-    from apollo_colab_kit.verifiers.genre_rules import (
-        GenreRulesEngine,
-        get_genre_rules,
-        validate_generation,
-        repair_violations
-    )
-    
-    engine = get_genre_rules()
-    
-    # Check if a pattern is valid
-    result = engine.validate_elements("trap", ["808", "kick"], ["hihat_roll"])
-    
-    # Get required patterns
-    required = engine.get_mandatory_patterns("boom_bap")
-    
-    # Auto-repair forbidden elements
-    repaired = engine.repair_violations("g_funk", ["808_glide", "synth"])
+Upgrades genre rules enforcement for Apollo Slice 4:
+- Resolves ``GenrePackV1`` as the single source of truth via
+  ``apollo_colab_kit.genre_packs.resolve_genre_pack``.
+- Closes RLVR Loophole #1:
+  - Unregistered / unknown genres cap at ``0.50`` instead of receiving a
+    ``1.0`` free pass (``genre_pack_resolved=False``).
+  - Missing ``mandatory_instruments`` emit ``RuleSeverity.ERROR`` hard-gate
+    failures (``valid=False``) instead of soft ``-0.10 WARNING``s.
+- Emits structured ``DiagnosticFaultV1`` / ``VerifierDiagnosticV1`` faults for
+  Fast-Loop repair and RLVR auditing.
+- Preserves full backward compatibility with ``GenreRulesEngine``,
+  ``validate_generation``, ``repair_violations``, ``is_forbidden``, and
+  ``get_mandatory_patterns``.
 """
 
 from __future__ import annotations
+
 import json
-import re
-from pathlib import Path
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Any, Set, Tuple
-from enum import Enum
 import logging
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from ..genre_packs import normalize_genre_key, resolve_genre_pack
+from ..schemas.genre_pack import GenrePackV1
+from ..schemas.rsi_records import (
+    DiagnosticFaultV1,
+    DiagnosticSeverityLiteral,
+    VerifierDiagnosticV1,
+)
 
 logger = logging.getLogger(__name__)
+
+UNKNOWN_GENRE_SCORE_CAP = 0.50
+
+# Canonical instrument equivalence families for mandatory_instruments checking.
+# Every entry maps a pack's canonical mandatory instrument token to valid
+# ScorePlanV1 instrument/pattern aliases (forbidden elements are always excluded).
+_MANDATORY_EQUIVALENTS: Dict[str, Tuple[str, ...]] = {
+    "kick": ("kick", "bass_drum", "drums", "drum_kit", "acoustic_drums", "kit", "trap_kit", "rock_kit"),
+    "snare": ("snare", "rim", "clap", "drums", "drum_kit", "acoustic_drums", "kit", "trap_kit", "rock_kit"),
+    "hihat": ("hihat", "hi_hat", "hihat_open", "ride", "drums", "drum_kit", "acoustic_drums", "kit"),
+    "shaker": ("shaker", "perc", "percussion", "amapiano_shaker"),
+    "kebero": ("kebero", "kebero_6_8", "kebero_groove", "kebero_drums"),
+    "808": ("808", "808_clean", "sub_808", "808_bass", "808_sub"),
+    "log_drum": ("log_drum", "logdrum", "amapiano_log_drum", "log_drum_weave"),
+    "bass": ("bass", "synth_bass", "electric_bass", "upright_bass", "contrabass", "moog_bass", "funk_bass", "sub_bass", "begena"),
+    "synth_bass": ("synth_bass", "bass", "moog_bass", "funk_bass", "sub_bass", "clean_sine_bass"),
+    "whine_lead": ("whine_lead", "synth_lead", "talkbox", "portamento_whine_lead", "gfunk_lead", "lead"),
+    "rhodes": ("rhodes", "electric_piano", "epiano", "wurlitzer"),
+    "piano": ("piano", "rhodes", "electric_piano", "keys", "grand_piano", "upright_piano"),
+    "organ": ("organ", "farfisa", "hammond", "rhodes", "keys"),
+    "guitar": ("guitar", "electric_guitar", "acoustic_guitar", "distorted_guitar", "clean_guitar", "rhythm_guitar"),
+    "sax": ("sax", "saxophone", "tenor_sax", "alto_sax", "horn", "brass"),
+    "strings": ("strings", "violin", "cello", "viola", "string_ensemble"),
+    "pad": ("pad", "synth_pad", "warm_pad", "ambient_pad", "choir"),
+    "krar": ("krar",),
+    "masenqo": ("masenqo", "masinko"),
+    "washint": ("washint", "flute"),
+}
+
+_INSTRUMENT_TO_ROLE: Dict[str, str] = {
+    "kick": "drums",
+    "snare": "drums",
+    "hihat": "drums",
+    "shaker": "drums",
+    "kebero": "drums",
+    "drums": "drums",
+    "808": "bass",
+    "bass": "bass",
+    "synth_bass": "bass",
+    "log_drum": "bass",
+    "contrabass": "bass",
+    "rhodes": "keys",
+    "piano": "keys",
+    "organ": "keys",
+    "guitar": "keys",
+    "whine_lead": "lead",
+    "synth_lead": "lead",
+    "sax": "lead",
+    "krar": "lead",
+    "washint": "lead",
+    "masenqo": "lead",
+    "strings": "strings",
+    "pad": "pad",
+}
 
 
 # =============================================================================
 # RULE SEVERITY & TYPES
 # =============================================================================
 
+
 class RuleSeverity(Enum):
     """Severity level for rule violations."""
-    ERROR = "error"       # Must not happen, blocks generation
+
+    ERROR = "error"       # Must not happen, blocks generation / fails hard gate
     WARNING = "warning"   # Strongly discouraged, auto-repair available
     INFO = "info"         # Suggestion only, logged but allowed
 
 
 class PatternType(Enum):
     """Types of musical pattern constraints."""
+
     DRUM = "drum"
     BASS = "bass"
     MELODIC = "melodic"
@@ -72,6 +115,7 @@ class PatternType(Enum):
 
 class MixRuleType(Enum):
     """Types of mix/mastering rules."""
+
     DYNAMICS = "dynamics"
     SPECTRAL = "spectral"
     STEREO = "stereo"
@@ -82,228 +126,354 @@ class MixRuleType(Enum):
 # PATTERN SPECIFICATION DATA STRUCTURES
 # =============================================================================
 
+
 @dataclass
 class PatternSpec:
-    """
-    Specification for a mandatory or recommended pattern.
-    
-    Examples:
-    - "g_funk_swing_hat": hi-hat with specific swing percentage
-    - "boom_bap_kick_placements": kick on beats 1, 2.5, 3
-    - "trap_half_time_snare": snare on beat 3 only
-    """
+    """Specification for a mandatory or recommended pattern."""
+
     name: str
     type: PatternType
     description: str
-    
-    # Pattern requirements
-    beats: List[float] = field(default_factory=list)  # Beat positions (1-indexed)
+
+    beats: List[float] = field(default_factory=list)
     velocity_range: Tuple[int, int] = (60, 127)
-    swing_percent: float = 0.0  # 0.0 = straight, 0.5 = max swing
-    density: str = "8th"  # "quarter", "8th", "16th", "random"
-    
-    # Conditional application
-    section_types: List[str] = field(default_factory=list)  # Empty = all sections
+    swing_percent: float = 0.0
+    density: str = "8th"
+
+    section_types: List[str] = field(default_factory=list)
     min_bars: int = 1
-    
+
     @classmethod
-    def from_dict(cls, name: str, data: Dict) -> 'PatternSpec':
+    def from_dict(cls, name: str, data: Dict[str, Any]) -> "PatternSpec":
+        vr = data.get("velocity_range", [60, 127])
         return cls(
             name=name,
-            type=PatternType(data.get('type', 'drum')),
-            description=data.get('description', ''),
-            beats=data.get('beats', []),
-            velocity_range=(int(data.get('velocity_range', [60, 127])[0]), int(data.get('velocity_range', [60, 127])[1])),
-            swing_percent=data.get('swing_percent', 0.0),
-            density=data.get('density', '8th'),
-            section_types=data.get('section_types', []),
-            min_bars=data.get('min_bars', 1)
+            type=PatternType(data.get("type", "drum")),
+            description=data.get("description", ""),
+            beats=list(data.get("beats", [])),
+            velocity_range=(int(vr[0]), int(vr[1])),
+            swing_percent=float(data.get("swing_percent", 0.0)),
+            density=str(data.get("density", "8th")),
+            section_types=list(data.get("section_types", [])),
+            min_bars=int(data.get("min_bars", 1)),
         )
-    
-    def to_dict(self) -> Dict:
+
+    def to_dict(self) -> Dict[str, Any]:
         return {
-            'name': self.name,
-            'type': self.type.value,
-            'description': self.description,
-            'beats': self.beats,
-            'velocity_range': list(self.velocity_range),
-            'swing_percent': self.swing_percent,
-            'density': self.density,
-            'section_types': self.section_types,
-            'min_bars': self.min_bars
+            "name": self.name,
+            "type": self.type.value,
+            "description": self.description,
+            "beats": self.beats,
+            "velocity_range": list(self.velocity_range),
+            "swing_percent": self.swing_percent,
+            "density": self.density,
+            "section_types": self.section_types,
+            "min_bars": self.min_bars,
         }
 
 
 @dataclass
 class ForbiddenSignature:
-    """
-    A combination or pattern that must NOT appear in a genre.
-    
-    Examples:
-    - "boom_bap + 808_glide": No gliding 808s in boom bap
-    - "g_funk + trap_hihat_roll": No dense trap rolls in G-Funk
-    - "lofi + brickwall_limiter": No harsh limiting in lo-fi
-    """
+    """A combination or pattern that must NOT appear in a genre."""
+
     id: str
     description: str
     severity: RuleSeverity
-    
-    # Triggering conditions (any match triggers the rule)
-    elements: List[str] = field(default_factory=list)       # Instrument/drum names
-    patterns: List[str] = field(default_factory=list)       # Pattern types
-    combinations: List[List[str]] = field(default_factory=list)  # Element combos
-    
-    # Auto-repair suggestion
-    replacement: Optional[str] = None  # Suggested replacement element
-    repair_action: str = "remove"  # "remove", "replace", "modify"
-    
+
+    elements: List[str] = field(default_factory=list)
+    patterns: List[str] = field(default_factory=list)
+    combinations: List[List[str]] = field(default_factory=list)
+
+    replacement: Optional[str] = None
+    repair_action: str = "remove"
+
     @classmethod
-    def from_dict(cls, sig_id: str, data: Dict) -> 'ForbiddenSignature':
-        severity_str = data.get('severity', 'warning')
+    def from_dict(cls, sig_id: str, data: Dict[str, Any]) -> "ForbiddenSignature":
+        severity_str = data.get("severity", "warning")
         try:
             severity = RuleSeverity(severity_str)
         except ValueError:
             severity = RuleSeverity.WARNING
-            
+
         return cls(
             id=sig_id,
-            description=data.get('description', ''),
+            description=data.get("description", ""),
             severity=severity,
-            elements=data.get('elements', []),
-            patterns=data.get('patterns', []),
-            combinations=data.get('combinations', []),
-            replacement=data.get('replacement'),
-            repair_action=data.get('repair_action', 'remove')
+            elements=list(data.get("elements", [])),
+            patterns=list(data.get("patterns", [])),
+            combinations=list(data.get("combinations", [])),
+            replacement=data.get("replacement"),
+            repair_action=str(data.get("repair_action", "remove")),
         )
-    
-    def to_dict(self) -> Dict:
+
+    def to_dict(self) -> Dict[str, Any]:
         return {
-            'id': self.id,
-            'description': self.description,
-            'severity': self.severity.value,
-            'elements': self.elements,
-            'patterns': self.patterns,
-            'combinations': self.combinations,
-            'replacement': self.replacement,
-            'repair_action': self.repair_action
+            "id": self.id,
+            "description": self.description,
+            "severity": self.severity.value,
+            "elements": self.elements,
+            "patterns": self.patterns,
+            "combinations": self.combinations,
+            "replacement": self.replacement,
+            "repair_action": self.repair_action,
         }
 
 
 @dataclass
 class MixRule:
-    """
-    Mix/mastering guardrail for a genre.
-    
-    Examples:
-    - "lofi_no_brickwall": Prevent harsh limiting in lo-fi
-    - "trap_allow_softclip": Allow soft clipping on master
-    - "house_sidechain": Require sidechain compression
-    """
+    """Mix/mastering guardrail for a genre."""
+
     id: str
     type: MixRuleType
     description: str
-    
-    # Rule parameters
+
     allowed_fx: List[str] = field(default_factory=list)
     forbidden_fx: List[str] = field(default_factory=list)
-    
-    # Spectral constraints
-    max_brightness: float = 1.0  # 0.0 - 1.0
-    min_warmth: float = 0.0      # 0.0 - 1.0
-    max_sub_bass: float = 1.0    # 0.0 - 1.0
-    
-    # Dynamics constraints
+
+    max_brightness: float = 1.0
+    min_warmth: float = 0.0
+    max_sub_bass: float = 1.0
+
     min_dynamic_range_db: float = 0.0
     max_peak_db: float = 0.0
     allow_hard_clip: bool = False
-    
+
     @classmethod
-    def from_dict(cls, rule_id: str, data: Dict) -> 'MixRule':
-        mix_type_str = data.get('type', 'dynamics')
+    def from_dict(cls, rule_id: str, data: Dict[str, Any]) -> "MixRule":
+        mix_type_str = data.get("type", "dynamics")
         try:
             mix_type = MixRuleType(mix_type_str)
         except ValueError:
             mix_type = MixRuleType.DYNAMICS
-            
+
         return cls(
             id=rule_id,
             type=mix_type,
-            description=data.get('description', ''),
-            allowed_fx=data.get('allowed_fx', []),
-            forbidden_fx=data.get('forbidden_fx', []),
-            max_brightness=data.get('max_brightness', 1.0),
-            min_warmth=data.get('min_warmth', 0.0),
-            max_sub_bass=data.get('max_sub_bass', 1.0),
-            min_dynamic_range_db=data.get('min_dynamic_range_db', 0.0),
-            max_peak_db=data.get('max_peak_db', 0.0),
-            allow_hard_clip=data.get('allow_hard_clip', False)
+            description=data.get("description", ""),
+            allowed_fx=list(data.get("allowed_fx", [])),
+            forbidden_fx=list(data.get("forbidden_fx", [])),
+            max_brightness=float(data.get("max_brightness", 1.0)),
+            min_warmth=float(data.get("min_warmth", 0.0)),
+            max_sub_bass=float(data.get("max_sub_bass", 1.0)),
+            min_dynamic_range_db=float(data.get("min_dynamic_range_db", 0.0)),
+            max_peak_db=float(data.get("max_peak_db", 0.0)),
+            allow_hard_clip=bool(data.get("allow_hard_clip", False)),
         )
-    
-    def to_dict(self) -> Dict:
+
+    def to_dict(self) -> Dict[str, Any]:
         return {
-            'id': self.id,
-            'type': self.type.value,
-            'description': self.description,
-            'allowed_fx': self.allowed_fx,
-            'forbidden_fx': self.forbidden_fx,
-            'max_brightness': self.max_brightness,
-            'min_warmth': self.min_warmth,
-            'max_sub_bass': self.max_sub_bass,
-            'min_dynamic_range_db': self.min_dynamic_range_db,
-            'max_peak_db': self.max_peak_db,
-            'allow_hard_clip': self.allow_hard_clip
+            "id": self.id,
+            "type": self.type.value,
+            "description": self.description,
+            "allowed_fx": self.allowed_fx,
+            "forbidden_fx": self.forbidden_fx,
+            "max_brightness": self.max_brightness,
+            "min_warmth": self.min_warmth,
+            "max_sub_bass": self.max_sub_bass,
+            "min_dynamic_range_db": self.min_dynamic_range_db,
+            "max_peak_db": self.max_peak_db,
+            "allow_hard_clip": self.allow_hard_clip,
         }
 
 
 @dataclass
 class GenreRuleset:
     """Complete ruleset for a single genre."""
+
     genre: str
     version: str = "1.0.0"
-    
+
     mandatory_patterns: Dict[str, PatternSpec] = field(default_factory=dict)
     forbidden_signatures: Dict[str, ForbiddenSignature] = field(default_factory=dict)
     mix_rules: Dict[str, MixRule] = field(default_factory=dict)
-    
-    # Quick lookup sets for validation
+    mandatory_instruments: List[str] = field(default_factory=list)
+    mandatory_roles: List[str] = field(default_factory=list)
+    requires_drums: bool = True
+    require_mandatory_instruments: bool = True
+    role_allowed_instruments: Dict[str, List[str]] = field(default_factory=dict)
+
     _forbidden_elements: Set[str] = field(default_factory=set)
-    
-    def __post_init__(self):
-        # Build forbidden element index for fast lookup
+
+    def __post_init__(self) -> None:
+        self._forbidden_elements = set()
         for sig in self.forbidden_signatures.values():
-            self._forbidden_elements.update(sig.elements)
-    
+            self._forbidden_elements.update(e.lower() for e in sig.elements)
+
     @classmethod
-    def from_dict(cls, genre: str, data: Dict) -> 'GenreRuleset':
+    def from_dict(cls, genre: str, data: Dict[str, Any]) -> "GenreRuleset":
         ruleset = cls(
             genre=genre,
-            version=data.get('version', '1.0.0')
+            version=str(data.get("version", "1.0.0")),
+            mandatory_instruments=list(data.get("mandatory_instruments", [])),
+            mandatory_roles=list(data.get("mandatory_roles", [])),
+            requires_drums=bool(data.get("requires_drums", True)),
+            require_mandatory_instruments=bool(data.get("require_mandatory_instruments", True)),
         )
-        
-        # Parse mandatory patterns
-        for name, pattern_data in data.get('mandatory_patterns', {}).items():
+
+        for name, pattern_data in data.get("mandatory_patterns", {}).items():
             ruleset.mandatory_patterns[name] = PatternSpec.from_dict(name, pattern_data)
-        
-        # Parse forbidden signatures
-        for sig_id, sig_data in data.get('forbidden_signatures', {}).items():
+
+        for sig_id, sig_data in data.get("forbidden_signatures", {}).items():
             ruleset.forbidden_signatures[sig_id] = ForbiddenSignature.from_dict(sig_id, sig_data)
-        
-        # Parse mix rules
-        for rule_id, rule_data in data.get('mix_rules', {}).items():
+
+        for rule_id, rule_data in data.get("mix_rules", {}).items():
             ruleset.mix_rules[rule_id] = MixRule.from_dict(rule_id, rule_data)
-        
-        # Build index
+
         ruleset.__post_init__()
-        
         return ruleset
-    
-    def to_dict(self) -> Dict:
+
+    @classmethod
+    def from_genre_pack(
+        cls,
+        pack: GenrePackV1,
+        *,
+        legacy_defaults: Optional[Dict[str, Any]] = None,
+    ) -> "GenreRuleset":
+        """Build an enforced ``GenreRuleset`` directly from a resolved ``GenrePackV1``."""
+        ruleset = cls(
+            genre=pack.id,
+            version=pack.version,
+            mandatory_instruments=[i.strip().lower() for i in pack.roles.mandatory_instruments if i.strip()],
+            mandatory_roles=[r.strip().lower() for r in pack.roles.mandatory_roles if r.strip()],
+            requires_drums=bool(pack.roles.requires_drums and pack.verifiers.hard_invariants.require_drums),
+            require_mandatory_instruments=bool(pack.verifiers.hard_invariants.require_mandatory_instruments),
+            role_allowed_instruments={
+                role.lower(): [
+                    x.strip().lower()
+                    for x in ([spec.default_instrument, *spec.allowed_instruments])
+                    if x.strip()
+                ]
+                for role, spec in pack.roles.role_specs.items()
+            },
+        )
+
+        # Build replacement hint lookup from legacy rules (preserves auto-repair swaps like 808_distorted -> clean_sine_bass)
+        legacy_replacements: Dict[str, Tuple[str, str]] = {}
+        if legacy_defaults:
+            for _sid, sdata in legacy_defaults.get("forbidden_signatures", {}).items():
+                repl = sdata.get("replacement")
+                action = str(sdata.get("repair_action", "remove"))
+                if repl:
+                    for elem in sdata.get("elements", []):
+                        legacy_replacements[str(elem).lower()] = (action, str(repl))
+
+        # 1. Explicit forbidden signatures from GenrePackV1
+        covered_elements: Set[str] = set()
+        for sig in pack.roles.forbidden_signatures:
+            try:
+                sev = RuleSeverity(sig.severity)
+            except ValueError:
+                sev = RuleSeverity.ERROR
+            elems = [e.strip().lower() for e in sig.elements if e.strip()]
+            covered_elements.update(elems)
+            # If the signature specifies no replacement and groups elements where a legacy
+            # replacement exists, split element-specific replacement rules cleanly for repair.
+            if sig.replacement is None and any(e in legacy_replacements for e in elems):
+                rem_elems = [e for e in elems if e not in legacy_replacements]
+                if rem_elems or sig.patterns:
+                    ruleset.forbidden_signatures[sig.id] = ForbiddenSignature(
+                        id=sig.id,
+                        description=sig.description or f"Forbidden signature {sig.id} in {pack.id}",
+                        severity=sev,
+                        elements=rem_elems,
+                        patterns=[p.strip().lower() for p in sig.patterns if p.strip()],
+                        replacement=None,
+                        repair_action=sig.repair_action,
+                    )
+                for e in elems:
+                    if e in legacy_replacements:
+                        act, repl = legacy_replacements[e]
+                        sub_id = f"{sig.id}__{e}"
+                        ruleset.forbidden_signatures[sub_id] = ForbiddenSignature(
+                            id=sub_id,
+                            description=sig.description or f"Forbidden element '{e}' in {pack.id}",
+                            severity=sev,
+                            elements=[e],
+                            replacement=repl,
+                            repair_action=act,
+                        )
+            else:
+                ruleset.forbidden_signatures[sig.id] = ForbiddenSignature(
+                    id=sig.id,
+                    description=sig.description or f"Forbidden signature {sig.id} in {pack.id}",
+                    severity=sev,
+                    elements=elems,
+                    patterns=[p.strip().lower() for p in sig.patterns if p.strip()],
+                    replacement=sig.replacement,
+                    repair_action=sig.repair_action,
+                )
+
+        # 2. Pack-level forbidden_instruments & forbidden_drums not already covered
+        extra_forbidden = [
+            e.strip().lower()
+            for e in (*pack.roles.forbidden_instruments, *pack.roles.forbidden_drums)
+            if e.strip() and e.strip().lower() not in covered_elements
+        ]
+        if extra_forbidden:
+            # Separate items that have legacy replacement suggestions
+            plain_remove: List[str] = []
+            for elem in dict.fromkeys(extra_forbidden):
+                if elem in legacy_replacements:
+                    act, repl = legacy_replacements[elem]
+                    ruleset.forbidden_signatures[f"pack_forbidden_{elem}"] = ForbiddenSignature(
+                        id=f"pack_forbidden_{elem}",
+                        description=f"'{elem}' is forbidden in {pack.display_name}",
+                        severity=RuleSeverity.ERROR,
+                        elements=[elem],
+                        replacement=repl,
+                        repair_action=act,
+                    )
+                else:
+                    plain_remove.append(elem)
+            if plain_remove:
+                ruleset.forbidden_signatures["pack_forbidden_elements"] = ForbiddenSignature(
+                    id="pack_forbidden_elements",
+                    description=f"Forbidden instruments/drums for {pack.display_name}",
+                    severity=RuleSeverity.ERROR,
+                    elements=plain_remove,
+                    repair_action="remove",
+                )
+
+        # 3. Mandatory timelines -> PatternSpecs
+        for tl in pack.rhythm.timelines:
+            if tl.mandatory:
+                ptype = PatternType.BASS if tl.role == "bass" else PatternType.DRUM
+                ruleset.mandatory_patterns[tl.name] = PatternSpec(
+                    name=tl.name,
+                    type=ptype,
+                    description=f"Mandatory {pack.id} timeline '{tl.name}' ({tl.role})",
+                    beats=list(pack.rhythm.backbeat_beats),
+                    swing_percent=pack.rhythm.default_swing,
+                    density=pack.rhythm.hihat_density,
+                )
+
+        # 4. Mix targets -> MixRule
+        mt = pack.form.mix_targets
+        ruleset.mix_rules[f"{pack.id}_spectral"] = MixRule(
+            id=f"{pack.id}_spectral",
+            type=MixRuleType.SPECTRAL,
+            description=f"Spectral targets for {pack.display_name}",
+            allowed_fx=list(mt.allowed_fx),
+            forbidden_fx=list(mt.forbidden_fx),
+            max_brightness=float(mt.brightness_range[1]),
+            min_warmth=float(mt.warmth_range[0]),
+            max_sub_bass=float(mt.sub_bass_presence[1]),
+            min_dynamic_range_db=float(mt.min_dynamic_range_db),
+        )
+
+        ruleset.__post_init__()
+        return ruleset
+
+    def to_dict(self) -> Dict[str, Any]:
         return {
-            'genre': self.genre,
-            'version': self.version,
-            'mandatory_patterns': {k: v.to_dict() for k, v in self.mandatory_patterns.items()},
-            'forbidden_signatures': {k: v.to_dict() for k, v in self.forbidden_signatures.items()},
-            'mix_rules': {k: v.to_dict() for k, v in self.mix_rules.items()}
+            "genre": self.genre,
+            "version": self.version,
+            "mandatory_instruments": list(self.mandatory_instruments),
+            "mandatory_roles": list(self.mandatory_roles),
+            "requires_drums": self.requires_drums,
+            "mandatory_patterns": {k: v.to_dict() for k, v in self.mandatory_patterns.items()},
+            "forbidden_signatures": {k: v.to_dict() for k, v in self.forbidden_signatures.items()},
+            "mix_rules": {k: v.to_dict() for k, v in self.mix_rules.items()},
         }
 
 
@@ -311,11 +481,13 @@ class GenreRuleset:
 # VALIDATION RESULT DATA STRUCTURES
 # =============================================================================
 
+
 @dataclass
 class RuleViolation:
     """A single rule violation found during validation."""
+
     rule_id: str
-    rule_type: str  # "forbidden_signature", "missing_mandatory", "mix_rule"
+    rule_type: str  # "forbidden_signature", "missing_mandatory", "mix_rule", "unregistered_genre"
     severity: RuleSeverity
     message: str
     elements_involved: List[str]
@@ -326,51 +498,110 @@ class RuleViolation:
 @dataclass
 class ValidationResult:
     """Complete validation result for a generation request."""
+
     genre: str
     valid: bool
-    
+
     violations: List[RuleViolation] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     repairs_applied: List[Dict[str, Any]] = field(default_factory=list)
-    
-    # Breakdown
+
     forbidden_used: List[str] = field(default_factory=list)
     mandatory_missing: List[str] = field(default_factory=list)
     mix_violations: List[str] = field(default_factory=list)
-    
-    # For manifest logging
+
     rule_decisions: List[Dict[str, Any]] = field(default_factory=list)
-    
-    def to_dict(self) -> Dict:
+
+    # Slice 4 additions
+    genre_pack_resolved: bool = True
+    score_cap: float = 1.0
+    diagnostic_faults: List[DiagnosticFaultV1] = field(default_factory=list)
+
+    def compute_score(self) -> float:
+        """Compute bounded ``[0.0, score_cap]`` deterministic genre-rules score."""
+        score = 1.0
+        for violation in self.violations:
+            if violation.severity == RuleSeverity.ERROR:
+                score -= 0.40
+            elif violation.severity == RuleSeverity.WARNING:
+                score -= 0.10
+            else:
+                score -= 0.03
+        return round(max(0.0, min(self.score_cap, score)), 6)
+
+    def to_verifier_diagnostic(
+        self,
+        *,
+        composite_reward: Optional[float] = None,
+        plan_id: Optional[str] = None,
+    ) -> VerifierDiagnosticV1:
+        """Build a strict ``VerifierDiagnosticV1`` (``apollo_diag_v1``) payload."""
+        score = self.compute_score() if composite_reward is None else max(0.0, min(1.0, float(composite_reward)))
+        repair_hints = [
+            v.repair_suggestion
+            for v in self.violations
+            if v.repair_suggestion
+        ]
+        return VerifierDiagnosticV1(
+            genre_id=self.genre or "unknown",
+            genre_pack_resolved=self.genre_pack_resolved,
+            hard_gate_passed=self.valid and self.genre_pack_resolved,
+            composite_reward=round(score, 6),
+            hard_gates={
+                "genre_pack_resolved": self.genre_pack_resolved,
+                "zero_error_forbidden": not any(
+                    v.rule_type == "forbidden_signature" and v.severity == RuleSeverity.ERROR
+                    for v in self.violations
+                ),
+                "mandatory_instruments_present": not any(
+                    v.rule_type == "missing_mandatory" and v.severity == RuleSeverity.ERROR
+                    for v in self.violations
+                ),
+            },
+            metric_scores={"genre_rules": self.compute_score()},
+            raw_metrics={
+                "error_violations": float(sum(1 for v in self.violations if v.severity == RuleSeverity.ERROR)),
+                "warning_violations": float(sum(1 for v in self.violations if v.severity == RuleSeverity.WARNING)),
+                "mandatory_missing_count": float(len(self.mandatory_missing)),
+            },
+            faults=list(self.diagnostic_faults),
+            repair_hints=repair_hints,
+            plan_id=plan_id,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
         return {
-            'genre': self.genre,
-            'valid': self.valid,
-            'violations': [
+            "genre": self.genre,
+            "valid": self.valid,
+            "genre_pack_resolved": self.genre_pack_resolved,
+            "score_cap": self.score_cap,
+            "violations": [
                 {
-                    'rule_id': v.rule_id,
-                    'rule_type': v.rule_type,
-                    'severity': v.severity.value,
-                    'message': v.message,
-                    'elements': v.elements_involved,
-                    'repair': v.repair_suggestion,
-                    'auto_repaired': v.auto_repaired
+                    "rule_id": v.rule_id,
+                    "rule_type": v.rule_type,
+                    "severity": v.severity.value,
+                    "message": v.message,
+                    "elements": v.elements_involved,
+                    "repair": v.repair_suggestion,
+                    "auto_repaired": v.auto_repaired,
                 }
                 for v in self.violations
             ],
-            'warnings': self.warnings,
-            'repairs_applied': self.repairs_applied,
-            'forbidden_used': self.forbidden_used,
-            'mandatory_missing': self.mandatory_missing,
-            'mix_violations': self.mix_violations,
-            'rule_decisions': self.rule_decisions
+            "warnings": self.warnings,
+            "repairs_applied": self.repairs_applied,
+            "forbidden_used": self.forbidden_used,
+            "mandatory_missing": self.mandatory_missing,
+            "mix_violations": self.mix_violations,
+            "rule_decisions": self.rule_decisions,
+            "diagnostic_faults": [f.model_dump(mode="json") for f in self.diagnostic_faults],
         }
 
 
 # =============================================================================
-# DEFAULT GENRE RULES (Built-in)
+# LEGACY DEFAULT GENRE RULES (Retained for backwards compatibility & repair hints)
 # =============================================================================
 
-DEFAULT_GENRE_RULES: Dict[str, Dict] = {
+DEFAULT_GENRE_RULES: Dict[str, Dict[str, Any]] = {
     "trap": {
         "version": "1.0.0",
         "mandatory_patterns": {
@@ -379,19 +610,19 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "description": "Snare on beat 3 (half-time feel)",
                 "beats": [3.0],
                 "velocity_range": [90, 127],
-                "section_types": ["verse", "chorus", "drop"]
+                "section_types": ["verse", "chorus", "drop"],
             },
             "trap_808_presence": {
                 "type": "bass",
                 "description": "808 bass must be present",
-                "density": "sustain"
+                "density": "sustain",
             },
             "trap_hihat_16th": {
                 "type": "drum",
                 "description": "Dense 16th note hi-hats",
                 "density": "16th",
-                "section_types": ["verse", "chorus", "drop"]
-            }
+                "section_types": ["verse", "chorus", "drop"],
+            },
         },
         "forbidden_signatures": {
             "no_boom_bap_swing": {
@@ -399,7 +630,7 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "severity": "warning",
                 "patterns": ["boom_bap_swing"],
                 "replacement": "straight_16th",
-                "repair_action": "replace"
+                "repair_action": "replace",
             }
         },
         "mix_rules": {
@@ -407,17 +638,16 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "type": "spectral",
                 "description": "Strong sub-bass presence required",
                 "max_sub_bass": 1.0,
-                "min_warmth": 0.3
+                "min_warmth": 0.3,
             },
             "trap_allow_softclip": {
                 "type": "dynamics",
                 "description": "Soft clipping allowed on master",
                 "allowed_fx": ["soft_clip", "saturation"],
-                "allow_hard_clip": False
-            }
-        }
+                "allow_hard_clip": False,
+            },
+        },
     },
-    
     "trap_soul": {
         "version": "1.0.0",
         "mandatory_patterns": {
@@ -425,12 +655,12 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "type": "drum",
                 "description": "Clean 8th note hi-hats, not dense 16ths",
                 "density": "8th",
-                "swing_percent": 0.08
+                "swing_percent": 0.08,
             },
             "trapsoul_rhodes_chords": {
                 "type": "melodic",
-                "description": "Rhodes or piano chords for warmth"
-            }
+                "description": "Rhodes or piano chords for warmth",
+            },
         },
         "forbidden_signatures": {
             "no_trap_hihat_rolls": {
@@ -439,26 +669,25 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "elements": ["hihat_roll", "hihat_triplet_roll"],
                 "patterns": ["trap_hihat_16th"],
                 "replacement": "standard_8th_hihat",
-                "repair_action": "replace"
+                "repair_action": "replace",
             },
             "no_aggressive_808": {
                 "description": "Distorted 808s too harsh for trap soul",
                 "severity": "warning",
                 "elements": ["808_distorted", "808_aggressive"],
                 "replacement": "808_clean",
-                "repair_action": "replace"
-            }
+                "repair_action": "replace",
+            },
         },
         "mix_rules": {
             "trapsoul_warmth": {
                 "type": "spectral",
                 "description": "Warm, smooth character required",
                 "min_warmth": 0.6,
-                "max_brightness": 0.6
+                "max_brightness": 0.6,
             }
-        }
+        },
     },
-    
     "boom_bap": {
         "version": "1.0.0",
         "mandatory_patterns": {
@@ -466,19 +695,19 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "type": "drum",
                 "description": "Classic boom bap kick pattern",
                 "beats": [1.0, 2.5, 3.0],
-                "swing_percent": 0.10
+                "swing_percent": 0.10,
             },
             "boom_bap_snare_backbeat": {
-                "type": "drum", 
+                "type": "drum",
                 "description": "Snare on 2 and 4 (backbeat)",
                 "beats": [2.0, 4.0],
-                "velocity_range": [85, 110]
+                "velocity_range": [85, 110],
             },
             "boom_bap_mpc_swing": {
                 "type": "rhythmic",
                 "description": "MPC-style swing feel",
-                "swing_percent": 0.10
-            }
+                "swing_percent": 0.10,
+            },
         },
         "forbidden_signatures": {
             "no_808_glide": {
@@ -486,40 +715,39 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "severity": "error",
                 "elements": ["808_glide", "808_slide", "808_portamento"],
                 "replacement": "bass_staccato",
-                "repair_action": "replace"
+                "repair_action": "replace",
             },
             "no_trap_hihat_rolls": {
                 "description": "Dense trap rolls break the classic feel",
                 "severity": "error",
                 "elements": ["hihat_roll", "hihat_triplet_roll"],
                 "patterns": ["trap_hihat_16th"],
-                "repair_action": "remove"
+                "repair_action": "remove",
             },
             "no_half_time_snare": {
                 "description": "Boom bap uses full backbeat, not half-time",
                 "severity": "warning",
                 "patterns": ["half_time_snare"],
                 "replacement": "backbeat_snare",
-                "repair_action": "replace"
-            }
+                "repair_action": "replace",
+            },
         },
         "mix_rules": {
             "boom_bap_warmth": {
                 "type": "spectral",
                 "description": "Warm, vinyl character",
                 "min_warmth": 0.65,
-                "max_brightness": 0.55
+                "max_brightness": 0.55,
             },
             "boom_bap_dynamics": {
                 "type": "dynamics",
                 "description": "SP-1200 style compression, not modern brickwall",
                 "forbidden_fx": ["brickwall_limiter", "multiband_limit"],
                 "allowed_fx": ["tape_saturation", "sp1200_crunch", "light_compression"],
-                "min_dynamic_range_db": 6.0
-            }
-        }
+                "min_dynamic_range_db": 6.0,
+            },
+        },
     },
-    
     "g_funk": {
         "version": "1.0.0",
         "mandatory_patterns": {
@@ -527,16 +755,16 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "type": "drum",
                 "description": "Swung 8th note hi-hats",
                 "density": "8th",
-                "swing_percent": 0.15
+                "swing_percent": 0.15,
             },
             "gfunk_synth_lead": {
                 "type": "melodic",
-                "description": "Portamento synth lead characteristic of G-Funk"
+                "description": "Portamento synth lead characteristic of G-Funk",
             },
             "gfunk_funk_bass": {
                 "type": "bass",
-                "description": "Funk-style bass (not 808)"
-            }
+                "description": "Funk-style bass (not 808)",
+            },
         },
         "forbidden_signatures": {
             "no_trap_hihat_rolls": {
@@ -544,50 +772,49 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "severity": "error",
                 "elements": ["hihat_roll", "hihat_triplet_roll"],
                 "patterns": ["trap_hihat_16th"],
-                "repair_action": "remove"
+                "repair_action": "remove",
             },
             "no_distorted_808": {
                 "description": "Distorted 808s not authentic G-Funk",
                 "severity": "error",
                 "elements": ["808_distorted", "808_aggressive", "808_trap"],
                 "replacement": "clean_sine_bass",
-                "repair_action": "replace"
+                "repair_action": "replace",
             },
             "no_trap_snare": {
                 "description": "Trap snares don't fit G-Funk aesthetic",
                 "severity": "warning",
                 "elements": ["trap_snare", "snap_snare"],
                 "replacement": "funk_snare",
-                "repair_action": "replace"
-            }
+                "repair_action": "replace",
+            },
         },
         "mix_rules": {
             "gfunk_warmth": {
                 "type": "spectral",
                 "description": "Warm, vintage character",
                 "min_warmth": 0.7,
-                "max_brightness": 0.65
+                "max_brightness": 0.65,
             },
             "gfunk_stereo": {
                 "type": "stereo",
                 "description": "Wide stereo image for synths",
-                "allowed_fx": ["stereo_width", "phaser", "chorus"]
-            }
-        }
+                "allowed_fx": ["stereo_width", "phaser", "chorus"],
+            },
+        },
     },
-    
     "lofi": {
         "version": "1.0.0",
         "mandatory_patterns": {
             "lofi_swing": {
                 "type": "rhythmic",
                 "description": "Lazy swing feel",
-                "swing_percent": 0.12
+                "swing_percent": 0.12,
             },
             "lofi_dusty_texture": {
                 "type": "texture",
-                "description": "Vinyl crackle or tape noise required"
-            }
+                "description": "Vinyl crackle or tape noise required",
+            },
         },
         "forbidden_signatures": {
             "no_trap_elements": {
@@ -595,15 +822,15 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "severity": "error",
                 "elements": ["hihat_roll", "hihat_triplet_roll", "trap_snare"],
                 "patterns": ["trap_hihat_16th"],
-                "repair_action": "remove"
+                "repair_action": "remove",
             },
             "no_bright_synths": {
                 "description": "Bright/harsh synths don't fit lo-fi aesthetic",
                 "severity": "warning",
                 "elements": ["synth_lead_bright", "supersaw"],
                 "replacement": "rhodes",
-                "repair_action": "replace"
-            }
+                "repair_action": "replace",
+            },
         },
         "mix_rules": {
             "lofi_no_brickwall": {
@@ -611,17 +838,16 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "description": "No harsh limiting - preserve dynamics",
                 "forbidden_fx": ["brickwall_limiter", "multiband_limit"],
                 "allowed_fx": ["tape_saturation", "light_compression", "vinyl_crackle"],
-                "min_dynamic_range_db": 8.0
+                "min_dynamic_range_db": 8.0,
             },
             "lofi_character": {
                 "type": "spectral",
                 "description": "Warm, dark, filtered character",
                 "min_warmth": 0.8,
-                "max_brightness": 0.4
-            }
-        }
+                "max_brightness": 0.4,
+            },
+        },
     },
-    
     "house": {
         "version": "1.0.0",
         "mandatory_patterns": {
@@ -629,83 +855,81 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "type": "drum",
                 "description": "4-on-the-floor kick pattern",
                 "beats": [1.0, 2.0, 3.0, 4.0],
-                "velocity_range": [100, 120]
+                "velocity_range": [100, 120],
             },
             "house_offbeat_hihat": {
                 "type": "drum",
                 "description": "Hi-hats on offbeats",
                 "beats": [1.5, 2.5, 3.5, 4.5],
-                "density": "8th_offbeat"
+                "density": "8th_offbeat",
             },
             "house_clap_backbeat": {
                 "type": "drum",
                 "description": "Clap on 2 and 4",
-                "beats": [2.0, 4.0]
-            }
+                "beats": [2.0, 4.0],
+            },
         },
         "forbidden_signatures": {
             "no_trap_elements": {
                 "description": "Trap elements break the 4/4 groove",
                 "severity": "error",
                 "elements": ["808_trap", "trap_snare", "hihat_roll"],
-                "repair_action": "remove"
+                "repair_action": "remove",
             },
             "no_half_time": {
                 "description": "Half-time feel breaks house energy",
                 "severity": "error",
                 "patterns": ["half_time_snare", "trap_half_time"],
-                "repair_action": "remove"
-            }
+                "repair_action": "remove",
+            },
         },
         "mix_rules": {
             "house_sidechain": {
                 "type": "dynamics",
                 "description": "Sidechain compression for pumping effect",
-                "allowed_fx": ["sidechain_duck", "sidechain_compression"]
+                "allowed_fx": ["sidechain_duck", "sidechain_compression"],
             },
             "house_brightness": {
                 "type": "spectral",
                 "description": "Bright, energetic character",
-                "max_brightness": 0.8
-            }
-        }
+                "max_brightness": 0.8,
+            },
+        },
     },
-    
     "drill": {
         "version": "1.0.0",
         "mandatory_patterns": {
             "drill_808_slides": {
                 "type": "bass",
-                "description": "808 slides are characteristic of drill"
+                "description": "808 slides are characteristic of drill",
             },
             "drill_half_time_snare": {
                 "type": "drum",
                 "description": "Half-time snare pattern",
-                "beats": [3.0]
-            }
+                "beats": [3.0],
+            },
         },
         "forbidden_signatures": {},
         "mix_rules": {
             "drill_sub_bass": {
                 "type": "spectral",
                 "description": "Heavy sub-bass presence",
-                "max_sub_bass": 1.0
+                "max_sub_bass": 1.0,
             },
             "drill_dark": {
                 "type": "spectral",
                 "description": "Dark, aggressive character",
-                "max_brightness": 0.5
-            }
-        }
+                "max_brightness": 0.5,
+            },
+        },
     },
-    
     "rnb": {
         "version": "1.0.0",
         "mandatory_patterns": {
             "rnb_smooth_groove": {
                 "type": "rhythmic",
                 "description": "Smooth, laid-back groove",
-                "swing_percent": 0.08
+                "swing_percent": 0.08,
             }
         },
         "forbidden_signatures": {
@@ -713,66 +937,64 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "description": "Dense hi-hat patterns break the smooth vibe",
                 "severity": "warning",
                 "patterns": ["trap_hihat_16th"],
-                "repair_action": "remove"
+                "repair_action": "remove",
             },
             "no_distorted_808": {
                 "description": "Distorted bass too harsh for R&B",
                 "severity": "warning",
                 "elements": ["808_distorted"],
                 "replacement": "clean_bass",
-                "repair_action": "replace"
-            }
+                "repair_action": "replace",
+            },
         },
         "mix_rules": {
             "rnb_warmth": {
                 "type": "spectral",
                 "description": "Warm, smooth character",
-                "min_warmth": 0.75
+                "min_warmth": 0.75,
             }
-        }
+        },
     },
-    
     "ethiopian_traditional": {
         "version": "1.0.0",
         "mandatory_patterns": {
             "ethiopian_kebero": {
                 "type": "drum",
-                "description": "Kebero drum patterns required"
+                "description": "Kebero drum patterns required",
             },
             "ethiopian_pentatonic": {
                 "type": "harmonic",
-                "description": "Ethiopian pentatonic modes (tizita, bati, etc.)"
-            }
+                "description": "Ethiopian pentatonic modes (tizita, bati, etc.)",
+            },
         },
         "forbidden_signatures": {
             "no_808": {
                 "description": "808 bass not authentic for traditional Ethiopian",
                 "severity": "error",
                 "elements": ["808", "808_distorted", "808_clean"],
-                "repair_action": "remove"
+                "repair_action": "remove",
             },
             "no_synth_leads": {
                 "description": "Modern synth leads break traditional feel",
                 "severity": "warning",
                 "elements": ["synth_lead", "synth_lead_bright"],
-                "repair_action": "remove"
-            }
+                "repair_action": "remove",
+            },
         },
         "mix_rules": {
             "ethiopian_natural": {
                 "type": "spectral",
                 "description": "Natural, acoustic character",
-                "min_warmth": 0.7
+                "min_warmth": 0.7,
             }
-        }
+        },
     },
-    
     "eskista": {
         "version": "1.0.0",
         "mandatory_patterns": {
             "eskista_pulse": {
                 "type": "rhythmic",
-                "description": "Characteristic eskista dance rhythm"
+                "description": "Characteristic eskista dance rhythm",
             }
         },
         "forbidden_signatures": {
@@ -780,11 +1002,11 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
                 "description": "808 not authentic for eskista",
                 "severity": "error",
                 "elements": ["808", "808_distorted"],
-                "repair_action": "remove"
+                "repair_action": "remove",
             }
         },
-        "mix_rules": {}
-    }
+        "mix_rules": {},
+    },
 }
 
 
@@ -792,283 +1014,394 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
 # GENRE RULES ENGINE
 # =============================================================================
 
+
 class GenreRulesEngine:
-    """
-    Engine for validating and enforcing genre-specific rules.
-    
-    This extends the existing genres.json with enforced constraints
-    that prevent genre-breaking artifacts during generation.
-    
-    Usage:
-        engine = GenreRulesEngine()
-        
-        # Validate elements before generation
-        result = engine.validate_elements("trap", ["808", "kick"], ["hihat"])
-        
-        # Get mandatory patterns for a genre
-        patterns = engine.get_mandatory_patterns("boom_bap")
-        
-        # Auto-repair violations
-        repaired = engine.repair_violations("g_funk", ["808_distorted", "synth"])
-    """
-    
-    def __init__(self, rules_path: Optional[Path] = None):
-        """
-        Initialize Genre Rules Engine.
-        
-        Args:
-            rules_path: Optional path to custom rules JSON file.
-                       Falls back to built-in defaults if not provided.
-        """
+    """Engine for validating and enforcing ``GenrePack v1`` + legacy genre rules."""
+
+    def __init__(
+        self,
+        rules_path: Optional[Path] = None,
+        *,
+        search_dirs: Optional[Sequence[Path]] = None,
+    ) -> None:
         self._rules_path = rules_path
-        self._rulesets: Dict[str, GenreRuleset] = {}
+        self._search_dirs = search_dirs
+        self._custom_rulesets: Dict[str, GenreRuleset] = {}
+        self._legacy_rulesets: Dict[str, GenreRuleset] = {}
+        self._pack_cache: Dict[str, GenreRuleset] = {}
         self._load_rules()
-    
+
     def _load_rules(self) -> None:
-        """Load rules from file or use built-in defaults."""
-        rules_data = DEFAULT_GENRE_RULES.copy()
-        
-        # Try to load custom rules file if provided
+        """Load built-in legacy defaults and optional custom JSON rules."""
+        for genre, data in DEFAULT_GENRE_RULES.items():
+            self._legacy_rulesets[genre] = GenreRuleset.from_dict(genre, data)
+
         if self._rules_path and self._rules_path.exists():
             try:
-                with open(self._rules_path, 'r', encoding='utf-8') as f:
+                with open(self._rules_path, "r", encoding="utf-8") as f:
                     custom_rules = json.load(f)
-                    
-                # Merge custom rules (custom takes precedence)
                 for genre, data in custom_rules.get("genres", {}).items():
-                    rules_data[genre] = data
-                    
-                logger.info(f"Loaded custom genre rules from {self._rules_path}")
+                    self._custom_rulesets[normalize_genre_key(genre)] = GenreRuleset.from_dict(genre, data)
+                logger.info("Loaded custom genre rules from %s", self._rules_path)
             except Exception as e:
-                logger.warning(f"Failed to load custom rules: {e}")
-        
-        # Parse all rulesets
-        for genre, data in rules_data.items():
-            self._rulesets[genre] = GenreRuleset.from_dict(genre, data)
-    
+                logger.warning("Failed to load custom rules: %s", e)
+
+    def _resolve_pack(self, genre: str) -> Optional[GenrePackV1]:
+        norm = normalize_genre_key(genre)
+        if not norm:
+            return None
+        try:
+            return resolve_genre_pack(norm, search_dirs=self._search_dirs)
+        except Exception as exc:
+            logger.debug("GenrePack resolution failed for %r: %s", genre, exc)
+            return None
+
+    def _resolve_ruleset(
+        self,
+        genre: str,
+        *,
+        genre_pack: Optional[GenrePackV1] = None,
+    ) -> Tuple[Optional[GenreRuleset], bool]:
+        """Resolve ``(ruleset, is_registered_pack)`` for *genre*."""
+        norm = normalize_genre_key(genre)
+        if not norm:
+            return (None, False)
+
+        if norm in self._custom_rulesets:
+            return (self._custom_rulesets[norm], True)
+
+        pack = genre_pack if genre_pack is not None else self._resolve_pack(norm)
+        if pack is not None:
+            cache_key = f"{pack.id}@{pack.version}"
+            if cache_key not in self._pack_cache:
+                legacy = DEFAULT_GENRE_RULES.get(pack.id) or DEFAULT_GENRE_RULES.get(norm)
+                self._pack_cache[cache_key] = GenreRuleset.from_genre_pack(
+                    pack,
+                    legacy_defaults=legacy,
+                )
+            return (self._pack_cache[cache_key], True)
+
+        # Fallback to legacy ruleset ONLY if explicitly present in DEFAULT_GENRE_RULES
+        if norm in self._legacy_rulesets:
+            return (self._legacy_rulesets[norm], True)
+
+        return (None, False)
+
     # =========================================================================
     # PUBLIC API - Validation
     # =========================================================================
-    
+
     def validate_elements(
         self,
         genre: str,
         instruments: List[str],
         drum_elements: List[str],
-        patterns_used: Optional[List[str]] = None
+        patterns_used: Optional[List[str]] = None,
+        *,
+        genre_pack: Optional[GenrePackV1] = None,
+        roles_present: Optional[Sequence[str]] = None,
     ) -> ValidationResult:
+        """Validate instrument and drum choices against ``GenrePack v1`` rules.
+
+        Closes Loophole #1:
+        - Unregistered / unknown genres set ``genre_pack_resolved=False`` and
+          ``score_cap=0.50`` with a structured ``DiagnosticFaultV1`` fault.
+        - Missing ``mandatory_instruments`` emit ``RuleSeverity.ERROR`` and set
+          ``valid=False`` (hard-gate failure), with structured ``DiagnosticFaultV1``.
         """
-        Validate instrument and drum choices against genre rules.
-        
-        Args:
-            genre: Genre identifier
-            instruments: List of instrument names
-            drum_elements: List of drum element names
-            patterns_used: Optional list of pattern types used
-            
-        Returns:
-            ValidationResult with violations, warnings, and repair suggestions
-        """
-        result = ValidationResult(genre=genre, valid=True)
-        
-        ruleset = self._rulesets.get(genre)
-        if not ruleset:
-            # No rules for this genre - allow everything (fallback behavior)
-            result.rule_decisions.append({
-                "type": "no_rules",
-                "message": f"No rules defined for genre '{genre}', using defaults"
-            })
+        norm_genre = normalize_genre_key(genre) or str(genre or "").strip().lower()
+        result = ValidationResult(genre=norm_genre or "unknown", valid=True)
+
+        ruleset, resolved = self._resolve_ruleset(genre, genre_pack=genre_pack)
+        if not resolved or ruleset is None:
+            result.genre_pack_resolved = False
+            result.score_cap = UNKNOWN_GENRE_SCORE_CAP
+            msg = f"Unregistered/unknown genre '{genre}': capped at {UNKNOWN_GENRE_SCORE_CAP:.2f} (no GenrePack v1 found)"
+            result.warnings.append(msg)
+            result.rule_decisions.append({"type": "unregistered_genre", "genre": genre, "score_cap": UNKNOWN_GENRE_SCORE_CAP})
+            result.diagnostic_faults.append(
+                DiagnosticFaultV1(
+                    gate_id="genre_pack_unregistered",
+                    severity="warning",
+                    message=msg,
+                    metric_name="genre_rules",
+                    measured_value=UNKNOWN_GENRE_SCORE_CAP,
+                    expected_range=(0.50, 1.0),
+                    suggested_repair_tool="resolve_genre_pack",
+                    repair_params={"genre": str(genre)},
+                )
+            )
             return result
-        
-        all_elements = set(instruments + drum_elements)
-        patterns = set(patterns_used or [])
-        
-        # Check forbidden signatures
+
+        result.genre = ruleset.genre
+        result.genre_pack_resolved = True
+
+        norm_instruments = [str(x).strip().lower() for x in instruments if str(x).strip()]
+        norm_drums = [str(x).strip().lower() for x in drum_elements if str(x).strip()]
+        norm_patterns = {str(x).strip().lower() for x in (patterns_used or []) if str(x).strip()}
+        all_elements = set(norm_instruments + norm_drums)
+
+        # 1. Check forbidden signatures
         for sig_id, signature in ruleset.forbidden_signatures.items():
-            violation = self._check_forbidden_signature(signature, all_elements, patterns)
+            violation = self._check_forbidden_signature(signature, all_elements, norm_patterns)
             if violation:
                 result.violations.append(violation)
                 result.forbidden_used.extend(violation.elements_involved)
-                
+
                 if violation.severity == RuleSeverity.ERROR:
                     result.valid = False
-                    
-                result.rule_decisions.append({
-                    "type": "forbidden_violation",
-                    "rule_id": sig_id,
-                    "elements": violation.elements_involved,
-                    "repair": violation.repair_suggestion
-                })
-        
-        # Check mandatory patterns
-        for pattern_name, pattern in ruleset.mandatory_patterns.items():
-            if not self._is_pattern_satisfied(pattern, all_elements, patterns):
-                violation = RuleViolation(
-                    rule_id=pattern_name,
-                    rule_type="missing_mandatory",
-                    severity=RuleSeverity.WARNING,
-                    message=f"Missing mandatory pattern: {pattern.description}",
-                    elements_involved=[pattern_name],
-                    repair_suggestion=f"Add {pattern.type.value} pattern: {pattern_name}"
+
+                sev_lit: DiagnosticSeverityLiteral = (
+                    "error"
+                    if violation.severity == RuleSeverity.ERROR
+                    else ("warning" if violation.severity == RuleSeverity.WARNING else "info")
                 )
-                result.violations.append(violation)
-                result.mandatory_missing.append(pattern_name)
-                
-                result.rule_decisions.append({
-                    "type": "mandatory_missing",
-                    "pattern": pattern_name,
-                    "description": pattern.description
-                })
-        
+                result.diagnostic_faults.append(
+                    DiagnosticFaultV1(
+                        gate_id=f"forbidden_{sig_id}",
+                        severity=sev_lit,
+                        message=violation.message or f"Forbidden element(s) {violation.elements_involved} in {ruleset.genre}",
+                        metric_name="forbidden_signatures",
+                        suggested_repair_tool="author_score_plan",
+                        repair_params={
+                            "action": signature.repair_action,
+                            "elements": violation.elements_involved,
+                            "replacement": signature.replacement,
+                            "genre": ruleset.genre,
+                        },
+                    )
+                )
+                result.rule_decisions.append(
+                    {
+                        "type": "forbidden_violation",
+                        "rule_id": sig_id,
+                        "elements": violation.elements_involved,
+                        "repair": violation.repair_suggestion,
+                    }
+                )
+
+        # 2. Check GenrePack mandatory_instruments -> ERROR hard-gate failure!
+        if ruleset.mandatory_instruments and ruleset.require_mandatory_instruments:
+            for req in ruleset.mandatory_instruments:
+                if not self._is_mandatory_instrument_satisfied(
+                    req,
+                    all_elements=all_elements,
+                    patterns=norm_patterns,
+                    ruleset=ruleset,
+                ):
+                    role_guess = _INSTRUMENT_TO_ROLE.get(req)
+                    msg = f"Missing mandatory instrument '{req}' for genre '{ruleset.genre}'"
+                    violation = RuleViolation(
+                        rule_id=f"missing_mandatory_{req}",
+                        rule_type="missing_mandatory",
+                        severity=RuleSeverity.ERROR,
+                        message=msg,
+                        elements_involved=[req],
+                        repair_suggestion=f"Add mandatory instrument '{req}' for {ruleset.genre}",
+                    )
+                    result.violations.append(violation)
+                    result.mandatory_missing.append(req)
+                    result.valid = False
+
+                    result.diagnostic_faults.append(
+                        DiagnosticFaultV1(
+                            gate_id="missing_mandatory_instrument",
+                            severity="error",
+                            message=msg,
+                            track_role=role_guess,
+                            metric_name="mandatory_instruments",
+                            suggested_repair_tool="author_score_plan",
+                            repair_params={
+                                "add_instrument": req,
+                                "role": role_guess,
+                                "genre": ruleset.genre,
+                            },
+                        )
+                    )
+                    result.rule_decisions.append(
+                        {
+                            "type": "mandatory_instrument_missing",
+                            "instrument": req,
+                            "severity": "error",
+                        }
+                    )
+
+        # 3. Check drums required if genre requires drums and no drum element/role present
+        if ruleset.requires_drums:
+            has_drum = bool(norm_drums) or bool(
+                all_elements.intersection({"drums", "drum_kit", "acoustic_drums", "kit", "kick", "snare", "hihat", "kebero", "shaker", "clap", "rim"})
+            ) or (roles_present is not None and "drums" in {r.lower() for r in roles_present})
+            if not has_drum and not any(v.rule_type == "missing_mandatory" for v in result.violations):
+                msg = f"Drum-requiring genre '{ruleset.genre}' is missing percussion/drums"
+                result.violations.append(
+                    RuleViolation(
+                        rule_id="missing_mandatory_drums",
+                        rule_type="missing_mandatory",
+                        severity=RuleSeverity.ERROR,
+                        message=msg,
+                        elements_involved=["drums"],
+                        repair_suggestion=f"Add drums track for {ruleset.genre}",
+                    )
+                )
+                result.mandatory_missing.append("drums")
+                result.valid = False
+                result.diagnostic_faults.append(
+                    DiagnosticFaultV1(
+                        gate_id="missing_mandatory_drums",
+                        severity="error",
+                        message=msg,
+                        track_role="drums",
+                        metric_name="requires_drums",
+                        suggested_repair_tool="author_score_plan",
+                        repair_params={"add_role": "drums", "genre": ruleset.genre},
+                    )
+                )
+
+        # 4. Check legacy/timeline mandatory patterns (only when no pack mandatory_instruments defined)
+        if not ruleset.mandatory_instruments:
+            for pattern_name, pattern in ruleset.mandatory_patterns.items():
+                if not self._is_pattern_satisfied(pattern, all_elements, norm_patterns):
+                    violation = RuleViolation(
+                        rule_id=pattern_name,
+                        rule_type="missing_mandatory",
+                        severity=RuleSeverity.ERROR if ruleset.require_mandatory_instruments else RuleSeverity.WARNING,
+                        message=f"Missing mandatory pattern: {pattern.description}",
+                        elements_involved=[pattern_name],
+                        repair_suggestion=f"Add {pattern.type.value} pattern: {pattern_name}",
+                    )
+                    result.violations.append(violation)
+                    result.mandatory_missing.append(pattern_name)
+                    if violation.severity == RuleSeverity.ERROR:
+                        result.valid = False
+                    result.diagnostic_faults.append(
+                        DiagnosticFaultV1(
+                            gate_id="missing_mandatory_pattern",
+                            severity="error" if violation.severity == RuleSeverity.ERROR else "warning",
+                            message=violation.message,
+                            metric_name="mandatory_patterns",
+                            suggested_repair_tool="author_score_plan",
+                            repair_params={"add_pattern": pattern_name, "genre": ruleset.genre},
+                        )
+                    )
+
         return result
-    
+
     def validate_mix_settings(
         self,
         genre: str,
         fx_chain: List[str],
-        spectral_profile: Optional[Dict[str, float]] = None
+        spectral_profile: Optional[Dict[str, float]] = None,
     ) -> ValidationResult:
-        """
-        Validate mix/FX settings against genre mix rules.
-        
-        Args:
-            genre: Genre identifier
-            fx_chain: List of FX in the chain
-            spectral_profile: Optional spectral characteristics
-            
-        Returns:
-            ValidationResult for mix-specific rules
-        """
+        """Validate mix/FX settings against genre mix rules."""
         result = ValidationResult(genre=genre, valid=True)
-        
-        ruleset = self._rulesets.get(genre)
-        if not ruleset:
+
+        ruleset, resolved = self._resolve_ruleset(genre)
+        if not resolved or not ruleset:
+            result.genre_pack_resolved = False
+            result.score_cap = UNKNOWN_GENRE_SCORE_CAP
             return result
-        
-        fx_set = set(fx_chain)
-        
+
+        fx_set = {x.strip().lower() for x in fx_chain}
+
         for rule_id, rule in ruleset.mix_rules.items():
-            # Check forbidden FX
-            forbidden_used = fx_set.intersection(rule.forbidden_fx)
+            forbidden_used = fx_set.intersection(x.lower() for x in rule.forbidden_fx)
             if forbidden_used:
                 violation = RuleViolation(
                     rule_id=rule_id,
                     rule_type="mix_rule",
                     severity=RuleSeverity.WARNING,
-                    message=f"FX '{', '.join(forbidden_used)}' not recommended for {genre}",
-                    elements_involved=list(forbidden_used),
-                    repair_suggestion=f"Consider using: {', '.join(rule.allowed_fx)}"
+                    message=f"FX '{', '.join(sorted(forbidden_used))}' not recommended for {ruleset.genre}",
+                    elements_involved=sorted(forbidden_used),
+                    repair_suggestion=f"Consider using: {', '.join(rule.allowed_fx)}",
                 )
                 result.violations.append(violation)
                 result.mix_violations.append(rule_id)
-            
-            # Check spectral constraints
+
             if spectral_profile and rule.type == MixRuleType.SPECTRAL:
-                brightness = spectral_profile.get('brightness', 0.5)
-                warmth = spectral_profile.get('warmth', 0.5)
-                
+                brightness = spectral_profile.get("brightness", 0.5)
+                warmth = spectral_profile.get("warmth", 0.5)
+
                 if brightness > rule.max_brightness:
                     result.warnings.append(
-                        f"Brightness ({brightness:.2f}) exceeds recommended max ({rule.max_brightness:.2f}) for {genre}"
+                        f"Brightness ({brightness:.2f}) exceeds recommended max ({rule.max_brightness:.2f}) for {ruleset.genre}"
                     )
-                
                 if warmth < rule.min_warmth:
                     result.warnings.append(
-                        f"Warmth ({warmth:.2f}) below recommended min ({rule.min_warmth:.2f}) for {genre}"
+                        f"Warmth ({warmth:.2f}) below recommended min ({rule.min_warmth:.2f}) for {ruleset.genre}"
                     )
-        
+
         return result
-    
+
     # =========================================================================
     # PUBLIC API - Pattern Queries
     # =========================================================================
-    
+
     def get_mandatory_patterns(self, genre: str) -> List[PatternSpec]:
-        """Get all mandatory patterns for a genre."""
-        ruleset = self._rulesets.get(genre)
+        ruleset, _ = self._resolve_ruleset(genre)
         if not ruleset:
             return []
         return list(ruleset.mandatory_patterns.values())
-    
+
     def get_forbidden_elements(self, genre: str) -> Set[str]:
-        """Get all forbidden elements for a genre."""
-        ruleset = self._rulesets.get(genre)
+        ruleset, _ = self._resolve_ruleset(genre)
         if not ruleset:
             return set()
         return ruleset._forbidden_elements.copy()
-    
+
     def get_forbidden_signatures(self, genre: str) -> List[ForbiddenSignature]:
-        """Get all forbidden signature rules for a genre."""
-        ruleset = self._rulesets.get(genre)
+        ruleset, _ = self._resolve_ruleset(genre)
         if not ruleset:
             return []
         return list(ruleset.forbidden_signatures.values())
-    
+
     def get_mix_rules(self, genre: str) -> List[MixRule]:
-        """Get all mix rules for a genre."""
-        ruleset = self._rulesets.get(genre)
+        ruleset, _ = self._resolve_ruleset(genre)
         if not ruleset:
             return []
         return list(ruleset.mix_rules.values())
-    
+
     def is_element_forbidden(self, genre: str, element: str) -> Tuple[bool, Optional[str]]:
-        """
-        Check if a specific element is forbidden.
-        
-        Returns:
-            Tuple of (is_forbidden, replacement_suggestion)
-        """
-        ruleset = self._rulesets.get(genre)
+        ruleset, _ = self._resolve_ruleset(genre)
         if not ruleset:
             return (False, None)
-        
+        needle = element.strip().lower()
         for signature in ruleset.forbidden_signatures.values():
-            if element in signature.elements:
+            if needle in (e.lower() for e in signature.elements):
                 return (True, signature.replacement)
-        
         return (False, None)
-    
+
     # =========================================================================
     # PUBLIC API - Auto-Repair
     # =========================================================================
-    
+
     def repair_violations(
         self,
         genre: str,
         elements: List[str],
-        auto_repair: bool = True
+        auto_repair: bool = True,
     ) -> Tuple[List[str], List[Dict[str, Any]]]:
-        """
-        Auto-repair elements that violate genre rules.
-        
-        Args:
-            genre: Genre identifier
-            elements: List of elements to check/repair
-            auto_repair: If True, apply repairs; if False, only report
-            
-        Returns:
-            Tuple of (repaired_elements, repair_log)
-        """
-        repair_log = []
+        """Auto-repair elements that violate genre rules."""
+        repair_log: List[Dict[str, Any]] = []
         result_elements: List[Optional[str]] = list(elements)
-        
-        ruleset = self._rulesets.get(genre)
+
+        ruleset, _ = self._resolve_ruleset(genre)
         if not ruleset:
             return (list(elements), repair_log)
-        
+
         for signature in ruleset.forbidden_signatures.values():
+            sig_elems = {e.lower() for e in signature.elements}
             for i, element in enumerate(result_elements):
-                if element in signature.elements:
-                    repair_entry = {
+                if element is not None and element.strip().lower() in sig_elems:
+                    repair_entry: Dict[str, Any] = {
                         "original": element,
                         "rule_id": signature.id,
                         "reason": signature.description,
-                        "action": signature.repair_action
+                        "action": signature.repair_action,
                     }
-                    
+
                     if auto_repair:
                         if signature.repair_action == "remove":
-                            result_elements[i] = None  # Mark for removal
+                            result_elements[i] = None
                             repair_entry["result"] = "removed"
                         elif signature.repair_action == "replace" and signature.replacement:
                             result_elements[i] = signature.replacement
@@ -1077,170 +1410,161 @@ class GenreRulesEngine:
                             repair_entry["result"] = "no_repair_available"
                     else:
                         repair_entry["suggestion"] = signature.replacement or "remove"
-                    
+
                     repair_log.append(repair_entry)
-        
-        # Remove None entries
+
         cleaned_elements: List[str] = [e for e in result_elements if e is not None]
-        
         return (cleaned_elements, repair_log)
-    
+
     def suggest_additions(self, genre: str, current_elements: List[str]) -> List[str]:
-        """
-        Suggest elements to add based on mandatory patterns.
-        
-        Args:
-            genre: Genre identifier
-            current_elements: Current element list
-            
-        Returns:
-            List of suggested additions
-        """
-        suggestions = []
-        ruleset = self._rulesets.get(genre)
-        
+        suggestions: List[str] = []
+        ruleset, _ = self._resolve_ruleset(genre)
         if not ruleset:
             return suggestions
-        
-        current_set = set(current_elements)
-        
-        for pattern in ruleset.mandatory_patterns.values():
-            # If pattern has associated element requirements
-            if pattern.type == PatternType.DRUM:
-                if pattern.density == "16th" and "hihat" not in current_set:
-                    suggestions.append("hihat")
-            elif pattern.type == PatternType.BASS:
-                if "808" not in current_set and "bass" not in current_set:
-                    suggestions.append("808" if "808" not in ruleset._forbidden_elements else "bass")
-        
-        return list(set(suggestions))
-    
+
+        current_set = {e.strip().lower() for e in current_elements}
+        for req in ruleset.mandatory_instruments:
+            if not self._is_mandatory_instrument_satisfied(req, all_elements=current_set, patterns=set(), ruleset=ruleset):
+                suggestions.append(req)
+        return list(dict.fromkeys(suggestions))
+
     # =========================================================================
     # PUBLIC API - Export
     # =========================================================================
-    
+
     def get_all_genres(self) -> List[str]:
-        """Get list of all genres with rules defined."""
-        return list(self._rulesets.keys())
-    
+        from ..genre_packs import list_genre_packs
+
+        pack_ids = [p.id for p in list_genre_packs(search_dirs=self._search_dirs)]
+        return sorted(set(pack_ids) | set(self._legacy_rulesets.keys()) | set(self._custom_rulesets.keys()))
+
     def get_ruleset(self, genre: str) -> Optional[GenreRuleset]:
-        """Get complete ruleset for a genre."""
-        return self._rulesets.get(genre)
-    
-    def to_dict(self) -> Dict:
-        """Export all rules as dictionary."""
-        return {
-            genre: ruleset.to_dict()
-            for genre, ruleset in self._rulesets.items()
-        }
-    
+        ruleset, _ = self._resolve_ruleset(genre)
+        return ruleset
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for g in self.get_all_genres():
+            rs = self.get_ruleset(g)
+            if rs is not None:
+                out[g] = rs.to_dict()
+        return out
+
     def to_json(self, pretty: bool = False) -> str:
-        """Export all rules as JSON string."""
         if pretty:
             return json.dumps(self.to_dict(), indent=2)
-        return json.dumps(self.to_dict(), separators=(',', ':'))
-    
+        return json.dumps(self.to_dict(), separators=(",", ":"))
+
     # =========================================================================
     # PRIVATE METHODS
     # =========================================================================
-    
+
+    def _is_mandatory_instrument_satisfied(
+        self,
+        req: str,
+        *,
+        all_elements: Set[str],
+        patterns: Set[str],
+        ruleset: GenreRuleset,
+    ) -> bool:
+        req_norm = req.strip().lower()
+        # Exclude forbidden elements from ever satisfying a mandatory requirement
+        clean_elements = all_elements - ruleset._forbidden_elements
+        if req_norm in clean_elements:
+            return True
+
+        # Check static equivalence family
+        candidates: Set[str] = set(_MANDATORY_EQUIVALENTS.get(req_norm, (req_norm,)))
+
+        # Also check role_specs allowed_instruments if req is the role's default instrument
+        for _role, allowed in ruleset.role_allowed_instruments.items():
+            if allowed and allowed[0] == req_norm:
+                candidates.update(allowed)
+
+        candidates -= ruleset._forbidden_elements
+        if clean_elements.intersection(candidates):
+            return True
+
+        # Check pattern_hints (e.g. portamento_whine_lead satisfies whine_lead, kebero_6_8 satisfies kebero)
+        for pat in patterns:
+            if req_norm in pat or any(cand in pat for cand in candidates if len(cand) >= 4):
+                return True
+
+        return False
+
     def _check_forbidden_signature(
         self,
         signature: ForbiddenSignature,
         elements: Set[str],
-        patterns: Set[str]
+        patterns: Set[str],
     ) -> Optional[RuleViolation]:
-        """Check if a forbidden signature is triggered."""
-        triggered_by = []
-        
-        # Check individual elements
+        triggered_by: List[str] = []
+
         for elem in signature.elements:
-            if elem in elements:
+            if elem.lower() in elements:
                 triggered_by.append(elem)
-        
-        # Check patterns
+
         for pattern in signature.patterns:
-            if pattern in patterns:
+            if pattern.lower() in patterns:
                 triggered_by.append(pattern)
-        
-        # Check combinations (all elements in combo must be present)
+
         for combo in signature.combinations:
-            if all(c in elements for c in combo):
+            if combo and all(c.lower() in elements for c in combo):
                 triggered_by.extend(combo)
-        
+
         if triggered_by:
             return RuleViolation(
                 rule_id=signature.id,
                 rule_type="forbidden_signature",
                 severity=signature.severity,
                 message=signature.description,
-                elements_involved=list(set(triggered_by)),
-                repair_suggestion=signature.replacement
+                elements_involved=sorted(set(triggered_by)),
+                repair_suggestion=signature.replacement,
             )
-        
+
         return None
-    
+
     def _is_pattern_satisfied(
         self,
         pattern: PatternSpec,
         elements: Set[str],
-        patterns: Set[str]
+        patterns: Set[str],
     ) -> bool:
-        """
-        Check if a mandatory pattern is satisfied.
-        
-        This is a heuristic check - actual pattern validation
-        happens in the MIDI generator.
-        """
-        # For now, we do basic element presence checks
-        # More sophisticated pattern matching can be added later
-        
-        if pattern.type == PatternType.DRUM:
-            if pattern.density == "16th":
-                return "hihat" in elements
-            elif pattern.density == "8th":
-                return "hihat" in elements
+        if pattern.name.lower() in patterns:
             return True
-            
-        elif pattern.type == PatternType.BASS:
-            return any(b in elements for b in ["808", "bass", "synth_bass"])
-            
-        elif pattern.type == PatternType.MELODIC:
-            melodic_instruments = ["piano", "rhodes", "synth", "synth_lead", "keys", "guitar", "strings"]
-            return any(m in elements for m in melodic_instruments)
-            
-        elif pattern.type == PatternType.TEXTURE:
-            texture_elements = ["vinyl_crackle", "tape_hiss", "rain", "ambient"]
-            return any(t in elements for t in texture_elements)
-        
-        # Default: consider satisfied
+        if pattern.type == PatternType.DRUM:
+            if pattern.density in ("16th", "8th"):
+                return bool(elements.intersection({"hihat", "drums", "drum_kit"}))
+            return bool(elements.intersection({"kick", "snare", "drums", "drum_kit", "kebero"}))
+        if pattern.type == PatternType.BASS:
+            return bool(elements.intersection({"808", "bass", "synth_bass", "log_drum", "contrabass"}))
+        if pattern.type == PatternType.MELODIC:
+            return bool(elements.intersection({"piano", "rhodes", "synth", "synth_lead", "keys", "guitar", "strings", "organ", "sax"}))
+        if pattern.type == PatternType.TEXTURE:
+            return bool(elements.intersection({"vinyl_crackle", "tape_hiss", "rain", "ambient", "pad"}))
         return True
 
 
 # =============================================================================
-# SINGLETON INSTANCE
+# SINGLETON INSTANCE & CONVENIENCE FUNCTIONS
 # =============================================================================
 
 _genre_rules_engine: Optional[GenreRulesEngine] = None
 
 
 def get_genre_rules() -> GenreRulesEngine:
-    """Get or create the global GenreRulesEngine instance."""
+    """Get or create the global ``GenreRulesEngine`` instance."""
     global _genre_rules_engine
     if _genre_rules_engine is None:
         _genre_rules_engine = GenreRulesEngine()
     return _genre_rules_engine
 
 
-# =============================================================================
-# CONVENIENCE FUNCTIONS
-# =============================================================================
-
 def validate_generation(
     genre: str,
     instruments: List[str],
     drums: List[str],
-    patterns: Optional[List[str]] = None
+    patterns: Optional[List[str]] = None,
 ) -> ValidationResult:
     """Validate generation elements (convenience function)."""
     return get_genre_rules().validate_elements(genre, instruments, drums, patterns)
@@ -1248,7 +1572,7 @@ def validate_generation(
 
 def repair_violations(
     genre: str,
-    elements: List[str]
+    elements: List[str],
 ) -> Tuple[List[str], List[Dict[str, Any]]]:
     """Auto-repair element violations (convenience function)."""
     return get_genre_rules().repair_violations(genre, elements)
@@ -1263,9 +1587,3 @@ def is_forbidden(genre: str, element: str) -> bool:
 def get_mandatory_patterns(genre: str) -> List[PatternSpec]:
     """Get mandatory patterns (convenience function)."""
     return get_genre_rules().get_mandatory_patterns(genre)
-
-
-# =============================================================================
-# CLI TESTING
-# =============================================================================
-

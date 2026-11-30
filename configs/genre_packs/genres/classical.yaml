@@ -1,0 +1,70 @@
+schema_version: genre_pack_v1
+id: classical
+version: "1.0.0"
+display_name: Classical / Chamber
+extends: base_orchestral
+family: orchestral
+aliases: ["symphony", "chamber_music", "baroque", "concerto", "sonata", "orchestral_suite", "philharmonic"]
+description: Classical and chamber music with contrapuntal voice-leading, expressive string/piano phrasing, and functional tonic-predominant-dominant cadences.
+rhythm:
+  bpm_range: [56, 152]
+  default_bpm: 96
+  allowed_meters: [[4, 4], [3, 4], [6, 8], [2, 4]]
+  default_meter: [4, 4]
+  feel: straight
+harmony:
+  preferred_keys: ["C", "G", "D", "F", "A", "Bb"]
+  scale_systems:
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 1.0
+    - name: harmonic_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 11]
+      weight: 0.9
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 0.85
+  voicing:
+    style: open
+    voices_range: [4, 5]
+    extensions: ["", "7", "dim7"]
+    allow_secondary_dominants: true
+    allow_modal_interchange: false
+  grammar:
+    section_cycles:
+      verse: [["I", "IV", "V7", "I"], ["i", "iv", "V7", "i"]]
+      chorus: [["I", "vi", "ii6", "V7"]]
+      bridge: [["V/V", "V7", "vi", "IV"]]
+    cadence_turnarounds: [["ii6", "V7", "I"], ["iv", "V7", "i"]]
+roles:
+  requires_drums: false
+  mandatory_roles: ["strings"]
+  mandatory_instruments: ["strings"]
+  recommended_instruments: ["piano", "cello", "violin", "oboe", "clarinet", "harp", "french_horn"]
+form:
+  mix_targets:
+    production_preset: cinematic_stage
+    target_lufs_range: [-19.0, -14.0]
+    brightness_range: [0.42, 0.70]
+    warmth_range: [0.60, 0.86]
+    min_dynamic_range_db: 12.0
+verifiers:
+  soft_targets:
+    SC: { min: 0.86, ideal: 0.97, max: 1.00, weight: 1.3 }
+    VLC: { min: 0.3, ideal: 1.5, max: 2.4, weight: 1.4 }
+exemplars:
+  - name: chamber_string_allegro
+    description: 96bpm C major classical chamber movement with smooth SATB voice leading
+    meter: [4, 4]
+    bpm: 96
+    key: C
+    scale: major
+    chords: ["C", "F", "G7", "C"]
+    step_grids:
+      strings: "X...x...X...x..."
+    pattern_hints:
+      strings: sweeping_legato_ostinato
+      keys: intimate_opening_arpeggio

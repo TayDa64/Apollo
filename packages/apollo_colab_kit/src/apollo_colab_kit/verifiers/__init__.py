@@ -1,4 +1,4 @@
-"""Pure-Python deterministic verifiers and GRPO reward functions for MUSE."""
+"""Pure-Python deterministic verifiers, MIR metrics, and RLVR reward functions for Apollo."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from .critics import (
 )
 from .genre_rules import (
     DEFAULT_GENRE_RULES,
+    UNKNOWN_GENRE_SCORE_CAP,
     ForbiddenSignature,
     GenreRulesEngine,
     GenreRuleset,
@@ -41,10 +42,31 @@ from .instrument_ranges import (
     note_name_to_midi,
 )
 from .midi_features import (
+    NOTE_NAME_TO_PC,
     CriticFeatures,
+    MidiMirFeatures,
+    compute_4bar_repeat_rate,
+    compute_batch_novelty_penalty,
+    compute_empty_bar_ratio,
+    compute_groove_pattern_similarity,
+    compute_per_track_empty_bar_ratio,
+    compute_pitch_class_entropy,
+    compute_pitch_class_entropy_windows,
+    compute_plan_4bar_repeat_rate,
+    compute_polyphony_rate,
+    compute_repetition_penalty,
+    compute_role_polyphony_rates,
+    compute_scale_consistency,
+    compute_syncopation_index,
     extract_critic_features_from_midi,
+    extract_midi_fingerprint,
+    extract_mir_features_from_midi,
     extract_note_events_from_midi,
     extract_note_tuples_from_midi,
+    extract_plan_fingerprint,
+    jaccard_similarity,
+    note_name_to_pitch_class,
+    score_triangular_band,
 )
 from .quality import (
     GENRE_QUALITY_PROFILES,
@@ -57,16 +79,27 @@ from .quality import (
     QualityValidator,
     ValidationReport,
     quick_validate,
+    resolve_scale_intervals,
+    score_metric_band,
 )
 from .rewards import (
+    DEFAULT_ALPHA_NOV,
+    DEFAULT_ALPHA_REP,
     DEFAULT_REWARD_WEIGHTS,
+    DEFAULT_TAU_GENRE,
+    HARD_GATE_FAIL_CAP,
+    MIN_TENSION_STD,
     RewardBreakdown,
     composite_grpo_reward,
     critics_reward,
+    evaluate_with_diagnostics,
     genre_rules_reward,
     grpo_batch_reward_func,
+    harmonic_structure_reward,
     instrument_range_reward,
+    instrumentation_diversity_reward,
     midi_quality_reward,
+    plan_fidelity_reward,
     schema_reward,
 )
 
@@ -78,9 +111,30 @@ __all__ = [
     "compute_bkas",
     "compute_adc",
     "run_all_critics",
-    # MIDI feature extraction
+    # MIDI & MIR feature extraction
+    "NOTE_NAME_TO_PC",
     "CriticFeatures",
+    "MidiMirFeatures",
+    "note_name_to_pitch_class",
+    "score_triangular_band",
+    "compute_scale_consistency",
+    "compute_pitch_class_entropy",
+    "compute_pitch_class_entropy_windows",
+    "compute_groove_pattern_similarity",
+    "compute_syncopation_index",
+    "compute_empty_bar_ratio",
+    "compute_per_track_empty_bar_ratio",
+    "compute_polyphony_rate",
+    "compute_role_polyphony_rates",
+    "compute_4bar_repeat_rate",
+    "compute_plan_4bar_repeat_rate",
+    "compute_repetition_penalty",
+    "extract_plan_fingerprint",
+    "extract_midi_fingerprint",
+    "jaccard_similarity",
+    "compute_batch_novelty_penalty",
     "extract_critic_features_from_midi",
+    "extract_mir_features_from_midi",
     "extract_note_events_from_midi",
     "extract_note_tuples_from_midi",
     # Instrument ranges
@@ -95,6 +149,7 @@ __all__ = [
     "clamp_chord_notes",
     "get_timpani_pitches",
     # Genre rules
+    "UNKNOWN_GENRE_SCORE_CAP",
     "RuleSeverity",
     "PatternType",
     "MixRuleType",
@@ -120,16 +175,27 @@ __all__ = [
     "INSTRUMENT_PITCH_RANGES",
     "SCALES",
     "NOTE_TO_NUM",
+    "resolve_scale_intervals",
+    "score_metric_band",
     "QualityValidator",
     "quick_validate",
-    # GRPO rewards
+    # Hard-gated RLVR / GRPO rewards
+    "HARD_GATE_FAIL_CAP",
+    "MIN_TENSION_STD",
+    "DEFAULT_ALPHA_REP",
+    "DEFAULT_ALPHA_NOV",
+    "DEFAULT_TAU_GENRE",
     "DEFAULT_REWARD_WEIGHTS",
     "RewardBreakdown",
     "schema_reward",
     "genre_rules_reward",
+    "plan_fidelity_reward",
+    "harmonic_structure_reward",
+    "instrumentation_diversity_reward",
     "instrument_range_reward",
     "critics_reward",
     "midi_quality_reward",
     "composite_grpo_reward",
+    "evaluate_with_diagnostics",
     "grpo_batch_reward_func",
 ]

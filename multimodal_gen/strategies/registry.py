@@ -1,5 +1,6 @@
 """Strategy registry for dynamic genre loading."""
-from typing import Dict, List, Optional
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Union
 from .base import GenreStrategy
 
 
@@ -33,21 +34,66 @@ class StrategyRegistry:
             cls._strategies[genre.lower()] = strategy
     
     @classmethod
-    def get(cls, genre: str) -> Optional[GenreStrategy]:
+    def get(
+        cls,
+        genre: str,
+        *,
+        search_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    ) -> Optional[GenreStrategy]:
         """
         Get strategy for a genre, or None if not found.
+
+        Falls back automatically to ``DeclarativeGenreStrategy`` whenever
+        ``genre`` (or an alias) resolves to a registered ``GenrePack v1``
+        (built-in or drop-in YAML under ``~/.apollo/genre_packs/``).
         
         Args:
             genre: Genre name (case-insensitive)
+            search_dirs: Optional custom GenrePack search directories
             
         Returns:
             GenreStrategy instance or None
         """
         cls._ensure_initialized()
-        return cls._strategies.get(genre.lower())
+        key = str(genre or "").strip().lower()
+        if not key:
+            return None
+        # When custom search_dirs are explicitly supplied, check declarative packs first
+        if search_dirs is not None:
+            decl = cls._resolve_declarative_strategy(genre, search_dirs=search_dirs)
+            if decl is not None:
+                return decl
+        strategy = cls._strategies.get(key)
+        if strategy is not None:
+            return strategy
+        return cls._resolve_declarative_strategy(genre, search_dirs=search_dirs)
+
+    @classmethod
+    def _resolve_declarative_strategy(
+        cls,
+        genre: str,
+        *,
+        search_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    ) -> Optional[GenreStrategy]:
+        """Resolve a ``GenrePack v1`` into a ``DeclarativeGenreStrategy`` if available."""
+        try:
+            from ..genre_pack_adapter import resolve_pack
+            from .declarative_strategy import DeclarativeGenreStrategy
+
+            pack = resolve_pack(genre, search_dirs=search_dirs)
+            if pack is not None:
+                return DeclarativeGenreStrategy(pack)
+        except Exception:
+            return None
+        return None
     
     @classmethod
-    def get_or_default(cls, genre: str) -> GenreStrategy:
+    def get_or_default(
+        cls,
+        genre: str,
+        *,
+        search_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    ) -> GenreStrategy:
         """
         Get strategy for genre, falling back to default.
         
@@ -56,11 +102,12 @@ class StrategyRegistry:
         
         Args:
             genre: Genre name (case-insensitive)
+            search_dirs: Optional custom GenrePack search directories
             
         Returns:
             GenreStrategy instance (never None)
         """
-        strategy = cls.get(genre)
+        strategy = cls.get(genre, search_dirs=search_dirs)
         if strategy is None:
             from .default_strategy import DefaultStrategy
             return DefaultStrategy()
@@ -121,13 +168,22 @@ class StrategyRegistry:
     @classmethod
     def list_genres(cls) -> List[str]:
         """
-        List all registered genre names.
+        List all registered genre names (built-in strategies + resolved GenrePack v1 IDs).
         
         Returns:
             List of all genre names (including aliases)
         """
         cls._ensure_initialized()
-        return list(cls._strategies.keys())
+        names = list(cls._strategies.keys())
+        try:
+            from ..genre_pack_adapter import list_registered_pack_ids
+
+            for pid in list_registered_pack_ids():
+                if pid.lower() not in names:
+                    names.append(pid.lower())
+        except Exception:
+            pass
+        return names
     
     @classmethod
     def reset(cls) -> None:

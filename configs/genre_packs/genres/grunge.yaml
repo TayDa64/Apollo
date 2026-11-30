@@ -1,0 +1,61 @@
+schema_version: genre_pack_v1
+id: grunge
+version: "1.0.0"
+display_name: Grunge
+extends: rock
+family: rock
+aliases: ["seattle_rock", "seattle_sound", "90s_grunge"]
+description: Quiet-verse / explosive-chorus Seattle Grunge with heavy drop-tuned power chords, chromatic sludgy minor riffs, and raw crashing drums.
+rhythm:
+  bpm_range: [84, 126]
+  default_bpm: 104
+  swing_range: [0.0, 0.05]
+  default_swing: 0.02
+harmony:
+  preferred_keys: ["E", "D", "F", "C"]
+  scale_systems:
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: phrygian
+      score_plan_mode_fallback: phrygian
+      intervals: [0, 1, 3, 5, 7, 8, 10]
+      weight: 0.85
+  grammar:
+    section_cycles:
+      verse: [["i5", "bVI5", "bIII5", "bII5"], ["i5", "iv5", "bVII5", "bVI5"]]
+      chorus: [["i5", "bVI5", "bIII5", "bVII5"]]
+roles:
+  role_specs:
+    keys:
+      default_instrument: guitar
+      midi_range: [38, 72]
+      default_octave: 3
+      density_range: [0.40, 0.90]
+      articulations: ["sludge_power_chord", "quiet_clean_verse", "heavy_chorus_wall"]
+      pattern_hints: ["grunge_quiet_loud_chords", "crunchy_power_chords"]
+form:
+  mix_targets:
+    brightness_range: [0.45, 0.72]
+    warmth_range: [0.48, 0.74]
+    sub_bass_presence: [0.38, 0.68]
+    spectral_centroid_hz_range: [1200.0, 3100.0]
+verifiers:
+  soft_targets:
+    ADC: { min: 0.55, ideal: 0.82, max: 1.00, weight: 1.1 }
+exemplars:
+  - name: seattle_quiet_loud
+    description: 104bpm E minor grunge with dynamic quiet-verse to heavy power-chord chorus
+    meter: [4, 4]
+    bpm: 104
+    key: E
+    scale: natural_minor
+    chords: ["E5", "C5", "G5", "F5"]
+    step_grids:
+      drums: "X...S.x.X.x.S..."
+      bass: "X.x.x.x.X.x.x.x."
+    pattern_hints:
+      drums: rock_driving_8th_kit
+      bass: picked_root_eighth_bass
+      keys: grunge_quiet_loud_chords

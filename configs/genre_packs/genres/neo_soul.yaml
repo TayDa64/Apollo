@@ -1,0 +1,113 @@
+schema_version: genre_pack_v1
+id: neo_soul
+version: "1.0.0"
+display_name: Neo-Soul
+extends: rnb
+mixins: [jazz_extended_voicings]
+family: rnb_soul
+aliases: ["neosoul", "neo-soul", "neo soul", "dilla_soul", "philadelphia_soul", "soulquarians"]
+description: Organic Dilla-swung Neo-Soul with unquantized behind-the-beat snare, rootless 9th/11th/13th Rhodes chords, and warm electric bass (strictly zero 808).
+rhythm:
+  bpm_range: [68, 98]
+  default_bpm: 88
+  swing_range: [0.12, 0.24]
+  default_swing: 0.18
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 5.0
+    humanize_velocity_std: 0.15
+    role_pocket_ms:
+      drums: 0.0
+      bass: 8.0
+      keys: 12.0
+      lead: 14.0
+    limb_pocket_ms:
+      kick: -2.0
+      snare: 18.0
+      hihat: 6.0
+harmony:
+  preferred_keys: ["F", "Eb", "Bb", "D", "A"]
+  scale_systems:
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 1.0
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 0.9
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 0.85
+  voicing:
+    style: rootless_shell
+    voices_range: [4, 5]
+    extensions: ["7", "9", "11", "13"]
+    allow_secondary_dominants: true
+    allow_tritone_sub: true
+    allow_modal_interchange: true
+roles:
+  mandatory_instruments: ["rhodes", "bass", "kick", "snare", "hihat"]
+  recommended_instruments: ["guitar", "organ", "strings", "rim"]
+  forbidden_instruments:
+    $add: ["808", "808_distorted", "supersaw"]
+  forbidden_drums:
+    $add: ["808", "hihat_roll", "trap_hihat_roll"]
+  forbidden_signatures:
+    - id: no_808_in_neo_soul
+      severity: error
+      description: Electronic 808s break organic live-band neo-soul
+      elements: ["808", "808_distorted", "hihat_roll", "supersaw"]
+      repair_action: replace
+      replacement: bass
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.30, 0.70]
+      articulations: ["dilla_swing", "drunk_snare", "ghost_notes"]
+      pattern_hints: ["dilla_drunk_swing_kit"]
+    bass:
+      default_instrument: bass
+      midi_range: [28, 55]
+      default_octave: 2
+      density_range: [0.32, 0.72]
+      articulations: ["syncopated_warm_electric", "slides"]
+      pattern_hints: ["syncopated_warm_electric_bass"]
+    keys:
+      default_instrument: rhodes
+      midi_range: [48, 86]
+      default_octave: 4
+      density_range: [0.30, 0.70]
+      articulations: ["rootless_neo_soul", "gospel_passing"]
+      pattern_hints: ["rootless_neo_soul_chords"]
+    lead:
+      default_instrument: guitar
+      midi_range: [52, 84]
+      default_octave: 4
+      density_range: [0.22, 0.60]
+      articulations: ["warm_hollowbody"]
+      pattern_hints: ["warm_hollowbody_riffs"]
+verifiers:
+  soft_targets:
+    SC: { min: 0.84, ideal: 0.95, max: 1.00, weight: 1.1 }
+    PCE: { min: 2.2, ideal: 2.8, max: 3.4, weight: 1.0 }
+    VLC: { min: 0.3, ideal: 1.4, max: 2.2, weight: 1.3 }
+    POLY: { min: 3.5, ideal: 4.6, max: 5.8, weight: 1.1 }
+    SYNC: { min: 0.25, ideal: 0.46, max: 0.70, weight: 1.0 }
+exemplars:
+  - name: philly_rhodes_pocket
+    description: 92bpm F minor neo-soul with Dilla swing, warm electric bass, and rootless Rhodes
+    meter: [4, 4]
+    bpm: 92
+    key: F
+    scale: dorian
+    chords: ["Fm9", "Bb13", "Ebmaj9", "C7"]
+    step_grids:
+      drums: "X...S..x..x.S.x."
+      bass: "X.....x..x..x..."
+    pattern_hints:
+      drums: dilla_drunk_swing_kit
+      bass: syncopated_warm_electric_bass
+      keys: rootless_neo_soul_chords

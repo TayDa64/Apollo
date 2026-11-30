@@ -1,0 +1,31 @@
+schema_version: genre_pack_v1
+id: compound_6_8
+version: "1.0.0"
+display_name: Compound 6/8 & 12/8 Mixin
+abstract: true
+description: 3+3 compound pulse meter, 12-step grid, and Afro-Ethiopian bell/kebero timelines.
+provenance:
+  source: builtin
+  status: promoted
+  author: apollo
+rhythm:
+  allowed_meters: [[6, 8], [12, 8], [4, 4]]
+  default_meter: [6, 8]
+  subdivision_grid: "12_compound"
+  feel: compound_3_3
+  swing_range: [0.10, 0.24]
+  default_swing: 0.14
+  backbeat_beats: [1.0, 4.0]
+  groove_template:
+    resolution: 12
+    humanize_timing_ms: 4.5
+    humanize_velocity_std: 0.15
+  timelines:
+    - name: kebero_6_8
+      role: drums
+      step_grid: "X..o.xX..o.x"
+      mandatory: true
+    - name: afro_bell
+      role: drums
+      euclidean: [7, 12, 0]
+      mandatory: false

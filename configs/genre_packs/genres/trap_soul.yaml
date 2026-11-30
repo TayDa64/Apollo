@@ -1,0 +1,138 @@
+schema_version: genre_pack_v1
+id: trap_soul
+version: "1.0.0"
+display_name: Trap Soul / R&B Trap
+extends: base_hiphop
+family: hiphop
+aliases: ["trapsoul", "trap-soul", "trap soul", "rnb_trap", "r&b_trap", "soul_trap", "emotional_trap", "melodic_trap"]
+description: Late-night moody Trap Soul blending clean sustained 808 sub, smooth 8th hi-hats, lush Rhodes m9 voicings, and airy pads.
+rhythm:
+  bpm_range: [74, 100]
+  default_bpm: 84
+  subdivision_grid: "16th"
+  feel: swing
+  swing_range: [0.04, 0.14]
+  default_swing: 0.08
+  backbeat_beats: [2.0, 4.0]
+  hihat_density: "8th"
+  hihat_rolls: false
+  half_time_snare: false
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 3.0
+    humanize_velocity_std: 0.12
+    role_pocket_ms:
+      drums: 0.0
+      bass: 0.0
+      keys: 8.0
+      lead: 10.0
+      pad: 12.0
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 6.0
+      clap: 5.0
+      hihat: 2.0
+harmony:
+  preferred_keys: ["B", "A", "G", "D", "C"]
+  scale_systems:
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 0.85
+  voicing:
+    style: drop2
+    voices_range: [4, 5]
+    extensions: ["7", "9", "11"]
+    allow_secondary_dominants: false
+    allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      verse: [["i9", "bVImaj7", "iv9", "v7"], ["i9", "bVIIsus4", "bVImaj9", "V7"]]
+      chorus: [["bVImaj9", "bVII7", "i9", "iv9"]]
+      bridge: [["iv9", "bIIImaj7", "ii7b5", "V7"]]
+roles:
+  requires_drums: true
+  bass_kick_mode: lock
+  mandatory_roles: ["drums", "bass", "keys"]
+  mandatory_instruments: ["808", "rhodes", "snare"]
+  recommended_instruments: ["piano", "pad", "strings", "kick", "hihat", "rim"]
+  forbidden_instruments: ["808_distorted", "808_aggressive", "supersaw", "brass"]
+  forbidden_drums: ["hihat_roll", "hihat_triplet_roll", "trap_hihat_roll"]
+  forbidden_signatures:
+    - id: no_trap_hihat_rolls_in_trapsoul
+      severity: error
+      description: Dense trap hi-hat rolls break the smooth late-night trap soul vibe
+      elements: ["hihat_roll", "hihat_triplet_roll", "trap_hihat_roll"]
+      patterns: ["trap_hihat_16th"]
+      repair_action: replace
+      replacement: standard_8th_hihat
+    - id: no_distorted_808_in_trapsoul
+      severity: warning
+      description: Harsh distorted 808 clashes with velvet Rhodes pads
+      elements: ["808_distorted", "808_aggressive"]
+      repair_action: replace
+      replacement: "808_clean"
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.30, 0.65]
+      articulations: ["smooth_8th_hat", "velvet_snare"]
+      pattern_hints: ["trapsoul_smooth_kit", "smooth_8th_hihat"]
+    bass:
+      default_instrument: "808"
+      allowed_instruments: ["808", "sub_bass"]
+      midi_range: [26, 48]
+      default_octave: 1
+      density_range: [0.22, 0.55]
+      articulations: ["clean_sustained_808"]
+      pattern_hints: ["clean_sustained_808"]
+    keys:
+      default_instrument: rhodes
+      allowed_instruments: ["rhodes", "piano"]
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.25, 0.60]
+      articulations: ["lush_m9", "warm_sustained"]
+      pattern_hints: ["lush_minor9_voicings", "gentle_broken_chords"]
+    pad:
+      default_instrument: pad
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.15, 0.45]
+      articulations: ["airy_wash"]
+      pattern_hints: ["airy_filtered_wash"]
+form:
+  mix_targets:
+    production_preset: trap_soul
+    target_lufs_range: [-12.5, -10.0]
+    brightness_range: [0.35, 0.58]
+    warmth_range: [0.64, 0.88]
+    sub_bass_presence: [0.65, 0.88]
+    min_dynamic_range_db: 6.5
+verifiers:
+  soft_targets:
+    SC: { min: 0.84, ideal: 0.95, max: 1.00, weight: 1.2 }
+    PCE: { min: 1.8, ideal: 2.4, max: 3.1, weight: 0.9 }
+    BKAS: { min: 0.70, ideal: 0.86, max: 1.00, weight: 1.1 }
+    VLC: { min: 0.3, ideal: 1.6, max: 2.5, weight: 1.2 }
+    POLY: { min: 3.0, ideal: 4.1, max: 5.5, weight: 1.0 }
+exemplars:
+  - name: toronto_midnight_rhodes
+    description: 78bpm B minor trap soul with clean sustained 808 and lush Rhodes m9
+    meter: [4, 4]
+    bpm: 78
+    key: B
+    scale: natural_minor
+    chords: ["Bm9", "Gmaj7", "Em9", "F#m7"]
+    step_grids:
+      drums: "X...S..x..x.S..."
+      bass: "X......x..x....."
+    pattern_hints:
+      drums: trapsoul_smooth_kit
+      bass: clean_sustained_808
+      keys: lush_minor9_voicings

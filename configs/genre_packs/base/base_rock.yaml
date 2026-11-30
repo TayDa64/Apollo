@@ -1,0 +1,176 @@
+schema_version: genre_pack_v1
+id: base_rock
+version: "1.0.0"
+display_name: Base Rock
+abstract: true
+family: rock
+description: Abstract foundational live-band guitar rock, power-chord voicing, and driving kit defaults.
+provenance:
+  source: builtin
+  status: promoted
+  author: apollo
+rhythm:
+  bpm_range: [88, 190]
+  default_bpm: 112
+  allowed_meters: [[4, 4]]
+  default_meter: [4, 4]
+  subdivision_grid: "8th"
+  feel: straight
+  swing_range: [0.0, 0.06]
+  default_swing: 0.02
+  backbeat_beats: [2.0, 4.0]
+  hihat_density: "8th"
+  hihat_rolls: false
+  half_time_snare: false
+  groove_template:
+    resolution: 8
+    humanize_timing_ms: 3.0
+    humanize_velocity_std: 0.12
+    role_pocket_ms:
+      drums: 0.0
+      bass: -2.0
+      keys: 0.0
+      lead: 3.0
+    limb_pocket_ms:
+      kick: 0.0
+      snare: -3.0
+      hihat: 0.0
+      crash: 0.0
+      ride: 0.0
+harmony:
+  preferred_keys: ["E", "A", "D", "G", "C"]
+  scale_systems:
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: pentatonic_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 3, 5, 7, 10]
+      weight: 0.9
+    - name: mixolydian
+      score_plan_mode_fallback: mixolydian
+      intervals: [0, 2, 4, 5, 7, 9, 10]
+      weight: 0.8
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 0.7
+  harmonic_rhythm_bars: [1.0, 2.0]
+  voicing:
+    style: power
+    voices_range: [2, 4]
+    extensions: ["5", "sus4", "add9"]
+    allow_secondary_dominants: false
+    allow_tritone_sub: false
+    allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      verse: [["i5", "bVII5", "bVI5", "bVII5"], ["i5", "iv5", "bVI5", "V5"]]
+      chorus: [["i5", "bVI5", "bIII5", "bVII5"], ["I5", "V5", "vi5", "IV5"]]
+      bridge: [["iv5", "bVI5", "bIII5", "V5"]]
+    cadence_turnarounds: [["bVI5", "bVII5", "i5"], ["IV5", "V5", "I5"]]
+roles:
+  requires_drums: true
+  bass_kick_mode: lock
+  mandatory_roles: ["drums", "bass", "keys"]
+  optional_roles: ["lead", "pad"]
+  forbidden_roles: []
+  mandatory_instruments: ["guitar", "bass", "kick", "snare"]
+  recommended_instruments: ["hihat", "hihat_open", "crash", "ride", "organ"]
+  forbidden_instruments: ["808", "808_distorted", "choir", "supersaw"]
+  forbidden_drums: ["808", "clap", "hihat_roll", "trap_hihat_roll"]
+  forbidden_signatures:
+    - id: no_808_or_clap_in_rock
+      severity: error
+      description: Electronic 808s and handclaps break live rock band authenticity
+      elements: ["808", "808_distorted", "clap", "hihat_roll", "trap_hihat_roll"]
+      patterns: ["trap_hihat_16th"]
+      repair_action: remove
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.45, 0.90]
+      articulations: ["live_backbeat", "crash_accent", "tom_fill"]
+      pattern_hints: ["rock_driving_8th_kit"]
+    bass:
+      default_instrument: bass
+      midi_range: [28, 55]
+      default_octave: 2
+      density_range: [0.55, 0.90]
+      articulations: ["picked_eighth", "root_drive"]
+      pattern_hints: ["picked_root_eighth_bass"]
+    keys:
+      default_instrument: guitar
+      midi_range: [40, 76]
+      default_octave: 3
+      density_range: [0.50, 0.88]
+      articulations: ["power_chord", "palm_mute", "strum"]
+      pattern_hints: ["crunchy_power_chords"]
+    lead:
+      default_instrument: guitar
+      midi_range: [52, 88]
+      default_octave: 4
+      density_range: [0.35, 0.78]
+      articulations: ["overdrive_bend", "riff"]
+      pattern_hints: ["melodic_overdrive_hook"]
+form:
+  phrase_unit_bars: 4
+  default_total_bars: 32
+  sections:
+    - name: Intro
+      type: intro
+      bars: 4
+      energy_range: [0.45, 0.65]
+      tension_range: [0.35, 0.55]
+    - name: Verse 1
+      type: verse
+      bars: 8
+      energy_range: [0.58, 0.76]
+      tension_range: [0.50, 0.70]
+    - name: Chorus 1
+      type: chorus
+      bars: 8
+      energy_range: [0.82, 0.96]
+      tension_range: [0.76, 0.92]
+    - name: Bridge
+      type: bridge
+      bars: 4
+      energy_range: [0.60, 0.80]
+      tension_range: [0.65, 0.85]
+    - name: Chorus 2
+      type: chorus
+      bars: 8
+      energy_range: [0.85, 0.98]
+      tension_range: [0.80, 0.95]
+  energy_bounds: [0.35, 0.98]
+  tension_bounds: [0.30, 0.96]
+  mix_targets:
+    production_preset: rock_band
+    target_lufs_range: [-12.0, -8.5]
+    brightness_range: [0.52, 0.82]
+    warmth_range: [0.42, 0.72]
+    sub_bass_presence: [0.30, 0.62]
+    spectral_centroid_hz_range: [1400.0, 3600.0]
+    min_dynamic_range_db: 6.0
+verifiers:
+  hard_invariants:
+    require_drums: true
+    max_empty_bar_ratio: 0.06
+    min_scale_consistency: 0.80
+    min_chord_changes: 2
+    min_tension_std: 0.06
+    forbid_error_signatures: true
+    require_mandatory_instruments: true
+    bpm_tolerance: 10.0
+  soft_targets:
+    SC: { min: 0.80, ideal: 0.93, max: 1.00, weight: 1.1 }
+    PCE: { min: 1.6, ideal: 2.3, max: 3.1, weight: 0.8 }
+    GPS: { min: 0.72, ideal: 0.86, max: 0.97, weight: 1.0 }
+    SYNC: { min: 0.10, ideal: 0.28, max: 0.55, weight: 0.8 }
+    EB: { min: 0.00, ideal: 0.00, max: 0.06, weight: 1.0 }
+    BKAS: { min: 0.65, ideal: 0.84, max: 1.00, weight: 1.0 }
+    VLC: { min: 0.5, ideal: 2.2, max: 3.8, weight: 0.8 }
+    POLY: { min: 2.0, ideal: 3.2, max: 4.8, weight: 0.8 }
+    ADC: { min: 0.45, ideal: 0.75, max: 1.00, weight: 0.9 }

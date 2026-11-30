@@ -20,6 +20,9 @@ from apollo_colab_kit.verifiers import (
 
 
 def _good_gfunk_plan():
+    # Updated in Slice 4 after closing Loopholes #1 & #2:
+    # - Includes all g_funk GenrePack v1 mandatory_instruments (kick, snare, synth_bass, whine_lead, rhodes)
+    # - Includes chord_map (>= 1 chord / 2 bars) and dynamic tension_curve (std >= 0.08)
     return {
         "schema_version": "score_plan_v1",
         "prompt": "G-Funk cruising beat at 92 BPM in A minor",
@@ -27,15 +30,27 @@ def _good_gfunk_plan():
         "key": "A",
         "mode": "minor",
         "genre": "g_funk",
+        "duration_bars": 12,
         "sections": [
             {"name": "intro", "type": "intro", "bars": 4, "energy": 0.3, "tension": 0.2},
             {"name": "verse", "type": "verse", "bars": 8, "energy": 0.75, "tension": 0.7},
         ],
+        "chord_map": [
+            {"bar": 1, "chord": "Am7"},
+            {"bar": 3, "chord": "D7"},
+            {"bar": 5, "chord": "Am7"},
+            {"bar": 7, "chord": "G7"},
+            {"bar": 9, "chord": "Fmaj7"},
+            {"bar": 11, "chord": "E7"},
+        ],
         "tension_curve": [0.2, 0.4, 0.7, 0.85],
         "tracks": [
+            {"role": "drums", "instrument": "kick", "pattern_hint": "boom_clap_pocket"},
+            {"role": "drums", "instrument": "snare", "pattern_hint": "boom_clap_pocket"},
             {"role": "drums", "instrument": "hihat"},
-            {"role": "bass", "instrument": "bass"},
-            {"role": "lead", "instrument": "synth_lead"},
+            {"role": "bass", "instrument": "synth_bass", "pattern_hint": "bouncy_moog_funk_bass"},
+            {"role": "keys", "instrument": "rhodes", "pattern_hint": "pfunk_skank"},
+            {"role": "lead", "instrument": "whine_lead", "pattern_hint": "portamento_whine_lead"},
         ],
     }
 

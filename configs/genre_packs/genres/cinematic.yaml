@@ -1,0 +1,64 @@
+schema_version: genre_pack_v1
+id: cinematic
+version: "1.0.0"
+display_name: Cinematic / Film Score
+extends: base_orchestral
+family: orchestral
+aliases: ["orchestral", "film_score", "soundtrack", "epic", "symphonic", "movie_score", "filmic", "orchestra", "epic_orchestral"]
+description: Sweeping Cinematic orchestral score with lush string ostinatos, heroic brass melodies, cathedral choir swells, and optional timpani accents.
+rhythm:
+  bpm_range: [60, 128]
+  default_bpm: 84
+  allowed_meters: [[4, 4], [3, 4], [6, 8]]
+  default_meter: [4, 4]
+  feel: straight
+roles:
+  requires_drums: false
+  mandatory_roles: ["strings"]
+  mandatory_instruments: ["strings"]
+  recommended_instruments: ["brass", "choir", "timpani", "cello", "piano", "french_horn", "harp"]
+  role_specs:
+    lead:
+      default_instrument: brass
+      allowed_instruments: ["brass", "french_horn", "strings", "trumpet"]
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.25, 0.65]
+      articulations: ["heroic_legato", "marcato_horn"]
+      pattern_hints: ["bold_horn_theme"]
+    pad:
+      default_instrument: choir
+      allowed_instruments: ["choir", "pad", "strings"]
+      midi_range: [48, 81]
+      default_octave: 4
+      density_range: [0.20, 0.55]
+      articulations: ["cathedral_swell"]
+      pattern_hints: ["wide_cathedral_choir"]
+    drums:
+      default_instrument: timpani
+      allowed_instruments: ["timpani", "timpani_drum"]
+      midi_range: [36, 60]
+      density_range: [0.10, 0.45]
+      articulations: ["timpani_roll", "orchestral_hit"]
+      pattern_hints: ["orchestral_timpani_accents"]
+form:
+  mix_targets:
+    production_preset: cinematic_stage
+    target_lufs_range: [-16.0, -11.5]
+    brightness_range: [0.45, 0.72]
+    warmth_range: [0.55, 0.82]
+    sub_bass_presence: [0.35, 0.70]
+exemplars:
+  - name: epic_minor_overture
+    description: 72bpm C minor cinematic score with strings, brass theme, choir, and timpani
+    meter: [4, 4]
+    bpm: 72
+    key: C
+    scale: natural_minor
+    chords: ["Cm", "Ab", "Eb", "Bb"]
+    step_grids:
+      strings: "X.x.x.x.X.x.x.x."
+    pattern_hints:
+      strings: sweeping_legato_ostinato
+      lead: bold_horn_theme
+      pad: wide_cathedral_choir

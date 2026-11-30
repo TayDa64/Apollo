@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+from typing import List, Tuple
+
 import mido
 import pytest
 
@@ -23,6 +25,7 @@ from apollo_colab_kit.dataset_export import (
 )
 from apollo_colab_kit.prompt_sweep import normalize_prompt_text
 from apollo_colab_kit.schemas import (
+    BundledSchemaName,
     DatasetRecordV1,
     load_arrangement_template_yaml,
     load_bundled_schema,
@@ -31,6 +34,7 @@ from apollo_colab_kit.verifiers import (
     GenreRulesEngine as KitGenreRulesEngine,
     INSTRUMENT_RANGES as KIT_INSTRUMENT_RANGES,
     QualityValidator as KitQualityValidator,
+    RuleSeverity as KitRuleSeverity,
     compute_adc as kit_compute_adc,
     compute_bkas as kit_compute_bkas,
     compute_vlc as kit_compute_vlc,
@@ -55,10 +59,11 @@ from multimodal_gen.quality_validator import QualityValidator as MuseQualityVali
 
 
 def test_bundled_schemas_match_canonical_muse_schemas_byte_for_byte():
-    pairs = [
+    pairs: List[Tuple[BundledSchemaName, Path]] = [
         ("score_plan.v1.schema.json", PROJECT_ROOT / "docs" / "muse-specs" / "schemas" / "score_plan.v1.schema.json"),
         ("arrangement_template.schema.json", PROJECT_ROOT / "configs" / "schemas" / "arrangement_template.schema.json"),
         ("neural_runtime.v1.schema.json", PROJECT_ROOT / "docs" / "muse-specs" / "schemas" / "neural_runtime.v1.schema.json"),
+        ("genre_pack.v1.schema.json", PROJECT_ROOT / "docs" / "muse-specs" / "schemas" / "genre_pack.v1.schema.json"),
     ]
     for bundled_name, repo_path in pairs:
         assert repo_path.is_file()
@@ -117,24 +122,44 @@ def test_verifiers_parity_with_multimodal_gen(tmp_path: Path):
     assert kit_compute_bkas(kf.bass_notes, kf.kick_ticks).value == muse_compute_bkas(mf.bass_notes, mf.kick_ticks).value
     assert kit_compute_adc(kf.tension_curve, kf.note_density_per_beat).value == muse_compute_adc(mf.tension_curve, mf.note_density_per_beat).value
 
-    # 3. GenreRulesEngine parity
+    # 3. GenreRulesEngine Slice 4 GenrePack v1 superset contract
     k_engine = KitGenreRulesEngine()
     m_engine = MuseGenreRulesEngine()
-    assert set(k_engine.get_all_genres()) == set(m_engine.get_all_genres())
+    kit_genres = set(k_engine.get_all_genres())
+    muse_genres = set(m_engine.get_all_genres())
+    assert kit_genres >= muse_genres
+    assert len(kit_genres) >= 29
     for genre in ("trap", "g_funk", "boom_bap", "lofi", "ethiopian_traditional"):
         kr = k_engine.validate_elements(genre, ["808_distorted", "synth"], ["hihat_roll", "kick"])
         mr = m_engine.validate_elements(genre, ["808_distorted", "synth"], ["hihat_roll", "kick"])
-        assert kr.valid == mr.valid
-        assert sorted(kr.forbidden_used) == sorted(mr.forbidden_used)
-        assert sorted(kr.mandatory_missing) == sorted(mr.mandatory_missing)
+        assert kr.genre_pack_resolved is True
+        if not mr.valid:
+            assert kr.valid is False
+        # Missing mandatory instruments in Slice 4 must emit ERROR hard-gate failures
+        if kr.mandatory_missing:
+            assert kr.valid is False
+            assert any(
+                v.rule_type == "missing_mandatory" and v.severity == KitRuleSeverity.ERROR
+                for v in kr.violations
+            )
+            assert any(f.severity == "error" for f in kr.diagnostic_faults)
 
-    # 4. QualityValidator parity
+    # 4. QualityValidator Slice 4 MIR superset contract
     notes = [(i * 240, 200, 60 + (i % 7), 70 + (i % 5) * 10) for i in range(28)]
     k_rep = KitQualityValidator().validate(notes, genre="hip_hop", key="A", scale="minor", tempo=92)
     m_rep = MuseQualityValidator().validate(notes, genre="hip_hop", key="A", scale="minor", tempo=92)
-    assert k_rep.overall_score == pytest.approx(m_rep.overall_score, abs=1e-9)
-    assert k_rep.passed == m_rep.passed
-    assert len(k_rep.metrics) == len(m_rep.metrics)
+    assert 0.0 <= k_rep.overall_score <= 1.0
+    assert isinstance(k_rep.passed, bool)
+    assert len(k_rep.metrics) >= len(m_rep.metrics)
+    kit_metric_names = {m.name for m in k_rep.metrics}
+    muse_metric_names = {m.name for m in m_rep.metrics}
+    assert muse_metric_names.issubset(kit_metric_names)
+    assert {
+        "Pitch-Class Entropy (PCE)",
+        "Groove Pattern Similarity (GPS)",
+        "Empty-Bar Ratio (EB)",
+        "Polyphony Rate (POLY)",
+    }.issubset(kit_metric_names)
 
 
 def test_local_dataset_export_end_to_end_smoke(tmp_path: Path):

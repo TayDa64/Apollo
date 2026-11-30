@@ -1,0 +1,113 @@
+schema_version: genre_pack_v1
+id: pop
+version: "1.0.0"
+display_name: Modern Pop
+extends: base_electronic
+family: pop
+aliases: ["modern_pop", "synth_pop", "indie_pop", "radio_pop", "upbeat_pop", "dance_pop"]
+description: Bright, hook-driven Modern Pop with anthemic four-chord progressions, tight pop drums, punchy bass, and shimmering chorus pads.
+rhythm:
+  bpm_range: [98, 130]
+  default_bpm: 116
+  swing_range: [0.0, 0.06]
+  default_swing: 0.02
+  hihat_density: "8th"
+harmony:
+  preferred_keys: ["C", "G", "D", "A", "F"]
+  scale_systems:
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 1.0
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 0.9
+  grammar:
+    section_cycles:
+      verse: [["I", "V", "vi", "IV"], ["vi", "IV", "I", "V"]]
+      chorus: [["IVmaj7", "V", "vi7", "I"], ["I", "V", "vi", "IV"]]
+      bridge: [["ii7", "IV", "vi", "V"]]
+roles:
+  mandatory_roles: ["drums", "bass", "keys"]
+  mandatory_instruments: ["kick", "snare", "bass", "piano"]
+  recommended_instruments: ["synth", "pad", "clap", "hihat", "guitar"]
+  forbidden_instruments: ["808_distorted"]
+  forbidden_drums: ["timpani_drum"]
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.40, 0.80]
+      articulations: ["crisp_backbeat", "pop_clap_layer"]
+      pattern_hints: ["pop_crisp_backbeat"]
+    bass:
+      default_instrument: bass
+      midi_range: [28, 52]
+      default_octave: 2
+      density_range: [0.35, 0.72]
+      articulations: ["tight_pop_groove"]
+      pattern_hints: ["tight_pop_groove"]
+    keys:
+      default_instrument: piano
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.35, 0.75]
+      articulations: ["anthemic_comp"]
+      pattern_hints: ["anthemic_four_chord_comp"]
+    lead:
+      default_instrument: synth
+      midi_range: [60, 96]
+      default_octave: 5
+      density_range: [0.30, 0.70]
+      articulations: ["catchy_hook"]
+      pattern_hints: ["catchy_hook_melody"]
+form:
+  sections:
+    - name: Intro
+      type: intro
+      bars: 4
+      energy_range: [0.35, 0.52]
+      tension_range: [0.28, 0.45]
+    - name: Verse 1
+      type: verse
+      bars: 8
+      energy_range: [0.55, 0.72]
+      tension_range: [0.48, 0.65]
+    - name: Pre-Chorus
+      type: pre_chorus
+      bars: 4
+      energy_range: [0.70, 0.84]
+      tension_range: [0.74, 0.90]
+    - name: Chorus 1
+      type: chorus
+      bars: 8
+      energy_range: [0.85, 0.96]
+      tension_range: [0.78, 0.92]
+    - name: Outro
+      type: outro
+      bars: 8
+      energy_range: [0.40, 0.65]
+      tension_range: [0.30, 0.55]
+  mix_targets:
+    production_preset: wide_modern
+    target_lufs_range: [-11.0, -8.5]
+    brightness_range: [0.55, 0.82]
+    warmth_range: [0.45, 0.70]
+    sub_bass_presence: [0.45, 0.75]
+exemplars:
+  - name: shimmering_anthem_hook
+    description: 116bpm C major upbeat pop with anthemic four-chord piano and synth hook
+    meter: [4, 4]
+    bpm: 116
+    key: C
+    scale: major
+    chords: ["C", "G", "Am", "F"]
+    step_grids:
+      drums: "X...S...X...S..."
+      bass: "X..x..x.X..x...."
+    pattern_hints:
+      drums: pop_crisp_backbeat
+      bass: tight_pop_groove
+      keys: anthemic_four_chord_comp
+      lead: catchy_hook_melody

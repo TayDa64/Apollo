@@ -1,0 +1,97 @@
+schema_version: genre_pack_v1
+id: drill
+version: "1.0.0"
+display_name: Drill / UK Drill
+extends: trap
+family: hiphop
+aliases: ["uk_drill", "ny_drill", "london_drill", "dark_drill", "sliding_808_drill"]
+description: UK/NY Drill with syncopated snare bounce, sliding octave 808 glides, and dark minor piano/violin motifs.
+rhythm:
+  bpm_range: [138, 150]
+  default_bpm: 144
+  swing_range: [0.0, 0.03]
+  default_swing: 0.0
+  backbeat_beats: [3.0, 4.5]
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 1.8
+    humanize_velocity_std: 0.12
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 3.0
+      hihat: 1.0
+  timelines:
+    - name: drill_counter_snare
+      role: drums
+      step_grid: "........X.....X."
+      mandatory: true
+    - name: drill_hat_syncopation
+      role: drums
+      step_grid: "x..x..x.x..x..x."
+      mandatory: false
+harmony:
+  preferred_keys: ["C", "D", "F", "G"]
+  scale_systems:
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: phrygian
+      score_plan_mode_fallback: phrygian
+      intervals: [0, 1, 3, 5, 7, 8, 10]
+      weight: 0.9
+roles:
+  mandatory_instruments: ["808", "kick", "snare", "hihat"]
+  recommended_instruments: ["piano", "strings", "violin", "choir", "bell", "rim"]
+  forbidden_instruments:
+    $add: ["organ", "brass"]
+  role_specs:
+    bass:
+      default_instrument: "808"
+      midi_range: [24, 52]
+      default_octave: 1
+      density_range: [0.30, 0.72]
+      articulations: ["808_slide", "octave_glide"]
+      pattern_hints: ["gliding_octave_808", "drill_808_slides"]
+    keys:
+      default_instrument: piano
+      midi_range: [52, 84]
+      default_octave: 4
+      density_range: [0.22, 0.55]
+      articulations: ["minor_arpeggio", "staccato"]
+      pattern_hints: ["minor_arpeggio_loop"]
+    strings:
+      default_instrument: violin
+      midi_range: [60, 91]
+      default_octave: 5
+      density_range: [0.22, 0.55]
+      articulations: ["spiccato", "tremolo"]
+      pattern_hints: ["dark_spiccato_motif"]
+form:
+  mix_targets:
+    production_preset: drill_uk
+    target_lufs_range: [-10.5, -8.0]
+    brightness_range: [0.30, 0.52]
+    warmth_range: [0.28, 0.54]
+    sub_bass_presence: [0.82, 0.98]
+verifiers:
+  soft_targets:
+    SC: { min: 0.84, ideal: 0.95, max: 1.00, weight: 1.2 }
+    PCE: { min: 1.2, ideal: 1.8, max: 2.5, weight: 0.9 }
+    BKAS: { min: 0.72, ideal: 0.88, max: 1.00, weight: 1.2 }
+    SYNC: { min: 0.25, ideal: 0.48, max: 0.74, weight: 1.1 }
+exemplars:
+  - name: south_london_slide
+    description: 144bpm D minor UK drill with counter-snare and sliding 808
+    meter: [4, 4]
+    bpm: 144
+    key: D
+    scale: natural_minor
+    chords: ["Dm", "Dm", "Bb", "A"]
+    step_grids:
+      drums: "X.......S.....S."
+      bass: "X....x....x.x..."
+    pattern_hints:
+      drums: drill_counter_snare
+      bass: gliding_octave_808
+      keys: minor_arpeggio_loop

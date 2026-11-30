@@ -1,0 +1,49 @@
+schema_version: genre_pack_v1
+id: tezeta_6_8
+version: "1.0.0"
+display_name: Tezeta 6/8 (Ethio-Jazz)
+extends: ethio_jazz
+mixins: [ethiopian_qenet, compound_6_8]
+family: ethiopian
+aliases: ["tizita_6_8", "tezeta", "tizita_jazz", "ethio_6_8"]
+description: Compound 6/8 Tezeta Ethio-Jazz in Tizita Minor [0,2,3,7,8] with kebero 3+3 pulse and 5-against-12 jazz organ harmony.
+rhythm:
+  bpm_range: [92, 116]
+  default_bpm: 104
+  allowed_meters: [[6, 8], [12, 8]]
+  default_meter: [6, 8]
+  subdivision_grid: "12_compound"
+  feel: compound_3_3
+  swing_range: [0.10, 0.24]
+  default_swing: 0.16
+  backbeat_beats: [1.0, 4.0]
+roles:
+  role_specs:
+    drums:
+      default_instrument: kebero
+      midi_range: [35, 70]
+      density_range: [0.35, 0.72]
+      articulations: ["kebero_6_8", "afro_bell"]
+      pattern_hints: ["kebero_6_8", "afro_bell_timeline"]
+verifiers:
+  soft_targets:
+    SC: { min: 0.88, ideal: 0.97, max: 1.00, weight: 1.4 }
+    PCE: { min: 1.7, ideal: 2.2, max: 2.7, weight: 1.0 }
+    BKAS: { min: 0.40, ideal: 0.60, max: 0.80, weight: 0.8 }
+    VLC: { min: 0.4, ideal: 1.8, max: 2.8, weight: 1.1 }
+    SYNC: { min: 0.25, ideal: 0.45, max: 0.62, weight: 1.1 }
+exemplars:
+  - name: tezeta_compound_addis
+    description: 6/8 A Tizita Minor kebero + Afro-bell 5-against-12 Ethio-Jazz vamp
+    meter: [6, 8]
+    bpm: 104
+    key: A
+    scale: tizita_minor
+    chords: ["Am", "Am", "Fmaj7", "Esus4"]
+    step_grids:
+      drums: "X..o.xX..o.x"
+      bass: "X....xX..x.."
+    pattern_hints:
+      drums: kebero_6_8
+      bass: ostinato_hypnotic
+      lead: wide_leap_legato

@@ -1,11 +1,26 @@
-"""Quality Validation Suite - Industry-standard metrics for generated music."""
+"""Quality Validation Suite - GenrePack v1 backed deterministic MIR metrics."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Dict, Tuple, Optional, Set
+from typing import Any, List, Dict, Tuple, Optional, Sequence, Set
 from enum import Enum
 import statistics
 import math
 import logging
+
+from ..genre_packs import normalize_genre_key, resolve_genre_pack
+from ..schemas.genre_pack import GenrePackV1, MetricBandV1
+from .midi_features import (
+    compute_empty_bar_ratio,
+    compute_groove_pattern_similarity,
+    compute_pitch_class_entropy,
+    compute_polyphony_rate,
+    compute_scale_consistency,
+    compute_syncopation_index,
+    note_name_to_pitch_class,
+    score_triangular_band,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -116,13 +131,30 @@ except ImportError:
         "synth": (21, 108),
     }
 
-# Scale definitions (semitones from root)
-SCALES = {
+# Scale definitions (semitones from root) — Western modes + Ethiopian Qenet SOT
+SCALES: Dict[str, List[int]] = {
     "major": [0, 2, 4, 5, 7, 9, 11],
+    "ionian": [0, 2, 4, 5, 7, 9, 11],
     "minor": [0, 2, 3, 5, 7, 8, 10],
+    "natural_minor": [0, 2, 3, 5, 7, 8, 10],
+    "aeolian": [0, 2, 3, 5, 7, 8, 10],
+    "harmonic_minor": [0, 2, 3, 5, 7, 8, 11],
+    "melodic_minor": [0, 2, 3, 5, 7, 9, 11],
     "dorian": [0, 2, 3, 5, 7, 9, 10],
+    "phrygian": [0, 1, 3, 5, 7, 8, 10],
+    "lydian": [0, 2, 4, 6, 7, 9, 11],
     "mixolydian": [0, 2, 4, 5, 7, 9, 10],
+    "locrian": [0, 1, 3, 5, 6, 8, 10],
+    "pentatonic_major": [0, 2, 4, 7, 9],
+    "pentatonic_minor": [0, 3, 5, 7, 10],
     "blues": [0, 3, 5, 6, 7, 10],
+    # Ethiopian Qenet intervals matching ethiopian_sot.py & ethiopian_qenet.yaml
+    "tizita_minor": [0, 2, 3, 7, 8],
+    "tizita_major": [0, 2, 4, 7, 9],
+    "bati_minor": [0, 3, 5, 7, 10],
+    "bati_major": [0, 4, 5, 7, 11],
+    "ambassel": [0, 1, 5, 7, 8],
+    "anchihoye": [0, 1, 5, 6, 9],
     "chromatic": list(range(12)),
 }
 
@@ -132,6 +164,93 @@ NOTE_TO_NUM = {
     "E": 4, "F": 5, "F#": 6, "Gb": 6, "G": 7, "G#": 8,
     "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11,
 }
+
+
+def resolve_scale_intervals(
+    scale: str,
+    *,
+    genre_pack: Optional[GenrePackV1] = None,
+) -> Tuple[str, List[int]]:
+    """Resolve exact pitch-class intervals from a ``GenrePackV1`` or canonical ``SCALES``."""
+    norm_scale = normalize_genre_key(scale) or str(scale or "major").strip().lower()
+
+    if genre_pack is not None:
+        # 1. Exact scale system name match inside the pack
+        for ss in genre_pack.harmony.scale_systems:
+            if normalize_genre_key(ss.name) == norm_scale:
+                return ss.name, list(ss.intervals)
+        # 2. If ScorePlanV1 mode fallback matches primary scale (e.g. mode='minor' -> tizita_minor)
+        prim = genre_pack.primary_scale
+        if normalize_genre_key(prim.score_plan_mode_fallback) == norm_scale:
+            return prim.name, list(prim.intervals)
+        # 3. Highest-weight scale system matching that mode fallback
+        matching = [
+            ss
+            for ss in genre_pack.harmony.scale_systems
+            if normalize_genre_key(ss.score_plan_mode_fallback) == norm_scale
+        ]
+        if matching:
+            best = max(matching, key=lambda s: s.weight)
+            return best.name, list(best.intervals)
+
+    if norm_scale in SCALES:
+        return norm_scale, list(SCALES[norm_scale])
+    return "major", list(SCALES["major"])
+
+
+def score_metric_band(
+    metric_id: str,
+    value: float,
+    band: MetricBandV1,
+    *,
+    bkas_mode: str = "lock",
+) -> float:
+    """Score a raw MIR metric against a ``GenrePackV1`` ``MetricBandV1``.
+
+    Uses ``score_triangular_band(x; min, ideal, max)`` for inverted-U metrics
+    while keeping natural ceiling/floor plateaus for monotonic metrics
+    (``SC=1.0``, ``ADC=1.0``, ``lock BKAS=1.0``, ``EB=0.0``, smooth ``VLC``).
+    """
+    key = metric_id.strip().upper()
+    if key in ("SC", "ADC") or (key == "BKAS" and bkas_mode == "lock"):
+        if band.ideal <= value <= band.max and band.max >= 0.99:
+            return 1.0
+    elif key == "EB":
+        if band.min <= value <= band.ideal:
+            return 1.0
+    elif key == "VLC":
+        if band.min <= value <= band.ideal:
+            return 1.0
+    return score_triangular_band(value, band.min, band.ideal, band.max)
+
+
+def _profile_from_genre_pack(pack: GenrePackV1) -> Dict[str, Any]:
+    """Derive a quality profile dict directly from a resolved ``GenrePackV1``."""
+    densities = [rs.density_range for rs in pack.roles.role_specs.values()]
+    if densities:
+        min_d = max(0.5, min(d[0] for d in densities) * 5.0)
+        max_d = max(min_d + 1.5, max(d[1] for d in densities) * 8.0)
+    else:
+        min_d, max_d = (1.5, 6.0)
+
+    vel_std = pack.rhythm.groove_template.humanize_velocity_std
+    vel_min = max(0.04, round(vel_std * 0.65, 3))
+    timing_ms = pack.rhythm.groove_template.humanize_timing_ms
+    swing_hi = pack.rhythm.swing_range[1]
+    timing_max = max(0.05, min(0.25, round(timing_ms / 100.0 + swing_hi * 0.4, 3)))
+
+    return {
+        "tempo_range": (float(pack.rhythm.bpm_range[0]), float(pack.rhythm.bpm_range[1])),
+        "velocity_variance_min": vel_min,
+        "note_density_range": (round(min_d, 2), round(max_d, 2)),
+        "timing_variance_max": timing_max,
+        "feel": pack.rhythm.feel,
+        "swing_range": pack.rhythm.swing_range,
+        "default_meter": pack.rhythm.default_meter,
+        "bass_kick_mode": pack.roles.bass_kick_mode,
+        "requires_drums": pack.roles.requires_drums,
+        "soft_targets": pack.verifiers.soft_targets,
+    }
 
 
 class QualityValidator:
@@ -146,22 +265,42 @@ class QualityValidator:
         self.strict_mode = strict_mode
         self.genre_profiles = self._load_genre_profiles()
     
+    def _resolve_pack_and_profile(
+        self,
+        genre: str,
+        genre_pack: Optional[GenrePackV1] = None,
+    ) -> Tuple[Optional[GenrePackV1], Dict[str, Any]]:
+        """Resolve ``GenrePackV1`` first, falling back to legacy profiles."""
+        pack = genre_pack
+        if pack is None and genre:
+            try:
+                pack = resolve_genre_pack(genre)
+            except Exception:
+                pack = None
+        if pack is not None:
+            return pack, _profile_from_genre_pack(pack)
+        norm = normalize_genre_key(genre)
+        profile = self.genre_profiles.get(norm, self.genre_profiles.get(genre, self.genre_profiles["pop"]))
+        return None, profile
+
     def validate(self, notes, genre="pop", key="C", scale="major", tempo=120, 
                  ticks_per_beat=480, **kwargs) -> ValidationReport:
-        """Run full validation suite.
+        """Run full validation suite backed by ``GenrePack v1`` exact intervals & ``soft_targets``.
         
         Args:
             notes: List of (start_tick, duration_ticks, pitch, velocity) tuples
-            genre: Music genre for conformance checks
+            genre: Music genre ID or alias for GenrePack v1 resolution
             key: Root note for scale analysis
-            scale: Scale type for theory checks
+            scale: Scale name or ScorePlanV1 mode fallback
             tempo: Tempo in BPM
             ticks_per_beat: MIDI ticks per beat
             **kwargs: Additional parameters:
                 instrument: Instrument name for pitch range checks
                 reference_notes: List[Tuple] — drum/reference note tuples for BKAS
-                    (kick = MIDI pitch 36)
                 tension_curve_data: List[float] — tension curve for ADC analysis
+                genre_pack: Optional pre-resolved ``GenrePackV1``
+                time_signature: Optional ``(num, den)`` meter tuple
+                scale_intervals: Optional explicit pitch-class interval list
             
         Returns:
             ValidationReport with all metrics and recommendations
@@ -170,32 +309,51 @@ class QualityValidator:
             return self._create_empty_report()
         
         instrument = kwargs.get("instrument", "piano")
+        genre_pack, _profile = self._resolve_pack_and_profile(genre, kwargs.get("genre_pack"))
+        raw_ts = kwargs.get("time_signature")
+        time_signature: Tuple[int, int] = (
+            (int(raw_ts[0]), int(raw_ts[1]))
+            if isinstance(raw_ts, (tuple, list)) and len(raw_ts) == 2
+            else (genre_pack.rhythm.default_meter if genre_pack is not None else (4, 4))
+        )
+        scale_intervals = kwargs.get("scale_intervals")
         metrics = []
         
         # MIDI Quality Metrics
-        metrics.append(self.analyze_note_density(notes, ticks_per_beat, genre))
+        metrics.append(self.analyze_note_density(notes, ticks_per_beat, genre, genre_pack=genre_pack))
         metrics.append(self.analyze_velocity_distribution(notes))
         metrics.append(self.analyze_pitch_range(notes, instrument))
         metrics.append(self.analyze_duration_distribution(notes, ticks_per_beat))
         metrics.append(self.analyze_note_count(notes))
         metrics.append(self.analyze_note_overlap(notes))
+        metrics.append(self.analyze_empty_bars(notes, ticks_per_beat, time_signature=time_signature, genre_pack=genre_pack))
+        metrics.append(self.analyze_polyphony_rate(notes, genre_pack=genre_pack))
         
         # Humanization Metrics
-        metrics.append(self.analyze_timing_variance(notes, ticks_per_beat, genre))
+        metrics.append(self.analyze_timing_variance(notes, ticks_per_beat, genre, genre_pack=genre_pack))
         metrics.append(self.analyze_velocity_variance(notes))
         metrics.append(self.analyze_repetition(notes, ticks_per_beat))
         metrics.append(self.analyze_velocity_patterns(notes))
         metrics.append(self.analyze_note_spacing(notes, ticks_per_beat))
         
-        # Music Theory Metrics
-        metrics.append(self.analyze_scale_adherence(notes, key, scale))
+        # Music Theory Metrics (GenrePack v1 exact intervals & PCE)
+        metrics.append(
+            self.analyze_scale_adherence(
+                notes, key, scale, genre_pack=genre_pack, scale_intervals=scale_intervals
+            )
+        )
+        metrics.append(
+            self.analyze_pitch_class_entropy(
+                notes, ticks_per_beat, time_signature=time_signature, genre_pack=genre_pack
+            )
+        )
         metrics.append(self.analyze_pitch_variety(notes))
         metrics.append(self.analyze_interval_distribution(notes))
         metrics.append(self.analyze_melodic_contour(notes))
         
         # Genre Conformance
-        metrics.append(self.analyze_tempo_conformance(tempo, genre))
-        metrics.append(self.analyze_genre_velocity_profile(notes, genre))
+        metrics.append(self.analyze_tempo_conformance(tempo, genre, genre_pack=genre_pack))
+        metrics.append(self.analyze_genre_velocity_profile(notes, genre, genre_pack=genre_pack))
         
         # Structure Metrics
         metrics.append(self.analyze_phrase_structure(notes, ticks_per_beat))
@@ -207,20 +365,39 @@ class QualityValidator:
         metrics.append(self.analyze_velocity_progression(notes))
         metrics.append(self.analyze_accent_patterns(notes))
         
-        # Rhythm Metrics
+        # Rhythm Metrics (meter-aware SYNC & GPS)
         metrics.append(self.analyze_rhythmic_complexity(notes, ticks_per_beat))
-        metrics.append(self.analyze_syncopation(notes, ticks_per_beat))
+        metrics.append(
+            self.analyze_syncopation(
+                notes, ticks_per_beat, time_signature=time_signature, genre_pack=genre_pack
+            )
+        )
+        metrics.append(
+            self.analyze_groove_pattern_similarity(
+                notes, ticks_per_beat, time_signature=time_signature, genre_pack=genre_pack
+            )
+        )
         metrics.append(self.analyze_note_duration_variety(notes, ticks_per_beat))
         
-        # Sprint 2: Critic-based metrics (when module available)
+        # Critic-based metrics (GenrePack-calibrated VLC, BKAS, ADC)
         if _HAS_CRITICS:
-            metrics.append(self.analyze_voice_leading_cost(notes, key))
+            metrics.append(self.analyze_voice_leading_cost(notes, key, genre_pack=genre_pack))
             reference_notes = kwargs.get("reference_notes")
-            metrics.append(self.analyze_bass_kick_alignment(notes, reference_notes))
+            metrics.append(
+                self.analyze_bass_kick_alignment(
+                    notes, reference_notes, genre_pack=genre_pack
+                )
+            )
             tension_curve_data = kwargs.get("tension_curve_data")
-            metrics.append(self.analyze_arrangement_density(
-                notes, tension_curve_data, ticks_per_beat
-            ))
+            metrics.append(
+                self.analyze_arrangement_density(
+                    notes,
+                    tension_curve_data,
+                    ticks_per_beat,
+                    time_signature=time_signature,
+                    genre_pack=genre_pack,
+                )
+            )
         
         # Calculate scores
         overall_score = self._calculate_overall_score(metrics)
@@ -242,7 +419,7 @@ class QualityValidator:
 
     # MIDI Quality Metrics
     
-    def analyze_note_density(self, notes, ticks_per_beat, genre) -> MetricResult:
+    def analyze_note_density(self, notes, ticks_per_beat, genre, *, genre_pack: Optional[GenrePackV1] = None) -> MetricResult:
         """Analyze notes per beat."""
         if not notes:
             return self._create_failing_metric("Note Density", MetricCategory.MIDI_QUALITY)
@@ -250,7 +427,7 @@ class QualityValidator:
         total_beats = (max(n[0] + n[1] for n in notes)) / ticks_per_beat
         notes_per_beat = len(notes) / max(total_beats, 1)
         
-        profile = self.genre_profiles.get(genre, self.genre_profiles["pop"])
+        _pack, profile = self._resolve_pack_and_profile(genre, genre_pack)
         min_density, max_density = profile["note_density_range"]
         
         # Normalize score: 1.0 if within range, decreases outside
@@ -497,29 +674,38 @@ class QualityValidator:
 
     # Humanization Metrics
     
-    def analyze_timing_variance(self, notes, ticks_per_beat, genre) -> MetricResult:
-        """Detect robotic vs humanized timing."""
+    def analyze_timing_variance(
+        self,
+        notes,
+        ticks_per_beat,
+        genre,
+        *,
+        genre_pack: Optional[GenrePackV1] = None,
+    ) -> MetricResult:
+        """Detect robotic vs humanized timing using GenrePack v1 feel/swing targets."""
         if len(notes) < 2:
             return self._create_failing_metric("Timing Variance", MetricCategory.HUMANIZATION)
         
-        # Check for perfectly quantized notes (all start on exact beat divisions)
         starts = [n[0] for n in notes]
-        
-        # Calculate timing deviations from perfect quantization
         deviations = []
         for start in starts:
-            # Find nearest 16th note position
             nearest_16th = round(start / (ticks_per_beat / 4)) * (ticks_per_beat / 4)
             deviation = abs(start - nearest_16th)
             deviations.append(deviation / ticks_per_beat)
         
         avg_deviation = statistics.mean(deviations)
         
-        profile = self.genre_profiles.get(genre, self.genre_profiles["pop"])
-        max_variance = profile.get("timing_variance_max", 0.10)
-        
-        # EDM should be more quantized, jazz more loose
-        if genre == "edm":
+        pack, profile = self._resolve_pack_and_profile(genre, genre_pack)
+        max_variance = float(profile.get("timing_variance_max", 0.10))
+        feel = str(profile.get("feel", "straight"))
+        if pack is not None:
+            if feel in ("straight", "half_time", "double_time") and pack.rhythm.default_swing <= 0.04:
+                ideal_range = (0.0, min(0.05, max_variance))
+            elif feel in ("swing", "compound_3_3", "afro_shaker", "rubato"):
+                ideal_range = (0.02, max(0.08, max_variance))
+            else:
+                ideal_range = (0.01, max(0.06, max_variance))
+        elif genre == "edm":
             ideal_range = (0.0, 0.03)
         elif genre == "jazz":
             ideal_range = (0.03, 0.15)
@@ -532,12 +718,12 @@ class QualityValidator:
             details = f"Good humanization ({avg_deviation:.3f} beat deviation)"
             suggestions = []
         elif avg_deviation < ideal_range[0]:
-            score = max(0.5, avg_deviation / ideal_range[0])
+            score = max(0.5, avg_deviation / max(ideal_range[0], 1e-6))
             level = self._score_to_level(score)
             details = f"Robotic timing ({avg_deviation:.3f} beat deviation)"
             suggestions = ["Add micro-timing variations for humanization"]
         else:
-            score = max(0.3, 1.0 - (avg_deviation - ideal_range[1]) / ideal_range[1])
+            score = max(0.3, 1.0 - (avg_deviation - ideal_range[1]) / max(ideal_range[1], 1e-6))
             level = self._score_to_level(score)
             details = f"Excessive timing variance ({avg_deviation:.3f})"
             suggestions = ["Reduce timing variations for tighter feel"]
@@ -732,48 +918,61 @@ class QualityValidator:
     
     # Music Theory Metrics
     
-    def analyze_scale_adherence(self, notes, key, scale) -> MetricResult:
-        """Calculate percentage of notes in scale."""
+    def analyze_scale_adherence(
+        self,
+        notes,
+        key,
+        scale,
+        *,
+        genre_pack: Optional[GenrePackV1] = None,
+        scale_intervals: Optional[Sequence[int]] = None,
+    ) -> MetricResult:
+        """Calculate exact Scale Consistency (SC) using GenrePack v1 / Qenet intervals."""
         if not notes:
             return self._create_failing_metric("Scale Adherence", MetricCategory.MUSIC_THEORY)
         
-        # Get root note number
-        root = NOTE_TO_NUM.get(key.upper(), 0)
-        
-        # Get scale intervals
-        scale_intervals = SCALES.get(scale.lower(), SCALES["major"])
-        
-        # Create set of all valid MIDI notes in this scale
-        valid_notes = set()
-        for octave in range(11):
-            for interval in scale_intervals:
-                valid_notes.add((root + interval + octave * 12) % 12)
-        
-        # Check each note
-        pitches = [n[2] for n in notes]
-        in_scale = sum(1 for p in pitches if (p % 12) in valid_notes)
-        adherence = in_scale / len(pitches)
-        
-        if adherence >= 0.9:
-            score = 1.0
-            level = QualityLevel.EXCELLENT
-            details = f"{adherence:.1%} notes in {key} {scale}"
-            suggestions = []
-        elif adherence >= 0.7:
-            score = 0.8
-            level = QualityLevel.GOOD
-            details = f"{adherence:.1%} notes in {key} {scale}"
-            suggestions = ["Some chromatic notes detected"]
-        elif adherence >= 0.5:
-            score = 0.6
-            level = QualityLevel.ACCEPTABLE
-            details = f"{adherence:.1%} notes in {key} {scale}"
-            suggestions = ["Consider staying closer to the scale"]
+        root = note_name_to_pitch_class(key)
+        if scale_intervals is not None:
+            resolved_scale_name = str(scale)
+            intervals = [int(iv) % 12 for iv in scale_intervals]
         else:
-            score = 0.3
-            level = QualityLevel.POOR
-            details = f"Only {adherence:.1%} notes in {key} {scale}"
-            suggestions = ["Many notes outside the scale - check key/scale settings"]
+            resolved_scale_name, intervals = resolve_scale_intervals(scale, genre_pack=genre_pack)
+        
+        adherence = compute_scale_consistency(notes, root, intervals)
+        
+        band = genre_pack.verifiers.soft_targets.get("SC") if genre_pack is not None else None
+        if band is not None:
+            score = score_metric_band("SC", adherence, band)
+            level = self._score_to_level(score)
+            t_min, t_max = band.min, band.max
+            details = f"{adherence:.1%} notes in {key} {resolved_scale_name} (intervals={intervals})"
+            suggestions = (
+                []
+                if adherence >= band.min
+                else [f"Increase scale adherence to {key} {resolved_scale_name} (min {band.min:.2f})"]
+            )
+        else:
+            t_min, t_max = 0.7, 1.0
+            if adherence >= 0.9:
+                score = 1.0
+                level = QualityLevel.EXCELLENT
+                details = f"{adherence:.1%} notes in {key} {resolved_scale_name}"
+                suggestions = []
+            elif adherence >= 0.7:
+                score = 0.8
+                level = QualityLevel.GOOD
+                details = f"{adherence:.1%} notes in {key} {resolved_scale_name}"
+                suggestions = ["Some chromatic notes detected"]
+            elif adherence >= 0.5:
+                score = 0.6
+                level = QualityLevel.ACCEPTABLE
+                details = f"{adherence:.1%} notes in {key} {resolved_scale_name}"
+                suggestions = ["Consider staying closer to the scale"]
+            else:
+                score = 0.3
+                level = QualityLevel.POOR
+                details = f"Only {adherence:.1%} notes in {key} {resolved_scale_name}"
+                suggestions = ["Many notes outside the scale - check key/scale settings"]
         
         return MetricResult(
             name="Scale Adherence",
@@ -781,10 +980,122 @@ class QualityValidator:
             value=adherence,
             normalized_score=score,
             quality_level=level,
-            threshold_min=0.7,
-            threshold_max=1.0,
+            threshold_min=t_min,
+            threshold_max=t_max,
             details=details,
             suggestions=suggestions
+        )
+
+    def analyze_pitch_class_entropy(
+        self,
+        notes,
+        ticks_per_beat: int = 480,
+        *,
+        time_signature: Tuple[int, int] = (4, 4),
+        genre_pack: Optional[GenrePackV1] = None,
+    ) -> MetricResult:
+        """Analyze Pitch-Class Entropy (PCE) over 4-bar windows against GenrePack soft_targets."""
+        if not notes:
+            return self._create_failing_metric("Pitch-Class Entropy (PCE)", MetricCategory.MUSIC_THEORY)
+        pce = compute_pitch_class_entropy(
+            notes, ticks_per_beat=ticks_per_beat, time_signature=time_signature, window_bars=4
+        )
+        band = genre_pack.verifiers.soft_targets.get("PCE") if genre_pack is not None else None
+        if band is not None:
+            score = score_metric_band("PCE", pce, band)
+            t_min, t_max = band.min, band.max
+        else:
+            score = score_triangular_band(pce, 1.0, 2.3, 3.6)
+            t_min, t_max = 1.0, 3.6
+        level = self._score_to_level(score)
+        suggestions = (
+            []
+            if t_min <= pce <= t_max
+            else [f"Target pitch-class entropy between {t_min:.1f} and {t_max:.1f} bits (got {pce:.2f})"]
+        )
+        return MetricResult(
+            name="Pitch-Class Entropy (PCE)",
+            category=MetricCategory.MUSIC_THEORY,
+            value=pce,
+            normalized_score=score,
+            quality_level=level,
+            threshold_min=t_min,
+            threshold_max=t_max,
+            details=f"4-bar pitch-class entropy: {pce:.2f} bits (target {t_min:.1f}-{t_max:.1f})",
+            suggestions=suggestions,
+        )
+
+    def analyze_empty_bars(
+        self,
+        notes,
+        ticks_per_beat: int = 480,
+        *,
+        time_signature: Tuple[int, int] = (4, 4),
+        genre_pack: Optional[GenrePackV1] = None,
+    ) -> MetricResult:
+        """Analyze Empty-Bar / Dead-Air ratio (EB) against GenrePack invariants."""
+        eb = compute_empty_bar_ratio(
+            notes, ticks_per_beat=ticks_per_beat, time_signature=time_signature, exclude_drums=False
+        )
+        band = genre_pack.verifiers.soft_targets.get("EB") if genre_pack is not None else None
+        max_eb = (
+            genre_pack.verifiers.hard_invariants.max_empty_bar_ratio
+            if genre_pack is not None
+            else 0.08
+        )
+        if band is not None:
+            score = score_metric_band("EB", eb, band)
+            t_max = band.max
+        else:
+            score = 1.0 if eb <= 0.0 else max(0.0, 1.0 - eb / max(max_eb, 0.05))
+            t_max = max_eb
+        level = self._score_to_level(score)
+        suggestions = [] if eb <= t_max else [f"Eliminate dead-air bars (EB={eb:.2%}, max {t_max:.2%})"]
+        return MetricResult(
+            name="Empty-Bar Ratio (EB)",
+            category=MetricCategory.MIDI_QUALITY,
+            value=eb,
+            normalized_score=score,
+            quality_level=level,
+            threshold_min=0.0,
+            threshold_max=t_max,
+            details=f"Empty-bar ratio: {eb:.1%} (max {t_max:.1%})",
+            suggestions=suggestions,
+        )
+
+    def analyze_polyphony_rate(
+        self,
+        notes,
+        *,
+        genre_pack: Optional[GenrePackV1] = None,
+    ) -> MetricResult:
+        """Analyze duration-weighted Polyphony Rate (POLY) against GenrePack soft_targets."""
+        if not notes:
+            return self._create_failing_metric("Polyphony Rate (POLY)", MetricCategory.MIDI_QUALITY)
+        poly = compute_polyphony_rate(notes, exclude_drums=False)
+        band = genre_pack.verifiers.soft_targets.get("POLY") if genre_pack is not None else None
+        if band is not None:
+            score = score_metric_band("POLY", poly, band)
+            t_min, t_max = band.min, band.max
+        else:
+            score = score_triangular_band(poly, 1.0, 3.0, 6.0)
+            t_min, t_max = 1.0, 6.0
+        level = self._score_to_level(score)
+        suggestions = (
+            []
+            if t_min <= poly <= t_max
+            else [f"Adjust voicing polyphony into [{t_min:.1f}, {t_max:.1f}] (got {poly:.2f})"]
+        )
+        return MetricResult(
+            name="Polyphony Rate (POLY)",
+            category=MetricCategory.MIDI_QUALITY,
+            value=poly,
+            normalized_score=score,
+            quality_level=level,
+            threshold_min=t_min,
+            threshold_max=t_max,
+            details=f"Mean simultaneous voices: {poly:.2f} (target {t_min:.1f}-{t_max:.1f})",
+            suggestions=suggestions,
         )
     
     def analyze_pitch_variety(self, notes) -> MetricResult:
@@ -933,26 +1244,32 @@ class QualityValidator:
     
     # Genre Conformance Metrics
     
-    def analyze_tempo_conformance(self, tempo, genre) -> MetricResult:
-        """Check tempo within genre norms."""
-        profile = self.genre_profiles.get(genre, self.genre_profiles["pop"])
+    def analyze_tempo_conformance(
+        self,
+        tempo,
+        genre,
+        *,
+        genre_pack: Optional[GenrePackV1] = None,
+    ) -> MetricResult:
+        """Check tempo within GenrePack v1 norms."""
+        _pack, profile = self._resolve_pack_and_profile(genre, genre_pack)
         min_tempo, max_tempo = profile["tempo_range"]
         
         if min_tempo <= tempo <= max_tempo:
             score = 1.0
             level = QualityLevel.EXCELLENT
-            details = f"Tempo {tempo} BPM fits {genre} ({min_tempo}-{max_tempo})"
+            details = f"Tempo {tempo} BPM fits {genre} ({min_tempo:.0f}-{max_tempo:.0f})"
             suggestions = []
         elif tempo < min_tempo:
-            score = max(0.4, tempo / min_tempo)
+            score = max(0.4, tempo / max(min_tempo, 1.0))
             level = self._score_to_level(score)
             details = f"Tempo {tempo} BPM slow for {genre}"
-            suggestions = [f"Consider tempo between {min_tempo}-{max_tempo} BPM for {genre}"]
+            suggestions = [f"Consider tempo between {min_tempo:.0f}-{max_tempo:.0f} BPM for {genre}"]
         else:
-            score = max(0.4, min_tempo / tempo)
+            score = max(0.4, max_tempo / max(tempo, 1.0))
             level = self._score_to_level(score)
             details = f"Tempo {tempo} BPM fast for {genre}"
-            suggestions = [f"Consider tempo between {min_tempo}-{max_tempo} BPM for {genre}"]
+            suggestions = [f"Consider tempo between {min_tempo:.0f}-{max_tempo:.0f} BPM for {genre}"]
         
         return MetricResult(
             name="Tempo Conformance",
@@ -966,20 +1283,26 @@ class QualityValidator:
             suggestions=suggestions
         )
     
-    def analyze_genre_velocity_profile(self, notes, genre) -> MetricResult:
-        """Analyze if velocity profile matches genre expectations."""
+    def analyze_genre_velocity_profile(
+        self,
+        notes,
+        genre,
+        *,
+        genre_pack: Optional[GenrePackV1] = None,
+    ) -> MetricResult:
+        """Analyze if velocity profile matches GenrePack v1 expectations."""
         if not notes:
             return self._create_failing_metric("Genre Velocity Profile", MetricCategory.GENRE_CONFORMANCE)
         
         velocities = [n[3] for n in notes]
         
-        if len(velocities) > 1:
+        if len(velocities) > 1 and statistics.mean(velocities) > 0:
             cv = statistics.stdev(velocities) / statistics.mean(velocities)
         else:
-            cv = 0
+            cv = 0.0
         
-        profile = self.genre_profiles.get(genre, self.genre_profiles["pop"])
-        min_variance = profile.get("velocity_variance_min", 0.06)
+        _pack, profile = self._resolve_pack_and_profile(genre, genre_pack)
+        min_variance = float(profile.get("velocity_variance_min", 0.06))
         
         if cv >= min_variance:
             score = 1.0
@@ -987,7 +1310,7 @@ class QualityValidator:
             details = f"Velocity profile fits {genre} (CV={cv:.3f})"
             suggestions = []
         else:
-            score = max(0.5, cv / min_variance)
+            score = max(0.5, cv / max(min_variance, 1e-6))
             level = self._score_to_level(score)
             details = f"Velocity too uniform for {genre} (CV={cv:.3f})"
             suggestions = [f"Increase velocity variation for {genre} (min CV={min_variance:.2f})"]
@@ -1307,27 +1630,19 @@ class QualityValidator:
     
     # Rhythm Metrics
     
-    def analyze_voice_leading_cost(self, notes, key="C") -> MetricResult:
-        """Analyse voice-leading cost using the VLC critic.
-
-        Extracts voicings by grouping simultaneous notes (same start tick),
-        then delegates to ``compute_vlc``.
-
-        Args:
-            notes: List of (start_tick, duration_ticks, pitch, velocity) tuples.
-            key: Root note (reserved for future key-aware VLC weighting).
-
-        Returns:
-            MetricResult with category MUSIC_THEORY.
-        """
+    def analyze_voice_leading_cost(
+        self,
+        notes,
+        key="C",
+        *,
+        genre_pack: Optional[GenrePackV1] = None,
+    ) -> MetricResult:
+        """Analyse voice-leading cost using the VLC critic and GenrePack soft_targets."""
         if not _HAS_CRITICS:
             return self._create_acceptable_metric(
                 "Voice Leading Cost (VLC)", MetricCategory.MUSIC_THEORY, 0.7
             )
 
-        # Group simultaneous notes by tick to extract voicings.
-        # Filter to chord register (MIDI 48-96 / C3-C7) to exclude
-        # drum hits and bass notes that inflate voice-leading cost.
         from collections import defaultdict
         tick_groups: Dict[int, List[int]] = defaultdict(list)
         for start_tick, _dur, pitch, _vel in notes:
@@ -1341,23 +1656,36 @@ class QualityValidator:
             if len(tick_groups[t]) >= 2
         ]
 
-        if len(voicings) < 2:
-            return self._create_acceptable_metric(
-                "Voice Leading Cost (VLC)", MetricCategory.MUSIC_THEORY, 0.7
+        band = genre_pack.verifiers.soft_targets.get("VLC") if genre_pack is not None else None
+        vlc_threshold = band.max if band is not None else 3.0
+        result = compute_vlc(voicings, threshold=vlc_threshold)
+
+        if result.degenerate:
+            return MetricResult(
+                name="Voice Leading Cost (VLC)",
+                category=MetricCategory.MUSIC_THEORY,
+                value=0.0,
+                normalized_score=0.0,
+                quality_level=QualityLevel.FAILING,
+                threshold_min=band.min if band is not None else 0.0,
+                threshold_max=vlc_threshold,
+                details=result.details,
+                suggestions=["Add at least 2 multi-voice chord voicings for harmonic voice leading."],
             )
 
-        result = compute_vlc(voicings)
         vlc = result.value
-
-        # Stepped threshold mapping
-        if vlc < 1.5:
-            normalized, level = 1.0, QualityLevel.EXCELLENT
-        elif vlc < 3.0:
-            normalized, level = 0.8, QualityLevel.GOOD
-        elif vlc < 5.0:
-            normalized, level = 0.6, QualityLevel.ACCEPTABLE
+        if band is not None:
+            normalized = score_metric_band("VLC", vlc, band)
+            level = self._score_to_level(normalized)
         else:
-            normalized, level = 0.3, QualityLevel.POOR
+            if vlc < 1.5:
+                normalized, level = 1.0, QualityLevel.EXCELLENT
+            elif vlc < 3.0:
+                normalized, level = 0.8, QualityLevel.GOOD
+            elif vlc < 5.0:
+                normalized, level = 0.6, QualityLevel.ACCEPTABLE
+            else:
+                normalized, level = 0.3, QualityLevel.POOR
 
         suggestions: List[str] = []
         if not result.passed:
@@ -1369,61 +1697,73 @@ class QualityValidator:
             value=vlc,
             normalized_score=normalized,
             quality_level=level,
-            threshold_min=0.0,
+            threshold_min=band.min if band is not None else 0.0,
             threshold_max=result.threshold,
             details=result.details,
             suggestions=suggestions,
         )
     
-    def analyze_bass_kick_alignment(self, notes, reference_notes=None) -> MetricResult:
-        """Analyse bass-kick alignment using the BKAS critic.
-
-        Extracts bass notes (pitch < 60 MIDI) from *notes* and kick event
-        ticks (MIDI note 36) from *reference_notes*.
-
-        Args:
-            notes: List of (start_tick, duration_ticks, pitch, velocity) tuples.
-            reference_notes: Optional list of note tuples containing drum events.
-                Kick hits are identified as MIDI pitch 36.
-
-        Returns:
-            MetricResult with category RHYTHM.
-        """
+    def analyze_bass_kick_alignment(
+        self,
+        notes,
+        reference_notes=None,
+        *,
+        genre_pack: Optional[GenrePackV1] = None,
+    ) -> MetricResult:
+        """Analyse bass-kick alignment using the genre-parameterized BKAS critic."""
         if not _HAS_CRITICS:
             return self._create_acceptable_metric(
                 "Bass-Kick Alignment (BKAS)", MetricCategory.RHYTHM, 0.7
             )
 
-        # Extract bass notes (pitch < 60)
         bass_notes = [{"tick": int(n[0])} for n in notes if int(n[2]) < 60]
-
-        # Extract kick ticks (MIDI 36) from reference_notes
         kick_ticks: List[int] = []
         if reference_notes:
-            kick_ticks = [int(n[0]) for n in reference_notes if int(n[2]) == 36]
+            kick_ticks = [int(n[0]) for n in reference_notes if int(n[2]) in (35, 36)]
 
-        if not bass_notes or not kick_ticks:
+        bkas_mode = genre_pack.roles.bass_kick_mode if genre_pack is not None else "lock"
+        require_drums = (
+            bool(genre_pack.roles.requires_drums and genre_pack.verifiers.hard_invariants.require_drums)
+            if genre_pack is not None
+            else True
+        )
+        band = genre_pack.verifiers.soft_targets.get("BKAS") if genre_pack is not None else None
+        band_tuple = (band.min, band.ideal, band.max) if band is not None else None
+
+        # Preserve single-track melodic validation when caller did not pass reference_notes at all
+        if reference_notes is None:
+            if not require_drums:
+                return self._create_acceptable_metric(
+                    "Bass-Kick Alignment (BKAS)", MetricCategory.RHYTHM, 1.0
+                )
             return self._create_acceptable_metric(
-                "Bass-Kick Alignment (BKAS)", MetricCategory.RHYTHM, 0.7
+                "Bass-Kick Alignment (BKAS)", MetricCategory.RHYTHM, 0.5
             )
 
-        result = compute_bkas(bass_notes, kick_ticks, tolerance_ticks=60)
+        result = compute_bkas(
+            bass_notes,
+            kick_ticks,
+            tolerance_ticks=60,
+            mode=bkas_mode,
+            band=band_tuple,
+            require_drums=require_drums,
+        )
         bkas = result.value
 
-        # Stepped threshold mapping
-        if bkas >= 0.85:
-            normalized, level = 1.0, QualityLevel.EXCELLENT
-        elif bkas >= 0.70:
-            normalized, level = 0.8, QualityLevel.GOOD
-        elif bkas >= 0.50:
-            normalized, level = 0.6, QualityLevel.ACCEPTABLE
+        if result.degenerate:
+            normalized = 0.0
+            level = QualityLevel.FAILING
+        elif band is not None:
+            normalized = score_metric_band("BKAS", bkas, band, bkas_mode=bkas_mode)
+            level = self._score_to_level(normalized)
         else:
-            normalized, level = 0.3, QualityLevel.POOR
+            normalized = result.score
+            level = self._score_to_level(normalized)
 
         suggestions: List[str] = []
         if not result.passed:
             suggestions.append(
-                "Tighten bass-kick pocket — align bass onsets with kick hits."
+                f"Adjust bass-kick pocket for mode={bkas_mode} (raw={bkas:.2f})."
             )
 
         return MetricResult(
@@ -1432,99 +1772,78 @@ class QualityValidator:
             value=bkas,
             normalized_score=normalized,
             quality_level=level,
-            threshold_min=result.threshold,
-            threshold_max=1.0,
+            threshold_min=band.min if band is not None else result.threshold,
+            threshold_max=band.max if band is not None else 1.0,
             details=result.details,
             suggestions=suggestions,
         )
     
     def analyze_arrangement_density(
-        self, notes, tension_curve=None, ticks_per_beat: int = 480
+        self,
+        notes,
+        tension_curve=None,
+        ticks_per_beat: int = 480,
+        *,
+        time_signature: Tuple[int, int] = (4, 4),
+        genre_pack: Optional[GenrePackV1] = None,
     ) -> MetricResult:
-        """Analyse arrangement density correlation using the ADC critic.
-
-        Computes note density per bar from *notes*, then correlates with
-        *tension_curve*.  Using per-bar granularity captures section-level
-        density changes (intro=sparse, chorus=dense) that per-beat
-        analysis misses since performers repeat patterns consistently
-        within bars.
-
-        If no curve is supplied a simple ascending ramp is synthesised.
-
-        Args:
-            notes: List of (start_tick, duration_ticks, pitch, velocity) tuples.
-            tension_curve: Optional per-bar tension values (0-1).
-            ticks_per_beat: MIDI ticks per beat (default 480).
-
-        Returns:
-            MetricResult with category STRUCTURE.
-        """
+        """Analyse meter-aware arrangement density correlation using the ADC critic."""
         if not _HAS_CRITICS:
             return self._create_acceptable_metric(
                 "Arrangement Density Curve (ADC)", MetricCategory.STRUCTURE, 0.7
             )
 
         if not notes:
-            return self._create_acceptable_metric(
-                "Arrangement Density Curve (ADC)", MetricCategory.STRUCTURE, 0.7
+            return self._create_failing_metric(
+                "Arrangement Density Curve (ADC)", MetricCategory.STRUCTURE
             )
 
-        # Compute note density per BAR (not per beat) for meaningful
-        # section-level correlation.  Songs vary density across sections
-        # (intro→verse→chorus) not within individual beats.
-        ticks_per_bar = ticks_per_beat * 4  # assume 4/4
+        num, den = time_signature
+        ticks_per_bar = max(1, int(round(ticks_per_beat * float(num) * (4.0 / float(max(den, 1))))))
         from collections import Counter
         bar_counts: Dict[int, int] = Counter()
         for start_tick, _dur, _pitch, _vel in notes:
-            bar = int(start_tick) // max(ticks_per_bar, 1)
+            bar = int(start_tick) // ticks_per_bar
             bar_counts[bar] += 1
 
         if not bar_counts:
-            return self._create_acceptable_metric(
-                "Arrangement Density Curve (ADC)", MetricCategory.STRUCTURE, 0.7
+            return self._create_failing_metric(
+                "Arrangement Density Curve (ADC)", MetricCategory.STRUCTURE
             )
 
         max_bar = max(bar_counts)
         density_per_bar = [float(bar_counts.get(b, 0)) for b in range(max_bar + 1)]
+        band = genre_pack.verifiers.soft_targets.get("ADC") if genre_pack is not None else None
+        adc_threshold = band.min if band is not None else 0.4
 
-        # When an explicit tension curve is provided, correlate with it.
-        # Otherwise measure density *variation* — a well-arranged piece
-        # has dynamic density (sparse intros, dense choruses) rather
-        # than flat density throughout.  The coefficient of variation
-        # (std/mean) captures this independent of any assumed shape.
         if tension_curve is not None and len(tension_curve) >= 2 and len(density_per_bar) >= 2:
-            result = compute_adc(tension_curve, density_per_bar)
+            result = compute_adc(tension_curve, density_per_bar, threshold=adc_threshold)
             adc = result.value
             details = result.details
         else:
-            # Density-variation fallback (no tension curve available)
-            import math
             n = len(density_per_bar)
             if n < 2:
                 return self._create_acceptable_metric(
-                    "Arrangement Density Curve (ADC)", MetricCategory.STRUCTURE, 0.7
+                    "Arrangement Density Curve (ADC)", MetricCategory.STRUCTURE, 0.5
                 )
             mean_d = sum(density_per_bar) / n
             if mean_d < 0.01:
-                return self._create_acceptable_metric(
-                    "Arrangement Density Curve (ADC)", MetricCategory.STRUCTURE, 0.7
+                return self._create_failing_metric(
+                    "Arrangement Density Curve (ADC)", MetricCategory.STRUCTURE
                 )
             var = sum((d - mean_d) ** 2 for d in density_per_bar) / n
             std_d = math.sqrt(var)
-            cv = std_d / mean_d  # coefficient of variation
-
-            # CV > 0.2 → very dynamic arrangement → EXCELLENT
-            # CV > 0.12 → good variation → GOOD
-            # CV > 0.06 → some variation → ACCEPTABLE  
-            # CV <= 0.06 → flat/monotonous
-            adc = min(cv / 0.2, 1.0)  # normalise to 0-1
+            cv = std_d / mean_d
+            adc = min(cv / 0.2, 1.0)
             details = (
                 f"Density variation (CV): {cv:.3f} over {n} bars. "
-                f"{'Dynamic arrangement.' if cv > 0.3 else 'Consider varying density across sections.'}"
+                f"{'Dynamic arrangement.' if cv > 0.2 else 'Consider varying density across sections.'}"
             )
 
-        # Stepped threshold mapping
-        if adc >= 0.8:
+        if band is not None:
+            normalized = score_metric_band("ADC", adc, band)
+            level = self._score_to_level(normalized)
+        elif adc >= 0.8:
             normalized, level = 1.0, QualityLevel.EXCELLENT
         elif adc >= 0.5:
             normalized, level = 0.8, QualityLevel.GOOD
@@ -1534,7 +1853,7 @@ class QualityValidator:
             normalized, level = 0.3, QualityLevel.POOR
 
         suggestions: List[str] = []
-        if adc < 0.6:
+        if adc < adc_threshold:
             suggestions.append(
                 "Note density should track tension — add notes in high-energy "
                 "sections, thin out in calm sections."
@@ -1546,7 +1865,7 @@ class QualityValidator:
             value=adc,
             normalized_score=normalized,
             quality_level=level,
-            threshold_min=0.4,
+            threshold_min=adc_threshold,
             threshold_max=1.0,
             details=details,
             suggestions=suggestions,
@@ -1602,48 +1921,83 @@ class QualityValidator:
             suggestions=suggestions
         )
     
-    def analyze_syncopation(self, notes, ticks_per_beat) -> MetricResult:
-        """Analyze syncopation level."""
+    def analyze_syncopation(
+        self,
+        notes,
+        ticks_per_beat,
+        *,
+        time_signature: Tuple[int, int] = (4, 4),
+        genre_pack: Optional[GenrePackV1] = None,
+    ) -> MetricResult:
+        """Analyze meter-aware Longuet-Higgins & Lee / Witek syncopation index (SYNC)."""
         if not notes:
             return self._create_failing_metric("Syncopation", MetricCategory.RHYTHM)
         
-        # Count notes that start off-beat
-        off_beat_count = 0
-        for start, dur, pitch, vel in notes:
-            beat_pos = (start % ticks_per_beat) / ticks_per_beat
-            # Check if not on major beat divisions (0, 0.25, 0.5, 0.75)
-            is_syncopated = not any(abs(beat_pos - div) < 0.05 for div in [0, 0.25, 0.5, 0.75])
-            if is_syncopated:
-                off_beat_count += 1
-        
-        syncopation_ratio = off_beat_count / len(notes)
-        
-        if 0.1 <= syncopation_ratio <= 0.4:
-            score = 1.0
-            level = QualityLevel.EXCELLENT
-            details = f"Good syncopation ({syncopation_ratio:.1%})"
-            suggestions = []
-        elif syncopation_ratio < 0.1:
-            score = 0.7
-            level = QualityLevel.GOOD
-            details = f"Low syncopation ({syncopation_ratio:.1%})"
-            suggestions = ["Add off-beat notes for groove"]
+        sync_val = compute_syncopation_index(
+            notes, ticks_per_beat=ticks_per_beat, time_signature=time_signature, exclude_drums=False
+        )
+        band = genre_pack.verifiers.soft_targets.get("SYNC") if genre_pack is not None else None
+        if band is not None:
+            score = score_metric_band("SYNC", sync_val, band)
+            t_min, t_max = band.min, band.max
         else:
-            score = 0.7
-            level = QualityLevel.GOOD
-            details = f"High syncopation ({syncopation_ratio:.1%})"
-            suggestions = []
-        
+            score = score_triangular_band(sync_val, 0.05, 0.35, 0.70)
+            t_min, t_max = 0.05, 0.70
+        level = self._score_to_level(score)
+        suggestions = (
+            []
+            if t_min <= sync_val <= t_max
+            else [f"Adjust syncopation into [{t_min:.2f}, {t_max:.2f}] for meter {time_signature[0]}/{time_signature[1]}"]
+        )
         return MetricResult(
             name="Syncopation",
             category=MetricCategory.RHYTHM,
-            value=syncopation_ratio,
+            value=sync_val,
             normalized_score=score,
             quality_level=level,
-            threshold_min=0.1,
-            threshold_max=0.4,
-            details=details,
-            suggestions=suggestions
+            threshold_min=t_min,
+            threshold_max=t_max,
+            details=f"LHL/Witek syncopation ({time_signature[0]}/{time_signature[1]}): {sync_val:.3f} (target {t_min:.2f}-{t_max:.2f})",
+            suggestions=suggestions,
+        )
+
+    def analyze_groove_pattern_similarity(
+        self,
+        notes,
+        ticks_per_beat: int = 480,
+        *,
+        time_signature: Tuple[int, int] = (4, 4),
+        genre_pack: Optional[GenrePackV1] = None,
+    ) -> MetricResult:
+        """Analyze Groove Pattern Similarity (GPS) against GenrePack soft_targets."""
+        if not notes:
+            return self._create_failing_metric("Groove Pattern Similarity (GPS)", MetricCategory.RHYTHM)
+        gps = compute_groove_pattern_similarity(
+            notes, ticks_per_beat=ticks_per_beat, time_signature=time_signature, exclude_drums=False
+        )
+        band = genre_pack.verifiers.soft_targets.get("GPS") if genre_pack is not None else None
+        if band is not None:
+            score = score_metric_band("GPS", gps, band)
+            t_min, t_max = band.min, band.max
+        else:
+            score = score_triangular_band(gps, 0.50, 0.80, 0.98)
+            t_min, t_max = 0.50, 0.98
+        level = self._score_to_level(score)
+        suggestions = (
+            []
+            if t_min <= gps <= t_max
+            else [f"Target groove pattern similarity in [{t_min:.2f}, {t_max:.2f}] (got {gps:.2f})"]
+        )
+        return MetricResult(
+            name="Groove Pattern Similarity (GPS)",
+            category=MetricCategory.RHYTHM,
+            value=gps,
+            normalized_score=score,
+            quality_level=level,
+            threshold_min=t_min,
+            threshold_max=t_max,
+            details=f"Groove pattern similarity: {gps:.3f} (target {t_min:.2f}-{t_max:.2f})",
+            suggestions=suggestions,
         )
     
     def analyze_note_duration_variety(self, notes, ticks_per_beat) -> MetricResult:

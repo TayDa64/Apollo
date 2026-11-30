@@ -1,0 +1,182 @@
+schema_version: genre_pack_v1
+id: trap
+version: "1.0.0"
+display_name: Trap
+extends: base_hiphop
+family: hiphop
+aliases: ["atlanta_trap", "modern_trap", "hard_trap", "phonk", "rage", "southern_trap"]
+description: Half-time 808 trap with beat-3 snare, dense 16th/triplet hi-hat rolls, and locked kick-808 sub.
+rhythm:
+  bpm_range: [130, 165]
+  default_bpm: 142
+  subdivision_grid: "16th_triplet"
+  feel: half_time
+  swing_range: [0.0, 0.04]
+  default_swing: 0.0
+  backbeat_beats: [3.0]
+  hihat_density: "16th"
+  hihat_rolls: true
+  half_time_snare: true
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 2.0
+    humanize_velocity_std: 0.14
+    role_pocket_ms:
+      drums: 0.0
+      bass: 0.0
+      keys: 4.0
+      lead: 6.0
+      pad: 8.0
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 4.0
+      clap: 3.0
+      hihat: 1.0
+  timelines:
+    - name: half_time_snare
+      role: drums
+      step_grid: "........X......."
+      mandatory: true
+    - name: trap_hat_rolls
+      role: drums
+      step_grid: "x.x.xxx.x.x.xxxx"
+      mandatory: false
+harmony:
+  preferred_keys: ["C", "D", "F", "A", "G"]
+  scale_systems:
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: phrygian
+      score_plan_mode_fallback: phrygian
+      intervals: [0, 1, 3, 5, 7, 8, 10]
+      weight: 0.9
+    - name: harmonic_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 11]
+      weight: 0.75
+  voicing:
+    style: dyad_sparse
+    voices_range: [2, 3]
+    extensions: ["m", "sus2", "7"]
+    allow_secondary_dominants: false
+    allow_tritone_sub: false
+    allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      verse: [["i", "i", "bVI", "v"], ["i", "bVI", "bII", "V"]]
+      chorus: [["i", "bVI", "bVII", "i"], ["i", "i", "bII", "i"]]
+      bridge: [["iv", "bVI", "bII", "V"]]
+roles:
+  requires_drums: true
+  bass_kick_mode: lock
+  mandatory_roles: ["drums", "bass"]
+  mandatory_instruments: ["808", "kick", "snare", "hihat"]
+  recommended_instruments: ["clap", "piano", "pad", "synth", "strings"]
+  forbidden_instruments: ["upright_walking_bass", "acoustic_swing_ride"]
+  forbidden_drums: ["ride", "timpani_drum"]
+  forbidden_signatures:
+    - id: no_acoustic_swing_in_trap
+      severity: error
+      description: Acoustic swing ride or walking upright bass clashes with half-time trap
+      elements: ["upright_walking_bass", "acoustic_swing_ride", "timpani_drum"]
+      patterns: ["boom_bap_swing"]
+      repair_action: replace
+      replacement: straight_16th
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.45, 0.92]
+      articulations: ["half_time_snare", "hihat_triplet_roll", "punchy_kick"]
+      pattern_hints: ["trap_half_time_rolls", "trap_hihat_16th"]
+    bass:
+      default_instrument: "808"
+      allowed_instruments: ["808", "sub_bass"]
+      midi_range: [24, 48]
+      default_octave: 1
+      density_range: [0.25, 0.65]
+      articulations: ["sustained_808", "punchy_sub"]
+      pattern_hints: ["half_time_sub_bounce", "trap_808_lock"]
+    keys:
+      default_instrument: piano
+      allowed_instruments: ["piano", "bell", "synth", "pad"]
+      midi_range: [52, 84]
+      default_octave: 4
+      density_range: [0.20, 0.55]
+      articulations: ["sparse_triad", "dark_arp"]
+      pattern_hints: ["sparse_dark_triads"]
+    lead:
+      default_instrument: synth
+      allowed_instruments: ["synth", "bell", "flute", "synth_lead"]
+      midi_range: [60, 96]
+      default_octave: 5
+      density_range: [0.20, 0.55]
+      articulations: ["staccato_bell", "haunting_motif"]
+      pattern_hints: ["syncopated_bell_motif"]
+form:
+  sections:
+    - name: Intro
+      type: intro
+      bars: 4
+      energy_range: [0.25, 0.42]
+      tension_range: [0.25, 0.45]
+    - name: Drop 1
+      type: drop
+      bars: 8
+      energy_range: [0.82, 0.96]
+      tension_range: [0.76, 0.92]
+    - name: Breakdown
+      type: breakdown
+      bars: 4
+      energy_range: [0.30, 0.48]
+      tension_range: [0.40, 0.62]
+    - name: Build
+      type: pre_chorus
+      bars: 4
+      energy_range: [0.65, 0.82]
+      tension_range: [0.72, 0.90]
+    - name: Drop 2
+      type: drop
+      bars: 8
+      energy_range: [0.86, 0.98]
+      tension_range: [0.80, 0.95]
+    - name: Outro
+      type: outro
+      bars: 4
+      energy_range: [0.22, 0.40]
+      tension_range: [0.20, 0.38]
+  mix_targets:
+    production_preset: trap_atlanta
+    target_lufs_range: [-10.5, -7.8]
+    brightness_range: [0.48, 0.78]
+    warmth_range: [0.25, 0.52]
+    sub_bass_presence: [0.78, 0.98]
+    min_dynamic_range_db: 4.5
+verifiers:
+  soft_targets:
+    SC: { min: 0.84, ideal: 0.95, max: 1.00, weight: 1.2 }
+    PCE: { min: 1.2, ideal: 1.9, max: 2.5, weight: 0.9 }
+    GPS: { min: 0.78, ideal: 0.90, max: 0.98, weight: 1.1 }
+    SYNC: { min: 0.16, ideal: 0.36, max: 0.62, weight: 0.9 }
+    EB: { min: 0.00, ideal: 0.00, max: 0.08, weight: 1.0 }
+    BKAS: { min: 0.76, ideal: 0.90, max: 1.00, weight: 1.2 }
+    VLC: { min: 0.4, ideal: 2.2, max: 4.0, weight: 0.7 }
+    POLY: { min: 1.8, ideal: 2.8, max: 4.2, weight: 0.7 }
+    ADC: { min: 0.45, ideal: 0.75, max: 1.00, weight: 0.9 }
+exemplars:
+  - name: atlanta_half_time_hook
+    description: Classic 140bpm half-time trap with beat-3 snare and kick-locked 808
+    meter: [4, 4]
+    bpm: 140
+    key: F
+    scale: natural_minor
+    chords: ["Fm", "Fm", "Db", "C"]
+    step_grids:
+      drums: "X..x....S..x.x.."
+      bass: "X.........x..x.."
+    pattern_hints:
+      drums: trap_half_time_rolls
+      bass: half_time_sub_bounce
+      keys: sparse_dark_triads

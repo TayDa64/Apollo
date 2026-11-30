@@ -1,0 +1,169 @@
+schema_version: genre_pack_v1
+id: base_electronic
+version: "1.0.0"
+display_name: Base Electronic
+abstract: true
+family: electronic
+description: Abstract foundational dance, house, and pop electronic groove defaults.
+provenance:
+  source: builtin
+  status: promoted
+  author: apollo
+rhythm:
+  bpm_range: [100, 136]
+  default_bpm: 124
+  allowed_meters: [[4, 4]]
+  default_meter: [4, 4]
+  subdivision_grid: "16th"
+  feel: straight
+  swing_range: [0.0, 0.16]
+  default_swing: 0.04
+  backbeat_beats: [2.0, 4.0]
+  hihat_density: "8th_offbeat"
+  hihat_rolls: false
+  half_time_snare: false
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 1.8
+    humanize_velocity_std: 0.08
+    role_pocket_ms:
+      drums: 0.0
+      bass: 2.0
+      keys: 4.0
+      lead: 4.0
+      pad: 6.0
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 0.0
+      clap: 2.0
+      hihat: 2.0
+harmony:
+  preferred_keys: ["A", "C", "F", "G", "D"]
+  scale_systems:
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 0.9
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 0.8
+  harmonic_rhythm_bars: [1.0, 2.0]
+  voicing:
+    style: open
+    voices_range: [3, 4]
+    extensions: ["7", "9", "sus4"]
+    allow_secondary_dominants: false
+    allow_tritone_sub: false
+    allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      verse: [["i9", "bVII7", "bVImaj7", "v7"]]
+      chorus: [["bVImaj9", "bVIIsus4", "i9", "iv9"]]
+      bridge: [["iv9", "bVImaj9", "bVII9", "V7"]]
+    cadence_turnarounds: [["bVImaj7", "bVII7", "i9"]]
+roles:
+  requires_drums: true
+  bass_kick_mode: lock
+  mandatory_roles: ["drums", "bass"]
+  optional_roles: ["keys", "lead", "pad", "fx"]
+  forbidden_roles: []
+  mandatory_instruments: ["kick", "bass"]
+  recommended_instruments: ["clap", "hihat", "hihat_open", "synth", "pad", "rhodes"]
+  forbidden_instruments: ["808_trap"]
+  forbidden_drums: ["hihat_roll", "trap_snare"]
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.45, 0.88]
+      articulations: ["four_on_floor", "offbeat_hat"]
+      pattern_hints: ["four_on_floor_club"]
+    bass:
+      default_instrument: bass
+      midi_range: [28, 55]
+      default_octave: 2
+      density_range: [0.35, 0.78]
+      articulations: ["sidechain_pump", "syncopated_sub"]
+      pattern_hints: ["pumping_syncopated_sub"]
+    keys:
+      default_instrument: rhodes
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.30, 0.70]
+      articulations: ["staccato_stab", "sustained"]
+      pattern_hints: ["staccato_house_stabs"]
+    lead:
+      default_instrument: synth
+      midi_range: [60, 96]
+      default_octave: 5
+      density_range: [0.25, 0.70]
+      articulations: ["pluck", "arp"]
+      pattern_hints: ["plucky_arp_hook"]
+form:
+  phrase_unit_bars: 4
+  default_total_bars: 32
+  sections:
+    - name: Intro
+      type: intro
+      bars: 4
+      energy_range: [0.35, 0.55]
+      tension_range: [0.30, 0.50]
+    - name: Build
+      type: pre_chorus
+      bars: 4
+      energy_range: [0.65, 0.82]
+      tension_range: [0.70, 0.88]
+    - name: Main Groove
+      type: drop
+      bars: 8
+      energy_range: [0.84, 0.96]
+      tension_range: [0.78, 0.92]
+    - name: Breakdown
+      type: breakdown
+      bars: 4
+      energy_range: [0.30, 0.50]
+      tension_range: [0.40, 0.65]
+    - name: Peak Drop
+      type: drop
+      bars: 8
+      energy_range: [0.88, 0.98]
+      tension_range: [0.82, 0.95]
+    - name: Outro
+      type: outro
+      bars: 4
+      energy_range: [0.25, 0.45]
+      tension_range: [0.20, 0.40]
+  energy_bounds: [0.25, 0.98]
+  tension_bounds: [0.20, 0.95]
+  mix_targets:
+    production_preset: punchy_club
+    target_lufs_range: [-11.5, -8.5]
+    brightness_range: [0.50, 0.80]
+    warmth_range: [0.45, 0.74]
+    sub_bass_presence: [0.55, 0.88]
+    min_dynamic_range_db: 5.0
+verifiers:
+  hard_invariants:
+    require_drums: true
+    max_empty_bar_ratio: 0.08
+    min_scale_consistency: 0.82
+    min_chord_changes: 2
+    min_tension_std: 0.06
+    forbid_error_signatures: true
+    require_mandatory_instruments: true
+    bpm_tolerance: 6.0
+  soft_targets:
+    SC: { min: 0.82, ideal: 0.95, max: 1.00, weight: 1.1 }
+    PCE: { min: 1.6, ideal: 2.4, max: 3.1, weight: 0.8 }
+    GPS: { min: 0.76, ideal: 0.90, max: 0.99, weight: 1.1 }
+    SYNC: { min: 0.14, ideal: 0.34, max: 0.60, weight: 0.9 }
+    EB: { min: 0.00, ideal: 0.00, max: 0.08, weight: 1.0 }
+    BKAS: { min: 0.55, ideal: 0.80, max: 0.98, weight: 0.9 }
+    VLC: { min: 0.4, ideal: 2.0, max: 3.2, weight: 0.9 }
+    POLY: { min: 2.4, ideal: 3.6, max: 5.2, weight: 0.8 }
+    ADC: { min: 0.45, ideal: 0.76, max: 1.00, weight: 0.9 }

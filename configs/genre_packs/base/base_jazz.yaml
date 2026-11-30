@@ -1,0 +1,170 @@
+schema_version: genre_pack_v1
+id: base_jazz
+version: "1.0.0"
+display_name: Base Jazz
+abstract: true
+family: jazz
+description: Abstract foundational jazz swing, modal/functional harmony, and acoustic combo defaults.
+provenance:
+  source: builtin
+  status: promoted
+  author: apollo
+rhythm:
+  bpm_range: [85, 175]
+  default_bpm: 118
+  allowed_meters: [[4, 4], [3, 4], [6, 8]]
+  default_meter: [4, 4]
+  subdivision_grid: "8th"
+  feel: swing
+  swing_range: [0.12, 0.30]
+  default_swing: 0.22
+  backbeat_beats: [2.0, 4.0]
+  hihat_density: "ride_swing"
+  hihat_rolls: false
+  half_time_snare: false
+  groove_template:
+    resolution: 12
+    humanize_timing_ms: 5.0
+    humanize_velocity_std: 0.15
+    role_pocket_ms:
+      drums: 0.0
+      bass: -4.0
+      keys: 8.0
+      lead: 10.0
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 6.0
+      ride: 0.0
+      hihat: 2.0
+harmony:
+  preferred_keys: ["F", "Bb", "Eb", "C", "A", "D"]
+  scale_systems:
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 1.0
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 0.9
+    - name: mixolydian
+      score_plan_mode_fallback: mixolydian
+      intervals: [0, 2, 4, 5, 7, 9, 10]
+      weight: 0.8
+  harmonic_rhythm_bars: [1.0, 2.0]
+  voicing:
+    style: rootless_shell
+    voices_range: [3, 5]
+    extensions: ["7", "9", "11", "13"]
+    allow_secondary_dominants: true
+    allow_tritone_sub: true
+    allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      verse: [["ii9", "V13", "Imaj9", "VI7"], ["i9", "ii7b5", "V7", "i9"]]
+      chorus: [["IVmaj9", "iii7", "ii9", "bII7"]]
+      bridge: [["IVmaj9", "iv9", "iii7", "VI7"]]
+    cadence_turnarounds: [["ii9", "V13", "Imaj9"], ["ii7b5", "bII7", "i9"]]
+roles:
+  requires_drums: true
+  bass_kick_mode: walking
+  mandatory_roles: ["drums", "bass", "keys"]
+  optional_roles: ["lead", "strings", "pad"]
+  forbidden_roles: []
+  mandatory_instruments: ["bass", "piano"]
+  recommended_instruments: ["sax", "trumpet", "rhodes", "ride", "contrabass"]
+  forbidden_instruments: ["808", "808_distorted", "supersaw"]
+  forbidden_drums: ["808", "hihat_roll", "trap_hihat_roll"]
+  forbidden_signatures:
+    - id: no_trap_in_jazz
+      severity: error
+      description: Trap 808s and hi-hat rolls break acoustic jazz phrasing
+      elements: ["808", "808_distorted", "hihat_roll", "trap_hihat_roll", "supersaw"]
+      patterns: ["trap_hihat_16th"]
+      repair_action: remove
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.30, 0.72]
+      articulations: ["ride_swing", "brush", "comping_snare"]
+      pattern_hints: ["jazz_swing_ride"]
+    bass:
+      default_instrument: contrabass
+      midi_range: [28, 57]
+      default_octave: 2
+      density_range: [0.55, 0.90]
+      articulations: ["walking", "pizzicato"]
+      pattern_hints: ["walking_quarter_bass"]
+    keys:
+      default_instrument: piano
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.25, 0.65]
+      articulations: ["rootless_comping", "shell_voicing"]
+      pattern_hints: ["syncopated_rootless_comping"]
+    lead:
+      default_instrument: sax
+      midi_range: [55, 86]
+      default_octave: 4
+      density_range: [0.30, 0.75]
+      articulations: ["legato", "swing_phrasing"]
+      pattern_hints: ["lyrical_bebop_lines"]
+form:
+  phrase_unit_bars: 4
+  default_total_bars: 32
+  sections:
+    - name: Intro
+      type: intro
+      bars: 4
+      energy_range: [0.30, 0.50]
+      tension_range: [0.25, 0.45]
+    - name: Head
+      type: verse
+      bars: 8
+      energy_range: [0.55, 0.75]
+      tension_range: [0.45, 0.68]
+    - name: Solo
+      type: bridge
+      bars: 8
+      energy_range: [0.65, 0.88]
+      tension_range: [0.60, 0.88]
+    - name: Head Out
+      type: chorus
+      bars: 8
+      energy_range: [0.70, 0.86]
+      tension_range: [0.55, 0.78]
+    - name: Tag
+      type: outro
+      bars: 4
+      energy_range: [0.25, 0.45]
+      tension_range: [0.20, 0.40]
+  energy_bounds: [0.22, 0.92]
+  tension_bounds: [0.20, 0.90]
+  mix_targets:
+    production_preset: jazz_swing
+    target_lufs_range: [-16.5, -13.0]
+    brightness_range: [0.38, 0.66]
+    warmth_range: [0.65, 0.90]
+    sub_bass_presence: [0.25, 0.55]
+    min_dynamic_range_db: 9.0
+verifiers:
+  hard_invariants:
+    require_drums: true
+    max_empty_bar_ratio: 0.08
+    min_scale_consistency: 0.80
+    min_chord_changes: 3
+    min_tension_std: 0.05
+    forbid_error_signatures: true
+    require_mandatory_instruments: true
+    bpm_tolerance: 10.0
+  soft_targets:
+    SC: { min: 0.78, ideal: 0.92, max: 1.00, weight: 1.1 }
+    PCE: { min: 2.2, ideal: 2.9, max: 3.5, weight: 0.9 }
+    GPS: { min: 0.58, ideal: 0.76, max: 0.92, weight: 0.8 }
+    SYNC: { min: 0.22, ideal: 0.45, max: 0.72, weight: 1.0 }
+    EB: { min: 0.00, ideal: 0.00, max: 0.08, weight: 1.0 }
+    BKAS: { min: 0.30, ideal: 0.55, max: 0.85, weight: 0.6 }
+    VLC: { min: 0.4, ideal: 1.8, max: 2.8, weight: 1.2 }
+    POLY: { min: 2.8, ideal: 4.0, max: 5.6, weight: 0.9 }
+    ADC: { min: 0.35, ideal: 0.68, max: 1.00, weight: 0.7 }

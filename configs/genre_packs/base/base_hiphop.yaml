@@ -1,0 +1,160 @@
+schema_version: genre_pack_v1
+id: base_hiphop
+version: "1.0.0"
+display_name: Base Hip-Hop
+abstract: true
+family: hiphop
+description: Abstract foundational hip-hop rhythm, bass-kick lock, and arrangement defaults.
+provenance:
+  source: builtin
+  status: promoted
+  author: apollo
+rhythm:
+  bpm_range: [70, 165]
+  default_bpm: 94
+  allowed_meters: [[4, 4]]
+  default_meter: [4, 4]
+  subdivision_grid: "16th"
+  feel: swing
+  swing_range: [0.0, 0.24]
+  default_swing: 0.10
+  backbeat_beats: [2.0, 4.0]
+  hihat_density: "8th"
+  hihat_rolls: false
+  half_time_snare: false
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 3.5
+    humanize_velocity_std: 0.12
+    role_pocket_ms:
+      drums: 0.0
+      bass: 4.0
+      keys: 8.0
+      lead: 10.0
+      pad: 10.0
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 10.0
+      clap: 8.0
+      hihat: 3.0
+harmony:
+  preferred_keys: ["C", "D", "A", "G", "F"]
+  scale_systems:
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 0.8
+  harmonic_rhythm_bars: [1.0, 2.0]
+  voicing:
+    style: close
+    voices_range: [3, 4]
+    extensions: ["7", "9"]
+    allow_secondary_dominants: false
+    allow_tritone_sub: false
+    allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      verse: [["i7", "iv7", "bVImaj7", "v7"]]
+      chorus: [["bVImaj7", "bVII7", "i7", "v7"]]
+      bridge: [["iv7", "bIIImaj7", "ii7b5", "V7"]]
+    cadence_turnarounds: [["ii7b5", "V7"]]
+roles:
+  requires_drums: true
+  bass_kick_mode: lock
+  mandatory_roles: ["drums", "bass"]
+  optional_roles: ["keys", "lead", "pad", "strings", "fx"]
+  forbidden_roles: []
+  mandatory_instruments: ["kick", "snare"]
+  recommended_instruments: ["hihat", "bass", "piano", "rhodes"]
+  forbidden_instruments: []
+  forbidden_drums: []
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.35, 0.85]
+      articulations: ["punchy", "ghost_snare"]
+      pattern_hints: ["hiphop_pocket"]
+    bass:
+      default_instrument: bass
+      midi_range: [28, 55]
+      default_octave: 2
+      density_range: [0.25, 0.70]
+      articulations: ["staccato", "sustain"]
+      pattern_hints: ["kick_locked_bass"]
+    keys:
+      default_instrument: rhodes
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.25, 0.65]
+      articulations: ["comping", "sustained"]
+      pattern_hints: ["minor7_stabs"]
+    lead:
+      default_instrument: synth
+      midi_range: [60, 96]
+      default_octave: 5
+      density_range: [0.20, 0.65]
+      articulations: ["legato", "syncopated"]
+      pattern_hints: ["melodic_hook"]
+form:
+  phrase_unit_bars: 4
+  default_total_bars: 32
+  sections:
+    - name: Intro
+      type: intro
+      bars: 4
+      energy_range: [0.25, 0.45]
+      tension_range: [0.20, 0.40]
+    - name: Verse 1
+      type: verse
+      bars: 8
+      energy_range: [0.50, 0.72]
+      tension_range: [0.45, 0.65]
+    - name: Chorus 1
+      type: chorus
+      bars: 8
+      energy_range: [0.78, 0.94]
+      tension_range: [0.72, 0.90]
+    - name: Bridge
+      type: bridge
+      bars: 4
+      energy_range: [0.40, 0.65]
+      tension_range: [0.45, 0.70]
+    - name: Chorus 2
+      type: chorus
+      bars: 8
+      energy_range: [0.82, 0.96]
+      tension_range: [0.76, 0.92]
+  energy_bounds: [0.20, 0.96]
+  tension_bounds: [0.18, 0.94]
+  mix_targets:
+    production_preset: vintage_warm
+    target_lufs_range: [-13.5, -9.5]
+    brightness_range: [0.35, 0.70]
+    warmth_range: [0.45, 0.88]
+    sub_bass_presence: [0.50, 0.92]
+    min_dynamic_range_db: 5.5
+verifiers:
+  hard_invariants:
+    require_drums: true
+    max_empty_bar_ratio: 0.08
+    min_scale_consistency: 0.82
+    min_chord_changes: 2
+    min_tension_std: 0.06
+    forbid_error_signatures: true
+    require_mandatory_instruments: true
+    bpm_tolerance: 8.0
+  soft_targets:
+    SC: { min: 0.80, ideal: 0.94, max: 1.00, weight: 1.2 }
+    PCE: { min: 1.4, ideal: 2.2, max: 3.0, weight: 0.8 }
+    GPS: { min: 0.72, ideal: 0.88, max: 0.98, weight: 1.0 }
+    SYNC: { min: 0.15, ideal: 0.38, max: 0.65, weight: 0.9 }
+    EB: { min: 0.00, ideal: 0.00, max: 0.08, weight: 1.0 }
+    BKAS: { min: 0.68, ideal: 0.86, max: 1.00, weight: 1.1 }
+    VLC: { min: 0.5, ideal: 2.0, max: 3.6, weight: 0.9 }
+    POLY: { min: 2.0, ideal: 3.4, max: 5.0, weight: 0.7 }
+    ADC: { min: 0.40, ideal: 0.72, max: 1.00, weight: 0.8 }

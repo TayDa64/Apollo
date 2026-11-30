@@ -1,0 +1,57 @@
+schema_version: genre_pack_v1
+id: house
+version: "1.0.0"
+display_name: House
+extends: base_electronic
+family: electronic
+aliases: ["deep_house", "tech_house", "future_house", "progressive_house", "disco_house", "club_house", "classic_house", "chicago_house"]
+description: Four-on-the-floor 124bpm club house with offbeat open hi-hat, beat-2/4 claps, sidechained bass, and staccato Rhodes/organ stabs.
+rhythm:
+  bpm_range: [118, 132]
+  default_bpm: 124
+  swing_range: [0.0, 0.12]
+  default_swing: 0.05
+  timelines:
+    - name: four_on_floor_kick
+      role: drums
+      step_grid: "X...X...X...X..."
+      mandatory: true
+    - name: house_offbeat_hat
+      role: drums
+      step_grid: "..x...x...x...x."
+      mandatory: true
+roles:
+  mandatory_instruments: ["kick", "clap", "bass"]
+  recommended_instruments: ["hihat", "hihat_open", "rhodes", "organ", "synth", "pad"]
+  forbidden_instruments: ["808_trap"]
+  forbidden_drums: ["hihat_roll", "trap_snare", "trap_hihat_roll"]
+  forbidden_signatures:
+    - id: no_trap_or_halftime_in_house
+      severity: error
+      description: Trap hi-hat rolls and half-time snares break the 4/4 house pulse
+      elements: ["808_trap", "trap_snare", "hihat_roll", "trap_hihat_roll"]
+      patterns: ["half_time_snare", "trap_half_time"]
+      repair_action: remove
+form:
+  mix_targets:
+    production_preset: house_deep
+    target_lufs_range: [-11.0, -8.5]
+    brightness_range: [0.55, 0.78]
+    warmth_range: [0.45, 0.72]
+    sub_bass_presence: [0.62, 0.86]
+    allowed_fx: ["sidechain_duck", "stereo_width", "reverb_hall"]
+exemplars:
+  - name: chicago_deep_club
+    description: 124bpm A minor four-on-floor deep house with offbeat open hat and staccato Rhodes stabs
+    meter: [4, 4]
+    bpm: 124
+    key: A
+    scale: natural_minor
+    chords: ["Am9", "Gm7", "Fmaj7", "Em7"]
+    step_grids:
+      drums: "X.x.X.x.X.x.X.x."
+      bass: "X..x..x.X..x..x."
+    pattern_hints:
+      drums: four_on_floor_club
+      bass: pumping_syncopated_sub
+      keys: staccato_house_stabs

@@ -1,0 +1,21 @@
+schema_version: genre_pack_v1
+id: jazz_extended_voicings
+version: "1.0.0"
+display_name: Jazz Extended Voicings Mixin
+abstract: true
+description: Smooth 4-5 voice drop-2/rootless 9th/11th/13th voicings with tight voice-leading cost.
+provenance:
+  source: builtin
+  status: promoted
+  author: apollo
+harmony:
+  voicing:
+    style: drop2
+    voices_range: [4, 5]
+    extensions: ["7", "9", "11", "13"]
+    allow_secondary_dominants: true
+    allow_modal_interchange: true
+verifiers:
+  soft_targets:
+    VLC: { min: 0.3, ideal: 1.5, max: 2.3, weight: 1.3 }
+    POLY: { min: 3.4, ideal: 4.5, max: 5.8, weight: 1.0 }

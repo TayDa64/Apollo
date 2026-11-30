@@ -1,0 +1,172 @@
+schema_version: genre_pack_v1
+id: base_rnb_soul
+version: "1.0.0"
+display_name: Base R&B / Soul
+abstract: true
+family: rnb_soul
+description: Abstract warm Rhodes/piano R&B and neo-soul pocket defaults.
+provenance:
+  source: builtin
+  status: promoted
+  author: apollo
+rhythm:
+  bpm_range: [65, 104]
+  default_bpm: 84
+  allowed_meters: [[4, 4], [6, 8]]
+  default_meter: [4, 4]
+  subdivision_grid: "16th"
+  feel: swing
+  swing_range: [0.06, 0.22]
+  default_swing: 0.10
+  backbeat_beats: [2.0, 4.0]
+  hihat_density: "8th"
+  hihat_rolls: false
+  half_time_snare: false
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 4.0
+    humanize_velocity_std: 0.13
+    role_pocket_ms:
+      drums: 0.0
+      bass: 6.0
+      keys: 9.0
+      lead: 12.0
+      pad: 10.0
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 10.0
+      clap: 8.0
+      hihat: 4.0
+harmony:
+  preferred_keys: ["F", "A", "D", "G", "Bb", "Eb"]
+  scale_systems:
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 0.9
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 0.8
+  harmonic_rhythm_bars: [1.0, 2.0]
+  voicing:
+    style: drop2
+    voices_range: [4, 5]
+    extensions: ["7", "9", "11", "13"]
+    allow_secondary_dominants: true
+    allow_tritone_sub: false
+    allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      verse: [["i9", "bVImaj9", "iv9", "v7"], ["ii9", "V13", "Imaj9", "VI7"]]
+      chorus: [["IVmaj9", "III7", "vi9", "II9"], ["bVImaj9", "bVII9", "i9", "iv9"]]
+      bridge: [["iv9", "bIIImaj9", "ii7b5", "V7"]]
+    cadence_turnarounds: [["ii9", "V13", "Imaj9"], ["bVII9", "Imaj9"]]
+roles:
+  requires_drums: true
+  bass_kick_mode: lock
+  mandatory_roles: ["drums", "bass", "keys"]
+  optional_roles: ["lead", "pad", "strings"]
+  forbidden_roles: []
+  mandatory_instruments: ["rhodes", "bass", "snare"]
+  recommended_instruments: ["piano", "kick", "hihat", "rim", "guitar", "pad", "strings"]
+  forbidden_instruments: ["808_distorted", "supersaw"]
+  forbidden_drums: ["hihat_roll", "trap_hihat_roll"]
+  forbidden_signatures:
+    - id: no_harsh_trap_in_rnb
+      severity: warning
+      description: Distorted 808s and trap hi-hat rolls clash with warm R&B/Soul pocket
+      elements: ["808_distorted", "hihat_roll", "trap_hihat_roll", "supersaw"]
+      patterns: ["trap_hihat_16th"]
+      repair_action: replace
+      replacement: clean_bass
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.30, 0.72]
+      articulations: ["laid_back_snare", "ghost_notes", "rimshot"]
+      pattern_hints: ["soul_pocket_drums"]
+    bass:
+      default_instrument: bass
+      midi_range: [28, 55]
+      default_octave: 2
+      density_range: [0.30, 0.72]
+      articulations: ["warm_fingered", "legato_slides"]
+      pattern_hints: ["smooth_pocket_bass"]
+    keys:
+      default_instrument: rhodes
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.30, 0.70]
+      articulations: ["extended_voicings", "gospel_fills"]
+      pattern_hints: ["extended_maj9_voicings"]
+    lead:
+      default_instrument: guitar
+      midi_range: [52, 84]
+      default_octave: 4
+      density_range: [0.20, 0.60]
+      articulations: ["clean_chorus", "double_stops"]
+      pattern_hints: ["clean_chorus_licks"]
+form:
+  phrase_unit_bars: 4
+  default_total_bars: 32
+  sections:
+    - name: Intro
+      type: intro
+      bars: 4
+      energy_range: [0.25, 0.45]
+      tension_range: [0.20, 0.40]
+    - name: Verse
+      type: verse
+      bars: 8
+      energy_range: [0.48, 0.68]
+      tension_range: [0.42, 0.62]
+    - name: Pre-Chorus
+      type: pre_chorus
+      bars: 4
+      energy_range: [0.64, 0.78]
+      tension_range: [0.68, 0.84]
+    - name: Chorus
+      type: chorus
+      bars: 8
+      energy_range: [0.76, 0.90]
+      tension_range: [0.70, 0.86]
+    - name: Outro
+      type: outro
+      bars: 8
+      energy_range: [0.30, 0.52]
+      tension_range: [0.24, 0.46]
+  energy_bounds: [0.22, 0.92]
+  tension_bounds: [0.18, 0.90]
+  mix_targets:
+    production_preset: rnb_neosoul
+    target_lufs_range: [-14.0, -11.0]
+    brightness_range: [0.35, 0.62]
+    warmth_range: [0.74, 0.94]
+    sub_bass_presence: [0.40, 0.70]
+    min_dynamic_range_db: 7.5
+verifiers:
+  hard_invariants:
+    require_drums: true
+    max_empty_bar_ratio: 0.08
+    min_scale_consistency: 0.82
+    min_chord_changes: 3
+    min_tension_std: 0.05
+    forbid_error_signatures: true
+    require_mandatory_instruments: true
+    bpm_tolerance: 8.0
+  soft_targets:
+    SC: { min: 0.82, ideal: 0.94, max: 1.00, weight: 1.1 }
+    PCE: { min: 2.0, ideal: 2.7, max: 3.3, weight: 0.9 }
+    GPS: { min: 0.66, ideal: 0.82, max: 0.94, weight: 0.9 }
+    SYNC: { min: 0.20, ideal: 0.42, max: 0.66, weight: 1.0 }
+    EB: { min: 0.00, ideal: 0.00, max: 0.08, weight: 1.0 }
+    BKAS: { min: 0.58, ideal: 0.78, max: 0.95, weight: 0.9 }
+    VLC: { min: 0.3, ideal: 1.6, max: 2.5, weight: 1.2 }
+    POLY: { min: 3.2, ideal: 4.3, max: 5.8, weight: 1.0 }
+    ADC: { min: 0.40, ideal: 0.70, max: 1.00, weight: 0.8 }

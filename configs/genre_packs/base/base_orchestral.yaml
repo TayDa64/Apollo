@@ -1,0 +1,171 @@
+schema_version: genre_pack_v1
+id: base_orchestral
+version: "1.0.0"
+display_name: Base Orchestral & Ambient
+abstract: true
+family: orchestral
+description: Abstract drum-optional orchestral, cinematic, classical, and ambient foundation.
+provenance:
+  source: builtin
+  status: promoted
+  author: apollo
+rhythm:
+  bpm_range: [56, 140]
+  default_bpm: 78
+  allowed_meters: [[4, 4], [3, 4], [6, 8]]
+  default_meter: [4, 4]
+  subdivision_grid: "8th"
+  feel: straight
+  swing_range: [0.0, 0.04]
+  default_swing: 0.0
+  backbeat_beats: []
+  hihat_density: "none"
+  hihat_rolls: false
+  half_time_snare: false
+  groove_template:
+    resolution: 8
+    humanize_timing_ms: 6.0
+    humanize_velocity_std: 0.16
+    role_pocket_ms:
+      drums: 0.0
+      bass: 4.0
+      keys: 8.0
+      lead: 10.0
+      strings: 12.0
+      pad: 14.0
+harmony:
+  preferred_keys: ["C", "D", "G", "A", "F", "Eb"]
+  scale_systems:
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 0.9
+    - name: lydian
+      score_plan_mode_fallback: lydian
+      intervals: [0, 2, 4, 6, 7, 9, 11]
+      weight: 0.8
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 0.7
+  harmonic_rhythm_bars: [1.0, 2.0, 4.0]
+  voicing:
+    style: open
+    voices_range: [4, 6]
+    extensions: ["maj7", "sus4", "add9"]
+    allow_secondary_dominants: true
+    allow_tritone_sub: false
+    allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      verse: [["i", "bVI", "bIII", "bVII"], ["i", "iv", "bVI", "V"]]
+      chorus: [["bVI", "bVII", "i", "V"], ["I", "V", "vi", "IV"]]
+      bridge: [["iv", "bVI", "ii7b5", "V"]]
+    cadence_turnarounds: [["iv", "V", "i"], ["IV", "V", "I"]]
+roles:
+  requires_drums: false
+  bass_kick_mode: drone
+  mandatory_roles: ["strings"]
+  optional_roles: ["pad", "keys", "lead", "bass", "drums", "fx"]
+  forbidden_roles: []
+  mandatory_instruments: ["strings"]
+  recommended_instruments: ["piano", "pad", "brass", "choir", "cello", "timpani"]
+  forbidden_instruments: ["808", "808_distorted", "synth_lead"]
+  forbidden_drums: ["hihat_roll", "trap_snare", "808"]
+  forbidden_signatures:
+    - id: no_trap_in_orchestral
+      severity: error
+      description: Trap 808s and hi-hat rolls break orchestral/ambient aesthetics
+      elements: ["808", "808_distorted", "hihat_roll", "trap_snare"]
+      patterns: ["trap_hihat_16th"]
+      repair_action: remove
+  role_specs:
+    strings:
+      default_instrument: strings
+      midi_range: [40, 88]
+      default_octave: 4
+      density_range: [0.30, 0.80]
+      articulations: ["legato_swells", "ostinato"]
+      pattern_hints: ["sweeping_legato_ostinato"]
+    pad:
+      default_instrument: pad
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.15, 0.50]
+      articulations: ["slow_swell", "sustained"]
+      pattern_hints: ["slow_evolving_harmonics"]
+    bass:
+      default_instrument: cello
+      midi_range: [36, 60]
+      default_octave: 3
+      density_range: [0.20, 0.60]
+      articulations: ["bowed_pedal", "legato"]
+      pattern_hints: ["deep_bowed_pedal"]
+    keys:
+      default_instrument: piano
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.20, 0.60]
+      articulations: ["arpeggio", "reverberant"]
+      pattern_hints: ["intimate_opening_arpeggio"]
+form:
+  phrase_unit_bars: 4
+  default_total_bars: 32
+  sections:
+    - name: Atmosphere
+      type: intro
+      bars: 4
+      energy_range: [0.18, 0.38]
+      tension_range: [0.15, 0.35]
+    - name: Exposition
+      type: verse
+      bars: 8
+      energy_range: [0.42, 0.65]
+      tension_range: [0.40, 0.65]
+    - name: Climax
+      type: chorus
+      bars: 8
+      energy_range: [0.72, 0.94]
+      tension_range: [0.70, 0.94]
+    - name: Development
+      type: bridge
+      bars: 8
+      energy_range: [0.45, 0.72]
+      tension_range: [0.50, 0.78]
+    - name: Resolution
+      type: outro
+      bars: 4
+      energy_range: [0.18, 0.38]
+      tension_range: [0.15, 0.35]
+  energy_bounds: [0.12, 0.96]
+  tension_bounds: [0.12, 0.96]
+  mix_targets:
+    production_preset: cinematic_stage
+    target_lufs_range: [-18.5, -12.0]
+    brightness_range: [0.35, 0.72]
+    warmth_range: [0.55, 0.88]
+    sub_bass_presence: [0.25, 0.65]
+    min_dynamic_range_db: 10.0
+verifiers:
+  hard_invariants:
+    require_drums: false
+    max_empty_bar_ratio: 0.12
+    min_scale_consistency: 0.84
+    min_chord_changes: 2
+    min_tension_std: 0.05
+    forbid_error_signatures: true
+    require_mandatory_instruments: true
+    bpm_tolerance: 12.0
+  soft_targets:
+    SC: { min: 0.84, ideal: 0.96, max: 1.00, weight: 1.3 }
+    PCE: { min: 1.6, ideal: 2.5, max: 3.3, weight: 0.9 }
+    GPS: { min: 0.45, ideal: 0.70, max: 0.92, weight: 0.5 }
+    SYNC: { min: 0.04, ideal: 0.18, max: 0.45, weight: 0.5 }
+    EB: { min: 0.00, ideal: 0.00, max: 0.12, weight: 1.0 }
+    VLC: { min: 0.3, ideal: 1.7, max: 2.6, weight: 1.2 }
+    POLY: { min: 3.0, ideal: 4.6, max: 6.5, weight: 1.0 }
+    ADC: { min: 0.45, ideal: 0.78, max: 1.00, weight: 1.0 }

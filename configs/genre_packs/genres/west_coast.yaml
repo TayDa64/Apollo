@@ -1,0 +1,96 @@
+schema_version: genre_pack_v1
+id: west_coast
+version: "1.0.0"
+display_name: West Coast Hip-Hop
+extends: base_hiphop
+family: hiphop
+aliases: ["westcoast", "la_hip_hop", "california_hip_hop"]
+description: Laid-back West Coast bounce with swung backbeat, clean synth/funk bass, and warm analog keys.
+rhythm:
+  bpm_range: [86, 104]
+  default_bpm: 94
+  subdivision_grid: "16th"
+  feel: swing
+  swing_range: [0.12, 0.22]
+  default_swing: 0.16
+  backbeat_beats: [2.0, 4.0]
+  hihat_density: "8th"
+  hihat_rolls: false
+  half_time_snare: false
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 3.5
+    humanize_velocity_std: 0.10
+    role_pocket_ms:
+      drums: 0.0
+      bass: 6.0
+      keys: 8.0
+      lead: 12.0
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 10.0
+      clap: 8.0
+      hihat: 4.0
+  timelines:
+    - name: boom_clap_pocket
+      role: drums
+      step_grid: "X.....x.X..x...."
+      mandatory: true
+harmony:
+  preferred_keys: ["G", "C", "F", "A"]
+  scale_systems:
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 1.0
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 0.9
+  grammar:
+    section_cycles:
+      verse: [["i7", "IV7", "i7", "bVII7"], ["i9", "iv7", "v7", "iv7"]]
+      chorus: [["i9", "bVImaj7", "iv7", "V7"]]
+roles:
+  requires_drums: true
+  bass_kick_mode: lock
+  mandatory_instruments: ["kick", "snare", "bass"]
+  recommended_instruments: ["synth_bass", "rhodes", "piano", "clap", "guitar"]
+  forbidden_instruments: ["808_distorted", "808_drill_slide", "808_trap"]
+  forbidden_drums: ["hihat_roll", "trap_hihat_roll", "trap_snare"]
+  forbidden_signatures:
+    - id: no_trap_rolls_in_west_coast
+      severity: error
+      description: Trap hi-hat rolls and distorted drill 808s break West Coast bounce
+      elements: ["trap_hihat_roll", "hihat_roll", "808_distorted", "808_drill_slide"]
+      patterns: ["trap_hihat_16th"]
+      repair_action: remove
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.35, 0.72]
+      articulations: ["laid_back_snare", "swung_8th_hat"]
+      pattern_hints: ["west_coast_bounce_kit", "boom_clap_pocket"]
+    bass:
+      default_instrument: synth_bass
+      allowed_instruments: ["synth_bass", "bass", "moog_bass"]
+      midi_range: [28, 52]
+      default_octave: 2
+      density_range: [0.35, 0.72]
+      articulations: ["bouncy_moog", "funk_envelope"]
+      pattern_hints: ["bouncy_moog_funk_bass"]
+form:
+  mix_targets:
+    production_preset: vintage_warm
+    target_lufs_range: [-12.5, -10.0]
+    brightness_range: [0.45, 0.68]
+    warmth_range: [0.70, 0.90]
+    sub_bass_presence: [0.55, 0.78]
+verifiers:
+  soft_targets:
+    SC: { min: 0.84, ideal: 0.94, max: 1.00, weight: 1.2 }
+    PCE: { min: 1.8, ideal: 2.3, max: 2.8, weight: 0.9 }
+    BKAS: { min: 0.72, ideal: 0.86, max: 0.95, weight: 1.2 }
+    VLC: { min: 0.4, ideal: 1.8, max: 2.6, weight: 1.0 }
+    GPS: { min: 0.75, ideal: 0.86, max: 0.94, weight: 1.1 }

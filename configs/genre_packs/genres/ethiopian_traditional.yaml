@@ -1,0 +1,51 @@
+schema_version: genre_pack_v1
+id: ethiopian_traditional
+version: "1.0.0"
+display_name: Ethiopian Traditional (Azmari / Zema)
+extends: ethiopian
+mixins: [ethiopian_qenet, compound_6_8]
+family: ethiopian
+aliases: ["traditional_ethiopian", "ethiopian_folk", "azmari_music", "azmari_acoustic", "cultural_ethiopian"]
+description: Pure acoustic Azmari Bet ensemble with zero Western drum kit — ringing 5-string krar, singing masenqo/washint heterophony, and organic kebero.
+rhythm:
+  bpm_range: [80, 130]
+  default_bpm: 108
+  allowed_meters: [[12, 8], [6, 8], [4, 4], [3, 4]]
+  default_meter: [6, 8]
+  default_swing: 0.12
+harmony:
+  grammar:
+    qenet_mode: ambassel
+roles:
+  mandatory_instruments: ["krar", "kebero"]
+  recommended_instruments: ["masenqo", "washint", "begena"]
+  forbidden_instruments:
+    $add: ["808", "808_clean", "808_distorted", "synth_lead", "synth_lead_bright", "supersaw"]
+  role_specs:
+    lead:
+      default_instrument: masenqo
+      allowed_instruments: ["masenqo", "washint", "krar"]
+      midi_range: [55, 84]
+      default_octave: 4
+      density_range: [0.28, 0.68]
+      articulations: ["bowed_heterophony", "ornamented_trill"]
+      pattern_hints: ["expressive_bowed_answers", "pentatonic_plucked_theme"]
+form:
+  mix_targets:
+    target_lufs_range: [-16.5, -13.5]
+    warmth_range: [0.72, 0.92]
+    min_dynamic_range_db: 9.5
+exemplars:
+  - name: azmari_bet_ambassel
+    description: 108bpm C minor acoustic krar, masenqo, and kebero without Western kit
+    meter: [6, 8]
+    bpm: 108
+    key: C
+    scale: tizita_minor
+    chords: ["Cm", "Cm", "Abmaj7", "Gsus4"]
+    step_grids:
+      drums: "X..o.xX..o.."
+      lead: "X..x.xX...x."
+    pattern_hints:
+      drums: kebero_6_8
+      lead: expressive_bowed_answers

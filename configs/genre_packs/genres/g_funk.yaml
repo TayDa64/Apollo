@@ -1,0 +1,53 @@
+schema_version: genre_pack_v1
+id: g_funk
+version: "1.0.0"
+display_name: West Coast G-Funk
+extends: west_coast
+mixins: [pfunk_synth_lead]
+family: hiphop
+aliases: ["gfunk", "g-funk", "g funk", "gangsta_funk", "90s_g_funk", "dr_dre", "snoop"]
+description: 1990s West Coast G-Funk with laid-back swung pocket, Moog funk bass, Rhodes skank, and portamento whine lead.
+rhythm:
+  bpm_range: [86, 98]
+  default_bpm: 92
+  swing_range: [0.14, 0.22]
+  default_swing: 0.17
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 3.5
+    humanize_velocity_std: 0.10
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 11.0
+      clap: 9.0
+      hihat: 4.0
+roles:
+  mandatory_roles: ["drums", "bass", "keys", "lead"]
+  mandatory_instruments: ["kick", "snare", "synth_bass", "whine_lead", "rhodes"]
+  forbidden_instruments:
+    $add: ["808_distorted", "808_drill_slide"]
+  forbidden_drums:
+    $add: ["trap_hihat_roll", "hihat_roll"]
+form:
+  mix_targets:
+    production_preset: g_funk_90s
+    target_lufs_range: [-12.5, -10.5]
+    brightness_range: [0.45, 0.65]
+    warmth_range: [0.72, 0.90]
+    sub_bass_presence: [0.55, 0.75]
+exemplars:
+  - name: long_beach_cruiser
+    description: 92bpm G Dorian G-Funk bounce with portamento whine lead and pfunk skank
+    meter: [4, 4]
+    bpm: 92
+    key: G
+    scale: dorian
+    chords: ["Gm7", "C7", "Gm7", "F7"]
+    step_grids:
+      drums: "X...S.x.X..xS..."
+      bass: "X..x..x.X...x.x."
+    pattern_hints:
+      drums: boom_clap_pocket
+      bass: bouncy_moog_funk_bass
+      keys: pfunk_skank
+      lead: portamento_whine_lead

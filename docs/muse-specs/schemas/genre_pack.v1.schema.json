@@ -1,0 +1,1349 @@
+{
+  "$defs": {
+    "ForbiddenSignatureSpecV1": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "severity": {
+          "default": "error",
+          "enum": [
+            "error",
+            "warning",
+            "info"
+          ],
+          "title": "Severity",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "elements": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Elements",
+          "type": "array"
+        },
+        "patterns": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Patterns",
+          "type": "array"
+        },
+        "repair_action": {
+          "default": "remove",
+          "enum": [
+            "remove",
+            "replace",
+            "modify"
+          ],
+          "title": "Repair Action",
+          "type": "string"
+        },
+        "replacement": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Replacement"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "ForbiddenSignatureSpecV1",
+      "type": "object"
+    },
+    "FormSectionTemplateV1": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "intro",
+            "verse",
+            "pre_chorus",
+            "chorus",
+            "drop",
+            "bridge",
+            "breakdown",
+            "outro"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "bars": {
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Bars",
+          "type": "integer"
+        },
+        "energy_range": {
+          "default": [
+            0.4,
+            0.8
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Energy Range",
+          "type": "array"
+        },
+        "tension_range": {
+          "default": [
+            0.3,
+            0.8
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Tension Range",
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "type",
+        "bars"
+      ],
+      "title": "FormSectionTemplateV1",
+      "type": "object"
+    },
+    "GenrePackExemplarV1": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "meter": {
+          "default": [
+            4,
+            4
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "Meter",
+          "type": "array"
+        },
+        "bpm": {
+          "default": 100.0,
+          "maximum": 220.0,
+          "minimum": 30.0,
+          "title": "Bpm",
+          "type": "number"
+        },
+        "key": {
+          "default": "C",
+          "pattern": "^[A-G](#|b)?$",
+          "title": "Key",
+          "type": "string"
+        },
+        "scale": {
+          "default": "minor",
+          "title": "Scale",
+          "type": "string"
+        },
+        "chords": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Chords",
+          "type": "array"
+        },
+        "step_grids": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Step Grids",
+          "type": "object"
+        },
+        "pattern_hints": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Pattern Hints",
+          "type": "object"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "GenrePackExemplarV1",
+      "type": "object"
+    },
+    "GenrePackFormV1": {
+      "additionalProperties": false,
+      "properties": {
+        "phrase_unit_bars": {
+          "default": 4,
+          "enum": [
+            2,
+            4,
+            8,
+            12,
+            16
+          ],
+          "title": "Phrase Unit Bars",
+          "type": "integer"
+        },
+        "default_total_bars": {
+          "default": 32,
+          "maximum": 256,
+          "minimum": 4,
+          "title": "Default Total Bars",
+          "type": "integer"
+        },
+        "sections": {
+          "items": {
+            "$ref": "#/$defs/FormSectionTemplateV1"
+          },
+          "title": "Sections",
+          "type": "array"
+        },
+        "length_scaling_profiles": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/FormSectionTemplateV1"
+            },
+            "type": "array"
+          },
+          "title": "Length Scaling Profiles",
+          "type": "object"
+        },
+        "energy_bounds": {
+          "default": [
+            0.2,
+            0.95
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Energy Bounds",
+          "type": "array"
+        },
+        "tension_bounds": {
+          "default": [
+            0.15,
+            0.95
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Tension Bounds",
+          "type": "array"
+        },
+        "mix_targets": {
+          "$ref": "#/$defs/MixTargetsSpecV1"
+        }
+      },
+      "title": "GenrePackFormV1",
+      "type": "object"
+    },
+    "GenrePackHarmonyV1": {
+      "additionalProperties": false,
+      "properties": {
+        "preferred_keys": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Preferred Keys",
+          "type": "array"
+        },
+        "scale_systems": {
+          "items": {
+            "$ref": "#/$defs/ScaleSystemSpecV1"
+          },
+          "minItems": 1,
+          "title": "Scale Systems",
+          "type": "array"
+        },
+        "harmonic_rhythm_bars": {
+          "items": {
+            "type": "number"
+          },
+          "title": "Harmonic Rhythm Bars",
+          "type": "array"
+        },
+        "voicing": {
+          "$ref": "#/$defs/VoicingSpecV1"
+        },
+        "grammar": {
+          "$ref": "#/$defs/HarmonyGrammarSpecV1"
+        }
+      },
+      "title": "GenrePackHarmonyV1",
+      "type": "object"
+    },
+    "GenrePackProvenanceV1": {
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "default": "builtin",
+          "enum": [
+            "builtin",
+            "community",
+            "ai_proposed",
+            "studio_learned"
+          ],
+          "title": "Source",
+          "type": "string"
+        },
+        "status": {
+          "default": "promoted",
+          "enum": [
+            "draft",
+            "verified",
+            "promoted"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "author": {
+          "default": "apollo",
+          "title": "Author",
+          "type": "string"
+        }
+      },
+      "title": "GenrePackProvenanceV1",
+      "type": "object"
+    },
+    "GenrePackRhythmV1": {
+      "additionalProperties": false,
+      "properties": {
+        "bpm_range": {
+          "default": [
+            85.0,
+            130.0
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Bpm Range",
+          "type": "array"
+        },
+        "default_bpm": {
+          "default": 105.0,
+          "maximum": 220.0,
+          "minimum": 30.0,
+          "title": "Default Bpm",
+          "type": "number"
+        },
+        "allowed_meters": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "title": "Allowed Meters",
+          "type": "array"
+        },
+        "default_meter": {
+          "default": [
+            4,
+            4
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "Default Meter",
+          "type": "array"
+        },
+        "subdivision_grid": {
+          "default": "16th",
+          "enum": [
+            "8th",
+            "16th",
+            "12_compound",
+            "16th_triplet"
+          ],
+          "title": "Subdivision Grid",
+          "type": "string"
+        },
+        "feel": {
+          "default": "straight",
+          "enum": [
+            "straight",
+            "half_time",
+            "double_time",
+            "swing",
+            "compound_3_3",
+            "afro_shaker",
+            "rubato"
+          ],
+          "title": "Feel",
+          "type": "string"
+        },
+        "swing_range": {
+          "default": [
+            0.0,
+            0.08
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Swing Range",
+          "type": "array"
+        },
+        "default_swing": {
+          "default": 0.0,
+          "maximum": 0.5,
+          "minimum": 0.0,
+          "title": "Default Swing",
+          "type": "number"
+        },
+        "backbeat_beats": {
+          "items": {
+            "type": "number"
+          },
+          "title": "Backbeat Beats",
+          "type": "array"
+        },
+        "hihat_density": {
+          "default": "8th",
+          "title": "Hihat Density",
+          "type": "string"
+        },
+        "hihat_rolls": {
+          "default": false,
+          "title": "Hihat Rolls",
+          "type": "boolean"
+        },
+        "half_time_snare": {
+          "default": false,
+          "title": "Half Time Snare",
+          "type": "boolean"
+        },
+        "groove_template": {
+          "$ref": "#/$defs/GrooveTemplateSpecV1"
+        },
+        "timelines": {
+          "items": {
+            "$ref": "#/$defs/TimelinePatternV1"
+          },
+          "title": "Timelines",
+          "type": "array"
+        }
+      },
+      "title": "GenrePackRhythmV1",
+      "type": "object"
+    },
+    "GenrePackRolesV1": {
+      "additionalProperties": false,
+      "properties": {
+        "requires_drums": {
+          "default": true,
+          "title": "Requires Drums",
+          "type": "boolean"
+        },
+        "bass_kick_mode": {
+          "default": "lock",
+          "enum": [
+            "lock",
+            "interweave",
+            "independent",
+            "walking",
+            "drone"
+          ],
+          "title": "Bass Kick Mode",
+          "type": "string"
+        },
+        "mandatory_roles": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Mandatory Roles",
+          "type": "array"
+        },
+        "optional_roles": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Optional Roles",
+          "type": "array"
+        },
+        "forbidden_roles": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Forbidden Roles",
+          "type": "array"
+        },
+        "mandatory_instruments": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Mandatory Instruments",
+          "type": "array"
+        },
+        "recommended_instruments": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Recommended Instruments",
+          "type": "array"
+        },
+        "forbidden_instruments": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Forbidden Instruments",
+          "type": "array"
+        },
+        "forbidden_drums": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Forbidden Drums",
+          "type": "array"
+        },
+        "forbidden_signatures": {
+          "items": {
+            "$ref": "#/$defs/ForbiddenSignatureSpecV1"
+          },
+          "title": "Forbidden Signatures",
+          "type": "array"
+        },
+        "role_specs": {
+          "additionalProperties": {
+            "$ref": "#/$defs/RoleSlotSpecV1"
+          },
+          "title": "Role Specs",
+          "type": "object"
+        }
+      },
+      "title": "GenrePackRolesV1",
+      "type": "object"
+    },
+    "GenrePackVerifiersV1": {
+      "additionalProperties": false,
+      "properties": {
+        "hard_invariants": {
+          "$ref": "#/$defs/HardInvariantsSpecV1"
+        },
+        "soft_targets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/MetricBandV1"
+          },
+          "title": "Soft Targets",
+          "type": "object"
+        },
+        "wasm_custom_verifier": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Wasm Custom Verifier"
+        }
+      },
+      "title": "GenrePackVerifiersV1",
+      "type": "object"
+    },
+    "GrooveTemplateSpecV1": {
+      "additionalProperties": false,
+      "properties": {
+        "resolution": {
+          "default": 16,
+          "enum": [
+            6,
+            8,
+            12,
+            16,
+            24
+          ],
+          "title": "Resolution",
+          "type": "integer"
+        },
+        "timing_offsets_ticks": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Timing Offsets Ticks",
+          "type": "array"
+        },
+        "velocity_accents": {
+          "items": {
+            "type": "number"
+          },
+          "title": "Velocity Accents",
+          "type": "array"
+        },
+        "humanize_timing_ms": {
+          "default": 3.0,
+          "maximum": 30.0,
+          "minimum": 0.0,
+          "title": "Humanize Timing Ms",
+          "type": "number"
+        },
+        "humanize_velocity_std": {
+          "default": 0.1,
+          "maximum": 0.5,
+          "minimum": 0.0,
+          "title": "Humanize Velocity Std",
+          "type": "number"
+        },
+        "role_pocket_ms": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "title": "Role Pocket Ms",
+          "type": "object"
+        },
+        "limb_pocket_ms": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "title": "Limb Pocket Ms",
+          "type": "object"
+        }
+      },
+      "title": "GrooveTemplateSpecV1",
+      "type": "object"
+    },
+    "HardInvariantsSpecV1": {
+      "additionalProperties": false,
+      "properties": {
+        "require_drums": {
+          "default": true,
+          "title": "Require Drums",
+          "type": "boolean"
+        },
+        "max_empty_bar_ratio": {
+          "default": 0.08,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Max Empty Bar Ratio",
+          "type": "number"
+        },
+        "min_scale_consistency": {
+          "default": 0.78,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Min Scale Consistency",
+          "type": "number"
+        },
+        "min_chord_changes": {
+          "default": 2,
+          "maximum": 64,
+          "minimum": 0,
+          "title": "Min Chord Changes",
+          "type": "integer"
+        },
+        "min_tension_std": {
+          "default": 0.05,
+          "maximum": 0.5,
+          "minimum": 0.0,
+          "title": "Min Tension Std",
+          "type": "number"
+        },
+        "forbid_error_signatures": {
+          "default": true,
+          "title": "Forbid Error Signatures",
+          "type": "boolean"
+        },
+        "require_mandatory_instruments": {
+          "default": true,
+          "title": "Require Mandatory Instruments",
+          "type": "boolean"
+        },
+        "bpm_tolerance": {
+          "default": 8.0,
+          "maximum": 40.0,
+          "minimum": 0.0,
+          "title": "Bpm Tolerance",
+          "type": "number"
+        }
+      },
+      "title": "HardInvariantsSpecV1",
+      "type": "object"
+    },
+    "HarmonyGrammarSpecV1": {
+      "additionalProperties": false,
+      "properties": {
+        "section_cycles": {
+          "additionalProperties": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "title": "Section Cycles",
+          "type": "object"
+        },
+        "cadence_turnarounds": {
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": "Cadence Turnarounds",
+          "type": "array"
+        },
+        "qenet_mode": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Qenet Mode"
+        }
+      },
+      "title": "HarmonyGrammarSpecV1",
+      "type": "object"
+    },
+    "MetricBandV1": {
+      "additionalProperties": false,
+      "description": "Genre-calibrated scoring band ``[min, ideal, max]`` for deterministic MIR metrics.",
+      "properties": {
+        "min": {
+          "title": "Min",
+          "type": "number"
+        },
+        "ideal": {
+          "title": "Ideal",
+          "type": "number"
+        },
+        "max": {
+          "title": "Max",
+          "type": "number"
+        },
+        "weight": {
+          "default": 1.0,
+          "maximum": 10.0,
+          "minimum": 0.0,
+          "title": "Weight",
+          "type": "number"
+        }
+      },
+      "required": [
+        "min",
+        "ideal",
+        "max"
+      ],
+      "title": "MetricBandV1",
+      "type": "object"
+    },
+    "MixTargetsSpecV1": {
+      "additionalProperties": false,
+      "properties": {
+        "production_preset": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Production Preset"
+        },
+        "target_lufs_range": {
+          "default": [
+            -14.0,
+            -10.0
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Target Lufs Range",
+          "type": "array"
+        },
+        "brightness_range": {
+          "default": [
+            0.35,
+            0.7
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Brightness Range",
+          "type": "array"
+        },
+        "warmth_range": {
+          "default": [
+            0.45,
+            0.85
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Warmth Range",
+          "type": "array"
+        },
+        "sub_bass_presence": {
+          "default": [
+            0.3,
+            0.8
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Sub Bass Presence",
+          "type": "array"
+        },
+        "spectral_centroid_hz_range": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Spectral Centroid Hz Range"
+        },
+        "min_dynamic_range_db": {
+          "default": 5.0,
+          "maximum": 30.0,
+          "minimum": 0.0,
+          "title": "Min Dynamic Range Db",
+          "type": "number"
+        },
+        "allowed_fx": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Allowed Fx",
+          "type": "array"
+        },
+        "forbidden_fx": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Forbidden Fx",
+          "type": "array"
+        }
+      },
+      "title": "MixTargetsSpecV1",
+      "type": "object"
+    },
+    "RoleSlotSpecV1": {
+      "additionalProperties": false,
+      "properties": {
+        "default_instrument": {
+          "minLength": 1,
+          "title": "Default Instrument",
+          "type": "string"
+        },
+        "allowed_instruments": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Allowed Instruments",
+          "type": "array"
+        },
+        "midi_range": {
+          "default": [
+            36,
+            84
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "Midi Range",
+          "type": "array"
+        },
+        "default_octave": {
+          "anyOf": [
+            {
+              "maximum": 8,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Default Octave"
+        },
+        "articulations": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Articulations",
+          "type": "array"
+        },
+        "density_range": {
+          "default": [
+            0.3,
+            0.8
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Density Range",
+          "type": "array"
+        },
+        "pattern_hints": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Pattern Hints",
+          "type": "array"
+        },
+        "voicing_override": {
+          "anyOf": [
+            {
+              "enum": [
+                "close",
+                "open",
+                "drop2",
+                "rootless_shell",
+                "quartal",
+                "power",
+                "dyad_sparse",
+                "modal_pad"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Voicing Override"
+        }
+      },
+      "required": [
+        "default_instrument"
+      ],
+      "title": "RoleSlotSpecV1",
+      "type": "object"
+    },
+    "ScaleSystemSpecV1": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "score_plan_mode_fallback": {
+          "enum": [
+            "major",
+            "minor",
+            "dorian",
+            "phrygian",
+            "lydian",
+            "mixolydian",
+            "locrian"
+          ],
+          "title": "Score Plan Mode Fallback",
+          "type": "string"
+        },
+        "intervals": {
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 12,
+          "minItems": 3,
+          "title": "Intervals",
+          "type": "array"
+        },
+        "weight": {
+          "default": 1.0,
+          "maximum": 10.0,
+          "minimum": 0.0,
+          "title": "Weight",
+          "type": "number"
+        }
+      },
+      "required": [
+        "name",
+        "score_plan_mode_fallback",
+        "intervals"
+      ],
+      "title": "ScaleSystemSpecV1",
+      "type": "object"
+    },
+    "TimelinePatternV1": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "role": {
+          "minLength": 1,
+          "title": "Role",
+          "type": "string"
+        },
+        "euclidean": {
+          "anyOf": [
+            {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Euclidean"
+        },
+        "step_grid": {
+          "anyOf": [
+            {
+              "pattern": "^[xXoO\\.\\-\\s]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Step Grid"
+        },
+        "mandatory": {
+          "default": false,
+          "title": "Mandatory",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "role"
+      ],
+      "title": "TimelinePatternV1",
+      "type": "object"
+    },
+    "VoicingSpecV1": {
+      "additionalProperties": false,
+      "properties": {
+        "style": {
+          "default": "close",
+          "enum": [
+            "close",
+            "open",
+            "drop2",
+            "rootless_shell",
+            "quartal",
+            "power",
+            "dyad_sparse",
+            "modal_pad"
+          ],
+          "title": "Style",
+          "type": "string"
+        },
+        "voices_range": {
+          "default": [
+            3,
+            4
+          ],
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "Voices Range",
+          "type": "array"
+        },
+        "extensions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Extensions",
+          "type": "array"
+        },
+        "allow_secondary_dominants": {
+          "default": false,
+          "title": "Allow Secondary Dominants",
+          "type": "boolean"
+        },
+        "allow_tritone_sub": {
+          "default": false,
+          "title": "Allow Tritone Sub",
+          "type": "boolean"
+        },
+        "allow_modal_interchange": {
+          "default": true,
+          "title": "Allow Modal Interchange",
+          "type": "boolean"
+        }
+      },
+      "title": "VoicingSpecV1",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Canonical resolved ``GenrePack v1`` (``genre_pack_v1``) contract.",
+  "properties": {
+    "schema_version": {
+      "const": "genre_pack_v1",
+      "default": "genre_pack_v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "id": {
+      "pattern": "^[a-z][a-z0-9_]{1,47}$",
+      "title": "Id",
+      "type": "string"
+    },
+    "version": {
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "title": "Version",
+      "type": "string"
+    },
+    "display_name": {
+      "minLength": 1,
+      "title": "Display Name",
+      "type": "string"
+    },
+    "abstract": {
+      "default": false,
+      "title": "Abstract",
+      "type": "boolean"
+    },
+    "extends": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Extends"
+    },
+    "mixins": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Mixins",
+      "type": "array"
+    },
+    "aliases": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Aliases",
+      "type": "array"
+    },
+    "family": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Family"
+    },
+    "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+    },
+    "provenance": {
+      "$ref": "#/$defs/GenrePackProvenanceV1"
+    },
+    "rhythm": {
+      "$ref": "#/$defs/GenrePackRhythmV1"
+    },
+    "harmony": {
+      "$ref": "#/$defs/GenrePackHarmonyV1"
+    },
+    "roles": {
+      "$ref": "#/$defs/GenrePackRolesV1"
+    },
+    "form": {
+      "$ref": "#/$defs/GenrePackFormV1"
+    },
+    "verifiers": {
+      "$ref": "#/$defs/GenrePackVerifiersV1"
+    },
+    "exemplars": {
+      "items": {
+        "$ref": "#/$defs/GenrePackExemplarV1"
+      },
+      "maxItems": 4,
+      "title": "Exemplars",
+      "type": "array"
+    }
+  },
+  "required": [
+    "id",
+    "version",
+    "display_name"
+  ],
+  "title": "Apollo GenrePack v1",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "apollo://schemas/genre-pack.v1.json"
+}

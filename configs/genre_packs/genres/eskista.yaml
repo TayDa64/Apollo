@@ -1,0 +1,83 @@
+schema_version: genre_pack_v1
+id: eskista
+version: "1.0.0"
+display_name: Eskista (Ethiopian Shoulder Dance)
+extends: ethiopian
+mixins: [ethiopian_qenet, compound_6_8]
+family: ethiopian
+aliases: ["shoulder_dance", "ethiopian_dance", "habesha_dance", "eskista_dance"]
+description: Energetic highland 6/8 Eskista shoulder-dance with driving kebero 3+3 pulse, rhythmic tefaq krar ostinatos, and celebratory Bati washint/masenqo riffs.
+rhythm:
+  bpm_range: [110, 155]
+  default_bpm: 132
+  allowed_meters: [[6, 8], [12, 8], [4, 4]]
+  default_meter: [6, 8]
+  swing_range: [0.06, 0.20]
+  default_swing: 0.14
+  timelines:
+    - name: eskista_kebero_drive
+      role: drums
+      step_grid: "X.xX.xX.xX.x"
+      mandatory: true
+harmony:
+  scale_systems:
+    - name: bati_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 3, 5, 7, 10]
+      weight: 1.0
+    - name: bati_major
+      score_plan_mode_fallback: major
+      intervals: [0, 4, 5, 7, 11]
+      weight: 0.95
+    - name: anchihoye
+      score_plan_mode_fallback: phrygian
+      intervals: [0, 1, 5, 6, 9]
+      weight: 0.8
+    - name: tizita_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 7, 8]
+      weight: 0.75
+  grammar:
+    qenet_mode: bati_minor
+roles:
+  mandatory_instruments: ["krar", "kebero"]
+  recommended_instruments: ["washint", "masenqo", "begena"]
+  role_specs:
+    drums:
+      default_instrument: kebero
+      midi_range: [55, 70]
+      density_range: [0.55, 0.90]
+      articulations: ["driving_kebero_6_8", "slap_accent"]
+      pattern_hints: ["eskista_kebero_drive", "kebero_6_8"]
+    lead:
+      default_instrument: washint
+      allowed_instruments: ["washint", "masenqo", "krar"]
+      midi_range: [60, 88]
+      default_octave: 5
+      density_range: [0.45, 0.85]
+      articulations: ["bright_call_response", "staccato_burst"]
+      pattern_hints: ["bright_call_response_riffs", "driving_rhythmic_plucks"]
+form:
+  mix_targets:
+    target_lufs_range: [-15.0, -11.5]
+    brightness_range: [0.45, 0.72]
+    warmth_range: [0.65, 0.85]
+verifiers:
+  soft_targets:
+    SC: { min: 0.88, ideal: 0.97, max: 1.00, weight: 1.3 }
+    GPS: { min: 0.72, ideal: 0.86, max: 0.96, weight: 1.1 }
+    SYNC: { min: 0.28, ideal: 0.50, max: 0.74, weight: 1.1 }
+exemplars:
+  - name: gondar_eskista_6_8
+    description: 132bpm A Bati Minor driving 6/8 kebero dance with bright washint call-and-response
+    meter: [6, 8]
+    bpm: 132
+    key: A
+    scale: bati_minor
+    chords: ["Am7", "Am7", "Dm7", "Em7"]
+    step_grids:
+      drums: "X.xX.xX.xX.x"
+      lead: "X.x.x.X.x.x."
+    pattern_hints:
+      drums: eskista_kebero_drive
+      lead: bright_call_response_riffs

@@ -1,0 +1,38 @@
+schema_version: genre_pack_v1
+id: jazz
+version: "1.0.0"
+display_name: Small-Combo Jazz
+extends: base_jazz
+mixins: [jazz_extended_voicings]
+family: jazz
+aliases: ["jazz_quartet", "jazz_trio", "small_combo_jazz", "smooth_jazz", "bebop", "hard_bop", "modal_jazz", "swing_jazz", "cool_jazz"]
+description: Acoustic small-combo swinging jazz with ride-cymbal spang-a-lang, walking contrabass, rootless piano comping, and lyrical horn lines.
+rhythm:
+  bpm_range: [90, 172]
+  default_bpm: 124
+  swing_range: [0.16, 0.30]
+  default_swing: 0.24
+  timelines:
+    - name: ride_spang_a_lang
+      role: drums
+      step_grid: "X..X.xX..X.x"
+      mandatory: true
+roles:
+  mandatory_instruments: ["contrabass", "piano", "ride"]
+  recommended_instruments: ["sax", "trumpet", "kick", "snare", "hihat", "rhodes"]
+exemplars:
+  - name: blue_note_quartet
+    description: 124bpm F major ii-V-I small-combo jazz swing with walking bass and rootless comping
+    meter: [4, 4]
+    bpm: 124
+    key: F
+    scale: major
+    chords: ["Gm9", "C13", "Fmaj9", "D7"]
+    step_grids:
+      drums: "X..X.xX..X.x"
+      bass: "X..X..X..X.."
+    pattern_hints:
+      drums: jazz_swing_ride
+      bass: walking_quarter_bass
+      keys: syncopated_rootless_comping
+      lead: lyrical_bebop_lines

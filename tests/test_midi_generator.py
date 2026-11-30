@@ -18,7 +18,7 @@ from multimodal_gen.orchestral_stage import get_stage_profile, midi_pan_from_uni
 from multimodal_gen.prompt_parser import ParsedPrompt
 from multimodal_gen.prompt_parser import PromptParser
 from multimodal_gen.tension_arc import TensionArc, TensionPoint
-from multimodal_gen.utils import GM_DRUM_NOTES, ScaleType, TICKS_PER_BAR_4_4
+from multimodal_gen.utils import GM_DRUM_NOTES, ScaleType, TICKS_PER_BAR_4_4, TICKS_PER_BEAT, get_ticks_per_bar
 
 
 EXACT_1990S_ROCK_PROMPT = (
@@ -147,13 +147,30 @@ def _note_on_pitches_by_absolute_tick(track: MidiTrack) -> dict[int, list[int]]:
     return grouped
 
 
-def _note_on_bars(track: MidiTrack) -> set[int]:
+def _ticks_per_bar_from_midi(mid: MidiFile | None) -> int:
+    if mid is None:
+        return TICKS_PER_BAR_4_4
+    tpb = int(mid.ticks_per_beat or TICKS_PER_BEAT)
+    for tr in mid.tracks:
+        for msg in tr:
+            if getattr(msg, "is_meta", False) and msg.type == "time_signature":
+                return get_ticks_per_bar((int(msg.numerator), int(msg.denominator)), ticks_per_beat=tpb)
+    return TICKS_PER_BAR_4_4
+
+
+def _note_on_bars(
+    track: MidiTrack,
+    mid: MidiFile | None = None,
+    *,
+    ticks_per_bar: int | None = None,
+) -> set[int]:
+    bar_ticks = ticks_per_bar if ticks_per_bar is not None else _ticks_per_bar_from_midi(mid)
     absolute_tick = 0
     bars: set[int] = set()
     for msg in track:
         absolute_tick += msg.time
         if msg.type == "note_on" and msg.velocity > 0:
-            bars.add(absolute_tick // TICKS_PER_BAR_4_4)
+            bars.add(absolute_tick // bar_ticks)
     return bars
 
 
@@ -345,7 +362,7 @@ def test_compact_eskista_exact_prompt_keeps_identity_and_thins_krar_intro_outro_
             for msg in track
             if msg.type == "track_name"
         ]
-        krar_bars = _note_on_bars(krar)
+        krar_bars = _note_on_bars(krar, mid)
 
         assert [section.section_type.value for section in arrangement.sections] == [
             "intro",
@@ -386,7 +403,7 @@ def test_compact_eskista_secondary_begena_honors_intro_outro_chord_disable_with_
 
         mid = MidiGenerator(use_physics_humanization=False).generate(arrangement, parsed)
         begena = _track_by_name(mid, "Begena")
-        begena_bars = _note_on_bars(begena)
+        begena_bars = _note_on_bars(begena, mid)
 
         assert begena_bars
         assert not (begena_bars & {0, 1, 2, 3})

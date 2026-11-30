@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field
-from typing import Dict, Literal, Optional, Tuple
+from typing import Any, Dict, Literal, Optional, Tuple, cast
 
 from .utils import TICKS_PER_BEAT, normalize_genre
 
@@ -41,6 +41,8 @@ class GenreGrooveSpec:
     role_pocket_ms: Dict[str, float] = field(default_factory=dict)
     limb_pocket_ms: Dict[str, float] = field(default_factory=dict)
     humanize_jitter_ms: float = 3.0
+    step_timing_offsets_ticks: Tuple[int, ...] = ()
+    groove_resolution: int = 16
 
 
 GENRE_GROOVE_SPECS: Dict[str, GenreGrooveSpec] = {
@@ -202,14 +204,25 @@ GENRE_GROOVE_SPECS: Dict[str, GenreGrooveSpec] = {
 DEFAULT_GROOVE_SPEC = GENRE_GROOVE_SPECS["pop"]
 
 
-def get_genre_groove_spec(genre: Optional[str]) -> GenreGrooveSpec:
-    """Resolve the canonical SOT GrooveSpec for any genre or alias."""
-    key = normalize_genre(str(genre or "").strip())
+_VALID_GRIDS = frozenset(
+    {
+        "straight_16",
+        "straight_8",
+        "swing_8",
+        "swing_16",
+        "compound_6_8",
+        "compound_12_8",
+        "rubato_free",
+    }
+)
+
+
+def _legacy_groove_spec_lookup(key: str) -> GenreGrooveSpec:
     if key in GENRE_GROOVE_SPECS:
         return GENRE_GROOVE_SPECS[key]
     if "ethio" in key and "trad" in key:
         return GENRE_GROOVE_SPECS["ethiopian_traditional"]
-    if "ethio" in key:
+    if "ethio" in key or "tezeta" in key or "tizita" in key:
         return GENRE_GROOVE_SPECS["ethio_jazz"]
     if "eskista" in key:
         return GENRE_GROOVE_SPECS["eskista"]
@@ -218,6 +231,79 @@ def get_genre_groove_spec(genre: Optional[str]) -> GenreGrooveSpec:
     if "classical" in key or "orchestr" in key:
         return GENRE_GROOVE_SPECS["cinematic"]
     return DEFAULT_GROOVE_SPEC
+
+
+def _groove_spec_from_runtime_spec(
+    runtime_spec: Dict[str, Any],
+    fallback: GenreGrooveSpec,
+) -> GenreGrooveSpec:
+    rhythm = runtime_spec.get("rhythm") or {}
+    raw_grid = str(rhythm.get("groove_clock_grid") or fallback.subdivision_grid)
+    grid: SubdivisionGrid = (
+        cast(SubdivisionGrid, raw_grid)
+        if raw_grid in _VALID_GRIDS
+        else fallback.subdivision_grid
+    )
+
+    swing_ratio = float(rhythm.get("swing_ratio", fallback.swing_ratio))
+    swing_ratio = max(0.50, min(0.68, swing_ratio))
+
+    meter_raw = rhythm.get("default_meter")
+    if isinstance(meter_raw, (list, tuple)) and len(meter_raw) == 2:
+        default_meter = (max(1, int(meter_raw[0])), max(1, int(meter_raw[1])))
+    else:
+        default_meter = fallback.default_meter
+
+    gt = rhythm.get("groove_template") or {}
+    role_pocket = {
+        str(k): float(v)
+        for k, v in (gt.get("role_pocket_ms") or {}).items()
+    } or dict(fallback.role_pocket_ms)
+    limb_pocket = {
+        str(k): float(v)
+        for k, v in (gt.get("limb_pocket_ms") or {}).items()
+    } or dict(fallback.limb_pocket_ms)
+
+    humanize_ms = float(gt.get("humanize_timing_ms", fallback.humanize_jitter_ms))
+    offsets_raw = gt.get("timing_offsets_ticks") or ()
+    step_offsets = tuple(int(x) for x in offsets_raw)
+    resolution = max(1, int(gt.get("resolution", 16)))
+
+    return GenreGrooveSpec(
+        genre=str(runtime_spec.get("id") or fallback.genre),
+        subdivision_grid=grid,
+        swing_ratio=swing_ratio,
+        default_meter=default_meter,
+        role_pocket_ms=role_pocket,
+        limb_pocket_ms=limb_pocket,
+        humanize_jitter_ms=max(0.0, humanize_ms),
+        step_timing_offsets_ticks=step_offsets,
+        groove_resolution=resolution,
+    )
+
+
+def get_genre_groove_spec(
+    genre: Optional[str],
+    *,
+    runtime_spec: Optional[Dict[str, Any]] = None,
+) -> GenreGrooveSpec:
+    """Resolve the canonical SOT GrooveSpec, consulting GenrePack v1 first before legacy tables."""
+    key = normalize_genre(str(genre or "").strip())
+    fallback = _legacy_groove_spec_lookup(key)
+
+    pack_spec = runtime_spec
+    if pack_spec is None and genre:
+        try:
+            from .genre_pack_adapter import get_runtime_spec
+
+            pack_spec = get_runtime_spec(genre)
+        except Exception:
+            pack_spec = None
+
+    if pack_spec is not None:
+        return _groove_spec_from_runtime_spec(pack_spec, fallback)
+
+    return fallback
 
 
 class MasterGrooveClock:
@@ -236,8 +322,9 @@ class MasterGrooveClock:
         time_signature: Tuple[int, int] = (4, 4),
         ticks_per_beat: int = TICKS_PER_BEAT,
         seed: int = 20260401,
+        runtime_spec: Optional[Dict[str, Any]] = None,
     ) -> None:
-        self.spec = get_genre_groove_spec(genre)
+        self.spec = get_genre_groove_spec(genre, runtime_spec=runtime_spec)
         self.bpm = max(30.0, float(bpm))
         self.time_signature = time_signature
         self.ticks_per_beat = int(ticks_per_beat)
@@ -311,12 +398,20 @@ class MasterGrooveClock:
         else:
             pocket_ms = self.spec.role_pocket_ms.get(role, 0.0)
 
+        step_offset_ms = 0.0
+        if self.spec.step_timing_offsets_ticks:
+            res = max(1, int(self.spec.groove_resolution))
+            step_idx = int(round((float(beat_in_bar) / max(0.25, self.beats_per_bar)) * res)) % len(
+                self.spec.step_timing_offsets_ticks
+            )
+            step_offset_ms = self.ticks_to_ms(self.spec.step_timing_offsets_ticks[step_idx])
+
         jitter_ms = 0.0
         if jitter and self.spec.humanize_jitter_ms > 0.0:
             jitter_ms = self._rng.gauss(0.0, self.spec.humanize_jitter_ms * 0.45)
             jitter_ms = max(-self.spec.humanize_jitter_ms, min(self.spec.humanize_jitter_ms, jitter_ms))
 
-        total_ms = max(MIN_POCKET_MS, min(MAX_POCKET_MS, pocket_ms + jitter_ms))
+        total_ms = max(MIN_POCKET_MS, min(MAX_POCKET_MS, pocket_ms + step_offset_ms + jitter_ms))
         return max(0, base_tick + self.ms_to_ticks(total_ms))
 
     def groove_tick_in_bar(

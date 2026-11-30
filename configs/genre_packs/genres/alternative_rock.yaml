@@ -1,0 +1,61 @@
+schema_version: genre_pack_v1
+id: alternative_rock
+version: "1.0.0"
+display_name: Alternative Rock
+extends: rock
+family: rock
+aliases: ["alternative-rock", "alternative rock", "alt_rock", "alt-rock", "alt rock", "90s_alt_rock"]
+description: Dynamic 1990s/2000s Alternative Rock blending crisp overdrive rhythm guitars, modal chord turns, melodic bass, and anthemic choruses.
+rhythm:
+  bpm_range: [92, 136]
+  default_bpm: 116
+  swing_range: [0.0, 0.05]
+  default_swing: 0.02
+harmony:
+  preferred_keys: ["E", "A", "D", "B", "G"]
+  scale_systems:
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 1.0
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 0.9
+    - name: major
+      score_plan_mode_fallback: major
+      intervals: [0, 2, 4, 5, 7, 9, 11]
+      weight: 0.8
+  grammar:
+    section_cycles:
+      verse: [["i", "bVII", "bVI", "IV"], ["i", "bIII", "bVII", "IV"]]
+      chorus: [["bVI", "bVII", "i", "bIII"]]
+roles:
+  role_specs:
+    keys:
+      default_instrument: guitar
+      midi_range: [40, 76]
+      default_octave: 3
+      density_range: [0.48, 0.86]
+      articulations: ["alt_overdrive_strum", "palm_mute_build"]
+      pattern_hints: ["alt_rock_dynamic_guitar", "crunchy_power_chords"]
+form:
+  mix_targets:
+    brightness_range: [0.52, 0.78]
+    warmth_range: [0.46, 0.72]
+    spectral_centroid_hz_range: [1400.0, 3500.0]
+exemplars:
+  - name: nineties_alt_anthem
+    description: 116bpm E minor alternative rock with modal IV borrow and energetic live drums
+    meter: [4, 4]
+    bpm: 116
+    key: E
+    scale: dorian
+    chords: ["Em", "D", "C", "A"]
+    step_grids:
+      drums: "X.x.S.x.X.x.S.x."
+      bass: "X.x.x.x.X.x.x.x."
+    pattern_hints:
+      drums: rock_driving_8th_kit
+      bass: picked_root_eighth_bass
+      keys: alt_rock_dynamic_guitar
