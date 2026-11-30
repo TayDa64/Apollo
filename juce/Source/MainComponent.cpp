@@ -1520,6 +1520,19 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
     visualizationPanel->addListener(this);
     visualizationPanel->setVisible(true);
     addAndMakeVisible(*visualizationPanel);
+
+    if (auto* browser = visualizationPanel->getStudioBrowserComponent())
+    {
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        browser->onSandboxMidiHandoff = [safeThis](const juce::File& midiFile) {
+            if (safeThis != nullptr)
+                safeThis->handleSandboxMidiHandoff(midiFile);
+        };
+        browser->onSandboxAudioHandoff = [safeThis](const juce::File& audioFile) {
+            if (safeThis != nullptr)
+                safeThis->handleSandboxAudioHandoff(audioFile);
+        };
+    }
     
     // Set output directory for visualization panel - use a more reliable path
     auto appDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
@@ -2310,6 +2323,9 @@ void MainComponent::toggleGlobalAudioRecord()
     {
         ate.cancelCountIn();
         pendingAudioRecordAfterCountIn = false;
+        if (visualizationPanel)
+            if (auto* browser = visualizationPanel->getStudioBrowserComponent())
+                browser->pauseSandboxForAudioRecording(false);
         currentStatus = "Count-In cancelled";
         if (transportBar)
             transportBar->showTransientStatus(currentStatus, AppColours::textSecondary);
@@ -2364,6 +2380,9 @@ void MainComponent::toggleGlobalAudioRecord()
     if (ciBars > 0 && !audioEngine.isPlaying())
     {
         pendingAudioRecordAfterCountIn = true;
+        if (visualizationPanel)
+            if (auto* browser = visualizationPanel->getStudioBrowserComponent())
+                browser->pauseSandboxForAudioRecording(true);
         const double bpm = juce::jlimit(40.0, 240.0, (double)appState.getBPM());
         ate.startCountIn(ciBars, bpm);
         currentStatus = "Count-In (" + juce::String(ciBars) + " bar" + (ciBars > 1 ? "s" : "") + ")...";
@@ -2392,6 +2411,9 @@ void MainComponent::beginAudioRecordingNow()
 
     if (!audioEngine.startAudioRecording(recordingsDir))
     {
+        if (visualizationPanel)
+            if (auto* browser = visualizationPanel->getStudioBrowserComponent())
+                browser->pauseSandboxForAudioRecording(false);
         const auto err = audioEngine.getLastAudioInputError();
         currentStatus = err.isNotEmpty() ? err : "Could not start Audio Track recording";
         if (transportBar)
@@ -2399,6 +2421,11 @@ void MainComponent::beginAudioRecordingNow()
         repaint();
         return;
     }
+
+    // Real-time audio recording guardrail: pause Wasm sandbox VM (0% CPU contention)
+    if (visualizationPanel)
+        if (auto* browser = visualizationPanel->getStudioBrowserComponent())
+            browser->pauseSandboxForAudioRecording(true);
 
     currentStatus = "Recording Audio Track(s)...";
     if (transportBar)
@@ -2412,6 +2439,9 @@ void MainComponent::stopAndCommitAudioRecording(bool stopTransport)
     audioEngine.getAudioTrackEngine().cancelCountIn();
 
     auto createdClips = audioEngine.stopAudioRecording(true);
+    if (visualizationPanel)
+        if (auto* browser = visualizationPanel->getStudioBrowserComponent())
+            browser->pauseSandboxForAudioRecording(false);
     if (stopTransport && audioEngine.isPlaying())
         audioEngine.stop();
 
@@ -2979,6 +3009,107 @@ void MainComponent::browserSendToSamplerRequested(const juce::String& url)
         currentStatus = "Could not open Live Sampler URL input";
         repaint();
     }
+}
+
+void MainComponent::handleSandboxMidiHandoff(const juce::File& midiFile)
+{
+    if (!midiFile.existsAsFile())
+        return;
+
+    audioEngine.loadMidiFile(midiFile);
+    if (visualizationPanel)
+    {
+        visualizationPanel->loadMidiFile(midiFile);
+        visualizationPanel->showTab(0);
+    }
+    fileSelected(midiFile);
+    currentStatus = "Loaded sandbox MIDI -> " + midiFile.getFileName();
+    if (transportBar)
+        transportBar->showTransientStatus(currentStatus, AppColours::success);
+    repaint();
+}
+
+void MainComponent::handleSandboxAudioHandoff(const juce::File& audioFile)
+{
+    if (!audioFile.existsAsFile() || !visualizationPanel)
+        return;
+
+    visualizationPanel->showTab(1);
+
+    // Ensure 16-Pad Deck is visible on Piano Roll
+    for (int i = 0; i < visualizationPanel->getNumChildComponents(); ++i)
+    {
+        if (auto* pr = dynamic_cast<PianoRollComponent*>(visualizationPanel->getChildComponent(i)))
+        {
+            for (int j = 0; j < pr->getNumChildComponents(); ++j)
+            {
+                if (auto* btn = dynamic_cast<juce::TextButton*>(pr->getChildComponent(j)))
+                {
+                    if (btn->getButtonText().equalsIgnoreCase("16 Pads") && !btn->getToggleState())
+                    {
+                        btn->triggerClick();
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    MpcSampleChopComponent* chopComp = nullptr;
+    for (int i = 0; i < visualizationPanel->getNumChildComponents(); ++i)
+    {
+        if (auto* deck = dynamic_cast<MpcPadDeckComponent*>(visualizationPanel->getChildComponent(i)))
+        {
+            for (int j = 0; j < deck->getNumChildComponents(); ++j)
+            {
+                if (auto* btn = dynamic_cast<juce::TextButton*>(deck->getChildComponent(j)))
+                {
+                    if (btn->getButtonText().equalsIgnoreCase("Chop"))
+                    {
+                        btn->triggerClick();
+                        break;
+                    }
+                }
+            }
+            for (int j = 0; j < deck->getNumChildComponents(); ++j)
+            {
+                if (auto* found = dynamic_cast<MpcSampleChopComponent*>(deck->getChildComponent(j)))
+                {
+                    chopComp = found;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+
+    if (chopComp == nullptr)
+    {
+        auto& desktop = juce::Desktop::getInstance();
+        for (int i = 0; i < desktop.getNumComponents(); ++i)
+        {
+            if (auto* win = dynamic_cast<juce::DocumentWindow*>(desktop.getComponent(i)))
+            {
+                if (auto* found = dynamic_cast<MpcSampleChopComponent*>(win->getContentComponent()))
+                {
+                    chopComp = found;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (chopComp != nullptr && chopComp->loadAudioFile(audioFile))
+    {
+        currentStatus = "Loaded sandbox WAV into Live Sampler -> " + audioFile.getFileName();
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::success);
+        repaint();
+        return;
+    }
+
+    fileSelected(audioFile);
 }
 
 void MainComponent::controlsApplyGlobalRequested(const juce::var& overrides)
@@ -4468,13 +4599,37 @@ void MainComponent::agentApplyDawActionsRequested(const std::vector<DawActionSpe
             visualizationPanel->refreshArrangementView();
     }
 
+    if (result.hasSandboxScript && visualizationPanel)
+    {
+        if (!browserPoppedOut)
+            visualizationPanel->showBrowserTab();
+        else if (browserWindow)
+            browserWindow->toFront(true);
+
+        if (auto* browser = visualizationPanel->getStudioBrowserComponent())
+        {
+            browser->runSandboxScript(result.sandboxScriptTitle,
+                                      result.sandboxScriptBody,
+                                      result.sandboxTimeoutSeconds);
+        }
+    }
+
     if (result.appliedCount > 0)
     {
-        currentStatus = "Applied " + juce::String(result.appliedCount)
-            + (result.appliedCount == 1 ? " DAW action" : " DAW actions")
-            + " (Ctrl+Z to undo)";
-        if (result.masteringPresetChanged && result.masteringPreset.isNotEmpty())
-            currentStatus += " | Mastering: " + result.masteringPreset;
+        if (result.hasSandboxScript && result.appliedCount == 1)
+        {
+            currentStatus = "Dispatched sandbox script -> " + result.sandboxScriptTitle;
+        }
+        else
+        {
+            currentStatus = "Applied " + juce::String(result.appliedCount)
+                + (result.appliedCount == 1 ? " DAW action" : " DAW actions")
+                + " (Ctrl+Z to undo)";
+            if (result.masteringPresetChanged && result.masteringPreset.isNotEmpty())
+                currentStatus += " | Mastering: " + result.masteringPreset;
+            if (result.hasSandboxScript && result.sandboxScriptTitle.isNotEmpty())
+                currentStatus += " | Sandbox: " + result.sandboxScriptTitle;
+        }
     }
     else if (!result.rejectedReasons.isEmpty())
     {

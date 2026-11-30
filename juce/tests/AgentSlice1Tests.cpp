@@ -2559,6 +2559,333 @@ void testSlice3BrowserStateBridgesAndSandboxContract()
 
     bridge.removeListener(&oscProbe);
 }
+
+void testSlice35UnkernelSandboxBridgeAndGuardrails()
+{
+    std::cout << "[TEST] Slice 3.5 unkernel sandbox_exec routing, validated handoff containment/magic & recording guardrail..." << std::endl;
+
+    // 1. DawToolExecutor sandbox_exec parsing, validation, clamping & zero ProjectState mutation
+    {
+        EXPECT(Project::DawToolExecutor::isAllowedTool("sandbox_exec"));
+
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.getUndoManager().clearUndoHistory();
+
+        auto makeSandboxAction = [](const juce::String& paramsJson, const juce::String& summary = {}) {
+            DawActionSpec spec;
+            spec.actionId = "act_sbx";
+            spec.toolName = "sandbox_exec";
+            spec.category = "sandbox";
+            spec.target = "sandbox";
+            spec.summary = summary;
+            spec.params = juce::JSON::parse(paramsJson);
+            return spec;
+        };
+
+        // Valid sandbox_exec with oversized timeout (99 -> clamped to 30)
+        auto resValid = Project::DawToolExecutor::executeBatch(
+            appState,
+            { makeSandboxAction(R"({"title":"Euclidean MIDI","script":"echo hello","timeout_s":99,"network":"offline"})") });
+        EXPECT(resValid.appliedCount == 1);
+        EXPECT(resValid.skippedCount == 0);
+        EXPECT(resValid.hasSandboxScript);
+        EXPECT(resValid.sandboxScriptTitle == "Euclidean MIDI");
+        EXPECT(resValid.sandboxScriptBody == "echo hello");
+        EXPECT(resValid.sandboxTimeoutSeconds == 30);
+        EXPECT(resValid.appliedSummaries.size() == 1);
+        EXPECT(!ps.getUndoManager().canUndo()); // Never mutates ProjectState!
+
+        // Clamps low timeout (0 -> 1) and defaults omitted timeout to 15
+        auto resLow = Project::DawToolExecutor::executeBatch(
+            appState,
+            { makeSandboxAction(R"({"title":"Low Timeout","script":"echo min","timeout_s":0,"network":"offline"})") });
+        EXPECT(resLow.appliedCount == 1);
+        EXPECT(resLow.hasSandboxScript);
+        EXPECT(resLow.sandboxTimeoutSeconds == 1);
+
+        auto resDefault = Project::DawToolExecutor::executeBatch(
+            appState,
+            { makeSandboxAction(R"({"script":"echo def"})") });
+        EXPECT(resDefault.appliedCount == 1);
+        EXPECT(resDefault.hasSandboxScript);
+        EXPECT(resDefault.sandboxScriptTitle == "sandbox");
+        EXPECT(resDefault.sandboxTimeoutSeconds == 15);
+
+        // Rejects empty script, >4000 char script, and non-offline network
+        juce::String tooLongScript;
+        tooLongScript.preallocateBytes(4010);
+        for (int i = 0; i < 4001; ++i)
+            tooLongScript << "a";
+
+        juce::DynamicObject::Ptr tooLongParams = new juce::DynamicObject();
+        tooLongParams->setProperty("title", "Too Long");
+        tooLongParams->setProperty("script", tooLongScript);
+        tooLongParams->setProperty("timeout_s", 10);
+        tooLongParams->setProperty("network", "offline");
+        DawActionSpec tooLongSpec;
+        tooLongSpec.actionId = "act_sbx_long";
+        tooLongSpec.toolName = "sandbox_exec";
+        tooLongSpec.params = juce::var(tooLongParams.get());
+
+        auto resInvalid = Project::DawToolExecutor::executeBatch(
+            appState,
+            {
+                makeSandboxAction(R"({"title":"Empty","script":"   ","timeout_s":10,"network":"offline"})"),
+                tooLongSpec,
+                makeSandboxAction(R"({"title":"Online","script":"curl example.com","timeout_s":10,"network":"online"})")
+            });
+        EXPECT(resInvalid.appliedCount == 0);
+        EXPECT(resInvalid.skippedCount == 3);
+        EXPECT(!resInvalid.hasSandboxScript);
+        EXPECT(resInvalid.rejectedReasons.size() == 3);
+        EXPECT(!ps.getUndoManager().canUndo());
+    }
+
+    // 2. Strict C++ handoff path containment & magic-byte validation + bridge callbacks
+    const auto tempRoot = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                              .getChildFile("apollo_s35_sandbox_" + juce::Uuid().toString().substring(0, 8));
+    const auto sandboxDir = tempRoot.getChildFile("sandbox");
+    const auto handoffDir = sandboxDir.getChildFile("handoff");
+    const auto outsideDir = tempRoot.getChildFile("outside");
+    EXPECT(handoffDir.createDirectory());
+    EXPECT(outsideDir.createDirectory());
+
+    const unsigned char validMidiBytes[14] = {
+        'M', 'T', 'h', 'd', 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00, 0x01, 0x01, 0xE0
+    };
+    const unsigned char validWavBytes[44] = {
+        'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'A', 'V', 'E',
+        'f', 'm', 't', ' ', 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+        0x44, 0xAC, 0x00, 0x00, 0x88, 0x58, 0x01, 0x00, 0x02, 0x00, 0x10, 0x00,
+        'd', 'a', 't', 'a', 0x00, 0x00, 0x00, 0x00
+    };
+
+    const auto goodMid = handoffDir.getChildFile("groove.mid");
+    const auto goodMidi = handoffDir.getChildFile("synth.midi");
+    const auto goodWav = handoffDir.getChildFile("loop.wav");
+    const auto evilExe = handoffDir.getChildFile("payload.exe");
+    const auto fakeMid = handoffDir.getChildFile("fake.mid");
+    const auto fakeWav = handoffDir.getChildFile("fake.wav");
+    const auto outsideMid = outsideDir.getChildFile("escape.mid");
+    const auto sandboxRootMid = sandboxDir.getChildFile("root_escape.mid");
+
+    EXPECT(goodMid.replaceWithData(validMidiBytes, sizeof(validMidiBytes)));
+    EXPECT(goodMidi.replaceWithData(validMidiBytes, sizeof(validMidiBytes)));
+    EXPECT(goodWav.replaceWithData(validWavBytes, sizeof(validWavBytes)));
+    EXPECT(evilExe.replaceWithData(validMidiBytes, sizeof(validMidiBytes)));
+    EXPECT(fakeMid.replaceWithText("NOT_A_VALID_MIDI_FILE_HEADER"));
+    EXPECT(fakeWav.replaceWithText("NOT_A_VALID_RIFF_WAV_HEADER"));
+    EXPECT(outsideMid.replaceWithData(validMidiBytes, sizeof(validMidiBytes)));
+    EXPECT(sandboxRootMid.replaceWithData(validMidiBytes, sizeof(validMidiBytes)));
+
+    {
+        juce::String err;
+        // Accepted valid files inside sandboxDir/handoff
+        EXPECT(StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, goodMid.getFullPathName(), "midi", &err).existsAsFile());
+        EXPECT(err.isEmpty());
+        EXPECT(StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, goodMidi.getFullPathName(), "midi", &err).existsAsFile());
+        EXPECT(StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, "groove.mid", "midi", &err).existsAsFile());
+        EXPECT(StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, goodWav.getFullPathName(), "audio", &err).existsAsFile());
+        EXPECT(err.isEmpty());
+
+        // Rejected: empty, traversal, outside handoff, wrong extension, bad magic bytes, control chars
+        EXPECT(!StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, "", "midi", &err).existsAsFile());
+        EXPECT(!StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, "../root_escape.mid", "midi", &err).existsAsFile());
+        EXPECT(!StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, "..\\outside\\escape.mid", "midi", &err).existsAsFile());
+        EXPECT(!StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, outsideMid.getFullPathName(), "midi", &err).existsAsFile());
+        EXPECT(!StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, sandboxRootMid.getFullPathName(), "midi", &err).existsAsFile());
+        EXPECT(!StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, evilExe.getFullPathName(), "midi", &err).existsAsFile());
+        EXPECT(!StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, evilExe.getFullPathName(), "audio", &err).existsAsFile());
+        EXPECT(!StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, goodWav.getFullPathName(), "midi", &err).existsAsFile());
+        EXPECT(!StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, goodMid.getFullPathName(), "audio", &err).existsAsFile());
+        EXPECT(!StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, fakeMid.getFullPathName(), "midi", &err).existsAsFile());
+        EXPECT(!StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, fakeWav.getFullPathName(), "audio", &err).existsAsFile());
+        EXPECT(!StudioBrowserComponent::validateSandboxHandoffFile(sandboxDir, "groove.mid\n", "midi", &err).existsAsFile());
+    }
+
+    // 3. StudioBrowserComponent handoff bridge events, ask_agent {"text"}, recording guardrail & pending script queue
+    {
+        StudioBrowserComponent browser;
+        browser.setSize(960, 620);
+
+        juce::DynamicObject::Ptr infoObj = new juce::DynamicObject();
+        infoObj->setProperty("schema_version", 1);
+        infoObj->setProperty("docs_url", "http://127.0.0.1:18421/docs");
+        infoObj->setProperty("sandbox_url", "http://127.0.0.1:18422/sandbox");
+        infoObj->setProperty("sandbox_origin", "http://127.0.0.1:18422");
+        infoObj->setProperty("sandbox_dir", sandboxDir.getFullPathName());
+        infoObj->setProperty("unkernel_installed", true);
+        infoObj->setProperty("coop_coep_enabled", true);
+        EXPECT(browser.updateBrowserInfoFromJson(juce::JSON::toString(juce::var(infoObj.get()), true)));
+        EXPECT(browser.getSandboxStatusText().contains("unkernel-installed"));
+
+        int midiHandoffCount = 0;
+        juce::File lastMidiFile;
+        int audioHandoffCount = 0;
+        juce::File lastAudioFile;
+        juce::String lastAskNote;
+        int errorStatusCount = 0;
+
+        browser.onSandboxMidiHandoff = [&](const juce::File& f) {
+            ++midiHandoffCount;
+            lastMidiFile = f;
+        };
+        browser.onSandboxAudioHandoff = [&](const juce::File& f) {
+            ++audioHandoffCount;
+            lastAudioFile = f;
+        };
+        browser.onAskAgentRequested = [&](const juce::String&, const juce::String& note) {
+            lastAskNote = note;
+        };
+        browser.onStatusMessage = [&](const juce::String&, bool isError) {
+            if (isError)
+                ++errorStatusCount;
+        };
+
+        // ask_agent with {"text": "..."}
+        browser.handleSandboxBridgeEvent("ask_agent", juce::JSON::parse(R"({"text":"Turn sandbox pattern into 94 BPM neo-soul"})"));
+        EXPECT(lastAskNote == "Turn sandbox pattern into 94 BPM neo-soul");
+
+        // Valid midi_handoff and audio_handoff
+        juce::DynamicObject::Ptr midiEv = new juce::DynamicObject();
+        midiEv->setProperty("path", goodMid.getFullPathName());
+        midiEv->setProperty("filename", "groove.mid");
+        browser.handleSandboxBridgeEvent("midi_handoff", juce::var(midiEv.get()));
+        EXPECT(midiHandoffCount == 1);
+        EXPECT(lastMidiFile.getFileName() == "groove.mid");
+        EXPECT(browser.getLastErrorMessage().isEmpty());
+
+        juce::DynamicObject::Ptr audioEv = new juce::DynamicObject();
+        audioEv->setProperty("path", goodWav.getFullPathName());
+        audioEv->setProperty("filename", "loop.wav");
+        browser.handleSandboxBridgeEvent("audio_handoff", juce::var(audioEv.get()));
+        EXPECT(audioHandoffCount == 1);
+        EXPECT(lastAudioFile.getFileName() == "loop.wav");
+
+        // Blocked traversal / outside / .exe handoffs must NEVER invoke callbacks
+        const int errBefore = errorStatusCount;
+        browser.handleSandboxBridgeEvent("midi_handoff", juce::JSON::parse(R"({"path":"../outside/escape.mid","filename":"escape.mid"})"));
+        browser.handleSandboxBridgeEvent("audio_handoff", juce::JSON::parse(R"({"filename":"payload.exe"})"));
+        EXPECT(midiHandoffCount == 1);
+        EXPECT(audioHandoffCount == 1);
+        EXPECT(errorStatusCount == errBefore + 2);
+        EXPECT(browser.getLastErrorMessage().containsIgnoreCase("Blocked"));
+
+        // runSandboxScript validation + pending queue before sandbox_ready
+        EXPECT(!browser.runSandboxScript("Bad Empty", "   ", 10));
+        juce::String oversized;
+        for (int i = 0; i < 4001; ++i)
+            oversized << "x";
+        EXPECT(!browser.runSandboxScript("Bad Long", oversized, 10));
+
+        EXPECT(!browser.isActivated());
+        EXPECT(!browser.isSandboxBridgeReady());
+        EXPECT(browser.runSandboxScript("Euclid Beat", "python3 euclid.py", 99));
+        EXPECT(browser.isActivated());
+        EXPECT(browser.getSubTab() == StudioBrowserComponent::SubTab::Sandbox);
+        EXPECT(browser.isSandboxInstanceCreated());
+        EXPECT(browser.hasPendingSandboxScript());
+        EXPECT(browser.getPendingSandboxScriptTitle() == "Euclid Beat");
+        EXPECT(browser.getSandboxCommandDispatchCount() == 0);
+
+        // sandbox_ready flushes pending script automatically with clamped timeout & network=offline
+        // and dynamically widens "Sandbox [OK]" button (>= 112px) without needing a manual resize!
+        const int sandboxWidthBeforeOk = browser.getSandboxSubTabButtonWidth();
+        EXPECT(sandboxWidthBeforeOk >= 74);
+        browser.handleSandboxBridgeEvent("sandbox_ready", juce::JSON::parse(R"({"crossOriginIsolated":true,"sharedArrayBuffer":true})"));
+        EXPECT(browser.isSandboxBridgeReady());
+        EXPECT(browser.getSandboxSubTabLabel() == "Sandbox [OK]");
+        EXPECT(browser.getSandboxSubTabButtonWidth() >= 112);
+        EXPECT(browser.getSandboxSubTabButtonWidth() > sandboxWidthBeforeOk);
+        EXPECT(!browser.hasPendingSandboxScript());
+        EXPECT(browser.getSandboxCommandDispatchCount() == 1);
+        if (auto* cmd = browser.getLastSandboxCommand().getDynamicObject())
+        {
+            EXPECT(cmd->getProperty("command").toString() == "run_script");
+            EXPECT(cmd->getProperty("title").toString() == "Euclid Beat");
+            EXPECT(cmd->getProperty("script").toString() == "python3 euclid.py");
+            EXPECT((int)cmd->getProperty("timeout_s") == 30);
+            EXPECT(cmd->getProperty("network").toString() == "offline");
+            EXPECT(cmd->getProperty("nonce").toString() == "apollo-cmd-1");
+        }
+        else
+        {
+            EXPECT(false);
+        }
+
+        // Real-time audio recording guardrail: pause -> queue script -> resume -> auto-flush
+        EXPECT(!browser.isSandboxPausedForAudioRecording());
+        browser.pauseSandboxForAudioRecording(true);
+        EXPECT(browser.isSandboxPausedForAudioRecording());
+        EXPECT(browser.getSandboxStatusText() == "Sandbox paused during active audio recording");
+        EXPECT(browser.getSandboxCommandDispatchCount() == 2);
+        if (auto* cmd = browser.getLastSandboxCommand().getDynamicObject())
+        {
+            EXPECT(cmd->getProperty("command").toString() == "pause_for_recording");
+            EXPECT((bool)cmd->getProperty("recording") == true);
+            EXPECT(cmd->getProperty("nonce").toString() == "apollo-cmd-2");
+        }
+
+        // Script requested while recording is active MUST queue (0% CPU contention)
+        EXPECT(browser.runSandboxScript("After Rec", "echo done", 0));
+        EXPECT(browser.hasPendingSandboxScript());
+        EXPECT(browser.getSandboxCommandDispatchCount() == 2);
+
+        // Stopping audio recording resumes sandbox AND flushes queued script (timeout 0 -> clamped 1)
+        browser.pauseSandboxForAudioRecording(false);
+        EXPECT(!browser.isSandboxPausedForAudioRecording());
+        EXPECT(!browser.hasPendingSandboxScript());
+        EXPECT(browser.getSandboxCommandDispatchCount() == 4); // pause_for_recording(false) + run_script
+        EXPECT(!browser.getSandboxStatusText().contains("paused during active audio recording"));
+        if (auto* cmd = browser.getLastSandboxCommand().getDynamicObject())
+        {
+            EXPECT(cmd->getProperty("command").toString() == "run_script");
+            EXPECT(cmd->getProperty("title").toString() == "After Rec");
+            EXPECT((int)cmd->getProperty("timeout_s") == 1);
+            EXPECT(cmd->getProperty("network").toString() == "offline");
+            EXPECT(cmd->getProperty("nonce").toString() == "apollo-cmd-4");
+        }
+
+        // stop & reset host commands carry unique monotonic nonces
+        browser.stopSandboxExecution();
+        EXPECT(browser.getLastSandboxCommand().getDynamicObject()->getProperty("command").toString() == "stop");
+        EXPECT(browser.getLastSandboxCommand().getDynamicObject()->getProperty("nonce").toString() == "apollo-cmd-5");
+
+        browser.resetSandbox();
+        EXPECT(browser.getLastSandboxCommand().getDynamicObject()->getProperty("command").toString() == "reset");
+        EXPECT(browser.getLastSandboxCommand().getDynamicObject()->getProperty("nonce").toString() == "apollo-cmd-6");
+
+        // Round-2 UI/UX declutter: Sandbox mode collapses to one 32px header row, hides Web nav/URL/DAW bridges,
+        // reclaims Row 2 height, and sizes "Sandbox [OK]" generously (>= 112px) with zero clipping.
+        browser.setSize(960, 620);
+        browser.setSubTab(StudioBrowserComponent::SubTab::Web);
+        EXPECT(browser.areWebNavigationControlsVisible());
+        EXPECT(browser.areWebDawBridgeButtonsVisible());
+        const int webChromeH = browser.getChromeHeight();
+        const int webViewportH = browser.getContentViewportBounds().getHeight();
+        EXPECT(webChromeH >= 62);
+        EXPECT(browser.getSandboxSubTabLabel() == "Sandbox [OK]");
+        EXPECT(browser.getSandboxSubTabButtonWidth() >= 112);
+
+        browser.setSubTab(StudioBrowserComponent::SubTab::Sandbox);
+        EXPECT(!browser.areWebNavigationControlsVisible());
+        EXPECT(!browser.areWebDawBridgeButtonsVisible());
+        EXPECT(browser.getChromeHeight() == 32);
+        EXPECT(browser.getContentViewportBounds().getHeight() == 620 - 32);
+        EXPECT(browser.getContentViewportBounds().getHeight() > webViewportH);
+        EXPECT(browser.getSandboxSubTabButtonWidth() >= 112);
+
+        // Switching back to SubTab::Web restores all Web nav, URL bar, bookmarks, and DAW bridges cleanly
+        browser.setSubTab(StudioBrowserComponent::SubTab::Web);
+        EXPECT(browser.areWebNavigationControlsVisible());
+        EXPECT(browser.areWebDawBridgeButtonsVisible());
+        EXPECT(browser.getChromeHeight() == webChromeH);
+        EXPECT(browser.getSandboxSubTabButtonWidth() >= 112);
+    }
+
+    tempRoot.deleteRecursively();
+}
 } // namespace
 
 int main()
@@ -2578,6 +2905,7 @@ int main()
     testP2ModelStorageAndTiersUi();
     testSlice2DawToolExecutorAndUndoBatch();
     testSlice3BrowserStateBridgesAndSandboxContract();
+    testSlice35UnkernelSandboxBridgeAndGuardrails();
 
     if (gFailures == 0)
     {

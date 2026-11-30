@@ -318,6 +318,8 @@ private:
     void toggleGlobalAudioRecord();
     void beginAudioRecordingNow();
     void stopAndCommitAudioRecording(bool stopTransport);
+    void handleSandboxMidiHandoff(const juce::File& midiFile);
+    void handleSandboxAudioHandoff(const juce::File& audioFile);
     int resolveAudioTrackIndexForProjectTrack(int projectTrackIndex) const;
     void applyDefaultSynthSettingsForTrackFromProjectState(int trackIndex);
     void applyGeneratedInstrumentSamples(const GenerationResult& result);

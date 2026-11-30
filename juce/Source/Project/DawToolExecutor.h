@@ -46,6 +46,11 @@ namespace Project
         bool fxChanged = false;
         bool masteringPresetChanged = false;
         juce::String masteringPreset;
+
+        bool hasSandboxScript = false;
+        juce::String sandboxScriptTitle;
+        juce::String sandboxScriptBody;
+        int sandboxTimeoutSeconds = 15;
     };
 
     class DawToolExecutor

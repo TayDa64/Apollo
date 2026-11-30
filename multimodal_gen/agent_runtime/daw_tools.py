@@ -23,13 +23,17 @@ from .settings import AgentSettingsStore
 
 
 MAX_DAW_ACTIONS_PER_TURN = 16
+SANDBOX_EXEC_MAX_SCRIPT_CHARS = 4000
+SANDBOX_EXEC_MIN_TIMEOUT_S = 1
+SANDBOX_EXEC_MAX_TIMEOUT_S = 30
+SANDBOX_EXEC_DEFAULT_TIMEOUT_S = 15
 
 
 @dataclass(frozen=True)
 class DawToolSpec:
     tool_name: str
-    category: str  # "transport" | "mixer" | "fx" | "midi"
-    permission_tool_id: str  # "daw_transport_control" | "daw_mixer_control" | "daw_fx_control" | "daw_midi_edit"
+    category: str  # "transport" | "mixer" | "fx" | "midi" | "sandbox"
+    permission_tool_id: str  # "daw_transport_control" | "daw_mixer_control" | "daw_fx_control" | "daw_midi_edit" | "sandbox_exec"
     description: str
 
 
@@ -64,6 +68,13 @@ DAW_TOOL_SPECS: Dict[str, DawToolSpec] = {
     ),
     "quantize_track_notes": DawToolSpec(
         "quantize_track_notes", "midi", "daw_midi_edit", "Quantize track MIDI notes to a beat grid"
+    ),
+    # Slice 3.5 Isolated Offline Wasm Linux Sandbox
+    "sandbox_exec": DawToolSpec(
+        "sandbox_exec",
+        "sandbox",
+        "sandbox_exec",
+        "Run an offline script (net=0) in Apollo's isolated unkernel Wasm Linux sandbox",
     ),
 }
 
@@ -251,6 +262,8 @@ def _default_summary(tool_name: str, params: Dict[str, Any]) -> str:
         grid_str = grid_labels.get(gb, f"{gb:g} beats")
         strength_pct = int(round(float(params["strength"]) * 100))
         return f"Quantize {params['track']} to {grid_str} ({strength_pct}%)"
+    if tool_name == "sandbox_exec":
+        return f"Run offline sandbox script: {params['title']}"
     return tool_name
 
 
@@ -391,6 +404,32 @@ def _validate_single_action_params(
         if grid_beats is None or strength is None:
             return None
         return ({"track": track, "grid_beats": grid_beats, "strength": strength}, str(track))
+
+    if tool_name == "sandbox_exec":
+        raw_script = raw_params.get("script")
+        if not isinstance(raw_script, str):
+            return None
+        if not raw_script.strip() or len(raw_script) > SANDBOX_EXEC_MAX_SCRIPT_CHARS:
+            return None
+        title = _clean_str(raw_params.get("title"), max_len=80) or "Sandbox Script"
+        raw_timeout = raw_params.get("timeout_s", SANDBOX_EXEC_DEFAULT_TIMEOUT_S)
+        if raw_timeout is None:
+            timeout_s: Optional[int] = SANDBOX_EXEC_DEFAULT_TIMEOUT_S
+        else:
+            timeout_s = _clamp_int(raw_timeout, SANDBOX_EXEC_MIN_TIMEOUT_S, SANDBOX_EXEC_MAX_TIMEOUT_S)
+            if timeout_s is None:
+                return None
+        # Hard security invariant: sandbox_exec ALWAYS runs strictly offline (net=0).
+        # Any missing or non-offline network value is coerced unconditionally to "offline".
+        return (
+            {
+                "title": title,
+                "script": raw_script,
+                "timeout_s": timeout_s,
+                "network": "offline",
+            },
+            "unkernel",
+        )
 
     return None
 
@@ -738,20 +777,24 @@ def build_daw_tools_prompt_instructions(
             "- MIDI: transpose_track_notes{track, semitones:-24..24}, scale_track_velocity{track, factor:0.1..2|delta:-64..64}, "
             "quantize_track_notes{track, grid_beats:0.0625..2, strength:0..1}"
         )
+    if _cat_active("sandbox_exec"):
+        tool_lines.append(
+            '- Sandbox (offline net=0 only): sandbox_exec{title, script (<=4000 chars), timeout_s:1..30, network:"offline"}'
+        )
 
     if not tool_lines:
         return ""
 
     return (
         "[DAW Direct Tools]\n"
-        "When the user asks to edit the current DAW mix, tracks, tempo/key, FX, or MIDI notes, "
+        "When the user asks to edit the current DAW mix, tracks, tempo/key, FX, MIDI notes, or run an offline sandbox script, "
         "append a fenced `daw_actions` JSON array at the end of your reply:\n"
         "```daw_actions\n"
         '[{"tool_name": "set_track_volume", "params": {"track": "Bass", "delta_db": -2.5}, "summary": "Lower Bass -2.5 dB"}]\n'
         "```\n"
         "Allowed tools ONLY (never emit destructive ops like delete_track/delete_audio_clip):\n"
         + "\n".join(tool_lines)
-        + "\nOnly emit `daw_actions` when the user requests DAW edits. "
+        + "\nOnly emit `daw_actions` when the user requests DAW edits or sandbox scripts. "
         "If the user only asks for DAW edits (not generating a new song), do NOT output a `PROMPT:` line."
     )
 

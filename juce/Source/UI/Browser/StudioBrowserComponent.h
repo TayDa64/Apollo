@@ -124,6 +124,11 @@ public:
     juce::String getCurrentSandboxUrl() const { return currentSandboxUrl; }
     juce::String getAddressBarText() const { return addressBar.getText(); }
     juce::String getSandboxSubTabLabel() const { return sandboxSubTabButton.getButtonText(); }
+    int getSandboxSubTabButtonWidth() const noexcept { return sandboxSubTabButton.getWidth(); }
+    int getChromeHeight() const { return computeChromeHeightForWidth(getWidth()); }
+    bool areWebNavigationControlsVisible() const noexcept;
+    bool areWebDawBridgeButtonsVisible() const noexcept;
+    juce::Rectangle<int> getContentViewportBounds() const;
     juce::String getWebUserDataPath() const { return webUserDataDir.getFullPathName(); }
     juce::String getSandboxUserDataPath() const { return sandboxUserDataDir.getFullPathName(); }
 
@@ -150,6 +155,50 @@ public:
     juce::String getSandboxStatusText() const { return sandboxStatusLabel.getText(); }
     juce::String getLastErrorMessage() const { return lastErrorMessage; }
 
+    //==========================================================================
+    // Slice 3.5: Validated Sandbox Handoff, Host Commands & Audio Recording Guardrail
+    /**
+     * Strictly validate a sandbox handoff file path inside `<sandboxDir>/handoff`.
+     * Enforces canonical containment, rejects empty paths / `..` traversal / escaping symlinks,
+     * validates extension (`.mid`/`.midi` for `midi`, `.wav` for `audio`), and verifies magic bytes
+     * (`MThd` for MIDI, `RIFF....WAVE` for WAV). Returns resolved File on success, empty File on reject.
+     */
+    static juce::File validateSandboxHandoffFile(const juce::File& sandboxDir,
+                                                 const juce::String& rawPath,
+                                                 const juce::String& expectedKind,
+                                                 juce::String* errorOut = nullptr);
+
+    /** Validate a handoff path against the configured `hostInfo.sandboxDir`. */
+    juce::File validateSandboxHandoffFile(const juce::String& rawPath,
+                                          const juce::String& expectedKind,
+                                          juce::String* errorOut = nullptr) const;
+
+    /**
+     * Send a C++->JS host command to the isolated Sandbox view with a monotonic nonce.
+     * Delivered via BOTH `emitEventIfBrowserIsVisible("apollo_sandbox_command", ...)`
+     * and `evaluateJavascript("window.ApolloSandboxBridge && window.ApolloSandboxBridge.onHostCommand(...)")`.
+     */
+    void sendSandboxCommand(const juce::String& command, const juce::var& extraPayload = {});
+
+    /** Real-time audio recording guardrail: pause Wasm VM immediately during recording (0% CPU contention). */
+    void pauseSandboxForAudioRecording(bool recording);
+    bool isSandboxPausedForAudioRecording() const noexcept { return pausedForAudioRecording; }
+
+    /**
+     * Route a validated `sandbox_exec` script to the isolated Sandbox sub-tab.
+     * Activates browser if needed, queues if sandbox is still booting or paused for recording,
+     * and flushes automatically once `sandbox_ready` fires (and recording is inactive).
+     */
+    bool runSandboxScript(const juce::String& title, const juce::String& script, int timeoutSeconds = 15);
+    void stopSandboxExecution();
+    void resetSandbox();
+
+    bool hasPendingSandboxScript() const noexcept { return pendingSandboxScript.valid; }
+    juce::String getPendingSandboxScriptTitle() const { return pendingSandboxScript.title; }
+    juce::var getLastSandboxCommand() const { return lastSandboxCommand; }
+    int getSandboxCommandDispatchCount() const noexcept { return sandboxCommandDispatchCount; }
+    juce::File getLastValidatedHandoffFile() const { return lastValidatedHandoffFile; }
+
     // Callbacks wired by VisualizationPanel / MainComponent
     std::function<void()> onPopOutRequested;
     std::function<void(const juce::String& url)> onSendToSamplerRequested;
@@ -157,6 +206,8 @@ public:
     std::function<void(bool attached, const juce::String& url)> onAttachUrlChanged;
     std::function<void(const juce::String& url, const juce::String& note)> onAskAgentRequested;
     std::function<void(const juce::String& eventType, const juce::var& payload)> onSandboxHandoff;
+    std::function<void(const juce::File& midiFile)> onSandboxMidiHandoff;
+    std::function<void(const juce::File& audioFile)> onSandboxAudioHandoff;
     std::function<void(const juce::String& message, bool isError)> onStatusMessage;
 
     //==========================================================================
@@ -179,9 +230,18 @@ private:
     void updateSubTabAppearance();
     void updateAttachButtonAppearance();
     void updateSandboxStatusBanner();
+    void flushPendingSandboxScript();
     void notifyAttachedUrlIfEnabled();
     void handleAddressBarReturn();
     int computeChromeHeightForWidth(int width) const;
+
+    struct PendingSandboxScript
+    {
+        bool valid = false;
+        juce::String title;
+        juce::String script;
+        int timeoutSeconds = 15;
+    };
 
     //==========================================================================
     BrowserHostInfo hostInfo;
@@ -206,8 +266,14 @@ private:
     bool sandboxCrossOriginIsolated = false;
     bool sandboxSharedArrayBuffer = false;
     bool sandboxJspiSupported = false;
+    bool pausedForAudioRecording = false;
     int sandboxPingCount = 0;
+    int sandboxCommandNonceCounter = 0;
+    int sandboxCommandDispatchCount = 0;
     juce::var lastSandboxReply;
+    juce::var lastSandboxCommand;
+    juce::File lastValidatedHandoffFile;
+    PendingSandboxScript pendingSandboxScript;
 
     juce::String currentWebUrl { "https://www.youtube.com" };
     juce::String currentSandboxUrl;

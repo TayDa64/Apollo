@@ -529,6 +529,7 @@ Response with scanned sample instruments.
   - Mixer (`daw_mixer_control`): `set_track_volume` (`track`, `volume_db` -60..6 | `delta_db` -24..12 | `volume` 0..1.5), `set_track_pan` (`track`, `pan` -1..1), `set_track_stereo_width` (`track`, `width` 0..2), `set_track_mute` (`track`, `muted`), `set_track_solo` (`track`, `solo`)
   - FX (`daw_fx_control`): `set_fx_enabled` (`bus`, `fx`, `enabled`), `set_fx_param` (`bus`, `fx`, `param`, `value`)
   - Safe Tier 2 MIDI (`daw_midi_edit`): `transpose_track_notes` (`track`, `semitones` -24..24), `scale_track_velocity` (`track`, `factor` 0.1..2.0 | `delta` -64..64), `quantize_track_notes` (`track`, `grid_beats` 0.0625..2.0, `strength` 0..1)
+  - Isolated Wasm Sandbox (Slice 3.5, `sandbox_exec`): `{"title": str, "script": str (1..4000 chars), "timeout_s": int (1..30), "network": "offline"}`. Never mutates `ProjectState` directly; validated by `DawToolExecutor::executeBatch()` (rejecting empty or `>4000` char scripts, clamping `timeout_s` to `1..30`, enforcing `network == "offline"`) and routed by `MainComponent` into `StudioBrowserComponent::runSandboxScript(...)` on the isolated `Sandbox` sub-tab.
   - Destructive ops (`delete_track`, `delete_audio_clip`, etc.) are explicitly rejected on both Python and JUCE sides.
 - `/agent/providers_response`: `{"providers": [...], "modules": [...]}` (each provider includes additive P1 fields: `driver_kind`, `provider_preset`, `auth_status`, `requires_api_key`, `has_api_key`, `base_url`, `model_id`, `custom`, `auth_methods`)
 - `/agent/settings_response`: Persistent user settings JSON (includes `provider_instances` with zero plaintext secrets)
@@ -539,6 +540,19 @@ Response with scanned sample instruments.
 - `/agent/registry_response`: Curated registry catalog (`{"schema_version": 1, "entries": [{"registry_id", "display_name", "driver_kind", "provider_preset", "command", "args", "base_url", "default_model", "auth_hint", "description", "installed"}]}`)
 - `/agent/browser/info_response`: Local Studio Browser & Sandbox Host metadata (`{"schema_version": 1, "docs_url": "http://127.0.0.1:<docs_port>/docs", "sandbox_url": "http://127.0.0.1:<sandbox_port>/sandbox", "sandbox_origin": "http://127.0.0.1:<sandbox_port>", "sandbox_dir": "<path>", "unkernel_installed": false, "coop_coep_enabled": true, "bookmarks": [{"label": "YouTube", "url": "https://www.youtube.com"}, ...]}`); supported by `/agent/chunk` reassembly.
 - `/agent/chunk`: Automatic UDP-safe chunked framing (`target_address`, `transfer_id`, `chunk_index`, `total_chunks`, `chunk_payload`) when any `/agent/*` JSON response exceeds 6 KB UTF-8
+
+### Isolated `unkernel` Wasm Sandbox Bridge (`ApolloSandboxBridge`, Slice 3.5, `SCHEMA_VERSION = 1`)
+Strictly scoped to the COOP/COEP isolated `Sandbox` WebView2 origin (`http://127.0.0.1:<sandbox_port>`). Native integration remains disabled on the general `Web` sub-tab.
+- **JS -> C++ Bridge Events**:
+  - `sandbox_ready` / `sandbox_ping`: signals isolated bridge readiness (`crossOriginIsolated`, `sharedArrayBuffer`, `jspi`); pings reply via `apollo_sandbox_reply` + `window.ApolloSandboxBridge.onHostReply(...)` with `{"type": "pong", "seq", "nonce", ...}`. On `sandbox_ready`, any queued `run_script` is flushed automatically (unless audio recording is active).
+  - `ask_agent`: `{"text": "..."}` (also accepts legacy `prompt` / `message` aliases) -> prefills `PromptPanel` composer with the sandbox reference.
+  - `midi_handoff`: `{"path": "...", "filename": "..."}` -> strictly validated by `StudioBrowserComponent::validateSandboxHandoffFile()` (canonical containment inside `<sandbox_dir>/handoff`, rejecting empty paths, `..` traversal, escaping symlinks, non-`.mid`/`.midi` extensions, and missing `MThd` MIDI magic bytes) -> loads into Arranger & Piano Roll.
+  - `audio_handoff`: `{"path": "...", "filename": "..."}` -> strictly validated inside `<sandbox_dir>/handoff` (`.wav` extension + `RIFF....WAVE` magic bytes) -> loads into MPC Live Sampler (`MpcSampleChopComponent`).
+- **C++ -> JS Host Commands (`apollo_sandbox_command`)**:
+  Delivered via BOTH `emitEventIfBrowserIsVisible("apollo_sandbox_command", cmdVar)` AND `evaluateJavascript("window.ApolloSandboxBridge && typeof window.ApolloSandboxBridge.onHostCommand === 'function' && window.ApolloSandboxBridge.onHostCommand(" + json + ");")` with a unique monotonic `nonce`:
+  - `{"command": "pause_for_recording", "recording": true|false, "nonce": "apollo-cmd-..."}`: real-time audio recording guardrail triggered by `MainComponent` on audio recording start/count-in and stop so the Wasm VM pauses immediately (0% CPU contention with audio DSP).
+  - `{"command": "run_script", "title": "...", "script": "...", "timeout_s": 15, "network": "offline", "nonce": "apollo-cmd-..."}`: executes a validated offline `sandbox_exec` script inside the isolated Wasm VM (queued automatically if sandbox is booting or paused for audio recording).
+  - `{"command": "stop", "nonce": "apollo-cmd-..."}` / `{"command": "reset", "nonce": "apollo-cmd-..."}`: halts active execution or resets the sandbox session.
 
 ### Intelligence Push Notifications (`/intel/*`)
 Server-initiated push notifications emitted by `MusicGenOSCServer.notify_*`:

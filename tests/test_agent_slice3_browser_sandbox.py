@@ -307,14 +307,16 @@ def test_module_registry_enables_browser_webview2_and_registers_unkernel_sandbox
     sandbox_mod = reg.get("sandbox.unkernel_wasm")
     assert sandbox_mod is not None
     assert sandbox_mod.kind == "sandbox"
-    assert sandbox_mod.enabled is False
+    assert sandbox_mod.enabled is True
+    assert sandbox_mod.version == "1.0.0"
     assert sandbox_mod.slice_target == "slice_3_5"
-    assert sandbox_mod.capabilities == [
+    for cap in (
         "coop_coep_origin",
         "shared_array_buffer",
         "wasm_linux_ready",
         "postmessage_bridge",
-    ]
+    ):
+        assert cap in sandbox_mod.capabilities
 
 
 # =============================================================================

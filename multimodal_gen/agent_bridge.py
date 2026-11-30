@@ -548,7 +548,7 @@ class ApolloLocalAdapter(AgentProviderAdapter):
         sections: List[str] = [
             "You are Apollo's built-in DAW Producer Agent (powered by local Gemma 4).",
             f"Current local date and time: {date_str}.",
-            f"Agency mode: {request.agency_mode}. Respond concisely in plain English (no raw tool-call XML or special control tags; only use a fenced daw_actions JSON block when applying DAW edits). Keep replies accurate and directly helpful.",
+            f"Agency mode: {request.agency_mode}. Respond concisely in plain English (no raw tool-call XML or special control tags; only use a fenced daw_actions JSON block when applying DAW edits or offline sandbox_exec scripts). Keep replies accurate and directly helpful.",
         ]
 
         if request.session_context.attached:
@@ -1747,7 +1747,7 @@ class AcpStdioAdapter(AgentProviderAdapter):
         sections.append(
             "[User Request]\n" + request.message
             + "\n\nIf proposing a generation prompt, include a line starting with `PROMPT:`. "
-            "If applying DAW mix/track/FX/MIDI edits, append a fenced `daw_actions` JSON block."
+            "If applying DAW mix/track/FX/MIDI edits or running an offline sandbox_exec script, append a fenced `daw_actions` JSON block."
         )
         return "\n\n".join(sections)
 

@@ -819,6 +819,15 @@ def default_tools() -> List[ToolSetting]:
             category="browser",
             builtin=True,
         ),
+        ToolSetting(
+            tool_id="sandbox_exec",
+            name="Wasm Linux Sandbox Exec (unkernel)",
+            description="Runs offline scripts (net=0) inside Apollo's isolated in-browser Wasm Linux sandbox.",
+            enabled=True,
+            permission_policy="ask",
+            category="sandbox",
+            builtin=True,
+        ),
     ]
 
 
@@ -1189,13 +1198,15 @@ _SLICE2_DAW_TOOL_IDS: Tuple[str, ...] = (
     "daw_mixer_control",
     "daw_fx_control",
     "daw_midi_edit",
+    "sandbox_exec",
 )
 
 
 def _ensure_builtin_daw_tools(tools: List[ToolSetting]) -> bool:
     """
-    Auto-migrate existing saved settings to register the 4 Slice 2 built-in DAW
-    control tools in Setup -> Tools if absent, preserving all existing tool policies.
+    Auto-migrate existing saved settings to register the built-in Slice 2 DAW
+    control tools and Slice 3.5 `sandbox_exec` tool in Setup -> Tools if absent,
+    preserving all existing tool policies.
     """
     existing_ids = {t.tool_id for t in tools}
     missing_ids = [tid for tid in _SLICE2_DAW_TOOL_IDS if tid not in existing_ids]

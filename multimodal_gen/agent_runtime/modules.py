@@ -110,16 +110,19 @@ class AgentModuleRegistry:
             AgentModuleManifest(
                 module_id="sandbox.unkernel_wasm",
                 display_name="Wasm Linux Sandbox Host (unkernel)",
-                version="0.1.0",
+                version="1.0.0",
                 kind="sandbox",
-                enabled=False,
+                enabled=True,
                 capabilities=[
                     "coop_coep_origin",
                     "shared_array_buffer",
                     "wasm_linux_ready",
                     "postmessage_bridge",
+                    "range_206_server",
+                    "offline_sandbox_exec",
+                    "midi_wav_handoff",
                 ],
-                description="Isolated COOP/COEP localhost origin ready for in-browser unkernel Wasm Linux sandboxes and DAW handoff bridges.",
+                description="Live isolated COOP/COEP unkernel Wasm Linux sandbox with HTTP Range 206 server, 1-click Alpine installer, offline sandbox_exec, and MIDI/WAV handoff bridges.",
                 slice_target="slice_3_5",
             ),
             AgentModuleManifest(

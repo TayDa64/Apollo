@@ -300,7 +300,8 @@ namespace Project
             || norm == "set_fx_param"
             || norm == "transpose_track_notes"
             || norm == "scale_track_velocity"
-            || norm == "quantize_track_notes";
+            || norm == "quantize_track_notes"
+            || norm == "sandbox_exec";
     }
 
     //==============================================================================
@@ -533,6 +534,61 @@ namespace Project
             {
                 ++result.skippedCount;
                 result.rejectedReasons.add("Missing params object for " + tool);
+                continue;
+            }
+
+            //------------------------------------------------------------------
+            // Slice 3.5 Isolated Sandbox Execution (never mutates ProjectState)
+            //------------------------------------------------------------------
+            if (tool == "sandbox_exec")
+            {
+                const juce::String scriptBody = params->getProperty("script").toString();
+                if (scriptBody.trim().isEmpty())
+                {
+                    ++result.skippedCount;
+                    result.rejectedReasons.add("sandbox_exec missing or empty script");
+                    continue;
+                }
+                if (scriptBody.length() > 4000)
+                {
+                    ++result.skippedCount;
+                    result.rejectedReasons.add("sandbox_exec script exceeds 4000 char limit");
+                    continue;
+                }
+
+                if (params->hasProperty("network"))
+                {
+                    const auto netPolicy = params->getProperty("network").toString().trim().toLowerCase();
+                    if (netPolicy.isNotEmpty() && netPolicy != "offline")
+                    {
+                        ++result.skippedCount;
+                        result.rejectedReasons.add("sandbox_exec enforces offline network policy");
+                        continue;
+                    }
+                }
+
+                int timeoutS = 15;
+                if (params->hasProperty("timeout_s"))
+                {
+                    const double rawTimeout = (double)params->getProperty("timeout_s");
+                    if (std::isfinite(rawTimeout))
+                        timeoutS = juce::jlimit(1, 30, (int)std::round(rawTimeout));
+                }
+
+                juce::String title = params->getProperty("title").toString().trim().substring(0, 120);
+                if (title.isEmpty())
+                    title = action.target.trim().substring(0, 120);
+                if (title.isEmpty())
+                    title = "Sandbox Script";
+
+                result.hasSandboxScript = true;
+                result.sandboxScriptTitle = title;
+                result.sandboxScriptBody = scriptBody;
+                result.sandboxTimeoutSeconds = timeoutS;
+                ++result.appliedCount;
+                result.appliedSummaries.add(action.summary.isNotEmpty()
+                                            ? action.summary
+                                            : ("Run sandbox script: " + title));
                 continue;
             }
 
