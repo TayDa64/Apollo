@@ -25,7 +25,7 @@ import socket
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -64,8 +64,13 @@ from .agent_runtime.daw_tools import (
     is_song_generation_request,
     validate_daw_actions,
 )
+from .agent_runtime.frontier_harvester import harvest_frontier_generation
 from .agent_runtime.gepa_evolver import GepaGenrePackEvolver
 from .agent_runtime.memory import AgentMemoryStore
+from .agent_runtime.model_registry import (
+    CheckpointPromotionError,
+    ModelCheckpointRegistry,
+)
 from .agent_runtime.modules import AgentModuleRegistry
 from .agent_runtime.secrets import SecretStore, create_default_secret_store
 from .agent_runtime.settings import (
@@ -1870,6 +1875,11 @@ class AgentBridgeRegistry:
             genre_packs_dir=base_dir / "genre_packs",
             history_dir=base_dir / "rsi" / "pack_history",
         )
+        self.model_registry = ModelCheckpointRegistry(
+            base_dir / "models" / "checkpoints" / "registry.json"
+        )
+        self.frontier_harvest_path = base_dir / "rsi" / "frontier_harvest.jsonl"
+        self.midi_anchor_dir = base_dir / "midi_anchor"
         self.module_registry = AgentModuleRegistry()
         self.secret_store: SecretStore = secret_store or create_default_secret_store()
 
@@ -2344,6 +2354,281 @@ class AgentBridgeRegistry:
             "updated_at": updated_at,
         }
 
+    # ------------------------------------------------------------------
+    # Slice 6 Model Checkpoint Registry & Frontier Distillation JSON-RPC
+    # ------------------------------------------------------------------
+    def _resolve_model_registry(self, params: Optional[Dict[str, Any]] = None) -> ModelCheckpointRegistry:
+        raw_override = str((params or {}).get("registry_path") or "").strip()
+        if raw_override:
+            return ModelCheckpointRegistry(registry_path=raw_override)
+        return self.model_registry
+
+    def get_rsi_model_status(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``rsi/model_status`` (SCHEMA_VERSION = 1)."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        reg = self._resolve_model_registry(payload)
+        status = reg.get_registry_status()
+        return {
+            "schema_version": 1,
+            "status": "ok",
+            **status,
+        }
+
+    def promote_rsi_checkpoint(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``rsi/promote_checkpoint`` requiring passing PromotionVerdictV1."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        raw_verdict = payload.get("verdict")
+        if raw_verdict is None:
+            return {
+                "schema_version": 1,
+                "status": "error",
+                "promoted": False,
+                "error": "verdict (PromotionVerdictV1) is required",
+            }
+        try:
+            from apollo_colab_kit.eval_gate import validate_promotion_verdict
+
+            validated_verdict = validate_promotion_verdict(raw_verdict)
+        except Exception as exc:
+            return {
+                "schema_version": 1,
+                "status": "error",
+                "promoted": False,
+                "error": f"Invalid PromotionVerdictV1: {exc}",
+            }
+
+        version = str(
+            payload.get("version") or getattr(validated_verdict, "candidate_version", "") or ""
+        ).strip()
+        gguf_path = str(payload.get("gguf_path") or "").strip()
+        if not version:
+            return {
+                "schema_version": 1,
+                "status": "error",
+                "promoted": False,
+                "error": "version (semver) is required",
+            }
+        if not gguf_path:
+            return {
+                "schema_version": 1,
+                "status": "error",
+                "promoted": False,
+                "error": "gguf_path is required",
+            }
+
+        base_model = str(payload.get("base_model") or "gemma4").strip() or "gemma4"
+        expected_sha256 = payload.get("expected_sha256")
+        exp_sha = str(expected_sha256).strip() if expected_sha256 else None
+        reg = self._resolve_model_registry(payload)
+        try:
+            res = reg.promote_checkpoint(
+                version=version,
+                gguf_path=gguf_path,
+                verdict=validated_verdict,
+                base_model=base_model,
+                expected_sha256=exp_sha,
+            )
+            return {
+                "schema_version": 1,
+                "status": "ok",
+                **res,
+            }
+        except (CheckpointPromotionError, ValueError, OSError) as exc:
+            return {
+                "schema_version": 1,
+                "status": "error",
+                "promoted": False,
+                "error": str(exc),
+            }
+
+    def rollback_rsi_checkpoint(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``rsi/rollback_checkpoint`` (1-click manual rollback)."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        reason = str(payload.get("reason") or "manual").strip() or "manual"
+        reg = self._resolve_model_registry(payload)
+        res = reg.rollback_checkpoint(reason=reason)
+        return {
+            "schema_version": 1,
+            "status": "ok" if res.get("rolled_back") else "error",
+            **res,
+        }
+
+    def set_rsi_distill_opt_in(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``rsi/set_distill_opt_in`` updating opt-in and provider allowlist."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        rsi_patch: Dict[str, Any] = {}
+
+        if "rsi_frontier_distill_opt_in" in payload or "opt_in" in payload:
+            raw_opt = (
+                payload["rsi_frontier_distill_opt_in"]
+                if "rsi_frontier_distill_opt_in" in payload
+                else payload["opt_in"]
+            )
+            if not isinstance(raw_opt, bool):
+                return {
+                    "schema_version": 1,
+                    "status": "error",
+                    "updated": False,
+                    "error": "rsi_frontier_distill_opt_in must be a boolean",
+                }
+            rsi_patch["rsi_frontier_distill_opt_in"] = raw_opt
+
+        raw_allow = (
+            payload.get("rsi_distill_provider_allowlist")
+            if "rsi_distill_provider_allowlist" in payload
+            else payload.get("provider_allowlist")
+        )
+        if raw_allow is not None:
+            if not isinstance(raw_allow, dict):
+                return {
+                    "schema_version": 1,
+                    "status": "error",
+                    "updated": False,
+                    "error": "rsi_distill_provider_allowlist must be a dict[str, bool]",
+                }
+            merge_mode = bool(payload.get("merge_allowlist", False))
+            base_allow = (
+                dict(self.settings_store.get().rsi.rsi_distill_provider_allowlist)
+                if merge_mode
+                else {}
+            )
+            for k, v in raw_allow.items():
+                key = str(k or "").strip()
+                if key:
+                    base_allow[key] = bool(v)
+            rsi_patch["rsi_distill_provider_allowlist"] = base_allow
+
+        if not rsi_patch:
+            cur = self.settings_store.get().rsi
+            return {
+                "schema_version": 1,
+                "status": "ok",
+                "updated": False,
+                "rsi_frontier_distill_opt_in": cur.rsi_frontier_distill_opt_in,
+                "rsi_distill_provider_allowlist": dict(cur.rsi_distill_provider_allowlist),
+                "rsi": cur.to_dict(),
+            }
+
+        updated = self.settings_store.update({"rsi": rsi_patch})
+        return {
+            "schema_version": 1,
+            "status": "ok",
+            "updated": True,
+            "rsi_frontier_distill_opt_in": updated.rsi.rsi_frontier_distill_opt_in,
+            "rsi_distill_provider_allowlist": dict(updated.rsi.rsi_distill_provider_allowlist),
+            "rsi": updated.rsi.to_dict(),
+        }
+
+    def export_rsi_distill_bundle(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Handle JSON-RPC ``rsi/export_distill_bundle`` delegating to ``apollo_colab_kit``."""
+        payload = dict(params) if isinstance(params, dict) else {}
+        settings = self.settings_store.get()
+
+        ts_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        output_dir = str(
+            payload.get("output_dir") or (self.config_dir / "rsi" / "bundles" / f"bundle_{ts_tag}")
+        ).strip()
+
+        human_anchor_dir: Optional[str] = None
+        if payload.get("human_anchor_dir"):
+            human_anchor_dir = str(payload["human_anchor_dir"]).strip()
+        elif self.midi_anchor_dir.is_dir():
+            human_anchor_dir = str(self.midi_anchor_dir)
+
+        frontier_harvest_path: Optional[str] = None
+        if payload.get("frontier_harvest_path"):
+            frontier_harvest_path = str(payload["frontier_harvest_path"]).strip()
+        elif settings.rsi.rsi_frontier_distill_opt_in and self.frontier_harvest_path.is_file():
+            frontier_harvest_path = str(self.frontier_harvest_path)
+
+        studio_feedback_path: Optional[str] = None
+        if payload.get("studio_feedback_path"):
+            studio_feedback_path = str(payload["studio_feedback_path"]).strip()
+        elif self.memory_store.feedback_store.storage_path.is_file():
+            studio_feedback_path = str(self.memory_store.feedback_store.storage_path)
+
+        base_ckpt = payload.get("base_checkpoint_id")
+        if not base_ckpt:
+            base_ckpt = self.model_registry.get_registry_status().get("active_version")
+
+        try:
+            from apollo_colab_kit.distill_export import (
+                ManifestConstraintError,
+                export_rsi_distill_bundle as _export_bundle,
+            )
+
+            raw_leak_mode = str(payload.get("strict_leakage_mode") or "filter").strip().lower()
+            if raw_leak_mode not in ("filter", "raise"):
+                return {
+                    "schema_version": 1,
+                    "status": "error",
+                    "exported": False,
+                    "error": f"strict_leakage_mode must be 'filter' or 'raise', got {raw_leak_mode!r}",
+                }
+            leak_mode: Literal["filter", "raise"] = "raise" if raw_leak_mode == "raise" else "filter"
+
+            result = _export_bundle(
+                output_dir=output_dir,
+                human_midi_records=payload.get("human_midi_records"),
+                frontier_teacher_records=payload.get("frontier_teacher_records"),
+                studio_feedback_records=payload.get("studio_feedback_records"),
+                self_local_records=payload.get("self_local_records"),
+                preference_records=payload.get("preference_records"),
+                human_anchor_dir=human_anchor_dir,
+                frontier_harvest_path=frontier_harvest_path,
+                studio_feedback_path=studio_feedback_path,
+                golden_prompts_path=payload.get("golden_prompts_path"),
+                strict_leakage_mode=leak_mode,
+                jaccard_threshold=float(payload.get("jaccard_threshold", 0.60)),
+                min_frontier_reward=float(payload.get("min_frontier_reward", 0.85)),
+                frontier_novelty_threshold=float(payload.get("frontier_novelty_threshold", 0.85)),
+                bundle_id=payload.get("bundle_id"),
+                base_checkpoint_id=base_ckpt,
+                parent_bundle_id=payload.get("parent_bundle_id"),
+                golden_structural_hashes=payload.get("golden_structural_hashes"),
+            )
+        except ManifestConstraintError as exc:
+            return {
+                "schema_version": 1,
+                "status": "error",
+                "exported": False,
+                "error_type": "ManifestConstraintError",
+                "error": str(exc),
+            }
+        except Exception as exc:
+            return {
+                "schema_version": 1,
+                "status": "error",
+                "exported": False,
+                "error": str(exc),
+            }
+
+        manifest_obj = result.get("manifest")
+        manifest_dict = result.get("manifest_dict")
+        if manifest_dict is None and manifest_obj is not None and hasattr(manifest_obj, "to_schema_dict"):
+            manifest_dict = manifest_obj.to_schema_dict()
+        leakage_rep = result.get("leakage_report")
+        if leakage_rep is not None and hasattr(leakage_rep, "to_dict"):
+            leakage_rep = leakage_rep.to_dict()
+
+        return {
+            "schema_version": 1,
+            "status": "ok",
+            "exported": True,
+            "bundle_id": result.get("bundle_id"),
+            "output_dir": str(result.get("output_dir") or output_dir),
+            "manifest": manifest_dict,
+            "manifest_path": str(result.get("manifest_path") or ""),
+            "zero_golden_leakage_verified": bool(result.get("zero_golden_leakage_verified")),
+            "golden_prompts_sha256": result.get("golden_prompts_sha256"),
+            "shard_paths": {
+                str(k): str(v) for k, v in (result.get("shard_paths") or {}).items()
+            },
+            "counts": dict(result.get("counts") or {}),
+            "ratios": dict(result.get("ratios") or {}),
+            "leakage_report": leakage_rep,
+        }
+
     def handle_jsonrpc(
         self,
         method: str,
@@ -2352,13 +2637,18 @@ class AgentBridgeRegistry:
         regenerator_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Dispatch additive Slice 5A/5B JSON-RPC methods (strictly ``SCHEMA_VERSION = 1``):
+        Dispatch additive Slice 5A/5B/6 JSON-RPC methods (strictly ``SCHEMA_VERSION = 1``):
         - ``rsi/record_feedback``
         - ``rsi/list_proposals``
         - ``rsi/generate_proposals``
         - ``rsi/approve_proposal``
         - ``rsi/reject_proposal``
         - ``rsi/rollback_pack``
+        - ``rsi/model_status``
+        - ``rsi/promote_checkpoint``
+        - ``rsi/rollback_checkpoint``
+        - ``rsi/set_distill_opt_in``
+        - ``rsi/export_distill_bundle``
         - ``genre/compose_mix`` | ``vocal/orchestrate_overdub``
         - ``threads/save`` | ``threads/load``
         - ``tools/author_score_plan`` | ``tools/verify_score_plan_and_midi`` | ``tools/regenerate_section``
@@ -2378,6 +2668,16 @@ class AgentBridgeRegistry:
             return self.reject_rsi_proposal(p)
         if m == "rsi/rollback_pack":
             return self.rollback_genre_pack(p)
+        if m == "rsi/model_status":
+            return self.get_rsi_model_status(p)
+        if m == "rsi/promote_checkpoint":
+            return self.promote_rsi_checkpoint(p)
+        if m == "rsi/rollback_checkpoint":
+            return self.rollback_rsi_checkpoint(p)
+        if m == "rsi/set_distill_opt_in":
+            return self.set_rsi_distill_opt_in(p)
+        if m == "rsi/export_distill_bundle":
+            return self.export_rsi_distill_bundle(p)
         if m == "genre/compose_mix":
             return self.compose_genre_mix(p)
         if m == "vocal/orchestrate_overdub":
@@ -2476,6 +2776,8 @@ class AgentBridgeRegistry:
         server_tool_results: List[Dict[str, Any]] = []
         latest_score_plan: Optional[Dict[str, Any]] = None
         latest_verifier_diag: Optional[Dict[str, Any]] = None
+        authored_score_plan_ok = False
+        verified_score_plan_ok = False
         agency = AgencyMode.parse(req.agency_mode)
         for act in list(resp.daw_actions):
             tname = str(act.get("tool_name") or "").strip().lower()
@@ -2486,17 +2788,30 @@ class AgentBridgeRegistry:
                 continue
             # Auto-execute policy="auto" tools (or any tool in AgencyMode.AUTO)
             if spec.policy == "auto" or agency == AgencyMode.AUTO:
+                tool_params = dict(act.get("params") or {})
+                if (
+                    tname == "verify_score_plan_and_midi"
+                    and "score_plan" not in tool_params
+                    and latest_score_plan is not None
+                ):
+                    tool_params["score_plan"] = latest_score_plan
                 t_res = self.dispatch_server_tool(
                     tname,
-                    dict(act.get("params") or {}),
+                    tool_params,
                     agency_mode=agency,
                     enabled_tool_ids=req.enabled_tool_ids,
                 )
                 server_tool_results.append(t_res)
                 if t_res.get("score_plan"):
                     latest_score_plan = t_res["score_plan"]
+                    if tname == "author_score_plan" and t_res.get("status") == "ok":
+                        authored_score_plan_ok = True
                 if t_res.get("verifier_diagnostic"):
                     latest_verifier_diag = t_res["verifier_diagnostic"]
+                    if tname == "verify_score_plan_and_midi" and t_res.get("status") == "ok":
+                        verified_score_plan_ok = True
+                        if latest_score_plan is None and isinstance(tool_params.get("score_plan"), dict):
+                            latest_score_plan = dict(tool_params["score_plan"])
                 resp.tool_activities.append(ToolActivityEvent(
                     title=f"Server Tool: {tname}",
                     name=tname,
@@ -2508,6 +2823,35 @@ class AgentBridgeRegistry:
                         else f"status={t_res.get('status')}"
                     ),
                 ))
+
+        # Slice 6: Strictly opt-in Frontier teacher distillation harvest
+        # (guaranteed no-op whenever rsi_frontier_distill_opt_in is False)
+        frontier_harvest_result: Optional[Dict[str, Any]] = None
+        is_frontier_turn = (
+            getattr(adapter, "driver_kind", "apollo_local") in ("acp_stdio", "byok_http")
+            and not resp.fallback_used
+        )
+        if (
+            settings.rsi.rsi_frontier_distill_opt_in
+            and is_frontier_turn
+            and authored_score_plan_ok
+            and verified_score_plan_ok
+            and latest_score_plan is not None
+            and latest_verifier_diag is not None
+        ):
+            harvest_provider = resp.actual_provider_id or resp.provider_id or req.provider_id
+            harvest_prompt = str(latest_score_plan.get("prompt") or req.message or "").strip()
+            frontier_harvest_result = harvest_frontier_generation(
+                provider_id=harvest_provider,
+                prompt=harvest_prompt,
+                score_plan=latest_score_plan,
+                diagnostic=latest_verifier_diag,
+                settings=settings.rsi,
+                usage_tracker=self.usage_tracker,
+                harvest_path=self.frontier_harvest_path,
+                estimated_usd=(resp.usage.estimated_cost_usd if resp.usage else 0.0),
+                estimated_tokens=(resp.usage.total_tokens if resp.usage and resp.usage.total_tokens > 0 else None),
+            )
 
         # Persist thread turn & observe progressive learning signals
         if req.message:
@@ -2546,6 +2890,8 @@ class AgentBridgeRegistry:
             out_dict["score_plan"] = latest_score_plan
         if latest_verifier_diag is not None:
             out_dict["verifier_diagnostic"] = latest_verifier_diag
+        if frontier_harvest_result is not None:
+            out_dict["frontier_harvest"] = frontier_harvest_result
         return out_dict
 
 

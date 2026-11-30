@@ -2,7 +2,55 @@
 
 from __future__ import annotations
 
-from . import genre_mix, genre_packs, prompt_sweep, schemas, verifiers
+from . import (
+    colab_recipes,
+    distill_export,
+    eval_gate,
+    genre_mix,
+    genre_packs,
+    midi_anchor,
+    prompt_sweep,
+    schemas,
+    verifiers,
+)
+from .colab_recipes import (
+    COLAB_CONFIG_SCHEMA_VERSION,
+    COLAB_RUN_MANIFEST_SCHEMA_VERSION,
+    ColabTrainingConfigV1,
+    Stage1SftConfigV1,
+    Stage2PreferenceConfigV1,
+    Stage3RlvrConfigV1,
+    build_colab_run_manifest,
+    compute_dr_grpo_advantages,
+    compute_kto_loss,
+    filter_dapo_groups,
+    filter_dpo_pairs,
+)
+from .distill_export import (
+    DEFAULT_GOLDEN_JACCARD_THRESHOLD,
+    MAX_FRONTIER_TEACHER_RATIO,
+    MAX_SELF_LOCAL_SYNTHETIC_RATIO,
+    MAX_STUDIO_FEEDBACK_RATIO,
+    MAX_SYNTHETIC_DEPTH,
+    MIN_FRONTIER_R_DET,
+    MIN_HUMAN_MIDI_RATIO,
+    LeakageMatch,
+    LeakageReport,
+    ManifestConstraintError,
+    check_golden_prompt_leakage,
+    compute_structural_plan_hash,
+    export_rsi_distill_bundle,
+)
+from .eval_gate import (
+    DEFAULT_LATENCY_BUDGET_MS,
+    PROMO_VERDICT_SCHEMA_VERSION,
+    RARE_LONG_TAIL_GENRES,
+    EvalGateConfigV1,
+    GateResultV1,
+    PromotionVerdictV1,
+    evaluate_candidate_checkpoint,
+    validate_promotion_verdict,
+)
 from .genre_mix import (
     GENRE_MIX_SCHEMA_VERSION,
     GenreMixRecipeV1,
@@ -20,6 +68,28 @@ from .genre_packs import (
     list_genre_packs,
     resolve_genre_pack,
 )
+from .midi_anchor import (
+    ANCHOR_MANIFEST_SCHEMA_VERSION,
+    DEFAULT_USER_ANCHOR_DIR,
+    AnchorManifestEntryV1,
+    AnchorManifestV1,
+    get_builtin_anchor_manifest,
+    load_anchor_manifest,
+    load_human_midi_anchor,
+    parse_midi_file_to_anchor_record,
+    validate_anchor_corpus,
+)
+from .verifiers import judge_calibration
+from .verifiers.judge_calibration import (
+    MAX_JUDGE_GAMMA,
+    MAX_POSITION_FLIP_RATE,
+    MIN_COHENS_KAPPA,
+    JudgeCalibrationResult,
+    calibrate_judge,
+    combine_calibrated_reward,
+    compute_cohens_kappa,
+    compute_position_flip_rate,
+)
 
 __version__ = "0.1.0"
 
@@ -30,11 +100,18 @@ __all__ = [
     "prompt_sweep",
     "genre_packs",
     "genre_mix",
+    "midi_anchor",
+    "distill_export",
+    "judge_calibration",
+    "eval_gate",
+    "colab_recipes",
+    # GenreMix v1
     "GENRE_MIX_SCHEMA_VERSION",
     "GenreMixSlotsV1",
     "GenreMixRecipeV1",
     "validate_genre_mix_recipe",
     "compose_genre_mix",
+    # GenrePack v1
     "GenrePackRegistry",
     "resolve_genre_pack",
     "list_genre_packs",
@@ -43,4 +120,58 @@ __all__ = [
     "compile_tier1_frontier_brief",
     "compile_tier2_runtime_spec",
     "compile_genre_prompt",
+    # Slice 6 Pillar A: Hybrid Human MIDI Anchor
+    "ANCHOR_MANIFEST_SCHEMA_VERSION",
+    "DEFAULT_USER_ANCHOR_DIR",
+    "AnchorManifestEntryV1",
+    "AnchorManifestV1",
+    "get_builtin_anchor_manifest",
+    "load_anchor_manifest",
+    "parse_midi_file_to_anchor_record",
+    "load_human_midi_anchor",
+    "validate_anchor_corpus",
+    # Slice 6 Pillar A: 3-Source Gerstgrasser Distillation Exporter
+    "MIN_HUMAN_MIDI_RATIO",
+    "MAX_FRONTIER_TEACHER_RATIO",
+    "MAX_STUDIO_FEEDBACK_RATIO",
+    "MAX_SELF_LOCAL_SYNTHETIC_RATIO",
+    "MAX_SYNTHETIC_DEPTH",
+    "MIN_FRONTIER_R_DET",
+    "DEFAULT_GOLDEN_JACCARD_THRESHOLD",
+    "ManifestConstraintError",
+    "LeakageMatch",
+    "LeakageReport",
+    "compute_structural_plan_hash",
+    "check_golden_prompt_leakage",
+    "export_rsi_distill_bundle",
+    # Slice 6 Pillar A: Offline LLM-as-a-Judge Calibration
+    "MAX_JUDGE_GAMMA",
+    "MIN_COHENS_KAPPA",
+    "MAX_POSITION_FLIP_RATE",
+    "JudgeCalibrationResult",
+    "compute_cohens_kappa",
+    "compute_position_flip_rate",
+    "calibrate_judge",
+    "combine_calibrated_reward",
+    # Slice 6 Pillar B: 4-Gate Promotion Harness
+    "PROMO_VERDICT_SCHEMA_VERSION",
+    "RARE_LONG_TAIL_GENRES",
+    "DEFAULT_LATENCY_BUDGET_MS",
+    "GateResultV1",
+    "PromotionVerdictV1",
+    "EvalGateConfigV1",
+    "validate_promotion_verdict",
+    "evaluate_candidate_checkpoint",
+    # Slice 6 Pillar B: 3-Stage Colab QLoRA Recipes
+    "COLAB_CONFIG_SCHEMA_VERSION",
+    "COLAB_RUN_MANIFEST_SCHEMA_VERSION",
+    "Stage1SftConfigV1",
+    "Stage2PreferenceConfigV1",
+    "Stage3RlvrConfigV1",
+    "ColabTrainingConfigV1",
+    "filter_dapo_groups",
+    "compute_dr_grpo_advantages",
+    "compute_kto_loss",
+    "filter_dpo_pairs",
+    "build_colab_run_manifest",
 ]

@@ -1256,6 +1256,64 @@ class RemoteOpenAICompatibleNeuralAdapter:
         )
 
 
+def resolve_local_gguf_model_path(
+    explicit_model_path: Optional[str] = None,
+    *,
+    registry_path: Optional[Union[Path, str]] = None,
+) -> Tuple[Optional[str], str]:
+    """Resolve local GGUF path with additive Slice 6 checkpoint registry fallback.
+
+    Resolution precedence:
+    1. Explicit ``explicit_model_path`` override (unchanged legacy behavior).
+    2. Active verified checkpoint from ``agent_runtime.model_registry.get_active_checkpoint_path()``
+       when present on disk.
+    3. ``(None, "none")`` seamless fallback when registry is empty or missing.
+    """
+    if explicit_model_path and str(explicit_model_path).strip():
+        return (str(Path(str(explicit_model_path)).expanduser()), "explicit_config")
+    try:
+        from ..agent_runtime import model_registry
+
+        active_path = (
+            model_registry.get_active_checkpoint_path(registry_path=registry_path)
+            if registry_path is not None
+            else model_registry.get_active_checkpoint_path()
+        )
+        if active_path:
+            p = Path(active_path).expanduser()
+            if p.is_file():
+                return (str(p), "checkpoint_registry")
+    except Exception:
+        pass
+    return (None, "none")
+
+
+def _report_local_schema_watchdog(
+    schema_valid: bool,
+    *,
+    turn_id: Optional[str] = None,
+    registry_path: Optional[Union[Path, str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Report a local ``neural_io_v1`` schema pass/fail outcome to the 25-turn watchdog.
+
+    No-op unless an explicit ``registry_path`` was injected or a checkpoint registry
+    manifest already exists on disk (avoiding stray disk writes in isolated tests).
+    """
+    try:
+        from ..agent_runtime import model_registry
+
+        resolved_reg = model_registry.resolve_checkpoint_registry_path(registry_path)
+        if registry_path is None and not resolved_reg.is_file():
+            return None
+        return model_registry.record_local_turn_outcome(
+            schema_valid=schema_valid,
+            turn_id=turn_id,
+            registry_path=resolved_reg,
+        )
+    except Exception:
+        return None
+
+
 class LocalGGUFNeuralAdapter:
     """Drop-in local GGUF adapter for Gemma 4 weights via optional ``llama_cpp``."""
 
@@ -1264,10 +1322,19 @@ class LocalGGUFNeuralAdapter:
         config: NeuralBackendConfig,
         *,
         llama_factory: Optional[Callable[..., Any]] = None,
+        registry_path: Optional[Union[Path, str]] = None,
     ) -> None:
         self.config = config
         self._llama_factory = llama_factory
+        self._registry_path = registry_path
         self._llama_instance: Any = None
+        self._loaded_model_path: Optional[str] = None
+
+    def _resolve_model_path(self) -> Tuple[Optional[str], str]:
+        return resolve_local_gguf_model_path(
+            self.config.model_path,
+            registry_path=self._registry_path,
+        )
 
     def probe(self) -> NeuralBackendStatus:
         required = tuple(self.config.required_dependencies or ("llama_cpp",))
@@ -1276,9 +1343,7 @@ class LocalGGUFNeuralAdapter:
             if self._llama_factory is not None
             else tuple(dep for dep in required if find_spec(dep) is None)
         )
-        normalized_path = (
-            str(Path(self.config.model_path).expanduser()) if self.config.model_path else None
-        )
+        normalized_path, path_source = self._resolve_model_path()
         model_exists = bool(normalized_path and Path(normalized_path).exists())
         available = len(missing) == 0
 
@@ -1310,20 +1375,23 @@ class LocalGGUFNeuralAdapter:
                 "contract_version": NEURAL_CONTRACT_VERSION,
                 "transport": "local_gguf",
                 "model_id": self.config.model_id,
+                "model_path_source": path_source,
                 "can_generate_plan": can_generate_plan,
                 "required_dependencies": list(required),
             },
         )
 
-    def _get_llama(self) -> Any:
-        if self._llama_instance is not None:
+    def _get_llama(self, model_path: Optional[str] = None) -> Any:
+        target_path = model_path or self.config.model_path
+        if self._llama_instance is not None and self._loaded_model_path == target_path:
             return self._llama_instance
         factory = self._llama_factory
         if factory is None:
             import llama_cpp  # type: ignore[import-not-found]
 
             factory = llama_cpp.Llama
-        self._llama_instance = factory(model_path=str(self.config.model_path))
+        self._llama_instance = factory(model_path=str(target_path))
+        self._loaded_model_path = str(target_path) if target_path is not None else None
         return self._llama_instance
 
     def generate_plan(
@@ -1346,7 +1414,7 @@ class LocalGGUFNeuralAdapter:
 
         t0 = time.perf_counter()
         try:
-            llm = self._get_llama()
+            llm = self._get_llama(model_path=status.model_path)
             kwargs: Dict[str, Any] = {
                 "messages": [
                     {"role": "system", "content": _build_score_plan_system_prompt(req)},
@@ -1374,17 +1442,41 @@ class LocalGGUFNeuralAdapter:
                 for k, v in raw_usage.items()
                 if isinstance(v, int) and not isinstance(v, bool)
             }
-            return _parse_model_payload_to_response(
+            resp_details: Dict[str, Any] = {
+                "model_path": status.model_path,
+                "model_path_source": status.details.get("model_path_source", "explicit_config"),
+            }
+            resp = _parse_model_payload_to_response(
                 payload,
                 request=req,
                 backend_name=self.config.backend_name,
-                model_id=self.config.model_id or Path(str(self.config.model_path)).name,
+                model_id=self.config.model_id or Path(str(status.model_path)).name,
                 transport="local_gguf",
                 latency_ms=latency_ms,
                 usage=usage,
-                details={"model_path": status.model_path},
+                details=resp_details,
             )
+            watchdog_out = _report_local_schema_watchdog(
+                True,
+                turn_id=req.request_id or None,
+                registry_path=self._registry_path,
+            )
+            if watchdog_out is not None:
+                resp.details["watchdog"] = watchdog_out
+            return resp
         except (ValidationError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            watchdog_out = _report_local_schema_watchdog(
+                False,
+                turn_id=req.request_id or None,
+                registry_path=self._registry_path,
+            )
+            fail_details = status.to_dict()
+            if watchdog_out is not None:
+                fail_details["watchdog"] = watchdog_out
+                if watchdog_out.get("auto_rolled_back"):
+                    # Invalidate cached handle so the next turn loads the restored previous_stable GGUF
+                    self._llama_instance = None
+                    self._loaded_model_path = None
             return NeuralGenerationResponse(
                 request_id=req.request_id,
                 success=False,
@@ -1395,7 +1487,7 @@ class LocalGGUFNeuralAdapter:
                 skip_reason="contract_validation_failed",
                 error_message=f"{type(exc).__name__}: {exc}",
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
-                details=status.to_dict(),
+                details=fail_details,
             )
         except Exception as exc:
             return NeuralGenerationResponse(
@@ -1482,5 +1574,6 @@ __all__ = [
     "OptionalNeuralRuntime",
     "RemoteOpenAICompatibleNeuralAdapter",
     "LocalGGUFNeuralAdapter",
+    "resolve_local_gguf_model_path",
     "create_neural_runtime",
 ]
