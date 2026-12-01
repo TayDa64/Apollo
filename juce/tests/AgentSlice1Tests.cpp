@@ -29,7 +29,9 @@
 #include "Project/AgentThreadState.h"
 #include "Project/DawToolExecutor.h"
 #include "UI/Agent/AgentTypes.h"
+#include "UI/Agent/AgentSettingsDialog.h"
 #include "UI/Browser/StudioBrowserComponent.h"
+#include "UI/GenreSelector.h"
 #include "UI/PromptPanel.h"
 
 #include <cmath>
@@ -3668,6 +3670,441 @@ void testSlice5BThreadPersistenceDurationAndBridge()
 
     tmpDir.deleteRecursively();
 }
+
+void testSlice65EndToEndWiringAndUiContracts()
+{
+    std::cout << "[TEST] Slice 6.5 End-to-End Wiring, 29-Genre Catalog, Mix UI, RSI Setup & RPC Contracts..." << std::endl;
+
+    // -------------------------------------------------------------------------
+    // (a) GenerationRequest & GenerationResult additive fields + PromptPanel wiring
+    // -------------------------------------------------------------------------
+    {
+        GenreMixRecipeSpec mixRecipe;
+        mixRecipe.baseGenre = "ethio_jazz";
+        mixRecipe.slots.rhythm = "dark_trap";
+        mixRecipe.slots.harmony = "tezeta_6_8";
+        mixRecipe.slots.bass = "g_funk";
+        mixRecipe.displayName = "Addis West Coast";
+
+        GenerationRequest req;
+        req.generateRequestId();
+        req.prompt = "3 minute ethio jazz hybrid at 104 bpm";
+        req.genre = "ethio_jazz";
+        req.bpm = 104;
+        req.bars = 104;
+        req.durationSeconds = 180.0;
+        req.explicitDuration = true;
+        req.vocalPocket = true;
+        req.genreMixJson = juce::JSON::toString(mixRecipe.toVar(), true);
+
+        const auto parsedReq = juce::JSON::parse(req.toJson());
+        EXPECT(parsedReq.isObject());
+        EXPECT((int)parsedReq.getProperty("schema_version", 0) == SCHEMA_VERSION);
+        EXPECT(std::abs((double)parsedReq.getProperty("duration_seconds", 0.0) - 180.0) < 0.01);
+        EXPECT((bool)parsedReq.getProperty("explicit_duration", false) == true);
+        EXPECT((bool)parsedReq.getProperty("vocal_pocket", false) == true);
+        auto topMix = parsedReq.getProperty("genre_mix", {});
+        EXPECT(topMix.isObject());
+        EXPECT(topMix.getProperty("base_genre", "").toString() == "ethio_jazz");
+        auto reqOpts = parsedReq.getProperty("options", {});
+        EXPECT(reqOpts.isObject());
+        EXPECT(std::abs((double)reqOpts.getProperty("duration_seconds", 0.0) - 180.0) < 0.01);
+        EXPECT((bool)reqOpts.getProperty("explicit_duration", false) == true);
+        EXPECT((bool)reqOpts.getProperty("vocal_pocket", false) == true);
+        EXPECT(reqOpts.getProperty("genre_mix", {}).isObject());
+
+        const juce::String completeJson = R"json({
+            "schema_version": 1,
+            "task_id": "task_s65_01",
+            "request_id": "req_s65_01",
+            "success": true,
+            "midi_path": "out/test.mid",
+            "audio_path": "out/test.wav",
+            "metadata": {"bpm": 104, "key": "A", "genre": "tezeta_6_8"},
+            "verifier_diagnostic": {
+                "schema_version": "apollo_diag_v1",
+                "genre_id": "tezeta_6_8",
+                "genre_pack_resolved": true,
+                "hard_gate_passed": false,
+                "composite_reward": 0.34,
+                "faults": [
+                    {
+                        "gate_id": "forbidden_instrument",
+                        "severity": "error",
+                        "message": "808_distorted forbidden in tezeta_6_8",
+                        "bar_indices": [1, 2],
+                        "track_role": "bass"
+                    }
+                ],
+                "repair_hints": ["Switch bass to upright_bass"]
+            },
+            "audio_audit": {
+                "passed": true,
+                "target_genre": "tezeta_6_8",
+                "genre_match_score": 0.87,
+                "issue_count": 0,
+                "correction_count": 1
+            }
+        })json";
+
+        const auto genResult = GenerationResult::fromJson(completeJson);
+        EXPECT(genResult.success);
+        EXPECT(genResult.hasVerifierDiagnostic);
+        EXPECT(genResult.verifierDiagnosticJson.isNotEmpty());
+        EXPECT(genResult.audioAuditJson.isNotEmpty());
+        EXPECT(genResult.verifierDiagnostic.genreId == "tezeta_6_8");
+        EXPECT(!genResult.verifierDiagnostic.hardGatePassed);
+
+        // PromptPanel live Slice 6.5 callbacks: onGenerateRequested, displayGenerationDiagnostic,
+        // onRepairGenerationRequested, onGenrePacksChanged, onOrchestrateVocalOverdubRequested
+        AppState appState;
+        appState.setBPM(120);
+        PromptPanel panel(appState);
+        panel.setSize(360, 720);
+
+        juce::String capturedGenPrompt;
+        juce::var capturedGenOpts;
+        int genCbCount = 0;
+        panel.onGenerateRequested = [&](const juce::String& p, const juce::var& opts) {
+            ++genCbCount;
+            capturedGenPrompt = p;
+            capturedGenOpts = opts;
+        };
+
+        int vocalOverdubCount = 0;
+        panel.onOrchestrateVocalOverdubRequested = [&]() {
+            ++vocalOverdubCount;
+        };
+
+        int repairCbCount = 0;
+        juce::String capturedRepairDiag;
+        panel.onRepairGenerationRequested = [&](const juce::String& diagJson) {
+            ++repairCbCount;
+            capturedRepairDiag = diagJson;
+        };
+
+        int packsChangedCount = 0;
+        panel.onGenrePacksChanged = [&]() {
+            ++packsChangedCount;
+        };
+
+        panel.setVocalPocketEnabled(true);
+        panel.setPromptText("2 min classic rock anthem at 120 bpm");
+        panel.triggerGenerateForTesting();
+        EXPECT(genCbCount == 1);
+        EXPECT(capturedGenPrompt.contains("classic rock"));
+        EXPECT(capturedGenOpts.isObject());
+        EXPECT(std::abs((double)capturedGenOpts.getProperty("duration_seconds", 0.0) - 120.0) < 0.01);
+        EXPECT((bool)capturedGenOpts.getProperty("explicit_duration", false) == true);
+        EXPECT((bool)capturedGenOpts.getProperty("vocal_pocket", false) == true);
+
+        panel.triggerOrchestrateVocalOverdub();
+        EXPECT(vocalOverdubCount == 1);
+
+        panel.displayGenerationDiagnostic(genResult.verifierDiagnosticJson, genResult.audioAuditJson);
+        EXPECT(panel.getLastCardDiagnosticBadgeText() == "[Gate Fail | Score 0.34]");
+        EXPECT(panel.isLastCardRepairButtonVisible());
+        panel.triggerLastCardRepairAction();
+        EXPECT(repairCbCount == 1);
+        EXPECT(capturedRepairDiag.contains("tezeta_6_8"));
+
+        // Passing diagnostic badge check
+        const juce::String okDiagJson = R"json({
+            "schema_version": "apollo_diag_v1",
+            "genre_id": "amapiano",
+            "genre_pack_resolved": true,
+            "hard_gate_passed": true,
+            "composite_reward": 0.93,
+            "faults": []
+        })json";
+        panel.displayGenerationDiagnostic(okDiagJson, genResult.audioAuditJson);
+        EXPECT(panel.getLastCardDiagnosticBadgeText() == "[Genre OK | Score 0.93]");
+        EXPECT(!panel.isLastCardRepairButtonVisible());
+
+        // GEPA proposal approve & rollback trigger onGenrePacksChanged
+        panel.getRsiBridgeClient().setTransport([](const juce::String& method,
+                                                   const juce::var& envelope,
+                                                   AgentBridgeClient::ResponseCallback cb) {
+            if (cb)
+            {
+                AgentBridgeClient::RpcResponse r;
+                r.ok = true;
+                r.method = method;
+                r.requestId = envelope.getProperty("id", "").toString();
+                r.result = juce::JSON::parse(R"({"schema_version":1,"status":"ok"})");
+                cb(r);
+            }
+        });
+        RsiProposalCardData prop;
+        prop.proposalId = "prop_s65_01";
+        prop.genreId = "amapiano";
+        prop.baseVersion = "1.0.0";
+        prop.proposedVersion = "1.0.1";
+        prop.signalCount = 5;
+        prop.sessionCount = 2;
+        panel.appendRsiProposalCard(prop);
+        panel.triggerLastCardPrimaryAction(); // Approve & Promote
+        EXPECT(packsChangedCount == 1);
+        panel.triggerLastCardTertiaryAction(); // Rollback
+        EXPECT(packsChangedCount == 2);
+    }
+
+    // -------------------------------------------------------------------------
+    // (b) GenreSelector 29+ built-in GenrePack v1 catalog & Role-Slot Mix UI
+    // -------------------------------------------------------------------------
+    {
+        GenreSelector selector;
+        const auto available = selector.getAvailableGenres();
+        EXPECT(available.size() >= 30); // "auto" + 29 built-in GenrePack v1 genres
+
+        const juce::StringArray requiredGenres = {
+            "amapiano", "tezeta_6_8", "dark_trap", "classic_rock",
+            "grunge", "punk_rock", "indie_rock", "alternative_rock"
+        };
+        for (const auto& g : requiredGenres)
+            EXPECT(available.contains(g));
+
+        // Verify live genre/list_packs payload ingestion including drop-in user pack
+        const juce::String listPacksPayload = R"json({
+            "schema_version": 1,
+            "status": "ok",
+            "source": "genre_pack_v1",
+            "count": 2,
+            "packs": [
+                {
+                    "id": "amapiano",
+                    "display_name": "Amapiano",
+                    "color": "#FF7043",
+                    "bpm_range": [110, 118],
+                    "default_bpm": 113,
+                    "swing": 0.14,
+                    "hihat_rolls": false,
+                    "instruments": ["log_drum", "shaker", "rhodes"],
+                    "forbidden": ["distorted_guitar"]
+                },
+                {
+                    "id": "addis_dub_dropin",
+                    "display_name": "Addis Dub (User)",
+                    "color": "#26A69A",
+                    "bpm_range": [78, 96],
+                    "default_bpm": 88,
+                    "swing": 0.16,
+                    "hihat_rolls": false,
+                    "instruments": ["krar", "dub_bass"],
+                    "forbidden": []
+                }
+            ]
+        })json";
+        selector.loadFromJSON(listPacksPayload);
+        const auto reloaded = selector.getAvailableGenres();
+        EXPECT(reloaded.contains("auto"));
+        EXPECT(reloaded.contains("amapiano"));
+        EXPECT(reloaded.contains("addis_dub_dropin"));
+
+        // Role-Slot GenreMixRecipeSpec state & callback
+        selector.loadDefaults();
+        EXPECT(!selector.hasActiveGenreMix());
+
+        int mixChangeCount = 0;
+        bool lastMixActive = false;
+        GenreMixRecipeSpec lastMixRecipe;
+        selector.onGenreMixChanged = [&](const GenreMixRecipeSpec& r, bool active) {
+            ++mixChangeCount;
+            lastMixActive = active;
+            lastMixRecipe = r;
+        };
+
+        GenreMixRecipeSpec mix;
+        mix.baseGenre = "amapiano";
+        mix.slots.rhythm = "amapiano";
+        mix.slots.harmony = "tezeta_6_8";
+        mix.slots.bass = "g_funk";
+        mix.slots.lead = "classic_rock";
+        mix.slots.mixTargets = "dark_trap";
+        selector.setActiveGenreMix(mix, true);
+
+        EXPECT(selector.hasActiveGenreMix());
+        EXPECT(mixChangeCount == 1);
+        EXPECT(lastMixActive);
+        EXPECT(lastMixRecipe.baseGenre == "amapiano");
+        EXPECT(lastMixRecipe.slots.harmony == "tezeta_6_8");
+        const auto mixJson = selector.getActiveGenreMixJson();
+        EXPECT(mixJson.isNotEmpty());
+        auto parsedMix = juce::JSON::parse(mixJson);
+        EXPECT(parsedMix.isObject());
+        EXPECT(parsedMix.getProperty("base_genre", "").toString() == "amapiano");
+        EXPECT(parsedMix.getProperty("slots", {}).getProperty("lead", "").toString() == "classic_rock");
+
+        selector.clearGenreMix(true);
+        EXPECT(!selector.hasActiveGenreMix());
+        EXPECT(mixChangeCount == 2);
+        EXPECT(!lastMixActive);
+    }
+
+    // -------------------------------------------------------------------------
+    // (c) AgentSettingsDialog RSI, Frontier Distillation Opt-In (default OFF) & Model Registry
+    // -------------------------------------------------------------------------
+    {
+        AgentSettingsContent settings;
+        settings.setSize(760, 620);
+
+        // Strictly opt-in OFF by default + 7 per-provider ToS allowlist checkboxes defaulting OFF
+        EXPECT(settings.getRsiFrontierDistillOptIn() == false);
+        const auto providers = settings.getRsiDistillProviderIds();
+        const juce::StringArray expectedProviders = {
+            "claude_acp", "codex_acp", "gemini_acp", "antigravity_acp",
+            "anthropic_api", "openai_api", "gemini_api"
+        };
+        for (const auto& pid : expectedProviders)
+        {
+            EXPECT(providers.contains(pid));
+            EXPECT(settings.isRsiDistillProviderAllowed(pid) == false);
+        }
+
+        // Toggle opt-in + allowlist and verify bridge/callback dispatch
+        int distillCalls = 0;
+        bool lastOptIn = false;
+        juce::var lastAllowlist;
+        settings.onSetRsiDistillOptIn = [&](bool optIn, const juce::var& allowlist) {
+            ++distillCalls;
+            lastOptIn = optIn;
+            lastAllowlist = allowlist;
+        };
+
+        int rollbackCalls = 0;
+        juce::String lastRollbackReason;
+        settings.onRollbackRsiCheckpoint = [&](const juce::String& reason) {
+            ++rollbackCalls;
+            lastRollbackReason = reason;
+        };
+
+        int exportCalls = 0;
+        juce::String lastExportDir;
+        settings.onExportRsiDistillBundle = [&](const juce::String& dir) {
+            ++exportCalls;
+            lastExportDir = dir;
+        };
+
+        settings.setRsiDistillOptInForTesting(true);
+        EXPECT(settings.getRsiFrontierDistillOptIn() == true);
+        EXPECT(settings.setRsiDistillProviderAllowedForTesting("gemini_acp", true));
+        EXPECT(settings.isRsiDistillProviderAllowed("gemini_acp") == true);
+        EXPECT(settings.isRsiDistillProviderAllowed("claude_acp") == false);
+
+        settings.setRsiFastLoopInputsForTesting(4, true, 5.0, 250000);
+        EXPECT(settings.getRsiFastLocalBestOfN() == 4);
+        EXPECT(settings.getRsiFastFrontierHardGateOnly() == true);
+        EXPECT(std::abs(settings.getRsiDailyUsdCap() - 5.0) < 0.01);
+        EXPECT(settings.getRsiDailyTokenCap() == 250000);
+        settings.triggerSaveRsiSettingsForTesting();
+        EXPECT(distillCalls >= 1);
+        EXPECT(lastOptIn == true);
+        EXPECT(lastAllowlist.isObject());
+        EXPECT((bool)lastAllowlist.getProperty("gemini_acp", false) == true);
+
+        // Model registry status ingestion + 1-click rollback & export hooks
+        const juce::String modelStatusJson = R"json({
+            "schema_version": 1,
+            "status": "ok",
+            "active_version": "1.2.0",
+            "previous_stable_version": "1.1.0",
+            "rolling_failure_rate": 0.01
+        })json";
+        settings.updateRsiModelStatusJson(modelStatusJson);
+        EXPECT(settings.getRsiModelRegistryActiveVersion() == "1.2.0");
+        EXPECT(settings.getRsiModelRegistryPreviousVersion() == "1.1.0");
+        EXPECT(std::abs(settings.getRsiModelRegistryRollingFailureRate() - 0.01) < 0.001);
+        EXPECT(settings.getRsiModelRegistryStatusText().contains("1.2.0"));
+
+        settings.triggerRsiRollbackForTesting("manual_test_rollback");
+        EXPECT(rollbackCalls == 1);
+        EXPECT(lastRollbackReason == "manual_test_rollback");
+
+        settings.triggerRsiExportDistillBundleForTesting("C:/tmp/rsi_bundle");
+        EXPECT(exportCalls == 1);
+        EXPECT(lastExportDir == "C:/tmp/rsi_bundle");
+    }
+
+    // -------------------------------------------------------------------------
+    // (d) AgentBridgeClient Slice 6.5 JSON-RPC 2.0 envelopes (SCHEMA_VERSION = 1)
+    // -------------------------------------------------------------------------
+    {
+        struct CapturedRpc
+        {
+            juce::String method;
+            juce::var envelope;
+        };
+        std::vector<CapturedRpc> calls;
+
+        AgentBridgeClient client("http://127.0.0.1:8765");
+        client.setTransport([&calls](const juce::String& method,
+                                     const juce::var& envelope,
+                                     AgentBridgeClient::ResponseCallback cb) {
+            calls.push_back({ method, envelope });
+            if (cb)
+            {
+                AgentBridgeClient::RpcResponse r;
+                r.ok = true;
+                r.method = method;
+                r.requestId = envelope.getProperty("id", "").toString();
+                r.result = juce::JSON::parse(R"({"schema_version":1,"status":"ok"})");
+                cb(r);
+            }
+        });
+
+        client.getRsiModelStatus("C:/tmp/registry.json");
+
+        juce::DynamicObject::Ptr verdictObj = new juce::DynamicObject();
+        verdictObj->setProperty("approved", true);
+        client.promoteRsiCheckpoint("1.3.0", "C:/models/gemma4_v130.gguf", juce::var(verdictObj.get()),
+                                    "gemma4", "deadbeef", "C:/tmp/registry.json");
+        client.rollbackRsiCheckpoint("watchdog_manual", "C:/tmp/registry.json");
+
+        juce::DynamicObject::Ptr allowObj = new juce::DynamicObject();
+        allowObj->setProperty("gemini_acp", true);
+        allowObj->setProperty("claude_acp", false);
+        client.setRsiDistillOptIn(true, juce::var(allowObj.get()), true);
+
+        client.exportRsiDistillBundle("C:/tmp/distill_out", "raise", "bundle_s65");
+        client.listGenrePacks(false);
+
+        EXPECT(calls.size() == 6);
+        EXPECT(calls[0].method == "rsi/model_status");
+        EXPECT(calls[1].method == "rsi/promote_checkpoint");
+        EXPECT(calls[2].method == "rsi/rollback_checkpoint");
+        EXPECT(calls[3].method == "rsi/set_distill_opt_in");
+        EXPECT(calls[4].method == "rsi/export_distill_bundle");
+        EXPECT(calls[5].method == "genre/list_packs");
+
+        for (const auto& c : calls)
+        {
+            auto* env = c.envelope.getDynamicObject();
+            EXPECT(env != nullptr);
+            EXPECT(env->getProperty("jsonrpc").toString() == "2.0");
+            EXPECT(env->getProperty("method").toString() == c.method);
+            EXPECT(env->getProperty("id").toString().isNotEmpty());
+            auto* p = env->getProperty("params").getDynamicObject();
+            EXPECT(p != nullptr);
+            EXPECT((int)p->getProperty("schema_version") == SCHEMA_VERSION);
+        }
+
+        auto* promP = calls[1].envelope.getProperty("params", {}).getDynamicObject();
+        EXPECT(promP->getProperty("version").toString() == "1.3.0");
+        EXPECT(promP->getProperty("gguf_path").toString() == "C:/models/gemma4_v130.gguf");
+        EXPECT(promP->getProperty("expected_sha256").toString() == "deadbeef");
+
+        auto* optP = calls[3].envelope.getProperty("params", {}).getDynamicObject();
+        EXPECT((bool)optP->getProperty("rsi_frontier_distill_opt_in") == true);
+        EXPECT(optP->getProperty("rsi_distill_provider_allowlist").isObject());
+
+        auto* expP = calls[4].envelope.getProperty("params", {}).getDynamicObject();
+        EXPECT(expP->getProperty("output_dir").toString() == "C:/tmp/distill_out");
+        EXPECT(expP->getProperty("strict_leakage_mode").toString() == "raise");
+
+        auto* listP = calls[5].envelope.getProperty("params", {}).getDynamicObject();
+        EXPECT((bool)listP->getProperty("include_abstract") == false);
+    }
+}
 } // namespace
 
 int main()
@@ -3716,6 +4153,8 @@ int main()
     testSlice5ARsiProposalCardAndFeedbackContracts();
     resetStore();
     testSlice5BThreadPersistenceDurationAndBridge();
+    resetStore();
+    testSlice65EndToEndWiringAndUiContracts();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

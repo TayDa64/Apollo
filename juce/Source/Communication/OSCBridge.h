@@ -83,6 +83,7 @@ public:
         virtual void onGenerationComplete(const GenerationResult& result) {}
         virtual void onError(int code, const juce::String& message) {}
         virtual void onInstrumentsLoaded(const juce::String& json) {}
+        virtual void onGenresReceived(const juce::String& json) { juce::ignoreUnused(json); }
         
         /** Called when server reports a schema version mismatch (non-fatal warning). */
         virtual void onSchemaVersionWarning(int clientVersion, int serverVersion, const juce::String& message) 
@@ -154,6 +155,7 @@ public:
     void sendPing();
     void sendShutdown();
     void sendGetInstruments(const juce::StringArray& paths, const juce::String& cacheDir = {});
+    void sendGenresRequest();
     void sendFXChain(const juce::String& fxChainJson);  // Send FX chain for offline render parity
     
     // Expansion management
@@ -221,6 +223,7 @@ private:
     void handlePong(const juce::OSCMessage& message);
     void handleStatus(const juce::OSCMessage& message);
     void handleInstrumentsLoaded(const juce::OSCMessage& message);
+    void handleGenresResponse(const juce::OSCMessage& message);
 
     // Analyze handlers
     void handleAnalyzeResult(const juce::OSCMessage& message);

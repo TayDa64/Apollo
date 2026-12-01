@@ -199,6 +199,91 @@ juce::var AgentBridgeClient::buildLoadThreadsParams(const juce::String& storageP
     return juce::var(obj.get());
 }
 
+juce::var AgentBridgeClient::buildGetRsiModelStatusParams(const juce::String& registryPath)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("schema_version", SCHEMA_VERSION);
+    if (registryPath.isNotEmpty())
+        obj->setProperty("registry_path", registryPath);
+    return juce::var(obj.get());
+}
+
+juce::var AgentBridgeClient::buildPromoteRsiCheckpointParams(const juce::String& version,
+                                                             const juce::String& ggufPath,
+                                                             const juce::var& verdict,
+                                                             const juce::String& baseModel,
+                                                             const juce::String& expectedSha256,
+                                                             const juce::String& registryPath)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("schema_version", SCHEMA_VERSION);
+    obj->setProperty("version", version);
+    obj->setProperty("gguf_path", ggufPath);
+    if (verdict.isObject())
+        obj->setProperty("verdict", verdict);
+    else if (verdict.isString() && verdict.toString().trim().isNotEmpty())
+    {
+        auto parsed = juce::JSON::parse(verdict.toString());
+        if (parsed.isObject())
+            obj->setProperty("verdict", parsed);
+    }
+    obj->setProperty("base_model", baseModel.isNotEmpty() ? baseModel : juce::String("gemma4"));
+    if (expectedSha256.isNotEmpty())
+        obj->setProperty("expected_sha256", expectedSha256);
+    if (registryPath.isNotEmpty())
+        obj->setProperty("registry_path", registryPath);
+    return juce::var(obj.get());
+}
+
+juce::var AgentBridgeClient::buildRollbackRsiCheckpointParams(const juce::String& reason,
+                                                              const juce::String& registryPath)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("schema_version", SCHEMA_VERSION);
+    obj->setProperty("reason", reason.isNotEmpty() ? reason : juce::String("manual"));
+    if (registryPath.isNotEmpty())
+        obj->setProperty("registry_path", registryPath);
+    return juce::var(obj.get());
+}
+
+juce::var AgentBridgeClient::buildSetRsiDistillOptInParams(bool optIn,
+                                                           const juce::var& providerAllowlist,
+                                                           bool mergeAllowlist)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("schema_version", SCHEMA_VERSION);
+    obj->setProperty("rsi_frontier_distill_opt_in", optIn);
+    if (providerAllowlist.isObject())
+    {
+        obj->setProperty("rsi_distill_provider_allowlist", providerAllowlist);
+        obj->setProperty("merge_allowlist", mergeAllowlist);
+    }
+    return juce::var(obj.get());
+}
+
+juce::var AgentBridgeClient::buildExportRsiDistillBundleParams(const juce::String& outputDir,
+                                                               const juce::String& strictLeakageMode,
+                                                               const juce::String& bundleId)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("schema_version", SCHEMA_VERSION);
+    if (outputDir.isNotEmpty())
+        obj->setProperty("output_dir", outputDir);
+    const auto modeNorm = strictLeakageMode.trim().toLowerCase();
+    obj->setProperty("strict_leakage_mode", (modeNorm == "raise") ? juce::String("raise") : juce::String("filter"));
+    if (bundleId.isNotEmpty())
+        obj->setProperty("bundle_id", bundleId);
+    return juce::var(obj.get());
+}
+
+juce::var AgentBridgeClient::buildListGenrePacksParams(bool includeAbstract)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("schema_version", SCHEMA_VERSION);
+    obj->setProperty("include_abstract", includeAbstract);
+    return juce::var(obj.get());
+}
+
 std::vector<RsiProposalCardData> AgentBridgeClient::parseProposalsFromVar(const juce::var& payload)
 {
     std::vector<RsiProposalCardData> out;
@@ -326,6 +411,64 @@ juce::var AgentBridgeClient::loadThreadsFromBridge(const juce::String& storagePa
 {
     return dispatchRpc(kMethodLoadThreads,
                        buildLoadThreadsParams(storagePath),
+                       std::move(onResponse));
+}
+
+juce::var AgentBridgeClient::getRsiModelStatus(const juce::String& registryPath,
+                                               ResponseCallback onResponse)
+{
+    return dispatchRpc(kMethodGetRsiModelStatus,
+                       buildGetRsiModelStatusParams(registryPath),
+                       std::move(onResponse));
+}
+
+juce::var AgentBridgeClient::promoteRsiCheckpoint(const juce::String& version,
+                                                  const juce::String& ggufPath,
+                                                  const juce::var& verdict,
+                                                  const juce::String& baseModel,
+                                                  const juce::String& expectedSha256,
+                                                  const juce::String& registryPath,
+                                                  ResponseCallback onResponse)
+{
+    return dispatchRpc(kMethodPromoteRsiCheckpoint,
+                       buildPromoteRsiCheckpointParams(version, ggufPath, verdict, baseModel, expectedSha256, registryPath),
+                       std::move(onResponse));
+}
+
+juce::var AgentBridgeClient::rollbackRsiCheckpoint(const juce::String& reason,
+                                                   const juce::String& registryPath,
+                                                   ResponseCallback onResponse)
+{
+    return dispatchRpc(kMethodRollbackRsiCheckpoint,
+                       buildRollbackRsiCheckpointParams(reason, registryPath),
+                       std::move(onResponse));
+}
+
+juce::var AgentBridgeClient::setRsiDistillOptIn(bool optIn,
+                                                const juce::var& providerAllowlist,
+                                                bool mergeAllowlist,
+                                                ResponseCallback onResponse)
+{
+    return dispatchRpc(kMethodSetRsiDistillOptIn,
+                       buildSetRsiDistillOptInParams(optIn, providerAllowlist, mergeAllowlist),
+                       std::move(onResponse));
+}
+
+juce::var AgentBridgeClient::exportRsiDistillBundle(const juce::String& outputDir,
+                                                    const juce::String& strictLeakageMode,
+                                                    const juce::String& bundleId,
+                                                    ResponseCallback onResponse)
+{
+    return dispatchRpc(kMethodExportRsiDistillBundle,
+                       buildExportRsiDistillBundleParams(outputDir, strictLeakageMode, bundleId),
+                       std::move(onResponse));
+}
+
+juce::var AgentBridgeClient::listGenrePacks(bool includeAbstract,
+                                            ResponseCallback onResponse)
+{
+    return dispatchRpc(kMethodListGenrePacks,
+                       buildListGenrePacksParams(includeAbstract),
                        std::move(onResponse));
 }
 

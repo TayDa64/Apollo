@@ -106,8 +106,9 @@ public:
     void onSchemaVersionWarning(int clientVersion, int serverVersion, const juce::String& message) override;
     
     //==============================================================================
-    // OSCBridge::Listener - Instruments
+    // OSCBridge::Listener - Instruments & Genres
     void onInstrumentsLoaded(const juce::String& json) override;
+    void onGenresReceived(const juce::String& json) override;
     
     //==============================================================================
     // PromptPanel::Listener
@@ -402,6 +403,11 @@ private:
     juce::MidiFile auditionBackupMidi;
     bool hasAuditionBackupMidi = false;
     void applyGenreTheme(const juce::String& genreId);
+    void refreshGenrePacksCatalog();
+    void handleGenreMixChanged(const GenreMixRecipeSpec& recipe, bool active);
+    void handleOrchestrateVocalOverdubRequested();
+    void handleRepairGenerationRequested(const juce::String& diagnosticJson);
+    juce::String findLatestRecordedAudioWavPath() const;
     void applyAnalysisResult(const AnalyzeResult& result);
     void scanLocalExpansions();  // Scan local expansion packs and populate instruments
     void drawPlaceholder(juce::Graphics& g, juce::Rectangle<int> area, 

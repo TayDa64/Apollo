@@ -1490,6 +1490,21 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
     
     promptPanel = std::make_unique<PromptPanel>(appState);
     promptPanel->addListener(this);
+    {
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        promptPanel->onGenrePacksChanged = [safeThis]() {
+            if (safeThis != nullptr)
+                safeThis->refreshGenrePacksCatalog();
+        };
+        promptPanel->onOrchestrateVocalOverdubRequested = [safeThis]() {
+            if (safeThis != nullptr)
+                safeThis->handleOrchestrateVocalOverdubRequested();
+        };
+        promptPanel->onRepairGenerationRequested = [safeThis](const juce::String& diagJson) {
+            if (safeThis != nullptr)
+                safeThis->handleRepairGenerationRequested(diagJson);
+        };
+    }
     promptPanel->setVisible(true);
     addAndMakeVisible(*promptPanel);
 
@@ -2257,6 +2272,13 @@ void MainComponent::setupBottomPanel()
     
     // Now add listeners AFTER all components are created
     genreSelector->addListener(this);
+    {
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        genreSelector->onGenreMixChanged = [safeThis](const GenreMixRecipeSpec& recipe, bool active) {
+            if (safeThis != nullptr)
+                safeThis->handleGenreMixChanged(recipe, active);
+        };
+    }
     instrumentBrowser->addListener(this);
     fxChainPanel->addListener(this);
     expansionBrowser->addListener(this);
@@ -3209,6 +3231,265 @@ void MainComponent::applyGenreTheme(const juce::String& genreId)
     DBG("Applied genre theme: " + genreId);
 }
 
+void MainComponent::refreshGenrePacksCatalog()
+{
+    if (oscBridge && serverConnected)
+        oscBridge->sendGenresRequest();
+
+    if (promptPanel)
+    {
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        promptPanel->getRsiBridgeClient().listGenrePacks(
+            false,
+            [safeThis](const AgentBridgeClient::RpcResponse& resp) {
+                if (safeThis == nullptr || !resp.ok || !resp.result.isObject())
+                    return;
+                const auto json = juce::JSON::toString(resp.result, true);
+                juce::MessageManager::callAsync([safeThis, json]() {
+                    if (safeThis != nullptr && safeThis->genreSelector != nullptr)
+                        safeThis->genreSelector->loadFromJSON(json);
+                });
+            });
+    }
+}
+
+void MainComponent::handleGenreMixChanged(const GenreMixRecipeSpec& recipe, bool active)
+{
+    if (!active)
+    {
+        currentStatus = "Genre mix cleared";
+        if (promptPanel)
+            promptPanel->showStatusNotice("Genre Mix", "Cleared - single genre mode");
+        repaint();
+        return;
+    }
+
+    const juce::String mixLabel = recipe.displayName.isNotEmpty() ? recipe.displayName : recipe.baseGenre;
+    currentStatus = "Genre mix active: " + mixLabel;
+    if (promptPanel)
+    {
+        promptPanel->showStatusNotice("Genre Mix", "Composing " + mixLabel + "...");
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        promptPanel->requestComposeGenreMix(
+            recipe,
+            [safeThis, mixLabel](const AgentBridgeClient::RpcResponse& resp) {
+                if (safeThis == nullptr)
+                    return;
+                juce::MessageManager::callAsync([safeThis, mixLabel, resp]() {
+                    if (safeThis == nullptr)
+                        return;
+                    if (resp.ok && resp.result.isObject())
+                    {
+                        auto name = resp.result.getProperty("display_name", mixLabel).toString();
+                        if (name.isEmpty())
+                            name = mixLabel;
+                        safeThis->currentStatus = "Genre mix ready: " + name;
+                        if (safeThis->promptPanel)
+                            safeThis->promptPanel->showStatusNotice("Genre Mix", "Ready: " + name);
+                    }
+                    else if (resp.errorMessage.isNotEmpty())
+                    {
+                        safeThis->currentStatus = "Genre mix preview offline: " + mixLabel;
+                        if (safeThis->promptPanel)
+                            safeThis->promptPanel->showStatusNotice("Genre Mix", "Active locally: " + mixLabel);
+                    }
+                    safeThis->repaint();
+                });
+            });
+    }
+    repaint();
+}
+
+juce::String MainComponent::findLatestRecordedAudioWavPath() const
+{
+    auto mixerNode = appState.getProjectState().getMixerNode();
+    if (!mixerNode.isValid())
+        return {};
+
+    auto projectFile = appState.getCurrentProjectFile();
+    auto projectDir = projectFile.existsAsFile() ? projectFile.getParentDirectory() : juce::File();
+    const int selectedTrackIdx = visualizationPanel ? visualizationPanel->getSelectedTrackIndex() : -1;
+
+    auto resolveClipWav = [&projectDir](const juce::ValueTree& clipNode) -> juce::String {
+        juce::String pathStr = clipNode.getProperty(Project::IDs::path).toString().trim();
+        if (pathStr.isEmpty())
+            return {};
+        if (!juce::File::isAbsolutePath(pathStr) && projectDir.isDirectory())
+            pathStr = projectDir.getChildFile(pathStr).getFullPathName();
+        juce::File f(pathStr);
+        if (f.existsAsFile())
+            return f.getFullPathName();
+        return {};
+    };
+
+    // 1. Prefer the currently selected Audio Track's most recent clip
+    if (selectedTrackIdx >= 0)
+    {
+        auto selTrack = appState.getProjectState().findTrackNode(selectedTrackIdx);
+        if (Project::ProjectState::isAudioTrack(selTrack))
+        {
+            auto clipsNode = selTrack.getChildWithName(Project::IDs::AUDIO_CLIPS);
+            if (clipsNode.isValid())
+            {
+                for (int i = clipsNode.getNumChildren() - 1; i >= 0; --i)
+                {
+                    auto clipNode = clipsNode.getChild(i);
+                    if (clipNode.hasType(Project::IDs::AUDIO_CLIP))
+                    {
+                        auto resolved = resolveClipWav(clipNode);
+                        if (resolved.isNotEmpty())
+                            return resolved;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to the most recent clip on any Audio Track
+    for (int t = mixerNode.getNumChildren() - 1; t >= 0; --t)
+    {
+        auto child = mixerNode.getChild(t);
+        if (!Project::ProjectState::isAudioTrack(child))
+            continue;
+        auto clipsNode = child.getChildWithName(Project::IDs::AUDIO_CLIPS);
+        if (!clipsNode.isValid())
+            continue;
+        for (int i = clipsNode.getNumChildren() - 1; i >= 0; --i)
+        {
+            auto clipNode = clipsNode.getChild(i);
+            if (clipNode.hasType(Project::IDs::AUDIO_CLIP))
+            {
+                auto resolved = resolveClipWav(clipNode);
+                if (resolved.isNotEmpty())
+                    return resolved;
+            }
+        }
+    }
+
+    return {};
+}
+
+void MainComponent::handleOrchestrateVocalOverdubRequested()
+{
+    if (!promptPanel)
+        return;
+
+    VocalOverdubRequestSpec req;
+    req.wavPath = findLatestRecordedAudioWavPath();
+    req.genreId = currentGenre;
+    req.bpm = (double)juce::jlimit(40, 240, appState.getBPM());
+    const auto [tsNum, tsDen] = PromptPanel::extractPromptTimeSignature(currentSongPrompt, currentGenre);
+    req.timeSigNum = tsNum;
+    req.timeSigDen = tsDen;
+    req.totalBars = appState.getDurationBars();
+    req.dawState = Project::DawToolExecutor::captureDawStateVar(appState);
+    req.vocalPocketEnabled = true;
+
+    const bool hasWav = req.wavPath.isNotEmpty();
+    currentStatus = hasWav
+        ? "Orchestrating vocal overdub from recorded take..."
+        : "Orchestrating proactive vocal-ready pocket...";
+    promptPanel->showStatusNotice("Vocal Overdub", hasWav ? "Analyzing vocal take..." : "Carving vocal-ready pocket...");
+    repaint();
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    promptPanel->requestOrchestrateVocalOverdub(
+        req,
+        [safeThis, hasWav](const AgentBridgeClient::RpcResponse& resp) {
+            if (safeThis == nullptr)
+                return;
+            juce::MessageManager::callAsync([safeThis, hasWav, resp]() {
+                if (safeThis == nullptr)
+                    return;
+                if (!resp.ok || !resp.result.isObject())
+                {
+                    const auto err = resp.errorMessage.isNotEmpty()
+                        ? resp.errorMessage
+                        : juce::String("Backend unavailable for vocal overdub orchestration");
+                    safeThis->currentStatus = "Vocal overdub failed: " + err;
+                    if (safeThis->promptPanel)
+                        safeThis->promptPanel->showStatusNotice("Error", err);
+                    safeThis->repaint();
+                    return;
+                }
+
+                std::vector<DawActionSpec> actions;
+                if (auto* arr = resp.result.getProperty("daw_actions", {}).getArray())
+                {
+                    for (const auto& item : *arr)
+                        actions.push_back(DawActionSpec::fromVar(item));
+                }
+
+                if (!actions.empty())
+                {
+                    safeThis->agentApplyDawActionsRequested(actions, "Vocal Overdub Orchestration");
+                }
+                else
+                {
+                    const auto summary = resp.result.getProperty("summary", {}).toString();
+                    safeThis->currentStatus = summary.isNotEmpty()
+                        ? summary
+                        : (hasWav ? "Vocal overdub analysis complete" : "Vocal-ready pocket prepared");
+                }
+
+                if (safeThis->promptPanel)
+                {
+                    const auto mode = resp.result.getProperty("mode", hasWav ? "recorded_take" : "vocal_ready").toString();
+                    safeThis->promptPanel->showStatusNotice(
+                        "Vocal Overdub",
+                        mode + " | " + juce::String((int)actions.size()) + " DAW actions applied");
+                }
+                safeThis->repaint();
+            });
+        });
+}
+
+void MainComponent::handleRepairGenerationRequested(const juce::String& diagnosticJson)
+{
+    if (!promptPanel)
+        return;
+
+    VerifierDiagnosticInfo diag;
+    if (diagnosticJson.trim().isNotEmpty())
+    {
+        auto parsed = juce::JSON::parse(diagnosticJson);
+        if (parsed.isObject())
+            diag = VerifierDiagnosticInfo::fromVar(parsed);
+    }
+
+    const juce::String repairPrompt = diag.buildRepairPrompt();
+    if (!serverConnected || !oscBridge)
+    {
+        currentStatus = "Repair prompt prepared (connect backend to dispatch)";
+        promptPanel->showStatusNotice("Repair Ready", "Connect backend to run surgical repair");
+        repaint();
+        return;
+    }
+
+    AgentChatRequest req;
+    req.generateRequestId();
+    req.threadId = promptPanel->getActiveThreadId();
+    req.projectId = appState.getCurrentProjectFile().getFileNameWithoutExtension();
+    req.providerId = promptPanel->getSelectedProviderId();
+    req.agencyMode = promptPanel->getAgencyMode();
+    req.mode = "refine";
+    req.message = repairPrompt.isNotEmpty() ? repairPrompt : juce::String("Repair failing verifier gates in active arrangement");
+    req.activePrompt = currentSongPrompt;
+    req.genre = diag.genreId.isNotEmpty() ? diag.genreId : currentGenre;
+    req.bpm = appState.getBPM();
+    req.key = appState.getKey();
+    req.bars = appState.getDurationBars();
+    req.vocalPocket = promptPanel->isVocalPocketEnabled();
+    req.numTakes = appState.getNumTakes();
+    req.stream = true;
+    req.sessionContext = promptPanel->getSessionContext();
+
+    currentStatus = "Dispatching 1-click verifier repair...";
+    promptPanel->showStatusNotice("Repair", "Sending surgical repair turn...");
+    agentChatRequested(req);
+    repaint();
+}
+
 void MainComponent::applyAnalysisResult(const AnalyzeResult& result)
 {
     // Apply BPM if confidence is above threshold (0.5)
@@ -3656,6 +3937,7 @@ void MainComponent::onConnectionStatusChanged(bool connected)
         oscBridge->sendAgentMemoryGet(appState.getCurrentProjectFile().getFileNameWithoutExtension());
         oscBridge->sendAgentRegistryGet();
         oscBridge->sendAgentBrowserInfoGet();
+        refreshGenrePacksCatalog();
     }
 
     if (connected && !initialInstrumentsRequested)
@@ -3786,6 +4068,25 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
         
         // Now reset generating state
         appState.setGenerating(false);
+
+        // Slice 6.5: Forward verifier_diagnostic + audio_audit to active generation card and refresh GEPA proposals
+        if (promptPanel)
+        {
+            juce::String diagJson = result.verifierDiagnosticJson;
+            if (diagJson.isEmpty() && result.hasVerifierDiagnostic)
+                diagJson = juce::JSON::toString(result.verifierDiagnostic.toVar(), true);
+            const juce::String audioAuditJson = result.audioAuditJson;
+            if (diagJson.isNotEmpty() || audioAuditJson.isNotEmpty())
+            {
+                juce::Component::SafePointer<PromptPanel> safePanel(promptPanel.get());
+                juce::MessageManager::callAsync([safePanel, diagJson, audioAuditJson]() {
+                    if (safePanel != nullptr)
+                        safePanel->displayGenerationDiagnostic(diagJson, audioAuditJson);
+                });
+            }
+            if (serverConnected)
+                promptPanel->refreshRsiProposals();
+        }
         
             // Refresh the visualization panel to show the new file
             if (visualizationPanel)
@@ -4367,22 +4668,50 @@ void MainComponent::generateRequested(const juce::String& prompt)
             DBG("MainComponent: Including reference URL in generation: " << request.referenceUrl);
         }
 
-        // Apply-once per-request overrides (sent via options)
-        if (nextGenerateOverrides.isObject())
+        // Apply-once per-request overrides (sent via options) + Slice 6.5 PromptPanel duration/vocal_pocket options
         {
-            request.options = nextGenerateOverrides;
-
-            // If duration_bars provided, keep the legacy bars field aligned for this request.
-            if (auto* obj = nextGenerateOverrides.getDynamicObject())
+            juce::DynamicObject::Ptr mergedOptions = new juce::DynamicObject();
+            if (promptPanel)
             {
-                if (obj->hasProperty("duration_bars"))
-                    request.bars = (int) obj->getProperty("duration_bars");
+                const auto panelOpts = promptPanel->buildGenerationOptionsVar();
+                if (auto* panelObj = panelOpts.getDynamicObject())
+                {
+                    for (const auto& prop : panelObj->getProperties())
+                        mergedOptions->setProperty(prop.name, prop.value);
+                }
             }
 
-            // Clear after one use
-            nextGenerateOverrides = juce::var();
-            updateControlsNextOverridesUi();
+            if (nextGenerateOverrides.isObject())
+            {
+                if (auto* obj = nextGenerateOverrides.getDynamicObject())
+                {
+                    for (const auto& prop : obj->getProperties())
+                        mergedOptions->setProperty(prop.name, prop.value);
+
+                    // If duration_bars provided, keep the legacy bars field aligned for this request.
+                    if (obj->hasProperty("duration_bars"))
+                        request.bars = (int) obj->getProperty("duration_bars");
+                }
+
+                // Clear after one use
+                nextGenerateOverrides = juce::var();
+                updateControlsNextOverridesUi();
+            }
+
+            if (mergedOptions->hasProperty("duration_seconds"))
+                request.durationSeconds = (double) mergedOptions->getProperty("duration_seconds");
+            if (mergedOptions->hasProperty("explicit_duration"))
+                request.explicitDuration = (bool) mergedOptions->getProperty("explicit_duration");
+            if (mergedOptions->hasProperty("vocal_pocket"))
+                request.vocalPocket = (bool) mergedOptions->getProperty("vocal_pocket");
+
+            if (!mergedOptions->getProperties().isEmpty())
+                request.options = juce::var(mergedOptions.get());
         }
+
+        // Slice 6.5: Forward active Role-Slot Genre Mix recipe if configured in GenreSelector
+        if (genreSelector && genreSelector->hasActiveGenreMix())
+            request.genreMixJson = genreSelector->getActiveGenreMixJson();
         
         // Collect instrument paths from loaded tracks
         auto& projectState = appState.getProjectState();
@@ -5516,6 +5845,18 @@ void MainComponent::onInstrumentsLoaded(const juce::String& json)
             : "Instrument library loaded (" + juce::String((int)libraryDropdownItems.size()) + " track dropdown choices)";
         repaint();
     }
+}
+
+void MainComponent::onGenresReceived(const juce::String& json)
+{
+    if (json.trim().isEmpty())
+        return;
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, json]() {
+        if (safeThis != nullptr && safeThis->genreSelector != nullptr)
+            safeThis->genreSelector->loadFromJSON(json);
+    });
 }
 
 void MainComponent::requestLibraryInstruments()

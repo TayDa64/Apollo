@@ -10,6 +10,7 @@
 
 #include "AgentSettingsDialog.h"
 #include "../Theme/ColourScheme.h"
+#include "../../Communication/AgentBridgeClient.h"
 #include <cmath>
 #include <memory>
 #include <unordered_map>
@@ -145,7 +146,7 @@ public:
     static constexpr int64_t kLoginTimeoutMs = 15000;
 
     explicit ProvidersAuthTab(AgentSettingsContent& p)
-        : owner(p), modelStorageCard(*this, p)
+        : owner(p), modelStorageCard(*this, p), rsiLocalModelsCard(*this, p)
     {
         viewport.setViewedComponent(&listContainer, false);
         viewport.setScrollBarsShown(true, false);
@@ -156,6 +157,12 @@ public:
         modelStorageHeader.setColour(juce::Label::textColourId, AppColours::accent);
         listContainer.addAndMakeVisible(modelStorageHeader);
         listContainer.addAndMakeVisible(modelStorageCard);
+
+        rsiLocalModelsHeader.setText("RSI & Local Models (Fast-Loop, Opt-In Distillation & Checkpoint Registry)", juce::dontSendNotification);
+        rsiLocalModelsHeader.setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
+        rsiLocalModelsHeader.setColour(juce::Label::textColourId, AppColours::accent);
+        listContainer.addAndMakeVisible(rsiLocalModelsHeader);
+        listContainer.addAndMakeVisible(rsiLocalModelsCard);
 
         // --- Add BYOK / Remote Model Instance form ---
         addByokLabel.setText("Add BYOK / Remote Model Instance", juce::dontSendNotification);
@@ -318,6 +325,31 @@ public:
         modelStorageCard.saveModelStorage();
     }
 
+    int getRsiFastLocalBestOfN() const { return rsiLocalModelsCard.getBestOfN(); }
+    bool getRsiFastFrontierHardGateOnly() const { return rsiLocalModelsCard.getHardGateOnly(); }
+    double getRsiDailyUsdCap() const { return rsiLocalModelsCard.getDailyUsdCap(); }
+    int getRsiDailyTokenCap() const { return rsiLocalModelsCard.getDailyTokenCap(); }
+    bool getRsiFrontierDistillOptIn() const { return rsiLocalModelsCard.getDistillOptIn(); }
+    bool isRsiDistillProviderAllowed(const juce::String& providerId) const { return rsiLocalModelsCard.isProviderAllowed(providerId); }
+    juce::StringArray getRsiDistillProviderIds() const { return rsiLocalModelsCard.getProviderIds(); }
+    juce::String getRsiModelRegistryActiveVersion() const { return rsiLocalModelsCard.getActiveVersion(); }
+    juce::String getRsiModelRegistryPreviousVersion() const { return rsiLocalModelsCard.getPreviousStableVersion(); }
+    double getRsiModelRegistryRollingFailureRate() const { return rsiLocalModelsCard.getRollingFailureRate(); }
+    juce::String getRsiModelRegistryStatusText() const { return rsiLocalModelsCard.getRegistryStatusText(); }
+    void setRsiDistillOptInForTesting(bool optIn) { rsiLocalModelsCard.setDistillOptInForTesting(optIn); }
+    bool setRsiDistillProviderAllowedForTesting(const juce::String& providerId, bool allowed)
+    {
+        return rsiLocalModelsCard.setProviderAllowedForTesting(providerId, allowed);
+    }
+    void setRsiFastLoopInputsForTesting(int bestOfN, bool hardGateOnly, double dailyUsdCap, int dailyTokenCap)
+    {
+        rsiLocalModelsCard.setFastLoopInputsForTesting(bestOfN, hardGateOnly, dailyUsdCap, dailyTokenCap);
+    }
+    void triggerSaveRsiSettingsForTesting() { rsiLocalModelsCard.saveRsiSettings(); }
+    void triggerRsiRollbackForTesting(const juce::String& reason) { rsiLocalModelsCard.triggerRollback(reason); }
+    void triggerRsiExportDistillBundleForTesting(const juce::String& outputDir) { rsiLocalModelsCard.triggerExportBundle(outputDir); }
+    void updateRsiModelStatusFromVar(const juce::var& statusVar) { rsiLocalModelsCard.updateModelStatusFromVar(statusVar); }
+
     void updateSettingsFromJson(const juce::var& parsed)
     {
         for (auto* c : rows)
@@ -458,6 +490,12 @@ public:
 
         if (obj->hasProperty("model_storage"))
             modelStorageCard.updateFromJson(obj->getProperty("model_storage"));
+        if (obj->hasProperty("rsi"))
+            rsiLocalModelsCard.updateFromRsiSettingsJson(obj->getProperty("rsi"));
+        if (obj->hasProperty("rsi_model_status"))
+            rsiLocalModelsCard.updateModelStatusFromVar(obj->getProperty("rsi_model_status"));
+        else if (obj->hasProperty("model_registry"))
+            rsiLocalModelsCard.updateModelStatusFromVar(obj->getProperty("model_registry"));
 
         resized();
     }
@@ -682,7 +720,14 @@ public:
 
         const int storageCardH = modelStorageCard.getPreferredHeight();
         modelStorageCard.setBounds(4, y, rowW - 8, storageCardH);
-        y += storageCardH + 6;
+        y += storageCardH + 10;
+
+        rsiLocalModelsHeader.setBounds(4, y, rowW - 8, 22);
+        y += 26;
+
+        const int rsiCardH = rsiLocalModelsCard.getPreferredHeight();
+        rsiLocalModelsCard.setBounds(4, y, rowW - 8, rsiCardH);
+        y += rsiCardH + 6;
 
         listContainer.setBounds(0, 0, rowW, juce::jmax(viewport.getHeight(), y + 6));
     }
@@ -1505,6 +1550,516 @@ private:
         juce::Label discoveredModelsLabel;
     };
 
+    class RsiLocalModelsCard : public juce::Component
+    {
+    public:
+        RsiLocalModelsCard(ProvidersAuthTab& tabParent, AgentSettingsContent& contentOwner)
+            : tab(tabParent), owner(contentOwner)
+        {
+            bestOfNLabel.setText("Local Best-of-N:", juce::dontSendNotification);
+            bestOfNLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            bestOfNLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(bestOfNLabel);
+
+            bestOfNCombo.addItem("1", 1);
+            bestOfNCombo.addItem("2 (Default)", 2);
+            bestOfNCombo.addItem("3", 3);
+            bestOfNCombo.addItem("4", 4);
+            bestOfNCombo.setSelectedId(2, juce::dontSendNotification);
+            addAndMakeVisible(bestOfNCombo);
+
+            hardGateOnlyToggle.setButtonText("Frontier Hard-Gate Repair Only");
+            hardGateOnlyToggle.setToggleState(true, juce::dontSendNotification);
+            hardGateOnlyToggle.setColour(juce::ToggleButton::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(hardGateOnlyToggle);
+
+            usdCapLabel.setText("Daily USD Cap ($):", juce::dontSendNotification);
+            usdCapLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
+            usdCapLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(usdCapLabel);
+
+            styleEditor(usdCapInput, "2.00");
+            usdCapInput.setText("2.00", juce::dontSendNotification);
+            addAndMakeVisible(usdCapInput);
+
+            tokenCapLabel.setText("Daily Token Cap:", juce::dontSendNotification);
+            tokenCapLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
+            tokenCapLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(tokenCapLabel);
+
+            styleEditor(tokenCapInput, "250000");
+            tokenCapInput.setText("250000", juce::dontSendNotification);
+            addAndMakeVisible(tokenCapInput);
+
+            styleButton(saveRsiBtn, true);
+            saveRsiBtn.onClick = [this]() { saveRsiSettings(); };
+            addAndMakeVisible(saveRsiBtn);
+
+            // Strictly opt-in frontier distillation toggle (OFF by default, local-only)
+            distillOptInToggle.setButtonText(
+                "Opt-In Frontier Distillation (OFF by default - local-only unless enabled)");
+            distillOptInToggle.setToggleState(false, juce::dontSendNotification);
+            distillOptInToggle.setColour(juce::ToggleButton::textColourId, AppColours::textPrimary);
+            distillOptInToggle.onClick = [this]() { dispatchDistillOptInChange(); };
+            addAndMakeVisible(distillOptInToggle);
+
+            allowlistHeaderLabel.setText("Per-Provider ToS Allowlist (all OFF by default):", juce::dontSendNotification);
+            allowlistHeaderLabel.setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
+            allowlistHeaderLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            addAndMakeVisible(allowlistHeaderLabel);
+
+            const char* kProviders[] = {
+                "claude_acp",
+                "codex_acp",
+                "gemini_acp",
+                "antigravity_acp",
+                "anthropic_api",
+                "openai_api",
+                "gemini_api"
+            };
+            for (const char* pid : kProviders)
+            {
+                auto* tb = allowlistToggles.add(new juce::ToggleButton(pid));
+                tb->setToggleState(false, juce::dontSendNotification);
+                tb->setColour(juce::ToggleButton::textColourId, AppColours::textPrimary);
+                tb->onClick = [this]() { dispatchDistillOptInChange(); };
+                addAndMakeVisible(tb);
+                allowlistProviderIds.add(pid);
+            }
+
+            registryStatusLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            registryStatusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            registryStatusLabel.setJustificationType(juce::Justification::centredLeft);
+            addAndMakeVisible(registryStatusLabel);
+
+            styleButton(refreshStatusBtn, false);
+            refreshStatusBtn.onClick = [this]() { triggerRefreshModelStatus(); };
+            addAndMakeVisible(refreshStatusBtn);
+
+            styleButton(rollbackBtn, false);
+            rollbackBtn.onClick = [this]() { triggerRollback("manual"); };
+            addAndMakeVisible(rollbackBtn);
+
+            styleButton(exportBundleBtn, false);
+            exportBundleBtn.onClick = [this]() { triggerExportBundle({}); };
+            addAndMakeVisible(exportBundleBtn);
+
+            refreshRegistryStatusLabel();
+        }
+
+        void updateFromRsiSettingsJson(const juce::var& rsiVar)
+        {
+            auto* obj = rsiVar.getDynamicObject();
+            if (!obj)
+                return;
+
+            if (obj->hasProperty("rsi_fast_local_best_of_n"))
+            {
+                const int n = juce::jlimit(1, 4, (int)obj->getProperty("rsi_fast_local_best_of_n"));
+                bestOfNCombo.setSelectedId(n, juce::dontSendNotification);
+            }
+            if (obj->hasProperty("rsi_fast_frontier_hard_gate_only"))
+            {
+                hardGateOnlyToggle.setToggleState(
+                    (bool)obj->getProperty("rsi_fast_frontier_hard_gate_only"),
+                    juce::dontSendNotification);
+            }
+            if (obj->hasProperty("rsi_daily_usd_cap"))
+            {
+                const double usd = juce::jlimit(0.0, 1000.0, (double)obj->getProperty("rsi_daily_usd_cap"));
+                usdCapInput.setText(juce::String(usd, 2), juce::dontSendNotification);
+            }
+            if (obj->hasProperty("rsi_daily_token_cap"))
+            {
+                const int tok = juce::jlimit(0, 100000000, (int)obj->getProperty("rsi_daily_token_cap"));
+                tokenCapInput.setText(juce::String(tok), juce::dontSendNotification);
+            }
+            if (obj->hasProperty("rsi_frontier_distill_opt_in"))
+            {
+                distillOptInToggle.setToggleState(
+                    (bool)obj->getProperty("rsi_frontier_distill_opt_in"),
+                    juce::dontSendNotification);
+            }
+            if (auto* allowObj = obj->getProperty("rsi_distill_provider_allowlist").getDynamicObject())
+            {
+                for (int i = 0; i < allowlistProviderIds.size(); ++i)
+                {
+                    const auto pid = allowlistProviderIds[i];
+                    const bool allowed = allowObj->hasProperty(pid) ? (bool)allowObj->getProperty(pid) : false;
+                    allowlistToggles[i]->setToggleState(allowed, juce::dontSendNotification);
+                }
+            }
+        }
+
+        void updateModelStatusFromVar(const juce::var& statusVar)
+        {
+            juce::var target = statusVar;
+            if (auto* env = statusVar.getDynamicObject())
+            {
+                if (env->hasProperty("result") && env->getProperty("result").isObject())
+                    target = env->getProperty("result");
+            }
+
+            auto* obj = target.getDynamicObject();
+            if (!obj)
+                return;
+
+            auto readStr = [obj](const char* key, const juce::String& fallback) -> juce::String {
+                if (!obj->hasProperty(key))
+                    return fallback;
+                const auto v = obj->getProperty(key);
+                if (v.isVoid() || v.isUndefined())
+                    return fallback;
+                const auto s = v.toString().trim();
+                return s.isNotEmpty() ? s : fallback;
+            };
+
+            if (obj->hasProperty("active_version"))
+                activeVersion = readStr("active_version", "none");
+            if (obj->hasProperty("previous_stable_version"))
+                previousStableVersion = readStr("previous_stable_version", "none");
+
+            if (obj->hasProperty("rolling_failure_rate"))
+                rollingFailureRate = juce::jlimit(0.0, 1.0, (double)obj->getProperty("rolling_failure_rate"));
+
+            if (auto* wd = obj->getProperty("watchdog").getDynamicObject())
+            {
+                if (wd->hasProperty("rolling_failure_rate"))
+                    rollingFailureRate = juce::jlimit(0.0, 1.0, (double)wd->getProperty("rolling_failure_rate"));
+                if (wd->hasProperty("turns_recorded"))
+                    turnsRecorded = juce::jmax(0, (int)wd->getProperty("turns_recorded"));
+                if (wd->hasProperty("window_size"))
+                    windowSize = juce::jmax(1, (int)wd->getProperty("window_size"));
+                if (wd->hasProperty("failures_in_window"))
+                    failuresInWindow = juce::jmax(0, (int)wd->getProperty("failures_in_window"));
+            }
+
+            refreshRegistryStatusLabel();
+        }
+
+        juce::var buildProviderAllowlistVar() const
+        {
+            juce::DynamicObject::Ptr allowObj = new juce::DynamicObject();
+            for (int i = 0; i < allowlistProviderIds.size(); ++i)
+                allowObj->setProperty(allowlistProviderIds[i], allowlistToggles[i]->getToggleState());
+            return juce::var(allowObj.get());
+        }
+
+        void saveRsiSettings()
+        {
+            juce::DynamicObject::Ptr rsiObj = new juce::DynamicObject();
+            rsiObj->setProperty("rsi_fast_local_best_of_n", getBestOfN());
+            rsiObj->setProperty("rsi_fast_frontier_hard_gate_only", getHardGateOnly());
+            rsiObj->setProperty("rsi_daily_usd_cap", getDailyUsdCap());
+            rsiObj->setProperty("rsi_daily_token_cap", getDailyTokenCap());
+            rsiObj->setProperty("rsi_frontier_distill_opt_in", getDistillOptIn());
+            rsiObj->setProperty("rsi_distill_provider_allowlist", buildProviderAllowlistVar());
+
+            juce::DynamicObject::Ptr patch = new juce::DynamicObject();
+            patch->setProperty("rsi", juce::var(rsiObj.get()));
+
+            if (owner.onUpdateSettings)
+                owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
+
+            dispatchDistillOptInChange();
+            tab.setFeedbackMessage("Saved RSI fast-loop & distillation settings.", AppColours::success);
+        }
+
+        void dispatchDistillOptInChange()
+        {
+            const bool optIn = getDistillOptIn();
+            const juce::var allowlist = buildProviderAllowlistVar();
+
+            if (owner.onSetRsiDistillOptIn)
+                owner.onSetRsiDistillOptIn(optIn, allowlist);
+
+            if (auto* client = owner.getAgentBridgeClient())
+            {
+                juce::Component::SafePointer<RsiLocalModelsCard> safeThis(this);
+                client->setRsiDistillOptIn(optIn, allowlist, false,
+                    [safeThis](const AgentBridgeClient::RpcResponse& resp)
+                    {
+                        if (safeThis == nullptr)
+                            return;
+                        if (resp.ok)
+                        {
+                            safeThis->tab.setFeedbackMessage(
+                                safeThis->getDistillOptIn()
+                                    ? "Frontier distillation opt-in enabled (per-provider ToS allowlist applied)."
+                                    : "Frontier distillation disabled (local-only mode).",
+                                AppColours::success);
+                        }
+                        else
+                        {
+                            safeThis->tab.setFeedbackMessage(
+                                "Distillation opt-in RPC error: " + resp.errorMessage,
+                                AppColours::warning);
+                        }
+                    });
+            }
+        }
+
+        void triggerRefreshModelStatus()
+        {
+            if (owner.onRefreshRsiModelStatus)
+                owner.onRefreshRsiModelStatus();
+
+            if (auto* client = owner.getAgentBridgeClient())
+            {
+                juce::Component::SafePointer<RsiLocalModelsCard> safeThis(this);
+                client->getRsiModelStatus({},
+                    [safeThis](const AgentBridgeClient::RpcResponse& resp)
+                    {
+                        if (safeThis == nullptr)
+                            return;
+                        if (resp.ok)
+                        {
+                            safeThis->updateModelStatusFromVar(resp.result);
+                            safeThis->tab.setFeedbackMessage(
+                                "Refreshed local GGUF model registry status.",
+                                AppColours::success);
+                        }
+                        else
+                        {
+                            safeThis->tab.setFeedbackMessage(
+                                "Model registry status error: " + resp.errorMessage,
+                                AppColours::warning);
+                        }
+                    });
+            }
+        }
+
+        void triggerRollback(const juce::String& reason)
+        {
+            const auto effectiveReason = reason.isNotEmpty() ? reason : juce::String("manual");
+            if (owner.onRollbackRsiCheckpoint)
+                owner.onRollbackRsiCheckpoint(effectiveReason);
+
+            if (auto* client = owner.getAgentBridgeClient())
+            {
+                juce::Component::SafePointer<RsiLocalModelsCard> safeThis(this);
+                client->rollbackRsiCheckpoint(effectiveReason, {},
+                    [safeThis](const AgentBridgeClient::RpcResponse& resp)
+                    {
+                        if (safeThis == nullptr)
+                            return;
+                        if (resp.ok)
+                        {
+                            safeThis->updateModelStatusFromVar(resp.result);
+                            safeThis->tab.setFeedbackMessage(
+                                "Rolled back local GGUF model checkpoint.",
+                                AppColours::success);
+                        }
+                        else
+                        {
+                            safeThis->tab.setFeedbackMessage(
+                                "Model rollback error: " + resp.errorMessage,
+                                AppColours::warning);
+                        }
+                    });
+            }
+        }
+
+        void triggerExportBundle(const juce::String& outputDir)
+        {
+            if (owner.onExportRsiDistillBundle)
+                owner.onExportRsiDistillBundle(outputDir);
+
+            if (auto* client = owner.getAgentBridgeClient())
+            {
+                juce::Component::SafePointer<RsiLocalModelsCard> safeThis(this);
+                client->exportRsiDistillBundle(outputDir, "filter", {},
+                    [safeThis](const AgentBridgeClient::RpcResponse& resp)
+                    {
+                        if (safeThis == nullptr)
+                            return;
+                        if (resp.ok)
+                        {
+                            juce::String outPath;
+                            if (auto* resObj = resp.result.getDynamicObject())
+                                outPath = resObj->getProperty("output_dir").toString();
+                            safeThis->tab.setFeedbackMessage(
+                                outPath.isNotEmpty()
+                                    ? ("Exported distillation bundle -> " + outPath)
+                                    : "Exported distillation bundle.",
+                                AppColours::success);
+                        }
+                        else
+                        {
+                            safeThis->tab.setFeedbackMessage(
+                                "Bundle export error: " + resp.errorMessage,
+                                AppColours::warning);
+                        }
+                    });
+            }
+        }
+
+        int getBestOfN() const { return juce::jlimit(1, 4, bestOfNCombo.getSelectedId()); }
+        bool getHardGateOnly() const { return hardGateOnlyToggle.getToggleState(); }
+
+        double getDailyUsdCap() const
+        {
+            const double val = usdCapInput.getText().trim().getDoubleValue();
+            return juce::jlimit(0.0, 1000.0, val);
+        }
+
+        int getDailyTokenCap() const
+        {
+            const int val = tokenCapInput.getText().trim().getIntValue();
+            return juce::jlimit(0, 100000000, val);
+        }
+
+        bool getDistillOptIn() const { return distillOptInToggle.getToggleState(); }
+
+        bool isProviderAllowed(const juce::String& providerId) const
+        {
+            const int idx = allowlistProviderIds.indexOf(providerId);
+            if (idx >= 0 && idx < allowlistToggles.size())
+                return allowlistToggles[idx]->getToggleState();
+            return false;
+        }
+
+        juce::StringArray getProviderIds() const { return allowlistProviderIds; }
+        juce::String getActiveVersion() const { return activeVersion; }
+        juce::String getPreviousStableVersion() const { return previousStableVersion; }
+        double getRollingFailureRate() const { return rollingFailureRate; }
+        juce::String getRegistryStatusText() const { return registryStatusLabel.getText(); }
+
+        void setDistillOptInForTesting(bool optIn)
+        {
+            distillOptInToggle.setToggleState(optIn, juce::dontSendNotification);
+            dispatchDistillOptInChange();
+        }
+
+        bool setProviderAllowedForTesting(const juce::String& providerId, bool allowed)
+        {
+            const int idx = allowlistProviderIds.indexOf(providerId);
+            if (idx < 0 || idx >= allowlistToggles.size())
+                return false;
+            allowlistToggles[idx]->setToggleState(allowed, juce::dontSendNotification);
+            dispatchDistillOptInChange();
+            return true;
+        }
+
+        void setFastLoopInputsForTesting(int bestOfN, bool hardGateOnly, double dailyUsdCap, int dailyTokenCap)
+        {
+            bestOfNCombo.setSelectedId(juce::jlimit(1, 4, bestOfN), juce::dontSendNotification);
+            hardGateOnlyToggle.setToggleState(hardGateOnly, juce::dontSendNotification);
+            usdCapInput.setText(juce::String(juce::jlimit(0.0, 1000.0, dailyUsdCap), 2), juce::dontSendNotification);
+            tokenCapInput.setText(juce::String(juce::jlimit(0, 100000000, dailyTokenCap)), juce::dontSendNotification);
+        }
+
+        int getPreferredHeight() const { return 238; }
+
+        void paint(juce::Graphics& g) override
+        {
+            auto bounds = getLocalBounds().toFloat();
+            g.setColour(AppColours::surface.brighter(0.04f));
+            g.fillRoundedRectangle(bounds, 5.0f);
+            g.setColour(AppColours::border.withAlpha(0.7f));
+            g.drawRoundedRectangle(bounds.reduced(0.5f), 5.0f, 1.0f);
+        }
+
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced(8, 8);
+
+            // Row 1: Local Best-of-N + Hard-Gate Only toggle
+            auto row1 = r.removeFromTop(24);
+            bestOfNLabel.setBounds(row1.removeFromLeft(102));
+            row1.removeFromLeft(4);
+            bestOfNCombo.setBounds(row1.removeFromLeft(100));
+            row1.removeFromLeft(12);
+            hardGateOnlyToggle.setBounds(row1);
+            r.removeFromTop(6);
+
+            // Row 2: Daily USD Cap + Daily Token Cap + Save RSI Settings
+            auto row2 = r.removeFromTop(24);
+            usdCapLabel.setBounds(row2.removeFromLeft(110));
+            row2.removeFromLeft(4);
+            usdCapInput.setBounds(row2.removeFromLeft(72));
+            row2.removeFromLeft(10);
+            tokenCapLabel.setBounds(row2.removeFromLeft(98));
+            row2.removeFromLeft(4);
+            saveRsiBtn.setBounds(row2.removeFromRight(124));
+            row2.removeFromRight(8);
+            tokenCapInput.setBounds(row2);
+            r.removeFromTop(8);
+
+            // Row 3: Strictly Opt-In Frontier Distillation toggle
+            distillOptInToggle.setBounds(r.removeFromTop(24));
+            r.removeFromTop(4);
+
+            // Row 4: Per-Provider ToS Allowlist header + 2 compact rows of checkboxes
+            allowlistHeaderLabel.setBounds(r.removeFromTop(16));
+            r.removeFromTop(2);
+
+            auto allowRow1 = r.removeFromTop(22);
+            const int colW1 = juce::jmax(90, allowRow1.getWidth() / 4);
+            for (int i = 0; i < 4 && i < allowlistToggles.size(); ++i)
+                allowlistToggles[i]->setBounds(allowRow1.removeFromLeft(colW1));
+
+            auto allowRow2 = r.removeFromTop(22);
+            const int colW2 = juce::jmax(90, allowRow2.getWidth() / 4);
+            for (int i = 4; i < allowlistToggles.size(); ++i)
+                allowlistToggles[i]->setBounds(allowRow2.removeFromLeft(colW2));
+            r.removeFromTop(8);
+
+            // Row 5: Local GGUF Model Registry Status readout
+            registryStatusLabel.setBounds(r.removeFromTop(20));
+            r.removeFromTop(6);
+
+            // Row 6: Registry actions (Refresh Status, 1-Click Rollback, Export Distillation Bundle)
+            auto btnRow = r.removeFromTop(24);
+            refreshStatusBtn.setBounds(btnRow.removeFromLeft(104));
+            btnRow.removeFromLeft(8);
+            rollbackBtn.setBounds(btnRow.removeFromLeft(126));
+            btnRow.removeFromLeft(8);
+            exportBundleBtn.setBounds(btnRow.removeFromLeft(176));
+        }
+
+    private:
+        void refreshRegistryStatusLabel()
+        {
+            const juce::String failPct = juce::String(rollingFailureRate * 100.0, 1);
+            juce::String txt = "Model Registry | Active: " + activeVersion
+                             + " | Prev Stable: " + previousStableVersion
+                             + " | Rolling " + juce::String(windowSize) + "-Turn Fail: " + failPct + "%";
+            if (turnsRecorded > 0)
+                txt << " (" << failuresInWindow << "/" << turnsRecorded << ")";
+            registryStatusLabel.setText(txt, juce::dontSendNotification);
+        }
+
+        ProvidersAuthTab& tab;
+        AgentSettingsContent& owner;
+
+        juce::Label bestOfNLabel;
+        juce::ComboBox bestOfNCombo;
+        juce::ToggleButton hardGateOnlyToggle;
+        juce::Label usdCapLabel;
+        juce::TextEditor usdCapInput;
+        juce::Label tokenCapLabel;
+        juce::TextEditor tokenCapInput;
+        juce::TextButton saveRsiBtn { "Save RSI Settings" };
+
+        juce::ToggleButton distillOptInToggle;
+        juce::Label allowlistHeaderLabel;
+        juce::StringArray allowlistProviderIds;
+        juce::OwnedArray<juce::ToggleButton> allowlistToggles;
+
+        juce::String activeVersion = "none";
+        juce::String previousStableVersion = "none";
+        double rollingFailureRate = 0.0;
+        int turnsRecorded = 0;
+        int failuresInWindow = 0;
+        int windowSize = 25;
+
+        juce::Label registryStatusLabel;
+        juce::TextButton refreshStatusBtn { "Refresh Status" };
+        juce::TextButton rollbackBtn { "1-Click Rollback" };
+        juce::TextButton exportBundleBtn { "Export Distillation Bundle" };
+    };
+
     juce::String getSelectedByokPresetKey() const
     {
         switch (byokPresetCombo.getSelectedId())
@@ -1708,6 +2263,8 @@ private:
     std::vector<int> rowHeights;
     juce::Label modelStorageHeader;
     ModelStorageCard modelStorageCard;
+    juce::Label rsiLocalModelsHeader;
+    RsiLocalModelsCard rsiLocalModelsCard;
     std::unordered_map<std::string, ByokProviderRow*> byokRowLookup;
     std::unordered_map<std::string, AcpProviderRow*> acpRowLookup;
     std::unordered_map<std::string, juce::String> cachedAuthMethodIds;
@@ -2569,6 +3126,106 @@ void AgentSettingsContent::triggerSaveModelStorageForTesting()
 {
     if (providersAuthTab != nullptr)
         providersAuthTab->triggerSaveModelStorageForTesting();
+}
+
+int AgentSettingsContent::getRsiFastLocalBestOfN() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getRsiFastLocalBestOfN() : 2;
+}
+
+bool AgentSettingsContent::getRsiFastFrontierHardGateOnly() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getRsiFastFrontierHardGateOnly() : true;
+}
+
+double AgentSettingsContent::getRsiDailyUsdCap() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getRsiDailyUsdCap() : 2.0;
+}
+
+int AgentSettingsContent::getRsiDailyTokenCap() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getRsiDailyTokenCap() : 250000;
+}
+
+bool AgentSettingsContent::getRsiFrontierDistillOptIn() const
+{
+    return providersAuthTab != nullptr && providersAuthTab->getRsiFrontierDistillOptIn();
+}
+
+bool AgentSettingsContent::isRsiDistillProviderAllowed(const juce::String& providerId) const
+{
+    return providersAuthTab != nullptr && providersAuthTab->isRsiDistillProviderAllowed(providerId);
+}
+
+juce::StringArray AgentSettingsContent::getRsiDistillProviderIds() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getRsiDistillProviderIds() : juce::StringArray{};
+}
+
+juce::String AgentSettingsContent::getRsiModelRegistryActiveVersion() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getRsiModelRegistryActiveVersion() : juce::String("none");
+}
+
+juce::String AgentSettingsContent::getRsiModelRegistryPreviousVersion() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getRsiModelRegistryPreviousVersion() : juce::String("none");
+}
+
+double AgentSettingsContent::getRsiModelRegistryRollingFailureRate() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getRsiModelRegistryRollingFailureRate() : 0.0;
+}
+
+juce::String AgentSettingsContent::getRsiModelRegistryStatusText() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getRsiModelRegistryStatusText() : juce::String();
+}
+
+void AgentSettingsContent::setRsiDistillOptInForTesting(bool optIn)
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->setRsiDistillOptInForTesting(optIn);
+}
+
+bool AgentSettingsContent::setRsiDistillProviderAllowedForTesting(const juce::String& providerId, bool allowed)
+{
+    return providersAuthTab != nullptr && providersAuthTab->setRsiDistillProviderAllowedForTesting(providerId, allowed);
+}
+
+void AgentSettingsContent::setRsiFastLoopInputsForTesting(int bestOfN,
+                                                           bool hardGateOnly,
+                                                           double dailyUsdCap,
+                                                           int dailyTokenCap)
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->setRsiFastLoopInputsForTesting(bestOfN, hardGateOnly, dailyUsdCap, dailyTokenCap);
+}
+
+void AgentSettingsContent::triggerSaveRsiSettingsForTesting()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerSaveRsiSettingsForTesting();
+}
+
+void AgentSettingsContent::triggerRsiRollbackForTesting(const juce::String& reason)
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerRsiRollbackForTesting(reason);
+}
+
+void AgentSettingsContent::triggerRsiExportDistillBundleForTesting(const juce::String& outputDir)
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerRsiExportDistillBundleForTesting(outputDir);
+}
+
+void AgentSettingsContent::updateRsiModelStatusJson(const juce::String& json)
+{
+    auto parsed = juce::JSON::parse(json);
+    if (parsed.isObject() && providersAuthTab != nullptr)
+        providersAuthTab->updateRsiModelStatusFromVar(parsed);
 }
 
 void AgentSettingsContent::updateSettingsJson(const juce::String& json)

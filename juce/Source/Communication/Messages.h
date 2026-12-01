@@ -35,6 +35,7 @@ struct GenerationRequest
     double durationSeconds = 0.0;   // Optional requested song duration in seconds (> 0 to emit)
     bool explicitDuration = false;  // True when user/prompt explicitly chose duration/bars
     bool vocalPocket = false;       // Optional vocal-ready pocket carving mode
+    juce::String genreMixJson;      // Optional serialized GenreMixRecipeV1 JSON object
     int numTakes = 1;               // Number of takes per track (1 = disabled)
     juce::String key;               // Empty = auto-detect
     juce::String mode;              // Optional scale mode (e.g., "minor", "major", "dorian")
@@ -95,7 +96,18 @@ struct GenerationRequest
             if (parsedPlan.isObject())
                 obj->setProperty("score_plan", parsedPlan);
         }
-        if (durationSeconds > 0.0 || explicitDuration || vocalPocket)
+        juce::var parsedGenreMix;
+        bool hasValidGenreMix = false;
+        if (genreMixJson.isNotEmpty())
+        {
+            parsedGenreMix = juce::JSON::parse(genreMixJson);
+            if (parsedGenreMix.isObject())
+            {
+                hasValidGenreMix = true;
+                obj->setProperty("genre_mix", parsedGenreMix);
+            }
+        }
+        if (durationSeconds > 0.0 || explicitDuration || vocalPocket || hasValidGenreMix)
         {
             juce::DynamicObject::Ptr mergedOptions = new juce::DynamicObject();
             if (auto* existingOpts = options.getDynamicObject())
@@ -109,6 +121,8 @@ struct GenerationRequest
                 mergedOptions->setProperty("explicit_duration", true);
             if (vocalPocket)
                 mergedOptions->setProperty("vocal_pocket", true);
+            if (hasValidGenreMix)
+                mergedOptions->setProperty("genre_mix", parsedGenreMix);
             obj->setProperty("options", juce::var(mergedOptions.get()));
         }
         else if (options.isObject() || options.isArray())
@@ -233,9 +247,11 @@ struct GenerationResult
     // Additive InstrumentPatch metadata (bounded preview/default-synth subset source)
     juce::var instrumentPatches;
 
-    // Additive Slice 5A verifier diagnostic payload (optional, SCHEMA_VERSION = 1 compatible)
+    // Additive Slice 5A/6.5 verifier diagnostic & audio audit payloads (optional, SCHEMA_VERSION = 1 compatible)
     bool hasVerifierDiagnostic = false;
     VerifierDiagnosticInfo verifierDiagnostic;
+    juce::String verifierDiagnosticJson;
+    juce::String audioAuditJson;
 
     // Takes (for TakeLanePanel)
     juce::String takesJson;  // JSON array of take data
@@ -316,10 +332,56 @@ struct GenerationResult
         if (auto patches = obj->getProperty("instrument_patches"); patches.isArray())
             result.instrumentPatches = patches;
 
-        if (auto diagVar = obj->getProperty("verifier_diagnostic"); diagVar.isObject())
+        auto extractVerifierDiagnostic = [&result](const juce::var& diagVar)
         {
-            result.hasVerifierDiagnostic = true;
-            result.verifierDiagnostic = VerifierDiagnosticInfo::fromVar(diagVar);
+            if (diagVar.isObject())
+            {
+                result.hasVerifierDiagnostic = true;
+                result.verifierDiagnostic = VerifierDiagnosticInfo::fromVar(diagVar);
+                result.verifierDiagnosticJson = juce::JSON::toString(diagVar, true);
+            }
+            else if (diagVar.isString())
+            {
+                const auto diagStr = diagVar.toString().trim();
+                if (diagStr.isNotEmpty())
+                {
+                    result.verifierDiagnosticJson = diagStr;
+                    auto parsedDiag = juce::JSON::parse(diagStr);
+                    if (parsedDiag.isObject())
+                    {
+                        result.hasVerifierDiagnostic = true;
+                        result.verifierDiagnostic = VerifierDiagnosticInfo::fromVar(parsedDiag);
+                    }
+                }
+            }
+        };
+
+        auto extractAudioAudit = [&result](const juce::var& auditVar)
+        {
+            if (auditVar.isObject() || auditVar.isArray())
+            {
+                result.audioAuditJson = juce::JSON::toString(auditVar, true);
+            }
+            else if (auditVar.isString())
+            {
+                const auto auditStr = auditVar.toString().trim();
+                if (auditStr.isNotEmpty())
+                    result.audioAuditJson = auditStr;
+            }
+        };
+
+        extractVerifierDiagnostic(obj->getProperty("verifier_diagnostic"));
+        extractAudioAudit(obj->getProperty("audio_audit"));
+
+        if (auto metadata = obj->getProperty("metadata"); metadata.isObject())
+        {
+            if (auto* metaObj = metadata.getDynamicObject())
+            {
+                if (result.verifierDiagnosticJson.isEmpty())
+                    extractVerifierDiagnostic(metaObj->getProperty("verifier_diagnostic"));
+                if (result.audioAuditJson.isEmpty())
+                    extractAudioAudit(metaObj->getProperty("audio_audit"));
+            }
         }
         
         // Extract takes array as JSON string for TakeLanePanel
@@ -834,6 +896,7 @@ namespace OSCAddresses
     static constexpr const char* analyze = "/analyze";
     static constexpr const char* fxChain = "/fx_chain";   // Send FX chain for render parity
     static constexpr const char* getInstruments = "/instruments";
+    static constexpr const char* genres = "/genres";
     static constexpr const char* ping = "/ping";
     static constexpr const char* shutdown = "/shutdown";
     
@@ -875,6 +938,8 @@ namespace OSCAddresses
     static constexpr const char* pong = "/pong";
     static constexpr const char* status = "/status";
     static constexpr const char* instrumentsLoaded = "/instruments_loaded";
+    static constexpr const char* genresLoaded = "/genres_loaded";
+    static constexpr const char* genresResponse = "/genres_response";
     
     // Take responses (Server -> Client)
     static constexpr const char* takesAvailable = "/takes/available";

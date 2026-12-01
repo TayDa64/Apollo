@@ -45,6 +45,7 @@ from .worker import (
     GenerationRequest,
     GenerationResult,
     TaskStatus,
+    build_genre_pack_catalog,
 )
 
 logger = logging.getLogger(__name__)
@@ -212,6 +213,7 @@ class MusicGenJSONRPCServer:
         host: str = "127.0.0.1",
         port: int = 8765,
         worker: Optional[GenerationWorker] = None,
+        agent_bridge: Optional[Any] = None,
     ) -> None:
         self.config = config or ServerConfig()
         self.host = host
@@ -229,6 +231,10 @@ class MusicGenJSONRPCServer:
             completion_callback=self._on_complete,
             error_callback=self._on_error,
         )
+
+        # Agent bridge (optional injected override; defaults to get_agent_bridge() singleton)
+        self._agent_bridge: Any = agent_bridge
+        self._agent_bridge_lock = threading.Lock()
 
         # Last session graph (returned by session_state)
         self._session_graph: Any = None
@@ -272,6 +278,7 @@ class MusicGenJSONRPCServer:
             "run_critics_midi": self._handle_run_critics_midi,
             "genre_dna_lookup": self._handle_genre_dna_lookup,
             "genre_blend": self._handle_genre_blend,
+            "genre/list_packs": self._handle_genre_list_packs,
             "session_state": self._handle_session_state,
             "midi_bridge_status": self._handle_midi_bridge_status,
             "midi_bridge_play": self._handle_midi_bridge_play,
@@ -283,6 +290,31 @@ class MusicGenJSONRPCServer:
             "record_preference": self._handle_record_preference,
             "analyze_output": self._handle_analyze_output,
         }
+
+        # Slice 5A/5B/6 additive JSON-RPC methods forwarded to AgentBridgeRegistry.handle_jsonrpc
+        for bridge_method in (
+            "rsi/record_feedback",
+            "rsi/list_proposals",
+            "rsi/generate_proposals",
+            "rsi/approve_proposal",
+            "rsi/reject_proposal",
+            "rsi/rollback_pack",
+            "rsi/model_status",
+            "rsi/promote_checkpoint",
+            "rsi/rollback_checkpoint",
+            "rsi/set_distill_opt_in",
+            "rsi/export_distill_bundle",
+            "genre/compose_mix",
+            "vocal/orchestrate_overdub",
+            "threads/save",
+            "threads/load",
+            "tools/author_score_plan",
+            "tools/verify_score_plan_and_midi",
+            "tools/regenerate_section",
+            "tools/compose_genre_mix",
+            "tools/orchestrate_vocal_overdub",
+        ):
+            self._methods[bridge_method] = self._make_agent_bridge_handler(bridge_method)
 
         logger.info(
             "MusicGenJSONRPCServer initialised (host=%s, port=%d)",
@@ -767,11 +799,14 @@ class MusicGenJSONRPCServer:
         attempts = max(1, min(attempts, 5))
 
         duration_bars = int(params.get("duration_bars", params.get("bars", 16)))
-        duration_bars = max(1, min(duration_bars, 64))
+        duration_bars = max(1, min(duration_bars, 256))
 
         genre_hint = params.get("genre")
         raw_base_options = params.get("options")
         base_options: Dict[str, Any] = dict(raw_base_options) if isinstance(raw_base_options, dict) else {}
+        for additive_key in ("duration_seconds", "explicit_duration", "vocal_pocket", "genre_mix"):
+            if additive_key in params and additive_key not in base_options:
+                base_options[additive_key] = params[additive_key]
 
         from ..intelligence.auto_producer import auto_score_plan_v1
 
@@ -1268,9 +1303,102 @@ class MusicGenJSONRPCServer:
         ).start()
         return {"status": "shutting_down"}
 
+    # -- Slice 5A/5B/6/6.5 AgentBridge & GenrePack v1 handlers -------------
+
+    def _get_agent_bridge(self) -> Any:
+        """Return injected or singleton ``AgentBridgeRegistry``."""
+        with self._agent_bridge_lock:
+            if self._agent_bridge is None:
+                from ..agent_bridge import get_agent_bridge
+
+                self._agent_bridge = get_agent_bridge()
+            return self._agent_bridge
+
+    def _make_agent_bridge_handler(
+        self,
+        method_name: str,
+    ) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+        """Build a forwarding handler delegating to ``get_agent_bridge().handle_jsonrpc``."""
+
+        def _forward(params: Dict[str, Any]) -> Dict[str, Any]:
+            bridge = self._get_agent_bridge()
+            res = bridge.handle_jsonrpc(method_name, params)
+            if isinstance(res, dict):
+                out = dict(res)
+                out.setdefault("schema_version", SCHEMA_VERSION)
+                return out
+            return {"schema_version": SCHEMA_VERSION, "status": "ok", "result": res}
+
+        return _forward
+
+    def _handle_genre_list_packs(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Return all registered GenrePack v1 packs (29+ built-in + ``~/.apollo/genre_packs/``).
+
+        Params (all optional):
+            include_abstract (bool): Include abstract mixin packs (default False).
+            include_user_dir (bool): Include ``~/.apollo/genre_packs/`` drop-ins (default True).
+            search_dirs (list[str]): Optional custom search directories.
+            refresh (bool): Clear GenrePack cache before listing (default True).
+        """
+        include_abstract = bool(params.get("include_abstract", False))
+        include_user_dir = bool(params.get("include_user_dir", True))
+        refresh = bool(params.get("refresh", True))
+        raw_search_dirs = params.get("search_dirs")
+        search_dirs: Optional[List[str]] = None
+        if isinstance(raw_search_dirs, list) and raw_search_dirs:
+            search_dirs = [str(d) for d in raw_search_dirs if str(d or "").strip()]
+        return build_genre_pack_catalog(
+            include_abstract=include_abstract,
+            search_dirs=search_dirs,
+            include_user_dir=include_user_dir,
+            refresh_cache=refresh,
+        )
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_bool(value: Any, default: bool = False) -> bool:
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in {"1", "true", "yes", "on"}:
+                return True
+            if low in {"0", "false", "no", "off"}:
+                return False
+        return default
+
+    @staticmethod
+    def _parse_positive_float(value: Any) -> Optional[float]:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            f = float(value)
+            return f if f > 0.0 else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _parse_genre_mix(value: Any) -> Optional[Dict[str, Any]]:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                value = json.loads(text)
+            except Exception:
+                return None
+        if isinstance(value, dict) and (value.get("base_genre") or value.get("slots")):
+            return dict(value)
+        return None
 
     def _build_generation_request(
         self,
@@ -1296,7 +1424,53 @@ class MusicGenJSONRPCServer:
             if k in params and k not in options:
                 options[k] = params.get(k)
 
-        duration_bars = int(params.get("duration_bars", params.get("bars", options.get("duration_bars", options.get("bars", 8)))))
+        # Unclamped bar parsing up to 256 (0 = Auto/Prompt; default 8 when omitted)
+        raw_bars = params.get(
+            "duration_bars",
+            params.get("bars", options.get("duration_bars", options.get("bars", 8))),
+        )
+        if isinstance(raw_bars, str) and raw_bars.strip().lower() in {"", "auto", "none", "prompt"}:
+            duration_bars = 0
+        else:
+            try:
+                duration_bars = int(raw_bars)
+            except (TypeError, ValueError):
+                duration_bars = 8
+        if duration_bars > 0:
+            duration_bars = max(1, min(duration_bars, 256))
+        else:
+            duration_bars = 0
+
+        # Additive Slice 5B/6.5 duration_seconds, explicit_duration, vocal_pocket, genre_mix
+        duration_seconds = self._parse_positive_float(params.get("duration_seconds"))
+        if duration_seconds is None:
+            duration_seconds = self._parse_positive_float(options.get("duration_seconds"))
+        if duration_seconds is not None and "duration_seconds" not in options:
+            options["duration_seconds"] = duration_seconds
+
+        explicit_duration = (
+            self._parse_bool(params.get("explicit_duration"), False)
+            or self._parse_bool(options.get("explicit_duration"), False)
+            or self._parse_bool(options.get("duration_override_explicit"), False)
+        )
+        if explicit_duration and "explicit_duration" not in options:
+            options["explicit_duration"] = True
+
+        raw_vocal_pocket = params.get("vocal_pocket", options.get("vocal_pocket"))
+        if isinstance(raw_vocal_pocket, dict):
+            vocal_pocket = self._parse_bool(raw_vocal_pocket.get("enabled"), True)
+            if "vocal_pocket" not in options:
+                options["vocal_pocket"] = dict(raw_vocal_pocket)
+        else:
+            vocal_pocket = self._parse_bool(raw_vocal_pocket, False)
+            if vocal_pocket and "vocal_pocket" not in options:
+                options["vocal_pocket"] = True
+
+        genre_mix = self._parse_genre_mix(params.get("genre_mix"))
+        if genre_mix is None:
+            genre_mix = self._parse_genre_mix(options.get("genre_mix"))
+        if genre_mix is not None and "genre_mix" not in options:
+            options["genre_mix"] = dict(genre_mix)
 
         return GenerationRequest(
             prompt=prompt,
@@ -1307,6 +1481,10 @@ class MusicGenJSONRPCServer:
             key=params.get("key", ""),
             mode=params.get("mode", ""),
             duration_bars=duration_bars,
+            duration_seconds=duration_seconds,
+            explicit_duration=explicit_duration,
+            vocal_pocket=vocal_pocket,
+            genre_mix=genre_mix,
             output_dir=params.get("output_dir", self.config.default_output_dir or ""),
             instruments=params.get("instruments", list(self.config.instrument_paths)),
             soundfont=params.get("soundfont", self.config.default_soundfont or ""),
@@ -1331,6 +1509,7 @@ class MusicGenJSONRPCServer:
             (self.host, self.port),
             _JSONRPCRequestHandler,
         )
+        self.port = int(self._httpd.server_address[1])
         self._httpd.daemon_threads = True
         # Attach a back-reference so the handler can reach the dispatcher
         self._httpd.rpc_server = self  # type: ignore[attr-defined]

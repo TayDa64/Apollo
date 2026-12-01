@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .config import GenerationStep, ErrorCode, SCHEMA_VERSION
 from .neural_planner import ApolloNeuralPlanner, normalize_neural_planner_mode
@@ -70,6 +70,8 @@ class GenerationRequest:
     duration_bars: int = 8
     duration_seconds: Optional[float] = None  # Optional explicit duration in seconds (Slice 5B)
     explicit_duration: bool = False  # True when user explicitly set duration_bars / duration_seconds
+    vocal_pocket: bool = False  # Optional proactive vocal-ready pocket carving (Slice 5B/6.5)
+    genre_mix: Optional[Dict[str, Any]] = None  # Optional Role-Slot GenreMixRecipeV1 dict (Slice 5B/6.5)
     output_dir: str = ""
     instruments: List[str] = field(default_factory=list)
     soundfont: str = ""
@@ -101,6 +103,8 @@ class GenerationRequest:
             "duration_bars": self.duration_bars,
             "duration_seconds": self.duration_seconds,
             "explicit_duration": self.explicit_duration,
+            "vocal_pocket": self.vocal_pocket,
+            "genre_mix": self.genre_mix,
             "output_dir": self.output_dir,
             "instruments": self.instruments,
             "render_audio": self.render_audio,
@@ -157,7 +161,7 @@ class GenerationResult:
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for OSC transmission."""
-        return {
+        payload: Dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "task_id": self.task_id,
             "request_id": self.request_id,
@@ -179,6 +183,12 @@ class GenerationResult:
             "track_programs": self.track_programs,
             "takes": self.takes,
         }
+        if isinstance(self.metadata, dict):
+            if isinstance(self.metadata.get("verifier_diagnostic"), dict):
+                payload["verifier_diagnostic"] = self.metadata["verifier_diagnostic"]
+            if isinstance(self.metadata.get("audio_audit"), dict):
+                payload["audio_audit"] = self.metadata["audio_audit"]
+        return payload
 
 
 # Type alias for progress callback
@@ -347,6 +357,439 @@ def run_post_render_audio_audit(
         return compact
     except Exception:
         return None
+
+
+# =============================================================================
+# GenrePack v1 SSOT Catalog & Role-Slot Genre Mix / Vocal Pocket Helpers
+# =============================================================================
+
+_GENRE_COLOR_MAP: Dict[str, str] = {
+    "auto": "#607D8B",
+    "trap": "#FF1744",
+    "dark_trap": "#B71C1C",
+    "trap_soul": "#E91E63",
+    "g_funk": "#9C27B0",
+    "west_coast": "#AB47BC",
+    "rnb": "#673AB7",
+    "neo_soul": "#7E57C2",
+    "lofi": "#FF9800",
+    "boom_bap": "#795548",
+    "house": "#00BCD4",
+    "drill": "#37474F",
+    "afrobeats": "#26A69A",
+    "amapiano": "#00ACC1",
+    "ethiopian_traditional": "#4CAF50",
+    "ethiopian": "#43A047",
+    "ethio_jazz": "#2E7D32",
+    "tezeta_6_8": "#66BB6A",
+    "eskista": "#8BC34A",
+    "jazz": "#FFB300",
+    "pop": "#EC407A",
+    "rock": "#FF7043",
+    "classic_rock": "#FFA726",
+    "alternative_rock": "#EF5350",
+    "grunge": "#6D4C41",
+    "punk_rock": "#FFCA28",
+    "indie_rock": "#26A69A",
+    "cinematic": "#5C6BC0",
+    "classical": "#8D6E63",
+    "ambient": "#4FC3F7",
+}
+
+_FAMILY_COLOR_FALLBACK: Dict[str, str] = {
+    "hiphop": "#FF5252",
+    "rnb_soul": "#7E57C2",
+    "electronic": "#00BCD4",
+    "afro_electronic": "#00ACC1",
+    "ethiopian": "#4CAF50",
+    "rock": "#FF7043",
+    "jazz": "#FFB300",
+    "pop": "#EC407A",
+    "orchestral": "#5C6BC0",
+}
+
+_AUTO_GENRE_ENTRY: Dict[str, Any] = {
+    "display_name": "Auto",
+    "color": "#607D8B",
+    "family": "auto",
+    "bpm_range": [60, 180],
+    "default_bpm": 100,
+    "swing": 0.0,
+    "hihat_density": "8th",
+    "hihat_rolls": False,
+    "half_time_snare": False,
+    "meter": [4, 4],
+    "aliases": [],
+    "source": "builtin",
+    "instruments": [],
+    "forbidden": [],
+}
+
+
+def _dedupe_str_list(items: Sequence[Any], limit: Optional[int] = None) -> List[str]:
+    out: List[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        s = str(raw or "").strip()
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
+def _format_legacy_genres_json_catalog() -> Dict[str, Any]:
+    """Graceful fallback to legacy ``multimodal_gen/genres.json`` if GenrePack v1 is unavailable."""
+    genres_map: Dict[str, Dict[str, Any]] = {"auto": dict(_AUTO_GENRE_ENTRY)}
+    packs_list: List[Dict[str, Any]] = []
+    legacy_path = Path(__file__).resolve().parent.parent / "genres.json"
+    if legacy_path.is_file():
+        try:
+            raw = json.loads(legacy_path.read_text(encoding="utf-8"))
+            raw_genres = raw.get("genres") if isinstance(raw, dict) else {}
+            if isinstance(raw_genres, dict):
+                for gid, gdata in raw_genres.items():
+                    if not isinstance(gdata, dict):
+                        continue
+                    raw_tempo = gdata.get("tempo")
+                    tempo: Dict[str, Any] = raw_tempo if isinstance(raw_tempo, dict) else {}
+                    raw_drums = gdata.get("drums")
+                    drums: Dict[str, Any] = raw_drums if isinstance(raw_drums, dict) else {}
+                    raw_insts = gdata.get("instruments")
+                    insts: Dict[str, Any] = raw_insts if isinstance(raw_insts, dict) else {}
+                    bpm_range_raw = tempo.get("bpm_range", [80, 140])
+                    bpm_range = (
+                        [int(bpm_range_raw[0]), int(bpm_range_raw[1])]
+                        if isinstance(bpm_range_raw, (list, tuple)) and len(bpm_range_raw) >= 2
+                        else [80, 140]
+                    )
+                    default_bpm = int(tempo.get("default_bpm", 120))
+                    swing = round(float(tempo.get("swing_amount", 0.0)), 4)
+                    hihat_density = str(drums.get("hihat_density", "8th"))
+                    hihat_rolls = bool(drums.get("hihat_rolls", False))
+                    half_time = bool(drums.get("half_time_snare", False))
+                    color = str(gdata.get("color_theme") or _GENRE_COLOR_MAP.get(gid, "#607D8B"))
+                    inst_list = _dedupe_str_list(insts.get("default_set") or insts.get("mandatory") or [], limit=8)
+                    forb_list = _dedupe_str_list(insts.get("forbidden") or [], limit=8)
+                    entry: Dict[str, Any] = {
+                        "display_name": str(gdata.get("display_name") or gid),
+                        "color": color,
+                        "family": "legacy",
+                        "bpm_range": bpm_range,
+                        "default_bpm": default_bpm,
+                        "swing": swing,
+                        "hihat_density": hihat_density,
+                        "hihat_rolls": hihat_rolls,
+                        "half_time_snare": half_time,
+                        "meter": [4, 4],
+                        "aliases": [],
+                        "source": "legacy_genres_json",
+                        "instruments": inst_list,
+                        "forbidden": forb_list,
+                    }
+                    genres_map[gid] = entry
+                    packs_list.append({"id": gid, "version": "1.0.0", **entry})
+        except Exception:
+            pass
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "status": "ok",
+        "source": "legacy_genres_json",
+        "count": len(packs_list),
+        "packs": packs_list,
+        "genres": genres_map,
+    }
+
+
+def build_genre_pack_catalog(
+    *,
+    include_abstract: bool = False,
+    search_dirs: Optional[Sequence[str]] = None,
+    include_user_dir: bool = True,
+    refresh_cache: bool = True,
+) -> Dict[str, Any]:
+    """Build the canonical GenrePack v1 catalog for JSON-RPC ``genre/list_packs`` and OSC ``/genres``.
+
+    Sources directly from ``apollo_colab_kit.genre_packs.list_genre_packs()`` (all 29+ built-in
+    packs plus ``~/.apollo/genre_packs/`` drop-ins), falling back gracefully to legacy
+    ``genres.json`` only if ``apollo_colab_kit`` is unavailable.
+    """
+    try:
+        from apollo_colab_kit.genre_packs import (
+            clear_genre_pack_cache,
+            list_genre_packs,
+        )
+
+        if refresh_cache and search_dirs is None:
+            clear_genre_pack_cache()
+
+        packs = list_genre_packs(
+            include_abstract=bool(include_abstract),
+            search_dirs=list(search_dirs) if search_dirs is not None else None,
+            include_user_dir=bool(include_user_dir),
+        )
+        if not packs:
+            return _format_legacy_genres_json_catalog()
+
+        packs_list: List[Dict[str, Any]] = []
+        genres_map: Dict[str, Dict[str, Any]] = {"auto": dict(_AUTO_GENRE_ENTRY)}
+
+        for pack in packs:
+            pid = str(pack.id)
+            family = str(pack.family or "")
+            color = _GENRE_COLOR_MAP.get(pid) or _FAMILY_COLOR_FALLBACK.get(family, "#607D8B")
+            bpm_lo = int(round(float(pack.rhythm.bpm_range[0])))
+            bpm_hi = int(round(float(pack.rhythm.bpm_range[1])))
+            default_bpm = int(round(float(pack.rhythm.default_bpm)))
+            swing = round(float(pack.rhythm.default_swing), 4)
+            hihat_density = str(pack.rhythm.hihat_density)
+            hihat_rolls = bool(pack.rhythm.hihat_rolls)
+            half_time_snare = bool(pack.rhythm.half_time_snare)
+            meter = [int(pack.rhythm.default_meter[0]), int(pack.rhythm.default_meter[1])]
+            aliases = [str(a) for a in (pack.aliases or [])]
+            prov_source = str(getattr(pack.provenance, "source", "builtin") or "builtin")
+            version = str(getattr(pack, "version", "1.0.0") or "1.0.0")
+            instruments = _dedupe_str_list(
+                list(pack.roles.mandatory_instruments or []) + list(pack.roles.recommended_instruments or []),
+                limit=8,
+            )
+            forbidden = _dedupe_str_list(
+                list(pack.roles.forbidden_instruments or []) + list(pack.roles.forbidden_drums or []),
+                limit=8,
+            )
+
+            selector_entry: Dict[str, Any] = {
+                "display_name": str(pack.display_name or pid),
+                "color": color,
+                "family": family,
+                "bpm_range": [bpm_lo, bpm_hi],
+                "default_bpm": default_bpm,
+                "swing": swing,
+                "hihat_density": hihat_density,
+                "hihat_rolls": hihat_rolls,
+                "half_time_snare": half_time_snare,
+                "meter": meter,
+                "aliases": aliases,
+                "source": prov_source,
+                "instruments": instruments,
+                "forbidden": forbidden,
+            }
+            genres_map[pid] = selector_entry
+            packs_list.append(
+                {
+                    "id": pid,
+                    "version": version,
+                    **selector_entry,
+                }
+            )
+
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "status": "ok",
+            "source": "genre_pack_v1",
+            "count": len(packs_list),
+            "packs": packs_list,
+            "genres": genres_map,
+        }
+    except Exception:
+        return _format_legacy_genres_json_catalog()
+
+
+def extract_request_genre_mix(request: GenerationRequest) -> Optional[Dict[str, Any]]:
+    """Extract an optional ``GenreMixRecipeV1`` dictionary from ``request.genre_mix`` or ``request.options``."""
+    options = request.options if isinstance(request.options, dict) else {}
+    raw = request.genre_mix if request.genre_mix is not None else options.get("genre_mix")
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            raw = json.loads(text)
+        except Exception:
+            return None
+    if isinstance(raw, dict) and raw:
+        if raw.get("base_genre") or raw.get("slots"):
+            return dict(raw)
+    return None
+
+
+def extract_request_vocal_pocket(request: GenerationRequest) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """Return ``(enabled, raw_config_dict_or_none)`` from ``request.vocal_pocket`` and ``request.options``."""
+    options = request.options if isinstance(request.options, dict) else {}
+    raw_opt = options.get("vocal_pocket")
+
+    if isinstance(raw_opt, dict):
+        enabled_val = raw_opt.get("enabled")
+        if enabled_val is None:
+            enabled = True
+        elif isinstance(enabled_val, str):
+            enabled = enabled_val.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            enabled = bool(enabled_val)
+        return (bool(enabled or request.vocal_pocket), dict(raw_opt))
+
+    if request.vocal_pocket:
+        return (True, None)
+
+    if isinstance(raw_opt, bool):
+        return (raw_opt, None)
+    if isinstance(raw_opt, (int, float)):
+        return (bool(raw_opt), None)
+    if isinstance(raw_opt, str):
+        return (raw_opt.strip().lower() in {"1", "true", "yes", "on"}, None)
+    return (False, None)
+
+
+def resolve_request_genre_mix(request: GenerationRequest) -> Optional[Dict[str, Any]]:
+    """Resolve ``request.genre_mix`` via ``genre_pack_adapter.resolve_genre_or_mix()``.
+
+    Returns a normalized resolution bundle containing the merged ``GenrePackV1``,
+    compiled Tier-2 runtime spec, base genre, default BPM/meter, and mix preset,
+    or ``None`` when no valid mix recipe is attached.
+    """
+    raw_mix = extract_request_genre_mix(request)
+    if raw_mix is None:
+        return None
+    try:
+        from .. import genre_pack_adapter
+
+        mixed_pack = genre_pack_adapter.resolve_genre_or_mix(raw_mix)
+        if mixed_pack is None:
+            return None
+        spec = genre_pack_adapter.get_runtime_spec(mixed_pack)
+        mix_targets = (spec or {}).get("mix_targets") if isinstance(spec, dict) else None
+        prod_preset = str((mix_targets or {}).get("production_preset") or "").strip() if isinstance(mix_targets, dict) else ""
+        base_genre = str(raw_mix.get("base_genre") or getattr(mixed_pack, "extends", "") or mixed_pack.id).strip()
+        default_meter = [
+            int(mixed_pack.rhythm.default_meter[0]),
+            int(mixed_pack.rhythm.default_meter[1]),
+        ]
+        return {
+            "recipe": raw_mix,
+            "pack": mixed_pack,
+            "pack_id": str(mixed_pack.id),
+            "display_name": str(mixed_pack.display_name),
+            "base_genre": base_genre,
+            "slots": dict(raw_mix.get("slots") or {}) if isinstance(raw_mix.get("slots"), dict) else {},
+            "default_bpm": int(round(float(mixed_pack.rhythm.default_bpm))),
+            "default_meter": default_meter,
+            "production_preset": prod_preset,
+            "runtime_spec": spec,
+        }
+    except Exception:
+        return None
+
+
+def apply_genre_mix_to_score_plan(
+    score_plan: Dict[str, Any],
+    resolved_mix: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Bind resolved Role-Slot ``GenreMixRecipeV1`` attributes onto a ``ScorePlanV1`` dict cleanly."""
+    patched: Dict[str, Any] = json.loads(json.dumps(score_plan))
+    base_genre = str(resolved_mix.get("base_genre") or "").strip()
+    if base_genre and (not patched.get("genre") or str(patched.get("genre")).strip().lower() == "auto"):
+        patched["genre"] = base_genre
+
+    default_meter = resolved_mix.get("default_meter")
+    if (
+        isinstance(default_meter, list)
+        and len(default_meter) == 2
+        and not patched.get("time_signature")
+    ):
+        patched["time_signature"] = [int(default_meter[0]), int(default_meter[1])]
+
+    spec = resolved_mix.get("runtime_spec")
+    if isinstance(spec, dict):
+        roles = spec.get("roles") if isinstance(spec.get("roles"), dict) else {}
+        forb_inst = list(roles.get("forbidden_instruments") or []) if isinstance(roles, dict) else []
+        forb_drums = list(roles.get("forbidden_drums") or []) if isinstance(roles, dict) else []
+        if forb_inst or forb_drums:
+            constraints = dict(patched.get("constraints") or {}) if isinstance(patched.get("constraints"), dict) else {}
+            if forb_inst:
+                existing_ai = list(constraints.get("avoid_instruments") or [])
+                constraints["avoid_instruments"] = _dedupe_str_list(existing_ai + forb_inst)
+            if forb_drums:
+                existing_ad = list(constraints.get("avoid_drums") or [])
+                constraints["avoid_drums"] = _dedupe_str_list(existing_ad + forb_drums)
+            patched["constraints"] = constraints
+
+    prod_preset = str(resolved_mix.get("production_preset") or "").strip()
+    if prod_preset:
+        mastering = dict(patched.get("mastering") or {}) if isinstance(patched.get("mastering"), dict) else {}
+        if not mastering.get("production_preset"):
+            mastering["production_preset"] = prod_preset
+        patched["mastering"] = mastering
+
+    return patched
+
+
+def apply_vocal_pocket_carving(
+    request: GenerationRequest,
+    *,
+    score_plan: Optional[Dict[str, Any]] = None,
+    genre_id: str = "",
+    bpm: float = 120.0,
+    time_signature: Tuple[int, int] = (4, 4),
+    total_bars: Optional[int] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Apply proactive ``VocalPocketConfig`` space carving when ``vocal_pocket`` is enabled.
+
+    Returns ``(patched_score_plan_or_original, compact_vocal_pocket_metadata_or_none)``.
+    Never raises so vocal-pocket orchestration cannot break generation.
+    """
+    enabled, raw_cfg = extract_request_vocal_pocket(request)
+    if not enabled:
+        return score_plan, None
+
+    try:
+        from ..agent_runtime.vocal_orchestrator import (
+            VocalPocketConfig,
+            orchestrate_vocal_overdub,
+        )
+
+        cfg = VocalPocketConfig.from_raw(raw_cfg if raw_cfg is not None else True)
+        if not cfg.enabled:
+            return score_plan, None
+
+        eff_genre = str(genre_id or request.genre or "pop").strip() or "pop"
+        if eff_genre.lower() in ("auto", "auto-detect", "auto_detect"):
+            eff_genre = "pop"
+        eff_bpm = float(bpm) if bpm and float(bpm) > 0 else float(request.bpm or 120.0)
+        if request.key and not cfg.key_hint:
+            cfg.key_hint = f"{request.key} {request.mode}".strip()
+
+        orch = orchestrate_vocal_overdub(
+            wav_path=None,
+            genre_id=eff_genre,
+            bpm=eff_bpm,
+            time_signature=time_signature,
+            total_bars=total_bars,
+            score_plan=score_plan,
+            vocal_pocket=cfg,
+        )
+
+        patched_plan = score_plan
+        if isinstance(orch.get("score_plan_patch"), dict):
+            patched_plan = orch["score_plan_patch"]
+
+        raw_analysis = orch.get("vocal_analysis")
+        analysis: Dict[str, Any] = raw_analysis if isinstance(raw_analysis, dict) else {}
+        meta: Dict[str, Any] = {
+            "enabled": True,
+            "mode": str(orch.get("mode") or "vocal_ready"),
+            "config": cfg.to_dict(),
+            "headroom_score": orch.get("headroom_score"),
+            "collision_score": orch.get("collision_score"),
+            "active_vocal_bars": list(analysis.get("active_vocal_bars") or []),
+            "breath_gap_bars": list(analysis.get("breath_gap_bars") or []),
+            "daw_actions": list(orch.get("daw_actions") or []),
+            "summary": str(orch.get("summary") or ""),
+        }
+        return patched_plan, meta
+    except Exception:
+        return score_plan, None
 
 
 def resolve_effective_duration_bars(
@@ -650,6 +1093,21 @@ def build_run_generation_kwargs(
         # Use pre-analyzed genre from JUCE frontend
         genre_override = request.reference_genre
 
+    # Slice 6.5: Resolve optional Role-Slot GenreMixRecipeV1 cleanly into base genre / BPM / preset
+    resolved_mix = resolve_request_genre_mix(request)
+    if resolved_mix is not None:
+        if genre_override is None and resolved_mix.get("base_genre"):
+            genre_override = str(resolved_mix["base_genre"])
+        if bpm_override is None and resolved_mix.get("default_bpm"):
+            try:
+                mix_bpm = int(resolved_mix["default_bpm"])
+                if 40 <= mix_bpm <= 240:
+                    bpm_override = mix_bpm
+            except (TypeError, ValueError):
+                pass
+        if production_preset_opt is None and resolved_mix.get("production_preset"):
+            production_preset_opt = str(resolved_mix["production_preset"])
+
     effective_duration_bars = resolve_effective_duration_bars(
         request,
         bpm_override=bpm_override,
@@ -815,12 +1273,21 @@ class GenerationWorker:
             raw_mode = options.get("use_neural_planner")
         mode_override = normalize_neural_planner_mode(raw_mode) if raw_mode is not None else None
 
+        resolved_mix = resolve_request_genre_mix(task.request)
+        effective_genre = task.request.genre or task.request.reference_genre
+        if (not effective_genre or effective_genre.strip().lower() in ("auto", "auto-detect", "auto_detect")) and resolved_mix is not None:
+            effective_genre = str(resolved_mix.get("base_genre") or "")
+
+        effective_bpm = int(task.request.bpm or task.request.reference_bpm or 0)
+        if effective_bpm <= 0 and resolved_mix is not None:
+            effective_bpm = int(resolved_mix.get("default_bpm") or 0)
+
         planner = self._get_neural_planner()
         # Preserve Gemma 4's multi-section bar count unless user/prompt requested an explicit duration
         resolved_bars = resolve_effective_duration_bars(
             task.request,
-            bpm_override=int(task.request.bpm or task.request.reference_bpm or 0) or None,
-            genre_override=(task.request.genre or task.request.reference_genre or None),
+            bpm_override=effective_bpm or None,
+            genre_override=(effective_genre or None),
             for_neural_planner=True,
         )
         explicit_bars = int(resolved_bars) if (resolved_bars is not None and resolved_bars >= 4) else 0
@@ -841,8 +1308,8 @@ class GenerationWorker:
         outcome = planner.plan_score(
             request_id=task.request_id or task.id,
             prompt=task.request.prompt,
-            genre=task.request.genre or task.request.reference_genre,
-            bpm=int(task.request.bpm or task.request.reference_bpm or 0),
+            genre=effective_genre,
+            bpm=effective_bpm,
             key=task.request.key or task.request.reference_key,
             mode=task.request.mode,
             duration_bars=explicit_bars,
@@ -1023,6 +1490,9 @@ class GenerationWorker:
                 progress_callback=progress_with_cancel_check,
             )
 
+            # Slice 6.5: Resolve optional Role-Slot GenreMixRecipeV1 via genre_pack_adapter
+            resolved_mix = resolve_request_genre_mix(task.request)
+
             # Phase C: Optionally plan ScorePlanV1 via local/remote Apollo Gemma 4
             # with automatic deterministic fallback if offline, disabled, or errored.
             resolved_plan, neural_diag = self._resolve_neural_score_plan(
@@ -1035,6 +1505,36 @@ class GenerationWorker:
                 # Prevent legacy Ethiopian agent overlay from duplicating SOT binder tracks
                 if "use_agents" not in kwargs:
                     kwargs["use_agents"] = False
+
+            # Apply Role-Slot GenreMix binding onto active ScorePlan when present
+            if resolved_mix is not None and isinstance(kwargs.get("score_plan"), dict):
+                kwargs["score_plan"] = apply_genre_mix_to_score_plan(
+                    kwargs["score_plan"],
+                    resolved_mix,
+                )
+
+            # Slice 6.5: Proactive VocalPocketConfig space carving when vocal_pocket is active
+            eff_ts: Tuple[int, int] = (4, 4)
+            if resolved_mix is not None and isinstance(resolved_mix.get("default_meter"), list) and len(resolved_mix["default_meter"]) == 2:
+                eff_ts = (int(resolved_mix["default_meter"][0]), int(resolved_mix["default_meter"][1]))
+            elif isinstance(kwargs.get("score_plan"), dict):
+                raw_plan_ts = kwargs["score_plan"].get("time_signature")
+                if isinstance(raw_plan_ts, (list, tuple)) and len(raw_plan_ts) == 2:
+                    try:
+                        eff_ts = (int(raw_plan_ts[0]), int(raw_plan_ts[1]))
+                    except (TypeError, ValueError):
+                        eff_ts = (4, 4)
+
+            carved_plan, vocal_pocket_meta = apply_vocal_pocket_carving(
+                task.request,
+                score_plan=kwargs.get("score_plan") if isinstance(kwargs.get("score_plan"), dict) else None,
+                genre_id=str(kwargs.get("genre_override") or task.request.genre or ""),
+                bpm=float(kwargs.get("bpm_override") or task.request.bpm or 120.0),
+                time_signature=eff_ts,
+                total_bars=int(kwargs["duration_bars"]) if kwargs.get("duration_bars") else None,
+            )
+            if carved_plan is not None:
+                kwargs["score_plan"] = carved_plan
 
             # Check for cancellation after neural planning
             if task.cancel_requested:
@@ -1073,9 +1573,16 @@ class GenerationWorker:
             # Build result
             duration = time.time() - start_time
             render_diagnostics = extract_render_report_result_diagnostics(results)
+            audit_target_genre = str(
+                results.get("genre")
+                or kwargs.get("genre_override")
+                or (resolved_mix.get("base_genre") if resolved_mix is not None else "")
+                or task.request.genre
+                or ""
+            )
             audio_audit = run_post_render_audio_audit(
                 str(results.get("audio") or ""),
-                str(results.get("genre") or task.request.genre or ""),
+                audit_target_genre,
             )
             
             # Build takes list from the results dictionary for TakeLanePanel
@@ -1114,6 +1621,17 @@ class GenerationWorker:
                 result_metadata["verifier_diagnostic"] = neural_diag["verifier_diagnostic"]
             if audio_audit is not None:
                 result_metadata["audio_audit"] = audio_audit
+            if resolved_mix is not None:
+                result_metadata["genre_mix"] = {
+                    "pack_id": resolved_mix["pack_id"],
+                    "display_name": resolved_mix["display_name"],
+                    "base_genre": resolved_mix["base_genre"],
+                    "slots": resolved_mix["slots"],
+                    "default_bpm": resolved_mix["default_bpm"],
+                    "default_meter": resolved_mix["default_meter"],
+                }
+            if vocal_pocket_meta is not None:
+                result_metadata["vocal_pocket"] = vocal_pocket_meta
 
             result = GenerationResult(
                 task_id=task.id,

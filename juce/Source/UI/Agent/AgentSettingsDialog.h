@@ -19,6 +19,8 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <functional>
 
+class AgentBridgeClient;
+
 class AgentSettingsContent : public juce::Component
 {
 public:
@@ -34,6 +36,11 @@ public:
     void updateRegistryJson(const juce::String& json);
     void updateProbeResultJson(const juce::String& json);
     void updateLoginResultJson(const juce::String& json);
+    void updateRsiModelStatusJson(const juce::String& json);
+
+    /** Optional direct JSON-RPC client for RSI model registry / distillation controls. */
+    void setAgentBridgeClient(AgentBridgeClient* client) { bridgeClient = client; }
+    AgentBridgeClient* getAgentBridgeClient() const { return bridgeClient; }
 
     void selectProvidersTab();
 
@@ -66,6 +73,28 @@ public:
                                          const juce::String& remoteModelId);
     void triggerSaveModelStorageForTesting();
 
+    // RSI & Local Models inspection/testing helpers (Slice 6.5)
+    int getRsiFastLocalBestOfN() const;
+    bool getRsiFastFrontierHardGateOnly() const;
+    double getRsiDailyUsdCap() const;
+    int getRsiDailyTokenCap() const;
+    bool getRsiFrontierDistillOptIn() const;
+    bool isRsiDistillProviderAllowed(const juce::String& providerId) const;
+    juce::StringArray getRsiDistillProviderIds() const;
+    juce::String getRsiModelRegistryActiveVersion() const;
+    juce::String getRsiModelRegistryPreviousVersion() const;
+    double getRsiModelRegistryRollingFailureRate() const;
+    juce::String getRsiModelRegistryStatusText() const;
+    void setRsiDistillOptInForTesting(bool optIn);
+    bool setRsiDistillProviderAllowedForTesting(const juce::String& providerId, bool allowed);
+    void setRsiFastLoopInputsForTesting(int bestOfN,
+                                        bool hardGateOnly,
+                                        double dailyUsdCap,
+                                        int dailyTokenCap);
+    void triggerSaveRsiSettingsForTesting();
+    void triggerRsiRollbackForTesting(const juce::String& reason = "manual");
+    void triggerRsiExportDistillBundleForTesting(const juce::String& outputDir = {});
+
     std::function<void(const juce::String& patchJson)> onUpdateSettings;
     std::function<void(const juce::String& hostId)> onResetUsage;
     std::function<void(const juce::String& feedbackJson)> onMemoryFeedback;
@@ -75,6 +104,10 @@ public:
     std::function<void(const juce::String& providerId, const juce::String& apiKey)> onSetProviderKey;
     std::function<void(const juce::String& providerId)> onDeleteProviderKey;
     std::function<void()> onRegistryGetRequested;
+    std::function<void()> onRefreshRsiModelStatus;
+    std::function<void(const juce::String& reason)> onRollbackRsiCheckpoint;
+    std::function<void(bool optIn, const juce::var& providerAllowlist)> onSetRsiDistillOptIn;
+    std::function<void(const juce::String& outputDir)> onExportRsiDistillBundle;
 
 private:
     class ProvidersAuthTab;
@@ -82,6 +115,8 @@ private:
     class ToolsTab;
     class UsagePrivacyTab;
     class MemoryTab;
+
+    AgentBridgeClient* bridgeClient = nullptr;
 
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
     ProvidersAuthTab* providersAuthTab = nullptr;

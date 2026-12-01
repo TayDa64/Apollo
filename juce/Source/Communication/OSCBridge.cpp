@@ -222,6 +222,11 @@ void OSCBridge::sendGetInstruments(const juce::StringArray& paths, const juce::S
     sendMessage(OSCAddresses::getInstruments, juce::JSON::toString(juce::var(obj.get())));
 }
 
+void OSCBridge::sendGenresRequest()
+{
+    sendMessage(OSCAddresses::genres, "{}");
+}
+
 void OSCBridge::sendFXChain(const juce::String& fxChainJson)
 {
     // Send FX chain configuration to Python backend for offline render parity
@@ -447,6 +452,10 @@ void OSCBridge::oscMessageReceived(const juce::OSCMessage& message)
         handleStatus(message);
     else if (address == OSCAddresses::instrumentsLoaded)
         handleInstrumentsLoaded(message);
+    else if (address == OSCAddresses::genresLoaded
+             || address == OSCAddresses::genresResponse
+             || address == OSCAddresses::genres)
+        handleGenresResponse(message);
     else if (address == OSCAddresses::analyzeResult)
         handleAnalyzeResult(message);
     // Expansion responses
@@ -666,6 +675,18 @@ void OSCBridge::handleInstrumentsLoaded(const juce::OSCMessage& message)
     listeners.call([&](Listener& l)
     {
         l.onInstrumentsLoaded(jsonStr);
+    });
+}
+
+void OSCBridge::handleGenresResponse(const juce::OSCMessage& message)
+{
+    if (message.isEmpty() || !message[0].isString())
+        return;
+
+    auto jsonStr = message[0].getString();
+    listeners.call([&](Listener& l)
+    {
+        l.onGenresReceived(jsonStr);
     });
 }
 

@@ -42,6 +42,7 @@ from .worker import (
     GenerationRequest,
     GenerationResult,
     InstrumentScanWorker,
+    build_genre_pack_catalog,
 )
 from ..agent_runtime.browser_host import BrowserHostServer
 
@@ -156,6 +157,7 @@ class MusicGenOSCServer:
         self._dispatcher.map(OSCAddresses.CONTROLS_SET, self._handle_controls_set)
         self._dispatcher.map(OSCAddresses.CONTROLS_CLEAR, self._handle_controls_clear)
         self._dispatcher.map(OSCAddresses.GET_INSTRUMENTS, self._handle_get_instruments)
+        self._dispatcher.map("/genres", self._handle_genres)
         self._dispatcher.map(OSCAddresses.PING, self._handle_ping)
         self._dispatcher.map(OSCAddresses.SHUTDOWN, self._handle_shutdown)
         
@@ -455,7 +457,7 @@ class MusicGenOSCServer:
 
             # Phase 5.2: accept optional controls in "options" and/or top-level
             raw_options = data.get("options", {})
-            options: Dict[str, Any] = raw_options if isinstance(raw_options, dict) else {}
+            options: Dict[str, Any] = dict(raw_options) if isinstance(raw_options, dict) else {}
 
             score_plan = data.get("score_plan")
             if isinstance(score_plan, str):
@@ -498,16 +500,92 @@ class MusicGenOSCServer:
             if "seed" not in options or options.get("seed") is None:
                 options["seed"] = int(time.time() * 1000) % (2**31)
 
-            # duration_bars can be either top-level or inside options.
+            def _to_bool(val: Any, default: bool = False) -> bool:
+                if val is None:
+                    return default
+                if isinstance(val, bool):
+                    return val
+                if isinstance(val, (int, float)):
+                    return bool(val)
+                if isinstance(val, str):
+                    low = val.strip().lower()
+                    if low in {"1", "true", "yes", "on"}:
+                        return True
+                    if low in {"0", "false", "no", "off"}:
+                        return False
+                return default
+
+            def _to_pos_float(val: Any) -> Optional[float]:
+                if val is None or isinstance(val, bool):
+                    return None
+                try:
+                    f = float(val)
+                    return f if f > 0.0 else None
+                except (TypeError, ValueError):
+                    return None
+
+            # duration_bars can be either top-level or inside options (0 = auto, unclamped up to 256).
             # Backward-compat: JUCE currently sends "bars".
-            duration_bars = data.get(
+            raw_duration_bars = data.get(
                 "duration_bars",
                 data.get("bars", options.get("duration_bars", options.get("bars", 8))),
             )
-            try:
-                duration_bars = int(duration_bars)
-            except Exception:
-                duration_bars = 8
+            if isinstance(raw_duration_bars, str) and raw_duration_bars.strip().lower() in {"", "auto", "none", "prompt"}:
+                duration_bars = 0
+            else:
+                try:
+                    duration_bars = int(raw_duration_bars)
+                except Exception:
+                    duration_bars = 8
+            if duration_bars > 0:
+                duration_bars = max(1, min(duration_bars, 256))
+            else:
+                duration_bars = 0
+
+            # Slice 5B/6.5 additive fields (top-level or inside options)
+            duration_seconds = _to_pos_float(data.get("duration_seconds"))
+            if duration_seconds is None:
+                duration_seconds = _to_pos_float(options.get("duration_seconds"))
+            if duration_seconds is not None and "duration_seconds" not in options:
+                options["duration_seconds"] = duration_seconds
+
+            explicit_duration = (
+                _to_bool(data.get("explicit_duration"), False)
+                or _to_bool(options.get("explicit_duration"), False)
+                or _to_bool(options.get("duration_override_explicit"), False)
+            )
+            if explicit_duration and "explicit_duration" not in options:
+                options["explicit_duration"] = True
+
+            raw_vocal_pocket = data.get("vocal_pocket", options.get("vocal_pocket"))
+            if isinstance(raw_vocal_pocket, dict):
+                vocal_pocket = _to_bool(raw_vocal_pocket.get("enabled"), True)
+                if "vocal_pocket" not in options:
+                    options["vocal_pocket"] = dict(raw_vocal_pocket)
+            else:
+                vocal_pocket = _to_bool(raw_vocal_pocket, False)
+                if vocal_pocket and "vocal_pocket" not in options:
+                    options["vocal_pocket"] = True
+
+            raw_genre_mix = data.get("genre_mix")
+            if raw_genre_mix is None:
+                raw_genre_mix = options.get("genre_mix")
+            if isinstance(raw_genre_mix, str):
+                text_mix = raw_genre_mix.strip()
+                if text_mix:
+                    try:
+                        raw_genre_mix = json.loads(text_mix)
+                    except Exception:
+                        raw_genre_mix = None
+                else:
+                    raw_genre_mix = None
+            genre_mix: Optional[Dict[str, Any]] = (
+                dict(raw_genre_mix)
+                if isinstance(raw_genre_mix, dict) and (raw_genre_mix.get("base_genre") or raw_genre_mix.get("slots"))
+                else None
+            )
+            if genre_mix is not None and "genre_mix" not in options:
+                options["genre_mix"] = dict(genre_mix)
 
             # Take generation (optional)
             num_takes = data.get("num_takes", options.get("num_takes", 1))
@@ -543,6 +621,10 @@ class MusicGenOSCServer:
                 key=data.get("key", ""),
                 mode=data.get("mode", ""),
                 duration_bars=duration_bars,
+                duration_seconds=duration_seconds,
+                explicit_duration=explicit_duration,
+                vocal_pocket=vocal_pocket,
+                genre_mix=genre_mix,
                 output_dir=data.get("output_dir", self.config.default_output_dir or ""),
                 instruments=data.get("instruments", self.config.instrument_paths),
                 soundfont=data.get("soundfont", self.config.default_soundfont or ""),
@@ -1285,6 +1367,54 @@ class MusicGenOSCServer:
         except Exception as e:
             self._send_error(ErrorCode.UNKNOWN, str(e), request_id=request_id)
     
+    def _handle_genres(self, address: str, *args):
+        """Handle /genres request returning GenrePack v1 SSOT catalog for JUCE GenreSelector.
+
+        Sources all 29+ built-in GenrePack v1 packs plus ``~/.apollo/genre_packs/`` drop-ins
+        (via ``apollo_colab_kit.genre_packs.list_genre_packs()``), formatted in the exact JSON
+        schema consumed by JUCE ``GenreSelector::loadFromJSON()`` (with graceful fallback to
+        legacy ``genres.json``).
+        """
+        self._log(f"📥 Received: {address}")
+        request_id = ""
+        try:
+            data: Dict[str, Any] = {}
+            if args and isinstance(args[0], str) and args[0].strip():
+                parsed = json.loads(args[0])
+                if isinstance(parsed, dict):
+                    data = parsed
+            request_id = str(data.get("request_id") or "")
+            if "schema_version" in data:
+                if not self._validate_schema_version(data.get("schema_version"), request_id=request_id):
+                    return
+
+            include_user_dir = bool(data.get("include_user_dir", True))
+            refresh = bool(data.get("refresh", True))
+            raw_search_dirs = data.get("search_dirs")
+            search_dirs: Optional[List[str]] = None
+            if isinstance(raw_search_dirs, list) and raw_search_dirs:
+                search_dirs = [str(d) for d in raw_search_dirs if str(d or "").strip()]
+
+            catalog = build_genre_pack_catalog(
+                include_abstract=False,
+                search_dirs=search_dirs,
+                include_user_dir=include_user_dir,
+                refresh_cache=refresh,
+            )
+            payload: Dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "request_id": request_id,
+                "source": catalog["source"],
+                "count": catalog["count"],
+                "genres": catalog["genres"],
+            }
+            self._send_message("/genres_loaded", json.dumps(payload, separators=(",", ":")))
+            self._log(f"   Sent {catalog['count']} genre packs ({catalog['source']}) on /genres_loaded")
+        except json.JSONDecodeError as e:
+            self._send_error(ErrorCode.INVALID_MESSAGE, f"Invalid JSON: {e}", request_id=request_id)
+        except Exception as e:
+            self._send_error(ErrorCode.UNKNOWN, str(e), request_id=request_id)
+
     def _handle_get_instruments(self, address: str, *args):
         """
         Handle /instruments message.
@@ -2197,7 +2327,13 @@ class MusicGenOSCServer:
 
     def _on_generation_complete(self, result: GenerationResult):
         """Called by worker when generation completes."""
-        self._send_message(OSCAddresses.COMPLETE, json.dumps(result.to_dict()))
+        payload = result.to_dict()
+        if isinstance(result.metadata, dict):
+            if "verifier_diagnostic" not in payload and isinstance(result.metadata.get("verifier_diagnostic"), dict):
+                payload["verifier_diagnostic"] = result.metadata["verifier_diagnostic"]
+            if "audio_audit" not in payload and isinstance(result.metadata.get("audio_audit"), dict):
+                payload["audio_audit"] = result.metadata["audio_audit"]
+        self._send_message(OSCAddresses.COMPLETE, json.dumps(payload))
 
         pending_request = self._pending_generation_request
         if result.success and result.midi_path:

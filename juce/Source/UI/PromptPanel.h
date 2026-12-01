@@ -199,6 +199,11 @@ public:
     /** Slice 5B: Compact Vocal Pocket mode & additive bridge helpers */
     bool isVocalPocketEnabled() const { return vocalPocketEnabled; }
     void setVocalPocketEnabled(bool enabled);
+    void setBridgeEndpointUrl(const juce::String& url) { rsiBridgeClient.setEndpointUrl(url); }
+    juce::String getBridgeEndpointUrl() const { return rsiBridgeClient.getEndpointUrl(); }
+    juce::var buildGenerationOptionsVar() const;
+    void triggerOrchestrateVocalOverdub();
+    void showStatusNotice(const juce::String& status, const juce::String& detail = {});
     juce::var requestComposeGenreMix(const GenreMixRecipeSpec& recipe,
                                      AgentBridgeClient::ResponseCallback onResponse = {});
     juce::var requestOrchestrateVocalOverdub(const VocalOverdubRequestSpec& request,
@@ -219,6 +224,16 @@ public:
 
     /** Push a generation result diagnostic card into the conversation thread (Slice 5A) */
     void appendGenerationDiagnosticCard(const GenerationResult& result);
+
+    /** Display verifier diagnostic & optional audio audit badge on the active generation card (Slice 6.5) */
+    void displayGenerationDiagnostic(const juce::String& verifierDiagnosticJson,
+                                     const juce::String& audioAuditJson = {});
+
+    /** Additive Slice 6.5 live wiring callbacks */
+    std::function<void()> onGenrePacksChanged;
+    std::function<void()> onOrchestrateVocalOverdubRequested;
+    std::function<void(const juce::String& diagnosticJson)> onRepairGenerationRequested;
+    std::function<void(const juce::String& prompt, const juce::var& options)> onGenerateRequested;
 
     /** Render or update human-gated GenrePack proposal diff cards from rsi/list_proposals JSON */
     void updateRsiProposalsFromJson(const juce::String& json);
@@ -344,6 +359,9 @@ private:
     ChatMessageCard* findProposalCard(const juce::String& proposalId) const;
     void applyRsiProposalCardOnMessageThread(const RsiProposalCardData& proposal);
     void wireProposalCardActions(ChatMessageCard* card, const RsiProposalCardData& proposal);
+    void applyGenerationDiagnosticOnMessageThread(const juce::String& verifierDiagnosticJson,
+                                                  const juce::String& audioAuditJson);
+    static juce::String formatAudioAuditSummary(const juce::String& audioAuditJson);
     void cancelActiveStreamIfNeeded();
     void recordCancelledStreamRequest(const juce::String& requestId);
     bool isStreamRequestCancelled(const juce::String& requestId) const;
@@ -413,6 +431,7 @@ private:
     juce::String lastRegistryJson;
     juce::String lastProbeJson;
     juce::String lastLoginJson;
+    juce::String lastRsiModelStatusJson;
     std::unordered_map<std::string, int64_t> recentCardLoginClickMs;
     std::unique_ptr<AgentSettingsDialogWindow> settingsWindow;
 

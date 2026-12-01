@@ -755,6 +755,8 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/UI/Agent/AgentSettingsDialog.h
     Source/UI/Browser/StudioBrowserComponent.cpp
     Source/UI/Browser/StudioBrowserComponent.h
+    Source/UI/GenreSelector.cpp
+    Source/UI/GenreSelector.h
     Source/UI/PromptHistoryManager.cpp
     Source/UI/PromptHistoryManager.h
     Source/UI/PromptPanel.cpp

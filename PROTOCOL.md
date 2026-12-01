@@ -48,6 +48,7 @@ Start a music generation request.
   "duration_seconds": 180.0,
   "explicit_duration": false,
   "vocal_pocket": false,
+  "genre_mix": null,
   "num_takes": 1,
   "output_dir": "",
   "soundfont": "",
@@ -81,7 +82,9 @@ Start a music generation request.
 - **Slice 5B Duration Precedence (additive on `SCHEMA_VERSION = 1`)**:
   - `duration_seconds` (optional float, top-level and/or in `options["duration_seconds"]`): explicit requested song length in seconds; converted via BPM & meter-aware bar math (`beats_per_bar = num * (4.0 / den)`, `bar_sec = beats_per_bar * (60.0 / bpm)`, phrase-snapped within `[4, 256]`).
   - `explicit_duration` (optional bool, top-level and/or in `options["explicit_duration"]`; alias `options["duration_override_explicit"]`): `true` when the user or prompt explicitly selected a duration/bar count. When `false` and the prompt states an explicit duration (e.g. `"3 min"`, `"2:30"`, `"180s"`), the default `duration_bars = 8` MUST NOT clobber the prompt's computed bar count. `duration_bars <= 0` also indicates `"Auto (Prompt)"`.
-  - `vocal_pocket` (optional bool, top-level and/or in `options["vocal_pocket"]`): when `true`, enables proactive vocal-ready pocket carving.
+  - `vocal_pocket` (optional bool or `VocalPocketConfig` object, top-level and/or in `options["vocal_pocket"]`): when `true` / enabled, applies proactive vocal-ready pocket carving.
+  - `genre_mix` (optional `GenreMixRecipeV1` object or JSON string, top-level and/or in `options["genre_mix"]`): `{schema_version: "genre_mix_v1", base_genre, slots?: {rhythm?, harmony?, bass?, lead?, form?, mix_targets?}, blend_weights?: {genre_id: float}, display_name?, mix_id?}` resolved dynamically via `genre_pack_adapter.resolve_genre_or_mix(...)` without mutating source YAML packs.
+  - `duration_bars` / `bars`: unclamped to `[4, 256]` (`0` = auto/prompt).
 - Server-persisted `/controls/set` overrides are merged beneath per-request `options` (explicit request fields take precedence).
 
 ### `/cancel`
@@ -242,6 +245,20 @@ Request a scan/refresh of available sample instruments.
 ```
 
 **Response**: `/status` (`status: "scan_started"`) followed asynchronously by `/instruments_loaded`.
+
+### `/genres`
+Request the live `GenrePack v1` genre catalog (all 29 built-in packs plus `~/.apollo/genre_packs/` drop-in YAMLs).
+
+**Payload:**
+```json
+{
+  "schema_version": 1,
+  "request_id": "uuid-string",
+  "include_user_dir": true
+}
+```
+
+**Response**: `/genres_loaded` containing `{"schema_version": 1, "request_id": "", "source": "genre_pack_v1", "count": 29, "genres": {"auto": {...}, "<pack_id>": {"display_name", "color", "family", "bpm_range", "default_bpm", "swing", "hihat_density", "hihat_rolls", "half_time_snare", "meter", "aliases", "source", "instruments", "forbidden"}}}` (consumed directly by JUCE `GenreSelector::loadFromJSON()`).
 
 ### `/ping`
 Health check heartbeat.
@@ -424,10 +441,16 @@ Generation completed successfully (`GenerationResult.to_dict()`).
   "instruments_used": [],
   "instrument_patches": [],
   "takes": [],
+  "verifier_diagnostic": null,
+  "audio_audit": null,
   "error_code": 0,
   "error_message": ""
 }
 ```
+
+**Additive Slice 6.5 `/complete` fields (strictly `SCHEMA_VERSION = 1`):**
+- `verifier_diagnostic` (optional object, also mirrored in `metadata`): `VerifierDiagnosticV1` (`apollo_diag_v1`) payload (`schema_version`, `genre_id`, `genre_pack_resolved`, `hard_gate_passed`, `composite_reward`, `hard_gates`, `faults`, `repair_hints`) displayed as a `[Genre OK | Score ...]` / `[Gate Fail | Repair]` badge in the JUCE Agent Rail.
+- `audio_audit` (optional object, also mirrored in `metadata`): post-render audio critic audit (`passed`, `target_genre`, `genre_match_score`, `issue_count`, `correction_count`, optional `genre_pack_id`, `mix_audit_passed`, `mix_audit_score`, `production_preset`, `spectral`, `issues`).
 
 ### `/error`
 Structured error notification.
@@ -619,6 +642,7 @@ In addition to OSC, MUSE exposes an HTTP JSON-RPC 2.0 server (`multimodal_gen/se
 | `rsi/rollback_checkpoint` | 1-click manual rollback of the active GGUF checkpoint pointer to `previous_stable` (`schema_version: 1`, optional `reason` default `"manual"`, `registry_path`) -> `{schema_version: 1, status, rolled_back, from_version, restored_version, active_gguf_path, reason, trigger, timestamp_utc, audit_event}` |
 | `rsi/set_distill_opt_in` | Update strictly opt-in Frontier distillation flag & per-provider ToS allowlist in settings (`schema_version: 1`, optional `rsi_frontier_distill_opt_in`: `bool`, optional `rsi_distill_provider_allowlist`: `{provider_id: bool}`, optional `merge_allowlist`: `bool`) -> `{schema_version: 1, status, updated, rsi_frontier_distill_opt_in, rsi_distill_provider_allowlist, rsi}` |
 | `rsi/export_distill_bundle` | Export a Gerstgrasser 3-source distillation bundle (`sft.jsonl`, `dpo.jsonl`, `kto.jsonl`, `grpo_prompts.jsonl`, `rsi_bundle_manifest.json`) via `apollo_colab_kit.distill_export.export_rsi_distill_bundle()` (`schema_version: 1`, optional `output_dir`, `human_anchor_dir`, `frontier_harvest_path`, `studio_feedback_path`, inline `*_records`, `golden_prompts_path`, `strict_leakage_mode`, `base_checkpoint_id`) -> enforces `>=30%` human MIDI anchor floor, `<=50%` opt-in Frontier cap, `<=20%` studio preference cap, `<=10%` self-local cap, `max_synthetic_depth <= 1`, and CI-verified zero golden fixture leakage (`zero_golden_leakage_verified: true`) |
+| `genre/list_packs` | List all registered `GenrePack v1` packs (29 built-in + `~/.apollo/genre_packs/` drop-ins) (`schema_version: 1`, optional `include_abstract`: `bool`, `include_user_dir`: `bool`, `search_dirs`: `[str]`) -> `{schema_version: 1, status, source: "genre_pack_v1", count, packs: [{id, display_name, family, bpm_range, default_bpm, swing, hihat_density, hihat_rolls, half_time_snare, meter, aliases, source, version, color, instruments, forbidden}], genres: {auto: {...}, ...}}` |
 | `genre/compose_mix` | Compose a transient Role-Slot hybrid `GenrePack v1` from `GenreMixRecipeV1` (`schema_version: 1`, `base_genre`, optional `slots`: `{rhythm, harmony, bass, lead, form, mix_targets}`, optional `blend_weights`: `{genre_id: float}`, optional `display_name`, `mix_id`; alias `tools/compose_genre_mix`) -> `{schema_version: 1, status, tool_name, policy, mix_id, display_name, base_genre, slots, blend_weights, merged_pack, tier1_brief}` |
 | `vocal/orchestrate_overdub` | Run 4-specialist Vocal Overdub Orchestrator (`schema_version: 1`, optional `wav_path`, `genre_id`, `bpm`, `time_signature`: `[num, den]`, `total_bars`, `score_plan`, `daw_state`, `vocal_pocket`: `bool \| VocalPocketConfig`; alias `tools/orchestrate_vocal_overdub`) -> `{schema_version: 1, status, tool_name, policy, mode, vocal_analysis, vocal_pocket, specialists, headroom_score, collision_score, daw_actions, score_plan_patch, section_regenerator_targets, summary}` |
 | `threads/save` | Atomically persist chat threads to `~/.apollo/agent_threads.json` (`schema_version: 1`, `active_thread_id`, `threads`: `[{thread_id, title, created_at, updated_at, messages: [{role, text, ...}]}]`, optional `storage_path`) -> `{schema_version: 1, status, saved, thread_count, active_thread_id, storage_path, updated_at}` |
