@@ -56,6 +56,7 @@ class SectionType(Enum):
     BREAKDOWN = 'breakdown'   # Reduced, atmospheric
     BUILDUP = 'buildup'       # Rising tension
     BRIDGE = 'bridge'         # Contrast section
+    SOLO = 'solo'             # Featured instrumental solo spotlight
     OUTRO = 'outro'           # Decreasing energy, fade
     VARIATION = 'variation'   # Modified repeat of previous
 
@@ -205,6 +206,20 @@ SECTION_CONFIGS: Dict[SectionType, SectionConfig] = {
         enable_bass=True,
         enable_chords=True,
     ),
+    SectionType.SOLO: SectionConfig(
+        typical_bars=8,
+        energy_level=0.88,
+        drum_density=0.88,
+        instrument_density=0.92,
+        texture_amount=0.25,
+        filter_cutoff=1.0,
+        enable_kick=True,
+        enable_snare=True,
+        enable_hihat=True,
+        enable_bass=True,
+        enable_chords=True,
+        enable_melody=True,
+    ),
     SectionType.OUTRO: SectionConfig(
         typical_bars=8,
         energy_level=0.4,
@@ -256,6 +271,11 @@ class SongSection:
     # Automation points (normalized 0-1)
     filter_automation: List[Tuple[int, float]] = field(default_factory=list)
     volume_automation: List[Tuple[int, float]] = field(default_factory=list)
+
+    # Slice 7: Section-aware musical narrative & duet metadata
+    label: str = ""
+    occurrence_index: int = 0  # 0=V1/C1, 1=V2/C2, 2+=Final C
+    is_duet_section: bool = False
     
     @property
     def duration_ticks(self) -> int:
@@ -284,6 +304,10 @@ class Arrangement:
     
     # Score Plan: optional external chord map (tick → chord symbol)
     chord_map: Dict[int, str] = field(default_factory=dict)
+
+    # Slice 7: Duet & instrumental solo metadata
+    is_duet_mode: bool = False
+    solo_instrument: Optional[str] = None
 
     def __post_init__(self) -> None:
         if getattr(self, "score_plan_context", None) is None and self.sections:
@@ -434,6 +458,15 @@ GENRE_MOTIF_MAPPINGS: Dict[str, Dict[str, MotifAssignment]] = {
         "variation": MotifAssignment(0, "invert", {}),
         "chorus": MotifAssignment(0, "retrograde", {}),
         "outro": MotifAssignment(0, "augment", {"factor": 2.0}),
+    },
+    "funk": {
+        "intro": MotifAssignment(0, "fragment", {"start": 0, "length": 2}),
+        "verse": MotifAssignment(0, "original", {}),
+        "pre_chorus": MotifAssignment(0, "sequence", {"steps": 2}),
+        "chorus": MotifAssignment(1, "original", {}),
+        "bridge": MotifAssignment(0, "invert", {}),
+        "solo": MotifAssignment(1, "sequence", {"steps": 3}),
+        "outro": MotifAssignment(0, "original", {}),
     },
 }
 
@@ -727,7 +760,71 @@ ARRANGEMENT_TEMPLATES: Dict[str, List[Tuple[SectionType, int]]] = {
         (SectionType.CHORUS, 8),         # Recapitulation
         (SectionType.OUTRO, 4),          # Coda
     ],
+    'funk': [
+        (SectionType.INTRO, 4),
+        (SectionType.VERSE, 8),
+        (SectionType.PRE_CHORUS, 4),
+        (SectionType.CHORUS, 8),
+        (SectionType.VERSE, 8),
+        (SectionType.CHORUS, 8),
+        (SectionType.BRIDGE, 4),
+        (SectionType.CHORUS, 8),
+        (SectionType.OUTRO, 4),
+    ],
 }
+
+_DROP_BASED_GENRES = frozenset({'trap', 'dark_trap', 'drill', 'trap_soul', 'house', 'eskista'})
+
+_LEAD_INSTRUMENT_TOKENS = (
+    'sax', 'saxophone', 'trumpet', 'flute', 'guitar', 'overdrive_guitar',
+    'electric_guitar', 'lead', 'synth_lead', 'whine_lead', 'talkbox',
+    'brass', 'horns', 'violin', 'cello', 'clarinet', 'oboe', 'washint',
+    'masenqo', 'vocal', 'voice',
+)
+
+
+def _resolve_solo_instrument(genre_norm: str, parsed: ParsedPrompt) -> str:
+    """Select genre-idiomatic solo instrument spotlight label."""
+    if genre_norm in ROCK_FAMILY_GENRES or 'rock' in genre_norm:
+        return 'guitar'
+    if genre_norm in ('jazz', 'ethio_jazz', 'tezeta_6_8', 'ethiopian', 'ethiopian_traditional'):
+        return 'sax'
+    if genre_norm in ('funk', 'rnb', 'neo_soul'):
+        insts = [str(i).lower() for i in (getattr(parsed, 'instruments', None) or [])]
+        if any('guitar' in i for i in insts):
+            return 'guitar'
+        return 'sax'
+    if genre_norm in ('g_funk', 'west_coast', 'house', 'pop', 'trap', 'dark_trap', 'trap_soul', 'amapiano'):
+        return 'synth'
+    if genre_norm in ORCHESTRAL_FAMILY_GENRES:
+        return 'strings'
+    return 'lead'
+
+
+def _detect_duet_mode(parsed: ParsedPrompt, target_bars: int) -> bool:
+    """Detect duet / call-and-response multi-voice mode from prompt hints or multi-lead full songs."""
+    raw_text = str(getattr(parsed, 'raw_prompt', '') or '').lower()
+    hints = [str(h).lower() for h in (getattr(parsed, 'section_hints', None) or [])]
+    duet_keywords = (
+        'duet',
+        'call and response',
+        'call-and-response',
+        'call_and_response',
+        'trading solos',
+        'two voices',
+        'two leads',
+        'vocal duet',
+    )
+    if any(kw in raw_text for kw in duet_keywords):
+        return True
+    if any(any(kw in h for kw in ('duet', 'call', 'trade', 'trading')) for h in hints):
+        return True
+    if target_bars >= 64:
+        insts = [str(i).lower().replace('-', '_').replace(' ', '_') for i in (getattr(parsed, 'instruments', None) or [])]
+        lead_matches = [i for i in insts if any(tok in i for tok in _LEAD_INSTRUMENT_TOKENS)]
+        if len(set(lead_matches)) >= 2:
+            return True
+    return False
 
 
 # =============================================================================
@@ -808,6 +905,7 @@ class Arranger:
         template = self._get_template(parsed.genre, parsed.section_hints)
 
         time_sig = parsed.time_signature or (4, 4)
+        genre_norm = (parsed.genre or "").lower().replace(" ", "_").replace("-", "_")
 
         parsed_dur = getattr(parsed, "target_duration_seconds", None)
         if self._explicit_target_duration is not None:
@@ -817,6 +915,36 @@ class Arranger:
         else:
             effective_duration = self.target_duration
 
+        # Proactively select duration-adaptive narrative form when duration/bars are requested
+        # (or for non-specialized templates), preserving exact motif-mapped default templates
+        # for classical & Ethiopian genres when no explicit duration/bars override is provided.
+        has_explicit_length = (
+            self._min_bars_override is not None
+            or self._explicit_target_duration is not None
+            or (parsed_dur is not None and float(parsed_dur) > 0)
+            or bool(getattr(parsed, "has_explicit_duration", False))
+        )
+        preserve_motif_template_genres = frozenset(
+            {"classical", "ethiopian", "ethio_jazz", "ethiopian_traditional", "eskista"}
+        )
+        resolved_target_bars = self._resolve_effective_target_bars(
+            parsed.bpm,
+            time_sig,
+            target_bars=self._min_bars_override,
+            effective_duration_seconds=effective_duration,
+        )
+        if (
+            not self._preserve_template_bars
+            and resolved_target_bars is not None
+            and (has_explicit_length or genre_norm not in preserve_motif_template_genres)
+        ):
+            template = self._adapt_narrative_template(
+                genre_norm,
+                template,
+                resolved_target_bars,
+                parsed,
+            )
+
         # Adjust template to meet target bars or target duration
         template = self._adjust_to_duration(
             template,
@@ -825,16 +953,63 @@ class Arranger:
             target_bars=self._min_bars_override,
             effective_duration_seconds=effective_duration,
         )
-        
+
+        total_planned_bars = sum(b for _, b in template)
+        is_duet_mode = _detect_duet_mode(parsed, total_planned_bars)
+        solo_instrument = _resolve_solo_instrument(genre_norm, parsed)
+        solo_label = (
+            f"{solo_instrument.capitalize()} Solo"
+            if solo_instrument not in ("lead", "strings")
+            else "Instrumental Solo"
+        )
+        total_choruses = sum(1 for st, _ in template if st == SectionType.CHORUS)
+
         # Build sections
         sections = []
         current_tick = 0
         variation_counter = 0
-        
+        type_occurrences: Dict[SectionType, int] = {}
+
         for section_type, bars in template:
+            occ_idx = type_occurrences.get(section_type, 0)
+            type_occurrences[section_type] = occ_idx + 1
+
             # Get base config
             config = self._get_section_config(section_type, parsed)
-            
+            if section_type == SectionType.CHORUS and occ_idx >= max(1, total_choruses - 1) and total_choruses >= 2:
+                # Final Chorus lifts to peak energy!
+                config.energy_level = min(1.0, max(config.energy_level, 0.96))
+                config.drum_density = min(1.0, max(config.drum_density, 0.95))
+                config.instrument_density = min(1.0, max(config.instrument_density, 0.96))
+
+            # Readable narrative label
+            if section_type == SectionType.INTRO:
+                sec_label = "Intro"
+            elif section_type == SectionType.OUTRO:
+                sec_label = "Outro"
+            elif section_type == SectionType.VERSE:
+                sec_label = f"Verse {occ_idx + 1}"
+            elif section_type == SectionType.PRE_CHORUS:
+                sec_label = f"Pre-Chorus {occ_idx + 1}" if occ_idx > 0 else "Pre-Chorus"
+            elif section_type == SectionType.CHORUS:
+                if total_choruses >= 3 and occ_idx == total_choruses - 1:
+                    sec_label = "Final Chorus"
+                else:
+                    sec_label = f"Chorus {occ_idx + 1}"
+            elif section_type == SectionType.BRIDGE:
+                sec_label = "Bridge" if occ_idx == 0 else f"Bridge {occ_idx + 1}"
+            elif section_type == SectionType.SOLO:
+                sec_label = solo_label if occ_idx == 0 else f"{solo_label} {occ_idx + 1}"
+            else:
+                sec_label = section_type.value.replace("_", " ").title()
+
+            is_duet_sec = is_duet_mode and section_type in (
+                SectionType.VERSE,
+                SectionType.CHORUS,
+                SectionType.BRIDGE,
+                SectionType.SOLO,
+            )
+
             # Calculate ticks using the prompt's actual time signature (e.g. 6/8, 12/8, 3/4, 4/4)
             ticks = bars_to_ticks(bars, time_sig)
             
@@ -847,6 +1022,9 @@ class Arranger:
                 config=config,
                 variation_seed=random.randint(0, 10000),
                 pattern_variation=variation_counter % 4,
+                label=sec_label,
+                occurrence_index=occ_idx,
+                is_duet_section=is_duet_sec,
             )
             
             # Add automation for intro/outro
@@ -863,7 +1041,7 @@ class Arranger:
             current_tick += ticks
             
             # Track variations
-            if section_type in [SectionType.DROP, SectionType.CHORUS, SectionType.VERSE]:
+            if section_type in [SectionType.DROP, SectionType.CHORUS, SectionType.VERSE, SectionType.SOLO]:
                 variation_counter += 1
         
         # Calculate totals
@@ -933,7 +1111,183 @@ class Arranger:
             bpm=parsed.bpm,
             time_signature=parsed.time_signature,
             tension_arc=tension_arc,
+            is_duet_mode=is_duet_mode,
+            solo_instrument=solo_instrument,
         )
+
+    def _resolve_effective_target_bars(
+        self,
+        bpm: float,
+        time_signature: Tuple[int, int] = (4, 4),
+        *,
+        target_bars: Optional[int] = None,
+        effective_duration_seconds: Optional[float] = None,
+    ) -> Optional[int]:
+        """Resolve effective target bar count matching ``_adjust_to_duration`` math."""
+        eff_max_bars = max(self.max_bars, 256)
+        if target_bars is not None:
+            try:
+                tb = int(target_bars)
+            except (TypeError, ValueError):
+                tb = 0
+            if tb > 0:
+                return min(eff_max_bars, max(4, tb))
+
+        dur = effective_duration_seconds if effective_duration_seconds is not None else self.target_duration
+        if dur is None:
+            return None
+
+        min_bars_threshold = self.min_bars
+        if self._min_bars_override is not None and self._min_bars_override > 0:
+            min_bars_threshold = min(min_bars_threshold, self._min_bars_override)
+
+        computed_bars = compute_bars_for_duration(
+            float(dur),
+            float(bpm),
+            time_signature,
+            phrase_unit_bars=4,
+            min_bars=4,
+            max_bars=eff_max_bars,
+        )
+        if self._explicit_target_duration is None and computed_bars < min_bars_threshold:
+            computed_bars = min_bars_threshold
+        return computed_bars
+
+    def _adapt_narrative_template(
+        self,
+        genre_norm: str,
+        base_template: List[Tuple[SectionType, int]],
+        target_bars: int,
+        parsed: ParsedPrompt,
+    ) -> List[Tuple[SectionType, int]]:
+        """Proactively shape song narrative form based on target duration / bar count.
+
+        - ``< 32 bars``: tight focused A/B groove (preserving exact <=16 bar short templates)
+        - ``32-56 bars`` (~1-2 min): Intro -> Verse 1 -> Chorus 1 -> Verse 2 -> Chorus 2 -> Outro
+        - ``57-63 bars``: adds Pre-Chorus & Bridge
+        - ``64+ bars`` (~2-4+ min): full narrative arc with Pre-Chorus, Bridge, Instrumental Solo,
+          and Final Chorus -> Outro
+        """
+        tb = int(target_bars)
+        hints = {str(h).strip().lower() for h in (getattr(parsed, "section_hints", None) or [])}
+        raw_prompt = str(getattr(parsed, "raw_prompt", "") or "").lower()
+
+        # Preserve compact genre-specific <=16 bar templates (e.g. ROCK_SHORT_TEMPLATE, JAZZ_SHORT_TEMPLATE)
+        if tb <= 16 and sum(b for _, b in base_template) == tb:
+            return list(base_template)
+
+        is_drop_genre = genre_norm in _DROP_BASED_GENRES
+
+        if tb < 32:
+            if tb <= 16:
+                if is_drop_genre:
+                    return [
+                        (SectionType.INTRO, 4),
+                        (SectionType.DROP, 4),
+                        (SectionType.VARIATION, 4),
+                        (SectionType.DROP, 4),
+                    ]
+                return [
+                    (SectionType.VERSE, 4),
+                    (SectionType.CHORUS, 4),
+                    (SectionType.VERSE, 4),
+                    (SectionType.CHORUS, 4),
+                ]
+            # 17..31 bars: tight focused A/B groove
+            if is_drop_genre:
+                return [
+                    (SectionType.INTRO, 4),
+                    (SectionType.DROP, 8),
+                    (SectionType.BREAKDOWN, 4),
+                    (SectionType.DROP, 8),
+                ]
+            return [
+                (SectionType.INTRO, 4),
+                (SectionType.VERSE, 8),
+                (SectionType.CHORUS, 8),
+                (SectionType.OUTRO, 4),
+            ]
+
+        if tb <= 56:
+            # 32-56 bars (~1-2 min): Intro -> Verse 1 -> Chorus 1 -> Verse 2 -> Chorus 2 -> Outro
+            if is_drop_genre:
+                tpl = [
+                    (SectionType.INTRO, 4),
+                    (SectionType.DROP, 8),
+                    (SectionType.BREAKDOWN, 8),
+                    (SectionType.BUILDUP, 4),
+                    (SectionType.DROP, 8),
+                    (SectionType.OUTRO, 4),
+                ]
+            else:
+                tpl = [
+                    (SectionType.INTRO, 4),
+                    (SectionType.VERSE, 8),
+                    (SectionType.CHORUS, 8),
+                    (SectionType.VERSE, 8),
+                    (SectionType.CHORUS, 8),
+                    (SectionType.OUTRO, 4),
+                ]
+            if "solo" in hints or "solo" in raw_prompt:
+                tpl.insert(-2, (SectionType.SOLO, 4))
+            return tpl
+
+        if tb < 64:
+            # 57-63 bars (e.g. 60 bars): Verse/Pre-Chorus/Chorus/Bridge/Final Chorus
+            if is_drop_genre:
+                return [
+                    (SectionType.INTRO, 4),
+                    (SectionType.BUILDUP, 4),
+                    (SectionType.DROP, 12),
+                    (SectionType.BREAKDOWN, 8),
+                    (SectionType.PRE_CHORUS, 4),
+                    (SectionType.DROP, 12),
+                    (SectionType.BRIDGE, 4),
+                    (SectionType.DROP, 8),
+                    (SectionType.OUTRO, 4),
+                ]
+            return [
+                (SectionType.INTRO, 4),
+                (SectionType.VERSE, 8),
+                (SectionType.PRE_CHORUS, 4),
+                (SectionType.CHORUS, 8),
+                (SectionType.VERSE, 8),
+                (SectionType.CHORUS, 8),
+                (SectionType.BRIDGE, 8),
+                (SectionType.CHORUS, 8),
+                (SectionType.OUTRO, 4),
+            ]
+
+        # 64+ bars (~2-4+ min): full narrative arc with Pre-Chorus, Bridge, Solo, Final Chorus -> Outro!
+        if tb < 76:
+            # 64-75 bars: exact 64-bar base narrative arc
+            return [
+                (SectionType.INTRO, 4),
+                (SectionType.VERSE, 8),
+                (SectionType.PRE_CHORUS, 4),
+                (SectionType.CHORUS, 8),
+                (SectionType.VERSE, 8),
+                (SectionType.CHORUS, 8),
+                (SectionType.BRIDGE, 4),
+                (SectionType.SOLO, 8),
+                (SectionType.CHORUS, 8),
+                (SectionType.OUTRO, 4),
+            ]
+
+        # 76+ bars: full 72-bar narrative form (scales cleanly to 80, 92, 104, 120, 256!)
+        return [
+            (SectionType.INTRO, 4),
+            (SectionType.VERSE, 8),
+            (SectionType.PRE_CHORUS, 4),
+            (SectionType.CHORUS, 8),
+            (SectionType.VERSE, 8),
+            (SectionType.PRE_CHORUS, 4),
+            (SectionType.CHORUS, 8),
+            (SectionType.BRIDGE, 8),
+            (SectionType.SOLO, 8),
+            (SectionType.CHORUS, 8),
+            (SectionType.OUTRO, 4),
+        ]
     
     def _get_template(
         self,
@@ -1120,7 +1474,7 @@ class Arranger:
             diff = target - sum(b for _, b in assembled)
             primary_idx = [
                 i for i, (st, _) in enumerate(assembled)
-                if st in (SectionType.VERSE, SectionType.CHORUS, SectionType.DROP, SectionType.VARIATION)
+                if st in (SectionType.VERSE, SectionType.CHORUS, SectionType.DROP, SectionType.VARIATION, SectionType.SOLO)
             ] or list(range(len(assembled)))
             secondary_idx = [
                 i for i, (st, _) in enumerate(assembled)

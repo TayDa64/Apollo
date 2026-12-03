@@ -69,6 +69,15 @@ class GenreHarmonyProfile:
     )
     qenet_mode: Optional[str] = None  # For Ethiopian genres
     scale_intervals: Tuple[int, ...] = ()  # Authoritative scale/qenet intervals from GenrePack v1
+    # Slice 7: Full section-distinct harmonic cycles (backward-compatible defaults)
+    intro_templates_minor: Tuple[Tuple[HarmonicDegree, ...], ...] = ()
+    intro_templates_major: Tuple[Tuple[HarmonicDegree, ...], ...] = ()
+    pre_chorus_templates_minor: Tuple[Tuple[HarmonicDegree, ...], ...] = ()
+    pre_chorus_templates_major: Tuple[Tuple[HarmonicDegree, ...], ...] = ()
+    solo_templates_minor: Tuple[Tuple[HarmonicDegree, ...], ...] = ()
+    solo_templates_major: Tuple[Tuple[HarmonicDegree, ...], ...] = ()
+    outro_templates_minor: Tuple[Tuple[HarmonicDegree, ...], ...] = ()
+    outro_templates_major: Tuple[Tuple[HarmonicDegree, ...], ...] = ()
 
 
 def _D(semi: int, qual: str, fn: str = "T") -> HarmonicDegree:
@@ -250,6 +259,7 @@ def _mk_profile(
 
 
 GENRE_HARMONY_PROFILES: Dict[str, GenreHarmonyProfile] = {
+    "funk": _mk_profile("funk", voicing_style="shell", v_min=_GFUNK_V_MIN, c_min=_GFUNK_C_MIN, b_min=_GFUNK_B_MIN, v_maj=_NEOSOUL_V_MAJ, c_maj=_NEOSOUL_C_MAJ, tritone=False),
     "g_funk": _mk_profile("g_funk", voicing_style="shell", v_min=_GFUNK_V_MIN, c_min=_GFUNK_C_MIN, b_min=_GFUNK_B_MIN, tritone=True),
     "boom_bap": _mk_profile("boom_bap", voicing_style="drop2", v_min=_BOOMBAP_V_MIN, c_min=_BOOMBAP_C_MIN, b_min=_BOOMBAP_B_MIN, tritone=True),
     "ethio_jazz": _mk_profile("ethio_jazz", voicing_style="shell", v_min=_ETHIO_V_MIN, c_min=_ETHIO_C_MIN, b_min=_ETHIO_B_MIN, sec_dom=False, qenet="tizita"),
@@ -286,6 +296,8 @@ _VOICING_STYLE_MAP: Dict[str, str] = {
 def _legacy_harmony_profile_lookup(key: str) -> GenreHarmonyProfile:
     if key in GENRE_HARMONY_PROFILES:
         return GENRE_HARMONY_PROFILES[key]
+    if "funk" in key and "g_funk" not in key and "gfunk" not in key:
+        return GENRE_HARMONY_PROFILES["funk"]
     if "ethio" in key and "trad" in key:
         return GENRE_HARMONY_PROFILES["ethiopian_traditional"]
     if "ethio" in key or "tezeta" in key or "tizita" in key:
@@ -320,8 +332,24 @@ def _parse_pack_cycles(
 def _is_major_cycle(cycle: Tuple[HarmonicDegree, ...]) -> bool:
     for deg in cycle:
         if deg.semitone_offset == 0:
-            return not deg.quality.startswith("m")
-    return False
+            return not deg.quality.startswith("m") and not deg.quality.startswith("dim")
+    # Infer major vs minor for non-tonic progressions (e.g. Pre-Chorus IV-V-vi-V vs bVI-bVII-iv-V)
+    has_minor_markers = any(
+        deg.semitone_offset in (3, 8)
+        or (deg.semitone_offset == 5 and deg.quality.startswith("m"))
+        or (deg.semitone_offset == 2 and deg.quality == "m7b5")
+        for deg in cycle
+    )
+    if has_minor_markers:
+        return False
+    has_major_markers = any(
+        (deg.semitone_offset == 9 and deg.quality.startswith("m"))
+        or (deg.semitone_offset == 4 and deg.quality.startswith("m"))
+        or (deg.semitone_offset == 5 and not deg.quality.startswith("m"))
+        or (deg.semitone_offset == 2 and deg.quality.startswith("m"))
+        for deg in cycle
+    )
+    return has_major_markers
 
 
 def _harmony_profile_from_runtime_spec(
@@ -370,6 +398,10 @@ def _harmony_profile_from_runtime_spec(
     v_min, v_maj = _split_section("verse", fallback.verse_templates_minor, fallback.verse_templates_major)
     c_min, c_maj = _split_section("chorus", fallback.chorus_templates_minor, fallback.chorus_templates_major)
     b_min, b_maj = _split_section("bridge", fallback.bridge_templates_minor, fallback.bridge_templates_major)
+    i_min, i_maj = _split_section("intro", fallback.intro_templates_minor, fallback.intro_templates_major)
+    pc_min, pc_maj = _split_section("pre_chorus", fallback.pre_chorus_templates_minor, fallback.pre_chorus_templates_major)
+    s_min, s_maj = _split_section("solo", fallback.solo_templates_minor, fallback.solo_templates_major)
+    o_min, o_maj = _split_section("outro", fallback.outro_templates_minor, fallback.outro_templates_major)
 
     turn_min = fallback.turnaround_minor
     turn_maj = fallback.turnaround_major
@@ -378,7 +410,6 @@ def _harmony_profile_from_runtime_spec(
         parsed_t = [parse_roman_numeral_symbol(tok) for tok in raw_t]
         degs = [HarmonicDegree(r[0], r[1], r[2]) for r in parsed_t if r is not None]
         if len(degs) >= 2:
-            # Take the pre-cadence predominant -> dominant pair if a 3-chord cadence ends on tonic
             pair = (degs[-3], degs[-2]) if (len(degs) >= 3 and degs[-1].semitone_offset == 0) else (degs[0], degs[1])
             if pack_prefers_major:
                 turn_maj = pair
@@ -415,6 +446,14 @@ def _harmony_profile_from_runtime_spec(
         turnaround_major=turn_maj,
         qenet_mode=str(qenet_mode) if qenet_mode else None,
         scale_intervals=tuple(scale_ivs),
+        intro_templates_minor=i_min,
+        intro_templates_major=i_maj,
+        pre_chorus_templates_minor=pc_min,
+        pre_chorus_templates_major=pc_maj,
+        solo_templates_minor=s_min,
+        solo_templates_major=s_maj,
+        outro_templates_minor=o_min,
+        outro_templates_major=o_maj,
     )
 
 
@@ -529,11 +568,65 @@ def generate_section_chord_map(
     v_pool = profile.verse_templates_major if is_major else profile.verse_templates_minor
     c_pool = profile.chorus_templates_major if is_major else profile.chorus_templates_minor
     b_pool = profile.bridge_templates_major if is_major else profile.bridge_templates_minor
+    i_pool = profile.intro_templates_major if is_major else profile.intro_templates_minor
+    pc_pool = profile.pre_chorus_templates_major if is_major else profile.pre_chorus_templates_minor
+    s_pool = profile.solo_templates_major if is_major else profile.solo_templates_minor
+    o_pool = profile.outro_templates_major if is_major else profile.outro_templates_minor
     turnaround = profile.turnaround_major if is_major else profile.turnaround_minor
 
+    def _pick_distinct(
+        pool: Sequence[Tuple[HarmonicDegree, ...]],
+        avoid: Sequence[Tuple[HarmonicDegree, ...]],
+        default_cycle: Sequence[HarmonicDegree],
+    ) -> List[HarmonicDegree]:
+        avoid_set = {tuple(a) for a in avoid if a}
+        if pool:
+            distinct = [c for c in pool if tuple(c) not in avoid_set]
+            chosen = rng.choice(distinct) if distinct else rng.choice(pool)
+            return list(chosen)
+        return list(default_cycle)
+
     verse_tpl: List[HarmonicDegree] = list(rng.choice(v_pool))
-    chorus_tpl: List[HarmonicDegree] = list(rng.choice(c_pool))
-    bridge_tpl: List[HarmonicDegree] = list(rng.choice(b_pool))
+    chorus_tpl: List[HarmonicDegree] = _pick_distinct(c_pool, [tuple(verse_tpl)], verse_tpl)
+    if tuple(chorus_tpl) == tuple(verse_tpl) and len(chorus_tpl) >= 2:
+        # Rotate/lift chorus harmony so Chorus NEVER clones Verse verbatim
+        chorus_tpl = [chorus_tpl[-1], *chorus_tpl[:-1]]
+
+    bridge_tpl: List[HarmonicDegree] = _pick_distinct(
+        b_pool, [tuple(verse_tpl), tuple(chorus_tpl)], chorus_tpl
+    )
+    if tuple(bridge_tpl) in (tuple(verse_tpl), tuple(chorus_tpl)):
+        bridge_tpl = (
+            [_D(9, "m7", "T"), _D(5, "maj7", "PD"), _D(2, "m7", "PD"), _D(7, "7", "D")]
+            if is_major
+            else [_D(5, "m7", "PD"), _D(8, "maj7", "MI"), _D(3, "maj7", "T"), _D(7, "7", "D")]
+        )
+
+    default_intro = [verse_tpl[0], verse_tpl[0], verse_tpl[1] if len(verse_tpl) > 1 else verse_tpl[0], verse_tpl[0]]
+    default_pre_chorus = (
+        [_D(5, "", "PD"), _D(7, "", "D"), _D(9, "m", "T"), _D(7, "7", "D")]
+        if is_major
+        else [_D(8, "maj7", "MI"), _D(5, "m7", "PD"), _D(10, "7", "MI"), _D(7, "7", "D")]
+    )
+    default_solo = (
+        [_D(0, "", "T"), _D(10, "", "MI"), _D(5, "", "PD"), _D(7, "7", "D")]
+        if is_major
+        else [_D(0, "m7", "T"), _D(5, "7", "MI"), _D(10, "7", "MI"), _D(7, "7", "D")]
+    )
+    default_outro = (
+        [_D(5, "", "PD"), _D(7, "", "D"), verse_tpl[0], verse_tpl[0]]
+        if is_major
+        else [_D(8, "maj7", "MI"), _D(7, "7", "D"), verse_tpl[0], verse_tpl[0]]
+    )
+
+    intro_tpl = _pick_distinct(i_pool, [], default_intro)
+    pre_chorus_tpl = _pick_distinct(
+        pc_pool, [tuple(verse_tpl), tuple(chorus_tpl), tuple(bridge_tpl)], default_pre_chorus
+    )
+    solo_tpl = _pick_distinct(
+        s_pool, [tuple(bridge_tpl)], default_solo
+    )
+    outro_tpl = _pick_distinct(o_pool, [], default_outro)
 
     out: Dict[int, str] = {}
     bar_idx = 1
@@ -542,22 +635,27 @@ def generate_section_chord_map(
         n_bars = max(1, int(bars))
 
         tpl: List[HarmonicDegree]
-        if sec_type in ("intro", "outro"):
-            # Tonic anchor + gentle 2-chord harmonic breathing
-            tpl = [verse_tpl[0], verse_tpl[1] if len(verse_tpl) > 1 else verse_tpl[0]]
+        if sec_type == "intro":
+            tpl = intro_tpl
+        elif sec_type == "outro":
+            tpl = outro_tpl
         elif sec_type in ("chorus", "drop"):
             tpl = chorus_tpl
-        elif sec_type in ("bridge", "pre_chorus", "breakdown"):
+        elif sec_type in ("pre_chorus", "buildup"):
+            tpl = pre_chorus_tpl
+        elif sec_type in ("bridge", "breakdown"):
             tpl = bridge_tpl
+        elif sec_type in ("solo", "variation"):
+            tpl = solo_tpl
         else:
             tpl = verse_tpl
 
         for b_off in range(n_bars):
             deg = tpl[b_off % len(tpl)]
-            # Apply functional turnaround on the final 2 bars of an 4/8+ bar section (except outro)
-            if sec_type != "outro" and n_bars >= 4 and b_off == n_bars - 2 and profile.allow_secondary_dominants:
+            # Apply functional turnaround on 8+ bar section endings without clobbering 4-bar pack cycles
+            if sec_type not in ("intro", "outro") and n_bars >= 8 and b_off == n_bars - 2 and profile.allow_secondary_dominants:
                 deg = turnaround[0]
-            elif sec_type != "outro" and n_bars >= 4 and b_off == n_bars - 1:
+            elif sec_type not in ("intro", "outro") and n_bars >= 8 and b_off == n_bars - 1:
                 if profile.allow_tritone_sub and sec_type in ("bridge", "pre_chorus") and rng.random() < 0.45:
                     deg = _D(1, "7", "TR")  # bII7 tritone sub into next section's tonic
                 else:

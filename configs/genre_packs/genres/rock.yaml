@@ -15,6 +15,16 @@ rhythm:
       role: drums
       step_grid: "X.x.O.x.X.x.O.x."
       mandatory: true
+harmony:
+  grammar:
+    section_cycles:
+      intro: [["i5", "i5", "bVII5", "i5"], ["I5", "I5", "bVII5", "I5"]]
+      verse: [["i5", "bVII5", "bVI5", "bVII5"], ["i5", "iv5", "bVI5", "V5"], ["I5", "bVII5", "IV5", "I5"]]
+      pre_chorus: [["bVI5", "bVII5", "iv5", "V5"], ["ii5", "IV5", "vi5", "V5"]]
+      chorus: [["i5", "bVI5", "bIII5", "bVII5"], ["I5", "V5", "vi5", "IV5"]]
+      bridge: [["iv5", "bVI5", "bIII5", "V5"], ["vi5", "IV5", "ii5", "V5"]]
+      solo: [["i5", "bVII5", "IV5", "V5"], ["I5", "IV5", "bVII5", "V5"]]
+      outro: [["bVI5", "bVII5", "i5", "i5"], ["IV5", "V5", "I5", "I5"]]
 exemplars:
   - name: nineties_live_rock_band
     description: 100bpm E minor 1990s rock song with crunchy electric guitar, picked bass, and live kit

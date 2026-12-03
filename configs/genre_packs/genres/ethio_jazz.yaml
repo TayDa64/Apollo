@@ -42,6 +42,15 @@ harmony:
     allow_secondary_dominants: false
     allow_tritone_sub: false
     allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      intro: [["i", "i", "Vsus4", "i"]]
+      verse: [["i", "i", "bVImaj7", "Vsus4"], ["i7", "iv7", "Vsus4", "i7"]]
+      pre_chorus: [["bVImaj7", "iv7", "Vsus4", "V7"]]
+      chorus: [["bVImaj7", "i", "bVImaj7", "Vsus4"], ["iv7", "i7", "bVImaj7", "V7"]]
+      bridge: [["iv7", "bVImaj7", "ii7b5", "V7"]]
+      solo: [["i7", "bVImaj7", "iv7", "Vsus4"]]
+      outro: [["bVImaj7", "Vsus4", "i", "i"]]
 roles:
   requires_drums: true
   bass_kick_mode: independent

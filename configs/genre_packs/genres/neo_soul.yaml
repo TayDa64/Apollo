@@ -47,6 +47,15 @@ harmony:
     allow_secondary_dominants: true
     allow_tritone_sub: true
     allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      intro: [["i9", "IV13", "i9", "IV13"], ["Imaj9", "iv9", "Imaj9", "bVII9"]]
+      verse: [["i9", "IV13", "bVIImaj9", "V7"], ["ii9", "V13", "Imaj9", "VI7"]]
+      pre_chorus: [["bVImaj9", "iv9", "ii7b5", "bII7"], ["iii7", "VI7", "ii9", "V13"]]
+      chorus: [["bVImaj9", "bVII13", "i9", "IV13"], ["IVmaj9", "III7", "vi9", "II9"]]
+      bridge: [["bIIImaj9", "iv9", "ii7b5", "V7"], ["bVImaj9", "bVII9", "Imaj9", "V13"]]
+      solo: [["i9", "IV13", "bVIImaj9", "IV13"], ["ii9", "V13", "Imaj9", "bVII9"]]
+      outro: [["bVImaj9", "bII7", "i9", "i9"], ["bVII9", "V13", "Imaj9", "Imaj9"]]
 roles:
   mandatory_instruments: ["rhodes", "bass", "kick", "snare", "hihat"]
   recommended_instruments: ["guitar", "organ", "strings", "rim"]

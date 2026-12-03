@@ -291,9 +291,10 @@ class MusicGenJSONRPCServer:
             "analyze_output": self._handle_analyze_output,
         }
 
-        # Slice 5A/5B/6 additive JSON-RPC methods forwarded to AgentBridgeRegistry.handle_jsonrpc
+        # Slice 5A/5B/6/7 additive JSON-RPC methods forwarded to AgentBridgeRegistry.handle_jsonrpc
         for bridge_method in (
             "rsi/record_feedback",
+            "rsi/repair_highlighted",
             "rsi/list_proposals",
             "rsi/generate_proposals",
             "rsi/approve_proposal",

@@ -66,6 +66,7 @@ public:
     static constexpr const char* kMethodSetRsiDistillOptIn     = "rsi/set_distill_opt_in";
     static constexpr const char* kMethodExportRsiDistillBundle = "rsi/export_distill_bundle";
     static constexpr const char* kMethodListGenrePacks         = "genre/list_packs";
+    static constexpr const char* kMethodRepairHighlighted      = "rsi/repair_highlighted";
 
     explicit AgentBridgeClient(const juce::String& jsonRpcEndpoint = "http://127.0.0.1:8765");
     ~AgentBridgeClient();
@@ -152,6 +153,14 @@ public:
                              ResponseCallback onResponse = {});
 
     //==============================================================================
+    // Additive Slice 7 JSON-RPC helper (strictly SCHEMA_VERSION = 1)
+    juce::var repairHighlightedSections(const ProducerFeedbackPayload& critique,
+                                        const juce::var& scorePlan = {},
+                                        const juce::String& midiPath = {},
+                                        const juce::String& providerId = {},
+                                        ResponseCallback onResponse = {});
+
+    //==============================================================================
     // Pure JSON-RPC 2.0 payload builders & parsers (SCHEMA_VERSION = 1)
     static juce::var buildJsonRpcEnvelope(const juce::String& method,
                                           const juce::var& params,
@@ -189,6 +198,10 @@ public:
                                                        const juce::String& strictLeakageMode = "filter",
                                                        const juce::String& bundleId = {});
     static juce::var buildListGenrePacksParams(bool includeAbstract = false);
+    static juce::var buildRepairHighlightedParams(const ProducerFeedbackPayload& critique,
+                                                  const juce::var& scorePlan = {},
+                                                  const juce::String& midiPath = {},
+                                                  const juce::String& providerId = {});
 
     static std::vector<RsiProposalCardData> parseProposalsFromVar(const juce::var& payload);
     static std::vector<RsiProposalCardData> parseProposalsFromJson(const juce::String& jsonStr);

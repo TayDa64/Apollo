@@ -212,6 +212,9 @@ class GepaGenrePackEvolver:
             "after_fields": dict(proposal.get("after_fields") or {}),
             "pareto_scores": dict(proposal.get("pareto_scores") or {}),
             "negative_pattern_notes": list(proposal.get("negative_pattern_notes") or []),
+            "critique_count": int(proposal.get("critique_count", 0)),
+            "highlighted_sections": list(proposal.get("highlighted_sections") or []),
+            "highlighted_tracks": list(proposal.get("highlighted_tracks") or []),
             "requires_human_approval": True,
         }
 
@@ -409,6 +412,108 @@ class GepaGenrePackEvolver:
                 after_fields["roles.recommended_instruments"] = list(rec_insts)
                 diff_lines.append(f"roles.recommended_instruments: +'{inst_to}' (replaces '{inst_from}')")
 
+        # 5b. Producer Markdown critiques (opinion_markdown + highlighted_sections + highlighted_tracks)
+        raw_sec_counts = agg.get("highlighted_section_counts")
+        sec_counts: Dict[str, int] = dict(raw_sec_counts) if isinstance(raw_sec_counts, dict) else {}
+        raw_trk_counts = agg.get("highlighted_track_counts")
+        trk_counts: Dict[str, int] = dict(raw_trk_counts) if isinstance(raw_trk_counts, dict) else {}
+        critique_opinions: List[Dict[str, Any]] = [
+            dict(o) for o in (agg.get("opinion_excerpts") or []) if isinstance(o, dict)
+        ]
+
+        # Backfill directly from feedback_rows when caller passed a custom agg dict
+        if not critique_opinions and feedback_rows:
+            for row in feedback_rows:
+                if not isinstance(row, dict):
+                    continue
+                op = str(row.get("opinion_markdown") or "").strip()
+                r_secs = [str(s).strip() for s in (row.get("highlighted_sections") or []) if str(s or "").strip()]
+                r_trks = [str(t).strip() for t in (row.get("highlighted_tracks") or []) if str(t or "").strip()]
+                for s in r_secs:
+                    sec_counts[s] = sec_counts.get(s, 0) + 1
+                for t in r_trks:
+                    trk_counts[t] = trk_counts.get(t, 0) + 1
+                if op:
+                    critique_opinions.append({
+                        "feedback_id": str(row.get("feedback_id") or ""),
+                        "binary_label": row.get("binary_label"),
+                        "highlighted_sections": r_secs,
+                        "highlighted_tracks": r_trks,
+                        "opinion": re.sub(r"\s+", " ", op).strip()[:240],
+                    })
+
+        top_highlighted_sections = [
+            k for k, _v in sorted(sec_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+        ]
+        top_highlighted_tracks = [
+            k for k, _v in sorted(trk_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+        ]
+        critique_count = max(int(agg.get("critique_count") or 0), len(critique_opinions))
+
+        for entry in critique_opinions:
+            op_text = str(entry.get("opinion") or "").strip()
+            if not op_text:
+                continue
+            r_secs = [str(s).strip() for s in (entry.get("highlighted_sections") or []) if str(s or "").strip()]
+            r_trks = [str(t).strip() for t in (entry.get("highlighted_tracks") or []) if str(t or "").strip()]
+            scope_bits: List[str] = []
+            if r_secs:
+                scope_bits.append(", ".join(r_secs[:3]))
+            if r_trks:
+                scope_bits.append("tracks: " + ", ".join(r_trks[:3]))
+            tag = f"[{' | '.join(scope_bits)}] " if scope_bits else ""
+            formatted_note = f"{tag}{op_text[:160]}"
+            if formatted_note not in negative_notes:
+                negative_notes.append(formatted_note)
+
+            # Apply gentle bounded role_spec nudge from explicit track critique keywords when not already edited
+            op_low = op_text.lower()
+            target_roles_in_critique = {t.lower() for t in r_trks}
+            if not target_roles_in_critique:
+                for rk in ("drums", "bass", "keys", "lead", "strings", "pad"):
+                    if rk in op_low:
+                        target_roles_in_critique.add(rk)
+            for role_name in sorted(target_roles_in_critique):
+                if role_name not in role_specs:
+                    continue
+                density_key = f"roles.role_specs.{role_name}.density_range"
+                octave_key = f"roles.role_specs.{role_name}.default_octave"
+                if density_key not in after_fields:
+                    if any(w in op_low for w in ("simpler", "sparser", "less busy", "cleaner", "strip back", "tone down")):
+                        old_dr = list(role_specs[role_name]["density_range"])
+                        new_lo = round(_clamp(float(old_dr[0]) * 0.90, 0.05, 0.90), 3)
+                        new_hi = round(_clamp(float(old_dr[1]) * 0.90, max(new_lo + 0.05, 0.10), 1.0), 3)
+                        if [new_lo, new_hi] != old_dr:
+                            role_specs[role_name]["density_range"] = [new_lo, new_hi]
+                            before_fields[density_key] = old_dr
+                            after_fields[density_key] = [new_lo, new_hi]
+                            diff_lines.append(f"{density_key}: {old_dr} -> {[new_lo, new_hi]} (producer critique)")
+                    elif any(w in op_low for w in ("more pocket", "busier", "more energy", "denser", "punchier", "richer")):
+                        old_dr = list(role_specs[role_name]["density_range"])
+                        new_lo = round(_clamp(float(old_dr[0]) * 1.10, 0.05, 0.95), 3)
+                        new_hi = round(_clamp(float(old_dr[1]) * 1.10, max(new_lo + 0.05, 0.10), 1.0), 3)
+                        if [new_lo, new_hi] != old_dr:
+                            role_specs[role_name]["density_range"] = [new_lo, new_hi]
+                            before_fields[density_key] = old_dr
+                            after_fields[density_key] = [new_lo, new_hi]
+                            diff_lines.append(f"{density_key}: {old_dr} -> {[new_lo, new_hi]} (producer critique)")
+                if octave_key not in after_fields and role_specs[role_name].get("default_octave") is not None:
+                    old_oct = int(role_specs[role_name]["default_octave"])
+                    if any(w in op_low for w in ("higher", "lift melody", "octave up", "brighter hook")):
+                        new_oct = int(_clamp(old_oct + 1, 1, 7))
+                        if new_oct != old_oct:
+                            role_specs[role_name]["default_octave"] = new_oct
+                            before_fields[octave_key] = old_oct
+                            after_fields[octave_key] = new_oct
+                            diff_lines.append(f"{octave_key}: {old_oct} -> {new_oct} (producer critique)")
+                    elif any(w in op_low for w in ("lower", "deeper", "octave down")):
+                        new_oct = int(_clamp(old_oct - 1, 1, 7))
+                        if new_oct != old_oct:
+                            role_specs[role_name]["default_octave"] = new_oct
+                            before_fields[octave_key] = old_oct
+                            after_fields[octave_key] = new_oct
+                            diff_lines.append(f"{octave_key}: {old_oct} -> {new_oct} (producer critique)")
+
         # 6. Exemplar bank addition when < 4 exemplars and corroborated positive signals exist
         exemplars = list(cand_dict.get("exemplars") or [])
         pos_count = int(agg.get("positive_count", 0))
@@ -496,6 +601,18 @@ class GepaGenrePackEvolver:
             f"({base_ver} -> {proposed_ver}) from {agg['total_signals']} signals "
             f"across {agg['distinct_sessions']} sessions."
         )
+        if critique_count > 0 or top_highlighted_sections or top_highlighted_tracks:
+            focus_parts: List[str] = []
+            if top_highlighted_sections:
+                focus_parts.append(f"sections [{', '.join(top_highlighted_sections[:4])}]")
+            if top_highlighted_tracks:
+                focus_parts.append(f"tracks [{', '.join(top_highlighted_tracks[:4])}]")
+            if critique_count > 0 and focus_parts:
+                summary = f"{summary} Reflects {critique_count} producer critique(s) focusing on {' & '.join(focus_parts)}."
+            elif critique_count > 0:
+                summary = f"{summary} Reflects {critique_count} producer critique(s)."
+            else:
+                summary = f"{summary} Focuses on {' & '.join(focus_parts)}."
         now = utc_now_iso()
         return {
             "proposal_id": proposal_id,
@@ -522,6 +639,9 @@ class GepaGenrePackEvolver:
                 "zero_regression": True,
             },
             "negative_pattern_notes": negative_notes[:8],
+            "critique_count": critique_count,
+            "highlighted_sections": top_highlighted_sections,
+            "highlighted_tracks": top_highlighted_tracks,
             "requires_human_approval": True,
             "candidate_pack": cand_dict,
             "decision_reason": "",

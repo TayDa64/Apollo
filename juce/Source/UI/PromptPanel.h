@@ -192,9 +192,36 @@ public:
                                                           const juce::String& genre = {});
     ResolvedDuration resolveDurationForPrompt(const juce::String& prompt) const;
     int getSelectedDurationPresetId() const { return barsPillCombo.getSelectedId(); }
+    juce::String getSelectedDurationLabel() const { return barsPillCombo.getText(); }
+    void setSelectedDurationPreset(int presetId, bool persist = true);
+    int getPersistedDurationPresetIdForActiveThread() const;
     void selectDurationPresetForTesting(int presetId);
     double getLastResolvedDurationSeconds() const { return lastResolvedDurationSeconds; }
     bool wasLastDurationExplicit() const { return lastExplicitDuration; }
+
+    /** Slice 7 (#5): Empty-prompt auto-synthesis from active studio genre, mix & BPM context */
+    void setActiveGenreAndBpmForPromptSynthesis(const juce::String& genreName,
+                                                const juce::String& activeMixLabel,
+                                                int bpm);
+    juce::String synthesizeDefaultPromptIfEmpty() const;
+
+    /** Slice 7 (#6 & #7b): Critique sections, live Arranger highlighting & targeted repair callbacks */
+    void setSongSectionsForCritique(const std::vector<CritiqueSectionSpec>& sections);
+    const std::vector<CritiqueSectionSpec>& getSongSectionsForCritique() const { return critiqueSections; }
+    ProducerFeedbackPayload buildCritiquePayload(int binaryLabel,
+                                                 const juce::String& opinionMarkdown,
+                                                 const juce::StringArray& sectionNames,
+                                                 const std::vector<std::pair<int, int>>& barRanges,
+                                                 const juce::StringArray& trackRoles) const;
+
+    std::function<void(const juce::StringArray& sectionNames,
+                       const std::vector<std::pair<int, int>>& barRanges,
+                       const juce::StringArray& trackRoles)> onHighlightedSectionsChanged;
+    std::function<void(const ProducerFeedbackPayload& payload)> onSaveProducerCritique;
+    std::function<void(const ProducerFeedbackPayload& payload)> onRepairHighlightedRequested;
+
+    /** Slice 7 (#10): Sanitize multi-line status/error detail to a crisp single line */
+    static juce::String sanitizeSingleLineStatus(const juce::String& raw, int maxChars = 64);
 
     /** Slice 5B: Compact Vocal Pocket mode & additive bridge helpers */
     bool isVocalPocketEnabled() const { return vocalPocketEnabled; }
@@ -298,6 +325,21 @@ public:
     juce::String getLastProposalCardParetoSummary() const;
     juce::StringArray getLastProposalCardDiffLines() const;
     juce::String getProviderDisplayLabel(const juce::String& providerId) const;
+    juce::String getGenerationStatusText() const { return generationStatusLabel.getText(); }
+    juce::String getGenerationDetailText() const { return generationDetailLabel.getText(); }
+    juce::String getGenerationDetailTooltip() { return generationDetailLabel.getTooltip(); }
+    bool isLastCardCritiqueAvailable() const;
+    bool isLastCardCritiqueExpanded() const;
+    void setLastCardCritiqueExpanded(bool expanded);
+    juce::StringArray getLastCardCritiqueSectionChipLabels() const;
+    int getChatScrollY() const { return chatViewport.getViewPositionY(); }
+    void setChatScrollYForTesting(int y) { chatViewport.setViewPosition(0, juce::jmax(0, y)); }
+    int getChatContentHeight() const { return chatContainer.getHeight(); }
+    void setLastCardCritiqueOpinionForTesting(const juce::String& markdown);
+    void toggleLastCardCritiqueSectionForTesting(const juce::String& sectionName);
+    void toggleLastCardCritiqueTrackForTesting(const juce::String& trackRole);
+    void triggerLastCardSaveCritiqueForTesting();
+    void triggerLastCardRepairHighlightedForTesting();
     void triggerAskAgentForTesting() { triggerAskAgent(); }
     void triggerGenerateForTesting() { triggerGenerate(); }
     
@@ -351,10 +393,14 @@ private:
     void persistThreadsAfterMutation();
     void syncDurationControlsFromBars(int bars);
     double getPresetDurationSeconds(int presetId) const;
-    void applySelectedDurationPreset(int presetId);
+    void applySelectedDurationPreset(int presetId, bool persist = true);
+    void persistDurationPresetToActiveThread(int presetId, double durationSec);
+    void restoreDurationPresetForThread(const juce::String& threadId);
+    std::vector<CritiqueSectionSpec> getEffectiveCritiqueSections() const;
+    void wireCritiqueControlsOnCard(ChatMessageCard* card, const juce::String& genreId);
     void applyStreamChunkOnMessageThread(const AgentStreamChunk& chunk);
     void applyAgentReplyOnMessageThread(const AgentChatReply& reply);
-    void layoutChatCards(bool scrollToBottom = false);
+    void layoutChatCards(bool scrollToBottom = false, ChatMessageCard* ensureVisibleCard = nullptr);
     ChatMessageCard* findStreamingCard(const juce::String& requestId) const;
     ChatMessageCard* findProposalCard(const juce::String& proposalId) const;
     void applyRsiProposalCardOnMessageThread(const RsiProposalCardData& proposal);
@@ -420,6 +466,12 @@ private:
     double lastResolvedDurationSeconds = 0.0;
     bool lastExplicitDuration = false;
     bool vocalPocketEnabled = false;
+
+    // Slice 7 (#5 & #6): Empty-prompt studio synthesis & critique section state
+    juce::String activeSynthesisGenreName;
+    juce::String activeSynthesisMixLabel;
+    int activeSynthesisBpm = 0;
+    std::vector<CritiqueSectionSpec> critiqueSections;
 
     // Toggleable auto-attached Session Context chip
     juce::TextButton contextChipButton;

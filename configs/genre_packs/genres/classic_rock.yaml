@@ -28,8 +28,13 @@ harmony:
       weight: 0.85
   grammar:
     section_cycles:
+      intro: [["I", "bVII", "I", "bVII"], ["i", "i", "bVII", "i"]]
       verse: [["I", "bVII", "IV", "I"], ["i", "bVII", "bVI", "bVII"]]
-      chorus: [["IV", "V", "I", "bVII"]]
+      pre_chorus: [["IV", "V", "vi", "V"], ["bVI", "bVII", "iv", "V"]]
+      chorus: [["IV", "V", "I", "bVII"], ["bVI", "bVII", "i", "IV"]]
+      bridge: [["vi", "IV", "ii", "V"], ["iv", "bVI", "bIII", "V"]]
+      solo: [["I", "bVII", "IV", "V"], ["i", "IV", "bVII", "V"]]
+      outro: [["IV", "bVII", "I", "I"], ["bVI", "bVII", "i", "i"]]
 roles:
   recommended_instruments:
     $add: ["organ", "piano"]

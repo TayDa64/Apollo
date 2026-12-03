@@ -1,0 +1,186 @@
+schema_version: genre_pack_v1
+id: funk
+version: "1.0.0"
+display_name: Funk
+extends: base_rnb_soul
+family: funk
+aliases: ["classic_funk", "70s_funk", "1970s_funk", "p_funk", "pfunk", "disco_funk", "funk_groove", "slap_funk", "boogie_funk"]
+description: Authentic 1970s-style pure Funk locked on the One with tight 16th-note pocket drums, syncopated slap bass, percussive Clavinet and wah guitar stabs, and punchy brass hits.
+rhythm:
+  bpm_range: [104, 120]
+  default_bpm: 112
+  allowed_meters: [[4, 4]]
+  default_meter: [4, 4]
+  subdivision_grid: "16th"
+  feel: straight
+  swing_range: [0.04, 0.14]
+  default_swing: 0.08
+  backbeat_beats: [2.0, 4.0]
+  hihat_density: "16th"
+  hihat_rolls: false
+  half_time_snare: false
+  groove_template:
+    resolution: 16
+    humanize_timing_ms: 2.5
+    humanize_velocity_std: 0.11
+    role_pocket_ms:
+      drums: 0.0
+      bass: 2.0
+      keys: 4.0
+      lead: 6.0
+    limb_pocket_ms:
+      kick: 0.0
+      snare: 4.0
+      hihat: 1.5
+      ghost_snare: 7.0
+  timelines:
+    - name: funk_16th_pocket
+      role: drums
+      step_grid: "X.xxO.xoX.xoO.xx"
+      mandatory: true
+    - name: funk_slap_on_the_one
+      role: bass
+      step_grid: "X..x..x.o.x..x.o"
+      mandatory: true
+harmony:
+  preferred_keys: ["E", "A", "G", "D", "F"]
+  scale_systems:
+    - name: dorian
+      score_plan_mode_fallback: dorian
+      intervals: [0, 2, 3, 5, 7, 9, 10]
+      weight: 1.0
+    - name: mixolydian
+      score_plan_mode_fallback: mixolydian
+      intervals: [0, 2, 4, 5, 7, 9, 10]
+      weight: 0.95
+    - name: natural_minor
+      score_plan_mode_fallback: minor
+      intervals: [0, 2, 3, 5, 7, 8, 10]
+      weight: 0.8
+  voicing:
+    style: rootless_shell
+    voices_range: [3, 4]
+    extensions: ["7", "9", "13"]
+    allow_secondary_dominants: true
+    allow_tritone_sub: false
+    allow_modal_interchange: true
+  grammar:
+    section_cycles:
+      intro: [["i9", "i9", "IV13", "i9"], ["I9", "I9", "IV9", "I9"]]
+      verse: [["i9", "IV13", "i9", "bVII9"], ["I9", "IV9", "I9", "bVII9"]]
+      pre_chorus: [["bVImaj7", "bVII9", "iv9", "V9"], ["ii9", "iii7", "IV9", "V9"]]
+      chorus: [["IV9", "bVII9", "i9", "V9"], ["IV9", "V9", "I9", "bVII9"]]
+      bridge: [["iv9", "bVII13", "bIIImaj9", "V7"], ["vi9", "ii9", "IV9", "V9"]]
+      solo: [["i9", "IV13", "bVII9", "IV13"], ["I9", "bVII9", "IV9", "I9"]]
+      outro: [["IV9", "bVII9", "i9", "i9"], ["IV9", "V9", "I9", "I9"]]
+    cadence_turnarounds: [["ii9", "V9", "i9"], ["bVII9", "V9", "I9"]]
+roles:
+  requires_drums: true
+  bass_kick_mode: lock
+  mandatory_roles: ["drums", "bass", "keys"]
+  optional_roles: ["lead", "brass"]
+  mandatory_instruments: ["kick", "snare", "slap_bass", "clavinet"]
+  recommended_instruments: ["hihat", "guitar", "brass", "horns", "organ", "rhodes", "sax"]
+  forbidden_instruments:
+    $add: ["808_distorted", "808_drill_slide", "supersaw"]
+  forbidden_drums:
+    $add: ["trap_hihat_roll", "hihat_roll", "808"]
+  role_specs:
+    drums:
+      default_instrument: drums
+      midi_range: [35, 81]
+      density_range: [0.50, 0.88]
+      articulations: ["tight_16th_hat", "ghost_snare", "on_the_one_kick"]
+      pattern_hints: ["funk_16th_pocket", "tight_funk_kit"]
+    bass:
+      default_instrument: slap_bass
+      allowed_instruments: ["slap_bass", "bass", "electric_bass", "synth_bass"]
+      midi_range: [28, 55]
+      default_octave: 2
+      density_range: [0.45, 0.85]
+      articulations: ["thumb_slap", "octave_pop", "muted_16th"]
+      pattern_hints: ["funk_slap_on_the_one", "bouncy_slap_bass"]
+    keys:
+      default_instrument: clavinet
+      allowed_instruments: ["clavinet", "guitar", "rhodes", "organ"]
+      midi_range: [48, 84]
+      default_octave: 4
+      density_range: [0.40, 0.78]
+      articulations: ["clav_skank", "wah_guitar_chank", "staccato_9th"]
+      pattern_hints: ["pfunk_skank", "wah_guitar_stabs"]
+    lead:
+      default_instrument: brass
+      allowed_instruments: ["brass", "horns", "trumpet", "sax", "guitar", "synth_lead"]
+      midi_range: [55, 88]
+      default_octave: 4
+      density_range: [0.28, 0.68]
+      articulations: ["horn_stab", "syncopated_punch", "wah_lick"]
+      pattern_hints: ["funk_horn_stabs", "syncopated_brass_hook"]
+form:
+  phrase_unit_bars: 4
+  default_total_bars: 32
+  sections:
+    - name: Intro
+      type: intro
+      bars: 4
+      energy_range: [0.42, 0.58]
+      tension_range: [0.32, 0.48]
+    - name: Verse 1
+      type: verse
+      bars: 8
+      energy_range: [0.60, 0.76]
+      tension_range: [0.50, 0.68]
+    - name: Pre-Chorus
+      type: pre_chorus
+      bars: 4
+      energy_range: [0.74, 0.86]
+      tension_range: [0.72, 0.88]
+    - name: Chorus 1
+      type: chorus
+      bars: 8
+      energy_range: [0.86, 0.96]
+      tension_range: [0.78, 0.92]
+    - name: Bridge
+      type: bridge
+      bars: 4
+      energy_range: [0.62, 0.78]
+      tension_range: [0.64, 0.82]
+    - name: Outro
+      type: outro
+      bars: 4
+      energy_range: [0.40, 0.58]
+      tension_range: [0.30, 0.48]
+  mix_targets:
+    production_preset: vintage_warm
+    target_lufs_range: [-12.5, -9.8]
+    brightness_range: [0.52, 0.78]
+    warmth_range: [0.62, 0.86]
+    sub_bass_presence: [0.50, 0.76]
+    min_dynamic_range_db: 7.0
+verifiers:
+  hard_invariants:
+    min_scale_consistency: 0.84
+  soft_targets:
+    SC: { min: 0.84, ideal: 0.95, max: 1.00, weight: 1.1 }
+    PCE: { min: 1.9, ideal: 2.5, max: 3.1, weight: 0.9 }
+    GPS: { min: 0.70, ideal: 0.84, max: 0.95, weight: 1.0 }
+    SYNC: { min: 0.28, ideal: 0.48, max: 0.72, weight: 1.2 }
+    BKAS: { min: 0.65, ideal: 0.82, max: 0.96, weight: 1.1 }
+    VLC: { min: 0.4, ideal: 1.7, max: 2.8, weight: 1.0 }
+    POLY: { min: 2.8, ideal: 4.0, max: 5.4, weight: 0.9 }
+exemplars:
+  - name: seventies_clav_slap_jam
+    description: 112bpm E Dorian pure funk with tight 16th pocket, slap bass on the One, Clavinet skank, and horn stabs
+    meter: [4, 4]
+    bpm: 112
+    key: E
+    scale: dorian
+    chords: ["Em9", "A13", "Em9", "D9"]
+    step_grids:
+      drums: "X.xxS.xoX.xoS.xx"
+      bass: "X..x..x.o.x..x.o"
+    pattern_hints:
+      drums: funk_16th_pocket
+      bass: funk_slap_on_the_one
+      keys: pfunk_skank
+      lead: funk_horn_stabs

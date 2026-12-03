@@ -57,9 +57,13 @@ harmony:
     allow_modal_interchange: true
   grammar:
     section_cycles:
+      intro: [["i9", "i9", "iv7", "i9"]]
       verse: [["i9", "iv7", "bVII7", "bIIImaj9"], ["i9", "bVImaj7", "ii7b5", "V7"]]
-      chorus: [["iv9", "V7", "i9", "VI7"]]
+      pre_chorus: [["bVImaj7", "iv7", "ii7b5", "V7"]]
+      chorus: [["iv9", "V7", "i9", "VI7"], ["bVImaj7", "V7", "i9", "IV7"]]
       bridge: [["bIIImaj9", "ii7b5", "V7", "bII7"]]
+      solo: [["i9", "bVII7", "bVImaj7", "V7"]]
+      outro: [["ii7b5", "V7", "i9", "i9"]]
 roles:
   requires_drums: true
   bass_kick_mode: lock

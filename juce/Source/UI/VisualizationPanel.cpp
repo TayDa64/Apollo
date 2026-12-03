@@ -53,6 +53,10 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     arrangementView->setProjectState(&appState.getProjectState());
     arrangementView->setBPM(appState.getBPM());
     arrangementView->addListener(this);  // Listen for Piano Roll requests from track expand
+    arrangementView->onPlaybackModeToggled = [this](bool isLiveMix) {
+        if (onPlaybackModeToggled)
+            onPlaybackModeToggled(isLiveMix);
+    };
     addAndMakeVisible(*arrangementView);
     
     // Create piano roll
@@ -1710,4 +1714,76 @@ void VisualizationPanel::addListener(Listener* listener)
 void VisualizationPanel::removeListener(Listener* listener)
 {
     listeners.remove(listener);
+}
+
+//==============================================================================
+void VisualizationPanel::setMasterWavPlaybackMode(bool isMasterWav)
+{
+    if (arrangementView != nullptr)
+        arrangementView->setMasterWavPlaybackMode(isMasterWav);
+}
+
+bool VisualizationPanel::isMasterWavPlaybackMode() const
+{
+    return arrangementView != nullptr && arrangementView->isMasterWavPlaybackMode();
+}
+
+int VisualizationPanel::getMixModeButtonWidth() const
+{
+    return arrangementView != nullptr ? arrangementView->getMixModeButtonWidth() : 0;
+}
+
+void VisualizationPanel::setHighlightedSections(const juce::StringArray& sectionNames,
+                                                const std::vector<std::pair<int, int>>& barRanges,
+                                                const juce::StringArray& trackRoles)
+{
+    if (arrangementView != nullptr)
+        arrangementView->setHighlightedSections(sectionNames, barRanges, trackRoles);
+}
+
+void VisualizationPanel::clearHighlightedSections()
+{
+    if (arrangementView != nullptr)
+        arrangementView->clearHighlightedSections();
+}
+
+bool VisualizationPanel::hasHighlightedSections() const
+{
+    return arrangementView != nullptr && arrangementView->hasHighlightedSections();
+}
+
+const juce::StringArray& VisualizationPanel::getHighlightedSectionNames() const
+{
+    static const juce::StringArray empty;
+    return arrangementView != nullptr ? arrangementView->getHighlightedSectionNames() : empty;
+}
+
+const std::vector<std::pair<int, int>>& VisualizationPanel::getHighlightedBarRanges() const
+{
+    static const std::vector<std::pair<int, int>> empty;
+    return arrangementView != nullptr ? arrangementView->getHighlightedBarRanges() : empty;
+}
+
+const juce::StringArray& VisualizationPanel::getHighlightedTrackRoles() const
+{
+    static const juce::StringArray empty;
+    return arrangementView != nullptr ? arrangementView->getHighlightedTrackRoles() : empty;
+}
+
+void VisualizationPanel::setSongSections(const std::vector<CritiqueSectionSpec>& sections)
+{
+    if (arrangementView != nullptr)
+        arrangementView->setSongSections(sections);
+}
+
+juce::Array<int> VisualizationPanel::getHighlightedTrackIndices() const
+{
+    return arrangementView != nullptr ? arrangementView->getHighlightedTrackIndices() : juce::Array<int>();
+}
+
+std::vector<juce::Rectangle<int>> VisualizationPanel::getHighlightedTrackLaneBounds() const
+{
+    return arrangementView != nullptr
+        ? arrangementView->getHighlightedTrackLaneBounds()
+        : std::vector<juce::Rectangle<int>>();
 }

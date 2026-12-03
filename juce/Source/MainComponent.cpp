@@ -15,6 +15,7 @@
 #include "UI/Theme/LayoutConstants.h"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -1479,6 +1480,17 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
         }
     });
     transportBar->setVisible(true);
+    {
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        transportBar->onExportMasterWavRequested = [safeThis]() {
+            if (safeThis != nullptr)
+                safeThis->promptExportMasterWav();
+        };
+        transportBar->onExportLiveMixWavRequested = [safeThis]() {
+            if (safeThis != nullptr)
+                safeThis->promptExportLiveMixWav();
+        };
+    }
     addAndMakeVisible(*transportBar);
     
     // Timeline component - hidden (we use ArrangementView's timeline ruler instead)
@@ -1503,6 +1515,21 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
         promptPanel->onRepairGenerationRequested = [safeThis](const juce::String& diagJson) {
             if (safeThis != nullptr)
                 safeThis->handleRepairGenerationRequested(diagJson);
+        };
+        promptPanel->onHighlightedSectionsChanged = [safeThis](
+            const juce::StringArray& sectionNames,
+            const std::vector<std::pair<int, int>>& barRanges,
+            const juce::StringArray& trackRoles) {
+            if (safeThis != nullptr && safeThis->visualizationPanel != nullptr)
+                safeThis->visualizationPanel->setHighlightedSections(sectionNames, barRanges, trackRoles);
+        };
+        promptPanel->onSaveProducerCritique = [safeThis](const ProducerFeedbackPayload& payload) {
+            if (safeThis != nullptr)
+                safeThis->handleSaveProducerCritique(payload);
+        };
+        promptPanel->onRepairHighlightedRequested = [safeThis](const ProducerFeedbackPayload& payload) {
+            if (safeThis != nullptr)
+                safeThis->handleRepairHighlightedRequested(payload);
         };
     }
     promptPanel->setVisible(true);
@@ -1533,6 +1560,13 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
     // Visualization panel with tabbed interface (Piano Roll + Recent Files)
     visualizationPanel = std::make_unique<VisualizationPanel>(appState, audioEngine);
     visualizationPanel->addListener(this);
+    {
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        visualizationPanel->onPlaybackModeToggled = [safeThis](bool isLiveMix) {
+            if (safeThis != nullptr)
+                safeThis->syncPlaybackModeAndSafetyRamp(!isLiveMix);
+        };
+    }
     visualizationPanel->setVisible(true);
     addAndMakeVisible(*visualizationPanel);
 
@@ -1653,6 +1687,12 @@ MainComponent::~MainComponent()
 
     if (mixExportThread.joinable())
         mixExportThread.join();
+
+    if (masterWavSafetyRampActive)
+    {
+        audioEngine.setMasterGain(masterWavSafetyRampTargetGain);
+        masterWavSafetyRampActive = false;
+    }
 }
 
 //==============================================================================
@@ -1697,9 +1737,21 @@ void MainComponent::onProjectLoaded(const juce::File& file)
     {
         visualizationPanel->setBPM(loadedBpm);
         visualizationPanel->refreshMpcPadsFromProjectState();
+        visualizationPanel->clearHighlightedSections();
     }
     if (timelineComponent)
         timelineComponent->setBPM(loadedBpm);
+
+    restoreDurationPresetFromProjectState();
+    syncPromptPanelContextForSynthesis();
+    {
+        const auto sections = extractSongSectionsForCritique(nullptr);
+        if (promptPanel)
+            promptPanel->setSongSectionsForCritique(sections);
+        if (visualizationPanel)
+            visualizationPanel->setSongSections(sections);
+    }
+    syncPlaybackModeAndSafetyRamp(false);
 
     appState.markClean();
     appState.notifySessionContextChanged();
@@ -2286,6 +2338,8 @@ void MainComponent::setupBottomPanel()
     
     // Sync currentGenre from GenreSelector's initial state (defaults to "auto")
     currentGenre = genreSelector->getSelectedGenreId();
+    syncPromptPanelContextForSynthesis();
+    syncPlaybackModeAndSafetyRamp(false);
     
     // Request initial instrument data
     if (instrumentBrowser)
@@ -2526,6 +2580,7 @@ void MainComponent::transportBPMChanged(int newBPM)
     if (timelineComponent)
         timelineComponent->setBPM(clamped);
 
+    syncPromptPanelContextForSynthesis();
     currentStatus = "Tempo: " + juce::String(clamped) + " BPM";
     repaint();
 }
@@ -2645,6 +2700,177 @@ void MainComponent::promptExportMixWav()
     });
 }
 
+void MainComponent::promptExportMasterWav()
+{
+    const juce::File masterWav = audioEngine.getLoadedAudioFile();
+    if (!masterWav.existsAsFile())
+    {
+        currentStatus = "No rendered Master WAV loaded - generate a song or export Live Mix WAV.";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::warning);
+        repaint();
+        return;
+    }
+
+    juce::File suggestedDir = appState.getDefaultSaveDirectory();
+    juce::String projectName = appState.getCurrentProjectFile().existsAsFile()
+        ? appState.getCurrentProjectFile().getFileNameWithoutExtension()
+        : masterWav.getFileNameWithoutExtension();
+    juce::File initialTarget = suggestedDir.getChildFile(projectName + "_master.wav");
+
+    exportMasterWavChooser = std::make_unique<juce::FileChooser>(
+        "Export Master WAV...",
+        initialTarget,
+        "*.wav");
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    auto chooserFlags = juce::FileBrowserComponent::saveMode
+                      | juce::FileBrowserComponent::canSelectFiles
+                      | juce::FileBrowserComponent::warnAboutOverwriting;
+
+    exportMasterWavChooser->launchAsync(chooserFlags, [safeThis, masterWav](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
+
+        auto chosen = fc.getResult();
+        if (chosen == juce::File())
+            return;
+
+        if (!chosen.hasFileExtension(".wav"))
+            chosen = chosen.withFileExtension(".wav");
+
+        chosen.getParentDirectory().createDirectory();
+        const bool ok = (masterWav == chosen) ? true : masterWav.copyFileTo(chosen);
+        if (ok)
+        {
+            safeThis->currentStatus = "Exported Master WAV: " + chosen.getFileName();
+            if (safeThis->transportBar)
+                safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::success);
+            if (safeThis->visualizationPanel)
+                safeThis->visualizationPanel->refreshRecentFiles();
+        }
+        else
+        {
+            safeThis->currentStatus = "Failed to export Master WAV: " + chosen.getFileName();
+            if (safeThis->transportBar)
+                safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::error);
+        }
+        safeThis->repaint();
+    });
+}
+
+void MainComponent::promptExportLiveMixWav()
+{
+    if (mixExportInProgress.load())
+    {
+        currentStatus = "Live Mix WAV export already in progress...";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::warning);
+        repaint();
+        return;
+    }
+
+    if (audioEngine.isAudioRecording() || audioEngine.getAudioTrackEngine().isCountingIn())
+    {
+        currentStatus = "Stop audio recording before exporting Live Mix WAV.";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::warning);
+        repaint();
+        return;
+    }
+
+    if ((!audioEngine.hasMidiLoaded() && !audioEngine.getAudioTrackEngine().hasAnyClips())
+        || audioEngine.getTotalDuration() <= 0.0001)
+    {
+        currentStatus = "No Live Mix MIDI stems or Audio Tracks loaded to bounce.";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::error);
+        repaint();
+        return;
+    }
+
+    juce::File suggestedDir = appState.getDefaultSaveDirectory();
+    juce::String projectName = appState.getCurrentProjectFile().existsAsFile()
+        ? appState.getCurrentProjectFile().getFileNameWithoutExtension()
+        : ("apollo_session_" + juce::Time::getCurrentTime().formatted("%Y%m%d_%H%M%S"));
+    juce::File initialTarget = suggestedDir.getChildFile(projectName + "_live_mix.wav");
+
+    exportMixWavChooser = std::make_unique<juce::FileChooser>(
+        "Export Live Mix WAV (24-bit Stereo)...",
+        initialTarget,
+        "*.wav");
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    auto chooserFlags = juce::FileBrowserComponent::saveMode
+                      | juce::FileBrowserComponent::canSelectFiles
+                      | juce::FileBrowserComponent::warnAboutOverwriting;
+
+    exportMixWavChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
+
+        auto chosen = fc.getResult();
+        if (chosen == juce::File())
+            return;
+
+        if (!chosen.hasFileExtension(".wav"))
+            chosen = chosen.withFileExtension(".wav");
+
+        if (safeThis->mixExportInProgress.exchange(true))
+            return;
+
+        const double sr = safeThis->audioEngine.getSampleRate() > 0.0
+            ? safeThis->audioEngine.getSampleRate()
+            : 44100.0;
+
+        // Force Live Mix path during offline bounce while preserving user's prior playback mode and faders.
+        const bool prevPreferLive = safeThis->audioEngine.isPreferLiveTracksMix();
+        safeThis->suppressMasterWavSafetyRamp = true;
+        if (!prevPreferLive)
+            safeThis->audioEngine.setPreferLiveTracksMix(true);
+
+        safeThis->currentStatus = "Bouncing 24-bit Live Mix WAV: " + chosen.getFileName() + "...";
+        if (safeThis->transportBar)
+            safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::primary);
+        safeThis->repaint();
+
+        if (safeThis->mixExportThread.joinable())
+            safeThis->mixExportThread.join();
+
+        mmg::AudioEngine* enginePtr = &safeThis->audioEngine;
+        safeThis->mixExportThread = std::thread([safeThis, enginePtr, chosen, sr, prevPreferLive]() {
+            const bool ok = enginePtr->renderToWavFile(chosen, sr, 24);
+
+            juce::MessageManager::callAsync([safeThis, chosen, ok, prevPreferLive]() {
+                if (safeThis == nullptr)
+                    return;
+
+                if (!prevPreferLive)
+                    safeThis->audioEngine.setPreferLiveTracksMix(false);
+                safeThis->suppressMasterWavSafetyRamp = false;
+                safeThis->syncPlaybackModeAndSafetyRamp(false);
+                safeThis->mixExportInProgress.store(false);
+
+                if (ok)
+                {
+                    safeThis->currentStatus = "Exported 24-bit Live Mix WAV: " + chosen.getFileName();
+                    if (safeThis->transportBar)
+                        safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::success);
+                    if (safeThis->visualizationPanel)
+                        safeThis->visualizationPanel->refreshRecentFiles();
+                }
+                else
+                {
+                    safeThis->currentStatus = "Failed to export Live Mix WAV: " + chosen.getFileName();
+                    if (safeThis->transportBar)
+                        safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::error);
+                }
+                safeThis->repaint();
+            });
+        });
+    });
+}
+
 void MainComponent::transportOpenFileRequested(const juce::File& file)
 {
     if (!file.existsAsFile())
@@ -2675,6 +2901,7 @@ void MainComponent::promptSaveProject(bool forceSaveAs,
 {
     if (!forceSaveAs && !exportMidiOnly && appState.getCurrentProjectFile().existsAsFile())
     {
+        persistDurationPresetToProjectState();
         const bool ok = appState.saveProject();
         currentStatus = ok
             ? ("Saved project: " + appState.getCurrentProjectFile().getFileName())
@@ -2720,6 +2947,7 @@ void MainComponent::promptSaveProject(bool forceSaveAs,
         if (!chosen.hasFileExtension(".mmg;.mid;.midi"))
             chosen = chosen.withFileExtension(defaultExt);
 
+        safeThis->persistDurationPresetToProjectState();
         const bool ok = safeThis->appState.saveProjectAs(chosen);
         safeThis->currentStatus = ok
             ? ("Saved: " + chosen.getFileName())
@@ -3258,6 +3486,7 @@ void MainComponent::handleGenreMixChanged(const GenreMixRecipeSpec& recipe, bool
     if (!active)
     {
         currentStatus = "Genre mix cleared";
+        syncPromptPanelContextForSynthesis();
         if (promptPanel)
             promptPanel->showStatusNotice("Genre Mix", "Cleared - single genre mode");
         repaint();
@@ -3266,6 +3495,7 @@ void MainComponent::handleGenreMixChanged(const GenreMixRecipeSpec& recipe, bool
 
     const juce::String mixLabel = recipe.displayName.isNotEmpty() ? recipe.displayName : recipe.baseGenre;
     currentStatus = "Genre mix active: " + mixLabel;
+    syncPromptPanelContextForSynthesis();
     if (promptPanel)
     {
         promptPanel->showStatusNotice("Genre Mix", "Composing " + mixLabel + "...");
@@ -3488,6 +3718,572 @@ void MainComponent::handleRepairGenerationRequested(const juce::String& diagnost
     promptPanel->showStatusNotice("Repair", "Sending surgical repair turn...");
     agentChatRequested(req);
     repaint();
+}
+
+void MainComponent::syncPlaybackModeAndSafetyRamp(bool allowSafetyRamp)
+{
+    const bool isMasterWav = audioEngine.isUsingAudioFilePlayback();
+    if (visualizationPanel && visualizationPanel->isMasterWavPlaybackMode() != isMasterWav)
+        visualizationPanel->setMasterWavPlaybackMode(isMasterWav);
+
+    if (isMasterWav != lastMasterWavPlaybackMode)
+    {
+        const bool switchedLiveToMaster = (!lastMasterWavPlaybackMode && isMasterWav);
+        lastMasterWavPlaybackMode = isMasterWav;
+
+        if (switchedLiveToMaster && allowSafetyRamp && !suppressMasterWavSafetyRamp
+            && audioEngine.hasAudioFileLoaded() && audioEngine.hasMidiLoaded())
+        {
+            startMasterWavSafetyRamp();
+        }
+        else if (!isMasterWav && masterWavSafetyRampActive)
+        {
+            audioEngine.setMasterGain(masterWavSafetyRampTargetGain);
+            masterWavSafetyRampActive = false;
+        }
+    }
+}
+
+void MainComponent::startMasterWavSafetyRamp()
+{
+    const float targetGain = masterWavSafetyRampActive
+        ? masterWavSafetyRampTargetGain
+        : audioEngine.getMasterGain();
+    if (targetGain <= 0.08f)
+        return;
+
+    // Estimate Live Mix fader average so Master WAV fades in gently without a headphone volume spike.
+    float avgTrackVol = 0.0f;
+    int activeTracks = 0;
+    auto mixerNode = appState.getProjectState().getMixerNode();
+    if (mixerNode.isValid())
+    {
+        for (const auto& child : mixerNode)
+        {
+            if (child.hasType(Project::IDs::TRACK) && !Project::ProjectState::isAudioTrack(child))
+            {
+                const bool muted = (bool)child.getProperty(Project::IDs::mute, false);
+                avgTrackVol += muted ? 0.0f : (float)(double)child.getProperty(Project::IDs::volume, 0.8f);
+                ++activeTracks;
+            }
+        }
+    }
+    const float liveFactor = (activeTracks > 0)
+        ? juce::jlimit(0.18f, 0.45f, (avgTrackVol / (float)activeTracks) * 0.55f)
+        : 0.25f;
+
+    masterWavSafetyRampTargetGain = targetGain;
+    masterWavSafetyRampStartGain = targetGain * liveFactor;
+    masterWavSafetyRampLastGain = masterWavSafetyRampStartGain;
+    masterWavSafetyRampStartMs = juce::Time::currentTimeMillis();
+    masterWavSafetyRampActive = true;
+    audioEngine.setMasterGain(masterWavSafetyRampStartGain);
+}
+
+void MainComponent::tickMasterWavSafetyRamp()
+{
+    if (!masterWavSafetyRampActive)
+        return;
+
+    // Respect immediate manual Master Volume adjustments during ramp.
+    if (std::abs(audioEngine.getMasterGain() - masterWavSafetyRampLastGain) > 0.03f)
+    {
+        masterWavSafetyRampActive = false;
+        return;
+    }
+
+    constexpr double kRampDurationMs = 400.0;
+    const double elapsedMs = (double)(juce::Time::currentTimeMillis() - masterWavSafetyRampStartMs);
+    const double t = juce::jlimit(0.0, 1.0, elapsedMs / kRampDurationMs);
+    const double eased = t * t * (3.0 - 2.0 * t);
+    const float nextGain = masterWavSafetyRampStartGain
+        + (float)eased * (masterWavSafetyRampTargetGain - masterWavSafetyRampStartGain);
+    masterWavSafetyRampLastGain = nextGain;
+    audioEngine.setMasterGain(nextGain);
+
+    if (t >= 1.0)
+    {
+        audioEngine.setMasterGain(masterWavSafetyRampTargetGain);
+        masterWavSafetyRampActive = false;
+    }
+}
+
+void MainComponent::syncPromptPanelContextForSynthesis()
+{
+    if (!promptPanel)
+        return;
+
+    juce::String genreDisplay = currentGenre;
+    juce::String activeMixLabel;
+    if (genreSelector)
+    {
+        const auto selectedDisplay = genreSelector->getSelectedGenreDisplayName().trim();
+        if (selectedDisplay.isNotEmpty())
+            genreDisplay = selectedDisplay;
+        activeMixLabel = genreSelector->getActiveMixSummaryLabel().trim();
+    }
+    promptPanel->setActiveGenreAndBpmForPromptSynthesis(genreDisplay, activeMixLabel, appState.getBPM());
+}
+
+void MainComponent::persistDurationPresetToProjectState()
+{
+    if (!promptPanel)
+        return;
+
+    auto& root = appState.getProjectState().getState();
+    auto genNode = root.getChildWithName(Project::IDs::GENERATION);
+    if (!genNode.isValid())
+    {
+        genNode = juce::ValueTree(Project::IDs::GENERATION);
+        root.addChild(genNode, -1, nullptr);
+    }
+
+    const int presetId = promptPanel->getSelectedDurationPresetId();
+    genNode.setProperty(juce::Identifier("durationPreset"), presetId, nullptr);
+    genNode.setProperty(Project::IDs::bars, appState.getDurationBars(), nullptr);
+    genNode.setProperty(Project::IDs::durationSeconds, promptPanel->getLastResolvedDurationSeconds(), nullptr);
+}
+
+void MainComponent::restoreDurationPresetFromProjectState()
+{
+    if (!promptPanel)
+        return;
+
+    auto genNode = appState.getProjectState().getState().getChildWithName(Project::IDs::GENERATION);
+    if (!genNode.isValid())
+        return;
+
+    const juce::Identifier kDurationPresetId("durationPreset");
+    if (genNode.hasProperty(kDurationPresetId))
+    {
+        const int savedPreset = (int)genNode.getProperty(kDurationPresetId, PromptPanel::kDurationAutoId);
+        if (savedPreset > 0)
+            promptPanel->setSelectedDurationPreset(savedPreset, false);
+    }
+    else if (genNode.hasProperty(Project::IDs::bars))
+    {
+        const int savedBars = juce::jlimit(4, 256, (int)genNode.getProperty(Project::IDs::bars, 8));
+        appState.setDurationBars(savedBars);
+        if (savedBars == 8 || savedBars == 16 || savedBars == 32 || savedBars == 64)
+            promptPanel->setSelectedDurationPreset(savedBars, false);
+    }
+}
+
+std::vector<CritiqueSectionSpec> MainComponent::extractSongSectionsForCritique(const GenerationResult* result) const
+{
+    std::vector<CritiqueSectionSpec> out;
+
+    double totalSec = 0.0;
+    if (result != nullptr && result->duration > 0.5f)
+        totalSec = (double)result->duration;
+    if (totalSec <= 0.5)
+        totalSec = audioEngine.getMidiPlayer().getTotalDuration();
+    if (totalSec <= 0.5)
+        totalSec = audioEngine.getTotalDuration();
+
+    double bpm = audioEngine.getMidiPlayer().getBPM();
+    if (bpm < 30.0)
+        bpm = (double)juce::jlimit(40, 240, appState.getBPM());
+
+    int totalBars = appState.getDurationBars();
+    if (totalSec > 0.5 && bpm >= 30.0)
+        totalBars = juce::jmax(4, (int)std::round(totalSec / ((60.0 / bpm) * 4.0)));
+    totalBars = juce::jlimit(4, 256, totalBars);
+
+    // 1. Try reading exact section bar ranges from sibling render report JSON
+    const juce::String midiPath = (result != nullptr && result->midiPath.isNotEmpty())
+        ? result->midiPath
+        : currentSongMidiPath;
+    if (midiPath.isNotEmpty())
+    {
+        juce::File midiFile(midiPath);
+        auto parseSectionsArray = [&out](const juce::var& arrVar) {
+            if (!arrVar.isArray())
+                return;
+            int cursorBar = 1;
+            for (const auto& item : *arrVar.getArray())
+            {
+                if (auto* obj = item.getDynamicObject())
+                {
+                    CritiqueSectionSpec spec;
+                    spec.name = obj->getProperty("name").toString().trim();
+                    spec.sectionType = obj->getProperty("section_type").toString().trim();
+                    if (spec.sectionType.isEmpty())
+                        spec.sectionType = obj->getProperty("type").toString().trim();
+                    if (spec.name.isEmpty())
+                        spec.name = spec.sectionType.isNotEmpty() ? spec.sectionType : ("Section " + juce::String((int)out.size() + 1));
+
+                    const int bars = obj->hasProperty("bars") ? juce::jmax(1, (int)obj->getProperty("bars")) : 0;
+                    if (obj->hasProperty("start_bar") && obj->hasProperty("end_bar"))
+                    {
+                        int s = (int)obj->getProperty("start_bar");
+                        int e = (int)obj->getProperty("end_bar");
+                        if (s <= 0)
+                        {
+                            spec.startBar = s + 1;
+                            spec.endBar = juce::jmax(spec.startBar, e);
+                        }
+                        else
+                        {
+                            spec.startBar = s;
+                            spec.endBar = juce::jmax(spec.startBar, e);
+                        }
+                        cursorBar = spec.endBar + 1;
+                    }
+                    else
+                    {
+                        const int span = (bars > 0) ? bars : 4;
+                        spec.startBar = cursorBar;
+                        spec.endBar = cursorBar + span - 1;
+                        cursorBar = spec.endBar + 1;
+                    }
+                    out.push_back(spec);
+                }
+            }
+        };
+
+        if (midiFile.existsAsFile())
+        {
+            auto reportFile = midiFile.getParentDirectory().getChildFile(
+                midiFile.getFileNameWithoutExtension() + "_render_report.json");
+            if (reportFile.existsAsFile())
+            {
+                auto parsed = juce::JSON::parse(reportFile);
+                if (auto* obj = parsed.getDynamicObject())
+                {
+                    parseSectionsArray(obj->getProperty("sections"));
+                    if (out.empty())
+                    {
+                        if (auto plan = obj->getProperty("score_plan"); auto* planObj = plan.getDynamicObject())
+                            parseSectionsArray(planObj->getProperty("sections"));
+                    }
+                }
+            }
+
+            // Also inspect project_metadata.json when render report lacks sections
+            if (out.empty())
+            {
+                if (auto metaEntry = findMetadataEntryForMidi(midiFile); auto* metaObj = metaEntry.getDynamicObject())
+                {
+                    parseSectionsArray(metaObj->getProperty("sections"));
+                    if (out.empty())
+                    {
+                        if (auto outputs = metaObj->getProperty("outputs"); auto* outObj = outputs.getDynamicObject())
+                            parseSectionsArray(outObj->getProperty("sections"));
+                    }
+                    if (out.empty())
+                    {
+                        if (auto plan = metaObj->getProperty("score_plan"); auto* planObj = plan.getDynamicObject())
+                            parseSectionsArray(planObj->getProperty("sections"));
+                    }
+                }
+            }
+        }
+    }
+
+    if (!out.empty())
+        return out;
+
+    // 2. Fall back to GenerationResult::sections names (preserving Bridge, Pre-Chorus, Solo, Outro)
+    juce::StringArray names;
+    if (result != nullptr && !result->sections.isEmpty())
+    {
+        std::map<juce::String, int> seenCounts;
+        for (const auto& rawName : result->sections)
+        {
+            auto trimmed = rawName.trim();
+            if (trimmed.isEmpty())
+                continue;
+            const auto key = trimmed.toLowerCase();
+            const int countSoFar = ++seenCounts[key];
+            if (countSoFar > 1 && !trimmed.containsAnyOf("0123456789"))
+                trimmed = trimmed + " " + juce::String(countSoFar);
+            names.add(trimmed);
+        }
+    }
+    if (names.isEmpty())
+    {
+        if (totalBars <= 16)
+            names = { "Intro", "Verse 1", "Chorus 1", "Bridge", "Outro" };
+        else if (totalBars <= 48)
+            names = { "Intro", "Verse 1", "Chorus 1", "Verse 2", "Bridge", "Chorus 2", "Outro" };
+        else
+            names = { "Intro", "Verse 1", "Pre-Chorus", "Chorus 1", "Verse 2", "Chorus 2", "Bridge", "Solo", "Final Chorus", "Outro" };
+    }
+
+    const int count = juce::jmax(1, names.size());
+    int barCursor = 1;
+    for (int i = 0; i < count; ++i)
+    {
+        const int remainingBars = juce::jmax(1, totalBars - barCursor + 1);
+        const int remainingSections = count - i;
+        const int span = (i == count - 1)
+            ? remainingBars
+            : juce::jmax(1, remainingBars / remainingSections);
+
+        CritiqueSectionSpec spec;
+        spec.name = names[i].trim();
+        if (spec.name.isEmpty())
+            spec.name = "Section " + juce::String(i + 1);
+        spec.sectionType = spec.name.toLowerCase().replaceCharacter(' ', '_');
+        spec.startBar = barCursor;
+        spec.endBar = juce::jmax(barCursor, barCursor + span - 1);
+        out.push_back(spec);
+        barCursor = spec.endBar + 1;
+    }
+
+    return out;
+}
+
+void MainComponent::handleSaveProducerCritique(const ProducerFeedbackPayload& payload)
+{
+    if (!promptPanel)
+        return;
+
+    ProducerFeedbackPayload enriched = payload;
+    if (enriched.genreId.trim().isEmpty())
+        enriched.genreId = currentSongGenre.isNotEmpty() ? currentSongGenre : currentGenre;
+    if (enriched.sessionId.trim().isEmpty())
+    {
+        auto projName = appState.getCurrentProjectFile().getFileNameWithoutExtension().trim();
+        enriched.sessionId = projName.isNotEmpty() ? projName : promptPanel->getActiveThreadId();
+    }
+    if (enriched.signalType.trim().isEmpty())
+        enriched.signalType = (enriched.binaryLabel < 0) ? "undone" : "manual_edit";
+
+    juce::String targetDesc = enriched.highlightedSections.isEmpty()
+        ? juce::String("song")
+        : enriched.highlightedSections.joinIntoString(", ");
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    promptPanel->getRsiBridgeClient().recordRsiFeedback(
+        enriched,
+        [safeThis, targetDesc](const AgentBridgeClient::RpcResponse& resp) {
+            if (safeThis == nullptr)
+                return;
+            juce::MessageManager::callAsync([safeThis, targetDesc, resp]() {
+                if (safeThis == nullptr)
+                    return;
+                if (resp.ok)
+                {
+                    safeThis->currentStatus = "Saved critique for " + targetDesc;
+                    if (safeThis->transportBar)
+                        safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::success);
+                    if (safeThis->promptPanel)
+                        safeThis->promptPanel->showStatusNotice("Critique", safeThis->currentStatus);
+                }
+                else
+                {
+                    const auto err = resp.errorMessage.isNotEmpty()
+                        ? resp.errorMessage
+                        : juce::String("Backend unavailable for critique persistence");
+                    safeThis->currentStatus = "Critique save failed: " + err;
+                    if (safeThis->transportBar)
+                        safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::error);
+                    if (safeThis->promptPanel)
+                        safeThis->promptPanel->showStatusNotice("Critique Error", err);
+                }
+                safeThis->repaint();
+            });
+        });
+}
+
+void MainComponent::handleRepairHighlightedRequested(const ProducerFeedbackPayload& payload)
+{
+    if (!promptPanel)
+        return;
+
+    ProducerFeedbackPayload enriched = payload;
+    if (enriched.genreId.trim().isEmpty())
+        enriched.genreId = currentSongGenre.isNotEmpty() ? currentSongGenre : currentGenre;
+    if (enriched.sessionId.trim().isEmpty())
+    {
+        auto projName = appState.getCurrentProjectFile().getFileNameWithoutExtension().trim();
+        enriched.sessionId = projName.isNotEmpty() ? projName : promptPanel->getActiveThreadId();
+    }
+
+    currentStatus = "Repairing highlighted sections...";
+    if (transportBar)
+        transportBar->showTransientStatus(currentStatus, AppColours::primary);
+    promptPanel->showStatusNotice("Repair", currentStatus);
+    repaint();
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    promptPanel->getRsiBridgeClient().repairHighlightedSections(
+        enriched,
+        {},
+        currentSongMidiPath,
+        promptPanel->getSelectedProviderId(),
+        [safeThis, enriched](const AgentBridgeClient::RpcResponse& resp) {
+            if (safeThis == nullptr)
+                return;
+            juce::MessageManager::callAsync([safeThis, enriched, resp]() {
+                if (safeThis == nullptr)
+                    return;
+
+                if (resp.ok && resp.result.isObject())
+                {
+                    std::vector<DawActionSpec> actions;
+                    if (auto* arr = resp.result.getProperty("daw_actions", {}).getArray())
+                    {
+                        for (const auto& item : *arr)
+                            actions.push_back(DawActionSpec::fromVar(item));
+                    }
+
+                    if (!actions.empty())
+                        safeThis->agentApplyDawActionsRequested(actions, "Repair Highlighted Sections");
+
+                    // Resolve target bar range (0-based [startBar, endBar)) and tracks in priority order:
+                    // 1. regeneration_targets (0-based [start_bar, end_bar))
+                    // 2. repaired_bar_ranges (1-based inclusive)
+                    // 3. user's highlightedBarRanges (1-based inclusive) directly
+                    int minStartBar = (std::numeric_limits<int>::max)();
+                    int maxEndBar = -1;
+                    juce::StringArray mergedTracks;
+                    if (auto* targets = resp.result.getProperty("regeneration_targets", {}).getArray())
+                    {
+                        for (const auto& tItem : *targets)
+                        {
+                            if (auto* tObj = tItem.getDynamicObject())
+                            {
+                                const int sb = tObj->hasProperty("start_bar")
+                                    ? juce::jmax(0, (int)tObj->getProperty("start_bar"))
+                                    : 0;
+                                const int eb = tObj->hasProperty("end_bar")
+                                    ? juce::jmax(sb, (int)tObj->getProperty("end_bar"))
+                                    : sb;
+                                if (eb > sb)
+                                {
+                                    minStartBar = juce::jmin(minStartBar, sb);
+                                    maxEndBar = juce::jmax(maxEndBar, eb);
+                                }
+                                if (auto* trArr = tObj->getProperty("target_tracks").getArray())
+                                {
+                                    for (const auto& tr : *trArr)
+                                        mergedTracks.addIfNotAlreadyThere(tr.toString());
+                                }
+                            }
+                        }
+                    }
+
+                    if (minStartBar >= maxEndBar)
+                    {
+                        if (auto* repRanges = resp.result.getProperty("repaired_bar_ranges", {}).getArray())
+                        {
+                            for (const auto& rItem : *repRanges)
+                            {
+                                if (auto* pairArr = rItem.getArray(); pairArr != nullptr && pairArr->size() >= 2)
+                                {
+                                    const int sb0 = juce::jmax(0, (int)(*pairArr)[0] - 1);
+                                    const int eb0 = juce::jmax(sb0 + 1, (int)(*pairArr)[1]);
+                                    minStartBar = juce::jmin(minStartBar, sb0);
+                                    maxEndBar = juce::jmax(maxEndBar, eb0);
+                                }
+                            }
+                        }
+                        if (auto* repTracks = resp.result.getProperty("repaired_tracks", {}).getArray())
+                        {
+                            for (const auto& tr : *repTracks)
+                                mergedTracks.addIfNotAlreadyThere(tr.toString());
+                        }
+                    }
+
+                    if (minStartBar >= maxEndBar && !enriched.highlightedBarRanges.empty())
+                    {
+                        for (const auto& range : enriched.highlightedBarRanges)
+                        {
+                            const int sb0 = juce::jmax(0, range.first - 1);
+                            const int eb0 = juce::jmax(sb0 + 1, range.second);
+                            minStartBar = juce::jmin(minStartBar, sb0);
+                            maxEndBar = juce::jmax(maxEndBar, eb0);
+                        }
+                    }
+                    if (mergedTracks.isEmpty() && !enriched.highlightedTracks.isEmpty())
+                        mergedTracks = enriched.highlightedTracks;
+
+                    // Combine user's Markdown opinion with any applied_changes notes for the regenerate prompt
+                    juce::StringArray critiqueParts;
+                    if (enriched.opinionMarkdown.trim().isNotEmpty())
+                        critiqueParts.add(enriched.opinionMarkdown.trim());
+                    if (auto* changes = resp.result.getProperty("applied_changes", {}).getArray())
+                    {
+                        for (const auto& ch : *changes)
+                        {
+                            const auto cText = ch.toString().trim();
+                            if (cText.isNotEmpty() && critiqueParts.size() < 4)
+                                critiqueParts.add(cText);
+                        }
+                    }
+                    const juce::String critiquePrompt = critiqueParts.joinIntoString("; ");
+
+                    bool triggeredRegen = false;
+                    if (minStartBar < maxEndBar && safeThis->oscBridge != nullptr
+                        && (safeThis->serverConnected || safeThis->oscBridge->isConnected()))
+                    {
+                        safeThis->dispatchTargetedSectionRegenerate(
+                            minStartBar, maxEndBar, mergedTracks, critiquePrompt);
+                        triggeredRegen = true;
+                    }
+
+                    auto summary = resp.result.getProperty("summary", {}).toString().trim();
+                    if (triggeredRegen)
+                    {
+                        summary = "Regenerating highlighted bars "
+                            + juce::String(minStartBar + 1) + "-" + juce::String(maxEndBar)
+                            + (mergedTracks.isEmpty() ? juce::String() : (" [" + mergedTracks.joinIntoString(", ") + "]"));
+                    }
+                    else if (summary.isEmpty())
+                    {
+                        summary = "Applied " + juce::String((int)actions.size()) + " targeted repair actions";
+                    }
+                    safeThis->currentStatus = summary;
+                    if (safeThis->transportBar)
+                        safeThis->transportBar->showTransientStatus(summary, AppColours::success);
+                    if (safeThis->promptPanel)
+                        safeThis->promptPanel->showStatusNotice("Repair", summary);
+                    safeThis->repaint();
+                    return;
+                }
+
+                // Graceful fallback: if RPC failed but highlighted bar ranges + OSC are available, trigger /regenerate
+                if (!enriched.highlightedBarRanges.empty() && safeThis->oscBridge != nullptr
+                    && (safeThis->serverConnected || safeThis->oscBridge->isConnected()))
+                {
+                    int minStartBar = (std::numeric_limits<int>::max)();
+                    int maxEndBar = -1;
+                    for (const auto& range : enriched.highlightedBarRanges)
+                    {
+                        const int sb0 = juce::jmax(0, range.first - 1);
+                        const int eb0 = juce::jmax(sb0 + 1, range.second);
+                        minStartBar = juce::jmin(minStartBar, sb0);
+                        maxEndBar = juce::jmax(maxEndBar, eb0);
+                    }
+                    if (minStartBar < maxEndBar)
+                    {
+                        safeThis->dispatchTargetedSectionRegenerate(
+                            minStartBar, maxEndBar, enriched.highlightedTracks, enriched.opinionMarkdown);
+                        safeThis->currentStatus = "Regenerating highlighted bars "
+                            + juce::String(minStartBar + 1) + "-" + juce::String(maxEndBar);
+                        if (safeThis->transportBar)
+                            safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::primary);
+                        if (safeThis->promptPanel)
+                            safeThis->promptPanel->showStatusNotice("Repair", safeThis->currentStatus);
+                        safeThis->repaint();
+                        return;
+                    }
+                }
+
+                const auto err = resp.errorMessage.isNotEmpty()
+                    ? resp.errorMessage
+                    : juce::String("Backend unavailable for highlighted repair");
+                safeThis->currentStatus = "Highlighted repair failed: " + err;
+                if (safeThis->transportBar)
+                    safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::error);
+                if (safeThis->promptPanel)
+                    safeThis->promptPanel->showStatusNotice("Repair Error", err);
+                safeThis->repaint();
+            });
+        });
 }
 
 void MainComponent::applyAnalysisResult(const AnalyzeResult& result)
@@ -4308,7 +5104,19 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                                                            renderer,
                                                            stage,
                                                            firstUsefulGenerationDiagnosticLine(renderSummary));
+            visualizationPanel->clearHighlightedSections();
         }
+
+        // Slice 7: Sync active song sections for Critique chips, Arranger ruler, prompt synthesis context, and Master WAV fader state
+        syncPromptPanelContextForSynthesis();
+        {
+            const auto sections = extractSongSectionsForCritique(&result);
+            if (promptPanel)
+                promptPanel->setSongSectionsForCritique(sections);
+            if (visualizationPanel)
+                visualizationPanel->setSongSections(sections);
+        }
+        syncPlaybackModeAndSafetyRamp(false);
         
         // Pass takes data to TakeLanePanel if available
         if (result.takesJson.isNotEmpty() && takeLanePanel)
@@ -4597,14 +5405,21 @@ void MainComponent::generateRequested(const juce::String& prompt)
     
     if (ensureBackendConnected("Generate"))
     {
+        juce::String effectivePrompt = prompt.trim();
+        if (effectivePrompt.isEmpty() && promptPanel)
+        {
+            syncPromptPanelContextForSynthesis();
+            effectivePrompt = promptPanel->synthesizeDefaultPromptIfEmpty();
+        }
+
         GenerationRequest request;
         request.generateRequestId();
-        request.prompt = prompt;
+        request.prompt = effectivePrompt;
         request.genre = currentGenre;  // Pass genre from GenreSelector
         int effectiveBpm = appState.getBPM();
         {
             // If user explicitly typed a BPM in the prompt (e.g. "96 bpm"), respect it over the passive Transport BPM
-            auto lowerPrompt = prompt.toLowerCase();
+            auto lowerPrompt = effectivePrompt.toLowerCase();
             int searchPos = 0;
             while (searchPos < lowerPrompt.length())
             {
@@ -4639,9 +5454,9 @@ void MainComponent::generateRequested(const juce::String& prompt)
         request.numTakes = appState.getNumTakes();
         request.renderAudio = true;
 
-        if (prompt.trim().isNotEmpty())
+        if (effectivePrompt.isNotEmpty())
         {
-            currentSongPrompt = prompt.trim();
+            currentSongPrompt = effectivePrompt;
             appState.setPrompt(currentSongPrompt);
         }
         if (currentGenre.trim().isNotEmpty() && !currentGenre.trim().equalsIgnoreCase("auto"))
@@ -5253,6 +6068,19 @@ void MainComponent::fileSelected(const juce::File& file)
         currentStatus = "Loaded: " + file.getFileName();
     }
 
+    {
+        const auto sections = extractSongSectionsForCritique(nullptr);
+        if (promptPanel)
+            promptPanel->setSongSectionsForCritique(sections);
+        if (visualizationPanel)
+        {
+            visualizationPanel->setSongSections(sections);
+            visualizationPanel->clearHighlightedSections();
+        }
+    }
+    syncPromptPanelContextForSynthesis();
+    syncPlaybackModeAndSafetyRamp(false);
+
     juce::MessageManager::callAsync([safeThis]()
     {
         if (safeThis != nullptr)
@@ -5285,6 +6113,14 @@ void MainComponent::onGenerationAcknowledged(const juce::String& requestId, cons
 }
 
 void MainComponent::regenerateRequested(int startBar, int endBar, const juce::StringArray& tracks)
+{
+    dispatchTargetedSectionRegenerate(startBar, endBar, tracks, {});
+}
+
+void MainComponent::dispatchTargetedSectionRegenerate(int startBar,
+                                                      int endBar,
+                                                      const juce::StringArray& tracks,
+                                                      const juce::String& critiquePromptOverride)
 {
     DBG("MainComponent: Regenerate requested bars " << startBar << "-" << endBar);
 
@@ -5326,6 +6162,19 @@ void MainComponent::regenerateRequested(int startBar, int endBar, const juce::St
             activePrompt = promptPanel->getCombinedPrompt().trim();
         if (activePrompt.isEmpty())
             activePrompt = appState.getPrompt().trim();
+
+        const juce::String cleanCritique = critiquePromptOverride
+            .replace("\r\n", " ")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .trim()
+            .substring(0, 400);
+        if (cleanCritique.isNotEmpty())
+        {
+            activePrompt = activePrompt.isNotEmpty()
+                ? (activePrompt + " | Critique repair: " + cleanCritique)
+                : cleanCritique;
+        }
         if (negativePrompt.isNotEmpty() && !activePrompt.containsIgnoreCase("negative prompt:"))
             activePrompt += " negative prompt: " + negativePrompt;
         request.prompt = activePrompt;
@@ -5357,6 +6206,8 @@ void MainComponent::regenerateRequested(int startBar, int endBar, const juce::St
         auto outputDir = resolveDefaultOutputDir();
         mergedOptions->setProperty("output_dir", outputDir.getFullPathName());
         mergedOptions->setProperty("render_audio", true);
+        if (cleanCritique.isNotEmpty())
+            mergedOptions->setProperty("critique_markdown", cleanCritique);
         if (currentSongMidiPath.isNotEmpty() && juce::File(currentSongMidiPath).existsAsFile())
             mergedOptions->setProperty("source_midi", currentSongMidiPath);
 
@@ -5778,6 +6629,7 @@ void MainComponent::genreChanged(const juce::String& genreId, const GenreTemplat
     int midBpm = (genre.bpmMin + genre.bpmMax) / 2;
     appState.setGenre(genreId);
     appState.setBPM(midBpm);
+    syncPromptPanelContextForSynthesis();
     
     currentStatus = "Genre: " + genre.displayName;
     repaint();
@@ -6592,6 +7444,7 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
                 && !audioEngine.isPreferLiveTracksMix())
             {
                 audioEngine.setPreferLiveTracksMix(true);
+                syncPlaybackModeAndSafetyRamp(false);
                 currentStatus = "Live Mix active (per-track Vol / Pan / M / S enabled; click Master WAV to A/B)";
                 repaint();
             }
@@ -6907,6 +7760,10 @@ void MainComponent::pollJsonRpcStatus()
 //==============================================================================
 void MainComponent::timerCallback()
 {
+    // 0. Keep Master WAV fader dim state synced and advance any active gain-safety ramp
+    syncPlaybackModeAndSafetyRamp(true);
+    tickMasterWavSafetyRamp();
+
     // 1. Check Count-In completion (30 Hz -> launches audio recording cleanly on downbeat)
     auto& ate = audioEngine.getAudioTrackEngine();
     if (pendingAudioRecordAfterCountIn && ate.consumeCountInFinishedFlag())

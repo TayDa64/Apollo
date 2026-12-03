@@ -3,7 +3,7 @@
 > **Standalone successor forked from [MUSE (`multimodal-ai-music-gen`)](https://github.com/TayDa64/multimodal-ai-music-gen): combining a verified deterministic MIDI/audio/MPC synthesis engine with a strict `neural_io_v1` Gemma 4 runtime boundary and pure-Python Colab SFT + GRPO training kit.**
 
 [![Python 3.13+](https://img.shields.io/badge/python-3.13+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: MIT & AGPL-3.0](https://img.shields.io/badge/License-MIT%20%26%20AGPL--3.0-green.svg)](LICENSE)
 [![MPC Compatible](https://img.shields.io/badge/MPC-2.13.1.27+-red.svg)](https://www.akaipro.com/)
 
 > **Architecture Lineage Note (v1):** Apollo keeps MUSE's battle-tested internal Python engine path (`multimodal_gen/`) and JUCE desktop symbols (`juce/Source/`) unchanged in v1 to preserve zero-regression stability across all 1,778+ automated tests while branding the repository boundary, neural contracts, and Colab training kit under **Apollo** (`packages/apollo_colab_kit/`, CLI `apollo-colab-export`).
@@ -89,7 +89,7 @@ This single command creates:
 |---------|-------------|--------|
 | 🗣️ **Natural Language Input** | Describe beats in plain English | ✅ Complete |
 | 🎼 **Smart Parsing** | Auto-detect BPM, key, genre, instruments | ✅ Complete |
-| 🎵 **Reference Analysis** | Analyze YouTube/audio to copy style | ✅ Complete |
+| 🎵 **Reference Analysis** | Analyze browser audio or music applications / local audio files to match style | ✅ Complete |
 | 🥁 **Humanized MIDI** | Velocity variation, swing, drummer physics | ✅ Complete |
 | 🔊 **Audio Rendering** | Built-in synthesis + FluidSynth support | ✅ Complete |
 | 📁 **MPC Export** | .xpj projects for MPC Software 2.13+ | ✅ Complete |
@@ -110,8 +110,8 @@ This single command creates:
 cd MUSE
 pip install -r requirements.txt
 
-# Optional: For reference analysis (YouTube/audio analysis)
-pip install librosa yt-dlp
+# Optional: For reference analysis (browser audio or music applications / local audio files)
+pip install librosa
 ```
 
 ### Step 2: (Optional) Install FluidSynth for Better Audio
@@ -440,7 +440,7 @@ python main.py --server [options]
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--output DIR` | `-o` | Output directory (default: `./output`) |
-| `--reference PATH_OR_URL` | `-r` | Analyze a YouTube URL or local audio file for style reference |
+| `--reference PATH_OR_URL` | `-r` | Analyze reference audio from browser audio or music applications, or a local audio file |
 | `--score-plan PATH` | | Load a score-plan JSON file |
 | `--bpm BPM` | | Override BPM from the prompt or reference |
 | `--key KEY` | | Override key (for example `Am`, `C`, `F#m`) |
@@ -516,8 +516,8 @@ python main.py "dark cinematic orchestral cue" --duration-bars 16 --soundfont ".
 # Full production with stems and MPC
 python main.py "full track at 130 BPM" --mpc --stems -v
 
-# Reference-based generation (requires librosa + yt-dlp)
-python main.py "make something like this" --reference "https://youtu.be/9fj01FSdkE0"
+# Reference-based generation (browser audio, music applications, or local audio files)
+python main.py "make something like this" --reference "./samples/reference_track.wav"
 python main.py "trap beat" -r "./my_sample.wav" --mpc
 ```
 
@@ -525,7 +525,7 @@ python main.py "trap beat" -r "./my_sample.wav" --mpc
 
 ## 🎵 Reference-Based Generation
 
-Generate beats inspired by existing tracks! Provide a YouTube URL or audio file, and the system will analyze it to extract:
+Generate beats inspired by existing tracks! Provide reference audio from browser audio or music applications, or a local audio file, and the system will analyze it to extract:
 
 - **BPM** - Tempo detection
 - **Key & Mode** - Harmonic analysis (C minor, F# major, etc.)
@@ -538,20 +538,20 @@ Generate beats inspired by existing tracks! Provide a YouTube URL or audio file,
 Reference analysis requires additional packages:
 
 ```bash
-pip install librosa yt-dlp
+pip install librosa
 ```
 
 ### Usage
 
 ```bash
-# Analyze a YouTube video and generate a similar beat
-python main.py "make a beat like this" --reference "https://youtu.be/9fj01FSdkE0" --mpc
+# Analyze reference audio captured from browser audio or music applications
+python main.py "make a beat like this" --reference "./samples/browser_reference.wav" --mpc
 
 # Use a local audio file as reference
 python main.py "trap beat" --reference "./samples/my_beat.wav"
 
 # Override detected values
-python main.py "beat" -r "https://youtu.be/..." --bpm 90 --key Am
+python main.py "beat" -r "./samples/reference.wav" --bpm 90 --key Am
 ```
 
 ### How It Works
@@ -559,12 +559,12 @@ python main.py "beat" -r "https://youtu.be/..." --bpm 90 --key Am
 ```mermaid
 flowchart LR
     subgraph Input
-        URL[🔗 YouTube URL] --> DL[yt-dlp]
-        File[📁 Audio File] --> Load[Load Audio]
+        App[🌐 Browser Audio / Music Apps] --> Capture[Capture / Reference Input]
+        File[📁 Local Audio File] --> Load[Load Audio]
     end
     
     subgraph Analysis["🔬 Reference Analyzer"]
-        DL --> Audio[Audio Data]
+        Capture --> Audio[Audio Data]
         Load --> Audio
         Audio --> BPM[BPM Detection]
         Audio --> Key[Key Detection]
@@ -998,7 +998,7 @@ pytest tests/test_prompt_parser.py -v
 
 ## 📄 License
 
-MIT License - See [LICENSE](LICENSE) file
+Apollo is distributed under the **MIT** and **AGPL-3.0** licenses — see the [LICENSE](LICENSE) file for full details (with permissive MIT terms for standalone schemas/SDK components and AGPL-3.0 copyleft terms for the full Apollo Studio application and server components). Commercial licensing inquiries are welcome as the project scales.
 
 ---
 

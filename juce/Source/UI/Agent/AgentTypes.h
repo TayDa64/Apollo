@@ -897,7 +897,18 @@ struct RsiProposalCardData
 };
 
 //==============================================================================
-// Slice 5A: Zero-PII ProducerFeedbackV1 (apollo_feedback_v1) Payload
+// Slice 7: Critique Section Descriptor for Highlighted-Section Repair
+//==============================================================================
+struct CritiqueSectionSpec
+{
+    juce::String name;        // e.g. "Intro", "Verse 1", "Chorus 1", "Bridge", "Solo", "Outro"
+    int startBar = 1;         // 1-based inclusive start bar
+    int endBar = 4;           // 1-based inclusive end bar
+    juce::String sectionType; // optional: "intro" | "verse" | "pre_chorus" | "chorus" | "bridge" | "solo" | "outro"
+};
+
+//==============================================================================
+// Slice 5A / 7: Zero-PII ProducerFeedbackV1 (apollo_feedback_v1) Payload
 //==============================================================================
 struct ProducerFeedbackPayload
 {
@@ -913,6 +924,12 @@ struct ProducerFeedbackPayload
     double dwellSeconds = -1.0;
     double verifierReward = -1.0;
     juce::String providerTag;
+
+    // Slice 7 additive producer critique & section highlighting fields
+    juce::String opinionMarkdown;
+    juce::StringArray highlightedSections;
+    std::vector<std::pair<int, int>> highlightedBarRanges; // 1-based inclusive [start_bar, end_bar]
+    juce::StringArray highlightedTracks;
 
     juce::var toVar(int protocolSchemaVersion = 1) const
     {
@@ -938,6 +955,47 @@ struct ProducerFeedbackPayload
             obj->setProperty("verifier_reward", verifierReward);
         if (providerTag.isNotEmpty())
             obj->setProperty("provider_tag", providerTag);
+        if (opinionMarkdown.trim().isNotEmpty())
+            obj->setProperty("opinion_markdown", opinionMarkdown.trim().substring(0, 2000));
+        if (!highlightedSections.isEmpty())
+        {
+            juce::Array<juce::var> secArr;
+            for (const auto& s : highlightedSections)
+            {
+                const auto trimmed = s.trim();
+                if (trimmed.isNotEmpty())
+                    secArr.add(trimmed);
+            }
+            if (!secArr.isEmpty())
+                obj->setProperty("highlighted_sections", secArr);
+        }
+        if (!highlightedBarRanges.empty())
+        {
+            juce::Array<juce::var> rangeArr;
+            for (const auto& r : highlightedBarRanges)
+            {
+                const int lo = juce::jmax(0, juce::jmin(r.first, r.second));
+                const int hi = juce::jmax(lo, juce::jmax(r.first, r.second));
+                juce::Array<juce::var> pairArr;
+                pairArr.add(lo);
+                pairArr.add(hi);
+                rangeArr.add(pairArr);
+            }
+            if (!rangeArr.isEmpty())
+                obj->setProperty("highlighted_bar_ranges", rangeArr);
+        }
+        if (!highlightedTracks.isEmpty())
+        {
+            juce::Array<juce::var> trackArr;
+            for (const auto& t : highlightedTracks)
+            {
+                const auto trimmed = t.trim();
+                if (trimmed.isNotEmpty())
+                    trackArr.add(trimmed);
+            }
+            if (!trackArr.isEmpty())
+                obj->setProperty("highlighted_tracks", trackArr);
+        }
         return juce::var(obj.get());
     }
 };

@@ -745,11 +745,52 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/Project/AgentThreadState.h
     Source/Project/DawToolExecutor.cpp
     Source/Project/DawToolExecutor.h
+    Source/Audio/AudioEngine.cpp
+    Source/Audio/AudioEngine.h
+    Source/Audio/AudioTrackEngine.cpp
+    Source/Audio/AudioTrackEngine.h
+    Source/Audio/IndependentAudioInput.cpp
+    Source/Audio/IndependentAudioInput.h
+    Source/Audio/MidiPlayer.cpp
+    Source/Audio/MidiPlayer.h
+    Source/Audio/SimpleSynthVoice.h
+    Source/Audio/SamplerInstrument.cpp
+    Source/Audio/SamplerInstrument.h
+    Source/Audio/SF2Instrument.cpp
+    Source/Audio/SF2Instrument.h
+    Source/Audio/SFZParser.cpp
+    Source/Audio/SFZParser.h
+    Source/Audio/SFZInstrument.cpp
+    Source/Audio/SFZInstrument.h
+    Source/Audio/MixerGraph.cpp
+    Source/Audio/MixerGraph.h
+    Source/Audio/Processors/GainProcessor.cpp
+    Source/Audio/Processors/PanProcessor.cpp
+    Source/Audio/Processors/MSProcessor.cpp
+    Source/Audio/Processors/TonalBalanceEQProcessor.cpp
+    Source/Audio/TonalBalanceAnalyzer.cpp
+    Source/Audio/TonalBalanceAnalyzer.h
+    Source/Audio/WasapiLoopbackCapture.cpp
+    Source/Audio/WasapiLoopbackCapture.h
+    Source/Audio/MpcNoteRepeatEngine.cpp
+    Source/Audio/MpcNoteRepeatEngine.h
+    Source/Audio/MpcPadSampler.cpp
+    Source/Audio/MpcPadSampler.h
+    Source/Audio/MpcSampleChopper.cpp
+    Source/Audio/MpcSampleChopper.h
+    Source/Audio/MpcSampleCaptureEngine.cpp
+    Source/Audio/MpcSampleCaptureEngine.h
+    Source/Audio/AkaiMpcController.cpp
+    Source/Audio/AkaiMpcController.h
+    Source/Audio/ExpansionInstrumentLoader.cpp
+    Source/Audio/ExpansionInstrumentLoader.h
     Source/Communication/AgentBridgeClient.cpp
     Source/Communication/AgentBridgeClient.h
     Source/Communication/Messages.h
     Source/Communication/OSCBridge.cpp
     Source/Communication/OSCBridge.h
+    Source/Communication/PythonManager.cpp
+    Source/Communication/PythonManager.h
     Source/UI/Agent/AgentTypes.h
     Source/UI/Agent/AgentSettingsDialog.cpp
     Source/UI/Agent/AgentSettingsDialog.h
@@ -761,6 +802,33 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/UI/PromptHistoryManager.h
     Source/UI/PromptPanel.cpp
     Source/UI/PromptPanel.h
+    Source/UI/TransportComponent.cpp
+    Source/UI/TransportComponent.h
+    Source/UI/AudioSettingsDialog.cpp
+    Source/UI/AudioSettingsDialog.h
+    Source/UI/TimelineComponent.cpp
+    Source/UI/TimelineComponent.h
+    Source/UI/FloatingToolWindow.cpp
+    Source/UI/FloatingToolWindow.h
+    Source/UI/RecentFilesPanel.cpp
+    Source/UI/RecentFilesPanel.h
+    Source/UI/VisualizationPanel.cpp
+    Source/UI/VisualizationPanel.h
+    Source/UI/TrackList/TrackHeaderComponent.cpp
+    Source/UI/TrackList/TrackHeaderComponent.h
+    Source/UI/TrackList/ArrangementView.cpp
+    Source/UI/TrackList/ArrangementView.h
+    Source/UI/Visualization/PianoRollComponent.cpp
+    Source/UI/Visualization/PianoRollComponent.h
+    Source/UI/Visualization/MpcPadDeckComponent.cpp
+    Source/UI/Visualization/MpcPadDeckComponent.h
+    Source/UI/Visualization/MpcSampleChopComponent.cpp
+    Source/UI/Visualization/MpcSampleChopComponent.h
+    Source/UI/Visualization/WaveformComponent.cpp
+    Source/UI/Visualization/WaveformComponent.h
+    Source/UI/Visualization/SpectrumComponent.cpp
+    Source/UI/Visualization/SpectrumComponent.h
+    Source/UI/Visualization/GenreTheme.h
 )
 
 target_include_directories(ApolloAgentSlice1Tests PRIVATE
@@ -772,7 +840,11 @@ target_link_libraries(ApolloAgentSlice1Tests PRIVATE
     juce::juce_data_structures
     juce::juce_events
     juce::juce_audio_basics
+    juce::juce_audio_devices
     juce::juce_audio_formats
+    juce::juce_audio_processors
+    juce::juce_audio_utils
+    juce::juce_dsp
     juce::juce_graphics
     juce::juce_gui_basics
     juce::juce_osc
@@ -789,7 +861,7 @@ target_compile_definitions(ApolloAgentSlice1Tests PRIVATE
 )
 
 if(WIN32)
-    target_compile_definitions(ApolloAgentSlice1Tests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN)
+    target_compile_definitions(ApolloAgentSlice1Tests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN JUCE_ASIO=1)
     if(MSVC)
         target_compile_options(ApolloAgentSlice1Tests PRIVATE /utf-8)
     endif()

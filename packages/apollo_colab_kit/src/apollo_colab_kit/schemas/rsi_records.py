@@ -192,6 +192,10 @@ class ProducerFeedbackV1(BaseModel):
     edit_deltas: List[ProducerEditDeltaV1] = Field(default_factory=list)
     verifier_reward: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     provider_tag: Optional[str] = None
+    opinion_markdown: Optional[str] = None
+    highlighted_sections: List[str] = Field(default_factory=list)
+    highlighted_bar_ranges: List[Tuple[int, int]] = Field(default_factory=list)
+    highlighted_tracks: List[str] = Field(default_factory=list)
 
     @field_validator("dwell_seconds", "verifier_reward", mode="before")
     @classmethod
@@ -199,6 +203,28 @@ class ProducerFeedbackV1(BaseModel):
         if v is not None:
             _reject_bool(v, "producer_feedback numeric field")
         return v
+
+    @field_validator("highlighted_bar_ranges", mode="before")
+    @classmethod
+    def _validate_highlighted_bar_ranges(cls, v: Any) -> List[Tuple[int, int]]:
+        if v is None:
+            return []
+        if not isinstance(v, (list, tuple)):
+            raise ValueError("highlighted_bar_ranges must be a sequence of [start_bar, end_bar] pairs")
+        out: List[Tuple[int, int]] = []
+        for idx, item in enumerate(v):
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError(
+                    f"highlighted_bar_ranges[{idx}] must be a 2-element integer sequence [start_bar, end_bar]"
+                )
+            a = _reject_bool(item[0], f"highlighted_bar_ranges[{idx}][0]")
+            b = _reject_bool(item[1], f"highlighted_bar_ranges[{idx}][1]")
+            if not isinstance(a, int) or not isinstance(b, int) or a < 0 or b < a:
+                raise ValueError(
+                    f"highlighted_bar_ranges[{idx}] must satisfy 0 <= start_bar <= end_bar"
+                )
+            out.append((int(a), int(b)))
+        return out
 
     def to_schema_dict(self) -> Dict[str, Any]:
         return self.model_dump(mode="json", exclude_none=True)

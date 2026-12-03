@@ -48,6 +48,7 @@ from .midi_features import (
     compute_batch_novelty_penalty,
     compute_plan_4bar_repeat_rate,
     compute_repetition_penalty,
+    compute_section_contrast,
     extract_critic_features_from_midi,
     extract_mir_features_from_midi,
     extract_note_tuples_from_midi,
@@ -1094,6 +1095,8 @@ def composite_grpo_reward(
     }
     metric_scores: Dict[str, float] = dict(raw_metrics)
     p_rep = 0.0
+    p_sec_contrast = 0.0
+    sec_contrast_val: Optional[float] = None
     fingerprint: Set[str] = extract_plan_fingerprint(parsed) if parsed is not None else set()
 
     if has_midi_evidence:
@@ -1102,15 +1105,19 @@ def composite_grpo_reward(
             tpb, melodic_notes, drum_notes = extract_note_tuples_from_midi(midi_path)
             eval_notes = melodic_notes if melodic_notes else drum_notes
             breakdown_bars: List[int] = []
+            plan_section_ranges: List[Tuple[str, int, int]] = []
             if parsed is not None:
                 bar_cursor = 0
                 for sec in parsed.get("sections") or []:
                     if not isinstance(sec, Mapping):
                         continue
-                    sec_bars = int(sec.get("bars", 0) or 0)
-                    if str(sec.get("type") or "").strip().lower() == "breakdown":
-                        breakdown_bars.extend(range(bar_cursor, bar_cursor + max(sec_bars, 0)))
-                    bar_cursor += max(sec_bars, 0)
+                    sec_bars = max(0, int(sec.get("bars", 0) or 0))
+                    sec_type = str(sec.get("type") or "").strip().lower()
+                    if sec_bars > 0:
+                        plan_section_ranges.append((sec_type or "section", bar_cursor + 1, bar_cursor + sec_bars))
+                    if sec_type == "breakdown":
+                        breakdown_bars.extend(range(bar_cursor, bar_cursor + sec_bars))
+                    bar_cursor += sec_bars
             mir = extract_mir_features_from_midi(
                 midi_path,
                 root=effective_key,
@@ -1119,6 +1126,7 @@ def composite_grpo_reward(
                 tension_curve=tension_curve,
                 exclude_bars=breakdown_bars or None,
                 tau_genre=tau_genre,
+                section_bar_ranges=plan_section_ranges or None,
             )
             r_range = instrument_range_reward(eval_notes, instrument=instrument)
             r_critics = critics_reward(
@@ -1246,6 +1254,35 @@ def composite_grpo_reward(
                     "POLY_lead": mir.polyphony_lead,
                 }
             )
+            covered_sections = [
+                rng_item for rng_item in plan_section_ranges if rng_item[1] <= mir.total_bars
+            ]
+            if len(covered_sections) >= 2:
+                sec_contrast_val = (
+                    mir.section_contrast
+                    if mir.section_contrast is not None
+                    else compute_section_contrast(
+                        midi_path, covered_sections, time_signature=effective_ts
+                    )
+                )
+                raw_metrics["SEC_CONTRAST"] = sec_contrast_val
+                metric_scores["SEC_CONTRAST"] = sec_contrast_val
+                if sec_contrast_val < 0.25:
+                    p_sec_contrast = round(0.25 - sec_contrast_val, 6)
+                    all_faults.append(
+                        DiagnosticFaultV1(
+                            gate_id="low_section_contrast",
+                            severity="warning",
+                            message=(
+                                f"Section contrast SEC_CONTRAST={sec_contrast_val:.3f} is low "
+                                "(sections sound overly repetitive; add distinct harmonic, melodic, and texture contrast)"
+                            ),
+                            metric_name="SEC_CONTRAST",
+                            measured_value=sec_contrast_val,
+                            expected_range=(0.25, 1.0),
+                            suggested_repair_tool="regenerate_section",
+                        )
+                    )
             if pack is not None:
                 for mid_key in ("SC", "PCE", "GPS", "SYNC", "EB", "POLY"):
                     band = pack.verifiers.soft_targets.get(mid_key)
@@ -1353,7 +1390,14 @@ def composite_grpo_reward(
         total = 0.0
     else:
         weighted_avg = sum(base_weights[k] * scores[k] for k in active_keys) / denom
-        penalized = _clamp01(weighted_avg - float(alpha_rep) * p_rep - float(alpha_nov) * p_dup)
+        sec_contrast_bonus = 0.04 * sec_contrast_val if sec_contrast_val is not None else 0.0
+        penalized = _clamp01(
+            weighted_avg
+            - float(alpha_rep) * p_rep
+            - float(alpha_nov) * p_dup
+            - 0.35 * p_sec_contrast
+            + sec_contrast_bonus
+        )
         total = HARD_GATE_FAIL_CAP + (1.0 - HARD_GATE_FAIL_CAP) * penalized
 
     # Loophole #1: Unregistered / unknown genres can NEVER exceed 0.50
@@ -1369,6 +1413,9 @@ def composite_grpo_reward(
             if f.severity in ("error", "warning")
         )
     )
+    penalties_dict: Dict[str, float] = {"P_rep": p_rep, "P_dup": p_dup}
+    if sec_contrast_val is not None:
+        penalties_dict["P_sec_contrast"] = p_sec_contrast
     verifier_diag = VerifierDiagnosticV1(
         genre_id=(pack.id if pack is not None else (normalize_genre_key(effective_genre) or "unknown")),
         genre_pack_resolved=genre_pack_resolved,
@@ -1377,7 +1424,7 @@ def composite_grpo_reward(
         hard_gates=hard_gates,
         metric_scores=metric_scores,
         raw_metrics=raw_metrics,
-        penalties={"P_rep": p_rep, "P_dup": p_dup},
+        penalties=penalties_dict,
         faults=all_faults,
         repair_hints=repair_hints,
         plan_id=plan_id,

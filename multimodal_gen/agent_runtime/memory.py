@@ -607,13 +607,19 @@ class AgentMemoryStore:
         genre_id: str = "",
         session_id: str = "",
         signal_type: str = "",
+        section: str = "",
+        track: str = "",
+        has_opinion: bool = False,
         limit: int = 0,
     ) -> List[Dict[str, Any]]:
-        """Query local ``ProducerFeedbackV1`` records filtered by genre, session, or signal type."""
+        """Query local ``ProducerFeedbackV1`` records filtered by genre, session, signal, or critique targets."""
         return self.feedback_store.query(
             genre_id=genre_id,
             session_id=session_id,
             signal_type=signal_type,
+            section=section,
+            track=track,
+            has_opinion=has_opinion,
             limit=limit,
         )
 
@@ -640,6 +646,81 @@ def _scrub_zero_pii_note(raw: Any, max_len: int = 120) -> Optional[str]:
     text = _PII_PATH_RE.sub("[redacted_path]", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:max_len] if text else None
+
+
+def _scrub_zero_pii_markdown(raw: Any, max_len: int = 2000) -> Optional[str]:
+    """Sanitize accidental local paths, emails, and URLs while preserving musical Markdown."""
+    if raw is None:
+        return None
+    text = str(raw).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return None
+    text = _PII_URL_RE.sub("[redacted_url]", text)
+    text = _PII_EMAIL_RE.sub("[redacted_email]", text)
+    text = _PII_PATH_RE.sub("[redacted_path]", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text[:max_len] if text else None
+
+
+def _sanitize_critique_labels(
+    raw: Any,
+    *,
+    max_items: int = 32,
+    max_len: int = 64,
+) -> List[str]:
+    """Sanitize section/track highlight label lists with zero-PII scrubbing and deduplication."""
+    items: List[Any]
+    if isinstance(raw, (list, tuple)):
+        items = list(raw)
+    elif isinstance(raw, str) and raw.strip():
+        items = [part for part in raw.split(",") if part.strip()]
+    else:
+        return []
+
+    out: List[str] = []
+    seen_lower: set[str] = set()
+    for item in items:
+        cleaned = _scrub_zero_pii_note(item, max_len=max_len)
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low in seen_lower:
+            continue
+        seen_lower.add(low)
+        out.append(cleaned)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _sanitize_highlighted_bar_ranges(raw: Any, *, max_items: int = 32) -> List[tuple[int, int]]:
+    """Sanitize ``highlighted_bar_ranges`` into validated ``(start_bar, end_bar)`` pairs."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: List[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for pair in raw:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        a_raw, b_raw = pair[0], pair[1]
+        if isinstance(a_raw, bool) or isinstance(b_raw, bool):
+            continue
+        try:
+            a, b = int(a_raw), int(b_raw)
+        except (TypeError, ValueError):
+            continue
+        if a < 0 or b < 0:
+            continue
+        if a > b:
+            a, b = b, a
+        key = (a, b)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+        if len(out) >= max_items:
+            break
+    return out
 
 
 def _sanitize_hash_token(raw: Any) -> Optional[str]:
@@ -729,12 +810,18 @@ class ProducerFeedbackStore:
         if isinstance(dwell_raw, (int, float)) and not isinstance(dwell_raw, bool) and float(dwell_raw) >= 0.0:
             dwell_val = round(float(dwell_raw), 3)
 
+        # Sanitize additive Slice 7 Markdown critique & highlight targets (zero-PII)
+        clean_opinion = _scrub_zero_pii_markdown(payload.get("opinion_markdown"))
+        clean_sections = _sanitize_critique_labels(payload.get("highlighted_sections"))
+        clean_bar_ranges = _sanitize_highlighted_bar_ranges(payload.get("highlighted_bar_ranges"))
+        clean_tracks = _sanitize_critique_labels(payload.get("highlighted_tracks"))
+
         # Infer signal_type if omitted
         if not raw_signal:
             if payload.get("chosen_plan_hash") and payload.get("rejected_plan_hash"):
                 raw_signal = "take_selected"
-            elif payload.get("edit_deltas"):
-                raw_signal = "manual_edit"
+            elif payload.get("edit_deltas") or clean_opinion or clean_sections or clean_tracks or clean_bar_ranges:
+                raw_signal = "kept" if payload.get("binary_label") == 1 else "manual_edit"
             elif payload.get("reference_fingerprint"):
                 raw_signal = "reference_analysis"
             elif dwell_val is not None and dwell_val >= 60.0:
@@ -821,7 +908,7 @@ class ProducerFeedbackStore:
             else None
         )
 
-        record = ProducerFeedbackV1.model_validate({
+        record_payload: Dict[str, Any] = {
             "schema_version": "apollo_feedback_v1",
             "feedback_id": fb_id,
             "session_id": sess_id,
@@ -836,7 +923,12 @@ class ProducerFeedbackStore:
             "edit_deltas": [d.model_dump(mode="json", exclude_none=True) for d in clean_deltas],
             "verifier_reward": verifier_reward,
             "provider_tag": prov_tag,
-        })
+            "opinion_markdown": clean_opinion,
+            "highlighted_sections": clean_sections,
+            "highlighted_bar_ranges": clean_bar_ranges,
+            "highlighted_tracks": clean_tracks,
+        }
+        record = ProducerFeedbackV1.model_validate(record_payload)
 
         record_dict = record.to_schema_dict()
         line = json.dumps(record_dict, ensure_ascii=True, separators=(",", ":"))
@@ -871,12 +963,17 @@ class ProducerFeedbackStore:
         genre_id: str = "",
         session_id: str = "",
         signal_type: str = "",
+        section: str = "",
+        track: str = "",
+        has_opinion: bool = False,
         limit: int = 0,
     ) -> List[Dict[str, Any]]:
         """Return matching ``ProducerFeedbackV1`` dicts (newest-last chronological order)."""
         norm_genre = _normalize_genre_token(genre_id) if genre_id.strip() else ""
         norm_sess = sanitize_metric_identifier(session_id, default="", max_len=64) if session_id.strip() else ""
         norm_sig = signal_type.strip().lower()
+        norm_section = section.strip().lower()
+        norm_track = track.strip().lower()
         with self._lock:
             rows = self._read_all_locked()
         out: List[Dict[str, Any]] = []
@@ -887,6 +984,16 @@ class ProducerFeedbackStore:
                 continue
             if norm_sig and str(row.get("signal_type") or "").lower() != norm_sig:
                 continue
+            if has_opinion and not str(row.get("opinion_markdown") or "").strip():
+                continue
+            if norm_section:
+                row_secs = [str(s).strip().lower() for s in (row.get("highlighted_sections") or []) if str(s or "").strip()]
+                if not any(norm_section == s or norm_section in s for s in row_secs):
+                    continue
+            if norm_track:
+                row_trks = [str(t).strip().lower() for t in (row.get("highlighted_tracks") or []) if str(t or "").strip()]
+                if not any(norm_track == t or norm_track in t for t in row_trks):
+                    continue
             out.append(row)
         if limit > 0:
             return out[-limit:]
@@ -919,6 +1026,10 @@ class ProducerFeedbackStore:
         octave_by_role: Dict[str, List[int]] = {}
         instrument_swaps: Dict[str, int] = {}
         negative_notes: List[str] = []
+        critique_count = 0
+        highlighted_section_counts: Dict[str, int] = {}
+        highlighted_track_counts: Dict[str, int] = {}
+        opinion_excerpts: List[Dict[str, Any]] = []
 
         for row in rows:
             sid = str(row.get("session_id") or "")
@@ -939,6 +1050,41 @@ class ProducerFeedbackStore:
             rw = row.get("verifier_reward")
             if isinstance(rw, (int, float)) and not isinstance(rw, bool):
                 rewards.append(float(rw))
+
+            row_sections = [
+                str(s).strip()
+                for s in (row.get("highlighted_sections") or [])
+                if str(s or "").strip()
+            ]
+            row_tracks = [
+                str(t).strip()
+                for t in (row.get("highlighted_tracks") or [])
+                if str(t or "").strip()
+            ]
+            for sec in row_sections:
+                highlighted_section_counts[sec] = highlighted_section_counts.get(sec, 0) + 1
+            for trk in row_tracks:
+                highlighted_track_counts[trk] = highlighted_track_counts.get(trk, 0) + 1
+
+            raw_opinion = str(row.get("opinion_markdown") or "").strip()
+            if raw_opinion:
+                critique_count += 1
+                one_line = re.sub(r"\s+", " ", raw_opinion).strip()
+                opinion_excerpts.append({
+                    "feedback_id": str(row.get("feedback_id") or ""),
+                    "binary_label": lbl,
+                    "highlighted_sections": row_sections,
+                    "highlighted_tracks": row_tracks,
+                    "opinion": one_line[:240],
+                })
+                if lbl == -1 or (lbl is None and sig in ("manual_edit", "undone", "regenerated")):
+                    scope_parts: List[str] = []
+                    if row_sections:
+                        scope_parts.append(", ".join(row_sections[:3]))
+                    if row_tracks:
+                        scope_parts.append("tracks: " + ", ".join(row_tracks[:3]))
+                    prefix = f"[{' | '.join(scope_parts)}] " if scope_parts else ""
+                    negative_notes.append(f"{prefix}{one_line[:160]}")
 
             for delta in (row.get("edit_deltas") or []):
                 if not isinstance(delta, dict):
@@ -976,6 +1122,10 @@ class ProducerFeedbackStore:
             "dpo_pair_count": dpo_pairs,
             "manual_edit_count": manual_edits,
             "reference_count": ref_count,
+            "critique_count": critique_count,
+            "highlighted_section_counts": highlighted_section_counts,
+            "highlighted_track_counts": highlighted_track_counts,
+            "opinion_excerpts": opinion_excerpts[-8:],
             "edit_delta_summary": {
                 "mean_swing_delta": round(sum(swing_deltas) / len(swing_deltas), 4) if swing_deltas else 0.0,
                 "swing_samples": len(swing_deltas),

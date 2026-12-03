@@ -40,6 +40,30 @@ bool isAsciiAlnum(char c)
 {
     return isAsciiAlpha(c) || isAsciiDigit(c);
 }
+
+const juce::Identifier kDurationPresetIdProp("durationPresetId");
+const juce::Identifier kDurationSecondsProp("durationSeconds");
+
+juce::String prettifyGenreSlug(const juce::String& raw)
+{
+    auto clean = raw.trim().replaceCharacter('_', ' ').replaceCharacter('-', ' ');
+    if (clean.isEmpty())
+        return {};
+    juce::StringArray words;
+    words.addTokens(clean, " ", "");
+    words.removeEmptyStrings();
+    for (int i = 0; i < words.size(); ++i)
+    {
+        auto w = words[i];
+        if (w.equalsIgnoreCase("rnb"))
+            words.set(i, "R&B");
+        else if (w.equalsIgnoreCase("g") && i + 1 < words.size() && words[i + 1].equalsIgnoreCase("funk"))
+            words.set(i, "G");
+        else
+            words.set(i, w.substring(0, 1).toUpperCase() + w.substring(1).toLowerCase());
+    }
+    return words.joinIntoString(" ");
+}
 } // namespace
 
 //==============================================================================
@@ -73,6 +97,8 @@ public:
                     const juce::String& tertiaryActionText = {})
     {
         rebuildActionButtons(primaryActionText, secondaryActionText, tertiaryActionText);
+        if (onLayoutChanged)
+            onLayoutChanged();
         resized();
         repaint();
     }
@@ -266,53 +292,334 @@ public:
         repaint();
     }
 
+    // Slice 7 (#6 & #7b): Compact Like / Dislike / Critique controls on generation cards
+    void enableCritiqueControls(const std::vector<CritiqueSectionSpec>& sections)
+    {
+        critiqueEnabled = true;
+        if (likeBtn == nullptr)
+        {
+            likeBtn = std::make_unique<juce::TextButton>("Like");
+            likeBtn->setClickingTogglesState(true);
+            likeBtn->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+            likeBtn->setColour(juce::TextButton::buttonOnColourId, AppColours::success.darker(0.15f));
+            likeBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            likeBtn->setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+            likeBtn->setTooltip("Like this generation (records positive preference)");
+            likeBtn->onClick = [this]() {
+                if (likeBtn->getToggleState())
+                {
+                    selectedBinaryLabel = 1;
+                    if (dislikeBtn != nullptr)
+                        dislikeBtn->setToggleState(false, juce::dontSendNotification);
+                    if (onQuickFeedback)
+                        onQuickFeedback(1);
+                }
+                else
+                {
+                    selectedBinaryLabel = 0;
+                }
+            };
+            addAndMakeVisible(*likeBtn);
+        }
+        if (dislikeBtn == nullptr)
+        {
+            dislikeBtn = std::make_unique<juce::TextButton>("Dislike");
+            dislikeBtn->setClickingTogglesState(true);
+            dislikeBtn->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+            dislikeBtn->setColour(juce::TextButton::buttonOnColourId, AppColours::error.darker(0.15f));
+            dislikeBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            dislikeBtn->setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+            dislikeBtn->setTooltip("Dislike this generation (records negative preference and opens critique)");
+            dislikeBtn->onClick = [this]() {
+                if (dislikeBtn->getToggleState())
+                {
+                    selectedBinaryLabel = -1;
+                    if (likeBtn != nullptr)
+                        likeBtn->setToggleState(false, juce::dontSendNotification);
+                    if (onQuickFeedback)
+                        onQuickFeedback(-1);
+                }
+                else
+                {
+                    selectedBinaryLabel = 0;
+                }
+            };
+            addAndMakeVisible(*dislikeBtn);
+        }
+        if (critiqueToggleBtn == nullptr)
+        {
+            critiqueToggleBtn = std::make_unique<juce::TextButton>("Critique");
+            critiqueToggleBtn->setClickingTogglesState(true);
+            critiqueToggleBtn->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+            critiqueToggleBtn->setColour(juce::TextButton::buttonOnColourId, AppColours::mpcAmber.darker(0.2f));
+            critiqueToggleBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            critiqueToggleBtn->setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+            critiqueToggleBtn->setTooltip("Expand section/track highlight chips and Markdown critique editor");
+            critiqueToggleBtn->onClick = [this]() {
+                setCritiqueExpanded(critiqueToggleBtn->getToggleState());
+            };
+            addAndMakeVisible(*critiqueToggleBtn);
+        }
+
+        if (critiqueOpinionEditor == nullptr)
+        {
+            critiqueOpinionEditor = std::make_unique<juce::TextEditor>();
+            critiqueOpinionEditor->setMultiLine(true);
+            critiqueOpinionEditor->setReturnKeyStartsNewLine(true);
+            critiqueOpinionEditor->setScrollbarsShown(true);
+            critiqueOpinionEditor->setFont(juce::Font(11.5f));
+            critiqueOpinionEditor->setTextToShowWhenEmpty(
+                "Markdown critique (e.g. higher chorus hook, simpler intro drums)...",
+                AppColours::textSecondary.withAlpha(0.75f));
+            critiqueOpinionEditor->setColour(juce::TextEditor::backgroundColourId, AppColours::inputBg);
+            critiqueOpinionEditor->setColour(juce::TextEditor::outlineColourId, AppColours::inputBorder);
+            critiqueOpinionEditor->setColour(juce::TextEditor::textColourId, AppColours::textPrimary);
+            addChildComponent(*critiqueOpinionEditor);
+        }
+        if (saveCritiqueBtn == nullptr)
+        {
+            saveCritiqueBtn = std::make_unique<juce::TextButton>("Save Preference");
+            saveCritiqueBtn->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+            saveCritiqueBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            saveCritiqueBtn->setTooltip("Save highlighted critique & Markdown opinion to producer memory");
+            saveCritiqueBtn->onClick = [this]() { triggerSaveCritique(); };
+            addChildComponent(*saveCritiqueBtn);
+        }
+        if (repairHighlightedBtn == nullptr)
+        {
+            repairHighlightedBtn = std::make_unique<juce::TextButton>("Save & Repair Highlighted");
+            repairHighlightedBtn->setColour(juce::TextButton::buttonColourId, AppColours::primary);
+            repairHighlightedBtn->setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+            repairHighlightedBtn->setTooltip("Save critique and surgically repair only the highlighted sections/tracks");
+            repairHighlightedBtn->onClick = [this]() { triggerRepairHighlighted(); };
+            addChildComponent(*repairHighlightedBtn);
+        }
+
+        if (trackChipButtons.isEmpty())
+        {
+            const juce::StringArray defaultTracks = { "Drums", "Bass", "Keys", "Lead" };
+            for (const auto& t : defaultTracks)
+            {
+                auto* chip = trackChipButtons.add(new juce::TextButton(t));
+                chip->setClickingTogglesState(true);
+                chip->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+                chip->setColour(juce::TextButton::buttonOnColourId, AppColours::mpcAccent.darker(0.15f));
+                chip->setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+                chip->setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+                chip->setTooltip("Highlight track role: " + t);
+                chip->onClick = [this]() { notifyHighlightSelectionChanged(); };
+                addChildComponent(chip);
+            }
+        }
+
+        setCritiqueSections(sections);
+        updateCritiqueDrawerVisibility();
+        resized();
+        repaint();
+    }
+
+    void setCritiqueSections(const std::vector<CritiqueSectionSpec>& sections)
+    {
+        // Keep ALL distinct sections (including Intro, Verse 1, Pre-Chorus, Chorus 1, Bridge, Solo, Outro);
+        // deduplicate only exact identical (name, startBar, endBar) triples.
+        critiqueSectionSpecs.clear();
+        for (const auto& sec : sections)
+        {
+            if (sec.name.trim().isEmpty())
+                continue;
+            bool exactDup = false;
+            for (const auto& existing : critiqueSectionSpecs)
+            {
+                if (existing.name.equalsIgnoreCase(sec.name.trim())
+                    && existing.startBar == sec.startBar
+                    && existing.endBar == sec.endBar)
+                {
+                    exactDup = true;
+                    break;
+                }
+            }
+            if (!exactDup)
+                critiqueSectionSpecs.push_back(sec);
+        }
+
+        if (!critiqueEnabled)
+            return;
+
+        juce::StringArray prevSelected;
+        for (auto* btn : sectionChipButtons)
+            if (btn->getToggleState())
+                prevSelected.add(btn->getButtonText());
+
+        sectionChipButtons.clear();
+        for (const auto& sec : critiqueSectionSpecs)
+        {
+            auto* chip = sectionChipButtons.add(new juce::TextButton(sec.name));
+            chip->setClickingTogglesState(true);
+            chip->setToggleState(prevSelected.contains(sec.name), juce::dontSendNotification);
+            chip->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+            chip->setColour(juce::TextButton::buttonOnColourId, AppColours::mpcAmber);
+            chip->setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+            chip->setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+            chip->getProperties().set("fontSize", 11.0f);
+            chip->setTooltip("Highlight " + sec.name + " (Bars " + juce::String(sec.startBar)
+                             + "-" + juce::String(sec.endBar) + ")");
+            chip->onClick = [this]() { notifyHighlightSelectionChanged(); };
+            addChildComponent(chip);
+        }
+        updateCritiqueDrawerVisibility();
+        if (onLayoutChanged)
+            onLayoutChanged();
+        resized();
+        repaint();
+    }
+
+    juce::StringArray getCritiqueSectionChipLabels() const
+    {
+        juce::StringArray labels;
+        for (auto* btn : sectionChipButtons)
+            if (btn != nullptr)
+                labels.add(btn->getButtonText());
+        return labels;
+    }
+
+    bool isCritiqueEnabled() const noexcept { return critiqueEnabled; }
+    bool isCritiqueExpanded() const noexcept { return critiqueExpanded; }
+
+    void setCritiqueExpanded(bool expand)
+    {
+        if (!critiqueEnabled)
+            return;
+        critiqueExpanded = expand;
+        if (critiqueToggleBtn != nullptr)
+            critiqueToggleBtn->setToggleState(expand, juce::dontSendNotification);
+        updateCritiqueDrawerVisibility();
+        if (onLayoutChanged)
+            onLayoutChanged();
+        resized();
+        repaint();
+    }
+
+    void setCritiqueOpinionText(const juce::String& markdown)
+    {
+        if (critiqueOpinionEditor != nullptr)
+            critiqueOpinionEditor->setText(markdown, false);
+    }
+
+    void toggleCritiqueSection(const juce::String& sectionName)
+    {
+        for (auto* btn : sectionChipButtons)
+        {
+            if (btn->getButtonText().equalsIgnoreCase(sectionName.trim()))
+            {
+                btn->setToggleState(!btn->getToggleState(), juce::dontSendNotification);
+                notifyHighlightSelectionChanged();
+                return;
+            }
+        }
+    }
+
+    void toggleCritiqueTrack(const juce::String& trackRole)
+    {
+        for (auto* btn : trackChipButtons)
+        {
+            if (btn->getButtonText().equalsIgnoreCase(trackRole.trim()))
+            {
+                btn->setToggleState(!btn->getToggleState(), juce::dontSendNotification);
+                notifyHighlightSelectionChanged();
+                return;
+            }
+        }
+    }
+
+    void triggerSaveCritique()
+    {
+        if (!critiqueEnabled || !onSaveCritique)
+            return;
+        juce::StringArray secNames;
+        std::vector<std::pair<int, int>> barRanges;
+        juce::StringArray tracks;
+        collectHighlightSelection(secNames, barRanges, tracks);
+        const juce::String opinion = critiqueOpinionEditor != nullptr ? critiqueOpinionEditor->getText().trim() : juce::String();
+        onSaveCritique(selectedBinaryLabel, opinion, secNames, barRanges, tracks);
+    }
+
+    void triggerRepairHighlighted()
+    {
+        if (!critiqueEnabled || !onRepairHighlighted)
+            return;
+        juce::StringArray secNames;
+        std::vector<std::pair<int, int>> barRanges;
+        juce::StringArray tracks;
+        collectHighlightSelection(secNames, barRanges, tracks);
+        const juce::String opinion = critiqueOpinionEditor != nullptr ? critiqueOpinionEditor->getText().trim() : juce::String();
+        onRepairHighlighted(selectedBinaryLabel, opinion, secNames, barRanges, tracks);
+    }
+
     int getPreferredHeight(int width) const
     {
-        const int innerW = juce::jmax(120, width - 22);
-        const int bodyLines = estimateWrappedLines(body, innerW, 12.5f);
-        int h = 10 + 18 + (bodyLines * 17) + 8;
+        const int innerW = juce::jmax(120, width - 24);
+        const int bodyLines = estimateWrappedLines(body, innerW, 12.0f);
+        int h = 8 + 16 + (bodyLines * 16) + 4;
 
         if (!toolActivities.empty())
         {
-            h += 24;
+            h += 22;
             if (toolsExpanded)
-                h += (int)toolActivities.size() * 20 + 8;
+                h += (int)toolActivities.size() * 19 + 6;
         }
 
         if (suggestedPrompt.isNotEmpty())
         {
-            const int promptLines = estimateWrappedLines(suggestedPrompt, innerW - 14, 11.5f);
-            h += 12 + (promptLines * 16) + 8;
+            const int promptLines = estimateWrappedLines(suggestedPrompt, innerW - 12, 11.2f);
+            h += 10 + (promptLines * 15) + 6;
         }
         if (hasDiagnostic)
         {
-            h += 26;
+            h += 24;
             if (diagnosticFaultSummary.isNotEmpty())
-                h += 16;
+                h += 15;
         }
         if (audioAuditSummary.isNotEmpty())
-            h += 16;
+            h += 15;
         if (proposalCard)
         {
             const int diffCount = (int)proposalData.diffLines.size() + proposalData.negativePatternNotes.size();
             if (diffCount > 0)
-                h += juce::jmin(8, diffCount) * 16 + 14;
+                h += juce::jmin(8, diffCount) * 15 + 12;
             if (proposalData.hasPareto)
-                h += 18;
+                h += 16;
         }
         if (usageBadgeText.isNotEmpty())
-            h += 18;
-        if (primaryBtn != nullptr || secondaryBtn != nullptr || tertiaryBtn != nullptr)
-            h += 30;
-        if (!starterButtons.isEmpty())
-            h += starterButtons.size() * 28 + 4;
+            h += 16;
 
-        return juce::jmax(56, h);
+        const int actionH = measureWrappedButtonsHeight(collectActionButtons(), innerW, 24, 5, 4);
+        if (actionH > 0)
+            h += actionH + 6;
+
+        if (critiqueEnabled)
+        {
+            h += 26;
+            if (critiqueExpanded)
+            {
+                const int secH = measureWrappedButtonsHeight(collectOwnedButtons(sectionChipButtons), innerW, 20, 4, 3);
+                const int trkH = measureWrappedButtonsHeight(collectOwnedButtons(trackChipButtons), innerW, 20, 4, 3);
+                const int submitH = measureWrappedButtonsHeight(collectCritiqueSubmitButtons(), innerW, 24, 5, 4);
+                h += 4;
+                if (secH > 0) h += secH + 4;
+                if (trkH > 0) h += trkH + 4;
+                h += 50 + 4 + submitH + 2;
+            }
+        }
+
+        if (!starterButtons.isEmpty())
+            h += starterButtons.size() * 25 + 4;
+
+        return juce::jmax(48, h);
     }
 
     void paint(juce::Graphics& g) override
     {
-        auto bounds = getLocalBounds().toFloat().reduced(2.0f, 2.0f);
+        auto bounds = getLocalBounds().toFloat().reduced(2.0f, 1.5f);
 
         juce::Colour bg = AppColours::surfaceAlt;
         juce::Colour border = AppColours::border;
@@ -351,9 +658,9 @@ public:
 
         // Left vertical accent stripe
         g.setColour(accent);
-        g.fillRoundedRectangle(bounds.getX() + 1.0f, bounds.getY() + 6.0f, 3.0f, bounds.getHeight() - 12.0f, 1.5f);
+        g.fillRoundedRectangle(bounds.getX() + 1.0f, bounds.getY() + 5.0f, 3.0f, bounds.getHeight() - 10.0f, 1.5f);
 
-        auto textArea = getLocalBounds().reduced(12, 8);
+        auto textArea = getLocalBounds().reduced(10, 6);
         textArea.removeFromLeft(4);
 
         // Header badge
@@ -362,22 +669,22 @@ public:
             displayHeader += "  [Streaming...]";
         g.setColour(accent);
         g.setFont(juce::Font(11.5f, juce::Font::bold));
-        g.drawFittedText(displayHeader, textArea.removeFromTop(18), juce::Justification::centredLeft, 1);
+        g.drawFittedText(displayHeader, textArea.removeFromTop(16), juce::Justification::centredLeft, 1);
 
         // Body text
-        const int bodyLines = estimateWrappedLines(body, textArea.getWidth(), 12.5f);
-        auto bodyArea = textArea.removeFromTop(bodyLines * 17 + 4);
+        const int bodyLines = estimateWrappedLines(body, textArea.getWidth(), 12.0f);
+        auto bodyArea = textArea.removeFromTop(bodyLines * 16 + 2);
         g.setColour(AppColours::textPrimary);
-        g.setFont(juce::Font(12.5f));
-        g.drawMultiLineText(body, bodyArea.getX(), bodyArea.getY() + 13, bodyArea.getWidth());
+        g.setFont(juce::Font(12.0f));
+        g.drawMultiLineText(body, bodyArea.getX(), bodyArea.getY() + 12, bodyArea.getWidth());
 
         // Collapsible tool activity details (pill button itself is laid out in resized())
         if (!toolActivities.empty())
         {
-            textArea.removeFromTop(24);
+            textArea.removeFromTop(22);
             if (toolsExpanded)
             {
-                auto detailBox = textArea.removeFromTop((int)toolActivities.size() * 20 + 6);
+                auto detailBox = textArea.removeFromTop((int)toolActivities.size() * 19 + 6);
                 g.setColour(AppColours::background.withAlpha(0.65f));
                 g.fillRoundedRectangle(detailBox.toFloat(), 5.0f);
                 g.setColour(AppColours::border.withAlpha(0.75f));
@@ -387,7 +694,7 @@ public:
                 g.setFont(juce::Font(11.0f));
                 for (const auto& t : toolActivities)
                 {
-                    auto row = inner.removeFromTop(20);
+                    auto row = inner.removeFromTop(19);
                     juce::String statusGlyph = (t.status == "error" || t.status == "denied") ? "[!]"
                                              : (t.status == "running" ? "[..]" : "[ok]");
                     g.setColour(t.status == "error" || t.status == "denied" ? AppColours::error : AppColours::success);
@@ -407,23 +714,23 @@ public:
         // Optional suggested prompt preview box
         if (suggestedPrompt.isNotEmpty())
         {
-            textArea.removeFromTop(4);
-            const int promptLines = estimateWrappedLines(suggestedPrompt, textArea.getWidth() - 12, 11.5f);
-            auto boxArea = textArea.removeFromTop(promptLines * 16 + 12);
+            textArea.removeFromTop(3);
+            const int promptLines = estimateWrappedLines(suggestedPrompt, textArea.getWidth() - 12, 11.2f);
+            auto boxArea = textArea.removeFromTop(promptLines * 15 + 10);
             g.setColour(AppColours::background.withAlpha(0.75f));
             g.fillRoundedRectangle(boxArea.toFloat(), 5.0f);
             g.setColour(AppColours::border);
             g.drawRoundedRectangle(boxArea.toFloat().reduced(0.5f), 5.0f, 1.0f);
             g.setColour(AppColours::textSecondary);
-            g.setFont(juce::Font(11.5f));
-            g.drawMultiLineText(suggestedPrompt, boxArea.getX() + 7, boxArea.getY() + 14, boxArea.getWidth() - 14);
+            g.setFont(juce::Font(11.2f));
+            g.drawMultiLineText(suggestedPrompt, boxArea.getX() + 6, boxArea.getY() + 13, boxArea.getWidth() - 12);
         }
 
         // Optional compact VerifierDiagnostic badge row (Slice 5A)
         if (hasDiagnostic)
         {
-            textArea.removeFromTop(4);
-            auto diagRow = textArea.removeFromTop(22);
+            textArea.removeFromTop(3);
+            auto diagRow = textArea.removeFromTop(21);
             const juce::Colour badgeTint = !diagnostic.hardGatePassed
                 ? AppColours::error
                 : (diagnostic.needsRepair() ? AppColours::warning : AppColours::success);
@@ -445,7 +752,7 @@ public:
             {
                 g.setColour(AppColours::textSecondary);
                 g.setFont(juce::Font(10.5f));
-                g.drawFittedText(diagnosticFaultSummary, textArea.removeFromTop(16),
+                g.drawFittedText(diagnosticFaultSummary, textArea.removeFromTop(15),
                                  juce::Justification::centredLeft, 1);
             }
         }
@@ -454,7 +761,7 @@ public:
         {
             g.setColour(AppColours::textSecondary);
             g.setFont(juce::Font(10.5f));
-            g.drawFittedText(audioAuditSummary, textArea.removeFromTop(16),
+            g.drawFittedText(audioAuditSummary, textArea.removeFromTop(15),
                              juce::Justification::centredLeft, 1);
         }
 
@@ -464,15 +771,15 @@ public:
             const int totalDiffLines = (int)proposalData.diffLines.size() + proposalData.negativePatternNotes.size();
             if (totalDiffLines > 0)
             {
-                textArea.removeFromTop(4);
+                textArea.removeFromTop(3);
                 const int visibleLines = juce::jmin(8, totalDiffLines);
-                auto diffBox = textArea.removeFromTop(visibleLines * 16 + 10);
+                auto diffBox = textArea.removeFromTop(visibleLines * 15 + 8);
                 g.setColour(AppColours::surfaceSunken);
                 g.fillRoundedRectangle(diffBox.toFloat(), 5.0f);
                 g.setColour(AppColours::border.withAlpha(0.85f));
                 g.drawRoundedRectangle(diffBox.toFloat().reduced(0.5f), 5.0f, 1.0f);
 
-                auto inner = diffBox.reduced(7, 5);
+                auto inner = diffBox.reduced(7, 4);
                 g.setFont(juce::Font(11.0f));
                 int drawn = 0;
                 for (const auto& d : proposalData.diffLines)
@@ -480,7 +787,7 @@ public:
                     if (drawn >= visibleLines)
                         break;
                     g.setColour(AppColours::textPrimary);
-                    g.drawFittedText(d.formatLine(), inner.removeFromTop(16), juce::Justification::centredLeft, 1);
+                    g.drawFittedText(d.formatLine(), inner.removeFromTop(15), juce::Justification::centredLeft, 1);
                     ++drawn;
                 }
                 for (const auto& note : proposalData.negativePatternNotes)
@@ -488,7 +795,7 @@ public:
                     if (drawn >= visibleLines)
                         break;
                     g.setColour(AppColours::warning.withAlpha(0.9f));
-                    g.drawFittedText("- " + note, inner.removeFromTop(16), juce::Justification::centredLeft, 1);
+                    g.drawFittedText("- " + note, inner.removeFromTop(15), juce::Justification::centredLeft, 1);
                     ++drawn;
                 }
             }
@@ -498,7 +805,7 @@ public:
                 textArea.removeFromTop(2);
                 g.setColour(AppColours::mpcAccent);
                 g.setFont(juce::Font(10.5f, juce::Font::bold));
-                g.drawFittedText(proposalData.formatParetoSummary(), textArea.removeFromTop(16),
+                g.drawFittedText(proposalData.formatParetoSummary(), textArea.removeFromTop(15),
                                  juce::Justification::centredLeft, 1);
             }
         }
@@ -509,70 +816,98 @@ public:
             textArea.removeFromTop(2);
             g.setColour(AppColours::textSecondary.withAlpha(0.85f));
             g.setFont(juce::Font(10.5f));
-            g.drawFittedText(usageBadgeText, textArea.removeFromTop(16), juce::Justification::centredLeft, 1);
+            g.drawFittedText(usageBadgeText, textArea.removeFromTop(15), juce::Justification::centredLeft, 1);
         }
     }
 
     void resized() override
     {
-        auto area = getLocalBounds().reduced(12, 8);
+        auto area = getLocalBounds().reduced(10, 6);
         area.removeFromLeft(4);
 
         // Position collapsible tool pill right beneath body text
-        const int bodyLines = estimateWrappedLines(body, area.getWidth(), 12.5f);
-        int cursorY = area.getY() + 18 + (bodyLines * 17) + 4;
+        const int bodyLines = estimateWrappedLines(body, area.getWidth(), 12.0f);
+        int cursorY = area.getY() + 16 + (bodyLines * 16) + 2;
         if (toolPillBtn != nullptr && !toolActivities.empty())
         {
             const int pillW = juce::jmin(area.getWidth(), 148);
-            toolPillBtn->setBounds(area.getX(), cursorY, pillW, 20);
-            cursorY += 24;
+            toolPillBtn->setBounds(area.getX(), cursorY, pillW, 19);
+            cursorY += 22;
             if (toolsExpanded)
-                cursorY += (int)toolActivities.size() * 20 + 6;
+                cursorY += (int)toolActivities.size() * 19 + 6;
         }
         if (suggestedPrompt.isNotEmpty())
         {
-            const int promptLines = estimateWrappedLines(suggestedPrompt, area.getWidth() - 12, 11.5f);
-            cursorY += 4 + promptLines * 16 + 12;
+            const int promptLines = estimateWrappedLines(suggestedPrompt, area.getWidth() - 12, 11.2f);
+            cursorY += 3 + promptLines * 15 + 10;
         }
         if (hasDiagnostic && repairBtn != nullptr && repairBtn->isVisible())
         {
             const int btnW = 58;
-            repairBtn->setBounds(area.getRight() - btnW, cursorY + 4, btnW, 20);
+            repairBtn->setBounds(area.getRight() - btnW, cursorY + 3, btnW, 20);
         }
 
-        if (primaryBtn != nullptr || secondaryBtn != nullptr || tertiaryBtn != nullptr)
-        {
-            auto btnRow = area.removeFromBottom(26);
-            int btnCount = (primaryBtn != nullptr ? 1 : 0)
-                         + (secondaryBtn != nullptr ? 1 : 0)
-                         + (tertiaryBtn != nullptr ? 1 : 0);
-            const int gap = 5;
-            const int maxPer = btnCount > 0 ? juce::jmin(156, (btnRow.getWidth() - gap * (btnCount - 1)) / btnCount) : 100;
-
-            if (primaryBtn != nullptr)
-            {
-                primaryBtn->setBounds(btnRow.removeFromLeft(maxPer));
-                btnRow.removeFromLeft(gap);
-            }
-            if (secondaryBtn != nullptr)
-            {
-                secondaryBtn->setBounds(btnRow.removeFromLeft(maxPer));
-                btnRow.removeFromLeft(gap);
-            }
-            if (tertiaryBtn != nullptr)
-            {
-                tertiaryBtn->setBounds(btnRow.removeFromLeft(maxPer));
-            }
-        }
-
+        // Bottom-up layout for interactive footer rows
         if (!starterButtons.isEmpty())
         {
-            auto chipStack = area.removeFromBottom(starterButtons.size() * 28);
+            auto chipStack = area.removeFromBottom(starterButtons.size() * 25);
             for (auto* btn : starterButtons)
             {
-                btn->setBounds(chipStack.removeFromTop(24));
-                chipStack.removeFromTop(4);
+                btn->setBounds(chipStack.removeFromTop(22));
+                chipStack.removeFromTop(3);
             }
+        }
+
+        // Slice 7 (#6 & #7b): Critique controls anchored cleanly at bottom of generation card
+        if (critiqueEnabled)
+        {
+            if (critiqueExpanded)
+            {
+                auto submitBtns = collectCritiqueSubmitButtons();
+                const int submitH = measureWrappedButtonsHeight(submitBtns, area.getWidth(), 24, 5, 4);
+                auto submitArea = area.removeFromBottom(submitH);
+                layoutWrappedButtons(submitBtns, submitArea, 24, 5, 4);
+                area.removeFromBottom(4);
+
+                if (critiqueOpinionEditor != nullptr)
+                    critiqueOpinionEditor->setBounds(area.removeFromBottom(50));
+                area.removeFromBottom(4);
+
+                auto trkBtns = collectOwnedButtons(trackChipButtons);
+                const int trkH = measureWrappedButtonsHeight(trkBtns, area.getWidth(), 20, 4, 3);
+                if (trkH > 0)
+                {
+                    auto trkArea = area.removeFromBottom(trkH);
+                    layoutWrappedButtons(trkBtns, trkArea, 20, 4, 3);
+                    area.removeFromBottom(4);
+                }
+
+                auto secBtns = collectOwnedButtons(sectionChipButtons);
+                const int secH = measureWrappedButtonsHeight(secBtns, area.getWidth(), 20, 4, 3);
+                if (secH > 0)
+                {
+                    auto secArea = area.removeFromBottom(secH);
+                    layoutWrappedButtons(secBtns, secArea, 20, 4, 3);
+                    area.removeFromBottom(4);
+                }
+            }
+
+            auto feedbackRow = area.removeFromBottom(22);
+            std::vector<juce::TextButton*> fbBtns;
+            if (likeBtn != nullptr) fbBtns.push_back(likeBtn.get());
+            if (dislikeBtn != nullptr) fbBtns.push_back(dislikeBtn.get());
+            if (critiqueToggleBtn != nullptr) fbBtns.push_back(critiqueToggleBtn.get());
+            layoutWrappedButtons(fbBtns, feedbackRow, 22, 5, 4);
+            area.removeFromBottom(4);
+        }
+
+        // Slice 7 (#3): Dynamically sized & wrapped action buttons so "Generate This" NEVER clips
+        auto actionBtns = collectActionButtons();
+        if (!actionBtns.empty())
+        {
+            const int actionH = measureWrappedButtonsHeight(actionBtns, area.getWidth(), 24, 5, 4);
+            auto btnArea = area.removeFromBottom(actionH);
+            layoutWrappedButtons(actionBtns, btnArea, 24, 5, 4);
         }
     }
 
@@ -581,8 +916,158 @@ public:
     std::function<void()> onTertiaryAction;
     std::function<void()> onRepairAction;
     std::function<void()> onLayoutChanged;
+    std::function<void(int binaryLabel)> onQuickFeedback;
+    std::function<void(const juce::StringArray&,
+                       const std::vector<std::pair<int, int>>&,
+                       const juce::StringArray&)> onHighlightSelectionChanged;
+    std::function<void(int binaryLabel,
+                       const juce::String& opinionMarkdown,
+                       const juce::StringArray& sectionNames,
+                       const std::vector<std::pair<int, int>>& barRanges,
+                       const juce::StringArray& trackRoles)> onSaveCritique;
+    std::function<void(int binaryLabel,
+                       const juce::String& opinionMarkdown,
+                       const juce::StringArray& sectionNames,
+                       const std::vector<std::pair<int, int>>& barRanges,
+                       const juce::StringArray& trackRoles)> onRepairHighlighted;
 
 private:
+    std::vector<juce::TextButton*> collectActionButtons() const
+    {
+        std::vector<juce::TextButton*> out;
+        if (primaryBtn != nullptr) out.push_back(primaryBtn.get());
+        if (secondaryBtn != nullptr) out.push_back(secondaryBtn.get());
+        if (tertiaryBtn != nullptr) out.push_back(tertiaryBtn.get());
+        return out;
+    }
+
+    std::vector<juce::TextButton*> collectCritiqueSubmitButtons() const
+    {
+        std::vector<juce::TextButton*> out;
+        if (saveCritiqueBtn != nullptr) out.push_back(saveCritiqueBtn.get());
+        if (repairHighlightedBtn != nullptr) out.push_back(repairHighlightedBtn.get());
+        return out;
+    }
+
+    static std::vector<juce::TextButton*> collectOwnedButtons(const juce::OwnedArray<juce::TextButton>& arr)
+    {
+        std::vector<juce::TextButton*> out;
+        out.reserve((size_t)arr.size());
+        for (auto* b : arr)
+            if (b != nullptr)
+                out.push_back(b);
+        return out;
+    }
+
+    static int measureButtonNaturalWidth(const juce::TextButton* btn, int maxWidth)
+    {
+        if (btn == nullptr)
+            return 0;
+        const float measureFontSize = btn->getProperties().contains("fontSize")
+            ? juce::jmax(11.5f, (float)btn->getProperties()["fontSize"] + 1.5f)
+            : 13.5f;
+        const int textW = juce::Font(juce::FontOptions(measureFontSize, juce::Font::bold))
+                              .getStringWidth(btn->getButtonText());
+        return juce::jlimit(52, juce::jmax(52, maxWidth), textW + 26);
+    }
+
+    static int measureWrappedButtonsHeight(const std::vector<juce::TextButton*>& btns,
+                                           int availWidth,
+                                           int rowHeight,
+                                           int hGap,
+                                           int vGap)
+    {
+        if (btns.empty() || availWidth <= 20)
+            return 0;
+        int rows = 1;
+        int x = 0;
+        for (const auto* b : btns)
+        {
+            const int w = measureButtonNaturalWidth(b, availWidth);
+            if (x > 0 && x + w > availWidth)
+            {
+                ++rows;
+                x = 0;
+            }
+            x += w + hGap;
+        }
+        return rows * rowHeight + (rows - 1) * vGap;
+    }
+
+    static void layoutWrappedButtons(const std::vector<juce::TextButton*>& btns,
+                                     juce::Rectangle<int> area,
+                                     int rowHeight,
+                                     int hGap,
+                                     int vGap)
+    {
+        if (btns.empty() || area.getWidth() <= 20)
+            return;
+        int x = area.getX();
+        int y = area.getY();
+        const int maxX = area.getRight();
+        for (auto* b : btns)
+        {
+            const int w = measureButtonNaturalWidth(b, area.getWidth());
+            if (x > area.getX() && x + w > maxX)
+            {
+                x = area.getX();
+                y += rowHeight + vGap;
+            }
+            b->setBounds(x, y, juce::jmin(w, maxX - x), rowHeight);
+            x += w + hGap;
+        }
+    }
+
+    void updateCritiqueDrawerVisibility()
+    {
+        const bool showDrawer = critiqueEnabled && critiqueExpanded;
+        for (auto* btn : sectionChipButtons)
+            btn->setVisible(showDrawer);
+        for (auto* btn : trackChipButtons)
+            btn->setVisible(showDrawer);
+        if (critiqueOpinionEditor != nullptr)
+            critiqueOpinionEditor->setVisible(showDrawer);
+        if (saveCritiqueBtn != nullptr)
+            saveCritiqueBtn->setVisible(showDrawer);
+        if (repairHighlightedBtn != nullptr)
+            repairHighlightedBtn->setVisible(showDrawer);
+    }
+
+    void collectHighlightSelection(juce::StringArray& sectionNames,
+                                   std::vector<std::pair<int, int>>& barRanges,
+                                   juce::StringArray& trackRoles) const
+    {
+        sectionNames.clear();
+        barRanges.clear();
+        trackRoles.clear();
+
+        for (int i = 0; i < sectionChipButtons.size() && i < (int)critiqueSectionSpecs.size(); ++i)
+        {
+            if (sectionChipButtons[i]->getToggleState())
+            {
+                const auto& spec = critiqueSectionSpecs[(size_t)i];
+                sectionNames.add(spec.name);
+                barRanges.emplace_back(spec.startBar, spec.endBar);
+            }
+        }
+        for (auto* btn : trackChipButtons)
+        {
+            if (btn->getToggleState())
+                trackRoles.add(btn->getButtonText());
+        }
+    }
+
+    void notifyHighlightSelectionChanged()
+    {
+        if (!onHighlightSelectionChanged)
+            return;
+        juce::StringArray secNames;
+        std::vector<std::pair<int, int>> barRanges;
+        juce::StringArray tracks;
+        collectHighlightSelection(secNames, barRanges, tracks);
+        onHighlightSelectionChanged(secNames, barRanges, tracks);
+    }
+
     void rebuildActionButtons(const juce::String& primaryActionText,
                               const juce::String& secondaryActionText,
                               const juce::String& tertiaryActionText = {})
@@ -596,6 +1081,7 @@ private:
             primaryBtn = std::make_unique<juce::TextButton>(primaryActionText);
             primaryBtn->setColour(juce::TextButton::buttonColourId, AppColours::primary);
             primaryBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            primaryBtn->getProperties().set("fontSize", 11.5f);
             primaryBtn->onClick = [this]() { if (onPrimaryAction) onPrimaryAction(); };
             addAndMakeVisible(*primaryBtn);
         }
@@ -604,6 +1090,7 @@ private:
             secondaryBtn = std::make_unique<juce::TextButton>(secondaryActionText);
             secondaryBtn->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
             secondaryBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            secondaryBtn->getProperties().set("fontSize", 11.5f);
             secondaryBtn->onClick = [this]() { if (onSecondaryAction) onSecondaryAction(); };
             addAndMakeVisible(*secondaryBtn);
         }
@@ -612,6 +1099,7 @@ private:
             tertiaryBtn = std::make_unique<juce::TextButton>(tertiaryActionText);
             tertiaryBtn->setColour(juce::TextButton::buttonColourId, AppColours::surface.brighter(0.08f));
             tertiaryBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            tertiaryBtn->getProperties().set("fontSize", 11.5f);
             tertiaryBtn->onClick = [this]() { if (onTertiaryAction) onTertiaryAction(); };
             addAndMakeVisible(*tertiaryBtn);
         }
@@ -684,6 +1172,20 @@ private:
     std::unique_ptr<juce::TextButton> secondaryBtn;
     std::unique_ptr<juce::TextButton> tertiaryBtn;
     juce::OwnedArray<juce::TextButton> starterButtons;
+
+    // Slice 7 (#6 & #7b) critique drawer state
+    bool critiqueEnabled = false;
+    bool critiqueExpanded = false;
+    int selectedBinaryLabel = 0;
+    std::vector<CritiqueSectionSpec> critiqueSectionSpecs;
+    std::unique_ptr<juce::TextButton> likeBtn;
+    std::unique_ptr<juce::TextButton> dislikeBtn;
+    std::unique_ptr<juce::TextButton> critiqueToggleBtn;
+    juce::OwnedArray<juce::TextButton> sectionChipButtons;
+    juce::OwnedArray<juce::TextButton> trackChipButtons;
+    std::unique_ptr<juce::TextEditor> critiqueOpinionEditor;
+    std::unique_ptr<juce::TextButton> saveCritiqueBtn;
+    std::unique_ptr<juce::TextButton> repairHighlightedBtn;
 };
 
 //==============================================================================
@@ -1129,6 +1631,7 @@ void PromptPanel::setupDurationControls()
         selectedDurationSeconds = 0.0;
         appState.setDurationBars(bars);
         syncDurationControlsFromBars(bars);
+        persistDurationPresetToActiveThread(bars, 0.0);
     };
     addAndMakeVisible(durationSlider);
 
@@ -1149,19 +1652,19 @@ void PromptPanel::setupDurationControls()
     };
     addAndMakeVisible(takesSlider);
 
-    barsPillCombo.addItem("Auto (Prompt)", kDurationAutoId);
+    barsPillCombo.addItem("Duration: Auto", kDurationAutoId);
     barsPillCombo.addSeparator();
-    barsPillCombo.addItem("1 min", kDuration1MinId);
-    barsPillCombo.addItem("2 min", kDuration2MinId);
-    barsPillCombo.addItem("3 min", kDuration3MinId);
-    barsPillCombo.addItem("4 min", kDuration4MinId);
+    barsPillCombo.addItem("Duration: 1 min", kDuration1MinId);
+    barsPillCombo.addItem("Duration: 2 min", kDuration2MinId);
+    barsPillCombo.addItem("Duration: 3 min", kDuration3MinId);
+    barsPillCombo.addItem("Duration: 4 min", kDuration4MinId);
     barsPillCombo.addSeparator();
     for (int b : { 8, 16, 32, 64 })
-        barsPillCombo.addItem(juce::String(b) + " bars", b);
+        barsPillCombo.addItem("Duration: " + juce::String(b) + " bars", b);
     barsPillCombo.setSelectedId(kDurationAutoId, juce::dontSendNotification);
-    barsPillCombo.setTooltip("Generation length: Auto (honors prompt duration), musical minutes, or explicit bar count");
+    barsPillCombo.setTooltip("Generation length: Auto (honors prompt duration), musical minutes, or explicit bar count (persisted per thread)");
     barsPillCombo.onChange = [this]() {
-        applySelectedDurationPreset(barsPillCombo.getSelectedId());
+        applySelectedDurationPreset(barsPillCombo.getSelectedId(), true);
     };
     addAndMakeVisible(barsPillCombo);
 
@@ -1265,13 +1768,15 @@ void PromptPanel::setupHistoryButton()
 
 void PromptPanel::setupStatusPanel()
 {
-    generationStatusLabel.setText("Generation: Idle", juce::dontSendNotification);
+    generationStatusLabel.setText("Status: Idle", juce::dontSendNotification);
     generationStatusLabel.setFont(juce::Font(11.5f, juce::Font::bold));
+    generationStatusLabel.setMinimumHorizontalScale(1.0f);
     generationStatusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     addAndMakeVisible(generationStatusLabel);
 
     generationDetailLabel.setText("Ready", juce::dontSendNotification);
     generationDetailLabel.setFont(juce::Font(11.5f));
+    generationDetailLabel.setMinimumHorizontalScale(1.0f);
     generationDetailLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
     addAndMakeVisible(generationDetailLabel);
 }
@@ -1763,7 +2268,12 @@ juce::var PromptPanel::buildAgentThreadsJsonVar() const
     root->setProperty("active_thread_id", curActive);
     root->setProperty("agency_mode", agencyModeToWireString(ts.getSavedAgencyMode()));
     root->setProperty("attach_session_context", ts.getAttachSessionContext());
+    root->setProperty("duration_preset_id", getSelectedDurationPresetId());
+    if (selectedDurationSeconds > 0.0)
+        root->setProperty("duration_seconds", selectedDurationSeconds);
     root->setProperty("updated_at", juce::Time::getCurrentTime().toISO8601(true));
+
+    auto chatNodeConst = appState.getProjectState().getState().getChildWithName(Project::IDs::AGENT_CHAT);
 
     juce::Array<juce::var> threadsArr;
     for (const auto& t : threads)
@@ -1775,6 +2285,32 @@ juce::var PromptPanel::buildAgentThreadsJsonVar() const
         tObj->setProperty("agency_mode", agencyModeToWireString(t.agencyMode));
         tObj->setProperty("created_at", t.updatedAtIso);
         tObj->setProperty("updated_at", t.updatedAtIso);
+
+        int savedPreset = 0;
+        double savedDurSec = 0.0;
+        if (chatNodeConst.isValid())
+        {
+            for (int c = 0; c < chatNodeConst.getNumChildren(); ++c)
+            {
+                auto child = chatNodeConst.getChild(c);
+                if (child.hasType(Project::IDs::AGENT_THREAD)
+                    && child.getProperty(Project::IDs::threadId).toString() == t.threadId)
+                {
+                    savedPreset = (int)child.getProperty(kDurationPresetIdProp, 0);
+                    savedDurSec = (double)child.getProperty(kDurationSecondsProp, 0.0);
+                    break;
+                }
+            }
+        }
+        if (savedPreset <= 0 && t.threadId == curActive)
+        {
+            savedPreset = getSelectedDurationPresetId();
+            savedDurSec = selectedDurationSeconds;
+        }
+        if (savedPreset > 0)
+            tObj->setProperty("duration_preset_id", savedPreset);
+        if (savedDurSec > 0.0)
+            tObj->setProperty("duration_seconds", savedDurSec);
 
         juce::Array<juce::var> msgsArr;
         const auto messages = ts.getMessages(t.threadId);
@@ -1853,6 +2389,12 @@ bool PromptPanel::loadAgentThreadsFromVar(const juce::var& rootVar, bool persist
         chatNode.setProperty(Project::IDs::agencyMode, savedModeStr, nullptr);
     if (rootObj->hasProperty("attach_session_context"))
         chatNode.setProperty(Project::IDs::attachContext, (bool)rootObj->getProperty("attach_session_context"), nullptr);
+    const int rootDurationPreset = (int)rootObj->getProperty("duration_preset_id");
+    if (rootDurationPreset > 0)
+        chatNode.setProperty(kDurationPresetIdProp, rootDurationPreset, nullptr);
+    const double rootDurationSec = (double)rootObj->getProperty("duration_seconds");
+    if (rootDurationSec > 0.0)
+        chatNode.setProperty(kDurationSecondsProp, rootDurationSec, nullptr);
 
     juce::String firstThreadId;
     juce::String requestedActive = rootObj->getProperty("active_thread_id").toString();
@@ -1890,6 +2432,12 @@ bool PromptPanel::loadAgentThreadsFromVar(const juce::var& rootVar, bool persist
         threadNode.setProperty(Project::IDs::providerId, prov, nullptr);
         threadNode.setProperty(Project::IDs::agencyMode, modeStr, nullptr);
         threadNode.setProperty(Project::IDs::updatedAt, updatedAt, nullptr);
+        const int threadDurPreset = (int)tObj->getProperty("duration_preset_id");
+        if (threadDurPreset > 0)
+            threadNode.setProperty(kDurationPresetIdProp, threadDurPreset, nullptr);
+        const double threadDurSec = (double)tObj->getProperty("duration_seconds");
+        if (threadDurSec > 0.0)
+            threadNode.setProperty(kDurationSecondsProp, threadDurSec, nullptr);
 
         if (auto* msgsArr = tObj->getProperty("messages").getArray())
         {
@@ -2328,7 +2876,7 @@ void PromptPanel::syncDurationControlsFromBars(int bars)
         barsPillCombo.setSelectedId(clamped, juce::dontSendNotification);
 }
 
-void PromptPanel::applySelectedDurationPreset(int presetId)
+void PromptPanel::applySelectedDurationPreset(int presetId, bool persist)
 {
     if (presetId <= 0)
         return;
@@ -2337,6 +2885,8 @@ void PromptPanel::applySelectedDurationPreset(int presetId)
     {
         durationExplicitlySelected = false;
         selectedDurationSeconds = 0.0;
+        if (persist)
+            persistDurationPresetToActiveThread(presetId, 0.0);
         resized();
         return;
     }
@@ -2351,6 +2901,8 @@ void PromptPanel::applySelectedDurationPreset(int presetId)
         const int computedBars = computeBarsFromDuration(presetSec, (double)bpm, num, den, 4);
         appState.setDurationBars(computedBars);
         durationSlider.setValue(computedBars, juce::dontSendNotification);
+        if (persist)
+            persistDurationPresetToActiveThread(presetId, presetSec);
         resized();
         return;
     }
@@ -2361,13 +2913,354 @@ void PromptPanel::applySelectedDurationPreset(int presetId)
     const int clamped = juce::jlimit(4, 256, presetId);
     appState.setDurationBars(clamped);
     durationSlider.setValue(clamped, juce::dontSendNotification);
+    if (persist)
+        persistDurationPresetToActiveThread(clamped, 0.0);
     resized();
+}
+
+void PromptPanel::setSelectedDurationPreset(int presetId, bool persist)
+{
+    if (presetId <= 0)
+        return;
+    if (barsPillCombo.indexOfItemId(presetId) >= 0)
+        barsPillCombo.setSelectedId(presetId, juce::dontSendNotification);
+    applySelectedDurationPreset(presetId, persist);
+}
+
+void PromptPanel::persistDurationPresetToActiveThread(int presetId, double durationSec)
+{
+    auto chatNode = appState.getProjectState().getAgentChatNode();
+    chatNode.setProperty(kDurationPresetIdProp, presetId, nullptr);
+    if (durationSec > 0.0)
+        chatNode.setProperty(kDurationSecondsProp, durationSec, nullptr);
+    else
+        chatNode.removeProperty(kDurationSecondsProp, nullptr);
+
+    if (activeThreadId.isNotEmpty())
+    {
+        for (int i = 0; i < chatNode.getNumChildren(); ++i)
+        {
+            auto child = chatNode.getChild(i);
+            if (child.hasType(Project::IDs::AGENT_THREAD)
+                && child.getProperty(Project::IDs::threadId).toString() == activeThreadId)
+            {
+                child.setProperty(kDurationPresetIdProp, presetId, nullptr);
+                if (durationSec > 0.0)
+                    child.setProperty(kDurationSecondsProp, durationSec, nullptr);
+                else
+                    child.removeProperty(kDurationSecondsProp, nullptr);
+                break;
+            }
+        }
+    }
+    persistThreadsAfterMutation();
+}
+
+void PromptPanel::restoreDurationPresetForThread(const juce::String& threadId)
+{
+    int savedPreset = 0;
+    auto chatNode = appState.getProjectState().getState().getChildWithName(Project::IDs::AGENT_CHAT);
+    if (chatNode.isValid())
+    {
+        if (threadId.isNotEmpty())
+        {
+            for (int i = 0; i < chatNode.getNumChildren(); ++i)
+            {
+                auto child = chatNode.getChild(i);
+                if (child.hasType(Project::IDs::AGENT_THREAD)
+                    && child.getProperty(Project::IDs::threadId).toString() == threadId)
+                {
+                    savedPreset = (int)child.getProperty(kDurationPresetIdProp, 0);
+                    break;
+                }
+            }
+        }
+        if (savedPreset <= 0)
+            savedPreset = (int)chatNode.getProperty(kDurationPresetIdProp, 0);
+    }
+
+    if (savedPreset > 0)
+        setSelectedDurationPreset(savedPreset, false);
+}
+
+int PromptPanel::getPersistedDurationPresetIdForActiveThread() const
+{
+    auto chatNode = appState.getProjectState().getState().getChildWithName(Project::IDs::AGENT_CHAT);
+    if (chatNode.isValid())
+    {
+        if (activeThreadId.isNotEmpty())
+        {
+            for (int i = 0; i < chatNode.getNumChildren(); ++i)
+            {
+                auto child = chatNode.getChild(i);
+                if (child.hasType(Project::IDs::AGENT_THREAD)
+                    && child.getProperty(Project::IDs::threadId).toString() == activeThreadId)
+                {
+                    const int v = (int)child.getProperty(kDurationPresetIdProp, 0);
+                    if (v > 0)
+                        return v;
+                    break;
+                }
+            }
+        }
+        const int fallback = (int)chatNode.getProperty(kDurationPresetIdProp, 0);
+        if (fallback > 0)
+            return fallback;
+    }
+    return getSelectedDurationPresetId();
 }
 
 void PromptPanel::selectDurationPresetForTesting(int presetId)
 {
-    barsPillCombo.setSelectedId(presetId, juce::dontSendNotification);
-    applySelectedDurationPreset(presetId);
+    setSelectedDurationPreset(presetId, true);
+}
+
+void PromptPanel::setActiveGenreAndBpmForPromptSynthesis(const juce::String& genreName,
+                                                        const juce::String& activeMixLabel,
+                                                        int bpm)
+{
+    activeSynthesisGenreName = genreName.trim();
+    activeSynthesisMixLabel = activeMixLabel.trim();
+    activeSynthesisBpm = (bpm >= 40 && bpm <= 240) ? bpm : 0;
+}
+
+juce::String PromptPanel::synthesizeDefaultPromptIfEmpty() const
+{
+    const juce::String existing = promptInput.getText().trim();
+    if (existing.isNotEmpty())
+        return existing;
+
+    juce::String durationPrefix;
+    if (durationExplicitlySelected && selectedDurationSeconds > 0.0)
+    {
+        const int mins = juce::jmax(1, (int)std::round(selectedDurationSeconds / 60.0));
+        durationPrefix = juce::String(mins) + " minute";
+    }
+    else if (durationExplicitlySelected && appState.getDurationBars() > 0)
+    {
+        durationPrefix = juce::String(appState.getDurationBars()) + " bar";
+    }
+
+    juce::String genrePart;
+    if (activeSynthesisMixLabel.isNotEmpty())
+    {
+        genrePart = activeSynthesisMixLabel;
+    }
+    else if (activeSynthesisGenreName.isNotEmpty() && !activeSynthesisGenreName.equalsIgnoreCase("auto"))
+    {
+        genrePart = activeSynthesisGenreName;
+    }
+    else
+    {
+        const juce::String stateGenre = appState.getGenre().trim();
+        if (stateGenre.isNotEmpty() && !stateGenre.equalsIgnoreCase("auto"))
+            genrePart = prettifyGenreSlug(stateGenre);
+        else
+            genrePart = "instrumental";
+    }
+
+    const int effBpm = (activeSynthesisBpm >= 40 && activeSynthesisBpm <= 240)
+        ? activeSynthesisBpm
+        : ((appState.getBPM() >= 40 && appState.getBPM() <= 240) ? appState.getBPM() : 110);
+
+    juce::String synthesized;
+    if (durationPrefix.isNotEmpty())
+        synthesized << durationPrefix << " ";
+    synthesized << genrePart << " track at " << juce::String(effBpm) << " BPM";
+    if (vocalPocketEnabled)
+        synthesized << " with vocal pocket";
+    return synthesized;
+}
+
+std::vector<CritiqueSectionSpec> PromptPanel::getEffectiveCritiqueSections() const
+{
+    if (!critiqueSections.empty())
+        return critiqueSections;
+
+    const int totalBars = juce::jmax(8, appState.getDurationBars());
+    std::vector<CritiqueSectionSpec> defaults;
+    if (totalBars <= 16)
+    {
+        defaults.push_back({ "Intro", 1, 4, "intro" });
+        defaults.push_back({ "Verse 1", 5, juce::jmin(totalBars, 8), "verse" });
+        if (totalBars > 8)
+            defaults.push_back({ "Chorus 1", 9, juce::jmin(totalBars, 12), "chorus" });
+        if (totalBars > 12)
+            defaults.push_back({ "Outro", 13, totalBars, "outro" });
+    }
+    else if (totalBars <= 40)
+    {
+        defaults.push_back({ "Intro", 1, 4, "intro" });
+        defaults.push_back({ "Verse 1", 5, 12, "verse" });
+        defaults.push_back({ "Chorus 1", 13, 20, "chorus" });
+        defaults.push_back({ "Bridge", 21, juce::jmin(totalBars, 28), "bridge" });
+        if (totalBars > 28)
+            defaults.push_back({ "Outro", 29, totalBars, "outro" });
+    }
+    else
+    {
+        defaults.push_back({ "Intro", 1, 4, "intro" });
+        defaults.push_back({ "Verse 1", 5, 16, "verse" });
+        defaults.push_back({ "Chorus 1", 17, 28, "chorus" });
+        defaults.push_back({ "Bridge", 29, 40, "bridge" });
+        defaults.push_back({ "Solo", 41, juce::jmin(totalBars, 52), "solo" });
+        if (totalBars > 52)
+            defaults.push_back({ "Outro", 53, totalBars, "outro" });
+    }
+    return defaults;
+}
+
+void PromptPanel::setSongSectionsForCritique(const std::vector<CritiqueSectionSpec>& sections)
+{
+    critiqueSections = sections;
+    const auto effective = getEffectiveCritiqueSections();
+    for (auto* card : chatCards)
+    {
+        if (card != nullptr && card->isCritiqueEnabled())
+            card->setCritiqueSections(effective);
+    }
+    layoutChatCards(false);
+}
+
+ProducerFeedbackPayload PromptPanel::buildCritiquePayload(int binaryLabel,
+                                                          const juce::String& opinionMarkdown,
+                                                          const juce::StringArray& sectionNames,
+                                                          const std::vector<std::pair<int, int>>& barRanges,
+                                                          const juce::StringArray& trackRoles) const
+{
+    ProducerFeedbackPayload fb;
+    fb.sessionId = activeThreadId.isNotEmpty() ? activeThreadId : juce::String("default");
+    fb.genreId = appState.getGenre().trim().isNotEmpty() ? appState.getGenre().trim() : juce::String("unknown");
+    fb.signalType = (binaryLabel < 0) ? juce::String("undone") : juce::String("kept");
+    fb.binaryLabel = (binaryLabel == 1 || binaryLabel == -1) ? binaryLabel : 0;
+    fb.providerTag = getSelectedProviderId();
+    fb.opinionMarkdown = opinionMarkdown.trim().substring(0, 2000);
+    fb.highlightedSections = sectionNames;
+    fb.highlightedBarRanges = barRanges;
+    fb.highlightedTracks = trackRoles;
+    return fb;
+}
+
+void PromptPanel::wireCritiqueControlsOnCard(ChatMessageCard* card, const juce::String& genreId)
+{
+    if (card == nullptr)
+        return;
+
+    card->enableCritiqueControls(getEffectiveCritiqueSections());
+
+    juce::Component::SafePointer<PromptPanel> safeThis(this);
+    juce::Component::SafePointer<ChatMessageCard> safeCard(card);
+    const juce::String cardGenre = genreId.trim();
+
+    card->onLayoutChanged = [safeThis, safeCard]()
+    {
+        if (safeThis != nullptr)
+        {
+            auto* ensureCard = (safeCard != nullptr && safeCard->isCritiqueExpanded())
+                ? safeCard.getComponent()
+                : nullptr;
+            safeThis->layoutChatCards(false, ensureCard);
+        }
+    };
+
+    card->onHighlightSelectionChanged = [safeThis](const juce::StringArray& secNames,
+                                                   const std::vector<std::pair<int, int>>& barRanges,
+                                                   const juce::StringArray& tracks)
+    {
+        if (safeThis != nullptr && safeThis->onHighlightedSectionsChanged)
+            safeThis->onHighlightedSectionsChanged(secNames, barRanges, tracks);
+    };
+
+    card->onQuickFeedback = [safeThis, safeCard, cardGenre](int binaryLabel)
+    {
+        if (safeThis == nullptr)
+            return;
+        auto fb = safeThis->buildCritiquePayload(binaryLabel, {}, {}, {}, {});
+        if (cardGenre.isNotEmpty())
+            fb.genreId = cardGenre;
+        fb.dwellSeconds = (safeCard != nullptr) ? safeCard->getDwellSeconds() : 0.0;
+
+        if (safeThis->onSaveProducerCritique)
+            safeThis->onSaveProducerCritique(fb);
+        else
+            safeThis->rsiBridgeClient.recordRsiFeedback(fb);
+
+        safeThis->listeners.call(&PromptPanel::Listener::agentRsiFeedbackEmitted, fb);
+        safeThis->updateGenerationStatus("Saved", binaryLabel > 0 ? "Liked preference saved" : "Disliked preference saved");
+    };
+
+    card->onSaveCritique = [safeThis, safeCard, cardGenre](int binaryLabel,
+                                                           const juce::String& opinion,
+                                                           const juce::StringArray& secNames,
+                                                           const std::vector<std::pair<int, int>>& barRanges,
+                                                           const juce::StringArray& tracks)
+    {
+        if (safeThis == nullptr)
+            return;
+        auto fb = safeThis->buildCritiquePayload(binaryLabel, opinion, secNames, barRanges, tracks);
+        if (cardGenre.isNotEmpty())
+            fb.genreId = cardGenre;
+        fb.dwellSeconds = (safeCard != nullptr) ? safeCard->getDwellSeconds() : 0.0;
+
+        if (safeThis->onSaveProducerCritique)
+            safeThis->onSaveProducerCritique(fb);
+        else
+            safeThis->rsiBridgeClient.recordRsiFeedback(fb);
+
+        safeThis->listeners.call(&PromptPanel::Listener::agentRsiFeedbackEmitted, fb);
+        safeThis->updateGenerationStatus("Saved", "Critique preference saved");
+    };
+
+    card->onRepairHighlighted = [safeThis, safeCard, cardGenre](int binaryLabel,
+                                                                const juce::String& opinion,
+                                                                const juce::StringArray& secNames,
+                                                                const std::vector<std::pair<int, int>>& barRanges,
+                                                                const juce::StringArray& tracks)
+    {
+        if (safeThis == nullptr)
+            return;
+        const int effectiveLabel = (binaryLabel == 1 || binaryLabel == -1) ? binaryLabel : -1;
+        auto fb = safeThis->buildCritiquePayload(effectiveLabel, opinion, secNames, barRanges, tracks);
+        if (cardGenre.isNotEmpty())
+            fb.genreId = cardGenre;
+        fb.signalType = "regenerated";
+        fb.dwellSeconds = (safeCard != nullptr) ? safeCard->getDwellSeconds() : 0.0;
+
+        if (safeThis->onRepairHighlightedRequested)
+            safeThis->onRepairHighlightedRequested(fb);
+        else
+            safeThis->rsiBridgeClient.repairHighlightedSections(fb);
+
+        safeThis->listeners.call(&PromptPanel::Listener::agentRsiFeedbackEmitted, fb);
+        safeThis->updateGenerationStatus("Repairing", "Repairing highlighted sections...");
+    };
+}
+
+juce::String PromptPanel::sanitizeSingleLineStatus(const juce::String& raw, int maxChars)
+{
+    juce::String cleaned = raw.replaceCharacters("\r\n\t", "   ");
+    juce::String collapsed;
+    bool prevSpace = false;
+    for (int i = 0; i < cleaned.length(); ++i)
+    {
+        const auto ch = cleaned[i];
+        if (ch == ' ')
+        {
+            if (!prevSpace && collapsed.isNotEmpty())
+                collapsed << ' ';
+            prevSpace = true;
+        }
+        else
+        {
+            collapsed << ch;
+            prevSpace = false;
+        }
+    }
+    collapsed = collapsed.trim();
+    const int limit = juce::jmax(8, maxChars);
+    if (collapsed.length() > limit)
+        collapsed = collapsed.substring(0, limit - 3).trimEnd() + "...";
+    return collapsed;
 }
 
 PromptPanel::ResolvedDuration PromptPanel::resolveDurationForPrompt(const juce::String& prompt) const
@@ -2497,6 +3390,7 @@ void PromptPanel::reloadThreadsFromProjectState()
         }
     }
     renderPersistedThread(activeThreadId);
+    restoreDurationPresetForThread(activeThreadId);
     updateContextChipAppearance();
 }
 
@@ -2761,6 +3655,7 @@ void PromptPanel::switchToThread(const juce::String& threadId)
     }
 
     renderPersistedThread(threadId);
+    restoreDurationPresetForThread(threadId);
     updateContextChipAppearance();
     persistThreadsAfterMutation();
 }
@@ -2861,6 +3756,8 @@ void PromptPanel::triggerGenerate(const juce::String& promptOverride)
         ? promptOverride.trim()
         : promptInput.getText().trim();
 
+    if (mainPrompt.isEmpty())
+        mainPrompt = synthesizeDefaultPromptIfEmpty();
     if (mainPrompt.isEmpty())
         return;
 
@@ -3040,7 +3937,7 @@ void PromptPanel::addWelcomeCard()
     auto* card = chatCards.add(new ChatMessageCard(
         ChatMessageCard::Role::Welcome,
         "Apollo Producer Agent",
-        "Ask for arrangement ideas, refine your active track, switch Ask / 1-Click / Auto modes, or drop a reference audio file. Threads auto-save inside .mmg projects."));
+        "Ask for ideas, refine tracks, or drop reference audio."));
 
     struct Starter { const char* label; const char* prompt; };
     const Starter starters[] = {
@@ -3850,6 +4747,7 @@ void PromptPanel::appendGenerationDiagnosticCard(const GenerationResult& result)
                 safeThis->onRepairGenerationRequested(diagJson);
             safeThis->listeners.call(&PromptPanel::Listener::agentDiagnosticRepairRequested, diagCopy);
         };
+        wireCritiqueControlsOnCard(card, result.genre.isNotEmpty() ? result.genre : diagCopy.genreId);
         chatContainer.addAndMakeVisible(card);
         layoutChatCards(true);
     };
@@ -3980,6 +4878,7 @@ void PromptPanel::applyGenerationDiagnosticOnMessageThread(const juce::String& v
     if (audioSummary.isNotEmpty())
         targetCard->setAudioAuditSummary(audioSummary);
 
+    wireCritiqueControlsOnCard(targetCard, hasDiag ? diag.genreId : appState.getGenre());
     layoutChatCards(true);
 }
 
@@ -4205,22 +5104,43 @@ void PromptPanel::emitActionCardFeedback(const juce::String& signalType,
     listeners.call(&PromptPanel::Listener::agentRsiFeedbackEmitted, fb);
 }
 
-void PromptPanel::layoutChatCards(bool scrollToBottom)
+void PromptPanel::layoutChatCards(bool scrollToBottom, ChatMessageCard* ensureVisibleCard)
 {
+    const int prevScrollY = chatViewport.getViewPositionY();
     const int viewW = juce::jmax(160, chatViewport.getWidth() - 10);
-    int y = 4;
+    const int viewH = chatViewport.getHeight();
+    int y = 2;
     for (auto* card : chatCards)
     {
         const int h = card->getPreferredHeight(viewW);
         card->setBounds(2, y, viewW - 4, h);
-        y += h + 6;
+        y += h + 4;
     }
 
-    const int contentH = juce::jmax(chatViewport.getHeight(), y + 4);
-    chatContainer.setBounds(0, 0, viewW, contentH);
+    const int contentH = juce::jmax(viewH, y + 2);
+    // Use setSize (NOT setBounds(0, 0, ...)) so juce::Viewport never resets viewPositionY to 0!
+    chatContainer.setSize(viewW, contentH);
 
-    if (scrollToBottom && contentH > chatViewport.getHeight())
-        chatViewport.setViewPosition(0, contentH - chatViewport.getHeight());
+    const int maxScrollY = juce::jmax(0, contentH - viewH);
+    if (scrollToBottom)
+    {
+        chatViewport.setViewPosition(0, maxScrollY);
+    }
+    else if (ensureVisibleCard != nullptr && viewH > 0)
+    {
+        int targetY = juce::jlimit(0, maxScrollY, prevScrollY);
+        const int cardTop = ensureVisibleCard->getY();
+        const int cardBottom = ensureVisibleCard->getBottom();
+        if (cardBottom > targetY + viewH)
+            targetY = juce::jlimit(0, maxScrollY, cardBottom - viewH + 6);
+        else if (cardTop < targetY)
+            targetY = juce::jlimit(0, maxScrollY, cardTop - 4);
+        chatViewport.setViewPosition(0, targetY);
+    }
+    else
+    {
+        chatViewport.setViewPosition(0, juce::jlimit(0, maxScrollY, prevScrollY));
+    }
 }
 
 juce::String PromptPanel::getLastCardHeaderText() const
@@ -4352,6 +5272,57 @@ juce::StringArray PromptPanel::getLastProposalCardDiffLines() const
         }
     }
     return out;
+}
+
+bool PromptPanel::isLastCardCritiqueAvailable() const
+{
+    return !chatCards.isEmpty() && chatCards.getLast()->isCritiqueEnabled();
+}
+
+bool PromptPanel::isLastCardCritiqueExpanded() const
+{
+    return !chatCards.isEmpty() && chatCards.getLast()->isCritiqueExpanded();
+}
+
+void PromptPanel::setLastCardCritiqueExpanded(bool expanded)
+{
+    if (!chatCards.isEmpty())
+        chatCards.getLast()->setCritiqueExpanded(expanded);
+}
+
+juce::StringArray PromptPanel::getLastCardCritiqueSectionChipLabels() const
+{
+    return chatCards.isEmpty() ? juce::StringArray() : chatCards.getLast()->getCritiqueSectionChipLabels();
+}
+
+void PromptPanel::setLastCardCritiqueOpinionForTesting(const juce::String& markdown)
+{
+    if (!chatCards.isEmpty())
+        chatCards.getLast()->setCritiqueOpinionText(markdown);
+}
+
+void PromptPanel::toggleLastCardCritiqueSectionForTesting(const juce::String& sectionName)
+{
+    if (!chatCards.isEmpty())
+        chatCards.getLast()->toggleCritiqueSection(sectionName);
+}
+
+void PromptPanel::toggleLastCardCritiqueTrackForTesting(const juce::String& trackRole)
+{
+    if (!chatCards.isEmpty())
+        chatCards.getLast()->toggleCritiqueTrack(trackRole);
+}
+
+void PromptPanel::triggerLastCardSaveCritiqueForTesting()
+{
+    if (!chatCards.isEmpty())
+        chatCards.getLast()->triggerSaveCritique();
+}
+
+void PromptPanel::triggerLastCardRepairHighlightedForTesting()
+{
+    if (!chatCards.isEmpty())
+        chatCards.getLast()->triggerRepairHighlighted();
 }
 
 //==============================================================================
@@ -4525,15 +5496,15 @@ void PromptPanel::resized()
         agencyCombo.setBounds(headerRow2);
     }
 
-    auto body = bounds.reduced(10, 8);
+    auto body = bounds.reduced(8, 5);
 
     // Status row anchored at bottom in both modes
-    auto statusRow = body.removeFromBottom(20);
+    auto statusRow = body.removeFromBottom(18);
     generationStatusLabel.setVisible(true);
     generationDetailLabel.setVisible(true);
-    generationStatusLabel.setBounds(statusRow.removeFromLeft(116));
+    generationStatusLabel.setBounds(statusRow.removeFromLeft(110));
     generationDetailLabel.setBounds(statusRow);
-    body.removeFromBottom(4);
+    body.removeFromBottom(3);
 
     // Toggle visibility of mode-specific components
     chatViewport.setVisible(isChat);
@@ -4562,44 +5533,44 @@ void PromptPanel::resized()
     if (isChat)
     {
         // Primary Action Row: [Ask Agent / Stop] [Generate / Cancel]
-        auto actionRow = body.removeFromBottom(32);
-        const int askW = juce::jmax(88, (actionRow.getWidth() - 6) * 42 / 100);
+        auto actionRow = body.removeFromBottom(30);
+        const int askW = juce::jmax(86, (actionRow.getWidth() - 6) * 42 / 100);
         askAgentButton.setButtonText(isAgentStreaming ? "Stop" : "Ask Agent");
         askAgentButton.setBounds(actionRow.removeFromLeft(askW));
         actionRow.removeFromLeft(6);
         generateButton.setBounds(actionRow);
         cancelButton.setBounds(actionRow);
 
-        body.removeFromBottom(6);
+        body.removeFromBottom(4);
 
-        const int barsW = fitComboWidth(barsPillCombo, 74, 118);
+        const int barsW = fitComboWidth(barsPillCombo, 114, 156);
         const int takesW = fitComboWidth(takesPillCombo, 68, 96);
         const int exclW = 62;
         const int histW = 58;
         const int analyzeW = 64;
-        const int singleRowNeeded = barsW + 4 + takesW + 10 + exclW + 4 + histW + 4 + analyzeW;
+        const int singleRowNeeded = barsW + 4 + takesW + 8 + exclW + 4 + histW + 4 + analyzeW;
         const bool singleToolbarRow = (body.getWidth() >= singleRowNeeded);
-        const int toolbarTotalH = singleToolbarRow ? 26 : (26 + 5 + 26);
-        const int excludeH = showExcludeInChat ? 32 : 0;
-        const int contextChipH = 26;
-        const int handleH = 12;
+        const int toolbarTotalH = singleToolbarRow ? 24 : (24 + 4 + 24);
+        const int excludeH = showExcludeInChat ? 30 : 0;
+        const int contextChipH = 24;
+        const int handleH = 10;
 
-        const int maxInputH = juce::jmax(54, body.getHeight() - toolbarTotalH - excludeH - contextChipH - handleH - 16 - 110);
-        const int inputH = juce::jlimit(54, maxInputH, composerInputHeight);
+        const int maxInputH = juce::jmax(52, body.getHeight() - toolbarTotalH - excludeH - contextChipH - handleH - 12 - 110);
+        const int inputH = juce::jlimit(52, maxInputH, composerInputHeight);
 
         promptInput.setBounds(body.removeFromBottom(inputH));
-        body.removeFromBottom(5);
+        body.removeFromBottom(4);
 
         // Toggleable auto-attached Session Context chip directly above prompt composer
-        contextChipButton.setBounds(body.removeFromBottom(22));
-        body.removeFromBottom(5);
+        contextChipButton.setBounds(body.removeFromBottom(21));
+        body.removeFromBottom(4);
 
         if (showExcludeInChat)
         {
             negativePromptLabel.setVisible(false);
             negativePromptInput.setVisible(true);
-            negativePromptInput.setBounds(body.removeFromBottom(26));
-            body.removeFromBottom(6);
+            negativePromptInput.setBounds(body.removeFromBottom(24));
+            body.removeFromBottom(4);
         }
         else
         {
@@ -4609,7 +5580,7 @@ void PromptPanel::resized()
 
         if (singleToolbarRow)
         {
-            auto toolbarRow = body.removeFromBottom(26);
+            auto toolbarRow = body.removeFromBottom(24);
             barsPillCombo.setBounds(toolbarRow.removeFromLeft(barsW));
             toolbarRow.removeFromLeft(4);
             takesPillCombo.setBounds(toolbarRow.removeFromLeft(takesW));
@@ -4622,7 +5593,7 @@ void PromptPanel::resized()
         }
         else
         {
-            auto toolsRow = body.removeFromBottom(26);
+            auto toolsRow = body.removeFromBottom(24);
             const int gap = 4;
             const int thirdTools = (toolsRow.getWidth() - gap * 2) / 3;
             excludeToggleButton.setBounds(toolsRow.removeFromLeft(thirdTools));
@@ -4630,9 +5601,9 @@ void PromptPanel::resized()
             historyButton.setBounds(toolsRow.removeFromLeft(thirdTools));
             toolsRow.removeFromLeft(gap);
             analyzeButton.setBounds(toolsRow);
-            body.removeFromBottom(5);
+            body.removeFromBottom(4);
 
-            auto pillRow = body.removeFromBottom(26);
+            auto pillRow = body.removeFromBottom(24);
             barsPillCombo.setBounds(pillRow.removeFromLeft(barsW));
             pillRow.removeFromLeft(4);
             takesPillCombo.setBounds(pillRow.removeFromLeft(takesW));
@@ -4858,6 +5829,16 @@ void PromptPanel::onGenerationCompleted(const juce::File& outputFile)
                                     safeThis->lastActivePrompt,
                                     "New Variation",
                                     true);
+            if (!safeThis->chatCards.isEmpty())
+            {
+                auto* genCard = safeThis->chatCards.getLast();
+                genCard->onLayoutChanged = [safeThis]() {
+                    if (safeThis != nullptr)
+                        safeThis->layoutChatCards(false);
+                };
+                safeThis->wireCritiqueControlsOnCard(genCard, safeThis->appState.getGenre());
+                safeThis->layoutChatCards(true);
+            }
         }
         safeThis->updateContextChipAppearance();
         safeThis->repaint();
@@ -4866,26 +5847,35 @@ void PromptPanel::onGenerationCompleted(const juce::File& outputFile)
 
 void PromptPanel::onGenerationError(const juce::String& error)
 {
+    auto apply = [this, error] {
+        isGenerating = false;
+        juce::String detail = error.isNotEmpty() ? error : "Generation failed or cancelled";
+        updateGenerationStatus("Error", detail);
+        
+        generateButton.setVisible(!collapsed);
+        generateButton.setEnabled(true);
+        generateButton.setButtonText(isConnected ? "Generate" : "Generate (Offline)");
+        cancelButton.setVisible(false);
+        
+        promptInput.setEnabled(true);
+        negativePromptInput.setEnabled(true);
+        durationSlider.setEnabled(true);
+        barsPillCombo.setEnabled(true);
+        takesPillCombo.setEnabled(true);
+        askAgentButton.setEnabled(true);
+        repaint();
+    };
+
+    if (juce::MessageManager::existsAndIsCurrentThread())
+    {
+        apply();
+        return;
+    }
+
     juce::Component::SafePointer<PromptPanel> safeThis(this);
     juce::MessageManager::callAsync([safeThis, error] {
-        if (safeThis == nullptr)
-            return;
-        safeThis->isGenerating = false;
-        juce::String detail = error.isNotEmpty() ? error : "Generation failed or cancelled";
-        safeThis->updateGenerationStatus("Error", detail);
-        
-        safeThis->generateButton.setVisible(!safeThis->collapsed);
-        safeThis->generateButton.setEnabled(true);
-        safeThis->generateButton.setButtonText(safeThis->isConnected ? "Generate" : "Generate (Offline)");
-        safeThis->cancelButton.setVisible(false);
-        
-        safeThis->promptInput.setEnabled(true);
-        safeThis->negativePromptInput.setEnabled(true);
-        safeThis->durationSlider.setEnabled(true);
-        safeThis->barsPillCombo.setEnabled(true);
-        safeThis->takesPillCombo.setEnabled(true);
-        safeThis->askAgentButton.setEnabled(true);
-        safeThis->repaint();
+        if (safeThis != nullptr)
+            safeThis->onGenerationError(error);
     });
 }
 
@@ -4954,18 +5944,34 @@ void PromptPanel::onTransportBpmChanged(int newBpm)
 
 void PromptPanel::updateGenerationStatus(const juce::String& status, const juce::String& detail)
 {
+    auto apply = [this, status, detail] {
+        const juce::String cleanStatus = sanitizeSingleLineStatus(status, 24);
+        const juce::String cleanDetail = sanitizeSingleLineStatus(detail, 64);
+        const juce::String fullTooltip = "Status: " + status + (detail.isNotEmpty() ? ("\n" + detail) : juce::String());
+
+        generationStatusLabel.setText("Status: " + cleanStatus, juce::dontSendNotification);
+        generationDetailLabel.setText(cleanDetail.isNotEmpty() ? cleanDetail : " ", juce::dontSendNotification);
+        generationStatusLabel.setTooltip(fullTooltip);
+        generationDetailLabel.setTooltip(fullTooltip);
+
+        if (cleanStatus.equalsIgnoreCase("Error"))
+            generationStatusLabel.setColour(juce::Label::textColourId, AppColours::error);
+        else if (cleanStatus.equalsIgnoreCase("Complete") || cleanStatus.equalsIgnoreCase("Ready") || cleanStatus.equalsIgnoreCase("Saved"))
+            generationStatusLabel.setColour(juce::Label::textColourId, AppColours::success);
+        else
+            generationStatusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+    };
+
+    if (juce::MessageManager::existsAndIsCurrentThread())
+    {
+        apply();
+        return;
+    }
+
     juce::Component::SafePointer<PromptPanel> safeThis(this);
     juce::MessageManager::callAsync([safeThis, status, detail] {
-        if (safeThis == nullptr)
-            return;
-        safeThis->generationStatusLabel.setText("Status: " + status, juce::dontSendNotification);
-        safeThis->generationDetailLabel.setText(detail.isNotEmpty() ? detail : " ", juce::dontSendNotification);
-        if (status == "Error")
-            safeThis->generationStatusLabel.setColour(juce::Label::textColourId, AppColours::error);
-        else if (status == "Complete" || status == "Ready")
-            safeThis->generationStatusLabel.setColour(juce::Label::textColourId, AppColours::success);
-        else
-            safeThis->generationStatusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+        if (safeThis != nullptr)
+            safeThis->updateGenerationStatus(status, detail);
     });
 }
 

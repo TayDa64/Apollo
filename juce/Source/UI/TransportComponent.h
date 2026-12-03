@@ -79,9 +79,22 @@ public:
     /** Optional provider used by the Tools menu to display checkmarks for open tools. */
     void setToolActiveProvider(std::function<bool(int)> provider) { toolActiveProvider = std::move(provider); }
 
+    /** Slice 7 (#7a): Explicit WAV export callbacks from the Save As menu (100% compatible with existing listeners). */
+    std::function<void()> onExportMasterWavRequested;
+    std::function<void()> onExportLiveMixWavRequested;
+
+    /** Slice 7 Round-2 (#5): Build/inspect the Save As popup menu (Save Project, Export Master WAV, Export Live Mix WAV, Export MIDI). */
+    juce::PopupMenu buildSaveOptionsMenu() const;
+    juce::StringArray getSaveMenuLabels() const;
+
+    /** Slice 7 (#10): Sanitize multi-line status/error text into a crisp single-line summary. */
+    static juce::String sanitizeStatusLine(const juce::String& raw, int maxChars = 48);
+
     /** Inspection helpers for BPM change safeguard state & diagnostics. */
     bool isBpmSafeguardWarningActive() const noexcept { return bpmDivergedWarning; }
     juce::String getBpmControlTooltip() { return bpmSlider.getTooltip(); }
+    juce::String getStatusText() const { return statusLabel.getText(); }
+    juce::String getStatusTooltip() { return statusLabel.getTooltip(); }
 
 private:
     //==============================================================================

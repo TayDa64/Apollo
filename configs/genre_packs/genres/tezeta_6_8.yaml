@@ -17,6 +17,16 @@ rhythm:
   swing_range: [0.10, 0.24]
   default_swing: 0.16
   backbeat_beats: [1.0, 4.0]
+harmony:
+  grammar:
+    section_cycles:
+      intro: [["i", "i", "Vsus4", "i"]]
+      verse: [["i", "i", "bVImaj7", "Vsus4"], ["i", "bVImaj7", "i", "Vsus4"]]
+      pre_chorus: [["bVImaj7", "iv", "Vsus4", "V7"]]
+      chorus: [["bVImaj7", "i", "bVImaj7", "Vsus4"], ["iv", "bVImaj7", "i", "Vsus4"]]
+      bridge: [["iv", "bVImaj7", "i", "V7"]]
+      solo: [["i", "bVImaj7", "iv", "Vsus4"]]
+      outro: [["bVImaj7", "Vsus4", "i", "i"]]
 roles:
   role_specs:
     drums:

@@ -245,6 +245,12 @@ public:
     /** Export a 24-bit stereo full mixdown WAV (backing + Audio Tracks + FX + Tonal Balance EQ). */
     void promptExportMixWav();
 
+    /** Export/copy the rendered backend Master WAV to a user-chosen .wav file. */
+    void promptExportMasterWav();
+
+    /** Bounce the current Live Mix (track faders/mutes/solos + MIDI stems + Audio Tracks + FX) to a 24-bit stereo WAV. */
+    void promptExportLiveMixWav();
+
     //==============================================================================
     // Timer callback for UI updates
     void timerCallback() override;
@@ -267,6 +273,7 @@ private:
     std::unique_ptr<TransportComponent> transportBar;
     std::unique_ptr<juce::FileChooser> saveProjectFileChooser;
     std::unique_ptr<juce::FileChooser> exportMixWavChooser;
+    std::unique_ptr<juce::FileChooser> exportMasterWavChooser;
     std::atomic<bool> mixExportInProgress { false };
     std::thread mixExportThread;
     std::unique_ptr<TimelineComponent> timelineComponent;
@@ -407,6 +414,29 @@ private:
     void handleGenreMixChanged(const GenreMixRecipeSpec& recipe, bool active);
     void handleOrchestrateVocalOverdubRequested();
     void handleRepairGenerationRequested(const juce::String& diagnosticJson);
+    void handleSaveProducerCritique(const ProducerFeedbackPayload& payload);
+    void handleRepairHighlightedRequested(const ProducerFeedbackPayload& payload);
+    void dispatchTargetedSectionRegenerate(int startBar,
+                                           int endBar,
+                                           const juce::StringArray& tracks,
+                                           const juce::String& critiquePromptOverride);
+    void syncPlaybackModeAndSafetyRamp(bool allowSafetyRamp);
+    void startMasterWavSafetyRamp();
+    void tickMasterWavSafetyRamp();
+    void syncPromptPanelContextForSynthesis();
+    void persistDurationPresetToProjectState();
+    void restoreDurationPresetFromProjectState();
+    std::vector<CritiqueSectionSpec> extractSongSectionsForCritique(const GenerationResult* result = nullptr) const;
+
+    // Slice 7 playback mode sync & smooth Master WAV gain-safety ramp state
+    bool lastMasterWavPlaybackMode = false;
+    bool masterWavSafetyRampActive = false;
+    bool suppressMasterWavSafetyRamp = false;
+    float masterWavSafetyRampStartGain = 0.25f;
+    float masterWavSafetyRampTargetGain = 1.0f;
+    float masterWavSafetyRampLastGain = 1.0f;
+    juce::int64 masterWavSafetyRampStartMs = 0;
+
     juce::String findLatestRecordedAudioWavPath() const;
     void applyAnalysisResult(const AnalyzeResult& result);
     void scanLocalExpansions();  // Scan local expansion packs and populate instruments

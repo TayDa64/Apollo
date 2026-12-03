@@ -2157,7 +2157,146 @@ class AgentBridgeRegistry:
             "binary_label": rec.get("binary_label"),
             "genre_signal_count": agg["total_signals"],
             "genre_session_count": agg["distinct_sessions"],
+            "has_opinion_markdown": bool(rec.get("opinion_markdown")),
+            "highlighted_sections": list(rec.get("highlighted_sections") or []),
+            "highlighted_bar_ranges": list(rec.get("highlighted_bar_ranges") or []),
+            "highlighted_tracks": list(rec.get("highlighted_tracks") or []),
         }
+
+    def repair_rsi_highlighted(
+        self,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        regenerator_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Handle JSON-RPC ``rsi/repair_highlighted`` (SCHEMA_VERSION = 1).
+
+        1. Persists the producer's Markdown critique & highlighted targets to
+           ``ProducerFeedbackV1`` (``~/.apollo/rsi/feedback.jsonl``).
+        2. Runs targeted critique-guided repair via ``rsi_fast_loop.repair_highlighted_sections``
+           scoped strictly to the highlighted sections / bar ranges / tracks.
+        """
+        from .agent_runtime.rsi_fast_loop import repair_highlighted_sections
+
+        payload = dict(params) if isinstance(params, dict) else {}
+        genre_id = str(payload.get("genre_id") or "").strip()
+        if not genre_id and isinstance(payload.get("score_plan"), dict):
+            genre_id = str(payload["score_plan"].get("genre") or "").strip()
+        genre_id = genre_id or "pop"
+
+        opinion_markdown = str(payload.get("opinion_markdown") or "")
+        highlighted_sections = payload.get("highlighted_sections")
+        highlighted_bar_ranges = payload.get("highlighted_bar_ranges")
+        highlighted_tracks = payload.get("highlighted_tracks")
+        session_id = str(payload.get("session_id") or "session_default").strip() or "session_default"
+        provider_id = str(payload.get("provider_id") or "apollo_local").strip() or "apollo_local"
+
+        # 1. Persist producer critique cleanly to ProducerFeedbackV1 when enabled
+        feedback_id = ""
+        settings = self.settings_store.get()
+        if settings.rsi.rsi_medium_feedback_enabled:
+            fb_payload: Dict[str, Any] = {
+                "session_id": session_id,
+                "genre_id": genre_id,
+                "signal_type": str(payload.get("signal_type") or "manual_edit"),
+                "provider_tag": provider_id,
+                "opinion_markdown": opinion_markdown,
+                "highlighted_sections": highlighted_sections if isinstance(highlighted_sections, list) else [],
+                "highlighted_bar_ranges": highlighted_bar_ranges if isinstance(highlighted_bar_ranges, list) else [],
+                "highlighted_tracks": highlighted_tracks if isinstance(highlighted_tracks, list) else [],
+            }
+            if payload.get("binary_label") in (-1, 1) and not isinstance(payload.get("binary_label"), bool):
+                fb_payload["binary_label"] = int(payload["binary_label"])
+            elif opinion_markdown.strip():
+                fb_payload["binary_label"] = -1
+            try:
+                fb_rec = self.memory_store.record_producer_feedback(fb_payload)
+                feedback_id = str(fb_rec.get("feedback_id") or "")
+            except Exception:
+                feedback_id = ""
+
+        # 2. Run targeted critique-guided repair scoped strictly to highlighted sections/bars/tracks
+        raw_score_plan = payload.get("score_plan")
+        if isinstance(raw_score_plan, str):
+            try:
+                raw_score_plan = json.loads(raw_score_plan)
+            except Exception:
+                raw_score_plan = None
+        score_plan_arg = raw_score_plan if isinstance(raw_score_plan, dict) else None
+
+        midi_path_raw = str(payload.get("midi_path") or "").strip() or None
+        agency = str(payload.get("agency_mode") or AgencyMode.ONE_CLICK.value)
+
+        try:
+            repair_res = repair_highlighted_sections(
+                genre_id=genre_id,
+                opinion_markdown=opinion_markdown,
+                highlighted_sections=highlighted_sections if isinstance(highlighted_sections, list) else None,
+                highlighted_bar_ranges=highlighted_bar_ranges if isinstance(highlighted_bar_ranges, list) else None,
+                highlighted_tracks=highlighted_tracks if isinstance(highlighted_tracks, list) else None,
+                score_plan=score_plan_arg,
+                midi_path=midi_path_raw,
+                settings_store=self.settings_store,
+                agency_mode=agency,
+            )
+        except Exception as exc:
+            return {
+                "schema_version": 1,
+                "status": "error",
+                "repaired": False,
+                "feedback_id": feedback_id,
+                "genre_id": genre_id,
+                "error": str(exc),
+            }
+
+        # Optional live section regeneration execution when explicitly requested with midi_path + output_dir
+        regenerated_midi_path: Optional[str] = None
+        output_dir = str(payload.get("output_dir") or "").strip()
+        if (
+            bool(payload.get("execute_section_regen", False))
+            and midi_path_raw
+            and output_dir
+            and repair_res.get("regeneration_targets")
+        ):
+            first_target = repair_res["regeneration_targets"][0]
+            regen_exec = self.dispatch_server_tool(
+                "regenerate_section",
+                {
+                    "source_midi_path": midi_path_raw,
+                    "start_bar": int(first_target["start_bar"]),
+                    "end_bar": int(first_target["end_bar"]),
+                    "output_dir": output_dir,
+                    "target_tracks": list(first_target.get("target_tracks") or []),
+                    "prompt": opinion_markdown or str((score_plan_arg or {}).get("prompt") or ""),
+                    "genre": repair_res["genre_id"],
+                    "render_audio": bool(payload.get("render_audio", False)),
+                },
+                agency_mode=agency,
+                regenerator_fn=regenerator_fn,
+            )
+            if regen_exec.get("status") == "ok" and regen_exec.get("midi_path"):
+                regenerated_midi_path = str(regen_exec["midi_path"])
+
+        out: Dict[str, Any] = {
+            "schema_version": 1,
+            "status": "ok",
+            "repaired": bool(repair_res.get("repaired")),
+            "feedback_id": feedback_id,
+            "genre_id": repair_res["genre_id"],
+            "repaired_sections": list(repair_res.get("repaired_sections") or []),
+            "repaired_bar_ranges": list(repair_res.get("repaired_bar_ranges") or []),
+            "repaired_tracks": list(repair_res.get("repaired_tracks") or []),
+            "applied_changes": list(repair_res.get("applied_changes") or []),
+            "daw_actions": list(repair_res.get("daw_actions") or []),
+            "regeneration_targets": list(repair_res.get("regeneration_targets") or []),
+            "score_plan_patch": dict(repair_res.get("score_plan_patch") or {}),
+            "score_plan": repair_res.get("score_plan"),
+            "diagnostic": repair_res.get("diagnostic"),
+            "summary": str(repair_res.get("summary") or ""),
+        }
+        if regenerated_midi_path:
+            out["regenerated_midi_path"] = regenerated_midi_path
+        return out
 
     def list_rsi_proposals(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Handle JSON-RPC ``rsi/list_proposals`` (SCHEMA_VERSION = 1)."""
@@ -2658,6 +2797,8 @@ class AgentBridgeRegistry:
         p = dict(params) if isinstance(params, dict) else {}
         if m == "rsi/record_feedback":
             return self.record_rsi_feedback(p)
+        if m == "rsi/repair_highlighted":
+            return self.repair_rsi_highlighted(p, regenerator_fn=regenerator_fn)
         if m == "rsi/list_proposals":
             return self.list_rsi_proposals(p)
         if m == "rsi/generate_proposals":

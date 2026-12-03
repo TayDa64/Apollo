@@ -19,6 +19,16 @@ rhythm:
       snare: 8.0
       clap: 6.0
       hihat: 3.0
+harmony:
+  grammar:
+    section_cycles:
+      intro: [["i9", "i9", "bVImaj9", "i9"], ["Imaj9", "Imaj9", "IVmaj9", "Imaj9"]]
+      verse: [["i9", "bVImaj9", "iv9", "v7"], ["ii9", "V13", "Imaj9", "VI7"]]
+      pre_chorus: [["iv9", "bVImaj9", "ii7b5", "V7"], ["iii7", "vi9", "ii9", "V13"]]
+      chorus: [["bVImaj9", "bVII9", "i9", "iv9"], ["IVmaj9", "III7", "vi9", "II9"]]
+      bridge: [["iv9", "bIIImaj9", "ii7b5", "V7"], ["IVmaj9", "iv9", "iii7", "VI7"]]
+      solo: [["i9", "iv9", "bVImaj9", "V7"], ["ii9", "V13", "iii7", "VI7"]]
+      outro: [["bVImaj9", "bVII9", "i9", "i9"], ["IVmaj9", "V13", "Imaj9", "Imaj9"]]
 roles:
   mandatory_instruments: ["rhodes", "bass", "snare"]
   recommended_instruments: ["piano", "kick", "hihat", "rim", "pad", "guitar", "strings"]

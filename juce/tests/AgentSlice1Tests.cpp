@@ -22,6 +22,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_osc/juce_osc.h>
 #include "Application/AppState.h"
+#include "Audio/AudioEngine.h"
 #include "Communication/AgentBridgeClient.h"
 #include "Communication/Messages.h"
 #include "Communication/OSCBridge.h"
@@ -33,6 +34,8 @@
 #include "UI/Browser/StudioBrowserComponent.h"
 #include "UI/GenreSelector.h"
 #include "UI/PromptPanel.h"
+#include "UI/TransportComponent.h"
+#include "UI/VisualizationPanel.h"
 
 #include <cmath>
 #include <iostream>
@@ -4105,6 +4108,467 @@ void testSlice65EndToEndWiringAndUiContracts()
         EXPECT((bool)listP->getProperty("include_abstract") == false);
     }
 }
+
+void testSlice7PolishCritiqueAndExportContracts()
+{
+    std::cout << "[TEST] Slice 7 polish, critique, targeted repair & export contracts..." << std::endl;
+
+    // -------------------------------------------------------------------------
+    // (a) GenreSelector contains "funk" ("Funk") and "g_funk" ("G-Funk (West Coast)")
+    // -------------------------------------------------------------------------
+    {
+        GenreSelector selector;
+        const auto available = selector.getAvailableGenres();
+        EXPECT(available.contains("funk"));
+        EXPECT(available.contains("g_funk"));
+
+        selector.setSelectedGenre("funk");
+        EXPECT(selector.getSelectedGenreId() == "funk");
+        EXPECT(selector.getSelectedGenreDisplayName() == "Funk");
+        if (const auto* tmpl = selector.getSelectedGenre())
+        {
+            EXPECT(tmpl->displayName == "Funk");
+            EXPECT(tmpl->bpmMin >= 100 && tmpl->bpmMax <= 125);
+        }
+        else
+        {
+            EXPECT(false);
+        }
+
+        selector.setSelectedGenre("g_funk");
+        EXPECT(selector.getSelectedGenreId() == "g_funk");
+        EXPECT(selector.getSelectedGenreDisplayName() == "G-Funk (West Coast)");
+        if (const auto* tmpl = selector.getSelectedGenre())
+            EXPECT(tmpl->displayName == "G-Funk (West Coast)");
+        else
+            EXPECT(false);
+    }
+
+    // -------------------------------------------------------------------------
+    // (b) PromptPanel duration labeling, empty-prompt synthesis, 1-line error
+    //     sanitization, and ProducerFeedbackPayload critique formatting
+    // -------------------------------------------------------------------------
+    {
+        AppState appState;
+        PromptPanel panel(appState);
+        panel.setSize(380, 720);
+
+        EXPECT(panel.getSelectedDurationLabel().startsWith("Duration:"));
+
+        panel.setSelectedDurationPreset(PromptPanel::kDuration3MinId, true);
+        EXPECT(panel.getSelectedDurationLabel() == "Duration: 3 min");
+        EXPECT(panel.getPersistedDurationPresetIdForActiveThread() == PromptPanel::kDuration3MinId);
+
+        panel.setActiveGenreAndBpmForPromptSynthesis("Classic Rock", "", 108);
+        const auto synthesized = panel.synthesizeDefaultPromptIfEmpty();
+        EXPECT(synthesized.isNotEmpty());
+        EXPECT(synthesized.containsIgnoreCase("Classic Rock"));
+        EXPECT(synthesized.contains("108"));
+
+        const auto sanitized = PromptPanel::sanitizeSingleLineStatus("Error:\nLine 2\r\nLine 3 with details");
+        EXPECT(!sanitized.containsChar('\n'));
+        EXPECT(!sanitized.containsChar('\r'));
+        EXPECT(sanitized.isNotEmpty());
+
+        panel.showStatusNotice("Error", "ScorePlan validation failed\nField bpm missing\r\nLine 3");
+        const auto detailText = panel.getGenerationDetailText();
+        EXPECT(!detailText.containsChar('\n'));
+        EXPECT(!detailText.containsChar('\r'));
+        EXPECT(panel.getGenerationDetailTooltip().contains("Field bpm missing"));
+
+        // Set sections & verify ProducerFeedbackPayload formatting + Critique card wiring
+        std::vector<CritiqueSectionSpec> songSections = {
+            { "Intro", 1, 4, "intro" },
+            { "Verse 1", 5, 12, "verse" },
+            { "Chorus 1", 13, 20, "chorus" },
+            { "Bridge", 21, 28, "bridge" },
+            { "Outro", 29, 32, "outro" }
+        };
+        panel.setSongSectionsForCritique(songSections);
+        EXPECT(panel.getSongSectionsForCritique().size() == 5);
+
+        const auto payload = panel.buildCritiquePayload(
+            -1,
+            "## Chorus\nMake the lead hook higher and add energy",
+            { "Chorus 1", "Bridge" },
+            { { 13, 20 }, { 21, 28 } },
+            { "lead", "drums" });
+        EXPECT(payload.opinionMarkdown.contains("Make the lead hook higher"));
+        EXPECT(payload.highlightedSections.size() == 2);
+        EXPECT(payload.highlightedSections.contains("Chorus 1"));
+        EXPECT(payload.highlightedBarRanges.size() == 2);
+        EXPECT(payload.highlightedTracks.size() == 2);
+        EXPECT(payload.highlightedTracks.contains("lead"));
+
+        const auto payloadVar = payload.toVar(SCHEMA_VERSION);
+        auto* payloadObj = payloadVar.getDynamicObject();
+        EXPECT(payloadObj != nullptr);
+        EXPECT((int)payloadObj->getProperty("schema_version") == SCHEMA_VERSION);
+        EXPECT(payloadObj->getProperty("opinion_markdown").toString().contains("Make the lead hook higher"));
+        EXPECT(payloadObj->getProperty("highlighted_sections").isArray());
+        EXPECT(payloadObj->getProperty("highlighted_bar_ranges").isArray());
+        EXPECT(payloadObj->getProperty("highlighted_tracks").isArray());
+
+        // Exercise interactive Critique card controls & callbacks
+        int highlightCallbackCount = 0;
+        int saveCritiqueCount = 0;
+        int repairHighlightedCount = 0;
+        ProducerFeedbackPayload capturedSave;
+        ProducerFeedbackPayload capturedRepair;
+
+        panel.onHighlightedSectionsChanged = [&](const juce::StringArray&,
+                                                 const std::vector<std::pair<int, int>>&,
+                                                 const juce::StringArray&) {
+            ++highlightCallbackCount;
+        };
+        panel.onSaveProducerCritique = [&](const ProducerFeedbackPayload& p) {
+            ++saveCritiqueCount;
+            capturedSave = p;
+        };
+        panel.onRepairHighlightedRequested = [&](const ProducerFeedbackPayload& p) {
+            ++repairHighlightedCount;
+            capturedRepair = p;
+        };
+
+        GenerationResult genRes;
+        genRes.success = true;
+        genRes.genre = "classic_rock";
+        genRes.bpm = 108;
+        genRes.sections = { "Intro", "Verse 1", "Chorus 1", "Bridge", "Outro" };
+        genRes.hasVerifierDiagnostic = true;
+        genRes.verifierDiagnostic.genreId = "classic_rock";
+        genRes.verifierDiagnostic.hardGatePassed = true;
+        genRes.verifierDiagnostic.compositeReward = 0.88;
+        panel.appendGenerationDiagnosticCard(genRes);
+
+        EXPECT(panel.isLastCardCritiqueAvailable());
+        panel.setLastCardCritiqueExpanded(true);
+        EXPECT(panel.isLastCardCritiqueExpanded());
+        panel.toggleLastCardCritiqueSectionForTesting("Chorus 1");
+        panel.toggleLastCardCritiqueTrackForTesting("lead");
+        panel.setLastCardCritiqueOpinionForTesting("Raise chorus hook by an octave");
+        EXPECT(highlightCallbackCount >= 1);
+
+        panel.triggerLastCardSaveCritiqueForTesting();
+        EXPECT(saveCritiqueCount == 1);
+        EXPECT(capturedSave.opinionMarkdown.contains("Raise chorus hook"));
+        EXPECT(capturedSave.highlightedSections.contains("Chorus 1"));
+        EXPECT(capturedSave.highlightedTracks.contains("lead", true));
+
+        panel.triggerLastCardRepairHighlightedForTesting();
+        EXPECT(repairHighlightedCount == 1);
+        EXPECT(capturedRepair.opinionMarkdown.contains("Raise chorus hook"));
+        EXPECT(capturedRepair.highlightedSections.contains("Chorus 1"));
+    }
+
+    // -------------------------------------------------------------------------
+    // (c) AgentBridgeClient builds valid SCHEMA_VERSION = 1 RPC envelopes for
+    //     extended rsi/record_feedback and rsi/repair_highlighted
+    // -------------------------------------------------------------------------
+    {
+        struct CapturedRpc
+        {
+            juce::String method;
+            juce::var envelope;
+        };
+        std::vector<CapturedRpc> calls;
+
+        AgentBridgeClient client("http://127.0.0.1:8765");
+        client.setTransport([&calls](const juce::String& method,
+                                     const juce::var& envelope,
+                                     AgentBridgeClient::ResponseCallback cb) {
+            calls.push_back({ method, envelope });
+            if (cb)
+            {
+                AgentBridgeClient::RpcResponse r;
+                r.ok = true;
+                r.method = method;
+                r.requestId = envelope.getProperty("id", "").toString();
+                r.result = juce::JSON::parse(R"({"schema_version":1,"status":"ok","repaired":true})");
+                cb(r);
+            }
+        });
+
+        ProducerFeedbackPayload critique;
+        critique.sessionId = "sess_slice7_test";
+        critique.genreId = "classic_rock";
+        critique.signalType = "manual_edit";
+        critique.binaryLabel = -1;
+        critique.opinionMarkdown = "Different bridge chords and simpler intro drums";
+        critique.highlightedSections = { "Intro", "Bridge" };
+        critique.highlightedBarRanges = { { 1, 4 }, { 21, 28 } };
+        critique.highlightedTracks = { "drums", "keys" };
+
+        client.recordRsiFeedback(critique);
+        client.repairHighlightedSections(critique, {}, "C:/tmp/classic_rock.mid", "apollo_local");
+
+        EXPECT(calls.size() == 2);
+        EXPECT(calls[0].method == "rsi/record_feedback");
+        EXPECT(calls[1].method == "rsi/repair_highlighted");
+
+        for (const auto& c : calls)
+        {
+            auto* env = c.envelope.getDynamicObject();
+            EXPECT(env != nullptr);
+            EXPECT(env->getProperty("jsonrpc").toString() == "2.0");
+            EXPECT(env->getProperty("method").toString() == c.method);
+            EXPECT(env->getProperty("id").toString().isNotEmpty());
+            auto* params = env->getProperty("params").getDynamicObject();
+            EXPECT(params != nullptr);
+            EXPECT((int)params->getProperty("schema_version") == SCHEMA_VERSION);
+            EXPECT(params->getProperty("genre_id").toString() == "classic_rock");
+            EXPECT(params->getProperty("opinion_markdown").toString().contains("Different bridge chords"));
+            auto* secArr = params->getProperty("highlighted_sections").getArray();
+            EXPECT(secArr != nullptr && secArr->size() == 2);
+            auto* rangeArr = params->getProperty("highlighted_bar_ranges").getArray();
+            EXPECT(rangeArr != nullptr && rangeArr->size() == 2);
+            auto* trackArr = params->getProperty("highlighted_tracks").getArray();
+            EXPECT(trackArr != nullptr && trackArr->size() == 2);
+        }
+
+        auto* repairParams = calls[1].envelope.getProperty("params", {}).getDynamicObject();
+        EXPECT(repairParams != nullptr);
+        EXPECT(repairParams->getProperty("midi_path").toString() == "C:/tmp/classic_rock.mid");
+        EXPECT(repairParams->getProperty("provider_id").toString() == "apollo_local");
+    }
+
+    // -------------------------------------------------------------------------
+    // (d) TransportComponent sanitizes multi-line status labels to 1 line and
+    //     exposes both Export Master WAV and Export Live Mix WAV callbacks
+    // -------------------------------------------------------------------------
+    {
+        AppState appState;
+        mmg::AudioEngine engine;
+        TransportComponent transport(appState, engine);
+        transport.setSize(1200, 56);
+
+        const auto clean = TransportComponent::sanitizeStatusLine("Error line 1\nSecond line\r\nThird line", 48);
+        EXPECT(!clean.containsChar('\n'));
+        EXPECT(!clean.containsChar('\r'));
+        EXPECT(clean.length() <= 48);
+
+        transport.showTransientStatus("Render failed:\nMissing soundfont\r\nCheck path", juce::Colours::red);
+        const auto displayed = transport.getStatusText();
+        EXPECT(!displayed.containsChar('\n'));
+        EXPECT(!displayed.containsChar('\r'));
+        EXPECT(displayed.length() <= 48);
+        EXPECT(transport.getStatusTooltip().contains("Missing soundfont"));
+
+        int masterExportCalls = 0;
+        int liveMixExportCalls = 0;
+        transport.onExportMasterWavRequested = [&masterExportCalls]() { ++masterExportCalls; };
+        transport.onExportLiveMixWavRequested = [&liveMixExportCalls]() { ++liveMixExportCalls; };
+        EXPECT(static_cast<bool>(transport.onExportMasterWavRequested));
+        EXPECT(static_cast<bool>(transport.onExportLiveMixWavRequested));
+        transport.onExportMasterWavRequested();
+        transport.onExportLiveMixWavRequested();
+        EXPECT(masterExportCalls == 1);
+        EXPECT(liveMixExportCalls == 1);
+    }
+
+    // -------------------------------------------------------------------------
+    // (e) VisualizationPanel accepts glowing section highlight ranges cleanly
+    //     and toggles Master WAV fader dim state
+    // -------------------------------------------------------------------------
+    {
+        AppState appState;
+        mmg::AudioEngine engine;
+        VisualizationPanel viz(appState, engine);
+        viz.setSize(960, 520);
+
+        viz.setHighlightedSections(
+            { "Chorus 1", "Solo" },
+            { { 13, 20 }, { 29, 36 } },
+            { "lead", "bass" });
+        EXPECT(viz.hasHighlightedSections());
+        EXPECT(viz.getHighlightedSectionNames().size() == 2);
+        EXPECT(viz.getHighlightedBarRanges().size() == 2);
+        EXPECT(viz.getHighlightedTrackRoles().size() == 2);
+
+        viz.clearHighlightedSections();
+        EXPECT(!viz.hasHighlightedSections());
+        EXPECT(viz.getHighlightedSectionNames().isEmpty());
+
+        viz.setMasterWavPlaybackMode(true);
+        EXPECT(viz.isMasterWavPlaybackMode() == true);
+        viz.setMasterWavPlaybackMode(false);
+        EXPECT(viz.isMasterWavPlaybackMode() == false);
+
+        EXPECT(viz.getMixModeButtonWidth() >= 84);
+    }
+}
+
+void testSlice7Round2PolishContracts()
+{
+    std::cout << "[TEST] Slice 7 Round-2: Critique scroll Y, Bridge/Solo chips, per-track highlight Y-bounds & Save As menu..." << std::endl;
+
+    // -------------------------------------------------------------------------
+    // (a) PromptPanel Critique toggle preserves scroll Y (does not reset to 0)
+    //     and renders Bridge & Solo chips alongside all song sections
+    // -------------------------------------------------------------------------
+    {
+        AppState appState;
+        PromptPanel panel(appState);
+        panel.setSize(380, 480);
+
+        std::vector<CritiqueSectionSpec> fullSongSections = {
+            { "Intro", 1, 4, "intro" },
+            { "Verse 1", 5, 16, "verse" },
+            { "Pre-Chorus", 17, 20, "pre_chorus" },
+            { "Chorus 1", 21, 32, "chorus" },
+            { "Verse 2", 33, 44, "verse" },
+            { "Chorus 2", 45, 56, "chorus" },
+            { "Bridge", 57, 64, "bridge" },
+            { "Solo", 65, 72, "solo" },
+            { "Final Chorus", 73, 84, "chorus" },
+            { "Outro", 85, 88, "outro" }
+        };
+        panel.setSongSectionsForCritique(fullSongSections);
+
+        // Append several replies so the chat viewport is scrollable
+        for (int i = 0; i < 6; ++i)
+        {
+            AgentChatReply reply;
+            reply.requestId = "r2-scroll-" + juce::String(i);
+            reply.threadId = panel.getActiveThreadId();
+            reply.providerId = "apollo_local";
+            reply.providerName = "Apollo";
+            reply.status = "ok";
+            reply.replyText = "Arrangement pass " + juce::String(i + 1)
+                + ": refined verse dynamics, pre-chorus lift, bridge contrast, and solo phrasing across the song.";
+            panel.appendAgentReply(reply);
+        }
+
+        GenerationResult genRes;
+        genRes.success = true;
+        genRes.genre = "classic_rock";
+        genRes.bpm = 108;
+        genRes.sections = { "Intro", "Verse 1", "Pre-Chorus", "Chorus 1", "Bridge", "Solo", "Outro" };
+        genRes.hasVerifierDiagnostic = true;
+        genRes.verifierDiagnostic.genreId = "classic_rock";
+        genRes.verifierDiagnostic.hardGatePassed = true;
+        genRes.verifierDiagnostic.compositeReward = 0.92;
+        panel.appendGenerationDiagnosticCard(genRes);
+
+        const auto chipLabels = panel.getLastCardCritiqueSectionChipLabels();
+        EXPECT(chipLabels.contains("Intro"));
+        EXPECT(chipLabels.contains("Verse 1"));
+        EXPECT(chipLabels.contains("Pre-Chorus"));
+        EXPECT(chipLabels.contains("Chorus 1"));
+        EXPECT(chipLabels.contains("Bridge"));
+        EXPECT(chipLabels.contains("Solo"));
+        EXPECT(chipLabels.contains("Outro"));
+
+        EXPECT(panel.getChatContentHeight() > 480);
+        panel.setChatScrollYForTesting(160);
+        const int scrollBefore = panel.getChatScrollY();
+        EXPECT(scrollBefore > 0);
+
+        // Expanding Critique and toggling Bridge chip must NOT reset scroll Y to 0
+        panel.setLastCardCritiqueExpanded(true);
+        EXPECT(panel.isLastCardCritiqueExpanded());
+        EXPECT(panel.getChatScrollY() > 0);
+
+        panel.toggleLastCardCritiqueSectionForTesting("Bridge");
+        EXPECT(panel.getChatScrollY() > 0);
+
+        panel.setLastCardCritiqueExpanded(false);
+        EXPECT(panel.getChatScrollY() > 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // (b) VisualizationPanel per-track highlight filtering restricts Y-bounds
+    //     strictly to matching track lane(s) when Lead is selected
+    // -------------------------------------------------------------------------
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        auto mixer = ps.getMixerNode();
+        mixer.removeAllChildren(nullptr);
+
+        const juce::StringArray trackNames = {
+            "Kick (Drums)",
+            "Bass",
+            "Guitar (Keys)",
+            "Guitar (Lead)"
+        };
+        for (int i = 0; i < trackNames.size(); ++i)
+        {
+            juce::ValueTree tr(Project::IDs::TRACK);
+            tr.setProperty(Project::IDs::index, i, nullptr);
+            tr.setProperty(Project::IDs::name, trackNames[i], nullptr);
+            tr.setProperty(Project::IDs::trackType, "midi", nullptr);
+            tr.setProperty(Project::IDs::volume, 0.8f, nullptr);
+            tr.setProperty(Project::IDs::pan, 0.0f, nullptr);
+            tr.setProperty(Project::IDs::mute, false, nullptr);
+            tr.setProperty(Project::IDs::solo, false, nullptr);
+            mixer.addChild(tr, -1, nullptr);
+        }
+
+        mmg::AudioEngine engine;
+        VisualizationPanel viz(appState, engine);
+        viz.setSize(960, 520);
+
+        // Pass extended song sections to Arranger ruler as well
+        viz.setSongSections({
+            { "Intro", 1, 4, "intro" },
+            { "Verse 1", 5, 16, "verse" },
+            { "Chorus 1", 17, 28, "chorus" },
+            { "Bridge", 29, 36, "bridge" },
+            { "Solo", 37, 44, "solo" },
+            { "Outro", 45, 48, "outro" }
+        });
+
+        // All tracks highlighted when trackRoles is empty
+        viz.setHighlightedSections({ "Chorus 1" }, { { 17, 28 } }, {});
+        const auto allBounds = viz.getHighlightedTrackLaneBounds();
+
+        // Only "Lead" selected -> must match ONLY "Guitar (Lead)" (index 3), NOT "Guitar (Keys)" (index 2)
+        viz.setHighlightedSections({ "Chorus 1" }, { { 17, 28 } }, { "Lead" });
+        const auto leadIndices = viz.getHighlightedTrackIndices();
+        EXPECT(leadIndices.size() == 1);
+        EXPECT(leadIndices.contains(3));
+        EXPECT(!leadIndices.contains(2));
+
+        const auto leadBounds = viz.getHighlightedTrackLaneBounds();
+        EXPECT(leadBounds.size() == 1);
+        if (!leadBounds.empty() && !allBounds.empty())
+        {
+            int leadTotalH = 0;
+            for (const auto& r : leadBounds)
+                leadTotalH += r.getHeight();
+            int allTotalH = 0;
+            for (const auto& r : allBounds)
+                allTotalH += r.getHeight();
+            EXPECT(leadTotalH > 0);
+            EXPECT(leadTotalH < allTotalH);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // (c) TransportComponent Save As menu always includes Export Master WAV
+    //     and Export Live Mix WAV alongside Save Project (.mmg) and Export MIDI
+    // -------------------------------------------------------------------------
+    {
+        AppState appState;
+        mmg::AudioEngine engine;
+        TransportComponent transport(appState, engine);
+        transport.setSize(1200, 56);
+
+        const auto labels = transport.getSaveMenuLabels();
+        auto hasLabelContaining = [&labels](const juce::String& needle) {
+            for (const auto& lbl : labels)
+                if (lbl.containsIgnoreCase(needle))
+                    return true;
+            return false;
+        };
+
+        EXPECT(hasLabelContaining("Save Project"));
+        EXPECT(hasLabelContaining("Export Master WAV"));
+        EXPECT(hasLabelContaining("Export Live Mix WAV"));
+        EXPECT(hasLabelContaining("Export MIDI"));
+    }
+}
 } // namespace
 
 int main()
@@ -4155,6 +4619,10 @@ int main()
     testSlice5BThreadPersistenceDurationAndBridge();
     resetStore();
     testSlice65EndToEndWiringAndUiContracts();
+    resetStore();
+    testSlice7PolishCritiqueAndExportContracts();
+    resetStore();
+    testSlice7Round2PolishContracts();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

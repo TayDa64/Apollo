@@ -369,6 +369,7 @@ _GENRE_COLOR_MAP: Dict[str, str] = {
     "dark_trap": "#B71C1C",
     "trap_soul": "#E91E63",
     "g_funk": "#9C27B0",
+    "funk": "#FF9100",
     "west_coast": "#AB47BC",
     "rnb": "#673AB7",
     "neo_soul": "#7E57C2",
@@ -725,6 +726,212 @@ def apply_genre_mix_to_score_plan(
     return patched
 
 
+_VALID_SCORE_PLAN_TRACK_FIELDS = frozenset(
+    {"role", "instrument", "pattern_hint", "octave", "density", "activation"}
+)
+_AUTO_GENRE_SENTINELS = frozenset(
+    {"", "auto", "auto-detect", "auto_detect", "auto (from prompt)", "auto_from_prompt"}
+)
+
+
+def _format_genre_label(raw_genre: str) -> str:
+    cleaned = str(raw_genre or "").strip()
+    if not cleaned:
+        return ""
+    return cleaned.replace("_", " ").replace("-", " ").strip()
+
+
+def synthesize_prompt_if_blank(request: GenerationRequest) -> str:
+    """Return ``request.prompt`` if non-blank, else synthesize a clean musical prompt.
+
+    Belt-and-suspenders server guard (#5) so 1-click generation with an empty or
+    whitespace prompt always succeeds using ``genre`` / ``genre_mix``, ``bpm``,
+    ``key``/``mode``, ``duration_seconds``/``duration_bars``, and ``vocal_pocket``.
+    """
+    existing = str(request.prompt or "").strip()
+    if existing:
+        return request.prompt
+
+    options = request.options if isinstance(request.options, dict) else {}
+    resolved_mix = resolve_request_genre_mix(request)
+
+    genre_token = str(request.genre or "").strip()
+    if genre_token.lower() in _AUTO_GENRE_SENTINELS:
+        genre_token = ""
+    if not genre_token and resolved_mix is not None:
+        genre_token = str(resolved_mix.get("base_genre") or "").strip()
+    if not genre_token and request.reference_genre:
+        ref_g = str(request.reference_genre).strip()
+        if ref_g.lower() not in _AUTO_GENRE_SENTINELS:
+            genre_token = ref_g
+
+    genre_label = _format_genre_label(genre_token)
+    parts: List[str] = []
+    if genre_label:
+        parts.append(f"{genre_label} instrumental")
+    else:
+        parts.append("modern instrumental groove")
+
+    # Mention Role-Slot genre mix fusion when active
+    if resolved_mix is not None:
+        raw_slots = resolved_mix.get("slots")
+        if isinstance(raw_slots, dict) and raw_slots:
+            slot_bits = [
+                f"{_format_genre_label(str(g))} {str(slot).strip()}"
+                for slot, g in list(raw_slots.items())[:3]
+                if str(g or "").strip() and str(g).strip().lower() != genre_token.lower()
+            ]
+            if slot_bits:
+                parts.append("with " + " and ".join(slot_bits))
+
+    # Effective BPM
+    eff_bpm = 0
+    for candidate_bpm in (
+        options.get("bpm"),
+        request.bpm,
+        request.reference_bpm,
+        resolved_mix.get("default_bpm") if resolved_mix is not None else None,
+    ):
+        if isinstance(candidate_bpm, (int, float)) and not isinstance(candidate_bpm, bool):
+            b_int = int(round(float(candidate_bpm)))
+            if 40 <= b_int <= 240:
+                eff_bpm = b_int
+                break
+    if eff_bpm > 0:
+        parts.append(f"at {eff_bpm} bpm")
+
+    # Optional key / mode
+    key_str = str(request.key or request.reference_key or "").strip()
+    mode_str = str(request.mode or "").strip()
+    if key_str:
+        parts.append(f"in {key_str} {mode_str}".strip())
+
+    # Duration hint (seconds preferred over bars)
+    dur_sec: Optional[float] = None
+    for raw_sec in (request.duration_seconds, options.get("duration_seconds")):
+        if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool) and float(raw_sec) > 0:
+            dur_sec = float(raw_sec)
+            break
+    if dur_sec is not None:
+        rounded_sec = int(round(dur_sec))
+        if rounded_sec >= 60 and rounded_sec % 60 == 0:
+            mins = rounded_sec // 60
+            parts.append(f"{mins} minute arrangement")
+        else:
+            parts.append(f"{rounded_sec} second arrangement")
+    elif isinstance(request.duration_bars, int) and request.duration_bars > 0:
+        parts.append(f"{request.duration_bars} bars")
+
+    # Vocal pocket hint
+    vp_enabled, _ = extract_request_vocal_pocket(request)
+    if vp_enabled:
+        parts.append("with vocal pocket headroom")
+
+    return " ".join(parts).strip()
+
+
+def _merge_vocal_pocket_track_updates(
+    score_plan: Dict[str, Any],
+    raw_patch: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Safely merge ONLY valid ``ScorePlanV1`` track updates from a vocal pocket patch.
+
+    Never copies partial-patch metadata keys (``modified_tracks``, ``vocal_pocket_bars``,
+    ``call_response_gap_bars``, ``target_headroom_db``) onto the ``ScorePlanV1`` root and
+    strictly validates the merged plan with ``ScorePlanV1.model_validate(...)``.
+    """
+    from apollo_colab_kit.schemas.score_plan import ScorePlanV1
+
+    merged: Dict[str, Any] = json.loads(json.dumps(score_plan))
+    existing_tracks = merged.get("tracks")
+    patch_tracks = raw_patch.get("tracks")
+
+    section_names: List[str] = [
+        str(s.get("name") or s.get("type") or "")
+        for s in (merged.get("sections") or [])
+        if isinstance(s, dict) and str(s.get("name") or s.get("type") or "").strip()
+    ]
+
+    if isinstance(existing_tracks, list) and isinstance(patch_tracks, list) and patch_tracks:
+        # Build lookup maps for safe matching when patch order or length differs
+        def _apply_track_fields(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
+            for key in ("density", "pattern_hint", "octave", "activation"):
+                if key not in src or src[key] is None:
+                    continue
+                if key == "density":
+                    raw_d = src["density"]
+                    if isinstance(raw_d, (int, float)) and not isinstance(raw_d, bool):
+                        dst["density"] = round(max(0.0, min(1.0, float(raw_d))), 3)
+                elif key == "pattern_hint":
+                    hint = str(src["pattern_hint"]).strip()
+                    if hint:
+                        dst["pattern_hint"] = hint
+                elif key == "octave":
+                    raw_o = src["octave"]
+                    if isinstance(raw_o, int) and not isinstance(raw_o, bool):
+                        dst["octave"] = raw_o
+                elif key == "activation" and isinstance(src["activation"], list):
+                    valid_act = [
+                        {"section": str(a["section"]), "active": bool(a["active"])}
+                        for a in src["activation"]
+                        if isinstance(a, dict) and "section" in a and "active" in a
+                    ]
+                    if valid_act:
+                        dst["activation"] = valid_act
+
+            # Convert optional non-schema `active_sections` helper into valid `activation` entries
+            raw_active_secs = src.get("active_sections")
+            if isinstance(raw_active_secs, list) and section_names:
+                active_lower = {str(x).strip().lower() for x in raw_active_secs if str(x or "").strip()}
+                dst["activation"] = [
+                    {"section": s_name, "active": s_name.lower() in active_lower}
+                    for s_name in section_names
+                ]
+
+            # Strip any accidental extra keys not allowed by frozen ScorePlanTrackV1
+            for extra_k in list(dst.keys()):
+                if extra_k not in _VALID_SCORE_PLAN_TRACK_FIELDS:
+                    dst.pop(extra_k, None)
+
+        same_length = len(existing_tracks) == len(patch_tracks)
+        for idx, p_trk in enumerate(patch_tracks):
+            if not isinstance(p_trk, dict):
+                continue
+            p_role = str(p_trk.get("role") or "").strip().lower()
+            p_inst = str(p_trk.get("instrument") or "").strip().lower()
+
+            target_trk: Optional[Dict[str, Any]] = None
+            if same_length and isinstance(existing_tracks[idx], dict):
+                cand = existing_tracks[idx]
+                c_role = str(cand.get("role") or "").strip().lower()
+                c_inst = str(cand.get("instrument") or "").strip().lower()
+                if (not p_role or c_role == p_role) and (not p_inst or c_inst == p_inst):
+                    target_trk = cand
+
+            if target_trk is None:
+                for cand in existing_tracks:
+                    if not isinstance(cand, dict):
+                        continue
+                    c_role = str(cand.get("role") or "").strip().lower()
+                    c_inst = str(cand.get("instrument") or "").strip().lower()
+                    if p_role and p_inst and c_role == p_role and c_inst == p_inst:
+                        target_trk = cand
+                        break
+            if target_trk is None and p_role:
+                for cand in existing_tracks:
+                    if not isinstance(cand, dict):
+                        continue
+                    if str(cand.get("role") or "").strip().lower() == p_role:
+                        target_trk = cand
+                        break
+
+            if target_trk is not None:
+                _apply_track_fields(target_trk, p_trk)
+
+    validated = ScorePlanV1.model_validate(merged)
+    return validated.to_schema_dict()
+
+
 def apply_vocal_pocket_carving(
     request: GenerationRequest,
     *,
@@ -736,8 +943,9 @@ def apply_vocal_pocket_carving(
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Apply proactive ``VocalPocketConfig`` space carving when ``vocal_pocket`` is enabled.
 
-    Returns ``(patched_score_plan_or_original, compact_vocal_pocket_metadata_or_none)``.
-    Never raises so vocal-pocket orchestration cannot break generation.
+    Returns ``(validated_merged_score_plan_or_original, compact_vocal_pocket_metadata_or_none)``.
+    Never replaces the full ``ScorePlanV1`` with a partial patch dict and never raises so
+    vocal-pocket orchestration cannot break generation.
     """
     enabled, raw_cfg = extract_request_vocal_pocket(request)
     if not enabled:
@@ -770,20 +978,51 @@ def apply_vocal_pocket_carving(
             vocal_pocket=cfg,
         )
 
+        raw_patch = orch.get("score_plan_patch")
+        patch_dict: Optional[Dict[str, Any]] = raw_patch if isinstance(raw_patch, dict) else None
+
         patched_plan = score_plan
-        if isinstance(orch.get("score_plan_patch"), dict):
-            patched_plan = orch["score_plan_patch"]
+        if isinstance(score_plan, dict) and patch_dict is not None:
+            patched_plan = _merge_vocal_pocket_track_updates(score_plan, patch_dict)
 
         raw_analysis = orch.get("vocal_analysis")
         analysis: Dict[str, Any] = raw_analysis if isinstance(raw_analysis, dict) else {}
+        active_bars = list(analysis.get("active_vocal_bars") or [])
+        gap_bars = list(analysis.get("breath_gap_bars") or [])
+
+        modified_tracks = (
+            list(patch_dict.get("modified_tracks") or [])
+            if patch_dict is not None and isinstance(patch_dict.get("modified_tracks"), list)
+            else []
+        )
+        vocal_pocket_bars = (
+            list(patch_dict.get("vocal_pocket_bars") or [])
+            if patch_dict is not None and isinstance(patch_dict.get("vocal_pocket_bars"), list)
+            else active_bars
+        )
+        call_response_gap_bars = (
+            list(patch_dict.get("call_response_gap_bars") or [])
+            if patch_dict is not None and isinstance(patch_dict.get("call_response_gap_bars"), list)
+            else gap_bars
+        )
+        target_headroom_db = (
+            patch_dict.get("target_headroom_db")
+            if patch_dict is not None and patch_dict.get("target_headroom_db") is not None
+            else cfg.target_headroom_db
+        )
+
         meta: Dict[str, Any] = {
             "enabled": True,
             "mode": str(orch.get("mode") or "vocal_ready"),
             "config": cfg.to_dict(),
             "headroom_score": orch.get("headroom_score"),
             "collision_score": orch.get("collision_score"),
-            "active_vocal_bars": list(analysis.get("active_vocal_bars") or []),
-            "breath_gap_bars": list(analysis.get("breath_gap_bars") or []),
+            "active_vocal_bars": active_bars,
+            "breath_gap_bars": gap_bars,
+            "modified_tracks": modified_tracks,
+            "vocal_pocket_bars": vocal_pocket_bars,
+            "call_response_gap_bars": call_response_gap_bars,
+            "target_headroom_db": target_headroom_db,
             "daw_actions": list(orch.get("daw_actions") or []),
             "summary": str(orch.get("summary") or ""),
         }
@@ -1051,12 +1290,14 @@ def build_run_generation_kwargs(
             orchestral_stage_preset_opt = None
     use_agents_opt = _as_bool(_opt("use_agents")) if "use_agents" in options else None
 
+    effective_prompt = synthesize_prompt_if_blank(request)
+
     # TASK 3: Determine BPM override - if user's prompt explicitly names a BPM (e.g. "96 bpm"),
     # respect it unless an explicit options["bpm"] override was set; otherwise fall back to request.bpm / reference_bpm.
     prompt_explicit_bpm = None
-    if request.prompt:
+    if effective_prompt:
         import re as _re
-        _bpm_match = _re.search(r"\b(\d{2,3})\s*bpm\b", str(request.prompt), flags=_re.IGNORECASE)
+        _bpm_match = _re.search(r"\b(\d{2,3})\s*bpm\b", str(effective_prompt), flags=_re.IGNORECASE)
         if _bpm_match:
             _candidate_bpm = int(_bpm_match.group(1))
             if 40 <= _candidate_bpm <= 240:
@@ -1116,7 +1357,7 @@ def build_run_generation_kwargs(
     )
 
     kwargs = {
-        "prompt": request.prompt,
+        "prompt": effective_prompt,
         "output_dir": output_dir,
         "genre_override": genre_override,
         "bpm_override": bpm_override,
@@ -1307,7 +1548,7 @@ class GenerationWorker:
 
         outcome = planner.plan_score(
             request_id=task.request_id or task.id,
-            prompt=task.request.prompt,
+            prompt=synthesize_prompt_if_blank(task.request),
             genre=effective_genre,
             bpm=effective_bpm,
             key=task.request.key or task.request.reference_key,
@@ -1479,7 +1720,11 @@ class GenerationWorker:
                     raise InterruptedError("Generation cancelled by user")
                 self._report_progress(step, percent, message)
             
-            # Prepare arguments
+            # Prepare arguments (Slice 7 #5: belt-and-suspenders empty-prompt synthesis)
+            prompt_was_blank = not str(task.request.prompt or "").strip()
+            if prompt_was_blank:
+                task.request.prompt = synthesize_prompt_if_blank(task.request)
+
             output_dir = task.request.output_dir or str(
                 Path(__file__).parent.parent.parent / "output"
             )
@@ -1632,6 +1877,14 @@ class GenerationWorker:
                 }
             if vocal_pocket_meta is not None:
                 result_metadata["vocal_pocket"] = vocal_pocket_meta
+                result_metadata["vocal_pocket_metadata"] = {
+                    "modified_tracks": list(vocal_pocket_meta.get("modified_tracks") or []),
+                    "vocal_pocket_bars": list(vocal_pocket_meta.get("vocal_pocket_bars") or []),
+                    "call_response_gap_bars": list(vocal_pocket_meta.get("call_response_gap_bars") or []),
+                    "target_headroom_db": vocal_pocket_meta.get("target_headroom_db"),
+                }
+            if prompt_was_blank:
+                result_metadata["synthesized_prompt"] = task.request.prompt
 
             result = GenerationResult(
                 task_id=task.id,

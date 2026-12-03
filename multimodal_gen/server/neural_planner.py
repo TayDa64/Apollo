@@ -386,6 +386,288 @@ def _parse_key_and_mode_override(raw_key: str, raw_mode: str) -> Tuple[Optional[
     return (k or None), mode_clean
 
 
+_GENERIC_SECTION_NAME_RE_WORDS = frozenset({"section", "part", "block", "untitled"})
+
+_DEFAULT_TYPE_LABELS: Dict[str, str] = {
+    "intro": "Intro",
+    "verse": "Verse",
+    "pre_chorus": "Pre-Chorus",
+    "chorus": "Chorus",
+    "drop": "Drop",
+    "bridge": "Bridge",
+    "breakdown": "Breakdown",
+    "outro": "Outro",
+}
+
+
+def _is_generic_section_name(name: Any) -> bool:
+    """Return True if a section label is empty or a generic placeholder like 'Section 2'."""
+    clean = str(name or "").strip().lower()
+    if not clean:
+        return True
+    parts = clean.split()
+    if parts[0] in _GENERIC_SECTION_NAME_RE_WORDS:
+        if len(parts) == 1:
+            return True
+        if len(parts) == 2 and parts[1].isdigit():
+            return True
+    return False
+
+
+def _sanitize_section_names(
+    sections: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    """Replace generic 'Section' labels with proper musical section names."""
+    clone_map: Dict[str, str] = {}
+    type_counts: Dict[str, int] = {}
+    used: set[str] = set()
+
+    for sec in sections:
+        orig_name = str(sec.get("name", "")).strip()
+        sec_type = str(sec.get("type", "verse") or "verse").strip().lower()
+        if sec_type not in _DEFAULT_TYPE_LABELS:
+            sec_type = "verse"
+            sec["type"] = sec_type
+
+        if _is_generic_section_name(orig_name) or orig_name in used:
+            base = _DEFAULT_TYPE_LABELS[sec_type]
+            type_counts[sec_type] = type_counts.get(sec_type, 0) + 1
+            count = type_counts[sec_type]
+            if sec_type in ("intro", "outro", "bridge", "breakdown") and count == 1 and base not in used:
+                candidate = base
+            else:
+                candidate = f"{base} {count}"
+            while candidate in used:
+                count += 1
+                candidate = f"{base} {count}"
+            type_counts[sec_type] = count
+            sec["name"] = candidate
+            used.add(candidate)
+            if orig_name:
+                clone_map[candidate] = orig_name
+        else:
+            used.add(orig_name)
+            type_counts[sec_type] = type_counts.get(sec_type, 0) + 1
+
+    return sections, clone_map
+
+
+def _needs_studio_restructure(sections: List[Dict[str, Any]], target_bars: int) -> bool:
+    """Detect degenerate tiled 4-bar section lists, generic 'Section' labels, or repeated Bridges."""
+    if not sections:
+        return False
+    if any(_is_generic_section_name(s.get("name")) for s in sections):
+        return True
+    if target_bars >= 32:
+        bridge_count = sum(
+            1
+            for s in sections
+            if str(s.get("type", "")).lower() == "bridge"
+            or "bridge" in str(s.get("name", "")).lower()
+        )
+        if bridge_count > 1:
+            return True
+    if target_bars >= 48:
+        vc_bars = [
+            int(s.get("bars", 4))
+            for s in sections
+            if str(s.get("type", "")).lower() in ("verse", "chorus", "drop")
+            and "solo" not in str(s.get("name", "")).lower()
+        ]
+        if vc_bars and (sum(vc_bars) / float(len(vc_bars))) < 8.0:
+            return True
+    return False
+
+
+def _build_studio_blueprint(
+    target: int,
+    *,
+    use_drop: bool,
+    use_breakdown: bool,
+) -> Tuple[List[Tuple[str, str, str, int, int, float, float]], List[int]]:
+    """Return studio song-form slots ``(role, type, name, base_bars, max_bars, energy, tension)``
+    and ordered expansion indices for 32..256 bar arrangements.
+
+    Guarantees extended 8-16 bar Verse/Chorus sections (up to 28 bars for 160-256 bar epics),
+    at most ONE Bridge/Breakdown, at most ONE Solo (using ``type="verse", name="Solo"`` so
+    frozen ``ScorePlanV1`` stays valid while ``score_plan_binder`` applies full Solo semantics),
+    and ZERO generic ``Section`` labels.
+    """
+    climax_type = "drop" if use_drop else "chorus"
+    climax_word = "Drop" if use_drop else "Chorus"
+    bridge_type = "breakdown" if use_breakdown else "bridge"
+    bridge_name = "Breakdown" if use_breakdown else "Bridge"
+
+    if target < 40:
+        # 32..39 bars: tight studio A/B form
+        slots = [
+            ("intro", "intro", "Intro", 4, 8, 0.35, 0.30),
+            ("verse", "verse", "Verse 1", 8, 12, 0.62, 0.50),
+            ("chorus", climax_type, f"{climax_word} 1", 8, 12, 0.86, 0.82),
+            ("verse", "verse", "Verse 2", 8, 12, 0.68, 0.58),
+            ("outro", "outro", "Outro", 4, 8, 0.32, 0.25),
+        ]
+        grow_order = [2, 1, 3, 0, 4]
+        return slots, grow_order
+
+    if target < 60:
+        # 40..59 bars (~1-2 min): Intro -> V1 -> C1 -> V2 -> C2 -> Outro
+        slots = [
+            ("intro", "intro", "Intro", 4, 8, 0.35, 0.30),
+            ("verse", "verse", "Verse 1", 8, 12, 0.62, 0.50),
+            ("chorus", climax_type, f"{climax_word} 1", 8, 12, 0.86, 0.82),
+            ("verse", "verse", "Verse 2", 8, 12, 0.68, 0.58),
+            ("chorus", climax_type, f"{climax_word} 2", 8, 12, 0.92, 0.88),
+            ("outro", "outro", "Outro", 4, 8, 0.32, 0.25),
+        ]
+        grow_order = [1, 3, 2, 4, 0, 5]
+        return slots, grow_order
+
+    if target < 80:
+        # 60..79 bars (~2 min): adds Pre-Chorus, single Bridge, and Final Chorus
+        slots = [
+            ("intro", "intro", "Intro", 4, 8, 0.35, 0.30),
+            ("verse", "verse", "Verse 1", 8, 16, 0.62, 0.50),
+            ("pre_chorus", "pre_chorus", "Pre-Chorus", 4, 8, 0.76, 0.72),
+            ("chorus", climax_type, f"{climax_word} 1", 8, 16, 0.86, 0.82),
+            ("verse", "verse", "Verse 2", 8, 16, 0.68, 0.58),
+            ("chorus", climax_type, f"{climax_word} 2", 8, 16, 0.90, 0.86),
+            ("bridge", bridge_type, bridge_name, 8, 8, 0.58, 0.76),
+            ("chorus", climax_type, f"Final {climax_word}", 8, 16, 0.96, 0.92),
+            ("outro", "outro", "Outro", 4, 8, 0.32, 0.25),
+        ]
+        grow_order = [1, 4, 3, 7, 5, 2, 0, 8]
+        return slots, grow_order
+
+    if target < 128:
+        # 80..127 bars (~2.5-4 min): full studio narrative form with Pre-Chorus, single Bridge,
+        # single Solo, and Final Chorus.
+        # Base = 80 bars: 4 + 12 + 4 + 8 + 12 + 8 + 8 + 8 + 12 + 4 = 80
+        # At 92 bars:     4 + 12 + 8 + 12 + 12 + 12 + 8 + 8 + 12 + 4 = 92
+        # At 104 bars:    4 + 16 + 8 + 12 + 16 + 12 + 8 + 8 + 16 + 4 = 104
+        # At 120 bars:    8 + 16 + 8 + 16 + 16 + 12 + 8 + 12 + 16 + 8 = 120
+        slots = [
+            ("intro", "intro", "Intro", 4, 8, 0.35, 0.30),
+            ("verse", "verse", "Verse 1", 12, 16, 0.62, 0.50),
+            ("pre_chorus", "pre_chorus", "Pre-Chorus", 4, 8, 0.76, 0.72),
+            ("chorus", climax_type, f"{climax_word} 1", 8, 16, 0.86, 0.82),
+            ("verse", "verse", "Verse 2", 12, 16, 0.68, 0.58),
+            ("chorus", climax_type, f"{climax_word} 2", 8, 16, 0.90, 0.86),
+            ("bridge", bridge_type, bridge_name, 8, 8, 0.58, 0.76),
+            ("solo", "verse", "Solo", 8, 12, 0.88, 0.88),
+            ("chorus", climax_type, f"Final {climax_word}", 12, 16, 0.96, 0.92),
+            ("outro", "outro", "Outro", 4, 8, 0.32, 0.25),
+        ]
+        grow_order = [3, 5, 2, 1, 4, 8, 7, 0, 9, 3, 5]
+        return slots, grow_order
+
+    # 128..256 bars (~4-8 min): extended studio epic with Verse 3 & Pre-Chorus 2,
+    # still strictly ONE Bridge and ONE Solo. Base = 128, max = 260.
+    slots = [
+        ("intro", "intro", "Intro", 8, 12, 0.35, 0.30),
+        ("verse", "verse", "Verse 1", 16, 28, 0.62, 0.50),
+        ("pre_chorus", "pre_chorus", "Pre-Chorus 1", 4, 12, 0.74, 0.70),
+        ("chorus", climax_type, f"{climax_word} 1", 12, 28, 0.86, 0.82),
+        ("verse", "verse", "Verse 2", 16, 28, 0.68, 0.58),
+        ("pre_chorus", "pre_chorus", "Pre-Chorus 2", 4, 12, 0.78, 0.75),
+        ("chorus", climax_type, f"{climax_word} 2", 12, 28, 0.90, 0.86),
+        ("bridge", bridge_type, bridge_name, 8, 16, 0.58, 0.76),
+        ("solo", "verse", "Solo", 12, 24, 0.88, 0.88),
+        ("verse", "verse", "Verse 3", 12, 24, 0.72, 0.64),
+        ("chorus", climax_type, f"Final {climax_word}", 16, 28, 0.96, 0.92),
+        ("outro", "outro", "Outro", 8, 12, 0.32, 0.25),
+    ]
+    grow_order = [3, 6, 9, 2, 5, 10, 8, 1, 4, 7, 0, 11]
+    return slots, grow_order
+
+
+def _expand_chord_map_for_sections(
+    *,
+    sections: List[Dict[str, Any]],
+    genre: str,
+    key: str,
+    mode: str,
+    mood: str = "",
+    seed: int = 20260401,
+) -> List[Dict[str, Any]]:
+    """Synthesize a full-song bar-indexed chord_map with A -> A' -> B -> B' evolution
+    across extended 12-16+ bar sections while respecting genre packs and Ethiopian qenet."""
+    from ..ethiopian_sot import sanitize_ethiopian_chord_map
+    from ..genre_harmony import generate_section_chord_map
+    from ..genre_pack_adapter import get_runtime_spec, is_ethiopian_pack
+
+    genre_key = normalize_genre(genre or "pop")
+    pack_spec = get_runtime_spec(genre_key)
+    section_descriptors: List[Tuple[str, int]] = []
+    for sec in sections:
+        st = str(sec.get("type", "verse") or "verse").strip().lower()
+        nm = str(sec.get("name", "") or "").strip().lower()
+        eff_type = "solo" if "solo" in nm and st in ("verse", "bridge", "variation", "solo") else st
+        section_descriptors.append((eff_type, max(1, int(sec.get("bars", 4)))))
+
+    if is_ethiopian_pack(genre_key, pack_spec):
+        pack_qenet = (pack_spec.get("harmony") or {}).get("qenet_mode") if pack_spec else None
+        eff_mood = mood or (str(pack_qenet) if pack_qenet else "")
+        resolved, _ = sanitize_ethiopian_chord_map(
+            genre="ethio_jazz" if genre_key == "tezeta_6_8" else genre_key,
+            key=key,
+            mode=mode,
+            mood=eff_mood,
+            sections=section_descriptors,
+            existing_chord_map=None,
+        )
+        return [{"bar": b, "chord": sym} for b, sym in sorted(resolved.items())]
+
+    resolved = generate_section_chord_map(
+        genre=genre_key,
+        key=key,
+        mode=mode,
+        sections=section_descriptors,
+        existing_chord_map=None,
+        seed=seed,
+        runtime_spec=pack_spec,
+    )
+
+    # Evolve extended 12+ bar sections across A (0..3) -> A' (4..7) -> B (8..11) -> B' (end turnaround)
+    # using strictly in-song diatonic chords so 12-16 bar sections never feel like copied 4-bar tiles.
+    bar_cursor = 1
+    for sec_idx, (eff_type, n_bars) in enumerate(section_descriptors):
+        if eff_type in ("verse", "chorus", "drop", "solo") and n_bars >= 12:
+            a_phrase = [resolved[bar_cursor + i] for i in range(4) if (bar_cursor + i) in resolved]
+            turn_0 = resolved.get(bar_cursor + n_bars - 2)
+            turn_1 = resolved.get(bar_cursor + n_bars - 1)
+            if len(a_phrase) == 4 and len(set(a_phrase)) >= 2:
+                # A' (bars 4..7): lift bar 7 (end of 8-bar sentence) toward dominant/subdominant
+                if (bar_cursor + 7) in resolved:
+                    lift_chord = turn_1 if (turn_1 and turn_1 != a_phrase[3]) else (
+                        a_phrase[2] if a_phrase[2] != a_phrase[3] else a_phrase[1]
+                    )
+                    resolved[bar_cursor + 7] = lift_chord
+
+                # B (bars 8..11, before final 2-bar turnaround): rotate harmonic entry for fresh lift
+                b_cycle = [a_phrase[2], a_phrase[1], a_phrase[0], a_phrase[3]]
+                if b_cycle[:2] == a_phrase[:2]:
+                    b_cycle = [a_phrase[1], a_phrase[2], a_phrase[3], a_phrase[0]]
+                b_end = min(n_bars - 2, 12)
+                for off in range(8, b_end):
+                    resolved[bar_cursor + off] = b_cycle[(off - 8) % len(b_cycle)]
+
+                # For 16+ bar sections, also vary bars 12..n_bars-3 before the final turnaround
+                if n_bars >= 16:
+                    alt_cycle = [a_phrase[0], a_phrase[2], a_phrase[1], turn_0 or a_phrase[3]]
+                    for off in range(12, n_bars - 2):
+                        resolved[bar_cursor + off] = alt_cycle[(off - 12) % len(alt_cycle)]
+
+                # Preserve the 2-bar functional cadence turnaround into the next section
+                if turn_0 and (bar_cursor + n_bars - 2) in resolved:
+                    resolved[bar_cursor + n_bars - 2] = turn_0
+                if turn_1 and (bar_cursor + n_bars - 1) in resolved:
+                    resolved[bar_cursor + n_bars - 1] = turn_1
+        bar_cursor += n_bars
+
+    return [{"bar": b, "chord": sym} for b, sym in sorted(resolved.items())]
+
+
 def scale_score_plan_sections(
     sections: List[Dict[str, Any]],
     target_bars: int,
@@ -394,9 +676,14 @@ def scale_score_plan_sections(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """Scale a ScorePlanV1 section list cleanly up to 256 bars on 4-bar phrase units.
 
+    For 32..256 bar targets, builds a studio-grade song form with extended 8-16 bar
+    Verse/Chorus sections, Pre-Chorus, at most ONE Bridge, at most ONE Solo
+    (``type="verse", name="Solo"``), Final Chorus, and Outro, with zero generic
+    ``"Section"`` labels.
+
     Returns ``(scaled_sections, clone_source_map)`` where ``clone_source_map`` maps
-    any newly added repeated section name to the original section name it cloned
-    so track activation flags remain consistent across full-length songs.
+    newly created or renamed section labels back to an appropriate original section
+    name so track activation flags remain consistent across full-length songs.
     """
     if not sections:
         return [], {}
@@ -408,139 +695,163 @@ def scale_score_plan_sections(
         return [], {}
 
     cur_total = sum(max(1, int(s.get("bars", 4))) for s in work)
-    if cur_total == target:
+    needs_restructure = _needs_studio_restructure(work, target)
+    if cur_total == target and not needs_restructure:
         return work, {}
 
-    clone_source_map: Dict[str, str] = {}
-    used_names: Dict[str, int] = {}
+    # Studio-grade extended song form for 32..256 bar targets (when expanding or fixing degenerate tiling)
+    if target >= 32 and (target > cur_total or needs_restructure):
+        orig_types = [str(s.get("type", "")).strip().lower() for s in work]
+        use_drop = ("drop" in orig_types) and ("chorus" not in orig_types)
+        use_breakdown = ("breakdown" in orig_types) and ("bridge" not in orig_types)
 
-    def _register_name(name: str) -> str:
-        clean = str(name or "Section").strip() or "Section"
-        if clean not in used_names:
-            used_names[clean] = 1
-            return clean
-        idx = used_names[clean] + 1
-        while f"{clean} {idx}" in used_names:
-            idx += 1
-        used_names[clean] = idx
-        new_name = f"{clean} {idx}"
-        used_names[new_name] = 1
-        return new_name
+        def _find_orig(preferred_types: Tuple[str, ...], *, name_hint: str = "", prefer_last: bool = False) -> Dict[str, Any]:
+            if name_hint:
+                for sec in work:
+                    if name_hint in str(sec.get("name", "")).lower():
+                        return sec
+            candidates = [sec for sec in work if str(sec.get("type", "")).strip().lower() in preferred_types]
+            if candidates:
+                return candidates[-1] if prefer_last else candidates[0]
+            return work[-1] if prefer_last else work[0]
 
-    for sec in work:
-        _register_name(str(sec.get("name", "Section")))
+        non_edge = [
+            sec for sec in work
+            if str(sec.get("type", "")).strip().lower() not in ("intro", "outro")
+        ]
+        fallback_body = non_edge[0] if non_edge else work[0]
+        intro_orig = _find_orig(("intro",))
+        verse_orig = _find_orig(("verse",)) if any(t == "verse" for t in orig_types) else fallback_body
+        pre_orig = _find_orig(("pre_chorus",)) if any(t == "pre_chorus" for t in orig_types) else verse_orig
+        chorus_orig = _find_orig(("chorus", "drop")) if any(t in ("chorus", "drop") for t in orig_types) else (
+            non_edge[-1] if non_edge else work[-1]
+        )
+        bridge_orig = _find_orig(("bridge", "breakdown")) if any(t in ("bridge", "breakdown") for t in orig_types) else verse_orig
+        solo_orig = _find_orig(("chorus", "drop", "verse"), name_hint="solo")
+        outro_orig = (
+            _find_orig(("outro",), prefer_last=True)
+            if any(t == "outro" for t in orig_types)
+            else intro_orig
+        )
 
-    # Separate leading intro & trailing outro when expanding for multi-minute songs
-    has_intro = len(work) > 1 and str(work[0].get("type", "")).lower() == "intro"
-    has_outro = len(work) > 1 and str(work[-1].get("type", "")).lower() == "outro"
+        role_to_orig: Dict[str, Dict[str, Any]] = {
+            "intro": intro_orig,
+            "verse": verse_orig,
+            "pre_chorus": pre_orig,
+            "chorus": chorus_orig,
+            "bridge": bridge_orig,
+            "solo": solo_orig,
+            "outro": outro_orig,
+        }
 
-    intro_sec = work[0] if has_intro else None
-    outro_sec = work[-1] if has_outro else None
-    body_secs = work[1 if has_intro else 0 : (-1 if has_outro else len(work))]
-    if not body_secs:
-        body_secs = list(work)
-        intro_sec = None
-        outro_sec = None
+        slots, grow_order = _build_studio_blueprint(
+            target,
+            use_drop=use_drop,
+            use_breakdown=use_breakdown,
+        )
+
+        bars_list = [base_b for _, _, _, base_b, _, _, _ in slots]
+        max_list = [max_b for _, _, _, _, max_b, _, _ in slots]
+
+        snap_unit = unit if (target % unit == 0 and target >= unit) else 1
+        step = snap_unit if snap_unit > 1 else 1
+
+        diff = target - sum(bars_list)
+        guard = 0
+        while diff >= step and guard < 256:
+            grew = False
+            for idx in grow_order:
+                if diff < step:
+                    break
+                if bars_list[idx] + step <= max_list[idx]:
+                    bars_list[idx] += step
+                    diff -= step
+                    grew = True
+            guard += 1
+            if not grew:
+                # Relax caps gently if caller passed an unusual phrase_unit_bars
+                for idx in grow_order:
+                    if diff < step:
+                        break
+                    bars_list[idx] += step
+                    diff -= step
+                    grew = True
+                if not grew:
+                    break
+
+        if diff > 0:
+            # Non-phrase-aligned remainder (e.g. target not divisible by 4)
+            target_idx = grow_order[0] if grow_order else len(bars_list) - 1
+            bars_list[target_idx] += diff
+            diff = 0
+        elif diff < 0:
+            # Should not happen since tier thresholds >= base_sum, but guard defensively
+            while diff < 0:
+                shrunk = False
+                for idx in reversed(grow_order):
+                    if bars_list[idx] - step >= step:
+                        bars_list[idx] -= step
+                        diff += step
+                        shrunk = True
+                        if diff >= 0:
+                            break
+                if not shrunk:
+                    break
+
+        clone_source_map: Dict[str, str] = {}
+        assembled: List[Dict[str, Any]] = []
+        for (role, sec_type, name, _base_b, _max_b, energy, tension), sec_bars in zip(slots, bars_list):
+            src = role_to_orig.get(role, verse_orig)
+            orig_name = str(src.get("name", "")).strip()
+            assembled.append(
+                {
+                    "name": name,
+                    "type": sec_type,
+                    "bars": int(sec_bars),
+                    "energy": round(float(energy), 3),
+                    "tension": round(float(tension), 3),
+                }
+            )
+            if orig_name and orig_name != name:
+                clone_source_map[name] = orig_name
+
+        return assembled, clone_source_map
+
+    # Short expansion (< 32 bars) or shrinking case: sanitize names & preserve concise form
+    work, clone_source_map = _sanitize_section_names(work)
 
     if target > cur_total:
-        if intro_sec is not None:
-            intro_sec["bars"] = 8 if target >= 64 else max(unit, int(intro_sec.get("bars", 4)))
-        if outro_sec is not None:
-            outro_sec["bars"] = 8 if target >= 64 else max(unit, int(outro_sec.get("bars", 4)))
-
-        # Build reusable body cycle templates (verse / pre_chorus / chorus / drop / bridge)
-        def _find_by_types(types: Tuple[str, ...]) -> Optional[Dict[str, Any]]:
-            for sec in body_secs:
-                if str(sec.get("type", "")).lower() in types:
-                    return sec
-            return None
-
-        verse_tmpl = _find_by_types(("verse",)) or body_secs[0]
-        pre_tmpl = _find_by_types(("pre_chorus",))
-        climax_tmpl = _find_by_types(("chorus", "drop")) or body_secs[-1]
-        bridge_tmpl = _find_by_types(("bridge", "breakdown"))
-
-        def _clone_sec(src: Dict[str, Any], bars: int, override_type: Optional[str] = None) -> Dict[str, Any]:
-            orig_name = str(src.get("name", "Section"))
-            cloned = copy.deepcopy(src)
-            if override_type is not None:
-                cloned["type"] = override_type
-                base_label = override_type.replace("_", " ").title()
-            else:
-                base_label = orig_name
-            new_name = _register_name(base_label)
-            cloned["name"] = new_name
-            cloned["bars"] = max(unit, bars)
-            clone_source_map[new_name] = orig_name
-            return cloned
-
-        def _assembled_bars() -> int:
-            total = sum(int(s.get("bars", 4)) for s in body_secs)
-            if intro_sec is not None:
-                total += int(intro_sec.get("bars", 4))
-            if outro_sec is not None:
-                total += int(outro_sec.get("bars", 4))
-            return total
-
-        # Expand form cleanly with additional song cycles before stretching individual sections
-        has_bridge_already = any(str(s.get("type", "")).lower() in ("bridge", "breakdown") for s in body_secs)
-        max_sections = 24
-        cycle_idx = 0
-        while _assembled_bars() + 16 <= target and (len(body_secs) + (1 if intro_sec else 0) + (1 if outro_sec else 0)) < max_sections - 2:
-            if not has_bridge_already and _assembled_bars() >= target // 2:
-                bridge_src = bridge_tmpl or verse_tmpl
-                body_secs.append(_clone_sec(bridge_src, 8, override_type="bridge" if bridge_tmpl is None else None))
-                body_secs.append(_clone_sec(climax_tmpl, 8))
-                has_bridge_already = True
-            else:
-                body_secs.append(_clone_sec(verse_tmpl, 8))
-                if pre_tmpl is not None and _assembled_bars() + 12 <= target:
-                    body_secs.append(_clone_sec(pre_tmpl, 4))
-                if _assembled_bars() + 8 <= target:
-                    body_secs.append(_clone_sec(climax_tmpl, 8))
-            cycle_idx += 1
-            if cycle_idx > 12:
-                break
-
-        assembled: List[Dict[str, Any]] = []
-        if intro_sec is not None:
-            assembled.append(intro_sec)
-        assembled.extend(body_secs)
-        if outro_sec is not None:
-            assembled.append(outro_sec)
-
-        # Snap all sections to phrase_unit_bars and distribute remaining bars evenly across body sections
         snap_unit = unit if (target % unit == 0 and target >= unit) else 1
         if snap_unit > 1:
-            for sec in assembled:
+            for sec in work:
                 sec["bars"] = max(snap_unit, int(round(int(sec.get("bars", snap_unit)) / snap_unit)) * snap_unit)
 
-        diff = target - sum(int(s.get("bars", 4)) for s in assembled)
+        diff = target - sum(int(s.get("bars", 4)) for s in work)
         priority_indices = [
-            i for i, s in enumerate(assembled)
+            i for i, s in enumerate(work)
             if str(s.get("type", "")).lower() in ("chorus", "drop", "verse")
-        ] or list(range(len(assembled)))
+        ] or list(range(len(work)))
         secondary_indices = [
-            i for i, s in enumerate(assembled)
+            i for i, s in enumerate(work)
             if str(s.get("type", "")).lower() in ("bridge", "breakdown", "pre_chorus")
         ]
         ordered_indices = priority_indices + secondary_indices + [
-            i for i in range(len(assembled)) if i not in priority_indices and i not in secondary_indices
+            i for i in range(len(work)) if i not in priority_indices and i not in secondary_indices
         ]
 
         step = snap_unit if snap_unit > 1 else 1
         guard = 0
-        while diff != 0 and guard < 512:
+        while diff != 0 and guard < 256:
             guard += 1
             if diff >= step:
                 idx = ordered_indices[(guard - 1) % len(ordered_indices)]
-                assembled[idx]["bars"] = int(assembled[idx]["bars"]) + step
+                work[idx]["bars"] = int(work[idx]["bars"]) + step
                 diff -= step
             elif diff <= -step:
                 shrunk = False
                 for idx in ordered_indices:
-                    if int(assembled[idx]["bars"]) - step >= step:
-                        assembled[idx]["bars"] = int(assembled[idx]["bars"]) - step
+                    if int(work[idx]["bars"]) - step >= step:
+                        work[idx]["bars"] = int(work[idx]["bars"]) - step
                         diff += step
                         shrunk = True
                         break
@@ -548,10 +859,10 @@ def scale_score_plan_sections(
                     break
             else:
                 idx = priority_indices[0]
-                assembled[idx]["bars"] = max(1, int(assembled[idx]["bars"]) + diff)
+                work[idx]["bars"] = max(1, int(work[idx]["bars"]) + diff)
                 diff = 0
 
-        return assembled, clone_source_map
+        return work, clone_source_map
 
     # Shrinking case (target < cur_total)
     scale = target / float(cur_total)
@@ -569,7 +880,6 @@ def scale_score_plan_sections(
     if diff != 0:
         max_idx = max(range(len(scaled_bars)), key=lambda i: scaled_bars[i])
         scaled_bars[max_idx] = max(1, scaled_bars[max_idx] + diff)
-        # If still over target because max_idx bottomed out, trim across sections
         while sum(scaled_bars) > target:
             i_max = max(range(len(scaled_bars)), key=lambda i: scaled_bars[i])
             if scaled_bars[i_max] <= 1:
@@ -640,54 +950,112 @@ def apply_request_overrides_to_plan(
 
     # Scale sections cleanly up to 256 bars on 4-bar phrase units
     if effective_target_bars >= 4:
-        sections = list(updated.get("sections") or [])
-        cur_total = sum(int(s.get("bars", 0)) for s in sections if isinstance(s, dict))
-        if sections and cur_total > 0 and cur_total != effective_target_bars:
+        sections = [s for s in (updated.get("sections") or []) if isinstance(s, dict)]
+        cur_total = sum(int(s.get("bars", 0)) for s in sections)
+        should_scale = (
+            bool(sections)
+            and cur_total > 0
+            and (cur_total != effective_target_bars or _needs_studio_restructure(sections, effective_target_bars))
+        )
+        if should_scale:
+            orig_type_by_name = {
+                str(s.get("name", "")): str(s.get("type", "")).strip().lower()
+                for s in sections
+                if s.get("name")
+            }
             scaled_sections, clone_map = scale_score_plan_sections(
                 sections,
                 effective_target_bars,
                 phrase_unit_bars=4,
             )
             updated["sections"] = scaled_sections
-            updated["duration_bars"] = sum(int(s["bars"]) for s in scaled_sections)
+            new_total = sum(int(s["bars"]) for s in scaled_sections)
+            updated["duration_bars"] = new_total
 
-            # Propagate track activation entries to cloned sections so no track goes silent
-            if clone_map and isinstance(updated.get("tracks"), list):
+            # Rebuild track activation entries cleanly for every scaled section so no track goes silent
+            if isinstance(updated.get("tracks"), list):
                 for tr in updated["tracks"]:
                     if not isinstance(tr, dict):
                         continue
                     activations = tr.get("activation")
                     if not isinstance(activations, list) or not activations:
                         continue
-                    act_by_name = {
-                        str(a.get("section", "")): bool(a.get("active", True))
-                        for a in activations
-                        if isinstance(a, dict) and a.get("section")
-                    }
-                    for new_name, orig_name in clone_map.items():
-                        if new_name not in act_by_name:
-                            activations.append(
-                                {"section": new_name, "active": act_by_name.get(orig_name, True)}
-                            )
+                    act_by_name: Dict[str, bool] = {}
+                    act_by_type: Dict[str, bool] = {}
+                    for a in activations:
+                        if not isinstance(a, dict) or not a.get("section"):
+                            continue
+                        sname = str(a["section"])
+                        is_act = bool(a.get("active", True))
+                        act_by_name[sname] = is_act
+                        stype = orig_type_by_name.get(sname)
+                        if stype and stype not in act_by_type:
+                            act_by_type[stype] = is_act
 
-            # Keep tension_curve aligned with section count if it originally matched sections
-            if isinstance(updated.get("tension_curve"), list) and len(updated["tension_curve"]) == len(sections):
-                new_curve: List[float] = []
-                for s in scaled_sections:
-                    t_val = s.get("tension")
-                    new_curve.append(float(t_val) if t_val is not None else 0.6)
-                updated["tension_curve"] = new_curve
+                    rebuilt_acts: List[Dict[str, Any]] = []
+                    for sec in scaled_sections:
+                        sname = str(sec["name"])
+                        stype = str(sec.get("type", "")).strip().lower()
+                        if sname in act_by_name:
+                            is_active = act_by_name[sname]
+                        elif sname in clone_map and clone_map[sname] in act_by_name:
+                            is_active = act_by_name[clone_map[sname]]
+                        elif stype in act_by_type:
+                            is_active = act_by_type[stype]
+                        else:
+                            is_active = True
+                        rebuilt_acts.append({"section": sname, "active": is_active})
+                    tr["activation"] = rebuilt_acts
 
-            # Prune cue_points / chord_map entries past new total_bars when shrinking
-            new_total = int(updated["duration_bars"])
+            # Keep tension_curve smoothly aligned with the scaled studio song arc
+            if isinstance(updated.get("tension_curve"), list) and updated["tension_curve"]:
+                if len(updated["tension_curve"]) == cur_total and cur_total != len(sections):
+                    bar_curve: List[float] = []
+                    for s in scaled_sections:
+                        t_val = round(float(s.get("tension", 0.6)), 3)
+                        bar_curve.extend([t_val] * int(s["bars"]))
+                    updated["tension_curve"] = bar_curve
+                else:
+                    updated["tension_curve"] = [
+                        round(float(s.get("tension", 0.6)), 3) for s in scaled_sections
+                    ]
+
+            # Prune cue_points past new_total
             if isinstance(updated.get("cue_points"), list):
                 updated["cue_points"] = [
                     cp for cp in updated["cue_points"]
                     if isinstance(cp, dict) and 1 <= int(cp.get("bar", 1)) <= new_total
                 ]
-            if isinstance(updated.get("chord_map"), list):
+
+            # Expand or prune chord_map so extended 12-16 bar sections evolve across A -> A' -> B -> B'
+            raw_existing_chords = updated.get("chord_map")
+            existing_chords: List[Any] = raw_existing_chords if isinstance(raw_existing_chords, list) else []
+            max_existing_bar = max(
+                (int(cm.get("bar", 0)) for cm in existing_chords if isinstance(cm, dict)),
+                default=0,
+            )
+            if new_total > cur_total or max_existing_bar < max(4, new_total // 2):
+                try:
+                    raw_seed = updated.get("seed")
+                    eff_seed = int(raw_seed) if isinstance(raw_seed, (int, float)) and not isinstance(raw_seed, bool) else 20260401
+                    updated["chord_map"] = _expand_chord_map_for_sections(
+                        sections=scaled_sections,
+                        genre=str(updated.get("genre") or "pop"),
+                        key=str(updated.get("key") or "C"),
+                        mode=str(updated.get("mode") or "minor"),
+                        mood=str(updated.get("mood") or ""),
+                        seed=eff_seed,
+                    )
+                except Exception:
+                    kept_chords = [
+                        cm for cm in existing_chords
+                        if isinstance(cm, dict) and 1 <= int(cm.get("bar", 1)) <= new_total
+                    ]
+                    if kept_chords:
+                        updated["chord_map"] = kept_chords
+            elif existing_chords:
                 kept_chords = [
-                    cm for cm in updated["chord_map"]
+                    cm for cm in existing_chords
                     if isinstance(cm, dict) and 1 <= int(cm.get("bar", 1)) <= new_total
                 ]
                 if kept_chords:

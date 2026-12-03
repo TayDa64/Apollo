@@ -134,6 +134,11 @@ public:
     bool isMuted() const { return muted; }
     bool isSoloed() const { return soloed; }
     float getVolume() const { return (float)volumeSlider.getValue(); }
+
+    /** Slice 7 (#7a): Dim/tint track volume & pan controls when Master WAV playback bypasses Live Mix faders. */
+    void setMasterWavBypassed(bool bypassed);
+    bool isMasterWavBypassed() const noexcept { return masterWavBypassed; }
+    juce::String getVolumeSliderTooltip() { return volumeSlider.getTooltip(); }
     
     /** Bind to a project state track node. */
     void bindToTrackNode(juce::ValueTree trackNode);
@@ -225,6 +230,7 @@ private:
     bool armed = false;
     bool muted = false;
     bool soloed = false;
+    bool masterWavBypassed = false;
     int monitorMode = 1; // 0 = Off, 1 = Auto, 2 = In
     int inputChannelIndex = 0;
     bool stereoInput = false;
@@ -390,6 +396,10 @@ public:
 
     /** Expand or collapse inline Piano Roll across all tracks. */
     void setAllTracksExpanded(bool shouldExpand);
+
+    /** Slice 7 (#7a): Visually dim/tint track faders while Master WAV playback mode is active. */
+    void setMasterWavPlaybackMode(bool isMasterWav);
+    bool isMasterWavPlaybackMode() const noexcept { return masterWavPlaybackMode; }
     
     /** Remove a track. */
     void removeTrack(int index);
@@ -489,6 +499,7 @@ private:
     void rebuildSharedCatalog();
     
     int selectedTrackIndex = 0;
+    bool masterWavPlaybackMode = false;
     int trackHeight = 92;           // Sleek hybrid clip row height
     int expandedTrackHeight = 216;  // Expanded inline Piano Roll height
     int sectionHeaderHeight = 18;   // Section header height

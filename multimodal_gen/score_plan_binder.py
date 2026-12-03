@@ -287,6 +287,7 @@ class ScorePlanExecutionContext:
     genre_pack_spec: Optional[Dict[str, Any]] = None
     scale_intervals: Optional[Tuple[int, ...]] = None
     bass_kick_mode: Optional[str] = None
+    is_duet_mode: bool = False
 
     def chord_for_bar(self, bar_1based: int) -> ParsedChord:
         if bar_1based in self.chord_map_by_bar:
@@ -389,6 +390,7 @@ _INSTRUMENT_GM_PROGRAMS: Dict[str, int] = {
 }
 
 _IMPLICIT_CHORD_INSTRUMENT_BY_GENRE: Dict[str, Tuple[str, int]] = {
+    "funk": ("clavinet", 7),
     "g_funk": ("rhodes", 4),
     "boom_bap": ("rhodes", 4),
     "ethio_jazz": ("rhodes", 4),
@@ -419,7 +421,7 @@ _IMPLICIT_CHORD_INSTRUMENT_BY_GENRE: Dict[str, Tuple[str, int]] = {
 }
 
 _RHYTHMIC_GENRES = frozenset({
-    "g_funk", "boom_bap", "ethio_jazz", "trap_soul", "house",
+    "funk", "g_funk", "boom_bap", "ethio_jazz", "trap_soul", "house",
     "trap", "dark_trap", "drill", "hip_hop", "rnb", "neo_soul", "soul", "lofi", "eskista",
     "jazz", "rock", "classic_rock", "grunge", "punk_rock", "indie_rock", "alternative_rock",
     "pop", "ethiopian_traditional", "tezeta_6_8", "amapiano", "afrobeats", "west_coast",
@@ -428,6 +430,15 @@ _RHYTHMIC_GENRES = frozenset({
 
 def _norm_token(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().lower()).strip("_")
+
+
+def _effective_section_type(sec_type: str, sec_name: str = "") -> str:
+    """Resolve effective musical section type, recognizing Solo sections named in frozen ScorePlanV1."""
+    st = str(sec_type or "verse").strip().lower()
+    nm = str(sec_name or "").strip().lower()
+    if "solo" in nm and st in ("bridge", "variation", "verse", "solo"):
+        return "solo"
+    return st
 
 
 def _resolve_gm_program(role: str, instrument: str, pattern_hint: Optional[str], genre: str) -> int:
@@ -443,6 +454,8 @@ def _resolve_gm_program(role: str, instrument: str, pattern_hint: Optional[str],
     if inst_tok in _INSTRUMENT_GM_PROGRAMS:
         prog = _INSTRUMENT_GM_PROGRAMS[inst_tok]
         if role == "bass" and inst_tok == "bass":
+            if genre == "funk":
+                return 36
             if genre in ("ethio_jazz", "jazz", "ethiopian_traditional"):
                 return 32
             if genre in ("g_funk", "house", "trap_soul", "trap", "drill"):
@@ -453,6 +466,8 @@ def _resolve_gm_program(role: str, instrument: str, pattern_hint: Optional[str],
         if key in inst_tok:
             return prog
     if role == "bass":
+        if genre == "funk":
+            return 36
         return 32 if genre in ("ethio_jazz", "jazz") else (38 if genre in ("g_funk", "house", "trap_soul", "trap", "drill") else 33)
     if role == "keys":
         return 4
@@ -560,7 +575,10 @@ def build_arrangement_from_plan(
         except Exception:
             continue
 
-    section_descriptors = [(sec.section_type.value, sec.bars) for sec in sections]
+    section_descriptors = [
+        (_effective_section_type(sec.section_type.value, section_names[i] if i < len(section_names) else ""), sec.bars)
+        for i, sec in enumerate(sections)
+    ]
     active_qenet: Optional[str] = None
     ethio_pack = is_ethiopian_pack(genre_key, pack_spec)
     if ethio_pack:
@@ -795,6 +813,15 @@ def build_arrangement_from_plan(
             ),
         )
 
+    non_lyre_leads = [
+        s for s in track_specs
+        if s.role == "lead" and not (is_ethiopian_genre(genre_key) and any(k in _norm_token(s.instrument) for k in ("krar", "begena")))
+    ]
+    prompt_low = str(plan.get("prompt") or getattr(parsed, "raw_prompt", "") or "").lower()
+    is_duet_mode = len(non_lyre_leads) >= 2 or any(
+        kw in prompt_low for kw in ("duet", "call and response", "call-and-response", "trading solos", "two voices")
+    )
+
     ctx = ScorePlanExecutionContext(
         genre=genre_key,
         key=key,
@@ -816,6 +843,7 @@ def build_arrangement_from_plan(
         genre_pack_spec=pack_spec,
         scale_intervals=scale_intervals,
         bass_kick_mode=bass_kick_mode or None,
+        is_duet_mode=is_duet_mode,
     )
 
     arrangement = Arrangement(
@@ -826,6 +854,7 @@ def build_arrangement_from_plan(
         time_signature=time_sig,
         tension_arc=tension_arc,
         chord_map=chord_map_by_tick,
+        is_duet_mode=is_duet_mode,
     )
     setattr(arrangement, "score_plan_context", ctx)
     setattr(parsed, "_apollo_hybrid_stems", True)
@@ -1052,10 +1081,14 @@ def _build_drum_tracks(
 
     bar_cursor = 1
     ethio_mode = is_ethiopian_genre(ctx.genre)
-    use_ethio_sot_drums = ethio_mode and not spec.pattern_hint and ctx.genre != "tezeta_6_8"
+    use_ethio_sot_drums = ethio_mode and not spec.pattern_hint and ctx.genre in ("ethiopian_traditional", "eskista")
+    sec_occ_counts: Dict[str, int] = {}
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
+        eff_sec_type = _effective_section_type(sec_type, sec_name)
+        occ = sec_occ_counts.get(eff_sec_type, 0)
+        sec_occ_counts[eff_sec_type] = occ + 1
         sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
         if spec.is_active_in_section(sec_name, sec_type):
             sec_energy = float(getattr(section.config, "energy_level", 0.7))
@@ -1086,6 +1119,9 @@ def _build_drum_tracks(
                     rng=rng,
                     pattern_hint=spec.pattern_hint,
                     runtime_spec=ctx.genre_pack_spec,
+                    section_type=eff_sec_type,
+                    section_occurrence=occ,
+                    is_duet_mode=ctx.is_duet_mode,
                 )
             all_kit.extend(kit_sec)
             all_kebero.extend(keb_sec)
@@ -1179,10 +1215,14 @@ def _build_bass_track(
     bar_cursor = 1
     ethio_mode = is_ethiopian_genre(ctx.genre) or bool(ctx.qenet)
     active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
-    use_ethio_sot_bass = is_ethiopian_genre(ctx.genre) and bool(active_qenet) and not spec.pattern_hint
+    use_ethio_sot_bass = is_ethiopian_genre(ctx.genre) and bool(active_qenet) and not spec.pattern_hint and ctx.genre in ("ethiopian_traditional", "eskista")
+    sec_occ_counts: Dict[str, int] = {}
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
+        eff_sec_type = _effective_section_type(sec_type, sec_name)
+        occ = sec_occ_counts.get(eff_sec_type, 0)
+        sec_occ_counts[eff_sec_type] = occ + 1
         sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
         if spec.is_active_in_section(sec_name, sec_type):
             if use_ethio_sot_bass and active_qenet:
@@ -1226,6 +1266,9 @@ def _build_bass_track(
                         rng=rng,
                         pattern_hint=spec.pattern_hint,
                         runtime_spec=ctx.genre_pack_spec,
+                        section_type=eff_sec_type,
+                        section_occurrence=occ,
+                        is_duet_mode=ctx.is_duet_mode,
                     )
                 )
         elif fallbacks.get(sec_idx) == spec.index:
@@ -1245,6 +1288,13 @@ def _build_bass_track(
         bar_cursor += section.bars
 
     allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet) if (ethio_mode and active_qenet) else None
+    if allowed_pcs:
+        allowed_set = set(allowed_pcs)
+        for n in raw_notes:
+            if (n.pitch % 12) not in allowed_set:
+                candidates = [p for p in range(max(28, n.pitch - 6), min(64, n.pitch + 7)) if (p % 12) in allowed_set]
+                if candidates:
+                    n.pitch = min(candidates, key=lambda p: abs(p - n.pitch))
     translated, cc_events = translate_and_express(
         raw_notes,
         role="bass",
@@ -1299,11 +1349,15 @@ def _build_harmonic_track(
     active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
     is_ethio_lyre = "krar" in inst_tok or "begena" in inst_tok
     allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet) if (ethio_mode and active_qenet and is_ethio_lyre) else None
-    use_ethio_keys_bed = is_ethiopian_genre(ctx.genre) and not spec.pattern_hint
+    use_ethio_keys_bed = is_ethiopian_genre(ctx.genre) and not spec.pattern_hint and ctx.genre in ("ethiopian_traditional", "eskista")
+    sec_occ_counts: Dict[str, int] = {}
 
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
+        eff_sec_type = _effective_section_type(sec_type, sec_name)
+        occ = sec_occ_counts.get(eff_sec_type, 0)
+        sec_occ_counts[eff_sec_type] = occ + 1
         sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
         sec_voicings = all_voicings[bar_cursor - 1 : bar_cursor - 1 + section.bars]
         if spec.is_active_in_section(sec_name, sec_type):
@@ -1355,6 +1409,9 @@ def _build_harmonic_track(
                         is_pfunk_skank=is_pfunk_skank,
                         pattern_hint=spec.pattern_hint,
                         runtime_spec=ctx.genre_pack_spec,
+                        section_type=eff_sec_type,
+                        section_occurrence=occ,
+                        is_duet_mode=ctx.is_duet_mode,
                     )
                 )
         elif fallbacks.get(sec_idx) == spec.index:
@@ -1414,11 +1471,26 @@ def _build_lead_track(
     ethio_mode = is_ethiopian_genre(ctx.genre) or bool(ctx.qenet)
     active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
     is_ethio_lyre = "krar" in inst_tok or "begena" in inst_tok
-    use_ethio_sot_lead = is_ethiopian_genre(ctx.genre) and bool(active_qenet) and not spec.pattern_hint
+    use_ethio_sot_lead = (
+        is_ethiopian_genre(ctx.genre)
+        and bool(active_qenet)
+        and not spec.pattern_hint
+        and ctx.genre in ("ethiopian_traditional", "eskista")
+    )
+    lead_scale_ivs = ctx.scale_intervals
+    if ethio_mode and active_qenet:
+        from .ethiopian_sot import QENET_INTERVALS
 
+        if active_qenet in QENET_INTERVALS:
+            lead_scale_ivs = QENET_INTERVALS[active_qenet]
+
+    sec_occ_counts: Dict[str, int] = {}
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
         sec_type = section.section_type.value
+        eff_sec_type = _effective_section_type(sec_type, sec_name)
+        occ = sec_occ_counts.get(eff_sec_type, 0)
+        sec_occ_counts[eff_sec_type] = occ + 1
         sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
         if spec.is_active_in_section(sec_name, sec_type):
             sec_energy = float(getattr(section.config, "energy_level", 0.65))
@@ -1449,7 +1521,7 @@ def _build_lead_track(
                         bars=section.bars,
                         octave=octave,
                         energy=sec_energy,
-                        section_type=sec_type,
+                        section_type=eff_sec_type,
                         channel=spec.midi_channel,
                         breakdown_bars=bd_bars,
                         rng=rng,
@@ -1473,14 +1545,17 @@ def _build_lead_track(
                         energy=sec_energy,
                         density=spec.density,
                         channel=spec.midi_channel,
-                        section_type=sec_type,
+                        section_type=eff_sec_type,
                         lead_slot_index=lead_slot_index,
                         total_lead_tracks=total_lead_tracks,
                         breakdown_bars=bd_bars,
                         rng=rng,
                         pattern_hint=spec.pattern_hint,
                         runtime_spec=ctx.genre_pack_spec,
-                        custom_scale_intervals=ctx.scale_intervals,
+                        custom_scale_intervals=lead_scale_ivs,
+                        section_occurrence=occ,
+                        is_duet_mode=ctx.is_duet_mode,
+                        song_seed=ctx.seed,
                     )
                 )
         bar_cursor += section.bars

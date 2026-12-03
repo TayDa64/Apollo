@@ -20,6 +20,16 @@ rhythm:
       role: drums
       step_grid: "..x...x...x...x."
       mandatory: true
+harmony:
+  grammar:
+    section_cycles:
+      intro: [["i9", "i9", "bVII7", "i9"]]
+      verse: [["i9", "bVII7", "bVImaj7", "v7"], ["i9", "iv9", "bVImaj9", "bVII7"]]
+      pre_chorus: [["bVImaj9", "iv9", "bVIIsus4", "V7"]]
+      chorus: [["bVImaj9", "bVIIsus4", "i9", "iv9"], ["bIIImaj9", "bVII7", "i9", "bVImaj9"]]
+      bridge: [["iv9", "bVImaj9", "bVII9", "V7"]]
+      solo: [["i9", "bVII9", "iv9", "bVII9"]]
+      outro: [["bVImaj9", "bVII7", "i9", "i9"]]
 roles:
   mandatory_instruments: ["kick", "clap", "bass"]
   recommended_instruments: ["hihat", "hihat_open", "rhodes", "organ", "synth", "pad"]

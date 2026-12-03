@@ -25,9 +25,13 @@ harmony:
       weight: 0.9
   grammar:
     section_cycles:
-      verse: [["I", "V", "vi", "IV"], ["vi", "IV", "I", "V"]]
-      chorus: [["IVmaj7", "V", "vi7", "I"], ["I", "V", "vi", "IV"]]
-      bridge: [["ii7", "IV", "vi", "V"]]
+      intro: [["I", "I", "IV", "I"], ["i", "i", "bVI", "i"]]
+      verse: [["I", "V", "vi", "IV"], ["vi", "IV", "I", "V"], ["i", "bVI", "bIII", "bVII"]]
+      pre_chorus: [["ii7", "IV", "vi", "V"], ["iv", "bVI", "bVII", "V"]]
+      chorus: [["IVmaj7", "V", "vi7", "I"], ["bVImaj7", "bVII", "i7", "v"]]
+      bridge: [["vi", "IV", "ii7", "V"], ["iv", "bIII", "bVI", "V"]]
+      solo: [["IV", "I", "V", "vi"], ["bVI", "bVII", "i", "v"]]
+      outro: [["IV", "V", "I", "I"], ["bVI", "bVII", "i", "i"]]
 roles:
   mandatory_roles: ["drums", "bass", "keys"]
   mandatory_instruments: ["kick", "snare", "bass", "piano"]

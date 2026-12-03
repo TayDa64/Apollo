@@ -17,6 +17,16 @@ rhythm:
       role: drums
       step_grid: "X..X.xX..X.x"
       mandatory: true
+harmony:
+  grammar:
+    section_cycles:
+      intro: [["ii9", "V13", "Imaj9", "V13"], ["i9", "ii7b5", "V7", "i9"]]
+      verse: [["ii9", "V13", "Imaj9", "VI7"], ["i9", "iv9", "bVII7", "bIIImaj9"]]
+      pre_chorus: [["iii7", "VI7", "ii9", "V13"], ["bVImaj9", "ii7b5", "V7", "bII7"]]
+      chorus: [["IVmaj9", "iii7", "ii9", "bII7"], ["ii7b5", "V7", "i9", "VI7"]]
+      bridge: [["IVmaj9", "iv9", "iii7", "VI7"], ["bIIImaj9", "vi7", "ii9", "V13"]]
+      solo: [["ii9", "V13", "iii7", "VI7"], ["i9", "ii7b5", "V7", "bII7"]]
+      outro: [["ii9", "bII7", "Imaj9", "Imaj9"], ["ii7b5", "V7", "i9", "i9"]]
 roles:
   mandatory_instruments: ["contrabass", "piano", "ride"]
   recommended_instruments: ["sax", "trumpet", "kick", "snare", "hihat", "rhodes"]

@@ -23,17 +23,105 @@ namespace UI
 
 namespace
 {
+std::vector<CritiqueSectionSpec> buildDefaultStudioSections(int totalBars)
+{
+    std::vector<CritiqueSectionSpec> sections;
+    const int bars = juce::jmax(4, totalBars);
+    if (bars <= 16)
+    {
+        sections.push_back({ "Intro", 1, juce::jmin(4, bars), "intro" });
+        if (bars > 4)
+            sections.push_back({ "Verse 1", 5, juce::jmin(8, bars), "verse" });
+        if (bars > 8)
+            sections.push_back({ "Chorus 1", 9, juce::jmin(12, bars), "chorus" });
+        if (bars > 12)
+            sections.push_back({ "Outro", 13, bars, "outro" });
+        return sections;
+    }
+
+    if (bars <= 48)
+    {
+        const int introEnd = 4;
+        const int outroStart = juce::jmax(introEnd + 4, bars - 3);
+        const int bodyBars = outroStart - 1 - introEnd;
+        const int v1 = juce::jmax(8, (bodyBars / 4 / 4) * 4);
+        const int c1 = juce::jmax(8, ((bodyBars - v1) / 3 / 4) * 4);
+        const int v2 = juce::jmax(8, ((bodyBars - v1 - c1) / 2 / 4) * 4);
+        int cur = 1;
+        sections.push_back({ "Intro", cur, introEnd, "intro" });
+        cur = introEnd + 1;
+        if (cur < outroStart)
+        {
+            const int e = juce::jmin(outroStart - 1, cur + v1 - 1);
+            sections.push_back({ "Verse 1", cur, e, "verse" });
+            cur = e + 1;
+        }
+        if (cur < outroStart)
+        {
+            const int e = juce::jmin(outroStart - 1, cur + c1 - 1);
+            sections.push_back({ "Chorus 1", cur, e, "chorus" });
+            cur = e + 1;
+        }
+        if (cur < outroStart)
+        {
+            const int e = juce::jmin(outroStart - 1, cur + v2 - 1);
+            sections.push_back({ "Verse 2", cur, e, "verse" });
+            cur = e + 1;
+        }
+        if (cur < outroStart)
+        {
+            sections.push_back({ "Chorus 2", cur, outroStart - 1, "chorus" });
+        }
+        if (outroStart <= bars)
+            sections.push_back({ "Outro", outroStart, bars, "outro" });
+        return sections;
+    }
+
+    const int introLen = 4;
+    const int outroLen = 4;
+    const int preLen = 4;
+    const int bridgeLen = 8;
+    const int soloLen = (bars >= 72) ? 8 : 0;
+    const int remaining = juce::jmax(16, bars - introLen - outroLen - preLen - bridgeLen - soloLen);
+    const int v1Len = juce::jmax(8, (remaining * 22 / 100 / 4) * 4);
+    const int c1Len = juce::jmax(8, (remaining * 22 / 100 / 4) * 4);
+    const int v2Len = juce::jmax(8, (remaining * 22 / 100 / 4) * 4);
+    const int c2Len = juce::jmax(8, (remaining * 16 / 100 / 4) * 4);
+    const int fcLen = juce::jmax(8, remaining - v1Len - c1Len - v2Len - c2Len);
+
+    int cur = 1;
+    auto pushSec = [&](const juce::String& name, int len, const juce::String& st) {
+        if (len <= 0 || cur > bars)
+            return;
+        const int endBar = juce::jmin(bars, cur + len - 1);
+        sections.push_back({ name, cur, endBar, st });
+        cur = endBar + 1;
+    };
+    pushSec("Intro", introLen, "intro");
+    pushSec("Verse 1", v1Len, "verse");
+    pushSec("Pre-Chorus", preLen, "pre_chorus");
+    pushSec("Chorus 1", c1Len, "chorus");
+    pushSec("Verse 2", v2Len, "verse");
+    pushSec("Chorus 2", c2Len, "chorus");
+    pushSec("Bridge", bridgeLen, "bridge");
+    if (soloLen > 0)
+        pushSec("Solo", soloLen, "solo");
+    pushSec("Final Chorus", fcLen, "chorus");
+    if (cur <= bars)
+        sections.push_back({ "Outro", cur, bars, "outro" });
+    return sections;
+}
+
 juce::String sectionNameForBar(int barStart, int totalBars)
 {
-    if (barStart == 0)
-        return "Intro";
-    if (totalBars >= 12 && barStart >= totalBars - 4)
-        return "Outro";
-    const int sectionIdx = (barStart / 4) % 4;
-    if (sectionIdx == 1) return "Verse";
-    if (sectionIdx == 2) return "Chorus";
-    if (sectionIdx == 3) return "Bridge";
-    return "Section";
+    const int bar1 = juce::jmax(1, barStart + 1);
+    const auto sections = buildDefaultStudioSections(totalBars);
+    for (const auto& sec : sections)
+    {
+        if (bar1 >= sec.startBar && bar1 <= sec.endBar)
+            return sec.name;
+    }
+    return sections.empty() ? juce::String("Outro") : sections.back().name;
 }
 } // namespace
 
@@ -1546,8 +1634,12 @@ void ArrangementView::setupToolbar()
     mixModeButton.onClick = [this]() {
         if (audioEngine.hasAudioFileLoaded() && audioEngine.hasMidiLoaded())
         {
-            audioEngine.setPreferLiveTracksMix(!audioEngine.isPreferLiveTracksMix());
+            const bool nextLive = !audioEngine.isPreferLiveTracksMix();
+            audioEngine.setPreferLiveTracksMix(nextLive);
+            setMasterWavPlaybackMode(!nextLive);
             updateMixModeButtonState();
+            if (onPlaybackModeToggled)
+                onPlaybackModeToggled(nextLive);
         }
     };
     addAndMakeVisible(mixModeButton);
@@ -1778,7 +1870,7 @@ void ArrangementView::resized()
     toolbar.removeFromRight(6);
     followPlayheadButton.setBounds(toolbar.removeFromRight(52));
     toolbar.removeFromRight(6);
-    mixModeButton.setBounds(toolbar.removeFromRight(84));
+    mixModeButton.setBounds(toolbar.removeFromRight(108));
 
     // Timeline ruler space
     bounds.removeFromTop(rulerHeight);
@@ -1967,6 +2059,158 @@ void ArrangementView::syncLoopRegionToEngine(bool snapPlayheadIfOutside)
     }
 }
 
+void ArrangementView::setMasterWavPlaybackMode(bool isMasterWav)
+{
+    masterWavPlaybackMode = isMasterWav;
+    trackList.setMasterWavPlaybackMode(isMasterWav);
+    mixModeButton.setToggleState(!isMasterWav, juce::dontSendNotification);
+    mixModeButton.setButtonText(isMasterWav ? "Master WAV" : "Live Mix");
+    mixModeButton.setTooltip(isMasterWav
+        ? "Playing rendered Master WAV - track faders are dimmed. Click to switch to Live Mix or move any fader."
+        : "Playing Live Multi-Track Mix - track volume/pan/mute/solo faders are active. Click for Master WAV.");
+    repaint();
+}
+
+void ArrangementView::setHighlightedSections(const juce::StringArray& sectionNames,
+                                             const std::vector<std::pair<int, int>>& barRanges,
+                                             const juce::StringArray& trackRoles)
+{
+    highlightedSectionNames = sectionNames;
+    highlightedBarRanges = barRanges;
+    highlightedTrackRoles = trackRoles;
+    repaint();
+}
+
+void ArrangementView::clearHighlightedSections()
+{
+    highlightedSectionNames.clear();
+    highlightedBarRanges.clear();
+    highlightedTrackRoles.clear();
+    repaint();
+}
+
+void ArrangementView::setSongSections(const std::vector<CritiqueSectionSpec>& sections)
+{
+    songSections = sections;
+    repaint();
+}
+
+bool ArrangementView::doesTrackMatchHighlightedRoles(const juce::String& trackName) const
+{
+    if (highlightedTrackRoles.isEmpty())
+        return true;
+
+    const auto lowerName = trackName.trim().toLowerCase();
+
+    // Check explicit parenthesized role tag first, e.g. "Guitar (Lead)", "Guitar (Keys)", "Kick (Drums)".
+    // When a track declares an explicit role in parentheses, match strictly against that role so
+    // "Guitar (Keys)" does NOT false-match "Lead".
+    juce::String explicitRoleTag;
+    const int openParen = lowerName.lastIndexOfChar('(');
+    const int closeParen = lowerName.lastIndexOfChar(')');
+    if (openParen >= 0 && closeParen > openParen + 1)
+        explicitRoleTag = lowerName.substring(openParen + 1, closeParen).trim();
+
+    auto roleMatchesToken = [](const juce::String& role, const juce::String& haystack, bool strictRoleTag) -> bool {
+        if (haystack.contains(role))
+            return true;
+        if (role == "drums" || role == "drum" || role == "percussion")
+        {
+            return haystack.contains("drum") || haystack.contains("perc") || haystack.contains("kit")
+                || haystack.contains("kick") || haystack.contains("snare") || haystack.contains("hat");
+        }
+        if (role == "bass")
+        {
+            return haystack.contains("bass") || haystack.contains("808") || haystack.contains("sub");
+        }
+        if (role == "keys" || role == "harmony" || role == "chords")
+        {
+            return haystack.contains("key") || haystack.contains("piano") || haystack.contains("rhodes")
+                || haystack.contains("organ") || haystack.contains("clav") || haystack.contains("pad")
+                || haystack.contains("chord") || haystack.contains("harm") || haystack.contains("rhythm");
+        }
+        if (role == "lead" || role == "melody")
+        {
+            if (haystack.contains("lead") || haystack.contains("melod") || haystack.contains("solo")
+                || haystack.contains("vocal") || haystack.contains("sax") || haystack.contains("flute")
+                || haystack.contains("horn") || haystack.contains("synth"))
+            {
+                return true;
+            }
+            if (!strictRoleTag && (haystack.contains("guitar") || haystack.contains("gtr")))
+            {
+                // Bare guitar without keys/rhythm/chord/bass marker maps to Lead
+                if (!haystack.contains("key") && !haystack.contains("rhythm")
+                    && !haystack.contains("chord") && !haystack.contains("bass"))
+                    return true;
+            }
+            return false;
+        }
+        return false;
+    };
+
+    for (const auto& roleRaw : highlightedTrackRoles)
+    {
+        const auto role = roleRaw.trim().toLowerCase();
+        if (role.isEmpty())
+            continue;
+        if (explicitRoleTag.isNotEmpty())
+        {
+            if (roleMatchesToken(role, explicitRoleTag, true))
+                return true;
+        }
+        else
+        {
+            if (roleMatchesToken(role, lowerName, false))
+                return true;
+        }
+    }
+    return false;
+}
+
+juce::Array<int> ArrangementView::getHighlightedTrackIndices() const
+{
+    juce::Array<int> indices;
+    const int count = juce::jmax(trackLanes.size(), trackList.getTrackCount());
+    for (int i = 0; i < count; ++i)
+    {
+        auto* header = const_cast<TrackListComponent&>(trackList).getTrackHeader(i);
+        const juce::String tName = header != nullptr ? header->getTrackName() : ("Track " + juce::String(i + 1));
+        if (doesTrackMatchHighlightedRoles(tName))
+            indices.add(i);
+    }
+    return indices;
+}
+
+std::vector<juce::Rectangle<int>> ArrangementView::getHighlightedTrackLaneBounds() const
+{
+    std::vector<juce::Rectangle<int>> out;
+    const int rulerBottom = toolbarHeight + rulerHeight;
+    const int scrollY = lanesViewport.getViewPositionY();
+    const int gridX = trackListWidth;
+    const int gridW = juce::jmax(0, getWidth() - trackListWidth);
+    const auto layout = trackList.computeVerticalLayout();
+
+    for (const auto& entry : layout.tracks)
+    {
+        const int idx = entry.trackIndex;
+        auto* header = const_cast<TrackListComponent&>(trackList).getTrackHeader(idx);
+        const juce::String tName = header != nullptr ? header->getTrackName() : ("Track " + juce::String(idx + 1));
+        if (doesTrackMatchHighlightedRoles(tName))
+        {
+            int laneY = entry.y;
+            int laneH = entry.height;
+            if (idx >= 0 && idx < trackLanes.size() && trackLanes[idx]->getHeight() > 0)
+            {
+                laneY = trackLanes[idx]->getY();
+                laneH = trackLanes[idx]->getHeight();
+            }
+            out.emplace_back(gridX, rulerBottom + laneY - scrollY, gridW, laneH);
+        }
+    }
+    return out;
+}
+
 void ArrangementView::updateMixModeButtonState()
 {
     const bool hasAudio = audioEngine.hasAudioFileLoaded();
@@ -1978,18 +2222,33 @@ void ArrangementView::updateMixModeButtonState()
         mixModeButton.setEnabled(true);
         mixModeButton.setToggleState(live, juce::dontSendNotification);
         mixModeButton.setButtonText(live ? "Live Mix" : "Master WAV");
+        if (masterWavPlaybackMode != !live)
+        {
+            masterWavPlaybackMode = !live;
+            trackList.setMasterWavPlaybackMode(masterWavPlaybackMode);
+        }
     }
     else if (hasAudio)
     {
         mixModeButton.setEnabled(false);
         mixModeButton.setToggleState(false, juce::dontSendNotification);
         mixModeButton.setButtonText("Master WAV");
+        if (!masterWavPlaybackMode)
+        {
+            masterWavPlaybackMode = true;
+            trackList.setMasterWavPlaybackMode(true);
+        }
     }
-    else
+    else if (hasMidi)
     {
         mixModeButton.setEnabled(false);
         mixModeButton.setToggleState(true, juce::dontSendNotification);
         mixModeButton.setButtonText("Live Mix");
+        if (masterWavPlaybackMode)
+        {
+            masterWavPlaybackMode = false;
+            trackList.setMasterWavPlaybackMode(false);
+        }
     }
 }
 
@@ -3036,11 +3295,17 @@ void ArrangementView::drawTimelineRuler(juce::Graphics& g, juce::Rectangle<int> 
     {
         juce::Graphics::ScopedSaveState clip(g);
         g.reduceClipRegion(sectionStrip);
-        const int totalBars = estimateSongBars();
-        for (int b = 0; b < totalBars; b += 4)
+
+        std::vector<CritiqueSectionSpec> rulerSections = songSections;
+        if (rulerSections.empty())
+            rulerSections = buildDefaultStudioSections(estimateSongBars());
+
+        for (const auto& sec : rulerSections)
         {
-            const float sx = (float)sectionStrip.getX() + (float)((double)b * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
-            const float sw = (float)(4.0 * secondsPerBar * pixelsPerSecond);
+            const int zeroStart = (sec.startBar >= 1) ? (sec.startBar - 1) : juce::jmax(0, sec.startBar);
+            const int zeroEndExcl = juce::jmax(zeroStart + 1, sec.endBar);
+            const float sx = (float)sectionStrip.getX() + (float)((double)zeroStart * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+            const float sw = (float)((double)(zeroEndExcl - zeroStart) * secondsPerBar * pixelsPerSecond);
             if (sx + sw < sectionStrip.getX() || sx > sectionStrip.getRight())
                 continue;
 
@@ -3049,7 +3314,7 @@ void ArrangementView::drawTimelineRuler(juce::Graphics& g, juce::Rectangle<int> 
             g.fillRoundedRectangle(pill, 3.0f);
             g.setColour(AppColours::textSecondary);
             g.setFont(juce::Font(9.5f, juce::Font::bold));
-            g.drawFittedText(sectionNameForBar(b, totalBars), pill.toNearestInt().reduced(4, 0),
+            g.drawFittedText(sec.name, pill.toNearestInt().reduced(4, 0),
                              juce::Justification::centredLeft, 1);
         }
 
@@ -3066,6 +3331,38 @@ void ArrangementView::drawTimelineRuler(juce::Graphics& g, juce::Rectangle<int> 
             g.fillRoundedRectangle(brace, 3.0f);
             g.setColour(braceCol);
             g.drawRoundedRectangle(brace, 3.0f, 1.3f);
+        }
+
+        // Slice 7 (#6): Glowing critique section pills on timeline ruler
+        if (!highlightedBarRanges.empty())
+        {
+            const juce::Colour glowCol = AppColours::mpcAmber;
+            for (size_t idx = 0; idx < highlightedBarRanges.size(); ++idx)
+            {
+                const auto& r = highlightedBarRanges[idx];
+                const int zeroStart = (r.first >= 1) ? (r.first - 1) : juce::jmax(0, r.first);
+                const int zeroEndExcl = (r.first >= 1)
+                    ? juce::jmax(zeroStart + 1, r.second)
+                    : juce::jmax(zeroStart + 1, r.second);
+                const float hx1 = (float)sectionStrip.getX() + (float)((double)zeroStart * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+                const float hx2 = (float)sectionStrip.getX() + (float)((double)zeroEndExcl * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+                if (hx2 <= (float)sectionStrip.getX() || hx1 >= (float)sectionStrip.getRight())
+                    continue;
+
+                auto hPill = juce::Rectangle<float>(hx1, (float)sectionStrip.getY() + 0.5f, juce::jmax(10.0f, hx2 - hx1), 14.0f);
+                g.setColour(glowCol.withAlpha(0.36f));
+                g.fillRoundedRectangle(hPill, 3.0f);
+                g.setColour(glowCol.brighter(0.25f));
+                g.drawRoundedRectangle(hPill, 3.0f, 1.5f);
+
+                if ((int)idx < highlightedSectionNames.size() && highlightedSectionNames[(int)idx].isNotEmpty())
+                {
+                    g.setColour(juce::Colours::white);
+                    g.setFont(juce::Font(9.5f, juce::Font::bold));
+                    g.drawFittedText(highlightedSectionNames[(int)idx], hPill.toNearestInt().reduced(4, 0),
+                                     juce::Justification::centredLeft, 1);
+                }
+            }
         }
     }
 
@@ -3123,6 +3420,74 @@ void ArrangementView::paintOverChildren(juce::Graphics& g)
             g.setColour(rangeCol.withAlpha(0.45f));
             g.drawVerticalLine((int)rx1, (float)rulerBottom, (float)lanesBottom);
             g.drawVerticalLine((int)rx2, (float)rulerBottom, (float)lanesBottom);
+        }
+
+        // Slice 7 (#6 & Round-2 #4b): Translucent glowing section/track highlight bands for producer critique
+        // When highlightedTrackRoles is non-empty (e.g. Lead selected), draw ONLY over matching track lane Y-bounds.
+        // Span all tracks vertically ONLY when no specific track chip is selected.
+        if (!highlightedBarRanges.empty())
+        {
+            const juce::Colour glowAmber = AppColours::mpcAmber;
+            const juce::Colour glowCyan = AppColours::mpcAccent;
+            const bool filterTracks = !highlightedTrackRoles.isEmpty();
+
+            std::vector<juce::Rectangle<float>> matchedTrackBandYs;
+            if (filterTracks)
+            {
+                const int scrollY = lanesViewport.getViewPositionY();
+                for (int i = 0; i < trackLanes.size(); ++i)
+                {
+                    auto* header = trackList.getTrackHeader(i);
+                    const juce::String tName = header != nullptr ? header->getTrackName() : ("Track " + juce::String(i + 1));
+                    if (trackLanes[i]->isVisible() && doesTrackMatchHighlightedRoles(tName))
+                    {
+                        const auto lb = trackLanes[i]->getBounds();
+                        const float sy = (float)(rulerBottom + lb.getY() - scrollY);
+                        matchedTrackBandYs.emplace_back((float)gridArea.getX(), sy, (float)gridArea.getWidth(), (float)lb.getHeight());
+                    }
+                }
+            }
+
+            for (const auto& r : highlightedBarRanges)
+            {
+                const int zeroStart = (r.first >= 1) ? (r.first - 1) : juce::jmax(0, r.first);
+                const int zeroEndExcl = (r.first >= 1)
+                    ? juce::jmax(zeroStart + 1, r.second)
+                    : juce::jmax(zeroStart + 1, r.second);
+                const float hx1 = (float)gridArea.getX() + (float)((double)zeroStart * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+                const float hx2 = (float)gridArea.getX() + (float)((double)zeroEndExcl * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+                if (hx2 <= (float)gridArea.getX() || hx1 >= (float)gridArea.getRight())
+                    continue;
+
+                const float bandW = juce::jmax(4.0f, hx2 - hx1);
+
+                if (filterTracks)
+                {
+                    // Strictly highlight ONLY matching track lane Y-bounds (never bleed vertically onto other tracks)
+                    for (const auto& ty : matchedTrackBandYs)
+                    {
+                        juce::Rectangle<float> cell(hx1, ty.getY(), bandW, ty.getHeight());
+                        g.setColour(glowAmber.withAlpha(0.24f));
+                        g.fillRect(cell);
+                        g.setColour(glowCyan.withAlpha(0.14f));
+                        g.fillRect(cell.reduced(2.0f));
+                        g.setColour(glowAmber.brighter(0.3f).withAlpha(0.90f));
+                        g.drawRect(cell.reduced(0.5f), 1.8f);
+                    }
+                }
+                else
+                {
+                    // No specific track selected -> span all tracks vertically
+                    juce::Rectangle<float> band(hx1, (float)rulerBottom, bandW, (float)(lanesBottom - rulerBottom));
+                    g.setColour(glowAmber.withAlpha(0.14f));
+                    g.fillRect(band);
+                    g.setColour(glowAmber.withAlpha(0.08f));
+                    g.fillRect(band.expanded(3.0f, 0.0f));
+                    g.setColour(glowAmber.brighter(0.25f).withAlpha(0.82f));
+                    g.drawLine(hx1, (float)rulerBottom, hx1, (float)lanesBottom, 2.0f);
+                    g.drawLine(hx2, (float)rulerBottom, hx2, (float)lanesBottom, 2.0f);
+                }
+            }
         }
     }
     

@@ -486,7 +486,8 @@ void GenreSelector::loadDefaults()
         { "alternative_rock",      "Alternative Rock",      "rock",            "#EF5350",  92, 136, 116, 0.02f, false, "8th"          },
         { "ethio_jazz",            "Ethio-Jazz",            "ethiopian",       "#43A047",  88, 122, 105, 0.18f, false, "ride_brushed" },
         { "eskista",               "Eskista",               "ethiopian",       "#8BC34A", 110, 155, 132, 0.14f, false, "none"         },
-        { "g_funk",                "G-Funk",                "hiphop",          "#9C27B0",  86,  98,  92, 0.17f, false, "8th"          },
+        { "funk",                  "Funk",                  "funk",            "#FFB300", 104, 120, 112, 0.12f, false, "16th"         },
+        { "g_funk",                "G-Funk (West Coast)",   "hiphop",          "#9C27B0",  86,  98,  92, 0.17f, false, "8th"          },
         { "trap",                  "Trap",                  "hiphop",          "#FF1744", 130, 165, 142, 0.00f, true,  "16th"         },
         { "trap_soul",             "Trap Soul",             "hiphop",          "#E91E63",  74, 100,  84, 0.08f, false, "8th"          },
         { "boom_bap",              "Boom Bap",              "hiphop",          "#795548",  84, 100,  92, 0.14f, false, "8th"          },
@@ -535,6 +536,13 @@ void GenreSelector::loadDefaults()
 //==============================================================================
 juce::String GenreSelector::getSelectedGenreId() const
 {
+    return currentGenreId;
+}
+
+juce::String GenreSelector::getSelectedGenreDisplayName() const
+{
+    if (auto* tmpl = getSelectedGenre())
+        return tmpl->displayName;
     return currentGenreId;
 }
 
@@ -615,6 +623,32 @@ juce::String GenreSelector::getActiveGenreMixJson() const
     if (!genreMixActive)
         return {};
     return juce::JSON::toString(activeGenreMix.toVar(1), true);
+}
+
+juce::String GenreSelector::getActiveMixSummaryLabel() const
+{
+    if (!genreMixActive)
+        return {};
+    auto labelForId = [this](const juce::String& id) -> juce::String {
+        auto it = genres.find(id);
+        if (it != genres.end() && it->second.displayName.isNotEmpty())
+            return it->second.displayName;
+        return id;
+    };
+    juce::StringArray parts;
+    if (activeGenreMix.baseGenre.isNotEmpty())
+        parts.add(labelForId(activeGenreMix.baseGenre));
+    if (activeGenreMix.slots.rhythm.isNotEmpty())
+        parts.add(labelForId(activeGenreMix.slots.rhythm) + " rhythm");
+    if (activeGenreMix.slots.harmony.isNotEmpty())
+        parts.add(labelForId(activeGenreMix.slots.harmony) + " harmony");
+    if (activeGenreMix.slots.bass.isNotEmpty())
+        parts.add(labelForId(activeGenreMix.slots.bass) + " bass");
+    if (activeGenreMix.slots.lead.isNotEmpty())
+        parts.add(labelForId(activeGenreMix.slots.lead) + " lead");
+    if (parts.size() <= 1)
+        return parts.isEmpty() ? juce::String() : (parts[0] + " mix");
+    return parts.joinIntoString(" + ") + " mix";
 }
 
 void GenreSelector::setActiveGenreMix(const GenreMixRecipeSpec& recipe, bool notify)

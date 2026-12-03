@@ -284,6 +284,65 @@ juce::var AgentBridgeClient::buildListGenrePacksParams(bool includeAbstract)
     return juce::var(obj.get());
 }
 
+juce::var AgentBridgeClient::buildRepairHighlightedParams(const ProducerFeedbackPayload& critique,
+                                                          const juce::var& scorePlan,
+                                                          const juce::String& midiPath,
+                                                          const juce::String& providerId)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("schema_version", SCHEMA_VERSION);
+    obj->setProperty("genre_id", critique.genreId.isNotEmpty() ? critique.genreId : juce::String("unknown"));
+    obj->setProperty("session_id", critique.sessionId.isNotEmpty() ? critique.sessionId : juce::String("default"));
+    if (critique.binaryLabel == 1 || critique.binaryLabel == -1)
+        obj->setProperty("binary_label", critique.binaryLabel);
+    if (critique.signalType.isNotEmpty())
+        obj->setProperty("signal_type", critique.signalType);
+    if (critique.planHash.isNotEmpty())
+        obj->setProperty("plan_hash", critique.planHash);
+
+    obj->setProperty("opinion_markdown", critique.opinionMarkdown.trim().substring(0, 2000));
+
+    juce::Array<juce::var> secArr;
+    for (const auto& s : critique.highlightedSections)
+    {
+        const auto trimmed = s.trim();
+        if (trimmed.isNotEmpty())
+            secArr.add(trimmed);
+    }
+    obj->setProperty("highlighted_sections", secArr);
+
+    juce::Array<juce::var> rangeArr;
+    for (const auto& r : critique.highlightedBarRanges)
+    {
+        const int lo = juce::jmax(0, juce::jmin(r.first, r.second));
+        const int hi = juce::jmax(lo, juce::jmax(r.first, r.second));
+        juce::Array<juce::var> pairArr;
+        pairArr.add(lo);
+        pairArr.add(hi);
+        rangeArr.add(pairArr);
+    }
+    obj->setProperty("highlighted_bar_ranges", rangeArr);
+
+    juce::Array<juce::var> trackArr;
+    for (const auto& t : critique.highlightedTracks)
+    {
+        const auto trimmed = t.trim();
+        if (trimmed.isNotEmpty())
+            trackArr.add(trimmed);
+    }
+    obj->setProperty("highlighted_tracks", trackArr);
+
+    if (scorePlan.isObject())
+        obj->setProperty("score_plan", scorePlan);
+    if (midiPath.isNotEmpty())
+        obj->setProperty("midi_path", midiPath);
+    const juce::String effectiveProvider = providerId.isNotEmpty() ? providerId : critique.providerTag;
+    if (effectiveProvider.isNotEmpty())
+        obj->setProperty("provider_id", effectiveProvider);
+
+    return juce::var(obj.get());
+}
+
 std::vector<RsiProposalCardData> AgentBridgeClient::parseProposalsFromVar(const juce::var& payload)
 {
     std::vector<RsiProposalCardData> out;
@@ -469,6 +528,17 @@ juce::var AgentBridgeClient::listGenrePacks(bool includeAbstract,
 {
     return dispatchRpc(kMethodListGenrePacks,
                        buildListGenrePacksParams(includeAbstract),
+                       std::move(onResponse));
+}
+
+juce::var AgentBridgeClient::repairHighlightedSections(const ProducerFeedbackPayload& critique,
+                                                       const juce::var& scorePlan,
+                                                       const juce::String& midiPath,
+                                                       const juce::String& providerId,
+                                                       ResponseCallback onResponse)
+{
+    return dispatchRpc(kMethodRepairHighlighted,
+                       buildRepairHighlightedParams(critique, scorePlan, midiPath, providerId),
                        std::move(onResponse));
 }
 

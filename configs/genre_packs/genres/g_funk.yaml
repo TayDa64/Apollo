@@ -1,7 +1,7 @@
 schema_version: genre_pack_v1
 id: g_funk
 version: "1.0.0"
-display_name: West Coast G-Funk
+display_name: G-Funk (West Coast)
 extends: west_coast
 mixins: [pfunk_synth_lead]
 family: hiphop
@@ -21,6 +21,16 @@ rhythm:
       snare: 11.0
       clap: 9.0
       hihat: 4.0
+harmony:
+  grammar:
+    section_cycles:
+      intro: [["i7", "i7", "IV7", "i7"]]
+      verse: [["i7", "IV7", "i7", "bVII7"], ["i9", "iv7", "v7", "iv7"]]
+      pre_chorus: [["bVImaj7", "iv7", "bVII7", "V7"]]
+      chorus: [["i9", "bVImaj7", "iv7", "V7"], ["bVImaj7", "bVII7", "i9", "IV7"]]
+      bridge: [["iv9", "bVII7", "bIIImaj7", "V7"]]
+      solo: [["i9", "IV7", "bVII7", "V7"]]
+      outro: [["bVImaj7", "V7", "i9", "i9"]]
 roles:
   mandatory_roles: ["drums", "bass", "keys", "lead"]
   mandatory_instruments: ["kick", "snare", "synth_bass", "whine_lead", "rhodes"]

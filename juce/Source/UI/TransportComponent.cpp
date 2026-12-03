@@ -464,21 +464,14 @@ void TransportComponent::setupSliders()
     };
     addAndMakeVisible(testToneButton);
     
-    // Contextual Save / Save As button:
-    // - Untitled project: "Save As" / "Save As*" (left-click opens Save As)
-    // - Existing .mmg project: "Save" / "Save *" (left-click quick-saves)
-    // - Shift+click or right-click opens Save / Save As... / Export MIDI (.mid)... menu
+    // Save As / Export menu button:
+    // Left-click (and right-click) ALWAYS opens the Save / Export menu with:
+    // Save Project (.mmg)... | Export Master WAV... | Export Live Mix WAV... | Export MIDI (.mid)...
     saveButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     saveButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     saveButton.getProperties().set("fontSize", 12.0f);
     saveButton.onClick = [this] {
-        if (juce::ModifierKeys::getCurrentModifiers().isShiftDown())
-        {
-            showSaveOptionsMenu();
-            return;
-        }
-        const bool hasProjectFile = appState.getCurrentProjectFile().existsAsFile();
-        listeners.call(&Listener::transportSaveRequested, !hasProjectFile, false);
+        showSaveOptionsMenu();
     };
     saveButton.addMouseListener(this, false);
     addAndMakeVisible(saveButton);
@@ -559,6 +552,8 @@ void TransportComponent::setupLabels()
     addAndMakeVisible(durationDisplay);
     
     // Status label (shows playback status like "Ready", "Playing", "Loaded: file.mid")
+    statusLabel.setFont(juce::Font(11.5f));
+    statusLabel.setMinimumHorizontalScale(1.0f);
     statusLabel.setJustificationType(juce::Justification::centredLeft);
     setStatusText("Ready", AppColours::textSecondary);
     addAndMakeVisible(statusLabel);
@@ -575,9 +570,37 @@ void TransportComponent::setupLabels()
     connectionIndicator.setVisible(false);
 }
 
+juce::String TransportComponent::sanitizeStatusLine(const juce::String& raw, int maxChars)
+{
+    juce::String cleaned = raw.replaceCharacters("\r\n\t", "   ");
+    juce::String collapsed;
+    bool prevSpace = false;
+    for (int i = 0; i < cleaned.length(); ++i)
+    {
+        const auto ch = cleaned[i];
+        if (ch == ' ')
+        {
+            if (!prevSpace && collapsed.isNotEmpty())
+                collapsed << ' ';
+            prevSpace = true;
+        }
+        else
+        {
+            collapsed << ch;
+            prevSpace = false;
+        }
+    }
+    collapsed = collapsed.trim();
+    const int limit = juce::jmax(8, maxChars);
+    if (collapsed.length() > limit)
+        collapsed = collapsed.substring(0, limit - 3).trimEnd() + "...";
+    return collapsed;
+}
+
 void TransportComponent::setStatusText(const juce::String& text, juce::Colour colour)
 {
-    statusLabel.setText(text, juce::dontSendNotification);
+    const juce::String summary = sanitizeStatusLine(text, 48);
+    statusLabel.setText(summary, juce::dontSendNotification);
     statusLabel.setColour(juce::Label::textColourId, colour);
     statusLabel.setTooltip(buildStatusTooltip(text));
 }
@@ -927,13 +950,13 @@ void TransportComponent::updateSaveButtonState(bool force)
     if (hasProjectFile)
     {
         saveButton.setButtonText(dirty ? "Save *" : "Save");
-        saveButton.setTooltip("Save changes to " + appState.getCurrentProjectFile().getFileName()
-                              + " [Ctrl+S]. Shift+click or right-click for Save As / Export MIDI / Export Mix WAV.");
+        saveButton.setTooltip("Open Save / Export menu for " + appState.getCurrentProjectFile().getFileName()
+                              + " (Save Project (.mmg), Export Master WAV, Export Live Mix WAV, Export MIDI).");
     }
     else
     {
         saveButton.setButtonText(dirty ? "Save As*" : "Save As");
-        saveButton.setTooltip("Save As Apollo project (.mmg) or MIDI (.mid) [Ctrl+Shift+S]. Shift+click or right-click for Export Mix WAV menu.");
+        saveButton.setTooltip("Open Save / Export menu (Save Project (.mmg), Export Master WAV, Export Live Mix WAV, Export MIDI).");
     }
 
     saveButton.setColour(juce::TextButton::buttonColourId,
@@ -943,22 +966,52 @@ void TransportComponent::updateSaveButtonState(bool force)
     saveButton.repaint();
 }
 
-void TransportComponent::showSaveOptionsMenu()
+juce::PopupMenu TransportComponent::buildSaveOptionsMenu() const
 {
     const bool hasProjectFile = appState.getCurrentProjectFile().existsAsFile();
-    const bool canExportMix = audioEngine.hasPlayableContent();
+    const bool canExportMaster = audioEngine.hasAudioFileLoaded();
+    const bool canExportLiveMix = audioEngine.hasPlayableContent();
 
     juce::PopupMenu menu;
-    menu.addItem(1, "Save", hasProjectFile);
-    menu.addItem(2, "Save As...");
+    if (hasProjectFile)
+    {
+        menu.addItem(1, "Save Project (.mmg)", true);
+        menu.addItem(2, "Save Project As (.mmg)...");
+    }
+    else
+    {
+        menu.addItem(2, "Save Project (.mmg)...");
+    }
+    menu.addSeparator();
+    menu.addItem(4, "Export Master WAV...", canExportMaster);
+    menu.addItem(5, "Export Live Mix WAV...", canExportLiveMix);
     menu.addSeparator();
     menu.addItem(3, "Export MIDI (.mid)...");
-    menu.addItem(4, "Export Mix WAV (.wav)...", canExportMix);
+    return menu;
+}
+
+juce::StringArray TransportComponent::getSaveMenuLabels() const
+{
+    juce::StringArray labels;
+    const auto menu = buildSaveOptionsMenu();
+    juce::PopupMenu::MenuItemIterator it(menu);
+    while (it.next())
+    {
+        const auto& item = it.getItem();
+        if (!item.isSeparator && item.text.isNotEmpty())
+            labels.add(item.text);
+    }
+    return labels;
+}
+
+void TransportComponent::showSaveOptionsMenu()
+{
+    juce::PopupMenu menu = buildSaveOptionsMenu();
 
     juce::Component::SafePointer<TransportComponent> safeThis(this);
     menu.showMenuAsync(juce::PopupMenu::Options()
         .withTargetComponent(&saveButton)
-        .withMinimumWidth(185),
+        .withMinimumWidth(210),
         [safeThis](int result)
         {
             if (safeThis == nullptr || result <= 0)
@@ -970,7 +1023,19 @@ void TransportComponent::showSaveOptionsMenu()
             else if (result == 3)
                 safeThis->listeners.call(&Listener::transportSaveRequested, true, true);
             else if (result == 4)
-                safeThis->listeners.call(&Listener::transportExportMixWavRequested);
+            {
+                if (safeThis->onExportMasterWavRequested)
+                    safeThis->onExportMasterWavRequested();
+                else
+                    safeThis->listeners.call(&Listener::transportExportMixWavRequested);
+            }
+            else if (result == 5)
+            {
+                if (safeThis->onExportLiveMixWavRequested)
+                    safeThis->onExportLiveMixWavRequested();
+                else
+                    safeThis->listeners.call(&Listener::transportExportMixWavRequested);
+            }
         });
 }
 
@@ -1209,8 +1274,15 @@ void TransportComponent::onGenerationCompleted(const juce::File& outputFile)
 
 void TransportComponent::onGenerationError(const juce::String& error)
 {
-    juce::MessageManager::callAsync([this, error] {
+    if (juce::MessageManager::existsAndIsCurrentThread())
+    {
         setStatusText("Error: " + error, AppColours::error);
+        return;
+    }
+    juce::Component::SafePointer<TransportComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, error] {
+        if (safeThis != nullptr)
+            safeThis->setStatusText("Error: " + error, AppColours::error);
     });
 }
 

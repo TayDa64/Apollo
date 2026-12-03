@@ -83,6 +83,8 @@ struct GenreTemplate
             return juce::Colour(0xFFFF7043);
         if (fam == "rnb_soul" || fam == "rnb")
             return juce::Colour(0xFF7E57C2);
+        if (fam == "funk")
+            return juce::Colour(0xFFFFB300);
         if (fam == "jazz")
             return juce::Colour(0xFF1E88E5);
         if (fam == "electronic")
@@ -102,6 +104,8 @@ struct GenreTemplate
         t.displayName = json.getProperty("display_name", t.id).toString();
         if (t.displayName.isEmpty())
             t.displayName = t.id;
+        if (t.id == "g_funk" && t.displayName.equalsIgnoreCase("G-Funk"))
+            t.displayName = "G-Funk (West Coast)";
         t.family = json.getProperty("family", "").toString();
         t.source = json.getProperty("source", "builtin").toString();
 
@@ -188,6 +192,9 @@ public:
     
     /** Get the currently selected genre ID */
     juce::String getSelectedGenreId() const;
+
+    /** Get the display name of the currently selected genre */
+    juce::String getSelectedGenreDisplayName() const;
     
     /** Get the currently selected genre template */
     const GenreTemplate* getSelectedGenre() const;
@@ -218,6 +225,7 @@ public:
     bool hasActiveGenreMix() const { return genreMixActive; }
     const GenreMixRecipeSpec& getActiveGenreMix() const { return activeGenreMix; }
     juce::String getActiveGenreMixJson() const;
+    juce::String getActiveMixSummaryLabel() const;
     void setActiveGenreMix(const GenreMixRecipeSpec& recipe, bool notify = true);
     void clearGenreMix(bool notify = true);
     juce::String getMixButtonText() const { return mixButton.getButtonText(); }

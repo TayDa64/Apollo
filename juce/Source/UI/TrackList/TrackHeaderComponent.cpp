@@ -596,6 +596,38 @@ void TrackHeaderComponent::setAudioInput(int channelIndex, bool isStereo)
     rebuildInputCombo();
 }
 
+void TrackHeaderComponent::setMasterWavBypassed(bool bypassed)
+{
+    masterWavBypassed = bypassed;
+    if (masterWavBypassed)
+    {
+        volumeSlider.setAlpha(0.45f);
+        volumeSlider.setColour(juce::Slider::trackColourId, AppColours::textDisabled.withAlpha(0.55f));
+        volumeSlider.setColour(juce::Slider::thumbColourId, AppColours::textSecondary.withAlpha(0.65f));
+        volumeSlider.setTooltip("Track faders active in Live Mix mode - move any fader to switch to Live Mix");
+
+        panSlider.setAlpha(0.45f);
+        panSlider.setColour(juce::Slider::rotarySliderFillColourId, AppColours::textDisabled.withAlpha(0.55f));
+        panSlider.setColour(juce::Slider::thumbColourId, AppColours::textSecondary.withAlpha(0.65f));
+        panSlider.setTooltip("Track faders active in Live Mix mode - move any fader to switch to Live Mix");
+    }
+    else
+    {
+        volumeSlider.setAlpha(1.0f);
+        volumeSlider.setColour(juce::Slider::trackColourId, AppColours::primary);
+        volumeSlider.setColour(juce::Slider::thumbColourId, AppColours::primaryLight);
+        volumeSlider.setTooltip("Track Volume (double-click to reset)");
+
+        panSlider.setAlpha(1.0f);
+        panSlider.setColour(juce::Slider::rotarySliderFillColourId, AppColours::accent);
+        panSlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
+        panSlider.setTooltip("Track Pan L/R (double-click to center)");
+    }
+    volumeSlider.repaint();
+    panSlider.repaint();
+    repaint();
+}
+
 void TrackHeaderComponent::setInputChannelNamesProvider(std::function<juce::StringArray()> provider)
 {
     inputChannelNamesProvider = std::move(provider);
@@ -1792,6 +1824,7 @@ void TrackListComponent::setTrackCount(int count)
             header->setSharedInstrumentCatalog(sharedCatalog);
         if (inputChannelNamesProvider)
             header->setInputChannelNamesProvider(inputChannelNamesProvider);
+        header->setMasterWavBypassed(masterWavPlaybackMode);
     }
     
     updateLayout();
@@ -1862,6 +1895,7 @@ void TrackListComponent::addAudioTrack(bool stereoInput, const juce::String& nam
     header->addListener(this);
     if (inputChannelNamesProvider)
         header->setInputChannelNamesProvider(inputChannelNamesProvider);
+    header->setMasterWavBypassed(masterWavPlaybackMode);
     contentComponent.addAndMakeVisible(header);
     updateLayout();
     selectTrack(index);
@@ -1928,6 +1962,7 @@ void TrackListComponent::addTrack(TrackType type, const juce::String& name)
         header->setSharedInstrumentCatalog(sharedCatalog);
     if (inputChannelNamesProvider)
         header->setInputChannelNamesProvider(inputChannelNamesProvider);
+    header->setMasterWavBypassed(masterWavPlaybackMode);
     
     updateLayout();
     selectTrack(index);
@@ -2008,6 +2043,14 @@ void TrackListComponent::setAllTracksExpanded(bool shouldExpand)
     updateLayout();
     for (int i = 0; i < trackHeaders.size(); ++i)
         listeners.call(&Listener::trackExpandedChanged, i, shouldExpand);
+}
+
+void TrackListComponent::setMasterWavPlaybackMode(bool isMasterWav)
+{
+    masterWavPlaybackMode = isMasterWav;
+    for (auto* header : trackHeaders)
+        header->setMasterWavBypassed(isMasterWav);
+    repaint();
 }
 
 int TrackListComponent::getTrackHeightFor(int index) const

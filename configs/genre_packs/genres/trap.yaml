@@ -65,9 +65,13 @@ harmony:
     allow_modal_interchange: true
   grammar:
     section_cycles:
+      intro: [["i", "i", "bVI", "i"]]
       verse: [["i", "i", "bVI", "v"], ["i", "bVI", "bII", "V"]]
-      chorus: [["i", "bVI", "bVII", "i"], ["i", "i", "bII", "i"]]
+      pre_chorus: [["bVI", "iv", "bII", "V"]]
+      chorus: [["i", "bVI", "bVII", "i"], ["bVI", "bVII", "i", "bII"]]
       bridge: [["iv", "bVI", "bII", "V"]]
+      solo: [["i", "bVII", "bVI", "V"]]
+      outro: [["bVI", "V", "i", "i"]]
 roles:
   requires_drums: true
   bass_kick_mode: lock

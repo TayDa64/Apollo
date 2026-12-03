@@ -1843,6 +1843,661 @@ def dispatch_in_daw_repair(
     return dispatch
 
 
+# =============================================================================
+# 7. SLICE 7 CRITIQUE-GUIDED HIGHLIGHTED-SECTION TARGETED REPAIR
+# =============================================================================
+
+_SECTION_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "intro": ("intro", "opening", "start"),
+    "verse": ("verse", "v1", "v2"),
+    "pre_chorus": ("pre_chorus", "pre-chorus", "pre chorus", "prechorus", "build"),
+    "chorus": ("chorus", "hook", "refrain", "c1", "c2"),
+    "drop": ("drop",),
+    "bridge": ("bridge", "middle 8", "middle eight", "b-section"),
+    "breakdown": ("breakdown", "break", "solo"),
+    "outro": ("outro", "ending", "fade"),
+}
+
+_TRACK_ROLE_KEYWORDS: Dict[str, Tuple[str, ...]] = {
+    "drums": ("drum", "drums", "kit", "kick", "snare", "hihat", "hi-hat", "hat", "perc", "percussion", "kebero", "beat"),
+    "bass": ("bass", "bassline", "808", "sub", "low end", "low-end", "slap bass", "upright"),
+    "keys": ("key", "keys", "chord", "chords", "piano", "rhodes", "organ", "clav", "clavinet", "harmony", "guitar", "comp"),
+    "lead": ("lead", "melody", "hook", "solo", "synth lead", "whine", "sax", "horn", "brass", "flute", "washint", "vocal"),
+    "strings": ("string", "strings", "violin", "cello"),
+    "pad": ("pad", "pads", "atmosphere", "ambient", "texture"),
+    "fx": ("fx", "riser", "sweep", "impact"),
+}
+
+
+def _match_track_role_token(label: str) -> Optional[str]:
+    low = str(label or "").strip().lower()
+    if not low:
+        return None
+    if low in _VALID_TRACK_ROLES:
+        return low
+    for role, kws in _TRACK_ROLE_KEYWORDS.items():
+        if any(kw in low for kw in kws):
+            return role
+    return None
+
+
+def _normalize_highlighted_ranges(
+    raw_ranges: Optional[Sequence[Sequence[int]]],
+) -> List[Tuple[int, int]]:
+    out: List[Tuple[int, int]] = []
+    seen: Set[Tuple[int, int]] = set()
+    if not raw_ranges:
+        return out
+    for pair in raw_ranges:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        a_raw, b_raw = pair[0], pair[1]
+        if isinstance(a_raw, bool) or isinstance(b_raw, bool):
+            continue
+        try:
+            a, b = int(a_raw), int(b_raw)
+        except (TypeError, ValueError):
+            continue
+        if a < 0 or b < 0:
+            continue
+        if a > b:
+            a, b = b, a
+        # Convert 0-based [0, N) style to 1-based inclusive if a == 0
+        if a == 0:
+            a = 1
+            b = max(1, b)
+        key = (a, b)
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def _section_matches_highlight(sec: Mapping[str, Any], highlight_tokens: Sequence[str]) -> bool:
+    sec_name = str(sec.get("name") or "").strip().lower()
+    sec_type = str(sec.get("type") or "").strip().lower()
+    sec_norm = sec_name.replace("_", " ").replace("-", " ")
+    for raw_tok in highlight_tokens:
+        tok = str(raw_tok or "").strip().lower()
+        if not tok:
+            continue
+        tok_norm = tok.replace("_", " ").replace("-", " ")
+        if tok == sec_name or tok == sec_type or tok_norm == sec_norm:
+            return True
+        if tok_norm in sec_norm or (sec_norm and sec_norm in tok_norm):
+            return True
+        if tok_norm.replace(" ", "_") == sec_type:
+            return True
+        # Match solo against breakdown/bridge if producer highlights "Solo"
+        if "solo" in tok_norm and ("solo" in sec_norm or sec_type == "breakdown"):
+            return True
+    return False
+
+
+def _build_contrasting_section_chords(
+    section_type: str,
+    start_bar: int,
+    end_bar: int,
+    *,
+    key: str,
+    mode: str,
+    pack: Optional[GenrePackV1],
+    existing_chords: Sequence[str],
+) -> List[Dict[str, Any]]:
+    """Build contrasting chord_map entries strictly for ``[start_bar, end_bar]`` (1-based inclusive)."""
+    roman_cycles: List[List[str]] = []
+    if pack is not None and pack.harmony.grammar.section_cycles:
+        sec_key = section_type.strip().lower()
+        preferred_keys = [sec_key]
+        if sec_key == "breakdown":
+            preferred_keys.extend(["bridge", "solo", "chorus"])
+        elif sec_key == "bridge":
+            preferred_keys.extend(["pre_chorus", "chorus"])
+        elif sec_key == "chorus":
+            preferred_keys.extend(["pre_chorus", "bridge"])
+        else:
+            preferred_keys.extend(["bridge", "chorus", "verse"])
+        for k in preferred_keys:
+            cycles = pack.harmony.grammar.section_cycles.get(k)
+            if cycles:
+                for cyc in cycles:
+                    cleaned = [str(tok) for tok in cyc if str(tok).strip()]
+                    if cleaned:
+                        roman_cycles.append(cleaned)
+
+    # Built-in contrasting fallback progressions
+    if mode == "major":
+        roman_cycles.extend([
+            ["IVmaj7", "iii7", "vi7", "V7"],
+            ["ii7", "V7", "Imaj7", "vi7"],
+            ["vi7", "IVmaj7", "ii7", "V7"],
+        ])
+    else:
+        roman_cycles.extend([
+            ["iv7", "bVII7", "bIIImaj7", "V7"],
+            ["bVImaj7", "bVII7", "i7", "V7"],
+            ["ii7", "V7", "i7", "bVImaj7"],
+        ])
+
+    existing_tuple = tuple(c.strip() for c in existing_chords if c.strip())
+    chosen_symbols: List[str] = []
+    for cyc in roman_cycles:
+        syms = [_roman_to_chord_symbol(tok, key, mode) for tok in cyc]
+        if len(set(syms)) < 2:
+            continue
+        if tuple(syms[: len(existing_tuple)]) != existing_tuple:
+            chosen_symbols = syms
+            break
+    if not chosen_symbols:
+        fallback = roman_cycles[0]
+        chosen_symbols = [_roman_to_chord_symbol(tok, key, mode) for tok in fallback]
+        if len(chosen_symbols) >= 2:
+            chosen_symbols = chosen_symbols[1:] + chosen_symbols[:1]
+
+    span = max(1, end_bar - start_bar + 1)
+    step = 2 if span >= 4 else 1
+    out: List[Dict[str, Any]] = []
+    idx = 0
+    for bar in range(start_bar, end_bar + 1, step):
+        out.append({"bar": bar, "chord": chosen_symbols[idx % len(chosen_symbols)]})
+        idx += 1
+    return out
+
+
+def repair_highlighted_sections(
+    *,
+    genre_id: str = "",
+    opinion_markdown: str = "",
+    highlighted_sections: Optional[Sequence[str]] = None,
+    highlighted_bar_ranges: Optional[Sequence[Sequence[int]]] = None,
+    highlighted_tracks: Optional[Sequence[str]] = None,
+    score_plan: Optional[Union[Mapping[str, Any], ScorePlanV1]] = None,
+    midi_path: Optional[Union[str, Path]] = None,
+    settings_store: Optional[AgentSettingsStore] = None,
+    agency_mode: Union[AgencyMode, str] = AgencyMode.ONE_CLICK,
+    enabled_tool_ids: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Run targeted critique-guided repair scoped strictly to highlighted sections/bars/tracks.
+
+    Translates natural producer Markdown critiques (e.g. "higher chorus hook",
+    "simpler intro drums", "different bridge chords", "more bass pocket") into
+    concrete section/track mutations, validated allowlisted ``DawToolExecutor``
+    actions, and 0-based ``section_regenerator`` targets without touching
+    unhighlighted sections or tracks.
+    """
+    opinion_text = str(opinion_markdown or "").strip()
+    op_low = opinion_text.lower()
+    raw_sections = [str(s).strip() for s in (highlighted_sections or []) if str(s or "").strip()]
+    raw_ranges = _normalize_highlighted_ranges(highlighted_bar_ranges)
+    raw_tracks = [str(t).strip() for t in (highlighted_tracks or []) if str(t or "").strip()]
+
+    # Parse intent flags from natural critique text
+    want_higher = any(
+        kw in op_low
+        for kw in ("higher", "lift", "soar", "octave up", "brighter", "stand out", "bigger", "anthem", "peak", "catchier")
+    )
+    want_lower = any(
+        kw in op_low
+        for kw in ("lower", "deeper", "darker", "warmer", "octave down", "subbier")
+    )
+    want_simpler = any(
+        kw in op_low
+        for kw in ("simpler", "simple", "sparser", "sparse", "less busy", "strip", "cleaner", "minimal", "too busy", "reduce", "less ")
+    )
+    want_pocket = any(
+        kw in op_low
+        for kw in ("pocket", "groove", "punchier", "heavier", "busier", "denser", "more bass", "more drums", "more energy", "drive", "bounce", "funky", "tighter")
+    )
+    want_chords = any(
+        kw in op_low
+        for kw in ("chord", "chords", "harmony", "harmonic", "progression", "reharmon", "different bridge", "departure", "turnaround", "modulation")
+    )
+
+    # Infer section hints from opinion_markdown ONLY when no explicit section or bar range was highlighted
+    explicit_scope_given = bool(raw_sections or raw_ranges)
+    inferred_sections: List[str] = list(raw_sections)
+    if not explicit_scope_given and op_low:
+        for sec_type, kws in _SECTION_KEYWORDS.items():
+            if any(kw in op_low for kw in kws):
+                inferred_sections.append(sec_type)
+
+    # Infer track roles from highlighted_tracks or opinion_markdown
+    explicit_tracks_given = bool(raw_tracks)
+    target_roles: List[str] = []
+    for t_lbl in raw_tracks:
+        matched_r = _match_track_role_token(t_lbl)
+        if matched_r and matched_r not in target_roles:
+            target_roles.append(matched_r)
+    if not explicit_tracks_given and op_low:
+        for role_k, kws in _TRACK_ROLE_KEYWORDS.items():
+            if any(kw in op_low for kw in kws):
+                if role_k not in target_roles:
+                    target_roles.append(role_k)
+
+    # Resolve genre pack for harmonic & musical context
+    plan_dict: Optional[Dict[str, Any]] = None
+    if score_plan is not None:
+        if isinstance(score_plan, ScorePlanV1):
+            plan_dict = score_plan.to_schema_dict()
+        else:
+            plan_dict = ScorePlanV1.model_validate(dict(score_plan)).to_schema_dict()
+
+    eff_genre = str(
+        genre_id
+        or (plan_dict.get("genre") if isinstance(plan_dict, dict) else "")
+        or detect_genre_from_prompt(opinion_text)
+        or "pop"
+    ).strip() or "pop"
+    genre_pack = resolve_pack(eff_genre)
+
+    applied_changes: List[str] = []
+    raw_daw_actions: List[Dict[str, Any]] = []
+    regen_targets: List[Dict[str, Any]] = []
+    repaired_sections: List[str] = []
+    repaired_bar_ranges: List[List[int]] = []
+    repaired_tracks: List[str] = []
+    score_plan_patch: Dict[str, Any] = {}
+    validated_plan_out: Optional[Dict[str, Any]] = None
+    diag_out: Optional[Dict[str, Any]] = None
+
+    if plan_dict is not None:
+        candidate = copy.deepcopy(plan_dict)
+        sections = candidate.get("sections") or []
+        tracks = candidate.get("tracks") or []
+        key_str = str(candidate.get("key") or "C")
+        mode_str = str(candidate.get("mode") or "minor")
+
+        # Map each section to its 1-based inclusive [start_bar, end_bar]
+        section_spans: List[Tuple[int, int, int, Dict[str, Any]]] = []
+        cursor = 1
+        for idx, sec in enumerate(sections):
+            bars = max(1, int(sec.get("bars", 4) or 4))
+            section_spans.append((idx, cursor, cursor + bars - 1, sec))
+            cursor += bars
+        total_bars = max(1, cursor - 1)
+
+        # Resolve strictly targeted sections
+        targeted_spans: List[Tuple[int, int, int, Dict[str, Any]]] = []
+        for idx, s_start, s_end, sec in section_spans:
+            sec_match = bool(inferred_sections and _section_matches_highlight(sec, inferred_sections))
+            bar_match = any(
+                not (r_end < s_start or r_start > s_end)
+                for r_start, r_end in raw_ranges
+            )
+            if sec_match or bar_match:
+                targeted_spans.append((idx, s_start, s_end, sec))
+
+        # Fallback if neither sections nor bar ranges matched: pick highest-energy or first section
+        if not targeted_spans and section_spans:
+            best_span = max(
+                section_spans,
+                key=lambda item: float(item[3].get("energy") or item[3].get("tension") or 0.5),
+            )
+            targeted_spans = [best_span]
+
+        targeted_bar_set: Set[int] = set()
+        for _idx, s_start, s_end, sec in targeted_spans:
+            sec_name = str(sec.get("name") or sec.get("type") or "Section")
+            if sec_name not in repaired_sections:
+                repaired_sections.append(sec_name)
+            # Clip bar range to explicit highlighted_bar_ranges if provided & overlapping
+            eff_lo, eff_hi = s_start, s_end
+            if raw_ranges:
+                overlapping = [
+                    (max(s_start, r_lo), min(s_end, r_hi))
+                    for r_lo, r_hi in raw_ranges
+                    if not (r_hi < s_start or r_lo > s_end)
+                ]
+                if overlapping:
+                    eff_lo = min(a for a, _b in overlapping)
+                    eff_hi = max(b for _a, b in overlapping)
+            repaired_bar_ranges.append([eff_lo, eff_hi])
+            for b in range(eff_lo, eff_hi + 1):
+                targeted_bar_set.add(b)
+
+        # Resolve strictly targeted tracks
+        targeted_track_indices: List[int] = []
+        for t_idx, trk in enumerate(tracks):
+            t_role = str(trk.get("role") or "").strip().lower()
+            t_inst = str(trk.get("instrument") or "").strip().lower()
+            if explicit_tracks_given:
+                matched = any(
+                    (
+                        lbl.lower() == t_role
+                        or lbl.lower() == t_inst
+                        or lbl.lower() in t_inst
+                        or _match_track_role_token(lbl) == t_role
+                    )
+                    for lbl in raw_tracks
+                )
+                if matched:
+                    targeted_track_indices.append(t_idx)
+            elif target_roles:
+                if t_role in target_roles:
+                    targeted_track_indices.append(t_idx)
+
+        if not targeted_track_indices and not explicit_tracks_given and tracks:
+            # Default to lead/keys/drums based on intent
+            preferred_role = "keys" if want_chords else ("drums" if want_simpler else ("bass" if want_pocket else "lead"))
+            for t_idx, trk in enumerate(tracks):
+                if str(trk.get("role") or "").strip().lower() == preferred_role:
+                    targeted_track_indices.append(t_idx)
+                    break
+            if not targeted_track_indices:
+                targeted_track_indices = [0]
+
+        for t_idx in targeted_track_indices:
+            trk = tracks[t_idx]
+            t_lbl = str(trk.get("role") or trk.get("instrument") or f"track_{t_idx}")
+            if t_lbl not in repaired_tracks:
+                repaired_tracks.append(t_lbl)
+
+        # 1. Apply strictly scoped section energy/tension & tension_curve mutations
+        raw_tc = candidate.get("tension_curve")
+        tension_curve: List[float] = (
+            [float(x) for x in raw_tc]
+            if isinstance(raw_tc, list) and len(raw_tc) >= total_bars
+            else _build_dynamic_tension_curve(sections)
+        )
+        patched_sections_subset: List[Dict[str, Any]] = []
+        for sec_idx, s_start, s_end, sec in targeted_spans:
+            sec_name = str(sec.get("name") or sec.get("type") or "Section")
+            sec_type = str(sec.get("type") or "verse").strip().lower()
+            raw_energy = sec.get("energy")
+            raw_tension = sec.get("tension")
+            cur_energy = float(raw_energy) if isinstance(raw_energy, (int, float)) and not isinstance(raw_energy, bool) else 0.55
+            cur_tension = float(raw_tension) if isinstance(raw_tension, (int, float)) and not isinstance(raw_tension, bool) else 0.55
+            new_energy = cur_energy
+            new_tension = cur_tension
+
+            if want_simpler and not (want_higher or want_pocket):
+                new_energy = round(max(0.15, cur_energy - 0.14), 3)
+                new_tension = round(max(0.12, cur_tension - 0.12), 3)
+                applied_changes.append(
+                    f"Simplified {sec_name} (bars {s_start}-{s_end}): energy {cur_energy:.2f} -> {new_energy:.2f}, tension {cur_tension:.2f} -> {new_tension:.2f}"
+                )
+            elif want_higher or want_pocket or sec_type in ("chorus", "drop"):
+                new_energy = round(min(0.98, max(cur_energy + 0.12, 0.78)), 3)
+                new_tension = round(min(0.98, max(cur_tension + 0.12, 0.76)), 3)
+                if new_energy == cur_energy:
+                    new_energy = round(max(0.15, cur_energy - 0.08), 3)
+                applied_changes.append(
+                    f"Lifted {sec_name} (bars {s_start}-{s_end}): energy {cur_energy:.2f} -> {new_energy:.2f}, tension {cur_tension:.2f} -> {new_tension:.2f}"
+                )
+            elif want_lower:
+                new_energy = round(max(0.18, cur_energy - 0.10), 3)
+                new_tension = round(max(0.15, cur_tension - 0.08), 3)
+                applied_changes.append(
+                    f"Deepened {sec_name} (bars {s_start}-{s_end}): energy {cur_energy:.2f} -> {new_energy:.2f}"
+                )
+            else:
+                # Subtle contrast shift so targeted section visibly evolves
+                delta_e = 0.10 if cur_energy < 0.80 else -0.10
+                new_energy = round(max(0.15, min(0.98, cur_energy + delta_e)), 3)
+                new_tension = round(max(0.12, min(0.98, cur_tension + delta_e)), 3)
+                applied_changes.append(
+                    f"Refined {sec_name} contrast (bars {s_start}-{s_end}): energy {cur_energy:.2f} -> {new_energy:.2f}"
+                )
+
+            sec["energy"] = new_energy
+            sec["tension"] = new_tension
+            patched_sections_subset.append(dict(sec))
+
+            # Update tension_curve strictly within targeted bars
+            span_len = max(1, s_end - s_start + 1)
+            for b in range(s_start, s_end + 1):
+                if b in targeted_bar_set and 1 <= b <= len(tension_curve):
+                    frac = (b - s_start) / float(max(1, span_len - 1)) if span_len > 1 else 0.5
+                    val = round(max(0.05, min(0.98, new_tension + (frac - 0.5) * 0.10)), 3)
+                    tension_curve[b - 1] = val
+
+            # 2. Apply strictly scoped chord_map reharmonization when chords/harmony/bridge departure requested
+            if want_chords or sec_type == "bridge":
+                existing_cm = [dict(c) for c in (candidate.get("chord_map") or []) if isinstance(c, dict)]
+                outside_cm = [c for c in existing_cm if not (s_start <= int(c.get("bar", 0) or 0) <= s_end)]
+                inside_chords = [str(c.get("chord") or "") for c in existing_cm if s_start <= int(c.get("bar", 0) or 0) <= s_end]
+                new_sec_cm = _build_contrasting_section_chords(
+                    sec_type,
+                    s_start,
+                    s_end,
+                    key=key_str,
+                    mode=mode_str,
+                    pack=genre_pack,
+                    existing_chords=inside_chords,
+                )
+                merged_cm = sorted(outside_cm + new_sec_cm, key=lambda item: int(item["bar"]))
+                candidate["chord_map"] = merged_cm
+                chord_preview = " -> ".join(c["chord"] for c in new_sec_cm[:4])
+                applied_changes.append(
+                    f"Reharmonized {sec_name} (bars {s_start}-{s_end}) chords: {chord_preview}"
+                )
+
+        candidate["tension_curve"] = tension_curve
+
+        # 3. Apply strictly scoped track mutations ONLY on targeted_track_indices
+        patched_tracks_subset: List[Dict[str, Any]] = []
+        for t_idx in targeted_track_indices:
+            trk = tracks[t_idx]
+            t_role = str(trk.get("role") or "").strip().lower()
+            t_inst = str(trk.get("instrument") or t_role).strip()
+            raw_density = trk.get("density")
+            old_density = float(raw_density) if isinstance(raw_density, (int, float)) and not isinstance(raw_density, bool) else 0.65
+            old_oct = trk.get("octave")
+
+            if want_higher and t_role in ("lead", "keys", "strings", "pad"):
+                base_oct = int(old_oct) if isinstance(old_oct, int) else (_ROLE_DEFAULT_OCTAVE.get(t_role) or 4)
+                new_oct = min(6, base_oct + 1)
+                new_density = round(min(0.92, max(old_density + 0.12, 0.72)), 3)
+                trk["octave"] = new_oct
+                trk["density"] = new_density
+                trk["pattern_hint"] = "lifted_highlighted_hook"
+                applied_changes.append(
+                    f"Raised {t_role} ({t_inst}) octave {base_oct} -> {new_oct} and density {old_density:.2f} -> {new_density:.2f}"
+                )
+                raw_daw_actions.append({
+                    "tool_name": "transpose_track_notes",
+                    "params": {"track": t_inst, "semitones": 12},
+                    "summary": f"Raise {t_inst} +12 st for lifted hook in {', '.join(repaired_sections[:2])}",
+                })
+                raw_daw_actions.append({
+                    "tool_name": "scale_track_velocity",
+                    "params": {"track": t_inst, "factor": 1.12},
+                    "summary": f"Boost {t_inst} presence (+12%) in highlighted section(s)",
+                })
+            elif want_lower and t_role in ("lead", "keys", "bass", "strings", "pad"):
+                base_oct = int(old_oct) if isinstance(old_oct, int) else (_ROLE_DEFAULT_OCTAVE.get(t_role) or 3)
+                new_oct = max(2, base_oct - 1)
+                trk["octave"] = new_oct
+                trk["pattern_hint"] = "warm_lower_register"
+                applied_changes.append(f"Lowered {t_role} ({t_inst}) octave {base_oct} -> {new_oct}")
+                raw_daw_actions.append({
+                    "tool_name": "transpose_track_notes",
+                    "params": {"track": t_inst, "semitones": -12},
+                    "summary": f"Lower {t_inst} -12 st for warmer register",
+                })
+            elif want_simpler and (t_role in ("drums", "keys", "lead", "pad", "strings") or not want_pocket):
+                new_density = round(max(0.18, min(old_density - 0.18, old_density * 0.68)), 3)
+                trk["density"] = new_density
+                trk["pattern_hint"] = "sparse_clean_groove"
+                applied_changes.append(
+                    f"Simplified {t_role} ({t_inst}) density {old_density:.2f} -> {new_density:.2f}"
+                )
+                raw_daw_actions.append({
+                    "tool_name": "scale_track_velocity",
+                    "params": {"track": t_inst, "factor": 0.80},
+                    "summary": f"Soften {t_inst} velocity (80%) for cleaner highlighted section",
+                })
+                raw_daw_actions.append({
+                    "tool_name": "quantize_track_notes",
+                    "params": {"track": t_inst, "grid_beats": 0.5, "strength": 0.80},
+                    "summary": f"Simplify & tighten {t_inst} rhythmic grid",
+                })
+            elif want_pocket or t_role in ("bass", "drums"):
+                new_density = round(min(0.92, max(old_density + 0.14, 0.70)), 3)
+                trk["density"] = new_density
+                trk["pattern_hint"] = "locked_syncopated_pocket"
+                applied_changes.append(
+                    f"Tightened {t_role} ({t_inst}) pocket: density {old_density:.2f} -> {new_density:.2f}"
+                )
+                raw_daw_actions.append({
+                    "tool_name": "scale_track_velocity",
+                    "params": {"track": t_inst, "factor": 1.14},
+                    "summary": f"Boost {t_inst} pocket punch (+14%)",
+                })
+                raw_daw_actions.append({
+                    "tool_name": "set_track_volume",
+                    "params": {"track": t_inst, "delta_db": 2.0},
+                    "summary": f"Lift {t_inst} +2.0 dB in mix pocket",
+                })
+            else:
+                new_density = round(min(0.92, old_density + 0.10) if old_density < 0.78 else max(0.25, old_density - 0.12), 3)
+                trk["density"] = new_density
+                trk["pattern_hint"] = "critique_refined_phrasing"
+                applied_changes.append(
+                    f"Refined {t_role} ({t_inst}) phrasing: density {old_density:.2f} -> {new_density:.2f}"
+                )
+                raw_daw_actions.append({
+                    "tool_name": "scale_track_velocity",
+                    "params": {"track": t_inst, "factor": 1.08},
+                    "summary": f"Refine {t_inst} expression in highlighted section(s)",
+                })
+            patched_tracks_subset.append(dict(trk))
+
+        # Validate mutated ScorePlanV1 strictly against frozen schema
+        validated_model = ScorePlanV1.model_validate(candidate)
+        validated_plan_out = validated_model.to_schema_dict()
+
+        # Re-evaluate VerifierDiagnosticV1 on the repaired plan
+        _score, diags = evaluate_with_diagnostics(
+            validated_plan_out,
+            midi_path=midi_path,
+            genre=eff_genre,
+        )
+        diag_out = diags[0].to_schema_dict()
+
+        score_plan_patch = {
+            "sections": patched_sections_subset,
+            "tracks": patched_tracks_subset,
+            "chord_map": [
+                c for c in (validated_plan_out.get("chord_map") or [])
+                if int(c.get("bar", 0) or 0) in targeted_bar_set
+            ],
+            "tension_curve": list(validated_plan_out.get("tension_curve") or []),
+        }
+
+        # Build 0-based [start_bar, end_bar) section_regenerator targets strictly for highlighted sections
+        regen_track_names = [
+            str(tracks[i].get("role") or tracks[i].get("instrument") or "")
+            for i in targeted_track_indices
+            if str(tracks[i].get("role") or tracks[i].get("instrument") or "").strip()
+        ]
+        for (_sec_idx, s_start, s_end, sec), br in zip(targeted_spans, repaired_bar_ranges):
+            regen_targets.append({
+                "start_bar": max(0, int(br[0]) - 1),
+                "end_bar": max(int(br[0]), int(br[1])),
+                "target_tracks": list(regen_track_names),
+                "section": str(sec.get("name") or sec.get("type") or "Section"),
+                "reason": opinion_text[:140] if opinion_text else f"Targeted repair for {sec.get('name') or sec.get('type')}",
+            })
+    else:
+        # No score_plan supplied (e.g. direct JUCE session highlight critique): still emit concrete targeted DAW actions & regen targets
+        repaired_sections = list(inferred_sections) if inferred_sections else ["Highlighted Section"]
+        repaired_bar_ranges = [[a, b] for a, b in raw_ranges]
+        repaired_tracks = list(raw_tracks) if raw_tracks else (list(target_roles) if target_roles else ["lead"])
+
+        for trk_lbl in repaired_tracks[:4]:
+            role_guess = _match_track_role_token(trk_lbl) or "lead"
+            if want_higher and role_guess in ("lead", "keys", "strings", "pad"):
+                raw_daw_actions.append({
+                    "tool_name": "transpose_track_notes",
+                    "params": {"track": trk_lbl, "semitones": 12},
+                    "summary": f"Raise {trk_lbl} +12 st for lifted hook",
+                })
+                applied_changes.append(f"Queued +12 st melodic lift on {trk_lbl} for {', '.join(repaired_sections[:3])}")
+            elif want_lower:
+                raw_daw_actions.append({
+                    "tool_name": "transpose_track_notes",
+                    "params": {"track": trk_lbl, "semitones": -12},
+                    "summary": f"Lower {trk_lbl} -12 st for deeper register",
+                })
+                applied_changes.append(f"Queued -12 st register drop on {trk_lbl} for {', '.join(repaired_sections[:3])}")
+            elif want_simpler:
+                raw_daw_actions.append({
+                    "tool_name": "scale_track_velocity",
+                    "params": {"track": trk_lbl, "factor": 0.80},
+                    "summary": f"Simplify & soften {trk_lbl} velocity (80%)",
+                })
+                raw_daw_actions.append({
+                    "tool_name": "quantize_track_notes",
+                    "params": {"track": trk_lbl, "grid_beats": 0.5, "strength": 0.80},
+                    "summary": f"Tighten {trk_lbl} rhythmic grid",
+                })
+                applied_changes.append(f"Simplified {trk_lbl} dynamics & grid for {', '.join(repaired_sections[:3])}")
+            elif want_pocket or role_guess in ("bass", "drums"):
+                raw_daw_actions.append({
+                    "tool_name": "scale_track_velocity",
+                    "params": {"track": trk_lbl, "factor": 1.14},
+                    "summary": f"Boost {trk_lbl} pocket punch (+14%)",
+                })
+                raw_daw_actions.append({
+                    "tool_name": "set_track_volume",
+                    "params": {"track": trk_lbl, "delta_db": 2.0},
+                    "summary": f"Lift {trk_lbl} +2.0 dB in mix pocket",
+                })
+                applied_changes.append(f"Boosted {trk_lbl} pocket & level for {', '.join(repaired_sections[:3])}")
+            else:
+                raw_daw_actions.append({
+                    "tool_name": "scale_track_velocity",
+                    "params": {"track": trk_lbl, "factor": 1.10},
+                    "summary": f"Refine {trk_lbl} presence in highlighted section(s)",
+                })
+                applied_changes.append(f"Refined {trk_lbl} phrasing for {', '.join(repaired_sections[:3])}")
+
+        for idx_r, (a, b) in enumerate(raw_ranges):
+            sec_lbl = repaired_sections[idx_r] if idx_r < len(repaired_sections) else repaired_sections[0]
+            regen_targets.append({
+                "start_bar": max(0, a - 1),
+                "end_bar": max(a, b),
+                "target_tracks": list(repaired_tracks),
+                "section": sec_lbl,
+                "reason": opinion_text[:140] if opinion_text else f"Targeted repair for {sec_lbl}",
+            })
+        score_plan_patch = {
+            "sections": [{"name": s} for s in repaired_sections],
+            "tracks": [{"role": _match_track_role_token(t) or "lead", "instrument": t} for t in repaired_tracks],
+        }
+
+    # Strictly validate all DAW actions through DawToolExecutor validator (<= 16 actions)
+    valid_daw_actions, _activities = validate_daw_actions(
+        raw_daw_actions[:MAX_DAW_ACTIONS_PER_TURN],
+        settings_store=settings_store,
+        agency_mode=agency_mode,
+        enabled_tool_ids=enabled_tool_ids,
+    )
+
+    summary = (
+        f"Targeted repair applied {len(applied_changes)} change(s) to "
+        f"{', '.join(repaired_sections[:4]) or 'selection'}"
+        + (f" (tracks: {', '.join(repaired_tracks[:4])})" if repaired_tracks else "")
+        + "."
+    )
+
+    return {
+        "repaired": bool(applied_changes or valid_daw_actions or regen_targets),
+        "genre_id": eff_genre,
+        "repaired_sections": repaired_sections,
+        "repaired_bar_ranges": repaired_bar_ranges,
+        "repaired_tracks": repaired_tracks,
+        "applied_changes": applied_changes,
+        "daw_actions": valid_daw_actions,
+        "regeneration_targets": regen_targets,
+        "score_plan_patch": score_plan_patch,
+        "score_plan": validated_plan_out,
+        "diagnostic": diag_out,
+        "summary": summary,
+    }
+
+
 __all__ = [
     "ProviderKindLiteral",
     "RsiFastLoopConfig",
@@ -1857,4 +2512,5 @@ __all__ = [
     "RsiFastLoopEngine",
     "build_in_daw_repair_dispatch",
     "dispatch_in_daw_repair",
+    "repair_highlighted_sections",
 ]

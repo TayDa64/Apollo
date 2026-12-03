@@ -236,6 +236,7 @@ class MidiMirFeatures:
     time_signature: Tuple[int, int]
     critic_features: CriticFeatures
     fingerprint: Set[str] = field(default_factory=set)
+    section_contrast: Optional[float] = None
 
 
 # =============================================================================
@@ -1026,6 +1027,259 @@ def compute_batch_novelty_penalty(
     return round(max(0.0, max_j - float(threshold)), 6)
 
 
+def _normalize_section_bar_ranges(
+    section_bar_ranges: Sequence[Any],
+) -> List[Tuple[Optional[str], int, int]]:
+    """Normalize section bar ranges into 0-based half-open ``(label, start_bar0, end_bar0)``."""
+    raw: List[Tuple[Optional[str], int, int]] = []
+    cursor_1based = 1
+    for item in section_bar_ranges:
+        label: Optional[str] = None
+        if isinstance(item, Mapping):
+            label = str(item.get("type") or item.get("name") or "").strip().lower() or None
+            if "start_bar" in item and "end_bar" in item:
+                a = int(item["start_bar"])
+                b = int(item["end_bar"])
+            elif "bars" in item:
+                nb = max(1, int(item["bars"]))
+                a = cursor_1based
+                b = cursor_1based + nb - 1
+                cursor_1based = b + 1
+            else:
+                continue
+            raw.append((label, a, b))
+        elif isinstance(item, (tuple, list)):
+            if len(item) >= 3 and isinstance(item[0], str):
+                label = item[0].strip().lower() or None
+                raw.append((label, int(item[1]), int(item[2])))
+            elif len(item) >= 2:
+                raw.append((None, int(item[0]), int(item[1])))
+
+    if not raw:
+        return []
+
+    min_start = min(a for _, a, _ in raw)
+    is_half_open = len(raw) >= 2 and any(raw[i][2] == raw[i + 1][1] for i in range(len(raw) - 1))
+    out: List[Tuple[Optional[str], int, int]] = []
+    for label, a, b in raw:
+        if min_start == 0:
+            s0 = max(0, a)
+            e0 = max(s0 + 1, b if is_half_open else (b + 1))
+        else:
+            s0 = max(0, a - 1)
+            e0 = max(s0 + 1, (b - 1) if is_half_open else b)
+        out.append((label, s0, e0))
+    return out
+
+
+def compute_section_contrast(
+    mid: Union[str, Path, Any],
+    section_bar_ranges: Sequence[Any],
+    *,
+    time_signature: Optional[Tuple[int, int]] = None,
+    ticks_per_beat: int = 480,
+) -> float:
+    """Compute pure-Python Section Contrast ``SEC_CONTRAST`` in ``[0.0, 1.0]``.
+
+    Measures inter-section contrast across distinct musical sections (e.g. Verse vs
+    Chorus vs Bridge) along three orthogonal axes:
+    1. **Pitch register & distribution** (mean melodic/upper-voice register shift +
+       12-bin pitch-class histogram total-variation distance).
+    2. **Rhythmic onset profile** (normalized L1 difference between per-bar ``Q``-step
+       melodic and drum onset probability vectors).
+    3. **Note density & dynamics** (relative notes-per-bar difference + mean velocity delta).
+
+    Copied/identical loops across sections score near ``0.0``; genuinely evolving
+    multi-section arrangements score high (typically ``0.45..0.90``).
+    """
+    normalized_ranges = _normalize_section_bar_ranges(section_bar_ranges)
+    if len(normalized_ranges) < 2:
+        return 0.0
+
+    eff_ts = time_signature
+    if isinstance(mid, (list, tuple)):
+        tpb = max(1, int(ticks_per_beat))
+        events: List[Tuple[int, int, int, int, int, str]] = []
+        for item in mid:
+            if isinstance(item, (tuple, list)) and len(item) >= 6:
+                events.append((int(item[0]), int(item[1]), int(item[2]), int(item[3]), int(item[4]), str(item[5])))
+            elif isinstance(item, (tuple, list)) and len(item) >= 4:
+                events.append((int(item[0]), int(item[1]), int(item[2]), int(item[3]), 0, ""))
+        if eff_ts is None:
+            eff_ts = (4, 4)
+    else:
+        import mido
+
+        midi_obj = mid if isinstance(mid, mido.MidiFile) else mido.MidiFile(str(mid))
+        if eff_ts is None:
+            eff_ts = (4, 4)
+            for tr in midi_obj.tracks:
+                found_ts = False
+                for msg in tr:
+                    if getattr(msg, "is_meta", False) and getattr(msg, "type", "") == "time_signature":
+                        eff_ts = (
+                            max(1, int(getattr(msg, "numerator", 4))),
+                            max(1, int(getattr(msg, "denominator", 4))),
+                        )
+                        found_ts = True
+                        break
+                if found_ts:
+                    break
+        tpb, events = _iter_note_events(midi_obj)
+
+    if not events:
+        return 0.0
+
+    tpbar = _ticks_per_bar(tpb, eff_ts)
+    q = _steps_per_bar(eff_ts)
+    step_ticks = float(tpbar) / float(q)
+
+    @dataclass
+    class _SectionStats:
+        label: Optional[str]
+        bars: int
+        total_notes: int
+        mel_count: int
+        drum_count: int
+        mean_pitch: float
+        upper_mean_pitch: float
+        pc_hist: List[float]
+        mel_onset_vec: List[float]
+        drum_onset_vec: List[float]
+        density_per_bar: float
+        mean_vel: float
+
+    sec_stats: List[_SectionStats] = []
+    for label, s0, e0 in normalized_ranges:
+        n_bars = max(1, e0 - s0)
+        start_tick = s0 * tpbar
+        end_tick = e0 * tpbar
+
+        mel_pitches: List[int] = []
+        upper_pitches: List[int] = []
+        vels: List[int] = []
+        pc_counts = [0] * 12
+        mel_bar_steps: Dict[int, Set[int]] = defaultdict(set)
+        drum_bar_steps: Dict[int, Set[int]] = defaultdict(set)
+        mel_count = 0
+        drum_count = 0
+
+        for st, _dur, pitch, vel, ch, _name in events:
+            if vel <= 0 or st < start_tick or st >= end_tick:
+                continue
+            bar_rel = (st - start_tick) // tpbar
+            if bar_rel < 0 or bar_rel >= n_bars:
+                continue
+            step = int(round(((st - start_tick) - bar_rel * tpbar) / step_ticks)) % q
+            vels.append(vel)
+            if ch == 9:
+                drum_count += 1
+                drum_bar_steps[bar_rel].add(step)
+            else:
+                mel_count += 1
+                mel_pitches.append(pitch)
+                if pitch >= 56:
+                    upper_pitches.append(pitch)
+                pc_counts[pitch % 12] += 1
+                mel_bar_steps[bar_rel].add(step)
+
+        total_notes = mel_count + drum_count
+        if total_notes == 0:
+            continue
+
+        mean_pitch = sum(mel_pitches) / float(len(mel_pitches)) if mel_pitches else 0.0
+        upper_mean = (
+            sum(upper_pitches) / float(len(upper_pitches))
+            if upper_pitches
+            else mean_pitch
+        )
+        pc_total = float(sum(pc_counts))
+        pc_hist = [c / pc_total for c in pc_counts] if pc_total > 0.0 else [0.0] * 12
+
+        mel_vec = [0.0] * q
+        for steps in mel_bar_steps.values():
+            for st_idx in steps:
+                mel_vec[st_idx] += 1.0 / float(n_bars)
+
+        drum_vec = [0.0] * q
+        for steps in drum_bar_steps.values():
+            for st_idx in steps:
+                drum_vec[st_idx] += 1.0 / float(n_bars)
+
+        sec_stats.append(
+            _SectionStats(
+                label=label,
+                bars=n_bars,
+                total_notes=total_notes,
+                mel_count=mel_count,
+                drum_count=drum_count,
+                mean_pitch=mean_pitch,
+                upper_mean_pitch=upper_mean,
+                pc_hist=pc_hist,
+                mel_onset_vec=mel_vec,
+                drum_onset_vec=drum_vec,
+                density_per_bar=total_notes / float(n_bars),
+                mean_vel=sum(vels) / float(len(vels)),
+            )
+        )
+
+    if len(sec_stats) < 2:
+        return 0.0
+
+    pair_indices: List[Tuple[int, int]] = []
+    has_distinct_labels = len({s.label for s in sec_stats if s.label}) >= 2
+    for i in range(len(sec_stats)):
+        for j in range(i + 1, len(sec_stats)):
+            if has_distinct_labels and sec_stats[i].label == sec_stats[j].label:
+                continue
+            pair_indices.append((i, j))
+
+    if not pair_indices:
+        pair_indices = [
+            (i, j) for i in range(len(sec_stats)) for j in range(i + 1, len(sec_stats))
+        ]
+
+    pair_scores: List[float] = []
+    for i, j in pair_indices:
+        si = sec_stats[i]
+        sj = sec_stats[j]
+
+        if si.mel_count > 0 and sj.mel_count > 0:
+            reg_all = abs(si.mean_pitch - sj.mean_pitch) / 6.0
+            reg_upper = abs(si.upper_mean_pitch - sj.upper_mean_pitch) / 6.0
+            reg_contrast = min(1.0, max(reg_all, reg_upper))
+            pc_tvd = 0.5 * sum(abs(a - b) for a, b in zip(si.pc_hist, sj.pc_hist))
+            pitch_contrast = min(1.0, 0.55 * reg_contrast + 0.85 * pc_tvd)
+        elif (si.mel_count > 0) != (sj.mel_count > 0):
+            pitch_contrast = 1.0
+        else:
+            pitch_contrast = 0.0
+
+        mel_rhythm_diff = (
+            sum(abs(a - b) for a, b in zip(si.mel_onset_vec, sj.mel_onset_vec)) / float(q)
+        )
+        drum_rhythm_diff = (
+            sum(abs(a - b) for a, b in zip(si.drum_onset_vec, sj.drum_onset_vec)) / float(q)
+        )
+        if si.drum_count > 0 or sj.drum_count > 0:
+            raw_rhythm = 0.55 * mel_rhythm_diff + 0.45 * drum_rhythm_diff
+        else:
+            raw_rhythm = mel_rhythm_diff
+        rhythm_contrast = min(1.0, raw_rhythm * 2.5)
+
+        max_dens = max(si.density_per_bar, sj.density_per_bar, 1.0)
+        dens_diff = abs(si.density_per_bar - sj.density_per_bar) / max_dens
+        vel_diff = min(1.0, abs(si.mean_vel - sj.mean_vel) / 24.0)
+        density_contrast = min(1.0, 0.70 * dens_diff + 0.30 * vel_diff)
+
+        pair_score = 0.44 * pitch_contrast + 0.34 * rhythm_contrast + 0.22 * density_contrast
+        pair_scores.append(max(0.0, min(1.0, pair_score)))
+
+    if not pair_scores:
+        return 0.0
+    return round(max(0.0, min(1.0, sum(pair_scores) / float(len(pair_scores)))), 6)
+
+
 # =============================================================================
 # UNIFIED MIDI MIR EXTRACTOR
 # =============================================================================
@@ -1042,6 +1296,7 @@ def extract_mir_features_from_midi(
     exclude_bars: Optional[Iterable[int]] = None,
     exemplar_grid: Optional[Union[str, Sequence[int]]] = None,
     tau_genre: float = 0.50,
+    section_bar_ranges: Optional[Sequence[Any]] = None,
 ) -> MidiMirFeatures:
     """Extract all Slice 4 pure-Python MIR & critic features in a single pass."""
     ticks_per_beat, events = _iter_note_events(midi_path)
@@ -1109,6 +1364,14 @@ def extract_mir_features_from_midi(
     fp = extract_midi_fingerprint(
         melodic, ticks_per_beat=ticks_per_beat, time_signature=time_signature
     )
+    sec_contrast: Optional[float] = None
+    if section_bar_ranges and len(section_bar_ranges) >= 2:
+        sec_contrast = compute_section_contrast(
+            events,
+            section_bar_ranges,
+            time_signature=time_signature,
+            ticks_per_beat=ticks_per_beat,
+        )
 
     return MidiMirFeatures(
         scale_consistency=sc,
@@ -1129,4 +1392,5 @@ def extract_mir_features_from_midi(
         time_signature=time_signature,
         critic_features=critic_features,
         fingerprint=fp,
+        section_contrast=sec_contrast,
     )

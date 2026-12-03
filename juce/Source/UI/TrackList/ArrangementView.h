@@ -16,6 +16,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "TrackHeaderComponent.h"
+#include "../Agent/AgentTypes.h"
 #include "../Visualization/PianoRollComponent.h"
 #include "../TimelineComponent.h"
 #include "../../Audio/AudioEngine.h"
@@ -275,6 +276,31 @@ public:
     int getFocusedTrack() const { return focusedTrackIndex; }
     bool hasFocusedTrack() const { return focusedTrackIndex >= 0; }
     void clearFocusedTrack() { setFocusedTrack(-1); }
+
+    //==============================================================================
+    // Slice 7 (#7a & #6): Master WAV / Live Mix fader UX & Glowing Section Highlights
+    void setMasterWavPlaybackMode(bool isMasterWav);
+    bool isMasterWavPlaybackMode() const noexcept { return masterWavPlaybackMode; }
+    int getMixModeButtonWidth() const { return mixModeButton.getWidth(); }
+    std::function<void(bool isLiveMix)> onPlaybackModeToggled;
+
+    void setHighlightedSections(const juce::StringArray& sectionNames,
+                                const std::vector<std::pair<int, int>>& barRanges,
+                                const juce::StringArray& trackRoles);
+    void clearHighlightedSections();
+    bool hasHighlightedSections() const noexcept
+    {
+        return !highlightedBarRanges.empty() || !highlightedSectionNames.isEmpty() || !highlightedTrackRoles.isEmpty();
+    }
+    const juce::StringArray& getHighlightedSectionNames() const noexcept { return highlightedSectionNames; }
+    const std::vector<std::pair<int, int>>& getHighlightedBarRanges() const noexcept { return highlightedBarRanges; }
+    const juce::StringArray& getHighlightedTrackRoles() const noexcept { return highlightedTrackRoles; }
+
+    /** Slice 7 Round-2: Real song sections for ruler pills & per-track highlight bounds inspection. */
+    void setSongSections(const std::vector<CritiqueSectionSpec>& sections);
+    const std::vector<CritiqueSectionSpec>& getSongSections() const noexcept { return songSections; }
+    juce::Array<int> getHighlightedTrackIndices() const;
+    std::vector<juce::Rectangle<int>> getHighlightedTrackLaneBounds() const;
     
     //==============================================================================
     void paint(juce::Graphics& g) override;
@@ -346,6 +372,14 @@ private:
     bool allExpanded = false;
     bool followPlayhead = true;
     bool hasCustomLoopRange = false;
+    bool masterWavPlaybackMode = false;
+
+    // Slice 7 (#6): Critique section & track glowing highlights
+    std::vector<CritiqueSectionSpec> songSections;
+    juce::StringArray highlightedSectionNames;
+    std::vector<std::pair<int, int>> highlightedBarRanges;
+    juce::StringArray highlightedTrackRoles;
+    bool doesTrackMatchHighlightedRoles(const juce::String& trackName) const;
 
     // Snap & Bar-range selection / Loop brace
     int snapDivisionPerBar = 4;  // 0 = Off, 1 = 1 Bar, 2 = 1/2, 4 = 1/4, 8 = 1/8, 16 = 1/16

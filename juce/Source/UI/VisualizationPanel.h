@@ -19,6 +19,7 @@
 #include "Visualization/SpectrumComponent.h"
 #include "Visualization/GenreTheme.h"
 #include "TrackList/ArrangementView.h"
+#include "Agent/AgentTypes.h"
 #include "RecentFilesPanel.h"
 #include "Browser/StudioBrowserComponent.h"
 #include "../Application/AppState.h"
@@ -125,6 +126,27 @@ public:
         if (arrangementView)
             arrangementView->repaint();
     }
+
+    /** Slice 7 (#7a): Dim/tint track faders in Master WAV mode & restore brightness in Live Mix mode. */
+    void setMasterWavPlaybackMode(bool isMasterWav);
+    bool isMasterWavPlaybackMode() const;
+    int getMixModeButtonWidth() const;
+    std::function<void(bool isLiveMix)> onPlaybackModeToggled;
+
+    /** Slice 7 (#6): Render glowing section & track highlights on the Arranger timeline. */
+    void setHighlightedSections(const juce::StringArray& sectionNames,
+                                const std::vector<std::pair<int, int>>& barRanges,
+                                const juce::StringArray& trackRoles);
+    void clearHighlightedSections();
+    bool hasHighlightedSections() const;
+    const juce::StringArray& getHighlightedSectionNames() const;
+    const std::vector<std::pair<int, int>>& getHighlightedBarRanges() const;
+    const juce::StringArray& getHighlightedTrackRoles() const;
+
+    /** Slice 7 Round-2: Pass real song sections to Arranger ruler & inspect per-track highlight bounds. */
+    void setSongSections(const std::vector<CritiqueSectionSpec>& sections);
+    juce::Array<int> getHighlightedTrackIndices() const;
+    std::vector<juce::Rectangle<int>> getHighlightedTrackLaneBounds() const;
 
     /** Access the Spectrum / Tonal Balance suite component for pop-out floating window docking. */
     SpectrumComponent* getSpectrumComponent() { return spectrum.get(); }

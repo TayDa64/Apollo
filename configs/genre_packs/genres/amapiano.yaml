@@ -41,9 +41,13 @@ harmony:
     extensions: ["7", "9", "11", "13"]
   grammar:
     section_cycles:
+      intro: [["i9", "i9", "IV13", "i9"]]
       verse: [["i9", "IV13", "bVIImaj9", "v9"]]
-      chorus: [["i9", "IV13", "bVIImaj9", "v9"], ["ii9", "V13", "Imaj9", "iv9"]]
-      bridge: [["bVIImaj9", "IV13", "i9", "v9"]]
+      pre_chorus: [["bVIImaj9", "IV13", "ii9", "V13"]]
+      chorus: [["bVIImaj9", "IV13", "i9", "v9"], ["ii9", "V13", "Imaj9", "iv9"]]
+      bridge: [["iv9", "bVIImaj9", "ii9", "V13"]]
+      solo: [["i9", "IV13", "v9", "IV13"]]
+      outro: [["bVIImaj9", "v9", "i9", "i9"]]
 roles:
   requires_drums: true
   bass_kick_mode: interweave
