@@ -3086,7 +3086,9 @@ std::vector<CritiqueSectionSpec> PromptPanel::getEffectiveCritiqueSections() con
         if (totalBars > 8)
             defaults.push_back({ "Chorus 1", 9, juce::jmin(totalBars, 12), "chorus" });
         if (totalBars > 12)
-            defaults.push_back({ "Outro", 13, totalBars, "outro" });
+            defaults.push_back({ "Bridge", 13, juce::jmin(totalBars, 14), "bridge" });
+        if (totalBars > 14)
+            defaults.push_back({ "Outro", 15, totalBars, "outro" });
     }
     else if (totalBars <= 40)
     {
@@ -3101,13 +3103,111 @@ std::vector<CritiqueSectionSpec> PromptPanel::getEffectiveCritiqueSections() con
     {
         defaults.push_back({ "Intro", 1, 4, "intro" });
         defaults.push_back({ "Verse 1", 5, 16, "verse" });
-        defaults.push_back({ "Chorus 1", 17, 28, "chorus" });
-        defaults.push_back({ "Bridge", 29, 40, "bridge" });
-        defaults.push_back({ "Solo", 41, juce::jmin(totalBars, 52), "solo" });
-        if (totalBars > 52)
-            defaults.push_back({ "Outro", 53, totalBars, "outro" });
+        defaults.push_back({ "Pre-Chorus", 17, 20, "pre_chorus" });
+        defaults.push_back({ "Chorus 1", 21, 32, "chorus" });
+        defaults.push_back({ "Bridge", 33, 40, "bridge" });
+        defaults.push_back({ "Solo", 41, juce::jmin(totalBars, 48), "solo" });
+        if (totalBars > 48)
+            defaults.push_back({ "Outro", 49, totalBars, "outro" });
     }
     return defaults;
+}
+
+std::vector<CritiqueSectionSpec> PromptPanel::extractSectionsFromGenerationResult(
+    const GenerationResult& result,
+    int fallbackTotalBars)
+{
+    if (!result.sectionSpecs.empty())
+        return result.sectionSpecs;
+
+    int totalBars = juce::jlimit(4, 256, fallbackTotalBars > 0 ? fallbackTotalBars : 64);
+    if (result.duration > 0.5f && result.bpm >= 30)
+    {
+        totalBars = juce::jlimit(4, 256,
+                                 (int)std::round((double)result.duration / ((60.0 / (double)result.bpm) * 4.0)));
+    }
+
+    juce::StringArray names;
+    if (!result.sections.isEmpty())
+    {
+        std::map<juce::String, int> seenCounts;
+        for (const auto& rawName : result.sections)
+        {
+            auto trimmed = rawName.trim();
+            if (trimmed.isEmpty())
+                continue;
+            const auto key = trimmed.toLowerCase();
+            const int countSoFar = ++seenCounts[key];
+            if (countSoFar > 1 && !trimmed.containsAnyOf("0123456789"))
+                trimmed = trimmed + " " + juce::String(countSoFar);
+            names.add(trimmed);
+        }
+    }
+
+    if (names.isEmpty())
+    {
+        if (totalBars <= 16)
+            names = { "Intro", "Verse 1", "Chorus 1", "Bridge", "Outro" };
+        else if (totalBars < 48)
+            names = { "Intro", "Verse 1", "Chorus 1", "Verse 2", "Bridge", "Chorus 2", "Outro" };
+        else
+            names = { "Intro", "Verse 1", "Pre-Chorus", "Chorus 1", "Verse 2", "Chorus 2", "Bridge", "Solo", "Final Chorus", "Outro" };
+    }
+
+    std::vector<CritiqueSectionSpec> out;
+    const int count = juce::jmax(1, names.size());
+    int barCursor = 1;
+    for (int i = 0; i < count; ++i)
+    {
+        const int remainingBars = juce::jmax(1, totalBars - barCursor + 1);
+        const int remainingSections = count - i;
+        const int span = (i == count - 1)
+            ? remainingBars
+            : juce::jmax(1, remainingBars / remainingSections);
+
+        CritiqueSectionSpec spec;
+        spec.name = names[i].trim();
+        if (spec.name.isEmpty())
+            spec.name = "Section " + juce::String(i + 1);
+        spec.sectionType = spec.name.toLowerCase().replaceCharacter(' ', '_');
+        spec.startBar = barCursor;
+        spec.endBar = juce::jmax(barCursor, barCursor + span - 1);
+        out.push_back(spec);
+        barCursor = spec.endBar + 1;
+    }
+    return out;
+}
+
+void PromptPanel::appendRegenerationNoticeCard(const juce::String& title,
+                                               const juce::String& body,
+                                               bool attachCritiqueControls)
+{
+    const juce::String cardTitle = title.trim().isNotEmpty() ? title.trim() : juce::String("Targeted Regeneration");
+    const juce::String cardBody = body.trim();
+    updateGenerationStatus(cardTitle, cardBody);
+
+    if (viewMode == ViewMode::Chat)
+    {
+        addSystemCard(cardTitle, cardBody, {}, {}, attachCritiqueControls);
+        if (attachCritiqueControls && !chatCards.isEmpty())
+        {
+            juce::Component::SafePointer<PromptPanel> safeThis(this);
+            auto* card = chatCards.getLast();
+            card->onLayoutChanged = [safeThis]() {
+                if (safeThis != nullptr)
+                    safeThis->layoutChatCards(false);
+            };
+            wireCritiqueControlsOnCard(card, appState.getGenre());
+            layoutChatCards(true);
+        }
+    }
+    repaint();
+}
+
+void PromptPanel::setNextCompletionCardOverride(const juce::String& title, const juce::String& body)
+{
+    pendingCompletionCardTitle = title.trim();
+    pendingCompletionCardBody = body.trim();
 }
 
 void PromptPanel::setSongSectionsForCritique(const std::vector<CritiqueSectionSpec>& sections)
@@ -5822,12 +5922,30 @@ void PromptPanel::onGenerationCompleted(const juce::File& outputFile)
         safeThis->takesPillCombo.setEnabled(true);
         safeThis->askAgentButton.setEnabled(true);
 
+        const bool hasOverride = safeThis->pendingCompletionCardTitle.isNotEmpty()
+                              || safeThis->pendingCompletionCardBody.isNotEmpty();
+        const juce::String cardTitle = hasOverride
+            ? (safeThis->pendingCompletionCardTitle.isNotEmpty()
+                   ? safeThis->pendingCompletionCardTitle
+                   : juce::String("Section Regenerated"))
+            : juce::String("Generation Complete (Apollo Music Engine)");
+        const juce::String cardBody = hasOverride
+            ? (safeThis->pendingCompletionCardBody.isNotEmpty()
+                   ? safeThis->pendingCompletionCardBody
+                   : detail)
+            : (detail + "\nType a follow-up to refine, or generate another variation.");
+        safeThis->pendingCompletionCardTitle.clear();
+        safeThis->pendingCompletionCardBody.clear();
+
+        if (hasOverride)
+            safeThis->updateGenerationStatus("Regenerated", cardBody);
+
         if (safeThis->viewMode == ViewMode::Chat)
         {
-            safeThis->addSystemCard("Generation Complete (Apollo Music Engine)",
-                                    detail + "\nType a follow-up to refine, or generate another variation.",
-                                    safeThis->lastActivePrompt,
-                                    "New Variation",
+            safeThis->addSystemCard(cardTitle,
+                                    cardBody,
+                                    hasOverride ? juce::String() : safeThis->lastActivePrompt,
+                                    hasOverride ? juce::String() : juce::String("New Variation"),
                                     true);
             if (!safeThis->chatCards.isEmpty())
             {

@@ -23,8 +23,8 @@ Author: Multimodal AI Music Generator
 
 import numpy as np
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
-from scipy import signal
+from typing import Any, Dict, List, Optional, Tuple, cast
+from scipy import signal, ndimage
 
 from .utils import SAMPLE_RATE, TARGET_LUFS, TARGET_TRUE_PEAK
 
@@ -128,21 +128,64 @@ def apply_k_weighting(audio: np.ndarray, sample_rate: int) -> np.ndarray:
         K-weighted audio
     """
     b1, a1, b2, a2 = design_k_weighting_filters(sample_rate)
-    
-    # Handle mono and stereo
-    if len(audio.shape) == 1:
-        # Stage 1: Pre-filter
-        filtered = signal.lfilter(b1, a1, audio)
-        # Stage 2: High-pass
-        filtered = signal.lfilter(b2, a2, filtered)
-        return filtered
-    else:
-        result = np.zeros_like(audio)
-        for ch in range(audio.shape[1]):
-            filtered = signal.lfilter(b1, a1, audio[:, ch])
-            filtered = signal.lfilter(b2, a2, filtered)
-            result[:, ch] = filtered
-        return result
+    filtered = signal.lfilter(b1, a1, audio, axis=0)
+    filtered = signal.lfilter(b2, a2, filtered, axis=0)
+    return np.asarray(filtered, dtype=np.float64)
+
+
+_TP_FIR_4X: Optional[np.ndarray] = None
+
+
+def _get_tp_fir_4x() -> np.ndarray:
+    """Return cached 33-tap Kaiser polyphase FIR for 4x true-peak measurement."""
+    global _TP_FIR_4X
+    filt = _TP_FIR_4X
+    if filt is None:
+        n_taps = 8 * TRUE_PEAK_OVERSAMPLE + 1
+        h = np.asarray(
+            signal.firwin(
+                n_taps,
+                1.0 / TRUE_PEAK_OVERSAMPLE,
+                window=cast(Any, ('kaiser', 5.0)),
+            ),
+            dtype=np.float64,
+        )
+        filt = (h * TRUE_PEAK_OVERSAMPLE).astype(np.float32)
+        _TP_FIR_4X = filt
+    return filt
+
+
+def _release_hold_1d(x: np.ndarray, release_coeff: float) -> np.ndarray:
+    """Vectorized chunked exponential release hold y[n] = max(x[n], c * y[n-1])."""
+    n = len(x)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    x64 = np.asarray(x, dtype=np.float64)
+    if release_coeff <= 0.0:
+        return x64.copy()
+    if release_coeff >= 1.0:
+        return np.maximum.accumulate(x64)
+
+    neg_log_c = -np.log(release_coeff)
+    chunk_size = min(n, max(64, min(8192, int(50.0 / max(neg_log_c, 1e-12)))))
+    idx = np.arange(chunk_size, dtype=np.float64)
+    decay = release_coeff ** idx
+    inv_decay = release_coeff ** (-idx)
+
+    out = np.empty(n, dtype=np.float64)
+    state = 0.0
+    for start in range(0, n, chunk_size):
+        end = min(start + chunk_size, n)
+        m = end - start
+        scaled = x64[start:end] * inv_decay[:m]
+        if state > 0.0:
+            carry = state * release_coeff
+            if carry > scaled[0]:
+                scaled[0] = carry
+        chunk_out = np.maximum.accumulate(scaled) * decay[:m]
+        out[start:end] = chunk_out
+        state = float(chunk_out[-1])
+    return out
 
 
 # =============================================================================
@@ -182,19 +225,52 @@ class LUFSMeter:
         self.b1, self.a1, self.b2, self.a2 = design_k_weighting_filters(self.sample_rate)
     
     def _apply_k_weighting(self, audio: np.ndarray) -> np.ndarray:
-        """Apply K-weighting filter chain."""
-        if len(audio.shape) == 1:
-            filtered = signal.lfilter(self.b1, self.a1, audio)
-            filtered = signal.lfilter(self.b2, self.a2, filtered)
-            return filtered
-        else:
-            result = np.zeros_like(audio)
-            for ch in range(audio.shape[1]):
-                filtered = signal.lfilter(self.b1, self.a1, audio[:, ch])
-                filtered = signal.lfilter(self.b2, self.a2, filtered)
-                result[:, ch] = filtered
-            return result
+        """Apply K-weighting filter chain (vectorized across channels via axis=0)."""
+        filtered = signal.lfilter(self.b1, self.a1, audio, axis=0)
+        filtered = signal.lfilter(self.b2, self.a2, filtered, axis=0)
+        return np.asarray(filtered, dtype=np.float64)
     
+    def _weighted_power(self, weighted: np.ndarray) -> np.ndarray:
+        """Compute per-sample channel-weighted squared energy (1D array of length N)."""
+        w64 = np.asarray(weighted, dtype=np.float64)
+        if w64.ndim == 1:
+            return w64 * w64
+        n_channels = w64.shape[1]
+        if n_channels == 2:
+            wl = CHANNEL_WEIGHTS['left']
+            wr = CHANNEL_WEIGHTS['right']
+            return wl * (w64[:, 0] * w64[:, 0]) + wr * (w64[:, 1] * w64[:, 1])
+        return np.sum(w64 * w64, axis=1)
+
+    @staticmethod
+    def _block_mean_squares(
+        weighted_power: np.ndarray,
+        block_samples: int,
+        hop_samples: int,
+    ) -> np.ndarray:
+        """Vectorized O(N) overlapping block mean-square energy computation."""
+        n_samples = len(weighted_power)
+        if block_samples <= 0 or hop_samples <= 0 or n_samples < block_samples:
+            return np.empty(0, dtype=np.float64)
+
+        if block_samples % hop_samples == 0:
+            k = block_samples // hop_samples
+            n_sub = n_samples // hop_samples
+            if n_sub < k:
+                return np.empty(0, dtype=np.float64)
+            sub_sums = np.sum(
+                weighted_power[:n_sub * hop_samples].reshape(n_sub, hop_samples),
+                axis=1,
+            )
+            windows = np.lib.stride_tricks.sliding_window_view(sub_sums, k)
+            return np.sum(windows, axis=1) / float(block_samples)
+
+        cs = np.empty(n_samples + 1, dtype=np.float64)
+        cs[0] = 0.0
+        np.cumsum(weighted_power, out=cs[1:])
+        starts = np.arange(0, n_samples - block_samples + 1, hop_samples)
+        return np.maximum(0.0, cs[starts + block_samples] - cs[starts]) / float(block_samples)
+
     def _calculate_mean_square(self, audio: np.ndarray) -> float:
         """
         Calculate mean square for mono or stereo audio with channel weights.
@@ -205,25 +281,7 @@ class LUFSMeter:
         Returns:
             Weighted mean square value
         """
-        if len(audio.shape) == 1:
-            # Mono
-            return np.mean(audio ** 2)
-        else:
-            # Stereo or multi-channel
-            n_channels = audio.shape[1]
-            
-            # Get channel weights (assume L/R for stereo)
-            if n_channels == 2:
-                weights = [CHANNEL_WEIGHTS['left'], CHANNEL_WEIGHTS['right']]
-            else:
-                weights = [1.0] * n_channels
-            
-            # Calculate weighted sum of mean squares
-            total = 0.0
-            for ch in range(n_channels):
-                total += weights[ch] * np.mean(audio[:, ch] ** 2)
-            
-            return total
+        return float(np.mean(self._weighted_power(audio)))
     
     def _mean_square_to_lufs(self, mean_square: float) -> float:
         """
@@ -239,7 +297,7 @@ class LUFSMeter:
         """
         if mean_square <= 0:
             return -np.inf
-        return -0.691 + 10.0 * np.log10(mean_square)
+        return float(-0.691 + 10.0 * np.log10(mean_square))
     
     def measure_momentary(self, audio: np.ndarray) -> float:
         """
@@ -299,6 +357,30 @@ class LUFSMeter:
         ms = self._calculate_mean_square(window)
         return self._mean_square_to_lufs(ms)
     
+    def _measure_integrated_from_power(self, weighted_power: np.ndarray) -> float:
+        """Compute ITU-R BS.1770-4 gated integrated LUFS from weighted power."""
+        hop_samples = max(1, int(self.gate_block_samples * (1.0 - GATE_OVERLAP)))
+        block_ms = self._block_mean_squares(weighted_power, self.gate_block_samples, hop_samples)
+        if len(block_ms) == 0:
+            return -np.inf
+        
+        abs_threshold_ms = 10.0 ** ((ABSOLUTE_GATE_LUFS + 0.691) / 10.0)
+        above_abs = block_ms[block_ms > abs_threshold_ms]
+        if len(above_abs) == 0:
+            return -np.inf
+        
+        ungated_mean = float(np.mean(above_abs))
+        ungated_lufs = self._mean_square_to_lufs(ungated_mean)
+        
+        relative_threshold_lufs = ungated_lufs + RELATIVE_GATE_LU
+        relative_threshold_ms = 10.0 ** ((relative_threshold_lufs + 0.691) / 10.0)
+        
+        gated_blocks = above_abs[above_abs >= relative_threshold_ms]
+        if len(gated_blocks) == 0:
+            return -np.inf
+        
+        return self._mean_square_to_lufs(float(np.mean(gated_blocks)))
+
     def measure_integrated(self, audio: np.ndarray) -> float:
         """
         Measure integrated loudness with gating per ITU-R BS.1770-4.
@@ -321,55 +403,9 @@ class LUFSMeter:
         if len(audio) == 0:
             return -np.inf
         
-        # Apply K-weighting
         weighted = self._apply_k_weighting(audio)
-        
-        # Calculate block hop size (75% overlap = 25% hop)
-        hop_samples = int(self.gate_block_samples * (1.0 - GATE_OVERLAP))
-        
-        # Collect loudness values for each block
-        block_loudness = []
-        
-        # Get mono or stereo length
-        n_samples = len(weighted) if len(weighted.shape) == 1 else weighted.shape[0]
-        
-        start = 0
-        while start + self.gate_block_samples <= n_samples:
-            # Extract block
-            if len(weighted.shape) == 1:
-                block = weighted[start:start + self.gate_block_samples]
-            else:
-                block = weighted[start:start + self.gate_block_samples, :]
-            
-            # Calculate block loudness
-            ms = self._calculate_mean_square(block)
-            lufs = self._mean_square_to_lufs(ms)
-            
-            if lufs > ABSOLUTE_GATE_LUFS:
-                block_loudness.append(ms)
-            
-            start += hop_samples
-        
-        if len(block_loudness) == 0:
-            return -np.inf
-        
-        # First pass: ungated average (above absolute threshold)
-        ungated_mean = np.mean(block_loudness)
-        ungated_lufs = self._mean_square_to_lufs(ungated_mean)
-        
-        # Second pass: relative gating
-        relative_threshold_lufs = ungated_lufs + RELATIVE_GATE_LU
-        relative_threshold_ms = 10 ** ((relative_threshold_lufs + 0.691) / 10.0)
-        
-        # Keep only blocks above relative threshold
-        gated_blocks = [ms for ms in block_loudness if ms >= relative_threshold_ms]
-        
-        if len(gated_blocks) == 0:
-            return -np.inf
-        
-        # Final integrated loudness
-        gated_mean = np.mean(gated_blocks)
-        return self._mean_square_to_lufs(gated_mean)
+        weighted_power = self._weighted_power(weighted)
+        return self._measure_integrated_from_power(weighted_power)
     
     def measure_true_peak(self, audio: np.ndarray) -> float:
         """
@@ -387,29 +423,37 @@ class LUFSMeter:
         if len(audio) == 0:
             return -np.inf
         
-        # Handle stereo
-        if len(audio.shape) > 1:
-            # Find max across all channels
-            peaks = []
-            for ch in range(audio.shape[1]):
-                peaks.append(self._measure_channel_true_peak(audio[:, ch]))
-            return max(peaks)
-        else:
-            return self._measure_channel_true_peak(audio)
+        h = _get_tp_fir_4x()
+        half = len(h) // 2
+        n_samples = audio.shape[0]
+        x32 = np.asarray(audio, dtype=np.float32)
+        upsampled = signal.upfirdn(h, x32, up=TRUE_PEAK_OVERSAMPLE, down=1, axis=0)
+        upsampled = upsampled[half:half + n_samples * TRUE_PEAK_OVERSAMPLE]
+        peak = float(np.max(np.abs(upsampled)))
+        if peak <= 0.0:
+            return -np.inf
+        return float(20.0 * np.log10(peak))
     
     def _measure_channel_true_peak(self, audio: np.ndarray) -> float:
         """Measure true peak for a single channel."""
-        # Upsample by factor of 4 using polyphase filter
-        upsampled = signal.resample_poly(audio, TRUE_PEAK_OVERSAMPLE, 1)
-        
-        # Find absolute maximum
-        peak = np.max(np.abs(upsampled))
-        
-        if peak <= 0:
-            return -np.inf
-        
-        return 20.0 * np.log10(peak)
+        return self.measure_true_peak(audio)
     
+    def _measure_lra_from_power(self, weighted_power: np.ndarray) -> float:
+        """Compute Loudness Range (LRA) in LU from precomputed weighted power."""
+        block_samples = self.short_term_samples
+        hop_samples = max(1, int(block_samples * (1.0 - GATE_OVERLAP)))
+        block_ms = self._block_mean_squares(weighted_power, block_samples, hop_samples)
+        if len(block_ms) < 2:
+            return 0.0
+        abs_threshold_ms = 10.0 ** ((ABSOLUTE_GATE_LUFS + 0.691) / 10.0)
+        above_abs = block_ms[block_ms > abs_threshold_ms]
+        if len(above_abs) < 2:
+            return 0.0
+        loudness_values = -0.691 + 10.0 * np.log10(above_abs)
+        low = float(np.percentile(loudness_values, 10))
+        high = float(np.percentile(loudness_values, 95))
+        return high - low
+
     def measure_loudness_range(self, audio: np.ndarray) -> float:
         """
         Measure loudness range (LRA) in LU.
@@ -427,44 +471,13 @@ class LUFSMeter:
         if len(audio) == 0:
             return 0.0
         
-        # Apply K-weighting
         weighted = self._apply_k_weighting(audio)
-        
-        # Calculate short-term loudness for 3s blocks with 75% overlap
-        block_samples = self.short_term_samples
-        hop_samples = int(block_samples * (1.0 - GATE_OVERLAP))
-        
-        n_samples = len(weighted) if len(weighted.shape) == 1 else weighted.shape[0]
-        
-        loudness_values = []
-        start = 0
-        
-        while start + block_samples <= n_samples:
-            if len(weighted.shape) == 1:
-                block = weighted[start:start + block_samples]
-            else:
-                block = weighted[start:start + block_samples, :]
-            
-            ms = self._calculate_mean_square(block)
-            lufs = self._mean_square_to_lufs(ms)
-            
-            if lufs > ABSOLUTE_GATE_LUFS:
-                loudness_values.append(lufs)
-            
-            start += hop_samples
-        
-        if len(loudness_values) < 2:
-            return 0.0
-        
-        # Calculate percentiles
-        low = np.percentile(loudness_values, 10)
-        high = np.percentile(loudness_values, 95)
-        
-        return high - low
+        weighted_power = self._weighted_power(weighted)
+        return self._measure_lra_from_power(weighted_power)
     
     def get_full_analysis(self, audio: np.ndarray) -> Dict:
         """
-        Get complete loudness analysis.
+        Get complete loudness analysis (computes K-weighting once).
         
         Args:
             audio: Input audio array
@@ -472,61 +485,53 @@ class LUFSMeter:
         Returns:
             Dict with all loudness metrics
         """
+        if len(audio) == 0:
+            return {
+                'integrated_lufs': -np.inf,
+                'momentary_max_lufs': -np.inf,
+                'short_term_max_lufs': -np.inf,
+                'true_peak_dbtp': -np.inf,
+                'loudness_range_lu': 0.0,
+            }
+        weighted = self._apply_k_weighting(audio)
+        wp = self._weighted_power(weighted)
         return {
-            'integrated_lufs': self.measure_integrated(audio),
-            'momentary_max_lufs': self._measure_momentary_max(audio),
-            'short_term_max_lufs': self._measure_short_term_max(audio),
+            'integrated_lufs': self._measure_integrated_from_power(wp),
+            'momentary_max_lufs': self._measure_momentary_max_from_power(wp),
+            'short_term_max_lufs': self._measure_short_term_max_from_power(wp),
             'true_peak_dbtp': self.measure_true_peak(audio),
-            'loudness_range_lu': self.measure_loudness_range(audio),
+            'loudness_range_lu': self._measure_lra_from_power(wp),
         }
     
+    def _measure_momentary_max_from_power(self, weighted_power: np.ndarray) -> float:
+        """Measure maximum momentary loudness from precomputed weighted power."""
+        hop_samples = max(1, int(self.momentary_samples * 0.1))
+        block_ms = self._block_mean_squares(weighted_power, self.momentary_samples, hop_samples)
+        if len(block_ms) == 0:
+            return -np.inf
+        return self._mean_square_to_lufs(float(np.max(block_ms)))
+
     def _measure_momentary_max(self, audio: np.ndarray) -> float:
         """Measure maximum momentary loudness."""
+        if len(audio) == 0:
+            return -np.inf
         weighted = self._apply_k_weighting(audio)
-        
-        hop_samples = int(self.momentary_samples * 0.1)  # 10% hop
-        n_samples = len(weighted) if len(weighted.shape) == 1 else weighted.shape[0]
-        
-        max_lufs = -np.inf
-        start = 0
-        
-        while start + self.momentary_samples <= n_samples:
-            if len(weighted.shape) == 1:
-                block = weighted[start:start + self.momentary_samples]
-            else:
-                block = weighted[start:start + self.momentary_samples, :]
-            
-            ms = self._calculate_mean_square(block)
-            lufs = self._mean_square_to_lufs(ms)
-            max_lufs = max(max_lufs, lufs)
-            
-            start += hop_samples
-        
-        return max_lufs
+        return self._measure_momentary_max_from_power(self._weighted_power(weighted))
     
+    def _measure_short_term_max_from_power(self, weighted_power: np.ndarray) -> float:
+        """Measure maximum short-term loudness from precomputed weighted power."""
+        hop_samples = max(1, int(self.short_term_samples * 0.1))
+        block_ms = self._block_mean_squares(weighted_power, self.short_term_samples, hop_samples)
+        if len(block_ms) == 0:
+            return -np.inf
+        return self._mean_square_to_lufs(float(np.max(block_ms)))
+
     def _measure_short_term_max(self, audio: np.ndarray) -> float:
         """Measure maximum short-term loudness."""
+        if len(audio) == 0:
+            return -np.inf
         weighted = self._apply_k_weighting(audio)
-        
-        hop_samples = int(self.short_term_samples * 0.1)  # 10% hop
-        n_samples = len(weighted) if len(weighted.shape) == 1 else weighted.shape[0]
-        
-        max_lufs = -np.inf
-        start = 0
-        
-        while start + self.short_term_samples <= n_samples:
-            if len(weighted.shape) == 1:
-                block = weighted[start:start + self.short_term_samples]
-            else:
-                block = weighted[start:start + self.short_term_samples, :]
-            
-            ms = self._calculate_mean_square(block)
-            lufs = self._mean_square_to_lufs(ms)
-            max_lufs = max(max_lufs, lufs)
-            
-            start += hop_samples
-        
-        return max_lufs
+        return self._measure_short_term_max_from_power(self._weighted_power(weighted))
 
 
 # =============================================================================
@@ -734,7 +739,7 @@ class TruePeakLimiter:
     
     def process(self, audio: np.ndarray) -> np.ndarray:
         """
-        Apply true peak limiting.
+        Apply true peak limiting (vectorized lookahead + exponential release).
         
         Args:
             audio: Input audio array
@@ -745,39 +750,36 @@ class TruePeakLimiter:
         if len(audio) == 0:
             return audio
         
-        # Get mono signal for gain calculation
+        # Get mono peak detector signal across channels
         if len(audio.shape) > 1:
-            mono = np.max(np.abs(audio), axis=1)
+            mono = np.max(np.abs(audio), axis=1).astype(np.float64, copy=False)
         else:
-            mono = np.abs(audio)
+            mono = np.abs(audio).astype(np.float64, copy=False)
         
-        # Pad for lookahead
-        padded_mono = np.concatenate([mono, np.zeros(self.lookahead_samples)])
+        # Fast path: signal never exceeds ceiling
+        if float(np.max(mono)) <= self.ceiling_linear:
+            return audio.copy()
         
-        # Calculate gain reduction envelope
         n_samples = len(mono)
-        gain = np.ones(n_samples)
+        # Vectorized forward lookahead maximum over [i, min(i + lookahead_samples + 1, n_samples))
+        w = min(self.lookahead_samples + 1, n_samples)
+        if w > 1:
+            lookahead_peak = ndimage.maximum_filter1d(
+                mono, size=w, origin=-(w // 2), mode='constant', cval=0.0
+            )
+        else:
+            lookahead_peak = mono
         
-        envelope = 0.0
+        # Target gain reduction where lookahead peak exceeds ceiling
+        target_gain = np.ones(n_samples, dtype=np.float64)
+        above = lookahead_peak > self.ceiling_linear
+        if np.any(above):
+            target_gain[above] = self.ceiling_linear / (lookahead_peak[above] + 1e-10)
         
-        for i in range(n_samples):
-            # Look ahead
-            look_idx = min(i + self.lookahead_samples, len(padded_mono) - 1)
-            peak = max(padded_mono[i:look_idx + 1].max(), mono[i])
-            
-            # Calculate required gain reduction
-            if peak > self.ceiling_linear:
-                target_gain = self.ceiling_linear / (peak + 1e-10)
-            else:
-                target_gain = 1.0
-            
-            # Smooth envelope (instant attack, slow release)
-            if target_gain < envelope:
-                envelope = target_gain
-            else:
-                envelope = self.release_coeff * envelope + (1 - self.release_coeff) * target_gain
-            
-            gain[i] = envelope
+        # Instant attack, exponential release smoothing via vectorized chunked release hold
+        att = np.maximum(0.0, 1.0 - target_gain)
+        att_held = _release_hold_1d(att, float(self.release_coeff))
+        gain = np.clip(1.0 - att_held, 0.0, 1.0)
         
         # Apply gain
         if len(audio.shape) > 1:
@@ -804,7 +806,7 @@ class AutoGainStaging:
         >>> processed = staging.process(audio)
     """
     
-    def __init__(self, params: GainStagingParams = None, sample_rate: int = SAMPLE_RATE):
+    def __init__(self, params: Optional[GainStagingParams] = None, sample_rate: int = SAMPLE_RATE):
         """
         Initialize auto-gain staging.
         
@@ -835,11 +837,12 @@ class AutoGainStaging:
         Returns:
             Dict with analysis results
         """
-        integrated = self.lufs_meter.measure_integrated(audio)
-        momentary_max = self.lufs_meter._measure_momentary_max(audio)
-        short_term_max = self.lufs_meter._measure_short_term_max(audio)
-        true_peak = self.lufs_meter.measure_true_peak(audio)
-        loudness_range = self.lufs_meter.measure_loudness_range(audio)
+        full = self.lufs_meter.get_full_analysis(audio)
+        integrated = full['integrated_lufs']
+        momentary_max = full['momentary_max_lufs']
+        short_term_max = full['short_term_max_lufs']
+        true_peak = full['true_peak_dbtp']
+        loudness_range = full['loudness_range_lu']
         
         # Calculate suggested gain
         if integrated > -np.inf:

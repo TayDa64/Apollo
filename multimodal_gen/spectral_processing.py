@@ -189,8 +189,8 @@ def design_bandpass_filter(
     low_norm = np.clip(low_norm, 0.001, 0.999)
     high_norm = np.clip(high_norm, low_norm + 0.001, 0.999)
     
-    b, a = signal.butter(order, [low_norm, high_norm], btype='band')
-    return b, a
+    ba: Any = signal.butter(order, [low_norm, high_norm], btype='band')
+    return np.asarray(ba[0], dtype=np.float64), np.asarray(ba[1], dtype=np.float64)
 
 
 def design_highpass_filter(
@@ -201,8 +201,8 @@ def design_highpass_filter(
     """Design a highpass Butterworth filter."""
     nyquist = sample_rate / 2.0
     normalized = np.clip(cutoff_freq / nyquist, 0.001, 0.999)
-    b, a = signal.butter(order, normalized, btype='high')
-    return b, a
+    ba: Any = signal.butter(order, normalized, btype='high')
+    return np.asarray(ba[0], dtype=np.float64), np.asarray(ba[1], dtype=np.float64)
 
 
 def design_lowpass_filter(
@@ -213,8 +213,8 @@ def design_lowpass_filter(
     """Design a lowpass Butterworth filter."""
     nyquist = sample_rate / 2.0
     normalized = np.clip(cutoff_freq / nyquist, 0.001, 0.999)
-    b, a = signal.butter(order, normalized, btype='low')
-    return b, a
+    ba: Any = signal.butter(order, normalized, btype='low')
+    return np.asarray(ba[0], dtype=np.float64), np.asarray(ba[1], dtype=np.float64)
 
 
 def design_peak_filter(
@@ -307,6 +307,143 @@ def design_shelf_filter(
     return b, a
 
 
+def _envelope_follower_block_1d(
+    audio: np.ndarray,
+    attack_coeff: float,
+    release_coeff: float,
+) -> np.ndarray:
+    """Fast vectorized block-RMS envelope follower with linear upsampling."""
+    n_samples = len(audio)
+    if n_samples == 0:
+        return np.empty(0, dtype=np.float64)
+
+    audio_f64 = np.asarray(audio, dtype=np.float64)
+    att_c = float(attack_coeff)
+    rel_c = float(release_coeff)
+
+    if abs(att_c - rel_c) < 1e-12:
+        rect = np.abs(audio_f64)
+        if att_c <= 0.0:
+            return rect
+        b = np.array([1.0 - att_c], dtype=np.float64)
+        a = np.array([1.0, -att_c], dtype=np.float64)
+        return np.asarray(signal.lfilter(b, a, rect), dtype=np.float64)
+
+    # Derive adaptive block size from faster time constant (up to 64 samples)
+    max_coeff = min(max(att_c, 0.0), max(rel_c, 0.0))
+    if max_coeff <= 0.0 or max_coeff >= 1.0:
+        block_size = 1
+    else:
+        min_tau = -1.0 / np.log(max_coeff)
+        block_size = min(64, max(1, int(min_tau * 0.5)))
+
+    if n_samples < block_size * 2:
+        block_size = 1
+
+    if block_size <= 1:
+        rect = np.abs(audio_f64)
+        envelope = np.empty(n_samples, dtype=np.float64)
+        state = 0.0
+        one_m_att = 1.0 - att_c
+        one_m_rel = 1.0 - rel_c
+        for i, v in enumerate(rect.tolist()):
+            if v > state:
+                state = att_c * state + one_m_att * v
+            else:
+                state = rel_c * state + one_m_rel * v
+            envelope[i] = state
+        return envelope
+
+    n_full = n_samples // block_size
+    rem = n_samples - n_full * block_size
+    sq = audio_f64 * audio_f64
+    block_levels = np.sqrt(np.mean(sq[:n_full * block_size].reshape(n_full, block_size), axis=1))
+    if rem > 0:
+        block_levels = np.append(block_levels, float(np.sqrt(np.mean(sq[n_full * block_size:]))))
+
+    n_blocks = len(block_levels)
+    att_b = att_c ** block_size
+    rel_b = rel_c ** block_size
+    one_m_att_b = 1.0 - att_b
+    one_m_rel_b = 1.0 - rel_b
+
+    block_env = np.empty(n_blocks, dtype=np.float64)
+    state = 0.0
+    for i, v in enumerate(block_levels.tolist()):
+        if v > state:
+            state = att_b * state + one_m_att_b * v
+        else:
+            state = rel_b * state + one_m_rel_b * v
+        block_env[i] = state
+
+    envelope = np.empty(n_samples, dtype=np.float64)
+    prev_vals = np.empty(n_full, dtype=np.float64)
+    prev_vals[0] = 0.0
+    if n_full > 1:
+        prev_vals[1:] = block_env[:n_full - 1]
+    curr_vals = block_env[:n_full]
+    ramp = np.linspace(0.0, 1.0, block_size, endpoint=False, dtype=np.float64)
+    envelope[:n_full * block_size] = (
+        prev_vals[:, np.newaxis] + (curr_vals - prev_vals)[:, np.newaxis] * ramp
+    ).ravel()
+    if rem > 0:
+        rem_start = block_env[n_full - 1] if n_full > 0 else 0.0
+        envelope[n_full * block_size:] = np.linspace(rem_start, block_env[-1], rem, dtype=np.float64)
+
+    return envelope
+
+
+def _envelope_follower_batch_2d(
+    signals: np.ndarray,
+    attack_coeff: float,
+    release_coeff: float,
+) -> np.ndarray:
+    """
+    Vectorized batch envelope follower for 2D array of shape (n_channels, n_samples).
+    Uses C-level lfilter + chunked vectorized release hold for O(N) performance.
+    """
+    n_ch, n_samples = signals.shape
+    if n_samples == 0 or n_ch == 0:
+        return np.empty((n_ch, n_samples), dtype=np.float64)
+
+    sig_f64 = np.asarray(signals, dtype=np.float64)
+    att_c = float(attack_coeff)
+    rel_c = float(release_coeff)
+
+    # Fast attack RMS via C lfilter along axis=-1
+    sq = sig_f64 * sig_f64
+    if att_c > 0.0:
+        b = np.array([1.0 - att_c], dtype=np.float64)
+        a = np.array([1.0, -att_c], dtype=np.float64)
+        rms_sq = signal.lfilter(b, a, sq, axis=-1)
+    else:
+        rms_sq = sq
+    env = np.sqrt(np.maximum(rms_sq, 0.0))
+
+    if rel_c <= 0.0 or rel_c <= att_c:
+        return env
+
+    # Vectorized chunked exponential release hold across all channels simultaneously
+    neg_log_r = -np.log(rel_c)
+    chunk_size = min(n_samples, max(64, min(8192, int(50.0 / max(neg_log_r, 1e-12)))))
+    idx = np.arange(chunk_size, dtype=np.float64)
+    decay = rel_c ** idx
+    inv_decay = rel_c ** (-idx)
+
+    out = np.empty((n_ch, n_samples), dtype=np.float64)
+    state = np.zeros(n_ch, dtype=np.float64)
+    for start in range(0, n_samples, chunk_size):
+        end = min(start + chunk_size, n_samples)
+        m = end - start
+        scaled = env[:, start:end] * inv_decay[:m]
+        np.maximum(scaled[:, 0], state * rel_c, out=scaled[:, 0])
+        chunk_out = np.maximum.accumulate(scaled, axis=1) * decay[:m]
+        out[:, start:end] = chunk_out
+        state = chunk_out[:, -1]
+
+    return out
+
+
 def envelope_follower(
     audio: np.ndarray,
     attack_coeff: float,
@@ -323,20 +460,7 @@ def envelope_follower(
     Returns:
         Envelope signal
     """
-    rectified = np.abs(audio)
-    n_samples = len(rectified)
-    envelope = np.zeros(n_samples)
-    
-    state = 0.0
-    for i in range(n_samples):
-        input_val = rectified[i]
-        if input_val > state:
-            state = attack_coeff * state + (1.0 - attack_coeff) * input_val
-        else:
-            state = release_coeff * state + (1.0 - release_coeff) * input_val
-        envelope[i] = state
-    
-    return envelope
+    return _envelope_follower_block_1d(audio, attack_coeff, release_coeff)
 
 
 def soft_clip_tanh(x: np.ndarray, threshold: float = 0.9) -> np.ndarray:
@@ -406,7 +530,7 @@ class STFTProcessor:
         self.sample_rate = sample_rate
         
         # Create window function
-        self.window = signal.get_window(window, fft_size)
+        self.window = np.asarray(signal.get_window(window, fft_size), dtype=np.float64)
         
         # Synthesis window for COLA (constant overlap-add)
         self.synthesis_window = self._create_synthesis_window()
@@ -447,27 +571,21 @@ class STFTProcessor:
             Complex STFT array of shape (n_frames, n_bins)
         """
         n_samples = len(audio)
-        n_frames = (n_samples - self.fft_size) // self.hop_size + 1
         n_bins = self.fft_size // 2 + 1
+        if n_samples < self.fft_size:
+            n_frames = (n_samples - self.fft_size) // self.hop_size + 1
+            if n_frames <= 0:
+                return np.zeros((0, n_bins), dtype=np.complex128)
+        n_frames = (n_samples - self.fft_size) // self.hop_size + 1
+        if n_frames <= 0:
+            return np.zeros((0, n_bins), dtype=np.complex128)
         
-        stft = np.zeros((n_frames, n_bins), dtype=np.complex128)
-        
-        for i in range(n_frames):
-            start = i * self.hop_size
-            end = start + self.fft_size
-            
-            if end > n_samples:
-                # Pad with zeros if needed
-                frame = np.zeros(self.fft_size)
-                frame[:n_samples - start] = audio[start:]
-            else:
-                frame = audio[start:end]
-            
-            # Apply analysis window and FFT
-            windowed = frame * self.window
-            stft[i] = rfft(windowed)
-        
-        return stft
+        audio_f64 = np.asarray(audio, dtype=np.float64)
+        frames = np.lib.stride_tricks.sliding_window_view(
+            audio_f64, self.fft_size
+        )[::self.hop_size][:n_frames]
+        windowed = frames * self.window
+        return np.asarray(rfft(windowed, axis=-1), dtype=np.complex128)
     
     def synthesize(self, stft: np.ndarray, output_length: Optional[int] = None) -> np.ndarray:
         """
@@ -480,34 +598,32 @@ class STFTProcessor:
         Returns:
             Reconstructed audio
         """
-        n_frames, n_bins = stft.shape
+        n_frames, _ = stft.shape
+        if n_frames == 0:
+            return np.zeros(output_length if output_length is not None else 0, dtype=np.float64)
         
-        # Calculate output length
-        length = self.fft_size + (n_frames - 1) * self.hop_size
-        if output_length is not None:
-            length = output_length
+        # Calculate full overlap-add length
+        full_length = self.fft_size + (n_frames - 1) * self.hop_size
+        length = output_length if output_length is not None else full_length
         
-        output = np.zeros(length)
+        # Vectorized batched inverse FFT + synthesis windowing
+        frames = np.asarray(irfft(stft, n=self.fft_size, axis=-1), dtype=np.float64) * self.synthesis_window
         
-        for i in range(n_frames):
-            start = i * self.hop_size
-            end = start + self.fft_size
-            
-            # Inverse FFT
-            frame = irfft(stft[i], n=self.fft_size)
-            
-            # Apply synthesis window
-            frame = frame * self.synthesis_window
-            
-            # Overlap-add
-            if end <= length:
-                output[start:end] += frame
-            else:
-                remaining = length - start
-                if remaining > 0:
-                    output[start:length] += frame[:remaining]
+        # Vectorized overlap-add
+        buf = np.zeros(max(full_length, length), dtype=np.float64)
+        if self.fft_size % self.hop_size == 0:
+            num_overlaps = self.fft_size // self.hop_size
+            reshaped = frames.reshape(n_frames, num_overlaps, self.hop_size)
+            span = n_frames * self.hop_size
+            for k in range(num_overlaps):
+                offset = k * self.hop_size
+                buf[offset:offset + span] += reshaped[:, k, :].ravel()
+        else:
+            for i in range(n_frames):
+                start = i * self.hop_size
+                buf[start:start + self.fft_size] += frames[i]
         
-        return output
+        return buf[:length]
     
     def process_frame(self, frame: np.ndarray) -> np.ndarray:
         """
@@ -661,7 +777,7 @@ class DynamicEQ:
             band = filt['band']
             
             # Extract band content
-            band_signal = signal.lfilter(filt['bp_b'], filt['bp_a'], audio)
+            band_signal = np.asarray(signal.lfilter(filt['bp_b'], filt['bp_a'], audio), dtype=np.float64)
             
             # Get envelope of band
             band_env = envelope_follower(
@@ -716,7 +832,7 @@ class DynamicEQ:
                 gain_reduction_db = over_db * (1.0 - 1.0 / ratio)
                 gain_reduction_db = np.minimum(gain_reduction_db, band.range_db)
                 
-                gain[above_threshold] = db_to_linear(-gain_reduction_db)
+                gain[above_threshold] = np.power(10.0, -gain_reduction_db * 0.05)
         
         else:  # expand
             # Expand: boost when envelope is below threshold
@@ -733,21 +849,23 @@ class DynamicEQ:
                 gain_boost_db = under_db * (ratio - 1.0) / ratio
                 gain_boost_db = np.minimum(gain_boost_db, band.range_db)
                 
-                gain[below_threshold] = db_to_linear(gain_boost_db)
+                gain[below_threshold] = np.power(10.0, gain_boost_db * 0.05)
         
         return gain
     
     def _smooth_gain(self, gain: np.ndarray) -> np.ndarray:
-        """Smooth gain envelope to prevent clicks."""
+        """Smooth gain envelope to prevent clicks (exact one-pole IIR via lfilter)."""
         n_samples = len(gain)
-        smoothed = np.zeros(n_samples)
-        state = gain[0] if n_samples > 0 else 1.0
-        
-        for i in range(n_samples):
-            state = self.gain_smooth_coeff * state + (1.0 - self.gain_smooth_coeff) * gain[i]
-            smoothed[i] = state
-        
-        return smoothed
+        if n_samples == 0:
+            return np.empty(0, dtype=np.float64)
+        c = float(self.gain_smooth_coeff)
+        if c <= 0.0:
+            return np.asarray(gain, dtype=np.float64).copy()
+        gain_f64 = np.asarray(gain, dtype=np.float64)
+        b = np.array([1.0 - c], dtype=np.float64)
+        a = np.array([1.0, -c], dtype=np.float64)
+        smoothed, _ = signal.lfilter(b, a, gain_f64, zi=np.array([c * gain_f64[0]], dtype=np.float64))
+        return np.asarray(smoothed, dtype=np.float64)
 
 
 # =============================================================================
@@ -793,23 +911,31 @@ class ResonanceSuppressor:
         self.band_centers = np.sqrt(self.band_freqs[:-1] * self.band_freqs[1:])
         
         # Design bandpass filters for each band
-        self.band_filters = []
+        self.band_filters: List[Dict[str, Any]] = []
+        nyquist = sample_rate / 2.0
         for i in range(params.num_bands):
-            center = self.band_centers[i]
-            bandwidth = self.band_freqs[i + 1] - self.band_freqs[i]
-            q = center / max(bandwidth, 1.0)
-            q = np.clip(q, 0.5, 10.0)
+            center = float(self.band_centers[i])
+            bandwidth = float(self.band_freqs[i + 1] - self.band_freqs[i])
+            q = float(np.clip(center / max(bandwidth, 1.0), 0.5, 10.0))
             
             bp_b, bp_a = design_bandpass_filter(center, q, sample_rate)
             
-            # Peak filter for reduction (used when applying gain)
-            # This allows more surgical cuts
+            # Zero-phase 1st-order SOS (effective 2nd-order via sosfiltfilt) for phase-aligned cuts
+            lo_f = max(center - bandwidth / 2.0, 20.0)
+            hi_f = min(center + bandwidth / 2.0, nyquist - 100.0)
+            lo_n = float(np.clip(lo_f / nyquist, 0.001, 0.998))
+            hi_n = float(np.clip(hi_f / nyquist, lo_n + 0.001, 0.999))
+            sos_zero = np.asarray(
+                signal.butter(1, [lo_n, hi_n], btype='band', output='sos'),
+                dtype=np.float64,
+            )
             
             self.band_filters.append({
                 'center': center,
                 'q': q,
                 'bp_b': bp_b,
-                'bp_a': bp_a
+                'bp_a': bp_a,
+                'sos_zero': sos_zero,
             })
         
         # Envelope settings
@@ -850,82 +976,208 @@ class ResonanceSuppressor:
         is_stereo = len(audio.shape) > 1 and audio.shape[1] == 2
         
         if is_stereo:
-            left = self._process_mono(audio[:, 0])
-            right = self._process_mono(audio[:, 1])
-            return np.column_stack([left, right])
+            return self._process_stereo(audio)
         else:
             return self._process_mono(audio)
+    
+    def _process_stereo(self, audio: np.ndarray) -> np.ndarray:
+        """Process stereo audio with batched C-level filtering and block-rate envelope detection."""
+        n_samples = audio.shape[0]
+        num_bands = len(self.band_filters)
+        if num_bands == 0:
+            return audio.copy()
+        
+        audio_f64 = np.asarray(audio, dtype=np.float64)
+        
+        # Sidechain filter both channels in one C call
+        if self.sidechain_b is not None and self.sidechain_a is not None:
+            detection_signal = np.asarray(
+                signal.lfilter(self.sidechain_b, self.sidechain_a, audio_f64, axis=0),
+                dtype=np.float64,
+            )
+        else:
+            detection_signal = audio_f64
+        
+        # Bandpass filter both channels simultaneously per band -> (num_bands, 2, n_samples)
+        band_signals = np.empty((num_bands, 2, n_samples), dtype=np.float64)
+        for i, filt in enumerate(self.band_filters):
+            bs = np.asarray(
+                signal.lfilter(filt['bp_b'], filt['bp_a'], detection_signal, axis=0),
+                dtype=np.float64,
+            )
+            band_signals[i, 0, :] = bs[:, 0]
+            band_signals[i, 1, :] = bs[:, 1]
+        
+        return self._suppress_from_bands(audio_f64, band_signals, is_stereo=True)
     
     def _process_mono(self, audio: np.ndarray) -> np.ndarray:
         """Process mono audio through Resonance Suppressor."""
         n_samples = len(audio)
+        num_bands = len(self.band_filters)
+        if num_bands == 0:
+            return np.asarray(audio, dtype=np.float64).copy()
+        
+        audio_f64 = np.asarray(audio, dtype=np.float64)
         
         # Apply sidechain filter for detection
-        if self.sidechain_b is not None:
-            detection_signal = signal.lfilter(self.sidechain_b, self.sidechain_a, audio)
+        if self.sidechain_b is not None and self.sidechain_a is not None:
+            detection_signal = np.asarray(
+                signal.lfilter(self.sidechain_b, self.sidechain_a, audio_f64),
+                dtype=np.float64,
+            )
         else:
-            detection_signal = audio
+            detection_signal = audio_f64
         
-        # Get envelope for each band
-        band_envelopes = []
-        band_signals = []
+        # Extract all band signals into shape (num_bands, 1, n_samples)
+        band_signals = np.empty((num_bands, 1, n_samples), dtype=np.float64)
+        for i, filt in enumerate(self.band_filters):
+            band_signals[i, 0, :] = np.asarray(
+                signal.lfilter(filt['bp_b'], filt['bp_a'], detection_signal),
+                dtype=np.float64,
+            )
         
-        for filt in self.band_filters:
-            band_signal = signal.lfilter(filt['bp_b'], filt['bp_a'], detection_signal)
-            band_env = envelope_follower(band_signal, self.attack_coeff, self.release_coeff)
-            
-            band_signals.append(band_signal)
-            band_envelopes.append(band_env)
-        
-        band_envelopes = np.array(band_envelopes)  # Shape: (num_bands, n_samples)
-        
-        # Calculate average envelope (for relative comparison)
-        avg_envelope = np.mean(band_envelopes, axis=0)
-        
-        # Calculate gain for each band based on relative level
-        output = np.copy(audio)
-        
-        for i, (filt, band_signal) in enumerate(zip(self.band_filters, band_signals)):
-            band_env = band_envelopes[i]
-            
-            # Calculate how much this band exceeds the average
-            ratio = band_env / (avg_envelope + 1e-10)
-            
-            # Apply reduction when ratio exceeds threshold
-            gain = np.ones(n_samples)
-            exceeds = ratio > self.detection_threshold
-            
-            if np.any(exceeds):
-                # Calculate reduction
-                excess = ratio[exceeds] / self.detection_threshold
-                reduction_db = np.minimum(
-                    20.0 * np.log10(excess),
-                    self.params.max_reduction_db
+        return self._suppress_from_bands(audio_f64, band_signals, is_stereo=False)
+
+    def _suppress_from_bands(
+        self,
+        audio_f64: np.ndarray,
+        band_signals: np.ndarray,
+        is_stereo: bool,
+    ) -> np.ndarray:
+        """
+        Compute block-rate envelopes, relative resonance ratios, and smoothed gains
+        across all bands & channels simultaneously, then apply phase-aligned cuts
+        only on bands that exceed the resonance threshold.
+        """
+        num_bands, n_ch, n_samples = band_signals.shape
+        block_size = 32 if n_samples >= 128 else 1
+
+        if block_size > 1:
+            n_full = n_samples // block_size
+            rem = n_samples - n_full * block_size
+            sq = band_signals[:, :, :n_full * block_size]
+            # Block RMS across (num_bands, n_ch, n_full)
+            block_rms = np.sqrt(
+                np.mean(sq.reshape(num_bands, n_ch, n_full, block_size) ** 2, axis=-1)
+            )
+            if rem > 0:
+                rem_rms = np.sqrt(
+                    np.mean(band_signals[:, :, n_full * block_size:] ** 2, axis=-1, keepdims=True)
                 )
-                gain[exceeds] = db_to_linear(-reduction_db * self.params.sensitivity)
-                gain[exceeds] = np.maximum(gain[exceeds], self.max_reduction)
-            
-            # Smooth the gain
-            gain = self._smooth_gain(gain)
-            
-            # Apply reduction to the band
-            # Subtract original, add reduced
-            output = output - band_signal + band_signal * gain
-        
-        return output
+                block_rms = np.concatenate([block_rms, rem_rms], axis=-1)
+            n_blocks = block_rms.shape[-1]
+
+            att_b = float(self.attack_coeff) ** block_size
+            rel_b = float(self.release_coeff) ** block_size
+            # Block-rate batch envelope (41k elements vs 2.65M -> ~1ms!)
+            flat_rms = block_rms.reshape(num_bands * n_ch, n_blocks)
+            flat_env = _envelope_follower_batch_2d(flat_rms, att_b, rel_b)
+            band_envelopes = flat_env.reshape(num_bands, n_ch, n_blocks)
+        else:
+            n_full = n_samples
+            rem = 0
+            n_blocks = n_samples
+            flat_env = _envelope_follower_batch_2d(
+                band_signals.reshape(num_bands * n_ch, n_samples),
+                self.attack_coeff,
+                self.release_coeff,
+            )
+            band_envelopes = flat_env.reshape(num_bands, n_ch, n_samples)
+
+        # Relative resonance detection per channel across all bands simultaneously
+        avg_envelope = np.mean(band_envelopes, axis=0, keepdims=True)
+        ratio = band_envelopes / (avg_envelope + 1e-10)
+
+        exceeds = ratio > self.detection_threshold
+        if not np.any(exceeds):
+            return audio_f64.copy()
+
+        block_gains = np.ones((num_bands, n_ch, n_blocks), dtype=np.float64)
+        excess = ratio[exceeds] / self.detection_threshold
+        reduction_db = np.minimum(
+            20.0 * np.log10(excess),
+            self.params.max_reduction_db,
+        )
+        g = np.power(10.0, (-reduction_db * self.params.sensitivity) * 0.05)
+        block_gains[exceeds] = np.maximum(g, self.max_reduction)
+
+        # Smooth gains with 1ms one-pole IIR (scaled to block rate if decimated)
+        smooth_coeff = float(calculate_envelope_coeff(1.0, self.sample_rate)) ** block_size
+        if smooth_coeff > 0.0:
+            b = np.array([1.0 - smooth_coeff], dtype=np.float64)
+            a = np.array([1.0, -smooth_coeff], dtype=np.float64)
+            flat_g = block_gains.reshape(num_bands * n_ch, n_blocks)
+            zi = smooth_coeff * flat_g[:, :1]
+            flat_g_smooth, _ = signal.lfilter(b, a, flat_g, axis=-1, zi=zi)
+            block_gains = np.asarray(flat_g_smooth, dtype=np.float64).reshape(
+                num_bands, n_ch, n_blocks
+            )
+
+        # Apply zero-phase gain delta only for bands that actually attenuated (< 1.0 - 1e-9)
+        delta = np.zeros((n_ch, n_samples), dtype=np.float64)
+        ramp = (
+            np.linspace(0.0, 1.0, block_size, endpoint=False, dtype=np.float64)
+            if block_size > 1
+            else None
+        )
+        use_zero_phase = n_samples > 18
+        for b_idx in range(num_bands):
+            if float(np.min(block_gains[b_idx])) >= 1.0 - 1e-9:
+                continue
+            # Extract zero-phase band signal directly from audio so subtraction always attenuates
+            if use_zero_phase:
+                zp = np.asarray(
+                    signal.sosfiltfilt(self.band_filters[b_idx]['sos_zero'], audio_f64, axis=0),
+                    dtype=np.float64,
+                )
+            else:
+                zp = None
+            for c_idx in range(n_ch):
+                bg = block_gains[b_idx, c_idx]
+                if float(np.min(bg)) >= 1.0 - 1e-9:
+                    continue
+                if block_size > 1 and ramp is not None:
+                    g_full = np.empty(n_samples, dtype=np.float64)
+                    prev_v = np.empty(n_full, dtype=np.float64)
+                    prev_v[0] = bg[0]
+                    if n_full > 1:
+                        prev_v[1:] = bg[:n_full - 1]
+                    curr_v = bg[:n_full]
+                    g_full[:n_full * block_size] = (
+                        prev_v[:, np.newaxis] + (curr_v - prev_v)[:, np.newaxis] * ramp
+                    ).ravel()
+                    if rem > 0:
+                        rem_start = float(bg[n_full - 1]) if n_full > 0 else float(bg[0])
+                        g_full[n_full * block_size:] = np.linspace(
+                            rem_start, float(bg[-1]), rem, dtype=np.float64
+                        )
+                else:
+                    g_full = bg
+                if zp is not None:
+                    band_src = zp[:, c_idx] if is_stereo else zp
+                else:
+                    band_src = band_signals[b_idx, c_idx]
+                delta[c_idx] += band_src * (g_full - 1.0)
+
+        if is_stereo:
+            return audio_f64 + delta.T
+        return audio_f64 + delta[0]
     
     def _smooth_gain(self, gain: np.ndarray) -> np.ndarray:
-        """Smooth gain to prevent clicks."""
+        """Smooth gain to prevent clicks (exact one-pole IIR via lfilter)."""
         n_samples = len(gain)
-        smoothed = np.zeros(n_samples)
-        smooth_coeff = calculate_envelope_coeff(1.0, self.sample_rate)
-        
-        state = gain[0] if n_samples > 0 else 1.0
-        for i in range(n_samples):
-            state = smooth_coeff * state + (1.0 - smooth_coeff) * gain[i]
-            smoothed[i] = state
-        
-        return smoothed
+        if n_samples == 0:
+            return np.empty(0, dtype=np.float64)
+        smooth_coeff = float(calculate_envelope_coeff(1.0, self.sample_rate))
+        if smooth_coeff <= 0.0:
+            return np.asarray(gain, dtype=np.float64).copy()
+        gain_f64 = np.asarray(gain, dtype=np.float64)
+        b = np.array([1.0 - smooth_coeff], dtype=np.float64)
+        a = np.array([1.0, -smooth_coeff], dtype=np.float64)
+        smoothed, _ = signal.lfilter(
+            b, a, gain_f64, zi=np.array([smooth_coeff * gain_f64[0]], dtype=np.float64)
+        )
+        return np.asarray(smoothed, dtype=np.float64)
     
     def learn(self, audio: np.ndarray) -> List[Tuple[float, float]]:
         """
@@ -944,7 +1196,7 @@ class ResonanceSuppressor:
         
         # Analyze spectrum
         frequencies = rfftfreq(len(mono), 1.0 / self.sample_rate)
-        spectrum = np.abs(rfft(mono))
+        spectrum = np.abs(np.asarray(rfft(mono)))
         
         # Find peaks that stand out
         low_idx = np.searchsorted(frequencies, self.params.frequency_range[0])
@@ -1067,7 +1319,7 @@ class HarmonicExciter:
         dry = audio
         
         # Isolate highs for harmonic generation
-        highs = signal.lfilter(self.hp_b, self.hp_a, audio)
+        highs = np.asarray(signal.lfilter(self.hp_b, self.hp_a, audio), dtype=np.float64)
         
         # Apply drive/pre-gain
         drive_gain = 1.0 + self.drive * 10.0  # Scale drive for saturation
@@ -1093,12 +1345,12 @@ class HarmonicExciter:
         wet = dry + harmonics * self.mix
         
         # Apply air boost
-        if self.air_b is not None:
-            wet = signal.lfilter(self.air_b, self.air_a, wet)
+        if self.air_b is not None and self.air_a is not None:
+            wet = np.asarray(signal.lfilter(self.air_b, self.air_a, wet), dtype=np.float64)
         
         # Apply warmth boost
-        if self.warmth_b is not None:
-            wet = signal.lfilter(self.warmth_b, self.warmth_a, wet)
+        if self.warmth_b is not None and self.warmth_a is not None:
+            wet = np.asarray(signal.lfilter(self.warmth_b, self.warmth_a, wet), dtype=np.float64)
         
         # Apply output gain
         output = wet * self.output_gain
@@ -1187,15 +1439,11 @@ class SpectrumAnalyzer:
             # Pad short signals
             padded = np.zeros(self.fft_size)
             padded[:len(mono)] = mono
-            spectrum = np.abs(rfft(padded * self.window))
+            spectrum = np.abs(np.asarray(rfft(padded * self.window)))
             n_frames = 1
         else:
-            spectra = []
-            for i in range(n_frames):
-                start = i * self.fft_size
-                frame = mono[start:start + self.fft_size] * self.window
-                spectra.append(np.abs(rfft(frame)))
-            spectrum = np.mean(spectra, axis=0)
+            frames = mono[:n_frames * self.fft_size].reshape(n_frames, self.fft_size) * self.window
+            spectrum = np.mean(np.abs(np.asarray(rfft(frames, axis=-1))), axis=0)
         
         # Convert to dB
         spectrum_db = 20.0 * np.log10(spectrum + 1e-10)

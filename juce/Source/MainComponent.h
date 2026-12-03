@@ -419,7 +419,8 @@ private:
     void dispatchTargetedSectionRegenerate(int startBar,
                                            int endBar,
                                            const juce::StringArray& tracks,
-                                           const juce::String& critiquePromptOverride);
+                                           const juce::String& critiquePromptOverride,
+                                           const juce::StringArray& sectionNames = {});
     void syncPlaybackModeAndSafetyRamp(bool allowSafetyRamp);
     void startMasterWavSafetyRamp();
     void tickMasterWavSafetyRamp();
@@ -427,6 +428,13 @@ private:
     void persistDurationPresetToProjectState();
     void restoreDurationPresetFromProjectState();
     std::vector<CritiqueSectionSpec> extractSongSectionsForCritique(const GenerationResult* result = nullptr) const;
+
+    // Slice 7.5: Active targeted /regenerate context for Arranger overlay & Agent Rail confirmation
+    bool pendingTargetedRegen = false;
+    int pendingRegenStartBar = 0; // 0-based inclusive
+    int pendingRegenEndBar = 4;   // 0-based exclusive
+    juce::StringArray pendingRegenTracks;
+    juce::StringArray pendingRegenSections;
 
     // Slice 7 playback mode sync & smooth Master WAV gain-safety ramp state
     bool lastMasterWavPlaybackMode = false;

@@ -43,10 +43,11 @@ std::vector<CritiqueSectionSpec> buildDefaultStudioSections(int totalBars)
     {
         const int introEnd = 4;
         const int outroStart = juce::jmax(introEnd + 4, bars - 3);
-        const int bodyBars = outroStart - 1 - introEnd;
-        const int v1 = juce::jmax(8, (bodyBars / 4 / 4) * 4);
-        const int c1 = juce::jmax(8, ((bodyBars - v1) / 3 / 4) * 4);
-        const int v2 = juce::jmax(8, ((bodyBars - v1 - c1) / 2 / 4) * 4);
+        const int bodyBars = juce::jmax(8, outroStart - 1 - introEnd);
+        const int bridgeLen = (bars >= 24) ? 4 : 0;
+        const int coreBars = juce::jmax(8, bodyBars - bridgeLen);
+        const int v1 = juce::jmax(4, (coreBars / 3 / 4) * 4);
+        const int c1 = juce::jmax(4, ((coreBars - v1) / 2 / 4) * 4);
         int cur = 1;
         sections.push_back({ "Intro", cur, introEnd, "intro" });
         cur = introEnd + 1;
@@ -62,10 +63,10 @@ std::vector<CritiqueSectionSpec> buildDefaultStudioSections(int totalBars)
             sections.push_back({ "Chorus 1", cur, e, "chorus" });
             cur = e + 1;
         }
-        if (cur < outroStart)
+        if (bridgeLen > 0 && cur < outroStart)
         {
-            const int e = juce::jmin(outroStart - 1, cur + v2 - 1);
-            sections.push_back({ "Verse 2", cur, e, "verse" });
+            const int e = juce::jmin(outroStart - 1, cur + bridgeLen - 1);
+            sections.push_back({ "Bridge", cur, e, "bridge" });
             cur = e + 1;
         }
         if (cur < outroStart)
@@ -81,7 +82,7 @@ std::vector<CritiqueSectionSpec> buildDefaultStudioSections(int totalBars)
     const int outroLen = 4;
     const int preLen = 4;
     const int bridgeLen = 8;
-    const int soloLen = (bars >= 72) ? 8 : 0;
+    const int soloLen = (bars >= 52) ? 8 : 0;
     const int remaining = juce::jmax(16, bars - introLen - outroLen - preLen - bridgeLen - soloLen);
     const int v1Len = juce::jmax(8, (remaining * 22 / 100 / 4) * 4);
     const int c1Len = juce::jmax(8, (remaining * 22 / 100 / 4) * 4);
@@ -1521,6 +1522,10 @@ ArrangementView::ArrangementView(mmg::AudioEngine& engine)
     addAndMakeVisible(trackList);
     
     // Lanes viewport
+    lanesContent.onBackgroundClicked = [this]() {
+        if (repairedHighlightActive)
+            clearRepairedHighlight();
+    };
     lanesViewport.setViewedComponent(&lanesContent, false);
     lanesViewport.setScrollBarsShown(true, true);
     addAndMakeVisible(lanesViewport);
@@ -1919,6 +1924,9 @@ int ArrangementView::barIndexFromRulerX(float x) const
 
 void ArrangementView::mouseDown(const juce::MouseEvent& event)
 {
+    if (repairedHighlightActive)
+        clearRepairedHighlight();
+
     if (event.mods.isPopupMenu())
     {
         showContextMenu(event);
@@ -2078,6 +2086,12 @@ void ArrangementView::setHighlightedSections(const juce::StringArray& sectionNam
     highlightedSectionNames = sectionNames;
     highlightedBarRanges = barRanges;
     highlightedTrackRoles = trackRoles;
+    if (!sectionNames.isEmpty() || !barRanges.empty() || !trackRoles.isEmpty())
+    {
+        repairedHighlightActive = false;
+        repairedTracks.clear();
+        repairedBadgeText.clear();
+    }
     repaint();
 }
 
@@ -2095,9 +2109,9 @@ void ArrangementView::setSongSections(const std::vector<CritiqueSectionSpec>& se
     repaint();
 }
 
-bool ArrangementView::doesTrackMatchHighlightedRoles(const juce::String& trackName) const
+bool ArrangementView::doesTrackMatchRoleList(const juce::String& trackName, const juce::StringArray& roles)
 {
-    if (highlightedTrackRoles.isEmpty())
+    if (roles.isEmpty())
         return true;
 
     const auto lowerName = trackName.trim().toLowerCase();
@@ -2123,19 +2137,27 @@ bool ArrangementView::doesTrackMatchHighlightedRoles(const juce::String& trackNa
         {
             return haystack.contains("bass") || haystack.contains("808") || haystack.contains("sub");
         }
-        if (role == "keys" || role == "harmony" || role == "chords")
+        if (role == "keys" || role == "harmony" || role == "chords" || role == "pads")
         {
             return haystack.contains("key") || haystack.contains("piano") || haystack.contains("rhodes")
                 || haystack.contains("organ") || haystack.contains("clav") || haystack.contains("pad")
-                || haystack.contains("chord") || haystack.contains("harm") || haystack.contains("rhythm");
+                || haystack.contains("chord") || haystack.contains("harm") || haystack.contains("rhythm")
+                || haystack.contains("string");
         }
         if (role == "lead" || role == "melody")
         {
             if (haystack.contains("lead") || haystack.contains("melod") || haystack.contains("solo")
                 || haystack.contains("vocal") || haystack.contains("sax") || haystack.contains("flute")
-                || haystack.contains("horn") || haystack.contains("synth"))
+                || haystack.contains("horn") || haystack.contains("brass"))
             {
                 return true;
+            }
+            if (haystack.contains("synth"))
+            {
+                // Avoid false-matching "Synth Pad" / "Synth Bass" / "Synth Keys" as Lead
+                if (!haystack.contains("pad") && !haystack.contains("bass")
+                    && !haystack.contains("key") && !haystack.contains("chord"))
+                    return true;
             }
             if (!strictRoleTag && (haystack.contains("guitar") || haystack.contains("gtr")))
             {
@@ -2149,7 +2171,7 @@ bool ArrangementView::doesTrackMatchHighlightedRoles(const juce::String& trackNa
         return false;
     };
 
-    for (const auto& roleRaw : highlightedTrackRoles)
+    for (const auto& roleRaw : roles)
     {
         const auto role = roleRaw.trim().toLowerCase();
         if (role.isEmpty())
@@ -2166,6 +2188,281 @@ bool ArrangementView::doesTrackMatchHighlightedRoles(const juce::String& trackNa
         }
     }
     return false;
+}
+
+bool ArrangementView::doesTrackMatchHighlightedRoles(const juce::String& trackName) const
+{
+    return doesTrackMatchRoleList(trackName, highlightedTrackRoles);
+}
+
+void ArrangementView::setRegeneratingHighlight(int startBar, int endBar, const juce::StringArray& tracks, bool active)
+{
+    regeneratingHighlightActive = active;
+    if (active)
+    {
+        const int s = juce::jmax(0, startBar);
+        const int e = juce::jmax(s + 1, endBar);
+        regeneratingStartBar = s;
+        regeneratingEndBar = e;
+        regeneratingTracks = tracks;
+        regeneratingPulsePhase = 0.0f;
+        repairedHighlightActive = false;
+        repairedTracks.clear();
+        repairedBadgeText.clear();
+    }
+    else
+    {
+        regeneratingTracks.clear();
+        regeneratingPulsePhase = 0.0f;
+    }
+    repaint();
+}
+
+void ArrangementView::clearRegeneratingHighlight()
+{
+    setRegeneratingHighlight(0, 0, {}, false);
+}
+
+juce::String ArrangementView::getRegeneratingBannerText() const
+{
+    if (!regeneratingHighlightActive)
+        return {};
+    juce::String text = "REGENERATING BARS "
+        + juce::String(regeneratingStartBar + 1) + "-" + juce::String(regeneratingEndBar);
+    if (!regeneratingTracks.isEmpty())
+        text << " [" << regeneratingTracks.joinIntoString(", ") << "]";
+    text << "...";
+    return text;
+}
+
+void ArrangementView::setRepairedHighlight(int startBar,
+                                           int endBar,
+                                           const juce::StringArray& tracks,
+                                           const juce::String& badgeText)
+{
+    const int s = juce::jmax(0, startBar);
+    const int e = juce::jmax(s + 1, endBar);
+    regeneratingHighlightActive = false;
+    regeneratingTracks.clear();
+    regeneratingPulsePhase = 0.0f;
+
+    repairedHighlightActive = true;
+    repairedStartBar = s;
+    repairedEndBar = e;
+    repairedTracks = tracks;
+    repairedBadgeText = badgeText.trim();
+    repaint();
+}
+
+void ArrangementView::clearRepairedHighlight()
+{
+    if (!repairedHighlightActive && repairedTracks.isEmpty() && repairedBadgeText.isEmpty())
+        return;
+    repairedHighlightActive = false;
+    repairedTracks.clear();
+    repairedBadgeText.clear();
+    repaint();
+}
+
+juce::String ArrangementView::getRepairedBannerText() const
+{
+    if (!repairedHighlightActive)
+        return {};
+    if (repairedBadgeText.isNotEmpty())
+        return repairedBadgeText;
+    juce::String text = "REPAIRED BARS "
+        + juce::String(repairedStartBar + 1) + "-" + juce::String(repairedEndBar);
+    if (!repairedTracks.isEmpty())
+        text << " [" << repairedTracks.joinIntoString(", ") << "]";
+    return text;
+}
+
+std::vector<juce::Rectangle<float>> ArrangementView::computeActiveHighlightRects() const
+{
+    std::vector<juce::Rectangle<float>> rects;
+    if (highlightedBarRanges.empty() && highlightedTrackRoles.isEmpty())
+        return rects;
+
+    auto gridArea = getLocalBounds().withTrimmedTop(toolbarHeight);
+    gridArea.removeFromLeft(trackListWidth);
+    const int rulerBottom = toolbarHeight + rulerHeight;
+    const int lanesBottom = juce::jmin(gridArea.getBottom(),
+                                       lanesViewport.getHeight() > 0 ? lanesViewport.getBottom() : gridArea.getBottom());
+    if (gridArea.getWidth() <= 0 || lanesBottom <= rulerBottom)
+        return rects;
+
+    const double secondsPerBeat = 60.0 / juce::jmax(40.0, (double)currentBPM);
+    const double secondsPerBar = secondsPerBeat * 4.0;
+    const float pixelsPerSecond = 100.0f * hZoom;
+    const int viewportScrollX = lanesViewport.getViewPositionX();
+    const int scrollY = lanesViewport.getViewPositionY();
+
+    // Effective bar ranges: if user selected ONLY track chip(s) without a section chip,
+    // highlight across the full song bars strictly inside the matched track lane(s).
+    std::vector<std::pair<int, int>> effectiveRanges = highlightedBarRanges;
+    if (effectiveRanges.empty() && !highlightedTrackRoles.isEmpty())
+        effectiveRanges.emplace_back(1, juce::jmax(4, estimateSongBars()));
+
+    const bool filterTracks = !highlightedTrackRoles.isEmpty();
+
+    std::vector<std::pair<float, float>> targetYBands;
+    if (filterTracks)
+    {
+        // Strict per-track filtering: collect ONLY visible matched track lane Y-bounds.
+        // ZERO fallback to unselected tracks or full-height strips!
+        for (int i = 0; i < trackLanes.size(); ++i)
+        {
+            auto* header = const_cast<TrackListComponent&>(trackList).getTrackHeader(i);
+            const juce::String tName = header != nullptr ? header->getTrackName() : ("Track " + juce::String(i + 1));
+            if (trackLanes[i]->isVisible() && doesTrackMatchHighlightedRoles(tName))
+            {
+                const auto lb = trackLanes[i]->getBounds();
+                const float sy = (float)(rulerBottom + lb.getY() - scrollY);
+                const float ey = sy + (float)lb.getHeight();
+                const float clippedTop = juce::jmax((float)rulerBottom, sy);
+                const float clippedBot = juce::jmin((float)lanesBottom, ey);
+                if (clippedBot > clippedTop)
+                    targetYBands.emplace_back(clippedTop, clippedBot);
+            }
+        }
+    }
+    else
+    {
+        // Section-only highlight (no track filter): span across visible track lanes without bleeding into void below.
+        float minY = (float)lanesBottom;
+        float maxY = (float)rulerBottom;
+        bool anyVisibleLane = false;
+        for (int i = 0; i < trackLanes.size(); ++i)
+        {
+            if (trackLanes[i]->isVisible() && trackLanes[i]->getHeight() > 0)
+            {
+                const auto lb = trackLanes[i]->getBounds();
+                const float sy = (float)(rulerBottom + lb.getY() - scrollY);
+                const float ey = sy + (float)lb.getHeight();
+                minY = juce::jmin(minY, sy);
+                maxY = juce::jmax(maxY, ey);
+                anyVisibleLane = true;
+            }
+        }
+        if (anyVisibleLane)
+        {
+            const float clippedTop = juce::jmax((float)rulerBottom, minY);
+            const float clippedBot = juce::jmin((float)lanesBottom, maxY);
+            if (clippedBot > clippedTop)
+                targetYBands.emplace_back(clippedTop, clippedBot);
+        }
+        else
+        {
+            targetYBands.emplace_back((float)rulerBottom, (float)lanesBottom);
+        }
+    }
+
+    for (const auto& r : effectiveRanges)
+    {
+        const int zeroStart = (r.first >= 1) ? (r.first - 1) : juce::jmax(0, r.first);
+        const int zeroEndExcl = juce::jmax(zeroStart + 1, r.second);
+        const float rawX1 = (float)gridArea.getX() + (float)((double)zeroStart * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+        const float rawX2 = (float)gridArea.getX() + (float)((double)zeroEndExcl * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+        if (rawX2 <= (float)gridArea.getX() || rawX1 >= (float)gridArea.getRight())
+            continue;
+
+        const float x1 = juce::jmax((float)gridArea.getX(), rawX1);
+        const float x2 = juce::jmin((float)gridArea.getRight(), rawX2);
+        const float bandW = juce::jmax(4.0f, x2 - x1);
+
+        for (const auto& [yTop, yBot] : targetYBands)
+            rects.emplace_back(x1, yTop, bandW, yBot - yTop);
+    }
+
+    return rects;
+}
+
+std::vector<juce::Rectangle<float>> ArrangementView::computeTargetedRangeHighlightRects(
+    int startBar,
+    int endBar,
+    const juce::StringArray& targetTracks) const
+{
+    std::vector<juce::Rectangle<float>> rects;
+
+    auto gridArea = getLocalBounds().withTrimmedTop(toolbarHeight);
+    gridArea.removeFromLeft(trackListWidth);
+    const int rulerBottom = toolbarHeight + rulerHeight;
+    const int lanesBottom = juce::jmin(gridArea.getBottom(),
+                                       lanesViewport.getHeight() > 0 ? lanesViewport.getBottom() : gridArea.getBottom());
+    if (gridArea.getWidth() <= 0 || lanesBottom <= rulerBottom)
+        return rects;
+
+    const double secondsPerBeat = 60.0 / juce::jmax(40.0, (double)currentBPM);
+    const double secondsPerBar = secondsPerBeat * 4.0;
+    const float pixelsPerSecond = 100.0f * hZoom;
+    const int viewportScrollX = lanesViewport.getViewPositionX();
+    const int scrollY = lanesViewport.getViewPositionY();
+
+    const int s0 = juce::jmax(0, startBar);
+    const int e0 = juce::jmax(s0 + 1, endBar);
+    const float rawX1 = (float)gridArea.getX() + (float)((double)s0 * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+    const float rawX2 = (float)gridArea.getX() + (float)((double)e0 * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+    if (rawX2 <= (float)gridArea.getX() || rawX1 >= (float)gridArea.getRight())
+        return rects;
+
+    const float x1 = juce::jmax((float)gridArea.getX(), rawX1);
+    const float x2 = juce::jmin((float)gridArea.getRight(), rawX2);
+    const float bandW = juce::jmax(8.0f, x2 - x1);
+
+    const bool filterTracks = !targetTracks.isEmpty();
+    if (filterTracks)
+    {
+        for (int i = 0; i < trackLanes.size(); ++i)
+        {
+            auto* header = const_cast<TrackListComponent&>(trackList).getTrackHeader(i);
+            const juce::String tName = header != nullptr ? header->getTrackName() : ("Track " + juce::String(i + 1));
+            if (trackLanes[i]->isVisible() && doesTrackMatchRoleList(tName, targetTracks))
+            {
+                const auto lb = trackLanes[i]->getBounds();
+                const float sy = juce::jmax((float)rulerBottom, (float)(rulerBottom + lb.getY() - scrollY));
+                const float ey = juce::jmin((float)lanesBottom, (float)(rulerBottom + lb.getBottom() - scrollY));
+                if (ey > sy)
+                    rects.emplace_back(x1, sy, bandW, ey - sy);
+            }
+        }
+    }
+
+    if (rects.empty() && !filterTracks)
+    {
+        float minY = (float)lanesBottom;
+        float maxY = (float)rulerBottom;
+        bool anyLane = false;
+        for (int i = 0; i < trackLanes.size(); ++i)
+        {
+            if (trackLanes[i]->isVisible() && trackLanes[i]->getHeight() > 0)
+            {
+                const auto lb = trackLanes[i]->getBounds();
+                minY = juce::jmin(minY, (float)(rulerBottom + lb.getY() - scrollY));
+                maxY = juce::jmax(maxY, (float)(rulerBottom + lb.getBottom() - scrollY));
+                anyLane = true;
+            }
+        }
+        const float top = anyLane ? juce::jmax((float)rulerBottom, minY) : (float)rulerBottom;
+        const float bot = anyLane ? juce::jmin((float)lanesBottom, maxY) : (float)lanesBottom;
+        if (bot > top)
+            rects.emplace_back(x1, top, bandW, bot - top);
+    }
+
+    return rects;
+}
+
+std::vector<juce::Rectangle<float>> ArrangementView::computeRegeneratingHighlightRects() const
+{
+    if (!regeneratingHighlightActive)
+        return {};
+    return computeTargetedRangeHighlightRects(regeneratingStartBar, regeneratingEndBar, regeneratingTracks);
+}
+
+std::vector<juce::Rectangle<float>> ArrangementView::computeRepairedHighlightRects() const
+{
+    if (!repairedHighlightActive)
+        return {};
+    return computeTargetedRangeHighlightRects(repairedStartBar, repairedEndBar, repairedTracks);
 }
 
 juce::Array<int> ArrangementView::getHighlightedTrackIndices() const
@@ -2402,6 +2699,15 @@ void ArrangementView::timerCallback()
 
     // Always update Audio Track meters at 30 Hz (live even when stopped if Armed or Monitor != Off)
     updateTrackMeters();
+
+    // Slice 7.5: Animate live regenerating highlight overlay pulse while /regenerate is active
+    if (regeneratingHighlightActive)
+    {
+        regeneratingPulsePhase += 0.14f;
+        if (regeneratingPulsePhase > juce::MathConstants<float>::twoPi)
+            regeneratingPulsePhase -= juce::MathConstants<float>::twoPi;
+        repaint();
+    }
 
     // Keep playhead position synced into Audio lanes (for Split at Playhead)
     const double currentEnginePos = audioEngine.getPlaybackPosition();
@@ -2898,6 +3204,8 @@ void ArrangementView::setFocusedTrack(int trackIndex)
 //==============================================================================
 void ArrangementView::trackSelectionChanged(int trackIndex)
 {
+    if (repairedHighlightActive)
+        clearRepairedHighlight();
     listeners.call(&ArrangementView::Listener::arrangementTrackSelected, trackIndex);
     syncLaneAppearances();
 }
@@ -3123,7 +3431,11 @@ void ArrangementView::syncTrackLanes()
         int laneIndex = trackLanes.size();
         auto* lane = trackLanes.add(new TrackLaneContent(laneIndex, audioEngine, &waveformPeakCache));
         lane->onZoomRequested = [this](float newZoom) { setHorizontalZoom(newZoom); };
-        lane->onTrackClicked = [this](int idx) { trackList.selectTrack(idx); };
+        lane->onTrackClicked = [this](int idx) {
+            if (repairedHighlightActive)
+                clearRepairedHighlight();
+            trackList.selectTrack(idx);
+        };
         lane->onClipDoubleClicked = [this](int idx) {
             if (auto* header = trackList.getTrackHeader(idx))
             {
@@ -3364,6 +3676,51 @@ void ArrangementView::drawTimelineRuler(juce::Graphics& g, juce::Rectangle<int> 
                 }
             }
         }
+        // Slice 7.5: Pulsing regenerating pill on timeline ruler while /regenerate runs
+        if (regeneratingHighlightActive)
+        {
+            const float pulse = 0.5f + 0.5f * std::sin(regeneratingPulsePhase);
+            const int s0 = juce::jmax(0, regeneratingStartBar);
+            const int e0 = juce::jmax(s0 + 1, regeneratingEndBar);
+            const float rx1 = (float)sectionStrip.getX() + (float)((double)s0 * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+            const float rx2 = (float)sectionStrip.getX() + (float)((double)e0 * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+            if (rx2 > (float)sectionStrip.getX() && rx1 < (float)sectionStrip.getRight())
+            {
+                const juce::Colour regenCol = AppColours::mpcAccent.interpolatedWith(AppColours::mpcAmber, pulse);
+                auto rPill = juce::Rectangle<float>(rx1, (float)sectionStrip.getY() + 0.5f, juce::jmax(20.0f, rx2 - rx1), 14.0f);
+                g.setColour(regenCol.withAlpha(0.45f + 0.25f * pulse));
+                g.fillRoundedRectangle(rPill, 3.0f);
+                g.setColour(regenCol.brighter(0.35f));
+                g.drawRoundedRectangle(rPill, 3.0f, 1.8f);
+                g.setColour(juce::Colours::white);
+                g.setFont(juce::Font(9.0f, juce::Font::bold));
+                g.drawFittedText("REGEN " + juce::String(s0 + 1) + "-" + juce::String(e0),
+                                 rPill.toNearestInt().reduced(3, 0),
+                                 juce::Justification::centredLeft, 1);
+            }
+        }
+        // Slice 7.5 Round-2: Post-repair emerald-green pill on timeline ruler
+        if (repairedHighlightActive && !regeneratingHighlightActive)
+        {
+            const int s0 = juce::jmax(0, repairedStartBar);
+            const int e0 = juce::jmax(s0 + 1, repairedEndBar);
+            const float rx1 = (float)sectionStrip.getX() + (float)((double)s0 * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+            const float rx2 = (float)sectionStrip.getX() + (float)((double)e0 * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+            if (rx2 > (float)sectionStrip.getX() && rx1 < (float)sectionStrip.getRight())
+            {
+                const juce::Colour emeraldCol(0xFF10B981);
+                auto rPill = juce::Rectangle<float>(rx1, (float)sectionStrip.getY() + 0.5f, juce::jmax(22.0f, rx2 - rx1), 14.0f);
+                g.setColour(emeraldCol.withAlpha(0.45f));
+                g.fillRoundedRectangle(rPill, 3.0f);
+                g.setColour(emeraldCol.brighter(0.35f));
+                g.drawRoundedRectangle(rPill, 3.0f, 1.6f);
+                g.setColour(juce::Colours::white);
+                g.setFont(juce::Font(9.0f, juce::Font::bold));
+                g.drawFittedText("REPAIRED " + juce::String(s0 + 1) + "-" + juce::String(e0),
+                                 rPill.toNearestInt().reduced(3, 0),
+                                 juce::Justification::centredLeft, 1);
+            }
+        }
     }
 
     // Draw 1-indexed Bar numbers in bottom 20px strip
@@ -3408,85 +3765,177 @@ void ArrangementView::paintOverChildren(juce::Graphics& g)
     {
         juce::Graphics::ScopedSaveState clipState(g);
         g.reduceClipRegion(gridArea.withTop(rulerBottom));
-        const int sBar = juce::jmin(selectionStartBar, selectionEndBar);
-        const int eBar = juce::jmax(sBar + 1, juce::jmax(selectionStartBar, selectionEndBar));
-        const float rx1 = (float)gridArea.getX() + (float)((double)sBar * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
-        const float rx2 = (float)gridArea.getX() + (float)((double)eBar * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
-        if (rx2 > gridArea.getX() && rx1 < gridArea.getRight())
+        if (loopRangeEnabled || hasCustomLoopRange)
         {
-            const auto rangeCol = loopRangeEnabled ? AppColours::primary : AppColours::accent;
-            g.setColour(rangeCol.withAlpha(loopRangeEnabled ? 0.08f : 0.04f));
-            g.fillRect(rx1, (float)rulerBottom, rx2 - rx1, (float)(lanesBottom - rulerBottom));
-            g.setColour(rangeCol.withAlpha(0.45f));
-            g.drawVerticalLine((int)rx1, (float)rulerBottom, (float)lanesBottom);
-            g.drawVerticalLine((int)rx2, (float)rulerBottom, (float)lanesBottom);
+            const int sBar = juce::jmin(selectionStartBar, selectionEndBar);
+            const int eBar = juce::jmax(sBar + 1, juce::jmax(selectionStartBar, selectionEndBar));
+            const float rx1 = (float)gridArea.getX() + (float)((double)sBar * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+            const float rx2 = (float)gridArea.getX() + (float)((double)eBar * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
+            if (rx2 > gridArea.getX() && rx1 < gridArea.getRight())
+            {
+                const auto rangeCol = loopRangeEnabled ? AppColours::primary : AppColours::accent;
+                g.setColour(rangeCol.withAlpha(loopRangeEnabled ? 0.08f : 0.04f));
+                g.fillRect(rx1, (float)rulerBottom, rx2 - rx1, (float)(lanesBottom - rulerBottom));
+                g.setColour(rangeCol.withAlpha(0.45f));
+                g.drawVerticalLine((int)rx1, (float)rulerBottom, (float)lanesBottom);
+                g.drawVerticalLine((int)rx2, (float)rulerBottom, (float)lanesBottom);
+            }
         }
 
-        // Slice 7 (#6 & Round-2 #4b): Translucent glowing section/track highlight bands for producer critique
-        // When highlightedTrackRoles is non-empty (e.g. Lead selected), draw ONLY over matching track lane Y-bounds.
-        // Span all tracks vertically ONLY when no specific track chip is selected.
-        if (!highlightedBarRanges.empty())
+        // Slice 7.5: Strict per-track highlight filtering with ZERO unselected-track opacity bleed.
+        // Uses computeActiveHighlightRects() as single source of truth so matched track lanes
+        // glow crisply with bright border + accent bar + badge directly on the lane (no need to click into a track).
+        const auto activeHighlightRects = computeActiveHighlightRects();
+        if (!activeHighlightRects.empty())
         {
             const juce::Colour glowAmber = AppColours::mpcAmber;
             const juce::Colour glowCyan = AppColours::mpcAccent;
             const bool filterTracks = !highlightedTrackRoles.isEmpty();
 
-            std::vector<juce::Rectangle<float>> matchedTrackBandYs;
+            juce::String tagText;
             if (filterTracks)
             {
-                const int scrollY = lanesViewport.getViewPositionY();
-                for (int i = 0; i < trackLanes.size(); ++i)
-                {
-                    auto* header = trackList.getTrackHeader(i);
-                    const juce::String tName = header != nullptr ? header->getTrackName() : ("Track " + juce::String(i + 1));
-                    if (trackLanes[i]->isVisible() && doesTrackMatchHighlightedRoles(tName))
-                    {
-                        const auto lb = trackLanes[i]->getBounds();
-                        const float sy = (float)(rulerBottom + lb.getY() - scrollY);
-                        matchedTrackBandYs.emplace_back((float)gridArea.getX(), sy, (float)gridArea.getWidth(), (float)lb.getHeight());
-                    }
-                }
+                tagText = highlightedTrackRoles.joinIntoString(", ").toUpperCase();
+                if (!highlightedSectionNames.isEmpty())
+                    tagText << " | " << highlightedSectionNames.joinIntoString(", ");
             }
 
-            for (const auto& r : highlightedBarRanges)
+            for (const auto& cell : activeHighlightRects)
             {
-                const int zeroStart = (r.first >= 1) ? (r.first - 1) : juce::jmax(0, r.first);
-                const int zeroEndExcl = (r.first >= 1)
-                    ? juce::jmax(zeroStart + 1, r.second)
-                    : juce::jmax(zeroStart + 1, r.second);
-                const float hx1 = (float)gridArea.getX() + (float)((double)zeroStart * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
-                const float hx2 = (float)gridArea.getX() + (float)((double)zeroEndExcl * secondsPerBar * pixelsPerSecond) - (float)viewportScrollX;
-                if (hx2 <= (float)gridArea.getX() || hx1 >= (float)gridArea.getRight())
-                    continue;
-
-                const float bandW = juce::jmax(4.0f, hx2 - hx1);
-
                 if (filterTracks)
                 {
-                    // Strictly highlight ONLY matching track lane Y-bounds (never bleed vertically onto other tracks)
-                    for (const auto& ty : matchedTrackBandYs)
+                    // Strictly inside matching track lane Y-bounds ONLY (zero vertical bleed across unselected tracks)
+                    g.setColour(glowAmber.withAlpha(0.28f));
+                    g.fillRoundedRectangle(cell.reduced(0.5f), 3.0f);
+                    g.setColour(glowCyan.withAlpha(0.12f));
+                    g.fillRoundedRectangle(cell.reduced(2.5f), 2.5f);
+                    g.setColour(glowAmber.brighter(0.35f).withAlpha(0.95f));
+                    g.drawRoundedRectangle(cell.reduced(1.0f), 3.0f, 2.2f);
+
+                    // Bright left-edge indicator bar inside the matched track lane
+                    const float barW = juce::jmin(4.0f, cell.getWidth());
+                    g.setColour(glowCyan.brighter(0.30f).withAlpha(0.95f));
+                    g.fillRect(cell.getX() + 1.0f, cell.getY() + 1.0f, barW, juce::jmax(1.0f, cell.getHeight() - 2.0f));
+
+                    // Compact high-contrast role/section badge so highlighted track is unmistakable at a glance
+                    if (tagText.isNotEmpty() && cell.getWidth() >= 48.0f && cell.getHeight() >= 20.0f)
                     {
-                        juce::Rectangle<float> cell(hx1, ty.getY(), bandW, ty.getHeight());
-                        g.setColour(glowAmber.withAlpha(0.24f));
-                        g.fillRect(cell);
-                        g.setColour(glowCyan.withAlpha(0.14f));
-                        g.fillRect(cell.reduced(2.0f));
-                        g.setColour(glowAmber.brighter(0.3f).withAlpha(0.90f));
-                        g.drawRect(cell.reduced(0.5f), 1.8f);
+                        const float pillW = juce::jmin(cell.getWidth() - 12.0f, juce::jmax(52.0f, (float)tagText.length() * 6.5f + 14.0f));
+                        juce::Rectangle<float> badge(cell.getX() + 8.0f, cell.getY() + 3.0f, pillW, 15.0f);
+                        g.setColour(juce::Colour(0xE011161F));
+                        g.fillRoundedRectangle(badge, 3.5f);
+                        g.setColour(glowAmber.brighter(0.35f));
+                        g.drawRoundedRectangle(badge, 3.5f, 1.0f);
+                        g.setColour(juce::Colours::white);
+                        g.setFont(juce::Font(9.5f, juce::Font::bold));
+                        g.drawFittedText(tagText, badge.toNearestInt().reduced(4, 0),
+                                         juce::Justification::centredLeft, 1);
                     }
                 }
                 else
                 {
-                    // No specific track selected -> span all tracks vertically
-                    juce::Rectangle<float> band(hx1, (float)rulerBottom, bandW, (float)(lanesBottom - rulerBottom));
-                    g.setColour(glowAmber.withAlpha(0.14f));
-                    g.fillRect(band);
-                    g.setColour(glowAmber.withAlpha(0.08f));
-                    g.fillRect(band.expanded(3.0f, 0.0f));
-                    g.setColour(glowAmber.brighter(0.25f).withAlpha(0.82f));
-                    g.drawLine(hx1, (float)rulerBottom, hx1, (float)lanesBottom, 2.0f);
-                    g.drawLine(hx2, (float)rulerBottom, hx2, (float)lanesBottom, 2.0f);
+                    // Section-only highlight (no specific track selected) -> span visible track lanes cleanly
+                    g.setColour(glowAmber.withAlpha(0.16f));
+                    g.fillRect(cell);
+                    g.setColour(glowAmber.brighter(0.28f).withAlpha(0.88f));
+                    g.drawLine(cell.getX(), cell.getY(), cell.getX(), cell.getBottom(), 2.0f);
+                    g.drawLine(cell.getRight(), cell.getY(), cell.getRight(), cell.getBottom(), 2.0f);
+                    g.drawHorizontalLine((int)cell.getY(), cell.getX(), cell.getRight());
+                    g.drawHorizontalLine((int)cell.getBottom() - 1, cell.getX(), cell.getRight());
                 }
+            }
+        }
+
+        // Slice 7.5: Live targeted /regenerate overlay ("REGENERATING BARS X-Y [Tracks]...")
+        if (regeneratingHighlightActive)
+        {
+            const auto regenRects = computeRegeneratingHighlightRects();
+            const float pulse = 0.5f + 0.5f * std::sin(regeneratingPulsePhase);
+            const juce::Colour regenCyan = AppColours::mpcAccent;
+            const juce::Colour regenAmber = AppColours::mpcAmber;
+            const juce::Colour borderCol = regenCyan.interpolatedWith(regenAmber, pulse).brighter(0.25f);
+
+            for (const auto& rc : regenRects)
+            {
+                g.setColour(regenCyan.withAlpha(0.20f + 0.10f * pulse));
+                g.fillRoundedRectangle(rc.reduced(0.5f), 4.0f);
+                g.setColour(regenAmber.withAlpha(0.12f + 0.08f * (1.0f - pulse)));
+                g.fillRoundedRectangle(rc.reduced(3.0f), 3.0f);
+                g.setColour(borderCol.withAlpha(0.96f));
+                g.drawRoundedRectangle(rc.reduced(1.0f), 4.0f, 2.5f);
+            }
+
+            const juce::String bannerText = getRegeneratingBannerText();
+            if (bannerText.isNotEmpty())
+            {
+                const float anchorX = !regenRects.empty()
+                    ? regenRects.front().getX() + 8.0f
+                    : (float)gridArea.getX() + 12.0f;
+                const float anchorY = !regenRects.empty()
+                    ? juce::jmax((float)rulerBottom + 4.0f, regenRects.front().getY() + 4.0f)
+                    : (float)rulerBottom + 8.0f;
+                const float desiredW = juce::jmin((float)gridArea.getWidth() - 16.0f,
+                                                  juce::jmax(180.0f, (float)bannerText.length() * 7.2f + 24.0f));
+                const float clampedX = juce::jlimit((float)gridArea.getX() + 6.0f,
+                                                    juce::jmax((float)gridArea.getX() + 6.0f, (float)gridArea.getRight() - desiredW - 6.0f),
+                                                    anchorX);
+                juce::Rectangle<float> pill(clampedX, anchorY, desiredW, 22.0f);
+                g.setColour(juce::Colour(0xF00E1520));
+                g.fillRoundedRectangle(pill, 5.0f);
+                g.setColour(borderCol);
+                g.drawRoundedRectangle(pill, 5.0f, 1.8f);
+                g.setColour(juce::Colours::white);
+                g.setFont(juce::Font(11.0f, juce::Font::bold));
+                g.drawFittedText(bannerText, pill.toNearestInt().reduced(8, 0),
+                                 juce::Justification::centred, 1);
+            }
+        }
+
+        // Slice 7.5 Round-2: Post-repair emerald-green visual diff confirmation highlight
+        if (repairedHighlightActive && !regeneratingHighlightActive)
+        {
+            const auto repRects = computeRepairedHighlightRects();
+            const juce::Colour emeraldCol(0xFF10B981);
+            const juce::Colour emeraldBright = emeraldCol.brighter(0.35f);
+
+            for (const auto& rc : repRects)
+            {
+                g.setColour(emeraldCol.withAlpha(0.24f));
+                g.fillRoundedRectangle(rc.reduced(0.5f), 4.0f);
+                g.setColour(emeraldBright.withAlpha(0.11f));
+                g.fillRoundedRectangle(rc.reduced(3.0f), 3.0f);
+                g.setColour(emeraldBright.withAlpha(0.95f));
+                g.drawRoundedRectangle(rc.reduced(1.0f), 4.0f, 2.2f);
+
+                // Bright emerald left-edge bar inside matched lane(s)
+                const float barW = juce::jmin(4.0f, rc.getWidth());
+                g.setColour(emeraldBright);
+                g.fillRect(rc.getX() + 1.0f, rc.getY() + 1.0f, barW, juce::jmax(1.0f, rc.getHeight() - 2.0f));
+            }
+
+            const juce::String bannerText = getRepairedBannerText();
+            if (bannerText.isNotEmpty())
+            {
+                const float anchorX = !repRects.empty()
+                    ? repRects.front().getX() + 8.0f
+                    : (float)gridArea.getX() + 12.0f;
+                const float anchorY = !repRects.empty()
+                    ? juce::jmax((float)rulerBottom + 4.0f, repRects.front().getY() + 4.0f)
+                    : (float)rulerBottom + 8.0f;
+                const float desiredW = juce::jmin((float)gridArea.getWidth() - 16.0f,
+                                                  juce::jmax(180.0f, (float)bannerText.length() * 7.0f + 24.0f));
+                const float clampedX = juce::jlimit((float)gridArea.getX() + 6.0f,
+                                                    juce::jmax((float)gridArea.getX() + 6.0f, (float)gridArea.getRight() - desiredW - 6.0f),
+                                                    anchorX);
+                juce::Rectangle<float> pill(clampedX, anchorY, desiredW, 22.0f);
+                g.setColour(juce::Colour(0xF00B1C16));
+                g.fillRoundedRectangle(pill, 5.0f);
+                g.setColour(emeraldBright);
+                g.drawRoundedRectangle(pill, 5.0f, 1.8f);
+                g.setColour(juce::Colours::white);
+                g.setFont(juce::Font(11.0f, juce::Font::bold));
+                g.drawFittedText(bannerText, pill.toNearestInt().reduced(8, 0),
+                                 juce::Justification::centred, 1);
             }
         }
     }

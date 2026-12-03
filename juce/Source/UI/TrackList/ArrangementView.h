@@ -301,6 +301,35 @@ public:
     const std::vector<CritiqueSectionSpec>& getSongSections() const noexcept { return songSections; }
     juce::Array<int> getHighlightedTrackIndices() const;
     std::vector<juce::Rectangle<int>> getHighlightedTrackLaneBounds() const;
+
+    /** Slice 7.5: Exact highlight paint rects (single source of truth shared by paintOverChildren & tests)
+        plus live regenerating & post-repair visual diff overlays for targeted /regenerate proof. */
+    std::vector<juce::Rectangle<float>> computeActiveHighlightRects() const;
+    std::vector<juce::Rectangle<float>> computeRegeneratingHighlightRects() const;
+    std::vector<juce::Rectangle<float>> computeRepairedHighlightRects() const;
+    void setRegeneratingHighlight(int startBar, int endBar, const juce::StringArray& tracks, bool active);
+    void clearRegeneratingHighlight();
+    bool isRegeneratingHighlightActive() const noexcept { return regeneratingHighlightActive; }
+    int getRegeneratingStartBar() const noexcept { return regeneratingStartBar; }
+    int getRegeneratingEndBar() const noexcept { return regeneratingEndBar; }
+    const juce::StringArray& getRegeneratingTracks() const noexcept { return regeneratingTracks; }
+    juce::String getRegeneratingBannerText() const;
+
+    void setRepairedHighlight(int startBar,
+                              int endBar,
+                              const juce::StringArray& tracks,
+                              const juce::String& badgeText = {});
+    void clearRepairedHighlight();
+    bool isRepairedHighlightActive() const noexcept { return repairedHighlightActive; }
+    int getRepairedStartBar() const noexcept { return repairedStartBar; }
+    int getRepairedEndBar() const noexcept { return repairedEndBar; }
+    const juce::StringArray& getRepairedTracks() const noexcept { return repairedTracks; }
+    juce::String getRepairedBannerText() const;
+
+    int getSelectionStartBar() const noexcept { return juce::jmin(selectionStartBar, selectionEndBar); }
+    int getSelectionEndBar() const noexcept { return juce::jmax(selectionStartBar, selectionEndBar); }
+    bool hasCustomSelectionRange() const noexcept { return hasCustomLoopRange; }
+    int getEstimatedSongBars() const { return estimateSongBars(); }
     
     //==============================================================================
     void paint(juce::Graphics& g) override;
@@ -380,6 +409,24 @@ private:
     std::vector<std::pair<int, int>> highlightedBarRanges;
     juce::StringArray highlightedTrackRoles;
     bool doesTrackMatchHighlightedRoles(const juce::String& trackName) const;
+    static bool doesTrackMatchRoleList(const juce::String& trackName, const juce::StringArray& roles);
+
+    // Slice 7.5: Live targeted /regenerate overlay state
+    bool regeneratingHighlightActive = false;
+    int regeneratingStartBar = 0; // 0-based inclusive
+    int regeneratingEndBar = 4;   // 0-based exclusive
+    juce::StringArray regeneratingTracks;
+    float regeneratingPulsePhase = 0.0f;
+
+    // Slice 7.5 Round-2: Post-repair emerald-green visual diff confirmation highlight
+    bool repairedHighlightActive = false;
+    int repairedStartBar = 0; // 0-based inclusive
+    int repairedEndBar = 4;   // 0-based exclusive
+    juce::StringArray repairedTracks;
+    juce::String repairedBadgeText;
+    std::vector<juce::Rectangle<float>> computeTargetedRangeHighlightRects(int startBar,
+                                                                           int endBar,
+                                                                           const juce::StringArray& targetTracks) const;
 
     // Snap & Bar-range selection / Loop brace
     int snapDivisionPerBar = 4;  // 0 = Off, 1 = 1 Bar, 2 = 1/2, 4 = 1/4, 8 = 1/8, 16 = 1/16
@@ -402,7 +449,13 @@ private:
     public:
         TrackListComponent::SectionLayoutSummary sectionLayout;
         int sectionHeaderHeight = 18;
+        std::function<void()> onBackgroundClicked;
         void paint(juce::Graphics& g) override;
+        void mouseDown(const juce::MouseEvent&) override
+        {
+            if (onBackgroundClicked)
+                onBackgroundClicked();
+        }
     };
 
     AudioWaveformPeakCache waveformPeakCache;

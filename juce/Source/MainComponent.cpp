@@ -3890,6 +3890,10 @@ std::vector<CritiqueSectionSpec> MainComponent::extractSongSectionsForCritique(c
         totalBars = juce::jmax(4, (int)std::round(totalSec / ((60.0 / bpm) * 4.0)));
     totalBars = juce::jlimit(4, 256, totalBars);
 
+    // 0. Prefer structured /complete sections array directly when provided by backend (Slice 7.5)
+    if (result != nullptr && !result->sectionSpecs.empty())
+        return result->sectionSpecs;
+
     // 1. Try reading exact section bar ranges from sibling render report JSON
     const juce::String midiPath = (result != nullptr && result->midiPath.isNotEmpty())
         ? result->midiPath
@@ -4005,7 +4009,7 @@ std::vector<CritiqueSectionSpec> MainComponent::extractSongSectionsForCritique(c
     {
         if (totalBars <= 16)
             names = { "Intro", "Verse 1", "Chorus 1", "Bridge", "Outro" };
-        else if (totalBars <= 48)
+        else if (totalBars < 48)
             names = { "Intro", "Verse 1", "Chorus 1", "Verse 2", "Bridge", "Chorus 2", "Outro" };
         else
             names = { "Intro", "Verse 1", "Pre-Chorus", "Chorus 1", "Verse 2", "Chorus 2", "Bridge", "Solo", "Final Chorus", "Outro" };
@@ -4102,10 +4106,52 @@ void MainComponent::handleRepairHighlightedRequested(const ProducerFeedbackPaylo
         enriched.sessionId = projName.isNotEmpty() ? projName : promptPanel->getActiveThreadId();
     }
 
-    currentStatus = "Repairing highlighted sections...";
+    // Resolve immediate 0-based [initStartBar, initEndBar) so track-only critiques (e.g. Lead without section chip)
+    // and section-only critiques (e.g. Bridge across all tracks) ALWAYS have a valid regeneration target.
+    int initStartBar = (std::numeric_limits<int>::max)();
+    int initEndBar = -1;
+    for (const auto& range : enriched.highlightedBarRanges)
+    {
+        const int sb0 = juce::jmax(0, range.first - 1);
+        const int eb0 = juce::jmax(sb0 + 1, range.second);
+        initStartBar = juce::jmin(initStartBar, sb0);
+        initEndBar = juce::jmax(initEndBar, eb0);
+    }
+    if (initStartBar >= initEndBar)
+    {
+        if (visualizationPanel != nullptr && visualizationPanel->hasCustomSelectionRange())
+        {
+            initStartBar = juce::jmax(0, visualizationPanel->getSelectionStartBar());
+            initEndBar = juce::jmax(initStartBar + 1, visualizationPanel->getSelectionEndBar());
+        }
+        else
+        {
+            const int fallbackBars = juce::jmax(4,
+                visualizationPanel != nullptr
+                    ? visualizationPanel->getEstimatedSongBars()
+                    : appState.getDurationBars());
+            initStartBar = 0;
+            initEndBar = fallbackBars;
+        }
+        enriched.highlightedBarRanges.emplace_back(initStartBar + 1, initEndBar);
+    }
+
+    const juce::String sectionLabel = enriched.highlightedSections.isEmpty()
+        ? juce::String("selected range")
+        : enriched.highlightedSections.joinIntoString(", ");
+    const juce::String tracksBracket = enriched.highlightedTracks.isEmpty()
+        ? juce::String(" [All Tracks]")
+        : (" [" + enriched.highlightedTracks.joinIntoString(", ") + "]");
+    const juce::String startMsg = "Regenerating " + sectionLabel
+        + " (bars " + juce::String(initStartBar + 1) + "-" + juce::String(initEndBar) + ")"
+        + tracksBracket + " with your critique...";
+
+    currentStatus = startMsg;
     if (transportBar)
-        transportBar->showTransientStatus(currentStatus, AppColours::primary);
-    promptPanel->showStatusNotice("Repair", currentStatus);
+        transportBar->showTransientStatus(startMsg, AppColours::primary);
+    promptPanel->appendRegenerationNoticeCard("Targeted Section Repair", startMsg, false);
+    if (visualizationPanel)
+        visualizationPanel->setRegeneratingHighlight(initStartBar, initEndBar, enriched.highlightedTracks, true);
     repaint();
 
     juce::Component::SafePointer<MainComponent> safeThis(this);
@@ -4114,12 +4160,15 @@ void MainComponent::handleRepairHighlightedRequested(const ProducerFeedbackPaylo
         {},
         currentSongMidiPath,
         promptPanel->getSelectedProviderId(),
-        [safeThis, enriched](const AgentBridgeClient::RpcResponse& resp) {
+        [safeThis, enriched, initStartBar, initEndBar](const AgentBridgeClient::RpcResponse& resp) {
             if (safeThis == nullptr)
                 return;
-            juce::MessageManager::callAsync([safeThis, enriched, resp]() {
+            juce::MessageManager::callAsync([safeThis, enriched, initStartBar, initEndBar, resp]() {
                 if (safeThis == nullptr)
                     return;
+
+                const bool oscReady = (safeThis->oscBridge != nullptr)
+                    && (safeThis->serverConnected || safeThis->oscBridge->isConnected());
 
                 if (resp.ok && resp.result.isObject())
                 {
@@ -4136,7 +4185,7 @@ void MainComponent::handleRepairHighlightedRequested(const ProducerFeedbackPaylo
                     // Resolve target bar range (0-based [startBar, endBar)) and tracks in priority order:
                     // 1. regeneration_targets (0-based [start_bar, end_bar))
                     // 2. repaired_bar_ranges (1-based inclusive)
-                    // 3. user's highlightedBarRanges (1-based inclusive) directly
+                    // 3. user's highlightedBarRanges / resolved fallback [initStartBar, initEndBar)
                     int minStartBar = (std::numeric_limits<int>::max)();
                     int maxEndBar = -1;
                     juce::StringArray mergedTracks;
@@ -4188,15 +4237,10 @@ void MainComponent::handleRepairHighlightedRequested(const ProducerFeedbackPaylo
                         }
                     }
 
-                    if (minStartBar >= maxEndBar && !enriched.highlightedBarRanges.empty())
+                    if (minStartBar >= maxEndBar)
                     {
-                        for (const auto& range : enriched.highlightedBarRanges)
-                        {
-                            const int sb0 = juce::jmax(0, range.first - 1);
-                            const int eb0 = juce::jmax(sb0 + 1, range.second);
-                            minStartBar = juce::jmin(minStartBar, sb0);
-                            maxEndBar = juce::jmax(maxEndBar, eb0);
-                        }
+                        minStartBar = initStartBar;
+                        maxEndBar = initEndBar;
                     }
                     if (mergedTracks.isEmpty() && !enriched.highlightedTracks.isEmpty())
                         mergedTracks = enriched.highlightedTracks;
@@ -4216,71 +4260,46 @@ void MainComponent::handleRepairHighlightedRequested(const ProducerFeedbackPaylo
                     }
                     const juce::String critiquePrompt = critiqueParts.joinIntoString("; ");
 
-                    bool triggeredRegen = false;
-                    if (minStartBar < maxEndBar && safeThis->oscBridge != nullptr
-                        && (safeThis->serverConnected || safeThis->oscBridge->isConnected()))
+                    if (oscReady && minStartBar < maxEndBar)
                     {
                         safeThis->dispatchTargetedSectionRegenerate(
-                            minStartBar, maxEndBar, mergedTracks, critiquePrompt);
-                        triggeredRegen = true;
+                            minStartBar, maxEndBar, mergedTracks, critiquePrompt, enriched.highlightedSections);
+                        return;
                     }
 
+                    if (safeThis->visualizationPanel)
+                        safeThis->visualizationPanel->clearRegeneratingHighlight();
                     auto summary = resp.result.getProperty("summary", {}).toString().trim();
-                    if (triggeredRegen)
-                    {
-                        summary = "Regenerating highlighted bars "
-                            + juce::String(minStartBar + 1) + "-" + juce::String(maxEndBar)
-                            + (mergedTracks.isEmpty() ? juce::String() : (" [" + mergedTracks.joinIntoString(", ") + "]"));
-                    }
-                    else if (summary.isEmpty())
-                    {
-                        summary = "Applied " + juce::String((int)actions.size()) + " targeted repair actions";
-                    }
+                    if (summary.isEmpty())
+                        summary = "Saved critique & applied " + juce::String((int)actions.size()) + " repair actions (connect backend to regenerate audio)";
                     safeThis->currentStatus = summary;
                     if (safeThis->transportBar)
-                        safeThis->transportBar->showTransientStatus(summary, AppColours::success);
+                        safeThis->transportBar->showTransientStatus(summary, AppColours::warning);
                     if (safeThis->promptPanel)
                         safeThis->promptPanel->showStatusNotice("Repair", summary);
                     safeThis->repaint();
                     return;
                 }
 
-                // Graceful fallback: if RPC failed but highlighted bar ranges + OSC are available, trigger /regenerate
-                if (!enriched.highlightedBarRanges.empty() && safeThis->oscBridge != nullptr
-                    && (safeThis->serverConnected || safeThis->oscBridge->isConnected()))
+                // Guaranteed fallback: even if JSON-RPC repair endpoint fails/times out,
+                // ALWAYS dispatch targeted OSC /regenerate when OSC is connected!
+                if (oscReady && initStartBar < initEndBar)
                 {
-                    int minStartBar = (std::numeric_limits<int>::max)();
-                    int maxEndBar = -1;
-                    for (const auto& range : enriched.highlightedBarRanges)
-                    {
-                        const int sb0 = juce::jmax(0, range.first - 1);
-                        const int eb0 = juce::jmax(sb0 + 1, range.second);
-                        minStartBar = juce::jmin(minStartBar, sb0);
-                        maxEndBar = juce::jmax(maxEndBar, eb0);
-                    }
-                    if (minStartBar < maxEndBar)
-                    {
-                        safeThis->dispatchTargetedSectionRegenerate(
-                            minStartBar, maxEndBar, enriched.highlightedTracks, enriched.opinionMarkdown);
-                        safeThis->currentStatus = "Regenerating highlighted bars "
-                            + juce::String(minStartBar + 1) + "-" + juce::String(maxEndBar);
-                        if (safeThis->transportBar)
-                            safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::primary);
-                        if (safeThis->promptPanel)
-                            safeThis->promptPanel->showStatusNotice("Repair", safeThis->currentStatus);
-                        safeThis->repaint();
-                        return;
-                    }
+                    safeThis->dispatchTargetedSectionRegenerate(
+                        initStartBar, initEndBar, enriched.highlightedTracks, enriched.opinionMarkdown, enriched.highlightedSections);
+                    return;
                 }
 
+                if (safeThis->visualizationPanel)
+                    safeThis->visualizationPanel->clearRegeneratingHighlight();
                 const auto err = resp.errorMessage.isNotEmpty()
                     ? resp.errorMessage
-                    : juce::String("Backend unavailable for highlighted repair");
+                    : juce::String("Backend disconnected - connect backend to run targeted regeneration");
                 safeThis->currentStatus = "Highlighted repair failed: " + err;
                 if (safeThis->transportBar)
                     safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::error);
                 if (safeThis->promptPanel)
-                    safeThis->promptPanel->showStatusNotice("Repair Error", err);
+                    safeThis->promptPanel->appendRegenerationNoticeCard("Repair Unavailable", err, false);
                 safeThis->repaint();
             });
         });
@@ -4857,6 +4876,69 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
             juce::File outputFile(result.audioPath.isNotEmpty() 
                 ? result.audioPath : result.midiPath);
             appState.setOutputFile(outputFile);
+
+            // Slice 7.5: Sync structured /complete sections (incl. Bridge & Solo) BEFORE notifyGenerationCompleted
+            // so newly created Critique cards and the Arranger ruler immediately receive the exact sections.
+            {
+                const auto preSections = extractSongSectionsForCritique(&result);
+                if (promptPanel)
+                    promptPanel->setSongSectionsForCritique(preSections);
+                if (visualizationPanel)
+                    visualizationPanel->setSongSections(preSections);
+            }
+
+            // Slice 7.5: Clear live regenerating overlay & prepare crisp Agent Rail confirmation card for /regenerate
+            const bool isTargetedRegenCompletion = lastRequestWasRegeneration || pendingTargetedRegen || result.isRegeneration;
+            if (visualizationPanel)
+                visualizationPanel->clearRegeneratingHighlight();
+
+            int repairedStart0 = 0;
+            int repairedEnd0 = 0;
+            juce::StringArray repairedTracksFinal;
+            juce::String repairedBadgeText;
+            juce::String regenConfirmMsg;
+            if (isTargetedRegenCompletion)
+            {
+                const int s1 = (result.regeneratedStartBar > 0)
+                    ? result.regeneratedStartBar
+                    : (pendingRegenStartBar + 1);
+                const int e1 = (result.regeneratedEndBar >= s1)
+                    ? result.regeneratedEndBar
+                    : juce::jmax(s1, pendingRegenEndBar);
+                repairedStart0 = juce::jmax(0, s1 - 1);
+                repairedEnd0 = juce::jmax(repairedStart0 + 1, e1);
+                repairedTracksFinal = !result.regeneratedTracks.isEmpty()
+                    ? result.regeneratedTracks
+                    : pendingRegenTracks;
+                const juce::String tracksBracket = repairedTracksFinal.isEmpty()
+                    ? juce::String(" [All Tracks]")
+                    : (" [" + repairedTracksFinal.joinIntoString(", ") + "]");
+
+                repairedBadgeText = "REPAIRED BARS " + juce::String(s1) + "-" + juce::String(e1);
+                if (!repairedTracksFinal.isEmpty())
+                    repairedBadgeText << " [" << repairedTracksFinal.joinIntoString(", ") << "]";
+                if (result.changedNoteCount > 0)
+                {
+                    repairedBadgeText << ": " << juce::String(result.changedNoteCount)
+                                      << (result.changedNoteCount == 1 ? " note updated" : " notes updated");
+                }
+
+                regenConfirmMsg = "Regenerated bars " + juce::String(s1) + "-" + juce::String(e1) + tracksBracket;
+                if (result.changedNoteCount > 0)
+                {
+                    regenConfirmMsg << " (" << juce::String(result.changedNoteCount)
+                                    << (result.changedNoteCount == 1 ? " note updated)" : " notes updated)");
+                }
+                regenConfirmMsg << " cleanly!";
+
+                if (promptPanel)
+                    promptPanel->setNextCompletionCardOverride("Regeneration Complete", regenConfirmMsg);
+                if (transportBar)
+                    transportBar->showTransientStatus(regenConfirmMsg, AppColours::success);
+            }
+            pendingTargetedRegen = false;
+            pendingRegenTracks.clear();
+            pendingRegenSections.clear();
         
         // IMPORTANT: Notify all AppState listeners that generation is complete
         // This must happen BEFORE setGenerating(false) to ensure proper UI reset
@@ -5105,6 +5187,10 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                                                            stage,
                                                            firstUsefulGenerationDiagnosticLine(renderSummary));
             visualizationPanel->clearHighlightedSections();
+            if (isTargetedRegenCompletion && repairedEnd0 > repairedStart0)
+                visualizationPanel->setRepairedHighlight(repairedStart0, repairedEnd0, repairedTracksFinal, repairedBadgeText);
+            else
+                visualizationPanel->clearRepairedHighlight();
         }
 
         // Slice 7: Sync active song sections for Critique chips, Arranger ruler, prompt synthesis context, and Master WAV fader state
@@ -5213,6 +5299,11 @@ void MainComponent::onError(int code, const juce::String& message)
         // Then reset generating state
         lastRequestWasRegeneration = false;
         preferLiveMixBeforeRegeneration = false;
+        pendingTargetedRegen = false;
+        pendingRegenTracks.clear();
+        pendingRegenSections.clear();
+        if (visualizationPanel)
+            visualizationPanel->clearRegeneratingHighlight();
         appState.setGenerating(false);
         
         juce::AlertWindow::showMessageBoxAsync(
@@ -5405,6 +5496,9 @@ void MainComponent::generateRequested(const juce::String& prompt)
     
     if (ensureBackendConnected("Generate"))
     {
+        if (visualizationPanel)
+            visualizationPanel->clearRepairedHighlight();
+
         juce::String effectivePrompt = prompt.trim();
         if (effectivePrompt.isEmpty() && promptPanel)
         {
@@ -5579,6 +5673,11 @@ void MainComponent::cancelRequested()
     appState.setGenerating(false);
     lastRequestWasRegeneration = false;
     preferLiveMixBeforeRegeneration = false;
+    pendingTargetedRegen = false;
+    pendingRegenTracks.clear();
+    pendingRegenSections.clear();
+    if (visualizationPanel)
+        visualizationPanel->clearRegeneratingHighlight();
     currentStatus = "Generation cancelled";
     generationStatus = GenerationStatus::Cancelled;
     
@@ -6120,7 +6219,8 @@ void MainComponent::regenerateRequested(int startBar, int endBar, const juce::St
 void MainComponent::dispatchTargetedSectionRegenerate(int startBar,
                                                       int endBar,
                                                       const juce::StringArray& tracks,
-                                                      const juce::String& critiquePromptOverride)
+                                                      const juce::String& critiquePromptOverride,
+                                                      const juce::StringArray& sectionNames)
 {
     DBG("MainComponent: Regenerate requested bars " << startBar << "-" << endBar);
 
@@ -6131,13 +6231,20 @@ void MainComponent::dispatchTargetedSectionRegenerate(int startBar,
     }
 
     if (!ensureBackendConnected("Regenerate"))
+    {
+        if (visualizationPanel)
+            visualizationPanel->clearRegeneratingHighlight();
         return;
+    }
+
+    const int safeStart = juce::jmax(0, startBar);
+    const int safeEnd = juce::jmax(safeStart + 1, endBar);
 
     {
         RegenerationRequest request;
         request.generateRequestId();
-        request.startBar = startBar;
-        request.endBar = endBar;
+        request.startBar = safeStart;
+        request.endBar = safeEnd;
         request.tracks = tracks;
         request.seedStrategy = "new";
         
@@ -6250,6 +6357,11 @@ void MainComponent::dispatchTargetedSectionRegenerate(int startBar,
 
         lastRequestWasRegeneration = true;
         preferLiveMixBeforeRegeneration = audioEngine.isPreferLiveTracksMix();
+        pendingTargetedRegen = true;
+        pendingRegenStartBar = safeStart;
+        pendingRegenEndBar = safeEnd;
+        pendingRegenTracks = tracks;
+        pendingRegenSections = sectionNames;
         generationStatus = GenerationStatus::RequestSent;
         generationRequestId = request.requestId;
         generationTaskId.clear();
@@ -6257,13 +6369,35 @@ void MainComponent::dispatchTargetedSectionRegenerate(int startBar,
         lastJsonRpcPollMs = 0;
         jsonRpcMissingResultPolls = 0;
         generationRequestTime = juce::Time::getCurrentTime();
+
+        const juce::String sectionDesc = sectionNames.isEmpty()
+            ? juce::String("section")
+            : sectionNames.joinIntoString(", ");
+        const juce::String tracksBracket = tracks.isEmpty()
+            ? juce::String(" [All Tracks]")
+            : (" [" + tracks.joinIntoString(", ") + "]");
+        const juce::String regenLabel = "Regenerating " + sectionDesc
+            + " (bars " + juce::String(safeStart + 1) + "-" + juce::String(safeEnd) + ")"
+            + tracksBracket + "...";
+
+        if (visualizationPanel)
+            visualizationPanel->setRegeneratingHighlight(safeStart, safeEnd, tracks, true);
         
         oscBridge->sendRegenerate(request);
         appState.setGenerating(true);
+
+        // Immediately push crisp progress state so ProgressOverlay & status banner show exact bars/tracks
+        GenerationProgress initProg;
+        initProg.progress = 0.05f;
+        initProg.stepName = "Regenerating Section";
+        initProg.message = regenLabel;
+        appState.notifyGenerationProgress(initProg);
         
-        currentStatus = "Regenerating bars " + juce::String(startBar + 1) + "-" + juce::String(endBar)
-                      + (request.genre.isNotEmpty() ? (" (" + request.genre + " @ " + juce::String(request.bpm) + " BPM)") : "")
-                      + "...";
+        currentStatus = regenLabel;
+        if (transportBar)
+            transportBar->showTransientStatus(regenLabel, AppColours::primary);
+        if (promptPanel)
+            promptPanel->showStatusNotice("Regenerating", regenLabel);
         repaint();
     }
 }

@@ -208,6 +208,12 @@ public:
     /** Slice 7 (#6 & #7b): Critique sections, live Arranger highlighting & targeted repair callbacks */
     void setSongSectionsForCritique(const std::vector<CritiqueSectionSpec>& sections);
     const std::vector<CritiqueSectionSpec>& getSongSectionsForCritique() const { return critiqueSections; }
+    static std::vector<CritiqueSectionSpec> extractSectionsFromGenerationResult(const GenerationResult& result,
+                                                                                int fallbackTotalBars = 64);
+    void appendRegenerationNoticeCard(const juce::String& title,
+                                      const juce::String& body,
+                                      bool attachCritiqueControls = false);
+    void setNextCompletionCardOverride(const juce::String& title, const juce::String& body);
     ProducerFeedbackPayload buildCritiquePayload(int binaryLabel,
                                                  const juce::String& opinionMarkdown,
                                                  const juce::StringArray& sectionNames,
@@ -550,6 +556,8 @@ private:
     bool hasAck = false;
     GenerationProgress lastProgress;
     AgentBridgeClient rsiBridgeClient;
+    juce::String pendingCompletionCardTitle;
+    juce::String pendingCompletionCardBody;
     
     // Genre presets
     struct GenrePreset

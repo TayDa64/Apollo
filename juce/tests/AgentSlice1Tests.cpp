@@ -4569,6 +4569,236 @@ void testSlice7Round2PolishContracts()
         EXPECT(hasLabelContaining("Export MIDI"));
     }
 }
+
+void testSlice75CritiqueHighlightsSectionsAndRegenContracts()
+{
+    std::cout << "[TEST] Slice 7.5: Strict per-track highlight paint rects, /complete Bridge/Solo sections & regenerating overlay..." << std::endl;
+
+    // -------------------------------------------------------------------------
+    // (a) When highlightedTrackRoles = {"Lead"}, ArrangementView paints highlight
+    //     rects ONLY inside "Guitar (Lead)" Y-bounds (ZERO overlap with
+    //     "Kick (Drums)", "Bass", "Guitar (Keys)", or "Synth Pad")
+    // -------------------------------------------------------------------------
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        auto mixer = ps.getMixerNode();
+        mixer.removeAllChildren(nullptr);
+
+        const juce::StringArray trackNames = {
+            "Kick (Drums)",
+            "Bass",
+            "Guitar (Keys)",
+            "Guitar (Lead)",
+            "Synth Pad"
+        };
+        for (int i = 0; i < trackNames.size(); ++i)
+        {
+            juce::ValueTree tr(Project::IDs::TRACK);
+            tr.setProperty(Project::IDs::index, i, nullptr);
+            tr.setProperty(Project::IDs::name, trackNames[i], nullptr);
+            tr.setProperty(Project::IDs::trackType, "midi", nullptr);
+            tr.setProperty(Project::IDs::volume, 0.8f, nullptr);
+            tr.setProperty(Project::IDs::pan, 0.0f, nullptr);
+            tr.setProperty(Project::IDs::mute, false, nullptr);
+            tr.setProperty(Project::IDs::solo, false, nullptr);
+            mixer.addChild(tr, -1, nullptr);
+        }
+
+        mmg::AudioEngine engine;
+        VisualizationPanel viz(appState, engine);
+        viz.setSize(960, 560);
+
+        const auto kickRect = viz.getTrackLaneScreenBounds(0);
+        const auto bassRect = viz.getTrackLaneScreenBounds(1);
+        const auto keysRect = viz.getTrackLaneScreenBounds(2);
+        const auto leadRect = viz.getTrackLaneScreenBounds(3);
+        const auto padRect  = viz.getTrackLaneScreenBounds(4);
+        EXPECT(leadRect.getHeight() > 0);
+        EXPECT(keysRect.getHeight() > 0);
+        EXPECT(bassRect.getHeight() > 0);
+        EXPECT(kickRect.getHeight() > 0);
+
+        // Section + Lead selected
+        viz.setHighlightedSections({ "Intro" }, { { 1, 4 } }, { "Lead" });
+        const auto leadPaintedRects = viz.getPaintedHighlightRects();
+        EXPECT(!leadPaintedRects.empty());
+        for (const auto& r : leadPaintedRects)
+        {
+            EXPECT(r.getY() >= (float)leadRect.getY() - 1.0f);
+            EXPECT(r.getBottom() <= (float)leadRect.getBottom() + 1.0f);
+            EXPECT(!r.intersects(kickRect.toFloat()));
+            EXPECT(!r.intersects(bassRect.toFloat()));
+            EXPECT(!r.intersects(keysRect.toFloat()));
+            EXPECT(!r.intersects(padRect.toFloat()));
+        }
+
+        // Track-only selection ("Lead" with NO section chip) must ALSO paint strictly inside Guitar (Lead) only
+        viz.setHighlightedSections({}, {}, { "Lead" });
+        const auto trackOnlyRects = viz.getPaintedHighlightRects();
+        EXPECT(!trackOnlyRects.empty());
+        for (const auto& r : trackOnlyRects)
+        {
+            EXPECT(r.getY() >= (float)leadRect.getY() - 1.0f);
+            EXPECT(r.getBottom() <= (float)leadRect.getBottom() + 1.0f);
+            EXPECT(!r.intersects(kickRect.toFloat()));
+            EXPECT(!r.intersects(bassRect.toFloat()));
+            EXPECT(!r.intersects(keysRect.toFloat()));
+            EXPECT(!r.intersects(padRect.toFloat()));
+        }
+
+        // (c) Live regenerating highlight overlay activates, restricts to Lead, and clears cleanly
+        EXPECT(!viz.isRegeneratingHighlightActive());
+        viz.setRegeneratingHighlight(0, 4, { "Lead" }, true);
+        EXPECT(viz.isRegeneratingHighlightActive());
+        EXPECT(viz.getRegeneratingBannerText() == "REGENERATING BARS 1-4 [Lead]...");
+        const auto regenRects = viz.getRegeneratingHighlightRects();
+        EXPECT(!regenRects.empty());
+        for (const auto& r : regenRects)
+        {
+            EXPECT(r.getY() >= (float)leadRect.getY() - 1.0f);
+            EXPECT(r.getBottom() <= (float)leadRect.getBottom() + 1.0f);
+            EXPECT(!r.intersects(kickRect.toFloat()));
+            EXPECT(!r.intersects(bassRect.toFloat()));
+            EXPECT(!r.intersects(keysRect.toFloat()));
+        }
+
+        viz.setRegeneratingHighlight(0, 0, {}, false);
+        EXPECT(!viz.isRegeneratingHighlightActive());
+        EXPECT(viz.getRegeneratingBannerText().isEmpty());
+        EXPECT(viz.getRegeneratingHighlightRects().empty());
+
+        // (d) Slice 7.5 Round-2: Post-repair emerald-green visual diff highlight
+        //     activates strictly on matched track lane(s), displays changed note badge,
+        //     auto-dismisses on new Critique chip selection, and clears cleanly.
+        EXPECT(!viz.isRepairedHighlightActive());
+        viz.setRegeneratingHighlight(0, 4, { "Lead" }, true);
+        EXPECT(viz.isRegeneratingHighlightActive());
+
+        viz.setRepairedHighlight(0, 4, { "Lead" }, "REPAIRED BARS 1-4 [Lead]: 42 notes updated");
+        EXPECT(!viz.isRegeneratingHighlightActive());
+        EXPECT(viz.isRepairedHighlightActive());
+        EXPECT(viz.getRepairedBannerText() == "REPAIRED BARS 1-4 [Lead]: 42 notes updated");
+
+        const auto repairedRects = viz.getRepairedHighlightRects();
+        EXPECT(!repairedRects.empty());
+        for (const auto& r : repairedRects)
+        {
+            EXPECT(r.getY() >= (float)leadRect.getY() - 1.0f);
+            EXPECT(r.getBottom() <= (float)leadRect.getBottom() + 1.0f);
+            EXPECT(!r.intersects(kickRect.toFloat()));
+            EXPECT(!r.intersects(bassRect.toFloat()));
+            EXPECT(!r.intersects(keysRect.toFloat()));
+            EXPECT(!r.intersects(padRect.toFloat()));
+        }
+
+        // Selecting a new Critique chip auto-dismisses the post-repair emerald highlight
+        viz.setHighlightedSections({ "Intro" }, { { 1, 4 } }, { "Bass" });
+        EXPECT(!viz.isRepairedHighlightActive());
+        EXPECT(viz.getRepairedHighlightRects().empty());
+
+        // Explicit clearRepairedHighlight() also clears cleanly (including default badge formatting)
+        viz.setRepairedHighlight(0, 4, { "Lead" });
+        EXPECT(viz.isRepairedHighlightActive());
+        EXPECT(viz.getRepairedBannerText() == "REPAIRED BARS 1-4 [Lead]");
+        viz.clearRepairedHighlight();
+        EXPECT(!viz.isRepairedHighlightActive());
+        EXPECT(viz.getRepairedBannerText().isEmpty());
+        EXPECT(viz.getRepairedHighlightRects().empty());
+    }
+
+    // -------------------------------------------------------------------------
+    // (b) /complete sections array (with Bridge & Solo) parses into
+    //     GenerationResult::sectionSpecs -> PromptPanel chips & Arranger ruler
+    // -------------------------------------------------------------------------
+    {
+        const juce::String completeJson = R"JSON({
+            "request_id": "req-s75-complete",
+            "success": true,
+            "midi_path": "C:/temp/demo_3min.mid",
+            "audio_path": "C:/temp/demo_3min.wav",
+            "duration": 180.0,
+            "sections": [
+                { "name": "Intro", "type": "intro", "start_bar": 1, "end_bar": 4, "bars": 4 },
+                { "name": "Verse 1", "type": "verse", "start_bar": 5, "end_bar": 16, "bars": 12 },
+                { "name": "Pre-Chorus", "type": "pre_chorus", "start_bar": 17, "end_bar": 20, "bars": 4 },
+                { "name": "Chorus 1", "type": "chorus", "start_bar": 21, "end_bar": 32, "bars": 12 },
+                { "name": "Verse 2", "type": "verse", "start_bar": 33, "end_bar": 44, "bars": 12 },
+                { "name": "Chorus 2", "type": "chorus", "start_bar": 45, "end_bar": 56, "bars": 12 },
+                { "name": "Bridge", "type": "bridge", "start_bar": 57, "end_bar": 64, "bars": 8 },
+                { "name": "Solo", "type": "solo", "start_bar": 65, "end_bar": 72, "bars": 8 },
+                { "name": "Final Chorus", "type": "chorus", "start_bar": 73, "end_bar": 84, "bars": 12 },
+                { "name": "Outro", "type": "outro", "start_bar": 85, "end_bar": 88, "bars": 4 }
+            ],
+            "regenerated_bars": [57, 64],
+            "regenerated_tracks": ["Lead"],
+            "changed_note_count": 42,
+            "metadata": {
+                "bpm": 112,
+                "key": "E minor",
+                "genre": "funk"
+            }
+        })JSON";
+
+        const auto genResult = GenerationResult::fromJson(completeJson);
+        EXPECT(genResult.success);
+        EXPECT(genResult.sectionSpecs.size() == 10);
+        EXPECT(genResult.isRegeneration);
+        EXPECT(genResult.regeneratedStartBar == 57);
+        EXPECT(genResult.regeneratedEndBar == 64);
+        EXPECT(genResult.regeneratedTracks.contains("Lead"));
+        EXPECT(genResult.changedNoteCount == 42);
+
+        const auto extracted = PromptPanel::extractSectionsFromGenerationResult(genResult, 88);
+        EXPECT(extracted.size() == 10);
+
+        bool foundBridge = false;
+        bool foundSolo = false;
+        for (const auto& s : extracted)
+        {
+            if (s.name == "Bridge")
+            {
+                foundBridge = true;
+                EXPECT(s.startBar == 57 && s.endBar == 64);
+            }
+            if (s.name == "Solo")
+            {
+                foundSolo = true;
+                EXPECT(s.startBar == 65 && s.endBar == 72);
+            }
+        }
+        EXPECT(foundBridge);
+        EXPECT(foundSolo);
+
+        AppState appState;
+        mmg::AudioEngine engine;
+        PromptPanel panel(appState);
+        panel.setSize(380, 520);
+        VisualizationPanel viz(appState, engine);
+        viz.setSize(960, 520);
+
+        panel.setSongSectionsForCritique(extracted);
+        viz.setSongSections(extracted);
+        EXPECT(viz.getSongSections().size() == 10);
+
+        // Append regeneration start card + completion card with Critique controls
+        panel.appendRegenerationNoticeCard("Targeted Section Repair",
+                                           "Regenerating Bridge (bars 57-64) [Lead] with your critique...",
+                                           false);
+        EXPECT(panel.getLastCardBodyText().contains("Regenerating Bridge (bars 57-64) [Lead]"));
+
+        panel.appendRegenerationNoticeCard("Regeneration Complete",
+                                           "Regenerated bars 57-64 [Lead] cleanly!",
+                                           true);
+        EXPECT(panel.getLastCardBodyText().contains("Regenerated bars 57-64 [Lead] cleanly!"));
+        const auto chipLabels = panel.getLastCardCritiqueSectionChipLabels();
+        EXPECT(chipLabels.contains("Intro"));
+        EXPECT(chipLabels.contains("Pre-Chorus"));
+        EXPECT(chipLabels.contains("Bridge"));
+        EXPECT(chipLabels.contains("Solo"));
+        EXPECT(chipLabels.contains("Outro"));
+    }
+}
 } // namespace
 
 int main()
@@ -4623,6 +4853,8 @@ int main()
     testSlice7PolishCritiqueAndExportContracts();
     resetStore();
     testSlice7Round2PolishContracts();
+    resetStore();
+    testSlice75CritiqueHighlightsSectionsAndRegenContracts();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

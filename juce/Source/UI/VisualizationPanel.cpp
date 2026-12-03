@@ -1776,6 +1776,12 @@ void VisualizationPanel::setSongSections(const std::vector<CritiqueSectionSpec>&
         arrangementView->setSongSections(sections);
 }
 
+const std::vector<CritiqueSectionSpec>& VisualizationPanel::getSongSections() const
+{
+    static const std::vector<CritiqueSectionSpec> empty;
+    return arrangementView != nullptr ? arrangementView->getSongSections() : empty;
+}
+
 juce::Array<int> VisualizationPanel::getHighlightedTrackIndices() const
 {
     return arrangementView != nullptr ? arrangementView->getHighlightedTrackIndices() : juce::Array<int>();
@@ -1786,4 +1792,106 @@ std::vector<juce::Rectangle<int>> VisualizationPanel::getHighlightedTrackLaneBou
     return arrangementView != nullptr
         ? arrangementView->getHighlightedTrackLaneBounds()
         : std::vector<juce::Rectangle<int>>();
+}
+
+std::vector<juce::Rectangle<float>> VisualizationPanel::getPaintedHighlightRects() const
+{
+    return arrangementView != nullptr
+        ? arrangementView->computeActiveHighlightRects()
+        : std::vector<juce::Rectangle<float>>();
+}
+
+std::vector<juce::Rectangle<float>> VisualizationPanel::getRegeneratingHighlightRects() const
+{
+    return arrangementView != nullptr
+        ? arrangementView->computeRegeneratingHighlightRects()
+        : std::vector<juce::Rectangle<float>>();
+}
+
+std::vector<juce::Rectangle<float>> VisualizationPanel::getRepairedHighlightRects() const
+{
+    return arrangementView != nullptr
+        ? arrangementView->computeRepairedHighlightRects()
+        : std::vector<juce::Rectangle<float>>();
+}
+
+void VisualizationPanel::setRegeneratingHighlight(int startBar, int endBar, const juce::StringArray& tracks, bool active)
+{
+    if (arrangementView != nullptr)
+        arrangementView->setRegeneratingHighlight(startBar, endBar, tracks, active);
+}
+
+void VisualizationPanel::clearRegeneratingHighlight()
+{
+    if (arrangementView != nullptr)
+        arrangementView->clearRegeneratingHighlight();
+}
+
+bool VisualizationPanel::isRegeneratingHighlightActive() const
+{
+    return arrangementView != nullptr && arrangementView->isRegeneratingHighlightActive();
+}
+
+juce::String VisualizationPanel::getRegeneratingBannerText() const
+{
+    return arrangementView != nullptr ? arrangementView->getRegeneratingBannerText() : juce::String();
+}
+
+void VisualizationPanel::setRepairedHighlight(int startBar,
+                                              int endBar,
+                                              const juce::StringArray& tracks,
+                                              const juce::String& badgeText)
+{
+    if (arrangementView != nullptr)
+        arrangementView->setRepairedHighlight(startBar, endBar, tracks, badgeText);
+}
+
+void VisualizationPanel::clearRepairedHighlight()
+{
+    if (arrangementView != nullptr)
+        arrangementView->clearRepairedHighlight();
+}
+
+bool VisualizationPanel::isRepairedHighlightActive() const
+{
+    return arrangementView != nullptr && arrangementView->isRepairedHighlightActive();
+}
+
+juce::String VisualizationPanel::getRepairedBannerText() const
+{
+    return arrangementView != nullptr ? arrangementView->getRepairedBannerText() : juce::String();
+}
+
+int VisualizationPanel::getSelectionStartBar() const
+{
+    return arrangementView != nullptr ? arrangementView->getSelectionStartBar() : 0;
+}
+
+int VisualizationPanel::getSelectionEndBar() const
+{
+    return arrangementView != nullptr ? arrangementView->getSelectionEndBar() : 4;
+}
+
+bool VisualizationPanel::hasCustomSelectionRange() const
+{
+    return arrangementView != nullptr && arrangementView->hasCustomSelectionRange();
+}
+
+int VisualizationPanel::getEstimatedSongBars() const
+{
+    return arrangementView != nullptr ? arrangementView->getEstimatedSongBars() : 8;
+}
+
+juce::Rectangle<int> VisualizationPanel::getTrackLaneScreenBounds(int trackIndex) const
+{
+    if (arrangementView == nullptr || trackIndex < 0)
+        return {};
+    const auto layout = arrangementView->getTrackList().computeVerticalLayout();
+    const int rulerBottom = 36 + 36; // toolbarHeight + rulerHeight
+    for (const auto& entry : layout.tracks)
+    {
+        if (entry.trackIndex == trackIndex)
+            return { 248, rulerBottom + entry.y, juce::jmax(0, arrangementView->getWidth() - 248), entry.height };
+    }
+    return {};
 }

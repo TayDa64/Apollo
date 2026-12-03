@@ -43,6 +43,8 @@ from .worker import (
     GenerationResult,
     InstrumentScanWorker,
     build_genre_pack_catalog,
+    normalize_result_sections,
+    synthesize_prompt_if_blank,
 )
 from ..agent_runtime.browser_host import BrowserHostServer
 
@@ -449,15 +451,31 @@ class MusicGenOSCServer:
             if not self._validate_schema_version(schema_version, request_id=request_id):
                 return
             
-            # Validate prompt
-            prompt = data.get("prompt", "").strip()
-            if not prompt:
-                self._send_error(ErrorCode.INVALID_PROMPT, "Prompt is required", request_id=request_id)
-                return
-
             # Phase 5.2: accept optional controls in "options" and/or top-level
             raw_options = data.get("options", {})
             options: Dict[str, Any] = dict(raw_options) if isinstance(raw_options, dict) else {}
+
+            # Validate prompt (allow blank 1-click prompt when musical context is supplied)
+            prompt = str(data.get("prompt", "") or "").strip()
+            has_musical_context = any(
+                bool(data.get(k)) or bool(options.get(k))
+                for k in (
+                    "genre",
+                    "genre_mix",
+                    "bpm",
+                    "key",
+                    "duration_seconds",
+                    "duration_bars",
+                    "bars",
+                    "reference_url",
+                    "reference_genre",
+                    "score_plan",
+                    "vocal_pocket",
+                )
+            )
+            if not prompt and not has_musical_context:
+                self._send_error(ErrorCode.INVALID_PROMPT, "Prompt is required", request_id=request_id)
+                return
 
             score_plan = data.get("score_plan")
             if isinstance(score_plan, str):
@@ -641,6 +659,8 @@ class MusicGenOSCServer:
                 options=options,
                 score_plan=score_plan,
             )
+            if not request.prompt.strip():
+                request.prompt = synthesize_prompt_if_blank(request)
             
             self._log(f"   Request ID: {request_id}" if request_id else "   Request ID: (none)")
             self._log(f"   Genre: {request.genre}" if request.genre else "   Genre: (auto-detect)")
@@ -870,6 +890,265 @@ class MusicGenOSCServer:
         except Exception as e:
             self._send_error(ErrorCode.ANALYZE_FAILED, f"Analysis error: {e}", request_id=request_id)
     
+    def _parse_regenerate_tracks(
+        self,
+        data: Dict[str, Any],
+        options: Dict[str, Any],
+    ) -> List[str]:
+        """Extract normalized target track list from top-level or options keys."""
+        raw_tracks = (
+            data.get("tracks")
+            if data.get("tracks") not in (None, "")
+            else data.get("target_tracks")
+        )
+        if raw_tracks in (None, ""):
+            raw_tracks = options.get("target_tracks")
+        if raw_tracks in (None, ""):
+            raw_tracks = options.get("tracks")
+        if isinstance(raw_tracks, str):
+            return [t.strip() for t in raw_tracks.split(",") if t.strip()]
+        if isinstance(raw_tracks, (list, tuple)):
+            return [str(t).strip() for t in raw_tracks if str(t or "").strip()]
+        return []
+
+    def _build_regeneration_request(
+        self,
+        *,
+        data: Dict[str, Any],
+        options: Dict[str, Any],
+        request_id: str,
+        schema_version: int,
+        start_bar: int,
+        end_bar: int,
+        tracks: List[str],
+        seed_strategy: str,
+        prompt_override: str,
+        critique_markdown: str,
+    ) -> GenerationRequest:
+        """Build a context-preserving GenerationRequest for /regenerate."""
+        from ..prompt_parser import PromptParser
+
+        def _normalize_genre(value: Any) -> str:
+            text = str(value).strip() if value is not None else ""
+            if text.lower() in (
+                "",
+                "auto",
+                "auto-detect",
+                "auto_detect",
+                "auto (from prompt)",
+                "auto_from_prompt",
+            ):
+                return ""
+            return text
+
+        def _positive_bpm(value: Any) -> int:
+            try:
+                bpm_val = int(round(float(value)))
+                return bpm_val if bpm_val > 0 else 0
+            except (TypeError, ValueError):
+                return 0
+
+        cached_context = self._last_render_context or {}
+        last_req: Optional[GenerationRequest] = (
+            self._last_generation_request or cached_context.get("request")
+        )
+        last_res = cached_context.get("result")
+        last_meta: Dict[str, Any] = (
+            getattr(last_res, "metadata", None) if last_res is not None else None
+        ) or {}
+
+        explicit_source_midi = str(
+            data.get("source_midi") or options.get("source_midi") or ""
+        ).strip()
+        fallback_source_midi = (
+            str(getattr(last_res, "midi_path", "") or "").strip()
+            if last_res is not None
+            else ""
+        )
+        source_midi_path = explicit_source_midi or fallback_source_midi
+        source_ctx: Dict[str, Any] = {}
+        if source_midi_path and Path(source_midi_path).is_file():
+            try:
+                from .section_regenerator import infer_song_context_from_midi
+
+                source_ctx = infer_song_context_from_midi(source_midi_path)
+            except Exception:
+                source_ctx = {}
+
+        explicit_prompt = str(prompt_override or options.get("prompt") or "").strip()
+        source_prompt = str(source_ctx.get("prompt") or "").strip()
+        last_prompt = (
+            str(last_req.prompt).strip()
+            if last_req is not None and last_req.prompt
+            else ""
+        )
+        base_song_prompt = source_prompt or last_prompt
+        prompt_text = explicit_prompt or base_song_prompt
+        has_new_prompt_override = bool(
+            explicit_prompt and explicit_prompt.lower() != base_song_prompt.lower()
+        )
+
+        explicit_bpm = _positive_bpm(data.get("bpm")) or _positive_bpm(options.get("bpm"))
+        explicit_genre = _normalize_genre(data.get("genre")) or _normalize_genre(options.get("genre"))
+        explicit_key = str(data.get("key") or options.get("key") or "").strip()
+        explicit_mode = str(data.get("mode") or options.get("mode") or "").strip()
+
+        source_genre = _normalize_genre(source_ctx.get("genre"))
+        source_bpm = _positive_bpm(source_ctx.get("bpm"))
+        source_key = str(source_ctx.get("key") or "").strip()
+        source_mode = str(source_ctx.get("mode") or "").strip()
+
+        prior_genre = (
+            (_normalize_genre(last_req.genre) if last_req is not None else "")
+            or _normalize_genre(last_meta.get("genre"))
+        )
+        prior_bpm = (
+            (_positive_bpm(last_req.bpm) if last_req is not None else 0)
+            or _positive_bpm(last_meta.get("bpm"))
+        )
+        prior_key = (
+            (str(last_req.key or "").strip() if last_req is not None else "")
+            or str(last_meta.get("key") or "").strip()
+        )
+        prior_mode = (
+            (str(last_req.mode or "").strip() if last_req is not None else "")
+            or str(last_meta.get("mode") or "").strip()
+        )
+
+        parser = PromptParser()
+        parsed = parser.parse(prompt_text) if prompt_text else None
+        parsed_mode = (
+            parsed.scale_type.name.lower()
+            if parsed is not None and getattr(parsed, "scale_type", None) is not None
+            else ""
+        )
+        parsed_genre = (
+            _normalize_genre(getattr(parsed, "genre", ""))
+            if parsed is not None
+            else ""
+        )
+        explicit_prompt_bpm = 0
+        explicit_prompt_genre = ""
+        if has_new_prompt_override and parsed is not None:
+            try:
+                main_part, _ = parser._extract_negative_prompt(explicit_prompt)
+                explicit_prompt_bpm = _positive_bpm(parser._extract_bpm(main_part.lower().strip()))
+            except Exception:
+                explicit_prompt_bpm = 0
+            if parsed_genre and (
+                parsed_genre != "trap_soul" or "trap" in explicit_prompt.lower()
+            ):
+                explicit_prompt_genre = parsed_genre
+
+        resolved_genre = (
+            explicit_genre
+            or explicit_prompt_genre
+            or source_genre
+            or prior_genre
+            or parsed_genre
+        )
+        resolved_bpm = (
+            explicit_bpm
+            or explicit_prompt_bpm
+            or source_bpm
+            or prior_bpm
+            or (_positive_bpm(getattr(parsed, "bpm", 0)) if parsed is not None else 0)
+        )
+        resolved_key = (
+            explicit_key
+            or source_key
+            or prior_key
+            or (str(getattr(parsed, "key", "") or "").strip() if parsed is not None else "")
+        )
+        resolved_mode = (
+            explicit_mode
+            or source_mode
+            or prior_mode
+            or parsed_mode
+        )
+
+        if not prompt_text:
+            prompt_parts: List[str] = []
+            if resolved_genre:
+                prompt_parts.append(resolved_genre.replace("_", " "))
+            if resolved_bpm > 0:
+                prompt_parts.append(f"{resolved_bpm} bpm")
+            if resolved_key:
+                prompt_parts.append(f"in {resolved_key} {resolved_mode}".strip())
+            prompt_text = " ".join(prompt_parts).strip() or "regenerate section"
+
+        regen_options: Dict[str, Any] = {
+            **options,
+            "regeneration": True,
+            "start_bar": start_bar,
+            "end_bar": end_bar,
+            "target_tracks": tracks,
+            "seed_strategy": seed_strategy,
+        }
+        if critique_markdown:
+            regen_options["critique_markdown"] = critique_markdown
+        prior_sections = (
+            getattr(last_res, "sections", None)
+            if last_res is not None
+            else None
+        ) or last_meta.get("sections")
+        if isinstance(prior_sections, list) and prior_sections and "source_sections" not in regen_options:
+            regen_options["source_sections"] = list(prior_sections)
+        if source_midi_path:
+            regen_options["source_midi"] = source_midi_path
+        if seed_strategy == "new" and (
+            "seed" not in regen_options or regen_options.get("seed") is None
+        ):
+            regen_options["seed"] = int(time.time() * 1000) % (2**31)
+
+        self._log(
+            f"   Resolved regen context: genre={resolved_genre or 'auto'}, "
+            f"bpm={resolved_bpm}, key={resolved_key} {resolved_mode}, "
+            f"source_midi={Path(source_midi_path).name if source_midi_path else 'none'}"
+        )
+
+        output_dir = str(
+            data.get("output_dir")
+            or options.get("output_dir")
+            or (last_req.output_dir if last_req is not None else "")
+            or self.config.default_output_dir
+            or ""
+        )
+        instruments = (
+            data.get("instruments")
+            or options.get("instruments")
+            or (last_req.instruments if last_req is not None and last_req.instruments else self.config.instrument_paths)
+        )
+        soundfont = str(
+            data.get("soundfont")
+            or options.get("soundfont")
+            or (last_req.soundfont if last_req is not None else "")
+            or self.config.default_soundfont
+            or ""
+        )
+        render_audio = bool(
+            data.get(
+                "render_audio",
+                options.get("render_audio", self.config.auto_render_audio),
+            )
+        )
+
+        return GenerationRequest(
+            request_id=request_id,
+            schema_version=schema_version,
+            prompt=prompt_text,
+            bpm=resolved_bpm,
+            key=resolved_key,
+            mode=resolved_mode,
+            duration_bars=end_bar - start_bar,
+            genre=resolved_genre,
+            output_dir=output_dir,
+            instruments=list(instruments) if isinstance(instruments, (list, tuple)) else [],
+            soundfont=soundfont,
+            render_audio=render_audio,
+            options=regen_options,
+        )
+
     def _handle_regenerate(self, address: str, *args):
         """
         Handle /regenerate message for sectional regeneration.
@@ -905,11 +1184,19 @@ class MusicGenOSCServer:
             
             start_bar = int(data.get("start_bar", 0))
             end_bar = int(data.get("end_bar", start_bar + 4))
-            tracks = data.get("tracks", [])  # Empty = all tracks
-            seed_strategy = data.get("seed_strategy", "new")
-            prompt_override = data.get("prompt", "")
             raw_options = data.get("options", {})
-            options: Dict[str, Any] = raw_options if isinstance(raw_options, dict) else {}
+            options: Dict[str, Any] = dict(raw_options) if isinstance(raw_options, dict) else {}
+            tracks = self._parse_regenerate_tracks(data, options)
+
+            seed_strategy = str(data.get("seed_strategy", "new") or "new")
+            prompt_override = str(data.get("prompt", "") or "")
+            critique_markdown = str(
+                options.get("critique_markdown")
+                or data.get("critique_markdown")
+                or options.get("opinion_markdown")
+                or data.get("opinion_markdown")
+                or ""
+            ).strip()
 
             # Merge persisted overrides (Phase 5.2) with per-request options (per-request wins)
             if self._control_overrides:
@@ -934,230 +1221,18 @@ class MusicGenOSCServer:
                     request_id=request_id
                 )
                 return
-            
-            # Build regeneration request - preserve explicit user choices and prior song context
-            # rather than calling PromptParser("") which defaults to trap_soul at 87 BPM.
-            from ..prompt_parser import PromptParser
-            from .worker import GenerationRequest
 
-            def _normalize_genre(value: Any) -> str:
-                text = str(value).strip() if value is not None else ""
-                if text.lower() in (
-                    "",
-                    "auto",
-                    "auto-detect",
-                    "auto_detect",
-                    "auto (from prompt)",
-                    "auto_from_prompt",
-                ):
-                    return ""
-                return text
-
-            def _positive_bpm(value: Any) -> int:
-                try:
-                    bpm_val = int(round(float(value)))
-                    return bpm_val if bpm_val > 0 else 0
-                except (TypeError, ValueError):
-                    return 0
-
-            cached_context = self._last_render_context or {}
-            last_req: Optional[GenerationRequest] = (
-                self._last_generation_request or cached_context.get("request")
-            )
-            last_res = cached_context.get("result")
-            last_meta: Dict[str, Any] = (
-                getattr(last_res, "metadata", None) if last_res is not None else None
-            ) or {}
-
-            explicit_source_midi = str(
-                data.get("source_midi") or options.get("source_midi") or ""
-            ).strip()
-            fallback_source_midi = (
-                str(getattr(last_res, "midi_path", "") or "").strip()
-                if last_res is not None
-                else ""
-            )
-            source_midi_path = explicit_source_midi or fallback_source_midi
-            source_ctx: Dict[str, Any] = {}
-            if source_midi_path and Path(source_midi_path).is_file():
-                try:
-                    from .section_regenerator import infer_song_context_from_midi
-
-                    source_ctx = infer_song_context_from_midi(source_midi_path)
-                except Exception:
-                    source_ctx = {}
-
-            explicit_prompt = str(prompt_override or options.get("prompt") or "").strip()
-            source_prompt = str(source_ctx.get("prompt") or "").strip()
-            last_prompt = (
-                str(last_req.prompt).strip()
-                if last_req is not None and last_req.prompt
-                else ""
-            )
-            base_song_prompt = source_prompt or last_prompt
-            prompt_text = explicit_prompt or base_song_prompt
-            has_new_prompt_override = bool(
-                explicit_prompt and explicit_prompt.lower() != base_song_prompt.lower()
-            )
-
-            explicit_bpm = _positive_bpm(data.get("bpm")) or _positive_bpm(options.get("bpm"))
-            explicit_genre = _normalize_genre(data.get("genre")) or _normalize_genre(options.get("genre"))
-            explicit_key = str(data.get("key") or options.get("key") or "").strip()
-            explicit_mode = str(data.get("mode") or options.get("mode") or "").strip()
-
-            source_genre = _normalize_genre(source_ctx.get("genre"))
-            source_bpm = _positive_bpm(source_ctx.get("bpm"))
-            source_key = str(source_ctx.get("key") or "").strip()
-            source_mode = str(source_ctx.get("mode") or "").strip()
-
-            prior_genre = (
-                (_normalize_genre(last_req.genre) if last_req is not None else "")
-                or _normalize_genre(last_meta.get("genre"))
-            )
-            prior_bpm = (
-                (_positive_bpm(last_req.bpm) if last_req is not None else 0)
-                or _positive_bpm(last_meta.get("bpm"))
-            )
-            prior_key = (
-                (str(last_req.key or "").strip() if last_req is not None else "")
-                or str(last_meta.get("key") or "").strip()
-            )
-            prior_mode = (
-                (str(last_req.mode or "").strip() if last_req is not None else "")
-                or str(last_meta.get("mode") or "").strip()
-            )
-
-            parser = PromptParser()
-            parsed = parser.parse(prompt_text) if prompt_text else None
-            parsed_mode = (
-                parsed.scale_type.name.lower()
-                if parsed is not None and getattr(parsed, "scale_type", None) is not None
-                else ""
-            )
-            parsed_genre = (
-                _normalize_genre(getattr(parsed, "genre", ""))
-                if parsed is not None
-                else ""
-            )
-            # PromptParser.parse() always falls back to trap_soul / 87 / C / minor when a
-            # parameter is absent from the prompt text. Only allow prompt-parsed values to
-            # override loaded/prior song context when explicitly present in a new prompt override.
-            explicit_prompt_bpm = 0
-            explicit_prompt_genre = ""
-            if has_new_prompt_override and parsed is not None:
-                try:
-                    main_part, _ = parser._extract_negative_prompt(explicit_prompt)
-                    explicit_prompt_bpm = _positive_bpm(parser._extract_bpm(main_part.lower().strip()))
-                except Exception:
-                    explicit_prompt_bpm = 0
-                if parsed_genre and (
-                    parsed_genre != "trap_soul" or "trap" in explicit_prompt.lower()
-                ):
-                    explicit_prompt_genre = parsed_genre
-
-            resolved_genre = (
-                explicit_genre
-                or explicit_prompt_genre
-                or source_genre
-                or prior_genre
-                or parsed_genre
-            )
-
-            resolved_bpm = (
-                explicit_bpm
-                or explicit_prompt_bpm
-                or source_bpm
-                or prior_bpm
-                or (_positive_bpm(getattr(parsed, "bpm", 0)) if parsed is not None else 0)
-            )
-
-            resolved_key = (
-                explicit_key
-                or source_key
-                or prior_key
-                or (str(getattr(parsed, "key", "") or "").strip() if parsed is not None else "")
-            )
-
-            resolved_mode = (
-                explicit_mode
-                or source_mode
-                or prior_mode
-                or parsed_mode
-            )
-
-            if not prompt_text:
-                prompt_parts = []
-                if resolved_genre:
-                    prompt_parts.append(resolved_genre.replace("_", " "))
-                if resolved_bpm > 0:
-                    prompt_parts.append(f"{resolved_bpm} bpm")
-                if resolved_key:
-                    prompt_parts.append(
-                        f"in {resolved_key} {resolved_mode}".strip()
-                    )
-                prompt_text = " ".join(prompt_parts).strip() or "regenerate section"
-
-            regen_options: Dict[str, Any] = {
-                **options,
-                "regeneration": True,
-                "start_bar": start_bar,
-                "end_bar": end_bar,
-                "target_tracks": tracks,
-                "seed_strategy": seed_strategy,
-            }
-            if source_midi_path:
-                regen_options["source_midi"] = source_midi_path
-            if seed_strategy == "new" and (
-                "seed" not in regen_options or regen_options.get("seed") is None
-            ):
-                regen_options["seed"] = int(time.time() * 1000) % (2**31)
-
-            self._log(
-                f"   Resolved regen context: genre={resolved_genre or 'auto'}, "
-                f"bpm={resolved_bpm}, key={resolved_key} {resolved_mode}, "
-                f"source_midi={Path(source_midi_path).name if source_midi_path else 'none'}"
-            )
-
-            output_dir = str(
-                data.get("output_dir")
-                or options.get("output_dir")
-                or (last_req.output_dir if last_req is not None else "")
-                or self.config.default_output_dir
-                or ""
-            )
-            instruments = (
-                data.get("instruments")
-                or options.get("instruments")
-                or (last_req.instruments if last_req is not None and last_req.instruments else self.config.instrument_paths)
-            )
-            soundfont = str(
-                data.get("soundfont")
-                or options.get("soundfont")
-                or (last_req.soundfont if last_req is not None else "")
-                or self.config.default_soundfont
-                or ""
-            )
-            render_audio = bool(
-                data.get(
-                    "render_audio",
-                    options.get("render_audio", self.config.auto_render_audio),
-                )
-            )
-
-            regen_request = GenerationRequest(
+            regen_request = self._build_regeneration_request(
+                data=data,
+                options=options,
                 request_id=request_id,
                 schema_version=schema_version,
-                prompt=prompt_text,
-                bpm=resolved_bpm,
-                key=resolved_key,
-                mode=resolved_mode,
-                duration_bars=end_bar - start_bar,
-                genre=resolved_genre,
-                output_dir=output_dir,
-                instruments=list(instruments) if isinstance(instruments, (list, tuple)) else [],
-                soundfont=soundfont,
-                render_audio=render_audio,
-                options=regen_options,
+                start_bar=start_bar,
+                end_bar=end_bar,
+                tracks=tracks,
+                seed_strategy=seed_strategy,
+                prompt_override=prompt_override,
+                critique_markdown=critique_markdown,
             )
 
             if self._gen_worker is None:
@@ -1177,13 +1252,20 @@ class MusicGenOSCServer:
             self._pending_generation_request = regen_request
             self._last_generation_request = regen_request
 
-            # Send status update
+            # Send status update & immediate progress naming exact bars & tracks
+            tracks_label = ", ".join(tracks) if tracks else "all tracks"
             self._send_status("regeneration_started", {
                 "task_id": task_id,
                 "start_bar": start_bar,
                 "end_bar": end_bar,
                 "tracks": tracks,
+                "has_critique": bool(critique_markdown),
             }, request_id=request_id)
+            self._on_progress(
+                GenerationStep.INITIALIZING,
+                0.05,
+                f"Regenerating bars {start_bar + 1}-{end_bar} [{tracks_label}]...",
+            )
             
         except json.JSONDecodeError as e:
             self._send_error(ErrorCode.INVALID_MESSAGE, f"Invalid JSON: {e}", request_id=request_id)
@@ -2328,6 +2410,12 @@ class MusicGenOSCServer:
     def _on_generation_complete(self, result: GenerationResult):
         """Called by worker when generation completes."""
         payload = result.to_dict()
+        if not isinstance(payload.get("sections"), list):
+            payload["sections"] = normalize_result_sections(
+                result.sections or (result.metadata.get("sections") if isinstance(result.metadata, dict) else None),
+                midi_path=result.midi_path,
+                genre=str((result.metadata or {}).get("genre") or "") if isinstance(result.metadata, dict) else "",
+            )
         if isinstance(result.metadata, dict):
             if "verifier_diagnostic" not in payload and isinstance(result.metadata.get("verifier_diagnostic"), dict):
                 payload["verifier_diagnostic"] = result.metadata["verifier_diagnostic"]

@@ -12,6 +12,8 @@ import json
 import math
 import random
 import re
+import zlib
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -244,9 +246,22 @@ def infer_song_context_from_midi(source_midi: str | Path) -> Dict[str, Any]:
         "soundfont": "",
         "instrument_patches": [],
         "instruments_used": [],
+        "sections": [],
         "total_bars": 0,
         "time_signature": (4, 4),
     }
+
+    def _clean_section_list(raw: Any) -> List[Dict[str, Any]]:
+        if not isinstance(raw, list):
+            return []
+        cleaned: List[Dict[str, Any]] = []
+        for item in raw:
+            if isinstance(item, dict):
+                nm = str(item.get("name") or "").strip().lower()
+                if nm.startswith("regen_bars_"):
+                    continue
+                cleaned.append(dict(item))
+        return cleaned
 
     if not midi_path.exists() or not midi_path.is_file():
         return ctx
@@ -271,12 +286,19 @@ def infer_song_context_from_midi(source_midi: str | Path) -> Dict[str, Any]:
             m = str(parsed.get("scale") or parsed.get("mode") or "").strip().lower()
             if m:
                 ctx["mode"] = m
+        top_secs = _clean_section_list(meta_entry.get("sections"))
+        if top_secs:
+            ctx["sections"] = top_secs
         outputs = meta_entry.get("outputs")
         if isinstance(outputs, dict):
             if isinstance(outputs.get("instrument_patches"), list):
                 ctx["instrument_patches"] = outputs["instrument_patches"]
             if isinstance(outputs.get("instruments_used"), list):
                 ctx["instruments_used"] = outputs["instruments_used"]
+            if not ctx["sections"]:
+                out_secs = _clean_section_list(outputs.get("sections"))
+                if out_secs:
+                    ctx["sections"] = out_secs
 
     # 2. Sibling *_render_report.json (authoritative even when project_metadata.json was pruned)
     report = _read_render_report(midi_path)
@@ -298,6 +320,12 @@ def infer_song_context_from_midi(source_midi: str | Path) -> Dict[str, Any]:
                 ctx["soundfont"] = sf
         if not ctx["instrument_patches"] and isinstance(report.get("instrument_patches"), list):
             ctx["instrument_patches"] = report["instrument_patches"]
+        if not ctx["sections"]:
+            rep_secs = _clean_section_list(report.get("sections"))
+            if not rep_secs and isinstance(report.get("score_plan"), dict):
+                rep_secs = _clean_section_list(report["score_plan"].get("sections"))
+            if rep_secs:
+                ctx["sections"] = rep_secs
 
     # 3. Canonical filename pattern (<genre>_<bpm>bpm_<key><scale>_...)
     fn_ctx = _parse_context_from_filename(midi_path)
@@ -683,6 +711,386 @@ def _select_candidate_track_for_source(
     return best_idx, candidate_entries[best_idx][1]
 
 
+def parse_critique_directives(critique_markdown: Optional[str]) -> Dict[str, Any]:
+    """Parse producer Markdown critique into concrete musical regeneration directives."""
+    raw = str(critique_markdown or "").strip()
+    low = raw.lower()
+    if not low:
+        return {
+            "raw": "",
+            "register_shift": 0,
+            "density_delta": "neutral",
+            "harmonic_contrast": False,
+            "stronger_hook": False,
+            "velocity_delta": 0,
+            "has_directives": False,
+        }
+
+    # Register shift (+12 higher / -12 lower)
+    higher_terms = (
+        "higher",
+        "octave up",
+        "lift",
+        "brighter",
+        "soar",
+        "stand out",
+        "cut through",
+        "upper register",
+        "pitch up",
+        "transpose up",
+    )
+    lower_terms = (
+        "lower",
+        "octave down",
+        "deeper",
+        "darker",
+        "warmer",
+        "lower register",
+        "pitch down",
+        "transpose down",
+        "subbier",
+    )
+    wants_higher = any(term in low for term in higher_terms)
+    wants_lower = any(term in low for term in lower_terms)
+    if wants_higher and not wants_lower:
+        register_shift = 12
+    elif wants_lower and not wants_higher:
+        register_shift = -12
+    else:
+        register_shift = 0
+
+    # Rhythmic density (sparser vs denser)
+    sparser_terms = (
+        "simpler",
+        "sparser",
+        "sparse",
+        "less busy",
+        "too busy",
+        "strip back",
+        "stripped back",
+        "minimal",
+        "fewer notes",
+        "less notes",
+        "more space",
+        "breathe",
+        "thin out",
+        "calmer",
+        "laid back",
+        "vocal pocket",
+        "room for vocals",
+    )
+    denser_terms = (
+        "denser",
+        "busier",
+        "more active",
+        "more notes",
+        "double time",
+        "16th",
+        "driving",
+        "more fills",
+        "more groove",
+        "more movement",
+        "more energy",
+        "more intense",
+        "more bass pocket",
+        "faster",
+    )
+    wants_sparser = any(term in low for term in sparser_terms)
+    wants_denser = any(term in low for term in denser_terms)
+    if wants_sparser and not wants_denser:
+        density_delta = "sparser"
+    elif wants_denser and not wants_sparser:
+        density_delta = "denser"
+    else:
+        density_delta = "neutral"
+
+    # Harmonic contrast
+    harmonic_terms = (
+        "different chord",
+        "chords",
+        "chord",
+        "harmonic",
+        "harmony",
+        "contrast",
+        "reharm",
+        "fresh",
+        "departure",
+        "tension",
+        "modulat",
+        "jazzy",
+        "extended",
+        "color",
+        "progression",
+    )
+    harmonic_contrast = any(term in low for term in harmonic_terms)
+
+    # Stronger hook / accent
+    hook_terms = (
+        "hook",
+        "catchy",
+        "catchier",
+        "stronger",
+        "punchier",
+        "anthem",
+        "stand out",
+        "melody",
+        "lead",
+        "solo",
+        "climax",
+    )
+    stronger_hook = any(term in low for term in hook_terms)
+
+    # Velocity / dynamic delta
+    louder_terms = (
+        "louder",
+        "stronger",
+        "punchier",
+        "harder",
+        "accent",
+        "anthem",
+        "energetic",
+        "epic",
+        "stand out",
+        "lift",
+        "driving",
+    )
+    softer_terms = (
+        "softer",
+        "quieter",
+        "gentle",
+        "subtle",
+        "mellow",
+        "calmer",
+        "restrained",
+        "pull back",
+    )
+    wants_louder = any(term in low for term in louder_terms)
+    wants_softer = any(term in low for term in softer_terms)
+    if wants_louder and not wants_softer:
+        velocity_delta = 14
+    elif wants_softer and not wants_louder:
+        velocity_delta = -14
+    else:
+        velocity_delta = 0
+
+    return {
+        "raw": raw,
+        "register_shift": register_shift,
+        "density_delta": density_delta,
+        "harmonic_contrast": harmonic_contrast,
+        "stronger_hook": stronger_hook,
+        "velocity_delta": velocity_delta,
+        "has_directives": True,
+    }
+
+
+def _extract_critique_text(
+    critique_markdown: Optional[str],
+    prompt: str,
+    options: Optional[Dict[str, Any]],
+) -> str:
+    """Resolve effective critique Markdown from explicit arg, options dict, or prompt suffix."""
+    if critique_markdown and str(critique_markdown).strip():
+        return str(critique_markdown).strip()
+    if isinstance(options, dict):
+        for key in ("critique_markdown", "opinion_markdown", "critique"):
+            val = str(options.get(key) or "").strip()
+            if val:
+                return val
+    prompt_str = str(prompt or "")
+    marker = "critique repair:"
+    idx = prompt_str.lower().find(marker)
+    if idx >= 0:
+        extracted = prompt_str[idx + len(marker) :].strip()
+        if "negative prompt:" in extracted.lower():
+            neg_idx = extracted.lower().find("negative prompt:")
+            extracted = extracted[:neg_idx].strip()
+        if extracted:
+            return extracted
+    return ""
+
+
+def _apply_critique_to_window_notes(
+    notes: Sequence[Tuple[int, int, int, int, int]],
+    *,
+    directives: Dict[str, Any],
+    role: str,
+    start_tick: int,
+    end_tick: int,
+    channel: int,
+    key: str,
+    scale_type: ScaleType,
+    ticks_per_beat: int,
+    rng: random.Random,
+) -> List[Tuple[int, int, int, int, int]]:
+    """Apply concrete critique-guided musical transformations strictly inside `[start_tick, end_tick)`."""
+    if not notes or not directives.get("has_directives"):
+        return list(notes)
+
+    is_drum = role == "drums" or channel == 9
+    register_shift = int(directives.get("register_shift") or 0)
+    density_delta = str(directives.get("density_delta") or "neutral")
+    harmonic_contrast = bool(directives.get("harmonic_contrast"))
+    stronger_hook = bool(directives.get("stronger_hook"))
+    velocity_delta = int(directives.get("velocity_delta") or 0)
+
+    tpb = max(1, int(ticks_per_beat))
+    bar_ticks = tpb * 4
+
+    if is_drum:
+        working: List[Tuple[int, int, int, int, int]] = list(notes)
+        if density_delta == "sparser":
+            # Retain downbeat kicks & backbeat snares; thin dense hi-hats/percussion
+            kept: List[Tuple[int, int, int, int, int]] = []
+            for idx, (s, e, ch, pitch, vel) in enumerate(working):
+                bar_pos = (s - start_tick) % bar_ticks
+                on_quarter = (bar_pos % tpb) < max(1, tpb // 8)
+                is_core = pitch in (35, 36, 38, 40)
+                if (is_core and on_quarter) or (idx % 2 == 0 and on_quarter):
+                    kept.append((s, e, ch, pitch, vel))
+            if kept:
+                working = kept
+        elif density_delta == "denser":
+            # Add syncopated 8th/16th closed hi-hat & ghost snare hits strictly within window
+            step = max(1, tpb // 2)
+            existing_hits = {(s // max(1, tpb // 4), p) for s, _, _, p, _ in working}
+            added: List[Tuple[int, int, int, int, int]] = []
+            cursor = start_tick
+            beat_idx = 0
+            while cursor < end_tick:
+                grid_key = (cursor // max(1, tpb // 4), 42)
+                if grid_key not in existing_hits:
+                    hit_vel = max(55, min(115, 82 + velocity_delta + (10 if beat_idx % 2 == 0 else -6)))
+                    added.append((cursor, min(end_tick, cursor + max(1, step // 2)), channel, 42, hit_vel))
+                # Ghost snare on the 'a' of beat 2 or 4
+                if beat_idx % 4 == 3:
+                    ghost_t = cursor + max(1, step // 2)
+                    if ghost_t < end_tick:
+                        added.append((ghost_t, min(end_tick, ghost_t + max(1, step // 2)), channel, 38, 68))
+                cursor += step
+                beat_idx += 1
+            working.extend(added)
+
+        if velocity_delta != 0:
+            working = [
+                (s, e, ch, p, max(30, min(125, v + velocity_delta)))
+                for s, e, ch, p, v in working
+            ]
+        working.sort(key=lambda n: (n[0], n[3]))
+        return working
+
+    # Pitched tracks (melody, chords, bass, strings_brass)
+    scale_notes = sorted(set(get_scale_notes(key or "C", scale_type, octave=1, num_octaves=7)))
+    if not scale_notes:
+        scale_notes = list(range(36, 96))
+
+    range_bounds: Dict[str, Tuple[int, int]] = {
+        "bass": (28, 58),
+        "chords": (45, 84),
+        "strings_brass": (43, 91),
+        "melody": (50, 96),
+    }
+    lo_pitch, hi_pitch = range_bounds.get(role, (42, 92))
+
+    def _snap_to_scale(target_pitch: int) -> int:
+        clamped = max(lo_pitch, min(hi_pitch, int(target_pitch)))
+        return min(scale_notes, key=lambda sp: abs(sp - clamped))
+
+    def _shift_scale_degree(pitch: int, steps: int) -> int:
+        nearest_idx = min(range(len(scale_notes)), key=lambda i: abs(scale_notes[i] - pitch))
+        new_idx = max(0, min(len(scale_notes) - 1, nearest_idx + steps))
+        cand = scale_notes[new_idx]
+        while cand > hi_pitch and new_idx > 0:
+            new_idx -= 1
+            cand = scale_notes[new_idx]
+        while cand < lo_pitch and new_idx < len(scale_notes) - 1:
+            new_idx += 1
+            cand = scale_notes[new_idx]
+        return cand
+
+    transformed: List[Tuple[int, int, int, int, int]] = []
+    for idx, (s, e, ch, pitch, vel) in enumerate(notes):
+        new_pitch = pitch
+
+        # 1. Explicit register shift (higher / lower)
+        if register_shift != 0:
+            shifted = pitch + register_shift
+            if shifted > hi_pitch and register_shift > 0:
+                shifted = min(hi_pitch, pitch + 7)
+            elif shifted < lo_pitch and register_shift < 0:
+                shifted = max(lo_pitch, pitch - 7)
+            new_pitch = _snap_to_scale(shifted)
+            if new_pitch == pitch:
+                new_pitch = _shift_scale_degree(pitch, 3 if register_shift > 0 else -3)
+
+        # 2. Harmonic contrast: shift diatonic degree for modal/chord departure
+        if harmonic_contrast:
+            deg_shift = 2 if (idx % 2 == 0) else 3
+            if register_shift < 0:
+                deg_shift = -deg_shift
+            new_pitch = _shift_scale_degree(new_pitch, deg_shift)
+
+        # 3. Stronger hook contour lift when no explicit register shift was requested
+        if stronger_hook and register_shift == 0 and role in ("melody", "strings_brass"):
+            bar_pos = (s - start_tick) % bar_ticks
+            lift_steps = 2 if bar_pos < tpb * 2 else 1
+            new_pitch = _shift_scale_degree(new_pitch, lift_steps)
+
+        vel_boost = velocity_delta + (8 if (stronger_hook and velocity_delta == 0) else 0)
+        new_vel = max(32, min(124, vel + vel_boost))
+        transformed.append((s, e, ch, new_pitch, new_vel))
+
+        # For harmonic contrast on chords/keys, add an upper diatonic color tone (3rd/7th)
+        if harmonic_contrast and role in ("chords", "strings_brass") and idx % 2 == 0:
+            color_pitch = _shift_scale_degree(new_pitch, 2)
+            if color_pitch != new_pitch:
+                transformed.append((s, e, ch, color_pitch, max(35, min(118, new_vel - 6))))
+
+    # 4. Rhythmic density sculpting (denser vs sparser)
+    if density_delta == "sparser" and len(transformed) > 2:
+        # Keep downbeats / strong beats and thin weak subdivisions
+        by_bar: Dict[int, List[Tuple[int, int, int, int, int]]] = {}
+        for item in transformed:
+            b_idx = (item[0] - start_tick) // bar_ticks
+            by_bar.setdefault(b_idx, []).append(item)
+        thinned: List[Tuple[int, int, int, int, int]] = []
+        for b_idx in sorted(by_bar.keys()):
+            bar_notes = by_bar[b_idx]
+            keep_count = max(1, (len(bar_notes) + 1) // 2)
+            # Prefer notes closest to strong beats (beat 1 & beat 3)
+            bar_notes_sorted = sorted(
+                bar_notes,
+                key=lambda n: (((n[0] - start_tick) % (tpb * 2)), n[0]),
+            )
+            thinned.extend(bar_notes_sorted[:keep_count])
+        if thinned:
+            transformed = thinned
+    elif density_delta == "denser":
+        subdivided: List[Tuple[int, int, int, int, int]] = []
+        eighth = max(1, tpb // 2)
+        for s, e, ch, pitch, vel in transformed:
+            dur = e - s
+            if dur >= tpb:
+                mid = s + dur // 2
+                subdivided.append((s, max(s + 1, mid), ch, pitch, vel))
+                pass_step = rng.choice([-1, 1, 2])
+                pass_pitch = _shift_scale_degree(pitch, pass_step)
+                pass_vel = max(35, min(122, vel - 4))
+                if mid < end_tick:
+                    subdivided.append((mid, min(end_tick, e), ch, pass_pitch, pass_vel))
+            else:
+                subdivided.append((s, e, ch, pitch, vel))
+                # Add a lively passing 8th note after short notes when space allows
+                next_s = s + eighth
+                if next_s + eighth <= end_tick and rng.random() < 0.55:
+                    pass_pitch = _shift_scale_degree(pitch, rng.choice([-1, 1, 2]))
+                    subdivided.append((next_s, min(end_tick, next_s + eighth), ch, pass_pitch, max(35, vel - 6)))
+        transformed = subdivided
+
+    transformed.sort(key=lambda n: (n[0], n[3]))
+    return transformed
+
+
 def splice_section_into_midi(
     source_midi: mido.MidiFile,
     candidate_midi: mido.MidiFile,
@@ -692,6 +1100,7 @@ def splice_section_into_midi(
     key: str = "C",
     scale_type: ScaleType = ScaleType.MINOR,
     seed: int = 0,
+    critique_directives: Optional[Dict[str, Any]] = None,
 ) -> mido.MidiFile:
     """Splice freshly generated candidate MIDI into `[start_bar, end_bar)` of `source_midi`.
 
@@ -700,6 +1109,8 @@ def splice_section_into_midi(
     - All notes outside `[start_tick, end_tick)` preserved bit-for-bit.
     - Notes crossing `start_tick` are cleanly terminated at `start_tick` (no stuck notes).
     - Non-target tracks are completely untouched when `target_tracks` is non-empty.
+    - Optional `critique_directives` apply concrete musical adjustments strictly within
+      `[start_tick, end_tick)` and matched `target_tracks`.
     """
     timing = _inspect_midi_timing(source_midi)
     src_tpb = timing["ticks_per_beat"]
@@ -742,6 +1153,7 @@ def splice_section_into_midi(
 
         src_notes, src_controls = _extract_notes_and_controls(track)
         target_ch = profile["channel"]
+        orig_window_notes = [n for n in src_notes if start_tick <= n[0] < end_tick]
 
         # Keep all notes outside [start_tick, end_tick); clamp boundary-crossing notes at start_tick
         kept_notes: List[Tuple[int, int, int, int, int]] = []
@@ -780,6 +1192,48 @@ def splice_section_into_midi(
                 ticks_per_beat=src_tpb,
             )
 
+        if critique_directives and critique_directives.get("has_directives"):
+            injected_notes = _apply_critique_to_window_notes(
+                injected_notes,
+                directives=critique_directives,
+                role=profile["role"],
+                start_tick=start_tick,
+                end_tick=end_tick,
+                channel=target_ch,
+                key=key,
+                scale_type=scale_type,
+                ticks_per_beat=src_tpb,
+                rng=rng,
+            )
+
+        # Guarantee audible & visible variation if candidate accidentally duplicated the prior take
+        if orig_window_notes and injected_notes == orig_window_notes:
+            alt_rng = random.Random(int(seed) + 7919)
+            injected_notes = _create_scale_locked_variation(
+                source_notes=src_notes,
+                start_tick=start_tick,
+                end_tick=end_tick,
+                channel=target_ch,
+                is_drum=(profile["role"] == "drums"),
+                key=key,
+                scale_type=scale_type,
+                rng=alt_rng,
+                ticks_per_beat=src_tpb,
+            )
+            if critique_directives and critique_directives.get("has_directives"):
+                injected_notes = _apply_critique_to_window_notes(
+                    injected_notes,
+                    directives=critique_directives,
+                    role=profile["role"],
+                    start_tick=start_tick,
+                    end_tick=end_tick,
+                    channel=target_ch,
+                    key=key,
+                    scale_type=scale_type,
+                    ticks_per_beat=src_tpb,
+                    rng=alt_rng,
+                )
+
         merged_notes = kept_notes + injected_notes
         merged_notes.sort(key=lambda n: (n[0], n[3]))
         out_midi.tracks.append(_build_track_from_events(merged_notes, src_controls))
@@ -787,12 +1241,79 @@ def splice_section_into_midi(
     return out_midi
 
 
+def count_changed_notes_in_window(
+    source_midi: mido.MidiFile,
+    spliced_midi: mido.MidiFile,
+    start_bar: int,
+    end_bar: int,
+    target_tracks: Sequence[str] = (),
+) -> int:
+    """Count notes modified/replaced inside `[start_bar, end_bar)` on matched target tracks.
+
+    For each matched track, computes ``max(added_or_modified, removed_or_replaced)`` using
+    multiset note differences inside `[start_tick, end_tick)` so replacing 16 notes reports
+    16 (not 32), thinning 32 notes down to 12 reports 20, and identical windows report 0.
+    """
+    timing = _inspect_midi_timing(source_midi)
+    ticks_per_bar = timing["ticks_per_bar"]
+    start_tick = max(0, int(start_bar)) * ticks_per_bar
+    end_tick = max(start_bar + 1, int(end_bar)) * ticks_per_bar
+
+    total_changed = 0
+    for src_track, new_track in zip(source_midi.tracks, spliced_midi.tracks):
+        profile = _extract_track_profile(src_track)
+        if profile["note_count"] == 0 or not _track_matches_filter(profile, target_tracks):
+            continue
+        src_notes, _ = _extract_notes_and_controls(src_track)
+        new_notes, _ = _extract_notes_and_controls(new_track)
+        orig_win = [n for n in src_notes if start_tick <= n[0] < end_tick]
+        new_win = [n for n in new_notes if start_tick <= n[0] < end_tick]
+        orig_ctr = Counter(orig_win)
+        new_ctr = Counter(new_win)
+        added_or_modified = sum((new_ctr - orig_ctr).values())
+        removed_or_replaced = sum((orig_ctr - new_ctr).values())
+        total_changed += max(added_or_modified, removed_or_replaced)
+    return int(total_changed)
+
+
 # =============================================================================
 # FULL SECTION REGENERATION PIPELINE
 # =============================================================================
 
-def _choose_section_type(start_bar: int, end_bar: int, total_bars: int) -> SectionType:
+def _choose_section_type(
+    start_bar: int,
+    end_bar: int,
+    total_bars: int,
+    song_sections: Optional[Sequence[Dict[str, Any]]] = None,
+) -> SectionType:
     """Pick an appropriate section energy profile for the highlighted bar window."""
+    if song_sections:
+        target_bar_1based = int(start_bar) + 1
+        for sec in song_sections:
+            if not isinstance(sec, dict):
+                continue
+            try:
+                sb = int(sec.get("start_bar", 0))
+                eb = int(sec.get("end_bar", 0))
+            except (TypeError, ValueError):
+                continue
+            if sb <= target_bar_1based <= eb:
+                raw_type = str(sec.get("type") or sec.get("name") or "").strip().lower()
+                type_map = {
+                    "intro": SectionType.INTRO,
+                    "verse": SectionType.VERSE,
+                    "pre_chorus": SectionType.PRE_CHORUS,
+                    "chorus": SectionType.CHORUS,
+                    "drop": SectionType.DROP,
+                    "bridge": SectionType.BRIDGE,
+                    "breakdown": SectionType.BREAKDOWN,
+                    "buildup": SectionType.BUILDUP,
+                    "solo": SectionType.SOLO,
+                    "outro": SectionType.OUTRO,
+                    "variation": SectionType.VARIATION,
+                }
+                if raw_type in type_map:
+                    return type_map[raw_type]
     if total_bars <= 0:
         return SectionType.CHORUS
     if start_bar == 0 and end_bar <= max(4, total_bars // 4):
@@ -1004,6 +1525,8 @@ def regenerate_section(
     soundfont_path: str = "",
     render_audio: bool = True,
     progress_callback: Optional[ProgressCallback] = None,
+    critique_markdown: Optional[str] = None,
+    options: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Regenerate `[start_bar, end_bar)` of `source_midi_path`, splice into the full
     arrangement, optionally render mastered WAV, and persist truthful project metadata.
@@ -1018,11 +1541,17 @@ def regenerate_section(
 
     start_bar = max(0, int(start_bar))
     end_bar = max(start_bar + 1, int(end_bar))
+    norm_target_tracks = [str(t).strip() for t in (target_tracks or ()) if str(t or "").strip()]
+    tracks_label = ", ".join(norm_target_tracks) if norm_target_tracks else "all tracks"
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    _progress("parsing", 0.1, "Inspecting source song context...")
+    _progress(
+        "parsing",
+        0.1,
+        f"Inspecting context for bars {start_bar + 1}-{end_bar} [{tracks_label}]...",
+    )
     inferred = infer_song_context_from_midi(src_path)
 
     source_midi = mido.MidiFile(str(src_path))
@@ -1035,6 +1564,9 @@ def regenerate_section(
     resolved_key = _normalize_key_token(key) or inferred["key"] or "C"
     resolved_mode = (mode or "").strip().lower() or inferred["mode"] or "minor"
     resolved_prompt = (prompt or "").strip() or inferred["prompt"]
+
+    effective_critique = _extract_critique_text(critique_markdown, resolved_prompt, options)
+    critique_directives = parse_critique_directives(effective_critique)
 
     if not resolved_prompt:
         parts = []
@@ -1067,32 +1599,84 @@ def regenerate_section(
     if seed is None:
         import time
 
-        seed = int(time.time() * 1000) % (2**31)
+        base_seed = int(time.time() * 1000) % (2**31)
+    else:
+        base_seed = int(seed)
+
+    # Bump variation seed deterministically when a critique is provided so regeneration
+    # always explores a fresh musical take rather than repeating the same seed.
+    if effective_critique:
+        sig = f"{effective_critique}|{start_bar}:{end_bar}|{','.join(norm_target_tracks)}"
+        critique_bump = (zlib.crc32(sig.encode("utf-8")) & 0x7FFFFFFF) or 1337
+        effective_seed = (base_seed + critique_bump + 104729) % (2**31)
+        if effective_seed == base_seed:
+            effective_seed = (base_seed + 104729) % (2**31)
+    else:
+        effective_seed = base_seed
+
+    # Resolve full song sections so regeneration preserves Bridge/Solo & exact bar ranges
+    from .worker import normalize_result_sections
+
+    raw_song_sections: Any = None
+    if isinstance(options, dict) and isinstance(options.get("source_sections"), list) and options["source_sections"]:
+        raw_song_sections = options["source_sections"]
+    elif inferred.get("sections"):
+        raw_song_sections = inferred["sections"]
+
+    total_song_bars = max(timing["total_bars"], end_bar)
+    song_sections = normalize_result_sections(
+        raw_song_sections,
+        total_bars=total_song_bars,
+        genre=parsed.genre,
+    )
 
     _progress(
         "arranging",
         0.25,
-        f"Regenerating bars {start_bar + 1}-{end_bar} ({parsed.genre} @ {resolved_bpm} BPM in {resolved_key} {parsed.scale_type.name.lower()})...",
+        f"Regenerating bars {start_bar + 1}-{end_bar} [{tracks_label}] ({parsed.genre} @ {resolved_bpm} BPM in {resolved_key} {parsed.scale_type.name.lower()})...",
     )
-    section_type = _choose_section_type(start_bar, end_bar, timing["total_bars"])
+    section_type = _choose_section_type(
+        start_bar,
+        end_bar,
+        timing["total_bars"],
+        song_sections=song_sections,
+    )
     candidate_midi = _generate_candidate_section_midi(
         parsed=parsed,
         section_bars=section_bars,
         section_type=section_type,
         time_signature=timing["time_signature"],
-        seed=seed,
+        seed=effective_seed,
     )
 
-    _progress("generating_midi", 0.5, "Splicing regenerated section into arrangement...")
+    _progress(
+        "generating_midi",
+        0.5,
+        f"Splicing regenerated bars {start_bar + 1}-{end_bar} [{tracks_label}] into arrangement...",
+    )
+    matched_track_names: List[str] = []
+    for tr in source_midi.tracks:
+        prof = _extract_track_profile(tr)
+        if prof["note_count"] > 0 and _track_matches_filter(prof, norm_target_tracks):
+            matched_track_names.append(prof["name"] or prof["role"])
+
     spliced_midi = splice_section_into_midi(
         source_midi=source_midi,
         candidate_midi=candidate_midi,
         start_bar=start_bar,
         end_bar=end_bar,
-        target_tracks=target_tracks,
+        target_tracks=norm_target_tracks,
         key=resolved_key,
         scale_type=parsed.scale_type,
-        seed=seed,
+        seed=effective_seed,
+        critique_directives=critique_directives if critique_directives.get("has_directives") else None,
+    )
+    changed_note_count = count_changed_notes_in_window(
+        source_midi=source_midi,
+        spliced_midi=spliced_midi,
+        start_bar=start_bar,
+        end_bar=end_bar,
+        target_tracks=norm_target_tracks,
     )
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1107,33 +1691,44 @@ def regenerate_section(
     out_midi_path = out_dir / f"{project_name}.mid"
     spliced_midi.save(str(out_midi_path))
 
+    reported_tracks = list(norm_target_tracks) if norm_target_tracks else matched_track_names
     results: Dict[str, Any] = {
         "midi": str(out_midi_path),
         "audio": "",
         "bpm": resolved_bpm,
         "key": resolved_key,
         "genre": parsed.genre,
-        "sections": [
-            {
-                "name": f"regen_bars_{start_bar + 1}_{end_bar}",
-                "bars": section_bars,
-            }
-        ],
+        "sections": song_sections,
         "samples": [],
         "instruments_used": inferred.get("instruments_used", []),
         "instrument_patches": inferred.get("instrument_patches", []),
         "render_report": "",
+        "regenerated_bars": [start_bar + 1, end_bar],
+        "regenerated_tracks": reported_tracks,
+        "changed_note_count": changed_note_count,
         "regeneration": {
             "source_midi": str(src_path),
             "start_bar": start_bar,
             "end_bar": end_bar,
-            "tracks": list(target_tracks),
-            "total_bars": max(timing["total_bars"], end_bar),
+            "start_bar_1based": start_bar + 1,
+            "end_bar_1based": end_bar,
+            "tracks": list(norm_target_tracks),
+            "regenerated_tracks": reported_tracks,
+            "matched_track_names": matched_track_names,
+            "changed_note_count": changed_note_count,
+            "total_bars": total_song_bars,
+            "variation_seed": effective_seed,
+            "critique_markdown": effective_critique,
+            "critique_directives": critique_directives,
         },
     }
 
     if render_audio:
-        _progress("rendering_audio", 0.75, "Rendering updated arrangement to mastered audio...")
+        _progress(
+            "rendering_audio",
+            0.75,
+            f"Rendering regenerated bars {start_bar + 1}-{end_bar} [{tracks_label}] to mastered audio...",
+        )
         effective_sf = (soundfont_path or "").strip() or inferred.get("soundfont", "") or ""
         if effective_sf and not Path(effective_sf).exists():
             # Try resolving relative to repo root
@@ -1169,6 +1764,7 @@ def regenerate_section(
                 report["prompt_meta"].setdefault("genre", parsed.genre)
                 report["prompt_meta"].setdefault("bpm", resolved_bpm)
                 report["prompt_meta"].setdefault("key", resolved_key)
+                report["sections"] = song_sections
                 report_path = out_dir / f"{project_name}_render_report.json"
                 report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
                 results["render_report"] = str(report_path)
@@ -1190,11 +1786,19 @@ def regenerate_section(
             prompt=resolved_prompt,
             results=results,
             parsed=parsed,
-            seed=seed,
+            seed=effective_seed,
         )
         results["project_metadata"] = str(metadata_path)
     except Exception:
         pass
 
-    _progress("complete", 1.0, f"Regenerated bars {start_bar + 1}-{end_bar} complete!")
+    _progress(
+        "complete",
+        1.0,
+        (
+            f"Regenerated bars {start_bar + 1}-{end_bar} [{tracks_label}] ({changed_note_count} notes updated)!"
+            if changed_note_count > 0
+            else f"Regenerated bars {start_bar + 1}-{end_bar} [{tracks_label}] complete!"
+        ),
+    )
     return results

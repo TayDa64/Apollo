@@ -11,6 +11,7 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include <map>
 #include "../UI/Agent/AgentTypes.h"
 
 //==============================================================================
@@ -236,6 +237,14 @@ struct GenerationResult
     juce::String orchestralStagePreset;
     juce::String orchestralStagePresetResolved;
     juce::StringArray sections;
+    // Slice 7.5: Structured 1-based inclusive sections from /complete (preserves Bridge, Solo, bars)
+    std::vector<CritiqueSectionSpec> sectionSpecs;
+    // Slice 7.5: Optional targeted /regenerate completion metadata
+    bool isRegeneration = false;
+    int regeneratedStartBar = -1; // 1-based inclusive when > 0
+    int regeneratedEndBar = -1;   // 1-based inclusive when > 0
+    juce::StringArray regeneratedTracks;
+    int changedNoteCount = 0;     // Count of notes updated in targeted /regenerate window
     
     // Stats
     float duration = 0.0f;
@@ -298,6 +307,84 @@ struct GenerationResult
                 result.stemPaths.add(stemsStr);
         }
         
+        auto parseSectionsIntoResult = [&result](const juce::var& sectionsVar)
+        {
+            if (!sectionsVar.isArray())
+                return;
+            auto* arr = sectionsVar.getArray();
+            if (arr == nullptr || arr->isEmpty())
+                return;
+
+            std::map<juce::String, int> seenCounts;
+            int cursorBar = 1;
+            for (const auto& item : *arr)
+            {
+                CritiqueSectionSpec spec;
+                if (auto* sec = item.getDynamicObject())
+                {
+                    spec.name = sec->getProperty("name").toString().trim();
+                    spec.sectionType = sec->getProperty("section_type").toString().trim();
+                    if (spec.sectionType.isEmpty())
+                        spec.sectionType = sec->getProperty("type").toString().trim();
+                    if (spec.name.isEmpty())
+                        spec.name = spec.sectionType.isNotEmpty()
+                            ? spec.sectionType
+                            : ("Section " + juce::String((int)result.sectionSpecs.size() + 1));
+
+                    const int bars = sec->hasProperty("bars") ? juce::jmax(1, (int)sec->getProperty("bars")) : 0;
+                    if (sec->hasProperty("start_bar") && sec->hasProperty("end_bar"))
+                    {
+                        const int s = (int)sec->getProperty("start_bar");
+                        const int e = (int)sec->getProperty("end_bar");
+                        if (s <= 0)
+                        {
+                            spec.startBar = s + 1;
+                            spec.endBar = juce::jmax(spec.startBar, e);
+                        }
+                        else
+                        {
+                            spec.startBar = s;
+                            spec.endBar = juce::jmax(spec.startBar, e);
+                        }
+                        cursorBar = spec.endBar + 1;
+                    }
+                    else
+                    {
+                        const int span = (bars > 0) ? bars : 4;
+                        spec.startBar = cursorBar;
+                        spec.endBar = cursorBar + span - 1;
+                        cursorBar = spec.endBar + 1;
+                    }
+                }
+                else if (item.isString())
+                {
+                    spec.name = item.toString().trim();
+                    if (spec.name.isEmpty())
+                        continue;
+                    spec.sectionType = spec.name.toLowerCase().replaceCharacter(' ', '_');
+                    spec.startBar = cursorBar;
+                    spec.endBar = cursorBar + 3;
+                    cursorBar = spec.endBar + 1;
+                }
+                else
+                {
+                    continue;
+                }
+
+                // Disambiguate duplicate bare names (e.g. "Verse" -> "Verse 2") while keeping numbered names intact
+                const auto nameKey = spec.name.toLowerCase();
+                const int countSoFar = ++seenCounts[nameKey];
+                if (countSoFar > 1 && !spec.name.containsAnyOf("0123456789"))
+                    spec.name = spec.name + " " + juce::String(countSoFar);
+
+                result.sectionSpecs.push_back(spec);
+                result.sections.add(spec.name);
+            }
+        };
+
+        // Top-level sections array (Slice 7.5 canonical /complete field)
+        parseSectionsIntoResult(obj->getProperty("sections"));
+
         // Metadata
         if (auto metadata = obj->getProperty("metadata"); metadata.isObject())
         {
@@ -310,16 +397,78 @@ struct GenerationResult
                 result.orchestralStagePreset = metaObj->getProperty("orchestral_stage_preset").toString();
                 result.orchestralStagePresetResolved = metaObj->getProperty("orchestral_stage_preset_resolved").toString();
                 
-                if (auto sectionsArr = metaObj->getProperty("sections"); sectionsArr.isArray())
+                if (result.sectionSpecs.empty())
+                    parseSectionsIntoResult(metaObj->getProperty("sections"));
+                if (result.sectionSpecs.empty())
                 {
-                    for (int i = 0; i < sectionsArr.size(); ++i)
-                    {
-                        if (auto* sec = sectionsArr[i].getDynamicObject())
-                            result.sections.add(sec->getProperty("name").toString());
-                    }
+                    if (auto plan = metaObj->getProperty("score_plan"); auto* planObj = plan.getDynamicObject())
+                        parseSectionsIntoResult(planObj->getProperty("sections"));
                 }
             }
         }
+        if (result.sectionSpecs.empty())
+        {
+            if (auto plan = obj->getProperty("score_plan"); auto* planObj = plan.getDynamicObject())
+                parseSectionsIntoResult(planObj->getProperty("sections"));
+        }
+
+        // Optional targeted /regenerate completion metadata (top-level or inside metadata)
+        auto parseRegenMeta = [&result](const juce::DynamicObject* srcObj)
+        {
+            if (srcObj == nullptr)
+                return;
+            if ((bool)srcObj->getProperty("regenerated") || (bool)srcObj->getProperty("is_regeneration"))
+                result.isRegeneration = true;
+            if (result.regeneratedStartBar < 0)
+            {
+                auto barsVar = srcObj->getProperty("regenerated_bars");
+                if (auto* pairArr = barsVar.getArray(); pairArr != nullptr && pairArr->size() >= 2)
+                {
+                    const int s = (int)(*pairArr)[0];
+                    const int e = (int)(*pairArr)[1];
+                    result.regeneratedStartBar = (s <= 0) ? (s + 1) : s;
+                    result.regeneratedEndBar = juce::jmax(result.regeneratedStartBar, e);
+                    result.isRegeneration = true;
+                }
+                else if (auto* barObj = barsVar.getDynamicObject())
+                {
+                    if (barObj->hasProperty("start_bar") && barObj->hasProperty("end_bar"))
+                    {
+                        const int s = (int)barObj->getProperty("start_bar");
+                        const int e = (int)barObj->getProperty("end_bar");
+                        result.regeneratedStartBar = (s <= 0) ? (s + 1) : s;
+                        result.regeneratedEndBar = juce::jmax(result.regeneratedStartBar, e);
+                        result.isRegeneration = true;
+                    }
+                }
+            }
+            if (result.regeneratedTracks.isEmpty())
+            {
+                if (auto* trArr = srcObj->getProperty("regenerated_tracks").getArray())
+                {
+                    for (const auto& tr : *trArr)
+                    {
+                        const auto t = tr.toString().trim();
+                        if (t.isNotEmpty())
+                            result.regeneratedTracks.addIfNotAlreadyThere(t);
+                    }
+                    if (!result.regeneratedTracks.isEmpty())
+                        result.isRegeneration = true;
+                }
+            }
+            if (result.changedNoteCount <= 0 && srcObj->hasProperty("changed_note_count"))
+            {
+                const int cnt = (int)srcObj->getProperty("changed_note_count");
+                if (cnt > 0)
+                {
+                    result.changedNoteCount = cnt;
+                    result.isRegeneration = true;
+                }
+            }
+        };
+        parseRegenMeta(obj);
+        if (auto metadata = obj->getProperty("metadata"); metadata.isObject())
+            parseRegenMeta(metadata.getDynamicObject());
         
         result.duration = obj->getProperty("duration");
         result.samplesGenerated = obj->getProperty("samples_generated");

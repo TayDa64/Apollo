@@ -452,8 +452,72 @@ def _sanitize_section_names(
     return sections, clone_map
 
 
-def _needs_studio_restructure(sections: List[Dict[str, Any]], target_bars: int) -> bool:
-    """Detect degenerate tiled 4-bar section lists, generic 'Section' labels, or repeated Bridges."""
+_BREAKDOWN_STYLE_GENRES = frozenset(
+    {
+        "trap",
+        "dark_trap",
+        "drill",
+        "trap_soul",
+        "house",
+        "techno",
+        "edm",
+        "dubstep",
+        "dnb",
+        "ambient",
+        "cinematic",
+        "eskista",
+    }
+)
+
+_SONG_FORM_BRIDGE_GENRES = frozenset(
+    {
+        "rock",
+        "classic_rock",
+        "alternative_rock",
+        "grunge",
+        "punk_rock",
+        "indie_rock",
+        "pop",
+        "dance_pop",
+        "electropop",
+        "jazz",
+        "funk",
+        "g_funk",
+        "west_coast",
+        "rnb",
+        "neo_soul",
+        "soul",
+        "boom_bap",
+        "hip_hop",
+        "hiphop",
+        "lofi",
+        "lo_fi",
+        "afrobeats",
+        "reggae",
+        "blues",
+        "country",
+    }
+)
+
+
+def _genre_requires_bridge(genre: Any) -> bool:
+    """Return True when a genre uses song-form 'Bridge' (not electronic 'Breakdown') on 64+ bar songs."""
+    g = str(genre or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not g or g in _AUTO_GENRE_TOKENS or g in _BREAKDOWN_STYLE_GENRES:
+        return False
+    if g in _SONG_FORM_BRIDGE_GENRES:
+        return True
+    return any(tok in g for tok in ("rock", "pop", "jazz", "funk", "soul", "rnb", "hip_hop", "hiphop", "boom_bap"))
+
+
+def _needs_studio_restructure(
+    sections: List[Dict[str, Any]],
+    target_bars: int,
+    *,
+    genre: str = "",
+) -> bool:
+    """Detect degenerate tiled 4-bar section lists, generic 'Section' labels, repeated Bridges,
+    or 64+ bar songs missing a Bridge (or Breakdown for electronic genres) or Solo."""
     if not sections:
         return False
     if any(_is_generic_section_name(s.get("name")) for s in sections):
@@ -466,6 +530,30 @@ def _needs_studio_restructure(sections: List[Dict[str, Any]], target_bars: int) 
             or "bridge" in str(s.get("name", "")).lower()
         )
         if bridge_count > 1:
+            return True
+    if target_bars >= 64:
+        has_real_bridge = any(
+            str(s.get("type", "")).lower() == "bridge"
+            or "bridge" in str(s.get("name", "")).lower()
+            for s in sections
+        )
+        if _genre_requires_bridge(genre):
+            if not has_real_bridge:
+                return True
+        else:
+            has_breakdown = any(
+                str(s.get("type", "")).lower() == "breakdown"
+                or "breakdown" in str(s.get("name", "")).lower()
+                for s in sections
+            )
+            if not (has_real_bridge or has_breakdown):
+                return True
+        has_solo = any(
+            str(s.get("type", "")).lower() == "solo"
+            or "solo" in str(s.get("name", "")).lower()
+            for s in sections
+        )
+        if not has_solo:
             return True
     if target_bars >= 48:
         vc_bars = [
@@ -523,8 +611,8 @@ def _build_studio_blueprint(
         grow_order = [1, 3, 2, 4, 0, 5]
         return slots, grow_order
 
-    if target < 80:
-        # 60..79 bars (~2 min): adds Pre-Chorus, single Bridge, and Final Chorus
+    if target < 64:
+        # 60..63 bars (~2 min): adds Pre-Chorus, single Bridge, and Final Chorus
         slots = [
             ("intro", "intro", "Intro", 4, 8, 0.35, 0.30),
             ("verse", "verse", "Verse 1", 8, 16, 0.62, 0.50),
@@ -537,6 +625,24 @@ def _build_studio_blueprint(
             ("outro", "outro", "Outro", 4, 8, 0.32, 0.25),
         ]
         grow_order = [1, 4, 3, 7, 5, 2, 0, 8]
+        return slots, grow_order
+
+    if target < 80:
+        # 64..79 bars (~2-2.5 min): full narrative form with Pre-Chorus, Bridge, Solo, and Final Chorus.
+        # Base = 64 bars: 4 + 8 + 4 + 8 + 8 + 8 + 4 + 8 + 8 + 4 = 64
+        slots = [
+            ("intro", "intro", "Intro", 4, 8, 0.35, 0.30),
+            ("verse", "verse", "Verse 1", 8, 12, 0.62, 0.50),
+            ("pre_chorus", "pre_chorus", "Pre-Chorus", 4, 8, 0.76, 0.72),
+            ("chorus", climax_type, f"{climax_word} 1", 8, 12, 0.86, 0.82),
+            ("verse", "verse", "Verse 2", 8, 12, 0.68, 0.58),
+            ("chorus", climax_type, f"{climax_word} 2", 8, 12, 0.90, 0.86),
+            ("bridge", bridge_type, bridge_name, 4, 8, 0.58, 0.76),
+            ("solo", "verse", "Solo", 8, 12, 0.88, 0.88),
+            ("chorus", climax_type, f"Final {climax_word}", 8, 12, 0.96, 0.92),
+            ("outro", "outro", "Outro", 4, 8, 0.32, 0.25),
+        ]
+        grow_order = [6, 1, 4, 3, 5, 8, 2, 7, 0, 9]
         return slots, grow_order
 
     if target < 128:
@@ -673,6 +779,7 @@ def scale_score_plan_sections(
     target_bars: int,
     *,
     phrase_unit_bars: int = 4,
+    genre: str = "",
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """Scale a ScorePlanV1 section list cleanly up to 256 bars on 4-bar phrase units.
 
@@ -695,15 +802,16 @@ def scale_score_plan_sections(
         return [], {}
 
     cur_total = sum(max(1, int(s.get("bars", 4))) for s in work)
-    needs_restructure = _needs_studio_restructure(work, target)
+    needs_restructure = _needs_studio_restructure(work, target, genre=genre)
     if cur_total == target and not needs_restructure:
         return work, {}
 
     # Studio-grade extended song form for 32..256 bar targets (when expanding or fixing degenerate tiling)
     if target >= 32 and (target > cur_total or needs_restructure):
         orig_types = [str(s.get("type", "")).strip().lower() for s in work]
-        use_drop = ("drop" in orig_types) and ("chorus" not in orig_types)
-        use_breakdown = ("breakdown" in orig_types) and ("bridge" not in orig_types)
+        requires_bridge = _genre_requires_bridge(genre)
+        use_drop = (not requires_bridge) and ("drop" in orig_types) and ("chorus" not in orig_types)
+        use_breakdown = (not requires_bridge) and ("breakdown" in orig_types) and ("bridge" not in orig_types)
 
         def _find_orig(preferred_types: Tuple[str, ...], *, name_hint: str = "", prefer_last: bool = False) -> Dict[str, Any]:
             if name_hint:
@@ -948,14 +1056,21 @@ def apply_request_overrides_to_plan(
             max_bars=256,
         )
 
-    # Scale sections cleanly up to 256 bars on 4-bar phrase units
+    # Scale sections cleanly up to 256 bars on 4-bar phrase units (also restructure 64+ bar
+    # plans that omit Bridge/Solo or use generic 'Section' labels even when target_bars was not overridden).
+    eff_genre = str(updated.get("genre") or genre or "").strip()
+    existing_sections = [s for s in (updated.get("sections") or []) if isinstance(s, dict)]
+    existing_total = sum(int(s.get("bars", 0)) for s in existing_sections)
+    if effective_target_bars < 4 and existing_total >= 64 and _needs_studio_restructure(existing_sections, existing_total, genre=eff_genre):
+        effective_target_bars = min(256, existing_total)
+
     if effective_target_bars >= 4:
-        sections = [s for s in (updated.get("sections") or []) if isinstance(s, dict)]
-        cur_total = sum(int(s.get("bars", 0)) for s in sections)
+        sections = existing_sections
+        cur_total = existing_total
         should_scale = (
             bool(sections)
             and cur_total > 0
-            and (cur_total != effective_target_bars or _needs_studio_restructure(sections, effective_target_bars))
+            and (cur_total != effective_target_bars or _needs_studio_restructure(sections, effective_target_bars, genre=eff_genre))
         )
         if should_scale:
             orig_type_by_name = {
@@ -967,6 +1082,7 @@ def apply_request_overrides_to_plan(
                 sections,
                 effective_target_bars,
                 phrase_unit_bars=4,
+                genre=eff_genre,
             )
             updated["sections"] = scaled_sections
             new_total = sum(int(s["bars"]) for s in scaled_sections)

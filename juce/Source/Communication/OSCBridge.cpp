@@ -442,7 +442,7 @@ void OSCBridge::oscMessageReceived(const juce::OSCMessage& message)
     
     if (address == OSCAddresses::progress)
         handleProgress(message);
-    else if (address == OSCAddresses::complete)
+    else if (address == OSCAddresses::complete || address == "/regenerate_complete")
         handleComplete(message);
     else if (address == OSCAddresses::error)
         handleError(message);

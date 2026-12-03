@@ -201,14 +201,18 @@ class LinkwitzRileyCrossover:
             # Clamp to valid range (0.0001 to 0.9999)
             normalized_freq = np.clip(normalized_freq, 0.0001, 0.9999)
             
-            # Design 2nd-order Butterworth (will cascade for LR4)
-            sos_lp = signal.butter(2, normalized_freq, btype='low', output='sos')
-            sos_hp = signal.butter(2, normalized_freq, btype='high', output='sos')
+            # Design 2nd-order Butterworth and pre-cascade into 4th-order LR4 SOS
+            sos_lp = np.asarray(signal.butter(2, normalized_freq, btype='low', output='sos'), dtype=np.float64)
+            sos_hp = np.asarray(signal.butter(2, normalized_freq, btype='high', output='sos'), dtype=np.float64)
+            sos_lr4_lp = np.vstack([sos_lp, sos_lp])
+            sos_lr4_hp = np.vstack([sos_hp, sos_hp])
             
             filters.append({
                 'freq': freq,
                 'sos_lp': sos_lp,
-                'sos_hp': sos_hp
+                'sos_hp': sos_hp,
+                'sos_lr4_lp': sos_lr4_lp,
+                'sos_lr4_hp': sos_lr4_hp,
             })
         
         return filters
@@ -226,31 +230,28 @@ class LinkwitzRileyCrossover:
         is_stereo = len(audio.shape) > 1 and audio.shape[1] == 2
         
         if is_stereo:
-            # Process channels separately and combine
-            left_bands = self._split_mono(audio[:, 0])
-            right_bands = self._split_mono(audio[:, 1])
-            
-            bands = []
-            for i in range(self.num_bands):
-                band_stereo = np.column_stack([left_bands[i], right_bands[i]])
-                bands.append(band_stereo)
+            bands: List[np.ndarray] = []
+            remaining = np.asarray(audio, dtype=np.float64)
+            for filt in self.filters:
+                low = np.asarray(signal.sosfilt(filt['sos_lr4_lp'], remaining, axis=0), dtype=np.float64)
+                remaining = np.asarray(signal.sosfilt(filt['sos_lr4_hp'], remaining, axis=0), dtype=np.float64)
+                bands.append(low)
+            bands.append(remaining)
             return bands
         else:
             return self._split_mono(audio)
     
     def _split_mono(self, audio: np.ndarray) -> List[np.ndarray]:
         """Split mono audio into bands."""
-        bands = []
-        remaining = audio.copy()
+        bands: List[np.ndarray] = []
+        remaining = np.asarray(audio, dtype=np.float64)
         
-        for i, filt in enumerate(self.filters):
-            # Extract low band (apply LR4 = cascade two butterworth)
-            low = signal.sosfilt(filt['sos_lp'], remaining)
-            low = signal.sosfilt(filt['sos_lp'], low)  # Second cascade for LR4
+        for filt in self.filters:
+            # Extract low band (LR4 = cascaded 2nd-order Butterworth)
+            low = np.asarray(signal.sosfilt(filt['sos_lr4_lp'], remaining), dtype=np.float64)
             
             # High-pass the remaining for next iteration
-            remaining = signal.sosfilt(filt['sos_hp'], remaining)
-            remaining = signal.sosfilt(filt['sos_hp'], remaining)  # LR4
+            remaining = np.asarray(signal.sosfilt(filt['sos_lr4_hp'], remaining), dtype=np.float64)
             
             bands.append(low)
         
@@ -342,36 +343,116 @@ class BandCompressor:
             Tuple of (processed_audio, gain_reduction_db)
         """
         n_samples = len(audio)
-        output = np.zeros(n_samples)
-        gain_reduction = np.zeros(n_samples)
+        if n_samples == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
         
-        # Envelope detection
-        envelope = self._detect_envelope(audio)
+        audio_f64 = np.asarray(audio, dtype=np.float64)
+        block_size = self._choose_block_size(n_samples)
         
-        for i in range(n_samples):
-            env_db = linear_to_db(envelope[i] + 1e-10)
+        if block_size > 1:
+            # Block-rate envelope, dB curve, and linear gain (avoids per-sample log10/pow)
+            block_env, n_full, rem = self._detect_envelope_blocks(audio_f64, block_size)
+            block_env_db = 20.0 * np.log10(np.maximum(block_env + 1e-10, 1e-10))
+            block_gr_db = self._calculate_gain_reduction_array(block_env_db)
+            block_gain_lin = np.power(10.0, -block_gr_db * 0.05) * self.makeup_gain
             
-            # Calculate gain reduction
-            gr_db = self._calculate_gain_reduction(env_db)
-            gain_reduction[i] = gr_db
-            
-            # Apply gain
-            gain_linear = db_to_linear(-gr_db) * self.makeup_gain
-            output[i] = audio[i] * gain_linear
+            gain_linear = self._upsample_blocks(block_gain_lin, n_samples, block_size, n_full, rem)
+            gain_reduction = self._upsample_blocks(block_gr_db, n_samples, block_size, n_full, rem)
+            output = audio_f64 * gain_linear
+        else:
+            envelope = self._detect_envelope(audio_f64)
+            env_db = 20.0 * np.log10(np.maximum(envelope + 1e-10, 1e-10))
+            gain_reduction = self._calculate_gain_reduction_array(env_db)
+            gain_linear = np.power(10.0, -gain_reduction * 0.05) * self.makeup_gain
+            output = audio_f64 * gain_linear
         
         # Apply saturation if enabled
         if self.params.saturation_drive > 0:
             output = soft_saturate(output, self.params.saturation_drive)
         
-        self.last_gain_reduction_db = np.mean(gain_reduction)
+        self.last_gain_reduction_db = float(np.mean(gain_reduction))
         
         return output, gain_reduction
+
+    def _choose_block_size(self, n_samples: int) -> int:
+        """Choose adaptive envelope block size (up to 64 samples ~ 1.45ms at 44.1kHz)."""
+        att_c = float(self.attack_coeff)
+        rel_c = float(self.release_coeff)
+        if abs(att_c - rel_c) < 1e-12:
+            return 1
+        min_time_ms = min(
+            max(self.params.attack_ms, 0.0),
+            max(self.params.release_ms, 0.0),
+        )
+        min_time_samples = min_time_ms * self.sample_rate / 1000.0
+        block_size = min(64, max(1, int(min_time_samples * 0.5)))
+        if n_samples < block_size * 2:
+            return 1
+        return block_size
+
+    def _detect_envelope_blocks(
+        self, audio_f64: np.ndarray, block_size: int
+    ) -> Tuple[np.ndarray, int, int]:
+        """Compute block-rate RMS envelope with exact asymmetric attack/release."""
+        n_samples = len(audio_f64)
+        n_full = n_samples // block_size
+        rem = n_samples - n_full * block_size
+        sq = audio_f64 * audio_f64
+        full_blocks = sq[:n_full * block_size].reshape(n_full, block_size)
+        block_levels = np.sqrt(np.mean(full_blocks, axis=1))
+        if rem > 0:
+            rem_rms = float(np.sqrt(np.mean(sq[n_full * block_size:])))
+            block_levels = np.append(block_levels, rem_rms)
+
+        n_blocks = len(block_levels)
+        att_b = float(self.attack_coeff) ** block_size
+        rel_b = float(self.release_coeff) ** block_size
+        one_m_att_b = 1.0 - att_b
+        one_m_rel_b = 1.0 - rel_b
+
+        state = float(self.env_state)
+        block_env = np.empty(n_blocks, dtype=np.float64)
+        for i, v in enumerate(block_levels.tolist()):
+            if v > state:
+                state = att_b * state + one_m_att_b * v
+            else:
+                state = rel_b * state + one_m_rel_b * v
+            block_env[i] = state
+
+        self.env_state = state
+        return block_env, n_full, rem
+
+    @staticmethod
+    def _upsample_blocks(
+        block_vals: np.ndarray,
+        n_samples: int,
+        block_size: int,
+        n_full: int,
+        rem: int,
+    ) -> np.ndarray:
+        """Contiguous linear interpolation from block rate back to sample rate."""
+        out = np.empty(n_samples, dtype=np.float64)
+        prev_vals = np.empty(n_full, dtype=np.float64)
+        prev_vals[0] = float(block_vals[0])
+        if n_full > 1:
+            prev_vals[1:] = block_vals[:n_full - 1]
+        curr_vals = block_vals[:n_full]
+        ramp = np.linspace(0.0, 1.0, block_size, endpoint=False, dtype=np.float64)
+        out[:n_full * block_size] = (
+            prev_vals[:, np.newaxis] + (curr_vals - prev_vals)[:, np.newaxis] * ramp
+        ).ravel()
+        if rem > 0:
+            rem_start = float(block_vals[n_full - 1]) if n_full > 0 else float(block_vals[0])
+            rem_end = float(block_vals[-1])
+            out[n_full * block_size:] = np.linspace(rem_start, rem_end, rem, dtype=np.float64)
+        return out
     
     def _detect_envelope(self, audio: np.ndarray) -> np.ndarray:
         """
         Detect the envelope of the audio signal.
         
-        Uses peak detection with attack/release characteristics.
+        Uses fast block-decimated RMS detection with exact asymmetric
+        attack/release tracking and vectorized linear upsampling.
         
         Args:
             audio: Input audio
@@ -380,25 +461,73 @@ class BandCompressor:
             Envelope signal
         """
         n_samples = len(audio)
-        envelope = np.zeros(n_samples)
+        if n_samples == 0:
+            return np.empty(0, dtype=np.float64)
         
-        rectified = np.abs(audio)
-        state = self.env_state
+        audio_f64 = np.asarray(audio, dtype=np.float64)
+        att_c = float(self.attack_coeff)
+        rel_c = float(self.release_coeff)
         
-        for i in range(n_samples):
-            input_level = rectified[i]
-            
-            if input_level > state:
-                # Attack phase
-                state = self.attack_coeff * state + (1.0 - self.attack_coeff) * input_level
-            else:
-                # Release phase
-                state = self.release_coeff * state + (1.0 - self.release_coeff) * input_level
-            
-            envelope[i] = state
+        # Symmetric one-pole case: exact C-level lfilter
+        if abs(att_c - rel_c) < 1e-12:
+            rect = np.abs(audio_f64)
+            if att_c <= 0.0:
+                self.env_state = float(rect[-1])
+                return rect
+            b = np.array([1.0 - att_c], dtype=np.float64)
+            a = np.array([1.0, -att_c], dtype=np.float64)
+            env, _ = signal.lfilter(
+                b, a, rect, zi=np.array([att_c * self.env_state], dtype=np.float64)
+            )
+            self.env_state = float(env[-1])
+            return env
         
-        self.env_state = state
-        return envelope
+        block_size = self._choose_block_size(n_samples)
+        if block_size <= 1:
+            rect = np.abs(audio_f64)
+            envelope = np.empty(n_samples, dtype=np.float64)
+            state = float(self.env_state)
+            one_m_att = 1.0 - att_c
+            one_m_rel = 1.0 - rel_c
+            for i, v in enumerate(rect.tolist()):
+                if v > state:
+                    state = att_c * state + one_m_att * v
+                else:
+                    state = rel_c * state + one_m_rel * v
+                envelope[i] = state
+            self.env_state = state
+            return envelope
+        
+        block_env, n_full, rem = self._detect_envelope_blocks(audio_f64, block_size)
+        return self._upsample_blocks(block_env, n_samples, block_size, n_full, rem)
+    
+    def _calculate_gain_reduction_array(self, levels_db: np.ndarray) -> np.ndarray:
+        """Vectorized gain reduction calculation matching _calculate_gain_reduction()."""
+        gr_db = np.zeros_like(levels_db, dtype=np.float64)
+        
+        threshold_db = self.params.threshold_db
+        knee_start = threshold_db - self.knee_half
+        knee_end = threshold_db + self.knee_half
+        comp_slope = 1.0 - 1.0 / self.params.ratio
+        
+        above_knee = levels_db > knee_end
+        if np.any(above_knee):
+            gr_db[above_knee] = (levels_db[above_knee] - threshold_db) * comp_slope
+        
+        in_knee = (levels_db > knee_start) & (~above_knee)
+        if np.any(in_knee):
+            knee_factor = (levels_db[in_knee] - knee_start) / self.knee_db
+            gr_db[in_knee] = (knee_factor * knee_factor) * (levels_db[in_knee] - threshold_db) * comp_slope
+        
+        expander_threshold_db = self.params.expander_threshold_db
+        below_exp = levels_db < expander_threshold_db
+        if np.any(below_exp):
+            gr_db[below_exp] += (expander_threshold_db - levels_db[below_exp]) * (
+                self.params.expander_ratio - 1.0
+            )
+        
+        np.maximum(gr_db, 0.0, out=gr_db)
+        return gr_db
     
     def _calculate_gain_reduction(self, level_db: float) -> float:
         """
@@ -605,21 +734,12 @@ class MultibandDynamics:
     
     def _process_mono(self, audio: np.ndarray) -> np.ndarray:
         """Process mono audio."""
-        n_samples = len(audio)
-        
-        # Apply lookahead padding
-        if self.lookahead_samples > 0:
-            audio_delayed = np.concatenate([
-                np.zeros(self.lookahead_samples),
-                audio
-            ])[:n_samples]
-        else:
-            audio_delayed = audio
-        
         # Split into bands
         bands = self.crossover.split(audio)
-        
-        # Process each band
+        return self._process_bands_mono(bands)
+
+    def _process_bands_mono(self, bands: List[np.ndarray]) -> np.ndarray:
+        """Process pre-split mono bands through compressors and reconstruct."""
         processed_bands = []
         all_gain_reductions = []
         
@@ -630,9 +750,9 @@ class MultibandDynamics:
             
             # Update metering
             self.last_band_meters[i] = {
-                'peak_db': linear_to_db(np.max(np.abs(processed)) + 1e-10),
-                'rms_db': linear_to_db(np.sqrt(np.mean(processed ** 2)) + 1e-10),
-                'gain_reduction_db': np.mean(gr)
+                'peak_db': linear_to_db(float(np.max(np.abs(processed))) + 1e-10),
+                'rms_db': linear_to_db(float(np.sqrt(np.mean(processed ** 2))) + 1e-10),
+                'gain_reduction_db': float(np.mean(gr))
             }
         
         # Linked gain reduction (if enabled)
@@ -641,7 +761,7 @@ class MultibandDynamics:
                 bands, all_gain_reductions
             )
         
-        self.last_gain_reduction = [np.mean(gr) for gr in all_gain_reductions]
+        self.last_gain_reduction = [float(np.mean(gr)) for gr in all_gain_reductions]
         
         # Reconstruct
         output = self.crossover.reconstruct(processed_bands)
@@ -652,17 +772,16 @@ class MultibandDynamics:
         return output
     
     def _process_stereo(self, audio: np.ndarray) -> np.ndarray:
-        """Process stereo audio."""
-        n_samples = audio.shape[0]
+        """Process stereo audio with single vectorized crossover split."""
+        stereo_bands = self.crossover.split(audio)
+        left_bands = [b[:, 0] for b in stereo_bands]
+        right_bands = [b[:, 1] for b in stereo_bands]
         
-        # Process mid/side for linked compression, or L/R independently
-        # For simplicity, process L/R independently
-        left = self._process_mono(audio[:, 0])
+        left = self._process_bands_mono(left_bands)
         
-        # Reset compressors for right channel to ensure same behavior
-        # (In production, might want separate states)
+        # Reset compressors for right channel to ensure identical behavior
         self.reset()
-        right = self._process_mono(audio[:, 1])
+        right = self._process_bands_mono(right_bands)
         
         return np.column_stack([left, right])
     
@@ -690,10 +809,8 @@ class MultibandDynamics:
         
         # Apply max GR to each band
         processed_bands = []
+        gr_linear = np.power(10.0, -max_gr * 0.05)
         for i, band in enumerate(bands):
-            # Convert GR to linear and apply
-            gr_linear = db_to_linear(-max_gr)
-            
             # Apply makeup gain from this band's compressor
             makeup = self.band_compressors[i].makeup_gain
             

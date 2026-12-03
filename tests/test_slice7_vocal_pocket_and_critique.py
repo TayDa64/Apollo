@@ -586,3 +586,538 @@ def test_rsi_repair_highlighted_live_http_jsonrpc_server(tmp_path: Path) -> None
         assert res2["score_plan"] is None
     finally:
         server.stop()
+
+
+# =============================================================================
+# 5. SLICE 7.5 — /complete SECTIONS (INCL. BRIDGE & SOLO) + CRITIQUE /regenerate
+# =============================================================================
+
+
+def _make_four_track_song_midi(path: Path, total_bars: int = 32, bpm: int = 120) -> Path:
+    """Create a deterministic 4-track MIDI (Drums, Bass, Keys, Lead) for sectional regen tests."""
+    import mido
+
+    tpb = 480
+    ticks_per_bar = tpb * 4
+    mf = mido.MidiFile(type=1, ticks_per_beat=tpb)
+
+    meta = mido.MidiTrack()
+    meta.append(mido.MetaMessage("track_name", name="Meta", time=0))
+    meta.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(bpm), time=0))
+    meta.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+    meta.append(mido.MetaMessage("end_of_track", time=0))
+    mf.tracks.append(meta)
+
+    # Drums (channel 9): 8th-note hi-hats + kick on 1/3 + snare on 2/4
+    drums = mido.MidiTrack()
+    drums.append(mido.MetaMessage("track_name", name="Drums: acoustic_drums", time=0))
+    drum_events: list[tuple[int, int, int, int]] = []
+    for bar in range(total_bars):
+        b0 = bar * ticks_per_bar
+        for eighth in range(8):
+            t = b0 + eighth * (tpb // 2)
+            drum_events.append((t, t + 120, 42, 84))
+        drum_events.append((b0, b0 + 180, 36, 102))
+        drum_events.append((b0 + 2 * tpb, b0 + 2 * tpb + 180, 36, 98))
+        drum_events.append((b0 + tpb, b0 + tpb + 180, 38, 96))
+        drum_events.append((b0 + 3 * tpb, b0 + 3 * tpb + 180, 38, 96))
+    drum_timeline: list[tuple[int, int, Any]] = []
+    for s, e, p, v in drum_events:
+        drum_timeline.append((s, 1, mido.Message("note_on", channel=9, note=p, velocity=v, time=0)))
+        drum_timeline.append((e, 0, mido.Message("note_off", channel=9, note=p, velocity=0, time=0)))
+    drum_timeline.sort(key=lambda item: (item[0], item[1]))
+    prev = 0
+    for tick, _prio, msg in drum_timeline:
+        drums.append(msg.copy(time=max(0, tick - prev)))
+        prev = tick
+    drums.append(mido.MetaMessage("end_of_track", time=0))
+    mf.tracks.append(drums)
+
+    # Bass, Keys, Lead
+    pitched_specs = [
+        ("Bass: electric_bass", 1, 33, 40),
+        ("Keys: organ", 2, 16, 55),
+        ("Lead: electric_guitar", 3, 29, 60),
+    ]
+    for name, ch, prog, base_pitch in pitched_specs:
+        tr = mido.MidiTrack()
+        tr.append(mido.MetaMessage("track_name", name=name, time=0))
+        tr.append(mido.Message("program_change", channel=ch, program=prog, time=0))
+        prev_t = 0
+        for bar in range(total_bars):
+            for beat in (0, 2):
+                s = bar * ticks_per_bar + beat * tpb
+                e = s + tpb
+                pitch = base_pitch + (bar % 3)
+                tr.append(mido.Message("note_on", channel=ch, note=pitch, velocity=82, time=s - prev_t))
+                tr.append(mido.Message("note_off", channel=ch, note=pitch, velocity=0, time=e - s))
+                prev_t = e
+        tr.append(mido.MetaMessage("end_of_track", time=0))
+        mf.tracks.append(tr)
+
+    mf.save(str(path))
+    return path
+
+
+@pytest.mark.parametrize("target_bars", [64, 92])
+def test_complete_payload_always_includes_canonical_sections_with_bridge_and_solo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_bars: int,
+) -> None:
+    from unittest.mock import MagicMock
+
+    from multimodal_gen.server.config import OSCAddresses
+    from multimodal_gen.server.neural_planner import apply_request_overrides_to_plan
+    from multimodal_gen.server.osc_server import MusicGenOSCServer
+    from multimodal_gen.server.worker import GenerationResult
+
+    # Start with a ScorePlanV1 that initially OMITS Bridge and Solo -> neural_planner must add both for 64+ bars!
+    no_bridge_plan: Dict[str, Any] = {
+        "schema_version": "score_plan_v1",
+        "prompt": "Classic rock instrumental at 120 bpm",
+        "bpm": 120.0,
+        "key": "E",
+        "mode": "minor",
+        "time_signature": [4, 4],
+        "genre": "classic_rock",
+        "duration_bars": target_bars,
+        "sections": [
+            {"name": "Intro", "type": "intro", "bars": 8, "energy": 0.4, "tension": 0.3},
+            {"name": "Verse 1", "type": "verse", "bars": 16, "energy": 0.6, "tension": 0.5},
+            {"name": "Chorus 1", "type": "chorus", "bars": 16, "energy": 0.85, "tension": 0.8},
+            {"name": "Verse 2", "type": "verse", "bars": target_bars - 48, "energy": 0.65, "tension": 0.55},
+            {"name": "Outro", "type": "outro", "bars": 8, "energy": 0.35, "tension": 0.25},
+        ],
+        "tracks": [
+            {"role": "drums", "instrument": "drums"},
+            {"role": "bass", "instrument": "bass", "octave": 2},
+            {"role": "keys", "instrument": "electric_guitar", "octave": 3},
+            {"role": "lead", "instrument": "overdrive_guitar", "octave": 4},
+        ],
+    }
+    upgraded_plan = apply_request_overrides_to_plan(no_bridge_plan, duration_bars=target_bars)
+    ScorePlanV1.model_validate(upgraded_plan)
+
+    midi_file = tmp_path / f"classic_rock_120bpm_Eminor_{target_bars}b.mid"
+    midi_file.write_bytes(b"")
+    meta_file = tmp_path / "project_metadata.json"
+
+    def _fake_run_generation(**kw: Any) -> Dict[str, Any]:
+        # Simulate main.py's bare section format (missing start_bar/end_bar & Solo label)
+        raw_secs = [{"name": s["type"], "bars": s["bars"]} for s in kw["score_plan"]["sections"]]
+        meta_doc = {
+            "version": "0.2.0",
+            "current": {
+                "prompt": kw["prompt"],
+                "parsed": {"bpm": 120, "key": "E", "scale": "minor", "genre": "classic_rock"},
+                "outputs": {"midi": str(midi_file), "sections": raw_secs},
+            },
+            "generation_history": [
+                {
+                    "prompt": kw["prompt"],
+                    "parsed": {"bpm": 120, "key": "E", "scale": "minor", "genre": "classic_rock"},
+                    "outputs": {"midi": str(midi_file), "sections": raw_secs},
+                }
+            ],
+        }
+        meta_file.write_text(json.dumps(meta_doc, indent=2), encoding="utf-8")
+        return {
+            "midi": str(midi_file),
+            "audio": "",
+            "bpm": 120,
+            "key": "E",
+            "genre": "classic_rock",
+            "sections": raw_secs,
+            "samples": [],
+            "project_metadata": str(meta_file),
+        }
+
+    import main as main_mod
+
+    monkeypatch.setattr(main_mod, "run_generation", _fake_run_generation)
+
+    # Also confirm OSC /generate accepts a blank 1-click prompt when genre/duration context is present
+    osc_gen_check = MusicGenOSCServer(config=ServerConfig(verbose=False))
+    osc_gen_check._client = MagicMock()
+    mock_worker = MagicMock()
+    mock_worker.is_busy.return_value = False
+    mock_worker.submit.return_value = "task-blank-osc"
+    osc_gen_check._gen_worker = mock_worker
+    osc_gen_check._handle_generate(
+        OSCAddresses.GENERATE,
+        json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "request_id": f"osc-blank-{target_bars}",
+                "prompt": "   ",
+                "genre": "classic_rock",
+                "bpm": 120,
+                "duration_seconds": 180.0,
+            }
+        ),
+    )
+    assert mock_worker.submit.called
+    submitted_blank: GenerationRequest = mock_worker.submit.call_args[0][0]
+    assert submitted_blank.prompt.strip() != ""
+    assert "classic rock" in submitted_blank.prompt.lower()
+
+    osc = MusicGenOSCServer(config=ServerConfig(verbose=False))
+    osc._client = MagicMock()
+    sent_messages: list[tuple[str, Any]] = []
+    osc._client.send_message.side_effect = lambda addr, args: sent_messages.append((addr, args))
+
+    worker = GenerationWorker(max_workers=1, completion_callback=osc._on_generation_complete)
+    osc._gen_worker = worker
+    try:
+        req = GenerationRequest(
+            prompt="   ",  # blank no-prompt generation!
+            request_id=f"req-sec-{target_bars}",
+            genre="classic_rock",
+            bpm=120,
+            key="E",
+            mode="minor",
+            duration_bars=target_bars,
+            explicit_duration=True,
+            output_dir=str(tmp_path),
+            score_plan=upgraded_plan,
+            options={"neural_planner": "off"},
+        )
+        task = Task(id=f"t-sec-{target_bars}", request=req, request_id=req.request_id)
+        result: GenerationResult = worker._execute_task(task)
+        assert result.success is True
+
+        # Inspect exact OSC /complete payload sent to JUCE
+        complete_msgs = [args for addr, args in sent_messages if addr == OSCAddresses.COMPLETE]
+        assert len(complete_msgs) == 1
+        complete_payload = json.loads(complete_msgs[0][0])
+
+        assert "sections" in complete_payload
+        sections = complete_payload["sections"]
+        assert isinstance(sections, list) and len(sections) >= 8
+        assert complete_payload["metadata"]["sections"] == sections
+
+        # Every section must carry exact 1-based inclusive start_bar / end_bar / bars / type / name
+        cursor = 1
+        for sec in sections:
+            assert {"name", "type", "start_bar", "end_bar", "bars"}.issubset(sec.keys())
+            assert sec["start_bar"] == cursor
+            assert sec["end_bar"] == sec["start_bar"] + sec["bars"] - 1
+            assert sec["bars"] >= 4
+            cursor = sec["end_bar"] + 1
+        assert cursor - 1 == target_bars
+
+        sec_types = {s["type"] for s in sections}
+        sec_names_low = {s["name"].lower() for s in sections}
+        assert "bridge" in sec_types and any("bridge" in n for n in sec_names_low)
+        assert "solo" in sec_types and any("solo" in n for n in sec_names_low)
+
+        # project_metadata.json on disk must also carry enriched sections (incl. Bridge & Solo)
+        persisted = json.loads(meta_file.read_text(encoding="utf-8"))
+        assert persisted["current"]["sections"] == sections
+        assert persisted["current"]["outputs"]["sections"] == sections
+    finally:
+        worker.shutdown(wait=False)
+
+
+def test_osc_regenerate_unpacks_critique_targets_exact_bars_and_produces_distinct_notes(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import MagicMock
+
+    import mido
+
+    from multimodal_gen.server.config import OSCAddresses
+    from multimodal_gen.server.osc_server import MusicGenOSCServer
+    from multimodal_gen.server.section_regenerator import _extract_notes_and_controls
+
+    src_midi_path = _make_four_track_song_midi(
+        tmp_path / "classic_rock_120bpm_Eminor_20261202_120000.mid",
+        total_bars=32,
+        bpm=120,
+    )
+    song_sections = [
+        {"name": "Intro", "type": "intro", "start_bar": 1, "end_bar": 4, "bars": 4},
+        {"name": "Verse 1", "type": "verse", "start_bar": 5, "end_bar": 12, "bars": 8},
+        {"name": "Chorus 1", "type": "chorus", "start_bar": 13, "end_bar": 20, "bars": 8},
+        {"name": "Bridge", "type": "bridge", "start_bar": 21, "end_bar": 24, "bars": 4},
+        {"name": "Solo", "type": "solo", "start_bar": 25, "end_bar": 28, "bars": 4},
+        {"name": "Outro", "type": "outro", "start_bar": 29, "end_bar": 32, "bars": 4},
+    ]
+    (tmp_path / "project_metadata.json").write_text(
+        json.dumps(
+            {
+                "version": "0.2.0",
+                "current": {
+                    "prompt": "Driving classic rock anthem in E minor at 120 bpm",
+                    "parsed": {"bpm": 120, "key": "E", "scale": "minor", "genre": "classic_rock"},
+                    "sections": song_sections,
+                    "outputs": {"midi": str(src_midi_path), "sections": song_sections},
+                },
+                "generation_history": [
+                    {
+                        "prompt": "Driving classic rock anthem in E minor at 120 bpm",
+                        "parsed": {"bpm": 120, "key": "E", "scale": "minor", "genre": "classic_rock"},
+                        "sections": song_sections,
+                        "outputs": {"midi": str(src_midi_path), "sections": song_sections},
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    osc = MusicGenOSCServer(config=ServerConfig(verbose=False))
+    osc._client = MagicMock()
+    sent_messages: list[tuple[str, Any]] = []
+    osc._client.send_message.side_effect = lambda addr, args: sent_messages.append((addr, args))
+
+    worker = GenerationWorker(
+        max_workers=1,
+        progress_callback=osc._on_progress,
+        completion_callback=osc._on_generation_complete,
+        error_callback=osc._on_error,
+    )
+    osc._gen_worker = worker
+    try:
+        # 1. Dispatch /regenerate for Chorus 1 (0-based bars [12, 20) -> 1-based bars 13-20), Lead ONLY, with higher-hook critique
+        osc._handle_regenerate(
+            OSCAddresses.REGENERATE,
+            json.dumps(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "request_id": "regen-critique-lead",
+                    "start_bar": 12,
+                    "end_bar": 20,
+                    "tracks": ["lead"],
+                    "prompt": "",
+                    "options": {
+                        "source_midi": str(src_midi_path),
+                        "output_dir": str(tmp_path),
+                        "render_audio": False,
+                        "seed": 4242,
+                        "critique_markdown": "## Chorus 1\n- Lift lead melody **higher** with a stronger catchy hook!",
+                    },
+                }
+            ),
+        )
+        # Wait for worker task completion
+        assert len(worker._tasks) == 1
+        task_obj = next(iter(worker._tasks.values()))
+        assert task_obj.future is not None
+        res = task_obj.future.result(timeout=30)
+        assert res.success is True, f"Regeneration failed: {res.error_message}"
+
+        # Verify /progress updates name exact 1-based bars & target tracks
+        progress_payloads = [
+            json.loads(args[0]) for addr, args in sent_messages if addr == OSCAddresses.PROGRESS
+        ]
+        assert any(
+            "13-20" in str(p.get("message", "")) and "lead" in str(p.get("message", "")).lower()
+            for p in progress_payloads
+        ), f"Missing bar/track progress message: {progress_payloads}"
+
+        # Verify /complete payload carries regenerated_bars, regenerated_tracks, changed_note_count, and full preserved sections
+        complete_payloads = [
+            json.loads(args[0]) for addr, args in sent_messages if addr == OSCAddresses.COMPLETE
+        ]
+        assert len(complete_payloads) == 1
+        comp = complete_payloads[0]
+        assert comp["regenerated_bars"] == [13, 20]
+        assert comp["regenerated_tracks"] == ["lead"]
+        assert isinstance(comp["changed_note_count"], int) and comp["changed_note_count"] > 0
+        assert comp["metadata"]["regeneration"]["changed_note_count"] == comp["changed_note_count"]
+        assert [s["name"] for s in comp["sections"]] == [s["name"] for s in song_sections]
+        assert any(s["type"] == "bridge" for s in comp["sections"])
+        assert any(s["type"] == "solo" for s in comp["sections"])
+
+        # Inspect output MIDI notes strictly inside vs outside bars [12, 20)
+        from multimodal_gen.server.section_regenerator import count_changed_notes_in_window
+
+        orig_mf = mido.MidiFile(str(src_midi_path))
+        new_mf = mido.MidiFile(res.midi_path)
+        assert len(new_mf.tracks) == len(orig_mf.tracks)
+        assert comp["changed_note_count"] == count_changed_notes_in_window(
+            orig_mf, new_mf, 12, 20, ["lead"]
+        )
+
+        ticks_per_bar = 480 * 4
+        start_tick = 12 * ticks_per_bar
+        end_tick = 20 * ticks_per_bar
+
+        # Non-target tracks (Drums=1, Bass=2, Keys=3) MUST be 100% untouched across the whole song!
+        for idx in (1, 2, 3):
+            assert _extract_notes_and_controls(new_mf.tracks[idx])[0] == _extract_notes_and_controls(orig_mf.tracks[idx])[0]
+
+        # Target track (Lead=4): outer bars bit-for-bit untouched; inner bars distinct & lifted higher!
+        orig_lead, _ = _extract_notes_and_controls(orig_mf.tracks[4])
+        new_lead, _ = _extract_notes_and_controls(new_mf.tracks[4])
+        assert [n for n in new_lead if n[0] < start_tick] == [n for n in orig_lead if n[0] < start_tick]
+        assert [n for n in new_lead if n[0] >= end_tick] == [n for n in orig_lead if n[0] >= end_tick]
+
+        orig_win = [n for n in orig_lead if start_tick <= n[0] < end_tick]
+        new_win = [n for n in new_lead if start_tick <= n[0] < end_tick]
+        assert new_win and new_win != orig_win
+        orig_mean_pitch = sum(n[3] for n in orig_win) / float(len(orig_win))
+        new_mean_pitch = sum(n[3] for n in new_win) / float(len(new_win))
+        assert new_mean_pitch > orig_mean_pitch, (
+            f"Expected 'higher' critique to lift lead pitch: orig={orig_mean_pitch:.1f}, new={new_mean_pitch:.1f}"
+        )
+
+        # 2. Also verify sparser drums critique on Intro bars [0, 4) reduces drum density without touching bars 4..32
+        from multimodal_gen.server.section_regenerator import regenerate_section
+
+        drum_res = regenerate_section(
+            source_midi_path=src_midi_path,
+            start_bar=0,
+            end_bar=4,
+            output_dir=tmp_path,
+            target_tracks=["drums"],
+            seed=4242,
+            render_audio=False,
+            critique_markdown="Intro drums are too busy — make drums simpler and sparser!",
+        )
+        drum_mf = mido.MidiFile(drum_res["midi"])
+        orig_drums, _ = _extract_notes_and_controls(orig_mf.tracks[1])
+        new_drums, _ = _extract_notes_and_controls(drum_mf.tracks[1])
+        intro_end_tick = 4 * ticks_per_bar
+        assert [n for n in new_drums if n[0] >= intro_end_tick] == [n for n in orig_drums if n[0] >= intro_end_tick]
+        orig_intro_drums = [n for n in orig_drums if 0 <= n[0] < intro_end_tick]
+        new_intro_drums = [n for n in new_drums if 0 <= n[0] < intro_end_tick]
+        assert new_intro_drums and new_intro_drums != orig_intro_drums
+        assert len(new_intro_drums) < len(orig_intro_drums)
+        assert isinstance(drum_res["changed_note_count"], int) and drum_res["changed_note_count"] > 0
+        assert drum_res["changed_note_count"] == count_changed_notes_in_window(
+            orig_mf, drum_mf, 0, 4, ["drums"]
+        )
+    finally:
+        worker.shutdown(wait=True)
+
+
+def test_classic_rock_3min_empty_prompt_emits_both_bridge_and_solo_never_breakdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for Slice 7.5 Round-2: 3-min empty-prompt Classic Rock (and other
+    song-form genres) must emit BOTH a real 'Bridge' AND 'Solo' on /complete even when the
+    neural ScorePlanV1 initially emitted 'Breakdown' instead of 'Bridge'."""
+    from unittest.mock import MagicMock
+
+    from multimodal_gen.server.config import OSCAddresses
+    from multimodal_gen.server.neural_planner import apply_request_overrides_to_plan
+    from multimodal_gen.server.osc_server import MusicGenOSCServer
+
+    # 1. Exact reproduction: short Classic Rock plan containing Breakdown (no Bridge) scaled to 3 min @ 108 BPM (80 bars)
+    short_rock_with_breakdown: Dict[str, Any] = {
+        "schema_version": "score_plan_v1",
+        "prompt": "3 minute Classic Rock track at 108 BPM",
+        "bpm": 108.0,
+        "key": "A",
+        "mode": "mixolydian",
+        "time_signature": [4, 4],
+        "genre": "classic_rock",
+        "duration_bars": 20,
+        "sections": [
+            {"name": "Intro", "type": "intro", "bars": 4, "energy": 0.4, "tension": 0.3},
+            {"name": "Verse 1", "type": "verse", "bars": 4, "energy": 0.6, "tension": 0.5},
+            {"name": "Chorus 1", "type": "chorus", "bars": 4, "energy": 0.88, "tension": 0.82},
+            {"name": "Breakdown", "type": "breakdown", "bars": 4, "energy": 0.55, "tension": 0.70},
+            {"name": "Outro", "type": "outro", "bars": 4, "energy": 0.35, "tension": 0.25},
+        ],
+        "tracks": [
+            {"role": "drums", "instrument": "drums"},
+            {"role": "bass", "instrument": "bass", "octave": 2},
+            {"role": "keys", "instrument": "electric_guitar", "octave": 3},
+            {"role": "lead", "instrument": "overdrive_guitar", "octave": 4},
+        ],
+    }
+
+    scaled_rock = apply_request_overrides_to_plan(
+        short_rock_with_breakdown,
+        genre="classic_rock",
+        bpm=108,
+        duration_seconds=180.0,
+    )
+    ScorePlanV1.model_validate(scaled_rock)
+    assert scaled_rock["duration_bars"] == 80
+    sec_types = [s["type"] for s in scaled_rock["sections"]]
+    sec_names = [s["name"] for s in scaled_rock["sections"]]
+    assert "bridge" in sec_types and "Bridge" in sec_names, f"Classic Rock missing Bridge: {sec_names}"
+    assert "breakdown" not in sec_types and "Breakdown" not in sec_names, f"Breakdown leaked: {sec_names}"
+    assert any("solo" in n.lower() for n in sec_names), f"Classic Rock missing Solo: {sec_names}"
+
+    # 2. Already-80-bar plan with Breakdown + Solo (exact output from user's live Classic Rock run!)
+    live_80_bar_breakdown_plan = copy.deepcopy(scaled_rock)
+    for sec in live_80_bar_breakdown_plan["sections"]:
+        if sec["type"] == "bridge":
+            sec["type"] = "breakdown"
+            sec["name"] = "Breakdown"
+    fixed_80 = apply_request_overrides_to_plan(live_80_bar_breakdown_plan, genre="classic_rock")
+    assert any(s["type"] == "bridge" and s["name"] == "Bridge" for s in fixed_80["sections"])
+    assert any("solo" in s["name"].lower() for s in fixed_80["sections"])
+    assert not any(s["type"] == "breakdown" for s in fixed_80["sections"])
+
+    # 3. End-to-end GenerationWorker + OSC /complete on empty-prompt 3-min Classic Rock
+    midi_file = tmp_path / "classic_rock_108bpm_Amixolydian_3min.mid"
+    midi_file.write_bytes(b"")
+
+    def _fake_run_generation(**kw: Any) -> Dict[str, Any]:
+        raw_secs = [{"name": s["type"], "bars": s["bars"]} for s in kw["score_plan"]["sections"]]
+        return {
+            "midi": str(midi_file),
+            "audio": "",
+            "bpm": 108,
+            "key": "A",
+            "genre": "classic_rock",
+            "sections": raw_secs,
+            "samples": [],
+        }
+
+    import main as main_mod
+
+    monkeypatch.setattr(main_mod, "run_generation", _fake_run_generation)
+
+    osc = MusicGenOSCServer(config=ServerConfig(verbose=False))
+    osc._client = MagicMock()
+    sent: list[tuple[str, Any]] = []
+    osc._client.send_message.side_effect = lambda addr, args: sent.append((addr, args))
+
+    worker = GenerationWorker(max_workers=1, completion_callback=osc._on_generation_complete)
+    try:
+        req = GenerationRequest(
+            prompt="",  # Empty prompt!
+            request_id="req-classic-rock-3min",
+            genre="classic_rock",
+            bpm=108,
+            key="A",
+            mode="mixolydian",
+            duration_seconds=180.0,
+            explicit_duration=True,
+            output_dir=str(tmp_path),
+            score_plan=scaled_rock,
+            options={"neural_planner": "off"},
+        )
+        task = Task(id="t-rock-3min", request=req, request_id=req.request_id)
+        res = worker._execute_task(task)
+        assert res.success is True
+
+        comp_msgs = [json.loads(args[0]) for addr, args in sent if addr == OSCAddresses.COMPLETE]
+        assert len(comp_msgs) == 1
+        sections = comp_msgs[0]["sections"]
+        assert any(s["name"] == "Bridge" and s["type"] == "bridge" for s in sections)
+        assert any(s["name"] == "Solo" and s["type"] == "solo" for s in sections)
+        assert not any(s["type"] == "breakdown" for s in sections)
+        assert sum(s["bars"] for s in sections) == 80
+    finally:
+        worker.shutdown(wait=False)
+
+    # 4. Also confirm song-form peers (pop, jazz, funk, g_funk, rnb, neo_soul, boom_bap) always get Bridge + Solo
+    for song_genre in ("pop", "jazz", "funk", "g_funk", "rnb", "neo_soul", "boom_bap"):
+        plan_copy = copy.deepcopy(short_rock_with_breakdown)
+        plan_copy["genre"] = song_genre
+        scaled_g = apply_request_overrides_to_plan(plan_copy, genre=song_genre, duration_bars=80)
+        g_types = {s["type"] for s in scaled_g["sections"]}
+        g_names = {s["name"] for s in scaled_g["sections"]}
+        assert "bridge" in g_types and "Bridge" in g_names, f"{song_genre} missing Bridge: {g_names}"
+        assert any("solo" in n.lower() for n in g_names), f"{song_genre} missing Solo: {g_names}"

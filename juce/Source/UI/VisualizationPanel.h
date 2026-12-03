@@ -145,8 +145,30 @@ public:
 
     /** Slice 7 Round-2: Pass real song sections to Arranger ruler & inspect per-track highlight bounds. */
     void setSongSections(const std::vector<CritiqueSectionSpec>& sections);
+    const std::vector<CritiqueSectionSpec>& getSongSections() const;
     juce::Array<int> getHighlightedTrackIndices() const;
     std::vector<juce::Rectangle<int>> getHighlightedTrackLaneBounds() const;
+
+    /** Slice 7.5: Exact highlight paint rects & live targeted /regenerate + post-repair overlays. */
+    std::vector<juce::Rectangle<float>> getPaintedHighlightRects() const;
+    std::vector<juce::Rectangle<float>> getRegeneratingHighlightRects() const;
+    std::vector<juce::Rectangle<float>> getRepairedHighlightRects() const;
+    void setRegeneratingHighlight(int startBar, int endBar, const juce::StringArray& tracks, bool active);
+    void clearRegeneratingHighlight();
+    bool isRegeneratingHighlightActive() const;
+    juce::String getRegeneratingBannerText() const;
+    void setRepairedHighlight(int startBar,
+                              int endBar,
+                              const juce::StringArray& tracks,
+                              const juce::String& badgeText = {});
+    void clearRepairedHighlight();
+    bool isRepairedHighlightActive() const;
+    juce::String getRepairedBannerText() const;
+    int getSelectionStartBar() const;
+    int getSelectionEndBar() const;
+    bool hasCustomSelectionRange() const;
+    int getEstimatedSongBars() const;
+    juce::Rectangle<int> getTrackLaneScreenBounds(int trackIndex) const;
 
     /** Access the Spectrum / Tonal Balance suite component for pop-out floating window docking. */
     SpectrumComponent* getSpectrumComponent() { return spectrum.get(); }

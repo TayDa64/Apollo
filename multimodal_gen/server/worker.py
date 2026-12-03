@@ -158,9 +158,23 @@ class GenerationResult:
     pipeline_stages: Dict[str, Any] = field(default_factory=dict)
     track_programs: List[Dict[str, Any]] = field(default_factory=list)
     takes: List[Dict[str, Any]] = field(default_factory=list)  # Take lanes from TakeGenerator
+    sections: List[Dict[str, Any]] = field(default_factory=list)
+    regenerated_bars: Optional[List[int]] = None
+    regenerated_tracks: List[str] = field(default_factory=list)
+    changed_note_count: Optional[int] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for OSC transmission."""
+        meta_copy: Dict[str, Any] = dict(self.metadata) if isinstance(self.metadata, dict) else {}
+        meta_genre = str(meta_copy.get("genre") or "")
+        resolved_sections = (
+            normalize_result_sections(self.sections, genre=meta_genre)
+            if self.sections
+            else normalize_result_sections(meta_copy.get("sections"), genre=meta_genre)
+        )
+        if resolved_sections or "sections" not in meta_copy:
+            meta_copy["sections"] = resolved_sections
+
         payload: Dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "task_id": self.task_id,
@@ -170,7 +184,8 @@ class GenerationResult:
             "audio_path": self.audio_path,
             "stems_path": self.stems_path,
             "mpc_path": self.mpc_path,
-            "metadata": self.metadata,
+            "metadata": meta_copy,
+            "sections": resolved_sections,
             "error_code": self.error_code,
             "error_message": self.error_message,
             "duration": self.duration,
@@ -183,16 +198,401 @@ class GenerationResult:
             "track_programs": self.track_programs,
             "takes": self.takes,
         }
-        if isinstance(self.metadata, dict):
-            if isinstance(self.metadata.get("verifier_diagnostic"), dict):
-                payload["verifier_diagnostic"] = self.metadata["verifier_diagnostic"]
-            if isinstance(self.metadata.get("audio_audit"), dict):
-                payload["audio_audit"] = self.metadata["audio_audit"]
+        if isinstance(meta_copy.get("verifier_diagnostic"), dict):
+            payload["verifier_diagnostic"] = meta_copy["verifier_diagnostic"]
+        if isinstance(meta_copy.get("audio_audit"), dict):
+            payload["audio_audit"] = meta_copy["audio_audit"]
+
+        regen_bars = self.regenerated_bars
+        regen_tracks = list(self.regenerated_tracks)
+        changed_notes = self.changed_note_count
+        regen_meta = meta_copy.get("regeneration")
+        if isinstance(regen_meta, dict):
+            if regen_bars is None and "start_bar" in regen_meta and "end_bar" in regen_meta:
+                try:
+                    sb0 = max(0, int(regen_meta["start_bar"]))
+                    eb0 = max(sb0 + 1, int(regen_meta["end_bar"]))
+                    regen_bars = [sb0 + 1, eb0]
+                except (TypeError, ValueError):
+                    regen_bars = None
+            if not regen_tracks:
+                raw_tr = regen_meta.get("regenerated_tracks") or regen_meta.get("tracks")
+                if isinstance(raw_tr, list):
+                    regen_tracks = [str(t) for t in raw_tr if str(t or "").strip()]
+            if changed_notes is None and regen_meta.get("changed_note_count") is not None:
+                try:
+                    changed_notes = max(0, int(regen_meta["changed_note_count"]))
+                except (TypeError, ValueError):
+                    changed_notes = None
+        if regen_bars is not None:
+            payload["regenerated_bars"] = list(regen_bars)
+            payload["regenerated_tracks"] = regen_tracks
+            payload["changed_note_count"] = max(0, int(changed_notes)) if changed_notes is not None else 0
+        elif changed_notes is not None:
+            payload["changed_note_count"] = max(0, int(changed_notes))
         return payload
 
 
 # Type alias for progress callback
 ProgressCallback = Callable[[str, float, str], None]
+
+
+_RAW_SECTION_TYPE_TOKENS = frozenset(
+    {
+        "intro",
+        "verse",
+        "pre_chorus",
+        "pre-chorus",
+        "pre chorus",
+        "chorus",
+        "drop",
+        "bridge",
+        "breakdown",
+        "buildup",
+        "solo",
+        "outro",
+        "variation",
+    }
+)
+
+_SECTION_DISPLAY_BASE: Dict[str, str] = {
+    "intro": "Intro",
+    "verse": "Verse",
+    "pre_chorus": "Pre-Chorus",
+    "chorus": "Chorus",
+    "drop": "Drop",
+    "bridge": "Bridge",
+    "breakdown": "Breakdown",
+    "buildup": "Buildup",
+    "solo": "Solo",
+    "outro": "Outro",
+    "variation": "Variation",
+}
+
+
+def _infer_section_type(raw_type: Any, raw_name: str) -> str:
+    """Normalize a section type string while preserving Solo semantics from ScorePlanV1."""
+    type_clean = re.sub(r"[\s\-]+", "_", str(raw_type or "").strip().lower()).strip("_")
+    name_low = str(raw_name or "").strip().lower()
+    if "solo" in name_low and type_clean in ("", "verse", "variation", "solo"):
+        return "solo"
+    if type_clean:
+        return type_clean
+    if "intro" in name_low:
+        return "intro"
+    if "pre" in name_low and "chorus" in name_low:
+        return "pre_chorus"
+    if "chorus" in name_low:
+        return "chorus"
+    if "drop" in name_low:
+        return "drop"
+    if "bridge" in name_low:
+        return "bridge"
+    if "breakdown" in name_low:
+        return "breakdown"
+    if "buildup" in name_low or "build_up" in name_low or "build up" in name_low:
+        return "buildup"
+    if "solo" in name_low:
+        return "solo"
+    if "outro" in name_low:
+        return "outro"
+    if "variation" in name_low:
+        return "variation"
+    return "verse"
+
+
+def _inspect_midi_total_bars(midi_path: Optional[str]) -> int:
+    """Return total bar count from a MIDI file on disk, or 0 if unavailable."""
+    raw = str(midi_path or "").strip()
+    if not raw:
+        return 0
+    try:
+        path = Path(raw)
+        if not path.is_file():
+            return 0
+        import math
+        import mido
+
+        mf = mido.MidiFile(str(path))
+        tpb = int(mf.ticks_per_beat or 480)
+        ts_num, ts_den = 4, 4
+        found_ts = False
+        max_tick = 0
+        for track in mf.tracks:
+            abs_tick = 0
+            for msg in track:
+                abs_tick += int(msg.time)
+                if msg.type == "time_signature" and not found_ts:
+                    ts_num = int(msg.numerator)
+                    ts_den = int(msg.denominator)
+                    found_ts = True
+            if abs_tick > max_tick:
+                max_tick = abs_tick
+        ticks_per_bar = max(1, int(round(tpb * ts_num * (4.0 / max(1, ts_den)))))
+        return max(1, int(math.ceil(max_tick / float(ticks_per_bar))))
+    except Exception:
+        return 0
+
+
+def _build_fallback_studio_sections(total_bars: int, genre: str = "") -> List[Dict[str, Any]]:
+    """Build canonical studio sections matching *total_bars* when upstream sections were absent."""
+    tb = max(4, min(256, int(total_bars)))
+    genre_low = str(genre or "").strip().lower().replace("-", "_").replace(" ", "_")
+    drop_genres = {"trap", "dark_trap", "drill", "trap_soul", "house", "eskista"}
+    use_drop = genre_low in drop_genres
+    if tb >= 32:
+        from .neural_planner import scale_score_plan_sections
+
+        seed_sections: List[Dict[str, Any]] = [
+            {"name": "Intro", "type": "intro", "bars": 4},
+            {"name": "Verse 1", "type": "verse", "bars": 4},
+            {"name": "Drop 1" if use_drop else "Chorus 1", "type": "drop" if use_drop else "chorus", "bars": 4},
+            {"name": "Bridge", "type": "bridge", "bars": 4},
+            {"name": "Outro", "type": "outro", "bars": 4},
+        ]
+        scaled, _ = scale_score_plan_sections(seed_sections, tb, phrase_unit_bars=4, genre=genre)
+        return scaled
+
+    if tb <= 8:
+        half = max(1, tb // 2)
+        return [
+            {"name": "Verse 1", "type": "verse", "bars": half},
+            {"name": "Chorus 1", "type": "chorus", "bars": max(1, tb - half)},
+        ]
+    if tb <= 16:
+        intro_b = 4 if tb >= 12 else 2
+        outro_b = 4 if tb >= 16 else 2
+        rem = max(2, tb - intro_b - outro_b)
+        v_b = rem // 2
+        c_b = rem - v_b
+        return [
+            {"name": "Intro", "type": "intro", "bars": intro_b},
+            {"name": "Verse 1", "type": "verse", "bars": v_b},
+            {"name": "Chorus 1", "type": "chorus", "bars": c_b},
+            {"name": "Outro", "type": "outro", "bars": outro_b},
+        ]
+    # 17..31 bars
+    intro_b = 4
+    outro_b = 4
+    rem = max(4, tb - intro_b - outro_b)
+    v_b = max(4, (rem // 2 // 4) * 4 or rem // 2)
+    c_b = max(1, rem - v_b)
+    return [
+        {"name": "Intro", "type": "intro", "bars": intro_b},
+        {"name": "Verse 1", "type": "verse", "bars": v_b},
+        {"name": "Chorus 1", "type": "chorus", "bars": c_b},
+        {"name": "Outro", "type": "outro", "bars": outro_b},
+    ]
+
+
+def normalize_result_sections(
+    raw_sections: Any = None,
+    *,
+    score_plan: Optional[Dict[str, Any]] = None,
+    total_bars: Optional[int] = None,
+    midi_path: Optional[str] = None,
+    genre: str = "",
+) -> List[Dict[str, Any]]:
+    """Normalize song sections into canonical 1-based inclusive ``[{name, type, start_bar, end_bar, bars}]``.
+
+    Preserves exact ``ScorePlanV1`` section labels (including ``Bridge`` and ``Solo``) when a
+    score plan drove generation, upgrades raw ``SectionType.value`` lists from ``Arrangement``
+    into numbered human labels with exact 1-based ``start_bar``/``end_bar``, and falls back to
+    studio narrative sections derived from ``total_bars`` / MIDI length if upstream omitted them.
+    """
+    source_entries: List[Dict[str, Any]] = []
+
+    if isinstance(score_plan, dict) and isinstance(score_plan.get("sections"), list):
+        plan_secs = [s for s in score_plan["sections"] if isinstance(s, dict)]
+        if plan_secs:
+            source_entries = plan_secs
+
+    if not source_entries and isinstance(raw_sections, list):
+        cleaned: List[Dict[str, Any]] = []
+        for item in raw_sections:
+            if isinstance(item, dict):
+                nm = str(item.get("name") or "").strip().lower()
+                if nm.startswith("regen_bars_"):
+                    continue
+                cleaned.append(item)
+            elif isinstance(item, str) and item.strip():
+                if item.strip().lower().startswith("regen_bars_"):
+                    continue
+                cleaned.append({"name": item.strip(), "bars": 4})
+        if cleaned:
+            source_entries = cleaned
+
+    if not source_entries:
+        eff_bars = int(total_bars) if (isinstance(total_bars, (int, float)) and not isinstance(total_bars, bool) and int(total_bars) > 0) else 0
+        if eff_bars <= 0:
+            eff_bars = _inspect_midi_total_bars(midi_path)
+        if eff_bars > 0:
+            source_entries = _build_fallback_studio_sections(eff_bars, genre=genre)
+
+    if not source_entries:
+        return []
+
+    # First pass: determine normalized type for each entry and count totals per type
+    inferred_types: List[str] = []
+    type_totals: Dict[str, int] = {}
+    for entry in source_entries:
+        raw_name = str(entry.get("name") or entry.get("label") or "").strip()
+        raw_type = entry.get("type") if entry.get("type") is not None else entry.get("section_type")
+        sec_type = _infer_section_type(raw_type, raw_name)
+        inferred_types.append(sec_type)
+        type_totals[sec_type] = type_totals.get(sec_type, 0) + 1
+
+    normalized: List[Dict[str, Any]] = []
+    type_occ: Dict[str, int] = {}
+    bar_cursor = 1
+
+    for entry, sec_type in zip(source_entries, inferred_types):
+        occ = type_occ.get(sec_type, 0) + 1
+        type_occ[sec_type] = occ
+        total_of_type = type_totals.get(sec_type, 1)
+
+        raw_name = str(entry.get("name") or entry.get("label") or "").strip()
+        name_low = raw_name.lower()
+        needs_human_label = (
+            not raw_name
+            or name_low in _RAW_SECTION_TYPE_TOKENS
+            or name_low == sec_type
+        )
+        if needs_human_label:
+            base_label = _SECTION_DISPLAY_BASE.get(sec_type, sec_type.replace("_", " ").title())
+            if sec_type in ("chorus", "drop"):
+                if total_of_type >= 3 and occ == total_of_type:
+                    display_name = f"Final {base_label}"
+                else:
+                    display_name = f"{base_label} {occ}"
+            elif sec_type == "verse":
+                display_name = f"{base_label} {occ}"
+            elif sec_type in ("intro", "outro", "bridge", "breakdown", "pre_chorus", "buildup", "solo"):
+                display_name = base_label if total_of_type == 1 else f"{base_label} {occ}"
+            else:
+                display_name = base_label if total_of_type == 1 else f"{base_label} {occ}"
+        else:
+            display_name = raw_name
+
+        # Compute exact 1-based inclusive start_bar / end_bar / bars
+        raw_sb = entry.get("start_bar")
+        raw_eb = entry.get("end_bar")
+        raw_bars = entry.get("bars")
+
+        start_bar = bar_cursor
+        bars = 0
+        if isinstance(raw_bars, (int, float)) and not isinstance(raw_bars, bool) and int(raw_bars) > 0:
+            bars = int(raw_bars)
+
+        if (
+            isinstance(raw_sb, (int, float))
+            and not isinstance(raw_sb, bool)
+            and isinstance(raw_eb, (int, float))
+            and not isinstance(raw_eb, bool)
+            and int(raw_sb) >= 1
+            and int(raw_eb) >= int(raw_sb)
+        ):
+            sb_int = int(raw_sb)
+            eb_int = int(raw_eb)
+            span_int = eb_int - sb_int + 1
+            if bars <= 0 or bars == span_int:
+                start_bar = sb_int
+                end_bar = eb_int
+                bars = span_int
+            else:
+                start_bar = sb_int
+                end_bar = start_bar + bars - 1
+        else:
+            if bars <= 0:
+                bars = 4
+            end_bar = start_bar + bars - 1
+
+        bar_cursor = end_bar + 1
+        normalized.append(
+            {
+                "name": display_name,
+                "type": sec_type,
+                "start_bar": start_bar,
+                "end_bar": end_bar,
+                "bars": bars,
+            }
+        )
+
+    # Belt-and-suspenders: for song-form genres (rock/pop/jazz/funk/g_funk/rnb/soul/hip-hop)
+    # on 64+ bar songs, promote an accidental "Breakdown" into a true "Bridge" when Bridge is absent.
+    total_norm_bars = sum(int(s["bars"]) for s in normalized)
+    if total_norm_bars >= 64 and genre:
+        from .neural_planner import _genre_requires_bridge
+
+        if _genre_requires_bridge(genre):
+            has_bridge = any(
+                s["type"] == "bridge" or "bridge" in str(s["name"]).lower()
+                for s in normalized
+            )
+            if not has_bridge:
+                for sec in normalized:
+                    if sec["type"] == "breakdown" or "breakdown" in str(sec["name"]).lower():
+                        sec["type"] = "bridge"
+                        sec["name"] = "Bridge"
+                        break
+
+    return normalized
+
+
+def _persist_normalized_sections_to_project_metadata(
+    metadata_path: Any,
+    midi_path: Any,
+    sections: List[Dict[str, Any]],
+) -> None:
+    """Persist canonical normalized ``sections`` into ``project_metadata.json`` (best-effort)."""
+    if not sections:
+        return
+    raw_meta = str(metadata_path or "").strip()
+    if not raw_meta and midi_path:
+        try:
+            cand = Path(str(midi_path)).parent / "project_metadata.json"
+            if cand.is_file():
+                raw_meta = str(cand)
+        except Exception:
+            return
+    if not raw_meta:
+        return
+    try:
+        meta_file = Path(raw_meta)
+        if not meta_file.is_file():
+            return
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        target_name = Path(str(midi_path)).name.lower() if midi_path else ""
+
+        def _patch_entry(entry: Any) -> None:
+            if not isinstance(entry, dict):
+                return
+            entry["sections"] = sections
+            outputs = entry.get("outputs")
+            if isinstance(outputs, dict):
+                outputs["sections"] = sections
+
+        current = data.get("current")
+        if isinstance(current, dict):
+            cur_midi = str((current.get("outputs") or {}).get("midi") or "").strip()
+            if not target_name or (cur_midi and Path(cur_midi).name.lower() == target_name):
+                _patch_entry(current)
+
+        history = data.get("generation_history")
+        if isinstance(history, list) and history:
+            for entry in reversed(history):
+                if not isinstance(entry, dict):
+                    continue
+                hist_midi = str((entry.get("outputs") or {}).get("midi") or "").strip()
+                if not target_name or (hist_midi and Path(hist_midi).name.lower() == target_name):
+                    _patch_entry(entry)
+                    break
+
+        meta_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 
 _LEADING_SOURCE_PREFIX_RE = re.compile(r"^(?:rnb|inst)[\-_\s]+", re.IGNORECASE)
@@ -1789,12 +2189,20 @@ class GenerationWorker:
             # source MIDI arrangement exists; otherwise fall back to full generation.
             req_options = task.request.options if isinstance(task.request.options, dict) else {}
             source_midi = str(req_options.get("source_midi") or "").strip()
-            if req_options.get("regeneration") and source_midi and Path(source_midi).is_file():
+            is_sectional_regen = bool(
+                req_options.get("regeneration") and source_midi and Path(source_midi).is_file()
+            )
+            if is_sectional_regen:
                 from .section_regenerator import regenerate_section
 
                 start_bar = int(req_options.get("start_bar", 0) or 0)
                 end_bar = int(req_options.get("end_bar", start_bar + max(1, int(task.request.duration_bars or 4))) or (start_bar + 4))
                 target_tracks = req_options.get("target_tracks") or []
+                critique_md = str(
+                    req_options.get("critique_markdown")
+                    or req_options.get("opinion_markdown")
+                    or ""
+                ).strip() or None
                 results = regenerate_section(
                     source_midi_path=source_midi,
                     start_bar=start_bar,
@@ -1810,6 +2218,8 @@ class GenerationWorker:
                     soundfont_path=task.request.soundfont,
                     render_audio=bool(task.request.render_audio),
                     progress_callback=progress_with_cancel_check,
+                    critique_markdown=critique_md,
+                    options=req_options,
                 )
             else:
                 # Execute full generation
@@ -1828,6 +2238,35 @@ class GenerationWorker:
             audio_audit = run_post_render_audio_audit(
                 str(results.get("audio") or ""),
                 audit_target_genre,
+            )
+
+            # Canonical 1-based inclusive sections populated directly from ScorePlanV1 / Arrangement
+            regen_info = results.get("regeneration") if isinstance(results.get("regeneration"), dict) else None
+            fallback_total_bars = (
+                int(regen_info["total_bars"])
+                if regen_info and isinstance(regen_info.get("total_bars"), (int, float)) and int(regen_info["total_bars"]) > 0
+                else (
+                    int(kwargs["duration_bars"])
+                    if isinstance(kwargs.get("duration_bars"), (int, float)) and int(kwargs["duration_bars"]) > 0
+                    else None
+                )
+            )
+            normalized_sections = normalize_result_sections(
+                results.get("sections"),
+                score_plan=(
+                    kwargs.get("score_plan")
+                    if (not is_sectional_regen and isinstance(kwargs.get("score_plan"), dict))
+                    else None
+                ),
+                total_bars=fallback_total_bars,
+                midi_path=str(results.get("midi") or ""),
+                genre=audit_target_genre,
+            )
+            results["sections"] = normalized_sections
+            _persist_normalized_sections_to_project_metadata(
+                results.get("project_metadata"),
+                results.get("midi"),
+                normalized_sections,
             )
             
             # Build takes list from the results dictionary for TakeLanePanel
@@ -1857,11 +2296,13 @@ class GenerationWorker:
                 "bpm": results.get("bpm"),
                 "key": results.get("key"),
                 "genre": results.get("genre"),
-                "sections": results.get("sections", []),
+                "sections": normalized_sections,
                 "orchestral_stage_preset": results.get("orchestral_stage_preset", ""),
                 "orchestral_stage_preset_resolved": results.get("orchestral_stage_preset_resolved", ""),
                 "neural_planner": neural_diag,
             }
+            if regen_info is not None:
+                result_metadata["regeneration"] = dict(regen_info)
             if isinstance(neural_diag, dict) and isinstance(neural_diag.get("verifier_diagnostic"), dict):
                 result_metadata["verifier_diagnostic"] = neural_diag["verifier_diagnostic"]
             if audio_audit is not None:
@@ -1886,6 +2327,29 @@ class GenerationWorker:
             if prompt_was_blank:
                 result_metadata["synthesized_prompt"] = task.request.prompt
 
+            regenerated_bars: Optional[List[int]] = None
+            regenerated_tracks: List[str] = []
+            if isinstance(results.get("regenerated_bars"), list) and len(results["regenerated_bars"]) >= 2:
+                regenerated_bars = [int(results["regenerated_bars"][0]), int(results["regenerated_bars"][1])]
+            elif regen_info is not None and "start_bar" in regen_info and "end_bar" in regen_info:
+                sb0 = max(0, int(regen_info["start_bar"]))
+                eb0 = max(sb0 + 1, int(regen_info["end_bar"]))
+                regenerated_bars = [sb0 + 1, eb0]
+            if isinstance(results.get("regenerated_tracks"), list):
+                regenerated_tracks = [str(t) for t in results["regenerated_tracks"] if str(t or "").strip()]
+            elif regen_info is not None and isinstance(regen_info.get("tracks"), list):
+                regenerated_tracks = [str(t) for t in regen_info["tracks"] if str(t or "").strip()]
+
+            changed_note_count: Optional[int] = None
+            raw_changed = results.get("changed_note_count")
+            if raw_changed is None and regen_info is not None:
+                raw_changed = regen_info.get("changed_note_count")
+            if raw_changed is not None:
+                try:
+                    changed_note_count = max(0, int(raw_changed))
+                except (TypeError, ValueError):
+                    changed_note_count = None
+
             result = GenerationResult(
                 task_id=task.id,
                 request_id=task.request_id,  # Include client's request_id for correlation
@@ -1904,6 +2368,10 @@ class GenerationWorker:
                 track_programs=render_diagnostics["track_programs"],
                 duration=duration,
                 takes=takes_data,
+                sections=normalized_sections,
+                regenerated_bars=regenerated_bars,
+                regenerated_tracks=regenerated_tracks,
+                changed_note_count=changed_note_count,
             )
             
             task.status = TaskStatus.COMPLETED
