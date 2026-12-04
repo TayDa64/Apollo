@@ -57,6 +57,10 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
         if (onPlaybackModeToggled)
             onPlaybackModeToggled(isLiveMix);
     };
+    arrangementView->onTrackTakePillClicked = [this](int trackIndex, int oneBasedTakeNumber) {
+        if (onTrackTakePillClicked)
+            onTrackTakePillClicked(trackIndex, oneBasedTakeNumber);
+    };
     addAndMakeVisible(*arrangementView);
     
     // Create piano roll
@@ -143,6 +147,17 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     setupTab(spectrumTab, "Spectrum", 3);
     setupTab(recentFilesTab, "Files", 4);
     setupTab(browserTab, "Browser", 5);
+
+    // Compact Takes drawer toggle chip (hidden by default until a multi-take song loads)
+    takesToggleButton.setButtonText("Takes");
+    takesToggleButton.setClickingTogglesState(false);
+    takesToggleButton.setTooltip("Show or hide Take Lanes drawer");
+    takesToggleButton.onClick = [this]() {
+        if (onToggleTakeLanesRequested)
+            onToggleTakeLanesRequested();
+    };
+    addChildComponent(takesToggleButton);
+    updateTakesToggleButtonStyle();
     
     // Info label
     infoLabel.setFont(juce::Font(11.0f));
@@ -542,8 +557,21 @@ void VisualizationPanel::resized()
     recentFilesTab.setBounds(tabBar.removeFromLeft(tabWidth).reduced(2, 2));
     browserTab.setBounds(tabBar.removeFromLeft(tabWidth).reduced(2, 2));
     
+    // Compact Takes toggle chip (visible ONLY when current song has takes)
+    if (takesToggleAvailable)
+    {
+        takesToggleButton.setVisible(true);
+        takesToggleButton.setBounds(tabBar.removeFromRight(68).reduced(2, 3));
+        tabBar.removeFromRight(4);
+    }
+    else
+    {
+        takesToggleButton.setVisible(false);
+        takesToggleButton.setBounds(0, 0, 0, 0);
+    }
+
     // Info label on right side of tab bar
-    infoLabel.setBounds(tabBar.removeFromRight(200).reduced(4, 2));
+    infoLabel.setBounds(tabBar.removeFromRight(juce::jmin(200, juce::jmax(0, tabBar.getWidth()))).reduced(4, 2));
 
     if (hasGenerationResultSummary)
         bounds.removeFromTop(generationResultSummaryHeight);
@@ -1731,6 +1759,38 @@ bool VisualizationPanel::isMasterWavPlaybackMode() const
 int VisualizationPanel::getMixModeButtonWidth() const
 {
     return arrangementView != nullptr ? arrangementView->getMixModeButtonWidth() : 0;
+}
+
+void VisualizationPanel::setTakesToggleAvailable(bool hasTakes, bool isOpen)
+{
+    const bool normalizedOpen = hasTakes && isOpen;
+    const bool visibilityChanged = (takesToggleAvailable != hasTakes) || (takesToggleButton.isVisible() != hasTakes);
+    takesToggleAvailable = hasTakes;
+    takesToggleOpen = normalizedOpen;
+    takesToggleButton.setVisible(hasTakes);
+    updateTakesToggleButtonStyle();
+    if (visibilityChanged)
+        resized();
+    repaint();
+}
+
+void VisualizationPanel::updateTakesToggleButtonStyle()
+{
+    takesToggleButton.setButtonText("Takes");
+    takesToggleButton.setColour(juce::TextButton::buttonColourId,
+                                takesToggleOpen ? AppColours::primary : AppColours::surfaceRaised);
+    takesToggleButton.setColour(juce::TextButton::textColourOnId,
+                                takesToggleOpen ? juce::Colours::white : AppColours::primaryLight);
+    takesToggleButton.setColour(juce::TextButton::textColourOffId,
+                                takesToggleOpen ? juce::Colours::white : AppColours::primaryLight);
+    takesToggleButton.setTooltip(takesToggleOpen ? "Hide Take Lanes drawer" : "Show Take Lanes drawer");
+    takesToggleButton.repaint();
+}
+
+void VisualizationPanel::refreshTrackTakeBadges()
+{
+    if (arrangementView != nullptr)
+        arrangementView->refreshTrackTakeBadges();
 }
 
 void VisualizationPanel::setHighlightedSections(const juce::StringArray& sectionNames,

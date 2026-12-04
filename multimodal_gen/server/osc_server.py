@@ -60,7 +60,72 @@ except ImportError:
 
 _TAKE_TRACK_RE = re.compile(r"^(?P<original>.+)_Take_(?P<take>\d+)$")
 _COMP_TRACK_RE = re.compile(r"^(?P<original>.+)_Comp$")
-_TAKE_ID_RE = re.compile(r"^take_(?P<take>\d+)$", re.IGNORECASE)
+_TAKE_ID_RE = re.compile(r"^take(?:[\s_-]+)?(?P<take>\d+)$", re.IGNORECASE)
+_TAKE_PAREN_SUFFIX_RE = re.compile(r"\s*\(\s*take\s+\d+\s*\)$", re.IGNORECASE)
+
+_TRACK_ROLE_ALIASES: Dict[str, str] = {
+    "drums": "drums",
+    "drum": "drums",
+    "drum_kit": "drums",
+    "kit": "drums",
+    "perc": "drums",
+    "percussion": "drums",
+    "beat": "drums",
+    "rhythm": "drums",
+    "bass": "bass",
+    "808": "bass",
+    "sub": "bass",
+    "sub_bass": "bass",
+    "synth_bass": "bass",
+    "electric_bass": "bass",
+    "upright_bass": "bass",
+    "bassline": "bass",
+    "chords": "chords",
+    "chord": "chords",
+    "keys": "chords",
+    "key": "chords",
+    "piano": "chords",
+    "epiano": "chords",
+    "electric_piano": "chords",
+    "rhodes": "chords",
+    "wurlitzer": "chords",
+    "harmony": "chords",
+    "clav": "chords",
+    "clavinet": "chords",
+    "guitar": "chords",
+    "lead": "lead",
+    "melody": "lead",
+    "solo": "lead",
+    "synth_lead": "lead",
+    "whine": "lead",
+    "whine_lead": "lead",
+    "flute": "lead",
+    "sax": "lead",
+    "saxophone": "lead",
+    "trumpet": "lead",
+    "pad": "pad",
+    "pads": "pad",
+    "atmosphere": "pad",
+    "atmo": "pad",
+    "organ": "pad",
+    "choir": "pad",
+    "brass": "pad",
+    "brass_stabs": "pad",
+    "texture": "pad",
+    "synth_pad": "pad",
+    "strings": "strings",
+    "string": "strings",
+    "violin": "strings",
+    "cello": "strings",
+    "krar": "strings",
+    "masinko": "strings",
+    "harp": "strings",
+    "orchestra": "strings",
+    "vocal": "vocal",
+    "vocals": "vocal",
+    "vox": "vocal",
+    "voice": "vocal",
+}
 
 
 class MusicGenOSCServer:
@@ -1819,21 +1884,36 @@ class MusicGenOSCServer:
             }
         """
         self._log(f"📥 Received: {address}")
+        request_id = ""
         
         try:
             data = json.loads(args[0]) if args else {}
-            request_id = data.get("request_id", "")
-            track = data.get("track", "")
-            take_id = data.get("take_id", "")
+            if not isinstance(data, dict):
+                self._send_error(ErrorCode.INVALID_MESSAGE, "Payload must be a JSON object")
+                return
+            request_id = str(data.get("request_id", "") or "")
+            track = str(data.get("track", "") or "").strip()
+            raw_take_id = data.get("take_id")
+            take_id = "" if raw_take_id is None else str(raw_take_id).strip()
             
             if not track or not take_id:
                 self._send_error(ErrorCode.MISSING_PARAMETER, 
                                  "track and take_id required", 
                                  request_id=request_id)
                 return
+
+            normalized_take = self._normalize_take_id(raw_take_id)
+            if normalized_take is None:
+                self._send_error(
+                    ErrorCode.INVALID_MESSAGE,
+                    f"Invalid take_id '{take_id}'",
+                    request_id=request_id,
+                )
+                return
             
-            # Store selected take (will be used during render)
-            self._selected_takes[track] = take_id
+            # Store selected take (deduplicating normalized aliases cleanly)
+            with self._lock:
+                self._store_selected_take_locked(track, take_id)
             
             self._send_message(OSCAddresses.TAKE_SELECTED, json.dumps({
                 "schema_version": SCHEMA_VERSION,
@@ -1846,9 +1926,9 @@ class MusicGenOSCServer:
             self._log(f"   🎬 Selected take '{take_id}' for track '{track}'")
             
         except json.JSONDecodeError as e:
-            self._send_error(ErrorCode.INVALID_MESSAGE, f"Invalid JSON: {e}")
+            self._send_error(ErrorCode.INVALID_MESSAGE, f"Invalid JSON: {e}", request_id=request_id)
         except Exception as e:
-            self._send_error(ErrorCode.UNKNOWN, str(e))
+            self._send_error(ErrorCode.UNKNOWN, str(e), request_id=request_id)
     
     def _handle_comp_takes(self, address: str, *args):
         """
@@ -1910,7 +1990,9 @@ class MusicGenOSCServer:
 
     @staticmethod
     def _normalize_take_id(take_id: Any) -> Optional[int]:
-        """Normalize frontend take IDs like ``1`` or ``take_001`` to an integer."""
+        """Normalize frontend take IDs like ``1``, ``take_001``, or ``Take 2`` to an integer."""
+        if isinstance(take_id, bool):
+            return None
         text = "" if take_id is None else str(take_id).strip()
         if not text:
             return None
@@ -1956,6 +2038,71 @@ class MusicGenOSCServer:
 
         return None
 
+    @classmethod
+    def _strip_take_suffix(cls, track_name: str) -> str:
+        """Strip trailing ``_Take_N``, ``_Comp``, or ``(Take N)`` suffixes from a track label."""
+        text = str(track_name or "").strip()
+        if not text:
+            return ""
+        parsed = cls._parse_take_track_name(text)
+        if parsed is not None:
+            text = str(parsed["original"]).strip()
+        text = _TAKE_PAREN_SUFFIX_RE.sub("", text).strip()
+        return text
+
+    @classmethod
+    def _normalize_family_token(cls, name: str) -> str:
+        """Normalize a track/family name for resilient matching across separators and casing."""
+        base = cls._strip_take_suffix(name).casefold()
+        if not base:
+            return ""
+        token = re.sub(r"[^a-z0-9]+", "_", base)
+        return re.sub(r"_+", "_", token).strip("_")
+
+    @classmethod
+    def _split_colon_parts(cls, name: str) -> tuple[str, str]:
+        """Return normalized ``(prefix, suffix)`` for ``Role: instrument`` track names."""
+        base = cls._strip_take_suffix(name)
+        if ":" not in base:
+            return ("", "")
+        prefix_raw, suffix_raw = base.split(":", 1)
+        return (
+            cls._normalize_family_token(prefix_raw),
+            cls._normalize_family_token(suffix_raw),
+        )
+
+    @classmethod
+    def _infer_track_role(cls, name: str) -> Optional[str]:
+        """Infer a canonical musical role (drums, bass, chords, lead, pad, strings, vocal)."""
+        base = cls._strip_take_suffix(name)
+        if not base:
+            return None
+
+        prefix, suffix = cls._split_colon_parts(base)
+        if prefix:
+            if prefix in _TRACK_ROLE_ALIASES:
+                return _TRACK_ROLE_ALIASES[prefix]
+            for part in prefix.split("_"):
+                if part in _TRACK_ROLE_ALIASES:
+                    return _TRACK_ROLE_ALIASES[part]
+
+        norm = cls._normalize_family_token(base)
+        if norm in _TRACK_ROLE_ALIASES:
+            return _TRACK_ROLE_ALIASES[norm]
+
+        for part in norm.split("_"):
+            if part in _TRACK_ROLE_ALIASES:
+                return _TRACK_ROLE_ALIASES[part]
+
+        if suffix:
+            if suffix in _TRACK_ROLE_ALIASES:
+                return _TRACK_ROLE_ALIASES[suffix]
+            for part in suffix.split("_"):
+                if part in _TRACK_ROLE_ALIASES:
+                    return _TRACK_ROLE_ALIASES[part]
+
+        return None
+
     @staticmethod
     def _resolve_mapping_key(mapping: Dict[str, Any], key: str) -> Optional[str]:
         """Resolve a mapping key case-insensitively while preserving canonical casing."""
@@ -1972,6 +2119,146 @@ class MusicGenOSCServer:
 
         return None
 
+    @classmethod
+    def _resolve_take_family_for_key(cls, families: Dict[str, Any], key: str) -> Optional[str]:
+        """Resolve a track name, normalized family name, colon part, or role to a MIDI take family."""
+        text = str(key or "").strip()
+        if not text or not families:
+            return None
+
+        # Tier 1 & 2: Exact or case-insensitive match
+        direct = cls._resolve_mapping_key(families, text)
+        if direct is not None:
+            return direct
+
+        # Tier 3: Normalized family token match (handles _Take_N, _Comp, separators)
+        query_norm = cls._normalize_family_token(text)
+        if query_norm:
+            for family_name in families.keys():
+                if cls._normalize_family_token(family_name) == query_norm:
+                    return family_name
+
+        # Tier 4: Colon prefix / suffix match (e.g. "lead" or "whine_lead" -> "Lead: whine_lead")
+        if query_norm:
+            prefix_matches: List[str] = []
+            suffix_matches: List[str] = []
+            for family_name in families.keys():
+                prefix, suffix = cls._split_colon_parts(family_name)
+                if prefix and prefix == query_norm:
+                    prefix_matches.append(family_name)
+                elif suffix and suffix == query_norm:
+                    suffix_matches.append(family_name)
+            if len(prefix_matches) == 1:
+                return prefix_matches[0]
+            if len(suffix_matches) == 1:
+                return suffix_matches[0]
+            if prefix_matches:
+                return prefix_matches[0]
+            if suffix_matches:
+                return suffix_matches[0]
+
+        # Tier 5: Canonical musical role match (e.g. "lead" -> "Melody", "808" -> "Bass")
+        query_role = cls._infer_track_role(text)
+        if query_role:
+            role_matches = [
+                family_name
+                for family_name in families.keys()
+                if cls._infer_track_role(family_name) == query_role
+            ]
+            if len(role_matches) == 1:
+                return role_matches[0]
+            if role_matches:
+                return role_matches[0]
+
+        return None
+
+    @classmethod
+    def _resolve_selected_takes_for_families(
+        cls,
+        families: Dict[str, Any],
+        selections: Dict[str, Any],
+    ) -> Dict[str, tuple[str, Any]]:
+        """Map each MIDI take family to its best-matching ``(source_key, take_id)`` selection.
+
+        Uses specificity tiers (exact -> case-insensitive -> normalized family name ->
+        colon prefix/suffix -> canonical role) and claims specifically-matched keys so
+        sibling tracks sharing a role never cross-contaminate.
+        """
+        resolved: Dict[str, tuple[str, Any]] = {}
+        if not families or not selections:
+            return resolved
+
+        claimed_keys: Set[str] = set()
+        family_names = list(families.keys())
+
+        # Pass 1: Exact, case-insensitive, and normalized family token matches
+        for family_name in family_names:
+            matched_key = cls._resolve_mapping_key(selections, family_name)
+            if matched_key is None:
+                fam_norm = cls._normalize_family_token(family_name)
+                if fam_norm:
+                    for sel_key in selections.keys():
+                        if cls._normalize_family_token(str(sel_key)) == fam_norm:
+                            matched_key = sel_key
+                            break
+            if matched_key is not None:
+                resolved[family_name] = (matched_key, selections[matched_key])
+                claimed_keys.add(matched_key)
+
+        # Pass 2: Colon prefix / suffix matches from unclaimed selection keys
+        for family_name in family_names:
+            if family_name in resolved:
+                continue
+            prefix, suffix = cls._split_colon_parts(family_name)
+            if not prefix and not suffix:
+                continue
+            matched_key = None
+            for sel_key in selections.keys():
+                if sel_key in claimed_keys:
+                    continue
+                sel_norm = cls._normalize_family_token(str(sel_key))
+                if not sel_norm:
+                    continue
+                if suffix and sel_norm == suffix:
+                    matched_key = sel_key
+                    break
+                if prefix and sel_norm == prefix:
+                    matched_key = sel_key
+                    break
+            if matched_key is not None:
+                resolved[family_name] = (matched_key, selections[matched_key])
+                claimed_keys.add(matched_key)
+
+        # Pass 3: Canonical role matches from unclaimed selection keys
+        for family_name in family_names:
+            if family_name in resolved:
+                continue
+            fam_role = cls._infer_track_role(family_name)
+            if not fam_role:
+                continue
+            for sel_key in selections.keys():
+                if sel_key in claimed_keys:
+                    continue
+                if cls._infer_track_role(str(sel_key)) == fam_role:
+                    resolved[family_name] = (sel_key, selections[sel_key])
+                    claimed_keys.add(sel_key)
+                    break
+
+        return resolved
+
+    def _store_selected_take_locked(self, track: str, take_id: str) -> None:
+        """Store a take selection while removing stale duplicate normalized keys."""
+        norm = self._normalize_family_token(track)
+        if norm:
+            stale_keys = [
+                existing
+                for existing in list(self._selected_takes.keys())
+                if existing != track and self._normalize_family_token(existing) == norm
+            ]
+            for stale_key in stale_keys:
+                self._selected_takes.pop(stale_key, None)
+        self._selected_takes[track] = take_id
+
     @staticmethod
     def _clone_midi_track(track: Any):
         """Deep-copy a MIDI track for temporary arrangement rendering."""
@@ -1986,13 +2273,26 @@ class MusicGenOSCServer:
         """Return True when frontend-only comp regions exist for a track."""
         return self._resolve_mapping_key(self._comp_regions, track_name) is not None
 
-    def _selected_take_number_for_track(self, track_name: str) -> Optional[int]:
+    def _selected_take_number_for_track(
+        self,
+        track_name: str,
+        *,
+        resolved_stored_selections: Optional[Dict[str, tuple[str, Any]]] = None,
+    ) -> Optional[int]:
         """Resolve a stored frontend selection to a concrete take number."""
-        selected_key = self._resolve_mapping_key(self._selected_takes, track_name)
-        if selected_key is None:
-            return None
+        selected_value: Any = None
+        if resolved_stored_selections is not None:
+            matched = resolved_stored_selections.get(track_name)
+            if matched is None:
+                return None
+            selected_value = matched[1]
+        else:
+            with self._lock:
+                selected_key = self._resolve_mapping_key(self._selected_takes, track_name)
+                if selected_key is None:
+                    return None
+                selected_value = self._selected_takes.get(selected_key)
 
-        selected_value = self._selected_takes.get(selected_key)
         normalized_take = self._normalize_take_id(selected_value)
         if normalized_take is None:
             raise ValueError(
@@ -2027,6 +2327,7 @@ class MusicGenOSCServer:
         use_comp: bool,
         requested_take_number: Optional[int] = None,
         explicit_track_requested: bool = False,
+        resolved_stored_selections: Optional[Dict[str, tuple[str, Any]]] = None,
     ):
         """Choose the concrete MIDI track to render for one take family."""
         takes = family.get("takes", {})
@@ -2052,7 +2353,10 @@ class MusicGenOSCServer:
         if use_comp and comp_track is not None:
             return comp_track
 
-        selected_take_number = self._selected_take_number_for_track(original_name)
+        selected_take_number = self._selected_take_number_for_track(
+            original_name,
+            resolved_stored_selections=resolved_stored_selections,
+        )
         if selected_take_number is not None:
             selected_track = takes.get(selected_take_number)
             if selected_track is None:
@@ -2186,27 +2490,65 @@ class MusicGenOSCServer:
             {
                 "request_id": "uuid",
                 "track": "drums",         # Optional: override one take family
-                "take_id": "take_001",   # Optional explicit take override
-                "use_comp": false,         # Prefer actual *_Comp tracks when available
+                "take_id": "take_001",    # Optional explicit take override
+                "use_comp": false,        # Prefer actual *_Comp tracks when available
+                "selected_takes": {       # Optional batched mix-and-match overrides
+                    "Drums": "take_002",
+                    "bass": "2"
+                },
                 "output_path": "path/to/output.wav/or/directory"
             }
 
         The current live JUCE request shape (trackless use_comp=true with an output
-        directory) is accepted and renders the latest whole-project arrangement.
+        directory or explicit .wav file path, plus optional selected_takes map) is
+        accepted and renders the exact user-chosen whole-project arrangement.
         """
         self._log(f"📥 Received: {address}")
+        request_id = ""
         
         try:
             data = json.loads(args[0]) if args else {}
-            request_id = data.get("request_id", "")
+            if not isinstance(data, dict):
+                self._send_error(ErrorCode.INVALID_MESSAGE, "Payload must be a JSON object")
+                return
+            request_id = str(data.get("request_id", "") or "")
             track = str(data.get("track", "") or "").strip()
-            take_id = str(data.get("take_id", "") or "").strip()
+            raw_take_id = data.get("take_id")
+            take_id = "" if raw_take_id is None else str(raw_take_id).strip()
             use_comp = bool(data.get("use_comp", False))
             output_path = str(data.get("output_path", "") or "").strip()
 
+            raw_selected_takes = data.get("selected_takes")
+            if isinstance(raw_selected_takes, str):
+                stripped_sel = raw_selected_takes.strip()
+                raw_selected_takes = json.loads(stripped_sel) if stripped_sel else None
+
+            validated_selected_takes: Dict[str, str] = {}
+            if raw_selected_takes is not None:
+                if not isinstance(raw_selected_takes, dict):
+                    self._send_error(
+                        ErrorCode.INVALID_MESSAGE,
+                        "selected_takes must be a JSON object mapping track to take_id",
+                        request_id=request_id,
+                    )
+                    return
+                for raw_sel_track, raw_sel_take in raw_selected_takes.items():
+                    sel_track = str(raw_sel_track or "").strip()
+                    sel_take_str = "" if raw_sel_take is None else str(raw_sel_take).strip()
+                    if not sel_track or not sel_take_str:
+                        continue
+                    if self._normalize_take_id(raw_sel_take) is None:
+                        self._send_error(
+                            ErrorCode.INVALID_MESSAGE,
+                            f"Invalid take_id '{sel_take_str}' in selected_takes for track '{sel_track}'",
+                            request_id=request_id,
+                        )
+                        return
+                    validated_selected_takes[sel_track] = sel_take_str
+
             requested_take_number = None
             if take_id:
-                requested_take_number = self._normalize_take_id(take_id)
+                requested_take_number = self._normalize_take_id(raw_take_id)
                 if requested_take_number is None:
                     self._send_error(
                         ErrorCode.INVALID_MESSAGE,
@@ -2280,7 +2622,42 @@ class MusicGenOSCServer:
                 )
                 return
 
-            resolved_track = self._resolve_mapping_key(families, track) if track else None
+            # Apply optional batched selected_takes overrides BEFORE choosing tracks
+            batch_take_overrides: Dict[str, int] = {}
+            if validated_selected_takes:
+                matched_batch = self._resolve_selected_takes_for_families(
+                    families,
+                    validated_selected_takes,
+                )
+                matched_source_keys: Set[str] = set()
+                with self._lock:
+                    # Remove any stale alias keys in _selected_takes that previously mapped
+                    # to families now explicitly overridden by this render call.
+                    existing_by_family = self._resolve_selected_takes_for_families(
+                        families,
+                        self._selected_takes,
+                    )
+                    for canonical_family, (source_key, sel_take_str) in matched_batch.items():
+                        matched_source_keys.add(source_key)
+                        prev = existing_by_family.get(canonical_family)
+                        if prev is not None and prev[0] != canonical_family:
+                            self._selected_takes.pop(prev[0], None)
+                        self._store_selected_take_locked(canonical_family, str(sel_take_str))
+                        norm_num = self._normalize_take_id(sel_take_str)
+                        if norm_num is not None:
+                            batch_take_overrides[canonical_family] = norm_num
+                    for raw_sel_track, sel_take_str in validated_selected_takes.items():
+                        if raw_sel_track not in matched_source_keys:
+                            self._store_selected_take_locked(raw_sel_track, sel_take_str)
+
+            with self._lock:
+                stored_snapshot = dict(self._selected_takes)
+            resolved_stored_selections = self._resolve_selected_takes_for_families(
+                families,
+                stored_snapshot,
+            )
+
+            resolved_track = self._resolve_take_family_for_key(families, track) if track else None
             if track and resolved_track is None:
                 self._send_error(
                     ErrorCode.INVALID_MESSAGE,
@@ -2291,15 +2668,29 @@ class MusicGenOSCServer:
 
             try:
                 selected_tracks: Dict[str, Any] = {}
+                rendered_selection_summary: Dict[str, str] = {}
                 for original_name, family in families.items():
                     explicit_override = bool(resolved_track) and original_name == resolved_track
-                    selected_tracks[original_name] = self._select_family_track(
+                    family_requested_take = (
+                        requested_take_number
+                        if explicit_override
+                        else batch_take_overrides.get(original_name)
+                    )
+                    chosen_track = self._select_family_track(
                         original_name,
                         family,
                         use_comp=use_comp,
-                        requested_take_number=requested_take_number if explicit_override else None,
+                        requested_take_number=family_requested_take,
                         explicit_track_requested=explicit_override,
+                        resolved_stored_selections=resolved_stored_selections,
                     )
+                    selected_tracks[original_name] = chosen_track
+                    chosen_info = self._parse_take_track_name(self._get_track_name(chosen_track))
+                    if chosen_info is not None:
+                        if chosen_info["kind"] == "comp":
+                            rendered_selection_summary[original_name] = "comp"
+                        else:
+                            rendered_selection_summary[original_name] = f"take_{int(chosen_info['take_number']):03d}"
             except ValueError as e:
                 self._send_error(ErrorCode.INVALID_MESSAGE, str(e), request_id=request_id)
                 return
@@ -2375,13 +2766,14 @@ class MusicGenOSCServer:
                 "track": resolved_track or track,
                 "take_id": take_id if take_id else ("comp" if track and use_comp else ""),
                 "output_path": str(output_wav_path),
+                "selected_takes": rendered_selection_summary,
                 "success": True
             }))
             
             self._log(f"   🎬 Rendered take arrangement to '{output_wav_path}'")
             
         except json.JSONDecodeError as e:
-            self._send_error(ErrorCode.INVALID_MESSAGE, f"Invalid JSON: {e}")
+            self._send_error(ErrorCode.INVALID_MESSAGE, f"Invalid JSON: {e}", request_id=request_id)
         except Exception as e:
             self._send_error(ErrorCode.UNKNOWN, str(e), request_id=request_id)
     
@@ -2429,6 +2821,9 @@ class MusicGenOSCServer:
                 "result": dataclasses.replace(result),
                 "request": dataclasses.replace(pending_request) if pending_request else None,
             }
+            with self._lock:
+                self._selected_takes.clear()
+                self._comp_regions.clear()
         self._pending_generation_request = None
         
         # Clear current request_id after completion

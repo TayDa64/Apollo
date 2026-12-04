@@ -234,6 +234,10 @@ public:
         virtual void arrangementTrackLoadSF2Requested(int trackIndex) {}
         virtual void arrangementTrackLoadSFZRequested(int trackIndex) {}
         virtual void arrangementTrackOpenFxChainRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
+        virtual void arrangementTrackTakePillClicked(int trackIndex, int oneBasedTakeNumber)
+        {
+            juce::ignoreUnused(trackIndex, oneBasedTakeNumber);
+        }
         virtual void arrangementStatusMessage(const juce::String& message, bool isError)
         {
             juce::ignoreUnused(message, isError);
@@ -283,6 +287,11 @@ public:
     bool isMasterWavPlaybackMode() const noexcept { return masterWavPlaybackMode; }
     int getMixModeButtonWidth() const { return mixModeButton.getWidth(); }
     std::function<void(bool isLiveMix)> onPlaybackModeToggled;
+
+    //==============================================================================
+    // Slice 9: Inline [1] [2] [3] Take Pills sync & callback
+    void refreshTrackTakeBadges();
+    std::function<void(int trackIndex, int oneBasedTakeNumber)> onTrackTakePillClicked;
 
     void setHighlightedSections(const juce::StringArray& sectionNames,
                                 const std::vector<std::pair<int, int>>& barRanges,
@@ -369,6 +378,7 @@ public:
     void trackAudioInputChanged(int trackIndex, int inputChannelIndex, bool isStereo, bool forceRetry) override;
     void trackImportAudioRequested(int trackIndex) override;
     void trackOpenFxChainRequested(int trackIndex) override;
+    void trackTakePillClicked(int trackIndex, int oneBasedTakeNumber) override;
     
     // ValueTree::Listener
     void valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property) override;

@@ -837,6 +837,7 @@ struct TakeRenderRequest
     juce::String track;
     juce::String takeId;
     bool useComp = false;           // If true, render the comp instead
+    std::map<juce::String, juce::String> selectedTakes; // Optional track -> take_id map for comp render
     juce::String outputPath;
     
     void generateRequestId()
@@ -851,6 +852,19 @@ struct TakeRenderRequest
         obj->setProperty("track", track);
         obj->setProperty("take_id", takeId);
         obj->setProperty("use_comp", useComp);
+        if (!selectedTakes.empty())
+        {
+            juce::DynamicObject::Ptr takesObj = new juce::DynamicObject();
+            for (const auto& kv : selectedTakes)
+            {
+                const auto trackKey = kv.first.trim();
+                const auto takeVal = kv.second.trim();
+                if (trackKey.isNotEmpty() && takeVal.isNotEmpty())
+                    takesObj->setProperty(trackKey, takeVal);
+            }
+            if (!takesObj->getProperties().isEmpty())
+                obj->setProperty("selected_takes", juce::var(takesObj.get()));
+        }
         obj->setProperty("output_path", outputPath);
         return juce::JSON::toString(juce::var(obj.get()), true);
     }

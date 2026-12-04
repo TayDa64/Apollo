@@ -1566,6 +1566,14 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
             if (safeThis != nullptr)
                 safeThis->syncPlaybackModeAndSafetyRamp(!isLiveMix);
         };
+        visualizationPanel->onTrackTakePillClicked = [safeThis](int trackIndex, int oneBasedTakeNumber) {
+            if (safeThis != nullptr)
+                safeThis->handleTrackTakePillClicked(trackIndex, oneBasedTakeNumber);
+        };
+        visualizationPanel->onToggleTakeLanesRequested = [safeThis]() {
+            if (safeThis != nullptr)
+                safeThis->showToolWindow(5);
+        };
     }
     visualizationPanel->setVisible(true);
     addAndMakeVisible(*visualizationPanel);
@@ -1609,6 +1617,7 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
     
     // NB Phase 2: Genre-aware components
     setupBottomPanel();
+    syncTakesToggleChipState();
     
     // Force a layout update
     resized();
@@ -1706,6 +1715,7 @@ void MainComponent::onNewProjectCreated()
     audioEngine.getMpcPadSampler().resetAllPadsToDefaults();
     if (visualizationPanel)
         visualizationPanel->refreshMpcPadsFromProjectState();
+    syncTakeLanesForCurrentProject({}, false);
 }
 
 void MainComponent::onProjectLoaded(const juce::File& file)
@@ -1755,6 +1765,7 @@ void MainComponent::onProjectLoaded(const juce::File& file)
             visualizationPanel->setSongSections(sections);
     }
     syncPlaybackModeAndSafetyRamp(false);
+    syncTakeLanesForCurrentProject({}, true);
 
     appState.markClean();
     appState.notifySessionContextChanged();
@@ -1891,6 +1902,7 @@ void MainComponent::openFxChainForTrack(int projectTrackIndex)
         fxChainPanel->setVisible(true);
         if (mixerComponent) mixerComponent->setVisible(false);
         if (takeLanePanel) takeLanePanel->setVisible(false);
+        syncTakesToggleChipState();
         resized();
     }
 
@@ -2372,6 +2384,13 @@ void MainComponent::transportStopRequested()
 
     if (audioEngine.isAudioRecording())
         stopAndCommitAudioRecording(false); // TransportComponent::stopClicked() stops audioEngine right after
+
+    if (hasAuditionBackupMidi)
+    {
+        audioEngine.loadMidiData(auditionBackupMidi);
+        hasAuditionBackupMidi = false;
+        clearTakeLanePlayingBadges();
+    }
 }
 
 void MainComponent::transportRecordRequested()
@@ -3014,6 +3033,7 @@ void MainComponent::showToolWindow(int toolId)
                 }
                 if (mixerComponent) mixerComponent->setVisible(false);
                 if (takeLanePanel) takeLanePanel->setVisible(false);
+                syncTakesToggleChipState();
                 resized();
             }
             break;
@@ -3063,6 +3083,7 @@ void MainComponent::showToolWindow(int toolId)
                 if (fxChainPanel && !fxChainPoppedOut) fxChainPanel->setVisible(false);
                 if (mixerComponent) mixerComponent->setVisible(true);
                 if (takeLanePanel) takeLanePanel->setVisible(false);
+                syncTakesToggleChipState();
                 resized();
             }
             break;
@@ -3076,11 +3097,15 @@ void MainComponent::showToolWindow(int toolId)
             }
             else
             {
+                if (takeLanePanel && !takeLanePanel->hasTakes() && appState.getProjectState().hasAnyTakes())
+                    takeLanePanel->setAvailableTakes(appState.getProjectState().buildTakesJsonFromProject());
+
                 bottomPanelVisible = true;
                 currentBottomTool = 5;
                 if (fxChainPanel && !fxChainPoppedOut) fxChainPanel->setVisible(false);
                 if (mixerComponent) mixerComponent->setVisible(false);
                 if (takeLanePanel) takeLanePanel->setVisible(true);
+                syncTakesToggleChipState();
                 resized();
             }
             break;
@@ -3439,6 +3464,7 @@ void MainComponent::hideBottomPanel()
     if (fxChainPanel) fxChainPanel->setVisible(false);
     if (mixerComponent) mixerComponent->setVisible(false);
     if (takeLanePanel) takeLanePanel->setVisible(false);
+    syncTakesToggleChipState();
     resized();
 }
 
@@ -4689,6 +4715,10 @@ void MainComponent::resized()
         int bottomPanelHeight = Layout::getAdaptiveBottomPanelHeight(contentArea.getHeight());
         if (currentBottomTool == 2 && !fxChainPoppedOut)
             bottomPanelHeight = juce::jlimit(268, juce::jmax(280, (contentArea.getHeight() * 46) / 100), 300);
+        else if (currentBottomTool == 5 && takeLanePanel)
+            bottomPanelHeight = juce::jlimit(140,
+                                             juce::jmax(180, (contentArea.getHeight() * 32) / 100),
+                                             takeLanePanel->getPreferredPanelHeight());
 
         bottomPanelArea = contentArea.removeFromBottom(bottomPanelHeight);
         contentArea.removeFromBottom(adaptivePadding);
@@ -5030,6 +5060,11 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                     // or clear the backend mastered WAV reference.
                     suppressProjectMidiSync = true;
                     visualizationPanel->loadMidiFile(midiFile);
+                    if (projectHasMultiTakes())
+                    {
+                        audioEngine.loadMidiData(appState.getProjectState().exportCompedMidiFile());
+                        takeCompSnapshots.clear();
+                    }
 
                     // Apply backend sample/patch hints first, then re-apply the user's
                     // pre-regeneration Vol/Pan/Mute/Solo & custom instrument overrides so
@@ -5210,17 +5245,9 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
         }
         syncPlaybackModeAndSafetyRamp(false);
         
-        // Pass takes data to TakeLanePanel if available
-        if (result.takesJson.isNotEmpty() && takeLanePanel)
-        {
-            takeLanePanel->setAvailableTakes(result.takesJson);
-            
-            // Auto-show takes panel if we have takes
-            if (takeLanePanel->hasTakes() && !bottomPanelVisible)
-            {
-                showToolWindow(5);  // 5 = Takes
-            }
-        }
+        // Slice 9.1 SSOT take-lane lifecycle sync (populates takes for multi-take songs,
+        // immediately clears & hides Take Lanes drawer when a 1-take generation completes).
+        syncTakeLanesForCurrentProject(result.takesJson, true);
         
         // Show compact, monitor-clamped completion summary with Close button, X button, Escape, and click-away dismissal.
         // Full diagnostics are kept in the persistent Last Generation banner/status.
@@ -6136,6 +6163,11 @@ void MainComponent::fileSelected(const juce::File& file)
             appState.notifySessionContextChanged();
         }
 
+        // Replace raw multi-take MIDI in AudioEngine with clean active-take comped MIDI
+        // so Live Mix plays ONLY active takes (never stacked _Take_N tracks).
+        if (appState.getProjectState().hasAnyTakes())
+            audioEngine.loadMidiData(appState.getProjectState().exportCompedMidiFile());
+
         // Prefer the sibling mastered WAV for authentic playback while keeping MIDI loaded in Arrange/Piano Roll
         const auto siblingAudio = findSiblingMasteredAudioForMidi(file);
         if (siblingAudio.existsAsFile() && audioEngine.loadAudioFile(siblingAudio))
@@ -6188,6 +6220,29 @@ void MainComponent::fileSelected(const juce::File& file)
     }
     syncPromptPanelContextForSynthesis();
     syncPlaybackModeAndSafetyRamp(false);
+
+    if (file.hasFileExtension(".wav;.wave;.aiff;.aif;.flac;.mp3;.ogg"))
+    {
+        // Standalone audio file reference: never leave stale Take Lanes open from a prior song
+        hasAuditionBackupMidi = false;
+        takeCompSnapshots.clear();
+        if (takeLanePanel)
+            takeLanePanel->clearAllTakes();
+        if (bottomPanelVisible && currentBottomTool == 5)
+        {
+            bottomPanelVisible = false;
+            currentBottomTool = 0;
+            if (takeLanePanel)
+                takeLanePanel->setVisible(false);
+        }
+        if (visualizationPanel)
+            visualizationPanel->setTakesToggleAvailable(false, false);
+        resized();
+    }
+    else
+    {
+        syncTakeLanesForCurrentProject({}, true);
+    }
 
     juce::MessageManager::callAsync([safeThis]()
     {
@@ -7050,6 +7105,7 @@ void MainComponent::fxChainPopOutRequested(bool shouldPopOut)
 
         fxChainPanel->refreshTracksFromProjectState();
         fxChainWindow->present(920, 520, this);
+        syncTakesToggleChipState();
         resized();
     }
     else
@@ -7070,6 +7126,7 @@ void MainComponent::fxChainPopOutRequested(bool shouldPopOut)
         fxChainPanel->setVisible(true);
         if (mixerComponent) mixerComponent->setVisible(false);
         if (takeLanePanel) takeLanePanel->setVisible(false);
+        syncTakesToggleChipState();
         resized();
     }
 }
@@ -7222,18 +7279,18 @@ void MainComponent::onExpansionResolveReceived(const juce::String& json)
 void MainComponent::onTakesAvailable(const juce::String& json)
 {
     DBG("MainComponent: Received takes available");
-    
-    juce::MessageManager::callAsync([this, json]() {
-        if (takeLanePanel)
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, json]() {
+        if (safeThis == nullptr)
+            return;
+
+        safeThis->syncTakeLanesForCurrentProject(json, true);
+        if (safeThis->takeLanePanel && safeThis->takeLanePanel->hasTakes())
         {
-            takeLanePanel->setAvailableTakes(json);
-            takeLanePanel->setStatusMessage("Takes ready. Select one take per track to shape the local comp.", AppColours::textSecondary);
-            
-            // Auto-show the takes panel when takes become available
-            if (takeLanePanel->hasTakes() && !bottomPanelVisible)
-            {
-                showToolWindow(5);  // 5 = Takes
-            }
+            safeThis->takeLanePanel->setStatusMessage(
+                "Takes ready. Click any take to comp live, Like favorites, then Save Comp.",
+                AppColours::textSecondary);
         }
     });
 }
@@ -7266,21 +7323,28 @@ void MainComponent::onTakeRendered(const juce::String& track, const juce::String
         if (audioFile.existsAsFile())
         {
             audioEngine.loadAudioFile(audioFile);
+            syncPlaybackModeAndSafetyRamp(false);
 
+            if (visualizationPanel)
+                visualizationPanel->refreshRecentFiles();
+
+            const juce::String msg = "Mastered comp WAV ready: " + audioFile.getFileName();
             if (takeLanePanel)
-            {
-                takeLanePanel->setStatusMessage("Current comp render ready: " + audioFile.getFileName(),
-                                                AppColours::success);
-            }
+                takeLanePanel->setStatusMessage(msg, AppColours::success);
+            if (transportBar)
+                transportBar->showTransientStatus(msg, AppColours::success);
 
-            currentStatus = "Current comp render ready: " + audioFile.getFileName();
+            currentStatus = msg;
         }
         else
         {
+            const juce::String msg = "Comp render reported, but output file was not found.";
             if (takeLanePanel)
-                takeLanePanel->setStatusMessage("Current comp render reported, but output file was not found.", AppColours::warning);
+                takeLanePanel->setStatusMessage(msg, AppColours::warning);
+            if (transportBar)
+                transportBar->showTransientStatus(msg, AppColours::warning);
 
-            currentStatus = "Current comp render reported without an output file";
+            currentStatus = msg;
         }
 
         repaint();
@@ -7293,31 +7357,35 @@ void MainComponent::takeSelected(const juce::String& track, const juce::String& 
 {
     DBG("MainComponent: User selected take - " << track << " / " << takeId << " (" << midiPath << ")");
 
+    const bool prevSuppress = suppressProjectMidiSync;
+    suppressProjectMidiSync = true;
     const bool applied = applyTakeCompToProject(track, takeId, midiPath);
+    suppressProjectMidiSync = prevSuppress;
+    pendingProjectMidiSync = false;
 
-    // Ensure playback updates immediately (don't rely on async ValueTree callbacks).
+    // Ensure Live Mix playback updates immediately and switches cleanly out of backend WAV reference.
     if (applied)
     {
-        auto midi = appState.getProjectState().exportToMidiFile();
-        audioEngine.loadMidiData(midi);
-        hasAuditionBackupMidi = false; // selection becomes the new "main" state
+        if (hasAuditionBackupMidi)
+        {
+            hasAuditionBackupMidi = false;
+            clearTakeLanePlayingBadges();
+        }
+        reloadCompedMidiIntoLiveMix(false);
     }
 
     // Send selection to server via OSC (for persistence / future render comp)
     if (oscBridge)
         oscBridge->sendSelectTake(track, takeId);
 
+    const int takeNum = parseTakeNumberFromId(takeId);
+    const juce::String takeLabel = takeNum >= 1 ? ("Take " + juce::String(takeNum)) : takeId;
     currentStatus = applied
-        ? ("Local comp updated: " + track + " / " + takeId)
-        : ("Selected take for local comp: " + track + " / " + takeId);
+        ? ("Live Mix comp updated: " + track + " -> " + takeLabel)
+        : ("Selected take for comp: " + track + " -> " + takeLabel);
 
     if (takeLanePanel)
-    {
-        takeLanePanel->setStatusMessage(applied
-                                            ? ("Local comp updated: " + track + " / " + takeId)
-                                            : ("Selected take for local comp: " + track + " / " + takeId),
-                                        applied ? AppColours::primary : AppColours::warning);
-    }
+        takeLanePanel->setStatusMessage(currentStatus, applied ? AppColours::primary : AppColours::warning);
     repaint();
 }
 
@@ -7325,42 +7393,78 @@ void MainComponent::takePlayRequested(const juce::String& track, const juce::Str
 {
     DBG("MainComponent: User requested take playback - " << track << " / " << takeId << " (" << midiPath << ")");
 
-    // Audition should not modify the main project state/visualization. Back up the current
-    // project MIDI so we can restore after the audition.
-    auditionBackupMidi = appState.getProjectState().exportToMidiFile();
-    hasAuditionBackupMidi = true;
+    auto& projectState = appState.getProjectState();
+    const int trackIndex = resolveTakeTrackIndex(track);
+    const int takeNum = parseOneBasedTakeIndex(takeId);
 
-    juce::File midiFile(midiPath);
-    if (!midiFile.existsAsFile())
+    // Primary path: real in-memory per-take solo audition directly from ProjectState
+    if (trackIndex >= 0 && takeNum >= 1 && projectState.hasTakesForTrack(trackIndex))
     {
-        // Try to resolve relative paths against common roots.
-        auto cwdCandidate = juce::File::getCurrentWorkingDirectory().getChildFile(midiPath);
-        if (cwdCandidate.existsAsFile())
-            midiFile = cwdCandidate;
-        else
+        const auto soloTakeMidi = projectState.exportSingleTakeMidiFile(trackIndex, takeNum);
+        if (soloTakeMidi.getNumTracks() >= 2)
         {
-            auto exeDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
-            auto exeCandidate = exeDir.getChildFile(midiPath);
-            if (exeCandidate.existsAsFile())
-                midiFile = exeCandidate;
+            if (!hasAuditionBackupMidi)
+            {
+                auditionBackupMidi = projectState.exportCompedMidiFile();
+                hasAuditionBackupMidi = true;
+            }
+
+            if (audioEngine.hasAudioFileLoaded() && !audioEngine.isPreferLiveTracksMix())
+                audioEngine.setPreferLiveTracksMix(true);
+
+            audioEngine.stop();
+            audioEngine.loadMidiData(soloTakeMidi);
+            syncPlaybackModeAndSafetyRamp(false);
+            audioEngine.play();
+
+            currentStatus = "Auditioning solo take: " + TrackTakeLaneContainer::formatShortTrackName(track)
+                            + " (Take " + juce::String(takeNum) + ")";
+            if (takeLanePanel)
+                takeLanePanel->setStatusMessage(currentStatus, AppColours::primary);
+            repaint();
+            return;
         }
     }
 
+    // Fallback: legacy per-take MIDI file on disk
+    juce::File midiFile = resolveTakeMidiFile(midiPath);
     if (!midiFile.existsAsFile())
     {
+        clearTakeLanePlayingBadges();
         currentStatus = "Take MIDI not found: " + track + " / " + takeId;
+        if (takeLanePanel)
+            takeLanePanel->setStatusMessage(currentStatus, AppColours::warning);
         repaint();
         return;
     }
 
+    // Audition should not modify the main project state/visualization. Back up the current
+    // project MIDI so we can restore after the audition.
+    if (!hasAuditionBackupMidi)
+    {
+        auditionBackupMidi = projectState.exportCompedMidiFile();
+        hasAuditionBackupMidi = true;
+    }
+
+    if (audioEngine.hasAudioFileLoaded() && !audioEngine.isPreferLiveTracksMix())
+        audioEngine.setPreferLiveTracksMix(true);
+
+    audioEngine.stop();
     if (audioEngine.loadMidiFile(midiFile))
     {
+        syncPlaybackModeAndSafetyRamp(false);
         audioEngine.play();
-        currentStatus = "Auditioning take: " + track + " / " + takeId;
+        currentStatus = "Auditioning take: " + TrackTakeLaneContainer::formatShortTrackName(track)
+                        + " / " + (takeNum >= 1 ? ("Take " + juce::String(takeNum)) : takeId);
+        if (takeLanePanel)
+            takeLanePanel->setStatusMessage(currentStatus, AppColours::primary);
     }
     else
     {
+        clearTakeLanePlayingBadges();
         currentStatus = "Failed to load take MIDI: " + midiFile.getFileName();
+        if (takeLanePanel)
+            takeLanePanel->setStatusMessage(currentStatus, AppColours::warning);
     }
 
     repaint();
@@ -7371,14 +7475,22 @@ void MainComponent::takeStopRequested(const juce::String& track)
     juce::ignoreUnused(track);
     audioEngine.stop();
 
-    // Restore main project playback MIDI after audition.
+    // Restore full comped Live Mix playback MIDI after audition.
     if (hasAuditionBackupMidi)
     {
         audioEngine.loadMidiData(auditionBackupMidi);
         hasAuditionBackupMidi = false;
     }
+    else if (projectHasMultiTakes())
+    {
+        audioEngine.loadMidiData(appState.getProjectState().exportCompedMidiFile());
+    }
+
+    clearTakeLanePlayingBadges();
 
     currentStatus = "Audition stopped";
+    if (takeLanePanel)
+        takeLanePanel->setStatusMessage(currentStatus, AppColours::textSecondary);
     repaint();
 }
 
@@ -7398,12 +7510,11 @@ void MainComponent::renderTakesRequested()
     
     if (oscBridge)
     {
-        // Build render request from selected takes in each track
         TakeRenderRequest request;
         request.generateRequestId();
-        request.useComp = true;  // Render the current comp
+        request.useComp = true;
+        request.selectedTakes = collectSelectedTakesForRender();
         
-        // Output path in project output directory
         auto outputDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile)
             .getParentDirectory().getParentDirectory().getParentDirectory()
             .getParentDirectory().getChildFile("output");
@@ -7436,44 +7547,403 @@ void MainComponent::commitCompRequested()
 void MainComponent::revertCompRequested()
 {
     auto& projectState = appState.getProjectState();
-    for (auto& kv : takeCompSnapshots)
-        projectState.restoreNotesForTrack(kv.first, kv.second);
+    const bool prevSuppress = suppressProjectMidiSync;
+    suppressProjectMidiSync = true;
 
+    std::map<juce::String, juce::String> resetSent;
+    auto mixerNode = projectState.getMixerNode();
+    if (mixerNode.isValid())
+    {
+        for (const auto& child : mixerNode)
+        {
+            if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
+                continue;
+            const int idx = (int)child.getProperty(Project::IDs::index, -1);
+            if (idx >= 0 && projectState.hasTakesForTrack(idx))
+            {
+                projectState.switchTrackToTake(idx, 1);
+                juce::String baseName = projectState.getTakeBaseNameForTrack(idx);
+                if (baseName.isEmpty())
+                    baseName = child.getProperty(Project::IDs::name).toString().trim();
+                juce::String takeId = projectState.getTakeIdForTrack(idx, 1);
+                if (takeId.isEmpty())
+                    takeId = "take_001";
+
+                if (takeLanePanel)
+                    takeLanePanel->setSelectedTakeForTrack(baseName, takeId, false);
+                if (oscBridge && baseName.isNotEmpty())
+                    oscBridge->sendSelectTake(baseName, takeId);
+                resetSent[baseName.toLowerCase()] = takeId;
+            }
+        }
+    }
+
+    for (auto& kv : takeCompSnapshots)
+    {
+        if (!projectState.hasTakesForTrack(kv.first))
+            projectState.restoreNotesForTrack(kv.first, kv.second);
+    }
     takeCompSnapshots.clear();
-    currentStatus = "Local comp state reverted";
+
     if (takeLanePanel)
-        takeLanePanel->setStatusMessage("Reverted to the previous local comp state.", AppColours::warning);
+    {
+        const auto panelSelections = takeLanePanel->getSelectedTakesMap();
+        for (const auto& kv : panelSelections)
+        {
+            if (resetSent.find(kv.first.toLowerCase()) == resetSent.end() && oscBridge)
+                oscBridge->sendSelectTake(kv.first, kv.second);
+        }
+    }
+
+    suppressProjectMidiSync = prevSuppress;
+    pendingProjectMidiSync = false;
+
+    reloadCompedMidiIntoLiveMix(false);
+    hasAuditionBackupMidi = false;
+
+    currentStatus = "Comp reset to Take 1 across all tracks";
+    if (takeLanePanel)
+        takeLanePanel->setStatusMessage(currentStatus, AppColours::warning);
+    if (transportBar)
+        transportBar->showTransientStatus(currentStatus, AppColours::warning);
     repaint();
+}
+
+void MainComponent::takeRatingChanged(const juce::String& track, const juce::String& takeId, int rating)
+{
+    const int trackIndex = resolveTakeTrackIndex(track);
+    const int takeNumber = parseTakeNumberFromId(takeId);
+    if (trackIndex >= 0 && takeNumber >= 1)
+        appState.getProjectState().setTakeRatingForTrack(trackIndex, takeNumber, rating);
+
+    sendTakePreferenceRsiAsync(track, takeId, rating);
+
+    const juce::String takeLabel = takeNumber >= 1 ? ("Take " + juce::String(takeNumber)) : takeId;
+    const juce::String actionLabel = (rating > 0) ? "Liked" : ((rating < 0) ? "Disliked" : "Cleared rating for");
+    const juce::String msg = actionLabel + " " + track + " " + takeLabel;
+    if (takeLanePanel)
+    {
+        const auto col = (rating > 0) ? AppColours::success
+                                      : ((rating < 0) ? AppColours::warning : AppColours::textSecondary);
+        takeLanePanel->setStatusMessage(msg, col);
+    }
+}
+
+void MainComponent::pickFavoritesRequested()
+{
+    auto& projectState = appState.getProjectState();
+    const bool prevSuppress = suppressProjectMidiSync;
+    suppressProjectMidiSync = true;
+
+    int appliedTracks = 0;
+    const auto selectedMap = takeLanePanel ? takeLanePanel->getSelectedTakesMap()
+                                           : std::map<juce::String, juce::String>{};
+
+    if (!selectedMap.empty())
+    {
+        for (const auto& kv : selectedMap)
+        {
+            const juce::String midiPath = takeLanePanel ? takeLanePanel->getTakeMidiPath(kv.first, kv.second)
+                                                        : juce::String();
+            if (applyTakeCompToProject(kv.first, kv.second, midiPath))
+                ++appliedTracks;
+            if (oscBridge)
+                oscBridge->sendSelectTake(kv.first, kv.second);
+        }
+    }
+    else
+    {
+        auto mixerNode = projectState.getMixerNode();
+        if (mixerNode.isValid())
+        {
+            for (const auto& child : mixerNode)
+            {
+                if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
+                    continue;
+                const int idx = (int)child.getProperty(Project::IDs::index, -1);
+                if (idx >= 0 && projectState.hasTakesForTrack(idx))
+                {
+                    const int preferredTake = projectState.getPreferredTakeNumberForTrack(idx);
+                    if (preferredTake >= 1 && projectState.switchTrackToTake(idx, preferredTake))
+                    {
+                        ++appliedTracks;
+                        const juce::String baseName = projectState.getTakeBaseNameForTrack(idx);
+                        const juce::String takeId = projectState.getTakeIdForTrack(idx, preferredTake);
+                        if (oscBridge && baseName.isNotEmpty() && takeId.isNotEmpty())
+                            oscBridge->sendSelectTake(baseName, takeId);
+                    }
+                }
+            }
+        }
+    }
+
+    suppressProjectMidiSync = prevSuppress;
+    pendingProjectMidiSync = false;
+
+    reloadCompedMidiIntoLiveMix(true);
+    hasAuditionBackupMidi = false;
+
+    const juce::String msg = "Playing favored mix (" + juce::String(appliedTracks) + " tracks)";
+    currentStatus = msg;
+    if (takeLanePanel)
+        takeLanePanel->setStatusMessage(msg, AppColours::success);
+    if (transportBar)
+        transportBar->showTransientStatus(msg, AppColours::success);
+    repaint();
+}
+
+void MainComponent::saveCompMasterWavRequested()
+{
+    takeRenderPending = false;
+
+    if (!ensureBackendConnected("Export Mastered Comp WAV"))
+    {
+        if (takeLanePanel)
+            takeLanePanel->setStatusMessage("Backend unavailable: Export Master WAV needs the server connection.",
+                                            AppColours::warning);
+        return;
+    }
+
+    if (!oscBridge)
+    {
+        if (takeLanePanel)
+            takeLanePanel->setStatusMessage("Backend unavailable: no render transport is connected.",
+                                            AppColours::warning);
+        return;
+    }
+
+    juce::File suggestedDir = appState.getDefaultSaveDirectory();
+    juce::String projectName = appState.getCurrentProjectFile().existsAsFile()
+        ? appState.getCurrentProjectFile().getFileNameWithoutExtension()
+        : ("apollo_comp_" + juce::Time::getCurrentTime().formatted("%Y%m%d_%H%M%S"));
+    juce::File initialTarget = suggestedDir.getChildFile(projectName + "_comp_master.wav");
+
+    exportCompFileChooser = std::make_unique<juce::FileChooser>(
+        "Export Mastered Comp WAV",
+        initialTarget,
+        "*.wav");
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    auto chooserFlags = juce::FileBrowserComponent::saveMode
+                      | juce::FileBrowserComponent::canSelectFiles
+                      | juce::FileBrowserComponent::warnAboutOverwriting;
+
+    exportCompFileChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
+
+        auto chosen = fc.getResult();
+        if (chosen == juce::File())
+            return;
+
+        if (!chosen.hasFileExtension(".wav"))
+            chosen = chosen.withFileExtension(".wav");
+
+        chosen.getParentDirectory().createDirectory();
+        safeThis->takeCompSnapshots.clear();
+
+        if (!safeThis->oscBridge)
+            return;
+
+        TakeRenderRequest request;
+        request.generateRequestId();
+        request.useComp = true;
+        request.selectedTakes = safeThis->collectSelectedTakesForRender();
+        request.outputPath = chosen.getFullPathName();
+
+        safeThis->oscBridge->sendRenderTake(request);
+        safeThis->takeRenderPending = true;
+
+        const juce::String msg = "Rendering mastered comp WAV: " + chosen.getFileName() + "...";
+        safeThis->currentStatus = msg;
+        if (safeThis->takeLanePanel)
+            safeThis->takeLanePanel->setStatusMessage(msg, AppColours::warning);
+        if (safeThis->transportBar)
+            safeThis->transportBar->showTransientStatus(msg, AppColours::primary);
+        safeThis->repaint();
+    });
+}
+
+void MainComponent::saveCompLiveMixWavRequested()
+{
+    takeCompSnapshots.clear();
+    if (projectHasMultiTakes())
+        reloadCompedMidiIntoLiveMix(false);
+    if (takeLanePanel)
+        takeLanePanel->setStatusMessage("Choose destination to bounce 24-bit Live Mix comp WAV...", AppColours::primary);
+    promptExportLiveMixWav();
+}
+
+void MainComponent::saveCompMidiRequested()
+{
+    juce::File suggestedDir = appState.getDefaultSaveDirectory();
+    juce::String projectName = appState.getCurrentProjectFile().existsAsFile()
+        ? appState.getCurrentProjectFile().getFileNameWithoutExtension()
+        : ("apollo_comp_" + juce::Time::getCurrentTime().formatted("%Y%m%d_%H%M%S"));
+    juce::File initialTarget = suggestedDir.getChildFile(projectName + "_comp.mid");
+
+    exportCompFileChooser = std::make_unique<juce::FileChooser>(
+        "Export Comped MIDI",
+        initialTarget,
+        "*.mid");
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    auto chooserFlags = juce::FileBrowserComponent::saveMode
+                      | juce::FileBrowserComponent::canSelectFiles
+                      | juce::FileBrowserComponent::warnAboutOverwriting;
+
+    exportCompFileChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
+        if (safeThis == nullptr)
+            return;
+
+        auto chosen = fc.getResult();
+        if (chosen == juce::File())
+            return;
+
+        if (!chosen.hasFileExtension(".mid;.midi"))
+            chosen = chosen.withFileExtension(".mid");
+
+        chosen.getParentDirectory().createDirectory();
+        safeThis->takeCompSnapshots.clear();
+
+        const auto compedMidi = safeThis->appState.getProjectState().exportCompedMidiFile();
+        bool ok = false;
+        if (chosen.existsAsFile())
+            chosen.deleteFile();
+        if (auto outStream = chosen.createOutputStream())
+        {
+            ok = compedMidi.writeTo(*outStream);
+            outStream->flush();
+        }
+
+        const juce::String msg = ok
+            ? ("Exported comped MIDI: " + chosen.getFileName())
+            : ("Failed to export comped MIDI: " + chosen.getFileName());
+        safeThis->currentStatus = msg;
+        if (safeThis->takeLanePanel)
+            safeThis->takeLanePanel->setStatusMessage(msg, ok ? AppColours::success : AppColours::error);
+        if (safeThis->transportBar)
+            safeThis->transportBar->showTransientStatus(msg, ok ? AppColours::success : AppColours::error);
+        if (ok && safeThis->visualizationPanel)
+            safeThis->visualizationPanel->refreshRecentFiles();
+        safeThis->repaint();
+    });
+}
+
+void MainComponent::saveCompProjectRequested()
+{
+    takeCompSnapshots.clear();
+    if (takeLanePanel)
+        takeLanePanel->setStatusMessage("Comp committed; choose project file to save (.mmg)...", AppColours::primary);
+    promptSaveProject(true, false);
+}
+
+void MainComponent::closeTakeLanesRequested()
+{
+    if (bottomPanelVisible && currentBottomTool == 5)
+    {
+        bottomPanelVisible = false;
+        currentBottomTool = 0;
+    }
+    if (takeLanePanel)
+        takeLanePanel->setVisible(false);
+    syncTakesToggleChipState();
+    resized();
+}
+
+int MainComponent::parseTakeNumberFromId(const juce::String& takeId)
+{
+    return ::parseOneBasedTakeIndex(takeId);
+}
+
+int MainComponent::resolveTakeTrackIndex(const juce::String& trackName)
+{
+    const int byTakeBase = appState.getProjectState().findTrackIndexForTakeBaseName(trackName);
+    if (byTakeBase >= 0)
+        return byTakeBase;
+    return resolveTrackIndexForName(trackName);
 }
 
 int MainComponent::resolveTrackIndexForName(const juce::String& trackName)
 {
-    const auto nameLower = trackName.trim().toLowerCase();
+    const auto trimmed = trackName.trim();
+    if (trimmed.isEmpty())
+        return -1;
+
+    const auto nameLower = trimmed.toLowerCase();
+    const int colonPos = nameLower.indexOfChar(':');
+    const auto rolePrefix = (colonPos > 0) ? nameLower.substring(0, colonPos).trim() : nameLower;
+
+    auto extractPrefix = [](const juce::String& s) -> juce::String
+    {
+        const auto low = s.trim().toLowerCase();
+        const int col = low.indexOfChar(':');
+        auto head = (col > 0) ? low.substring(0, col) : low;
+        const int br = head.indexOfChar('[');
+        if (br > 0)
+            head = head.substring(0, br);
+        const int pr = head.indexOfChar('(');
+        if (pr > 0)
+            head = head.substring(0, pr);
+        return head.trim();
+    };
 
     auto mixerNode = appState.getProjectState().getMixerNode();
     if (mixerNode.isValid())
     {
+        // 1. Exact case-insensitive match
         for (auto child : mixerNode)
         {
             if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
                 continue;
-            auto n = child.getProperty(Project::IDs::name).toString().trim().toLowerCase();
+            const auto n = child.getProperty(Project::IDs::name).toString().trim().toLowerCase();
             if (n.isNotEmpty() && n == nameLower)
+                return (int)child.getProperty(Project::IDs::index);
+        }
+
+        // 2. Colon-prefix role match
+        if (rolePrefix.isNotEmpty())
+        {
+            for (auto child : mixerNode)
+            {
+                if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
+                    continue;
+                const auto n = child.getProperty(Project::IDs::name).toString().trim();
+                if (n.isEmpty())
+                    continue;
+                const auto childPrefix = extractPrefix(n);
+                if (childPrefix == rolePrefix || n.toLowerCase().contains("(" + rolePrefix + ")"))
+                    return (int)child.getProperty(Project::IDs::index);
+            }
+        }
+
+        // 3. Bidirectional case-insensitive substring fallback
+        for (auto child : mixerNode)
+        {
+            if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
+                continue;
+            const auto n = child.getProperty(Project::IDs::name).toString().trim().toLowerCase();
+            if (n.isNotEmpty() && (n.contains(nameLower) || nameLower.contains(n)
+                                   || (rolePrefix.isNotEmpty() && n.contains(rolePrefix))))
                 return (int)child.getProperty(Project::IDs::index);
         }
     }
 
-    // Common fallbacks
-    if (nameLower == "drums" || nameLower == "drum") return 0;
-    if (nameLower == "bass" || nameLower == "808") return 1;
-    if (nameLower == "chords" || nameLower == "keys") return 2;
-    if (nameLower == "melody" || nameLower == "lead") return 3;
+    // Common role fallbacks
+    const auto roleKey = rolePrefix.isNotEmpty() ? rolePrefix : nameLower;
+    if (roleKey == "drums" || roleKey == "drum") return 0;
+    if (roleKey == "bass" || roleKey == "808") return 1;
+    if (roleKey == "chords" || roleKey == "keys") return 2;
+    if (roleKey == "melody" || roleKey == "lead") return 3;
 
     return -1;
 }
 
 juce::File MainComponent::resolveTakeMidiFile(const juce::String& midiPath) const
 {
+    if (midiPath.trim().isEmpty())
+        return juce::File();
+
     juce::File midiFile(midiPath);
     if (midiFile.existsAsFile())
         return midiFile;
@@ -7490,23 +7960,340 @@ juce::File MainComponent::resolveTakeMidiFile(const juce::String& midiPath) cons
     return juce::File();
 }
 
+bool MainComponent::projectHasMultiTakes() const
+{
+    return appState.getProjectState().hasAnyTakes();
+}
+
+void MainComponent::syncTakesToggleChipState()
+{
+    if (!visualizationPanel)
+        return;
+
+    const bool hasTakes = (takeLanePanel != nullptr && takeLanePanel->hasTakes())
+                          || appState.getProjectState().hasAnyTakes();
+    const bool isOpen = bottomPanelVisible && currentBottomTool == 5;
+    visualizationPanel->setTakesToggleAvailable(hasTakes, isOpen);
+}
+
+void MainComponent::clearTakeLanePlayingBadges()
+{
+    if (!takeLanePanel)
+        return;
+
+    std::function<void(juce::Component&)> walk = [&](juce::Component& comp)
+    {
+        if (auto* container = dynamic_cast<TrackTakeLaneContainer*>(&comp))
+        {
+            container->clearPlayingState();
+            return;
+        }
+        for (int i = 0; i < comp.getNumChildComponents(); ++i)
+        {
+            if (auto* child = comp.getChildComponent(i))
+                walk(*child);
+        }
+    };
+    walk(*takeLanePanel);
+}
+
+void MainComponent::syncTakeLanesForCurrentProject(const juce::String& explicitTakesJson, bool autoOpenPanel)
+{
+    hasAuditionBackupMidi = false;
+    takeCompSnapshots.clear();
+
+    auto& projectState = appState.getProjectState();
+    bool populated = false;
+
+    if (takeLanePanel)
+    {
+        // Case A: explicit backend takes JSON (e.g. /complete or /takes/available)
+        if (explicitTakesJson.isNotEmpty())
+        {
+            takeLanePanel->setAvailableTakes(explicitTakesJson);
+            populated = takeLanePanel->hasTakes();
+        }
+
+        // Case B: project MIDI itself contains collapsed multi-take tracks (e.g. loaded from Files)
+        if (!populated && projectState.hasAnyTakes())
+        {
+            takeLanePanel->setAvailableTakes(projectState.buildTakesJsonFromProject());
+            populated = takeLanePanel->hasTakes();
+        }
+    }
+
+    if (populated && takeLanePanel)
+    {
+        // Sync active take selections & ratings from ProjectState into TakeLanePanel
+        auto mixerNode = projectState.getMixerNode();
+        if (mixerNode.isValid())
+        {
+            for (const auto& child : mixerNode)
+            {
+                if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
+                    continue;
+                const int idx = (int)child.getProperty(Project::IDs::index, -1);
+                if (idx < 0 || !projectState.hasTakesForTrack(idx))
+                    continue;
+
+                juce::String baseName = projectState.getTakeBaseNameForTrack(idx);
+                if (baseName.isEmpty())
+                    baseName = child.getProperty(Project::IDs::name).toString().trim();
+                if (baseName.isEmpty())
+                    continue;
+
+                const int activeNum = projectState.getActiveTakeNumberForTrack(idx);
+                if (activeNum >= 1)
+                    takeLanePanel->setSelectedTakeForTrack(baseName, juce::String(activeNum), false);
+
+                const auto ratings = projectState.getTakeRatingsForTrack(idx);
+                for (size_t i = 0; i < ratings.size(); ++i)
+                {
+                    if (ratings[i] != 0)
+                        takeLanePanel->setTakeRatingForTrack(baseName, juce::String((int)i + 1), ratings[i]);
+                }
+            }
+        }
+
+        if (autoOpenPanel)
+        {
+            bottomPanelVisible = true;
+            currentBottomTool = 5;
+            if (fxChainPanel && !fxChainPoppedOut) fxChainPanel->setVisible(false);
+            if (mixerComponent) mixerComponent->setVisible(false);
+            takeLanePanel->setVisible(true);
+        }
+
+        const bool drawerOpen = bottomPanelVisible && currentBottomTool == 5;
+        if (visualizationPanel)
+        {
+            visualizationPanel->setTakesToggleAvailable(true, drawerOpen);
+            visualizationPanel->refreshTrackTakeBadges();
+        }
+
+        resized();
+        repaint();
+        return;
+    }
+
+    // Case C: 1-take song / no takes -> immediately clear & hide Take Lanes drawer
+    if (takeLanePanel)
+        takeLanePanel->clearAllTakes();
+    takeCompSnapshots.clear();
+
+    if (bottomPanelVisible && currentBottomTool == 5)
+    {
+        bottomPanelVisible = false;
+        currentBottomTool = 0;
+        if (takeLanePanel)
+            takeLanePanel->setVisible(false);
+    }
+
+    if (visualizationPanel)
+    {
+        visualizationPanel->setTakesToggleAvailable(false, false);
+        visualizationPanel->refreshTrackTakeBadges();
+    }
+
+    resized();
+    repaint();
+}
+
 bool MainComponent::applyTakeCompToProject(const juce::String& track, const juce::String& takeId, const juce::String& midiPath)
 {
-    juce::ignoreUnused(takeId);
-
-    const int trackIndex = resolveTrackIndexForName(track);
+    auto& projectState = appState.getProjectState();
+    const int trackIndex = resolveTakeTrackIndex(track);
     if (trackIndex < 0)
         return false;
+
+    const int takeNumber = parseTakeNumberFromId(takeId);
+    if (takeNumber >= 1 && projectState.hasTakesForTrack(trackIndex))
+        return projectState.switchTrackToTake(trackIndex, takeNumber);
 
     auto midiFile = resolveTakeMidiFile(midiPath);
     if (!midiFile.existsAsFile())
         return false;
 
-    auto& projectState = appState.getProjectState();
     if (takeCompSnapshots.find(trackIndex) == takeCompSnapshots.end())
         takeCompSnapshots[trackIndex] = projectState.copyNotesForTrack(trackIndex);
 
     return projectState.replaceNotesForTrackFromMidiFile(trackIndex, midiFile);
+}
+
+void MainComponent::reloadCompedMidiIntoLiveMix(bool startPlaybackIfStopped)
+{
+    const auto compedMidi = appState.getProjectState().exportCompedMidiFile();
+    const bool wasPlaying = audioEngine.isPlaying();
+
+    if (audioEngine.hasAudioFileLoaded())
+    {
+        if (!audioEngine.isPreferLiveTracksMix())
+            audioEngine.setPreferLiveTracksMix(true);
+        audioEngine.updateMidiDataPreservingTransport(compedMidi);
+        if ((wasPlaying || startPlaybackIfStopped) && !audioEngine.isPlaying())
+            audioEngine.play();
+    }
+    else
+    {
+        if (wasPlaying)
+            audioEngine.updateMidiDataPreservingTransport(compedMidi);
+        else
+            audioEngine.loadMidiData(compedMidi);
+
+        if (startPlaybackIfStopped && !audioEngine.isPlaying())
+            audioEngine.play();
+    }
+
+    syncPlaybackModeAndSafetyRamp(false);
+}
+
+void MainComponent::handleTrackTakePillClicked(int trackIndex, int oneBasedTakeNumber)
+{
+    auto& projectState = appState.getProjectState();
+    if (trackIndex < 0 || oneBasedTakeNumber < 1 || !projectState.hasTakesForTrack(trackIndex))
+        return;
+
+    const bool prevSuppress = suppressProjectMidiSync;
+    suppressProjectMidiSync = true;
+    const bool switched = projectState.switchTrackToTake(trackIndex, oneBasedTakeNumber);
+    suppressProjectMidiSync = prevSuppress;
+    pendingProjectMidiSync = false;
+
+    if (!switched)
+        return;
+
+    if (hasAuditionBackupMidi)
+    {
+        hasAuditionBackupMidi = false;
+        clearTakeLanePlayingBadges();
+    }
+    reloadCompedMidiIntoLiveMix(false);
+
+    juce::String baseName = projectState.getTakeBaseNameForTrack(trackIndex);
+    juce::String displayName;
+    if (auto trackNode = projectState.findTrackNode(trackIndex); trackNode.isValid())
+        displayName = trackNode.getProperty(Project::IDs::name).toString().trim();
+    if (baseName.isEmpty())
+        baseName = displayName;
+    juce::String takeId = projectState.getTakeIdForTrack(trackIndex, oneBasedTakeNumber);
+    if (takeId.isEmpty())
+        takeId = "take_" + juce::String(oneBasedTakeNumber).paddedLeft('0', 3);
+
+    if (takeLanePanel)
+    {
+        if (baseName.isNotEmpty())
+            takeLanePanel->setSelectedTakeForTrack(baseName, takeId, false);
+        if (displayName.isNotEmpty() && !displayName.equalsIgnoreCase(baseName))
+            takeLanePanel->setSelectedTakeForTrack(displayName, takeId, false);
+    }
+
+    if (oscBridge && baseName.isNotEmpty())
+        oscBridge->sendSelectTake(baseName, takeId);
+
+    const juce::String msg = "Live Mix comp: " + TrackTakeLaneContainer::formatShortTrackName(baseName)
+                             + " -> Take " + juce::String(oneBasedTakeNumber);
+    currentStatus = msg;
+    if (takeLanePanel)
+        takeLanePanel->setStatusMessage(msg, AppColours::primary);
+    repaint();
+}
+
+std::map<juce::String, juce::String> MainComponent::collectSelectedTakesForRender() const
+{
+    std::map<juce::String, juce::String> selected;
+    if (takeLanePanel)
+        selected = takeLanePanel->getSelectedTakesMap();
+
+    const auto& projectState = appState.getProjectState();
+    auto mixerNode = const_cast<Project::ProjectState&>(projectState).getMixerNode();
+    if (mixerNode.isValid())
+    {
+        for (const auto& child : mixerNode)
+        {
+            if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
+                continue;
+            const int idx = (int)child.getProperty(Project::IDs::index, -1);
+            if (idx < 0 || !projectState.hasTakesForTrack(idx))
+                continue;
+
+            juce::String baseName = projectState.getTakeBaseNameForTrack(idx);
+            if (baseName.isEmpty())
+                baseName = child.getProperty(Project::IDs::name).toString().trim();
+            const int activeNum = projectState.getActiveTakeNumberForTrack(idx);
+            juce::String takeId = projectState.getTakeIdForTrack(idx, activeNum);
+            if (takeId.isEmpty() && activeNum >= 1)
+                takeId = "take_" + juce::String(activeNum).paddedLeft('0', 3);
+
+            if (baseName.isEmpty() || takeId.isEmpty())
+                continue;
+
+            bool alreadyPresent = false;
+            for (const auto& kv : selected)
+            {
+                if (kv.first.equalsIgnoreCase(baseName))
+                {
+                    alreadyPresent = true;
+                    break;
+                }
+            }
+            if (!alreadyPresent)
+                selected[baseName] = takeId;
+        }
+    }
+
+    return selected;
+}
+
+void MainComponent::sendTakePreferenceRsiAsync(const juce::String& track, const juce::String& takeId, int rating)
+{
+    const juce::String ratingStr = (rating > 0) ? "like" : ((rating < 0) ? "dislike" : "clear");
+    const juce::String genreStr = currentSongGenre.isNotEmpty() ? currentSongGenre : currentGenre;
+    const int bpmVal = appState.getBPM();
+    const juce::String promptStr = currentSongPrompt;
+    const juce::String endpointUrl = promptPanel
+        ? promptPanel->getRsiBridgeClient().getEndpointUrl()
+        : juce::String("http://127.0.0.1:8765");
+
+    juce::String sessionId = appState.getCurrentProjectFile().getFileNameWithoutExtension().trim();
+    if (sessionId.isEmpty() && promptPanel)
+        sessionId = promptPanel->getActiveThreadId();
+
+    juce::DynamicObject::Ptr params = new juce::DynamicObject();
+    params->setProperty("track", track);
+    params->setProperty("take_id", takeId);
+    params->setProperty("rating", ratingStr);
+    if (genreStr.isNotEmpty())
+        params->setProperty("genre", genreStr);
+    if (bpmVal > 0)
+        params->setProperty("bpm", bpmVal);
+    if (promptStr.isNotEmpty())
+        params->setProperty("prompt", promptStr);
+    if (sessionId.isNotEmpty())
+        params->setProperty("session_id", sessionId);
+
+    const auto envelope = AgentBridgeClient::buildJsonRpcEnvelope("rsi/record_take_preference",
+                                                                  juce::var(params.get()),
+                                                                  juce::Uuid().toString());
+    const juce::String postData = juce::JSON::toString(envelope, false);
+    const int timeoutMs = jsonRpcTimeoutMs;
+
+    std::thread([endpointUrl, postData, timeoutMs]() {
+        try
+        {
+            const juce::URL url = juce::URL(endpointUrl).withPOSTData(postData);
+            auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
+                               .withHttpRequestCmd("POST")
+                               .withExtraHeaders("Content-Type: application/json\r\n")
+                               .withConnectionTimeoutMs(timeoutMs)
+                               .withNumRedirectsToFollow(0);
+            if (auto stream = std::unique_ptr<juce::InputStream>(url.createInputStream(options)))
+                juce::ignoreUnused(stream->readEntireStreamAsString());
+        }
+        catch (...)
+        {
+            // Fail silently if backend is offline; never block UI.
+        }
+    }).detach();
 }
 
 //==============================================================================
@@ -7653,7 +8440,7 @@ void MainComponent::scheduleProjectMidiSync()
         if (safeThis->suppressProjectMidiSync)
             return;
 
-        auto midi = safeThis->appState.getProjectState().exportToMidiFile();
+        auto midi = safeThis->appState.getProjectState().exportCompedMidiFile();
         safeThis->audioEngine.updateMidiDataPreservingTransport(midi);
     });
 }

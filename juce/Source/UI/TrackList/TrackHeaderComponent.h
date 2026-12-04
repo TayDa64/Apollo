@@ -139,6 +139,13 @@ public:
     void setMasterWavBypassed(bool bypassed);
     bool isMasterWavBypassed() const noexcept { return masterWavBypassed; }
     juce::String getVolumeSliderTooltip() { return volumeSlider.getTooltip(); }
+
+    /** Slice 9: Inline [1] [2] [3] multi-take switcher pills (hidden when takeCount <= 1). */
+    void setTakeInfo(int takeCount, int activeTakeOneBased, const std::vector<int>& takeRatings = {});
+    int getTakeCount() const noexcept { return takeCount; }
+    int getActiveTakeNumber() const noexcept { return activeTakeNumber; }
+    const std::vector<int>& getTakeRatings() const noexcept { return takeRatings; }
+    juce::Rectangle<int> getTakePillBounds(int oneBasedTakeNumber) const;
     
     /** Bind to a project state track node. */
     void bindToTrackNode(juce::ValueTree trackNode);
@@ -200,6 +207,10 @@ public:
         virtual void trackImportAudioRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
         virtual void trackAudioControlsRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
         virtual void trackOpenFxChainRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
+        virtual void trackTakePillClicked(TrackHeaderComponent* track, int oneBasedTakeNumber)
+        {
+            juce::ignoreUnused(track, oneBasedTakeNumber);
+        }
     };
     
     void addListener(Listener* listener);
@@ -208,6 +219,8 @@ public:
     //==============================================================================
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void mouseMove(const juce::MouseEvent& event) override;
+    void mouseExit(const juce::MouseEvent& event) override;
     void mouseDown(const juce::MouseEvent& event) override;
     void mouseDrag(const juce::MouseEvent& event) override;
     void mouseUp(const juce::MouseEvent& event) override;
@@ -279,6 +292,16 @@ private:
     // Track areas (for paint)
     juce::Rectangle<int> trackNumberBounds;  // Colored track number badge (also vertical drag handle)
     juce::Rectangle<int> meterBounds;        // Inline live peak meter bar
+
+    // Slice 9: Inline take switcher pills
+    int takeCount = 0;
+    int activeTakeNumber = 0;
+    std::vector<int> takeRatings;
+    std::vector<juce::Rectangle<int>> takePillBounds;
+    int hoveredTakePillIndex = -1;
+
+    int hitTestTakePill(juce::Point<int> pos) const;
+    void layoutTakePillsInRow(juce::Rectangle<int>& row2);
     
     juce::ListenerList<Listener> listeners;
     
@@ -415,6 +438,9 @@ public:
     
     /** Bind to project state. */
     void bindToProject(Project::ProjectState& projectState);
+
+    /** Slice 9: Sync inline take pill counts, active takes, and ratings from bound ProjectState. */
+    void refreshTrackTakeBadges();
     
     /** Set available instruments for all tracks (from expansion loader). */
     void setAvailableInstruments(const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory);
@@ -456,6 +482,10 @@ public:
         }
         virtual void trackImportAudioRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void trackOpenFxChainRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
+        virtual void trackTakePillClicked(int trackIndex, int oneBasedTakeNumber)
+        {
+            juce::ignoreUnused(trackIndex, oneBasedTakeNumber);
+        }
     };
     
     void addListener(Listener* listener);
@@ -485,6 +515,7 @@ public:
     void trackImportAudioRequested(TrackHeaderComponent* track) override;
     void trackAudioControlsRequested(TrackHeaderComponent* track) override;
     void trackOpenFxChainRequested(TrackHeaderComponent* track) override;
+    void trackTakePillClicked(TrackHeaderComponent* track, int oneBasedTakeNumber) override;
 
 private:
     juce::OwnedArray<TrackHeaderComponent> trackHeaders;

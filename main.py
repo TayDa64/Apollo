@@ -1913,7 +1913,7 @@ def run_generation(
                     
                     # Name the track: "OriginalName_Take_N"
                     take.midi_track_name = f"{track_name}_Take_{take.take_id + 1}"
-                    new_track = take_to_midi_track(take)
+                    new_track = take_to_midi_track(take, source_track=track)
                     new_tracks.append(new_track)
                     
                     # Add to results for reporting (rich data for TakeLanePanel)
@@ -2007,6 +2007,7 @@ def run_generation(
             
             # Group takes by original track
             takes_by_track = {}  # original_track_name -> list of (track, TakeLane)
+            source_track_by_name = {}  # original_track_name -> first source MidiTrack (for program_change/CCs)
             
             for track in mid.tracks:
                 track_name = track.name.strip()
@@ -2060,6 +2061,8 @@ def run_generation(
                         if original_name not in takes_by_track:
                             takes_by_track[original_name] = []
                         takes_by_track[original_name].append(take_lane)
+                        if original_name not in source_track_by_name:
+                            source_track_by_name[original_name] = track
             
             # Generate comp for each track's takes
             for original_name, take_lanes in takes_by_track.items():
@@ -2080,8 +2083,11 @@ def run_generation(
                 comp_result.midi_track_name = f"{original_name}_Comp"
                 comp_result.original_track_name = original_name
                 
-                # Convert to MIDI track
-                comp_track = comp_to_midi_track(comp_result)
+                # Convert to MIDI track (preserving source program_change, CCs, pitchwheel)
+                comp_track = comp_to_midi_track(
+                    comp_result,
+                    source_track=source_track_by_name.get(original_name),
+                )
                 comp_tracks.append(comp_track)
                 
                 # Store comp info in results
@@ -2350,8 +2356,26 @@ def run_generation(
 
     try:
         audio_path = output_dir / f"{project_name}.wav"
-        # render_midi_file takes file path, not MidiFile object
-        success = renderer.render_midi_file(str(midi_path), str(audio_path), parsed)
+        render_midi_path = None
+        try:
+            if takes >= 2:
+                from multimodal_gen.take_generator import build_active_take_render_midi
+                render_midi_path = build_active_take_render_midi(
+                    midi_path,
+                    prefer_comp=bool(comp and takes >= 2),
+                )
+            # render_midi_file takes file path, not MidiFile object
+            success = renderer.render_midi_file(
+                str(render_midi_path or midi_path),
+                str(audio_path),
+                parsed,
+            )
+        finally:
+            if render_midi_path is not None:
+                try:
+                    render_midi_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         if success:
             results["audio"] = str(audio_path)
             print_success(f"Audio saved: {audio_path.name}")

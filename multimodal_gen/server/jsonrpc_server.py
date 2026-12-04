@@ -23,8 +23,10 @@ Or standalone:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 import signal
 import sys
 import threading
@@ -289,6 +291,7 @@ class MusicGenJSONRPCServer:
             "get_preferences": self._handle_get_preferences,
             "record_preference": self._handle_record_preference,
             "analyze_output": self._handle_analyze_output,
+            "rsi/record_take_preference": self._handle_rsi_record_take_preference,
         }
 
         # Slice 5A/5B/6/7 additive JSON-RPC methods forwarded to AgentBridgeRegistry.handle_jsonrpc
@@ -1354,6 +1357,210 @@ class MusicGenJSONRPCServer:
             include_user_dir=include_user_dir,
             refresh_cache=refresh,
         )
+
+    @staticmethod
+    def _parse_take_rating(raw_rating: Any) -> Tuple[str, int]:
+        """Normalize per-take rating values into ``(label, numeric_value)``.
+
+        Accepted inputs:
+            - Like: ``"like"``, ``"liked"``, ``"favorite"``, ``"up"``, ``"1"``, ``"+1"``, ``1`` -> ``("like", 1)``
+            - Dislike: ``"dislike"``, ``"disliked"``, ``"reject"``, ``"down"``, ``"-1"``, ``-1`` -> ``("dislike", -1)``
+            - Clear: ``"clear"``, ``"cleared"``, ``"none"``, ``"neutral"``, ``"0"``, ``0`` -> ``("clear", 0)``
+        """
+        if raw_rating is None or isinstance(raw_rating, bool):
+            raise TypeError("Missing or invalid param: rating (expected 'like', 'dislike', 'clear', or 1/-1/0)")
+        if isinstance(raw_rating, (int, float)):
+            iv = int(raw_rating)
+            if float(raw_rating) == float(iv):
+                if iv == 1:
+                    return ("like", 1)
+                if iv == -1:
+                    return ("dislike", -1)
+                if iv == 0:
+                    return ("clear", 0)
+            raise TypeError(f"Invalid numeric rating: {raw_rating!r} (expected 1, -1, or 0)")
+        text = str(raw_rating).strip().lower()
+        if text in {"like", "liked", "favorite", "favourite", "up", "1", "+1"}:
+            return ("like", 1)
+        if text in {"dislike", "disliked", "reject", "rejected", "down", "-1"}:
+            return ("dislike", -1)
+        if text in {"clear", "cleared", "none", "neutral", "0"}:
+            return ("clear", 0)
+        raise TypeError(f"Invalid rating: {raw_rating!r} (expected 'like', 'dislike', or 'clear')")
+
+    def _handle_rsi_record_take_preference(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Record a per-take Like / Dislike / Clear rating into local zero-PII RSI storage.
+
+        Reuses ``ProducerFeedbackStore`` / ``ProducerFeedbackV1`` (``~/.apollo/rsi/feedback.jsonl``)
+        without modifying any frozen v1 schemas.
+
+        Params:
+            track (str): Track name or role (required).
+            take_id (str | int): Take identifier, e.g. ``"take_002"`` or ``"2"`` (required).
+            rating (str | int): ``"like"``/``1``, ``"dislike"``/``-1``, or ``"clear"``/``0`` (required).
+            variation_type (str): Optional take variation axis (e.g. ``"rhythm"``, ``"combined"``).
+            seed (int | str): Optional numeric take seed.
+            genre (str): Optional genre identifier (also accepts ``genre_id``).
+            bpm (float | int): Optional tempo in BPM.
+            prompt (str): Optional prompt text (strictly SHA-256 hashed; never stored raw).
+            session_id (str): Optional session identifier.
+            provider_tag (str): Optional provider tag (defaults to ``"apollo_studio_takes"``).
+
+        Returns:
+            ``{"ok": True, "schema_version": 1, "recorded": bool, ...}``
+        """
+        raw_track = params.get("track")
+        track_clean = str(raw_track or "").strip()
+        if not track_clean:
+            raise TypeError("Missing required param: track")
+
+        raw_take_id = params.get("take_id")
+        if raw_take_id is None or isinstance(raw_take_id, bool) or not str(raw_take_id).strip():
+            raise TypeError("Missing required param: take_id")
+        take_id_clean = str(raw_take_id).strip()
+
+        rating_label, rating_value = self._parse_take_rating(params.get("rating"))
+
+        variation_raw = str(params.get("variation_type") or "").strip()
+        variation_clean = re.sub(r"[^A-Za-z0-9_\- ]+", "", variation_raw).strip()[:32]
+
+        seed_val: Optional[int] = None
+        raw_seed = params.get("seed")
+        if raw_seed is not None and not isinstance(raw_seed, bool) and str(raw_seed).strip() != "":
+            try:
+                seed_val = int(raw_seed)
+            except (TypeError, ValueError):
+                seed_val = None
+
+        bpm_val: Optional[float] = None
+        raw_bpm = params.get("bpm")
+        if raw_bpm is not None and not isinstance(raw_bpm, bool) and str(raw_bpm).strip() != "":
+            try:
+                parsed_bpm = float(raw_bpm)
+                if 20.0 <= parsed_bpm <= 300.0:
+                    bpm_val = round(parsed_bpm, 2)
+            except (TypeError, ValueError):
+                bpm_val = None
+
+        genre_raw = str(params.get("genre") or params.get("genre_id") or "").strip()
+        genre_clean = genre_raw or "unknown"
+
+        prompt_raw = str(params.get("prompt") or "").strip()
+        prompt_hash = (
+            hashlib.sha256(prompt_raw.encode("utf-8")).hexdigest()[:12]
+            if prompt_raw
+            else ""
+        )
+
+        session_id = str(params.get("session_id") or "session_default").strip() or "session_default"
+        provider_tag = str(params.get("provider_tag") or params.get("provider_id") or "apollo_studio_takes").strip()
+
+        # Respect user's local RSI opt-out setting if AgentBridge settings are available
+        bridge = self._get_agent_bridge()
+        settings_store = getattr(bridge, "settings_store", None)
+        if settings_store is not None:
+            try:
+                settings = settings_store.get()
+                if not getattr(getattr(settings, "rsi", None), "rsi_medium_feedback_enabled", True):
+                    return {
+                        "ok": True,
+                        "schema_version": SCHEMA_VERSION,
+                        "status": "disabled",
+                        "recorded": False,
+                        "reason": "rsi_medium_feedback_enabled is False",
+                        "track": track_clean,
+                        "take_id": take_id_clean,
+                        "rating": rating_label,
+                        "rating_value": rating_value,
+                    }
+            except Exception:
+                pass
+
+        # Build deterministic zero-PII take fingerprint token (no raw prompt or paths)
+        fingerprint_material = "|".join([
+            track_clean.lower(),
+            take_id_clean.lower(),
+            variation_clean.lower(),
+            str(seed_val) if seed_val is not None else "",
+            genre_clean.lower(),
+            str(bpm_val) if bpm_val is not None else "",
+            prompt_hash,
+        ])
+        take_hash = f"take_{hashlib.sha256(fingerprint_material.encode('utf-8')).hexdigest()[:16]}"
+
+        # Build compact zero-PII edit delta note (strictly <= 120 chars, zero raw PII)
+        safe_take_token = re.sub(r"[^A-Za-z0-9_\-]+", "_", take_id_clean).strip("_")[:24] or "take"
+        note_parts = [f"take_pref={rating_label}", f"take_id={safe_take_token}"]
+        if variation_clean:
+            note_parts.append(f"var={re.sub(r'[^a-z0-9_]+', '_', variation_clean.lower()).strip('_')}")
+        if seed_val is not None:
+            note_parts.append(f"seed={seed_val}")
+        if bpm_val is not None:
+            note_parts.append(f"bpm={bpm_val}")
+        if prompt_hash:
+            note_parts.append(f"p={prompt_hash}")
+        note_str = "; ".join(note_parts)[:120]
+
+        role_token = re.sub(r"[^a-z0-9_]+", "_", track_clean.lower()).strip("_")[:32] or "track"
+
+        fb_payload: Dict[str, Any] = {
+            "session_id": session_id,
+            "genre_id": genre_clean,
+            "signal_type": "take_selected",
+            "plan_hash": take_hash,
+            "provider_tag": provider_tag,
+            "highlighted_tracks": [track_clean],
+            "edit_deltas": [
+                {
+                    "target_role": role_token,
+                    "notes": note_str,
+                }
+            ],
+        }
+        if rating_value == 1:
+            fb_payload["binary_label"] = 1
+            fb_payload["chosen_plan_hash"] = take_hash
+        elif rating_value == -1:
+            fb_payload["binary_label"] = -1
+            fb_payload["rejected_plan_hash"] = take_hash
+        # For rating_value == 0 ("clear"), leave binary_label/chosen/rejected unset (neutral)
+
+        memory_store = getattr(bridge, "memory_store", None)
+        if memory_store is not None and hasattr(memory_store, "record_producer_feedback"):
+            rec = memory_store.record_producer_feedback(fb_payload)
+            agg = (
+                memory_store.aggregate_producer_feedback(genre_id=str(rec.get("genre_id", "")))
+                if hasattr(memory_store, "aggregate_producer_feedback")
+                else {"total_signals": 1}
+            )
+        else:
+            from ..agent_runtime.memory import ProducerFeedbackStore
+
+            store = ProducerFeedbackStore()
+            rec = store.record_producer_feedback(fb_payload)
+            agg = store.aggregate(genre_id=str(rec.get("genre_id", "")))
+
+        return {
+            "ok": True,
+            "schema_version": SCHEMA_VERSION,
+            "status": "ok",
+            "recorded": True,
+            "feedback_id": rec["feedback_id"],
+            "genre_id": rec["genre_id"],
+            "track": track_clean,
+            "take_id": take_id_clean,
+            "rating": rating_label,
+            "rating_value": rating_value,
+            "signal_type": rec["signal_type"],
+            "binary_label": rec.get("binary_label"),
+            "plan_hash": rec.get("plan_hash"),
+            "chosen_plan_hash": rec.get("chosen_plan_hash"),
+            "rejected_plan_hash": rec.get("rejected_plan_hash"),
+            "variation_type": variation_clean,
+            "seed": seed_val,
+            "bpm": bpm_val,
+            "genre_signal_count": int(agg.get("total_signals", 1)),
+        }
 
     # ------------------------------------------------------------------
     # Internal helpers

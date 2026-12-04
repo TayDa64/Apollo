@@ -36,7 +36,10 @@ Integration with SessionGraph:
 """
 
 import random
+import re
+import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List, Dict, Optional, Tuple, Any, Callable
 from enum import Enum
 from copy import deepcopy
@@ -1643,10 +1646,55 @@ class CompGenerator:
         )
 
 
+_PRESERVED_NON_NOTE_MSG_TYPES = frozenset({
+    "program_change",
+    "control_change",
+    "pitchwheel",
+    "polytouch",
+    "aftertouch",
+    "instrument_name",
+})
+
+
+def _extract_non_note_events(
+    source_track: Optional[Any],
+    channel_override: Optional[int] = None,
+) -> List[Tuple[int, int, Any]]:
+    """Extract non-note MIDI events (program_change, CCs, pitchwheel, etc.)
+    with absolute ticks and deterministic sort priority so program changes and
+    setup CCs always precede note_on events at the same tick.
+    """
+    if source_track is None:
+        return []
+    extracted: List[Tuple[int, int, Any]] = []
+    curr_tick = 0
+    for msg in source_track:
+        curr_tick += int(getattr(msg, "time", 0))
+        msg_type = getattr(msg, "type", "")
+        if msg_type not in _PRESERVED_NON_NOTE_MSG_TYPES:
+            continue
+        cloned = msg.copy(time=0)
+        if channel_override is not None and hasattr(cloned, "channel"):
+            cloned = cloned.copy(channel=channel_override, time=0)
+        # Priority at identical tick:
+        # 0 = instrument_name, 1 = bank/CC setup, 2 = program_change, 3 = pitchwheel/aftertouch
+        if msg_type == "instrument_name":
+            prio = 0
+        elif msg_type == "control_change" and getattr(cloned, "control", -1) in (0, 32):
+            prio = 1
+        elif msg_type == "program_change":
+            prio = 2
+        else:
+            prio = 3
+        extracted.append((curr_tick, prio, cloned))
+    return extracted
+
+
 def comp_to_midi_track(
     comp_result: CompResult,
     bpm: float = 120.0,
-    channel: int = None,
+    channel: Optional[int] = None,
+    source_track: Optional[Any] = None,
 ) -> "MidiTrack":
     """Convert a CompResult to a mido MidiTrack.
     
@@ -1655,6 +1703,9 @@ def comp_to_midi_track(
         bpm: Tempo for the track
         channel: MIDI channel override. If None, uses note.channel from each note
                  (preserves drum channel 9 correctly)
+        source_track: Optional source mido.MidiTrack whose program_change,
+                      control_change, pitchwheel, and instrument_name events
+                      should be preserved on the generated comp track.
     
     Returns:
         mido.MidiTrack ready to append to MidiFile
@@ -1668,31 +1719,45 @@ def comp_to_midi_track(
     track_name = comp_result.midi_track_name or "Comp"
     track.append(MetaMessage('track_name', name=track_name, time=0))
     
+    # Preserve program_change, CCs, pitchwheel, and instrument_name from source track
+    # Ordering at same tick: non-note setup (0..3) < note_off (4) < note_on (5)
+    timeline: List[Tuple[int, int, int, Any]] = []
+    seq_idx = 0
+    for tick, prio, cloned_msg in _extract_non_note_events(source_track, channel_override=channel):
+        timeline.append((tick, prio, seq_idx, cloned_msg))
+        seq_idx += 1
+
     # Convert notes to MIDI messages
     # CRITICAL: Use note.channel to preserve drum channel (9) vs melodic channels
-    events = []
     for note in comp_result.comp_notes:
         if note.was_removed:
             continue
         # Use per-note channel if no override, preserves drum track on channel 9
         note_channel = channel if channel is not None else note.channel
-        events.append(("on", note.start_tick, note.pitch, note.velocity, note_channel))
-        events.append(("off", note.start_tick + note.duration_ticks, note.pitch, 0, note_channel))
+        timeline.append((
+            note.start_tick,
+            5,
+            seq_idx,
+            Message('note_on', note=note.pitch, velocity=note.velocity, channel=note_channel, time=0),
+        ))
+        seq_idx += 1
+        timeline.append((
+            note.start_tick + note.duration_ticks,
+            4,
+            seq_idx,
+            Message('note_off', note=note.pitch, velocity=0, channel=note_channel, time=0),
+        ))
+        seq_idx += 1
     
-    # Sort by time
-    events.sort(key=lambda e: (e[1], e[0] == "off"))
+    # Sort chronologically with deterministic tie-breaking
+    timeline.sort(key=lambda e: (e[0], e[1], e[2]))
     
     # Convert to delta time and add to track
     current_tick = 0
-    for event_type, tick, pitch, vel, ch in events:
-        delta = tick - current_tick
-        if event_type == "on":
-            track.append(Message('note_on', note=pitch, velocity=vel, 
-                                channel=ch, time=delta))
-        else:
-            track.append(Message('note_off', note=pitch, velocity=0,
-                                channel=ch, time=delta))
-        current_tick = tick
+    for tick, _prio, _seq, msg in timeline:
+        delta = max(0, tick - current_tick)
+        track.append(msg.copy(time=delta))
+        current_tick = max(current_tick, tick)
     
     # End of track
     track.append(MetaMessage('end_of_track', time=0))
@@ -1707,7 +1772,8 @@ def comp_to_midi_track(
 def take_to_midi_track(
     take: TakeLane,
     bpm: float = 120.0,
-    channel: int = None,
+    channel: Optional[int] = None,
+    source_track: Optional[Any] = None,
 ) -> "MidiTrack":
     """Convert a TakeLane to a mido MidiTrack.
     
@@ -1716,6 +1782,9 @@ def take_to_midi_track(
         bpm: Tempo for the track
         channel: MIDI channel override. If None, uses note.channel from each note
                  (preserves drum channel 9 correctly)
+        source_track: Optional source mido.MidiTrack whose program_change,
+                      control_change, pitchwheel, and instrument_name events
+                      should be preserved on the generated take track.
     
     Returns:
         mido.MidiTrack ready to append to MidiFile
@@ -1728,36 +1797,163 @@ def take_to_midi_track(
     track = MidiTrack()
     track.append(MetaMessage('track_name', name=take.midi_track_name, time=0))
     
+    # Preserve program_change, CCs, pitchwheel, and instrument_name from source track
+    # Ordering at same tick: non-note setup (0..3) < note_off (4) < note_on (5)
+    timeline: List[Tuple[int, int, int, Any]] = []
+    seq_idx = 0
+    for tick, prio, cloned_msg in _extract_non_note_events(source_track, channel_override=channel):
+        timeline.append((tick, prio, seq_idx, cloned_msg))
+        seq_idx += 1
+
     # Convert notes to MIDI messages
     # CRITICAL: Use note.channel to preserve drum channel (9) vs melodic channels
-    events = []
     for note in take.notes:
         if note.was_removed:
             continue
         # Use per-note channel if no override, preserves drum track on channel 9
         note_channel = channel if channel is not None else note.channel
-        events.append(("on", note.start_tick, note.pitch, note.velocity, note_channel))
-        events.append(("off", note.start_tick + note.duration_ticks, note.pitch, 0, note_channel))
+        timeline.append((
+            note.start_tick,
+            5,
+            seq_idx,
+            Message('note_on', note=note.pitch, velocity=note.velocity, channel=note_channel, time=0),
+        ))
+        seq_idx += 1
+        timeline.append((
+            note.start_tick + note.duration_ticks,
+            4,
+            seq_idx,
+            Message('note_off', note=note.pitch, velocity=0, channel=note_channel, time=0),
+        ))
+        seq_idx += 1
     
-    # Sort by time
-    events.sort(key=lambda e: (e[1], e[0] == "off"))
+    # Sort chronologically with deterministic tie-breaking
+    timeline.sort(key=lambda e: (e[0], e[1], e[2]))
     
     # Convert to delta time and add to track
     current_tick = 0
-    for event_type, tick, pitch, vel, ch in events:
-        delta = tick - current_tick
-        if event_type == "on":
-            track.append(Message('note_on', note=pitch, velocity=vel, 
-                                channel=ch, time=delta))
-        else:
-            track.append(Message('note_off', note=pitch, velocity=0,
-                                channel=ch, time=delta))
-        current_tick = tick
+    for tick, _prio, _seq, msg in timeline:
+        delta = max(0, tick - current_tick)
+        track.append(msg.copy(time=delta))
+        current_tick = max(current_tick, tick)
     
     # End of track
     track.append(MetaMessage('end_of_track', time=0))
     
     return track
+
+
+_TAKE_TRACK_NAME_RE = re.compile(r"^(?P<base>.+)_Take_(?P<num>\d+)$", re.IGNORECASE)
+_COMP_TRACK_NAME_RE = re.compile(r"^(?P<base>.+)_Comp$", re.IGNORECASE)
+
+
+def _clone_midi_track(track: Any, rename_to: Optional[str] = None) -> Any:
+    """Return a deep copy of a mido.MidiTrack, optionally updating its track_name."""
+    import mido
+
+    cloned = mido.MidiTrack()
+    renamed = False
+    for msg in track:
+        if rename_to is not None and getattr(msg, "is_meta", False) and msg.type == "track_name":
+            cloned.append(msg.copy(name=rename_to))
+            renamed = True
+        else:
+            cloned.append(msg.copy())
+
+    if rename_to is not None and not renamed:
+        cloned.insert(0, mido.MetaMessage("track_name", name=rename_to, time=0))
+
+    return cloned
+
+
+def build_active_take_render_midi(
+    midi_path: Path,
+    prefer_comp: bool = False,
+) -> Optional[Path]:
+    """Build a temporary active-take-only MIDI file for initial audio rendering.
+
+    When multi-take generation writes sibling ``<Base>_Take_1..N`` (and optional
+    ``<Base>_Comp``) tracks into ``midi_path``, rendering ``midi_path`` directly
+    layers every take simultaneously. This helper filters each take family down
+    to a single active track (``<Base>_Comp`` when ``prefer_comp`` is True and
+    available, otherwise ``<Base>_Take_1`` or the lowest numbered take) and
+    renames its ``track_name`` cleanly back to ``<Base>`` so ``AudioRenderer``
+    maps instrument patches, roles, and MixPolicy identically to a 1-take track.
+
+    Args:
+        midi_path: Path to the source multi-take MIDI file (left untouched on disk).
+        prefer_comp: When True, prefer ``<Base>_Comp`` over ``<Base>_Take_1`` when present.
+
+    Returns:
+        Path to a unique sibling temporary MIDI file ready for rendering, or
+        ``None`` if no ``*_Take_<N>`` tracks exist in ``midi_path``.
+    """
+    import mido
+
+    source_path = Path(midi_path)
+    mid = mido.MidiFile(str(source_path))
+
+    family_takes: Dict[str, List[Tuple[int, int, Any]]] = {}
+    family_comp: Dict[str, Any] = {}
+    family_display_name: Dict[str, str] = {}
+    track_roles: List[Tuple[str, Optional[str]]] = []
+
+    for idx, track in enumerate(mid.tracks):
+        raw_name = (track.name or "").strip()
+        take_match = _TAKE_TRACK_NAME_RE.match(raw_name)
+        if take_match:
+            base_name = take_match.group("base").strip()
+            take_num = int(take_match.group("num"))
+            family_key = base_name.casefold()
+            family_takes.setdefault(family_key, []).append((take_num, idx, track))
+            family_display_name.setdefault(family_key, base_name)
+            track_roles.append(("take", family_key))
+            continue
+
+        comp_match = _COMP_TRACK_NAME_RE.match(raw_name)
+        if comp_match:
+            base_name = comp_match.group("base").strip()
+            family_key = base_name.casefold()
+            family_comp.setdefault(family_key, track)
+            track_roles.append(("comp", family_key))
+            continue
+
+        track_roles.append(("other", None))
+
+    if not family_takes:
+        return None
+
+    filtered_mid = mido.MidiFile(type=mid.type, ticks_per_beat=mid.ticks_per_beat)
+    emitted_families: set[str] = set()
+
+    for idx, track in enumerate(mid.tracks):
+        kind, family_key = track_roles[idx]
+        if kind == "other" or family_key is None or family_key not in family_takes:
+            filtered_mid.tracks.append(_clone_midi_track(track))
+            continue
+
+        if family_key in emitted_families:
+            continue
+        emitted_families.add(family_key)
+
+        clean_name = family_display_name[family_key]
+        if prefer_comp and family_key in family_comp:
+            chosen_track = family_comp[family_key]
+        else:
+            candidates = family_takes[family_key]
+            candidates_sorted = sorted(
+                candidates,
+                key=lambda item: (item[0] != 1, item[0], item[1]),
+            )
+            chosen_track = candidates_sorted[0][2]
+
+        filtered_mid.tracks.append(_clone_midi_track(chosen_track, rename_to=clean_name))
+
+    temp_path = source_path.with_name(
+        f"{source_path.stem}._active_take_render_{uuid.uuid4().hex[:8]}.mid"
+    )
+    filtered_mid.save(str(temp_path))
+    return temp_path
 
 
 # =============================================================================

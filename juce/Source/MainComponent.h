@@ -208,6 +208,13 @@ public:
     void renderTakesRequested() override;
     void commitCompRequested() override;
     void revertCompRequested() override;
+    void takeRatingChanged(const juce::String& track, const juce::String& takeId, int rating) override;
+    void pickFavoritesRequested() override;
+    void saveCompMasterWavRequested() override;
+    void saveCompLiveMixWavRequested() override;
+    void saveCompMidiRequested() override;
+    void saveCompProjectRequested() override;
+    void closeTakeLanesRequested() override;
     
     //==============================================================================
     // ProjectState::Listener overrides
@@ -274,6 +281,7 @@ private:
     std::unique_ptr<juce::FileChooser> saveProjectFileChooser;
     std::unique_ptr<juce::FileChooser> exportMixWavChooser;
     std::unique_ptr<juce::FileChooser> exportMasterWavChooser;
+    std::unique_ptr<juce::FileChooser> exportCompFileChooser;
     std::atomic<bool> mixExportInProgress { false };
     std::thread mixExportThread;
     std::unique_ptr<TimelineComponent> timelineComponent;
@@ -402,9 +410,19 @@ private:
     // this updates the status bar (non-modal) instead of showing a misleading warning.
     bool ensureBackendConnected(const juce::String& actionLabel);
 
+    static int parseTakeNumberFromId(const juce::String& takeId);
+    int resolveTakeTrackIndex(const juce::String& trackName);
     int resolveTrackIndexForName(const juce::String& trackName);
     juce::File resolveTakeMidiFile(const juce::String& midiPath) const;
+    bool projectHasMultiTakes() const;
+    void syncTakeLanesForCurrentProject(const juce::String& explicitTakesJson = {}, bool autoOpenPanel = true);
+    void syncTakesToggleChipState();
+    void clearTakeLanePlayingBadges();
     bool applyTakeCompToProject(const juce::String& track, const juce::String& takeId, const juce::String& midiPath);
+    void reloadCompedMidiIntoLiveMix(bool startPlaybackIfStopped);
+    void handleTrackTakePillClicked(int trackIndex, int oneBasedTakeNumber);
+    std::map<juce::String, juce::String> collectSelectedTakesForRender() const;
+    void sendTakePreferenceRsiAsync(const juce::String& track, const juce::String& takeId, int rating);
 
     // Take audition: keep the main project MIDI intact and restore it after audition.
     juce::MidiFile auditionBackupMidi;

@@ -132,6 +132,15 @@ public:
     bool isMasterWavPlaybackMode() const;
     int getMixModeButtonWidth() const;
     std::function<void(bool isLiveMix)> onPlaybackModeToggled;
+    std::function<void(int trackIndex, int oneBasedTakeNumber)> onTrackTakePillClicked;
+
+    /** Slice 9.1: Compact Takes drawer toggle chip (visible ONLY when current song has takes). */
+    void setTakesToggleAvailable(bool hasTakes, bool isOpen);
+    bool isTakesToggleAvailable() const noexcept { return takesToggleAvailable; }
+    bool isTakesToggleActive() const noexcept { return takesToggleOpen; }
+    bool isTakesToggleVisible() const { return takesToggleButton.isVisible(); }
+    void refreshTrackTakeBadges();
+    std::function<void()> onToggleTakeLanesRequested;
 
     /** Slice 7 (#6): Render glowing section & track highlights on the Arranger timeline. */
     void setHighlightedSections(const juce::StringArray& sectionNames,
@@ -280,6 +289,12 @@ private:
     juce::TextButton spectrumTab { "Spectrum" };
     juce::TextButton recentFilesTab { "Files" };
     juce::TextButton browserTab { "Browser" };
+
+    // Slice 9.1: Compact Takes drawer toggle chip (visible ONLY when song has takes)
+    juce::TextButton takesToggleButton { "Takes" };
+    bool takesToggleAvailable = false;
+    bool takesToggleOpen = false;
+    void updateTakesToggleButtonStyle();
     
     // Content panels
     std::unique_ptr<UI::ArrangementView> arrangementView;

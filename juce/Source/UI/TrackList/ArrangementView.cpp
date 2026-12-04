@@ -1730,9 +1730,15 @@ void ArrangementView::refreshFromProjectState()
         lane->setBPM(currentBPM);
 
     syncLaneAppearances();
+    refreshTrackTakeBadges();
     hasCustomLoopRange = false;
     updateMixModeButtonState();
     zoomToShowFullSong();
+}
+
+void ArrangementView::refreshTrackTakeBadges()
+{
+    trackList.refreshTrackTakeBadges();
 }
 
 void ArrangementView::zoomToShowFullSong()
@@ -3353,6 +3359,13 @@ void ArrangementView::trackOpenFxChainRequested(int trackIndex)
     listeners.call(&ArrangementView::Listener::arrangementTrackOpenFxChainRequested, trackIndex);
 }
 
+void ArrangementView::trackTakePillClicked(int trackIndex, int oneBasedTakeNumber)
+{
+    if (onTrackTakePillClicked)
+        onTrackTakePillClicked(trackIndex, oneBasedTakeNumber);
+    listeners.call(&ArrangementView::Listener::arrangementTrackTakePillClicked, trackIndex, oneBasedTakeNumber);
+}
+
 //==============================================================================
 void ArrangementView::valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property)
 {
@@ -3368,6 +3381,14 @@ void ArrangementView::valueTreePropertyChanged(juce::ValueTree& tree, const juce
             const int idx = (int)tree.getProperty(Project::IDs::index, -1);
             if (idx >= 0 && idx < trackLanes.size())
                 trackLanes[idx]->syncAudioControlsFromProject();
+        }
+        else if (property == Project::IDs::activeTakeNumber
+                 || property == Project::IDs::takeRatingsRevision)
+        {
+            refreshTrackTakeBadges();
+            const int idx = (int)tree.getProperty(Project::IDs::index, -1);
+            if (idx >= 0 && idx < trackLanes.size())
+                trackLanes[idx]->repaint();
         }
     }
     else if (tree.hasType(Project::IDs::AUDIO_CLIP))

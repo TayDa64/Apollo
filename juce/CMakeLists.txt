@@ -812,6 +812,8 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/UI/FloatingToolWindow.h
     Source/UI/RecentFilesPanel.cpp
     Source/UI/RecentFilesPanel.h
+    Source/UI/TakeLaneComponent.cpp
+    Source/UI/TakeLaneComponent.h
     Source/UI/VisualizationPanel.cpp
     Source/UI/VisualizationPanel.h
     Source/UI/TrackList/TrackHeaderComponent.cpp

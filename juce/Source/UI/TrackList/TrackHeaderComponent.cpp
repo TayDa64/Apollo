@@ -628,6 +628,88 @@ void TrackHeaderComponent::setMasterWavBypassed(bool bypassed)
     repaint();
 }
 
+void TrackHeaderComponent::setTakeInfo(int newTakeCount, int newActiveTakeOneBased, const std::vector<int>& newTakeRatings)
+{
+    const int clampedCount = juce::jmax(0, newTakeCount);
+    const int clampedActive = (clampedCount > 0)
+        ? juce::jlimit(1, clampedCount, newActiveTakeOneBased > 0 ? newActiveTakeOneBased : 1)
+        : 0;
+
+    std::vector<int> normalizedRatings;
+    normalizedRatings.reserve((size_t)clampedCount);
+    for (int i = 0; i < clampedCount; ++i)
+    {
+        int r = 0;
+        if ((size_t)i < newTakeRatings.size())
+            r = (newTakeRatings[(size_t)i] > 0) ? 1 : ((newTakeRatings[(size_t)i] < 0) ? -1 : 0);
+        normalizedRatings.push_back(r);
+    }
+
+    const bool layoutChanged = (takeCount != clampedCount);
+    const bool stateChanged = layoutChanged || (activeTakeNumber != clampedActive) || (takeRatings != normalizedRatings);
+    if (!stateChanged)
+        return;
+
+    takeCount = clampedCount;
+    activeTakeNumber = clampedActive;
+    takeRatings = std::move(normalizedRatings);
+    if (hoveredTakePillIndex >= takeCount)
+        hoveredTakePillIndex = -1;
+
+    if (layoutChanged)
+        resized();
+    repaint();
+}
+
+juce::Rectangle<int> TrackHeaderComponent::getTakePillBounds(int oneBasedTakeNumber) const
+{
+    const int idx = oneBasedTakeNumber - 1;
+    if (idx >= 0 && idx < (int)takePillBounds.size())
+        return takePillBounds[(size_t)idx];
+    return {};
+}
+
+int TrackHeaderComponent::hitTestTakePill(juce::Point<int> pos) const
+{
+    for (size_t i = 0; i < takePillBounds.size(); ++i)
+    {
+        if (takePillBounds[i].contains(pos))
+            return static_cast<int>(i) + 1;
+    }
+    return 0;
+}
+
+void TrackHeaderComponent::layoutTakePillsInRow(juce::Rectangle<int>& row2)
+{
+    takePillBounds.clear();
+    if (trackType == TrackType::Audio || takeCount <= 1 || row2.getWidth() < 110)
+        return;
+
+    const int visiblePills = juce::jmin(takeCount, 6);
+    constexpr int gap = 2;
+    constexpr int leftPad = 4;
+    const int maxPillsWidth = juce::jmax(0, row2.getWidth() - 72 - leftPad);
+    if (maxPillsWidth < visiblePills * 14 + (visiblePills - 1) * gap)
+        return;
+
+    const int desiredPillW = (visiblePills <= 3) ? 20 : ((visiblePills <= 4) ? 18 : 16);
+    const int pillW = juce::jlimit(14, desiredPillW, (maxPillsWidth - (visiblePills - 1) * gap) / visiblePills);
+    const int totalPillsW = visiblePills * pillW + (visiblePills - 1) * gap;
+    const int pillH = juce::jmin(20, row2.getHeight());
+
+    auto pillsArea = row2.removeFromRight(totalPillsW);
+    row2.removeFromRight(leftPad);
+
+    takePillBounds.reserve((size_t)visiblePills);
+    for (int i = 0; i < visiblePills; ++i)
+    {
+        auto slot = pillsArea.removeFromLeft(pillW).withSizeKeepingCentre(pillW, pillH);
+        takePillBounds.push_back(slot);
+        if (i + 1 < visiblePills)
+            pillsArea.removeFromLeft(gap);
+    }
+}
+
 void TrackHeaderComponent::setInputChannelNamesProvider(std::function<juce::StringArray()> provider)
 {
     inputChannelNamesProvider = std::move(provider);
@@ -891,6 +973,69 @@ void TrackHeaderComponent::paint(juce::Graphics& g)
         g.setColour(AppColours::border.withAlpha(0.7f));
         g.drawRoundedRectangle(mb, 2.5f, 0.8f);
     }
+
+    // Slice 9: Inline [1] [2] [3] multi-take switcher pills
+    if (!takePillBounds.empty())
+    {
+        const juce::Colour emerald(0xFF10B981);
+        const juce::Colour crimson(0xFFD9534F);
+        g.setFont(juce::Font(10.0f, juce::Font::bold));
+
+        for (size_t i = 0; i < takePillBounds.size(); ++i)
+        {
+            const int takeNum = static_cast<int>(i) + 1;
+            const bool isActive = (takeNum == activeTakeNumber);
+            const bool isHovered = (static_cast<int>(i) == hoveredTakePillIndex);
+            const int rating = (i < takeRatings.size()) ? takeRatings[i] : 0;
+            const bool isLiked = (rating > 0);
+            const bool isDisliked = (rating < 0);
+
+            auto pillRect = takePillBounds[i].toFloat().reduced(0.5f);
+
+            if (isActive)
+            {
+                g.setColour(isDisliked ? AppColours::primary.withAlpha(0.65f) : AppColours::primary);
+                g.fillRoundedRectangle(pillRect, 3.5f);
+                g.setColour(isLiked ? emerald.brighter(0.25f)
+                                    : (isDisliked ? crimson.withAlpha(0.85f) : AppColours::primaryLight));
+                g.drawRoundedRectangle(pillRect, 3.5f, isLiked ? 1.4f : 1.1f);
+                g.setColour(juce::Colours::white);
+            }
+            else if (isLiked)
+            {
+                g.setColour(emerald.withAlpha(isHovered ? 0.30f : 0.18f));
+                g.fillRoundedRectangle(pillRect, 3.5f);
+                g.setColour(emerald.withAlpha(0.90f));
+                g.drawRoundedRectangle(pillRect, 3.5f, 1.2f);
+                g.setColour(AppColours::textPrimary);
+            }
+            else if (isDisliked)
+            {
+                g.setColour(AppColours::surfaceAlt.withAlpha(isHovered ? 0.50f : 0.32f));
+                g.fillRoundedRectangle(pillRect, 3.5f);
+                g.setColour(AppColours::border.withAlpha(0.35f));
+                g.drawRoundedRectangle(pillRect, 3.5f, 0.8f);
+                g.setColour(AppColours::textDisabled.withAlpha(0.55f));
+            }
+            else
+            {
+                g.setColour(isHovered ? AppColours::surfaceHighlight : AppColours::mpcControlBg);
+                g.fillRoundedRectangle(pillRect, 3.5f);
+                g.setColour(isHovered ? AppColours::primary.withAlpha(0.75f) : AppColours::mpcControlBorder);
+                g.drawRoundedRectangle(pillRect, 3.5f, 0.9f);
+                g.setColour(isHovered ? AppColours::textPrimary : AppColours::textSecondary);
+            }
+
+            g.drawText(juce::String(takeNum), takePillBounds[i], juce::Justification::centred, false);
+
+            // Subtle emerald dot indicator for Liked takes
+            if (isLiked)
+            {
+                g.setColour(emerald.brighter(0.2f));
+                g.fillEllipse(pillRect.getRight() - 4.2f, pillRect.getY() + 1.4f, 3.0f, 3.0f);
+            }
+        }
+    }
     
     // Bottom separator + selection ring
     g.setColour(AppColours::border);
@@ -944,6 +1089,7 @@ void TrackHeaderComponent::resized()
     auto row2 = headerArea.removeFromTop(24);
     if (isAudio)
     {
+        takePillBounds.clear();
         instrumentCombo.setBounds(0, 0, 0, 0);
         importAudioButton.setBounds(row2.removeFromRight(50));
         row2.removeFromRight(3);
@@ -956,6 +1102,7 @@ void TrackHeaderComponent::resized()
         inputCombo.setBounds(0, 0, 0, 0);
         fxButton.setBounds(0, 0, 0, 0);
         importAudioButton.setBounds(0, 0, 0, 0);
+        layoutTakePillsInRow(row2);
         instrumentCombo.setBounds(row2);
     }
 
@@ -968,6 +1115,30 @@ void TrackHeaderComponent::resized()
     panSlider.setBounds(row3.removeFromRight(24).withSizeKeepingCentre(22, 22));
     row3.removeFromRight(4);
     volumeSlider.setBounds(row3);
+}
+
+void TrackHeaderComponent::mouseMove(const juce::MouseEvent& event)
+{
+    const int hitTake = hitTestTakePill(event.getPosition());
+    const int nextHovered = hitTake > 0 ? (hitTake - 1) : -1;
+    if (nextHovered != hoveredTakePillIndex)
+    {
+        hoveredTakePillIndex = nextHovered;
+        setMouseCursor(hoveredTakePillIndex >= 0
+            ? juce::MouseCursor::PointingHandCursor
+            : juce::MouseCursor::NormalCursor);
+        repaint();
+    }
+}
+
+void TrackHeaderComponent::mouseExit(const juce::MouseEvent&)
+{
+    if (hoveredTakePillIndex >= 0)
+    {
+        hoveredTakePillIndex = -1;
+        setMouseCursor(juce::MouseCursor::NormalCursor);
+        repaint();
+    }
 }
 
 void TrackHeaderComponent::mouseDown(const juce::MouseEvent& event)
@@ -1051,6 +1222,14 @@ void TrackHeaderComponent::mouseDown(const juce::MouseEvent& event)
     }
     else
     {
+        const int hitTake = hitTestTakePill(event.getPosition());
+        if (hitTake > 0)
+        {
+            listeners.call(&Listener::trackSelected, this);
+            listeners.call(&Listener::trackTakePillClicked, this, hitTake);
+            return;
+        }
+
         listeners.call(&Listener::trackSelected, this);
         if (trackNumberBounds.contains(event.getPosition()))
         {
@@ -2169,10 +2348,29 @@ void TrackListComponent::bindToProject(Project::ProjectState& state)
     }
     
     updateLayout();
+    refreshTrackTakeBadges();
 
     // Preserve selection if still valid, else select first track
     if (!trackHeaders.isEmpty())
         selectTrack(juce::jlimit(0, trackHeaders.size() - 1, prevSelected));
+}
+
+void TrackListComponent::refreshTrackTakeBadges()
+{
+    for (int i = 0; i < trackHeaders.size(); ++i)
+    {
+        if (projectState != nullptr)
+        {
+            const int count = projectState->getTakeCountForTrack(i);
+            const int active = projectState->getActiveTakeNumberForTrack(i);
+            const auto ratings = projectState->getTakeRatingsForTrack(i);
+            trackHeaders[i]->setTakeInfo(count, active, ratings);
+        }
+        else
+        {
+            trackHeaders[i]->setTakeInfo(0, 0, {});
+        }
+    }
 }
 
 //==============================================================================
@@ -2339,6 +2537,12 @@ void TrackListComponent::trackOpenFxChainRequested(TrackHeaderComponent* track)
 {
     if (track != nullptr)
         listeners.call(&Listener::trackOpenFxChainRequested, track->getTrackIndex());
+}
+
+void TrackListComponent::trackTakePillClicked(TrackHeaderComponent* track, int oneBasedTakeNumber)
+{
+    if (track != nullptr)
+        listeners.call(&Listener::trackTakePillClicked, track->getTrackIndex(), oneBasedTakeNumber);
 }
 
 void TrackListComponent::rebuildSharedCatalog()

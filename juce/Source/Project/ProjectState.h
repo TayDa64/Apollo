@@ -14,6 +14,8 @@
 #include <juce_core/juce_core.h>
 #include <juce_data_structures/juce_data_structures.h>
 #include <juce_audio_formats/juce_audio_formats.h>
+#include <map>
+#include <vector>
 
 namespace Project
 {
@@ -71,6 +73,10 @@ namespace Project
         static const juce::Identifier midiInstrumentName("midiInstrumentName");
         static const juce::Identifier midiSourceTrackIndex("midiSourceTrackIndex");
         static const juce::Identifier midiChannel("midiChannel");
+
+        // Multi-take track metadata (Slice 9)
+        static const juce::Identifier activeTakeNumber("activeTakeNumber");
+        static const juce::Identifier takeRatingsRevision("takeRatingsRevision");
 
         // Default Synth (per-track)
         static const juce::Identifier defaultSynthWaveform("defaultSynthWaveform");
@@ -162,6 +168,36 @@ namespace Project
         static const juce::Identifier actionCardsJson("actionCardsJson");
         static const juce::Identifier dawActionsJson("dawActionsJson");
     }
+
+    //==============================================================================
+    // Multi-take note storage (Slice 9 collapsed 1-track-per-instrument model)
+    struct TakeNoteData
+    {
+        int noteNumber = 60;
+        double startBeats = 0.0;
+        double lengthBeats = 0.25;
+        int velocity = 100;
+    };
+
+    struct TrackTakeData
+    {
+        int takeNumber = 1;                  // 1-based take number
+        juce::String takeId;                 // e.g. "take_001"
+        juce::String originalTrackName;      // e.g. "Bass_Take_1"
+        std::vector<TakeNoteData> notes;     // notes belonging to this take
+        int rating = 0;                      // 0 = None, 1 = Liked, -1 = Disliked
+        int midiSourceTrackIndex = -1;       // original MIDI track index
+        int midiChannel = -1;                // 0..15 if detected
+        int midiProgram = -1;                // 0..127 if detected
+    };
+
+    struct TrackTakeCollection
+    {
+        juce::String baseTrackName;          // raw <BaseName> before _Take_N
+        juce::String displayTrackName;       // display name in MIXER
+        int activeTakeNumber = 1;            // 1-based active take number
+        std::vector<TrackTakeData> takes;    // sorted ascending by takeNumber
+    };
 
     //==============================================================================
     class ProjectState : public juce::ValueTree::Listener
@@ -276,10 +312,28 @@ namespace Project
         juce::ValueTree copyNotesForTrack(int trackIndex) const;
         void restoreNotesForTrack(int trackIndex, const juce::ValueTree& snapshot);
         bool replaceNotesForTrackFromMidiFile(int trackIndex, const juce::File& midiFile);
+
+        // Collapsed 1-Track-Per-Instrument Multi-Take API (Slice 9 / 9.1)
+        bool hasAnyTakes() const;
+        bool hasTakesForTrack(int trackIndex) const;
+        int getTakeCountForTrack(int trackIndex) const;
+        int getActiveTakeNumberForTrack(int trackIndex) const;
+        bool switchTrackToTake(int trackIndex, int oneBasedTakeNumber);
+        void setTakeRatingForTrack(int trackIndex, int oneBasedTakeNumber, int rating);
+        int getTakeRatingForTrack(int trackIndex, int oneBasedTakeNumber) const;
+        int getPreferredTakeNumberForTrack(int trackIndex) const;
+        std::vector<int> getTakeRatingsForTrack(int trackIndex) const;
+        juce::String getTakeIdForTrack(int trackIndex, int oneBasedTakeNumber) const;
+        juce::String getTakeBaseNameForTrack(int trackIndex) const;
+        const TrackTakeCollection* getTrackTakeCollection(int trackIndex) const;
+        int findTrackIndexForTakeBaseName(const juce::String& trackNameOrBaseName) const;
+        juce::String buildTakesJsonFromProject() const;
         
         // Import/Export
         void importMidiFile(const juce::File& midiFile);
-        juce::MidiFile exportToMidiFile();
+        juce::MidiFile exportToMidiFile() const;
+        juce::MidiFile exportCompedMidiFile() const;
+        juce::MidiFile exportSingleTakeMidiFile(int trackIndex, int oneBasedTakeNumber) const;
 
         void markClean() { isDirty = false; }
         
@@ -356,6 +410,7 @@ namespace Project
         bool isDirty = false;
 
         juce::Array<juce::ValueTree::Listener*> externalStateListeners;
+        std::map<int, TrackTakeCollection> trackTakesByIndex;
 
         void createDefaultProject();
         void ensureTrackDefaults(juce::ValueTree& trackNode);

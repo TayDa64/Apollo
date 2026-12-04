@@ -34,6 +34,7 @@
 #include "UI/Browser/StudioBrowserComponent.h"
 #include "UI/GenreSelector.h"
 #include "UI/PromptPanel.h"
+#include "UI/TakeLaneComponent.h"
 #include "UI/TransportComponent.h"
 #include "UI/VisualizationPanel.h"
 
@@ -5191,6 +5192,557 @@ void testSlice8R3DynamicCritiquePadChipAndStrictHighlight()
         EXPECT(leadIndices[0] == 3);
     }
 }
+
+void testSlice9TakeLanesStudioComping()
+{
+    std::cout << "[TEST] Slice 9: Collapsed multi-take MIDI import, comp export, inline pills, TakeLanePanel Like/Dislike & Pick Favorites..." << std::endl;
+
+    auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                       .getChildFile("apollo_slice9_tests_" + juce::Uuid().toString().substring(0, 8));
+    tempDir.createDirectory();
+
+    auto collectTrackNotes = [](Project::ProjectState& ps, int trackIndex) {
+        std::vector<int> notes;
+        auto notesNode = ps.getState().getChildWithName(Project::IDs::NOTES);
+        if (notesNode.isValid())
+        {
+            for (const auto& child : notesNode)
+            {
+                if (child.hasType(Project::IDs::NOTE)
+                    && (int)child.getProperty(Project::IDs::channel, -1) == trackIndex)
+                {
+                    notes.push_back((int)child.getProperty(Project::IDs::noteNumber, 0));
+                }
+            }
+        }
+        return notes;
+    };
+
+    // -------------------------------------------------------------------------
+    // (a) 15-track _Take_1/_Take_2/_Take_3 MIDI collapses -> 5 clean tracks x 3 takes
+    // -------------------------------------------------------------------------
+    {
+        juce::MidiFile multiTakeMidi;
+        multiTakeMidi.setTicksPerQuarterNote(480);
+
+        juce::MidiMessageSequence tempoTrack;
+        tempoTrack.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0); // 120 BPM
+        multiTakeMidi.addTrack(tempoTrack);
+
+        const juce::StringArray instruments = { "Drums", "Bass", "Chords", "Lead", "Pad" };
+        const int channels[5] = { 10, 2, 3, 4, 5 };
+        const int basePitches[5] = { 36, 40, 60, 72, 48 };
+
+        for (int inst = 0; inst < instruments.size(); ++inst)
+        {
+            for (int take = 1; take <= 3; ++take)
+            {
+                juce::MidiMessageSequence seq;
+                seq.addEvent(juce::MidiMessage::textMetaEvent(3, instruments[inst] + "_Take_" + juce::String(take)), 0.0);
+                seq.addEvent(juce::MidiMessage::programChange(channels[inst], inst + 1), 0.0);
+                const int noteNum = basePitches[inst] + take; // Distinct pitch per take!
+                seq.addEvent(juce::MidiMessage::noteOn(channels[inst], noteNum, (juce::uint8)100), 0.0);
+                seq.addEvent(juce::MidiMessage::noteOff(channels[inst], noteNum), 480.0);
+                seq.updateMatchedPairs();
+                multiTakeMidi.addTrack(seq);
+            }
+        }
+        EXPECT(multiTakeMidi.getNumTracks() == 16); // 1 tempo + 15 instrument take tracks
+
+        auto multiMidiFile = tempDir.getChildFile("multi_take_15.mid");
+        {
+            juce::FileOutputStream out(multiMidiFile);
+            EXPECT(out.openedOk());
+            EXPECT(multiTakeMidi.writeTo(out));
+        }
+
+        Project::ProjectState ps;
+        ps.importMidiFile(multiMidiFile);
+
+        // Verify 15 MIDI take tracks collapsed cleanly into 5 instrument tracks
+        auto mixer = ps.getMixerNode();
+        int midiTrackCount = 0;
+        for (const auto& child : mixer)
+        {
+            if (child.hasType(Project::IDs::TRACK) && !Project::ProjectState::isAudioTrack(child))
+            {
+                ++midiTrackCount;
+                const juce::String trackName = child.getProperty(Project::IDs::name).toString();
+                EXPECT(!trackName.containsIgnoreCase("_Take_"));
+            }
+        }
+        EXPECT(midiTrackCount == 5);
+
+        for (int i = 0; i < 5; ++i)
+        {
+            EXPECT(ps.hasTakesForTrack(i));
+            EXPECT(ps.getTakeCountForTrack(i) == 3);
+            EXPECT(ps.getActiveTakeNumberForTrack(i) == 1);
+            const auto initialNotes = collectTrackNotes(ps, i);
+            EXPECT(initialNotes.size() == 1);
+            EXPECT(initialNotes[0] == basePitches[i] + 1);
+        }
+
+        // Verify findTrackIndexForTakeBaseName resolves base names & _Take_N names
+        EXPECT(ps.findTrackIndexForTakeBaseName("Drums") == 0);
+        EXPECT(ps.findTrackIndexForTakeBaseName("Bass_Take_2") == 1);
+        EXPECT(ps.findTrackIndexForTakeBaseName("lead") == 3);
+
+        // Switch Bass -> Take 2 and Lead -> Take 3; verify active notes swap cleanly
+        EXPECT(ps.switchTrackToTake(1, 2));
+        EXPECT(ps.getActiveTakeNumberForTrack(1) == 2);
+        {
+            const auto bassNotes = collectTrackNotes(ps, 1);
+            EXPECT(bassNotes.size() == 1 && bassNotes[0] == basePitches[1] + 2);
+        }
+
+        EXPECT(ps.switchTrackToTake(3, 3));
+        EXPECT(ps.getActiveTakeNumberForTrack(3) == 3);
+        {
+            const auto leadNotes = collectTrackNotes(ps, 3);
+            EXPECT(leadNotes.size() == 1 && leadNotes[0] == basePitches[3] + 3);
+        }
+
+        // Verify exportCompedMidiFile() emits 1 tempo track + 5 clean instrument tracks with zero _Take_N duplicates
+        const juce::MidiFile comped = ps.exportCompedMidiFile();
+        EXPECT(comped.getNumTracks() == 6); // 1 tempo + 5 clean tracks
+        std::vector<int> exportedNotes;
+        for (int t = 1; t < comped.getNumTracks(); ++t)
+        {
+            const auto* seq = comped.getTrack(t);
+            EXPECT(seq != nullptr);
+            if (seq == nullptr)
+                continue;
+            juce::String trackName;
+            for (int e = 0; e < seq->getNumEvents(); ++e)
+            {
+                const auto& msg = seq->getEventPointer(e)->message;
+                if (msg.isTrackNameEvent())
+                    trackName = msg.getTextFromTextMetaEvent();
+                if (msg.isNoteOn())
+                    exportedNotes.push_back(msg.getNoteNumber());
+            }
+            EXPECT(trackName.isNotEmpty());
+            EXPECT(!trackName.containsIgnoreCase("_Take_"));
+        }
+        EXPECT(exportedNotes.size() == 5);
+        EXPECT(exportedNotes[0] == basePitches[0] + 1); // Drums Take 1
+        EXPECT(exportedNotes[1] == basePitches[1] + 2); // Bass Take 2
+        EXPECT(exportedNotes[2] == basePitches[2] + 1); // Chords Take 1
+        EXPECT(exportedNotes[3] == basePitches[3] + 3); // Lead Take 3
+        EXPECT(exportedNotes[4] == basePitches[4] + 1); // Pad Take 1
+
+        // Verify ratings & preferred take selection on ProjectState
+        ps.setTakeRatingForTrack(0, 1, -1); // Dislike Take 1
+        ps.setTakeRatingForTrack(0, 3, 1);  // Like Take 3
+        EXPECT(ps.getTakeRatingForTrack(0, 1) == -1);
+        EXPECT(ps.getTakeRatingForTrack(0, 3) == 1);
+        EXPECT(ps.getPreferredTakeNumberForTrack(0) == 3);
+        const auto ratings = ps.getTakeRatingsForTrack(0);
+        EXPECT(ratings.size() == 3 && ratings[0] == -1 && ratings[1] == 0 && ratings[2] == 1);
+    }
+
+    // -------------------------------------------------------------------------
+    // (b) Single-take MIDI behaves unchanged (zero multi-take bank created)
+    // -------------------------------------------------------------------------
+    {
+        juce::MidiFile singleMidi;
+        singleMidi.setTicksPerQuarterNote(480);
+        juce::MidiMessageSequence tempoTrack;
+        tempoTrack.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+        singleMidi.addTrack(tempoTrack);
+
+        const juce::StringArray names = { "Drums", "Bass" };
+        for (int i = 0; i < names.size(); ++i)
+        {
+            juce::MidiMessageSequence seq;
+            seq.addEvent(juce::MidiMessage::textMetaEvent(3, names[i]), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOn(i + 1, 60 + i, (juce::uint8)96), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOff(i + 1, 60 + i), 480.0);
+            seq.updateMatchedPairs();
+            singleMidi.addTrack(seq);
+        }
+
+        auto singleFile = tempDir.getChildFile("single_take.mid");
+        {
+            juce::FileOutputStream out(singleFile);
+            EXPECT(out.openedOk());
+            EXPECT(singleMidi.writeTo(out));
+        }
+
+        Project::ProjectState ps;
+        ps.importMidiFile(singleFile);
+        EXPECT(!ps.hasTakesForTrack(0));
+        EXPECT(!ps.hasTakesForTrack(1));
+        EXPECT(ps.getTakeCountForTrack(0) == 0);
+        EXPECT(ps.exportCompedMidiFile().getNumTracks() >= 1);
+    }
+
+    // -------------------------------------------------------------------------
+    // (c) TakeLanePanel Like/Dislike ratings & applyPickFavoritesSelection()
+    // -------------------------------------------------------------------------
+    {
+        TakeLanePanel panel;
+        panel.setSize(760, 360);
+
+        const juce::String takesJson = R"json({
+            "tracks": {
+                "Drums": [
+                    { "take_id": "take_001", "track": "Drums", "seed": 101, "variation_type": "rhythm", "midi_path": "" },
+                    { "take_id": "take_002", "track": "Drums", "seed": 102, "variation_type": "combined", "midi_path": "" },
+                    { "take_id": "take_003", "track": "Drums", "seed": 103, "variation_type": "timing", "midi_path": "" }
+                ],
+                "Bass": [
+                    { "take_id": "take_001", "track": "Bass", "seed": 201, "variation_type": "pitch", "midi_path": "" },
+                    { "take_id": "take_002", "track": "Bass", "seed": 202, "variation_type": "rhythm", "midi_path": "" },
+                    { "take_id": "take_003", "track": "Bass", "seed": 203, "variation_type": "combined", "midi_path": "" }
+                ],
+                "Lead": [
+                    { "take_id": "take_001", "track": "Lead", "seed": 301, "variation_type": "melody", "midi_path": "" },
+                    { "take_id": "take_002", "track": "Lead", "seed": 302, "variation_type": "pitch", "midi_path": "" }
+                ]
+            }
+        })json";
+
+        panel.setAvailableTakes(takesJson);
+        EXPECT(panel.hasTakes());
+        EXPECT(panel.getNumTracks() == 3);
+
+        // Drums: Like Take 3 -> should pick take_003
+        panel.setTakeRatingForTrack("Drums", "take_003", 1);
+        // Bass: Dislike Take 1, no Like -> should fall back to first non-Disliked (take_002)
+        panel.setTakeRatingForTrack("Bass", "take_001", -1);
+        // Lead: Dislike ALL takes -> should fall back cleanly to Take 1 (take_001)
+        panel.setTakeRatingForTrack("Lead", "take_001", -1);
+        panel.setTakeRatingForTrack("Lead", "take_002", -1);
+
+        const auto picked = panel.applyPickFavoritesSelection();
+        EXPECT(picked.size() == 3);
+        EXPECT(picked.at("Drums") == "take_003");
+        EXPECT(picked.at("Bass") == "take_002");
+        EXPECT(picked.at("Lead") == "take_001");
+
+        const auto selectedMap = panel.getSelectedTakesMap();
+        EXPECT(selectedMap.at("Drums") == "take_003");
+        EXPECT(selectedMap.at("Bass") == "take_002");
+        EXPECT(selectedMap.at("Lead") == "take_001");
+
+        const auto drumsRatings = panel.getTakeRatingsForTrack("Drums");
+        EXPECT(drumsRatings.size() == 3 && drumsRatings[0] == 0 && drumsRatings[1] == 0 && drumsRatings[2] == 1);
+
+        // Verify TakeRenderRequest serializes selected_takes cleanly for /take/render
+        TakeRenderRequest req;
+        req.requestId = "req-s9-render";
+        req.useComp = true;
+        req.selectedTakes = selectedMap;
+        req.outputPath = "C:/tmp/Master_Comp.wav";
+        const auto parsedReq = juce::JSON::parse(req.toJson());
+        EXPECT(parsedReq.isObject());
+        EXPECT((bool)parsedReq.getProperty("use_comp", false) == true);
+        const auto selVar = parsedReq.getProperty("selected_takes", juce::var());
+        EXPECT(selVar.isObject());
+        EXPECT(selVar.getProperty("Drums", "").toString() == "take_003");
+        EXPECT(selVar.getProperty("Bass", "").toString() == "take_002");
+        EXPECT(selVar.getProperty("Lead", "").toString() == "take_001");
+    }
+
+    tempDir.deleteRecursively();
+}
+
+void testSlice91TakeLifecycleIdNormalizationAndInMemoryAudition()
+{
+    std::cout << "[TEST] Slice 9.1: ID normalization, confirmTakeSelection, single-take export, lifecycle sync, compact height & Takes toggle..." << std::endl;
+
+    auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                       .getChildFile("apollo_slice91_tests_" + juce::Uuid().toString().substring(0, 8));
+    EXPECT(tempDir.createDirectory());
+
+    // -------------------------------------------------------------------------
+    // (a) parseOneBasedTakeIndex across all supported formats & invalid inputs
+    // -------------------------------------------------------------------------
+    {
+        EXPECT(parseOneBasedTakeIndex("1") == 1);
+        EXPECT(parseOneBasedTakeIndex("01") == 1);
+        EXPECT(parseOneBasedTakeIndex("take_002") == 2);
+        EXPECT(parseOneBasedTakeIndex("Take 3") == 3);
+        EXPECT(parseOneBasedTakeIndex("TAKE-003") == 3);
+        EXPECT(parseOneBasedTakeIndex("take_2") == 2);
+        EXPECT(parseOneBasedTakeIndex("") == 0);
+        EXPECT(parseOneBasedTakeIndex("0") == 0);
+        EXPECT(parseOneBasedTakeIndex("-1") == 0);
+        EXPECT(parseOneBasedTakeIndex("invalid") == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // (b) Screenshot 1 bug reproduction & proof:
+    //     TakeLanePanel has numeric take_id ("1", "2", "3") from backend JSON,
+    //     and confirmTakeSelection("Drums: g_funk_kit [rimshot_cowbell_pocket]", "take_002")
+    //     MUST switch Active selection cleanly from Take 1 -> Take 2!
+    // -------------------------------------------------------------------------
+    {
+        TakeLanePanel panel;
+        panel.setSize(900, 260);
+
+        const juce::String backendTakesJson = R"json({
+            "tracks": {
+                "Drums: g_funk_kit [rimshot_cowbell_pocket]": [
+                    { "take_id": "1", "track": "Drums: g_funk_kit [rimshot_cowbell_pocket]", "seed": 11, "variation_type": "rhythm", "midi_path": "" },
+                    { "take_id": "2", "track": "Drums: g_funk_kit [rimshot_cowbell_pocket]", "seed": 12, "variation_type": "combined", "midi_path": "" },
+                    { "take_id": "3", "track": "Drums: g_funk_kit [rimshot_cowbell_pocket]", "seed": 13, "variation_type": "timing", "midi_path": "" }
+                ],
+                "Bass: synth_bass [walking_moog_bass]": [
+                    { "take_id": "1", "track": "Bass: synth_bass [walking_moog_bass]", "seed": 21, "variation_type": "pitch", "midi_path": "" },
+                    { "take_id": "2", "track": "Bass: synth_bass [walking_moog_bass]", "seed": 22, "variation_type": "combined", "midi_path": "" },
+                    { "take_id": "3", "track": "Bass: synth_bass [walking_moog_bass]", "seed": 23, "variation_type": "rhythm", "midi_path": "" }
+                ],
+                "Keys: wurlitzer [rhodes_extended_pads]": [
+                    { "take_id": "1", "track": "Keys: wurlitzer [rhodes_extended_pads]", "seed": 31, "variation_type": "combined", "midi_path": "" },
+                    { "take_id": "2", "track": "Keys: wurlitzer [rhodes_extended_pads]", "seed": 32, "variation_type": "melody", "midi_path": "" },
+                    { "take_id": "3", "track": "Keys: wurlitzer [rhodes_extended_pads]", "seed": 33, "variation_type": "harmony", "midi_path": "" }
+                ],
+                "Lead: sine_whistle [smooth_whistle_lead]": [
+                    { "take_id": "1", "track": "Lead: sine_whistle [smooth_whistle_lead]", "seed": 41, "variation_type": "melody", "midi_path": "" },
+                    { "take_id": "2", "track": "Lead: sine_whistle [smooth_whistle_lead]", "seed": 42, "variation_type": "pitch", "midi_path": "" },
+                    { "take_id": "3", "track": "Lead: sine_whistle [smooth_whistle_lead]", "seed": 43, "variation_type": "combined", "midi_path": "" }
+                ],
+                "Pad: warm_pad [lush_strings]": [
+                    { "take_id": "1", "track": "Pad: warm_pad [lush_strings]", "seed": 51, "variation_type": "combined", "midi_path": "" },
+                    { "take_id": "2", "track": "Pad: warm_pad [lush_strings]", "seed": 52, "variation_type": "timing", "midi_path": "" },
+                    { "take_id": "3", "track": "Pad: warm_pad [lush_strings]", "seed": 53, "variation_type": "rhythm", "midi_path": "" }
+                ]
+            }
+        })json";
+
+        panel.setAvailableTakes(backendTakesJson);
+        EXPECT(panel.hasTakes());
+        EXPECT(panel.getNumTracks() == 5);
+
+        const juce::String drumsKey = "Drums: g_funk_kit [rimshot_cowbell_pocket]";
+        EXPECT(panel.getSelectedTakesMap().at(drumsKey) == "1");
+
+        panel.confirmTakeSelection(drumsKey, "take_002");
+        EXPECT(panel.getSelectedTakesMap().at(drumsKey) == "2");
+
+        // Also test short role name + TAKE-003 normalization
+        panel.confirmTakeSelection("Bass", "TAKE-003");
+        EXPECT(panel.getSelectedTakesMap().at("Bass: synth_bass [walking_moog_bass]") == "3");
+
+        // (e) Compact Horizontal Comp Matrix height for 5 tracks must be <= 240px
+        const int preferredH = panel.getPreferredPanelHeight();
+        EXPECT(preferredH >= 140 && preferredH <= 240);
+
+        // Verify closeTakeLanesRequested() listener callback fires when clicking header Close button ("X")
+        struct CloseSpy : public TakeLanePanel::Listener
+        {
+            int closeCalls = 0;
+            void takeSelected(const juce::String&, const juce::String&, const juce::String&) override {}
+            void takePlayRequested(const juce::String&, const juce::String&, const juce::String&) override {}
+            void renderTakesRequested() override {}
+            void closeTakeLanesRequested() override { ++closeCalls; }
+        };
+
+        CloseSpy spy;
+        panel.addListener(&spy);
+        juce::TextButton* closeBtn = nullptr;
+        for (int i = 0; i < panel.getNumChildComponents(); ++i)
+        {
+            if (auto* btn = dynamic_cast<juce::TextButton*>(panel.getChildComponent(i)))
+            {
+                if (btn->getButtonText() == "X")
+                {
+                    closeBtn = btn;
+                    break;
+                }
+            }
+        }
+        EXPECT(closeBtn != nullptr);
+        if (closeBtn != nullptr)
+        {
+            EXPECT(closeBtn->isVisible());
+            EXPECT(closeBtn->isEnabled());
+            EXPECT(!closeBtn->getBounds().isEmpty());
+            EXPECT(closeBtn->onClick != nullptr);
+            if (closeBtn->onClick)
+                closeBtn->onClick();
+        }
+        EXPECT(spy.closeCalls == 1);
+        panel.removeListener(&spy);
+    }
+
+    // -------------------------------------------------------------------------
+    // (c) & (d) ProjectState::exportSingleTakeMidiFile(trackIdx, 2) + full
+    //           song lifecycle (3-take MIDI -> TakeLanePanel populated ->
+    //           1-take MIDI -> hasAnyTakes() == false + cleared panel) +
+    //           bulletproof verbose backend track-name matching
+    // -------------------------------------------------------------------------
+    {
+        juce::MidiFile multiTakeMidi;
+        multiTakeMidi.setTicksPerQuarterNote(480);
+
+        juce::MidiMessageSequence tempoTrack;
+        tempoTrack.addEvent(juce::MidiMessage::tempoMetaEvent(600000), 0.0); // 100 BPM
+        multiTakeMidi.addTrack(tempoTrack);
+
+        const juce::StringArray baseNames = {
+            "Drums: g_funk_kit [rimshot_cowbell_pocket]",
+            "Bass: synth_bass [walking_moog_bass]",
+            "Keys: wurlitzer [rhodes_extended_pads]",
+            "Lead: sine_whistle [smooth_whistle_lead]"
+        };
+        const int channels[4] = { 10, 1, 2, 3 };
+        const int programs[4] = { 0, 38, 4, 81 };
+        const int basePitches[4] = { 36, 40, 60, 72 };
+
+        for (int inst = 0; inst < 4; ++inst)
+        {
+            for (int take = 1; take <= 3; ++take)
+            {
+                juce::MidiMessageSequence seq;
+                seq.addEvent(juce::MidiMessage::textMetaEvent(3, baseNames[inst] + "_Take_" + juce::String(take)), 0.0);
+                seq.addEvent(juce::MidiMessage::programChange(channels[inst], programs[inst]), 0.0);
+                // Distinct pitches per take: Take 1 = base+10, Take 2 = base+20, Take 3 = base+30
+                const int pitch = basePitches[inst] + take * 10;
+                seq.addEvent(juce::MidiMessage::noteOn(channels[inst], pitch, (juce::uint8)104), 0.0);
+                seq.addEvent(juce::MidiMessage::noteOff(channels[inst], pitch), 480.0);
+                seq.updateMatchedPairs();
+                multiTakeMidi.addTrack(seq);
+            }
+        }
+
+        auto multiFile = tempDir.getChildFile("g_funk_3takes.mid");
+        {
+            juce::FileOutputStream out(multiFile);
+            EXPECT(out.openedOk());
+            EXPECT(multiTakeMidi.writeTo(out));
+        }
+
+        Project::ProjectState ps;
+        ps.importMidiFile(multiFile);
+
+        EXPECT(ps.hasAnyTakes());
+        EXPECT(ps.findTrackIndexForTakeBaseName("Drums: g_funk_kit [rimshot_cowbell_pocket]") == 0);
+        EXPECT(ps.findTrackIndexForTakeBaseName("Bass: synth_bass [walking_moog_bass]") == 1);
+        EXPECT(ps.findTrackIndexForTakeBaseName("Keys: wurlitzer [rhodes_extended_pads]") == 2);
+        EXPECT(ps.findTrackIndexForTakeBaseName("Lead: sine_whistle [smooth_whistle_lead]") == 3);
+        EXPECT(ps.findTrackIndexForTakeBaseName("Drums") == 0);
+        EXPECT(ps.findTrackIndexForTakeBaseName("Keys") == 2);
+        EXPECT(ps.findTrackIndexForTakeBaseName("Lead") == 3);
+
+        // Verify exportSingleTakeMidiFile(trackIdx=1 [Bass], take=2) contains ONLY Bass Take 2 notes
+        const juce::MidiFile soloBassTake2 = ps.exportSingleTakeMidiFile(1, 2);
+        EXPECT(soloBassTake2.getNumTracks() == 2); // Track 0 = tempo, Track 1 = soloed Bass Take 2
+        std::vector<int> soloPitches;
+        bool hasTempoEvent = false;
+        if (const auto* t0 = soloBassTake2.getTrack(0))
+        {
+            for (int e = 0; e < t0->getNumEvents(); ++e)
+                if (t0->getEventPointer(e)->message.isTempoMetaEvent())
+                    hasTempoEvent = true;
+        }
+        EXPECT(hasTempoEvent);
+        if (const auto* t1 = soloBassTake2.getTrack(1))
+        {
+            for (int e = 0; e < t1->getNumEvents(); ++e)
+            {
+                const auto& msg = t1->getEventPointer(e)->message;
+                if (msg.isNoteOn())
+                    soloPitches.push_back(msg.getNoteNumber());
+            }
+        }
+        EXPECT(soloPitches.size() == 1);
+        EXPECT(soloPitches[0] == basePitches[1] + 20); // Bass Take 2 ONLY (no Take 1 = +10, no Take 3 = +30)
+        EXPECT(soloPitches[0] != basePitches[1] + 10);
+        EXPECT(soloPitches[0] != basePitches[1] + 30);
+
+        // Verify buildTakesJsonFromProject() populates TakeLanePanel cleanly
+        const juce::String synthesizedJson = ps.buildTakesJsonFromProject();
+        TakeLanePanel panel;
+        panel.setSize(900, 220);
+        panel.setAvailableTakes(synthesizedJson);
+        EXPECT(panel.hasTakes());
+        EXPECT(panel.getNumTracks() == 4);
+
+        // Now load a 1-take MIDI into the SAME ProjectState -> lifecycle must reset cleanly
+        juce::MidiFile singleMidi;
+        singleMidi.setTicksPerQuarterNote(480);
+        juce::MidiMessageSequence tTrack;
+        tTrack.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+        singleMidi.addTrack(tTrack);
+        {
+            juce::MidiMessageSequence seq;
+            seq.addEvent(juce::MidiMessage::textMetaEvent(3, "Piano"), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOn(1, 64, (juce::uint8)96), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOff(1, 64), 480.0);
+            seq.updateMatchedPairs();
+            singleMidi.addTrack(seq);
+        }
+
+        auto singleFile = tempDir.getChildFile("one_take_piano.mid");
+        {
+            juce::FileOutputStream out(singleFile);
+            EXPECT(out.openedOk());
+            EXPECT(singleMidi.writeTo(out));
+        }
+
+        ps.importMidiFile(singleFile);
+        EXPECT(!ps.hasAnyTakes());
+        panel.clearAllTakes();
+        EXPECT(!panel.hasTakes());
+        EXPECT(panel.getNumTracks() == 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // (f) VisualizationPanel compact Takes toggle chip visibility & callback
+    // -------------------------------------------------------------------------
+    {
+        AppState appState;
+        mmg::AudioEngine engine;
+        VisualizationPanel viz(appState, engine);
+        viz.setSize(960, 520);
+
+        EXPECT(!viz.isTakesToggleAvailable());
+        EXPECT(!viz.isTakesToggleVisible());
+
+        int toggleClicks = 0;
+        viz.onToggleTakeLanesRequested = [&toggleClicks]() { ++toggleClicks; };
+
+        viz.setTakesToggleAvailable(true, true);
+        EXPECT(viz.isTakesToggleAvailable());
+        EXPECT(viz.isTakesToggleActive());
+        EXPECT(viz.isTakesToggleVisible());
+
+        juce::TextButton* takesBtn = nullptr;
+        for (int i = 0; i < viz.getNumChildComponents(); ++i)
+        {
+            if (auto* btn = dynamic_cast<juce::TextButton*>(viz.getChildComponent(i)))
+            {
+                if (btn->getButtonText() == "Takes")
+                {
+                    takesBtn = btn;
+                    break;
+                }
+            }
+        }
+        EXPECT(takesBtn != nullptr);
+        if (takesBtn != nullptr)
+        {
+            EXPECT(takesBtn->isVisible());
+            EXPECT(takesBtn->isEnabled());
+            EXPECT(!takesBtn->getBounds().isEmpty());
+            EXPECT(takesBtn->onClick != nullptr);
+            if (takesBtn->onClick)
+                takesBtn->onClick();
+        }
+        EXPECT(toggleClicks == 1);
+
+        viz.setTakesToggleAvailable(false, false);
+        EXPECT(!viz.isTakesToggleAvailable());
+        EXPECT(!viz.isTakesToggleActive());
+        EXPECT(!viz.isTakesToggleVisible());
+    }
+
+    tempDir.deleteRecursively();
+}
 } // namespace
 
 int main()
@@ -5251,6 +5803,10 @@ int main()
     testSlice8R2GFunkDropdownAndExpressiveMidiForwarding();
     resetStore();
     testSlice8R3DynamicCritiquePadChipAndStrictHighlight();
+    resetStore();
+    testSlice9TakeLanesStudioComping();
+    resetStore();
+    testSlice91TakeLifecycleIdNormalizationAndInMemoryAudition();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

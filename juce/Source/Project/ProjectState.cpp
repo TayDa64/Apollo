@@ -9,6 +9,8 @@
 */
 
 #include "ProjectState.h"
+#include <algorithm>
+#include <cmath>
 #include <map>
 
 namespace Project
@@ -130,6 +132,41 @@ namespace Project
                 result.instrumentId = "gm_program:drums";
             }
             return result;
+        }
+
+        // Detect case-insensitive "<BaseName>_Take_<digits>" suffix (1-based take number).
+        bool parseTakeTrackSuffix(const juce::String& rawTrackName,
+                                  juce::String& baseNameOut,
+                                  int& takeNumberOut)
+        {
+            const auto trimmed = rawTrackName.trim();
+            if (trimmed.length() < 8) // minimum "x_Take_1"
+                return false;
+
+            int digitStart = trimmed.length();
+            while (digitStart > 0 && juce::CharacterFunctions::isDigit(trimmed[digitStart - 1]))
+                --digitStart;
+
+            if (digitStart == trimmed.length())
+                return false;
+
+            if (digitStart < 7) // at least 1 base char + 6 chars "_take_"
+                return false;
+
+            if (!trimmed.substring(digitStart - 6, digitStart).equalsIgnoreCase("_take_"))
+                return false;
+
+            const auto base = trimmed.substring(0, digitStart - 6).trim();
+            if (base.isEmpty())
+                return false;
+
+            const int parsedTake = trimmed.substring(digitStart).getIntValue();
+            if (parsedTake <= 0)
+                return false;
+
+            baseNameOut = base;
+            takeNumberOut = parsedTake;
+            return true;
         }
     }
 
@@ -292,6 +329,7 @@ namespace Project
 
     void ProjectState::createDefaultProject()
     {
+        trackTakesByIndex.clear();
         projectTree.removeAllChildren(&undoManager);
         projectTree.removeAllProperties(&undoManager);
         
@@ -420,6 +458,7 @@ namespace Project
                 }
 
                 undoManager.clearUndoHistory();
+                trackTakesByIndex.clear();
                 currentFile = file;
                 isDirty = false;
                 return true;
@@ -1034,6 +1073,19 @@ namespace Project
                 child.setProperty(IDs::index, idx - 1, &undoManager);
         }
 
+        // Keep multi-take storage aligned with re-indexed tracks
+        if (!trackTakesByIndex.empty())
+        {
+            std::map<int, TrackTakeCollection> shiftedTakes;
+            for (auto& [idx, col] : trackTakesByIndex)
+            {
+                if (idx == trackIndex)
+                    continue;
+                shiftedTakes[idx > trackIndex ? (idx - 1) : idx] = std::move(col);
+            }
+            trackTakesByIndex = std::move(shiftedTakes);
+        }
+
         return true;
     }
 
@@ -1358,6 +1410,7 @@ namespace Project
     // Note Editing
     void ProjectState::clearNotes()
     {
+        trackTakesByIndex.clear();
         auto notesNode = projectTree.getChildWithName(IDs::NOTES);
         if (notesNode.isValid())
         {
@@ -1543,6 +1596,375 @@ namespace Project
         return true;
     }
 
+    //==============================================================================
+    // Collapsed 1-Track-Per-Instrument Multi-Take API (Slice 9 / 9.1)
+
+    bool ProjectState::hasAnyTakes() const
+    {
+        for (const auto& [idx, col] : trackTakesByIndex)
+        {
+            juce::ignoreUnused(idx);
+            if (col.takes.size() > 1)
+                return true;
+        }
+        return false;
+    }
+
+    bool ProjectState::hasTakesForTrack(int trackIndex) const
+    {
+        return getTakeCountForTrack(trackIndex) > 1;
+    }
+
+    int ProjectState::getTakeCountForTrack(int trackIndex) const
+    {
+        auto it = trackTakesByIndex.find(trackIndex);
+        if (it == trackTakesByIndex.end())
+            return 0;
+        return static_cast<int>(it->second.takes.size());
+    }
+
+    int ProjectState::getActiveTakeNumberForTrack(int trackIndex) const
+    {
+        auto it = trackTakesByIndex.find(trackIndex);
+        if (it == trackTakesByIndex.end() || it->second.takes.empty())
+            return 0;
+        return it->second.activeTakeNumber;
+    }
+
+    bool ProjectState::switchTrackToTake(int trackIndex, int oneBasedTakeNumber)
+    {
+        auto it = trackTakesByIndex.find(trackIndex);
+        if (it == trackTakesByIndex.end() || it->second.takes.empty())
+            return false;
+
+        auto& collection = it->second;
+        const TrackTakeData* targetTake = nullptr;
+        for (const auto& take : collection.takes)
+        {
+            if (take.takeNumber == oneBasedTakeNumber)
+            {
+                targetTake = &take;
+                break;
+            }
+        }
+        if (targetTake == nullptr)
+            return false;
+
+        auto notesNode = projectTree.getChildWithName(IDs::NOTES);
+        if (!notesNode.isValid())
+            return false;
+
+        collection.activeTakeNumber = targetTake->takeNumber;
+
+        undoManager.beginNewTransaction("Switch Track Take");
+
+        // Remove existing active notes for this track only
+        for (int i = notesNode.getNumChildren() - 1; i >= 0; --i)
+        {
+            auto child = notesNode.getChild(i);
+            if (child.hasType(IDs::NOTE) && (int)child.getProperty(IDs::channel, -1) == trackIndex)
+                notesNode.removeChild(i, &undoManager);
+        }
+
+        // Insert target take's notes for this track
+        for (const auto& n : targetTake->notes)
+        {
+            juce::ValueTree note(IDs::NOTE);
+            note.setProperty(IDs::noteNumber, n.noteNumber, nullptr);
+            note.setProperty(IDs::start, n.startBeats, nullptr);
+            note.setProperty(IDs::length, n.lengthBeats, nullptr);
+            note.setProperty(IDs::velocity, n.velocity, nullptr);
+            note.setProperty(IDs::channel, trackIndex, nullptr);
+            notesNode.addChild(note, -1, &undoManager);
+        }
+
+        // Update track metadata property so listeners (e.g. ArrangementView take badges) refresh cleanly
+        if (auto trackNode = findTrackNode(trackIndex); trackNode.isValid())
+        {
+            if (targetTake->midiSourceTrackIndex >= 0)
+                trackNode.setProperty(IDs::midiSourceTrackIndex, targetTake->midiSourceTrackIndex, nullptr);
+            trackNode.setProperty(IDs::activeTakeNumber, targetTake->takeNumber, nullptr);
+        }
+
+        return true;
+    }
+
+    void ProjectState::setTakeRatingForTrack(int trackIndex, int oneBasedTakeNumber, int rating)
+    {
+        auto it = trackTakesByIndex.find(trackIndex);
+        if (it == trackTakesByIndex.end())
+            return;
+
+        const int normalizedRating = (rating > 0) ? 1 : ((rating < 0) ? -1 : 0);
+        for (auto& take : it->second.takes)
+        {
+            if (take.takeNumber == oneBasedTakeNumber)
+            {
+                if (take.rating == normalizedRating)
+                    return;
+                take.rating = normalizedRating;
+                if (auto trackNode = findTrackNode(trackIndex); trackNode.isValid())
+                {
+                    const int rev = (int)trackNode.getProperty(IDs::takeRatingsRevision, 0);
+                    trackNode.setProperty(IDs::takeRatingsRevision, rev + 1, nullptr);
+                }
+                return;
+            }
+        }
+    }
+
+    int ProjectState::getTakeRatingForTrack(int trackIndex, int oneBasedTakeNumber) const
+    {
+        auto it = trackTakesByIndex.find(trackIndex);
+        if (it == trackTakesByIndex.end())
+            return 0;
+
+        for (const auto& take : it->second.takes)
+        {
+            if (take.takeNumber == oneBasedTakeNumber)
+                return take.rating;
+        }
+        return 0;
+    }
+
+    int ProjectState::getPreferredTakeNumberForTrack(int trackIndex) const
+    {
+        auto it = trackTakesByIndex.find(trackIndex);
+        if (it == trackTakesByIndex.end() || it->second.takes.empty())
+            return 0;
+
+        const auto& collection = it->second;
+
+        // 1. First Liked take in ascending take order
+        for (const auto& take : collection.takes)
+        {
+            if (take.rating > 0)
+                return take.takeNumber;
+        }
+
+        // 2. Active take if not Disliked
+        for (const auto& take : collection.takes)
+        {
+            if (take.takeNumber == collection.activeTakeNumber && take.rating >= 0)
+                return take.takeNumber;
+        }
+
+        // 3. First non-Disliked take
+        for (const auto& take : collection.takes)
+        {
+            if (take.rating >= 0)
+                return take.takeNumber;
+        }
+
+        // 4. Fallback to take 1 (or first stored take)
+        return collection.takes.front().takeNumber > 0 ? collection.takes.front().takeNumber : 1;
+    }
+
+    std::vector<int> ProjectState::getTakeRatingsForTrack(int trackIndex) const
+    {
+        std::vector<int> ratings;
+        auto it = trackTakesByIndex.find(trackIndex);
+        if (it == trackTakesByIndex.end())
+            return ratings;
+
+        ratings.reserve(it->second.takes.size());
+        for (const auto& take : it->second.takes)
+            ratings.push_back(take.rating);
+        return ratings;
+    }
+
+    juce::String ProjectState::getTakeIdForTrack(int trackIndex, int oneBasedTakeNumber) const
+    {
+        auto it = trackTakesByIndex.find(trackIndex);
+        if (it == trackTakesByIndex.end())
+            return {};
+
+        for (const auto& take : it->second.takes)
+        {
+            if (take.takeNumber == oneBasedTakeNumber)
+                return take.takeId;
+        }
+        return {};
+    }
+
+    juce::String ProjectState::getTakeBaseNameForTrack(int trackIndex) const
+    {
+        auto it = trackTakesByIndex.find(trackIndex);
+        if (it == trackTakesByIndex.end())
+            return {};
+        return it->second.baseTrackName;
+    }
+
+    const TrackTakeCollection* ProjectState::getTrackTakeCollection(int trackIndex) const
+    {
+        auto it = trackTakesByIndex.find(trackIndex);
+        if (it == trackTakesByIndex.end())
+            return nullptr;
+        return &it->second;
+    }
+
+    int ProjectState::findTrackIndexForTakeBaseName(const juce::String& trackNameOrBaseName) const
+    {
+        const auto needle = trackNameOrBaseName.trim();
+        if (needle.isEmpty())
+            return -1;
+
+        juce::String normalizedNeedle = needle;
+        int ignoredTakeNum = 0;
+        if (parseTakeTrackSuffix(needle, normalizedNeedle, ignoredTakeNum))
+            normalizedNeedle = normalizedNeedle.trim();
+
+        auto stripBrackets = [](const juce::String& s) -> juce::String
+        {
+            juce::String out;
+            int depth = 0;
+            for (int i = 0; i < s.length(); ++i)
+            {
+                const auto ch = s[i];
+                if (ch == '[') { ++depth; continue; }
+                if (ch == ']') { if (depth > 0) --depth; continue; }
+                if (depth == 0) out << ch;
+            }
+            return out.trim();
+        };
+
+        auto extractRolePrefix = [](const juce::String& s) -> juce::String
+        {
+            const int colon = s.indexOfChar(':');
+            juce::String head = (colon > 0) ? s.substring(0, colon) : s;
+            const int bracket = head.indexOfChar('[');
+            if (bracket > 0)
+                head = head.substring(0, bracket);
+            const int paren = head.indexOfChar('(');
+            if (paren > 0)
+                head = head.substring(0, paren);
+            return head.trim().toLowerCase();
+        };
+
+        auto canonicalRole = [](const juce::String& role) -> juce::String
+        {
+            if (role == "drum" || role == "drums" || role == "perc" || role == "percussion" || role == "kit")
+                return "drums";
+            if (role == "bass" || role == "808" || role == "sub")
+                return "bass";
+            if (role == "keys" || role == "key" || role == "chords" || role == "chord" || role == "piano" || role == "rhodes" || role == "wurlitzer")
+                return "keys";
+            if (role == "lead" || role == "melody" || role == "synth" || role == "whistle")
+                return "lead";
+            if (role == "pad" || role == "pads" || role == "strings" || role == "atmos")
+                return "pad";
+            return role;
+        };
+
+        const auto needleNoBrackets = stripBrackets(normalizedNeedle);
+        const auto lowerNeedle = normalizedNeedle.toLowerCase();
+        const auto lowerNeedleNoBrackets = needleNoBrackets.toLowerCase();
+        const auto needleRole = extractRolePrefix(normalizedNeedle);
+        const auto needleCanonicalRole = canonicalRole(needleRole);
+
+        // 1. Exact case-insensitive match on take collection base or display name (raw or bracket-stripped)
+        for (const auto& [idx, col] : trackTakesByIndex)
+        {
+            if (col.baseTrackName.equalsIgnoreCase(normalizedNeedle)
+                || col.displayTrackName.equalsIgnoreCase(normalizedNeedle))
+                return idx;
+
+            if (needleNoBrackets.isNotEmpty()
+                && (stripBrackets(col.baseTrackName).equalsIgnoreCase(needleNoBrackets)
+                    || stripBrackets(col.displayTrackName).equalsIgnoreCase(needleNoBrackets)))
+                return idx;
+        }
+
+        // 2. Exact match against MIXER track display name
+        auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
+        if (mixerNode.isValid())
+        {
+            for (const auto& child : mixerNode)
+            {
+                if (!child.hasType(IDs::TRACK) || isAudioTrack(child))
+                    continue;
+                const auto trackName = child.getProperty(IDs::name).toString().trim();
+                if (trackName.equalsIgnoreCase(normalizedNeedle)
+                    || (needleNoBrackets.isNotEmpty() && stripBrackets(trackName).equalsIgnoreCase(needleNoBrackets)))
+                    return (int)child.getProperty(IDs::index, -1);
+            }
+        }
+
+        // 3. Colon-prefix role match against stored take collections
+        if (needleRole.isNotEmpty())
+        {
+            for (const auto& [idx, col] : trackTakesByIndex)
+            {
+                const auto baseRole = extractRolePrefix(col.baseTrackName);
+                const auto dispRole = extractRolePrefix(col.displayTrackName);
+                if (baseRole == needleRole || dispRole == needleRole)
+                    return idx;
+            }
+            for (const auto& [idx, col] : trackTakesByIndex)
+            {
+                const auto baseCanon = canonicalRole(extractRolePrefix(col.baseTrackName));
+                const auto dispCanon = canonicalRole(extractRolePrefix(col.displayTrackName));
+                if (needleCanonicalRole.isNotEmpty()
+                    && (baseCanon == needleCanonicalRole || dispCanon == needleCanonicalRole))
+                    return idx;
+            }
+        }
+
+        // 4. Bidirectional case-insensitive substring fallback against stored take collections
+        for (const auto& [idx, col] : trackTakesByIndex)
+        {
+            const auto lowerBase = col.baseTrackName.trim().toLowerCase();
+            const auto lowerDisp = col.displayTrackName.trim().toLowerCase();
+            if (lowerBase.isNotEmpty()
+                && (lowerBase.contains(lowerNeedle) || lowerNeedle.contains(lowerBase)
+                    || (lowerNeedleNoBrackets.isNotEmpty() && (lowerBase.contains(lowerNeedleNoBrackets) || lowerNeedleNoBrackets.contains(lowerBase)))))
+                return idx;
+            if (lowerDisp.isNotEmpty()
+                && (lowerDisp.contains(lowerNeedle) || lowerNeedle.contains(lowerDisp)
+                    || (lowerNeedleNoBrackets.isNotEmpty() && (lowerDisp.contains(lowerNeedleNoBrackets) || lowerNeedleNoBrackets.contains(lowerDisp)))))
+                return idx;
+        }
+
+        return -1;
+    }
+
+    juce::String ProjectState::buildTakesJsonFromProject() const
+    {
+        juce::DynamicObject::Ptr rootObj = new juce::DynamicObject();
+        juce::DynamicObject::Ptr tracksObj = new juce::DynamicObject();
+
+        for (const auto& [idx, col] : trackTakesByIndex)
+        {
+            if (col.takes.size() <= 1)
+                continue;
+
+            juce::String trackKey = col.baseTrackName.trim();
+            if (trackKey.isEmpty())
+                trackKey = col.displayTrackName.trim();
+            if (trackKey.isEmpty())
+                trackKey = "Track " + juce::String(idx + 1);
+
+            juce::Array<juce::var> takesArr;
+            for (const auto& take : col.takes)
+            {
+                juce::DynamicObject::Ptr takeObj = new juce::DynamicObject();
+                const int num = take.takeNumber > 0 ? take.takeNumber : (takesArr.size() + 1);
+                takeObj->setProperty("take_id", juce::String(num));
+                takeObj->setProperty("track", trackKey);
+                takeObj->setProperty("variation_type", "combined");
+                takeObj->setProperty("seed", 0);
+                takeObj->setProperty("midi_path", juce::String());
+                takeObj->setProperty("is_active", take.takeNumber == col.activeTakeNumber);
+                takesArr.add(juce::var(takeObj.get()));
+            }
+
+            tracksObj->setProperty(trackKey, takesArr);
+        }
+
+        rootObj->setProperty("tracks", juce::var(tracksObj.get()));
+        return juce::JSON::toString(juce::var(rootObj.get()), true);
+    }
+
     void ProjectState::importMidiFile(const juce::File& midiFile)
     {
         juce::MidiFile midi;
@@ -1604,14 +2026,31 @@ namespace Project
                 }
             }
 
-            juce::ValueTree newNotes(IDs::NOTES);
-            int totalNotesAdded = 0;
-            
-            // Use MidiMessageSequence to pair notes.  Import only note-bearing
-            // musical tracks into Arrange: backend MIDI meta/tempo tracks are
-            // still kept in the playback MIDI file, but they are not editable
-            // lanes and should not consume UI real estate.
-            int displayTrackIndex = 0;
+            struct ParsedMidiTrack
+            {
+                int sourceTrackIndex = -1;
+                juce::String rawTrackName;
+                juce::String baseName;
+                bool isTakeTrack = false;
+                int takeNumber = 0;
+                int firstProgram = -1;
+                int firstMidiChannel = -1;
+                bool isDrumChannel = false;
+                std::vector<TakeNoteData> notes;
+            };
+
+            struct ImportTrackGroup
+            {
+                bool isMultiTakeGroup = false;
+                juce::String baseName;
+                std::vector<ParsedMidiTrack> entries;
+            };
+
+            std::vector<ImportTrackGroup> groups;
+            std::map<juce::String, size_t> takeGroupIndexByLowerBase;
+
+            // Pass 1: Parse note-bearing musical tracks and group sibling "<BaseName>_Take_<N>"
+            // tracks into ONE collapsed instrument track per base instrument.
             for (int t = 0; t < midi.getNumTracks(); ++t)
             {
                 const auto* track = midi.getTrack(t);
@@ -1635,66 +2074,198 @@ namespace Project
                     }
                 }
 
-                int firstProgram = -1;
-                int firstMidiChannel = -1;
-                int trackNoteCount = 0;
-                bool isDrumChannel = false;
+                ParsedMidiTrack parsed;
+                parsed.sourceTrackIndex = t;
+                parsed.rawTrackName = trackName;
+
                 for (int i = 0; i < seq.getNumEvents(); ++i)
                 {
                     auto* ev = seq.getEventPointer(i);
-                    if (firstProgram < 0 && ev->message.isProgramChange())
-                        firstProgram = ev->message.getProgramChangeNumber();
+                    if (parsed.firstProgram < 0 && ev->message.isProgramChange())
+                        parsed.firstProgram = ev->message.getProgramChangeNumber();
                     if (ev->message.isNoteOn())
                     {
-                        ++trackNoteCount;
-                        if (firstMidiChannel < 0)
-                            firstMidiChannel = juce::jlimit(0, 15, ev->message.getChannel() - 1);
+                        if (parsed.firstMidiChannel < 0)
+                            parsed.firstMidiChannel = juce::jlimit(0, 15, ev->message.getChannel() - 1);
                         if (ev->message.getChannel() == 10)
-                            isDrumChannel = true;
-                    }
-                }
+                            parsed.isDrumChannel = true;
 
-                if (trackNoteCount <= 0)
-                    continue;
-
-                const auto identity = parseImportedTrackIdentity(trackName, firstProgram, isDrumChannel);
-
-                // Store note-bearing track names/program identity in the off-tree MIXER node.
-                juce::ValueTree trackNode(IDs::TRACK);
-                trackNode.setProperty(IDs::index, displayTrackIndex, nullptr);
-                ensureTrackDefaults(trackNode);
-                trackNode.setProperty(IDs::name, identity.displayTrackName, nullptr);
-                trackNode.setProperty(IDs::midiSourceTrackIndex, t, nullptr);
-                if (firstMidiChannel >= 0)
-                    trackNode.setProperty(IDs::midiChannel, firstMidiChannel, nullptr);
-                if (firstProgram >= 0)
-                    trackNode.setProperty(IDs::midiProgram, firstProgram, nullptr);
-                if (identity.instrumentDisplayName.isNotEmpty())
-                    trackNode.setProperty(IDs::midiInstrumentName, identity.instrumentDisplayName, nullptr);
-                if (identity.instrumentId.isNotEmpty())
-                    trackNode.setProperty(IDs::instrumentId, identity.instrumentId, nullptr);
-                newMixer.addChild(trackNode, -1, nullptr);
-
-                for (int i = 0; i < seq.getNumEvents(); ++i)
-                {
-                    auto* ev = seq.getEventPointer(i);
-                    if (ev->message.isNoteOn())
-                    {
                         double start = ev->message.getTimeStamp() / ticksPerBeat;
                         double length = 0.25; // Default
-                        
                         if (auto* noteOff = ev->noteOffObject)
                             length = (noteOff->message.getTimeStamp() - ev->message.getTimeStamp()) / ticksPerBeat;
 
+                        TakeNoteData nd;
+                        nd.noteNumber = ev->message.getNoteNumber();
+                        nd.startBeats = start;
+                        nd.lengthBeats = juce::jmax(0.0, length);
+                        nd.velocity = ev->message.getVelocity();
+                        parsed.notes.push_back(nd);
+                    }
+                }
+
+                if (parsed.notes.empty())
+                    continue;
+
+                juce::String parsedBaseName;
+                int parsedTakeNumber = 0;
+                if (parseTakeTrackSuffix(trackName, parsedBaseName, parsedTakeNumber))
+                {
+                    parsed.isTakeTrack = true;
+                    parsed.baseName = parsedBaseName;
+                    parsed.takeNumber = parsedTakeNumber;
+
+                    const juce::String lowerBaseKey = parsedBaseName.toLowerCase();
+                    auto existingIt = takeGroupIndexByLowerBase.find(lowerBaseKey);
+                    if (existingIt != takeGroupIndexByLowerBase.end())
+                    {
+                        groups[existingIt->second].entries.push_back(std::move(parsed));
+                    }
+                    else
+                    {
+                        ImportTrackGroup grp;
+                        grp.isMultiTakeGroup = true;
+                        grp.baseName = parsedBaseName;
+                        grp.entries.push_back(std::move(parsed));
+                        takeGroupIndexByLowerBase[lowerBaseKey] = groups.size();
+                        groups.push_back(std::move(grp));
+                    }
+                }
+                else
+                {
+                    ImportTrackGroup grp;
+                    grp.isMultiTakeGroup = false;
+                    grp.baseName = trackName;
+                    grp.entries.push_back(std::move(parsed));
+                    groups.push_back(std::move(grp));
+                }
+            }
+
+            // Pass 2: Build clean 1-track-per-instrument MIXER, active NOTES, and take storage
+            juce::ValueTree newNotes(IDs::NOTES);
+            std::map<int, TrackTakeCollection> newTrackTakesByIndex;
+            int totalNotesAdded = 0;
+            int displayTrackIndex = 0;
+            int collapsedTakeTrackCount = 0;
+
+            for (auto& grp : groups)
+            {
+                if (grp.entries.empty())
+                    continue;
+
+                if (!grp.isMultiTakeGroup)
+                {
+                    // Single-take track: 100% identical to legacy import behavior
+                    const auto& src = grp.entries.front();
+                    const auto identity = parseImportedTrackIdentity(src.rawTrackName, src.firstProgram, src.isDrumChannel);
+
+                    juce::ValueTree trackNode(IDs::TRACK);
+                    trackNode.setProperty(IDs::index, displayTrackIndex, nullptr);
+                    ensureTrackDefaults(trackNode);
+                    trackNode.setProperty(IDs::name, identity.displayTrackName, nullptr);
+                    trackNode.setProperty(IDs::midiSourceTrackIndex, src.sourceTrackIndex, nullptr);
+                    if (src.firstMidiChannel >= 0)
+                        trackNode.setProperty(IDs::midiChannel, src.firstMidiChannel, nullptr);
+                    if (src.firstProgram >= 0)
+                        trackNode.setProperty(IDs::midiProgram, src.firstProgram, nullptr);
+                    if (identity.instrumentDisplayName.isNotEmpty())
+                        trackNode.setProperty(IDs::midiInstrumentName, identity.instrumentDisplayName, nullptr);
+                    if (identity.instrumentId.isNotEmpty())
+                        trackNode.setProperty(IDs::instrumentId, identity.instrumentId, nullptr);
+                    newMixer.addChild(trackNode, -1, nullptr);
+
+                    for (const auto& nd : src.notes)
+                    {
                         juce::ValueTree note(IDs::NOTE);
-                        note.setProperty(IDs::noteNumber, ev->message.getNoteNumber(), nullptr);
-                        note.setProperty(IDs::start, start, nullptr);
-                        note.setProperty(IDs::length, length, nullptr);
-                        note.setProperty(IDs::velocity, ev->message.getVelocity(), nullptr);
+                        note.setProperty(IDs::noteNumber, nd.noteNumber, nullptr);
+                        note.setProperty(IDs::start, nd.startBeats, nullptr);
+                        note.setProperty(IDs::length, nd.lengthBeats, nullptr);
+                        note.setProperty(IDs::velocity, nd.velocity, nullptr);
                         note.setProperty(IDs::channel, displayTrackIndex, nullptr);
                         newNotes.addChild(note, -1, nullptr);
                         totalNotesAdded++;
                     }
+                }
+                else
+                {
+                    // Multi-take sibling group: sort takes 1..N, load Take 1 as initial active notes
+                    std::stable_sort(grp.entries.begin(), grp.entries.end(),
+                        [](const ParsedMidiTrack& a, const ParsedMidiTrack& b) {
+                            return a.takeNumber < b.takeNumber;
+                        });
+
+                    // Deduplicate any duplicate takeNumber while keeping ascending order
+                    std::vector<ParsedMidiTrack> uniqueTakes;
+                    uniqueTakes.reserve(grp.entries.size());
+                    for (auto& entry : grp.entries)
+                    {
+                        if (!uniqueTakes.empty() && uniqueTakes.back().takeNumber == entry.takeNumber)
+                            uniqueTakes.back() = std::move(entry);
+                        else
+                            uniqueTakes.push_back(std::move(entry));
+                    }
+
+                    const ParsedMidiTrack* initialTake = &uniqueTakes.front();
+                    for (const auto& tk : uniqueTakes)
+                    {
+                        if (tk.takeNumber == 1)
+                        {
+                            initialTake = &tk;
+                            break;
+                        }
+                    }
+
+                    const auto identity = parseImportedTrackIdentity(
+                        grp.baseName, initialTake->firstProgram, initialTake->isDrumChannel);
+
+                    juce::ValueTree trackNode(IDs::TRACK);
+                    trackNode.setProperty(IDs::index, displayTrackIndex, nullptr);
+                    ensureTrackDefaults(trackNode);
+                    trackNode.setProperty(IDs::name, identity.displayTrackName, nullptr);
+                    trackNode.setProperty(IDs::midiSourceTrackIndex, initialTake->sourceTrackIndex, nullptr);
+                    trackNode.setProperty(IDs::activeTakeNumber, initialTake->takeNumber, nullptr);
+                    if (initialTake->firstMidiChannel >= 0)
+                        trackNode.setProperty(IDs::midiChannel, initialTake->firstMidiChannel, nullptr);
+                    if (initialTake->firstProgram >= 0)
+                        trackNode.setProperty(IDs::midiProgram, initialTake->firstProgram, nullptr);
+                    if (identity.instrumentDisplayName.isNotEmpty())
+                        trackNode.setProperty(IDs::midiInstrumentName, identity.instrumentDisplayName, nullptr);
+                    if (identity.instrumentId.isNotEmpty())
+                        trackNode.setProperty(IDs::instrumentId, identity.instrumentId, nullptr);
+                    newMixer.addChild(trackNode, -1, nullptr);
+
+                    for (const auto& nd : initialTake->notes)
+                    {
+                        juce::ValueTree note(IDs::NOTE);
+                        note.setProperty(IDs::noteNumber, nd.noteNumber, nullptr);
+                        note.setProperty(IDs::start, nd.startBeats, nullptr);
+                        note.setProperty(IDs::length, nd.lengthBeats, nullptr);
+                        note.setProperty(IDs::velocity, nd.velocity, nullptr);
+                        note.setProperty(IDs::channel, displayTrackIndex, nullptr);
+                        newNotes.addChild(note, -1, nullptr);
+                        totalNotesAdded++;
+                    }
+
+                    TrackTakeCollection collection;
+                    collection.baseTrackName = grp.baseName;
+                    collection.displayTrackName = identity.displayTrackName;
+                    collection.activeTakeNumber = initialTake->takeNumber;
+                    collection.takes.reserve(uniqueTakes.size());
+                    for (auto& tk : uniqueTakes)
+                    {
+                        TrackTakeData td;
+                        td.takeNumber = tk.takeNumber;
+                        td.takeId = "take_" + juce::String(tk.takeNumber).paddedLeft('0', 3);
+                        td.originalTrackName = tk.rawTrackName;
+                        td.notes = std::move(tk.notes);
+                        td.rating = 0;
+                        td.midiSourceTrackIndex = tk.sourceTrackIndex;
+                        td.midiChannel = tk.firstMidiChannel;
+                        td.midiProgram = tk.firstProgram;
+                        collection.takes.push_back(std::move(td));
+                    }
+                    newTrackTakesByIndex[displayTrackIndex] = std::move(collection);
+                    ++collapsedTakeTrackCount;
                 }
 
                 ++displayTrackIndex;
@@ -1707,6 +2278,9 @@ namespace Project
                 ensureTrackDefaults(audioTrack);
                 newMixer.addChild(audioTrack, -1, nullptr);
             }
+
+            // Publish new take map BEFORE swapping MIXER/NOTES so ValueTree listeners see updated takes immediately
+            trackTakesByIndex = std::move(newTrackTakesByIndex);
 
             // Atomically swap MIXER first (so tracks are present when NOTES arrives), then NOTES.
             const int mixerIdx = oldMixer.isValid() ? projectTree.indexOf(oldMixer) : -1;
@@ -1724,8 +2298,10 @@ namespace Project
             isDirty = false;
             
             // Store stats for debug display
-            lastImportStats = "Imported " + juce::String(totalNotesAdded) + " notes from " + 
+            lastImportStats = "Imported " + juce::String(totalNotesAdded) + " notes from " +
                              juce::String(displayTrackIndex) + " musical tracks";
+            if (collapsedTakeTrackCount > 0)
+                lastImportStats += " (" + juce::String(collapsedTakeTrackCount) + " multi-take tracks collapsed)";
         }
         else
         {
@@ -1733,7 +2309,7 @@ namespace Project
         }
     }
 
-    juce::MidiFile ProjectState::exportToMidiFile()
+    juce::MidiFile ProjectState::exportToMidiFile() const
     {
         juce::MidiFile midi;
         midi.setTicksPerQuarterNote(960);
@@ -1754,7 +2330,7 @@ namespace Project
         // Map compact project trackIndex -> actual 0-based MIDI channel (e.g. Drums stay on Ch 10 = 9)
         // and emit initial GM program changes so SF2 presets stay intact across note edits.
         std::map<int, int> trackToMidiChannel;
-        auto mixerNode = getMixerNode();
+        auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
         if (mixerNode.isValid())
         {
             for (const auto& child : mixerNode)
@@ -1805,6 +2381,183 @@ namespace Project
         seq.sort();
         midi.addTrack(seq);
         
+        return midi;
+    }
+
+    juce::MidiFile ProjectState::exportCompedMidiFile() const
+    {
+        if (trackTakesByIndex.empty())
+            return exportToMidiFile();
+
+        juce::MidiFile midi;
+        midi.setTicksPerQuarterNote(960);
+
+        // Track 0: tempo meta track
+        double exportBpm = 120.0;
+        if (auto genNode = projectTree.getChildWithName(IDs::GENERATION); genNode.isValid() && genNode.hasProperty(IDs::bpm))
+        {
+            const double storedBpm = (double)genNode.getProperty(IDs::bpm);
+            if (storedBpm > 20.0 && storedBpm <= 320.0)
+                exportBpm = storedBpm;
+        }
+        const int microsecondsPerQuarterNote = juce::jmax(1, (int)std::round(60000000.0 / exportBpm));
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(microsecondsPerQuarterNote), 0.0);
+        midi.addTrack(tempoSeq);
+
+        // Bucket active NOTES by track index
+        std::map<int, std::vector<TakeNoteData>> notesByTrack;
+        auto notesNode = projectTree.getChildWithName(IDs::NOTES);
+        if (notesNode.isValid())
+        {
+            for (const auto& note : notesNode)
+            {
+                if (!note.hasType(IDs::NOTE))
+                    continue;
+                TakeNoteData nd;
+                nd.noteNumber = (int)note.getProperty(IDs::noteNumber);
+                nd.startBeats = (double)note.getProperty(IDs::start);
+                nd.lengthBeats = juce::jmax(0.0, (double)note.getProperty(IDs::length));
+                nd.velocity = (int)note.getProperty(IDs::velocity);
+                const int trackIndex = (int)note.getProperty(IDs::channel);
+                notesByTrack[trackIndex].push_back(nd);
+            }
+        }
+
+        // Collect MIDI tracks from MIXER ordered by track index
+        std::vector<juce::ValueTree> midiTracks;
+        auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
+        if (mixerNode.isValid())
+        {
+            for (const auto& child : mixerNode)
+            {
+                if (child.hasType(IDs::TRACK) && !isAudioTrack(child))
+                    midiTracks.push_back(child);
+            }
+        }
+        std::stable_sort(midiTracks.begin(), midiTracks.end(),
+            [](const juce::ValueTree& a, const juce::ValueTree& b) {
+                return (int)a.getProperty(IDs::index, 0) < (int)b.getProperty(IDs::index, 0);
+            });
+
+        // Emit ONE clean named MIDI track per instrument (active comped notes only, never _Take_N duplicates)
+        for (const auto& trackNode : midiTracks)
+        {
+            const int idx = (int)trackNode.getProperty(IDs::index, -1);
+            if (idx < 0)
+                continue;
+
+            auto notesIt = notesByTrack.find(idx);
+            if (notesIt == notesByTrack.end() || notesIt->second.empty())
+                continue;
+
+            const int midiCh0 = trackNode.hasProperty(IDs::midiChannel)
+                ? juce::jlimit(0, 15, (int)trackNode.getProperty(IDs::midiChannel))
+                : juce::jlimit(0, 15, idx);
+            const int ch = juce::jlimit(1, 16, midiCh0 + 1);
+
+            juce::String cleanName = trackNode.getProperty(IDs::name).toString().trim();
+            juce::String strippedBase;
+            int ignoredTake = 0;
+            if (parseTakeTrackSuffix(cleanName, strippedBase, ignoredTake))
+                cleanName = strippedBase;
+            if (cleanName.isEmpty())
+                cleanName = "Track " + juce::String(idx + 1);
+
+            juce::MidiMessageSequence trackSeq;
+            trackSeq.addEvent(juce::MidiMessage::textMetaEvent(3, cleanName), 0.0);
+            if (trackNode.hasProperty(IDs::midiProgram))
+            {
+                const int prog = juce::jlimit(0, 127, (int)trackNode.getProperty(IDs::midiProgram));
+                trackSeq.addEvent(juce::MidiMessage::programChange(ch, prog), 0.0);
+            }
+
+            for (const auto& nd : notesIt->second)
+            {
+                const int startTicks = (int)(nd.startBeats * 960.0);
+                const int endTicks = (int)((nd.startBeats + nd.lengthBeats) * 960.0);
+                trackSeq.addEvent(juce::MidiMessage::noteOn(ch, nd.noteNumber, (juce::uint8)nd.velocity), startTicks);
+                trackSeq.addEvent(juce::MidiMessage::noteOff(ch, nd.noteNumber), endTicks);
+            }
+
+            trackSeq.sort();
+            midi.addTrack(trackSeq);
+        }
+
+        return midi;
+    }
+
+    juce::MidiFile ProjectState::exportSingleTakeMidiFile(int trackIndex, int oneBasedTakeNumber) const
+    {
+        juce::MidiFile midi;
+        auto it = trackTakesByIndex.find(trackIndex);
+        if (it == trackTakesByIndex.end() || it->second.takes.empty())
+            return midi;
+
+        const auto& collection = it->second;
+        const TrackTakeData* targetTake = nullptr;
+        for (const auto& take : collection.takes)
+        {
+            if (take.takeNumber == oneBasedTakeNumber)
+            {
+                targetTake = &take;
+                break;
+            }
+        }
+        if (targetTake == nullptr)
+            return midi;
+
+        midi.setTicksPerQuarterNote(960);
+
+        // Track 0: native song tempo meta track
+        double exportBpm = 120.0;
+        if (auto genNode = projectTree.getChildWithName(IDs::GENERATION); genNode.isValid() && genNode.hasProperty(IDs::bpm))
+        {
+            const double storedBpm = (double)genNode.getProperty(IDs::bpm);
+            if (storedBpm > 20.0 && storedBpm <= 320.0)
+                exportBpm = storedBpm;
+        }
+        const int microsecondsPerQuarterNote = juce::jmax(1, (int)std::round(60000000.0 / exportBpm));
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(microsecondsPerQuarterNote), 0.0);
+        midi.addTrack(tempoSeq);
+
+        // Resolve MIDI channel & program from targetTake with fallback to MIXER track node
+        auto trackNode = findTrackNode(trackIndex);
+        int midiCh0 = targetTake->midiChannel;
+        if (midiCh0 < 0 && trackNode.isValid() && trackNode.hasProperty(IDs::midiChannel))
+            midiCh0 = (int)trackNode.getProperty(IDs::midiChannel);
+        if (midiCh0 < 0)
+            midiCh0 = trackIndex;
+        const int ch = juce::jlimit(1, 16, juce::jlimit(0, 15, midiCh0) + 1);
+
+        int midiProg = targetTake->midiProgram;
+        if (midiProg < 0 && trackNode.isValid() && trackNode.hasProperty(IDs::midiProgram))
+            midiProg = (int)trackNode.getProperty(IDs::midiProgram);
+
+        juce::String cleanName = collection.displayTrackName.trim();
+        if (cleanName.isEmpty())
+            cleanName = collection.baseTrackName.trim();
+        if (cleanName.isEmpty())
+            cleanName = "Track " + juce::String(trackIndex + 1);
+
+        juce::MidiMessageSequence trackSeq;
+        trackSeq.addEvent(juce::MidiMessage::textMetaEvent(3, cleanName), 0.0);
+        if (midiProg >= 0)
+            trackSeq.addEvent(juce::MidiMessage::programChange(ch, juce::jlimit(0, 127, midiProg)), 0.0);
+
+        for (const auto& nd : targetTake->notes)
+        {
+            const int startTicks = juce::jmax(0, (int)std::round(nd.startBeats * 960.0));
+            const int endTicks = juce::jmax(startTicks + 1, (int)std::round((nd.startBeats + nd.lengthBeats) * 960.0));
+            const auto vel = (juce::uint8)juce::jlimit(1, 127, nd.velocity);
+            trackSeq.addEvent(juce::MidiMessage::noteOn(ch, juce::jlimit(0, 127, nd.noteNumber), vel), startTicks);
+            trackSeq.addEvent(juce::MidiMessage::noteOff(ch, juce::jlimit(0, 127, nd.noteNumber)), endTicks);
+        }
+
+        trackSeq.sort();
+        trackSeq.updateMatchedPairs();
+        midi.addTrack(trackSeq);
         return midi;
     }
 
