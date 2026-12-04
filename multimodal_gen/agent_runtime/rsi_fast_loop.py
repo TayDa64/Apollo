@@ -41,9 +41,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Set, Tuple, Union
 
-from apollo_colab_kit.schemas.genre_pack import GenrePackV1
+from apollo_colab_kit.schemas.genre_pack import GenreArchetypeV1, GenrePackV1
 from apollo_colab_kit.schemas.rsi_records import DiagnosticFaultV1, VerifierDiagnosticV1
 from apollo_colab_kit.schemas.score_plan import ScorePlanV1
+from apollo_colab_kit.verifiers.instrument_roles import (
+    INSTRUMENT_TO_ROLE,
+    MANDATORY_EQUIVALENTS,
+    find_unsatisfied_mandatory,
+    normalize_track_role,
+    resolve_plan_archetype,
+)
 from apollo_colab_kit.verifiers.rewards import evaluate_with_diagnostics
 
 from ..genre_pack_adapter import (
@@ -97,75 +104,9 @@ _KEY_TO_PC: Dict[str, int] = {
     "Cb": 11,
 }
 
-# Synced with apollo_colab_kit.verifiers.genre_rules._MANDATORY_EQUIVALENTS
-_MANDATORY_EQUIVALENTS: Dict[str, Tuple[str, ...]] = {
-    "kick": ("kick", "bass_drum", "drums", "drum_kit", "acoustic_drums", "kit", "trap_kit", "rock_kit"),
-    "snare": ("snare", "rim", "clap", "drums", "drum_kit", "acoustic_drums", "kit", "trap_kit", "rock_kit"),
-    "hihat": ("hihat", "hi_hat", "hihat_open", "ride", "drums", "drum_kit", "acoustic_drums", "kit"),
-    "shaker": ("shaker", "perc", "percussion", "amapiano_shaker"),
-    "kebero": ("kebero", "kebero_6_8", "kebero_groove", "kebero_drums"),
-    "808": ("808", "808_clean", "sub_808", "808_bass", "808_sub"),
-    "log_drum": ("log_drum", "logdrum", "amapiano_log_drum", "log_drum_weave"),
-    "bass": (
-        "bass",
-        "synth_bass",
-        "electric_bass",
-        "upright_bass",
-        "contrabass",
-        "moog_bass",
-        "funk_bass",
-        "sub_bass",
-        "begena",
-    ),
-    "synth_bass": ("synth_bass", "bass", "moog_bass", "funk_bass", "sub_bass", "clean_sine_bass"),
-    "whine_lead": ("whine_lead", "synth_lead", "talkbox", "portamento_whine_lead", "gfunk_lead", "lead"),
-    "rhodes": ("rhodes", "electric_piano", "epiano", "wurlitzer"),
-    "piano": ("piano", "rhodes", "electric_piano", "keys", "grand_piano", "upright_piano"),
-    "organ": ("organ", "farfisa", "hammond", "rhodes", "keys"),
-    "guitar": ("guitar", "electric_guitar", "acoustic_guitar", "distorted_guitar", "clean_guitar", "rhythm_guitar"),
-    "sax": ("sax", "saxophone", "tenor_sax", "alto_sax", "horn", "brass"),
-    "strings": ("strings", "violin", "cello", "viola", "string_ensemble"),
-    "pad": ("pad", "synth_pad", "warm_pad", "ambient_pad", "choir"),
-    "krar": ("krar",),
-    "masenqo": ("masenqo", "masinko"),
-    "washint": ("washint", "flute"),
-}
-
-_INSTRUMENT_TO_ROLE: Dict[str, str] = {
-    "kick": "drums",
-    "snare": "drums",
-    "hihat": "drums",
-    "shaker": "drums",
-    "kebero": "drums",
-    "drums": "drums",
-    "drum_kit": "drums",
-    "acoustic_drums": "drums",
-    "808": "bass",
-    "808_clean": "bass",
-    "bass": "bass",
-    "synth_bass": "bass",
-    "electric_bass": "bass",
-    "upright_bass": "bass",
-    "contrabass": "bass",
-    "log_drum": "bass",
-    "rhodes": "keys",
-    "piano": "keys",
-    "electric_piano": "keys",
-    "organ": "keys",
-    "guitar": "keys",
-    "electric_guitar": "keys",
-    "acoustic_guitar": "keys",
-    "whine_lead": "lead",
-    "synth_lead": "lead",
-    "talkbox": "lead",
-    "sax": "lead",
-    "krar": "lead",
-    "washint": "lead",
-    "masenqo": "lead",
-    "strings": "strings",
-    "pad": "pad",
-    "warm_pad": "pad",
-}
+# Single-SSOT instrument-role tables imported from apollo_colab_kit.verifiers.instrument_roles
+_MANDATORY_EQUIVALENTS = MANDATORY_EQUIVALENTS
+_INSTRUMENT_TO_ROLE = INSTRUMENT_TO_ROLE
 
 _ROLE_DEFAULT_INSTRUMENT: Dict[str, str] = {
     "drums": "drums",
@@ -420,6 +361,21 @@ def should_accept_repair(
         )
 
     if delta <= float(min_reward_epsilon):
+        # Pareto tie-break: when both before and after remain capped by failing the
+        # overall hard gate, accept if strictly more individual hard gates pass with
+        # zero regressions (enables multi-fault repair without relaxing the 0.25 cap).
+        if not g_before and not g_after:
+            passing_before = sum(1 for v in before.hard_gates.values() if bool(v))
+            passing_after = sum(1 for v in after.hard_gates.values() if bool(v))
+            if passing_after > passing_before:
+                return MonotonicDecision(
+                    accepted=True,
+                    reason="hard_gate_count_improved",
+                    reward_delta=delta,
+                    hard_gate_before=g_before,
+                    hard_gate_after=g_after,
+                    regressed_gates=[],
+                )
         return MonotonicDecision(
             accepted=False,
             reason="reward_did_not_strictly_improve",
@@ -648,29 +604,7 @@ def _merge_wasm_result_into_diagnostic(
 
 
 def _normalize_role(raw_role: str) -> str:
-    r = (raw_role or "").strip().lower()
-    if r in _VALID_TRACK_ROLES:
-        return r
-    if r in ("chords", "piano", "organ", "rhodes", "guitar"):
-        return "keys"
-    if r in ("melody", "solo", "brass", "horn", "sax"):
-        return "lead"
-    if r in ("perc", "percussion", "kit", "drum"):
-        return "drums"
-    if r in ("sub", "808"):
-        return "bass"
-    return "keys"
-
-
-def _instrument_satisfies_mandatory(inst: str, mandatory: str) -> bool:
-    i_low = inst.strip().lower()
-    m_low = mandatory.strip().lower()
-    if not i_low or not m_low:
-        return False
-    if i_low == m_low or m_low in i_low:
-        return True
-    equivalents = _MANDATORY_EQUIVALENTS.get(m_low, (m_low,))
-    return any(eq == i_low or eq in i_low for eq in equivalents)
+    return normalize_track_role(raw_role)
 
 
 def _roman_to_chord_symbol(roman: str, key: str, mode: str) -> str:
@@ -739,7 +673,7 @@ def _build_genre_chord_map(
     return chord_map
 
 
-def _build_dynamic_tension_curve(
+def build_dynamic_tension_curve(
     sections: Sequence[Mapping[str, Any]],
     *,
     min_std: float = 0.08,
@@ -780,6 +714,9 @@ def _build_dynamic_tension_curve(
             shaped.append(round(max(0.08, min(0.95, val)), 3))
         curve = shaped
     return curve
+
+
+_build_dynamic_tension_curve = build_dynamic_tension_curve
 
 
 def _ensure_valid_sections(
@@ -858,6 +795,7 @@ def repair_score_plan_from_diagnostic(
     diagnostic: VerifierDiagnosticV1,
     *,
     genre_pack: Optional[GenrePackV1] = None,
+    archetype: Optional[GenreArchetypeV1] = None,
     locked_overrides: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """Deterministically patch a ``ScorePlanV1`` dict based on ``VerifierDiagnosticV1`` faults.
@@ -1070,10 +1008,10 @@ def repair_score_plan_from_diagnostic(
             tr["instrument"] = _ROLE_DEFAULT_INSTRUMENT.get(role, "piano")
         cleaned_tracks.append(tr)
 
-    # 6. Add missing mandatory roles & mandatory instruments from GenrePackV1
+    # 6. Add missing mandatory roles & mandatory instruments from GenrePackV1 (SSOT)
     if pack is not None:
+        eff_arch = archetype or resolve_plan_archetype(patched, pack)
         present_roles = {str(t.get("role") or "").lower() for t in cleaned_tracks}
-        present_insts = [str(t.get("instrument") or "").lower() for t in cleaned_tracks]
 
         def _make_track_for(role: str, instrument: str) -> Dict[str, Any]:
             norm_role = _normalize_role(role)
@@ -1101,25 +1039,45 @@ def repair_score_plan_from_diagnostic(
                 track["density"] = 0.65
             return track
 
-        for mand_inst in pack.roles.mandatory_instruments:
-            m_low = mand_inst.strip().lower()
-            if not m_low or m_low in forbidden_tokens:
-                continue
-            if any(_instrument_satisfies_mandatory(existing, m_low) for existing in present_insts):
-                continue
-            role_for_inst = _INSTRUMENT_TO_ROLE.get(m_low, "keys")
-            # For drum sub-elements (kick/snare/hihat), a single drums track satisfies them unless specific percussion (shaker/kebero)
-            inst_to_add = (
-                pack.roles.role_specs["drums"].default_instrument
-                if (m_low in ("kick", "snare", "hihat") and "drums" in pack.roles.role_specs)
-                else m_low
+        # Iteratively resolve unsatisfied mandatory slots using the exact same SSOT
+        # resolver as genre_rules.py (re-checking after each repair so a single drum
+        # kit swap/add satisfies kick+snare+hihat without duplicating tracks).
+        max_slot_passes = max(1, len(pack.roles.mandatory_instruments) + 1)
+        for _ in range(max_slot_passes):
+            unsatisfied = find_unsatisfied_mandatory(
+                pack,
+                tracks=cleaned_tracks,
+                archetype=eff_arch,
             )
+            if not unsatisfied:
+                break
+            req_tok, role_for_inst, suggested_inst = unsatisfied[0]
+            norm_role = _normalize_role(role_for_inst)
+            inst_to_add = suggested_inst
             if inst_to_add.lower() in forbidden_tokens:
-                inst_to_add = m_low
-            cleaned_tracks.append(_make_track_for(role_for_inst, inst_to_add))
-            present_roles.add(_normalize_role(role_for_inst))
-            present_insts.append(inst_to_add.lower())
-            notes.append(f"add_mandatory_instrument:{inst_to_add}")
+                inst_to_add = req_tok
+
+            # For drums, swap the existing drums track's instrument instead of appending
+            # a 2nd drums track (unless the missing slot is a distinct percussion layer
+            # like kebero/shaker and the existing drums track is a kit).
+            existing_drum = next(
+                (t for t in cleaned_tracks if _normalize_role(str(t.get("role") or "")) == "drums"),
+                None,
+            )
+            if (
+                norm_role == "drums"
+                and existing_drum is not None
+                and req_tok in ("kick", "snare", "hihat", "clap", "ride")
+            ):
+                old_inst = str(existing_drum.get("instrument") or "")
+                existing_drum["instrument"] = inst_to_add
+                notes.append(f"swap_mandatory_drum:{old_inst}->{inst_to_add}")
+                if old_inst.lower() == inst_to_add.lower():
+                    break
+            else:
+                cleaned_tracks.append(_make_track_for(norm_role, inst_to_add))
+                present_roles.add(norm_role)
+                notes.append(f"add_mandatory_instrument:{inst_to_add}")
 
         for mand_role in pack.roles.mandatory_roles:
             norm_role = _normalize_role(mand_role)
@@ -1131,7 +1089,6 @@ def repair_score_plan_from_diagnostic(
                 inst_name = _ROLE_DEFAULT_INSTRUMENT.get(norm_role, "piano")
             cleaned_tracks.append(_make_track_for(norm_role, inst_name))
             present_roles.add(norm_role)
-            present_insts.append(inst_name.lower())
             notes.append(f"add_mandatory_role:{norm_role}")
 
     # Guarantee non-degenerate track count (>= 2 unless solo genre)
@@ -1303,6 +1260,7 @@ class RsiFastLoopEngine:
         *,
         midi_path: Optional[Union[str, Path]] = None,
         genre_pack: Optional[GenrePackV1] = None,
+        archetype: Optional[GenreArchetypeV1] = None,
         plan_id: Optional[str] = None,
         sandbox_runner: Optional[SandboxRunnerFn] = None,
     ) -> Tuple[Dict[str, Any], VerifierDiagnosticV1, Optional[WasmVerifierResult]]:
@@ -1316,12 +1274,14 @@ class RsiFastLoopEngine:
             detected = detect_genre_from_prompt(str(plan_dict.get("prompt") or ""))
             if detected:
                 pack = resolve_pack(detected)
+        eff_arch = archetype or resolve_plan_archetype(plan_dict, pack)
 
         _score, diags = evaluate_with_diagnostics(
             plan_dict,
             midi_path=midi_path,
             genre=pack.id if pack is not None else plan_dict.get("genre"),
             genre_pack=pack,
+            archetype=eff_arch,
             plan_id=plan_id,
         )
         diag = diags[0]
@@ -1344,6 +1304,7 @@ class RsiFastLoopEngine:
         provider_id: str = "apollo_local",
         midi_path: Optional[Union[str, Path]] = None,
         genre_pack: Optional[GenrePackV1] = None,
+        archetype: Optional[GenreArchetypeV1] = None,
         locked_overrides: Optional[Mapping[str, Any]] = None,
         repair_callback: Optional[RepairCallbackFn] = None,
         usage_tracker: Any = None,
@@ -1360,6 +1321,7 @@ class RsiFastLoopEngine:
             provider_id: Provider identifier for usage budget checks.
             midi_path: Optional rendered MIDI path for Tier-A MIDI verification.
             genre_pack: Optional pre-resolved ``GenrePackV1``.
+            archetype: Optional pre-resolved ``GenreArchetypeV1``.
             locked_overrides: Explicit user UI overrides preserved during repair.
             repair_callback: Optional LLM/custom repair callable; falls back to
                 deterministic Pre-DAW ``repair_score_plan_from_diagnostic``.
@@ -1378,6 +1340,7 @@ class RsiFastLoopEngine:
                 cand,
                 midi_path=midi_path,
                 genre_pack=genre_pack,
+                archetype=archetype,
                 plan_id=plan_id,
                 sandbox_runner=sandbox_runner,
             )
@@ -1513,6 +1476,7 @@ class RsiFastLoopEngine:
                         best_plan,
                         best_diag,
                         genre_pack=genre_pack,
+                        archetype=archetype,
                         locked_overrides=locked_overrides,
                     )
                     pass_notes.extend(patch_notes)
@@ -1525,6 +1489,7 @@ class RsiFastLoopEngine:
                 repaired_candidate,
                 midi_path=midi_path,
                 genre_pack=genre_pack,
+                archetype=archetype,
                 plan_id=plan_id,
                 sandbox_runner=sandbox_runner,
             )
@@ -2507,6 +2472,7 @@ __all__ = [
     "SectionRegenerationPlan",
     "InDawRepairDispatch",
     "should_accept_repair",
+    "build_dynamic_tension_curve",
     "run_wasm_custom_verifier",
     "repair_score_plan_from_diagnostic",
     "RsiFastLoopEngine",

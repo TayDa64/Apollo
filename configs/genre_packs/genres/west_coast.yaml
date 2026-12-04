@@ -2,10 +2,11 @@ schema_version: genre_pack_v1
 id: west_coast
 version: "1.0.0"
 display_name: West Coast Hip-Hop
+abstract: true
 extends: base_hiphop
 family: hiphop
-aliases: ["westcoast", "la_hip_hop", "california_hip_hop"]
-description: Laid-back West Coast bounce with swung backbeat, clean synth/funk bass, and warm analog keys.
+aliases: []
+description: Abstract West Coast inheritance base (consolidated into user-facing G-Funk pack).
 rhythm:
   bpm_range: [86, 104]
   default_bpm: 94
@@ -68,13 +69,14 @@ roles:
   role_specs:
     drums:
       default_instrument: drums
+      allowed_instruments: ["drums", "g_funk_kit", "drum_kit", "acoustic_drums", "kick", "snare", "hihat", "clap", "rimshot", "cowbell"]
       midi_range: [35, 81]
       density_range: [0.35, 0.72]
       articulations: ["laid_back_snare", "swung_8th_hat"]
       pattern_hints: ["west_coast_bounce_kit", "boom_clap_pocket"]
     bass:
       default_instrument: synth_bass
-      allowed_instruments: ["synth_bass", "bass", "moog_bass"]
+      allowed_instruments: ["synth_bass", "bass", "moog_bass", "funk_bass", "clean_sine_bass"]
       midi_range: [28, 52]
       default_octave: 2
       density_range: [0.35, 0.72]

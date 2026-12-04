@@ -12,6 +12,8 @@ import json
 import math
 import random
 import re
+import tempfile
+import time
 import zlib
 from collections import Counter
 from datetime import datetime
@@ -238,6 +240,7 @@ def infer_song_context_from_midi(source_midi: str | Path) -> Dict[str, Any]:
     midi_path = Path(source_midi)
     ctx: Dict[str, Any] = {
         "source_midi": str(midi_path),
+        "audio": "",
         "prompt": "",
         "genre": "",
         "bpm": 0,
@@ -291,6 +294,9 @@ def infer_song_context_from_midi(source_midi: str | Path) -> Dict[str, Any]:
             ctx["sections"] = top_secs
         outputs = meta_entry.get("outputs")
         if isinstance(outputs, dict):
+            audio_val = str(outputs.get("audio") or "").strip()
+            if audio_val:
+                ctx["audio"] = audio_val
             if isinstance(outputs.get("instrument_patches"), list):
                 ctx["instrument_patches"] = outputs["instrument_patches"]
             if isinstance(outputs.get("instruments_used"), list):
@@ -348,6 +354,12 @@ def infer_song_context_from_midi(source_midi: str | Path) -> Dict[str, Any]:
             ctx["bpm"] = timing["bpm"]
     except Exception:
         pass
+
+    # 5. Sibling WAV fallback when metadata did not record an audio path
+    if not ctx["audio"]:
+        sibling_wav = midi_path.with_suffix(".wav")
+        if sibling_wav.exists() and sibling_wav.is_file():
+            ctx["audio"] = str(sibling_wav)
 
     return ctx
 
@@ -1510,6 +1522,543 @@ def _append_agent_performances(
         midi_file.tracks.append(_build_track_from_events(notes, controls))
 
 
+# =============================================================================
+# FAST WINDOW-SPLICED AUDIO RENDERING (SLICE 8 PILLAR C)
+# =============================================================================
+
+_DEFAULT_CROSSFADE_MS = 35.0
+
+
+def _resolve_source_wav_path(
+    src_midi_path: Path,
+    explicit_source_wav: Optional[str | Path],
+    inferred: Dict[str, Any],
+    options: Optional[Dict[str, Any]],
+) -> Optional[Path]:
+    """Locate the sibling or explicitly provided source WAV for windowed audio splicing."""
+    if explicit_source_wav is not None and str(explicit_source_wav).strip():
+        cand = Path(str(explicit_source_wav).strip())
+        return cand if (cand.exists() and cand.is_file()) else None
+
+    candidates: List[str] = []
+    if isinstance(options, dict):
+        for opt_key in ("source_wav", "source_audio", "source_wav_path"):
+            val = str(options.get(opt_key) or "").strip()
+            if val:
+                candidates.append(val)
+
+    sibling_wav = src_midi_path.with_suffix(".wav")
+    candidates.append(str(sibling_wav))
+
+    inferred_audio = str(inferred.get("audio") or "").strip()
+    if inferred_audio:
+        candidates.append(inferred_audio)
+
+    for raw_cand in candidates:
+        try:
+            cand_path = Path(raw_cand)
+            if cand_path.exists() and cand_path.is_file():
+                return cand_path
+        except Exception:
+            continue
+    return None
+
+
+def _build_padded_window_midi(
+    spliced_midi: mido.MidiFile,
+    start_bar: int,
+    end_bar: int,
+    total_song_bars: int,
+) -> Tuple[mido.MidiFile, int, int, int, int]:
+    """Build a self-contained padded MIDI window covering ``[pad_start_bar, pad_end_bar)``.
+
+    Injects active ``set_tempo``, ``time_signature``, ``key_signature``, bank select
+    (CC0/CC32), ``program_change``, ``control_change``, and ``pitchwheel`` state at
+    tick 0 so every instrument renders with exact matching tone, tempo, and meter,
+    shifts all window events by ``-pad_start_tick``, and cleanly terminates active
+    notes and sustain pedals at ``pad_end_tick``.
+
+    Returns:
+        ``(window_midi, pad_start_bar, pad_end_bar, pad_start_tick, pad_end_tick)``
+    """
+    timing = _inspect_midi_timing(spliced_midi)
+    tpb = int(timing["ticks_per_beat"])
+    ticks_per_bar = int(timing["ticks_per_bar"])
+    eff_total_bars = max(int(total_song_bars), int(timing["total_bars"]), int(end_bar))
+
+    pad_start_bar = max(0, int(start_bar) - 1)
+    pad_end_bar = min(eff_total_bars, int(end_bar) + 1)
+    pad_start_tick = pad_start_bar * ticks_per_bar
+    pad_end_tick = max(pad_start_tick + ticks_per_bar, pad_end_bar * ticks_per_bar)
+    window_ticks = max(1, pad_end_tick - pad_start_tick)
+
+    # 1. Gather active global meta state at pad_start_tick and any in-window meta changes
+    active_tempo: Optional[mido.MetaMessage] = None
+    active_tempo_tick = -1
+    active_ts: Optional[mido.MetaMessage] = None
+    active_ts_tick = -1
+    active_ks: Optional[mido.MetaMessage] = None
+    active_ks_tick = -1
+    window_global_meta: Dict[Tuple[int, str], mido.MetaMessage] = {}
+
+    for track in spliced_midi.tracks:
+        abs_tick = 0
+        for msg in track:
+            abs_tick += int(msg.time)
+            if not getattr(msg, "is_meta", False):
+                continue
+            mtype = msg.type
+            if mtype == "set_tempo":
+                if abs_tick <= pad_start_tick and abs_tick >= active_tempo_tick:
+                    active_tempo = msg.copy(time=0)
+                    active_tempo_tick = abs_tick
+                elif pad_start_tick < abs_tick < pad_end_tick:
+                    window_global_meta[(abs_tick - pad_start_tick, "set_tempo")] = msg.copy(time=0)
+            elif mtype == "time_signature":
+                if abs_tick <= pad_start_tick and abs_tick >= active_ts_tick:
+                    active_ts = msg.copy(time=0)
+                    active_ts_tick = abs_tick
+                elif pad_start_tick < abs_tick < pad_end_tick:
+                    window_global_meta[(abs_tick - pad_start_tick, "time_signature")] = msg.copy(time=0)
+            elif mtype == "key_signature":
+                if abs_tick <= pad_start_tick and abs_tick >= active_ks_tick:
+                    active_ks = msg.copy(time=0)
+                    active_ks_tick = abs_tick
+                elif pad_start_tick < abs_tick < pad_end_tick:
+                    window_global_meta[(abs_tick - pad_start_tick, "key_signature")] = msg.copy(time=0)
+
+    if active_tempo is None:
+        active_tempo = mido.MetaMessage("set_tempo", tempo=500000, time=0)
+    if active_ts is None:
+        active_ts = mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0)
+
+    window_midi = mido.MidiFile(type=spliced_midi.type, ticks_per_beat=tpb)
+    _GLOBAL_META_TYPES = {"set_tempo", "time_signature", "key_signature"}
+    _IGNORED_INIT_CCS = {120, 121, 123}
+
+    for tr_idx, track in enumerate(spliced_midi.tracks):
+        src_notes, src_controls = _extract_notes_and_controls(track)
+
+        track_name_msg: Optional[mido.Message | mido.MetaMessage] = None
+        bank_msb: Dict[int, mido.Message | mido.MetaMessage] = {}
+        bank_lsb: Dict[int, mido.Message | mido.MetaMessage] = {}
+        programs: Dict[int, mido.Message | mido.MetaMessage] = {}
+        ccs: Dict[Tuple[int, int], mido.Message | mido.MetaMessage] = {}
+        pitchwheels: Dict[int, mido.Message | mido.MetaMessage] = {}
+        sustain_channels: set[int] = set()
+        in_window_controls: List[Tuple[int, mido.Message | mido.MetaMessage]] = []
+
+        for tick, msg in src_controls:
+            mtype = getattr(msg, "type", "")
+            if mtype == "track_name":
+                if track_name_msg is None:
+                    track_name_msg = msg.copy(time=0)
+                continue
+            if mtype in _GLOBAL_META_TYPES or mtype == "end_of_track":
+                continue
+
+            if tick <= pad_start_tick:
+                if mtype == "program_change":
+                    programs[int(getattr(msg, "channel", 0))] = msg.copy(time=0)
+                elif mtype == "control_change":
+                    ch = int(getattr(msg, "channel", 0))
+                    cc_num = int(getattr(msg, "control", 0))
+                    if cc_num == 0:
+                        bank_msb[ch] = msg.copy(time=0)
+                    elif cc_num == 32:
+                        bank_lsb[ch] = msg.copy(time=0)
+                    elif cc_num not in _IGNORED_INIT_CCS:
+                        ccs[(ch, cc_num)] = msg.copy(time=0)
+                        if cc_num == 64 and int(getattr(msg, "value", 0)) > 0:
+                            sustain_channels.add(ch)
+                elif mtype == "pitchwheel":
+                    pitchwheels[int(getattr(msg, "channel", 0))] = msg.copy(time=0)
+            elif pad_start_tick < tick < pad_end_tick:
+                shifted_tick = tick - pad_start_tick
+                if (
+                    mtype == "control_change"
+                    and int(getattr(msg, "control", 0)) == 64
+                    and int(getattr(msg, "value", 0)) > 0
+                ):
+                    sustain_channels.add(int(getattr(msg, "channel", 0)))
+                in_window_controls.append((shifted_tick, msg.copy(time=0)))
+
+        # Build prioritized timeline:
+        # 0 = meta, 1 = bank select (CC0/32), 2 = program_change,
+        # 3 = other CCs / pitchwheel, 4 = note_off, 5 = note_on
+        timeline: List[Tuple[int, int, int, mido.Message | mido.MetaMessage]] = []
+        seq = 0
+
+        if track_name_msg is not None:
+            timeline.append((0, 0, seq, track_name_msg))
+            seq += 1
+
+        if tr_idx == 0:
+            timeline.append((0, 0, seq, active_tempo.copy(time=0)))
+            seq += 1
+            timeline.append((0, 0, seq, active_ts.copy(time=0)))
+            seq += 1
+            if active_ks is not None:
+                timeline.append((0, 0, seq, active_ks.copy(time=0)))
+                seq += 1
+            for (meta_tick, _mtype), meta_msg in sorted(window_global_meta.items()):
+                timeline.append((meta_tick, 0, seq, meta_msg.copy(time=0)))
+                seq += 1
+
+        for ch in sorted(set(bank_msb.keys()) | set(bank_lsb.keys())):
+            if ch in bank_msb:
+                timeline.append((0, 1, seq, bank_msb[ch]))
+                seq += 1
+            if ch in bank_lsb:
+                timeline.append((0, 1, seq, bank_lsb[ch]))
+                seq += 1
+
+        for ch in sorted(programs.keys()):
+            timeline.append((0, 2, seq, programs[ch]))
+            seq += 1
+
+        for ch, cc_num in sorted(ccs.keys()):
+            timeline.append((0, 3, seq, ccs[(ch, cc_num)]))
+            seq += 1
+
+        for ch in sorted(pitchwheels.keys()):
+            timeline.append((0, 3, seq, pitchwheels[ch]))
+            seq += 1
+
+        for shifted_tick, msg in in_window_controls:
+            mtype = getattr(msg, "type", "")
+            if getattr(msg, "is_meta", False):
+                prio = 0
+            elif mtype == "control_change" and int(getattr(msg, "control", 0)) in (0, 32):
+                prio = 1
+            elif mtype == "program_change":
+                prio = 2
+            else:
+                prio = 3
+            timeline.append((max(0, int(shifted_tick)), prio, seq, msg))
+            seq += 1
+
+        # Shift notes in [pad_start_tick, pad_end_tick) by -pad_start_tick and terminate cleanly at pad_end_tick
+        for s, e, ch, pitch, vel in src_notes:
+            if e <= pad_start_tick or s >= pad_end_tick:
+                continue
+            ns = max(0, int(s) - pad_start_tick)
+            ne = min(window_ticks, int(e) - pad_start_tick)
+            if ne <= ns:
+                continue
+            c = max(0, min(15, int(ch)))
+            n = max(0, min(127, int(pitch)))
+            v = max(1, min(127, int(vel)))
+            timeline.append((ns, 5, seq, mido.Message("note_on", channel=c, note=n, velocity=v, time=0)))
+            seq += 1
+            timeline.append((ne, 4, seq, mido.Message("note_off", channel=c, note=n, velocity=0, time=0)))
+            seq += 1
+
+        # Release any active sustain pedals cleanly at pad_end_tick
+        for ch in sorted(sustain_channels):
+            timeline.append(
+                (window_ticks, 3, seq, mido.Message("control_change", channel=ch, control=64, value=0, time=0))
+            )
+            seq += 1
+
+        timeline.sort(key=lambda item: (item[0], item[1], item[2]))
+        out_track = mido.MidiTrack()
+        prev_tick = 0
+        for abs_tick, _prio, _seq, msg in timeline:
+            delta = max(0, abs_tick - prev_tick)
+            out_track.append(msg.copy(time=delta))
+            prev_tick = abs_tick
+
+        out_track.append(mido.MetaMessage("end_of_track", time=max(0, window_ticks - prev_tick)))
+        window_midi.tracks.append(out_track)
+
+    return window_midi, pad_start_bar, pad_end_bar, pad_start_tick, pad_end_tick
+
+
+def _crossfade_equal_power_raised_cosine(fade_out_seg: Any, fade_in_seg: Any) -> Any:
+    """Blend two equal-shaped ``(L, C)`` segments via a raised-cosine / equal-power curve.
+
+    Uses raised-cosine linear sum ``(1 - w) * A + w * B`` when signals are phase-coherent
+    (preventing a +3 dB bump) and equal-power raised-cosine ``sqrt(1 - w) * A + sqrt(w) * B``
+    (equivalent to ``cos(pi/2 * t)`` / ``sin(pi/2 * t)``) when uncorrelated, guaranteeing
+    smooth, click-free, finite transitions.
+    """
+    import numpy as np
+
+    length = int(fade_out_seg.shape[0])
+    if length <= 0:
+        return fade_out_seg.copy()
+
+    t = (np.arange(length, dtype=np.float64) + 0.5) / float(length)
+    w = (0.5 * (1.0 - np.cos(np.pi * t)))[:, np.newaxis]
+
+    a_norm = float(np.linalg.norm(fade_out_seg))
+    b_norm = float(np.linalg.norm(fade_in_seg))
+    corr = float(np.sum(fade_out_seg * fade_in_seg) / (a_norm * b_norm)) if (a_norm > 1e-8 and b_norm > 1e-8) else 0.0
+
+    if corr > 0.5:
+        blended = (1.0 - w) * fade_out_seg + w * fade_in_seg
+    else:
+        fade_out_gain = np.sqrt(np.maximum(0.0, 1.0 - w))
+        fade_in_gain = np.sqrt(np.maximum(0.0, w))
+        blended = fade_out_gain * fade_out_seg + fade_in_gain * fade_in_seg
+        blended = np.clip(blended, -0.999, 0.999)
+    return blended
+
+
+def _render_windowed_audio_splice(
+    *,
+    spliced_midi: mido.MidiFile,
+    source_wav_path: Path,
+    out_wav_path: Path,
+    start_bar: int,
+    end_bar: int,
+    total_song_bars: int,
+    soundfont_path: str = "",
+    crossfade_ms: float = _DEFAULT_CROSSFADE_MS,
+) -> Optional[Dict[str, Any]]:
+    """Render only a padded ~10-bar MIDI window via FluidSynth and crossfade-splice into ``source_wav_path``.
+
+    Preserves all samples strictly outside ``[start_sample - crossfade, end_sample + crossfade)``
+    bit-for-bit identical to ``source_wav_path`` while matching stereo shape, sample rate,
+    RMS loudness against adjacent context bars, and ``TruePeakLimiter`` ceiling protection.
+
+    Returns a compact splice diagnostics dict on success, or ``None`` if any precondition or
+    sanity check fails (triggering graceful fallback to full ``AudioRenderer.render_midi_file``).
+    """
+    t0 = time.perf_counter()
+    try:
+        import numpy as np
+        import soundfile as sf
+    except Exception:
+        return None
+
+    if not source_wav_path.exists() or not source_wav_path.is_file():
+        return None
+
+    try:
+        src_info = sf.info(str(source_wav_path))
+        src_audio, raw_sr = sf.read(str(source_wav_path), dtype="float64", always_2d=True)
+    except Exception:
+        return None
+
+    sr = int(raw_sr)
+    if sr < 8000 or sr > 192000:
+        return None
+    if src_audio.ndim != 2 or src_audio.shape[0] <= 0 or src_audio.shape[1] not in (1, 2):
+        return None
+    if not bool(np.isfinite(src_audio).all()):
+        return None
+
+    total_src_samples = int(src_audio.shape[0])
+    src_channels = int(src_audio.shape[1])
+
+    try:
+        from ..audio_renderer import MidiTempoMap, find_soundfont, render_midi_with_fluidsynth
+        from ..true_peak_limiter import TruePeakLimiter, TruePeakLimiterParams
+    except Exception:
+        return None
+
+    effective_sf = (soundfont_path or "").strip()
+    if effective_sf and not Path(effective_sf).is_file():
+        effective_sf = ""
+    if not effective_sf:
+        found_sf = find_soundfont()
+        effective_sf = str(found_sf) if found_sf else ""
+    if not effective_sf or not Path(effective_sf).is_file():
+        return None
+
+    timing = _inspect_midi_timing(spliced_midi)
+    ticks_per_bar = int(timing["ticks_per_bar"])
+    tempo_map = MidiTempoMap.from_midi_file(spliced_midi)
+
+    start_tick = max(0, int(start_bar)) * ticks_per_bar
+    end_tick = max(int(start_bar) + 1, int(end_bar)) * ticks_per_bar
+    start_sample = int(tempo_map.tick_to_sample(start_tick, sr))
+    end_sample = int(tempo_map.tick_to_sample(end_tick, sr))
+
+    # Duration sanity checks against source_wav
+    if start_sample < 0 or start_sample >= total_src_samples or end_sample <= start_sample:
+        return None
+    if end_sample > total_src_samples:
+        if end_sample - total_src_samples <= int(0.25 * sr):
+            end_sample = total_src_samples
+        else:
+            return None
+    if end_sample - start_sample < max(1, int(0.05 * sr)):
+        return None
+
+    # 1. Build self-contained padded MIDI window [pad_start_bar, pad_end_bar)
+    window_midi, pad_start_bar, pad_end_bar, pad_start_tick, pad_end_tick = _build_padded_window_midi(
+        spliced_midi=spliced_midi,
+        start_bar=start_bar,
+        end_bar=end_bar,
+        total_song_bars=total_song_bars,
+    )
+
+    # 2. Render ONLY the short padded window MIDI via FluidSynth
+    try:
+        with tempfile.TemporaryDirectory(prefix="apollo_regen_win_") as tmp_dir:
+            tmp_midi_path = Path(tmp_dir) / "window.mid"
+            tmp_wav_path = Path(tmp_dir) / "window.wav"
+            window_midi.save(str(tmp_midi_path))
+            ok = render_midi_with_fluidsynth(
+                str(tmp_midi_path),
+                str(tmp_wav_path),
+                soundfont_path=effective_sf,
+                sample_rate=sr,
+            )
+            if not ok or not tmp_wav_path.is_file():
+                return None
+            win_audio, raw_win_sr = sf.read(str(tmp_wav_path), dtype="float64", always_2d=True)
+    except Exception:
+        return None
+
+    if int(raw_win_sr) != sr or win_audio.ndim != 2 or win_audio.shape[0] <= 0:
+        return None
+    if not bool(np.isfinite(win_audio).all()):
+        return None
+
+    # 3. Match stereo/mono channel shape to source_wav
+    win_channels = int(win_audio.shape[1])
+    if win_channels != src_channels:
+        if src_channels == 1 and win_channels >= 2:
+            win_audio = np.mean(win_audio, axis=1, keepdims=True)
+        elif src_channels == 2 and win_channels == 1:
+            win_audio = np.repeat(win_audio, 2, axis=1)
+        else:
+            return None
+
+    # Exact sample offsets inside window audio corresponding to [start_bar, end_bar)
+    pad_start_sample_src = int(tempo_map.tick_to_sample(pad_start_tick, sr))
+    pad_end_sample_src = min(total_src_samples, int(tempo_map.tick_to_sample(pad_end_tick, sr)))
+    win_start_offset = max(0, start_sample - pad_start_sample_src)
+    win_len = end_sample - start_sample
+    win_end_offset = win_start_offset + win_len
+
+    crossfade_samples = max(1, int(round((float(crossfade_ms) / 1000.0) * sr)))
+    left_xfade_start = max(0, start_sample - crossfade_samples)
+    left_xfade_len = start_sample - left_xfade_start
+    right_xfade_end = min(total_src_samples, end_sample + crossfade_samples)
+    right_xfade_len = right_xfade_end - end_sample
+
+    # Ensure pre-roll covers left crossfade margin
+    if left_xfade_len > win_start_offset:
+        left_xfade_len = win_start_offset
+        left_xfade_start = start_sample - left_xfade_len
+
+    # Ensure rendered window covers [win_start_offset, win_end_offset + right_xfade_len)
+    needed_win_samples = win_end_offset + right_xfade_len
+    if win_audio.shape[0] < win_end_offset - int(0.05 * sr):
+        return None
+    if win_audio.shape[0] < needed_win_samples:
+        pad_tail = np.zeros((needed_win_samples - win_audio.shape[0], src_channels), dtype=np.float64)
+        win_audio = np.concatenate([win_audio, pad_tail], axis=0)
+
+    # 3b. Match RMS loudness against adjacent context bars of source_wav
+    def _rms(arr: Any) -> float:
+        if arr.size == 0:
+            return 0.0
+        return float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
+
+    src_ctx_chunks: List[Any] = []
+    win_ctx_chunks: List[Any] = []
+
+    pre_len = min(start_sample - max(0, pad_start_sample_src), win_start_offset)
+    if pre_len > 0:
+        src_ctx_chunks.append(src_audio[start_sample - pre_len : start_sample])
+        win_ctx_chunks.append(win_audio[win_start_offset - pre_len : win_start_offset])
+
+    post_len = min(max(0, pad_end_sample_src - end_sample), max(0, win_audio.shape[0] - win_end_offset))
+    if post_len > 0:
+        src_ctx_chunks.append(src_audio[end_sample : end_sample + post_len])
+        win_ctx_chunks.append(win_audio[win_end_offset : win_end_offset + post_len])
+
+    src_ctx_rms = _rms(np.concatenate(src_ctx_chunks, axis=0)) if src_ctx_chunks else 0.0
+    win_ctx_rms = _rms(np.concatenate(win_ctx_chunks, axis=0)) if win_ctx_chunks else 0.0
+    win_core_rms = _rms(win_audio[win_start_offset:win_end_offset])
+
+    if src_ctx_rms > 1e-4 and win_ctx_rms > 1e-4:
+        gain = src_ctx_rms / win_ctx_rms
+    elif src_ctx_rms > 1e-4 and win_core_rms > 1e-4:
+        gain = src_ctx_rms / win_core_rms
+    else:
+        src_core_rms = _rms(src_audio[start_sample:end_sample])
+        if src_core_rms > 1e-4 and win_core_rms > 1e-4:
+            gain = src_core_rms / win_core_rms
+        else:
+            gain = 1.0
+
+    gain = float(max(0.125, min(8.0, gain)))
+    gain_db = round(float(20.0 * math.log10(max(gain, 1e-12))), 2)
+    win_matched = win_audio * gain
+
+    # 3c. Vectorized TruePeakLimiter ceiling protection (-1.0 dBTP)
+    tp_report: Optional[Dict[str, Any]] = None
+    try:
+        limiter = TruePeakLimiter(TruePeakLimiterParams(ceiling_dbtp=-1.0), sample_rate=sr)
+        lim_in = win_matched[:, 0] if src_channels == 1 else win_matched
+        lim_out = limiter.process(lim_in)
+        win_limited = (lim_out[:, np.newaxis] if src_channels == 1 else lim_out).astype(np.float64, copy=False)
+        tp_report = limiter.get_compliance_report()
+    except Exception:
+        win_limited = np.clip(win_matched, -0.891, 0.891)
+
+    if not bool(np.isfinite(win_limited).all()):
+        return None
+
+    # 4. Trim padding & splice into a copy of source_wav with 35 ms equal-power / raised-cosine crossfade
+    out_audio = src_audio.copy()
+
+    if left_xfade_len > 0:
+        src_left = src_audio[left_xfade_start:start_sample]
+        win_left = win_limited[win_start_offset - left_xfade_len : win_start_offset]
+        out_audio[left_xfade_start:start_sample] = _crossfade_equal_power_raised_cosine(src_left, win_left)
+
+    out_audio[start_sample:end_sample] = win_limited[win_start_offset:win_end_offset]
+
+    if right_xfade_len > 0:
+        win_right = win_limited[win_end_offset : win_end_offset + right_xfade_len]
+        src_right = src_audio[end_sample:right_xfade_end]
+        out_audio[end_sample:right_xfade_end] = _crossfade_equal_power_raised_cosine(win_right, src_right)
+
+    if not bool(np.isfinite(out_audio).all()):
+        return None
+
+    # 5. Save spliced WAV preserving exact source subtype so untouched regions remain bit-for-bit identical
+    try:
+        out_wav_path.parent.mkdir(parents=True, exist_ok=True)
+        write_arr = out_audio[:, 0] if src_channels == 1 else out_audio
+        sf.write(str(out_wav_path), write_arr, sr, subtype=src_info.subtype)
+    except Exception:
+        return None
+
+    if not out_wav_path.exists():
+        return None
+
+    dt = time.perf_counter() - t0
+    return {
+        "audio_render_mode": "windowed_splice",
+        "audio_render_seconds": round(float(dt), 3),
+        "source_wav": str(source_wav_path),
+        "soundfont_path": effective_sf,
+        "sample_rate": sr,
+        "channels": src_channels,
+        "subtype": str(src_info.subtype),
+        "total_samples": total_src_samples,
+        "pad_start_bar": pad_start_bar,
+        "pad_end_bar": pad_end_bar,
+        "start_sample": start_sample,
+        "end_sample": end_sample,
+        "crossfade_ms": float(crossfade_ms),
+        "crossfade_samples": crossfade_samples,
+        "left_crossfade_samples": left_xfade_len,
+        "right_crossfade_samples": right_xfade_len,
+        "gain_db": gain_db,
+        "true_peak_report": tp_report,
+    }
+
+
 def regenerate_section(
     source_midi_path: str | Path,
     start_bar: int,
@@ -1527,6 +2076,7 @@ def regenerate_section(
     progress_callback: Optional[ProgressCallback] = None,
     critique_markdown: Optional[str] = None,
     options: Optional[Dict[str, Any]] = None,
+    source_wav_path: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """Regenerate `[start_bar, end_bar)` of `source_midi_path`, splice into the full
     arrangement, optionally render mastered WAV, and persist truthful project metadata.
@@ -1597,8 +2147,6 @@ def regenerate_section(
     parsed.target_duration_seconds = (section_bars * beats_per_bar * 60.0) / max(30.0, float(resolved_bpm))
 
     if seed is None:
-        import time
-
         base_seed = int(time.time() * 1000) % (2**31)
     else:
         base_seed = int(seed)
@@ -1742,35 +2290,104 @@ def regenerate_section(
             if default_sf.exists():
                 effective_sf = str(default_sf)
 
-        try:
-            from ..audio_renderer import AudioRenderer
+        out_wav_path = out_dir / f"{project_name}.wav"
+        resolved_source_wav = _resolve_source_wav_path(
+            src_midi_path=src_path,
+            explicit_source_wav=source_wav_path,
+            inferred=inferred,
+            options=options,
+        )
 
-            renderer = AudioRenderer(
-                soundfont_path=effective_sf or None,
-                genre=parsed.genre,
-                mood=parsed.mood,
-                parsed_instruments=list(parsed.instruments) + list(parsed.drum_elements),
-                prefer_ethiopian_samples=(parsed.genre in _ETHIOPIAN_GENRES),
+        splice_info: Optional[Dict[str, Any]] = None
+        if resolved_source_wav is not None:
+            splice_info = _render_windowed_audio_splice(
+                spliced_midi=spliced_midi,
+                source_wav_path=resolved_source_wav,
+                out_wav_path=out_wav_path,
+                start_bar=start_bar,
+                end_bar=end_bar,
+                total_song_bars=total_song_bars,
+                soundfont_path=effective_sf,
             )
-            out_wav_path = out_dir / f"{project_name}.wav"
-            if renderer.render_midi_file(str(out_midi_path), str(out_wav_path), parsed) and out_wav_path.exists():
-                results["audio"] = str(out_wav_path)
-            report = renderer.get_last_render_report() if hasattr(renderer, "get_last_render_report") else None
-            if isinstance(report, dict):
-                if not str(report.get("genre_normalized") or "").strip():
-                    report["genre_normalized"] = parsed.genre
-                if not isinstance(report.get("prompt_meta"), dict):
-                    report["prompt_meta"] = {}
-                report["prompt_meta"].setdefault("genre", parsed.genre)
-                report["prompt_meta"].setdefault("bpm", resolved_bpm)
-                report["prompt_meta"].setdefault("key", resolved_key)
-                report["sections"] = song_sections
-                report_path = out_dir / f"{project_name}_render_report.json"
-                report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-                results["render_report"] = str(report_path)
-        except Exception:
-            # Keep spliced MIDI available even if audio rendering encounters an error
-            pass
+
+        if splice_info is not None and out_wav_path.exists():
+            results["audio"] = str(out_wav_path)
+            results["regeneration"]["audio_render_mode"] = "windowed_splice"
+            results["regeneration"]["audio_render_seconds"] = splice_info["audio_render_seconds"]
+            results["regeneration"]["source_wav"] = splice_info["source_wav"]
+            results["regeneration"]["splice_window"] = {
+                "pad_start_bar": splice_info["pad_start_bar"],
+                "pad_end_bar": splice_info["pad_end_bar"],
+                "start_sample": splice_info["start_sample"],
+                "end_sample": splice_info["end_sample"],
+                "crossfade_ms": splice_info["crossfade_ms"],
+                "crossfade_samples": splice_info["crossfade_samples"],
+                "sample_rate": splice_info["sample_rate"],
+                "gain_db": splice_info["gain_db"],
+            }
+            compact_report: Dict[str, Any] = {
+                "audio_render_mode": "windowed_splice",
+                "audio_render_seconds": splice_info["audio_render_seconds"],
+                "renderer_path": "fluidsynth_windowed_splice",
+                "genre_normalized": parsed.genre,
+                "soundfont_path": splice_info["soundfont_path"],
+                "prompt_meta": {
+                    "genre": parsed.genre,
+                    "bpm": resolved_bpm,
+                    "key": resolved_key,
+                },
+                "sections": song_sections,
+                "instrument_patches": inferred.get("instrument_patches", []),
+                "pipeline_stages": {
+                    "windowed_splice": {
+                        "status": "ok",
+                        "pad_start_bar": splice_info["pad_start_bar"],
+                        "pad_end_bar": splice_info["pad_end_bar"],
+                        "crossfade_ms": splice_info["crossfade_ms"],
+                        "gain_db": splice_info["gain_db"],
+                        "render_seconds": splice_info["audio_render_seconds"],
+                    }
+                },
+                "splice_info": splice_info,
+            }
+            report_path = out_dir / f"{project_name}_render_report.json"
+            report_path.write_text(json.dumps(compact_report, indent=2), encoding="utf-8")
+            results["render_report"] = str(report_path)
+        else:
+            full_t0 = time.perf_counter()
+            results["regeneration"]["audio_render_mode"] = "full_fallback"
+            try:
+                from ..audio_renderer import AudioRenderer
+
+                renderer = AudioRenderer(
+                    soundfont_path=effective_sf or None,
+                    genre=parsed.genre,
+                    mood=parsed.mood,
+                    parsed_instruments=list(parsed.instruments) + list(parsed.drum_elements),
+                    prefer_ethiopian_samples=(parsed.genre in _ETHIOPIAN_GENRES),
+                )
+                if renderer.render_midi_file(str(out_midi_path), str(out_wav_path), parsed) and out_wav_path.exists():
+                    results["audio"] = str(out_wav_path)
+                results["regeneration"]["audio_render_seconds"] = round(float(time.perf_counter() - full_t0), 3)
+                report = renderer.get_last_render_report() if hasattr(renderer, "get_last_render_report") else None
+                if isinstance(report, dict):
+                    report["audio_render_mode"] = "full_fallback"
+                    report["audio_render_seconds"] = results["regeneration"]["audio_render_seconds"]
+                    if not str(report.get("genre_normalized") or "").strip():
+                        report["genre_normalized"] = parsed.genre
+                    if not isinstance(report.get("prompt_meta"), dict):
+                        report["prompt_meta"] = {}
+                    report["prompt_meta"].setdefault("genre", parsed.genre)
+                    report["prompt_meta"].setdefault("bpm", resolved_bpm)
+                    report["prompt_meta"].setdefault("key", resolved_key)
+                    report["sections"] = song_sections
+                    report_path = out_dir / f"{project_name}_render_report.json"
+                    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+                    results["render_report"] = str(report_path)
+            except Exception:
+                results["regeneration"]["audio_render_seconds"] = round(float(time.perf_counter() - full_t0), 3)
+                # Keep spliced MIDI available even if audio rendering encounters an error
+                pass
 
     # Persist truthful project metadata so subsequent loads & regenerations retain exact song context
     try:

@@ -560,3 +560,518 @@ def test_verifiers_source_has_zero_heavy_or_multimodal_gen_imports():
             elif isinstance(node, ast.ImportFrom) and node.module:
                 top = node.module.split(".")[0]
                 assert top not in forbidden, f"Forbidden import from {node.module!r} in {py_file.name}"
+
+
+# =============================================================================
+# 6. SLICE 8 ROUND-2: SINGLE-SSOT VERIFIER, WINDOWED VLC & BREATHING GUARDS
+# =============================================================================
+
+
+def test_ssot_gfunk_all_4_archetypes_pass_and_block_6_hacking_negatives():
+    from apollo_colab_kit.genre_packs import list_genre_archetypes, list_genre_packs
+    from apollo_colab_kit.schemas.genre_pack import GenreArchetypeV1
+    from apollo_colab_kit.verifiers.instrument_roles import (
+        find_unsatisfied_mandatory,
+        normalize_track_role,
+        resolve_plan_archetype,
+        track_active_in_section,
+    )
+
+    gfunk = resolve_genre_pack("g_funk", include_user_dir=False, strict=True)
+    assert gfunk is not None
+    archetypes = list_genre_archetypes("g_funk", include_user_dir=False)
+    assert len(archetypes) == 4
+
+    # 1. All 4 G-Funk archetype palettes pass G_hard=True, R_det>=0.90, faults=[]
+    for arch in archetypes:
+        tracks = [
+            {
+                "role": normalize_track_role(role),
+                "instrument": inst,
+                "pattern_hint": arch.pattern_hints.get(role),
+            }
+            for role, inst in arch.role_instruments.items()
+        ]
+        plan = _valid_plan(
+            genre="g_funk",
+            bpm=arch.default_bpm,
+            key=arch.preferred_keys[0],
+            mode="dorian",
+            tracks=tracks,
+            tension_curve=[0.25, 0.30, 0.35, 0.42, 0.55, 0.60, 0.65, 0.72, 0.78, 0.84, 0.88, 0.82, 0.90, 0.85, 0.60, 0.32],
+        )
+        plan["influences"] = [f"archetype:{arch.id}"]
+
+        assert resolve_plan_archetype(plan, gfunk, include_user_dir=False) == arch
+        assert find_unsatisfied_mandatory(gfunk, tracks=tracks, archetype=arch) == []
+
+        score, diags = evaluate_with_diagnostics(plan, genre_pack=gfunk, archetype=arch)
+        diag = diags[0]
+        assert diag.hard_gate_passed is True, f"{arch.id} failed hard gate: {diag.faults}"
+        assert score >= 0.90, f"{arch.id} score too low: {score}"
+        assert diag.faults == [], f"{arch.id} unexpected faults: {diag.faults}"
+
+    # 2. All 6 anti-hacking negatives stay unsatisfied!
+    # Neg 1: Lead-only plan claiming kick
+    neg1 = [{"role": "lead", "instrument": "kick"}]
+    assert any(r == "kick" for r, _, _ in find_unsatisfied_mandatory(gfunk, tracks=neg1))
+
+    # Neg 2: bass_drum on bass role
+    neg2 = [{"role": "bass", "instrument": "bass_drum"}]
+    assert any(r == "kick" for r, _, _ in find_unsatisfied_mandatory(gfunk, tracks=neg2))
+
+    # Neg 3: rhodes on lead role
+    neg3 = [{"role": "lead", "instrument": "rhodes"}]
+    assert any(r == "rhodes" for r, _, _ in find_unsatisfied_mandatory(gfunk, tracks=neg3))
+
+    # Neg 4: forbidden 808_distorted on bass role
+    neg4 = [{"role": "bass", "instrument": "808_distorted"}]
+    assert any(r == "synth_bass" for r, _, _ in find_unsatisfied_mandatory(gfunk, tracks=neg4))
+
+    # Neg 5: talkbox on keys role
+    neg5 = [{"role": "keys", "instrument": "talkbox"}]
+    assert any(r == "whine_lead" for r, _, _ in find_unsatisfied_mandatory(gfunk, tracks=neg5))
+
+    # Neg 6: cross-genre trap archetype claimed inside a G-Funk plan
+    trap_arch = GenreArchetypeV1(
+        id="trap_fake",
+        name="Trap Fake",
+        genre_id="trap",
+        role_instruments={"drums": "trap_kit", "bass": "808_clean", "keys": "bell", "lead": "bell"},
+    )
+    bad_plan = _valid_plan(genre="g_funk")
+    bad_plan["influences"] = ["archetype:trap_fake"]
+    assert resolve_plan_archetype(bad_plan, gfunk, include_user_dir=False) is None
+    # Passing mismatched archetype directly to find_unsatisfied_mandatory ignores its substitutions
+    neg6_tracks = [
+        {"role": "drums", "instrument": "g_funk_kit"},
+        {"role": "bass", "instrument": "synth_bass"},
+        {"role": "keys", "instrument": "bell"},
+        {"role": "lead", "instrument": "bell"},
+    ]
+    missing_neg6 = [r for r, _, _ in find_unsatisfied_mandatory(gfunk, tracks=neg6_tracks, archetype=trap_arch)]
+    assert "rhodes" in missing_neg6 and "whine_lead" in missing_neg6
+
+    # 3. track_active_in_section honors name, solo tag, and type keys
+    lead_tr = {
+        "role": "lead",
+        "instrument": "whine_lead",
+        "activation": [
+            {"section": "intro", "active": False},
+            {"section": "solo", "active": True},
+            {"section": "outro", "active": False},
+        ],
+    }
+    assert track_active_in_section(lead_tr, {"name": "Intro", "type": "intro"}) is False
+    assert track_active_in_section(lead_tr, {"name": "Solo", "type": "bridge"}) is True
+    assert track_active_in_section(lead_tr, {"name": "Chorus 1", "type": "chorus"}) is True
+    assert track_active_in_section(lead_tr, {"name": "Outro", "type": "outro"}) is False
+
+    # 4. Pack x Archetype SSOT parity: every built-in pack's genre_rules agrees with find_unsatisfied_mandatory
+    engine = GenreRulesEngine()
+    for pack in list_genre_packs(include_user_dir=False):
+        archs = list_genre_archetypes(pack.id, include_user_dir=False) or [None]
+        for arch in archs:
+            empty_res = engine.validate_elements(pack.id, [], [], genre_pack=pack, tracks=[], archetype=arch)
+            ssot_missing = [r for r, _, _ in find_unsatisfied_mandatory(pack, tracks=[], archetype=arch)]
+            if pack.roles.mandatory_instruments and pack.verifiers.hard_invariants.require_mandatory_instruments:
+                assert set(empty_res.mandatory_missing) >= set(ssot_missing)
+
+
+def test_windowed_chord_role_vlc_and_consecutive_identical_collapse(tmp_path: Path):
+    from apollo_colab_kit.verifiers.midi_features import extract_critic_features_from_midi
+
+    # Build MIDI with 12ms (~10 ticks @ 480 tpb, 92 BPM) strummed Keys track + repeated skank stabs + Lead track
+    mid = mido.MidiFile(ticks_per_beat=480)
+    keys_tr = mido.MidiTrack()
+    keys_tr.name = "Keys: rhodes"
+    lead_tr = mido.MidiTrack()
+    lead_tr.name = "Lead: whine_lead"
+
+    # Helper to append absolute-tick events to a MidiTrack
+    def _write_events(tr: mido.MidiTrack, raw_notes: List[Tuple[int, int, int, int]], ch: int) -> None:
+        ev: List[Tuple[int, int, int, int]] = []
+        for st, dur, p, vel in raw_notes:
+            ev.append((st, 1, p, vel))
+            ev.append((st + dur, 0, p, 0))
+        ev.sort(key=lambda x: (x[0], x[1]))
+        prev = 0
+        for tick, is_on, p, vel in ev:
+            tr.append(
+                mido.Message(
+                    "note_on" if is_on else "note_off",
+                    channel=ch,
+                    note=p,
+                    velocity=vel,
+                    time=max(0, tick - prev),
+                )
+            )
+            prev = tick
+
+    # 2 repeated Gm7 skank stabs (bar 1) -> 2 repeated C7 stabs (bar 2), each strummed by 6 ticks/voice
+    keys_notes: List[Tuple[int, int, int, int]] = []
+    chords = [
+        (0, [55, 58, 62, 65]),
+        (960, [55, 58, 62, 65]),
+        (1920, [55, 58, 60, 64]),
+        (2880, [55, 58, 60, 64]),
+    ]
+    for base_t, pitches in chords:
+        for idx, p in enumerate(pitches):
+            keys_notes.append((base_t + idx * 6, 400, p, 82))
+    _write_events(keys_tr, keys_notes, ch=2)
+
+    # Concurrent high whine lead (should NOT pollute chord voicings!)
+    _write_events(lead_tr, [(0, 900, 86, 95), (1920, 900, 88, 95)], ch=3)
+    mid.tracks.extend([keys_tr, lead_tr])
+    midi_path = tmp_path / "strummed_keys.mid"
+    mid.save(str(midi_path))
+
+    feats = extract_critic_features_from_midi(midi_path)
+    assert len(feats.voicings) == 4  # All 4 strummed chords captured cleanly!
+    vlc = compute_vlc(feats.voicings, threshold=2.6)
+    assert vlc.degenerate is False
+    assert vlc.passed is True
+    assert vlc.value <= 1.5
+    assert vlc.score >= 0.85
+
+    # Repeated identical voicings (>= 2 voicings, 1 distinct) -> VLC = 0.0, NOT degenerate
+    identical_vlc = compute_vlc([[55, 58, 62], [55, 58, 62], [55, 58, 62]])
+    assert identical_vlc.degenerate is False
+    assert identical_vlc.passed is True
+    assert identical_vlc.value == 0.0
+
+
+def test_opt_in_breathing_space_guards_gfunk_healthy_vs_overcrowded(tmp_path: Path):
+    gfunk = resolve_genre_pack("g_funk", include_user_dir=False, strict=True)
+    assert gfunk is not None
+
+    def _build_gfunk_midi(path: Path, *, overcrowded: bool) -> Path:
+        mid = mido.MidiFile(ticks_per_beat=480)
+        tpbar = 1920
+        bars = 8
+
+        def _add_track(name: str, ch: int, raw: List[Tuple[int, int, int, int]]) -> None:
+            tr = mido.MidiTrack()
+            tr.name = name
+            ev: List[Tuple[int, int, int, int]] = []
+            for st, dur, p, vel in raw:
+                ev.append((st, 1, p, vel))
+                ev.append((st + dur, 0, p, 0))
+            ev.sort(key=lambda x: (x[0], x[1]))
+            prev = 0
+            for tick, is_on, p, vel in ev:
+                tr.append(
+                    mido.Message(
+                        "note_on" if is_on else "note_off",
+                        channel=ch,
+                        note=p,
+                        velocity=vel,
+                        time=max(0, tick - prev),
+                    )
+                )
+                prev = tick
+            mid.tracks.append(tr)
+
+        # Drums active every bar
+        drum_notes = []
+        for b in range(bars):
+            base = b * tpbar
+            drum_notes.append((base, 120, 36, 110))
+            drum_notes.append((base + 480, 120, 38, 95))
+            drum_notes.append((base + 960, 120, 36, 105))
+            drum_notes.append((base + 1440, 120, 38, 95))
+        _add_track("Drums: g_funk_kit", 9, drum_notes)
+
+        # Bass (healthy: anchored pocket; overcrowded: 2 octave leaps per bar + bar-1 active)
+        bass_notes = []
+        for b in range(bars):
+            base = b * tpbar
+            if not overcrowded and b == 0:
+                continue  # Bar 1 intro stripped -> <= 2 layers!
+            if overcrowded:
+                bass_notes.extend([
+                    (base, 240, 43, 96),
+                    (base + 480, 240, 55, 96),
+                    (base + 960, 240, 43, 96),
+                    (base + 1440, 240, 55, 96),
+                ])
+            else:
+                bass_notes.extend([
+                    (base, 360, 43, 96),
+                    (base + 960, 360, 45, 90),
+                ])
+        _add_track("Bass: moog_bass", 1, bass_notes)
+
+        # Keys (chords alternating Gm7 -> C7)
+        keys_notes = []
+        for b in range(bars):
+            base = b * tpbar
+            chord = [55, 58, 62, 65] if b % 2 == 0 else [55, 58, 60, 64]
+            for p in chord:
+                keys_notes.append((base, 900, p, 80))
+        _add_track("Keys: rhodes", 2, keys_notes)
+
+        # Lead (healthy: 50% full-bar rest, 2 notes/active bar, 0% overlap; overcrowded: 2 overlapping leads every bar)
+        lead1_notes = []
+        for b in range(bars):
+            base = b * tpbar
+            if not overcrowded and b in (0, 1, 2, 5):
+                continue  # 4/8 = 50% full-bar rests
+            if overcrowded:
+                for step in range(6):
+                    lead1_notes.append((base + step * 300, 420, 79 + (step % 3) * 2, 95))
+            else:
+                lead1_notes.append((base + 240, 600, 79, 92))
+                lead1_notes.append((base + 1080, 600, 81, 90))
+        _add_track("Lead: whine_lead", 3, lead1_notes)
+
+        if overcrowded:
+            lead2_notes = [(b * tpbar + 120, 960, 86, 90) for b in range(bars)]
+            _add_track("Lead: sine_whistle", 4, lead2_notes)
+
+        mid.save(str(path))
+        return path
+
+    plan = _valid_plan(
+        genre="g_funk",
+        bpm=92,
+        key="G",
+        mode="dorian",
+        tracks=[
+            {"role": "drums", "instrument": "g_funk_kit", "pattern_hint": "boom_clap_pocket"},
+            {"role": "bass", "instrument": "moog_bass", "pattern_hint": "bouncy_moog_funk_bass"},
+            {"role": "keys", "instrument": "rhodes", "pattern_hint": "rhodes_extended_pads"},
+            {"role": "lead", "instrument": "whine_lead", "pattern_hint": "portamento_whine_lead"},
+        ],
+        sections=[
+            {"name": "Intro", "type": "intro", "bars": 4, "energy": 0.35, "tension": 0.25},
+            {"name": "Chorus", "type": "chorus", "bars": 4, "energy": 0.88, "tension": 0.85},
+        ],
+        chord_map=[
+            {"bar": 1, "chord": "Gm7"},
+            {"bar": 3, "chord": "C7"},
+            {"bar": 5, "chord": "Gm7"},
+            {"bar": 7, "chord": "C7"},
+        ],
+        tension_curve=[0.25, 0.32, 0.42, 0.55, 0.72, 0.82, 0.90, 0.78],
+    )
+
+    healthy_midi = _build_gfunk_midi(tmp_path / "gfunk_healthy.mid", overcrowded=False)
+    score_ok, diags_ok = evaluate_with_diagnostics(plan, midi_path=healthy_midi, genre_pack=gfunk)
+    diag_ok = diags_ok[0]
+    assert diag_ok.hard_gate_passed is True
+    assert not any(f.gate_id.startswith("breathing_") for f in diag_ok.faults), f"Unexpected breathing faults: {diag_ok.faults}"
+    assert diag_ok.raw_metrics["LEAD_REST"] == pytest.approx(0.5)
+    assert diag_ok.raw_metrics["LEAD_OVERLAP"] == pytest.approx(0.0)
+    assert diag_ok.raw_metrics["INTRO_BAR1_LAYERS"] <= 2.0
+
+    crowded_midi = _build_gfunk_midi(tmp_path / "gfunk_crowded.mid", overcrowded=True)
+    score_bad, diags_bad = evaluate_with_diagnostics(plan, midi_path=crowded_midi, genre_pack=gfunk)
+    diag_bad = diags_bad[0]
+    breath_faults = [f for f in diag_bad.faults if f.gate_id.startswith("breathing_")]
+    assert len(breath_faults) >= 3
+    assert all(f.severity == "warning" for f in breath_faults)
+    assert score_ok > score_bad
+
+    # Non-opt-in pack (trap) emits ZERO breathing faults on the exact same overcrowded MIDI
+    trap = resolve_genre_pack("trap", include_user_dir=False, strict=True)
+    assert trap is not None
+    trap_plan = _valid_plan(
+        genre="trap",
+        bpm=140,
+        key="G",
+        mode="minor",
+        tracks=[
+            {"role": "drums", "instrument": "trap_kit"},
+            {"role": "bass", "instrument": "808"},
+            {"role": "keys", "instrument": "piano"},
+            {"role": "lead", "instrument": "synth_lead"},
+        ],
+        sections=[
+            {"name": "Intro", "type": "intro", "bars": 4, "energy": 0.35, "tension": 0.25},
+            {"name": "Chorus", "type": "chorus", "bars": 4, "energy": 0.88, "tension": 0.85},
+        ],
+        chord_map=[
+            {"bar": 1, "chord": "Gm7"},
+            {"bar": 3, "chord": "Eb7"},
+            {"bar": 5, "chord": "Gm7"},
+            {"bar": 7, "chord": "D7"},
+        ],
+        tension_curve=[0.25, 0.32, 0.42, 0.55, 0.72, 0.82, 0.90, 0.78],
+    )
+    _ts, trap_diags = evaluate_with_diagnostics(trap_plan, midi_path=crowded_midi, genre_pack=trap)
+    assert not any(f.gate_id.startswith("breathing_") for f in trap_diags[0].faults)
+
+
+def test_opt_in_lead_tritone_and_harsh_high_register_guards(tmp_path: Path):
+    gfunk = resolve_genre_pack("g_funk", include_user_dir=False, strict=True)
+    assert gfunk is not None
+    assert "LEAD_TRITONE_RATE" in gfunk.verifiers.soft_targets
+    assert "LEAD_HARSH_HIGH_RATE" in gfunk.verifiers.soft_targets
+
+    def _build_lead_midi(path: Path, *, shrieking: bool) -> Path:
+        mid = mido.MidiFile(ticks_per_beat=480)
+        tpbar = 1920
+        bars = 8
+
+        def _add_track(name: str, ch: int, raw: List[Tuple[int, int, int, int]]) -> None:
+            tr = mido.MidiTrack()
+            tr.name = name
+            ev: List[Tuple[int, int, int, int]] = []
+            for st, dur, p, vel in raw:
+                ev.append((st, 1, p, vel))
+                ev.append((st + dur, 0, p, 0))
+            ev.sort(key=lambda x: (x[0], x[1]))
+            prev = 0
+            for tick, is_on, p, vel in ev:
+                tr.append(
+                    mido.Message(
+                        "note_on" if is_on else "note_off",
+                        channel=ch,
+                        note=p,
+                        velocity=vel,
+                        time=max(0, tick - prev),
+                    )
+                )
+                prev = tick
+            mid.tracks.append(tr)
+
+        drum_notes = []
+        for b in range(bars):
+            base = b * tpbar
+            is_chorus = b >= 4
+            drum_notes.extend([
+                (base, 120, 36, 112 if is_chorus else 84),
+                (base + 480, 120, 38, 100 if is_chorus else 74),
+                (base + 960, 120, 36, 108 if is_chorus else 82),
+                (base + 1440, 120, 38, 100 if is_chorus else 74),
+            ])
+            if is_chorus:
+                for step in range(8):
+                    drum_notes.append((base + step * 240, 80, 42, 76))
+        _add_track("Drums: g_funk_kit", 9, drum_notes)
+
+        bass_notes = []
+        for b in range(1, bars):
+            base = b * tpbar
+            if b < 4:
+                bass_notes.append((base, 480, 45, 78))
+            else:
+                bass_notes.extend([(base, 360, 45, 100), (base + 720, 240, 48, 92), (base + 960, 360, 50, 96)])
+        _add_track("Bass: moog_bass", 1, bass_notes)
+
+        keys_notes = []
+        for b in range(bars):
+            base = b * tpbar
+            if b < 4:
+                chord = [57, 60, 64] if b % 2 == 0 else [57, 62, 66]
+                for p in chord:
+                    keys_notes.append((base, 900, p, 66))
+            else:
+                chord = [60, 64, 67, 71] if b % 2 == 0 else [62, 66, 69, 72]
+                for p in chord:
+                    keys_notes.append((base + 240, 600, p, 88))
+                    keys_notes.append((base + 1200, 480, p, 84))
+        _add_track("Keys: rhodes", 2, keys_notes)
+
+        # 50% full-bar rests (bars 0, 1, 2, 5 silent) so ONLY tritone & harsh-high differ
+        lead_notes = []
+        for b in (3, 4, 6, 7):
+            base = b * tpbar
+            if shrieking:
+                # Shrieking C6 (84) -> F#6 (90) -> C6 (84) -> G6 (91) tritones & MIDI > 86!
+                lead_notes.extend([
+                    (base + 120, 400, 84, 96),
+                    (base + 600, 400, 90, 96),
+                    (base + 1080, 400, 84, 96),
+                    (base + 1520, 360, 91, 96),
+                ])
+            else:
+                # Smooth A minor pentatonic lead <= MIDI 84, zero tritones
+                lead_notes.extend([
+                    (base + 240, 600, 76, 76),
+                    (base + 1080, 600, 79, 78),
+                ])
+        _add_track("Lead: whine_lead", 3, lead_notes)
+
+        mid.save(str(path))
+        return path
+
+    plan = _valid_plan(
+        genre="g_funk",
+        bpm=92,
+        key="A",
+        mode="dorian",
+        tracks=[
+            {"role": "drums", "instrument": "g_funk_kit", "pattern_hint": "boom_clap_pocket"},
+            {"role": "bass", "instrument": "moog_bass", "pattern_hint": "bouncy_moog_funk_bass"},
+            {"role": "keys", "instrument": "rhodes", "pattern_hint": "rhodes_extended_pads"},
+            {"role": "lead", "instrument": "whine_lead", "pattern_hint": "portamento_whine_lead"},
+        ],
+        sections=[
+            {"name": "Intro", "type": "intro", "bars": 4, "energy": 0.35, "tension": 0.25},
+            {"name": "Chorus", "type": "chorus", "bars": 4, "energy": 0.88, "tension": 0.85},
+        ],
+        chord_map=[
+            {"bar": 1, "chord": "Am7"},
+            {"bar": 3, "chord": "D7"},
+            {"bar": 5, "chord": "Am7"},
+            {"bar": 7, "chord": "D7"},
+        ],
+        tension_curve=[0.25, 0.32, 0.42, 0.55, 0.72, 0.82, 0.90, 0.78],
+    )
+
+    clean_midi = _build_lead_midi(tmp_path / "gfunk_clean_lead.mid", shrieking=False)
+    score_clean, diags_clean = evaluate_with_diagnostics(plan, midi_path=clean_midi, genre_pack=gfunk)
+    diag_clean = diags_clean[0]
+    assert diag_clean.hard_gate_passed is True
+    assert diag_clean.raw_metrics["LEAD_TRITONE_RATE"] == pytest.approx(0.0)
+    assert diag_clean.raw_metrics["LEAD_HARSH_HIGH_RATE"] == pytest.approx(0.0)
+    assert diag_clean.faults == []
+
+    shriek_midi = _build_lead_midi(tmp_path / "gfunk_shriek_lead.mid", shrieking=True)
+    score_shriek, diags_shriek = evaluate_with_diagnostics(plan, midi_path=shriek_midi, genre_pack=gfunk)
+    diag_shriek = diags_shriek[0]
+    assert diag_shriek.raw_metrics["LEAD_TRITONE_RATE"] > 0.08
+    assert diag_shriek.raw_metrics["LEAD_HARSH_HIGH_RATE"] > 0.05
+    fault_ids = {f.gate_id for f in diag_shriek.faults}
+    assert "breathing_lead_tritone_rate_out_of_band" in fault_ids
+    assert "breathing_lead_harsh_high_rate_out_of_band" in fault_ids
+    for f in diag_shriek.faults:
+        if f.gate_id in ("breathing_lead_tritone_rate_out_of_band", "breathing_lead_harsh_high_rate_out_of_band"):
+            assert f.severity == "warning"
+            assert f.track_role == "lead"
+    assert score_shriek < score_clean
+
+    # Non-opt-in pack (trap) emits zero tritone/harsh-high warnings on the same shrieking MIDI
+    trap = resolve_genre_pack("trap", include_user_dir=False, strict=True)
+    assert trap is not None
+    trap_plan = _valid_plan(
+        genre="trap",
+        bpm=140,
+        key="A",
+        mode="minor",
+        tracks=[
+            {"role": "drums", "instrument": "trap_kit"},
+            {"role": "bass", "instrument": "808"},
+            {"role": "keys", "instrument": "piano"},
+            {"role": "lead", "instrument": "synth_lead"},
+        ],
+        sections=[
+            {"name": "Intro", "type": "intro", "bars": 4, "energy": 0.35, "tension": 0.25},
+            {"name": "Chorus", "type": "chorus", "bars": 4, "energy": 0.88, "tension": 0.85},
+        ],
+        chord_map=[
+            {"bar": 1, "chord": "Am7"},
+            {"bar": 3, "chord": "Fmaj7"},
+            {"bar": 5, "chord": "Am7"},
+            {"bar": 7, "chord": "E7"},
+        ],
+        tension_curve=[0.25, 0.32, 0.42, 0.55, 0.72, 0.82, 0.90, 0.78],
+    )
+    _ts, trap_diags = evaluate_with_diagnostics(trap_plan, midi_path=shriek_midi, genre_pack=trap)
+    assert not any(
+        f.gate_id in ("breathing_lead_tritone_rate_out_of_band", "breathing_lead_harsh_high_rate_out_of_band")
+        for f in trap_diags[0].faults
+    )

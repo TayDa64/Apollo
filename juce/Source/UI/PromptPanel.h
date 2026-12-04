@@ -208,6 +208,10 @@ public:
     /** Slice 7 (#6 & #7b): Critique sections, live Arranger highlighting & targeted repair callbacks */
     void setSongSectionsForCritique(const std::vector<CritiqueSectionSpec>& sections);
     const std::vector<CritiqueSectionSpec>& getSongSectionsForCritique() const { return critiqueSections; }
+    void setSongTracksForCritique(const juce::StringArray& trackRoles);
+    const juce::StringArray& getSongTracksForCritique() const { return critiqueTrackRoles; }
+    void syncSongTracksForCritiqueFromProjectState();
+    static juce::StringArray extractTrackRolesFromTrackNames(const juce::StringArray& trackNames);
     static std::vector<CritiqueSectionSpec> extractSectionsFromGenerationResult(const GenerationResult& result,
                                                                                 int fallbackTotalBars = 64);
     void appendRegenerationNoticeCard(const juce::String& title,
@@ -338,6 +342,7 @@ public:
     bool isLastCardCritiqueExpanded() const;
     void setLastCardCritiqueExpanded(bool expanded);
     juce::StringArray getLastCardCritiqueSectionChipLabels() const;
+    juce::StringArray getLastCardCritiqueTrackChipLabels() const;
     int getChatScrollY() const { return chatViewport.getViewPositionY(); }
     void setChatScrollYForTesting(int y) { chatViewport.setViewPosition(0, juce::jmax(0, y)); }
     int getChatContentHeight() const { return chatContainer.getHeight(); }
@@ -478,6 +483,8 @@ private:
     juce::String activeSynthesisMixLabel;
     int activeSynthesisBpm = 0;
     std::vector<CritiqueSectionSpec> critiqueSections;
+    juce::StringArray critiqueTrackRoles;
+    juce::StringArray getEffectiveCritiqueTrackRoles() const;
 
     // Toggleable auto-attached Session Context chip
     juce::TextButton contextChipButton;

@@ -46,6 +46,39 @@ public:
         @param program  MIDI program number (0-127)
         @param bank     Effective MIDI bank number (0-16383), derived from CC0 (MSB) and CC32 (LSB) */
     virtual void midiProgramChange(int channel, int program, int bank) = 0;
+
+    /** Sample-accurate note-on forwarding (default delegates to midiNoteOn). */
+    virtual void midiNoteOnAtOffset(int channel, int note, float velocity, int sampleOffset)
+    {
+        juce::ignoreUnused(sampleOffset);
+        midiNoteOn(channel, note, velocity);
+    }
+
+    /** Sample-accurate note-off forwarding (default delegates to midiNoteOff). */
+    virtual void midiNoteOffAtOffset(int channel, int note, int sampleOffset)
+    {
+        juce::ignoreUnused(sampleOffset);
+        midiNoteOff(channel, note);
+    }
+
+    /** Called when a pitch-wheel event occurs during playback.
+        @param channel         0-based track index (derived from MIDI channel - 1)
+        @param pitchWheelValue 14-bit pitch wheel position (0-16383, center 8192)
+        @param sampleOffset    Sample offset within the current audio block */
+    virtual void midiPitchWheel(int channel, int pitchWheelValue, int sampleOffset = 0)
+    {
+        juce::ignoreUnused(channel, pitchWheelValue, sampleOffset);
+    }
+
+    /** Called when a control-change event occurs during playback.
+        @param channel          0-based track index (derived from MIDI channel - 1)
+        @param controllerNumber MIDI CC number (0-127)
+        @param controllerValue  MIDI CC value (0-127)
+        @param sampleOffset     Sample offset within the current audio block */
+    virtual void midiControlChange(int channel, int controllerNumber, int controllerValue, int sampleOffset = 0)
+    {
+        juce::ignoreUnused(channel, controllerNumber, controllerValue, sampleOffset);
+    }
 };
 
 //==============================================================================

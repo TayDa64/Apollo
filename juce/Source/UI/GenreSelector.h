@@ -104,8 +104,6 @@ struct GenreTemplate
         t.displayName = json.getProperty("display_name", t.id).toString();
         if (t.displayName.isEmpty())
             t.displayName = t.id;
-        if (t.id == "g_funk" && t.displayName.equalsIgnoreCase("G-Funk"))
-            t.displayName = "G-Funk (West Coast)";
         t.family = json.getProperty("family", "").toString();
         t.source = json.getProperty("source", "builtin").toString();
 

@@ -39,6 +39,7 @@ def _get_qenet_intervals() -> Dict[str, Tuple[int, ...]]:
 
 _PACK_TYPE: Optional[type] = None
 _RECIPE_TYPE: Optional[type] = None
+_ARCHETYPE_TYPE: Optional[type] = None
 
 try:
     from apollo_colab_kit.genre_mix import (
@@ -75,6 +76,20 @@ except Exception:  # pragma: no cover - defensive fallback if kit absent
     _kit_normalize_key = None  # type: ignore[assignment]
     _kit_resolve_pack = None  # type: ignore[assignment]
     _GENRE_PACKS_AVAILABLE = False
+
+try:
+    from apollo_colab_kit.genre_packs import (
+        GenreArchetypeV1,
+        list_genre_archetypes as _kit_list_archetypes,
+        select_genre_archetype as _kit_select_archetype,
+    )
+
+    _ARCHETYPE_TYPE = GenreArchetypeV1
+except Exception:  # pragma: no cover - graceful fallback before archetype engine is installed
+    GenreArchetypeV1 = Any  # type: ignore[misc,assignment]
+    _kit_list_archetypes = None  # type: ignore[assignment]
+    _kit_select_archetype = None  # type: ignore[assignment]
+    _ARCHETYPE_TYPE = None
 
 
 # Process-level Tier-2 runtime spec cache keyed by normalized lookup token (default search dirs only)
@@ -209,9 +224,131 @@ def resolve_genre_or_mix(
     return None
 
 
+def _resolve_genre_id_for_archetype(
+    genre_or_recipe: GenreOrMixInput,
+    *,
+    search_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    include_user_dir: bool = True,
+) -> Optional[str]:
+    if genre_or_recipe is None:
+        return None
+    if isinstance(genre_or_recipe, str):
+        pack = resolve_pack(
+            genre_or_recipe,
+            search_dirs=search_dirs,
+            include_user_dir=include_user_dir,
+        )
+        if pack is not None:
+            return str(pack.id)
+        return _normalize_lookup(genre_or_recipe) or None
+    pack = resolve_genre_or_mix(
+        genre_or_recipe,
+        search_dirs=search_dirs,
+        include_user_dir=include_user_dir,
+    )
+    if pack is not None:
+        base_id = str(getattr(pack, "id", "") or "").strip()
+        if base_id and base_id != "custom_mix":
+            return base_id
+        extends_id = str(getattr(pack, "extends", "") or "").strip()
+        if extends_id:
+            return extends_id
+    if isinstance(genre_or_recipe, dict):
+        base_genre = str(genre_or_recipe.get("base_genre") or "").strip()
+        if base_genre:
+            return _normalize_lookup(base_genre) or None
+    return None
+
+
+def list_runtime_archetypes(
+    genre_or_recipe: GenreOrMixInput,
+    *,
+    search_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    include_user_dir: bool = True,
+) -> List[Any]:
+    """Return all registered ``GenreArchetypeV1`` entries for a genre or mix recipe."""
+    if not _GENRE_PACKS_AVAILABLE or _kit_list_archetypes is None:
+        return []
+    genre_id = _resolve_genre_id_for_archetype(
+        genre_or_recipe,
+        search_dirs=search_dirs,
+        include_user_dir=include_user_dir,
+    )
+    if not genre_id:
+        return []
+    try:
+        return list(
+            _kit_list_archetypes(
+                genre_id,
+                search_dirs=search_dirs,
+                include_user_dir=include_user_dir,
+            )
+        )
+    except Exception:
+        return []
+
+
+def select_runtime_archetype(
+    genre_or_recipe: GenreOrMixInput,
+    *,
+    seed: Optional[int] = None,
+    prompt: str = "",
+    recent_archetype_ids: Optional[Sequence[str]] = None,
+    search_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    include_user_dir: bool = True,
+) -> Optional[Any]:
+    """Select a ``GenreArchetypeV1`` for *genre_or_recipe*, honoring prompt keywords and avoiding recent repeats."""
+    if not _GENRE_PACKS_AVAILABLE or _kit_select_archetype is None:
+        return None
+    genre_id = _resolve_genre_id_for_archetype(
+        genre_or_recipe,
+        search_dirs=search_dirs,
+        include_user_dir=include_user_dir,
+    )
+    if not genre_id:
+        return None
+    try:
+        return _kit_select_archetype(
+            genre_id,
+            seed=seed,
+            prompt=prompt,
+            avoid_ids=list(recent_archetype_ids) if recent_archetype_ids else None,
+            search_dirs=search_dirs,
+            include_user_dir=include_user_dir,
+        )
+    except Exception:
+        return None
+
+
+def _coerce_archetype_arg(
+    pack: Any,
+    archetype: Optional[Any],
+    *,
+    search_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    include_user_dir: bool = True,
+) -> Optional[Any]:
+    if archetype is None:
+        return None
+    if isinstance(archetype, str):
+        target = _normalize_lookup(archetype)
+        if not target:
+            return None
+        pack_id = str(getattr(pack, "id", "") or "").strip()
+        for cand in list_runtime_archetypes(
+            pack_id,
+            search_dirs=search_dirs,
+            include_user_dir=include_user_dir,
+        ):
+            if _normalize_lookup(str(getattr(cand, "id", ""))) == target:
+                return cand
+        return None
+    return archetype
+
+
 def get_runtime_spec(
     genre_or_alias: GenreOrMixInput,
     *,
+    archetype: Optional[Any] = None,
     search_dirs: Optional[Sequence[Union[str, Path]]] = None,
     include_user_dir: bool = True,
 ) -> Optional[Dict[str, Any]]:
@@ -227,7 +364,15 @@ def get_runtime_spec(
         )
         if pack is None:
             return None
+        resolved_arch = _coerce_archetype_arg(
+            pack,
+            archetype,
+            search_dirs=search_dirs,
+            include_user_dir=include_user_dir,
+        )
         try:
+            if resolved_arch is not None:
+                return _kit_compile_tier2(pack, archetype=resolved_arch)
             return _kit_compile_tier2(pack)
         except Exception:
             return None
@@ -236,7 +381,7 @@ def get_runtime_spec(
     if not key:
         return None
 
-    use_cache = search_dirs is None and include_user_dir
+    use_cache = search_dirs is None and include_user_dir and archetype is None
     if use_cache and key in _TIER2_CACHE:
         return _TIER2_CACHE[key]
 
@@ -250,8 +395,17 @@ def get_runtime_spec(
             _TIER2_CACHE[key] = None
         return None
 
+    resolved_arch = _coerce_archetype_arg(
+        pack,
+        archetype,
+        search_dirs=search_dirs,
+        include_user_dir=include_user_dir,
+    )
     try:
-        spec = _kit_compile_tier2(pack)
+        if resolved_arch is not None:
+            spec = _kit_compile_tier2(pack, archetype=resolved_arch)
+        else:
+            spec = _kit_compile_tier2(pack)
     except Exception:
         return None
 
@@ -266,6 +420,7 @@ def get_runtime_spec(
 def compile_local_brief(
     genre_or_alias: GenreOrMixInput,
     *,
+    archetype: Optional[Any] = None,
     search_dirs: Optional[Sequence[Union[str, Path]]] = None,
     include_user_dir: bool = True,
 ) -> Optional[str]:
@@ -279,7 +434,15 @@ def compile_local_brief(
     )
     if pack is None:
         return None
+    resolved_arch = _coerce_archetype_arg(
+        pack,
+        archetype,
+        search_dirs=search_dirs,
+        include_user_dir=include_user_dir,
+    )
     try:
+        if resolved_arch is not None:
+            return _kit_compile_tier0(pack, archetype=resolved_arch)
         return _kit_compile_tier0(pack)
     except Exception:
         return None
@@ -288,6 +451,7 @@ def compile_local_brief(
 def compile_frontier_brief(
     genre_or_alias: GenreOrMixInput,
     *,
+    archetype: Optional[Any] = None,
     search_dirs: Optional[Sequence[Union[str, Path]]] = None,
     include_user_dir: bool = True,
 ) -> Optional[str]:
@@ -301,7 +465,15 @@ def compile_frontier_brief(
     )
     if pack is None:
         return None
+    resolved_arch = _coerce_archetype_arg(
+        pack,
+        archetype,
+        search_dirs=search_dirs,
+        include_user_dir=include_user_dir,
+    )
     try:
+        if resolved_arch is not None:
+            return _kit_compile_tier1(pack, archetype=resolved_arch)
         return _kit_compile_tier1(pack)
     except Exception:
         return None
@@ -666,6 +838,7 @@ def extract_role_timelines(
 
 __all__ = [
     "ROCK_FAMILY_IDS",
+    "GenreArchetypeV1",
     "GenreMixRecipeV1",
     "GenreMixSlotsV1",
     "GenreOrMixInput",
@@ -673,6 +846,8 @@ __all__ = [
     "clear_adapter_cache",
     "resolve_pack",
     "resolve_genre_or_mix",
+    "list_runtime_archetypes",
+    "select_runtime_archetype",
     "get_runtime_spec",
     "compile_local_brief",
     "compile_frontier_brief",

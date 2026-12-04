@@ -85,6 +85,47 @@ _LEAD_ROLE_TOKENS = (
 )
 _BASS_ROLE_TOKENS = ("bass", "808", "sub", "log_drum", "logdrum")
 
+_PREFIX_ROLE_MAP: Dict[str, str] = {
+    "drums": "drums",
+    "drum": "drums",
+    "percussion": "drums",
+    "perc": "drums",
+    "bass": "bass",
+    "sub": "bass",
+    "keys": "keys",
+    "key": "keys",
+    "chords": "keys",
+    "chord": "keys",
+    "harmony": "keys",
+    "piano": "keys",
+    "guitar": "keys",
+    "brass": "keys",
+    "pad": "pad",
+    "strings": "strings",
+    "string": "strings",
+    "lead": "lead",
+    "melody": "lead",
+    "solo": "lead",
+    "fx": "fx",
+}
+
+
+def classify_track_role(track_name: str, channel: int = 0) -> Optional[str]:
+    """Classify a MIDI track role strictly from its ``'Role: ...'`` track-name prefix.
+
+    Returns ``'drums'`` on GM percussion channel 9, or one of
+    ``'drums' | 'bass' | 'keys' | 'lead' | 'pad' | 'strings' | 'fx'`` when
+    *track_name* starts with a recognized ``'<Role>:'`` prefix. Returns ``None``
+    for unnamed or unprefixed tracks so legacy fixtures keep exact fallback behavior.
+    """
+    if int(channel) == 9:
+        return "drums"
+    raw = str(track_name or "").strip()
+    if ":" not in raw:
+        return None
+    prefix = raw.split(":", 1)[0].strip().lower()
+    return _PREFIX_ROLE_MAP.get(prefix)
+
 
 def note_name_to_pitch_class(key: Union[int, str]) -> int:
     """Convert a key name (e.g. ``'A'``, ``'F#'``, ``'Bb'``) or int into pitch class ``0..11``."""
@@ -237,6 +278,7 @@ class MidiMirFeatures:
     critic_features: CriticFeatures
     fingerprint: Set[str] = field(default_factory=set)
     section_contrast: Optional[float] = None
+    breathing_metrics: Dict[str, float] = field(default_factory=dict)
 
 
 # =============================================================================
@@ -339,19 +381,56 @@ def extract_critic_features_from_midi(
         if ch != 9 and vel > 0 and int(pitch) < 60
     ]
 
-    tick_groups: Dict[int, List[int]] = defaultdict(list)
-    for (t, _dur, pitch, vel, ch, _name) in notes:
+    # Windowed per-track chord-role voicing bucketing (keys/pad/strings via "Role:" prefix)
+    # with anchored window max(1, tpb // 24) (20 ticks at 480 tpb). Falls back to exact-tick
+    # grouping across all tracks when no track declares a chord-role prefix (unnamed fixtures).
+    chord_track_notes: Dict[Tuple[int, str], List[Tuple[int, int]]] = defaultdict(list)
+    for (t, _dur, pitch, vel, ch, name) in notes:
         if ch == 9 or vel <= 0:
+            continue
+        role = classify_track_role(name, ch)
+        if role not in ("keys", "pad", "strings"):
             continue
         p = int(pitch)
         if 48 <= p <= 96:
-            tick_groups[int(t)].append(p)
+            chord_track_notes[(int(ch), name)].append((int(t), p))
 
-    voicings = [
-        sorted(v)
-        for t, v in sorted(tick_groups.items(), key=lambda kv: kv[0])
-        if len(v) >= 2
-    ]
+    if chord_track_notes:
+        window = max(1, int(ticks_per_beat) // 24)
+        timed_voicings: List[Tuple[int, List[int]]] = []
+        for _track_key, t_notes in chord_track_notes.items():
+            t_notes.sort(key=lambda pair: (pair[0], pair[1]))
+            anchor_tick: Optional[int] = None
+            cluster: List[int] = []
+            for onset, p in t_notes:
+                if anchor_tick is None:
+                    anchor_tick = onset
+                    cluster = [p]
+                elif (onset - anchor_tick) <= window:
+                    cluster.append(p)
+                else:
+                    if len(cluster) >= 2:
+                        timed_voicings.append((anchor_tick, sorted(cluster)))
+                    anchor_tick = onset
+                    cluster = [p]
+            if anchor_tick is not None and len(cluster) >= 2:
+                timed_voicings.append((anchor_tick, sorted(cluster)))
+        timed_voicings.sort(key=lambda pair: pair[0])
+        voicings = [v for _t, v in timed_voicings]
+    else:
+        tick_groups: Dict[int, List[int]] = defaultdict(list)
+        for (t, _dur, pitch, vel, ch, _name) in notes:
+            if ch == 9 or vel <= 0:
+                continue
+            p = int(pitch)
+            if 48 <= p <= 96:
+                tick_groups[int(t)].append(p)
+
+        voicings = [
+            sorted(v)
+            for t, v in sorted(tick_groups.items(), key=lambda kv: kv[0])
+            if len(v) >= 2
+        ]
 
     tpbar = _ticks_per_bar(ticks_per_beat, time_signature)
 
@@ -1280,6 +1359,139 @@ def compute_section_contrast(
     return round(max(0.0, min(1.0, sum(pair_scores) / float(len(pair_scores)))), 6)
 
 
+def compute_breathing_space_metrics(
+    note_events: Sequence[Tuple[int, int, int, int, int, str]],
+    *,
+    ticks_per_beat: int = 480,
+    time_signature: Tuple[int, int] = (4, 4),
+    total_bars: Optional[int] = None,
+) -> Dict[str, float]:
+    """Compute pure-Python breathing-space & texture metrics from 6-tuple MIDI events.
+
+    Metrics emitted (omitted when the required role is not present in *note_events*):
+    - ``LEAD_TRACKS``: count of distinct ``Lead:`` tracks with >= 1 note.
+    - ``LEAD_REST``: fraction of song bars with zero lead activity (``0.0..1.0``).
+    - ``LEAD_OVERLAP``: fraction of active lead ticks with >= 2 simultaneous lead notes.
+    - ``INTRO_BAR1_LAYERS``: count of distinct tracks active in bar 1 (bar index 0).
+    - ``BASS_LEAP``: mean octave leaps (``|dp| >= 11`` st) per song bar across bass tracks.
+    - ``LEAD_SYLLABLE``: mean lead note onsets per active lead bar.
+    - ``LEAD_TRITONE_RATE``: fraction of consecutive lead intervals equal to 6 semitones.
+    - ``LEAD_HARSH_HIGH_RATE``: fraction of lead notes strictly above MIDI 86 (D6).
+    """
+    if not note_events:
+        return {}
+
+    tpbar = _ticks_per_bar(ticks_per_beat, time_signature)
+    max_end = max(int(t) + max(int(d), 1) for t, d, _, v, _, _ in note_events if v > 0)
+    inferred_bars = max(1, (max_end - 1) // tpbar + 1)
+    n_bars = max(inferred_bars, int(total_bars or 0))
+
+    lead_tracks: Set[Tuple[int, str]] = set()
+    lead_notes: List[Tuple[int, int, int]] = []
+    lead_by_track: Dict[Tuple[int, str], List[Tuple[int, int]]] = defaultdict(list)
+    bass_by_track: Dict[Tuple[int, str], List[Tuple[int, int]]] = defaultdict(list)
+    bar1_tracks: Set[Tuple[int, str]] = set()
+
+    for start, dur, pitch, vel, ch, name in note_events:
+        if vel <= 0:
+            continue
+        st = int(start)
+        du = max(1, int(dur))
+        p = int(pitch)
+        tkey = (int(ch), name.strip() or ("drums" if ch == 9 else f"ch_{ch}"))
+
+        if st < tpbar and (st + du) > 0:
+            bar1_tracks.add(tkey)
+
+        role = classify_track_role(name, ch)
+        if role == "lead":
+            lead_tracks.add(tkey)
+            lead_notes.append((st, du, p))
+            lead_by_track[tkey].append((st, p))
+        elif role == "bass":
+            bass_by_track[tkey].append((st, p))
+
+    metrics: Dict[str, float] = {
+        "INTRO_BAR1_LAYERS": float(len(bar1_tracks)),
+    }
+
+    if lead_tracks and lead_notes:
+        metrics["LEAD_TRACKS"] = float(len(lead_tracks))
+
+        active_lead_bars: Set[int] = set()
+        onset_lead_bars: Set[int] = set()
+        sweep: List[Tuple[int, int]] = []
+        for st, du, _p in lead_notes:
+            if st < 0:
+                continue
+            b0 = st // tpbar
+            b1 = (st + du - 1) // tpbar
+            if 0 <= b0 < n_bars:
+                onset_lead_bars.add(b0)
+            for b in range(max(0, b0), min(n_bars, b1 + 1)):
+                active_lead_bars.add(b)
+            sweep.append((st, 1))
+            sweep.append((st + du, -1))
+
+        rest_bars = max(0, n_bars - len(active_lead_bars))
+        metrics["LEAD_REST"] = round(rest_bars / float(max(1, n_bars)), 6)
+
+        if onset_lead_bars:
+            metrics["LEAD_SYLLABLE"] = round(
+                len(lead_notes) / float(len(onset_lead_bars)), 6
+            )
+
+        # Sweep-line simultaneous lead overlap fraction
+        sweep.sort(key=lambda pair: (pair[0], pair[1]))
+        active = 0
+        active_ticks = 0
+        overlap_ticks = 0
+        prev_t = sweep[0][0]
+        for tick, delta in sweep:
+            dt = tick - prev_t
+            if dt > 0 and active > 0:
+                active_ticks += dt
+                if active >= 2:
+                    overlap_ticks += dt
+            active += delta
+            prev_t = tick
+        metrics["LEAD_OVERLAP"] = (
+            round(overlap_ticks / float(active_ticks), 6) if active_ticks > 0 else 0.0
+        )
+
+        # Consecutive tritone leap rate (|dp| == 6 semitones) computed per lead track
+        total_lead_intervals = 0
+        tritone_intervals = 0
+        for _tkey, lnotes in lead_by_track.items():
+            lnotes.sort(key=lambda pair: (pair[0], pair[1]))
+            for i in range(1, len(lnotes)):
+                total_lead_intervals += 1
+                if abs(lnotes[i][1] - lnotes[i - 1][1]) == 6:
+                    tritone_intervals += 1
+        metrics["LEAD_TRITONE_RATE"] = (
+            round(tritone_intervals / float(total_lead_intervals), 6)
+            if total_lead_intervals > 0
+            else 0.0
+        )
+
+        # Harsh high register rate: fraction of lead notes strictly above MIDI 86 (D6)
+        harsh_high_count = sum(1 for _st, _du, p in lead_notes if p > 86)
+        metrics["LEAD_HARSH_HIGH_RATE"] = round(
+            harsh_high_count / float(len(lead_notes)), 6
+        )
+
+    if bass_by_track:
+        leap_count = 0
+        for _tkey, bnotes in bass_by_track.items():
+            bnotes.sort(key=lambda pair: (pair[0], pair[1]))
+            for i in range(1, len(bnotes)):
+                if abs(bnotes[i][1] - bnotes[i - 1][1]) >= 11:
+                    leap_count += 1
+        metrics["BASS_LEAP"] = round(leap_count / float(max(1, n_bars)), 6)
+
+    return metrics
+
+
 # =============================================================================
 # UNIFIED MIDI MIR EXTRACTOR
 # =============================================================================
@@ -1373,6 +1585,13 @@ def extract_mir_features_from_midi(
             ticks_per_beat=ticks_per_beat,
         )
 
+    breathing = compute_breathing_space_metrics(
+        events,
+        ticks_per_beat=ticks_per_beat,
+        time_signature=time_signature,
+        total_bars=n_bars,
+    )
+
     return MidiMirFeatures(
         scale_consistency=sc,
         pce_1bar=pce["pce_1bar"],
@@ -1393,4 +1612,5 @@ def extract_mir_features_from_midi(
         critic_features=critic_features,
         fingerprint=fp,
         section_contrast=sec_contrast,
+        breathing_metrics=breathing,
     )

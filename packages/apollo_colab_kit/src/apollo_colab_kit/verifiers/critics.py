@@ -77,10 +77,33 @@ def compute_vlc(
             degenerate=True,
         )
 
+    # Collapse consecutive identical voicings so repeated comping stabs measure
+    # actual chord-to-chord voice leading rather than dragging VLC near 0.0.
+    collapsed: List[List[int]] = []
+    for raw_v in non_empty:
+        sv = sorted(raw_v)
+        if not collapsed or sv != collapsed[-1]:
+            collapsed.append(sv)
+
+    eff_threshold = max(0.5, float(threshold))
+    if len(collapsed) < 2:
+        return CriticResult(
+            name="VLC",
+            value=0.0,
+            threshold=round(eff_threshold, 4),
+            passed=True,
+            details=(
+                f"Avg voice-leading cost: 0.00 semitones/voice over 0 chord change(s) "
+                f"({len(non_empty)} identical voicings; threshold <= {eff_threshold:.2f})."
+            ),
+            score=1.0,
+            degenerate=False,
+        )
+
     costs: List[float] = []
-    for i in range(1, len(non_empty)):
-        a = sorted(non_empty[i - 1])
-        b = sorted(non_empty[i])
+    for i in range(1, len(collapsed)):
+        a = list(collapsed[i - 1])
+        b = list(collapsed[i])
 
         while len(a) < len(b):
             a.append(a[-1] if a else 60)
@@ -91,7 +114,6 @@ def compute_vlc(
         costs.append(cost)
 
     avg_cost = statistics.mean(costs)
-    eff_threshold = max(0.5, float(threshold))
     passed = avg_cost <= eff_threshold
 
     # Smooth [0, 1] score: <= ideal -> 1.0, decays linearly to 0.0 at 3x threshold

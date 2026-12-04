@@ -26,10 +26,12 @@ from .dataset_record import (
     validate_dataset_record,
 )
 from .genre_pack import (
+    GENRE_ARCHETYPE_SCHEMA_VERSION,
     GENRE_PACK_SCHEMA_VERSION,
     BassKickModeLiteral,
     ForbiddenSignatureSpecV1,
     FormSectionTemplateV1,
+    GenreArchetypeV1,
     GenrePackExemplarV1,
     GenrePackFormV1,
     GenrePackHarmonyV1,
@@ -57,6 +59,7 @@ from .genre_pack import (
     VoicingSpecV1,
     VoicingStyleLiteral,
     export_genre_pack_json_schema,
+    validate_genre_archetype,
     validate_genre_pack,
 )
 from .instrument_patch import (
@@ -201,6 +204,7 @@ __all__ = [
     "validate_dataset_record",
     # GenrePack v1
     "GENRE_PACK_SCHEMA_VERSION",
+    "GENRE_ARCHETYPE_SCHEMA_VERSION",
     "ProvenanceSourceLiteral",
     "ProvenanceStatusLiteral",
     "SubdivisionGridLiteral",
@@ -232,6 +236,8 @@ __all__ = [
     "GenrePackV1",
     "validate_genre_pack",
     "export_genre_pack_json_schema",
+    "GenreArchetypeV1",
+    "validate_genre_archetype",
     # RSI additive records
     "DIAGNOSTIC_SCHEMA_VERSION",
     "FEEDBACK_SCHEMA_VERSION",

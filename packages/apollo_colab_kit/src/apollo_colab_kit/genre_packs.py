@@ -34,8 +34,11 @@ from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Set, 
 import yaml
 
 from .schemas.genre_pack import (
+    GENRE_ARCHETYPE_SCHEMA_VERSION,
     GENRE_PACK_SCHEMA_VERSION,
+    GenreArchetypeV1,
     GenrePackV1,
+    validate_genre_archetype,
     validate_genre_pack,
 )
 
@@ -160,7 +163,26 @@ def _iter_yaml_files(root: Path) -> List[Path]:
         return []
     files: List[Path] = []
     for ext in ("*.yaml", "*.yml"):
-        files.extend(root.rglob(ext))
+        for path in root.rglob(ext):
+            try:
+                rel_parts = [p.lower() for p in path.relative_to(root).parts[:-1]]
+            except ValueError:
+                rel_parts = []
+            if "archetypes" in rel_parts:
+                continue
+            files.append(path)
+    return sorted(set(files), key=lambda p: str(p).lower())
+
+
+def _iter_archetype_yaml_files(root: Path) -> List[Path]:
+    if not root.is_dir():
+        return []
+    target = root if root.name.lower() == "archetypes" else (root / "archetypes")
+    if not target.is_dir():
+        return []
+    files: List[Path] = []
+    for ext in ("*.yaml", "*.yml"):
+        files.extend(target.rglob(ext))
     return sorted(set(files), key=lambda p: str(p).lower())
 
 
@@ -214,6 +236,8 @@ class GenrePackRegistry:
                 data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     raise GenrePackError(f"Expected YAML mapping in {yaml_path}")
+                if data.get("schema_version") == GENRE_ARCHETYPE_SCHEMA_VERSION:
+                    continue
                 pack_id = str(data.get("id") or "").strip()
                 if not pack_id:
                     raise GenrePackError(f"Missing required 'id' field in {yaml_path}")
@@ -346,11 +370,13 @@ class GenrePackRegistry:
 # =============================================================================
 
 _DEFAULT_REGISTRIES: Dict[bool, GenrePackRegistry] = {}
+_DEFAULT_ARCHETYPES: Dict[bool, Dict[str, List[GenreArchetypeV1]]] = {}
 
 
 def clear_genre_pack_cache() -> None:
-    """Clear the cached default ``GenrePackRegistry`` instances (e.g. after drop-in edits)."""
+    """Clear the cached default ``GenrePackRegistry`` and archetype caches."""
     _DEFAULT_REGISTRIES.clear()
+    _DEFAULT_ARCHETYPES.clear()
 
 
 def load_genre_pack_registry(
@@ -425,6 +451,221 @@ def get_all_genre_aliases(
 
 
 # =============================================================================
+# DECLARATIVE GENRE ARCHETYPE DISCOVERY & PALETTE ROTATION
+# =============================================================================
+
+
+def _parse_archetype_yaml_file(yaml_path: Path) -> List[GenreArchetypeV1]:
+    data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    if data is None:
+        return []
+
+    raw_items: List[Dict[str, Any]] = []
+    file_genre_id: Optional[str] = None
+    file_schema_version = GENRE_ARCHETYPE_SCHEMA_VERSION
+
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                raise GenrePackError(f"Expected archetype mapping in {yaml_path}")
+            raw_items.append(copy.deepcopy(item))
+    elif isinstance(data, dict):
+        if "archetypes" in data:
+            file_genre_id = str(data.get("genre_id") or "").strip() or None
+            file_schema_version = str(
+                data.get("schema_version") or GENRE_ARCHETYPE_SCHEMA_VERSION
+            )
+            entries = data.get("archetypes")
+            if not isinstance(entries, list):
+                raise GenrePackError(f"'archetypes' must be a list in {yaml_path}")
+            for item in entries:
+                if not isinstance(item, dict):
+                    raise GenrePackError(f"Expected archetype mapping in {yaml_path}")
+                raw_items.append(copy.deepcopy(item))
+        else:
+            raw_items.append(copy.deepcopy(data))
+    else:
+        raise GenrePackError(f"Expected YAML mapping or list in {yaml_path}")
+
+    parsed: List[GenreArchetypeV1] = []
+    for item in raw_items:
+        if "genre_id" not in item and file_genre_id:
+            item["genre_id"] = file_genre_id
+        if "schema_version" not in item:
+            item["schema_version"] = file_schema_version
+        parsed.append(validate_genre_archetype(item))
+    return parsed
+
+
+def _load_all_archetypes(
+    *,
+    search_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    include_user_dir: bool = True,
+    user_dir: Optional[Union[str, Path]] = None,
+) -> Dict[str, List[GenreArchetypeV1]]:
+    use_cache = search_dirs is None and user_dir is None
+    if use_cache and include_user_dir in _DEFAULT_ARCHETYPES:
+        return _DEFAULT_ARCHETYPES[include_user_dir]
+
+    ordered_dirs: List[Path] = []
+    if search_dirs is not None:
+        for d in search_dirs:
+            ordered_dirs.append(Path(d))
+    else:
+        builtin = find_builtin_genre_packs_dir()
+        if builtin is not None:
+            ordered_dirs.append(builtin)
+
+    if include_user_dir:
+        u_dir = Path(user_dir) if user_dir is not None else USER_GENRE_PACKS_DIR
+        if u_dir.is_dir():
+            ordered_dirs.append(u_dir)
+
+    by_genre: Dict[str, Dict[str, GenreArchetypeV1]] = {}
+    for directory in ordered_dirs:
+        for yaml_path in _iter_archetype_yaml_files(directory):
+            for arch in _parse_archetype_yaml_file(yaml_path):
+                gid = normalize_genre_key(arch.genre_id)
+                bucket = by_genre.setdefault(gid, {})
+                bucket[arch.id] = arch
+
+    result: Dict[str, List[GenreArchetypeV1]] = {
+        gid: list(bucket.values()) for gid, bucket in by_genre.items()
+    }
+    if use_cache:
+        _DEFAULT_ARCHETYPES[include_user_dir] = result
+    return result
+
+
+def _resolve_archetype_genre_id(
+    genre_id: str,
+    *,
+    search_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    include_user_dir: bool = True,
+) -> str:
+    norm = normalize_genre_key(genre_id)
+    if not norm:
+        return ""
+    try:
+        pack = resolve_genre_pack(
+            genre_id,
+            search_dirs=search_dirs,
+            include_user_dir=include_user_dir,
+            strict=False,
+        )
+        if pack is not None:
+            return normalize_genre_key(pack.id)
+    except Exception:
+        pass
+    return norm
+
+
+def _normalize_keyword_phrase(raw: str) -> str:
+    return normalize_genre_key(raw).replace("_", " ")
+
+
+def list_genre_archetypes(
+    genre_id: str,
+    *,
+    search_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    include_user_dir: bool = True,
+    user_dir: Optional[Union[str, Path]] = None,
+) -> List[GenreArchetypeV1]:
+    """Return all declarative ``GenreArchetypeV1`` definitions for *genre_id* (or alias)."""
+    canonical = _resolve_archetype_genre_id(
+        genre_id,
+        search_dirs=search_dirs,
+        include_user_dir=include_user_dir,
+    )
+    if not canonical:
+        return []
+    all_archetypes = _load_all_archetypes(
+        search_dirs=search_dirs,
+        include_user_dir=include_user_dir,
+        user_dir=user_dir,
+    )
+    return list(all_archetypes.get(canonical, ()))
+
+
+def select_genre_archetype(
+    genre_id: str,
+    *,
+    seed: Optional[int] = None,
+    prompt: str = "",
+    avoid_ids: Optional[Sequence[str]] = None,
+    search_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    include_user_dir: bool = True,
+    user_dir: Optional[Union[str, Path]] = None,
+) -> Optional[GenreArchetypeV1]:
+    """Select an archetype for *genre_id*, honoring prompt keywords first then rotating cleanly.
+
+    Selection order:
+    1. If *prompt* matches one or more archetype ``prompt_keywords`` on word boundaries,
+       pick the highest-scoring match (breaking ties by avoiding ``avoid_ids`` then *seed*).
+    2. Otherwise, filter out ``avoid_ids`` so consecutive generations rotate cleanly through
+       all archetypes without back-to-back repeats, then pick deterministically via *seed*
+       (or index ``0`` when *seed* is ``None``).
+    """
+    archetypes = list_genre_archetypes(
+        genre_id,
+        search_dirs=search_dirs,
+        include_user_dir=include_user_dir,
+        user_dir=user_dir,
+    )
+    if not archetypes:
+        return None
+
+    avoid_list = [
+        normalize_genre_key(a)
+        for a in (avoid_ids or ())
+        if str(a or "").strip()
+    ]
+    avoid_set = set(avoid_list)
+
+    # 1. Explicit prompt keyword match wins first
+    norm_prompt = _normalize_keyword_phrase(prompt)
+    if norm_prompt:
+        padded_prompt = f" {norm_prompt} "
+        scored: List[Tuple[Tuple[int, int], GenreArchetypeV1]] = []
+        for arch in archetypes:
+            matched_phrases: Set[str] = set()
+            for kw in arch.prompt_keywords:
+                kw_norm = _normalize_keyword_phrase(kw)
+                if kw_norm and f" {kw_norm} " in padded_prompt:
+                    matched_phrases.add(kw_norm)
+            if matched_phrases:
+                max_len = max(len(p) for p in matched_phrases)
+                scored.append(((len(matched_phrases), max_len), arch))
+        if scored:
+            best_score = max(score for score, _ in scored)
+            top_matches = [arch for score, arch in scored if score == best_score]
+            if len(top_matches) > 1 and avoid_set:
+                fresh_top = [
+                    a for a in top_matches if normalize_genre_key(a.id) not in avoid_set
+                ]
+                if fresh_top:
+                    top_matches = fresh_top
+            idx = 0 if seed is None else (abs(int(seed)) % len(top_matches))
+            return top_matches[idx]
+
+    # 2. Deterministic rotation avoiding recently used archetypes
+    candidates = [
+        a for a in archetypes if normalize_genre_key(a.id) not in avoid_set
+    ]
+    if not candidates:
+        if len(archetypes) > 1 and avoid_list:
+            last_used = avoid_list[-1]
+            candidates = [
+                a for a in archetypes if normalize_genre_key(a.id) != last_used
+            ]
+        if not candidates:
+            candidates = list(archetypes)
+
+    idx = 0 if seed is None else (abs(int(seed)) % len(candidates))
+    return candidates[idx]
+
+
+# =============================================================================
 # 3-TIER PROMPT & RUNTIME COMPILER
 # =============================================================================
 
@@ -463,36 +704,78 @@ def _format_targets_compact(pack: GenrePackV1) -> str:
     return ", ".join(items)
 
 
-def compile_tier0_local_brief(pack: GenrePackV1) -> str:
+def _resolve_effective_primary_scale(
+    pack: GenrePackV1,
+    archetype: Optional[GenreArchetypeV1],
+):
+    prim = pack.primary_scale
+    if archetype is None:
+        return prim
+    wanted = normalize_genre_key(archetype.primary_scale)
+    if not wanted:
+        return prim
+    for scale in pack.harmony.scale_systems:
+        if normalize_genre_key(scale.name) == wanted:
+            return scale
+    for scale in pack.harmony.scale_systems:
+        if normalize_genre_key(scale.score_plan_mode_fallback) == wanted:
+            return scale
+    return prim
+
+
+def compile_tier0_local_brief(
+    pack: GenrePackV1,
+    *,
+    archetype: Optional[GenreArchetypeV1] = None,
+) -> str:
     """Compile a compact ~150-220 token DNA card for Apollo Local (Gemma 4 4K context)."""
     parent_note = f" (extends {pack.extends})" if pack.extends else ""
     num, den = pack.rhythm.default_meter
-    bpm_lo, bpm_hi = pack.rhythm.bpm_range
-    sw_lo, sw_hi = pack.rhythm.swing_range
-    prim = pack.primary_scale
+    bpm_lo, bpm_hi = archetype.bpm_range if archetype is not None else pack.rhythm.bpm_range
+    default_bpm = archetype.default_bpm if archetype is not None else pack.rhythm.default_bpm
+    sw_lo, sw_hi = archetype.swing_range if archetype is not None else pack.rhythm.swing_range
+    prim = _resolve_effective_primary_scale(pack, archetype)
     iv_str = ",".join(str(x) for x in prim.intervals)
-    keys_str = ",".join(pack.harmony.preferred_keys[:4])
+    eff_keys = (
+        archetype.preferred_keys
+        if (archetype is not None and archetype.preferred_keys)
+        else pack.harmony.preferred_keys
+    )
+    keys_str = ",".join(eff_keys[:4])
 
-    v_cyc = _format_cycle(pack.harmony.grammar.section_cycles, "verse")
-    c_cyc = _format_cycle(pack.harmony.grammar.section_cycles, "chorus")
+    eff_cycles = copy.deepcopy(pack.harmony.grammar.section_cycles)
+    if archetype is not None and archetype.section_cycles:
+        for sec_key, sec_opts in archetype.section_cycles.items():
+            if sec_opts:
+                eff_cycles[sec_key] = copy.deepcopy(sec_opts)
+
+    v_cyc = _format_cycle(eff_cycles, "verse")
+    c_cyc = _format_cycle(eff_cycles, "chorus")
     v_lo, v_hi = pack.harmony.voicing.voices_range
 
-    req_inst = ",".join(pack.roles.mandatory_instruments[:6]) or ",".join(pack.roles.mandatory_roles[:5])
+    if archetype is not None and archetype.role_instruments:
+        req_list = list(dict.fromkeys([*archetype.role_instruments.values(), *pack.roles.mandatory_instruments]))
+        req_inst = ",".join(req_list[:6])
+    else:
+        req_inst = ",".join(pack.roles.mandatory_instruments[:6]) or ",".join(pack.roles.mandatory_roles[:5])
     forbid_all = list(dict.fromkeys([*pack.roles.forbidden_instruments, *pack.roles.forbidden_drums]))
     forbid_str = ",".join(forbid_all[:6]) if forbid_all else "none"
 
     hint_parts: List[str] = []
     for role in ("drums", "bass", "keys", "lead"):
-        spec = pack.roles.role_specs.get(role)
-        if spec and spec.pattern_hints:
-            hint_parts.append(f"{role}={spec.pattern_hints[0]}")
+        if archetype is not None and role in archetype.pattern_hints:
+            hint_parts.append(f"{role}={archetype.pattern_hints[role]}")
+        else:
+            spec = pack.roles.role_specs.get(role)
+            if spec and spec.pattern_hints:
+                hint_parts.append(f"{role}={spec.pattern_hints[0]}")
     hints_str = ", ".join(hint_parts) if hint_parts else "genre_idiomatic"
 
     lines = [
         f"[GENRE: {pack.id}{parent_note}]",
         (
             f"METER: {num}/{den} ({pack.rhythm.feel}, {pack.rhythm.subdivision_grid}) | "
-            f"BPM: {int(bpm_lo)}-{int(bpm_hi)} (def {int(pack.rhythm.default_bpm)}) | "
+            f"BPM: {int(bpm_lo)}-{int(bpm_hi)} (def {int(default_bpm)}) | "
             f"SWING: {sw_lo:.2f}-{sw_hi:.2f}"
         ),
         (
@@ -508,13 +791,33 @@ def compile_tier0_local_brief(pack: GenrePackV1) -> str:
         _compact_form_line(pack),
         f"TARGETS: {_format_targets_compact(pack)}",
     ]
+    if archetype is not None:
+        lines.append(
+            f"ARCHETYPE: {archetype.id} ({archetype.name}) | MOTIF: {archetype.melody_motif_family}"
+        )
     return "\n".join(lines)
 
 
-def compile_tier1_frontier_brief(pack: GenrePackV1) -> str:
+def compile_tier1_frontier_brief(
+    pack: GenrePackV1,
+    *,
+    archetype: Optional[GenreArchetypeV1] = None,
+) -> str:
     """Compile a rich ~450-650 token producer brief for Frontier ACP / BYOK models."""
-    tier0 = compile_tier0_local_brief(pack)
+    tier0 = compile_tier0_local_brief(pack, archetype=archetype)
     sections: List[str] = [tier0, ""]
+
+    if archetype is not None:
+        inst_str = ", ".join(f"{r}={i}" for r, i in archetype.role_instruments.items()) or "default"
+        hint_str = ", ".join(f"{r}={h}" for r, h in archetype.pattern_hints.items()) or "default"
+        accents_str = ", ".join(f"{k}={v}" for k, v in archetype.drum_accents.items()) or "none"
+        sections.append("ACTIVE ARCHETYPE:")
+        sections.append(f"  - {archetype.id}: {archetype.name} — {archetype.description}")
+        sections.append(
+            f"  - Palette: {inst_str} | Motif: {archetype.melody_motif_family}"
+        )
+        sections.append(f"  - Pattern Hints: {hint_str} | Drum Accents: {accents_str}")
+        sections.append("")
 
     # Scales & Harmonic Grammar
     scale_lines = [
@@ -617,7 +920,11 @@ def _derive_groove_clock_grid(pack: GenrePackV1) -> str:
     return "straight_8" if pack.rhythm.subdivision_grid == "8th" else "straight_16"
 
 
-def compile_tier2_runtime_spec(pack: GenrePackV1) -> Dict[str, Any]:
+def compile_tier2_runtime_spec(
+    pack: GenrePackV1,
+    *,
+    archetype: Optional[GenreArchetypeV1] = None,
+) -> Dict[str, Any]:
     """Compile a structured Tier-2 runtime dictionary for deterministic MIDI/groove/strategy layers.
 
     Consumed directly by:
@@ -626,10 +933,33 @@ def compile_tier2_runtime_spec(pack: GenrePackV1) -> Dict[str, Any]:
     - ``multimodal_gen/genre_harmony.py``
     - ``multimodal_gen/groove_clock.py``
     - ``multimodal_gen/strategies/declarative_strategy.py``
-    """
-    prim = pack.primary_scale
-    swing_ratio = round(0.50 + min(0.34, max(0.0, pack.rhythm.default_swing)) * 0.50, 4)
 
+    When *archetype* is provided, overlays its ``role_instruments``, ``pattern_hints``,
+    ``drum_accents``, ``melody_motif_family``, ``bpm_range`` / ``default_bpm``,
+    ``swing_range`` / ``default_swing``, ``preferred_keys``, ``primary_scale``, and
+    ``section_cycles``, and attaches top-level ``"archetype"`` metadata.
+    """
+    prim = _resolve_effective_primary_scale(pack, archetype)
+    eff_bpm_range = list(archetype.bpm_range) if archetype is not None else list(pack.rhythm.bpm_range)
+    eff_default_bpm = archetype.default_bpm if archetype is not None else pack.rhythm.default_bpm
+    eff_swing_range = list(archetype.swing_range) if archetype is not None else list(pack.rhythm.swing_range)
+    eff_default_swing = archetype.default_swing if archetype is not None else pack.rhythm.default_swing
+    swing_ratio = round(0.50 + min(0.34, max(0.0, eff_default_swing)) * 0.50, 4)
+
+    eff_preferred_keys = (
+        list(archetype.preferred_keys)
+        if (archetype is not None and archetype.preferred_keys)
+        else list(pack.harmony.preferred_keys)
+    )
+    eff_section_cycles = copy.deepcopy(pack.harmony.grammar.section_cycles)
+    if archetype is not None and archetype.section_cycles:
+        for sec_name, cycles in archetype.section_cycles.items():
+            if cycles:
+                eff_section_cycles[sec_name] = copy.deepcopy(cycles)
+
+    role_specs_out: Dict[str, Dict[str, Any]] = {
+        r: rs.model_dump(mode="json") for r, rs in pack.roles.role_specs.items()
+    }
     pattern_hints_by_role: Dict[str, List[str]] = {
         role: list(rspec.pattern_hints)
         for role, rspec in pack.roles.role_specs.items()
@@ -638,6 +968,21 @@ def compile_tier2_runtime_spec(pack: GenrePackV1) -> Dict[str, Any]:
         role: rspec.default_instrument
         for role, rspec in pack.roles.role_specs.items()
     }
+
+    if archetype is not None:
+        for role, inst in archetype.role_instruments.items():
+            default_instruments_by_role[role] = inst
+            if role in role_specs_out:
+                role_specs_out[role]["default_instrument"] = inst
+                allowed = role_specs_out[role].get("allowed_instruments")
+                if isinstance(allowed, list) and allowed and inst not in allowed:
+                    role_specs_out[role]["allowed_instruments"] = [inst, *allowed]
+        for role, hint in archetype.pattern_hints.items():
+            existing = list(pattern_hints_by_role.get(role) or [])
+            merged_hints = [hint, *[h for h in existing if h != hint]]
+            pattern_hints_by_role[role] = merged_hints
+            if role in role_specs_out:
+                role_specs_out[role]["pattern_hints"] = list(merged_hints)
 
     return {
         "schema_version": pack.schema_version,
@@ -648,16 +993,17 @@ def compile_tier2_runtime_spec(pack: GenrePackV1) -> Dict[str, Any]:
         "extends": pack.extends,
         "mixins": list(pack.mixins),
         "aliases": list(pack.aliases),
+        "archetype": archetype.to_schema_dict() if archetype is not None else None,
         "rhythm": {
-            "bpm_range": list(pack.rhythm.bpm_range),
-            "default_bpm": pack.rhythm.default_bpm,
+            "bpm_range": eff_bpm_range,
+            "default_bpm": eff_default_bpm,
             "allowed_meters": [list(m) for m in pack.rhythm.allowed_meters],
             "default_meter": list(pack.rhythm.default_meter),
             "subdivision_grid": pack.rhythm.subdivision_grid,
             "groove_clock_grid": _derive_groove_clock_grid(pack),
             "feel": pack.rhythm.feel,
-            "swing_range": list(pack.rhythm.swing_range),
-            "default_swing": pack.rhythm.default_swing,
+            "swing_range": eff_swing_range,
+            "default_swing": eff_default_swing,
             "swing_ratio": swing_ratio,
             "backbeat_beats": list(pack.rhythm.backbeat_beats),
             "hihat_density": pack.rhythm.hihat_density,
@@ -665,16 +1011,17 @@ def compile_tier2_runtime_spec(pack: GenrePackV1) -> Dict[str, Any]:
             "half_time_snare": pack.rhythm.half_time_snare,
             "groove_template": pack.rhythm.groove_template.model_dump(mode="json"),
             "timelines": [t.model_dump(mode="json") for t in pack.rhythm.timelines],
+            "drum_accents": copy.deepcopy(archetype.drum_accents) if archetype is not None else {},
         },
         "harmony": {
-            "preferred_keys": list(pack.harmony.preferred_keys),
+            "preferred_keys": eff_preferred_keys,
             "primary_scale": prim.model_dump(mode="json"),
             "scale_systems": [s.model_dump(mode="json") for s in pack.harmony.scale_systems],
             "scale_intervals": {s.name: list(s.intervals) for s in pack.harmony.scale_systems},
             "score_plan_mode_fallback": prim.score_plan_mode_fallback,
             "harmonic_rhythm_bars": list(pack.harmony.harmonic_rhythm_bars),
             "voicing": pack.harmony.voicing.model_dump(mode="json"),
-            "section_cycles": copy.deepcopy(pack.harmony.grammar.section_cycles),
+            "section_cycles": eff_section_cycles,
             "cadence_turnarounds": copy.deepcopy(pack.harmony.grammar.cadence_turnarounds),
             "qenet_mode": pack.harmony.grammar.qenet_mode,
         },
@@ -691,11 +1038,10 @@ def compile_tier2_runtime_spec(pack: GenrePackV1) -> Dict[str, Any]:
             "forbidden_signatures": [
                 sig.model_dump(mode="json") for sig in pack.roles.forbidden_signatures
             ],
-            "role_specs": {
-                r: rs.model_dump(mode="json") for r, rs in pack.roles.role_specs.items()
-            },
+            "role_specs": role_specs_out,
             "pattern_hints_by_role": pattern_hints_by_role,
             "default_instruments_by_role": default_instruments_by_role,
+            "melody_motif_family": archetype.melody_motif_family if archetype is not None else None,
         },
         "form": pack.form.model_dump(mode="json"),
         "verifiers": pack.verifiers.model_dump(mode="json"),
@@ -706,20 +1052,25 @@ def compile_tier2_runtime_spec(pack: GenrePackV1) -> Dict[str, Any]:
 def compile_genre_prompt(
     pack: GenrePackV1,
     tier: Literal[0, 1, 2] = 0,
+    *,
+    archetype: Optional[GenreArchetypeV1] = None,
 ) -> Union[str, Dict[str, Any]]:
     """Dispatch to Tier-0 local brief, Tier-1 frontier brief, or Tier-2 runtime spec."""
     if tier == 0:
-        return compile_tier0_local_brief(pack)
+        return compile_tier0_local_brief(pack, archetype=archetype)
     if tier == 1:
-        return compile_tier1_frontier_brief(pack)
+        return compile_tier1_frontier_brief(pack, archetype=archetype)
     if tier == 2:
-        return compile_tier2_runtime_spec(pack)
+        return compile_tier2_runtime_spec(pack, archetype=archetype)
     raise ValueError(f"Unsupported compiler tier: {tier!r} (expected 0, 1, or 2)")
 
 
 __all__ = [
+    "GENRE_ARCHETYPE_SCHEMA_VERSION",
     "MAX_INHERITANCE_DEPTH",
     "USER_GENRE_PACKS_DIR",
+    "GenreArchetypeV1",
+    "validate_genre_archetype",
     "GenrePackError",
     "GenrePackCycleError",
     "GenrePackDepthError",
@@ -733,6 +1084,8 @@ __all__ = [
     "resolve_genre_pack",
     "list_genre_packs",
     "get_all_genre_aliases",
+    "list_genre_archetypes",
+    "select_genre_archetype",
     "compile_tier0_local_brief",
     "compile_tier1_frontier_brief",
     "compile_tier2_runtime_spec",

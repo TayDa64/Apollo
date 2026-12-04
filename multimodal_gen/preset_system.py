@@ -599,6 +599,25 @@ GENRE_PRESETS: Dict[str, PresetConfig] = {
         tags={"funk", "groove", "syncopated", "pocket"},
     ),
 
+    "g_funk_90s": PresetConfig(
+        name="g_funk_90s",
+        category=PresetCategory.GENRE,
+        description="1990s West Coast G-Funk with laid-back 16th swing, warm Moog bass, and silky synth leads",
+        swing_amount=0.12,
+        microtiming_intensity=0.25,
+        groove_tightness=0.82,
+        humanize_amount=0.30,
+        ghost_note_probability=0.18,
+        timing_variance=0.12,
+        velocity_range=(62, 114),
+        tension_arc_shape="wave",
+        tension_intensity=0.65,
+        variation_intensity=0.35,
+        pattern_intensity="medium",
+        accent_strength=0.55,
+        tags={"g_funk", "west_coast", "90s", "funk", "hip_hop"},
+    ),
+
     "cinematic_orchestral": PresetConfig(
         name="cinematic_orchestral",
         category=PresetCategory.GENRE,

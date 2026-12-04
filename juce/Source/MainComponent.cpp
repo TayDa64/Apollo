@@ -1747,7 +1747,10 @@ void MainComponent::onProjectLoaded(const juce::File& file)
     {
         const auto sections = extractSongSectionsForCritique(nullptr);
         if (promptPanel)
+        {
             promptPanel->setSongSectionsForCritique(sections);
+            promptPanel->syncSongTracksForCritiqueFromProjectState();
+        }
         if (visualizationPanel)
             visualizationPanel->setSongSections(sections);
     }
@@ -5198,7 +5201,10 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
         {
             const auto sections = extractSongSectionsForCritique(&result);
             if (promptPanel)
+            {
                 promptPanel->setSongSectionsForCritique(sections);
+                promptPanel->syncSongTracksForCritiqueFromProjectState();
+            }
             if (visualizationPanel)
                 visualizationPanel->setSongSections(sections);
         }
@@ -6170,7 +6176,10 @@ void MainComponent::fileSelected(const juce::File& file)
     {
         const auto sections = extractSongSectionsForCritique(nullptr);
         if (promptPanel)
+        {
             promptPanel->setSongSectionsForCritique(sections);
+            promptPanel->syncSongTracksForCritiqueFromProjectState();
+        }
         if (visualizationPanel)
         {
             visualizationPanel->setSongSections(sections);

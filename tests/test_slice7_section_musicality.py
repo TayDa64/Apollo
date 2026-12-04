@@ -190,7 +190,7 @@ def test_funk_pack_g_funk_display_name_and_enriched_section_cycles():
 
     gfunk = resolve_genre_pack("g_funk", include_user_dir=False, strict=True)
     assert gfunk is not None
-    assert gfunk.display_name == "G-Funk (West Coast)"
+    assert gfunk.display_name == "G-Funk"
 
     # All flagship packs define rich section_cycles across all 7 section archetypes
     flagship_ids = (

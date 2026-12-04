@@ -288,6 +288,7 @@ class ScorePlanExecutionContext:
     scale_intervals: Optional[Tuple[int, ...]] = None
     bass_kick_mode: Optional[str] = None
     is_duet_mode: bool = False
+    archetype_id: Optional[str] = None
 
     def chord_for_bar(self, bar_1based: int) -> ParsedChord:
         if bar_1based in self.chord_map_by_bar:
@@ -333,6 +334,10 @@ _INSTRUMENT_GM_PROGRAMS: Dict[str, int] = {
     "guitar": 27,
     "electric_guitar": 27,
     "clean_guitar": 27,
+    "wah_guitar": 28,
+    "wah_rhythm_guitar": 28,
+    "funk_guitar": 28,
+    "muted_guitar": 28,
     "overdrive_guitar": 29,
     "distortion_guitar": 30,
     "bass": 33,
@@ -343,7 +348,11 @@ _INSTRUMENT_GM_PROGRAMS: Dict[str, int] = {
     "contrabass": 32,
     "slap_bass": 36,
     "synth_bass": 38,
+    "synth_bass_2": 39,
+    "rubbery_bass": 39,
+    "octave_bass": 39,
     "moog_bass": 38,
+    "moog_sub": 38,
     "moog": 38,
     "sub_bass": 38,
     "808": 38,
@@ -363,6 +372,9 @@ _INSTRUMENT_GM_PROGRAMS: Dict[str, int] = {
     "french_horn": 60,
     "brass": 61,
     "horns": 61,
+    "brass_stabs": 61,
+    "synth_brass": 61,
+    "funk_brass": 61,
     "soprano_sax": 64,
     "alto_sax": 65,
     "sax": 66,
@@ -371,13 +383,28 @@ _INSTRUMENT_GM_PROGRAMS: Dict[str, int] = {
     "oboe": 68,
     "clarinet": 71,
     "flute": 73,
-    "whistle": 80,
+    "synth_flute": 73,
+    "whistle": 73,
+    "sine_whistle": 73,
+    "smooth_whistle": 73,
+    "whistle_lead": 73,
+    "ocarina": 79,
     "synth_lead": 80,
     "synth": 80,
     "lead": 80,
-    "whine_lead": 80,
-    "clean_whine_lead": 80,
-    "talkbox": 85,
+    "whine_lead": 79,
+    "clean_whine_lead": 79,
+    "moog_whine": 79,
+    "portamento_whine": 79,
+    "saw_lead": 81,
+    "moog_lead": 87,
+    "pfunk_synth_lead": 87,
+    "pfunk_lead": 87,
+    "talkbox": 87,
+    "talk_box": 87,
+    "talkbox_lead": 87,
+    "talkbox_synth": 87,
+    "formant_lead": 87,
     "pad": 89,
     "warm_pad": 89,
     "synth_pad": 89,
@@ -447,10 +474,32 @@ def _resolve_gm_program(role: str, instrument: str, pattern_hint: Optional[str],
 
     if role == "drums":
         return 0
-    if "talkbox" in inst_tok or "talkbox" in hint_tok:
-        return 85
+    if (
+        "talkbox" in inst_tok
+        or "talk_box" in inst_tok
+        or "talkbox" in hint_tok
+        or "talk_box" in hint_tok
+        or "formant" in inst_tok
+        or "moog_lead" in inst_tok
+        or "pfunk_synth_lead" in inst_tok
+        or "pfunk_lead" in inst_tok
+        or "moog_lead" in hint_tok
+        or "pfunk_synth" in hint_tok
+        or "pfunk_lead" in hint_tok
+    ):
+        return 87
+    if "whistle" in inst_tok or "whistle" in hint_tok:
+        return 73
+    if "flute" in inst_tok or "flute" in hint_tok:
+        return 73
     if "whine" in inst_tok or "whine" in hint_tok:
-        return 80
+        return 79
+    if "wah" in inst_tok or "wah_funk" in hint_tok:
+        return 28
+    if "brass_stab" in inst_tok or "brass_funk" in hint_tok or "synth_brass" in inst_tok:
+        return 61
+    if role == "bass" and ("rubbery" in hint_tok or "octave_bass" in hint_tok):
+        return 39
     if inst_tok in _INSTRUMENT_GM_PROGRAMS:
         prog = _INSTRUMENT_GM_PROGRAMS[inst_tok]
         if role == "bass" and inst_tok == "bass":
@@ -476,7 +525,11 @@ def _resolve_gm_program(role: str, instrument: str, pattern_hint: Optional[str],
     if role == "strings":
         return 48
     if role == "lead":
-        return 66 if genre in ("ethio_jazz", "jazz") else 80
+        if genre in ("ethio_jazz", "jazz"):
+            return 66
+        if genre == "g_funk":
+            return 79
+        return 80
     return 0
 
 
@@ -518,7 +571,23 @@ def build_arrangement_from_plan(
 
     resolved_genre = resolve_score_plan_genre(plan, parsed_genre=parsed.genre)
     genre_key = normalize_genre(resolved_genre or "pop")
-    pack_spec = get_runtime_spec(resolved_genre) or get_runtime_spec(genre_key)
+
+    # Recover optional archetype ID tagged via frozen ScorePlanV1 ``influences`` (``"archetype:<id>"``)
+    archetype_id: Optional[str] = None
+    for inf in plan.get("influences") or []:
+        inf_str = str(inf or "").strip()
+        if inf_str.lower().startswith("archetype:"):
+            cand_id = inf_str.split(":", 1)[1].strip()
+            if cand_id:
+                archetype_id = cand_id
+                break
+
+    pack_spec = (
+        get_runtime_spec(resolved_genre, archetype=archetype_id)
+        or get_runtime_spec(genre_key, archetype=archetype_id)
+        or get_runtime_spec(resolved_genre)
+        or get_runtime_spec(genre_key)
+    )
     if pack_spec is not None:
         pack_id = str(pack_spec.get("id") or "").strip()
         if pack_id and genre_key not in (
@@ -753,13 +822,15 @@ def build_arrangement_from_plan(
         )
 
     # G-Funk P-Funk / Funkadelic enrichment: add a tight Clavinet funk skank layer
-    # alongside Rhodes when no clavinet/guitar skank exists and clavinet isn't avoided.
+    # alongside Rhodes when no clavinet/guitar skank exists, no explicit archetype palette
+    # is active, and clavinet isn't avoided.
     has_pfunk_comp = any(
-        any(tok in _norm_token(s.instrument) for tok in ("clavinet", "guitar", "organ"))
+        any(tok in _norm_token(s.instrument) for tok in ("clavinet", "guitar", "organ", "wurlitzer", "brass"))
         for s in track_specs
     )
     if (
         genre_key == "g_funk"
+        and archetype_id is None
         and not has_pfunk_comp
         and not _is_instrument_avoided("clavinet", avoid_instruments)
     ):
@@ -817,10 +888,9 @@ def build_arrangement_from_plan(
         s for s in track_specs
         if s.role == "lead" and not (is_ethiopian_genre(genre_key) and any(k in _norm_token(s.instrument) for k in ("krar", "begena")))
     ]
-    prompt_low = str(plan.get("prompt") or getattr(parsed, "raw_prompt", "") or "").lower()
-    is_duet_mode = len(non_lyre_leads) >= 2 or any(
-        kw in prompt_low for kw in ("duet", "call and response", "call-and-response", "trading solos", "two voices")
-    )
+    # Only engage duet mode when at least 2 non-lyre lead tracks actually exist;
+    # never flip duet mode on a single lead track even if prompt/archetype mentions "call and response".
+    is_duet_mode = len(non_lyre_leads) >= 2
 
     ctx = ScorePlanExecutionContext(
         genre=genre_key,
@@ -844,6 +914,7 @@ def build_arrangement_from_plan(
         scale_intervals=scale_intervals,
         bass_kick_mode=bass_kick_mode or None,
         is_duet_mode=is_duet_mode,
+        archetype_id=archetype_id,
     )
 
     arrangement = Arrangement(
@@ -1391,6 +1462,9 @@ def _build_harmonic_track(
                     )
                 )
             else:
+                eff_hint = spec.pattern_hint
+                if not eff_hint and spec.role == "pad" and ("brass" in inst_tok or "horn" in inst_tok):
+                    eff_hint = "brass_funk_stabs"
                 raw_notes.extend(
                     compose_harmony_section(
                         genre=ctx.genre,
@@ -1407,7 +1481,7 @@ def _build_harmonic_track(
                         is_ostinato_instrument=is_ostinato,
                         rng=rng,
                         is_pfunk_skank=is_pfunk_skank,
-                        pattern_hint=spec.pattern_hint,
+                        pattern_hint=eff_hint,
                         runtime_spec=ctx.genre_pack_spec,
                         section_type=eff_sec_type,
                         section_occurrence=occ,
@@ -1430,11 +1504,20 @@ def _build_harmonic_track(
         bar_cursor += section.bars
 
     raw_notes = _enforce_max_polyphony(raw_notes, ctx.max_polyphony)
+    # Polyphonic ensemble brass/horn pad stabs (e.g. "Pad: brass_stabs", GM 61) are multi-note
+    # chord sections, not monophonic solo wind leads: prevent wind_reed max_polyphony=1 collapse
+    # during expression translation while preserving the true GM program (61) on the MIDI track.
+    is_poly_brass_pad = (
+        spec.role in ("pad", "keys", "strings")
+        and ("brass" in inst_tok or "horn" in inst_tok or "brass_funk" in hint_tok)
+    )
+    expr_instrument = "pad" if is_poly_brass_pad else spec.instrument
+    expr_gm_program = 89 if is_poly_brass_pad else spec.gm_program
     translated, cc_events = translate_and_express(
         raw_notes,
         role=spec.role,
-        instrument=spec.instrument,
-        gm_program=spec.gm_program,
+        instrument=expr_instrument,
+        gm_program=expr_gm_program,
         genre=ctx.genre,
         bpm=ctx.bpm,
         channel=spec.midi_channel,
@@ -1461,8 +1544,8 @@ def _build_lead_track(
 ) -> MidiTrack:
     inst_tok = _norm_token(spec.instrument)
     hint_tok = _norm_token(spec.pattern_hint or "")
-    is_whine = "whine" in inst_tok or "whine" in hint_tok
-    default_oct = 5 if is_whine else 4
+    is_high_lead = any(tok in inst_tok or tok in hint_tok for tok in ("whine", "whistle", "flute"))
+    default_oct = 5 if is_high_lead else 4
     octave = max(3, min(5, spec.octave if spec.octave is not None else default_oct))
     bd_bars = [c.bar for c in ctx.cue_points if c.cue_type == "breakdown"]
 

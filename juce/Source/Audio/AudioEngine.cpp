@@ -206,6 +206,8 @@ AudioEngine::Track::Track(int id, const juce::String& name, juce::AudioFormatMan
     simpleSynth.addSound(new DefaultSynthSound());
     
     activeInstrumentType = InstrumentType::SimpleSynth;
+    midiBuffer.ensureSize(4096);
+    renderTempBuffer.setSize(2, 2048, false, true, true);
 }
 
 void AudioEngine::Track::setDefaultSynthWaveform(DefaultSynthWaveform waveform)
@@ -255,6 +257,11 @@ void AudioEngine::Track::prepareToPlay(double sampleRate, int samplesPerBlock)
     if (samplesPerBlock > 0)
         currentBufferSize = samplesPerBlock;
 
+    midiBuffer.ensureSize(4096);
+    const int targetFrames = juce::jmax(currentBufferSize, 2048);
+    if (renderTempBuffer.getNumChannels() < 2 || renderTempBuffer.getNumSamples() < targetFrames)
+        renderTempBuffer.setSize(2, targetFrames, false, true, true);
+
     simpleSynth.setCurrentPlaybackSampleRate(currentSampleRate);
     sampler.prepareToPlay(currentSampleRate, currentBufferSize);
     
@@ -268,6 +275,7 @@ void AudioEngine::Track::allNotesOff(bool allowTailOff)
 {
     const juce::ScopedLock sl(trackLock);
     midiBuffer.clear();
+    clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, allowTailOff);
     sampler.allNotesOff(0, allowTailOff);
     if (sf2Instrument)
@@ -283,6 +291,7 @@ void AudioEngine::Track::discardPendingMidiAndSilence()
 
     const juce::ScopedLock sl(trackLock);
     midiBuffer.clear();
+    clearExpressiveQueueAndResetState();
     if (!wasSilencedByMix)
     {
         simpleSynth.allNotesOff(0, false);
@@ -293,6 +302,131 @@ void AudioEngine::Track::discardPendingMidiAndSilence()
             sfzInstrument->allNotesOff();
         wasSilencedByMix = true;
     }
+}
+
+void AudioEngine::Track::enqueueExpressiveEvent(ExpressiveKind kind, int value1, int value2, int sampleOffset) noexcept
+{
+    const uint32_t w = expressiveWriteIdx.load(std::memory_order_relaxed);
+    const uint32_t nextW = (w + 1u) & kExpressiveQueueMask;
+    if (nextW == expressiveReadIdx.load(std::memory_order_acquire))
+        return;
+
+    expressiveQueue[w] = ExpressiveMidiEvent { kind, value1, value2, juce::jmax(0, sampleOffset) };
+    expressiveWriteIdx.store(nextW, std::memory_order_release);
+}
+
+bool AudioEngine::Track::hasPendingExpressiveEvents() const noexcept
+{
+    return expressiveReadIdx.load(std::memory_order_acquire)
+        != expressiveWriteIdx.load(std::memory_order_acquire);
+}
+
+int AudioEngine::Track::drainExpressiveEvents(ExpressiveMidiEvent* dest, int maxCount) noexcept
+{
+    int count = 0;
+    uint32_t r = expressiveReadIdx.load(std::memory_order_relaxed);
+    const uint32_t w = expressiveWriteIdx.load(std::memory_order_acquire);
+    while (r != w && count < maxCount)
+    {
+        dest[count++] = expressiveQueue[r];
+        r = (r + 1u) & kExpressiveQueueMask;
+    }
+    expressiveReadIdx.store(r, std::memory_order_release);
+    return count;
+}
+
+void AudioEngine::Track::clearExpressiveQueueAndResetState() noexcept
+{
+    expressiveReadIdx.store(expressiveWriteIdx.load(std::memory_order_acquire), std::memory_order_release);
+    lastPitchWheel.store(8192, std::memory_order_relaxed);
+    lastModWheel.store(0, std::memory_order_relaxed);
+    lastExpression.store(127, std::memory_order_relaxed);
+    lastSustainActive.store(false, std::memory_order_relaxed);
+    lastPortamentoEnabled.store(false, std::memory_order_relaxed);
+    lastPortamentoTime.store(0, std::memory_order_relaxed);
+    lastPitchRangeSemitones.store(2.0f, std::memory_order_relaxed);
+    trackRpnMsb.store(127, std::memory_order_relaxed);
+    trackRpnLsb.store(127, std::memory_order_relaxed);
+    trackRpnDataMsb.store(2, std::memory_order_relaxed);
+}
+
+void AudioEngine::Track::setPitchWheel(int pitchWheelValue, int sampleOffset) noexcept
+{
+    const int clamped = juce::jlimit(0, 16383, pitchWheelValue);
+    lastPitchWheel.store(clamped, std::memory_order_relaxed);
+    enqueueExpressiveEvent(ExpressiveKind::PitchWheel, clamped, 0, sampleOffset);
+}
+
+void AudioEngine::Track::handleControlChange(int controllerNumber, int controllerValue, int sampleOffset) noexcept
+{
+    const int cc = juce::jlimit(0, 127, controllerNumber);
+    const int val = juce::jlimit(0, 127, controllerValue);
+
+    switch (cc)
+    {
+        case 1:
+            lastModWheel.store(val, std::memory_order_relaxed);
+            break;
+        case 5:
+            lastPortamentoTime.store(val, std::memory_order_relaxed);
+            break;
+        case 11:
+            lastExpression.store(val, std::memory_order_relaxed);
+            break;
+        case 64:
+            lastSustainActive.store(val >= 64, std::memory_order_relaxed);
+            break;
+        case 65:
+            lastPortamentoEnabled.store(val >= 64, std::memory_order_relaxed);
+            break;
+        case 101:
+            trackRpnMsb.store(val, std::memory_order_relaxed);
+            break;
+        case 100:
+            trackRpnLsb.store(val, std::memory_order_relaxed);
+            break;
+        case 98:
+        case 99:
+            trackRpnMsb.store(127, std::memory_order_relaxed);
+            trackRpnLsb.store(127, std::memory_order_relaxed);
+            break;
+        case 6:
+            if (trackRpnMsb.load(std::memory_order_relaxed) == 0
+                && trackRpnLsb.load(std::memory_order_relaxed) == 0)
+            {
+                trackRpnDataMsb.store(val, std::memory_order_relaxed);
+                lastPitchRangeSemitones.store(juce::jlimit(0.0f, 24.0f, static_cast<float>(val)),
+                                              std::memory_order_relaxed);
+            }
+            break;
+        case 38:
+            if (trackRpnMsb.load(std::memory_order_relaxed) == 0
+                && trackRpnLsb.load(std::memory_order_relaxed) == 0)
+            {
+                const float range = juce::jlimit(
+                    0.0f, 24.0f,
+                    static_cast<float>(trackRpnDataMsb.load(std::memory_order_relaxed))
+                        + 0.01f * static_cast<float>(val));
+                lastPitchRangeSemitones.store(range, std::memory_order_relaxed);
+            }
+            break;
+        case 121:
+            lastPitchWheel.store(8192, std::memory_order_relaxed);
+            lastModWheel.store(0, std::memory_order_relaxed);
+            lastExpression.store(127, std::memory_order_relaxed);
+            lastSustainActive.store(false, std::memory_order_relaxed);
+            lastPortamentoEnabled.store(false, std::memory_order_relaxed);
+            lastPortamentoTime.store(0, std::memory_order_relaxed);
+            lastPitchRangeSemitones.store(2.0f, std::memory_order_relaxed);
+            trackRpnMsb.store(127, std::memory_order_relaxed);
+            trackRpnLsb.store(127, std::memory_order_relaxed);
+            trackRpnDataMsb.store(2, std::memory_order_relaxed);
+            break;
+        default:
+            break;
+    }
+
+    enqueueExpressiveEvent(ExpressiveKind::ControlChange, cc, val, sampleOffset);
 }
 
 void AudioEngine::Track::releaseResources() 
@@ -311,9 +445,38 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
 
     wasSilencedByMix = false;
         
-    // Render synth to a temp buffer
-    juce::AudioBuffer<float> tempBuffer(outputBuffer.getNumChannels(), numSamples);
-    tempBuffer.clear();
+    // Render synth to a pre-allocated temp buffer (zero heap allocation in normal audio blocks)
+    const int outChannels = outputBuffer.getNumChannels();
+    juce::AudioBuffer<float> fallbackTempBuffer;
+    juce::AudioBuffer<float>* backingBuf = nullptr;
+    if (outChannels <= renderTempBuffer.getNumChannels() && numSamples <= renderTempBuffer.getNumSamples())
+    {
+        renderTempBuffer.clear(0, numSamples);
+        backingBuf = &renderTempBuffer;
+    }
+    else
+    {
+        fallbackTempBuffer.setSize(outChannels, numSamples, false, true, true);
+        backingBuf = &fallbackTempBuffer;
+    }
+    juce::AudioBuffer<float> tempBuffer(backingBuf->getArrayOfWritePointers(), outChannels, numSamples);
+
+    // Drain lock-free expressive MIDI events onto stack (zero locks, zero heap allocations)
+    std::array<ExpressiveMidiEvent, kExpressiveQueueCapacity> drainedEvents {};
+    const int numDrained = drainExpressiveEvents(drainedEvents.data(), static_cast<int>(kExpressiveQueueCapacity));
+
+    // Stable insertion sort by sampleOffset (preserves exact arrival order for identical offsets)
+    for (int i = 1; i < numDrained; ++i)
+    {
+        const ExpressiveMidiEvent key = drainedEvents[(size_t)i];
+        int j = i - 1;
+        while (j >= 0 && drainedEvents[(size_t)j].sampleOffset > key.sampleOffset)
+        {
+            drainedEvents[(size_t)(j + 1)] = drainedEvents[(size_t)j];
+            --j;
+        }
+        drainedEvents[(size_t)(j + 1)] = key;
+    }
     
     {
         const juce::ScopedLock sl(trackLock);
@@ -323,29 +486,79 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
             case InstrumentType::SF2:
                 if (sf2Instrument && sf2Instrument->isLoaded())
                 {
-                    if (midiBuffer.isEmpty())
+                    if (midiBuffer.isEmpty() && numDrained == 0)
                     {
                         sf2Instrument->renderNextBlock(tempBuffer, 0, numSamples);
                     }
                     else
                     {
                         int cursor = 0;
-                        for (const auto metadata : midiBuffer)
+                        auto it = midiBuffer.begin();
+                        const auto end = midiBuffer.end();
+                        int eIdx = 0;
+
+                        while (it != end || eIdx < numDrained)
                         {
-                            const int evPos = juce::jlimit(cursor, numSamples, metadata.samplePosition);
-                            if (evPos > cursor)
+                            const int midiPos = (it != end)
+                                ? juce::jlimit(cursor, numSamples, (*it).samplePosition)
+                                : (numSamples + 1);
+                            const int exprPos = (eIdx < numDrained)
+                                ? juce::jlimit(cursor, numSamples, drainedEvents[(size_t)eIdx].sampleOffset)
+                                : (numSamples + 1);
+                            const int nextPos = juce::jmin(midiPos, exprPos);
+
+                            if (nextPos > cursor && nextPos <= numSamples)
                             {
-                                sf2Instrument->renderNextBlock(tempBuffer, cursor, evPos - cursor);
-                                cursor = evPos;
+                                sf2Instrument->renderNextBlock(tempBuffer, cursor, nextPos - cursor);
+                                cursor = nextPos;
                             }
-                            const auto msg = metadata.getMessage();
-                            if (msg.isNoteOn() && msg.getVelocity() > 0)
-                                sf2Instrument->noteOn(msg.getNoteNumber(), msg.getFloatVelocity());
-                            else if (msg.isNoteOff() && msg.getChannel() == 2)
-                                sf2Instrument->chokeNote(msg.getNoteNumber());
-                            else if (msg.isNoteOff() || (msg.isNoteOn() && msg.getVelocity() == 0))
-                                sf2Instrument->noteOff(msg.getNoteNumber());
+
+                            struct DeferredNoteOn
+                            {
+                                int note;
+                                float velocity;
+                            };
+                            std::array<DeferredNoteOn, 64> deferredNoteOns {};
+                            int numDeferredNoteOns = 0;
+
+                            // Priority 0: note-off and choke events at nextPos
+                            while (it != end && juce::jlimit(cursor, numSamples, (*it).samplePosition) == nextPos)
+                            {
+                                const auto msg = (*it).getMessage();
+                                if (msg.isNoteOn() && msg.getVelocity() > 0)
+                                {
+                                    if (numDeferredNoteOns < static_cast<int>(deferredNoteOns.size()))
+                                        deferredNoteOns[(size_t)numDeferredNoteOns++] = { msg.getNoteNumber(), msg.getFloatVelocity() };
+                                    else
+                                        sf2Instrument->noteOn(msg.getNoteNumber(), msg.getFloatVelocity());
+                                }
+                                else if (msg.isNoteOff() && msg.getChannel() == 2)
+                                {
+                                    sf2Instrument->chokeNote(msg.getNoteNumber());
+                                }
+                                else if (msg.isNoteOff() || (msg.isNoteOn() && msg.getVelocity() == 0))
+                                {
+                                    sf2Instrument->noteOff(msg.getNoteNumber());
+                                }
+                                ++it;
+                            }
+
+                            // Priority 1: expressive pitchwheel & CC events at nextPos (exact arrival order)
+                            while (eIdx < numDrained
+                                   && juce::jlimit(cursor, numSamples, drainedEvents[(size_t)eIdx].sampleOffset) == nextPos)
+                            {
+                                const auto& ev = drainedEvents[(size_t)eIdx++];
+                                if (ev.kind == ExpressiveKind::PitchWheel)
+                                    sf2Instrument->setPitchWheel(ev.value1);
+                                else
+                                    sf2Instrument->handleMidiControlChange(ev.value1, ev.value2);
+                            }
+
+                            // Priority 2: note-on events at nextPos (inherit updated pitchwheel/CC state)
+                            for (int i = 0; i < numDeferredNoteOns; ++i)
+                                sf2Instrument->noteOn(deferredNoteOns[(size_t)i].note, deferredNoteOns[(size_t)i].velocity);
                         }
+
                         if (cursor < numSamples)
                             sf2Instrument->renderNextBlock(tempBuffer, cursor, numSamples - cursor);
                     }
@@ -385,17 +598,35 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
             case InstrumentType::ExpansionSampler:
                 if (sampler.isLoaded())
                 {
+                    for (int i = 0; i < numDrained; ++i)
+                    {
+                        const auto& ev = drainedEvents[(size_t)i];
+                        const int pos = juce::jlimit(0, juce::jmax(0, numSamples - 1), ev.sampleOffset);
+                        if (ev.kind == ExpressiveKind::PitchWheel)
+                            midiBuffer.addEvent(juce::MidiMessage::pitchWheel(1, ev.value1), pos);
+                        else
+                            midiBuffer.addEvent(juce::MidiMessage::controllerEvent(1, ev.value1, ev.value2), pos);
+                    }
                     sampler.renderNextBlock(tempBuffer, midiBuffer, 0, numSamples);
                 }
                 break;
                 
             case InstrumentType::MpcSampleTrack:
-                // Audio is rendered exclusively by MpcPadSampler — never emit Default Sine!
+                // Audio is rendered exclusively by MpcPadSampler - never emit Default Sine!
                 break;
 
             case InstrumentType::SimpleSynth:
             case InstrumentType::None:
             default:
+                for (int i = 0; i < numDrained; ++i)
+                {
+                    const auto& ev = drainedEvents[(size_t)i];
+                    const int pos = juce::jlimit(0, juce::jmax(0, numSamples - 1), ev.sampleOffset);
+                    if (ev.kind == ExpressiveKind::PitchWheel)
+                        midiBuffer.addEvent(juce::MidiMessage::pitchWheel(1, ev.value1), pos);
+                    else
+                        midiBuffer.addEvent(juce::MidiMessage::controllerEvent(1, ev.value1, ev.value2), pos);
+                }
                 simpleSynth.renderNextBlock(tempBuffer, midiBuffer, 0, numSamples);
                 if (usingSingleSample)
                     tempBuffer.applyGain(0.45f);
@@ -456,7 +687,7 @@ void AudioEngine::Track::noteOn(int note, float velocity, int sampleOffset)
         case InstrumentType::SF2:
             if (sf2Instrument)
             {
-                if (clampedOffset > 0 || !midiBuffer.isEmpty())
+                if (clampedOffset > 0 || !midiBuffer.isEmpty() || hasPendingExpressiveEvents())
                     midiBuffer.addEvent(juce::MidiMessage::noteOn(1, note, velocity), clampedOffset);
                 else
                     sf2Instrument->noteOn(note, velocity);
@@ -493,7 +724,7 @@ void AudioEngine::Track::noteOff(int note, int sampleOffset)
         case InstrumentType::SF2:
             if (sf2Instrument)
             {
-                if (clampedOffset > 0 || !midiBuffer.isEmpty())
+                if (clampedOffset > 0 || !midiBuffer.isEmpty() || hasPendingExpressiveEvents())
                     midiBuffer.addEvent(juce::MidiMessage::noteOff(1, note), clampedOffset);
                 else
                     sf2Instrument->noteOff(note);
@@ -529,7 +760,7 @@ void AudioEngine::Track::chokeNote(int note, int sampleOffset)
         case InstrumentType::SF2:
             if (sf2Instrument)
             {
-                if (clampedOffset > 0 || !midiBuffer.isEmpty())
+                if (clampedOffset > 0 || !midiBuffer.isEmpty() || hasPendingExpressiveEvents())
                     midiBuffer.addEvent(juce::MidiMessage::noteOff(2, note), clampedOffset);
                 else
                     sf2Instrument->chokeNote(note);
@@ -941,9 +1172,11 @@ AudioEngine::AudioEngine()
     // internal synth muted to avoid masking/doubling.
     midiPlayer.setRenderInternalSynth(false);
     
-    // Initialize visualization listeners to nullptr
+    // Initialize visualization listeners and fast lock-free track slots to nullptr
     for (auto& listener : visualizationListeners)
         listener.store(nullptr);
+    for (auto& slot : fastTrackSlots)
+        slot.store(nullptr, std::memory_order_relaxed);
 
     activeMpcPadTrackNotes.fill(-1);
     activeMpcPadTrackIndices.fill(-1);
@@ -965,6 +1198,8 @@ AudioEngine::~AudioEngine()
     if (aliveToken)
         aliveToken->store(false);
     shuttingDown.store(true);
+    for (auto& slot : fastTrackSlots)
+        slot.store(nullptr, std::memory_order_release);
     waitForDefaultGmPreloadIfNeeded();
 
     shutdown();
@@ -3774,6 +4009,11 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* source,
 
 void AudioEngine::midiNoteOn(int channel, int note, float velocity)
 {
+    midiNoteOnAtOffset(channel, note, velocity, 0);
+}
+
+void AudioEngine::midiNoteOnAtOffset(int channel, int note, float velocity, int sampleOffset)
+{
     // Route MIDI note-on to the appropriate Track, skipping muted or solo-bypassed
     // tracks so SF2/SFZ/Sampler voices never pile up and explode on unmute/unsolo.
     const juce::ScopedLock sl(tracksLock);
@@ -3823,7 +4063,7 @@ void AudioEngine::midiNoteOn(int channel, int note, float velocity)
                         if (mt == p) { targeted = true; break; }
                     }
                     if (sameGroup || targeted || (p == mappedPad && srcCfg.polyphonyMode == MpcPadPolyphonyMode::Mono))
-                        track->chokeNote(otherCfg.midiNote);
+                        track->chokeNote(otherCfg.midiNote, sampleOffset);
                 }
             }
         }
@@ -3852,10 +4092,15 @@ void AudioEngine::midiNoteOn(int channel, int note, float velocity)
             return;
     }
 
-    track->noteOn(note, velocity);
+    track->noteOn(note, velocity, sampleOffset);
 }
 
 void AudioEngine::midiNoteOff(int channel, int note)
+{
+    midiNoteOffAtOffset(channel, note, 0);
+}
+
+void AudioEngine::midiNoteOffAtOffset(int channel, int note, int sampleOffset)
 {
     // Release gated NoteOn custom pad voices when sequenced MIDI note-off arrives on the kit/sample track
     const int kitTrack = mpcPadPlaybackTrack.load();
@@ -3866,8 +4111,28 @@ void AudioEngine::midiNoteOff(int channel, int note)
     // Route MIDI note-off to the appropriate Track
     if (track != nullptr)
     {
-        track->noteOff(note);
+        track->noteOff(note, sampleOffset);
     }
+}
+
+void AudioEngine::midiPitchWheel(int channel, int pitchWheelValue, int sampleOffset)
+{
+    // Lock-free, zero-allocation audio-thread dispatch via fastTrackSlots
+    if (channel < 0 || channel >= kMaxFastTrackSlots)
+        return;
+
+    if (auto* track = fastTrackSlots[(size_t)channel].load(std::memory_order_acquire))
+        track->setPitchWheel(pitchWheelValue, sampleOffset);
+}
+
+void AudioEngine::midiControlChange(int channel, int controllerNumber, int controllerValue, int sampleOffset)
+{
+    // Lock-free, zero-allocation audio-thread dispatch via fastTrackSlots
+    if (channel < 0 || channel >= kMaxFastTrackSlots)
+        return;
+
+    if (auto* track = fastTrackSlots[(size_t)channel].load(std::memory_order_acquire))
+        track->handleControlChange(controllerNumber, controllerValue, sampleOffset);
 }
 
 void AudioEngine::midiProgramChange(int channel, int program, int bank)
@@ -4610,14 +4875,23 @@ AudioEngine::Track* AudioEngine::addTrack(const juce::String& name)
     
     auto* ptr = newTrack.get();
     tracks.push_back(std::move(newTrack));
+    if (id >= 0 && id < kMaxFastTrackSlots)
+        fastTrackSlots[(size_t)id].store(ptr, std::memory_order_release);
     return ptr;
 }
 
 void AudioEngine::removeTrack(int index)
 {
     const juce::ScopedLock sl(tracksLock);
-    if (index >= 0 && index < tracks.size())
+    if (index >= 0 && index < (int)tracks.size())
+    {
         tracks.erase(tracks.begin() + index);
+        for (int i = 0; i < kMaxFastTrackSlots; ++i)
+        {
+            Track* slotPtr = (i < (int)tracks.size()) ? tracks[(size_t)i].get() : nullptr;
+            fastTrackSlots[(size_t)i].store(slotPtr, std::memory_order_release);
+        }
+    }
 }
 
 AudioEngine::Track* AudioEngine::getTrack(int index)

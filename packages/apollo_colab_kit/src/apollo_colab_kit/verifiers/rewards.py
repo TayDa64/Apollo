@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Uni
 from pydantic import ValidationError
 
 from ..genre_packs import normalize_genre_key, resolve_genre_pack
-from ..schemas.genre_pack import GenrePackV1
+from ..schemas.genre_pack import GenreArchetypeV1, GenrePackV1
 from ..schemas.rsi_records import DiagnosticFaultV1, VerifierDiagnosticV1
 from ..schemas.score_plan import ScorePlanV1
 from .critics import run_all_critics
@@ -44,6 +44,11 @@ from .genre_rules import (
     get_genre_rules,
 )
 from .instrument_ranges import get_range
+from .instrument_roles import (
+    normalize_track_role,
+    resolve_plan_archetype,
+    track_active_in_section,
+)
 from .midi_features import (
     compute_batch_novelty_penalty,
     compute_plan_4bar_repeat_rate,
@@ -232,6 +237,7 @@ def genre_rules_reward(
     patterns_used: Optional[Sequence[str]] = None,
     engine: Optional[GenreRulesEngine] = None,
     genre_pack: Optional[GenrePackV1] = None,
+    archetype: Optional[GenreArchetypeV1] = None,
 ) -> float:
     """Compute deterministic genre-rules conformance reward in ``[0.0, 1.0]``.
 
@@ -245,6 +251,8 @@ def genre_rules_reward(
     drums: List[str] = list(drum_elements or [])
     patterns: List[str] = list(patterns_used or [])
     roles_present: Optional[List[str]] = None
+    plan_tracks: Optional[Sequence[Mapping[str, Any]]] = None
+    effective_archetype = archetype
 
     if isinstance(plan_or_elements, (list, tuple, set)):
         instruments = [str(x).strip().lower() for x in plan_or_elements if str(x).strip()]
@@ -259,6 +267,12 @@ def genre_rules_reward(
         drums.extend(p_drums)
         patterns.extend(p_pats)
         roles_present = p_roles
+        raw_tracks = parsed.get("tracks")
+        if isinstance(raw_tracks, list):
+            plan_tracks = [t for t in raw_tracks if isinstance(t, Mapping)]
+        if effective_archetype is None:
+            eff_pack = genre_pack or _resolve_pack_safe(resolved_genre)
+            effective_archetype = resolve_plan_archetype(parsed, eff_pack)
 
     if not resolved_genre:
         return UNKNOWN_GENRE_SCORE_CAP
@@ -270,6 +284,8 @@ def genre_rules_reward(
         patterns_used=patterns or None,
         genre_pack=genre_pack,
         roles_present=roles_present,
+        tracks=plan_tracks,
+        archetype=effective_archetype,
     )
     return result.compute_score()
 
@@ -978,6 +994,7 @@ def composite_grpo_reward(
     instrument: str = "piano",
     weights: Optional[Mapping[str, float]] = None,
     genre_pack: Optional[GenrePackV1] = None,
+    archetype: Optional[GenreArchetypeV1] = None,
     batch_fingerprints: Optional[Sequence[Set[str]]] = None,
     alpha_rep: float = DEFAULT_ALPHA_REP,
     alpha_nov: float = DEFAULT_ALPHA_NOV,
@@ -997,6 +1014,9 @@ def composite_grpo_reward(
     effective_genre = str(raw_genre or "").strip()
     pack = genre_pack or _resolve_pack_safe(effective_genre)
     genre_pack_resolved = pack is not None
+    effective_archetype = archetype or (
+        resolve_plan_archetype(parsed, pack) if parsed is not None else None
+    )
 
     effective_key = str(key or (parsed.get("key") if parsed else None) or "C")
     effective_scale = str(scale or (parsed.get("mode") if parsed else None) or "minor")
@@ -1043,6 +1063,12 @@ def composite_grpo_reward(
     rules_engine = get_genre_rules()
     if parsed is not None:
         p_insts, p_drums, p_pats, p_roles = _extract_tracks_summary(parsed)
+        raw_tracks_obj = parsed.get("tracks")
+        plan_tracks_list = (
+            [t for t in raw_tracks_obj if isinstance(t, Mapping)]
+            if isinstance(raw_tracks_obj, list)
+            else None
+        )
         rules_res = rules_engine.validate_elements(
             effective_genre,
             instruments=p_insts,
@@ -1050,6 +1076,8 @@ def composite_grpo_reward(
             patterns_used=p_pats or None,
             genre_pack=pack,
             roles_present=p_roles,
+            tracks=plan_tracks_list,
+            archetype=effective_archetype,
         )
         r_genre = rules_res.compute_score()
         genre_pack_resolved = genre_pack_resolved or rules_res.genre_pack_resolved
@@ -1096,8 +1124,78 @@ def composite_grpo_reward(
     metric_scores: Dict[str, float] = dict(raw_metrics)
     p_rep = 0.0
     p_sec_contrast = 0.0
+    p_breath = 0.0
+    breath_shortfalls: List[float] = []
+    breath_flagged_keys: Set[str] = set()
     sec_contrast_val: Optional[float] = None
     fingerprint: Set[str] = extract_plan_fingerprint(parsed) if parsed is not None else set()
+
+    # 3b. Opt-in plan-level breathing-space guards (ONLY when declared in pack.verifiers.soft_targets)
+    if parsed is not None and pack is not None and pack.verifiers.soft_targets:
+        soft_targets = pack.verifiers.soft_targets
+        tracks_seq = [t for t in (parsed.get("tracks") or []) if isinstance(t, Mapping)]
+        if "LEAD_TRACKS" in soft_targets and tracks_seq:
+            lead_count = sum(
+                1 for t in tracks_seq if normalize_track_role(str(t.get("role") or "")) == "lead"
+            )
+            if lead_count > 0:
+                band = soft_targets["LEAD_TRACKS"]
+                val = float(lead_count)
+                sc_val = round(score_metric_band("LEAD_TRACKS", val, band), 6)
+                raw_metrics["LEAD_TRACKS"] = val
+                metric_scores["LEAD_TRACKS"] = sc_val
+                if val < band.min or val > band.max:
+                    breath_flagged_keys.add("LEAD_TRACKS")
+                    breath_shortfalls.append(1.0 - sc_val)
+                    all_faults.append(
+                        DiagnosticFaultV1(
+                            gate_id="breathing_lead_tracks_out_of_band",
+                            severity="warning",
+                            message=(
+                                f"LEAD_TRACKS={int(lead_count)} outside target range "
+                                f"[{band.min:.0f}, {band.max:.0f}] for {pack.id}"
+                            ),
+                            track_role="lead",
+                            metric_name="LEAD_TRACKS",
+                            measured_value=val,
+                            expected_range=(band.min, band.max),
+                            suggested_repair_tool="regenerate_section",
+                        )
+                    )
+
+        if "INTRO_LAYERS" in soft_targets and tracks_seq:
+            has_explicit_activation = any(bool(t.get("activation")) for t in tracks_seq)
+            plan_secs = [s for s in (parsed.get("sections") or []) if isinstance(s, Mapping)]
+            if (
+                has_explicit_activation
+                and plan_secs
+                and str(plan_secs[0].get("type") or "").strip().lower() == "intro"
+            ):
+                intro_layers = sum(
+                    1 for t in tracks_seq if track_active_in_section(t, plan_secs[0])
+                )
+                band = soft_targets["INTRO_LAYERS"]
+                val = float(intro_layers)
+                sc_val = round(score_metric_band("INTRO_LAYERS", val, band), 6)
+                raw_metrics["INTRO_LAYERS"] = val
+                metric_scores["INTRO_LAYERS"] = sc_val
+                if val < band.min or val > band.max:
+                    breath_flagged_keys.add("INTRO_LAYERS")
+                    breath_shortfalls.append(1.0 - sc_val)
+                    all_faults.append(
+                        DiagnosticFaultV1(
+                            gate_id="breathing_intro_layers_out_of_band",
+                            severity="warning",
+                            message=(
+                                f"INTRO_LAYERS={int(intro_layers)} outside target range "
+                                f"[{band.min:.0f}, {band.max:.0f}] for {pack.id}"
+                            ),
+                            metric_name="INTRO_LAYERS",
+                            measured_value=val,
+                            expected_range=(band.min, band.max),
+                            suggested_repair_tool="regenerate_section",
+                        )
+                    )
 
     if has_midi_evidence:
         _scale_name, scale_intervals = resolve_scale_intervals(effective_scale, genre_pack=pack)
@@ -1291,6 +1389,53 @@ def composite_grpo_reward(
                             score_metric_band(mid_key, raw_metrics[mid_key], band), 6
                         )
 
+                # Opt-in MIDI-level breathing-space & musicality guards (ONLY when declared in soft_targets)
+                _breath_role_map: Dict[str, Optional[str]] = {
+                    "LEAD_TRACKS": "lead",
+                    "LEAD_REST": "lead",
+                    "LEAD_OVERLAP": "lead",
+                    "LEAD_SYLLABLE": "lead",
+                    "LEAD_TRITONE_RATE": "lead",
+                    "LEAD_HARSH_HIGH_RATE": "lead",
+                    "BASS_LEAP": "bass",
+                    "INTRO_BAR1_LAYERS": None,
+                }
+                for b_key in (
+                    "LEAD_TRACKS",
+                    "LEAD_REST",
+                    "LEAD_OVERLAP",
+                    "INTRO_BAR1_LAYERS",
+                    "BASS_LEAP",
+                    "LEAD_SYLLABLE",
+                    "LEAD_TRITONE_RATE",
+                    "LEAD_HARSH_HIGH_RATE",
+                ):
+                    band = pack.verifiers.soft_targets.get(b_key)
+                    if band is None or b_key not in mir.breathing_metrics:
+                        continue
+                    b_val = float(mir.breathing_metrics[b_key])
+                    b_score = round(score_metric_band(b_key, b_val, band), 6)
+                    raw_metrics[b_key] = b_val
+                    metric_scores[b_key] = b_score
+                    if (b_val < band.min or b_val > band.max) and b_key not in breath_flagged_keys:
+                        breath_flagged_keys.add(b_key)
+                        breath_shortfalls.append(1.0 - b_score)
+                        all_faults.append(
+                            DiagnosticFaultV1(
+                                gate_id=f"breathing_{b_key.lower()}_out_of_band",
+                                severity="warning",
+                                message=(
+                                    f"{b_key}={b_val:.3f} outside target band "
+                                    f"[{band.min:.2f}, {band.max:.2f}] for {pack.id}"
+                                ),
+                                track_role=_breath_role_map.get(b_key),
+                                metric_name=b_key,
+                                measured_value=round(b_val, 4),
+                                expected_range=(band.min, band.max),
+                                suggested_repair_tool="regenerate_section",
+                            )
+                        )
+
             p_rep = mir.repetition_penalty
             fingerprint = fingerprint | mir.fingerprint
         else:
@@ -1384,6 +1529,9 @@ def composite_grpo_reward(
     }
     denom = sum(base_weights[k] for k in active_keys)
 
+    if breath_shortfalls:
+        p_breath = round(sum(breath_shortfalls) / float(len(breath_shortfalls)), 6)
+
     if not hard_gate_passed:
         total = HARD_GATE_FAIL_CAP * r_schema
     elif denom <= 0.0:
@@ -1396,6 +1544,7 @@ def composite_grpo_reward(
             - float(alpha_rep) * p_rep
             - float(alpha_nov) * p_dup
             - 0.35 * p_sec_contrast
+            - 0.20 * p_breath
             + sec_contrast_bonus
         )
         total = HARD_GATE_FAIL_CAP + (1.0 - HARD_GATE_FAIL_CAP) * penalized
@@ -1416,6 +1565,8 @@ def composite_grpo_reward(
     penalties_dict: Dict[str, float] = {"P_rep": p_rep, "P_dup": p_dup}
     if sec_contrast_val is not None:
         penalties_dict["P_sec_contrast"] = p_sec_contrast
+    if p_breath > 0.0:
+        penalties_dict["P_breath"] = p_breath
     verifier_diag = VerifierDiagnosticV1(
         genre_id=(pack.id if pack is not None else (normalize_genre_key(effective_genre) or "unknown")),
         genre_pack_resolved=genre_pack_resolved,
@@ -1442,6 +1593,7 @@ def composite_grpo_reward(
             "has_midi_evidence": has_midi_evidence,
             "genre": pack.id if pack is not None else (effective_genre or "unknown"),
             "genre_pack_resolved": genre_pack_resolved,
+            "archetype_id": effective_archetype.id if effective_archetype is not None else None,
             "key": effective_key,
             "scale": effective_scale,
             "tempo": effective_tempo,
@@ -1473,6 +1625,7 @@ def evaluate_with_diagnostics(
     instrument: str = "piano",
     weights: Optional[Mapping[str, float]] = None,
     genre_pack: Optional[GenrePackV1] = None,
+    archetype: Optional[GenreArchetypeV1] = None,
     batch_fingerprints: Optional[Sequence[Set[str]]] = None,
     alpha_rep: float = DEFAULT_ALPHA_REP,
     alpha_nov: float = DEFAULT_ALPHA_NOV,
@@ -1491,6 +1644,7 @@ def evaluate_with_diagnostics(
         instrument=instrument,
         weights=weights,
         genre_pack=genre_pack,
+        archetype=archetype,
         batch_fingerprints=batch_fingerprints,
         alpha_rep=alpha_rep,
         alpha_nov=alpha_nov,

@@ -49,6 +49,30 @@ def _is_rock_family(g: str, spec: Optional[Dict[str, Any]]) -> bool:
         return "rock" in g or g in ("grunge", "punk", "punk_rock")
 
 
+def _extract_archetype_info(
+    spec: Optional[Dict[str, Any]],
+) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
+    """Extract ``(archetype_dict, drum_accents_dict, melody_motif_family)`` from a Tier-2 spec."""
+    if not isinstance(spec, dict):
+        return {}, {}, ""
+    arch_raw = spec.get("archetype")
+    arch_dict: Dict[str, Any] = dict(arch_raw) if isinstance(arch_raw, dict) else {}
+    rhythm_raw = spec.get("rhythm")
+    rhythm_dict: Dict[str, Any] = rhythm_raw if isinstance(rhythm_raw, dict) else {}
+    roles_raw = spec.get("roles")
+    roles_dict: Dict[str, Any] = roles_raw if isinstance(roles_raw, dict) else {}
+
+    accents_raw = rhythm_dict.get("drum_accents")
+    if not isinstance(accents_raw, dict) or not accents_raw:
+        accents_raw = arch_dict.get("drum_accents")
+    drum_accents: Dict[str, Any] = dict(accents_raw) if isinstance(accents_raw, dict) else {}
+
+    motif_family = _norm_hint(
+        str(roles_dict.get("melody_motif_family") or arch_dict.get("melody_motif_family") or "")
+    )
+    return arch_dict, drum_accents, motif_family
+
+
 @dataclass
 class PhraseNote:
     """Instrument-agnostic musical event before physical articulation translation."""
@@ -138,6 +162,7 @@ def compose_drum_section(
     half_time_snare = bool(rhythm_spec.get("half_time_snare", False))
     hihat_rolls = bool(rhythm_spec.get("hihat_rolls", False))
     hihat_density = str(rhythm_spec.get("hihat_density") or "8th").strip().lower()
+    _arch_dict, drum_accents, _ = _extract_archetype_info(spec)
 
     drum_timelines: List[Tuple[str, List[Tuple[float, float]], bool]] = []
     if spec is not None:
@@ -181,6 +206,10 @@ def compose_drum_section(
         if limb == "kick" and "kick" in avoid:
             return
         if limb == "clap" and "clap" in avoid:
+            return
+        if limb == "cowbell" and ("cowbell" in avoid or "cowbell_808" in avoid):
+            return
+        if limb == "rimshot" and ("rimshot" in avoid or "sidestick" in avoid):
             return
         if limb.startswith("kebero") and "kebero" in avoid:
             return
@@ -384,28 +413,105 @@ def compose_drum_section(
                 add_hit(kit, b_off, sb, 38, 108, "snare")
 
         elif g == "g_funk":
-            # Laid-back West Coast 8th-note bounce + P-Funk pocket (locked to MasterGrooveClock swing_8)
+            # Authentic 90s West Coast G-Funk groove (54-58% 16th swing, punchy kick/snare/clap
+            # pocket, velocity-sculpted 16th hi-hats, tasteful 808 cowbell 56 & crisp rimshot 37).
+            has_accent_spec = bool(drum_accents)
+            want_cowbell = (
+                bool(drum_accents.get("cowbell_808"))
+                or bool(drum_accents.get("cowbell"))
+                or ("cowbell" in hint)
+                or (not has_accent_spec and not hint and sec in ("verse", "chorus", "pre_chorus"))
+            )
+            want_rimshot = bool(drum_accents.get("rimshot")) or ("rimshot" in hint)
+            want_clap = (
+                bool(drum_accents.get("clap_layer"))
+                if "clap_layer" in drum_accents
+                else (energy >= 0.50 or "clap" in hint)
+            )
+            hat_vel_mode = str(drum_accents.get("hihat_16th_velocity") or "").strip().lower()
+            use_16th_hats = (
+                hat_vel_mode in ("sculpted", "16th", "active")
+                or "16th" in hint
+                or "bounce" in hint
+            )
+
             if not is_bd:
-                kicks = [0.0, 1.5, 2.5] if phase4 in (0, 2) else [0.0, 1.5, 2.5, 3.5]
+                if "clap_16th" in hint or "bounce" in hint:
+                    kicks = [0.0, 0.75, 1.5, 2.5] if phase4 in (0, 2) else [0.0, 1.5, 2.25, 2.75]
+                elif "rimshot" in hint:
+                    kicks = [0.0, 1.75, 2.5] if phase4 in (0, 2) else [0.0, 2.5, 3.25]
+                elif "cowbell_pocket" in hint:
+                    kicks = [0.0, 1.5, 2.5, 2.75] if phase4 in (0, 2) else [0.0, 0.75, 1.5, 2.5]
+                else:
+                    kicks = [0.0, 1.5, 2.5] if phase4 in (0, 2) else [0.0, 1.5, 2.5, 3.5]
                 for kb in kicks:
-                    add_hit(kit, b_off, kb, 36, 104 if kb == 0.0 else 86, "kick")
-                # Crisp audible 8th hi-hats with bar-2 & bar-4 open-hat funk lift
-                for step in range(8):
-                    hb = step * 0.5
-                    is_open = (phase4 == 3 and step == 7) or (phase4 == 1 and step == 3)
-                    add_hit(kit, b_off, hb, 46 if is_open else 42, 82 if step % 2 == 0 else 66, "hihat")
-                # Subtle P-Funk tambourine/shaker accent on backbeats during high-energy chorus
-                if energy >= 0.72 and "tambourine" not in avoid:
+                    add_hit(kit, b_off, kb, 36, 108 if kb == 0.0 else 90, "kick")
+
+                if use_16th_hats:
+                    # Velocity-sculpted 16th hi-hats with bar-2/4 open-hat funk bark
+                    for step in range(16):
+                        hb = step * 0.25
+                        if hat_vel_mode == "sculpted" and step in (5, 13) and phase4 % 2 == 0:
+                            continue
+                        is_open = (phase4 in (1, 3) and step == 14) or (is_chorus_like and step == 14)
+                        h_vel = 84 if step % 4 == 0 else (68 if step % 2 == 0 else (50 if step % 4 == 3 else 44))
+                        add_hit(
+                            kit,
+                            b_off,
+                            hb,
+                            46 if is_open else 42,
+                            h_vel,
+                            "open_hat" if is_open else "hihat",
+                            dur_beats=0.22 if is_open else 0.14,
+                        )
+                else:
+                    # Laid-back West Coast 8th hi-hats + subtle ghost 16ths on 0.75/2.75 so swing_16 grooves!
+                    for step in range(8):
+                        hb = step * 0.5
+                        is_open = (phase4 == 3 and step == 7) or (phase4 == 1 and step == 3)
+                        add_hit(
+                            kit,
+                            b_off,
+                            hb,
+                            46 if is_open else 42,
+                            80 if step % 2 == 0 else 62,
+                            "open_hat" if is_open else "hihat",
+                        )
+                    for ghost_b in (0.75, 2.75):
+                        add_hit(kit, b_off, ghost_b, 42, 41, "hihat", dur_beats=0.12)
+
+                # Tasteful GM 808 Cowbell (MIDI 56) syncopation (trimmed 54-68 vel — never piercing!)
+                if want_cowbell and not is_intro and not is_outro:
+                    if "rimshot" in hint:
+                        cb_hits = [(0.75, 56), (2.75, 62)] if phase4 % 2 == 0 else [(0.75, 54), (2.25, 60), (3.5, 64)]
+                    elif "cowbell_pocket" in hint:
+                        cb_hits = [(0.5, 62), (1.5, 58), (2.75, 66)] if phase4 % 2 == 0 else [(0.5, 60), (2.0, 58), (3.25, 68)]
+                    else:
+                        cb_hits = [(0.75, 60), (1.5, 56), (2.75, 64)] if phase4 % 2 == 0 else [(0.75, 58), (2.5, 56), (3.5, 66)]
+                    for cb_b, cb_v in cb_hits:
+                        add_hit(kit, b_off, cb_b, 56, cb_v, "cowbell", dur_beats=0.20)
+
+                # Crisp GM Rimshot / Side-Stick (MIDI 37) syncopated pocket (trimmed 54-66 vel)
+                if want_rimshot and not is_outro:
+                    rim_hits = [(0.75, 56), (2.25, 62)] if phase4 % 2 == 0 else [(1.75, 58), (3.5, 64)]
+                    for rb, rv in rim_hits:
+                        add_hit(kit, b_off, rb, 37, rv, "rimshot", dur_beats=0.18)
+
+                # Subtle P-Funk tambourine accent on backbeats during high-energy chorus
+                if energy >= 0.72 and "tambourine" not in avoid and not want_rimshot:
                     for tb in (1.0, 3.0):
-                        add_hit(kit, b_off, tb, 54, 54, "hihat")
-            # Snare + tight clap layer on 2 & 4
+                        add_hit(kit, b_off, tb, 54, 52, "hihat")
+
+            # Snare + optional tight handclap layer on 2 & 4 (or rimshot layer on laid-back cruiser)
             for sb in (1.0, 3.0):
-                add_hit(kit, b_off, sb, 38, 96, "snare")
-                if not is_bd and energy >= 0.50:
+                add_hit(kit, b_off, sb, 38, 98, "snare")
+                if not is_bd and want_clap:
                     add_hit(kit, b_off, sb, 39, 78, "clap")
+                elif not is_bd and want_rimshot:
+                    add_hit(kit, b_off, sb, 37, 64, "rimshot")
             if not is_bd and phase4 == 3:
                 # Funky ghost snare pickup into bar 5
-                add_hit(kit, b_off, 3.5, 38, 60, "snare")
+                add_hit(kit, b_off, 3.5, 38, 56, "ghost_snare")
 
         elif g == "boom_bap" or g == "lofi":
             # Classic dusty MPC 16th pocket with ghost snares and 4-bar kick evolution
@@ -622,6 +728,7 @@ def compose_drum_section(
     # Section-aware drum texture shaping + bar-end transition fills across all rhythmic genres
     if g not in ("ambient", "ethiopian_traditional") and kit:
         is_dark_trap = g == "dark_trap" or (hint and "half_time_snare" in hint)
+        solo_half = max(1, bars // 2)
         shaped_kit: List[PhraseNote] = []
         for n in kit:
             b_rel = n.bar_1based - section_start_bar
@@ -645,6 +752,32 @@ def compose_drum_section(
                     n.pitch = 37
                     n.velocity = max(36, int(n.velocity * 0.78))
                 shaped_kit.append(n)
+            elif is_solo and bars >= 2:
+                if b_rel < solo_half:
+                    # Spotlight Breakdown First Half: drop busy snares, claps, crashes, toms,
+                    # cowbells, and dense hats -> keep ONLY minimal tight Kick + sparse quarter closed-hat!
+                    if n.pitch == 36:
+                        if abs(n.beat_in_bar) < 0.08 or abs(n.beat_in_bar - 2.0) < 0.08 or abs(n.beat_in_bar - 2.5) < 0.08:
+                            n.velocity = max(48, int(n.velocity * 0.84))
+                            shaped_kit.append(n)
+                    elif n.pitch in (42, 51, 70):
+                        # Thin to sparse quarter-note closed-hat pocket
+                        if abs(n.beat_in_bar - round(n.beat_in_bar)) < 0.08:
+                            n.pitch = 42 if n.pitch != 70 else 70
+                            n.velocity = max(34, int(n.velocity * 0.72))
+                            shaped_kit.append(n)
+                    # All snares (38), claps (39), crashes (49), toms, open hats (46), cowbell (56) dropped!
+                else:
+                    # Spotlight Climax Second Half: full drum pocket slams back in with rising energy!
+                    second_span = max(1, bars - solo_half - 1)
+                    ramp = 0.96 + 0.16 * ((b_rel - solo_half) / float(second_span))
+                    if n.pitch == 42 and "ride" not in avoid and g not in ("dark_trap", "trap", "amapiano", "g_funk"):
+                        n.pitch = 51
+                    reentry_tick = section_start_tick + solo_half * bar_ticks
+                    if b_rel == solo_half and n.start_tick < reentry_tick:
+                        n.start_tick = reentry_tick
+                    n.velocity = max(32, min(124, int(n.velocity * ramp)))
+                    shaped_kit.append(n)
             elif is_outro:
                 taper = max(0.62, 1.0 - 0.34 * (b_rel / float(max(1, bars - 1))))
                 if b_rel >= max(1, bars - 2) and n.pitch in (42, 46) and abs(n.beat_in_bar - round(n.beat_in_bar)) > 0.08:
@@ -652,21 +785,53 @@ def compose_drum_section(
                 n.velocity = max(24, int(n.velocity * taper))
                 shaped_kit.append(n)
             else:
-                # Verse / Pre-Chorus / Chorus / Solo texture refinement
+                # Verse / Pre-Chorus / Chorus texture refinement
                 if is_chorus_like and n.pitch == 42 and "open_hihat" not in avoid and "hihat" not in avoid:
-                    if g not in ("dark_trap", "trap", "amapiano", "funk") and abs((n.beat_in_bar % 1.0) - 0.5) < 0.08:
+                    if g not in ("dark_trap", "trap", "amapiano", "funk", "g_funk") and abs((n.beat_in_bar % 1.0) - 0.5) < 0.08:
                         # Open-hat shimmer on chorus offbeats (brighter than tight Verse closed hat!)
                         n.pitch = 46 if not rock_family else 51
-                elif is_solo and n.pitch == 42 and "ride" not in avoid and g not in ("dark_trap", "trap", "amapiano"):
-                    n.pitch = 51
                 shaped_kit.append(n)
         kit = shaped_kit
 
-        # Bar-1 Chorus / Final-Chorus / Solo crash cymbal lift
-        if (is_chorus_like or is_solo) and "crash" not in avoid and not is_dark_trap:
-            add_hit(kit, 0, 0.0, 49, 102 if is_chorus_like else 96, "crash", dur_beats=0.8)
-            if is_chorus_like and occ >= 2 and bars >= 8:
+        # Spotlight Solo first-half minimal pocket: guarantee tight Kick on beat 1 + sparse rimshot
+        # on beat 3 (and quarter closed hat if stripped) so groove stays alive under the soloist!
+        if is_solo and bars >= 2:
+            if kebero:
+                kebero = [
+                    kn for kn in kebero
+                    if (kn.bar_1based - section_start_bar) >= solo_half or abs(kn.beat_in_bar) < 0.08
+                ]
+            for b_off in range(solo_half):
+                if (section_start_bar + b_off) in bd_set:
+                    continue
+                bar_num = section_start_bar + b_off
+                has_bar_kick = any(n.bar_1based == bar_num and n.pitch == 36 for n in kit)
+                if not has_bar_kick:
+                    add_hit(kit, b_off, 0.0, 36, 82, "kick")
+                has_bar_hat = any(n.bar_1based == bar_num and n.pitch in (42, 70) for n in kit)
+                if not has_bar_hat:
+                    add_hit(kit, b_off, 0.0, 42, 54, "hihat")
+                    if max_b >= 2.5:
+                        add_hit(kit, b_off, 2.0, 42, 50, "hihat")
+                # Crisp sparse rimshot pocket (MIDI 37) on beat 2.0 (or beat 1.0 in 3/4)
+                if not is_dark_trap and max_b >= 2.5:
+                    add_hit(kit, b_off, 2.0, 37, 62, "rimshot", dur_beats=0.18)
+
+        # Bar-1 Chorus / Final-Chorus crash cymbal lift; for Solo, drop bar-1 crash and slam crash at half_bar!
+        if is_chorus_like and "crash" not in avoid and not is_dark_trap:
+            add_hit(kit, 0, 0.0, 49, 102, "crash", dur_beats=0.8)
+            if kit and kit[-1].pitch == 49 and kit[-1].start_tick < section_start_tick:
+                kit[-1].start_tick = section_start_tick
+            if occ >= 2 and bars >= 8:
                 add_hit(kit, 4, 0.0, 49, 108, "crash", dur_beats=0.8)
+                b4_start = section_start_tick + 4 * bar_ticks
+                if kit and kit[-1].pitch == 49 and kit[-1].start_tick < b4_start:
+                    kit[-1].start_tick = b4_start
+        elif is_solo and bars >= 2 and solo_half < bars and "crash" not in avoid and not is_dark_trap:
+            b_reentry_start = section_start_tick + solo_half * bar_ticks
+            add_hit(kit, solo_half, 0.0, 49, 104, "crash", dur_beats=0.8)
+            if kit and kit[-1].pitch == 49 and kit[-1].start_tick < b_reentry_start:
+                kit[-1].start_tick = b_reentry_start
         elif is_outro and "crash" not in avoid and not is_dark_trap:
             add_hit(kit, 0, 0.0, 49, 82, "crash", dur_beats=0.9)
 
@@ -697,10 +862,30 @@ def compose_drum_section(
                 # Keep dark_trap snare strictly on beat 2.0: use tom pickup only!
                 for idx_f, (fb, fp) in enumerate(((3.25, 48), (3.5, 45), (3.75, 43))):
                     add_hit(kit, last_b, fb, fp, 78 + idx_f * 8, "tom", dur_beats=0.18)
+            elif is_solo:
+                # Intense climactic Solo -> Final Chorus drum fill!
+                solo_fill = (
+                    (2.5, 38),
+                    (2.75, 38),
+                    (3.0, 48),
+                    (3.25, 45),
+                    (3.5, 43),
+                    (3.75, 38),
+                )
+                for idx_f, (fb, fp) in enumerate(solo_fill):
+                    add_hit(
+                        kit,
+                        last_b,
+                        fb,
+                        fp,
+                        82 + idx_f * 6,
+                        "snare" if fp == 38 else "tom",
+                        dur_beats=0.18,
+                    )
             else:
                 fill_seq = (
                     ((3.0, 48), (3.25, 45), (3.5, 43), (3.75, 38))
-                    if (is_chorus_like or is_solo)
+                    if is_chorus_like
                     else ((3.25, 38), (3.5, 45), (3.75, 43))
                 )
                 for idx_f, (fb, fp) in enumerate(fill_seq):
@@ -833,10 +1018,109 @@ def compose_bass_section(
             )
             continue
 
+        # Spotlight Breakdown-to-Climax Solo (ALL genres!): mute Bass during the first half
+        # so the spotlight soloist + stripped drum pocket own the stage before Bass slams back in!
+        solo_half = max(1, bars // 2)
+        if sec in ("solo", "variation") and bars >= 2 and b_off < solo_half:
+            continue
+
         boost = 10 if abs_bar in drop_set else 0
+        flat7_midi = min(60, root_midi + 10)
+
+        # Explicit G-Funk pocket bass pattern hints (checked BEFORE generic walking/bouncy hints!)
+        if hint and any(tok in hint for tok in ("bouncy_moog", "moog_funk_bass")):
+            # Chronic / Dogg Pound On-the-One Moog pocket: 3-4 anchored notes/bar, rests on 2 & 4,
+            # <= 1 octave pop per 2 bars, and bass slides restricted strictly to bar-4 turnarounds!
+            if phase4 == 0:
+                cells = [
+                    (0.0, 0.72, root_midi, 8, 0),
+                    (1.5, 0.45, fifth_midi, -4, 0),
+                    (2.5, 0.70, flat7_midi, -2, 0),
+                ]
+            elif phase4 == 1:
+                cells = [
+                    (0.0, 0.68, root_midi, 8, 0),
+                    (1.5, 0.45, fifth_midi, -4, 0),
+                    (2.5, 0.50, oct_midi, 0, 0),
+                    (3.5, 0.40, approach, -2, 0),
+                ]
+            elif phase4 == 2:
+                cells = [
+                    (0.0, 0.75, root_midi, 8, 0),
+                    (1.5, 0.48, third_midi, -4, 0),
+                    (2.5, 0.62, fifth_midi, -2, 0),
+                ]
+            else:
+                cells = [
+                    (0.0, 0.68, root_midi, 8, 0),
+                    (1.5, 0.45, fifth_midi, -4, 0),
+                    (2.5, 0.45, flat7_midi, -2, 0),
+                    (3.5, 0.42, max(min_midi, next_root - 1), 2, -2),
+                ]
+
+        elif hint and any(tok in hint for tok in ("rubbery_octave", "octave_bass")):
+            # P-Funk Synth Bounce: slimmed 3-4 anchored notes/bar (<= 1 octave pop per 2 bars,
+            # clean rests on beats 2 & 4, bar-4 turnaround slide only!)
+            if phase4 == 0:
+                cells = [
+                    (0.0, 0.50, root_midi, 8, 0),
+                    (0.75, 0.36, oct_midi, 2, 0),
+                    (1.5, 0.42, fifth_midi, -4, 0),
+                    (2.5, 0.55, flat7_midi, -2, 0),
+                ]
+            elif phase4 == 1:
+                cells = [
+                    (0.0, 0.55, root_midi, 8, 0),
+                    (1.5, 0.42, third_midi, -2, 0),
+                    (2.5, 0.55, fifth_midi, -2, 0),
+                    (3.5, 0.38, approach, 0, 0),
+                ]
+            elif phase4 == 2:
+                cells = [
+                    (0.0, 0.50, root_midi, 8, 0),
+                    (0.75, 0.36, oct_midi, 2, 0),
+                    (1.5, 0.40, fifth_midi, -4, 0),
+                    (2.5, 0.55, third_midi, -2, 0),
+                ]
+            else:
+                cells = [
+                    (0.0, 0.50, root_midi, 8, 0),
+                    (1.5, 0.42, fifth_midi, -2, 0),
+                    (2.5, 0.45, flat7_midi, 0, 0),
+                    (3.5, 0.42, approach, 4, -2),
+                ]
+
+        elif hint and "walking_moog" in hint:
+            # Smooth Whistle Cruiser: laid-back pocketed walking Moog bass (3-4 notes/bar, bar-4 slide only)
+            if phase4 == 0:
+                cells = [
+                    (0.0, 0.90, root_midi, 4, 0),
+                    (1.5, 0.65, third_midi, -4, 0),
+                    (2.5, 0.85, fifth_midi, -2, 0),
+                ]
+            elif phase4 == 1:
+                cells = [
+                    (0.0, 0.92, root_midi, 4, 0),
+                    (1.5, 0.65, fifth_midi, -4, 0),
+                    (2.5, 0.70, flat7_midi, -2, 0),
+                    (3.5, 0.40, approach, 0, 0),
+                ]
+            elif phase4 == 2:
+                cells = [
+                    (0.0, 1.15, root_midi, 4, 0),
+                    (1.5, 0.65, third_midi, -4, 0),
+                    (2.5, 0.80, fifth_midi, -2, 0),
+                ]
+            else:
+                cells = [
+                    (0.0, 0.90, root_midi, 4, 0),
+                    (1.5, 0.65, fifth_midi, -4, 0),
+                    (2.5, 0.60, flat7_midi, -2, 0),
+                    (3.5, 0.45, approach, 2, -2),
+                ]
 
         # Explicit pattern_hint & GenrePack bass_kick_mode / timeline routing
-        if (hint and any(tok in hint for tok in ("log_drum", "interweave", "amapiano"))) or (
+        elif (hint and any(tok in hint for tok in ("log_drum", "interweave", "amapiano"))) or (
             g == "amapiano" or bass_kick_mode == "interweave"
         ):
             # Amapiano log-drum interweave: syncopated offbeats weaving BETWEEN 4-on-floor kicks!
@@ -965,42 +1249,34 @@ def compose_bass_section(
                 ]
 
         elif g == "g_funk":
-            # Parliament / Funkadelic "On The One" Moog groove: heavy beat-1 anchor,
-            # octave slap-pop, Dorian b7 bounce, and chromatic walk-up enclosures!
-            flat7_midi = root_midi + 10
+            # Parliament / Funkadelic "On The One" Moog pocket: 3-4 anchored notes/bar,
+            # <= 1 octave pop per 2 bars, rests on beats 2 & 4, and bar-4 turnaround slide only!
+            flat7_midi = min(60, root_midi + 10)
             if phase4 == 0:
                 cells = [
-                    (0.0, 0.70, root_midi, 8, 0),
-                    (0.5, 0.35, oct_midi, -2, 0),
+                    (0.0, 0.72, root_midi, 8, 0),
                     (1.5, 0.45, fifth_midi, -4, 0),
-                    (2.5, 0.75, flat7_midi, -2, 0),
-                    (3.5, 0.40, root_midi, -6, 0),
+                    (2.5, 0.72, flat7_midi, -2, 0),
                 ]
             elif phase4 == 1:
                 cells = [
-                    (0.0, 0.65, root_midi, 8, 0),
-                    (1.0, 0.38, third_midi, -6, 0),
+                    (0.0, 0.68, root_midi, 8, 0),
                     (1.5, 0.45, fifth_midi, -4, 0),
-                    (2.5, 0.55, oct_midi, -2, 0),
-                    (3.0, 0.40, flat7_midi, -6, 0),
-                    (3.5, 0.45, approach, -2, -1),
+                    (2.5, 0.52, oct_midi, 0, 0),
+                    (3.5, 0.42, approach, -2, 0),
                 ]
             elif phase4 == 2:
                 cells = [
                     (0.0, 0.75, root_midi, 8, 0),
-                    (0.5, 0.35, root_midi, -8, 0),
-                    (1.5, 0.50, third_midi, -4, 0),
-                    (2.5, 0.60, fifth_midi, -2, 0),
-                    (3.0, 0.45, oct_midi, -4, 0),
+                    (1.5, 0.48, third_midi, -4, 0),
+                    (2.5, 0.62, fifth_midi, -2, 0),
                 ]
-            else:  # Bar 4 Funkadelic chromatic enclosure walk-up into next phrase's "One"
+            else:  # Bar 4 Funkadelic turnaround pickup into next phrase's "One"
                 cells = [
-                    (0.0, 0.65, root_midi, 8, 0),
+                    (0.0, 0.68, root_midi, 8, 0),
                     (1.5, 0.45, fifth_midi, -4, 0),
-                    (2.0, 0.40, flat7_midi, -4, 0),
-                    (2.5, 0.45, oct_midi, -2, 0),
-                    (3.0, 0.40, max(min_midi, next_root - 2), -4, 0),
-                    (3.5, 0.45, max(min_midi, next_root - 1), 0, -2),
+                    (2.5, 0.48, flat7_midi, -2, 0),
+                    (3.5, 0.45, max(min_midi, next_root - 1), 2, -2),
                 ]
 
         elif g in ("boom_bap", "lofi", "rnb", "neo_soul"):
@@ -1080,8 +1356,9 @@ def compose_bass_section(
                     cells.extend([(2.5, 0.65, fifth_midi, -4, 0), (3.5, 0.45, approach, -4, 0)])
 
         # Section-aware bass groove evolution & bar-end turnaround pickups
+        # Always honor Intro/Bridge/Outro stripping even when pattern_hint is set!
         is_interweave = g == "amapiano" or bass_kick_mode == "interweave"
-        if not hint and not is_interweave and g not in ("ambient", "cinematic"):
+        if not is_interweave and g not in ("ambient", "cinematic"):
             if sec == "intro":
                 # Stripped intro: warm root-anchor foundation so Verse entrance hits hard
                 cells = [(0.0, min(1.80, max_b * 0.45), root_midi, -4, 0)]
@@ -1092,43 +1369,69 @@ def compose_bass_section(
                 cells = [(0.0, min(1.85, max_b * 0.48), root_midi, -2, 0)]
                 if max_b >= 3.0:
                     cells.append((round(max_b * 0.5, 2), min(1.60, max_b * 0.42), fifth_midi if phase4 % 2 == 0 else third_midi, -6, 0))
-            elif sec in ("pre_chorus", "buildup"):
-                # Rising pedal-point tension building into Chorus!
-                if b_off == bars - 1 and max_b >= 3.5:
-                    cells = [
-                        (i * 0.5, 0.40, root_midi if i < 6 else (fifth_midi if i == 6 else approach), -2 + i * 2, 0)
-                        for i in range(8)
-                    ]
-                else:
-                    cells = [
-                        (0.0, 0.85, root_midi, 2, 0),
-                        (1.0, 0.80, root_midi, 0, 0),
-                        (2.0, 0.85, fifth_midi if phase4 % 2 == 1 else root_midi, 2, 0),
-                        (3.0, 0.80, approach if phase4 == 3 else root_midi, 4, 0),
-                    ]
-            elif sec in ("chorus", "drop"):
-                # Chorus octave/fifth lift & fuller driving pocket (+ Final Chorus peak push)
-                if len(cells) < 5 and max_b >= 3.5:
-                    cells = list(cells) + [(1.5, 0.40, oct_midi if occ >= 2 else fifth_midi, 2, 0)]
-                if occ >= 2 and max_b >= 3.5:
-                    cells = [(b, d, oct_midi if (b == 2.5 and p == root_midi) else p, vd + 3, sl) for (b, d, p, vd, sl) in cells]
-            elif sec in ("solo", "variation"):
-                # Active syncopated/walking drive under soloist
-                if len(cells) <= 3 and max_b >= 3.5:
-                    cells = [
-                        (0.0, 0.75, root_midi, 4, 0),
-                        (1.0, 0.65, third_midi, -2, 0),
-                        (2.0, 0.75, fifth_midi, 2, 0),
-                        (3.0, 0.45, oct_midi, 0, 0),
-                        (3.5, 0.40, approach, 2, -1),
-                    ]
             elif sec == "outro":
                 if b_off >= max(1, bars - 2):
                     cells = [(0.0, max(1.0, max_b - 0.20), root_midi, -6 - (b_off - (bars - 2)) * 4, 0)]
-            elif sec == "verse" and occ >= 1 and max_b >= 3.5 and phase4 in (1, 3):
-                # Verse 2+ adds tasteful syncopated passing octave/fifth variation
-                if not any(abs(b - 3.5) < 0.08 for b, *_ in cells):
-                    cells = list(cells) + [(3.5, 0.38, oct_midi if phase4 == 1 else approach, -2, -1)]
+            elif not hint:
+                if sec in ("pre_chorus", "buildup"):
+                    # Rising pedal-point tension building into Chorus!
+                    if b_off == bars - 1 and max_b >= 3.5:
+                        cells = [
+                            (i * 0.5, 0.40, root_midi if i < 6 else (fifth_midi if i == 6 else approach), -2 + i * 2, 0)
+                            for i in range(8)
+                        ]
+                    else:
+                        cells = [
+                            (0.0, 0.85, root_midi, 2, 0),
+                            (1.0, 0.80, root_midi, 0, 0),
+                            (2.0, 0.85, fifth_midi if phase4 % 2 == 1 else root_midi, 2, 0),
+                            (3.0, 0.80, approach if phase4 == 3 else root_midi, 4, 0),
+                        ]
+                elif sec in ("chorus", "drop"):
+                    # Chorus octave/fifth lift & fuller driving pocket (+ Final Chorus peak push)
+                    if len(cells) < 5 and max_b >= 3.5:
+                        cells = list(cells) + [(1.5, 0.40, oct_midi if occ >= 2 else fifth_midi, 2, 0)]
+                    if occ >= 2 and max_b >= 3.5:
+                        cells = [(b, d, oct_midi if (b == 2.5 and p == root_midi) else p, vd + 3, sl) for (b, d, p, vd, sl) in cells]
+                elif sec in ("solo", "variation"):
+                    # Active syncopated/walking drive under soloist
+                    if len(cells) <= 3 and max_b >= 3.5:
+                        cells = [
+                            (0.0, 0.75, root_midi, 4, 0),
+                            (1.0, 0.65, third_midi, -2, 0),
+                            (2.0, 0.75, fifth_midi, 2, 0),
+                            (3.0, 0.45, oct_midi, 0, 0),
+                            (3.5, 0.40, approach, 2, -1),
+                        ]
+                elif sec == "verse" and occ >= 1 and max_b >= 3.5 and phase4 in (1, 3):
+                    # Verse 2+ adds tasteful syncopated passing octave/fifth variation
+                    if not any(abs(b - 3.5) < 0.08 for b, *_ in cells):
+                        cells = list(cells) + [(3.5, 0.38, oct_midi if phase4 == 1 else approach, -2, -1)]
+
+        # Spotlight Solo Second-Half Climax (runs regardless of pattern_hint across ALL genres!):
+        # Bring Bass roaring back in with rising energy + intense final-bar pickup into Final Chorus!
+        if sec in ("solo", "variation") and bars >= 2 and b_off >= solo_half and g not in ("ambient", "cinematic"):
+            second_span = max(1, bars - solo_half - 1)
+            solo_ramp = 4 + int(10 * ((b_off - solo_half) / float(second_span)))
+            if len(cells) <= 3 and max_b >= 3.5:
+                cells = [
+                    (0.0, 0.75, root_midi, 4, 0),
+                    (1.0, 0.65, third_midi, -2, 0),
+                    (2.0, 0.75, fifth_midi, 2, 0),
+                    (3.0, 0.45, oct_midi, 2, -2),
+                    (3.5, 0.40, approach, 4, -1),
+                ]
+            cells = [(b, d, p, vd + solo_ramp, sl) for (b, d, p, vd, sl) in cells]
+            if b_off == bars - 1 and max_b >= 3.5:
+                cells = [c for c in cells if c[0] < 3.0]
+                cells.extend(
+                    [
+                        (3.0, 0.24, fifth_midi, solo_ramp + 2, 0),
+                        (3.25, 0.24, oct_midi, solo_ramp + 4, -2),
+                        (3.5, 0.24, max(min_midi, next_root - 2), solo_ramp + 6, 0),
+                        (3.75, 0.24, approach, solo_ramp + 8, -1),
+                    ]
+                )
 
         # Section-boundary bass turnaround pickup leading into next section's downbeat
         if (
@@ -1148,6 +1451,8 @@ def compose_bass_section(
             if density < 0.45 and c_i > 0 and c_i == len(cells) - 1 and phase4 != 3:
                 continue
             st = clock.resolve_tick(b_start, beat, role="bass", jitter=True)
+            if sec in ("solo", "variation") and bars >= 2 and b_off == solo_half and beat < 0.08 and st < b_start:
+                st = b_start
             vel = max(44, min(122, base_vel + boost + v_delta + rng.randint(-3, 3)))
             notes.append(
                 PhraseNote(
@@ -1229,10 +1534,19 @@ def compose_harmony_section(
     notes: List[PhraseNote] = []
 
     effective_skank = is_pfunk_skank or any(tok in hint for tok in ("pfunk_skank", "skank", "offbeat"))
+    effective_wah = any(tok in hint for tok in ("wah_funk", "wah_guitar", "wah_rhythm"))
+    effective_brass_stabs = (
+        any(tok in hint for tok in ("brass_funk_stab", "brass_stab", "horn_stab"))
+        or (g == "g_funk" and role == "pad")
+    )
+    effective_rhodes_pads = any(
+        tok in hint for tok in ("rhodes_extended", "rhodes_m9", "wurlitzer_lush", "lush_extended")
+    )
     effective_arpeggio = (
         is_ostinato_instrument
         or any(tok in hint for tok in ("arpeggio", "broken_chord", "broken", "plucked", "ostinato"))
     )
+    solo_half = max(1, bars // 2)
 
     for b_off in range(bars):
         abs_bar = section_start_bar + b_off
@@ -1242,21 +1556,77 @@ def compose_harmony_section(
         if not voicing:
             continue
 
+        # Spotlight Breakdown-to-Climax Solo (ALL genres & ALL pattern_hints!):
+        # First half dramatically strips/mutes Keys/Harmony/Pads so the spotlight lead owns the stage!
+        if sec in ("solo", "variation") and bars >= 2 and b_off < solo_half:
+            if effective_skank or effective_wah or effective_brass_stabs or effective_arpeggio:
+                continue
+            if b_off == 0:
+                whisper_voices = [voicing[0], voicing[-1]] if len(voicing) >= 2 else voicing[:1]
+                st_w = clock.resolve_tick(b_start, 0.0, role=role, jitter=False)
+                for v_idx, pitch in enumerate(whisper_voices):
+                    notes.append(
+                        PhraseNote(
+                            pitch=pitch,
+                            start_tick=st_w,
+                            duration_ticks=max(120, int(min(1.5, max_b * 0.40) * tpb)),
+                            velocity=max(36, min(48, 46 - v_idx * 3)),
+                            channel=channel,
+                            bar_1based=abs_bar,
+                            beat_in_bar=0.0,
+                            is_accent=False,
+                            is_phrase_start=(v_idx == 0),
+                            is_phrase_end=(v_idx == len(whisper_voices) - 1),
+                            is_chord_change=(v_idx == 0),
+                        )
+                    )
+            continue
+
+        solo_climax_boost = (
+            2 + int(8 * ((b_off - solo_half) / float(max(1, bars - solo_half - 1))))
+            if (sec in ("solo", "variation") and bars >= 2 and b_off >= solo_half)
+            else 0
+        )
+
         if effective_skank:
-            # Parliament / Funkadelic Clavinet offbeat skank (syncopated 8th-swing funk stabs!)
-            skank_map = {
-                0: [(0.5, 0.30, 0), (1.5, 0.28, -4), (2.5, 0.32, 2), (3.5, 0.28, -6)],
-                1: [(0.5, 0.28, -2), (1.5, 0.30, 2), (2.0, 0.24, -8), (3.5, 0.32, 4)],
-                2: [(0.5, 0.30, 0), (1.5, 0.28, -4), (2.5, 0.30, 2), (3.0, 0.24, -8), (3.5, 0.28, -2)],
-                3: [(0.5, 0.28, -2), (1.5, 0.30, 0), (2.5, 0.32, 4), (3.5, 0.35, 6)],
-            }
+            # Parliament / Funkadelic Clavinet offbeat skank with Intro/Verse/Bridge/Outro thinning
+            if sec == "intro":
+                if b_off < max(1, bars - 2):
+                    continue
+                skank_hits: List[Tuple[float, float, int]] = [(0.5, 0.28, -8), (2.5, 0.28, -6)]
+            elif sec == "outro":
+                if b_off >= max(1, bars - 2):
+                    continue
+                skank_hits = [(0.5, 0.28, -6), (2.5, 0.28, -8)]
+            elif sec == "verse":
+                # Sparse Verse pocket: 2-3 offbeat skanks/bar (never 5-6 crowded chops!)
+                verse_skank = {
+                    0: [(0.5, 0.28, -2), (2.5, 0.30, 0)],
+                    1: [(1.5, 0.28, 0), (3.5, 0.30, 2)],
+                    2: [(0.5, 0.28, -2), (2.5, 0.30, 0)],
+                    3: [(0.5, 0.26, -2), (1.5, 0.28, 0), (3.5, 0.32, 4)],
+                }
+                skank_hits = verse_skank[phase4]
+            elif sec in ("bridge", "breakdown"):
+                skank_hits = [(0.5, 0.30, -4), (2.5, 0.30, -4)] if phase4 % 2 == 0 else [(1.5, 0.30, -4)]
+            else:
+                skank_map = {
+                    0: [(0.5, 0.30, 0), (1.5, 0.28, -4), (2.5, 0.32, 2), (3.5, 0.28, -6)],
+                    1: [(0.5, 0.28, -2), (1.5, 0.30, 2), (2.5, 0.28, -4), (3.5, 0.32, 4)],
+                    2: [(0.5, 0.30, 0), (1.5, 0.28, -4), (2.5, 0.30, 2), (3.5, 0.28, -2)],
+                    3: [(0.5, 0.28, -2), (1.5, 0.30, 0), (2.5, 0.32, 4), (3.5, 0.35, 6)],
+                }
+                skank_hits = skank_map[phase4]
             upper_voicing = voicing[-3:] if len(voicing) >= 3 else voicing
-            for stab_i, (beat, dur_b, v_delta) in enumerate(skank_map[phase4]):
+            for stab_i, (beat, dur_b, v_delta) in enumerate(skank_hits):
                 if beat >= max_b - 1e-4:
                     continue
                 st = clock.resolve_tick(b_start, beat, role="keys", jitter=True)
                 for v_idx, pitch in enumerate(upper_voicing):
-                    vel = max(46, min(112, int(base_vel * 0.92) + v_delta - v_idx * 2 + rng.randint(-3, 3)))
+                    vel = max(
+                        46,
+                        min(116, int(base_vel * 0.92) + v_delta + solo_climax_boost - v_idx * 2 + rng.randint(-3, 3)),
+                    )
                     notes.append(
                         PhraseNote(
                             pitch=min(84, pitch + 12) if pitch < 60 else pitch,
@@ -1267,6 +1637,113 @@ def compose_harmony_section(
                             bar_1based=abs_bar,
                             beat_in_bar=beat,
                             is_accent=(stab_i == 2),
+                            is_chord_change=(stab_i == 0 and v_idx == 0),
+                        )
+                    )
+            continue
+
+        if effective_wah:
+            # Funky Wah Rhythm Guitar chops (honors Intro/Verse/Bridge/Outro thinning!)
+            if sec in ("intro", "outro"):
+                continue
+            if sec == "verse":
+                verse_wah = {
+                    0: [(0.75, 0.20, -2), (2.75, 0.22, 0)],
+                    1: [(1.5, 0.22, 2), (3.5, 0.22, 0)],
+                    2: [(0.75, 0.20, -2), (2.75, 0.22, 2)],
+                    3: [(0.75, 0.20, -2), (1.5, 0.22, 2), (3.5, 0.24, 4)],
+                }
+                wah_hits = verse_wah[phase4]
+            elif sec in ("bridge", "breakdown"):
+                wah_hits = [(1.5, 0.22, -2), (3.5, 0.22, 0)]
+            else:
+                wah_map = {
+                    0: [(0.0, 0.20, 4), (0.75, 0.18, -4), (1.5, 0.24, 6), (2.75, 0.22, 4), (3.5, 0.22, 2)],
+                    1: [(0.5, 0.20, 2), (1.5, 0.26, 6), (2.5, 0.20, 0), (3.75, 0.24, 6)],
+                    2: [(0.0, 0.20, 4), (0.75, 0.18, -4), (1.5, 0.24, 6), (2.5, 0.22, 2), (3.5, 0.24, 4)],
+                    3: [(0.0, 0.20, 4), (1.5, 0.24, 6), (2.75, 0.22, 4), (3.5, 0.30, 8)],
+                }
+                wah_hits = wah_map[phase4]
+            gtr_voicing = voicing[-3:] if len(voicing) >= 3 else voicing
+            for stab_i, (beat, dur_b, v_delta) in enumerate(wah_hits):
+                if beat >= max_b - 1e-4:
+                    continue
+                st = clock.resolve_tick(b_start, beat, role="keys", jitter=True)
+                for v_idx, pitch in enumerate(gtr_voicing):
+                    vel = max(44, min(116, base_vel + v_delta + solo_climax_boost - v_idx * 2 + rng.randint(-3, 3)))
+                    notes.append(
+                        PhraseNote(
+                            pitch=min(82, pitch + 12) if pitch < 58 else pitch,
+                            start_tick=st,
+                            duration_ticks=max(65, int(dur_b * tpb)),
+                            velocity=vel,
+                            channel=channel,
+                            bar_1based=abs_bar,
+                            beat_in_bar=beat,
+                            is_accent=(v_delta >= 6),
+                            is_chord_change=(stab_i == 0 and v_idx == 0),
+                        )
+                    )
+            continue
+
+        if effective_brass_stabs:
+            # Warm G-Funk / Dogg Pound Brass Section Stabs: synchronized 3-note chords on sparse
+            # rhythmic punctuation beats (mid register MIDI 55..72, warm vel 62..72, zero lead clutter!)
+            if sec in ("intro", "outro"):
+                continue
+            if sec == "verse" and phase4 != 3:
+                continue
+            if sec == "verse":
+                brass_hits: List[Tuple[float, float, int]] = [(3.5, 0.35, 0)]
+            elif sec in ("bridge", "breakdown"):
+                brass_hits = [(0.0, 0.55, -2)] if phase4 in (0, 2) else []
+            else:
+                brass_map = {
+                    0: [(0.0, 0.42, 4)],
+                    1: [(2.5, 0.36, 0)],
+                    2: [(0.0, 0.42, 4)],
+                    3: [(3.5, 0.40, 6)],
+                }
+                brass_hits = brass_map[phase4]
+            if not brass_hits:
+                continue
+            # Fold voicing into warm mid brass register MIDI 55..72 preserving >= 3 synchronized voices
+            mid_brass: List[int] = []
+            for p in voicing:
+                mp = int(p)
+                while mp < 55:
+                    mp += 12
+                while mp > 72:
+                    mp -= 12
+                if mp not in mid_brass:
+                    mid_brass.append(mp)
+            if len(mid_brass) < 3 and mid_brass:
+                root_b = mid_brass[0]
+                for iv in (3, 7, 10):
+                    cand = root_b + iv
+                    if cand > 72:
+                        cand -= 12
+                    if 55 <= cand <= 72 and cand not in mid_brass:
+                        mid_brass.append(cand)
+                    if len(mid_brass) >= 3:
+                        break
+            horn_voicing = sorted(mid_brass)[:3]
+            for stab_i, (beat, dur_b, v_delta) in enumerate(brass_hits):
+                if beat >= max_b - 1e-4:
+                    continue
+                st = clock.resolve_tick(b_start, beat, role="pad", jitter=True)
+                for v_idx, pitch in enumerate(horn_voicing):
+                    vel = max(62, min(72, 66 + v_delta - v_idx * 2 + rng.randint(-1, 1)))
+                    notes.append(
+                        PhraseNote(
+                            pitch=pitch,
+                            start_tick=st,
+                            duration_ticks=max(80, int(dur_b * tpb)),
+                            velocity=vel,
+                            channel=channel,
+                            bar_1based=abs_bar,
+                            beat_in_bar=beat,
+                            is_accent=(stab_i == 0),
                             is_chord_change=(stab_i == 0 and v_idx == 0),
                         )
                     )
@@ -1312,7 +1789,21 @@ def compose_harmony_section(
             continue
 
         # Pattern-hint overrides for chord rhythm / articulation
-        if hint and any(tok in hint for tok in ("stab", "chopped", "staccato")):
+        if effective_rhodes_pads:
+            # Lush Rhodes / Wurlitzer m9/maj7/11 pads with sparse Intro/Outro breathing
+            if sec == "intro":
+                stabs = [(0.0, max(1.0, max_b - 0.25), -6)]
+            elif sec == "outro":
+                stabs = [(0.0, max(1.0, max_b - 0.20), -6 - b_off * 2)]
+            else:
+                rhodes_map = {
+                    0: [(0.0, 2.20, 0), (2.5, 1.15, -6)],
+                    1: [(0.0, 3.25, -2)],
+                    2: [(0.0, 1.95, 0), (2.25, 1.30, -4)],
+                    3: [(0.0, 1.65, 0), (2.0, 1.20, -4), (3.5, 0.45, -2)],
+                }
+                stabs = rhodes_map[phase4]
+        elif hint and any(tok in hint for tok in ("stab", "chopped", "staccato")):
             stab_map = {
                 0: [(0.0, 0.45, 2), (0.75, 0.40, -6), (1.5, 0.45, -2), (2.5, 0.45, 0)],
                 1: [(0.0, 0.45, 2), (1.5, 0.40, -4), (2.25, 0.40, -6), (3.25, 0.45, -2)],
@@ -1479,12 +1970,24 @@ def compose_harmony_section(
                 taper_vd = -4 - int(8 * (b_off / float(max(1, bars - 1))))
                 stabs = [(0.0, max(1.0, max_b - 0.18), taper_vd)]
 
+        if sec in ("solo", "variation") and bars >= 2 and b_off >= solo_half:
+            # Second half of Spotlight Solo: bring full comping back in lower-mid register with rising climax!
+            sec_voicing = [p - 12 if p > 72 else p for p in sec_voicing]
+            if len(stabs) <= 2 and max_b >= 3.5:
+                stabs = [(0.0, 0.55, 4), (1.0, 0.45, 0), (1.5, 0.50, 2), (2.5, 0.55, 4), (3.5, 0.40, 2)]
+        elif effective_rhodes_pads and sec in ("chorus", "drop"):
+            # Open Rhodes/Wurlitzer m9 pads wider in Chorus!
+            if sec_voicing and (sec_voicing[0] + 12) <= 84 and (sec_voicing[0] + 12) not in sec_voicing:
+                sec_voicing = sorted([*sec_voicing, sec_voicing[0] + 12])
+
         for stab_i, (beat, dur_b, v_delta) in enumerate(stabs):
             if beat >= max_b - 1e-4:
                 continue
             st = clock.resolve_tick(b_start, beat, role=role, jitter=True)
+            if sec in ("solo", "variation") and bars >= 2 and b_off == solo_half and beat < 0.08 and st < b_start:
+                st = b_start
             for v_idx, pitch in enumerate(sec_voicing):
-                vel = max(36, min(116, base_vel + v_delta - v_idx * 2 + rng.randint(-3, 3)))
+                vel = max(36, min(116, base_vel + v_delta + solo_climax_boost - v_idx * 2 + rng.randint(-3, 3)))
                 notes.append(
                     PhraseNote(
                         pitch=pitch,
@@ -1518,6 +2021,16 @@ def _scale_for_melody(
     runtime_spec: Optional[Dict[str, Any]] = None,
 ) -> List[int]:
     g = normalize_genre(genre)
+    # G-Funk leads ALWAYS use minor pentatonic [0, 3, 5, 7, 10] in the warm singing
+    # register MIDI 72..86 (C5..D6) — ZERO Dorian #6 tritone leaps and ZERO shrieking E6..A6!
+    if g == "g_funk":
+        k = str(key or "C").strip()
+        tonic_pc = _KEY_TO_PC.get(k, _KEY_TO_PC.get(k[:1].upper(), 0))
+        pent_pcs = {(tonic_pc + iv) % 12 for iv in (0, 3, 5, 7, 10)}
+        gfunk_pool = [p for p in range(72, 87) if (p % 12) in pent_pcs]
+        if gfunk_pool:
+            return gfunk_pool
+
     low = (octave + 1) * 12
     high = low + 22
 
@@ -1576,12 +2089,189 @@ def _build_section_motif_bars(
     max_b: float,
     song_rng: random.Random,
     occ: int,
+    motif_family: str = "",
+    is_duet: bool = False,
 ) -> List[List[Tuple[float, float, int]]]:
     """Generate a seeded, section-distinct 4-bar melodic phrase (zero identical 2-bar zig-zag loops).
 
     Each bar is a list of ``(beat_in_bar, duration_beats, scale_degree_delta)`` tuples.
     """
     is_compound = max_b <= 3.25
+    eff_motif = _norm_hint(motif_family) or _norm_hint(hint)
+
+    # Authentic 90s West Coast G-Funk breathing-space lead motifs (45-62% full-bar rest across
+    # the song, zero vocalized 5-note clusters, distinct non-vocal contours per archetype!).
+    # Note: in explicit 2-lead Duets (is_duet=True), voices already alternate 2-bar rests via
+    # duet trading, so skip single-lead full-bar blanking to avoid double-muting duet partners.
+    if (
+        not is_duet
+        and (
+            genre == "g_funk"
+            or any(
+                tok in eff_motif
+                for tok in (
+                    "brass_whine",
+                    "pfunk_synth_lead",
+                    "talkbox",
+                    "smooth_sine_whistle",
+                    "smooth_whistle",
+                    "portamento_whine",
+                    "whine_lead",
+                )
+            )
+        )
+        and not is_compound
+    ):
+        is_dogg = any(tok in eff_motif for tok in ("brass_whine", "brass_whine_call_response"))
+        is_pfunk = any(tok in eff_motif for tok in ("pfunk_synth_lead", "synth_bounce", "moog_lead", "talkbox"))
+        is_whistle = any(tok in eff_motif for tok in ("smooth_sine_whistle", "smooth_whistle", "whistle"))
+        peak = 2 if (sec in ("chorus", "drop") and occ >= 2) else (1 if sec in ("chorus", "drop") else 0)
+
+        if sec == "intro":
+            # Silent bars 1-3 + single sparse bar-4 teaser sigh!
+            teaser = [(1.5, 1.45, 2)] if not is_dogg else [(1.5, 0.45, 0), (2.25, 1.25, 2)]
+            return [[], [], [], teaser]
+
+        if sec in ("pre_chorus", "buildup"):
+            # 2-bar rising call & breath (bars 1 & 3 active, bars 2 & 4 full-bar rest!)
+            if is_dogg:
+                return [
+                    [(0.0, 0.45, 0), (0.75, 0.45, 1), (1.75, 1.25, 2)],
+                    [],
+                    [(0.0, 0.45, 1), (0.75, 0.45, 2), (1.75, 1.40, 3)],
+                    [],
+                ]
+            if is_pfunk:
+                return [
+                    [(0.5, 0.85, 0), (1.75, 1.15, 2)],
+                    [],
+                    [(0.5, 0.85, 1), (1.75, 1.35, 3)],
+                    [],
+                ]
+            if is_whistle:
+                return [
+                    [(0.5, 1.35, 1), (2.25, 1.15, 2)],
+                    [],
+                    [(0.5, 1.35, 2), (2.25, 1.25, 3)],
+                    [],
+                ]
+            return [
+                [(0.5, 1.40, 0), (2.25, 1.20, 2)],
+                [],
+                [(0.5, 1.35, 1), (2.25, 1.35, 3)],
+                [],
+            ]
+
+        if sec in ("chorus", "drop"):
+            # Definitive 4-bar G-Funk Chorus: Call -> Full Bar Rest -> Answer -> Full Bar Rest!
+            # Compact pentatonic deltas (0..3) keep every phrase singing inside MIDI 77..84!
+            c_lift = 1 if occ >= 2 else 0
+            if is_dogg:
+                return [
+                    [(0.0, 0.45, 0 + c_lift), (0.75, 0.40, 2 + c_lift), (1.75, 1.45, 3 + c_lift)],
+                    [],
+                    [(0.0, 0.45, 1 + c_lift), (0.75, 0.45, 3 + c_lift), (1.75, 1.50, 2 + c_lift)],
+                    [],
+                ]
+            if is_pfunk:
+                # Non-vocal syncopated analog synth bounce (2-3 crisp gliding notes, zero vocal clusters!)
+                return [
+                    [(0.5, 0.85, 0 + c_lift), (1.75, 0.70, 2 + c_lift), (2.75, 0.90, 1 + c_lift)],
+                    [],
+                    [(0.5, 0.80, 1 + c_lift), (1.75, 0.75, 3 + c_lift), (2.75, 0.95, 2 + c_lift)],
+                    [],
+                ]
+            if is_whistle:
+                return [
+                    [(0.5, 1.30, 1 + c_lift), (2.25, 1.35, 2 + c_lift)],
+                    [],
+                    [(0.5, 1.10, 2 + c_lift), (2.0, 0.85, 3 + c_lift), (3.0, 0.85, 1 + c_lift)],
+                    [],
+                ]
+            # Chronic Moog Whine: soaring long-portamento high whine with full-bar breathing space
+            return [
+                [(0.0, 1.50, 1 + c_lift), (2.0, 1.45, 3 + c_lift)],
+                [],
+                [(0.5, 1.35, 2 + c_lift), (2.25, 1.45, 1 + c_lift)],
+                [],
+            ]
+
+        if sec in ("bridge", "breakdown"):
+            # Arching lyrical sigh with full-bar rests on bars 2 & 4
+            if is_dogg:
+                return [
+                    [(0.5, 0.45, 2), (1.25, 1.55, 3)],
+                    [],
+                    [(0.5, 0.45, 3), (1.25, 1.60, 1)],
+                    [],
+                ]
+            if is_pfunk:
+                return [
+                    [(0.5, 0.95, 2), (2.0, 1.25, 0)],
+                    [],
+                    [(0.5, 0.95, 3), (2.0, 1.35, 1)],
+                    [],
+                ]
+            if is_whistle:
+                return [
+                    [(0.5, 1.55, 2), (2.5, 1.15, 1)],
+                    [],
+                    [(0.5, 1.50, 3), (2.5, 1.15, 2)],
+                    [],
+                ]
+            return [
+                [(0.0, 1.70, 2), (2.25, 1.35, 0)],
+                [],
+                [(0.0, 1.70, 3), (2.25, 1.35, 1)],
+                [],
+            ]
+
+        if sec in ("solo", "variation"):
+            # Dedicated G-Funk Spotlight Solo (expressive gliding 2-3 notes/bar in Half 1 ->
+            # compose_melody_section lifts + enriches to 3-4 soaring notes/bar in Half 2, capped <= 86!)
+            if is_pfunk:
+                return [
+                    [(0.0, 0.90, 0), (1.5, 0.80, 2), (2.75, 0.95, 3)],
+                    [(0.5, 1.10, 2), (2.0, 1.35, 1)],
+                    [(0.0, 0.85, 1), (1.25, 0.85, 3), (2.5, 1.15, 4)],
+                    [(0.5, 1.00, 2), (2.0, 1.45, 0)],
+                ]
+            if is_whistle:
+                return [
+                    [(0.5, 1.25, 0), (2.25, 1.30, 3)],
+                    [(0.0, 1.15, 2), (1.75, 1.50, 1)],
+                    [(0.5, 1.15, 1), (2.0, 1.40, 4)],
+                    [(0.0, 1.10, 3), (1.75, 1.55, 1)],
+                ]
+            return [
+                [(0.0, 1.25, 0), (1.75, 1.45, 3)],
+                [(0.5, 1.15, 2), (2.0, 1.40, 1)],
+                [(0.0, 1.15, 1), (1.5, 0.95, 3), (2.75, 1.05, 4)],
+                [(0.5, 1.10, 2), (2.0, 1.50, 0)],
+            ]
+
+        if sec == "outro":
+            # 1 farewell sigh in bar 1, then spacious silence
+            sigh = [(0.5, 2.20, 2)] if not is_dogg else [(0.5, 0.45, 2), (1.25, 1.75, 0)]
+            return [sigh, [], [], []]
+
+        # Verse: ultra-spacious pocket (Verse 1 = bar 4 & bar 8 only [75% rest];
+        # Verse 2+ = bars 2, 4, 8 [62.5% rest] gated cleanly in compose_melody_section!)
+        if is_dogg:
+            v_bar2 = [(0.5, 0.40, 1), (1.25, 1.25, 3)]
+            v_bar4 = [(0.0, 0.40, 0), (0.75, 0.40, 2), (1.5, 1.30, 1)]
+        elif is_pfunk:
+            v_bar2 = [(0.5, 0.85, 1), (1.75, 1.00, 2)]
+            v_bar4 = [(0.5, 0.85, 0), (1.75, 1.15, 2)]
+        elif is_whistle:
+            v_bar2 = [(1.0, 1.35, 1), (2.5, 1.00, 2)]
+            v_bar4 = [(1.0, 1.50, 2), (2.75, 0.95, 0)]
+        else:
+            v_bar2 = [(0.5, 1.40, 1), (2.25, 1.10, 2)]
+            v_bar4 = [(0.5, 1.45, 0), (2.25, 1.20, 2)]
+        if occ >= 1:
+            return [[], v_bar2, [], v_bar4]
+        return [[], [], [], v_bar4]
 
     # Explicit pattern_hint overrides stay visibly responsive while still varying by section
     if hint and any(tok in hint for tok in ("arp", "plucky", "staccato", "bell", "spiccato")):
@@ -1962,6 +2652,7 @@ def compose_melody_section(
     occ = max(0, int(section_occurrence))
     spec = _resolve_pack_spec(genre, runtime_spec)
     hint = _norm_hint(pattern_hint)
+    _arch_dict, _drum_accents, motif_family = _extract_archetype_info(spec)
     rock_family = _is_rock_family(g, spec)
     tpb = clock.ticks_per_beat
     bar_ticks = clock.ticks_per_bar
@@ -1997,8 +2688,11 @@ def compose_melody_section(
     want_slide = (
         g in ("g_funk", "ethio_jazz", "ethiopian_traditional", "tezeta_6_8")
         or rock_family
-        or sec == "solo"
-        or any(tok in hint for tok in ("whine", "portamento", "talkbox", "bend", "legato", "wide_leap", "riff"))
+        or sec in ("solo", "variation")
+        or any(
+            tok in f"{hint} {motif_family}"
+            for tok in ("whine", "portamento", "talkbox", "whistle", "bend", "legato", "wide_leap", "riff")
+        )
     )
 
     # Song-stable seeded RNG so Chorus 1 -> Chorus 2 -> Final Chorus recall & elevate the same song hook
@@ -2026,29 +2720,58 @@ def compose_melody_section(
         max_b=max_b,
         song_rng=song_rng,
         occ=occ,
+        motif_family=motif_family,
+        is_duet=is_duet_active,
     )
 
     # Distinct register anchor per section so Chorus soars well above Verse, Bridge contrasts, Solo spans wide!
-    pool_len = len(scale_pool)
-    sec_anchor_map = {
-        "intro": 1,
-        "verse": 1,
-        "pre_chorus": 2,
-        "buildup": 2,
-        "chorus": 4 + (1 if occ >= 2 else 0),
-        "drop": 4,
-        "bridge": 3,
-        "breakdown": 2,
-        "solo": 3,
-        "variation": 3,
-        "outro": 1,
-    }
-    base_anchor = sec_anchor_map.get(sec, 1)
-    # In Duet non-chorus trading, give Voice B a distinct complementary register offset (+1 step)
-    duet_register_offset = 1 if (is_voice_b and not is_chorus) else 0
-    anchor_idx = min(max(0, pool_len - 5), max(0, base_anchor + duet_register_offset))
+    if g == "g_funk":
+        # Enforce strict warm singing range: MIDI 72..84 (non-solo), <= 86 (Solo climax)
+        max_gfunk_midi = 86 if sec in ("solo", "variation") else 84
+        gfunk_pool = [p for p in scale_pool if 72 <= p <= max_gfunk_midi]
+        if gfunk_pool:
+            scale_pool = gfunk_pool
+        pool_len = len(scale_pool)
+        gfunk_anchor_map = {
+            "intro": 0,
+            "verse": 0,
+            "pre_chorus": 1,
+            "buildup": 1,
+            "chorus": 2,
+            "drop": 2,
+            "bridge": 1,
+            "breakdown": 1,
+            "solo": 1,
+            "variation": 1,
+            "outro": 0,
+        }
+        base_anchor = gfunk_anchor_map.get(sec, 0)
+        duet_register_offset = 1 if (is_voice_b and not is_chorus) else 0
+        anchor_idx = min(max(0, pool_len - 3), max(0, base_anchor + duet_register_offset))
+    else:
+        pool_len = len(scale_pool)
+        sec_anchor_map = {
+            "intro": 1,
+            "verse": 1,
+            "pre_chorus": 2,
+            "buildup": 2,
+            "chorus": 4 + (1 if occ >= 2 else 0),
+            "drop": 4,
+            "bridge": 3,
+            "breakdown": 2,
+            "solo": 3,
+            "variation": 3,
+            "outro": 1,
+        }
+        base_anchor = sec_anchor_map.get(sec, 1)
+        # In Duet non-chorus trading, give Voice B a distinct complementary register offset (+1 step)
+        duet_register_offset = 1 if (is_voice_b and not is_chorus) else 0
+        anchor_idx = min(max(0, pool_len - 5), max(0, base_anchor + duet_register_offset))
 
     notes: List[PhraseNote] = []
+    solo_half = max(1, bars // 2)
+    prev_lead_pitch: Optional[int] = None
+    prev_lead_end_tick: int = -1
 
     for b_off in range(bars):
         abs_bar = section_start_bar + b_off
@@ -2062,21 +2785,44 @@ def compose_melody_section(
             if pair_idx != (lead_slot_index % 2):
                 continue
 
+        # G-Funk Verse 2+ breathing: bars 2, 4, 8 active (skip bar 6 = b_off 5 for 62.5% rest!)
+        if g == "g_funk" and not is_duet_active and sec == "verse" and occ >= 1 and b_off == 5:
+            continue
+
+        # G-Funk Outro: farewell sigh ONLY on bar 0, silence on bars 1+
+        if g == "g_funk" and not is_duet_active and sec == "outro" and b_off >= 1:
+            continue
+
         phase4 = b_off % 4
         b_start = section_start_tick + b_off * bar_ticks
         chord_pcs = set(bar_chord_pcs[min(b_off, len(bar_chord_pcs) - 1)])
         chord_tones = [p for p in scale_pool if (p % 12) in chord_pcs] or scale_pool
 
         cells = list(phrase_bars[phase4])
-        # Second 4-bar half of an 8+ bar section adds gentle melodic/rhythmic development!
-        second_half_lift = 1 if (b_off >= 4 and sec in ("verse", "chorus", "solo", "pre_chorus")) else 0
+        if not cells:
+            continue
+
+        # Spotlight Solo climbs into soaring climax in second half (+2 scale steps + dynamic velocity lift)!
+        is_solo_sec = sec in ("solo", "variation")
+        if is_solo_sec and bars >= 2:
+            second_half_lift = 2 if b_off >= solo_half else 0
+            solo_vel_lift = 6 if b_off < solo_half else (10 + int(6 * ((b_off - solo_half) / float(max(1, bars - solo_half - 1)))))
+            # Dedicated G-Funk Spotlight Solo Half 2 enrichment: 3-4 soaring high notes/bar!
+            if g == "g_funk" and b_off >= solo_half and len(cells) < 3 and max_b >= 3.5:
+                last_b, last_d, last_delta = cells[-1]
+                cells[-1] = (last_b, min(last_d, 0.90), last_delta)
+                cells.append((3.0, 0.85, last_delta + 1))
+        else:
+            second_half_lift = 1 if (b_off >= 4 and sec in ("verse", "chorus", "pre_chorus")) else 0
+            solo_vel_lift = 0
 
         # Outro gentle taper across bars
         outro_vel_drop = int(12 * (b_off / float(max(1, bars - 1)))) if sec == "outro" else 0
 
-        if density < 0.45 and len(cells) > 2:
+        if density < 0.45 and len(cells) > 2 and not is_solo_sec:
             cells = cells[:2]
 
+        bar_had_glide = False
         for c_i, (beat, dur_b, delta) in enumerate(cells):
             if beat >= max_b - 1e-4:
                 continue
@@ -2097,17 +2843,71 @@ def compose_melody_section(
                 else:
                     pitch = candidate
 
+            # Belt-and-suspenders G-Funk guard: zero consecutive tritone leaps (abs(dp) == 6) & strict register cap
+            if g == "g_funk":
+                max_cap = 86 if is_solo_sec else 84
+                if pitch > max_cap or pitch < 72:
+                    in_rng = [p for p in scale_pool if 72 <= p <= max_cap]
+                    if in_rng:
+                        pitch = min(in_rng, key=lambda p: abs(p - pitch))
+                if prev_lead_pitch is not None and abs(pitch - prev_lead_pitch) % 12 == 6:
+                    safe_cands = [
+                        p for p in scale_pool
+                        if 72 <= p <= max_cap and abs(p - prev_lead_pitch) % 12 != 6
+                    ]
+                    if safe_cands:
+                        pitch = min(safe_cands, key=lambda p: abs(p - pitch))
+
             st = clock.resolve_tick(b_start, beat, role="lead", jitter=True)
             arch = 6 if (c_i == len(cells) // 2) else (-4 if c_i == len(cells) - 1 else 2)
             duet_vel_adj = -5 if (is_voice_b and is_chorus) else 0
-            vel = max(44, min(120, base_vel + arch + duet_vel_adj - outro_vel_drop + rng.randint(-3, 3)))
-            slide = -2 if (want_slide and ((c_i == 0 and phase4 in (0, 2)) or (sec == "solo" and c_i == 2))) else 0
+            if g == "g_funk":
+                # Floating silky G-Funk lead dynamics: 64..78 (Solo climax <= 82 — never piercing 97!)
+                gfunk_sec_vel = {
+                    "intro": 66,
+                    "verse": 69 if occ == 0 else 71,
+                    "pre_chorus": 72,
+                    "buildup": 73,
+                    "chorus": 75 + (2 if occ >= 2 else 0),
+                    "drop": 76,
+                    "bridge": 71,
+                    "breakdown": 68,
+                    "solo": 73 if b_off < solo_half else 79,
+                    "variation": 74,
+                    "outro": 66,
+                }.get(sec, 71)
+                gfunk_arch = 2 if (c_i == len(cells) // 2) else (-2 if c_i == len(cells) - 1 else 0)
+                gfunk_max = 82 if (is_solo_sec or (is_chorus and occ >= 2)) else 78
+                vel = max(64, min(gfunk_max, gfunk_sec_vel + gfunk_arch + duet_vel_adj + rng.randint(-2, 2)))
+            else:
+                vel = max(44, min(124, base_vel + arch + solo_vel_lift + duet_vel_adj - outro_vel_drop + rng.randint(-3, 3)))
+            dur_ticks = max(95, int(dur_b * tpb))
+
+            # Clean & minimal G-Funk portamento glides (at most 1 genuine legato glide per active bar!)
+            if g == "g_funk" and want_slide:
+                slide = 0
+                if not bar_had_glide and dur_b >= 0.75:
+                    if (
+                        prev_lead_pitch is not None
+                        and 1 <= abs(prev_lead_pitch - pitch) <= 5
+                        and (st - prev_lead_end_tick) <= int(1.5 * tpb)
+                    ):
+                        slide = max(-2, min(2, prev_lead_pitch - pitch))
+                        bar_had_glide = True
+                    elif c_i == 0 and (is_chorus or is_solo_sec):
+                        slide = -2
+                        bar_had_glide = True
+            else:
+                slide = -2 if (want_slide and ((c_i == 0 and phase4 in (0, 2)) or (is_solo_sec and c_i in (0, 2)))) else 0
+
+            prev_lead_pitch = pitch
+            prev_lead_end_tick = st + dur_ticks
 
             notes.append(
                 PhraseNote(
                     pitch=pitch,
                     start_tick=st,
-                    duration_ticks=max(95, int(dur_b * tpb)),
+                    duration_ticks=dur_ticks,
                     velocity=vel,
                     channel=channel,
                     bar_1based=abs_bar,

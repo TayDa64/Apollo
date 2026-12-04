@@ -1,17 +1,17 @@
 schema_version: genre_pack_v1
 id: g_funk
 version: "1.0.0"
-display_name: G-Funk (West Coast)
+display_name: G-Funk
 extends: west_coast
 mixins: [pfunk_synth_lead]
 family: hiphop
-aliases: ["gfunk", "g-funk", "g funk", "gangsta_funk", "90s_g_funk", "dr_dre", "snoop"]
+aliases: ["west_coast", "westcoast", "west_coast_hip_hop", "la_hip_hop", "california_hip_hop", "gfunk", "g-funk", "g funk", "gangsta_funk", "90s_g_funk", "dr_dre", "snoop"]
 description: 1990s West Coast G-Funk with laid-back swung pocket, Moog funk bass, Rhodes skank, and portamento whine lead.
 rhythm:
   bpm_range: [86, 98]
   default_bpm: 92
-  swing_range: [0.14, 0.22]
-  default_swing: 0.17
+  swing_range: [0.08, 0.16]
+  default_swing: 0.12
   groove_template:
     resolution: 16
     humanize_timing_ms: 3.5
@@ -21,6 +21,10 @@ rhythm:
       snare: 11.0
       clap: 9.0
       hihat: 4.0
+      rimshot: 11.0
+      ghost_snare: 13.0
+      cowbell: 5.0
+      open_hat: 4.0
 harmony:
   grammar:
     section_cycles:
@@ -45,6 +49,16 @@ form:
     brightness_range: [0.45, 0.65]
     warmth_range: [0.72, 0.90]
     sub_bass_presence: [0.55, 0.75]
+verifiers:
+  soft_targets:
+    LEAD_TRACKS: { min: 1.0, ideal: 1.0, max: 1.0, weight: 1.0 }
+    LEAD_REST: { min: 0.25, ideal: 0.45, max: 0.70, weight: 1.0 }
+    LEAD_OVERLAP: { min: 0.0, ideal: 0.0, max: 0.10, weight: 1.0 }
+    INTRO_BAR1_LAYERS: { min: 0.0, ideal: 1.0, max: 2.0, weight: 0.8 }
+    BASS_LEAP: { min: 0.0, ideal: 0.25, max: 0.60, weight: 0.9 }
+    LEAD_SYLLABLE: { min: 1.0, ideal: 2.5, max: 4.5, weight: 0.9 }
+    LEAD_TRITONE_RATE: { min: 0.0, ideal: 0.0, max: 0.08, weight: 1.0 }
+    LEAD_HARSH_HIGH_RATE: { min: 0.0, ideal: 0.0, max: 0.05, weight: 1.0 }
 exemplars:
   - name: long_beach_cruiser
     description: 92bpm G Dorian G-Funk bounce with portamento whine lead and pfunk skank

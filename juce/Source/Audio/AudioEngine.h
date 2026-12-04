@@ -550,7 +550,18 @@ public:
         void noteOn(int note, float velocity, int sampleOffset = 0);
         void noteOff(int note, int sampleOffset = 0);
         void chokeNote(int note, int sampleOffset = 0);
+        void setPitchWheel(int pitchWheelValue, int sampleOffset = 0) noexcept;
+        void handleControlChange(int controllerNumber, int controllerValue, int sampleOffset = 0) noexcept;
         void handleProgramChange(int programNumber, int bankNumber = 0);
+
+        // Expressive MIDI state inspection (lock-free atomic getters)
+        int getLastPitchWheel() const noexcept { return lastPitchWheel.load(std::memory_order_relaxed); }
+        int getLastModWheel() const noexcept { return lastModWheel.load(std::memory_order_relaxed); }
+        int getLastExpression() const noexcept { return lastExpression.load(std::memory_order_relaxed); }
+        bool isSustainActive() const noexcept { return lastSustainActive.load(std::memory_order_relaxed); }
+        bool isPortamentoEnabled() const noexcept { return lastPortamentoEnabled.load(std::memory_order_relaxed); }
+        int getLastPortamentoTime() const noexcept { return lastPortamentoTime.load(std::memory_order_relaxed); }
+        float getPitchRangeSemitones() const noexcept { return lastPitchRangeSemitones.load(std::memory_order_relaxed); }
         
         // Load a sample file (WAV, AIFF, etc.) - legacy simple sample loading
         void loadSample(const juce::File& file, juce::AudioFormatManager& formatManager);
@@ -670,7 +681,46 @@ public:
         // Level metering (written on audio thread, read on UI thread)
         std::atomic<float> rmsLevel { 0.0f };
         std::atomic<float> peakLevel { 0.0f };
-        
+
+        // Lock-free audio-thread queue for expressive MIDI (pitchwheel & CC)
+        enum class ExpressiveKind : uint8_t
+        {
+            PitchWheel = 0,
+            ControlChange = 1
+        };
+
+        struct ExpressiveMidiEvent
+        {
+            ExpressiveKind kind { ExpressiveKind::PitchWheel };
+            int value1 { 0 };
+            int value2 { 0 };
+            int sampleOffset { 0 };
+        };
+
+        static constexpr size_t kExpressiveQueueCapacity = 256;
+        static constexpr uint32_t kExpressiveQueueMask = static_cast<uint32_t>(kExpressiveQueueCapacity - 1);
+
+        void enqueueExpressiveEvent(ExpressiveKind kind, int value1, int value2, int sampleOffset) noexcept;
+        bool hasPendingExpressiveEvents() const noexcept;
+        int drainExpressiveEvents(ExpressiveMidiEvent* dest, int maxCount) noexcept;
+        void clearExpressiveQueueAndResetState() noexcept;
+
+        std::array<ExpressiveMidiEvent, kExpressiveQueueCapacity> expressiveQueue {};
+        std::atomic<uint32_t> expressiveWriteIdx { 0 };
+        std::atomic<uint32_t> expressiveReadIdx { 0 };
+
+        std::atomic<int> lastPitchWheel { 8192 };
+        std::atomic<int> lastModWheel { 0 };
+        std::atomic<int> lastExpression { 127 };
+        std::atomic<bool> lastSustainActive { false };
+        std::atomic<bool> lastPortamentoEnabled { false };
+        std::atomic<int> lastPortamentoTime { 0 };
+        std::atomic<float> lastPitchRangeSemitones { 2.0f };
+        std::atomic<int> trackRpnMsb { 127 };
+        std::atomic<int> trackRpnLsb { 127 };
+        std::atomic<int> trackRpnDataMsb { 2 };
+
+        juce::AudioBuffer<float> renderTempBuffer;
         juce::MidiBuffer midiBuffer;
         juce::CriticalSection trackLock;
         
@@ -816,6 +866,10 @@ private:
     //==========================================================================
     void midiNoteOn(int channel, int note, float velocity) override;
     void midiNoteOff(int channel, int note) override;
+    void midiNoteOnAtOffset(int channel, int note, float velocity, int sampleOffset) override;
+    void midiNoteOffAtOffset(int channel, int note, int sampleOffset) override;
+    void midiPitchWheel(int channel, int pitchWheelValue, int sampleOffset = 0) override;
+    void midiControlChange(int channel, int controllerNumber, int controllerValue, int sampleOffset = 0) override;
     void midiProgramChange(int channel, int program, int bank) override;
     
     //==========================================================================
@@ -960,6 +1014,8 @@ private:
     void ensureBlankMidiSeededForRecording();
     
     // Tracks
+    static constexpr int kMaxFastTrackSlots = 16;
+    std::array<std::atomic<Track*>, kMaxFastTrackSlots> fastTrackSlots {};
     std::vector<std::unique_ptr<Track>> tracks;
     juce::CriticalSection tracksLock;
     void allTracksNotesOff(bool allowTailOff = false);

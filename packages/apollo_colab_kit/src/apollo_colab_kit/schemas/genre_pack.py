@@ -9,6 +9,7 @@ Zero heavy dependencies: stdlib + Pydantic v2 only.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -16,6 +17,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .score_plan import ScaleModeLiteral, SectionTypeLiteral
 
 GENRE_PACK_SCHEMA_VERSION = "genre_pack_v1"
+GENRE_ARCHETYPE_SCHEMA_VERSION = "genre_archetype_v1"
+
+_KEY_NAME_RE = re.compile(r"^[A-G](#|b)?$")
 
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True)
 
@@ -599,8 +603,107 @@ def export_genre_pack_json_schema() -> Dict[str, Any]:
     return schema
 
 
+# =============================================================================
+# DECLARATIVE GENRE ARCHETYPE V1 (SUB-STYLE & INSTRUMENT PALETTE ROTATION)
+# =============================================================================
+
+
+class GenreArchetypeV1(BaseModel):
+    """Declarative sub-style & instrument palette archetype for a ``GenrePackV1``.
+
+    Stored separately from frozen ``genre_pack_v1`` YAML files under
+    ``configs/genre_packs/archetypes/<genre_id>.yaml`` (and user drop-ins under
+    ``~/.apollo/genre_packs/archetypes/*.yaml``) so ``genre_pack.v1.schema.json``
+    remains 100% untouched.
+    """
+
+    model_config = _STRICT_CONFIG
+
+    schema_version: Literal["genre_archetype_v1"] = GENRE_ARCHETYPE_SCHEMA_VERSION
+    id: str = Field(..., pattern=r"^[a-z][a-z0-9_]{1,63}$")
+    name: str = Field(..., min_length=1)
+    genre_id: str = Field(..., pattern=r"^[a-z][a-z0-9_]{1,47}$")
+    description: str = ""
+    bpm_range: Tuple[float, float] = (86.0, 98.0)
+    default_bpm: float = Field(default=92.0, ge=30.0, le=220.0)
+    swing_range: Tuple[float, float] = (0.0, 0.25)
+    default_swing: float = Field(default=0.16, ge=0.0, le=0.5)
+    preferred_keys: List[str] = Field(default_factory=lambda: ["G", "C"], min_length=1)
+    primary_scale: str = Field(default="dorian", min_length=1)
+    role_instruments: Dict[str, str] = Field(default_factory=dict)
+    pattern_hints: Dict[str, str] = Field(default_factory=dict)
+    drum_accents: Dict[str, Any] = Field(default_factory=dict)
+    melody_motif_family: str = Field(default="genre_idiomatic", min_length=1)
+    section_cycles: Dict[str, List[List[str]]] = Field(default_factory=dict)
+    prompt_keywords: List[str] = Field(default_factory=list)
+    max_lead_tracks: int = Field(default=1, ge=1, le=4)
+    section_activation: Dict[str, List[str]] = Field(default_factory=dict)
+
+    @field_validator("max_lead_tracks", mode="before")
+    @classmethod
+    def _no_bool_max_lead_tracks(cls, v: Any) -> Any:
+        return _reject_bool(v, "max_lead_tracks")
+
+    @field_validator("bpm_range", mode="before")
+    @classmethod
+    def _validate_arch_bpm_range(cls, v: Any) -> Tuple[float, float]:
+        return _validate_float_pair(v, "bpm_range", min_val=30.0, max_val=220.0)
+
+    @field_validator("swing_range", mode="before")
+    @classmethod
+    def _validate_arch_swing_range(cls, v: Any) -> Tuple[float, float]:
+        return _validate_float_pair(v, "swing_range", min_val=0.0, max_val=0.5)
+
+    @field_validator("default_bpm", "default_swing", mode="before")
+    @classmethod
+    def _no_bool_arch_scalars(cls, v: Any) -> Any:
+        return _reject_bool(v, "archetype numeric field")
+
+    @field_validator("preferred_keys", mode="before")
+    @classmethod
+    def _validate_preferred_keys(cls, v: Any) -> List[str]:
+        if not isinstance(v, (list, tuple)) or len(v) < 1:
+            raise ValueError("preferred_keys must be a non-empty list of musical key names")
+        out: List[str] = []
+        for idx, item in enumerate(v):
+            if not isinstance(item, str) or not _KEY_NAME_RE.match(item.strip()):
+                raise ValueError(
+                    f"preferred_keys[{idx}]={item!r} must match musical key pattern ^[A-G](#|b)?$"
+                )
+            out.append(item.strip())
+        return out
+
+    @model_validator(mode="after")
+    def _validate_arch_defaults_in_range(self) -> "GenreArchetypeV1":
+        lo, hi = self.bpm_range
+        if not (lo <= self.default_bpm <= hi):
+            raise ValueError(
+                f"default_bpm ({self.default_bpm}) must be within bpm_range {self.bpm_range}"
+            )
+        s_lo, s_hi = self.swing_range
+        if not (s_lo <= self.default_swing <= s_hi):
+            raise ValueError(
+                f"default_swing ({self.default_swing}) must be within swing_range {self.swing_range}"
+            )
+        return self
+
+    def to_schema_dict(self) -> Dict[str, Any]:
+        """Serialize to a JSON-safe dictionary."""
+        return self.model_dump(mode="json")
+
+
+def validate_genre_archetype(
+    data: Union[GenreArchetypeV1, Dict[str, Any]],
+) -> GenreArchetypeV1:
+    """Validate a dict or ``GenreArchetypeV1`` strictly against ``genre_archetype_v1``."""
+    if isinstance(data, GenreArchetypeV1):
+        return data
+    return GenreArchetypeV1.model_validate(data)
+
+
 __all__ = [
     "GENRE_PACK_SCHEMA_VERSION",
+    "GENRE_ARCHETYPE_SCHEMA_VERSION",
     "ProvenanceSourceLiteral",
     "ProvenanceStatusLiteral",
     "SubdivisionGridLiteral",
@@ -632,4 +735,6 @@ __all__ = [
     "GenrePackV1",
     "validate_genre_pack",
     "export_genre_pack_json_schema",
+    "GenreArchetypeV1",
+    "validate_genre_archetype",
 ]

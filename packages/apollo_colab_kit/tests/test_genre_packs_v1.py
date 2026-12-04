@@ -10,14 +10,19 @@ import yaml
 from pydantic import ValidationError
 
 from apollo_colab_kit import (
+    GENRE_ARCHETYPE_SCHEMA_VERSION,
+    GenreArchetypeV1,
     GenrePackRegistry,
     compile_genre_prompt,
     compile_tier0_local_brief,
     compile_tier1_frontier_brief,
     compile_tier2_runtime_spec,
     get_all_genre_aliases,
+    list_genre_archetypes,
     list_genre_packs,
     resolve_genre_pack,
+    select_genre_archetype,
+    validate_genre_archetype,
 )
 from apollo_colab_kit.genre_packs import (
     GenrePackCycleError,
@@ -607,3 +612,287 @@ def test_rsi_additive_schemas_valid_and_strict():
             golden_prompts_sha256=sha,
             golden_overlap_count=1,
         )
+
+
+# =============================================================================
+# 8. SLICE 8: UNIFIED G-FUNK CONSOLIDATION & DECLARATIVE ARCHETYPES
+# =============================================================================
+
+
+def test_unified_gfunk_consolidation_hides_abstract_west_coast():
+    concrete = list_genre_packs(include_abstract=False, include_user_dir=False)
+    concrete_ids = [p.id for p in concrete]
+    assert "g_funk" in concrete_ids
+    assert "west_coast" not in concrete_ids
+    assert all(p.display_name != "West Coast Hip-Hop" for p in concrete)
+
+    all_packs = list_genre_packs(include_abstract=True, include_user_dir=False)
+    wc_matches = [p for p in all_packs if p.id == "west_coast"]
+    assert len(wc_matches) == 1
+    assert wc_matches[0].abstract is True
+
+    gfunk = resolve_genre_pack("g_funk", include_user_dir=False, strict=True)
+    assert gfunk is not None
+    assert gfunk.id == "g_funk"
+    assert gfunk.display_name == "G-Funk"
+    assert gfunk.extends == "west_coast"
+
+    for alias in (
+        "west_coast",
+        "westcoast",
+        "west_coast_hip_hop",
+        "la_hip_hop",
+        "california_hip_hop",
+        "gfunk",
+        "g-funk",
+        "g funk",
+        "gangsta_funk",
+        "90s_g_funk",
+        "dr_dre",
+        "snoop",
+    ):
+        resolved = resolve_genre_pack(alias, include_user_dir=False, strict=True)
+        assert resolved is not None and resolved.id == "g_funk", (
+            f"Expected {alias!r} to resolve to 'g_funk', got {resolved.id if resolved else None!r}"
+        )
+
+
+def test_gfunk_four_archetypes_load_validate_and_are_distinct():
+    archetypes = list_genre_archetypes("g_funk", include_user_dir=False)
+    assert len(archetypes) == 4
+
+    # Alias lookup works identically
+    assert [a.id for a in list_genre_archetypes("west_coast", include_user_dir=False)] == [
+        a.id for a in archetypes
+    ]
+    assert [a.id for a in list_genre_archetypes("g-funk", include_user_dir=False)] == [
+        a.id for a in archetypes
+    ]
+
+    expected_ids = [
+        "chronic_moog_whine",
+        "pfunk_talkbox_bounce",
+        "smooth_whistle_cruiser",
+        "dogg_pound_pocket",
+    ]
+    assert [a.id for a in archetypes] == expected_ids
+
+    # All 4 have distinct tempos, primary keys, motif families, and lead pattern hints
+    assert len({a.default_bpm for a in archetypes}) == 4
+    assert len({a.preferred_keys[0] for a in archetypes}) == 4
+    assert len({a.melody_motif_family for a in archetypes}) == 4
+    assert len({a.pattern_hints["lead"] for a in archetypes}) == 4
+
+    for arch in archetypes:
+        assert isinstance(arch, GenreArchetypeV1)
+        assert arch.schema_version == GENRE_ARCHETYPE_SCHEMA_VERSION
+        assert arch.genre_id == "g_funk"
+        assert arch.primary_scale == "dorian"
+        assert validate_genre_archetype(arch.to_schema_dict()) == arch
+        assert 86.0 <= arch.default_bpm <= 98.0
+        assert 0.08 <= arch.default_swing <= 0.16
+        assert arch.max_lead_tracks == 1
+        assert "lead" in arch.section_activation
+        assert "intro" not in arch.section_activation["lead"]
+        assert "outro" not in arch.section_activation["lead"]
+        assert "solo" in arch.section_activation["lead"]
+        assert {"drums", "bass", "keys", "lead"}.issubset(arch.role_instruments.keys())
+        assert {"drums", "bass", "keys", "lead"}.issubset(arch.pattern_hints.keys())
+        assert arch.drum_accents
+        assert "swing_pct" in arch.drum_accents
+        assert "mpc_swing_pct" not in arch.drum_accents
+        assert "mpc" not in arch.description.lower()
+        assert arch.prompt_keywords
+
+    # Zero "MPC" wording in G-Funk YAML files
+    for rel in (
+        "configs/genre_packs/archetypes/g_funk.yaml",
+        "configs/genre_packs/genres/g_funk.yaml",
+        "configs/genre_packs/genres/west_coast.yaml",
+    ):
+        raw_yaml = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "mpc" not in raw_yaml.lower(), f"Found unexpected 'MPC' wording in {rel}"
+
+    # Strict Pydantic v2 validation: extra fields & out-of-range defaults rejected
+    with pytest.raises(ValidationError):
+        GenreArchetypeV1.model_validate(
+            {
+                "id": "bad_extra",
+                "name": "Bad Extra",
+                "genre_id": "g_funk",
+                "unexpected_key": True,
+            }
+        )
+    with pytest.raises(ValidationError):
+        GenreArchetypeV1.model_validate(
+            {
+                "id": "bad_bpm",
+                "name": "Bad BPM",
+                "genre_id": "g_funk",
+                "bpm_range": [88, 96],
+                "default_bpm": 120,
+            }
+        )
+    with pytest.raises(ValidationError):
+        GenreArchetypeV1.model_validate(
+            {
+                "id": "bad_key",
+                "name": "Bad Key",
+                "genre_id": "g_funk",
+                "preferred_keys": ["H#"],
+            }
+        )
+
+
+def test_select_genre_archetype_keywords_rotation_and_dropin(tmp_path: Path):
+    # 1. Explicit prompt keywords override default order & seed
+    keyword_cases = {
+        "laid back g-funk with expressive talkbox lead": "pfunk_talkbox_bounce",
+        "smooth sine whistle cruiser beat": "smooth_whistle_cruiser",
+        "parliament clavinet skank groove": "pfunk_talkbox_bounce",
+        "90s chronic moog whine lead": "chronic_moog_whine",
+        "dogg pound chorus with punchy brass stabs": "dogg_pound_pocket",
+    }
+    for prompt_text, expected_id in keyword_cases.items():
+        chosen = select_genre_archetype("g_funk", seed=0, prompt=prompt_text, include_user_dir=False)
+        assert chosen is not None and chosen.id == expected_id, (
+            f"Prompt {prompt_text!r} selected {chosen.id if chosen else None!r}, expected {expected_id!r}"
+        )
+
+    # 2. Sequential seeds hit all 4 archetypes deterministically
+    by_seed = [
+        select_genre_archetype("g_funk", seed=s, include_user_dir=False)
+        for s in range(4)
+    ]
+    assert all(a is not None for a in by_seed)
+    assert len({a.id for a in by_seed if a is not None}) == 4
+    assert select_genre_archetype("g_funk", seed=2, include_user_dir=False) == by_seed[2]
+
+    # 3. Consecutive avoid_ids rotation covers all 4 with zero repeats & wrap avoids last
+    seen: list[str] = []
+    for _ in range(4):
+        picked = select_genre_archetype(
+            "g_funk",
+            seed=42,
+            avoid_ids=seen,
+            include_user_dir=False,
+        )
+        assert picked is not None
+        assert picked.id not in seen
+        seen.append(picked.id)
+    assert len(set(seen)) == 4
+
+    wrapped = select_genre_archetype(
+        "g_funk",
+        seed=42,
+        avoid_ids=seen,
+        include_user_dir=False,
+    )
+    assert wrapped is not None
+    assert wrapped.id != seen[-1]
+
+    # 4. Genre without archetypes returns None cleanly
+    assert list_genre_archetypes("unknown_genre_xyz", include_user_dir=False) == []
+    assert select_genre_archetype("unknown_genre_xyz", include_user_dir=False) is None
+
+    # 5. User drop-in ~/.apollo/genre_packs/archetypes/*.yaml overrides & extends
+    builtin_dir = find_builtin_genre_packs_dir()
+    assert builtin_dir is not None
+    user_dropin = tmp_path / "user_genre_packs"
+    arch_dir = user_dropin / "archetypes"
+    arch_dir.mkdir(parents=True)
+    custom_arch_doc = {
+        "schema_version": "genre_archetype_v1",
+        "genre_id": "g_funk",
+        "archetypes": [
+            {
+                "id": "custom_lowrider_organ",
+                "name": "Custom Lowrider Organ",
+                "genre_id": "g_funk",
+                "bpm_range": [86, 94],
+                "default_bpm": 90,
+                "swing_range": [0.16, 0.20],
+                "default_swing": 0.18,
+                "preferred_keys": ["Eb", "Ab"],
+                "primary_scale": "dorian",
+                "role_instruments": {
+                    "drums": "g_funk_kit",
+                    "bass": "moog_bass",
+                    "keys": "hammond_organ",
+                    "lead": "whine_lead",
+                },
+                "pattern_hints": {
+                    "drums": "boom_clap_pocket",
+                    "bass": "bouncy_moog_funk_bass",
+                    "keys": "gospel_funk_organ",
+                    "lead": "portamento_whine_lead",
+                },
+                "drum_accents": {"cowbell_808": True, "rimshot": True},
+                "melody_motif_family": "portamento_whine",
+                "prompt_keywords": ["lowrider", "hammond"],
+            }
+        ],
+    }
+    (arch_dir / "custom_gfunk.yaml").write_text(yaml.safe_dump(custom_arch_doc), encoding="utf-8")
+
+    merged_archs = list_genre_archetypes(
+        "g_funk",
+        search_dirs=[builtin_dir],
+        include_user_dir=True,
+        user_dir=user_dropin,
+    )
+    assert len(merged_archs) == 5
+    picked_custom = select_genre_archetype(
+        "g_funk",
+        prompt="slow lowrider hammond vibe",
+        search_dirs=[builtin_dir],
+        include_user_dir=True,
+        user_dir=user_dropin,
+    )
+    assert picked_custom is not None and picked_custom.id == "custom_lowrider_organ"
+
+
+def test_compile_tier2_runtime_spec_merges_archetype_cleanly():
+    gfunk = resolve_genre_pack("g_funk", include_user_dir=False, strict=True)
+    assert gfunk is not None
+
+    base_spec = compile_tier2_runtime_spec(gfunk)
+    assert base_spec["archetype"] is None
+    assert base_spec["rhythm"]["drum_accents"] == {}
+    assert base_spec["roles"]["melody_motif_family"] is None
+
+    talkbox = select_genre_archetype(
+        "g_funk",
+        prompt="clavinet talkbox bounce",
+        include_user_dir=False,
+    )
+    assert talkbox is not None and talkbox.id == "pfunk_talkbox_bounce"
+
+    spec = compile_tier2_runtime_spec(gfunk, archetype=talkbox)
+    assert spec["archetype"]["id"] == "pfunk_talkbox_bounce"
+    assert spec["archetype"]["name"] == "P-Funk Synth Bounce"
+    assert spec["rhythm"]["default_bpm"] == 96.0
+    assert spec["rhythm"]["bpm_range"] == [92.0, 98.0]
+    assert spec["rhythm"]["default_swing"] == 0.10
+    assert spec["rhythm"]["swing_ratio"] == pytest.approx(0.55)
+    assert spec["rhythm"]["drum_accents"]["clap_layer"] is True
+    assert spec["rhythm"]["drum_accents"]["hihat_16th_velocity"] == "sculpted"
+    assert spec["rhythm"]["drum_accents"]["swing_pct"] == 55
+    assert spec["harmony"]["preferred_keys"] == ["C", "F"]
+    assert spec["harmony"]["section_cycles"]["verse"] == talkbox.section_cycles["verse"]
+    assert spec["roles"]["default_instruments_by_role"]["keys"] == "clavinet"
+    assert spec["roles"]["default_instruments_by_role"]["lead"] == "moog_lead"
+    assert spec["roles"]["default_instruments_by_role"]["guitar"] == "wah_guitar"
+    assert spec["roles"]["role_specs"]["keys"]["default_instrument"] == "clavinet"
+    assert spec["roles"]["pattern_hints_by_role"]["bass"][0] == "rubbery_octave_bass"
+    assert spec["roles"]["pattern_hints_by_role"]["lead"][0] == "pfunk_synth_lead"
+    assert spec["roles"]["melody_motif_family"] == "pfunk_synth_lead"
+
+    # Tier-0 & Tier-1 compilers also accept archetype cleanly
+    t0 = compile_tier0_local_brief(gfunk, archetype=talkbox)
+    t1 = compile_tier1_frontier_brief(gfunk, archetype=talkbox)
+    assert "ARCHETYPE: pfunk_talkbox_bounce" in t0
+    assert 350 <= len(t0) <= 950
+    assert t1.startswith(t0)
+    assert "ACTIVE ARCHETYPE:" in t1
+    assert compile_genre_prompt(gfunk, tier=2, archetype=talkbox) == spec

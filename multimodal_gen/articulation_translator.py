@@ -9,6 +9,7 @@ pitch-bend slides, strumming, bow gaps, grace-note turns, and velocity contours)
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Literal, Optional, Sequence, Tuple
@@ -128,7 +129,7 @@ _INSTRUMENT_PHYSICS_TABLE: Dict[str, InstrumentPhysics] = {
     "analog_synth": InstrumentPhysics(
         envelope_class="analog_synth",
         min_midi=28,
-        max_midi=92,
+        max_midi=96,
         max_polyphony=4,
         supports_sustain_pedal=False,
         supports_pitch_bend=True,
@@ -139,7 +140,7 @@ _INSTRUMENT_PHYSICS_TABLE: Dict[str, InstrumentPhysics] = {
 }
 
 _GENRE_ARTICULATIONS: Dict[str, GenreArticulationIdiom] = {
-    "g_funk": GenreArticulationIdiom("g_funk", chord_gate_ratio=0.72, bass_gate_ratio=0.80, lead_gate_ratio=0.98, ornament_style="blues_slide", use_sustain_pedal=False, cc74_base=82, vibrato_depth=46),
+    "g_funk": GenreArticulationIdiom("g_funk", chord_gate_ratio=0.72, bass_gate_ratio=0.80, lead_gate_ratio=0.88, ornament_style="blues_slide", use_sustain_pedal=False, cc74_base=82, vibrato_depth=34),
     "boom_bap": GenreArticulationIdiom("boom_bap", chord_gate_ratio=0.62, bass_gate_ratio=0.82, lead_gate_ratio=0.86, choke_chords=True, ornament_style="jazz_grace", use_sustain_pedal=False, cc74_base=74, vibrato_depth=36),
     "ethio_jazz": GenreArticulationIdiom("ethio_jazz", chord_gate_ratio=0.78, bass_gate_ratio=0.86, lead_gate_ratio=0.90, ornament_style="qenet_grace", use_sustain_pedal=True, cc74_base=80, vibrato_depth=48),
     "trap_soul": GenreArticulationIdiom("trap_soul", chord_gate_ratio=0.94, bass_gate_ratio=0.92, lead_gate_ratio=0.90, ornament_style="blues_slide", use_sustain_pedal=True, cc74_base=78, vibrato_depth=40),
@@ -187,11 +188,15 @@ def classify_instrument_physics(instrument_name: str, gm_program: int = 0) -> In
     if any(k in tok for k in ("organ", "hammond", "pad", "choir", "voice")):
         return _INSTRUMENT_PHYSICS_TABLE["sustained_keys"]
 
-    if any(k in tok for k in ("sax", "trumpet", "trombone", "horn", "brass", "flute", "washint", "clarinet", "oboe", "bassoon", "whistle")):
-        return _INSTRUMENT_PHYSICS_TABLE["wind_reed"]
-
-    if any(k in tok for k in ("talkbox", "whine", "moog", "808", "synth", "lead")):
+    if any(k in tok for k in ("sine_whistle", "smooth_whistle", "whistle_lead", "whine", "moog_lead", "pfunk_synth_lead", "talkbox", "moog", "808", "synth", "lead")):
         return _INSTRUMENT_PHYSICS_TABLE["analog_synth"]
+
+    # Ensemble brass sections / horn stabs are polyphonic (max_polyphony=4), whereas solo trumpet/sax stay monophonic!
+    if any(k in tok for k in ("brass_stabs", "brass_section", "funk_brass", "horns", "brass")) or gm_program in (61, 62, 63):
+        return InstrumentPhysics("sustained_keys", 46, 84, 4, False, False, 0.0, False, False)
+
+    if any(k in tok for k in ("sax", "trumpet", "trombone", "horn", "flute", "washint", "clarinet", "oboe", "bassoon", "whistle")):
+        return _INSTRUMENT_PHYSICS_TABLE["wind_reed"]
 
     # Fallback by GM program range
     if 40 <= gm_program <= 51:
@@ -258,6 +263,8 @@ def translate_and_express(
 
     physics = classify_instrument_physics(instrument, gm_program)
     idiom = get_genre_articulation(genre)
+    g_norm = normalize_genre(genre)
+    inst_tok = re.sub(r"[^a-z0-9]+", "_", str(instrument or "").strip().lower()).strip("_")
     ms_per_tick = 60000.0 / (max(30.0, float(bpm)) * float(ticks_per_beat))
 
     def ms_to_ticks(ms: float) -> int:
@@ -271,14 +278,23 @@ def translate_and_express(
     translated: List[PhraseNote] = []
     cc_events: List[MIDIControlEvent] = []
 
-    # Initial brightness (CC74) and neutral pitchwheel
+    # Initial brightness (CC74), GM RPN 0,0 = 2-semitone pitch-bend range, and neutral pitchwheel
     cc_events.append(MIDIControlEvent(0, channel, "cc", 74, idiom.cc74_base))
     if physics.supports_pitch_bend:
+        cc_events.append(MIDIControlEvent(0, channel, "cc", 101, 0))
+        cc_events.append(MIDIControlEvent(0, channel, "cc", 100, 0))
+        cc_events.append(MIDIControlEvent(0, channel, "cc", 6, 2))
+        cc_events.append(MIDIControlEvent(0, channel, "cc", 38, 0))
         cc_events.append(MIDIControlEvent(0, channel, "pitchwheel", 0, 0))
-    if physics.needs_bow_or_breath_cc11:
-        cc_events.append(MIDIControlEvent(0, channel, "cc", 11, 96))
-    if physics.needs_delayed_vibrato_cc1:
+    if role == "bass":
+        # Never swell or vibrato bass: lock punchy CC11=110 and CC1=0!
+        cc_events.append(MIDIControlEvent(0, channel, "cc", 11, 110))
         cc_events.append(MIDIControlEvent(0, channel, "cc", 1, 0))
+    else:
+        if physics.needs_bow_or_breath_cc11:
+            cc_events.append(MIDIControlEvent(0, channel, "cc", 11, 104 if role == "lead" else 96))
+        if physics.needs_delayed_vibrato_cc1:
+            cc_events.append(MIDIControlEvent(0, channel, "cc", 1, 0))
 
     # Gate ratio adapts when an atypical bowed string plays a rhythmic/choked genre!
     if role == "bass":
@@ -316,9 +332,17 @@ def translate_and_express(
             cc_events.append(MIDIControlEvent(onset_tick + ms_to_ticks(15.0), channel, "cc", 64, 118))
 
         # Strum spread for multi-note chords on plucked strings, harp, or keys
-        strum_ticks = ms_to_ticks(physics.default_strum_ms) if (len(chord_group) >= 2 and physics.default_strum_ms > 0) else 0
-        if physics.envelope_class == "plucked_string" and genre in ("trap_soul", "neo_soul", "lofi", "ambient"):
-            strum_ticks = ms_to_ticks(45.0)  # Lush rolled harp/guitar spread
+        # Zero strum on Clavinet and G-Funk keys so tight pocket chords & VLC stay crisp!
+        if "clavinet" in inst_tok or (g_norm == "g_funk" and role in ("keys", "pad")):
+            strum_ticks = 0
+        else:
+            strum_ticks = (
+                ms_to_ticks(physics.default_strum_ms)
+                if (len(chord_group) >= 2 and physics.default_strum_ms > 0)
+                else 0
+            )
+            if physics.envelope_class == "plucked_string" and genre in ("trap_soul", "neo_soul", "lofi", "ambient"):
+                strum_ticks = ms_to_ticks(45.0)  # Lush rolled harp/guitar spread
 
         next_onset_tick = sorted_onsets[onset_idx + 1] if onset_idx + 1 < len(sorted_onsets) else None
 
@@ -384,31 +408,55 @@ def translate_and_express(
                 )
             )
 
-            # Expressive CC11 bow/breath swell + delayed CC1 vibrato on primary voice of sustained notes
-            if v_i == 0 and physics.needs_bow_or_breath_cc11 and dur >= int(0.5 * ticks_per_beat):
-                swell_start = 74 if physics.envelope_class == "bowed_string" else 82
-                swell_peak = min(122, int(92 + (n.velocity / 127.0) * 28))
-                swell_end = 78
-                cc_events.append(MIDIControlEvent(st, channel, "cc", 11, swell_start))
-                cc_events.append(MIDIControlEvent(st + int(dur * 0.45), channel, "cc", 11, swell_peak))
-                cc_events.append(MIDIControlEvent(st + int(dur * 0.90), channel, "cc", 11, swell_end))
+            # Expressive CC11 bow/breath swell + delayed CC1 vibrato (NEVER on role="bass"!)
+            if v_i == 0 and role != "bass":
+                if physics.needs_bow_or_breath_cc11:
+                    if role == "lead":
+                        # Reset CC11=104 at EVERY lead note onset so short notes never get stuck at tail 78!
+                        cc_events.append(MIDIControlEvent(st, channel, "cc", 11, 104))
+                        if dur >= int(0.75 * ticks_per_beat):
+                            cc_events.append(MIDIControlEvent(st + int(dur * 0.45), channel, "cc", 11, 112))
+                            cc_events.append(MIDIControlEvent(st + int(dur * 0.90), channel, "cc", 11, 96))
+                    elif dur >= int(0.5 * ticks_per_beat):
+                        swell_start = 74 if physics.envelope_class == "bowed_string" else 82
+                        swell_peak = min(122, int(92 + (n.velocity / 127.0) * 28))
+                        swell_end = 78
+                        cc_events.append(MIDIControlEvent(st, channel, "cc", 11, swell_start))
+                        cc_events.append(MIDIControlEvent(st + int(dur * 0.45), channel, "cc", 11, swell_peak))
+                        cc_events.append(MIDIControlEvent(st + int(dur * 0.90), channel, "cc", 11, swell_end))
 
-            if v_i == 0 and physics.needs_delayed_vibrato_cc1 and dur >= int(0.85 * ticks_per_beat):
-                vib_delay = min(int(dur * 0.4), ms_to_ticks(175.0))
-                cc_events.append(MIDIControlEvent(st, channel, "cc", 1, 0))
-                cc_events.append(MIDIControlEvent(st + vib_delay, channel, "cc", 1, idiom.vibrato_depth))
-                cc_events.append(MIDIControlEvent(st + dur, channel, "cc", 1, 0))
+                if physics.needs_delayed_vibrato_cc1:
+                    min_vib_dur = int(1.25 * ticks_per_beat) if (g_norm == "g_funk" and role == "lead") else int(0.85 * ticks_per_beat)
+                    if dur >= min_vib_dur:
+                        delay_ms = 200.0 if (g_norm == "g_funk" and role == "lead") else 175.0
+                        vib_depth = 34 if (g_norm == "g_funk" and role == "lead") else idiom.vibrato_depth
+                        vib_delay = min(int(dur * 0.45), ms_to_ticks(delay_ms))
+                        cc_events.append(MIDIControlEvent(st, channel, "cc", 1, 0))
+                        cc_events.append(MIDIControlEvent(st + vib_delay, channel, "cc", 1, vib_depth))
+                        cc_events.append(MIDIControlEvent(st + dur, channel, "cc", 1, 0))
 
-            # Pitch-bend micro-slide approach (avoid unnatural cartoon bends on FluidSynth acoustic reeds/sax)
+            # Pitch-bend glide approach (true GM 4096 units/st; smooth 9-point 155-185ms glides on G-Funk lead!)
             allow_pb_here = physics.supports_pitch_bend and not (
                 physics.envelope_class == "wind_reed" and genre in ("ethio_jazz", "jazz")
             )
             if v_i == 0 and allow_pb_here and n.slide_from_semitones != 0:
-                bend_start = max(-8192, min(8191, int(n.slide_from_semitones * 2048)))
-                slide_len = min(int(dur * 0.35), ms_to_ticks(75.0))
-                cc_events.append(MIDIControlEvent(st, channel, "pitchwheel", 0, bend_start))
-                cc_events.append(MIDIControlEvent(st + slide_len // 2, channel, "pitchwheel", 0, bend_start // 2))
-                cc_events.append(MIDIControlEvent(st + slide_len, channel, "pitchwheel", 0, 0))
+                bend_start = max(-8192, min(8191, int(n.slide_from_semitones * 4096)))
+                if g_norm == "g_funk" and role == "lead":
+                    slide_len = min(int(dur * 0.50), ms_to_ticks(170.0))
+                    n_steps = 8  # 9 control points (0..8) smooth cosine portamento glide
+                    for step_i in range(n_steps + 1):
+                        t_pt = st + int(round((slide_len * step_i) / float(n_steps)))
+                        if step_i == n_steps:
+                            pw_val = 0
+                        else:
+                            frac = 0.5 * (1.0 + math.cos(math.pi * step_i / float(n_steps)))
+                            pw_val = max(-8192, min(8191, int(round(bend_start * frac))))
+                        cc_events.append(MIDIControlEvent(t_pt, channel, "pitchwheel", 0, pw_val))
+                else:
+                    slide_len = min(int(dur * 0.35), ms_to_ticks(75.0))
+                    cc_events.append(MIDIControlEvent(st, channel, "pitchwheel", 0, bend_start))
+                    cc_events.append(MIDIControlEvent(st + slide_len // 2, channel, "pitchwheel", 0, bend_start // 2))
+                    cc_events.append(MIDIControlEvent(st + slide_len, channel, "pitchwheel", 0, 0))
 
     # Release sustain pedal cleanly at track end
     if pedal_active and translated:

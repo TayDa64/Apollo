@@ -4,7 +4,7 @@ Provides warm, band-limited, velocity-sensitive voices for Apollo's hybrid
 per-track stem renderer and offline procedural fallback path:
 - Warm Rhodes / Electric Piano (replaces raw FM pluck on GM 4-7)
 - Moog / Funk Synth Bass (replaces 808-kick routing on GM 38-39)
-- West Coast Talkbox Formant Lead (portamento + dual vocal formants)
+- West Coast P-Funk / Moog Analog Lead (detuned saw + triangle, dynamic LPF, zero vowel formants)
 - G-Funk Whine Lead (band-limited portamento sine + subtle harmonics)
 - Warm Jazz/Ethio-Jazz Saxophone (reed formant harmonics on GM 64-71)
 - Warm Velocity-Sensitive Pad (GM 88-95)
@@ -65,6 +65,7 @@ def _adsr_envelope(
     decay_ms: float = 120.0,
     sustain_level: float = 0.65,
     release_ms: float = 120.0,
+    note_off_sample: Optional[int] = None,
 ) -> np.ndarray:
     if num_samples <= 0:
         return np.zeros(0, dtype=np.float64)
@@ -73,23 +74,49 @@ def _adsr_envelope(
     d_n = max(1, int(decay_ms * sr / 1000.0))
     r_n = max(1, int(release_ms * sr / 1000.0))
 
+    gate_n = (
+        max(1, min(num_samples, int(note_off_sample)))
+        if note_off_sample is not None
+        else num_samples
+    )
     total_env = np.ones(num_samples, dtype=np.float64) * sustain_level
     # Attack
-    a_end = min(num_samples, a_n)
+    a_end = min(gate_n, a_n)
     total_env[:a_end] = np.linspace(0.0, 1.0, a_end, endpoint=False)
     # Decay
-    if a_end < num_samples:
-        d_end = min(num_samples, a_end + d_n)
+    if a_end < gate_n:
+        d_end = min(gate_n, a_end + d_n)
         d_len = d_end - a_end
         if d_len > 0:
             t_d = np.linspace(0.0, 1.0, d_len, endpoint=False)
             total_env[a_end:d_end] = sustain_level + (1.0 - sustain_level) * np.exp(-3.5 * t_d)
-    # Release fade over tail of note
-    r_len = min(num_samples, max(16, min(r_n, num_samples // 3 + 1)))
-    if r_len > 0:
-        r_curve = np.linspace(1.0, 0.0, r_len, endpoint=True) ** 1.4
-        total_env[num_samples - r_len :] *= r_curve
+    # Post-note_off release tail (decays strictly AFTER note_off when tail is allocated)
+    if note_off_sample is not None and gate_n < num_samples:
+        rel_start = float(total_env[gate_n - 1])
+        tail_len = num_samples - gate_n
+        r_curve = np.linspace(1.0, 0.0, tail_len, endpoint=True) ** 1.4
+        total_env[gate_n:] = rel_start * r_curve
+    else:
+        r_len = min(num_samples, max(16, min(r_n, num_samples // 3 + 1)))
+        if r_len > 0:
+            r_curve = np.linspace(1.0, 0.0, r_len, endpoint=True) ** 1.4
+            total_env[num_samples - r_len :] *= r_curve
     return total_env
+
+
+def _allocate_note_samples(
+    duration: float,
+    release_ms: float,
+    sample_rate: int,
+    *,
+    min_duration: float = 0.08,
+) -> tuple[int, int]:
+    """Return (note_off_samples, total_samples) including a post-note_off release tail."""
+    dur = max(min_duration, float(duration))
+    note_off_n = max(32, int(round(dur * sample_rate)))
+    release_tail_s = min(0.18, max(0.012, float(release_ms) / 1000.0))
+    tail_n = max(16, int(round(release_tail_s * sample_rate)))
+    return note_off_n, note_off_n + tail_n
 
 
 def _bandlimited_saw(phase: np.ndarray, freq_hz: float, sample_rate: int, max_harmonics: int = 12) -> np.ndarray:
@@ -99,6 +126,17 @@ def _bandlimited_saw(phase: np.ndarray, freq_hz: float, sample_rate: int, max_ha
     for k in range(1, n_harm + 1):
         out += ((-1.0) ** (k + 1)) * np.sin(k * phase) / float(k)
     return out * (2.0 / math.pi)
+
+
+def _bandlimited_triangle(phase: np.ndarray, freq_hz: float, sample_rate: int, max_harmonics: int = 9) -> np.ndarray:
+    nyq = 0.42 * float(sample_rate)
+    max_odd = max(1, min(max_harmonics, int(nyq / max(20.0, freq_hz))))
+    out = np.zeros_like(phase, dtype=np.float64)
+    sign = 1.0
+    for k in range(1, max_odd + 1, 2):
+        out += sign * np.sin(k * phase) / float(k * k)
+        sign = -sign
+    return out * (8.0 / (math.pi * math.pi))
 
 
 def _bandlimited_pulse(
@@ -117,6 +155,18 @@ def _bandlimited_pulse(
     return out
 
 
+def _fit_curve_length(curve: np.ndarray, num_samples: int) -> np.ndarray:
+    arr = np.asarray(curve, dtype=np.float64).reshape(-1)
+    if arr.size == num_samples:
+        return arr
+    if arr.size == 0:
+        return np.zeros(num_samples, dtype=np.float64)
+    if arr.size > num_samples:
+        return arr[:num_samples]
+    pad = np.full(num_samples - arr.size, float(arr[-1]), dtype=np.float64)
+    return np.concatenate([arr, pad])
+
+
 def _freq_trajectory(
     freq_hz: float,
     num_samples: int,
@@ -126,16 +176,51 @@ def _freq_trajectory(
     glide_ms: float = 45.0,
     vibrato_hz: float = 0.0,
     vibrato_depth: float = 0.0,
+    note_duration_s: Optional[float] = None,
+    vibrato_delay_s: float = 0.18,
+    vibrato_ramp_s: float = 0.18,
+    vibrato_min_duration_s: float = 0.50,
+    pitch_bend_semitones: Optional[np.ndarray] = None,
+    mod_wheel: Optional[Union[float, np.ndarray]] = None,
 ) -> np.ndarray:
     t = np.arange(num_samples, dtype=np.float64) / float(sample_rate)
     freqs = np.full(num_samples, float(freq_hz), dtype=np.float64)
-    if prev_freq is not None and prev_freq > 20.0 and abs(prev_freq - freq_hz) > 0.5:
-        glide_sec = max(0.005, glide_ms / 1000.0)
-        glide = np.exp(-t / glide_sec)
-        freqs = freq_hz + (prev_freq - freq_hz) * glide
+
+    pb_curve: Optional[np.ndarray] = None
+    has_onset_pb = False
+    if pitch_bend_semitones is not None:
+        pb_curve = _fit_curve_length(pitch_bend_semitones, num_samples)
+        has_onset_pb = abs(float(pb_curve[0])) >= 0.15
+
+    # Smooth exponential portamento in pitch space when pitchwheel is not already gliding onset
+    if (
+        not has_onset_pb
+        and prev_freq is not None
+        and prev_freq > 20.0
+        and abs(prev_freq - freq_hz) > 0.5
+    ):
+        glide_sec = max(0.005, float(glide_ms) / 1000.0)
+        glide_tau = max(0.004, glide_sec / 2.2)
+        ratio = max(0.25, min(4.0, float(prev_freq) / max(20.0, float(freq_hz))))
+        freqs = float(freq_hz) * (ratio ** np.exp(-t / glide_tau))
+
+    if pb_curve is not None and float(np.max(np.abs(pb_curve))) > 1e-4:
+        freqs = freqs * (2.0 ** (pb_curve / 12.0))
+
+    # Restrained vibrato: delayed 180ms + 180ms ramp, engaged ONLY on sustained notes (>= 0.50s) or via CC1
     if vibrato_hz > 0.0 and vibrato_depth > 0.0:
-        vib_delay = np.clip((t - 0.08) / 0.14, 0.0, 1.0)
-        freqs = freqs * (1.0 + vibrato_depth * vib_delay * np.sin(2.0 * math.pi * vibrato_hz * t))
+        eff_dur = float(note_duration_s) if note_duration_s is not None else (num_samples / float(sample_rate))
+        if mod_wheel is not None:
+            if isinstance(mod_wheel, np.ndarray):
+                mw_curve = _fit_curve_length(mod_wheel, num_samples)
+                mw_scale = np.clip(mw_curve / 0.30, 0.0, 1.8)
+            else:
+                mw_scale = float(np.clip(float(mod_wheel) / 0.30, 0.0, 1.8))
+            vib_env = np.clip((t - vibrato_delay_s) / max(0.02, vibrato_ramp_s), 0.0, 1.0)
+            freqs = freqs * (1.0 + vibrato_depth * mw_scale * vib_env * np.sin(2.0 * math.pi * vibrato_hz * t))
+        elif eff_dur >= vibrato_min_duration_s:
+            vib_env = np.clip((t - vibrato_delay_s) / max(0.02, vibrato_ramp_s), 0.0, 1.0)
+            freqs = freqs * (1.0 + vibrato_depth * vib_env * np.sin(2.0 * math.pi * vibrato_hz * t))
     return freqs
 
 
@@ -172,7 +257,8 @@ def synthesize_rhodes_tone(
 ) -> np.ndarray:
     """Warm Fender Rhodes electric piano with soft tine attack and bell decay."""
     dur = max(0.08, float(duration))
-    n = max(32, int(dur * sample_rate))
+    release_ms = voice.amp_envelope.release_ms if (voice and voice.amp_envelope) else 160.0
+    note_off_n, n = _allocate_note_samples(dur, release_ms, sample_rate)
     t = np.arange(n, dtype=np.float64) / float(sample_rate)
     vel = max(0.1, min(1.0, float(velocity)))
 
@@ -188,7 +274,15 @@ def synthesize_rhodes_tone(
     raw = fundamental + second + tine_ping
     # Natural electric piano decay + gentle tremolo
     body_env = np.exp(-t / max(0.45, dur * 1.15))
-    env = _adsr_envelope(n, sample_rate, attack_ms=5.0, decay_ms=260.0, sustain_level=0.45, release_ms=160.0)
+    env = _adsr_envelope(
+        n,
+        sample_rate,
+        attack_ms=5.0,
+        decay_ms=260.0,
+        sustain_level=0.45,
+        release_ms=release_ms,
+        note_off_sample=note_off_n,
+    )
     tremolo = 1.0 - 0.06 * (0.5 + 0.5 * np.sin(2.0 * math.pi * 4.2 * t))
     sig = raw * env * body_env * tremolo
 
@@ -206,13 +300,23 @@ def synthesize_moog_bass_tone(
     sample_rate: int = SAMPLE_RATE,
     prev_freq: Optional[float] = None,
     voice: Optional[SynthesisVoice] = None,
+    pitch_bend_semitones: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Warm Minimoog-style funky analog synth bass (NOT an 808 kick)."""
     dur = max(0.08, float(duration))
-    n = max(32, int(dur * sample_rate))
+    release_ms = voice.amp_envelope.release_ms if (voice and voice.amp_envelope) else 100.0
+    note_off_n, n = _allocate_note_samples(dur, release_ms, sample_rate)
     vel = max(0.1, min(1.0, float(velocity)))
 
-    freqs = _freq_trajectory(freq_hz, n, sample_rate, prev_freq=prev_freq, glide_ms=28.0)
+    freqs = _freq_trajectory(
+        freq_hz,
+        n,
+        sample_rate,
+        prev_freq=prev_freq,
+        glide_ms=40.0,
+        note_duration_s=dur,
+        pitch_bend_semitones=pitch_bend_semitones,
+    )
     phase = 2.0 * math.pi * np.cumsum(freqs) / float(sample_rate)
     phase_det = 2.0 * math.pi * np.cumsum(freqs * 1.0035) / float(sample_rate)
 
@@ -235,9 +339,86 @@ def synthesize_moog_bass_tone(
     filt_env = np.exp(-t / 0.12)
     sig = sig_warm * (1.0 - 0.60 * filt_env) + sig_bright * (0.60 * filt_env) + res_peak * (0.28 * vel * filt_env)
 
-    env = _adsr_envelope(n, sample_rate, attack_ms=4.0, decay_ms=150.0, sustain_level=0.70, release_ms=95.0)
+    env = _adsr_envelope(
+        n,
+        sample_rate,
+        attack_ms=4.0,
+        decay_ms=150.0,
+        sustain_level=0.72,
+        release_ms=release_ms,
+        note_off_sample=note_off_n,
+    )
     sig = _soft_saturate(sig * env, drive=0.16, mix=0.26)
     return _finalize(sig, vel, target_peak=0.86)
+
+
+def synthesize_pfunk_lead_tone(
+    freq_hz: float,
+    duration: float,
+    velocity: float = 0.8,
+    sample_rate: int = SAMPLE_RATE,
+    prev_freq: Optional[float] = None,
+    voice: Optional[SynthesisVoice] = None,
+    pitch_bend_semitones: Optional[np.ndarray] = None,
+    mod_wheel: Optional[Union[float, np.ndarray]] = None,
+) -> np.ndarray:
+    """Warm non-vocal West Coast P-Funk / Moog analog synth lead.
+
+    Detuned band-limited saw + triangle (+6 cents), dynamic 2nd-order LPF
+    (1400 -> 2600 Hz), gentle 420 Hz low-mid body shelf, and 12 dB/oct rolloff
+    at 2800 Hz with zero vowel-formant vocalization.
+    """
+    dur = max(0.08, float(duration))
+    release_ms = voice.amp_envelope.release_ms if (voice and voice.amp_envelope) else 140.0
+    note_off_n, n = _allocate_note_samples(dur, release_ms, sample_rate)
+    vel = max(0.1, min(1.0, float(velocity)))
+
+    freqs = _freq_trajectory(
+        freq_hz,
+        n,
+        sample_rate,
+        prev_freq=prev_freq,
+        glide_ms=115.0,
+        vibrato_hz=5.2,
+        vibrato_depth=0.0065,
+        note_duration_s=dur,
+        vibrato_delay_s=0.18,
+        vibrato_ramp_s=0.18,
+        vibrato_min_duration_s=0.50,
+        pitch_bend_semitones=pitch_bend_semitones,
+        mod_wheel=mod_wheel,
+    )
+    detune_ratio = 2.0 ** (6.0 / 1200.0)  # +6 cents analog warmth
+    phase = 2.0 * math.pi * np.cumsum(freqs) / float(sample_rate)
+    phase_det = 2.0 * math.pi * np.cumsum(freqs * detune_ratio) / float(sample_rate)
+
+    saw = _bandlimited_saw(phase, freq_hz, sample_rate, max_harmonics=12)
+    tri = _bandlimited_triangle(phase_det, freq_hz * detune_ratio, sample_rate, max_harmonics=9)
+    carrier = 0.62 * saw + 0.38 * tri
+
+    # Dynamic 2nd-order low-pass sweep: 1400 Hz -> up to 2600 Hz (zero vowel formants)
+    t = np.arange(n, dtype=np.float64) / float(sample_rate)
+    filt_env = (1.0 - np.exp(-t / 0.035)) * (0.45 + 0.55 * np.exp(-t / 0.24))
+    sig_warm = _butter_filter(carrier, 1400.0, sample_rate, btype="low", order=2)
+    sig_bright = _butter_filter(carrier, min(2600.0, 2100.0 + 500.0 * vel), sample_rate, btype="low", order=2)
+    sig = sig_warm * (1.0 - filt_env) + sig_bright * filt_env
+
+    # Gentle 420 Hz analog body shelf + 12 dB/oct (2nd-order) rolloff at 2800 Hz
+    body_shelf = _butter_filter(sig, 420.0, sample_rate, btype="low", order=1)
+    sig = sig + 0.30 * body_shelf
+    sig = _butter_filter(sig, 2800.0, sample_rate, btype="low", order=2)
+
+    env = _adsr_envelope(
+        n,
+        sample_rate,
+        attack_ms=14.0,
+        decay_ms=110.0,
+        sustain_level=0.80,
+        release_ms=release_ms,
+        note_off_sample=note_off_n,
+    )
+    sig = _soft_saturate(sig * env, drive=0.12, mix=0.20)
+    return _finalize(sig, vel, target_peak=0.68)
 
 
 def synthesize_talkbox_tone(
@@ -247,43 +428,23 @@ def synthesize_talkbox_tone(
     sample_rate: int = SAMPLE_RATE,
     prev_freq: Optional[float] = None,
     voice: Optional[SynthesisVoice] = None,
+    pitch_bend_semitones: Optional[np.ndarray] = None,
+    mod_wheel: Optional[Union[float, np.ndarray]] = None,
 ) -> np.ndarray:
-    """West Coast G-Funk talkbox lead with portamento and vocal formant resonances."""
-    dur = max(0.08, float(duration))
-    n = max(32, int(dur * sample_rate))
-    vel = max(0.1, min(1.0, float(velocity)))
-
-    freqs = _freq_trajectory(
+    """Backward-compatible alias routing G-Funk lead to non-vocal P-Funk analog synth."""
+    return synthesize_pfunk_lead_tone(
         freq_hz,
-        n,
+        duration,
+        velocity,
         sample_rate,
         prev_freq=prev_freq,
-        glide_ms=55.0,
-        vibrato_hz=5.2,
-        vibrato_depth=0.011,
-    )
-    phase = 2.0 * math.pi * np.cumsum(freqs) / float(sample_rate)
-    carrier = (
-        0.65 * _bandlimited_saw(phase, freq_hz, sample_rate, max_harmonics=14)
-        + 0.35 * _bandlimited_pulse(phase, freq_hz, sample_rate, duty=0.36, max_harmonics=10)
+        voice=voice,
+        pitch_bend_semitones=pitch_bend_semitones,
+        mod_wheel=mod_wheel,
     )
 
-    # Blend two vowel formant pairs ("ooh" -> "aah") smoothly over the note
-    t = np.arange(n, dtype=np.float64) / float(sample_rate)
-    morph = np.clip(1.0 - np.exp(-t / 0.14), 0.0, 1.0)
-    ooh = _bandpass_formant(carrier, 420.0, 3.2, sample_rate) * 0.65 + _bandpass_formant(
-        carrier, 900.0, 3.8, sample_rate
-    ) * 0.45
-    aah = _bandpass_formant(carrier, 720.0, 3.0, sample_rate) * 0.65 + _bandpass_formant(
-        carrier, 1280.0, 3.6, sample_rate
-    ) * 0.55
-    body = _butter_filter(carrier, 1800.0, sample_rate, btype="low", order=2) * 0.28
-    sig = body + (1.0 - morph) * ooh + morph * aah
 
-    sig = _butter_filter(sig, 2700.0, sample_rate, btype="low", order=2)
-    env = _adsr_envelope(n, sample_rate, attack_ms=16.0, decay_ms=110.0, sustain_level=0.78, release_ms=120.0)
-    sig = _soft_saturate(sig * env, drive=0.15, mix=0.25)
-    return _finalize(sig, vel, target_peak=0.68)
+synthesize_moog_lead_tone = synthesize_pfunk_lead_tone
 
 
 def synthesize_whine_lead_tone(
@@ -293,10 +454,13 @@ def synthesize_whine_lead_tone(
     sample_rate: int = SAMPLE_RATE,
     prev_freq: Optional[float] = None,
     voice: Optional[SynthesisVoice] = None,
+    pitch_bend_semitones: Optional[np.ndarray] = None,
+    mod_wheel: Optional[Union[float, np.ndarray]] = None,
 ) -> np.ndarray:
     """Classic G-Funk smooth high sine/portamento whine lead."""
     dur = max(0.08, float(duration))
-    n = max(32, int(dur * sample_rate))
+    release_ms = voice.amp_envelope.release_ms if (voice and voice.amp_envelope) else 150.0
+    note_off_n, n = _allocate_note_samples(dur, release_ms, sample_rate)
     vel = max(0.1, min(1.0, float(velocity)))
 
     freqs = _freq_trajectory(
@@ -304,22 +468,36 @@ def synthesize_whine_lead_tone(
         n,
         sample_rate,
         prev_freq=prev_freq,
-        glide_ms=78.0,
-        vibrato_hz=5.4,
-        vibrato_depth=0.012,
+        glide_ms=120.0,
+        vibrato_hz=5.3,
+        vibrato_depth=0.0065,
+        note_duration_s=dur,
+        vibrato_delay_s=0.18,
+        vibrato_ramp_s=0.18,
+        vibrato_min_duration_s=0.50,
+        pitch_bend_semitones=pitch_bend_semitones,
+        mod_wheel=mod_wheel,
     )
     phase = 2.0 * math.pi * np.cumsum(freqs) / float(sample_rate)
-    phase_chorus = 2.0 * math.pi * np.cumsum(freqs * 1.003) / float(sample_rate)
-    # Silky G-Funk Minimoog whine: pure sine core + soft chorused 2nd harmonic + gentle sub-octave body
+    phase_chorus = 2.0 * math.pi * np.cumsum(freqs * (2.0 ** (4.0 / 1200.0))) / float(sample_rate)
+    # Silky G-Funk Minimoog whine: pure sine core + subtle detuned triangle warmth + gentle body
     sig = (
-        0.72 * np.sin(phase)
-        + 0.16 * np.sin(phase_chorus)
-        + 0.10 * np.sin(2.0 * phase)
-        + 0.04 * np.sin(0.5 * phase)
+        0.76 * np.sin(phase)
+        + 0.14 * _bandlimited_triangle(phase_chorus, freq_hz, sample_rate, max_harmonics=7)
+        + 0.08 * np.sin(2.0 * phase)
+        + 0.03 * np.sin(0.5 * phase)
     )
     cutoff = voice.filter.cutoff_hz if (voice and voice.filter) else 3200.0
     sig = _butter_filter(sig, min(3400.0, max(1600.0, cutoff)), sample_rate, btype="low", order=2)
-    env = _adsr_envelope(n, sample_rate, attack_ms=16.0, decay_ms=110.0, sustain_level=0.84, release_ms=160.0)
+    env = _adsr_envelope(
+        n,
+        sample_rate,
+        attack_ms=16.0,
+        decay_ms=110.0,
+        sustain_level=0.84,
+        release_ms=release_ms,
+        note_off_sample=note_off_n,
+    )
     sig = _soft_saturate(sig * env, drive=0.08, mix=0.16)
     return _finalize(sig, vel, target_peak=0.64)
 
@@ -331,10 +509,13 @@ def synthesize_sax_tone(
     sample_rate: int = SAMPLE_RATE,
     prev_freq: Optional[float] = None,
     voice: Optional[SynthesisVoice] = None,
+    pitch_bend_semitones: Optional[np.ndarray] = None,
+    mod_wheel: Optional[Union[float, np.ndarray]] = None,
 ) -> np.ndarray:
     """Warm jazz / Ethio-jazz saxophone voice with reed harmonics & formant body."""
     dur = max(0.08, float(duration))
-    n = max(32, int(dur * sample_rate))
+    release_ms = voice.amp_envelope.release_ms if (voice and voice.amp_envelope) else 130.0
+    note_off_n, n = _allocate_note_samples(dur, release_ms, sample_rate)
     vel = max(0.1, min(1.0, float(velocity)))
 
     freqs = _freq_trajectory(
@@ -344,7 +525,13 @@ def synthesize_sax_tone(
         prev_freq=prev_freq,
         glide_ms=22.0,
         vibrato_hz=5.0,
-        vibrato_depth=0.012,
+        vibrato_depth=0.0085,
+        note_duration_s=dur,
+        vibrato_delay_s=0.18,
+        vibrato_ramp_s=0.18,
+        vibrato_min_duration_s=0.50,
+        pitch_bend_semitones=pitch_bend_semitones,
+        mod_wheel=mod_wheel,
     )
     phase = 2.0 * math.pi * np.cumsum(freqs) / float(sample_rate)
     # Saxophone harmonic rolloff (strong 1-4th harmonics, soft upper partials)
@@ -369,7 +556,15 @@ def synthesize_sax_tone(
 
     cutoff = min(2800.0, 1450.0 + 1000.0 * vel)
     sig = _butter_filter(sig + breath, cutoff, sample_rate, btype="low", order=2)
-    env = _adsr_envelope(n, sample_rate, attack_ms=30.0, decay_ms=130.0, sustain_level=0.76, release_ms=130.0)
+    env = _adsr_envelope(
+        n,
+        sample_rate,
+        attack_ms=30.0,
+        decay_ms=130.0,
+        sustain_level=0.76,
+        release_ms=release_ms,
+        note_off_sample=note_off_n,
+    )
     sig = _soft_saturate(sig * env, drive=0.09, mix=0.18)
     return _finalize(sig, vel, target_peak=0.70)
 
@@ -383,7 +578,8 @@ def synthesize_warm_pad_tone(
 ) -> np.ndarray:
     """Lush velocity-sensitive low-passed warm synth pad."""
     dur = max(0.12, float(duration))
-    n = max(32, int(dur * sample_rate))
+    release_ms = voice.amp_envelope.release_ms if (voice and voice.amp_envelope) else 180.0
+    note_off_n, n = _allocate_note_samples(dur, release_ms, sample_rate, min_duration=0.12)
     t = np.arange(n, dtype=np.float64) / float(sample_rate)
     vel = max(0.1, min(1.0, float(velocity)))
 
@@ -397,7 +593,15 @@ def synthesize_warm_pad_tone(
     )
     cutoff = voice.filter.cutoff_hz if (voice and voice.filter) else 1600.0
     sig = _butter_filter(sig, min(2200.0, max(700.0, cutoff * (0.7 + 0.4 * vel))), sample_rate, btype="low", order=2)
-    env = _adsr_envelope(n, sample_rate, attack_ms=85.0, decay_ms=260.0, sustain_level=0.72, release_ms=220.0)
+    env = _adsr_envelope(
+        n,
+        sample_rate,
+        attack_ms=85.0,
+        decay_ms=260.0,
+        sustain_level=0.72,
+        release_ms=release_ms,
+        note_off_sample=note_off_n,
+    )
     return _finalize(sig * env, vel, target_peak=0.58)
 
 
@@ -515,6 +719,8 @@ def synthesize_patch_note(
     prev_freq: Optional[float] = None,
     genre: Optional[str] = None,
     pattern_hint: Optional[str] = None,
+    pitch_bend_semitones: Optional[np.ndarray] = None,
+    mod_wheel: Optional[Union[float, np.ndarray]] = None,
 ) -> np.ndarray:
     """Synthesize a single note from an InstrumentPatch or family/hint name."""
     patch: Optional[InstrumentPatch]
@@ -527,16 +733,51 @@ def synthesize_patch_note(
 
     voice = patch.synthesis_voice if patch is not None else None
 
-    if family == "talkbox":
-        return synthesize_talkbox_tone(freq_hz, duration, velocity, sample_rate, prev_freq=prev_freq, voice=voice)
-    if family == "whine_lead":
-        return synthesize_whine_lead_tone(freq_hz, duration, velocity, sample_rate, prev_freq=prev_freq, voice=voice)
+    if family in ("talkbox", "pfunk_lead", "moog_lead", "pfunk_synth_lead"):
+        return synthesize_pfunk_lead_tone(
+            freq_hz,
+            duration,
+            velocity,
+            sample_rate,
+            prev_freq=prev_freq,
+            voice=voice,
+            pitch_bend_semitones=pitch_bend_semitones,
+            mod_wheel=mod_wheel,
+        )
+    if family in ("whine_lead", "sine_whistle", "smooth_whistle", "whistle_lead"):
+        return synthesize_whine_lead_tone(
+            freq_hz,
+            duration,
+            velocity,
+            sample_rate,
+            prev_freq=prev_freq,
+            voice=voice,
+            pitch_bend_semitones=pitch_bend_semitones,
+            mod_wheel=mod_wheel,
+        )
     if family == "moog_bass":
-        return synthesize_moog_bass_tone(freq_hz, duration, velocity, sample_rate, prev_freq=prev_freq, voice=voice)
+        return synthesize_moog_bass_tone(
+            freq_hz,
+            duration,
+            velocity,
+            sample_rate,
+            prev_freq=prev_freq,
+            voice=voice,
+            pitch_bend_semitones=pitch_bend_semitones,
+        )
     if family == "rhodes":
         return synthesize_rhodes_tone(freq_hz, duration, velocity, sample_rate, voice=voice)
     if family == "sax":
-        return synthesize_sax_tone(freq_hz, duration, velocity, sample_rate, prev_freq=prev_freq, voice=voice)
+        return synthesize_sax_tone(
+            freq_hz,
+            duration,
+            velocity,
+            sample_rate,
+            prev_freq=prev_freq,
+            voice=voice,
+            pitch_bend_semitones=pitch_bend_semitones,
+            mod_wheel=mod_wheel,
+        )
     if family == "sub_808":
         return synthesize_clean_808_tone(freq_hz, duration, velocity, sample_rate, distorted=False)
     if family == "pad":
@@ -546,9 +787,19 @@ def synthesize_patch_note(
 
     # Generic SynthesisVoice path
     dur = max(0.08, float(duration))
-    n = max(32, int(dur * sample_rate))
+    release_ms = voice.amp_envelope.release_ms if (voice and voice.amp_envelope) else 120.0
+    note_off_n, n = _allocate_note_samples(dur, release_ms, sample_rate)
     vel = max(0.1, min(1.0, float(velocity)))
-    freqs = _freq_trajectory(freq_hz, n, sample_rate, prev_freq=prev_freq, glide_ms=18.0)
+    freqs = _freq_trajectory(
+        freq_hz,
+        n,
+        sample_rate,
+        prev_freq=prev_freq,
+        glide_ms=18.0,
+        note_duration_s=dur,
+        pitch_bend_semitones=pitch_bend_semitones,
+        mod_wheel=mod_wheel,
+    )
     phase = 2.0 * math.pi * np.cumsum(freqs) / float(sample_rate)
 
     sig = np.zeros(n, dtype=np.float64)
@@ -563,7 +814,7 @@ def synthesize_patch_note(
             if alg == "sine":
                 sig += osc.level * np.sin(p)
             elif alg == "triangle":
-                sig += osc.level * (2.0 / math.pi) * np.arcsin(np.sin(p))
+                sig += osc.level * _bandlimited_triangle(p, freq_hz * detune, sample_rate, max_harmonics=9)
             elif alg == "saw":
                 sig += osc.level * _bandlimited_saw(p, freq_hz * detune, sample_rate, max_harmonics=10)
             elif alg in ("square", "pulse"):
@@ -580,9 +831,10 @@ def synthesize_patch_note(
             decay_ms=ae.decay_ms,
             sustain_level=ae.sustain_level,
             release_ms=ae.release_ms,
+            note_off_sample=note_off_n,
         )
     else:
-        env = _adsr_envelope(n, sample_rate)
+        env = _adsr_envelope(n, sample_rate, release_ms=release_ms, note_off_sample=note_off_n)
     sig *= env
 
     if voice and voice.filter:
@@ -602,6 +854,8 @@ def synthesize_patch_note(
 __all__ = [
     "synthesize_rhodes_tone",
     "synthesize_moog_bass_tone",
+    "synthesize_pfunk_lead_tone",
+    "synthesize_moog_lead_tone",
     "synthesize_talkbox_tone",
     "synthesize_whine_lead_tone",
     "synthesize_sax_tone",

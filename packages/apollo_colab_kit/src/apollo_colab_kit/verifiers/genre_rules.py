@@ -22,71 +22,24 @@ import logging
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..genre_packs import normalize_genre_key, resolve_genre_pack
-from ..schemas.genre_pack import GenrePackV1
+from ..schemas.genre_pack import GenreArchetypeV1, GenrePackV1
 from ..schemas.rsi_records import (
     DiagnosticFaultV1,
     DiagnosticSeverityLiteral,
     VerifierDiagnosticV1,
 )
+from .instrument_roles import (
+    INSTRUMENT_TO_ROLE as _INSTRUMENT_TO_ROLE,
+    MANDATORY_EQUIVALENTS as _MANDATORY_EQUIVALENTS,
+    find_unsatisfied_mandatory,
+)
 
 logger = logging.getLogger(__name__)
 
 UNKNOWN_GENRE_SCORE_CAP = 0.50
-
-# Canonical instrument equivalence families for mandatory_instruments checking.
-# Every entry maps a pack's canonical mandatory instrument token to valid
-# ScorePlanV1 instrument/pattern aliases (forbidden elements are always excluded).
-_MANDATORY_EQUIVALENTS: Dict[str, Tuple[str, ...]] = {
-    "kick": ("kick", "bass_drum", "drums", "drum_kit", "acoustic_drums", "kit", "trap_kit", "rock_kit"),
-    "snare": ("snare", "rim", "clap", "drums", "drum_kit", "acoustic_drums", "kit", "trap_kit", "rock_kit"),
-    "hihat": ("hihat", "hi_hat", "hihat_open", "ride", "drums", "drum_kit", "acoustic_drums", "kit"),
-    "shaker": ("shaker", "perc", "percussion", "amapiano_shaker"),
-    "kebero": ("kebero", "kebero_6_8", "kebero_groove", "kebero_drums"),
-    "808": ("808", "808_clean", "sub_808", "808_bass", "808_sub"),
-    "log_drum": ("log_drum", "logdrum", "amapiano_log_drum", "log_drum_weave"),
-    "bass": ("bass", "synth_bass", "electric_bass", "upright_bass", "contrabass", "moog_bass", "funk_bass", "sub_bass", "begena"),
-    "synth_bass": ("synth_bass", "bass", "moog_bass", "funk_bass", "sub_bass", "clean_sine_bass"),
-    "whine_lead": ("whine_lead", "synth_lead", "talkbox", "portamento_whine_lead", "gfunk_lead", "lead"),
-    "rhodes": ("rhodes", "electric_piano", "epiano", "wurlitzer"),
-    "piano": ("piano", "rhodes", "electric_piano", "keys", "grand_piano", "upright_piano"),
-    "organ": ("organ", "farfisa", "hammond", "rhodes", "keys"),
-    "guitar": ("guitar", "electric_guitar", "acoustic_guitar", "distorted_guitar", "clean_guitar", "rhythm_guitar"),
-    "sax": ("sax", "saxophone", "tenor_sax", "alto_sax", "horn", "brass"),
-    "strings": ("strings", "violin", "cello", "viola", "string_ensemble"),
-    "pad": ("pad", "synth_pad", "warm_pad", "ambient_pad", "choir"),
-    "krar": ("krar",),
-    "masenqo": ("masenqo", "masinko"),
-    "washint": ("washint", "flute"),
-}
-
-_INSTRUMENT_TO_ROLE: Dict[str, str] = {
-    "kick": "drums",
-    "snare": "drums",
-    "hihat": "drums",
-    "shaker": "drums",
-    "kebero": "drums",
-    "drums": "drums",
-    "808": "bass",
-    "bass": "bass",
-    "synth_bass": "bass",
-    "log_drum": "bass",
-    "contrabass": "bass",
-    "rhodes": "keys",
-    "piano": "keys",
-    "organ": "keys",
-    "guitar": "keys",
-    "whine_lead": "lead",
-    "synth_lead": "lead",
-    "sax": "lead",
-    "krar": "lead",
-    "washint": "lead",
-    "masenqo": "lead",
-    "strings": "strings",
-    "pad": "pad",
-}
 
 
 # =============================================================================
@@ -291,6 +244,8 @@ class GenreRuleset:
     requires_drums: bool = True
     require_mandatory_instruments: bool = True
     role_allowed_instruments: Dict[str, List[str]] = field(default_factory=dict)
+    _source_pack: Optional[GenrePackV1] = field(default=None, repr=False)
+    _source_archetype: Optional[GenreArchetypeV1] = field(default=None, repr=False)
 
     _forbidden_elements: Set[str] = field(default_factory=set)
 
@@ -328,8 +283,34 @@ class GenreRuleset:
         pack: GenrePackV1,
         *,
         legacy_defaults: Optional[Dict[str, Any]] = None,
+        archetype: Optional[GenreArchetypeV1] = None,
     ) -> "GenreRuleset":
         """Build an enforced ``GenreRuleset`` directly from a resolved ``GenrePackV1``."""
+        valid_arch = (
+            archetype
+            if (
+                archetype is not None
+                and normalize_genre_key(archetype.genre_id) == normalize_genre_key(pack.id)
+            )
+            else None
+        )
+        role_allowed: Dict[str, List[str]] = {
+            role.lower(): [
+                x.strip().lower()
+                for x in ([spec.default_instrument, *spec.allowed_instruments])
+                if x.strip()
+            ]
+            for role, spec in pack.roles.role_specs.items()
+        }
+        if valid_arch is not None:
+            for a_role, a_inst in valid_arch.role_instruments.items():
+                r_key = a_role.strip().lower()
+                i_tok = a_inst.strip().lower()
+                if r_key and i_tok:
+                    bucket = role_allowed.setdefault(r_key, [])
+                    if i_tok not in bucket:
+                        bucket.append(i_tok)
+
         ruleset = cls(
             genre=pack.id,
             version=pack.version,
@@ -337,14 +318,9 @@ class GenreRuleset:
             mandatory_roles=[r.strip().lower() for r in pack.roles.mandatory_roles if r.strip()],
             requires_drums=bool(pack.roles.requires_drums and pack.verifiers.hard_invariants.require_drums),
             require_mandatory_instruments=bool(pack.verifiers.hard_invariants.require_mandatory_instruments),
-            role_allowed_instruments={
-                role.lower(): [
-                    x.strip().lower()
-                    for x in ([spec.default_instrument, *spec.allowed_instruments])
-                    if x.strip()
-                ]
-                for role, spec in pack.roles.role_specs.items()
-            },
+            role_allowed_instruments=role_allowed,
+            _source_pack=pack,
+            _source_archetype=valid_arch,
         )
 
         # Build replacement hint lookup from legacy rules (preserves auto-repair swaps like 808_distorted -> clean_sine_bass)
@@ -1061,6 +1037,7 @@ class GenreRulesEngine:
         genre: str,
         *,
         genre_pack: Optional[GenrePackV1] = None,
+        archetype: Optional[GenreArchetypeV1] = None,
     ) -> Tuple[Optional[GenreRuleset], bool]:
         """Resolve ``(ruleset, is_registered_pack)`` for *genre*."""
         norm = normalize_genre_key(genre)
@@ -1072,12 +1049,22 @@ class GenreRulesEngine:
 
         pack = genre_pack if genre_pack is not None else self._resolve_pack(norm)
         if pack is not None:
-            cache_key = f"{pack.id}@{pack.version}"
+            valid_arch = (
+                archetype
+                if (
+                    archetype is not None
+                    and normalize_genre_key(archetype.genre_id) == normalize_genre_key(pack.id)
+                )
+                else None
+            )
+            arch_key = valid_arch.id if valid_arch is not None else ""
+            cache_key = f"{pack.id}@{pack.version}:{arch_key}"
             if cache_key not in self._pack_cache:
                 legacy = DEFAULT_GENRE_RULES.get(pack.id) or DEFAULT_GENRE_RULES.get(norm)
                 self._pack_cache[cache_key] = GenreRuleset.from_genre_pack(
                     pack,
                     legacy_defaults=legacy,
+                    archetype=valid_arch,
                 )
             return (self._pack_cache[cache_key], True)
 
@@ -1100,6 +1087,8 @@ class GenreRulesEngine:
         *,
         genre_pack: Optional[GenrePackV1] = None,
         roles_present: Optional[Sequence[str]] = None,
+        tracks: Optional[Sequence[Mapping[str, Any]]] = None,
+        archetype: Optional[GenreArchetypeV1] = None,
     ) -> ValidationResult:
         """Validate instrument and drum choices against ``GenrePack v1`` rules.
 
@@ -1112,7 +1101,11 @@ class GenreRulesEngine:
         norm_genre = normalize_genre_key(genre) or str(genre or "").strip().lower()
         result = ValidationResult(genre=norm_genre or "unknown", valid=True)
 
-        ruleset, resolved = self._resolve_ruleset(genre, genre_pack=genre_pack)
+        ruleset, resolved = self._resolve_ruleset(
+            genre,
+            genre_pack=genre_pack,
+            archetype=archetype,
+        )
         if not resolved or ruleset is None:
             result.genre_pack_resolved = False
             result.score_cap = UNKNOWN_GENRE_SCORE_CAP
@@ -1182,49 +1175,64 @@ class GenreRulesEngine:
 
         # 2. Check GenrePack mandatory_instruments -> ERROR hard-gate failure!
         if ruleset.mandatory_instruments and ruleset.require_mandatory_instruments:
-            for req in ruleset.mandatory_instruments:
-                if not self._is_mandatory_instrument_satisfied(
-                    req,
-                    all_elements=all_elements,
-                    patterns=norm_patterns,
-                    ruleset=ruleset,
-                ):
-                    role_guess = _INSTRUMENT_TO_ROLE.get(req)
-                    msg = f"Missing mandatory instrument '{req}' for genre '{ruleset.genre}'"
-                    violation = RuleViolation(
-                        rule_id=f"missing_mandatory_{req}",
-                        rule_type="missing_mandatory",
-                        severity=RuleSeverity.ERROR,
-                        message=msg,
-                        elements_involved=[req],
-                        repair_suggestion=f"Add mandatory instrument '{req}' for {ruleset.genre}",
+            if ruleset._source_pack is not None:
+                missing_slots = find_unsatisfied_mandatory(
+                    ruleset._source_pack,
+                    tracks=tracks,
+                    instruments=norm_instruments,
+                    drum_elements=norm_drums,
+                    patterns=list(norm_patterns),
+                    archetype=ruleset._source_archetype,
+                )
+            else:
+                missing_slots = [
+                    (req, _INSTRUMENT_TO_ROLE.get(req, "keys"), req)
+                    for req in ruleset.mandatory_instruments
+                    if not self._is_mandatory_instrument_satisfied(
+                        req,
+                        all_elements=all_elements,
+                        patterns=norm_patterns,
+                        ruleset=ruleset,
                     )
-                    result.violations.append(violation)
-                    result.mandatory_missing.append(req)
-                    result.valid = False
+                ]
 
-                    result.diagnostic_faults.append(
-                        DiagnosticFaultV1(
-                            gate_id="missing_mandatory_instrument",
-                            severity="error",
-                            message=msg,
-                            track_role=role_guess,
-                            metric_name="mandatory_instruments",
-                            suggested_repair_tool="author_score_plan",
-                            repair_params={
-                                "add_instrument": req,
-                                "role": role_guess,
-                                "genre": ruleset.genre,
-                            },
-                        )
+            for req, role_guess, suggested_inst in missing_slots:
+                msg = f"Missing mandatory instrument '{req}' for genre '{ruleset.genre}'"
+                violation = RuleViolation(
+                    rule_id=f"missing_mandatory_{req}",
+                    rule_type="missing_mandatory",
+                    severity=RuleSeverity.ERROR,
+                    message=msg,
+                    elements_involved=[req],
+                    repair_suggestion=f"Add mandatory instrument '{suggested_inst}' for {ruleset.genre}",
+                )
+                result.violations.append(violation)
+                result.mandatory_missing.append(req)
+                result.valid = False
+
+                result.diagnostic_faults.append(
+                    DiagnosticFaultV1(
+                        gate_id="missing_mandatory_instrument",
+                        severity="error",
+                        message=msg,
+                        track_role=role_guess,
+                        metric_name="mandatory_instruments",
+                        suggested_repair_tool="author_score_plan",
+                        repair_params={
+                            "add_instrument": suggested_inst,
+                            "mandatory_token": req,
+                            "role": role_guess,
+                            "genre": ruleset.genre,
+                        },
                     )
-                    result.rule_decisions.append(
-                        {
-                            "type": "mandatory_instrument_missing",
-                            "instrument": req,
-                            "severity": "error",
-                        }
-                    )
+                )
+                result.rule_decisions.append(
+                    {
+                        "type": "mandatory_instrument_missing",
+                        "instrument": req,
+                        "severity": "error",
+                    }
+                )
 
         # 3. Check drums required if genre requires drums and no drum element/role present
         if ruleset.requires_drums:
@@ -1422,6 +1430,16 @@ class GenreRulesEngine:
         if not ruleset:
             return suggestions
 
+        if ruleset._source_pack is not None:
+            missing = find_unsatisfied_mandatory(
+                ruleset._source_pack,
+                instruments=current_elements,
+                drum_elements=[],
+                patterns=[],
+                archetype=ruleset._source_archetype,
+            )
+            return list(dict.fromkeys(req for req, _role, _sugg in missing))
+
         current_set = {e.strip().lower() for e in current_elements}
         for req in ruleset.mandatory_instruments:
             if not self._is_mandatory_instrument_satisfied(req, all_elements=current_set, patterns=set(), ruleset=ruleset):
@@ -1485,10 +1503,10 @@ class GenreRulesEngine:
         if clean_elements.intersection(candidates):
             return True
 
-        # Check pattern_hints (e.g. portamento_whine_lead satisfies whine_lead, kebero_6_8 satisfies kebero)
-        for pat in patterns:
-            if req_norm in pat or any(cand in pat for cand in candidates if len(cand) >= 4):
-                return True
+        # Exact-token pattern check (zero substring matching)
+        clean_patterns = patterns - ruleset._forbidden_elements
+        if clean_patterns.intersection(candidates):
+            return True
 
         return False
 

@@ -48,11 +48,21 @@ class GenreGrooveSpec:
 GENRE_GROOVE_SPECS: Dict[str, GenreGrooveSpec] = {
     "g_funk": GenreGrooveSpec(
         genre="g_funk",
-        subdivision_grid="swing_8",
-        swing_ratio=0.585,
+        subdivision_grid="swing_16",
+        swing_ratio=0.56,
         default_meter=(4, 4),
         role_pocket_ms={"drums": 0.0, "bass": 6.0, "keys": 8.0, "lead": 12.0, "strings": 10.0, "pad": 10.0},
-        limb_pocket_ms={"kick": 0.0, "snare": 10.0, "clap": 8.0, "hihat": 4.0, "ride": 5.0},
+        limb_pocket_ms={
+            "kick": 0.0,
+            "snare": 10.0,
+            "clap": 8.0,
+            "hihat": 4.0,
+            "open_hat": 4.0,
+            "ride": 5.0,
+            "rimshot": 11.0,
+            "ghost_snare": 13.0,
+            "cowbell": 5.0,
+        },
         humanize_jitter_ms=3.5,
     ),
     "boom_bap": GenreGrooveSpec(
@@ -255,14 +265,12 @@ def _groove_spec_from_runtime_spec(
         default_meter = fallback.default_meter
 
     gt = rhythm.get("groove_template") or {}
-    role_pocket = {
-        str(k): float(v)
-        for k, v in (gt.get("role_pocket_ms") or {}).items()
-    } or dict(fallback.role_pocket_ms)
-    limb_pocket = {
-        str(k): float(v)
-        for k, v in (gt.get("limb_pocket_ms") or {}).items()
-    } or dict(fallback.limb_pocket_ms)
+    role_pocket = dict(fallback.role_pocket_ms)
+    for k, v in (gt.get("role_pocket_ms") or {}).items():
+        role_pocket[str(k)] = float(v)
+    limb_pocket = dict(fallback.limb_pocket_ms)
+    for k, v in (gt.get("limb_pocket_ms") or {}).items():
+        limb_pocket[str(k)] = float(v)
 
     humanize_ms = float(gt.get("humanize_timing_ms", fallback.humanize_jitter_ms))
     offsets_raw = gt.get("timing_offsets_ticks") or ()

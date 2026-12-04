@@ -293,7 +293,8 @@ public:
     }
 
     // Slice 7 (#6 & #7b): Compact Like / Dislike / Critique controls on generation cards
-    void enableCritiqueControls(const std::vector<CritiqueSectionSpec>& sections)
+    void enableCritiqueControls(const std::vector<CritiqueSectionSpec>& sections,
+                                const juce::StringArray& trackRoles = {})
     {
         critiqueEnabled = true;
         if (likeBtn == nullptr)
@@ -395,27 +396,82 @@ public:
             addChildComponent(*repairHighlightedBtn);
         }
 
-        if (trackChipButtons.isEmpty())
-        {
-            const juce::StringArray defaultTracks = { "Drums", "Bass", "Keys", "Lead" };
-            for (const auto& t : defaultTracks)
-            {
-                auto* chip = trackChipButtons.add(new juce::TextButton(t));
-                chip->setClickingTogglesState(true);
-                chip->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
-                chip->setColour(juce::TextButton::buttonOnColourId, AppColours::mpcAccent.darker(0.15f));
-                chip->setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
-                chip->setColour(juce::TextButton::textColourOnId, juce::Colours::black);
-                chip->setTooltip("Highlight track role: " + t);
-                chip->onClick = [this]() { notifyHighlightSelectionChanged(); };
-                addChildComponent(chip);
-            }
-        }
-
+        setCritiqueTrackRoles(trackRoles);
         setCritiqueSections(sections);
         updateCritiqueDrawerVisibility();
         resized();
         repaint();
+    }
+
+    void setCritiqueTrackRoles(const juce::StringArray& trackRoles)
+    {
+        juce::StringArray effectiveRoles;
+        for (const auto& r : trackRoles)
+        {
+            const auto trimmed = r.trim();
+            if (trimmed.isEmpty())
+                continue;
+            bool exists = false;
+            for (const auto& existing : effectiveRoles)
+            {
+                if (existing.equalsIgnoreCase(trimmed))
+                {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists)
+                effectiveRoles.add(trimmed);
+        }
+        if (effectiveRoles.isEmpty())
+            effectiveRoles = juce::StringArray { "Drums", "Bass", "Keys", "Lead" };
+
+        if (!critiqueEnabled)
+            return;
+
+        juce::StringArray prevSelected;
+        for (auto* btn : trackChipButtons)
+            if (btn != nullptr && btn->getToggleState())
+                prevSelected.add(btn->getButtonText());
+
+        trackChipButtons.clear();
+        for (const auto& t : effectiveRoles)
+        {
+            auto* chip = trackChipButtons.add(new juce::TextButton(t));
+            chip->setClickingTogglesState(true);
+            bool wasSelected = false;
+            for (const auto& prev : prevSelected)
+            {
+                if (prev.equalsIgnoreCase(t))
+                {
+                    wasSelected = true;
+                    break;
+                }
+            }
+            chip->setToggleState(wasSelected, juce::dontSendNotification);
+            chip->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+            chip->setColour(juce::TextButton::buttonOnColourId, AppColours::mpcAccent.darker(0.15f));
+            chip->setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+            chip->setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+            chip->setTooltip("Highlight track role: " + t);
+            chip->onClick = [this]() { notifyHighlightSelectionChanged(); };
+            addChildComponent(chip);
+        }
+
+        updateCritiqueDrawerVisibility();
+        if (onLayoutChanged)
+            onLayoutChanged();
+        resized();
+        repaint();
+    }
+
+    juce::StringArray getCritiqueTrackChipLabels() const
+    {
+        juce::StringArray labels;
+        for (auto* btn : trackChipButtons)
+            if (btn != nullptr)
+                labels.add(btn->getButtonText());
+        return labels;
     }
 
     void setCritiqueSections(const std::vector<CritiqueSectionSpec>& sections)
@@ -3222,6 +3278,206 @@ void PromptPanel::setSongSectionsForCritique(const std::vector<CritiqueSectionSp
     layoutChatCards(false);
 }
 
+juce::StringArray PromptPanel::extractTrackRolesFromTrackNames(const juce::StringArray& trackNames)
+{
+    auto canonicalizeRoleToken = [](const juce::String& raw) -> juce::String {
+        const auto token = raw.trim().toLowerCase();
+        if (token.isEmpty())
+            return {};
+        if (token == "drums" || token == "drum" || token == "percussion" || token == "perc")
+            return "Drums";
+        if (token == "bass")
+            return "Bass";
+        if (token == "keys" || token == "key" || token == "harmony" || token == "chords")
+            return "Keys";
+        if (token == "lead" || token == "melody")
+            return "Lead";
+        if (token == "pad" || token == "pads")
+            return "Pad";
+        if (token == "strings" || token == "string")
+            return "Strings";
+        if (token == "brass" || token == "horns")
+            return "Brass";
+        if (token == "guitar" || token == "gtr")
+            return "Guitar";
+        if (token == "vocals" || token == "vocal" || token == "vox" || token == "voice")
+            return "Vocals";
+        return raw.trim().substring(0, 1).toUpperCase() + raw.trim().substring(1).toLowerCase();
+    };
+
+    auto inferRoleFromTrackName = [&canonicalizeRoleToken](const juce::String& rawName) -> juce::String {
+        const auto trimmed = rawName.trim();
+        const auto lower = trimmed.toLowerCase();
+        if (lower.isEmpty() || lower == "master" || lower == "conductor" || lower == "tempo")
+            return {};
+        if (lower.startsWith("track ") || lower.startsWith("audio "))
+        {
+            const auto suffix = lower.fromFirstOccurrenceOf(" ", false, false).trim();
+            if (suffix.containsOnly("0123456789"))
+                return {};
+        }
+
+        // 1. Explicit parenthesized role tag: e.g. "Brass Stabs (Pad)", "Clavinet (Keys)"
+        const int openParen = trimmed.lastIndexOfChar('(');
+        const int closeParen = trimmed.lastIndexOfChar(')');
+        if (openParen >= 0 && closeParen > openParen + 1)
+        {
+            const auto tag = trimmed.substring(openParen + 1, closeParen).trim();
+            if (tag.isNotEmpty())
+                return canonicalizeRoleToken(tag);
+        }
+
+        // 2. Explicit "Role: instrument" prefix: e.g. "Pad: brass_stabs", "Lead: whine_lead"
+        const int colonPos = trimmed.indexOfChar(':');
+        if (colonPos > 0 && colonPos <= 16)
+        {
+            const auto prefix = trimmed.substring(0, colonPos).trim().toLowerCase();
+            if (prefix == "drums" || prefix == "drum" || prefix == "percussion"
+                || prefix == "bass" || prefix == "keys" || prefix == "key"
+                || prefix == "harmony" || prefix == "chords"
+                || prefix == "lead" || prefix == "melody"
+                || prefix == "pad" || prefix == "pads"
+                || prefix == "strings" || prefix == "string"
+                || prefix == "brass" || prefix == "horns"
+                || prefix == "guitar" || prefix == "gtr"
+                || prefix == "vocals" || prefix == "vocal" || prefix == "vox")
+            {
+                return canonicalizeRoleToken(prefix);
+            }
+        }
+
+        // 3. Infer canonical role from bare track name
+        if (lower.contains("drum") || lower.contains("kit") || lower.contains("perc")
+            || lower.contains("kick") || lower.contains("snare") || lower.contains("hat"))
+            return "Drums";
+        if (lower.contains("bass") || lower.contains("808") || lower.contains("sub"))
+            return "Bass";
+        if (lower.contains("pad"))
+            return "Pad";
+        if (lower.contains("string") || lower.contains("violin") || lower.contains("cello") || lower.contains("viola"))
+            return "Strings";
+        if (lower.contains("brass") || lower.contains("horn") || lower.contains("trumpet") || lower.contains("trombone"))
+            return "Brass";
+        if (lower.contains("key") || lower.contains("piano") || lower.contains("rhodes")
+            || lower.contains("wurl") || lower.contains("organ") || lower.contains("clav")
+            || lower.contains("chord") || lower.contains("harm") || lower.contains("rhythm"))
+            return "Keys";
+        if (lower.contains("vocal") || lower.contains("vox") || lower.contains("voice")
+            || lower.contains("choir") || lower.contains("sing"))
+            return "Vocals";
+        if (lower.contains("lead") || lower.contains("melod") || lower.contains("solo")
+            || lower.contains("flute") || lower.contains("sax") || lower.contains("whistle")
+            || lower.contains("whine"))
+            return "Lead";
+        if (lower.contains("guitar") || lower.contains("gtr"))
+            return "Guitar";
+        if (lower.contains("synth"))
+            return "Lead";
+        return {};
+    };
+
+    juce::StringArray discovered;
+    auto addUnique = [&discovered](const juce::String& role) {
+        if (role.isEmpty())
+            return;
+        for (const auto& existing : discovered)
+            if (existing.equalsIgnoreCase(role))
+                return;
+        discovered.add(role);
+    };
+
+    for (const auto& name : trackNames)
+        addUnique(inferRoleFromTrackName(name));
+
+    // Order standard roles consistently while preserving any extra custom roles
+    const juce::StringArray preferredOrder {
+        "Drums", "Bass", "Keys", "Lead", "Pad", "Strings", "Brass", "Guitar", "Vocals"
+    };
+    juce::StringArray ordered;
+    for (const auto& stdRole : preferredOrder)
+    {
+        for (const auto& found : discovered)
+        {
+            if (found.equalsIgnoreCase(stdRole))
+            {
+                ordered.add(stdRole);
+                break;
+            }
+        }
+    }
+    for (const auto& found : discovered)
+    {
+        bool already = false;
+        for (const auto& item : ordered)
+        {
+            if (item.equalsIgnoreCase(found))
+            {
+                already = true;
+                break;
+            }
+        }
+        if (!already)
+            ordered.add(found);
+    }
+    return ordered;
+}
+
+juce::StringArray PromptPanel::getEffectiveCritiqueTrackRoles() const
+{
+    if (!critiqueTrackRoles.isEmpty())
+        return critiqueTrackRoles;
+    return juce::StringArray { "Drums", "Bass", "Keys", "Lead" };
+}
+
+void PromptPanel::setSongTracksForCritique(const juce::StringArray& trackRoles)
+{
+    critiqueTrackRoles.clear();
+    for (const auto& r : trackRoles)
+    {
+        const auto trimmed = r.trim();
+        if (trimmed.isEmpty())
+            continue;
+        bool exists = false;
+        for (const auto& existing : critiqueTrackRoles)
+        {
+            if (existing.equalsIgnoreCase(trimmed))
+            {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists)
+            critiqueTrackRoles.add(trimmed);
+    }
+
+    const auto effective = getEffectiveCritiqueTrackRoles();
+    for (auto* card : chatCards)
+    {
+        if (card != nullptr && card->isCritiqueEnabled())
+            card->setCritiqueTrackRoles(effective);
+    }
+    layoutChatCards(false);
+}
+
+void PromptPanel::syncSongTracksForCritiqueFromProjectState()
+{
+    juce::StringArray trackNames;
+    auto mixerNode = appState.getProjectState().getMixerNode();
+    if (mixerNode.isValid())
+    {
+        for (const auto& child : mixerNode)
+        {
+            if (child.hasType(Project::IDs::TRACK))
+            {
+                const auto name = child.getProperty(Project::IDs::name).toString().trim();
+                if (name.isNotEmpty())
+                    trackNames.add(name);
+            }
+        }
+    }
+    setSongTracksForCritique(extractTrackRolesFromTrackNames(trackNames));
+}
+
 ProducerFeedbackPayload PromptPanel::buildCritiquePayload(int binaryLabel,
                                                           const juce::String& opinionMarkdown,
                                                           const juce::StringArray& sectionNames,
@@ -3246,7 +3502,7 @@ void PromptPanel::wireCritiqueControlsOnCard(ChatMessageCard* card, const juce::
     if (card == nullptr)
         return;
 
-    card->enableCritiqueControls(getEffectiveCritiqueSections());
+    card->enableCritiqueControls(getEffectiveCritiqueSections(), getEffectiveCritiqueTrackRoles());
 
     juce::Component::SafePointer<PromptPanel> safeThis(this);
     juce::Component::SafePointer<ChatMessageCard> safeCard(card);
@@ -5393,6 +5649,11 @@ void PromptPanel::setLastCardCritiqueExpanded(bool expanded)
 juce::StringArray PromptPanel::getLastCardCritiqueSectionChipLabels() const
 {
     return chatCards.isEmpty() ? juce::StringArray() : chatCards.getLast()->getCritiqueSectionChipLabels();
+}
+
+juce::StringArray PromptPanel::getLastCardCritiqueTrackChipLabels() const
+{
+    return chatCards.isEmpty() ? juce::StringArray() : chatCards.getLast()->getCritiqueTrackChipLabels();
 }
 
 void PromptPanel::setLastCardCritiqueOpinionForTesting(const juce::String& markdown)

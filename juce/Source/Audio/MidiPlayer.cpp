@@ -489,24 +489,33 @@ void MidiPlayer::renderNextBlock(juce::AudioBuffer<float>& buffer, int numSample
             if (msg.isController())
                 applyBankSelectMessage(msg);
             
-            // Route note events to external instruments (Track SamplerInstruments)
+            // Route MIDI events to external instruments (AudioEngine Tracks / SF2Instrument)
             if (midiListener)
             {
+                const int trackIndex = msg.getChannel() - 1;
                 if (msg.isNoteOn())
                 {
                     // Channel 1-16 maps to track index 0-15
-                    int trackIndex = msg.getChannel() - 1;
-                    float velocity = msg.getVelocity() / 127.0f;
-                    midiListener->midiNoteOn(trackIndex, msg.getNoteNumber(), velocity);
+                    const float velocity = msg.getVelocity() / 127.0f;
+                    midiListener->midiNoteOnAtOffset(trackIndex, msg.getNoteNumber(), velocity, sampleOffset);
                 }
                 else if (msg.isNoteOff())
                 {
-                    int trackIndex = msg.getChannel() - 1;
-                    midiListener->midiNoteOff(trackIndex, msg.getNoteNumber());
+                    midiListener->midiNoteOffAtOffset(trackIndex, msg.getNoteNumber(), sampleOffset);
+                }
+                else if (msg.isPitchWheel())
+                {
+                    midiListener->midiPitchWheel(trackIndex, msg.getPitchWheelValue(), sampleOffset);
+                }
+                else if (msg.isController())
+                {
+                    const int cc = msg.getControllerNumber();
+                    // CC0/CC32 Bank Select is handled above for midiProgramChange; forward expressive & RPN CCs
+                    if (cc != 0 && cc != 32)
+                        midiListener->midiControlChange(trackIndex, cc, msg.getControllerValue(), sampleOffset);
                 }
                 else if (msg.isProgramChange())
                 {
-                    int trackIndex = msg.getChannel() - 1;
                     const int bank = getEffectiveBankForChannelIndex(trackIndex);
                     midiListener->midiProgramChange(trackIndex, msg.getProgramChangeNumber(), bank);
                 }

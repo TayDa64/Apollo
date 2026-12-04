@@ -59,14 +59,19 @@ from .genre_mix import (
     validate_genre_mix_recipe,
 )
 from .genre_packs import (
+    GENRE_ARCHETYPE_SCHEMA_VERSION,
+    GenreArchetypeV1,
     GenrePackRegistry,
     compile_genre_prompt,
     compile_tier0_local_brief,
     compile_tier1_frontier_brief,
     compile_tier2_runtime_spec,
     get_all_genre_aliases,
+    list_genre_archetypes,
     list_genre_packs,
     resolve_genre_pack,
+    select_genre_archetype,
+    validate_genre_archetype,
 )
 from .midi_anchor import (
     ANCHOR_MANIFEST_SCHEMA_VERSION,
@@ -111,11 +116,16 @@ __all__ = [
     "GenreMixRecipeV1",
     "validate_genre_mix_recipe",
     "compose_genre_mix",
-    # GenrePack v1
+    # GenrePack v1 & Archetypes
+    "GENRE_ARCHETYPE_SCHEMA_VERSION",
+    "GenreArchetypeV1",
+    "validate_genre_archetype",
     "GenrePackRegistry",
     "resolve_genre_pack",
     "list_genre_packs",
     "get_all_genre_aliases",
+    "list_genre_archetypes",
+    "select_genre_archetype",
     "compile_tier0_local_brief",
     "compile_tier1_frontier_brief",
     "compile_tier2_runtime_spec",

@@ -2116,17 +2116,41 @@ bool ArrangementView::doesTrackMatchRoleList(const juce::String& trackName, cons
 
     const auto lowerName = trackName.trim().toLowerCase();
 
-    // Check explicit parenthesized role tag first, e.g. "Guitar (Lead)", "Guitar (Keys)", "Kick (Drums)".
-    // When a track declares an explicit role in parentheses, match strictly against that role so
-    // "Guitar (Keys)" does NOT false-match "Lead".
+    // Check explicit parenthesized role tag first, e.g. "Guitar (Lead)", "Guitar (Keys)",
+    // "Kick (Drums)", "Brass Stabs (Pad)". Also support explicit "Role: instrument" prefix
+    // (e.g. "Pad: brass_stabs", "Keys: clavinet", "Lead: whine_lead").
+    // When a track declares an explicit role tag, match strictly against that role so
+    // "Brass Stabs (Pad)" matches "Pad" ONLY and never false-matches "Keys" or "Lead".
     juce::String explicitRoleTag;
     const int openParen = lowerName.lastIndexOfChar('(');
     const int closeParen = lowerName.lastIndexOfChar(')');
     if (openParen >= 0 && closeParen > openParen + 1)
+    {
         explicitRoleTag = lowerName.substring(openParen + 1, closeParen).trim();
+    }
+    else
+    {
+        const int colonPos = lowerName.indexOfChar(':');
+        if (colonPos > 0 && colonPos <= 16)
+        {
+            const auto candidate = lowerName.substring(0, colonPos).trim();
+            if (candidate == "drums" || candidate == "drum" || candidate == "percussion"
+                || candidate == "bass" || candidate == "keys" || candidate == "key"
+                || candidate == "harmony" || candidate == "chords"
+                || candidate == "lead" || candidate == "melody"
+                || candidate == "pad" || candidate == "pads"
+                || candidate == "strings" || candidate == "string"
+                || candidate == "brass" || candidate == "horns"
+                || candidate == "guitar" || candidate == "gtr"
+                || candidate == "vocals" || candidate == "vocal" || candidate == "vox")
+            {
+                explicitRoleTag = candidate;
+            }
+        }
+    }
 
     auto roleMatchesToken = [](const juce::String& role, const juce::String& haystack, bool strictRoleTag) -> bool {
-        if (haystack.contains(role))
+        if (haystack == role)
             return true;
         if (role == "drums" || role == "drum" || role == "percussion")
         {
@@ -2137,15 +2161,49 @@ bool ArrangementView::doesTrackMatchRoleList(const juce::String& trackName, cons
         {
             return haystack.contains("bass") || haystack.contains("808") || haystack.contains("sub");
         }
-        if (role == "keys" || role == "harmony" || role == "chords" || role == "pads")
+        if (role == "pad" || role == "pads")
+        {
+            return haystack.contains("pad")
+                || (!strictRoleTag && (haystack.contains("atmos") || haystack.contains("texture")));
+        }
+        if (role == "strings" || role == "string")
+        {
+            return haystack.contains("string") || haystack.contains("violin")
+                || haystack.contains("cello") || haystack.contains("viola");
+        }
+        if (role == "brass" || role == "horns")
+        {
+            return haystack.contains("brass") || haystack.contains("horn")
+                || haystack.contains("trumpet") || haystack.contains("trombone");
+        }
+        if (role == "guitar" || role == "gtr")
+        {
+            return haystack.contains("guitar") || haystack.contains("gtr");
+        }
+        if (role == "vocals" || role == "vocal" || role == "vox")
+        {
+            return haystack.contains("vocal") || haystack.contains("vox")
+                || haystack.contains("voice") || haystack.contains("choir") || haystack.contains("sing");
+        }
+        if (role == "keys" || role == "key")
+        {
+            if (haystack.contains("pad"))
+                return false;
+            return haystack.contains("key") || haystack.contains("piano") || haystack.contains("rhodes")
+                || haystack.contains("wurl") || haystack.contains("organ") || haystack.contains("clav")
+                || haystack.contains("chord") || haystack.contains("harm") || haystack.contains("rhythm");
+        }
+        if (role == "harmony" || role == "chords")
         {
             return haystack.contains("key") || haystack.contains("piano") || haystack.contains("rhodes")
-                || haystack.contains("organ") || haystack.contains("clav") || haystack.contains("pad")
-                || haystack.contains("chord") || haystack.contains("harm") || haystack.contains("rhythm")
-                || haystack.contains("string");
+                || haystack.contains("wurl") || haystack.contains("organ") || haystack.contains("clav")
+                || haystack.contains("pad") || haystack.contains("chord") || haystack.contains("harm")
+                || haystack.contains("rhythm") || haystack.contains("string");
         }
         if (role == "lead" || role == "melody")
         {
+            if (haystack.contains("pad"))
+                return false;
             if (haystack.contains("lead") || haystack.contains("melod") || haystack.contains("solo")
                 || haystack.contains("vocal") || haystack.contains("sax") || haystack.contains("flute")
                 || haystack.contains("horn") || haystack.contains("brass"))
@@ -2168,7 +2226,7 @@ bool ArrangementView::doesTrackMatchRoleList(const juce::String& trackName, cons
             }
             return false;
         }
-        return false;
+        return haystack.contains(role);
     };
 
     for (const auto& roleRaw : roles)

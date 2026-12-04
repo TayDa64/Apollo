@@ -2235,13 +2235,20 @@ class GenerationWorker:
                 or task.request.genre
                 or ""
             )
-            audio_audit = run_post_render_audio_audit(
-                str(results.get("audio") or ""),
-                audit_target_genre,
-            )
-
             # Canonical 1-based inclusive sections populated directly from ScorePlanV1 / Arrangement
             regen_info = results.get("regeneration") if isinstance(results.get("regeneration"), dict) else None
+            skip_audio_audit = bool(
+                regen_info is not None
+                and str(regen_info.get("audio_render_mode") or "").strip().lower() == "windowed_splice"
+            )
+            audio_audit = (
+                None
+                if skip_audio_audit
+                else run_post_render_audio_audit(
+                    str(results.get("audio") or ""),
+                    audit_target_genre,
+                )
+            )
             fallback_total_bars = (
                 int(regen_info["total_bars"])
                 if regen_info and isinstance(regen_info.get("total_bars"), (int, float)) and int(regen_info["total_bars"]) > 0

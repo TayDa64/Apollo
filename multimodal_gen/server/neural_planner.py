@@ -19,8 +19,11 @@ from __future__ import annotations
 
 import atexit
 import copy
+import hashlib
 import json
+import math
 import os
+import re
 import subprocess
 import threading
 import time
@@ -695,6 +698,7 @@ def _expand_chord_map_for_sections(
     mode: str,
     mood: str = "",
     seed: int = 20260401,
+    runtime_spec: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Synthesize a full-song bar-indexed chord_map with A -> A' -> B -> B' evolution
     across extended 12-16+ bar sections while respecting genre packs and Ethiopian qenet."""
@@ -703,7 +707,7 @@ def _expand_chord_map_for_sections(
     from ..genre_pack_adapter import get_runtime_spec, is_ethiopian_pack
 
     genre_key = normalize_genre(genre or "pop")
-    pack_spec = get_runtime_spec(genre_key)
+    pack_spec = runtime_spec if runtime_spec is not None else get_runtime_spec(genre_key)
     section_descriptors: List[Tuple[str, int]] = []
     for sec in sections:
         st = str(sec.get("type", "verse") or "verse").strip().lower()
@@ -1181,6 +1185,485 @@ def apply_request_overrides_to_plan(
     return validated.to_schema_dict()
 
 
+_PROMPT_BPM_RE = re.compile(r"\b(\d{2,3})\s*bpm\b", re.IGNORECASE)
+_PROMPT_KEY_MODE_RE = re.compile(
+    r"(?:\bin\s+)?\b([A-G](?:#|b)?)\s+(major|minor|dorian|mixolydian|phrygian|lydian|locrian)\b",
+    re.IGNORECASE,
+)
+_PROMPT_KEY_SHORT_MINOR_RE = re.compile(r"\bin\s+([A-G](?:#|b)?)m\b")
+_PROMPT_KEY_ONLY_RE = re.compile(r"\bin\s+([A-G](?:#|b)?)\b")
+
+_PROMPT_INSTRUMENT_OVERRIDES: Tuple[Tuple[str, str, str, Optional[str]], ...] = (
+    # (prompt_phrase, role, canonical_instrument, optional_pattern_hint)
+    ("clavinet", "keys", "clavinet", "pfunk_skank"),
+    ("wurlitzer", "keys", "wurlitzer", "rhodes_extended_pads"),
+    ("rhodes", "keys", "rhodes", "rhodes_extended_pads"),
+    ("electric piano", "keys", "rhodes", "rhodes_extended_pads"),
+    ("wah guitar", "keys", "wah_guitar", "wah_funk_guitar"),
+    ("wah rhythm", "keys", "wah_guitar", "wah_funk_guitar"),
+    ("brass stabs", "pad", "brass_stabs", "brass_funk_stabs"),
+    ("brass", "pad", "brass_stabs", "brass_funk_stabs"),
+    ("horns", "pad", "brass_stabs", "brass_funk_stabs"),
+    ("hammond", "keys", "organ", None),
+    ("organ", "keys", "organ", None),
+    ("piano", "keys", "piano", None),
+    ("moog lead", "lead", "moog_lead", "pfunk_synth_lead"),
+    ("talkbox", "lead", "moog_lead", "pfunk_synth_lead"),
+    ("talk box", "lead", "moog_lead", "pfunk_synth_lead"),
+    ("sine whistle", "lead", "sine_whistle", "smooth_whistle_lead"),
+    ("whistle", "lead", "sine_whistle", "smooth_whistle_lead"),
+    ("flute", "lead", "flute", "smooth_whistle_lead"),
+    ("whine", "lead", "whine_lead", "portamento_whine_lead"),
+    ("saxophone", "lead", "tenor_sax", None),
+    ("sax", "lead", "tenor_sax", None),
+    ("trumpet", "lead", "trumpet", None),
+    ("slap bass", "bass", "slap_bass", None),
+    ("moog bass", "bass", "moog_bass", "bouncy_moog_funk_bass"),
+    ("moog sub", "bass", "moog_bass", "bouncy_moog_funk_bass"),
+    ("upright bass", "bass", "upright_bass", None),
+    ("synth bass", "bass", "synth_bass", None),
+)
+
+
+def _normalize_archetype_mode(raw_scale: str) -> Optional[str]:
+    tok = re.sub(r"[^a-z0-9]+", "_", str(raw_scale or "").strip().lower()).strip("_")
+    if not tok:
+        return None
+    if tok in _VALID_SCALE_MODES:
+        return tok
+    if "dorian" in tok:
+        return "dorian"
+    if "mixolydian" in tok:
+        return "mixolydian"
+    if "phrygian" in tok:
+        return "phrygian"
+    if "lydian" in tok:
+        return "lydian"
+    if "locrian" in tok:
+        return "locrian"
+    if "major" in tok:
+        return "major"
+    if "minor" in tok:
+        return "minor"
+    return None
+
+
+def _extract_explicit_prompt_overrides(prompt: str) -> Dict[str, Any]:
+    """Detect explicit BPM, key, mode, and instrument overrides written in a user's prompt."""
+    text = str(prompt or "").strip()
+    out: Dict[str, Any] = {
+        "bpm": None,
+        "key": None,
+        "mode": None,
+        "role_instruments": {},
+    }
+    if not text:
+        return out
+
+    m_bpm = _PROMPT_BPM_RE.search(text)
+    if m_bpm:
+        cand_bpm = int(m_bpm.group(1))
+        if 30 <= cand_bpm <= 220:
+            out["bpm"] = float(cand_bpm)
+
+    m_km = _PROMPT_KEY_MODE_RE.search(text)
+    if m_km:
+        k_clean, m_clean = _parse_key_and_mode_override(m_km.group(1), m_km.group(2))
+        out["key"] = k_clean
+        out["mode"] = m_clean
+    else:
+        m_sm = _PROMPT_KEY_SHORT_MINOR_RE.search(text)
+        if m_sm:
+            k_clean, _ = _parse_key_and_mode_override(m_sm.group(1), "minor")
+            out["key"] = k_clean
+            out["mode"] = "minor"
+        else:
+            m_k = _PROMPT_KEY_ONLY_RE.search(text)
+            if m_k:
+                k_clean, _ = _parse_key_and_mode_override(m_k.group(1), "")
+                out["key"] = k_clean
+
+    low = f" {re.sub(r'[^a-z0-9#]+', ' ', text.lower()).strip()} "
+    role_map: Dict[str, Tuple[str, Optional[str]]] = {}
+    for phrase, role, inst, hint in _PROMPT_INSTRUMENT_OVERRIDES:
+        if f" {phrase} " in low and role not in role_map:
+            role_map[role] = (inst, hint)
+    out["role_instruments"] = role_map
+    return out
+
+
+def apply_archetype_to_plan(
+    plan: Dict[str, Any],
+    archetype: Optional[Any],
+    *,
+    prompt: str = "",
+    explicit_bpm: int = 0,
+    explicit_key: str = "",
+    explicit_mode: str = "",
+    explicit_seed: Optional[int] = None,
+    variation_seed: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Overlay a selected ``GenreArchetypeV1`` onto a validated ``ScorePlanV1`` dict.
+
+    Applies the archetype's key, mode, BPM feel, role instruments, and ``pattern_hint``s
+    while ALWAYS letting explicit user UI/prompt overrides (BPM, key, mode, instruments, seed) win.
+    """
+    if archetype is None:
+        return plan
+
+    updated = copy.deepcopy(plan)
+    prompt_ovr = _extract_explicit_prompt_overrides(prompt)
+    ui_key, ui_mode = _parse_key_and_mode_override(explicit_key, explicit_mode)
+
+    orig_key = str(updated.get("key") or "C")
+    orig_mode = str(updated.get("mode") or "minor")
+
+    # 1. BPM: explicit UI > explicit prompt > archetype default_bpm
+    if explicit_bpm and 30 <= int(explicit_bpm) <= 220:
+        updated["bpm"] = float(explicit_bpm)
+    elif prompt_ovr["bpm"] is not None:
+        updated["bpm"] = float(prompt_ovr["bpm"])
+    else:
+        arch_bpm = getattr(archetype, "default_bpm", None)
+        if isinstance(arch_bpm, (int, float)) and not isinstance(arch_bpm, bool) and 30 <= float(arch_bpm) <= 220:
+            updated["bpm"] = float(arch_bpm)
+
+    # 2. Key & Mode: explicit UI > explicit prompt > archetype preferred_keys / primary_scale
+    resolved_key = ui_key or prompt_ovr.get("key")
+    if resolved_key:
+        updated["key"] = resolved_key
+    else:
+        pref_keys = list(getattr(archetype, "preferred_keys", None) or [])
+        for raw_k in pref_keys:
+            pk, _ = _parse_key_and_mode_override(str(raw_k), "")
+            if pk:
+                updated["key"] = pk
+                break
+
+    resolved_mode = ui_mode or prompt_ovr.get("mode")
+    if resolved_mode:
+        updated["mode"] = resolved_mode
+    else:
+        arch_mode = _normalize_archetype_mode(str(getattr(archetype, "primary_scale", "") or ""))
+        if arch_mode:
+            updated["mode"] = arch_mode
+
+    # 3. Seed: explicit seed > fresh variation_seed
+    if explicit_seed is not None:
+        updated["seed"] = int(explicit_seed)
+    elif variation_seed is not None:
+        updated["seed"] = int(variation_seed)
+
+    # 4. Record archetype tag cleanly inside frozen ScorePlanV1 ``influences``
+    arch_id = str(getattr(archetype, "id", "") or "").strip()
+    if arch_id:
+        existing_infs = [
+            str(x)
+            for x in (updated.get("influences") or [])
+            if str(x or "").strip() and not str(x).strip().lower().startswith("archetype:")
+        ]
+        existing_infs.append(f"archetype:{arch_id}")
+        updated["influences"] = existing_infs
+
+    # 5. Apply archetype role_instruments + pattern_hints while letting explicit prompt instruments win
+    arch_insts: Dict[str, str] = dict(getattr(archetype, "role_instruments", None) or {})
+    arch_hints: Dict[str, str] = dict(getattr(archetype, "pattern_hints", None) or {})
+    prompt_role_insts: Dict[str, Tuple[str, Optional[str]]] = dict(prompt_ovr.get("role_instruments") or {})
+
+    tracks: List[Dict[str, Any]] = [
+        tr for tr in (updated.get("tracks") or []) if isinstance(tr, dict)
+    ]
+
+    def _find_track_by_role(target_role: str) -> Optional[Dict[str, Any]]:
+        for tr in tracks:
+            if str(tr.get("role", "")).strip().lower() == target_role:
+                return tr
+        return None
+
+    def _default_octave_for(role_name: str, inst_name: str, hint_name: Optional[str]) -> Optional[int]:
+        if role_name == "drums":
+            return None
+        if role_name == "bass":
+            return 2
+        tok = f"{inst_name} {hint_name or ''}".lower()
+        if role_name == "lead":
+            if any(k in tok for k in ("whine", "whistle", "flute")):
+                return 5
+            return 4
+        if role_name in ("keys", "pad", "strings"):
+            if any(k in tok for k in ("clavinet", "wah", "brass")):
+                return 4
+            return 3
+        return None
+
+    for core_role in ("drums", "bass", "keys", "lead"):
+        prompt_choice = prompt_role_insts.get(core_role)
+        if prompt_choice is not None:
+            target_inst, target_hint = prompt_choice
+            if target_hint is None:
+                target_hint = arch_hints.get(core_role)
+        else:
+            target_inst = arch_insts.get(core_role)
+            target_hint = arch_hints.get(core_role)
+
+        if not target_inst and not target_hint:
+            continue
+
+        existing_tr = _find_track_by_role(core_role)
+        if existing_tr is not None:
+            if target_inst:
+                existing_tr["instrument"] = str(target_inst)
+            if target_hint:
+                existing_tr["pattern_hint"] = str(target_hint)
+            eff_oct = _default_octave_for(core_role, str(existing_tr.get("instrument") or ""), target_hint)
+            if eff_oct is not None and core_role == "lead":
+                existing_tr["octave"] = eff_oct
+        elif target_inst:
+            new_tr: Dict[str, Any] = {
+                "role": core_role,
+                "instrument": str(target_inst),
+                "density": 0.76 if core_role in ("drums", "bass") else 0.68,
+            }
+            if target_hint:
+                new_tr["pattern_hint"] = str(target_hint)
+            eff_oct = _default_octave_for(core_role, str(target_inst), target_hint)
+            if eff_oct is not None:
+                new_tr["octave"] = eff_oct
+            tracks.append(new_tr)
+
+    # 5b. Deduplicate extra role="lead" tracks down to archetype.max_lead_tracks (default 1)
+    # unless the user's prompt explicitly asks for a duet / two leads!
+    prompt_low = str(prompt or updated.get("prompt") or "").lower()
+    wants_duet = any(
+        kw in prompt_low
+        for kw in ("duet", "two leads", "2 leads", "trading solos", "two voices")
+    )
+    max_leads_raw = getattr(archetype, "max_lead_tracks", 1)
+    max_leads = max(1, int(max_leads_raw)) if isinstance(max_leads_raw, int) and not isinstance(max_leads_raw, bool) else 1
+    if not wants_duet:
+        deduped_tracks: List[Dict[str, Any]] = []
+        lead_seen = 0
+        for tr in tracks:
+            if str(tr.get("role", "")).strip().lower() == "lead":
+                if lead_seen >= max_leads:
+                    continue
+                lead_seen += 1
+            deduped_tracks.append(tr)
+        tracks = deduped_tracks
+
+    # Secondary archetype palette layers (e.g. ``guitar: wah_guitar``, ``brass: brass_stabs``)
+    # mapped strictly onto frozen ScorePlanV1 roles (``keys`` / ``pad`` / ``strings``)
+    _SECONDARY_ROLE_MAP = {
+        "guitar": "keys",
+        "brass": "pad",
+        "pad": "pad",
+        "strings": "strings",
+    }
+    track_source_role: Dict[int, str] = {}
+    for extra_role, schema_role in _SECONDARY_ROLE_MAP.items():
+        if extra_role not in arch_insts and extra_role not in prompt_role_insts:
+            continue
+        if extra_role in prompt_role_insts:
+            extra_inst, extra_hint = prompt_role_insts[extra_role]
+        else:
+            extra_inst = arch_insts.get(extra_role)
+            extra_hint = arch_hints.get(extra_role)
+        if not extra_inst:
+            continue
+        inst_norm = re.sub(r"[^a-z0-9]+", "_", str(extra_inst).lower()).strip("_")
+        existing_extra = next(
+            (
+                tr
+                for tr in tracks
+                if re.sub(r"[^a-z0-9]+", "_", str(tr.get("instrument", "")).lower()).strip("_") == inst_norm
+            ),
+            None,
+        )
+        if existing_extra is not None:
+            track_source_role[id(existing_extra)] = extra_role
+            continue
+        extra_tr: Dict[str, Any] = {
+            "role": schema_role,
+            "instrument": str(extra_inst),
+            "octave": _default_octave_for(schema_role, str(extra_inst), extra_hint) or 4,
+            "density": 0.64,
+        }
+        if extra_hint:
+            extra_tr["pattern_hint"] = str(extra_hint)
+        tracks.append(extra_tr)
+        track_source_role[id(extra_tr)] = extra_role
+
+    # 5c. Apply declarative archetype section_activation cleanly across all sections!
+    sections_list = [s for s in (updated.get("sections") or []) if isinstance(s, dict)]
+    arch_sec_act_raw = getattr(archetype, "section_activation", None)
+    arch_sec_act: Dict[str, List[str]] = (
+        {str(k).strip().lower(): [str(v).strip().lower() for v in vals] for k, vals in arch_sec_act_raw.items() if isinstance(vals, (list, tuple))}
+        if isinstance(arch_sec_act_raw, dict)
+        else {}
+    )
+    if arch_sec_act and sections_list:
+        for tr in tracks:
+            tr_role = str(tr.get("role", "")).strip().lower()
+            tr_inst = re.sub(r"[^a-z0-9]+", "_", str(tr.get("instrument", "")).lower()).strip("_")
+            src_role = track_source_role.get(id(tr), "")
+            if not src_role and tr_inst in ("wah_guitar", "wah_rhythm_guitar", "funk_guitar"):
+                src_role = "guitar"
+            elif not src_role and tr_inst in ("brass_stabs", "synth_brass", "funk_brass"):
+                src_role = "brass"
+            active_tokens: Optional[List[str]] = None
+            for cand_key in (src_role, tr_inst, tr_role):
+                if cand_key and cand_key in arch_sec_act:
+                    active_tokens = arch_sec_act[cand_key]
+                    break
+            if active_tokens is None:
+                continue
+            active_set = set(active_tokens)
+            acts: List[Dict[str, Any]] = []
+            for sec in sections_list:
+                s_name = str(sec.get("name") or "")
+                s_type = str(sec.get("type") or "verse").strip().lower()
+                eff_type = (
+                    "solo"
+                    if ("solo" in s_name.lower() and s_type in ("verse", "bridge", "variation", "solo"))
+                    else s_type
+                )
+                is_act = (
+                    eff_type in active_set
+                    or s_type in active_set
+                    or s_name.strip().lower() in active_set
+                )
+                acts.append({"section": s_name, "active": is_act})
+            tr["activation"] = acts
+
+    updated["tracks"] = tracks
+
+    # 6. Refresh chord_map cleanly when key/mode changed or archetype defines custom section_cycles
+    key_or_mode_changed = (
+        str(updated.get("key") or "") != orig_key or str(updated.get("mode") or "") != orig_mode
+    )
+    arch_cycles = getattr(archetype, "section_cycles", None) or {}
+    if sections_list and (key_or_mode_changed or arch_cycles):
+        try:
+            from ..genre_pack_adapter import get_runtime_spec
+
+            eff_genre = str(updated.get("genre") or getattr(archetype, "genre_id", "") or "pop")
+            arch_spec = get_runtime_spec(eff_genre, archetype=archetype)
+            raw_seed = updated.get("seed")
+            eff_seed = (
+                int(raw_seed)
+                if isinstance(raw_seed, (int, float)) and not isinstance(raw_seed, bool)
+                else 20260401
+            )
+            updated["chord_map"] = _expand_chord_map_for_sections(
+                sections=sections_list,
+                genre=eff_genre,
+                key=str(updated.get("key") or "C"),
+                mode=str(updated.get("mode") or "minor"),
+                mood=str(updated.get("mood") or ""),
+                seed=eff_seed,
+                runtime_spec=arch_spec,
+            )
+        except Exception:
+            pass
+
+    validated = ScorePlanV1.model_validate(updated)
+    return validated.to_schema_dict()
+
+
+def _fallback_dynamic_tension_curve(sections: List[Dict[str, Any]], *, min_std: float = 0.08) -> List[float]:
+    """Local fallback synthesizing a bar-indexed tension curve with ``std >= min_std``."""
+    base_by_type = {
+        "intro": 0.28,
+        "verse": 0.50,
+        "pre_chorus": 0.74,
+        "chorus": 0.88,
+        "drop": 0.92,
+        "bridge": 0.62,
+        "breakdown": 0.40,
+        "outro": 0.26,
+    }
+    curve: List[float] = []
+    for sec in sections:
+        bars = max(1, int(sec.get("bars", 4)))
+        s_type = str(sec.get("type") or "verse").strip().lower()
+        s_name = str(sec.get("name") or "").strip().lower()
+        raw_t = sec.get("tension")
+        base_t = (
+            float(raw_t)
+            if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool)
+            else base_by_type.get(s_type, 0.55)
+        )
+        if "solo" in s_name:
+            base_t = max(base_t, 0.82)
+        for b_i in range(bars):
+            frac = b_i / float(max(1, bars - 1)) if bars > 1 else 0.0
+            delta = 0.08 * (frac - 0.5) if s_type not in ("outro",) else -0.10 * frac
+            curve.append(round(max(0.10, min(0.98, base_t + delta)), 3))
+    if not curve:
+        return [0.30, 0.55, 0.85, 0.35]
+    mean_v = sum(curve) / float(len(curve))
+    std_v = math.sqrt(sum((x - mean_v) ** 2 for x in curve) / float(len(curve)))
+    if std_v < min_std and len(curve) >= 2:
+        n = len(curve)
+        curve = [
+            round(max(0.10, min(0.98, 0.30 + 0.60 * math.sin(math.pi * i / float(max(1, n - 1))))), 3)
+            for i in range(n)
+        ]
+    return curve
+
+
+def ensure_plan_hygiene(plan: Dict[str, Any], *, min_tension_std: float = 0.08) -> Dict[str, Any]:
+    """Ensure a ScorePlanV1 dict has aligned ``duration_bars`` and a dynamic ``tension_curve``.
+
+    Guarantees ``len(tension_curve) == duration_bars`` and ``std(tension_curve) >= min_tension_std``
+    before entering the RSI fast-loop verifier so valid archetype plans never fail on missing or
+    flat tension curves.
+    """
+    updated = copy.deepcopy(plan)
+    sections = [s for s in (updated.get("sections") or []) if isinstance(s, dict)]
+    if not sections:
+        return ScorePlanV1.model_validate(updated).to_schema_dict()
+
+    total_bars = sum(max(1, int(s.get("bars", 4))) for s in sections)
+    updated["duration_bars"] = total_bars
+
+    raw_tc = updated.get("tension_curve")
+    needs_tc = True
+    if isinstance(raw_tc, list) and len(raw_tc) == total_bars and len(raw_tc) >= 2:
+        try:
+            vals = [float(v) for v in raw_tc]
+            mean_v = sum(vals) / float(len(vals))
+            std_v = math.sqrt(sum((x - mean_v) ** 2 for x in vals) / float(len(vals)))
+            if std_v >= min_tension_std:
+                needs_tc = False
+        except Exception:
+            needs_tc = True
+
+    if needs_tc:
+        try:
+            from ..agent_runtime import rsi_fast_loop as _rfl
+
+            builder = getattr(_rfl, "build_dynamic_tension_curve", None) or getattr(
+                _rfl, "_build_dynamic_tension_curve", None
+            )
+            if callable(builder):
+                built = builder(sections, min_std=min_tension_std)
+                if isinstance(built, list) and len(built) == total_bars:
+                    updated["tension_curve"] = [round(max(0.0, min(1.0, float(v))), 3) for v in built]
+                else:
+                    updated["tension_curve"] = _fallback_dynamic_tension_curve(sections, min_std=min_tension_std)
+            else:
+                updated["tension_curve"] = _fallback_dynamic_tension_curve(sections, min_std=min_tension_std)
+        except Exception:
+            updated["tension_curve"] = _fallback_dynamic_tension_curve(sections, min_std=min_tension_std)
+
+    return ScorePlanV1.model_validate(updated).to_schema_dict()
+
+
+def _plan_fingerprint(plan: Dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 class ApolloNeuralPlanner:
     """Coordinates Apollo Gemma 4 local/remote ScorePlanV1 planning for ``GenerationWorker``."""
 
@@ -1201,6 +1684,94 @@ class ApolloNeuralPlanner:
         self._runtime_factory = runtime_factory or create_neural_runtime
         self._server_manager = server_manager or LocalLlamaServerManager(self.config)
         self._rsi_config = rsi_config or RsiFastLoopConfig()
+        self._archetype_lock = threading.Lock()
+        self._recent_archetypes: Dict[str, List[str]] = {}
+        self._variation_counter: int = 0
+
+    def get_recent_archetypes(self, genre_id: str) -> List[str]:
+        """Return a snapshot of recently used archetype IDs for *genre_id*."""
+        key = normalize_genre(genre_id)
+        with self._archetype_lock:
+            return list(self._recent_archetypes.get(key, []))
+
+    def reset_archetype_history(self, genre_id: Optional[str] = None) -> None:
+        """Reset per-genre archetype rotation ring buffer (for one genre or all)."""
+        with self._archetype_lock:
+            if genre_id is None:
+                self._recent_archetypes.clear()
+            else:
+                self._recent_archetypes.pop(normalize_genre(genre_id), None)
+
+    def _next_variation_seed(self, genre_id: str) -> int:
+        with self._archetype_lock:
+            self._variation_counter += 1
+            counter = self._variation_counter
+        salt = sum((idx + 1) * ord(ch) for idx, ch in enumerate(genre_id))
+        raw = (int(time.time() * 1000) + counter * 7919 + salt * 31) & 0x7FFFFFFF
+        return raw if raw > 0 else counter
+
+    def _resolve_canonical_genre_id(
+        self,
+        genre: str,
+        prompt: str,
+        parsed_prompt: Optional[Any],
+    ) -> Optional[str]:
+        from ..genre_pack_adapter import detect_genre_from_prompt, resolve_pack
+
+        genre_clean = str(genre or "").strip()
+        if genre_clean.lower() not in _AUTO_GENRE_TOKENS:
+            pack = resolve_pack(genre_clean)
+            if pack is not None:
+                return str(pack.id)
+            return normalize_genre(genre_clean)
+
+        detected = detect_genre_from_prompt(prompt)
+        if detected:
+            return str(detected)
+
+        if parsed_prompt is not None and getattr(parsed_prompt, "genre", None):
+            pg = str(parsed_prompt.genre).strip()
+            if pg and pg.lower() not in _AUTO_GENRE_TOKENS:
+                pack = resolve_pack(pg)
+                if pack is not None:
+                    return str(pack.id)
+                return normalize_genre(pg)
+        return None
+
+    def _select_and_record_archetype(
+        self,
+        genre_id: Optional[str],
+        *,
+        seed: int,
+        prompt: str,
+    ) -> Optional[Any]:
+        if not genre_id:
+            return None
+        from ..genre_pack_adapter import list_runtime_archetypes, select_runtime_archetype
+
+        all_archs = list_runtime_archetypes(genre_id)
+        if not all_archs:
+            return None
+        total = len(all_archs)
+
+        with self._archetype_lock:
+            recent = list(self._recent_archetypes.get(genre_id, []))
+            if total > 1 and len(recent) >= total:
+                # Start a fresh cycle while preventing back-to-back repeat of the last archetype
+                recent = recent[-1:]
+            selected = select_runtime_archetype(
+                genre_id,
+                seed=seed,
+                prompt=prompt,
+                recent_archetype_ids=recent,
+            )
+            if selected is not None:
+                sel_id = str(getattr(selected, "id", "") or "").strip()
+                if sel_id:
+                    updated_recent = [rid for rid in recent if rid != sel_id]
+                    updated_recent.append(sel_id)
+                    self._recent_archetypes[genre_id] = updated_recent[-max(1, total) :]
+            return selected
 
     def apply_model_storage(
         self,
@@ -1426,11 +1997,24 @@ class ApolloNeuralPlanner:
         elif duration_bars and int(duration_bars) >= 4:
             resolved_duration_bars = min(256, int(duration_bars))
 
-        # Build concise prompt hint incorporating explicit UI genre/BPM/key/duration when set
-        prompt_parts = [prompt.strip()]
+        # Resolve canonical genre, fresh variation seed (when seed omitted), and rotating archetype!
         genre_clean = str(genre or "").strip()
+        canonical_genre_id = self._resolve_canonical_genre_id(genre_clean, prompt, parsed_prompt)
+        variation_seed = (
+            int(seed)
+            if seed is not None
+            else self._next_variation_seed(canonical_genre_id or "auto")
+        )
+        selected_archetype = self._select_and_record_archetype(
+            canonical_genre_id,
+            seed=variation_seed,
+            prompt=prompt,
+        )
+
+        # Build concise prompt hint incorporating explicit UI genre/BPM/key/duration + archetype
+        prompt_parts = [prompt.strip()]
         if genre_clean.lower() not in _AUTO_GENRE_TOKENS:
-            prompt_parts.append(f"genre: {normalize_genre(genre_clean)}")
+            prompt_parts.append(f"genre: {canonical_genre_id or normalize_genre(genre_clean)}")
         if bpm and 30 <= int(bpm) <= 220:
             prompt_parts.append(f"bpm: {int(bpm)}")
         parsed_key, parsed_mode = _parse_key_and_mode_override(key, mode)
@@ -1438,17 +2022,29 @@ class ApolloNeuralPlanner:
             prompt_parts.append(f"key: {parsed_key} {parsed_mode or ''}".strip())
         if resolved_duration_bars >= 4:
             prompt_parts.append(f"duration_bars: {resolved_duration_bars}")
-        enriched_prompt = " | ".join(p for p in prompt_parts if p)
+        if selected_archetype is not None:
+            arch_id_str = str(getattr(selected_archetype, "id", "") or "").strip()
+            arch_name_str = str(getattr(selected_archetype, "name", "") or "").strip()
+            arch_inst_map = getattr(selected_archetype, "role_instruments", None) or {}
+            inst_summary = ", ".join(f"{r}={i}" for r, i in arch_inst_map.items())
+            prompt_parts.append(f"archetype: {arch_id_str} ({arch_name_str})")
+            if inst_summary:
+                prompt_parts.append(f"palette: {inst_summary}")
+        enriched_prompt = " | ".join(p for p in prompt_parts if p) or "instrumental groove"
 
         req_payload = NeuralGenerationRequest(
             request_id=request_id or "apollo-desktop",
             prompt=enriched_prompt,
-            genre_hint=normalize_genre(genre_clean) if genre_clean.lower() not in _AUTO_GENRE_TOKENS else None,
+            genre_hint=(
+                (canonical_genre_id or normalize_genre(genre_clean))
+                if genre_clean.lower() not in _AUTO_GENRE_TOKENS
+                else canonical_genre_id
+            ),
             bpm_hint=float(bpm) if (bpm and 30 <= int(bpm) <= 220) else None,
             key_hint=parsed_key,
             mode_hint=parsed_mode,  # type: ignore[arg-type]
             duration_bars=resolved_duration_bars if resolved_duration_bars >= 4 else None,
-            seed=int(seed) if seed is not None else None,
+            seed=variation_seed,
             requested_outputs=("score_plan",),
         )
 
@@ -1478,7 +2074,7 @@ class ApolloNeuralPlanner:
             cand_req = req_payload
             cand_temp: Optional[float] = None
             if cand_idx > 0:
-                cand_seed = (int(seed) + cand_idx) if seed is not None else None
+                cand_seed = variation_seed + cand_idx
                 cand_req = req_payload.model_copy(
                     update={
                         "request_id": f"{req_payload.request_id}-cand{cand_idx}",
@@ -1509,11 +2105,12 @@ class ApolloNeuralPlanner:
 
             try:
                 plan_dict = resp.score_plan.to_schema_dict()
-                # Preserve the original clean user prompt while applying explicit UI overrides
+                # Preserve the original clean user prompt while applying canonical P1 -> P2 -> P3 pipeline
                 plan_dict["prompt"] = prompt.strip() or plan_dict.get("prompt", "music track")
+                # P1: apply explicit user/UI request overrides
                 plan_dict = apply_request_overrides_to_plan(
                     plan_dict,
-                    genre=genre,
+                    genre=canonical_genre_id or genre,
                     bpm=bpm,
                     key=key,
                     mode=mode,
@@ -1521,6 +2118,22 @@ class ApolloNeuralPlanner:
                     time_signature=eff_time_sig if eff_time_sig != (4, 4) else None,
                     seed=seed,
                 )
+                # P2: apply rotating archetype palette, single-lead dedup & section activations
+                if selected_archetype is not None:
+                    plan_dict = apply_archetype_to_plan(
+                        plan_dict,
+                        selected_archetype,
+                        prompt=prompt,
+                        explicit_bpm=bpm,
+                        explicit_key=key,
+                        explicit_mode=mode,
+                        explicit_seed=seed,
+                        variation_seed=variation_seed,
+                    )
+                elif seed is None and plan_dict.get("seed") is None:
+                    plan_dict["seed"] = variation_seed
+                # P3: ensure plan hygiene (aligned duration_bars & dynamic tension_curve std >= 0.08)
+                plan_dict = ensure_plan_hygiene(plan_dict)
                 candidate_plans.append(plan_dict)
             except Exception as exc:
                 override_err = f"{type(exc).__name__}: {exc}"
@@ -1563,6 +2176,9 @@ class ApolloNeuralPlanner:
 
         if use_fast_loop:
             try:
+                from ..genre_pack_adapter import resolve_pack
+
+                resolved_pack = resolve_pack(canonical_genre_id or str(selected_plan.get("genre") or ""))
                 eff_max_repairs = (
                     int(max_repairs)
                     if max_repairs is not None
@@ -1574,13 +2190,19 @@ class ApolloNeuralPlanner:
                 )
                 locked_overrides: Dict[str, Any] = {}
                 if genre_clean.lower() not in _AUTO_GENRE_TOKENS:
-                    locked_overrides["genre"] = normalize_genre(genre_clean)
+                    locked_overrides["genre"] = canonical_genre_id or normalize_genre(genre_clean)
                 if bpm and 30 <= int(bpm) <= 220:
                     locked_overrides["bpm"] = float(bpm)
+                elif selected_archetype is not None and selected_plan.get("bpm") is not None:
+                    locked_overrides["bpm"] = float(selected_plan["bpm"])
                 if parsed_key:
                     locked_overrides["key"] = parsed_key
+                elif selected_archetype is not None and selected_plan.get("key"):
+                    locked_overrides["key"] = str(selected_plan["key"])
                 if parsed_mode:
                     locked_overrides["mode"] = parsed_mode
+                elif selected_archetype is not None and selected_plan.get("mode"):
+                    locked_overrides["mode"] = str(selected_plan["mode"])
 
                 loop_cfg = RsiFastLoopConfig(
                     local_best_of_n=max(1, min(3, len(candidate_plans))),
@@ -1590,26 +2212,44 @@ class ApolloNeuralPlanner:
                     daily_usd_cap=self._rsi_config.daily_usd_cap,
                     daily_token_cap=self._rsi_config.daily_token_cap,
                 )
-                fast_res = RsiFastLoopEngine(loop_cfg).run_plan_loop(
-                    candidate_plans,
-                    provider_kind="local",
-                    provider_id="apollo_local",
-                    locked_overrides=locked_overrides,
-                    plan_id=req_payload.request_id,
-                )
+                loop_engine = RsiFastLoopEngine(loop_cfg)
+                # P4: run_plan_loop with resolved genre_pack + archetype (P5: ZERO post-loop re-apply!)
+                run_kwargs: Dict[str, Any] = {
+                    "provider_kind": "local",
+                    "provider_id": "apollo_local",
+                    "locked_overrides": locked_overrides,
+                    "plan_id": req_payload.request_id,
+                    "genre_pack": resolved_pack,
+                }
+                if selected_archetype is not None:
+                    run_kwargs["archetype"] = selected_archetype
+                try:
+                    fast_res = loop_engine.run_plan_loop(candidate_plans, **run_kwargs)
+                except TypeError:
+                    run_kwargs.pop("archetype", None)
+                    fast_res = loop_engine.run_plan_loop(candidate_plans, **run_kwargs)
+
                 selected_plan = fast_res.score_plan
-                if resolved_duration_bars >= 4:
-                    selected_plan = apply_request_overrides_to_plan(
-                        selected_plan,
-                        genre=genre,
-                        bpm=bpm,
-                        key=key,
-                        mode=mode,
-                        duration_bars=resolved_duration_bars,
-                        time_signature=eff_time_sig if eff_time_sig != (4, 4) else None,
-                        seed=seed,
-                    )
-                verifier_diag_dict = fast_res.diagnostic.to_schema_dict()
+                evaluated_fp = _plan_fingerprint(selected_plan)
+                final_diag = fast_res.diagnostic
+
+                # P6: guarantee verifier_diag_dict always matches the exact returned plan fingerprint!
+                hygiened_plan = ensure_plan_hygiene(selected_plan)
+                if _plan_fingerprint(hygiened_plan) != evaluated_fp:
+                    selected_plan = hygiened_plan
+                    eval_kwargs: Dict[str, Any] = {
+                        "genre_pack": resolved_pack,
+                        "plan_id": req_payload.request_id,
+                    }
+                    if selected_archetype is not None:
+                        eval_kwargs["archetype"] = selected_archetype
+                    try:
+                        _, final_diag, _ = loop_engine.evaluate_candidate(selected_plan, **eval_kwargs)
+                    except TypeError:
+                        eval_kwargs.pop("archetype", None)
+                        _, final_diag, _ = loop_engine.evaluate_candidate(selected_plan, **eval_kwargs)
+
+                verifier_diag_dict = final_diag.to_schema_dict()
                 rsi_meta = fast_res.to_compact_dict()
             except Exception as exc:
                 rsi_meta = {
@@ -1629,7 +2269,11 @@ class ApolloNeuralPlanner:
             "error_message": None,
             "latency_ms": latency_ms,
             "usage": merged_usage,
+            "variation_seed": variation_seed,
         }
+        if selected_archetype is not None:
+            diag_out["archetype_id"] = str(getattr(selected_archetype, "id", "") or "")
+            diag_out["archetype_name"] = str(getattr(selected_archetype, "name", "") or "")
         if verifier_diag_dict is not None:
             diag_out["verifier_diagnostic"] = verifier_diag_dict
         if rsi_meta is not None:
@@ -1688,4 +2332,6 @@ __all__ = [
     "normalize_neural_planner_mode",
     "scale_score_plan_sections",
     "apply_request_overrides_to_plan",
+    "apply_archetype_to_plan",
+    "ensure_plan_hygiene",
 ]

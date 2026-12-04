@@ -36,8 +36,22 @@ except ImportError:  # pragma: no cover
 # Ethiopian custom MIDI program numbers (matching midi_generator.py & audio_renderer.py)
 ETHIOPIAN_PROGRAMS = frozenset({110, 111, 112, 113})
 ETHIOPIAN_TRACK_TOKENS = ("krar", "masenqo", "washint", "begena", "kebero", "atamo")
-PATCH_LEAD_TOKENS = ("talkbox", "talk_box", "whine_lead", "clean_whine_lead", "gfunk_lead", "portamento_lead")
+PATCH_LEAD_TOKENS = (
+    "talkbox",
+    "talk_box",
+    "pfunk_synth_lead",
+    "pfunk_lead",
+    "moog_lead",
+    "whine_lead",
+    "clean_whine_lead",
+    "gfunk_lead",
+    "portamento_lead",
+    "sine_whistle",
+    "smooth_whistle",
+    "whistle_lead",
+)
 PATCH_BASS_TOKENS = ("moog_bass", "moog", "funky_syncopated_bass", "funky_bass", "808", "sub_808", "rolling_808")
+_MONOPHONIC_PATCH_FAMILIES = frozenset({"whine_lead", "pfunk_lead", "moog_lead", "talkbox", "moog_bass", "sub_808"})
 
 
 @dataclass
@@ -74,6 +88,8 @@ class HybridMixProfile:
     bass_lowpass_hz: float = 480.0
     bass_sub_boost_db: float = 0.0
     target_peak: float = 0.88
+    target_lufs: Optional[float] = -13.5
+    true_peak_ceiling_dbtp: float = -1.0
     reverb_wet: float = 0.10  # Subtle genre acoustic space on chords/leads/ethio
     reverb_decay_s: float = 0.65
     sidechain_depth: float = 0.0  # Kick-triggered ducking on chords/pads (e.g., house)
@@ -81,18 +97,24 @@ class HybridMixProfile:
 
 GENRE_HYBRID_PROFILES: Dict[str, HybridMixProfile] = {
     "g_funk": HybridMixProfile(
-        drums_weight=1.42,
-        bass_weight=0.82,
-        chords_weight=0.58,
-        lead_weight=0.48,
-        master_lowpass_hz=9600.0,
+        drums_weight=1.22,
+        bass_weight=0.80,
+        chords_weight=0.48,
+        lead_weight=0.58,
+        drum_highpass_hz=50.0,
         drum_lowpass_hz=9200.0,
-        chords_lowpass_hz=3800.0,
-        lead_lowpass_hz=4000.0,
-        bass_lowpass_hz=420.0,
-        bass_sub_boost_db=2.0,
-        reverb_wet=0.11,
-        reverb_decay_s=0.55,
+        bass_lowpass_hz=380.0,
+        bass_sub_boost_db=1.5,
+        chords_highpass_hz=200.0,
+        chords_lowpass_hz=2800.0,
+        lead_highpass_hz=260.0,
+        lead_lowpass_hz=3600.0,
+        master_lowpass_hz=9400.0,
+        target_lufs=-11.5,
+        true_peak_ceiling_dbtp=-1.0,
+        reverb_wet=0.12,
+        reverb_decay_s=0.60,
+        sidechain_depth=0.16,
     ),
     "boom_bap": HybridMixProfile(
         drums_weight=1.45,
@@ -344,15 +366,37 @@ def classify_midi_tracks(
         progs = tuple(dict.fromkeys(int(m.program) for m in track if m.type == "program_change"))
         is_drums = any(getattr(m, "channel", 0) == 9 for m in notes)
 
-        # Role inference
+        # Role inference (honor explicit "Pad:" / "Keys:" / "Strings:" chord prefixes and brass_stabs BEFORE lead tokens)
+        is_chord_prefix = name_low.startswith(("pad:", "keys:", "strings:"))
+        is_brass_stabs = (
+            "brass_stab" in name_low
+            or "brass_funk" in name_low
+            or (hint is not None and ("brass_stab" in hint or "brass_funk" in hint))
+        )
         if is_drums or "drum" in name_low or "kebero" in name_low or "perc" in name_low:
             role = "drums"
         elif any(t in name_low for t in ETHIOPIAN_TRACK_TOKENS) or any(p in ETHIOPIAN_PROGRAMS for p in progs):
             role = "ethio"
         elif "bass" in name_low or "808" in name_low or any(32 <= p <= 39 for p in progs):
             role = "bass"
+        elif is_chord_prefix or is_brass_stabs:
+            role = "chords"
         elif (
-            any(k in name_low for k in ("lead", "melody", "talkbox", "whine", "sax", "brass", "horn", "flute"))
+            any(
+                k in name_low
+                for k in (
+                    "lead",
+                    "melody",
+                    "talkbox",
+                    "talk_box",
+                    "whine",
+                    "whistle",
+                    "sax",
+                    "brass",
+                    "horn",
+                    "flute",
+                )
+            )
             or any(56 <= p <= 87 for p in progs)
         ):
             role = "lead"
@@ -389,15 +433,25 @@ def classify_midi_tracks(
             else:
                 backend = "procedural"
         elif any(tok in name_low for tok in PATCH_LEAD_TOKENS) or (
-            hint and any(tok in hint for tok in ("whine", "talkbox", "portamento"))
+            hint
+            and any(
+                tok in hint
+                for tok in ("whine", "whistle", "talkbox", "talk_box", "pfunk_lead", "pfunk_synth", "moog_lead", "portamento")
+            )
         ):
             backend = "patch_voice"
-            if "talkbox" in name_low or (hint and "talkbox" in hint):
+            if "talkbox" in name_low or "talk_box" in name_low or (hint and ("talkbox" in hint or "talk_box" in hint)):
                 patch_family = "talkbox"
-            elif "whine" in name_low or (hint and "whine" in hint):
+            elif any(tok in name_low for tok in ("moog_lead", "pfunk_synth_lead", "pfunk_lead")) or (
+                hint and any(tok in hint for tok in ("moog_lead", "pfunk_synth", "pfunk_lead"))
+            ):
+                patch_family = "pfunk_lead"
+            elif any(tok in name_low for tok in ("whine", "whistle")) or (
+                hint and any(tok in hint for tok in ("whine", "whistle"))
+            ):
                 patch_family = "whine_lead"
             else:
-                patch_family = "talkbox" if "talkbox" in name_low else "whine_lead"
+                patch_family = "whine_lead"
         elif any(tok in name_low for tok in PATCH_BASS_TOKENS) or (
             hint and any(tok in hint for tok in ("moog", "funky", "808"))
         ):
@@ -409,9 +463,9 @@ def classify_midi_tracks(
         elif role == "bass" and any(p in (38, 39) for p in progs):
             backend = "patch_voice"
             patch_family = "sub_808" if (genre_key in {"trap", "trap_soul"} and not avoid_808) else "moog_bass"
-        elif role == "lead" and genre_key == "g_funk" and any(80 <= p <= 87 for p in progs):
+        elif role == "lead" and genre_key == "g_funk" and any((p in (73, 78, 79) or 80 <= p <= 87) for p in progs):
             backend = "patch_voice"
-            patch_family = "whine_lead"
+            patch_family = "pfunk_lead" if 87 in progs else "whine_lead"
         elif fluidsynth_available:
             backend = "fluidsynth"
         else:
@@ -541,6 +595,59 @@ def _render_subset_with_fluidsynth(
     return out
 
 
+def _build_continuous_control_curve(
+    points: List[Tuple[int, float]],
+    total_samples: int,
+    sample_rate: int,
+    *,
+    default_value: float = 0.0,
+    max_ramp_gap_s: float = 0.14,
+) -> Optional[np.ndarray]:
+    """Build a per-sample control curve with smooth ramps on dense events and hold across gaps."""
+    if not points or total_samples <= 0:
+        return None
+    # Deduplicate same-sample points keeping the latest event in track order
+    dedup: Dict[int, float] = {}
+    for sample_idx, val in points:
+        idx = max(0, min(total_samples - 1, int(sample_idx)))
+        dedup[idx] = float(val)
+    ordered = sorted(dedup.items(), key=lambda kv: kv[0])
+    if not ordered:
+        return None
+
+    max_gap_samples = max(1, int(max_ramp_gap_s * sample_rate))
+    xs: List[float] = []
+    ys: List[float] = []
+
+    first_x, first_y = ordered[0]
+    if first_x > 0:
+        xs.extend([0.0, float(first_x - 1)])
+        ys.extend([default_value, default_value])
+    xs.append(float(first_x))
+    ys.append(first_y)
+
+    for prev_pair, cur_pair in zip(ordered, ordered[1:]):
+        prev_x, prev_y = prev_pair
+        cur_x, cur_y = cur_pair
+        if cur_x - prev_x > max_gap_samples:
+            # Hold previous value across long inter-note gaps instead of ramping prematurely
+            xs.append(float(cur_x - 1))
+            ys.append(prev_y)
+        xs.append(float(cur_x))
+        ys.append(cur_y)
+
+    last_x, last_y = ordered[-1]
+    if last_x < total_samples - 1:
+        xs.append(float(total_samples - 1))
+        ys.append(last_y)
+
+    return np.interp(
+        np.arange(total_samples, dtype=np.float64),
+        np.asarray(xs, dtype=np.float64),
+        np.asarray(ys, dtype=np.float64),
+    )
+
+
 def _render_track_patch_voice(
     track: mido.MidiTrack,
     tempo_map: Any,
@@ -550,21 +657,34 @@ def _render_track_patch_voice(
     sample_rate: int,
     genre: Optional[str],
 ) -> np.ndarray:
-    """Render a MIDI track using sculpted InstrumentPatchV1 voices with CC11/CC64/pitchwheel."""
+    """Render a MIDI track using sculpted InstrumentPatchV1 voices with CC1/CC11/CC64/pitchwheel."""
     buf = np.zeros(total_samples, dtype=np.float64)
     current_tick = 0
     pending: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
     collected: List[Tuple[int, int, int, float]] = []
+    cc1_points: List[Tuple[int, float]] = []
     cc11_points: List[Tuple[int, float]] = []
     pitch_bends: List[Tuple[int, float]] = []
     pedal_down = False
     pedal_held: List[Tuple[int, int, int, int]] = []  # (start_tick, note, vel, ch)
+    rpn_msb: Optional[int] = None
+    rpn_lsb: Optional[int] = None
+    bend_range_semitones = 2.0
 
     for msg in track:
         current_tick += msg.time
         if msg.type == "control_change":
-            if msg.control == 11:
+            if msg.control == 1:
+                cc1_points.append((tempo_map.tick_to_sample(current_tick, sample_rate), max(0.0, min(1.0, msg.value / 127.0))))
+            elif msg.control == 11:
                 cc11_points.append((tempo_map.tick_to_sample(current_tick, sample_rate), max(0.25, msg.value / 127.0)))
+            elif msg.control == 101:
+                rpn_msb = int(msg.value)
+            elif msg.control == 100:
+                rpn_lsb = int(msg.value)
+            elif msg.control == 6 and rpn_msb == 0 and rpn_lsb == 0:
+                if 1 <= int(msg.value) <= 24:
+                    bend_range_semitones = float(msg.value)
             elif msg.control == 64:
                 was_down = pedal_down
                 pedal_down = msg.value >= 64
@@ -575,8 +695,9 @@ def _render_track_patch_voice(
                         collected.append((st_s, dur_s, note_p, vel_p / 127.0))
                     pedal_held.clear()
         elif msg.type == "pitchwheel":
-            # Standard +/- 2 semitones over +/- 8192
-            pitch_bends.append((tempo_map.tick_to_sample(current_tick, sample_rate), (msg.pitch / 8192.0) * 2.0))
+            pitch_bends.append(
+                (tempo_map.tick_to_sample(current_tick, sample_rate), (msg.pitch / 8192.0) * bend_range_semitones)
+            )
         elif msg.type == "note_on" and msg.velocity > 0:
             ch = getattr(msg, "channel", 0)
             pending.setdefault((ch, msg.note), []).append((current_tick, msg.velocity))
@@ -601,9 +722,21 @@ def _render_track_patch_voice(
             collected.append((st_s, dur_s, note_p, vel_p / 127.0))
 
     collected.sort(key=lambda item: (item[0], item[2]))
+    pb_curve = _build_continuous_control_curve(
+        pitch_bends, total_samples, sample_rate, default_value=0.0, max_ramp_gap_s=0.14
+    )
+    cc1_curve = _build_continuous_control_curve(
+        cc1_points, total_samples, sample_rate, default_value=0.0, max_ramp_gap_s=0.25
+    )
+
     prev_freq: Optional[float] = None
+    prev_start_sample = -1
     prev_end_sample = -1
+    prev_write_end = -1
     patch_name = route.patch_family or route.track_name
+    patch_family_low = str(route.patch_family or "").strip().lower()
+    is_monophonic = patch_family_low in _MONOPHONIC_PATCH_FAMILIES
+    xfade_samples = max(16, int(0.015 * sample_rate))  # 15ms legato voice-steal crossfade
 
     for start_sample, dur_samples, pitch, velocity in collected:
         if start_sample >= total_samples:
@@ -611,15 +744,26 @@ def _render_track_patch_voice(
         freq = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
         duration = dur_samples / float(sample_rate)
 
-        # Check for a pitchwheel slide approach right at note onset
-        bend_start_freq: Optional[float] = None
-        for pb_s, pb_semi in pitch_bends:
-            if abs(pb_s - start_sample) <= int(0.015 * sample_rate) and abs(pb_semi) >= 0.25:
-                bend_start_freq = freq * (2.0 ** (pb_semi / 12.0))
-                break
+        # Slice continuous pitchwheel & CC1 curves across note gate + release tail window
+        est_tail_samples = int(0.18 * sample_rate)
+        slice_end = min(total_samples, start_sample + dur_samples + est_tail_samples)
+        pb_slice: Optional[np.ndarray] = None
+        if pb_curve is not None and slice_end > start_sample:
+            cand = pb_curve[start_sample:slice_end]
+            if float(np.max(np.abs(cand))) >= 0.05:
+                pb_slice = cand
 
-        use_prev = bend_start_freq
-        if use_prev is None and prev_freq is not None and start_sample - prev_end_sample <= int(0.25 * sample_rate):
+        cc1_slice: Optional[np.ndarray] = None
+        if cc1_curve is not None and slice_end > start_sample:
+            cc1_slice = cc1_curve[start_sample:slice_end]
+
+        has_onset_pb = pb_slice is not None and abs(float(pb_slice[0])) >= 0.15
+        use_prev: Optional[float] = None
+        if (
+            not has_onset_pb
+            and prev_freq is not None
+            and start_sample - prev_end_sample <= int(0.25 * sample_rate)
+        ):
             use_prev = prev_freq
 
         note_audio = synthesize_patch_note(
@@ -631,15 +775,35 @@ def _render_track_patch_voice(
             prev_freq=use_prev,
             genre=genre,
             pattern_hint=route.pattern_hint,
+            pitch_bend_semitones=pb_slice,
+            mod_wheel=cc1_slice,
         )
         end_sample = min(total_samples, start_sample + note_audio.size)
-        if end_sample > start_sample:
-            buf[start_sample:end_sample] += note_audio[: end_sample - start_sample]
-        prev_freq = freq
-        prev_end_sample = start_sample + dur_samples
+        write_len = end_sample - start_sample
+        if write_len <= 0:
+            continue
 
-    # Apply smooth interpolated CC11 expression curve across track when present
-    if len(cc11_points) >= 2:
+        # Monophonic legato voice-stealing: 15ms cosine crossfade instead of polyphonic doubling
+        if is_monophonic and prev_write_end > start_sample:
+            if start_sample <= prev_start_sample:
+                buf[start_sample:prev_write_end] = 0.0
+            else:
+                fade_end = min(total_samples, prev_write_end, start_sample + xfade_samples)
+                fade_len = fade_end - start_sample
+                if fade_len > 1:
+                    fade_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_len, dtype=np.float64)))
+                    buf[start_sample:fade_end] *= fade_out
+                if fade_end < prev_write_end:
+                    buf[fade_end:prev_write_end] = 0.0
+
+        buf[start_sample:end_sample] += note_audio[:write_len]
+        prev_freq = freq
+        prev_start_sample = start_sample
+        prev_end_sample = start_sample + dur_samples
+        prev_write_end = max(prev_write_end, end_sample) if not is_monophonic else end_sample
+
+    # Apply smooth interpolated CC11 expression curve across track when present (never duck G-Funk bass punch)
+    if len(cc11_points) >= 2 and not (route.role == "bass" and _normalize_genre_key(genre) == "g_funk"):
         cc11_points.sort(key=lambda item: item[0])
         xs = np.array([p[0] for p in cc11_points], dtype=np.float64)
         ys = np.array([p[1] for p in cc11_points], dtype=np.float64)
@@ -743,6 +907,75 @@ def _apply_drum_sidechain(
     norm_env = np.clip(env / peak, 0.0, 1.0)
     gain = 1.0 - min(0.45, depth) * norm_env
     return target_bus * gain[:, None]
+
+
+def _soft_limit_drum_bus(bus: np.ndarray, ceiling: float) -> np.ndarray:
+    """Transparent C1 soft-knee transient tamer on drum bus before summing.
+
+    Leaves hits below 55% of ceiling untouched while rounding off raw SF2 transient
+    spikes (~2.5-3.0) so drum peaks don't pull the full master mix down by 11-13 dB.
+    """
+    if bus.size == 0 or ceiling <= 1e-4:
+        return bus
+    thr = 0.55 * float(ceiling)
+    headroom = max(1e-5, float(ceiling) - thr)
+    abs_x = np.abs(bus)
+    if float(np.max(abs_x)) <= thr:
+        return bus
+    compressed = thr + headroom * np.tanh((abs_x - thr) / headroom)
+    return np.where(abs_x > thr, np.sign(bus) * compressed, bus)
+
+
+def _master_loudness_and_true_peak(
+    mix: np.ndarray,
+    *,
+    sample_rate: int,
+    target_lufs: Optional[float],
+    ceiling_dbtp: float,
+    fallback_peak: float,
+) -> np.ndarray:
+    """Apply vectorized AutoGainStaging + 4x oversampled TruePeakLimiter."""
+    from .auto_gain_staging import AutoGainStaging, GainStagingParams, LUFSMeter
+    from .true_peak_limiter import TruePeakLimiter, TruePeakLimiterParams
+
+    out = np.asarray(mix, dtype=np.float64)
+    if out.size == 0 or float(np.max(np.abs(out))) < 1e-7:
+        return out
+
+    meter = LUFSMeter(sample_rate)
+    cur_lufs = meter.measure_integrated(out)
+
+    if target_lufs is not None and np.isfinite(cur_lufs) and cur_lufs > -65.0:
+        ags = AutoGainStaging(
+            GainStagingParams(
+                target_lufs=float(target_lufs),
+                target_true_peak=float(ceiling_dbtp),
+                max_gain_db=22.0,
+                min_gain_db=-18.0,
+                use_limiter=True,
+                limiter_release_ms=80.0,
+            ),
+            sample_rate=sample_rate,
+        )
+        out = np.asarray(ags.process(out), dtype=np.float64)
+
+        # Single bounded makeup trim if transient limiting pulled integrated loudness below target
+        post_lufs = meter.measure_integrated(out)
+        if np.isfinite(post_lufs) and post_lufs < float(target_lufs) - 0.8:
+            makeup_db = min(3.5, float(target_lufs) - post_lufs)
+            out = out * (10.0 ** (makeup_db / 20.0))
+    else:
+        # Sub-400ms or near-silent fallback: gentle peak staging
+        peak = float(np.max(np.abs(out)))
+        if peak > 1e-6:
+            out = out * (fallback_peak / peak)
+
+    tpl = TruePeakLimiter(
+        TruePeakLimiterParams(ceiling_dbtp=float(ceiling_dbtp), release_ms=80.0),
+        sample_rate=sample_rate,
+    )
+    out = np.asarray(tpl.process(out), dtype=np.float64)
+    return out
 
 
 def _rms_active(audio: np.ndarray) -> float:
@@ -993,7 +1226,11 @@ def render_hybrid_stems(
             bus_rms = _rms_active(bus)
         if bus_rms > 1e-5:
             target = base_bus_rms * role_weights.get(role, 0.55)
-            staged_buses[role] = bus * (target / bus_rms)
+            scaled_bus = bus * (target / bus_rms)
+            if role == "drums":
+                # Soft-limit raw drum transient spikes before summing to preserve mix headroom
+                scaled_bus = _soft_limit_drum_bus(scaled_bus, ceiling=max(0.36, target * 2.2))
+            staged_buses[role] = scaled_bus
             has_any_audio = True
 
     if not has_any_audio:
@@ -1014,16 +1251,18 @@ def render_hybrid_stems(
     for bus_audio in staged_buses.values():
         mix += bus_audio
 
-    # Master bus hygiene: DC remove, gentle top-end rolloff, soft peak limiting preserving dynamic range
+    # Master bus hygiene: DC remove, gentle top-end rolloff, vectorized LUFS staging & true-peak ceiling
     mix = mix - np.mean(mix, axis=0, keepdims=True)
     mix = _sos_filter(mix, 26.0, sample_rate, btype="high", order=2)
     mix = _sos_filter(mix, profile.master_lowpass_hz, sample_rate, btype="low", order=2)
 
-    # Gentle soft-clip headroom + peak normalize to preserve >= 8 dB dynamic range
-    peak = float(np.max(np.abs(mix)))
-    if peak > 1e-6:
-        mix = mix * (profile.target_peak / peak)
-        mix = np.tanh(mix * 1.08) / np.tanh(1.08) * profile.target_peak
+    mix = _master_loudness_and_true_peak(
+        mix,
+        sample_rate=sample_rate,
+        target_lufs=profile.target_lufs,
+        ceiling_dbtp=profile.true_peak_ceiling_dbtp,
+        fallback_peak=profile.target_peak,
+    )
 
     # 15ms fade-out at end to avoid clicks
     fade_n = min(int(0.015 * sample_rate), total_samples // 4)

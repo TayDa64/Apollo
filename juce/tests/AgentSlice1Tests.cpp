@@ -4114,13 +4114,15 @@ void testSlice7PolishCritiqueAndExportContracts()
     std::cout << "[TEST] Slice 7 polish, critique, targeted repair & export contracts..." << std::endl;
 
     // -------------------------------------------------------------------------
-    // (a) GenreSelector contains "funk" ("Funk") and "g_funk" ("G-Funk (West Coast)")
+    // (a) GenreSelector contains "funk" ("Funk") and unified "g_funk" ("G-Funk")
+    //     without duplicate "west_coast" entry
     // -------------------------------------------------------------------------
     {
         GenreSelector selector;
         const auto available = selector.getAvailableGenres();
         EXPECT(available.contains("funk"));
         EXPECT(available.contains("g_funk"));
+        EXPECT(!available.contains("west_coast"));
 
         selector.setSelectedGenre("funk");
         EXPECT(selector.getSelectedGenreId() == "funk");
@@ -4137,9 +4139,9 @@ void testSlice7PolishCritiqueAndExportContracts()
 
         selector.setSelectedGenre("g_funk");
         EXPECT(selector.getSelectedGenreId() == "g_funk");
-        EXPECT(selector.getSelectedGenreDisplayName() == "G-Funk (West Coast)");
+        EXPECT(selector.getSelectedGenreDisplayName() == "G-Funk");
         if (const auto* tmpl = selector.getSelectedGenre())
-            EXPECT(tmpl->displayName == "G-Funk (West Coast)");
+            EXPECT(tmpl->displayName == "G-Funk");
         else
             EXPECT(false);
     }
@@ -4799,6 +4801,396 @@ void testSlice75CritiqueHighlightsSectionsAndRegenContracts()
         EXPECT(chipLabels.contains("Outro"));
     }
 }
+
+void testSlice8R2GFunkDropdownAndExpressiveMidiForwarding()
+{
+    std::cout << "[TEST] Slice 8 R2: GenreSelector clean 'G-Funk' label (loadDefaults + loadFromJSON) & SF2/AudioEngine pitchwheel + CC forwarding..." << std::endl;
+
+    // -------------------------------------------------------------------------
+    // (a) GenreSelector displays crisp "G-Funk" (NEVER "G-Funk (West Coast)")
+    //     on BOTH loadDefaults() AND loadFromJSON() (flat map + packs array)
+    // -------------------------------------------------------------------------
+    {
+        GenreSelector selector;
+        selector.loadDefaults();
+        selector.setSelectedGenre("g_funk");
+        EXPECT(selector.getSelectedGenreId() == "g_funk");
+        EXPECT(selector.getSelectedGenreDisplayName() == "G-Funk");
+        EXPECT(selector.getSelectedGenreDisplayName() != "G-Funk (West Coast)");
+        if (const auto* tmpl = selector.getSelectedGenre())
+            EXPECT(tmpl->displayName == "G-Funk");
+        else
+            EXPECT(false);
+
+        // Format 1: /genres map JSON from Python backend
+        const juce::String genresMapJson = R"JSON({
+            "genres": {
+                "g_funk": {
+                    "id": "g_funk",
+                    "display_name": "G-Funk",
+                    "family": "hiphop",
+                    "bpm_range": [86, 98],
+                    "default_bpm": 92,
+                    "default_swing": 0.12
+                },
+                "funk": {
+                    "id": "funk",
+                    "display_name": "Funk",
+                    "family": "funk",
+                    "bpm_range": [104, 120],
+                    "default_bpm": 112
+                }
+            }
+        })JSON";
+        selector.loadFromJSON(genresMapJson);
+        selector.setSelectedGenre("g_funk");
+        EXPECT(selector.getSelectedGenreId() == "g_funk");
+        EXPECT(selector.getSelectedGenreDisplayName() == "G-Funk");
+        EXPECT(selector.getSelectedGenreDisplayName() != "G-Funk (West Coast)");
+        if (const auto* tmpl = selector.getSelectedGenre())
+            EXPECT(tmpl->displayName == "G-Funk");
+        else
+            EXPECT(false);
+
+        // Format 2: genre/list_packs array JSON
+        const juce::String listPacksJson = R"JSON({
+            "result": {
+                "packs": [
+                    {
+                        "id": "g_funk",
+                        "display_name": "G-Funk",
+                        "family": "hiphop",
+                        "rhythm": {
+                            "bpm_range": [86, 98],
+                            "default_bpm": 92,
+                            "default_swing": 0.12
+                        }
+                    }
+                ]
+            }
+        })JSON";
+        selector.loadFromJSON(listPacksJson);
+        selector.setSelectedGenre("g_funk");
+        EXPECT(selector.getSelectedGenreId() == "g_funk");
+        EXPECT(selector.getSelectedGenreDisplayName() == "G-Funk");
+        EXPECT(selector.getSelectedGenreDisplayName() != "G-Funk (West Coast)");
+        if (const auto* tmpl = selector.getSelectedGenre())
+            EXPECT(tmpl->displayName == "G-Funk");
+        else
+            EXPECT(false);
+    }
+
+    // -------------------------------------------------------------------------
+    // (b) SF2Instrument lock-free pitchwheel + CC1/CC5/CC11/CC64/CC65 + RPN 0,0
+    // -------------------------------------------------------------------------
+    {
+        mmg::SF2Instrument sf2;
+        sf2.prepareToPlay(44100.0, 512);
+
+        // Neutral defaults
+        EXPECT(sf2.getPitchWheel() == 8192);
+        EXPECT(std::abs(sf2.getPitchRange() - 2.0f) < 0.01f);
+        EXPECT(sf2.getModWheel() == 0);
+        EXPECT(sf2.getExpression() == 127);
+        EXPECT(!sf2.isSustainActive());
+        EXPECT(!sf2.isPortamentoEnabled());
+        EXPECT(sf2.getPortamentoTime() == 0);
+
+        // 14-bit pitchwheel + boundary clamping
+        sf2.setPitchWheel(12288);
+        EXPECT(sf2.getPitchWheel() == 12288);
+        sf2.setPitchWheel(-50);
+        EXPECT(sf2.getPitchWheel() == 0);
+        sf2.setPitchWheel(20000);
+        EXPECT(sf2.getPitchWheel() == 16383);
+        sf2.setPitchWheel(8192);
+        EXPECT(sf2.getPitchWheel() == 8192);
+
+        // Explicit pitch range + RPN 0,0 pitch bend sensitivity
+        sf2.setPitchRange(5.0f);
+        EXPECT(std::abs(sf2.getPitchRange() - 5.0f) < 0.01f);
+        sf2.handleMidiControlChange(101, 0);  // RPN MSB = 0
+        sf2.handleMidiControlChange(100, 0);  // RPN LSB = 0
+        sf2.handleMidiControlChange(6, 2);    // Data Entry MSB = 2 semitones
+        sf2.handleMidiControlChange(38, 50);  // Data Entry LSB = 50 cents -> 2.50 st
+        EXPECT(std::abs(sf2.getPitchRange() - 2.5f) < 0.01f);
+        // RPN Null (127, 127) must prevent subsequent CC6 from altering pitch range
+        sf2.handleMidiControlChange(101, 127);
+        sf2.handleMidiControlChange(100, 127);
+        sf2.handleMidiControlChange(6, 12);
+        EXPECT(std::abs(sf2.getPitchRange() - 2.5f) < 0.01f);
+
+        // Expressive CCs: CC1 Mod/Vibrato, CC5 Portamento Time, CC11 Expression, CC64 Sustain, CC65 Portamento On
+        sf2.handleMidiControlChange(1, 34);
+        sf2.handleMidiControlChange(5, 64);
+        sf2.handleMidiControlChange(11, 104);
+        sf2.handleMidiControlChange(64, 127);
+        sf2.handleMidiControlChange(65, 127);
+        EXPECT(sf2.getModWheel() == 34);
+        EXPECT(sf2.getPortamentoTime() == 64);
+        EXPECT(sf2.getExpression() == 104);
+        EXPECT(sf2.isSustainActive());
+        EXPECT(sf2.isPortamentoEnabled());
+
+        // Safe execution without crash even when no SF2 file is loaded
+        juce::AudioBuffer<float> audioBuf(2, 512);
+        audioBuf.clear();
+        sf2.noteOn(72, 0.85f);
+        sf2.renderNextBlock(audioBuf, 0, 512);
+        sf2.noteOff(72);
+
+        // CC121 Reset All Controllers restores defaults cleanly
+        sf2.handleMidiControlChange(121, 0);
+        EXPECT(sf2.getPitchWheel() == 8192);
+        EXPECT(std::abs(sf2.getPitchRange() - 2.0f) < 0.01f);
+        EXPECT(sf2.getModWheel() == 0);
+        EXPECT(sf2.getExpression() == 127);
+        EXPECT(!sf2.isSustainActive());
+        EXPECT(!sf2.isPortamentoEnabled());
+        EXPECT(sf2.getPortamentoTime() == 0);
+        sf2.allNotesOff();
+    }
+
+    // -------------------------------------------------------------------------
+    // (c) MidiPlayer -> AudioEngine -> Track expressive pitchwheel + CC routing
+    // -------------------------------------------------------------------------
+    {
+        mmg::AudioEngine engine;
+        auto* leadTrack = engine.getTrack(0);
+        EXPECT(leadTrack != nullptr);
+        engine.prepareToPlay(512, 44100.0);
+
+        // Construct an in-memory MIDI sequence with RPN 0,0, pitchwheel glide, CC1/5/11/64/65
+        juce::MidiFile midiFile;
+        midiFile.setTicksPerQuarterNote(480);
+        juce::MidiMessageSequence seq;
+        seq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0); // 120 BPM
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 101, 0), 0.0);
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 100, 0), 0.0);
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 6, 3), 0.0);
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 38, 0), 0.0);
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 11, 104), 0.0);
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 65, 127), 0.0);
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 5, 64), 0.0);
+        seq.addEvent(juce::MidiMessage::pitchWheel(1, 4096), 0.0);
+        seq.addEvent(juce::MidiMessage::noteOn(1, 72, 0.85f), 0.0);
+        seq.addEvent(juce::MidiMessage::pitchWheel(1, 12288), 24.0);
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 1, 34), 24.0);
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 64, 127), 24.0);
+        seq.addEvent(juce::MidiMessage::noteOff(1, 72), 240.0);
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 64, 0), 240.0);
+        seq.updateMatchedPairs();
+        midiFile.addTrack(seq);
+
+        engine.loadMidiData(midiFile);
+        engine.setPreferLiveTracksMix(true);
+        engine.play();
+
+        juce::AudioBuffer<float> mixBuf(2, 512);
+        juce::AudioSourceChannelInfo info(&mixBuf, 0, 512);
+        bool allFinite = true;
+        for (int b = 0; b < 6; ++b)
+        {
+            mixBuf.clear();
+            engine.processAudioBlock(nullptr, 0, info);
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                const float* ptr = mixBuf.getReadPointer(ch);
+                for (int i = 0; i < 512; ++i)
+                {
+                    if (!std::isfinite(ptr[i]))
+                        allFinite = false;
+                }
+            }
+        }
+        EXPECT(allFinite);
+
+        // Verify MidiPlayer forwarded expressive events all the way into Track 0
+        EXPECT(leadTrack->getLastPitchWheel() == 12288);
+        EXPECT(leadTrack->getLastModWheel() == 34);
+        EXPECT(leadTrack->getLastExpression() == 104);
+        EXPECT(leadTrack->isSustainActive());
+        EXPECT(leadTrack->isPortamentoEnabled());
+        EXPECT(leadTrack->getLastPortamentoTime() == 64);
+        EXPECT(std::abs(leadTrack->getPitchRangeSemitones() - 3.0f) < 0.01f);
+
+        // Direct MidiPlayerListener interface dispatch also works lock-free without crash
+        auto& midiSink = static_cast<mmg::MidiPlayerListener&>(engine);
+        midiSink.midiPitchWheel(0, 10240, 64);
+        midiSink.midiControlChange(0, 1, 48, 64);
+        midiSink.midiControlChange(0, 64, 0, 128);
+        EXPECT(leadTrack->getLastPitchWheel() == 10240);
+        EXPECT(leadTrack->getLastModWheel() == 48);
+        EXPECT(!leadTrack->isSustainActive());
+
+        mixBuf.clear();
+        engine.processAudioBlock(nullptr, 0, info);
+        engine.stop();
+    }
+}
+
+void testSlice8R3DynamicCritiquePadChipAndStrictHighlight()
+{
+    std::cout << "[TEST] Slice 8 R3: Dynamic Critique track chips (Pad) & strict ArrangementView highlight isolation..." << std::endl;
+
+    // -------------------------------------------------------------------------
+    // (a) PromptPanel::extractTrackRolesFromTrackNames extracts Pad / Strings / Brass
+    //     from both "Instrument (Role)" and "Role: instrument" naming conventions
+    // -------------------------------------------------------------------------
+    {
+        const auto parenRoles = PromptPanel::extractTrackRolesFromTrackNames({
+            "G-Funk Kit (Drums)",
+            "Moog Bass (Bass)",
+            "Clavinet (Keys)",
+            "Whine Lead (Lead)",
+            "Brass Stabs (Pad)"
+        });
+        EXPECT(parenRoles.size() == 5);
+        EXPECT(parenRoles.contains("Drums"));
+        EXPECT(parenRoles.contains("Bass"));
+        EXPECT(parenRoles.contains("Keys"));
+        EXPECT(parenRoles.contains("Lead"));
+        EXPECT(parenRoles.contains("Pad"));
+
+        const auto colonRoles = PromptPanel::extractTrackRolesFromTrackNames({
+            "Drums: g_funk_kit",
+            "Bass: moog_bass",
+            "Keys: clavinet",
+            "Lead: whine_lead",
+            "Pad: brass_stabs",
+            "Strings: warm_strings"
+        });
+        EXPECT(colonRoles.contains("Pad"));
+        EXPECT(colonRoles.contains("Strings"));
+        EXPECT(colonRoles.contains("Keys"));
+        EXPECT(colonRoles.contains("Lead"));
+    }
+
+    // -------------------------------------------------------------------------
+    // (b) Dynamic Critique track chips default to Drums/Bass/Keys/Lead, then
+    //     expose Pad dynamically when synced from ProjectState or setSongTracksForCritique,
+    //     and highlighting "Pad" paints ONLY inside "Brass Stabs (Pad)" with ZERO bleed!
+    // -------------------------------------------------------------------------
+    {
+        AppState appState;
+        PromptPanel panel(appState);
+        panel.setSize(380, 620);
+
+        panel.appendRegenerationNoticeCard("Generation Complete", "G-Funk beat ready.", true);
+        const auto defaultTrackChips = panel.getLastCardCritiqueTrackChipLabels();
+        EXPECT(defaultTrackChips.size() == 4);
+        EXPECT(defaultTrackChips.contains("Drums"));
+        EXPECT(defaultTrackChips.contains("Bass"));
+        EXPECT(defaultTrackChips.contains("Keys"));
+        EXPECT(defaultTrackChips.contains("Lead"));
+        EXPECT(!defaultTrackChips.contains("Pad"));
+
+        // Populate ProjectState mixer with 5 G-Funk tracks including "Brass Stabs (Pad)"
+        auto& ps = appState.getProjectState();
+        auto mixer = ps.getMixerNode();
+        mixer.removeAllChildren(nullptr);
+
+        const juce::StringArray songTracks = {
+            "G-Funk Kit (Drums)",
+            "Moog Bass (Bass)",
+            "Clavinet (Keys)",
+            "Whine Lead (Lead)",
+            "Brass Stabs (Pad)"
+        };
+        for (int i = 0; i < songTracks.size(); ++i)
+        {
+            juce::ValueTree tr(Project::IDs::TRACK);
+            tr.setProperty(Project::IDs::index, i, nullptr);
+            tr.setProperty(Project::IDs::name, songTracks[i], nullptr);
+            tr.setProperty(Project::IDs::trackType, "midi", nullptr);
+            tr.setProperty(Project::IDs::volume, 0.8f, nullptr);
+            tr.setProperty(Project::IDs::pan, 0.0f, nullptr);
+            tr.setProperty(Project::IDs::mute, false, nullptr);
+            tr.setProperty(Project::IDs::solo, false, nullptr);
+            mixer.addChild(tr, -1, nullptr);
+        }
+
+        // Sync Critique tracks from ProjectState -> "Pad" chip appears dynamically on existing card!
+        panel.syncSongTracksForCritiqueFromProjectState();
+        const auto dynamicTrackChips = panel.getLastCardCritiqueTrackChipLabels();
+        EXPECT(dynamicTrackChips.size() == 5);
+        EXPECT(dynamicTrackChips.contains("Drums"));
+        EXPECT(dynamicTrackChips.contains("Bass"));
+        EXPECT(dynamicTrackChips.contains("Keys"));
+        EXPECT(dynamicTrackChips.contains("Lead"));
+        EXPECT(dynamicTrackChips.contains("Pad"));
+
+        // Toggling the dynamic "Pad" chip emits trackRoles = { "Pad" } into callback
+        juce::StringArray receivedTracks;
+        panel.onHighlightedSectionsChanged = [&receivedTracks](
+            const juce::StringArray&,
+            const std::vector<std::pair<int, int>>&,
+            const juce::StringArray& tracks)
+        {
+            receivedTracks = tracks;
+        };
+        panel.setLastCardCritiqueExpanded(true);
+        panel.toggleLastCardCritiqueTrackForTesting("Pad");
+        EXPECT(receivedTracks.size() == 1);
+        EXPECT(receivedTracks.contains("Pad"));
+
+        // Wire into VisualizationPanel -> ArrangementView highlights ONLY "Brass Stabs (Pad)"!
+        mmg::AudioEngine engine;
+        VisualizationPanel viz(appState, engine);
+        viz.setSize(960, 760);
+
+        const auto drumsRect = viz.getTrackLaneScreenBounds(0);
+        const auto bassRect  = viz.getTrackLaneScreenBounds(1);
+        const auto keysRect  = viz.getTrackLaneScreenBounds(2);
+        const auto leadRect  = viz.getTrackLaneScreenBounds(3);
+        const auto padRect   = viz.getTrackLaneScreenBounds(4);
+        EXPECT(padRect.getHeight() > 0);
+        EXPECT(keysRect.getHeight() > 0);
+        EXPECT(leadRect.getHeight() > 0);
+
+        viz.setHighlightedSections({ "Intro" }, { { 1, 4 } }, receivedTracks);
+        const auto padIndices = viz.getHighlightedTrackIndices();
+        EXPECT(padIndices.size() == 1);
+        EXPECT(padIndices[0] == 4);
+
+        const auto padPaintedRects = viz.getPaintedHighlightRects();
+        EXPECT(!padPaintedRects.empty());
+        for (const auto& r : padPaintedRects)
+        {
+            EXPECT(r.getY() >= (float)padRect.getY() - 1.0f);
+            EXPECT(r.getBottom() <= (float)padRect.getBottom() + 1.0f);
+            EXPECT(!r.intersects(drumsRect.toFloat()));
+            EXPECT(!r.intersects(bassRect.toFloat()));
+            EXPECT(!r.intersects(keysRect.toFloat()));
+            EXPECT(!r.intersects(leadRect.toFloat()));
+        }
+
+        // Track-only "Pad" selection (no section chip) also paints strictly inside "Brass Stabs (Pad)"
+        viz.setHighlightedSections({}, {}, { "Pad" });
+        const auto padTrackOnlyRects = viz.getPaintedHighlightRects();
+        EXPECT(!padTrackOnlyRects.empty());
+        for (const auto& r : padTrackOnlyRects)
+        {
+            EXPECT(r.getY() >= (float)padRect.getY() - 1.0f);
+            EXPECT(r.getBottom() <= (float)padRect.getBottom() + 1.0f);
+            EXPECT(!r.intersects(drumsRect.toFloat()));
+            EXPECT(!r.intersects(bassRect.toFloat()));
+            EXPECT(!r.intersects(keysRect.toFloat()));
+            EXPECT(!r.intersects(leadRect.toFloat()));
+        }
+
+        // Selecting "Keys" must NOT bleed onto "Brass Stabs (Pad)", and "Lead" must NOT bleed onto "Brass Stabs (Pad)"
+        viz.setHighlightedSections({ "Intro" }, { { 1, 4 } }, { "Keys" });
+        const auto keysIndices = viz.getHighlightedTrackIndices();
+        EXPECT(keysIndices.size() == 1);
+        EXPECT(keysIndices[0] == 2);
+
+        viz.setHighlightedSections({ "Intro" }, { { 1, 4 } }, { "Lead" });
+        const auto leadIndices = viz.getHighlightedTrackIndices();
+        EXPECT(leadIndices.size() == 1);
+        EXPECT(leadIndices[0] == 3);
+    }
+}
 } // namespace
 
 int main()
@@ -4855,6 +5247,10 @@ int main()
     testSlice7Round2PolishContracts();
     resetStore();
     testSlice75CritiqueHighlightsSectionsAndRegenContracts();
+    resetStore();
+    testSlice8R2GFunkDropdownAndExpressiveMidiForwarding();
+    resetStore();
+    testSlice8R3DynamicCritiquePadChipAndStrictHighlight();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

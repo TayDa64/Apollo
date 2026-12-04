@@ -41,12 +41,23 @@ from .instrument_ranges import (
     get_timpani_pitches,
     note_name_to_midi,
 )
+from .instrument_roles import (
+    INSTRUMENT_TO_ROLE,
+    MANDATORY_EQUIVALENTS,
+    effective_mandatory_slots,
+    find_unsatisfied_mandatory,
+    normalize_track_role,
+    resolve_plan_archetype,
+    track_active_in_section,
+)
 from .midi_features import (
     NOTE_NAME_TO_PC,
     CriticFeatures,
     MidiMirFeatures,
+    classify_track_role,
     compute_4bar_repeat_rate,
     compute_batch_novelty_penalty,
+    compute_breathing_space_metrics,
     compute_empty_bar_ratio,
     compute_groove_pattern_similarity,
     compute_per_track_empty_bar_ratio,
@@ -116,6 +127,8 @@ __all__ = [
     "NOTE_NAME_TO_PC",
     "CriticFeatures",
     "MidiMirFeatures",
+    "classify_track_role",
+    "compute_breathing_space_metrics",
     "note_name_to_pitch_class",
     "score_triangular_band",
     "compute_scale_consistency",
@@ -139,6 +152,14 @@ __all__ = [
     "extract_mir_features_from_midi",
     "extract_note_events_from_midi",
     "extract_note_tuples_from_midi",
+    # Instrument roles SSOT
+    "MANDATORY_EQUIVALENTS",
+    "INSTRUMENT_TO_ROLE",
+    "normalize_track_role",
+    "resolve_plan_archetype",
+    "effective_mandatory_slots",
+    "find_unsatisfied_mandatory",
+    "track_active_in_section",
     # Instrument ranges
     "InstrumentRange",
     "INSTRUMENT_RANGES",

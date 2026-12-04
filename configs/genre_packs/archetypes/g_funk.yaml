@@ -1,0 +1,233 @@
+schema_version: genre_archetype_v1
+genre_id: g_funk
+archetypes:
+  - id: chronic_moog_whine
+    name: Chronic Moog Whine
+    genre_id: g_funk
+    description: >-
+      92 BPM G/C Dorian West Coast classic with 56% laid-back West Coast swing, punchy kick
+      plus layered snare/clap and offbeat 808 cowbell, deep bouncy Moog sub/square bass,
+      warm Rhodes m9/maj7 chords, and high-octave long-portamento whine lead with generous negative space.
+    bpm_range: [88, 96]
+    default_bpm: 92
+    swing_range: [0.10, 0.14]
+    default_swing: 0.12
+    preferred_keys: ["G", "C"]
+    primary_scale: dorian
+    role_instruments:
+      drums: g_funk_kit
+      bass: moog_bass
+      keys: rhodes
+      lead: whine_lead
+    pattern_hints:
+      drums: boom_clap_pocket
+      bass: bouncy_moog_funk_bass
+      keys: rhodes_extended_pads
+      lead: portamento_whine_lead
+    drum_accents:
+      cowbell_808: true
+      rimshot: false
+      clap_layer: true
+      hihat_16th_velocity: sculpted
+      swing_pct: 56
+    melody_motif_family: portamento_whine
+    max_lead_tracks: 1
+    section_activation:
+      drums: ["intro", "verse", "pre_chorus", "chorus", "bridge", "solo", "outro"]
+      bass: ["verse", "pre_chorus", "chorus", "bridge", "solo", "outro"]
+      keys: ["intro", "verse", "pre_chorus", "chorus", "bridge", "solo", "outro"]
+      lead: ["verse", "pre_chorus", "chorus", "bridge", "solo"]
+    section_cycles:
+      intro: [["i7", "i7", "IV7", "i7"]]
+      verse: [["i7", "IV7", "i7", "bVIImaj7"], ["i9", "IV7", "i7", "v7"]]
+      pre_chorus: [["ii7", "IV7", "bVIImaj7", "v7"]]
+      chorus: [["i9", "IV9", "bVIImaj7", "v7"], ["bVIImaj7", "IV7", "i9", "ii7"]]
+      bridge: [["bIIImaj7", "IV7", "ii7", "V7"]]
+      solo: [["i9", "IV7", "bVIImaj7", "v7"]]
+      outro: [["IV7", "v7", "i9", "i9"]]
+    prompt_keywords:
+      - chronic
+      - moog
+      - whine
+      - portamento
+      - dre
+      - dr dre
+      - rhodes
+
+  - id: pfunk_talkbox_bounce
+    name: P-Funk Synth Bounce
+    genre_id: g_funk
+    description: >-
+      96 BPM C/F Dorian P-Funk bounce with 55% laid-back West Coast swing, Parliament Clavinet
+      offbeat skank plus chorus-gated funky wah rhythm guitar, rubbery octave-sliding synth bass,
+      crisp clap-layered snare with velocity-sculpted 16th hi-hats, and punchy non-vocal analog
+      P-Funk Moog synth lead.
+    bpm_range: [92, 98]
+    default_bpm: 96
+    swing_range: [0.10, 0.13]
+    default_swing: 0.10
+    preferred_keys: ["C", "F"]
+    primary_scale: dorian
+    role_instruments:
+      drums: g_funk_kit
+      bass: synth_bass
+      keys: clavinet
+      guitar: wah_guitar
+      lead: moog_lead
+    pattern_hints:
+      drums: clap_16th_bounce
+      bass: rubbery_octave_bass
+      keys: pfunk_skank
+      guitar: wah_funk_guitar
+      lead: pfunk_synth_lead
+    drum_accents:
+      cowbell_808: false
+      rimshot: false
+      clap_layer: true
+      hihat_16th_velocity: sculpted
+      swing_pct: 55
+    melody_motif_family: pfunk_synth_lead
+    max_lead_tracks: 1
+    section_activation:
+      drums: ["intro", "verse", "pre_chorus", "chorus", "bridge", "solo", "outro"]
+      bass: ["intro", "verse", "pre_chorus", "chorus", "bridge", "solo", "outro"]
+      keys: ["intro", "verse", "pre_chorus", "chorus", "bridge", "solo", "outro"]
+      guitar: ["chorus", "solo"]
+      lead: ["verse", "pre_chorus", "chorus", "bridge", "solo"]
+    section_cycles:
+      intro: [["i7", "bVII7", "i7", "IV7"]]
+      verse: [["i7", "bVII7", "IV7", "i7"], ["i9", "iv7", "bVII7", "IV7"]]
+      pre_chorus: [["iv7", "bVImaj7", "bVII7", "V7"]]
+      chorus: [["i9", "IV7", "bVImaj7", "V7"], ["i7", "bVII7", "bVImaj7", "V7"]]
+      bridge: [["bVImaj7", "bVII7", "iv9", "V7"]]
+      solo: [["i9", "IV7", "i9", "bVII7"]]
+      outro: [["i9", "IV7", "bVII7", "i9"]]
+    prompt_keywords:
+      - talkbox
+      - talk box
+      - talk_box
+      - clavinet
+      - clav
+      - wah
+      - pfunk
+      - p-funk
+      - parliament
+      - zapp
+      - roger
+      - bounce
+
+  - id: smooth_whistle_cruiser
+    name: Smooth Whistle Cruiser
+    genre_id: g_funk
+    description: >-
+      89 BPM F/Bb Dorian laid-back cruiser with 58% lazy West Coast swing, lush Wurlitzer/Rhodes
+      extended maj7/m9/11 chords, smooth walking synth bass, syncopated rimshot and 808
+      cowbell pocket with ghost 16th hi-hats, and floating high sine-whistle chorus melody over sparse verse space.
+    bpm_range: [86, 93]
+    default_bpm: 89
+    swing_range: [0.13, 0.16]
+    default_swing: 0.16
+    preferred_keys: ["F", "Bb"]
+    primary_scale: dorian
+    role_instruments:
+      drums: g_funk_kit
+      bass: synth_bass
+      keys: wurlitzer
+      lead: sine_whistle
+    pattern_hints:
+      drums: rimshot_cowbell_pocket
+      bass: walking_moog_bass
+      keys: rhodes_extended_pads
+      lead: smooth_whistle_lead
+    drum_accents:
+      cowbell_808: true
+      rimshot: true
+      clap_layer: false
+      hihat_16th_velocity: laid_back
+      swing_pct: 58
+    melody_motif_family: smooth_sine_whistle
+    max_lead_tracks: 1
+    section_activation:
+      drums: ["intro", "verse", "pre_chorus", "chorus", "bridge", "solo", "outro"]
+      bass: ["verse", "pre_chorus", "chorus", "bridge", "solo", "outro"]
+      keys: ["intro", "verse", "pre_chorus", "chorus", "bridge", "solo", "outro"]
+      lead: ["verse", "pre_chorus", "chorus", "bridge", "solo"]
+    section_cycles:
+      intro: [["i9", "iv9", "i9", "bVIImaj7"]]
+      verse: [["i9", "iv9", "bVIImaj7", "IV7"], ["i11", "IV7", "i9", "bVII7"]]
+      pre_chorus: [["bVImaj7", "bVII7", "iv9", "V7"]]
+      chorus: [["bVImaj7", "bVII7", "i9", "iv9"], ["i9", "bIIImaj7", "bVImaj7", "V7"]]
+      bridge: [["bIIImaj7", "iv9", "bVImaj7", "V7"]]
+      solo: [["i9", "bVImaj7", "iv9", "bVII7"]]
+      outro: [["bVImaj7", "iv9", "i9", "i9"]]
+    prompt_keywords:
+      - whistle
+      - flute
+      - smooth
+      - cruiser
+      - cruise
+      - wurlitzer
+      - wurli
+      - lazy
+      - sunset
+      - rimshot
+      - warren g
+
+  - id: dogg_pound_pocket
+    name: Dogg Pound Pocket
+    genre_id: g_funk
+    description: >-
+      94 BPM A/D Dorian stripped-back verse pocket (kick, snare, 808 cowbell, heavy funk
+      bassline) opening into chorus-gated punchy brass stabs, clavinet skank, and high whine
+      call-and-response choruses with 55% laid-back West Coast swing.
+    bpm_range: [90, 98]
+    default_bpm: 94
+    swing_range: [0.10, 0.13]
+    default_swing: 0.11
+    preferred_keys: ["A", "D"]
+    primary_scale: dorian
+    role_instruments:
+      drums: g_funk_kit
+      bass: moog_bass
+      keys: clavinet
+      brass: brass_stabs
+      lead: whine_lead
+    pattern_hints:
+      drums: cowbell_pocket_kit
+      bass: bouncy_moog_funk_bass
+      keys: pfunk_skank
+      brass: brass_funk_stabs
+      lead: brass_whine_call_response
+    drum_accents:
+      cowbell_808: true
+      rimshot: true
+      clap_layer: true
+      hihat_16th_velocity: sculpted
+      swing_pct: 55
+    melody_motif_family: brass_whine_call_response
+    max_lead_tracks: 1
+    section_activation:
+      drums: ["intro", "verse", "pre_chorus", "chorus", "bridge", "solo", "outro"]
+      bass: ["intro", "verse", "pre_chorus", "chorus", "bridge", "solo", "outro"]
+      keys: ["verse", "pre_chorus", "chorus", "bridge", "solo", "outro"]
+      brass: ["chorus", "solo"]
+      lead: ["verse", "pre_chorus", "chorus", "bridge", "solo"]
+    section_cycles:
+      intro: [["i7", "i7", "bVII7", "i7"]]
+      verse: [["i7", "i7", "IV7", "bVII7"], ["i7", "v7", "iv7", "V7"]]
+      pre_chorus: [["bVImaj7", "IV7", "bVII7", "V7"]]
+      chorus: [["i9", "IV7", "bVII7", "V7"], ["bVImaj7", "IV7", "bVII7", "i9"]]
+      bridge: [["iv7", "bVImaj7", "bVII7", "V7"]]
+      solo: [["i9", "IV7", "bVII7", "V7"]]
+      outro: [["i7", "IV7", "bVII7", "i9"]]
+    prompt_keywords:
+      - brass
+      - horns
+      - stabs
+      - dogg
+      - dogg pound
+      - snoop
+      - call and response
+      - cowbell
+      - pocket
+      - stripped

@@ -672,32 +672,64 @@ def _begena_patch() -> InstrumentPatch:
 def _talkbox_patch() -> InstrumentPatch:
     return _make_patch(
         patch_id="apollo.talkbox.track.v1",
-        display_name="Talkbox - Formant Portamento Lead",
+        display_name="P-Funk Analog Lead - Warm Portamento Synth",
         track_role="lead",
         family="talkbox",
         synthesis_voice=_make_voice(
             [
-                OscillatorSpec(algorithm="saw", level=0.72),
-                OscillatorSpec(algorithm="pulse", level=0.28, duty_cycle=0.35),
+                OscillatorSpec(algorithm="saw", level=0.62),
+                OscillatorSpec(algorithm="triangle", level=0.38, detune_cents=6.0),
             ],
-            amp_envelope=EnvelopeSpec(attack_ms=18.0, decay_ms=120.0, sustain_level=0.78, release_ms=140.0),
-            filter=FilterSpec(mode="bandpass", cutoff_hz=1100.0, resonance=0.45, drive=0.12),
-            filter_envelope=EnvelopeSpec(attack_ms=35.0, decay_ms=260.0, sustain_level=0.55, release_ms=160.0, amount=850.0),
-            lfos=[LfoSpec(target="pitch", shape="sine", rate_hz=5.2, depth=0.015)],
-            velocity_map=VelocityMap(amp=1.0, cutoff_delta_hz=450.0, transient_level=0.1, noise_level=0.05),
-            saturation=SaturationSpec(model="tanh", drive=0.16, mix=0.28),
+            amp_envelope=EnvelopeSpec(attack_ms=14.0, decay_ms=110.0, sustain_level=0.80, release_ms=140.0),
+            filter=FilterSpec(mode="lowpass", cutoff_hz=1400.0, resonance=0.18, drive=0.08),
+            filter_envelope=EnvelopeSpec(attack_ms=35.0, decay_ms=240.0, sustain_level=0.55, release_ms=150.0, amount=1200.0),
+            lfos=[LfoSpec(target="pitch", shape="sine", rate_hz=5.2, depth=0.0065)],
+            velocity_map=VelocityMap(amp=1.0, cutoff_delta_hz=500.0, transient_level=0.05, noise_level=0.0),
+            saturation=SaturationSpec(model="tanh", drive=0.12, mix=0.20),
         ),
-        gm_program=85,
+        gm_program=87,
         category_preferences=["synth", "lead"],
-        instrument_id_hints=["talkbox", "synth_lead"],
-        sample_search_tags=["talkbox", "g_funk", "west_coast", "lead"],
-        brightness=0.52,
-        warmth=0.68,
+        instrument_id_hints=["pfunk_lead", "moog_lead", "talkbox", "synth_lead"],
+        sample_search_tags=["pfunk", "moog", "g_funk", "west_coast", "lead"],
+        brightness=0.50,
+        warmth=0.74,
         punch=0.45,
         richness=0.76,
-        noise_level=0.03,
+        noise_level=0.0,
         genre_tags=["g_funk", "funk", "rnb"],
-        notes=["Formant-sculpted portamento talkbox lead for G-Funk and funk."],
+        notes=["Warm non-vocal detuned saw+triangle analog lead for G-Funk and P-Funk (GM 87 Bass & Lead)."],
+    )
+
+
+def _pfunk_lead_patch() -> InstrumentPatch:
+    return _make_patch(
+        patch_id="apollo.pfunk_lead.track.v1",
+        display_name="P-Funk Moog Lead - Detuned Saw Triangle",
+        track_role="lead",
+        family="pfunk_lead",
+        synthesis_voice=_make_voice(
+            [
+                OscillatorSpec(algorithm="saw", level=0.62),
+                OscillatorSpec(algorithm="triangle", level=0.38, detune_cents=6.0),
+            ],
+            amp_envelope=EnvelopeSpec(attack_ms=14.0, decay_ms=110.0, sustain_level=0.80, release_ms=140.0),
+            filter=FilterSpec(mode="lowpass", cutoff_hz=1400.0, resonance=0.18, drive=0.08),
+            filter_envelope=EnvelopeSpec(attack_ms=35.0, decay_ms=240.0, sustain_level=0.55, release_ms=150.0, amount=1200.0),
+            lfos=[LfoSpec(target="pitch", shape="sine", rate_hz=5.2, depth=0.0065)],
+            velocity_map=VelocityMap(amp=1.0, cutoff_delta_hz=500.0, transient_level=0.05, noise_level=0.0),
+            saturation=SaturationSpec(model="tanh", drive=0.12, mix=0.20),
+        ),
+        gm_program=87,
+        category_preferences=["synth", "lead"],
+        instrument_id_hints=["pfunk_lead", "pfunk_synth_lead", "moog_lead", "synth_lead"],
+        sample_search_tags=["pfunk", "moog", "analog", "g_funk", "west_coast", "lead"],
+        brightness=0.50,
+        warmth=0.74,
+        punch=0.45,
+        richness=0.76,
+        noise_level=0.0,
+        genre_tags=["g_funk", "funk", "west_coast"],
+        notes=["Non-vocal detuned band-limited saw + triangle analog lead with dynamic 2nd-order LPF (GM 87)."],
     )
 
 
@@ -712,15 +744,15 @@ def _whine_lead_patch() -> InstrumentPatch:
                 OscillatorSpec(algorithm="sine", level=0.84),
                 OscillatorSpec(algorithm="triangle", level=0.16, detune_cents=4.0),
             ],
-            amp_envelope=EnvelopeSpec(attack_ms=14.0, decay_ms=110.0, sustain_level=0.82, release_ms=160.0),
+            amp_envelope=EnvelopeSpec(attack_ms=14.0, decay_ms=110.0, sustain_level=0.82, release_ms=150.0),
             filter=FilterSpec(mode="lowpass", cutoff_hz=3200.0, resonance=0.12, drive=0.04),
-            lfos=[LfoSpec(target="pitch", shape="sine", rate_hz=5.6, depth=0.012)],
+            lfos=[LfoSpec(target="pitch", shape="sine", rate_hz=5.3, depth=0.0065)],
             velocity_map=VelocityMap(amp=0.95, cutoff_delta_hz=500.0, transient_level=0.0, noise_level=0.0),
             saturation=SaturationSpec(model="tape", drive=0.06, mix=0.14),
         ),
         gm_program=80,
         category_preferences=["synth", "lead"],
-        instrument_id_hints=["whine_lead", "synth_lead"],
+        instrument_id_hints=["whine_lead", "sine_whistle", "synth_lead"],
         sample_search_tags=["g_funk", "whine", "sine", "portamento", "lead"],
         brightness=0.55,
         warmth=0.62,
@@ -874,6 +906,7 @@ _PATCH_BUILDERS = {
     "washint": _washint_patch,
     "begena": _begena_patch,
     "talkbox": _talkbox_patch,
+    "pfunk_lead": _pfunk_lead_patch,
     "whine_lead": _whine_lead_patch,
     "moog_bass": _moog_bass_patch,
     "rhodes": _rhodes_patch,
@@ -965,8 +998,18 @@ _ALIAS_GROUPS = {
     "masenqo": ["masenqo"],
     "washint": ["washint"],
     "begena": ["begena"],
-    "talkbox": ["talkbox", "talk_box", "talk box", "vocoder_lead", "smooth_portamento_lead"],
-    "whine_lead": ["whine_lead", "clean_whine_lead", "gfunk_lead", "g_funk_lead", "portamento_whine"],
+    "talkbox": ["talkbox", "talk_box", "talk box", "talkbox_lead", "vocoder_lead", "smooth_portamento_lead"],
+    "pfunk_lead": ["pfunk_lead", "pfunk_synth_lead", "moog_lead", "p_funk_lead", "west_coast_lead"],
+    "whine_lead": [
+        "whine_lead",
+        "clean_whine_lead",
+        "gfunk_lead",
+        "g_funk_lead",
+        "portamento_whine",
+        "sine_whistle",
+        "smooth_whistle",
+        "whistle_lead",
+    ],
     "moog_bass": ["moog_bass", "moog", "funky_bass", "funky_syncopated_bass", "analog_bass", "house_bass"],
     "sub_808": ["808", "sub_808", "808_bass", "808_sub", "rolling_808"],
 }
@@ -1147,9 +1190,11 @@ def get_instrument_patch(
     hint_token = _normalize_token(pattern_hint or "")
     family: Optional[str] = None
     if hint_token:
-        if "whine" in hint_token:
+        if "whine" in hint_token or "whistle" in hint_token:
             family = "whine_lead"
-        elif "talkbox" in hint_token:
+        elif "pfunk_lead" in hint_token or "pfunk_synth" in hint_token or "moog_lead" in hint_token:
+            family = "pfunk_lead"
+        elif "talkbox" in hint_token or "talk_box" in hint_token:
             family = "talkbox"
         elif "808" in hint_token:
             family = "sub_808"
