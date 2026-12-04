@@ -124,6 +124,10 @@ target_sources(MultimodalMusicGen PRIVATE
     # Audio Engine
     Source/Audio/AudioEngine.cpp
     Source/Audio/AudioEngine.h
+    Source/Audio/ApolloAnalogSynth.cpp
+    Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/InstrumentCatalog.cpp
+    Source/Audio/InstrumentCatalog.h
     Source/Audio/AudioTrackEngine.cpp
     Source/Audio/AudioTrackEngine.h
     Source/Audio/IndependentAudioInput.cpp
@@ -568,6 +572,10 @@ target_sources(ApolloMpcSlice2BTests PRIVATE
     tests/MpcSlice2BTests.cpp
     Source/Audio/AudioEngine.cpp
     Source/Audio/AudioEngine.h
+    Source/Audio/ApolloAnalogSynth.cpp
+    Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/InstrumentCatalog.cpp
+    Source/Audio/InstrumentCatalog.h
     Source/Audio/AudioTrackEngine.cpp
     Source/Audio/AudioTrackEngine.h
     Source/Audio/IndependentAudioInput.cpp
@@ -657,6 +665,10 @@ target_sources(ApolloAudioTrackTests PRIVATE
     Source/Audio/IndependentAudioInput.h
     Source/Audio/AudioEngine.cpp
     Source/Audio/AudioEngine.h
+    Source/Audio/ApolloAnalogSynth.cpp
+    Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/InstrumentCatalog.cpp
+    Source/Audio/InstrumentCatalog.h
     Source/Audio/MidiPlayer.cpp
     Source/Audio/MidiPlayer.h
     Source/Audio/SimpleSynthVoice.h
@@ -747,6 +759,10 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/Project/DawToolExecutor.h
     Source/Audio/AudioEngine.cpp
     Source/Audio/AudioEngine.h
+    Source/Audio/ApolloAnalogSynth.cpp
+    Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/InstrumentCatalog.cpp
+    Source/Audio/InstrumentCatalog.h
     Source/Audio/AudioTrackEngine.cpp
     Source/Audio/AudioTrackEngine.h
     Source/Audio/IndependentAudioInput.cpp
@@ -796,6 +812,8 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/UI/Agent/AgentSettingsDialog.h
     Source/UI/Browser/StudioBrowserComponent.cpp
     Source/UI/Browser/StudioBrowserComponent.h
+    Source/UI/ExpansionBrowserPanel.cpp
+    Source/UI/ExpansionBrowserPanel.h
     Source/UI/GenreSelector.cpp
     Source/UI/GenreSelector.h
     Source/UI/PromptHistoryManager.cpp
@@ -849,6 +867,7 @@ target_link_libraries(ApolloAgentSlice1Tests PRIVATE
     juce::juce_dsp
     juce::juce_graphics
     juce::juce_gui_basics
+    juce::juce_gui_extra
     juce::juce_osc
     PUBLIC
     juce::juce_recommended_config_flags

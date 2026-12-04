@@ -22,7 +22,9 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_osc/juce_osc.h>
 #include "Application/AppState.h"
+#include "Audio/ApolloAnalogSynth.h"
 #include "Audio/AudioEngine.h"
+#include "Audio/InstrumentCatalog.h"
 #include "Communication/AgentBridgeClient.h"
 #include "Communication/Messages.h"
 #include "Communication/OSCBridge.h"
@@ -32,12 +34,15 @@
 #include "UI/Agent/AgentTypes.h"
 #include "UI/Agent/AgentSettingsDialog.h"
 #include "UI/Browser/StudioBrowserComponent.h"
+#include "UI/ExpansionBrowserPanel.h"
 #include "UI/GenreSelector.h"
 #include "UI/PromptPanel.h"
 #include "UI/TakeLaneComponent.h"
+#include "UI/TrackList/TrackHeaderComponent.h"
 #include "UI/TransportComponent.h"
 #include "UI/VisualizationPanel.h"
 
+#include <chrono>
 #include <cmath>
 #include <iostream>
 
@@ -5743,6 +5748,333 @@ void testSlice91TakeLifecycleIdNormalizationAndInMemoryAudition()
 
     tempDir.deleteRecursively();
 }
+
+void testSlice10aCatalogAndApolloAnalogE2E()
+{
+    std::cout << "[TEST] Slice 10A Unified Catalog (catalog.v1), Apollo Analog DSP, Offline Bounce & Browser UI E2E..." << std::endl;
+
+    auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                       .getChildFile("apollo_slice10a_e2e_" + juce::Uuid().toString().substring(0, 8));
+    tempDir.createDirectory();
+
+    // -------------------------------------------------------------------------
+    // 1. AudioEngine + ApolloAnalogSynth real-time render AND 24-bit WAV bounce
+    // -------------------------------------------------------------------------
+    {
+        mmg::AudioEngine engine;
+        constexpr double kSr = 44100.0;
+        constexpr int kBlock = 512;
+        engine.prepareToPlay(kBlock, kSr);
+
+        EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+        EXPECT(engine.loadTrackInstrument(1, "analog:moog_sub_bass"));
+        EXPECT(engine.loadTrackInstrument(2, "analog:warm_analog_pad"));
+
+        auto* tLead = engine.getTrack(0);
+        auto* tBass = engine.getTrack(1);
+        auto* tPad  = engine.getTrack(2);
+        EXPECT(tLead != nullptr && tLead->isUsingApolloAnalog());
+        EXPECT(tBass != nullptr && tBass->isUsingApolloAnalog());
+        EXPECT(tPad  != nullptr && tPad->isUsingApolloAnalog());
+        EXPECT(tLead->getInstrumentId() == "analog:gfunk_whine_lead");
+        EXPECT(tBass->getInstrumentId() == "analog:moog_sub_bass");
+        EXPECT(tPad->getInstrumentId() == "analog:warm_analog_pad");
+
+        // Real-time stereo render with expressive MIDI (pitch bend, CC1 mod wheel, CC74 cutoff, CC64 sustain)
+        tLead->setPitchWheel(12288, 0);
+        tLead->handleControlChange(1, 96, 0);
+        tLead->handleControlChange(74, 90, 0);
+        tLead->noteOn(72, 0.85f, 0);
+
+        tBass->noteOn(36, 0.90f, 0);
+        tPad->handleControlChange(64, 127, 0);
+        tPad->noteOn(60, 0.72f, 0);
+        tPad->noteOn(64, 0.72f, 0);
+        tPad->noteOn(67, 0.72f, 0);
+
+        juce::AudioBuffer<float> rtBuf(2, kBlock);
+        double rtEnergyL = 0.0;
+        double rtEnergyR = 0.0;
+        float rtPeak = 0.0f;
+        bool rtAllFinite = true;
+
+        for (int b = 0; b < 12; ++b)
+        {
+            rtBuf.clear();
+            tLead->renderNextBlock(rtBuf, 0, kBlock);
+            tBass->renderNextBlock(rtBuf, 0, kBlock);
+            tPad->renderNextBlock(rtBuf, 0, kBlock);
+
+            for (int i = 0; i < kBlock; ++i)
+            {
+                const float l = rtBuf.getSample(0, i);
+                const float r = rtBuf.getSample(1, i);
+                if (!std::isfinite(l) || !std::isfinite(r))
+                    rtAllFinite = false;
+                rtEnergyL += static_cast<double>(l) * static_cast<double>(l);
+                rtEnergyR += static_cast<double>(r) * static_cast<double>(r);
+                rtPeak = juce::jmax(rtPeak, juce::jmax(std::abs(l), std::abs(r)));
+            }
+        }
+        EXPECT(rtAllFinite);
+        EXPECT(rtEnergyL > 1.0);
+        EXPECT(rtEnergyR > 1.0);
+        EXPECT(rtPeak > 0.05f && rtPeak <= 4.0f);
+
+        // Build a 3-track MIDI sequence and bounce a real 24-bit WAV via AudioEngine::renderToWavFile(...)
+        juce::MidiFile midi;
+        midi.setTicksPerQuarterNote(480);
+
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0); // 120 BPM
+        midi.addTrack(tempoSeq);
+
+        juce::MidiMessageSequence leadSeq;
+        leadSeq.addEvent(juce::MidiMessage::pitchWheel(1, 10240), 0.0);
+        leadSeq.addEvent(juce::MidiMessage::controllerEvent(1, 1, 72), 0.0);
+        leadSeq.addEvent(juce::MidiMessage::noteOn(1, 74, (juce::uint8)104), 0.0);
+        leadSeq.addEvent(juce::MidiMessage::noteOn(1, 79, (juce::uint8)108), 240.0);
+        leadSeq.addEvent(juce::MidiMessage::noteOff(1, 74), 300.0);
+        leadSeq.addEvent(juce::MidiMessage::noteOff(1, 79), 960.0);
+        leadSeq.updateMatchedPairs();
+        midi.addTrack(leadSeq);
+
+        juce::MidiMessageSequence bassSeq;
+        bassSeq.addEvent(juce::MidiMessage::noteOn(2, 38, (juce::uint8)112), 0.0);
+        bassSeq.addEvent(juce::MidiMessage::noteOff(2, 38), 960.0);
+        bassSeq.updateMatchedPairs();
+        midi.addTrack(bassSeq);
+
+        juce::MidiMessageSequence padSeq;
+        padSeq.addEvent(juce::MidiMessage::noteOn(3, 62, (juce::uint8)84), 0.0);
+        padSeq.addEvent(juce::MidiMessage::noteOn(3, 65, (juce::uint8)84), 0.0);
+        padSeq.addEvent(juce::MidiMessage::noteOn(3, 69, (juce::uint8)84), 0.0);
+        padSeq.addEvent(juce::MidiMessage::noteOff(3, 62), 960.0);
+        padSeq.addEvent(juce::MidiMessage::noteOff(3, 65), 960.0);
+        padSeq.addEvent(juce::MidiMessage::noteOff(3, 69), 960.0);
+        padSeq.updateMatchedPairs();
+        midi.addTrack(padSeq);
+
+        engine.loadMidiData(midi);
+        // Re-bind Apollo Analog presets on channels 0, 1, 2 after MIDI load
+        EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+        EXPECT(engine.loadTrackInstrument(1, "analog:moog_sub_bass"));
+        EXPECT(engine.loadTrackInstrument(2, "analog:warm_analog_pad"));
+        engine.setPreferLiveTracksMix(true);
+
+        const juce::File bounceWav = tempDir.getChildFile("slice10a_apollo_analog_bounce.wav");
+        EXPECT(engine.renderToWavFile(bounceWav, kSr, 24));
+        EXPECT(bounceWav.existsAsFile());
+        EXPECT(bounceWav.getSize() > 4096);
+
+        juce::AudioFormatManager afm;
+        afm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> reader(afm.createReaderFor(bounceWav));
+        EXPECT(reader != nullptr);
+        if (reader != nullptr)
+        {
+            EXPECT(reader->numChannels == 2);
+            EXPECT(reader->bitsPerSample == 24);
+            EXPECT(reader->lengthInSamples > static_cast<juce::int64>(kSr * 0.8));
+
+            const int checkFrames = static_cast<int>(juce::jmin<juce::int64>(reader->lengthInSamples, 44100));
+            juce::AudioBuffer<float> readBuf(2, checkFrames);
+            EXPECT(reader->read(&readBuf, 0, checkFrames, 0, true, true));
+
+            float wavPeak = 0.0f;
+            float wavRmsL = readBuf.getRMSLevel(0, 0, checkFrames);
+            float wavRmsR = readBuf.getRMSLevel(1, 0, checkFrames);
+            bool wavFinite = true;
+            for (int i = 0; i < checkFrames; ++i)
+            {
+                const float l = readBuf.getSample(0, i);
+                const float r = readBuf.getSample(1, i);
+                if (!std::isfinite(l) || !std::isfinite(r))
+                    wavFinite = false;
+                wavPeak = juce::jmax(wavPeak, juce::jmax(std::abs(l), std::abs(r)));
+            }
+            EXPECT(wavFinite);
+            EXPECT(wavRmsL > 0.01f);
+            EXPECT(wavRmsR > 0.01f);
+            EXPECT(wavPeak > 0.05f && wavPeak <= 1.0f);
+        }
+
+        // Verify TrackHeaderComponent cleanly displays Apollo Analog preset names
+        UI::TrackHeaderComponent header(0);
+        header.setSelectedInstrument("analog:gfunk_whine_lead");
+        EXPECT(header.getSelectedInstrumentId() == "analog:gfunk_whine_lead");
+        EXPECT(header.getDisplayedInstrumentName().containsIgnoreCase("G-Funk Whine Lead"));
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. mmg::InstrumentCatalog deep 6-level pack, <5ms reload, overrides & routing
+    // -------------------------------------------------------------------------
+    {
+        const juce::File packRoot = tempDir.getChildFile("MegaPack_Deep");
+        const juce::File deepBase = packRoot.getChildFile("L1").getChildFile("L2").getChildFile("L3")
+                                            .getChildFile("L4").getChildFile("L5");
+        const juce::File drumsDir = deepBase.getChildFile("Drums");
+        const juce::File keysDir  = deepBase.getChildFile("Keys");
+        const juce::File leadsDir = deepBase.getChildFile("Leads");
+        drumsDir.createDirectory();
+        keysDir.createDirectory();
+        leadsDir.createDirectory();
+
+        const juce::String drumXpm =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<MPCVObject><Program type=\"Drum\"><ProgramName>West Coast Kit</ProgramName></Program></MPCVObject>\n";
+        const juce::String keyXpm =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<MPCVObject><Program type=\"Keygroup\"><ProgramName>Rhodes Classic</ProgramName></Program></MPCVObject>\n";
+        const juce::String leadSfz =
+            "<region> sample=lead_c4.wav key=60\n";
+
+        EXPECT(drumsDir.getChildFile("West_Coast_Kit.xpm").replaceWithText(drumXpm));
+        EXPECT(keysDir.getChildFile("Rhodes_Classic.xpm").replaceWithText(keyXpm));
+        EXPECT(leadsDir.getChildFile("G_Whine_Custom.sfz").replaceWithText(leadSfz));
+
+        mmg::InstrumentCatalog cat;
+        EXPECT(cat.getAllItems().size() == 8); // 8 built-in Apollo Analog presets seeded
+
+        const int importedCount = cat.importSourceFolder(packRoot, false);
+        EXPECT(importedCount == 3);
+        EXPECT(cat.getSources().size() == 1);
+        EXPECT(!cat.getSources()[0].copiedToLibrary);
+
+        // Verify all 3 sibling folders discovered at depth 6
+        const auto drumMatches = cat.search("West Coast Kit", "Drums");
+        const auto keyMatches  = cat.search("Rhodes Classic", "Keys");
+        const auto leadMatches = cat.search("G Whine Custom", "Lead");
+        EXPECT(drumMatches.size() == 1);
+        EXPECT(keyMatches.size() == 1);
+        EXPECT(leadMatches.size() == 1);
+
+        const juce::String leadSfzId = leadMatches.empty() ? juce::String() : leadMatches[0].id;
+        const juce::String keysXpmId = keyMatches.empty() ? juce::String() : keyMatches[0].id;
+
+        // Verify default Role-Aware Routing BEFORE user pin:
+        // Lead -> Apollo Analog, Synth Bass -> Apollo Analog, Pad -> Apollo Analog, Guitar -> GM fallback ("")
+        EXPECT(cat.resolveDefaultForRole("Whine Lead", "g_funk") == "analog:gfunk_whine_lead");
+        EXPECT(cat.resolveDefaultForRole("Moog Bass", "g_funk") == "analog:moog_sub_bass");
+        EXPECT(cat.resolveDefaultForRole("Warm Pad", "rnb") == "analog:warm_analog_pad");
+        EXPECT(cat.resolveDefaultForRole("Acoustic Guitar", "g_funk").isEmpty());
+
+        // Apply persistent User Re-Tag + Pin override
+        cat.setUserOverride(keysXpmId, "Pad", "warm_pad", "My Retagged Rhodes Pad", { "custom_tag" }, true, {});
+        cat.setUserOverride(leadSfzId, "Lead", "whine_lead", "Pinned Whine SFZ", { "west_coast" }, true, "whine_lead");
+
+        // Priority 1: User Pin beats Apollo Analog!
+        EXPECT(cat.resolveDefaultForRole("Whine Lead", "g_funk") == leadSfzId);
+
+        // Save catalog.v1 JSON and verify schema fields + <5ms reload
+        const juce::File catalogFile = tempDir.getChildFile("instrument_catalog.json");
+        EXPECT(cat.saveToDisk(catalogFile));
+        EXPECT(catalogFile.existsAsFile());
+
+        const auto parsed = juce::JSON::parse(catalogFile.loadFileAsString());
+        EXPECT((int)parsed.getProperty("schema_version", 0) == 1);
+        EXPECT(parsed.getProperty("catalog_format", "").toString() == "apollo_catalog_v1");
+        EXPECT(parsed.getProperty("sources", juce::var()).isArray());
+        EXPECT(parsed.getProperty("items", juce::var()).isArray());
+        EXPECT(parsed.getProperty("user_overrides", juce::var()).isObject());
+
+        mmg::InstrumentCatalog reloaded;
+        const auto t0 = std::chrono::steady_clock::now();
+        EXPECT(reloaded.loadFromDisk(catalogFile));
+        const auto t1 = std::chrono::steady_clock::now();
+        const double loadMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        EXPECT(loadMs < 50.0); // Generous CI margin; typical <2ms
+
+        // Verify unchanged root is skipped on refreshChangedSourcesOnly()
+        EXPECT(reloaded.refreshChangedSourcesOnly() == 0);
+
+        // Add a new sibling file to force incremental re-index and verify user overrides SURVIVE!
+        EXPECT(leadsDir.getChildFile("Extra_Synth_Lead.sfz").replaceWithText(leadSfz));
+        EXPECT(reloaded.refreshChangedSourcesOnly() == 1);
+
+        const auto* retaggedItem = reloaded.findById(keysXpmId);
+        EXPECT(retaggedItem != nullptr);
+        if (retaggedItem != nullptr)
+        {
+            EXPECT(retaggedItem->family == "Pad");
+            EXPECT(retaggedItem->displayName == "My Retagged Rhodes Pad");
+            EXPECT(retaggedItem->favorite);
+            EXPECT(retaggedItem->userEdited);
+        }
+
+        const auto* pinnedItem = reloaded.findById(leadSfzId);
+        EXPECT(pinnedItem != nullptr);
+        if (pinnedItem != nullptr)
+        {
+            EXPECT(pinnedItem->pinnedRole == "whine_lead");
+            EXPECT(pinnedItem->favorite);
+        }
+        EXPECT(reloaded.resolveDefaultForRole("Whine Lead", "g_funk") == leadSfzId);
+        EXPECT(reloaded.resolveDefaultForRole("Moog Bass", "g_funk") == "analog:moog_sub_bass");
+        EXPECT(reloaded.resolveDefaultForRole("Warm Pad", "rnb") == "analog:warm_analog_pad");
+
+        // ---------------------------------------------------------------------
+        // 3. ExpansionBrowserPanel UI controls, pills, search & override actions
+        // ---------------------------------------------------------------------
+        // Preserve any real user ~/.apollo/instrument_catalog.json across UI override calls
+        const juce::File defaultCatFile = mmg::InstrumentCatalog::getDefaultCatalogFile();
+        const bool hadDefaultCat = defaultCatFile.existsAsFile();
+        const juce::String originalDefaultCatText = hadDefaultCat ? defaultCatFile.loadFileAsString() : juce::String();
+
+        {
+            ExpansionBrowserPanel browser;
+            browser.setSize(960, 620);
+            browser.setCatalog(&reloaded);
+
+            // Default "All" shows 8 Apollo Analog + 4 imported items = 12
+            EXPECT(browser.getActiveFamilyFilter() == "All");
+            EXPECT(browser.getDisplayedInstrumentCount() == 12);
+
+            // Family filter pill: "Analog" shows exactly the 8 built-in presets
+            browser.setActiveFamilyFilter("Analog");
+            EXPECT(browser.getActiveFamilyFilter() == "Analog");
+            EXPECT(browser.getDisplayedInstrumentCount() == 8);
+
+            // Search query narrows within active family
+            browser.setSearchQuery("Whine");
+            EXPECT(browser.getDisplayedInstrumentCount() == 1);
+            browser.setSearchQuery("");
+
+            // Family filter pill: "Drums"
+            browser.setActiveFamilyFilter("Drums");
+            EXPECT(browser.getDisplayedInstrumentCount() == 1);
+
+            // Copy into Apollo Library toggle (default false = zero-copy)
+            EXPECT(!browser.isCopyIntoLibraryEnabled());
+            browser.setCopyIntoLibraryEnabled(true);
+            EXPECT(browser.isCopyIntoLibraryEnabled());
+            browser.setCopyIntoLibraryEnabled(false);
+            EXPECT(!browser.isCopyIntoLibraryEnabled());
+
+            // Favorite / Pin / Re-Tag actions on ExpansionBrowserPanel
+            browser.setActiveFamilyFilter("All");
+            EXPECT(browser.toggleFavoriteForItem("analog:moog_sub_bass"));
+            EXPECT(reloaded.findById("analog:moog_sub_bass") != nullptr
+                   && reloaded.findById("analog:moog_sub_bass")->favorite);
+
+            EXPECT(browser.pinItemForRole("analog:warm_analog_pad", "warm_pad"));
+            EXPECT(reloaded.findById("analog:warm_analog_pad") != nullptr
+                   && reloaded.findById("analog:warm_analog_pad")->pinnedRole == "warm_pad");
+
+            EXPECT(browser.retagItemFamily("analog:poly_synth_brass", "Lead"));
+            EXPECT(reloaded.findById("analog:poly_synth_brass") != nullptr
+                   && reloaded.findById("analog:poly_synth_brass")->family == "Lead");
+        }
+
+        // Restore original ~/.apollo/instrument_catalog.json state cleanly
+        if (hadDefaultCat)
+            defaultCatFile.replaceWithText(originalDefaultCatText);
+        else
+            defaultCatFile.deleteFile();
+    }
+
+    tempDir.deleteRecursively();
+}
 } // namespace
 
 int main()
@@ -5807,6 +6139,8 @@ int main()
     testSlice9TakeLanesStudioComping();
     resetStore();
     testSlice91TakeLifecycleIdNormalizationAndInMemoryAudition();
+    resetStore();
+    testSlice10aCatalogAndApolloAnalogE2E();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

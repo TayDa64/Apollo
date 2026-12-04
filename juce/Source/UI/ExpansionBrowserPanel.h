@@ -2,9 +2,10 @@
   ==============================================================================
 
     ExpansionBrowserPanel.h
-    
-    UI for browsing, importing, and managing instrument expansion packs.
-    Communicates with Python ExpansionManager via OSC.
+
+    UI for browsing, importing, and managing Apollo's Unified Instrument Catalog
+    (catalog.v1) and instrument expansion packs.
+    Communicates with local mmg::InstrumentCatalog and Python backend via OSC.
 
   ==============================================================================
 */
@@ -14,10 +15,11 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_gui_extra/juce_gui_extra.h>
 #include "../Application/AppState.h"
+#include "../Audio/InstrumentCatalog.h"
 
 //==============================================================================
 /**
-    Information about an expansion pack from the Python backend.
+    Information about an expansion pack from the Python backend or catalog.
 */
 struct ExpansionInfo
 {
@@ -30,7 +32,7 @@ struct ExpansionInfo
     juce::StringArray targetGenres;
     bool enabled = true;
     int priority = 100;
-    
+
     /** Parse from JSON object */
     static ExpansionInfo fromJSON(const juce::var& json)
     {
@@ -43,20 +45,20 @@ struct ExpansionInfo
         info.instrumentCount = json.getProperty("instruments_count", 0);
         info.enabled = json.getProperty("enabled", true);
         info.priority = json.getProperty("priority", 100);
-        
+
         if (auto* genres = json.getProperty("target_genres", juce::var()).getArray())
         {
             for (const auto& genre : *genres)
                 info.targetGenres.add(genre.toString());
         }
-        
+
         return info;
     }
 };
 
 //==============================================================================
 /**
-    Information about an instrument within an expansion.
+    Information about an instrument within an expansion or unified catalog.
 */
 struct ExpansionInstrumentInfo
 {
@@ -69,7 +71,13 @@ struct ExpansionInstrumentInfo
     juce::String subcategory;
     juce::String role;
     juce::StringArray tags;
-    
+
+    // Unified catalog.v1 metadata (optional, default-initialized for full backward compatibility)
+    juce::String sourceType;
+    juce::String pinnedRole;
+    bool favorite = false;
+    bool userEdited = false;
+
     /** Parse from JSON object */
     static ExpansionInstrumentInfo fromJSON(const juce::var& json)
     {
@@ -82,13 +90,36 @@ struct ExpansionInstrumentInfo
         info.category = json.getProperty("category", "").toString();
         info.subcategory = json.getProperty("subcategory", "").toString();
         info.role = json.getProperty("role", "").toString();
-        
+        info.sourceType = json.getProperty("source_type", "").toString();
+        info.pinnedRole = json.getProperty("pinned_role", "").toString();
+        info.favorite = static_cast<bool>(json.getProperty("favorite", false));
+        info.userEdited = static_cast<bool>(json.getProperty("user_edited", false));
+
         if (auto* tagsArray = json.getProperty("tags", juce::var()).getArray())
         {
             for (const auto& tag : *tagsArray)
                 info.tags.add(tag.toString());
         }
-        
+
+        return info;
+    }
+
+    /** Build from mmg::CatalogItem */
+    static ExpansionInstrumentInfo fromCatalogItem(const mmg::CatalogItem& item)
+    {
+        ExpansionInstrumentInfo info;
+        info.id = item.id;
+        info.name = item.displayName;
+        info.originalName = item.displayName;
+        info.path = item.path;
+        info.expansion = item.packName;
+        info.category = item.family;
+        info.role = item.canonicalRole;
+        info.tags = item.tags;
+        info.sourceType = item.sourceType;
+        info.pinnedRole = item.pinnedRole;
+        info.favorite = item.favorite;
+        info.userEdited = item.userEdited;
         return info;
     }
 
@@ -132,7 +163,7 @@ struct ResolvedInstrumentInfo
     juce::String note;
     juce::String requested;
     juce::String genre;
-    
+
     /** Parse from JSON */
     static ResolvedInstrumentInfo fromJSON(const juce::var& json)
     {
@@ -151,27 +182,27 @@ struct ResolvedInstrumentInfo
 
 //==============================================================================
 /**
-    Card component displaying an expansion pack.
+    Card component displaying an expansion pack or catalog source.
 */
 class ExpansionCard : public juce::Component
 {
 public:
     ExpansionCard(const ExpansionInfo& info);
-    
+
     void paint(juce::Graphics& g) override;
     void resized() override;
     void mouseEnter(const juce::MouseEvent&) override;
     void mouseExit(const juce::MouseEvent&) override;
     void mouseDown(const juce::MouseEvent&) override;
-    
+
     const ExpansionInfo& getInfo() const { return expansionInfo; }
-    
+
     void setSelected(bool selected);
     bool isSelected() const { return selected; }
-    
+
     /** Update the enabled state */
     void setEnabled(bool enabled);
-    
+
     /** Listener for card events */
     class Listener
     {
@@ -180,17 +211,17 @@ public:
         virtual void expansionCardClicked(ExpansionCard* card) = 0;
         virtual void expansionEnableToggled(ExpansionCard* card, bool enabled) = 0;
     };
-    
+
     void setListener(Listener* l) { listener = l; }
-    
+
 private:
     ExpansionInfo expansionInfo;
     bool hovered = false;
     bool selected = false;
     Listener* listener = nullptr;
-    
+
     juce::ToggleButton enableToggle;
-    
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ExpansionCard)
 };
 
@@ -207,16 +238,17 @@ public:
 
     void paint(juce::Graphics& g) override;
     void paintOverChildren(juce::Graphics& g) override;
-    
+
     void resized() override;
-    
+
     void setExpansions(const juce::Array<ExpansionInfo>& expansions);
     void clearExpansions();
     void setEmptyStateMessage(const juce::String& message);
-    
+    void selectExpansionById(const juce::String& expansionId);
+
     const ExpansionInfo* getSelectedExpansion() const;
     void clearSelection();
-    
+
     /** Listener for selection changes */
     class Listener
     {
@@ -225,29 +257,29 @@ public:
         virtual void expansionSelected(const ExpansionInfo& info) = 0;
         virtual void expansionEnableChanged(const juce::String& expansionId, bool enabled) = 0;
     };
-    
+
     void addListener(Listener* l) { listeners.add(l); }
     void removeListener(Listener* l) { listeners.remove(l); }
-    
+
 private:
     void expansionCardClicked(ExpansionCard* card) override;
     void expansionEnableToggled(ExpansionCard* card, bool enabled) override;
     void updateLayout();
-    
+
     juce::OwnedArray<ExpansionCard> cards;
     ExpansionCard* selectedCard = nullptr;
     juce::ListenerList<Listener> listeners;
     juce::String emptyStateMessage { "No expansions loaded. Import an expansion or scan a folder to populate this list." };
-    
+
     juce::Viewport viewport;
     juce::Component contentComponent;
-    
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ExpansionListComponent)
 };
 
 //==============================================================================
 /**
-    Instrument list within an expansion.
+    Instrument list within an expansion or unified catalog.
 */
 class ExpansionInstrumentList : public juce::Component,
                                  public juce::TableListBoxModel
@@ -258,21 +290,25 @@ public:
 
     void paint(juce::Graphics& g) override;
     void paintOverChildren(juce::Graphics& g) override;
-    
+
     void resized() override;
-    
+
     void setInstruments(const juce::Array<ExpansionInstrumentInfo>& instruments);
     void clearInstruments();
     void setFilter(const juce::String& filter);
+    void setFamilyFilter(const juce::String& family);
     void setEmptyStateMessage(const juce::String& message);
-    
+    int getDisplayedCount() const { return filteredInstruments.size(); }
+    const ExpansionInstrumentInfo* getSelectedInstrument() const;
+
     // TableListBoxModel
     int getNumRows() override;
     void paintRowBackground(juce::Graphics& g, int rowNumber, int width, int height, bool rowIsSelected) override;
     void paintCell(juce::Graphics& g, int rowNumber, int columnId, int width, int height, bool rowIsSelected) override;
     void selectedRowsChanged(int lastRowSelected) override;
+    void cellClicked(int rowNumber, int columnId, const juce::MouseEvent& event) override;
     void cellDoubleClicked(int rowNumber, int columnId, const juce::MouseEvent&) override;
-    
+
     /** Listener for instrument events */
     class Listener
     {
@@ -280,22 +316,28 @@ public:
         virtual ~Listener() = default;
         virtual void instrumentSelected(const ExpansionInstrumentInfo& info) = 0;
         virtual void instrumentActivated(const ExpansionInstrumentInfo& info) = 0;
+        virtual void instrumentContextMenuRequested(const ExpansionInstrumentInfo& info,
+                                                    const juce::MouseEvent& event)
+        {
+            juce::ignoreUnused(info, event);
+        }
     };
-    
+
     void addListener(Listener* l) { listeners.add(l); }
     void removeListener(Listener* l) { listeners.remove(l); }
-    
+
 private:
     juce::TableListBox table;
     juce::Array<ExpansionInstrumentInfo> allInstruments;
     juce::Array<ExpansionInstrumentInfo> filteredInstruments;
     juce::String filterText;
+    juce::String familyFilter { "All" };
     juce::String emptyStateMessage { "Select an expansion to browse its instruments." };
-    
+
     juce::ListenerList<Listener> listeners;
-    
+
     void applyFilter();
-    
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ExpansionInstrumentList)
 };
 
@@ -307,15 +349,15 @@ class ResolutionTestPanel : public juce::Component
 {
 public:
     ResolutionTestPanel();
-    
+
     void paint(juce::Graphics& g) override;
     void resized() override;
-    
+
     void showResult(const ResolvedInstrumentInfo& result);
     void showPending(const juce::String& instrument, const juce::String& genre);
     void showFailure(const juce::String& message);
     void clear();
-    
+
     /** Listener for test requests */
     class Listener
     {
@@ -323,51 +365,43 @@ public:
         virtual ~Listener() = default;
         virtual void resolveRequested(const juce::String& instrument, const juce::String& genre) = 0;
     };
-    
+
     void setListener(Listener* l) { listener = l; }
-    
+
 private:
     juce::Label instructionLabel { {}, "Test Instrument Resolution" };
     juce::TextEditor instrumentInput;
     juce::ComboBox genreCombo;
     juce::TextButton testButton { "Resolve" };
-    
+
     juce::Label resultNameLabel { {}, "" };
     juce::Label resultPathLabel { {}, "" };
     juce::Label resultMatchLabel { {}, "" };
     juce::Label resultNoteLabel { {}, "" };
-    
+
     Listener* listener = nullptr;
-    
+
     void onTestClicked();
-    
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ResolutionTestPanel)
 };
 
 //==============================================================================
 /**
-    Main expansion browser panel.
-    
+    Main expansion & unified instrument catalog browser panel.
+
     Layout:
-    ┌─────────────────────────────────────────────────────────────────────────┐
-    │  [Import Expansion...]  [Scan Folders]  [Refresh]       [Search...]     │
-    ├────────────────────────────┬────────────────────────────────────────────┤
-    │  Expansion Packs           │  Instruments in Selected Expansion         │
-    │  ┌──────────────────────┐  │  ┌──────────────────────────────────────┐  │
-    │  │ ★ Funk o Rama        │  │  │ Name       │ Category │ Tags         │  │
-    │  │   52 instruments     │  │  │────────────┼──────────┼──────────────│  │
-    │  │   RnB, G-Funk        │  │  │ Amphi Bass │ Bass     │ funk, synth  │  │
-    │  ├──────────────────────┤  │  │ Rhodes Key │ Keys     │ keys, rhodes │  │
-    │  │   Ethiopian Roots    │  │  │ ...        │          │              │  │
-    │  │   24 instruments     │  │  └──────────────────────────────────────┘  │
-    │  │   Ethiopian, Eskista │  │                                            │
-    │  └──────────────────────┘  │                                            │
-    ├────────────────────────────┴────────────────────────────────────────────┤
-    │  Resolution Test                                                        │
-    │  Instrument: [krar        ] Genre: [eskista ▼] [Resolve]               │
-    │  Result: "Guitar Rhodes" (Funk o Rama) - Semantic match (70%)          │
-    │  Note: Role match (melodic_string): Guitar Rhodes                       │
-    └─────────────────────────────────────────────────────────────────────────┘
+    +-------------------------------------------------------------------------+
+    | [Import Expansion...] [Scan Folder...] [x] Copy into Library [Search..] |
+    | [All] [Analog] [Drums] [Bass] [Keys] [Lead] [Pad] [Brass] [Strings]     |
+    +----------------------------+--------------------------------------------+
+    | Packs / Sources            | Instruments (Role -> Pack -> Clean Name)   |
+    | - All Packs                | [Favorite] [Pin Default] [Re-Tag Family]   |
+    | - Apollo Analog (8)        | Name       | Family | Pack   | Role / Tags |
+    | - Funk O Rama (52)         | ...        |        |        |             |
+    +----------------------------+--------------------------------------------+
+    | Resolution Test                                                         |
+    +-------------------------------------------------------------------------+
 */
 class ExpansionBrowserPanel : public juce::Component,
                                public ExpansionListComponent::Listener,
@@ -382,27 +416,62 @@ public:
     //==============================================================================
     void paint(juce::Graphics& g) override;
     void resized() override;
-    
+
     //==============================================================================
+    // Unified Instrument Catalog (catalog.v1) Integration
+    //==============================================================================
+
+    /** Attach a local mmg::InstrumentCatalog pointer and refresh UI immediately. */
+    void setCatalog(mmg::InstrumentCatalog* catalogPtr);
+
+    /** Returns the attached catalog pointer (or nullptr if running in legacy OSC mode). */
+    mmg::InstrumentCatalog* getCatalog() const { return catalog; }
+
+    /** Rebuilds the pack list and filtered instrument table from the attached catalog. */
+    void refreshFromCatalog();
+
+    /** Programmatically select a family filter pill ("All", "Analog", "Drums", ...). */
+    void setActiveFamilyFilter(const juce::String& family);
+    juce::String getActiveFamilyFilter() const { return activeFamilyFilter; }
+
+    /** Programmatically set search query text. */
+    void setSearchQuery(const juce::String& query);
+
+    /** Hybrid import toggle: Copy into ~/.apollo/library vs Zero-Copy. */
+    bool isCopyIntoLibraryEnabled() const { return copyIntoLibraryToggle.getToggleState(); }
+    void setCopyIntoLibraryEnabled(bool shouldCopy);
+
+    /** Number of currently visible rows in the instrument list. */
+    int getDisplayedInstrumentCount() const { return instrumentList.getDisplayedCount(); }
+
+    /** Direct catalog override actions (persists to catalog & fires catalogItemOverrideChanged). */
+    bool toggleFavoriteForItem(const juce::String& instrumentId);
+    bool pinItemForRole(const juce::String& instrumentId, const juce::String& role);
+    bool retagItemFamily(const juce::String& instrumentId, const juce::String& newFamily);
+
+    //==============================================================================
+    // Legacy OSC Expansion API (100% preserved)
+    //==============================================================================
+
     /** Load expansions data from JSON (received via OSC) */
     void loadExpansionsFromJSON(const juce::String& json);
-    
+
     /** Load instruments for an expansion from JSON */
     void loadInstrumentsFromJSON(const juce::String& json);
-    
+
     /** Show resolution result */
     void showResolutionResult(const juce::String& json);
     void showResolutionPending(const juce::String& instrument, const juce::String& genre);
     void showResolutionFailure(const juce::String& message);
-    
+
     /** Request expansion list from Python backend */
     void requestExpansionList();
-    
+
     /** Request instruments for an expansion */
     void requestExpansionInstruments(const juce::String& expansionId);
-    
+
     //==============================================================================
-    /** Listener for actions requiring OSC communication */
+    /** Listener for actions requiring OSC communication or catalog wiring */
     class Listener
     {
     public:
@@ -413,8 +482,24 @@ public:
         virtual void requestImportExpansionOSC(const juce::String& path) = 0;
         virtual void requestScanExpansionsOSC(const juce::String& directory) = 0;
         virtual void requestExpansionEnableOSC(const juce::String& expansionId, bool enabled) = 0;
+
+        /** Optional catalog.v1 callbacks (default-bodied so existing listeners never break). */
+        virtual void catalogImportFolderRequested(const juce::File& folder, bool copyIntoLibrary)
+        {
+            juce::ignoreUnused(folder, copyIntoLibrary);
+        }
+
+        virtual void catalogItemOverrideChanged(const juce::String& instrumentId)
+        {
+            juce::ignoreUnused(instrumentId);
+        }
+
+        virtual void catalogInstrumentActivated(const mmg::CatalogItem& item)
+        {
+            juce::ignoreUnused(item);
+        }
     };
-    
+
     void addListener(Listener* l) { listeners.add(l); }
     void removeListener(Listener* l) { listeners.remove(l); }
 
@@ -423,45 +508,64 @@ private:
     // ExpansionListComponent::Listener
     void expansionSelected(const ExpansionInfo& info) override;
     void expansionEnableChanged(const juce::String& expansionId, bool enabled) override;
-    
+
     // ExpansionInstrumentList::Listener
     void instrumentSelected(const ExpansionInstrumentInfo& info) override;
     void instrumentActivated(const ExpansionInstrumentInfo& info) override;
-    
+    void instrumentContextMenuRequested(const ExpansionInstrumentInfo& info,
+                                        const juce::MouseEvent& event) override;
+
     // ResolutionTestPanel::Listener
     void resolveRequested(const juce::String& instrument, const juce::String& genre) override;
-    
+
     //==============================================================================
     void onImportClicked();
     void onScanClicked();
     void onRefreshClicked();
     void onSearchChanged();
-    
+    void updateFamilyPillAppearance();
+    void updateCatalogActionButtons();
+    void populateCatalogInstrumentsForSelection();
+    void showInstrumentContextMenu(const ExpansionInstrumentInfo& info);
+    void showRetagMenuForItem(const juce::String& instrumentId);
+
     //==============================================================================
     // Header & Toolbar
-    juce::Label headerTitleLabel { {}, "Expansion Packs" };
-    juce::Label headerSubtitleLabel { {}, "Import or scan MPC / sample expansion folders into Apollo's instrument catalog." };
+    juce::Label headerTitleLabel { {}, "Instrument Catalog & Expansions" };
+    juce::Label headerSubtitleLabel { {}, "Browse Apollo Analog and imported packs by Role/Family, or import folders zero-copy." };
     juce::TextButton importButton { "Import Expansion..." };
     juce::TextButton scanButton { "Scan Folder..." };
     juce::TextButton refreshButton { "Refresh" };
+    juce::ToggleButton copyIntoLibraryToggle { "Copy into Apollo Library" };
     juce::TextEditor searchBox;
     juce::Label searchLabel { {}, "Search:" };
-    juce::Label statusLabel { {}, "Import or scan an expansion folder to populate packs and instruments." };
-    
+    juce::Label statusLabel { {}, "Browse Apollo Analog presets or import/scan a pack folder." };
+
+    // Family filter pills
+    juce::StringArray familyFilterNames { "All", "Analog", "Drums", "Bass", "Keys", "Lead", "Pad", "Brass", "Strings" };
+    juce::OwnedArray<juce::TextButton> familyFilterButtons;
+    juce::String activeFamilyFilter { "All" };
+
+    // Quick catalog item action buttons (for selected row)
+    juce::TextButton favoriteButton { "Favorite" };
+    juce::TextButton pinDefaultButton { "Pin Default" };
+    juce::TextButton retagButton { "Re-Tag..." };
+
     // Main content
     ExpansionListComponent expansionList;
     ExpansionInstrumentList instrumentList;
-    
+
     // Resolution test panel
     ResolutionTestPanel resolutionPanel;
-    
+
     // Data
+    mmg::InstrumentCatalog* catalog = nullptr;
     juce::Array<ExpansionInfo> expansions;
     juce::String selectedExpansionId;
-    
+    juce::String selectedCatalogPackFilter; // Empty or "__all__" = All Packs
+
     // Listeners
     juce::ListenerList<Listener> listeners;
-    
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ExpansionBrowserPanel)
 };
-

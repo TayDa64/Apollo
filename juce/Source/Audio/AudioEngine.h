@@ -22,6 +22,8 @@
 #include "MixerGraph.h"
 #include "Processors/TonalBalanceEQProcessor.h"
 #include "ExpansionInstrumentLoader.h"
+#include "ApolloAnalogSynth.h"
+#include "InstrumentCatalog.h"
 #include "MpcPadSampler.h"
 #include "MpcNoteRepeatEngine.h"
 #include "AkaiMpcController.h"
@@ -580,6 +582,9 @@ public:
         // Load SFZ instrument file
         bool loadSFZ(const juce::File& sfzFile);
 
+        // Load a built-in Apollo Analog DSP synth preset ("analog:<preset>")
+        bool loadApolloAnalogPreset(const juce::String& presetId);
+
         // Reset track back to clean default synth voices
         void resetToDefaultSynth();
 
@@ -592,6 +597,7 @@ public:
         juce::String getInstrumentName() const { return currentInstrumentName; }
         bool hasInstrument() const { return sampler.isLoaded(); }
         bool isUsingSF2() const { return activeInstrumentType == InstrumentType::SF2 && sf2Instrument && sf2Instrument->isLoaded(); }
+        bool isUsingApolloAnalog() const { return activeInstrumentType == InstrumentType::ApolloAnalog && analogSynth != nullptr; }
         bool isUsingDefaultSynth() const { return activeInstrumentType == InstrumentType::SimpleSynth && !usingSingleSample; }
         
         void setVolume(float newVolume);
@@ -648,7 +654,7 @@ public:
         juce::AudioFormatManager& formatManager;
         
         // Instrument type enumeration
-        enum class InstrumentType { None, SimpleSynth, ExpansionSampler, SF2, SFZ, MpcSampleTrack };
+        enum class InstrumentType { None, SimpleSynth, ExpansionSampler, SF2, SFZ, MpcSampleTrack, ApolloAnalog };
         InstrumentType activeInstrumentType = InstrumentType::SimpleSynth;
         
         // Sampler instrument (for expansion instruments)
@@ -661,6 +667,9 @@ public:
         
         // SFZ instrument
         std::unique_ptr<SFZInstrument> sfzInstrument;
+
+        // Built-in Apollo Analog DSP synth
+        std::unique_ptr<ApolloAnalogSynth> analogSynth;
         
         // Fallback simple synth (sine wave)
         juce::Synthesiser simpleSynth;
@@ -775,6 +784,10 @@ public:
     
     /** Get the expansion instrument loader */
     const ExpansionInstrumentLoader& getExpansionLoader() const { return expansionLoader; }
+
+    /** Get the unified instant instrument catalog (catalog.v1). */
+    mmg::InstrumentCatalog& getInstrumentCatalog() { return instrumentCatalog; }
+    const mmg::InstrumentCatalog& getInstrumentCatalog() const { return instrumentCatalog; }
     
     /** Get instrument by ID from loaded expansions */
     const InstrumentDefinition* getInstrumentDefinition(const juce::String& instrumentId) const;
@@ -974,8 +987,9 @@ private:
     Audio::TonalBalanceEQProcessor tonalBalanceEQ;
     std::atomic<float> directVocalTrackRms { 0.0f };
     
-    // Expansion instruments
+    // Expansion instruments & unified instant catalog (catalog.v1)
     ExpansionInstrumentLoader expansionLoader;
+    mmg::InstrumentCatalog instrumentCatalog;
 
     // MPC 16-Pad Sampler, Sample-Accurate Note Repeat & Akai MPC Controller state
     MpcPadSampler mpcPadSampler;

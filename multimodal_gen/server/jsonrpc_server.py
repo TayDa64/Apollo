@@ -216,6 +216,7 @@ class MusicGenJSONRPCServer:
         port: int = 8765,
         worker: Optional[GenerationWorker] = None,
         agent_bridge: Optional[Any] = None,
+        instrument_catalog: Optional[Any] = None,
     ) -> None:
         self.config = config or ServerConfig()
         self.host = host
@@ -268,6 +269,10 @@ class MusicGenJSONRPCServer:
         self._preference_tracker: Any = None
         self._preference_lock = threading.Lock()
 
+        # Lazy-initialised unified instrument catalog (Slice 10A — catalog.v1)
+        self._instrument_catalog: Any = instrument_catalog
+        self._catalog_lock = threading.Lock()
+
         # Method dispatch table
         self._methods: Dict[str, Callable[..., Any]] = {
             "generate": self._handle_generate,
@@ -292,6 +297,11 @@ class MusicGenJSONRPCServer:
             "record_preference": self._handle_record_preference,
             "analyze_output": self._handle_analyze_output,
             "rsi/record_take_preference": self._handle_rsi_record_take_preference,
+            "catalog/summary": self._handle_catalog_summary,
+            "catalog/import": self._handle_catalog_import,
+            "catalog/search": self._handle_catalog_search,
+            "catalog/retag": self._handle_catalog_retag,
+            "catalog/resolve_role": self._handle_catalog_resolve_role,
         }
 
         # Slice 5A/5B/6/7 additive JSON-RPC methods forwarded to AgentBridgeRegistry.handle_jsonrpc
@@ -1560,6 +1570,177 @@ class MusicGenJSONRPCServer:
             "seed": seed_val,
             "bpm": bpm_val,
             "genre_signal_count": int(agg.get("total_signals", 1)),
+        }
+
+    # -- Unified Instrument Catalog handlers (Slice 10A — catalog.v1) -----
+
+    def _get_instrument_catalog(self) -> Any:
+        """Lazy-init and return the shared ``InstrumentCatalog`` instance."""
+        with self._catalog_lock:
+            if self._instrument_catalog is None:
+                from ..instrument_catalog import InstrumentCatalog
+
+                self._instrument_catalog = InstrumentCatalog(auto_load=True)
+            return self._instrument_catalog
+
+    def _handle_catalog_summary(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Return a compact family-grouped catalog summary for AI Planner / UI.
+
+        Params:
+            genre (str): Optional genre hint to prioritize matching instruments.
+            max_per_family (int): Max items returned per family (default 6).
+            refresh (bool): If true, run ``refresh_if_changed()`` before summarizing.
+        """
+        catalog = self._get_instrument_catalog()
+        if self._parse_bool(params.get("refresh"), False):
+            catalog.refresh_if_changed()
+        genre = str(params.get("genre", "") or "")
+        raw_max = params.get("max_per_family", 6)
+        try:
+            max_per_family = max(1, int(raw_max))
+        except (TypeError, ValueError):
+            max_per_family = 6
+        summary = catalog.get_ai_catalog_summary(
+            genre=genre,
+            max_per_family=max_per_family,
+        )
+        return {"ok": True, **summary}
+
+    def _handle_catalog_import(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Import a pack folder/file into ``catalog.v1`` (Zero-Copy or Copy-Into-Library).
+
+        Params:
+            path (str): Required path to pack folder or instrument file.
+            copy_into_library (bool): Copy into Apollo library before indexing (default False).
+            library_root (str): Optional custom library root directory.
+        """
+        raw_path = params.get("path")
+        if not raw_path or not isinstance(raw_path, str):
+            raise TypeError("Missing required param: path")
+
+        copy_into_library = self._parse_bool(params.get("copy_into_library"), False)
+        library_root = params.get("library_root")
+        catalog = self._get_instrument_catalog()
+        result = catalog.import_source(
+            raw_path,
+            copy_into_library=copy_into_library,
+            library_root=str(library_root) if library_root else None,
+        )
+        return {"ok": True, **result}
+
+    def _handle_catalog_search(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Search catalog items by text query, family, role, or source type.
+
+        Params:
+            query (str): Optional search query.
+            family (str): Optional canonical family filter (or ``"Analog"``).
+            role (str): Optional canonical role filter.
+            source_type (str): Optional source type filter.
+            favorites_only (bool): Optional favorites-only flag.
+            limit (int): Maximum results (default 100).
+        """
+        catalog = self._get_instrument_catalog()
+        query = str(params.get("query", "") or "")
+        family = str(params.get("family", "") or "")
+        role = str(params.get("role", "") or "")
+        source_type = str(params.get("source_type", "") or "")
+        favorites_only = self._parse_bool(params.get("favorites_only"), False)
+        raw_limit = params.get("limit", 100)
+        try:
+            limit = max(1, int(raw_limit))
+        except (TypeError, ValueError):
+            limit = 100
+
+        items = catalog.search(
+            query=query,
+            family=family,
+            role=role,
+            source_type=source_type,
+            favorites_only=favorites_only,
+            limit=limit,
+        )
+        return {
+            "ok": True,
+            "count": len(items),
+            "items": [it.to_dict() for it in items],
+        }
+
+    def _handle_catalog_retag(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Persist user overrides for an instrument across future rescans.
+
+        Params:
+            instrument_id (str): Required catalog item ID.
+            family (str): Optional canonical family override.
+            canonical_role (str): Optional canonical role override.
+            display_name (str): Optional display name override.
+            tags (list[str]): Optional tags list override.
+            favorite (bool): Optional favorite flag.
+            pinned_role (str): Optional role pin (Priority 1 routing).
+        """
+        instrument_id = params.get("instrument_id") or params.get("id")
+        if not instrument_id or not isinstance(instrument_id, str):
+            raise TypeError("Missing required param: instrument_id")
+
+        family = params.get("family")
+        canonical_role = params.get("canonical_role")
+        display_name = params.get("display_name")
+        tags = params.get("tags")
+        if tags is not None and not isinstance(tags, list):
+            raise TypeError("Invalid param: tags must be a list of strings")
+        favorite = (
+            self._parse_bool(params.get("favorite"))
+            if "favorite" in params and params.get("favorite") is not None
+            else None
+        )
+        pinned_role = (
+            str(params.get("pinned_role") or "")
+            if "pinned_role" in params and params.get("pinned_role") is not None
+            else None
+        )
+
+        catalog = self._get_instrument_catalog()
+        item = catalog.retag(
+            instrument_id,
+            family=str(family) if family is not None else None,
+            canonical_role=str(canonical_role) if canonical_role is not None else None,
+            display_name=str(display_name) if display_name is not None else None,
+            tags=[str(t) for t in tags] if tags is not None else None,
+            favorite=favorite,
+            pinned_role=pinned_role,
+        )
+        return {
+            "ok": True,
+            "item": item.to_dict(),
+            "override": catalog.user_overrides.get(instrument_id, {}),
+        }
+
+    def _handle_catalog_resolve_role(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Resolve the default instrument for a track role using priority routing.
+
+        Params:
+            role (str): Required canonical role or family name.
+            genre (str): Optional genre context.
+            track_name (str): Optional track name context.
+        """
+        role = params.get("role")
+        if not role or not isinstance(role, str):
+            raise TypeError("Missing required param: role")
+
+        genre = str(params.get("genre", "") or "")
+        track_name = str(params.get("track_name", "") or "")
+        catalog = self._get_instrument_catalog()
+        resolved = catalog.resolve_default_for_role(
+            role=role,
+            genre=genre,
+            track_name=track_name,
+        )
+        return {
+            "ok": True,
+            "role": role,
+            "genre": genre,
+            "track_name": track_name,
+            "resolved": resolved.to_dict() if resolved is not None else None,
+            "fallback": "gm_sf2" if resolved is None else None,
         }
 
     # ------------------------------------------------------------------

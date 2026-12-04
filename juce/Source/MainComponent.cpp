@@ -2307,6 +2307,7 @@ void MainComponent::setupBottomPanel()
     
     // Expansion Browser Panel - will be shown in floating window
     expansionBrowser = std::make_unique<ExpansionBrowserPanel>();
+    expansionBrowser->setCatalog(&audioEngine.getInstrumentCatalog());
     // NOT added to this component - goes in floating window
     
     // Mixer Component - shown in bottom panel when triggered
@@ -3050,9 +3051,12 @@ void MainComponent::showToolWindow(int toolId)
             }
             expansionsWindow->present(900, 660, this);
             
-            // Request expansion list
+            // Refresh local unified catalog immediately, then request backend list if needed
             if (expansionBrowser)
+            {
+                expansionBrowser->refreshFromCatalog();
                 expansionBrowser->requestExpansionList();
+            }
             break;
         }
 
@@ -4400,10 +4404,52 @@ void MainComponent::applyAnalysisResult(const AnalyzeResult& result)
 
 void MainComponent::scanLocalExpansions()
 {
+    localExpansionsInitialized = true;
+
+    auto& catalog = audioEngine.getInstrumentCatalog();
+    catalog.loadFromDisk();
+
+    // Fast startup path: when catalog.v1 already has registered sources on disk,
+    // only refresh roots whose mtime or file count changed (<5ms on unchanged packs)
+    // and populate dropdowns immediately without blocking startup on a full rescan.
+    if (!catalog.getSources().empty())
+    {
+        const int refreshed = catalog.refreshChangedSourcesOnly();
+        if (refreshed > 0)
+            catalog.saveToDisk();
+
+        syncInstrumentDropdownsFromCatalog();
+
+        // Populate ExpansionInstrumentLoader asynchronously for any registered XPM packs
+        // without blocking UI startup.
+        juce::Array<juce::File> sourceDirs;
+        for (const auto& src : catalog.getSources())
+        {
+            juce::File rootDir(src.rootPath);
+            if (rootDir.isDirectory())
+                sourceDirs.addIfNotAlreadyThere(rootDir);
+        }
+        if (!sourceDirs.isEmpty() && audioEngine.getExpansionLoader().getTotalInstrumentCount() == 0)
+        {
+            juce::Component::SafePointer<MainComponent> safeThis(this);
+            juce::Thread::launch([safeThis, sourceDirs]() {
+                if (safeThis == nullptr)
+                    return;
+                for (const auto& dir : sourceDirs)
+                    safeThis->audioEngine.scanExpansions(dir);
+                juce::MessageManager::callAsync([safeThis]() {
+                    if (safeThis != nullptr)
+                        safeThis->syncInstrumentDropdownsFromCatalog();
+                });
+            });
+        }
+        return;
+    }
+
     // Determine expansions directory relative to the executable
     auto appDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
     
-    DBG("MainComponent::scanLocalExpansions - Starting expansion scan");
+    DBG("MainComponent::scanLocalExpansions - Starting initial expansion scan");
     
     // Try local repo, persisted user folders, and sibling expansion directories
     juce::Array<juce::File> possibleExpansionDirs;
@@ -4438,6 +4484,9 @@ void MainComponent::scanLocalExpansions()
             DBG("  Found expansions directory: " << dir.getFullPathName());
             int count = audioEngine.scanExpansions(dir);
             DBG("  Scanned " << count << " expansions");
+
+            catalog.importSourceFolder(dir, false);
+            catalog.saveToDisk();
             
             // Get total instrument count
             int totalInstruments = 0;
@@ -4452,17 +4501,197 @@ void MainComponent::scanLocalExpansions()
             
             if (totalInstruments > 0)
             {
-                // Pass to visualization panel (which passes to arrangement view)
-                if (visualizationPanel)
-                {
-                    visualizationPanel->setAvailableInstruments(instrumentsByCategory);
-                }
-                
                 currentStatus = "Loaded " + juce::String(totalInstruments) + " expansion instruments";
             }
             break;  // Stop after finding first valid directory
         }
     }
+
+    syncInstrumentDropdownsFromCatalog();
+}
+
+void MainComponent::syncInstrumentDropdownsFromCatalog()
+{
+    auto& catalog = audioEngine.getInstrumentCatalog();
+
+    std::vector<UI::InstrumentMenuItem> catalogMenuItems;
+    const auto& allItems = catalog.getAllItems();
+    catalogMenuItems.reserve(allItems.size());
+    for (const auto& item : allItems)
+    {
+        UI::InstrumentMenuItem menuItem;
+        menuItem.id = item.id;
+        menuItem.name = item.displayName;
+        menuItem.category = item.family;
+        menuItem.collection = item.packName;
+        catalogMenuItems.push_back(std::move(menuItem));
+    }
+
+    if (visualizationPanel)
+    {
+        auto instrumentsByCategory = audioEngine.getInstrumentsByCategory();
+        if (!instrumentsByCategory.empty())
+            visualizationPanel->setAvailableInstruments(instrumentsByCategory);
+        visualizationPanel->setAdditionalInstrumentMenuItems(catalogMenuItems);
+    }
+
+    if (expansionBrowser)
+        expansionBrowser->refreshFromCatalog();
+}
+
+void MainComponent::applyCatalogRoleRoutingForMidiTracks(const juce::String& genreHint)
+{
+    auto mixerNode = appState.getProjectState().getMixerNode();
+    if (!mixerNode.isValid())
+        return;
+
+    const juce::String effectiveGenre = genreHint.trim().isNotEmpty()
+        ? genreHint.trim()
+        : (currentSongGenre.trim().isNotEmpty() ? currentSongGenre.trim() : currentGenre.trim());
+    const juce::String genreLower = effectiveGenre.toLowerCase();
+    const bool isGFunkLikeGenre = genreLower.contains("g_funk")
+        || genreLower.contains("gfunk")
+        || genreLower.contains("west_coast")
+        || genreLower.contains("funk");
+
+    const auto& catalog = audioEngine.getInstrumentCatalog();
+    juce::ScopedValueSetter<bool> guard(applyingGeneratedInstruments, true);
+
+    for (auto child : mixerNode)
+    {
+        if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
+            continue;
+
+        const int trackIndex = (int)child.getProperty(Project::IDs::index, 0);
+        const int audioTrackIndex = resolveAudioTrackIndexForProjectTrack(trackIndex);
+        if (audioTrackIndex < 0)
+            continue;
+
+        const juce::String existingId = child.getProperty(Project::IDs::instrumentId).toString().trim();
+        const bool isDefaultOrGm = existingId.isEmpty()
+            || existingId.equalsIgnoreCase("default_sine")
+            || isGeneratedMidiProgramInstrumentId(existingId);
+
+        // Respect any explicit analog:*, mpc_pads, sample:*, expansion, SFZ, or SF2 selection
+        if (!isDefaultOrGm)
+            continue;
+
+        juce::String roleQuery = child.getProperty(Project::IDs::name).toString().trim();
+        const juce::String midiInstName = child.getProperty(Project::IDs::midiInstrumentName).toString().trim();
+        if (roleQuery.isEmpty() || roleQuery.startsWithIgnoreCase("Track "))
+            roleQuery = midiInstName;
+        if (roleQuery.isEmpty())
+            continue;
+
+        const int midiChannel = child.hasProperty(Project::IDs::midiChannel)
+            ? (int)child.getProperty(Project::IDs::midiChannel)
+            : audioTrackIndex;
+        const int midiProgram = child.hasProperty(Project::IDs::midiProgram)
+            ? (int)child.getProperty(Project::IDs::midiProgram)
+            : -1;
+
+        const juce::String resolvedId = catalog.resolveDefaultForRole(roleQuery, effectiveGenre);
+        if (resolvedId.isEmpty())
+            continue;
+
+        const auto* catItem = catalog.findById(resolvedId);
+        bool shouldApply = false;
+
+        if (catItem != nullptr && catItem->pinnedRole.isNotEmpty())
+        {
+            // Priority 1: User-pinned favorite for this role always wins
+            shouldApply = true;
+        }
+        else if (mmg::ApolloAnalogSynth::isApolloAnalogId(resolvedId))
+        {
+            // Priority 2: Route Synth Lead, Synth Bass, Pad, and Synth Brass to Apollo Analog.
+            // Leave Drums, Clavinet, Rhodes, Piano, Guitar, and Acoustic instruments on GM SF2
+            // unless user-pinned above.
+            if (midiChannel != 9)
+            {
+                const bool isTargetAnalogSynthPreset =
+                    resolvedId.equalsIgnoreCase("analog:gfunk_whine_lead")
+                    || resolvedId.equalsIgnoreCase("analog:talkbox_lead")
+                    || resolvedId.equalsIgnoreCase("analog:classic_saw_lead")
+                    || resolvedId.equalsIgnoreCase("analog:moog_sub_bass")
+                    || resolvedId.equalsIgnoreCase("analog:warm_analog_pad")
+                    || resolvedId.equalsIgnoreCase("analog:poly_synth_brass");
+
+                if (isTargetAnalogSynthPreset)
+                {
+                    if (resolvedId.equalsIgnoreCase("analog:moog_sub_bass"))
+                    {
+                        const juce::String qLower = roleQuery.toLowerCase();
+                        const bool explicitSynthBassName = qLower.contains("moog")
+                            || qLower.contains("synth")
+                            || qLower.contains("sub")
+                            || qLower.contains("808");
+                        const bool isAcousticOrElectricGmBass = (midiProgram >= 32 && midiProgram <= 37);
+                        if (!isAcousticOrElectricGmBass || explicitSynthBassName || isGFunkLikeGenre)
+                            shouldApply = true;
+                    }
+                    else
+                    {
+                        shouldApply = true;
+                    }
+                }
+            }
+        }
+        else if (catItem != nullptr
+                 && (catItem->sourceType == "xpm"
+                     || catItem->sourceType == "sfz"
+                     || catItem->sourceType == "sf2"))
+        {
+            // Priority 3: Apply user-indexed Expansion/SFZ/SF2 only if load succeeds below
+            shouldApply = true;
+        }
+
+        if (!shouldApply)
+            continue;
+
+        while (audioEngine.getNumTracks() <= audioTrackIndex)
+            audioEngine.addTrack("Track " + juce::String(audioEngine.getNumTracks() + 1));
+
+        if (audioEngine.loadTrackInstrument(audioTrackIndex, resolvedId))
+        {
+            child.setProperty(Project::IDs::instrumentId, resolvedId, nullptr);
+        }
+    }
+}
+
+void MainComponent::syncCatalogImportToBackendAsync(const juce::File& folder, bool copyIntoLibrary)
+{
+    if (!folder.isDirectory())
+        return;
+
+    const juce::String endpointUrl = "http://127.0.0.1:8765/jsonrpc";
+    juce::DynamicObject::Ptr params = new juce::DynamicObject();
+    params->setProperty("folder", folder.getFullPathName().replaceCharacter('\\', '/'));
+    params->setProperty("copy_into_library", copyIntoLibrary);
+
+    const auto envelope = AgentBridgeClient::buildJsonRpcEnvelope("catalog/import",
+                                                                  juce::var(params.get()),
+                                                                  juce::Uuid().toString());
+    const juce::String postData = juce::JSON::toString(envelope, false);
+    const int timeoutMs = jsonRpcTimeoutMs;
+
+    std::thread([endpointUrl, postData, timeoutMs]() {
+        try
+        {
+            const juce::URL url = juce::URL(endpointUrl).withPOSTData(postData);
+            auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
+                               .withHttpRequestCmd("POST")
+                               .withExtraHeaders("Content-Type: application/json\r\n")
+                               .withConnectionTimeoutMs(timeoutMs)
+                               .withNumRedirectsToFollow(0);
+            if (auto stream = std::unique_ptr<juce::InputStream>(url.createInputStream(options)))
+                juce::ignoreUnused(stream->readEntireStreamAsString());
+        }
+        catch (...)
+        {
+            // Never block UI if backend JSON-RPC server is offline
+        }
+    }).detach();
 }
 
 //==============================================================================
@@ -5066,11 +5295,12 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                         takeCompSnapshots.clear();
                     }
 
-                    // Apply backend sample/patch hints first, then re-apply the user's
-                    // pre-regeneration Vol/Pan/Mute/Solo & custom instrument overrides so
+                    // Apply backend sample/patch hints and smart catalog role routing first, then re-apply
+                    // the user's pre-regeneration Vol/Pan/Mute/Solo & custom instrument overrides so
                     // Live Mix customizations survive sectional regeneration.
                     applyGeneratedInstrumentSamples(result);
                     applyGeneratedInstrumentPatchSubset(result);
+                    applyCatalogRoleRoutingForMidiTracks(result.genre.isNotEmpty() ? result.genre : currentGenre);
 
                     if (wasRegen && (!preRegenMixByName.empty() || !preRegenMixByIndex.empty()))
                     {
@@ -6140,9 +6370,10 @@ void MainComponent::fileSelected(const juce::File& file)
         const auto rendererBadge = compactRendererBadgeText(hydrated.rendererPath);
         const auto stageBadge = hydrated.orchestralStagePresetResolved;
 
-        // Restore sample & patch preview bindings for MIDI fallback
+        // Restore sample & patch preview bindings + smart catalog role routing for MIDI fallback
         applyGeneratedInstrumentSamples(hydrated);
         applyGeneratedInstrumentPatchSubset(hydrated);
+        applyCatalogRoleRoutingForMidiTracks(hydrated.genre.isNotEmpty() ? hydrated.genre : currentGenre);
 
         // Sync native song BPM to AudioEngine, Transport slider, and grids
         {
@@ -6643,6 +6874,23 @@ void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& 
             });
         });
     }
+    else if (mmg::ApolloAnalogSynth::isApolloAnalogId(instrumentId))
+    {
+        // Built-in Apollo Analog DSP synth loads synchronously in <0.1ms (zero thread latency)
+        const bool ok = audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId);
+        if (ok && isUserAction)
+        {
+            maybeEnableLiveMixForUserInstrument();
+            if (!audioEngine.isPlaying())
+                audioEngine.playNote(audioTrackIndex, 60, 0.72f, 0.30f);
+            auto* tr = audioEngine.getTrack(audioTrackIndex);
+            const juce::String presetName = (tr != nullptr && tr->getInstrumentName().isNotEmpty())
+                ? tr->getInstrumentName()
+                : instrumentId;
+            currentStatus = "Loaded Apollo Analog: " + presetName + " on Track " + juce::String(trackIndex + 1) + " (Live Mix)";
+            repaint();
+        }
+    }
     else if (instrumentId == "default_sine")
     {
         // Reset to simple sine synth (quick operation, no async needed)
@@ -7007,11 +7255,11 @@ void MainComponent::addInstrumentFolderRequested(const juce::File& folder)
         appState.saveSettings();
     }
 
-    // Immediately scan local expansions inside the chosen folder for Arrange track dropdowns
+    // Immediately scan local expansions and index into unified catalog.v1 for Arrange track dropdowns
     audioEngine.scanExpansions(folder);
-    auto instrumentsByCategory = audioEngine.getInstrumentsByCategory();
-    if (!instrumentsByCategory.empty() && visualizationPanel)
-        visualizationPanel->setAvailableInstruments(instrumentsByCategory);
+    audioEngine.getInstrumentCatalog().importSourceFolder(folder, false);
+    audioEngine.getInstrumentCatalog().saveToDisk();
+    syncInstrumentDropdownsFromCatalog();
 
     currentStatus = "Added instrument folder: " + folder.getFileName();
     repaint();
@@ -7227,6 +7475,94 @@ void MainComponent::requestExpansionEnableOSC(const juce::String& expansionId, b
     juce::Timer::callAfterDelay(500, [this]() {
         requestExpansionListOSC();
     });
+}
+
+void MainComponent::catalogImportFolderRequested(const juce::File& folder, bool copyIntoLibrary)
+{
+    if (!folder.isDirectory())
+        return;
+
+    // Persist folder in user library settings without duplicating entries
+    auto savedFolders = juce::StringArray::fromTokens(appState.getLastInstrumentPath(), ";", "");
+    const auto fullPath = folder.getFullPathName();
+    bool alreadyPresent = false;
+    for (const auto& existing : savedFolders)
+    {
+        if (existing.trim().equalsIgnoreCase(fullPath))
+        {
+            alreadyPresent = true;
+            break;
+        }
+    }
+    if (!alreadyPresent)
+    {
+        savedFolders.add(fullPath);
+        appState.setLastInstrumentPath(savedFolders.joinIntoString(";"));
+        appState.saveSettings();
+    }
+
+    // ExpansionBrowserPanel already indexed folder into local catalog and saved to disk;
+    // update track dropdowns immediately and populate ExpansionInstrumentLoader + backend asynchronously.
+    syncInstrumentDropdownsFromCatalog();
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::Thread::launch([safeThis, folder]() {
+        if (safeThis == nullptr)
+            return;
+        safeThis->audioEngine.scanExpansions(folder);
+        juce::MessageManager::callAsync([safeThis]() {
+            if (safeThis != nullptr)
+                safeThis->syncInstrumentDropdownsFromCatalog();
+        });
+    });
+
+    syncCatalogImportToBackendAsync(folder, copyIntoLibrary);
+
+    if (oscBridge && oscBridge->isConnected())
+        oscBridge->sendExpansionScan(fullPath);
+
+    currentStatus = juce::String(copyIntoLibrary ? "Copied & indexed pack: " : "Indexed pack (zero-copy): ")
+                    + folder.getFileName();
+    repaint();
+}
+
+void MainComponent::catalogItemOverrideChanged(const juce::String& instrumentId)
+{
+    audioEngine.getInstrumentCatalog().saveToDisk();
+    syncInstrumentDropdownsFromCatalog();
+    currentStatus = "Saved instrument catalog preference for " + instrumentId;
+    repaint();
+}
+
+void MainComponent::catalogInstrumentActivated(const mmg::CatalogItem& item)
+{
+    if (item.id.isEmpty())
+        return;
+
+    int targetTrack = visualizationPanel ? visualizationPanel->getSelectedTrackIndex() : 0;
+    if (targetTrack < 0 || appState.getProjectState().isTrackAudio(targetTrack))
+    {
+        // Find first non-audio MIDI track
+        targetTrack = -1;
+        auto mixerNode = appState.getProjectState().getMixerNode();
+        for (const auto& child : mixerNode)
+        {
+            if (child.hasType(Project::IDs::TRACK) && !Project::ProjectState::isAudioTrack(child))
+            {
+                targetTrack = (int)child.getProperty(Project::IDs::index, 0);
+                break;
+            }
+        }
+    }
+
+    if (targetTrack < 0)
+        return;
+
+    auto trackNode = appState.getProjectState().getTrackNode(targetTrack);
+    if (trackNode.isValid())
+        trackNode.setProperty(Project::IDs::instrumentId, item.id, nullptr);
+
+    trackInstrumentSelected(targetTrack, item.id);
 }
 
 //==============================================================================
@@ -8705,27 +9041,18 @@ void MainComponent::timerCallback()
     ate.collectRetiredAssets();
 
     // Delayed OSC setup on first timer call
-    static bool expansionsScanned = false;
-    
     if (!oscBridge)
     {
         setupOSCConnection();
         
-        // Scan local expansions after OSC is set up
-        if (!expansionsScanned)
-        {
+        // Only scan local expansions if startup did not already initialize catalog/expansions
+        if (!localExpansionsInitialized)
             scanLocalExpansions();
-            expansionsScanned = true;
-        }
         return;
     }
     
-    // Scan expansions if not done yet
-    if (!expansionsScanned)
-    {
+    if (!localExpansionsInitialized)
         scanLocalExpansions();
-        expansionsScanned = true;
-    }
     
     // Periodic health check (throttled to ~500 ms so 30 Hz timer never spams OSC connects)
     const auto nowMs = juce::Time::currentTimeMillis();

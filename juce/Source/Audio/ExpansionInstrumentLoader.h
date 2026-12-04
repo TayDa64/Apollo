@@ -153,7 +153,15 @@ private:
     
     bool parseXpmFile(const juce::File& xpmFile, InstrumentDefinition& outInstrument);
     juce::String categorizeInstrument(const juce::String& filename) const;
+    juce::String categorizeInstrumentFromPath(const juce::File& xpmFile,
+                                              const juce::File& rootFolder,
+                                              const juce::String& programName) const;
     juce::String sanitizeId(const juce::String& name) const;
+    static bool shouldSkipDirectoryName(const juce::String& dirName);
+    static void collectXpmFilesRecursive(const juce::File& folder,
+                                         int currentDepth,
+                                         int maxDepth,
+                                         juce::Array<juce::File>& outFiles);
     
     //==========================================================================
     // Members

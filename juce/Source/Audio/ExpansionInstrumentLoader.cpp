@@ -9,12 +9,52 @@
 */
 
 #include "ExpansionInstrumentLoader.h"
+#include <algorithm>
 
 namespace mmg
 {
 
 //==============================================================================
 ExpansionInstrumentLoader::ExpansionInstrumentLoader() {}
+
+bool ExpansionInstrumentLoader::shouldSkipDirectoryName(const juce::String& dirName)
+{
+    if (dirName.isEmpty())
+        return true;
+    if (dirName.startsWithChar('.') || dirName.startsWithChar('_'))
+        return true;
+    if (dirName.equalsIgnoreCase("__MACOSX") || dirName.equalsIgnoreCase(".git"))
+        return true;
+    return false;
+}
+
+void ExpansionInstrumentLoader::collectXpmFilesRecursive(const juce::File& folder,
+                                                         int currentDepth,
+                                                         int maxDepth,
+                                                         juce::Array<juce::File>& outFiles)
+{
+    if (currentDepth > maxDepth || !folder.isDirectory())
+        return;
+
+    auto childFiles = folder.findChildFiles(juce::File::findFiles, false);
+    for (const auto& file : childFiles)
+    {
+        if (file.hasFileExtension("xpm"))
+            outFiles.add(file);
+    }
+
+    if (currentDepth == maxDepth)
+        return;
+
+    auto subDirs = folder.findChildFiles(juce::File::findDirectories, false);
+    for (const auto& subDir : subDirs)
+    {
+        if (shouldSkipDirectoryName(subDir.getFileName()))
+            continue;
+
+        collectXpmFilesRecursive(subDir, currentDepth + 1, maxDepth, outFiles);
+    }
+}
 
 //==============================================================================
 // Scanning
@@ -24,116 +64,133 @@ bool ExpansionInstrumentLoader::scanExpansion(const juce::File& expansionFolder)
 {
     if (!expansionFolder.isDirectory())
         return false;
-    
+
     DBG("ExpansionInstrumentLoader: Scanning " << expansionFolder.getFullPathName());
-    
-    // Look for the actual expansion content folder
-    // MPC expansions often have nested structure: 
-    // /Expansion Name/Expansion Name-Version/Expansion Name/ (with XPM files)
-    juce::File contentFolder = expansionFolder;
-    
-    // Recursively search for folder containing .xpm files (up to 3 levels deep)
-    std::function<juce::File(const juce::File&, int)> findXpmFolder = [&](const juce::File& folder, int depth) -> juce::File {
-        if (depth > 3) return juce::File();
-        
-        // Check this folder for XPM files
-        auto xpmFiles = folder.findChildFiles(juce::File::findFiles, false, "*.xpm");
-        if (!xpmFiles.isEmpty())
-            return folder;
-        
-        // Check subdirectories
-        auto subDirs = folder.findChildFiles(juce::File::findDirectories, false);
-        for (const auto& subDir : subDirs)
-        {
-            // Skip hidden folders and system folders
-            if (subDir.getFileName().startsWithChar('.') || 
-                subDir.getFileName().startsWithChar('_'))
-                continue;
-            
-            auto result = findXpmFolder(subDir, depth + 1);
-            if (result.exists())
-                return result;
-        }
-        
-        return juce::File();
-    };
-    
-    contentFolder = findXpmFolder(expansionFolder, 0);
-    
-    if (!contentFolder.exists())
-    {
-        DBG("  No folder with XPM files found");
-        return false;
-    }
-    
-    DBG("  Found content folder: " << contentFolder.getFullPathName());
-    
-    // Find all XPM files (only Inst-* pattern for keygrouped instruments)
-    auto xpmFiles = contentFolder.findChildFiles(juce::File::findFiles, false, "Inst-*.xpm");
-    
-    if (xpmFiles.isEmpty())
-    {
-        // Also try RnB-Kit-* pattern for drum kits
-        xpmFiles = contentFolder.findChildFiles(juce::File::findFiles, false, "*.xpm");
-    }
-    
+
+    // Collect ALL .xpm files recursively across all nested and sibling subfolders (up to depth 10)
+    juce::Array<juce::File> xpmFiles;
+    collectXpmFilesRecursive(expansionFolder, 0, 10, xpmFiles);
+
     if (xpmFiles.isEmpty())
     {
         DBG("  No XPM files found");
         return false;
     }
-    
+
+    // Sort deterministically by full path so ordering is stable across filesystems
+    std::sort(xpmFiles.begin(), xpmFiles.end(),
+              [](const juce::File& a, const juce::File& b)
+              {
+                  return a.getFullPathName().compareIgnoreCase(b.getFullPathName()) < 0;
+              });
+
     DBG("  Found " << xpmFiles.size() << " XPM files");
-    
-    // Create expansion definition
+
+    // Determine expansion root & display name
+    // If all XPM files live directly inside a single nested folder with a different name
+    // (classic MPC wrapper /Pack/Pack-1.0/Pack/*.xpm), keep clean expansion metadata.
+    juce::File commonContentFolder = expansionFolder;
+    {
+        bool allSameParent = true;
+        juce::File firstParent = xpmFiles[0].getParentDirectory();
+        for (int i = 1; i < xpmFiles.size(); ++i)
+        {
+            if (xpmFiles[i].getParentDirectory() != firstParent)
+            {
+                allSameParent = false;
+                break;
+            }
+        }
+        if (allSameParent && firstParent.exists())
+            commonContentFolder = firstParent;
+    }
+
     ExpansionDefinition expansion;
-    expansion.path = contentFolder;
-    expansion.name = contentFolder.getFileName();
-    expansion.id = sanitizeId(expansion.name);
-    
-    // Try to extract version from parent folder name
+    expansion.path = expansionFolder;
+    expansion.name = expansionFolder.getFileName();
+
+    // Try to extract version from root folder name (e.g. "Funk o Rama-1.0.5")
     juce::String parentName = expansionFolder.getFileName();
     auto dashIndex = parentName.lastIndexOf("-");
     if (dashIndex > 0)
     {
-        expansion.version = parentName.substring(dashIndex + 1);
-        // Also use cleaner name if available
-        if (expansion.name.isEmpty())
-            expansion.name = parentName.substring(0, dashIndex);
+        juce::String suffix = parentName.substring(dashIndex + 1).trim();
+        if (suffix.isNotEmpty() && suffix.containsOnly("0123456789."))
+        {
+            expansion.version = suffix;
+            expansion.name = parentName.substring(0, dashIndex).trim();
+        }
     }
-    
-    // Parse each XPM file
+
+    if (expansion.name.isEmpty())
+        expansion.name = commonContentFolder.getFileName();
+
+    expansion.id = sanitizeId(expansion.name);
+
+    // Parse each discovered XPM file across all subfolders
     for (const auto& xpmFile : xpmFiles)
     {
         InstrumentDefinition instrument;
-        
+
         if (parseXpmFile(xpmFile, instrument))
         {
+            const juce::String pathCategory = categorizeInstrumentFromPath(xpmFile, expansionFolder, instrument.name);
+            if (pathCategory.isNotEmpty())
+                instrument.category = pathCategory;
+
+            instrument.isChromatic = (instrument.category == "bass" ||
+                                      instrument.category == "keys" ||
+                                      instrument.category == "synth" ||
+                                      instrument.category == "pad" ||
+                                      instrument.category == "guitar" ||
+                                      instrument.category == "lead" ||
+                                      instrument.category == "brass" ||
+                                      instrument.category == "strings");
+
             instrument.expansionId = expansion.id;
             instrument.expansionName = expansion.name;
-            instrument.expansionPath = contentFolder;
-            
+            instrument.expansionPath = xpmFile.getParentDirectory();
+
+            // Disambiguate duplicate instrument IDs across sibling folders while preserving
+            // backward-compatible sanitizeId(programName) for unique instruments.
+            if (instrumentLookup.find(instrument.id) != instrumentLookup.end()
+                && instrumentLookup[instrument.id].xpmFile != xpmFile)
+            {
+                juce::String parentSlug = sanitizeId(xpmFile.getParentDirectory().getFileName());
+                if (parentSlug.isNotEmpty())
+                    instrument.id = instrument.id + "_" + parentSlug;
+                int disambig = 2;
+                juce::String baseId = instrument.id;
+                while (instrumentLookup.find(instrument.id) != instrumentLookup.end()
+                       && instrumentLookup[instrument.id].xpmFile != xpmFile)
+                {
+                    instrument.id = baseId + "_" + juce::String(disambig++);
+                }
+            }
+
             // Add to category
             expansion.instruments[instrument.category].push_back(instrument);
             if (!expansion.categories.contains(instrument.category))
                 expansion.categories.add(instrument.category);
-            
+
             // Add to lookup
             instrumentLookup[instrument.id] = instrument;
-            
-            DBG("  Loaded: " << instrument.name << " (" << instrument.category << ") with " 
+
+            DBG("  Loaded: " << instrument.name << " (" << instrument.category << ") with "
                 << instrument.zones.size() << " zones");
         }
     }
-    
+
     if (expansion.getTotalInstrumentCount() > 0)
     {
-        expansions[expansion.id] = std::move(expansion);
-        DBG("  Expansion loaded: " << expansion.name << " with " 
-            << expansion.getTotalInstrumentCount() << " instruments");
+        const juce::String expId = expansion.id;
+        const juce::String expName = expansion.name;
+        const int totalCount = expansion.getTotalInstrumentCount();
+        expansions[expId] = std::move(expansion);
+        DBG("  Expansion loaded: " << expName << " with " << totalCount << " instruments");
         return true;
     }
-    
+
     return false;
 }
 
@@ -141,19 +198,28 @@ int ExpansionInstrumentLoader::scanExpansionsDirectory(const juce::File& expansi
 {
     if (!expansionsDir.isDirectory())
         return 0;
-    
+
     int count = 0;
     auto subDirs = expansionsDir.findChildFiles(juce::File::findDirectories, false);
-    
+
     for (const auto& dir : subDirs)
     {
+        if (shouldSkipDirectoryName(dir.getFileName()))
+            continue;
         if (scanExpansion(dir))
             count++;
     }
-    
-    DBG("ExpansionInstrumentLoader: Loaded " << count << " expansions with " 
+
+    if (count == 0)
+    {
+        // Also support pointing directly at a single expansion folder containing XPMs
+        if (scanExpansion(expansionsDir))
+            count = 1;
+    }
+
+    DBG("ExpansionInstrumentLoader: Loaded " << count << " expansions with "
         << getTotalInstrumentCount() << " total instruments");
-    
+
     return count;
 }
 
@@ -398,13 +464,17 @@ bool ExpansionInstrumentLoader::parseXpmFile(const juce::File& xpmFile, Instrume
             if (panEl)
                 zone.pan = (float)panEl->getAllSubText().getDoubleValue();
             
-            // Resolve sample file path
-            juce::File sampleFile = xpmFile.getParentDirectory().getChildFile(sampleName + ".WAV");
+            // Resolve sample file path relative to the XPM's own directory (or Samples/ subfolder)
+            const juce::File xpmDir = xpmFile.getParentDirectory();
+            juce::File sampleFile = xpmDir.getChildFile(sampleName + ".WAV");
             if (!sampleFile.existsAsFile())
-            {
-                // Try lowercase
-                sampleFile = xpmFile.getParentDirectory().getChildFile(sampleName + ".wav");
-            }
+                sampleFile = xpmDir.getChildFile(sampleName + ".wav");
+            if (!sampleFile.existsAsFile())
+                sampleFile = xpmDir.getChildFile(sampleName);
+            if (!sampleFile.existsAsFile())
+                sampleFile = xpmDir.getChildFile("Samples").getChildFile(sampleName + ".wav");
+            if (!sampleFile.existsAsFile())
+                sampleFile = xpmDir.getChildFile("Samples").getChildFile(sampleName + ".WAV");
             
             if (sampleFile.existsAsFile())
             {
@@ -437,6 +507,50 @@ juce::String ExpansionInstrumentLoader::categorizeInstrument(const juce::String&
         if (filename.startsWithIgnoreCase(pattern.prefix))
             return pattern.category;
     }
+    return "other";
+}
+
+juce::String ExpansionInstrumentLoader::categorizeInstrumentFromPath(const juce::File& xpmFile,
+                                                                     const juce::File& rootFolder,
+                                                                     const juce::String& programName) const
+{
+    // Preserve exact legacy prefix classification when it matches
+    const juce::String legacyCat = categorizeInstrument(programName);
+    if (legacyCat != "other")
+        return legacyCat;
+
+    const juce::String relPath = xpmFile.getRelativePathFrom(rootFolder).replaceCharacter('\\', '/');
+    const juce::String combined = (relPath + " " + programName).toLowerCase();
+
+    if (combined.contains("drumkit") || combined.contains("kit-") || combined.contains("/kits/") || combined.contains(" kit"))
+        return "drumkits";
+    if (combined.contains("drum") || combined.contains("kick") || combined.contains("snare")
+        || combined.contains("hihat") || combined.contains("hi-hat") || combined.contains("perc")
+        || combined.contains("clap") || combined.contains("cymbal"))
+        return "drums";
+    if (combined.contains("bass") || combined.contains("808") || combined.contains("sub") || combined.contains("moog"))
+        return "bass";
+    if (combined.contains("pad") || combined.contains("atmos") || combined.contains("drone"))
+        return "pad";
+    if (combined.contains("key") || combined.contains("piano") || combined.contains("rhodes")
+        || combined.contains("rhds") || combined.contains("wurli") || combined.contains("clav")
+        || combined.contains("organ"))
+        return "keys";
+    if (combined.contains("lead") || combined.contains("synth") || combined.contains("whine")
+        || combined.contains("whistle") || combined.contains("talkbox") || combined.contains("saw"))
+        return "synth";
+    if (combined.contains("brass") || combined.contains("horn") || combined.contains("trumpet") || combined.contains("sax"))
+        return "brass";
+    if (combined.contains("string") || combined.contains("violin") || combined.contains("cello") || combined.contains("orch"))
+        return "strings";
+    if (combined.contains("guitar") || combined.contains("gtr") || combined.contains("krar"))
+        return "guitar";
+    if (combined.contains("vocal") || combined.contains("vox") || combined.contains("choir"))
+        return "vocals";
+    if (combined.contains("/fx/") || combined.contains("_fx") || combined.contains("-fx")
+        || combined.contains("riser") || combined.contains("sweep") || combined.contains("impact"))
+        return "fx";
+
     return "other";
 }
 

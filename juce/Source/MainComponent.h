@@ -174,6 +174,9 @@ public:
     void requestImportExpansionOSC(const juce::String& path) override;
     void requestScanExpansionsOSC(const juce::String& directory) override;
     void requestExpansionEnableOSC(const juce::String& expansionId, bool enabled) override;
+    void catalogImportFolderRequested(const juce::File& folder, bool copyIntoLibrary) override;
+    void catalogItemOverrideChanged(const juce::String& instrumentId) override;
+    void catalogInstrumentActivated(const mmg::CatalogItem& item) override;
     
     //==============================================================================
     // OSCBridge::Listener expansion callbacks
@@ -340,6 +343,10 @@ private:
     void applyDefaultSynthSettingsForTrackFromProjectState(int trackIndex);
     void applyGeneratedInstrumentSamples(const GenerationResult& result);
     void applyGeneratedInstrumentPatchSubset(const GenerationResult& result);
+    void applyCatalogRoleRoutingForMidiTracks(const juce::String& genreHint);
+    void syncInstrumentDropdownsFromCatalog();
+    void syncCatalogImportToBackendAsync(const juce::File& folder, bool copyIntoLibrary);
+    bool localExpansionsInitialized = false;
     static constexpr int timelineHeight = Layout::timelineHeightDefault;
     static constexpr int promptPanelWidth = Layout::sidebarWidthDefault;
     static constexpr int padding = Layout::paddingSM;

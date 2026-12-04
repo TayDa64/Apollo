@@ -9,6 +9,7 @@
 */
 
 #include "TrackHeaderComponent.h"
+#include "../../Audio/ApolloAnalogSynth.h"
 #include "../Theme/ThemeManager.h"
 #include "../Theme/LayoutConstants.h"
 #include <algorithm>
@@ -27,8 +28,43 @@ constexpr int kLoadSfzComboId = 1000001;
 constexpr int kBrowseInstrumentsComboId = 1000002;
 constexpr int kGeneratedMidiDisplayComboId = 1000003;
 constexpr int kSearchMenuResultId = 1000004;
+constexpr int kApolloAnalogPresetBaseId = 1001000;
 constexpr int kInstrumentMenuItemBaseId = 200000;
 constexpr int kMaxSearchResults = 120;
+
+juce::String formatApolloAnalogDisplayName(const juce::String& instrumentId)
+{
+    if (!mmg::ApolloAnalogSynth::isApolloAnalogId(instrumentId))
+        return {};
+
+    const auto presets = mmg::ApolloAnalogSynth::getFactoryPresets();
+    for (const auto& preset : presets)
+    {
+        if (instrumentId.equalsIgnoreCase(preset.id))
+            return preset.displayName + " (Analog)";
+    }
+
+    auto slug = instrumentId.fromFirstOccurrenceOf(":", false, false).replaceCharacter('_', ' ').trim();
+    if (slug.isEmpty())
+        return "Apollo Analog";
+    return "Apollo Analog: " + slug;
+}
+
+void appendApolloAnalogSubmenu(juce::PopupMenu& targetMenu, const juce::String& selectedInstrumentId)
+{
+    const auto presets = mmg::ApolloAnalogSynth::getFactoryPresets();
+    juce::PopupMenu analogMenu;
+    for (int i = 0; i < (int)presets.size(); ++i)
+    {
+        const auto& preset = presets[(size_t)i];
+        const juce::String label = preset.displayName + " [" + preset.family + "]";
+        analogMenu.addItem(kApolloAnalogPresetBaseId + i,
+                           label,
+                           true,
+                           selectedInstrumentId.equalsIgnoreCase(preset.id));
+    }
+    targetMenu.addSubMenu("Apollo Analog (" + juce::String((int)presets.size()) + ")", analogMenu, true);
+}
 
 // Audio input selector ComboBox IDs
 constexpr int kAudioInputMonoBaseId = 100;   // 100 + channelIndex (0..15)
@@ -209,6 +245,15 @@ std::shared_ptr<const SharedInstrumentCatalog> buildCatalogFromItemLists(
     };
 
     appendIfUnique(makeDefaultInstrumentMenuItem());
+    for (const auto& preset : mmg::ApolloAnalogSynth::getFactoryPresets())
+    {
+        InstrumentMenuItem analogItem;
+        analogItem.id = preset.id;
+        analogItem.name = preset.displayName + " (Analog)";
+        analogItem.category = preset.family;
+        analogItem.collection = "Apollo Analog";
+        appendIfUnique(analogItem);
+    }
     for (const auto& item : expansionItems)
         appendIfUnique(item);
     for (const auto& item : additionalItems)
@@ -220,7 +265,8 @@ std::shared_ptr<const SharedInstrumentCatalog> buildCatalogFromItemLists(
     {
         const auto& item = catalog->items[(size_t)i];
         if (item.id.isEmpty() || item.id == "default_sine"
-            || item.id.startsWith("gm_program:") || item.id.startsWith("midi:"))
+            || item.id.startsWith("gm_program:") || item.id.startsWith("midi:")
+            || mmg::ApolloAnalogSynth::isApolloAnalogId(item.id))
             continue;
 
         const auto typeLabel = normalizeInstrumentTypeLabel(item.category);
@@ -1546,6 +1592,10 @@ void TrackHeaderComponent::rebuildInstrumentCombo(bool includeCatalogSubmenus)
         if (includeCatalogSubmenus)
         {
             rootMenu->addSeparator();
+            rootMenu->addSectionHeader("Built-In Synth");
+            appendApolloAnalogSubmenu(*rootMenu, selectedInstrumentId);
+
+            rootMenu->addSeparator();
             rootMenu->addItem(kSearchMenuResultId, "Search Instruments...");
             rootMenu->addSeparator();
             rootMenu->addSectionHeader("Browse by Type -> Collection");
@@ -1653,13 +1703,28 @@ void TrackHeaderComponent::onInstrumentSelected()
             setSelectedInstrument(selectedInstrumentId);
         return;
     }
-    else if (selectedId == kLoadSfzComboId)
+    if (selectedId == kLoadSfzComboId)
     {
         listeners.call(&Listener::trackLoadSFZRequested, this);
         // Reset combo to previous selection
         if (!selectedInstrumentId.isEmpty())
             setSelectedInstrument(selectedInstrumentId);
         return;
+    }
+
+    {
+        const auto analogPresets = mmg::ApolloAnalogSynth::getFactoryPresets();
+        if (selectedId >= kApolloAnalogPresetBaseId
+            && selectedId < kApolloAnalogPresetBaseId + (int)analogPresets.size())
+        {
+            const auto& chosen = analogPresets[(size_t)(selectedId - kApolloAnalogPresetBaseId)];
+            selectedInstrumentId = chosen.id;
+            rebuildInstrumentCombo(false);
+            setSelectedInstrument(selectedInstrumentId);
+            listeners.call(&Listener::trackInstrumentChanged, this, selectedInstrumentId);
+            syncToProjectState();
+            return;
+        }
     }
 
     if (selectedId >= kInstrumentMenuItemBaseId && selectedId < kLoadSf2ComboId)
@@ -1738,6 +1803,8 @@ void TrackHeaderComponent::showInstrumentBrowserMenu()
         sharedCatalog = getDefaultSharedCatalog();
 
     juce::PopupMenu menu;
+    appendApolloAnalogSubmenu(menu, selectedInstrumentId);
+    menu.addSeparator();
     menu.addItem(kSearchMenuResultId, "Search Instruments...");
     menu.addSeparator();
 
@@ -1755,6 +1822,21 @@ void TrackHeaderComponent::showInstrumentBrowserMenu()
             {
                 safeThis->showInstrumentSearchDialog();
                 return;
+            }
+
+            {
+                const auto analogPresets = mmg::ApolloAnalogSynth::getFactoryPresets();
+                if (result >= kApolloAnalogPresetBaseId
+                    && result < kApolloAnalogPresetBaseId + (int)analogPresets.size())
+                {
+                    const auto& chosen = analogPresets[(size_t)(result - kApolloAnalogPresetBaseId)];
+                    safeThis->selectedInstrumentId = chosen.id;
+                    safeThis->rebuildInstrumentCombo(false);
+                    safeThis->setSelectedInstrument(safeThis->selectedInstrumentId);
+                    safeThis->listeners.call(&Listener::trackInstrumentChanged, safeThis.getComponent(), safeThis->selectedInstrumentId);
+                    safeThis->syncToProjectState();
+                    return;
+                }
             }
 
             if (result >= kInstrumentMenuItemBaseId && result < kLoadSf2ComboId)
@@ -1923,6 +2005,9 @@ juce::String TrackHeaderComponent::currentInstrumentDisplayName() const
             ? (generatedMidiInstrumentName + " (GM)")
             : (selectedInstrumentId.fromFirstOccurrenceOf(":", false, false) + " (GM)");
     }
+
+    if (mmg::ApolloAnalogSynth::isApolloAnalogId(selectedInstrumentId))
+        return formatApolloAnalogDisplayName(selectedInstrumentId);
 
     const auto index = findInstrumentItemIndex(selectedInstrumentId);
     if (index >= 0 && sharedCatalog && index < (int)sharedCatalog->items.size())

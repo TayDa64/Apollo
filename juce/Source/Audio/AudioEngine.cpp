@@ -269,6 +269,8 @@ void AudioEngine::Track::prepareToPlay(double sampleRate, int samplesPerBlock)
         sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
     if (sfzInstrument)
         sfzInstrument->setSampleRate(currentSampleRate);
+    if (analogSynth)
+        analogSynth->prepare(currentSampleRate, currentBufferSize);
 }
 
 void AudioEngine::Track::allNotesOff(bool allowTailOff)
@@ -282,6 +284,13 @@ void AudioEngine::Track::allNotesOff(bool allowTailOff)
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
         sfzInstrument->allNotesOff();
+    if (analogSynth)
+    {
+        if (allowTailOff)
+            analogSynth->allNotesOff();
+        else
+            analogSynth->reset();
+    }
 }
 
 void AudioEngine::Track::discardPendingMidiAndSilence()
@@ -300,6 +309,8 @@ void AudioEngine::Track::discardPendingMidiAndSilence()
             sf2Instrument->allNotesOff();
         if (sfzInstrument)
             sfzInstrument->allNotesOff();
+        if (analogSynth)
+            analogSynth->reset();
         wasSilencedByMix = true;
     }
 }
@@ -611,6 +622,86 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                 }
                 break;
                 
+            case InstrumentType::ApolloAnalog:
+                if (analogSynth)
+                {
+                    analogSynth->setPitchBendRange(lastPitchRangeSemitones.load(std::memory_order_relaxed));
+
+                    if (midiBuffer.isEmpty() && numDrained == 0)
+                    {
+                        analogSynth->renderNextBlock(tempBuffer, 0, numSamples);
+                    }
+                    else
+                    {
+                        int cursor = 0;
+                        auto it = midiBuffer.begin();
+                        const auto end = midiBuffer.end();
+                        int eIdx = 0;
+
+                        while (it != end || eIdx < numDrained)
+                        {
+                            const int midiPos = (it != end)
+                                ? juce::jlimit(cursor, numSamples, (*it).samplePosition)
+                                : (numSamples + 1);
+                            const int exprPos = (eIdx < numDrained)
+                                ? juce::jlimit(cursor, numSamples, drainedEvents[(size_t)eIdx].sampleOffset)
+                                : (numSamples + 1);
+                            const int nextPos = juce::jmin(midiPos, exprPos);
+
+                            if (nextPos > cursor && nextPos <= numSamples)
+                            {
+                                analogSynth->renderNextBlock(tempBuffer, cursor, nextPos - cursor);
+                                cursor = nextPos;
+                            }
+
+                            struct DeferredAnalogNoteOn
+                            {
+                                int note;
+                                float velocity;
+                            };
+                            std::array<DeferredAnalogNoteOn, 64> deferredNoteOns {};
+                            int numDeferredNoteOns = 0;
+
+                            // Priority 0: note-off events at nextPos
+                            while (it != end && juce::jlimit(cursor, numSamples, (*it).samplePosition) == nextPos)
+                            {
+                                const auto msg = (*it).getMessage();
+                                if (msg.isNoteOn() && msg.getVelocity() > 0)
+                                {
+                                    if (numDeferredNoteOns < static_cast<int>(deferredNoteOns.size()))
+                                        deferredNoteOns[(size_t)numDeferredNoteOns++] = { msg.getNoteNumber(), msg.getFloatVelocity() };
+                                    else
+                                        analogSynth->noteOn(msg.getNoteNumber(), msg.getFloatVelocity());
+                                }
+                                else if (msg.isNoteOff() || (msg.isNoteOn() && msg.getVelocity() == 0))
+                                {
+                                    analogSynth->noteOff(msg.getNoteNumber());
+                                }
+                                ++it;
+                            }
+
+                            // Priority 1: expressive pitchwheel & CC events at nextPos (exact arrival order)
+                            while (eIdx < numDrained
+                                   && juce::jlimit(cursor, numSamples, drainedEvents[(size_t)eIdx].sampleOffset) == nextPos)
+                            {
+                                const auto& ev = drainedEvents[(size_t)eIdx++];
+                                if (ev.kind == ExpressiveKind::PitchWheel)
+                                    analogSynth->setPitchBend(ev.value1);
+                                else
+                                    analogSynth->setController(ev.value1, ev.value2);
+                            }
+
+                            // Priority 2: note-on events at nextPos (inherit updated pitchwheel/CC state)
+                            for (int i = 0; i < numDeferredNoteOns; ++i)
+                                analogSynth->noteOn(deferredNoteOns[(size_t)i].note, deferredNoteOns[(size_t)i].velocity);
+                        }
+
+                        if (cursor < numSamples)
+                            analogSynth->renderNextBlock(tempBuffer, cursor, numSamples - cursor);
+                    }
+                }
+                break;
+
             case InstrumentType::MpcSampleTrack:
                 // Audio is rendered exclusively by MpcPadSampler - never emit Default Sine!
                 break;
@@ -842,6 +933,8 @@ bool AudioEngine::Track::loadInstrumentById(const juce::String& instrumentId,
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
         sfzInstrument->allNotesOff();
+    if (analogSynth)
+        analogSynth->allSoundOff();
     
     if (sampler.loadFromDefinition(*instrument, fmtManager))
     {
@@ -867,6 +960,8 @@ bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset)
     midiBuffer.clear();
     simpleSynth.allNotesOff(0, false);
     sampler.allNotesOff(0, false);
+    if (analogSynth)
+        analogSynth->allSoundOff();
     
     if (!sf2Instrument)
         sf2Instrument = std::make_unique<SF2Instrument>();
@@ -913,6 +1008,8 @@ bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank,
     sampler.allNotesOff(0, false);
     if (sfzInstrument)
         sfzInstrument->allNotesOff();
+    if (analogSynth)
+        analogSynth->allSoundOff();
 
     if (!sf2Instrument)
         sf2Instrument = std::make_unique<SF2Instrument>();
@@ -962,6 +1059,8 @@ bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile)
     midiBuffer.clear();
     simpleSynth.allNotesOff(0, false);
     sampler.allNotesOff(0, false);
+    if (analogSynth)
+        analogSynth->allSoundOff();
     
     if (!sfzInstrument)
         sfzInstrument = std::make_unique<SFZInstrument>();
@@ -986,6 +1085,48 @@ bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile)
     return false;
 }
 
+bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId)
+{
+    if (!ApolloAnalogSynth::isApolloAnalogId(presetId))
+        return false;
+
+    const juce::ScopedLock sl(trackLock);
+
+    auto candidate = analogSynth ? std::move(analogSynth) : std::make_unique<ApolloAnalogSynth>();
+    const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
+    const int bs = currentBufferSize > 0 ? currentBufferSize : 512;
+    candidate->prepare(sr, bs);
+
+    if (!candidate->loadPresetById(presetId))
+    {
+        analogSynth = std::move(candidate);
+        DBG("Track " << id << ": Unknown Apollo Analog preset " << presetId);
+        return false;
+    }
+
+    midiBuffer.clear();
+    clearExpressiveQueueAndResetState();
+    simpleSynth.allNotesOff(0, false);
+    sampler.allNotesOff(0, false);
+    if (sf2Instrument)
+        sf2Instrument->allNotesOff();
+    if (sfzInstrument)
+        sfzInstrument->allNotesOff();
+
+    candidate->reset();
+    const auto info = candidate->getCurrentPresetInfo();
+    analogSynth = std::move(candidate);
+
+    currentInstrumentId = info.id;
+    currentInstrumentName = info.displayName;
+    activeInstrumentType = InstrumentType::ApolloAnalog;
+    useSimpleSynth = false;
+    usingSingleSample = false;
+
+    DBG("Track " << id << ": Loaded Apollo Analog preset " << info.id << " (" << info.displayName << ")");
+    return true;
+}
+
 void AudioEngine::Track::resetToDefaultSynth()
 {
     const juce::ScopedLock sl(trackLock);
@@ -995,6 +1136,8 @@ void AudioEngine::Track::resetToDefaultSynth()
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
         sfzInstrument->allNotesOff();
+    if (analogSynth)
+        analogSynth->allSoundOff();
 
     simpleSynth.clearSounds();
     simpleSynth.clearVoices();
@@ -1021,6 +1164,8 @@ void AudioEngine::Track::setMpcSampleTrack(bool enabled)
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
         sfzInstrument->allNotesOff();
+    if (analogSynth)
+        analogSynth->allSoundOff();
 
     if (enabled)
     {
@@ -1121,6 +1266,8 @@ void AudioEngine::Track::loadSample(const juce::File& file, juce::AudioFormatMan
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
         sfzInstrument->allNotesOff();
+    if (analogSynth)
+        analogSynth->allSoundOff();
     
     std::unique_ptr<juce::AudioFormatReader> reader(fmtManager.createReaderFor(file));
     if (reader)
@@ -1191,6 +1338,9 @@ AudioEngine::AudioEngine()
     {
         addTrack("Track " + juce::String(i + 1));
     }
+
+    // Load unified instant instrument catalog (catalog.v1, <5ms JSON load; always seeds Apollo Analog)
+    instrumentCatalog.loadFromDisk();
 }
 
 AudioEngine::~AudioEngine()
@@ -5528,6 +5678,71 @@ bool AudioEngine::loadTrackInstrument(int trackIndex, const juce::String& instru
             track->resetToDefaultSynth();
             return true;
         }
+        if (instrumentId.startsWith("gm_program:") || instrumentId.startsWith("midi:"))
+        {
+            return restoreTrackGmInstrument(trackIndex);
+        }
+        if (ApolloAnalogSynth::isApolloAnalogId(instrumentId))
+        {
+            return track->loadApolloAnalogPreset(instrumentId);
+        }
+
+        if (const auto* catItem = instrumentCatalog.findById(instrumentId))
+        {
+            if (catItem->sourceType == "apollo_analog")
+                return track->loadApolloAnalogPreset(catItem->id);
+
+            const juce::File assetFile(catItem->path);
+            if (catItem->sourceType == "sfz")
+                return assetFile.existsAsFile() && track->loadSFZ(assetFile);
+
+            if (catItem->sourceType == "sf2")
+                return assetFile.existsAsFile() && track->loadSF2(assetFile, 0);
+
+            if (catItem->sourceType == "xpm")
+            {
+                if (track->loadInstrumentById(instrumentId, expansionLoader, formatManager))
+                    return true;
+
+                if (assetFile.existsAsFile())
+                {
+                    auto findLoadedXpmId = [&](const juce::File& targetXpm) -> juce::String
+                    {
+                        const juce::String targetNorm = targetXpm.getFullPathName().replaceCharacter('\\', '/').toLowerCase();
+                        for (const auto& [expId, expDef] : expansionLoader.getExpansions())
+                        {
+                            juce::ignoreUnused(expId);
+                            for (const auto& [catName, instList] : expDef.instruments)
+                            {
+                                juce::ignoreUnused(catName);
+                                for (const auto& instDef : instList)
+                                {
+                                    if (instDef.xpmFile.getFullPathName().replaceCharacter('\\', '/').toLowerCase() == targetNorm)
+                                        return instDef.id;
+                                }
+                            }
+                        }
+                        return {};
+                    };
+
+                    juce::String matchedId = findLoadedXpmId(assetFile);
+                    if (matchedId.isEmpty())
+                    {
+                        expansionLoader.scanExpansion(assetFile.getParentDirectory());
+                        matchedId = findLoadedXpmId(assetFile);
+                    }
+                    if (matchedId.isNotEmpty())
+                        return track->loadInstrumentById(matchedId, expansionLoader, formatManager);
+                }
+            }
+
+            if (catItem->sourceType == "audio" && assetFile.existsAsFile())
+            {
+                track->loadSample(assetFile, formatManager);
+                return true;
+            }
+        }
+
         return track->loadInstrumentById(instrumentId, expansionLoader, formatManager);
     }
     return false;

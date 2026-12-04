@@ -177,6 +177,9 @@ public:
     
     /** Set the current instrument (by ID). */
     void setSelectedInstrument(const juce::String& instrumentId);
+
+    /** Returns the clean human-readable display label for the currently selected instrument. */
+    juce::String getDisplayedInstrumentName() const { return currentInstrumentDisplayName(); }
     
     //==============================================================================
     /** Listener interface for track events. */
