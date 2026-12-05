@@ -10,6 +10,57 @@
 
 #include "AppState.h"
 #include "AppConfig.h"
+#include <vector>
+
+namespace
+{
+    bool hasKnownAssetFileExtension(const juce::String& pathStr)
+    {
+        const auto lower = pathStr.trim().toLowerCase();
+        return lower.endsWith(".sf2")
+            || lower.endsWith(".sfz")
+            || lower.endsWith(".wav")
+            || lower.endsWith(".mp3")
+            || lower.endsWith(".flac")
+            || lower.endsWith(".aif")
+            || lower.endsWith(".aiff")
+            || lower.endsWith(".ogg")
+            || lower.endsWith(".mid")
+            || lower.endsWith(".midi");
+    }
+
+    bool extractPrefixedInstrumentPath(const juce::String& instrumentId,
+                                       juce::String& prefixOut,
+                                       juce::String& payloadOut)
+    {
+        static const char* const kPrefixes[] = { "sample:", "sf2:", "sfz:" };
+        for (const char* p : kPrefixes)
+        {
+            const juce::String prefix(p);
+            if (instrumentId.startsWith(prefix))
+            {
+                const juce::String payload = instrumentId.substring(prefix.length());
+                if (payload.isEmpty())
+                    return false;
+                prefixOut = prefix;
+                payloadOut = payload;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool looksLikeRelativeAssetPath(const juce::String& payload, const juce::File& baseDir)
+    {
+        if (payload.isEmpty() || juce::File::isAbsolutePath(payload))
+            return false;
+        if (baseDir.getChildFile(payload).existsAsFile())
+            return true;
+        return payload.containsChar('/')
+            || payload.containsChar('\\')
+            || hasKnownAssetFileExtension(payload);
+    }
+}
 
 //==============================================================================
 AppState::AppState()
@@ -116,16 +167,26 @@ bool AppState::loadProject(const juce::File& file)
             currentGeneration.key = genNode.getProperty(Project::IDs::key);
             currentGeneration.genre = genNode.getProperty(Project::IDs::genre);
             
-            juce::String midiPath = genNode.getProperty(Project::IDs::midiPath);
+            juce::String midiPath = genNode.getProperty(Project::IDs::midiPath).toString();
             if (midiPath.isNotEmpty())
-                currentGeneration.midiFile = projectDir.getChildFile(midiPath);
+            {
+                currentGeneration.midiFile = juce::File::isAbsolutePath(midiPath)
+                    ? juce::File(midiPath)
+                    : projectDir.getChildFile(midiPath);
+                genNode.setProperty(Project::IDs::midiPath, currentGeneration.midiFile.getFullPathName(), nullptr);
+            }
                 
-            juce::String audioPath = genNode.getProperty(Project::IDs::audioPath);
+            juce::String audioPath = genNode.getProperty(Project::IDs::audioPath).toString();
             if (audioPath.isNotEmpty())
-                currentGeneration.audioFile = projectDir.getChildFile(audioPath);
+            {
+                currentGeneration.audioFile = juce::File::isAbsolutePath(audioPath)
+                    ? juce::File(audioPath)
+                    : projectDir.getChildFile(audioPath);
+                genNode.setProperty(Project::IDs::audioPath, currentGeneration.audioFile.getFullPathName(), nullptr);
+            }
         }
         
-        // Resolve TRACK paths (and nested AUDIO_CLIP paths): relative → absolute
+        // Resolve TRACK paths (and nested AUDIO_CLIP / prefixed instrumentId paths): relative -> absolute
         auto mixerNode = projectState.getMixerNode();
         if (mixerNode.isValid())
         {
@@ -138,6 +199,18 @@ bool AppState::loadProject(const juce::File& file)
                     {
                         auto resolved = projectDir.getChildFile(pathStr);
                         child.setProperty(Project::IDs::path, resolved.getFullPathName(), nullptr);
+                    }
+
+                    juce::String instPrefix;
+                    juce::String instPayload;
+                    const juce::String instId = child.getProperty(Project::IDs::instrumentId).toString();
+                    if (extractPrefixedInstrumentPath(instId, instPrefix, instPayload)
+                        && looksLikeRelativeAssetPath(instPayload, projectDir))
+                    {
+                        auto resolved = projectDir.getChildFile(instPayload);
+                        child.setProperty(Project::IDs::instrumentId,
+                                          instPrefix + resolved.getFullPathName(),
+                                          nullptr);
                     }
 
                     auto clipsNode = child.getChildWithName(Project::IDs::AUDIO_CLIPS);
@@ -159,7 +232,7 @@ bool AppState::loadProject(const juce::File& file)
             }
         }
         
-        // Resolve INSTRUMENT paths: relative → absolute
+        // Resolve INSTRUMENT paths: relative -> absolute
         auto instsNode = projectState.getInstrumentsNode();
         if (instsNode.isValid())
         {
@@ -177,6 +250,7 @@ bool AppState::loadProject(const juce::File& file)
             }
         }
         
+        projectState.markClean();
         currentProjectFile = file;
         unsavedChanges = false;
         hasGeneratedContent = hasGeneratedOrLoadedContent();
@@ -265,18 +339,89 @@ bool AppState::saveProjectAs(const juce::File& file)
     // Ensure ProjectState is up to date
     projectState.setGenerationData(currentGeneration.prompt, currentGeneration.bpm, currentGeneration.key, currentGeneration.genre);
     
-    if (currentGeneration.midiFile.existsAsFile())
-        projectState.setGeneratedFiles(
-            currentGeneration.midiFile.getRelativePathFrom(file.getParentDirectory()),
-            currentGeneration.audioFile.getRelativePathFrom(file.getParentDirectory())
-        );
-    
-    // Convert TRACK and INSTRUMENT paths to relative before saving
+    // Snapshot all live absolute paths, convert to relative for portable .mmg XML,
+    // and ALWAYS restore every in-memory path back to absolute right after writing XML.
     auto projectDir = file.getParentDirectory();
     const juce::File prevProjectDir = (currentProjectFile != juce::File())
         ? currentProjectFile.getParentDirectory()
         : projectDir;
-    std::vector<std::pair<juce::ValueTree, juce::String>> audioClipAbsolutePathsToRestore;
+
+    struct PathPropertyRestore
+    {
+        juce::ValueTree node;
+        juce::Identifier property;
+        juce::String absoluteValue;
+    };
+    std::vector<PathPropertyRestore> absolutePathsToRestore;
+
+    auto relativizeAndRecord = [&](juce::ValueTree node,
+                                   const juce::Identifier& prop,
+                                   const juce::File& absFile,
+                                   const juce::String& prefix = {})
+    {
+        const juce::String resolvedAbs = absFile.getFullPathName();
+        absolutePathsToRestore.push_back({ node, prop, prefix + resolvedAbs });
+        const juce::String relative = absFile.getRelativePathFrom(projectDir).replaceCharacter('\\', '/');
+        node.setProperty(prop, prefix + relative, nullptr);
+    };
+
+    auto genNode = projectState.getState().getChildWithName(Project::IDs::GENERATION);
+    if (genNode.isValid())
+    {
+        const bool hasMidiFile = currentGeneration.midiFile.existsAsFile();
+        const bool hasAudioFile = currentGeneration.audioFile.existsAsFile();
+
+        if (hasMidiFile || hasAudioFile)
+        {
+            if (hasMidiFile)
+                relativizeAndRecord(genNode, Project::IDs::midiPath, currentGeneration.midiFile);
+            else if (genNode.hasProperty(Project::IDs::midiPath))
+            {
+                const juce::String existingMidi = genNode.getProperty(Project::IDs::midiPath).toString();
+                if (existingMidi.isNotEmpty())
+                {
+                    juce::File absMidi = juce::File::isAbsolutePath(existingMidi)
+                        ? juce::File(existingMidi)
+                        : prevProjectDir.getChildFile(existingMidi);
+                    relativizeAndRecord(genNode, Project::IDs::midiPath, absMidi);
+                }
+            }
+
+            if (hasAudioFile)
+                relativizeAndRecord(genNode, Project::IDs::audioPath, currentGeneration.audioFile);
+            else if (genNode.hasProperty(Project::IDs::audioPath))
+            {
+                const juce::String existingAudio = genNode.getProperty(Project::IDs::audioPath).toString();
+                if (existingAudio.isNotEmpty())
+                {
+                    juce::File absAudio = juce::File::isAbsolutePath(existingAudio)
+                        ? juce::File(existingAudio)
+                        : prevProjectDir.getChildFile(existingAudio);
+                    relativizeAndRecord(genNode, Project::IDs::audioPath, absAudio);
+                }
+            }
+        }
+        else
+        {
+            const juce::String existingMidi = genNode.getProperty(Project::IDs::midiPath).toString();
+            if (existingMidi.isNotEmpty())
+            {
+                juce::File absMidi = juce::File::isAbsolutePath(existingMidi)
+                    ? juce::File(existingMidi)
+                    : prevProjectDir.getChildFile(existingMidi);
+                relativizeAndRecord(genNode, Project::IDs::midiPath, absMidi);
+            }
+
+            const juce::String existingAudio = genNode.getProperty(Project::IDs::audioPath).toString();
+            if (existingAudio.isNotEmpty())
+            {
+                juce::File absAudio = juce::File::isAbsolutePath(existingAudio)
+                    ? juce::File(existingAudio)
+                    : prevProjectDir.getChildFile(existingAudio);
+                relativizeAndRecord(genNode, Project::IDs::audioPath, absAudio);
+            }
+        }
+    }
     
     auto mixerNode = projectState.getMixerNode();
     if (mixerNode.isValid())
@@ -285,11 +430,28 @@ bool AppState::saveProjectAs(const juce::File& file)
         {
             if (child.hasType(Project::IDs::TRACK))
             {
-                juce::String absPath = child.getProperty(Project::IDs::path).toString();
-                if (absPath.isNotEmpty() && juce::File::isAbsolutePath(absPath))
+                const juce::String trackPath = child.getProperty(Project::IDs::path).toString();
+                if (trackPath.isNotEmpty())
                 {
-                    auto relative = juce::File(absPath).getRelativePathFrom(projectDir);
-                    child.setProperty(Project::IDs::path, relative, nullptr);
+                    juce::File absFile = juce::File::isAbsolutePath(trackPath)
+                        ? juce::File(trackPath)
+                        : prevProjectDir.getChildFile(trackPath);
+                    relativizeAndRecord(child, Project::IDs::path, absFile);
+                }
+
+                juce::String instPrefix;
+                juce::String instPayload;
+                const juce::String instId = child.getProperty(Project::IDs::instrumentId).toString();
+                if (extractPrefixedInstrumentPath(instId, instPrefix, instPayload))
+                {
+                    if (juce::File::isAbsolutePath(instPayload))
+                    {
+                        relativizeAndRecord(child, Project::IDs::instrumentId, juce::File(instPayload), instPrefix);
+                    }
+                    else if (looksLikeRelativeAssetPath(instPayload, prevProjectDir))
+                    {
+                        relativizeAndRecord(child, Project::IDs::instrumentId, prevProjectDir.getChildFile(instPayload), instPrefix);
+                    }
                 }
 
                 auto clipsNode = child.getChildWithName(Project::IDs::AUDIO_CLIPS);
@@ -305,11 +467,7 @@ bool AppState::saveProjectAs(const juce::File& file)
                             juce::File absFile = juce::File::isAbsolutePath(clipPath)
                                 ? juce::File(clipPath)
                                 : prevProjectDir.getChildFile(clipPath);
-                            const juce::String resolvedAbs = absFile.getFullPathName();
-                            audioClipAbsolutePathsToRestore.emplace_back(clipNode, resolvedAbs);
-
-                            auto relative = absFile.getRelativePathFrom(projectDir).replaceCharacter('\\', '/');
-                            clipNode.setProperty(Project::IDs::path, relative, nullptr);
+                            relativizeAndRecord(clipNode, Project::IDs::path, absFile);
                         }
                     }
                 }
@@ -324,11 +482,13 @@ bool AppState::saveProjectAs(const juce::File& file)
         {
             if (child.hasType(Project::IDs::INSTRUMENT))
             {
-                juce::String absPath = child.getProperty(Project::IDs::path).toString();
-                if (absPath.isNotEmpty() && juce::File::isAbsolutePath(absPath))
+                const juce::String instPath = child.getProperty(Project::IDs::path).toString();
+                if (instPath.isNotEmpty())
                 {
-                    auto relative = juce::File(absPath).getRelativePathFrom(projectDir);
-                    child.setProperty(Project::IDs::path, relative, nullptr);
+                    juce::File absFile = juce::File::isAbsolutePath(instPath)
+                        ? juce::File(instPath)
+                        : prevProjectDir.getChildFile(instPath);
+                    relativizeAndRecord(child, Project::IDs::path, absFile);
                 }
             }
         }
@@ -336,10 +496,10 @@ bool AppState::saveProjectAs(const juce::File& file)
 
     const bool saved = projectState.saveProject(file);
 
-    // Keep live in-memory AUDIO_CLIP paths resolved as absolute so live playback and
+    // ALWAYS restore every live in-memory path back to absolute so live playback and
     // subsequent Save As calls to other directories never see stale relative paths.
-    for (auto& [clipNode, resolvedAbs] : audioClipAbsolutePathsToRestore)
-        clipNode.setProperty(Project::IDs::path, resolvedAbs, nullptr);
+    for (auto& restore : absolutePathsToRestore)
+        restore.node.setProperty(restore.property, restore.absoluteValue, nullptr);
 
     if (saved)
     {
@@ -658,11 +818,38 @@ juce::File AppState::getOutputFile() const
 void AppState::setOutputFile(const juce::File& file)
 {
     currentGeneration.audioFile = file;
-    // We don't update projectState here because we might not have the midi file yet.
-    // It's better to update both at once or handle it separately.
-    // But let's try to keep it in sync if possible.
-    // projectState.setGeneratedFiles(..., ...); 
-    // We'll leave it for saveProjectAs to sync fully for now.
+    projectState.setGeneratedFiles(
+        currentGeneration.midiFile.getFullPathName(),
+        currentGeneration.audioFile.getFullPathName());
+    unsavedChanges = true;
+}
+
+juce::File AppState::getGeneratedMidiFile() const
+{
+    return currentGeneration.midiFile;
+}
+
+juce::File AppState::getGeneratedAudioFile() const
+{
+    return currentGeneration.audioFile;
+}
+
+void AppState::setGeneratedFiles(const juce::File& midiFile, const juce::File& audioFile)
+{
+    currentGeneration.midiFile = midiFile;
+    currentGeneration.audioFile = audioFile;
+    projectState.setGeneratedFiles(
+        currentGeneration.midiFile.getFullPathName(),
+        currentGeneration.audioFile.getFullPathName());
+    unsavedChanges = true;
+}
+
+void AppState::setGeneratedMidiFile(const juce::File& midiFile)
+{
+    currentGeneration.midiFile = midiFile;
+    projectState.setGeneratedFiles(
+        currentGeneration.midiFile.getFullPathName(),
+        currentGeneration.audioFile.getFullPathName());
     unsavedChanges = true;
 }
 

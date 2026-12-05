@@ -126,6 +126,10 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HostedPluginInstrument.cpp
+    Source/Audio/HostedPluginInstrument.h
+    Source/Audio/PluginHostManager.cpp
+    Source/Audio/PluginHostManager.h
     Source/Audio/InstrumentCatalog.cpp
     Source/Audio/InstrumentCatalog.h
     Source/Audio/AudioTrackEngine.cpp
@@ -312,6 +316,7 @@ target_compile_definitions(MultimodalMusicGen
         # JUCE configuration
         JUCE_WEB_BROWSER=1
         JUCE_USE_CURL=0
+        JUCE_PLUGINHOST_VST3=1
         JUCE_VST3_CAN_REPLACE_VST2=0
         # Use stable GDI software renderer on Windows (avoids JUCE 8 Direct2D swapchain leaks/blank windows)
         JUCE_DIRECT2D=0
@@ -574,6 +579,10 @@ target_sources(ApolloMpcSlice2BTests PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HostedPluginInstrument.cpp
+    Source/Audio/HostedPluginInstrument.h
+    Source/Audio/PluginHostManager.cpp
+    Source/Audio/PluginHostManager.h
     Source/Audio/InstrumentCatalog.cpp
     Source/Audio/InstrumentCatalog.h
     Source/Audio/AudioTrackEngine.cpp
@@ -638,6 +647,8 @@ target_compile_definitions(ApolloMpcSlice2BTests PRIVATE
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_DIRECT2D=0
+    JUCE_PLUGINHOST_VST3=1
+    JUCE_VST3_CAN_REPLACE_VST2=0
 )
 
 if(WIN32)
@@ -667,6 +678,10 @@ target_sources(ApolloAudioTrackTests PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HostedPluginInstrument.cpp
+    Source/Audio/HostedPluginInstrument.h
+    Source/Audio/PluginHostManager.cpp
+    Source/Audio/PluginHostManager.h
     Source/Audio/InstrumentCatalog.cpp
     Source/Audio/InstrumentCatalog.h
     Source/Audio/MidiPlayer.cpp
@@ -728,6 +743,8 @@ target_compile_definitions(ApolloAudioTrackTests PRIVATE
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_DIRECT2D=0
+    JUCE_PLUGINHOST_VST3=1
+    JUCE_VST3_CAN_REPLACE_VST2=0
 )
 
 if(WIN32)
@@ -761,6 +778,10 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/Audio/AudioEngine.h
     Source/Audio/ApolloAnalogSynth.cpp
     Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HostedPluginInstrument.cpp
+    Source/Audio/HostedPluginInstrument.h
+    Source/Audio/PluginHostManager.cpp
+    Source/Audio/PluginHostManager.h
     Source/Audio/InstrumentCatalog.cpp
     Source/Audio/InstrumentCatalog.h
     Source/Audio/AudioTrackEngine.cpp
@@ -879,6 +900,8 @@ target_compile_definitions(ApolloAgentSlice1Tests PRIVATE
     JUCE_USE_CURL=0
     JUCE_DIRECT2D=0
     JUCE_USE_OSC=1
+    JUCE_PLUGINHOST_VST3=1
+    JUCE_VST3_CAN_REPLACE_VST2=0
 )
 
 if(WIN32)
@@ -887,6 +910,105 @@ if(WIN32)
         target_compile_options(ApolloAgentSlice1Tests PRIVATE /utf-8)
     endif()
     target_link_libraries(ApolloAgentSlice1Tests PRIVATE ws2_32 winmm ole32)
+endif()
+
+# ==============================================================================
+# Headless C++ E2E Tests (Slice 10C: Project Lifecycle .mmg Save/Switch/Reload,
+# Single-Shot Clobber Guard, SFZ SRC/Headroom, SF2 Lock-Free FIFO & Chord
+# Portamento, GM Drum Channel 9 Guard, Lookahead Limiter & Ethiopian Remap)
+# ==============================================================================
+juce_add_console_app(ApolloLifecycleAndLiveMixTests
+    PRODUCT_NAME "ApolloLifecycleAndLiveMixTests"
+)
+
+target_sources(ApolloLifecycleAndLiveMixTests PRIVATE
+    tests/ProjectLifecycleAndLiveMixTests.cpp
+    Source/Audio/AudioTrackEngine.cpp
+    Source/Audio/AudioTrackEngine.h
+    Source/Audio/IndependentAudioInput.cpp
+    Source/Audio/IndependentAudioInput.h
+    Source/Audio/AudioEngine.cpp
+    Source/Audio/AudioEngine.h
+    Source/Audio/ApolloAnalogSynth.cpp
+    Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HostedPluginInstrument.cpp
+    Source/Audio/HostedPluginInstrument.h
+    Source/Audio/PluginHostManager.cpp
+    Source/Audio/PluginHostManager.h
+    Source/Audio/InstrumentCatalog.cpp
+    Source/Audio/InstrumentCatalog.h
+    Source/Audio/MidiPlayer.cpp
+    Source/Audio/MidiPlayer.h
+    Source/Audio/SimpleSynthVoice.h
+    Source/Audio/SamplerInstrument.cpp
+    Source/Audio/SamplerInstrument.h
+    Source/Audio/SF2Instrument.cpp
+    Source/Audio/SF2Instrument.h
+    Source/Audio/SFZParser.cpp
+    Source/Audio/SFZParser.h
+    Source/Audio/SFZInstrument.cpp
+    Source/Audio/SFZInstrument.h
+    Source/Audio/MixerGraph.cpp
+    Source/Audio/MixerGraph.h
+    Source/Audio/Processors/GainProcessor.cpp
+    Source/Audio/Processors/PanProcessor.cpp
+    Source/Audio/Processors/MSProcessor.cpp
+    Source/Audio/Processors/TonalBalanceEQProcessor.cpp
+    Source/Audio/MpcNoteRepeatEngine.cpp
+    Source/Audio/MpcNoteRepeatEngine.h
+    Source/Audio/MpcPadSampler.cpp
+    Source/Audio/MpcPadSampler.h
+    Source/Audio/MpcSampleChopper.cpp
+    Source/Audio/MpcSampleChopper.h
+    Source/Audio/AkaiMpcController.cpp
+    Source/Audio/AkaiMpcController.h
+    Source/Audio/ExpansionInstrumentLoader.cpp
+    Source/Audio/ExpansionInstrumentLoader.h
+    Source/Project/ProjectState.cpp
+    Source/Project/ProjectState.h
+    Source/Application/AppState.cpp
+    Source/Application/AppState.h
+    Source/Application/AppConfig.h
+)
+
+target_include_directories(ApolloLifecycleAndLiveMixTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_link_libraries(ApolloLifecycleAndLiveMixTests PRIVATE
+    juce::juce_core
+    juce::juce_data_structures
+    juce::juce_events
+    juce::juce_audio_basics
+    juce::juce_audio_devices
+    juce::juce_audio_formats
+    juce::juce_audio_processors
+    juce::juce_audio_utils
+    juce::juce_dsp
+    juce::juce_graphics
+    juce::juce_gui_basics
+    juce::juce_gui_extra
+    juce::juce_osc
+    PUBLIC
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)
+
+target_compile_definitions(ApolloLifecycleAndLiveMixTests PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_DIRECT2D=0
+    JUCE_USE_OSC=1
+    JUCE_PLUGINHOST_VST3=1
+    JUCE_VST3_CAN_REPLACE_VST2=0
+)
+
+if(WIN32)
+    target_compile_definitions(ApolloLifecycleAndLiveMixTests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN JUCE_ASIO=1)
+    if(MSVC)
+        target_compile_options(ApolloLifecycleAndLiveMixTests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(ApolloLifecycleAndLiveMixTests PRIVATE ws2_32 winmm ole32)
 endif()
 
 # ==============================================================================

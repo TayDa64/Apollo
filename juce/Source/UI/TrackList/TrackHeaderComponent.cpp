@@ -29,8 +29,92 @@ constexpr int kBrowseInstrumentsComboId = 1000002;
 constexpr int kGeneratedMidiDisplayComboId = 1000003;
 constexpr int kSearchMenuResultId = 1000004;
 constexpr int kApolloAnalogPresetBaseId = 1001000;
+constexpr int kInstalledVst3EmptyHintId = 1001999;
+constexpr int kInstalledVst3BaseId = 1002000;
 constexpr int kInstrumentMenuItemBaseId = 200000;
 constexpr int kMaxSearchResults = 120;
+
+bool isVst3InstrumentId(const juce::String& instrumentId)
+{
+    return instrumentId.startsWithIgnoreCase("vst3:");
+}
+
+juce::String formatVst3DisplayName(
+    const juce::String& instrumentId,
+    const std::vector<std::pair<juce::String, juce::String>>& installedVst3Plugins,
+    const std::shared_ptr<const SharedInstrumentCatalog>& sharedCatalog)
+{
+    if (!isVst3InstrumentId(instrumentId))
+        return {};
+
+    juce::String baseName;
+    for (const auto& [pluginId, displayName] : installedVst3Plugins)
+    {
+        if (instrumentId.equalsIgnoreCase(pluginId) && displayName.trim().isNotEmpty())
+        {
+            baseName = displayName.trim();
+            break;
+        }
+    }
+
+    if (baseName.isEmpty() && sharedCatalog)
+    {
+        const auto it = sharedCatalog->indexById.find(instrumentId.toStdString());
+        if (it != sharedCatalog->indexById.end()
+            && it->second >= 0
+            && it->second < (int)sharedCatalog->items.size())
+        {
+            baseName = sharedCatalog->items[(size_t)it->second].name.trim();
+        }
+    }
+
+    if (baseName.isEmpty())
+    {
+        baseName = instrumentId.fromFirstOccurrenceOf(":", false, false)
+                       .replaceCharacter('_', ' ')
+                       .trim();
+    }
+
+    if (baseName.isEmpty())
+        return "VST3 Instrument (VST3)";
+
+    if (baseName.endsWithIgnoreCase("(VST3)"))
+        return baseName;
+
+    return baseName + " (VST3)";
+}
+
+void appendInstalledVst3Submenu(
+    juce::PopupMenu& targetMenu,
+    const std::vector<std::pair<juce::String, juce::String>>& installedVst3Plugins,
+    const juce::String& selectedInstrumentId)
+{
+    juce::PopupMenu vst3Menu;
+    if (installedVst3Plugins.empty())
+    {
+        vst3Menu.addItem(kInstalledVst3EmptyHintId,
+                         "(No VST3 plugins scanned - click Scan VST3)",
+                         false,
+                         false);
+    }
+    else
+    {
+        for (int i = 0; i < (int)installedVst3Plugins.size(); ++i)
+        {
+            const auto& [pluginId, displayName] = installedVst3Plugins[(size_t)i];
+            const juce::String label = displayName.trim().isNotEmpty()
+                ? displayName.trim()
+                : pluginId.fromFirstOccurrenceOf(":", false, false);
+            vst3Menu.addItem(kInstalledVst3BaseId + i,
+                             label,
+                             true,
+                             selectedInstrumentId.equalsIgnoreCase(pluginId));
+        }
+    }
+    targetMenu.addSubMenu("Installed VST3 (" + juce::String((int)installedVst3Plugins.size()) + ")",
+                          vst3Menu,
+                          true);
+}
 
 juce::String formatApolloAnalogDisplayName(const juce::String& instrumentId)
 {
@@ -409,6 +493,16 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     instrumentCombo.onChange = [this]() { onInstrumentSelected(); };
     addAndMakeVisible(instrumentCombo);
 
+    // Compact "UI" button for native VST3 plugin editor (shown ONLY when vst3: instrument is active)
+    pluginEditorButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcAccent.withAlpha(0.28f));
+    pluginEditorButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAccentStrong);
+    pluginEditorButton.setTooltip("Open/Close Plugin Editor");
+    pluginEditorButton.onClick = [this]() {
+        listeners.call(&Listener::trackOpenPluginEditorRequested, this);
+    };
+    pluginEditorButton.setVisible(false);
+    addChildComponent(pluginEditorButton);
+
     // Hardware Input selector (shown ONLY on Audio Tracks)
     inputCombo.setTextWhenNothingSelected("In 1 (Mono)");
     inputCombo.setColour(juce::ComboBox::backgroundColourId, AppColours::mpcControlBg);
@@ -600,6 +694,19 @@ void TrackHeaderComponent::updateControlsForTrackType()
     {
         updateMonitorButtonAppearance();
         rebuildInputCombo();
+    }
+    updatePluginEditorButtonVisibility();
+}
+
+void TrackHeaderComponent::updatePluginEditorButtonVisibility()
+{
+    const bool shouldShow = (trackType != TrackType::Audio)
+        && isVst3InstrumentId(selectedInstrumentId);
+    if (pluginEditorButton.isVisible() != shouldShow)
+    {
+        pluginEditorButton.setVisible(shouldShow);
+        resized();
+        repaint();
     }
 }
 
@@ -1137,6 +1244,7 @@ void TrackHeaderComponent::resized()
     {
         takePillBounds.clear();
         instrumentCombo.setBounds(0, 0, 0, 0);
+        pluginEditorButton.setBounds(0, 0, 0, 0);
         importAudioButton.setBounds(row2.removeFromRight(50));
         row2.removeFromRight(3);
         fxButton.setBounds(row2.removeFromRight(28));
@@ -1148,6 +1256,15 @@ void TrackHeaderComponent::resized()
         inputCombo.setBounds(0, 0, 0, 0);
         fxButton.setBounds(0, 0, 0, 0);
         importAudioButton.setBounds(0, 0, 0, 0);
+        if (pluginEditorButton.isVisible())
+        {
+            pluginEditorButton.setBounds(row2.removeFromRight(24));
+            row2.removeFromRight(3);
+        }
+        else
+        {
+            pluginEditorButton.setBounds(0, 0, 0, 0);
+        }
         layoutTakePillsInRow(row2);
         instrumentCombo.setBounds(row2);
     }
@@ -1226,6 +1343,8 @@ void TrackHeaderComponent::mouseDown(const juce::MouseEvent& event)
             menu.addItem(3, "Move Track Up");
             menu.addItem(4, "Move Track Down");
             menu.addItem(5, "Open in Full Piano Roll");
+            if (isVst3InstrumentId(selectedInstrumentId))
+                menu.addItem(13, "Open/Close Plugin Editor");
             menu.addSeparator();
             menu.addItem(6, "Delete Track");
         }
@@ -1254,6 +1373,8 @@ void TrackHeaderComponent::mouseDown(const juce::MouseEvent& event)
                     safeThis->listeners.call(&Listener::trackAudioControlsRequested, safeThis.getComponent());
                 else if (result == 12)
                     safeThis->listeners.call(&Listener::trackOpenFxChainRequested, safeThis.getComponent());
+                else if (result == 13)
+                    safeThis->listeners.call(&Listener::trackOpenPluginEditorRequested, safeThis.getComponent());
                 else if (result >= 100 && result < 108)
                 {
                     static const juce::uint32 argbs[] = {
@@ -1400,6 +1521,7 @@ void TrackHeaderComponent::updateFromBoundNode()
     }
     const bool instrumentChanged = (selectedInstrumentId != instId);
     selectedInstrumentId = instId;
+    updatePluginEditorButtonVisibility();
     if (instrumentChanged || instrumentCombo.getSelectedId() == 0 || isGeneratedMidiInstrumentId(selectedInstrumentId))
     {
         rebuildInstrumentCombo();
@@ -1537,6 +1659,13 @@ void TrackHeaderComponent::setSharedInstrumentCatalog(std::shared_ptr<const Shar
     rebuildInstrumentCombo(false);
 }
 
+void TrackHeaderComponent::setInstalledVst3Plugins(const std::vector<std::pair<juce::String, juce::String>>& idAndDisplayName)
+{
+    installedVst3Plugins = idAndDisplayName;
+    catalogPopupPopulated = false;
+    rebuildInstrumentCombo(false);
+}
+
 void TrackHeaderComponent::ensureCatalogPopupPopulated()
 {
     if (!catalogPopupPopulated)
@@ -1594,6 +1723,7 @@ void TrackHeaderComponent::rebuildInstrumentCombo(bool includeCatalogSubmenus)
             rootMenu->addSeparator();
             rootMenu->addSectionHeader("Built-In Synth");
             appendApolloAnalogSubmenu(*rootMenu, selectedInstrumentId);
+            appendInstalledVst3Submenu(*rootMenu, installedVst3Plugins, selectedInstrumentId);
 
             rootMenu->addSeparator();
             rootMenu->addItem(kSearchMenuResultId, "Search Instruments...");
@@ -1727,6 +1857,18 @@ void TrackHeaderComponent::onInstrumentSelected()
         }
     }
 
+    if (selectedId >= kInstalledVst3BaseId
+        && selectedId < kInstalledVst3BaseId + (int)installedVst3Plugins.size())
+    {
+        const auto& chosen = installedVst3Plugins[(size_t)(selectedId - kInstalledVst3BaseId)];
+        selectedInstrumentId = chosen.first;
+        rebuildInstrumentCombo(false);
+        setSelectedInstrument(selectedInstrumentId);
+        listeners.call(&Listener::trackInstrumentChanged, this, selectedInstrumentId);
+        syncToProjectState();
+        return;
+    }
+
     if (selectedId >= kInstrumentMenuItemBaseId && selectedId < kLoadSf2ComboId)
     {
         selectInstrumentMenuItem(selectedId - kInstrumentMenuItemBaseId);
@@ -1738,6 +1880,7 @@ void TrackHeaderComponent::setSelectedInstrument(const juce::String& instrumentI
 {
     const bool changed = (selectedInstrumentId != instrumentId);
     selectedInstrumentId = instrumentId;
+    updatePluginEditorButtonVisibility();
 
     if (instrumentId == "mpc_pads")
     {
@@ -1804,6 +1947,7 @@ void TrackHeaderComponent::showInstrumentBrowserMenu()
 
     juce::PopupMenu menu;
     appendApolloAnalogSubmenu(menu, selectedInstrumentId);
+    appendInstalledVst3Submenu(menu, installedVst3Plugins, selectedInstrumentId);
     menu.addSeparator();
     menu.addItem(kSearchMenuResultId, "Search Instruments...");
     menu.addSeparator();
@@ -1837,6 +1981,18 @@ void TrackHeaderComponent::showInstrumentBrowserMenu()
                     safeThis->syncToProjectState();
                     return;
                 }
+            }
+
+            if (result >= kInstalledVst3BaseId
+                && result < kInstalledVst3BaseId + (int)safeThis->installedVst3Plugins.size())
+            {
+                const auto& chosen = safeThis->installedVst3Plugins[(size_t)(result - kInstalledVst3BaseId)];
+                safeThis->selectedInstrumentId = chosen.first;
+                safeThis->rebuildInstrumentCombo(false);
+                safeThis->setSelectedInstrument(safeThis->selectedInstrumentId);
+                safeThis->listeners.call(&Listener::trackInstrumentChanged, safeThis.getComponent(), safeThis->selectedInstrumentId);
+                safeThis->syncToProjectState();
+                return;
             }
 
             if (result >= kInstrumentMenuItemBaseId && result < kLoadSf2ComboId)
@@ -2009,6 +2165,9 @@ juce::String TrackHeaderComponent::currentInstrumentDisplayName() const
     if (mmg::ApolloAnalogSynth::isApolloAnalogId(selectedInstrumentId))
         return formatApolloAnalogDisplayName(selectedInstrumentId);
 
+    if (isVst3InstrumentId(selectedInstrumentId))
+        return formatVst3DisplayName(selectedInstrumentId, installedVst3Plugins, sharedCatalog);
+
     const auto index = findInstrumentItemIndex(selectedInstrumentId);
     if (index >= 0 && sharedCatalog && index < (int)sharedCatalog->items.size())
         return sharedCatalog->items[(size_t)index].name;
@@ -2086,6 +2245,8 @@ void TrackListComponent::setTrackCount(int count)
         // Attach shared pre-built instrument catalog in O(1)
         if (sharedCatalog)
             header->setSharedInstrumentCatalog(sharedCatalog);
+        if (!installedVst3Plugins.empty())
+            header->setInstalledVst3Plugins(installedVst3Plugins);
         if (inputChannelNamesProvider)
             header->setInputChannelNamesProvider(inputChannelNamesProvider);
         header->setMasterWavBypassed(masterWavPlaybackMode);
@@ -2224,6 +2385,8 @@ void TrackListComponent::addTrack(TrackType type, const juce::String& name)
     // Attach shared pre-built instrument catalog in O(1)
     if (sharedCatalog)
         header->setSharedInstrumentCatalog(sharedCatalog);
+    if (!installedVst3Plugins.empty())
+        header->setInstalledVst3Plugins(installedVst3Plugins);
     if (inputChannelNamesProvider)
         header->setInputChannelNamesProvider(inputChannelNamesProvider);
     header->setMasterWavBypassed(masterWavPlaybackMode);
@@ -2243,6 +2406,97 @@ void TrackListComponent::duplicateTrack(int index)
     const auto srcColour = src->getTrackColour();
     const auto srcInst = src->getSelectedInstrumentId();
     const auto srcType = src->getTrackType();
+
+    if (srcType == TrackType::MIDI && projectState != nullptr)
+    {
+        auto srcNode = projectState->findTrackNode(index);
+        juce::String effectiveInst = srcInst;
+        if (effectiveInst.isEmpty() && srcNode.isValid())
+            effectiveInst = srcNode.getProperty(Project::IDs::instrumentId).toString();
+        if (effectiveInst.isEmpty())
+            effectiveInst = "default_sine";
+
+        const bool hasSrcProgram = srcNode.isValid() && srcNode.hasProperty(Project::IDs::midiProgram);
+        const int srcProgram = hasSrcProgram ? (int)srcNode.getProperty(Project::IDs::midiProgram) : -1;
+        const juce::String srcMidiInstName = srcNode.isValid()
+            ? srcNode.getProperty(Project::IDs::midiInstrumentName).toString()
+            : juce::String();
+        const juce::String srcPath = srcNode.isValid()
+            ? srcNode.getProperty(Project::IDs::path).toString()
+            : juce::String();
+        const juce::String srcPluginState = srcNode.isValid()
+            ? srcNode.getProperty(Project::IDs::pluginStateBase64).toString()
+            : juce::String();
+        const juce::String srcPluginFormat = srcNode.isValid()
+            ? srcNode.getProperty(Project::IDs::pluginFormat).toString()
+            : juce::String();
+
+        // Always allocate a fresh non-drum MIDI channel (never colliding on GM Drum Ch 9)
+        const int freshMidiChannel = projectState->allocateNextMelodicMidiChannel();
+        auto dupNode = projectState->addMidiTrack(newName, effectiveInst);
+        if (dupNode.isValid())
+        {
+            const int newIdx = (int)dupNode.getProperty(Project::IDs::index, trackHeaders.size());
+            dupNode.setProperty(Project::IDs::instrumentId, effectiveInst, nullptr);
+            dupNode.setProperty(Project::IDs::midiChannel, freshMidiChannel, nullptr);
+            if (hasSrcProgram && srcProgram >= 0)
+                dupNode.setProperty(Project::IDs::midiProgram, srcProgram, nullptr);
+            if (srcMidiInstName.isNotEmpty())
+                dupNode.setProperty(Project::IDs::midiInstrumentName, srcMidiInstName, nullptr);
+            if (srcPath.isNotEmpty())
+                dupNode.setProperty(Project::IDs::path, srcPath, nullptr);
+            if (srcPluginState.isNotEmpty())
+                projectState->setTrackPluginStateBase64(newIdx, srcPluginState, srcPluginFormat);
+
+            // Clone notes for the duplicated track
+            auto notesNode = projectState->getState().getChildWithName(Project::IDs::NOTES);
+            if (notesNode.isValid())
+            {
+                juce::Array<juce::ValueTree> clones;
+                for (const auto& note : notesNode)
+                {
+                    if (note.hasType(Project::IDs::NOTE)
+                        && (int)note.getProperty(Project::IDs::channel, 0) == index)
+                    {
+                        auto copy = note.createCopy();
+                        copy.setProperty(Project::IDs::channel, newIdx, nullptr);
+                        clones.add(copy);
+                    }
+                }
+                for (auto& c : clones)
+                    notesNode.addChild(c, -1, nullptr);
+            }
+
+            // Clone expressive MIDI events for the duplicated track
+            auto midiEventsNode = projectState->getState().getChildWithName(Project::IDs::MIDI_EVENTS);
+            if (midiEventsNode.isValid())
+            {
+                juce::Array<juce::ValueTree> eventClones;
+                for (const auto& ev : midiEventsNode)
+                {
+                    if (ev.hasType(Project::IDs::MIDI_EVENT)
+                        && (int)ev.getProperty(Project::IDs::channel, 0) == index)
+                    {
+                        auto copy = ev.createCopy();
+                        copy.setProperty(Project::IDs::channel, newIdx, nullptr);
+                        eventClones.add(copy);
+                    }
+                }
+                for (auto& c : eventClones)
+                    midiEventsNode.addChild(c, -1, nullptr);
+            }
+
+            bindToProject(*projectState);
+            if (auto* dup = getTrackHeader(newIdx))
+            {
+                dup->setTrackColour(srcColour);
+                dup->setSelectedInstrument(effectiveInst);
+            }
+            selectTrack(newIdx);
+            listeners.call(&Listener::trackInstrumentSelected, newIdx, effectiveInst);
+            return;
+        }
+    }
 
     addTrack(srcType, newName);
     const int newIdx = trackHeaders.size() - 1;
@@ -2624,6 +2878,12 @@ void TrackListComponent::trackOpenFxChainRequested(TrackHeaderComponent* track)
         listeners.call(&Listener::trackOpenFxChainRequested, track->getTrackIndex());
 }
 
+void TrackListComponent::trackOpenPluginEditorRequested(TrackHeaderComponent* track)
+{
+    if (track != nullptr)
+        listeners.call(&Listener::trackOpenPluginEditorRequested, track->getTrackIndex());
+}
+
 void TrackListComponent::trackTakePillClicked(TrackHeaderComponent* track, int oneBasedTakeNumber)
 {
     if (track != nullptr)
@@ -2650,6 +2910,13 @@ void TrackListComponent::setAdditionalInstrumentMenuItems(const std::vector<Inst
 {
     additionalInstrumentMenuItems = items;
     rebuildSharedCatalog();
+}
+
+void TrackListComponent::setInstalledVst3Plugins(const std::vector<std::pair<juce::String, juce::String>>& idAndDisplayName)
+{
+    installedVst3Plugins = idAndDisplayName;
+    for (auto* header : trackHeaders)
+        header->setInstalledVst3Plugins(installedVst3Plugins);
 }
 
 //==============================================================================

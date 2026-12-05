@@ -102,6 +102,13 @@ public:
             mpcPadDeck->setAdditionalInstrumentMenuItems(items);
     }
 
+    /** Set scanned VST3 plugins for track header dropdown submenus. */
+    void setInstalledVst3Plugins(const std::vector<std::pair<juce::String, juce::String>>& plugins)
+    {
+        if (arrangementView)
+            arrangementView->setInstalledVst3Plugins(plugins);
+    }
+
     /** Route QWERTY key presses to the MPC 16-Pad Deck when Piano Roll + Pad Deck are active. */
     bool handlePadKeyPressed(const juce::KeyPress& key);
 
@@ -133,6 +140,7 @@ public:
     int getMixModeButtonWidth() const;
     std::function<void(bool isLiveMix)> onPlaybackModeToggled;
     std::function<void(int trackIndex, int oneBasedTakeNumber)> onTrackTakePillClicked;
+    std::function<void(int trackIndex)> onTrackOpenPluginEditorRequested;
 
     /** Slice 9.1: Compact Takes drawer toggle chip (visible ONLY when current song has takes). */
     void setTakesToggleAvailable(bool hasTakes, bool isOpen);

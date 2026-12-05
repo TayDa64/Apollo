@@ -377,6 +377,8 @@ void TransportComponent::setupButtons()
         menu.addSeparator();
         menu.addItem(7, "Mastering Suite", true, isTicked(7));  // New 8-feature mastering suite
         menu.addItem(8, "Spectrum / Tonal Balance", true, isTicked(8));
+        menu.addSeparator();
+        menu.addItem(9, "Scan VST3 Plugins...", !audioEngine.getPluginHostManager().isScanning(), false);
         
         juce::Component::SafePointer<TransportComponent> safeThis(this);
         menu.showMenuAsync(juce::PopupMenu::Options()

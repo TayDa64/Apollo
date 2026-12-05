@@ -392,8 +392,8 @@ private:
 
     Layout:
     +-------------------------------------------------------------------------+
-    | [Import Expansion...] [Scan Folder...] [x] Copy into Library [Search..] |
-    | [All] [Analog] [Drums] [Bass] [Keys] [Lead] [Pad] [Brass] [Strings]     |
+    | [Import...] [Scan Folder...] [Scan VST3] [Refresh] [x] Copy [Search...] |
+    | [All] [Analog] [VST3] [Drums] [Bass] [Keys] [Lead] [Pad] [Brass] [Str]  |
     +----------------------------+--------------------------------------------+
     | Packs / Sources            | Instruments (Role -> Pack -> Clean Name)   |
     | - All Packs                | [Favorite] [Pin Default] [Re-Tag Family]   |
@@ -430,9 +430,13 @@ public:
     /** Rebuilds the pack list and filtered instrument table from the attached catalog. */
     void refreshFromCatalog();
 
-    /** Programmatically select a family filter pill ("All", "Analog", "Drums", ...). */
+    /** Programmatically select a family filter pill ("All", "Analog", "VST3", "Drums", ...). */
     void setActiveFamilyFilter(const juce::String& family);
     juce::String getActiveFamilyFilter() const { return activeFamilyFilter; }
+
+    /** Update live non-blocking VST3 scan status and Scan VST3 button state. */
+    void setVst3ScanStatus(const juce::String& statusText, bool isScanning);
+    bool isVst3Scanning() const { return vst3Scanning; }
 
     /** Programmatically set search query text. */
     void setSearchQuery(const juce::String& query);
@@ -498,6 +502,9 @@ public:
         {
             juce::ignoreUnused(item);
         }
+
+        /** Optional Slice 10B callback fired when user clicks "Scan VST3". */
+        virtual void scanVst3PluginsRequested() {}
     };
 
     void addListener(Listener* l) { listeners.add(l); }
@@ -521,6 +528,7 @@ private:
     //==============================================================================
     void onImportClicked();
     void onScanClicked();
+    void onScanVst3Clicked();
     void onRefreshClicked();
     void onSearchChanged();
     void updateFamilyPillAppearance();
@@ -532,19 +540,21 @@ private:
     //==============================================================================
     // Header & Toolbar
     juce::Label headerTitleLabel { {}, "Instrument Catalog & Expansions" };
-    juce::Label headerSubtitleLabel { {}, "Browse Apollo Analog and imported packs by Role/Family, or import folders zero-copy." };
+    juce::Label headerSubtitleLabel { {}, "Browse Apollo Analog, native VST3 plugins, and imported packs by Role/Family, or import folders zero-copy." };
     juce::TextButton importButton { "Import Expansion..." };
     juce::TextButton scanButton { "Scan Folder..." };
+    juce::TextButton scanVst3Button { "Scan VST3" };
     juce::TextButton refreshButton { "Refresh" };
     juce::ToggleButton copyIntoLibraryToggle { "Copy into Apollo Library" };
     juce::TextEditor searchBox;
     juce::Label searchLabel { {}, "Search:" };
-    juce::Label statusLabel { {}, "Browse Apollo Analog presets or import/scan a pack folder." };
+    juce::Label statusLabel { {}, "Browse Apollo Analog presets, scan VST3 plugins, or import a pack folder." };
 
     // Family filter pills
-    juce::StringArray familyFilterNames { "All", "Analog", "Drums", "Bass", "Keys", "Lead", "Pad", "Brass", "Strings" };
+    juce::StringArray familyFilterNames { "All", "Analog", "VST3", "Drums", "Bass", "Keys", "Lead", "Pad", "Brass", "Strings" };
     juce::OwnedArray<juce::TextButton> familyFilterButtons;
     juce::String activeFamilyFilter { "All" };
+    bool vst3Scanning = false;
 
     // Quick catalog item action buttons (for selected row)
     juce::TextButton favoriteButton { "Favorite" };

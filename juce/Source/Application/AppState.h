@@ -150,6 +150,10 @@ public:
     
     juce::File getOutputFile() const;
     void setOutputFile(const juce::File& f);
+    juce::File getGeneratedMidiFile() const;
+    juce::File getGeneratedAudioFile() const;
+    void setGeneratedFiles(const juce::File& midiFile, const juce::File& audioFile);
+    void setGeneratedMidiFile(const juce::File& midiFile);
     
     //==============================================================================
     // Progress management

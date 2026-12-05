@@ -18,39 +18,46 @@ namespace mmg
 //==============================================================================
 
 void SFZVoice::startNote(int midiNote, float velocity, const SFZRegion* reg,
-                         juce::AudioBuffer<float>* sampleBuffer, double sampleRate)
+                         juce::AudioBuffer<float>* sampleBuffer, double sampleRate,
+                         double sampleSourceRate)
 {
     if (reg == nullptr || sampleBuffer == nullptr || sampleBuffer->getNumSamples() == 0)
         return;
-    
+
     active = true;
     currentNote = midiNote;
-    currentVelocity = velocity;
+    currentVelocity = juce::jlimit(0.0f, 1.0f, velocity);
     region = reg;
     sampleData = sampleBuffer;
-    targetSampleRate = sampleRate;
-    
+    if (sampleSourceRate > 0.0)
+        sourceSampleRate = sampleSourceRate;
+    else if (reg->sourceSampleRate > 0.0)
+        sourceSampleRate = reg->sourceSampleRate;
+    else
+        sourceSampleRate = 44100.0;
+    targetSampleRate = (sampleRate > 0.0) ? sampleRate : 44100.0;
+
     // Start position
     samplePosition = static_cast<double>(region->offset);
-    
+
     // Calculate pitch ratio
     calculatePitchRatio();
-    
+
     // Calculate envelope rates
     calculateEnvelopeRates();
     envState = EnvelopeState::Attack;
     envLevel = 0.0f;
-    
-    // Calculate gain with velocity curve and volume boost
-    // Apply velocity curve (0.6 power for more natural response, louder low-velocity hits)
-    float velocityCurve = std::pow(velocity, 0.6f);
-    
-    // Apply region volume (dB to linear) with +12dB boost
-    float volumeGain = std::pow(10.0f, (region->volume + 12.0f) / 20.0f);
-    float totalGain = velocityCurve * volumeGain * 3.0f;  // Additional 3x boost (~10dB)
-    
-    // Apply panning
-    float pan = region->pan / 100.0f;  // -1 to +1
+
+    // Calculate gain with velocity curve and sane polyphonic headroom staging
+    // Apply velocity curve (0.6 power for natural dynamic response)
+    const float velocityCurve = std::pow(currentVelocity, 0.6f);
+
+    // Apply clamped region volume (dB to linear) scaled for clean polyphonic headroom
+    const float volumeGain = std::pow(10.0f, juce::jlimit(-48.0f, 12.0f, region->volume) / 20.0f) * 0.55f;
+    const float totalGain = velocityCurve * volumeGain;
+
+    // Apply equal-power panning
+    const float pan = juce::jlimit(-1.0f, 1.0f, region->pan / 100.0f);  // -1 to +1
     gainL = totalGain * std::sqrt(0.5f * (1.0f - pan));
     gainR = totalGain * std::sqrt(0.5f * (1.0f + pan));
 }
@@ -167,10 +174,10 @@ void SFZVoice::calculatePitchRatio()
     
     // Convert to ratio
     pitchRatio = std::pow(2.0, semitones / 12.0);
-    
-    // Adjust for sample rate difference
-    // (sourceSampleRate is stored when sample is loaded, would need to pass it in)
-    // For now, assume sample rate matches target
+
+    // Adjust for source-to-target sample rate difference
+    if (sourceSampleRate > 0.0 && targetSampleRate > 0.0)
+        pitchRatio *= (sourceSampleRate / targetSampleRate);
 }
 
 void SFZVoice::calculateEnvelopeRates()
@@ -291,24 +298,30 @@ int SFZInstrument::getNumRegions() const
 
 void SFZInstrument::setSampleRate(double sampleRate)
 {
-    currentSampleRate = sampleRate;
+    if (sampleRate > 0.0)
+        currentSampleRate = sampleRate;
 }
 
 bool SFZInstrument::loadSamples()
 {
     int loadedCount = 0;
     int failedCount = 0;
-    
-    for (const auto& group : instrumentData.groups)
+
+    for (auto& group : instrumentData.groups)
     {
-        for (const auto& region : group.regions)
+        for (auto& region : group.regions)
         {
             juce::String key = region.sampleFile.getFullPathName();
-            
-            // Skip if already loaded
+
+            // Skip if already loaded, but propagate cached source sample rate to this region
             if (sampleBuffers.find(key) != sampleBuffers.end())
+            {
+                auto rateIt = sampleRates.find(key);
+                if (rateIt != sampleRates.end() && rateIt->second > 0.0)
+                    region.sourceSampleRate = rateIt->second;
                 continue;
-            
+            }
+
             // Load the sample
             if (!region.sampleFile.existsAsFile())
             {
@@ -316,25 +329,27 @@ bool SFZInstrument::loadSamples()
                 failedCount++;
                 continue;
             }
-            
+
             std::unique_ptr<juce::AudioFormatReader> reader(
                 formatManager.createReaderFor(region.sampleFile));
-            
+
             if (reader == nullptr)
             {
                 DBG("SFZInstrument: Could not read sample: " + region.sampleFile.getFileName());
                 failedCount++;
                 continue;
             }
-            
+
             // Create buffer and read samples
             auto buffer = std::make_unique<juce::AudioBuffer<float>>(
                 static_cast<int>(reader->numChannels),
                 static_cast<int>(reader->lengthInSamples));
-            
+
             reader->read(buffer.get(), 0, static_cast<int>(reader->lengthInSamples), 0, true, true);
-            
-            sampleRates[key] = reader->sampleRate;
+
+            const double detectedSampleRate = (reader->sampleRate > 0.0) ? reader->sampleRate : 44100.0;
+            sampleRates[key] = detectedSampleRate;
+            region.sourceSampleRate = detectedSampleRate;
             sampleBuffers[key] = std::move(buffer);
             loadedCount++;
         }
@@ -382,8 +397,15 @@ void SFZInstrument::noteOn(int midiNote, float velocity)
         SFZVoice* voice = findFreeVoice();
         if (voice != nullptr)
         {
-            voice->startNote(midiNote, velocity, region, 
-                            bufferIt->second.get(), currentSampleRate);
+            double srcRate = region->sourceSampleRate;
+            if (srcRate <= 0.0)
+            {
+                auto rateIt = sampleRates.find(key);
+                if (rateIt != sampleRates.end() && rateIt->second > 0.0)
+                    srcRate = rateIt->second;
+            }
+            voice->startNote(midiNote, velocity, region,
+                             bufferIt->second.get(), currentSampleRate, srcRate);
         }
     }
 }

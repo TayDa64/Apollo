@@ -3359,6 +3359,13 @@ void ArrangementView::trackOpenFxChainRequested(int trackIndex)
     listeners.call(&ArrangementView::Listener::arrangementTrackOpenFxChainRequested, trackIndex);
 }
 
+void ArrangementView::trackOpenPluginEditorRequested(int trackIndex)
+{
+    if (onTrackOpenPluginEditorRequested)
+        onTrackOpenPluginEditorRequested(trackIndex);
+    listeners.call(&ArrangementView::Listener::arrangementTrackOpenPluginEditorRequested, trackIndex);
+}
+
 void ArrangementView::trackTakePillClicked(int trackIndex, int oneBasedTakeNumber)
 {
     if (onTrackTakePillClicked)

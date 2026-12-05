@@ -1,21 +1,23 @@
 """
-Unified Instant Instrument Catalog (Slice 10A — ``catalog.v1``).
+Unified Instant Instrument Catalog (Slice 10A / 10B — ``catalog.v1``).
 
 Provides a zero-heavy-dependency, instant-load instrument catalog shared
 between Python and JUCE at ``~/.apollo/instrument_catalog.json``:
 
 - 8 curated built-in ``Apollo Analog`` factory presets always present.
+- First-class ``vst3`` instrument support (preserved across reloads/imports/
+  refreshes, upserted from JUCE plugin scans with persistent ``user_overrides``).
 - Hybrid Zero-Copy / Copy-Into-Library importer with arbitrary-depth
   recursive discovery across nested and sibling folders.
 - Multisample folder collapsing (>6 note-named audio files -> 1 folder entry).
 - Fast directory fingerprinting (``dir_mtime_ns``, ``file_count``) for
   ``<5ms`` unchanged-root reloads and incremental re-indexing.
-- Deterministic breadcrumb + filename + XPM ``<Program type>`` classifier
+- Deterministic breadcrumb + filename + XPM ``<Program type>`` + VST3 classifier
   (no audio DSP, no ML models, stdlib only).
 - Persistent ``user_overrides`` that always win across rescans.
 - Opt-in ``enrich_unknown_items(tagger_fn)`` hook touching ONLY ``Unknown`` items.
-- Role-aware default routing (User Pin > Apollo Analog for Lead/Bass/Pad/Brass
-  > Indexed Expansion/SFZ for Drums/Keys > GM SF2 fallback).
+- Role-aware default routing (User Pin [including VST3] > Apollo Analog for
+  Lead/Bass/Pad/Brass > Indexed Expansion/SFZ for Drums/Keys > GM SF2 fallback).
 - Compact family-grouped AI catalog summary for AI Planner / ACP.
 
 Stdlib ONLY — never imports numpy, scipy, librosa, or torch.
@@ -32,7 +34,7 @@ import re
 import shutil
 import tempfile
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 import xml.etree.ElementTree as ET
 
 
@@ -821,6 +823,252 @@ def classify_asset(
 
 
 # ---------------------------------------------------------------------------
+# First-Class VST3 Plugin Classifier & ID Normalization (Slice 10B)
+# ---------------------------------------------------------------------------
+
+# Token / collapsed-name -> (family, role_hint, base_weight, extra_tags)
+_VST3_PLUGIN_RULES: Dict[str, Tuple[str, str, float, Tuple[str, ...]]] = {
+    # Flagship wavetable / virtual-analog lead & poly synths
+    "vital": ("Lead", "synth_lead", 1.5, ("synth", "wavetable")),
+    "serum": ("Lead", "synth_lead", 1.5, ("synth", "wavetable")),
+    "massive": ("Lead", "synth_lead", 1.4, ("synth", "wavetable")),
+    "massivex": ("Lead", "synth_lead", 1.4, ("synth", "wavetable")),
+    "sylenth": ("Lead", "synth_lead", 1.4, ("synth", "analog")),
+    "sylenth1": ("Lead", "synth_lead", 1.4, ("synth", "analog")),
+    "pigments": ("Lead", "synth_lead", 1.4, ("synth", "wavetable")),
+    "phaseplant": ("Lead", "synth_lead", 1.4, ("synth", "wavetable")),
+    "surge": ("Lead", "synth_lead", 1.4, ("synth",)),
+    "surgext": ("Lead", "synth_lead", 1.4, ("synth",)),
+    "spire": ("Lead", "synth_lead", 1.4, ("synth",)),
+    "hive": ("Lead", "synth_lead", 1.4, ("synth",)),
+    "zebra": ("Lead", "synth_lead", 1.4, ("synth",)),
+    "zebra2": ("Lead", "synth_lead", 1.4, ("synth",)),
+    "zebralette": ("Lead", "synth_lead", 1.3, ("synth",)),
+    "diva": ("Lead", "synth_lead", 1.4, ("synth", "analog")),
+    "helm": ("Lead", "synth_lead", 1.3, ("synth",)),
+    "dexed": ("Lead", "synth_lead", 1.3, ("synth", "fm")),
+    "fm8": ("Lead", "synth_lead", 1.3, ("synth", "fm")),
+    "synth1": ("Lead", "synth_lead", 1.3, ("synth", "analog")),
+    "tyrelln6": ("Lead", "synth_lead", 1.3, ("synth", "analog")),
+    "repro": ("Lead", "synth_lead", 1.3, ("synth", "analog")),
+    "prophet": ("Lead", "synth_lead", 1.3, ("synth", "analog")),
+    # Iconic analog polysynths / pad machines
+    "obxd": ("Pad", "warm_pad", 1.5, ("synth", "analog", "polyphonic")),
+    "obx": ("Pad", "warm_pad", 1.4, ("synth", "analog", "polyphonic")),
+    "obxa": ("Pad", "warm_pad", 1.4, ("synth", "analog", "polyphonic")),
+    "oberheim": ("Pad", "warm_pad", 1.4, ("synth", "analog")),
+    "omnisphere": ("Pad", "warm_pad", 1.4, ("synth", "warm")),
+    "absynth": ("Pad", "warm_pad", 1.4, ("synth",)),
+    "padshop": ("Pad", "warm_pad", 1.5, ("synth",)),
+    "juno": ("Pad", "warm_pad", 1.4, ("synth", "analog")),
+    "taluno": ("Pad", "warm_pad", 1.4, ("synth", "analog")),
+    "jupiter": ("Pad", "warm_pad", 1.3, ("synth", "analog")),
+    "solina": ("Pad", "warm_pad", 1.4, ("synth", "vintage")),
+    "mellotron": ("Pad", "warm_pad", 1.3, ("vintage",)),
+    # Bass instruments / synths
+    "trilian": ("Bass", "bass", 1.5, ("bass",)),
+    "sublab": ("Bass", "sub_bass", 1.5, ("sub", "808")),
+    "sublabxl": ("Bass", "sub_bass", 1.5, ("sub", "808")),
+    "modobass": ("Bass", "bass", 1.5, ("electric",)),
+    "monark": ("Bass", "moog_bass", 1.5, ("moog", "analog", "synth")),
+    "miniv": ("Bass", "moog_bass", 1.4, ("moog", "analog", "synth")),
+    "sub37": ("Bass", "moog_bass", 1.4, ("moog", "analog", "synth")),
+    "subboombass": ("Bass", "sub_bass", 1.5, ("sub", "synth")),
+    "abl3": ("Bass", "synth_bass", 1.4, ("synth", "analog")),
+    "phosycon": ("Bass", "synth_bass", 1.4, ("synth", "analog")),
+    # Keys / Piano / Electric Piano / Organ
+    "keyscape": ("Keys", "keys", 1.6, ("piano", "rhodes", "vintage")),
+    "pianoteq": ("Keys", "piano", 1.5, ("piano", "acoustic")),
+    "addictivekeys": ("Keys", "keys", 1.5, ("piano",)),
+    "keyzone": ("Keys", "piano", 1.4, ("piano",)),
+    "loungelizard": ("Keys", "rhodes", 1.5, ("rhodes", "electric")),
+    "scarbee": ("Keys", "rhodes", 1.4, ("rhodes", "vintage")),
+    "stage73": ("Keys", "rhodes", 1.5, ("rhodes", "vintage")),
+    "ivory": ("Keys", "piano", 1.4, ("piano",)),
+    "noire": ("Keys", "piano", 1.4, ("piano",)),
+    "ravenscroft": ("Keys", "piano", 1.4, ("piano",)),
+    "vb3": ("Keys", "organ", 1.5, ("vintage",)),
+    "b3v": ("Keys", "organ", 1.5, ("vintage",)),
+    "clavinetv": ("Keys", "clavinet", 1.5, ("funk", "vintage")),
+    "wurliv": ("Keys", "wurlitzer", 1.5, ("vintage",)),
+    "analoglab": ("Keys", "keys", 1.3, ("synth", "analog")),
+    # Drums / Drum Machines
+    "mtpowerdrumkit": ("Drums", "drum_kit", 1.6, ("kit", "acoustic")),
+    "powerdrumkit": ("Drums", "drum_kit", 1.6, ("kit", "acoustic")),
+    "addictivedrums": ("Drums", "drum_kit", 1.6, ("kit",)),
+    "ezdrummer": ("Drums", "drum_kit", 1.6, ("kit",)),
+    "superiordrummer": ("Drums", "drum_kit", 1.6, ("kit",)),
+    "mododrum": ("Drums", "drum_kit", 1.5, ("kit",)),
+    "sitala": ("Drums", "drum_kit", 1.5, ("kit",)),
+    "battery": ("Drums", "drum_kit", 1.4, ("kit",)),
+    "bfd": ("Drums", "drum_kit", 1.4, ("kit",)),
+    "bfd3": ("Drums", "drum_kit", 1.4, ("kit",)),
+    "ssd5": ("Drums", "drum_kit", 1.5, ("kit",)),
+    "stevenslatedrums": ("Drums", "drum_kit", 1.5, ("kit",)),
+    "microtonic": ("Drums", "drum_kit", 1.4, ("kit", "synth")),
+    "drumazon": ("Drums", "drum_kit", 1.5, ("kit", "909")),
+    "nepheton": ("Drums", "drum_kit", 1.5, ("kit", "808")),
+    "kick2": ("Drums", "kick", 1.5, ("synth",)),
+    # Strings / Orchestral Samplers
+    "spitfire": ("Strings", "strings", 1.25, ("orchestral",)),
+    "labs": ("Strings", "strings", 1.25, ("sampler",)),
+    "spitfirelabs": ("Strings", "strings", 1.4, ("sampler", "orchestral")),
+    "bbcso": ("Strings", "strings", 1.5, ("orchestral",)),
+    "cinestrings": ("Strings", "strings", 1.5, ("orchestral",)),
+    "albion": ("Strings", "strings", 1.4, ("orchestral",)),
+    "sessionstrings": ("Strings", "strings", 1.5, ("orchestral",)),
+    "kontakt": ("Strings", "strings", 1.1, ("sampler",)),
+    # Guitar
+    "ampleguitar": ("Guitar", "guitar", 1.5, ()),
+    "shreddage": ("Guitar", "guitar", 1.5, ("electric",)),
+    "realguitar": ("Guitar", "guitar", 1.5, ("acoustic",)),
+    "realstrat": ("Guitar", "guitar", 1.5, ("electric",)),
+    "sessionguitarist": ("Guitar", "guitar", 1.5, ()),
+    # Brass
+    "sessionhorns": ("Brass", "brass_stabs", 1.5, ()),
+    "chrisheinhorns": ("Brass", "brass_stabs", 1.5, ()),
+}
+
+
+def _normalize_vst3_id(
+    raw_id: str,
+    display_name: str = "",
+    file_or_identifier: str = "",
+) -> str:
+    """Ensure a VST3 catalog item ID always begins with ``vst3:``."""
+    cleaned = (raw_id or "").strip()
+    if cleaned:
+        if cleaned.lower().startswith("vst3:"):
+            suffix = cleaned[5:].strip()
+            if suffix:
+                return f"vst3:{suffix}"
+        else:
+            return f"vst3:{cleaned}"
+
+    seed = (file_or_identifier or display_name).strip()
+    if not seed:
+        return ""
+    slug_src = display_name.strip() or Path(seed).stem or seed
+    slug = re.sub(r"[^a-z0-9]+", "_", slug_src.lower()).strip("_")[:32] or "plugin"
+    digest = hashlib.sha1(seed.lower().encode("utf-8")).hexdigest()[:8]
+    return f"vst3:{slug}_{digest}"
+
+
+def _collapsed_and_bigram_tokens(text: str) -> List[str]:
+    """Return collapsed alphanumeric key and adjacent word bigrams for plugin matching."""
+    out: List[str] = []
+    collapsed = re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+    if collapsed:
+        out.append(collapsed)
+    raw_words = [w.lower() for w in re.split(r"[^A-Za-z0-9]+", text or "") if w]
+    for idx in range(len(raw_words) - 1):
+        out.append(raw_words[idx] + raw_words[idx + 1])
+    return out
+
+
+def classify_vst3_plugin(
+    display_name: str,
+    manufacturer: str = "",
+    category: str = "",
+) -> ClassificationResult:
+    """Deterministically classify a VST3 instrument from its name, category, and vendor.
+
+    Pure stdlib, zero DSP/ML dependencies, ``<0.1ms`` per plugin.
+    """
+    clean_name = (display_name or "").strip() or "VST3 Plugin"
+    scores: Dict[str, float] = {fam: 0.0 for fam in CANONICAL_FAMILIES if fam != "Unknown"}
+    role_votes: Dict[str, Dict[str, float]] = {fam: {} for fam in scores}
+    tags_seen: List[str] = ["vst3"]
+
+    def _add_tag(tag: str) -> None:
+        if tag and tag not in tags_seen:
+            tags_seen.append(tag)
+
+    def _score_general_tokens(tokens: Sequence[str], weight_mult: float) -> None:
+        for tok in tokens:
+            if tok in _STYLE_TAG_MAP:
+                for st in _STYLE_TAG_MAP[tok]:
+                    _add_tag(st)
+            rule = _FAMILY_TOKEN_RULES.get(tok)
+            if rule is not None:
+                fam, role_hint, base_w = rule
+                contrib = base_w * weight_mult
+                scores[fam] += contrib
+                role_votes[fam][role_hint] = role_votes[fam].get(role_hint, 0.0) + contrib
+
+    def _score_plugin_rules(candidates: Iterable[str], weight_mult: float) -> None:
+        seen_keys: Set[str] = set()
+        for key in candidates:
+            if not key or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            prule = _VST3_PLUGIN_RULES.get(key)
+            if prule is not None:
+                fam, role_hint, base_w, extra_tags = prule
+                contrib = base_w * weight_mult
+                scores[fam] += contrib
+                role_votes[fam][role_hint] = role_votes[fam].get(role_hint, 0.0) + contrib
+                for et in extra_tags:
+                    _add_tag(et)
+
+    name_tokens = _tokenize_segment(clean_name)
+    cat_tokens = _tokenize_segment(category or "")
+    mfr_tokens = _tokenize_segment(manufacturer or "")
+
+    # 1. Explicit musical family tokens in display_name (highest weight)
+    _score_general_tokens(name_tokens, weight_mult=3.0)
+
+    # 2. Explicit musical family tokens in VST3 category string (e.g. "Instrument|Piano")
+    _score_general_tokens(cat_tokens, weight_mult=2.5)
+
+    # 3. Known VST3 plugin heuristics (display_name tokens + collapsed forms)
+    name_keys = list(name_tokens) + _collapsed_and_bigram_tokens(clean_name)
+    _score_plugin_rules(name_keys, weight_mult=2.2)
+
+    # 4. Vendor context (low weight for family, helpful for tags & brand-specific instruments)
+    _score_general_tokens(mfr_tokens, weight_mult=0.5)
+    mfr_keys = list(mfr_tokens) + _collapsed_and_bigram_tokens(manufacturer or "")
+    _score_plugin_rules(mfr_keys, weight_mult=0.7)
+
+    # Pick winning family
+    best_family = "Unknown"
+    best_score = 0.0
+    for fam, sc in scores.items():
+        if sc > best_score:
+            best_score = sc
+            best_family = fam
+
+    all_tokens = set(name_tokens) | set(cat_tokens)
+    if best_score <= 0.0:
+        # Generic VST3 synth fallback when category/name says Synth/Synthesizer
+        if "synth" in all_tokens or "synthesizer" in all_tokens:
+            best_family = "Lead"
+            canonical_role = "synth_lead"
+            _add_tag("synth")
+        else:
+            best_family = "Unknown"
+            canonical_role = "unknown"
+    else:
+        fam_roles = role_votes.get(best_family, {})
+        if fam_roles:
+            canonical_role = max(fam_roles.items(), key=lambda kv: kv[1])[0]
+        else:
+            canonical_role = _DEFAULT_ROLE_FOR_FAMILY.get(best_family, "unknown")
+
+    if "sampler" in all_tokens:
+        _add_tag("sampler")
+    if best_family != "Unknown":
+        _add_tag(best_family.lower())
+
+    return ClassificationResult(
+        family=best_family,
+        canonical_role=canonical_role,
+        display_name=clean_name,
+        tags=tags_seen,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Role Normalization & Default Routing Helpers
 # ---------------------------------------------------------------------------
 
@@ -1080,6 +1328,119 @@ class InstrumentCatalog:
 
     def get_item(self, item_id: str) -> Optional[CatalogItem]:
         return self._items_by_id.get(item_id)
+
+    def get_vst3_instruments(self) -> List[CatalogItem]:
+        """Return all registered VST3 plugin instruments in catalog order."""
+        return [item for item in self._items if item.source_type == "vst3"]
+
+    def upsert_vst3_plugins(
+        self,
+        plugins: Sequence[Mapping[str, Any]],
+        *,
+        save: bool = False,
+    ) -> int:
+        """Sync the catalog's ``vst3`` instruments to a freshly scanned plugin snapshot.
+
+        - Ensures every item ID starts with ``vst3:``, sets ``source_type="vst3"``,
+          ``pack_name=manufacturer or "VST3 Plugins"``, and ``path=file_or_identifier``.
+        - Deterministically classifies ``family`` and ``canonical_role`` from name,
+          category, and manufacturer tokens, always including the ``"vst3"`` tag.
+        - Removes stale ``vst3:*`` entries no longer present in the scan snapshot
+          while keeping ALL non-VST3 items and the full ``user_overrides`` map intact
+          so Favorite, Pin-to-Role, and Re-Tag overrides survive re-scans and
+          re-installations.
+
+        Returns the number of registered VST3 plugins after sync.
+        """
+        new_vst3_items: List[CatalogItem] = []
+        seen_index: Dict[str, int] = {}
+
+        for raw in plugins:
+            if not isinstance(raw, Mapping):
+                continue
+
+            raw_id = str(raw.get("id", "") or "").strip()
+            raw_display = str(
+                raw.get("display_name")
+                or raw.get("displayName")
+                or raw.get("name")
+                or ""
+            ).strip()
+            manufacturer = str(
+                raw.get("manufacturer") or raw.get("vendor") or ""
+            ).strip()
+            category = str(raw.get("category", "") or "").strip()
+            file_or_identifier = str(
+                raw.get("file_or_identifier")
+                or raw.get("fileOrIdentifier")
+                or raw.get("path")
+                or ""
+            ).strip()
+
+            item_id = _normalize_vst3_id(raw_id, raw_display, file_or_identifier)
+            if not item_id:
+                continue
+
+            if not raw_display:
+                if file_or_identifier:
+                    raw_display = clean_display_name(Path(file_or_identifier).stem)
+                else:
+                    raw_display = clean_display_name(item_id[5:])
+
+            cls_res = classify_vst3_plugin(
+                display_name=raw_display,
+                manufacturer=manufacturer,
+                category=category,
+            )
+            tags = list(cls_res.tags)
+            extra_tags = raw.get("tags")
+            if isinstance(extra_tags, (list, tuple)):
+                for extra in extra_tags:
+                    t_str = str(extra).strip()
+                    if t_str and t_str not in tags:
+                        tags.append(t_str)
+            if "vst3" not in tags:
+                tags.insert(0, "vst3")
+
+            item = CatalogItem(
+                id=item_id,
+                display_name=cls_res.display_name,
+                family=cls_res.family,
+                canonical_role=cls_res.canonical_role,
+                pack_name=manufacturer if manufacturer else "VST3 Plugins",
+                source_type="vst3",
+                path=_normalize_posix_path(file_or_identifier)
+                if file_or_identifier
+                else "",
+                tags=tags,
+                favorite=False,
+                pinned_role="",
+                user_edited=False,
+            )
+            self._apply_override_to_item(item)
+
+            if item_id in seen_index:
+                new_vst3_items[seen_index[item_id]] = item
+            else:
+                seen_index[item_id] = len(new_vst3_items)
+                new_vst3_items.append(item)
+
+        # Keep all non-VST3 items intact; replace stale VST3 entries with new snapshot.
+        kept_non_vst3 = [
+            it
+            for it in self._items
+            if it.source_type != "vst3" and not it.id.lower().startswith("vst3:")
+        ]
+        self._items = kept_non_vst3 + new_vst3_items
+        self._items_by_id = {it.id: it for it in self._items}
+
+        self._ensure_builtin_presets()
+        self._apply_all_overrides()
+
+        if save:
+            self.save()
+
+        return len(new_vst3_items)
 
     # -- Serialization (Atomic Read/Write) ----------------------------------
 
@@ -1423,7 +1784,7 @@ class InstrumentCatalog:
         root_prefix = root_key + "/"
         kept: List[CatalogItem] = []
         for item in self._items:
-            if item.source_type == "apollo_analog" or not item.path:
+            if item.source_type in {"apollo_analog", "vst3"} or not item.path:
                 kept.append(item)
                 continue
             item_key = _path_key(item.path)
@@ -1641,6 +2002,9 @@ class InstrumentCatalog:
                 if fam_low == "analog":
                     if item.source_type != "apollo_analog":
                         continue
+                elif fam_low == "vst3":
+                    if item.source_type != "vst3":
+                        continue
                 elif item.family.lower() != fam_low:
                     continue
             if src_filter and item.source_type.lower() != src_filter:
@@ -1795,6 +2159,7 @@ class InstrumentCatalog:
             "sfz": 9.5,
             "multisample_folder": 8.0,
             "sf2": 7.0,
+            "vst3": 6.0,
             "audio": 5.0,
         }
         expansion_candidates: List[Tuple[float, CatalogItem]] = []
@@ -1853,12 +2218,14 @@ class InstrumentCatalog:
         text_parts: List[str] = []
         source_rank_bonus: Dict[str, float] = {
             "apollo_analog": 4.5,
+            "vst3": 4.0,
             "xpm": 3.0,
             "sfz": 2.8,
             "multisample_folder": 2.2,
             "sf2": 1.5,
             "audio": 0.0,
         }
+        vst3_count = sum(1 for item in self._items if item.source_type == "vst3")
 
         for fam in CANONICAL_FAMILIES:
             fam_items = grouped.get(fam, [])
@@ -1902,11 +2269,20 @@ class InstrumentCatalog:
             "catalog_format": self.catalog_format,
             "total_items": len(self._items),
             "source_count": len(self._sources),
+            "vst3_count": vst3_count,
             "genre_filter": genre,
             "families": families_out,
             "family_counts": family_counts,
             "summary_text": " | ".join(text_parts),
         }
+
+    def summary(
+        self,
+        genre: str = "",
+        max_per_family: int = 6,
+    ) -> Dict[str, Any]:
+        """Alias for ``get_ai_catalog_summary`` including ``vst3_count``."""
+        return self.get_ai_catalog_summary(genre=genre, max_per_family=max_per_family)
 
 
 # ---------------------------------------------------------------------------

@@ -207,6 +207,7 @@ AudioEngine::Track::Track(int id, const juce::String& name, juce::AudioFormatMan
     
     activeInstrumentType = InstrumentType::SimpleSynth;
     midiBuffer.ensureSize(4096);
+    hostedMidiScratch.ensureSize(8192);
     renderTempBuffer.setSize(2, 2048, false, true, true);
 }
 
@@ -258,6 +259,7 @@ void AudioEngine::Track::prepareToPlay(double sampleRate, int samplesPerBlock)
         currentBufferSize = samplesPerBlock;
 
     midiBuffer.ensureSize(4096);
+    hostedMidiScratch.ensureSize(8192);
     const int targetFrames = juce::jmax(currentBufferSize, 2048);
     if (renderTempBuffer.getNumChannels() < 2 || renderTempBuffer.getNumSamples() < targetFrames)
         renderTempBuffer.setSize(2, targetFrames, false, true, true);
@@ -271,6 +273,8 @@ void AudioEngine::Track::prepareToPlay(double sampleRate, int samplesPerBlock)
         sfzInstrument->setSampleRate(currentSampleRate);
     if (analogSynth)
         analogSynth->prepare(currentSampleRate, currentBufferSize);
+    if (hostedPlugin)
+        hostedPlugin->prepare(currentSampleRate, currentBufferSize);
 }
 
 void AudioEngine::Track::allNotesOff(bool allowTailOff)
@@ -290,6 +294,12 @@ void AudioEngine::Track::allNotesOff(bool allowTailOff)
             analogSynth->allNotesOff();
         else
             analogSynth->reset();
+    }
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        if (!allowTailOff)
+            hostedPlugin->reset();
     }
 }
 
@@ -311,6 +321,11 @@ void AudioEngine::Track::discardPendingMidiAndSilence()
             sfzInstrument->allNotesOff();
         if (analogSynth)
             analogSynth->reset();
+        if (hostedPlugin)
+        {
+            hostedPlugin->allNotesOff();
+            hostedPlugin->reset();
+        }
         wasSilencedByMix = true;
     }
 }
@@ -355,6 +370,7 @@ void AudioEngine::Track::clearExpressiveQueueAndResetState() noexcept
     lastSustainActive.store(false, std::memory_order_relaxed);
     lastPortamentoEnabled.store(false, std::memory_order_relaxed);
     lastPortamentoTime.store(0, std::memory_order_relaxed);
+    lastBrightness.store(64, std::memory_order_relaxed);
     lastPitchRangeSemitones.store(2.0f, std::memory_order_relaxed);
     trackRpnMsb.store(127, std::memory_order_relaxed);
     trackRpnLsb.store(127, std::memory_order_relaxed);
@@ -389,6 +405,9 @@ void AudioEngine::Track::handleControlChange(int controllerNumber, int controlle
             break;
         case 65:
             lastPortamentoEnabled.store(val >= 64, std::memory_order_relaxed);
+            break;
+        case 74:
+            lastBrightness.store(val, std::memory_order_relaxed);
             break;
         case 101:
             trackRpnMsb.store(val, std::memory_order_relaxed);
@@ -428,6 +447,7 @@ void AudioEngine::Track::handleControlChange(int controllerNumber, int controlle
             lastSustainActive.store(false, std::memory_order_relaxed);
             lastPortamentoEnabled.store(false, std::memory_order_relaxed);
             lastPortamentoTime.store(0, std::memory_order_relaxed);
+            lastBrightness.store(64, std::memory_order_relaxed);
             lastPitchRangeSemitones.store(2.0f, std::memory_order_relaxed);
             trackRpnMsb.store(127, std::memory_order_relaxed);
             trackRpnLsb.store(127, std::memory_order_relaxed);
@@ -702,6 +722,85 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                 }
                 break;
 
+            case InstrumentType::HostedPlugin:
+                if (hostedPlugin)
+                {
+                    hostedMidiScratch.clear();
+                    const int maxSamplePos = juce::jmax(0, numSamples - 1);
+
+                    if (!midiBuffer.isEmpty() || numDrained > 0)
+                    {
+                        auto it = midiBuffer.begin();
+                        const auto end = midiBuffer.end();
+                        int eIdx = 0;
+
+                        while (it != end || eIdx < numDrained)
+                        {
+                            const int midiPos = (it != end)
+                                ? juce::jlimit(0, maxSamplePos, (*it).samplePosition)
+                                : (maxSamplePos + 1);
+                            const int exprPos = (eIdx < numDrained)
+                                ? juce::jlimit(0, maxSamplePos, drainedEvents[(size_t)eIdx].sampleOffset)
+                                : (maxSamplePos + 1);
+                            const int nextPos = juce::jmin(midiPos, exprPos);
+
+                            struct DeferredHostedNoteOn
+                            {
+                                int note;
+                                float velocity;
+                            };
+                            std::array<DeferredHostedNoteOn, 64> deferredNoteOns {};
+                            int numDeferredNoteOns = 0;
+
+                            // Priority 0: NoteOff events at nextPos
+                            while (it != end && juce::jlimit(0, maxSamplePos, (*it).samplePosition) == nextPos)
+                            {
+                                const auto msg = (*it).getMessage();
+                                if (msg.isNoteOn() && msg.getVelocity() > 0)
+                                {
+                                    if (numDeferredNoteOns < static_cast<int>(deferredNoteOns.size()))
+                                        deferredNoteOns[(size_t)numDeferredNoteOns++] = { msg.getNoteNumber(), msg.getFloatVelocity() };
+                                    else
+                                        hostedMidiScratch.addEvent(juce::MidiMessage::noteOn(1, msg.getNoteNumber(), msg.getFloatVelocity()), nextPos);
+                                }
+                                else if (msg.isNoteOff() || (msg.isNoteOn() && msg.getVelocity() == 0))
+                                {
+                                    hostedMidiScratch.addEvent(juce::MidiMessage::noteOff(1, msg.getNoteNumber()), nextPos);
+                                }
+                                else
+                                {
+                                    hostedMidiScratch.addEvent(msg, nextPos);
+                                }
+                                ++it;
+                            }
+
+                            // Priority 1: PitchWheel and ControlChange events at nextPos
+                            while (eIdx < numDrained
+                                   && juce::jlimit(0, maxSamplePos, drainedEvents[(size_t)eIdx].sampleOffset) == nextPos)
+                            {
+                                const auto& ev = drainedEvents[(size_t)eIdx++];
+                                if (ev.kind == ExpressiveKind::PitchWheel)
+                                    hostedMidiScratch.addEvent(juce::MidiMessage::pitchWheel(1, ev.value1), nextPos);
+                                else
+                                    hostedMidiScratch.addEvent(juce::MidiMessage::controllerEvent(1, ev.value1, ev.value2), nextPos);
+                            }
+
+                            // Priority 2: NoteOn events at nextPos
+                            for (int i = 0; i < numDeferredNoteOns; ++i)
+                            {
+                                hostedMidiScratch.addEvent(
+                                    juce::MidiMessage::noteOn(1,
+                                                              deferredNoteOns[(size_t)i].note,
+                                                              deferredNoteOns[(size_t)i].velocity),
+                                    nextPos);
+                            }
+                        }
+                    }
+
+                    hostedPlugin->renderNextBlock(tempBuffer, hostedMidiScratch, 0, numSamples);
+                }
+                break;
+
             case InstrumentType::MpcSampleTrack:
                 // Audio is rendered exclusively by MpcPadSampler - never emit Default Sine!
                 break;
@@ -886,16 +985,19 @@ void AudioEngine::Track::handleProgramChange(int programNumber, int bankNumber)
 
     // MIDI channel 10 (0-based track index 9) uses GM Drum Bank 128 by default.
     const int effectiveBank = (id == 9 && bankNumber == 0) ? 128 : bankNumber;
-    int presetIndex = sf2Instrument->findPreset(effectiveBank, programNumber);
+    const int safeProg = usingStandardGmSf2
+        ? AudioEngine::remapNonGmEthiopianProgram(programNumber, effectiveBank)
+        : programNumber;
+    int presetIndex = sf2Instrument->findPreset(effectiveBank, safeProg);
     if (presetIndex < 0 && effectiveBank == 128)
         presetIndex = sf2Instrument->findPreset(128, 0);
     if (presetIndex < 0 && effectiveBank != 0)
-        presetIndex = sf2Instrument->findPreset(0, programNumber);
+        presetIndex = sf2Instrument->findPreset(0, safeProg);
 
     if (presetIndex < 0)
     {
         DBG("Track " << id << ": SF2 preset not found for bank " << effectiveBank
-            << " program " << programNumber << " - keeping current preset");
+            << " program " << safeProg << " - keeping current preset");
         return;
     }
 
@@ -907,7 +1009,7 @@ void AudioEngine::Track::handleProgramChange(int programNumber, int bankNumber)
         currentInstrumentName = presetInfo.name;
 
     DBG("Track " << id << ": Program change switched SF2 preset to index " << presetIndex
-        << " (bank=" << effectiveBank << ", program=" << programNumber << ")");
+        << " (bank=" << effectiveBank << ", program=" << safeProg << ")");
 }
 
 void AudioEngine::Track::setVolume(float newVolume) { volume = juce::jlimit(0.0f, 1.5f, newVolume); }
@@ -928,13 +1030,22 @@ bool AudioEngine::Track::loadInstrumentById(const juce::String& instrumentId,
     
     const juce::ScopedLock sl(trackLock);
     midiBuffer.clear();
+    clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, false);
     if (sf2Instrument)
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
         sfzInstrument->allNotesOff();
     if (analogSynth)
+    {
         analogSynth->allSoundOff();
+        analogSynth->reset();
+    }
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        hostedPlugin.reset();
+    }
     
     if (sampler.loadFromDefinition(*instrument, fmtManager))
     {
@@ -944,6 +1055,7 @@ bool AudioEngine::Track::loadInstrumentById(const juce::String& instrumentId,
         currentInstrumentName = instrument->name;
         useSimpleSynth = false;
         usingSingleSample = false;
+        usingStandardGmSf2 = false;
         activeInstrumentType = InstrumentType::ExpansionSampler;
         
         DBG("Track " << id << ": Loaded " << instrument->name);
@@ -954,14 +1066,25 @@ bool AudioEngine::Track::loadInstrumentById(const juce::String& instrumentId,
     return false;
 }
 
-bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset)
+bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset, const juce::String& explicitInstrumentId)
 {
     const juce::ScopedLock sl(trackLock);
     midiBuffer.clear();
+    clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, false);
     sampler.allNotesOff(0, false);
+    if (sfzInstrument)
+        sfzInstrument->allNotesOff();
     if (analogSynth)
+    {
         analogSynth->allSoundOff();
+        analogSynth->reset();
+    }
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        hostedPlugin.reset();
+    }
     
     if (!sf2Instrument)
         sf2Instrument = std::make_unique<SF2Instrument>();
@@ -974,11 +1097,15 @@ bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset)
         if (currentSampleRate > 0.0)
             sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
 
+        sf2Instrument->handleMidiControlChange(121, 0);
+
         // Set the preset if specified
         if (preset >= 0 && preset < sf2Instrument->getNumPresets())
             sf2Instrument->setActivePreset(preset);
         
-        currentInstrumentId = "sf2:" + sf2File.getFileNameWithoutExtension();
+        currentInstrumentId = explicitInstrumentId.isNotEmpty()
+            ? explicitInstrumentId
+            : ("sf2:" + sf2File.getFullPathName());
         currentInstrumentName = sf2File.getFileNameWithoutExtension();
         
         if (preset >= 0 && sf2Instrument->getNumPresets() > preset)
@@ -991,6 +1118,7 @@ bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset)
         activeInstrumentType = InstrumentType::SF2;
         useSimpleSynth = false;
         usingSingleSample = false;
+        usingStandardGmSf2 = sf2File.getFileName().toLowerCase().contains("fluidr3_gm");
         
         DBG("Track " << id << ": Loaded SF2 " << sf2File.getFileName() << " preset " << preset);
         return true;
@@ -1004,12 +1132,26 @@ bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank,
 {
     const juce::ScopedLock sl(trackLock);
     midiBuffer.clear();
+    clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, false);
     sampler.allNotesOff(0, false);
+    sampler.clear();
     if (sfzInstrument)
+    {
         sfzInstrument->allNotesOff();
+        sfzInstrument.reset();
+    }
     if (analogSynth)
+    {
         analogSynth->allSoundOff();
+        analogSynth->reset();
+        analogSynth.reset();
+    }
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        hostedPlugin.reset();
+    }
 
     if (!sf2Instrument)
         sf2Instrument = std::make_unique<SF2Instrument>();
@@ -1029,8 +1171,11 @@ bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank,
             sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
     }
 
+    sf2Instrument->handleMidiControlChange(121, 0);
+
     const int effectiveBank = (id == 9 && bank == 0) ? 128 : bank;
-    const int safeProg = juce::jlimit(0, 127, program >= 0 ? program : 0);
+    const int rawProg = juce::jlimit(0, 127, program >= 0 ? program : 0);
+    const int safeProg = AudioEngine::remapNonGmEthiopianProgram(rawProg, effectiveBank);
     int presetIndex = sf2Instrument->findPreset(effectiveBank, safeProg);
     if (presetIndex < 0 && effectiveBank == 128)
         presetIndex = sf2Instrument->findPreset(128, 0);
@@ -1050,17 +1195,29 @@ bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank,
     activeInstrumentType = InstrumentType::SF2;
     useSimpleSynth = false;
     usingSingleSample = false;
+    usingStandardGmSf2 = true;
     return true;
 }
 
-bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile)
+bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile, const juce::String& explicitInstrumentId)
 {
     const juce::ScopedLock sl(trackLock);
     midiBuffer.clear();
+    clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, false);
     sampler.allNotesOff(0, false);
+    if (sf2Instrument)
+        sf2Instrument->allNotesOff();
     if (analogSynth)
+    {
         analogSynth->allSoundOff();
+        analogSynth->reset();
+    }
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        hostedPlugin.reset();
+    }
     
     if (!sfzInstrument)
         sfzInstrument = std::make_unique<SFZInstrument>();
@@ -1069,11 +1226,14 @@ bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile)
     {
         if (currentSampleRate > 0.0)
             sfzInstrument->setSampleRate(currentSampleRate);
-        currentInstrumentId = "sfz:" + sfzFile.getFileNameWithoutExtension();
+        currentInstrumentId = explicitInstrumentId.isNotEmpty()
+            ? explicitInstrumentId
+            : ("sfz:" + sfzFile.getFullPathName());
         currentInstrumentName = sfzFile.getFileNameWithoutExtension();
         activeInstrumentType = InstrumentType::SFZ;
         useSimpleSynth = false;
         usingSingleSample = false;
+        usingStandardGmSf2 = false;
         
         DBG("Track " << id << ": Loaded SFZ " << sfzFile.getFileName() << 
             " with " << sfzInstrument->getNumRegions() << " regions");
@@ -1112,6 +1272,11 @@ bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId)
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
         sfzInstrument->allNotesOff();
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        hostedPlugin.reset();
+    }
 
     candidate->reset();
     const auto info = candidate->getCurrentPresetInfo();
@@ -1122,15 +1287,25 @@ bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId)
     activeInstrumentType = InstrumentType::ApolloAnalog;
     useSimpleSynth = false;
     usingSingleSample = false;
+    usingStandardGmSf2 = false;
 
     DBG("Track " << id << ": Loaded Apollo Analog preset " << info.id << " (" << info.displayName << ")");
     return true;
 }
 
-void AudioEngine::Track::resetToDefaultSynth()
+bool AudioEngine::Track::loadHostedInstrument(std::unique_ptr<IHostedInstrument> plugin,
+                                              const juce::String& pluginId,
+                                              const juce::String& base64State)
 {
+    if (!plugin)
+        return false;
+
     const juce::ScopedLock sl(trackLock);
+
     midiBuffer.clear();
+    hostedMidiScratch.clear();
+    clearExpressiveQueueAndResetState();
+    simpleSynth.allNotesOff(0, false);
     sampler.allNotesOff(0, false);
     if (sf2Instrument)
         sf2Instrument->allNotesOff();
@@ -1138,6 +1313,108 @@ void AudioEngine::Track::resetToDefaultSynth()
         sfzInstrument->allNotesOff();
     if (analogSynth)
         analogSynth->allSoundOff();
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        hostedPlugin.reset();
+    }
+
+    const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
+    const int bs = currentBufferSize > 0 ? currentBufferSize : 512;
+    plugin->prepare(sr, bs);
+    if (base64State.isNotEmpty())
+        plugin->loadStateBase64(base64State);
+
+    hostedPlugin = std::move(plugin);
+    currentInstrumentId = pluginId.isNotEmpty() ? pluginId : hostedPlugin->getPluginId();
+    currentInstrumentName = hostedPlugin->getPluginName().isNotEmpty()
+        ? hostedPlugin->getPluginName()
+        : currentInstrumentId;
+    activeInstrumentType = InstrumentType::HostedPlugin;
+    useSimpleSynth = false;
+    usingSingleSample = false;
+    usingStandardGmSf2 = false;
+
+    DBG("Track " << id << ": Loaded hosted plugin " << currentInstrumentId << " (" << currentInstrumentName << ")");
+    return true;
+}
+
+juce::String AudioEngine::Track::saveHostedPluginStateBase64() const
+{
+    const juce::ScopedLock sl(trackLock);
+    if (hostedPlugin != nullptr)
+        return hostedPlugin->saveStateBase64();
+    return {};
+}
+
+bool AudioEngine::Track::loadHostedPluginStateBase64(const juce::String& base64State)
+{
+    const juce::ScopedLock sl(trackLock);
+    if (hostedPlugin != nullptr && base64State.isNotEmpty())
+        return hostedPlugin->loadStateBase64(base64State);
+    return false;
+}
+
+void AudioEngine::Track::unloadHostedInstrument()
+{
+    const juce::ScopedLock sl(trackLock);
+    midiBuffer.clear();
+    hostedMidiScratch.clear();
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        hostedPlugin.reset();
+    }
+    if (activeInstrumentType == InstrumentType::HostedPlugin)
+    {
+        useSimpleSynth = true;
+        usingSingleSample = false;
+        usingStandardGmSf2 = false;
+        activeInstrumentType = InstrumentType::SimpleSynth;
+        currentInstrumentId = "default_sine";
+        currentInstrumentName = "Default (Sine)";
+    }
+}
+
+void AudioEngine::Track::setHostedPluginNonRealtime(bool isNonRealtime)
+{
+    const juce::ScopedLock sl(trackLock);
+    if (hostedPlugin != nullptr)
+        hostedPlugin->setNonRealtime(isNonRealtime);
+}
+
+void AudioEngine::Track::resetToDefaultSynth()
+{
+    const juce::ScopedLock sl(trackLock);
+    midiBuffer.clear();
+    hostedMidiScratch.clear();
+    clearExpressiveQueueAndResetState();
+    simpleSynth.allNotesOff(0, false);
+    sampler.allNotesOff(0, false);
+    sampler.clear();
+    if (sf2Instrument)
+    {
+        sf2Instrument->allNotesOff();
+        sf2Instrument->handleMidiControlChange(121, 0);
+    }
+    if (sfzInstrument)
+    {
+        sfzInstrument->allNotesOff();
+        sfzInstrument.reset();
+    }
+    if (analogSynth)
+    {
+        analogSynth->allNotesOff();
+        analogSynth->allSoundOff();
+        analogSynth->reset();
+        analogSynth.reset();
+    }
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        hostedPlugin->reset();
+        hostedPlugin.reset();
+    }
 
     simpleSynth.clearSounds();
     simpleSynth.clearVoices();
@@ -1149,9 +1426,79 @@ void AudioEngine::Track::resetToDefaultSynth()
 
     useSimpleSynth = true;
     usingSingleSample = false;
+    usingStandardGmSf2 = false;
     activeInstrumentType = InstrumentType::SimpleSynth;
     currentInstrumentId = "default_sine";
     currentInstrumentName = "Default (Sine)";
+}
+
+void AudioEngine::Track::resetToCleanState()
+{
+    const juce::ScopedLock sl(trackLock);
+    midiBuffer.clear();
+    hostedMidiScratch.clear();
+    clearExpressiveQueueAndResetState();
+
+    simpleSynth.allNotesOff(0, false);
+    sampler.allNotesOff(0, false);
+    sampler.clear();
+
+    if (sf2Instrument)
+    {
+        sf2Instrument->allNotesOff();
+        sf2Instrument->handleMidiControlChange(121, 0);
+    }
+    if (sfzInstrument)
+    {
+        sfzInstrument->allNotesOff();
+        sfzInstrument.reset();
+    }
+    if (analogSynth)
+    {
+        analogSynth->allNotesOff();
+        analogSynth->allSoundOff();
+        analogSynth->reset();
+        analogSynth.reset();
+    }
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        hostedPlugin->reset();
+        hostedPlugin.reset();
+    }
+
+    defaultSynth.waveform.store(static_cast<int>(DefaultSynthWaveform::Sine));
+    defaultSynth.attackSeconds.store(0.001f);
+    defaultSynth.decaySeconds.store(0.0f);
+    defaultSynth.sustainLevel.store(1.0f);
+    defaultSynth.releaseSeconds.store(0.2f);
+    defaultSynth.cutoffHz.store(16000.0f);
+    defaultSynth.cutoffVelocityDeltaHz.store(0.0f);
+    defaultSynth.lfoRateHz.store(5.0f);
+    defaultSynth.lfoDepth.store(0.0f);
+
+    simpleSynth.clearSounds();
+    simpleSynth.clearVoices();
+    for (int i = 0; i < 8; ++i)
+        simpleSynth.addVoice(new DefaultSynthVoice(defaultSynth));
+    simpleSynth.addSound(new DefaultSynthSound());
+    if (currentSampleRate > 0.0)
+        simpleSynth.setCurrentPlaybackSampleRate(currentSampleRate);
+
+    useSimpleSynth = true;
+    usingSingleSample = false;
+    usingStandardGmSf2 = false;
+    wasSilencedByMix = false;
+    activeInstrumentType = InstrumentType::SimpleSynth;
+    currentInstrumentId.clear();
+    currentInstrumentName = "Default (Sine)";
+
+    volume.store(0.8f);
+    pan.store(0.0f);
+    muted.store(false);
+    soloed.store(false);
+    rmsLevel.store(0.0f);
+    peakLevel.store(0.0f);
 }
 
 void AudioEngine::Track::setMpcSampleTrack(bool enabled)
@@ -1166,11 +1513,17 @@ void AudioEngine::Track::setMpcSampleTrack(bool enabled)
         sfzInstrument->allNotesOff();
     if (analogSynth)
         analogSynth->allSoundOff();
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        hostedPlugin.reset();
+    }
 
     if (enabled)
     {
         useSimpleSynth = false;
         usingSingleSample = false;
+        usingStandardGmSf2 = false;
         activeInstrumentType = InstrumentType::MpcSampleTrack;
         currentInstrumentId = "mpc_pads";
         currentInstrumentName = "MPC Sample Track";
@@ -1179,6 +1532,7 @@ void AudioEngine::Track::setMpcSampleTrack(bool enabled)
     {
         useSimpleSynth = true;
         usingSingleSample = false;
+        usingStandardGmSf2 = false;
         activeInstrumentType = InstrumentType::SimpleSynth;
         currentInstrumentId = "default_sine";
         currentInstrumentName = "Default (Sine)";
@@ -1268,6 +1622,11 @@ void AudioEngine::Track::loadSample(const juce::File& file, juce::AudioFormatMan
         sfzInstrument->allNotesOff();
     if (analogSynth)
         analogSynth->allSoundOff();
+    if (hostedPlugin)
+    {
+        hostedPlugin->allNotesOff();
+        hostedPlugin.reset();
+    }
     
     std::unique_ptr<juce::AudioFormatReader> reader(fmtManager.createReaderFor(file));
     if (reader)
@@ -1291,6 +1650,7 @@ void AudioEngine::Track::loadSample(const juce::File& file, juce::AudioFormatMan
         
         useSimpleSynth = true;
         usingSingleSample = true;
+        usingStandardGmSf2 = false;
         activeInstrumentType = InstrumentType::SimpleSynth;
         currentInstrumentId = "sample:" + file.getFullPathName();
         currentInstrumentName = file.getFileNameWithoutExtension();
@@ -1304,11 +1664,218 @@ void AudioEngine::Track::loadSample(const juce::File& file, juce::AudioFormatMan
 }
 
 //==============================================================================
+// Lookahead Soft-Knee Brickwall Limiter & Live Mix Room Polish Helpers
+//==============================================================================
+
+AudioEngine::LookaheadBrickwallLimiter::LookaheadBrickwallLimiter()
+{
+    prepare(44100.0, 2048);
+}
+
+void AudioEngine::LookaheadBrickwallLimiter::prepare(double sampleRate, int maxBlockSize)
+{
+    const double sr = (sampleRate > 1000.0) ? sampleRate : 44100.0;
+    sampleRateHz = sr;
+    lookaheadLen = juce::jlimit(2, kMaxLookahead - 1,
+                                static_cast<int>(std::lround(kLookaheadSeconds * sr)));
+    invLookaheadLen = 1.0 / static_cast<double>(lookaheadLen);
+    releaseCoeff = std::exp(-1.0f / static_cast<float>(kReleaseSeconds * sr));
+
+    const size_t targetCapacity = static_cast<size_t>(juce::jmax(2048, maxBlockSize));
+    if (futureMinGainBuf.size() < targetCapacity)
+        futureMinGainBuf.assign(targetCapacity, 1.0f);
+
+    reset();
+}
+
+void AudioEngine::LookaheadBrickwallLimiter::reset() noexcept
+{
+    avgBuf.fill(1.0f);
+    avgPos = 0;
+    avgSum = static_cast<double>(lookaheadLen);
+    envGain = 1.0f;
+}
+
+float AudioEngine::LookaheadBrickwallLimiter::computeSoftKneeTargetGain(float samplePeak) noexcept
+{
+    if (!std::isfinite(samplePeak))
+        return 0.0f;
+
+    // Soft knee begins -3.0 dB below the -1.0 dBFS ceiling (-4.0 dBFS ~= 0.63096 linear).
+    constexpr float kKneeStartLinear = 0.63095734f;
+    if (samplePeak <= kKneeStartLinear)
+        return 1.0f;
+
+    constexpr float kKneeStartDb = kCeilingDb - 0.5f * kKneeWidthDb; // -4.0 dBFS
+    constexpr float kKneeEndDb   = kCeilingDb + 0.5f * kKneeWidthDb; // +2.0 dBFS
+
+    const float xDb = 20.0f * std::log10(samplePeak);
+    if (xDb >= kKneeEndDb)
+        return juce::jlimit(0.0f, 1.0f, kCeilingLinear / samplePeak);
+
+    const float delta = xDb - kKneeStartDb;
+    const float gainReductionDb = -(delta * delta) / (2.0f * kKneeWidthDb);
+    const float linearGain = std::pow(10.0f, gainReductionDb * 0.05f);
+    return juce::jlimit(0.0f, 1.0f, linearGain);
+}
+
+float AudioEngine::LookaheadBrickwallLimiter::applyTruePeakSafetyGuard(float sample) noexcept
+{
+    if (!std::isfinite(sample))
+        return 0.0f;
+
+    constexpr float kGuardKnee = kCeilingLinear;                      // 0.891f
+    constexpr float kGuardHeadroom = kHardCapLinear - kCeilingLinear; // 0.009f
+    const float ax = std::abs(sample);
+    if (ax <= kGuardKnee)
+        return sample;
+
+    const float shaped = kGuardKnee + kGuardHeadroom * std::tanh((ax - kGuardKnee) / kGuardHeadroom);
+    return (sample >= 0.0f) ? shaped : -shaped;
+}
+
+void AudioEngine::LookaheadBrickwallLimiter::processBlock(juce::AudioBuffer<float>& buffer,
+                                                          int startSample,
+                                                          int numSamples) noexcept
+{
+    const int numCh = buffer.getNumChannels();
+    if (numCh <= 0 || numSamples <= 0)
+        return;
+
+    const int maxChunk = static_cast<int>(futureMinGainBuf.size());
+    if (maxChunk <= 0)
+        return;
+
+    float* baseL = buffer.getWritePointer(0, startSample);
+    float* baseR = (numCh > 1) ? buffer.getWritePointer(1, startSample) : nullptr;
+
+    int offset = 0;
+    while (offset < numSamples)
+    {
+        const int chunkLen = juce::jmin(maxChunk, numSamples - offset);
+        const int scanEnd = juce::jmin(numSamples, offset + chunkLen + lookaheadLen - 1);
+
+        // Pass 1 (Backward O(N) monotonic deque): compute future minimum soft-knee target gain
+        // over the 1.5 ms lookahead window [i, min(numSamples - 1, i + lookaheadLen - 1)] with ZERO audio delay.
+        int dqHead = 0;
+        int dqTail = 0;
+        int dqCount = 0;
+
+        for (int idx = scanEnd - 1; idx >= offset; --idx)
+        {
+            const float inL = std::isfinite(baseL[idx]) ? baseL[idx] : 0.0f;
+            const float inR = (baseR != nullptr && std::isfinite(baseR[idx])) ? baseR[idx] : inL;
+            const float samplePeak = juce::jmax(std::abs(inL), std::abs(inR));
+            const float gRaw = computeSoftKneeTargetGain(samplePeak);
+
+            while (dqCount > 0 && (dqIndex[(size_t)dqHead] - idx) >= lookaheadLen)
+            {
+                dqHead = (dqHead + 1) % kMaxLookahead;
+                --dqCount;
+            }
+
+            while (dqCount > 0)
+            {
+                const int backIdx = (dqTail - 1 + kMaxLookahead) % kMaxLookahead;
+                if (dqVal[(size_t)backIdx] >= gRaw)
+                {
+                    dqTail = backIdx;
+                    --dqCount;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            dqVal[(size_t)dqTail] = gRaw;
+            dqIndex[(size_t)dqTail] = idx;
+            dqTail = (dqTail + 1) % kMaxLookahead;
+            ++dqCount;
+
+            if (idx < offset + chunkLen)
+                futureMinGainBuf[(size_t)(idx - offset)] = (dqCount > 0) ? dqVal[(size_t)dqHead] : 1.0f;
+        }
+
+        // Pass 2 (Forward O(N)): smooth 1.5 ms attack ramp via moving average + 85 ms exponential release
+        // + gentle tanh true-peak safety guard ensuring |out| <= 0.90f with zero hard-clip buzz.
+        for (int i = 0; i < chunkLen; ++i)
+        {
+            const int idx = offset + i;
+            const float gFutureMin = futureMinGainBuf[(size_t)i];
+
+            if (gFutureMin < envGain)
+                envGain = gFutureMin;
+            else
+                envGain = gFutureMin + releaseCoeff * (envGain - gFutureMin);
+
+            avgSum -= static_cast<double>(avgBuf[(size_t)avgPos]);
+            avgBuf[(size_t)avgPos] = envGain;
+            avgSum += static_cast<double>(envGain);
+            ++avgPos;
+            if (avgPos >= lookaheadLen)
+            {
+                avgPos = 0;
+                double exactSum = 0.0;
+                for (int k = 0; k < lookaheadLen; ++k)
+                    exactSum += static_cast<double>(avgBuf[(size_t)k]);
+                avgSum = exactSum;
+            }
+
+            const float smoothGain = juce::jlimit(0.0f, 1.0f, static_cast<float>(avgSum * invLookaheadLen));
+
+            const float inL = std::isfinite(baseL[idx]) ? baseL[idx] : 0.0f;
+            baseL[idx] = applyTruePeakSafetyGuard(inL * smoothGain);
+            if (baseR != nullptr)
+            {
+                const float inR = std::isfinite(baseR[idx]) ? baseR[idx] : 0.0f;
+                baseR[idx] = applyTruePeakSafetyGuard(inR * smoothGain);
+            }
+        }
+
+        offset += chunkLen;
+    }
+}
+
+juce::Reverb::Parameters AudioEngine::getLiveMixRoomReverbParams() noexcept
+{
+    juce::Reverb::Parameters params;
+    params.roomSize   = 0.32f;
+    params.damping    = 0.65f;
+    params.wetLevel   = 0.08f;
+    params.dryLevel   = 0.96f;
+    params.width      = 0.75f;
+    params.freezeMode = 0.0f;
+    return params;
+}
+
+int AudioEngine::remapNonGmEthiopianProgram(int program, int bank) noexcept
+{
+    if (bank == 128)
+        return program;
+
+    switch (program)
+    {
+        case 110: return 46; // Krar -> Orchestral Harp
+        case 111: return 40; // Masenqo -> Violin
+        case 112: return 73; // Washint -> Flute
+        case 113: return 32; // Begena -> Acoustic Bass
+        default:  return program;
+    }
+}
+
+//==============================================================================
 AudioEngine::AudioEngine()
 {
     // Register audio format readers (WAV, AIFF, etc.) - CRITICAL for sample loading!
     formatManager.registerBasicFormats();
     DBG("AudioEngine: Registered " << formatManager.getNumKnownFormats() << " audio formats");
+
+    // Pre-initialize master lookahead limiter and subtle Live Mix room reverb for 44.1 kHz default
+    masterLimiter.prepare(44100.0, 2048);
+    liveMixRoomReverb.setSampleRate(44100.0);
+    liveMixRoomReverb.setParameters(getLiveMixRoomReverbParams());
+    liveMixRoomReverb.reset();
     
     // Register as listener for device changes
     deviceManager->addChangeListener(this);
@@ -1341,10 +1908,15 @@ AudioEngine::AudioEngine()
 
     // Load unified instant instrument catalog (catalog.v1, <5ms JSON load; always seeds Apollo Analog)
     instrumentCatalog.loadFromDisk();
+
+    // Load cached VST3 plugin descriptions (<5ms XML load; zero blocking scan at startup)
+    pluginHostManager.loadKnownPluginsFromDisk();
+    pluginHostManager.loadCustomSearchPathsFromDisk();
 }
 
 AudioEngine::~AudioEngine()
 {
+    pluginHostManager.cancelAsyncScan();
     if (aliveToken)
         aliveToken->store(false);
     shuttingDown.store(true);
@@ -1955,7 +2527,7 @@ juce::String AudioEngine::ensureAudioInputOpen(int minInputChannels, bool forceR
                                      const juce::String& reason,
                                      bool recordError) -> juce::String
     {
-        // IMPORTANT: Use setAudioDeviceSetup() — NEVER initialise()/initialiseWithDefaultDevices() —
+        // IMPORTANT: Use setAudioDeviceSetup() -- NEVER initialise()/initialiseWithDefaultDevices() --
         // so open WinMM MIDI input handles (e.g., Akai MPC Studio Mk2) are never torn down mid-session.
         auto safeSetup = prevSetup;
         safeSetup.inputDeviceName.clear();
@@ -2452,7 +3024,7 @@ bool AudioEngine::startAudioRecording(const juce::File& recordingsDir)
     if (!audioTrackEngine.startRecording(recordingsDir, startBeats, bpm, sr, rtLatencySamples))
         return false;
 
-    // Independent of MIDI recordingArmed — NEVER switches Master WAV into Live MIDI Mix!
+    // Independent of MIDI recordingArmed -- NEVER switches Master WAV into Live MIDI Mix!
     audioRecordingActive.store(true);
 
     if (!isPlaying())
@@ -2651,6 +3223,7 @@ void AudioEngine::stop()
         usingFreeRunningClock.store(false);
         audioTrackEngine.resetClickPhase();
         audioTrackEngine.requestAllTrackDspReset();
+        masterBusDspResetPending.store(true, std::memory_order_release);
         
         // Immediately silence any sustaining track voices and MPC pads
         allTracksNotesOff(false);
@@ -2801,6 +3374,7 @@ void AudioEngine::setPreferLiveTracksMix(bool preferLive)
             midiPlayer.setPosition(pos);
         }
         allTracksNotesOff(false);
+        masterBusDspResetPending.store(true, std::memory_order_release);
         preferLiveTracksMix.store(true);
         audioTransportSource.stop();
         if (midiPlayer.hasMidiLoaded())
@@ -2828,6 +3402,7 @@ void AudioEngine::setPreferLiveTracksMix(bool preferLive)
         }
         midiPlayer.setPlaying(false);
         allTracksNotesOff(false);
+        masterBusDspResetPending.store(true, std::memory_order_release);
         preferLiveTracksMix.store(false);
         if (isUsingAudioFilePlayback())
         {
@@ -2883,9 +3458,14 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     // Prepare linear Audio Track engine
     audioTrackEngine.prepareToPlay(sampleRate, samplesPerBlockExpected);
     
-    // Prepare Mixer & Tonal Balance live bus EQ
+    // Prepare Mixer, Tonal Balance live bus EQ, Master Lookahead Limiter & Live Mix Room Polish
     mixerGraph.prepareToPlay(sampleRate, samplesPerBlockExpected);
     tonalBalanceEQ.prepare(sampleRate, samplesPerBlockExpected);
+    masterLimiter.prepare(sampleRate, juce::jmax(2048, samplesPerBlockExpected * 2));
+    liveMixRoomReverb.setSampleRate(sampleRate > 0.0 ? sampleRate : 44100.0);
+    liveMixRoomReverb.setParameters(getLiveMixRoomReverbParams());
+    liveMixRoomReverb.reset();
+    masterBusDspResetPending.store(false, std::memory_order_release);
     
     // Prepare Tracks
     const juce::ScopedLock sl(tracksLock);
@@ -2907,6 +3487,8 @@ void AudioEngine::releaseResources()
     audioTrackEngine.releaseResources();
     mixerGraph.releaseResources();
     tonalBalanceEQ.reset();
+    masterLimiter.reset();
+    liveMixRoomReverb.reset();
     mpcPadSampler.releaseResources();
     DBG("AudioEngine::releaseResources");
 }
@@ -3124,6 +3706,12 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
 {
     // Clear the buffer first
     bufferToFill.clearActiveBufferRegion();
+
+    if (masterBusDspResetPending.exchange(false, std::memory_order_acq_rel))
+    {
+        masterLimiter.reset();
+        liveMixRoomReverb.reset();
+    }
     
     const bool isTransportPlaying = transportState.load() == TransportState::Playing;
     const bool testToneOn = testToneEnabled.load();
@@ -3429,6 +4017,26 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 midiVocalRmsSqSum += r * r;
             }
         }
+
+        // Apply subtle zero-allocation stereo room polish ONLY to the Live Mix MIDI bus
+        // (never double-reverb Master WAV, and never wet-process dry linear Audio Tracks).
+        if (!testToneOn && isTransportPlaying && midiPlayer.hasMidiLoaded() && bufferToFill.numSamples > 0)
+        {
+            const int numCh = bufferToFill.buffer->getNumChannels();
+            if (numCh >= 2)
+            {
+                liveMixRoomReverb.processStereo(
+                    bufferToFill.buffer->getWritePointer(0, bufferToFill.startSample),
+                    bufferToFill.buffer->getWritePointer(1, bufferToFill.startSample),
+                    bufferToFill.numSamples);
+            }
+            else if (numCh == 1)
+            {
+                liveMixRoomReverb.processMono(
+                    bufferToFill.buffer->getWritePointer(0, bufferToFill.startSample),
+                    bufferToFill.numSamples);
+            }
+        }
     }
 
     // ALWAYS render linear Audio Tracks simultaneously alongside Master WAV & Live MIDI Mix
@@ -3546,43 +4154,31 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     if (!testToneEnabled.load())
         tonalBalanceEQ.processBlock(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples);
 
-    // Apply master output gain / mute + transparent stereo-linked peak limiter
-    // (smooth gain reduction prevents harsh clipping without static waveshaper fuzz)
+    // Apply master output gain / mute + 1.5 ms lookahead stereo-linked soft-knee brickwall limiter
     {
         const float effectiveGain = masterMuted.load() ? 0.0f : masterGain.load();
         if (effectiveGain <= 0.0001f)
         {
             bufferToFill.clearActiveBufferRegion();
-            limiterGain = 1.0f;
+            masterLimiter.reset();
         }
         else
         {
             if (std::abs(effectiveGain - 1.0f) > 0.0001f)
                 bufferToFill.buffer->applyGain(bufferToFill.startSample, bufferToFill.numSamples, effectiveGain);
 
-            constexpr float ceiling = 0.90f;
-            const float releaseCoeff = std::exp(-1.0f / (float)(0.12 * sr));
-            const int numCh = bufferToFill.buffer->getNumChannels();
-
-            for (int i = 0; i < bufferToFill.numSamples; ++i)
+            if (!testToneOn)
             {
-                float samplePeak = 0.0f;
+                masterLimiter.processBlock(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples);
+            }
+            else
+            {
+                const int numCh = bufferToFill.buffer->getNumChannels();
                 for (int ch = 0; ch < numCh; ++ch)
-                    samplePeak = juce::jmax(samplePeak, std::abs(bufferToFill.buffer->getSample(ch, bufferToFill.startSample + i)));
-
-                const float targetGain = (samplePeak > ceiling) ? (ceiling / samplePeak) : 1.0f;
-                if (targetGain < limiterGain)
-                    limiterGain = targetGain; // instant attack catches transients cleanly
-                else
-                    limiterGain = targetGain + releaseCoeff * (limiterGain - targetGain);
-
-                if (limiterGain < 0.9999f)
                 {
-                    for (int ch = 0; ch < numCh; ++ch)
-                    {
-                        float* ptr = bufferToFill.buffer->getWritePointer(ch, bufferToFill.startSample);
-                        ptr[i] = juce::jlimit(-0.99f, 0.99f, ptr[i] * limiterGain);
-                    }
+                    float* ptr = bufferToFill.buffer->getWritePointer(ch, bufferToFill.startSample);
+                    for (int i = 0; i < bufferToFill.numSamples; ++i)
+                        ptr[i] = LookaheadBrickwallLimiter::applyTruePeakSafetyGuard(ptr[i]);
                 }
             }
         }
@@ -3805,7 +4401,7 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* source,
             if (padIdx < 0 || padIdx >= MpcPadSampler::numPads)
                 return;
 
-            // Priority 1: Lazy Chop mode (Sample Chop Editor) — physical pad taps drop slice markers live
+            // Priority 1: Lazy Chop mode (Sample Chop Editor) -- physical pad taps drop slice markers live
             if (mpcLazyChopMode.load())
             {
                 mpcController.setPadHitFlash(padIdx, isNoteOn ? 1.0f : 0.0f, isNoteOn);
@@ -3818,7 +4414,7 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* source,
                 return;
             }
 
-            // Priority 2: Live Pad Mute mode (MPC Studio Mk2 PAD MUTE button) — pad taps toggle per-track mute
+            // Priority 2: Live Pad Mute mode (MPC Studio Mk2 PAD MUTE button) -- pad taps toggle per-track mute
             if (mpcPadMuteMode.load())
             {
                 if (isNoteOn)
@@ -4110,7 +4706,7 @@ void AudioEngine::handleIncomingMidiMessage(juce::MidiInput* source,
 
     // Ultra-low-latency audio trigger directly on MIDI input thread (bypassed during MIDI Learn).
     // Only route keyboard notes to custom MPC pad samples when the active focus track IS the
-    // MPC kit track — otherwise the external MIDI keyboard plays the selected instrument across
+    // MPC kit track -- otherwise the external MIDI keyboard plays the selected instrument across
     // all octaves without notes 36..51 being hijacked by a drum kit on another track!
     if (!midiLearnActive.load())
     {
@@ -4359,29 +4955,38 @@ void AudioEngine::notifyListeners(std::function<void(Listener*)> callback)
 // MIDI Playback
 //==============================================================================
 
-bool AudioEngine::loadMidiFile(const juce::File& midiFile)
+void AudioEngine::resetAllTracksToCleanState()
 {
-    DBG("AudioEngine::loadMidiFile - " << midiFile.getFullPathName());
-    
-    // Stop playback first
-    stop();
-    clearLoadedAudioFile();
-    preferLiveTracksMix = false;
-
-    // Reset per-track mix states so mute/solo/pan from a previous song never leak
     {
         const juce::ScopedLock sl(tracksLock);
         for (auto& track : tracks)
         {
             if (track)
-            {
-                track->setVolume(0.8f);
-                track->setPan(0.0f);
-                track->setMute(false);
-                track->setSolo(false);
-            }
+                track->resetToCleanState();
         }
     }
+
+    masterRmsLevel.store(0.0f);
+    masterPeakLevel.store(0.0f);
+    directVocalTrackRms.store(0.0f);
+
+    masterBusDspResetPending.store(true, std::memory_order_release);
+    if (activeAudioCallbacks.load(std::memory_order_acquire) == 0)
+    {
+        masterLimiter.reset();
+        liveMixRoomReverb.reset();
+    }
+}
+
+bool AudioEngine::loadMidiFile(const juce::File& midiFile)
+{
+    DBG("AudioEngine::loadMidiFile - " << midiFile.getFullPathName());
+    
+    // Stop playback and reset all 16 MIDI tracks to a clean slate before loading the new song
+    stop();
+    clearLoadedAudioFile();
+    preferLiveTracksMix = false;
+    resetAllTracksToCleanState();
     
     bool success = midiPlayer.loadMidiFile(midiFile);
     
@@ -4450,12 +5055,14 @@ bool AudioEngine::loadAudioFile(const juce::File& audioFile)
     return true;
 }
 
-void AudioEngine::loadMidiData(const juce::MidiFile& midi)
+void AudioEngine::loadMidiData(const juce::MidiFile& midi, bool resetTracks)
 {
     stop();
     clearLoadedAudioFile();
+    if (resetTracks)
+        resetAllTracksToCleanState();
     midiPlayer.setMidiData(midi);
-    DBG("AudioEngine: Loaded MIDI data from memory");
+    DBG("AudioEngine: Loaded MIDI data from memory (resetTracks=" << (resetTracks ? "true" : "false") << ")");
 }
 
 void AudioEngine::updateMidiDataPreservingTransport(const juce::MidiFile& midi)
@@ -4545,7 +5152,6 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
     const int savedBufferSize = currentBufferSize;
     const bool savedUsingFreeClock = usingFreeRunningClock.load();
     const double savedFreeRunningPos = freeRunningPositionSeconds.load();
-    const float savedLimiterGain = limiterGain;
     const bool savedMidiPlaying = midiPlayer.isPlaying();
     const double savedMidiPosition = midiPlayer.getPosition();
     const bool savedMidiExtendBeyondEnd = midiPlayer.isExtendBeyondEnd();
@@ -4560,7 +5166,6 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
         int bufferSize;
         bool usingFreeClock;
         double freeRunningPos;
-        float limiterGain;
         bool midiPlaying;
         double midiPosition;
         bool midiExtendBeyondEnd;
@@ -4576,6 +5181,17 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
                 engine.audioTrackEngine.resetAllTrackDspStates();
                 engine.audioTrackEngine.resetClickPhase();
                 engine.tonalBalanceEQ.reset();
+                engine.masterLimiter.reset();
+                engine.liveMixRoomReverb.reset();
+
+                {
+                    const juce::ScopedLock sl(engine.tracksLock);
+                    for (auto& track : engine.tracks)
+                    {
+                        if (track)
+                            track->setHostedPluginNonRealtime(false);
+                    }
+                }
 
                 if (sampleRate > 0.0 && bufferSize > 0)
                 {
@@ -4591,6 +5207,19 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
                     engine.mpcPadSampler.prepareToPlay(sampleRate, bufferSize);
                     engine.audioTrackEngine.prepareToPlay(sampleRate, bufferSize);
                     engine.tonalBalanceEQ.prepare(sampleRate, bufferSize);
+                    engine.masterLimiter.prepare(sampleRate, juce::jmax(2048, bufferSize * 2));
+                    engine.liveMixRoomReverb.setSampleRate(sampleRate);
+                    engine.liveMixRoomReverb.setParameters(AudioEngine::getLiveMixRoomReverbParams());
+                    engine.liveMixRoomReverb.reset();
+                }
+                else
+                {
+                    const juce::ScopedLock sl(engine.tracksLock);
+                    for (auto& track : engine.tracks)
+                    {
+                        if (track && track->isUsingHostedPlugin())
+                            track->prepareToPlay(44100.0, 512);
+                    }
                 }
 
                 engine.midiPlayer.setExtendBeyondEnd(midiExtendBeyondEnd);
@@ -4599,7 +5228,6 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
                 engine.midiPlayer.setPlaying(midiPlaying);
                 engine.usingFreeRunningClock.store(usingFreeClock);
                 engine.freeRunningPositionSeconds.store(freeRunningPos);
-                engine.limiterGain = limiterGain;
                 engine.transportState.store(transportState);
             }
             engine.offlineRendering.store(false, std::memory_order_release);
@@ -4611,7 +5239,6 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
         savedBufferSize,
         savedUsingFreeClock,
         savedFreeRunningPos,
-        savedLimiterGain,
         savedMidiPlaying,
         savedMidiPosition,
         savedMidiExtendBeyondEnd,
@@ -4723,7 +5350,10 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
         for (auto& track : tracks)
         {
             if (track)
+            {
+                track->setHostedPluginNonRealtime(true);
                 track->prepareToPlay(renderSr, kBlockSize);
+            }
         }
     }
     mpcPadSampler.prepareToPlay(renderSr, kBlockSize);
@@ -4756,9 +5386,12 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
 
     juce::AudioBuffer<float> blockBuffer(2, kBlockSize);
     juce::AudioBuffer<float> midiScratch(2, kBlockSize);
-    float bounceLimiterGain = 1.0f;
-    const float limiterReleaseCoeff = std::exp(-1.0f / static_cast<float>(0.12 * renderSr));
-    constexpr float kLimiterCeiling = 0.90f;
+    LookaheadBrickwallLimiter bounceLimiter;
+    bounceLimiter.prepare(renderSr, kBlockSize);
+    juce::Reverb bounceRoomReverb;
+    bounceRoomReverb.setSampleRate(renderSr);
+    bounceRoomReverb.setParameters(getLiveMixRoomReverbParams());
+    bounceRoomReverb.reset();
 
     double wallElapsedSec = 0.0;
     double blockStartNativeSec = 0.0;
@@ -4828,12 +5461,20 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
                 }
             }
 
+            // Apply the exact same subtle Live Mix MIDI room polish as real-time processAudioBlock
+            if (useMidi && numSamples > 0)
+            {
+                bounceRoomReverb.processStereo(blockBuffer.getWritePointer(0),
+                                               blockBuffer.getWritePointer(1),
+                                               numSamples);
+            }
+
             // Render MPC 16-Pad Sampler voices triggered by sequenced MIDI
             mpcPadSampler.renderNextBlock(blockBuffer, 0, numSamples);
         }
 
         // 2. All Linear Audio Tracks (clips, fades, gain, Trim/Phase/HPF, per-track live FX inserts,
-        //    Vol/Pan, unified Mute/Solo — NEVER live mic input and NEVER metronome click!)
+        //    Vol/Pan, unified Mute/Solo -- NEVER live mic input and NEVER metronome click!)
         {
             AudioTrackEngine::RenderContext audioCtx;
             audioCtx.sampleRate = renderSr;
@@ -4854,35 +5495,19 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
         // 3. Live Tonal Balance Control 3 6-band Parametric + Dynamic EQ
         tonalBalanceEQ.processBlock(blockBuffer, 0, numSamples);
 
-        // 4. Master Gain / Mute + Transparent Stereo-Linked Peak Limiter
+        // 4. Master Gain / Mute + 1.5 ms Lookahead Stereo-Linked Soft-Knee Brickwall Limiter
         const float effectiveGain = masterMuted.load() ? 0.0f : masterGain.load();
         if (effectiveGain <= 0.0001f)
         {
             blockBuffer.clear(0, numSamples);
-            bounceLimiterGain = 1.0f;
+            bounceLimiter.reset();
         }
         else
         {
             if (std::abs(effectiveGain - 1.0f) > 0.0001f)
                 blockBuffer.applyGain(0, numSamples, effectiveGain);
 
-            float* ptrL = blockBuffer.getWritePointer(0);
-            float* ptrR = blockBuffer.getWritePointer(1);
-            for (int i = 0; i < numSamples; ++i)
-            {
-                const float samplePeak = juce::jmax(std::abs(ptrL[i]), std::abs(ptrR[i]));
-                const float targetGain = (samplePeak > kLimiterCeiling) ? (kLimiterCeiling / samplePeak) : 1.0f;
-                if (targetGain < bounceLimiterGain)
-                    bounceLimiterGain = targetGain;
-                else
-                    bounceLimiterGain = targetGain + limiterReleaseCoeff * (bounceLimiterGain - targetGain);
-
-                if (bounceLimiterGain < 0.9999f)
-                {
-                    ptrL[i] = juce::jlimit(-0.99f, 0.99f, ptrL[i] * bounceLimiterGain);
-                    ptrR[i] = juce::jlimit(-0.99f, 0.99f, ptrR[i] * bounceLimiterGain);
-                }
-            }
+            bounceLimiter.processBlock(blockBuffer, 0, numSamples);
         }
 
         if (!writer->writeFromAudioSampleBuffer(blockBuffer, 0, numSamples))
@@ -4966,6 +5591,7 @@ void AudioEngine::setPlaybackPosition(double positionSeconds, bool silenceVoices
     {
         allTracksNotesOff(false);
         audioTrackEngine.requestAllTrackDspReset();
+        masterBusDspResetPending.store(true, std::memory_order_release);
     }
 
     notifyListeners([clamped](Listener* l) {
@@ -5678,26 +6304,77 @@ bool AudioEngine::loadTrackInstrument(int trackIndex, const juce::String& instru
             track->resetToDefaultSynth();
             return true;
         }
-        if (instrumentId.startsWith("gm_program:") || instrumentId.startsWith("midi:"))
+        if (instrumentId == "midi:drums")
+        {
+            return restoreTrackGmInstrument(trackIndex, 0, 128);
+        }
+        if (instrumentId.startsWith("gm_program:"))
+        {
+            const juce::String progStr = instrumentId.substring(11).trim();
+            if (progStr.isNotEmpty() && progStr.containsOnly("0123456789"))
+                return restoreTrackGmInstrument(trackIndex, juce::jlimit(0, 127, progStr.getIntValue()), -1);
+            return restoreTrackGmInstrument(trackIndex);
+        }
+        if (instrumentId.startsWith("midi:"))
         {
             return restoreTrackGmInstrument(trackIndex);
+        }
+        if (instrumentId.startsWithIgnoreCase("sf2:"))
+        {
+            const juce::String rawPath = instrumentId.substring(4).trim();
+            const juce::File sf2File(rawPath);
+            if (rawPath.isNotEmpty() && sf2File.existsAsFile())
+                return track->loadSF2(sf2File, 0, instrumentId);
+        }
+        if (instrumentId.startsWithIgnoreCase("sfz:"))
+        {
+            const juce::String rawPath = instrumentId.substring(4).trim();
+            const juce::File sfzFile(rawPath);
+            if (rawPath.isNotEmpty() && sfzFile.existsAsFile())
+                return track->loadSFZ(sfzFile, instrumentId);
         }
         if (ApolloAnalogSynth::isApolloAnalogId(instrumentId))
         {
             return track->loadApolloAnalogPreset(instrumentId);
+        }
+        if (PluginHostManager::isVst3Id(instrumentId))
+        {
+            const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
+            const int bs = currentBufferSize > 0 ? currentBufferSize : 512;
+            juce::String err;
+            auto plugin = pluginHostManager.createHostedInstrument(instrumentId, sr, bs, err);
+            if (!plugin)
+            {
+                DBG("AudioEngine::loadTrackInstrument - Failed to instantiate VST3 " << instrumentId << ": " << err);
+                return false;
+            }
+            return track->loadHostedInstrument(std::move(plugin), instrumentId);
         }
 
         if (const auto* catItem = instrumentCatalog.findById(instrumentId))
         {
             if (catItem->sourceType == "apollo_analog")
                 return track->loadApolloAnalogPreset(catItem->id);
+            if (catItem->sourceType == "vst3")
+            {
+                const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
+                const int bs = currentBufferSize > 0 ? currentBufferSize : 512;
+                juce::String err;
+                auto plugin = pluginHostManager.createHostedInstrument(catItem->id, sr, bs, err);
+                if (!plugin)
+                {
+                    DBG("AudioEngine::loadTrackInstrument - Failed to instantiate catalog VST3 " << catItem->id << ": " << err);
+                    return false;
+                }
+                return track->loadHostedInstrument(std::move(plugin), catItem->id);
+            }
 
             const juce::File assetFile(catItem->path);
             if (catItem->sourceType == "sfz")
-                return assetFile.existsAsFile() && track->loadSFZ(assetFile);
+                return assetFile.existsAsFile() && track->loadSFZ(assetFile, instrumentId);
 
             if (catItem->sourceType == "sf2")
-                return assetFile.existsAsFile() && track->loadSF2(assetFile, 0);
+                return assetFile.existsAsFile() && track->loadSF2(assetFile, 0, instrumentId);
 
             if (catItem->sourceType == "xpm")
             {
@@ -5746,6 +6423,45 @@ bool AudioEngine::loadTrackInstrument(int trackIndex, const juce::String& instru
         return track->loadInstrumentById(instrumentId, expansionLoader, formatManager);
     }
     return false;
+}
+
+bool AudioEngine::loadTrackHostedInstrument(int trackIndex,
+                                            std::unique_ptr<IHostedInstrument> customPlugin,
+                                            const juce::String& pluginId,
+                                            const juce::String& base64State)
+{
+    if (auto* track = getTrack(trackIndex))
+        return track->loadHostedInstrument(std::move(customPlugin), pluginId, base64State);
+    return false;
+}
+
+IHostedInstrument* AudioEngine::getTrackHostedInstrument(int trackIndex) const
+{
+    const juce::ScopedLock sl(tracksLock);
+    if (trackIndex >= 0 && trackIndex < (int)tracks.size() && tracks[(size_t)trackIndex])
+        return tracks[(size_t)trackIndex]->getHostedInstrument();
+    return nullptr;
+}
+
+juce::String AudioEngine::saveTrackPluginStateBase64(int trackIndex) const
+{
+    const juce::ScopedLock sl(tracksLock);
+    if (trackIndex >= 0 && trackIndex < (int)tracks.size() && tracks[(size_t)trackIndex])
+        return tracks[(size_t)trackIndex]->saveHostedPluginStateBase64();
+    return {};
+}
+
+bool AudioEngine::loadTrackPluginStateBase64(int trackIndex, const juce::String& base64State)
+{
+    if (auto* track = getTrack(trackIndex))
+        return track->loadHostedPluginStateBase64(base64State);
+    return false;
+}
+
+void AudioEngine::unloadTrackHostedInstrument(int trackIndex)
+{
+    if (auto* track = getTrack(trackIndex))
+        track->unloadHostedInstrument();
 }
 
 juce::File AudioEngine::findDefaultGmSoundFontFile()
@@ -5929,23 +6645,42 @@ void AudioEngine::applyDefaultGmPresetsForLoadedMidi(bool waitForLoad, bool only
     }
 }
 
-bool AudioEngine::restoreTrackGmInstrument(int trackIndex)
+bool AudioEngine::restoreTrackGmInstrument(int trackIndex, int explicitProgram, int explicitBank)
 {
-    if (!ensureDefaultGmSoundFontLoaded())
+    // Explicitly clear any stale MPC Sample Track, Hosted Plugin, Apollo Analog, SFZ, or single-sample state FIRST
+    if (auto* track = getTrack(trackIndex))
     {
-        if (auto* track = getTrack(trackIndex))
-            track->resetToDefaultSynth();
+        track->setMpcSampleTrack(false);
+        track->unloadHostedInstrument();
+        track->resetToDefaultSynth();
+    }
+    else
+    {
         return false;
     }
+
+    if (!ensureDefaultGmSoundFontLoaded())
+        return false;
 
     const juce::ScopedLock sl(tracksLock);
     const juce::ScopedLock sfSl(defaultGmSf2Lock);
     if (trackIndex < 0 || trackIndex >= (int)tracks.size() || !tracks[(size_t)trackIndex])
         return false;
 
-    const int prog = midiPlayer.getInitialChannelProgram(trackIndex);
-    const int bank = midiPlayer.getInitialChannelBank(trackIndex);
-    return tracks[(size_t)trackIndex]->loadSharedSF2(*defaultGmSf2, bank, prog >= 0 ? prog : 0);
+    int targetProgram = explicitProgram;
+    if (targetProgram < 0)
+        targetProgram = midiPlayer.getInitialChannelProgram(trackIndex);
+    if (targetProgram < 0)
+        targetProgram = 0;
+    targetProgram = juce::jlimit(0, 127, targetProgram);
+
+    int targetBank = explicitBank;
+    if (targetBank < 0)
+        targetBank = (trackIndex == 9) ? 128 : juce::jmax(0, midiPlayer.getInitialChannelBank(trackIndex));
+    else if (trackIndex == 9 && targetBank == 0)
+        targetBank = 128;
+
+    return tracks[(size_t)trackIndex]->loadSharedSF2(*defaultGmSf2, targetBank, targetProgram);
 }
 
 void AudioEngine::setTrackDefaultSynthWaveform(int trackIndex, DefaultSynthWaveform waveform)
@@ -5978,6 +6713,38 @@ bool AudioEngine::isTrackMpcSampleOnly(int trackIndex) const
     if (trackIndex < 0 || trackIndex >= (int)tracks.size())
         return false;
     return tracks[(size_t)trackIndex] != nullptr && tracks[(size_t)trackIndex]->isMpcSampleTrack();
+}
+
+float AudioEngine::getTrackVolume(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return 0.0f;
+    return tracks[(size_t)trackIndex]->getVolume();
+}
+
+float AudioEngine::getTrackPan(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return 0.0f;
+    return tracks[(size_t)trackIndex]->getPan();
+}
+
+bool AudioEngine::isTrackSolo(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return false;
+    return tracks[(size_t)trackIndex]->isSoloed();
+}
+
+bool AudioEngine::isTrackMute(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return false;
+    return tracks[(size_t)trackIndex]->isMuted();
 }
 
 const InstrumentDefinition* AudioEngine::getInstrumentDefinition(const juce::String& instrumentId) const

@@ -39,6 +39,20 @@ void drawGenerationBadge(juce::Graphics& g,
     g.setFont(badgeFont);
     g.drawText(text, badgeBounds.reduced(Layout::paddingSM, 0), juce::Justification::centred, true);
 }
+
+int resolveAudioChannelForProjectTrack(const Project::ProjectState& projectState, int projectTrackIndex)
+{
+    if (projectTrackIndex < 0)
+        return projectTrackIndex;
+
+    auto trackNode = projectState.findTrackNode(projectTrackIndex);
+    if (Project::ProjectState::isAudioTrack(trackNode))
+        return -1;
+    if (trackNode.isValid() && trackNode.hasProperty(Project::IDs::midiChannel))
+        return (int)trackNode.getProperty(Project::IDs::midiChannel);
+
+    return projectTrackIndex;
+}
 }
 
 //==============================================================================
@@ -60,6 +74,10 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     arrangementView->onTrackTakePillClicked = [this](int trackIndex, int oneBasedTakeNumber) {
         if (onTrackTakePillClicked)
             onTrackTakePillClicked(trackIndex, oneBasedTakeNumber);
+    };
+    arrangementView->onTrackOpenPluginEditorRequested = [this](int trackIndex) {
+        if (onTrackOpenPluginEditorRequested)
+            onTrackOpenPluginEditorRequested(trackIndex);
     };
     addAndMakeVisible(*arrangementView);
     
@@ -204,7 +222,9 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
             default: break;
         }
 
-        audioEngine.setTrackDefaultSynthWaveform(selectedTrackIndex, waveformEnum);
+        const int audioTrackIndex = resolveAudioChannelForProjectTrack(appState.getProjectState(), selectedTrackIndex);
+        if (audioTrackIndex >= 0)
+            audioEngine.setTrackDefaultSynthWaveform(audioTrackIndex, waveformEnum);
         persistDefaultSynthControlToProject(selectedTrackIndex, Project::IDs::defaultSynthWaveform, wf);
     };
     defaultSynthWaveform.setColour(juce::ComboBox::backgroundColourId, AppColours::inputBg);
@@ -237,9 +257,13 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     defaultSynthAttack.onValueChange = [this]() {
         if (isUpdatingDefaultSynthControls)
             return;
-        audioEngine.setTrackDefaultSynthParam(selectedTrackIndex,
-                                              mmg::AudioEngine::DefaultSynthParam::AttackSeconds,
-                                              (float)defaultSynthAttack.getValue());
+        const int audioTrackIndex = resolveAudioChannelForProjectTrack(appState.getProjectState(), selectedTrackIndex);
+        if (audioTrackIndex >= 0)
+        {
+            audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
+                                                  mmg::AudioEngine::DefaultSynthParam::AttackSeconds,
+                                                  (float)defaultSynthAttack.getValue());
+        }
         persistDefaultSynthControlToProject(selectedTrackIndex, Project::IDs::defaultSynthAttack, (float)defaultSynthAttack.getValue());
     };
     addAndMakeVisible(defaultSynthAttack);
@@ -253,9 +277,13 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     defaultSynthRelease.onValueChange = [this]() {
         if (isUpdatingDefaultSynthControls)
             return;
-        audioEngine.setTrackDefaultSynthParam(selectedTrackIndex,
-                                              mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds,
-                                              (float)defaultSynthRelease.getValue());
+        const int audioTrackIndex = resolveAudioChannelForProjectTrack(appState.getProjectState(), selectedTrackIndex);
+        if (audioTrackIndex >= 0)
+        {
+            audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
+                                                  mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds,
+                                                  (float)defaultSynthRelease.getValue());
+        }
         persistDefaultSynthControlToProject(selectedTrackIndex, Project::IDs::defaultSynthRelease, (float)defaultSynthRelease.getValue());
     };
     addAndMakeVisible(defaultSynthRelease);
@@ -270,9 +298,13 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     defaultSynthCutoff.onValueChange = [this]() {
         if (isUpdatingDefaultSynthControls)
             return;
-        audioEngine.setTrackDefaultSynthParam(selectedTrackIndex,
-                                              mmg::AudioEngine::DefaultSynthParam::CutoffHz,
-                                              (float)defaultSynthCutoff.getValue());
+        const int audioTrackIndex = resolveAudioChannelForProjectTrack(appState.getProjectState(), selectedTrackIndex);
+        if (audioTrackIndex >= 0)
+        {
+            audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
+                                                  mmg::AudioEngine::DefaultSynthParam::CutoffHz,
+                                                  (float)defaultSynthCutoff.getValue());
+        }
         persistDefaultSynthControlToProject(selectedTrackIndex, Project::IDs::defaultSynthCutoff, (float)defaultSynthCutoff.getValue());
     };
     addAndMakeVisible(defaultSynthCutoff);
@@ -286,9 +318,13 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     defaultSynthLfoRate.onValueChange = [this]() {
         if (isUpdatingDefaultSynthControls)
             return;
-        audioEngine.setTrackDefaultSynthParam(selectedTrackIndex,
-                                              mmg::AudioEngine::DefaultSynthParam::LfoRateHz,
-                                              (float)defaultSynthLfoRate.getValue());
+        const int audioTrackIndex = resolveAudioChannelForProjectTrack(appState.getProjectState(), selectedTrackIndex);
+        if (audioTrackIndex >= 0)
+        {
+            audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
+                                                  mmg::AudioEngine::DefaultSynthParam::LfoRateHz,
+                                                  (float)defaultSynthLfoRate.getValue());
+        }
         persistDefaultSynthControlToProject(selectedTrackIndex, Project::IDs::defaultSynthLfoRate, (float)defaultSynthLfoRate.getValue());
     };
     addAndMakeVisible(defaultSynthLfoRate);
@@ -302,9 +338,13 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     defaultSynthLfoDepth.onValueChange = [this]() {
         if (isUpdatingDefaultSynthControls)
             return;
-        audioEngine.setTrackDefaultSynthParam(selectedTrackIndex,
-                                              mmg::AudioEngine::DefaultSynthParam::LfoDepth,
-                                              (float)defaultSynthLfoDepth.getValue());
+        const int audioTrackIndex = resolveAudioChannelForProjectTrack(appState.getProjectState(), selectedTrackIndex);
+        if (audioTrackIndex >= 0)
+        {
+            audioEngine.setTrackDefaultSynthParam(audioTrackIndex,
+                                                  mmg::AudioEngine::DefaultSynthParam::LfoDepth,
+                                                  (float)defaultSynthLfoDepth.getValue());
+        }
         persistDefaultSynthControlToProject(selectedTrackIndex, Project::IDs::defaultSynthLfoDepth, (float)defaultSynthLfoDepth.getValue());
     };
     addAndMakeVisible(defaultSynthLfoDepth);
@@ -374,6 +414,10 @@ void VisualizationPanel::syncDefaultSynthControlsFromProject(int trackIndex)
 
 void VisualizationPanel::applyDefaultSynthControlsToEngine(int trackIndex)
 {
+    const int audioTrackIndex = resolveAudioChannelForProjectTrack(appState.getProjectState(), trackIndex);
+    if (audioTrackIndex < 0)
+        return;
+
     const int wf = defaultSynthWaveform.getSelectedId();
     if (wf > 0)
     {
@@ -386,14 +430,14 @@ void VisualizationPanel::applyDefaultSynthControlsToEngine(int trackIndex)
             case 4: waveformEnum = mmg::AudioEngine::DefaultSynthWaveform::Square; break;
             default: break;
         }
-        audioEngine.setTrackDefaultSynthWaveform(trackIndex, waveformEnum);
+        audioEngine.setTrackDefaultSynthWaveform(audioTrackIndex, waveformEnum);
     }
 
-    audioEngine.setTrackDefaultSynthParam(trackIndex, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, (float)defaultSynthAttack.getValue());
-    audioEngine.setTrackDefaultSynthParam(trackIndex, mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds, (float)defaultSynthRelease.getValue());
-    audioEngine.setTrackDefaultSynthParam(trackIndex, mmg::AudioEngine::DefaultSynthParam::CutoffHz, (float)defaultSynthCutoff.getValue());
-    audioEngine.setTrackDefaultSynthParam(trackIndex, mmg::AudioEngine::DefaultSynthParam::LfoRateHz, (float)defaultSynthLfoRate.getValue());
-    audioEngine.setTrackDefaultSynthParam(trackIndex, mmg::AudioEngine::DefaultSynthParam::LfoDepth, (float)defaultSynthLfoDepth.getValue());
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, (float)defaultSynthAttack.getValue());
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds, (float)defaultSynthRelease.getValue());
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::CutoffHz, (float)defaultSynthCutoff.getValue());
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::LfoRateHz, (float)defaultSynthLfoRate.getValue());
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::LfoDepth, (float)defaultSynthLfoDepth.getValue());
 }
 
 void VisualizationPanel::updatePianoRollDrumModeForCurrentSoloTrack()

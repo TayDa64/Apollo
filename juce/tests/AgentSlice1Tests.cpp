@@ -24,7 +24,9 @@
 #include "Application/AppState.h"
 #include "Audio/ApolloAnalogSynth.h"
 #include "Audio/AudioEngine.h"
+#include "Audio/HostedPluginInstrument.h"
 #include "Audio/InstrumentCatalog.h"
+#include "Audio/PluginHostManager.h"
 #include "Communication/AgentBridgeClient.h"
 #include "Communication/Messages.h"
 #include "Communication/OSCBridge.h"
@@ -6075,6 +6077,430 @@ void testSlice10aCatalogAndApolloAnalogE2E()
 
     tempDir.deleteRecursively();
 }
+
+//==============================================================================
+// Slice 10B: Native JUCE 8 VST3 Hosting, State Persistence, Offline Bounce & UI
+//==============================================================================
+class MockPolySineProcessor : public juce::AudioProcessor
+{
+public:
+    MockPolySineProcessor()
+        : juce::AudioProcessor(BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true))
+    {
+        gainParam = new juce::AudioParameterFloat(
+            juce::ParameterID("gain", 1), "Gain", 0.0f, 1.0f, 0.5f);
+        addParameter(gainParam);
+    }
+
+    const juce::String getName() const override { return "MockPolySine"; }
+    double getTailLengthSeconds() const override { return 0.0; }
+    bool acceptsMidi() const override { return true; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+
+    void prepareToPlay(double sampleRate, int /*samplesPerBlock*/) override
+    {
+        sr = sampleRate > 0.0 ? sampleRate : 44100.0;
+        activeNotes.fill(false);
+        notePhases.fill(0.0);
+        noteVelocities.fill(0.0f);
+    }
+
+    void releaseResources() override
+    {
+        activeNotes.fill(false);
+    }
+
+    void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) override
+    {
+        if (isNonRealtime())
+            sawNonRealtimeProcessBlock.store(true, std::memory_order_relaxed);
+        else if (sawNonRealtimeProcessBlock.load(std::memory_order_relaxed))
+            sawRealtimeAfterBounce.store(true, std::memory_order_relaxed);
+
+        buffer.clear();
+        const int numSamples = buffer.getNumSamples();
+        const int numChannels = buffer.getNumChannels();
+        if (numSamples <= 0 || numChannels <= 0)
+            return;
+
+        for (const auto metadata : midiMessages)
+        {
+            const auto msg = metadata.getMessage();
+            if (msg.isNoteOn() && msg.getVelocity() > 0)
+            {
+                const int n = juce::jlimit(0, 127, msg.getNoteNumber());
+                activeNotes[(size_t)n] = true;
+                noteVelocities[(size_t)n] = msg.getFloatVelocity();
+            }
+            else if (msg.isNoteOff() || (msg.isNoteOn() && msg.getVelocity() == 0))
+            {
+                const int n = juce::jlimit(0, 127, msg.getNoteNumber());
+                activeNotes[(size_t)n] = false;
+            }
+            else if (msg.isAllNotesOff() || msg.isAllSoundOff())
+            {
+                activeNotes.fill(false);
+            }
+            else if (msg.isPitchWheel())
+            {
+                lastPitchWheelValue.store(msg.getPitchWheelValue(), std::memory_order_relaxed);
+            }
+        }
+
+        const float gain = gainParam != nullptr ? gainParam->get() : 0.5f;
+        const double detuneRatio = std::pow(2.0, static_cast<double>(detuneCents) / 1200.0);
+        const double twoPiOverSr = (2.0 * juce::MathConstants<double>::pi) / (sr > 0.0 ? sr : 44100.0);
+
+        for (int s = 0; s < numSamples; ++s)
+        {
+            float sample = 0.0f;
+            for (int n = 0; n < 128; ++n)
+            {
+                if (!activeNotes[(size_t)n])
+                    continue;
+                const double freq = juce::MidiMessage::getMidiNoteInHertz(n) * detuneRatio;
+                sample += std::sin(static_cast<float>(notePhases[(size_t)n])) * noteVelocities[(size_t)n] * gain * 0.25f;
+                notePhases[(size_t)n] += freq * twoPiOverSr;
+                if (notePhases[(size_t)n] >= 2.0 * juce::MathConstants<double>::pi)
+                    notePhases[(size_t)n] -= 2.0 * juce::MathConstants<double>::pi;
+            }
+            for (int ch = 0; ch < numChannels; ++ch)
+                buffer.setSample(ch, s, sample);
+        }
+    }
+
+    juce::AudioProcessorEditor* createEditor() override { return nullptr; }
+    bool hasEditor() const override { return false; }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram(int) override {}
+    const juce::String getProgramName(int) override { return "Default"; }
+    void changeProgramName(int, const juce::String&) override {}
+
+    void getStateInformation(juce::MemoryBlock& destData) override
+    {
+        juce::XmlElement xml("MockPolySineState");
+        xml.setAttribute("gain", static_cast<double>(gainParam != nullptr ? gainParam->get() : 0.5f));
+        xml.setAttribute("detuneCents", detuneCents);
+        xml.setAttribute("presetTag", presetTag);
+        copyXmlToBinary(xml, destData);
+    }
+
+    void setStateInformation(const void* data, int sizeInBytes) override
+    {
+        if (auto xml = getXmlFromBinary(data, sizeInBytes))
+        {
+            if (xml->hasTagName("MockPolySineState"))
+            {
+                const float restoredGain = static_cast<float>(xml->getDoubleAttribute("gain", 0.5));
+                if (gainParam != nullptr)
+                    *gainParam = juce::jlimit(0.0f, 1.0f, restoredGain);
+                detuneCents = xml->getIntAttribute("detuneCents", 0);
+                presetTag = xml->getStringAttribute("presetTag", "Init");
+            }
+        }
+    }
+
+    void setCustomState(float newGain, int newDetuneCents, const juce::String& newPresetTag)
+    {
+        if (gainParam != nullptr)
+            *gainParam = juce::jlimit(0.0f, 1.0f, newGain);
+        detuneCents = newDetuneCents;
+        presetTag = newPresetTag;
+    }
+
+    float getGainValue() const { return gainParam != nullptr ? gainParam->get() : 0.0f; }
+    int getDetuneCents() const { return detuneCents; }
+    juce::String getPresetTag() const { return presetTag; }
+
+    std::atomic<bool> sawNonRealtimeProcessBlock { false };
+    std::atomic<bool> sawRealtimeAfterBounce { false };
+    std::atomic<int> lastPitchWheelValue { 8192 };
+
+private:
+    juce::AudioParameterFloat* gainParam = nullptr;
+    int detuneCents = 0;
+    juce::String presetTag = "Init";
+    double sr = 44100.0;
+    std::array<bool, 128> activeNotes {};
+    std::array<double, 128> notePhases {};
+    std::array<float, 128> noteVelocities {};
+};
+
+void testSlice10bVst3HostingStateAndBounceE2E()
+{
+    std::cout << "[TEST] Slice 10B: VST3 Hosting, Base64 State .mmg Round-Trip, Offline Bounce & UI..." << std::endl;
+
+    const juce::File tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+        .getChildFile("apollo_s10b_test_" + juce::Uuid().toString().substring(0, 8));
+    tempDir.createDirectory();
+
+    // 1. Mock polyphonic sine AudioProcessor hosted on AudioEngine track:
+    //    real-time render, offline 24-bit WAV bounce, and Base64 .mmg state round-trip.
+    {
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 44100.0);
+
+        auto mockProc = std::make_unique<MockPolySineProcessor>();
+        auto* rawMock = mockProc.get();
+        auto hosted = std::make_unique<mmg::Vst3HostedInstrument>(
+            std::unique_ptr<juce::AudioProcessor>(std::move(mockProc)),
+            "vst3:mock_vital_1234abcd",
+            "Mock Vital",
+            "VST3");
+
+        EXPECT(engine.loadTrackHostedInstrument(0, std::move(hosted), "vst3:mock_vital_1234abcd"));
+        EXPECT(engine.getTrackHostedInstrument(0) != nullptr);
+        auto* track0 = engine.getTrack(0);
+        EXPECT(track0 != nullptr && track0->isUsingHostedPlugin());
+        EXPECT(track0->getInstrumentId() == "vst3:mock_vital_1234abcd");
+        EXPECT(track0->getInstrumentName() == "Mock Vital");
+
+        // Real-time render with sample-accurate NoteOn + PitchWheel
+        track0->setPitchWheel(10240, 8);
+        track0->noteOn(60, 0.85f, 0);
+        track0->noteOn(64, 0.80f, 16);
+        track0->noteOn(67, 0.75f, 32);
+
+        juce::AudioBuffer<float> rtBuf(2, 512);
+        rtBuf.clear();
+        track0->renderNextBlock(rtBuf, 0, 512);
+
+        float rtPeak = 0.0f;
+        bool rtAllFinite = true;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const float* data = rtBuf.getReadPointer(ch);
+            for (int i = 0; i < 512; ++i)
+            {
+                if (!std::isfinite(data[i]))
+                    rtAllFinite = false;
+                rtPeak = juce::jmax(rtPeak, std::abs(data[i]));
+            }
+        }
+        EXPECT(rtAllFinite);
+        EXPECT(rtPeak > 0.01f);
+        EXPECT(rawMock->lastPitchWheelValue.load() == 10240);
+
+        // Silence via allNotesOff
+        track0->allNotesOff(false);
+        rtBuf.clear();
+        track0->renderNextBlock(rtBuf, 0, 512);
+        EXPECT(rtBuf.getMagnitude(0, 512) < 1e-5f);
+
+        // Offline 24-bit WAV bounce via AudioEngine::renderToWavFile
+        juce::MidiFile midiFile;
+        midiFile.setTicksPerQuarterNote(480);
+        juce::MidiMessageSequence seq;
+        seq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0); // 120 BPM
+        seq.addEvent(juce::MidiMessage::noteOn(1, 60, 0.85f), 0.0);
+        seq.addEvent(juce::MidiMessage::noteOn(1, 64, 0.80f), 0.0);
+        seq.addEvent(juce::MidiMessage::noteOn(1, 67, 0.80f), 0.0);
+        seq.addEvent(juce::MidiMessage::noteOff(1, 60), 480.0);
+        seq.addEvent(juce::MidiMessage::noteOff(1, 64), 480.0);
+        seq.addEvent(juce::MidiMessage::noteOff(1, 67), 480.0);
+        seq.updateMatchedPairs();
+        midiFile.addTrack(seq);
+
+        engine.loadMidiData(midiFile);
+        engine.setPreferLiveTracksMix(true);
+
+        const juce::File bounceWav = tempDir.getChildFile("vst3_bounce_24bit.wav");
+        EXPECT(engine.renderToWavFile(bounceWav, 44100.0, 24));
+        EXPECT(bounceWav.existsAsFile() && bounceWav.getSize() > 1000);
+        EXPECT(rawMock->sawNonRealtimeProcessBlock.load());
+        EXPECT(!rawMock->isNonRealtime()); // Restored to real-time after bounce
+
+        // Verify realtime flag restored by running one more live block
+        track0->noteOn(60, 0.7f, 0);
+        rtBuf.clear();
+        track0->renderNextBlock(rtBuf, 0, 256);
+        EXPECT(rawMock->sawRealtimeAfterBounce.load());
+
+        // Inspect rendered 24-bit WAV file for non-silent finite stereo audio
+        juce::AudioFormatManager wavFmt;
+        wavFmt.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> reader(wavFmt.createReaderFor(bounceWav));
+        EXPECT(reader != nullptr);
+        if (reader != nullptr)
+        {
+            EXPECT(reader->numChannels == 2);
+            EXPECT(reader->bitsPerSample == 24);
+            EXPECT(std::abs(reader->sampleRate - 44100.0) < 1.0);
+            const int framesToRead = static_cast<int>(juce::jmin<juce::int64>(reader->lengthInSamples, 44100));
+            juce::AudioBuffer<float> readBuf(2, framesToRead);
+            EXPECT(reader->read(&readBuf, 0, framesToRead, 0, true, true));
+
+            float wavPeak = 0.0f;
+            bool wavAllFinite = true;
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                const float* data = readBuf.getReadPointer(ch);
+                for (int i = 0; i < framesToRead; ++i)
+                {
+                    if (!std::isfinite(data[i]))
+                        wavAllFinite = false;
+                    wavPeak = juce::jmax(wavPeak, std::abs(data[i]));
+                }
+            }
+            EXPECT(wavAllFinite);
+            EXPECT(wavPeak > 0.01f);
+        }
+
+        // Save & restore custom plugin state via Base64 + ProjectState .mmg XML round-trip
+        rawMock->setCustomState(0.37f, -17, "WestCoastLead");
+        const juce::String savedBase64 = engine.saveTrackPluginStateBase64(0);
+        EXPECT(savedBase64.isNotEmpty());
+
+        Project::ProjectState projSave;
+        projSave.setTrackPluginStateBase64(0, savedBase64, "VST3");
+        EXPECT(projSave.getTrackPluginStateBase64(0) == savedBase64);
+        EXPECT(projSave.getTrackPluginFormat(0) == "VST3");
+
+        const juce::File mmgFile = tempDir.getChildFile("vst3_state_roundtrip.mmg");
+        EXPECT(projSave.saveProject(mmgFile));
+
+        Project::ProjectState projLoad;
+        EXPECT(projLoad.loadProject(mmgFile));
+        const juce::String reloadedBase64 = projLoad.getTrackPluginStateBase64(0);
+        EXPECT(reloadedBase64 == savedBase64);
+        EXPECT(projLoad.getTrackPluginFormat(0) == "VST3");
+
+        // Load a brand-new mock processor instance with default state, then restore Base64 state
+        auto freshProc = std::make_unique<MockPolySineProcessor>();
+        auto* rawFresh = freshProc.get();
+        auto freshHosted = std::make_unique<mmg::Vst3HostedInstrument>(
+            std::unique_ptr<juce::AudioProcessor>(std::move(freshProc)),
+            "vst3:mock_vital_1234abcd",
+            "Mock Vital",
+            "VST3");
+        EXPECT(engine.loadTrackHostedInstrument(0, std::move(freshHosted), "vst3:mock_vital_1234abcd"));
+        EXPECT(std::abs(rawFresh->getGainValue() - 0.5f) < 1e-4f);
+        EXPECT(rawFresh->getDetuneCents() == 0);
+        EXPECT(rawFresh->getPresetTag() == "Init");
+
+        EXPECT(engine.loadTrackPluginStateBase64(0, reloadedBase64));
+        EXPECT(std::abs(rawFresh->getGainValue() - 0.37f) < 1e-4f);
+        EXPECT(rawFresh->getDetuneCents() == -17);
+        EXPECT(rawFresh->getPresetTag() == "WestCoastLead");
+
+        engine.unloadTrackHostedInstrument(0);
+        EXPECT(engine.getTrackHostedInstrument(0) == nullptr);
+        EXPECT(track0->isUsingDefaultSynth());
+    }
+
+    // 2. PluginHostManager + InstrumentCatalog + User-Pinned VST3 Priority 1 routing
+    {
+        EXPECT(mmg::PluginHostManager::isVst3HostingEnabled());
+
+        mmg::PluginHostManager hostMgr;
+        hostMgr.setDeadMansPedalFile(tempDir.getChildFile("deadmanspedal.txt"));
+
+        juce::PluginDescription vitalDesc;
+        vitalDesc.name = "Vital";
+        vitalDesc.descriptiveName = "Vital Spectral Warping Synth";
+        vitalDesc.pluginFormatName = "VST3";
+        vitalDesc.category = "Instrument|Synth";
+        vitalDesc.manufacturerName = "Matt Tytel";
+        vitalDesc.fileOrIdentifier = "C:/Program Files/Common Files/VST3/Vital.vst3";
+        vitalDesc.uniqueId = 0x1A2B3C4D;
+        vitalDesc.isInstrument = true;
+
+        juce::PluginDescription obxdDesc;
+        obxdDesc.name = "OB-Xd";
+        obxdDesc.descriptiveName = "OB-Xd Analog Synth";
+        obxdDesc.pluginFormatName = "VST3";
+        obxdDesc.category = "Instrument|Synth";
+        obxdDesc.manufacturerName = "discoDSP";
+        obxdDesc.fileOrIdentifier = "C:/Program Files/Common Files/VST3/OB-Xd.vst3";
+        obxdDesc.uniqueId = 0x5E6F7A8B;
+        obxdDesc.isInstrument = true;
+
+        const juce::String vitalId1 = mmg::PluginHostManager::makeVst3CatalogId(vitalDesc);
+        const juce::String vitalId2 = mmg::PluginHostManager::makeVst3CatalogId(vitalDesc);
+        EXPECT(vitalId1 == vitalId2);
+        EXPECT(mmg::PluginHostManager::isVst3Id(vitalId1));
+        EXPECT(!mmg::PluginHostManager::isVst3Id("analog:g_funk_whine_lead"));
+
+        EXPECT(hostMgr.registerPluginDescription(vitalDesc));
+        EXPECT(hostMgr.registerPluginDescription(obxdDesc));
+
+        const juce::File pluginsXml = tempDir.getChildFile("vst3_plugins.xml");
+        EXPECT(hostMgr.saveKnownPluginsToDisk(pluginsXml));
+
+        mmg::PluginHostManager hostMgrReloaded;
+        hostMgrReloaded.setDeadMansPedalFile(tempDir.getChildFile("deadmanspedal_reload.txt"));
+        EXPECT(hostMgrReloaded.loadKnownPluginsFromDisk(pluginsXml));
+
+        const auto scanned = hostMgrReloaded.getInstrumentPlugins();
+        EXPECT(scanned.size() == 2);
+        EXPECT(hostMgrReloaded.findDescriptionById(vitalId1).has_value());
+
+        mmg::InstrumentCatalog cat;
+        std::vector<mmg::Vst3PluginRecord> records;
+        for (const auto& info : scanned)
+        {
+            mmg::Vst3PluginRecord rec;
+            rec.id = info.id;
+            rec.displayName = info.displayName;
+            rec.manufacturer = info.manufacturer;
+            rec.category = info.category;
+            rec.fileOrIdentifier = info.fileOrIdentifier;
+            records.push_back(std::move(rec));
+        }
+
+        EXPECT(cat.upsertVst3Plugins(records) == 2);
+        EXPECT(cat.getVst3Instruments().size() == 2);
+        EXPECT(cat.search("", "VST3").size() == 2);
+
+        // Pin Vital to g_funk_lead -> Priority 1 overrides Apollo Analog!
+        cat.setUserOverride(vitalId1, "Lead", "g_funk_lead", "Vital", { "vst3" }, true, "g_funk_lead");
+        EXPECT(cat.resolveDefaultForRole("g_funk_lead", "g_funk") == vitalId1);
+
+        // 3. TrackHeaderComponent Installed VST3 list & UI button visibility
+        UI::TrackHeaderComponent header(0);
+        header.setTrackName("Lead");
+        header.setTrackColour(juce::Colours::cyan);
+        header.setSize(248, 60);
+        header.setInstalledVst3Plugins({ { vitalId1, "Vital" } });
+
+        header.setSelectedInstrument("default_sine");
+        EXPECT(!header.isPluginEditorButtonVisible());
+
+        header.setSelectedInstrument("analog:g_funk_whine_lead");
+        EXPECT(!header.isPluginEditorButtonVisible());
+
+        header.setSelectedInstrument(vitalId1);
+        EXPECT(header.isPluginEditorButtonVisible());
+    }
+
+    // 4. PluginEditorWindow generic editor creation & clean detachEditor() with zero leaks
+    {
+        MockPolySineProcessor editorProc;
+        editorProc.prepareToPlay(44100.0, 512);
+        bool closedCalled = false;
+        {
+            mmg::PluginEditorWindow editorWin(
+                "Mock Vital Editor",
+                editorProc,
+                [&closedCalled]() { closedCalled = true; },
+                false);
+            EXPECT(editorWin.hasAttachedEditor());
+            EXPECT(editorWin.getAttachedProcessor() == &editorProc);
+            EXPECT(editorWin.isUsingGenericEditor());
+
+            editorWin.detachEditor();
+            EXPECT(!editorWin.hasAttachedEditor());
+            EXPECT(editorWin.getAttachedProcessor() == nullptr);
+        }
+        // editorWin destroyed BEFORE editorProc -> zero dangling AudioProcessor pointers & zero leaks
+        juce::ignoreUnused(closedCalled);
+    }
+
+    tempDir.deleteRecursively();
+}
 } // namespace
 
 int main()
@@ -6141,6 +6567,8 @@ int main()
     testSlice91TakeLifecycleIdNormalizationAndInMemoryAudition();
     resetStore();
     testSlice10aCatalogAndApolloAnalogE2E();
+    resetStore();
+    testSlice10bVst3HostingStateAndBounceE2E();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

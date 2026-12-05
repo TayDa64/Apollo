@@ -31,7 +31,8 @@ public:
     ~SFZVoice() = default;
     
     void startNote(int midiNote, float velocity, const SFZRegion* region,
-                   juce::AudioBuffer<float>* sampleBuffer, double sampleRate);
+                   juce::AudioBuffer<float>* sampleBuffer, double sampleRate,
+                   double sampleSourceRate = 0.0);
     void stopNote(bool allowTailOff);
     void renderNextBlock(juce::AudioBuffer<float>& outputBuffer, int startSample, int numSamples);
     
@@ -39,6 +40,8 @@ public:
     bool isPlayingNote(int note) const { return active && currentNote == note; }
     int getCurrentNote() const { return currentNote; }
     int getGroup() const { return region ? region->group : 0; }
+    double getSourceSampleRate() const noexcept { return sourceSampleRate; }
+    double getPitchRatio() const noexcept { return pitchRatio; }
     
 private:
     bool active = false;

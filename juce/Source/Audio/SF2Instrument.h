@@ -74,10 +74,10 @@ public:
     void unload();
     
     /** Check if a soundfont is loaded. */
-    bool isLoaded() const { return soundFont != nullptr; }
+    bool isLoaded() const { return loadedAtomic.load(std::memory_order_acquire); }
     
     /** Get the loaded file path. */
-    juce::String getFilePath() const { return filePath; }
+    juce::String getFilePath() const;
     
     //==========================================================================
     // Preset Information
@@ -97,7 +97,7 @@ public:
     
     /** Set the active preset for playback. */
     void setActivePreset(int presetIndex);
-    int getActivePreset() const { return activePreset; }
+    int getActivePreset() const { return activePreset.load(std::memory_order_relaxed); }
     
     //==========================================================================
     // Playback
@@ -157,6 +157,10 @@ public:
     bool isSustainActive() const noexcept { return sustainActiveAtomic.load(std::memory_order_relaxed); }
     bool isPortamentoEnabled() const noexcept { return portamentoEnabledAtomic.load(std::memory_order_relaxed); }
     int getPortamentoTime() const noexcept { return portamentoTimeAtomic.load(std::memory_order_relaxed); }
+    int getBrightness() const noexcept { return brightnessAtomic.load(std::memory_order_relaxed); }
+    float getCurrentPortamentoOffsetSemitones() const noexcept { return portamentoOffsetAtomic.load(std::memory_order_relaxed); }
+    int getHeldNoteCount() const noexcept { return heldNoteCountAtomic.load(std::memory_order_relaxed); }
+    int getActiveVoiceCount() const noexcept { return activeVoiceCountAtomic.load(std::memory_order_relaxed); }
     
     /** Render audio to buffer.
         @param buffer Output buffer (stereo)
@@ -174,6 +178,7 @@ public:
     
     /** Set global volume in dB. */
     void setGlobalVolumeDb(float db);
+    float getGlobalVolumeDb() const noexcept { return globalVolumeDbAtomic.load(std::memory_order_relaxed); }
     
     /** Enable/disable chorus effect. */
     void setChorusEnabled(bool enabled);
@@ -182,47 +187,60 @@ public:
     void setReverbEnabled(bool enabled);
 
 private:
-    enum class ExpressiveEventKind : uint8_t
+    enum class MidiEventKind : uint8_t
     {
-        PitchWheel = 0,
-        PitchRangeCents = 1,
-        ControlChange = 2
+        NoteOn = 0,
+        NoteOff = 1,
+        ChokeNote = 2,
+        PitchWheel = 3,
+        PitchRangeCents = 4,
+        ControlChange = 5
     };
 
-    struct ExpressiveEvent
+    struct MidiEvent
     {
-        ExpressiveEventKind kind { ExpressiveEventKind::PitchWheel };
+        MidiEventKind kind { MidiEventKind::NoteOn };
+        int channel { -1 };
         int value1 { 0 };
         int value2 { 0 };
+        float floatValue { 0.0f };
     };
 
     static constexpr int kDefaultChannel = 0;
-    static constexpr size_t kExpressiveQueueCapacity = 256;
-    static constexpr uint32_t kExpressiveQueueMask = static_cast<uint32_t>(kExpressiveQueueCapacity - 1);
+    static constexpr int kMidiEventFifoCapacity = 2048;
     static constexpr size_t kDefaultPreallocatedFrames = 4096;
 
     void initializeChannelStateLocked();
     void resetChannelStateInPlaceLocked() noexcept;
-    void enqueueExpressiveEvent(ExpressiveEventKind kind, int value1, int value2) noexcept;
-    void drainExpressiveEventsLocked() noexcept;
-    void applyExpressiveEventLocked(const ExpressiveEvent& ev) noexcept;
+    void rebuildPresetCacheLocked();
+    void enqueueMidiEvent(const MidiEvent& ev) noexcept;
+    void drainMidiEventsLocked() noexcept;
+    void applyMidiEventLocked(const MidiEvent& ev, int& noteOnsInBlock) noexcept;
+    void clearPortamentoTuningLocked() noexcept;
 
     tsf* soundFont = nullptr;
+    std::atomic<bool> loadedAtomic { false };
+
+    // Immutable preset metadata snapshot for lock-free UI queries (never contended with audio lock)
+    mutable juce::CriticalSection presetCacheLock;
     juce::String filePath;
-    
+    std::vector<SF2PresetInfo> cachedPresets;
+
     double currentSampleRate = 44100.0;
     int currentBufferSize = 512;
-    int activePreset = 0;
+    std::atomic<int> activePreset { 0 };
+    std::atomic<bool> activePresetDirty { false };
     float gain = 1.0f;
-    float globalVolumeDb = -6.0f;
-    
+    float globalVolumeDb = -2.6f; // ~0.74 linear headroom calibrated to match ApolloAnalogSynth
+    std::atomic<float> globalVolumeDbAtomic { -2.6f };
+
     // Pre-allocated render buffer for interleaved stereo audio
     std::vector<float> renderBuffer;
 
-    // Lock-free SPSC ring buffer for audio-thread expressive MIDI events
-    std::array<ExpressiveEvent, kExpressiveQueueCapacity> expressiveQueue {};
-    std::atomic<uint32_t> expressiveWriteIdx { 0 };
-    std::atomic<uint32_t> expressiveReadIdx { 0 };
+    // Lock-free AbstractFifo MIDI event ring buffer (noteOn/noteOff/choke/CC/pitchwheel)
+    juce::AbstractFifo midiEventFifo { kMidiEventFifoCapacity };
+    std::array<MidiEvent, static_cast<size_t>(kMidiEventFifoCapacity)> midiEventBuffer {};
+    juce::SpinLock midiQueueWriteLock;
 
     // Lock-free atomic state mirrors (updated immediately on event arrival)
     std::atomic<int> pitchWheelAtomic { 8192 };
@@ -232,15 +250,22 @@ private:
     std::atomic<bool> sustainActiveAtomic { false };
     std::atomic<bool> portamentoEnabledAtomic { false };
     std::atomic<int> portamentoTimeAtomic { 0 };
+    std::atomic<int> brightnessAtomic { 64 };
     std::atomic<int> rpnMsbAtomic { 127 };
     std::atomic<int> rpnLsbAtomic { 127 };
     std::atomic<int> rpnDataMsbAtomic { 2 };
     std::atomic<int> rpnDataLsbAtomic { 0 };
+    std::atomic<float> portamentoOffsetAtomic { 0.0f };
+    std::atomic<int> heldNoteCountAtomic { 0 };
+    std::atomic<int> activeVoiceCountAtomic { 0 };
 
-    // Audio-thread modulation / RPN state (accessed only under render/note lock)
+    // Audio-thread modulation / polyphony / RPN state (accessed only under render lock)
+    std::array<uint8_t, 128> heldNotes {};
+    int heldNoteCount = 0;
     int activeModWheel = 0;
     bool activePortamentoEnabled = false;
     int activePortamentoTime = 0;
+    int activeBrightness = 64;
     int lastMidiNote = -1;
     float portamentoOffsetSemitones = 0.0f;
     double vibratoPhase = 0.0;

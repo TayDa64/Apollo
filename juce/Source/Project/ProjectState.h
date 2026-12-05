@@ -47,9 +47,28 @@ namespace Project
         static const juce::Identifier start("s");
         static const juce::Identifier length("l");
         static const juce::Identifier channel("c");
+
+        // Expressive MIDI Events (Slice 10C lossless persistence)
+        static const juce::Identifier MIDI_EVENTS("MIDI_EVENTS");
+        static const juce::Identifier MIDI_EVENT("MIDI_EVENT");
+        static const juce::Identifier eventType("eventType");
+        static const juce::Identifier controller("controller");
+        static const juce::Identifier value("value");
+
+        // Multi-Take Persistence (Slice 10C)
+        static const juce::Identifier TAKES("TAKES");
+        static const juce::Identifier TAKE_TRACK("TAKE_TRACK");
+        static const juce::Identifier TAKE_ITEM("TAKE_ITEM");
+        static const juce::Identifier trackIndex("trackIndex");
+        static const juce::Identifier baseName("baseName");
+        static const juce::Identifier takeNumber("takeNumber");
+        static const juce::Identifier takeId("takeId");
+        static const juce::Identifier originalTrackName("originalTrackName");
+        static const juce::Identifier takeRating("takeRating");
         
         // Properties
         static const juce::Identifier version("version");
+        static const juce::Identifier preferLiveMix("preferLiveMix");
         static const juce::Identifier bpm("bpm");
         static const juce::Identifier key("key");
         static const juce::Identifier genre("genre");
@@ -73,6 +92,10 @@ namespace Project
         static const juce::Identifier midiInstrumentName("midiInstrumentName");
         static const juce::Identifier midiSourceTrackIndex("midiSourceTrackIndex");
         static const juce::Identifier midiChannel("midiChannel");
+
+        // Hosted plugin state persistence (Slice 10B VST3)
+        static const juce::Identifier pluginStateBase64("pluginStateBase64");
+        static const juce::Identifier pluginFormat("pluginFormat");
 
         // Multi-take track metadata (Slice 9)
         static const juce::Identifier activeTakeNumber("activeTakeNumber");
@@ -244,6 +267,10 @@ namespace Project
         // Generation Data
         void setGenerationData(const juce::String& prompt, int bpm, const juce::String& key, const juce::String& genre);
         void setGeneratedFiles(const juce::String& midiPath, const juce::String& audioPath);
+
+        // Playback Mode Persistence (Slice 10C)
+        void setPreferLiveMix(bool preferLive);
+        bool getPreferLiveMix() const;
         
         // Mixer Data
         void setTrackVolume(int trackIndex, float volume);
@@ -257,6 +284,7 @@ namespace Project
         bool isTrackAudio(int trackIndex) const;
         int getAudioTrackId(int trackIndex) const;
         int getNextAudioTrackId() const;
+        int allocateNextMelodicMidiChannel() const;
 
         juce::ValueTree addMidiTrack(const juce::String& name = {},
                                      const juce::String& instrumentId = "default_sine");
@@ -298,6 +326,14 @@ namespace Project
         // Instrument Data
         void setInstrument(int trackIndex, const juce::String& name, const juce::String& path);
 
+        // Hosted Plugin State Persistence (Slice 10B VST3)
+        void setTrackPluginStateBase64(int trackIndex,
+                                       const juce::String& base64State,
+                                       const juce::String& pluginFormat = "VST3");
+        juce::String getTrackPluginStateBase64(int trackIndex) const;
+        juce::String getTrackPluginFormat(int trackIndex) const;
+        void clearTrackPluginState(int trackIndex);
+
         //==============================================================================
         // Note Editing
         void clearNotes();
@@ -307,6 +343,11 @@ namespace Project
         void moveNote(juce::ValueTree& noteNode, double newStart, int newNoteNum);
         void resizeNote(juce::ValueTree& noteNode, double newLength);
         void setNoteVelocity(juce::ValueTree& noteNode, int newVelocity);
+
+        // Expressive MIDI Events (Slice 10C)
+        juce::ValueTree getMidiEventsNode();
+        void clearMidiEvents();
+        void addMidiEvent(const juce::String& eventType, double startBeats, int trackIndex, int controller, int value);
 
         // Track-scoped Note Utilities (for take comping)
         juce::ValueTree copyNotesForTrack(int trackIndex) const;
@@ -414,6 +455,8 @@ namespace Project
 
         void createDefaultProject();
         void ensureTrackDefaults(juce::ValueTree& trackNode);
+        void syncTakesToValueTree();
+        void loadTakesFromValueTree();
         
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ProjectState)
     };

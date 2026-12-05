@@ -23,6 +23,8 @@
 #include "Processors/TonalBalanceEQProcessor.h"
 #include "ExpansionInstrumentLoader.h"
 #include "ApolloAnalogSynth.h"
+#include "HostedPluginInstrument.h"
+#include "PluginHostManager.h"
 #include "InstrumentCatalog.h"
 #include "MpcPadSampler.h"
 #include "MpcNoteRepeatEngine.h"
@@ -263,8 +265,15 @@ public:
         @returns true if loaded successfully */
     bool loadMidiFile(const juce::File& midiFile);
 
-    /** Load MIDI data directly from memory */
-    void loadMidiData(const juce::MidiFile& midi);
+    /** Load MIDI data directly from memory.
+        Pass resetTracks=true when loading a fresh song/project so all 16 MIDI tracks
+        start from a clean slate; leave false for in-place take audition/comping. */
+    void loadMidiData(const juce::MidiFile& midi, bool resetTracks = false);
+
+    /** Reset all 16 MIDI tracks to a clean state (silences & resets all synths/samplers,
+        unloads stale hosted plugins, clears analog/single-sample/MPC flags and instrument IDs,
+        resets Vol/Pan/Mute/Solo, DefaultSynth params, expressive controllers, and master bus limiter). */
+    void resetAllTracksToCleanState();
 
     /** Update MIDI playback sequence in place (e.g. after Piano Roll note edits)
         without clearing a loaded Master WAV or resetting playhead position. */
@@ -563,6 +572,7 @@ public:
         bool isSustainActive() const noexcept { return lastSustainActive.load(std::memory_order_relaxed); }
         bool isPortamentoEnabled() const noexcept { return lastPortamentoEnabled.load(std::memory_order_relaxed); }
         int getLastPortamentoTime() const noexcept { return lastPortamentoTime.load(std::memory_order_relaxed); }
+        int getLastBrightness() const noexcept { return lastBrightness.load(std::memory_order_relaxed); }
         float getPitchRangeSemitones() const noexcept { return lastPitchRangeSemitones.load(std::memory_order_relaxed); }
         
         // Load a sample file (WAV, AIFF, etc.) - legacy simple sample loading
@@ -574,19 +584,32 @@ public:
                                 juce::AudioFormatManager& formatManager);
         
         // Load SF2/SoundFont file
-        bool loadSF2(const juce::File& sf2File, int preset = 0);
+        bool loadSF2(const juce::File& sf2File, int preset = 0, const juce::String& explicitInstrumentId = {});
 
         // Attach a lightweight voice-independent clone of a shared SoundFont
         bool loadSharedSF2(const SF2Instrument& masterSf2, int bank, int program);
         
         // Load SFZ instrument file
-        bool loadSFZ(const juce::File& sfzFile);
+        bool loadSFZ(const juce::File& sfzFile, const juce::String& explicitInstrumentId = {});
 
         // Load a built-in Apollo Analog DSP synth preset ("analog:<preset>")
         bool loadApolloAnalogPreset(const juce::String& presetId);
 
+        // Load a hosted third-party instrument plugin (VST3 / custom IHostedInstrument)
+        bool loadHostedInstrument(std::unique_ptr<IHostedInstrument> plugin,
+                                  const juce::String& pluginId,
+                                  const juce::String& base64State = {});
+        IHostedInstrument* getHostedInstrument() const noexcept { return hostedPlugin.get(); }
+        juce::String saveHostedPluginStateBase64() const;
+        bool loadHostedPluginStateBase64(const juce::String& base64State);
+        void unloadHostedInstrument();
+        void setHostedPluginNonRealtime(bool isNonRealtime);
+
         // Reset track back to clean default synth voices
         void resetToDefaultSynth();
+
+        // Full clean-slate reset for song/project switches (instruments, mix, default synth, expressive CCs)
+        void resetToCleanState();
 
         // Mark track as an MPC Sample Track (audio is rendered exclusively by MpcPadSampler; default sine never plays)
         void setMpcSampleTrack(bool enabled);
@@ -597,8 +620,12 @@ public:
         juce::String getInstrumentName() const { return currentInstrumentName; }
         bool hasInstrument() const { return sampler.isLoaded(); }
         bool isUsingSF2() const { return activeInstrumentType == InstrumentType::SF2 && sf2Instrument && sf2Instrument->isLoaded(); }
+        bool isUsingSFZ() const { return activeInstrumentType == InstrumentType::SFZ && sfzInstrument && sfzInstrument->isLoaded(); }
         bool isUsingApolloAnalog() const { return activeInstrumentType == InstrumentType::ApolloAnalog && analogSynth != nullptr; }
+        bool isUsingHostedPlugin() const noexcept { return activeInstrumentType == InstrumentType::HostedPlugin && hostedPlugin != nullptr; }
         bool isUsingDefaultSynth() const { return activeInstrumentType == InstrumentType::SimpleSynth && !usingSingleSample; }
+        bool isUsingSingleSample() const noexcept { return usingSingleSample; }
+        int getActiveSf2Preset() const { return (sf2Instrument && sf2Instrument->isLoaded()) ? sf2Instrument->getActivePreset() : -1; }
         
         void setVolume(float newVolume);
         float getVolume() const { return volume.load(); }
@@ -654,7 +681,7 @@ public:
         juce::AudioFormatManager& formatManager;
         
         // Instrument type enumeration
-        enum class InstrumentType { None, SimpleSynth, ExpansionSampler, SF2, SFZ, MpcSampleTrack, ApolloAnalog };
+        enum class InstrumentType { None, SimpleSynth, ExpansionSampler, SF2, SFZ, MpcSampleTrack, ApolloAnalog, HostedPlugin };
         InstrumentType activeInstrumentType = InstrumentType::SimpleSynth;
         
         // Sampler instrument (for expansion instruments)
@@ -670,11 +697,16 @@ public:
 
         // Built-in Apollo Analog DSP synth
         std::unique_ptr<ApolloAnalogSynth> analogSynth;
+
+        // Hosted third-party instrument plugin (VST3 / IHostedInstrument)
+        std::unique_ptr<IHostedInstrument> hostedPlugin;
+        juce::MidiBuffer hostedMidiScratch;
         
         // Fallback simple synth (sine wave)
         juce::Synthesiser simpleSynth;
         bool useSimpleSynth = true;
         bool usingSingleSample = false;
+        bool usingStandardGmSf2 = false;
         bool wasSilencedByMix = false;
         double currentSampleRate = 44100.0;
         int currentBufferSize = 512;
@@ -724,6 +756,7 @@ public:
         std::atomic<bool> lastSustainActive { false };
         std::atomic<bool> lastPortamentoEnabled { false };
         std::atomic<int> lastPortamentoTime { 0 };
+        std::atomic<int> lastBrightness { 64 };
         std::atomic<float> lastPitchRangeSemitones { 2.0f };
         std::atomic<int> trackRpnMsb { 127 };
         std::atomic<int> trackRpnLsb { 127 };
@@ -756,6 +789,20 @@ public:
     /** Enable/disable MPC Sample Track mode on a track (silences fallback Default Sine synth). */
     void setTrackMpcSampleOnly(int trackIndex, bool enabled);
     bool isTrackMpcSampleOnly(int trackIndex) const;
+
+    /** Thread-safe track mix state accessors (for UI sync and E2E regression tests). */
+    float getTrackVolume(int trackIndex) const;
+    float getTrackPan(int trackIndex) const;
+    bool isTrackSolo(int trackIndex) const;
+    bool isTrackMute(int trackIndex) const;
+
+    /** Remap Apollo's non-GM Ethiopian instrument programs (110..113) to musical GM presets
+        on melodic channels (bank != 128) when using standard FluidR3_GM.sf2. */
+    static int remapNonGmEthiopianProgram(int program, int bank) noexcept;
+    static int remapNonGmEthiopianProgramForTest(int program, int bank) noexcept
+    {
+        return remapNonGmEthiopianProgram(program, bank);
+    }
     
     /** Load an instrument sample into a track */
     void loadInstrument(int trackIndex, const juce::File& sampleFile, const juce::String& instrumentName);
@@ -763,11 +810,70 @@ public:
     /** Load an expansion instrument into a track by instrument ID */
     bool loadTrackInstrument(int trackIndex, const juce::String& instrumentId);
 
+    /** Load a custom IHostedInstrument onto a track (used for VST3 hosting & headless E2E tests). */
+    bool loadTrackHostedInstrument(int trackIndex,
+                                   std::unique_ptr<IHostedInstrument> customPlugin,
+                                   const juce::String& pluginId,
+                                   const juce::String& base64State = {});
+    IHostedInstrument* getTrackHostedInstrument(int trackIndex) const;
+    juce::String saveTrackPluginStateBase64(int trackIndex) const;
+    bool loadTrackPluginStateBase64(int trackIndex, const juce::String& base64State);
+    void unloadTrackHostedInstrument(int trackIndex);
+
+    /** Access the native VST3 plugin host manager. */
+    mmg::PluginHostManager& getPluginHostManager() { return pluginHostManager; }
+    const mmg::PluginHostManager& getPluginHostManager() const { return pluginHostManager; }
+
     /** Start loading the shared default GM SoundFont (FluidR3_GM.sf2) on a background thread. */
     void preloadDefaultGmSoundFontAsync();
 
-    /** Restore a track back to the shared General MIDI SoundFont preset for its loaded MIDI channel. */
-    bool restoreTrackGmInstrument(int trackIndex);
+    /** Restore a track back to the shared General MIDI SoundFont preset for its loaded MIDI channel
+        (or an explicit program/bank when >= 0). Clears stale MPC/VST3/Analog/single-sample state first. */
+    bool restoreTrackGmInstrument(int trackIndex, int explicitProgram = -1, int explicitBank = -1);
+
+    /** Zero-allocation, zero-latency 1.5 ms lookahead stereo-linked soft-knee brickwall limiter
+        shared identically by real-time processAudioBlock and offline renderToWavFile. */
+    class LookaheadBrickwallLimiter
+    {
+    public:
+        static constexpr double kLookaheadSeconds = 0.0015; // 1.5 ms
+        static constexpr double kReleaseSeconds   = 0.085;  // 85 ms
+        static constexpr float  kCeilingLinear    = 0.891f; // -1.0 dBFS
+        static constexpr float  kCeilingDb        = -1.0f;
+        static constexpr float  kKneeWidthDb      = 6.0f;   // Soft knee starts -3 dB below ceiling
+        static constexpr float  kHardCapLinear    = 0.900f; // Gentle tanh true-peak safety cap
+        static constexpr int    kMaxLookahead     = 512;    // Supports > 340 kHz with zero heap allocations
+
+        LookaheadBrickwallLimiter();
+
+        void prepare(double sampleRate, int maxBlockSize = 2048);
+        void reset() noexcept;
+        int getLookaheadSamples() const noexcept { return lookaheadLen; }
+
+        static float computeSoftKneeTargetGain(float samplePeak) noexcept;
+        static float applyTruePeakSafetyGuard(float sample) noexcept;
+
+        void processBlock(juce::AudioBuffer<float>& buffer, int startSample, int numSamples) noexcept;
+
+    private:
+        double sampleRateHz { 44100.0 };
+        int lookaheadLen { 66 };
+        double invLookaheadLen { 1.0 / 66.0 };
+        float releaseCoeff { 0.999733f };
+
+        std::array<float, kMaxLookahead> avgBuf {};
+        int avgPos { 0 };
+        double avgSum { 66.0 };
+        float envGain { 1.0f };
+
+        // Pre-allocated backward lookahead scan buffer (zero allocations on audio thread)
+        std::vector<float> futureMinGainBuf;
+        std::array<float, kMaxLookahead> dqVal {};
+        std::array<int, kMaxLookahead> dqIndex {};
+    };
+
+    /** Subtle stereo room polish parameters applied exclusively to the Live Mix MIDI bus. */
+    static juce::Reverb::Parameters getLiveMixRoomReverbParams() noexcept;
 
     /** Check whether the shared default GM SoundFont (FluidR3_GM.sf2) is loaded. */
     bool hasDefaultGmSoundFontLoaded() const;
@@ -960,10 +1066,12 @@ private:
     std::atomic<double> nativeAudioBpm { 120.0 };
     std::atomic<double> playbackRateRatio { 1.0 };
 
-    // Master output controls
+    // Master output controls, lookahead limiter, and subtle Live Mix MIDI room polish
     std::atomic<float> masterGain { 1.0f };
     std::atomic<bool> masterMuted { false };
-    float limiterGain { 1.0f };
+    LookaheadBrickwallLimiter masterLimiter;
+    juce::Reverb liveMixRoomReverb;
+    std::atomic<bool> masterBusDspResetPending { false };
 
     // Offline full-mixdown synchronization (prevents live audio callback races during bounce)
     std::atomic<bool> offlineRendering { false };
@@ -987,9 +1095,10 @@ private:
     Audio::TonalBalanceEQProcessor tonalBalanceEQ;
     std::atomic<float> directVocalTrackRms { 0.0f };
     
-    // Expansion instruments & unified instant catalog (catalog.v1)
+    // Expansion instruments, unified instant catalog (catalog.v1), and native VST3 host
     ExpansionInstrumentLoader expansionLoader;
     mmg::InstrumentCatalog instrumentCatalog;
+    mmg::PluginHostManager pluginHostManager;
 
     // MPC 16-Pad Sampler, Sample-Accurate Note Repeat & Akai MPC Controller state
     MpcPadSampler mpcPadSampler;

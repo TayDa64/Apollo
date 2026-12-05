@@ -167,6 +167,12 @@ public:
     /** Attach a pre-built shared instrument catalog (O(1), zero per-header catalog copying). */
     void setSharedInstrumentCatalog(std::shared_ptr<const SharedInstrumentCatalog> catalog);
 
+    /** Set discovered native VST3 instruments ({vst3Id, displayName}) for the Installed VST3 submenu. */
+    void setInstalledVst3Plugins(const std::vector<std::pair<juce::String, juce::String>>& idAndDisplayName);
+
+    /** Returns true when the compact "UI" VST3 plugin editor button is currently visible. */
+    bool isPluginEditorButtonVisible() const { return pluginEditorButton.isVisible(); }
+
     /** Build a deduplicated, pre-grouped catalog once for sharing across track headers. */
     static std::shared_ptr<const SharedInstrumentCatalog> buildSharedInstrumentCatalog(
         const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory,
@@ -210,6 +216,7 @@ public:
         virtual void trackImportAudioRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
         virtual void trackAudioControlsRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
         virtual void trackOpenFxChainRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
+        virtual void trackOpenPluginEditorRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
         virtual void trackTakePillClicked(TrackHeaderComponent* track, int oneBasedTakeNumber)
         {
             juce::ignoreUnused(track, oneBasedTakeNumber);
@@ -262,6 +269,7 @@ private:
     juce::String selectedInstrumentId;
     std::vector<InstrumentMenuItem> expansionInstrumentItems;
     std::vector<InstrumentMenuItem> additionalInstrumentItems;
+    std::vector<std::pair<juce::String, juce::String>> installedVst3Plugins;
     std::shared_ptr<const SharedInstrumentCatalog> sharedCatalog;
     std::map<int, int> compactComboInstrumentIndexById;
     bool catalogPopupPopulated = false;
@@ -281,6 +289,7 @@ private:
     // UI Components
     juce::Label nameLabel;
     LazyCatalogComboBox instrumentCombo;  // Cascading 3-layer instrument/kit selector (MIDI tracks)
+    juce::TextButton pluginEditorButton { "UI" }; // Open/Close VST3 plugin editor (MIDI tracks with vst3: only)
     LazyCatalogComboBox inputCombo;       // Hardware input selector (Audio tracks)
     juce::TextButton fxButton { "FX" };   // Quick live vocal FX chain button (Audio tracks)
     juce::TextButton importAudioButton { "+ Audio" }; // Import audio file button (Audio tracks)
@@ -311,6 +320,7 @@ private:
     void updateFromBoundNode();
     void syncToProjectState();
     void updateControlsForTrackType();
+    void updatePluginEditorButtonVisibility();
     void updateMonitorButtonAppearance();
     void rebuildInputCombo();
     void onInputComboChanged();
@@ -450,6 +460,9 @@ public:
 
     /** Set additional/manual catalog instruments for all tracks. */
     void setAdditionalInstrumentMenuItems(const std::vector<InstrumentMenuItem>& items);
+
+    /** Set discovered native VST3 instruments ({vst3Id, displayName}) for all current & future tracks. */
+    void setInstalledVst3Plugins(const std::vector<std::pair<juce::String, juce::String>>& idAndDisplayName);
     
     /** Get collapsed track height or per-track dynamic height (expanded vs clip mode). */
     int getTrackHeight() const { return trackHeight; }
@@ -485,6 +498,7 @@ public:
         }
         virtual void trackImportAudioRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void trackOpenFxChainRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
+        virtual void trackOpenPluginEditorRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void trackTakePillClicked(int trackIndex, int oneBasedTakeNumber)
         {
             juce::ignoreUnused(trackIndex, oneBasedTakeNumber);
@@ -518,6 +532,7 @@ public:
     void trackImportAudioRequested(TrackHeaderComponent* track) override;
     void trackAudioControlsRequested(TrackHeaderComponent* track) override;
     void trackOpenFxChainRequested(TrackHeaderComponent* track) override;
+    void trackOpenPluginEditorRequested(TrackHeaderComponent* track) override;
     void trackTakePillClicked(TrackHeaderComponent* track, int oneBasedTakeNumber) override;
 
 private:
@@ -529,6 +544,7 @@ private:
     // Available instruments for track selection (cached and shared across all headers)
     std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>> availableInstruments;
     std::vector<InstrumentMenuItem> additionalInstrumentMenuItems;
+    std::vector<std::pair<juce::String, juce::String>> installedVst3Plugins;
     std::shared_ptr<const SharedInstrumentCatalog> sharedCatalog;
     void rebuildSharedCatalog();
     

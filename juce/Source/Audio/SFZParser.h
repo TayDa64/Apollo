@@ -28,6 +28,7 @@ struct SFZRegion
     // Sample
     juce::String sample;           // Sample filename (relative to SFZ file)
     juce::File sampleFile;         // Resolved absolute path
+    double sourceSampleRate = 44100.0; // Sample rate of loaded audio file
     
     // Key mapping
     int lokey = 0;

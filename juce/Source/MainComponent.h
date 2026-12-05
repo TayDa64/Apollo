@@ -13,6 +13,8 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_osc/juce_osc.h>
 
+#include <atomic>
+#include <cstdint>
 #include <map>
 #include "Application/AppState.h"
 #include "Audio/AudioEngine.h"
@@ -177,6 +179,7 @@ public:
     void catalogImportFolderRequested(const juce::File& folder, bool copyIntoLibrary) override;
     void catalogItemOverrideChanged(const juce::String& instrumentId) override;
     void catalogInstrumentActivated(const mmg::CatalogItem& item) override;
+    void scanVst3PluginsRequested() override;
     
     //==============================================================================
     // OSCBridge::Listener expansion callbacks
@@ -261,6 +264,93 @@ public:
     /** Bounce the current Live Mix (track faders/mutes/solos + MIDI stems + Audio Tracks + FX) to a 24-bit stereo WAV. */
     void promptExportLiveMixWav();
 
+    /** Slice 10C guard: returns true if a generated asset path/ID is a raw single-shot audio file (.wav/.aif/.flac/etc.). */
+    static inline bool isSingleShotAudioSamplePath(const juce::String& pathOrId)
+    {
+        juce::String p = pathOrId.trim();
+        if (p.startsWithIgnoreCase("sample:"))
+            p = p.substring(7).trim();
+        const juce::String lower = p.toLowerCase();
+        return lower.endsWith(".wav")
+            || lower.endsWith(".wave")
+            || lower.endsWith(".aif")
+            || lower.endsWith(".aiff")
+            || lower.endsWith(".flac")
+            || lower.endsWith(".mp3")
+            || lower.endsWith(".ogg");
+    }
+
+    /** Slice 10C guard: returns true if an asset path/ID is a verified multi-sample definition or polyphonic synth. */
+    static inline bool isMultiSampleOrSynthAsset(const juce::String& pathOrId)
+    {
+        const juce::String lower = pathOrId.trim().toLowerCase();
+        if (lower.startsWith("analog:")
+            || lower.startsWith("sf2:")
+            || lower.startsWith("sfz:")
+            || lower.startsWith("xpm:")
+            || lower.startsWith("expansion:")
+            || lower.startsWith("vst3:"))
+        {
+            return true;
+        }
+        return lower.endsWith(".sf2")
+            || lower.endsWith(".sfz")
+            || lower.endsWith(".xpm");
+    }
+
+    /** Slice 10C guard: returns true if track name or category denotes a polyphonic melodic/chord role. */
+    static inline bool isPolyphonicMelodicRole(const juce::String& trackName,
+                                               const juce::String& category,
+                                               bool isDrumChannel)
+    {
+        if (isDrumChannel)
+            return false;
+
+        const juce::String combined = (trackName + " " + category).toLowerCase();
+        static constexpr const char* kMelodicKeywords[] = {
+            "bass", "808", "sub",
+            "key", "keys", "piano", "rhodes", "clav", "epiano", "organ", "wurlitzer",
+            "synth", "pad", "lead", "chord", "melody", "arp", "pluck",
+            "guitar", "gtr",
+            "string", "strings", "violin", "viola", "cello", "orchestra",
+            "brass", "horn", "trumpet", "trombone", "sax", "flute", "woodwind",
+            "choir", "vocal", "krar", "masinko", "washint", "begena"
+        };
+        for (const char* kw : kMelodicKeywords)
+        {
+            if (combined.contains(kw))
+                return true;
+        }
+        return false;
+    }
+
+    /** Slice 10C guard: blocks raw single-shot WAV clobbering of polyphonic melodic/GM tracks during generation,
+        while allowing verified multi-sample Expansion/XPM/SFZ/SF2 and ApolloAnalog/VST3 definitions. */
+    static inline bool shouldAllowGeneratedAutoBindAsset(const juce::String& trackName,
+                                                         const juce::String& category,
+                                                         const juce::String& existingInstrumentId,
+                                                         bool isDrumChannel,
+                                                         const juce::String& candidatePathOrId)
+    {
+        if (candidatePathOrId.trim().isEmpty())
+            return false;
+
+        if (isMultiSampleOrSynthAsset(candidatePathOrId))
+            return true;
+
+        if (isSingleShotAudioSamplePath(candidatePathOrId))
+        {
+            const bool isGmTrack = existingInstrumentId.startsWithIgnoreCase("gm_program:")
+                                || existingInstrumentId.startsWithIgnoreCase("midi:");
+            if (isGmTrack || isPolyphonicMelodicRole(trackName, category, isDrumChannel))
+                return false;
+            if (!existingInstrumentId.equalsIgnoreCase("mpc_pads"))
+                return false;
+        }
+
+        return false;
+    }
+
     //==============================================================================
     // Timer callback for UI updates
     void timerCallback() override;
@@ -286,6 +376,7 @@ private:
     std::unique_ptr<juce::FileChooser> exportMasterWavChooser;
     std::unique_ptr<juce::FileChooser> exportCompFileChooser;
     std::atomic<bool> mixExportInProgress { false };
+    std::atomic<uint64_t> songLoadEpoch { 0 };
     std::thread mixExportThread;
     std::unique_ptr<TimelineComponent> timelineComponent;
     std::unique_ptr<PromptPanel> promptPanel;
@@ -315,6 +406,9 @@ private:
     bool spectrumPoppedOut = false;
     std::unique_ptr<FloatingToolWindow> browserWindow;    // Studio Browser floating window
     bool browserPoppedOut = false;
+
+    // Floating VST3 plugin editor windows (keyed by project track index; always destroyed BEFORE unloading plugin)
+    std::map<int, std::unique_ptr<mmg::PluginEditorWindow>> trackPluginEditorWindows;
     
     // Bottom panel visibility state (for FX Chain and Mixer)
     bool bottomPanelVisible = false;
@@ -346,6 +440,13 @@ private:
     void applyCatalogRoleRoutingForMidiTracks(const juce::String& genreHint);
     void syncInstrumentDropdownsFromCatalog();
     void syncCatalogImportToBackendAsync(const juce::File& folder, bool copyIntoLibrary);
+    void syncVst3PluginsToCatalogAndUi(bool saveCatalog);
+    void syncVst3PluginsToBackendAsync(const std::vector<mmg::ScannedPluginInfo>& plugins);
+    void handleTrackOpenPluginEditorRequested(int trackIndex);
+    void closePluginEditorWindowForTrack(int trackIndex, bool persistStateFirst = true);
+    void closeAllPluginEditorWindows(bool persistStateFirst = true);
+    void persistTrackPluginStateToProject(int trackIndex);
+    void persistAllTrackPluginStatesToProject();
     bool localExpansionsInitialized = false;
     static constexpr int timelineHeight = Layout::timelineHeightDefault;
     static constexpr int promptPanelWidth = Layout::sidebarWidthDefault;

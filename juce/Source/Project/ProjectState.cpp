@@ -10,6 +10,7 @@
 
 #include "ProjectState.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 
@@ -168,6 +169,218 @@ namespace Project
             takeNumberOut = parsedTake;
             return true;
         }
+
+        bool isExpressiveControllerNumber(int cc)
+        {
+            switch (cc)
+            {
+                case 0:   // Bank Select MSB
+                case 1:   // Modulation
+                case 5:   // Portamento Time
+                case 7:   // Channel Volume
+                case 10:  // Pan
+                case 11:  // Expression
+                case 32:  // Bank Select LSB
+                case 64:  // Sustain Pedal
+                case 65:  // Portamento On/Off
+                case 74:  // Brightness / Filter Cutoff
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        bool isDrumTrackMetadata(const juce::String& name, const juce::String& instrumentId)
+        {
+            const auto instLower = instrumentId.trim().toLowerCase();
+            if (instLower == "gm_program:drums"
+                || instLower == "midi:drums"
+                || instLower == "drums"
+                || instLower.contains("drum_kit")
+                || instLower.contains("drumkit"))
+            {
+                return true;
+            }
+
+            const auto nameLower = name.trim().toLowerCase();
+            if (nameLower.isEmpty() || nameLower.contains("steel drum"))
+                return false;
+
+            return nameLower == "drums"
+                || nameLower == "drum"
+                || nameLower.startsWith("drums ")
+                || nameLower.startsWith("drums:")
+                || nameLower.startsWith("drum ")
+                || nameLower.startsWith("drum:")
+                || nameLower.contains("(drums)")
+                || nameLower.contains("(drum)")
+                || nameLower.contains("drum kit")
+                || nameLower.contains("drumkit");
+        }
+
+        bool isDrumTrackNodeForExport(const juce::ValueTree& trackNode)
+        {
+            const juce::String name = trackNode.getProperty(IDs::name).toString();
+            const juce::String instId = trackNode.getProperty(IDs::instrumentId).toString();
+            const juce::String midiInstName = trackNode.getProperty(IDs::midiInstrumentName).toString();
+            if (isDrumTrackMetadata(name, instId) || isDrumTrackMetadata(midiInstName, {}))
+                return true;
+            // Preserve genuine GM Ch 10 drum tracks imported from an SMF even if unnamed
+            if (trackNode.hasProperty(IDs::midiSourceTrackIndex)
+                && trackNode.hasProperty(IDs::midiChannel)
+                && (int)trackNode.getProperty(IDs::midiChannel) == 9)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        struct ExpressiveMidiEventData
+        {
+            juce::String eventType; // "pitchWheel", "cc", "programChange"
+            double startBeats = 0.0;
+            int controller = 0;
+            int value = 0;
+        };
+
+        struct StagedMidiEvent
+        {
+            int tick = 0;
+            int priority = 0;
+            size_t order = 0;
+            juce::MidiMessage message;
+        };
+
+        void appendExpressiveEventToStaged(std::vector<StagedMidiEvent>& staged,
+                                           size_t& orderCounter,
+                                           const juce::ValueTree& evNode,
+                                           int ch1Based)
+        {
+            const juce::String type = evNode.getProperty(IDs::eventType).toString();
+            const double startBeats = juce::jmax(0.0, (double)evNode.getProperty(IDs::start, 0.0));
+            const int tick = juce::jmax(0, (int)std::round(startBeats * 960.0));
+
+            if (type == "cc")
+            {
+                const int cc = juce::jlimit(0, 127, (int)evNode.getProperty(IDs::controller, 0));
+                const int val = juce::jlimit(0, 127, (int)evNode.getProperty(IDs::value, 0));
+                const int prio = (cc == 0 || cc == 32) ? 1 : 3;
+                staged.push_back({ tick, prio, orderCounter++, juce::MidiMessage::controllerEvent(ch1Based, cc, val) });
+            }
+            else if (type == "programChange")
+            {
+                const int prog = juce::jlimit(0, 127, (int)evNode.getProperty(IDs::value, 0));
+                staged.push_back({ tick, 2, orderCounter++, juce::MidiMessage::programChange(ch1Based, prog) });
+            }
+            else if (type == "pitchWheel")
+            {
+                const int val = juce::jlimit(0, 16383, (int)evNode.getProperty(IDs::value, 8192));
+                staged.push_back({ tick, 3, orderCounter++, juce::MidiMessage::pitchWheel(ch1Based, val) });
+            }
+        }
+
+        void flushStagedToSequence(std::vector<StagedMidiEvent>& staged, juce::MidiMessageSequence& seq)
+        {
+            std::stable_sort(staged.begin(), staged.end(),
+                [](const StagedMidiEvent& a, const StagedMidiEvent& b) {
+                    if (a.tick != b.tick) return a.tick < b.tick;
+                    if (a.priority != b.priority) return a.priority < b.priority;
+                    return a.order < b.order;
+                });
+
+            for (const auto& item : staged)
+                seq.addEvent(item.message, (double)item.tick);
+        }
+
+        std::map<int, int> buildExportTrackToMidiChannelMap(const juce::ValueTree& projectTree)
+        {
+            static constexpr int kMelodicChannels[15] = {
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15
+            };
+
+            std::map<int, int> trackToMidiChannel;
+            auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
+            if (!mixerNode.isValid())
+                return trackToMidiChannel;
+
+            std::vector<juce::ValueTree> midiTracks;
+            for (const auto& child : mixerNode)
+            {
+                if (child.hasType(IDs::TRACK) && !ProjectState::isAudioTrack(child))
+                    midiTracks.push_back(child);
+            }
+            std::stable_sort(midiTracks.begin(), midiTracks.end(),
+                [](const juce::ValueTree& a, const juce::ValueTree& b) {
+                    return (int)a.getProperty(IDs::index, 0) < (int)b.getProperty(IDs::index, 0);
+                });
+
+            std::array<bool, 16> used {};
+            std::vector<juce::ValueTree> unassigned;
+
+            // Pass 1: Lock in valid explicit MIDI channels (deferring non-drum tracks that fell on 9)
+            for (const auto& child : midiTracks)
+            {
+                const int idx = (int)child.getProperty(IDs::index, -1);
+                if (idx < 0)
+                    continue;
+
+                if (child.hasProperty(IDs::midiChannel))
+                {
+                    const int ch = juce::jlimit(0, 15, (int)child.getProperty(IDs::midiChannel));
+                    if (ch == 9 && !isDrumTrackNodeForExport(child))
+                    {
+                        unassigned.push_back(child);
+                        continue;
+                    }
+                    trackToMidiChannel[idx] = ch;
+                    used[(size_t)ch] = true;
+                }
+                else
+                {
+                    unassigned.push_back(child);
+                }
+            }
+
+            // Pass 2: Assign unassigned tracks, keeping drums on 9 and melodic tracks strictly != 9
+            int melodicWrapIndex = 0;
+            for (const auto& child : unassigned)
+            {
+                const int idx = (int)child.getProperty(IDs::index, -1);
+                if (idx < 0)
+                    continue;
+
+                if (isDrumTrackNodeForExport(child))
+                {
+                    trackToMidiChannel[idx] = 9;
+                    used[9] = true;
+                    continue;
+                }
+
+                int chosen = -1;
+                if (idx >= 0 && idx < 16 && idx != 9 && !used[(size_t)idx])
+                {
+                    chosen = idx;
+                }
+                else
+                {
+                    for (int c : kMelodicChannels)
+                    {
+                        if (!used[(size_t)c])
+                        {
+                            chosen = c;
+                            break;
+                        }
+                    }
+                }
+                if (chosen < 0)
+                    chosen = kMelodicChannels[melodicWrapIndex++ % 15];
+
+                trackToMidiChannel[idx] = chosen;
+                used[(size_t)chosen] = true;
+            }
+
+            return trackToMidiChannel;
+        }
     }
 
     ProjectState::ProjectState()
@@ -254,6 +467,48 @@ namespace Project
         return maxId + 1;
     }
 
+    int ProjectState::allocateNextMelodicMidiChannel() const
+    {
+        static constexpr int kMelodicChannels[15] = {
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15
+        };
+
+        std::array<bool, 16> used {};
+        int midiTrackCount = 0;
+        auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
+        if (mixerNode.isValid())
+        {
+            for (const auto& child : mixerNode)
+            {
+                if (!child.hasType(IDs::TRACK) || isAudioTrack(child))
+                    continue;
+
+                ++midiTrackCount;
+                int ch = -1;
+                if (child.hasProperty(IDs::midiChannel))
+                {
+                    ch = juce::jlimit(0, 15, (int)child.getProperty(IDs::midiChannel));
+                }
+                else
+                {
+                    const int idx = (int)child.getProperty(IDs::index, -1);
+                    if (idx >= 0 && idx < 16 && idx != 9)
+                        ch = idx;
+                }
+                if (ch >= 0 && ch < 16)
+                    used[(size_t)ch] = true;
+            }
+        }
+
+        for (int c : kMelodicChannels)
+        {
+            if (!used[(size_t)c])
+                return c;
+        }
+
+        return kMelodicChannels[midiTrackCount % 15];
+    }
+
     void ProjectState::ensureTrackDefaults(juce::ValueTree& trackNode)
     {
         if (!trackNode.isValid() || !trackNode.hasType(IDs::TRACK))
@@ -334,6 +589,7 @@ namespace Project
         projectTree.removeAllProperties(&undoManager);
         
         projectTree.setProperty(IDs::version, "1.1.0", &undoManager);
+        projectTree.setProperty(IDs::preferLiveMix, false, &undoManager);
         
         // Create Generation Node
         juce::ValueTree genNode(IDs::GENERATION);
@@ -348,6 +604,7 @@ namespace Project
         {
             juce::ValueTree trackNode(IDs::TRACK);
             trackNode.setProperty(IDs::index, i, nullptr);
+            trackNode.setProperty(IDs::midiChannel, i, nullptr);
             ensureTrackDefaults(trackNode);
             mixerNode.addChild(trackNode, -1, &undoManager);
         }
@@ -360,6 +617,10 @@ namespace Project
         // Let's put it at root for easier access, representing the "Arrangement"
         juce::ValueTree notesNode(IDs::NOTES);
         projectTree.addChild(notesNode, -1, &undoManager);
+
+        // Create Expressive MIDI Events Node
+        juce::ValueTree midiEventsNode(IDs::MIDI_EVENTS);
+        projectTree.addChild(midiEventsNode, -1, &undoManager);
         
         // Create FX Chains Node
         juce::ValueTree fxChainsNode(IDs::FX_CHAINS);
@@ -458,7 +719,7 @@ namespace Project
                 }
 
                 undoManager.clearUndoHistory();
-                trackTakesByIndex.clear();
+                loadTakesFromValueTree();
                 currentFile = file;
                 isDirty = false;
                 return true;
@@ -467,8 +728,152 @@ namespace Project
         return false;
     }
 
+    void ProjectState::syncTakesToValueTree()
+    {
+        auto existingTakes = projectTree.getChildWithName(IDs::TAKES);
+        if (trackTakesByIndex.empty())
+        {
+            if (existingTakes.isValid())
+                projectTree.removeChild(existingTakes, nullptr);
+            return;
+        }
+
+        if (existingTakes.isValid())
+            projectTree.removeChild(existingTakes, nullptr);
+
+        juce::ValueTree takesNode(IDs::TAKES);
+        for (const auto& [trackIdx, col] : trackTakesByIndex)
+        {
+            if (col.takes.empty())
+                continue;
+
+            juce::ValueTree takeTrackNode(IDs::TAKE_TRACK);
+            takeTrackNode.setProperty(IDs::trackIndex, trackIdx, nullptr);
+            takeTrackNode.setProperty(IDs::baseName, col.baseTrackName, nullptr);
+            takeTrackNode.setProperty(IDs::displayName, col.displayTrackName, nullptr);
+            takeTrackNode.setProperty(IDs::activeTakeNumber, col.activeTakeNumber, nullptr);
+
+            for (const auto& take : col.takes)
+            {
+                juce::ValueTree takeItemNode(IDs::TAKE_ITEM);
+                takeItemNode.setProperty(IDs::takeNumber, take.takeNumber, nullptr);
+                takeItemNode.setProperty(IDs::takeId, take.takeId, nullptr);
+                takeItemNode.setProperty(IDs::originalTrackName, take.originalTrackName, nullptr);
+                takeItemNode.setProperty(IDs::midiSourceTrackIndex, take.midiSourceTrackIndex, nullptr);
+                takeItemNode.setProperty(IDs::midiChannel, take.midiChannel, nullptr);
+                takeItemNode.setProperty(IDs::midiProgram, take.midiProgram, nullptr);
+                takeItemNode.setProperty(IDs::takeRating, take.rating, nullptr);
+
+                for (const auto& nd : take.notes)
+                {
+                    juce::ValueTree noteNode(IDs::NOTE);
+                    noteNode.setProperty(IDs::noteNumber, nd.noteNumber, nullptr);
+                    noteNode.setProperty(IDs::start, nd.startBeats, nullptr);
+                    noteNode.setProperty(IDs::length, nd.lengthBeats, nullptr);
+                    noteNode.setProperty(IDs::velocity, nd.velocity, nullptr);
+                    takeItemNode.addChild(noteNode, -1, nullptr);
+                }
+
+                takeTrackNode.addChild(takeItemNode, -1, nullptr);
+            }
+
+            takesNode.addChild(takeTrackNode, -1, nullptr);
+        }
+
+        if (takesNode.getNumChildren() > 0)
+            projectTree.addChild(takesNode, -1, nullptr);
+    }
+
+    void ProjectState::loadTakesFromValueTree()
+    {
+        trackTakesByIndex.clear();
+
+        auto takesNode = projectTree.getChildWithName(IDs::TAKES);
+        if (!takesNode.isValid())
+            return;
+
+        for (const auto& takeTrackNode : takesNode)
+        {
+            if (!takeTrackNode.hasType(IDs::TAKE_TRACK))
+                continue;
+
+            const int trackIdx = (int)takeTrackNode.getProperty(IDs::trackIndex, -1);
+            if (trackIdx < 0)
+                continue;
+
+            TrackTakeCollection col;
+            col.baseTrackName = takeTrackNode.getProperty(IDs::baseName).toString();
+            col.displayTrackName = takeTrackNode.getProperty(IDs::displayName).toString();
+            if (col.displayTrackName.isEmpty())
+            {
+                if (auto trackNode = findTrackNode(trackIdx); trackNode.isValid())
+                    col.displayTrackName = trackNode.getProperty(IDs::name).toString();
+                if (col.displayTrackName.isEmpty())
+                    col.displayTrackName = col.baseTrackName;
+            }
+            col.activeTakeNumber = (int)takeTrackNode.getProperty(IDs::activeTakeNumber, 1);
+
+            for (const auto& takeItemNode : takeTrackNode)
+            {
+                if (!takeItemNode.hasType(IDs::TAKE_ITEM))
+                    continue;
+
+                TrackTakeData td;
+                td.takeNumber = juce::jmax(1, (int)takeItemNode.getProperty(IDs::takeNumber, 1));
+                td.takeId = takeItemNode.getProperty(IDs::takeId).toString();
+                if (td.takeId.isEmpty())
+                    td.takeId = "take_" + juce::String(td.takeNumber).paddedLeft('0', 3);
+                td.originalTrackName = takeItemNode.getProperty(IDs::originalTrackName).toString();
+                td.midiSourceTrackIndex = (int)takeItemNode.getProperty(IDs::midiSourceTrackIndex, -1);
+                td.midiChannel = (int)takeItemNode.getProperty(IDs::midiChannel, -1);
+                td.midiProgram = (int)takeItemNode.getProperty(IDs::midiProgram, -1);
+                const int rawRating = (int)takeItemNode.getProperty(IDs::takeRating, 0);
+                td.rating = (rawRating > 0) ? 1 : ((rawRating < 0) ? -1 : 0);
+
+                for (const auto& noteNode : takeItemNode)
+                {
+                    if (!noteNode.hasType(IDs::NOTE))
+                        continue;
+
+                    TakeNoteData nd;
+                    nd.noteNumber = (int)noteNode.getProperty(IDs::noteNumber, 60);
+                    nd.startBeats = (double)noteNode.getProperty(IDs::start, 0.0);
+                    nd.lengthBeats = juce::jmax(0.0, (double)noteNode.getProperty(IDs::length, 0.25));
+                    nd.velocity = (int)noteNode.getProperty(IDs::velocity, 100);
+                    td.notes.push_back(nd);
+                }
+
+                col.takes.push_back(std::move(td));
+            }
+
+            if (col.takes.empty())
+                continue;
+
+            std::stable_sort(col.takes.begin(), col.takes.end(),
+                [](const TrackTakeData& a, const TrackTakeData& b) {
+                    return a.takeNumber < b.takeNumber;
+                });
+
+            bool activeFound = false;
+            for (const auto& tk : col.takes)
+            {
+                if (tk.takeNumber == col.activeTakeNumber)
+                {
+                    activeFound = true;
+                    break;
+                }
+            }
+            if (!activeFound)
+                col.activeTakeNumber = col.takes.front().takeNumber;
+
+            trackTakesByIndex[trackIdx] = std::move(col);
+        }
+    }
+
     bool ProjectState::saveProject(const juce::File& file)
     {
+        syncTakesToValueTree();
+
         if (auto xml = projectTree.createXml())
         {
             if (xml->writeTo(file))
@@ -523,7 +928,7 @@ namespace Project
                 return destFile.getRelativePathFrom(projectDir);
             }
             
-            return absPath; // Copy failed — leave original
+            return absPath; // Copy failed - leave original
         };
         
         // Collect GENERATION midiPath and audioPath
@@ -818,6 +1223,16 @@ namespace Project
         }
     }
 
+    void ProjectState::setPreferLiveMix(bool preferLive)
+    {
+        projectTree.setProperty(IDs::preferLiveMix, preferLive, nullptr);
+    }
+
+    bool ProjectState::getPreferLiveMix() const
+    {
+        return (bool)projectTree.getProperty(IDs::preferLiveMix, false);
+    }
+
     juce::ValueTree ProjectState::getMixerNode()
     {
         return projectTree.getChildWithName(IDs::MIXER);
@@ -971,9 +1386,14 @@ namespace Project
         juce::ValueTree trackNode(IDs::TRACK);
         trackNode.setProperty(IDs::index, nextTrackIndex, nullptr);
         trackNode.setProperty(IDs::trackType, "midi", nullptr);
-        trackNode.setProperty(IDs::name, name.isNotEmpty() ? name : ("Track " + juce::String(nextTrackIndex + 1)), nullptr);
+        const juce::String effectiveName = name.isNotEmpty() ? name : ("Track " + juce::String(nextTrackIndex + 1));
+        trackNode.setProperty(IDs::name, effectiveName, nullptr);
         if (instrumentId.isNotEmpty())
             trackNode.setProperty(IDs::instrumentId, instrumentId, nullptr);
+        const int assignedMidiChannel = isDrumTrackMetadata(effectiveName, instrumentId)
+            ? 9
+            : allocateNextMelodicMidiChannel();
+        trackNode.setProperty(IDs::midiChannel, assignedMidiChannel, nullptr);
         ensureTrackDefaults(trackNode);
 
         undoManager.beginNewTransaction("Add MIDI Track");
@@ -1057,6 +1477,23 @@ namespace Project
                     notesNode.removeChild(i, &undoManager);
                 else if (ch > trackIndex)
                     n.setProperty(IDs::channel, ch - 1, &undoManager);
+            }
+        }
+
+        // Clean up expressive MIDI events belonging to removed MIDI track & shift higher indices
+        auto midiEventsNode = projectTree.getChildWithName(IDs::MIDI_EVENTS);
+        if (midiEventsNode.isValid())
+        {
+            for (int i = midiEventsNode.getNumChildren() - 1; i >= 0; --i)
+            {
+                auto ev = midiEventsNode.getChild(i);
+                if (!ev.hasType(IDs::MIDI_EVENT))
+                    continue;
+                const int ch = (int)ev.getProperty(IDs::channel, 0);
+                if (!removedIsAudio && ch == trackIndex)
+                    midiEventsNode.removeChild(i, &undoManager);
+                else if (ch > trackIndex)
+                    ev.setProperty(IDs::channel, ch - 1, &undoManager);
             }
         }
 
@@ -1407,16 +1844,106 @@ namespace Project
     }
 
     //==============================================================================
+    // Hosted Plugin State Persistence (Slice 10B VST3)
+    void ProjectState::setTrackPluginStateBase64(int trackIndex,
+                                                 const juce::String& base64State,
+                                                 const juce::String& pluginFormat)
+    {
+        if (trackIndex < 0)
+            return;
+
+        auto track = getTrackNode(trackIndex);
+        if (!track.isValid())
+            return;
+
+        const juce::String effectiveFormat = pluginFormat.trim().isNotEmpty()
+            ? pluginFormat.trim()
+            : juce::String("VST3");
+
+        track.setProperty(IDs::pluginStateBase64, base64State, nullptr);
+        track.setProperty(IDs::pluginFormat, effectiveFormat, nullptr);
+    }
+
+    juce::String ProjectState::getTrackPluginStateBase64(int trackIndex) const
+    {
+        auto track = findTrackNode(trackIndex);
+        if (!track.isValid())
+            return {};
+        return track.getProperty(IDs::pluginStateBase64).toString();
+    }
+
+    juce::String ProjectState::getTrackPluginFormat(int trackIndex) const
+    {
+        auto track = findTrackNode(trackIndex);
+        if (!track.isValid())
+            return {};
+        return track.getProperty(IDs::pluginFormat).toString();
+    }
+
+    void ProjectState::clearTrackPluginState(int trackIndex)
+    {
+        auto track = findTrackNode(trackIndex);
+        if (!track.isValid())
+            return;
+        track.removeProperty(IDs::pluginStateBase64, nullptr);
+        track.removeProperty(IDs::pluginFormat, nullptr);
+    }
+
+    //==============================================================================
     // Note Editing
     void ProjectState::clearNotes()
     {
         trackTakesByIndex.clear();
+        if (auto takesNode = projectTree.getChildWithName(IDs::TAKES); takesNode.isValid())
+            projectTree.removeChild(takesNode, nullptr);
+
         auto notesNode = projectTree.getChildWithName(IDs::NOTES);
-        if (notesNode.isValid())
+        auto midiEventsNode = projectTree.getChildWithName(IDs::MIDI_EVENTS);
+        if (notesNode.isValid() || midiEventsNode.isValid())
         {
             undoManager.beginNewTransaction("Clear Notes");
-            notesNode.removeAllChildren(&undoManager);
+            if (notesNode.isValid())
+                notesNode.removeAllChildren(&undoManager);
+            if (midiEventsNode.isValid())
+                midiEventsNode.removeAllChildren(&undoManager);
         }
+    }
+
+    juce::ValueTree ProjectState::getMidiEventsNode()
+    {
+        auto node = projectTree.getChildWithName(IDs::MIDI_EVENTS);
+        if (!node.isValid())
+        {
+            node = juce::ValueTree(IDs::MIDI_EVENTS);
+            projectTree.addChild(node, -1, nullptr);
+        }
+        return node;
+    }
+
+    void ProjectState::clearMidiEvents()
+    {
+        auto node = projectTree.getChildWithName(IDs::MIDI_EVENTS);
+        if (node.isValid())
+            node.removeAllChildren(nullptr);
+    }
+
+    void ProjectState::addMidiEvent(const juce::String& eventType,
+                                    double startBeats,
+                                    int trackIndex,
+                                    int controller,
+                                    int value)
+    {
+        auto midiEventsNode = getMidiEventsNode();
+        if (!midiEventsNode.isValid())
+            return;
+
+        juce::ValueTree ev(IDs::MIDI_EVENT);
+        ev.setProperty(IDs::eventType, eventType, nullptr);
+        ev.setProperty(IDs::start, juce::jmax(0.0, startBeats), nullptr);
+        ev.setProperty(IDs::channel, trackIndex, nullptr);
+        ev.setProperty(IDs::controller, controller, nullptr);
+        ev.setProperty(IDs::value, value, nullptr);
+        midiEventsNode.addChild(ev, -1, nullptr);
     }
 
     void ProjectState::addNote(int noteNum, double startBeats, double lengthBeats, int velocity, int channel)
@@ -2037,6 +2564,7 @@ namespace Project
                 int firstMidiChannel = -1;
                 bool isDrumChannel = false;
                 std::vector<TakeNoteData> notes;
+                std::vector<ExpressiveMidiEventData> expressiveEvents;
             };
 
             struct ImportTrackGroup
@@ -2081,8 +2609,37 @@ namespace Project
                 for (int i = 0; i < seq.getNumEvents(); ++i)
                 {
                     auto* ev = seq.getEventPointer(i);
-                    if (parsed.firstProgram < 0 && ev->message.isProgramChange())
-                        parsed.firstProgram = ev->message.getProgramChangeNumber();
+                    const double evStartBeats = juce::jmax(0.0, ev->message.getTimeStamp() / ticksPerBeat);
+
+                    if (ev->message.isProgramChange())
+                    {
+                        const int prog = juce::jlimit(0, 127, ev->message.getProgramChangeNumber());
+                        if (parsed.firstProgram < 0)
+                        {
+                            parsed.firstProgram = prog;
+                            if (evStartBeats > 1e-6)
+                                parsed.expressiveEvents.push_back({ "programChange", evStartBeats, 0, prog });
+                        }
+                        else
+                        {
+                            parsed.expressiveEvents.push_back({ "programChange", evStartBeats, 0, prog });
+                        }
+                    }
+                    else if (ev->message.isPitchWheel())
+                    {
+                        const int pw = juce::jlimit(0, 16383, ev->message.getPitchWheelValue());
+                        parsed.expressiveEvents.push_back({ "pitchWheel", evStartBeats, 0, pw });
+                    }
+                    else if (ev->message.isController())
+                    {
+                        const int cc = ev->message.getControllerNumber();
+                        if (isExpressiveControllerNumber(cc))
+                        {
+                            const int val = juce::jlimit(0, 127, ev->message.getControllerValue());
+                            parsed.expressiveEvents.push_back({ "cc", evStartBeats, cc, val });
+                        }
+                    }
+
                     if (ev->message.isNoteOn())
                     {
                         if (parsed.firstMidiChannel < 0)
@@ -2090,7 +2647,7 @@ namespace Project
                         if (ev->message.getChannel() == 10)
                             parsed.isDrumChannel = true;
 
-                        double start = ev->message.getTimeStamp() / ticksPerBeat;
+                        double start = evStartBeats;
                         double length = 0.25; // Default
                         if (auto* noteOff = ev->noteOffObject)
                             length = (noteOff->message.getTimeStamp() - ev->message.getTimeStamp()) / ticksPerBeat;
@@ -2141,12 +2698,27 @@ namespace Project
                 }
             }
 
-            // Pass 2: Build clean 1-track-per-instrument MIXER, active NOTES, and take storage
+            // Pass 2: Build clean 1-track-per-instrument MIXER, active NOTES, MIDI_EVENTS, and take storage
             juce::ValueTree newNotes(IDs::NOTES);
+            juce::ValueTree newMidiEvents(IDs::MIDI_EVENTS);
             std::map<int, TrackTakeCollection> newTrackTakesByIndex;
             int totalNotesAdded = 0;
             int displayTrackIndex = 0;
             int collapsedTakeTrackCount = 0;
+
+            auto appendExpressiveEventsForTrack = [&](const std::vector<ExpressiveMidiEventData>& events, int trackIdx)
+            {
+                for (const auto& evData : events)
+                {
+                    juce::ValueTree evNode(IDs::MIDI_EVENT);
+                    evNode.setProperty(IDs::eventType, evData.eventType, nullptr);
+                    evNode.setProperty(IDs::start, evData.startBeats, nullptr);
+                    evNode.setProperty(IDs::channel, trackIdx, nullptr);
+                    evNode.setProperty(IDs::controller, evData.controller, nullptr);
+                    evNode.setProperty(IDs::value, evData.value, nullptr);
+                    newMidiEvents.addChild(evNode, -1, nullptr);
+                }
+            };
 
             for (auto& grp : groups)
             {
@@ -2185,6 +2757,7 @@ namespace Project
                         newNotes.addChild(note, -1, nullptr);
                         totalNotesAdded++;
                     }
+                    appendExpressiveEventsForTrack(src.expressiveEvents, displayTrackIndex);
                 }
                 else
                 {
@@ -2245,6 +2818,7 @@ namespace Project
                         newNotes.addChild(note, -1, nullptr);
                         totalNotesAdded++;
                     }
+                    appendExpressiveEventsForTrack(initialTake->expressiveEvents, displayTrackIndex);
 
                     TrackTakeCollection collection;
                     collection.baseTrackName = grp.baseName;
@@ -2279,10 +2853,12 @@ namespace Project
                 newMixer.addChild(audioTrack, -1, nullptr);
             }
 
-            // Publish new take map BEFORE swapping MIXER/NOTES so ValueTree listeners see updated takes immediately
+            // Publish new take map BEFORE swapping MIXER/NOTES/MIDI_EVENTS so ValueTree listeners see updated takes immediately
             trackTakesByIndex = std::move(newTrackTakesByIndex);
+            if (auto oldTakes = projectTree.getChildWithName(IDs::TAKES); oldTakes.isValid())
+                projectTree.removeChild(oldTakes, nullptr);
 
-            // Atomically swap MIXER first (so tracks are present when NOTES arrives), then NOTES.
+            // Atomically swap MIXER first (so tracks are present when NOTES arrives), then NOTES and MIDI_EVENTS.
             const int mixerIdx = oldMixer.isValid() ? projectTree.indexOf(oldMixer) : -1;
             if (oldMixer.isValid())
                 projectTree.removeChild(oldMixer, nullptr);
@@ -2293,6 +2869,12 @@ namespace Project
             if (oldNotes.isValid())
                 projectTree.removeChild(oldNotes, nullptr);
             projectTree.addChild(newNotes, notesIdx, nullptr);
+
+            auto oldMidiEvents = projectTree.getChildWithName(IDs::MIDI_EVENTS);
+            const int midiEventsIdx = oldMidiEvents.isValid() ? projectTree.indexOf(oldMidiEvents) : -1;
+            if (oldMidiEvents.isValid())
+                projectTree.removeChild(oldMidiEvents, nullptr);
+            projectTree.addChild(newMidiEvents, midiEventsIdx, nullptr);
 
             undoManager.clearUndoHistory();
             isDirty = false;
@@ -2315,6 +2897,8 @@ namespace Project
         midi.setTicksPerQuarterNote(960);
         
         juce::MidiMessageSequence seq;
+        std::vector<StagedMidiEvent> staged;
+        size_t orderCounter = 0;
 
         // Emit native song tempo so Live Mix edits never snap back to 120 BPM
         double exportBpm = 120.0;
@@ -2325,11 +2909,46 @@ namespace Project
                 exportBpm = storedBpm;
         }
         const int microsecondsPerQuarterNote = juce::jmax(1, (int)std::round(60000000.0 / exportBpm));
-        seq.addEvent(juce::MidiMessage::tempoMetaEvent(microsecondsPerQuarterNote), 0.0);
+        staged.push_back({ 0, 0, orderCounter++, juce::MidiMessage::tempoMetaEvent(microsecondsPerQuarterNote) });
 
-        // Map compact project trackIndex -> actual 0-based MIDI channel (e.g. Drums stay on Ch 10 = 9)
-        // and emit initial GM program changes so SF2 presets stay intact across note edits.
-        std::map<int, int> trackToMidiChannel;
+        // Map compact project trackIndex -> actual 0-based MIDI channel (never mapping melodic tracks to GM Drum Ch 9)
+        const std::map<int, int> trackToMidiChannel = buildExportTrackToMidiChannelMap(projectTree);
+
+        auto resolveMidiCh0 = [&](int trackIndex) -> int
+        {
+            if (auto it = trackToMidiChannel.find(trackIndex); it != trackToMidiChannel.end())
+                return it->second;
+            int fallback = juce::jlimit(0, 15, juce::jmax(0, trackIndex));
+            if (fallback == 9)
+                fallback = 10;
+            return fallback;
+        };
+
+        // Gather expressive MIDI events and record any tick-0 program changes to avoid duplicate emission
+        std::map<int, int> tickZeroProgramEventByTrack;
+        auto midiEventsNode = projectTree.getChildWithName(IDs::MIDI_EVENTS);
+        if (midiEventsNode.isValid())
+        {
+            for (const auto& evNode : midiEventsNode)
+            {
+                if (!evNode.hasType(IDs::MIDI_EVENT))
+                    continue;
+                const int trackIndex = (int)evNode.getProperty(IDs::channel, -1);
+                if (trackIndex < 0 || isTrackAudio(trackIndex))
+                    continue;
+
+                const int ch = juce::jlimit(1, 16, resolveMidiCh0(trackIndex) + 1);
+                if (evNode.getProperty(IDs::eventType).toString() == "programChange")
+                {
+                    const int tick = juce::jmax(0, (int)std::round(juce::jmax(0.0, (double)evNode.getProperty(IDs::start, 0.0)) * 960.0));
+                    if (tick == 0)
+                        tickZeroProgramEventByTrack[trackIndex] = juce::jlimit(0, 127, (int)evNode.getProperty(IDs::value, 0));
+                }
+                appendExpressiveEventToStaged(staged, orderCounter, evNode, ch);
+            }
+        }
+
+        // Emit initial GM program changes at tick 0 (priority 2, strictly after Bank Select CC0/CC32 and before notes)
         auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
         if (mixerNode.isValid())
         {
@@ -2340,15 +2959,14 @@ namespace Project
                 const int idx = (int)child.getProperty(IDs::index, -1);
                 if (idx < 0)
                     continue;
-                const int midiCh0 = child.hasProperty(IDs::midiChannel)
-                    ? juce::jlimit(0, 15, (int)child.getProperty(IDs::midiChannel))
-                    : juce::jlimit(0, 15, idx);
-                trackToMidiChannel[idx] = midiCh0;
+                const int midiCh0 = resolveMidiCh0(idx);
 
                 if (child.hasProperty(IDs::midiProgram))
                 {
                     const int prog = juce::jlimit(0, 127, (int)child.getProperty(IDs::midiProgram));
-                    seq.addEvent(juce::MidiMessage::programChange(midiCh0 + 1, prog), 0.0);
+                    auto tzIt = tickZeroProgramEventByTrack.find(idx);
+                    if (tzIt == tickZeroProgramEventByTrack.end() || tzIt->second != prog)
+                        staged.push_back({ 0, 2, orderCounter++, juce::MidiMessage::programChange(midiCh0 + 1, prog) });
                 }
             }
         }
@@ -2364,21 +2982,20 @@ namespace Project
                     double start = note.getProperty(IDs::start);
                     double length = note.getProperty(IDs::length);
                     int vel = note.getProperty(IDs::velocity);
-                    int trackIndex = (int) note.getProperty(IDs::channel);
-                    auto chIt = trackToMidiChannel.find(trackIndex);
-                    const int midiCh0 = (chIt != trackToMidiChannel.end()) ? chIt->second : trackIndex;
+                    int trackIndex = (int)note.getProperty(IDs::channel);
+                    const int midiCh0 = resolveMidiCh0(trackIndex);
                     int ch = juce::jlimit(1, 16, midiCh0 + 1);
                     
-                    int startTicks = (int)(start * 960.0);
-                    int endTicks = (int)((start + length) * 960.0);
+                    int startTicks = juce::jmax(0, (int)std::round(start * 960.0));
+                    int endTicks = juce::jmax(startTicks, (int)std::round((start + length) * 960.0));
                     
-                    seq.addEvent(juce::MidiMessage::noteOn(ch, noteNum, (juce::uint8)vel), startTicks);
-                    seq.addEvent(juce::MidiMessage::noteOff(ch, noteNum), endTicks);
+                    staged.push_back({ startTicks, 5, orderCounter++, juce::MidiMessage::noteOn(ch, noteNum, (juce::uint8)vel) });
+                    staged.push_back({ endTicks, 4, orderCounter++, juce::MidiMessage::noteOff(ch, noteNum) });
                 }
             }
         }
         
-        seq.sort();
+        flushStagedToSequence(staged, seq);
         midi.addTrack(seq);
         
         return midi;
@@ -2424,6 +3041,23 @@ namespace Project
             }
         }
 
+        // Bucket expressive MIDI_EVENTS by track index
+        std::map<int, std::vector<juce::ValueTree>> midiEventsByTrack;
+        auto midiEventsNode = projectTree.getChildWithName(IDs::MIDI_EVENTS);
+        if (midiEventsNode.isValid())
+        {
+            for (const auto& evNode : midiEventsNode)
+            {
+                if (!evNode.hasType(IDs::MIDI_EVENT))
+                    continue;
+                const int trackIndex = (int)evNode.getProperty(IDs::channel, -1);
+                if (trackIndex >= 0)
+                    midiEventsByTrack[trackIndex].push_back(evNode);
+            }
+        }
+
+        const std::map<int, int> trackToMidiChannel = buildExportTrackToMidiChannelMap(projectTree);
+
         // Collect MIDI tracks from MIXER ordered by track index
         std::vector<juce::ValueTree> midiTracks;
         auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
@@ -2440,7 +3074,7 @@ namespace Project
                 return (int)a.getProperty(IDs::index, 0) < (int)b.getProperty(IDs::index, 0);
             });
 
-        // Emit ONE clean named MIDI track per instrument (active comped notes only, never _Take_N duplicates)
+        // Emit ONE clean named MIDI track per instrument (active comped notes + expressive MIDI events)
         for (const auto& trackNode : midiTracks)
         {
             const int idx = (int)trackNode.getProperty(IDs::index, -1);
@@ -2451,9 +3085,10 @@ namespace Project
             if (notesIt == notesByTrack.end() || notesIt->second.empty())
                 continue;
 
-            const int midiCh0 = trackNode.hasProperty(IDs::midiChannel)
-                ? juce::jlimit(0, 15, (int)trackNode.getProperty(IDs::midiChannel))
-                : juce::jlimit(0, 15, idx);
+            auto chIt = trackToMidiChannel.find(idx);
+            int midiCh0 = (chIt != trackToMidiChannel.end()) ? chIt->second : juce::jlimit(0, 15, idx);
+            if (midiCh0 == 9 && !isDrumTrackNodeForExport(trackNode))
+                midiCh0 = 10;
             const int ch = juce::jlimit(1, 16, midiCh0 + 1);
 
             juce::String cleanName = trackNode.getProperty(IDs::name).toString().trim();
@@ -2464,23 +3099,42 @@ namespace Project
             if (cleanName.isEmpty())
                 cleanName = "Track " + juce::String(idx + 1);
 
-            juce::MidiMessageSequence trackSeq;
-            trackSeq.addEvent(juce::MidiMessage::textMetaEvent(3, cleanName), 0.0);
+            std::vector<StagedMidiEvent> staged;
+            size_t orderCounter = 0;
+            staged.push_back({ 0, 0, orderCounter++, juce::MidiMessage::textMetaEvent(3, cleanName) });
+
+            int tickZeroProgramEvent = -1;
+            if (auto evIt = midiEventsByTrack.find(idx); evIt != midiEventsByTrack.end())
+            {
+                for (const auto& evNode : evIt->second)
+                {
+                    if (evNode.getProperty(IDs::eventType).toString() == "programChange")
+                    {
+                        const int tick = juce::jmax(0, (int)std::round(juce::jmax(0.0, (double)evNode.getProperty(IDs::start, 0.0)) * 960.0));
+                        if (tick == 0)
+                            tickZeroProgramEvent = juce::jlimit(0, 127, (int)evNode.getProperty(IDs::value, 0));
+                    }
+                    appendExpressiveEventToStaged(staged, orderCounter, evNode, ch);
+                }
+            }
+
             if (trackNode.hasProperty(IDs::midiProgram))
             {
                 const int prog = juce::jlimit(0, 127, (int)trackNode.getProperty(IDs::midiProgram));
-                trackSeq.addEvent(juce::MidiMessage::programChange(ch, prog), 0.0);
+                if (tickZeroProgramEvent != prog)
+                    staged.push_back({ 0, 2, orderCounter++, juce::MidiMessage::programChange(ch, prog) });
             }
 
             for (const auto& nd : notesIt->second)
             {
-                const int startTicks = (int)(nd.startBeats * 960.0);
-                const int endTicks = (int)((nd.startBeats + nd.lengthBeats) * 960.0);
-                trackSeq.addEvent(juce::MidiMessage::noteOn(ch, nd.noteNumber, (juce::uint8)nd.velocity), startTicks);
-                trackSeq.addEvent(juce::MidiMessage::noteOff(ch, nd.noteNumber), endTicks);
+                const int startTicks = juce::jmax(0, (int)std::round(nd.startBeats * 960.0));
+                const int endTicks = juce::jmax(startTicks, (int)std::round((nd.startBeats + nd.lengthBeats) * 960.0));
+                staged.push_back({ startTicks, 5, orderCounter++, juce::MidiMessage::noteOn(ch, nd.noteNumber, (juce::uint8)nd.velocity) });
+                staged.push_back({ endTicks, 4, orderCounter++, juce::MidiMessage::noteOff(ch, nd.noteNumber) });
             }
 
-            trackSeq.sort();
+            juce::MidiMessageSequence trackSeq;
+            flushStagedToSequence(staged, trackSeq);
             midi.addTrack(trackSeq);
         }
 

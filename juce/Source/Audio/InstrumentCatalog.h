@@ -75,6 +75,16 @@ struct CatalogClassification
 };
 
 //==============================================================================
+struct Vst3PluginRecord
+{
+    juce::String id;
+    juce::String displayName;
+    juce::String manufacturer;
+    juce::String category;
+    juce::String fileOrIdentifier;
+};
+
+//==============================================================================
 class InstrumentCatalog
 {
 public:
@@ -141,6 +151,18 @@ public:
     int refreshChangedSourcesOnly();
 
     //==========================================================================
+    // Native VST3 Plugin Integration
+    //==========================================================================
+
+    /**
+        Replaces stale sourceType == "vst3" entries with the freshly scanned
+        VST3 instrument list while preserving all user_overrides (Favorite,
+        Pin-to-Role, Re-Tag) on matching IDs.
+        Returns the number of VST3 instruments stored in the catalog.
+    */
+    int upsertVst3Plugins(const std::vector<Vst3PluginRecord>& plugins);
+
+    //==========================================================================
     // Persistent User Overrides
     //==========================================================================
 
@@ -160,12 +182,15 @@ public:
     // Query & Role-Aware Default Routing
     //==========================================================================
 
-    /** Searches items by query text and optional family filter ("", "All", "Analog", or family). */
+    /** Searches items by query text and optional family filter ("", "All", "Analog", "VST3", or family). */
     std::vector<CatalogItem> search(const juce::String& query,
                                     const juce::String& familyFilter = {}) const;
 
-    /** Returns all items matching a family ("All", "Analog", or canonical family name). */
+    /** Returns all items matching a family ("All", "Analog", "VST3", or canonical family name). */
     std::vector<CatalogItem> getItemsByFamily(const juce::String& family) const;
+
+    /** Returns all catalog items with sourceType == "vst3". */
+    std::vector<CatalogItem> getVst3Instruments() const;
 
     /** Finds an item by exact ID, or nullptr if not present. */
     const CatalogItem* findById(const juce::String& id) const;
@@ -219,6 +244,7 @@ private:
     static bool copyDirectoryRecursive(const juce::File& srcDir, const juce::File& dstDir, int depth = 0);
     static juce::String cleanDisplayNameFromRaw(const juce::String& rawName);
     static juce::String normalizeFamilyName(const juce::String& family);
+    static CatalogClassification classifyVst3Plugin(const Vst3PluginRecord& plugin);
 
     std::vector<CatalogSource> sources;
     std::vector<CatalogItem> items;

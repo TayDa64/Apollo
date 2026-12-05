@@ -355,6 +355,7 @@ void ExpansionInstrumentList::applyFilter()
 
     const bool filterAll = familyFilter.isEmpty() || familyFilter.equalsIgnoreCase("All");
     const bool filterAnalog = familyFilter.equalsIgnoreCase("Analog");
+    const bool filterVst3 = familyFilter.equalsIgnoreCase("VST3");
     const juce::String familyLower = familyFilter.toLowerCase();
     const juce::String filterLower = filterText.trim().toLowerCase();
 
@@ -363,6 +364,11 @@ void ExpansionInstrumentList::applyFilter()
         if (filterAnalog)
         {
             if (inst.sourceType != "apollo_analog" && !inst.expansion.equalsIgnoreCase("Apollo Analog"))
+                continue;
+        }
+        else if (filterVst3)
+        {
+            if (inst.sourceType != "vst3" && !inst.id.startsWithIgnoreCase("vst3:"))
                 continue;
         }
         else if (!filterAll)
@@ -434,6 +440,8 @@ void ExpansionInstrumentList::paintCell(juce::Graphics& g, int rowNumber, int co
         textColour = AppColours::mpcAmber;
     else if (columnId == 3 && inst.sourceType == "apollo_analog")
         textColour = AppColours::mpcAccent;
+    else if (columnId == 3 && inst.sourceType == "vst3")
+        textColour = AppColours::primaryLight;
 
     g.setColour(textColour);
     g.setFont(juce::Font(12.0f));
@@ -705,6 +713,12 @@ ExpansionBrowserPanel::ExpansionBrowserPanel()
     scanButton.onClick = [this] { onScanClicked(); };
     addAndMakeVisible(scanButton);
 
+    scanVst3Button.setColour(juce::TextButton::buttonColourId, AppColours::mpcAccent.withAlpha(0.28f));
+    scanVst3Button.setColour(juce::TextButton::textColourOffId, AppColours::mpcAccentStrong);
+    scanVst3Button.setTooltip("Scan installed native VST3 instrument plugins (crash-safe background scan)");
+    scanVst3Button.onClick = [this] { onScanVst3Clicked(); };
+    addAndMakeVisible(scanVst3Button);
+
     refreshButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     refreshButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     refreshButton.onClick = [this] { onRefreshClicked(); };
@@ -824,21 +838,23 @@ void ExpansionBrowserPanel::resized()
 
     bounds = bounds.reduced(12, 8);
 
-    // Toolbar row 1: Import, Scan, Refresh, Copy into Apollo Library toggle, Search box
+    // Toolbar row 1: Import, Scan Folder, Scan VST3, Refresh, Copy into Apollo Library toggle, Search box
     auto toolbar = bounds.removeFromTop(30);
-    importButton.setBounds(toolbar.removeFromLeft(142));
+    importButton.setBounds(toolbar.removeFromLeft(130));
     toolbar.removeFromLeft(6);
-    scanButton.setBounds(toolbar.removeFromLeft(110));
+    scanButton.setBounds(toolbar.removeFromLeft(100));
     toolbar.removeFromLeft(6);
-    refreshButton.setBounds(toolbar.removeFromLeft(74));
-    toolbar.removeFromLeft(10);
+    scanVst3Button.setBounds(toolbar.removeFromLeft(88));
+    toolbar.removeFromLeft(6);
+    refreshButton.setBounds(toolbar.removeFromLeft(68));
+    toolbar.removeFromLeft(8);
 
-    const int searchWidth = juce::jlimit(180, 260, toolbar.getWidth() / 3);
+    const int searchWidth = juce::jlimit(160, 240, toolbar.getWidth() / 3);
     auto searchArea = toolbar.removeFromRight(searchWidth);
     searchBox.setBounds(searchArea.withTrimmedLeft(52));
 
     toolbar.removeFromRight(8);
-    copyIntoLibraryToggle.setBounds(toolbar.removeFromLeft(juce::jmin(195, toolbar.getWidth())));
+    copyIntoLibraryToggle.setBounds(toolbar.removeFromLeft(juce::jmin(185, juce::jmax(0, toolbar.getWidth()))));
 
     bounds.removeFromTop(6);
 
@@ -856,7 +872,7 @@ void ExpansionBrowserPanel::resized()
     if (pillCount > 0)
     {
         const int gap = 4;
-        const int pillWidth = juce::jlimit(44, 72, (filterRow.getWidth() - gap * (pillCount - 1)) / pillCount);
+        const int pillWidth = juce::jlimit(38, 68, (filterRow.getWidth() - gap * (pillCount - 1)) / pillCount);
         for (int i = 0; i < pillCount; ++i)
         {
             familyFilterButtons[i]->setBounds(filterRow.removeFromLeft(pillWidth));
@@ -905,10 +921,15 @@ void ExpansionBrowserPanel::refreshFromCatalog()
     const auto& allItems = catalog->getAllItems();
     const auto& allSources = catalog->getSources();
 
-    // Count items per pack name
+    // Count items per pack name and track packs originating from VST3 plugins
     std::map<juce::String, int> packCounts;
+    std::map<juce::String, int> packVst3Counts;
     for (const auto& item : allItems)
+    {
         packCounts[item.packName]++;
+        if (item.sourceType == "vst3")
+            packVst3Counts[item.packName]++;
+    }
 
     // Build pack cards: All Packs -> Apollo Analog -> Imported Packs
     juce::Array<ExpansionInfo> packCards;
@@ -961,7 +982,8 @@ void ExpansionBrowserPanel::refreshFromCatalog()
         extraCard.id = juce::String(kPackIdPrefix) + packName;
         extraCard.name = packName;
         extraCard.instrumentCount = count;
-        extraCard.targetGenres.add("Indexed Pack");
+        const bool isVst3Pack = (packVst3Counts[packName] == count && count > 0);
+        extraCard.targetGenres.add(isVst3Pack ? "Native VST3" : "Indexed Pack");
         extraCard.enabled = true;
         packCards.add(extraCard);
     }
@@ -1023,12 +1045,38 @@ void ExpansionBrowserPanel::setActiveFamilyFilter(const juce::String& family)
 
     if (catalog != nullptr)
     {
+        if ((activeFamilyFilter.equalsIgnoreCase("VST3")
+                && selectedCatalogPackFilter == juce::String(kPackIdPrefix) + "Apollo Analog")
+            || (activeFamilyFilter.equalsIgnoreCase("Analog")
+                && selectedCatalogPackFilter.isNotEmpty()
+                && selectedCatalogPackFilter != kAllPacksId
+                && selectedCatalogPackFilter != juce::String(kPackIdPrefix) + "Apollo Analog"))
+        {
+            selectedCatalogPackFilter = kAllPacksId;
+            expansionList.selectExpansionById(kAllPacksId);
+        }
         populateCatalogInstrumentsForSelection();
     }
     else
     {
         instrumentList.setFamilyFilter(activeFamilyFilter);
     }
+}
+
+void ExpansionBrowserPanel::setVst3ScanStatus(const juce::String& statusText, bool isScanning)
+{
+    vst3Scanning = isScanning;
+    scanVst3Button.setEnabled(!isScanning);
+    scanVst3Button.setButtonText(isScanning ? "Scanning..." : "Scan VST3");
+
+    if (statusText.isNotEmpty())
+    {
+        statusLabel.setText(statusText, juce::dontSendNotification);
+        statusLabel.setTooltip(statusText);
+    }
+    statusLabel.setColour(juce::Label::textColourId,
+                          isScanning ? AppColours::mpcAccentStrong : AppColours::textSecondary);
+    statusLabel.repaint();
 }
 
 void ExpansionBrowserPanel::setSearchQuery(const juce::String& query)
@@ -1526,6 +1574,15 @@ void ExpansionBrowserPanel::onScanClicked()
                                          folder.getFullPathName());
             }
         });
+}
+
+void ExpansionBrowserPanel::onScanVst3Clicked()
+{
+    if (vst3Scanning)
+        return;
+
+    setVst3ScanStatus("Scanning VST3 plugins...", true);
+    listeners.call(&ExpansionBrowserPanel::Listener::scanVst3PluginsRequested);
 }
 
 void ExpansionBrowserPanel::onRefreshClicked()

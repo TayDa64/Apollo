@@ -128,27 +128,37 @@ juce::String fnv1aHex8(const juce::String& text)
     return juce::String::toHexString(static_cast<int>(hash)).paddedLeft('0', 8).substring(0, 8).toLowerCase();
 }
 
+juce::String normalizeRoleToken(const juce::String& text)
+{
+    return text.trim().toLowerCase()
+        .replaceCharacter(' ', '_')
+        .replaceCharacter('-', '_');
+}
+
 bool matchesRoleOrFamily(const juce::String& candidate,
                          const juce::String& requestedLower,
                          const juce::String& derivedRole,
                          const juce::String& derivedFamily)
 {
-    const juce::String cand = candidate.trim().toLowerCase();
+    const juce::String cand = normalizeRoleToken(candidate);
     if (cand.isEmpty())
         return false;
 
-    if (cand == requestedLower)
+    const juce::String reqNorm = normalizeRoleToken(requestedLower);
+    const juce::String roleNorm = normalizeRoleToken(derivedRole);
+    const juce::String famNorm = normalizeRoleToken(derivedFamily);
+
+    if (cand == reqNorm)
         return true;
-    if (derivedRole.isNotEmpty() && cand == derivedRole.toLowerCase())
+    if (roleNorm.isNotEmpty() && cand == roleNorm)
         return true;
-    if (derivedFamily.isNotEmpty() && cand == derivedFamily.toLowerCase())
+    if (famNorm.isNotEmpty() && cand == famNorm)
         return true;
 
     // Handle plural/singular role aliases (e.g. "leads" vs "lead", "pads" vs "pad")
-    if (derivedFamily.isNotEmpty())
+    if (famNorm.isNotEmpty())
     {
-        const juce::String famLower = derivedFamily.toLowerCase();
-        if (cand == famLower + "s" || famLower == cand + "s")
+        if (cand == famNorm + "s" || famNorm == cand + "s")
             return true;
     }
 
@@ -560,6 +570,170 @@ CatalogClassification InstrumentCatalog::classifyAsset(const juce::File& assetPa
     return out;
 }
 
+CatalogClassification InstrumentCatalog::classifyVst3Plugin(const Vst3PluginRecord& plugin)
+{
+    CatalogClassification out;
+    out.displayName = plugin.displayName.trim();
+    if (out.displayName.isEmpty())
+        out.displayName = plugin.id.fromFirstOccurrenceOf(":", false, false).trim();
+    if (out.displayName.isEmpty())
+        out.displayName = "VST3 Instrument";
+
+    const juce::StringArray nameTokens = tokenizeLower(out.displayName);
+    const juce::StringArray catTokens = tokenizeLower(plugin.category);
+    const juce::StringArray mfgTokens = tokenizeLower(plugin.manufacturer);
+
+    juce::StringArray allTokens;
+    for (const auto& t : nameTokens) allTokens.add(t);
+    for (const auto& t : catTokens) allTokens.add(t);
+
+    addUniqueTag(out.tags, "vst3");
+
+    // 1. Drums / Percussion
+    if (hasAnyToken(allTokens, { "drum", "drums", "drumkit", "kit", "kits", "drummer", "perc", "percussion",
+                                 "kick", "snare", "beat", "battery", "ezdrummer", "superior", "addictive",
+                                 "powerdrumkit", "mtpower", "xo", "atlas" })
+        || hasAnySubstringToken(allTokens, { "drum", "perc" }))
+    {
+        out.family = "Drums";
+        out.canonicalRole = "drum_kit";
+        addUniqueTag(out.tags, "drums");
+        addUniqueTag(out.tags, out.canonicalRole);
+        return out;
+    }
+
+    // 2. Bass
+    if (hasAnyToken(allTokens, { "bass", "sub", "808", "trilian", "sublab", "303", "tb303", "sh101", "moog", "reese" })
+        || hasAnySubstringToken(allTokens, { "bass", "808", "sublab" }))
+    {
+        out.family = "Bass";
+        if (hasAnyToken(allTokens, { "808", "sublab" }) || hasAnySubstringToken(allTokens, { "808" }))
+            out.canonicalRole = "808_bass";
+        else if (hasAnyToken(allTokens, { "moog", "minimoog" }))
+            out.canonicalRole = "moog_bass";
+        else if (hasAnyToken(allTokens, { "acoustic", "upright", "electric", "modo" }))
+            out.canonicalRole = "bass";
+        else
+            out.canonicalRole = "synth_bass";
+
+        addUniqueTag(out.tags, "bass");
+        addUniqueTag(out.tags, out.canonicalRole);
+        return out;
+    }
+
+    // 3. Keys (Piano, EP, Organ, Clav, Keyscape, Pianoteq, Dexed)
+    if (hasAnyToken(allTokens, { "keys", "key", "keyscape", "piano", "pianoteq", "rhodes", "wurli", "wurlitzer",
+                                 "ep", "epiano", "organ", "b3", "hammond", "clav", "clavinet", "harpsichord",
+                                 "celesta", "ivory", "dx7", "dexed", "lounge", "stage73", "addictivekeys" })
+        || hasAnySubstringToken(allTokens, { "piano", "keyscape", "rhodes", "wurli", "organ", "clav" }))
+    {
+        out.family = "Keys";
+        if (hasAnyToken(allTokens, { "rhodes", "ep", "epiano", "lounge", "stage73" }))
+            out.canonicalRole = "rhodes";
+        else if (hasAnyToken(allTokens, { "organ", "b3", "hammond" }))
+            out.canonicalRole = "organ";
+        else if (hasAnyToken(allTokens, { "clav", "clavinet" }))
+            out.canonicalRole = "clavinet";
+        else if (hasAnyToken(allTokens, { "piano", "pianoteq", "ivory" }) || hasAnySubstringToken(allTokens, { "piano" }))
+            out.canonicalRole = "piano";
+        else
+            out.canonicalRole = "keys";
+
+        addUniqueTag(out.tags, "keys");
+        addUniqueTag(out.tags, out.canonicalRole);
+        return out;
+    }
+
+    // 4. Pad / Atmosphere / Choir
+    if (hasAnyToken(allTokens, { "pad", "pads", "atmos", "atmosphere", "ambient", "drone", "texture", "choir", "omnisphere" })
+        || hasAnySubstringToken(allTokens, { "atmos", "ambient" }))
+    {
+        out.family = "Pad";
+        out.canonicalRole = "warm_pad";
+        addUniqueTag(out.tags, "pad");
+        addUniqueTag(out.tags, out.canonicalRole);
+        return out;
+    }
+
+    // 5. Strings / Orchestral
+    if (hasAnyToken(allTokens, { "string", "strings", "violin", "viola", "cello", "orch", "orchestra", "orchestral",
+                                 "symphony", "ensemble", "bbc", "harp" })
+        || hasAnySubstringToken(allTokens, { "string", "orch" }))
+    {
+        out.family = "Strings";
+        out.canonicalRole = "strings";
+        addUniqueTag(out.tags, "strings");
+        return out;
+    }
+
+    // 6. Brass / Horns / Woodwinds
+    if (hasAnyToken(allTokens, { "brass", "horn", "horns", "trumpet", "sax", "saxophone", "trombone", "tuba", "woodwind" })
+        || hasAnySubstringToken(allTokens, { "brass", "trumpet", "sax" }))
+    {
+        out.family = "Brass";
+        if (hasAnyToken(allTokens, { "sax", "saxophone" }))
+            out.canonicalRole = "sax";
+        else if (hasAnyToken(allTokens, { "trumpet" }))
+            out.canonicalRole = "trumpet";
+        else
+            out.canonicalRole = "brass_stabs";
+
+        addUniqueTag(out.tags, "brass");
+        addUniqueTag(out.tags, out.canonicalRole);
+        return out;
+    }
+
+    // 7. Guitar / Plucked
+    if (hasAnyToken(allTokens, { "guitar", "guitars", "gtr", "strat", "tele", "nylon", "banjo", "mandolin", "ukulele", "sitar", "pluck" })
+        || hasAnySubstringToken(allTokens, { "guitar" }))
+    {
+        out.family = "Guitar";
+        out.canonicalRole = "guitar";
+        addUniqueTag(out.tags, "guitar");
+        return out;
+    }
+
+    // 8. FX / Vocals
+    if (hasAnyToken(allTokens, { "fx", "sfx", "riser", "noise", "vox", "vocal", "vocals", "vocoder", "talkbox" }))
+    {
+        out.family = "FX";
+        out.canonicalRole = hasAnyToken(allTokens, { "vox", "vocal", "vocals", "vocoder", "talkbox" }) ? "vocal" : "fx";
+        addUniqueTag(out.tags, "fx");
+        return out;
+    }
+
+    // 9. Multi-instrument / Sampler (Spitfire LABS, Kontakt, DecentSampler, Sforzando, UVI, Halion)
+    if (hasAnyToken(allTokens, { "labs", "kontakt", "sampler", "decentsampler", "sforzando", "halion", "uvi", "workstation" })
+        || hasAnyToken(mfgTokens, { "spitfire" }))
+    {
+        out.family = "Keys";
+        out.canonicalRole = "keys";
+        addUniqueTag(out.tags, "sampler");
+        addUniqueTag(out.tags, "keys");
+        return out;
+    }
+
+    // 10. Synth / Lead (Vital, Serum, OB-Xd, Diva, Surge, Pigments, Massive, Sylenth, Prophet, Juno, generic Synth)
+    if (hasAnyToken(allTokens, { "synth", "synths", "synthesizer", "lead", "leads", "vital", "serum", "obxd", "ob",
+                                 "diva", "surge", "pigments", "massive", "sylenth", "sylenth1", "prophet", "juno",
+                                 "jupiter", "wavetable", "analog", "poly", "mono", "fm", "modular", "arp", "zebra",
+                                 "hive", "repro", "helm", "tyrell", "odin", "odin2", "cardinal", "vcv" })
+        || hasAnySubstringToken(allTokens, { "synth", "obxd", "ob-xd" }))
+    {
+        out.family = "Lead";
+        out.canonicalRole = "synth_lead";
+        addUniqueTag(out.tags, "synth");
+        addUniqueTag(out.tags, "lead");
+        return out;
+    }
+
+    // Generic VST3 Instrument fallback: map cleanly to Lead (synth_lead) so VST3 synths remain browsable
+    out.family = "Lead";
+    out.canonicalRole = "synth_lead";
+    addUniqueTag(out.tags, "synth");
+    return out;
+}
+
 //==============================================================================
 // Persistence (catalog.v1 JSON)
 //==============================================================================
@@ -837,6 +1011,74 @@ int InstrumentCatalog::refreshChangedSourcesOnly()
     return refreshedSources;
 }
 
+//==============================================================================
+// Native VST3 Plugin Integration
+//==============================================================================
+
+int InstrumentCatalog::upsertVst3Plugins(const std::vector<Vst3PluginRecord>& plugins)
+{
+    // Remove stale sourceType == "vst3" entries while keeping userOverrides intact
+    items.erase(
+        std::remove_if(items.begin(), items.end(),
+                       [](const CatalogItem& existing)
+                       {
+                           return existing.sourceType == "vst3";
+                       }),
+        items.end());
+
+    std::vector<juce::String> seenIdsLower;
+    seenIdsLower.reserve(plugins.size());
+
+    int addedCount = 0;
+    for (const auto& rec : plugins)
+    {
+        juce::String pluginId = rec.id.trim();
+        if (pluginId.isEmpty())
+        {
+            const juce::String slug = sanitizeSlug(rec.displayName).substring(0, 32);
+            const juce::String hash = fnv1aHex8(rec.displayName + ":" + rec.manufacturer + ":" + rec.fileOrIdentifier);
+            pluginId = "vst3:" + (slug.isNotEmpty() ? (slug + "_") : juce::String()) + hash;
+        }
+        else if (!pluginId.startsWithIgnoreCase("vst3:"))
+        {
+            pluginId = "vst3:" + pluginId;
+        }
+
+        const juce::String lowerId = pluginId.toLowerCase();
+        if (std::find(seenIdsLower.begin(), seenIdsLower.end(), lowerId) != seenIdsLower.end())
+            continue;
+        seenIdsLower.push_back(lowerId);
+
+        const CatalogClassification cls = classifyVst3Plugin(rec);
+
+        CatalogItem item;
+        item.id = pluginId;
+        item.displayName = cls.displayName;
+        item.family = normalizeFamilyName(cls.family);
+        item.canonicalRole = cls.canonicalRole;
+        item.packName = rec.manufacturer.trim().isNotEmpty()
+            ? rec.manufacturer.trim()
+            : juce::String("VST3 Plugins");
+        item.sourceType = "vst3";
+        item.path = rec.fileOrIdentifier.trim().replaceCharacter('\\', '/');
+        item.tags = cls.tags;
+        addUniqueTag(item.tags, "vst3");
+        item.favorite = false;
+        item.pinnedRole = "";
+        item.userEdited = false;
+
+        items.push_back(std::move(item));
+        ++addedCount;
+    }
+
+    updatedAt = currentUnixTimeSeconds();
+    ensureBuiltInPresetsSeeded();
+    applyAllUserOverrides();
+    rebuildIndex();
+
+    return addedCount;
+}
+
 int InstrumentCatalog::indexSourceRootInPlace(const juce::File& effectiveRoot,
                                               const juce::String& packName,
                                               bool copiedToLibrary)
@@ -984,13 +1226,13 @@ int InstrumentCatalog::indexSourceRootInPlace(const juce::File& effectiveRoot,
         sources.push_back(std::move(src));
     }
 
-    // Remove previous items originating under this rootPath (never remove built-in apollo_analog presets)
+    // Remove previous items originating under this rootPath (never remove built-in apollo_analog or vst3 plugins)
     const juce::String rootPrefix = rootKey + "/";
     items.erase(
         std::remove_if(items.begin(), items.end(),
                        [&](const CatalogItem& existing)
                        {
-                           if (existing.sourceType == "apollo_analog")
+                           if (existing.sourceType == "apollo_analog" || existing.sourceType == "vst3")
                                return false;
                            const juce::String itemKey = normalizePathKey(existing.path);
                            return itemKey == rootKey || itemKey.startsWith(rootPrefix);
@@ -1085,13 +1327,23 @@ std::vector<CatalogItem> InstrumentCatalog::getItemsByFamily(const juce::String&
     return search({}, family);
 }
 
+std::vector<CatalogItem> InstrumentCatalog::getVst3Instruments() const
+{
+    return search({}, "VST3");
+}
+
 std::vector<CatalogItem> InstrumentCatalog::search(const juce::String& query,
                                                    const juce::String& familyFilter) const
 {
     const juce::String famTrim = familyFilter.trim();
     const bool filterAll = famTrim.isEmpty() || famTrim.equalsIgnoreCase("All");
     const bool filterAnalog = famTrim.equalsIgnoreCase("Analog") || famTrim.equalsIgnoreCase("Apollo Analog");
-    const juce::String famNorm = (!filterAll && !filterAnalog) ? normalizeFamilyName(famTrim) : juce::String();
+    const bool filterVst3 = famTrim.equalsIgnoreCase("VST3")
+        || famTrim.equalsIgnoreCase("VST3 Plugins")
+        || famTrim.equalsIgnoreCase("Plugins");
+    const juce::String famNorm = (!filterAll && !filterAnalog && !filterVst3)
+        ? normalizeFamilyName(famTrim)
+        : juce::String();
 
     const juce::StringArray queryTokens = tokenizeLower(query);
 
@@ -1103,6 +1355,11 @@ std::vector<CatalogItem> InstrumentCatalog::search(const juce::String& query,
         if (filterAnalog)
         {
             if (item.sourceType != "apollo_analog")
+                continue;
+        }
+        else if (filterVst3)
+        {
+            if (item.sourceType != "vst3")
                 continue;
         }
         else if (!filterAll)
@@ -1254,6 +1511,7 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
 
     // -------------------------------------------------------------------------
     // Priority 1: User-pinned item matching requested role or family
+    //             (honors User-Pinned VST3, Apollo Analog, or Expansion items)
     // -------------------------------------------------------------------------
     for (const auto& item : items)
     {
@@ -1262,6 +1520,34 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
 
         if (matchesRoleOrFamily(item.pinnedRole, reqLower, targetRole, targetFamily))
             return item.id;
+    }
+
+    // Secondary Priority 1 pass: generic family/synth requests (e.g. "Bass", "Synth Bass",
+    // "Lead", "Drums") honor a pinned role belonging to that same family (e.g. "synth_bass").
+    if (targetFamily.isNotEmpty() && targetFamily != "Unknown")
+    {
+        const juce::String reqNorm = normalizeRoleToken(reqLower);
+        const juce::String famNorm = normalizeRoleToken(targetFamily);
+        const bool isGenericFamilyReq = (reqNorm == famNorm)
+            || (reqNorm == famNorm + "s")
+            || (famNorm == reqNorm + "s")
+            || (reqNorm == "synth_" + famNorm);
+
+        if (isGenericFamilyReq)
+        {
+            for (const auto& item : items)
+            {
+                if (item.pinnedRole.isEmpty())
+                    continue;
+                const juce::String pinNorm = normalizeRoleToken(item.pinnedRole);
+                const bool pinMatchesFam = pinNorm.endsWith("_" + famNorm)
+                    || pinNorm.startsWith(famNorm + "_")
+                    || (famNorm == "drums" && (pinNorm == "drum_kit" || pinNorm == "drum"))
+                    || (famNorm == "keys" && (pinNorm == "piano" || pinNorm == "rhodes" || pinNorm == "clavinet"));
+                if (pinMatchesFam)
+                    return item.id;
+            }
+        }
     }
 
     // Helper to pick best indexed Expansion / SFZ / sample item in a family

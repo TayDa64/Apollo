@@ -302,6 +302,7 @@ class MusicGenJSONRPCServer:
             "catalog/search": self._handle_catalog_search,
             "catalog/retag": self._handle_catalog_retag,
             "catalog/resolve_role": self._handle_catalog_resolve_role,
+            "catalog/register_vst3": self._handle_catalog_register_vst3,
         }
 
         # Slice 5A/5B/6/7 additive JSON-RPC methods forwarded to AgentBridgeRegistry.handle_jsonrpc
@@ -1633,9 +1634,9 @@ class MusicGenJSONRPCServer:
 
         Params:
             query (str): Optional search query.
-            family (str): Optional canonical family filter (or ``"Analog"``).
+            family (str): Optional canonical family filter (or ``"Analog"`` / ``"VST3"``).
             role (str): Optional canonical role filter.
-            source_type (str): Optional source type filter.
+            source_type (str): Optional source type filter (e.g. ``"vst3"``, ``"apollo_analog"``).
             favorites_only (bool): Optional favorites-only flag.
             limit (int): Maximum results (default 100).
         """
@@ -1741,6 +1742,35 @@ class MusicGenJSONRPCServer:
             "track_name": track_name,
             "resolved": resolved.to_dict() if resolved is not None else None,
             "fallback": "gm_sf2" if resolved is None else None,
+        }
+
+    def _handle_catalog_register_vst3(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Register/sync scanned VST3 instrument plugins into ``catalog.v1``.
+
+        Params:
+            plugins (list[dict]): Required list of scanned VST3 plugin descriptors,
+                each with ``{id, display_name, manufacturer, category, file_or_identifier}``.
+        """
+        plugins = params.get("plugins")
+        if not isinstance(plugins, list):
+            raise TypeError(
+                "Missing or invalid required param: plugins (must be a list of plugin dicts)"
+            )
+        for idx, entry in enumerate(plugins):
+            if not isinstance(entry, dict):
+                raise TypeError(
+                    f"Invalid param: plugins[{idx}] must be an object/dict"
+                )
+
+        catalog = self._get_instrument_catalog()
+        vst3_count = catalog.upsert_vst3_plugins(plugins)
+        catalog.save()
+        vst3_items = [it.to_dict() for it in catalog.get_vst3_instruments()]
+        return {
+            "ok": True,
+            "vst3_count": vst3_count,
+            "total_items": len(catalog.items),
+            "items": vst3_items,
         }
 
     # ------------------------------------------------------------------
