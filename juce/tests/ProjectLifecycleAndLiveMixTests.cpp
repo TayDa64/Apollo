@@ -3687,6 +3687,391 @@ void testSlice13LiveMixPerTrackBusAndMasterFxParity()
               << ", reloadCorr=" << reloadCorr
               << ", reloadDeltaDb=" << reloadDeltaDb << " dB" << std::endl;
 }
+
+//==============================================================================
+// [TEST 22] Slice 14 Non-Destructive Vocal/Stem Audio Import, FX-Aware Bounce & .mmg Persistence
+//==============================================================================
+void testSlice14NonDestructiveAudioImportFxExportAndPersistence()
+{
+    std::cout << "[TEST 22] Slice 14 Non-Destructive Vocal/Stem Import, FX-Aware Bounce & .mmg Persistence..." << std::endl;
+    ScopedTempDir tmp("apollo_slice14_audio_import");
+    constexpr double sr = 44100.0;
+    constexpr double bpm = 120.0;
+    constexpr int tpq = 480;
+
+    auto makeFxUnitVar = [](const juce::String& id,
+                            const juce::String& type,
+                            bool enabled,
+                            std::initializer_list<std::pair<const char*, double>> params) -> juce::var
+    {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty("id", id);
+        obj->setProperty("type", type);
+        obj->setProperty("display_name", type);
+        obj->setProperty("enabled", enabled);
+        auto* pObj = new juce::DynamicObject();
+        for (const auto& kv : params)
+            pObj->setProperty(juce::Identifier(kv.first), kv.second);
+        obj->setProperty("parameters", juce::var(pObj));
+        return juce::var(obj);
+    };
+
+    auto makeChainVar = [](std::initializer_list<juce::var> units) -> juce::var
+    {
+        juce::Array<juce::var> arr;
+        for (const auto& u : units)
+            arr.add(u);
+        return juce::var(arr);
+    };
+
+    auto buildTwoTrackSongMidi = [&]() -> juce::MidiFile
+    {
+        juce::MidiFile mf;
+        mf.setTicksPerQuarterNote(tpq);
+
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(static_cast<int>(std::llround(60000000.0 / bpm))), 0.0);
+        tempoSeq.updateMatchedPairs();
+        mf.addTrack(tempoSeq);
+
+        // Track 0 (MIDI ch 1): Classic Saw Lead chords across Bar 1 (0..4 beats) and Bar 2 (4..8 beats)
+        {
+            juce::MidiMessageSequence seq;
+            seq.addEvent(juce::MidiMessage::textMetaEvent(3, "Saw Lead"), 0.0);
+            const int chord[] = { 60, 64, 67 };
+            for (int hit = 0; hit < 4; ++hit)
+            {
+                const double t0 = hit * 2.0 * tpq;
+                const double t1 = (hit * 2.0 + 1.25) * tpq;
+                for (int n : chord)
+                {
+                    seq.addEvent(juce::MidiMessage::noteOn(1, n, (juce::uint8)96), t0);
+                    seq.addEvent(juce::MidiMessage::noteOff(1, n), t1);
+                }
+            }
+            seq.addEvent(juce::MidiMessage::endOfTrack(), 8.0 * tpq);
+            seq.updateMatchedPairs();
+            mf.addTrack(seq);
+        }
+
+        // Track 1 (MIDI ch 2): Moog Sub Bass across Bar 1 and Bar 2
+        {
+            juce::MidiMessageSequence seq;
+            seq.addEvent(juce::MidiMessage::textMetaEvent(3, "Sub Bass"), 0.0);
+            for (int hit = 0; hit < 4; ++hit)
+            {
+                const double t0 = hit * 2.0 * tpq;
+                const double t1 = (hit * 2.0 + 1.5) * tpq;
+                seq.addEvent(juce::MidiMessage::noteOn(2, 36, (juce::uint8)104), t0);
+                seq.addEvent(juce::MidiMessage::noteOff(2, 36), t1);
+            }
+            seq.addEvent(juce::MidiMessage::endOfTrack(), 8.0 * tpq);
+            seq.updateMatchedPairs();
+            mf.addTrack(seq);
+        }
+
+        return mf;
+    };
+
+    auto configureTwoTrackEngine = [&](mmg::AudioEngine& eng, const juce::MidiFile& midi)
+    {
+        eng.prepareToPlay(512, sr);
+        eng.setNativeBpm(bpm);
+        eng.setPlaybackBpm(bpm);
+        eng.setPreferLiveTracksMix(true);
+        eng.loadMidiData(midi, false);
+
+        while (eng.getNumTracks() < 2)
+            eng.addTrack("Track " + juce::String(eng.getNumTracks() + 1));
+
+        if (auto* t0 = eng.getTrack(0)) { t0->setName("Saw Lead"); t0->setVolume(0.75f); t0->setPan(0.0f); t0->setMute(false); t0->setSolo(false); }
+        if (auto* t1 = eng.getTrack(1)) { t1->setName("Sub Bass"); t1->setVolume(0.75f); t1->setPan(0.0f); t1->setMute(false); t1->setSolo(false); }
+
+        EXPECT(eng.loadTrackInstrument(0, "analog:classic_saw_lead", "Saw Lead"));
+        EXPECT(eng.loadTrackInstrument(1, "analog:moog_sub_bass", "Sub Bass"));
+    };
+
+    auto renderBuffer = [&](mmg::AudioEngine& eng, const juce::String& name) -> juce::AudioBuffer<float>
+    {
+        juce::File wav = tmp.dir.getChildFile(name + ".wav");
+        wav.deleteFile();
+        EXPECT(eng.renderToWavFile(wav, sr, 24));
+        EXPECT(wav.existsAsFile());
+        juce::AudioBuffer<float> buf;
+        double outSr = 0.0;
+        EXPECT(readWavFile(wav, buf, outSr));
+        EXPECT_NEAR(outSr, sr, 0.5);
+        EXPECT(PerceptualProbe::allFinite(buf));
+        return buf;
+    };
+
+    auto computeCommonRmsDeltaDb = [](const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b) -> double
+    {
+        const int n = juce::jmin(a.getNumSamples(), b.getNumSamples());
+        const double ra = PerceptualProbe::measureRms(a, 0, n);
+        const double rb = PerceptualProbe::measureRms(b, 0, n);
+        if (ra <= 1e-12 || rb <= 1e-12)
+            return 999.0;
+        return std::abs(20.0 * std::log10(rb / ra));
+    };
+
+    // 1. Generate a 44.1 kHz stereo vocal/stem WAV (1.8s) to import at Bar 2 (startBeats = 4.0 -> 2.0s at 120 BPM)
+    constexpr double vocalDurationSec = 1.8;
+    constexpr double vocalStartBeats = 4.0;
+    const juce::File vocalWav = tmp.dir.getChildFile("imported_vocal_take.wav");
+    {
+        const int vocalSamples = static_cast<int>(std::round(vocalDurationSec * sr));
+        auto vocalBuf = makeSineWav(2, vocalSamples, 587.33, sr, 0.50f);
+        EXPECT(writeWavFile(vocalWav, vocalBuf, sr, 24));
+        EXPECT(vocalWav.existsAsFile());
+    }
+
+    // 2. Build established 2-MIDI-track project with Master EQ (high_gain = -12 dB) + Track 0 Reverb FX
+    const auto songAMidi = buildTwoTrackSongMidi();
+    const auto masterEqChainVar = makeChainVar({
+        makeFxUnitVar("s14_m_eq", "eq", true, { { "high_gain", -12.0 } })
+    });
+    const auto track0RevChainVar = makeChainVar({
+        makeFxUnitVar("s14_t0_rev", "reverb", true, { { "mix", 0.55 }, { "room_size", 0.75 } })
+    });
+    const juce::String masterEqJson = juce::JSON::toString(masterEqChainVar, true);
+    const juce::String track0RevJson = juce::JSON::toString(track0RevChainVar, true);
+    const juce::File songAMmg = tmp.dir.getChildFile("SongA_Slice14_VocalImport.mmg");
+
+    mmg::AudioEngine engine;
+    configureTwoTrackEngine(engine, songAMidi);
+    EXPECT(engine.setBusFXChainFromJsonString("master", masterEqJson));
+    EXPECT(engine.setMidiTrackFXChainFromJsonString(0, track0RevJson));
+
+    // Render MIDI + FX baseline BEFORE non-destructive vocal import
+    const auto midiFxOnlyBuf = renderBuffer(engine, "s14_midi_fx_before_import");
+    const int bar1Start = static_cast<int>(0.05 * sr);
+    const int bar1Len = static_cast<int>(1.80 * sr);
+    const int vocalWinStart = static_cast<int>(2.15 * sr);
+    const int vocalWinLen = static_cast<int>(1.50 * sr);
+    const double midiOnlyBar1Rms = PerceptualProbe::measureRms(midiFxOnlyBuf, bar1Start, bar1Len);
+    const double midiOnlyBar2Rms = PerceptualProbe::measureRms(midiFxOnlyBuf, vocalWinStart, vocalWinLen);
+    EXPECT(midiOnlyBar1Rms > 0.01);
+    EXPECT(midiOnlyBar2Rms > 0.01);
+
+    // 3. Build ProjectState for Song A, then non-destructively import vocal WAV at Bar 2 (startBeats = 4.0)
+    juce::AudioBuffer<float> songA1Buf;
+    {
+        AppState appA;
+        auto& psA = appA.getProjectState();
+        psA.newProject();
+        appA.setBPM(static_cast<int>(bpm));
+        psA.setPreferLiveMix(true);
+
+        // Configure established 2-MIDI-track mixer entries + FX chains
+        auto mixerNode = psA.getMixerNode();
+        mixerNode.removeAllChildren(nullptr);
+        auto t0Node = psA.addMidiTrack("Saw Lead", "analog:classic_saw_lead");
+        auto t1Node = psA.addMidiTrack("Sub Bass", "analog:moog_sub_bass");
+        EXPECT(t0Node.isValid() && t1Node.isValid());
+        const int t0Idx = (int)t0Node.getProperty(Project::IDs::index, -1);
+        const int t1Idx = (int)t1Node.getProperty(Project::IDs::index, -1);
+        EXPECT(t0Idx == 0);
+        EXPECT(t1Idx == 1);
+
+        psA.setFXChainForBus("master", masterEqJson);
+        psA.setTrackFXChainJson(0, track0RevJson);
+
+        // Non-destructive stereo Audio Track + Clip import at Bar 2 (startBeats = 4.0)
+        auto vocalTrackNode = psA.addAudioTrack("Lead Vocal", 0, true);
+        EXPECT(vocalTrackNode.isValid());
+        EXPECT(Project::ProjectState::isAudioTrack(vocalTrackNode));
+        const int vocalTrackIdx = (int)vocalTrackNode.getProperty(Project::IDs::index, -1);
+        const int vocalAudioTrackId = (int)vocalTrackNode.getProperty(Project::IDs::audioTrackId, -1);
+        EXPECT(vocalTrackIdx >= 2);
+        EXPECT(vocalAudioTrackId > 0);
+
+        auto vocalClipNode = psA.addAudioClip(vocalTrackIdx,
+                                              "clip_s14_vocal_bar2",
+                                              "Lead Vocal",
+                                              vocalWav.getFullPathName(),
+                                              vocalStartBeats,
+                                              bpm,
+                                              0.0,
+                                              vocalDurationSec);
+        EXPECT(vocalClipNode.isValid());
+
+        // Assert existing MIDI tracks, synth presets & FX chains are 100% intact in ProjectState AND AudioEngine!
+        auto checkT0 = psA.findTrackNode(0);
+        auto checkT1 = psA.findTrackNode(1);
+        EXPECT(checkT0.isValid() && !Project::ProjectState::isAudioTrack(checkT0));
+        EXPECT(checkT1.isValid() && !Project::ProjectState::isAudioTrack(checkT1));
+        EXPECT(checkT0.getProperty(Project::IDs::instrumentId).toString() == "analog:classic_saw_lead");
+        EXPECT(checkT1.getProperty(Project::IDs::instrumentId).toString() == "analog:moog_sub_bass");
+        EXPECT(psA.getBusFXChainJson("master").contains("high_gain"));
+        EXPECT(psA.getTrackFXChainJson(0).contains("reverb"));
+
+        // Hydrate ONLY the new Audio Track into engine (non-destructive: clearExisting = false)
+        mmg::AudioTrackConfig vocalCfg;
+        vocalCfg.trackId = vocalAudioTrackId;
+        vocalCfg.name = "Lead Vocal";
+        vocalCfg.volume = 0.9f;
+        vocalCfg.pan = 0.0f;
+        vocalCfg.isStereoInput = true;
+        engine.getAudioTrackEngine().addOrUpdateTrack(vocalCfg);
+
+        mmg::AudioClipData vocalClip;
+        vocalClip.id = "clip_s14_vocal_bar2";
+        vocalClip.name = "Lead Vocal";
+        vocalClip.filePath = vocalWav.getFullPathName();
+        vocalClip.startBeats = vocalStartBeats;
+        vocalClip.recordedBpm = bpm;
+        vocalClip.sourceOffsetSeconds = 0.0;
+        vocalClip.durationSeconds = vocalDurationSec;
+        engine.getAudioTrackEngine().addClip(vocalAudioTrackId, vocalClip, &engine.getAudioFormatManager());
+
+        // Existing AudioEngine MIDI tracks + presets + FX remain 100% untouched!
+        EXPECT(engine.getTrackInstrumentId(0) == "analog:classic_saw_lead");
+        EXPECT(engine.getTrackInstrumentId(1) == "analog:moog_sub_bass");
+        EXPECT(engine.getBusFXChainJson("master").contains("high_gain"));
+        EXPECT(engine.getMidiTrackFXChainJson(0).contains("reverb"));
+        EXPECT(engine.getAudioTrackEngine().hasAnyClips());
+
+        // Offline bounce MUST contain BOTH MIDI+FX (Bar 1) AND imported vocal/stem (Bar 2 energy increase)
+        songA1Buf = renderBuffer(engine, "s14_songA_1_with_vocal");
+        const double bar1Rms = PerceptualProbe::measureRms(songA1Buf, bar1Start, bar1Len);
+        const double bar2WithVocalRms = PerceptualProbe::measureRms(songA1Buf, vocalWinStart, vocalWinLen);
+        EXPECT(bar1Rms > 0.01);
+        EXPECT(bar2WithVocalRms > midiOnlyBar2Rms * 1.15);
+
+        // Save Song A .mmg
+        EXPECT(appA.saveProjectAs(songAMmg));
+        EXPECT(songAMmg.existsAsFile());
+    }
+
+    // 4. Switch to Song B (clean-slate reset -> zero vocal clip or FX leak)
+    engine.resetAllTracksToCleanState();
+    engine.getAudioTrackEngine().clearAllTracks();
+    EXPECT(engine.getAudioTrackEngine().getNumTracks() == 0);
+    EXPECT(!engine.getAudioTrackEngine().hasAnyClips());
+    EXPECT(engine.getBusFXChainJson("master").isEmpty());
+    EXPECT(engine.getMidiTrackFXChainJson(0).isEmpty());
+
+    {
+        juce::MidiFile songBMidi;
+        songBMidi.setTicksPerQuarterNote(tpq);
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+        tempoSeq.updateMatchedPairs();
+        songBMidi.addTrack(tempoSeq);
+
+        juce::MidiMessageSequence leadSeq;
+        leadSeq.addEvent(juce::MidiMessage::noteOn(1, 69, (juce::uint8)90), 0.0);
+        leadSeq.addEvent(juce::MidiMessage::noteOff(1, 69), 1.0 * tpq);
+        leadSeq.addEvent(juce::MidiMessage::endOfTrack(), 4.0 * tpq);
+        leadSeq.updateMatchedPairs();
+        songBMidi.addTrack(leadSeq);
+
+        engine.setNativeBpm(bpm);
+        engine.setPlaybackBpm(bpm);
+        engine.setPreferLiveTracksMix(true);
+        engine.loadMidiData(songBMidi, false);
+        if (auto* t0 = engine.getTrack(0)) { t0->setName("Song B Lead"); t0->setVolume(0.75f); }
+        EXPECT(engine.loadTrackInstrument(0, "analog:classic_saw_lead", "Song B Lead"));
+        const auto songBBuf = renderBuffer(engine, "s14_songB_clean");
+        EXPECT(PerceptualProbe::measureRms(songBBuf, 0, static_cast<int>(0.45 * sr)) > 0.01);
+    }
+
+    // 5. Reload Song A .mmg into a fresh AppState -> verify MIDI + synth presets + FX + vocal Audio Track & corr > 0.999
+    AppState appAReloaded;
+    EXPECT(appAReloaded.loadProject(songAMmg));
+    auto& psReloaded = appAReloaded.getProjectState();
+
+    auto rt0 = psReloaded.findTrackNode(0);
+    auto rt1 = psReloaded.findTrackNode(1);
+    EXPECT(rt0.isValid() && rt0.getProperty(Project::IDs::instrumentId).toString() == "analog:classic_saw_lead");
+    EXPECT(rt1.isValid() && rt1.getProperty(Project::IDs::instrumentId).toString() == "analog:moog_sub_bass");
+
+    const juce::String reloadedMasterJson = psReloaded.getBusFXChainJson("master");
+    const juce::String reloadedTrack0Json = psReloaded.getTrackFXChainJson(0);
+    EXPECT(reloadedMasterJson.contains("high_gain"));
+    EXPECT(reloadedTrack0Json.contains("reverb"));
+
+    bool foundVocalTrack = false;
+    int restoredVocalAudioId = -1;
+    juce::File restoredVocalFile;
+    double restoredStartBeats = -1.0;
+    double restoredRecordedBpm = -1.0;
+    double restoredDurationSec = 0.0;
+
+    auto reloadedMixer = psReloaded.getMixerNode();
+    for (const auto& child : reloadedMixer)
+    {
+        if (!Project::ProjectState::isAudioTrack(child))
+            continue;
+        if (child.getProperty(Project::IDs::name).toString() == "Lead Vocal")
+        {
+            foundVocalTrack = true;
+            restoredVocalAudioId = (int)child.getProperty(Project::IDs::audioTrackId, -1);
+            EXPECT((bool)child.getProperty(Project::IDs::stereoInput, false) == true);
+            auto clipsNode = child.getChildWithName(Project::IDs::AUDIO_CLIPS);
+            if (clipsNode.isValid())
+            {
+                for (const auto& c : clipsNode)
+                {
+                    if (c.hasType(Project::IDs::AUDIO_CLIP))
+                    {
+                        const juce::String p = c.getProperty(Project::IDs::path).toString();
+                        restoredVocalFile = juce::File::isAbsolutePath(p)
+                            ? juce::File(p)
+                            : songAMmg.getParentDirectory().getChildFile(p);
+                        restoredStartBeats = (double)c.getProperty(Project::IDs::startBeats, -1.0);
+                        restoredRecordedBpm = (double)c.getProperty(Project::IDs::recordedBpm, -1.0);
+                        restoredDurationSec = (double)c.getProperty(Project::IDs::durationSeconds, 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    EXPECT(foundVocalTrack);
+    EXPECT(restoredVocalAudioId > 0);
+    EXPECT(restoredVocalFile.existsAsFile());
+    EXPECT_NEAR(restoredStartBeats, 4.0, 1e-6);
+    EXPECT_NEAR(restoredRecordedBpm, 120.0, 1e-6);
+
+    // Re-hydrate engine cleanly from reloaded Song A and verify deterministic bounce parity (corr > 0.999)
+    engine.resetAllTracksToCleanState();
+    engine.getAudioTrackEngine().clearAllTracks();
+    configureTwoTrackEngine(engine, songAMidi);
+    EXPECT(engine.setBusFXChainFromJsonString("master", reloadedMasterJson));
+    EXPECT(engine.setMidiTrackFXChainFromJsonString(0, reloadedTrack0Json));
+
+    mmg::AudioTrackConfig restoredCfg;
+    restoredCfg.trackId = restoredVocalAudioId;
+    restoredCfg.name = "Lead Vocal";
+    restoredCfg.volume = 0.9f;
+    restoredCfg.pan = 0.0f;
+    restoredCfg.isStereoInput = true;
+    engine.getAudioTrackEngine().addOrUpdateTrack(restoredCfg);
+
+    mmg::AudioClipData restoredClip;
+    restoredClip.id = "clip_s14_vocal_bar2";
+    restoredClip.name = "Lead Vocal";
+    restoredClip.filePath = restoredVocalFile.getFullPathName();
+    restoredClip.startBeats = restoredStartBeats;
+    restoredClip.recordedBpm = restoredRecordedBpm;
+    restoredClip.sourceOffsetSeconds = 0.0;
+    restoredClip.durationSeconds = restoredDurationSec;
+    engine.getAudioTrackEngine().addClip(restoredVocalAudioId, restoredClip, &engine.getAudioFormatManager());
+
+    const auto songA2Buf = renderBuffer(engine, "s14_songA_2_reloaded");
+    const double reloadCorr = PerceptualProbe::measureCorrelation(songA1Buf, songA2Buf);
+    const double reloadDeltaDb = computeCommonRmsDeltaDb(songA1Buf, songA2Buf);
+    EXPECT(reloadCorr > 0.999);
+    EXPECT(reloadDeltaDb < 0.1);
+
+    std::cout << "  [Slice 14] bar1Rms=" << PerceptualProbe::measureRms(songA1Buf, bar1Start, bar1Len)
+              << ", bar2MidiOnlyRms=" << midiOnlyBar2Rms
+              << ", bar2WithVocalRms=" << PerceptualProbe::measureRms(songA1Buf, vocalWinStart, vocalWinLen)
+              << ", reloadCorr=" << reloadCorr
+              << ", reloadDeltaDb=" << reloadDeltaDb << " dB" << std::endl;
+}
 } // namespace
 
 int main()
@@ -3727,9 +4112,12 @@ int main()
     // [TEST 21] Slice 13 Live Mix Per-Track, Group Bus & Master FX DSP/Lifecycle Parity
     testSlice13LiveMixPerTrackBusAndMasterFxParity();
 
+    // [TEST 22] Slice 14 Non-Destructive Vocal/Stem Audio Import, FX-Aware Bounce & .mmg Persistence
+    testSlice14NonDestructiveAudioImportFxExportAndPersistence();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 21 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 22 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 Gates) passed!" << std::endl;
         return 0;
     }
 

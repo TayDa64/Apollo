@@ -7004,6 +7004,166 @@ void testSlice13FxChainPanelLiveBadgeAndPersistence()
 
     tempDir.deleteRecursively();
 }
+
+void testSlice14StudioWorkspaceAndOpenAudioImport()
+{
+    std::cout << "[TEST] Slice 14 Studio Workspace Folder Browser, Classification & Open Audio Wildcard..." << std::endl;
+
+    using WF = RecentFilesPanel::WorkspaceFolder;
+
+    auto wsDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                     .getChildFile("apollo_s14_workspace_" + juce::Uuid().toString().substring(0, 8));
+    wsDir.createDirectory();
+    wsDir.getChildFile("exports").createDirectory();
+    wsDir.getChildFile("stems").createDirectory();
+    wsDir.getChildFile("imports").createDirectory();
+    wsDir.getChildFile("recordings").createDirectory();
+    wsDir.getChildFile("_runtime").createDirectory();
+
+    // 1. Static classification & audio-extension helpers
+    EXPECT(RecentFilesPanel::classifyFile(wsDir.getChildFile("session.mmg"), wsDir) == WF::Projects);
+    EXPECT(RecentFilesPanel::classifyFile(wsDir.getChildFile("song_master.wav"), wsDir) == WF::Exports);
+    EXPECT(RecentFilesPanel::classifyFile(wsDir.getChildFile("song_live_mix.wav"), wsDir) == WF::Exports);
+    EXPECT(RecentFilesPanel::classifyFile(wsDir.getChildFile("exports/final_mix.wav"), wsDir) == WF::Exports);
+    EXPECT(RecentFilesPanel::classifyFile(wsDir.getChildFile("trap_140bpm.mid"), wsDir) == WF::Generated);
+    EXPECT(RecentFilesPanel::classifyFile(wsDir.getChildFile("stems/drums.wav"), wsDir) == WF::Stems);
+    EXPECT(RecentFilesPanel::classifyFile(wsDir.getChildFile("bass_stem.wav"), wsDir) == WF::Stems);
+    EXPECT(RecentFilesPanel::classifyFile(wsDir.getChildFile("imports/vox.wav"), wsDir) == WF::Imports);
+    EXPECT(RecentFilesPanel::classifyFile(wsDir.getChildFile("recordings/take1.wav"), wsDir) == WF::Imports);
+    EXPECT(RecentFilesPanel::classifyFile(wsDir.getChildFile("hook_vocal.wav"), wsDir) == WF::Imports);
+
+    EXPECT(RecentFilesPanel::isAudioFile(wsDir.getChildFile("a.wav")) == true);
+    EXPECT(RecentFilesPanel::isAudioFile(wsDir.getChildFile("a.flac")) == true);
+    EXPECT(RecentFilesPanel::isAudioFile(wsDir.getChildFile("a.mp3")) == true);
+    EXPECT(RecentFilesPanel::isAudioFile(wsDir.getChildFile("a.aiff")) == true);
+    EXPECT(RecentFilesPanel::isAudioFile(wsDir.getChildFile("a.mmg")) == false);
+    EXPECT(RecentFilesPanel::isAudioFile(wsDir.getChildFile("a.mid")) == false);
+
+    // 2. Populate temp workspace with projects, generated MIDI + sibling backing WAV, master WAV, exports, stems, imports, and _runtime
+    const juce::File projFile = wsDir.getChildFile("apollo_proj.mmg");
+    const juce::File midiFile = wsDir.getChildFile("g_funk_92bpm.mid");
+    const juce::File siblingBackingWav = wsDir.getChildFile("g_funk_92bpm.wav");
+    const juce::File rootMasterWav = wsDir.getChildFile("g_funk_92bpm_master.wav");
+    const juce::File exportSubWav = wsDir.getChildFile("exports/club_bounce.wav");
+    const juce::File stemSubWav = wsDir.getChildFile("stems/lead_stem.wav");
+    const juce::File importSubWav = wsDir.getChildFile("imports/hook_vocal.wav");
+    const juce::File runtimeIgnoredWav = wsDir.getChildFile("_runtime/internal_scratch.wav");
+
+    projFile.replaceWithText("<PROJECT version=\"1.1.0\"/>");
+    midiFile.replaceWithText("MThd");
+    siblingBackingWav.replaceWithText("RIFF");
+    rootMasterWav.replaceWithText("RIFF");
+    exportSubWav.replaceWithText("RIFF");
+    stemSubWav.replaceWithText("RIFF");
+    importSubWav.replaceWithText("RIFF");
+    runtimeIgnoredWav.replaceWithText("RIFF");
+
+    struct WorkspaceProbeListener : public RecentFilesPanel::Listener
+    {
+        int fileSelectedCount = 0;
+        int importCount = 0;
+        int masterRefCount = 0;
+        juce::File lastImportedFile;
+        bool lastAtPlayhead = false;
+        bool lastCopyToImports = false;
+
+        void fileSelected(const juce::File&) override { ++fileSelectedCount; }
+        void importAudioToTrackRequested(const juce::File& audioFile, bool atPlayhead, bool copyToImports) override
+        {
+            ++importCount;
+            lastImportedFile = audioFile;
+            lastAtPlayhead = atPlayhead;
+            lastCopyToImports = copyToImports;
+        }
+        void loadAudioAsMasterReferenceRequested(const juce::File&) override { ++masterRefCount; }
+    };
+
+    {
+        AppState appState;
+        mmg::AudioEngine audioEngine;
+        RecentFilesPanel panel(appState, audioEngine);
+        panel.setBounds(0, 0, 760, 480);
+
+        WorkspaceProbeListener listener;
+        panel.addListener(&listener);
+
+        panel.setOutputDirectory(wsDir);
+        panel.scanDirectorySynchronouslyForTest();
+
+        // Sibling backing WAV (g_funk_92bpm.wav) deduplicated & _runtime/ ignored -> 6 visible files total
+        EXPECT(panel.getTotalFileCount() == 6);
+        EXPECT(panel.getVisibleFileCount() == 6);
+        EXPECT(panel.getFolderFileCount(WF::All) == 6);
+        EXPECT(panel.getFolderFileCount(WF::Projects) == 1);
+        EXPECT(panel.getFolderFileCount(WF::Exports) == 2);
+        EXPECT(panel.getFolderFileCount(WF::Generated) == 1);
+        EXPECT(panel.getFolderFileCount(WF::Stems) == 1);
+        EXPECT(panel.getFolderFileCount(WF::Imports) == 1);
+
+        // Verify sibling backing WAV and _runtime WAV are absent, while *_master.wav IS present
+        bool sawBackingWav = false;
+        bool sawRuntimeWav = false;
+        bool sawRootMasterWav = false;
+        for (int i = 0; i < panel.getVisibleFileCount(); ++i)
+        {
+            const auto name = panel.getVisibleFileAt(i).getFileName();
+            if (name == "g_funk_92bpm.wav") sawBackingWav = true;
+            if (name == "internal_scratch.wav") sawRuntimeWav = true;
+            if (name == "g_funk_92bpm_master.wav") sawRootMasterWav = true;
+        }
+        EXPECT(!sawBackingWav);
+        EXPECT(!sawRuntimeWav);
+        EXPECT(sawRootMasterWav);
+
+        // Folder filtering: Exports shows both *_master.wav and exports/club_bounce.wav
+        panel.setActiveFolder(WF::Exports);
+        EXPECT(panel.getActiveFolder() == WF::Exports);
+        EXPECT(panel.getVisibleFileCount() == 2);
+        bool exportsHasMaster = false;
+        for (int i = 0; i < panel.getVisibleFileCount(); ++i)
+        {
+            EXPECT(panel.getVisibleFileFolderAt(i) == WF::Exports);
+            if (panel.getVisibleFileAt(i).getFileName() == "g_funk_92bpm_master.wav")
+                exportsHasMaster = true;
+        }
+        EXPECT(exportsHasMaster);
+
+        // Search filter across All
+        panel.setActiveFolder(WF::All);
+        panel.setSearchQuery("hook_vocal");
+        EXPECT(panel.getVisibleFileCount() == 1);
+        EXPECT(panel.getVisibleFileAt(0).getFileName() == "hook_vocal.wav");
+        EXPECT(panel.getVisibleFileFolderAt(0) == WF::Imports);
+
+        // Select audio row & trigger non-destructive track import -> fires importAudioToTrackRequested, NOT fileSelected!
+        panel.selectRowForTest(0);
+        EXPECT(panel.isAddToTrackButtonEnabled() == true);
+        panel.triggerImportSelectedToTrackForTest(true, false);
+        EXPECT(listener.importCount == 1);
+        EXPECT(listener.lastImportedFile.getFileName() == "hook_vocal.wav");
+        EXPECT(listener.lastAtPlayhead == true);
+        EXPECT(listener.lastCopyToImports == false);
+        EXPECT(listener.fileSelectedCount == 0);
+        EXPECT(listener.masterRefCount == 0);
+
+        panel.setSearchQuery({});
+        EXPECT(panel.getVisibleFileCount() == 6);
+        panel.removeListener(&listener);
+    }
+
+    // 3. TransportComponent::getOpenFileWildcard() supports projects, MIDI, and all studio audio formats
+    {
+        const juce::String wildcard = TransportComponent::getOpenFileWildcard();
+        EXPECT(wildcard.contains("*.mmg"));
+        EXPECT(wildcard.contains("*.mid"));
+        EXPECT(wildcard.contains("*.wav"));
+        EXPECT(wildcard.contains("*.flac"));
+        EXPECT(wildcard.contains("*.mp3"));
+        EXPECT(wildcard.contains("*.aiff"));
+    }
+
+    wsDir.deleteRecursively();
+}
 } // namespace
 
 int main()
@@ -7078,6 +7238,8 @@ int main()
     testSlice12PlannerProviderAndNeuralStemUiWiring();
     resetStore();
     testSlice13FxChainPanelLiveBadgeAndPersistence();
+    resetStore();
+    testSlice14StudioWorkspaceAndOpenAudioImport();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

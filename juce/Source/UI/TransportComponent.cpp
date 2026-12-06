@@ -478,27 +478,30 @@ void TransportComponent::setupSliders()
     saveButton.addMouseListener(this, false);
     addAndMakeVisible(saveButton);
 
-    // Open MIDI / Apollo Project button
+    // Open MIDI / Apollo Project / Stem / Audio button
     loadMidiButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     loadMidiButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     loadMidiButton.getProperties().set("fontSize", 12.5f);
-    loadMidiButton.setTooltip("Open an Apollo project (.mmg) or MIDI file (.mid).");
+    loadMidiButton.setTooltip("Open an Apollo project (.mmg), MIDI (.mid), or import vocals/stems/audio (.wav/.flac/.mp3/.aiff).");
     loadMidiButton.onClick = [this] {
         auto chooser = std::make_shared<juce::FileChooser>(
-            "Open Apollo Project or MIDI File...",
+            "Open Project, MIDI, Stem, or Audio File...",
             appState.getDefaultSaveDirectory(),
-            "*.mmg;*.mid;*.midi"
+            getOpenFileWildcard()
         );
         
+        juce::Component::SafePointer<TransportComponent> safeThis(this);
         chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-            [this, chooser](const juce::FileChooser& fc)
+            [safeThis, chooser](const juce::FileChooser& fc)
             {
+                if (safeThis == nullptr)
+                    return;
                 auto file = fc.getResult();
                 if (file.existsAsFile())
                 {
-                    testToneButton.setToggleState(false, juce::dontSendNotification);
-                    audioEngine.setTestToneEnabled(false);
-                    listeners.call(&Listener::transportOpenFileRequested, file);
+                    safeThis->testToneButton.setToggleState(false, juce::dontSendNotification);
+                    safeThis->audioEngine.setTestToneEnabled(false);
+                    safeThis->listeners.call(&Listener::transportOpenFileRequested, file);
                 }
             });
     };
@@ -570,6 +573,11 @@ void TransportComponent::setupLabels()
     // Connection indicator - REMOVED (now shown only in main status bar)
     // This avoids duplicate status indicators which confuse users
     connectionIndicator.setVisible(false);
+}
+
+juce::String TransportComponent::getOpenFileWildcard()
+{
+    return "*.mmg;*.mid;*.midi;*.wav;*.wave;*.flac;*.mp3;*.aiff;*.aif;*.ogg";
 }
 
 juce::String TransportComponent::sanitizeStatusLine(const juce::String& raw, int maxChars)
@@ -971,7 +979,9 @@ void TransportComponent::updateSaveButtonState(bool force)
 juce::PopupMenu TransportComponent::buildSaveOptionsMenu() const
 {
     const bool hasProjectFile = appState.getCurrentProjectFile().existsAsFile();
-    const bool canExportMaster = audioEngine.hasAudioFileLoaded();
+    const bool canExportMaster = audioEngine.hasAudioFileLoaded()
+                                 || audioEngine.hasMidiLoaded()
+                                 || audioEngine.getAudioTrackEngine().hasAnyClips();
     const bool canExportLiveMix = audioEngine.hasPlayableContent();
 
     juce::PopupMenu menu;

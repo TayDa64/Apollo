@@ -65,6 +65,10 @@ public:
     
     /** Refresh recent files list */
     void refreshRecentFiles();
+
+    /** Direct access to the Studio Workspace Files panel. */
+    RecentFilesPanel* getRecentFilesPanel() { return recentFiles.get(); }
+    const RecentFilesPanel* getRecentFilesPanel() const { return recentFiles.get(); }
     
     /** Switch to a specific tab (0=Piano Roll, 1=Waveform, 2=Spectrum, 3=Files) */
     void showTab(int index);
@@ -238,6 +242,16 @@ public:
         virtual ~Listener() = default;
         virtual void fileSelected(const juce::File& file) = 0;
         virtual void analyzeFileRequested(const juce::File& file) { juce::ignoreUnused(file); }
+        virtual void importAudioToTrackRequested(const juce::File& audioFile,
+                                                 bool atPlayhead,
+                                                 bool copyToImports)
+        {
+            juce::ignoreUnused(audioFile, atPlayhead, copyToImports);
+        }
+        virtual void loadAudioAsMasterReferenceRequested(const juce::File& audioFile)
+        {
+            juce::ignoreUnused(audioFile);
+        }
         virtual void regenerateRequested(int startBar, int endBar, const juce::StringArray& tracks) { juce::ignoreUnused(startBar, endBar, tracks); }
         virtual void trackInstrumentSelected(int trackIndex, const juce::String& instrumentId) { juce::ignoreUnused(trackIndex, instrumentId); }
         virtual void trackLoadSF2Requested(int trackIndex) { juce::ignoreUnused(trackIndex); }
@@ -269,6 +283,10 @@ private:
     // RecentFilesPanel::Listener
     void fileSelected(const juce::File& file) override;
     void analyzeFileRequested(const juce::File& file) override;
+    void importAudioToTrackRequested(const juce::File& audioFile,
+                                     bool atPlayhead,
+                                     bool copyToImports) override;
+    void loadAudioAsMasterReferenceRequested(const juce::File& audioFile) override;
     
     // PianoRollComponent::Listener
     void pianoRollNoteHovered(const MidiNoteEvent* note) override;

@@ -14,6 +14,7 @@
 #include <juce_osc/juce_osc.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include "Application/AppState.h"
@@ -140,6 +141,8 @@ public:
     // VisualizationPanel::Listener
     void fileSelected(const juce::File& file) override;
     void analyzeFileRequested(const juce::File& file) override;
+    void importAudioToTrackRequested(const juce::File& audioFile, bool atPlayhead, bool copyToImports) override;
+    void loadAudioAsMasterReferenceRequested(const juce::File& audioFile) override;
     void regenerateRequested(int startBar, int endBar, const juce::StringArray& tracks) override;
     void trackInstrumentSelected(int trackIndex, const juce::String& instrumentId) override;
     void trackLoadSF2Requested(int trackIndex) override;
@@ -263,6 +266,66 @@ public:
 
     /** Bounce the current Live Mix (track faders/mutes/solos + MIDI stems + Audio Tracks + FX) to a 24-bit stereo WAV. */
     void promptExportLiveMixWav();
+
+    /** Slice 14: Non-destructively import a vocal/stem/audio file onto a new stereo Audio Track (project preserved). */
+    bool importAudioFileAsTrack(const juce::File& audioFile, bool atPlayhead = false, bool copyToImports = false);
+
+    /** Slice 14: Compute quantized beat position for audio track import (Bar 1 or nearest 1/4 beat at playhead). */
+    static inline double computeImportStartBeats(bool atPlayhead, double playbackPositionSec, double bpm)
+    {
+        if (!atPlayhead)
+            return 0.0;
+        const double safeBpm = (bpm > 0.0) ? bpm : 120.0;
+        const double rawBeats = juce::jmax(0.0, playbackPositionSec) * (safeBpm / 60.0);
+        if (rawBeats < 0.05)
+            return 0.0;
+        const double snapped = std::round(rawBeats * 4.0) / 4.0;
+        return snapped < 0.05 ? 0.0 : snapped;
+    }
+
+    /** Slice 14: Format a clean Audio Track title from an imported audio filename. */
+    static inline juce::String formatImportedAudioTrackTitle(const juce::File& audioFile)
+    {
+        juce::String stem = audioFile.getFileNameWithoutExtension()
+                                .replaceCharacter('_', ' ')
+                                .replaceCharacter('-', ' ')
+                                .trim();
+        while (stem.contains("  "))
+            stem = stem.replace("  ", " ");
+        if (stem.isEmpty())
+            return "Audio Track";
+        if (stem.length() > 36)
+            stem = stem.substring(0, 36).trim();
+        return stem;
+    }
+
+    /** Slice 14: Copy an imported audio file into output/imports with a unique non-overwriting filename when requested. */
+    static inline juce::File resolveUniqueImportTargetFile(const juce::File& sourceFile,
+                                                           const juce::File& importsDir,
+                                                           bool copyToImports)
+    {
+        if (!copyToImports || !sourceFile.existsAsFile())
+            return sourceFile;
+
+        importsDir.createDirectory();
+        if (sourceFile.isAChildOf(importsDir))
+            return sourceFile;
+
+        const juce::String baseStem = sourceFile.getFileNameWithoutExtension().trim().isNotEmpty()
+            ? sourceFile.getFileNameWithoutExtension().trim()
+            : juce::String("imported_audio");
+        const juce::String ext = sourceFile.getFileExtension();
+
+        juce::File candidate = importsDir.getChildFile(baseStem + ext);
+        int suffix = 1;
+        while (candidate.exists())
+        {
+            candidate = importsDir.getChildFile(baseStem + "_" + juce::String(suffix) + ext);
+            ++suffix;
+        }
+
+        return sourceFile.copyFileTo(candidate) ? candidate : juce::File();
+    }
 
     /** Slice 10C guard: returns true if a generated asset path/ID is a raw single-shot audio file (.wav/.aif/.flac/etc.). */
     static inline bool isSingleShotAudioSamplePath(const juce::String& pathOrId)
@@ -473,6 +536,30 @@ private:
 
         syncAllAudioTrackFxChainsToEngine();
         audioEngine.collectRetiredLiveFxChains();
+    }
+
+    bool hasEstablishedWorkProject()
+    {
+        if (audioEngine.hasMidiLoaded()
+            || audioEngine.hasAudioFileLoaded()
+            || audioEngine.getAudioTrackEngine().getNumTracks() > 0
+            || appState.hasGeneratedOrLoadedContent()
+            || appState.getCurrentProjectFile().existsAsFile())
+        {
+            return true;
+        }
+        const auto notesNode = appState.getProjectState().getState().getChildWithName(Project::IDs::NOTES);
+        return notesNode.isValid() && notesNode.getNumChildren() > 0;
+    }
+
+    bool shouldBounceMasterWavExport(const juce::File& masterWav)
+    {
+        return audioEngine.isPreferLiveTracksMix()
+            || !masterWav.existsAsFile()
+            || audioEngine.getAudioTrackEngine().hasAnyClips()
+            || (fxChainPanel != nullptr && fxChainPanel->getActiveFxCount() > 0)
+            || audioEngine.getBusFXChainJson("master").trim().length() > 2
+            || appState.getProjectState().getBusFXChainJson("master").trim().length() > 2;
     }
     void openFxChainForTrack(int projectTrackIndex);
     void toggleGlobalAudioRecord();

@@ -1372,6 +1372,22 @@ void VisualizationPanel::analyzeFileRequested(const juce::File& file)
     listeners.call([&file](Listener& l) { l.analyzeFileRequested(file); });
 }
 
+void VisualizationPanel::importAudioToTrackRequested(const juce::File& audioFile,
+                                                     bool atPlayhead,
+                                                     bool copyToImports)
+{
+    listeners.call([&audioFile, atPlayhead, copyToImports](Listener& l) {
+        l.importAudioToTrackRequested(audioFile, atPlayhead, copyToImports);
+    });
+}
+
+void VisualizationPanel::loadAudioAsMasterReferenceRequested(const juce::File& audioFile)
+{
+    listeners.call([&audioFile](Listener& l) {
+        l.loadAudioAsMasterReferenceRequested(audioFile);
+    });
+}
+
 void VisualizationPanel::pianoRollNoteHovered(const MidiNoteEvent* note)
 {
     if (currentTab == 1)

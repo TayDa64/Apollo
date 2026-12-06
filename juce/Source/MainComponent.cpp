@@ -3003,20 +3003,44 @@ void MainComponent::promptExportMixWav()
 
 void MainComponent::promptExportMasterWav()
 {
-    const juce::File masterWav = audioEngine.getLoadedAudioFile();
-    if (!masterWav.existsAsFile())
+    if (mixExportInProgress.load())
     {
-        currentStatus = "No rendered Master WAV loaded - generate a song or export Live Mix WAV.";
+        currentStatus = "WAV export already in progress...";
         if (transportBar)
             transportBar->showTransientStatus(currentStatus, AppColours::warning);
         repaint();
         return;
     }
 
-    juce::File suggestedDir = appState.getDefaultSaveDirectory();
+    if (audioEngine.isAudioRecording() || audioEngine.getAudioTrackEngine().isCountingIn())
+    {
+        currentStatus = "Stop audio recording before exporting Master WAV.";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::warning);
+        repaint();
+        return;
+    }
+
+    const bool hasAnySource = audioEngine.hasAudioFileLoaded()
+        || audioEngine.hasMidiLoaded()
+        || audioEngine.getAudioTrackEngine().hasAnyClips();
+    if (!hasAnySource)
+    {
+        currentStatus = "No audio, MIDI, or Audio Tracks loaded to export.";
+        if (transportBar)
+            transportBar->showTransientStatus(currentStatus, AppColours::warning);
+        repaint();
+        return;
+    }
+
+    const juce::File masterWav = audioEngine.getLoadedAudioFile();
+    juce::File suggestedDir = resolveDefaultOutputDir().getChildFile("exports");
+    suggestedDir.createDirectory();
     juce::String projectName = appState.getCurrentProjectFile().existsAsFile()
         ? appState.getCurrentProjectFile().getFileNameWithoutExtension()
-        : masterWav.getFileNameWithoutExtension();
+        : (masterWav.existsAsFile()
+            ? masterWav.getFileNameWithoutExtension()
+            : ("apollo_session_" + juce::Time::getCurrentTime().formatted("%Y%m%d_%H%M%S")));
     juce::File initialTarget = suggestedDir.getChildFile(projectName + "_master.wav");
 
     exportMasterWavChooser = std::make_unique<juce::FileChooser>(
@@ -3029,7 +3053,7 @@ void MainComponent::promptExportMasterWav()
                       | juce::FileBrowserComponent::canSelectFiles
                       | juce::FileBrowserComponent::warnAboutOverwriting;
 
-    exportMasterWavChooser->launchAsync(chooserFlags, [safeThis, masterWav](const juce::FileChooser& fc) {
+    exportMasterWavChooser->launchAsync(chooserFlags, [safeThis](const juce::FileChooser& fc) {
         if (safeThis == nullptr)
             return;
 
@@ -3041,7 +3065,56 @@ void MainComponent::promptExportMasterWav()
             chosen = chosen.withFileExtension(".wav");
 
         chosen.getParentDirectory().createDirectory();
-        const bool ok = (masterWav == chosen) ? true : masterWav.copyFileTo(chosen);
+
+        const juce::File currentMasterWav = safeThis->audioEngine.getLoadedAudioFile();
+        if (safeThis->shouldBounceMasterWavExport(currentMasterWav))
+        {
+            safeThis->syncAllLiveFxChainsToEngine();
+            if (safeThis->mixExportInProgress.exchange(true))
+                return;
+
+            const double sr = safeThis->audioEngine.getSampleRate() > 0.0
+                ? safeThis->audioEngine.getSampleRate()
+                : 44100.0;
+
+            safeThis->currentStatus = "Bouncing 24-bit Master WAV: " + chosen.getFileName() + "...";
+            if (safeThis->transportBar)
+                safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::primary);
+            safeThis->repaint();
+
+            if (safeThis->mixExportThread.joinable())
+                safeThis->mixExportThread.join();
+
+            mmg::AudioEngine* enginePtr = &safeThis->audioEngine;
+            safeThis->mixExportThread = std::thread([safeThis, enginePtr, chosen, sr]() {
+                const bool ok = enginePtr->renderToWavFile(chosen, sr, 24);
+
+                juce::MessageManager::callAsync([safeThis, chosen, ok]() {
+                    if (safeThis == nullptr)
+                        return;
+
+                    safeThis->mixExportInProgress.store(false);
+                    if (ok)
+                    {
+                        safeThis->currentStatus = "Exported 24-bit Master WAV: " + chosen.getFileName();
+                        if (safeThis->transportBar)
+                            safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::success);
+                        if (safeThis->visualizationPanel)
+                            safeThis->visualizationPanel->refreshRecentFiles();
+                    }
+                    else
+                    {
+                        safeThis->currentStatus = "Failed to export Master WAV: " + chosen.getFileName();
+                        if (safeThis->transportBar)
+                            safeThis->transportBar->showTransientStatus(safeThis->currentStatus, AppColours::error);
+                    }
+                    safeThis->repaint();
+                });
+            });
+            return;
+        }
+
+        const bool ok = (currentMasterWav == chosen) ? true : currentMasterWav.copyFileTo(chosen);
         if (ok)
         {
             safeThis->currentStatus = "Exported Master WAV: " + chosen.getFileName();
@@ -3187,6 +3260,41 @@ void MainComponent::transportOpenFileRequested(const juce::File& file)
         return;
     }
 
+    if (RecentFilesPanel::isAudioFile(file))
+    {
+        if (hasEstablishedWorkProject())
+        {
+            juce::PopupMenu menu;
+            menu.addItem(1, "Add as Audio Track (Keep Current Project)");
+            menu.addItem(2, "Add as Audio Track & Copy to Imports Folder");
+            menu.addSeparator();
+            menu.addItem(3, "Audition as Master Reference WAV (Keep Tracks)");
+
+            juce::Component::SafePointer<MainComponent> safeThis(this);
+            auto options = transportBar != nullptr
+                ? juce::PopupMenu::Options().withTargetComponent(transportBar.get())
+                : juce::PopupMenu::Options();
+
+            menu.showMenuAsync(options, [safeThis, file](int result) {
+                if (safeThis == nullptr || result == 0)
+                    return;
+                if (result == 1)
+                    safeThis->importAudioFileAsTrack(file, false, false);
+                else if (result == 2)
+                    safeThis->importAudioFileAsTrack(file, false, true);
+                else if (result == 3)
+                    safeThis->loadAudioAsMasterReferenceRequested(file);
+            });
+            return;
+        }
+
+        if (RecentFilesPanel::classifyFile(file, resolveDefaultOutputDir()) == RecentFilesPanel::WorkspaceFolder::Exports)
+            loadAudioAsMasterReferenceRequested(file);
+        else
+            importAudioFileAsTrack(file, false, false);
+        return;
+    }
+
     if (file.hasFileExtension(".mid;.midi"))
     {
         audioEngine.loadMidiFile(file);
@@ -3194,6 +3302,112 @@ void MainComponent::transportOpenFileRequested(const juce::File& file)
             visualizationPanel->loadMidiFile(file);
     }
     fileSelected(file);
+}
+
+bool MainComponent::importAudioFileAsTrack(const juce::File& audioFile,
+                                           bool atPlayhead,
+                                           bool copyToImports)
+{
+    if (!audioFile.existsAsFile())
+    {
+        currentStatus = "Audio file not found: " + audioFile.getFileName();
+        if (transportBar != nullptr)
+            transportBar->showTransientStatus(currentStatus, AppColours::error);
+        repaint();
+        return false;
+    }
+
+    double durationSec = 0.0;
+    {
+        std::unique_ptr<juce::AudioFormatReader> reader(
+            audioEngine.getAudioFormatManager().createReaderFor(audioFile));
+        if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
+        {
+            currentStatus = "Unsupported or unreadable audio file: " + audioFile.getFileName();
+            if (transportBar != nullptr)
+                transportBar->showTransientStatus(currentStatus, AppColours::error);
+            repaint();
+            return false;
+        }
+        durationSec = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
+    }
+
+    const juce::File importsDir = resolveDefaultOutputDir().getChildFile("imports");
+    const juce::File targetFile = resolveUniqueImportTargetFile(audioFile, importsDir, copyToImports);
+    if (!targetFile.existsAsFile())
+    {
+        currentStatus = "Failed to copy audio file into Imports folder: " + audioFile.getFileName();
+        if (transportBar != nullptr)
+            transportBar->showTransientStatus(currentStatus, AppColours::error);
+        repaint();
+        return false;
+    }
+
+    const double bpm = static_cast<double>(juce::jlimit(40, 240, appState.getBPM()));
+    const double startBeats = computeImportStartBeats(atPlayhead, audioEngine.getPlaybackPosition(), bpm);
+    const juce::String trackTitle = formatImportedAudioTrackTitle(targetFile);
+    const juce::String clipName = targetFile.getFileNameWithoutExtension().trim().isNotEmpty()
+        ? targetFile.getFileNameWithoutExtension().trim()
+        : trackTitle;
+
+    auto& ps = appState.getProjectState();
+    const auto trackNode = ps.addAudioTrack(trackTitle, 0, true);
+    const int trackIdx = (int)trackNode.getProperty(Project::IDs::index, -1);
+    if (trackIdx < 0)
+        return false;
+
+    ps.addAudioClip(trackIdx, {}, clipName, targetFile.getFullPathName(), startBeats, bpm, 0.0, durationSec);
+    hydrateAudioTracksFromProjectState(false);
+    syncAllLiveFxChainsToEngine();
+
+    if (visualizationPanel != nullptr)
+    {
+        visualizationPanel->refreshArrangementView();
+        visualizationPanel->refreshRecentFiles();
+    }
+
+    currentStatus = "Imported '" + targetFile.getFileName() + "' onto new Audio Track (project preserved)";
+    if (transportBar != nullptr)
+        transportBar->showTransientStatus(currentStatus, AppColours::success);
+    repaint();
+    return true;
+}
+
+void MainComponent::importAudioToTrackRequested(const juce::File& audioFile,
+                                                bool atPlayhead,
+                                                bool copyToImports)
+{
+    importAudioFileAsTrack(audioFile, atPlayhead, copyToImports);
+}
+
+void MainComponent::loadAudioAsMasterReferenceRequested(const juce::File& audioFile)
+{
+    if (!audioFile.existsAsFile())
+        return;
+
+    if (audioEngine.loadAudioFile(audioFile))
+    {
+        syncPlaybackModeAndSafetyRamp(false);
+        currentStatus = "Auditioning Master Reference: " + audioFile.getFileName();
+        if (transportBar != nullptr)
+            transportBar->showTransientStatus(currentStatus, AppColours::info);
+        if (visualizationPanel != nullptr)
+        {
+            visualizationPanel->setGenerationResultSummary(
+                "Master Reference",
+                audioFile.getFileName(),
+                {},
+                {},
+                "Auditioning Master Reference WAV (tracks & FX preserved)");
+        }
+    }
+    else
+    {
+        currentStatus = "Failed to load Master Reference: " + audioFile.getFileName();
+        if (transportBar != nullptr)
+            transportBar->showTransientStatus(currentStatus, AppColours::error);
+    }
+    repaint();
 }
 
 void MainComponent::promptSaveProject(bool forceSaveAs,

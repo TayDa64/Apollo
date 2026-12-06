@@ -90,6 +90,9 @@ public:
     /** Slice 7 (#10): Sanitize multi-line status/error text into a crisp single-line summary. */
     static juce::String sanitizeStatusLine(const juce::String& raw, int maxChars = 48);
 
+    /** Supported file wildcard for the Open Project / MIDI / Stem / Audio file chooser. */
+    static juce::String getOpenFileWildcard();
+
     /** Inspection helpers for BPM change safeguard state & diagnostics. */
     bool isBpmSafeguardWarningActive() const noexcept { return bpmDivergedWarning; }
     juce::String getBpmControlTooltip() { return bpmSlider.getTooltip(); }
