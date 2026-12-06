@@ -3366,6 +3366,14 @@ void ArrangementView::trackOpenPluginEditorRequested(int trackIndex)
     listeners.call(&ArrangementView::Listener::arrangementTrackOpenPluginEditorRequested, trackIndex);
 }
 
+void ArrangementView::trackOpenSynthInspectorRequested(int trackIndex)
+{
+    trackList.selectTrack(trackIndex);
+    if (onTrackOpenSynthInspectorRequested)
+        onTrackOpenSynthInspectorRequested(trackIndex);
+    listeners.call(&ArrangementView::Listener::arrangementTrackOpenSynthInspectorRequested, trackIndex);
+}
+
 void ArrangementView::trackTakePillClicked(int trackIndex, int oneBasedTakeNumber)
 {
     if (onTrackTakePillClicked)

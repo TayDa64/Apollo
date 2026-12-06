@@ -1,0 +1,122 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "muse://schemas/synth-macros.v1.json",
+  "title": "Apollo Synth Macros v1",
+  "description": "Additive sidecar contract for per-track Apollo Studio Synth presets and normalized 8-macro overrides (keeps score_plan.v1 frozen).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "tracks"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "synth_macros_v1",
+      "enum": ["synth_macros_v1"]
+    },
+    "plan_hash": {
+      "type": "string"
+    },
+    "tracks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/TrackSynthMacrosV1"
+      }
+    }
+  },
+  "definitions": {
+    "TrackRefV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "role": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "SynthMacroMapV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tone": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "resonance": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "drive": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "attack": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "release": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "glide": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "breath": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "space": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        }
+      }
+    },
+    "TrackSynthMacrosV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["track_ref", "preset", "macros"],
+      "properties": {
+        "track_ref": {
+          "$ref": "#/definitions/TrackRefV1"
+        },
+        "preset": {
+          "type": "string",
+          "pattern": "^(analog|studio|user):[a-z0-9_]+$"
+        },
+        "macros": {
+          "$ref": "#/definitions/SynthMacroMapV1"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["ai", "user", "ai+user"],
+          "default": "ai"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.7
+        },
+        "rationale": {
+          "type": "string",
+          "maxLength": 120,
+          "default": ""
+        }
+      }
+    }
+  }
+}

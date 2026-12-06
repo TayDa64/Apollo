@@ -126,6 +126,18 @@ from .score_plan import (
     TrackRoleLiteral,
     validate_score_plan,
 )
+from .synth_macros import (
+    PRESET_ID_PATTERN,
+    SYNTH_MACRO_KEYS,
+    SYNTH_MACROS_SCHEMA_VERSION,
+    SynthMacroKeyLiteral,
+    SynthMacroSourceLiteral,
+    SynthMacrosV1,
+    TrackRefV1,
+    TrackSynthMacrosV1,
+    export_synth_macros_json_schema,
+    validate_synth_macros,
+)
 
 BundledSchemaName = Literal[
     "score_plan.v1.schema.json",
@@ -257,4 +269,15 @@ __all__ = [
     "validate_producer_feedback",
     "validate_preference_record",
     "validate_rsi_bundle_manifest",
+    # SynthMacros v1 sidecar
+    "SYNTH_MACROS_SCHEMA_VERSION",
+    "SYNTH_MACRO_KEYS",
+    "PRESET_ID_PATTERN",
+    "SynthMacroKeyLiteral",
+    "SynthMacroSourceLiteral",
+    "TrackRefV1",
+    "TrackSynthMacrosV1",
+    "SynthMacrosV1",
+    "validate_synth_macros",
+    "export_synth_macros_json_schema",
 ]

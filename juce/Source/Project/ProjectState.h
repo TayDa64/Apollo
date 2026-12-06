@@ -14,6 +14,7 @@
 #include <juce_core/juce_core.h>
 #include <juce_data_structures/juce_data_structures.h>
 #include <juce_audio_formats/juce_audio_formats.h>
+#include <array>
 #include <map>
 #include <vector>
 
@@ -111,6 +112,19 @@ namespace Project
         static const juce::Identifier defaultSynthCutoffVelocityDelta("defaultSynthCutoffVelocityDelta");
         static const juce::Identifier defaultSynthLfoRate("defaultSynthLfoRate");
         static const juce::Identifier defaultSynthLfoDepth("defaultSynthLfoDepth");
+
+        // Apollo Studio Synth Macros (Slice 10D-2; additive & optional - absent means preset default)
+        static const juce::Identifier synthMacroTone("synthMacroTone");
+        static const juce::Identifier synthMacroResonance("synthMacroResonance");
+        static const juce::Identifier synthMacroDrive("synthMacroDrive");
+        static const juce::Identifier synthMacroAttack("synthMacroAttack");
+        static const juce::Identifier synthMacroRelease("synthMacroRelease");
+        static const juce::Identifier synthMacroGlide("synthMacroGlide");
+        static const juce::Identifier synthMacroBreath("synthMacroBreath");
+        static const juce::Identifier synthMacroSpace("synthMacroSpace");
+        static const juce::Identifier synthMacroSource("synthMacroSource");
+        static const juce::Identifier synthMacroAiBaseline("synthMacroAiBaseline");
+        static const juce::Identifier synthUserPresetId("synthUserPresetId");
         
         // MPC 16-Pad Deck
         static const juce::Identifier MPC_PADS("MPC_PADS");
@@ -333,6 +347,15 @@ namespace Project
         juce::String getTrackPluginStateBase64(int trackIndex) const;
         juce::String getTrackPluginFormat(int trackIndex) const;
         void clearTrackPluginState(int trackIndex);
+
+        // Apollo Studio Synth Macro Persistence (Slice 10D-2; absent property = preset default)
+        static const std::array<juce::Identifier, 8>& getSynthMacroPropertyIds();
+        static bool isSynthMacroProperty(const juce::Identifier& property);
+        void setTrackSynthMacro(int trackIndex, int macroIndex, float value01, bool useUndo = true);
+        bool hasTrackSynthMacro(int trackIndex, int macroIndex) const;
+        float getTrackSynthMacro(int trackIndex, int macroIndex, float defaultValue) const;
+        void clearTrackSynthMacros(int trackIndex, bool useUndo = true);
+        bool hasAnyTrackSynthMacros(int trackIndex) const;
 
         //==============================================================================
         // Note Editing

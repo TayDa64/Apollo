@@ -21,6 +21,8 @@
 #include "TrackList/ArrangementView.h"
 #include "Agent/AgentTypes.h"
 #include "RecentFilesPanel.h"
+#include "ApolloSynthInspector.h"
+#include "FloatingToolWindow.h"
 #include "Browser/StudioBrowserComponent.h"
 #include "../Application/AppState.h"
 #include "../Audio/AudioEngine.h"
@@ -41,6 +43,7 @@ class VisualizationPanel : public juce::Component,
                            public PianoRollComponent::Listener,
                            public MpcPadDeckComponent::Listener,
                            public UI::ArrangementView::Listener,
+                           private juce::ValueTree::Listener,
                            private mmg::AudioEngine::Listener,
                            private mmg::AudioEngine::VisualizationListener
 {
@@ -114,6 +117,14 @@ public:
 
     /** Reload persisted MPC pad assignments after loading/creating a project. */
     void refreshMpcPadsFromProjectState();
+
+    /** Slice 10D-2: Apollo Studio Synth Inspector access & sync. */
+    UI::ApolloSynthInspector* getSynthInspector() { return synthInspector.get(); }
+    const UI::ApolloSynthInspector* getSynthInspector() const { return synthInspector.get(); }
+    void refreshSynthInspectorFromProjectState();
+    void openSynthInspectorForTrack(int trackIndex);
+    void setSynthInspectorPoppedOut(bool shouldPopOut);
+    bool isSynthInspectorPoppedOut() const noexcept { return synthInspector != nullptr && synthInspector->isPoppedOut(); }
 
     /** Currently selected track index in ArrangementView. */
     int getSelectedTrackIndex() const
@@ -277,6 +288,13 @@ private:
     // AudioEngine::Listener (Akai MPC hardware workspace controls)
     void mpcHardwareActionReceived(mmg::MpcHardwareAction action, int value, bool isPressed) override;
 
+    // juce::ValueTree::Listener (sync ProjectState synthMacro* undo/redo/.mmg changes -> AudioEngine & Inspector)
+    void valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property) override;
+    void valueTreeChildAdded(juce::ValueTree&, juce::ValueTree&) override {}
+    void valueTreeChildRemoved(juce::ValueTree&, juce::ValueTree&, int) override {}
+    void valueTreeChildOrderChanged(juce::ValueTree&, int, int) override {}
+    void valueTreeParentChanged(juce::ValueTree&) override {}
+
     // AudioEngine::VisualizationListener (called from audio thread)
     void audioSamplesReady(const float* leftSamples, 
                            const float* rightSamples, 
@@ -358,6 +376,11 @@ private:
     void applyDefaultSynthControlsToEngine(int trackIndex);
 
     bool isUpdatingDefaultSynthControls = false;
+
+    // Slice 10D-2: Compact Apollo Studio Synth Inspector (additive; defaultSynthGroup untouched)
+    std::unique_ptr<UI::ApolloSynthInspector> synthInspector;
+    std::unique_ptr<FloatingToolWindow> synthInspectorPopOutWindow;
+    bool isUpdatingSynthInspector = false;
 
     // Track mode flags (e.g., drum kit vs chromatic)
     juce::Array<bool> trackIsDrumKit;

@@ -29,6 +29,7 @@ constexpr int kBrowseInstrumentsComboId = 1000002;
 constexpr int kGeneratedMidiDisplayComboId = 1000003;
 constexpr int kSearchMenuResultId = 1000004;
 constexpr int kApolloAnalogPresetBaseId = 1001000;
+constexpr int kApolloStudioPresetBaseId = 1001100;
 constexpr int kInstalledVst3EmptyHintId = 1001999;
 constexpr int kInstalledVst3BaseId = 1002000;
 constexpr int kInstrumentMenuItemBaseId = 200000;
@@ -148,6 +149,70 @@ void appendApolloAnalogSubmenu(juce::PopupMenu& targetMenu, const juce::String& 
                            selectedInstrumentId.equalsIgnoreCase(preset.id));
     }
     targetMenu.addSubMenu("Apollo Analog (" + juce::String((int)presets.size()) + ")", analogMenu, true);
+}
+
+bool isApolloStudioId(const juce::String& instrumentId)
+{
+    return instrumentId.startsWithIgnoreCase("studio:");
+}
+
+juce::String formatApolloStudioDisplayName(const juce::String& instrumentId)
+{
+    if (!isApolloStudioId(instrumentId))
+        return {};
+
+    const auto presets = mmg::ApolloAnalogSynth::getStudioPresets();
+    for (const auto& preset : presets)
+    {
+        if (instrumentId.equalsIgnoreCase(preset.id))
+            return preset.displayName + " (Studio)";
+    }
+
+    auto slug = instrumentId.fromFirstOccurrenceOf(":", false, false).replaceCharacter('_', ' ').trim();
+    if (slug.isEmpty())
+        return "Apollo Studio";
+    return slug + " (Studio)";
+}
+
+void appendApolloStudioSubmenu(juce::PopupMenu& targetMenu, const juce::String& selectedInstrumentId)
+{
+    const auto presets = mmg::ApolloAnalogSynth::getStudioPresets();
+
+    struct StudioGroupSpec
+    {
+        mmg::SynthEngineType engine;
+        const char* title;
+    };
+    static const StudioGroupSpec kGroups[] = {
+        { mmg::SynthEngineType::FmElectricPiano, "FM / Electric Piano" },
+        { mmg::SynthEngineType::WaveguidePluck,  "Waveguide Pluck" },
+        { mmg::SynthEngineType::PhysicalDrumKit, "Physical Drums" },
+        { mmg::SynthEngineType::FormantEnsemble, "Ensemble" },
+        { mmg::SynthEngineType::VirtualAnalog,   "808 Bass" }
+    };
+
+    juce::PopupMenu studioMenu;
+    for (const auto& grp : kGroups)
+    {
+        juce::PopupMenu sub;
+        int count = 0;
+        for (int i = 0; i < (int)presets.size(); ++i)
+        {
+            const auto& preset = presets[(size_t)i];
+            if (preset.engineType != grp.engine)
+                continue;
+            const juce::String label = preset.displayName + " [" + preset.family + "]";
+            sub.addItem(kApolloStudioPresetBaseId + i,
+                        label,
+                        true,
+                        selectedInstrumentId.equalsIgnoreCase(preset.id));
+            ++count;
+        }
+        if (count > 0)
+            studioMenu.addSubMenu(juce::String(grp.title) + " (" + juce::String(count) + ")", sub, true);
+    }
+
+    targetMenu.addSubMenu("Apollo Studio (" + juce::String((int)presets.size()) + ")", studioMenu, true);
 }
 
 // Audio input selector ComboBox IDs
@@ -338,6 +403,15 @@ std::shared_ptr<const SharedInstrumentCatalog> buildCatalogFromItemLists(
         analogItem.collection = "Apollo Analog";
         appendIfUnique(analogItem);
     }
+    for (const auto& preset : mmg::ApolloAnalogSynth::getStudioPresets())
+    {
+        InstrumentMenuItem studioItem;
+        studioItem.id = preset.id;
+        studioItem.name = preset.displayName + " (Studio)";
+        studioItem.category = preset.family;
+        studioItem.collection = "Apollo Studio";
+        appendIfUnique(studioItem);
+    }
     for (const auto& item : expansionItems)
         appendIfUnique(item);
     for (const auto& item : additionalItems)
@@ -350,7 +424,7 @@ std::shared_ptr<const SharedInstrumentCatalog> buildCatalogFromItemLists(
         const auto& item = catalog->items[(size_t)i];
         if (item.id.isEmpty() || item.id == "default_sine"
             || item.id.startsWith("gm_program:") || item.id.startsWith("midi:")
-            || mmg::ApolloAnalogSynth::isApolloAnalogId(item.id))
+            || mmg::ApolloAnalogSynth::isApolloStudioSynthId(item.id))
             continue;
 
         const auto typeLabel = normalizeInstrumentTypeLabel(item.category);
@@ -502,6 +576,16 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     };
     pluginEditorButton.setVisible(false);
     addChildComponent(pluginEditorButton);
+
+    // Compact "SYN" button for Studio Synth Controls (shown ONLY when analog:* or studio:* is active)
+    synthInspectorButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcAmber.withAlpha(0.28f));
+    synthInspectorButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAmber);
+    synthInspectorButton.setTooltip("Open/Close Studio Synth Controls");
+    synthInspectorButton.onClick = [this]() {
+        listeners.call(&Listener::trackOpenSynthInspectorRequested, this);
+    };
+    synthInspectorButton.setVisible(false);
+    addChildComponent(synthInspectorButton);
 
     // Hardware Input selector (shown ONLY on Audio Tracks)
     inputCombo.setTextWhenNothingSelected("In 1 (Mono)");
@@ -696,6 +780,7 @@ void TrackHeaderComponent::updateControlsForTrackType()
         rebuildInputCombo();
     }
     updatePluginEditorButtonVisibility();
+    updateSynthInspectorButtonVisibility();
 }
 
 void TrackHeaderComponent::updatePluginEditorButtonVisibility()
@@ -705,6 +790,18 @@ void TrackHeaderComponent::updatePluginEditorButtonVisibility()
     if (pluginEditorButton.isVisible() != shouldShow)
     {
         pluginEditorButton.setVisible(shouldShow);
+        resized();
+        repaint();
+    }
+}
+
+void TrackHeaderComponent::updateSynthInspectorButtonVisibility()
+{
+    const bool shouldShow = (trackType != TrackType::Audio)
+        && mmg::ApolloAnalogSynth::isApolloStudioSynthId(selectedInstrumentId);
+    if (synthInspectorButton.isVisible() != shouldShow)
+    {
+        synthInspectorButton.setVisible(shouldShow);
         resized();
         repaint();
     }
@@ -1245,6 +1342,7 @@ void TrackHeaderComponent::resized()
         takePillBounds.clear();
         instrumentCombo.setBounds(0, 0, 0, 0);
         pluginEditorButton.setBounds(0, 0, 0, 0);
+        synthInspectorButton.setBounds(0, 0, 0, 0);
         importAudioButton.setBounds(row2.removeFromRight(50));
         row2.removeFromRight(3);
         fxButton.setBounds(row2.removeFromRight(28));
@@ -1264,6 +1362,15 @@ void TrackHeaderComponent::resized()
         else
         {
             pluginEditorButton.setBounds(0, 0, 0, 0);
+        }
+        if (synthInspectorButton.isVisible())
+        {
+            synthInspectorButton.setBounds(row2.removeFromRight(24));
+            row2.removeFromRight(3);
+        }
+        else
+        {
+            synthInspectorButton.setBounds(0, 0, 0, 0);
         }
         layoutTakePillsInRow(row2);
         instrumentCombo.setBounds(row2);
@@ -1345,6 +1452,8 @@ void TrackHeaderComponent::mouseDown(const juce::MouseEvent& event)
             menu.addItem(5, "Open in Full Piano Roll");
             if (isVst3InstrumentId(selectedInstrumentId))
                 menu.addItem(13, "Open/Close Plugin Editor");
+            if (mmg::ApolloAnalogSynth::isApolloStudioSynthId(selectedInstrumentId))
+                menu.addItem(14, "Open/Close Studio Synth Controls");
             menu.addSeparator();
             menu.addItem(6, "Delete Track");
         }
@@ -1375,6 +1484,8 @@ void TrackHeaderComponent::mouseDown(const juce::MouseEvent& event)
                     safeThis->listeners.call(&Listener::trackOpenFxChainRequested, safeThis.getComponent());
                 else if (result == 13)
                     safeThis->listeners.call(&Listener::trackOpenPluginEditorRequested, safeThis.getComponent());
+                else if (result == 14)
+                    safeThis->listeners.call(&Listener::trackOpenSynthInspectorRequested, safeThis.getComponent());
                 else if (result >= 100 && result < 108)
                 {
                     static const juce::uint32 argbs[] = {
@@ -1446,7 +1557,8 @@ void TrackHeaderComponent::mouseDoubleClick(const juce::MouseEvent& event)
 //==============================================================================
 void TrackHeaderComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property)
 {
-    juce::ignoreUnused(property);
+    if (Project::ProjectState::isSynthMacroProperty(property))
+        return;
     if (tree == boundTrackNode)
     {
         updateFromBoundNode();
@@ -1522,6 +1634,7 @@ void TrackHeaderComponent::updateFromBoundNode()
     const bool instrumentChanged = (selectedInstrumentId != instId);
     selectedInstrumentId = instId;
     updatePluginEditorButtonVisibility();
+    updateSynthInspectorButtonVisibility();
     if (instrumentChanged || instrumentCombo.getSelectedId() == 0 || isGeneratedMidiInstrumentId(selectedInstrumentId))
     {
         rebuildInstrumentCombo();
@@ -1723,6 +1836,7 @@ void TrackHeaderComponent::rebuildInstrumentCombo(bool includeCatalogSubmenus)
             rootMenu->addSeparator();
             rootMenu->addSectionHeader("Built-In Synth");
             appendApolloAnalogSubmenu(*rootMenu, selectedInstrumentId);
+            appendApolloStudioSubmenu(*rootMenu, selectedInstrumentId);
             appendInstalledVst3Submenu(*rootMenu, installedVst3Plugins, selectedInstrumentId);
 
             rootMenu->addSeparator();
@@ -1857,6 +1971,21 @@ void TrackHeaderComponent::onInstrumentSelected()
         }
     }
 
+    {
+        const auto studioPresets = mmg::ApolloAnalogSynth::getStudioPresets();
+        if (selectedId >= kApolloStudioPresetBaseId
+            && selectedId < kApolloStudioPresetBaseId + (int)studioPresets.size())
+        {
+            const auto& chosen = studioPresets[(size_t)(selectedId - kApolloStudioPresetBaseId)];
+            selectedInstrumentId = chosen.id;
+            rebuildInstrumentCombo(false);
+            setSelectedInstrument(selectedInstrumentId);
+            listeners.call(&Listener::trackInstrumentChanged, this, selectedInstrumentId);
+            syncToProjectState();
+            return;
+        }
+    }
+
     if (selectedId >= kInstalledVst3BaseId
         && selectedId < kInstalledVst3BaseId + (int)installedVst3Plugins.size())
     {
@@ -1881,6 +2010,7 @@ void TrackHeaderComponent::setSelectedInstrument(const juce::String& instrumentI
     const bool changed = (selectedInstrumentId != instrumentId);
     selectedInstrumentId = instrumentId;
     updatePluginEditorButtonVisibility();
+    updateSynthInspectorButtonVisibility();
 
     if (instrumentId == "mpc_pads")
     {
@@ -1947,6 +2077,7 @@ void TrackHeaderComponent::showInstrumentBrowserMenu()
 
     juce::PopupMenu menu;
     appendApolloAnalogSubmenu(menu, selectedInstrumentId);
+    appendApolloStudioSubmenu(menu, selectedInstrumentId);
     appendInstalledVst3Submenu(menu, installedVst3Plugins, selectedInstrumentId);
     menu.addSeparator();
     menu.addItem(kSearchMenuResultId, "Search Instruments...");
@@ -1974,6 +2105,21 @@ void TrackHeaderComponent::showInstrumentBrowserMenu()
                     && result < kApolloAnalogPresetBaseId + (int)analogPresets.size())
                 {
                     const auto& chosen = analogPresets[(size_t)(result - kApolloAnalogPresetBaseId)];
+                    safeThis->selectedInstrumentId = chosen.id;
+                    safeThis->rebuildInstrumentCombo(false);
+                    safeThis->setSelectedInstrument(safeThis->selectedInstrumentId);
+                    safeThis->listeners.call(&Listener::trackInstrumentChanged, safeThis.getComponent(), safeThis->selectedInstrumentId);
+                    safeThis->syncToProjectState();
+                    return;
+                }
+            }
+
+            {
+                const auto studioPresets = mmg::ApolloAnalogSynth::getStudioPresets();
+                if (result >= kApolloStudioPresetBaseId
+                    && result < kApolloStudioPresetBaseId + (int)studioPresets.size())
+                {
+                    const auto& chosen = studioPresets[(size_t)(result - kApolloStudioPresetBaseId)];
                     safeThis->selectedInstrumentId = chosen.id;
                     safeThis->rebuildInstrumentCombo(false);
                     safeThis->setSelectedInstrument(safeThis->selectedInstrumentId);
@@ -2164,6 +2310,9 @@ juce::String TrackHeaderComponent::currentInstrumentDisplayName() const
 
     if (mmg::ApolloAnalogSynth::isApolloAnalogId(selectedInstrumentId))
         return formatApolloAnalogDisplayName(selectedInstrumentId);
+
+    if (isApolloStudioId(selectedInstrumentId))
+        return formatApolloStudioDisplayName(selectedInstrumentId);
 
     if (isVst3InstrumentId(selectedInstrumentId))
         return formatVst3DisplayName(selectedInstrumentId, installedVst3Plugins, sharedCatalog);
@@ -2447,6 +2596,18 @@ void TrackListComponent::duplicateTrack(int index)
                 dupNode.setProperty(Project::IDs::path, srcPath, nullptr);
             if (srcPluginState.isNotEmpty())
                 projectState->setTrackPluginStateBase64(newIdx, srcPluginState, srcPluginFormat);
+            if (srcNode.isValid())
+            {
+                for (const auto& propId : Project::ProjectState::getSynthMacroPropertyIds())
+                {
+                    if (srcNode.hasProperty(propId))
+                        dupNode.setProperty(propId, srcNode.getProperty(propId), nullptr);
+                }
+                if (srcNode.hasProperty(Project::IDs::synthMacroSource))
+                    dupNode.setProperty(Project::IDs::synthMacroSource, srcNode.getProperty(Project::IDs::synthMacroSource), nullptr);
+                if (srcNode.hasProperty(Project::IDs::synthUserPresetId))
+                    dupNode.setProperty(Project::IDs::synthUserPresetId, srcNode.getProperty(Project::IDs::synthUserPresetId), nullptr);
+            }
 
             // Clone notes for the duplicated track
             auto notesNode = projectState->getState().getChildWithName(Project::IDs::NOTES);
@@ -2882,6 +3043,12 @@ void TrackListComponent::trackOpenPluginEditorRequested(TrackHeaderComponent* tr
 {
     if (track != nullptr)
         listeners.call(&Listener::trackOpenPluginEditorRequested, track->getTrackIndex());
+}
+
+void TrackListComponent::trackOpenSynthInspectorRequested(TrackHeaderComponent* track)
+{
+    if (track != nullptr)
+        listeners.call(&Listener::trackOpenSynthInspectorRequested, track->getTrackIndex());
 }
 
 void TrackListComponent::trackTakePillClicked(TrackHeaderComponent* track, int oneBasedTakeNumber)

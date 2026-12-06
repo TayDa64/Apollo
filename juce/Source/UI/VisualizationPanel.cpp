@@ -53,6 +53,25 @@ int resolveAudioChannelForProjectTrack(const Project::ProjectState& projectState
 
     return projectTrackIndex;
 }
+
+std::array<float, UI::ApolloSynthInspector::kNumMacros> synthMacrosToArray(const mmg::SynthMacroParams& p)
+{
+    return { p.tone, p.resonance, p.drive, p.attack, p.release, p.glide, p.breath, p.space };
+}
+
+mmg::SynthMacroParams arrayToSynthMacros(const std::array<float, UI::ApolloSynthInspector::kNumMacros>& a)
+{
+    mmg::SynthMacroParams p;
+    p.tone      = a[0];
+    p.resonance = a[1];
+    p.drive     = a[2];
+    p.attack    = a[3];
+    p.release   = a[4];
+    p.glide     = a[5];
+    p.breath    = a[6];
+    p.space     = a[7];
+    return p;
+}
 }
 
 //==============================================================================
@@ -78,6 +97,9 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     arrangementView->onTrackOpenPluginEditorRequested = [this](int trackIndex) {
         if (onTrackOpenPluginEditorRequested)
             onTrackOpenPluginEditorRequested(trackIndex);
+    };
+    arrangementView->onTrackOpenSynthInspectorRequested = [this](int trackIndex) {
+        openSynthInspectorForTrack(trackIndex);
     };
     addAndMakeVisible(*arrangementView);
     
@@ -348,6 +370,82 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
         persistDefaultSynthControlToProject(selectedTrackIndex, Project::IDs::defaultSynthLfoDepth, (float)defaultSynthLfoDepth.getValue());
     };
     addAndMakeVisible(defaultSynthLfoDepth);
+
+    // Slice 10D-2: Mount ApolloSynthInspector alongside untouched defaultSynthGroup
+    synthInspector = std::make_unique<UI::ApolloSynthInspector>();
+    synthInspector->onMacroLiveChanged = [this](int macroIndex, float value01) {
+        if (isUpdatingSynthInspector || selectedTrackIndex < 0)
+            return;
+        const int audioCh = resolveAudioChannelForProjectTrack(appState.getProjectState(), selectedTrackIndex);
+        if (audioCh >= 0)
+            audioEngine.setTrackSynthMacro(audioCh, macroIndex, value01);
+    };
+    synthInspector->onMacroGestureCommitted = [this](int macroIndex, float value01) {
+        if (isUpdatingSynthInspector || selectedTrackIndex < 0)
+            return;
+        const int audioCh = resolveAudioChannelForProjectTrack(appState.getProjectState(), selectedTrackIndex);
+        if (audioCh >= 0)
+            audioEngine.setTrackSynthMacro(audioCh, macroIndex, value01);
+        appState.getProjectState().setTrackSynthMacro(selectedTrackIndex, macroIndex, value01, true);
+    };
+    synthInspector->onResetMacrosRequested = [this]() {
+        if (selectedTrackIndex < 0)
+            return;
+        const int audioCh = resolveAudioChannelForProjectTrack(appState.getProjectState(), selectedTrackIndex);
+        appState.getProjectState().clearTrackSynthMacros(selectedTrackIndex, true);
+        if (audioCh >= 0)
+            audioEngine.resetTrackSynthMacrosToPreset(audioCh);
+        refreshSynthInspectorFromProjectState();
+    };
+    synthInspector->onPresetSelected = [this](const juce::String& presetId) {
+        if (isUpdatingSynthInspector || selectedTrackIndex < 0)
+            return;
+        if (!mmg::ApolloAnalogSynth::isApolloStudioSynthId(presetId))
+            return;
+        appState.getProjectState().clearTrackSynthMacros(selectedTrackIndex, false);
+        arrangementTrackInstrumentSelected(selectedTrackIndex, presetId);
+        refreshSynthInspectorFromProjectState();
+    };
+    synthInspector->onUserPresetSelected = [this](const juce::String& basePresetId,
+                                                  const std::array<float, UI::ApolloSynthInspector::kNumMacros>& macros,
+                                                  const juce::String& userPresetId) {
+        if (isUpdatingSynthInspector || selectedTrackIndex < 0)
+            return;
+        if (!mmg::ApolloAnalogSynth::isApolloStudioSynthId(basePresetId))
+            return;
+        auto& ps = appState.getProjectState();
+        ps.clearTrackSynthMacros(selectedTrackIndex, false);
+        arrangementTrackInstrumentSelected(selectedTrackIndex, basePresetId);
+
+        const int audioCh = resolveAudioChannelForProjectTrack(ps, selectedTrackIndex);
+        if (audioCh >= 0)
+            audioEngine.setTrackSynthMacros(audioCh, arrayToSynthMacros(macros));
+
+        auto trackNode = ps.getTrackNode(selectedTrackIndex);
+        if (trackNode.isValid() && !Project::ProjectState::isAudioTrack(trackNode))
+        {
+            auto& um = ps.getUndoManager();
+            um.beginNewTransaction("Load Synth User Preset");
+            const auto& propIds = Project::ProjectState::getSynthMacroPropertyIds();
+            for (int i = 0; i < UI::ApolloSynthInspector::kNumMacros; ++i)
+                trackNode.setProperty(propIds[static_cast<size_t>(i)], macros[static_cast<size_t>(i)], &um);
+            trackNode.setProperty(Project::IDs::synthMacroSource, "user", &um);
+            if (userPresetId.isNotEmpty())
+                trackNode.setProperty(Project::IDs::synthUserPresetId, userPresetId, &um);
+        }
+        refreshSynthInspectorFromProjectState();
+    };
+    synthInspector->onPopOutToggled = [this](bool shouldPopOut) {
+        setSynthInspectorPoppedOut(shouldPopOut);
+    };
+    synthInspector->onCollapseToggled = [this](bool /*isCollapsed*/) {
+        resized();
+        repaint();
+    };
+    addChildComponent(*synthInspector);
+
+    // Listen for ProjectState synthMacro* undo/redo/.mmg changes
+    appState.getProjectState().addStateListener(this);
     
     // Initialize with Arrange view visible
     currentTab = 0;
@@ -548,6 +646,15 @@ void VisualizationPanel::refreshMpcPadsFromProjectState()
 
 VisualizationPanel::~VisualizationPanel()
 {
+    appState.getProjectState().removeStateListener(this);
+
+    if (synthInspectorPopOutWindow != nullptr)
+    {
+        synthInspectorPopOutWindow->setVisible(false);
+        synthInspectorPopOutWindow->clearContentComponent();
+        synthInspectorPopOutWindow.reset();
+    }
+
     // Unregister from audio engine
     audioEngine.removeListener(this);
     audioEngine.removeVisualizationListener(this);
@@ -623,7 +730,16 @@ void VisualizationPanel::resized()
     // Content area
     // Needs enough vertical space for labels + visible slider tracks/thumbs.
     // (On high DPI, the previous 92px effectively collapsed slider hit targets.)
-    int synthStripHeight = defaultSynthGroup.isVisible() ? 148 : 0;
+    int synthStripHeight = 0;
+    const bool showDefaultSynth = defaultSynthGroup.isVisible();
+    const bool showDockedInspector = !showDefaultSynth
+        && synthInspector != nullptr
+        && synthInspector->isVisible()
+        && !synthInspector->isPoppedOut();
+    if (showDefaultSynth)
+        synthStripHeight = 148;
+    else if (showDockedInspector)
+        synthStripHeight = synthInspector->getPreferredHeight();
     auto synthArea = bounds.removeFromBottom(synthStripHeight);
     auto contentArea = bounds;
     
@@ -659,7 +775,7 @@ void VisualizationPanel::resized()
         studioBrowser->setBounds(contentArea);
     browserPoppedOutLabel.setBounds(contentArea);
 
-    if (synthStripHeight > 0)
+    if (showDefaultSynth && synthStripHeight > 0)
     {
         defaultSynthGroup.setBounds(synthArea.reduced(6, 4));
 
@@ -697,6 +813,10 @@ void VisualizationPanel::resized()
         layoutLabeled(defaultSynthCutoffLabel, defaultSynthCutoff, b1.reduced(6, 0));
         layoutLabeled(defaultSynthLfoRateLabel, defaultSynthLfoRate, b2.reduced(6, 0));
         layoutLabeled(defaultSynthLfoDepthLabel, defaultSynthLfoDepth, b3.reduced(6, 0));
+    }
+    else if (showDockedInspector && synthStripHeight > 0)
+    {
+        synthInspector->setBounds(synthArea);
     }
 }
 
@@ -1744,6 +1864,217 @@ void VisualizationPanel::updateDefaultSynthControlsVisibility()
 
     if (shouldShow)
         defaultSynthTitle.setText("Track " + juce::String(selectedTrackIndex + 1), juce::dontSendNotification);
+
+    refreshSynthInspectorFromProjectState();
+}
+
+void VisualizationPanel::refreshSynthInspectorFromProjectState()
+{
+    if (synthInspector == nullptr)
+        return;
+
+    const bool inRelevantTab = (currentTab == 0 || currentTab == 1);
+    bool isStudioSynth = false;
+    juce::String instrumentId;
+    juce::String trackName;
+
+    if (selectedTrackIndex >= 0)
+    {
+        auto& ps = appState.getProjectState();
+        auto trackNode = ps.findTrackNode(selectedTrackIndex);
+        if (trackNode.isValid())
+        {
+            if (!Project::ProjectState::isAudioTrack(trackNode))
+            {
+                instrumentId = trackNode.getProperty(Project::IDs::instrumentId).toString().trim();
+                trackName = trackNode.getProperty(Project::IDs::name).toString().trim();
+                isStudioSynth = mmg::ApolloAnalogSynth::isApolloStudioSynthId(instrumentId);
+            }
+        }
+        else if (selectedTrackIndex < trackInstrumentIds.size())
+        {
+            instrumentId = trackInstrumentIds.getReference(selectedTrackIndex).trim();
+            isStudioSynth = mmg::ApolloAnalogSynth::isApolloStudioSynthId(instrumentId);
+        }
+    }
+
+    if (trackName.isEmpty() && selectedTrackIndex >= 0)
+        trackName = "Track " + juce::String(selectedTrackIndex + 1);
+
+    const bool shouldShow = (inRelevantTab || synthInspector->isPoppedOut())
+        && isStudioSynth
+        && selectedTrackIndex >= 0;
+
+    bool needsLayout = false;
+
+    if (shouldShow)
+    {
+        auto& ps = appState.getProjectState();
+        const auto defaultArr = synthMacrosToArray(mmg::ApolloAnalogSynth::getPresetDefaultMacros(instrumentId));
+        std::array<float, UI::ApolloSynthInspector::kNumMacros> currentArr = defaultArr;
+        bool modified = ps.hasAnyTrackSynthMacros(selectedTrackIndex);
+        for (int i = 0; i < UI::ApolloSynthInspector::kNumMacros; ++i)
+        {
+            currentArr[static_cast<size_t>(i)] = ps.getTrackSynthMacro(selectedTrackIndex, i, defaultArr[static_cast<size_t>(i)]);
+            if (std::abs(currentArr[static_cast<size_t>(i)] - defaultArr[static_cast<size_t>(i)]) > 0.004f)
+                modified = true;
+        }
+
+        juce::ScopedValueSetter<bool> guard(isUpdatingSynthInspector, true);
+        synthInspector->bindToTrack(selectedTrackIndex, trackName, instrumentId, currentArr, defaultArr, modified);
+
+        if (!synthInspector->isPoppedOut())
+        {
+            if (!synthInspector->isVisible())
+            {
+                synthInspector->setVisible(true);
+                needsLayout = true;
+            }
+        }
+        else if (synthInspectorPopOutWindow != nullptr)
+        {
+            synthInspectorPopOutWindow->setName("Apollo Studio Synth - " + trackName);
+        }
+    }
+    else
+    {
+        if (synthInspector->isPoppedOut())
+        {
+            setSynthInspectorPoppedOut(false);
+            needsLayout = true;
+        }
+        if (synthInspector->isVisible())
+        {
+            synthInspector->setVisible(false);
+            needsLayout = true;
+        }
+    }
+
+    if (needsLayout)
+    {
+        resized();
+        repaint();
+    }
+}
+
+void VisualizationPanel::openSynthInspectorForTrack(int trackIndex)
+{
+    if (trackIndex < 0)
+        return;
+
+    if (currentTab != 0 && currentTab != 1)
+        showTab(0);
+
+    arrangementTrackSelected(trackIndex);
+
+    if (synthInspector != nullptr)
+    {
+        synthInspector->setCollapsed(false);
+        refreshSynthInspectorFromProjectState();
+        if (synthInspector->isPoppedOut() && synthInspectorPopOutWindow != nullptr)
+        {
+            synthInspectorPopOutWindow->setVisible(true);
+            synthInspectorPopOutWindow->toFront(true);
+        }
+        else
+        {
+            resized();
+            repaint();
+            synthInspector->grabKeyboardFocus();
+        }
+    }
+}
+
+void VisualizationPanel::setSynthInspectorPoppedOut(bool shouldPopOut)
+{
+    if (synthInspector == nullptr)
+        return;
+
+    const bool currentlyPopped = synthInspector->isPoppedOut();
+    if (currentlyPopped == shouldPopOut && (!shouldPopOut || synthInspectorPopOutWindow != nullptr))
+        return;
+
+    if (shouldPopOut)
+    {
+        removeChildComponent(synthInspector.get());
+        synthInspector->setPoppedOut(true);
+        synthInspector->setCollapsed(false);
+        synthInspector->setVisible(true);
+
+        if (synthInspectorPopOutWindow == nullptr)
+        {
+            const juce::String title = "Apollo Studio Synth - "
+                + (synthInspector->getBoundTrackName().isNotEmpty()
+                       ? synthInspector->getBoundTrackName()
+                       : juce::String("Track " + juce::String(selectedTrackIndex + 1)));
+            synthInspectorPopOutWindow = std::make_unique<FloatingToolWindow>(
+                title, AppColours::surface, synthInspector.get());
+            synthInspectorPopOutWindow->onWindowClosed = [this]() {
+                setSynthInspectorPoppedOut(false);
+            };
+        }
+        synthInspectorPopOutWindow->present(640, UI::ApolloSynthInspector::kExpandedHeight + 8, this);
+    }
+    else
+    {
+        if (synthInspectorPopOutWindow != nullptr)
+        {
+            synthInspectorPopOutWindow->setVisible(false);
+            synthInspectorPopOutWindow->clearContentComponent();
+            synthInspectorPopOutWindow.reset();
+        }
+        synthInspector->setPoppedOut(false);
+        addChildComponent(*synthInspector);
+        refreshSynthInspectorFromProjectState();
+    }
+
+    resized();
+    repaint();
+}
+
+void VisualizationPanel::valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property)
+{
+    if (!tree.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(tree))
+        return;
+
+    const int trackIdx = static_cast<int>(tree.getProperty(Project::IDs::index, -1));
+    if (trackIdx < 0)
+        return;
+
+    if (Project::ProjectState::isSynthMacroProperty(property))
+    {
+        auto& ps = appState.getProjectState();
+        const int audioCh = resolveAudioChannelForProjectTrack(ps, trackIdx);
+        if (audioCh >= 0)
+        {
+            const juce::String instId = tree.getProperty(Project::IDs::instrumentId).toString().trim();
+            if (!ps.hasAnyTrackSynthMacros(trackIdx))
+            {
+                audioEngine.resetTrackSynthMacrosToPreset(audioCh);
+            }
+            else
+            {
+                const auto& propIds = Project::ProjectState::getSynthMacroPropertyIds();
+                const auto defaultArr = synthMacrosToArray(mmg::ApolloAnalogSynth::getPresetDefaultMacros(instId));
+                for (int i = 0; i < UI::ApolloSynthInspector::kNumMacros; ++i)
+                {
+                    if (property == propIds[static_cast<size_t>(i)])
+                    {
+                        const float val = ps.getTrackSynthMacro(trackIdx, i, defaultArr[static_cast<size_t>(i)]);
+                        audioEngine.setTrackSynthMacro(audioCh, i, val);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (trackIdx == selectedTrackIndex && !isUpdatingSynthInspector)
+            refreshSynthInspectorFromProjectState();
+    }
+    else if (property == Project::IDs::instrumentId && trackIdx == selectedTrackIndex && !isUpdatingSynthInspector)
+    {
+        updateDefaultSynthControlsVisibility();
+    }
 }
 
 void VisualizationPanel::arrangementTrackLoadSF2Requested(int trackIndex)

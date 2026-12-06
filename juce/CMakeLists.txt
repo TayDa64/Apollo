@@ -208,6 +208,8 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/UI/AudioSettingsDialog.h
     Source/UI/VisualizationPanel.cpp
     Source/UI/VisualizationPanel.h
+    Source/UI/ApolloSynthInspector.cpp
+    Source/UI/ApolloSynthInspector.h
     
     # Mixer UI
     Source/UI/Mixer/LevelMeter.cpp
@@ -713,6 +715,8 @@ target_sources(ApolloAudioTrackTests PRIVATE
     Source/Audio/ExpansionInstrumentLoader.h
     Source/Project/ProjectState.cpp
     Source/Project/ProjectState.h
+    Source/UI/ApolloSynthInspector.cpp
+    Source/UI/ApolloSynthInspector.h
     Source/Application/AppState.cpp
     Source/Application/AppState.h
     Source/Application/AppConfig.h
@@ -855,6 +859,8 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/UI/TakeLaneComponent.h
     Source/UI/VisualizationPanel.cpp
     Source/UI/VisualizationPanel.h
+    Source/UI/ApolloSynthInspector.cpp
+    Source/UI/ApolloSynthInspector.h
     Source/UI/TrackList/TrackHeaderComponent.cpp
     Source/UI/TrackList/TrackHeaderComponent.h
     Source/UI/TrackList/ArrangementView.cpp
@@ -966,6 +972,8 @@ target_sources(ApolloLifecycleAndLiveMixTests PRIVATE
     Source/Audio/ExpansionInstrumentLoader.h
     Source/Project/ProjectState.cpp
     Source/Project/ProjectState.h
+    Source/UI/ApolloSynthInspector.cpp
+    Source/UI/ApolloSynthInspector.h
     Source/Application/AppState.cpp
     Source/Application/AppState.h
     Source/Application/AppConfig.h

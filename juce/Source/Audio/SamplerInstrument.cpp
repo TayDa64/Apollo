@@ -9,6 +9,8 @@
 */
 
 #include "SamplerInstrument.h"
+#include <cmath>
+#include <vector>
 
 namespace mmg
 {
@@ -23,23 +25,29 @@ ZonedSamplerSound::ZonedSamplerSound(const juce::String& soundName,
                                      int midiNoteForNormalPitch,
                                      double attackTimeSecs,
                                      double releaseTimeSecs,
-                                     double maxSampleLengthSecs)
+                                     double maxSampleLengthSecs,
+                                     bool isChromaticZone)
     : name(soundName),
-      sourceSampleRate(source.sampleRate),
+      sourceSampleRate(source.sampleRate > 0.0 ? source.sampleRate : 44100.0),
+      isChromatic(isChromaticZone),
       midiNotes(notes),
-      midiRootNote(midiNoteForNormalPitch)
+      midiRootNote(juce::jlimit(0, 127, midiNoteForNormalPitch))
 {
     // Calculate sample length
-    int numSamples = (int)juce::jmin((juce::int64)source.lengthInSamples,
-                                     (juce::int64)(maxSampleLengthSecs * source.sampleRate));
+    const int numSamples = (int)juce::jmax<juce::int64>(
+        0,
+        juce::jmin((juce::int64)source.lengthInSamples,
+                   (juce::int64)(maxSampleLengthSecs * sourceSampleRate)));
     
     length = numSamples;
     
-    // Read audio data
-    data = std::make_unique<juce::AudioBuffer<float>>(
-        juce::jmin(2, (int)source.numChannels), numSamples + 4);
+    // Read audio data with zeroed interpolation guard samples at the tail
+    const int numChannels = juce::jlimit(1, 2, (int)source.numChannels);
+    data = std::make_unique<juce::AudioBuffer<float>>(numChannels, numSamples + 4);
+    data->clear();
     
-    source.read(data.get(), 0, numSamples + 4, 0, true, true);
+    if (numSamples > 0)
+        source.read(data.get(), 0, numSamples, 0, true, true);
     
     // Set ADSR parameters
     adsrParams.attack = (float)attackTimeSecs;
@@ -83,13 +91,20 @@ void ZonedSamplerVoice::startNote(int midiNoteNumber, float velocity,
 {
     if (auto* sound = dynamic_cast<const ZonedSamplerSound*>(s))
     {
-        // Calculate pitch ratio based on distance from root note
-        double rootFreq = juce::MidiMessage::getMidiNoteInHertz(sound->midiRootNote);
-        double noteFreq = juce::MidiMessage::getMidiNoteInHertz(midiNoteNumber);
+        // Non-chromatic drums always play at exact unity pitch (adjusted only for source/playback sample rate).
+        // Chromatic keygroups pitch-shift relative to midiRootNote.
         const double playbackSr = getSampleRate() > 0.0 ? getSampleRate() : 44100.0;
         const double sourceSr = sound->sourceSampleRate > 0.0 ? sound->sourceSampleRate : playbackSr;
         
-        pitchRatio = noteFreq / rootFreq * (sourceSr / playbackSr);
+        if (!sound->isChromatic)
+        {
+            pitchRatio = sourceSr / playbackSr;
+        }
+        else
+        {
+            pitchRatio = std::pow(2.0, (midiNoteNumber - sound->midiRootNote) / 12.0)
+                         * (sourceSr / playbackSr);
+        }
         
         sourceSamplePosition = 0.0;
         
@@ -143,6 +158,12 @@ void ZonedSamplerVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
         
         while (--numSamples >= 0)
         {
+            if (playingSound->length <= 0 || sourceSamplePosition >= playingSound->length)
+            {
+                stopNote(0.0f, false);
+                break;
+            }
+
             auto pos = (int)sourceSamplePosition;
             auto alpha = (float)(sourceSamplePosition - pos);
             auto invAlpha = 1.0f - alpha;
@@ -170,7 +191,7 @@ void ZonedSamplerVoice::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
             sourceSamplePosition += pitchRatio;
             
             // Check if we've reached the end of the sample
-            if (sourceSamplePosition > playingSound->length)
+            if (sourceSamplePosition >= playingSound->length)
             {
                 stopNote(0.0f, false);
                 break;
@@ -209,24 +230,18 @@ bool SamplerInstrument::loadFromDefinition(const InstrumentDefinition& definitio
     DBG("SamplerInstrument::loadFromDefinition - " << definition.name 
         << " (" << definition.zones.size() << " zones)");
     
-    clear();
-    
-    instrumentId = definition.id;
-    instrumentName = definition.name;
-    
-    // Update ADSR from definition
-    adsrParams.attack = definition.attack;
-    adsrParams.decay = definition.decay;
-    adsrParams.sustain = definition.sustain;
-    adsrParams.release = definition.release;
-    
-    // Set polyphony
-    setPolyphony(definition.polyphony);
-    
-    int loadedZones = 0;
+    // Stage ADSR and decode all sample zones into a temporary list FIRST.
+    // Never clear existing working sounds until at least one valid zone is decoded.
+    juce::ADSR::Parameters stagedAdsr;
+    stagedAdsr.attack = definition.attack;
+    stagedAdsr.decay = definition.decay;
+    stagedAdsr.sustain = definition.sustain;
+    stagedAdsr.release = definition.release;
+
+    std::vector<juce::SynthesiserSound::Ptr> stagedSounds;
+    stagedSounds.reserve(definition.zones.size());
     int failedZones = 0;
     
-    // Load each sample zone
     for (const auto& zone : definition.zones)
     {
         if (!zone.sampleFile.existsAsFile())
@@ -238,37 +253,66 @@ bool SamplerInstrument::loadFromDefinition(const InstrumentDefinition& definitio
         std::unique_ptr<juce::AudioFormatReader> reader(
             formatManager.createReaderFor(zone.sampleFile));
         
-        if (!reader)
+        if (!reader || reader->lengthInSamples <= 0 || reader->numChannels == 0 || reader->sampleRate <= 0.0)
         {
             failedZones++;
             continue;
         }
         
         // Create note range for this zone
+        const int clampedLow = juce::jlimit(0, 127, zone.lowNote);
+        const int clampedHigh = juce::jlimit(clampedLow, 127, zone.highNote);
+
         juce::BigInteger midiNotes;
-        midiNotes.setRange(zone.lowNote, zone.highNote - zone.lowNote + 1, true);
+        midiNotes.setRange(clampedLow, clampedHigh - clampedLow + 1, true);
         
-        // Create sound with zone parameters
-        auto* sound = new ZonedSamplerSound(zone.sampleName,
-                                            *reader,
-                                            midiNotes,
-                                            zone.rootNote,
-                                            adsrParams.attack,
-                                            adsrParams.release,
-                                            10.0); // Max 10 second samples
+        // Create sound with zone parameters (preserving isChromatic and reader->sampleRate)
+        juce::ReferenceCountedObjectPtr<ZonedSamplerSound> sound(
+            new ZonedSamplerSound(zone.sampleName,
+                                  *reader,
+                                  midiNotes,
+                                  zone.rootNote,
+                                  stagedAdsr.attack,
+                                  stagedAdsr.release,
+                                  10.0, // Max 10 second samples
+                                  definition.isChromatic));
+
+        if (sound->getAudioData() == nullptr || sound->getAudioData()->getNumSamples() <= 0)
+        {
+            failedZones++;
+            continue;
+        }
         
-        sound->setEnvelopeParameters(adsrParams);
-        synth.addSound(sound);
-        
-        loadedZones++;
+        sound->setEnvelopeParameters(stagedAdsr);
+        stagedSounds.emplace_back(sound.get());
     }
     
-    loaded = loadedZones > 0;
+    const int stagedLoadedZones = (int)stagedSounds.size();
+    if (stagedLoadedZones <= 0)
+    {
+        DBG("SamplerInstrument: " << definition.name
+            << " - staging failed (0/" << definition.zones.size()
+            << " zones decoded, " << failedZones << " failed); prior state preserved");
+        return false;
+    }
+
+    // Commit transactionally only after stagedLoadedZones > 0
+    clear();
+
+    instrumentId = definition.id;
+    instrumentName = definition.name;
+    adsrParams = stagedAdsr;
+    setPolyphony(definition.polyphony);
+
+    for (const auto& sound : stagedSounds)
+        synth.addSound(sound);
+
+    loaded = true;
     
-    DBG("SamplerInstrument: " << instrumentName << " - loaded " << loadedZones 
+    DBG("SamplerInstrument: " << instrumentName << " - loaded " << stagedLoadedZones 
         << "/" << definition.zones.size() << " zones");
     
-    return loaded;
+    return true;
 }
 
 void SamplerInstrument::clear()

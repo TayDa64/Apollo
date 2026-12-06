@@ -519,6 +519,16 @@ void MidiPlayer::renderNextBlock(juce::AudioBuffer<float>& buffer, int numSample
                     const int bank = getEffectiveBankForChannelIndex(trackIndex);
                     midiListener->midiProgramChange(trackIndex, msg.getProgramChangeNumber(), bank);
                 }
+                else if (msg.isChannelPressure())
+                {
+                    const float pressure01 = juce::jlimit(0.0f, 1.0f, msg.getChannelPressureValue() / 127.0f);
+                    midiListener->midiAftertouch(trackIndex, pressure01, sampleOffset);
+                }
+                else if (msg.isAftertouch())
+                {
+                    const float pressure01 = juce::jlimit(0.0f, 1.0f, msg.getAfterTouchValue() / 127.0f);
+                    midiListener->midiAftertouch(trackIndex, pressure01, sampleOffset);
+                }
             }
             
             // Also feed to internal synth (fallback sine waves for unmapped instruments)

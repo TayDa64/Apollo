@@ -126,7 +126,10 @@ public:
     //==========================================================================
     
     /** Get all loaded expansions. */
-    const std::map<juce::String, ExpansionDefinition>& getExpansions() const { return expansions; }
+    const std::map<juce::String, ExpansionDefinition>& getExpansions() const;
+
+    /** Thread-safe snapshot copy of all loaded expansions. */
+    std::map<juce::String, ExpansionDefinition> getExpansionsSnapshot() const;
     
     /** Get expansion by ID. */
     const ExpansionDefinition* getExpansion(const juce::String& id) const;
@@ -136,6 +139,12 @@ public:
     
     /** Get a specific instrument by ID. */
     const InstrumentDefinition* getInstrument(const juce::String& instrumentId) const;
+
+    /** Thread-safe copy of a specific instrument by ID. */
+    bool getInstrumentCopy(const juce::String& instrumentId, InstrumentDefinition& outInstrument) const;
+
+    /** Parse a single XPM file directly from disk without requiring a prior catalog scan or ID lookup. */
+    bool loadXpmFileDirectly(const juce::File& xpmFile, InstrumentDefinition& outInstrument) const;
     
     /** Get all instruments in a category (across all expansions). */
     std::vector<const InstrumentDefinition*> getInstrumentsInCategory(const juce::String& category) const;
@@ -151,7 +160,14 @@ private:
     // XPM Parsing
     //==========================================================================
     
-    bool parseXpmFile(const juce::File& xpmFile, InstrumentDefinition& outInstrument);
+    bool parseXpmFile(const juce::File& xpmFile, InstrumentDefinition& outInstrument) const;
+    bool parseXpmFileInternal(const juce::File& xpmFile,
+                              InstrumentDefinition& outInstrument,
+                              bool* outHasExplicitProgramType) const;
+    static int inferRootNoteFromSampleName(const juce::String& sampleName, int lowNote, int highNote);
+    static juce::File resolveSampleFile(const juce::File& xpmDir,
+                                        const juce::String& sampleName,
+                                        const juce::String& sampleFileHint);
     juce::String categorizeInstrument(const juce::String& filename) const;
     juce::String categorizeInstrumentFromPath(const juce::File& xpmFile,
                                               const juce::File& rootFolder,
@@ -167,6 +183,7 @@ private:
     // Members
     //==========================================================================
     
+    mutable juce::CriticalSection loaderLock;
     std::map<juce::String, ExpansionDefinition> expansions;
     std::map<juce::String, InstrumentDefinition> instrumentLookup; // Quick lookup by ID
     

@@ -563,6 +563,7 @@ public:
         void chokeNote(int note, int sampleOffset = 0);
         void setPitchWheel(int pitchWheelValue, int sampleOffset = 0) noexcept;
         void handleControlChange(int controllerNumber, int controllerValue, int sampleOffset = 0) noexcept;
+        void setAftertouch(float pressure01, int sampleOffset = 0) noexcept;
         void handleProgramChange(int programNumber, int bankNumber = 0);
 
         // Expressive MIDI state inspection (lock-free atomic getters)
@@ -574,9 +575,20 @@ public:
         int getLastPortamentoTime() const noexcept { return lastPortamentoTime.load(std::memory_order_relaxed); }
         int getLastBrightness() const noexcept { return lastBrightness.load(std::memory_order_relaxed); }
         float getPitchRangeSemitones() const noexcept { return lastPitchRangeSemitones.load(std::memory_order_relaxed); }
+        float getLastAftertouch() const noexcept { return lastAftertouch.load(std::memory_order_relaxed); }
         
         // Load a sample file (WAV, AIFF, etc.) - legacy simple sample loading
         void loadSample(const juce::File& file, juce::AudioFormatManager& formatManager);
+
+        // Transactional single-sample load (returns false without touching prior instrument on decode failure)
+        bool loadSampleFile(const juce::File& file,
+                            juce::AudioFormatManager& formatManager,
+                            const juce::String& explicitInstrumentId = {});
+
+        // Load an instrument directly from an InstrumentDefinition (transactional)
+        bool loadInstrument(const InstrumentDefinition& definition,
+                            juce::AudioFormatManager& formatManager,
+                            const juce::String& explicitInstrumentId = {});
         
         // Load an instrument from expansion by ID
         bool loadInstrumentById(const juce::String& instrumentId, 
@@ -592,8 +604,17 @@ public:
         // Load SFZ instrument file
         bool loadSFZ(const juce::File& sfzFile, const juce::String& explicitInstrumentId = {});
 
-        // Load a built-in Apollo Analog DSP synth preset ("analog:<preset>")
-        bool loadApolloAnalogPreset(const juce::String& presetId);
+        // Load a built-in Apollo Studio/Analog DSP synth preset ("analog:*" or "studio:*")
+        bool loadApolloAnalogPreset(const juce::String& presetId, bool preserveCachedMacros = false);
+
+        // Per-track 8-macro Studio Synth controls (lock-free atomic live updates + preset reset)
+        bool setSynthMacro(int macroIndex, float value01);
+        bool setSynthMacro(const juce::String& name, float value01);
+        float getSynthMacro(int macroIndex) const;
+        float getSynthMacro(const juce::String& name) const;
+        SynthMacroParams getSynthMacros() const;
+        void setSynthMacros(const SynthMacroParams& params);
+        void resetSynthMacrosToPreset();
 
         // Load a hosted third-party instrument plugin (VST3 / custom IHostedInstrument)
         bool loadHostedInstrument(std::unique_ptr<IHostedInstrument> plugin,
@@ -611,21 +632,26 @@ public:
         // Full clean-slate reset for song/project switches (instruments, mix, default synth, expressive CCs)
         void resetToCleanState();
 
+        // Active instrument type enumeration
+        enum class InstrumentType { None, SimpleSynth, ExpansionSampler, SF2, SFZ, MpcSampleTrack, ApolloAnalog, HostedPlugin };
+
         // Mark track as an MPC Sample Track (audio is rendered exclusively by MpcPadSampler; default sine never plays)
         void setMpcSampleTrack(bool enabled);
-        bool isMpcSampleTrack() const { return activeInstrumentType == InstrumentType::MpcSampleTrack; }
+        bool isMpcSampleTrack() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType == InstrumentType::MpcSampleTrack; }
         
         // Get currently loaded instrument info
-        juce::String getInstrumentId() const { return currentInstrumentId; }
-        juce::String getInstrumentName() const { return currentInstrumentName; }
-        bool hasInstrument() const { return sampler.isLoaded(); }
-        bool isUsingSF2() const { return activeInstrumentType == InstrumentType::SF2 && sf2Instrument && sf2Instrument->isLoaded(); }
-        bool isUsingSFZ() const { return activeInstrumentType == InstrumentType::SFZ && sfzInstrument && sfzInstrument->isLoaded(); }
-        bool isUsingApolloAnalog() const { return activeInstrumentType == InstrumentType::ApolloAnalog && analogSynth != nullptr; }
+        juce::String getInstrumentId() const { const juce::ScopedLock sl(trackLock); return currentInstrumentId; }
+        juce::String getInstrumentName() const { const juce::ScopedLock sl(trackLock); return currentInstrumentName; }
+        InstrumentType getLoadedInstrumentType() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType; }
+        bool hasInstrument() const { const juce::ScopedLock sl(trackLock); return sampler != nullptr && sampler->isLoaded(); }
+        bool isUsingExpansionSampler() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType == InstrumentType::ExpansionSampler && sampler != nullptr && sampler->isLoaded(); }
+        bool isUsingSF2() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType == InstrumentType::SF2 && sf2Instrument && sf2Instrument->isLoaded(); }
+        bool isUsingSFZ() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType == InstrumentType::SFZ && sfzInstrument && sfzInstrument->isLoaded(); }
+        bool isUsingApolloAnalog() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType == InstrumentType::ApolloAnalog && analogSynth != nullptr; }
         bool isUsingHostedPlugin() const noexcept { return activeInstrumentType == InstrumentType::HostedPlugin && hostedPlugin != nullptr; }
-        bool isUsingDefaultSynth() const { return activeInstrumentType == InstrumentType::SimpleSynth && !usingSingleSample; }
+        bool isUsingDefaultSynth() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType == InstrumentType::SimpleSynth && !usingSingleSample; }
         bool isUsingSingleSample() const noexcept { return usingSingleSample; }
-        int getActiveSf2Preset() const { return (sf2Instrument && sf2Instrument->isLoaded()) ? sf2Instrument->getActivePreset() : -1; }
+        int getActiveSf2Preset() const { const juce::ScopedLock sl(trackLock); return (sf2Instrument && sf2Instrument->isLoaded()) ? sf2Instrument->getActivePreset() : -1; }
         
         void setVolume(float newVolume);
         float getVolume() const { return volume.load(); }
@@ -680,12 +706,10 @@ public:
         juce::String name;
         juce::AudioFormatManager& formatManager;
         
-        // Instrument type enumeration
-        enum class InstrumentType { None, SimpleSynth, ExpansionSampler, SF2, SFZ, MpcSampleTrack, ApolloAnalog, HostedPlugin };
         InstrumentType activeInstrumentType = InstrumentType::SimpleSynth;
         
-        // Sampler instrument (for expansion instruments)
-        SamplerInstrument sampler;
+        // Sampler instrument (for expansion instruments; heap-owned for transactional staging)
+        std::unique_ptr<SamplerInstrument> sampler { std::make_unique<SamplerInstrument>() };
         juce::String currentInstrumentId;
         juce::String currentInstrumentName;
         
@@ -695,8 +719,11 @@ public:
         // SFZ instrument
         std::unique_ptr<SFZInstrument> sfzInstrument;
 
-        // Built-in Apollo Analog DSP synth
+        // Built-in Apollo Studio/Analog DSP synth (once allocated, kept alive until ~Track for lock-free macro access)
         std::unique_ptr<ApolloAnalogSynth> analogSynth;
+        std::atomic<ApolloAnalogSynth*> fastAnalogSynth { nullptr };
+        std::array<std::atomic<float>, ApolloAnalogSynth::kNumMacros> cachedSynthMacros {};
+        std::atomic<bool> hasCachedSynthMacros { false };
 
         // Hosted third-party instrument plugin (VST3 / IHostedInstrument)
         std::unique_ptr<IHostedInstrument> hostedPlugin;
@@ -723,11 +750,12 @@ public:
         std::atomic<float> rmsLevel { 0.0f };
         std::atomic<float> peakLevel { 0.0f };
 
-        // Lock-free audio-thread queue for expressive MIDI (pitchwheel & CC)
+        // Lock-free audio-thread queue for expressive MIDI (pitchwheel, CC & aftertouch)
         enum class ExpressiveKind : uint8_t
         {
             PitchWheel = 0,
-            ControlChange = 1
+            ControlChange = 1,
+            Aftertouch = 2
         };
 
         struct ExpressiveMidiEvent
@@ -758,13 +786,14 @@ public:
         std::atomic<int> lastPortamentoTime { 0 };
         std::atomic<int> lastBrightness { 64 };
         std::atomic<float> lastPitchRangeSemitones { 2.0f };
+        std::atomic<float> lastAftertouch { 0.0f };
         std::atomic<int> trackRpnMsb { 127 };
         std::atomic<int> trackRpnLsb { 127 };
         std::atomic<int> trackRpnDataMsb { 2 };
 
         juce::AudioBuffer<float> renderTempBuffer;
         juce::MidiBuffer midiBuffer;
-        juce::CriticalSection trackLock;
+        mutable juce::CriticalSection trackLock;
         
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Track)
     };
@@ -785,6 +814,15 @@ public:
 
     /** Set a numeric parameter on a track's Default Synth ("Default (Sine)"). */
     void setTrackDefaultSynthParam(int trackIndex, DefaultSynthParam param, float value);
+
+    /** Per-track 8-macro controls for built-in Apollo Analog & Apollo Studio synths. */
+    bool setTrackSynthMacro(int trackIndex, int macroIndex, float value01);
+    bool setTrackSynthMacro(int trackIndex, const juce::String& name, float value01);
+    float getTrackSynthMacro(int trackIndex, int macroIndex) const;
+    float getTrackSynthMacro(int trackIndex, const juce::String& name) const;
+    SynthMacroParams getTrackSynthMacros(int trackIndex) const;
+    void setTrackSynthMacros(int trackIndex, const SynthMacroParams& params);
+    void resetTrackSynthMacrosToPreset(int trackIndex);
 
     /** Enable/disable MPC Sample Track mode on a track (silences fallback Default Sine synth). */
     void setTrackMpcSampleOnly(int trackIndex, bool enabled);
@@ -807,8 +845,26 @@ public:
     /** Load an instrument sample into a track */
     void loadInstrument(int trackIndex, const juce::File& sampleFile, const juce::String& instrumentName);
     
-    /** Load an expansion instrument into a track by instrument ID */
-    bool loadTrackInstrument(int trackIndex, const juce::String& instrumentId);
+    /** Load an instrument into a track with a 4-tier zero-sine fallback ladder:
+        Tier 1: Requested target (transactional)
+        Tier 2: Apollo built-in synth role match (non-drum tracks)
+        Tier 3: Shared GM SF2 (synchronous awaited preload)
+        Tier 4: Emergency built-in analog safety net (never bare SimpleSynth sine)
+        Explicit "" or "default_sine" intentionally loads SimpleSynth sine; "mpc_pads" loads MpcSampleTrack. */
+    bool loadTrackInstrument(int trackIndex,
+                             const juce::String& instrumentId,
+                             const juce::String& roleHint = {},
+                             const juce::String& genreHint = {});
+
+    /** Returns the truthful active instrument ID currently loaded on a track (empty if out of range). */
+    juce::String getTrackInstrumentId(int trackIndex) const;
+
+    /** Track active instrument type helpers (thread-safe, for UI reconciliation and G1 gates). */
+    bool isTrackUsingApolloAnalog(int trackIndex) const;
+    bool isTrackUsingSF2(int trackIndex) const;
+    bool isTrackUsingSFZ(int trackIndex) const;
+    bool isTrackUsingExpansionSampler(int trackIndex) const;
+    bool isTrackUsingDefaultSynth(int trackIndex) const;
 
     /** Load a custom IHostedInstrument onto a track (used for VST3 hosting & headless E2E tests). */
     bool loadTrackHostedInstrument(int trackIndex,
@@ -989,6 +1045,7 @@ private:
     void midiNoteOffAtOffset(int channel, int note, int sampleOffset) override;
     void midiPitchWheel(int channel, int pitchWheelValue, int sampleOffset = 0) override;
     void midiControlChange(int channel, int controllerNumber, int controllerValue, int sampleOffset = 0) override;
+    void midiAftertouch(int channel, float pressure01, int sampleOffset = 0) override;
     void midiProgramChange(int channel, int program, int bank) override;
     
     //==========================================================================

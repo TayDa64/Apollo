@@ -176,6 +176,270 @@ bool isExpansionOrSampleSource(const juce::String& sourceType)
         || sourceType == "sample";
 }
 
+bool isSpecificSubRole(const juce::String& roleNorm)
+{
+    return roleNorm == "rhodes"
+        || roleNorm == "wurlitzer"
+        || roleNorm == "clavinet"
+        || roleNorm == "piano"
+        || roleNorm == "organ"
+        || roleNorm == "strings"
+        || roleNorm == "brass"
+        || roleNorm == "brass_stabs"
+        || roleNorm == "sax"
+        || roleNorm == "trumpet"
+        || roleNorm == "guitar"
+        || roleNorm == "krar"
+        || roleNorm == "harp"
+        || roleNorm == "flute";
+}
+
+bool hasSubRoleConflict(const juce::String& targetRole, const juce::String& candidateRole)
+{
+    const juce::String t = normalizeRoleToken(targetRole);
+    if (!isSpecificSubRole(t))
+        return false;
+
+    const juce::String c = normalizeRoleToken(candidateRole);
+    if (c.isEmpty() || c == "unknown")
+        return true;
+
+    if (c == t)
+        return false;
+
+    if ((t == "brass" && c == "brass_stabs") || (t == "brass_stabs" && c == "brass"))
+        return false;
+
+    return true;
+}
+
+bool isExistingAudioFile(const juce::File& file)
+{
+    return file.existsAsFile() && file.getSize() > 0
+        && (file.hasFileExtension("wav")
+            || file.hasFileExtension("flac")
+            || file.hasFileExtension("aif")
+            || file.hasFileExtension("aiff"));
+}
+
+bool resolveExistingXpmSample(const juce::File& xpmDir, const juce::String& rawRef)
+{
+    const juce::String ref = rawRef.trim().replaceCharacter('\\', '/');
+    if (ref.isEmpty())
+        return false;
+
+    if (juce::File::isAbsolutePath(ref))
+    {
+        if (isExistingAudioFile(juce::File(ref)))
+            return true;
+    }
+
+    auto checkInDir = [](const juce::File& dir, const juce::String& relName) -> bool
+    {
+        if (!dir.isDirectory() || relName.isEmpty())
+            return false;
+
+        if (isExistingAudioFile(dir.getChildFile(relName)))
+            return true;
+
+        static const char* kAudioExts[] = { ".wav", ".WAV", ".flac", ".FLAC", ".aif", ".AIF", ".aiff", ".AIFF" };
+        for (const char* ext : kAudioExts)
+        {
+            const juce::File withExt = dir.getChildFile(relName + ext);
+            if (withExt.existsAsFile() && withExt.getSize() > 0)
+                return true;
+        }
+        return false;
+    };
+
+    const juce::File parentDir = xpmDir.getParentDirectory();
+    const juce::File searchDirs[] = {
+        xpmDir,
+        xpmDir.getChildFile("Samples"),
+        xpmDir.getChildFile("samples"),
+        parentDir,
+        parentDir.getChildFile("Samples"),
+        parentDir.getChildFile("samples")
+    };
+
+    for (const auto& dir : searchDirs)
+    {
+        if (checkInDir(dir, ref))
+            return true;
+    }
+
+    if (ref.containsChar('/'))
+    {
+        const juce::String leaf = ref.fromLastOccurrenceOf("/", false, false);
+        for (const auto& dir : searchDirs)
+        {
+            if (checkInDir(dir, leaf))
+                return true;
+        }
+    }
+
+    return false;
+}
+
+bool xmlHasPlayableXpmLayer(const juce::XmlElement& element, const juce::File& xpmDir)
+{
+    if (element.getTagName().equalsIgnoreCase("Layer"))
+    {
+        if (const auto* activeEl = element.getChildByName("Active"))
+        {
+            if (activeEl->getAllSubText().trim().equalsIgnoreCase("false"))
+                return false;
+        }
+
+        if (const auto* sampleFileEl = element.getChildByName("SampleFile"))
+        {
+            const juce::String ref = sampleFileEl->getAllSubText().trim();
+            if (ref.isNotEmpty() && resolveExistingXpmSample(xpmDir, ref))
+                return true;
+        }
+
+        if (const auto* sampleNameEl = element.getChildByName("SampleName"))
+        {
+            const juce::String ref = sampleNameEl->getAllSubText().trim();
+            if (ref.isNotEmpty() && resolveExistingXpmSample(xpmDir, ref))
+                return true;
+        }
+
+        return false;
+    }
+
+    for (const auto* child : element.getChildIterator())
+    {
+        if (child != nullptr && xmlHasPlayableXpmLayer(*child, xpmDir))
+            return true;
+    }
+
+    return false;
+}
+
+bool isSfzFilePlayable(const juce::File& sfzFile)
+{
+    if (!sfzFile.existsAsFile() || sfzFile.getSize() <= 0)
+        return false;
+
+    const juce::String content = sfzFile.loadFileAsString();
+    if (content.isEmpty())
+        return false;
+
+    const juce::File baseDir = sfzFile.getParentDirectory();
+    juce::String defaultPath;
+
+    juce::StringArray lines;
+    lines.addLines(content);
+
+    for (auto line : lines)
+    {
+        const int commentPos = line.indexOf("//");
+        if (commentPos >= 0)
+            line = line.substring(0, commentPos);
+        line = line.trim();
+        if (line.isEmpty())
+            continue;
+
+        int pos = 0;
+        while (pos < line.length())
+        {
+            const juce::String tail = line.substring(pos);
+            const int dpIdx = tail.indexOfIgnoreCase("default_path=");
+            const int smIdx = tail.indexOfIgnoreCase("sample=");
+
+            int matchRel = -1;
+            bool isDefaultPath = false;
+            int prefixLen = 0;
+
+            if (dpIdx >= 0 && (smIdx < 0 || dpIdx < smIdx))
+            {
+                matchRel = dpIdx;
+                isDefaultPath = true;
+                prefixLen = 13;
+            }
+            else if (smIdx >= 0)
+            {
+                matchRel = smIdx;
+                isDefaultPath = false;
+                prefixLen = 7;
+            }
+            else
+            {
+                break;
+            }
+
+            const int matchPos = pos + matchRel;
+            if (matchPos > 0)
+            {
+                const juce::juce_wchar prev = line[matchPos - 1];
+                if (!juce::CharacterFunctions::isWhitespace(prev) && prev != '>')
+                {
+                    pos = matchPos + prefixLen;
+                    continue;
+                }
+            }
+
+            const int valStart = matchPos + prefixLen;
+            int valEnd = line.length();
+
+            const juce::String afterVal = line.substring(valStart);
+            const int nextLt = afterVal.indexOfChar('<');
+            const int nextEq = afterVal.indexOfChar('=');
+
+            if (nextLt >= 0 && (nextEq < 0 || nextLt < nextEq))
+            {
+                valEnd = valStart + nextLt;
+            }
+            else if (nextEq >= 0)
+            {
+                int wordStart = valStart + nextEq - 1;
+                while (wordStart > valStart && !juce::CharacterFunctions::isWhitespace(line[wordStart - 1]))
+                    --wordStart;
+                if (wordStart > valStart)
+                    valEnd = wordStart;
+            }
+
+            const juce::String val = line.substring(valStart, valEnd).trim().unquoted().replaceCharacter('\\', '/');
+            pos = valEnd;
+
+            if (isDefaultPath)
+            {
+                defaultPath = val;
+                continue;
+            }
+
+            if (val.isEmpty())
+                continue;
+
+            juce::File candidate;
+            if (juce::File::isAbsolutePath(val))
+            {
+                candidate = juce::File(val);
+            }
+            else if (defaultPath.isNotEmpty())
+            {
+                juce::String combined = defaultPath;
+                if (!combined.endsWithChar('/') && !val.startsWithChar('/'))
+                    combined += "/";
+                combined += val;
+                candidate = juce::File::isAbsolutePath(combined)
+                    ? juce::File(combined)
+                    : baseDir.getChildFile(combined);
+            }
+            else
+            {
+                candidate = baseDir.getChildFile(val);
+            }
+
+            if (candidate.existsAsFile() && candidate.getSize() > 0)
+                return true;
+        }
+    }
+
+    return false;
+}
+
 } // namespace
 
 //==============================================================================
@@ -245,6 +509,80 @@ std::vector<CatalogItem> InstrumentCatalog::getBuiltInAnalogPresets()
         makePreset("analog:lofi_warm_keys", "Lo-Fi Warm Keys", "Keys", "rhodes",
                    { "lofi", "rnb", "warm", "keys", "analog" })
     };
+}
+
+std::vector<CatalogItem> InstrumentCatalog::getBuiltInStudioPresets()
+{
+    auto makeStudioPreset = [](const char* id,
+                               const char* displayName,
+                               const char* family,
+                               const char* canonicalRole,
+                               std::initializer_list<const char*> tagList)
+    {
+        CatalogItem item;
+        item.id = id;
+        item.displayName = displayName;
+        item.family = family;
+        item.canonicalRole = canonicalRole;
+        item.packName = "Apollo Studio";
+        item.sourceType = "apollo_studio";
+        item.path = "";
+        item.pinnedRole = "";
+        item.favorite = false;
+        item.userEdited = false;
+        for (const char* t : tagList)
+            item.tags.add(t);
+        return item;
+    };
+
+    return {
+        makeStudioPreset("studio:808_sub_glide", "808 Glide Sub Bass", "Bass", "808_bass",
+                         { "trap", "trap_soul", "drill", "rnb", "808", "sub", "glide", "studio" }),
+        makeStudioPreset("studio:rhodes_mk1", "Suitcase Rhodes MkI", "Keys", "rhodes",
+                         { "rnb", "neo_soul", "lofi", "jazz", "ethio_jazz", "rhodes", "ep", "fm", "studio" }),
+        makeStudioPreset("studio:wurlitzer_200a", "Wurlitzer 200A EP", "Keys", "wurlitzer",
+                         { "neo_soul", "classic_rock", "rnb", "lofi", "wurlitzer", "ep", "fm", "studio" }),
+        makeStudioPreset("studio:clavinet_d6", "Funk Clavinet D6", "Keys", "clavinet",
+                         { "g_funk", "funk", "boom_bap", "clavinet", "fm", "studio" }),
+        makeStudioPreset("studio:fm_solid_bass", "FM Solid Bass", "Bass", "synth_bass",
+                         { "house", "rnb", "g_funk", "ethio_jazz", "fm", "bass", "studio" }),
+        makeStudioPreset("studio:crystal_dx_bell", "Crystal FM Bells", "Keys", "keys",
+                         { "trap_soul", "rnb", "ambient", "lofi", "bell", "fm", "dx", "studio" }),
+        makeStudioPreset("studio:acoustic_guitar", "Acoustic & Pluck Guitar", "Guitar", "guitar",
+                         { "lofi", "rnb", "trap_soul", "rock", "indie_rock", "acoustic", "pluck", "studio" }),
+        makeStudioPreset("studio:upright_acoustic_bass", "Upright Acoustic Bass", "Bass", "acoustic_bass",
+                         { "jazz", "boom_bap", "lofi", "ethio_jazz", "upright", "acoustic", "pluck", "begena", "studio" }),
+        makeStudioPreset("studio:ethiopian_krar", "Ethiopian Krar (Lyre)", "Guitar", "guitar",
+                         { "ethiopian", "ethio_jazz", "ethiopian_traditional", "eskista", "krar", "lyre", "pluck", "studio" }),
+        makeStudioPreset("studio:concert_harp", "Concert Harp", "Strings", "strings",
+                         { "cinematic", "classical", "ambient", "trap_soul", "harp", "pluck", "studio" }),
+        makeStudioPreset("studio:gm_808_drum_kit", "Apollo 808/909 Drum Kit", "Drums", "drum_kit",
+                         { "trap", "trap_soul", "g_funk", "house", "rnb", "808", "909", "drums", "studio" }),
+        makeStudioPreset("studio:gm_acoustic_drum_kit", "Apollo Studio Acoustic Kit", "Drums", "drum_kit",
+                         { "boom_bap", "rock", "jazz", "lofi", "ethiopian", "ethio_jazz", "acoustic", "drums", "studio" }),
+        makeStudioPreset("studio:warm_string_ensemble", "Warm String Ensemble", "Strings", "strings",
+                         { "cinematic", "classical", "rnb", "trap_soul", "ethiopian", "masenqo", "ensemble", "studio" }),
+        makeStudioPreset("studio:section_brass_horns", "Section Brass Horns", "Brass", "brass_stabs",
+                         { "ethio_jazz", "boom_bap", "jazz", "cinematic", "g_funk", "horns", "brass", "ensemble", "studio" }),
+        makeStudioPreset("studio:vocal_choir_pad", "Vocal & Choir Pad", "Pad", "warm_pad",
+                         { "rnb", "trap_soul", "cinematic", "ambient", "vocal", "choir", "ensemble", "studio" }),
+        makeStudioPreset("studio:airy_flute_washint", "Airy Flute / Washint", "Lead", "synth_lead",
+                         { "ethiopian", "ethio_jazz", "classical", "lofi", "flute", "washint", "ensemble", "studio" })
+    };
+}
+
+const CatalogItem* InstrumentCatalog::findBuiltInStudioPresetById(const juce::String& id)
+{
+    if (id.isEmpty())
+        return nullptr;
+
+    static const std::vector<CatalogItem> kStudioPresets = getBuiltInStudioPresets();
+    for (const auto& preset : kStudioPresets)
+    {
+        if (preset.id.equalsIgnoreCase(id))
+            return &preset;
+    }
+    return nullptr;
 }
 
 juce::StringArray InstrumentCatalog::getCanonicalFamilies()
@@ -1232,7 +1570,9 @@ int InstrumentCatalog::indexSourceRootInPlace(const juce::File& effectiveRoot,
         std::remove_if(items.begin(), items.end(),
                        [&](const CatalogItem& existing)
                        {
-                           if (existing.sourceType == "apollo_analog" || existing.sourceType == "vst3")
+                           if (existing.sourceType == "apollo_analog"
+                               || existing.sourceType == "apollo_studio"
+                               || existing.sourceType == "vst3")
                                return false;
                            const juce::String itemKey = normalizePathKey(existing.path);
                            return itemKey == rootKey || itemKey.startsWith(rootPrefix);
@@ -1338,61 +1678,90 @@ std::vector<CatalogItem> InstrumentCatalog::search(const juce::String& query,
     const juce::String famTrim = familyFilter.trim();
     const bool filterAll = famTrim.isEmpty() || famTrim.equalsIgnoreCase("All");
     const bool filterAnalog = famTrim.equalsIgnoreCase("Analog") || famTrim.equalsIgnoreCase("Apollo Analog");
+    const bool filterStudio = famTrim.equalsIgnoreCase("Studio") || famTrim.equalsIgnoreCase("Apollo Studio");
     const bool filterVst3 = famTrim.equalsIgnoreCase("VST3")
         || famTrim.equalsIgnoreCase("VST3 Plugins")
         || famTrim.equalsIgnoreCase("Plugins");
-    const juce::String famNorm = (!filterAll && !filterAnalog && !filterVst3)
+    const juce::String famNorm = (!filterAll && !filterAnalog && !filterStudio && !filterVst3)
         ? normalizeFamilyName(famTrim)
         : juce::String();
 
     const juce::StringArray queryTokens = tokenizeLower(query);
 
-    std::vector<CatalogItem> results;
-    results.reserve(items.size());
-
-    for (const auto& item : items)
+    auto matchesQuery = [&](const CatalogItem& item) -> bool
     {
-        if (filterAnalog)
-        {
-            if (item.sourceType != "apollo_analog")
-                continue;
-        }
-        else if (filterVst3)
-        {
-            if (item.sourceType != "vst3")
-                continue;
-        }
-        else if (!filterAll)
-        {
-            if (!item.family.equalsIgnoreCase(famNorm))
-                continue;
-        }
+        if (queryTokens.isEmpty())
+            return true;
 
-        if (!queryTokens.isEmpty())
-        {
-            const juce::String haystack = (item.displayName + " "
-                                           + item.family + " "
-                                           + item.canonicalRole + " "
-                                           + item.packName + " "
-                                           + item.sourceType + " "
-                                           + item.pinnedRole + " "
-                                           + item.tags.joinIntoString(" ") + " "
-                                           + item.id).toLowerCase();
+        const juce::String haystack = (item.displayName + " "
+                                       + item.family + " "
+                                       + item.canonicalRole + " "
+                                       + item.packName + " "
+                                       + item.sourceType + " "
+                                       + item.pinnedRole + " "
+                                       + item.tags.joinIntoString(" ") + " "
+                                       + item.id).toLowerCase();
 
-            bool allMatched = true;
-            for (const auto& qt : queryTokens)
+        for (const auto& qt : queryTokens)
+        {
+            if (!haystack.contains(qt))
+                return false;
+        }
+        return true;
+    };
+
+    std::vector<CatalogItem> results;
+    results.reserve(items.size() + 16);
+
+    if (filterStudio)
+    {
+        for (const auto& studioItem : getBuiltInStudioPresets())
+        {
+            if (matchesQuery(studioItem))
+                results.push_back(studioItem);
+        }
+    }
+    else
+    {
+        for (const auto& item : items)
+        {
+            if (filterAnalog)
             {
-                if (!haystack.contains(qt))
-                {
-                    allMatched = false;
-                    break;
-                }
+                if (item.sourceType != "apollo_analog")
+                    continue;
             }
-            if (!allMatched)
+            else if (filterVst3)
+            {
+                if (item.sourceType != "vst3")
+                    continue;
+            }
+            else if (!filterAll)
+            {
+                if (!item.family.equalsIgnoreCase(famNorm))
+                    continue;
+            }
+
+            if (!matchesQuery(item))
                 continue;
+
+            results.push_back(item);
         }
 
-        results.push_back(item);
+        // Include built-in Apollo Studio presets on explicit text queries (while keeping
+        // empty-query "All" / family browse counts backward-compatible with Slice 10A/10B tests).
+        if (!filterAnalog && !filterVst3 && !queryTokens.isEmpty())
+        {
+            for (const auto& studioItem : getBuiltInStudioPresets())
+            {
+                if (itemIndexById.find(studioItem.id) != itemIndexById.end())
+                    continue;
+                if (!filterAll && !studioItem.family.equalsIgnoreCase(famNorm))
+                    continue;
+                if (!matchesQuery(studioItem))
+                    continue;
+                results.push_back(studioItem);
+            }
+        }
     }
 
     // Sort cleanly: Favorites first, then Pinned, then Family -> Pack -> Clean Display Name
@@ -1422,11 +1791,59 @@ const CatalogItem* InstrumentCatalog::findById(const juce::String& id) const
     auto it = itemIndexById.find(id);
     if (it != itemIndexById.end() && it->second < items.size())
         return &items[it->second];
-    return nullptr;
+    return findBuiltInStudioPresetById(id);
+}
+
+bool InstrumentCatalog::isItemPlayable(const CatalogItem& item)
+{
+    const juce::String st = item.sourceType.trim().toLowerCase();
+    if (st == "apollo_analog" || st == "apollo_studio" || st == "vst3")
+        return true;
+
+    const juce::String trimmedPath = item.path.trim();
+    if (trimmedPath.isEmpty())
+        return false;
+
+    const juce::File assetFile(trimmedPath);
+
+    if (st == "xpm")
+    {
+        if (!assetFile.existsAsFile() || assetFile.getSize() <= 0)
+            return false;
+
+        const auto xml = juce::XmlDocument::parse(assetFile);
+        if (xml == nullptr)
+            return false;
+
+        return xmlHasPlayableXpmLayer(*xml, assetFile.getParentDirectory());
+    }
+
+    if (st == "sfz")
+        return isSfzFilePlayable(assetFile);
+
+    if (st == "sf2" || st == "audio" || st == "sample")
+        return assetFile.existsAsFile() && assetFile.getSize() > 0;
+
+    if (st == "multisample_folder" || st == "multisample")
+    {
+        if (!assetFile.isDirectory())
+            return false;
+
+        const auto childFiles = assetFile.findChildFiles(juce::File::findFiles, false);
+        for (const auto& f : childFiles)
+        {
+            if (isExistingAudioFile(f))
+                return true;
+        }
+        return false;
+    }
+
+    return false;
 }
 
 juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOrTrackName,
-                                                      const juce::String& genre) const
+                                                      const juce::String& genre,
+                                                      bool requirePlayable) const
 {
     const juce::String reqLower = roleOrTrackName.trim().toLowerCase();
     const juce::String genreLower = genre.trim().toLowerCase();
@@ -1446,6 +1863,12 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
         targetFamily = "Drums";
         targetRole = "drum_kit";
     }
+    else if (hasAnyToken(reqTokens, { "flute", "washint", "panflute", "shakuhachi", "piccolo" })
+             || reqLower.contains("flute") || reqLower.contains("washint"))
+    {
+        targetFamily = "Lead";
+        targetRole = "flute";
+    }
     else if (hasAnyToken(reqTokens, { "talkbox", "vocoder" }))
     {
         targetFamily = "Lead";
@@ -1461,47 +1884,63 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
         targetFamily = "Lead";
         targetRole = "synth_lead";
     }
-    else if (hasAnyToken(reqTokens, { "moog", "sub", "808", "synthbass", "bass" }) || reqLower.contains("bass"))
+    else if (hasAnyToken(reqTokens, { "moog", "sub", "808", "synthbass", "bass", "begena" }) || reqLower.contains("bass"))
     {
         targetFamily = "Bass";
-        if (hasAnyToken(reqTokens, { "moog", "sub", "synth", "synthbass" })
-            || reqLower.contains("moog") || reqLower.contains("synth_bass") || reqLower.contains("sub_bass"))
+        if (hasAnyToken(reqTokens, { "acoustic", "upright", "begena", "contrabass" }))
+            targetRole = "acoustic_bass";
+        else if (hasAnyToken(reqTokens, { "moog", "sub", "synth", "synthbass" })
+                 || reqLower.contains("moog") || reqLower.contains("synth_bass") || reqLower.contains("sub_bass"))
             targetRole = "moog_bass";
         else
             targetRole = "bass";
     }
-    else if (hasAnyToken(reqTokens, { "pad", "pads", "atmos", "ambient", "warmpad" }) || reqLower.contains("pad"))
+    else if (hasAnyToken(reqTokens, { "pad", "pads", "atmos", "ambient", "warmpad", "choir" }) || reqLower.contains("pad"))
     {
         targetFamily = "Pad";
-        targetRole = "warm_pad";
+        if (hasAnyToken(reqTokens, { "choir", "vocal", "vox" }))
+            targetRole = "vocal_pad";
+        else
+            targetRole = "warm_pad";
     }
-    else if (hasAnyToken(reqTokens, { "brass", "horn", "horns", "stab", "stabs", "trumpet", "sax" }) || reqLower.contains("brass"))
+    else if (hasAnyToken(reqTokens, { "brass", "horn", "horns", "stab", "stabs", "trumpet", "trombone", "sax", "saxophone" }) || reqLower.contains("brass"))
     {
         targetFamily = "Brass";
-        targetRole = "brass_stabs";
+        if (hasAnyToken(reqTokens, { "sax", "saxophone" }))
+            targetRole = "sax";
+        else if (hasAnyToken(reqTokens, { "trumpet", "trp" }))
+            targetRole = "trumpet";
+        else
+            targetRole = "brass_stabs";
     }
     else if (hasAnyToken(reqTokens, { "clav", "clavinet" }))
     {
         targetFamily = "Keys";
         targetRole = "clavinet";
     }
-    else if (hasAnyToken(reqTokens, { "rhodes", "wurli", "wurlitzer", "ep", "keys", "piano", "organ", "chords" }) || reqLower.contains("key"))
+    else if (hasAnyToken(reqTokens, { "rhodes", "rhds", "wurli", "wurlitzer", "ep", "epiano", "keys", "piano", "pno", "organ", "org", "b3", "hammond", "chords" }) || reqLower.contains("key"))
     {
         targetFamily = "Keys";
-        if (hasAnyToken(reqTokens, { "rhodes", "ep", "wurli", "wurlitzer" }))
+        if (hasAnyToken(reqTokens, { "wurli", "wurlitzer" }))
+            targetRole = "wurlitzer";
+        else if (hasAnyToken(reqTokens, { "rhodes", "rhds", "ep", "epiano" }))
             targetRole = "rhodes";
+        else if (hasAnyToken(reqTokens, { "organ", "org", "b3", "hammond" }))
+            targetRole = "organ";
+        else if (hasAnyToken(reqTokens, { "piano", "pno" }))
+            targetRole = "piano";
         else
             targetRole = "keys";
     }
-    else if (hasAnyToken(reqTokens, { "string", "strings", "violin", "cello", "orch" }))
+    else if (hasAnyToken(reqTokens, { "string", "strings", "violin", "cello", "orch", "harp", "masenqo", "masinko" }))
     {
         targetFamily = "Strings";
-        targetRole = "strings";
+        targetRole = hasAnyToken(reqTokens, { "harp" }) ? "harp" : "strings";
     }
-    else if (hasAnyToken(reqTokens, { "guitar", "gtr", "krar", "pluck" }))
+    else if (hasAnyToken(reqTokens, { "guitar", "gtr", "krar", "lyre", "pluck" }))
     {
         targetFamily = "Guitar";
-        targetRole = "guitar";
+        targetRole = hasAnyToken(reqTokens, { "krar", "lyre" }) ? "krar" : "guitar";
     }
     else if (hasAnyToken(reqTokens, { "fx", "sfx", "riser", "vocal", "vox" }))
     {
@@ -1516,6 +1955,8 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
     for (const auto& item : items)
     {
         if (item.pinnedRole.isEmpty())
+            continue;
+        if (requirePlayable && !isItemPlayable(item))
             continue;
 
         if (matchesRoleOrFamily(item.pinnedRole, reqLower, targetRole, targetFamily))
@@ -1539,11 +1980,15 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
             {
                 if (item.pinnedRole.isEmpty())
                     continue;
+                if (requirePlayable && !isItemPlayable(item))
+                    continue;
+
                 const juce::String pinNorm = normalizeRoleToken(item.pinnedRole);
                 const bool pinMatchesFam = pinNorm.endsWith("_" + famNorm)
                     || pinNorm.startsWith(famNorm + "_")
                     || (famNorm == "drums" && (pinNorm == "drum_kit" || pinNorm == "drum"))
-                    || (famNorm == "keys" && (pinNorm == "piano" || pinNorm == "rhodes" || pinNorm == "clavinet"));
+                    || (famNorm == "keys" && (pinNorm == "piano" || pinNorm == "rhodes" || pinNorm == "wurlitzer"
+                                              || pinNorm == "clavinet" || pinNorm == "organ"));
                 if (pinMatchesFam)
                     return item.id;
             }
@@ -1561,6 +2006,10 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
             if (!isExpansionOrSampleSource(item.sourceType))
                 continue;
             if (!item.family.equalsIgnoreCase(fam))
+                continue;
+            if (hasSubRoleConflict(targetRole, item.canonicalRole))
+                continue;
+            if (requirePlayable && !isItemPlayable(item))
                 continue;
 
             int score = 10;
@@ -1593,8 +2042,11 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
 
     auto returnAnalogIfPresent = [&](const char* presetId) -> juce::String
     {
-        if (findById(presetId) != nullptr)
-            return juce::String(presetId);
+        if (const auto* found = findById(presetId))
+        {
+            if (!requirePlayable || isItemPlayable(*found))
+                return found->id;
+        }
         return {};
     };
 
@@ -1605,10 +2057,17 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
 
     // -------------------------------------------------------------------------
     // Priority 2: Curated Apollo Analog for Synth Lead / Synth Bass / Pad /
-    //             Synth Brass, OR indexed Expansion/SFZ for Drums / Keys
+    //             Synth Brass, indexed Expansion/SFZ when playable, and curated
+    //             Apollo Studio built-in defaults when no playable expansion matches
     // -------------------------------------------------------------------------
     if (targetFamily == "Lead")
     {
+        if (targetRole == "flute")
+        {
+            if (requirePlayable)
+                return returnAnalogIfPresent("studio:airy_flute_washint");
+            return {};
+        }
         if (targetRole == "talkbox_lead")
             return returnAnalogIfPresent("analog:talkbox_lead");
         if (targetRole == "whine_lead" || isGFunkGenre
@@ -1619,7 +2078,7 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
 
     if (targetFamily == "Bass")
     {
-        const bool isAcousticBass = hasAnyToken(reqTokens, { "acoustic", "upright", "slap", "electric", "fretless" });
+        const bool isAcousticBass = hasAnyToken(reqTokens, { "acoustic", "upright", "slap", "electric", "fretless", "begena", "contrabass" });
         if (!isAcousticBass && (targetRole == "moog_bass" || isGFunkGenre
                                 || hasAnyToken(reqTokens, { "synth", "moog", "sub", "808" })
                                 || reqLower == "bass"))
@@ -1631,21 +2090,31 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
             return expBass;
         if (!isAcousticBass)
             return returnAnalogIfPresent("analog:moog_sub_bass");
+        if (requirePlayable)
+            return returnAnalogIfPresent("studio:upright_acoustic_bass");
         return {};
     }
 
     if (targetFamily == "Pad")
     {
+        if (requirePlayable && targetRole == "vocal_pad")
+            return returnAnalogIfPresent("studio:vocal_choir_pad");
         return returnAnalogIfPresent("analog:warm_analog_pad");
     }
 
     if (targetFamily == "Brass")
     {
         const bool isSoloAcousticHorn = hasAnyToken(reqTokens, { "sax", "saxophone", "solo" });
-        if (!isSoloAcousticHorn)
+        const bool isSectionHorns = hasAnyToken(reqTokens, { "horn", "horns", "section", "trumpet", "trombone", "acoustic", "orchestral" })
+            && !hasAnyToken(reqTokens, { "synth", "poly" });
+        if (!isSoloAcousticHorn && !(requirePlayable && isSectionHorns))
             return returnAnalogIfPresent("analog:poly_synth_brass");
         const juce::String expBrass = findBestExpansionInFamily("Brass");
-        return expBrass;
+        if (expBrass.isNotEmpty())
+            return expBrass;
+        if (requirePlayable)
+            return returnAnalogIfPresent("studio:section_brass_horns");
+        return {};
     }
 
     if (targetFamily == "Drums")
@@ -1660,6 +2129,16 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
         if (expKeys.isNotEmpty())
             return expKeys;
 
+        if (requirePlayable)
+        {
+            if (targetRole == "rhodes")
+                return returnAnalogIfPresent("studio:rhodes_mk1");
+            if (targetRole == "wurlitzer")
+                return returnAnalogIfPresent("studio:wurlitzer_200a");
+            if (targetRole == "clavinet")
+                return returnAnalogIfPresent("studio:clavinet_d6");
+        }
+
         if (targetRole == "clavinet")
             return returnAnalogIfPresent("analog:funk_clav_synth");
         if (isLofiGenre || hasAnyToken(reqTokens, { "lofi", "warm" }))
@@ -1672,6 +2151,22 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
         const juce::String expMatch = findBestExpansionInFamily(targetFamily);
         if (expMatch.isNotEmpty())
             return expMatch;
+
+        if (requirePlayable)
+        {
+            if (targetFamily == "Guitar")
+            {
+                if (targetRole == "krar")
+                    return returnAnalogIfPresent("studio:ethiopian_krar");
+                return returnAnalogIfPresent("studio:acoustic_guitar");
+            }
+            if (targetFamily == "Strings")
+            {
+                if (targetRole == "harp")
+                    return returnAnalogIfPresent("studio:concert_harp");
+                return returnAnalogIfPresent("studio:warm_string_ensemble");
+            }
+        }
     }
 
     // -------------------------------------------------------------------------

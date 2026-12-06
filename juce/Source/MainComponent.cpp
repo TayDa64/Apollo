@@ -1887,6 +1887,7 @@ void MainComponent::onProjectLoaded(const juce::File& file)
     {
         visualizationPanel->setBPM(loadedBpm);
         visualizationPanel->refreshMpcPadsFromProjectState();
+        visualizationPanel->refreshSynthInspectorFromProjectState();
         visualizationPanel->clearHighlightedSections();
     }
     if (timelineComponent)
@@ -2059,8 +2060,9 @@ void MainComponent::syncTrackAudioFromProjectState()
         return;
 
     juce::ScopedValueSetter<bool> guard(applyingGeneratedInstruments, true);
+    const juce::String genreHint = appState.getGenre();
 
-    for (const auto& child : mixerNode)
+    for (auto child : mixerNode)
     {
         if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
             continue;
@@ -2084,6 +2086,7 @@ void MainComponent::syncTrackAudioFromProjectState()
                 instrumentId = "default_sine";
         }
 
+        const juce::String roleHint = child.getProperty(Project::IDs::name).toString().trim();
         const bool isMpcTrack = (instrumentId == "mpc_pads");
         audioEngine.setTrackMpcSampleOnly(audioTrackIndex, isMpcTrack);
 
@@ -2098,13 +2101,19 @@ void MainComponent::syncTrackAudioFromProjectState()
             parseExplicitGmProgramAndBank(child, instrumentId, audioTrackIndex, explicitProgram, explicitBank);
             audioEngine.restoreTrackGmInstrument(audioTrackIndex, explicitProgram, explicitBank);
         }
-        else if (mmg::ApolloAnalogSynth::isApolloAnalogId(instrumentId))
+        else if (mmg::ApolloAnalogSynth::isApolloStudioSynthId(instrumentId))
         {
-            audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId);
+            audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId, roleHint, genreHint);
+            if (projectState.hasAnyTrackSynthMacros(trackIndex))
+            {
+                for (int m = 0; m < mmg::ApolloAnalogSynth::kNumMacros; ++m)
+                    if (projectState.hasTrackSynthMacro(trackIndex, m))
+                        audioEngine.setTrackSynthMacro(audioTrackIndex, m, projectState.getTrackSynthMacro(trackIndex, m, 0.5f));
+            }
         }
         else if (mmg::PluginHostManager::isVst3Id(instrumentId))
         {
-            if (audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId))
+            if (audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId, roleHint, genreHint) && audioEngine.getTrackInstrumentId(audioTrackIndex) == instrumentId)
             {
                 const juce::String savedState = projectState.getTrackPluginStateBase64(trackIndex);
                 if (savedState.isNotEmpty())
@@ -2130,7 +2139,7 @@ void MainComponent::syncTrackAudioFromProjectState()
         }
         else
         {
-            bool loaded = audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId);
+            bool loaded = audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId, roleHint, genreHint);
             if (!loaded)
             {
                 const juce::String fallbackPath = child.getProperty(Project::IDs::path).toString().trim();
@@ -2138,12 +2147,15 @@ void MainComponent::syncTrackAudioFromProjectState()
                 if (fallbackFile.existsAsFile())
                 {
                     if (instrumentId.startsWithIgnoreCase("sf2:") || fallbackFile.hasFileExtension(".sf2"))
-                        audioEngine.loadTrackInstrument(audioTrackIndex, "sf2:" + fallbackFile.getFullPathName());
+                        audioEngine.loadTrackInstrument(audioTrackIndex, "sf2:" + fallbackFile.getFullPathName(), roleHint, genreHint);
                     else if (instrumentId.startsWithIgnoreCase("sfz:") || fallbackFile.hasFileExtension(".sfz"))
-                        audioEngine.loadTrackInstrument(audioTrackIndex, "sfz:" + fallbackFile.getFullPathName());
+                        audioEngine.loadTrackInstrument(audioTrackIndex, "sfz:" + fallbackFile.getFullPathName(), roleHint, genreHint);
                 }
             }
         }
+        if (!isMpcTrack && !isGeneratedMidiProgramInstrumentId(instrumentId) && instrumentId != "default_sine" && !isSampleInstrumentId(instrumentId))
+            if (const auto actualId = audioEngine.getTrackInstrumentId(audioTrackIndex); actualId.isNotEmpty() && actualId != instrumentId)
+                child.setProperty(Project::IDs::instrumentId, actualId, nullptr);
 
         // Explicitly push mix parameters (volume, pan, mute, solo) for EVERY MIDI track
         if (auto* track = audioEngine.getTrack(audioTrackIndex))
@@ -4863,7 +4875,7 @@ void MainComponent::applyCatalogRoleRoutingForMidiTracks(const juce::String& gen
             ? (int)child.getProperty(Project::IDs::midiProgram)
             : -1;
 
-        const juce::String resolvedId = catalog.resolveDefaultForRole(roleQuery, effectiveGenre);
+        const juce::String resolvedId = catalog.resolveDefaultForRole(roleQuery, effectiveGenre, true);
         if (resolvedId.isEmpty())
             continue;
 
@@ -4925,9 +4937,10 @@ void MainComponent::applyCatalogRoleRoutingForMidiTracks(const juce::String& gen
         while (audioEngine.getNumTracks() <= audioTrackIndex)
             audioEngine.addTrack("Track " + juce::String(audioEngine.getNumTracks() + 1));
 
-        if (audioEngine.loadTrackInstrument(audioTrackIndex, resolvedId))
+        if (audioEngine.loadTrackInstrument(audioTrackIndex, resolvedId, roleQuery, effectiveGenre))
         {
-            child.setProperty(Project::IDs::instrumentId, resolvedId, nullptr);
+            const auto id = audioEngine.getTrackInstrumentId(audioTrackIndex);
+            child.setProperty(Project::IDs::instrumentId, id.isNotEmpty() ? id : resolvedId, nullptr);
         }
     }
 }
@@ -7376,6 +7389,12 @@ void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& 
         }
     };
 
+    const auto roleHint = appState.getProjectState().getTrackNode(trackIndex).getProperty(Project::IDs::name).toString().trim();
+    const auto genreHint = appState.getGenre();
+    auto reconcileTrackId = [this, trackIndex, audioTrackIndex, instrumentId]() {
+        if (const auto id = audioEngine.getTrackInstrumentId(audioTrackIndex); id.isNotEmpty() && id != instrumentId)
+            if (auto tn = appState.getProjectState().getTrackNode(trackIndex); tn.isValid()) tn.setProperty(Project::IDs::instrumentId, id, nullptr);
+    };
     juce::Component::SafePointer<MainComponent> safeThis(this);
     const uint64_t expectedEpoch = songLoadEpoch.load(std::memory_order_acquire);
     
@@ -7423,10 +7442,11 @@ void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& 
             });
         });
     }
-    else if (mmg::ApolloAnalogSynth::isApolloAnalogId(instrumentId))
+    else if (mmg::ApolloAnalogSynth::isApolloStudioSynthId(instrumentId))
     {
-        // Built-in Apollo Analog DSP synth loads synchronously in <0.1ms (zero thread latency)
-        const bool ok = audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId);
+        // Built-in Apollo Studio/Analog DSP synth loads synchronously in <0.1ms (zero thread latency)
+        const bool ok = audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId, roleHint, genreHint);
+        reconcileTrackId();
         if (ok && isUserAction)
         {
             maybeEnableLiveMixForUserInstrument();
@@ -7442,8 +7462,9 @@ void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& 
     }
     else if (mmg::PluginHostManager::isVst3Id(instrumentId))
     {
-        const bool ok = audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId);
-        if (ok)
+        const bool ok = audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId, roleHint, genreHint);
+        reconcileTrackId();
+        if (ok && audioEngine.getTrackInstrumentId(audioTrackIndex) == instrumentId)
         {
             if (isUserAction)
             {
@@ -7490,10 +7511,10 @@ void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& 
         }
         
         // Load instrument asynchronously to avoid blocking UI (cancelled if songLoadEpoch changes)
-        juce::Thread::launch([safeThis, expectedEpoch, trackIndex, audioTrackIndex, instrumentId, isUserAction]() {
+        juce::Thread::launch([safeThis, expectedEpoch, trackIndex, audioTrackIndex, instrumentId, roleHint, genreHint, isUserAction]() {
             if (safeThis == nullptr || safeThis->songLoadEpoch.load(std::memory_order_acquire) != expectedEpoch)
                 return;
-            bool success = safeThis->audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId);
+            bool success = safeThis->audioEngine.loadTrackInstrument(audioTrackIndex, instrumentId, roleHint, genreHint);
 
             if (safeThis == nullptr || safeThis->songLoadEpoch.load(std::memory_order_acquire) != expectedEpoch)
                 return;
@@ -7502,6 +7523,8 @@ void MainComponent::trackInstrumentSelected(int trackIndex, const juce::String& 
             juce::MessageManager::callAsync([safeThis, expectedEpoch, trackIndex, audioTrackIndex, success, instrumentId, isUserAction]() {
                 if (safeThis == nullptr || safeThis->songLoadEpoch.load(std::memory_order_acquire) != expectedEpoch)
                     return;
+                if (const auto id = safeThis->audioEngine.getTrackInstrumentId(audioTrackIndex); id.isNotEmpty() && id != instrumentId)
+                    if (auto tn = safeThis->appState.getProjectState().getTrackNode(trackIndex); tn.isValid()) tn.setProperty(Project::IDs::instrumentId, id, nullptr);
                 if (success)
                 {
                     if (isUserAction)
@@ -7779,9 +7802,15 @@ void MainComponent::onInstrumentsLoaded(const juce::String& json)
 {
     DBG("MainComponent: Instruments loaded from server");
     const auto libraryDropdownItems = buildLibraryDropdownItemsFromCatalog(json);
-
     if (visualizationPanel)
-        visualizationPanel->setAdditionalInstrumentMenuItems(libraryDropdownItems);
+    {
+        auto merged = libraryDropdownItems;
+        std::set<juce::String> seen;
+        for (const auto& i : merged) seen.insert(i.id);
+        for (const auto& i : audioEngine.getInstrumentCatalog().getAllItems())
+            if (seen.insert(i.id).second) merged.push_back({ i.id, i.displayName, i.family, i.packName });
+        visualizationPanel->setAdditionalInstrumentMenuItems(merged);
+    }
 
     if (instrumentBrowser)
     {

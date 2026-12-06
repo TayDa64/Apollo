@@ -173,6 +173,9 @@ public:
     /** Returns true when the compact "UI" VST3 plugin editor button is currently visible. */
     bool isPluginEditorButtonVisible() const { return pluginEditorButton.isVisible(); }
 
+    /** Returns true when the compact "SYN" Studio Synth Inspector button is currently visible. */
+    bool isSynthInspectorButtonVisible() const { return synthInspectorButton.isVisible(); }
+
     /** Build a deduplicated, pre-grouped catalog once for sharing across track headers. */
     static std::shared_ptr<const SharedInstrumentCatalog> buildSharedInstrumentCatalog(
         const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory,
@@ -217,6 +220,7 @@ public:
         virtual void trackAudioControlsRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
         virtual void trackOpenFxChainRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
         virtual void trackOpenPluginEditorRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
+        virtual void trackOpenSynthInspectorRequested(TrackHeaderComponent* track) { juce::ignoreUnused(track); }
         virtual void trackTakePillClicked(TrackHeaderComponent* track, int oneBasedTakeNumber)
         {
             juce::ignoreUnused(track, oneBasedTakeNumber);
@@ -290,6 +294,7 @@ private:
     juce::Label nameLabel;
     LazyCatalogComboBox instrumentCombo;  // Cascading 3-layer instrument/kit selector (MIDI tracks)
     juce::TextButton pluginEditorButton { "UI" }; // Open/Close VST3 plugin editor (MIDI tracks with vst3: only)
+    juce::TextButton synthInspectorButton { "SYN" }; // Open/Close Studio Synth Controls (analog:* / studio:* only)
     LazyCatalogComboBox inputCombo;       // Hardware input selector (Audio tracks)
     juce::TextButton fxButton { "FX" };   // Quick live vocal FX chain button (Audio tracks)
     juce::TextButton importAudioButton { "+ Audio" }; // Import audio file button (Audio tracks)
@@ -321,6 +326,7 @@ private:
     void syncToProjectState();
     void updateControlsForTrackType();
     void updatePluginEditorButtonVisibility();
+    void updateSynthInspectorButtonVisibility();
     void updateMonitorButtonAppearance();
     void rebuildInputCombo();
     void onInputComboChanged();
@@ -499,6 +505,7 @@ public:
         virtual void trackImportAudioRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void trackOpenFxChainRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void trackOpenPluginEditorRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
+        virtual void trackOpenSynthInspectorRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void trackTakePillClicked(int trackIndex, int oneBasedTakeNumber)
         {
             juce::ignoreUnused(trackIndex, oneBasedTakeNumber);
@@ -533,6 +540,7 @@ public:
     void trackAudioControlsRequested(TrackHeaderComponent* track) override;
     void trackOpenFxChainRequested(TrackHeaderComponent* track) override;
     void trackOpenPluginEditorRequested(TrackHeaderComponent* track) override;
+    void trackOpenSynthInspectorRequested(TrackHeaderComponent* track) override;
     void trackTakePillClicked(TrackHeaderComponent* track, int oneBasedTakeNumber) override;
 
 private:

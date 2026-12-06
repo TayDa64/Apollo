@@ -40,16 +40,20 @@
 #include <juce_dsp/juce_dsp.h>
 
 #include "Application/AppState.h"
+#include "Audio/ApolloAnalogSynth.h"
 #include "Audio/AudioEngine.h"
+#include "Audio/ExpansionInstrumentLoader.h"
 #include "Audio/SF2Instrument.h"
 #include "Audio/SFZInstrument.h"
 #include "MainComponent.h"
 #include "Project/ProjectState.h"
+#include "UI/ApolloSynthInspector.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -244,6 +248,12 @@ void applyProjectStateCleanReloadToEngine(AppState& appState,
             else
             {
                 engine.loadTrackInstrument(audioCh, instId);
+                if (mmg::ApolloAnalogSynth::isApolloStudioSynthId(instId) && ps.hasAnyTrackSynthMacros(trackIndex))
+                {
+                    for (int m = 0; m < mmg::ApolloAnalogSynth::kNumMacros; ++m)
+                        if (ps.hasTrackSynthMacro(trackIndex, m))
+                            engine.setTrackSynthMacro(audioCh, m, ps.getTrackSynthMacro(trackIndex, m, 0.5f));
+                }
             }
 
             if (auto* tr = engine.getTrack(audioCh))
@@ -951,6 +961,1667 @@ void testLiveMixMasterBusLimiterAndEthiopianProgramRemap()
     EXPECT(mmg::AudioEngine::remapNonGmEthiopianProgram(112, 128) == 112);
     EXPECT(mmg::AudioEngine::remapNonGmEthiopianProgram(113, 128) == 113);
 }
+
+//==============================================================================
+// Slice 10D-1 Two-Party Perceptual Probe Kit (~70 lines)
+//==============================================================================
+namespace PerceptualProbe
+{
+constexpr double kPi = 3.14159265358979323846;
+
+juce::AudioBuffer<float> renderTrackNote(mmg::AudioEngine::Track& track,
+                                         int midiNote,
+                                         float velocity,
+                                         double seconds,
+                                         double sr = 44100.0,
+                                         double noteOffAtSec = -1.0)
+{
+    const int totalSamples = juce::jmax(512, static_cast<int>(std::round(seconds * sr)));
+    const int noteOffSample = (noteOffAtSec >= 0.0) ? static_cast<int>(std::round(noteOffAtSec * sr)) : -1;
+    juce::AudioBuffer<float> out(2, totalSamples);
+    out.clear();
+    track.noteOn(midiNote, velocity);
+    bool sentOff = false;
+    for (int pos = 0; pos < totalSamples; pos += 512)
+    {
+        const int n = juce::jmin(512, totalSamples - pos);
+        if (!sentOff && noteOffSample >= 0 && pos >= noteOffSample)
+        {
+            track.noteOff(midiNote);
+            sentOff = true;
+        }
+        juce::AudioBuffer<float> slice(out.getArrayOfWritePointers(), 2, pos, n);
+        track.renderNextBlock(slice, 0, n);
+    }
+    if (!sentOff)
+        track.noteOff(midiNote);
+    track.allNotesOff();
+    return out;
+}
+
+std::vector<float> computeMagnitudeSpectrum(const juce::AudioBuffer<float>& buf,
+                                            int startSample,
+                                            int numSamples,
+                                            int fftOrder = 15)
+{
+    const int fftSize = 1 << fftOrder;
+    const int s0 = juce::jlimit(0, juce::jmax(0, buf.getNumSamples() - 1), startSample);
+    const int n = juce::jmin(fftSize, juce::jmin(numSamples, buf.getNumSamples() - s0));
+    std::vector<float> fftData(static_cast<size_t>(fftSize * 2), 0.0f);
+    const float* l = buf.getReadPointer(0);
+    const float* r = (buf.getNumChannels() > 1) ? buf.getReadPointer(1) : l;
+    const double denom = static_cast<double>(juce::jmax(1, n - 1));
+    for (int i = 0; i < n; ++i)
+    {
+        const float w = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(i) / denom));
+        fftData[static_cast<size_t>(i)] = 0.5f * (l[s0 + i] + r[s0 + i]) * w;
+    }
+    juce::dsp::FFT fft(fftOrder);
+    fft.performFrequencyOnlyForwardTransform(fftData.data(), true);
+    return std::vector<float>(fftData.begin(), fftData.begin() + (fftSize / 2 + 1));
+}
+
+double measureFundamentalHz(const juce::AudioBuffer<float>& buf,
+                            double sr,
+                            int startSample,
+                            int numSamples,
+                            double minHz = 20.0,
+                            double maxHz = 12000.0,
+                            int fftOrder = 16)
+{
+    const auto mag = computeMagnitudeSpectrum(buf, startSample, numSamples, fftOrder);
+    const int fftSize = 1 << fftOrder;
+    const double binHz = sr / static_cast<double>(fftSize);
+    const int loBin = juce::jlimit(1, static_cast<int>(mag.size()) - 2, static_cast<int>(std::floor(minHz / binHz)));
+    const int hiBin = juce::jlimit(loBin, static_cast<int>(mag.size()) - 2, static_cast<int>(std::ceil(maxHz / binHz)));
+    int bestBin = loBin;
+    float bestMag = -1.0f;
+    for (int b = loBin; b <= hiBin; ++b)
+    {
+        if (mag[static_cast<size_t>(b)] > bestMag)
+        {
+            bestMag = mag[static_cast<size_t>(b)];
+            bestBin = b;
+        }
+    }
+    if (bestMag <= 0.0f)
+        return 0.0;
+    const double mL = mag[static_cast<size_t>(bestBin - 1)];
+    const double mC = mag[static_cast<size_t>(bestBin)];
+    const double mR = mag[static_cast<size_t>(bestBin + 1)];
+    const double d = mL - 2.0 * mC + mR;
+    const double delta = (std::abs(d) > 1e-12) ? juce::jlimit(-0.5, 0.5, 0.5 * (mL - mR) / d) : 0.0;
+    return (static_cast<double>(bestBin) + delta) * binHz;
+}
+
+double measureCentsError(double measuredHz, double refHz)
+{
+    return (measuredHz > 0.0 && refHz > 0.0) ? (1200.0 * std::log2(measuredHz / refHz)) : 9999.0;
+}
+
+double measureSpectralRichness(const juce::AudioBuffer<float>& buf,
+                               double sr,
+                               double f0Hz,
+                               int startSample,
+                               int numSamples)
+{
+    const int fftOrder = 15;
+    const auto mag = computeMagnitudeSpectrum(buf, startSample, numSamples, fftOrder);
+    const double binHz = sr / static_cast<double>(1 << fftOrder);
+    double totalPower = 0.0;
+    int peakBin = 1;
+    float peakMag = -1.0f;
+    for (int b = 1; b < static_cast<int>(mag.size()); ++b)
+    {
+        const double m = mag[static_cast<size_t>(b)];
+        totalPower += m * m;
+        if (m > peakMag) { peakMag = static_cast<float>(m); peakBin = b; }
+    }
+    if (totalPower <= 1e-24)
+        return 0.0;
+    const int centerBin = (f0Hz > 0.0) ? juce::jlimit(1, static_cast<int>(mag.size()) - 1, static_cast<int>(std::round(f0Hz / binHz))) : peakBin;
+    double fundPower = 0.0;
+    for (int b = juce::jmax(1, centerBin - 4); b <= juce::jmin(static_cast<int>(mag.size()) - 1, centerBin + 4); ++b)
+        fundPower += static_cast<double>(mag[static_cast<size_t>(b)]) * static_cast<double>(mag[static_cast<size_t>(b)]);
+    return juce::jlimit(0.0, 1.0, 1.0 - (fundPower / totalPower));
+}
+
+double measureBandEnergyFraction(const juce::AudioBuffer<float>& buf,
+                                 double sr,
+                                 double loHz,
+                                 double hiHz,
+                                 int startSample,
+                                 int numSamples)
+{
+    const int fftOrder = 15;
+    const auto mag = computeMagnitudeSpectrum(buf, startSample, numSamples, fftOrder);
+    const double binHz = sr / static_cast<double>(1 << fftOrder);
+    double totalPower = 0.0;
+    double bandPower = 0.0;
+    for (int b = 1; b < static_cast<int>(mag.size()); ++b)
+    {
+        const double p = static_cast<double>(mag[static_cast<size_t>(b)]) * static_cast<double>(mag[static_cast<size_t>(b)]);
+        const double hz = static_cast<double>(b) * binHz;
+        totalPower += p;
+        if (hz >= loHz && hz <= hiHz)
+            bandPower += p;
+    }
+    return (totalPower > 1e-24) ? (bandPower / totalPower) : 0.0;
+}
+
+double measurePeak(const juce::AudioBuffer<float>& buf, int startSample = 0, int numSamples = -1)
+{
+    const int s0 = juce::jlimit(0, buf.getNumSamples(), startSample);
+    const int n = (numSamples < 0) ? (buf.getNumSamples() - s0) : juce::jmin(numSamples, buf.getNumSamples() - s0);
+    float pk = 0.0f;
+    for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+    {
+        const float* p = buf.getReadPointer(ch);
+        for (int i = 0; i < n; ++i)
+            pk = juce::jmax(pk, std::abs(p[s0 + i]));
+    }
+    return static_cast<double>(pk);
+}
+
+double measureRms(const juce::AudioBuffer<float>& buf, int startSample = 0, int numSamples = -1)
+{
+    const int s0 = juce::jlimit(0, buf.getNumSamples(), startSample);
+    const int n = (numSamples < 0) ? (buf.getNumSamples() - s0) : juce::jmin(numSamples, buf.getNumSamples() - s0);
+    if (n <= 0 || buf.getNumChannels() <= 0)
+        return 0.0;
+    double sumSq = 0.0;
+    for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+    {
+        const float* p = buf.getReadPointer(ch);
+        for (int i = 0; i < n; ++i)
+            sumSq += static_cast<double>(p[s0 + i]) * static_cast<double>(p[s0 + i]);
+    }
+    return std::sqrt(sumSq / static_cast<double>(buf.getNumChannels() * n));
+}
+
+double measureCrestFactorDb(const juce::AudioBuffer<float>& buf, int startSample = 0, int numSamples = -1)
+{
+    const double rms = measureRms(buf, startSample, numSamples);
+    const double pk = measurePeak(buf, startSample, numSamples);
+    return (rms > 1e-12 && pk > 1e-12) ? (20.0 * std::log10(pk / rms)) : 0.0;
+}
+
+double measureCorrelation(const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b)
+{
+    const int nCh = juce::jmin(a.getNumChannels(), b.getNumChannels());
+    const int n = juce::jmin(a.getNumSamples(), b.getNumSamples());
+    double dot = 0.0, normA = 0.0, normB = 0.0;
+    for (int ch = 0; ch < nCh; ++ch)
+    {
+        const float* pa = a.getReadPointer(ch);
+        const float* pb = b.getReadPointer(ch);
+        for (int i = 0; i < n; ++i)
+        {
+            const double va = pa[i], vb = pb[i];
+            dot += va * vb;
+            normA += va * va;
+            normB += vb * vb;
+        }
+    }
+    return (normA > 1e-24 && normB > 1e-24) ? (dot / std::sqrt(normA * normB)) : 0.0;
+}
+
+bool allFinite(const juce::AudioBuffer<float>& buf)
+{
+    for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+    {
+        const float* p = buf.getReadPointer(ch);
+        for (int i = 0; i < buf.getNumSamples(); ++i)
+            if (!std::isfinite(p[i]))
+                return false;
+    }
+    return true;
+}
+
+double measureSpectralCentroidHz(const juce::AudioBuffer<float>& buf,
+                                 double sr,
+                                 int startSample,
+                                 int numSamples,
+                                 int fftOrder = 15)
+{
+    const auto mag = computeMagnitudeSpectrum(buf, startSample, numSamples, fftOrder);
+    const double binHz = sr / static_cast<double>(1 << fftOrder);
+    double num = 0.0, den = 0.0;
+    for (int b = 1; b < static_cast<int>(mag.size()); ++b)
+    {
+        const double p = static_cast<double>(mag[static_cast<size_t>(b)]) * static_cast<double>(mag[static_cast<size_t>(b)]);
+        num += p * (static_cast<double>(b) * binHz);
+        den += p;
+    }
+    return (den > 1e-24) ? (num / den) : 0.0;
+}
+
+double measureBandRmsDb(const juce::AudioBuffer<float>& buf,
+                        double sr,
+                        double loHz,
+                        double hiHz,
+                        int startSample,
+                        int numSamples,
+                        int fftOrder = 14)
+{
+    const auto mag = computeMagnitudeSpectrum(buf, startSample, numSamples, fftOrder);
+    const double binHz = sr / static_cast<double>(1 << fftOrder);
+    double sumSq = 0.0;
+    for (int b = 1; b < static_cast<int>(mag.size()); ++b)
+    {
+        const double hz = static_cast<double>(b) * binHz;
+        if (hz >= loHz && hz <= hiHz)
+            sumSq += static_cast<double>(mag[static_cast<size_t>(b)]) * static_cast<double>(mag[static_cast<size_t>(b)]);
+    }
+    return 10.0 * std::log10(juce::jmax(sumSq, 1e-24));
+}
+
+double measureLrDiff(const juce::AudioBuffer<float>& buf, int startSample = 0, int numSamples = -1)
+{
+    if (buf.getNumChannels() < 2)
+        return 0.0;
+    const int s0 = juce::jlimit(0, buf.getNumSamples(), startSample);
+    const int n = (numSamples < 0) ? (buf.getNumSamples() - s0) : juce::jmin(numSamples, buf.getNumSamples() - s0);
+    if (n <= 0)
+        return 0.0;
+    const float* l = buf.getReadPointer(0);
+    const float* r = buf.getReadPointer(1);
+    double diffSq = 0.0, sumSq = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        const double vl = l[s0 + i];
+        const double vr = r[s0 + i];
+        const double d = vl - vr;
+        const double s = vl + vr;
+        diffSq += d * d;
+        sumSq += s * s;
+    }
+    return (sumSq > 1e-24) ? std::sqrt(diffSq / sumSq) : 0.0;
+}
+
+juce::AudioBuffer<float> renderTrackNoteWithRelease(mmg::AudioEngine::Track& track,
+                                                    int note,
+                                                    float velocity,
+                                                    double holdSeconds,
+                                                    double tailSeconds,
+                                                    double sr)
+{
+    track.allNotesOff(false);
+    juce::AudioBuffer<float> flush(2, 512);
+    for (int b = 0; b < 6; ++b) { flush.clear(); track.renderNextBlock(flush, 0, 512); }
+
+    const int holdSamples = static_cast<int>(holdSeconds * sr);
+    const int totalSamples = holdSamples + static_cast<int>(tailSeconds * sr);
+    juce::AudioBuffer<float> out(2, totalSamples);
+    out.clear();
+
+    track.noteOn(note, velocity, 0);
+    bool released = false;
+    for (int pos = 0; pos < totalSamples; pos += 512)
+    {
+        const int n = juce::jmin(512, totalSamples - pos);
+        if (!released && pos >= holdSamples)
+        {
+            track.noteOff(note, 0);
+            released = true;
+        }
+        juce::AudioBuffer<float> slice(out.getArrayOfWritePointers(), 2, pos, n);
+        track.renderNextBlock(slice, 0, n);
+    }
+    track.allNotesOff(false);
+    return out;
+}
+} // namespace PerceptualProbe
+
+//==============================================================================
+// Gate G0: Calibration & Determinism
+//==============================================================================
+void testG0CalibrationAndDeterminism()
+{
+    std::cout << "Running Gate G0 (Calibration & Determinism)..." << std::endl;
+    constexpr double sr = 44100.0;
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    EXPECT(engine.loadTrackInstrument(0, "default_sine"));
+    EXPECT(engine.isTrackUsingDefaultSynth(0));
+
+    auto* tr = engine.getTrack(0);
+    EXPECT(tr != nullptr);
+    if (!tr)
+        return;
+    tr->setVolume(1.0f);
+    tr->setPan(0.0f);
+
+    const auto sineBuf = PerceptualProbe::renderTrackNote(*tr, 60, 0.85f, 0.70, sr);
+    const int s0 = static_cast<int>(0.10 * sr);
+    const int len = static_cast<int>(0.50 * sr);
+    const double sineRichness = PerceptualProbe::measureSpectralRichness(sineBuf, sr, 261.6256, s0, len);
+    const double sineCrestDb = PerceptualProbe::measureCrestFactorDb(sineBuf, s0, len);
+
+    // Negative control: saw synth must be clearly non-sine
+    EXPECT(engine.loadTrackInstrument(0, "analog:classic_saw_lead"));
+    const auto sawBuf = PerceptualProbe::renderTrackNote(*tr, 60, 0.85f, 0.70, sr);
+    const double sawRichness = PerceptualProbe::measureSpectralRichness(sawBuf, sr, 261.6256, s0, len);
+
+    // Determinism: ApolloAnalogSynth render twice after reset() -> corr > 0.9999
+    auto renderDet = [&]() {
+        mmg::ApolloAnalogSynth synth;
+        synth.prepare(sr, 512);
+        EXPECT(synth.loadPresetById("analog:classic_saw_lead"));
+        synth.reset();
+        const int total = static_cast<int>(0.50 * sr);
+        juce::AudioBuffer<float> b(2, total);
+        b.clear();
+        synth.noteOn(60, 0.85f);
+        for (int pos = 0; pos < total; pos += 512)
+            synth.renderNextBlock(b, pos, juce::jmin(512, total - pos));
+        return b;
+    };
+    const auto run1 = renderDet();
+    const auto run2 = renderDet();
+    const double detCorr = PerceptualProbe::measureCorrelation(run1, run2);
+
+    std::cout << "  [G0] default_sine richness=" << sineRichness
+              << ", crestDb=" << sineCrestDb
+              << ", saw_control_richness=" << sawRichness
+              << ", analog_reset_corr=" << detCorr << std::endl;
+
+    EXPECT(sineRichness < 0.01);
+    EXPECT(sineCrestDb < 3.5);
+    EXPECT(sawRichness > 0.05);
+    EXPECT(detCorr > 0.9999);
+}
+
+//==============================================================================
+// Gate G1: Zero-Sine-Fallback (Adversarial)
+//==============================================================================
+void testG1ZeroSineFallbackAdversarial()
+{
+    std::cout << "Running Gate G1 (Zero-Sine-Fallback Adversarial)..." << std::endl;
+    constexpr double sr = 44100.0;
+    ScopedTempDir tmp("apollo_s10d1_g1");
+
+    // 1) Zero-zone XPM registered in catalog
+    const juce::File zeroZoneXpm = tmp.dir.getChildFile("Inst-Keys-ZeroZone.xpm");
+    EXPECT(zeroZoneXpm.replaceWithText(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<MPCVObject><Program type=\"Keygroup\"><ProgramName>ZeroZoneKeys</ProgramName>"
+        "<Instruments></Instruments></Program></MPCVObject>\n"));
+
+    // 2) Playable multi-harmonic XPM for poisoned prior ExpansionSampler state
+    const juce::File goodWav = tmp.dir.getChildFile("good_saw_c4.wav");
+    {
+        juce::AudioBuffer<float> sawWav(2, static_cast<int>(sr * 0.8));
+        for (int i = 0; i < sawWav.getNumSamples(); ++i)
+        {
+            const double t = static_cast<double>(i) / sr;
+            double v = 0.0;
+            for (int h = 1; h <= 8; ++h)
+                v += std::sin(2.0 * PerceptualProbe::kPi * 261.6256 * h * t) / static_cast<double>(h);
+            const float s = static_cast<float>(v * 0.35);
+            sawWav.setSample(0, i, s);
+            sawWav.setSample(1, i, s);
+        }
+        EXPECT(writeWavFile(goodWav, sawWav, sr, 24));
+    }
+    const juce::File goodXpm = tmp.dir.getChildFile("Inst-Keys-Good.xpm");
+    EXPECT(goodXpm.replaceWithText(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<MPCVObject><Program type=\"Keygroup\"><ProgramName>GoodKeys</ProgramName><Instruments>"
+        "<Instrument number=\"1\"><LowNote>0</LowNote><HighNote>127</HighNote><Layers>"
+        "<Layer number=\"1\"><Active>True</Active><SampleName>good_saw_c4</SampleName>"
+        "<SampleFile>good_saw_c4.wav</SampleFile><RootNote>61</RootNote></Layer>"
+        "</Layers></Instrument></Instruments></Program></MPCVObject>\n"));
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    while (engine.getNumTracks() < 12)
+        engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+
+    engine.getInstrumentCatalog().importSourceFolder(tmp.dir, false);
+    juce::String zeroZoneCatalogId;
+    for (const auto& item : engine.getInstrumentCatalog().getAllItems())
+    {
+        if (item.path.containsIgnoreCase("Inst-Keys-ZeroZone.xpm"))
+        {
+            zeroZoneCatalogId = item.id;
+            break;
+        }
+    }
+    EXPECT(zeroZoneCatalogId.isNotEmpty());
+
+    const bool hasGmSf2 = findDefaultGmSoundFont().existsAsFile();
+    const juce::StringArray badIds = {
+        "xpm:missing:nope:0000",
+        zeroZoneCatalogId,
+        "sfz:C:/nonexistent/foo.sfz",
+        "sf2:C:/nonexistent/foo.sf2",
+        "vst3:missing_plugin",
+        "unknown:garbage"
+    };
+
+    double minRmsObserved = 1e9;
+    double minRichOrCrestMargin = 1e9;
+    int combosChecked = 0;
+
+    auto poisonTrack = [&](int ch, int stateIdx) {
+        if (stateIdx == 0)
+        {
+            engine.loadTrackInstrument(ch, "default_sine");
+        }
+        else if (stateIdx == 1)
+        {
+            EXPECT(engine.loadTrackInstrument(ch, "xpm:" + goodXpm.getFullPathName()));
+            EXPECT(engine.isTrackUsingExpansionSampler(ch));
+        }
+        else
+        {
+            if (hasGmSf2)
+            {
+                EXPECT(engine.restoreTrackGmInstrument(ch, 0, ch == 9 ? 128 : 0));
+                EXPECT(engine.isTrackUsingSF2(ch));
+            }
+            else
+            {
+                EXPECT(engine.loadTrackInstrument(ch, "analog:warm_analog_pad"));
+            }
+        }
+    };
+
+    // Check all 6 bad IDs x 3 poisoned states on melodic ch 0 AND drum ch 9
+    for (int ch : { 0, 9 })
+    {
+        const juce::String roleHint = (ch == 9) ? "Drums" : "Synth Lead";
+        const juce::String genreHint = (ch == 9) ? "g_funk" : "hip_hop";
+        const int probeNote = (ch == 9) ? 36 : 60;
+        for (int stateIdx = 0; stateIdx < 3; ++stateIdx)
+        {
+            for (const auto& badId : badIds)
+            {
+                poisonTrack(ch, stateIdx);
+                engine.loadTrackInstrument(ch, badId, roleHint, genreHint);
+
+                EXPECT(!engine.isTrackUsingDefaultSynth(ch));
+                const auto actualId = engine.getTrackInstrumentId(ch);
+                EXPECT(actualId.isNotEmpty());
+                EXPECT(!actualId.equalsIgnoreCase("default_sine"));
+                EXPECT(actualId != badId);
+                if (ch == 9)
+                    EXPECT(engine.isTrackUsingApolloAnalog(9) || engine.isTrackUsingSF2(9));
+
+                auto* tr = engine.getTrack(ch);
+                EXPECT(tr != nullptr);
+                if (!tr)
+                    continue;
+                tr->setVolume(1.0f);
+                tr->setPan(0.0f);
+
+                const auto buf = PerceptualProbe::renderTrackNote(*tr, probeNote, 0.90f, 0.45, sr);
+                const double rms = PerceptualProbe::measureRms(buf, 0, static_cast<int>(0.40 * sr));
+                const int winStart = (ch == 9) ? 0 : static_cast<int>(0.08 * sr);
+                const int winLen = static_cast<int>(0.32 * sr);
+                const double rich = PerceptualProbe::measureSpectralRichness(buf, sr, 0.0, winStart, winLen);
+                const double crest = PerceptualProbe::measureCrestFactorDb(buf, 0, static_cast<int>(0.40 * sr));
+
+                minRmsObserved = juce::jmin(minRmsObserved, rms);
+                minRichOrCrestMargin = juce::jmin(minRichOrCrestMargin, juce::jmax(rich - 0.05, (crest - 8.0) * 0.05));
+                ++combosChecked;
+
+                EXPECT(PerceptualProbe::allFinite(buf));
+                EXPECT(rms > 0.005);
+                EXPECT(rich > 0.05 || crest > 8.0);
+            }
+        }
+    }
+
+    // .mmg reload path with bad xpm:* persisted in ProjectState
+    AppState appState;
+    auto& ps = appState.getProjectState();
+    ps.newProject();
+    auto trNode = ps.getTrackNode(0);
+    EXPECT(trNode.isValid());
+    trNode.setProperty(Project::IDs::name, "Synth Lead", nullptr);
+    trNode.setProperty(Project::IDs::midiChannel, 0, nullptr);
+    trNode.setProperty(Project::IDs::instrumentId, "xpm:missing:nope:0000", nullptr);
+    const juce::File badMmg = tmp.dir.getChildFile("BadXpmReload.mmg");
+    EXPECT(appState.saveProjectAs(badMmg));
+    EXPECT(appState.loadProject(badMmg));
+    applyProjectStateCleanReloadToEngine(appState, engine, badMmg);
+    EXPECT(!engine.isTrackUsingDefaultSynth(0));
+    if (auto* tr0 = engine.getTrack(0))
+    {
+        tr0->setVolume(1.0f);
+        tr0->setPan(0.0f);
+        const auto reloadBuf = PerceptualProbe::renderTrackNote(*tr0, 60, 0.85f, 0.45, sr);
+        const double reloadRms = PerceptualProbe::measureRms(reloadBuf);
+        const double reloadRich = PerceptualProbe::measureSpectralRichness(reloadBuf, sr, 0.0, static_cast<int>(0.08 * sr), static_cast<int>(0.32 * sr));
+        const double reloadCrest = PerceptualProbe::measureCrestFactorDb(reloadBuf);
+        EXPECT(reloadRms > 0.005);
+        EXPECT(reloadRich > 0.05 || reloadCrest > 8.0);
+    }
+
+    // Regression guard: explicit "" and "default_sine" still select intentional sine
+    EXPECT(engine.loadTrackInstrument(0, "default_sine"));
+    EXPECT(engine.isTrackUsingDefaultSynth(0));
+    EXPECT(engine.loadTrackInstrument(0, ""));
+    EXPECT(engine.isTrackUsingDefaultSynth(0));
+
+    std::cout << "  [G1] combosChecked=" << combosChecked
+              << ", minRms=" << minRmsObserved
+              << ", hasGmSf2=" << (hasGmSf2 ? "true" : "false") << std::endl;
+}
+
+//==============================================================================
+// Gate G1b: Akai MPC 2.x Drum <PadNoteMap> Unity-Pitch Gate
+//==============================================================================
+void testG1bMpcDrumPadNoteMapUnityPitch()
+{
+    std::cout << "Running Gate G1b (MPC Drum PadNoteMap Unity-Pitch)..." << std::endl;
+    constexpr double sr = 44100.0;
+    ScopedTempDir tmp("apollo_s10d1_g1b");
+
+    const juce::File kickWav = tmp.dir.getChildFile("kick_100hz.wav");
+    EXPECT(writeWavFile(kickWav, makeSineWav(2, static_cast<int>(sr * 1.0), 100.0, sr, 0.70f), sr, 24));
+
+    const juce::File drumXpm = tmp.dir.getChildFile("DrumKit_PadMap.xpm");
+    EXPECT(drumXpm.replaceWithText(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<MPCVObject>\n"
+        "  <Version><File_Version>2.1</File_Version></Version>\n"
+        "  <Program type=\"Drum\">\n"
+        "    <ProgramName>UnityPitchDrumKit</ProgramName>\n"
+        "    <PadNoteMap>\n"
+        "      <PadNote number=\"1\"><Note>36</Note></PadNote>\n"
+        "    </PadNoteMap>\n"
+        "    <Instruments>\n"
+        "      <Instrument number=\"1\">\n"
+        "        <LowNote>0</LowNote>\n"
+        "        <HighNote>127</HighNote>\n"
+        "        <Layers>\n"
+        "          <Layer number=\"1\">\n"
+        "            <Active>True</Active>\n"
+        "            <SampleName>kick_100hz</SampleName>\n"
+        "            <SampleFile>kick_100hz.wav</SampleFile>\n"
+        "            <RootNote>0</RootNote>\n"
+        "          </Layer>\n"
+        "        </Layers>\n"
+        "      </Instrument>\n"
+        "    </Instruments>\n"
+        "  </Program>\n"
+        "</MPCVObject>\n"));
+
+    mmg::ExpansionInstrumentLoader directLoader;
+    mmg::InstrumentDefinition def;
+    EXPECT(directLoader.loadXpmFileDirectly(drumXpm, def));
+    EXPECT(!def.isChromatic);
+    EXPECT(def.zones.size() == 1);
+    if (!def.zones.empty())
+    {
+        EXPECT(def.zones[0].lowNote == 36);
+        EXPECT(def.zones[0].highNote == 36);
+        EXPECT(def.zones[0].rootNote == 36);
+    }
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    auto* tr = engine.getTrack(0);
+    EXPECT(tr != nullptr);
+    if (!tr)
+        return;
+
+    EXPECT(tr->loadInstrument(def, fm, "xpm:test:drum_padmap"));
+    EXPECT(engine.isTrackUsingExpansionSampler(0));
+    tr->setVolume(1.0f);
+    tr->setPan(0.0f);
+
+    const auto note36Buf = PerceptualProbe::renderTrackNote(*tr, 36, 0.90f, 0.70, sr);
+    const double measuredHz = PerceptualProbe::measureFundamentalHz(
+        note36Buf, sr, static_cast<int>(0.05 * sr), static_cast<int>(0.55 * sr), 40.0, 2000.0);
+
+    const auto note60Buf = PerceptualProbe::renderTrackNote(*tr, 60, 0.90f, 0.30, sr);
+    const double unmappedRms = PerceptualProbe::measureRms(note60Buf);
+
+    std::cout << "  [G1b] note36 measuredHz=" << measuredHz
+              << " Hz (expected 100.0 +/- 5.0), note60 unmappedRms=" << unmappedRms << std::endl;
+
+    EXPECT_NEAR(measuredHz, 100.0, 5.0);
+    EXPECT(unmappedRms < 1e-5);
+}
+
+//==============================================================================
+// Gate G1c: Akai MPC 2.10 Keygroup <RootNote> Convention Gate
+//==============================================================================
+void testG1cMpcKeygroupRootNoteConvention()
+{
+    std::cout << "Running Gate G1c (MPC Keygroup RootNote Convention)..." << std::endl;
+    constexpr double sr = 44100.0;
+    ScopedTempDir tmp("apollo_s10d1_g1c");
+
+    const juce::File wavA4 = tmp.dir.getChildFile("Lead_A4.wav");
+    const juce::File wavC4 = tmp.dir.getChildFile("Lead_C4.wav");
+    EXPECT(writeWavFile(wavA4, makeSineWav(2, static_cast<int>(sr * 1.0), 440.0, sr, 0.70f), sr, 24));
+    EXPECT(writeWavFile(wavC4, makeSineWav(2, static_cast<int>(sr * 1.0), 261.6256, sr, 0.70f), sr, 24));
+
+    auto makeKeygroupXpm = [&](const juce::String& fileName, const juce::String& sampleStem, int rootNoteVal) {
+        const juce::File f = tmp.dir.getChildFile(fileName);
+        f.replaceWithText(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<MPCVObject><Program type=\"Keygroup\"><ProgramName>" + sampleStem + "</ProgramName>"
+            "<Instruments><Instrument number=\"1\"><LowNote>0</LowNote><HighNote>127</HighNote>"
+            "<Layers><Layer number=\"1\"><Active>True</Active>"
+            "<SampleName>" + sampleStem + "</SampleName>"
+            "<SampleFile>" + sampleStem + ".wav</SampleFile>"
+            "<RootNote>" + juce::String(rootNoteVal) + "</RootNote>"
+            "</Layer></Layers></Instrument></Instruments></Program></MPCVObject>\n");
+        return f;
+    };
+
+    const juce::File xpmRoot70 = makeKeygroupXpm("kg_root70.xpm", "Lead_A4", 70);
+    const juce::File xpmRoot0  = makeKeygroupXpm("kg_root0.xpm",  "Lead_A4", 0);
+    const juce::File xpmRoot61 = makeKeygroupXpm("kg_root61.xpm", "Lead_C4", 61);
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    auto* tr = engine.getTrack(0);
+    EXPECT(tr != nullptr);
+    if (!tr)
+        return;
+    tr->setVolume(1.0f);
+    tr->setPan(0.0f);
+
+    struct CaseSpec { const char* label; juce::File xpm; int midiNote; double refHz; };
+    const CaseSpec cases[] = {
+        { "RootNote=70@69", xpmRoot70, 69, 440.0 },
+        { "RootNote=0(Lead_A4)@69", xpmRoot0, 69, 440.0 },
+        { "RootNote=61(C4)@60", xpmRoot61, 60, 261.6256 }
+    };
+
+    for (const auto& c : cases)
+    {
+        EXPECT(engine.loadTrackInstrument(0, "xpm:" + c.xpm.getFullPathName()));
+        EXPECT(engine.isTrackUsingExpansionSampler(0));
+        const auto buf = PerceptualProbe::renderTrackNote(*tr, c.midiNote, 0.85f, 0.70, sr);
+        const double hz = PerceptualProbe::measureFundamentalHz(
+            buf, sr, static_cast<int>(0.05 * sr), static_cast<int>(0.55 * sr), c.refHz * 0.5, c.refHz * 2.0);
+        const double cents = PerceptualProbe::measureCentsError(hz, c.refHz);
+        std::cout << "  [G1c] " << c.label << ": measuredHz=" << hz << ", cents=" << cents << std::endl;
+        EXPECT(std::abs(cents) <= 8.0);
+    }
+}
+
+//==============================================================================
+// Gate G2: Virtual-Analog Perceptual Gate (all 8 analog:* presets)
+//==============================================================================
+void testG2VirtualAnalogPerceptualGate()
+{
+    std::cout << "Running Gate G2 (Virtual-Analog Perceptual Gate)..." << std::endl;
+    constexpr double sr = 44100.0;
+
+    const auto presets = mmg::ApolloAnalogSynth::getFactoryPresets();
+    EXPECT(presets.size() == 8);
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    auto* tr = engine.getTrack(0);
+    EXPECT(tr != nullptr);
+    if (!tr)
+        return;
+    tr->setVolume(1.0f);
+    tr->setPan(0.0f);
+
+    double worstCents = 0.0;
+    double maxSinglePeak = 0.0;
+
+    for (const auto& preset : presets)
+    {
+        EXPECT(engine.loadTrackInstrument(0, preset.id));
+        EXPECT(engine.isTrackUsingApolloAnalog(0));
+
+        // 1) Pitch accuracy <= 10 cents at A3 (57 = 220 Hz) and A4 (69 = 440 Hz)
+        // Use power-weighted fundamental cluster around f0 so symmetric +/-6c dual-osc detune
+        // and stereo chorus average to true perceived pitch while still catching real tuning errors.
+        const bool isSlowPad = preset.id.containsIgnoreCase("pad");
+        const int pitchStart = static_cast<int>((isSlowPad ? 0.25 : 0.02) * sr);
+        const int pitchLen = static_cast<int>((isSlowPad ? 0.55 : 0.12) * sr);
+        for (int note : { 57, 69 })
+        {
+            const double refHz = 440.0 * std::pow(2.0, (static_cast<double>(note) - 69.0) / 12.0);
+            const auto buf = PerceptualProbe::renderTrackNote(*tr, note, 0.85f, isSlowPad ? 0.90 : 0.30, sr);
+            const auto mag = PerceptualProbe::computeMagnitudeSpectrum(buf, pitchStart, pitchLen, 16);
+            const double binHz = sr / static_cast<double>(1 << 16);
+            const int loB = juce::jlimit(1, static_cast<int>(mag.size()) - 1, static_cast<int>(std::floor((refHz * 0.90) / binHz)));
+            const int hiB = juce::jlimit(loB, static_cast<int>(mag.size()) - 1, static_cast<int>(std::ceil((refHz * 1.10) / binHz)));
+            double wSum = 0.0, fSum = 0.0;
+            for (int b = loB; b <= hiB; ++b)
+            {
+                const double p = static_cast<double>(mag[static_cast<size_t>(b)]) * static_cast<double>(mag[static_cast<size_t>(b)]);
+                wSum += p;
+                fSum += p * (static_cast<double>(b) * binHz);
+            }
+            const double measHz = (wSum > 1e-24) ? (fSum / wSum) : 0.0;
+            const double cents = std::abs(PerceptualProbe::measureCentsError(measHz, refHz));
+            worstCents = juce::jmax(worstCents, cents);
+            if (cents > 10.0)
+                std::cout << "  [G2-DIAG] " << preset.id << " note=" << note << " measHz=" << measHz << " cents=" << cents << std::endl;
+            EXPECT(cents <= 10.0);
+        }
+
+        // 2) Peak headroom <= 0.90 at full velocity (1.0f)
+        const auto hotBuf = PerceptualProbe::renderTrackNote(*tr, 60, 1.0f, 0.45, sr);
+        const double pk = PerceptualProbe::measurePeak(hotBuf);
+        maxSinglePeak = juce::jmax(maxSinglePeak, pk);
+        EXPECT(PerceptualProbe::allFinite(hotBuf));
+        EXPECT(pk > 0.05);
+        EXPECT(pk <= 0.90);
+    }
+
+    // 3) gfunk_whine_lead C5 (72) -> C6 (84) legato glide trajectory monotonic
+    mmg::ApolloAnalogSynth glideSynth;
+    glideSynth.prepare(sr, 512);
+    EXPECT(glideSynth.loadPresetById("analog:gfunk_whine_lead"));
+    glideSynth.reset();
+    const int preSamples = static_cast<int>(0.12 * sr);
+    const int postSamples = static_cast<int>(0.36 * sr);
+    juce::AudioBuffer<float> glideBuf(2, preSamples + postSamples);
+    glideBuf.clear();
+    glideSynth.noteOn(72, 0.85f);
+    for (int pos = 0; pos < preSamples; pos += 512)
+        glideSynth.renderNextBlock(glideBuf, pos, juce::jmin(512, preSamples - pos));
+    glideSynth.noteOn(84, 0.85f); // Legato while 72 still held!
+    for (int pos = preSamples; pos < preSamples + postSamples; pos += 512)
+        glideSynth.renderNextBlock(glideBuf, pos, juce::jmin(512, preSamples + postSamples - pos));
+
+    std::vector<double> trajectoryHz;
+    const int stftWin = 1024;
+    const int stftHop = 256;
+    const int trackStart = juce::jmax(0, preSamples - stftWin);
+    const int trackEnd = preSamples + static_cast<int>(0.18 * sr);
+    for (int pos = trackStart; pos + stftWin <= trackEnd; pos += stftHop)
+    {
+        const double hz = PerceptualProbe::measureFundamentalHz(glideBuf, sr, pos, stftWin, 450.0, 1200.0, 14);
+        trajectoryHz.push_back(hz);
+    }
+    EXPECT(trajectoryHz.size() >= 8);
+    bool monotonic = true;
+    for (size_t i = 1; i < trajectoryHz.size(); ++i)
+    {
+        if (trajectoryHz[i] < trajectoryHz[i - 1] * 0.985)
+            monotonic = false;
+    }
+    const double finalGlideHz = PerceptualProbe::measureFundamentalHz(
+        glideBuf, sr, preSamples + static_cast<int>(0.22 * sr), static_cast<int>(0.13 * sr), 950.0, 1150.0, 15);
+    const double finalGlideCents = std::abs(PerceptualProbe::measureCentsError(finalGlideHz, 1046.5023));
+    EXPECT(trajectoryHz.front() < 650.0);
+    EXPECT(monotonic);
+    EXPECT(finalGlideCents <= 15.0);
+
+    // 4) Pruned aliasing check on analog:classic_saw_lead at MIDI 102 (2960 Hz)
+    mmg::ApolloAnalogSynth aliasSynth;
+    aliasSynth.prepare(sr, 512);
+    EXPECT(aliasSynth.loadPresetById("analog:classic_saw_lead"));
+    aliasSynth.reset();
+    aliasSynth.setController(74, 127); // Fully open filter
+    const int aliasSamples = static_cast<int>(0.55 * sr);
+    juce::AudioBuffer<float> aliasBuf(2, aliasSamples);
+    aliasBuf.clear();
+    aliasSynth.noteOn(102, 0.85f);
+    for (int pos = 0; pos < aliasSamples; pos += 512)
+        aliasSynth.renderNextBlock(aliasBuf, pos, juce::jmin(512, aliasSamples - pos));
+
+    const double f0High = 440.0 * std::pow(2.0, (102.0 - 69.0) / 12.0); // 2959.955 Hz
+    const double aliasFrac = PerceptualProbe::measureBandEnergyFraction(
+        aliasBuf, sr, 20.0, 0.85 * f0High, static_cast<int>(0.08 * sr), static_cast<int>(0.40 * sr));
+    const double aliasDb = 10.0 * std::log10(juce::jmax(aliasFrac, 1e-12));
+
+    std::cout << "  [G2] worstCents=" << worstCents
+              << ", maxSinglePeak=" << maxSinglePeak
+              << ", glideStartHz=" << (trajectoryHz.empty() ? 0.0 : trajectoryHz.front())
+              << ", glideFinalHz=" << finalGlideHz
+              << ", monotonic=" << (monotonic ? "true" : "false")
+              << ", saw102_aliasDb=" << aliasDb << " dB" << std::endl;
+
+    EXPECT(aliasFrac < std::pow(10.0, -3.8));
+}
+
+//==============================================================================
+// Gate G5 (GM): Drum Choke & Spectral Gate
+//==============================================================================
+void testG5GmDrumsChokeAndSpectral()
+{
+    std::cout << "Running Gate G5 (GM Drums Choke & Spectral)..." << std::endl;
+    if (!findDefaultGmSoundFont().existsAsFile())
+    {
+        std::cout << "  [SKIP] FluidR3_GM.sf2 not present on disk." << std::endl;
+        return;
+    }
+
+    constexpr double sr = 44100.0;
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    while (engine.getNumTracks() <= 9)
+        engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+
+    EXPECT(engine.loadTrackInstrument(9, "midi:drums", "Drums", "g_funk"));
+    EXPECT(engine.isTrackUsingSF2(9));
+
+    auto* tr = engine.getTrack(9);
+    EXPECT(tr != nullptr);
+    if (!tr)
+        return;
+    tr->setVolume(1.0f);
+    tr->setPan(0.0f);
+
+    // 1) Kick (36): sub energy < 120 Hz + transient crest
+    const auto kickBuf = PerceptualProbe::renderTrackNote(*tr, 36, 0.95f, 0.40, sr);
+    const double kickSubFrac = PerceptualProbe::measureBandEnergyFraction(kickBuf, sr, 20.0, 120.0, 0, static_cast<int>(0.25 * sr));
+    const double kickCrestDb = PerceptualProbe::measureCrestFactorDb(kickBuf, 0, static_cast<int>(0.25 * sr));
+    EXPECT(PerceptualProbe::measureRms(kickBuf, 0, static_cast<int>(0.25 * sr)) > 0.01);
+    EXPECT(kickSubFrac >= 0.45);
+    EXPECT(kickCrestDb > 6.0);
+
+    // 2) Snare (38): broadband noise 1.5 - 8 kHz + transient crest
+    const auto snareBuf = PerceptualProbe::renderTrackNote(*tr, 38, 0.95f, 0.40, sr);
+    const double snareNoiseFrac = PerceptualProbe::measureBandEnergyFraction(snareBuf, sr, 1500.0, 8000.0, 0, static_cast<int>(0.25 * sr));
+    const double snareCrestDb = PerceptualProbe::measureCrestFactorDb(snareBuf, 0, static_cast<int>(0.25 * sr));
+    EXPECT(PerceptualProbe::measureRms(snareBuf, 0, static_cast<int>(0.25 * sr)) > 0.01);
+    EXPECT(snareNoiseFrac >= 0.20);
+    EXPECT(snareCrestDb > 6.0);
+
+    // 3) Closed Hi-Hat (42) choking Open Hi-Hat (46) vs no-choke control run
+    auto renderHatScenario = [&](bool triggerChoke) {
+        tr->allNotesOff();
+        // Flush any residual SF2 release tail
+        juce::AudioBuffer<float> flush(2, 512);
+        for (int b = 0; b < 40; ++b) { flush.clear(); tr->renderNextBlock(flush, 0, 512); }
+
+        const int total = static_cast<int>(0.55 * sr);
+        const int chokeSample = static_cast<int>(0.15 * sr);
+        juce::AudioBuffer<float> out(2, total);
+        out.clear();
+        tr->noteOn(46, 0.95f);
+        bool choked = false;
+        for (int pos = 0; pos < total; pos += 512)
+        {
+            const int n = juce::jmin(512, total - pos);
+            if (triggerChoke && !choked && pos >= chokeSample)
+            {
+                tr->noteOn(42, 0.20f);
+                choked = true;
+            }
+            juce::AudioBuffer<float> slice(out.getArrayOfWritePointers(), 2, pos, n);
+            tr->renderNextBlock(slice, 0, n);
+        }
+        tr->allNotesOff();
+        return out;
+    };
+
+    const auto chokeBuf = renderHatScenario(true);
+    const auto ctrlBuf  = renderHatScenario(false);
+
+    const int preStart = static_cast<int>(0.10 * sr);
+    const int preLen   = static_cast<int>(0.04 * sr);
+    const int postStart = static_cast<int>(0.25 * sr); // After 42's short closed-hat tick decays
+    const int postLen   = static_cast<int>(0.20 * sr);
+
+    const double preRmsDb = 20.0 * std::log10(juce::jmax(PerceptualProbe::measureRms(chokeBuf, preStart, preLen), 1e-12));
+    const double postChokeDb = 20.0 * std::log10(juce::jmax(PerceptualProbe::measureRms(chokeBuf, postStart, postLen), 1e-12));
+    const double postCtrlDb  = 20.0 * std::log10(juce::jmax(PerceptualProbe::measureRms(ctrlBuf, postStart, postLen), 1e-12));
+    const double chokeDropVsCtrlDb = postCtrlDb - postChokeDb;
+
+    std::cout << "  [G5] kickSubFrac=" << kickSubFrac
+              << ", kickCrestDb=" << kickCrestDb
+              << ", snareNoiseFrac=" << snareNoiseFrac
+              << ", snareCrestDb=" << snareCrestDb
+              << ", hatPreDb=" << preRmsDb
+              << ", hatPostChokeDb=" << postChokeDb
+              << ", hatPostCtrlDb=" << postCtrlDb
+              << ", chokeDropVsCtrlDb=" << chokeDropVsCtrlDb << " dB" << std::endl;
+
+    EXPECT(preRmsDb > -50.0);
+    EXPECT(chokeDropVsCtrlDb >= 18.0);
+}
+
+//==============================================================================
+// Gate G3: FM / Tine Electric Piano & Clavinet Perceptual Gate
+//==============================================================================
+void testG3FmElectricPianoAndClavGate()
+{
+    std::cout << "Running Gate G3 (FM / Tine EP & Clavinet)..." << std::endl;
+    constexpr double sr = 44100.0;
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    auto* tr = engine.getTrack(0);
+    EXPECT(tr != nullptr);
+    if (!tr)
+        return;
+    tr->setVolume(1.0f);
+    tr->setPan(0.0f);
+
+    const char* presets[] = { "studio:rhodes_mk1", "studio:clavinet_d6" };
+    for (const char* pid : presets)
+    {
+        EXPECT(engine.loadTrackInstrument(0, pid));
+        EXPECT(engine.isTrackUsingApolloAnalog(0));
+
+        const auto softBuf = PerceptualProbe::renderTrackNote(*tr, 60, 35.0f / 127.0f, 0.70, sr);
+        const auto hardBuf = PerceptualProbe::renderTrackNote(*tr, 60, 120.0f / 127.0f, 0.70, sr);
+
+        EXPECT(PerceptualProbe::allFinite(softBuf));
+        EXPECT(PerceptualProbe::allFinite(hardBuf));
+        const double peakHard = PerceptualProbe::measurePeak(hardBuf);
+        EXPECT(peakHard > 0.04 && peakHard <= 0.90);
+
+        const int cStart = static_cast<int>(0.01 * sr);
+        const int cLen   = static_cast<int>(0.30 * sr);
+        const double centSoft = PerceptualProbe::measureSpectralCentroidHz(softBuf, sr, cStart, cLen, 15);
+        const double centHard = PerceptualProbe::measureSpectralCentroidHz(hardBuf, sr, cStart, cLen, 15);
+        const double centRatio = (centSoft > 1.0) ? (centHard / centSoft) : 0.0;
+
+        // Bell/tine HF (>1200 Hz) decays >= 6 dB faster than fundamental f0 (~261.6 Hz)
+        const int earlyStart = static_cast<int>(0.005 * sr);
+        const int earlyLen   = static_cast<int>(0.075 * sr);
+        const int lateStart  = static_cast<int>(0.32 * sr);
+        const int lateLen    = static_cast<int>(0.24 * sr);
+
+        const double hfEarlyDb = PerceptualProbe::measureBandRmsDb(hardBuf, sr, 1200.0, 10000.0, earlyStart, earlyLen, 14);
+        const double hfLateDb  = PerceptualProbe::measureBandRmsDb(hardBuf, sr, 1200.0, 10000.0, lateStart, lateLen, 14);
+        const double f0EarlyDb = PerceptualProbe::measureBandRmsDb(hardBuf, sr, 200.0, 330.0, earlyStart, earlyLen, 14);
+        const double f0LateDb  = PerceptualProbe::measureBandRmsDb(hardBuf, sr, 200.0, 330.0, lateStart, lateLen, 14);
+        const double bellDecayAdvDb = (hfEarlyDb - hfLateDb) - (f0EarlyDb - f0LateDb);
+
+        std::cout << "  [G3] " << pid
+                  << " velCentroidRatio=" << centRatio << "x"
+                  << " (soft=" << centSoft << "Hz, hard=" << centHard << "Hz)"
+                  << ", bellDecayAdv=" << bellDecayAdvDb << " dB"
+                  << ", peak=" << peakHard << std::endl;
+
+        EXPECT(centRatio >= 1.25);
+        EXPECT(bellDecayAdvDb >= 6.0);
+    }
+}
+
+//==============================================================================
+// Gate G4: Waveguide Pluck Perceptual Gate (E2, E5, C7 pitch + HF damp + R^2)
+//==============================================================================
+void testG4WaveguidePluckGate()
+{
+    std::cout << "Running Gate G4 (Waveguide Pluck)..." << std::endl;
+    constexpr double sr = 44100.0;
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    auto* tr = engine.getTrack(0);
+    EXPECT(tr != nullptr);
+    if (!tr)
+        return;
+    tr->setVolume(1.0f);
+    tr->setPan(0.0f);
+
+    const char* presets[] = {
+        "studio:acoustic_guitar",
+        "studio:upright_acoustic_bass",
+        "studio:ethiopian_krar"
+    };
+    const int testNotes[] = { 40, 76, 96 }; // E2 (82.4 Hz), E5 (659.3 Hz), C7 (2093.0 Hz)
+
+    for (const char* pid : presets)
+    {
+        EXPECT(engine.loadTrackInstrument(0, pid));
+        EXPECT(engine.isTrackUsingApolloAnalog(0));
+
+        double worstCents = 0.0;
+        for (int midiNote : testNotes)
+        {
+            const double refHz = 440.0 * std::pow(2.0, (static_cast<double>(midiNote) - 69.0) / 12.0);
+            const auto buf = PerceptualProbe::renderTrackNote(*tr, midiNote, 0.88f, 0.65, sr);
+            EXPECT(PerceptualProbe::allFinite(buf));
+            const double pk = PerceptualProbe::measurePeak(buf);
+            EXPECT(pk > 0.02 && pk <= 0.90);
+
+            const double measHz = PerceptualProbe::measureFundamentalHz(
+                buf, sr, static_cast<int>(0.03 * sr), static_cast<int>(0.40 * sr),
+                refHz * 0.90, refHz * 1.10, 16);
+            const double cents = std::abs(PerceptualProbe::measureCentsError(measHz, refHz));
+            worstCents = juce::jmax(worstCents, cents);
+            EXPECT(cents <= 8.0);
+        }
+
+        // HF damping + exponential decay R^2 > 0.90 on A3 (57)
+        const auto decayBuf = PerceptualProbe::renderTrackNote(*tr, 57, 0.90f, 0.70, sr);
+        const double earlyCent = PerceptualProbe::measureSpectralCentroidHz(
+            decayBuf, sr, static_cast<int>(0.01 * sr), static_cast<int>(0.10 * sr), 14);
+        const double lateCent = PerceptualProbe::measureSpectralCentroidHz(
+            decayBuf, sr, static_cast<int>(0.24 * sr), static_cast<int>(0.25 * sr), 14);
+
+        // Log-RMS linear regression across 8 windows of 45 ms starting at 40 ms
+        std::vector<double> ts, ys;
+        for (int w = 0; w < 8; ++w)
+        {
+            const double tSec = 0.04 + 0.045 * static_cast<double>(w);
+            const double rms = PerceptualProbe::measureRms(
+                decayBuf, static_cast<int>(tSec * sr), static_cast<int>(0.045 * sr));
+            if (rms > 1e-5)
+            {
+                ts.push_back(tSec);
+                ys.push_back(std::log(rms));
+            }
+        }
+        EXPECT(ts.size() >= 6);
+        double meanT = 0.0, meanY = 0.0;
+        for (size_t i = 0; i < ts.size(); ++i) { meanT += ts[i]; meanY += ys[i]; }
+        meanT /= static_cast<double>(ts.size());
+        meanY /= static_cast<double>(ys.size());
+        double sTT = 0.0, sTY = 0.0, sYY = 0.0;
+        for (size_t i = 0; i < ts.size(); ++i)
+        {
+            const double dt = ts[i] - meanT;
+            const double dy = ys[i] - meanY;
+            sTT += dt * dt;
+            sTY += dt * dy;
+            sYY += dy * dy;
+        }
+        const double slope = (sTT > 1e-18) ? (sTY / sTT) : 0.0;
+        const double r2 = (sTT > 1e-18 && sYY > 1e-18) ? ((sTY * sTY) / (sTT * sYY)) : 0.0;
+
+        std::cout << "  [G4] " << pid
+                  << " maxCents(E2/E5/C7)=" << worstCents
+                  << ", earlyCent=" << earlyCent << "Hz, lateCent=" << lateCent << "Hz"
+                  << ", decaySlope=" << slope << ", R2=" << r2 << std::endl;
+
+        EXPECT(lateCent < earlyCent * 0.95);
+        EXPECT(slope < 0.0);
+        EXPECT(r2 > 0.90);
+    }
+}
+
+//==============================================================================
+// Gate G5 (Studio): Physical GM Drum Synth Gate (808 & Acoustic Kits + Choke)
+//==============================================================================
+void testG5StudioPhysicalDrumsGate()
+{
+    std::cout << "Running Gate G5 (Studio Physical GM Drums)..." << std::endl;
+    constexpr double sr = 44100.0;
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    while (engine.getNumTracks() <= 9)
+        engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+
+    auto* tr = engine.getTrack(9);
+    EXPECT(tr != nullptr);
+    if (!tr)
+        return;
+    tr->setVolume(1.0f);
+    tr->setPan(0.0f);
+
+    const char* kits[] = { "studio:gm_808_drum_kit", "studio:gm_acoustic_drum_kit" };
+    for (const char* kitId : kits)
+    {
+        EXPECT(engine.loadTrackInstrument(9, kitId, "Drums"));
+        EXPECT(engine.isTrackUsingApolloAnalog(9));
+
+        // 1) Kick (36): pitch drop + sub energy < 120 Hz + transient crest
+        const auto kickBuf = PerceptualProbe::renderTrackNote(*tr, 36, 0.95f, 0.45, sr);
+        EXPECT(PerceptualProbe::allFinite(kickBuf));
+        const double kickSubFrac = PerceptualProbe::measureBandEnergyFraction(kickBuf, sr, 20.0, 120.0, 0, static_cast<int>(0.30 * sr));
+        const double kickCrestDb = PerceptualProbe::measureCrestFactorDb(kickBuf, 0, static_cast<int>(0.30 * sr));
+        const double kickEarlyHz = PerceptualProbe::measureSpectralCentroidHz(kickBuf, sr, 0, static_cast<int>(0.025 * sr), 13);
+        const double kickLateHz  = PerceptualProbe::measureSpectralCentroidHz(kickBuf, sr, static_cast<int>(0.06 * sr), static_cast<int>(0.14 * sr), 14);
+        const double kickDropRatio = (kickLateHz > 1.0) ? (kickEarlyHz / kickLateHz) : 0.0;
+        EXPECT(kickSubFrac >= 0.45);
+        EXPECT(kickCrestDb > 6.0);
+        EXPECT(kickDropRatio >= 1.25);
+
+        // 2) Snare (38): broadband 1.5 - 8 kHz + transient crest
+        const auto snareBuf = PerceptualProbe::renderTrackNote(*tr, 38, 0.95f, 0.40, sr);
+        EXPECT(PerceptualProbe::allFinite(snareBuf));
+        const double snareNoiseFrac = PerceptualProbe::measureBandEnergyFraction(snareBuf, sr, 1500.0, 8000.0, 0, static_cast<int>(0.25 * sr));
+        const double snareCrestDb = PerceptualProbe::measureCrestFactorDb(snareBuf, 0, static_cast<int>(0.25 * sr));
+        EXPECT(snareNoiseFrac >= 0.25);
+        EXPECT(snareCrestDb > 6.0);
+
+        // 3) Closed Hi-Hat (42) chokes Open Hi-Hat (46) by >= 18 dB vs no-choke control
+        auto renderHatScenario = [&](bool triggerChoke, bool useDirectTrackChoke) {
+            EXPECT(engine.loadTrackInstrument(9, kitId, "Drums"));
+            const int total = static_cast<int>(0.55 * sr);
+            const int chokeSample = static_cast<int>(0.15 * sr);
+            juce::AudioBuffer<float> out(2, total);
+            out.clear();
+            tr->noteOn(46, 0.95f);
+            bool choked = false;
+            for (int pos = 0; pos < total; pos += 512)
+            {
+                const int n = juce::jmin(512, total - pos);
+                if (triggerChoke && !choked && pos >= chokeSample)
+                {
+                    if (useDirectTrackChoke)
+                        tr->chokeNote(46, 0);
+                    else
+                        tr->noteOn(42, 0.25f);
+                    choked = true;
+                }
+                juce::AudioBuffer<float> slice(out.getArrayOfWritePointers(), 2, pos, n);
+                tr->renderNextBlock(slice, 0, n);
+            }
+            return out;
+        };
+
+        const auto chokeBuf  = renderHatScenario(true, false);
+        const auto directBuf = renderHatScenario(true, true);
+        const auto ctrlBuf   = renderHatScenario(false, false);
+
+        const int preStart  = static_cast<int>(0.08 * sr);
+        const int preLen    = static_cast<int>(0.05 * sr);
+        const int postStart = static_cast<int>(0.25 * sr);
+        const int postLen   = static_cast<int>(0.20 * sr);
+
+        const double preDb = 20.0 * std::log10(juce::jmax(PerceptualProbe::measureRms(chokeBuf, preStart, preLen), 1e-12));
+        const double postChokeDb = 20.0 * std::log10(juce::jmax(PerceptualProbe::measureRms(chokeBuf, postStart, postLen), 1e-12));
+        const double postDirectDb = 20.0 * std::log10(juce::jmax(PerceptualProbe::measureRms(directBuf, postStart, postLen), 1e-12));
+        const double postCtrlDb  = 20.0 * std::log10(juce::jmax(PerceptualProbe::measureRms(ctrlBuf, postStart, postLen), 1e-12));
+        const double chokeDropDb = postCtrlDb - postChokeDb;
+        const double directChokeDropDb = postCtrlDb - postDirectDb;
+
+        std::cout << "  [G5-Studio] " << kitId
+                  << " kickDrop=" << kickDropRatio << "x"
+                  << ", kickSub=" << kickSubFrac
+                  << ", snare1.5-8k=" << snareNoiseFrac
+                  << ", hatChokeDrop=" << chokeDropDb << " dB"
+                  << ", trackChokeDrop=" << directChokeDropDb << " dB" << std::endl;
+
+        EXPECT(preDb > -45.0);
+        EXPECT(chokeDropDb >= 18.0);
+        EXPECT(directChokeDropDb >= 18.0);
+    }
+}
+
+//==============================================================================
+// Gate G6: Formant / Bowed Ensemble Perceptual Gate
+//==============================================================================
+void testG6FormantEnsembleGate()
+{
+    std::cout << "Running Gate G6 (Formant / Bowed Ensemble)..." << std::endl;
+    constexpr double sr = 44100.0;
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    auto* tr = engine.getTrack(0);
+    EXPECT(tr != nullptr);
+    if (!tr)
+        return;
+    tr->setVolume(1.0f);
+    tr->setPan(0.0f);
+
+    const char* presets[] = { "studio:warm_string_ensemble", "studio:vocal_choir_pad" };
+    for (const char* pid : presets)
+    {
+        EXPECT(engine.loadTrackInstrument(0, pid));
+        EXPECT(engine.isTrackUsingApolloAnalog(0));
+
+        const auto buf = PerceptualProbe::renderTrackNote(*tr, 57, 0.88f, 0.90, sr);
+        EXPECT(PerceptualProbe::allFinite(buf));
+        const double pk = PerceptualProbe::measurePeak(buf);
+        EXPECT(pk > 0.04 && pk <= 0.90);
+
+        // 1) >= 2 smoothed FFT formant peaks with >= 3 dB valley between them
+        const int fftOrder = 15;
+        const auto mag = PerceptualProbe::computeMagnitudeSpectrum(
+            buf, static_cast<int>(0.30 * sr), static_cast<int>(0.55 * sr), fftOrder);
+        const double binHz = sr / static_cast<double>(1 << fftOrder);
+        const int loBin = juce::jlimit(1, static_cast<int>(mag.size()) - 1, static_cast<int>(std::floor(200.0 / binHz)));
+        const int hiBin = juce::jlimit(loBin + 1, static_cast<int>(mag.size()) - 1, static_cast<int>(std::ceil(3800.0 / binHz)));
+        const int smoothHalf = juce::jmax(1, static_cast<int>(std::round(90.0 / binHz)));
+
+        std::vector<double> smoothDb(static_cast<size_t>(hiBin - loBin + 1), -120.0);
+        for (int b = loBin; b <= hiBin; ++b)
+        {
+            double pSum = 0.0;
+            int cnt = 0;
+            for (int k = juce::jmax(1, b - smoothHalf); k <= juce::jmin(static_cast<int>(mag.size()) - 1, b + smoothHalf); ++k)
+            {
+                const double m = mag[static_cast<size_t>(k)];
+                pSum += m * m;
+                ++cnt;
+            }
+            smoothDb[static_cast<size_t>(b - loBin)] = 10.0 * std::log10(juce::jmax(pSum / juce::jmax(1, cnt), 1e-24));
+        }
+
+        const int minSepBins = juce::jmax(1, static_cast<int>(std::round(240.0 / binHz)));
+        std::vector<int> peaks;
+        for (int i = 2; i + 2 < static_cast<int>(smoothDb.size()); ++i)
+        {
+            if (smoothDb[static_cast<size_t>(i)] > smoothDb[static_cast<size_t>(i - 1)]
+                && smoothDb[static_cast<size_t>(i)] >= smoothDb[static_cast<size_t>(i + 1)]
+                && smoothDb[static_cast<size_t>(i)] > -70.0)
+            {
+                if (peaks.empty() || (i - peaks.back()) >= minSepBins)
+                    peaks.push_back(i);
+                else if (smoothDb[static_cast<size_t>(i)] > smoothDb[static_cast<size_t>(peaks.back())])
+                    peaks.back() = i;
+            }
+        }
+
+        double maxValleyDb = 0.0;
+        for (size_t p = 0; p + 1 < peaks.size(); ++p)
+        {
+            const int i1 = peaks[p];
+            const int i2 = peaks[p + 1];
+            double minBetween = 1e9;
+            for (int k = i1; k <= i2; ++k)
+                minBetween = juce::jmin(minBetween, smoothDb[static_cast<size_t>(k)]);
+            const double valley = juce::jmin(smoothDb[static_cast<size_t>(i1)], smoothDb[static_cast<size_t>(i2)]) - minBetween;
+            maxValleyDb = juce::jmax(maxValleyDb, valley);
+        }
+
+        // 2) Stereo width lrDiff > 0.02
+        const double lrDiff = PerceptualProbe::measureLrDiff(buf, static_cast<int>(0.25 * sr), static_cast<int>(0.55 * sr));
+
+        // 3) Gradual attack rise (steady [250..500ms] >= +6 dB over initial [0..30ms])
+        const double attackEarlyDb = 20.0 * std::log10(juce::jmax(PerceptualProbe::measureRms(buf, 0, static_cast<int>(0.03 * sr)), 1e-12));
+        const double steadyDb = 20.0 * std::log10(juce::jmax(PerceptualProbe::measureRms(buf, static_cast<int>(0.28 * sr), static_cast<int>(0.25 * sr)), 1e-12));
+        const double attackRiseDb = steadyDb - attackEarlyDb;
+
+        std::cout << "  [G6] " << pid
+                  << " peaks=" << peaks.size()
+                  << ", maxValleyDb=" << maxValleyDb << " dB"
+                  << ", lrDiff=" << lrDiff
+                  << ", attackRiseDb=" << attackRiseDb << " dB" << std::endl;
+
+        EXPECT(peaks.size() >= 2);
+        EXPECT(maxValleyDb >= 3.0);
+        EXPECT(lrDiff > 0.02);
+        EXPECT(attackRiseDb >= 6.0);
+    }
+}
+
+//==============================================================================
+// Gate G7: Studio Macros + .mmg Persistence + UndoManager Gates
+//==============================================================================
+void testG7MacrosPersistenceAndUndoGate()
+{
+    std::cout << "Running Gate G7 (Macros + .mmg Persistence + Undo)..." << std::endl;
+    constexpr double sr = 44100.0;
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    auto* tr = engine.getTrack(0);
+    EXPECT(tr != nullptr);
+    if (!tr)
+        return;
+    tr->setVolume(1.0f);
+    tr->setPan(0.0f);
+
+    // -------------------------------------------------------------------------
+    // A. 3-Point Monotonic Macros (tone, drive, glide, space) on gfunk_whine_lead
+    // -------------------------------------------------------------------------
+    const float pts[3] = { 0.05f, 0.50f, 0.95f };
+
+    // 1) Tone: strictly increasing spectral centroid
+    double toneCent[3] = {};
+    for (int i = 0; i < 3; ++i)
+    {
+        EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+        engine.resetTrackSynthMacrosToPreset(0);
+        EXPECT(engine.setTrackSynthMacro(0, "tone", pts[i]));
+        const auto buf = PerceptualProbe::renderTrackNote(*tr, 60, 0.85f, 0.45, sr);
+        toneCent[i] = PerceptualProbe::measureSpectralCentroidHz(buf, sr, static_cast<int>(0.08 * sr), static_cast<int>(0.30 * sr), 15);
+    }
+    EXPECT(toneCent[0] < toneCent[1] && toneCent[1] < toneCent[2]);
+
+    // 2) Drive: strictly increasing harmonic richness with headroom <= 0.90
+    double driveRich[3] = {};
+    double driveMaxPk = 0.0;
+    for (int i = 0; i < 3; ++i)
+    {
+        EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+        engine.resetTrackSynthMacrosToPreset(0);
+        EXPECT(engine.setTrackSynthMacro(0, "tone", 0.75f));
+        EXPECT(engine.setTrackSynthMacro(0, "drive", pts[i]));
+        const auto buf = PerceptualProbe::renderTrackNote(*tr, 60, 0.85f, 0.45, sr);
+        driveRich[i] = PerceptualProbe::measureSpectralRichness(buf, sr, 261.6256, static_cast<int>(0.08 * sr), static_cast<int>(0.30 * sr));
+        driveMaxPk = juce::jmax(driveMaxPk, PerceptualProbe::measurePeak(buf));
+    }
+    EXPECT(driveRich[0] < driveRich[1] && driveRich[1] < driveRich[2]);
+    EXPECT(driveMaxPk <= 0.90);
+
+    // 3) Glide: higher glide -> slower pitch transition on legato C5 -> C6
+    double glideMidHz[3] = {};
+    for (int i = 0; i < 3; ++i)
+    {
+        EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+        engine.resetTrackSynthMacrosToPreset(0);
+        EXPECT(engine.setTrackSynthMacro(0, "glide", pts[i]));
+        const int preS = static_cast<int>(0.10 * sr);
+        const int postS = static_cast<int>(0.20 * sr);
+        juce::AudioBuffer<float> gBuf(2, preS + postS);
+        gBuf.clear();
+        tr->noteOn(72, 0.85f);
+        for (int pos = 0; pos < preS; pos += 512)
+        {
+            const int n = juce::jmin(512, preS - pos);
+            juce::AudioBuffer<float> slice(gBuf.getArrayOfWritePointers(), 2, pos, n);
+            tr->renderNextBlock(slice, 0, n);
+        }
+        tr->noteOn(84, 0.85f);
+        for (int pos = preS; pos < preS + postS; pos += 512)
+        {
+            const int n = juce::jmin(512, preS + postS - pos);
+            juce::AudioBuffer<float> slice(gBuf.getArrayOfWritePointers(), 2, pos, n);
+            tr->renderNextBlock(slice, 0, n);
+        }
+        tr->allNotesOff(false);
+        // Pitch ~45 ms after legato noteOn: higher glide stays closer to 523 Hz than 1046 Hz
+        glideMidHz[i] = PerceptualProbe::measureFundamentalHz(
+            gBuf, sr, preS + static_cast<int>(0.035 * sr), static_cast<int>(0.040 * sr), 480.0, 1150.0, 14);
+    }
+    EXPECT(glideMidHz[0] > glideMidHz[1] && glideMidHz[1] > glideMidHz[2]);
+
+    // 4) Space: 3-point monotonic tail (+6 dB @ 300ms) + stereo lrDiff increase
+    double spaceLr[3] = {};
+    double spaceTailDb[3] = {};
+    const float spacePts[3] = { 0.0f, 0.50f, 1.0f };
+    for (int i = 0; i < 3; ++i)
+    {
+        EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+        engine.resetTrackSynthMacrosToPreset(0);
+        EXPECT(engine.setTrackSynthMacro(0, "release", 0.05f));
+        EXPECT(engine.setTrackSynthMacro(0, "space", spacePts[i]));
+        const auto sBuf = PerceptualProbe::renderTrackNoteWithRelease(*tr, 60, 0.85f, 0.25, 0.45, sr);
+        spaceLr[i] = PerceptualProbe::measureLrDiff(sBuf, static_cast<int>(0.06 * sr), static_cast<int>(0.45 * sr));
+        // Tail at 300ms after noteOff (0.25 + 0.25..0.35s)
+        const double tailRms = PerceptualProbe::measureRms(sBuf, static_cast<int>(0.50 * sr), static_cast<int>(0.10 * sr));
+        spaceTailDb[i] = 20.0 * std::log10(juce::jmax(tailRms, 1e-12));
+    }
+    const double spaceTailGainDb = spaceTailDb[2] - spaceTailDb[0];
+    EXPECT(spaceTailDb[0] < spaceTailDb[1] && spaceTailDb[1] < spaceTailDb[2]);
+    EXPECT(spaceLr[0] < spaceLr[1] && spaceLr[1] < spaceLr[2]);
+    EXPECT(spaceTailGainDb >= 6.0);
+
+    // 5) Clamp finite + Zipper sweep on analog:gfunk_whine_lead
+    EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+    engine.resetTrackSynthMacrosToPreset(0);
+    EXPECT(engine.setTrackSynthMacro(0, 0, -5.0f));
+    EXPECT_NEAR(engine.getTrackSynthMacro(0, 0), 0.0f, 1e-5f);
+    EXPECT(engine.setTrackSynthMacro(0, 0, 99.0f));
+    EXPECT_NEAR(engine.getTrackSynthMacro(0, 0), 1.0f, 1e-5f);
+    EXPECT(engine.setTrackSynthMacro(0, 0, std::numeric_limits<float>::quiet_NaN()));
+    const float afterNan = engine.getTrackSynthMacro(0, 0);
+    EXPECT(std::isfinite(afterNan) && afterNan >= 0.0f && afterNan <= 1.0f);
+
+    // Zipper sweep: ramp tone smoothly across 40 blocks while sustaining note
+    EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+    constexpr int sweepBlocks = 40;
+    juce::AudioBuffer<float> sweepBuf(2, sweepBlocks * 256);
+    sweepBuf.clear();
+    tr->noteOn(60, 0.85f);
+    for (int b = 0; b < sweepBlocks; ++b)
+    {
+        const float val = 0.10f + 0.80f * (static_cast<float>(b) / static_cast<float>(sweepBlocks - 1));
+        engine.setTrackSynthMacro(0, 0, val);
+        juce::AudioBuffer<float> slice(sweepBuf.getArrayOfWritePointers(), 2, b * 256, 256);
+        tr->renderNextBlock(slice, 0, 256);
+    }
+    tr->allNotesOff(false);
+    EXPECT(PerceptualProbe::allFinite(sweepBuf));
+    double maxBoundaryJump = 0.0, maxInteriorJump = 1e-9;
+    const float* sp = sweepBuf.getReadPointer(0);
+    for (int i = 512; i < sweepBuf.getNumSamples(); ++i)
+    {
+        const double d = std::abs(static_cast<double>(sp[i]) - static_cast<double>(sp[i - 1]));
+        if ((i % 256) == 0)
+            maxBoundaryJump = juce::jmax(maxBoundaryJump, d);
+        else
+            maxInteriorJump = juce::jmax(maxInteriorJump, d);
+    }
+    const double zipperRatio = maxBoundaryJump / maxInteriorJump;
+    EXPECT(zipperRatio < 2.5);
+
+    // -------------------------------------------------------------------------
+    // B. .mmg Round-Trip with Sculpted Macros -> corr > 0.999
+    // -------------------------------------------------------------------------
+    ScopedTempDir tmp("apollo_s10d2_g7");
+    const juce::File sculptedMmg = tmp.dir.getChildFile("SculptedMacros.mmg");
+    const juce::File bounceBefore = tmp.dir.getChildFile("g7_before.wav");
+    const juce::File bounceAfter  = tmp.dir.getChildFile("g7_after.wav");
+
+    {
+        AppState appA;
+        auto& psA = appA.getProjectState();
+        psA.newProject();
+        appA.setBPM(100);
+        psA.setPreferLiveMix(true);
+
+        auto t0 = psA.getTrackNode(0);
+        t0.setProperty(Project::IDs::name, "Whine Lead", nullptr);
+        t0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+        t0.setProperty(Project::IDs::instrumentId, "analog:gfunk_whine_lead", nullptr);
+        psA.setTrackSynthMacro(0, 0, 0.85f, false); // tone
+        psA.setTrackSynthMacro(0, 2, 0.72f, false); // drive
+        psA.setTrackSynthMacro(0, 7, 0.65f, false); // space
+        psA.addNote(0, 67, 0.0, 1.5, 110);
+        psA.addNote(0, 72, 1.5, 1.5, 115);
+
+        EXPECT(appA.saveProjectAs(sculptedMmg));
+
+        mmg::AudioEngine engBefore;
+        engBefore.prepareToPlay(512, sr);
+        applyProjectStateCleanReloadToEngine(appA, engBefore, sculptedMmg);
+        EXPECT_NEAR(engBefore.getTrackSynthMacro(0, 0), 0.85f, 1e-4f);
+        EXPECT_NEAR(engBefore.getTrackSynthMacro(0, 2), 0.72f, 1e-4f);
+        EXPECT_NEAR(engBefore.getTrackSynthMacro(0, 7), 0.65f, 1e-4f);
+        EXPECT(engBefore.renderToWavFile(bounceBefore, sr, 24));
+    }
+
+    {
+        AppState appReload;
+        EXPECT(appReload.loadProject(sculptedMmg));
+        auto& psR = appReload.getProjectState();
+        EXPECT(psR.hasTrackSynthMacro(0, 0));
+        EXPECT_NEAR(psR.getTrackSynthMacro(0, 0, 0.5f), 0.85f, 1e-4f);
+        EXPECT_NEAR(psR.getTrackSynthMacro(0, 2, 0.5f), 0.72f, 1e-4f);
+        EXPECT_NEAR(psR.getTrackSynthMacro(0, 7, 0.5f), 0.65f, 1e-4f);
+
+        mmg::AudioEngine engAfter;
+        engAfter.prepareToPlay(512, sr);
+        applyProjectStateCleanReloadToEngine(appReload, engAfter, sculptedMmg);
+        EXPECT(engAfter.renderToWavFile(bounceAfter, sr, 24));
+    }
+
+    juce::AudioBuffer<float> wavBefore, wavAfter;
+    double srBefore = 0.0, srAfter = 0.0;
+    EXPECT(readWavFile(bounceBefore, wavBefore, srBefore));
+    EXPECT(readWavFile(bounceAfter, wavAfter, srAfter));
+    const double roundTripCorr = PerceptualProbe::measureCorrelation(wavBefore, wavAfter);
+    EXPECT(roundTripCorr > 0.999);
+
+    // -------------------------------------------------------------------------
+    // C. Opus's 5 Persistence & Undo Gates (#10)
+    // -------------------------------------------------------------------------
+    // Gate 1: Slice 10C fixture without synthMacro* creates ZERO synthMacro* properties on load
+    const juce::File legacy10cMmg = tmp.dir.getChildFile("Legacy10C_NoMacros.mmg");
+    {
+        AppState app10c;
+        auto& ps10c = app10c.getProjectState();
+        ps10c.newProject();
+        auto t0 = ps10c.getTrackNode(0);
+        t0.setProperty(Project::IDs::name, "Saw Lead", nullptr);
+        t0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+        t0.setProperty(Project::IDs::instrumentId, "analog:classic_saw_lead", nullptr);
+        EXPECT(!ps10c.hasAnyTrackSynthMacros(0));
+        EXPECT(app10c.saveProjectAs(legacy10cMmg));
+    }
+
+    AppState app10cLoaded;
+    EXPECT(app10cLoaded.loadProject(legacy10cMmg));
+    auto& ps10cLoaded = app10cLoaded.getProjectState();
+    auto loadedTrack0 = ps10cLoaded.findTrackNode(0);
+    EXPECT(loadedTrack0.isValid());
+    EXPECT(!ps10cLoaded.hasAnyTrackSynthMacros(0));
+    int macroPropCount = 0;
+    for (int p = 0; p < loadedTrack0.getNumProperties(); ++p)
+    {
+        if (Project::ProjectState::isSynthMacroProperty(loadedTrack0.getPropertyName(p)))
+            ++macroPropCount;
+    }
+    EXPECT(macroPropCount == 0);
+
+    // Gate 2: Absent synthMacro* properties render bit-identical PCM to default preset
+    mmg::AudioEngine engLegacy, engFresh;
+    engLegacy.prepareToPlay(512, sr);
+    engFresh.prepareToPlay(512, sr);
+    applyProjectStateCleanReloadToEngine(app10cLoaded, engLegacy, legacy10cMmg);
+    EXPECT(engFresh.loadTrackInstrument(0, "analog:classic_saw_lead"));
+    auto* trLegacy = engLegacy.getTrack(0);
+    auto* trFresh = engFresh.getTrack(0);
+    EXPECT(trLegacy != nullptr && trFresh != nullptr);
+    double absentMaxDiff = 1.0;
+    if (trLegacy && trFresh)
+    {
+        trLegacy->setVolume(1.0f); trLegacy->setPan(0.0f);
+        trFresh->setVolume(1.0f);  trFresh->setPan(0.0f);
+        const auto pcmLegacy = PerceptualProbe::renderTrackNote(*trLegacy, 60, 0.85f, 0.35, sr);
+        const auto pcmFresh  = PerceptualProbe::renderTrackNote(*trFresh, 60, 0.85f, 0.35, sr);
+        absentMaxDiff = 0.0;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < pcmLegacy.getNumSamples(); ++i)
+                absentMaxDiff = juce::jmax(absentMaxDiff, std::abs(static_cast<double>(pcmLegacy.getSample(ch, i) - pcmFresh.getSample(ch, i))));
+    }
+    EXPECT(absentMaxDiff == 0.0);
+
+    // Gates 3 & 4: One inspector drag gesture (10x live + 1x commit) = EXACTLY 1 UndoManager transaction,
+    // and undo() restores previous macro value on BOTH ProjectState AND AudioEngine!
+    struct MacroSyncListener : public juce::ValueTree::Listener
+    {
+        Project::ProjectState& ps;
+        mmg::AudioEngine& eng;
+        MacroSyncListener(Project::ProjectState& p, mmg::AudioEngine& e) : ps(p), eng(e) {}
+        void valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& prop) override
+        {
+            if (!tree.hasType(Project::IDs::TRACK) || !Project::ProjectState::isSynthMacroProperty(prop))
+                return;
+            const int tIdx = static_cast<int>(tree.getProperty(Project::IDs::index, -1));
+            if (tIdx < 0)
+                return;
+            const auto instId = tree.getProperty(Project::IDs::instrumentId).toString();
+            const auto defaults = mmg::ApolloAnalogSynth::getPresetDefaultMacros(instId);
+            const float defArr[8] = {
+                defaults.tone, defaults.resonance, defaults.drive, defaults.attack,
+                defaults.release, defaults.glide, defaults.breath, defaults.space
+            };
+            const auto& ids = Project::ProjectState::getSynthMacroPropertyIds();
+            for (int i = 0; i < 8; ++i)
+            {
+                if (prop == ids[static_cast<size_t>(i)])
+                {
+                    eng.setTrackSynthMacro(tIdx, i, ps.getTrackSynthMacro(tIdx, i, defArr[i]));
+                    break;
+                }
+            }
+        }
+        void valueTreeChildAdded(juce::ValueTree&, juce::ValueTree&) override {}
+        void valueTreeChildRemoved(juce::ValueTree&, juce::ValueTree&, int) override {}
+        void valueTreeChildOrderChanged(juce::ValueTree&, int, int) override {}
+        void valueTreeParentChanged(juce::ValueTree&) override {}
+    };
+
+    {
+        AppState appUndo;
+        auto& psU = appUndo.getProjectState();
+        psU.newProject();
+        auto t0 = psU.getTrackNode(0);
+        t0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+        t0.setProperty(Project::IDs::instrumentId, "studio:rhodes_mk1", nullptr);
+        psU.setTrackSynthMacro(0, 0, 0.30f, false); // baseline before drag
+
+        mmg::AudioEngine engU;
+        engU.prepareToPlay(512, sr);
+        EXPECT(engU.loadTrackInstrument(0, "studio:rhodes_mk1"));
+        EXPECT(engU.setTrackSynthMacro(0, 0, 0.30f));
+
+        MacroSyncListener syncListener(psU, engU);
+        psU.addStateListener(&syncListener);
+
+        UI::ApolloSynthInspector inspector;
+        const auto defMacros = mmg::ApolloAnalogSynth::getPresetDefaultMacros("studio:rhodes_mk1");
+        const std::array<float, 8> defArr {
+            defMacros.tone, defMacros.resonance, defMacros.drive, defMacros.attack,
+            defMacros.release, defMacros.glide, defMacros.breath, defMacros.space
+        };
+        auto curArr = defArr;
+        curArr[0] = 0.30f;
+        inspector.bindToTrack(0, "Rhodes", "studio:rhodes_mk1", curArr, defArr, true);
+        EXPECT(inspector.getPreferredHeight() == UI::ApolloSynthInspector::kExpandedHeight);
+        EXPECT(inspector.getEngineBadgeText() == "FM-Tine");
+
+        inspector.onMacroLiveChanged = [&](int idx, float val) {
+            engU.setTrackSynthMacro(0, idx, val); // atomic ONLY, zero ValueTree churn!
+        };
+        inspector.onMacroGestureCommitted = [&](int idx, float val) {
+            engU.setTrackSynthMacro(0, idx, val);
+            psU.setTrackSynthMacro(0, idx, val, true); // 1 UndoManager transaction!
+        };
+
+        psU.getUndoManager().clearUndoHistory();
+        EXPECT(!psU.getUndoManager().canUndo());
+
+        // Simulate 10 live drag ticks + 1 gesture commit
+        for (int step = 1; step <= 10; ++step)
+        {
+            const float v = 0.30f + 0.05f * static_cast<float>(step);
+            inspector.onMacroLiveChanged(0, v);
+            // Zero ValueTree / UndoManager mutations during live drag ticks!
+            EXPECT(!psU.getUndoManager().canUndo());
+            EXPECT_NEAR(psU.getTrackSynthMacro(0, 0, 0.5f), 0.30f, 1e-4f);
+            EXPECT_NEAR(engU.getTrackSynthMacro(0, 0), v, 1e-4f);
+        }
+        inspector.onMacroGestureCommitted(0, 0.80f);
+        EXPECT(psU.getUndoManager().canUndo());
+        EXPECT_NEAR(psU.getTrackSynthMacro(0, 0, 0.5f), 0.80f, 1e-4f);
+        EXPECT_NEAR(engU.getTrackSynthMacro(0, 0), 0.80f, 1e-4f);
+
+        // Single undo() MUST consume the ENTIRE drag (canUndo becomes false) AND restore 0.30f on BOTH!
+        psU.undo();
+        EXPECT(!psU.getUndoManager().canUndo());
+        EXPECT_NEAR(psU.getTrackSynthMacro(0, 0, 0.5f), 0.30f, 1e-4f);
+        EXPECT_NEAR(engU.getTrackSynthMacro(0, 0), 0.30f, 1e-4f);
+
+        // Redo restores 0.80f on BOTH!
+        psU.redo();
+        EXPECT_NEAR(psU.getTrackSynthMacro(0, 0, 0.5f), 0.80f, 1e-4f);
+        EXPECT_NEAR(engU.getTrackSynthMacro(0, 0), 0.80f, 1e-4f);
+
+        psU.removeStateListener(&syncListener);
+    }
+
+    // Gate 5: Re-applying cached macros after preset reset works cleanly
+    {
+        EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+        EXPECT(engine.setTrackSynthMacro(0, 0, 0.88f));
+        EXPECT(engine.setTrackSynthMacro(0, 7, 0.72f));
+        // Reloading same preset (or preserveCachedMacros=true) re-applies cached macros after candidate->reset()
+        EXPECT(tr->loadApolloAnalogPreset("analog:gfunk_whine_lead", true));
+        EXPECT_NEAR(engine.getTrackSynthMacro(0, 0), 0.88f, 1e-4f);
+        EXPECT_NEAR(engine.getTrackSynthMacro(0, 7), 0.72f, 1e-4f);
+        // Switching to a different preset resets macros to the new preset's calibrated defaults
+        const auto rhodesDef = mmg::ApolloAnalogSynth::getPresetDefaultMacros("studio:rhodes_mk1");
+        EXPECT(tr->loadApolloAnalogPreset("studio:rhodes_mk1", false));
+        EXPECT_NEAR(engine.getTrackSynthMacro(0, 0), rhodesDef.tone, 1e-4f);
+        EXPECT_NEAR(engine.getTrackSynthMacro(0, 7), rhodesDef.space, 1e-4f);
+    }
+
+    std::cout << "  [G7] tone=(" << toneCent[0] << "," << toneCent[1] << "," << toneCent[2] << "Hz)"
+              << ", driveRich=(" << driveRich[0] << "," << driveRich[1] << "," << driveRich[2] << ")"
+              << ", glideMidHz=(" << glideMidHz[0] << "," << glideMidHz[1] << "," << glideMidHz[2] << ")"
+              << ", spaceLr=(" << spaceLr[0] << "," << spaceLr[1] << "," << spaceLr[2] << ")"
+              << ", spaceTailGain=" << spaceTailGainDb << " dB"
+              << ", zipperRatio=" << zipperRatio << "x"
+              << ", mmgRoundTripCorr=" << roundTripCorr
+              << ", absentMaxDiff=" << absentMaxDiff << std::endl;
+}
 } // namespace
 
 int main()
@@ -964,9 +2635,24 @@ int main()
     testMidiChannelAllocationSkipsDrumChannel9();
     testLiveMixMasterBusLimiterAndEthiopianProgramRemap();
 
+    // Slice 10D-1 Two-Party Perceptual & Adversarial Gates
+    testG0CalibrationAndDeterminism();
+    testG1ZeroSineFallbackAdversarial();
+    testG1bMpcDrumPadNoteMapUnityPitch();
+    testG1cMpcKeygroupRootNoteConvention();
+    testG2VirtualAnalogPerceptualGate();
+    testG5GmDrumsChokeAndSpectral();
+
+    // Slice 10D-2 Studio Synth Engines, Macros, .mmg Persistence & Undo Gates
+    testG3FmElectricPianoAndClavGate();
+    testG4WaveguidePluckGate();
+    testG5StudioPhysicalDrumsGate();
+    testG6FormantEnsembleGate();
+    testG7MacrosPersistenceAndUndoGate();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 6 Slice 10C ProjectLifecycleAndLiveMixTests passed!" << std::endl;
+        std::cout << "[PASS] All 17 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 Gates) passed!" << std::endl;
         return 0;
     }
 

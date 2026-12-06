@@ -1890,6 +1890,142 @@ namespace Project
     }
 
     //==============================================================================
+    // Apollo Studio Synth Macro Persistence (Slice 10D-2; absent property = preset default)
+    const std::array<juce::Identifier, 8>& ProjectState::getSynthMacroPropertyIds()
+    {
+        static const std::array<juce::Identifier, 8> kMacroIds = {
+            IDs::synthMacroTone,
+            IDs::synthMacroResonance,
+            IDs::synthMacroDrive,
+            IDs::synthMacroAttack,
+            IDs::synthMacroRelease,
+            IDs::synthMacroGlide,
+            IDs::synthMacroBreath,
+            IDs::synthMacroSpace
+        };
+        return kMacroIds;
+    }
+
+    bool ProjectState::isSynthMacroProperty(const juce::Identifier& property)
+    {
+        for (const auto& id : getSynthMacroPropertyIds())
+        {
+            if (property == id)
+                return true;
+        }
+        return property == IDs::synthMacroSource
+            || property == IDs::synthMacroAiBaseline
+            || property == IDs::synthUserPresetId;
+    }
+
+    void ProjectState::setTrackSynthMacro(int trackIndex, int macroIndex, float value01, bool useUndo)
+    {
+        if (trackIndex < 0 || macroIndex < 0 || macroIndex >= 8)
+            return;
+
+        auto track = getTrackNode(trackIndex);
+        if (!track.isValid() || isAudioTrack(track))
+            return;
+
+        const float sanitized = std::isfinite(value01) ? juce::jlimit(0.0f, 1.0f, value01) : 0.5f;
+        const auto& propId = getSynthMacroPropertyIds()[(size_t)macroIndex];
+
+        juce::UndoManager* um = useUndo ? &undoManager : nullptr;
+        if (useUndo)
+            undoManager.beginNewTransaction("Set Synth Macro");
+
+        track.setProperty(propId, sanitized, um);
+        if (!track.hasProperty(IDs::synthMacroSource)
+            || track.getProperty(IDs::synthMacroSource).toString().trim().isEmpty())
+        {
+            track.setProperty(IDs::synthMacroSource, "user", um);
+        }
+    }
+
+    bool ProjectState::hasTrackSynthMacro(int trackIndex, int macroIndex) const
+    {
+        if (trackIndex < 0 || macroIndex < 0 || macroIndex >= 8)
+            return false;
+
+        auto track = findTrackNode(trackIndex);
+        if (!track.isValid() || isAudioTrack(track))
+            return false;
+
+        return track.hasProperty(getSynthMacroPropertyIds()[(size_t)macroIndex]);
+    }
+
+    float ProjectState::getTrackSynthMacro(int trackIndex, int macroIndex, float defaultValue) const
+    {
+        if (trackIndex < 0 || macroIndex < 0 || macroIndex >= 8)
+            return defaultValue;
+
+        auto track = findTrackNode(trackIndex);
+        if (!track.isValid() || isAudioTrack(track))
+            return defaultValue;
+
+        const auto& propId = getSynthMacroPropertyIds()[(size_t)macroIndex];
+        if (!track.hasProperty(propId))
+            return defaultValue;
+
+        const float val = static_cast<float>(static_cast<double>(track.getProperty(propId)));
+        if (!std::isfinite(val))
+            return defaultValue;
+
+        return juce::jlimit(0.0f, 1.0f, val);
+    }
+
+    void ProjectState::clearTrackSynthMacros(int trackIndex, bool useUndo)
+    {
+        auto track = findTrackNode(trackIndex);
+        if (!track.isValid() || isAudioTrack(track))
+            return;
+
+        bool anyPresent = track.hasProperty(IDs::synthMacroSource)
+            || track.hasProperty(IDs::synthUserPresetId);
+        if (!anyPresent)
+        {
+            for (const auto& propId : getSynthMacroPropertyIds())
+            {
+                if (track.hasProperty(propId))
+                {
+                    anyPresent = true;
+                    break;
+                }
+            }
+        }
+        if (!anyPresent)
+            return;
+
+        juce::UndoManager* um = useUndo ? &undoManager : nullptr;
+        if (useUndo)
+            undoManager.beginNewTransaction("Reset Synth Macros");
+
+        for (const auto& propId : getSynthMacroPropertyIds())
+        {
+            if (track.hasProperty(propId))
+                track.removeProperty(propId, um);
+        }
+        if (track.hasProperty(IDs::synthMacroSource))
+            track.removeProperty(IDs::synthMacroSource, um);
+        if (track.hasProperty(IDs::synthUserPresetId))
+            track.removeProperty(IDs::synthUserPresetId, um);
+    }
+
+    bool ProjectState::hasAnyTrackSynthMacros(int trackIndex) const
+    {
+        auto track = findTrackNode(trackIndex);
+        if (!track.isValid() || isAudioTrack(track))
+            return false;
+
+        for (const auto& propId : getSynthMacroPropertyIds())
+        {
+            if (track.hasProperty(propId))
+                return true;
+        }
+        return false;
+    }
+
+    //==============================================================================
     // Note Editing
     void ProjectState::clearNotes()
     {

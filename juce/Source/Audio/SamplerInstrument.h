@@ -31,7 +31,8 @@ public:
                       int midiNoteForNormalPitch,
                       double attackTimeSecs,
                       double releaseTimeSecs,
-                      double maxSampleLengthSecs);
+                      double maxSampleLengthSecs,
+                      bool isChromaticZone = true);
     
     ~ZonedSamplerSound() override;
     
@@ -39,6 +40,8 @@ public:
     juce::AudioBuffer<float>* getAudioData() const noexcept { return data.get(); }
     
     int getMidiNoteForNormalPitch() const noexcept { return midiRootNote; }
+    bool getIsChromatic() const noexcept { return isChromatic; }
+    double getSourceSampleRate() const noexcept { return sourceSampleRate; }
     
     void setEnvelopeParameters(const juce::ADSR::Parameters& params);
     const juce::ADSR::Parameters& getEnvelopeParameters() const noexcept { return adsrParams; }
@@ -51,7 +54,8 @@ private:
     
     juce::String name;
     std::unique_ptr<juce::AudioBuffer<float>> data;
-    double sourceSampleRate;
+    double sourceSampleRate = 44100.0;
+    bool isChromatic = true;
     juce::BigInteger midiNotes;
     int length = 0, midiRootNote = 0;
     juce::ADSR::Parameters adsrParams;
@@ -109,18 +113,28 @@ public:
     // Loading
     //==========================================================================
     
-    /** Load an instrument from definition.
+    /** Load an instrument from definition transactionally (stage-before-clear).
         @param definition The instrument definition with zone mappings
         @param formatManager Audio format manager for reading samples
-        @returns true if loaded successfully */
+        @returns true if at least one zone decoded and replaced prior state */
     bool loadFromDefinition(const InstrumentDefinition& definition,
                             juce::AudioFormatManager& formatManager);
+
+    /** Transactional alias for loadFromDefinition. */
+    bool loadInstrument(const InstrumentDefinition& definition,
+                        juce::AudioFormatManager& formatManager)
+    {
+        return loadFromDefinition(definition, formatManager);
+    }
     
     /** Clear all loaded samples. */
     void clear();
     
     /** Check if an instrument is loaded. */
     bool isLoaded() const { return loaded; }
+
+    /** Get number of currently loaded sample zones. */
+    int getNumLoadedSounds() const noexcept { return synth.getNumSounds(); }
     
     /** Get the loaded instrument ID. */
     juce::String getInstrumentId() const { return instrumentId; }

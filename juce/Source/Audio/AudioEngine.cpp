@@ -206,6 +206,8 @@ AudioEngine::Track::Track(int id, const juce::String& name, juce::AudioFormatMan
     simpleSynth.addSound(new DefaultSynthSound());
     
     activeInstrumentType = InstrumentType::SimpleSynth;
+    for (auto& m : cachedSynthMacros)
+        m.store(0.5f, std::memory_order_relaxed);
     midiBuffer.ensureSize(4096);
     hostedMidiScratch.ensureSize(8192);
     renderTempBuffer.setSize(2, 2048, false, true, true);
@@ -249,7 +251,10 @@ void AudioEngine::Track::setDefaultSynthParam(DefaultSynthParam param, float val
     }
 }
 
-AudioEngine::Track::~Track() {}
+AudioEngine::Track::~Track()
+{
+    fastAnalogSynth.store(nullptr, std::memory_order_release);
+}
 
 void AudioEngine::Track::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
@@ -265,7 +270,8 @@ void AudioEngine::Track::prepareToPlay(double sampleRate, int samplesPerBlock)
         renderTempBuffer.setSize(2, targetFrames, false, true, true);
 
     simpleSynth.setCurrentPlaybackSampleRate(currentSampleRate);
-    sampler.prepareToPlay(currentSampleRate, currentBufferSize);
+    if (sampler)
+        sampler->prepareToPlay(currentSampleRate, currentBufferSize);
     
     if (sf2Instrument)
         sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
@@ -283,7 +289,8 @@ void AudioEngine::Track::allNotesOff(bool allowTailOff)
     midiBuffer.clear();
     clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, allowTailOff);
-    sampler.allNotesOff(0, allowTailOff);
+    if (sampler)
+        sampler->allNotesOff(0, allowTailOff);
     if (sf2Instrument)
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
@@ -314,7 +321,8 @@ void AudioEngine::Track::discardPendingMidiAndSilence()
     if (!wasSilencedByMix)
     {
         simpleSynth.allNotesOff(0, false);
-        sampler.allNotesOff(0, false);
+        if (sampler)
+            sampler->allNotesOff(0, false);
         if (sf2Instrument)
             sf2Instrument->allNotesOff();
         if (sfzInstrument)
@@ -372,6 +380,7 @@ void AudioEngine::Track::clearExpressiveQueueAndResetState() noexcept
     lastPortamentoTime.store(0, std::memory_order_relaxed);
     lastBrightness.store(64, std::memory_order_relaxed);
     lastPitchRangeSemitones.store(2.0f, std::memory_order_relaxed);
+    lastAftertouch.store(0.0f, std::memory_order_relaxed);
     trackRpnMsb.store(127, std::memory_order_relaxed);
     trackRpnLsb.store(127, std::memory_order_relaxed);
     trackRpnDataMsb.store(2, std::memory_order_relaxed);
@@ -460,10 +469,19 @@ void AudioEngine::Track::handleControlChange(int controllerNumber, int controlle
     enqueueExpressiveEvent(ExpressiveKind::ControlChange, cc, val, sampleOffset);
 }
 
+void AudioEngine::Track::setAftertouch(float pressure01, int sampleOffset) noexcept
+{
+    const float clamped = std::isfinite(pressure01) ? juce::jlimit(0.0f, 1.0f, pressure01) : 0.0f;
+    lastAftertouch.store(clamped, std::memory_order_relaxed);
+    const int midiVal = juce::jlimit(0, 127, juce::roundToInt(clamped * 127.0f));
+    enqueueExpressiveEvent(ExpressiveKind::Aftertouch, midiVal, 0, sampleOffset);
+}
+
 void AudioEngine::Track::releaseResources() 
 {
     allNotesOff(false);
-    sampler.releaseResources();
+    if (sampler)
+        sampler->releaseResources();
 }
 
 void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer, int startSample, int numSamples)
@@ -581,7 +599,7 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                                 const auto& ev = drainedEvents[(size_t)eIdx++];
                                 if (ev.kind == ExpressiveKind::PitchWheel)
                                     sf2Instrument->setPitchWheel(ev.value1);
-                                else
+                                else if (ev.kind == ExpressiveKind::ControlChange)
                                     sf2Instrument->handleMidiControlChange(ev.value1, ev.value2);
                             }
 
@@ -627,7 +645,7 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                 break;
                 
             case InstrumentType::ExpansionSampler:
-                if (sampler.isLoaded())
+                if (sampler && sampler->isLoaded())
                 {
                     for (int i = 0; i < numDrained; ++i)
                     {
@@ -635,10 +653,12 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                         const int pos = juce::jlimit(0, juce::jmax(0, numSamples - 1), ev.sampleOffset);
                         if (ev.kind == ExpressiveKind::PitchWheel)
                             midiBuffer.addEvent(juce::MidiMessage::pitchWheel(1, ev.value1), pos);
-                        else
+                        else if (ev.kind == ExpressiveKind::ControlChange)
                             midiBuffer.addEvent(juce::MidiMessage::controllerEvent(1, ev.value1, ev.value2), pos);
+                        else if (ev.kind == ExpressiveKind::Aftertouch)
+                            midiBuffer.addEvent(juce::MidiMessage::channelPressureChange(1, ev.value1), pos);
                     }
-                    sampler.renderNextBlock(tempBuffer, midiBuffer, 0, numSamples);
+                    sampler->renderNextBlock(tempBuffer, midiBuffer, 0, numSamples);
                 }
                 break;
                 
@@ -693,6 +713,10 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                                     else
                                         analogSynth->noteOn(msg.getNoteNumber(), msg.getFloatVelocity());
                                 }
+                                else if (msg.isNoteOff() && msg.getChannel() == 2)
+                                {
+                                    analogSynth->chokeNote(msg.getNoteNumber());
+                                }
                                 else if (msg.isNoteOff() || (msg.isNoteOn() && msg.getVelocity() == 0))
                                 {
                                     analogSynth->noteOff(msg.getNoteNumber());
@@ -700,15 +724,17 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                                 ++it;
                             }
 
-                            // Priority 1: expressive pitchwheel & CC events at nextPos (exact arrival order)
+                            // Priority 1: expressive pitchwheel, CC & aftertouch events at nextPos (exact arrival order)
                             while (eIdx < numDrained
                                    && juce::jlimit(cursor, numSamples, drainedEvents[(size_t)eIdx].sampleOffset) == nextPos)
                             {
                                 const auto& ev = drainedEvents[(size_t)eIdx++];
                                 if (ev.kind == ExpressiveKind::PitchWheel)
                                     analogSynth->setPitchBend(ev.value1);
-                                else
+                                else if (ev.kind == ExpressiveKind::ControlChange)
                                     analogSynth->setController(ev.value1, ev.value2);
+                                else if (ev.kind == ExpressiveKind::Aftertouch)
+                                    analogSynth->setAftertouch(juce::jlimit(0.0f, 1.0f, ev.value1 / 127.0f));
                             }
 
                             // Priority 2: note-on events at nextPos (inherit updated pitchwheel/CC state)
@@ -781,8 +807,10 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                                 const auto& ev = drainedEvents[(size_t)eIdx++];
                                 if (ev.kind == ExpressiveKind::PitchWheel)
                                     hostedMidiScratch.addEvent(juce::MidiMessage::pitchWheel(1, ev.value1), nextPos);
-                                else
+                                else if (ev.kind == ExpressiveKind::ControlChange)
                                     hostedMidiScratch.addEvent(juce::MidiMessage::controllerEvent(1, ev.value1, ev.value2), nextPos);
+                                else if (ev.kind == ExpressiveKind::Aftertouch)
+                                    hostedMidiScratch.addEvent(juce::MidiMessage::channelPressureChange(1, ev.value1), nextPos);
                             }
 
                             // Priority 2: NoteOn events at nextPos
@@ -814,8 +842,10 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                     const int pos = juce::jlimit(0, juce::jmax(0, numSamples - 1), ev.sampleOffset);
                     if (ev.kind == ExpressiveKind::PitchWheel)
                         midiBuffer.addEvent(juce::MidiMessage::pitchWheel(1, ev.value1), pos);
-                    else
+                    else if (ev.kind == ExpressiveKind::ControlChange)
                         midiBuffer.addEvent(juce::MidiMessage::controllerEvent(1, ev.value1, ev.value2), pos);
+                    else if (ev.kind == ExpressiveKind::Aftertouch)
+                        midiBuffer.addEvent(juce::MidiMessage::channelPressureChange(1, ev.value1), pos);
                 }
                 simpleSynth.renderNextBlock(tempBuffer, midiBuffer, 0, numSamples);
                 if (usingSingleSample)
@@ -967,6 +997,16 @@ void AudioEngine::Track::chokeNote(int note, int sampleOffset)
             }
             break;
 
+        case InstrumentType::ApolloAnalog:
+            if (analogSynth)
+            {
+                if (clampedOffset > 0 || !midiBuffer.isEmpty() || hasPendingExpressiveEvents())
+                    midiBuffer.addEvent(juce::MidiMessage::noteOff(2, note), clampedOffset);
+                else
+                    analogSynth->chokeNote(note);
+            }
+            break;
+
         case InstrumentType::MpcSampleTrack:
             break;
 
@@ -1017,21 +1057,28 @@ void AudioEngine::Track::setPan(float newPan) { pan = juce::jlimit(-1.0f, 1.0f, 
 void AudioEngine::Track::setMute(bool shouldMute) { muted = shouldMute; }
 void AudioEngine::Track::setSolo(bool shouldSolo) { soloed = shouldSolo; }
 
-bool AudioEngine::Track::loadInstrumentById(const juce::String& instrumentId, 
-                                            const ExpansionInstrumentLoader& loader,
-                                            juce::AudioFormatManager& fmtManager)
+bool AudioEngine::Track::loadInstrument(const InstrumentDefinition& definition,
+                                        juce::AudioFormatManager& fmtManager,
+                                        const juce::String& explicitInstrumentId)
 {
-    const auto* instrument = loader.getInstrument(instrumentId);
-    if (!instrument)
+    auto candidate = std::make_unique<SamplerInstrument>();
+    if (!candidate->loadFromDefinition(definition, fmtManager)
+        || !candidate->isLoaded()
+        || candidate->getNumLoadedSounds() <= 0)
     {
-        DBG("Track " << id << ": Instrument not found: " << instrumentId);
+        DBG("Track " << id << ": Failed to load instrument definition " << definition.id);
         return false;
     }
-    
+
     const juce::ScopedLock sl(trackLock);
+    if (currentSampleRate > 0.0)
+        candidate->prepareToPlay(currentSampleRate, currentBufferSize);
+
     midiBuffer.clear();
     clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, false);
+    if (sampler)
+        sampler->allNotesOff(0, false);
     if (sf2Instrument)
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
@@ -1046,33 +1093,74 @@ bool AudioEngine::Track::loadInstrumentById(const juce::String& instrumentId,
         hostedPlugin->allNotesOff();
         hostedPlugin.reset();
     }
-    
-    if (sampler.loadFromDefinition(*instrument, fmtManager))
+
+    sampler = std::move(candidate);
+    currentInstrumentId = explicitInstrumentId.isNotEmpty() ? explicitInstrumentId : definition.id;
+    currentInstrumentName = definition.name.isNotEmpty() ? definition.name : currentInstrumentId;
+    useSimpleSynth = false;
+    usingSingleSample = false;
+    usingStandardGmSf2 = false;
+    activeInstrumentType = InstrumentType::ExpansionSampler;
+
+    DBG("Track " << id << ": Loaded " << currentInstrumentName << " (" << currentInstrumentId << ")");
+    return true;
+}
+
+bool AudioEngine::Track::loadInstrumentById(const juce::String& instrumentId, 
+                                            const ExpansionInstrumentLoader& loader,
+                                            juce::AudioFormatManager& fmtManager)
+{
+    InstrumentDefinition definition;
+    if (!loader.getInstrumentCopy(instrumentId, definition))
     {
-        if (currentSampleRate > 0.0)
-            sampler.prepareToPlay(currentSampleRate, currentBufferSize);
-        currentInstrumentId = instrumentId;
-        currentInstrumentName = instrument->name;
-        useSimpleSynth = false;
-        usingSingleSample = false;
-        usingStandardGmSf2 = false;
-        activeInstrumentType = InstrumentType::ExpansionSampler;
-        
-        DBG("Track " << id << ": Loaded " << instrument->name);
-        return true;
+        DBG("Track " << id << ": Instrument not found: " << instrumentId);
+        return false;
     }
-    
-    DBG("Track " << id << ": Failed to load " << instrumentId);
-    return false;
+
+    return loadInstrument(definition, fmtManager, instrumentId);
 }
 
 bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset, const juce::String& explicitInstrumentId)
 {
+    if (!sf2File.existsAsFile())
+    {
+        DBG("Track " << id << ": SF2 file does not exist: " << sf2File.getFullPathName());
+        return false;
+    }
+
+    double sr = 44100.0;
+    int bs = 512;
+    {
+        const juce::ScopedLock sl(trackLock);
+        sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
+        bs = currentBufferSize > 0 ? currentBufferSize : 512;
+    }
+
+    auto candidate = std::make_unique<SF2Instrument>();
+    candidate->prepareToPlay(sr, bs);
+
+    if (!candidate->load(sf2File) || !candidate->isLoaded() || candidate->getNumPresets() <= 0)
+    {
+        DBG("Track " << id << ": Failed to load SF2 " << sf2File.getFileName());
+        return false;
+    }
+
     const juce::ScopedLock sl(trackLock);
+    if (currentSampleRate > 0.0)
+        candidate->prepareToPlay(currentSampleRate, currentBufferSize);
+
+    candidate->handleMidiControlChange(121, 0);
+
+    const int effectivePreset = (preset >= 0 && preset < candidate->getNumPresets()) ? preset : 0;
+    candidate->setActivePreset(effectivePreset);
+
     midiBuffer.clear();
     clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, false);
-    sampler.allNotesOff(0, false);
+    if (sampler)
+        sampler->allNotesOff(0, false);
+    if (sf2Instrument)
+        sf2Instrument->allNotesOff();
     if (sfzInstrument)
         sfzInstrument->allNotesOff();
     if (analogSynth)
@@ -1085,57 +1173,62 @@ bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset, const ju
         hostedPlugin->allNotesOff();
         hostedPlugin.reset();
     }
-    
-    if (!sf2Instrument)
-        sf2Instrument = std::make_unique<SF2Instrument>();
-    
-    if (currentSampleRate > 0.0)
-        sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
 
-    if (sf2Instrument->load(sf2File))
+    sf2Instrument = std::move(candidate);
+
+    currentInstrumentId = explicitInstrumentId.isNotEmpty()
+        ? explicitInstrumentId
+        : ("sf2:" + sf2File.getFullPathName());
+    currentInstrumentName = sf2File.getFileNameWithoutExtension();
+
+    if (effectivePreset >= 0 && sf2Instrument->getNumPresets() > effectivePreset)
     {
-        if (currentSampleRate > 0.0)
-            sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
-
-        sf2Instrument->handleMidiControlChange(121, 0);
-
-        // Set the preset if specified
-        if (preset >= 0 && preset < sf2Instrument->getNumPresets())
-            sf2Instrument->setActivePreset(preset);
-        
-        currentInstrumentId = explicitInstrumentId.isNotEmpty()
-            ? explicitInstrumentId
-            : ("sf2:" + sf2File.getFullPathName());
-        currentInstrumentName = sf2File.getFileNameWithoutExtension();
-        
-        if (preset >= 0 && sf2Instrument->getNumPresets() > preset)
-        {
-            auto presetInfo = sf2Instrument->getPresetInfo(preset);
-            if (presetInfo.name.isNotEmpty())
-                currentInstrumentName = presetInfo.name;
-        }
-        
-        activeInstrumentType = InstrumentType::SF2;
-        useSimpleSynth = false;
-        usingSingleSample = false;
-        usingStandardGmSf2 = sf2File.getFileName().toLowerCase().contains("fluidr3_gm");
-        
-        DBG("Track " << id << ": Loaded SF2 " << sf2File.getFileName() << " preset " << preset);
-        return true;
+        auto presetInfo = sf2Instrument->getPresetInfo(effectivePreset);
+        if (presetInfo.name.isNotEmpty())
+            currentInstrumentName = presetInfo.name;
     }
-    
-    DBG("Track " << id << ": Failed to load SF2 " << sf2File.getFileName());
-    return false;
+
+    activeInstrumentType = InstrumentType::SF2;
+    useSimpleSynth = false;
+    usingSingleSample = false;
+    usingStandardGmSf2 = sf2File.getFileName().toLowerCase().contains("fluidr3_gm");
+
+    DBG("Track " << id << ": Loaded SF2 " << sf2File.getFileName() << " preset " << effectivePreset);
+    return true;
 }
 
 bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank, int program)
 {
+    if (!masterSf2.isLoaded() || masterSf2.getNumPresets() <= 0)
+        return false;
+
     const juce::ScopedLock sl(trackLock);
+
+    // Reuse existing shared SoundFont clone if already attached to the same SF2 file,
+    // otherwise stage a fresh clone before clearing prior active instrument state.
+    const bool reuseExisting = (sf2Instrument != nullptr
+                                && sf2Instrument->isLoaded()
+                                && sf2Instrument->getFilePath() == masterSf2.getFilePath());
+
+    std::unique_ptr<SF2Instrument> stagedSf2;
+    if (!reuseExisting)
+    {
+        stagedSf2 = std::make_unique<SF2Instrument>();
+        if (!stagedSf2->loadFromShared(masterSf2) || !stagedSf2->isLoaded())
+            return false;
+
+        if (currentSampleRate > 0.0)
+            stagedSf2->prepareToPlay(currentSampleRate, currentBufferSize);
+    }
+
     midiBuffer.clear();
     clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, false);
-    sampler.allNotesOff(0, false);
-    sampler.clear();
+    if (sampler)
+    {
+        sampler->allNotesOff(0, false);
+        sampler->clear();
+    }
     if (sfzInstrument)
     {
         sfzInstrument->allNotesOff();
@@ -1153,23 +1246,10 @@ bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank,
         hostedPlugin.reset();
     }
 
-    if (!sf2Instrument)
-        sf2Instrument = std::make_unique<SF2Instrument>();
-
-    // Reuse existing shared SoundFont clone if already attached to the same SF2 file
-    // (avoids redundant tsf_close/tsf_copy/tsf_set_output on every song switch).
-    if (sf2Instrument->isLoaded() && sf2Instrument->getFilePath() == masterSf2.getFilePath())
-    {
+    if (reuseExisting)
         sf2Instrument->allNotesOff();
-    }
     else
-    {
-        if (!sf2Instrument->loadFromShared(masterSf2))
-            return false;
-
-        if (currentSampleRate > 0.0)
-            sf2Instrument->prepareToPlay(currentSampleRate, currentBufferSize);
-    }
+        sf2Instrument = std::move(stagedSf2);
 
     sf2Instrument->handleMidiControlChange(121, 0);
 
@@ -1201,13 +1281,33 @@ bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank,
 
 bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile, const juce::String& explicitInstrumentId)
 {
+    if (!sfzFile.existsAsFile())
+    {
+        DBG("Track " << id << ": SFZ file does not exist: " << sfzFile.getFullPathName());
+        return false;
+    }
+
+    auto candidate = std::make_unique<SFZInstrument>();
+    if (!candidate->loadFromFile(sfzFile) || !candidate->isLoaded() || candidate->getNumRegions() <= 0)
+    {
+        DBG("Track " << id << ": Failed to load SFZ " << sfzFile.getFileName()
+            << ": " << candidate->getLastError());
+        return false;
+    }
+
     const juce::ScopedLock sl(trackLock);
+    if (currentSampleRate > 0.0)
+        candidate->setSampleRate(currentSampleRate);
+
     midiBuffer.clear();
     clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, false);
-    sampler.allNotesOff(0, false);
+    if (sampler)
+        sampler->allNotesOff(0, false);
     if (sf2Instrument)
         sf2Instrument->allNotesOff();
+    if (sfzInstrument)
+        sfzInstrument->allNotesOff();
     if (analogSynth)
     {
         analogSynth->allSoundOff();
@@ -1218,56 +1318,56 @@ bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile, const juce::String& 
         hostedPlugin->allNotesOff();
         hostedPlugin.reset();
     }
-    
-    if (!sfzInstrument)
-        sfzInstrument = std::make_unique<SFZInstrument>();
-    
-    if (sfzInstrument->loadFromFile(sfzFile))
-    {
-        if (currentSampleRate > 0.0)
-            sfzInstrument->setSampleRate(currentSampleRate);
-        currentInstrumentId = explicitInstrumentId.isNotEmpty()
-            ? explicitInstrumentId
-            : ("sfz:" + sfzFile.getFullPathName());
-        currentInstrumentName = sfzFile.getFileNameWithoutExtension();
-        activeInstrumentType = InstrumentType::SFZ;
-        useSimpleSynth = false;
-        usingSingleSample = false;
-        usingStandardGmSf2 = false;
-        
-        DBG("Track " << id << ": Loaded SFZ " << sfzFile.getFileName() << 
-            " with " << sfzInstrument->getNumRegions() << " regions");
-        return true;
-    }
-    
-    DBG("Track " << id << ": Failed to load SFZ " << sfzFile.getFileName() << 
-        ": " << sfzInstrument->getLastError());
-    return false;
+
+    sfzInstrument = std::move(candidate);
+    currentInstrumentId = explicitInstrumentId.isNotEmpty()
+        ? explicitInstrumentId
+        : ("sfz:" + sfzFile.getFullPathName());
+    currentInstrumentName = sfzFile.getFileNameWithoutExtension();
+    activeInstrumentType = InstrumentType::SFZ;
+    useSimpleSynth = false;
+    usingSingleSample = false;
+    usingStandardGmSf2 = false;
+
+    DBG("Track " << id << ": Loaded SFZ " << sfzFile.getFileName()
+        << " with " << sfzInstrument->getNumRegions() << " regions");
+    return true;
 }
 
-bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId)
+bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId, bool preserveCachedMacros)
 {
-    if (!ApolloAnalogSynth::isApolloAnalogId(presetId))
+    if (!ApolloAnalogSynth::isApolloStudioSynthId(presetId))
         return false;
 
     const juce::ScopedLock sl(trackLock);
 
-    auto candidate = analogSynth ? std::move(analogSynth) : std::make_unique<ApolloAnalogSynth>();
+    const bool isSamePreset = (activeInstrumentType == InstrumentType::ApolloAnalog
+                               && currentInstrumentId.equalsIgnoreCase(presetId.trim()));
+    const bool shouldReapplyMacros = hasCachedSynthMacros.load(std::memory_order_relaxed)
+                                     && (preserveCachedMacros || isSamePreset);
+
+    if (!analogSynth)
+    {
+        analogSynth = std::make_unique<ApolloAnalogSynth>();
+        fastAnalogSynth.store(analogSynth.get(), std::memory_order_release);
+    }
+
+    auto* candidate = analogSynth.get();
     const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
     const int bs = currentBufferSize > 0 ? currentBufferSize : 512;
     candidate->prepare(sr, bs);
 
     if (!candidate->loadPresetById(presetId))
     {
-        analogSynth = std::move(candidate);
-        DBG("Track " << id << ": Unknown Apollo Analog preset " << presetId);
+        DBG("Track " << id << ": Unknown Apollo Studio/Analog preset " << presetId);
         return false;
     }
 
     midiBuffer.clear();
     clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, false);
-    sampler.allNotesOff(0, false);
+    if (sampler)
+        sampler->allNotesOff(0, false);
     if (sf2Instrument)
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
@@ -1280,7 +1380,33 @@ bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId)
 
     candidate->reset();
     const auto info = candidate->getCurrentPresetInfo();
-    analogSynth = std::move(candidate);
+
+    if (shouldReapplyMacros)
+    {
+        SynthMacroParams restored;
+        restored.tone      = cachedSynthMacros[0].load(std::memory_order_relaxed);
+        restored.resonance = cachedSynthMacros[1].load(std::memory_order_relaxed);
+        restored.drive     = cachedSynthMacros[2].load(std::memory_order_relaxed);
+        restored.attack    = cachedSynthMacros[3].load(std::memory_order_relaxed);
+        restored.release   = cachedSynthMacros[4].load(std::memory_order_relaxed);
+        restored.glide     = cachedSynthMacros[5].load(std::memory_order_relaxed);
+        restored.breath    = cachedSynthMacros[6].load(std::memory_order_relaxed);
+        restored.space     = cachedSynthMacros[7].load(std::memory_order_relaxed);
+        candidate->setSynthMacros(restored);
+    }
+    else
+    {
+        const auto defaults = ApolloAnalogSynth::getPresetDefaultMacros(info.id);
+        cachedSynthMacros[0].store(defaults.tone, std::memory_order_relaxed);
+        cachedSynthMacros[1].store(defaults.resonance, std::memory_order_relaxed);
+        cachedSynthMacros[2].store(defaults.drive, std::memory_order_relaxed);
+        cachedSynthMacros[3].store(defaults.attack, std::memory_order_relaxed);
+        cachedSynthMacros[4].store(defaults.release, std::memory_order_relaxed);
+        cachedSynthMacros[5].store(defaults.glide, std::memory_order_relaxed);
+        cachedSynthMacros[6].store(defaults.breath, std::memory_order_relaxed);
+        cachedSynthMacros[7].store(defaults.space, std::memory_order_relaxed);
+        hasCachedSynthMacros.store(false, std::memory_order_relaxed);
+    }
 
     currentInstrumentId = info.id;
     currentInstrumentName = info.displayName;
@@ -1289,8 +1415,128 @@ bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId)
     usingSingleSample = false;
     usingStandardGmSf2 = false;
 
-    DBG("Track " << id << ": Loaded Apollo Analog preset " << info.id << " (" << info.displayName << ")");
+    DBG("Track " << id << ": Loaded Apollo Studio/Analog preset " << info.id << " (" << info.displayName << ")");
     return true;
+}
+
+bool AudioEngine::Track::setSynthMacro(int macroIndex, float value01)
+{
+    if (macroIndex < 0 || macroIndex >= ApolloAnalogSynth::kNumMacros)
+        return false;
+
+    const float clamped = std::isfinite(value01) ? juce::jlimit(0.0f, 1.0f, value01) : 0.5f;
+    cachedSynthMacros[static_cast<size_t>(macroIndex)].store(clamped, std::memory_order_relaxed);
+    hasCachedSynthMacros.store(true, std::memory_order_relaxed);
+
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+        return synth->setSynthMacro(static_cast<SynthMacroId>(macroIndex), clamped);
+    return true;
+}
+
+bool AudioEngine::Track::setSynthMacro(const juce::String& name, float value01)
+{
+    const auto key = name.trim().toLowerCase();
+    int idx = -1;
+    if (key == "tone")           idx = 0;
+    else if (key == "resonance") idx = 1;
+    else if (key == "drive")     idx = 2;
+    else if (key == "attack")    idx = 3;
+    else if (key == "release")   idx = 4;
+    else if (key == "glide")     idx = 5;
+    else if (key == "breath")    idx = 6;
+    else if (key == "space")     idx = 7;
+
+    if (idx < 0)
+        return false;
+    return setSynthMacro(idx, value01);
+}
+
+float AudioEngine::Track::getSynthMacro(int macroIndex) const
+{
+    if (macroIndex < 0 || macroIndex >= ApolloAnalogSynth::kNumMacros)
+        return 0.5f;
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+        return synth->getSynthMacro(static_cast<SynthMacroId>(macroIndex));
+    return cachedSynthMacros[static_cast<size_t>(macroIndex)].load(std::memory_order_relaxed);
+}
+
+float AudioEngine::Track::getSynthMacro(const juce::String& name) const
+{
+    const auto key = name.trim().toLowerCase();
+    if (key == "tone")      return getSynthMacro(0);
+    if (key == "resonance") return getSynthMacro(1);
+    if (key == "drive")     return getSynthMacro(2);
+    if (key == "attack")    return getSynthMacro(3);
+    if (key == "release")   return getSynthMacro(4);
+    if (key == "glide")     return getSynthMacro(5);
+    if (key == "breath")    return getSynthMacro(6);
+    if (key == "space")     return getSynthMacro(7);
+    return 0.5f;
+}
+
+SynthMacroParams AudioEngine::Track::getSynthMacros() const
+{
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+        return synth->getSynthMacros();
+
+    SynthMacroParams params;
+    params.tone      = cachedSynthMacros[0].load(std::memory_order_relaxed);
+    params.resonance = cachedSynthMacros[1].load(std::memory_order_relaxed);
+    params.drive     = cachedSynthMacros[2].load(std::memory_order_relaxed);
+    params.attack    = cachedSynthMacros[3].load(std::memory_order_relaxed);
+    params.release   = cachedSynthMacros[4].load(std::memory_order_relaxed);
+    params.glide     = cachedSynthMacros[5].load(std::memory_order_relaxed);
+    params.breath    = cachedSynthMacros[6].load(std::memory_order_relaxed);
+    params.space     = cachedSynthMacros[7].load(std::memory_order_relaxed);
+    return params;
+}
+
+void AudioEngine::Track::setSynthMacros(const SynthMacroParams& params)
+{
+    const float vals[ApolloAnalogSynth::kNumMacros] = {
+        params.tone, params.resonance, params.drive, params.attack,
+        params.release, params.glide, params.breath, params.space
+    };
+    SynthMacroParams clean;
+    float* dst[ApolloAnalogSynth::kNumMacros] = {
+        &clean.tone, &clean.resonance, &clean.drive, &clean.attack,
+        &clean.release, &clean.glide, &clean.breath, &clean.space
+    };
+    for (int i = 0; i < ApolloAnalogSynth::kNumMacros; ++i)
+    {
+        const float clamped = std::isfinite(vals[i]) ? juce::jlimit(0.0f, 1.0f, vals[i]) : 0.5f;
+        *dst[i] = clamped;
+        cachedSynthMacros[static_cast<size_t>(i)].store(clamped, std::memory_order_relaxed);
+    }
+    hasCachedSynthMacros.store(true, std::memory_order_relaxed);
+
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+        synth->setSynthMacros(clean);
+}
+
+void AudioEngine::Track::resetSynthMacrosToPreset()
+{
+    SynthMacroParams defaults {};
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+    {
+        synth->resetSynthMacrosToPreset();
+        defaults = synth->getSynthMacros();
+    }
+    else
+    {
+        const juce::ScopedLock sl(trackLock);
+        defaults = ApolloAnalogSynth::getPresetDefaultMacros(currentInstrumentId);
+    }
+
+    cachedSynthMacros[0].store(defaults.tone, std::memory_order_relaxed);
+    cachedSynthMacros[1].store(defaults.resonance, std::memory_order_relaxed);
+    cachedSynthMacros[2].store(defaults.drive, std::memory_order_relaxed);
+    cachedSynthMacros[3].store(defaults.attack, std::memory_order_relaxed);
+    cachedSynthMacros[4].store(defaults.release, std::memory_order_relaxed);
+    cachedSynthMacros[5].store(defaults.glide, std::memory_order_relaxed);
+    cachedSynthMacros[6].store(defaults.breath, std::memory_order_relaxed);
+    cachedSynthMacros[7].store(defaults.space, std::memory_order_relaxed);
+    hasCachedSynthMacros.store(false, std::memory_order_relaxed);
 }
 
 bool AudioEngine::Track::loadHostedInstrument(std::unique_ptr<IHostedInstrument> plugin,
@@ -1306,7 +1552,8 @@ bool AudioEngine::Track::loadHostedInstrument(std::unique_ptr<IHostedInstrument>
     hostedMidiScratch.clear();
     clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, false);
-    sampler.allNotesOff(0, false);
+    if (sampler)
+        sampler->allNotesOff(0, false);
     if (sf2Instrument)
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
@@ -1390,8 +1637,11 @@ void AudioEngine::Track::resetToDefaultSynth()
     hostedMidiScratch.clear();
     clearExpressiveQueueAndResetState();
     simpleSynth.allNotesOff(0, false);
-    sampler.allNotesOff(0, false);
-    sampler.clear();
+    if (sampler)
+    {
+        sampler->allNotesOff(0, false);
+        sampler->clear();
+    }
     if (sf2Instrument)
     {
         sf2Instrument->allNotesOff();
@@ -1407,8 +1657,10 @@ void AudioEngine::Track::resetToDefaultSynth()
         analogSynth->allNotesOff();
         analogSynth->allSoundOff();
         analogSynth->reset();
-        analogSynth.reset();
     }
+    for (auto& m : cachedSynthMacros)
+        m.store(0.5f, std::memory_order_relaxed);
+    hasCachedSynthMacros.store(false, std::memory_order_relaxed);
     if (hostedPlugin)
     {
         hostedPlugin->allNotesOff();
@@ -1440,8 +1692,11 @@ void AudioEngine::Track::resetToCleanState()
     clearExpressiveQueueAndResetState();
 
     simpleSynth.allNotesOff(0, false);
-    sampler.allNotesOff(0, false);
-    sampler.clear();
+    if (sampler)
+    {
+        sampler->allNotesOff(0, false);
+        sampler->clear();
+    }
 
     if (sf2Instrument)
     {
@@ -1458,8 +1713,10 @@ void AudioEngine::Track::resetToCleanState()
         analogSynth->allNotesOff();
         analogSynth->allSoundOff();
         analogSynth->reset();
-        analogSynth.reset();
     }
+    for (auto& m : cachedSynthMacros)
+        m.store(0.5f, std::memory_order_relaxed);
+    hasCachedSynthMacros.store(false, std::memory_order_relaxed);
     if (hostedPlugin)
     {
         hostedPlugin->allNotesOff();
@@ -1506,7 +1763,8 @@ void AudioEngine::Track::setMpcSampleTrack(bool enabled)
     const juce::ScopedLock sl(trackLock);
     midiBuffer.clear();
     simpleSynth.allNotesOff(0, false);
-    sampler.allNotesOff(0, false);
+    if (sampler)
+        sampler->allNotesOff(0, false);
     if (sf2Instrument)
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
@@ -1611,11 +1869,28 @@ int inferRootNoteFromSampleName(const juce::String& fileNameWithoutExt)
 }
 } // namespace
 
-void AudioEngine::Track::loadSample(const juce::File& file, juce::AudioFormatManager& fmtManager)
+bool AudioEngine::Track::loadSampleFile(const juce::File& file,
+                                        juce::AudioFormatManager& fmtManager,
+                                        const juce::String& explicitInstrumentId)
 {
+    if (!file.existsAsFile())
+    {
+        DBG("Track " << id << ": Sample file does not exist: " << file.getFullPathName());
+        return false;
+    }
+
+    std::unique_ptr<juce::AudioFormatReader> reader(fmtManager.createReaderFor(file));
+    if (!reader || reader->lengthInSamples <= 0)
+    {
+        DBG("Track " << id << ": Failed to load sample " << file.getFileName());
+        return false;
+    }
+
     const juce::ScopedLock sl(trackLock);
     midiBuffer.clear();
-    sampler.allNotesOff(0, false);
+    clearExpressiveQueueAndResetState();
+    if (sampler)
+        sampler->allNotesOff(0, false);
     if (sf2Instrument)
         sf2Instrument->allNotesOff();
     if (sfzInstrument)
@@ -1627,40 +1902,40 @@ void AudioEngine::Track::loadSample(const juce::File& file, juce::AudioFormatMan
         hostedPlugin->allNotesOff();
         hostedPlugin.reset();
     }
-    
-    std::unique_ptr<juce::AudioFormatReader> reader(fmtManager.createReaderFor(file));
-    if (reader)
-    {
-        simpleSynth.clearSounds();
-        simpleSynth.clearVoices();
-        
-        // Map to all notes
-        juce::BigInteger allNotes;
-        allNotes.setRange(0, 128, true);
-        
-        const int rootNote = inferRootNoteFromSampleName(file.getFileNameWithoutExtension());
-        // Create SamplerSound (anti-click 2ms attack, 120ms release, max length 10s)
-        simpleSynth.addSound(new juce::SamplerSound("Sample", *reader, allNotes, rootNote, 0.002, 0.12, 10.0));
-        
-        // Add SamplerVoices
-        for (int i = 0; i < 8; ++i)
-            simpleSynth.addVoice(new juce::SamplerVoice());
-        if (currentSampleRate > 0.0)
-            simpleSynth.setCurrentPlaybackSampleRate(currentSampleRate);
-        
-        useSimpleSynth = true;
-        usingSingleSample = true;
-        usingStandardGmSf2 = false;
-        activeInstrumentType = InstrumentType::SimpleSynth;
-        currentInstrumentId = "sample:" + file.getFullPathName();
-        currentInstrumentName = file.getFileNameWithoutExtension();
-            
-        DBG("Track " << id << ": Loaded sample " << file.getFileName() << " (rootNote=" << rootNote << ")");
-    }
-    else
-    {
-        DBG("Track " << id << ": Failed to load sample " << file.getFileName());
-    }
+
+    simpleSynth.clearSounds();
+    simpleSynth.clearVoices();
+
+    // Map to all notes
+    juce::BigInteger allNotes;
+    allNotes.setRange(0, 128, true);
+
+    const int rootNote = inferRootNoteFromSampleName(file.getFileNameWithoutExtension());
+    // Create SamplerSound (anti-click 2ms attack, 120ms release, max length 10s)
+    simpleSynth.addSound(new juce::SamplerSound("Sample", *reader, allNotes, rootNote, 0.002, 0.12, 10.0));
+
+    // Add SamplerVoices
+    for (int i = 0; i < 8; ++i)
+        simpleSynth.addVoice(new juce::SamplerVoice());
+    if (currentSampleRate > 0.0)
+        simpleSynth.setCurrentPlaybackSampleRate(currentSampleRate);
+
+    useSimpleSynth = true;
+    usingSingleSample = true;
+    usingStandardGmSf2 = false;
+    activeInstrumentType = InstrumentType::SimpleSynth;
+    currentInstrumentId = explicitInstrumentId.isNotEmpty()
+        ? explicitInstrumentId
+        : ("sample:" + file.getFullPathName());
+    currentInstrumentName = file.getFileNameWithoutExtension();
+
+    DBG("Track " << id << ": Loaded sample " << file.getFileName() << " (rootNote=" << rootNote << ")");
+    return true;
+}
+
+void AudioEngine::Track::loadSample(const juce::File& file, juce::AudioFormatManager& fmtManager)
+{
+    loadSampleFile(file, fmtManager);
 }
 
 //==============================================================================
@@ -4881,6 +5156,16 @@ void AudioEngine::midiControlChange(int channel, int controllerNumber, int contr
         track->handleControlChange(controllerNumber, controllerValue, sampleOffset);
 }
 
+void AudioEngine::midiAftertouch(int channel, float pressure01, int sampleOffset)
+{
+    // Lock-free, zero-allocation audio-thread dispatch via fastTrackSlots
+    if (channel < 0 || channel >= kMaxFastTrackSlots)
+        return;
+
+    if (auto* track = fastTrackSlots[(size_t)channel].load(std::memory_order_acquire))
+        track->setAftertouch(pressure01, sampleOffset);
+}
+
 void AudioEngine::midiProgramChange(int channel, int program, int bank)
 {
     if (auto* track = getTrack(channel))
@@ -6288,141 +6573,404 @@ int AudioEngine::scanExpansions(const juce::File& expansionsDir)
     return expansionLoader.scanExpansionsDirectory(expansionsDir);
 }
 
-bool AudioEngine::loadTrackInstrument(int trackIndex, const juce::String& instrumentId)
+namespace
 {
-    if (auto* track = getTrack(trackIndex))
+
+bool looksLikeDrumHint(const juce::String& text)
+{
+    const juce::String lower = text.trim().toLowerCase();
+    if (lower.isEmpty())
+        return false;
+
+    if (lower.contains("drum") || lower.contains("perc") || lower.contains("kick")
+        || lower.contains("snare") || lower.contains("hihat") || lower.contains("hi-hat")
+        || lower.contains("hi_hat") || lower.contains("cymbal") || lower.contains("808_kit"))
+        return true;
+
+    juce::StringArray tokens;
+    tokens.addTokens(lower, " _-:/\\.,()[]{}", "");
+    for (const auto& tok : tokens)
     {
-        if (instrumentId == "mpc_pads")
-        {
-            track->setMpcSampleTrack(true);
-            if (mpcPadPlaybackTrack.load() < 0 && mpcPadSampler.hasAnyCustomSamples())
-                mpcPadPlaybackTrack.store(trackIndex);
+        if (tok == "kit" || tok == "kits" || tok == "hat" || tok == "hats"
+            || tok == "clap" || tok == "tom" || tok == "toms")
             return true;
-        }
-        if (instrumentId.isEmpty() || instrumentId == "default_sine")
-        {
-            track->resetToDefaultSynth();
+    }
+    return false;
+}
+
+bool looksLikeBassHint(const juce::String& text)
+{
+    const juce::String lower = text.trim().toLowerCase();
+    if (lower.isEmpty())
+        return false;
+
+    return lower.contains("bass") || lower.contains("moog")
+        || lower.contains("sub_bass") || lower.contains("subbass") || lower == "sub";
+}
+
+bool isGenericTrackPlaceholderName(const juce::String& name)
+{
+    const juce::String trimmed = name.trim().toLowerCase();
+    if (trimmed.isEmpty())
+        return true;
+    if (trimmed.startsWith("track "))
+    {
+        const juce::String tail = trimmed.substring(6).trim();
+        if (tail.isNotEmpty() && tail.containsOnly("0123456789"))
             return true;
-        }
-        if (instrumentId == "midi:drums")
+    }
+    return false;
+}
+
+int suggestGmProgramFromRoleHint(const juce::String& roleText)
+{
+    const juce::String lower = roleText.trim().toLowerCase();
+    if (lower.isEmpty())
+        return -1;
+
+    if (lower.contains("rhodes") || lower.contains("rhds")
+        || lower.contains("wurlitzer") || lower.contains("wurli")
+        || lower.contains("epiano") || lower.contains("electric_piano")
+        || lower.contains("electric piano") || lower == "ep")
+        return 4;
+    if (lower.contains("clav"))
+        return 7;
+    if (lower.contains("organ") || lower.contains("hammond") || lower.contains("b3"))
+        return 16;
+    if (lower.contains("piano") || lower.contains("pno") || lower.contains("keys") || lower.contains("chords"))
+        return 0;
+    if (lower.contains("bass") || lower.contains("moog") || lower.contains("sub"))
+        return 33;
+    if (lower.contains("guitar") || lower.contains("gtr") || lower.contains("pluck"))
+        return 25;
+    if (lower.contains("string") || lower.contains("violin") || lower.contains("cello") || lower.contains("orch"))
+        return 48;
+    if (lower.contains("brass") || lower.contains("horn") || lower.contains("trumpet") || lower.contains("sax"))
+        return 61;
+    if (lower.contains("pad") || lower.contains("atmos") || lower.contains("ambient"))
+        return 89;
+    if (lower.contains("lead") || lower.contains("synth") || lower.contains("melody"))
+        return 80;
+
+    return -1;
+}
+
+} // namespace
+
+bool AudioEngine::loadTrackInstrument(int trackIndex,
+                                      const juce::String& instrumentId,
+                                      const juce::String& roleHint,
+                                      const juce::String& genreHint)
+{
+    auto* track = getTrack(trackIndex);
+    if (track == nullptr)
+        return false;
+
+    const juce::String trimmedId = instrumentId.trim();
+
+    // Explicit "" or "default_sine" intentionally selects SimpleSynth sine (preserves user choice & G0)
+    if (trimmedId.isEmpty() || trimmedId.equalsIgnoreCase("default_sine"))
+    {
+        track->resetToDefaultSynth();
+        return true;
+    }
+
+    // Explicit "mpc_pads" selects MpcSampleTrack
+    if (trimmedId.equalsIgnoreCase("mpc_pads"))
+    {
+        track->setMpcSampleTrack(true);
+        if (mpcPadPlaybackTrack.load() < 0 && mpcPadSampler.hasAnyCustomSamples())
+            mpcPadPlaybackTrack.store(trackIndex);
+        return true;
+    }
+
+    const CatalogItem* catItem = instrumentCatalog.findById(trimmedId);
+    const juce::String trackName = track->getName().trim();
+
+    // Compute effective role and drum classification for fallback routing
+    juce::String effectiveRole = roleHint.trim();
+    if (effectiveRole.isEmpty() && catItem != nullptr)
+    {
+        if (catItem->canonicalRole.isNotEmpty() && !catItem->canonicalRole.equalsIgnoreCase("unknown"))
+            effectiveRole = catItem->canonicalRole;
+        else if (catItem->family.isNotEmpty() && !catItem->family.equalsIgnoreCase("Unknown"))
+            effectiveRole = catItem->family;
+        else if (catItem->displayName.isNotEmpty())
+            effectiveRole = catItem->displayName;
+    }
+    if (effectiveRole.isEmpty() && !isGenericTrackPlaceholderName(trackName))
+        effectiveRole = trackName;
+    if (effectiveRole.isEmpty())
+        effectiveRole = trimmedId;
+
+    const bool isDrumTrack = (trackIndex == 9)
+        || looksLikeDrumHint(roleHint)
+        || looksLikeDrumHint(trimmedId)
+        || (catItem != nullptr && (catItem->family.equalsIgnoreCase("Drums")
+                                   || looksLikeDrumHint(catItem->canonicalRole)
+                                   || looksLikeDrumHint(catItem->displayName)))
+        || (!isGenericTrackPlaceholderName(trackName) && looksLikeDrumHint(trackName));
+
+    // -------------------------------------------------------------------------
+    // Tier 1: Requested Target (Transactional - succeeds only on playable load)
+    // -------------------------------------------------------------------------
+    if (trimmedId.equalsIgnoreCase("midi:drums"))
+    {
+        if (restoreTrackGmInstrument(trackIndex, 0, 128))
+            return true;
+    }
+    else if (trimmedId.startsWithIgnoreCase("gm_program:"))
+    {
+        const juce::String progStr = trimmedId.substring(11).trim();
+        bool loadedGm = false;
+        if (progStr.equalsIgnoreCase("drums"))
+            loadedGm = restoreTrackGmInstrument(trackIndex, 0, 128);
+        else if (progStr.isNotEmpty() && progStr.containsOnly("0123456789"))
+            loadedGm = restoreTrackGmInstrument(trackIndex, juce::jlimit(0, 127, progStr.getIntValue()), -1);
+        else
+            loadedGm = restoreTrackGmInstrument(trackIndex);
+
+        if (loadedGm)
+            return true;
+    }
+    else if (trimmedId.startsWithIgnoreCase("midi:"))
+    {
+        if (restoreTrackGmInstrument(trackIndex))
+            return true;
+    }
+    else if (ApolloAnalogSynth::isApolloStudioSynthId(trimmedId))
+    {
+        if (track->loadApolloAnalogPreset(trimmedId))
+            return true;
+    }
+    else if (PluginHostManager::isVst3Id(trimmedId))
+    {
+        const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
+        const int bs = currentBufferSize > 0 ? currentBufferSize : 512;
+        juce::String err;
+        auto plugin = pluginHostManager.createHostedInstrument(trimmedId, sr, bs, err);
+        if (plugin != nullptr && track->loadHostedInstrument(std::move(plugin), trimmedId))
+            return true;
+        DBG("AudioEngine::loadTrackInstrument - Tier 1 VST3 failed for " << trimmedId << ": " << err);
+    }
+    else
+    {
+        // Direct sf2:, sfz:, sample:, or xpm: file paths (fall through to catalog if ID is a catalog key)
+        if (trimmedId.startsWithIgnoreCase("sf2:"))
         {
-            return restoreTrackGmInstrument(trackIndex, 0, 128);
-        }
-        if (instrumentId.startsWith("gm_program:"))
-        {
-            const juce::String progStr = instrumentId.substring(11).trim();
-            if (progStr.isNotEmpty() && progStr.containsOnly("0123456789"))
-                return restoreTrackGmInstrument(trackIndex, juce::jlimit(0, 127, progStr.getIntValue()), -1);
-            return restoreTrackGmInstrument(trackIndex);
-        }
-        if (instrumentId.startsWith("midi:"))
-        {
-            return restoreTrackGmInstrument(trackIndex);
-        }
-        if (instrumentId.startsWithIgnoreCase("sf2:"))
-        {
-            const juce::String rawPath = instrumentId.substring(4).trim();
+            const juce::String rawPath = trimmedId.substring(4).trim();
             const juce::File sf2File(rawPath);
-            if (rawPath.isNotEmpty() && sf2File.existsAsFile())
-                return track->loadSF2(sf2File, 0, instrumentId);
+            if (rawPath.isNotEmpty() && sf2File.existsAsFile() && track->loadSF2(sf2File, 0, trimmedId))
+                return true;
         }
-        if (instrumentId.startsWithIgnoreCase("sfz:"))
+        else if (trimmedId.startsWithIgnoreCase("sfz:"))
         {
-            const juce::String rawPath = instrumentId.substring(4).trim();
+            const juce::String rawPath = trimmedId.substring(4).trim();
             const juce::File sfzFile(rawPath);
-            if (rawPath.isNotEmpty() && sfzFile.existsAsFile())
-                return track->loadSFZ(sfzFile, instrumentId);
+            if (rawPath.isNotEmpty() && sfzFile.existsAsFile() && track->loadSFZ(sfzFile, trimmedId))
+                return true;
         }
-        if (ApolloAnalogSynth::isApolloAnalogId(instrumentId))
+        else if (trimmedId.startsWithIgnoreCase("sample:"))
         {
-            return track->loadApolloAnalogPreset(instrumentId);
+            const juce::String rawPath = trimmedId.substring(7).trim();
+            const juce::File sampleFile(rawPath);
+            if (rawPath.isNotEmpty() && sampleFile.existsAsFile()
+                && track->loadSampleFile(sampleFile, formatManager, trimmedId))
+                return true;
         }
-        if (PluginHostManager::isVst3Id(instrumentId))
+        else if (trimmedId.startsWithIgnoreCase("xpm:"))
         {
-            const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
-            const int bs = currentBufferSize > 0 ? currentBufferSize : 512;
-            juce::String err;
-            auto plugin = pluginHostManager.createHostedInstrument(instrumentId, sr, bs, err);
-            if (!plugin)
+            const juce::String rawPath = trimmedId.substring(4).trim();
+            const juce::File xpmFile(rawPath);
+            if (rawPath.isNotEmpty() && xpmFile.existsAsFile())
             {
-                DBG("AudioEngine::loadTrackInstrument - Failed to instantiate VST3 " << instrumentId << ": " << err);
-                return false;
+                InstrumentDefinition def;
+                if (expansionLoader.loadXpmFileDirectly(xpmFile, def)
+                    && track->loadInstrument(def, formatManager, trimmedId))
+                    return true;
             }
-            return track->loadHostedInstrument(std::move(plugin), instrumentId);
         }
 
-        if (const auto* catItem = instrumentCatalog.findById(instrumentId))
+        // Catalog item lookup
+        if (catItem != nullptr)
         {
-            if (catItem->sourceType == "apollo_analog")
-                return track->loadApolloAnalogPreset(catItem->id);
-            if (catItem->sourceType == "vst3")
+            if (catItem->sourceType == "apollo_analog" || catItem->sourceType == "apollo_studio")
+            {
+                if (track->loadApolloAnalogPreset(catItem->id))
+                    return true;
+            }
+            else if (catItem->sourceType == "vst3")
             {
                 const double sr = currentSampleRate > 0.0 ? currentSampleRate : 44100.0;
                 const int bs = currentBufferSize > 0 ? currentBufferSize : 512;
                 juce::String err;
                 auto plugin = pluginHostManager.createHostedInstrument(catItem->id, sr, bs, err);
-                if (!plugin)
-                {
-                    DBG("AudioEngine::loadTrackInstrument - Failed to instantiate catalog VST3 " << catItem->id << ": " << err);
-                    return false;
-                }
-                return track->loadHostedInstrument(std::move(plugin), catItem->id);
-            }
-
-            const juce::File assetFile(catItem->path);
-            if (catItem->sourceType == "sfz")
-                return assetFile.existsAsFile() && track->loadSFZ(assetFile, instrumentId);
-
-            if (catItem->sourceType == "sf2")
-                return assetFile.existsAsFile() && track->loadSF2(assetFile, 0, instrumentId);
-
-            if (catItem->sourceType == "xpm")
-            {
-                if (track->loadInstrumentById(instrumentId, expansionLoader, formatManager))
+                if (plugin != nullptr && track->loadHostedInstrument(std::move(plugin), catItem->id))
                     return true;
-
-                if (assetFile.existsAsFile())
+                DBG("AudioEngine::loadTrackInstrument - Tier 1 catalog VST3 failed for " << catItem->id << ": " << err);
+            }
+            else
+            {
+                const juce::File assetFile(catItem->path);
+                if (catItem->sourceType == "sfz")
                 {
-                    auto findLoadedXpmId = [&](const juce::File& targetXpm) -> juce::String
+                    if (assetFile.existsAsFile() && track->loadSFZ(assetFile, trimmedId))
+                        return true;
+                }
+                else if (catItem->sourceType == "sf2")
+                {
+                    if (assetFile.existsAsFile() && track->loadSF2(assetFile, 0, trimmedId))
+                        return true;
+                }
+                else if (catItem->sourceType == "xpm")
+                {
+                    if (assetFile.existsAsFile())
                     {
-                        const juce::String targetNorm = targetXpm.getFullPathName().replaceCharacter('\\', '/').toLowerCase();
-                        for (const auto& [expId, expDef] : expansionLoader.getExpansions())
-                        {
-                            juce::ignoreUnused(expId);
-                            for (const auto& [catName, instList] : expDef.instruments)
-                            {
-                                juce::ignoreUnused(catName);
-                                for (const auto& instDef : instList)
-                                {
-                                    if (instDef.xpmFile.getFullPathName().replaceCharacter('\\', '/').toLowerCase() == targetNorm)
-                                        return instDef.id;
-                                }
-                            }
-                        }
-                        return {};
-                    };
-
-                    juce::String matchedId = findLoadedXpmId(assetFile);
-                    if (matchedId.isEmpty())
-                    {
-                        expansionLoader.scanExpansion(assetFile.getParentDirectory());
-                        matchedId = findLoadedXpmId(assetFile);
+                        InstrumentDefinition def;
+                        if (expansionLoader.loadXpmFileDirectly(assetFile, def)
+                            && track->loadInstrument(def, formatManager, trimmedId))
+                            return true;
                     }
-                    if (matchedId.isNotEmpty())
-                        return track->loadInstrumentById(matchedId, expansionLoader, formatManager);
+                }
+                else if (catItem->sourceType == "audio" || catItem->sourceType == "sample")
+                {
+                    if (assetFile.existsAsFile() && track->loadSampleFile(assetFile, formatManager, trimmedId))
+                        return true;
                 }
             }
-
-            if (catItem->sourceType == "audio" && assetFile.existsAsFile())
-            {
-                track->loadSample(assetFile, formatManager);
+        }
+        else
+        {
+            // Legacy expansion lookup by expansion instrument ID
+            if (track->loadInstrumentById(trimmedId, expansionLoader, formatManager))
                 return true;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tier 2: Apollo Built-In Studio/Analog Synth Role Match (0 ms, 0 disk deps)
+    // -------------------------------------------------------------------------
+    {
+        juce::String suggestedPreset = ApolloAnalogSynth::suggestStudioPresetForRole(effectiveRole, genreHint);
+        if (suggestedPreset.isEmpty() && roleHint.trim().isNotEmpty())
+            suggestedPreset = ApolloAnalogSynth::suggestStudioPresetForRole(roleHint, genreHint);
+        if (suggestedPreset.isEmpty() && catItem != nullptr)
+            suggestedPreset = ApolloAnalogSynth::suggestStudioPresetForRole(catItem->displayName + " " + catItem->family, genreHint);
+        if (suggestedPreset.isEmpty() && !isGenericTrackPlaceholderName(trackName))
+            suggestedPreset = ApolloAnalogSynth::suggestStudioPresetForRole(trackName, genreHint);
+        if (suggestedPreset.isEmpty() && isDrumTrack)
+            suggestedPreset = ApolloAnalogSynth::suggestStudioPresetForRole("Drums", genreHint);
+
+        if (suggestedPreset.isNotEmpty() && track->loadApolloAnalogPreset(suggestedPreset))
+        {
+            DBG("AudioEngine::loadTrackInstrument - Tier 2 Apollo Studio fallback for track "
+                << trackIndex << " (" << trimmedId << " -> " << suggestedPreset << ")");
+            return true;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tier 3: Shared GM SF2 (Synchronous Awaited Preload)
+    // -------------------------------------------------------------------------
+    if (ensureDefaultGmSoundFontLoaded())
+    {
+        int gmProg = 0;
+        const int gmBank = isDrumTrack ? 128 : 0;
+        if (!isDrumTrack)
+        {
+            const int midiProg = midiPlayer.getInitialChannelProgram(trackIndex);
+            if (midiProg >= 0)
+            {
+                gmProg = juce::jlimit(0, 127, midiProg);
+            }
+            else
+            {
+                int hintedProg = suggestGmProgramFromRoleHint(effectiveRole);
+                if (hintedProg < 0 && roleHint.trim().isNotEmpty())
+                    hintedProg = suggestGmProgramFromRoleHint(roleHint);
+                if (hintedProg < 0 && !isGenericTrackPlaceholderName(trackName))
+                    hintedProg = suggestGmProgramFromRoleHint(trackName);
+                if (hintedProg < 0)
+                    hintedProg = suggestGmProgramFromRoleHint(trimmedId);
+                gmProg = (hintedProg >= 0) ? hintedProg : 0;
             }
         }
 
-        return track->loadInstrumentById(instrumentId, expansionLoader, formatManager);
+        if (restoreTrackGmInstrument(trackIndex, gmProg, gmBank))
+        {
+            DBG("AudioEngine::loadTrackInstrument - Tier 3 GM SF2 fallback for track "
+                << trackIndex << " (" << trimmedId << " -> bank=" << gmBank << " prog=" << gmProg << ")");
+            return true;
+        }
     }
+
+    // -------------------------------------------------------------------------
+    // Tier 4: Emergency SF2-less Safety Net (NEVER silently drops to bare sine)
+    // -------------------------------------------------------------------------
+    const bool useBassSafetyNet = !isDrumTrack
+        && (looksLikeBassHint(effectiveRole) || looksLikeBassHint(roleHint) || looksLikeBassHint(trimmedId));
+    const juce::String emergencyPreset = isDrumTrack
+        ? juce::String("studio:gm_808_drum_kit")
+        : (useBassSafetyNet
+            ? juce::String("analog:moog_sub_bass")
+            : juce::String("analog:lofi_warm_keys"));
+
+    if (track->loadApolloAnalogPreset(emergencyPreset))
+    {
+        DBG("AudioEngine::loadTrackInstrument - Tier 4 emergency fallback for track "
+            << trackIndex << " (" << trimmedId << " -> " << emergencyPreset << ")");
+        return true;
+    }
+
     return false;
+}
+
+juce::String AudioEngine::getTrackInstrumentId(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return {};
+    return tracks[(size_t)trackIndex]->getInstrumentId();
+}
+
+bool AudioEngine::isTrackUsingApolloAnalog(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return false;
+    return tracks[(size_t)trackIndex]->isUsingApolloAnalog();
+}
+
+bool AudioEngine::isTrackUsingSF2(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return false;
+    return tracks[(size_t)trackIndex]->isUsingSF2();
+}
+
+bool AudioEngine::isTrackUsingSFZ(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return false;
+    return tracks[(size_t)trackIndex]->isUsingSFZ();
+}
+
+bool AudioEngine::isTrackUsingExpansionSampler(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return false;
+    return tracks[(size_t)trackIndex]->isUsingExpansionSampler();
+}
+
+bool AudioEngine::isTrackUsingDefaultSynth(int trackIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return false;
+    return tracks[(size_t)trackIndex]->isUsingDefaultSynth();
 }
 
 bool AudioEngine::loadTrackHostedInstrument(int trackIndex,
@@ -6647,17 +7195,8 @@ void AudioEngine::applyDefaultGmPresetsForLoadedMidi(bool waitForLoad, bool only
 
 bool AudioEngine::restoreTrackGmInstrument(int trackIndex, int explicitProgram, int explicitBank)
 {
-    // Explicitly clear any stale MPC Sample Track, Hosted Plugin, Apollo Analog, SFZ, or single-sample state FIRST
-    if (auto* track = getTrack(trackIndex))
-    {
-        track->setMpcSampleTrack(false);
-        track->unloadHostedInstrument();
-        track->resetToDefaultSynth();
-    }
-    else
-    {
+    if (getTrack(trackIndex) == nullptr)
         return false;
-    }
 
     if (!ensureDefaultGmSoundFontLoaded())
         return false;
@@ -6693,6 +7232,97 @@ void AudioEngine::setTrackDefaultSynthParam(int trackIndex, DefaultSynthParam pa
 {
     if (auto* track = getTrack(trackIndex))
         track->setDefaultSynthParam(param, value);
+}
+
+bool AudioEngine::setTrackSynthMacro(int trackIndex, int macroIndex, float value01)
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+            return track->setSynthMacro(macroIndex, value01);
+    }
+    if (auto* track = getTrack(trackIndex))
+        return track->setSynthMacro(macroIndex, value01);
+    return false;
+}
+
+bool AudioEngine::setTrackSynthMacro(int trackIndex, const juce::String& name, float value01)
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+            return track->setSynthMacro(name, value01);
+    }
+    if (auto* track = getTrack(trackIndex))
+        return track->setSynthMacro(name, value01);
+    return false;
+}
+
+float AudioEngine::getTrackSynthMacro(int trackIndex, int macroIndex) const
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+            return track->getSynthMacro(macroIndex);
+    }
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) || tracks[static_cast<size_t>(trackIndex)] == nullptr)
+        return 0.5f;
+    return tracks[static_cast<size_t>(trackIndex)]->getSynthMacro(macroIndex);
+}
+
+float AudioEngine::getTrackSynthMacro(int trackIndex, const juce::String& name) const
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+            return track->getSynthMacro(name);
+    }
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) || tracks[static_cast<size_t>(trackIndex)] == nullptr)
+        return 0.5f;
+    return tracks[static_cast<size_t>(trackIndex)]->getSynthMacro(name);
+}
+
+SynthMacroParams AudioEngine::getTrackSynthMacros(int trackIndex) const
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+            return track->getSynthMacros();
+    }
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) || tracks[static_cast<size_t>(trackIndex)] == nullptr)
+        return {};
+    return tracks[static_cast<size_t>(trackIndex)]->getSynthMacros();
+}
+
+void AudioEngine::setTrackSynthMacros(int trackIndex, const SynthMacroParams& params)
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+        {
+            track->setSynthMacros(params);
+            return;
+        }
+    }
+    if (auto* track = getTrack(trackIndex))
+        track->setSynthMacros(params);
+}
+
+void AudioEngine::resetTrackSynthMacrosToPreset(int trackIndex)
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+        {
+            track->resetSynthMacrosToPreset();
+            return;
+        }
+    }
+    if (auto* track = getTrack(trackIndex))
+        track->resetSynthMacrosToPreset();
 }
 
 void AudioEngine::setTrackMpcSampleOnly(int trackIndex, bool enabled)

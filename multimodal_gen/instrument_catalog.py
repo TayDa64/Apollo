@@ -352,6 +352,280 @@ def get_apollo_analog_presets() -> List[CatalogItem]:
 
 
 # ---------------------------------------------------------------------------
+# Built-In 16 Apollo Studio Synth Presets & Engine / Macro Metadata (Slice 10D-2)
+# ---------------------------------------------------------------------------
+
+APOLLO_SYNTH_MACRO_KEYS: Tuple[str, ...] = (
+    "tone",
+    "resonance",
+    "drive",
+    "attack",
+    "release",
+    "glide",
+    "breath",
+    "space",
+)
+
+_APOLLO_PRESET_ENGINE_MAP: Dict[str, str] = {
+    # 8 Apollo Analog presets (Virtual Analog)
+    "analog:gfunk_whine_lead": "virtual_analog",
+    "analog:moog_sub_bass": "virtual_analog",
+    "analog:warm_analog_pad": "virtual_analog",
+    "analog:poly_synth_brass": "virtual_analog",
+    "analog:talkbox_lead": "virtual_analog",
+    "analog:classic_saw_lead": "virtual_analog",
+    "analog:funk_clav_synth": "virtual_analog",
+    "analog:lofi_warm_keys": "virtual_analog",
+    # 16 Apollo Studio presets across VA, FM, Pluck, Drums, Ensemble engines
+    "studio:808_sub_glide": "virtual_analog",
+    "studio:rhodes_mk1": "fm_electric_piano",
+    "studio:wurlitzer_200a": "fm_electric_piano",
+    "studio:clavinet_d6": "fm_electric_piano",
+    "studio:fm_solid_bass": "fm_electric_piano",
+    "studio:crystal_dx_bell": "fm_electric_piano",
+    "studio:acoustic_guitar": "waveguide_pluck",
+    "studio:upright_acoustic_bass": "waveguide_pluck",
+    "studio:ethiopian_krar": "waveguide_pluck",
+    "studio:concert_harp": "waveguide_pluck",
+    "studio:gm_808_drum_kit": "physical_drum_kit",
+    "studio:gm_acoustic_drum_kit": "physical_drum_kit",
+    "studio:warm_string_ensemble": "formant_ensemble",
+    "studio:section_brass_horns": "formant_ensemble",
+    "studio:vocal_choir_pad": "formant_ensemble",
+    "studio:airy_flute_washint": "formant_ensemble",
+}
+
+
+def _get_synth_engine_for_item(item: CatalogItem) -> str:
+    """Return the canonical DSP engine slug for an Apollo built-in synth preset."""
+    mapped = _APOLLO_PRESET_ENGINE_MAP.get(item.id)
+    if mapped is not None:
+        return mapped
+    if item.source_type == "apollo_analog" or item.id.startswith("analog:"):
+        return "virtual_analog"
+    return "apollo_studio"
+
+
+def get_apollo_studio_presets() -> List[CatalogItem]:
+    """Return fresh instances of the 16 built-in Apollo Studio multi-engine presets."""
+    return [
+        CatalogItem(
+            id="studio:808_sub_glide",
+            display_name="808 Glide Sub Bass",
+            family="Bass",
+            canonical_role="808_bass",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["trap", "trap_soul", "drill", "rnb", "808", "sub", "glide", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:rhodes_mk1",
+            display_name="Suitcase Rhodes MkI",
+            family="Keys",
+            canonical_role="rhodes",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["rnb", "neo_soul", "lofi", "jazz", "ethio_jazz", "rhodes", "fm", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:wurlitzer_200a",
+            display_name="Wurlitzer 200A EP",
+            family="Keys",
+            canonical_role="wurlitzer",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["neo_soul", "classic_rock", "rnb", "lofi", "wurlitzer", "fm", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:clavinet_d6",
+            display_name="Funk Clavinet D6",
+            family="Keys",
+            canonical_role="clavinet",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["g_funk", "funk", "boom_bap", "clavinet", "fm", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:fm_solid_bass",
+            display_name="FM Solid Bass",
+            family="Bass",
+            canonical_role="synth_bass",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["house", "rnb", "g_funk", "ethio_jazz", "fm", "bass", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:crystal_dx_bell",
+            display_name="Crystal FM Bells",
+            family="Keys",
+            canonical_role="keys",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["trap_soul", "rnb", "ambient", "lofi", "bell", "fm", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:acoustic_guitar",
+            display_name="Acoustic & Pluck Guitar",
+            family="Guitar",
+            canonical_role="guitar",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["lofi", "rnb", "trap_soul", "rock", "indie_rock", "acoustic", "pluck", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:upright_acoustic_bass",
+            display_name="Upright Acoustic Bass",
+            family="Bass",
+            canonical_role="acoustic_bass",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["jazz", "boom_bap", "lofi", "ethio_jazz", "acoustic", "upright", "pluck", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:ethiopian_krar",
+            display_name="Ethiopian Krar (Lyre)",
+            family="Guitar",
+            canonical_role="guitar",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["krar", "ethiopian", "ethio_jazz", "ethiopian_traditional", "eskista", "pluck", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:concert_harp",
+            display_name="Concert Harp",
+            family="Strings",
+            canonical_role="strings",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["harp", "cinematic", "classical", "ambient", "trap_soul", "pluck", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:gm_808_drum_kit",
+            display_name="Apollo 808/909 Drum Kit",
+            family="Drums",
+            canonical_role="drum_kit",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["trap", "trap_soul", "g_funk", "house", "rnb", "808", "909", "kit", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:gm_acoustic_drum_kit",
+            display_name="Apollo Studio Acoustic Kit",
+            family="Drums",
+            canonical_role="drum_kit",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["boom_bap", "rock", "jazz", "lofi", "ethiopian", "ethio_jazz", "acoustic", "kit", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:warm_string_ensemble",
+            display_name="Warm String Ensemble",
+            family="Strings",
+            canonical_role="strings",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["cinematic", "classical", "rnb", "trap_soul", "ethiopian", "strings", "ensemble", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:section_brass_horns",
+            display_name="Section Brass Horns",
+            family="Brass",
+            canonical_role="brass_stabs",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["ethio_jazz", "boom_bap", "jazz", "cinematic", "g_funk", "brass", "ensemble", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:vocal_choir_pad",
+            display_name="Vocal & Choir Pad",
+            family="Pad",
+            canonical_role="warm_pad",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["vocal", "choir", "rnb", "trap_soul", "cinematic", "ambient", "ensemble", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+        CatalogItem(
+            id="studio:airy_flute_washint",
+            display_name="Airy Flute / Washint",
+            family="Lead",
+            canonical_role="synth_lead",
+            pack_name="Apollo Studio",
+            source_type="apollo_studio",
+            path="",
+            tags=["flute", "washint", "ethiopian", "ethio_jazz", "classical", "lofi", "ensemble", "studio"],
+            favorite=False,
+            pinned_role="",
+            user_edited=False,
+        ),
+    ]
+
+
+def get_all_built_in_synth_presets() -> List[CatalogItem]:
+    """Return all 24 built-in Apollo synth presets (8 analog + 16 studio)."""
+    return get_apollo_analog_presets() + get_apollo_studio_presets()
+
+
+# ---------------------------------------------------------------------------
 # Deterministic Breadcrumb & Metadata Classifier
 # ---------------------------------------------------------------------------
 
@@ -796,6 +1070,16 @@ def classify_asset(
         fam_roles = role_votes.get(best_family, {})
         if fam_roles:
             canonical_role = max(fam_roles.items(), key=lambda kv: kv[1])[0]
+            # For Keys, a specific sub-role (e.g. organ, rhodes, piano, clavinet, wurlitzer)
+            # in the breadcrumb/filename should beat the generic "keys" family bucket.
+            if best_family == "Keys" and canonical_role == "keys":
+                specific_keys_roles = {
+                    r: v for r, v in fam_roles.items() if r != "keys"
+                }
+                if specific_keys_roles:
+                    canonical_role = max(
+                        specific_keys_roles.items(), key=lambda kv: kv[1]
+                    )[0]
         else:
             canonical_role = _DEFAULT_ROLE_FOR_FAMILY.get(best_family, "unknown")
 
@@ -1068,9 +1352,372 @@ def classify_vst3_plugin(
     )
 
 
+_ALWAYS_PLAYABLE_SOURCE_TYPES: Set[str] = {
+    "apollo_analog",
+    "apollo_studio",
+    "vst3",
+}
+
+_XPM_AUDIO_FALLBACK_EXTENSIONS: Tuple[str, ...] = (".wav", ".aif", ".aiff", ".flac")
+
+# Matches SFZ `default_path=` and `sample=` opcodes while allowing spaces inside filenames
+_SFZ_PATH_OPCODE_RE = re.compile(
+    r"(?:^|[\s>])(default_path|sample)\s*=\s*(.+?)(?=(?:\s+[a-zA-Z_][a-zA-Z0-9_]*\s*=|\s*<|$))",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _extract_xpm_layer_sample_refs(xpm_path: Path) -> List[str]:
+    """Extract non-empty ``<SampleFile>`` / ``<SampleName>`` texts inside ``<Layer>`` elements."""
+    refs: List[str] = []
+    parsed_ok = False
+    try:
+        tree = ET.parse(xpm_path)
+        root = tree.getroot()
+        parsed_ok = True
+        for elem in root.iter():
+            tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+            if tag.lower() != "layer":
+                continue
+            for child in elem.iter():
+                if child is elem:
+                    continue
+                ctag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+                if ctag.lower() in {"samplefile", "samplename"}:
+                    txt = (child.text or "").strip()
+                    if txt:
+                        refs.append(txt)
+    except Exception:
+        parsed_ok = False
+
+    if not parsed_ok:
+        try:
+            raw_text = xpm_path.read_text(encoding="utf-8", errors="ignore")
+            for layer_match in re.finditer(
+                r"<Layer\b[^>]*>(.*?)</Layer>", raw_text, re.IGNORECASE | re.DOTALL
+            ):
+                block = layer_match.group(1)
+                for tag_match in re.finditer(
+                    r"<(?:SampleFile|SampleName)\b[^>]*>(.*?)</(?:SampleFile|SampleName)>",
+                    block,
+                    re.IGNORECASE | re.DOTALL,
+                ):
+                    txt = tag_match.group(1).strip()
+                    if txt:
+                        refs.append(txt)
+        except OSError:
+            return []
+    return refs
+
+
+def _xpm_ref_exists_fast(xpm_dir: Path, search_dirs: Sequence[Path], ref: str) -> bool:
+    """Check XPM parent dir and ``Samples/`` subfolder for a single sample reference."""
+    ref_norm = ref.replace("\\", "/").strip()
+    if not ref_norm:
+        return False
+    ref_path = Path(ref_norm)
+    base_name = ref_path.name
+    if not base_name:
+        return False
+
+    has_audio_ext = ref_path.suffix.lower() in AUDIO_EXTENSIONS
+    if has_audio_ext:
+        if ref_path.is_absolute() and ref_path.is_file():
+            return True
+        rel_candidates = [ref_norm] if not ref_path.is_absolute() else []
+        name_candidates = [base_name]
+    else:
+        if ref_path.is_absolute():
+            for ext in _XPM_AUDIO_FALLBACK_EXTENSIONS:
+                if Path(f"{ref_norm}{ext}").is_file():
+                    return True
+        rel_candidates = (
+            [f"{ref_norm}{ext}" for ext in _XPM_AUDIO_FALLBACK_EXTENSIONS]
+            if not ref_path.is_absolute()
+            else []
+        )
+        name_candidates = [f"{base_name}{ext}" for ext in _XPM_AUDIO_FALLBACK_EXTENSIONS]
+
+    for rel_cand in rel_candidates:
+        if (xpm_dir / rel_cand).is_file():
+            return True
+        for sdir in search_dirs[1:]:
+            if (sdir / rel_cand).is_file():
+                return True
+
+    for name_cand in name_candidates:
+        for sdir in search_dirs:
+            if (sdir / name_cand).is_file():
+                return True
+
+    return False
+
+
+def _is_xpm_playable(xpm_path: Path) -> bool:
+    """Return ``True`` if an XPM file has ``>= 1`` ``<Layer>`` referencing an existing audio file."""
+    if not xpm_path.is_file():
+        return False
+    refs = _extract_xpm_layer_sample_refs(xpm_path)
+    if not refs:
+        return False
+
+    xpm_dir = xpm_path.parent
+    search_dirs: List[Path] = [xpm_dir]
+    for sub in ("Samples", "samples"):
+        sub_dir = xpm_dir / sub
+        if sub_dir.is_dir() and sub_dir not in search_dirs:
+            search_dirs.append(sub_dir)
+
+    # Fast path: direct parent dir and Samples/ subfolder
+    for ref in refs:
+        if _xpm_ref_exists_fast(xpm_dir, search_dirs, ref):
+            return True
+
+    # Recursive fallback under XPM parent directory (walked at most once)
+    audio_names_lower: Set[str] = set()
+    audio_stems_lower: Set[str] = set()
+    for dirpath_str, dirnames, filenames in os.walk(xpm_dir, topdown=True):
+        dirnames[:] = [d for d in dirnames if not _is_skipped_dir(d)]
+        for fname in filenames:
+            if fname.startswith("."):
+                continue
+            dot = fname.rfind(".")
+            if dot != -1 and fname[dot:].lower() in AUDIO_EXTENSIONS:
+                audio_names_lower.add(fname.lower())
+                audio_stems_lower.add(fname[:dot].lower())
+
+    if not audio_names_lower:
+        return False
+
+    for ref in refs:
+        ref_norm = ref.replace("\\", "/").strip()
+        base = Path(ref_norm).name
+        if not base:
+            continue
+        base_low = base.lower()
+        if Path(base).suffix.lower() in AUDIO_EXTENSIONS:
+            if base_low in audio_names_lower:
+                return True
+        else:
+            if base_low in audio_stems_lower:
+                return True
+            for ext in _XPM_AUDIO_FALLBACK_EXTENSIONS:
+                if (base_low + ext) in audio_names_lower:
+                    return True
+
+    return False
+
+
+def _is_sfz_playable(sfz_path: Path) -> bool:
+    """Return ``True`` if an SFZ file has ``>= 1`` ``sample=`` resolving to an existing audio file."""
+    if not sfz_path.is_file():
+        return False
+    try:
+        raw_text = sfz_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+    cleaned = "\n".join(line.split("//", 1)[0] for line in raw_text.splitlines())
+    sfz_dir = sfz_path.parent
+    default_path = ""
+
+    for match in _SFZ_PATH_OPCODE_RE.finditer(cleaned):
+        opcode = match.group(1).lower()
+        val = match.group(2).strip().strip('"').strip("'").strip()
+        val_norm = val.replace("\\", "/")
+        if opcode == "default_path":
+            default_path = val_norm
+            continue
+
+        if not val_norm or val_norm.startswith("*"):
+            continue
+
+        sample_path = Path(val_norm)
+        if sample_path.is_absolute():
+            if sample_path.is_file() and sample_path.suffix.lower() in AUDIO_EXTENSIONS:
+                return True
+            continue
+
+        if default_path:
+            dp_path = Path(default_path)
+            cand = (
+                dp_path / val_norm
+                if dp_path.is_absolute()
+                else sfz_dir / default_path.lstrip("/") / val_norm
+            )
+        else:
+            cand = sfz_dir / val_norm
+
+        if cand.is_file() and cand.suffix.lower() in AUDIO_EXTENSIONS:
+            return True
+
+    return False
+
+
+def _is_folder_playable(folder_path: Path) -> bool:
+    """Return ``True`` if ``folder_path`` is an existing directory with ``>= 1`` audio file."""
+    if not folder_path.is_dir():
+        return False
+    for _dirpath, dirnames, filenames in os.walk(folder_path, topdown=True):
+        dirnames[:] = [d for d in dirnames if not _is_skipped_dir(d)]
+        for fname in filenames:
+            if fname.startswith("."):
+                continue
+            dot = fname.rfind(".")
+            if dot != -1 and fname[dot:].lower() in AUDIO_EXTENSIONS:
+                return True
+    return False
+
+
+def is_item_playable(item: CatalogItem) -> bool:
+    """Return ``True`` if ``item`` can be loaded and played with non-empty audio.
+
+    - ``apollo_analog``, ``apollo_studio``, ``vst3`` -> ``True``.
+    - ``xpm`` -> file exists and XML contains ``>= 1`` ``<Layer>`` with non-empty
+      ``<SampleFile>`` or ``<SampleName>`` resolving to an existing audio file on disk.
+    - ``sfz`` -> file exists and contains ``>= 1`` ``sample=`` opcode resolving to
+      an existing audio file relative to SFZ parent dir (respecting ``default_path=``).
+    - ``sf2``, ``audio`` -> file exists on disk.
+    - ``multisample_folder`` -> directory exists on disk and contains ``>= 1`` audio file.
+    """
+    src = (item.source_type or "").strip().lower()
+    if src in _ALWAYS_PLAYABLE_SOURCE_TYPES:
+        return True
+
+    raw_path = (item.path or "").strip()
+    if not raw_path:
+        return False
+
+    asset_path = Path(raw_path)
+    if src == "xpm":
+        return _is_xpm_playable(asset_path)
+    if src == "sfz":
+        return _is_sfz_playable(asset_path)
+    if src in {"sf2", "audio"}:
+        return asset_path.is_file()
+    if src == "multisample_folder":
+        return _is_folder_playable(asset_path)
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Role Normalization & Default Routing Helpers
 # ---------------------------------------------------------------------------
+
+_SPECIFIC_SUB_ROLES: Set[str] = {
+    "rhodes",
+    "wurlitzer",
+    "clavinet",
+    "piano",
+    "organ",
+    "strings",
+    "brass",
+    "guitar",
+}
+
+# Ordered from most specific to least specific so compound labels like
+# "Rhodes Electric Piano" resolve to "rhodes" rather than generic "piano".
+_SUB_ROLE_TOKEN_GROUPS: Tuple[Tuple[str, Set[str]], ...] = (
+    ("rhodes", {"rhodes", "rhds", "rhode", "epiano", "ep", "tine", "suitcase"}),
+    ("wurlitzer", {"wurlitzer", "wurli", "wurly", "wurl"}),
+    ("clavinet", {"clavinet", "clav", "clv"}),
+    ("organ", {"organ", "organs", "org", "hammond", "b3"}),
+    ("piano", {"piano", "pianos", "pno", "grand"}),
+    (
+        "strings",
+        {
+            "strings",
+            "string",
+            "str",
+            "strs",
+            "strg",
+            "violin",
+            "violins",
+            "viola",
+            "cello",
+            "orchestra",
+            "orch",
+            "pizz",
+            "pizzicato",
+            "spiccato",
+        },
+    ),
+    (
+        "brass",
+        {
+            "brass",
+            "brs",
+            "brss",
+            "synthbrass",
+            "horn",
+            "horns",
+            "hrn",
+            "trumpet",
+            "tpt",
+            "sax",
+            "saxophone",
+            "trombone",
+            "trb",
+            "fanfare",
+        },
+    ),
+    (
+        "guitar",
+        {
+            "guitar",
+            "guitars",
+            "gtr",
+            "gtrs",
+            "gt",
+            "strat",
+            "tele",
+            "lespaul",
+            "nylon",
+            "funkgtr",
+        },
+    ),
+)
+
+
+def _infer_specific_sub_role(*values: str) -> str:
+    """Infer a specific musical sub-role (e.g. ``rhodes``, ``organ``, ``piano``) or ``""``."""
+    for raw in values:
+        norm = _normalize_role_token(raw)
+        if not norm:
+            continue
+        if norm in _SPECIFIC_SUB_ROLES:
+            return norm
+        if norm in {"brass_stabs", "synth_brass"}:
+            return "brass"
+        if norm in {"electric_piano", "e_piano", "epiano"}:
+            return "rhodes"
+        tokens = set(_tokenize_segment(raw))
+        if "electric" in tokens and "piano" in tokens and not (
+            tokens & {"wurlitzer", "wurli", "wurly", "wurl", "clavinet", "clav"}
+        ):
+            return "rhodes"
+        for sub_role, tok_set in _SUB_ROLE_TOKEN_GROUPS:
+            if tokens & tok_set:
+                return sub_role
+    return ""
+
+
+def _has_sub_role_conflict(
+    target_sub_role: str,
+    item_canonical_role: str,
+    item_display_name: str = "",
+    *,
+    user_edited: bool = False,
+) -> bool:
+    """Return ``True`` when an unpinned item's sub-role conflicts with ``target_sub_role``."""
+    if not target_sub_role or target_sub_role not in _SPECIFIC_SUB_ROLES:
+        return False
+    item_sub_role = _infer_specific_sub_role(item_canonical_role)
+    if not item_sub_role and not user_edited and item_display_name:
+        item_sub_role = _infer_specific_sub_role(item_display_name)
+    if not item_sub_role:
+        return False
+    return item_sub_role != target_sub_role
 
 _ANALOG_PREFERRED_ROLES: Set[str] = {
     "lead",
@@ -1567,6 +2214,18 @@ class InstrumentCatalog:
             for p in missing:
                 self._items_by_id[p.id] = p
 
+    def seed_apollo_studio_presets(self, *, save: bool = False) -> int:
+        """Opt-in helper to register all 16 Apollo Studio built-in presets in this catalog."""
+        added = 0
+        for preset in get_apollo_studio_presets():
+            if preset.id not in self._items_by_id:
+                self._apply_override_to_item(preset)
+                self._add_or_replace_item(preset)
+                added += 1
+        if added > 0 and save:
+            self.save()
+        return added
+
     def _apply_override_to_item(self, item: CatalogItem) -> None:
         ov = self._user_overrides.get(item.id)
         if not ov:
@@ -1784,7 +2443,7 @@ class InstrumentCatalog:
         root_prefix = root_key + "/"
         kept: List[CatalogItem] = []
         for item in self._items:
-            if item.source_type in {"apollo_analog", "vst3"} or not item.path:
+            if item.source_type in {"apollo_analog", "apollo_studio", "vst3"} or not item.path:
                 kept.append(item)
                 continue
             item_key = _path_key(item.path)
@@ -2002,6 +2661,9 @@ class InstrumentCatalog:
                 if fam_low == "analog":
                     if item.source_type != "apollo_analog":
                         continue
+                elif fam_low == "studio":
+                    if item.source_type != "apollo_studio":
+                        continue
                 elif fam_low == "vst3":
                     if item.source_type != "vst3":
                         continue
@@ -2048,13 +2710,19 @@ class InstrumentCatalog:
         lim = max(1, int(limit)) if limit else len(scored)
         return [t[2] for t in scored[:lim]]
 
-    # -- Role-Aware Default Routing -----------------------------------------
+    # -- Playability & Role-Aware Default Routing ---------------------------
+
+    @staticmethod
+    def is_item_playable(item: CatalogItem) -> bool:
+        """Return ``True`` if ``item`` can be loaded and played with non-empty audio."""
+        return is_item_playable(item)
 
     def resolve_default_for_role(
         self,
         role: str,
         genre: str = "",
         track_name: str = "",
+        require_playable: bool = False,
     ) -> Optional[CatalogItem]:
         """Resolve the default instrument for a track role using studio priority rules.
 
@@ -2063,10 +2731,15 @@ class InstrumentCatalog:
           - Synth Lead / Synth Bass / Pad / Synth Brass -> curated ``Apollo Analog`` preset.
           - Drums / Keys (and other acoustic/kit roles) -> indexed Expansion/SFZ if present.
         Priority 3: ``None`` (caller falls back to GM SF2).
+
+        When ``require_playable=True``, any candidate failing ``is_item_playable(item)``
+        is skipped. Unpinned expansions whose ``canonical_role`` conflicts with a
+        specific requested sub-role (e.g. ``organ`` vs ``rhodes``) are never auto-picked.
         """
         role_norm = _normalize_role_token(role)
         track_norm = _normalize_role_token(track_name)
         target_family = _infer_family_for_role(role, track_name)
+        target_sub_role = _infer_specific_sub_role(role, track_name)
         genre_tokens = _normalize_genre_tokens(genre)
         track_tokens = set(_tokenize_segment(track_name)) | set(_tokenize_segment(role))
 
@@ -2075,6 +2748,8 @@ class InstrumentCatalog:
         for item in self._items:
             pin_norm = _normalize_role_token(item.pinned_role)
             if not pin_norm:
+                continue
+            if require_playable and not is_item_playable(item):
                 continue
             pin_family = _infer_family_for_role(item.pinned_role)
             match_score = 0.0
@@ -2127,6 +2802,8 @@ class InstrumentCatalog:
             for item in self._items:
                 if item.source_type != "apollo_analog":
                     continue
+                if require_playable and not is_item_playable(item):
+                    continue
                 if target_family != "Unknown" and item.family != target_family:
                     continue
                 score = 10.0
@@ -2166,9 +2843,22 @@ class InstrumentCatalog:
         for item in self._items:
             if item.source_type == "apollo_analog":
                 continue
+            if require_playable and not is_item_playable(item):
+                continue
+            if _has_sub_role_conflict(
+                target_sub_role,
+                item.canonical_role,
+                item.display_name,
+                user_edited=item.user_edited,
+            ):
+                continue
             item_role_norm = _normalize_role_token(item.canonical_role)
+            item_sub_role = _infer_specific_sub_role(item.canonical_role)
             family_matches = target_family != "Unknown" and item.family == target_family
-            role_matches = bool(role_norm and item_role_norm == role_norm)
+            role_matches = bool(
+                (role_norm and item_role_norm == role_norm)
+                or (target_sub_role and item_sub_role == target_sub_role)
+            )
             if not family_matches and not role_matches:
                 continue
 
@@ -2218,6 +2908,7 @@ class InstrumentCatalog:
         text_parts: List[str] = []
         source_rank_bonus: Dict[str, float] = {
             "apollo_analog": 4.5,
+            "apollo_studio": 4.4,
             "vst3": 4.0,
             "xpm": 3.0,
             "sfz": 2.8,
@@ -2247,8 +2938,9 @@ class InstrumentCatalog:
                 return (-sc, it.display_name.lower())
 
             ranked = sorted(fam_items, key=_rank)[:limit]
-            families_out[fam] = [
-                {
+            ranked_entries: List[Dict[str, Any]] = []
+            for it in ranked:
+                entry: Dict[str, Any] = {
                     "id": it.id,
                     "display_name": it.display_name,
                     "canonical_role": it.canonical_role,
@@ -2257,8 +2949,11 @@ class InstrumentCatalog:
                     "favorite": it.favorite,
                     "pinned_role": it.pinned_role,
                 }
-                for it in ranked
-            ]
+                if it.source_type in {"apollo_analog", "apollo_studio"}:
+                    entry["engine"] = _get_synth_engine_for_item(it)
+                    entry["macro_keys"] = list(APOLLO_SYNTH_MACRO_KEYS)
+                ranked_entries.append(entry)
+            families_out[fam] = ranked_entries
             names_preview = ", ".join(
                 f"{it.display_name} [{it.source_type}]" for it in ranked
             )

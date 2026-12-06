@@ -107,6 +107,12 @@ public:
     /** Returns the 8 built-in Apollo Analog factory presets. */
     static std::vector<CatalogItem> getBuiltInAnalogPresets();
 
+    /** Returns the 16 built-in Apollo Studio multi-engine presets (sourceType="apollo_studio"). */
+    static std::vector<CatalogItem> getBuiltInStudioPresets();
+
+    /** Finds a built-in Apollo Studio preset by exact ID (case-insensitive), or nullptr if not found. */
+    static const CatalogItem* findBuiltInStudioPresetById(const juce::String& id);
+
     /** Returns canonical family names in UI display order. */
     static juce::StringArray getCanonicalFamilies();
 
@@ -182,7 +188,7 @@ public:
     // Query & Role-Aware Default Routing
     //==========================================================================
 
-    /** Searches items by query text and optional family filter ("", "All", "Analog", "VST3", or family). */
+    /** Searches items by query text and optional family filter ("", "All", "Analog", "Studio", "VST3", or family). */
     std::vector<CatalogItem> search(const juce::String& query,
                                     const juce::String& familyFilter = {}) const;
 
@@ -196,14 +202,28 @@ public:
     const CatalogItem* findById(const juce::String& id) const;
 
     /**
+        Returns true when the catalog item is playable on disk right now:
+        - apollo_analog / apollo_studio / vst3: always true
+        - xpm: file exists and XML has >= 1 active <Layer> whose <SampleFile>
+          or <SampleName> resolves to an existing audio file (checking XPM dir,
+          Samples/ subfolder, or parent dir)
+        - sfz: file exists and has >= 1 sample= opcode resolving to an existing
+          audio file relative to the SFZ dir (honoring default_path=)
+        - sf2 / audio / multisample_folder: path exists on disk and is non-empty
+    */
+    static bool isItemPlayable(const CatalogItem& item);
+
+    /**
         Resolves the best default instrument ID for a track role/name and optional genre:
         Priority 1: User-pinned item matching role/family
         Priority 2: Curated Apollo Analog preset for Synth Lead / Synth Bass / Pad / Synth Brass,
-                    or indexed Expansion/SFZ for Drums / Keys
+                    or indexed Expansion/SFZ for Drums / Keys (with strict sub-role conflict guard)
         Priority 3: Empty string (caller falls back to GM SF2)
+        When requirePlayable is true, candidates where !isItemPlayable(item) are skipped.
     */
     juce::String resolveDefaultForRole(const juce::String& roleOrTrackName,
-                                       const juce::String& genre = {}) const;
+                                       const juce::String& genre = {},
+                                       bool requirePlayable = false) const;
 
     //==========================================================================
     // Read-Only Accessors

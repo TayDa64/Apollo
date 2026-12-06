@@ -235,6 +235,7 @@ public:
         virtual void arrangementTrackLoadSFZRequested(int trackIndex) {}
         virtual void arrangementTrackOpenFxChainRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void arrangementTrackOpenPluginEditorRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
+        virtual void arrangementTrackOpenSynthInspectorRequested(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void arrangementTrackTakePillClicked(int trackIndex, int oneBasedTakeNumber)
         {
             juce::ignoreUnused(trackIndex, oneBasedTakeNumber);
@@ -299,6 +300,7 @@ public:
     void refreshTrackTakeBadges();
     std::function<void(int trackIndex, int oneBasedTakeNumber)> onTrackTakePillClicked;
     std::function<void(int trackIndex)> onTrackOpenPluginEditorRequested;
+    std::function<void(int trackIndex)> onTrackOpenSynthInspectorRequested;
 
     void setHighlightedSections(const juce::StringArray& sectionNames,
                                 const std::vector<std::pair<int, int>>& barRanges,
@@ -386,6 +388,7 @@ public:
     void trackImportAudioRequested(int trackIndex) override;
     void trackOpenFxChainRequested(int trackIndex) override;
     void trackOpenPluginEditorRequested(int trackIndex) override;
+    void trackOpenSynthInspectorRequested(int trackIndex) override;
     void trackTakePillClicked(int trackIndex, int oneBasedTakeNumber) override;
     
     // ValueTree::Listener

@@ -79,6 +79,15 @@ public:
     {
         juce::ignoreUnused(channel, controllerNumber, controllerValue, sampleOffset);
     }
+
+    /** Called when a channel pressure or poly aftertouch event occurs during playback.
+        @param channel      0-based track index (derived from MIDI channel - 1)
+        @param pressure01   Normalized pressure (0.0-1.0)
+        @param sampleOffset Sample offset within the current audio block */
+    virtual void midiAftertouch(int channel, float pressure01, int sampleOffset = 0)
+    {
+        juce::ignoreUnused(channel, pressure01, sampleOffset);
+    }
 };
 
 //==============================================================================
