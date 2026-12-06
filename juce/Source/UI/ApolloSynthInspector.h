@@ -9,7 +9,7 @@
     Layout heights:
     - Expanded : 110 px (4 + 22 header + 4 gap + 72 knob row + 8 margin)
     - Collapsed:  26 px (header row only)
-    - PoppedOut:   0 px (floats in external DocumentWindow)
+    - PoppedOut:   0 px docked slot (floats in external DocumentWindow, 620 x 260 px with Dual Visualizer)
 
     Gesture / Undo contract:
     - onMacroLiveChanged      fires on every drag tick (lock-free audio atomic ONLY)
@@ -25,18 +25,23 @@
 
 #include <array>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace UI
 {
 
 //==============================================================================
-class ApolloSynthInspector : public juce::Component
+class ApolloSynthInspector : public juce::Component,
+                             private juce::Timer
 {
 public:
     static constexpr int kNumMacros = 8;
     static constexpr int kExpandedHeight = 110;
     static constexpr int kCollapsedHeight = 26;
+    static constexpr int kPopOutWidth = 620;
+    static constexpr int kPopOutHeight = 260;
+    static constexpr int kVisualizerMinHeight = 180;
     static constexpr int kNarrowPagingThresholdPx = 560;
 
     struct UserPresetEntry
@@ -68,7 +73,35 @@ public:
     void setPoppedOut(bool shouldPopOut);
     bool isPoppedOut() const noexcept { return poppedOut; }
 
+    /** Connect a lock-free per-track oscilloscope sample provider (returns true when active). */
+    void setScopeSampleProvider(std::function<bool(float*, int)> provider);
+
+    /** Connect a provider reporting whether Live Mix synth playback is currently active. */
+    void setLiveMixActiveProvider(std::function<bool()> provider);
+    bool isLiveMixActiveForScope() const;
+
+    /** Set optional AI-authored baseline macro values and source tag ("ai", "ai+user", etc.). */
+    void setAiBaselineMacros(const std::optional<std::array<float, 8>>& baseline,
+                             const juce::String& macroSource = {});
+
+    bool hasAiBaselineMacros() const noexcept { return aiBaselineMacros.has_value(); }
+    juce::String getMacroSourceBadgeText() const;
+
     int getPreferredHeight() const noexcept;
+
+    // Test & layout inspection getters
+    juce::Rectangle<int> getVisualizerBounds() const noexcept { return visualizerBounds; }
+    juce::Rectangle<int> getScopeBounds() const noexcept { return scopeBounds; }
+    bool isVisualizerVisible() const noexcept { return visualizerVisible; }
+    bool areAllMacroSlidersLaidOut() const noexcept;
+    bool isVisualizerTimerRunning() const noexcept { return isTimerRunning(); }
+    float getScopeDisplayGainForTest() const noexcept { return scopeDisplayGain; }
+    juce::String getScopeStatusPillText() const;
+    void clickPopOutButtonForTest()
+    {
+        if (popOutButton.isEnabled() && popOutButton.onClick)
+            popOutButton.onClick();
+    }
 
     //==========================================================================
     // State Inspection & User Presets (~/.apollo/synth_user_presets.json)
@@ -103,6 +136,7 @@ public:
     std::function<void(const juce::String& presetId)> onPresetSelected;
     std::function<void(bool shouldPopOut)> onPopOutToggled;
     std::function<void(bool isCollapsed)> onCollapseToggled;
+    std::function<void()> onSwitchToLiveMixRequested;
 
     /** Optional callback for applying a saved User Preset atomically.
         If unset, selecting a User Preset falls back to onPresetSelected(basePresetId)
@@ -118,8 +152,18 @@ public:
     void paint(juce::Graphics& g) override;
     void paintOverChildren(juce::Graphics& g) override;
     void resized() override;
+    void visibilityChanged() override;
+    void parentHierarchyChanged() override;
+    void mouseMove(const juce::MouseEvent& event) override;
+    void mouseUp(const juce::MouseEvent& event) override;
 
 private:
+    void timerCallback() override;
+    void updateVisualizerTimerState();
+    void refreshScopeSamples();
+    void paintOscilloscope(juce::Graphics& g, juce::Rectangle<int> area, juce::Colour accent) const;
+    void paintEnvFilterCurve(juce::Graphics& g, juce::Rectangle<int> area, juce::Colour accent) const;
+    bool hasDivergedFromAiBaseline() const noexcept;
     static juce::Colour getEngineAccentColour(mmg::SynthEngineType engine);
     static const char* getCanonicalMacroKey(int macroIndex);
     static juce::String getMacroDisplayLabel(mmg::SynthEngineType engine, int macroIndex);
@@ -143,21 +187,34 @@ private:
     std::array<float, kNumMacros> currentMacros { 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f };
     std::array<float, kNumMacros> defaultMacros { 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f };
     std::array<float, kNumMacros> savedAMacros  { 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f };
+    std::optional<std::array<float, kNumMacros>> aiBaselineMacros;
+    juce::String macroSourceTag;
     std::array<bool, kNumMacros> sliderDragging { false, false, false, false, false, false, false, false };
 
     bool macrosModified = false;
     bool compareModeB = false;
     bool collapsed = false;
     bool poppedOut = false;
+    bool visualizerVisible = false;
     bool isUpdatingControls = false;
     int activeKnobPage = 0; // 0 = knobs 1-4, 1 = knobs 5-8 (used only when width < 560)
+
+    std::function<bool(float*, int)> scopeSampleProvider;
+    std::function<bool()> liveMixActiveProvider;
+    std::array<float, mmg::ApolloAnalogSynth::kScopeBufferSize> scopeSamples {};
+    float scopeDisplayGain = 1.0f;
+    bool scopeWasSilent = true;
 
     std::vector<mmg::ApolloAnalogSynth::PresetInfo> builtInPresets;
     std::vector<UserPresetEntry> userPresets;
 
-    // Header controls
+    // Header & visualizer layout bounds
     juce::Rectangle<int> engineBadgeBounds;
+    juce::Rectangle<int> aiSourceBadgeBounds;
     juce::Rectangle<int> modifiedDotBounds;
+    juce::Rectangle<int> visualizerBounds;
+    juce::Rectangle<int> scopeBounds;
+    juce::Rectangle<int> envFilterBounds;
     juce::ComboBox presetCombo;
     juce::TextButton prevPresetButton { "<" };
     juce::TextButton nextPresetButton { ">" };

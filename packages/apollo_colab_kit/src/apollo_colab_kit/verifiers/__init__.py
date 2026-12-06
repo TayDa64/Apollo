@@ -80,6 +80,13 @@ from .midi_features import (
     note_name_to_pitch_class,
     score_triangular_band,
 )
+from .motif_verifier import (
+    MELODIC_REST_ROLES,
+    MIN_MELODIC_REST_RATIO,
+    ROLE_PITCH_RANGES,
+    resolve_motif_event_pitch,
+    verify_and_repair_motifs,
+)
 from .quality import (
     GENRE_QUALITY_PROFILES,
     INSTRUMENT_PITCH_RANGES,
@@ -189,6 +196,12 @@ __all__ = [
     "repair_violations",
     "is_forbidden",
     "get_mandatory_patterns",
+    # Motif verifier (Slice 11)
+    "ROLE_PITCH_RANGES",
+    "MIN_MELODIC_REST_RATIO",
+    "MELODIC_REST_ROLES",
+    "resolve_motif_event_pitch",
+    "verify_and_repair_motifs",
     # Quality validator
     "QualityLevel",
     "MetricCategory",

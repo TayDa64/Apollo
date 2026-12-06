@@ -438,6 +438,7 @@ private:
     void applyGeneratedInstrumentSamples(const GenerationResult& result);
     void applyGeneratedInstrumentPatchSubset(const GenerationResult& result);
     void applyCatalogRoleRoutingForMidiTracks(const juce::String& genreHint);
+    void applyAiSynthMacrosFromGenerationResult(const juce::String& synthMacrosJson);
     void syncInstrumentDropdownsFromCatalog();
     void syncCatalogImportToBackendAsync(const juce::File& folder, bool copyIntoLibrary);
     void syncVst3PluginsToCatalogAndUi(bool saveCatalog);

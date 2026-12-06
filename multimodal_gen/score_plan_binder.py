@@ -18,16 +18,24 @@ any protected monoliths or breaking the frozen ``ScorePlanV1`` JSON Schema:
 
 from __future__ import annotations
 
+import contextvars
 import math
 import random
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from mido import MetaMessage, MidiFile, MidiTrack
 
 from .arranger import Arrangement, SectionType
-from .articulation_translator import build_expressive_midi_track, translate_and_express
+from .articulation_translator import (
+    MIDIControlEvent,
+    build_expressive_midi_track,
+    classify_instrument_physics,
+    get_genre_articulation,
+    translate_and_express,
+)
 from .ethiopian_sot import (
     compose_ethio_bass,
     compose_ethio_drums,
@@ -1136,6 +1144,545 @@ def _compose_soft_drum_anchor(
     return kit, kebero
 
 
+# =============================================================================
+# SLICE 11: CUSTOM MOTIFS SIDECAR CONTEXTVAR & SECTION-AWARE REALIZATION
+# =============================================================================
+
+_ACTIVE_CUSTOM_MOTIFS: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "apollo_active_custom_motifs",
+    default=None,
+)
+
+_MOTIF_ROLE_BOUNDS: Dict[str, Tuple[int, int]] = {
+    "lead": (60, 86),
+    "bass": (28, 55),
+    "keys": (48, 79),
+    "pad": (48, 76),
+    "drums": (35, 81),
+}
+
+_MOTIF_MODE_SCALES: Dict[str, Tuple[int, ...]] = {
+    "major": (0, 2, 4, 5, 7, 9, 11),
+    "ionian": (0, 2, 4, 5, 7, 9, 11),
+    "minor": (0, 2, 3, 5, 7, 8, 10),
+    "aeolian": (0, 2, 3, 5, 7, 8, 10),
+    "natural_minor": (0, 2, 3, 5, 7, 8, 10),
+    "dorian": (0, 2, 3, 5, 7, 9, 10),
+    "phrygian": (0, 1, 3, 5, 7, 8, 10),
+    "lydian": (0, 2, 4, 6, 7, 9, 11),
+    "mixolydian": (0, 2, 4, 5, 7, 9, 10),
+    "locrian": (0, 1, 3, 5, 6, 8, 10),
+    "harmonic_minor": (0, 2, 3, 5, 7, 8, 11),
+    "melodic_minor": (0, 2, 3, 5, 7, 9, 11),
+    "pentatonic_minor": (0, 3, 5, 7, 10),
+    "pentatonic_major": (0, 2, 4, 7, 9),
+    "blues": (0, 3, 5, 6, 7, 10),
+}
+
+
+def _coerce_custom_motifs_payload(motifs: Optional[Any]) -> Optional[Dict[str, Any]]:
+    if motifs is None:
+        return None
+    if isinstance(motifs, dict):
+        return dict(motifs)
+    to_schema = getattr(motifs, "to_schema_dict", None)
+    if callable(to_schema):
+        res = to_schema()
+        if isinstance(res, dict):
+            return res
+    model_dump = getattr(motifs, "model_dump", None)
+    if callable(model_dump):
+        res = model_dump(mode="json", exclude_none=True)
+        if isinstance(res, dict):
+            return res
+    return None
+
+
+def set_active_custom_motifs(
+    motifs: Optional[Dict[str, Any]],
+) -> contextvars.Token[Optional[Dict[str, Any]]]:
+    """Bind an active ``custom_motifs_v1`` payload to the current execution context."""
+    return _ACTIVE_CUSTOM_MOTIFS.set(_coerce_custom_motifs_payload(motifs))
+
+
+def get_active_custom_motifs() -> Optional[Dict[str, Any]]:
+    """Return the active ``custom_motifs_v1`` payload for the current execution context."""
+    return _ACTIVE_CUSTOM_MOTIFS.get()
+
+
+@contextmanager
+def use_custom_motifs(motifs: Optional[Dict[str, Any]]) -> Iterator[Optional[Dict[str, Any]]]:
+    """Context manager scoping a ``custom_motifs_v1`` sidecar payload without touching monoliths."""
+    normalized = _coerce_custom_motifs_payload(motifs)
+    token = _ACTIVE_CUSTOM_MOTIFS.set(normalized)
+    try:
+        yield normalized
+    finally:
+        _ACTIVE_CUSTOM_MOTIFS.reset(token)
+
+
+def _prepare_verified_motifs_by_role(
+    raw_motifs: Optional[Dict[str, Any]],
+    ctx: ScorePlanExecutionContext,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Validate and smart-repair custom motifs against the ScorePlan's harmony & key."""
+    coerced = _coerce_custom_motifs_payload(raw_motifs)
+    if not coerced:
+        return {}, None
+
+    try:
+        from apollo_colab_kit.verifiers.motif_verifier import verify_and_repair_motifs
+
+        chord_symbols = [ctx.chord_for_bar(b).symbol for b in range(1, ctx.total_bars + 1)]
+        repaired, report = verify_and_repair_motifs(
+            coerced,
+            key=ctx.key,
+            mode=ctx.mode,
+            chord_symbols=chord_symbols,
+            genre=ctx.genre,
+        )
+        by_role: Dict[str, Any] = {}
+        for track_motif in repaired.motifs:
+            if track_motif.events and track_motif.source != "fallback":
+                by_role[track_motif.role] = track_motif
+        return by_role, report
+    except Exception:
+        return {}, None
+
+
+def _motif_fold_to_bounds(pitch: int, low: int, high: int) -> int:
+    p = int(pitch)
+    while p < low:
+        p += 12
+    while p > high:
+        p -= 12
+    return max(low, min(high, p))
+
+
+def _motif_scale_intervals(ctx: ScorePlanExecutionContext) -> Tuple[int, ...]:
+    if ctx.scale_intervals:
+        return tuple(int(iv) % 12 for iv in ctx.scale_intervals)
+    norm_mode = _norm_token(ctx.mode or "minor")
+    if norm_mode in _MOTIF_MODE_SCALES:
+        return _MOTIF_MODE_SCALES[norm_mode]
+    if "maj" in norm_mode:
+        return _MOTIF_MODE_SCALES["major"]
+    return _MOTIF_MODE_SCALES["minor"]
+
+
+def _motif_has_hard_clash(pitch_pc: int, chord_pcs: Sequence[int]) -> bool:
+    chord_set = {c % 12 for c in chord_pcs}
+    if (pitch_pc % 12) in chord_set:
+        return False
+    for c_pc in chord_set:
+        dist = min((pitch_pc - c_pc) % 12, (c_pc - pitch_pc) % 12)
+        if dist in (1, 6):
+            return True
+    return False
+
+
+def _motif_resolve_pitch_for_bar(
+    ev: Any,
+    *,
+    role: str,
+    spec: TrackSpec,
+    ctx: ScorePlanExecutionContext,
+    active_chord: ParsedChord,
+    scale_ivs: Tuple[int, ...],
+    beat_in_bar: float,
+    duration_beats: float,
+) -> int:
+    low, high = _MOTIF_ROLE_BOUNDS.get(role, (48, 79))
+    midi_note = getattr(ev, "midi_note", None)
+    scale_degree = getattr(ev, "scale_degree", None)
+    octave_offset = int(getattr(ev, "octave_offset", 0) or 0)
+
+    if role == "drums":
+        if midi_note is not None:
+            return max(35, min(81, int(midi_note)))
+        return max(35, min(81, 36 + int(scale_degree or 0)))
+
+    tonic_pc = _ROOT_TO_PC.get(ctx.key.strip(), _ROOT_TO_PC.get(ctx.key.strip()[:1].upper(), 0))
+
+    if midi_note is not None:
+        pitch = _motif_fold_to_bounds(int(midi_note) + octave_offset * 12, low, high)
+    else:
+        deg = int(scale_degree or 0)
+        n_scale = max(1, len(scale_ivs))
+        oct_shift, deg_idx = divmod(deg, n_scale)
+        if role == "bass":
+            base_oct = max(1, min(3, spec.octave if spec.octave is not None else 2))
+            if deg == 0:
+                raw_pitch = (base_oct + 1 + octave_offset) * 12 + active_chord.bass_pc
+            else:
+                raw_pitch = (base_oct + 1 + oct_shift + octave_offset) * 12 + active_chord.root_pc + scale_ivs[deg_idx]
+        else:
+            if role == "lead":
+                default_oct = 5 if tonic_pc <= 5 else 4
+                base_oct = max(3, min(5, spec.octave if spec.octave is not None else default_oct))
+            else:
+                base_oct = max(3, min(5, spec.octave if spec.octave is not None else 4))
+            raw_pitch = (base_oct + 1 + oct_shift + octave_offset) * 12 + tonic_pc + scale_ivs[deg_idx]
+        pitch = _motif_fold_to_bounds(raw_pitch, low, high)
+
+    # Guard against sustained strong-beat minor-2nd/tritone clashes against active bar chord
+    is_strong = abs(beat_in_bar - round(beat_in_bar)) < 1e-6
+    chord_pcs = active_chord.pitch_classes()
+    if is_strong and duration_beats > 0.5 + 1e-9 and _motif_has_hard_clash(pitch % 12, chord_pcs):
+        chord_set = {c % 12 for c in chord_pcs}
+        candidates = [p for p in range(low, high + 1) if (p % 12) in chord_set]
+        if candidates:
+            pitch = min(candidates, key=lambda p: (abs(p - pitch), p))
+
+    return pitch
+
+
+def _motif_apply_register_lift(
+    pitch: int,
+    *,
+    role: str,
+    target_lift: int,
+    scale_pcs: Sequence[int],
+) -> int:
+    """Lift pitch upward into higher register while staying safely inside role bounds."""
+    if role == "drums" or target_lift <= 0:
+        return pitch
+    low, high = _MOTIF_ROLE_BOUNDS.get(role, (48, 79))
+    for delta in (target_lift, 7, 5, 4, 3, 2):
+        if delta > target_lift:
+            continue
+        cand = pitch + delta
+        if low <= cand <= high:
+            # Prefer a scale-consistent pitch near cand if target_lift != 12
+            if delta == 12 or not scale_pcs or (cand % 12) in scale_pcs:
+                return cand
+            scale_near = [p for p in range(max(pitch + 1, cand - 2), min(high, cand + 2) + 1) if (p % 12) in scale_pcs]
+            if scale_near:
+                return min(scale_near, key=lambda p: abs(p - cand))
+            return cand
+    return min(high, max(low, pitch))
+
+
+def _select_section_motif_events(
+    sorted_events: Sequence[Any],
+    *,
+    eff_sec_type: str,
+    cycle_beats: float,
+) -> List[Any]:
+    """Select motif events with section-aware density & call-and-response phrasing."""
+    n = len(sorted_events)
+    if n <= 1:
+        return list(sorted_events)
+
+    if eff_sec_type in ("chorus", "drop", "solo", "bridge", "variation"):
+        return list(sorted_events)
+
+    if eff_sec_type == "verse":
+        # Call-and-response thinning: keep opening call phrase + extra breathing rest space
+        half_cut = cycle_beats * 0.52
+        call_events = [e for e in sorted_events if float(e.beat) < half_cut]
+        if 1 <= len(call_events) < n:
+            if len(call_events) <= int(math.ceil(n * 0.72)):
+                return call_events
+            # Trim weakest non-first event so Verse clearly breathes below Chorus
+            trimmed = list(call_events)
+            while len(trimmed) > max(1, int(math.floor(n * 0.65))):
+                drop_i = min(range(1, len(trimmed)), key=lambda i: (trimmed[i].velocity, -trimmed[i].beat))
+                trimmed.pop(drop_i)
+            return trimmed
+        # Fallback when all motif events sit in one half: keep alternating events
+        alt = [e for idx, e in enumerate(sorted_events) if idx % 2 == 0]
+        return alt if len(alt) < n else list(sorted_events[:-1])
+
+    if eff_sec_type in ("intro", "outro", "breakdown"):
+        # Sparse thematic foreshadowing / resolution (~35-50% of events)
+        target = max(1, min(n - 1, int(math.ceil(n * 0.45))))
+        strong = [e for e in sorted_events if abs(float(e.beat) - round(float(e.beat))) < 1e-6]
+        picked: List[Any] = strong[:target]
+        if len(picked) < target:
+            for e in sorted_events:
+                if e not in picked:
+                    picked.append(e)
+                if len(picked) >= target:
+                    break
+        picked.sort(key=lambda e: float(e.beat))
+        return picked
+
+    if eff_sec_type in ("pre_chorus", "buildup"):
+        target = max(1, min(n, int(math.ceil(n * 0.80))))
+        return list(sorted_events[:target])
+
+    return list(sorted_events)
+
+
+def _compose_custom_motif_section(
+    *,
+    motif: Any,
+    role: str,
+    spec: TrackSpec,
+    ctx: ScorePlanExecutionContext,
+    clock: MasterGrooveClock,
+    section_start_tick: int,
+    section_start_bar: int,
+    bars: int,
+    eff_sec_type: str,
+    sec_name: str,
+    section_occurrence: int,
+    is_final_chorus: bool,
+    energy: float,
+    rng: random.Random,
+    allowed_pcs: Optional[Sequence[int]] = None,
+) -> Tuple[List[PhraseNote], List[MIDIControlEvent]]:
+    """Realize a verified ``TrackMotifV1`` across a section with musical development & articulations."""
+    tpb = clock.ticks_per_beat
+    beats_per_bar = clock.beats_per_bar
+    motif_bars = max(1, int(getattr(motif, "bars", 2) or 2))
+    cycle_beats = float(motif_bars) * beats_per_bar
+    sorted_events = sorted(list(getattr(motif, "events", []) or []), key=lambda e: (float(e.beat), -int(e.velocity)))
+    if not sorted_events:
+        return [], []
+
+    selected = _select_section_motif_events(
+        sorted_events,
+        eff_sec_type=eff_sec_type,
+        cycle_beats=cycle_beats,
+    )
+    if not selected:
+        return [], []
+
+    scale_ivs = _motif_scale_intervals(ctx)
+    tonic_pc = _ROOT_TO_PC.get(ctx.key.strip(), _ROOT_TO_PC.get(ctx.key.strip()[:1].upper(), 0))
+    scale_pcs = tuple((tonic_pc + iv) % 12 for iv in scale_ivs)
+    allowed_set = {pc % 12 for pc in allowed_pcs} if allowed_pcs else None
+
+    # Pre-compute expected translate_and_express gate ratio so legato/staccato durations stay exact
+    idiom = get_genre_articulation(ctx.genre)
+    physics = classify_instrument_physics(spec.instrument, spec.gm_program)
+    if role == "bass":
+        expected_gate = idiom.bass_gate_ratio
+        if physics.envelope_class == "bowed_string" and idiom.choke_chords:
+            expected_gate = min(expected_gate, 0.58)
+    elif role == "lead":
+        expected_gate = idiom.lead_gate_ratio
+    elif role == "drums":
+        expected_gate = 1.0
+    else:
+        expected_gate = idiom.chord_gate_ratio
+        if physics.envelope_class == "bowed_string" and idiom.choke_chords:
+            expected_gate = min(expected_gate, 0.52)
+    expected_gate = max(0.35, float(expected_gate))
+
+    ms_per_tick = 60000.0 / (max(30.0, float(ctx.bpm)) * float(tpb))
+    sec_total_beats = float(bars) * beats_per_bar
+    channel = GM_DRUM_CHANNEL if role == "drums" else spec.midi_channel
+    low, high = _MOTIF_ROLE_BOUNDS.get(role, (48, 79))
+
+    # Section dynamics & register policy
+    vel_mult = 1.0
+    vel_add = 0
+    register_lift = 0
+    if eff_sec_type in ("chorus", "drop"):
+        vel_mult = 1.04
+        if is_final_chorus:
+            vel_add = 10
+            if role == "lead":
+                register_lift = 12
+    elif eff_sec_type == "verse":
+        vel_mult = 0.86
+    elif eff_sec_type == "solo":
+        vel_mult = 1.06
+        vel_add = 6
+        register_lift = 12 if role != "bass" else 5
+    elif eff_sec_type in ("bridge", "variation"):
+        vel_mult = 0.96
+        register_lift = 5
+    elif eff_sec_type in ("intro", "outro"):
+        vel_mult = 0.78
+    elif eff_sec_type == "breakdown":
+        vel_mult = 0.74
+    elif eff_sec_type in ("pre_chorus", "buildup"):
+        vel_mult = 0.94
+
+    # Tile selected motif events across section bars
+    staged: List[Tuple[float, float, int, int, str, int, float]] = []
+    # tuple: (abs_beat_in_sec, dur_beats, pitch, velocity, articulation, abs_bar, beat_in_bar)
+    num_cycles = int(math.ceil(float(bars) / float(motif_bars)))
+
+    for cyc in range(num_cycles):
+        cyc_start_beat = float(cyc * motif_bars) * beats_per_bar
+        for ev_idx, ev in enumerate(selected):
+            rel_beat = float(ev.beat)
+            if rel_beat >= cycle_beats - 1e-6:
+                continue
+
+            # Subtle rhythmic contrast in Bridge / Solo on alternate interior events
+            if eff_sec_type in ("bridge", "solo", "variation") and ev_idx % 2 == 1 and role != "drums":
+                cand_rel = rel_beat + 0.25
+                bar_end_rel = (math.floor(rel_beat / beats_per_bar) + 1.0) * beats_per_bar
+                if cand_rel < bar_end_rel - 0.125 and cand_rel < cycle_beats - 0.125:
+                    rel_beat = cand_rel
+
+            abs_beat_in_sec = cyc_start_beat + rel_beat
+            if abs_beat_in_sec >= sec_total_beats - 1e-6:
+                continue
+
+            dur_beats = min(float(ev.duration), max(0.125, sec_total_beats - abs_beat_in_sec))
+            bar_offset = int(abs_beat_in_sec // beats_per_bar)
+            abs_bar = section_start_bar + bar_offset
+            beat_in_bar = abs_beat_in_sec - float(bar_offset) * beats_per_bar
+            active_chord = ctx.chord_for_bar(abs_bar)
+
+            pitch = _motif_resolve_pitch_for_bar(
+                ev,
+                role=role,
+                spec=spec,
+                ctx=ctx,
+                active_chord=active_chord,
+                scale_ivs=scale_ivs,
+                beat_in_bar=beat_in_bar,
+                duration_beats=dur_beats,
+            )
+
+            # Apply section-aware register lift (Solo / Bridge / Final Chorus safe octave lift)
+            if register_lift > 0 and role != "drums":
+                if is_final_chorus and eff_sec_type in ("chorus", "drop"):
+                    if pitch + 12 <= high:
+                        pitch = pitch + 12
+                else:
+                    pitch = _motif_apply_register_lift(
+                        pitch,
+                        role=role,
+                        target_lift=register_lift,
+                        scale_pcs=scale_pcs,
+                    )
+
+            # Respect Ethiopian qenet pitch classes if active
+            if allowed_set is not None and role != "drums" and (pitch % 12) not in allowed_set:
+                q_cands = [p for p in range(low, high + 1) if (p % 12) in allowed_set]
+                if q_cands:
+                    pitch = min(q_cands, key=lambda p: abs(p - pitch))
+
+            # Pre-chorus / buildup crescendo ramp across section
+            ramp = 1.0
+            if eff_sec_type in ("pre_chorus", "buildup") and bars > 1:
+                ramp = 0.90 + 0.16 * (float(bar_offset) / float(max(1, bars - 1)))
+
+            art = str(getattr(ev, "articulation", "normal") or "normal")
+            base_vel = int(round(int(ev.velocity) * vel_mult * ramp * (0.90 + 0.15 * max(0.25, energy)))) + vel_add
+            if art == "accent":
+                base_vel += 15
+            vel = max(1, min(127, base_vel + rng.randint(-2, 2)))
+
+            staged.append((abs_beat_in_sec, dur_beats, pitch, vel, art, abs_bar, beat_in_bar))
+
+    if not staged:
+        return [], []
+
+    # Outro resolution: lengthen final note gently toward chord root
+    if eff_sec_type == "outro" and role != "drums":
+        last = staged[-1]
+        outro_chord = ctx.chord_for_bar(last[5])
+        root_cands = [p for p in range(low, high + 1) if (p % 12) == outro_chord.root_pc]
+        resolved_pitch = min(root_cands, key=lambda p: abs(p - last[2])) if root_cands else last[2]
+        resolved_dur = min(max(last[1], 1.5), max(0.25, sec_total_beats - last[0]))
+        staged[-1] = (last[0], resolved_dur, resolved_pitch, max(40, last[3] - 4), "legato", last[5], last[6])
+
+    notes: List[PhraseNote] = []
+    cc_events: List[MIDIControlEvent] = []
+    portamento_on = False
+    prev_pitch: Optional[int] = None
+
+    for idx, (abs_beat_in_sec, dur_beats, pitch, vel, art, abs_bar, beat_in_bar) in enumerate(staged):
+        bar_offset = abs_bar - section_start_bar
+        bar_start_tick = section_start_tick + bar_offset * clock.ticks_per_bar
+        st = clock.resolve_tick(
+            bar_start_tick,
+            beat_in_bar,
+            role="drums" if role == "drums" else role,
+            jitter=False,
+        )
+        raw_dur_ticks = max(60, int(round(dur_beats * tpb)))
+
+        next_start_tick: Optional[int] = None
+        if idx + 1 < len(staged):
+            nxt = staged[idx + 1]
+            nxt_bar_off = nxt[5] - section_start_bar
+            nxt_bar_start = section_start_tick + nxt_bar_off * clock.ticks_per_bar
+            next_start_tick = clock.resolve_tick(
+                nxt_bar_start,
+                nxt[6],
+                role="drums" if role == "drums" else role,
+                jitter=False,
+            )
+
+        # Articulation shaping
+        if art == "legato":
+            target_dur = raw_dur_ticks
+            if next_start_tick is not None and next_start_tick > st + 40:
+                target_dur = max(target_dur, next_start_tick - st)
+            dur_ticks = max(60, int(round(target_dur / expected_gate)))
+        elif art == "staccato":
+            dur_ticks = max(45, int(round(raw_dur_ticks * 0.55)))
+        elif art == "glide":
+            dur_ticks = max(60, int(round(raw_dur_ticks * 1.0 / expected_gate)))
+        else:
+            dur_ticks = raw_dur_ticks
+
+        is_accent = art == "accent" or (abs(beat_in_bar) < 1e-6)
+        notes.append(
+            PhraseNote(
+                pitch=pitch,
+                start_tick=st,
+                duration_ticks=dur_ticks,
+                velocity=vel,
+                channel=channel,
+                bar_1based=abs_bar,
+                beat_in_bar=beat_in_bar,
+                is_accent=is_accent,
+                is_phrase_start=(idx == 0),
+                is_phrase_end=(idx == len(staged) - 1),
+                is_chord_change=(abs(beat_in_bar) < 1e-6),
+                slide_from_semitones=0,
+            )
+        )
+
+        # Glide articulation -> CC65=127 (Portamento On), CC5=44 (Portamento Time), smooth pitchwheel approach
+        if role != "drums":
+            if art == "glide":
+                cc_events.append(MIDIControlEvent(max(0, st - 8), channel, "cc", 65, 127))
+                cc_events.append(MIDIControlEvent(max(0, st - 6), channel, "cc", 5, 44))
+                portamento_on = True
+
+                # Smooth cosine pitchwheel approach (GM +/- 2 semitones = +/- 8192)
+                if prev_pitch is not None and prev_pitch != pitch:
+                    semi_delta = max(-2, min(2, prev_pitch - pitch))
+                else:
+                    semi_delta = -2
+                bend_start = max(-8192, min(8191, int(semi_delta * 4096)))
+                slide_ms = 140.0
+                slide_ticks = min(max(30, int(raw_dur_ticks * 0.45)), max(30, int(round(slide_ms / max(0.01, ms_per_tick)))))
+                n_steps = 6
+                for step_i in range(n_steps + 1):
+                    t_pt = st + int(round((slide_ticks * step_i) / float(n_steps)))
+                    if step_i == n_steps:
+                        pw_val = 0
+                    else:
+                        frac = 0.5 * (1.0 + math.cos(math.pi * step_i / float(n_steps)))
+                        pw_val = max(-8192, min(8191, int(round(bend_start * frac))))
+                    cc_events.append(MIDIControlEvent(t_pt, channel, "pitchwheel", 0, pw_val))
+            elif portamento_on:
+                cc_events.append(MIDIControlEvent(max(0, st - 4), channel, "cc", 65, 0))
+                portamento_on = False
+
+        prev_pitch = pitch
+
+    if portamento_on and notes and role != "drums":
+        last_n = notes[-1]
+        cc_events.append(MIDIControlEvent(last_n.start_tick + int(last_n.duration_ticks * expected_gate), channel, "cc", 65, 0))
+
+    return notes, cc_events
+
+
 def _build_drum_tracks(
     spec: TrackSpec,
     arrangement: Arrangement,
@@ -1144,6 +1691,7 @@ def _build_drum_tracks(
     rng: random.Random,
     *,
     anchor_fallbacks: Optional[Dict[int, int]] = None,
+    custom_motif: Optional[Any] = None,
 ) -> List[MidiTrack]:
     all_kit: List[PhraseNote] = []
     all_kebero: List[PhraseNote] = []
@@ -1163,7 +1711,26 @@ def _build_drum_tracks(
         sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
         if spec.is_active_in_section(sec_name, sec_type):
             sec_energy = float(getattr(section.config, "energy_level", 0.7))
-            if use_ethio_sot_drums:
+            if custom_motif is not None:
+                is_final_ch = eff_sec_type in ("chorus", "drop") and ("final" in sec_name.lower() or occ >= 2)
+                kit_sec, _ = _compose_custom_motif_section(
+                    motif=custom_motif,
+                    role="drums",
+                    spec=spec,
+                    ctx=ctx,
+                    clock=clock,
+                    section_start_tick=sec_start_tick,
+                    section_start_bar=bar_cursor,
+                    bars=section.bars,
+                    eff_sec_type=eff_sec_type,
+                    sec_name=sec_name,
+                    section_occurrence=occ,
+                    is_final_chorus=is_final_ch,
+                    energy=sec_energy,
+                    rng=rng,
+                )
+                keb_sec = []
+            elif use_ethio_sot_drums:
                 kit_sec, keb_sec = compose_ethio_drums(
                     genre=ctx.genre,
                     clock=clock,
@@ -1276,12 +1843,14 @@ def _build_bass_track(
     rng: random.Random,
     *,
     anchor_fallbacks: Optional[Dict[int, int]] = None,
+    custom_motif: Optional[Any] = None,
 ) -> MidiTrack:
     octave = max(1, min(3, spec.octave if spec.octave is not None else 2))
     bd_bars = [c.bar for c in ctx.cue_points if c.cue_type == "breakdown"]
     drop_bars = [c.bar for c in ctx.cue_points if c.cue_type == "drop"]
     fallbacks = anchor_fallbacks or {}
     raw_notes: List[PhraseNote] = []
+    motif_cc_events: List[MIDIControlEvent] = []
 
     bar_cursor = 1
     ethio_mode = is_ethiopian_genre(ctx.genre) or bool(ctx.qenet)
@@ -1296,7 +1865,27 @@ def _build_bass_track(
         sec_occ_counts[eff_sec_type] = occ + 1
         sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
         if spec.is_active_in_section(sec_name, sec_type):
-            if use_ethio_sot_bass and active_qenet:
+            if custom_motif is not None:
+                is_final_ch = eff_sec_type in ("chorus", "drop") and ("final" in sec_name.lower() or occ >= 2)
+                m_notes, m_ccs = _compose_custom_motif_section(
+                    motif=custom_motif,
+                    role="bass",
+                    spec=spec,
+                    ctx=ctx,
+                    clock=clock,
+                    section_start_tick=sec_start_tick,
+                    section_start_bar=bar_cursor,
+                    bars=section.bars,
+                    eff_sec_type=eff_sec_type,
+                    sec_name=sec_name,
+                    section_occurrence=occ,
+                    is_final_chorus=is_final_ch,
+                    energy=float(getattr(section.config, "energy_level", 0.7)),
+                    rng=rng,
+                )
+                raw_notes.extend(m_notes)
+                motif_cc_events.extend(m_ccs)
+            elif use_ethio_sot_bass and active_qenet:
                 bar_root_pcs = [ctx.chord_for_bar(bar_cursor + b_off).bass_pc for b_off in range(section.bars)]
                 raw_notes.extend(
                     compose_ethio_bass(
@@ -1376,6 +1965,8 @@ def _build_bass_track(
         channel=spec.midi_channel,
         allowed_pitch_classes=allowed_pcs,
     )
+    if motif_cc_events:
+        cc_events.extend(motif_cc_events)
     return build_expressive_midi_track(
         translated,
         cc_events,
@@ -1393,6 +1984,7 @@ def _build_harmonic_track(
     rng: random.Random,
     *,
     anchor_fallbacks: Optional[Dict[int, int]] = None,
+    custom_motif: Optional[Any] = None,
 ) -> MidiTrack:
     octave = max(3, min(5, spec.octave if spec.octave is not None else 3))
     inst_tok = _norm_token(spec.instrument)
@@ -1415,6 +2007,7 @@ def _build_harmonic_track(
     )
 
     raw_notes: List[PhraseNote] = []
+    motif_cc_events: List[MIDIControlEvent] = []
     bar_cursor = 1
     ethio_mode = is_ethiopian_genre(ctx.genre) or bool(ctx.qenet)
     active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
@@ -1433,7 +2026,28 @@ def _build_harmonic_track(
         sec_voicings = all_voicings[bar_cursor - 1 : bar_cursor - 1 + section.bars]
         if spec.is_active_in_section(sec_name, sec_type):
             sec_energy = float(getattr(section.config, "energy_level", 0.65))
-            if ethio_mode and active_qenet and is_ethio_lyre:
+            if custom_motif is not None:
+                is_final_ch = eff_sec_type in ("chorus", "drop") and ("final" in sec_name.lower() or occ >= 2)
+                m_notes, m_ccs = _compose_custom_motif_section(
+                    motif=custom_motif,
+                    role=spec.role if spec.role in ("keys", "pad") else "keys",
+                    spec=spec,
+                    ctx=ctx,
+                    clock=clock,
+                    section_start_tick=sec_start_tick,
+                    section_start_bar=bar_cursor,
+                    bars=section.bars,
+                    eff_sec_type=eff_sec_type,
+                    sec_name=sec_name,
+                    section_occurrence=occ,
+                    is_final_chorus=is_final_ch,
+                    energy=sec_energy,
+                    rng=rng,
+                    allowed_pcs=allowed_pcs,
+                )
+                raw_notes.extend(m_notes)
+                motif_cc_events.extend(m_ccs)
+            elif ethio_mode and active_qenet and is_ethio_lyre:
                 raw_notes.extend(
                     compose_ethio_krar(
                         genre=ctx.genre,
@@ -1523,6 +2137,8 @@ def _build_harmonic_track(
         channel=spec.midi_channel,
         allowed_pitch_classes=allowed_pcs,
     )
+    if motif_cc_events:
+        cc_events.extend(motif_cc_events)
     return build_expressive_midi_track(
         translated,
         cc_events,
@@ -1541,6 +2157,7 @@ def _build_lead_track(
     *,
     lead_slot_index: int = 0,
     total_lead_tracks: int = 1,
+    custom_motif: Optional[Any] = None,
 ) -> MidiTrack:
     inst_tok = _norm_token(spec.instrument)
     hint_tok = _norm_token(spec.pattern_hint or "")
@@ -1550,6 +2167,7 @@ def _build_lead_track(
     bd_bars = [c.bar for c in ctx.cue_points if c.cue_type == "breakdown"]
 
     raw_notes: List[PhraseNote] = []
+    motif_cc_events: List[MIDIControlEvent] = []
     bar_cursor = 1
     ethio_mode = is_ethiopian_genre(ctx.genre) or bool(ctx.qenet)
     active_qenet = ctx.qenet or (select_qenet(ctx.genre, ctx.mode) if ethio_mode else None)
@@ -1567,6 +2185,13 @@ def _build_lead_track(
         if active_qenet in QENET_INTERVALS:
             lead_scale_ivs = QENET_INTERVALS[active_qenet]
 
+    allowed_pcs_for_lead: Optional[Tuple[int, ...]] = None
+    if ethio_mode and active_qenet:
+        allowed_pcs_for_lead = qenet_pitch_classes(ctx.key, active_qenet)
+    elif ctx.scale_intervals and len(ctx.scale_intervals) < 7:
+        tonic_pc = _ROOT_TO_PC.get(ctx.key.strip(), _ROOT_TO_PC.get(ctx.key.strip()[:1].upper(), 0))
+        allowed_pcs_for_lead = tuple((tonic_pc + iv) % 12 for iv in ctx.scale_intervals)
+
     sec_occ_counts: Dict[str, int] = {}
     for sec_idx, section in enumerate(arrangement.sections):
         sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
@@ -1577,7 +2202,28 @@ def _build_lead_track(
         sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
         if spec.is_active_in_section(sec_name, sec_type):
             sec_energy = float(getattr(section.config, "energy_level", 0.65))
-            if ethio_mode and active_qenet and is_ethio_lyre:
+            if custom_motif is not None and not is_ethio_lyre:
+                is_final_ch = eff_sec_type in ("chorus", "drop") and ("final" in sec_name.lower() or occ >= 2)
+                m_notes, m_ccs = _compose_custom_motif_section(
+                    motif=custom_motif,
+                    role="lead",
+                    spec=spec,
+                    ctx=ctx,
+                    clock=clock,
+                    section_start_tick=sec_start_tick,
+                    section_start_bar=bar_cursor,
+                    bars=section.bars,
+                    eff_sec_type=eff_sec_type,
+                    sec_name=sec_name,
+                    section_occurrence=occ,
+                    is_final_chorus=is_final_ch,
+                    energy=sec_energy,
+                    rng=rng,
+                    allowed_pcs=allowed_pcs_for_lead,
+                )
+                raw_notes.extend(m_notes)
+                motif_cc_events.extend(m_ccs)
+            elif ethio_mode and active_qenet and is_ethio_lyre:
                 raw_notes.extend(
                     compose_ethio_krar(
                         genre=ctx.genre,
@@ -1643,12 +2289,7 @@ def _build_lead_track(
                 )
         bar_cursor += section.bars
 
-    allowed_pcs: Optional[Tuple[int, ...]] = None
-    if ethio_mode and active_qenet:
-        allowed_pcs = qenet_pitch_classes(ctx.key, active_qenet)
-    elif ctx.scale_intervals and len(ctx.scale_intervals) < 7:
-        tonic_pc = _ROOT_TO_PC.get(ctx.key.strip(), _ROOT_TO_PC.get(ctx.key.strip()[:1].upper(), 0))
-        allowed_pcs = tuple((tonic_pc + iv) % 12 for iv in ctx.scale_intervals)
+    allowed_pcs = allowed_pcs_for_lead
     translated, cc_events = translate_and_express(
         raw_notes,
         role="strings" if is_ethio_lyre else "lead",
@@ -1659,6 +2300,8 @@ def _build_lead_track(
         channel=spec.midi_channel,
         allowed_pitch_classes=allowed_pcs,
     )
+    if motif_cc_events:
+        cc_events.extend(motif_cc_events)
     return build_expressive_midi_track(
         translated,
         cc_events,
@@ -2027,6 +2670,7 @@ def generate_score_plan_midi(
     arrangement: Arrangement,
     parsed: ParsedPrompt,
     groove_template: Optional[GrooveTemplate] = None,
+    custom_motifs: Optional[Dict[str, Any]] = None,
 ) -> MidiFile:
     """Generate a cohesive multi-track MIDI score governed by one ``MasterGrooveClock``."""
     _ = groove_template
@@ -2040,6 +2684,11 @@ def generate_score_plan_midi(
         seed=ctx.seed,
         runtime_spec=ctx.genre_pack_spec,
     )
+
+    effective_motifs = custom_motifs if custom_motifs is not None else get_active_custom_motifs()
+    motifs_by_role, motif_report = _prepare_verified_motifs_by_role(effective_motifs, ctx)
+    if motif_report is not None:
+        setattr(arrangement, "custom_motif_report", motif_report)
 
     mid = MidiFile(ticks_per_beat=TICKS_PER_BEAT)
     meta = MidiTrack()
@@ -2068,16 +2717,45 @@ def generate_score_plan_midi(
     for spec in ctx.track_specs:
         if spec.role == "drums":
             for d_trk in _build_drum_tracks(
-                spec, arrangement, ctx, clock, rng, anchor_fallbacks=anchor_fallbacks
+                spec,
+                arrangement,
+                ctx,
+                clock,
+                rng,
+                anchor_fallbacks=anchor_fallbacks,
+                custom_motif=motifs_by_role.get("drums"),
             ):
                 mid.tracks.append(d_trk)
         elif spec.role == "bass":
             mid.tracks.append(
-                _build_bass_track(spec, arrangement, ctx, clock, rng, anchor_fallbacks=anchor_fallbacks)
+                _build_bass_track(
+                    spec,
+                    arrangement,
+                    ctx,
+                    clock,
+                    rng,
+                    anchor_fallbacks=anchor_fallbacks,
+                    custom_motif=motifs_by_role.get("bass"),
+                )
             )
         elif spec.role in ("keys", "pad", "strings"):
+            role_motif = motifs_by_role.get(spec.role) if spec.role in ("keys", "pad") else None
+            if role_motif is not None and spec.is_implicit_chord_bed:
+                has_explicit_same_role = any(
+                    (not s.is_implicit_chord_bed) and s.role == spec.role for s in ctx.track_specs
+                )
+                if has_explicit_same_role:
+                    role_motif = None
             mid.tracks.append(
-                _build_harmonic_track(spec, arrangement, ctx, clock, rng, anchor_fallbacks=anchor_fallbacks)
+                _build_harmonic_track(
+                    spec,
+                    arrangement,
+                    ctx,
+                    clock,
+                    rng,
+                    anchor_fallbacks=anchor_fallbacks,
+                    custom_motif=role_motif,
+                )
             )
         elif spec.role == "lead":
             is_lyre = _is_lyre_spec(spec)
@@ -2090,6 +2768,7 @@ def generate_score_plan_midi(
                     rng,
                     lead_slot_index=0 if is_lyre else lead_counter,
                     total_lead_tracks=1 if is_lyre else max(1, len(lead_specs)),
+                    custom_motif=None if is_lyre else motifs_by_role.get("lead"),
                 )
             )
             if not is_lyre:
@@ -2123,5 +2802,8 @@ __all__ = [
     "voice_chord",
     "build_arrangement_from_plan",
     "audit_midi_continuity",
+    "set_active_custom_motifs",
+    "get_active_custom_motifs",
+    "use_custom_motifs",
     "generate_score_plan_midi",
 ]

@@ -11,7 +11,10 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include <array>
+#include <cmath>
 #include <map>
+#include <vector>
 #include "../UI/Agent/AgentTypes.h"
 
 //==============================================================================
@@ -261,6 +264,83 @@ struct GenerationResult
     VerifierDiagnosticInfo verifierDiagnostic;
     juce::String verifierDiagnosticJson;
     juce::String audioAuditJson;
+
+    // Additive Slice 11 AI Co-Producer synth macros & motif diagnostics payloads (optional, SCHEMA_VERSION = 1)
+    juce::String synthMacrosJson;
+    juce::String motifDiagnosticsJson;
+
+    struct AiSynthMacroTrackSpec
+    {
+        int trackIndex = -1;
+        juce::String trackName;
+        juce::String trackRole;
+        juce::String preset;
+        juce::String source;
+        std::array<bool, 8> hasMacro { false, false, false, false, false, false, false, false };
+        std::array<float, 8> macros { 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f };
+        juce::String macrosJson;
+    };
+
+    static std::vector<AiSynthMacroTrackSpec> parseAiSynthMacros(const juce::String& synthMacrosPayload)
+    {
+        std::vector<AiSynthMacroTrackSpec> out;
+        if (synthMacrosPayload.trim().isEmpty())
+            return out;
+
+        const auto parsed = juce::JSON::parse(synthMacrosPayload);
+        auto* root = parsed.getDynamicObject();
+        auto* tracksArr = root != nullptr ? root->getProperty("tracks").getArray() : nullptr;
+        if (tracksArr == nullptr)
+            return out;
+
+        static constexpr const char* kMacroKeys[8] = {
+            "tone", "resonance", "drive", "attack", "release", "glide", "breath", "space"
+        };
+
+        for (const auto& entryVar : *tracksArr)
+        {
+            auto* entry = entryVar.getDynamicObject();
+            if (entry == nullptr)
+                continue;
+
+            AiSynthMacroTrackSpec spec;
+            spec.preset = entry->getProperty("preset").toString().trim();
+            spec.source = entry->getProperty("source").toString().trim();
+            if (spec.preset.isEmpty())
+                continue;
+
+            if (auto* ref = entry->getProperty("track_ref").getDynamicObject())
+            {
+                if (ref->hasProperty("index"))
+                    spec.trackIndex = static_cast<int>(ref->getProperty("index"));
+                spec.trackName = ref->getProperty("name").toString().trim();
+                spec.trackRole = ref->getProperty("role").toString().trim();
+            }
+
+            const auto macrosVar = entry->getProperty("macros");
+            if (auto* mObj = macrosVar.getDynamicObject())
+            {
+                bool anyMacro = false;
+                for (int i = 0; i < 8; ++i)
+                {
+                    if (!mObj->hasProperty(kMacroKeys[i]))
+                        continue;
+                    const float raw = static_cast<float>(static_cast<double>(mObj->getProperty(kMacroKeys[i])));
+                    if (std::isfinite(raw))
+                    {
+                        spec.hasMacro[static_cast<size_t>(i)] = true;
+                        spec.macros[static_cast<size_t>(i)] = juce::jlimit(0.0f, 1.0f, raw);
+                        anyMacro = true;
+                    }
+                }
+                if (anyMacro)
+                    spec.macrosJson = juce::JSON::toString(macrosVar, true);
+            }
+
+            out.push_back(std::move(spec));
+        }
+        return out;
+    }
 
     // Takes (for TakeLanePanel)
     juce::String takesJson;  // JSON array of take data
@@ -519,8 +599,24 @@ struct GenerationResult
             }
         };
 
+        auto extractJsonPayload = [](const juce::var& val, juce::String& target)
+        {
+            if (val.isObject() || val.isArray())
+            {
+                target = juce::JSON::toString(val, true);
+            }
+            else if (val.isString())
+            {
+                const auto s = val.toString().trim();
+                if (s.isNotEmpty())
+                    target = s;
+            }
+        };
+
         extractVerifierDiagnostic(obj->getProperty("verifier_diagnostic"));
         extractAudioAudit(obj->getProperty("audio_audit"));
+        extractJsonPayload(obj->getProperty("synth_macros"), result.synthMacrosJson);
+        extractJsonPayload(obj->getProperty("motif_diagnostics"), result.motifDiagnosticsJson);
 
         if (auto metadata = obj->getProperty("metadata"); metadata.isObject())
         {
@@ -530,6 +626,10 @@ struct GenerationResult
                     extractVerifierDiagnostic(metaObj->getProperty("verifier_diagnostic"));
                 if (result.audioAuditJson.isEmpty())
                     extractAudioAudit(metaObj->getProperty("audio_audit"));
+                if (result.synthMacrosJson.isEmpty())
+                    extractJsonPayload(metaObj->getProperty("synth_macros"), result.synthMacrosJson);
+                if (result.motifDiagnosticsJson.isEmpty())
+                    extractJsonPayload(metaObj->getProperty("motif_diagnostics"), result.motifDiagnosticsJson);
             }
         }
         

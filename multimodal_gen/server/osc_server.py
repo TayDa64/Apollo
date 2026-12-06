@@ -564,9 +564,17 @@ class MusicGenOSCServer:
                 "neural_planner",
                 "use_neural_planner",
                 "seed",
+                "custom_motifs",
+                "synth_macros",
             ):
                 if k in data and k not in options:
-                    options[k] = data.get(k)
+                    val_k = data.get(k)
+                    if k in ("custom_motifs", "synth_macros") and isinstance(val_k, str):
+                        try:
+                            val_k = json.loads(val_k)
+                        except Exception:
+                            pass
+                    options[k] = val_k
 
             # Merge persisted overrides with per-request options (per-request wins)
             if self._control_overrides:
@@ -2813,6 +2821,14 @@ class MusicGenOSCServer:
                 payload["verifier_diagnostic"] = result.metadata["verifier_diagnostic"]
             if "audio_audit" not in payload and isinstance(result.metadata.get("audio_audit"), dict):
                 payload["audio_audit"] = result.metadata["audio_audit"]
+            if "synth_macros" not in payload and isinstance(result.metadata.get("synth_macros"), dict):
+                payload["synth_macros"] = result.metadata["synth_macros"]
+            if "motif_diagnostics" not in payload and isinstance(result.metadata.get("motif_diagnostics"), dict):
+                payload["motif_diagnostics"] = result.metadata["motif_diagnostics"]
+        if "synth_macros" not in payload and isinstance(result.synth_macros, dict):
+            payload["synth_macros"] = result.synth_macros
+        if "motif_diagnostics" not in payload and isinstance(result.motif_diagnostics, dict):
+            payload["motif_diagnostics"] = result.motif_diagnostics
         self._send_message(OSCAddresses.COMPLETE, json.dumps(payload))
 
         pending_request = self._pending_generation_request

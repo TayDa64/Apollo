@@ -974,6 +974,8 @@ target_sources(ApolloLifecycleAndLiveMixTests PRIVATE
     Source/Project/ProjectState.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/TrackList/TrackHeaderComponent.cpp
+    Source/UI/TrackList/TrackHeaderComponent.h
     Source/Application/AppState.cpp
     Source/Application/AppState.h
     Source/Application/AppConfig.h

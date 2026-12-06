@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import subprocess
 import threading
@@ -30,7 +31,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from ..agent_runtime.rsi_fast_loop import (
     RsiFastLoopConfig,
@@ -1664,6 +1665,1040 @@ def _plan_fingerprint(plan: Dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+# =============================================================================
+# Slice 11 AI Co-Producer Sidecar Helpers (System Prompt, Parser & Macro Fallback)
+# =============================================================================
+
+_JSON_FENCE_EXTRACT_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL)
+
+
+def _get_builtin_ai_catalog_summary(genre: str = "") -> Dict[str, Any]:
+    """Return an AI catalog summary guaranteed to include all 24 built-in Analog + Studio presets."""
+    from ..instrument_catalog import InstrumentCatalog
+
+    cat = InstrumentCatalog(auto_load=False)
+    cat.seed_apollo_studio_presets(save=False)
+    return cat.get_ai_catalog_summary(genre=genre, max_per_family=8)
+
+
+def build_coproducer_system_prompt(
+    genre: str = "",
+    *,
+    catalog_summary: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Build the extended local neural planner system prompt for ScorePlanV1 + optional sidecars.
+
+    Allows local GGUF / remote HTTP planners to emit either a bare ``score_plan_v1`` object
+    OR an envelope ``{"score_plan": ..., "custom_motifs": ..., "synth_macros": ...}`` referencing
+    built-in ``analog:*`` / ``studio:*`` presets and normalized 8-macro overrides.
+    """
+    summary = catalog_summary if isinstance(catalog_summary, dict) else _get_builtin_ai_catalog_summary(genre=genre)
+    preset_lines: List[str] = []
+    raw_families = summary.get("families")
+    families: Dict[str, Any] = raw_families if isinstance(raw_families, dict) else {}
+    for fam_name, entries in families.items():
+        if not isinstance(entries, list):
+            continue
+        ids = [
+            str(e.get("id"))
+            for e in entries
+            if isinstance(e, dict)
+            and str(e.get("id") or "").startswith(("analog:", "studio:"))
+        ]
+        if ids:
+            preset_lines.append(f"  {fam_name}: {', '.join(ids)}")
+    catalog_block = "\n".join(preset_lines) if preset_lines else "  (use analog:* or studio:* built-in presets)"
+
+    return (
+        "You are Apollo's AI Co-Producer symbolic music planner. Return ONLY valid JSON — either a strict "
+        "`score_plan_v1` object OR an envelope `{score_plan, custom_motifs?, synth_macros?}`.\n"
+        "1. `score_plan` (required): strict `schema_version='score_plan_v1'` with prompt, bpm (30..220), "
+        "key (A-G with optional #/b), mode, genre, sections, tracks. NEVER place `custom_motifs` or "
+        "`synth_macros` inside `score_plan` itself.\n"
+        "2. `custom_motifs` (optional `schema_version='custom_motifs_v1'`): compact 2-4 bar musical phrases "
+        "for Lead/Bass/Keys/Pad (`motifs: [{role, bars: 1..8, events: [{beat, duration, velocity?, "
+        "scale_degree? | midi_note?, octave_offset?, articulation?: normal|legato|glide|staccato|accent}]}]`).\n"
+        "3. `synth_macros` (optional `schema_version='synth_macros_v1'`): per-track built-in synth preset "
+        "and 8 normalized 0..1 macros (`tone, resonance, drive, attack, release, glide, breath, space`) in "
+        "`tracks: [{track_ref: {index?, role?, name?}, preset: 'analog:*|studio:*', macros: {...}, source: 'ai', rationale?}]`.\n"
+        f"Available built-in Apollo Synth presets:\n{catalog_block}\n"
+        "Do not emit prose outside JSON."
+    )
+
+
+def parse_neural_coproducer_payload(
+    raw_payload: Union[str, Dict[str, Any]],
+    *,
+    key: str = "C",
+    mode: str = "minor",
+    genre: str = "",
+) -> Dict[str, Any]:
+    """Parse local/remote neural planner output into frozen ``ScorePlanV1`` + optional sidecars.
+
+    Cleanly supports:
+    - Wrapped envelope: ``{"score_plan": {...}, "custom_motifs": {...}, "synth_macros": {...}}``
+    - Flat payload with sidecar keys alongside ``score_plan_v1`` fields (strips sidecar keys
+      BEFORE validating ``ScorePlanV1`` so frozen schema validation never breaks!).
+
+    Invalid ``custom_motifs`` or ``synth_macros`` are dropped/sanitized gracefully with
+    diagnostic warnings without ever failing ``ScorePlanV1`` validation.
+    """
+    from ..agent_runtime.daw_tools import (
+        sanitize_and_validate_custom_motifs,
+        sanitize_and_validate_synth_macros,
+    )
+
+    payload: Dict[str, Any]
+    if isinstance(raw_payload, str):
+        text = raw_payload.strip()
+        fenced = _JSON_FENCE_EXTRACT_RE.search(text)
+        if fenced:
+            text = fenced.group(1).strip()
+        decoded = json.loads(text)
+        if not isinstance(decoded, dict):
+            raise ValueError(f"Expected JSON object from neural planner, got {type(decoded).__name__}")
+        payload = decoded
+    elif isinstance(raw_payload, dict):
+        payload = dict(raw_payload)
+    else:
+        raise ValueError(f"Unsupported neural planner payload type: {type(raw_payload).__name__}")
+
+    raw_custom_motifs = payload.get("custom_motifs")
+    raw_synth_macros = payload.get("synth_macros")
+
+    if isinstance(payload.get("score_plan"), dict):
+        plan_candidate = copy.deepcopy(payload["score_plan"])
+        # Guard against nested sidecar keys accidentally placed inside score_plan
+        if raw_custom_motifs is None and "custom_motifs" in plan_candidate:
+            raw_custom_motifs = plan_candidate.get("custom_motifs")
+        if raw_synth_macros is None and "synth_macros" in plan_candidate:
+            raw_synth_macros = plan_candidate.get("synth_macros")
+        plan_candidate.pop("custom_motifs", None)
+        plan_candidate.pop("synth_macros", None)
+    else:
+        plan_candidate = copy.deepcopy(payload)
+        plan_candidate.pop("custom_motifs", None)
+        plan_candidate.pop("synth_macros", None)
+
+    validated_plan = ScorePlanV1.model_validate(plan_candidate).to_schema_dict()
+    plan_hash = _plan_fingerprint(validated_plan)
+
+    eff_key = str(validated_plan.get("key") or key or "C")
+    eff_mode = str(validated_plan.get("mode") or mode or "minor")
+    eff_genre = str(validated_plan.get("genre") or genre or "")
+    chord_symbols = [
+        str(cm.get("chord"))
+        for cm in (validated_plan.get("chord_map") or [])
+        if isinstance(cm, dict) and cm.get("chord")
+    ]
+
+    warnings: List[str] = []
+    validated_cm: Optional[Dict[str, Any]] = None
+    motif_diag: Optional[Dict[str, Any]] = None
+    if raw_custom_motifs is not None:
+        validated_cm, motif_diag, cm_warns = sanitize_and_validate_custom_motifs(
+            raw_custom_motifs,
+            key=eff_key,
+            mode=eff_mode,
+            chord_symbols=chord_symbols,
+            genre=eff_genre,
+            plan_hash=plan_hash,
+        )
+        warnings.extend(cm_warns)
+
+    validated_sm: Optional[Dict[str, Any]] = None
+    if raw_synth_macros is not None:
+        validated_sm, sm_warns = sanitize_and_validate_synth_macros(
+            raw_synth_macros,
+            plan_hash=plan_hash,
+        )
+        warnings.extend(sm_warns)
+
+    return {
+        "score_plan": validated_plan,
+        "custom_motifs": validated_cm,
+        "synth_macros": validated_sm,
+        "motif_diagnostics": motif_diag,
+        "warnings": warnings,
+    }
+
+
+def _clamp_unit_macro(val: float) -> float:
+    clamped = max(0.0, min(1.0, float(val)))
+    quantized = round(clamped, 2)
+    return 0.0 if quantized == 0.0 else quantized
+
+
+def _select_builtin_preset_for_track(
+    role: str,
+    instrument: str,
+    prompt_low: str,
+    genre_low: str,
+) -> str:
+    """Deterministically choose one of the 24 built-in ``analog:*`` / ``studio:*`` presets."""
+    r = role.strip().lower()
+    inst = instrument.strip().lower()
+    combined = f"{inst} {prompt_low} {genre_low}"
+
+    if r == "drums" or any(k in inst for k in ("drum", "kit", "perc", "kebero")):
+        if any(k in combined for k in ("acoustic", "boom_bap", "boom bap", "rock", "jazz", "lofi", "lo-fi", "funk", "ethio")):
+            if "808" not in inst and "trap" not in genre_low:
+                return "studio:gm_acoustic_drum_kit"
+        return "studio:gm_808_drum_kit"
+
+    if r == "bass" or any(k in inst for k in ("bass", "808", "sub")):
+        if "808" in inst or "808" in prompt_low or genre_low in ("trap", "dark_trap", "drill", "trap_soul"):
+            return "studio:808_sub_glide"
+        if "upright" in inst or "upright" in prompt_low or "acoustic" in inst or genre_low in ("jazz", "ethio_jazz"):
+            return "studio:upright_acoustic_bass"
+        if "moog" in inst or "moog" in prompt_low or genre_low in ("g_funk", "west_coast"):
+            return "analog:moog_sub_bass"
+        if any(k in combined for k in ("funk", "funky", "slap", "fm", "punchy", "house", "bright")):
+            return "studio:fm_solid_bass"
+        return "analog:moog_sub_bass"
+
+    if r == "lead" or any(k in inst for k in ("lead", "whine", "talkbox", "flute", "washint", "whistle", "sax", "solo")):
+        if "talkbox" in inst or "talkbox" in prompt_low or "talk box" in prompt_low:
+            return "analog:talkbox_lead"
+        if "whine" in inst or "whine" in prompt_low or "g-funk" in prompt_low or "g_funk" in genre_low or "west_coast" in genre_low:
+            return "analog:gfunk_whine_lead"
+        if any(k in inst for k in ("flute", "washint", "whistle")) or any(k in prompt_low for k in ("flute", "washint")) or genre_low in ("ethiopian", "ethio_jazz", "ethiopian_traditional", "eskista"):
+            return "studio:airy_flute_washint"
+        return "analog:classic_saw_lead"
+
+    if r == "pad" or any(k in inst for k in ("pad", "choir", "vocal", "brass", "horn", "atmos")):
+        if "brass" in inst or "horn" in inst or "brass" in prompt_low:
+            if any(k in combined for k in ("synth", "poly", "g_funk", "g-funk", "funk")):
+                return "analog:poly_synth_brass"
+            return "studio:section_brass_horns"
+        if "choir" in inst or "vocal" in inst or "choir" in prompt_low:
+            return "studio:vocal_choir_pad"
+        return "analog:warm_analog_pad"
+
+    if r == "strings" or any(k in inst for k in ("string", "violin", "cello", "harp", "orch")):
+        if "harp" in inst or "harp" in prompt_low:
+            return "studio:concert_harp"
+        if "krar" in inst or "krar" in prompt_low:
+            return "studio:ethiopian_krar"
+        return "studio:warm_string_ensemble"
+
+    if r == "brass":
+        if any(k in combined for k in ("synth", "poly", "g_funk", "g-funk", "funk")):
+            return "analog:poly_synth_brass"
+        return "studio:section_brass_horns"
+
+    if r == "guitar" or any(k in inst for k in ("guitar", "krar")):
+        if "krar" in inst or "krar" in prompt_low or genre_low in ("ethiopian", "ethio_jazz", "ethiopian_traditional", "eskista"):
+            return "studio:ethiopian_krar"
+        return "studio:acoustic_guitar"
+
+    # Keys / chords default family
+    if "rhodes" in inst or "rhodes" in prompt_low or "electric piano" in prompt_low or "epiano" in inst:
+        return "studio:rhodes_mk1"
+    if "wurli" in inst or "wurli" in prompt_low:
+        return "studio:wurlitzer_200a"
+    if "clav" in inst or "clav" in prompt_low:
+        return "studio:clavinet_d6"
+    if "bell" in inst or "bell" in prompt_low or "dx" in inst:
+        return "studio:crystal_dx_bell"
+    if "guitar" in inst:
+        return "studio:acoustic_guitar"
+    if "krar" in inst:
+        return "studio:ethiopian_krar"
+    if genre_low in ("lofi", "lo_fi"):
+        return "analog:lofi_warm_keys"
+    return "studio:rhodes_mk1"
+
+
+def synthesize_default_synth_macros(
+    prompt: str,
+    genre: str = "",
+    tracks: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    plan_hash: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Deterministic prompt-aware ``synth_macros_v1`` fallback synthesizer.
+
+    Maps prompt timbre cues (*dusty, warm, dark, bright, silky, punchy, wide,
+    spacious, wet, dry, glide, portamento, vibrato, gritty, smooth*) and genre/role
+    context to bounded 0..1 macro settings and built-in ``analog:*`` / ``studio:*``
+    presets, validated strictly via ``validate_synth_macros``.
+    """
+    from apollo_colab_kit.schemas.synth_macros import validate_synth_macros
+
+    prompt_text = str(prompt or "").strip()
+    prompt_low = prompt_text.lower()
+    genre_low = normalize_genre(genre or "") if genre else ""
+    cue_text = f"{prompt_low} {genre_low}"
+
+    # Infer default track specs if caller omitted tracks
+    track_list: List[Dict[str, Any]] = [dict(t) for t in (tracks or []) if isinstance(t, dict)]
+    if not track_list:
+        if any(k in prompt_low for k in ("rhodes", "wurlitzer", "wurli", "clavinet", "piano", "keys")):
+            inst = (
+                "rhodes"
+                if "rhodes" in prompt_low
+                else ("wurlitzer" if "wurli" in prompt_low else ("clavinet" if "clav" in prompt_low else "keys"))
+            )
+            track_list.append({"role": "keys", "instrument": inst, "name": inst.title()})
+        if any(k in prompt_low for k in ("bass", "808", "sub", "moog bass")):
+            inst = "808_bass" if "808" in prompt_low else ("moog_bass" if "moog" in prompt_low else "bass")
+            track_list.append({"role": "bass", "instrument": inst, "name": "Bass"})
+        if any(k in prompt_low for k in ("lead", "whine", "talkbox", "flute", "washint", "portamento", "glide")):
+            inst = "whine_lead" if ("whine" in prompt_low or "g-funk" in prompt_low or "g_funk" in genre_low) else "synth_lead"
+            track_list.append({"role": "lead", "instrument": inst, "name": "Lead"})
+        if any(k in prompt_low for k in ("pad", "choir", "strings", "ambient", "atmos")):
+            track_list.append({"role": "pad", "instrument": "warm_pad", "name": "Pad"})
+        if not track_list:
+            track_list = [
+                {"role": "drums", "instrument": "drum_kit", "name": "Drums"},
+                {"role": "bass", "instrument": "bass", "name": "Bass"},
+                {"role": "keys", "instrument": "rhodes", "name": "Keys"},
+                {"role": "lead", "instrument": "synth_lead", "name": "Lead"},
+            ]
+
+    # Role-specific neutral starting macros (clean studio headroom; high drive reserved for gritty/distorted cues)
+    role_baselines: Dict[str, Dict[str, float]] = {
+        "drums": {"tone": 0.55, "resonance": 0.22, "drive": 0.16, "attack": 0.08, "release": 0.32, "glide": 0.0, "breath": 0.10, "space": 0.18},
+        "bass": {"tone": 0.45, "resonance": 0.26, "drive": 0.18, "attack": 0.12, "release": 0.36, "glide": 0.12, "breath": 0.12, "space": 0.14},
+        "keys": {"tone": 0.52, "resonance": 0.22, "drive": 0.10, "attack": 0.16, "release": 0.48, "glide": 0.04, "breath": 0.24, "space": 0.32},
+        "lead": {"tone": 0.54, "resonance": 0.28, "drive": 0.12, "attack": 0.14, "release": 0.44, "glide": 0.22, "breath": 0.30, "space": 0.30},
+        "pad": {"tone": 0.46, "resonance": 0.24, "drive": 0.08, "attack": 0.48, "release": 0.68, "glide": 0.10, "breath": 0.38, "space": 0.52},
+        "strings": {"tone": 0.50, "resonance": 0.22, "drive": 0.08, "attack": 0.42, "release": 0.62, "glide": 0.08, "breath": 0.40, "space": 0.48},
+        "brass": {"tone": 0.58, "resonance": 0.30, "drive": 0.16, "attack": 0.20, "release": 0.38, "glide": 0.06, "breath": 0.34, "space": 0.28},
+        "guitar": {"tone": 0.54, "resonance": 0.24, "drive": 0.10, "attack": 0.10, "release": 0.44, "glide": 0.05, "breath": 0.22, "space": 0.28},
+    }
+
+    # Timbre cue checks (deterministic keyword matching)
+    has_dusty = any(k in cue_text for k in ("dusty", "lofi", "lo-fi", "lo_fi", "vintage", "tape", "vinyl", "analog"))
+    has_warm = any(k in cue_text for k in ("warm", "mellow", "cozy", "late-night", "late night", "midnight", "chill"))
+    has_dark = any(k in cue_text for k in ("dark", "moody", "brooding", "deep", "shadow", "sinister"))
+    has_bright = any(k in cue_text for k in ("bright", "crisp", "sparkl", "glossy", "shiny", "sharp", "airy", "crystal"))
+    has_silky = any(k in cue_text for k in ("silky", "smooth", "velvet", "creamy", "lush"))
+    has_punchy = any(k in cue_text for k in ("punchy", "snappy", "funky", "funk", "tight", "slap", "biting"))
+    has_gritty = any(k in cue_text for k in ("gritty", "dirty", "distort", "overdrive", "fuzz", "crunchy", "aggressive", "saturat", "raw"))
+    has_wide = any(k in cue_text for k in ("wide", "spacious", "ethereal", "ambient", "atmospher", "dreamy", "cinematic"))
+    has_wet = any(k in cue_text for k in ("wet", "drench", "cavern", "reverb", "washed"))
+    has_dry = any(k in cue_text for k in ("dry", "intimate", "upfront", "close", "dead"))
+    has_glide = any(k in cue_text for k in ("glide", "portamento", "slide", "whine", "whining", "g-funk", "g_funk", "west_coast", "west coast"))
+    has_vibrato = any(k in cue_text for k in ("vibrato", "expressive", "breathy", "singing", "soulful", "silky"))
+
+    matched_cues: List[str] = []
+    if has_dusty:
+        matched_cues.append("dusty")
+    if has_warm:
+        matched_cues.append("warm")
+    if has_dark:
+        matched_cues.append("dark")
+    if has_bright:
+        matched_cues.append("bright")
+    if has_silky:
+        matched_cues.append("silky")
+    if has_punchy:
+        matched_cues.append("punchy")
+    if has_gritty:
+        matched_cues.append("gritty")
+    if has_wide:
+        matched_cues.append("spacious")
+    if has_wet:
+        matched_cues.append("wet")
+    if has_dry:
+        matched_cues.append("dry")
+    if has_glide:
+        matched_cues.append("glide")
+    if has_vibrato:
+        matched_cues.append("vibrato")
+
+    out_tracks: List[Dict[str, Any]] = []
+    for idx, tr in enumerate(track_list):
+        role = str(tr.get("role") or "keys").strip().lower()
+        inst = str(tr.get("instrument") or role).strip()
+        name = str(tr.get("name") or inst or role).strip() or role
+        if role == "fx":
+            continue
+
+        preset = _select_builtin_preset_for_track(role, inst, prompt_low, genre_low)
+        m = dict(role_baselines.get(role, role_baselines["keys"]))
+
+        is_melodic_lead = role in ("lead", "pad", "strings")
+        is_bass_or_lead = role in ("lead", "bass")
+        is_percussive = role == "drums"
+
+        if has_dusty:
+            m["tone"] -= 0.12
+            m["drive"] += 0.06
+            m["breath"] += 0.10 if not is_percussive else 0.04
+            m["space"] += 0.10
+        if has_warm:
+            m["tone"] -= 0.10
+            m["resonance"] -= 0.04
+            m["drive"] += 0.04
+            m["release"] += 0.10
+            m["space"] += 0.12
+        if has_dark:
+            m["tone"] -= 0.22
+            m["resonance"] += 0.06
+            m["space"] += 0.12
+        if has_bright:
+            m["tone"] += 0.24
+            m["resonance"] += 0.08
+            m["breath"] += 0.06
+        if has_silky:
+            m["tone"] -= 0.03
+            m["attack"] += 0.04 if not is_percussive else 0.0
+            m["release"] += 0.12
+            m["breath"] += 0.16 if not is_percussive else 0.02
+            if is_melodic_lead:
+                m["glide"] += 0.10
+        if has_punchy:
+            m["attack"] -= 0.10
+            m["drive"] += 0.08
+            m["resonance"] += 0.14
+            m["release"] -= 0.10
+            m["space"] -= 0.08
+        if has_gritty:
+            m["drive"] += 0.35
+            m["resonance"] += 0.08
+        if has_wide:
+            m["space"] += 0.28
+            m["release"] += 0.16
+            if role in ("pad", "strings", "keys"):
+                m["attack"] += 0.06
+        if has_wet:
+            m["space"] += 0.32
+            m["release"] += 0.14
+        if has_dry:
+            m["space"] -= 0.26
+            m["release"] -= 0.10
+        if has_glide and is_bass_or_lead:
+            m["glide"] += 0.44 if role == "lead" else 0.30
+        if has_vibrato and not is_percussive:
+            m["breath"] += 0.26 if role == "lead" else 0.16
+
+        # Strict clean-drive staging: keep warm/dusty/funk tracks musical and fuzz-free
+        # unless explicit distortion keywords (`has_gritty`) were requested.
+        if has_gritty:
+            m["drive"] = min(m["drive"], 0.75)
+        elif role in ("keys", "pad", "strings", "lead", "guitar"):
+            m["drive"] = min(m["drive"], 0.24)
+        else:
+            m["drive"] = min(m["drive"], 0.28)
+
+        # Bound macros musically (keep drums glide at 0.0)
+        if is_percussive:
+            m["glide"] = 0.0
+        bounded_macros = {k: _clamp_unit_macro(v) for k, v in m.items()}
+
+        cue_summary = ", ".join(matched_cues[:4]) if matched_cues else (genre_low or "balanced studio")
+        rationale = f"Auto-shaped {role} ({cue_summary}) via {preset}"[:120]
+
+        out_tracks.append(
+            {
+                "track_ref": {
+                    "index": idx,
+                    "role": role,
+                    "name": name,
+                },
+                "preset": preset,
+                "macros": bounded_macros,
+                "source": "ai",
+                "confidence": 0.68,
+                "rationale": rationale,
+            }
+        )
+
+    payload: Dict[str, Any] = {
+        "schema_version": "synth_macros_v1",
+        "tracks": out_tracks,
+    }
+    if plan_hash:
+        payload["plan_hash"] = plan_hash
+
+    return validate_synth_macros(payload).to_schema_dict()
+
+
+_MOTIF_KEY_TO_PC: Dict[str, int] = {
+    "C": 0, "B#": 0, "C#": 1, "Db": 1, "DB": 1,
+    "D": 2, "D#": 3, "Eb": 3, "EB": 3,
+    "E": 4, "Fb": 4, "FB": 4, "F": 5, "E#": 5,
+    "F#": 6, "Gb": 6, "GB": 6, "G": 7,
+    "G#": 8, "Ab": 8, "AB": 8, "A": 9,
+    "A#": 10, "Bb": 10, "BB": 10, "B": 11, "Cb": 11, "CB": 11,
+}
+
+
+def _motif_tonic_pc(key: str) -> int:
+    cleaned = str(key or "C").strip()
+    if cleaned in _MOTIF_KEY_TO_PC:
+        return _MOTIF_KEY_TO_PC[cleaned]
+    if len(cleaned) >= 2 and cleaned[:2] in _MOTIF_KEY_TO_PC:
+        return _MOTIF_KEY_TO_PC[cleaned[:2]]
+    upper = cleaned.upper()
+    if upper in _MOTIF_KEY_TO_PC:
+        return _MOTIF_KEY_TO_PC[upper]
+    if upper and upper[0] in _MOTIF_KEY_TO_PC:
+        return _MOTIF_KEY_TO_PC[upper[0]]
+    return 0
+
+
+def _compute_dict_events_rest_ratio(events: Sequence[Dict[str, Any]], total_beats: float) -> float:
+    if total_beats <= 0.0:
+        return 1.0
+    intervals: List[Tuple[float, float]] = []
+    for ev in events:
+        b = float(ev["beat"])
+        d = float(ev["duration"])
+        s = max(0.0, min(total_beats, b))
+        e = max(s, min(total_beats, b + d))
+        if e > s + 1e-6:
+            intervals.append((s, e))
+    if not intervals:
+        return 1.0
+    intervals.sort(key=lambda iv: (iv[0], iv[1]))
+    merged: List[List[float]] = [[intervals[0][0], intervals[0][1]]]
+    for s, e in intervals[1:]:
+        if s <= merged[-1][1] + 1e-6:
+            if e > merged[-1][1]:
+                merged[-1][1] = e
+        else:
+            merged.append([s, e])
+    covered = sum(e - s for s, e in merged)
+    return max(0.0, 1.0 - (covered / total_beats))
+
+
+def _shape_lead_events_rest_window(
+    events: List[Dict[str, Any]],
+    total_beats: float,
+    *,
+    min_rest: float,
+    max_rest: float,
+) -> List[Dict[str, Any]]:
+    """Trim or gently elongate non-overlapping durations so lead rest ratio sits inside [min_rest, max_rest]."""
+    if not events or total_beats <= 0.0:
+        return events
+    shaped = [dict(ev) for ev in sorted(events, key=lambda e: float(e["beat"]))]
+
+    # First ensure non-overlapping clean phrasing
+    for idx, ev in enumerate(shaped):
+        b = float(ev["beat"])
+        nxt_b = float(shaped[idx + 1]["beat"]) if idx + 1 < len(shaped) else total_beats
+        max_dur = max(0.25, min(total_beats - b, nxt_b - b))
+        ev["duration"] = round(max(0.25, min(float(ev["duration"]), max_dur)), 4)
+
+    rest = _compute_dict_events_rest_ratio(shaped, total_beats)
+    if rest < min_rest:
+        cur_cov = max(0.01, 1.0 - rest)
+        target_cov = max(0.30, 1.0 - min(max_rest - 0.02, min_rest + 0.04))
+        scale = min(0.95, target_cov / cur_cov)
+        for ev in shaped:
+            ev["duration"] = round(max(0.25, float(ev["duration"]) * scale), 4)
+    elif rest > max_rest:
+        cur_cov = max(0.01, 1.0 - rest)
+        target_cov = min(0.75, 1.0 - max(min_rest + 0.02, max_rest - 0.04))
+        scale = max(1.05, target_cov / cur_cov)
+        for idx, ev in enumerate(shaped):
+            b = float(ev["beat"])
+            nxt_b = float(shaped[idx + 1]["beat"]) if idx + 1 < len(shaped) else total_beats
+            # Leave at least a 0.25-beat breath before next note unless already close
+            room = max(float(ev["duration"]), min(total_beats - b, nxt_b - b - 0.25))
+            new_dur = min(room, float(ev["duration"]) * scale, 2.5)
+            ev["duration"] = round(max(0.25, new_dur), 4)
+
+    return shaped
+
+
+def synthesize_prompt_driven_motifs(
+    prompt: str,
+    genre: str,
+    key: str = "C",
+    mode: str = "minor",
+    chord_symbols: Sequence[str] = (),
+    seed: Optional[int] = None,
+    plan_hash: str = "",
+) -> Dict[str, Any]:
+    """Deterministic prompt-driven ``custom_motifs_v1`` composer for Apollo Local.
+
+    Deterministically seeded from ``(prompt.strip().lower(), genre, key, mode, seed)``
+    so distinct prompts compose audibly & structurally distinct 2-bar / 4-bar motifs
+    for ``lead``, ``bass``, and ``keys`` while responding musically to timbre, groove,
+    articulation, and mood keywords. Guaranteed schema-valid, in-range, clash-free,
+    and breathing-safe via ``sanitize_and_validate_custom_motifs``.
+    """
+    from ..agent_runtime.daw_tools import sanitize_and_validate_custom_motifs
+    from apollo_colab_kit.schemas.custom_motifs import validate_custom_motifs
+
+    prompt_raw = str(prompt or "").strip()
+    prompt_norm = re.sub(r"\s+", " ", prompt_raw.lower())
+    genre_norm = normalize_genre(genre or "") if genre else ""
+    eff_key = str(key or "C").strip() or "C"
+    eff_mode = str(mode or "minor").strip().lower() or "minor"
+    seed_token = "" if seed is None else str(int(seed))
+
+    seed_material = f"{prompt_norm}|{genre_norm}|{eff_key}|{eff_mode}|{seed_token}"
+    digest = hashlib.sha256(seed_material.encode("utf-8")).digest()
+    rng = random.Random(int.from_bytes(digest[:8], "big"))
+
+    # Prompt-driven musical style cues (strictly from prompt so distinct prompts
+    # in the same genre produce unmistakably distinct compositional identities)
+    has_silky_glide = any(
+        k in prompt_norm
+        for k in ("silky", "portamento", "glide", "whine", "whining", "slide", "singing", "legato", "smooth", "velvet", "soaring")
+    )
+    has_chill_sparse = any(
+        k in prompt_norm
+        for k in ("late-night", "late night", "midnight", "chill", "dusty", "mellow", "sparse", "laid-back", "laid back", "dreamy", "lofi", "lo-fi", "warm", "ambient", "slow", "relaxed")
+    )
+    has_bouncy_funk = any(
+        k in prompt_norm
+        for k in ("bouncy", "groovy", "funky", "upbeat", "energetic", "party", "anthem", "dance", "punchy", "slap", "bright", "hyped", "driving", "club", "fast")
+    )
+    has_dark_moody = any(
+        k in prompt_norm
+        for k in ("dark", "moody", "cinematic", "brooding", "sinister", "tense", "haunting", "noir", "shadow", "melancholy", "dramatic", "ominous", "sad")
+    )
+
+    tonic_pc = _motif_tonic_pc(eff_key)
+    lead_base_oct = 5 if tonic_pc <= 5 else 4
+    lead_tonic_midi = (lead_base_oct + 1) * 12 + tonic_pc
+
+    # Choose 2-bar or 4-bar phrase span based on style & prompt hash
+    if has_silky_glide or has_dark_moody:
+        lead_bars = 4 if (len(chord_symbols) >= 4 or rng.random() < 0.72) else 2
+    elif has_chill_sparse:
+        lead_bars = 4 if rng.random() < 0.60 else 2
+    elif has_bouncy_funk:
+        lead_bars = 2 if rng.random() < 0.65 else 4
+    else:
+        lead_bars = 4 if rng.random() < 0.50 else 2
+
+    bass_bars = 2 if (has_bouncy_funk and rng.random() < 0.75) else (4 if (lead_bars == 4 and rng.random() < 0.55) else 2)
+    keys_bars = lead_bars if rng.random() < 0.65 else 2
+
+    def _clamp_vel(v: int, lo: int, hi: int) -> int:
+        return max(lo, min(hi, int(v)))
+
+    # -------------------------------------------------------------------------
+    # 1. LEAD MOTIF
+    # -------------------------------------------------------------------------
+    lead_total_beats = float(lead_bars) * 4.0
+    lead_events: List[Dict[str, Any]] = []
+    lead_tags: List[str] = []
+
+    if has_silky_glide:
+        lead_tags.append("silky-glide")
+    if has_chill_sparse:
+        lead_tags.append("late-night-spacious")
+    if has_bouncy_funk:
+        lead_tags.append("bouncy-hook")
+    if has_dark_moody:
+        lead_tags.append("dark-tension")
+    if not lead_tags:
+        lead_tags.append(genre_norm or "balanced-melodic")
+
+    if has_dark_moody and not has_bouncy_funk:
+        # Descending minor-6th (5 -> 0) and short off-beat b2 tension passing tones + dramatic rests
+        v_lo, v_hi = (68, 86) if has_chill_sparse else (74, 94)
+        dark_rhythms_2 = [
+            [(0.0, 1.25, "legato"), (2.5, 0.5, "glide" if has_silky_glide else "legato"), (3.0, 1.0, "normal"), (5.5, 0.5, "legato"), (6.0, 1.25, "normal")],
+            [(0.5, 1.0, "legato"), (2.0, 1.25, "normal"), (4.5, 0.5, "glide" if has_silky_glide else "legato"), (5.0, 1.25, "legato")],
+            [(0.0, 1.5, "normal"), (3.5, 0.5, "legato"), (4.0, 1.0, "accent"), (6.5, 0.5, "legato"), (7.0, 0.75, "normal")],
+        ]
+        dark_contours = [
+            [5, "b2", 0, 2, 0],
+            [5, 4, "b2", 0, 2],
+            [7, 5, "b2", 0, 4],
+            [4, 5, 2, "b2", 0],
+        ]
+        base_rhythm = list(rng.choice(dark_rhythms_2))
+        contour = list(rng.choice(dark_contours))
+        # Tile with variation into 4 bars when lead_bars == 4
+        slots = list(base_rhythm)
+        if lead_bars == 4:
+            shift = rng.choice([0.0, 0.5])
+            for idx_s, (bt, dur, art) in enumerate(base_rhythm):
+                nb = round(bt + 8.0 + (shift if idx_s == 0 and bt == 0.0 else 0.0), 4)
+                if nb + dur <= lead_total_beats - 0.5:
+                    slots.append((nb, dur, art))
+
+        for i, (bt, dur, art) in enumerate(slots):
+            tok = contour[i % len(contour)]
+            vel = _clamp_vel(rng.randint(v_lo, v_hi) + (6 if bt % 4.0 == 0.0 else 0), v_lo, v_hi)
+            if tok == "b2" and abs(bt - round(bt)) > 1e-6 and dur <= 0.5:
+                lead_events.append(
+                    {
+                        "beat": round(bt, 4),
+                        "duration": round(dur, 4),
+                        "velocity": _clamp_vel(vel - 6, v_lo, v_hi),
+                        "midi_note": max(60, min(86, lead_tonic_midi + 1)),
+                        "octave_offset": 0,
+                        "articulation": art,
+                    }
+                )
+            else:
+                deg = 5 if tok == "b2" else int(tok)
+                oct_off = 1 if (has_silky_glide and deg <= 2 and tonic_pc >= 5) else 0
+                lead_events.append(
+                    {
+                        "beat": round(bt, 4),
+                        "duration": round(dur, 4),
+                        "velocity": vel,
+                        "scale_degree": deg,
+                        "octave_offset": oct_off,
+                        "articulation": "glide" if (has_silky_glide and i % 2 == 1) else art,
+                    }
+                )
+        lead_events = _shape_lead_events_rest_window(lead_events, lead_total_beats, min_rest=0.45, max_rest=0.60)
+
+    elif has_silky_glide:
+        # Expressive high-register lyrical legato/glide whine phrases with >=30% rest (40-55% if chill/late-night)
+        v_lo, v_hi = (68, 86) if has_chill_sparse else (80, 96)
+        silky_rhythms_2 = [
+            [(0.0, 1.25, "glide"), (1.5, 0.75, "legato"), (2.5, 1.0, "glide"), (5.0, 1.25, "legato")],
+            [(0.5, 1.0, "glide"), (2.0, 1.25, "legato"), (4.5, 1.0, "glide"), (6.0, 1.0, "legato")],
+            [(0.0, 1.0, "legato"), (1.5, 1.25, "glide"), (4.0, 1.0, "glide"), (5.5, 1.0, "legato")],
+            [(0.25, 1.0, "glide"), (1.75, 1.0, "legato"), (4.0, 1.25, "glide"), (6.0, 0.75, "legato")],
+            [(0.0, 1.5, "glide"), (2.0, 0.75, "legato"), (4.5, 1.25, "glide"), (6.25, 0.75, "normal")],
+        ]
+        silky_contours = [
+            [0, 6, 7, 4, 2, 0],
+            [4, 6, 8, 7, 4, 2],
+            [2, 4, 6, 7, 6, 4],
+            [0, 4, 6, 8, 7, 6],
+            [6, 7, 8, 6, 4, 2],
+            [4, 7, 6, 4, 2, 0],
+        ]
+        base_rhythm = list(rng.choice(silky_rhythms_2))
+        contour = list(rng.choice(silky_contours))
+        rot = rng.randrange(len(contour))
+        contour = contour[rot:] + contour[:rot]
+
+        slots = list(base_rhythm)
+        if lead_bars == 4:
+            second_half = list(rng.choice(silky_rhythms_2))
+            for bt, dur, art in second_half:
+                nb = round(bt + 8.0, 4)
+                if nb + dur <= lead_total_beats - 0.5:
+                    slots.append((nb, dur, art))
+
+        for i, (bt, dur, art) in enumerate(slots):
+            deg = int(contour[i % len(contour)])
+            # Lift low/mid scale degrees into singing whine register cleanly inside [60..86]
+            if deg in (0, 1, 2) and (tonic_pc >= 5 or deg == 0):
+                oct_off = 1
+            else:
+                oct_off = 0
+            # Keep glide prominent on expressive transitions
+            eff_art = "glide" if (art == "glide" or i % 2 == 0) else "legato"
+            vel = _clamp_vel(rng.randint(v_lo, v_hi), v_lo, v_hi)
+            lead_events.append(
+                {
+                    "beat": round(bt, 4),
+                    "duration": round(dur, 4),
+                    "velocity": vel,
+                    "scale_degree": deg,
+                    "octave_offset": oct_off,
+                    "articulation": eff_art,
+                }
+            )
+        min_r, max_r = (0.40, 0.54) if has_chill_sparse else (0.34, 0.48)
+        lead_events = _shape_lead_events_rest_window(lead_events, lead_total_beats, min_rest=min_r, max_rest=max_r)
+
+    elif has_bouncy_funk:
+        # Punchy, syncopated 8th/16th accented funk/party hook
+        v_lo, v_hi = (88, 108)
+        bouncy_rhythms_2 = [
+            [(0.0, 0.5, "accent"), (0.75, 0.25, "staccato"), (1.5, 0.5, "accent"), (2.25, 0.5, "staccato"), (4.0, 0.5, "accent"), (4.75, 0.5, "normal"), (5.5, 0.5, "staccato"), (6.5, 0.75, "accent")],
+            [(0.0, 0.5, "accent"), (1.0, 0.25, "staccato"), (1.5, 0.5, "accent"), (2.5, 0.5, "normal"), (3.25, 0.25, "staccato"), (4.0, 0.75, "accent"), (5.25, 0.5, "staccato"), (6.0, 0.5, "accent")],
+            [(0.25, 0.5, "accent"), (1.0, 0.5, "staccato"), (1.75, 0.5, "accent"), (2.75, 0.5, "normal"), (4.0, 0.5, "accent"), (4.75, 0.25, "staccato"), (5.5, 0.5, "accent"), (6.25, 0.75, "normal")],
+            [(0.0, 0.75, "accent"), (1.25, 0.25, "staccato"), (1.75, 0.5, "accent"), (2.5, 0.5, "staccato"), (4.5, 0.5, "accent"), (5.25, 0.5, "staccato"), (6.0, 0.75, "accent")],
+        ]
+        bouncy_contours = [
+            [0, 2, 4, 7, 6, 4, 2, 0],
+            [4, 4, 6, 7, 4, 2, 4, 0],
+            [0, 4, 2, 4, 6, 7, 6, 4],
+            [2, 4, 7, 6, 4, 2, 0, 4],
+            [7, 6, 4, 2, 4, 6, 4, 0],
+        ]
+        base_rhythm = list(rng.choice(bouncy_rhythms_2))
+        contour = list(rng.choice(bouncy_contours))
+        rot = rng.randrange(len(contour))
+        contour = contour[rot:] + contour[:rot]
+
+        slots = list(base_rhythm)
+        if lead_bars == 4:
+            alt_rhythm = list(rng.choice(bouncy_rhythms_2))
+            for bt, dur, art in alt_rhythm:
+                nb = round(bt + 8.0, 4)
+                if nb + dur <= lead_total_beats - 0.25:
+                    slots.append((nb, dur, art))
+
+        for i, (bt, dur, art) in enumerate(slots):
+            deg = int(contour[i % len(contour)])
+            vel = _clamp_vel(rng.randint(96, v_hi) if art == "accent" else rng.randint(v_lo, 98), v_lo, v_hi)
+            lead_events.append(
+                {
+                    "beat": round(bt, 4),
+                    "duration": round(dur, 4),
+                    "velocity": vel,
+                    "scale_degree": deg,
+                    "octave_offset": 0,
+                    "articulation": art,
+                }
+            )
+        lead_events = _shape_lead_events_rest_window(lead_events, lead_total_beats, min_rest=0.30, max_rest=0.45)
+
+    elif has_chill_sparse:
+        # Laid-back spacious syncopated motif (40-55% breathing rest), soft velocities (68-86), soulful m7/9 leaps
+        v_lo, v_hi = (68, 86)
+        chill_rhythms_2 = [
+            [(0.5, 1.0, "legato"), (2.0, 0.75, "normal"), (4.5, 1.0, "legato"), (6.0, 1.0, "normal")],
+            [(0.0, 1.0, "normal"), (2.5, 0.75, "legato"), (4.0, 1.25, "legato"), (6.25, 0.75, "normal")],
+            [(0.5, 1.25, "legato"), (2.5, 0.75, "normal"), (5.0, 1.0, "legato"), (6.5, 0.75, "normal")],
+            [(0.0, 0.75, "normal"), (1.5, 1.0, "legato"), (4.5, 1.25, "legato"), (6.5, 0.75, "normal")],
+        ]
+        chill_contours = [
+            [0, 6, 4, 2, 8, 6],
+            [2, 8, 6, 4, 0, 2],
+            [4, 6, 8, 7, 4, 2],
+            [0, 4, 6, 8, 6, 4],
+        ]
+        base_rhythm = list(rng.choice(chill_rhythms_2))
+        contour = list(rng.choice(chill_contours))
+        rot = rng.randrange(len(contour))
+        contour = contour[rot:] + contour[:rot]
+
+        slots = list(base_rhythm)
+        if lead_bars == 4:
+            alt_rhythm = list(rng.choice(chill_rhythms_2))
+            for bt, dur, art in alt_rhythm:
+                nb = round(bt + 8.0, 4)
+                if nb + dur <= lead_total_beats - 0.5:
+                    slots.append((nb, dur, art))
+
+        for i, (bt, dur, art) in enumerate(slots):
+            deg = int(contour[i % len(contour)])
+            vel = _clamp_vel(rng.randint(v_lo, v_hi), v_lo, v_hi)
+            lead_events.append(
+                {
+                    "beat": round(bt, 4),
+                    "duration": round(dur, 4),
+                    "velocity": vel,
+                    "scale_degree": deg,
+                    "octave_offset": 0,
+                    "articulation": art,
+                }
+            )
+        lead_events = _shape_lead_events_rest_window(lead_events, lead_total_beats, min_rest=0.42, max_rest=0.54)
+
+    else:
+        # Balanced, prompt-seeded musical lead phrase
+        v_lo, v_hi = (80, 96)
+        neutral_rhythms_2 = [
+            [(0.0, 0.75, "normal"), (1.0, 0.75, "legato"), (2.5, 1.0, "normal"), (4.0, 0.75, "accent"), (5.5, 1.0, "legato")],
+            [(0.5, 0.75, "normal"), (1.5, 0.75, "normal"), (3.0, 0.75, "accent"), (4.5, 1.0, "legato"), (6.0, 0.75, "normal")],
+            [(0.0, 1.0, "accent"), (1.5, 0.5, "staccato"), (2.5, 1.0, "legato"), (4.5, 0.75, "normal"), (5.75, 1.0, "normal")],
+            [(0.0, 0.5, "normal"), (1.0, 1.0, "legato"), (2.75, 0.75, "normal"), (4.0, 1.0, "accent"), (5.5, 0.75, "normal")],
+        ]
+        neutral_contours = [
+            [0, 2, 4, 6, 4, 2],
+            [4, 2, 0, 2, 4, 7],
+            [2, 4, 6, 4, 2, 0],
+            [0, 4, 3, 2, 4, 0],
+        ]
+        base_rhythm = list(rng.choice(neutral_rhythms_2))
+        contour = list(rng.choice(neutral_contours))
+        rot = rng.randrange(len(contour))
+        contour = contour[rot:] + contour[:rot]
+
+        slots = list(base_rhythm)
+        if lead_bars == 4:
+            alt_rhythm = list(rng.choice(neutral_rhythms_2))
+            for bt, dur, art in alt_rhythm:
+                nb = round(bt + 8.0, 4)
+                if nb + dur <= lead_total_beats - 0.5:
+                    slots.append((nb, dur, art))
+
+        for i, (bt, dur, art) in enumerate(slots):
+            deg = int(contour[i % len(contour)])
+            vel = _clamp_vel(rng.randint(v_lo, v_hi), v_lo, v_hi)
+            lead_events.append(
+                {
+                    "beat": round(bt, 4),
+                    "duration": round(dur, 4),
+                    "velocity": vel,
+                    "scale_degree": deg,
+                    "octave_offset": 0,
+                    "articulation": art,
+                }
+            )
+        lead_events = _shape_lead_events_rest_window(lead_events, lead_total_beats, min_rest=0.35, max_rest=0.50)
+
+    # -------------------------------------------------------------------------
+    # 2. BASS MOTIF (scale_degree=0 locks cleanly to active chord root)
+    # -------------------------------------------------------------------------
+    bass_total_beats = float(bass_bars) * 4.0
+    bass_events: List[Dict[str, Any]] = []
+
+    if has_bouncy_funk:
+        bass_patterns_2 = [
+            [(0.0, 0.5, 0, 0, "accent"), (0.75, 0.25, 0, 1, "staccato"), (1.5, 0.5, 4, 0, "staccato"), (2.25, 0.5, 6, 0, "accent"), (3.5, 0.25, 4, 0, "staccato"), (4.0, 0.5, 0, 0, "accent"), (4.75, 0.25, 7, 0, "staccato"), (5.5, 0.5, 2, 0, "normal"), (6.5, 0.5, 6, 0, "accent"), (7.25, 0.25, 4, 0, "staccato")],
+            [(0.0, 0.5, 0, 0, "accent"), (1.0, 0.25, 4, 0, "staccato"), (1.5, 0.5, 0, 1, "accent"), (2.5, 0.5, 6, 0, "staccato"), (3.25, 0.5, 4, 0, "normal"), (4.0, 0.5, 0, 0, "accent"), (5.0, 0.25, 2, 0, "staccato"), (5.5, 0.5, 4, 0, "accent"), (6.75, 0.5, 6, 0, "staccato")],
+            [(0.0, 0.75, 0, 0, "accent"), (1.25, 0.25, 6, 0, "staccato"), (1.75, 0.5, 4, 0, "accent"), (2.75, 0.5, 0, 1, "staccato"), (4.0, 0.5, 0, 0, "accent"), (4.75, 0.25, 4, 0, "staccato"), (5.5, 0.5, 6, 0, "accent"), (6.5, 0.5, 4, 0, "normal"), (7.5, 0.25, 2, 0, "staccato")],
+        ]
+        bv_lo, bv_hi = (90, 112)
+    elif has_dark_moody:
+        bass_patterns_2 = [
+            [(0.0, 1.5, 0, 0, "legato"), (2.5, 1.0, 5, 0, "normal"), (4.0, 1.5, 0, 0, "legato"), (6.5, 1.0, 4, 0, "normal")],
+            [(0.0, 1.75, 0, 0, "legato"), (3.0, 0.75, 2, 0, "normal"), (4.0, 1.5, 0, 0, "legato"), (6.0, 1.25, 5, 0, "legato")],
+            [(0.0, 1.5, 0, 0, "accent"), (2.0, 1.0, 4, 0, "legato"), (4.5, 1.5, 0, 0, "legato"), (6.75, 0.75, 5, 0, "normal")],
+        ]
+        bv_lo, bv_hi = (78, 96)
+    elif has_chill_sparse or has_silky_glide:
+        slide_art = "glide" if has_silky_glide else "legato"
+        bass_patterns_2 = [
+            [(0.0, 1.25, 0, 0, "legato"), (2.5, 0.75, 4, 0, slide_art), (3.5, 0.5, 6, 0, "normal"), (4.0, 1.25, 0, 0, "legato"), (6.25, 0.75, 4, 0, slide_art)],
+            [(0.0, 1.0, 0, 0, "legato"), (1.5, 0.75, 6, 0, slide_art), (4.0, 1.25, 0, 0, "legato"), (5.75, 0.75, 2, 0, "normal"), (6.75, 0.75, 4, 0, slide_art)],
+            [(0.0, 1.5, 0, 0, "legato"), (2.75, 0.75, 4, 0, slide_art), (4.0, 1.0, 0, 0, "normal"), (6.0, 1.0, 6, 0, slide_art)],
+        ]
+        bv_lo, bv_hi = (72, 88)
+    else:
+        bass_patterns_2 = [
+            [(0.0, 0.75, 0, 0, "accent"), (1.5, 0.5, 4, 0, "normal"), (2.5, 0.75, 2, 0, "normal"), (4.0, 1.0, 0, 0, "legato"), (6.0, 0.75, 6, 0, "normal")],
+            [(0.0, 1.0, 0, 0, "accent"), (2.0, 0.5, 4, 0, "staccato"), (3.0, 0.75, 6, 0, "normal"), (4.0, 0.75, 0, 0, "accent"), (5.5, 0.75, 4, 0, "normal")],
+            [(0.0, 0.75, 0, 0, "accent"), (1.75, 0.5, 2, 0, "normal"), (2.75, 0.75, 4, 0, "normal"), (4.0, 1.0, 0, 0, "normal"), (6.5, 0.5, 6, 0, "staccato")],
+        ]
+        bv_lo, bv_hi = (82, 100)
+
+    b_base = list(rng.choice(bass_patterns_2))
+    b_slots = list(b_base)
+    if bass_bars == 4:
+        b_second = list(rng.choice(bass_patterns_2))
+        for bt, dur, deg, oct_o, art in b_second:
+            nb = round(bt + 8.0, 4)
+            if nb + dur <= bass_total_beats:
+                b_slots.append((nb, dur, deg, oct_o, art))
+
+    for bt, dur, deg, oct_o, art in b_slots:
+        if bt >= bass_total_beats - 1e-6:
+            continue
+        clamped_d = round(min(dur, bass_total_beats - bt), 4)
+        vel = _clamp_vel(rng.randint(bv_lo, bv_hi) + (5 if deg == 0 and bt % 4.0 == 0.0 else 0), bv_lo, bv_hi)
+        bass_events.append(
+            {
+                "beat": round(bt, 4),
+                "duration": max(0.25, clamped_d),
+                "velocity": vel,
+                "scale_degree": int(deg),
+                "octave_offset": int(oct_o),
+                "articulation": art,
+            }
+        )
+
+    # -------------------------------------------------------------------------
+    # 3. KEYS MOTIF (harmonic comping voicings)
+    # -------------------------------------------------------------------------
+    keys_total_beats = float(keys_bars) * 4.0
+    keys_events: List[Dict[str, Any]] = []
+
+    if has_bouncy_funk:
+        keys_patterns_2 = [
+            [(0.0, 0.5, (0, 2, 6), "accent"), (0.75, 0.25, (2, 4), "staccato"), (1.5, 0.5, (0, 4, 6), "staccato"), (2.5, 0.5, (2, 4, 6), "accent"), (4.0, 0.5, (0, 2, 4), "accent"), (5.5, 0.25, (2, 6), "staccato"), (6.25, 0.5, (0, 4, 6), "accent")],
+            [(0.0, 0.5, (0, 2, 4), "accent"), (1.25, 0.25, (2, 6), "staccato"), (2.0, 0.5, (0, 4, 6), "staccato"), (3.25, 0.25, (2, 4), "staccato"), (4.0, 0.5, (0, 2, 6), "accent"), (5.25, 0.5, (2, 4, 6), "staccato"), (6.5, 0.5, (0, 4), "accent")],
+            [(0.5, 0.5, (0, 2, 6), "staccato"), (1.5, 0.5, (2, 4, 6), "accent"), (2.75, 0.25, (0, 4), "staccato"), (4.5, 0.5, (0, 2, 4), "accent"), (5.5, 0.5, (2, 4, 6), "staccato"), (6.75, 0.5, (0, 4, 6), "accent")],
+        ]
+        kv_lo, kv_hi = (82, 100)
+    elif has_dark_moody:
+        keys_patterns_2 = [
+            [(0.0, 1.75, (0, 2, 5), "legato"), (4.0, 1.5, (0, 4, 5), "legato"), (6.5, 1.0, (2, 5), "normal")],
+            [(0.0, 2.0, (0, 2, 4), "legato"), (3.5, 0.5, (2, 5), "normal"), (4.0, 1.75, (0, 2, 5), "legato")],
+        ]
+        kv_lo, kv_hi = (66, 84)
+    elif has_chill_sparse or has_silky_glide:
+        keys_patterns_2 = [
+            [(0.0, 1.5, (0, 2, 6), "legato"), (2.5, 1.0, (2, 4, 6), "normal"), (4.0, 1.5, (0, 4, 6), "legato"), (6.5, 1.0, (2, 6, 8), "normal")],
+            [(0.0, 1.25, (0, 2, 4), "legato"), (2.0, 1.25, (2, 4, 6), "legato"), (4.5, 1.25, (0, 2, 6), "legato"), (6.5, 1.0, (2, 4, 8), "normal")],
+            [(0.5, 1.25, (0, 2, 6), "legato"), (2.5, 1.0, (0, 4, 6), "normal"), (4.0, 1.5, (2, 4, 6), "legato"), (6.25, 1.0, (0, 2, 8), "normal")],
+        ]
+        kv_lo, kv_hi = (66, 82)
+    else:
+        keys_patterns_2 = [
+            [(0.0, 1.0, (0, 2, 4), "normal"), (2.0, 0.75, (2, 4, 6), "normal"), (4.0, 1.0, (0, 2, 6), "normal"), (6.0, 0.75, (0, 4, 6), "normal")],
+            [(0.0, 0.75, (0, 2, 6), "accent"), (1.5, 0.75, (2, 4), "normal"), (4.0, 1.0, (0, 2, 4), "legato"), (5.5, 0.75, (2, 4, 6), "normal")],
+        ]
+        kv_lo, kv_hi = (74, 90)
+
+    k_base = list(rng.choice(keys_patterns_2))
+    k_slots = list(k_base)
+    if keys_bars == 4:
+        k_second = list(rng.choice(keys_patterns_2))
+        for bt, dur, degs, art in k_second:
+            nb = round(bt + 8.0, 4)
+            if nb + dur <= keys_total_beats:
+                k_slots.append((nb, dur, degs, art))
+
+    for bt, dur, degs, art in k_slots:
+        if bt >= keys_total_beats - 1e-6:
+            continue
+        clamped_d = round(min(dur, keys_total_beats - bt), 4)
+        base_vel = rng.randint(kv_lo, kv_hi)
+        for v_idx, deg in enumerate(degs):
+            if len(keys_events) >= 60:
+                break
+            vel = _clamp_vel(base_vel - v_idx * 3, kv_lo, kv_hi)
+            keys_events.append(
+                {
+                    "beat": round(bt, 4),
+                    "duration": max(0.25, clamped_d),
+                    "velocity": vel,
+                    "scale_degree": int(deg),
+                    "octave_offset": 0,
+                    "articulation": art,
+                }
+            )
+
+    tag_summary = ", ".join(lead_tags[:3])
+    raw_payload: Dict[str, Any] = {
+        "schema_version": "custom_motifs_v1",
+        "motifs": [
+            {
+                "role": "lead",
+                "bars": lead_bars,
+                "source": "ai",
+                "rationale": f"Prompt-driven lead ({tag_summary}) in {eff_key} {eff_mode}"[:120],
+                "events": lead_events[:64],
+            },
+            {
+                "role": "bass",
+                "bars": bass_bars,
+                "source": "ai",
+                "rationale": f"Prompt-driven bass ({tag_summary}) pocket"[:120],
+                "events": bass_events[:64],
+            },
+            {
+                "role": "keys",
+                "bars": keys_bars,
+                "source": "ai",
+                "rationale": f"Prompt-driven keys ({tag_summary}) comping"[:120],
+                "events": keys_events[:64],
+            },
+        ],
+    }
+    if plan_hash:
+        raw_payload["plan_hash"] = plan_hash
+
+    validated_cm, _diag, _warns = sanitize_and_validate_custom_motifs(
+        raw_payload,
+        key=eff_key,
+        mode=eff_mode,
+        chord_symbols=chord_symbols,
+        genre=genre_norm,
+        plan_hash=plan_hash or None,
+    )
+    if validated_cm is not None:
+        return validated_cm
+    return validate_custom_motifs(raw_payload).to_schema_dict()
+
+
 class ApolloNeuralPlanner:
     """Coordinates Apollo Gemma 4 local/remote ScorePlanV1 planning for ``GenerationWorker``."""
 
@@ -2065,6 +3100,7 @@ class ApolloNeuralPlanner:
             "remote_http" if transport in ("remote_http", "local_llama_server") else "local_gguf"
         )
         candidate_plans: List[Dict[str, Any]] = []
+        candidate_sidecars: List[Dict[str, Any]] = []
         last_resp: Optional[NeuralGenerationResponse] = None
         total_latency_ms = 0.0
         merged_usage: Dict[str, Any] = {}
@@ -2135,6 +3171,31 @@ class ApolloNeuralPlanner:
                 # P3: ensure plan hygiene (aligned duration_bars & dynamic tension_curve std >= 0.08)
                 plan_dict = ensure_plan_hygiene(plan_dict)
                 candidate_plans.append(plan_dict)
+                # Capture optional sidecar custom_motifs / synth_macros from response details without polluting ScorePlanV1
+                resp_details = resp.details if isinstance(resp.details, dict) else {}
+                cand_cm = resp_details.get("custom_motifs")
+                cand_sm = resp_details.get("synth_macros")
+                raw_sidecar_src = resp_details.get("raw_payload") or resp_details.get("raw_text")
+                if raw_sidecar_src is not None and (cand_cm is None or cand_sm is None):
+                    try:
+                        parsed_sc = parse_neural_coproducer_payload(
+                            raw_sidecar_src,
+                            key=str(plan_dict.get("key") or "C"),
+                            mode=str(plan_dict.get("mode") or "minor"),
+                            genre=str(plan_dict.get("genre") or canonical_genre_id or ""),
+                        )
+                        if cand_cm is None:
+                            cand_cm = parsed_sc.get("custom_motifs")
+                        if cand_sm is None:
+                            cand_sm = parsed_sc.get("synth_macros")
+                    except Exception:
+                        pass
+                candidate_sidecars.append(
+                    {
+                        "custom_motifs": cand_cm,
+                        "synth_macros": cand_sm,
+                    }
+                )
             except Exception as exc:
                 override_err = f"{type(exc).__name__}: {exc}"
 
@@ -2258,6 +3319,93 @@ class ApolloNeuralPlanner:
                     "error_message": str(exc),
                 }
 
+        # Slice 11: Validate optional sidecar custom_motifs & synth_macros cleanly into diagnostics
+        # (NEVER polluting frozen selected_plan dict!)
+        selected_sidecars = candidate_sidecars[0] if candidate_sidecars else {}
+        if rsi_meta is not None and isinstance(rsi_meta.get("selected_candidate_index"), int):
+            sel_i = rsi_meta["selected_candidate_index"]
+            if 0 <= sel_i < len(candidate_sidecars):
+                selected_sidecars = candidate_sidecars[sel_i]
+
+        final_plan_hash = _plan_fingerprint(selected_plan)
+        final_key = str(selected_plan.get("key") or "C")
+        final_mode = str(selected_plan.get("mode") or "minor")
+        final_genre = str(selected_plan.get("genre") or canonical_genre_id or genre or "")
+        final_chords = [
+            str(cm.get("chord"))
+            for cm in (selected_plan.get("chord_map") or [])
+            if isinstance(cm, dict) and cm.get("chord")
+        ]
+
+        coproducer_warnings: List[str] = []
+        validated_custom_motifs: Optional[Dict[str, Any]] = None
+        motif_diagnostics: Optional[Dict[str, Any]] = None
+        validated_synth_macros: Optional[Dict[str, Any]] = None
+        try:
+            from ..agent_runtime.daw_tools import (
+                sanitize_and_validate_custom_motifs,
+                sanitize_and_validate_synth_macros,
+            )
+
+            raw_cm = selected_sidecars.get("custom_motifs")
+            if raw_cm is not None:
+                validated_custom_motifs, motif_diagnostics, cm_warns = sanitize_and_validate_custom_motifs(
+                    raw_cm,
+                    key=final_key,
+                    mode=final_mode,
+                    chord_symbols=final_chords,
+                    genre=final_genre,
+                    plan_hash=final_plan_hash,
+                )
+                coproducer_warnings.extend(cm_warns)
+
+            raw_sm = selected_sidecars.get("synth_macros")
+            if raw_sm is not None:
+                validated_synth_macros, sm_warns = sanitize_and_validate_synth_macros(
+                    raw_sm,
+                    plan_hash=final_plan_hash,
+                )
+                coproducer_warnings.extend(sm_warns)
+        except Exception as sc_exc:
+            coproducer_warnings.append(f"sidecar validation skipped ({sc_exc})")
+
+        # Deterministic prompt-driven custom motifs whenever local model omitted or dropped custom_motifs
+        eff_prompt_for_motifs = str(prompt or selected_plan.get("prompt") or "").strip()
+        if validated_custom_motifs is None and eff_prompt_for_motifs:
+            try:
+                synthesized_cm = synthesize_prompt_driven_motifs(
+                    prompt=eff_prompt_for_motifs,
+                    genre=final_genre,
+                    key=final_key,
+                    mode=final_mode,
+                    chord_symbols=final_chords,
+                    seed=variation_seed,
+                    plan_hash=final_plan_hash,
+                )
+                validated_custom_motifs, motif_diagnostics, cm_fb_warns = sanitize_and_validate_custom_motifs(
+                    synthesized_cm,
+                    key=final_key,
+                    mode=final_mode,
+                    chord_symbols=final_chords,
+                    genre=final_genre,
+                    plan_hash=final_plan_hash,
+                )
+                coproducer_warnings.extend(cm_fb_warns)
+            except Exception as cm_fb_exc:
+                coproducer_warnings.append(f"prompt-driven custom_motifs fallback skipped ({cm_fb_exc})")
+
+        # Deterministic prompt-aware fallback whenever local model omitted or dropped synth_macros
+        if validated_synth_macros is None:
+            try:
+                validated_synth_macros = synthesize_default_synth_macros(
+                    prompt=prompt or str(selected_plan.get("prompt") or ""),
+                    genre=final_genre,
+                    tracks=selected_plan.get("tracks"),
+                    plan_hash=final_plan_hash,
+                )
+            except Exception as fb_exc:
+                coproducer_warnings.append(f"default synth_macros fallback skipped ({fb_exc})")
+
         diag_out: Dict[str, Any] = {
             "mode": effective_mode,
             "attempted": True,
@@ -2278,6 +3426,14 @@ class ApolloNeuralPlanner:
             diag_out["verifier_diagnostic"] = verifier_diag_dict
         if rsi_meta is not None:
             diag_out["rsi_fast_loop"] = rsi_meta
+        if validated_custom_motifs is not None:
+            diag_out["custom_motifs"] = validated_custom_motifs
+        if motif_diagnostics is not None:
+            diag_out["motif_diagnostics"] = motif_diagnostics
+        if validated_synth_macros is not None:
+            diag_out["synth_macros"] = validated_synth_macros
+        if coproducer_warnings:
+            diag_out["coproducer_warnings"] = coproducer_warnings
 
         return NeuralPlanOutcome(
             score_plan=selected_plan,
@@ -2334,4 +3490,8 @@ __all__ = [
     "apply_request_overrides_to_plan",
     "apply_archetype_to_plan",
     "ensure_plan_hygiene",
+    "build_coproducer_system_prompt",
+    "parse_neural_coproducer_payload",
+    "synthesize_default_synth_macros",
+    "synthesize_prompt_driven_motifs",
 ]

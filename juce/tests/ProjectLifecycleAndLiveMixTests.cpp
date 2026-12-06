@@ -45,9 +45,11 @@
 #include "Audio/ExpansionInstrumentLoader.h"
 #include "Audio/SF2Instrument.h"
 #include "Audio/SFZInstrument.h"
+#include "Communication/Messages.h"
 #include "MainComponent.h"
 #include "Project/ProjectState.h"
 #include "UI/ApolloSynthInspector.h"
+#include "UI/TrackList/TrackHeaderComponent.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2622,6 +2624,449 @@ void testG7MacrosPersistenceAndUndoGate()
               << ", mmgRoundTripCorr=" << roundTripCorr
               << ", absentMaxDiff=" << absentMaxDiff << std::endl;
 }
+
+void testSlice11PopOutVisualizerScopeAndAiSynthMacros()
+{
+    std::cout << "[TEST 18] Slice 11 Pop-Out Visualizer, Scope Tap, SYN Button & AI Synth Macros..." << std::endl;
+
+    constexpr double sr = 48000.0;
+
+    // 1) Pop-out layout & Dual Live Visualizer + AI baseline markers & badge
+    {
+        UI::ApolloSynthInspector inspector;
+        const auto defMacros = mmg::ApolloAnalogSynth::getPresetDefaultMacros("analog:gfunk_whine_lead");
+        const std::array<float, 8> defArr {
+            defMacros.tone, defMacros.resonance, defMacros.drive, defMacros.attack,
+            defMacros.release, defMacros.glide, defMacros.breath, defMacros.space
+        };
+        const std::array<float, 8> aiArr {
+            0.48f, 0.28f, 0.20f, 0.14f, 0.44f, 0.68f, 0.56f, 0.34f
+        };
+
+        inspector.bindToTrack(0, "Whine Lead", "analog:gfunk_whine_lead", aiArr, defArr, true);
+        inspector.setAiBaselineMacros(aiArr, "ai");
+        inspector.setPoppedOut(true);
+        inspector.setBounds(0, 0, UI::ApolloSynthInspector::kPopOutWidth, UI::ApolloSynthInspector::kPopOutHeight);
+
+        EXPECT(inspector.getPreferredHeight() == 0);
+        EXPECT(inspector.areAllMacroSlidersLaidOut());
+        EXPECT(inspector.isVisualizerVisible());
+        EXPECT(inspector.getVisualizerBounds().getWidth() >= 400);
+        EXPECT(inspector.getVisualizerBounds().getHeight() >= 60);
+        EXPECT(inspector.hasAiBaselineMacros());
+        EXPECT(inspector.getMacroSourceBadgeText() == "AI");
+
+        inspector.setAiBaselineMacros(aiArr, "ai+user");
+        EXPECT(inspector.getMacroSourceBadgeText() == "AI+User");
+
+        inspector.setPoppedOut(false);
+        EXPECT(inspector.getPreferredHeight() == UI::ApolloSynthInspector::kExpandedHeight);
+        EXPECT(!inspector.isVisualizerTimerRunning());
+    }
+
+    // 2) Lock-free oscilloscope tap on AudioEngine ch 0
+    float scopePeak = 0.0f;
+    {
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, sr);
+        EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+        auto* tr = engine.getTrack(0);
+        EXPECT(tr != nullptr);
+        if (tr != nullptr)
+        {
+            juce::AudioBuffer<float> block(2, 1024);
+            block.clear();
+            tr->noteOn(67, 0.90f);
+            tr->renderNextBlock(block, 0, 1024);
+            tr->allNotesOff(false);
+        }
+
+        std::array<float, mmg::ApolloAnalogSynth::kScopeBufferSize> scopeBuf {};
+        EXPECT(engine.copyTrackSynthScopeSamples(0, scopeBuf.data(), static_cast<int>(scopeBuf.size())));
+        bool allFinite = true;
+        for (float s : scopeBuf)
+        {
+            if (!std::isfinite(s))
+                allFinite = false;
+            scopePeak = juce::jmax(scopePeak, std::abs(s));
+        }
+        EXPECT(allFinite);
+        EXPECT(scopePeak > 1e-4f);
+    }
+
+    // 3) Crisp SYN button width (>= 32px) on TrackHeaderComponent
+    {
+        UI::TrackHeaderComponent header(0);
+        header.setSelectedInstrument("analog:gfunk_whine_lead");
+        header.setBounds(0, 0, 220, 68);
+        EXPECT(header.isSynthInspectorButtonVisible());
+        EXPECT(header.getSynthInspectorButtonBounds().getWidth() >= 32);
+    }
+
+    // 4) Messages.h synth_macros & motif_diagnostics parsing + .mmg AI baseline round-trip (corr > 0.999)
+    const juce::String completeJson =
+        "{"
+        "\"schema_version\": 1,"
+        "\"task_id\": \"task-s11\","
+        "\"request_id\": \"req-s11\","
+        "\"success\": true,"
+        "\"midi_path\": \"song.mid\","
+        "\"audio_path\": \"song.wav\","
+        "\"synth_macros\": {"
+            "\"schema_version\": \"synth_macros_v1\","
+            "\"tracks\": [{"
+                "\"track_ref\": {\"index\": 0, \"role\": \"lead\", \"name\": \"Whine Lead\"},"
+                "\"preset\": \"analog:gfunk_whine_lead\","
+                "\"macros\": {"
+                    "\"tone\": 0.48, \"resonance\": 0.28, \"drive\": 0.20, \"attack\": 0.14,"
+                    "\"release\": 0.44, \"glide\": 0.68, \"breath\": 0.56, \"space\": 0.34"
+                "},"
+                "\"source\": \"ai\""
+            "}]"
+        "},"
+        "\"motif_diagnostics\": {"
+            "\"accepted_roles\": [\"lead\", \"bass\"],"
+            "\"fallback_roles\": [],"
+            "\"repaired_events_count\": 0,"
+            "\"preserved_passing_tones_count\": 1"
+        "}"
+        "}";
+
+    const auto parsedResult = GenerationResult::fromJson(completeJson);
+    EXPECT(parsedResult.success);
+    EXPECT(parsedResult.synthMacrosJson.isNotEmpty());
+    EXPECT(parsedResult.motifDiagnosticsJson.isNotEmpty());
+
+    // Also verify metadata-nested fallback extraction
+    const juce::String metaFallbackJson =
+        "{"
+        "\"schema_version\": 1,"
+        "\"success\": true,"
+        "\"metadata\": {"
+            "\"synth_macros\": {\"schema_version\": \"synth_macros_v1\", \"tracks\": []},"
+            "\"motif_diagnostics\": {\"accepted_roles\": [\"lead\"]}"
+        "}"
+        "}";
+    const auto parsedMeta = GenerationResult::fromJson(metaFallbackJson);
+    EXPECT(parsedMeta.synthMacrosJson.isNotEmpty());
+    EXPECT(parsedMeta.motifDiagnosticsJson.isNotEmpty());
+
+    const auto specs = GenerationResult::parseAiSynthMacros(parsedResult.synthMacrosJson);
+    EXPECT(specs.size() == 1);
+    EXPECT(specs[0].preset == "analog:gfunk_whine_lead");
+    EXPECT(specs[0].source == "ai");
+    EXPECT(specs[0].trackIndex == 0);
+    EXPECT(specs[0].trackRole == "lead");
+    EXPECT(specs[0].trackName == "Whine Lead");
+    EXPECT_NEAR(specs[0].macros[0], 0.48f, 1e-4f);
+    EXPECT_NEAR(specs[0].macros[5], 0.68f, 1e-4f);
+    EXPECT(specs[0].macrosJson.isNotEmpty());
+
+    ScopedTempDir tmp("apollo_s11_ai_macros");
+    const juce::File aiMmg = tmp.dir.getChildFile("AiMacrosRoundTrip.mmg");
+    const juce::File wavBefore = tmp.dir.getChildFile("s11_before.wav");
+    const juce::File wavAfter  = tmp.dir.getChildFile("s11_after.wav");
+
+    {
+        AppState appA;
+        auto& psA = appA.getProjectState();
+        psA.newProject();
+        appA.setBPM(96);
+        psA.setPreferLiveMix(true);
+
+        auto t0 = psA.getTrackNode(0);
+        t0.setProperty(Project::IDs::name, "Whine Lead", nullptr);
+        t0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+        t0.setProperty(Project::IDs::instrumentId, specs[0].preset, nullptr);
+        for (int i = 0; i < 8; ++i)
+            psA.setTrackSynthMacro(0, i, specs[0].macros[static_cast<size_t>(i)], false);
+        t0.setProperty(Project::IDs::synthMacroSource, "ai", nullptr);
+        t0.setProperty(Project::IDs::synthMacroAiBaseline, specs[0].macrosJson, nullptr);
+        psA.addNote(0, 74, 0.0, 1.5, 112);
+        psA.addNote(0, 79, 1.5, 1.5, 118);
+
+        EXPECT(appA.saveProjectAs(aiMmg));
+
+        mmg::AudioEngine engBefore;
+        engBefore.prepareToPlay(512, sr);
+        applyProjectStateCleanReloadToEngine(appA, engBefore, aiMmg);
+        EXPECT_NEAR(engBefore.getTrackSynthMacro(0, 0), 0.48f, 1e-4f);
+        EXPECT_NEAR(engBefore.getTrackSynthMacro(0, 5), 0.68f, 1e-4f);
+        EXPECT(engBefore.renderToWavFile(wavBefore, sr, 24));
+    }
+
+    {
+        AppState appB;
+        EXPECT(appB.loadProject(aiMmg));
+        auto& psB = appB.getProjectState();
+        auto t0 = psB.findTrackNode(0);
+        EXPECT(t0.isValid());
+        EXPECT(t0.getProperty(Project::IDs::instrumentId).toString() == "analog:gfunk_whine_lead");
+        EXPECT(t0.getProperty(Project::IDs::synthMacroSource).toString() == "ai");
+        const juce::String reloadedBaseline = t0.getProperty(Project::IDs::synthMacroAiBaseline).toString();
+        EXPECT(reloadedBaseline.isNotEmpty());
+        const auto parsedBaseline = juce::JSON::parse(reloadedBaseline);
+        EXPECT(parsedBaseline.isObject());
+        if (auto* bObj = parsedBaseline.getDynamicObject())
+        {
+            EXPECT_NEAR(static_cast<double>(bObj->getProperty("tone")), 0.48, 1e-4);
+            EXPECT_NEAR(static_cast<double>(bObj->getProperty("glide")), 0.68, 1e-4);
+        }
+        for (int i = 0; i < 8; ++i)
+            EXPECT_NEAR(psB.getTrackSynthMacro(0, i, 0.5f), specs[0].macros[static_cast<size_t>(i)], 1e-4f);
+
+        mmg::AudioEngine engAfter;
+        engAfter.prepareToPlay(512, sr);
+        applyProjectStateCleanReloadToEngine(appB, engAfter, aiMmg);
+        EXPECT(engAfter.renderToWavFile(wavAfter, sr, 24));
+    }
+
+    juce::AudioBuffer<float> bufBefore, bufAfter;
+    double srBefore = 0.0, srAfter = 0.0;
+    EXPECT(readWavFile(wavBefore, bufBefore, srBefore));
+    EXPECT(readWavFile(wavAfter, bufAfter, srAfter));
+    const double aiRoundTripCorr = PerceptualProbe::measureCorrelation(bufBefore, bufAfter);
+    EXPECT(aiRoundTripCorr > 0.999);
+
+    std::cout << "  [Slice 11] scopePeak=" << scopePeak
+              << ", aiRoundTripCorr=" << aiRoundTripCorr << std::endl;
+}
+
+void testSlice111PopOutDockLifecycleScopeAndCleanFunkHeadroom()
+{
+    std::cout << "[TEST 19] Slice 11.1 Inspector Pop-Out Callback, Scope Mode Pill & Clean 4-Track Funk Headroom..." << std::endl;
+
+    constexpr double sr = 48000.0;
+    ScopedTempDir tmp("apollo_s111_verify");
+
+    int popOutRequests = 0;
+    int dockRequests = 0;
+    juce::String pillWhenMasterWav;
+    juce::String pillWhenLiveMix;
+
+    // -------------------------------------------------------------------------
+    // A. ApolloSynthInspector popOutButton.onClick delegation contract (no double-toggle)
+    // C. Master WAV vs Live Mix Scope Status Pill
+    // -------------------------------------------------------------------------
+    {
+        UI::ApolloSynthInspector inspector;
+        const auto defMacros = mmg::ApolloAnalogSynth::getPresetDefaultMacros("analog:gfunk_whine_lead");
+        const std::array<float, 8> defArr {
+            defMacros.tone, defMacros.resonance, defMacros.drive, defMacros.attack,
+            defMacros.release, defMacros.glide, defMacros.breath, defMacros.space
+        };
+        inspector.bindToTrack(0, "Whine Lead", "analog:gfunk_whine_lead", defArr, defArr, false);
+        inspector.setBounds(0, 0, 1100, UI::ApolloSynthInspector::kExpandedHeight);
+
+        EXPECT(!inspector.isPoppedOut());
+        EXPECT(inspector.getPreferredHeight() == 110);
+
+        bool callbackSawUnmutatedState = true;
+        inspector.onPopOutToggled = [&](bool desiredPopOut) {
+            // popOutButton must NOT flip poppedOut before notifying host callback
+            if (inspector.isPoppedOut() == desiredPopOut)
+                callbackSawUnmutatedState = false;
+            if (desiredPopOut)
+            {
+                ++popOutRequests;
+                inspector.setPoppedOut(true);
+                inspector.setBounds(0, 0, UI::ApolloSynthInspector::kPopOutWidth, UI::ApolloSynthInspector::kPopOutHeight);
+            }
+            else
+            {
+                ++dockRequests;
+                inspector.setPoppedOut(false);
+                inspector.setBounds(0, 0, 1100, UI::ApolloSynthInspector::kExpandedHeight);
+            }
+        };
+
+        inspector.clickPopOutButtonForTest();
+        EXPECT(callbackSawUnmutatedState);
+        EXPECT(popOutRequests == 1);
+        EXPECT(inspector.isPoppedOut());
+        EXPECT(inspector.getPreferredHeight() == 0);
+        EXPECT(inspector.areAllMacroSlidersLaidOut());
+        EXPECT(inspector.isVisualizerVisible());
+
+        inspector.clickPopOutButtonForTest();
+        EXPECT(callbackSawUnmutatedState);
+        EXPECT(dockRequests == 1);
+        EXPECT(!inspector.isPoppedOut());
+        EXPECT(inspector.getPreferredHeight() == 110);
+        EXPECT(inspector.getBounds().getHeight() >= 100);
+
+        // C. Master WAV vs Live Mix Scope Status Pill
+        inspector.setLiveMixActiveProvider([]() { return false; });
+        pillWhenMasterWav = inspector.getScopeStatusPillText();
+        EXPECT(!inspector.isLiveMixActiveForScope());
+        EXPECT(pillWhenMasterWav == "Live Scope active in Live Mix mode");
+
+        inspector.setLiveMixActiveProvider([]() { return true; });
+        pillWhenLiveMix = inspector.getScopeStatusPillText();
+        EXPECT(inspector.isLiveMixActiveForScope());
+        EXPECT(pillWhenLiveMix.isEmpty());
+    }
+
+    // -------------------------------------------------------------------------
+    // D. Clean 4-Track Funk / G-Funk Ensemble Headroom
+    // -------------------------------------------------------------------------
+    const juce::File funkBounceWav = tmp.dir.getChildFile("s111_funk_4track_headroom.wav");
+    double funkRms = 0.0;
+    float funkPeak = 0.0f;
+    bool funkAllFinite = true;
+
+    {
+        juce::MidiFile funkMidi;
+        const int tpq = 480;
+        funkMidi.setTicksPerQuarterNote(tpq);
+
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(625000), 0.0); // 96 BPM
+        tempoSeq.updateMatchedPairs();
+        funkMidi.addTrack(tempoSeq);
+
+        // Ch 10 (0-based 9): Acoustic Drum Kit (kick + snare + hi-hat)
+        juce::MidiMessageSequence drumSeq;
+        drumSeq.addEvent(juce::MidiMessage::textMetaEvent(3, "Drums"), 0.0);
+        // Simultaneous kick + snare + hat on beat 0 with bass, 4-note Rhodes chord & lead
+        drumSeq.addEvent(juce::MidiMessage::noteOn(10, 36, (juce::uint8)112), 0.0);
+        drumSeq.addEvent(juce::MidiMessage::noteOff(10, 36), tpq * 0.45);
+        drumSeq.addEvent(juce::MidiMessage::noteOn(10, 38, (juce::uint8)104), 0.0);
+        drumSeq.addEvent(juce::MidiMessage::noteOff(10, 38), tpq * 0.45);
+        drumSeq.addEvent(juce::MidiMessage::noteOn(10, 42, (juce::uint8)86), 0.0);
+        drumSeq.addEvent(juce::MidiMessage::noteOff(10, 42), tpq * 0.35);
+
+        drumSeq.addEvent(juce::MidiMessage::noteOn(10, 38, (juce::uint8)108), tpq * 1.0);
+        drumSeq.addEvent(juce::MidiMessage::noteOff(10, 38), tpq * 1.45);
+        drumSeq.addEvent(juce::MidiMessage::noteOn(10, 42, (juce::uint8)84), tpq * 1.0);
+        drumSeq.addEvent(juce::MidiMessage::noteOff(10, 42), tpq * 1.35);
+
+        drumSeq.addEvent(juce::MidiMessage::noteOn(10, 36, (juce::uint8)112), tpq * 2.0);
+        drumSeq.addEvent(juce::MidiMessage::noteOff(10, 36), tpq * 2.45);
+        drumSeq.addEvent(juce::MidiMessage::noteOn(10, 42, (juce::uint8)88), tpq * 2.0);
+        drumSeq.addEvent(juce::MidiMessage::noteOff(10, 42), tpq * 2.35);
+
+        drumSeq.addEvent(juce::MidiMessage::noteOn(10, 36, (juce::uint8)98), tpq * 2.5);
+        drumSeq.addEvent(juce::MidiMessage::noteOff(10, 36), tpq * 2.9);
+
+        drumSeq.addEvent(juce::MidiMessage::noteOn(10, 38, (juce::uint8)110), tpq * 3.0);
+        drumSeq.addEvent(juce::MidiMessage::noteOff(10, 38), tpq * 3.45);
+        drumSeq.addEvent(juce::MidiMessage::noteOn(10, 46, (juce::uint8)86), tpq * 3.0);
+        drumSeq.addEvent(juce::MidiMessage::noteOff(10, 46), tpq * 3.8);
+        drumSeq.updateMatchedPairs();
+        funkMidi.addTrack(drumSeq);
+
+        // Ch 2 (0-based 1): Moog Sub Bass
+        juce::MidiMessageSequence bassSeq;
+        bassSeq.addEvent(juce::MidiMessage::textMetaEvent(3, "Bass"), 0.0);
+        bassSeq.addEvent(juce::MidiMessage::noteOn(2, 36, (juce::uint8)106), 0.0);
+        bassSeq.addEvent(juce::MidiMessage::noteOff(2, 36), tpq * 1.75);
+        bassSeq.addEvent(juce::MidiMessage::noteOn(2, 39, (juce::uint8)102), tpq * 2.0);
+        bassSeq.addEvent(juce::MidiMessage::noteOff(2, 39), tpq * 2.75);
+        bassSeq.addEvent(juce::MidiMessage::noteOn(2, 43, (juce::uint8)106), tpq * 3.0);
+        bassSeq.addEvent(juce::MidiMessage::noteOff(2, 43), tpq * 3.85);
+        bassSeq.updateMatchedPairs();
+        funkMidi.addTrack(bassSeq);
+
+        // Ch 3 (0-based 2): Rhodes Mk1 (4-note Cm7 & Fm7 chords)
+        juce::MidiMessageSequence keysSeq;
+        keysSeq.addEvent(juce::MidiMessage::textMetaEvent(3, "Rhodes"), 0.0);
+        const int chord1[4] = { 60, 63, 67, 70 };
+        for (int n : chord1)
+        {
+            keysSeq.addEvent(juce::MidiMessage::noteOn(3, n, (juce::uint8)98), 0.0);
+            keysSeq.addEvent(juce::MidiMessage::noteOff(3, n), tpq * 1.9);
+        }
+        const int chord2[4] = { 65, 68, 72, 75 };
+        for (int n : chord2)
+        {
+            keysSeq.addEvent(juce::MidiMessage::noteOn(3, n, (juce::uint8)96), tpq * 2.0);
+            keysSeq.addEvent(juce::MidiMessage::noteOff(3, n), tpq * 3.85);
+        }
+        keysSeq.updateMatchedPairs();
+        funkMidi.addTrack(keysSeq);
+
+        // Ch 4 (0-based 3): G-Funk Whine Lead phrase
+        juce::MidiMessageSequence leadSeq;
+        leadSeq.addEvent(juce::MidiMessage::textMetaEvent(3, "Lead"), 0.0);
+        leadSeq.addEvent(juce::MidiMessage::noteOn(4, 79, (juce::uint8)98), 0.0);
+        leadSeq.addEvent(juce::MidiMessage::noteOff(4, 79), tpq * 1.4);
+        leadSeq.addEvent(juce::MidiMessage::noteOn(4, 82, (juce::uint8)100), tpq * 1.5);
+        leadSeq.addEvent(juce::MidiMessage::noteOff(4, 82), tpq * 2.4);
+        leadSeq.addEvent(juce::MidiMessage::noteOn(4, 84, (juce::uint8)102), tpq * 2.5);
+        leadSeq.addEvent(juce::MidiMessage::noteOff(4, 84), tpq * 3.85);
+        leadSeq.updateMatchedPairs();
+        funkMidi.addTrack(leadSeq);
+
+        mmg::AudioEngine mixEngine;
+        mixEngine.prepareToPlay(512, sr);
+        mixEngine.setNativeBpm(96.0);
+        mixEngine.loadMidiData(funkMidi, false);
+
+        while (mixEngine.getNumTracks() <= 9)
+            mixEngine.addTrack("Track " + juce::String(mixEngine.getNumTracks() + 1));
+
+        EXPECT(mixEngine.loadTrackInstrument(9, "studio:gm_acoustic_drum_kit"));
+        EXPECT(mixEngine.loadTrackInstrument(1, "analog:moog_sub_bass"));
+        EXPECT(mixEngine.loadTrackInstrument(2, "studio:rhodes_mk1"));
+        EXPECT(mixEngine.loadTrackInstrument(3, "analog:gfunk_whine_lead"));
+
+        EXPECT(mixEngine.setTrackSynthMacro(9, 2, 0.28f)); // drive
+        EXPECT(mixEngine.setTrackSynthMacro(1, 2, 0.28f)); // drive
+        EXPECT(mixEngine.setTrackSynthMacro(2, 2, 0.24f)); // drive
+        EXPECT(mixEngine.setTrackSynthMacro(3, 2, 0.24f)); // drive
+
+        mixEngine.setPreferLiveTracksMix(true);
+        EXPECT(mixEngine.renderToWavFile(funkBounceWav, sr, 24));
+    }
+
+    juce::AudioBuffer<float> funkBuf;
+    double funkSr = 0.0;
+    EXPECT(readWavFile(funkBounceWav, funkBuf, funkSr));
+    EXPECT(funkBuf.getNumSamples() > 0);
+    EXPECT_NEAR(funkSr, sr, 0.1);
+
+    double sumSq = 0.0;
+    const int nCh = funkBuf.getNumChannels();
+    const int nSamples = funkBuf.getNumSamples();
+    int peakSampleIdx = -1;
+    float peakAfter10ms = 0.0f;
+    const int skip10ms = static_cast<int>(sr * 0.010);
+    for (int ch = 0; ch < nCh; ++ch)
+    {
+        const float* p = funkBuf.getReadPointer(ch);
+        for (int i = 0; i < nSamples; ++i)
+        {
+            const float s = p[i];
+            if (!std::isfinite(s))
+                funkAllFinite = false;
+            const float a = std::abs(s);
+            if (a > funkPeak)
+            {
+                funkPeak = a;
+                peakSampleIdx = i;
+            }
+            if (i >= skip10ms)
+                peakAfter10ms = juce::jmax(peakAfter10ms, a);
+            sumSq += static_cast<double>(s) * static_cast<double>(s);
+        }
+    }
+    funkRms = std::sqrt(sumSq / static_cast<double>(juce::jmax(1, nCh * nSamples)));
+
+    EXPECT(funkAllFinite);
+    EXPECT(funkRms > 0.03);
+    EXPECT(funkPeak <= 0.895f);
+
+    const double funkPeakDb = (funkPeak > 1e-9f) ? (20.0 * std::log10(static_cast<double>(funkPeak))) : -120.0;
+    std::cout << "  [Slice 11.1] popOutReq=" << popOutRequests
+              << ", dockReq=" << dockRequests
+              << ", pillOff=\"" << pillWhenMasterWav << "\""
+              << ", pillOn=\"" << pillWhenLiveMix << "\""
+              << ", funk4TrackRms=" << funkRms
+              << ", funk4TrackPeak=" << funkPeak
+              << " (" << funkPeakDb << " dBFS @ sample " << peakSampleIdx
+              << ", peakAfter10ms=" << peakAfter10ms << ")" << std::endl;
+}
 } // namespace
 
 int main()
@@ -2650,9 +3095,15 @@ int main()
     testG6FormantEnsembleGate();
     testG7MacrosPersistenceAndUndoGate();
 
+    // Slice 11 Pop-Out Visualizer, Lock-Free Scope Tap, Crisp SYN Button & AI Synth Macros
+    testSlice11PopOutVisualizerScopeAndAiSynthMacros();
+
+    // Slice 11.1 Pop-Out Dock Lifecycle, Scope Mode Pill & Clean 4-Track Funk Headroom
+    testSlice111PopOutDockLifecycleScopeAndCleanFunkHeadroom();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 17 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 19 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 Gates) passed!" << std::endl;
         return 0;
     }
 

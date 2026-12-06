@@ -92,6 +92,7 @@ public:
     static constexpr int kMaxMelodicVoices  = 8;
     static constexpr int kMaxVoices         = 12;
     static constexpr int kInternalBlockSize = 64;
+    static constexpr int kScopeBufferSize   = 512;
 
     //==========================================================================
     ApolloAnalogSynth();
@@ -249,6 +250,10 @@ public:
     int getCutoffController() const noexcept { return cutoffCcAtomic.load(std::memory_order_relaxed); }
     float getAftertouch() const noexcept { return aftertouchAtomic.load(std::memory_order_relaxed); }
     int getActiveVoiceCount() const noexcept { return activeVoiceCountAtomic.load(std::memory_order_relaxed); }
+
+    /** Lock-free oscilloscope tap: copies the most recent min(numSamples, kScopeBufferSize)
+        mono-summed samples chronologically into dest (zero-fills any tail beyond kScopeBufferSize). */
+    void copyScopeSamples(float* dest, int numSamples) const noexcept;
 
 private:
     //==========================================================================
@@ -751,6 +756,10 @@ private:
     std::array<float, kInternalBlockSize> voiceScratch {};
     std::array<float, kInternalBlockSize> mixScratchL {};
     std::array<float, kInternalBlockSize> mixScratchR {};
+
+    // Lock-free per-track oscilloscope ring buffer (audio thread writes, UI thread reads)
+    std::array<float, kScopeBufferSize> scopeRing {};
+    std::atomic<uint32_t> scopeWritePos { 0 };
 
     // Master bus DSP (mid presence, dual-LFO stereo chorus, micro-ambience diffuser, DC blocker)
     BiquadFilter presenceL;

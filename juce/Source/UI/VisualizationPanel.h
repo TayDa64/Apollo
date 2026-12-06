@@ -125,6 +125,10 @@ public:
     void openSynthInspectorForTrack(int trackIndex);
     void setSynthInspectorPoppedOut(bool shouldPopOut);
     bool isSynthInspectorPoppedOut() const noexcept { return synthInspector != nullptr && synthInspector->isPoppedOut(); }
+    bool hasSynthInspectorPopOutWindow() const noexcept { return synthInspectorPopOutWindow != nullptr; }
+    UI::ApolloSynthInspector* getSynthInspectorForTest() { return synthInspector.get(); }
+    void setSynthInspectorPoppedOutForTest(bool shouldPopOut) { setSynthInspectorPoppedOut(shouldPopOut); }
+    void simulateSynthPopOutWindowClosedForTest();
 
     /** Currently selected track index in ArrangementView. */
     int getSelectedTrackIndex() const
@@ -381,6 +385,7 @@ private:
     std::unique_ptr<UI::ApolloSynthInspector> synthInspector;
     std::unique_ptr<FloatingToolWindow> synthInspectorPopOutWindow;
     bool isUpdatingSynthInspector = false;
+    bool isChangingSynthPopOut = false;
 
     // Track mode flags (e.g., drum kit vs chromatic)
     juce::Array<bool> trackIsDrumKit;

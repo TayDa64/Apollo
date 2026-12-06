@@ -4945,6 +4945,47 @@ void MainComponent::applyCatalogRoleRoutingForMidiTracks(const juce::String& gen
     }
 }
 
+void MainComponent::applyAiSynthMacrosFromGenerationResult(const juce::String& synthMacrosJson)
+{
+    const auto specs = GenerationResult::parseAiSynthMacros(synthMacrosJson);
+    auto& ps = appState.getProjectState();
+    auto mixerNode = ps.getMixerNode();
+    if (specs.empty() || !mixerNode.isValid()) return;
+    const auto& catalog = audioEngine.getInstrumentCatalog();
+    const juce::String genre = currentSongGenre.trim().isNotEmpty() ? currentSongGenre.trim() : currentGenre.trim();
+    juce::ScopedValueSetter<bool> guard(applyingGeneratedInstruments, true);
+    for (const auto& spec : specs)
+    {
+        if (!mmg::ApolloAnalogSynth::isApolloStudioSynthId(spec.preset)) continue;
+        juce::ValueTree target;
+        for (int pass = 0; pass < 3 && !target.isValid(); ++pass)
+            for (auto c : mixerNode)
+                if (c.hasType(Project::IDs::TRACK) && !Project::ProjectState::isAudioTrack(c))
+                {
+                    const auto nm = c.getProperty(Project::IDs::name).toString().trim();
+                    const auto mi = c.getProperty(Project::IDs::midiInstrumentName).toString().trim();
+                    if ((pass == 0 && spec.trackIndex >= 0 && (int)c.getProperty(Project::IDs::index, -1) == spec.trackIndex)
+                        || (pass == 1 && spec.trackName.isNotEmpty() && (nm.equalsIgnoreCase(spec.trackName) || mi.equalsIgnoreCase(spec.trackName)))
+                        || (pass == 2 && spec.trackRole.isNotEmpty() && (nm.containsIgnoreCase(spec.trackRole) || mi.containsIgnoreCase(spec.trackRole))))
+                    { target = c; break; }
+                }
+        if (!target.isValid()) continue;
+        const int projIdx = (int)target.getProperty(Project::IDs::index, -1), audioCh = resolveAudioTrackIndexForProjectTrack(projIdx);
+        const auto trackName = target.getProperty(Project::IDs::name).toString().trim();
+        const auto* curCat = catalog.findById(target.getProperty(Project::IDs::instrumentId).toString().trim());
+        const auto* roleCat = catalog.findById(catalog.resolveDefaultForRole(trackName, genre, true));
+        if (audioCh < 0 || (curCat && curCat->pinnedRole.isNotEmpty()) || (roleCat && roleCat->pinnedRole.isNotEmpty())) continue;
+        while (audioEngine.getNumTracks() <= audioCh) audioEngine.addTrack("Track " + juce::String(audioEngine.getNumTracks() + 1));
+        if (!audioEngine.loadTrackInstrument(audioCh, spec.preset, trackName, genre)) continue;
+        target.setProperty(Project::IDs::instrumentId, spec.preset, nullptr); ps.clearTrackSynthMacros(projIdx, false);
+        for (int i = 0; i < 8; ++i)
+            if (spec.hasMacro[(size_t)i]) { audioEngine.setTrackSynthMacro(audioCh, i, spec.macros[(size_t)i]); ps.setTrackSynthMacro(projIdx, i, spec.macros[(size_t)i], false); }
+        target.setProperty(Project::IDs::synthMacroSource, spec.source.isNotEmpty() ? spec.source : "ai", nullptr);
+        if (spec.macrosJson.isNotEmpty()) target.setProperty(Project::IDs::synthMacroAiBaseline, spec.macrosJson, nullptr);
+    }
+    if (visualizationPanel) visualizationPanel->refreshSynthInspectorFromProjectState();
+}
+
 void MainComponent::syncCatalogImportToBackendAsync(const juce::File& folder, bool copyIntoLibrary)
 {
     if (!folder.isDirectory())
@@ -5827,6 +5868,7 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                     applyGeneratedInstrumentSamples(result);
                     applyGeneratedInstrumentPatchSubset(result);
                     applyCatalogRoleRoutingForMidiTracks(result.genre.isNotEmpty() ? result.genre : currentGenre);
+                    applyAiSynthMacrosFromGenerationResult(result.synthMacrosJson);
 
                     if (wasRegen && (!preRegenMixByName.empty() || !preRegenMixByIndex.empty()))
                     {

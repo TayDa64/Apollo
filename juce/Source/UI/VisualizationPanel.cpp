@@ -72,6 +72,40 @@ mmg::SynthMacroParams arrayToSynthMacros(const std::array<float, UI::ApolloSynth
     p.space     = a[7];
     return p;
 }
+
+std::optional<std::array<float, UI::ApolloSynthInspector::kNumMacros>> parseAiBaselineMacrosJson(
+    const juce::String& baselineJson,
+    const std::array<float, UI::ApolloSynthInspector::kNumMacros>& fallbackDefaults)
+{
+    if (baselineJson.trim().isEmpty())
+        return std::nullopt;
+
+    const auto parsed = juce::JSON::parse(baselineJson);
+    auto* obj = parsed.getDynamicObject();
+    if (obj == nullptr)
+        return std::nullopt;
+
+    static constexpr const char* kMacroKeys[UI::ApolloSynthInspector::kNumMacros] = {
+        "tone", "resonance", "drive", "attack", "release", "glide", "breath", "space"
+    };
+
+    auto baseline = fallbackDefaults;
+    bool foundAny = false;
+    for (int i = 0; i < UI::ApolloSynthInspector::kNumMacros; ++i)
+    {
+        if (obj->hasProperty(kMacroKeys[i]))
+        {
+            const float val = static_cast<float>(static_cast<double>(obj->getProperty(kMacroKeys[i])));
+            if (std::isfinite(val))
+            {
+                baseline[static_cast<size_t>(i)] = juce::jlimit(0.0f, 1.0f, val);
+                foundAny = true;
+            }
+        }
+    }
+    return foundAny ? std::optional<std::array<float, UI::ApolloSynthInspector::kNumMacros>>(baseline)
+                    : std::nullopt;
+}
 }
 
 //==============================================================================
@@ -383,16 +417,31 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     synthInspector->onMacroGestureCommitted = [this](int macroIndex, float value01) {
         if (isUpdatingSynthInspector || selectedTrackIndex < 0)
             return;
-        const int audioCh = resolveAudioChannelForProjectTrack(appState.getProjectState(), selectedTrackIndex);
+        auto& ps = appState.getProjectState();
+        const int audioCh = resolveAudioChannelForProjectTrack(ps, selectedTrackIndex);
         if (audioCh >= 0)
             audioEngine.setTrackSynthMacro(audioCh, macroIndex, value01);
-        appState.getProjectState().setTrackSynthMacro(selectedTrackIndex, macroIndex, value01, true);
+        ps.setTrackSynthMacro(selectedTrackIndex, macroIndex, value01, true);
+        auto trackNode = ps.findTrackNode(selectedTrackIndex);
+        if (trackNode.isValid() && !Project::ProjectState::isAudioTrack(trackNode))
+        {
+            const auto src = trackNode.getProperty(Project::IDs::synthMacroSource).toString().trim();
+            if (src.equalsIgnoreCase("ai"))
+                trackNode.setProperty(Project::IDs::synthMacroSource, "ai+user", &ps.getUndoManager());
+        }
     };
     synthInspector->onResetMacrosRequested = [this]() {
         if (selectedTrackIndex < 0)
             return;
-        const int audioCh = resolveAudioChannelForProjectTrack(appState.getProjectState(), selectedTrackIndex);
-        appState.getProjectState().clearTrackSynthMacros(selectedTrackIndex, true);
+        auto& ps = appState.getProjectState();
+        const int audioCh = resolveAudioChannelForProjectTrack(ps, selectedTrackIndex);
+        ps.clearTrackSynthMacros(selectedTrackIndex, true);
+        auto trackNode = ps.findTrackNode(selectedTrackIndex);
+        if (trackNode.isValid() && !Project::ProjectState::isAudioTrack(trackNode)
+            && trackNode.hasProperty(Project::IDs::synthMacroAiBaseline))
+        {
+            trackNode.removeProperty(Project::IDs::synthMacroAiBaseline, &ps.getUndoManager());
+        }
         if (audioCh >= 0)
             audioEngine.resetTrackSynthMacrosToPreset(audioCh);
         refreshSynthInspectorFromProjectState();
@@ -402,7 +451,14 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
             return;
         if (!mmg::ApolloAnalogSynth::isApolloStudioSynthId(presetId))
             return;
-        appState.getProjectState().clearTrackSynthMacros(selectedTrackIndex, false);
+        auto& ps = appState.getProjectState();
+        ps.clearTrackSynthMacros(selectedTrackIndex, false);
+        auto trackNode = ps.findTrackNode(selectedTrackIndex);
+        if (trackNode.isValid() && !Project::ProjectState::isAudioTrack(trackNode)
+            && trackNode.hasProperty(Project::IDs::synthMacroAiBaseline))
+        {
+            trackNode.removeProperty(Project::IDs::synthMacroAiBaseline, nullptr);
+        }
         arrangementTrackInstrumentSelected(selectedTrackIndex, presetId);
         refreshSynthInspectorFromProjectState();
     };
@@ -430,6 +486,8 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
             for (int i = 0; i < UI::ApolloSynthInspector::kNumMacros; ++i)
                 trackNode.setProperty(propIds[static_cast<size_t>(i)], macros[static_cast<size_t>(i)], &um);
             trackNode.setProperty(Project::IDs::synthMacroSource, "user", &um);
+            if (trackNode.hasProperty(Project::IDs::synthMacroAiBaseline))
+                trackNode.removeProperty(Project::IDs::synthMacroAiBaseline, &um);
             if (userPresetId.isNotEmpty())
                 trackNode.setProperty(Project::IDs::synthUserPresetId, userPresetId, &um);
         }
@@ -441,6 +499,23 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     synthInspector->onCollapseToggled = [this](bool /*isCollapsed*/) {
         resized();
         repaint();
+    };
+    synthInspector->setLiveMixActiveProvider([this]() {
+        return audioEngine.isPreferLiveTracksMix() || !audioEngine.hasAudioFileLoaded();
+    });
+    synthInspector->onSwitchToLiveMixRequested = [this]() {
+        if (onPlaybackModeToggled)
+        {
+            onPlaybackModeToggled(true);
+        }
+        else
+        {
+            appState.getProjectState().setPreferLiveMix(true);
+            audioEngine.setPreferLiveTracksMix(true);
+            setMasterWavPlaybackMode(false);
+        }
+        if (synthInspector != nullptr)
+            synthInspector->repaint();
     };
     addChildComponent(*synthInspector);
 
@@ -648,10 +723,18 @@ VisualizationPanel::~VisualizationPanel()
 {
     appState.getProjectState().removeStateListener(this);
 
+    if (synthInspector != nullptr)
+    {
+        synthInspector->setScopeSampleProvider({});
+        synthInspector->setLiveMixActiveProvider({});
+        synthInspector->onSwitchToLiveMixRequested = nullptr;
+    }
+
     if (synthInspectorPopOutWindow != nullptr)
     {
-        synthInspectorPopOutWindow->setVisible(false);
+        synthInspectorPopOutWindow->onWindowClosed = nullptr;
         synthInspectorPopOutWindow->clearContentComponent();
+        synthInspectorPopOutWindow->setVisible(false);
         synthInspectorPopOutWindow.reset();
     }
 
@@ -735,7 +818,8 @@ void VisualizationPanel::resized()
     const bool showDockedInspector = !showDefaultSynth
         && synthInspector != nullptr
         && synthInspector->isVisible()
-        && !synthInspector->isPoppedOut();
+        && !synthInspector->isPoppedOut()
+        && synthInspector->getParentComponent() == this;
     if (showDefaultSynth)
         synthStripHeight = 148;
     else if (showDockedInspector)
@@ -1923,6 +2007,34 @@ void VisualizationPanel::refreshSynthInspectorFromProjectState()
         juce::ScopedValueSetter<bool> guard(isUpdatingSynthInspector, true);
         synthInspector->bindToTrack(selectedTrackIndex, trackName, instrumentId, currentArr, defaultArr, modified);
 
+        // Slice 11: Sync AI baseline macro markers + source pill and lock-free live scope tap
+        auto trackNode = ps.findTrackNode(selectedTrackIndex);
+        juce::String macroSource;
+        std::optional<std::array<float, UI::ApolloSynthInspector::kNumMacros>> baselineOpt;
+        if (trackNode.isValid() && !Project::ProjectState::isAudioTrack(trackNode))
+        {
+            macroSource = trackNode.getProperty(Project::IDs::synthMacroSource).toString().trim();
+            const bool aiOrigin = macroSource.equalsIgnoreCase("ai") || macroSource.equalsIgnoreCase("ai+user");
+            if (aiOrigin)
+            {
+                const juce::String baselineJson = trackNode.getProperty(Project::IDs::synthMacroAiBaseline).toString();
+                baselineOpt = parseAiBaselineMacrosJson(baselineJson, defaultArr);
+            }
+        }
+        synthInspector->setAiBaselineMacros(baselineOpt, macroSource);
+
+        const int scopeAudioCh = resolveAudioChannelForProjectTrack(ps, selectedTrackIndex);
+        if (scopeAudioCh >= 0)
+        {
+            synthInspector->setScopeSampleProvider([this, scopeAudioCh](float* dest, int numSamples) {
+                return audioEngine.copyTrackSynthScopeSamples(scopeAudioCh, dest, numSamples);
+            });
+        }
+        else
+        {
+            synthInspector->setScopeSampleProvider({});
+        }
+
         if (!synthInspector->isPoppedOut())
         {
             if (!synthInspector->isVisible())
@@ -1938,6 +2050,7 @@ void VisualizationPanel::refreshSynthInspectorFromProjectState()
     }
     else
     {
+        synthInspector->setScopeSampleProvider({});
         if (synthInspector->isPoppedOut())
         {
             setSynthInspectorPoppedOut(false);
@@ -1987,19 +2100,24 @@ void VisualizationPanel::openSynthInspectorForTrack(int trackIndex)
 
 void VisualizationPanel::setSynthInspectorPoppedOut(bool shouldPopOut)
 {
-    if (synthInspector == nullptr)
+    if (synthInspector == nullptr || isChangingSynthPopOut)
         return;
 
-    const bool currentlyPopped = synthInspector->isPoppedOut();
-    if (currentlyPopped == shouldPopOut && (!shouldPopOut || synthInspectorPopOutWindow != nullptr))
-        return;
+    juce::ScopedValueSetter<bool> popOutGuard(isChangingSynthPopOut, true);
 
     if (shouldPopOut)
     {
+        if (synthInspector->isPoppedOut() && synthInspectorPopOutWindow != nullptr)
+        {
+            synthInspectorPopOutWindow->present(UI::ApolloSynthInspector::kPopOutWidth,
+                                                UI::ApolloSynthInspector::kPopOutHeight,
+                                                this);
+            return;
+        }
+
         removeChildComponent(synthInspector.get());
-        synthInspector->setPoppedOut(true);
         synthInspector->setCollapsed(false);
-        synthInspector->setVisible(true);
+        synthInspector->setPoppedOut(true);
 
         if (synthInspectorPopOutWindow == nullptr)
         {
@@ -2009,27 +2127,64 @@ void VisualizationPanel::setSynthInspectorPoppedOut(bool shouldPopOut)
                        : juce::String("Track " + juce::String(selectedTrackIndex + 1)));
             synthInspectorPopOutWindow = std::make_unique<FloatingToolWindow>(
                 title, AppColours::surface, synthInspector.get());
-            synthInspectorPopOutWindow->onWindowClosed = [this]() {
-                setSynthInspectorPoppedOut(false);
+            synthInspectorPopOutWindow->setResizeLimits(480, 210, 1280, 720);
+            juce::Component::SafePointer<VisualizationPanel> safeThis(this);
+            synthInspectorPopOutWindow->onWindowClosed = [safeThis]() {
+                if (safeThis != nullptr)
+                    safeThis->setSynthInspectorPoppedOut(false);
             };
         }
-        synthInspectorPopOutWindow->present(640, UI::ApolloSynthInspector::kExpandedHeight + 8, this);
+        else
+        {
+            synthInspectorPopOutWindow->setContentNonOwned(synthInspector.get(), false);
+        }
+
+        synthInspectorPopOutWindow->present(UI::ApolloSynthInspector::kPopOutWidth,
+                                            UI::ApolloSynthInspector::kPopOutHeight,
+                                            this);
+        synthInspector->setVisible(true);
+        synthInspector->resized();
+
+        resized();
+        repaint();
     }
     else
     {
+        const bool alreadyCleanlyDocked = !synthInspector->isPoppedOut()
+            && synthInspectorPopOutWindow == nullptr
+            && synthInspector->getParentComponent() == this;
+        if (alreadyCleanlyDocked)
+            return;
+
+        // Keep callback closure alive on the stack if invoked from FloatingToolWindow::closeButtonPressed()
+        std::function<void()> savedCloseCallback;
         if (synthInspectorPopOutWindow != nullptr)
         {
-            synthInspectorPopOutWindow->setVisible(false);
+            savedCloseCallback = std::move(synthInspectorPopOutWindow->onWindowClosed);
             synthInspectorPopOutWindow->clearContentComponent();
+            synthInspectorPopOutWindow->setVisible(false);
             synthInspectorPopOutWindow.reset();
         }
-        synthInspector->setPoppedOut(false);
-        addChildComponent(*synthInspector);
-        refreshSynthInspectorFromProjectState();
-    }
 
-    resized();
-    repaint();
+        addAndMakeVisible(synthInspector.get());
+        synthInspector->setPoppedOut(false);
+        synthInspector->setCollapsed(false);
+        synthInspector->setVisible(true);
+
+        refreshSynthInspectorFromProjectState();
+        resized();
+        if (synthInspector->isVisible())
+            synthInspector->resized();
+        repaint();
+    }
+}
+
+void VisualizationPanel::simulateSynthPopOutWindowClosedForTest()
+{
+    if (synthInspectorPopOutWindow != nullptr)
+        synthInspectorPopOutWindow->closeButtonPressed();
+    else
+        setSynthInspectorPoppedOut(false);
 }
 
 void VisualizationPanel::valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property)
@@ -2124,6 +2279,8 @@ void VisualizationPanel::setMasterWavPlaybackMode(bool isMasterWav)
 {
     if (arrangementView != nullptr)
         arrangementView->setMasterWavPlaybackMode(isMasterWav);
+    if (synthInspector != nullptr && synthInspector->isVisualizerVisible())
+        synthInspector->repaint();
 }
 
 bool VisualizationPanel::isMasterWavPlaybackMode() const

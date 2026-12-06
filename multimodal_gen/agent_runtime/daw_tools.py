@@ -92,12 +92,12 @@ DAW_TOOL_SPECS: Dict[str, DawToolSpec] = {
         "Run an offline script (net=0) in Apollo's isolated unkernel Wasm Linux sandbox",
         policy="ask",
     ),
-    # Slice 5A Frontier / Local ScorePlan & Verifier Bridge Tools
+    # Slice 5A/11 Frontier / Local ScorePlan, Custom Motifs & Synth Macros Bridge Tools
     "author_score_plan": DawToolSpec(
         "author_score_plan",
         "score_plan",
         "author_score_plan",
-        "Build and validate a strict ScorePlanV1 conditioned by the active Tier-1 GenrePack brief",
+        "Build and validate a strict ScorePlanV1 (plus optional custom_motifs_v1 & synth_macros_v1 sidecars) conditioned by the active Tier-1 GenrePack brief",
         policy="auto",
     ),
     "verify_score_plan_and_midi": DawToolSpec(
@@ -564,6 +564,32 @@ def _validate_single_action_params(
             out_params["mood"] = mood_val
         if isinstance(raw_params.get("constraints"), dict):
             out_params["constraints"] = dict(raw_params["constraints"])
+        if "custom_motifs" in raw_params and raw_params["custom_motifs"] is not None:
+            raw_cm = raw_params["custom_motifs"]
+            if isinstance(raw_cm, dict):
+                out_params["custom_motifs"] = dict(raw_cm)
+            elif isinstance(raw_cm, str) and raw_cm.strip():
+                try:
+                    decoded_cm = json.loads(raw_cm)
+                    out_params["custom_motifs"] = decoded_cm
+                except json.JSONDecodeError:
+                    # Forward raw value so execute_author_score_plan drops gracefully with a warning
+                    out_params["custom_motifs"] = raw_cm
+            else:
+                out_params["custom_motifs"] = raw_cm
+        if "synth_macros" in raw_params and raw_params["synth_macros"] is not None:
+            raw_sm = raw_params["synth_macros"]
+            if isinstance(raw_sm, dict):
+                out_params["synth_macros"] = dict(raw_sm)
+            elif isinstance(raw_sm, str) and raw_sm.strip():
+                try:
+                    decoded_sm = json.loads(raw_sm)
+                    out_params["synth_macros"] = decoded_sm
+                except json.JSONDecodeError:
+                    # Forward raw value so execute_author_score_plan drops gracefully with a warning
+                    out_params["synth_macros"] = raw_sm
+            else:
+                out_params["synth_macros"] = raw_sm
         return (out_params, genre or "ScorePlan")
 
     if tool_name == "verify_score_plan_and_midi":
@@ -1077,7 +1103,9 @@ def build_daw_tools_prompt_instructions(
         )
     if _cat_active("author_score_plan"):
         tool_lines.append(
-            "- ScorePlan (auto): author_score_plan{prompt, genre?, bpm?, key?, mode?, duration_bars?, score_plan?}"
+            "- ScorePlan (auto): author_score_plan{prompt, genre?, bpm?, key?, mode?, duration_bars?, score_plan?, "
+            "custom_motifs?:{schema_version:'custom_motifs_v1', motifs:[{role, bars:1..8, events:[{beat, duration, velocity?, scale_degree?|midi_note?, octave_offset?, articulation?}]}]}, "
+            "synth_macros?:{schema_version:'synth_macros_v1', tracks:[{track_ref:{index?,role?,name?}, preset:'analog:*|studio:*', macros:{tone?,resonance?,drive?,attack?,release?,glide?,breath?,space?}}]}}"
         )
     if _cat_active("verify_score_plan_and_midi"):
         tool_lines.append(
@@ -2101,11 +2129,246 @@ def _build_conditioned_score_plan_dict(
     return plan_dict
 
 
+def _compute_plan_canonical_hash(plan_dict: Dict[str, Any]) -> str:
+    import hashlib
+
+    raw = json.dumps(plan_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def sanitize_and_validate_synth_macros(
+    raw_synth_macros: Any,
+    *,
+    plan_hash: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Validate optional ``synth_macros_v1`` sidecar payload gracefully.
+
+    Returns ``(validated_dict_or_none, diagnostic_warnings)``. Never raises; malformed
+    tracks or payloads are dropped/sanitized with clear warnings so generation never fails.
+    """
+    if raw_synth_macros is None:
+        return None, []
+
+    warnings: List[str] = []
+    payload: Any = raw_synth_macros
+    if isinstance(payload, str):
+        text = payload.strip()
+        if not text:
+            return None, []
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            return None, [f"synth_macros dropped: invalid JSON ({exc})"]
+
+    if hasattr(payload, "to_schema_dict") and callable(payload.to_schema_dict):
+        try:
+            payload = payload.to_schema_dict()
+        except Exception as exc:
+            return None, [f"synth_macros dropped: failed to serialize model ({exc})"]
+
+    if not isinstance(payload, dict):
+        return None, [f"synth_macros dropped: expected dict, got {type(payload).__name__}"]
+
+    try:
+        from apollo_colab_kit.schemas.synth_macros import (
+            TrackSynthMacrosV1,
+            validate_synth_macros,
+        )
+    except Exception as exc:
+        return None, [f"synth_macros skipped: schema validator unavailable ({exc})"]
+
+    candidate = dict(payload)
+    candidate.setdefault("schema_version", "synth_macros_v1")
+    if plan_hash and not candidate.get("plan_hash"):
+        candidate["plan_hash"] = plan_hash
+
+    try:
+        validated = validate_synth_macros(candidate)
+        if not validated.tracks:
+            return None, ["synth_macros dropped: tracks list is empty"]
+        return validated.to_schema_dict(), warnings
+    except Exception as exc:
+        warnings.append(f"synth_macros strict validation failed; sanitizing tracks ({exc})")
+
+    # Graceful per-track fallback sanitization: retain strictly valid tracks, drop invalid ones
+    raw_tracks = candidate.get("tracks")
+    if not isinstance(raw_tracks, list) or not raw_tracks:
+        warnings.append("synth_macros dropped: missing or non-list tracks")
+        return None, warnings
+
+    valid_tracks: List[Dict[str, Any]] = []
+    for idx, raw_tr in enumerate(raw_tracks):
+        if not isinstance(raw_tr, dict):
+            warnings.append(f"synth_macros.tracks[{idx}] dropped: expected dict")
+            continue
+        tr_cand = dict(raw_tr)
+        # Bound overlong rationale cleanly if that is the only issue? Keep strict check first.
+        try:
+            tr_obj = TrackSynthMacrosV1.model_validate(tr_cand)
+            valid_tracks.append(tr_obj.to_schema_dict())
+        except Exception as tr_exc:
+            warnings.append(f"synth_macros.tracks[{idx}] dropped: {tr_exc}")
+
+    if not valid_tracks:
+        warnings.append("synth_macros dropped: no valid tracks remained after sanitization")
+        return None, warnings
+
+    rebuilt: Dict[str, Any] = {
+        "schema_version": "synth_macros_v1",
+        "tracks": valid_tracks,
+    }
+    if plan_hash:
+        rebuilt["plan_hash"] = plan_hash
+    elif isinstance(candidate.get("plan_hash"), str) and candidate["plan_hash"].strip():
+        rebuilt["plan_hash"] = candidate["plan_hash"].strip()
+
+    try:
+        validated_rebuilt = validate_synth_macros(rebuilt)
+        return validated_rebuilt.to_schema_dict(), warnings
+    except Exception as final_exc:
+        warnings.append(f"synth_macros dropped after sanitization: {final_exc}")
+        return None, warnings
+
+
+def sanitize_and_validate_custom_motifs(
+    raw_custom_motifs: Any,
+    *,
+    key: str = "C",
+    mode: str = "minor",
+    chord_symbols: Sequence[str] = (),
+    genre: str = "",
+    plan_hash: Optional[str] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], List[str]]:
+    """Validate and MIR-repair optional ``custom_motifs_v1`` sidecar payload gracefully.
+
+    Returns ``(validated_dict_or_none, motif_diagnostics_or_none, diagnostic_warnings)``.
+    Never raises; malformed motifs are dropped/sanitized gracefully so generation never fails.
+    """
+    if raw_custom_motifs is None:
+        return None, None, []
+
+    warnings: List[str] = []
+    payload: Any = raw_custom_motifs
+    if isinstance(payload, str):
+        text = payload.strip()
+        if not text:
+            return None, None, []
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            return None, None, [f"custom_motifs dropped: invalid JSON ({exc})"]
+
+    if hasattr(payload, "to_schema_dict") and callable(payload.to_schema_dict):
+        try:
+            payload = payload.to_schema_dict()
+        except Exception as exc:
+            return None, None, [f"custom_motifs dropped: failed to serialize model ({exc})"]
+    elif hasattr(payload, "model_dump") and callable(payload.model_dump):
+        try:
+            payload = payload.model_dump(mode="json", exclude_none=True)
+        except Exception as exc:
+            return None, None, [f"custom_motifs dropped: failed to dump model ({exc})"]
+
+    if not isinstance(payload, dict):
+        return None, None, [f"custom_motifs dropped: expected dict, got {type(payload).__name__}"]
+
+    try:
+        import importlib
+
+        cm_mod = importlib.import_module("apollo_colab_kit.schemas.custom_motifs")
+        validate_cm = getattr(cm_mod, "validate_custom_motifs")
+    except Exception as exc:
+        return None, None, [f"custom_motifs skipped: schema module unavailable ({exc})"]
+
+    candidate = dict(payload)
+    candidate.setdefault("schema_version", "custom_motifs_v1")
+    if plan_hash and not candidate.get("plan_hash"):
+        candidate["plan_hash"] = plan_hash
+
+    validated_model: Any = None
+    try:
+        validated_model = validate_cm(candidate)
+    except Exception as exc:
+        warnings.append(f"custom_motifs strict validation failed; sanitizing motifs ({exc})")
+        raw_motifs = candidate.get("motifs")
+        if not isinstance(raw_motifs, list) or not raw_motifs:
+            warnings.append("custom_motifs dropped: missing or non-list motifs")
+            return None, None, warnings
+
+        valid_motifs: List[Dict[str, Any]] = []
+        for idx, raw_m in enumerate(raw_motifs):
+            if not isinstance(raw_m, dict):
+                warnings.append(f"custom_motifs.motifs[{idx}] dropped: expected dict")
+                continue
+            try:
+                single = validate_cm({"schema_version": "custom_motifs_v1", "motifs": [raw_m]})
+                single_dump = (
+                    single.to_schema_dict()
+                    if hasattr(single, "to_schema_dict")
+                    else single.model_dump(mode="json", exclude_none=True)
+                )
+                for m_out in single_dump.get("motifs") or []:
+                    valid_motifs.append(m_out)
+            except Exception as m_exc:
+                warnings.append(f"custom_motifs.motifs[{idx}] dropped: {m_exc}")
+
+        if not valid_motifs:
+            warnings.append("custom_motifs dropped: no valid motifs remained after sanitization")
+            return None, None, warnings
+
+        rebuilt_cm: Dict[str, Any] = {
+            "schema_version": "custom_motifs_v1",
+            "motifs": valid_motifs,
+        }
+        if plan_hash:
+            rebuilt_cm["plan_hash"] = plan_hash
+        elif isinstance(candidate.get("plan_hash"), str) and candidate["plan_hash"].strip():
+            rebuilt_cm["plan_hash"] = candidate["plan_hash"].strip()
+        try:
+            validated_model = validate_cm(rebuilt_cm)
+        except Exception as final_exc:
+            warnings.append(f"custom_motifs dropped after sanitization: {final_exc}")
+            return None, None, warnings
+
+    # Optional MIR smart guardrails repair pass
+    motif_report: Optional[Dict[str, Any]] = None
+    repaired_model = validated_model
+    try:
+        import importlib
+
+        mv_mod = importlib.import_module("apollo_colab_kit.verifiers.motif_verifier")
+        verify_fn = getattr(mv_mod, "verify_and_repair_motifs")
+        repaired_model, raw_report = verify_fn(
+            validated_model,
+            key=str(key or "C"),
+            mode=str(mode or "minor"),
+            chord_symbols=tuple(str(c) for c in chord_symbols if str(c or "").strip()),
+            genre=str(genre or ""),
+        )
+        if isinstance(raw_report, dict):
+            motif_report = dict(raw_report)
+    except Exception as mv_exc:
+        warnings.append(f"motif_verifier skipped ({mv_exc})")
+
+    serialized = (
+        repaired_model.to_schema_dict()
+        if hasattr(repaired_model, "to_schema_dict")
+        else repaired_model.model_dump(mode="json", exclude_none=True)
+    )
+    if not isinstance(serialized, dict) or not serialized.get("motifs"):
+        return None, motif_report, warnings
+
+    return serialized, motif_report, warnings
+
+
 def execute_author_score_plan(params: Dict[str, Any]) -> Dict[str, Any]:
     """
     Server-side executor for ``author_score_plan`` (policy="auto").
     Builds and/or strictly validates a ``ScorePlanV1`` conditioned by the active
-    Tier-1 ``GenrePack v1`` brief via ``multimodal_gen.genre_pack_adapter``.
+    Tier-1 ``GenrePack v1`` brief via ``multimodal_gen.genre_pack_adapter``,
+    and validates optional ``custom_motifs`` (``custom_motifs_v1``) and
+    ``synth_macros`` (``synth_macros_v1``) sidecars gracefully without ever
+    failing generation on invalid sidecar fields.
     """
     from apollo_colab_kit.schemas.score_plan import validate_score_plan
     from ..genre_pack_adapter import (
@@ -2156,15 +2419,54 @@ def execute_author_score_plan(params: Dict[str, Any]) -> Dict[str, Any]:
             "error": str(exc),
         }
 
-    return {
+    plan_dict = validated.to_schema_dict()
+    plan_hash = _compute_plan_canonical_hash(plan_dict)
+    chord_symbols = [
+        str(cm.get("chord"))
+        for cm in (plan_dict.get("chord_map") or [])
+        if isinstance(cm, dict) and cm.get("chord")
+    ]
+
+    sidecar_warnings: List[str] = []
+    validated_custom_motifs: Optional[Dict[str, Any]] = None
+    motif_diagnostics: Optional[Dict[str, Any]] = None
+    if "custom_motifs" in params and params["custom_motifs"] is not None:
+        validated_custom_motifs, motif_diagnostics, cm_warns = sanitize_and_validate_custom_motifs(
+            params["custom_motifs"],
+            key=str(plan_dict.get("key") or "C"),
+            mode=str(plan_dict.get("mode") or "minor"),
+            chord_symbols=chord_symbols,
+            genre=canonical_genre,
+            plan_hash=plan_hash,
+        )
+        sidecar_warnings.extend(cm_warns)
+
+    validated_synth_macros: Optional[Dict[str, Any]] = None
+    if "synth_macros" in params and params["synth_macros"] is not None:
+        validated_synth_macros, sm_warns = sanitize_and_validate_synth_macros(
+            params["synth_macros"],
+            plan_hash=plan_hash,
+        )
+        sidecar_warnings.extend(sm_warns)
+
+    result_out: Dict[str, Any] = {
         "status": "ok",
         "tool_name": "author_score_plan",
         "policy": "auto",
         "genre_id": canonical_genre,
         "genre_pack_resolved": pack is not None,
         "tier1_brief": tier1_brief,
-        "score_plan": validated.to_schema_dict(),
+        "score_plan": plan_dict,
     }
+    if validated_custom_motifs is not None:
+        result_out["custom_motifs"] = validated_custom_motifs
+    if motif_diagnostics is not None:
+        result_out["motif_diagnostics"] = motif_diagnostics
+    if validated_synth_macros is not None:
+        result_out["synth_macros"] = validated_synth_macros
+    if sidecar_warnings:
+        result_out["warnings"] = sidecar_warnings
+    return result_out
 
 
 def execute_verify_score_plan_and_midi(params: Dict[str, Any]) -> Dict[str, Any]:

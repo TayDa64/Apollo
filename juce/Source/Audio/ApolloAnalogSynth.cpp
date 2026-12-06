@@ -358,7 +358,7 @@ ApolloAnalogSynth::getPresetTable()
 
             p.presenceFreqHz = 0.0f; p.presenceGainDb = 0.0f; p.presenceQ = 1.0f;
             p.chorusMix = 0.22f; p.chorusRateHz = 0.55f; p.chorusDepth = 0.22f; p.chorusCentreDelayMs = 8.5f; p.chorusFeedback = 0.08f;
-            p.stereoSpread = 0.0f; p.saturationDrive = 1.10f; p.outputGain = 0.66f;
+            p.stereoSpread = 0.0f; p.saturationDrive = 1.08f; p.outputGain = 0.38f;
             t[0] = p;
         }
 
@@ -382,7 +382,7 @@ ApolloAnalogSynth::getPresetTable()
 
             p.ampAttackSec = 0.003f; p.ampDecaySec = 0.220f; p.ampSustain = 0.84f; p.ampReleaseSec = 0.110f;
 
-            p.filterCutoffHz = 420.0f; p.filterResonance = 0.32f; p.filterDrive = 1.45f;
+            p.filterCutoffHz = 420.0f; p.filterResonance = 0.32f; p.filterDrive = 1.15f;
             p.filterEnvDepthHz = 1600.0f; p.filterKeyTrack = 0.35f; p.velocityToFilter = 0.45f;
             p.filterAttackSec = 0.003f; p.filterDecaySec = 0.180f; p.filterSustain = 0.16f; p.filterReleaseSec = 0.130f;
 
@@ -392,7 +392,7 @@ ApolloAnalogSynth::getPresetTable()
 
             p.presenceFreqHz = 0.0f; p.presenceGainDb = 0.0f; p.presenceQ = 1.0f;
             p.chorusMix = 0.0f; p.chorusRateHz = 0.50f; p.chorusDepth = 0.15f; p.chorusCentreDelayMs = 7.0f; p.chorusFeedback = 0.0f;
-            p.stereoSpread = 0.0f; p.saturationDrive = 1.35f; p.outputGain = 0.60f;
+            p.stereoSpread = 0.0f; p.saturationDrive = 1.12f; p.outputGain = 0.30f;
             t[1] = p;
         }
 
@@ -659,7 +659,7 @@ ApolloAnalogSynth::getPresetTable()
             p.analogDriftCents = 1.2f; p.filterDriftHz = 0.0f;
             p.presenceFreqHz = 1200.0f; p.presenceGainDb = 1.6f; p.presenceQ = 1.1f;
             p.chorusMix = 0.20f; p.chorusRateHz = 0.52f; p.chorusDepth = 0.26f; p.chorusCentreDelayMs = 9.5f; p.chorusFeedback = 0.06f;
-            p.stereoSpread = 0.26f; p.saturationDrive = 1.18f; p.outputGain = 0.44f;
+            p.stereoSpread = 0.26f; p.saturationDrive = 1.06f; p.outputGain = 0.21f;
 
             p.fmMod1Ratio     = 1.0f;
             p.fmMod1BaseIndex = 0.12f;
@@ -698,7 +698,7 @@ ApolloAnalogSynth::getPresetTable()
             p.analogDriftCents = 1.4f; p.filterDriftHz = 0.0f;
             p.presenceFreqHz = 1150.0f; p.presenceGainDb = 2.8f; p.presenceQ = 1.4f;
             p.chorusMix = 0.12f; p.chorusRateHz = 0.55f; p.chorusDepth = 0.20f; p.chorusCentreDelayMs = 8.0f; p.chorusFeedback = 0.04f;
-            p.stereoSpread = 0.20f; p.saturationDrive = 1.28f; p.outputGain = 0.42f;
+            p.stereoSpread = 0.20f; p.saturationDrive = 1.12f; p.outputGain = 0.21f;
 
             p.fmMod1Ratio     = 2.0f;
             p.fmMod1BaseIndex = 0.04f;
@@ -972,7 +972,7 @@ ApolloAnalogSynth::getPresetTable()
 
             p.monophonic = false; p.alwaysGlide = false; p.glideMs = 0.0f;
             p.chorusMix = 0.0f; p.chorusRateHz = 0.50f; p.chorusDepth = 0.10f; p.chorusCentreDelayMs = 7.0f; p.chorusFeedback = 0.0f;
-            p.stereoSpread = 0.16f; p.saturationDrive = 1.24f; p.outputGain = 0.72f;
+            p.stereoSpread = 0.16f; p.saturationDrive = 1.12f; p.outputGain = 0.36f;
             p.drumAcousticStyle = false;
             t[18] = p;
         }
@@ -989,7 +989,7 @@ ApolloAnalogSynth::getPresetTable()
 
             p.monophonic = false; p.alwaysGlide = false; p.glideMs = 0.0f;
             p.chorusMix = 0.0f; p.chorusRateHz = 0.50f; p.chorusDepth = 0.10f; p.chorusCentreDelayMs = 7.0f; p.chorusFeedback = 0.0f;
-            p.stereoSpread = 0.26f; p.saturationDrive = 1.18f; p.outputGain = 0.72f;
+            p.stereoSpread = 0.26f; p.saturationDrive = 1.10f; p.outputGain = 0.36f;
             p.drumAcousticStyle = true;
             t[19] = p;
         }
@@ -2178,6 +2178,9 @@ void ApolloAnalogSynth::resetAudioStateInternal() noexcept
     driveEnvL = 0.0f;
     driveEnvR = 0.0f;
 
+    scopeRing.fill(0.0f);
+    scopeWritePos.store(0u, std::memory_order_release);
+
     activeVoiceCountAtomic.store(0, std::memory_order_relaxed);
 }
 
@@ -3007,6 +3010,9 @@ void ApolloAnalogSynth::triggerAllSoundOffAudio() noexcept
     driveEnvL = 0.0f;
     driveEnvR = 0.0f;
 
+    scopeRing.fill(0.0f);
+    scopeWritePos.store(0u, std::memory_order_release);
+
     activeVoiceCountAtomic.store(0, std::memory_order_relaxed);
 }
 
@@ -3216,9 +3222,14 @@ void ApolloAnalogSynth::renderVirtualAnalogVoice(Voice& v,
     const float effRes = juce::jlimit(0.0f, 0.88f, activePreset.filterResonance + resDelta * 0.65f);
     v.filter.setResonance(effRes);
 
-    const float driveDelta = macroSmoothed[static_cast<size_t>(SynthMacroId::Drive)]
-                           - activePreset.defaultMacros.drive;
-    const float effFilterDrive = juce::jlimit(1.0f, 3.8f, activePreset.filterDrive + std::max(0.0f, driveDelta) * 2.4f);
+    const float macroDrive = macroSmoothed[static_cast<size_t>(SynthMacroId::Drive)];
+    // Ultra-clean headroom below drive=0.30 (< 1.18x pre-gain), ramping rich ladder drive smoothly across 0.30..1.0
+    const float lowDriveFactor = juce::jlimit(0.0f, 1.0f, macroDrive / 0.30f);
+    const float highDriveT = juce::jlimit(0.0f, 1.0f, (macroDrive - 0.30f) / 0.70f);
+    const float cleanBaseFilterDrive = 1.0f + juce::jmin(0.18f, std::max(0.0f, activePreset.filterDrive - 1.0f)) * lowDriveFactor;
+    const float presetOverdrive = std::max(0.0f, activePreset.filterDrive - 1.18f);
+    const float effFilterDrive = juce::jlimit(1.0f, 3.6f,
+        cleanBaseFilterDrive + (presetOverdrive + 2.35f * highDriveT) * highDriveT);
     v.filter.setDrive(effFilterDrive);
 
     const float breathDelta = macroSmoothed[static_cast<size_t>(SynthMacroId::Breath)]
@@ -4025,6 +4036,9 @@ void ApolloAnalogSynth::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
     syncPresetOnAudioThread();
     drainPendingEvents();
 
+    uint32_t localScopePos = scopeWritePos.load(std::memory_order_relaxed);
+    constexpr uint32_t kScopeMask = static_cast<uint32_t>(kScopeBufferSize - 1);
+
     auto renderSegment = [&](int relStart, int relCount) noexcept
     {
         int offset = relStart;
@@ -4041,8 +4055,12 @@ void ApolloAnalogSynth::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                 float* outR = outputBuffer.getWritePointer(1, dstStart);
                 for (int i = 0; i < chunk; ++i)
                 {
-                    outL[i] += mixScratchL[static_cast<size_t>(i)];
-                    outR[i] += mixScratchR[static_cast<size_t>(i)];
+                    const float sL = mixScratchL[static_cast<size_t>(i)];
+                    const float sR = mixScratchR[static_cast<size_t>(i)];
+                    outL[i] += sL;
+                    outR[i] += sR;
+                    scopeRing[static_cast<size_t>(localScopePos & kScopeMask)] = 0.5f * (sL + sR);
+                    ++localScopePos;
                 }
             }
             else
@@ -4050,8 +4068,11 @@ void ApolloAnalogSynth::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                 float* outMono = outputBuffer.getWritePointer(0, dstStart);
                 for (int i = 0; i < chunk; ++i)
                 {
-                    outMono[i] += 0.5f * (mixScratchL[static_cast<size_t>(i)]
-                                        + mixScratchR[static_cast<size_t>(i)]);
+                    const float mono = 0.5f * (mixScratchL[static_cast<size_t>(i)]
+                                             + mixScratchR[static_cast<size_t>(i)]);
+                    outMono[i] += mono;
+                    scopeRing[static_cast<size_t>(localScopePos & kScopeMask)] = mono;
+                    ++localScopePos;
                 }
             }
 
@@ -4081,7 +4102,28 @@ void ApolloAnalogSynth::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
     if (cursor < numSamples)
         renderSegment(cursor, numSamples - cursor);
 
+    scopeWritePos.store(localScopePos, std::memory_order_release);
     updateActiveVoiceCountAtomic();
+}
+
+void ApolloAnalogSynth::copyScopeSamples(float* dest, int numSamples) const noexcept
+{
+    if (dest == nullptr || numSamples <= 0)
+        return;
+
+    const int count = std::min(numSamples, kScopeBufferSize);
+    const uint32_t writePos = scopeWritePos.load(std::memory_order_acquire);
+    constexpr uint32_t kScopeMask = static_cast<uint32_t>(kScopeBufferSize - 1);
+    const uint32_t startPos = writePos - static_cast<uint32_t>(count);
+
+    for (int i = 0; i < count; ++i)
+    {
+        const float s = scopeRing[static_cast<size_t>((startPos + static_cast<uint32_t>(i)) & kScopeMask)];
+        dest[i] = std::isfinite(s) ? s : 0.0f;
+    }
+
+    for (int i = count; i < numSamples; ++i)
+        dest[i] = 0.0f;
 }
 
 void ApolloAnalogSynth::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
@@ -4242,25 +4284,21 @@ void ApolloAnalogSynth::renderSubBlock(float* destL, float* destR, int numSample
     const float presetAndMasterGain = activePreset.outputGain
                                     * masterGainAtomic.load(std::memory_order_relaxed);
     const float macroDrive = macroSmoothed[static_cast<size_t>(SynthMacroId::Drive)];
-    const float defDrive   = activePreset.defaultMacros.drive;
-    const float driveDelta = macroDrive - defDrive;
 
-    // At macroDrive == defDrive: exact factory calibration (driveWet = 0, satDrive = activePreset.saturationDrive)
-    // Below defDrive: cleaner toward linear; above defDrive: Chebyshev harmonic tube exciter with RMS preservation
-    float satDrive = activePreset.saturationDrive;
+    // Ultra-clean linear/micro-warmth headroom below drive=0.30 (< 1.15x pre-gain, zero exciter),
+    // smoothly ramping Chebyshev tube harmonics and overdrive from drive=0.30..1.0 for clean Funk/G-Funk chords
+    // while keeping G7 drive monotonicity strongly positive across 0.05..0.50..0.95.
+    const float lowT = juce::jlimit(0.0f, 1.0f, macroDrive / 0.30f);
+    const float hiT  = juce::jlimit(0.0f, 1.0f, (macroDrive - 0.30f) / 0.70f);
+    const float cleanSatSpan = juce::jmin(0.14f, std::max(0.0f, activePreset.saturationDrive - 1.0f));
+    float satDrive = 1.0f + cleanSatSpan * lowT;
     float excGain  = 0.0f;
     float driveWet = 0.0f;
-    if (driveDelta < -0.001f)
+    if (hiT > 0.0f)
     {
-        const float cleanRatio = juce::jlimit(0.0f, 1.0f, (defDrive > 0.01f) ? (macroDrive / defDrive) : 0.0f);
-        satDrive = 1.0f + (activePreset.saturationDrive - 1.0f) * cleanRatio;
-    }
-    else if (driveDelta > 0.001f)
-    {
-        const float d = juce::jlimit(0.0f, 1.0f, driveDelta / std::max(0.15f, 1.0f - defDrive));
-        satDrive = activePreset.saturationDrive;
-        excGain  = 0.65f * d + 2.45f * d * d;
-        driveWet = std::min(1.0f, 0.35f + 0.65f * d);
+        satDrive += 0.35f * hiT * hiT;
+        excGain   = 0.85f * hiT + 2.20f * hiT * hiT;
+        driveWet  = juce::jlimit(0.0f, 1.0f, hiT * (1.35f - 0.35f * hiT));
     }
 
     const bool multibandSubDrive = (activePreset.subSineMix > 0.1f);

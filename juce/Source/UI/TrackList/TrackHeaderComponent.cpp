@@ -580,6 +580,7 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     // Compact "SYN" button for Studio Synth Controls (shown ONLY when analog:* or studio:* is active)
     synthInspectorButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcAmber.withAlpha(0.28f));
     synthInspectorButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAmber);
+    synthInspectorButton.getProperties().set("fontSize", 10.5f);
     synthInspectorButton.setTooltip("Open/Close Studio Synth Controls");
     synthInspectorButton.onClick = [this]() {
         listeners.call(&Listener::trackOpenSynthInspectorRequested, this);
@@ -1365,7 +1366,7 @@ void TrackHeaderComponent::resized()
         }
         if (synthInspectorButton.isVisible())
         {
-            synthInspectorButton.setBounds(row2.removeFromRight(24));
+            synthInspectorButton.setBounds(row2.removeFromRight(34));
             row2.removeFromRight(3);
         }
         else

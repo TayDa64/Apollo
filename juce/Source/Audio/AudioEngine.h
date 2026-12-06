@@ -616,6 +616,9 @@ public:
         void setSynthMacros(const SynthMacroParams& params);
         void resetSynthMacrosToPreset();
 
+        // Lock-free per-track oscilloscope ring tap (returns true when ApolloAnalog synth is active)
+        bool copySynthScopeSamples(float* dest, int numSamples) const noexcept;
+
         // Load a hosted third-party instrument plugin (VST3 / custom IHostedInstrument)
         bool loadHostedInstrument(std::unique_ptr<IHostedInstrument> plugin,
                                   const juce::String& pluginId,
@@ -722,6 +725,7 @@ public:
         // Built-in Apollo Studio/Analog DSP synth (once allocated, kept alive until ~Track for lock-free macro access)
         std::unique_ptr<ApolloAnalogSynth> analogSynth;
         std::atomic<ApolloAnalogSynth*> fastAnalogSynth { nullptr };
+        std::atomic<bool> fastApolloAnalogActive { false };
         std::array<std::atomic<float>, ApolloAnalogSynth::kNumMacros> cachedSynthMacros {};
         std::atomic<bool> hasCachedSynthMacros { false };
 
@@ -823,6 +827,9 @@ public:
     SynthMacroParams getTrackSynthMacros(int trackIndex) const;
     void setTrackSynthMacros(int trackIndex, const SynthMacroParams& params);
     void resetTrackSynthMacrosToPreset(int trackIndex);
+
+    /** Lock-free per-track oscilloscope ring tap for built-in Apollo Studio/Analog synths. */
+    bool copyTrackSynthScopeSamples(int trackIndex, float* dest, int numSamples) const;
 
     /** Enable/disable MPC Sample Track mode on a track (silences fallback Default Sine synth). */
     void setTrackMpcSampleOnly(int trackIndex, bool enabled);

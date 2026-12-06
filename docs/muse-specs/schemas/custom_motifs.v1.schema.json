@@ -1,0 +1,109 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "muse://schemas/custom-motifs.v1.json",
+  "title": "Apollo Custom Motifs v1",
+  "description": "Additive sidecar contract for per-role AI/user musical motifs (keeps score_plan.v1 frozen).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "motifs"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "custom_motifs_v1",
+      "enum": ["custom_motifs_v1"]
+    },
+    "plan_hash": {
+      "type": "string",
+      "default": ""
+    },
+    "motifs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/TrackMotifV1"
+      }
+    }
+  },
+  "definitions": {
+    "MotifEventV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["beat", "duration"],
+      "anyOf": [
+        { "required": ["midi_note"] },
+        { "required": ["scale_degree"] }
+      ],
+      "properties": {
+        "beat": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "duration": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 16.0
+        },
+        "velocity": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 127,
+          "default": 88
+        },
+        "midi_note": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 127
+        },
+        "scale_degree": {
+          "type": "integer",
+          "minimum": -14,
+          "maximum": 21
+        },
+        "octave_offset": {
+          "type": "integer",
+          "minimum": -2,
+          "maximum": 2,
+          "default": 0
+        },
+        "articulation": {
+          "type": "string",
+          "enum": ["normal", "legato", "glide", "staccato", "accent"],
+          "default": "normal"
+        }
+      }
+    },
+    "TrackMotifV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "events"],
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["lead", "bass", "keys", "pad", "drums"]
+        },
+        "bars": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "default": 2
+        },
+        "events": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/definitions/MotifEventV1"
+          }
+        },
+        "source": {
+          "type": "string",
+          "enum": ["ai", "user", "fallback"],
+          "default": "ai"
+        },
+        "rationale": {
+          "type": "string",
+          "maxLength": 120,
+          "default": ""
+        }
+      }
+    }
+  }
+}

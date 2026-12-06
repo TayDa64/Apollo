@@ -6501,6 +6501,130 @@ void testSlice10bVst3HostingStateAndBounceE2E()
 
     tempDir.deleteRecursively();
 }
+
+void testSlice111VisualizationPanelPopOutDockAndScopeWiring()
+{
+    std::cout << "[TEST] Slice 11.1 VisualizationPanel Pop-Out -> Dock & OS 'X' Re-Dock + Live Scope Mode Pill..." << std::endl;
+
+    constexpr double sr = 48000.0;
+    auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                       .getChildFile("apollo_s111_viz_dock_" + juce::Uuid().toString().substring(0, 8));
+    tempDir.createDirectory();
+
+    int dockHeightInitial = 0;
+    int dockHeightAfterDockClick = 0;
+    int dockHeightAfterCloseX = 0;
+    juce::String pillMasterWav;
+    juce::String pillLiveMix;
+
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        auto t0 = ps.getTrackNode(0);
+        t0.setProperty(Project::IDs::name, "Whine Lead", nullptr);
+        t0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+        t0.setProperty(Project::IDs::instrumentId, "analog:gfunk_whine_lead", nullptr);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, sr);
+        EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+
+        VisualizationPanel vizPanel(appState, engine);
+        vizPanel.setBounds(0, 0, 1100, 720);
+        vizPanel.openSynthInspectorForTrack(0);
+
+        auto* inspector = vizPanel.getSynthInspectorForTest();
+        EXPECT(inspector != nullptr);
+        if (inspector != nullptr)
+        {
+            // Initial docked state
+            dockHeightInitial = inspector->getBounds().getHeight();
+            EXPECT(!vizPanel.isSynthInspectorPoppedOut());
+            EXPECT(!vizPanel.hasSynthInspectorPopOutWindow());
+            EXPECT(inspector->getParentComponent() == &vizPanel);
+            EXPECT(inspector->isVisible());
+            EXPECT(inspector->getPreferredHeight() == 110);
+            EXPECT(dockHeightInitial >= 100);
+
+            // A. Pop-out via real popOutButton click -> Dock button click -> Re-docked cleanly
+            inspector->clickPopOutButtonForTest();
+            EXPECT(vizPanel.isSynthInspectorPoppedOut());
+            EXPECT(vizPanel.hasSynthInspectorPopOutWindow());
+            EXPECT(inspector->areAllMacroSlidersLaidOut());
+            EXPECT(inspector->isVisualizerVisible());
+
+            inspector->clickPopOutButtonForTest();
+            dockHeightAfterDockClick = inspector->getBounds().getHeight();
+            EXPECT(!vizPanel.isSynthInspectorPoppedOut());
+            EXPECT(!vizPanel.hasSynthInspectorPopOutWindow());
+            EXPECT(inspector->getParentComponent() == &vizPanel);
+            EXPECT(inspector->isVisible());
+            EXPECT(inspector->getPreferredHeight() == 110);
+            EXPECT(dockHeightAfterDockClick >= 100);
+
+            // B. Pop-out again -> OS 'X' Close -> Re-docked cleanly
+            inspector->clickPopOutButtonForTest();
+            EXPECT(vizPanel.isSynthInspectorPoppedOut());
+            EXPECT(vizPanel.hasSynthInspectorPopOutWindow());
+
+            vizPanel.simulateSynthPopOutWindowClosedForTest();
+            dockHeightAfterCloseX = inspector->getBounds().getHeight();
+            EXPECT(!vizPanel.isSynthInspectorPoppedOut());
+            EXPECT(!vizPanel.hasSynthInspectorPopOutWindow());
+            EXPECT(inspector->getParentComponent() == &vizPanel);
+            EXPECT(inspector->isVisible());
+            EXPECT(inspector->getPreferredHeight() == 110);
+            EXPECT(dockHeightAfterCloseX >= 100);
+
+            // C. Real VisualizationPanel <-> AudioEngine Master WAV vs Live Mix scope status pill
+            const juce::File masterWav = tempDir.getChildFile("s111_master.wav");
+            {
+                juce::AudioBuffer<float> sineBuf(2, 24000);
+                for (int i = 0; i < 24000; ++i)
+                {
+                    const float v = 0.35f * std::sin(2.0f * juce::MathConstants<float>::pi * 220.0f * static_cast<float>(i) / static_cast<float>(sr));
+                    sineBuf.setSample(0, i, v);
+                    sineBuf.setSample(1, i, v);
+                }
+                std::unique_ptr<juce::OutputStream> out(masterWav.createOutputStream());
+                EXPECT(out != nullptr);
+                if (out != nullptr)
+                {
+                    juce::WavAudioFormat wav;
+                    auto opts = juce::AudioFormatWriterOptions{}
+                                    .withSampleRate(sr)
+                                    .withNumChannels(2)
+                                    .withBitsPerSample(24);
+                    auto writer = wav.createWriterFor(out, opts);
+                    EXPECT(writer != nullptr);
+                    if (writer != nullptr)
+                        EXPECT(writer->writeFromAudioSampleBuffer(sineBuf, 0, sineBuf.getNumSamples()));
+                }
+            }
+            engine.loadAudioFile(masterWav);
+            EXPECT(engine.hasAudioFileLoaded());
+
+            engine.setPreferLiveTracksMix(false);
+            pillMasterWav = inspector->getScopeStatusPillText();
+            EXPECT(!inspector->isLiveMixActiveForScope());
+            EXPECT(pillMasterWav == "Live Scope active in Live Mix mode");
+
+            engine.setPreferLiveTracksMix(true);
+            pillLiveMix = inspector->getScopeStatusPillText();
+            EXPECT(inspector->isLiveMixActiveForScope());
+            EXPECT(pillLiveMix.isEmpty());
+        }
+    }
+
+    tempDir.deleteRecursively();
+
+    std::cout << "  [Slice 11.1 VizPanel] dockH=(init=" << dockHeightInitial
+              << ", afterDock=" << dockHeightAfterDockClick
+              << ", afterX=" << dockHeightAfterCloseX << ")"
+              << ", pillMasterWav=\"" << pillMasterWav << "\""
+              << ", pillLiveMix=\"" << pillLiveMix << "\"" << std::endl;
+}
 } // namespace
 
 int main()
@@ -6569,6 +6693,8 @@ int main()
     testSlice10aCatalogAndApolloAnalogE2E();
     resetStore();
     testSlice10bVst3HostingStateAndBounceE2E();
+    resetStore();
+    testSlice111VisualizationPanelPopOutDockAndScopeWiring();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

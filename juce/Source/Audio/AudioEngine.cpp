@@ -253,6 +253,7 @@ void AudioEngine::Track::setDefaultSynthParam(DefaultSynthParam param, float val
 
 AudioEngine::Track::~Track()
 {
+    fastApolloAnalogActive.store(false, std::memory_order_release);
     fastAnalogSynth.store(nullptr, std::memory_order_release);
 }
 
@@ -1101,6 +1102,7 @@ bool AudioEngine::Track::loadInstrument(const InstrumentDefinition& definition,
     usingSingleSample = false;
     usingStandardGmSf2 = false;
     activeInstrumentType = InstrumentType::ExpansionSampler;
+    fastApolloAnalogActive.store(false, std::memory_order_release);
 
     DBG("Track " << id << ": Loaded " << currentInstrumentName << " (" << currentInstrumentId << ")");
     return true;
@@ -1189,6 +1191,7 @@ bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset, const ju
     }
 
     activeInstrumentType = InstrumentType::SF2;
+    fastApolloAnalogActive.store(false, std::memory_order_release);
     useSimpleSynth = false;
     usingSingleSample = false;
     usingStandardGmSf2 = sf2File.getFileName().toLowerCase().contains("fluidr3_gm");
@@ -1273,6 +1276,7 @@ bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank,
     currentInstrumentName = presetInfo.name.isNotEmpty() ? presetInfo.name : juce::String("GM Program " + juce::String(safeProg));
 
     activeInstrumentType = InstrumentType::SF2;
+    fastApolloAnalogActive.store(false, std::memory_order_release);
     useSimpleSynth = false;
     usingSingleSample = false;
     usingStandardGmSf2 = true;
@@ -1325,6 +1329,7 @@ bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile, const juce::String& 
         : ("sfz:" + sfzFile.getFullPathName());
     currentInstrumentName = sfzFile.getFileNameWithoutExtension();
     activeInstrumentType = InstrumentType::SFZ;
+    fastApolloAnalogActive.store(false, std::memory_order_release);
     useSimpleSynth = false;
     usingSingleSample = false;
     usingStandardGmSf2 = false;
@@ -1411,6 +1416,7 @@ bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId, bo
     currentInstrumentId = info.id;
     currentInstrumentName = info.displayName;
     activeInstrumentType = InstrumentType::ApolloAnalog;
+    fastApolloAnalogActive.store(true, std::memory_order_release);
     useSimpleSynth = false;
     usingSingleSample = false;
     usingStandardGmSf2 = false;
@@ -1539,6 +1545,24 @@ void AudioEngine::Track::resetSynthMacrosToPreset()
     hasCachedSynthMacros.store(false, std::memory_order_relaxed);
 }
 
+bool AudioEngine::Track::copySynthScopeSamples(float* dest, int numSamples) const noexcept
+{
+    if (dest == nullptr || numSamples <= 0)
+        return false;
+
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+    {
+        if (fastApolloAnalogActive.load(std::memory_order_acquire))
+        {
+            synth->copyScopeSamples(dest, numSamples);
+            return true;
+        }
+    }
+
+    std::fill_n(dest, numSamples, 0.0f);
+    return false;
+}
+
 bool AudioEngine::Track::loadHostedInstrument(std::unique_ptr<IHostedInstrument> plugin,
                                               const juce::String& pluginId,
                                               const juce::String& base64State)
@@ -1578,6 +1602,7 @@ bool AudioEngine::Track::loadHostedInstrument(std::unique_ptr<IHostedInstrument>
         ? hostedPlugin->getPluginName()
         : currentInstrumentId;
     activeInstrumentType = InstrumentType::HostedPlugin;
+    fastApolloAnalogActive.store(false, std::memory_order_release);
     useSimpleSynth = false;
     usingSingleSample = false;
     usingStandardGmSf2 = false;
@@ -1680,6 +1705,7 @@ void AudioEngine::Track::resetToDefaultSynth()
     usingSingleSample = false;
     usingStandardGmSf2 = false;
     activeInstrumentType = InstrumentType::SimpleSynth;
+    fastApolloAnalogActive.store(false, std::memory_order_release);
     currentInstrumentId = "default_sine";
     currentInstrumentName = "Default (Sine)";
 }
@@ -1747,6 +1773,7 @@ void AudioEngine::Track::resetToCleanState()
     usingStandardGmSf2 = false;
     wasSilencedByMix = false;
     activeInstrumentType = InstrumentType::SimpleSynth;
+    fastApolloAnalogActive.store(false, std::memory_order_release);
     currentInstrumentId.clear();
     currentInstrumentName = "Default (Sine)";
 
@@ -1783,6 +1810,7 @@ void AudioEngine::Track::setMpcSampleTrack(bool enabled)
         usingSingleSample = false;
         usingStandardGmSf2 = false;
         activeInstrumentType = InstrumentType::MpcSampleTrack;
+        fastApolloAnalogActive.store(false, std::memory_order_release);
         currentInstrumentId = "mpc_pads";
         currentInstrumentName = "MPC Sample Track";
     }
@@ -1924,6 +1952,7 @@ bool AudioEngine::Track::loadSampleFile(const juce::File& file,
     usingSingleSample = true;
     usingStandardGmSf2 = false;
     activeInstrumentType = InstrumentType::SimpleSynth;
+    fastApolloAnalogActive.store(false, std::memory_order_release);
     currentInstrumentId = explicitInstrumentId.isNotEmpty()
         ? explicitInstrumentId
         : ("sample:" + file.getFullPathName());
@@ -7323,6 +7352,27 @@ void AudioEngine::resetTrackSynthMacrosToPreset(int trackIndex)
     }
     if (auto* track = getTrack(trackIndex))
         track->resetSynthMacrosToPreset();
+}
+
+bool AudioEngine::copyTrackSynthScopeSamples(int trackIndex, float* dest, int numSamples) const
+{
+    if (dest == nullptr || numSamples <= 0)
+        return false;
+
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+            return track->copySynthScopeSamples(dest, numSamples);
+    }
+
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size())
+        || tracks[static_cast<size_t>(trackIndex)] == nullptr)
+    {
+        std::fill_n(dest, numSamples, 0.0f);
+        return false;
+    }
+    return tracks[static_cast<size_t>(trackIndex)]->copySynthScopeSamples(dest, numSamples);
 }
 
 void AudioEngine::setTrackMpcSampleOnly(int trackIndex, bool enabled)

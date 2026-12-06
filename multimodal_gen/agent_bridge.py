@@ -1753,6 +1753,12 @@ class AcpStdioAdapter(AgentProviderAdapter):
                 or bool(request.active_prompt)
             ):
                 sections.append("[Active GenrePack Tier-1 Brief]\n" + str(context_bundle["genre_pack_brief"]))
+            if context_bundle.get("ai_synth_catalog_prompt") and (
+                is_song_generation_request(request.message)
+                or request.mode in ("plan", "refine")
+                or bool(request.active_prompt)
+            ):
+                sections.append("[Apollo Built-In Synth Catalog & Macros]\n" + str(context_bundle["ai_synth_catalog_prompt"]))
             if context_bundle.get("skill_prompt_block"):
                 sections.append("[Enabled Skills]\n" + str(context_bundle["skill_prompt_block"]))
             if context_bundle.get("kb_prompt_block"):
@@ -2888,8 +2894,9 @@ class AgentBridgeRegistry:
 
         adapter = self.get(req.provider_id)
 
-        # Inject Tier-1 GenrePack brief when Frontier ACP/BYOK plans songs
+        # Inject Tier-1 GenrePack brief & built-in synth catalog summary when Frontier ACP/BYOK plans songs
         if getattr(adapter, "driver_kind", "apollo_local") in ("acp_stdio", "byok_http"):
+            detected_genre: Optional[str] = None
             try:
                 from .genre_pack_adapter import compile_frontier_brief, detect_genre_from_prompt
 
@@ -2904,6 +2911,18 @@ class AgentBridgeRegistry:
                         context_bundle["genre_pack_brief"] = t1_brief
             except Exception:
                 pass
+            try:
+                from .instrument_catalog import APOLLO_SYNTH_MACRO_KEYS, get_all_built_in_synth_presets
+
+                presets_list = get_all_built_in_synth_presets()
+                preset_ids = ", ".join(p.id for p in presets_list)
+                macro_keys = ", ".join(APOLLO_SYNTH_MACRO_KEYS)
+                context_bundle["ai_synth_catalog_prompt"] = (
+                    f"Built-in synth presets: {preset_ids}\n"
+                    f"Normalized 0..1 macros: {macro_keys}"
+                )
+            except Exception:
+                pass
 
         if on_chunk is not None and req.stream:
             resp = adapter.run_turn_stream(req, on_chunk=on_chunk, context_bundle=context_bundle)
@@ -2913,9 +2932,12 @@ class AgentBridgeRegistry:
         if applied_memories and not resp.memory_applied:
             resp.memory_applied = applied_memories
 
-        # Auto-dispatch `policy == "auto"` Slice 5A/5B server tools emitted in daw_actions
+        # Auto-dispatch `policy == "auto"` Slice 5A/5B/11 server tools emitted in daw_actions
         server_tool_results: List[Dict[str, Any]] = []
         latest_score_plan: Optional[Dict[str, Any]] = None
+        latest_custom_motifs: Optional[Dict[str, Any]] = None
+        latest_synth_macros: Optional[Dict[str, Any]] = None
+        latest_motif_diagnostics: Optional[Dict[str, Any]] = None
         latest_verifier_diag: Optional[Dict[str, Any]] = None
         authored_score_plan_ok = False
         verified_score_plan_ok = False
@@ -2947,6 +2969,13 @@ class AgentBridgeRegistry:
                     latest_score_plan = t_res["score_plan"]
                     if tname == "author_score_plan" and t_res.get("status") == "ok":
                         authored_score_plan_ok = True
+                if tname == "author_score_plan" and t_res.get("status") == "ok":
+                    if isinstance(t_res.get("custom_motifs"), dict):
+                        latest_custom_motifs = t_res["custom_motifs"]
+                    if isinstance(t_res.get("synth_macros"), dict):
+                        latest_synth_macros = t_res["synth_macros"]
+                    if isinstance(t_res.get("motif_diagnostics"), dict):
+                        latest_motif_diagnostics = t_res["motif_diagnostics"]
                 if t_res.get("verifier_diagnostic"):
                     latest_verifier_diag = t_res["verifier_diagnostic"]
                     if tname == "verify_score_plan_and_midi" and t_res.get("status") == "ok":
@@ -2964,6 +2993,26 @@ class AgentBridgeRegistry:
                         else f"status={t_res.get('status')}"
                     ),
                 ))
+
+        # Slice 11: Forward validated custom_motifs & synth_macros into generation action cards & options
+        gen_sidecar_options: Dict[str, Any] = {}
+        if latest_custom_motifs is not None:
+            gen_sidecar_options["custom_motifs"] = latest_custom_motifs
+        if latest_synth_macros is not None:
+            gen_sidecar_options["synth_macros"] = latest_synth_macros
+        if latest_score_plan is not None or gen_sidecar_options:
+            for card in resp.action_cards:
+                if card.action_type in ("generate", "regenerate"):
+                    if latest_score_plan is not None and "score_plan" not in card.params:
+                        card.params["score_plan"] = latest_score_plan
+                    if gen_sidecar_options:
+                        existing_opts = (
+                            dict(card.params["options"])
+                            if isinstance(card.params.get("options"), dict)
+                            else {}
+                        )
+                        existing_opts.update(gen_sidecar_options)
+                        card.params["options"] = existing_opts
 
         # Slice 6: Strictly opt-in Frontier teacher distillation harvest
         # (guaranteed no-op whenever rsi_frontier_distill_opt_in is False)
@@ -3029,6 +3078,14 @@ class AgentBridgeRegistry:
             out_dict["server_tool_results"] = server_tool_results
         if latest_score_plan is not None:
             out_dict["score_plan"] = latest_score_plan
+        if latest_custom_motifs is not None:
+            out_dict["custom_motifs"] = latest_custom_motifs
+        if latest_synth_macros is not None:
+            out_dict["synth_macros"] = latest_synth_macros
+        if latest_motif_diagnostics is not None:
+            out_dict["motif_diagnostics"] = latest_motif_diagnostics
+        if gen_sidecar_options:
+            out_dict["generation_options"] = dict(gen_sidecar_options)
         if latest_verifier_diag is not None:
             out_dict["verifier_diagnostic"] = latest_verifier_diag
         if frontier_harvest_result is not None:

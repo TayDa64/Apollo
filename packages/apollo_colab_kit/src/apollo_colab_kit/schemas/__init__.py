@@ -126,6 +126,20 @@ from .score_plan import (
     TrackRoleLiteral,
     validate_score_plan,
 )
+from .custom_motifs import (
+    CUSTOM_MOTIFS_SCHEMA_VERSION,
+    MOTIF_ARTICULATIONS,
+    MOTIF_ROLES,
+    MOTIF_SOURCES,
+    CustomMotifsV1,
+    MotifArticulationLiteral,
+    MotifEventV1,
+    MotifRoleLiteral,
+    MotifSourceLiteral,
+    TrackMotifV1,
+    export_custom_motifs_json_schema,
+    validate_custom_motifs,
+)
 from .synth_macros import (
     PRESET_ID_PATTERN,
     SYNTH_MACRO_KEYS,
@@ -280,4 +294,17 @@ __all__ = [
     "SynthMacrosV1",
     "validate_synth_macros",
     "export_synth_macros_json_schema",
+    # CustomMotifs v1 sidecar
+    "CUSTOM_MOTIFS_SCHEMA_VERSION",
+    "MOTIF_ROLES",
+    "MOTIF_SOURCES",
+    "MOTIF_ARTICULATIONS",
+    "MotifRoleLiteral",
+    "MotifSourceLiteral",
+    "MotifArticulationLiteral",
+    "MotifEventV1",
+    "TrackMotifV1",
+    "CustomMotifsV1",
+    "validate_custom_motifs",
+    "export_custom_motifs_json_schema",
 ]

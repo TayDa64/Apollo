@@ -176,6 +176,9 @@ public:
     /** Returns true when the compact "SYN" Studio Synth Inspector button is currently visible. */
     bool isSynthInspectorButtonVisible() const { return synthInspectorButton.isVisible(); }
 
+    /** Returns the current local bounds of the "SYN" Studio Synth Inspector button. */
+    juce::Rectangle<int> getSynthInspectorButtonBounds() const noexcept { return synthInspectorButton.getBounds(); }
+
     /** Build a deduplicated, pre-grouped catalog once for sharing across track headers. */
     static std::shared_ptr<const SharedInstrumentCatalog> buildSharedInstrumentCatalog(
         const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory,
@@ -290,11 +293,49 @@ private:
         }
     };
 
+    class CompactSynthButton : public juce::TextButton
+    {
+    public:
+        using juce::TextButton::TextButton;
+
+        void paintButton(juce::Graphics& g,
+                         bool shouldDrawButtonAsHighlighted,
+                         bool shouldDrawButtonAsDown) override
+        {
+            auto bounds = getLocalBounds().toFloat().reduced(0.5f, 0.5f);
+            juce::Colour bg = findColour(juce::TextButton::buttonColourId);
+            juce::Colour fg = findColour(juce::TextButton::textColourOffId);
+            if (!isEnabled())
+            {
+                bg = bg.withMultipliedAlpha(0.35f);
+                fg = fg.withMultipliedAlpha(0.45f);
+            }
+            else if (shouldDrawButtonAsDown)
+            {
+                bg = bg.brighter(0.28f);
+            }
+            else if (shouldDrawButtonAsHighlighted)
+            {
+                bg = bg.brighter(0.16f);
+            }
+
+            g.setColour(bg);
+            g.fillRoundedRectangle(bounds, 4.0f);
+            g.setColour(fg.withAlpha(0.65f));
+            g.drawRoundedRectangle(bounds, 4.0f, 1.0f);
+
+            g.setColour(fg);
+            g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
+            g.drawText(getButtonText(), getLocalBounds().reduced(2, 0),
+                       juce::Justification::centred, false);
+        }
+    };
+
     // UI Components
     juce::Label nameLabel;
     LazyCatalogComboBox instrumentCombo;  // Cascading 3-layer instrument/kit selector (MIDI tracks)
     juce::TextButton pluginEditorButton { "UI" }; // Open/Close VST3 plugin editor (MIDI tracks with vst3: only)
-    juce::TextButton synthInspectorButton { "SYN" }; // Open/Close Studio Synth Controls (analog:* / studio:* only)
+    CompactSynthButton synthInspectorButton { "SYN" }; // Open/Close Studio Synth Controls (analog:* / studio:* only)
     LazyCatalogComboBox inputCombo;       // Hardware input selector (Audio tracks)
     juce::TextButton fxButton { "FX" };   // Quick live vocal FX chain button (Audio tracks)
     juce::TextButton importAudioButton { "+ Audio" }; // Import audio file button (Audio tracks)

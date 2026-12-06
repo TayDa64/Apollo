@@ -162,6 +162,8 @@ class GenerationResult:
     regenerated_bars: Optional[List[int]] = None
     regenerated_tracks: List[str] = field(default_factory=list)
     changed_note_count: Optional[int] = None
+    synth_macros: Optional[Dict[str, Any]] = None
+    motif_diagnostics: Optional[Dict[str, Any]] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for OSC transmission."""
@@ -202,6 +204,28 @@ class GenerationResult:
             payload["verifier_diagnostic"] = meta_copy["verifier_diagnostic"]
         if isinstance(meta_copy.get("audio_audit"), dict):
             payload["audio_audit"] = meta_copy["audio_audit"]
+
+        resolved_synth_macros = (
+            self.synth_macros
+            if isinstance(self.synth_macros, dict)
+            else (meta_copy.get("synth_macros") if isinstance(meta_copy.get("synth_macros"), dict) else None)
+        )
+        if resolved_synth_macros is not None:
+            meta_copy["synth_macros"] = resolved_synth_macros
+            payload["synth_macros"] = resolved_synth_macros
+
+        resolved_motif_diag = (
+            self.motif_diagnostics
+            if isinstance(self.motif_diagnostics, dict)
+            else (
+                meta_copy.get("motif_diagnostics")
+                if isinstance(meta_copy.get("motif_diagnostics"), dict)
+                else None
+            )
+        )
+        if resolved_motif_diag is not None:
+            meta_copy["motif_diagnostics"] = resolved_motif_diag
+            payload["motif_diagnostics"] = resolved_motif_diag
 
         regen_bars = self.regenerated_bars
         regen_tracks = list(self.regenerated_tracks)
@@ -2192,6 +2216,22 @@ class GenerationWorker:
             is_sectional_regen = bool(
                 req_options.get("regeneration") and source_midi and Path(source_midi).is_file()
             )
+
+            # Slice 11: Resolve & validate custom_motifs + synth_macros from Frontier ACP
+            # (`request.options`) or Apollo Local (`neural_diag`), with prompt-aware macro fallback.
+            validated_custom_motifs, validated_synth_macros, motif_diagnostics = self._resolve_coproducer_sidecars(
+                task.request,
+                score_plan=kwargs.get("score_plan") if isinstance(kwargs.get("score_plan"), dict) else None,
+                neural_diag=neural_diag if isinstance(neural_diag, dict) else {},
+                effective_genre=str(
+                    kwargs.get("genre_override")
+                    or (resolved_mix.get("base_genre") if resolved_mix is not None else "")
+                    or task.request.genre
+                    or ""
+                ),
+                is_sectional_regen=is_sectional_regen,
+            )
+
             if is_sectional_regen:
                 from .section_regenerator import regenerate_section
 
@@ -2222,8 +2262,21 @@ class GenerationWorker:
                     options=req_options,
                 )
             else:
-                # Execute full generation
-                results = run_generation(**kwargs)
+                # Execute full generation wrapped in ContextVar custom-motif binding (zero monolith edits!)
+                from contextlib import nullcontext
+
+                motif_ctx: Any = nullcontext()
+                try:
+                    from .. import score_plan_binder as _spb
+
+                    use_cm_fn = getattr(_spb, "use_custom_motifs", None)
+                    if callable(use_cm_fn):
+                        motif_ctx = use_cm_fn(validated_custom_motifs)
+                except Exception:
+                    motif_ctx = nullcontext()
+
+                with motif_ctx:
+                    results = run_generation(**kwargs)
             
             # Build result
             duration = time.time() - start_time
@@ -2333,6 +2386,10 @@ class GenerationWorker:
                 }
             if prompt_was_blank:
                 result_metadata["synthesized_prompt"] = task.request.prompt
+            if validated_synth_macros is not None:
+                result_metadata["synth_macros"] = validated_synth_macros
+            if motif_diagnostics is not None:
+                result_metadata["motif_diagnostics"] = motif_diagnostics
 
             regenerated_bars: Optional[List[int]] = None
             regenerated_tracks: List[str] = []
@@ -2379,6 +2436,8 @@ class GenerationWorker:
                 regenerated_bars=regenerated_bars,
                 regenerated_tracks=regenerated_tracks,
                 changed_note_count=changed_note_count,
+                synth_macros=validated_synth_macros,
+                motif_diagnostics=motif_diagnostics,
             )
             
             task.status = TaskStatus.COMPLETED
@@ -2440,6 +2499,138 @@ class GenerationWorker:
             task.completed_at = datetime.now()
             self._current_task_id = None
     
+    def _resolve_coproducer_sidecars(
+        self,
+        request: GenerationRequest,
+        *,
+        score_plan: Optional[Dict[str, Any]],
+        neural_diag: Dict[str, Any],
+        effective_genre: str,
+        is_sectional_regen: bool = False,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Resolve & validate ``custom_motifs_v1`` and ``synth_macros_v1`` sidecars cleanly.
+
+        Precedence:
+        1. Explicit ``request.options["custom_motifs"]`` / ``request.options["synth_macros"]``
+           (from Frontier ACP ``author_score_plan`` or caller overrides).
+        2. Local planner output in ``neural_diag["custom_motifs"]`` / ``neural_diag["synth_macros"]``.
+        3. Deterministic prompt-driven ``synthesize_prompt_driven_motifs`` fallback (for full
+           generations with a non-empty prompt) when neither supplied valid ``custom_motifs``.
+        4. Deterministic prompt-aware ``synthesize_default_synth_macros`` fallback (for full
+           generations) when neither supplied valid ``synth_macros``.
+        """
+        options = request.options if isinstance(request.options, dict) else {}
+
+        from ..agent_runtime.daw_tools import (
+            sanitize_and_validate_custom_motifs,
+            sanitize_and_validate_synth_macros,
+        )
+        from .neural_planner import (
+            synthesize_default_synth_macros,
+            synthesize_prompt_driven_motifs,
+        )
+
+        eff_key = str((score_plan or {}).get("key") or request.key or request.reference_key or "C")
+        eff_mode = str((score_plan or {}).get("mode") or request.mode or "minor")
+        eff_genre = str((score_plan or {}).get("genre") or effective_genre or request.genre or "")
+        chord_symbols = [
+            str(cm.get("chord"))
+            for cm in ((score_plan or {}).get("chord_map") or [])
+            if isinstance(cm, dict) and cm.get("chord")
+        ]
+
+        # 1. Custom Motifs (request.options wins over neural_diag, then prompt-driven Apollo Local fallback)
+        validated_cm: Optional[Dict[str, Any]] = None
+        motif_diag: Optional[Dict[str, Any]] = None
+        cm_from_options = options.get("custom_motifs")
+        cm_from_neural = neural_diag.get("custom_motifs") if isinstance(neural_diag, dict) else None
+        raw_cm = cm_from_options if cm_from_options is not None else cm_from_neural
+        if raw_cm is not None:
+            validated_cm, motif_diag, cm_warns = sanitize_and_validate_custom_motifs(
+                raw_cm,
+                key=eff_key,
+                mode=eff_mode,
+                chord_symbols=chord_symbols,
+                genre=eff_genre,
+            )
+            if motif_diag is None and isinstance(neural_diag.get("motif_diagnostics"), dict) and cm_from_options is None:
+                motif_diag = dict(neural_diag["motif_diagnostics"])
+            if cm_warns:
+                motif_diag = dict(motif_diag) if isinstance(motif_diag, dict) else {}
+                motif_diag["warnings"] = list(cm_warns)
+        elif isinstance(neural_diag.get("motif_diagnostics"), dict):
+            motif_diag = dict(neural_diag["motif_diagnostics"])
+
+        prompt_clean = str(request.prompt or "").strip()
+        if validated_cm is None and not is_sectional_regen and prompt_clean:
+            try:
+                raw_seed = (
+                    options.get("seed")
+                    if options.get("seed") is not None
+                    else (
+                        (score_plan or {}).get("seed")
+                        if isinstance(score_plan, dict) and (score_plan or {}).get("seed") is not None
+                        else (neural_diag.get("variation_seed") if isinstance(neural_diag, dict) else None)
+                    )
+                )
+                eff_seed: Optional[int] = None
+                if isinstance(raw_seed, int) and not isinstance(raw_seed, bool):
+                    eff_seed = raw_seed
+                elif isinstance(raw_seed, (float, str)):
+                    try:
+                        eff_seed = int(raw_seed)
+                    except (TypeError, ValueError):
+                        eff_seed = None
+
+                synthesized_cm = synthesize_prompt_driven_motifs(
+                    prompt=prompt_clean,
+                    genre=eff_genre,
+                    key=eff_key,
+                    mode=eff_mode,
+                    chord_symbols=chord_symbols,
+                    seed=eff_seed,
+                )
+                validated_cm, synth_diag, synth_warns = sanitize_and_validate_custom_motifs(
+                    synthesized_cm,
+                    key=eff_key,
+                    mode=eff_mode,
+                    chord_symbols=chord_symbols,
+                    genre=eff_genre,
+                )
+                if isinstance(synth_diag, dict):
+                    motif_diag = dict(synth_diag)
+                    motif_diag["source"] = "prompt_driven_local"
+                if synth_warns:
+                    motif_diag = dict(motif_diag) if isinstance(motif_diag, dict) else {}
+                    motif_diag["warnings"] = list(synth_warns)
+            except Exception:
+                validated_cm = None
+
+        # 2. Synth Macros (request.options wins over neural_diag, then deterministic prompt fallback)
+        validated_sm: Optional[Dict[str, Any]] = None
+        sm_from_options = options.get("synth_macros")
+        sm_from_neural = neural_diag.get("synth_macros") if isinstance(neural_diag, dict) else None
+        raw_sm = sm_from_options if sm_from_options is not None else sm_from_neural
+        if raw_sm is not None:
+            validated_sm, _sm_warns = sanitize_and_validate_synth_macros(raw_sm)
+
+        if validated_sm is None and not is_sectional_regen:
+            try:
+                plan_tracks = (
+                    score_plan.get("tracks")
+                    if isinstance(score_plan, dict) and isinstance(score_plan.get("tracks"), list)
+                    else None
+                )
+                validated_sm = synthesize_default_synth_macros(
+                    prompt=request.prompt,
+                    genre=eff_genre,
+                    tracks=plan_tracks,
+                )
+            except Exception:
+                validated_sm = None
+
+        return validated_cm, validated_sm, motif_diag
+
     def _report_progress(self, step: str, percent: float, message: str):
         """Report progress through callback if available."""
         if self.progress_callback:
