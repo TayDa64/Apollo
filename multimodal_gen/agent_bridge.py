@@ -25,6 +25,7 @@ import socket
 import tempfile
 import threading
 import time
+import uuid
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 import urllib.error
 import urllib.parse
@@ -1552,6 +1553,10 @@ class AcpStdioAdapter(AgentProviderAdapter):
             with self._active_lock:
                 self._active_sessions[request.request_id] = session
 
+        is_oneshot_score_plan = (
+            str(request.mode or "").strip().lower() == "plan"
+            and request.enabled_tool_ids == ["author_score_plan"]
+        )
         try:
             outcome = session.run_prompt(
                 prompt_text=composed_prompt,
@@ -1559,6 +1564,7 @@ class AcpStdioAdapter(AgentProviderAdapter):
                 thread_id=request.thread_id,
                 agency_mode=agency,
                 on_chunk=on_chunk,
+                preferred_thought_level="low" if is_oneshot_score_plan else None,
             )
         finally:
             if request.request_id:
@@ -1768,11 +1774,23 @@ class AcpStdioAdapter(AgentProviderAdapter):
         if request.history:
             hist_lines = [f"{h.get('role', 'user')}: {h.get('text', '')}" for h in request.history[-6:]]
             sections.append("[Recent Thread]\n" + "\n".join(hist_lines))
-        sections.append(
-            "[User Request]\n" + request.message
-            + "\n\nIf proposing a generation prompt, include a line starting with `PROMPT:`. "
-            "If applying DAW mix/track/FX/MIDI edits or running an offline sandbox_exec script, append a fenced `daw_actions` JSON block."
+        is_oneshot_score_plan = (
+            str(request.mode or "").strip().lower() == "plan"
+            and request.enabled_tool_ids == ["author_score_plan"]
         )
+        if is_oneshot_score_plan:
+            sections.append(
+                "[One-Shot Score Plan Request]\n"
+                + request.message
+                + "\n\nCRITICAL: Do NOT call any tools, do NOT read files, and do NOT run shell commands. "
+                "Respond immediately with ONLY a single compact fenced ```json block (no prose before or after)."
+            )
+        else:
+            sections.append(
+                "[User Request]\n" + request.message
+                + "\n\nIf proposing a generation prompt, include a line starting with `PROMPT:`. "
+                "If applying DAW mix/track/FX/MIDI edits or running an offline sandbox_exec script, append a fenced `daw_actions` JSON block."
+            )
         return "\n\n".join(sections)
 
     @staticmethod
@@ -3094,6 +3112,599 @@ class AgentBridgeRegistry:
 
 
 _DEFAULT_REGISTRY: Optional[AgentBridgeRegistry] = None
+
+
+_PLANNER_PROVIDER_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "antigravity_acp": ("antigravity_cli", "antigravity_acp", "antigravity"),
+    "antigravity": ("antigravity_cli", "antigravity_acp"),
+    "antigravity_cli": ("antigravity_cli", "antigravity_acp"),
+    "claude": ("claude_sdk", "anthropic_api"),
+    "claude_acp": ("claude_sdk", "anthropic_api"),
+    "gemini": ("gemini_cli", "gemini_api"),
+    "gemini_acp": ("gemini_cli", "gemini_api"),
+    "openai": ("openai_api", "openai_codex"),
+    "codex": ("openai_codex",),
+    "codex_acp": ("openai_codex",),
+    "copilot": ("copilot_cli",),
+}
+
+_LOCAL_PLANNER_IDS = frozenset({"", "apollo_local", "local", "default", "apollo"})
+
+
+def _resolve_frontier_adapter(
+    registry: AgentBridgeRegistry,
+    provider_id: str,
+) -> Optional[AgentProviderAdapter]:
+    """Resolve a non-local Frontier ACP/BYOK adapter by ID, alias, or display name."""
+    raw = str(provider_id or "").strip()
+    low = raw.lower()
+    if low in _LOCAL_PLANNER_IDS:
+        return None
+
+    with registry._lock:
+        adapters = dict(registry._adapters)
+
+    # 1. Exact ID match
+    candidate = adapters.get(raw)
+    if candidate is None:
+        # 2. Case-insensitive ID match
+        for pid, ad in adapters.items():
+            if pid.lower() == low:
+                candidate = ad
+                break
+
+    # 3. Alias table match (preferring first available & ready candidate)
+    if candidate is None and low in _PLANNER_PROVIDER_ALIASES:
+        fallback_match: Optional[AgentProviderAdapter] = None
+        for alias_id in _PLANNER_PROVIDER_ALIASES[low]:
+            ad = adapters.get(alias_id)
+            if ad is None:
+                continue
+            if fallback_match is None:
+                fallback_match = ad
+            if ad.is_available() and ad.auth_status() == "ready":
+                candidate = ad
+                break
+        if candidate is None:
+            candidate = fallback_match
+
+    # 4. Display-name match (e.g. "Antigravity CLI (ACP)")
+    if candidate is None:
+        for ad in adapters.values():
+            if str(getattr(ad, "display_name", "") or "").strip().lower() == low:
+                candidate = ad
+                break
+
+    if candidate is None:
+        return None
+    if getattr(candidate, "driver_kind", "apollo_local") == "apollo_local":
+        return None
+    return candidate
+
+
+_VALID_SECTION_TYPES = frozenset(
+    {"intro", "verse", "pre_chorus", "chorus", "drop", "bridge", "breakdown", "outro"}
+)
+_SECTION_TYPE_ALIASES: Dict[str, str] = {
+    "hook": "chorus",
+    "refrain": "chorus",
+    "solo": "bridge",
+    "interlude": "bridge",
+    "variation": "verse",
+    "buildup": "pre_chorus",
+    "build_up": "pre_chorus",
+    "build": "pre_chorus",
+    "prechorus": "pre_chorus",
+    "coda": "outro",
+    "ending": "outro",
+}
+_VALID_TRACK_ROLES = frozenset({"drums", "bass", "keys", "lead", "strings", "fx", "pad"})
+_TRACK_ROLE_ALIASES: Dict[str, str] = {
+    "drum": "drums",
+    "percussion": "drums",
+    "kit": "drums",
+    "rhythm": "drums",
+    "sub": "bass",
+    "sub_bass": "bass",
+    "808": "bass",
+    "piano": "keys",
+    "ep": "keys",
+    "electric_piano": "keys",
+    "rhodes": "keys",
+    "organ": "keys",
+    "chords": "keys",
+    "guitar": "keys",
+    "wah_guitar": "keys",
+    "melody": "lead",
+    "synth": "lead",
+    "synth_lead": "lead",
+    "brass": "lead",
+    "horns": "lead",
+    "vocal": "lead",
+    "talkbox": "lead",
+    "arp": "lead",
+    "atmos": "pad",
+    "atmosphere": "pad",
+    "texture": "pad",
+    "sfx": "fx",
+    "riser": "fx",
+}
+_VALID_SCALE_MODES = frozenset(
+    {"major", "minor", "dorian", "phrygian", "lydian", "mixolydian", "locrian"}
+)
+_VALID_MOTIF_ROLES = frozenset({"lead", "bass", "keys", "pad", "drums"})
+_VALID_ARTICULATIONS = frozenset({"normal", "legato", "glide", "staccato", "accent"})
+_ARTICULATION_ALIASES: Dict[str, str] = {
+    "ghost": "staccato",
+    "muted": "staccato",
+    "palm_mute": "staccato",
+    "short": "staccato",
+    "slide": "glide",
+    "portamento": "glide",
+    "bend": "glide",
+    "sustain": "legato",
+    "sustained": "legato",
+    "marcato": "accent",
+    "punch": "accent",
+}
+
+
+def _sanitize_frontier_score_plan(
+    raw_sp: Dict[str, Any],
+    *,
+    fallback_prompt: str = "",
+    fallback_genre: str = "",
+    fallback_bpm: Optional[int] = None,
+    fallback_key: str = "",
+) -> Dict[str, Any]:
+    """Coerce benign Frontier LLM JSON quirks into strict frozen ``ScorePlanV1`` fields."""
+    out: Dict[str, Any] = {"schema_version": "score_plan_v1"}
+    prompt_val = str(raw_sp.get("prompt") or fallback_prompt or "music track").strip()
+    out["prompt"] = prompt_val or "music track"
+
+    # BPM
+    bpm_raw = raw_sp.get("bpm", raw_sp.get("tempo", fallback_bpm or 120.0))
+    try:
+        bpm_f = float(bpm_raw) if not isinstance(bpm_raw, bool) else 120.0
+    except (TypeError, ValueError):
+        bpm_f = float(fallback_bpm or 120.0)
+    out["bpm"] = max(30.0, min(220.0, bpm_f))
+
+    # Key & mode (handle combined forms like "Gm", "F# minor", "C Dorian")
+    raw_key = str(raw_sp.get("key") or fallback_key or "C").strip()
+    raw_mode = str(raw_sp.get("mode") or "").strip().lower()
+    m_key = re.match(r"^([A-Ga-g])([#b]?)(.*)$", raw_key)
+    if m_key:
+        note_letter = m_key.group(1).upper()
+        accidental = m_key.group(2)
+        tail = m_key.group(3).strip().lower()
+        out["key"] = f"{note_letter}{accidental}"
+        if not raw_mode and tail:
+            if tail in ("m", "min", "minor"):
+                raw_mode = "minor"
+            elif tail in ("maj", "major"):
+                raw_mode = "major"
+            elif tail in _VALID_SCALE_MODES:
+                raw_mode = tail
+    else:
+        out["key"] = "C"
+
+    if raw_mode not in _VALID_SCALE_MODES:
+        if "min" in raw_mode:
+            raw_mode = "minor"
+        elif "maj" in raw_mode:
+            raw_mode = "major"
+        else:
+            raw_mode = "minor"
+    out["mode"] = raw_mode
+
+    # Optional scalar metadata
+    ts_raw = raw_sp.get("time_signature")
+    if isinstance(ts_raw, (list, tuple)) and len(ts_raw) == 2:
+        try:
+            ts0, ts1 = int(ts_raw[0]), int(ts_raw[1])
+            if ts0 >= 1 and ts1 >= 1:
+                out["time_signature"] = [ts0, ts1]
+        except (TypeError, ValueError):
+            pass
+    elif isinstance(ts_raw, str) and "/" in ts_raw:
+        parts = ts_raw.split("/", 1)
+        try:
+            ts0, ts1 = int(parts[0].strip()), int(parts[1].strip())
+            if ts0 >= 1 and ts1 >= 1:
+                out["time_signature"] = [ts0, ts1]
+        except (TypeError, ValueError):
+            pass
+
+    genre_val = str(raw_sp.get("genre") or fallback_genre or "").strip()
+    if genre_val:
+        out["genre"] = genre_val
+    if raw_sp.get("mood"):
+        out["mood"] = str(raw_sp["mood"]).strip()
+    if isinstance(raw_sp.get("duration_bars"), int) and not isinstance(raw_sp.get("duration_bars"), bool):
+        if raw_sp["duration_bars"] >= 1:
+            out["duration_bars"] = int(raw_sp["duration_bars"])
+
+    # Sections (strictly name, type, bars, optional energy/tension)
+    clean_sections: List[Dict[str, Any]] = []
+    for idx, sec in enumerate(raw_sp.get("sections") or []):
+        if not isinstance(sec, dict):
+            continue
+        sec_type_raw = re.sub(r"[\s\-]+", "_", str(sec.get("type") or "").strip().lower()).strip("_")
+        sec_type = sec_type_raw if sec_type_raw in _VALID_SECTION_TYPES else _SECTION_TYPE_ALIASES.get(sec_type_raw, "verse")
+        sec_name = str(sec.get("name") or f"{sec_type.replace('_', ' ').title()} {idx + 1}").strip()
+        try:
+            bars_i = int(sec.get("bars", 4))
+        except (TypeError, ValueError):
+            bars_i = 4
+        entry: Dict[str, Any] = {"name": sec_name, "type": sec_type, "bars": max(1, bars_i)}
+        for uf in ("energy", "tension"):
+            val = sec.get(uf)
+            if val is not None and not isinstance(val, bool):
+                try:
+                    entry[uf] = max(0.0, min(1.0, float(val)))
+                except (TypeError, ValueError):
+                    pass
+        clean_sections.append(entry)
+    if clean_sections:
+        out["sections"] = clean_sections
+
+    # Chord map (strictly bar, chord — strip extra keys like beats/duration)
+    clean_chords: List[Dict[str, Any]] = []
+    for cm in raw_sp.get("chord_map") or []:
+        if not isinstance(cm, dict):
+            continue
+        chord_s = str(cm.get("chord") or "").strip()
+        if not chord_s:
+            continue
+        try:
+            bar_i = max(1, int(cm.get("bar", 1)))
+        except (TypeError, ValueError):
+            bar_i = 1
+        clean_chords.append({"bar": bar_i, "chord": chord_s})
+    if clean_chords:
+        out["chord_map"] = clean_chords
+
+    # Tracks (strictly role, instrument, optional pattern_hint/octave/density/activation)
+    clean_tracks: List[Dict[str, Any]] = []
+    for tr in raw_sp.get("tracks") or []:
+        if not isinstance(tr, dict):
+            continue
+        role_raw = re.sub(r"[\s\-]+", "_", str(tr.get("role") or "").strip().lower()).strip("_")
+        role_val = role_raw if role_raw in _VALID_TRACK_ROLES else _TRACK_ROLE_ALIASES.get(role_raw, "keys")
+        inst_val = str(tr.get("instrument") or role_val).strip() or role_val
+        t_entry: Dict[str, Any] = {"role": role_val, "instrument": inst_val}
+        if tr.get("pattern_hint"):
+            t_entry["pattern_hint"] = str(tr["pattern_hint"]).strip()
+        if tr.get("octave") is not None and not isinstance(tr.get("octave"), bool):
+            try:
+                t_entry["octave"] = int(tr["octave"])
+            except (TypeError, ValueError):
+                pass
+        if tr.get("density") is not None and not isinstance(tr.get("density"), bool):
+            try:
+                t_entry["density"] = max(0.0, min(1.0, float(tr["density"])))
+            except (TypeError, ValueError):
+                pass
+        clean_tracks.append(t_entry)
+    if clean_tracks:
+        out["tracks"] = clean_tracks
+
+    return out
+
+
+def _sanitize_frontier_custom_motifs(raw_cm: Any) -> Optional[Dict[str, Any]]:
+    """Coerce benign Frontier motif quirks (e.g. ``guitar`` role, ``ghost`` articulation, ``pitch`` alias)."""
+    if not isinstance(raw_cm, dict):
+        return None
+    raw_motifs = raw_cm.get("motifs")
+    if not isinstance(raw_motifs, list):
+        return None
+    clean_motifs: List[Dict[str, Any]] = []
+    for m in raw_motifs:
+        if not isinstance(m, dict):
+            continue
+        role_raw = re.sub(r"[\s\-]+", "_", str(m.get("role") or "").strip().lower()).strip("_")
+        if role_raw in _VALID_MOTIF_ROLES:
+            role_val = role_raw
+        else:
+            mapped = _TRACK_ROLE_ALIASES.get(role_raw, "")
+            if mapped not in _VALID_MOTIF_ROLES:
+                continue
+            role_val = mapped
+        try:
+            bars_i = max(1, min(8, int(m.get("bars", 2))))
+        except (TypeError, ValueError):
+            bars_i = 2
+        raw_events = m.get("events") if isinstance(m.get("events"), list) else m.get("notes")
+        if not isinstance(raw_events, list) or not raw_events:
+            continue
+        clean_events: List[Dict[str, Any]] = []
+        for ev in raw_events[:64]:
+            if not isinstance(ev, dict):
+                continue
+            try:
+                beat_f = max(0.0, float(ev.get("beat", 0.0)))
+                dur_f = max(0.0625, min(16.0, float(ev.get("duration", 0.5))))
+                vel_i = max(1, min(127, int(ev.get("velocity", 88))))
+            except (TypeError, ValueError):
+                continue
+            ev_out: Dict[str, Any] = {"beat": beat_f, "duration": dur_f, "velocity": vel_i}
+            midi_raw = ev.get("midi_note", ev.get("pitch"))
+            deg_raw = ev.get("scale_degree")
+            if midi_raw is not None and not isinstance(midi_raw, bool):
+                try:
+                    ev_out["midi_note"] = max(0, min(127, int(midi_raw)))
+                except (TypeError, ValueError):
+                    pass
+            if deg_raw is not None and not isinstance(deg_raw, bool):
+                try:
+                    ev_out["scale_degree"] = max(-14, min(21, int(deg_raw)))
+                except (TypeError, ValueError):
+                    pass
+            if "midi_note" not in ev_out and "scale_degree" not in ev_out:
+                continue
+            art_raw = str(ev.get("articulation") or "normal").strip().lower()
+            ev_out["articulation"] = (
+                art_raw if art_raw in _VALID_ARTICULATIONS else _ARTICULATION_ALIASES.get(art_raw, "normal")
+            )
+            clean_events.append(ev_out)
+        if not clean_events:
+            continue
+        clean_motifs.append(
+            {
+                "role": role_val,
+                "bars": bars_i,
+                "events": clean_events,
+                "source": "ai",
+                "rationale": str(m.get("rationale") or m.get("name") or "")[:120],
+            }
+        )
+    if not clean_motifs:
+        return None
+    return {"schema_version": "custom_motifs_v1", "motifs": clean_motifs}
+
+
+def _extract_json_score_plan_fallback(
+    reply_text: str,
+    *,
+    registry: AgentBridgeRegistry,
+    fallback_prompt: str = "",
+    fallback_genre: str = "",
+    fallback_bpm: Optional[int] = None,
+    fallback_key: str = "",
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Extract & validate a raw JSON ScorePlan payload from reply text if no daw_actions ran."""
+    text = str(reply_text or "").strip()
+    if not text:
+        return None, None, None
+    candidates: List[str] = []
+    for m in re.finditer(r"```(?:json|daw_actions)?\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE):
+        body = m.group(1).strip()
+        if body:
+            candidates.append(body)
+    if not candidates:
+        first_brace = text.find("{")
+        last_brace = text.rfind("}")
+        if first_brace >= 0 and last_brace > first_brace:
+            candidates.append(text[first_brace : last_brace + 1])
+
+    for raw_json in candidates:
+        try:
+            obj = json.loads(raw_json)
+        except Exception:
+            continue
+        if isinstance(obj, list) and obj and isinstance(obj[0], dict):
+            obj = obj[0]
+        if not isinstance(obj, dict):
+            continue
+        # Unwrap {"tool_name": "author_score_plan", "params": {...}} if emitted in a json fence
+        if isinstance(obj.get("params"), dict) and (
+            str(obj.get("tool_name") or obj.get("tool") or "").strip().lower() == "author_score_plan"
+        ):
+            obj = obj["params"]
+        sp_candidate: Optional[Dict[str, Any]] = None
+        cm_candidate: Optional[Any] = None
+        sm_candidate: Optional[Any] = None
+        if isinstance(obj.get("score_plan"), dict):
+            sp_candidate = obj["score_plan"]
+            cm_candidate = obj.get("custom_motifs")
+            sm_candidate = obj.get("synth_macros")
+        elif "sections" in obj and ("tracks" in obj or "chord_map" in obj):
+            sp_candidate = obj
+            cm_candidate = obj.get("custom_motifs")
+            sm_candidate = obj.get("synth_macros")
+        if sp_candidate is None:
+            continue
+        sanitized_sp = _sanitize_frontier_score_plan(
+            sp_candidate,
+            fallback_prompt=fallback_prompt,
+            fallback_genre=fallback_genre,
+            fallback_bpm=fallback_bpm,
+            fallback_key=fallback_key,
+        )
+        params: Dict[str, Any] = {"score_plan": sanitized_sp}
+        if cm_candidate is not None:
+            sanitized_cm = _sanitize_frontier_custom_motifs(cm_candidate)
+            if sanitized_cm is not None:
+                params["custom_motifs"] = sanitized_cm
+        if sm_candidate is not None:
+            params["synth_macros"] = sm_candidate
+        res = registry.dispatch_server_tool("author_score_plan", params, agency_mode=AgencyMode.AUTO)
+        if res.get("status") == "ok" and isinstance(res.get("score_plan"), dict):
+            return (
+                res["score_plan"],
+                res.get("custom_motifs") if isinstance(res.get("custom_motifs"), dict) else None,
+                res.get("synth_macros") if isinstance(res.get("synth_macros"), dict) else None,
+            )
+    return None, None, None
+
+
+def plan_score_with_provider(
+    provider_id: str,
+    prompt: str,
+    *,
+    genre: str = "",
+    bpm: Optional[int] = None,
+    key: str = "",
+    duration_bars: Optional[int] = None,
+    timeout_sec: float = 90.0,
+    registry: Optional[AgentBridgeRegistry] = None,
+    progress_callback: Optional[Callable[[str, float, str], None]] = None,
+    provider_label: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Run a one-shot Frontier ACP / BYOK ScorePlanV1 authoring turn with strict timeout.
+
+    Returns ``{"score_plan": ..., "custom_motifs": ..., "synth_macros": ..., "provider": provider_id}``
+    when the selected Frontier provider is authenticated, reachable, and produces a valid
+    ``ScorePlanV1``; otherwise returns ``None`` cleanly without ever raising or crashing
+    generation.
+    """
+    try:
+        pid = str(provider_id or "").strip()
+        if pid.lower() in _LOCAL_PLANNER_IDS:
+            return None
+
+        reg = registry if registry is not None else get_agent_bridge()
+        adapter = _resolve_frontier_adapter(reg, pid)
+        if adapter is None:
+            return None
+        if not adapter.is_available():
+            return None
+        if str(adapter.auth_status() or "").strip().lower() != "ready":
+            return None
+
+        req_id = f"plan_{uuid.uuid4().hex[:10]}"
+        display_name = str(provider_label or getattr(adapter, "display_name", "") or pid).strip()
+        constraints: List[str] = []
+        if str(genre or "").strip():
+            constraints.append(f"genre={str(genre).strip()}")
+        if bpm is not None and int(bpm) > 0:
+            constraints.append(f"bpm={int(bpm)}")
+        if str(key or "").strip():
+            constraints.append(f"key={str(key).strip()}")
+        if duration_bars is not None and int(duration_bars) > 0:
+            constraints.append(f"duration_bars={int(duration_bars)}")
+        constraint_line = (
+            f" Constraints: {', '.join(constraints)}." if constraints else ""
+        )
+
+        planning_message = (
+            f"Compose a compact, musically expressive ScorePlanV1 for: \"{str(prompt or '').strip()}\".{constraint_line}\n"
+            "Output ONLY a single compact fenced ```json block (minified or short, no prose, no tool calls) with:\n"
+            "- \"score_plan\": {\"schema_version\":\"score_plan_v1\",\"prompt\":...,\"genre\":...,\"bpm\":number,"
+            "\"key\":\"C|D|...|Bb|F#\",\"mode\":\"major|minor|dorian|phrygian|lydian|mixolydian|locrian\","
+            "\"time_signature\":[4,4],"
+            "\"sections\":[{\"name\":...,\"type\":\"intro|verse|pre_chorus|chorus|drop|bridge|breakdown|outro\",\"bars\":int,\"energy\":0..1}],"
+            "\"chord_map\":[{\"bar\":int,\"chord\":str}] (4 to 8 key chord changes only),"
+            "\"tracks\":[{\"role\":\"drums|bass|keys|lead|strings|fx|pad\",\"instrument\":str,\"density\":0..1}]}\n"
+            "- \"custom_motifs\" (optional, max 2 motifs for lead & bass, 6-10 events each): "
+            "{\"schema_version\":\"custom_motifs_v1\",\"motifs\":[{\"role\":\"lead|bass|keys|pad|drums\",\"bars\":2,"
+            "\"events\":[{\"beat\":float,\"duration\":float,\"velocity\":1..127,\"midi_note\":0..127,"
+            "\"articulation\":\"normal|legato|glide|staccato|accent\"}]}]}"
+        )
+
+        payload: Dict[str, Any] = {
+            "request_id": req_id,
+            "thread_id": f"oneshot_plan_{req_id}",
+            "provider_id": adapter.provider_id,
+            "agency_mode": AgencyMode.AUTO.value,
+            "mode": "plan",
+            "stream": progress_callback is not None,
+            "message": planning_message,
+            "active_prompt": str(prompt or "").strip(),
+            "genre": str(genre or "").strip(),
+            "bpm": int(bpm) if (bpm is not None and int(bpm) > 0) else 0,
+            "key": str(key or "").strip(),
+            "bars": int(duration_bars) if (duration_bars is not None and int(duration_bars) > 0) else 8,
+            "enabled_tool_ids": ["author_score_plan"],
+        }
+
+        stream_state = {"thought_ticks": 0, "text_started": False}
+
+        def _on_stream_chunk(chunk: StreamChunkEvent) -> None:
+            if progress_callback is None:
+                return
+            try:
+                if chunk.kind == "thought":
+                    stream_state["thought_ticks"] += 1
+                    pct = min(0.08, 0.04 + 0.01 * min(4, stream_state["thought_ticks"]))
+                    progress_callback("planning", pct, f"{display_name} composing arrangement & motifs...")
+                elif chunk.kind == "text" and not stream_state["text_started"]:
+                    stream_state["text_started"] = True
+                    progress_callback("planning", 0.10, f"{display_name} writing score plan & custom motifs...")
+            except Exception:
+                pass
+
+        result_box: Dict[str, Any] = {}
+        done_event = threading.Event()
+
+        def _run_turn() -> None:
+            try:
+                if progress_callback is not None and hasattr(reg, "handle_turn_stream"):
+                    result_box["out"] = reg.handle_turn_stream(payload, on_chunk=_on_stream_chunk)
+                else:
+                    result_box["out"] = reg.handle_turn(payload)
+            except Exception as exc:
+                result_box["error"] = exc
+            finally:
+                done_event.set()
+
+        worker_thread = threading.Thread(
+            target=_run_turn,
+            name=f"FrontierPlan-{adapter.provider_id}",
+            daemon=True,
+        )
+        worker_thread.start()
+
+        effective_timeout = max(0.1, float(timeout_sec))
+        if not done_event.wait(timeout=effective_timeout):
+            try:
+                reg.cancel_turn(req_id)
+            except Exception:
+                pass
+            return None
+
+        if "error" in result_box:
+            return None
+
+        out = result_box.get("out")
+        if not isinstance(out, dict):
+            return None
+        if out.get("fallback_used") or str(out.get("status") or "").lower() != "ok":
+            return None
+
+        score_plan = out.get("score_plan") if isinstance(out.get("score_plan"), dict) else None
+        custom_motifs = out.get("custom_motifs") if isinstance(out.get("custom_motifs"), dict) else None
+        synth_macros = out.get("synth_macros") if isinstance(out.get("synth_macros"), dict) else None
+
+        if score_plan is None:
+            score_plan, cm_fb, sm_fb = _extract_json_score_plan_fallback(
+                str(out.get("reply_text") or ""),
+                registry=reg,
+                fallback_prompt=str(prompt or "").strip(),
+                fallback_genre=str(genre or "").strip(),
+                fallback_bpm=bpm,
+                fallback_key=str(key or "").strip(),
+            )
+            if custom_motifs is None:
+                custom_motifs = cm_fb
+            if synth_macros is None:
+                synth_macros = sm_fb
+
+        if score_plan is None:
+            return None
+
+        return {
+            "score_plan": score_plan,
+            "custom_motifs": custom_motifs,
+            "synth_macros": synth_macros,
+            "provider": pid,
+            "actual_provider_id": str(out.get("actual_provider_id") or adapter.provider_id),
+            "provider_name": str(out.get("provider_name") or getattr(adapter, "display_name", pid)),
+        }
+    except Exception:
+        return None
 
 
 def get_agent_bridge() -> AgentBridgeRegistry:

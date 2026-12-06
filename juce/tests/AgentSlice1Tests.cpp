@@ -6625,6 +6625,182 @@ void testSlice111VisualizationPanelPopOutDockAndScopeWiring()
               << ", pillMasterWav=\"" << pillMasterWav << "\""
               << ", pillLiveMix=\"" << pillLiveMix << "\"" << std::endl;
 }
+
+void testSlice12PlannerProviderAndNeuralStemUiWiring()
+{
+    std::cout << "[TEST] Slice 12: PromptPanel Planner Provider, AgentSettings NeuralStemsCard & VisualizationPanel + Stem UI..." << std::endl;
+
+    // 1. PromptPanel::getSelectedPlannerProviderId() & getSelectedPlannerProviderDisplayName()
+    {
+        AppState appState;
+        PromptPanel panel(appState);
+        panel.setSize(360, 680);
+
+        const juce::String providersJson = R"json({
+            "providers": [
+                {"provider_id": "apollo_local", "display_name": "Apollo Local", "available": true, "auth_status": "ready"},
+                {"provider_id": "antigravity_cli", "display_name": "Antigravity CLI (ACP)", "available": false, "auth_status": "auth_required"},
+                {"provider_id": "claude_sdk", "display_name": "Claude Code (ACP)", "available": true, "auth_status": "setup_required"}
+            ]
+        })json";
+        panel.updateProvidersFromJson(providersJson);
+
+        EXPECT(panel.selectProviderById("antigravity_cli"));
+        EXPECT(panel.getSelectedPlannerProviderId() == "antigravity_acp");
+        const juce::String agyLabel = panel.getSelectedPlannerProviderDisplayName();
+        EXPECT(agyLabel == "Antigravity CLI (ACP)");
+        EXPECT(!agyLabel.contains("[Sign In]") && !agyLabel.contains("[Setup]"));
+
+        const auto genOpts = panel.buildGenerationOptionsVar();
+        auto* optsObj = genOpts.getDynamicObject();
+        EXPECT(optsObj != nullptr);
+        if (optsObj != nullptr)
+        {
+            EXPECT(optsObj->getProperty("planner_provider").toString() == "antigravity_acp");
+            EXPECT(optsObj->getProperty("planner_provider_label").toString() == "Antigravity CLI (ACP)");
+        }
+
+        EXPECT(panel.selectProviderById("claude_sdk"));
+        EXPECT(panel.getSelectedPlannerProviderId() == "claude");
+        const juce::String claudeLabel = panel.getSelectedPlannerProviderDisplayName();
+        EXPECT(claudeLabel == "Claude Code (ACP)");
+        EXPECT(!claudeLabel.contains("[Setup]") && !claudeLabel.contains("[Sign In]"));
+
+        EXPECT(panel.selectProviderById("apollo_local"));
+        EXPECT(panel.getSelectedPlannerProviderId() == "apollo_local");
+        EXPECT(panel.getSelectedPlannerProviderDisplayName() == "Apollo Local");
+    }
+
+    // 2. AgentSettingsContent preserves getTabCount() == 5, NeuralStemsCard dispatches stems/probe & stems/configure
+    {
+        AgentSettingsContent settingsUi;
+        settingsUi.setSize(720, 600);
+        EXPECT(settingsUi.getTabCount() == 5);
+
+        juce::StringArray dispatchedMethods;
+        juce::var lastConfigureParams;
+        settingsUi.onStemRpcDispatch = [&](const juce::String& method,
+                                           const juce::var& requestEnvelope,
+                                           AgentSettingsContent::StemRpcResponseCallback onResponse)
+        {
+            dispatchedMethods.add(method);
+            auto* envObj = requestEnvelope.getDynamicObject();
+            EXPECT(envObj != nullptr);
+            if (envObj != nullptr)
+                EXPECT(envObj->getProperty("method").toString() == method);
+
+            if (method == "stems/probe")
+            {
+                const auto probeRes = juce::JSON::parse(R"json({
+                    "ok": true,
+                    "schema_version": "neural_stem_v1",
+                    "available": true,
+                    "backend": "local_gpu_http",
+                    "endpoint_url": "http://127.0.0.1:8790",
+                    "model_id": "ace-step-v1",
+                    "license_id": "Apache-2.0",
+                    "device": "cuda:0",
+                    "api_key_set": true,
+                    "reason": "Connected (cuda:0)"
+                })json");
+                if (onResponse)
+                    onResponse(true, probeRes, {});
+            }
+            else if (method == "stems/configure")
+            {
+                if (envObj != nullptr)
+                    lastConfigureParams = envObj->getProperty("params");
+                const auto cfgRes = juce::JSON::parse(R"json({
+                    "ok": true,
+                    "probe": {
+                        "schema_version": "neural_stem_v1",
+                        "available": true,
+                        "backend": "colab_tunnel",
+                        "endpoint_url": "https://ace-step.trycloudflare.com",
+                        "model_id": "ace-step-v1",
+                        "license_id": "Apache-2.0",
+                        "device": "cuda:0",
+                        "api_key_set": true,
+                        "reason": "Colab GPU ready"
+                    }
+                })json");
+                if (onResponse)
+                    onResponse(true, cfgRes, {});
+            }
+        };
+
+        settingsUi.setNeuralStemInputsForTesting("colab_tunnel",
+                                                 "https://ace-step.trycloudflare.com",
+                                                 "secret-key-123",
+                                                 "ace-step-v1");
+        EXPECT(settingsUi.getNeuralStemBackend() == "colab_tunnel");
+        EXPECT(settingsUi.getNeuralStemEndpointUrl() == "https://ace-step.trycloudflare.com");
+        EXPECT(settingsUi.getNeuralStemModelId() == "ace-step-v1");
+
+        settingsUi.triggerNeuralStemProbeForTesting();
+        EXPECT(dispatchedMethods.contains("stems/probe"));
+        EXPECT(settingsUi.isNeuralStemAvailable() == true);
+        EXPECT(settingsUi.getNeuralStemStatusText().containsIgnoreCase("Connected")
+               || settingsUi.getNeuralStemStatusText().containsIgnoreCase("cuda:0")
+               || settingsUi.getNeuralStemStatusText().containsIgnoreCase("Ready"));
+
+        settingsUi.triggerSaveNeuralStemConfigForTesting();
+        EXPECT(dispatchedMethods.contains("stems/configure"));
+        auto* cfgParamsObj = lastConfigureParams.getDynamicObject();
+        EXPECT(cfgParamsObj != nullptr);
+        if (cfgParamsObj != nullptr)
+        {
+            EXPECT(cfgParamsObj->getProperty("backend").toString() == "colab_tunnel");
+            EXPECT(cfgParamsObj->getProperty("endpoint_url").toString() == "https://ace-step.trycloudflare.com");
+            EXPECT(cfgParamsObj->getProperty("model_id").toString() == "ace-step-v1");
+        }
+        EXPECT(settingsUi.isNeuralStemAvailable() == true);
+
+        // Verify direct updateNeuralStemProbeJson updates availability -> false cleanly
+        settingsUi.updateNeuralStemProbeJson(R"json({
+            "schema_version": "neural_stem_v1",
+            "available": false,
+            "backend": "disabled",
+            "reason": "Neural stem backend is disabled"
+        })json");
+        EXPECT(settingsUi.isNeuralStemAvailable() == false);
+        EXPECT(settingsUi.getNeuralStemStatusText().isNotEmpty());
+    }
+
+    // 3. VisualizationPanel::isGenerateStemButtonVisible() == true & triggerGenerateNeuralStemForTest(...)
+    {
+        AppState appState;
+        appState.getProjectState().newProject();
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 44100.0);
+
+        VisualizationPanel vizPanel(appState, engine);
+        vizPanel.setBounds(0, 0, 1100, 720);
+        vizPanel.showTab(0); // Arrange tab
+        EXPECT(vizPanel.isGenerateStemButtonVisible() == true);
+
+        int stemReqCount = 0;
+        VisualizationPanel::NeuralStemUiRequest captured;
+        vizPanel.onGenerateNeuralStemRequested = [&](const VisualizationPanel::NeuralStemUiRequest& req)
+        {
+            ++stemReqCount;
+            captured = req;
+        };
+
+        VisualizationPanel::NeuralStemUiRequest expectedReq;
+        expectedReq.role = "strings";
+        expectedReq.prompt = "lush legato orchestral string swell";
+        expectedReq.startBar = 5;
+        expectedReq.durationBars = 4;
+
+        vizPanel.triggerGenerateNeuralStemForTest(expectedReq);
+        EXPECT(stemReqCount == 1);
+        EXPECT(captured.role == "strings");
+        EXPECT(captured.prompt == "lush legato orchestral string swell");
+        EXPECT(captured.startBar == 5);
+        EXPECT(captured.durationBars == 4);
+    }
+}
 } // namespace
 
 int main()
@@ -6695,6 +6871,8 @@ int main()
     testSlice10bVst3HostingStateAndBounceE2E();
     resetStore();
     testSlice111VisualizationPanelPopOutDockAndScopeWiring();
+    resetStore();
+    testSlice12PlannerProviderAndNeuralStemUiWiring();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

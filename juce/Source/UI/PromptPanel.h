@@ -146,6 +146,10 @@ public:
     juce::String getSelectedProviderId() const;
     bool selectProviderById(const juce::String& providerId);
 
+    /** Slice 12: Canonical planner provider ID & clean UI label for Generate routing */
+    juce::String getSelectedPlannerProviderId() const;
+    juce::String getSelectedPlannerProviderDisplayName() const;
+
     /** Agency mode (Ask | 1-Click | Auto) */
     AgencyMode getAgencyMode() const { return agencyMode; }
     void setAgencyMode(AgencyMode mode, bool persist = true);
@@ -305,6 +309,8 @@ public:
 
     /** Open the modular Agent Settings / Auth / Usage / Memory dialog */
     void openAgentSettingsDialog(bool focusProvidersTab = false);
+    /** Slice 12: Open Agent Settings focused directly on the Neural Stems section */
+    void openNeuralStemsSettingsDialog();
 
     /** Stop an active agent stream turn, finalizing the partial card and ignoring late chunks/replies */
     bool stopActiveAgentStream();

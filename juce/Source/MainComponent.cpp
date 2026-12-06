@@ -1663,6 +1663,14 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
             if (safeThis != nullptr)
                 safeThis->showToolWindow(5);
         };
+        visualizationPanel->onOpenStemSetupRequested = [safeThis]() {
+            if (safeThis != nullptr && safeThis->promptPanel != nullptr)
+                safeThis->promptPanel->openNeuralStemsSettingsDialog();
+        };
+        visualizationPanel->onGenerateNeuralStemRequested = [safeThis](const VisualizationPanel::NeuralStemUiRequest& req) {
+            if (safeThis != nullptr)
+                safeThis->requestNeuralStemGeneration(req);
+        };
     }
     visualizationPanel->setVisible(true);
     addAndMakeVisible(*visualizationPanel);
@@ -6378,6 +6386,11 @@ void MainComponent::generateRequested(const juce::String& prompt)
         request.bars = appState.getDurationBars();
         request.numTakes = appState.getNumTakes();
         request.renderAudio = true;
+        if (promptPanel != nullptr)
+        {
+            request.plannerProvider = promptPanel->getSelectedPlannerProviderId();
+            request.plannerProviderLabel = promptPanel->getSelectedPlannerProviderDisplayName();
+        }
 
         if (effectivePrompt.isNotEmpty())
         {
@@ -9349,6 +9362,50 @@ void MainComponent::sendTakePreferenceRsiAsync(const juce::String& track, const 
             // Fail silently if backend is offline; never block UI.
         }
     }).detach();
+}
+
+bool MainComponent::addNeuralStemAudioTrack(const juce::String& role, const juce::File& audioFile, int startBar, double bpm)
+{
+    std::unique_ptr<juce::AudioFormatReader> reader(audioFile.existsAsFile() ? audioEngine.getAudioFormatManager().createReaderFor(audioFile) : nullptr);
+    if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
+        return false;
+    const juce::String roleTitle = formatNeuralStemRoleTitle(role);
+    const int bar = juce::jmax(1, startBar);
+    auto& ps = appState.getProjectState();
+    const int trackIdx = (int)ps.addAudioTrack("Neural " + roleTitle, 0, true).getProperty(Project::IDs::index, -1);
+    if (trackIdx < 0)
+        return false;
+    ps.addAudioClip(trackIdx, {}, "Neural " + roleTitle, audioFile.getFullPathName(),
+                    static_cast<double>(bar - 1) * 4.0, bpm > 0.0 ? bpm : 120.0, 0.0,
+                    static_cast<double>(reader->lengthInSamples) / reader->sampleRate);
+    hydrateAudioTracksFromProjectState(false);
+    if (visualizationPanel != nullptr)
+        visualizationPanel->refreshArrangementView();
+    notifyNeuralStemStatus("Added Neural " + roleTitle + " stem at Bar " + juce::String(bar), AppColours::success);
+    return true;
+}
+
+void MainComponent::requestNeuralStemGeneration(const VisualizationPanel::NeuralStemUiRequest& req)
+{
+    const double bpm = static_cast<double>(juce::jlimit(40, 240, appState.getBPM()));
+    const int startBar = juce::jmax(1, req.startBar);
+    const juce::String role = req.role.trim().isNotEmpty() ? req.role.trim() : juce::String("lead");
+    const juce::String endpoint = promptPanel ? promptPanel->getRsiBridgeClient().getEndpointUrl() : juce::String("http://127.0.0.1:8765");
+    const juce::String reqId = "stem_" + juce::Uuid().toString().substring(0, 8);
+    const juce::String payload = buildNeuralStemRpcPayload(req, reqId, currentSongGenre.isNotEmpty() ? currentSongGenre : currentGenre, bpm, currentSongKey, appState.getGeneratedAudioFile());
+    notifyNeuralStemStatus("Generating Neural " + formatNeuralStemRoleTitle(role) + " stem...", AppColours::info, false);
+
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::Thread::launch([safeThis, endpoint, reqId, payload, role, startBar, bpm]() {
+        const auto resp = postNeuralStemRpcSync(endpoint, reqId, payload);
+        juce::MessageManager::callAsync([safeThis, resp, role, startBar, bpm]() {
+            if (safeThis == nullptr) return;
+            auto* resObj = resp.result.getDynamicObject();
+            const juce::String audioPath = (resp.ok && resObj != nullptr && (bool)resObj->getProperty("ok")) ? resObj->getProperty("audio_path").toString() : juce::String();
+            if (audioPath.isEmpty() || !safeThis->addNeuralStemAudioTrack(role, juce::File(audioPath), startBar, bpm))
+                safeThis->notifyNeuralStemStatus(formatNeuralStemFailure(resp), AppColours::warning);
+        });
+    });
 }
 
 //==============================================================================

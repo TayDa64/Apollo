@@ -1,0 +1,305 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "muse://schemas/neural-stem.v1.json",
+  "title": "Apollo Neural Stem v1",
+  "description": "Strict I/O contract for bar-aligned audio-native neural stem generation (Local GPU / Colab Apache-2.0 ACE-Step HTTP, BYOK Cloud Audio API, and callback adapters).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "request",
+    "response",
+    "probe"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "neural_stem_v1",
+      "enum": [
+        "neural_stem_v1"
+      ]
+    },
+    "request": {
+      "$ref": "#/definitions/NeuralStemRequestV1"
+    },
+    "response": {
+      "$ref": "#/definitions/NeuralStemResponseV1"
+    },
+    "probe": {
+      "$ref": "#/definitions/NeuralStemProbeV1"
+    }
+  },
+  "definitions": {
+    "NeuralStemRequestV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "prompt"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "neural_stem_v1",
+          "enum": [
+            "neural_stem_v1"
+          ],
+          "default": "neural_stem_v1"
+        },
+        "request_id": {
+          "type": "string",
+          "maxLength": 128,
+          "default": ""
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "lead",
+            "strings",
+            "pad",
+            "brass",
+            "vocal_texture",
+            "guitar",
+            "solo"
+          ]
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "genre": {
+          "type": "string",
+          "maxLength": 128,
+          "default": ""
+        },
+        "bpm": {
+          "type": "number",
+          "minimum": 30.0,
+          "maximum": 240.0,
+          "default": 120.0
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "default": "C"
+        },
+        "mode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "default": "minor"
+        },
+        "start_bar": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1
+        },
+        "duration_bars": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128,
+          "default": 8
+        },
+        "duration_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 600.0,
+          "default": 16.0
+        },
+        "conditioning_audio_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "conditioning_audio_base64": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "conditioning_mix_level": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.7
+        },
+        "seed": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "default": null
+        },
+        "sample_rate": {
+          "type": "integer",
+          "minimum": 8000,
+          "maximum": 192000,
+          "default": 44100
+        },
+        "guidance_scale": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 30.0,
+          "default": 7.5
+        }
+      }
+    },
+    "NeuralStemResponseV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "role"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "neural_stem_v1",
+          "enum": [
+            "neural_stem_v1"
+          ],
+          "default": "neural_stem_v1"
+        },
+        "request_id": {
+          "type": "string",
+          "maxLength": 128,
+          "default": ""
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "unavailable",
+            "error"
+          ]
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "lead",
+            "strings",
+            "pad",
+            "brass",
+            "vocal_texture",
+            "guitar",
+            "solo"
+          ]
+        },
+        "audio_path": {
+          "type": "string",
+          "default": ""
+        },
+        "sample_rate": {
+          "type": "integer",
+          "minimum": 8000,
+          "maximum": 192000,
+          "default": 44100
+        },
+        "duration_seconds": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.0
+        },
+        "bpm": {
+          "type": "number",
+          "minimum": 30.0,
+          "maximum": 240.0,
+          "default": 120.0
+        },
+        "start_bar": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "disabled",
+            "local_gpu_http",
+            "colab_tunnel",
+            "byok_cloud_api",
+            "callback"
+          ],
+          "default": "disabled"
+        },
+        "model_id": {
+          "type": "string",
+          "default": ""
+        },
+        "license_id": {
+          "type": "string",
+          "default": ""
+        },
+        "latency_ms": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 0.0
+        },
+        "error_message": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    },
+    "NeuralStemProbeV1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "available",
+        "backend"
+      ],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "const": "neural_stem_v1",
+          "enum": [
+            "neural_stem_v1"
+          ],
+          "default": "neural_stem_v1"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "disabled",
+            "local_gpu_http",
+            "colab_tunnel",
+            "byok_cloud_api",
+            "callback"
+          ]
+        },
+        "endpoint_url": {
+          "type": "string",
+          "default": ""
+        },
+        "model_id": {
+          "type": "string",
+          "default": ""
+        },
+        "license_id": {
+          "type": "string",
+          "default": ""
+        },
+        "device": {
+          "type": "string",
+          "default": ""
+        },
+        "api_key_set": {
+          "type": "boolean",
+          "default": false
+        },
+        "reason": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    }
+  }
+}

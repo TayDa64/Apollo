@@ -29,6 +29,7 @@ public:
 
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void visibilityChanged() override;
 
     void updateSettingsJson(const juce::String& json);
     void updateUsageJson(const juce::String& json);
@@ -43,6 +44,27 @@ public:
     AgentBridgeClient* getAgentBridgeClient() const { return bridgeClient; }
 
     void selectProvidersTab();
+    void focusNeuralStemsSection();
+
+    // Slice 12: Neural Stems configuration & JSON-RPC probe/configure helpers
+    using StemRpcResponseCallback = std::function<void(bool ok, const juce::var& result, const juce::String& errorMessage)>;
+    using StemRpcDispatchCallback = std::function<void(const juce::String& method,
+                                                       const juce::var& requestEnvelope,
+                                                       StemRpcResponseCallback onResponse)>;
+    void probeNeuralStems();
+    void saveNeuralStemConfig();
+    void updateNeuralStemProbeJson(const juce::String& json);
+    juce::String getNeuralStemBackend() const;
+    juce::String getNeuralStemEndpointUrl() const;
+    juce::String getNeuralStemModelId() const;
+    juce::String getNeuralStemStatusText() const;
+    bool isNeuralStemAvailable() const;
+    void setNeuralStemInputsForTesting(const juce::String& backend,
+                                       const juce::String& endpointUrl,
+                                       const juce::String& apiKey,
+                                       const juce::String& modelId);
+    void triggerNeuralStemProbeForTesting();
+    void triggerSaveNeuralStemConfigForTesting();
 
     // Inspection helpers for unit testing and diagnostics
     int getTabCount() const { return tabs.getNumTabs(); }
@@ -108,6 +130,11 @@ public:
     std::function<void(const juce::String& reason)> onRollbackRsiCheckpoint;
     std::function<void(bool optIn, const juce::var& providerAllowlist)> onSetRsiDistillOptIn;
     std::function<void(const juce::String& outputDir)> onExportRsiDistillBundle;
+    StemRpcDispatchCallback onStemRpcDispatch;
+    std::function<void(const juce::String& probeJson)> onNeuralStemProbeUpdated;
+    std::function<void(const juce::String& backend,
+                       const juce::String& endpointUrl,
+                       const juce::String& modelId)> onNeuralStemConfigSaved;
 
 private:
     class ProvidersAuthTab;
@@ -117,6 +144,7 @@ private:
     class MemoryTab;
 
     AgentBridgeClient* bridgeClient = nullptr;
+    bool autoStemProbeTriggered = false;
 
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
     ProvidersAuthTab* providersAuthTab = nullptr;

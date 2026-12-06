@@ -1867,6 +1867,7 @@ class GenerationWorker:
         completion_callback: Optional[Callable[[GenerationResult], None]] = None,
         error_callback: Optional[Callable[[int, str], None]] = None,
         neural_planner: Optional[ApolloNeuralPlanner] = None,
+        frontier_planner_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
     ):
         """
         Initialize the generation worker.
@@ -1877,12 +1878,14 @@ class GenerationWorker:
             completion_callback: Called with GenerationResult on completion
             error_callback: Called with (error_code, message) on error
             neural_planner: Optional ApolloNeuralPlanner (auto-configured from env when omitted)
+            frontier_planner_fn: Optional injectable hook overriding ``plan_score_with_provider``
         """
         self.max_workers = max_workers
         self.progress_callback = progress_callback
         self.completion_callback = completion_callback
         self.error_callback = error_callback
         self._neural_planner: Optional[ApolloNeuralPlanner] = neural_planner
+        self._frontier_planner_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = frontier_planner_fn
         
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
@@ -1908,6 +1911,7 @@ class GenerationWorker:
         task: Task,
         progress_cb: ProgressCallback,
         seed: Optional[int] = None,
+        fallback_from_label: str = "",
     ) -> tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
         """Optionally plan a strict ``ScorePlanV1`` via Apollo Gemma 4 with graceful fallback."""
         if task.request.score_plan is not None:
@@ -1948,6 +1952,27 @@ class GenerationWorker:
             effective_bpm = int(resolved_mix.get("default_bpm") or 0)
 
         planner = self._get_neural_planner()
+        probe_info = planner.probe(mode_override=mode_override)
+        gemma_loaded = bool(
+            isinstance(probe_info, dict)
+            and probe_info.get("ready")
+            and str(probe_info.get("transport") or "") in ("local_llama_server", "local_gguf", "remote_http")
+        )
+        if not gemma_loaded:
+            if fallback_from_label:
+                progress_cb("planning", 0.04, f"{fallback_from_label} unavailable; falling back to Apollo Local...")
+            else:
+                progress_cb("planning", 0.03, "Planning score with Apollo Local...")
+
+        def _truthful_local_progress(step: str, percent: float, message: str) -> None:
+            msg_str = str(message or "")
+            if not gemma_loaded and "apollo gemma 4" in msg_str.lower():
+                msg_str = "Planning score with Apollo Local..."
+            if fallback_from_label and msg_str.lower().startswith("planning score with "):
+                target_desc = msg_str[len("Planning score with ") :]
+                msg_str = f"{fallback_from_label} unavailable; falling back to {target_desc}"
+            progress_cb(step, percent, msg_str)
+
         # Preserve Gemma 4's multi-section bar count unless user/prompt requested an explicit duration
         resolved_bars = resolve_effective_duration_bars(
             task.request,
@@ -1982,9 +2007,145 @@ class GenerationWorker:
             explicit_duration=explicit_flag,
             seed=seed,
             mode_override=mode_override,
-            progress_callback=progress_cb,
+            progress_callback=_truthful_local_progress,
         )
         return outcome.score_plan, outcome.diagnostics
+
+    def _plan_with_frontier_provider(
+        self,
+        task: Task,
+        *,
+        planner_provider: str,
+        planner_label: str = "",
+        progress_cb: Optional[ProgressCallback] = None,
+        resolved_mix: Optional[Dict[str, Any]],
+        kwargs: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Invoke the configured Frontier ACP / BYOK one-shot planner safely."""
+        try:
+            import inspect
+
+            frontier_fn = self._frontier_planner_fn
+            if frontier_fn is None:
+                from ..agent_bridge import plan_score_with_provider
+
+                frontier_fn = plan_score_with_provider
+
+            effective_genre = str(
+                kwargs.get("genre_override")
+                or (resolved_mix.get("base_genre") if resolved_mix is not None else "")
+                or task.request.genre
+                or task.request.reference_genre
+                or ""
+            ).strip()
+            raw_bpm = kwargs.get("bpm_override") or task.request.bpm or task.request.reference_bpm or 0
+            effective_bpm = int(raw_bpm) if int(raw_bpm or 0) > 0 else None
+            effective_key = str(
+                kwargs.get("key_override")
+                or task.request.key
+                or task.request.reference_key
+                or ""
+            ).strip()
+            raw_bars = kwargs.get("duration_bars")
+            effective_bars = int(raw_bars) if (raw_bars is not None and int(raw_bars) > 0) else None
+
+            call_kwargs: Dict[str, Any] = {
+                "genre": effective_genre,
+                "bpm": effective_bpm,
+                "key": effective_key,
+                "duration_bars": effective_bars,
+            }
+            try:
+                sig = inspect.signature(frontier_fn)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if has_var_kw or "progress_callback" in sig.parameters:
+                    call_kwargs["progress_callback"] = progress_cb
+                if has_var_kw or "provider_label" in sig.parameters:
+                    call_kwargs["provider_label"] = planner_label
+            except Exception:
+                pass
+
+            return frontier_fn(
+                planner_provider,
+                synthesize_prompt_if_blank(task.request),
+                **call_kwargs,
+            )
+        except Exception:
+            return None
+
+    def _resolve_score_plan_for_task(
+        self,
+        task: Task,
+        progress_cb: ProgressCallback,
+        *,
+        resolved_mix: Optional[Dict[str, Any]],
+        kwargs: Dict[str, Any],
+    ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+        """Route ScorePlanV1 planning to Frontier ACP/BYOK or Apollo Local with truthful progress."""
+        req_options = task.request.options if isinstance(task.request.options, dict) else {}
+        planner_provider = str(req_options.get("planner_provider") or "").strip().lower()
+        planner_label = str(req_options.get("planner_provider_label") or "").strip()
+        is_frontier_planner = (
+            bool(planner_provider)
+            and planner_provider not in ("apollo_local", "local", "default")
+            and task.request.score_plan is None
+            and not req_options.get("regeneration")
+        )
+
+        display_provider = planner_label or planner_provider
+        if is_frontier_planner:
+            progress_cb(
+                "planning",
+                0.03,
+                f"Planning score with {display_provider}...",
+            )
+            frontier_res = self._plan_with_frontier_provider(
+                task,
+                planner_provider=planner_provider,
+                planner_label=display_provider,
+                progress_cb=progress_cb,
+                resolved_mix=resolved_mix,
+                kwargs=kwargs,
+            )
+            if isinstance(frontier_res, dict) and isinstance(frontier_res.get("score_plan"), dict):
+                diag: Dict[str, Any] = {
+                    "mode": "frontier_provider",
+                    "attempted": True,
+                    "used": True,
+                    "fallback_used": False,
+                    "transport": "frontier_bridge",
+                    "provider": str(frontier_res.get("provider") or planner_provider),
+                    "provider_label": display_provider,
+                    "skip_reason": None,
+                    "error_message": None,
+                }
+                if isinstance(frontier_res.get("custom_motifs"), dict):
+                    diag["custom_motifs"] = frontier_res["custom_motifs"]
+                if isinstance(frontier_res.get("synth_macros"), dict):
+                    diag["synth_macros"] = frontier_res["synth_macros"]
+                return frontier_res["score_plan"], diag
+
+            progress_cb(
+                "planning",
+                0.04,
+                f"{display_provider} unavailable; falling back to Apollo Local...",
+            )
+
+        resolved_plan, neural_diag = self._resolve_neural_score_plan(
+            task,
+            progress_cb,
+            seed=kwargs.get("seed"),
+            fallback_from_label=display_provider if is_frontier_planner else "",
+        )
+        if is_frontier_planner and isinstance(neural_diag, dict):
+            neural_diag = dict(neural_diag)
+            neural_diag["frontier_attempted"] = True
+            neural_diag["frontier_provider"] = planner_provider
+            neural_diag["frontier_provider_label"] = planner_label or planner_provider
+            neural_diag["frontier_fallback"] = True
+        return resolved_plan, neural_diag
     
     def submit(self, request: GenerationRequest) -> str:
         """
@@ -2162,13 +2323,14 @@ class GenerationWorker:
             # Slice 6.5: Resolve optional Role-Slot GenreMixRecipeV1 via genre_pack_adapter
             resolved_mix = resolve_request_genre_mix(task.request)
 
-            # Phase C: Optionally plan ScorePlanV1 via local/remote Apollo Gemma 4
-            # with automatic deterministic fallback if offline, disabled, or errored.
-            resolved_plan, neural_diag = self._resolve_neural_score_plan(
+            # Slice 12 / Phase C: Route Frontier ACP/BYOK or Apollo Local ScorePlanV1 planning
+            resolved_plan, neural_diag = self._resolve_score_plan_for_task(
                 task,
                 progress_with_cancel_check,
-                seed=kwargs.get("seed"),
+                resolved_mix=resolved_mix,
+                kwargs=kwargs,
             )
+
             if resolved_plan is not None:
                 kwargs["score_plan"] = resolved_plan
                 # Prevent legacy Ethiopian agent overlay from duplicating SOT binder tracks

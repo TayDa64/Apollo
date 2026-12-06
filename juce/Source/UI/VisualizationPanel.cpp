@@ -232,6 +232,19 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     };
     addChildComponent(takesToggleButton);
     updateTakesToggleButtonStyle();
+
+    // Slice 12: Compact + Stem button (teal/accent tint, visible on Arrange tab)
+    generateStemButton.setButtonText("+ Stem");
+    generateStemButton.setClickingTogglesState(false);
+    generateStemButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcAccent.darker(0.42f));
+    generateStemButton.setColour(juce::TextButton::buttonOnColourId, AppColours::mpcAccent.darker(0.22f));
+    generateStemButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+    generateStemButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+    generateStemButton.setTooltip("Generate Audio-Native Neural Stem onto a synced Audio Track");
+    generateStemButton.onClick = [this]() {
+        openNeuralStemRequestDialog();
+    };
+    addAndMakeVisible(generateStemButton);
     
     // Info label
     infoLabel.setFont(juce::Font(11.0f));
@@ -738,6 +751,12 @@ VisualizationPanel::~VisualizationPanel()
         synthInspectorPopOutWindow.reset();
     }
 
+    if (neuralStemDialogWindow != nullptr)
+    {
+        neuralStemDialogWindow->setVisible(false);
+        neuralStemDialogWindow.reset();
+    }
+
     // Unregister from audio engine
     audioEngine.removeListener(this);
     audioEngine.removeVisualizationListener(this);
@@ -802,6 +821,19 @@ void VisualizationPanel::resized()
     {
         takesToggleButton.setVisible(false);
         takesToggleButton.setBounds(0, 0, 0, 0);
+    }
+
+    // Slice 12: Compact + Stem trigger button (56px, visible on Arrange tab next to Takes)
+    if (currentTab == 0)
+    {
+        generateStemButton.setVisible(true);
+        generateStemButton.setBounds(tabBar.removeFromRight(56).reduced(0, 3));
+        tabBar.removeFromRight(4);
+    }
+    else
+    {
+        generateStemButton.setVisible(false);
+        generateStemButton.setBounds(0, 0, 0, 0);
     }
 
     // Info label on right side of tab bar
@@ -1157,6 +1189,7 @@ void VisualizationPanel::showTab(int index)
     
     // Update visibility
     if (arrangementView) arrangementView->setVisible(currentTab == 0);
+    generateStemButton.setVisible(currentTab == 0);
     if (pianoRoll) pianoRoll->setVisible(currentTab == 1);
     if (mpcPadDeck) mpcPadDeck->setVisible(currentTab == 1 && mpcPadDeckVisible);
     if (waveform) waveform->setVisible(currentTab == 2);
@@ -2323,6 +2356,300 @@ void VisualizationPanel::refreshTrackTakeBadges()
 {
     if (arrangementView != nullptr)
         arrangementView->refreshTrackTakeBadges();
+}
+
+void VisualizationPanel::triggerGenerateNeuralStemForTest(const NeuralStemUiRequest& req)
+{
+    NeuralStemUiRequest normalized = req;
+    normalized.role = normalized.role.trim().toLowerCase();
+    if (normalized.role.isEmpty())
+        normalized.role = "strings";
+    normalized.prompt = normalized.prompt.trim();
+    normalized.startBar = juce::jmax(1, normalized.startBar);
+    normalized.durationBars = juce::jlimit(1, 128, normalized.durationBars);
+
+    if (onGenerateNeuralStemRequested)
+        onGenerateNeuralStemRequested(normalized);
+}
+
+void VisualizationPanel::dismissNeuralStemRequestDialog()
+{
+    if (neuralStemDialogWindow == nullptr)
+        return;
+
+    neuralStemDialogWindow->setVisible(false);
+    juce::Component::SafePointer<VisualizationPanel> safeThis(this);
+    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+    {
+        juce::MessageManager::callAsync([safeThis]() {
+            if (safeThis != nullptr)
+                safeThis->neuralStemDialogWindow.reset();
+        });
+    }
+    else
+    {
+        neuralStemDialogWindow.reset();
+    }
+}
+
+void VisualizationPanel::openNeuralStemRequestDialog()
+{
+    int defaultStartBar = 1;
+    int defaultDurationBars = 8;
+    if (hasCustomSelectionRange())
+    {
+        const int selStart0 = juce::jmax(0, getSelectionStartBar());
+        const int selEnd0 = juce::jmax(selStart0 + 1, getSelectionEndBar());
+        defaultStartBar = selStart0 + 1;
+        defaultDurationBars = juce::jlimit(1, 128, selEnd0 - selStart0);
+    }
+    else
+    {
+        defaultStartBar = 1;
+        defaultDurationBars = juce::jlimit(1, 16, juce::jmax(1, getEstimatedSongBars()));
+    }
+
+    class NeuralStemRequestContent : public juce::Component
+    {
+    public:
+        NeuralStemRequestContent(int initStartBar,
+                                 int initDurationBars,
+                                 std::function<void(const VisualizationPanel::NeuralStemUiRequest&)> onSubmitCb,
+                                 std::function<void()> onSetupCb,
+                                 std::function<void()> onCancelCb)
+            : onSubmit(std::move(onSubmitCb)),
+              onSetup(std::move(onSetupCb)),
+              onCancel(std::move(onCancelCb))
+        {
+            roleLabel.setText("Stem Role", juce::dontSendNotification);
+            roleLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            roleLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(roleLabel);
+
+            roleCombo.addItem("Lead", 1);
+            roleCombo.addItem("Strings", 2);
+            roleCombo.addItem("Pad", 3);
+            roleCombo.addItem("Brass", 4);
+            roleCombo.addItem("Vocal Texture", 5);
+            roleCombo.addItem("Guitar", 6);
+            roleCombo.addItem("Solo", 7);
+            roleCombo.setSelectedId(2, juce::dontSendNotification);
+            roleCombo.setColour(juce::ComboBox::backgroundColourId, AppColours::inputBg);
+            roleCombo.setColour(juce::ComboBox::textColourId, AppColours::textPrimary);
+            roleCombo.setColour(juce::ComboBox::outlineColourId, AppColours::inputBorder);
+            addAndMakeVisible(roleCombo);
+
+            promptLabel.setText("Prompt", juce::dontSendNotification);
+            promptLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            promptLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(promptLabel);
+
+            promptEditor.setMultiLine(true);
+            promptEditor.setReturnKeyStartsNewLine(true);
+            promptEditor.setScrollbarsShown(true);
+            promptEditor.setFont(juce::Font(juce::FontOptions(12.0f)));
+            promptEditor.setColour(juce::TextEditor::backgroundColourId, AppColours::inputBg);
+            promptEditor.setColour(juce::TextEditor::textColourId, AppColours::textPrimary);
+            promptEditor.setColour(juce::TextEditor::outlineColourId, AppColours::inputBorder);
+            promptEditor.setTextToShowWhenEmpty(
+                "Describe the neural stem timbre, phrasing, and space...",
+                AppColours::textSecondary.withAlpha(0.75f));
+            promptEditor.setText("expressive soulful acoustic strings swell with warm room air",
+                                 juce::dontSendNotification);
+            addAndMakeVisible(promptEditor);
+
+            startBarLabel.setText("Start Bar", juce::dontSendNotification);
+            startBarLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            startBarLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(startBarLabel);
+
+            startBarEditor.setInputRestrictions(4, "0123456789");
+            startBarEditor.setFont(juce::Font(juce::FontOptions(12.0f)));
+            startBarEditor.setColour(juce::TextEditor::backgroundColourId, AppColours::inputBg);
+            startBarEditor.setColour(juce::TextEditor::textColourId, AppColours::textPrimary);
+            startBarEditor.setColour(juce::TextEditor::outlineColourId, AppColours::inputBorder);
+            startBarEditor.setText(juce::String(juce::jmax(1, initStartBar)), juce::dontSendNotification);
+            addAndMakeVisible(startBarEditor);
+
+            lengthBarsLabel.setText("Length (Bars)", juce::dontSendNotification);
+            lengthBarsLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            lengthBarsLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(lengthBarsLabel);
+
+            lengthBarsEditor.setInputRestrictions(3, "0123456789");
+            lengthBarsEditor.setFont(juce::Font(juce::FontOptions(12.0f)));
+            lengthBarsEditor.setColour(juce::TextEditor::backgroundColourId, AppColours::inputBg);
+            lengthBarsEditor.setColour(juce::TextEditor::textColourId, AppColours::textPrimary);
+            lengthBarsEditor.setColour(juce::TextEditor::outlineColourId, AppColours::inputBorder);
+            lengthBarsEditor.setText(juce::String(juce::jlimit(1, 128, initDurationBars)), juce::dontSendNotification);
+            addAndMakeVisible(lengthBarsEditor);
+
+            setupBtn.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+            setupBtn.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            setupBtn.onClick = [this]() {
+                if (onSetup)
+                    onSetup();
+            };
+            addAndMakeVisible(setupBtn);
+
+            cancelBtn.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+            cancelBtn.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            cancelBtn.onClick = [this]() {
+                if (onCancel)
+                    onCancel();
+            };
+            addAndMakeVisible(cancelBtn);
+
+            generateBtn.setColour(juce::TextButton::buttonColourId, AppColours::mpcAccent.darker(0.38f));
+            generateBtn.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+            generateBtn.onClick = [this]() {
+                VisualizationPanel::NeuralStemUiRequest req;
+                req.role = getSelectedRoleId();
+                req.prompt = promptEditor.getText().trim();
+                if (req.prompt.isEmpty())
+                    req.prompt = "expressive soulful acoustic strings swell with warm room air";
+                req.startBar = juce::jmax(1, startBarEditor.getText().trim().getIntValue());
+                const int rawLen = lengthBarsEditor.getText().trim().getIntValue();
+                req.durationBars = juce::jlimit(1, 128, rawLen > 0 ? rawLen : 8);
+                if (onSubmit)
+                    onSubmit(req);
+            };
+            addAndMakeVisible(generateBtn);
+
+            setSize(440, 268);
+        }
+
+        void paint(juce::Graphics& g) override
+        {
+            g.fillAll(AppColours::surface);
+        }
+
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced(14, 12);
+
+            auto roleRow = r.removeFromTop(24);
+            roleLabel.setBounds(roleRow.removeFromLeft(88));
+            roleRow.removeFromLeft(8);
+            roleCombo.setBounds(roleRow);
+            r.removeFromTop(10);
+
+            promptLabel.setBounds(r.removeFromTop(18));
+            r.removeFromTop(4);
+            promptEditor.setBounds(r.removeFromTop(78));
+            r.removeFromTop(10);
+
+            auto barsRow = r.removeFromTop(24);
+            startBarLabel.setBounds(barsRow.removeFromLeft(74));
+            barsRow.removeFromLeft(6);
+            startBarEditor.setBounds(barsRow.removeFromLeft(78));
+            barsRow.removeFromLeft(18);
+            lengthBarsLabel.setBounds(barsRow.removeFromLeft(94));
+            barsRow.removeFromLeft(6);
+            lengthBarsEditor.setBounds(barsRow.removeFromLeft(78));
+            r.removeFromTop(16);
+
+            auto btnRow = r.removeFromBottom(28);
+            setupBtn.setBounds(btnRow.removeFromLeft(108));
+            generateBtn.setBounds(btnRow.removeFromRight(122));
+            btnRow.removeFromRight(8);
+            cancelBtn.setBounds(btnRow.removeFromRight(78));
+        }
+
+    private:
+        juce::String getSelectedRoleId() const
+        {
+            switch (roleCombo.getSelectedId())
+            {
+                case 1: return "lead";
+                case 2: return "strings";
+                case 3: return "pad";
+                case 4: return "brass";
+                case 5: return "vocal_texture";
+                case 6: return "guitar";
+                case 7: return "solo";
+                default: return "strings";
+            }
+        }
+
+        std::function<void(const VisualizationPanel::NeuralStemUiRequest&)> onSubmit;
+        std::function<void()> onSetup;
+        std::function<void()> onCancel;
+
+        juce::Label roleLabel;
+        juce::ComboBox roleCombo;
+        juce::Label promptLabel;
+        juce::TextEditor promptEditor;
+        juce::Label startBarLabel;
+        juce::TextEditor startBarEditor;
+        juce::Label lengthBarsLabel;
+        juce::TextEditor lengthBarsEditor;
+        juce::TextButton setupBtn { "Stem Setup..." };
+        juce::TextButton cancelBtn { "Cancel" };
+        juce::TextButton generateBtn { "Generate Stem" };
+    };
+
+    class NeuralStemDialogWindow : public juce::DialogWindow
+    {
+    public:
+        explicit NeuralStemDialogWindow(std::function<void()> onClosedCb)
+            : juce::DialogWindow("Generate Neural Stem", AppColours::surface, true, true),
+              onClosed(std::move(onClosedCb))
+        {
+        }
+
+        void closeButtonPressed() override
+        {
+            if (onClosed)
+                onClosed();
+        }
+
+    private:
+        std::function<void()> onClosed;
+    };
+
+    if (neuralStemDialogWindow != nullptr)
+    {
+        neuralStemDialogWindow->setVisible(false);
+        neuralStemDialogWindow.reset();
+    }
+
+    juce::Component::SafePointer<VisualizationPanel> safeThis(this);
+    auto dialog = std::make_unique<NeuralStemDialogWindow>([safeThis]() {
+        if (safeThis != nullptr)
+            safeThis->dismissNeuralStemRequestDialog();
+    });
+
+    auto* content = new NeuralStemRequestContent(
+        defaultStartBar,
+        defaultDurationBars,
+        [safeThis](const NeuralStemUiRequest& req) {
+            if (safeThis == nullptr)
+                return;
+            safeThis->dismissNeuralStemRequestDialog();
+            if (safeThis->onGenerateNeuralStemRequested)
+                safeThis->onGenerateNeuralStemRequested(req);
+        },
+        [safeThis]() {
+            if (safeThis == nullptr)
+                return;
+            safeThis->dismissNeuralStemRequestDialog();
+            if (safeThis->onOpenStemSetupRequested)
+                safeThis->onOpenStemSetupRequested();
+        },
+        [safeThis]() {
+            if (safeThis != nullptr)
+                safeThis->dismissNeuralStemRequestDialog();
+        });
+
+    dialog->setContentOwned(content, true);
+    dialog->setResizable(false, false);
+    dialog->setUsingNativeTitleBar(true);
+    dialog->centreAroundComponent(this, content->getWidth(), content->getHeight() + 28);
+    dialog->setVisible(true);
+    dialog->toFront(true);
+
+    neuralStemDialogWindow = std::move(dialog);
 }
 
 void VisualizationPanel::setHighlightedSections(const juce::StringArray& sectionNames,

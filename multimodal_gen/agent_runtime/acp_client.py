@@ -175,7 +175,7 @@ def resolve_acp_command(host: AcpHostConfig) -> Optional[List[str]]:
 
 MAX_INIT_TIMEOUT_SECONDS = 25.0
 MAX_SESSION_NEW_TIMEOUT_SECONDS = 20.0
-MAX_PROMPT_TIMEOUT_SECONDS = 60.0
+MAX_PROMPT_TIMEOUT_SECONDS = 120.0
 
 _ACTIVE_LOGIN_PROCS_LOCK = threading.Lock()
 _ACTIVE_LOGIN_PROCS: Dict[str, Any] = {}
@@ -365,6 +365,9 @@ def _extract_session_metadata(sess_result: Dict[str, Any]) -> Dict[str, Any]:
         "mode_config_id": "",
         "current_mode": "",
         "mode_options": [],
+        "thought_level_config_id": "",
+        "current_thought_level": "",
+        "thought_level_options": [],
     }
     if not isinstance(sess_result, dict):
         return info
@@ -399,6 +402,10 @@ def _extract_session_metadata(sess_result: Dict[str, Any]) -> Dict[str, Any]:
                 info["mode_config_id"] = cid or "mode"
                 info["current_mode"] = cur_val
                 info["mode_options"] = vals
+            elif cid in ("thought_level", "reasoning_effort") or cat in ("thought_level", "reasoning_effort"):
+                info["thought_level_config_id"] = cid or "thought_level"
+                info["current_thought_level"] = cur_val
+                info["thought_level_options"] = vals
 
     # Legacy/standard `modes` block (used only if mode wasn't already exposed in configOptions)
     if not info["mode_source"]:
@@ -673,6 +680,7 @@ class AcpStdioSession:
         agency_mode: AgencyMode = AgencyMode.ONE_CLICK,
         on_chunk: Optional[StreamCallback] = None,
         timeout_seconds: Optional[float] = None,
+        preferred_thought_level: Optional[str] = None,
     ) -> AcpTurnOutcome:
         """Spawn ACP process, perform handshake, stream prompt turn, and clean up."""
         cmd = resolve_acp_command(self._host)
@@ -696,6 +704,7 @@ class AcpStdioSession:
             on_chunk=on_chunk,
             t0=t0,
             deadline=deadline,
+            preferred_thought_level=preferred_thought_level,
         )
 
         # Version-tolerant CLI flag fallback (e.g., Gemini CLI `--acp -e none` -> `--acp` -> `--experimental-acp`)
@@ -722,6 +731,7 @@ class AcpStdioSession:
                 on_chunk=on_chunk,
                 t0=time.monotonic(),
                 deadline=deadline,
+                preferred_thought_level=preferred_thought_level,
             )
 
         return outcome
@@ -1193,6 +1203,7 @@ class AcpStdioSession:
         on_chunk: Optional[StreamCallback],
         t0: float,
         deadline: float,
+        preferred_thought_level: Optional[str] = None,
     ) -> AcpTurnOutcome:
         """Execute a single ACP stdio subprocess attempt for *cmd*."""
         self._stdout_queue = queue.Queue()
@@ -1417,7 +1428,52 @@ class AcpStdioSession:
                     except (OSError, RuntimeError):
                         pass
 
-            # 3. session/prompt (strictly bounded <= 60s)
+                desired_thought = str(preferred_thought_level or "").strip().lower()
+                advertised_thoughts = [
+                    str(v).strip() for v in (sess_meta.get("thought_level_options") or []) if str(v).strip()
+                ]
+                current_thought = str(sess_meta.get("current_thought_level") or "").strip().lower()
+                thought_cfg_id = str(sess_meta.get("thought_level_config_id") or "").strip()
+                if (
+                    desired_thought
+                    and thought_cfg_id
+                    and desired_thought in [v.lower() for v in advertised_thoughts]
+                    and desired_thought != current_thought
+                    and time.monotonic() < deadline - 2.0
+                ):
+                    matched_thought = next(
+                        (v for v in advertised_thoughts if v.lower() == desired_thought),
+                        desired_thought,
+                    )
+                    thought_req_id = self._next_req_id()
+                    try:
+                        self._send_json({
+                            "jsonrpc": "2.0",
+                            "id": thought_req_id,
+                            "method": "session/set_config_option",
+                            "params": {
+                                "sessionId": self._session_id,
+                                "configId": thought_cfg_id,
+                                "value": matched_thought,
+                            },
+                        })
+                        self._wait_for_response(
+                            target_id=thought_req_id,
+                            deadline=min(deadline, time.monotonic() + 5.0),
+                            request_id=request_id,
+                            thread_id=thread_id,
+                            agency_mode=agency_mode,
+                            on_chunk=on_chunk,
+                            reply_parts=reply_parts,
+                            thought_parts=thought_parts,
+                            tool_map=tool_map,
+                            tool_order=tool_order,
+                            usage_accum=usage_accum,
+                        )
+                    except (OSError, RuntimeError):
+                        pass
+
+            # 3. session/prompt (bounded by MAX_PROMPT_TIMEOUT_SECONDS = 120s)
             prompt_id = self._next_req_id()
             self._send_json({
                 "jsonrpc": "2.0",

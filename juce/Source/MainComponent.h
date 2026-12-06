@@ -543,6 +543,108 @@ private:
     void handleRepairGenerationRequested(const juce::String& diagnosticJson);
     void handleSaveProducerCritique(const ProducerFeedbackPayload& payload);
     void handleRepairHighlightedRequested(const ProducerFeedbackPayload& payload);
+    void requestNeuralStemGeneration(const VisualizationPanel::NeuralStemUiRequest& req);
+    bool addNeuralStemAudioTrack(const juce::String& role, const juce::File& audioFile, int startBar, double bpm);
+
+    void notifyNeuralStemStatus(const juce::String& msg, juce::Colour colour, bool showInChat = true)
+    {
+        currentStatus = msg;
+        if (transportBar != nullptr)
+            transportBar->showTransientStatus(msg, colour);
+        if (showInChat && promptPanel != nullptr)
+            promptPanel->showStatusNotice("Neural Stems", msg);
+        repaint();
+    }
+
+    static inline juce::String formatNeuralStemRoleTitle(const juce::String& role)
+    {
+        juce::String cleaned = role.trim().replaceCharacter('_', ' ');
+        if (cleaned.isEmpty())
+            return "Lead";
+        juce::String out;
+        bool capNext = true;
+        for (int i = 0; i < cleaned.length(); ++i)
+        {
+            const auto ch = cleaned[i];
+            if (juce::CharacterFunctions::isWhitespace(ch))
+            {
+                out += ' ';
+                capNext = true;
+            }
+            else
+            {
+                out += capNext ? juce::CharacterFunctions::toUpperCase(ch) : juce::CharacterFunctions::toLowerCase(ch);
+                capNext = false;
+            }
+        }
+        return out.trim();
+    }
+
+    static inline juce::String buildNeuralStemRpcPayload(const VisualizationPanel::NeuralStemUiRequest& req,
+                                                         const juce::String& reqId,
+                                                         const juce::String& genre,
+                                                         double bpm,
+                                                         const juce::String& key,
+                                                         const juce::File& conditioningWav)
+    {
+        juce::DynamicObject::Ptr p = new juce::DynamicObject();
+        const juce::String role = req.role.trim().isNotEmpty() ? req.role.trim() : juce::String("lead");
+        p->setProperty("role", role);
+        p->setProperty("prompt", req.prompt.trim().isNotEmpty() ? req.prompt.trim() : ("expressive " + role + " stem"));
+        p->setProperty("genre", genre);
+        p->setProperty("bpm", bpm);
+        p->setProperty("key", key.isNotEmpty() ? key : juce::String("C"));
+        p->setProperty("start_bar", juce::jmax(1, req.startBar));
+        p->setProperty("duration_bars", juce::jlimit(1, 32, req.durationBars));
+        if (conditioningWav.existsAsFile())
+            p->setProperty("conditioning_audio_path", conditioningWav.getFullPathName());
+        return juce::JSON::toString(AgentBridgeClient::buildJsonRpcEnvelope("stems/generate", juce::var(p.get()), reqId), true);
+    }
+
+    static inline juce::String formatNeuralStemFailure(const AgentBridgeClient::RpcResponse& resp)
+    {
+        auto* resObj = resp.result.getDynamicObject();
+        const juce::String status = resObj ? resObj->getProperty("status").toString() : juce::String();
+        if (status.equalsIgnoreCase("unavailable"))
+            return "Neural Stems not configured - open Setup -> Neural Stems";
+        const juce::String errMsg = resObj ? resObj->getProperty("error_message").toString() : juce::String();
+        if (errMsg.isNotEmpty())
+            return errMsg;
+        return resp.errorMessage.isNotEmpty() ? resp.errorMessage : juce::String("Neural Stem generation failed");
+    }
+
+    static inline AgentBridgeClient::RpcResponse postNeuralStemRpcSync(const juce::String& endpointUrl,
+                                                                       const juce::String& reqId,
+                                                                       const juce::String& payloadJson,
+                                                                       int timeoutMs = 125000)
+    {
+        AgentBridgeClient::RpcResponse resp;
+        resp.method = "stems/generate";
+        resp.requestId = reqId;
+        juce::URL url = juce::URL(endpointUrl).withPOSTData(payloadJson);
+        int statusCode = 0;
+        auto opts = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
+                        .withExtraHeaders("Content-Type: application/json\r\n")
+                        .withConnectionTimeoutMs(timeoutMs)
+                        .withStatusCode(&statusCode);
+        if (auto stream = url.createInputStream(opts))
+        {
+            resp = AgentBridgeClient::RpcResponse::fromJsonString("stems/generate", reqId, stream->readEntireStreamAsString());
+            if (statusCode >= 400 && resp.ok)
+            {
+                resp.ok = false;
+                resp.errorCode = statusCode;
+                resp.errorMessage = "HTTP status " + juce::String(statusCode);
+            }
+        }
+        else
+        {
+            resp.ok = false;
+            resp.errorCode = -32001;
+            resp.errorMessage = "Unable to connect to JSON-RPC bridge";
+        }
+        return resp;
+    }
     void dispatchTargetedSectionRegenerate(int startBar,
                                            int endBar,
                                            const juce::StringArray& tracks,

@@ -563,11 +563,13 @@ class MusicGenOSCServer:
                 "orchestral_stage_preset",
                 "neural_planner",
                 "use_neural_planner",
+                "planner_provider",
+                "planner_provider_label",
                 "seed",
                 "custom_motifs",
                 "synth_macros",
             ):
-                if k in data and k not in options:
+                if k in data and (k not in options or options.get(k) in (None, "")):
                     val_k = data.get(k)
                     if k in ("custom_motifs", "synth_macros") and isinstance(val_k, str):
                         try:
@@ -575,6 +577,14 @@ class MusicGenOSCServer:
                         except Exception:
                             pass
                     options[k] = val_k
+
+            for pk in ("planner_provider", "planner_provider_label"):
+                if pk in options and options[pk] is not None:
+                    cleaned_pk = str(options[pk]).strip()
+                    if cleaned_pk:
+                        options[pk] = cleaned_pk
+                    else:
+                        options.pop(pk, None)
 
             # Merge persisted overrides with per-request options (per-request wins)
             if self._control_overrides:

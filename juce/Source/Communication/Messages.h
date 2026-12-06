@@ -51,6 +51,8 @@ struct GenerationRequest
     juce::String referenceKey;      // Optional reference key hint
     juce::String referenceGenre;    // Optional reference genre hint
     juce::String scorePlanJson;     // Optional serialized score_plan_v1 JSON object
+    juce::String plannerProvider;   // Optional canonical planner provider ID (e.g. "antigravity_acp")
+    juce::String plannerProviderLabel; // Optional clean UI label (e.g. "Antigravity CLI (ACP)")
     juce::var options;             // Optional Phase 5.2 per-request overrides
     bool renderAudio = true;
     bool exportStems = false;
@@ -100,6 +102,10 @@ struct GenerationRequest
             if (parsedPlan.isObject())
                 obj->setProperty("score_plan", parsedPlan);
         }
+        if (plannerProvider.trim().isNotEmpty())
+            obj->setProperty("planner_provider", plannerProvider.trim());
+        if (plannerProviderLabel.trim().isNotEmpty())
+            obj->setProperty("planner_provider_label", plannerProviderLabel.trim());
         juce::var parsedGenreMix;
         bool hasValidGenreMix = false;
         if (genreMixJson.isNotEmpty())

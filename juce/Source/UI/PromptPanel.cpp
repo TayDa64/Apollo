@@ -67,7 +67,7 @@ juce::String prettifyGenreSlug(const juce::String& raw)
 } // namespace
 
 //==============================================================================
-// ChatMessageCard — live-streaming card with collapsible tool activity pill,
+// ChatMessageCard -- live-streaming card with collapsible tool activity pill,
 // agency-mode action buttons, and compact token usage badge
 //==============================================================================
 class PromptPanel::ChatMessageCard : public juce::Component
@@ -1245,7 +1245,7 @@ private:
 };
 
 //==============================================================================
-// CollapseChevronButton — crisp vector double-chevron that never truncates
+// CollapseChevronButton -- crisp vector double-chevron that never truncates
 //==============================================================================
 class PromptPanel::CollapseChevronButton : public juce::Button
 {
@@ -1294,7 +1294,7 @@ private:
 };
 
 //==============================================================================
-// ComposerResizeHandle — horizontal drag splitter to resize the prompt input
+// ComposerResizeHandle -- horizontal drag splitter to resize the prompt input
 //==============================================================================
 class PromptPanel::ComposerResizeHandle : public juce::Component,
                                           public juce::SettableTooltipClient
@@ -1871,6 +1871,43 @@ juce::String PromptPanel::getSelectedProviderId() const
     return "apollo_local";
 }
 
+juce::String PromptPanel::getSelectedPlannerProviderId() const
+{
+    const juce::String raw = getSelectedProviderId().trim().toLowerCase();
+    if (raw.isEmpty() || raw == "apollo_local" || raw == "local" || raw == "default")
+        return "apollo_local";
+    if (raw == "antigravity_cli" || raw == "antigravity_acp" || raw == "antigravity")
+        return "antigravity_acp";
+    if (raw == "claude_sdk" || raw == "claude_acp" || raw == "anthropic_api" || raw == "claude")
+        return "claude";
+    if (raw == "gemini_cli" || raw == "gemini_acp" || raw == "gemini_api" || raw == "gemini")
+        return "gemini";
+    if (raw == "openai_api" || raw == "openai")
+        return "openai";
+    if (raw == "openai_codex" || raw == "codex_acp" || raw == "codex")
+        return "codex";
+    if (raw == "copilot_cli" || raw == "copilot_acp" || raw == "copilot")
+        return "copilot";
+    return raw;
+}
+
+juce::String PromptPanel::getSelectedPlannerProviderDisplayName() const
+{
+    const juce::String rawId = getSelectedProviderId().trim();
+    const auto key = rawId.toLowerCase().toStdString();
+    if (auto it = providerBaseNames.find(key); it != providerBaseNames.end() && it->second.isNotEmpty())
+        return it->second;
+
+    juce::String label = providerCombo.getText().trim();
+    const int bracketIdx = label.indexOf(" [");
+    if (bracketIdx > 0)
+        label = label.substring(0, bracketIdx).trim();
+    if (label.isNotEmpty())
+        return label;
+
+    return resolveProviderDisplayName(rawId);
+}
+
 bool PromptPanel::selectProviderById(const juce::String& providerId)
 {
     const juce::String target = providerId.trim();
@@ -2269,9 +2306,18 @@ void PromptPanel::openAgentSettingsDialog(bool focusProvidersTab)
     listeners.call(&PromptPanel::Listener::agentRegistryGetRequested);
     if (settingsWindow != nullptr && settingsWindow->getContent().onRefreshRsiModelStatus)
         settingsWindow->getContent().onRefreshRsiModelStatus();
+    if (settingsWindow != nullptr)
+        settingsWindow->getContent().probeNeuralStems();
 
     settingsWindow->setVisible(true);
     settingsWindow->toFront(true);
+}
+
+void PromptPanel::openNeuralStemsSettingsDialog()
+{
+    openAgentSettingsDialog(true);
+    if (settingsWindow != nullptr)
+        settingsWindow->getContent().focusNeuralStemsSection();
 }
 
 //==============================================================================
@@ -3684,6 +3730,8 @@ juce::var PromptPanel::buildGenerationOptionsVar() const
         opts->setProperty("duration_seconds", lastResolvedDurationSeconds);
     opts->setProperty("explicit_duration", lastExplicitDuration);
     opts->setProperty("vocal_pocket", vocalPocketEnabled);
+    opts->setProperty("planner_provider", getSelectedPlannerProviderId());
+    opts->setProperty("planner_provider_label", getSelectedPlannerProviderDisplayName());
     return juce::var(opts.get());
 }
 
@@ -5982,7 +6030,7 @@ void PromptPanel::resized()
     }
     else
     {
-        // Builder mode — structured studio form
+        // Builder mode -- structured studio form
         negativePromptLabel.setVisible(true);
         negativePromptInput.setVisible(true);
 

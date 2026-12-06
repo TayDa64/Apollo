@@ -35,7 +35,8 @@ import uuid
 import dataclasses
 from enum import Enum
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 from .config import (
     ServerConfig,
@@ -217,6 +218,8 @@ class MusicGenJSONRPCServer:
         worker: Optional[GenerationWorker] = None,
         agent_bridge: Optional[Any] = None,
         instrument_catalog: Optional[Any] = None,
+        neural_stem_provider: Optional[Any] = None,
+        stem_config_path: Optional[Any] = None,
     ) -> None:
         self.config = config or ServerConfig()
         self.host = host
@@ -273,6 +276,11 @@ class MusicGenJSONRPCServer:
         self._instrument_catalog: Any = instrument_catalog
         self._catalog_lock = threading.Lock()
 
+        # Neural stem provider override & optional config path (Slice 12 — neural_stem_v1)
+        self._neural_stem_provider: Any = neural_stem_provider
+        self._stem_config_path: Any = stem_config_path
+        self._stem_lock = threading.Lock()
+
         # Method dispatch table
         self._methods: Dict[str, Callable[..., Any]] = {
             "generate": self._handle_generate,
@@ -303,6 +311,9 @@ class MusicGenJSONRPCServer:
             "catalog/retag": self._handle_catalog_retag,
             "catalog/resolve_role": self._handle_catalog_resolve_role,
             "catalog/register_vst3": self._handle_catalog_register_vst3,
+            "stems/probe": self._handle_stems_probe,
+            "stems/configure": self._handle_stems_configure,
+            "stems/generate": self._handle_stems_generate,
         }
 
         # Slice 5A/5B/6/7 additive JSON-RPC methods forwarded to AgentBridgeRegistry.handle_jsonrpc
@@ -1773,6 +1784,191 @@ class MusicGenJSONRPCServer:
             "items": vst3_items,
         }
 
+    # -- Neural Stem Provider handlers (Slice 12 — neural_stem_v1) --------
+
+    def _get_neural_stem_provider(self) -> Any:
+        """Return injected test provider or construct ``NeuralStemProvider`` from saved config."""
+        with self._stem_lock:
+            if self._neural_stem_provider is not None:
+                return self._neural_stem_provider
+        from ..synthesizers.neural_stem import NeuralStemProvider
+
+        return NeuralStemProvider.from_saved_config(config_path=self._stem_config_path)
+
+    def _handle_stems_probe(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Probe the active audio-native neural stem backend (``stems/probe``)."""
+        _ = params
+        provider = self._get_neural_stem_provider()
+        probe = provider.probe()
+        probe_dict = (
+            probe.to_schema_dict()
+            if hasattr(probe, "to_schema_dict")
+            else dict(probe)
+        )
+        return {"ok": True, **probe_dict}
+
+    def _handle_stems_configure(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Persist neural stem backend configuration (``stems/configure``).
+
+        Never returns raw ``api_key``; preserves existing ``api_key`` when
+        omitted or empty unless ``clear_api_key=True``.
+        """
+        from apollo_colab_kit.schemas.neural_stem import STEM_BACKENDS, StemBackendLiteral
+        from ..synthesizers.neural_stem import (
+            NeuralStemProvider,
+            StemProviderConfig,
+            load_stem_provider_config,
+            save_stem_provider_config,
+        )
+
+        raw_backend = params.get("backend")
+        if not isinstance(raw_backend, str) or not raw_backend.strip():
+            raise TypeError("Missing required param: backend")
+        backend_clean = raw_backend.strip().lower()
+        if backend_clean not in STEM_BACKENDS:
+            raise TypeError(
+                f"Invalid param: backend={backend_clean!r} (expected one of {list(STEM_BACKENDS)})"
+            )
+
+        existing = load_stem_provider_config(
+            config_path=self._stem_config_path,
+            apply_env_overrides=False,
+        )
+
+        clear_api_key = self._parse_bool(params.get("clear_api_key"), False)
+        raw_api_key = params.get("api_key")
+        if clear_api_key:
+            effective_api_key = ""
+        elif isinstance(raw_api_key, str) and raw_api_key.strip():
+            effective_api_key = raw_api_key.strip()
+        else:
+            effective_api_key = existing.api_key
+
+        if "endpoint_url" in params and params.get("endpoint_url") is not None:
+            endpoint_url = str(params.get("endpoint_url")).strip()
+        else:
+            endpoint_url = existing.endpoint_url
+
+        raw_model_id = params.get("model_id")
+        if isinstance(raw_model_id, str) and raw_model_id.strip():
+            model_id = raw_model_id.strip()
+        else:
+            model_id = existing.model_id
+
+        raw_license_id = params.get("license_id")
+        if isinstance(raw_license_id, str) and raw_license_id.strip():
+            license_id = raw_license_id.strip()
+        else:
+            license_id = existing.license_id if existing.backend == backend_clean else ""
+
+        new_cfg = StemProviderConfig(
+            backend=cast(StemBackendLiteral, backend_clean),
+            endpoint_url=endpoint_url,
+            api_key=effective_api_key,
+            model_id=model_id,
+            license_id=license_id,
+            timeout_seconds=existing.timeout_seconds,
+            probe_timeout_seconds=existing.probe_timeout_seconds,
+        )
+        save_stem_provider_config(new_cfg, config_path=self._stem_config_path)
+
+        probe = NeuralStemProvider(new_cfg).probe()
+        probe_dict = (
+            probe.to_schema_dict()
+            if hasattr(probe, "to_schema_dict")
+            else dict(probe)
+        )
+        redacted_cfg = new_cfg.to_redacted_dict()
+        redacted_cfg.pop("api_key", None)
+        return {
+            "ok": True,
+            "probe": probe_dict,
+            "config": redacted_cfg,
+        }
+
+    def _handle_stems_generate(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate ``NeuralStemRequestV1``, slice conditioning WAV if present, and generate stem."""
+        from pydantic import ValidationError
+        from apollo_colab_kit.schemas.neural_stem import NeuralStemRequestV1
+        from ..synthesizers.neural_stem import extract_conditioning_bed_wav
+
+        if not params.get("role"):
+            raise TypeError("Missing required param: role")
+        if not params.get("prompt"):
+            raise TypeError("Missing required param: prompt")
+
+        req_payload: Dict[str, Any] = {
+            "request_id": str(params.get("request_id") or f"stem_{uuid.uuid4().hex[:10]}"),
+            "role": str(params["role"]).strip().lower(),
+            "prompt": str(params["prompt"]).strip(),
+        }
+        optional_fields = (
+            "genre",
+            "bpm",
+            "key",
+            "mode",
+            "start_bar",
+            "duration_bars",
+            "duration_seconds",
+            "conditioning_audio_path",
+            "conditioning_audio_base64",
+            "conditioning_mix_level",
+            "seed",
+            "sample_rate",
+            "guidance_scale",
+        )
+        for field_name in optional_fields:
+            val = params.get(field_name)
+            if val is None:
+                continue
+            if field_name in ("genre", "key", "mode", "conditioning_audio_path", "conditioning_audio_base64"):
+                text_val = str(val).strip()
+                if text_val or field_name == "genre":
+                    req_payload[field_name] = text_val
+            else:
+                req_payload[field_name] = val
+
+        try:
+            stem_req = NeuralStemRequestV1.model_validate(req_payload)
+        except ValidationError as exc:
+            raise TypeError(f"Invalid NeuralStemRequestV1: {exc}") from exc
+
+        raw_out_dir = str(params.get("output_dir") or self.config.default_output_dir or "").strip()
+        if raw_out_dir:
+            out_dir = Path(raw_out_dir)
+        else:
+            out_dir = Path(__file__).resolve().parents[2] / "output" / "neural_stems"
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # Slice bar-aligned conditioning WAV window when a source WAV file is provided
+        if (
+            stem_req.conditioning_audio_path
+            and not stem_req.conditioning_audio_base64
+            and Path(stem_req.conditioning_audio_path).is_file()
+        ):
+            cond_slice_path = out_dir / f"_cond_{stem_req.request_id}_bar{stem_req.start_bar}.wav"
+            sliced = extract_conditioning_bed_wav(
+                source_wav_path=stem_req.conditioning_audio_path,
+                start_bar=stem_req.start_bar,
+                duration_bars=stem_req.duration_bars,
+                bpm=stem_req.bpm,
+                output_wav_path=cond_slice_path,
+            )
+            if sliced is not None:
+                updated_payload = stem_req.model_dump(mode="python")
+                updated_payload["conditioning_audio_path"] = str(sliced)
+                stem_req = NeuralStemRequestV1.model_validate(updated_payload)
+
+        provider = self._get_neural_stem_provider()
+        resp = provider.generate_stem(stem_req, output_dir=out_dir)
+        resp_dict = (
+            resp.to_schema_dict()
+            if hasattr(resp, "to_schema_dict")
+            else dict(resp)
+        )
+        is_ok = (getattr(resp, "status", None) or resp_dict.get("status")) == "ok"
+        return {"ok": bool(is_ok), **resp_dict}
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -1839,8 +2035,8 @@ class MusicGenJSONRPCServer:
 
         raw_options = params.get("options", {})
         options: Dict[str, Any] = dict(raw_options) if isinstance(raw_options, dict) else {}
-        for k in ("neural_planner", "use_neural_planner"):
-            if k in params and k not in options:
+        for k in ("neural_planner", "use_neural_planner", "planner_provider", "planner_provider_label"):
+            if k in params and (k not in options or options.get(k) in (None, "")):
                 options[k] = params.get(k)
 
         # Unclamped bar parsing up to 256 (0 = Auto/Prompt; default 8 when omitted)

@@ -13,6 +13,7 @@
 #include "../../Communication/AgentBridgeClient.h"
 #include <cmath>
 #include <memory>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -146,7 +147,7 @@ public:
     static constexpr int64_t kLoginTimeoutMs = 15000;
 
     explicit ProvidersAuthTab(AgentSettingsContent& p)
-        : owner(p), modelStorageCard(*this, p), rsiLocalModelsCard(*this, p)
+        : owner(p), modelStorageCard(*this, p), rsiLocalModelsCard(*this, p), neuralStemsCard(*this, p)
     {
         viewport.setViewedComponent(&listContainer, false);
         viewport.setScrollBarsShown(true, false);
@@ -163,6 +164,12 @@ public:
         rsiLocalModelsHeader.setColour(juce::Label::textColourId, AppColours::accent);
         listContainer.addAndMakeVisible(rsiLocalModelsHeader);
         listContainer.addAndMakeVisible(rsiLocalModelsCard);
+
+        neuralStemsHeader.setText("Neural Stems (Audio-Native GPU / Colab / BYOK)", juce::dontSendNotification);
+        neuralStemsHeader.setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
+        neuralStemsHeader.setColour(juce::Label::textColourId, AppColours::mpcAccent);
+        listContainer.addAndMakeVisible(neuralStemsHeader);
+        listContainer.addAndMakeVisible(neuralStemsCard);
 
         // --- Add BYOK / Remote Model Instance form ---
         addByokLabel.setText("Add BYOK / Remote Model Instance", juce::dontSendNotification);
@@ -349,6 +356,28 @@ public:
     void triggerRsiRollbackForTesting(const juce::String& reason) { rsiLocalModelsCard.triggerRollback(reason); }
     void triggerRsiExportDistillBundleForTesting(const juce::String& outputDir) { rsiLocalModelsCard.triggerExportBundle(outputDir); }
     void updateRsiModelStatusFromVar(const juce::var& statusVar) { rsiLocalModelsCard.updateModelStatusFromVar(statusVar); }
+
+    void focusNeuralStemsSection()
+    {
+        resized();
+        viewport.setViewPosition(0, juce::jmax(0, neuralStemsHeader.getY() - 8));
+    }
+
+    void probeNeuralStems() { neuralStemsCard.triggerProbe(false); }
+    void saveNeuralStemConfig() { neuralStemsCard.triggerSave(); }
+    void updateNeuralStemProbeFromVar(const juce::var& probeVar) { neuralStemsCard.applyProbePayload(probeVar, true); }
+    juce::String getNeuralStemBackend() const { return neuralStemsCard.getBackendId(); }
+    juce::String getNeuralStemEndpointUrl() const { return neuralStemsCard.getEndpointUrl(); }
+    juce::String getNeuralStemModelId() const { return neuralStemsCard.getModelId(); }
+    juce::String getNeuralStemStatusText() const { return neuralStemsCard.getStatusText(); }
+    bool isNeuralStemAvailable() const { return neuralStemsCard.isAvailable(); }
+    void setNeuralStemInputsForTesting(const juce::String& backend,
+                                       const juce::String& endpointUrl,
+                                       const juce::String& apiKey,
+                                       const juce::String& modelId)
+    {
+        neuralStemsCard.setInputsForTesting(backend, endpointUrl, apiKey, modelId);
+    }
 
     void updateSettingsFromJson(const juce::var& parsed)
     {
@@ -727,7 +756,14 @@ public:
 
         const int rsiCardH = rsiLocalModelsCard.getPreferredHeight();
         rsiLocalModelsCard.setBounds(4, y, rowW - 8, rsiCardH);
-        y += rsiCardH + 6;
+        y += rsiCardH + 10;
+
+        neuralStemsHeader.setBounds(4, y, rowW - 8, 22);
+        y += 26;
+
+        const int stemCardH = neuralStemsCard.getPreferredHeight();
+        neuralStemsCard.setBounds(4, y, rowW - 8, stemCardH);
+        y += stemCardH + 6;
 
         listContainer.setBounds(0, 0, rowW, juce::jmax(viewport.getHeight(), y + 6));
     }
@@ -2060,6 +2096,460 @@ private:
         juce::TextButton exportBundleBtn { "Export Distillation Bundle" };
     };
 
+    class NeuralStemsCard : public juce::Component
+    {
+    public:
+        NeuralStemsCard(ProvidersAuthTab& tabParent, AgentSettingsContent& contentOwner)
+            : tab(tabParent), owner(contentOwner)
+        {
+            backendLabel.setText("Backend:", juce::dontSendNotification);
+            backendLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            backendLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(backendLabel);
+
+            backendCombo.addItem("Disabled", 1);
+            backendCombo.addItem("Local GPU (ACE-Step)", 2);
+            backendCombo.addItem("Colab Tunnel (ACE-Step)", 3);
+            backendCombo.addItem("BYOK Cloud Audio API", 4);
+            backendCombo.setSelectedId(1, juce::dontSendNotification);
+            backendCombo.onChange = [this]() { userEditedInputs = true; };
+            addAndMakeVisible(backendCombo);
+
+            endpointLabel.setText("Endpoint URL:", juce::dontSendNotification);
+            endpointLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
+            endpointLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(endpointLabel);
+
+            styleEditor(endpointInput, "http://127.0.0.1:8790 or https://<tunnel>");
+            endpointInput.onTextChange = [this]() { userEditedInputs = true; };
+            addAndMakeVisible(endpointInput);
+
+            apiKeyLabel.setText("API Key (optional):", juce::dontSendNotification);
+            apiKeyLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
+            apiKeyLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(apiKeyLabel);
+
+            apiKeyInput.setPasswordCharacter('*');
+            styleEditor(apiKeyInput, "Optional Bearer API key (stored locally)");
+            apiKeyInput.onTextChange = [this]() { userEditedInputs = true; };
+            addAndMakeVisible(apiKeyInput);
+
+            modelIdLabel.setText("Model ID:", juce::dontSendNotification);
+            modelIdLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
+            modelIdLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(modelIdLabel);
+
+            styleEditor(modelIdInput, "ace-step-v1");
+            modelIdInput.setText("ace-step-v1", juce::dontSendNotification);
+            modelIdInput.onTextChange = [this]() { userEditedInputs = true; };
+            addAndMakeVisible(modelIdInput);
+
+            licenseNoteLabel.setText("Apache-2.0 open weights or BYOK", juce::dontSendNotification);
+            licenseNoteLabel.setFont(juce::Font(juce::FontOptions(10.5f)));
+            licenseNoteLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            licenseNoteLabel.setJustificationType(juce::Justification::centredRight);
+            addAndMakeVisible(licenseNoteLabel);
+
+            styleButton(testBtn, false);
+            testBtn.setTooltip("Probe configured Neural Stems server via JSON-RPC stems/probe");
+            testBtn.onClick = [this]() { triggerProbe(true); };
+            addAndMakeVisible(testBtn);
+
+            styleButton(saveBtn, true);
+            saveBtn.setTooltip("Save Neural Stems configuration via JSON-RPC stems/configure");
+            saveBtn.onClick = [this]() { triggerSave(); };
+            addAndMakeVisible(saveBtn);
+
+            statusBadgeLabel.setText("Unavailable: Neural Stems disabled", juce::dontSendNotification);
+            statusBadgeLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            statusBadgeLabel.setColour(juce::Label::textColourId, AppColours::warning);
+            statusBadgeLabel.setJustificationType(juce::Justification::centredLeft);
+            addAndMakeVisible(statusBadgeLabel);
+
+            hintLabel.setText(
+                "Tip: Run notebooks/apollo_slice12_ace_step_colab.py on Colab Pro or local NVIDIA GPU.",
+                juce::dontSendNotification);
+            hintLabel.setFont(juce::Font(juce::FontOptions(10.5f)));
+            hintLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            addAndMakeVisible(hintLabel);
+        }
+
+        int getPreferredHeight() const { return 194; }
+
+        juce::String getBackendId() const
+        {
+            switch (backendCombo.getSelectedId())
+            {
+                case 2:  return "local_gpu_http";
+                case 3:  return "colab_tunnel";
+                case 4:  return "byok_cloud_api";
+                case 1:
+                default: return "disabled";
+            }
+        }
+
+        juce::String getEndpointUrl() const { return endpointInput.getText().trim(); }
+
+        juce::String getModelId() const
+        {
+            const auto trimmed = modelIdInput.getText().trim();
+            return trimmed.isNotEmpty() ? trimmed : juce::String("ace-step-v1");
+        }
+
+        juce::String getStatusText() const { return statusBadgeLabel.getText(); }
+        bool isAvailable() const { return available; }
+
+        void setInputsForTesting(const juce::String& backend,
+                                 const juce::String& endpointUrl,
+                                 const juce::String& apiKey,
+                                 const juce::String& modelId)
+        {
+            selectBackendId(backend);
+            endpointInput.setText(endpointUrl, juce::dontSendNotification);
+            apiKeyInput.setText(apiKey, juce::dontSendNotification);
+            modelIdInput.setText(modelId.isNotEmpty() ? modelId : juce::String("ace-step-v1"),
+                                 juce::dontSendNotification);
+            userEditedInputs = true;
+        }
+
+        void applyProbePayload(const juce::var& payload, bool hydrateFields)
+        {
+            juce::var probeVar = payload;
+            juce::var configVar;
+
+            if (auto* top = payload.getDynamicObject())
+            {
+                if (top->hasProperty("result") && top->getProperty("result").isObject())
+                {
+                    probeVar = top->getProperty("result");
+                    top = probeVar.getDynamicObject();
+                }
+                if (top != nullptr)
+                {
+                    if (top->hasProperty("config") && top->getProperty("config").isObject())
+                        configVar = top->getProperty("config");
+                    if (top->hasProperty("probe") && top->getProperty("probe").isObject())
+                        probeVar = top->getProperty("probe");
+                }
+            }
+
+            auto* obj = probeVar.getDynamicObject();
+            if (obj == nullptr)
+                return;
+
+            auto readStr = [](juce::DynamicObject* src, const char* key) -> juce::String {
+                if (src == nullptr || !src->hasProperty(key))
+                    return {};
+                const auto v = src->getProperty(key);
+                return (v.isVoid() || v.isUndefined()) ? juce::String() : v.toString().trim();
+            };
+
+            auto* cfgObj = configVar.getDynamicObject();
+            const juce::String backend = readStr(obj, "backend").isNotEmpty()
+                ? readStr(obj, "backend")
+                : readStr(cfgObj, "backend");
+            const juce::String endpoint = readStr(obj, "endpoint_url").isNotEmpty()
+                ? readStr(obj, "endpoint_url")
+                : readStr(cfgObj, "endpoint_url");
+            const juce::String modelId = readStr(obj, "model_id").isNotEmpty()
+                ? readStr(obj, "model_id")
+                : readStr(cfgObj, "model_id");
+            const juce::String licenseId = readStr(obj, "license_id");
+            const juce::String reason = readStr(obj, "reason");
+            const bool apiKeySet = (bool)obj->getProperty("api_key_set")
+                || (cfgObj != nullptr && (bool)cfgObj->getProperty("api_key_set"));
+            available = (bool)obj->getProperty("available");
+
+            if (hydrateFields && !userEditedInputs)
+            {
+                if (backend.isNotEmpty())
+                    selectBackendId(backend);
+                if (endpoint.isNotEmpty() || backend == "disabled")
+                    endpointInput.setText(endpoint, juce::dontSendNotification);
+                if (modelId.isNotEmpty())
+                    modelIdInput.setText(modelId, juce::dontSendNotification);
+            }
+
+            apiKeyInput.setTextToShowWhenEmpty(
+                apiKeySet ? "API key saved (enter new to replace)"
+                          : "Optional Bearer API key (stored locally)",
+                AppColours::textSecondary.withAlpha(0.75f));
+
+            if (available)
+            {
+                juce::String badge = "Connected: " + (modelId.isNotEmpty() ? modelId : getModelId());
+                if (licenseId.isNotEmpty())
+                    badge << " (" << licenseId << ")";
+                setStatusBadge(badge, AppColours::success);
+            }
+            else
+            {
+                juce::String detail = reason;
+                if (detail.isEmpty())
+                    detail = (backend == "disabled" || backend.isEmpty())
+                        ? "Neural Stems disabled"
+                        : "Backend unreachable";
+                setStatusBadge("Unavailable: " + detail, AppColours::warning);
+            }
+
+            if (owner.onNeuralStemProbeUpdated)
+                owner.onNeuralStemProbeUpdated(toJsonString(probeVar));
+        }
+
+        void triggerProbe(bool userInitiated)
+        {
+            setStatusBadge("Probing Neural Stems...", AppColours::textSecondary);
+
+            juce::DynamicObject::Ptr params = new juce::DynamicObject();
+            params->setProperty("schema_version", SCHEMA_VERSION);
+
+            juce::Component::SafePointer<NeuralStemsCard> safeThis(this);
+            dispatchStemRpc("stems/probe", juce::var(params.get()),
+                [safeThis, userInitiated](bool ok, const juce::var& result, const juce::String& errorMessage)
+                {
+                    if (safeThis == nullptr)
+                        return;
+                    if (ok && result.isObject())
+                    {
+                        safeThis->applyProbePayload(result, !userInitiated);
+                        if (userInitiated)
+                        {
+                            safeThis->tab.setFeedbackMessage(
+                                "Neural Stems probe: " + safeThis->getStatusText(),
+                                safeThis->available ? AppColours::success : AppColours::warning);
+                        }
+                    }
+                    else
+                    {
+                        safeThis->available = false;
+                        const juce::String err = errorMessage.trim().isNotEmpty()
+                            ? errorMessage.trim()
+                            : juce::String("Probe failed");
+                        safeThis->setStatusBadge("Unavailable: " + err, AppColours::warning);
+                        if (userInitiated)
+                            safeThis->tab.setFeedbackMessage("Neural Stems probe error: " + err, AppColours::warning);
+                    }
+                });
+        }
+
+        void triggerSave()
+        {
+            const juce::String backend = getBackendId();
+            const juce::String endpoint = getEndpointUrl();
+            const juce::String apiKey = apiKeyInput.getText().trim();
+            const juce::String modelId = getModelId();
+
+            setStatusBadge("Saving Neural Stems config...", AppColours::textSecondary);
+
+            juce::DynamicObject::Ptr params = new juce::DynamicObject();
+            params->setProperty("schema_version", SCHEMA_VERSION);
+            params->setProperty("backend", backend);
+            params->setProperty("endpoint_url", endpoint);
+            params->setProperty("model_id", modelId);
+            if (apiKey.isNotEmpty())
+                params->setProperty("api_key", apiKey);
+
+            juce::Component::SafePointer<NeuralStemsCard> safeThis(this);
+            dispatchStemRpc("stems/configure", juce::var(params.get()),
+                [safeThis, backend, endpoint, modelId](bool ok, const juce::var& result, const juce::String& errorMessage)
+                {
+                    if (safeThis == nullptr)
+                        return;
+                    if (ok && result.isObject())
+                    {
+                        safeThis->apiKeyInput.clear();
+                        safeThis->userEditedInputs = false;
+                        safeThis->applyProbePayload(result, false);
+                        safeThis->tab.setFeedbackMessage(
+                            "Saved Neural Stems config (" + backend + "): " + safeThis->getStatusText(),
+                            safeThis->available ? AppColours::success : AppColours::warning);
+                        if (safeThis->owner.onNeuralStemConfigSaved)
+                            safeThis->owner.onNeuralStemConfigSaved(backend, endpoint, modelId);
+                    }
+                    else
+                    {
+                        safeThis->available = false;
+                        const juce::String err = errorMessage.trim().isNotEmpty()
+                            ? errorMessage.trim()
+                            : juce::String("Save failed");
+                        safeThis->setStatusBadge("Unavailable: " + err, AppColours::warning);
+                        safeThis->tab.setFeedbackMessage("Neural Stems save error: " + err, AppColours::warning);
+                    }
+                });
+        }
+
+        void paint(juce::Graphics& g) override
+        {
+            auto bounds = getLocalBounds().toFloat();
+            g.setColour(AppColours::surface.brighter(0.04f));
+            g.fillRoundedRectangle(bounds, 5.0f);
+            g.setColour(AppColours::mpcAccent.withAlpha(0.35f));
+            g.drawRoundedRectangle(bounds.reduced(0.5f), 5.0f, 1.0f);
+        }
+
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced(8, 8);
+            const int labelW = 112;
+
+            // Row 1: Backend ComboBox
+            auto row1 = r.removeFromTop(24);
+            backendLabel.setBounds(row1.removeFromLeft(labelW));
+            row1.removeFromLeft(6);
+            backendCombo.setBounds(row1);
+            r.removeFromTop(6);
+
+            // Row 2: Endpoint URL
+            auto row2 = r.removeFromTop(24);
+            endpointLabel.setBounds(row2.removeFromLeft(labelW));
+            row2.removeFromLeft(6);
+            endpointInput.setBounds(row2);
+            r.removeFromTop(6);
+
+            // Row 3: API Key (masked)
+            auto row3 = r.removeFromTop(24);
+            apiKeyLabel.setBounds(row3.removeFromLeft(labelW));
+            row3.removeFromLeft(6);
+            apiKeyInput.setBounds(row3);
+            r.removeFromTop(6);
+
+            // Row 4: Model ID + license note
+            auto row4 = r.removeFromTop(24);
+            modelIdLabel.setBounds(row4.removeFromLeft(labelW));
+            row4.removeFromLeft(6);
+            const int noteW = juce::jmin(200, row4.getWidth() / 2);
+            licenseNoteLabel.setBounds(row4.removeFromRight(noteW));
+            row4.removeFromRight(6);
+            modelIdInput.setBounds(row4);
+            r.removeFromTop(8);
+
+            // Row 5: Test Connection + Save Stem Config + live status badge
+            auto row5 = r.removeFromTop(24);
+            testBtn.setBounds(row5.removeFromLeft(116));
+            row5.removeFromLeft(6);
+            saveBtn.setBounds(row5.removeFromLeft(126));
+            row5.removeFromLeft(10);
+            statusBadgeLabel.setBounds(row5);
+            r.removeFromTop(4);
+
+            // Row 6: Compact Colab / GPU server tip
+            hintLabel.setBounds(r.removeFromTop(18));
+        }
+
+    private:
+        void selectBackendId(const juce::String& backendId)
+        {
+            const auto norm = backendId.trim().toLowerCase();
+            int id = 1;
+            if (norm == "local_gpu_http")
+                id = 2;
+            else if (norm == "colab_tunnel")
+                id = 3;
+            else if (norm == "byok_cloud_api")
+                id = 4;
+            backendCombo.setSelectedId(id, juce::dontSendNotification);
+        }
+
+        void setStatusBadge(const juce::String& text, juce::Colour colour)
+        {
+            statusBadgeLabel.setText(text, juce::dontSendNotification);
+            statusBadgeLabel.setColour(juce::Label::textColourId, colour);
+            statusBadgeLabel.repaint();
+        }
+
+        void dispatchStemRpc(const juce::String& method,
+                             const juce::var& params,
+                             AgentSettingsContent::StemRpcResponseCallback onResponse)
+        {
+            const juce::String reqId = "stem_rpc_" + juce::String(++rpcSeq);
+            const juce::var envelope = AgentBridgeClient::buildJsonRpcEnvelope(method, params, reqId);
+
+            if (owner.onStemRpcDispatch)
+            {
+                owner.onStemRpcDispatch(method, envelope, std::move(onResponse));
+                return;
+            }
+
+            auto* client = owner.getAgentBridgeClient();
+            if (client == nullptr || !client->isNetworkEnabled() || client->getEndpointUrl().isEmpty())
+            {
+                if (onResponse)
+                    onResponse(false, {}, "JSON-RPC bridge offline");
+                return;
+            }
+
+            const juce::String urlCopy = client->getEndpointUrl();
+            const juce::String payloadJson = juce::JSON::toString(envelope, true);
+            juce::Component::SafePointer<NeuralStemsCard> safeThis(this);
+
+            std::thread([safeThis, urlCopy, payloadJson, method, reqId, cb = std::move(onResponse)]() mutable {
+                AgentBridgeClient::RpcResponse resp;
+                resp.method = method;
+                resp.requestId = reqId;
+
+                juce::URL url(urlCopy);
+                url = url.withPOSTData(payloadJson);
+
+                int statusCode = 0;
+                auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
+                                   .withExtraHeaders("Content-Type: application/json\r\n")
+                                   .withConnectionTimeoutMs(3000)
+                                   .withStatusCode(&statusCode);
+
+                if (auto stream = url.createInputStream(options))
+                {
+                    const juce::String body = stream->readEntireStreamAsString();
+                    resp = AgentBridgeClient::RpcResponse::fromJsonString(method, reqId, body);
+                    if (statusCode >= 400 && resp.ok)
+                    {
+                        resp.ok = false;
+                        resp.errorCode = statusCode;
+                        resp.errorMessage = "HTTP status " + juce::String(statusCode);
+                    }
+                }
+                else
+                {
+                    resp.ok = false;
+                    resp.errorCode = -32001;
+                    resp.errorMessage = "Unable to connect to JSON-RPC bridge";
+                }
+
+                if (!cb)
+                    return;
+
+                auto deliver = [safeThis, cb = std::move(cb), resp]() mutable {
+                    if (safeThis != nullptr && cb)
+                        cb(resp.ok, resp.result, resp.errorMessage);
+                };
+
+                if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+                    juce::MessageManager::callAsync(std::move(deliver));
+                else
+                    deliver();
+            }).detach();
+        }
+
+        ProvidersAuthTab& tab;
+        AgentSettingsContent& owner;
+        bool available = false;
+        bool userEditedInputs = false;
+        int rpcSeq = 0;
+
+        juce::Label backendLabel;
+        juce::ComboBox backendCombo;
+        juce::Label endpointLabel;
+        juce::TextEditor endpointInput;
+        juce::Label apiKeyLabel;
+        juce::TextEditor apiKeyInput;
+        juce::Label modelIdLabel;
+        juce::TextEditor modelIdInput;
+        juce::Label licenseNoteLabel;
+        juce::TextButton testBtn { "Test Connection" };
+        juce::TextButton saveBtn { "Save Stem Config" };
+        juce::Label statusBadgeLabel;
+        juce::Label hintLabel;
+    };
+
     juce::String getSelectedByokPresetKey() const
     {
         switch (byokPresetCombo.getSelectedId())
@@ -2265,6 +2755,8 @@ private:
     ModelStorageCard modelStorageCard;
     juce::Label rsiLocalModelsHeader;
     RsiLocalModelsCard rsiLocalModelsCard;
+    juce::Label neuralStemsHeader;
+    NeuralStemsCard neuralStemsCard;
     std::unordered_map<std::string, ByokProviderRow*> byokRowLookup;
     std::unordered_map<std::string, AcpProviderRow*> acpRowLookup;
     std::unordered_map<std::string, juce::String> cachedAuthMethodIds;
@@ -3013,9 +3505,92 @@ void AgentSettingsContent::resized()
     tabs.setBounds(getLocalBounds().reduced(6));
 }
 
+void AgentSettingsContent::visibilityChanged()
+{
+    if (isVisible() && !autoStemProbeTriggered)
+    {
+        if (onStemRpcDispatch != nullptr
+            || (bridgeClient != nullptr && bridgeClient->isNetworkEnabled() && bridgeClient->getEndpointUrl().isNotEmpty()))
+        {
+            probeNeuralStems();
+        }
+    }
+}
+
 void AgentSettingsContent::selectProvidersTab()
 {
     tabs.setCurrentTabIndex(0);
+}
+
+void AgentSettingsContent::focusNeuralStemsSection()
+{
+    selectProvidersTab();
+    if (providersAuthTab != nullptr)
+        providersAuthTab->focusNeuralStemsSection();
+}
+
+void AgentSettingsContent::probeNeuralStems()
+{
+    autoStemProbeTriggered = true;
+    if (providersAuthTab != nullptr)
+        providersAuthTab->probeNeuralStems();
+}
+
+void AgentSettingsContent::saveNeuralStemConfig()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->saveNeuralStemConfig();
+}
+
+void AgentSettingsContent::updateNeuralStemProbeJson(const juce::String& json)
+{
+    auto parsed = juce::JSON::parse(json);
+    if (parsed.isObject() && providersAuthTab != nullptr)
+        providersAuthTab->updateNeuralStemProbeFromVar(parsed);
+}
+
+juce::String AgentSettingsContent::getNeuralStemBackend() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getNeuralStemBackend() : juce::String("disabled");
+}
+
+juce::String AgentSettingsContent::getNeuralStemEndpointUrl() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getNeuralStemEndpointUrl() : juce::String();
+}
+
+juce::String AgentSettingsContent::getNeuralStemModelId() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getNeuralStemModelId() : juce::String("ace-step-v1");
+}
+
+juce::String AgentSettingsContent::getNeuralStemStatusText() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getNeuralStemStatusText() : juce::String();
+}
+
+bool AgentSettingsContent::isNeuralStemAvailable() const
+{
+    return providersAuthTab != nullptr && providersAuthTab->isNeuralStemAvailable();
+}
+
+void AgentSettingsContent::setNeuralStemInputsForTesting(const juce::String& backend,
+                                                         const juce::String& endpointUrl,
+                                                         const juce::String& apiKey,
+                                                         const juce::String& modelId)
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->setNeuralStemInputsForTesting(backend, endpointUrl, apiKey, modelId);
+}
+
+void AgentSettingsContent::triggerNeuralStemProbeForTesting()
+{
+    probeNeuralStems();
+}
+
+void AgentSettingsContent::triggerSaveNeuralStemConfigForTesting()
+{
+    saveNeuralStemConfig();
 }
 
 int AgentSettingsContent::getByokRowCount() const

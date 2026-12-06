@@ -3067,6 +3067,220 @@ void testSlice111PopOutDockLifecycleScopeAndCleanFunkHeadroom()
               << " (" << funkPeakDb << " dBFS @ sample " << peakSampleIdx
               << ", peakAfter10ms=" << peakAfter10ms << ")" << std::endl;
 }
+
+//==============================================================================
+// [TEST 20] Slice 12: ACP Planner Provider Serialization & Bar-Aligned Neural Stem Audio Track + Live Mix Bounce + .mmg Persistence
+//==============================================================================
+void testSlice12PlannerProviderAndNeuralStemLiveMixPersistence()
+{
+    std::cout << "Running [TEST 20] Slice 12 (ACP Planner Provider + Neural Stem Live Mix & .mmg Persistence)..." << std::endl;
+
+    // (a) GenerationRequest::toJson() serializes planner_provider & planner_provider_label when set, and omits when empty
+    {
+        GenerationRequest reqWithProvider;
+        reqWithProvider.requestId = "s12-acp-req-1";
+        reqWithProvider.prompt = "warm g-funk west coast beat at 92 bpm";
+        reqWithProvider.genre = "g_funk";
+        reqWithProvider.bpm = 92;
+        reqWithProvider.bars = 8;
+        reqWithProvider.plannerProvider = "antigravity_acp";
+        reqWithProvider.plannerProviderLabel = "Antigravity CLI (ACP)";
+
+        const auto parsedWith = juce::JSON::parse(reqWithProvider.toJson());
+        auto* objWith = parsedWith.getDynamicObject();
+        EXPECT(objWith != nullptr);
+        if (objWith != nullptr)
+        {
+            EXPECT(objWith->hasProperty("planner_provider"));
+            EXPECT(objWith->hasProperty("planner_provider_label"));
+            EXPECT(objWith->getProperty("planner_provider").toString() == "antigravity_acp");
+            EXPECT(objWith->getProperty("planner_provider_label").toString() == "Antigravity CLI (ACP)");
+        }
+
+        GenerationRequest reqWithoutProvider;
+        reqWithoutProvider.requestId = "s12-empty-req-2";
+        reqWithoutProvider.prompt = "boom bap 90 bpm";
+        reqWithoutProvider.genre = "boom_bap";
+        reqWithoutProvider.bpm = 90;
+        reqWithoutProvider.bars = 8;
+
+        const auto parsedEmpty = juce::JSON::parse(reqWithoutProvider.toJson());
+        auto* objEmpty = parsedEmpty.getDynamicObject();
+        EXPECT(objEmpty != nullptr);
+        if (objEmpty != nullptr)
+        {
+            EXPECT(!objEmpty->hasProperty("planner_provider"));
+            EXPECT(!objEmpty->hasProperty("planner_provider_label"));
+        }
+    }
+
+    // (b) Real stereo 44.1 kHz WAV stem placed at startBar=5 (startBeats=16.0, recordedBpm=92.0) -> Live Mix bounce + .mmg round-trip
+    ScopedTempDir tmp("slice12_neural_stem");
+    constexpr double sr = 44100.0;
+    constexpr double stemBpm = 92.0;
+    constexpr int startBar = 5;
+    constexpr double startBeats = static_cast<double>(startBar - 1) * 4.0; // 16.0 beats
+    constexpr double stemDurationSec = 2.6;
+
+    const juce::File stemWav = tmp.dir.getChildFile("neural_lead_stem.wav");
+    const juce::File bounceWav = tmp.dir.getChildFile("s12_live_mix_bounce.wav");
+    const juce::File projectMmg = tmp.dir.getChildFile("s12_neural_stem_song.mmg");
+
+    {
+        const int numStemSamples = static_cast<int>(std::round(stemDurationSec * sr));
+        auto stemBuf = makeSineWav(2, numStemSamples, 440.0, sr, 0.45f);
+        EXPECT(writeWavFile(stemWav, stemBuf, sr, 24));
+        EXPECT(stemWav.existsAsFile());
+    }
+
+    double preBar5Rms = 0.0;
+    double bar5To6Rms = 0.0;
+
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        appState.setBPM(static_cast<int>(stemBpm));
+
+        auto trackNode = ps.addAudioTrack("Neural Lead", 0, true);
+        EXPECT(trackNode.isValid());
+        EXPECT(Project::ProjectState::isAudioTrack(trackNode));
+        const int trackIdx = (int)trackNode.getProperty(Project::IDs::index, -1);
+        const int audioTrackId = (int)trackNode.getProperty(Project::IDs::audioTrackId, -1);
+        EXPECT(trackIdx >= 0);
+        EXPECT(audioTrackId > 0);
+
+        auto clipNode = ps.addAudioClip(trackIdx,
+                                        "clip_s12_lead_bar5",
+                                        "Neural Lead",
+                                        stemWav.getFullPathName(),
+                                        startBeats,
+                                        stemBpm,
+                                        0.0,
+                                        stemDurationSec);
+        EXPECT(clipNode.isValid());
+        EXPECT_NEAR((double)clipNode.getProperty(Project::IDs::startBeats, -1.0), 16.0, 1e-6);
+        EXPECT_NEAR((double)clipNode.getProperty(Project::IDs::recordedBpm, -1.0), 92.0, 1e-6);
+
+        // Hydrate audio track + clip into AudioEngine and bounce offline via AudioEngine::renderToWavFile
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, sr);
+        engine.setNativeBpm(stemBpm);
+        engine.setPlaybackBpm(stemBpm);
+        engine.setPreferLiveTracksMix(true);
+
+        mmg::AudioTrackConfig cfg;
+        cfg.trackId = audioTrackId;
+        cfg.name = "Neural Lead";
+        cfg.volume = 0.9f;
+        cfg.pan = 0.0f;
+        cfg.isStereoInput = true;
+        engine.getAudioTrackEngine().addOrUpdateTrack(cfg);
+
+        mmg::AudioClipData clip;
+        clip.id = "clip_s12_lead_bar5";
+        clip.name = "Neural Lead";
+        clip.filePath = stemWav.getFullPathName();
+        clip.startBeats = startBeats;
+        clip.recordedBpm = stemBpm;
+        clip.sourceOffsetSeconds = 0.0;
+        clip.durationSeconds = stemDurationSec;
+        engine.getAudioTrackEngine().addClip(audioTrackId, clip, &engine.getAudioFormatManager());
+        EXPECT(engine.getAudioTrackEngine().hasAnyClips());
+
+        EXPECT(engine.renderToWavFile(bounceWav, sr, 24));
+        EXPECT(bounceWav.existsAsFile());
+
+        juce::AudioBuffer<float> bounced;
+        double bounceSr = 0.0;
+        EXPECT(readWavFile(bounceWav, bounced, bounceSr));
+        EXPECT_NEAR(bounceSr, sr, 0.1);
+        EXPECT(bounced.getNumChannels() == 2);
+
+        const double bar5StartSec = startBeats * 60.0 / stemBpm; // ~10.4348s
+        const int preEndSample = juce::jmin(bounced.getNumSamples(), static_cast<int>((bar5StartSec - 0.5) * sr));
+        const int winStartSample = static_cast<int>((bar5StartSec + 0.15) * sr);
+        const int winEndSample = juce::jmin(bounced.getNumSamples(), static_cast<int>((bar5StartSec + 2.15) * sr));
+        EXPECT(preEndSample > 0);
+        EXPECT(winEndSample > winStartSample + 10000);
+
+        auto measureWindowRms = [&](int s0, int s1) {
+            double sumSq = 0.0;
+            int count = 0;
+            for (int ch = 0; ch < bounced.getNumChannels(); ++ch)
+            {
+                const float* p = bounced.getReadPointer(ch);
+                for (int i = s0; i < s1; ++i)
+                {
+                    EXPECT(std::isfinite(p[i]));
+                    sumSq += static_cast<double>(p[i]) * static_cast<double>(p[i]);
+                    ++count;
+                }
+            }
+            return std::sqrt(sumSq / static_cast<double>(juce::jmax(1, count)));
+        };
+
+        preBar5Rms = measureWindowRms(0, preEndSample);
+        bar5To6Rms = measureWindowRms(winStartSample, winEndSample);
+        EXPECT(preBar5Rms < 1e-4);
+        EXPECT(bar5To6Rms > 0.05);
+
+        // Save .mmg and reload into a fresh AppState to verify full persistence
+        EXPECT(appState.saveProjectAs(projectMmg));
+        EXPECT(projectMmg.existsAsFile());
+    }
+
+    {
+        AppState reloaded;
+        EXPECT(reloaded.loadProject(projectMmg));
+        auto& rps = reloaded.getProjectState();
+        auto mixerNode = rps.getMixerNode();
+        EXPECT(mixerNode.isValid());
+
+        bool foundNeuralTrack = false;
+        bool foundClip = false;
+        juce::String restoredPath;
+        double restoredStartBeats = -1.0;
+        double restoredRecordedBpm = -1.0;
+
+        for (const auto& child : mixerNode)
+        {
+            if (!Project::ProjectState::isAudioTrack(child))
+                continue;
+            if (child.getProperty(Project::IDs::name).toString() == "Neural Lead")
+            {
+                foundNeuralTrack = true;
+                EXPECT((bool)child.getProperty(Project::IDs::stereoInput, false) == true);
+                auto clipsNode = child.getChildWithName(Project::IDs::AUDIO_CLIPS);
+                EXPECT(clipsNode.isValid());
+                for (const auto& c : clipsNode)
+                {
+                    if (c.hasType(Project::IDs::AUDIO_CLIP))
+                    {
+                        foundClip = true;
+                        restoredPath = c.getProperty(Project::IDs::path).toString();
+                        restoredStartBeats = (double)c.getProperty(Project::IDs::startBeats, -1.0);
+                        restoredRecordedBpm = (double)c.getProperty(Project::IDs::recordedBpm, -1.0);
+                    }
+                }
+            }
+        }
+
+        EXPECT(foundNeuralTrack);
+        EXPECT(foundClip);
+        const juce::File resolvedRestored = juce::File::isAbsolutePath(restoredPath)
+            ? juce::File(restoredPath)
+            : projectMmg.getParentDirectory().getChildFile(restoredPath);
+        EXPECT(resolvedRestored.existsAsFile());
+        EXPECT(resolvedRestored.getFileName() == stemWav.getFileName());
+        EXPECT_NEAR(restoredStartBeats, 16.0, 1e-6);
+        EXPECT_NEAR(restoredRecordedBpm, 92.0, 1e-6);
+    }
+
+    std::cout << "  [Slice 12] preBar5Rms=" << preBar5Rms
+              << ", bar5To6Rms=" << bar5To6Rms
+              << ", startBeats=16.0, recordedBpm=92.0, mmgRoundTrip=OK" << std::endl;
+}
 } // namespace
 
 int main()
@@ -3101,9 +3315,12 @@ int main()
     // Slice 11.1 Pop-Out Dock Lifecycle, Scope Mode Pill & Clean 4-Track Funk Headroom
     testSlice111PopOutDockLifecycleScopeAndCleanFunkHeadroom();
 
+    // [TEST 20] Slice 12 ACP Planner Provider Serialization & Bar-Aligned Neural Stem Live Mix + .mmg Persistence
+    testSlice12PlannerProviderAndNeuralStemLiveMixPersistence();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 19 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 20 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 Gates) passed!" << std::endl;
         return 0;
     }
 

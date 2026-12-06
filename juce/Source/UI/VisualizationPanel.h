@@ -165,6 +165,19 @@ public:
     void refreshTrackTakeBadges();
     std::function<void()> onToggleTakeLanesRequested;
 
+    /** Slice 12: Compact + Stem Arrange trigger & lightweight bar-aligned stem request dialog. */
+    struct NeuralStemUiRequest
+    {
+        juce::String role;
+        juce::String prompt;
+        int startBar = 1;
+        int durationBars = 8;
+    };
+    std::function<void(const NeuralStemUiRequest&)> onGenerateNeuralStemRequested;
+    std::function<void()> onOpenStemSetupRequested;
+    bool isGenerateStemButtonVisible() const noexcept { return generateStemButton.isVisible(); }
+    void triggerGenerateNeuralStemForTest(const NeuralStemUiRequest& req);
+
     /** Slice 7 (#6): Render glowing section & track highlights on the Arranger timeline. */
     void setHighlightedSections(const juce::StringArray& sectionNames,
                                 const std::vector<std::pair<int, int>>& barRanges,
@@ -325,6 +338,12 @@ private:
     bool takesToggleAvailable = false;
     bool takesToggleOpen = false;
     void updateTakesToggleButtonStyle();
+
+    // Slice 12: Compact + Stem Arrange trigger button & lightweight non-blocking request dialog
+    juce::TextButton generateStemButton { "+ Stem" };
+    std::unique_ptr<juce::DialogWindow> neuralStemDialogWindow;
+    void openNeuralStemRequestDialog();
+    void dismissNeuralStemRequestDialog();
     
     // Content panels
     std::unique_ptr<UI::ArrangementView> arrangementView;
