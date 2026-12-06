@@ -213,6 +213,50 @@ AudioEngine::Track::Track(int id, const juce::String& name, juce::AudioFormatMan
     renderTempBuffer.setSize(2, 2048, false, true, true);
 }
 
+AudioTrackEngine::TrackFxChainPtr AudioEngine::Track::getFxChainSnapshot() const
+{
+    const juce::SpinLock::ScopedLockType sl(fxChainLock);
+    return fxChainSnapshot;
+}
+
+AudioTrackEngine::TrackFxChainPtr AudioEngine::Track::swapFxChainSnapshot(AudioTrackEngine::TrackFxChainPtr next)
+{
+    const juce::SpinLock::ScopedLockType sl(fxChainLock);
+    auto previous = std::move(fxChainSnapshot);
+    fxChainSnapshot = std::move(next);
+    return previous;
+}
+
+void AudioEngine::Track::updateInferredBusGroup()
+{
+    const juce::ScopedLock sl(trackLock);
+    const juce::String group = AudioEngine::classifyTrackBusGroup(id, name, currentInstrumentId);
+    const int idx = AudioEngine::parseTrackBusGroupIndex(group);
+    inferredBusGroup.store(idx >= 0 ? idx : AudioEngine::kLiveFxBusMelodic, std::memory_order_relaxed);
+}
+
+void AudioEngine::Track::updateMetersFromBuffer(const juce::AudioBuffer<float>& buffer, int numSamples) noexcept
+{
+    if (numSamples <= 0)
+        return;
+
+    const int numChannels = buffer.getNumChannels();
+    if (numChannels <= 0)
+        return;
+
+    float rms = 0.0f;
+    float peak = 0.0f;
+    for (int ch = 0; ch < numChannels; ++ch)
+    {
+        rms += buffer.getRMSLevel(ch, 0, numSamples);
+        peak = juce::jmax(peak, buffer.getMagnitude(ch, 0, numSamples));
+    }
+
+    rms /= static_cast<float>(numChannels);
+    rmsLevel.store(rms, std::memory_order_relaxed);
+    peakLevel.store(peak, std::memory_order_relaxed);
+}
+
 void AudioEngine::Track::setDefaultSynthWaveform(DefaultSynthWaveform waveform)
 {
     defaultSynth.waveform.store((int)waveform);
@@ -1103,6 +1147,7 @@ bool AudioEngine::Track::loadInstrument(const InstrumentDefinition& definition,
     usingStandardGmSf2 = false;
     activeInstrumentType = InstrumentType::ExpansionSampler;
     fastApolloAnalogActive.store(false, std::memory_order_release);
+    updateInferredBusGroup();
 
     DBG("Track " << id << ": Loaded " << currentInstrumentName << " (" << currentInstrumentId << ")");
     return true;
@@ -1193,6 +1238,7 @@ bool AudioEngine::Track::loadSF2(const juce::File& sf2File, int preset, const ju
     activeInstrumentType = InstrumentType::SF2;
     fastApolloAnalogActive.store(false, std::memory_order_release);
     useSimpleSynth = false;
+    updateInferredBusGroup();
     usingSingleSample = false;
     usingStandardGmSf2 = sf2File.getFileName().toLowerCase().contains("fluidr3_gm");
 
@@ -1280,6 +1326,7 @@ bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank,
     useSimpleSynth = false;
     usingSingleSample = false;
     usingStandardGmSf2 = true;
+    updateInferredBusGroup();
     return true;
 }
 
@@ -1333,6 +1380,7 @@ bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile, const juce::String& 
     useSimpleSynth = false;
     usingSingleSample = false;
     usingStandardGmSf2 = false;
+    updateInferredBusGroup();
 
     DBG("Track " << id << ": Loaded SFZ " << sfzFile.getFileName()
         << " with " << sfzInstrument->getNumRegions() << " regions");
@@ -1420,6 +1468,7 @@ bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId, bo
     useSimpleSynth = false;
     usingSingleSample = false;
     usingStandardGmSf2 = false;
+    updateInferredBusGroup();
 
     DBG("Track " << id << ": Loaded Apollo Studio/Analog preset " << info.id << " (" << info.displayName << ")");
     return true;
@@ -1606,6 +1655,7 @@ bool AudioEngine::Track::loadHostedInstrument(std::unique_ptr<IHostedInstrument>
     useSimpleSynth = false;
     usingSingleSample = false;
     usingStandardGmSf2 = false;
+    updateInferredBusGroup();
 
     DBG("Track " << id << ": Loaded hosted plugin " << currentInstrumentId << " (" << currentInstrumentName << ")");
     return true;
@@ -1645,6 +1695,7 @@ void AudioEngine::Track::unloadHostedInstrument()
         activeInstrumentType = InstrumentType::SimpleSynth;
         currentInstrumentId = "default_sine";
         currentInstrumentName = "Default (Sine)";
+        updateInferredBusGroup();
     }
 }
 
@@ -1708,6 +1759,7 @@ void AudioEngine::Track::resetToDefaultSynth()
     fastApolloAnalogActive.store(false, std::memory_order_release);
     currentInstrumentId = "default_sine";
     currentInstrumentName = "Default (Sine)";
+    updateInferredBusGroup();
 }
 
 void AudioEngine::Track::resetToCleanState()
@@ -1776,6 +1828,8 @@ void AudioEngine::Track::resetToCleanState()
     fastApolloAnalogActive.store(false, std::memory_order_release);
     currentInstrumentId.clear();
     currentInstrumentName = "Default (Sine)";
+    explicitBusGroup.store(-1, std::memory_order_relaxed);
+    updateInferredBusGroup();
 
     volume.store(0.8f);
     pan.store(0.0f);
@@ -1813,6 +1867,7 @@ void AudioEngine::Track::setMpcSampleTrack(bool enabled)
         fastApolloAnalogActive.store(false, std::memory_order_release);
         currentInstrumentId = "mpc_pads";
         currentInstrumentName = "MPC Sample Track";
+        updateInferredBusGroup();
     }
     else if (activeInstrumentType == InstrumentType::MpcSampleTrack)
     {
@@ -1822,6 +1877,7 @@ void AudioEngine::Track::setMpcSampleTrack(bool enabled)
         activeInstrumentType = InstrumentType::SimpleSynth;
         currentInstrumentId = "default_sine";
         currentInstrumentName = "Default (Sine)";
+        updateInferredBusGroup();
     }
 }
 
@@ -1957,6 +2013,7 @@ bool AudioEngine::Track::loadSampleFile(const juce::File& file,
         ? explicitInstrumentId
         : ("sample:" + file.getFullPathName());
     currentInstrumentName = file.getFileNameWithoutExtension();
+    updateInferredBusGroup();
 
     DBG("Track " << id << ": Loaded sample " << file.getFileName() << " (rootNote=" << rootNote << ")");
     return true;
@@ -2180,6 +2237,13 @@ AudioEngine::AudioEngine()
     liveMixRoomReverb.setSampleRate(44100.0);
     liveMixRoomReverb.setParameters(getLiveMixRoomReverbParams());
     liveMixRoomReverb.reset();
+    liveMixRoomReverbDirty = false;
+
+    // Pre-allocate stereo scratch buffers for zero-allocation Live Mix FX routing
+    midiTrackFxScratch.setSize(2, 2048, false, true, false);
+    drumsBusScratch.setSize(2, 2048, false, true, false);
+    bassBusScratch.setSize(2, 2048, false, true, false);
+    melodicBusScratch.setSize(2, 2048, false, true, false);
     
     // Register as listener for device changes
     deviceManager->addChangeListener(this);
@@ -2229,6 +2293,8 @@ AudioEngine::~AudioEngine()
     waitForDefaultGmPreloadIfNeeded();
 
     shutdown();
+    clearAllLiveFxChains();
+    collectRetiredLiveFxChains();
     if (deviceManager != nullptr)
     {
         deviceManager->removeChangeListener(this);
@@ -3747,10 +3813,18 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
 {
     currentSampleRate = sampleRate;
     currentBufferSize = samplesPerBlockExpected;
+    const double fxSr = sampleRate > 0.0 ? sampleRate : 44100.0;
+    const int fxBs = juce::jmax(64, samplesPerBlockExpected > 0 ? samplesPerBlockExpected : 512);
+    preparedFxSampleRate.store(fxSr, std::memory_order_release);
+    preparedFxBlockSize.store(fxBs, std::memory_order_release);
 
     const int scratchLen = juce::jmax(2048, samplesPerBlockExpected * 2);
     callbackInputScratch.setSize(16, scratchLen, false, true, true);
     callbackOutputScratch.setSize(2, scratchLen, false, true, true);
+    midiTrackFxScratch.setSize(2, scratchLen, false, true, true);
+    drumsBusScratch.setSize(2, scratchLen, false, true, true);
+    bassBusScratch.setSize(2, scratchLen, false, true, true);
+    melodicBusScratch.setSize(2, scratchLen, false, true, true);
     
     // Prepare MIDI player
     midiPlayer.prepareToPlay(sampleRate, samplesPerBlockExpected);
@@ -3769,12 +3843,59 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     liveMixRoomReverb.setSampleRate(sampleRate > 0.0 ? sampleRate : 44100.0);
     liveMixRoomReverb.setParameters(getLiveMixRoomReverbParams());
     liveMixRoomReverb.reset();
+    liveMixRoomReverbDirty = false;
     masterBusDspResetPending.store(false, std::memory_order_release);
+
+    // Rebuild or reset bus FX chains (drums, bass, melodic, master) at the new sample rate / block size
+    for (int busIdx = 0; busIdx < kNumLiveFxBuses; ++busIdx)
+    {
+        if (auto curFx = getBusFxChainSnapshot(busIdx))
+        {
+            const bool needsRebuild = std::abs(curFx->preparedSampleRate - fxSr) > 0.5
+                                      || curFx->preparedBlockSize < fxBs;
+            if (needsRebuild && curFx->sourceJson.isNotEmpty())
+            {
+                auto rebuilt = AudioTrackEngine::buildPreparedFxChain(
+                    juce::JSON::parse(curFx->sourceJson), fxSr, fxBs);
+                if (auto old = swapBusFxChainSnapshot(busIdx, std::move(rebuilt)))
+                    retireLiveFxChain(std::move(old));
+            }
+            else
+            {
+                curFx->reset();
+            }
+        }
+    }
     
-    // Prepare Tracks
-    const juce::ScopedLock sl(tracksLock);
-    for (auto& track : tracks)
-        track->prepareToPlay(sampleRate, samplesPerBlockExpected);
+    // Prepare Tracks & rebuild/reset per-MIDI-track live FX chains
+    {
+        std::vector<std::pair<Track*, juce::String>> trackFxToRebuild;
+        {
+            const juce::ScopedLock sl(tracksLock);
+            for (auto& track : tracks)
+            {
+                track->prepareToPlay(sampleRate, samplesPerBlockExpected);
+                if (auto curFx = track->getFxChainSnapshot())
+                {
+                    const bool needsRebuild = std::abs(curFx->preparedSampleRate - fxSr) > 0.5
+                                              || curFx->preparedBlockSize < fxBs;
+                    if (needsRebuild && curFx->sourceJson.isNotEmpty())
+                        trackFxToRebuild.emplace_back(track.get(), curFx->sourceJson);
+                    else
+                        curFx->reset();
+                }
+            }
+        }
+        for (const auto& item : trackFxToRebuild)
+        {
+            auto rebuilt = AudioTrackEngine::buildPreparedFxChain(
+                juce::JSON::parse(item.second), fxSr, fxBs);
+            if (auto old = item.first->swapFxChainSnapshot(std::move(rebuilt)))
+                retireLiveFxChain(std::move(old));
+        }
+    }
+
+    collectRetiredLiveFxChains();
 
     // Prepare MPC 16-Pad Sampler & Sample-Accurate Note Repeat Engine
     mpcPadSampler.prepareToPlay(sampleRate, samplesPerBlockExpected);
@@ -3793,6 +3914,9 @@ void AudioEngine::releaseResources()
     tonalBalanceEQ.reset();
     masterLimiter.reset();
     liveMixRoomReverb.reset();
+    liveMixRoomReverbDirty = false;
+    resetAllLiveFxDspStates();
+    collectRetiredLiveFxChains();
     mpcPadSampler.releaseResources();
     DBG("AudioEngine::releaseResources");
 }
@@ -4011,10 +4135,29 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     // Clear the buffer first
     bufferToFill.clearActiveBufferRegion();
 
+    // Snapshot bus FX chains once per block (O(1) SpinLock copy, zero allocations)
+    auto drumsBusFx   = getBusFxChainSnapshot(kLiveFxBusDrums);
+    auto bassBusFx    = getBusFxChainSnapshot(kLiveFxBusBass);
+    auto melodicBusFx = getBusFxChainSnapshot(kLiveFxBusMelodic);
+    auto masterBusFx  = getBusFxChainSnapshot(kLiveFxBusMaster);
+
     if (masterBusDspResetPending.exchange(false, std::memory_order_acq_rel))
     {
         masterLimiter.reset();
         liveMixRoomReverb.reset();
+        liveMixRoomReverbDirty = false;
+        if (drumsBusFx)   drumsBusFx->reset();
+        if (bassBusFx)    bassBusFx->reset();
+        if (melodicBusFx) melodicBusFx->reset();
+        if (masterBusFx)  masterBusFx->reset();
+        for (auto& slot : fastTrackSlots)
+        {
+            if (auto* t = slot.load(std::memory_order_acquire))
+            {
+                if (auto tfx = t->getFxChainSnapshot())
+                    tfx->reset();
+            }
+        }
     }
     
     const bool isTransportPlaying = transportState.load() == TransportState::Playing;
@@ -4304,7 +4447,28 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
             if (track->isSoloed()) { anyMidiSolo = true; break; }
 
         const bool anyGlobalSolo = anyMidiSolo || anyAudioSolo;
-            
+        const int numSamples = bufferToFill.numSamples;
+        const int outCh = bufferToFill.buffer->getNumChannels();
+
+        const bool drumsFxActive   = (drumsBusFx != nullptr && drumsBusFx->hasActiveFx());
+        const bool bassFxActive    = (bassBusFx != nullptr && bassBusFx->hasActiveFx());
+        const bool melodicFxActive = (melodicBusFx != nullptr && melodicBusFx->hasActiveFx());
+        const bool anyBusFxActive  = drumsFxActive || bassFxActive || melodicFxActive;
+
+        auto prepareScratchBuffer = [numSamples](juce::AudioBuffer<float>& buf)
+        {
+            if (buf.getNumChannels() < 2 || buf.getNumSamples() < numSamples)
+                buf.setSize(2, juce::jmax(2048, numSamples), false, true, true);
+            buf.clear(0, numSamples);
+        };
+
+        if (numSamples > 0)
+        {
+            if (drumsFxActive)   prepareScratchBuffer(drumsBusScratch);
+            if (bassFxActive)    prepareScratchBuffer(bassBusScratch);
+            if (melodicFxActive) prepareScratchBuffer(melodicBusScratch);
+        }
+
         for (auto& track : tracks)
         {
             if (anyGlobalSolo && !track->isSoloed())
@@ -4313,8 +4477,71 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 track->discardPendingMidiAndSilence();
                 continue;
             }
-                
-            track->renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples);
+
+            auto trackFx = track->getFxChainSnapshot();
+            const bool trackFxActive = (trackFx != nullptr && trackFx->hasActiveFx());
+
+            // Bit-identical zero-overhead fast path when no per-track FX and no group bus FX are active
+            if (!trackFxActive && !anyBusFxActive)
+            {
+                track->renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, numSamples);
+                if (!track->isMuted() && track->isVocalTrackHint())
+                {
+                    const float r = track->getRmsLevel();
+                    midiVocalRmsSqSum += r * r;
+                }
+                continue;
+            }
+
+            if (track->isMuted())
+            {
+                track->discardPendingMidiAndSilence();
+                continue;
+            }
+
+            juce::AudioBuffer<float>* targetBusScratch = nullptr;
+            if (anyBusFxActive)
+            {
+                const int busIdx = track->getEffectiveBusGroupIndex();
+                if (busIdx == kLiveFxBusDrums && drumsFxActive)
+                    targetBusScratch = &drumsBusScratch;
+                else if (busIdx == kLiveFxBusBass && bassFxActive)
+                    targetBusScratch = &bassBusScratch;
+                else if (busIdx == kLiveFxBusMelodic && melodicFxActive)
+                    targetBusScratch = &melodicBusScratch;
+            }
+
+            if (!trackFxActive)
+            {
+                if (targetBusScratch != nullptr)
+                    track->renderNextBlock(*targetBusScratch, 0, numSamples);
+                else
+                    track->renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, numSamples);
+            }
+            else if (numSamples > 0)
+            {
+                prepareScratchBuffer(midiTrackFxScratch);
+                track->renderNextBlock(midiTrackFxScratch, 0, numSamples);
+                trackFx->processChunked(midiTrackFxScratch, 0, numSamples, liveFxScratchMidi);
+                track->updateMetersFromBuffer(midiTrackFxScratch, numSamples);
+
+                if (targetBusScratch != nullptr)
+                {
+                    targetBusScratch->addFrom(0, 0, midiTrackFxScratch, 0, 0, numSamples);
+                    targetBusScratch->addFrom(1, 0, midiTrackFxScratch, 1, 0, numSamples);
+                }
+                else if (outCh >= 2)
+                {
+                    bufferToFill.buffer->addFrom(0, bufferToFill.startSample, midiTrackFxScratch, 0, 0, numSamples);
+                    bufferToFill.buffer->addFrom(1, bufferToFill.startSample, midiTrackFxScratch, 1, 0, numSamples);
+                }
+                else if (outCh == 1)
+                {
+                    bufferToFill.buffer->addFrom(0, bufferToFill.startSample, midiTrackFxScratch, 0, 0, numSamples, 0.5f);
+                    bufferToFill.buffer->addFrom(0, bufferToFill.startSample, midiTrackFxScratch, 1, 0, numSamples, 0.5f);
+                }
+            }
+
             if (!track->isMuted() && track->isVocalTrackHint())
             {
                 const float r = track->getRmsLevel();
@@ -4322,24 +4549,63 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
             }
         }
 
+        // Process active group buses (drums, bass, melodic) and sum into master mix buffer
+        if (anyBusFxActive && numSamples > 0)
+        {
+            auto processAndSumBus = [&](juce::AudioBuffer<float>& busBuf,
+                                        const AudioTrackEngine::TrackFxChainPtr& busFx)
+            {
+                busFx->processChunked(busBuf, 0, numSamples, liveFxScratchMidi);
+                if (outCh >= 2)
+                {
+                    bufferToFill.buffer->addFrom(0, bufferToFill.startSample, busBuf, 0, 0, numSamples);
+                    bufferToFill.buffer->addFrom(1, bufferToFill.startSample, busBuf, 1, 0, numSamples);
+                }
+                else if (outCh == 1)
+                {
+                    bufferToFill.buffer->addFrom(0, bufferToFill.startSample, busBuf, 0, 0, numSamples, 0.5f);
+                    bufferToFill.buffer->addFrom(0, bufferToFill.startSample, busBuf, 1, 0, numSamples, 0.5f);
+                }
+            };
+
+            if (drumsFxActive)
+                processAndSumBus(drumsBusScratch, drumsBusFx);
+            if (bassFxActive)
+                processAndSumBus(bassBusScratch, bassBusFx);
+            if (melodicFxActive)
+                processAndSumBus(melodicBusScratch, melodicBusFx);
+        }
+
+        // Subtle Room Polish Guard: skip default room reverb when user has active reverb on master or any group bus
+        const bool userReverbActive = (masterBusFx != nullptr && masterBusFx->hasActiveReverb())
+                                   || (drumsBusFx != nullptr && drumsBusFx->hasActiveReverb())
+                                   || (bassBusFx != nullptr && bassBusFx->hasActiveReverb())
+                                   || (melodicBusFx != nullptr && melodicBusFx->hasActiveReverb());
+
         // Apply subtle zero-allocation stereo room polish ONLY to the Live Mix MIDI bus
         // (never double-reverb Master WAV, and never wet-process dry linear Audio Tracks).
-        if (!testToneOn && isTransportPlaying && midiPlayer.hasMidiLoaded() && bufferToFill.numSamples > 0)
+        if (!testToneOn && isTransportPlaying && midiPlayer.hasMidiLoaded() && numSamples > 0 && !userReverbActive)
         {
-            const int numCh = bufferToFill.buffer->getNumChannels();
-            if (numCh >= 2)
+            if (outCh >= 2)
             {
                 liveMixRoomReverb.processStereo(
                     bufferToFill.buffer->getWritePointer(0, bufferToFill.startSample),
                     bufferToFill.buffer->getWritePointer(1, bufferToFill.startSample),
-                    bufferToFill.numSamples);
+                    numSamples);
+                liveMixRoomReverbDirty = true;
             }
-            else if (numCh == 1)
+            else if (outCh == 1)
             {
                 liveMixRoomReverb.processMono(
                     bufferToFill.buffer->getWritePointer(0, bufferToFill.startSample),
-                    bufferToFill.numSamples);
+                    numSamples);
+                liveMixRoomReverbDirty = true;
             }
+        }
+        else if (userReverbActive && liveMixRoomReverbDirty)
+        {
+            liveMixRoomReverb.reset();
+            liveMixRoomReverbDirty = false;
         }
     }
 
@@ -4453,6 +4719,11 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
         }
     }
     
+    // Apply Master Bus live FX chain right before Tonal Balance EQ -> Master Gain -> Master Limiter
+    // (applies to both Live Mix and Master WAV playback; zero-cost no-op when empty or bypassed)
+    if (!testToneEnabled.load() && masterBusFx != nullptr && masterBusFx->hasActiveFx())
+        masterBusFx->processChunked(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples, liveFxScratchMidi);
+
     // Apply live Tonal Balance 6-band Parametric + Dynamic EQ on the playback bus
     // (skip when dry test tone is active so hardware calibration tone stays unaltered)
     if (!testToneEnabled.load())
@@ -5271,6 +5542,8 @@ void AudioEngine::notifyListeners(std::function<void(Listener*)> callback)
 
 void AudioEngine::resetAllTracksToCleanState()
 {
+    clearAllLiveFxChains();
+
     {
         const juce::ScopedLock sl(tracksLock);
         for (auto& track : tracks)
@@ -5289,6 +5562,8 @@ void AudioEngine::resetAllTracksToCleanState()
     {
         masterLimiter.reset();
         liveMixRoomReverb.reset();
+        liveMixRoomReverbDirty = false;
+        collectRetiredLiveFxChains();
     }
 }
 
@@ -5497,6 +5772,8 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
                 engine.tonalBalanceEQ.reset();
                 engine.masterLimiter.reset();
                 engine.liveMixRoomReverb.reset();
+                engine.liveMixRoomReverbDirty = false;
+                engine.resetAllLiveFxDspStates();
 
                 {
                     const juce::ScopedLock sl(engine.tracksLock);
@@ -5620,14 +5897,86 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
         return false;
     }
 
-    // Add clean 1.0 s reverb / release tail so vocal reverb & synth releases never clip off abruptly
-    constexpr double kTailSeconds = 1.0;
+    // Snapshot and build fresh offline clones of active Live Mix FX chains at (renderSr, kBlockSize)
+    // so offline bounce has 100% parity with live playback and zero shared state with live callbacks.
+    constexpr int kBlockSize = 512;
+
+    auto cloneChainForOffline = [renderSr, kBlockSize](const AudioTrackEngine::TrackFxChainPtr& src) -> AudioTrackEngine::TrackFxChainPtr
+    {
+        if (!src || !src->hasActiveFx() || src->sourceJson.isEmpty())
+            return nullptr;
+        return AudioTrackEngine::buildPreparedFxChain(juce::JSON::parse(src->sourceJson), renderSr, kBlockSize);
+    };
+
+    AudioTrackEngine::TrackFxChainPtr offlineMasterFx = cloneChainForOffline(getBusFxChainSnapshot(kLiveFxBusMaster));
+    AudioTrackEngine::TrackFxChainPtr offlineDrumsFx;
+    AudioTrackEngine::TrackFxChainPtr offlineBassFx;
+    AudioTrackEngine::TrackFxChainPtr offlineMelodicFx;
+    std::vector<AudioTrackEngine::TrackFxChainPtr> offlineTrackFx;
+
+    bool hasAnyLiveFxTail = (offlineMasterFx != nullptr && offlineMasterFx->hasAnyTail);
+
+    if (!useMasterWav)
+    {
+        offlineDrumsFx   = cloneChainForOffline(getBusFxChainSnapshot(kLiveFxBusDrums));
+        offlineBassFx    = cloneChainForOffline(getBusFxChainSnapshot(kLiveFxBusBass));
+        offlineMelodicFx = cloneChainForOffline(getBusFxChainSnapshot(kLiveFxBusMelodic));
+
+        if ((offlineDrumsFx != nullptr && offlineDrumsFx->hasAnyTail)
+            || (offlineBassFx != nullptr && offlineBassFx->hasAnyTail)
+            || (offlineMelodicFx != nullptr && offlineMelodicFx->hasAnyTail))
+        {
+            hasAnyLiveFxTail = true;
+        }
+
+        std::vector<juce::String> trackFxJsons;
+        {
+            const juce::ScopedLock sl(tracksLock);
+            trackFxJsons.resize(tracks.size());
+            for (size_t i = 0; i < tracks.size(); ++i)
+            {
+                if (tracks[i])
+                {
+                    if (auto tfx = tracks[i]->getFxChainSnapshot())
+                    {
+                        if (tfx->hasActiveFx() && tfx->sourceJson.isNotEmpty())
+                            trackFxJsons[i] = tfx->sourceJson;
+                    }
+                }
+            }
+        }
+
+        offlineTrackFx.resize(trackFxJsons.size());
+        for (size_t i = 0; i < trackFxJsons.size(); ++i)
+        {
+            if (trackFxJsons[i].isNotEmpty())
+            {
+                offlineTrackFx[i] = AudioTrackEngine::buildPreparedFxChain(
+                    juce::JSON::parse(trackFxJsons[i]), renderSr, kBlockSize);
+                if (offlineTrackFx[i] != nullptr && offlineTrackFx[i]->hasAnyTail)
+                    hasAnyLiveFxTail = true;
+            }
+        }
+    }
+
+    const bool offlineDrumsFxActive   = (offlineDrumsFx != nullptr && offlineDrumsFx->hasActiveFx());
+    const bool offlineBassFxActive    = (offlineBassFx != nullptr && offlineBassFx->hasActiveFx());
+    const bool offlineMelodicFxActive = (offlineMelodicFx != nullptr && offlineMelodicFx->hasActiveFx());
+    const bool offlineAnyBusFxActive  = offlineDrumsFxActive || offlineBassFxActive || offlineMelodicFxActive;
+    const bool offlineUserReverbActive = (offlineMasterFx != nullptr && offlineMasterFx->hasActiveReverb())
+                                      || (offlineDrumsFx != nullptr && offlineDrumsFx->hasActiveReverb())
+                                      || (offlineBassFx != nullptr && offlineBassFx->hasActiveReverb())
+                                      || (offlineMelodicFx != nullptr && offlineMelodicFx->hasActiveReverb());
+
+    // Add clean 1.0 s reverb/release tail (extended to 2.0 s when live reverb/delay/chorus tail FX are active)
+    const double kTailSeconds = hasAnyLiveFxTail ? 2.0 : 1.0;
     const int64_t totalRenderSamples = static_cast<int64_t>(std::ceil((wallContentDurationSec + kTailSeconds) * renderSr));
     if (totalRenderSamples <= 0)
         return false;
 
-    DBG("AudioEngine::renderToWavFile - Full mixdown " << wallContentDurationSec << "s (+1.0s tail) @ "
-        << renderSr << " Hz / " << clampedBits << "-bit to " << outputFile.getFullPathName());
+    DBG("AudioEngine::renderToWavFile - Full mixdown " << wallContentDurationSec << "s (+"
+        << kTailSeconds << "s tail) @ " << renderSr << " Hz / " << clampedBits
+        << "-bit to " << outputFile.getFullPathName());
 
     // Prepare output file & streaming WAV writer before touching DSP state
     outputFile.getParentDirectory().createDirectory();
@@ -5650,7 +5999,6 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
     outStream.release(); // writer now owns outStream
 
     // Prepare all live engine DSP modules cleanly for deterministic offline bounce at renderSr
-    constexpr int kBlockSize = 512;
     restorer.needsDspRestore = true;
 
     allTracksNotesOff(false);
@@ -5700,6 +6048,11 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
 
     juce::AudioBuffer<float> blockBuffer(2, kBlockSize);
     juce::AudioBuffer<float> midiScratch(2, kBlockSize);
+    juce::AudioBuffer<float> offlineTrackFxScratch(2, kBlockSize);
+    juce::AudioBuffer<float> offlineDrumsScratch(2, kBlockSize);
+    juce::AudioBuffer<float> offlineBassScratch(2, kBlockSize);
+    juce::AudioBuffer<float> offlineMelodicScratch(2, kBlockSize);
+    juce::MidiBuffer offlineFxMidi;
     LookaheadBrickwallLimiter bounceLimiter;
     bounceLimiter.prepare(renderSr, kBlockSize);
     juce::Reverb bounceRoomReverb;
@@ -5762,8 +6115,13 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
 
             {
                 const juce::ScopedLock sl(tracksLock);
-                for (auto& track : tracks)
+                if (offlineDrumsFxActive)   offlineDrumsScratch.clear(0, numSamples);
+                if (offlineBassFxActive)    offlineBassScratch.clear(0, numSamples);
+                if (offlineMelodicFxActive) offlineMelodicScratch.clear(0, numSamples);
+
+                for (size_t i = 0; i < tracks.size(); ++i)
                 {
+                    auto& track = tracks[i];
                     if (!track)
                         continue;
                     if (anyGlobalSolo && !track->isSoloed())
@@ -5771,12 +6129,87 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
                         track->discardPendingMidiAndSilence();
                         continue;
                     }
-                    track->renderNextBlock(blockBuffer, 0, numSamples);
+
+                    const AudioTrackEngine::TrackFxChainPtr& trackFx = (i < offlineTrackFx.size())
+                        ? offlineTrackFx[i]
+                        : AudioTrackEngine::TrackFxChainPtr{};
+                    const bool trackFxActive = (trackFx != nullptr && trackFx->hasActiveFx());
+
+                    if (!trackFxActive && !offlineAnyBusFxActive)
+                    {
+                        track->renderNextBlock(blockBuffer, 0, numSamples);
+                        continue;
+                    }
+
+                    if (track->isMuted())
+                    {
+                        track->discardPendingMidiAndSilence();
+                        continue;
+                    }
+
+                    juce::AudioBuffer<float>* targetBusScratch = nullptr;
+                    if (offlineAnyBusFxActive)
+                    {
+                        const int busIdx = track->getEffectiveBusGroupIndex();
+                        if (busIdx == kLiveFxBusDrums && offlineDrumsFxActive)
+                            targetBusScratch = &offlineDrumsScratch;
+                        else if (busIdx == kLiveFxBusBass && offlineBassFxActive)
+                            targetBusScratch = &offlineBassScratch;
+                        else if (busIdx == kLiveFxBusMelodic && offlineMelodicFxActive)
+                            targetBusScratch = &offlineMelodicScratch;
+                    }
+
+                    if (!trackFxActive)
+                    {
+                        if (targetBusScratch != nullptr)
+                            track->renderNextBlock(*targetBusScratch, 0, numSamples);
+                        else
+                            track->renderNextBlock(blockBuffer, 0, numSamples);
+                    }
+                    else if (numSamples > 0)
+                    {
+                        offlineTrackFxScratch.clear(0, numSamples);
+                        track->renderNextBlock(offlineTrackFxScratch, 0, numSamples);
+                        trackFx->processChunked(offlineTrackFxScratch, 0, numSamples, offlineFxMidi);
+
+                        if (targetBusScratch != nullptr)
+                        {
+                            targetBusScratch->addFrom(0, 0, offlineTrackFxScratch, 0, 0, numSamples);
+                            targetBusScratch->addFrom(1, 0, offlineTrackFxScratch, 1, 0, numSamples);
+                        }
+                        else
+                        {
+                            blockBuffer.addFrom(0, 0, offlineTrackFxScratch, 0, 0, numSamples);
+                            blockBuffer.addFrom(1, 0, offlineTrackFxScratch, 1, 0, numSamples);
+                        }
+                    }
+                }
+
+                if (offlineAnyBusFxActive && numSamples > 0)
+                {
+                    if (offlineDrumsFxActive)
+                    {
+                        offlineDrumsFx->processChunked(offlineDrumsScratch, 0, numSamples, offlineFxMidi);
+                        blockBuffer.addFrom(0, 0, offlineDrumsScratch, 0, 0, numSamples);
+                        blockBuffer.addFrom(1, 0, offlineDrumsScratch, 1, 0, numSamples);
+                    }
+                    if (offlineBassFxActive)
+                    {
+                        offlineBassFx->processChunked(offlineBassScratch, 0, numSamples, offlineFxMidi);
+                        blockBuffer.addFrom(0, 0, offlineBassScratch, 0, 0, numSamples);
+                        blockBuffer.addFrom(1, 0, offlineBassScratch, 1, 0, numSamples);
+                    }
+                    if (offlineMelodicFxActive)
+                    {
+                        offlineMelodicFx->processChunked(offlineMelodicScratch, 0, numSamples, offlineFxMidi);
+                        blockBuffer.addFrom(0, 0, offlineMelodicScratch, 0, 0, numSamples);
+                        blockBuffer.addFrom(1, 0, offlineMelodicScratch, 1, 0, numSamples);
+                    }
                 }
             }
 
-            // Apply the exact same subtle Live Mix MIDI room polish as real-time processAudioBlock
-            if (useMidi && numSamples > 0)
+            // Apply the exact same subtle Live Mix MIDI room polish guard as real-time processAudioBlock
+            if (useMidi && numSamples > 0 && !offlineUserReverbActive)
             {
                 bounceRoomReverb.processStereo(blockBuffer.getWritePointer(0),
                                                blockBuffer.getWritePointer(1),
@@ -5806,7 +6239,10 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
             audioTrackEngine.renderNextBlock(audioCtx, blockBuffer, 0, nullptr);
         }
 
-        // 3. Live Tonal Balance Control 3 6-band Parametric + Dynamic EQ
+        // 3. Master Bus Live FX -> Live Tonal Balance Control 3 6-band Parametric + Dynamic EQ
+        if (offlineMasterFx != nullptr && offlineMasterFx->hasActiveFx())
+            offlineMasterFx->processChunked(blockBuffer, 0, numSamples, offlineFxMidi);
+
         tonalBalanceEQ.processBlock(blockBuffer, 0, numSamples);
 
         // 4. Master Gain / Mute + 1.5 ms Lookahead Stereo-Linked Soft-Knee Brickwall Limiter
@@ -5975,6 +6411,11 @@ void AudioEngine::removeTrack(int index)
     const juce::ScopedLock sl(tracksLock);
     if (index >= 0 && index < (int)tracks.size())
     {
+        if (tracks[(size_t)index])
+        {
+            if (auto oldFx = tracks[(size_t)index]->swapFxChainSnapshot(nullptr))
+                retireLiveFxChain(std::move(oldFx));
+        }
         tracks.erase(tracks.begin() + index);
         for (int i = 0; i < kMaxFastTrackSlots; ++i)
         {
@@ -5982,6 +6423,349 @@ void AudioEngine::removeTrack(int index)
             fastTrackSlots[(size_t)i].store(slotPtr, std::memory_order_release);
         }
     }
+}
+
+//==============================================================================
+// Live Mix Per-MIDI-Track, Group Bus (drums/bass/melodic), and Master FX
+//==============================================================================
+
+int AudioEngine::parseLiveFxBusIndex(const juce::String& busName) noexcept
+{
+    const juce::String lower = busName.trim().toLowerCase();
+    if (lower == "drums")   return kLiveFxBusDrums;
+    if (lower == "bass")    return kLiveFxBusBass;
+    if (lower == "melodic") return kLiveFxBusMelodic;
+    if (lower == "master")  return kLiveFxBusMaster;
+    return -1;
+}
+
+int AudioEngine::parseTrackBusGroupIndex(const juce::String& busGroup) noexcept
+{
+    const juce::String lower = busGroup.trim().toLowerCase();
+    if (lower == "drums")   return kLiveFxBusDrums;
+    if (lower == "bass")    return kLiveFxBusBass;
+    if (lower == "melodic") return kLiveFxBusMelodic;
+    return -1;
+}
+
+juce::String AudioEngine::trackBusGroupIndexToString(int busIndex)
+{
+    switch (busIndex)
+    {
+        case kLiveFxBusDrums: return "drums";
+        case kLiveFxBusBass:  return "bass";
+        default:              return "melodic";
+    }
+}
+
+AudioEngine::Track* AudioEngine::getFastTrackPointer(int trackIndex) const
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+        return fastTrackSlots[(size_t)trackIndex].load(std::memory_order_acquire);
+
+    const juce::ScopedLock sl(tracksLock);
+    if (trackIndex >= 0 && trackIndex < (int)tracks.size())
+        return tracks[(size_t)trackIndex].get();
+    return nullptr;
+}
+
+AudioTrackEngine::TrackFxChainPtr AudioEngine::getBusFxChainSnapshot(int busIndex) const
+{
+    if (busIndex < 0 || busIndex >= kNumLiveFxBuses)
+        return nullptr;
+    const juce::SpinLock::ScopedLockType sl(busFxLocks[(size_t)busIndex]);
+    return busFxChains[(size_t)busIndex];
+}
+
+AudioTrackEngine::TrackFxChainPtr AudioEngine::swapBusFxChainSnapshot(int busIndex,
+                                                                      AudioTrackEngine::TrackFxChainPtr next)
+{
+    if (busIndex < 0 || busIndex >= kNumLiveFxBuses)
+        return nullptr;
+    const juce::SpinLock::ScopedLockType sl(busFxLocks[(size_t)busIndex]);
+    auto previous = std::move(busFxChains[(size_t)busIndex]);
+    busFxChains[(size_t)busIndex] = std::move(next);
+    return previous;
+}
+
+void AudioEngine::retireLiveFxChain(AudioTrackEngine::TrackFxChainPtr chain)
+{
+    if (!chain)
+        return;
+    const juce::SpinLock::ScopedLockType sl(retiredLiveFxChainsLock);
+    retiredLiveFxChains.push_back(std::move(chain));
+}
+
+void AudioEngine::resetAllLiveFxDspStates()
+{
+    for (int busIdx = 0; busIdx < kNumLiveFxBuses; ++busIdx)
+    {
+        if (auto fx = getBusFxChainSnapshot(busIdx))
+            fx->reset();
+    }
+
+    const juce::ScopedLock sl(tracksLock);
+    for (auto& track : tracks)
+    {
+        if (track)
+        {
+            if (auto fx = track->getFxChainSnapshot())
+                fx->reset();
+        }
+    }
+}
+
+juce::String AudioEngine::classifyTrackBusGroup(int trackIndex,
+                                                const juce::String& trackName,
+                                                const juce::String& instrumentId)
+{
+    if (trackIndex == 9)
+        return "drums";
+
+    const juce::String combined = (trackName + " " + instrumentId).toLowerCase();
+
+    const bool isClearlyKit = combined.contains("drum")
+                           || combined.contains("kit")
+                           || combined.contains("perc")
+                           || combined.contains("hat")
+                           || combined.contains("snare")
+                           || combined.contains("kick");
+
+    const bool isBass = combined.contains("bass")
+                     || combined.contains("sub_bass")
+                     || combined.contains("808_sub")
+                     || combined.contains("moog_sub")
+                     || combined.contains("upright");
+
+    const bool isDrumToken = isClearlyKit
+                          || combined.contains("gm_808")
+                          || combined.contains("gm_acoustic");
+
+    if (isDrumToken && (!isBass || isClearlyKit))
+        return "drums";
+
+    if (isBass)
+        return "bass";
+
+    return "melodic";
+}
+
+void AudioEngine::setTrackBusGroup(int trackIndex, const juce::String& busGroup)
+{
+    Track* track = getFastTrackPointer(trackIndex);
+    if (track == nullptr)
+        return;
+
+    const juce::String lower = busGroup.trim().toLowerCase();
+    if (lower.isEmpty() || lower == "auto")
+    {
+        track->setExplicitBusGroup(-1);
+        return;
+    }
+
+    const int idx = parseTrackBusGroupIndex(lower);
+    if (idx >= 0)
+        track->setExplicitBusGroup(idx);
+}
+
+juce::String AudioEngine::getTrackBusGroup(int trackIndex) const
+{
+    Track* track = getFastTrackPointer(trackIndex);
+    if (track == nullptr)
+        return "melodic";
+    return trackBusGroupIndexToString(track->getEffectiveBusGroupIndex());
+}
+
+bool AudioEngine::setMidiTrackFXChain(int trackIndex, const juce::var& chainJson)
+{
+    Track* track = getFastTrackPointer(trackIndex);
+    if (track == nullptr)
+        return false;
+
+    const auto* arr = chainJson.getArray();
+    const bool isEmptyRequest = (arr == nullptr || arr->isEmpty());
+    auto curChain = track->getFxChainSnapshot();
+
+    if (isEmptyRequest)
+    {
+        if (!curChain)
+            return true;
+        if (auto oldChain = track->swapFxChainSnapshot(nullptr))
+            retireLiveFxChain(std::move(oldChain));
+        return true;
+    }
+
+    const double sr = preparedFxSampleRate.load(std::memory_order_acquire);
+    const int bs = preparedFxBlockSize.load(std::memory_order_acquire);
+    const juce::String normalizedJson = juce::JSON::toString(chainJson, true);
+    if (curChain
+        && curChain->sourceJson == normalizedJson
+        && std::abs(curChain->preparedSampleRate - sr) < 0.5
+        && curChain->preparedBlockSize >= bs)
+    {
+        return true;
+    }
+
+    auto nextChain = AudioTrackEngine::buildPreparedFxChain(chainJson, sr, bs);
+    if (auto oldChain = track->swapFxChainSnapshot(std::move(nextChain)))
+        retireLiveFxChain(std::move(oldChain));
+    return true;
+}
+
+bool AudioEngine::setMidiTrackFXChainFromJsonString(int trackIndex, const juce::String& jsonText)
+{
+    Track* track = getFastTrackPointer(trackIndex);
+    if (track == nullptr)
+        return false;
+
+    if (jsonText.trim().isEmpty())
+    {
+        clearMidiTrackFXChain(trackIndex);
+        return true;
+    }
+    return setMidiTrackFXChain(trackIndex, juce::JSON::parse(jsonText));
+}
+
+void AudioEngine::clearMidiTrackFXChain(int trackIndex)
+{
+    if (Track* track = getFastTrackPointer(trackIndex))
+    {
+        if (auto oldChain = track->swapFxChainSnapshot(nullptr))
+            retireLiveFxChain(std::move(oldChain));
+    }
+}
+
+juce::String AudioEngine::getMidiTrackFXChainJson(int trackIndex) const
+{
+    if (Track* track = getFastTrackPointer(trackIndex))
+    {
+        if (auto fx = track->getFxChainSnapshot())
+            return fx->sourceJson;
+    }
+    return {};
+}
+
+bool AudioEngine::setBusFXChain(const juce::String& busName, const juce::var& chainJson)
+{
+    const int busIdx = parseLiveFxBusIndex(busName);
+    if (busIdx < 0)
+        return false;
+
+    const auto* arr = chainJson.getArray();
+    const bool isEmptyRequest = (arr == nullptr || arr->isEmpty());
+    auto curChain = getBusFxChainSnapshot(busIdx);
+
+    if (isEmptyRequest)
+    {
+        if (!curChain)
+            return true;
+        if (auto oldChain = swapBusFxChainSnapshot(busIdx, nullptr))
+            retireLiveFxChain(std::move(oldChain));
+        return true;
+    }
+
+    const double sr = preparedFxSampleRate.load(std::memory_order_acquire);
+    const int bs = preparedFxBlockSize.load(std::memory_order_acquire);
+    const juce::String normalizedJson = juce::JSON::toString(chainJson, true);
+    if (curChain
+        && curChain->sourceJson == normalizedJson
+        && std::abs(curChain->preparedSampleRate - sr) < 0.5
+        && curChain->preparedBlockSize >= bs)
+    {
+        return true;
+    }
+
+    auto nextChain = AudioTrackEngine::buildPreparedFxChain(chainJson, sr, bs);
+    if (auto oldChain = swapBusFxChainSnapshot(busIdx, std::move(nextChain)))
+        retireLiveFxChain(std::move(oldChain));
+    return true;
+}
+
+bool AudioEngine::setBusFXChainFromJsonString(const juce::String& busName, const juce::String& jsonText)
+{
+    const int busIdx = parseLiveFxBusIndex(busName);
+    if (busIdx < 0)
+        return false;
+
+    if (jsonText.trim().isEmpty())
+    {
+        clearBusFXChain(busName);
+        return true;
+    }
+    return setBusFXChain(busName, juce::JSON::parse(jsonText));
+}
+
+void AudioEngine::clearBusFXChain(const juce::String& busName)
+{
+    const int busIdx = parseLiveFxBusIndex(busName);
+    if (busIdx < 0)
+        return;
+
+    if (auto oldChain = swapBusFxChainSnapshot(busIdx, nullptr))
+        retireLiveFxChain(std::move(oldChain));
+}
+
+void AudioEngine::clearAllLiveFxChains()
+{
+    for (int busIdx = 0; busIdx < kNumLiveFxBuses; ++busIdx)
+    {
+        if (auto oldChain = swapBusFxChainSnapshot(busIdx, nullptr))
+            retireLiveFxChain(std::move(oldChain));
+    }
+
+    const juce::ScopedLock sl(tracksLock);
+    for (auto& track : tracks)
+    {
+        if (track)
+        {
+            if (auto oldChain = track->swapFxChainSnapshot(nullptr))
+                retireLiveFxChain(std::move(oldChain));
+        }
+    }
+}
+
+juce::String AudioEngine::getBusFXChainJson(const juce::String& busName) const
+{
+    const int busIdx = parseLiveFxBusIndex(busName);
+    if (busIdx < 0)
+        return {};
+
+    if (auto fx = getBusFxChainSnapshot(busIdx))
+        return fx->sourceJson;
+    return {};
+}
+
+int AudioEngine::collectRetiredLiveFxChains()
+{
+    std::vector<AudioTrackEngine::TrackFxChainPtr> readyToFree;
+    {
+        const juce::SpinLock::ScopedLockType sl(retiredLiveFxChainsLock);
+        if (!retiredLiveFxChains.empty())
+        {
+            std::vector<AudioTrackEngine::TrackFxChainPtr> stillInUse;
+            stillInUse.reserve(retiredLiveFxChains.size());
+            for (auto& chain : retiredLiveFxChains)
+            {
+                if (!chain)
+                    continue;
+                if (chain.use_count() <= 1)
+                    readyToFree.push_back(std::move(chain));
+                else
+                    stillInUse.push_back(std::move(chain));
+            }
+            retiredLiveFxChains = std::move(stillInUse);
+        }
+    }
+
+    const int freedCount = static_cast<int>(readyToFree.size());
+    readyToFree.clear(); // Free retired DSP processor chains outside all locks on message/UI thread
+    return freedCount;
+}
+
+size_t AudioEngine::getRetiredLiveFxChainCount() const
+{
+    const juce::SpinLock::ScopedLockType sl(retiredLiveFxChainsLock);
+    return retiredLiveFxChains.size();
 }
 
 AudioEngine::Track* AudioEngine::getTrack(int index)

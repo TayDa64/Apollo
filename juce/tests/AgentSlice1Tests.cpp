@@ -37,6 +37,7 @@
 #include "UI/Agent/AgentSettingsDialog.h"
 #include "UI/Browser/StudioBrowserComponent.h"
 #include "UI/ExpansionBrowserPanel.h"
+#include "UI/FXChainPanel.cpp"
 #include "UI/GenreSelector.h"
 #include "UI/PromptPanel.h"
 #include "UI/TakeLaneComponent.h"
@@ -6801,6 +6802,208 @@ void testSlice12PlannerProviderAndNeuralStemUiWiring()
         EXPECT(captured.durationBars == 4);
     }
 }
+
+void testSlice13FxChainPanelLiveBadgeAndPersistence()
+{
+    std::cout << "[TEST] Slice 13 FXChainPanel Live Badge, Listeners & ProjectState Persistence..." << std::endl;
+
+    struct CountingFxListener : public FXChainPanel::Listener
+    {
+        int count = 0;
+        void fxChainChanged(FXChainPanel*) override { ++count; }
+    };
+
+    auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                       .getChildFile("apollo_s13_fx_ui_" + juce::Uuid().toString().substring(0, 8));
+    tempDir.createDirectory();
+    const juce::File savedMmg = tempDir.getChildFile("Slice13_FX.mmg");
+    const juce::File cleanMmg = tempDir.getChildFile("Slice13_Clean.mmg");
+
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.addMidiTrack("Synth Lead", "analog:classic_saw_lead");
+        ps.addMidiTrack("Sub Bass", "analog:moog_sub_bass");
+
+        FXChainPanel panel;
+        panel.setBounds(0, 0, 960, 480);
+        CountingFxListener listener;
+        panel.addListener(&listener);
+
+        // Attaching ProjectState calls loadFromProjectState() -> must NOT fire fxChainChanged
+        panel.setProjectState(&ps);
+        EXPECT(listener.count == 0);
+        EXPECT(panel.getActiveTargetKey() == "master");
+        EXPECT(panel.getActiveFxCount() == 0);
+        EXPECT(panel.hasEnabledFxForTarget("master") == false);
+        EXPECT(panel.isLiveBadgeVisible() == false);
+
+        // 1. setChainForBus("master") -> enabled FX shows LIVE badge & notifies once
+        FXUnit eqUnit;
+        eqUnit.id = "s13_ui_eq";
+        eqUnit.type = "eq";
+        eqUnit.displayName = "EQ";
+        eqUnit.enabled = true;
+        eqUnit.parameters["high_gain"] = -12.0f;
+
+        juce::Array<FXUnit> masterChain;
+        masterChain.add(eqUnit);
+        panel.setChainForBus("master", masterChain, true);
+
+        EXPECT(listener.count == 1);
+        EXPECT(panel.hasEnabledFxForTarget("master") == true);
+        EXPECT(panel.getActiveFxCount() == 1);
+        EXPECT(panel.isLiveBadgeVisible() == true);
+
+        const juce::var masterVar = panel.getChainVarForBus("master");
+        EXPECT(masterVar.isArray() && masterVar.getArray()->size() == 1);
+        if (auto* arr = masterVar.getArray(); arr != nullptr && arr->size() == 1)
+        {
+            EXPECT((*arr)[0].getProperty("type", "").toString() == "eq");
+            const juce::var en = (*arr)[0].getProperty("enabled", juce::var());
+            EXPECT(en.isBool() && (bool)en == true);
+        }
+
+        // 2. setChainForTrack(0) -> per-MIDI-track persistence & active count
+        FXUnit revUnit;
+        revUnit.id = "s13_ui_rev";
+        revUnit.type = "reverb";
+        revUnit.displayName = "Reverb";
+        revUnit.enabled = true;
+        revUnit.parameters["mix"] = 0.55f;
+        revUnit.parameters["room_size"] = 0.75f;
+
+        juce::Array<FXUnit> track0Chain;
+        track0Chain.add(revUnit);
+        panel.setChainForTrack(0, track0Chain, true);
+
+        EXPECT(listener.count == 2);
+        EXPECT(panel.hasEnabledFxForTarget("track_0") == true);
+        EXPECT(panel.getActiveFxCount() == 2);
+
+        const juce::var track0Var = panel.getChainVarForTrack(0);
+        EXPECT(track0Var.isArray() && track0Var.getArray()->size() == 1);
+        if (auto* arr = track0Var.getArray(); arr != nullptr && arr->size() == 1)
+        {
+            EXPECT((*arr)[0].getProperty("type", "").toString() == "reverb");
+            const juce::var en = (*arr)[0].getProperty("enabled", juce::var());
+            EXPECT(en.isBool() && (bool)en == true);
+        }
+
+        // 3. Bypass active target ("master") -> LIVE badge hides, track_0 stays active
+        EXPECT(panel.setUnitEnabledForTarget("master", 0, false, true));
+        EXPECT(listener.count == 3);
+        EXPECT(panel.hasEnabledFxForTarget("master") == false);
+        EXPECT(panel.getActiveFxCount() == 1);
+        EXPECT(panel.isLiveBadgeVisible() == false);
+
+        // 4. resetToDefault() fires listener EXACTLY ONCE (no double-fire)
+        const int beforeReset = listener.count;
+        panel.resetToDefault();
+        EXPECT(listener.count == beforeReset + 1);
+        EXPECT(panel.hasEnabledFxForTarget("master") == false);
+        EXPECT(panel.isLiveBadgeVisible() == false);
+        const juce::var emptyMasterVar = panel.getChainVarForBus("master");
+        EXPECT(emptyMasterVar.isArray() && emptyMasterVar.getArray()->isEmpty());
+
+        // 5. loadFromProjectState() must NOT fire listener
+        const int beforeLoad = listener.count;
+        panel.loadFromProjectState();
+        EXPECT(listener.count == beforeLoad);
+
+        // 6. Persist mixed enabled/bypassed master + track_0 chains to .mmg
+        FXUnit bypassedLimiter;
+        bypassedLimiter.id = "s13_ui_lim";
+        bypassedLimiter.type = "limiter";
+        bypassedLimiter.displayName = "Limiter";
+        bypassedLimiter.enabled = false;
+        bypassedLimiter.parameters["ceiling"] = -1.0f;
+
+        juce::Array<FXUnit> mixedMaster;
+        mixedMaster.add(eqUnit);
+        mixedMaster.add(bypassedLimiter);
+        panel.setChainForBus("master", mixedMaster, true);
+        EXPECT(panel.isLiveBadgeVisible() == true);
+        EXPECT(panel.getActiveFxCount() == 2);
+
+        EXPECT(appState.saveProjectAs(savedMmg));
+        EXPECT(savedMmg.existsAsFile());
+        panel.removeListener(&listener);
+    }
+
+    // Reload .mmg into a fresh AppState + FXChainPanel and verify JSON booleans & clean clear
+    {
+        AppState reloaded;
+        EXPECT(reloaded.loadProject(savedMmg));
+        auto& rps = reloaded.getProjectState();
+
+        const juce::var masterParsed = juce::JSON::parse(rps.getBusFXChainJson("master"));
+        EXPECT(masterParsed.isArray() && masterParsed.getArray()->size() == 2);
+        if (auto* arr = masterParsed.getArray(); arr != nullptr && arr->size() == 2)
+        {
+            const juce::var en0 = (*arr)[0].getProperty("enabled", juce::var());
+            const juce::var en1 = (*arr)[1].getProperty("enabled", juce::var());
+            EXPECT(en0.isBool() && (bool)en0 == true);
+            EXPECT(en1.isBool() && (bool)en1 == false);
+        }
+
+        const juce::var track0Parsed = juce::JSON::parse(rps.getTrackFXChainJson(0));
+        EXPECT(track0Parsed.isArray() && track0Parsed.getArray()->size() == 1);
+        if (auto* arr = track0Parsed.getArray(); arr != nullptr && arr->size() == 1)
+        {
+            const juce::var en0 = (*arr)[0].getProperty("enabled", juce::var());
+            EXPECT(en0.isBool() && (bool)en0 == true);
+        }
+
+        FXChainPanel panel2;
+        panel2.setBounds(0, 0, 960, 480);
+        CountingFxListener listener2;
+        panel2.addListener(&listener2);
+        panel2.setProjectState(&rps);
+        EXPECT(listener2.count == 0);
+        EXPECT(panel2.getActiveFxCount() == 2);
+        EXPECT(panel2.hasEnabledFxForTarget("master") == true);
+        EXPECT(panel2.hasEnabledFxForTarget("track_0") == true);
+        EXPECT(panel2.isLiveBadgeVisible() == true);
+
+        // Clear all chains -> zero active FX, LIVE badge off, zero leftover FX_BUS nodes!
+        panel2.clearAllChains(true);
+        EXPECT(listener2.count == 1);
+        EXPECT(panel2.getActiveFxCount() == 0);
+        EXPECT(panel2.isLiveBadgeVisible() == false);
+
+        auto fxChainsNode = rps.getState().getChildWithName(Project::IDs::FX_CHAINS);
+        int leftoverBusNodes = 0;
+        if (fxChainsNode.isValid())
+        {
+            for (int i = 0; i < fxChainsNode.getNumChildren(); ++i)
+                if (fxChainsNode.getChild(i).hasType(Project::IDs::FX_BUS))
+                    ++leftoverBusNodes;
+        }
+        EXPECT(leftoverBusNodes == 0);
+
+        EXPECT(reloaded.saveProjectAs(cleanMmg));
+        panel2.removeListener(&listener2);
+    }
+
+    // Reload clean .mmg -> confirm zero leftover FX_BUS nodes after XML round-trip
+    {
+        AppState cleanReloaded;
+        EXPECT(cleanReloaded.loadProject(cleanMmg));
+        auto fxChainsNode = cleanReloaded.getProjectState().getState().getChildWithName(Project::IDs::FX_CHAINS);
+        int leftoverBusNodes = 0;
+        if (fxChainsNode.isValid())
+        {
+            for (int i = 0; i < fxChainsNode.getNumChildren(); ++i)
+                if (fxChainsNode.getChild(i).hasType(Project::IDs::FX_BUS))
+                    ++leftoverBusNodes;
+        }
+        EXPECT(leftoverBusNodes == 0);
+    }
+
+    tempDir.deleteRecursively();
+}
 } // namespace
 
 int main()
@@ -6873,6 +7076,8 @@ int main()
     testSlice111VisualizationPanelPopOutDockAndScopeWiring();
     resetStore();
     testSlice12PlannerProviderAndNeuralStemUiWiring();
+    resetStore();
+    testSlice13FxChainPanelLiveBadgeAndPersistence();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

@@ -19,6 +19,7 @@
 #include "Processors/SaturationProcessor.h"
 #include "Processors/LimiterProcessor.h"
 #include "Processors/GainProcessor.h"
+#include "Processors/PanProcessor.h"
 #include "Processors/MSProcessor.h"
 
 #include <juce_dsp/juce_dsp.h>
@@ -486,6 +487,29 @@ AudioTrackEngine::TrackFxChainPtr AudioTrackEngine::TrackNode::swapFxChainSnapsh
 // TrackFxChain (Real-Time Audio-Thread Runner)
 //==============================================================================
 
+bool AudioTrackEngine::TrackFxChain::hasActiveFx() const noexcept
+{
+    for (const auto& slot : slots)
+    {
+        if (slot.enabled && slot.processor != nullptr)
+            return true;
+    }
+    return false;
+}
+
+bool AudioTrackEngine::TrackFxChain::hasActiveReverb() const noexcept
+{
+    for (const auto& slot : slots)
+    {
+        if (slot.enabled && slot.processor != nullptr
+            && (slot.type == "reverb" || slot.type == "rev"))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void AudioTrackEngine::TrackFxChain::process(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     const int numSamples = buffer.getNumSamples();
@@ -504,6 +528,36 @@ void AudioTrackEngine::TrackFxChain::process(juce::AudioBuffer<float>& buffer, j
 
         if (std::abs(slot.postGainLinear - 1.0f) > 1e-5f)
             buffer.applyGain(0, numSamples, slot.postGainLinear);
+    }
+}
+
+void AudioTrackEngine::TrackFxChain::processChunked(juce::AudioBuffer<float>& buffer,
+                                                    int startSample,
+                                                    int numSamples,
+                                                    juce::MidiBuffer& scratchMidi)
+{
+    if (numSamples <= 0 || startSample < 0 || buffer.getNumChannels() <= 0
+        || startSample >= buffer.getNumSamples() || !hasActiveFx())
+    {
+        return;
+    }
+
+    const int availSamples = juce::jmin(numSamples, buffer.getNumSamples() - startSample);
+    if (availSamples <= 0)
+        return;
+
+    const int viewCh = juce::jmin(2, buffer.getNumChannels());
+    const int maxChunk = juce::jmax(1, preparedBlockSize);
+    float* baseCh0 = buffer.getWritePointer(0, startSample);
+    float* baseCh1 = (viewCh >= 2) ? buffer.getWritePointer(1, startSample) : nullptr;
+
+    for (int offset = 0; offset < availSamples; offset += maxChunk)
+    {
+        const int chunkLen = juce::jmin(maxChunk, availSamples - offset);
+        float* fxChPtrs[2] = { baseCh0 + offset, (baseCh1 != nullptr) ? (baseCh1 + offset) : nullptr };
+        juce::AudioBuffer<float> fxView(fxChPtrs, viewCh, chunkLen);
+        scratchMidi.clear();
+        process(fxView, scratchMidi);
     }
 }
 
@@ -1080,7 +1134,17 @@ AudioTrackEngine::TrackFxChainPtr AudioTrackEngine::buildPreparedFxChain(const j
             gain->reset(); // Apply immediately without startup ramp lag
             slot.processor = std::move(gain);
         }
-        else if (rawType == "ms" || rawType == "midside" || rawType == "stereowidth" || rawType == "width")
+        else if (rawType == "pan")
+        {
+            auto panProc = std::make_unique<Audio::PanProcessor>();
+            panProc->setPlayConfigDetails(2, 2, sr, bs);
+            panProc->prepareToPlay(sr, bs);
+            panProc->setPan(getParam("pan", 0.0f));
+            panProc->reset(); // Apply immediately without startup ramp lag
+            slot.processor = std::move(panProc);
+        }
+        else if (rawType == "ms" || rawType == "midside" || rawType == "mid_side"
+                 || rawType == "stereowidth" || rawType == "stereo_width" || rawType == "width")
         {
             auto ms = std::make_unique<Audio::MSProcessor>();
             ms->setPlayConfigDetails(2, 2, sr, bs);
@@ -2539,21 +2603,9 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
             const auto hpfMode = static_cast<AudioHpfMode>(track->hpfMode.load(std::memory_order_relaxed));
             track->hpf.processBlock(trackMixScratch, numSamples, sr, hpfMode);
 
-            if (fxChain && !fxChain->slots.empty())
+            if (fxChain && fxChain->hasActiveFx())
             {
-                // Chunk by preparedBlockSize so no DSP processor ever exceeds its prepared max block size
-                // (zero heap allocations on the audio thread via non-owning pointer views).
-                const int maxChunk = juce::jmax(1, fxChain->preparedBlockSize);
-                float* baseL = trackMixScratch.getWritePointer(0);
-                float* baseR = trackMixScratch.getWritePointer(1);
-                for (int offset = 0; offset < numSamples; offset += maxChunk)
-                {
-                    const int chunkLen = juce::jmin(maxChunk, numSamples - offset);
-                    float* fxChPtrs[2] = { baseL + offset, baseR + offset };
-                    juce::AudioBuffer<float> fxView(fxChPtrs, 2, chunkLen);
-                    emptyFxMidi.clear();
-                    fxChain->process(fxView, emptyFxMidi);
-                }
+                fxChain->processChunked(trackMixScratch, 0, numSamples, emptyFxMidi);
                 track->fxStateDirty = true;
             }
 

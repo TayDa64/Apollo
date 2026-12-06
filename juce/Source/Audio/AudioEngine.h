@@ -684,8 +684,27 @@ public:
                                  || lower.contains("voice") || lower.contains("sing")
                                  || lower.contains("lead"),
                                  std::memory_order_relaxed);
+            updateInferredBusGroup();
         }
         bool isVocalTrackHint() const { return vocalTrackHint.load(std::memory_order_relaxed); }
+
+        // Per-MIDI-track live FX insert chain snapshot (off-thread prepare, lock-free audio swap)
+        AudioTrackEngine::TrackFxChainPtr getFxChainSnapshot() const;
+        AudioTrackEngine::TrackFxChainPtr swapFxChainSnapshot(AudioTrackEngine::TrackFxChainPtr next);
+
+        // Lock-free bus group routing (0=drums, 1=bass, 2=melodic; -1 explicit = auto-inferred)
+        void setExplicitBusGroup(int busGroupIndex) noexcept
+        {
+            explicitBusGroup.store(busGroupIndex, std::memory_order_relaxed);
+        }
+        int getEffectiveBusGroupIndex() const noexcept
+        {
+            const int explicitIdx = explicitBusGroup.load(std::memory_order_relaxed);
+            return (explicitIdx >= 0 && explicitIdx <= 2)
+                ? explicitIdx
+                : inferredBusGroup.load(std::memory_order_relaxed);
+        }
+        void updateMetersFromBuffer(const juce::AudioBuffer<float>& buffer, int numSamples) noexcept;
 
         struct DefaultSynthState
         {
@@ -798,6 +817,12 @@ public:
         juce::AudioBuffer<float> renderTempBuffer;
         juce::MidiBuffer midiBuffer;
         mutable juce::CriticalSection trackLock;
+
+        mutable juce::SpinLock fxChainLock;
+        AudioTrackEngine::TrackFxChainPtr fxChainSnapshot;
+        std::atomic<int> explicitBusGroup { -1 };
+        std::atomic<int> inferredBusGroup { 2 };
+        void updateInferredBusGroup();
         
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Track)
     };
@@ -840,6 +865,37 @@ public:
     float getTrackPan(int trackIndex) const;
     bool isTrackSolo(int trackIndex) const;
     bool isTrackMute(int trackIndex) const;
+
+    //==========================================================================
+    // Live Mix Per-MIDI-Track, Group Bus (drums/bass/melodic), and Master FX
+    //==========================================================================
+
+    /** Replace the live FX insert chain for a MIDI track (0..15) from a JSON array var.
+        Prepares DSP processors off the audio thread and swaps atomically via SpinLock. */
+    bool setMidiTrackFXChain(int trackIndex, const juce::var& chainJson);
+    bool setMidiTrackFXChainFromJsonString(int trackIndex, const juce::String& jsonText);
+    void clearMidiTrackFXChain(int trackIndex);
+    juce::String getMidiTrackFXChainJson(int trackIndex) const;
+
+    /** Replace the live FX insert chain for a mix bus ("drums", "bass", "melodic", or "master"). */
+    bool setBusFXChain(const juce::String& busName, const juce::var& chainJson);
+    bool setBusFXChainFromJsonString(const juce::String& busName, const juce::String& jsonText);
+    void clearBusFXChain(const juce::String& busName);
+    void clearAllLiveFxChains();
+    juce::String getBusFXChainJson(const juce::String& busName) const;
+
+    /** Classify a MIDI track into its default group bus ("drums", "bass", or "melodic"). */
+    static juce::String classifyTrackBusGroup(int trackIndex,
+                                              const juce::String& trackName,
+                                              const juce::String& instrumentId);
+
+    /** Explicitly assign a MIDI track (0..15) to "drums", "bass", "melodic", or ""/"auto" to infer. */
+    void setTrackBusGroup(int trackIndex, const juce::String& busGroup);
+    juce::String getTrackBusGroup(int trackIndex) const;
+
+    /** Deferred GC for retired MIDI-track & bus FX chains (call on message/UI thread). */
+    int collectRetiredLiveFxChains();
+    size_t getRetiredLiveFxChainCount() const;
 
     /** Remap Apollo's non-GM Ethiopian instrument programs (110..113) to musical GM presets
         on melodic channels (bank != 128) when using standard FluidR3_GM.sf2. */
@@ -1135,7 +1191,38 @@ private:
     std::atomic<bool> masterMuted { false };
     LookaheadBrickwallLimiter masterLimiter;
     juce::Reverb liveMixRoomReverb;
+    bool liveMixRoomReverbDirty { false };
     std::atomic<bool> masterBusDspResetPending { false };
+
+    // Live Mix Per-MIDI-Track, Group Bus (drums/bass/melodic), and Master FX state
+    static constexpr int kLiveFxBusDrums   = 0;
+    static constexpr int kLiveFxBusBass    = 1;
+    static constexpr int kLiveFxBusMelodic = 2;
+    static constexpr int kLiveFxBusMaster  = 3;
+    static constexpr int kNumLiveFxBuses   = 4;
+
+    mutable std::array<juce::SpinLock, kNumLiveFxBuses> busFxLocks;
+    std::array<AudioTrackEngine::TrackFxChainPtr, kNumLiveFxBuses> busFxChains;
+    mutable juce::SpinLock retiredLiveFxChainsLock;
+    std::vector<AudioTrackEngine::TrackFxChainPtr> retiredLiveFxChains;
+    std::atomic<double> preparedFxSampleRate { 44100.0 };
+    std::atomic<int> preparedFxBlockSize { 512 };
+
+    // Pre-allocated zero-allocation stereo scratch buffers for live FX routing
+    juce::AudioBuffer<float> midiTrackFxScratch;
+    juce::AudioBuffer<float> drumsBusScratch;
+    juce::AudioBuffer<float> bassBusScratch;
+    juce::AudioBuffer<float> melodicBusScratch;
+    juce::MidiBuffer liveFxScratchMidi;
+
+    static int parseLiveFxBusIndex(const juce::String& busName) noexcept;
+    static int parseTrackBusGroupIndex(const juce::String& busGroup) noexcept;
+    static juce::String trackBusGroupIndexToString(int busIndex);
+    Track* getFastTrackPointer(int trackIndex) const;
+    AudioTrackEngine::TrackFxChainPtr getBusFxChainSnapshot(int busIndex) const;
+    AudioTrackEngine::TrackFxChainPtr swapBusFxChainSnapshot(int busIndex, AudioTrackEngine::TrackFxChainPtr next);
+    void retireLiveFxChain(AudioTrackEngine::TrackFxChainPtr chain);
+    void resetAllLiveFxDspStates();
 
     // Offline full-mixdown synchronization (prevents live audio callback races during bounce)
     std::atomic<bool> offlineRendering { false };

@@ -2176,6 +2176,7 @@ void MainComponent::syncTrackAudioFromProjectState()
     }
 
     hydrateAudioTracksFromProjectState(false);
+    syncAllLiveFxChainsToEngine();
 }
 
 int MainComponent::resolveAudioTrackIndexForProjectTrack(int projectTrackIndex) const
@@ -6674,7 +6675,7 @@ void MainComponent::agentApplyDawActionsRequested(const std::vector<DawActionSpe
     {
         if (fxChainPanel)
             fxChainPanel->loadFromProjectState();
-        syncAllAudioTrackFxChainsToEngine();
+        syncAllLiveFxChainsToEngine();
         if (oscBridge && serverConnected)
             oscBridge->sendFXChain(appState.getProjectState().getAllFXChainsJSON());
     }
@@ -6754,7 +6755,7 @@ void MainComponent::agentUndoRequested()
 
     if (fxChainPanel)
         fxChainPanel->loadFromProjectState();
-    syncAllAudioTrackFxChainsToEngine();
+    syncAllLiveFxChainsToEngine();
     if (oscBridge && serverConnected)
         oscBridge->sendFXChain(appState.getProjectState().getAllFXChainsJSON());
 
@@ -8005,31 +8006,9 @@ void MainComponent::fxChainChanged(FXChainPanel* panel)
     
     DBG("FX chain updated");
     
-    // Apply bus FX chains to real-time MixerGraph
-    auto& mixerGraph = audioEngine.getMixerGraph();
-    
-    juce::StringArray buses = { "master", "drums", "bass", "melodic" };
-    for (const auto& bus : buses)
-    {
-        auto chain = panel->getChainForBus(bus);
-        
-        // Convert to JSON var for MixerGraph
-        juce::Array<juce::var> chainArray;
-        for (const auto& fx : chain)
-        {
-            chainArray.add(fx.toJSON());
-        }
-        
-        mixerGraph.setFXChainForBus(bus, juce::var(chainArray));
-    }
+    syncAllLiveFxChainsToEngine();
 
-    // Forward per-track live FX insert chains to AudioTrackEngine (real-time vocal/audio FX)
-    syncAllAudioTrackFxChainsToEngine();
-
-    const bool hasAudioTracks = audioEngine.getAudioTrackEngine().getNumTracks() > 0;
-    currentStatus = hasAudioTracks
-        ? "Live Audio Track FX inserts updated (bus FX synced for backend render)"
-        : "FX chain updated for backend render parity; live Audio Track inserts active when Audio Tracks exist";
+    currentStatus = "Live Mix FX active (Master, Buses, MIDI & Audio Tracks synced in real time)";
     
     // Also send to Python backend for offline render parity
     if (oscBridge && oscBridge->isConnected())
@@ -9830,8 +9809,9 @@ void MainComponent::timerCallback()
         beginAudioRecordingNow();
     }
 
-    // 2. Collect retired AudioTrackEngine buffers safely on the message thread
+    // 2. Collect retired AudioTrackEngine buffers and Live FX chains safely on the message thread
     ate.collectRetiredAssets();
+    audioEngine.collectRetiredLiveFxChains();
 
     // Delayed OSC setup on first timer call
     if (!oscBridge)

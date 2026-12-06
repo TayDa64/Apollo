@@ -3355,59 +3355,126 @@ namespace Project
     // FX Chain Management
     void ProjectState::setFXChainForBus(const juce::String& busName, const juce::String& chainJSON)
     {
-        auto fxChainsNode = getFXChainsNode();
-        if (!fxChainsNode.isValid()) return;
-
-        // Avoid redundant undo transactions & ValueTree churn when the bus chain is unchanged
-        const juce::String normalizedIncoming = juce::JSON::toString(juce::JSON::parse(chainJSON), true);
-        const juce::String normalizedCurrent  = juce::JSON::toString(juce::JSON::parse(getFXChainForBus(busName)), true);
-        if (normalizedIncoming == normalizedCurrent)
+        const juce::String trimmedBus = busName.trim();
+        if (trimmedBus.isEmpty())
             return;
-        
-        // Find or create bus node
-        juce::ValueTree busNode;
-        for (auto child : fxChainsNode)
-        {
-            if (child.hasType(IDs::FX_BUS) && child.getProperty(IDs::bus).toString() == busName)
-            {
-                busNode = child;
-                break;
-            }
-        }
-        
-        undoManager.beginNewTransaction("Update FX Chain");
 
-        if (!busNode.isValid())
-        {
-            busNode = juce::ValueTree(IDs::FX_BUS);
-            busNode.setProperty(IDs::bus, busName, nullptr);
-            fxChainsNode.addChild(busNode, -1, &undoManager);
-        }
-        
-        // Clear existing FX units
-        busNode.removeAllChildren(&undoManager);
-        
-        // Parse JSON and add FX units
+        // Canonicalize incoming JSON array so comparisons and XML round-trips are deterministic
+        juce::Array<juce::var> canonicalIncoming;
         auto parsed = juce::JSON::parse(chainJSON);
         if (auto* chainArray = parsed.getArray())
         {
             for (const auto& fxVar : *chainArray)
             {
-                juce::ValueTree fxNode(IDs::FX_UNIT);
-                fxNode.setProperty(IDs::id, fxVar.getProperty("id", juce::Uuid().toString()), nullptr);
-                fxNode.setProperty(IDs::type, fxVar.getProperty("type", ""), nullptr);
-                fxNode.setProperty(IDs::displayName, fxVar.getProperty("display_name", ""), nullptr);
-                fxNode.setProperty(IDs::enabled, (bool)fxVar.getProperty("enabled", true), nullptr);
-                
-                // Store parameters as JSON string
-                if (auto* paramsObj = fxVar.getProperty("parameters", juce::var()).getDynamicObject())
+                auto* srcObj = fxVar.getDynamicObject();
+                if (srcObj == nullptr)
+                    continue;
+
+                auto* fxObj = new juce::DynamicObject();
+                juce::String unitId = srcObj->getProperty("id").toString();
+                if (unitId.isEmpty())
+                    unitId = juce::Uuid().toString();
+                const juce::String unitType = srcObj->getProperty("type").toString();
+                const juce::String displayNameStr = srcObj->hasProperty("display_name")
+                    ? srcObj->getProperty("display_name").toString()
+                    : srcObj->getProperty("displayName").toString();
+                const bool enabledFlag = srcObj->hasProperty("enabled")
+                    ? (bool)srcObj->getProperty("enabled")
+                    : true;
+
+                fxObj->setProperty("id", unitId);
+                fxObj->setProperty("type", unitType);
+                fxObj->setProperty("display_name", displayNameStr);
+                fxObj->setProperty("enabled", enabledFlag);
+
+                auto* paramsCopy = new juce::DynamicObject();
+                if (auto* paramsObj = srcObj->getProperty("parameters").getDynamicObject())
                 {
-                    fxNode.setProperty(IDs::parameters, juce::JSON::toString(juce::var(paramsObj)), nullptr);
+                    for (const auto& prop : paramsObj->getProperties())
+                        paramsCopy->setProperty(prop.name, prop.value);
                 }
-                
-                busNode.addChild(fxNode, -1, &undoManager);
+                fxObj->setProperty("parameters", juce::var(paramsCopy));
+                canonicalIncoming.add(juce::var(fxObj));
             }
         }
+
+        // Avoid redundant undo transactions & ValueTree churn when the bus chain is unchanged
+        const juce::String normalizedIncoming = juce::JSON::toString(juce::var(canonicalIncoming), true);
+        const juce::String normalizedCurrent  = juce::JSON::toString(juce::JSON::parse(getFXChainForBus(trimmedBus)), true);
+        if (normalizedIncoming == normalizedCurrent)
+            return;
+
+        auto fxChainsNode = getFXChainsNode();
+        if (!fxChainsNode.isValid())
+            return;
+
+        // Find existing bus node if present
+        juce::ValueTree busNode;
+        for (auto child : fxChainsNode)
+        {
+            if (child.hasType(IDs::FX_BUS) && child.getProperty(IDs::bus).toString() == trimmedBus)
+            {
+                busNode = child;
+                break;
+            }
+        }
+
+        // Clearing to an empty chain removes the FX_BUS node so clean projects stay 100% fixture-compatible
+        if (canonicalIncoming.isEmpty())
+        {
+            if (busNode.isValid())
+            {
+                undoManager.beginNewTransaction("Update FX Chain");
+                fxChainsNode.removeChild(busNode, &undoManager);
+            }
+            return;
+        }
+
+        undoManager.beginNewTransaction("Update FX Chain");
+
+        if (!busNode.isValid())
+        {
+            busNode = juce::ValueTree(IDs::FX_BUS);
+            busNode.setProperty(IDs::bus, trimmedBus, nullptr);
+            fxChainsNode.addChild(busNode, -1, &undoManager);
+        }
+
+        // Replace existing FX units
+        busNode.removeAllChildren(&undoManager);
+
+        for (const auto& fxVar : canonicalIncoming)
+        {
+            juce::ValueTree fxNode(IDs::FX_UNIT);
+            fxNode.setProperty(IDs::id, fxVar.getProperty("id", "").toString(), nullptr);
+            fxNode.setProperty(IDs::type, fxVar.getProperty("type", "").toString(), nullptr);
+            fxNode.setProperty(IDs::displayName, fxVar.getProperty("display_name", "").toString(), nullptr);
+            fxNode.setProperty(IDs::enabled, (bool)fxVar.getProperty("enabled", true), nullptr);
+
+            // Store parameters as compact single-line JSON string for lossless XML attribute round-trips
+            if (auto* paramsObj = fxVar.getProperty("parameters", juce::var()).getDynamicObject())
+                fxNode.setProperty(IDs::parameters, juce::JSON::toString(juce::var(paramsObj), true), nullptr);
+
+            busNode.addChild(fxNode, -1, &undoManager);
+        }
+    }
+
+    juce::String ProjectState::getBusFXChainJson(const juce::String& bus) const
+    {
+        return getFXChainForBus(bus);
+    }
+
+    juce::String ProjectState::getTrackFXChainJson(int projectTrackIndex) const
+    {
+        if (projectTrackIndex < 0)
+            return "[]";
+        return getFXChainForBus(getMidiTrackFxBusKey(projectTrackIndex));
+    }
+
+    void ProjectState::setTrackFXChainJson(int projectTrackIndex, const juce::String& chainJson)
+    {
+        if (projectTrackIndex < 0)
+            return;
+        setFXChainForBus(getMidiTrackFxBusKey(projectTrackIndex), chainJson);
     }
 
     juce::String ProjectState::getAudioTrackFXChain(int audioTrackId, int legacyTrackIndex) const
@@ -3426,13 +3493,17 @@ namespace Project
     
     juce::String ProjectState::getFXChainForBus(const juce::String& busName) const
     {
+        const juce::String trimmedBus = busName.trim();
+        if (trimmedBus.isEmpty())
+            return "[]";
+
         auto fxChainsNode = projectTree.getChildWithName(IDs::FX_CHAINS);
         if (!fxChainsNode.isValid()) return "[]";
         
         // Find bus node
         for (const auto& child : fxChainsNode)
         {
-            if (child.hasType(IDs::FX_BUS) && child.getProperty(IDs::bus).toString() == busName)
+            if (child.hasType(IDs::FX_BUS) && child.getProperty(IDs::bus).toString() == trimmedBus)
             {
                 juce::Array<juce::var> chainArray;
                 
@@ -3441,17 +3512,19 @@ namespace Project
                     if (fxNode.hasType(IDs::FX_UNIT))
                     {
                         auto* fxObj = new juce::DynamicObject();
-                        fxObj->setProperty("id", fxNode.getProperty(IDs::id));
-                        fxObj->setProperty("type", fxNode.getProperty(IDs::type));
-                        fxObj->setProperty("display_name", fxNode.getProperty(IDs::displayName));
-                        fxObj->setProperty("enabled", fxNode.getProperty(IDs::enabled));
+                        fxObj->setProperty("id", fxNode.getProperty(IDs::id).toString());
+                        fxObj->setProperty("type", fxNode.getProperty(IDs::type).toString());
+                        fxObj->setProperty("display_name", fxNode.getProperty(IDs::displayName).toString());
+                        // Explicitly coerce to bool so XML reload ("0"/"1") always serializes as JSON boolean
+                        fxObj->setProperty("enabled", (bool)fxNode.getProperty(IDs::enabled, true));
                         
-                        // Parse parameters back from JSON string
+                        // Parse parameters back from JSON string (always emit an object for schema consistency)
                         juce::String paramsStr = fxNode.getProperty(IDs::parameters).toString();
-                        if (paramsStr.isNotEmpty())
-                        {
-                            fxObj->setProperty("parameters", juce::JSON::parse(paramsStr));
-                        }
+                        juce::var parsedParams = paramsStr.isNotEmpty() ? juce::JSON::parse(paramsStr) : juce::var();
+                        if (parsedParams.getDynamicObject() != nullptr)
+                            fxObj->setProperty("parameters", parsedParams);
+                        else
+                            fxObj->setProperty("parameters", juce::var(new juce::DynamicObject()));
                         
                         chainArray.add(juce::var(fxObj));
                     }
@@ -3472,6 +3545,50 @@ namespace Project
         root->setProperty("drums", juce::JSON::parse(getFXChainForBus("drums")));
         root->setProperty("bass", juce::JSON::parse(getFXChainForBus("bass")));
         root->setProperty("melodic", juce::JSON::parse(getFXChainForBus("melodic")));
+
+        auto fxChainsNode = projectTree.getChildWithName(IDs::FX_CHAINS);
+        if (fxChainsNode.isValid())
+        {
+            auto* tracksObj = new juce::DynamicObject();
+            auto* audioTracksObj = new juce::DynamicObject();
+            bool hasTrackChains = false;
+            bool hasAudioTrackChains = false;
+
+            for (const auto& child : fxChainsNode)
+            {
+                if (!child.hasType(IDs::FX_BUS))
+                    continue;
+                const juce::String key = child.getProperty(IDs::bus).toString();
+                if (key.startsWith("audio_track_"))
+                {
+                    auto parsed = juce::JSON::parse(getFXChainForBus(key));
+                    if (auto* arr = parsed.getArray(); arr != nullptr && !arr->isEmpty())
+                    {
+                        audioTracksObj->setProperty(juce::Identifier(key.fromFirstOccurrenceOf("audio_track_", false, false)), parsed);
+                        hasAudioTrackChains = true;
+                    }
+                }
+                else if (key.startsWith("track_"))
+                {
+                    auto parsed = juce::JSON::parse(getFXChainForBus(key));
+                    if (auto* arr = parsed.getArray(); arr != nullptr && !arr->isEmpty())
+                    {
+                        tracksObj->setProperty(juce::Identifier(key.fromFirstOccurrenceOf("track_", false, false)), parsed);
+                        hasTrackChains = true;
+                    }
+                }
+            }
+
+            if (hasTrackChains)
+                root->setProperty("tracks", juce::var(tracksObj));
+            else
+                delete tracksObj;
+
+            if (hasAudioTrackChains)
+                root->setProperty("audio_tracks", juce::var(audioTracksObj));
+            else
+                delete audioTracksObj;
+        }
         
         return juce::JSON::toString(juce::var(root));
     }

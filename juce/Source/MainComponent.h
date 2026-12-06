@@ -427,6 +427,53 @@ private:
     void syncTrackAudioFromProjectState();
     void hydrateAudioTracksFromProjectState(bool clearExisting = true);
     void syncAllAudioTrackFxChainsToEngine();
+    void syncAllLiveFxChainsToEngine()
+    {
+        auto& ps = appState.getProjectState();
+        auto& mixerGraph = audioEngine.getMixerGraph();
+
+        static constexpr const char* kLiveFxBuses[] = { "master", "drums", "bass", "melodic" };
+        for (const char* busName : kLiveFxBuses)
+        {
+            const juce::String bus(busName);
+            const juce::var chainVar = (fxChainPanel != nullptr)
+                ? fxChainPanel->getChainVarForBus(bus)
+                : juce::JSON::parse(ps.getBusFXChainJson(bus));
+            audioEngine.setBusFXChain(bus, chainVar);
+            mixerGraph.setFXChainForBus(bus, chainVar);
+        }
+
+        bool syncedMidiSlots[16] = {};
+        if (auto mixerNode = ps.getMixerNode(); mixerNode.isValid())
+        {
+            for (int i = 0; i < mixerNode.getNumChildren(); ++i)
+            {
+                auto child = mixerNode.getChild(i);
+                if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
+                    continue;
+
+                const int projectIdx = (int)child.getProperty(Project::IDs::index, i);
+                const int midiEngineIdx = resolveAudioTrackIndexForProjectTrack(projectIdx);
+                if (midiEngineIdx < 0 || midiEngineIdx >= 16)
+                    continue;
+
+                syncedMidiSlots[midiEngineIdx] = true;
+                const juce::var chainVar = (fxChainPanel != nullptr)
+                    ? fxChainPanel->getChainVarForTrack(projectIdx)
+                    : juce::JSON::parse(ps.getTrackFXChainJson(projectIdx));
+                audioEngine.setMidiTrackFXChain(midiEngineIdx, chainVar);
+            }
+        }
+
+        for (int slot = 0; slot < 16; ++slot)
+        {
+            if (!syncedMidiSlots[slot])
+                audioEngine.clearMidiTrackFXChain(slot);
+        }
+
+        syncAllAudioTrackFxChainsToEngine();
+        audioEngine.collectRetiredLiveFxChains();
+    }
     void openFxChainForTrack(int projectTrackIndex);
     void toggleGlobalAudioRecord();
     void beginAudioRecordingNow();

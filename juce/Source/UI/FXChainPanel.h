@@ -16,6 +16,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <map>
+#include <memory>
 #include <vector>
 
 // Forward declaration
@@ -194,7 +195,7 @@ public:
     void insertFXUnit(const FXUnit& unit, int index);
     void removeFXUnit(int index);
     void removeFXUnitById(const juce::String& id);
-    void clearChain();
+    void clearChain(bool notify = true);
     void moveUnit(int fromIndex, int toIndex);
     bool updateUnitParameter(const juce::String& fxId, const juce::String& paramName, float value);
     void selectFirstUnit();
@@ -260,6 +261,7 @@ public:
     void resized() override;
     
     void setFXUnit(const FXUnit& unit);
+    void setUnitEnabled(bool enabled);
     void clearFXUnit();
     
     /** Listener for parameter changes */
@@ -363,6 +365,45 @@ public:
     juce::Array<FXUnit> getChainForAudioTrack(int audioTrackId) const;
     bool hasChainEntryForAudioTrack(int audioTrackId) const;
 
+    /** Get current FX chain for a bus or target key as a juce::var array of FXUnit::toJSON() objects. */
+    juce::var getChainVarForBus(const juce::String& bus) const;
+
+    /** Get current FX chain for a MIDI/Arrange track index ("track_<projectTrackIndex>") as a juce::var array. */
+    juce::var getChainVarForTrack(int projectTrackIndex) const;
+
+    /** True if the given target key ("master", "drums", "bass", "melodic", "track_<idx>", "audio_track_<id>") has >= 1 enabled FX unit. */
+    bool hasEnabledFxForTarget(const juce::String& targetKey) const;
+
+    /** Total number of enabled FX units across all buses and tracks. */
+    int getActiveFxCount() const;
+
+    /** Currently selected bus or track target key in the FX Chain panel. */
+    juce::String getActiveTargetKey() const { return activeTargetKey; }
+
+    /** True when the subtle teal LIVE indicator badge is currently visible for the active target. */
+    bool isLiveBadgeVisible() const;
+
+    /** Programmatically replace the FX chain for a bus or target key, persist to ProjectState, and notify listeners. */
+    void setChainForBus(const juce::String& bus, const juce::Array<FXUnit>& chain, bool notify = true);
+
+    /** Programmatically replace the FX chain for a MIDI/Arrange track ("track_<projectTrackIndex>"). */
+    void setChainForTrack(int projectTrackIndex, const juce::Array<FXUnit>& chain, bool notify = true);
+
+    /** Convenience helper for deterministic tests to set a target chain and fire real-time sync notifications. */
+    void setChainForTargetForTesting(const juce::String& targetKey, const juce::Array<FXUnit>& chain);
+
+    /** Programmatically append an FX unit to a bus or track target, persist, and notify listeners. */
+    void addUnitToTarget(const juce::String& targetKey, const FXUnit& unit, bool notify = true);
+
+    /** Programmatically toggle enabled/bypass on a unit within a target chain, persist, and notify listeners. */
+    bool setUnitEnabledForTarget(const juce::String& targetKey, int unitIndex, bool enabled, bool notify = true);
+
+    /** Programmatically update a parameter on a unit within a target chain, persist, and notify listeners. */
+    bool setUnitParameterForTarget(const juce::String& targetKey, int unitIndex, const juce::String& paramName, float value, bool notify = true);
+
+    /** Clear all bus and track FX chains, persist to ProjectState, and optionally notify listeners. */
+    void clearAllChains(bool notify = true);
+
     /** Refresh track list from ProjectState (also auto-updated via ValueTree::Listener) */
     void refreshTracksFromProjectState();
 
@@ -392,6 +433,7 @@ public:
     
 private:
     class TargetRowButton;
+    class LiveStatusBadge;
 
     // FXChainStrip::Listener
     void chainChanged(FXChainStrip* strip) override;
@@ -417,11 +459,15 @@ private:
     bool isTargetKeyValid(const juce::String& targetKey) const;
     void saveTargetToProjectState(const juce::String& targetKey);
     void syncActiveStripToStorage();
+    void updateLiveStatusBadge();
+    void notifyFxChainChanged();
+    static juce::var chainToVarArray(const juce::Array<FXUnit>& chain);
     juce::String displayTitleForTarget(const juce::String& targetKey) const;
     
     // Header
     juce::Label titleLabel;
     juce::Label activeTargetBadge;
+    std::unique_ptr<LiveStatusBadge> liveStatusBadge;
     juce::TextButton vocalChainButton { "Vocal Chain" };
     juce::ComboBox presetComboBox;
     juce::TextButton copyButton { "Copy" };
@@ -430,6 +476,7 @@ private:
     juce::TextButton popOutButton { "Pop Out" };
     bool poppedOut = false;
     bool pendingTrackRefresh = false;
+    bool suppressChangeNotifications = false;
     
     // Left Bus & Track selector sidebar
     juce::Viewport sidebarViewport;

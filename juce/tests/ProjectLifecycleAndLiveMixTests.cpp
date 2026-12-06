@@ -3281,6 +3281,412 @@ void testSlice12PlannerProviderAndNeuralStemLiveMixPersistence()
               << ", bar5To6Rms=" << bar5To6Rms
               << ", startBeats=16.0, recordedBpm=92.0, mmgRoundTrip=OK" << std::endl;
 }
+
+//==============================================================================
+// [TEST 21] Slice 13 Live Mix Per-Track, Group Bus & Master FX DSP/Lifecycle Gates
+//==============================================================================
+void testSlice13LiveMixPerTrackBusAndMasterFxParity()
+{
+    std::cout << "[TEST 21] Slice 13 Live Mix Per-Track, Group Bus & Master FX parity..." << std::endl;
+    ScopedTempDir tmp("apollo_slice13_live_fx");
+    constexpr double sr = 44100.0;
+    constexpr double bpm = 120.0;
+    constexpr int tpq = 480;
+
+    auto makeFxUnitVar = [](const juce::String& id,
+                            const juce::String& type,
+                            bool enabled,
+                            std::initializer_list<std::pair<const char*, double>> params) -> juce::var
+    {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty("id", id);
+        obj->setProperty("type", type);
+        obj->setProperty("display_name", type);
+        obj->setProperty("enabled", enabled);
+        auto* pObj = new juce::DynamicObject();
+        for (const auto& kv : params)
+            pObj->setProperty(juce::Identifier(kv.first), kv.second);
+        obj->setProperty("parameters", juce::var(pObj));
+        return juce::var(obj);
+    };
+
+    auto makeChainVar = [](std::initializer_list<juce::var> units) -> juce::var
+    {
+        juce::Array<juce::var> arr;
+        for (const auto& u : units)
+            arr.add(u);
+        return juce::var(arr);
+    };
+
+    auto buildMultiTrackSongMidi = [&](bool includeBassAndDrums) -> juce::MidiFile
+    {
+        juce::MidiFile mf;
+        mf.setTicksPerQuarterNote(tpq);
+
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(static_cast<int>(std::llround(60000000.0 / bpm))), 0.0);
+        tempoSeq.updateMatchedPairs();
+        mf.addTrack(tempoSeq);
+
+        // Track 0 (MIDI ch 1): Melodic bright saw lead (2 short chords, leaving clear tail after beat 3.0 = 1.5s)
+        {
+            juce::MidiMessageSequence seq;
+            const int chord[] = { 60, 64, 67, 72 };
+            for (int hit = 0; hit < 2; ++hit)
+            {
+                const double t0 = hit * 2.0 * tpq;
+                const double t1 = (hit * 2.0 + 1.0) * tpq;
+                for (int note : chord)
+                {
+                    seq.addEvent(juce::MidiMessage::noteOn(1, note, (juce::uint8)104), t0);
+                    seq.addEvent(juce::MidiMessage::noteOff(1, note), t1);
+                }
+            }
+            // Add end marker at beat 6.0 (3.0s) so dry tail window is consistent
+            seq.addEvent(juce::MidiMessage::endOfTrack(), 6.0 * tpq);
+            seq.updateMatchedPairs();
+            mf.addTrack(seq);
+        }
+
+        if (includeBassAndDrums)
+        {
+            // Track 1 (MIDI ch 2): Sub Bass C2 (36)
+            {
+                juce::MidiMessageSequence seq;
+                for (int hit = 0; hit < 2; ++hit)
+                {
+                    const double t0 = hit * 2.0 * tpq;
+                    const double t1 = (hit * 2.0 + 1.25) * tpq;
+                    seq.addEvent(juce::MidiMessage::noteOn(2, 36, (juce::uint8)112), t0);
+                    seq.addEvent(juce::MidiMessage::noteOff(2, 36), t1);
+                }
+                seq.addEvent(juce::MidiMessage::endOfTrack(), 6.0 * tpq);
+                seq.updateMatchedPairs();
+                mf.addTrack(seq);
+            }
+
+            // Track 9 (MIDI ch 10): Kick (36) + Snare (38)
+            {
+                juce::MidiMessageSequence seq;
+                seq.addEvent(juce::MidiMessage::noteOn(10, 36, (juce::uint8)110), 0.0);
+                seq.addEvent(juce::MidiMessage::noteOff(10, 36), 0.4 * tpq);
+                seq.addEvent(juce::MidiMessage::noteOn(10, 38, (juce::uint8)108), 1.0 * tpq);
+                seq.addEvent(juce::MidiMessage::noteOff(10, 38), 1.4 * tpq);
+                seq.addEvent(juce::MidiMessage::noteOn(10, 36, (juce::uint8)110), 2.0 * tpq);
+                seq.addEvent(juce::MidiMessage::noteOff(10, 36), 2.4 * tpq);
+                seq.addEvent(juce::MidiMessage::endOfTrack(), 6.0 * tpq);
+                seq.updateMatchedPairs();
+                mf.addTrack(seq);
+            }
+        }
+
+        return mf;
+    };
+
+    auto configureStandardThreeTrackEngine = [&](mmg::AudioEngine& engine, const juce::MidiFile& midi)
+    {
+        engine.prepareToPlay(512, sr);
+        engine.setNativeBpm(bpm);
+        engine.setPlaybackBpm(bpm);
+        engine.setPreferLiveTracksMix(true);
+        engine.loadMidiData(midi, false);
+
+        while (engine.getNumTracks() <= 9)
+            engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+
+        if (auto* t0 = engine.getTrack(0)) { t0->setName("Synth Lead"); t0->setVolume(0.8f); t0->setPan(0.0f); t0->setMute(false); t0->setSolo(false); }
+        if (auto* t1 = engine.getTrack(1)) { t1->setName("Sub Bass");   t1->setVolume(0.8f); t1->setPan(0.0f); t1->setMute(false); t1->setSolo(false); }
+        if (auto* t9 = engine.getTrack(9)) { t9->setName("Drums");      t9->setVolume(0.8f); t9->setPan(0.0f); t9->setMute(false); t9->setSolo(false); }
+
+        EXPECT(engine.loadTrackInstrument(0, "analog:classic_saw_lead", "Synth Lead"));
+        EXPECT(engine.loadTrackInstrument(1, "analog:moog_sub_bass", "Sub Bass"));
+        EXPECT(engine.loadTrackInstrument(9, "studio:gm_acoustic_drum_kit", "Drums"));
+    };
+
+    auto renderBuffer = [&](mmg::AudioEngine& engine, const juce::String& name) -> juce::AudioBuffer<float>
+    {
+        juce::File wav = tmp.dir.getChildFile(name + ".wav");
+        wav.deleteFile();
+        EXPECT(engine.renderToWavFile(wav, sr, 24));
+        EXPECT(wav.existsAsFile());
+        juce::AudioBuffer<float> buf;
+        double outSr = 0.0;
+        EXPECT(readWavFile(wav, buf, outSr));
+        EXPECT_NEAR(outSr, sr, 0.5);
+        EXPECT(PerceptualProbe::allFinite(buf));
+        return buf;
+    };
+
+    auto computeCommonRmsDeltaDb = [](const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b) -> double
+    {
+        const int n = juce::jmin(a.getNumSamples(), b.getNumSamples());
+        const double ra = PerceptualProbe::measureRms(a, 0, n);
+        const double rb = PerceptualProbe::measureRms(b, 0, n);
+        if (ra <= 1e-12 || rb <= 1e-12)
+            return 999.0;
+        return std::abs(20.0 * std::log10(rb / ra));
+    };
+
+    const auto songAMidi = buildMultiTrackSongMidi(true);
+
+    // -------------------------------------------------------------------------
+    // 1. Zero-FX Identity Gate (Empty & Bypassed chains bit-identical to dry)
+    // -------------------------------------------------------------------------
+    mmg::AudioEngine engine;
+    configureStandardThreeTrackEngine(engine, songAMidi);
+
+    const auto dryBaseline = renderBuffer(engine, "s13_dry_baseline");
+    const double dryBaselineRms = PerceptualProbe::measureRms(dryBaseline);
+    EXPECT(dryBaselineRms > 0.01);
+
+    engine.setMidiTrackFXChain(0, makeChainVar({}));
+    engine.setBusFXChain("melodic", makeChainVar({}));
+    engine.setBusFXChain("master", makeChainVar({}));
+    const auto emptyFxBuf = renderBuffer(engine, "s13_empty_fx");
+    const double emptyCorr = PerceptualProbe::measureCorrelation(dryBaseline, emptyFxBuf);
+    const double emptyDeltaDb = computeCommonRmsDeltaDb(dryBaseline, emptyFxBuf);
+    EXPECT(emptyCorr > 0.99999);
+    EXPECT(emptyDeltaDb < 0.001);
+
+    const auto bypassedChain = makeChainVar({
+        makeFxUnitVar("eq_byp", "eq", false, { { "high_gain", -18.0 }, { "low_gain", 6.0 } }),
+        makeFxUnitVar("rev_byp", "reverb", false, { { "mix", 0.65 }, { "room_size", 0.80 } })
+    });
+    engine.setMidiTrackFXChain(0, bypassedChain);
+    engine.setBusFXChain("melodic", bypassedChain);
+    engine.setBusFXChain("master", bypassedChain);
+    const auto bypassedFxBuf = renderBuffer(engine, "s13_bypassed_fx");
+    const double bypassedCorr = PerceptualProbe::measureCorrelation(dryBaseline, bypassedFxBuf);
+    const double bypassedDeltaDb = computeCommonRmsDeltaDb(dryBaseline, bypassedFxBuf);
+    EXPECT(bypassedCorr > 0.99999);
+    EXPECT(bypassedDeltaDb < 0.001);
+
+    engine.clearAllLiveFxChains();
+
+    // -------------------------------------------------------------------------
+    // 2. Per-MIDI-Track FX Isolation & Bypass Gate
+    // -------------------------------------------------------------------------
+    auto soloOnly = [&](int soloTrackIdx)
+    {
+        for (int idx : { 0, 1, 9 })
+            if (auto* tr = engine.getTrack(idx))
+                tr->setSolo(idx == soloTrackIdx);
+    };
+
+    soloOnly(0);
+    const auto track0Dry = renderBuffer(engine, "s13_t0_dry");
+    soloOnly(1);
+    const auto track1Dry = renderBuffer(engine, "s13_t1_dry");
+    soloOnly(-1);
+
+    const auto track0FxActive = makeChainVar({
+        makeFxUnitVar("t0_eq", "eq", true, { { "high_gain", -18.0 }, { "low_gain", 6.0 } }),
+        makeFxUnitVar("t0_rev", "reverb", true, { { "mix", 0.65 }, { "room_size", 0.80 } })
+    });
+    EXPECT(engine.setMidiTrackFXChain(0, track0FxActive));
+
+    // Simultaneous mix measurably changes
+    const auto simultaneousWet = renderBuffer(engine, "s13_simultaneous_t0_fx");
+    EXPECT(PerceptualProbe::measureCorrelation(dryBaseline, simultaneousWet) < 0.995);
+
+    // Track 0 soloed: spectral tilt (EQ) + reverb tail energy
+    soloOnly(0);
+    const auto track0Wet = renderBuffer(engine, "s13_t0_wet");
+    const int activeLen = static_cast<int>(0.45 * sr);
+    const double dryHighMinusLowDb = PerceptualProbe::measureBandRmsDb(track0Dry, sr, 4000.0, 12000.0, 0, activeLen)
+                                   - PerceptualProbe::measureBandRmsDb(track0Dry, sr, 80.0, 400.0, 0, activeLen);
+    const double wetHighMinusLowDb = PerceptualProbe::measureBandRmsDb(track0Wet, sr, 4000.0, 12000.0, 0, activeLen)
+                                   - PerceptualProbe::measureBandRmsDb(track0Wet, sr, 80.0, 400.0, 0, activeLen);
+    const double spectralTiltDropDb = dryHighMinusLowDb - wetHighMinusLowDb;
+    EXPECT(spectralTiltDropDb > 4.0);
+
+    // Reverb tail after last note release (beat 3.0 = 1.50s -> measure 2.00s..2.80s)
+    const int tailStart = static_cast<int>(2.00 * sr);
+    const int tailLen = static_cast<int>(0.80 * sr);
+    const double dryTailRms = PerceptualProbe::measureRms(track0Dry, tailStart, tailLen);
+    const double wetTailRms = PerceptualProbe::measureRms(track0Wet, tailStart, tailLen);
+    EXPECT(wetTailRms > dryTailRms * 3.0 + 0.001);
+
+    // Track 1 soloed while Track 0 FX is active: 100% untouched!
+    soloOnly(1);
+    const auto track1Isolated = renderBuffer(engine, "s13_t1_isolated");
+    const double t1IsoCorr = PerceptualProbe::measureCorrelation(track1Dry, track1Isolated);
+    const double t1IsoDeltaDb = computeCommonRmsDeltaDb(track1Dry, track1Isolated);
+    EXPECT(t1IsoCorr > 0.99999);
+    EXPECT(t1IsoDeltaDb < 0.001);
+
+    // Bypass Track 0 FX -> bit-identical dry restored!
+    const auto track0FxBypassed = makeChainVar({
+        makeFxUnitVar("t0_eq", "eq", false, { { "high_gain", -18.0 }, { "low_gain", 6.0 } }),
+        makeFxUnitVar("t0_rev", "reverb", false, { { "mix", 0.65 }, { "room_size", 0.80 } })
+    });
+    EXPECT(engine.setMidiTrackFXChain(0, track0FxBypassed));
+    soloOnly(0);
+    const auto track0Bypassed = renderBuffer(engine, "s13_t0_bypassed");
+    const double t0BypassCorr = PerceptualProbe::measureCorrelation(track0Dry, track0Bypassed);
+    const double t0BypassDeltaDb = computeCommonRmsDeltaDb(track0Dry, track0Bypassed);
+    EXPECT(t0BypassCorr > 0.99999);
+    EXPECT(t0BypassDeltaDb < 0.001);
+
+    soloOnly(-1);
+    engine.clearAllLiveFxChains();
+
+    // -------------------------------------------------------------------------
+    // 3. Group Bus (drums, bass, melodic) Routing & Isolation Gate
+    // -------------------------------------------------------------------------
+    EXPECT(mmg::AudioEngine::classifyTrackBusGroup(9, "Track 10", "") == "drums");
+    EXPECT(mmg::AudioEngine::classifyTrackBusGroup(0, "Drums", "studio:gm_acoustic_drum_kit") == "drums");
+    EXPECT(mmg::AudioEngine::classifyTrackBusGroup(1, "Sub Bass", "analog:moog_sub_bass") == "bass");
+    EXPECT(mmg::AudioEngine::classifyTrackBusGroup(2, "Synth Lead", "analog:classic_saw_lead") == "melodic");
+
+    EXPECT(engine.getTrackBusGroup(0) == "melodic");
+    EXPECT(engine.getTrackBusGroup(1) == "bass");
+    EXPECT(engine.getTrackBusGroup(9) == "drums");
+
+    soloOnly(9);
+    const auto drumsDry = renderBuffer(engine, "s13_drums_dry");
+    soloOnly(-1);
+
+    const auto bassCutChain = makeChainVar({
+        makeFxUnitVar("bass_eq", "eq", true, { { "low_gain", -18.0 } })
+    });
+    EXPECT(engine.setBusFXChain("bass", bassCutChain));
+
+    soloOnly(1);
+    const auto bassWithBusFx = renderBuffer(engine, "s13_bass_bus_fx");
+    const double bassDryRms = PerceptualProbe::measureRms(track1Dry, 0, static_cast<int>(1.5 * sr));
+    const double bassWetRms = PerceptualProbe::measureRms(bassWithBusFx, 0, static_cast<int>(1.5 * sr));
+    const double bassDropDb = (bassDryRms > 1e-9 && bassWetRms > 1e-9)
+        ? (20.0 * std::log10(bassDryRms / bassWetRms)) : 0.0;
+    EXPECT(bassDropDb > 4.0);
+
+    // Drums & Melodic soloed while "bass" bus FX is active: bit-identical!
+    soloOnly(9);
+    const auto drumsWithBassFx = renderBuffer(engine, "s13_drums_with_bass_fx");
+    EXPECT(PerceptualProbe::measureCorrelation(drumsDry, drumsWithBassFx) > 0.99999);
+    EXPECT(computeCommonRmsDeltaDb(drumsDry, drumsWithBassFx) < 0.001);
+
+    soloOnly(0);
+    const auto melodicWithBassFx = renderBuffer(engine, "s13_melodic_with_bass_fx");
+    EXPECT(PerceptualProbe::measureCorrelation(track0Dry, melodicWithBassFx) > 0.99999);
+    EXPECT(computeCommonRmsDeltaDb(track0Dry, melodicWithBassFx) < 0.001);
+
+    soloOnly(-1);
+    engine.clearAllLiveFxChains();
+
+    // -------------------------------------------------------------------------
+    // 4. Master Bus FX + .mmg Save -> Switch Song B (Clean-Slate Isolation) -> Reload Song A Parity Gate
+    // -------------------------------------------------------------------------
+    const juce::File songAMmg = tmp.dir.getChildFile("SongA_LiveFx.mmg");
+    const auto masterChainVar = makeChainVar({
+        makeFxUnitVar("m_eq", "eq", true, { { "high_gain", -12.0 } }),
+        makeFxUnitVar("m_lim", "limiter", false, { { "ceiling", -1.0 } })
+    });
+    const auto t0RevChainVar = makeChainVar({
+        makeFxUnitVar("t0_rev_persist", "reverb", true, { { "mix", 0.55 }, { "room_size", 0.75 } })
+    });
+
+    juce::AudioBuffer<float> songA1Buf;
+    {
+        AppState appA;
+        auto& psA = appA.getProjectState();
+        psA.newProject();
+        appA.setBPM((int)bpm);
+        psA.setPreferLiveMix(true);
+        psA.setFXChainForBus("master", juce::JSON::toString(masterChainVar, true));
+        psA.setTrackFXChainJson(0, juce::JSON::toString(t0RevChainVar, true));
+        EXPECT(appA.saveProjectAs(songAMmg));
+        EXPECT(songAMmg.existsAsFile());
+
+        EXPECT(engine.setBusFXChainFromJsonString("master", psA.getBusFXChainJson("master")));
+        EXPECT(engine.setMidiTrackFXChainFromJsonString(0, psA.getTrackFXChainJson(0)));
+        songA1Buf = renderBuffer(engine, "s13_songA_1");
+        EXPECT(PerceptualProbe::measureCorrelation(dryBaseline, songA1Buf) < 0.995);
+    }
+
+    // Switch to Song B: resetAllTracksToCleanState() -> ZERO FX leak!
+    engine.resetAllTracksToCleanState();
+    EXPECT(engine.getBusFXChainJson("master").isEmpty());
+    EXPECT(engine.getMidiTrackFXChainJson(0).isEmpty());
+
+    const auto songBMidi = buildMultiTrackSongMidi(false);
+    engine.setNativeBpm(bpm);
+    engine.setPlaybackBpm(bpm);
+    engine.setPreferLiveTracksMix(true);
+    engine.loadMidiData(songBMidi, false);
+    if (auto* t0 = engine.getTrack(0)) { t0->setName("Clean Lead"); t0->setVolume(0.8f); t0->setPan(0.0f); }
+    EXPECT(engine.loadTrackInstrument(0, "analog:classic_saw_lead", "Clean Lead"));
+    const auto songBAfterReset = renderBuffer(engine, "s13_songB_after_reset");
+
+    mmg::AudioEngine freshEngineB;
+    freshEngineB.prepareToPlay(512, sr);
+    freshEngineB.setNativeBpm(bpm);
+    freshEngineB.setPlaybackBpm(bpm);
+    freshEngineB.setPreferLiveTracksMix(true);
+    freshEngineB.loadMidiData(songBMidi, false);
+    while (freshEngineB.getNumTracks() <= 0)
+        freshEngineB.addTrack("Clean Lead");
+    if (auto* t0 = freshEngineB.getTrack(0)) { t0->setName("Clean Lead"); t0->setVolume(0.8f); t0->setPan(0.0f); }
+    EXPECT(freshEngineB.loadTrackInstrument(0, "analog:classic_saw_lead", "Clean Lead"));
+    const auto songBFresh = renderBuffer(freshEngineB, "s13_songB_fresh");
+
+    const double songBLeakCorr = PerceptualProbe::measureCorrelation(songBFresh, songBAfterReset);
+    const double songBLeakDeltaDb = computeCommonRmsDeltaDb(songBFresh, songBAfterReset);
+    EXPECT(songBLeakCorr > 0.99999);
+    EXPECT(songBLeakDeltaDb < 0.001);
+
+    // Reload Song A .mmg into a fresh AppState -> verify JSON booleans & parity render A2
+    AppState appAReloaded;
+    EXPECT(appAReloaded.loadProject(songAMmg));
+    auto& psReloaded = appAReloaded.getProjectState();
+
+    const juce::String reloadedMasterJson = psReloaded.getBusFXChainJson("master");
+    const juce::String reloadedTrack0Json = psReloaded.getTrackFXChainJson(0);
+    const juce::var masterParsed = juce::JSON::parse(reloadedMasterJson);
+    const juce::var track0Parsed = juce::JSON::parse(reloadedTrack0Json);
+    EXPECT(masterParsed.isArray() && masterParsed.getArray()->size() == 2);
+    if (auto* arr = masterParsed.getArray(); arr != nullptr && arr->size() == 2)
+    {
+        const juce::var en0 = (*arr)[0].getProperty("enabled", juce::var());
+        const juce::var en1 = (*arr)[1].getProperty("enabled", juce::var());
+        EXPECT(en0.isBool() && (bool)en0 == true);
+        EXPECT(en1.isBool() && (bool)en1 == false);
+        auto* p0 = (*arr)[0].getProperty("parameters", juce::var()).getDynamicObject();
+        EXPECT(p0 != nullptr);
+        if (p0 != nullptr)
+            EXPECT_NEAR((double)p0->getProperty("high_gain"), -12.0, 1e-4);
+    }
+    EXPECT(track0Parsed.isArray() && track0Parsed.getArray()->size() == 1);
+    if (auto* arr = track0Parsed.getArray(); arr != nullptr && arr->size() == 1)
+    {
+        const juce::var en0 = (*arr)[0].getProperty("enabled", juce::var());
+        EXPECT(en0.isBool() && (bool)en0 == true);
+        EXPECT((*arr)[0].getProperty("type", "").toString() == "reverb");
+    }
+
+    engine.resetAllTracksToCleanState();
+    configureStandardThreeTrackEngine(engine, songAMidi);
+    EXPECT(engine.setBusFXChainFromJsonString("master", reloadedMasterJson));
+    EXPECT(engine.setMidiTrackFXChainFromJsonString(0, reloadedTrack0Json));
+    const auto songA2Buf = renderBuffer(engine, "s13_songA_2");
+
+    const double reloadCorr = PerceptualProbe::measureCorrelation(songA1Buf, songA2Buf);
+    const double reloadDeltaDb = computeCommonRmsDeltaDb(songA1Buf, songA2Buf);
+    EXPECT(reloadCorr > 0.999);
+    EXPECT(reloadDeltaDb < 0.1);
+
+    engine.collectRetiredLiveFxChains();
+    EXPECT(engine.getRetiredLiveFxChainCount() == 0);
+
+    std::cout << "  [Slice 13] zeroFxCorr=" << bypassedCorr
+              << ", tiltDropDb=" << spectralTiltDropDb
+              << ", tailRatio=" << (wetTailRms / juce::jmax(1e-6, dryTailRms))
+              << ", t1IsoCorr=" << t1IsoCorr
+              << ", bassDropDb=" << bassDropDb
+              << ", songBLeakCorr=" << songBLeakCorr
+              << ", reloadCorr=" << reloadCorr
+              << ", reloadDeltaDb=" << reloadDeltaDb << " dB" << std::endl;
+}
 } // namespace
 
 int main()
@@ -3318,9 +3724,12 @@ int main()
     // [TEST 20] Slice 12 ACP Planner Provider Serialization & Bar-Aligned Neural Stem Live Mix + .mmg Persistence
     testSlice12PlannerProviderAndNeuralStemLiveMixPersistence();
 
+    // [TEST 21] Slice 13 Live Mix Per-Track, Group Bus & Master FX DSP/Lifecycle Parity
+    testSlice13LiveMixPerTrackBusAndMasterFxParity();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 20 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 21 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 Gates) passed!" << std::endl;
         return 0;
     }
 

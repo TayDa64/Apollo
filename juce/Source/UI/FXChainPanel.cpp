@@ -596,14 +596,15 @@ void FXChainStrip::removeFXUnitById(const juce::String& id)
     }
 }
 
-void FXChainStrip::clearChain()
+void FXChainStrip::clearChain(bool notify)
 {
     fxUnits.clear();
     selectedUnit = nullptr;
     updateLayout();
     repaint();
     listeners.call([this](Listener& l) { l.fxUnitSelected(this, nullptr); });
-    listeners.call([this](Listener& l) { l.chainChanged(this); });
+    if (notify)
+        listeners.call([this](Listener& l) { l.chainChanged(this); });
 }
 
 void FXChainStrip::moveUnit(int fromIndex, int toIndex)
@@ -1071,10 +1072,19 @@ void FXParameterPanel::setFXUnit(const FXUnit& unit)
     currentUnit = unit;
     hasUnit = true;
     titleLabel.setText(unit.displayName + " Inspector", juce::dontSendNotification);
-    subtitleLabel.setText(unit.enabled ? "Active | Real-time curve" : "Bypassed", juce::dontSendNotification);
-    subtitleLabel.setColour(juce::Label::textColourId,
-                            unit.enabled ? AppColours::success : AppColours::textDisabled);
+    setUnitEnabled(unit.enabled);
     updateControls();
+    repaint();
+}
+
+void FXParameterPanel::setUnitEnabled(bool enabled)
+{
+    if (!hasUnit)
+        return;
+    currentUnit.enabled = enabled;
+    subtitleLabel.setText(enabled ? "Active | Real-time curve" : "Bypassed", juce::dontSendNotification);
+    subtitleLabel.setColour(juce::Label::textColourId,
+                            enabled ? AppColours::success : AppColours::textDisabled);
     repaint();
 }
 
@@ -1221,13 +1231,55 @@ void FXParameterPanel::updateControls()
 //==============================================================================
 // TargetRowButton — sleek bus/track selector row with color dot & FX count badge
 //==============================================================================
+class FXChainPanel::LiveStatusBadge : public juce::Component,
+                                      public juce::SettableTooltipClient
+{
+public:
+    LiveStatusBadge()
+    {
+        setTooltip("Active in Real-Time Live Mix & Offline Export");
+        setInterceptsMouseClicks(false, false);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        auto b = getLocalBounds().toFloat().reduced(0.5f, 1.0f);
+        if (b.getWidth() < 12.0f || b.getHeight() < 10.0f)
+            return;
+
+        const juce::Colour teal = AppColours::mpcAccent;
+        g.setColour(teal.withAlpha(0.18f));
+        g.fillRoundedRectangle(b, b.getHeight() * 0.5f);
+        g.setColour(teal.withAlpha(0.75f));
+        g.drawRoundedRectangle(b, b.getHeight() * 0.5f, 1.0f);
+
+        const float dotSize = 5.0f;
+        const float dotX = b.getX() + 6.0f;
+        const float dotY = b.getCentreY() - dotSize * 0.5f;
+        g.setColour(teal);
+        g.fillEllipse(dotX, dotY, dotSize, dotSize);
+
+        auto textArea = b.withTrimmedLeft(13.0f).withTrimmedRight(4.0f);
+        g.setColour(teal.brighter(0.25f));
+        g.setFont(juce::Font(9.5f, juce::Font::bold));
+        g.drawText("LIVE", textArea, juce::Justification::centred, false);
+    }
+};
+
 class FXChainPanel::TargetRowButton : public juce::Button
 {
 public:
     TargetRowButton(const juce::String& key, const juce::String& labelText,
-                    juce::Colour dotColour, int fxCount, bool selected)
-        : juce::Button(labelText), targetKey(key), dot(dotColour), count(fxCount), isSelected(selected)
+                    juce::Colour dotColour, int fxCount, bool hasEnabled, bool selected)
+        : juce::Button(labelText),
+          targetKey(key),
+          dot(dotColour),
+          count(fxCount),
+          hasEnabledFx(hasEnabled),
+          isSelected(selected)
     {
+        if (hasEnabledFx)
+            setTooltip("Active in Real-Time Live Mix & Offline Export");
     }
 
     void paintButton(juce::Graphics& g, bool hovered, bool down) override
@@ -1259,13 +1311,24 @@ public:
         g.fillEllipse((float)content.getX(), (float)content.getCentreY() - 3.5f, 7.0f, 7.0f);
         content.removeFromLeft(13);
 
-        // Active FX count pill on right
+        // Active FX count pill on right (subtle teal highlight when enabled in real-time Live Mix)
         if (count > 0)
         {
             auto badge = content.removeFromRight(22).withSizeKeepingCentre(20, 16).toFloat();
-            g.setColour(isSelected ? AppColours::primary : AppColours::surfaceAlt.brighter(0.15f));
-            g.fillRoundedRectangle(badge, 8.0f);
-            g.setColour(AppColours::textPrimary);
+            if (hasEnabledFx)
+            {
+                g.setColour(AppColours::mpcAccent.withAlpha(isSelected ? 0.35f : 0.22f));
+                g.fillRoundedRectangle(badge, 8.0f);
+                g.setColour(AppColours::mpcAccent.withAlpha(0.75f));
+                g.drawRoundedRectangle(badge, 8.0f, 0.9f);
+                g.setColour(AppColours::mpcAccent.brighter(0.25f));
+            }
+            else
+            {
+                g.setColour(AppColours::surfaceAlt.brighter(0.10f));
+                g.fillRoundedRectangle(badge, 8.0f);
+                g.setColour(AppColours::textDisabled);
+            }
             g.setFont(juce::Font(10.5f, juce::Font::bold));
             g.drawText(juce::String(count), badge, juce::Justification::centred);
             content.removeFromRight(4);
@@ -1281,6 +1344,7 @@ public:
 private:
     juce::Colour dot;
     int count = 0;
+    bool hasEnabledFx = false;
     bool isSelected = false;
 };
 
@@ -1299,6 +1363,9 @@ FXChainPanel::FXChainPanel()
     activeTargetBadge.setColour(juce::Label::textColourId, AppColours::primaryLight);
     activeTargetBadge.setJustificationType(juce::Justification::centredLeft);
     addAndMakeVisible(activeTargetBadge);
+
+    liveStatusBadge = std::make_unique<LiveStatusBadge>();
+    addChildComponent(*liveStatusBadge);
 
     vocalChainButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF1976D2));
     vocalChainButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
@@ -1350,9 +1417,12 @@ FXChainPanel::FXChainPanel()
     parameterPanel.addListener(this);
     addAndMakeVisible(parameterPanel);
 
-    // Initialize default chains and populate presets
+    // Initialize clean empty bus chains and populate presets (no unsolicited FX on clean projects)
     populatePresetComboBox();
-    applyGenrePreset("default");
+    chainsByTarget["master"].clear();
+    chainsByTarget["drums"].clear();
+    chainsByTarget["bass"].clear();
+    chainsByTarget["melodic"].clear();
     rebuildSidebarTargets();
     selectTarget("master");
 }
@@ -1415,7 +1485,26 @@ void FXChainPanel::resized()
     const int vocalW = narrow ? 74 : 84;
     vocalChainButton.setBounds(header.removeFromRight(juce::jmin(vocalW, juce::jmax(0, header.getWidth()))));
     header.removeFromRight(6);
-    activeTargetBadge.setBounds(header.getWidth() > 24 ? header : juce::Rectangle<int>());
+
+    const bool showLive = hasEnabledFxForTarget(activeTargetKey);
+    if (liveStatusBadge != nullptr)
+        liveStatusBadge->setVisible(showLive);
+
+    if (showLive && liveStatusBadge != nullptr && header.getWidth() > 74)
+    {
+        const int measuredTextW = (int)std::ceil(activeTargetBadge.getFont().getStringWidthFloat(activeTargetBadge.getText())) + 10;
+        const int badgeW = 46;
+        const int textW = juce::jlimit(28, juce::jmax(28, header.getWidth() - badgeW - 6), measuredTextW);
+        activeTargetBadge.setBounds(header.removeFromLeft(textW));
+        header.removeFromLeft(4);
+        liveStatusBadge->setBounds(header.removeFromLeft(badgeW).withSizeKeepingCentre(badgeW, 18));
+    }
+    else
+    {
+        if (liveStatusBadge != nullptr)
+            liveStatusBadge->setBounds({});
+        activeTargetBadge.setBounds(header.getWidth() > 24 ? header : juce::Rectangle<int>());
+    }
 
     // Body: Left Bus/Track Selector + Right Rack & Inspector
     const int sidebarW = juce::jlimit(148, 196, getWidth() / 5);
@@ -1446,7 +1535,7 @@ juce::String FXChainPanel::displayTitleForTarget(const juce::String& targetKey) 
         if (t.key == targetKey)
         {
             if (t.isAudioTrack)
-                return "Audio Track " + juce::String(t.index + 1) + ": " + t.name + " (LIVE FX)";
+                return "Audio Track " + juce::String(t.index + 1) + ": " + t.name;
             return "Track " + juce::String(t.index + 1) + ": " + t.name;
         }
     }
@@ -1472,7 +1561,8 @@ void FXChainPanel::rebuildSidebarTargets()
 
     auto addTargetRow = [&](const juce::String& key, const juce::String& name, juce::Colour dot) {
         const int count = chainsByTarget[key].size();
-        auto* btn = new TargetRowButton(key, name, dot, count, key == activeTargetKey);
+        const bool enabledFx = hasEnabledFxForTarget(key);
+        auto* btn = new TargetRowButton(key, name, dot, count, enabledFx, key == activeTargetKey);
         btn->setBounds(0, y, rowW, 26);
         btn->onClick = [this, key]() { selectTarget(key); };
         sidebarContainer.addAndMakeVisible(btn);
@@ -1531,12 +1621,36 @@ void FXChainPanel::selectTarget(const juce::String& targetKey)
     activeStrip.setChain(chainsByTarget[activeTargetKey], false);
     activeStrip.selectFirstUnit();
     rebuildSidebarTargets();
+    updateLiveStatusBadge();
     repaint();
 }
 
 void FXChainPanel::syncActiveStripToStorage()
 {
     chainsByTarget[activeTargetKey] = activeStrip.getChain();
+}
+
+void FXChainPanel::updateLiveStatusBadge()
+{
+    const bool showLive = hasEnabledFxForTarget(activeTargetKey);
+    if (liveStatusBadge != nullptr)
+        liveStatusBadge->setVisible(showLive);
+    resized();
+}
+
+void FXChainPanel::notifyFxChainChanged()
+{
+    if (suppressChangeNotifications)
+        return;
+    listeners.call([this](Listener& l) { l.fxChainChanged(this); });
+}
+
+juce::var FXChainPanel::chainToVarArray(const juce::Array<FXUnit>& chain)
+{
+    juce::Array<juce::var> arr;
+    for (const auto& unit : chain)
+        arr.add(unit.toJSON());
+    return juce::var(arr);
 }
 
 bool FXChainPanel::isTargetKeyValid(const juce::String& targetKey) const
@@ -1590,6 +1704,8 @@ void FXChainPanel::refreshTracksFromProjectState()
                     for (const auto& item : *arr)
                         loaded.add(FXUnit::fromJSON(item));
                 chainsByTarget[entry.key] = loaded;
+                if (entry.isAudioTrack)
+                    chainsByTarget.erase(Project::ProjectState::getMidiTrackFxBusKey(trackIdx));
             }
             ++idx;
         }
@@ -1656,7 +1772,7 @@ void FXChainPanel::applyVocalChainToActiveTarget()
     chainsByTarget[activeTargetKey] = makeVocalChainPreset();
     selectTarget(activeTargetKey);
     saveTargetToProjectState(activeTargetKey);
-    listeners.call([this](Listener& l) { l.fxChainChanged(this); });
+    notifyFxChainChanged();
 }
 
 void FXChainPanel::selectTrackTarget(int trackIndex)
@@ -1709,6 +1825,7 @@ void FXChainPanel::loadFromGenre(const juce::String& genreId, const juce::var& f
 
     selectTarget(activeTargetKey);
     saveToProjectState();
+    notifyFxChainChanged();
 }
 
 void FXChainPanel::loadPreset(const juce::String& presetName)
@@ -1724,11 +1841,12 @@ void FXChainPanel::loadPreset(const juce::String& presetName)
 void FXChainPanel::resetToDefault()
 {
     chainsByTarget[activeTargetKey].clear();
-    activeStrip.clearChain();
+    activeStrip.clearChain(false);
     parameterPanel.clearFXUnit();
     rebuildSidebarTargets();
+    updateLiveStatusBadge();
     saveTargetToProjectState(activeTargetKey);
-    listeners.call([this](Listener& l) { l.fxChainChanged(this); });
+    notifyFxChainChanged();
 }
 
 void FXChainPanel::copyChainToClipboard()
@@ -1777,7 +1895,7 @@ void FXChainPanel::pasteChainFromClipboard()
 
     selectTarget(activeTargetKey);
     saveToProjectState();
-    listeners.call([this](Listener& l) { l.fxChainChanged(this); });
+    notifyFxChainChanged();
 }
 
 juce::Array<FXUnit> FXChainPanel::getChainForBus(const juce::String& bus) const
@@ -1790,7 +1908,9 @@ juce::Array<FXUnit> FXChainPanel::getChainForBus(const juce::String& bus) const
 
 juce::Array<FXUnit> FXChainPanel::getChainForTrack(int trackIndex) const
 {
-    return getChainForBus("track_" + juce::String(trackIndex));
+    if (trackIndex < 0)
+        return {};
+    return getChainForBus(Project::ProjectState::getMidiTrackFxBusKey(trackIndex));
 }
 
 juce::Array<FXUnit> FXChainPanel::getChainForAudioTrack(int audioTrackId) const
@@ -1807,20 +1927,184 @@ bool FXChainPanel::hasChainEntryForAudioTrack(int audioTrackId) const
     return chainsByTarget.find(Project::ProjectState::getAudioTrackFxBusKey(audioTrackId)) != chainsByTarget.end();
 }
 
+juce::var FXChainPanel::getChainVarForBus(const juce::String& bus) const
+{
+    return chainToVarArray(getChainForBus(bus));
+}
+
+juce::var FXChainPanel::getChainVarForTrack(int projectTrackIndex) const
+{
+    if (projectTrackIndex < 0)
+        return juce::var(juce::Array<juce::var>());
+    return chainToVarArray(getChainForTrack(projectTrackIndex));
+}
+
+bool FXChainPanel::hasEnabledFxForTarget(const juce::String& targetKey) const
+{
+    auto it = chainsByTarget.find(targetKey);
+    if (it == chainsByTarget.end())
+        return false;
+
+    for (const auto& unit : it->second)
+    {
+        if (unit.enabled && unit.type.trim().isNotEmpty())
+            return true;
+    }
+    return false;
+}
+
+int FXChainPanel::getActiveFxCount() const
+{
+    int total = 0;
+    for (const auto& [key, chain] : chainsByTarget)
+    {
+        juce::ignoreUnused(key);
+        for (const auto& unit : chain)
+        {
+            if (unit.enabled && unit.type.trim().isNotEmpty())
+                ++total;
+        }
+    }
+    return total;
+}
+
+bool FXChainPanel::isLiveBadgeVisible() const
+{
+    return liveStatusBadge != nullptr && liveStatusBadge->isVisible();
+}
+
+void FXChainPanel::setChainForBus(const juce::String& bus, const juce::Array<FXUnit>& chain, bool notify)
+{
+    const juce::String targetKey = bus.trim();
+    if (targetKey.isEmpty())
+        return;
+
+    juce::Array<FXUnit> sanitized = chain;
+    for (auto& unit : sanitized)
+    {
+        if (unit.id.isEmpty())
+            unit.id = juce::Uuid().toString();
+        unit.type = unit.type.trim().toLowerCase();
+        if (unit.displayName.isEmpty())
+            unit.displayName = unit.type;
+    }
+
+    chainsByTarget[targetKey] = sanitized;
+    if (targetKey == activeTargetKey)
+    {
+        activeStrip.setChain(sanitized, false);
+        activeStrip.selectFirstUnit();
+    }
+
+    rebuildSidebarTargets();
+    updateLiveStatusBadge();
+    saveTargetToProjectState(targetKey);
+    if (notify)
+        notifyFxChainChanged();
+}
+
+void FXChainPanel::setChainForTrack(int projectTrackIndex, const juce::Array<FXUnit>& chain, bool notify)
+{
+    if (projectTrackIndex < 0)
+        return;
+    setChainForBus(Project::ProjectState::getMidiTrackFxBusKey(projectTrackIndex), chain, notify);
+}
+
+void FXChainPanel::setChainForTargetForTesting(const juce::String& targetKey, const juce::Array<FXUnit>& chain)
+{
+    setChainForBus(targetKey, chain, true);
+}
+
+void FXChainPanel::addUnitToTarget(const juce::String& targetKey, const FXUnit& unit, bool notify)
+{
+    const juce::String key = targetKey.trim();
+    if (key.isEmpty())
+        return;
+
+    auto chain = getChainForBus(key);
+    FXUnit copy = unit;
+    if (copy.id.isEmpty())
+        copy.id = juce::Uuid().toString();
+    copy.type = copy.type.trim().toLowerCase();
+    if (copy.displayName.isEmpty())
+        copy.displayName = copy.type;
+    chain.add(copy);
+    setChainForBus(key, chain, notify);
+}
+
+bool FXChainPanel::setUnitEnabledForTarget(const juce::String& targetKey, int unitIndex, bool enabled, bool notify)
+{
+    auto it = chainsByTarget.find(targetKey);
+    if (it == chainsByTarget.end() || unitIndex < 0 || unitIndex >= it->second.size())
+        return false;
+
+    auto& unit = it->second.getReference(unitIndex);
+    unit.enabled = enabled;
+
+    if (targetKey == activeTargetKey)
+    {
+        if (auto* comp = activeStrip.getUnitAtIndex(unitIndex))
+        {
+            comp->setEnabled(enabled);
+            if (activeStrip.getSelectedUnit() == comp)
+                parameterPanel.setUnitEnabled(enabled);
+        }
+    }
+
+    rebuildSidebarTargets();
+    updateLiveStatusBadge();
+    saveTargetToProjectState(targetKey);
+    if (notify)
+        notifyFxChainChanged();
+    return true;
+}
+
+bool FXChainPanel::setUnitParameterForTarget(const juce::String& targetKey, int unitIndex,
+                                             const juce::String& paramName, float value, bool notify)
+{
+    auto it = chainsByTarget.find(targetKey);
+    if (it == chainsByTarget.end() || unitIndex < 0 || unitIndex >= it->second.size())
+        return false;
+
+    auto& unit = it->second.getReference(unitIndex);
+    unit.parameters[paramName] = value;
+
+    if (targetKey == activeTargetKey)
+    {
+        activeStrip.updateUnitParameter(unit.id, paramName, value);
+        if (auto* sel = activeStrip.getSelectedUnit(); sel != nullptr && sel->getFXUnit().id == unit.id)
+            parameterPanel.setFXUnit(sel->getFXUnit());
+    }
+
+    saveTargetToProjectState(targetKey);
+    if (notify)
+        notifyFxChainChanged();
+    return true;
+}
+
+void FXChainPanel::clearAllChains(bool notify)
+{
+    for (auto& [key, chain] : chainsByTarget)
+    {
+        juce::ignoreUnused(key);
+        chain.clear();
+    }
+    activeStrip.clearChain(false);
+    parameterPanel.clearFXUnit();
+    rebuildSidebarTargets();
+    updateLiveStatusBadge();
+    saveToProjectState();
+    if (notify)
+        notifyFxChainChanged();
+}
+
 juce::String FXChainPanel::toJSON() const
 {
     auto* root = new juce::DynamicObject();
-    auto chainToVar = [](const juce::Array<FXUnit>& chain) -> juce::var {
-        juce::Array<juce::var> arr;
-        for (const auto& unit : chain)
-            arr.add(unit.toJSON());
-        return juce::var(arr);
-    };
-
-    root->setProperty("master",  chainToVar(getChainForBus("master")));
-    root->setProperty("drums",   chainToVar(getChainForBus("drums")));
-    root->setProperty("bass",    chainToVar(getChainForBus("bass")));
-    root->setProperty("melodic", chainToVar(getChainForBus("melodic")));
+    root->setProperty("master",  chainToVarArray(getChainForBus("master")));
+    root->setProperty("drums",   chainToVarArray(getChainForBus("drums")));
+    root->setProperty("bass",    chainToVarArray(getChainForBus("bass")));
+    root->setProperty("melodic", chainToVarArray(getChainForBus("melodic")));
 
     auto* tracksObj = new juce::DynamicObject();
     auto* audioTracksObj = new juce::DynamicObject();
@@ -1831,13 +2115,13 @@ juce::String FXChainPanel::toJSON() const
         if (key.startsWith("audio_track_") && !chain.isEmpty())
         {
             audioTracksObj->setProperty(juce::Identifier(key.fromFirstOccurrenceOf("audio_track_", false, false)),
-                                        chainToVar(chain));
+                                        chainToVarArray(chain));
             hasAudioTrackChains = true;
         }
         else if (key.startsWith("track_") && !chain.isEmpty())
         {
             tracksObj->setProperty(juce::Identifier(key.fromFirstOccurrenceOf("track_", false, false)),
-                                   chainToVar(chain));
+                                   chainToVarArray(chain));
             hasTrackChains = true;
         }
     }
@@ -1857,9 +2141,12 @@ juce::String FXChainPanel::toJSON() const
 void FXChainPanel::chainChanged(FXChainStrip*)
 {
     syncActiveStripToStorage();
+    if (auto* sel = activeStrip.getSelectedUnit())
+        parameterPanel.setUnitEnabled(sel->isEnabled());
     rebuildSidebarTargets();
+    updateLiveStatusBadge();
     saveTargetToProjectState(activeTargetKey);
-    listeners.call([this](Listener& l) { l.fxChainChanged(this); });
+    notifyFxChainChanged();
 }
 
 void FXChainPanel::fxUnitSelected(FXChainStrip*, FXUnitComponent* unit)
@@ -1878,7 +2165,7 @@ void FXChainPanel::parameterChanged(const juce::String& fxId,
     activeStrip.updateUnitParameter(fxId, paramName, value);
     syncActiveStripToStorage();
     saveTargetToProjectState(activeTargetKey);
-    listeners.call([this](Listener& l) { l.fxChainChanged(this); });
+    notifyFxChainChanged();
 }
 
 void FXChainPanel::scheduleTrackRefresh()
@@ -1988,7 +2275,7 @@ void FXChainPanel::applyGenrePreset(const juce::String& genreId)
     currentGenre = genreId;
     selectTarget(activeTargetKey);
     saveToProjectState();
-    listeners.call([this](Listener& l) { l.fxChainChanged(this); });
+    notifyFxChainChanged();
 }
 
 void FXChainPanel::populatePresetComboBox()
@@ -2022,7 +2309,6 @@ void FXChainPanel::setProjectState(Project::ProjectState* state)
     {
         projectState->addStateListener(this);
         loadFromProjectState();
-        refreshTracksFromProjectState();
     }
 }
 
@@ -2058,6 +2344,9 @@ void FXChainPanel::loadFromProjectState()
     if (projectState == nullptr)
         return;
 
+    // Suppress fxChainChanged callbacks while hydrating persisted ProjectState
+    const juce::ScopedValueSetter<bool> suppressGuard(suppressChangeNotifications, true);
+
     auto parseChain = [](const juce::String& json) -> juce::Array<FXUnit> {
         juce::Array<FXUnit> chain;
         auto parsed = juce::JSON::parse(json);
@@ -2067,19 +2356,11 @@ void FXChainPanel::loadFromProjectState()
         return chain;
     };
 
-    auto masterChain  = parseChain(projectState->getFXChainForBus("master"));
-    auto drumsChain   = parseChain(projectState->getFXChainForBus("drums"));
-    auto bassChain    = parseChain(projectState->getFXChainForBus("bass"));
-    auto melodicChain = parseChain(projectState->getFXChainForBus("melodic"));
-
-    if (!masterChain.isEmpty() || !drumsChain.isEmpty()
-        || !bassChain.isEmpty() || !melodicChain.isEmpty())
-    {
-        chainsByTarget["master"]  = masterChain;
-        chainsByTarget["drums"]   = drumsChain;
-        chainsByTarget["bass"]    = bassChain;
-        chainsByTarget["melodic"] = melodicChain;
-    }
+    // Unconditionally hydrate all 4 bus chains so clean projects / Song B never inherit stale Song A FX
+    chainsByTarget["master"]  = parseChain(projectState->getBusFXChainJson("master"));
+    chainsByTarget["drums"]   = parseChain(projectState->getBusFXChainJson("drums"));
+    chainsByTarget["bass"]    = parseChain(projectState->getBusFXChainJson("bass"));
+    chainsByTarget["melodic"] = parseChain(projectState->getBusFXChainJson("melodic"));
 
     // Clear stale per-track entries so newly loaded project's saved track_*/audio_track_* chains hydrate cleanly
     for (auto it = chainsByTarget.begin(); it != chainsByTarget.end(); )
@@ -2088,6 +2369,20 @@ void FXChainPanel::loadFromProjectState()
             it = chainsByTarget.erase(it);
         else
             ++it;
+    }
+
+    // Hydrate any persisted track_* / audio_track_* FX buses present in FX_CHAINS
+    auto fxChainsNode = projectState->getState().getChildWithName(Project::IDs::FX_CHAINS);
+    if (fxChainsNode.isValid())
+    {
+        for (const auto& child : fxChainsNode)
+        {
+            if (!child.hasType(Project::IDs::FX_BUS))
+                continue;
+            const juce::String key = child.getProperty(Project::IDs::bus).toString().trim();
+            if (key.startsWith("track_") || key.startsWith("audio_track_"))
+                chainsByTarget[key] = parseChain(projectState->getFXChainForBus(key));
+        }
     }
 
     refreshTracksFromProjectState();

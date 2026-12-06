@@ -212,6 +212,42 @@ public:
     //==========================================================================
     // Per-Track Live FX Inserts (off-thread prepare, lock-free audio-thread swap)
     //==========================================================================
+    struct TrackFxSlot
+    {
+        juce::String id;
+        juce::String type;
+        bool enabled = true;
+        float preGainLinear = 1.0f;
+        float postGainLinear = 1.0f;
+        bool hasTail = false;
+        std::unique_ptr<juce::AudioProcessor> processor;
+    };
+
+    struct TrackFxChain
+    {
+        std::vector<TrackFxSlot> slots;
+        juce::String sourceJson;
+        double preparedSampleRate = 44100.0;
+        int preparedBlockSize = 512;
+        bool hasAnyTail = false;
+
+        bool hasActiveFx() const noexcept;
+        bool hasActiveReverb() const noexcept;
+        void process(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi);
+        void processChunked(juce::AudioBuffer<float>& buffer,
+                            int startSample,
+                            int numSamples,
+                            juce::MidiBuffer& scratchMidi);
+        void reset();
+    };
+
+    using TrackFxChainPtr = std::shared_ptr<TrackFxChain>;
+
+    /** Build and prepare an immutable FX chain from a JSON array var off the audio thread. */
+    static TrackFxChainPtr buildPreparedFxChain(const juce::var& chainJson,
+                                                double sampleRate,
+                                                int maxBlockSize);
+
     /** Replace the live FX insert chain for an Audio Track from a JSON array var.
         Prepares all DSP processors off the audio thread and swaps atomically under
         a tiny SpinLock with deferred retirement so the audio thread never allocates or frees. */
@@ -347,31 +383,6 @@ private:
     using ClipList = std::vector<ClipEntry>;
     using ClipListPtr = std::shared_ptr<const ClipList>;
 
-    struct TrackFxSlot
-    {
-        juce::String id;
-        juce::String type;
-        bool enabled = true;
-        float preGainLinear = 1.0f;
-        float postGainLinear = 1.0f;
-        bool hasTail = false;
-        std::unique_ptr<juce::AudioProcessor> processor;
-    };
-
-    struct TrackFxChain
-    {
-        std::vector<TrackFxSlot> slots;
-        juce::String sourceJson;
-        double preparedSampleRate = 44100.0;
-        int preparedBlockSize = 512;
-        bool hasAnyTail = false;
-
-        void process(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi);
-        void reset();
-    };
-
-    using TrackFxChainPtr = std::shared_ptr<TrackFxChain>;
-
     struct ButterworthHpf2
     {
         double b0 = 1.0, b1 = 0.0, b2 = 0.0;
@@ -471,9 +482,6 @@ private:
     void retireAsset(std::shared_ptr<const DecodedAudioAsset> asset);
     void retireFxChain(TrackFxChainPtr chain);
     void retireTrackAssets(const TrackPtr& track);
-    static TrackFxChainPtr buildPreparedFxChain(const juce::var& chainJson,
-                                                double sampleRate,
-                                                int maxBlockSize);
     std::shared_ptr<const DecodedAudioAsset> decodeAudioFile(const juce::File& file,
                                                              juce::AudioFormatManager* externalFormatManager);
     static void renderClipToBuffer(const ClipEntry& entry,

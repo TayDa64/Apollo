@@ -415,8 +415,8 @@ namespace Project
         //==============================================================================
         // FX Chain Management
         /**
-         * Set the FX chain for a specific bus.
-         * @param busName "master", "drums", "bass", or "melodic"
+         * Set the FX chain for a specific bus or track key.
+         * @param busName "master", "drums", "bass", "melodic", "track_<idx>", or "audio_track_<audioTrackId>"
          * @param chainJSON JSON array of FX units
          */
         void setFXChainForBus(const juce::String& busName, const juce::String& chainJSON);
@@ -427,6 +427,21 @@ namespace Project
          * @return JSON string of the FX chain array
          */
         juce::String getFXChainForBus(const juce::String& busName) const;
+
+        /** Slice 13 typed alias for getFXChainForBus(). */
+        juce::String getBusFXChainJson(const juce::String& bus) const;
+
+        /** Stable FX bus key for a MIDI/Arrange track ("track_<projectTrackIndex>"). */
+        static juce::String getMidiTrackFxBusKey(int projectTrackIndex)
+        {
+            return "track_" + juce::String(juce::jmax(0, projectTrackIndex));
+        }
+
+        /** Get persisted FX chain JSON for a MIDI/Arrange track ("track_<projectTrackIndex>"). */
+        juce::String getTrackFXChainJson(int projectTrackIndex) const;
+
+        /** Persist FX chain JSON for a MIDI/Arrange track ("track_<projectTrackIndex>"). */
+        void setTrackFXChainJson(int projectTrackIndex, const juce::String& chainJson);
 
         /** Stable FX bus key for a linear Audio Track ("audio_track_<audioTrackId>"), immune to
             positional track re-indexing on MIDI import or earlier-track deletion. */
@@ -445,7 +460,7 @@ namespace Project
                     return getAudioTrackFxBusKey(audioId);
             }
             const int trackIdx = (int)trackNode.getProperty(IDs::index, 0);
-            return "track_" + juce::String(juce::jmax(0, trackIdx));
+            return getMidiTrackFxBusKey(trackIdx);
         }
 
         /** Look up the persisted FX chain for an Audio Track using its stable audioTrackId,
@@ -454,7 +469,7 @@ namespace Project
         
         /**
          * Get all FX chains as a single JSON object.
-         * @return JSON object with keys: master, drums, bass, melodic
+         * Includes keys master, drums, bass, melodic, plus optional tracks and audio_tracks maps when non-empty.
          */
         juce::String getAllFXChainsJSON() const;
 
