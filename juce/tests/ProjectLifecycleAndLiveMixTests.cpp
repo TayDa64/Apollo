@@ -5501,6 +5501,99 @@ void testSlice16cDeepSynthDspDrumCategoriesAndMmgRoundTrip()
 
     std::cout << "[PASS] Slice 16C G16-5 Deep Synth DSP, 6-Cat Drum Synth, .mmg Round-Trip & Undo gate passed!" << std::endl;
 }
+
+void testSlice161StemPopOutPulseAndErrorContractGate()
+{
+    std::cout << "[TEST 27] Slice 16.1: Breathing Pulse Math, Truthful Local GPU Error Formatter & Inspector Polish Contracts..." << std::endl;
+
+    // 1. Breathing pulse math: strictly [0..1], 0 at t=0, peak ~1 at half-period (0.8333s), 0 at full period (1.6667s)
+    EXPECT(std::abs(MainComponent::computeNeuralStemPulseAlpha(0.0) - 0.0f) < 1.0e-5f);
+    EXPECT(std::abs(MainComponent::computeNeuralStemPulseAlpha(-2.5) - 0.0f) < 1.0e-5f);
+    EXPECT(std::abs(MainComponent::computeNeuralStemPulseAlpha(1.0 / 1.2) - 1.0f) < 0.01f);
+    EXPECT(std::abs(MainComponent::computeNeuralStemPulseAlpha(1.0 / 0.6) - 0.0f) < 0.01f);
+    for (int i = 0; i <= 50; ++i)
+    {
+        const float v = MainComponent::computeNeuralStemPulseAlpha(static_cast<double>(i) * 0.1);
+        EXPECT(v >= 0.0f && v <= 1.0f);
+    }
+
+    // 2. Truthful Local GPU failure formatting
+    {
+        AgentBridgeClient::RpcResponse resp;
+        resp.ok = true;
+        juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+        obj->setProperty("ok", false);
+        obj->setProperty("status", "unavailable");
+        obj->setProperty("error_message", "Local GPU server crashed on torch.cuda init");
+        resp.result = juce::var(obj.get());
+        EXPECT(MainComponent::formatNeuralStemFailure(resp) == "Local GPU server crashed on torch.cuda init");
+
+        obj->setProperty("error_message", "Provider disabled in settings");
+        EXPECT(MainComponent::formatNeuralStemFailure(resp).containsIgnoreCase("not configured"));
+
+        obj->setProperty("error_message", "Backend not configured");
+        EXPECT(MainComponent::formatNeuralStemFailure(resp).containsIgnoreCase("not configured"));
+    }
+
+    // 3. AudioStemInspector pop-out state, FX(N) live count, and NORM -16 button width
+    {
+        UI::AudioStemInspector stem;
+        UI::AudioStemInspector::BoundStemState st;
+        st.projectTrackIndex = 0;
+        st.audioTrackId = 1;
+        st.primaryClipId = 0;
+        st.trackName = "Neural Lead";
+        st.isNeuralStem = true;
+        stem.bindToAudioTrack(st);
+        stem.setBounds(0, 0, 680, UI::AudioStemInspector::kCompactHeight);
+        EXPECT(stem.getPreferredHeight() == 124);
+        EXPECT(stem.getFxCount() == 0);
+
+        bool sawPopOutToggle = false;
+        bool requestedPopOut = false;
+        stem.onPopOutToggled = [&](bool want) {
+            sawPopOutToggle = true;
+            requestedPopOut = want;
+        };
+        stem.clickPopOutButtonForTest();
+        EXPECT(sawPopOutToggle && requestedPopOut);
+
+        stem.setPoppedOut(true);
+        EXPECT(stem.isPoppedOut());
+        EXPECT(stem.getPreferredHeight() == 0);
+        stem.setFxCount(3);
+        EXPECT(stem.getFxCount() == 3);
+        stem.setPoppedOut(false);
+        EXPECT(!stem.isPoppedOut());
+        EXPECT(stem.getPreferredHeight() == 124);
+    }
+
+    // 4. ApolloSynthInspector engine pill width check (zero truncation for Analog, Drums, Ensemble)
+    {
+        UI::ApolloSynthInspector synth;
+        const std::array<float, UI::ApolloSynthInspector::kNumMacros> defaultMacros { 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f };
+        synth.bindToTrack(0, "Synth Lead", "analog:classic_saw_lead", defaultMacros, defaultMacros, false);
+        synth.setBounds(0, 0, 960, UI::ApolloSynthInspector::kExpandedHeight);
+        const juce::Font pillFont(juce::FontOptions(10.0f, juce::Font::bold));
+        int matched = 0;
+        for (int i = 0; i < synth.getNumChildComponents(); ++i)
+        {
+            if (auto* btn = dynamic_cast<juce::TextButton*>(synth.getChildComponent(i)))
+            {
+                const auto txt = btn->getButtonText();
+                if (txt == "Analog" || txt == "Drums" || txt == "Ensemble")
+                {
+                    EXPECT(btn->isVisible());
+                    EXPECT(btn->getWidth() >= juce::GlyphArrangement::getStringWidthInt(pillFont, txt) + 8);
+                    ++matched;
+                }
+            }
+        }
+        EXPECT(matched == 3);
+    }
+
+    std::cout << "[PASS] Slice 16.1 Breathing Pulse, Local GPU Error Formatter & Inspector Polish gate passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -5556,9 +5649,12 @@ int main()
     // [TEST 26] Slice 16C G16-5 Deep Synth DSP Shaping, 6-Category Drum Synth, .mmg Round-Trip & Undo
     testSlice16cDeepSynthDspDrumCategoriesAndMmgRoundTrip();
 
+    // [TEST 27] Slice 16.1 Breathing Pulse Math, Truthful Local GPU Error Formatter & Inspector Polish Contracts
+    testSlice161StemPopOutPulseAndErrorContractGate();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 26 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 27 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 Gates) passed!" << std::endl;
         return 0;
     }
 

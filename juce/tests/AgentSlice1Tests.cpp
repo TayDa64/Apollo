@@ -7768,6 +7768,249 @@ void testSlice16cUnifiedSynthConfiguratorAndDeepUiGate()
 
     std::cout << "[PASS] Slice 16C G16-5 UI Unified Synth Configurator & Deep View gate passed!" << std::endl;
 }
+
+void testSlice161StemStudioPopOutFxSyncAndUiPolishGate()
+{
+    std::cout << "[TEST] Slice 16.1: Stem Studio Pop-Out, Live FX(N) Sync, Duplicate Bus Card Guard, Pill Widths & Breathing Pulse..." << std::endl;
+
+    // 1. MainComponent::computeNeuralStemPulseAlpha smooth 0.6 Hz breathing cycle [0..1]
+    {
+        EXPECT(std::abs(MainComponent::computeNeuralStemPulseAlpha(-1.0) - 0.0f) < 1.0e-5f);
+        EXPECT(std::abs(MainComponent::computeNeuralStemPulseAlpha(0.0) - 0.0f) < 1.0e-5f);
+        const float quarterPeriod = MainComponent::computeNeuralStemPulseAlpha(1.0 / 2.4);
+        const float halfPeriod = MainComponent::computeNeuralStemPulseAlpha(1.0 / 1.2);
+        const float fullPeriod = MainComponent::computeNeuralStemPulseAlpha(1.0 / 0.6);
+        EXPECT(std::abs(quarterPeriod - 0.5f) < 0.02f);
+        EXPECT(std::abs(halfPeriod - 1.0f) < 0.02f);
+        EXPECT(std::abs(fullPeriod - 0.0f) < 0.02f);
+
+        float prev = -0.1f;
+        for (int step = 0; step <= 20; ++step)
+        {
+            const double t = (static_cast<double>(step) / 20.0) * (1.0 / 1.2);
+            const float val = MainComponent::computeNeuralStemPulseAlpha(t);
+            EXPECT(val >= 0.0f && val <= 1.0f);
+            EXPECT(val >= prev - 1.0e-5f);
+            prev = val;
+        }
+    }
+
+    // 2. MainComponent::formatNeuralStemFailure truthful Local GPU error reporting
+    {
+        auto makeRpcResp = [](const juce::String& status, const juce::String& errMsg) {
+            AgentBridgeClient::RpcResponse resp;
+            resp.ok = true;
+            juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+            obj->setProperty("ok", false);
+            obj->setProperty("status", status);
+            if (errMsg.isNotEmpty())
+                obj->setProperty("error_message", errMsg);
+            resp.result = juce::var(obj.get());
+            return resp;
+        };
+
+        const juce::String gpuErr = MainComponent::formatNeuralStemFailure(
+            makeRpcResp("unavailable", "Local GPU server exited: CUDA out of memory"));
+        EXPECT(gpuErr == "Local GPU server exited: CUDA out of memory");
+
+        const juce::String disabledErr = MainComponent::formatNeuralStemFailure(
+            makeRpcResp("unavailable", "Neural stems provider is disabled"));
+        EXPECT(disabledErr.containsIgnoreCase("not configured"));
+
+        const juce::String notCfgErr = MainComponent::formatNeuralStemFailure(
+            makeRpcResp("unavailable", "Neural stems backend not configured"));
+        EXPECT(notCfgErr.containsIgnoreCase("not configured"));
+
+        const juce::String emptyErr = MainComponent::formatNeuralStemFailure(
+            makeRpcResp("unavailable", {}));
+        EXPECT(emptyErr.containsIgnoreCase("not configured"));
+    }
+
+    // 3. TrackDeviceStrip::setExternalInspectorDocked(true) hides duplicate BUS card on track targets
+    //    while still displaying it on "master"
+    {
+        UI::TrackDeviceStrip strip;
+        strip.setTargetInfo("track_0", "Neural Strings", "STEM", AppColours::mpcAccent);
+        strip.setExternalInspectorDocked(true);
+        strip.setBounds(0, 0, 760, UI::TrackDeviceStrip::kStandardHeight);
+        EXPECT(strip.isExternalInspectorDocked());
+        EXPECT(strip.hasZeroOverlappingChildren());
+
+        juce::Viewport* vp = nullptr;
+        for (int i = 0; i < strip.getNumChildComponents(); ++i)
+        {
+            if (auto* candidate = dynamic_cast<juce::Viewport*>(strip.getChildComponent(i)))
+            {
+                vp = candidate;
+                break;
+            }
+        }
+        EXPECT(vp != nullptr);
+        if (vp != nullptr)
+        {
+            // When external inspector is docked beside a track target, FX viewport starts cleanly at left edge
+            EXPECT(vp->getX() <= 16);
+
+            // Pivoting to "master" restores the CompactBusCard on the left
+            strip.setFxChain("master", FXChainData{});
+            strip.resized();
+            EXPECT(strip.hasZeroOverlappingChildren());
+            EXPECT(vp->getX() >= 100);
+        }
+    }
+
+    // 4. ApolloSynthInspector engine pills (Analog, Drums, Ensemble) & AudioStemInspector NORM -16 zero truncation
+    {
+        UI::ApolloSynthInspector synth;
+        const std::array<float, UI::ApolloSynthInspector::kNumMacros> defaultMacros { 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f };
+        synth.bindToTrack(0, "Lead Synth", "analog:classic_saw_lead", defaultMacros, defaultMacros, false);
+        synth.setBounds(0, 0, 960, UI::ApolloSynthInspector::kExpandedHeight);
+
+        const juce::Font pillFont(juce::FontOptions(10.0f, juce::Font::bold));
+        int verifiedPills = 0;
+        for (int i = 0; i < synth.getNumChildComponents(); ++i)
+        {
+            if (auto* btn = dynamic_cast<juce::TextButton*>(synth.getChildComponent(i)))
+            {
+                const juce::String txt = btn->getButtonText();
+                if (txt == "Analog" || txt == "Drums" || txt == "Ensemble")
+                {
+                    EXPECT(btn->isVisible());
+                    const int minNeededW = juce::GlyphArrangement::getStringWidthInt(pillFont, txt) + 8;
+                    EXPECT(btn->getWidth() >= minNeededW);
+                    ++verifiedPills;
+                }
+            }
+        }
+        EXPECT(verifiedPills == 3);
+    }
+
+    {
+        UI::AudioStemInspector stem;
+        UI::AudioStemInspector::BoundStemState st;
+        st.projectTrackIndex = 0;
+        st.audioTrackId = 1;
+        st.primaryClipId = 0;
+        st.trackName = "Neural Strings";
+        st.isNeuralStem = true;
+        stem.bindToAudioTrack(st);
+        stem.setLayoutMode(UI::AudioStemInspector::LayoutMode::CompactDock);
+        stem.setBounds(0, 0, 680, UI::AudioStemInspector::kCompactHeight);
+
+        const juce::Font normFont(juce::FontOptions(10.0f, juce::Font::bold));
+        bool foundNorm16 = false;
+        for (int i = 0; i < stem.getNumChildComponents(); ++i)
+        {
+            if (auto* btn = dynamic_cast<juce::TextButton*>(stem.getChildComponent(i)))
+            {
+                if (btn->getButtonText() == "NORM -16")
+                {
+                    foundNorm16 = true;
+                    EXPECT(btn->isVisible());
+                    EXPECT(btn->getWidth() >= juce::GlyphArrangement::getStringWidthInt(normFont, "NORM -16") + 8);
+                }
+            }
+        }
+        EXPECT(foundNorm16);
+    }
+
+    // 5. End-to-end VisualizationPanel Stem Studio pop-out + attached collapsible FX drawer + live FX(N) sync
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+        auto stemTrack = ps.addAudioTrack("Neural Strings", 0, true);
+        const int stemIdx = static_cast<int>(stemTrack.getProperty(Project::IDs::index, 0));
+        const int audioId = ps.getAudioTrackId(stemIdx);
+        const juce::String stemBusKey = Project::ProjectState::getTrackFxBusKey(stemTrack);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 44100.0);
+        engine.getAudioTrackEngine().addTrack("Neural Strings", audioId);
+
+        VisualizationPanel viz(appState, engine);
+        FXChainPanel fxPanel;
+        fxPanel.setProjectState(&ps);
+        viz.setBounds(0, 0, 1280, 720);
+        viz.showTab(0);
+        viz.selectTrackForTest(stemIdx);
+
+        viz.onDeviceStripFxChainChanged = [&](const juce::String& busKey, const FXChainData& chain) {
+            fxPanel.setChainForBus(busKey, chain, false);
+        };
+
+        auto* stemInspector = viz.getAudioStemInspector();
+        auto* strip = viz.getTrackDeviceStrip();
+        EXPECT(stemInspector != nullptr && strip != nullptr);
+        if (stemInspector == nullptr || strip == nullptr)
+            return;
+
+        EXPECT(stemInspector->isVisible());
+        EXPECT(!viz.isStemStudioPoppedOut());
+        EXPECT(stemInspector->getPreferredHeight() == 124);
+        EXPECT(stemInspector->getFxCount() == 0);
+        EXPECT(strip->isExternalInspectorDocked());
+
+        // Pop out into floating Stem Studio window
+        stemInspector->clickPopOutButtonForTest();
+        EXPECT(viz.isStemStudioPoppedOut());
+        EXPECT(stemInspector->isPoppedOut());
+        EXPECT(stemInspector->getLayoutMode() == UI::AudioStemInspector::LayoutMode::FullEditor);
+        EXPECT(stemInspector->getPreferredHeight() == 0);
+
+        auto* popContent = viz.getStemStudioPopOutContent();
+        EXPECT(popContent != nullptr);
+        if (popContent == nullptr)
+            return;
+
+        // Default FX drawer starts collapsed; zero overlapping children across min, default, and large sizes
+        EXPECT(!popContent->isFxDrawerExpanded());
+        const std::pair<int, int> testSizes[] = { { 640, 320 }, { 860, 440 }, { 1400, 760 } };
+        for (const auto& sz : testSizes)
+        {
+            popContent->setFxDrawerExpanded(false);
+            popContent->setBounds(0, 0, sz.first, sz.second);
+            EXPECT(popContent->hasZeroOverlappingChildren());
+
+            popContent->setFxDrawerExpanded(true);
+            popContent->setBounds(0, 0, sz.first, sz.second);
+            EXPECT(popContent->hasZeroOverlappingChildren());
+        }
+
+        // Clicking AudioStemInspector's FX button while popped out toggles the attached drawer
+        popContent->setFxDrawerExpanded(false);
+        EXPECT(!popContent->isFxDrawerExpanded());
+        if (stemInspector->onOpenFxChainClicked)
+            stemInspector->onOpenFxChainClicked(stemIdx);
+        EXPECT(popContent->isFxDrawerExpanded());
+
+        // Inserting FX inside attached drawer syncs ProjectState, FXChainPanel, TrackDeviceStrip, AND FX(N) badge (0 -> 1)
+        popContent->getAttachedFxStrip().insertFxForTest("clipper");
+        EXPECT(ps.getFXChainForBus(stemBusKey).containsIgnoreCase("clipper"));
+        EXPECT(fxPanel.getChainForBus(stemBusKey).size() == 1);
+        EXPECT(strip->getInlineFxSlotCount() == 1);
+        EXPECT(stemInspector->getFxCount() == 1);
+        EXPECT(popContent->getDrawerSummaryText().contains("FX Chain (1)"));
+
+        // Closing floating window re-docks cleanly to CompactDock (height == 124) with FX(1) preserved
+        viz.closeStemStudioPopOutForTest();
+        EXPECT(!viz.isStemStudioPoppedOut());
+        EXPECT(viz.getStemStudioPopOutContent() == nullptr);
+        EXPECT(!stemInspector->isPoppedOut());
+        EXPECT(stemInspector->getParentComponent() == &viz);
+        EXPECT(stemInspector->getLayoutMode() == UI::AudioStemInspector::LayoutMode::CompactDock);
+        EXPECT(stemInspector->getPreferredHeight() == 124);
+        EXPECT(stemInspector->getFxCount() == 1);
+        EXPECT(strip->isExternalInspectorDocked());
+
+        // Reverse sync while docked: adding FX in FXChainPanel immediately updates AudioStemInspector FX(N) (1 -> 2)
+        fxPanel.addUnitToTarget(stemBusKey, FXChainPanel::makeDefaultUnitForType("eq"), true);
+        EXPECT(stemInspector->getFxCount() == 2);
+    }
+
+    std::cout << "[PASS] Slice 16.1 Stem Studio Pop-Out, Live FX(N) Sync & UI Polish gate passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -7851,6 +8094,8 @@ int main()
     resetStore();
     testSlice16bTrackDeviceStripLayoutAndBidirectionalFxSync();
     testSlice16cUnifiedSynthConfiguratorAndDeepUiGate();
+    resetStore();
+    testSlice161StemStudioPopOutFxSyncAndUiPolishGate();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

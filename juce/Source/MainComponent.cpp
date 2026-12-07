@@ -5676,11 +5676,45 @@ void MainComponent::paint(juce::Graphics& g)
                              true);
     
     // Current activity status (right side)
-    g.setColour(AppColours::textSecondary);
+    statusBarRightBounds = statusTextArea;
+    if (isNeuralStemGenerating)
+    {
+        const double elapsedSec = juce::jmax(
+            0.0,
+            (juce::Time::getMillisecondCounterHiRes() - neuralStemPulseStartMs) * 0.001);
+        const float pulse = computeNeuralStemPulseAlpha(elapsedSec);
+        const auto pill = statusTextArea.toFloat().reduced(0.5f);
+
+        g.setColour(AppColours::mpcAccent.withAlpha(0.12f + 0.30f * pulse));
+        g.fillRoundedRectangle(pill, Layout::borderRadiusSM);
+        g.setColour(AppColours::mpcAccentStrong.withAlpha(0.35f + 0.55f * pulse));
+        g.drawRoundedRectangle(pill, Layout::borderRadiusSM, 1.25f);
+
+        auto textRow = statusTextArea.reduced(Layout::paddingMD, 0);
+        auto dotSlot = textRow.removeFromLeft(12);
+        constexpr float kDotSize = 6.0f;
+        const juce::Rectangle<float> dotBounds(
+            static_cast<float>(dotSlot.getCentreX()) - kDotSize * 0.5f,
+            static_cast<float>(dotSlot.getCentreY()) - kDotSize * 0.5f,
+            kDotSize,
+            kDotSize);
+        g.setColour(AppColours::mpcAccentStrong.withAlpha(0.45f + 0.55f * pulse));
+        g.fillEllipse(dotBounds);
+
+        g.setColour(AppColours::textPrimary.interpolatedWith(AppColours::mpcAccentStrong, 0.25f + 0.25f * pulse));
         g.drawText(currentStatus,
-                             statusTextArea.reduced(Layout::paddingMD, 0),
-                             juce::Justification::centredRight,
-                             true);
+                   textRow,
+                   juce::Justification::centredRight,
+                   true);
+    }
+    else
+    {
+        g.setColour(AppColours::textSecondary);
+        g.drawText(currentStatus,
+                   statusTextArea.reduced(Layout::paddingMD, 0),
+                   juce::Justification::centredRight,
+                   true);
+    }
   }
 
 void MainComponent::resized()
@@ -10096,6 +10130,15 @@ void MainComponent::timerCallback()
     // 0. Keep Master WAV fader dim state synced and advance any active gain-safety ramp
     syncPlaybackModeAndSafetyRamp(true);
     tickMasterWavSafetyRamp();
+
+    // 0b. Lightweight breathing pulse repaint ONLY while a Neural Stem generation is active
+    if (isNeuralStemGenerating)
+    {
+        if (!statusBarRightBounds.isEmpty())
+            repaint(statusBarRightBounds);
+        else
+            repaint(getLocalBounds().removeFromBottom(Layout::statusBarHeight));
+    }
 
     // 1. Check Count-In completion (30 Hz -> launches audio recording cleanly on downbeat)
     auto& ate = audioEngine.getAudioTrackEngine();

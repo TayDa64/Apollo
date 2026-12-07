@@ -2615,9 +2615,23 @@ private:
                     if (ok && result.isObject())
                     {
                         safeThis->applyServerStatusPayload(result);
-                        safeThis->tab.setFeedbackMessage(
-                            "Local GPU Stem Server: " + safeThis->getLocalGpuStatusText(),
-                            AppColours::success);
+                        auto* obj = result.getDynamicObject();
+                        const bool callOk = (obj == nullptr || !obj->hasProperty("ok")) ? true : (bool)obj->getProperty("ok");
+                        const juce::String errText = (obj != nullptr && obj->hasProperty("error"))
+                            ? obj->getProperty("error").toString().trim()
+                            : juce::String();
+                        if (!callOk && errText.isNotEmpty())
+                        {
+                            safeThis->setLocalGpuStatusBadge("Stopped (" + errText + ")", AppColours::warning);
+                            safeThis->tab.setFeedbackMessage("Start GPU error: " + errText, AppColours::warning);
+                        }
+                        else
+                        {
+                            safeThis->tab.setFeedbackMessage(
+                                "Local GPU Stem Server: " + safeThis->getLocalGpuStatusText(),
+                                AppColours::success);
+                            safeThis->triggerProbe(false);
+                        }
                     }
                     else
                     {
@@ -3053,10 +3067,13 @@ private:
                 juce::URL url(urlCopy);
                 url = url.withPOSTData(payloadJson);
 
+                const int timeoutMs = (method == "stems/start_local")
+                    ? 20000
+                    : ((method == "stems/stop_local" || method == "stems/offload_vram") ? 10000 : 3500);
                 int statusCode = 0;
                 auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
                                    .withExtraHeaders("Content-Type: application/json\r\n")
-                                   .withConnectionTimeoutMs(3000)
+                                   .withConnectionTimeoutMs(timeoutMs)
                                    .withStatusCode(&statusCode);
 
                 if (auto stream = url.createInputStream(options))

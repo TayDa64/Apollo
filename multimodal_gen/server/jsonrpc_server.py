@@ -28,6 +28,7 @@ import json
 import logging
 import re
 import signal
+import socket
 import sys
 import threading
 import time
@@ -181,6 +182,28 @@ class _JSONRPCRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+
+class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that prevents Windows SO_REUSEADDR port shadowing.
+
+    On Windows, Python's ``HTTPServer`` sets ``allow_reuse_address = True``
+    (``SO_REUSEADDR``), allowing a second process to bind the same ``host:port``
+    while Windows silently routes traffic to the older stale listener.
+    Disabling ``allow_reuse_address`` and setting ``SO_EXCLUSIVEADDRUSE`` on
+    ``win32`` ensures port conflicts fail fast with ``OSError``.
+    """
+
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_EXCLUSIVEADDRUSE,
+                1,
+            )
+        super().server_bind()
 
 
 # ---------------------------------------------------------------------------
@@ -2264,7 +2287,7 @@ class MusicGenJSONRPCServer:
 
     def _create_httpd(self) -> None:
         """Create and configure the underlying ThreadingHTTPServer."""
-        self._httpd = ThreadingHTTPServer(
+        self._httpd = _ExclusiveThreadingHTTPServer(
             (self.host, self.port),
             _JSONRPCRequestHandler,
         )

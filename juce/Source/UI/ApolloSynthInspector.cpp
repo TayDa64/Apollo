@@ -1846,17 +1846,38 @@ void ApolloSynthInspector::resized()
     modifiedDotBounds = {};
     basicModeTitleBounds = {};
 
-    // Left: 1-Click Engine Switcher Pill Bar (>= 620 px) or compact Engine ComboBox (< 620 px)
-    const bool showEnginePills = (bounds.getWidth() >= kEnginePillCollapseThresholdPx);
+    // Left: 1-Click Engine Switcher Pill Bar or compact Engine ComboBox when narrow
+    auto pillFont = getLookAndFeel().getTextButtonFont(enginePillButtons[0], 19);
+    if (enginePillButtons[0].getProperties().contains("fontSize"))
+    {
+        const float customSize = static_cast<float>(enginePillButtons[0].getProperties().getWithDefault("fontSize", 0.0));
+        if (customSize > 4.0f)
+            pillFont = pillFont.withHeight(customSize);
+    }
+
+    std::array<int, kNumEngines> pillWidths {};
+    int totalPillWidth = 0;
+    for (int i = 0; i < kNumEngines; ++i)
+    {
+        const int measuredW = juce::GlyphArrangement::getStringWidthInt(pillFont, kEnginePillNames[i]) + 14;
+        pillWidths[(size_t)i] = juce::jmax(44, measuredW);
+        totalPillWidth += pillWidths[(size_t)i];
+        if (i + 1 < kNumEngines)
+            totalPillWidth += 1;
+    }
+
+    const int minRightAndPresetReserve = basicMode ? 160 : 320;
+    const int effectivePillThreshold = juce::jmax(kEnginePillCollapseThresholdPx,
+                                                  totalPillWidth + minRightAndPresetReserve);
+    const bool showEnginePills = (bounds.getWidth() >= effectivePillThreshold);
     if (showEnginePills)
     {
         engineCombo.setVisible(false);
         engineCombo.setBounds(0, 0, 0, 0);
 
-        static constexpr int kPillWidths[kNumEngines] = { 34, 40, 45, 34, 38, 50 };
         for (int i = 0; i < kNumEngines; ++i)
         {
-            const int w = kPillWidths[i];
+            const int w = pillWidths[(size_t)i];
             if (headerRow.getWidth() >= w)
             {
                 enginePillButtons[(size_t)i].setVisible(true);

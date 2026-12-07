@@ -384,6 +384,36 @@ public:
         return juce::JSON::toString(AgentBridgeClient::buildJsonRpcEnvelope("stems/generate", juce::var(p.get()), reqId), true);
     }
 
+    /** Slice 16.1: Smooth 0.6 Hz breathing cycle [0..1] for bottom-right Neural Stem generating pill. */
+    static inline float computeNeuralStemPulseAlpha(double elapsedSeconds) noexcept
+    {
+        const double safeElapsed = juce::jmax(0.0, elapsedSeconds);
+        constexpr double kTwoPi = 2.0 * juce::MathConstants<double>::pi;
+        const double wave = 0.5 * (1.0 - std::cos(kTwoPi * 0.6 * safeElapsed));
+        return juce::jlimit(0.0f, 1.0f, static_cast<float>(wave));
+    }
+
+    /** Slice 12/16.1: Format Neural Stem RPC error truthfully (preserving Local GPU error details). */
+    static inline juce::String formatNeuralStemFailure(const AgentBridgeClient::RpcResponse& resp)
+    {
+        auto* resObj = resp.result.getDynamicObject();
+        const juce::String status = resObj ? resObj->getProperty("status").toString() : juce::String();
+        const juce::String errMsg = resObj ? resObj->getProperty("error_message").toString().trim() : juce::String();
+        if (status.equalsIgnoreCase("unavailable"))
+        {
+            if (errMsg.isNotEmpty()
+                && !errMsg.containsIgnoreCase("disabled")
+                && !errMsg.containsIgnoreCase("not configured"))
+            {
+                return errMsg;
+            }
+            return "Neural Stems not configured - open Setup -> Neural Stems";
+        }
+        if (errMsg.isNotEmpty())
+            return errMsg;
+        return resp.errorMessage.isNotEmpty() ? resp.errorMessage : juce::String("Neural Stem generation failed");
+    }
+
     /** Slice 10C guard: returns true if a generated asset path/ID is a raw single-shot audio file (.wav/.aif/.flac/etc.). */
     static inline bool isSingleShotAudioSamplePath(const juce::String& pathOrId)
     {
@@ -650,6 +680,9 @@ private:
     bool notifyingConnectionStatus = false;
     float currentProgress = 0.0f;
     juce::String currentStatus = "Ready";
+    bool isNeuralStemGenerating = false;
+    double neuralStemPulseStartMs = 0.0;
+    juce::Rectangle<int> statusBarRightBounds;
     juce::String currentGenre = "auto";  // Default genre (synced with GenreSelector)
     juce::String currentSongPrompt;
     juce::String currentSongGenre;
@@ -806,6 +839,9 @@ private:
                                         const juce::File& stemsDir,
                                         const juce::File& bedFile)
     {
+        if (!isNeuralStemGenerating)
+            neuralStemPulseStartMs = juce::Time::getMillisecondCounterHiRes();
+        isNeuralStemGenerating = true;
         notifyNeuralStemStatus("Rendering Bar " + juce::String(startBar) + "-" + juce::String(startBar + bars - 1)
                                + (mode == "rhythm_bed" ? " rhythm bed..." : " full-mix bed..."), AppColours::info, false);
         juce::Component::SafePointer<MainComponent> safeThis(this);
@@ -869,7 +905,12 @@ private:
         auto postStatus = [safeThis](const juce::String& msg) {
             juce::MessageManager::callAsync([safeThis, msg]() {
                 if (safeThis != nullptr)
+                {
+                    if (!safeThis->isNeuralStemGenerating)
+                        safeThis->neuralStemPulseStartMs = juce::Time::getMillisecondCounterHiRes();
+                    safeThis->isNeuralStemGenerating = true;
                     safeThis->notifyNeuralStemStatus(msg, AppColours::info, false);
+                }
             });
         };
 
@@ -946,6 +987,9 @@ private:
             ? (mode == "rhythm_bed" ? " (conditioned on rhythm bed)..." : " (conditioned on full mix)...")
             : "...";
         const juce::String generatingMsg = "Generating Neural " + roleTitle + " stem" + suffix;
+        if (!isNeuralStemGenerating)
+            neuralStemPulseStartMs = juce::Time::getMillisecondCounterHiRes();
+        isNeuralStemGenerating = true;
         notifyNeuralStemStatus(generatingMsg, AppColours::info, false);
 
         const juce::String endpoint = promptPanel ? promptPanel->getRsiBridgeClient().getEndpointUrl() : juce::String("http://127.0.0.1:8765");
@@ -970,6 +1014,11 @@ private:
                     bedFile.deleteFile();
                 if (safeThis == nullptr)
                     return;
+                safeThis->isNeuralStemGenerating = false;
+                if (!safeThis->statusBarRightBounds.isEmpty())
+                    safeThis->repaint(safeThis->statusBarRightBounds);
+                else
+                    safeThis->repaint();
                 if (safeThis->visualizationPanel != nullptr)
                     safeThis->visualizationPanel->refreshRecentFiles();
                 auto* resObj = resp.result.getDynamicObject();
@@ -1014,18 +1063,6 @@ private:
             }
         }
         return out.trim();
-    }
-
-    static inline juce::String formatNeuralStemFailure(const AgentBridgeClient::RpcResponse& resp)
-    {
-        auto* resObj = resp.result.getDynamicObject();
-        const juce::String status = resObj ? resObj->getProperty("status").toString() : juce::String();
-        if (status.equalsIgnoreCase("unavailable"))
-            return "Neural Stems not configured - open Setup -> Neural Stems";
-        const juce::String errMsg = resObj ? resObj->getProperty("error_message").toString() : juce::String();
-        if (errMsg.isNotEmpty())
-            return errMsg;
-        return resp.errorMessage.isNotEmpty() ? resp.errorMessage : juce::String("Neural Stem generation failed");
     }
 
     static inline AgentBridgeClient::RpcResponse postNeuralStemRpcSync(const juce::String& endpointUrl,

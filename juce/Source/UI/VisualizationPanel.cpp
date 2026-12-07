@@ -1054,6 +1054,12 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
         }
     };
     audioStemInspector->onOpenFxChainClicked = [this](int trackIdx) {
+        if (audioStemInspector != nullptr && audioStemInspector->isPoppedOut()
+            && stemStudioPopOutContent != nullptr)
+        {
+            stemStudioPopOutContent->setFxDrawerExpanded(!stemStudioPopOutContent->isFxDrawerExpanded());
+            return;
+        }
         listeners.call([trackIdx](Listener& l) {
             l.trackOpenFxChainRequested(trackIdx);
         });
@@ -1064,6 +1070,9 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     audioStemInspector->onCollapsedToggled = [this]() {
         resized();
         repaint();
+    };
+    audioStemInspector->onPopOutToggled = [this](bool wantPopOut) {
+        setStemStudioPoppedOut(wantPopOut);
     };
     addChildComponent(*audioStemInspector);
 
@@ -1086,6 +1095,13 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
             const juce::String chainJson = juce::JSON::toString(chainVar, true);
             appState.getProjectState().setFXChainForBus(busKey, chainJson);
             applyTrackDeviceStripFxChainToEngine(busKey, chain);
+            if (boundAudioStemBusKey.isNotEmpty() && busKey == boundAudioStemBusKey)
+            {
+                if (audioStemInspector != nullptr)
+                    audioStemInspector->setFxCount(chain.size());
+                if (stemStudioPopOutContent != nullptr)
+                    stemStudioPopOutContent->setFxChain(busKey, chain);
+            }
         }
         if (onDeviceStripFxChainChanged)
             onDeviceStripFxChainChanged(busKey, chain);
@@ -1364,6 +1380,32 @@ VisualizationPanel::~VisualizationPanel()
         trackDeviceStrip->onPreferredHeightChanged = nullptr;
     }
 
+    if (audioStemInspector != nullptr)
+    {
+        audioStemInspector->onPopOutToggled = nullptr;
+        audioStemInspector->onOpenFxChainClicked = nullptr;
+        audioStemInspector->onOpenInArrangeClicked = nullptr;
+        audioStemInspector->onCollapsedToggled = nullptr;
+    }
+
+    if (stemStudioPopOutWindow != nullptr)
+    {
+        stemStudioPopOutWindow->onWindowClosed = nullptr;
+        stemStudioPopOutWindow->clearContentComponent();
+        stemStudioPopOutWindow->setVisible(false);
+        stemStudioPopOutWindow.reset();
+    }
+
+    if (stemStudioPopOutContent != nullptr)
+    {
+        stemStudioPopOutContent->onFxChainChanged = nullptr;
+        stemStudioPopOutContent->onFxParamLiveChanged = nullptr;
+        stemStudioPopOutContent->onOpenFullFxDrawerRequested = nullptr;
+        stemStudioPopOutContent->onFxDrawerToggled = nullptr;
+        stemStudioPopOutContent->detachHostedInspector();
+        stemStudioPopOutContent.reset();
+    }
+
     if (synthInspectorPopOutWindow != nullptr)
     {
         synthInspectorPopOutWindow->onWindowClosed = nullptr;
@@ -1477,10 +1519,14 @@ void VisualizationPanel::resized()
         && currentTab == 0
         && audioStemInspector != nullptr
         && audioStemInspector->isVisible()
+        && !audioStemInspector->isPoppedOut()
+        && audioStemInspector->getParentComponent() == this
         && audioStemInspector->getLayoutMode() == UI::AudioStemInspector::LayoutMode::CompactDock;
     const bool showFullAudioStemInspector = (currentTab == 1)
         && audioStemInspector != nullptr
         && audioStemInspector->isVisible()
+        && !audioStemInspector->isPoppedOut()
+        && audioStemInspector->getParentComponent() == this
         && audioStemInspector->getLayoutMode() == UI::AudioStemInspector::LayoutMode::FullEditor;
     const bool showDeviceStrip = (currentTab == 0 || currentTab == 1)
         && !showFullAudioStemInspector
@@ -1508,6 +1554,13 @@ void VisualizationPanel::resized()
 
     const bool hasDockedTrackInspector = (showDefaultSynth || showDockedInspector || showDockedAudioStemInspector)
         && synthStripHeight > 0;
+    const bool externalInspectorDockedBeside = (showDockedInspector || showDockedAudioStemInspector)
+        && synthStripHeight > 0;
+    if (trackDeviceStrip != nullptr
+        && trackDeviceStrip->isExternalInspectorDocked() != externalInspectorDockedBeside)
+    {
+        trackDeviceStrip->setExternalInspectorDocked(externalInspectorDockedBeside);
+    }
     const bool dockSideBySide = showDeviceStrip
         && !trackDeviceStrip->isCollapsed()
         && hasDockedTrackInspector
@@ -3313,7 +3366,8 @@ void VisualizationPanel::refreshAudioStemInspectorFromProjectState()
 
     if (shouldShow)
     {
-        const auto targetMode = (currentTab == 1)
+        const bool isPopped = audioStemInspector->isPoppedOut();
+        const auto targetMode = (isPopped || currentTab == 1)
             ? UI::AudioStemInspector::LayoutMode::FullEditor
             : UI::AudioStemInspector::LayoutMode::CompactDock;
         if (audioStemInspector->getLayoutMode() != targetMode)
@@ -3366,7 +3420,9 @@ void VisualizationPanel::refreshAudioStemInspectorFromProjectState()
             }
         }
 
+        const juce::String stemBusKey = Project::ProjectState::getTrackFxBusKey(trackNode);
         boundAudioStemTrackId = state.audioTrackId;
+        boundAudioStemBusKey = stemBusKey;
         boundAudioStemClipId = chosenClipId;
         boundAudioStemClipStartSec = 0.0;
         boundAudioStemClipDurSec = 0.0;
@@ -3398,19 +3454,10 @@ void VisualizationPanel::refreshAudioStemInspectorFromProjectState()
             || clipPath.containsIgnoreCase("/stems/")
             || clipPath.containsIgnoreCase("\\stems\\");
 
-        int fxCount = (state.audioTrackId > 0)
-            ? audioEngine.getAudioTrackEngine().getTrackFXCount(state.audioTrackId)
-            : 0;
+        const auto stemFxChain = parseFxChainJsonString(ps.getFXChainForBus(stemBusKey));
+        int fxCount = stemFxChain.size();
         if (fxCount == 0 && state.audioTrackId > 0)
-        {
-            const juce::String fxJson = ps.getAudioTrackFXChain(state.audioTrackId, activeTrackIdx);
-            if (fxJson.trim().length() > 2)
-            {
-                const auto parsed = juce::JSON::parse(fxJson);
-                if (auto* arr = parsed.getArray())
-                    fxCount = arr->size();
-            }
-        }
+            fxCount = audioEngine.getAudioTrackEngine().getTrackFXCount(state.audioTrackId);
         state.fxCount = fxCount;
 
         double sampleRate = 44100.0;
@@ -3427,29 +3474,48 @@ void VisualizationPanel::refreshAudioStemInspectorFromProjectState()
             audioStemInspector->bindToAudioTrack(state, decoded, sampleRate);
         }
 
-        if (!audioStemInspector->isVisible())
+        if (isPopped)
         {
-            audioStemInspector->setVisible(true);
-            needsLayout = true;
+            if (stemStudioPopOutWindow != nullptr)
+                stemStudioPopOutWindow->setName("Apollo Stem Studio - " + state.trackName);
+            if (stemStudioPopOutContent != nullptr)
+            {
+                juce::ScopedValueSetter<bool> guard(isUpdatingTrackDeviceStrip, true);
+                stemStudioPopOutContent->setTargetInfo(stemBusKey, state.trackName);
+                stemStudioPopOutContent->setFxChain(stemBusKey, stemFxChain);
+            }
+            if (pianoRoll != nullptr && pianoRoll->isAudioInspectorOverlayMode())
+            {
+                pianoRoll->setAudioInspectorOverlayMode(false);
+                needsLayout = true;
+            }
         }
+        else
+        {
+            if (!audioStemInspector->isVisible())
+            {
+                audioStemInspector->setVisible(true);
+                needsLayout = true;
+            }
 
-        if (currentTab == 1)
-        {
-            if (pianoRoll != nullptr && !pianoRoll->isAudioInspectorOverlayMode())
+            if (currentTab == 1)
             {
-                pianoRoll->setAudioInspectorOverlayMode(true);
+                if (pianoRoll != nullptr && !pianoRoll->isAudioInspectorOverlayMode())
+                {
+                    pianoRoll->setAudioInspectorOverlayMode(true);
+                    needsLayout = true;
+                }
+                if (mpcPadDeck != nullptr && mpcPadDeck->isVisible())
+                {
+                    mpcPadDeck->setVisible(false);
+                    needsLayout = true;
+                }
+            }
+            else if (pianoRoll != nullptr && pianoRoll->isAudioInspectorOverlayMode())
+            {
+                pianoRoll->setAudioInspectorOverlayMode(false);
                 needsLayout = true;
             }
-            if (mpcPadDeck != nullptr && mpcPadDeck->isVisible())
-            {
-                mpcPadDeck->setVisible(false);
-                needsLayout = true;
-            }
-        }
-        else if (pianoRoll != nullptr && pianoRoll->isAudioInspectorOverlayMode())
-        {
-            pianoRoll->setAudioInspectorOverlayMode(false);
-            needsLayout = true;
         }
 
         if (!isTimerRunning())
@@ -3458,10 +3524,16 @@ void VisualizationPanel::refreshAudioStemInspectorFromProjectState()
     else
     {
         boundAudioStemTrackId = -1;
+        boundAudioStemBusKey.clear();
         boundAudioStemClipId.clear();
         boundAudioStemClipStartSec = 0.0;
         boundAudioStemClipDurSec = 0.0;
 
+        if (audioStemInspector->isPoppedOut())
+        {
+            setStemStudioPoppedOut(false);
+            needsLayout = true;
+        }
         if (audioStemInspector->isVisible())
         {
             audioStemInspector->setVisible(false);
@@ -3490,6 +3562,172 @@ void VisualizationPanel::refreshAudioStemInspectorFromProjectState()
         resized();
         repaint();
     }
+}
+
+void VisualizationPanel::setStemStudioPoppedOut(bool shouldPopOut)
+{
+    if (audioStemInspector == nullptr || isChangingStemPopOut)
+        return;
+
+    juce::ScopedValueSetter<bool> popOutGuard(isChangingStemPopOut, true);
+
+    if (shouldPopOut)
+    {
+        if (audioStemInspector->isPoppedOut() && stemStudioPopOutWindow != nullptr)
+        {
+            stemStudioPopOutWindow->present(UI::StemStudioPopOutContent::kDefaultWidth,
+                                            UI::StemStudioPopOutContent::kDefaultHeight,
+                                            this);
+            return;
+        }
+
+        auto& ps = appState.getProjectState();
+        int activeTrackIdx = audioStemInspector->getBoundTrackIndex();
+        if (activeTrackIdx < 0)
+            activeTrackIdx = (currentTab == 1 && pianoRoll != nullptr) ? pianoRoll->getSoloedTrack() : selectedTrackIndex;
+        if (activeTrackIdx < 0)
+            activeTrackIdx = 0;
+
+        auto trackNode = ps.findTrackNode(activeTrackIdx);
+        juce::String trackName = trackNode.isValid()
+            ? trackNode.getProperty(Project::IDs::name).toString().trim()
+            : juce::String();
+        if (trackName.isEmpty())
+            trackName = "Audio " + juce::String(activeTrackIdx + 1);
+        const juce::String busKey = trackNode.isValid()
+            ? Project::ProjectState::getTrackFxBusKey(trackNode)
+            : (boundAudioStemBusKey.isNotEmpty()
+                   ? boundAudioStemBusKey
+                   : Project::ProjectState::getMidiTrackFxBusKey(activeTrackIdx));
+        boundAudioStemBusKey = busKey;
+
+        removeChildComponent(audioStemInspector.get());
+        audioStemInspector->setCollapsed(false);
+        audioStemInspector->setPoppedOut(true);
+
+        stemStudioPopOutContent = std::make_unique<UI::StemStudioPopOutContent>(audioStemInspector.get());
+        stemStudioPopOutContent->setTargetInfo(busKey, trackName);
+        {
+            juce::ScopedValueSetter<bool> guard(isUpdatingTrackDeviceStrip, true);
+            const auto chain = parseFxChainJsonString(ps.getFXChainForBus(busKey));
+            stemStudioPopOutContent->setFxChain(busKey, chain);
+        }
+
+        stemStudioPopOutContent->onFxParamLiveChanged = [this](const juce::String& bk,
+                                                               const juce::String& slotId,
+                                                               const juce::String& paramKey,
+                                                               float value) {
+            if (isUpdatingTrackDeviceStrip)
+                return;
+            applyTrackDeviceStripLiveParamToEngine(bk, slotId, paramKey, value);
+        };
+        stemStudioPopOutContent->onFxChainChanged = [this](const juce::String& bk, const FXChainData& ch) {
+            if (isUpdatingTrackDeviceStrip)
+                return;
+            {
+                juce::ScopedValueSetter<bool> guard(isUpdatingTrackDeviceStrip, true);
+                const juce::var chainVar = serializeFxChainToVar(ch);
+                const juce::String chainJson = juce::JSON::toString(chainVar, true);
+                appState.getProjectState().setFXChainForBus(bk, chainJson);
+                applyTrackDeviceStripFxChainToEngine(bk, ch);
+                if (trackDeviceStrip != nullptr && trackDeviceStrip->getActiveBusKey() == bk)
+                    trackDeviceStrip->setFxChain(bk, ch);
+                if (audioStemInspector != nullptr)
+                    audioStemInspector->setFxCount(ch.size());
+            }
+            if (onDeviceStripFxChainChanged)
+                onDeviceStripFxChainChanged(bk, ch);
+        };
+        stemStudioPopOutContent->onOpenFullFxDrawerRequested = [this](const juce::String& bk) {
+            if (onDeviceStripOpenFullFxDrawerRequested)
+            {
+                onDeviceStripOpenFullFxDrawerRequested(bk);
+                return;
+            }
+            const int fallbackIdx = juce::jmax(0, selectedTrackIndex);
+            listeners.call([fallbackIdx](Listener& l) {
+                l.trackOpenFxChainRequested(fallbackIdx);
+            });
+        };
+
+        const juce::String title = "Apollo Stem Studio - " + trackName;
+        stemStudioPopOutWindow = std::make_unique<FloatingToolWindow>(
+            title, AppColours::surface, stemStudioPopOutContent.get());
+        stemStudioPopOutWindow->setResizeLimits(UI::StemStudioPopOutContent::kMinWidth,
+                                                UI::StemStudioPopOutContent::kMinHeight,
+                                                1920,
+                                                1080);
+        juce::Component::SafePointer<VisualizationPanel> safeThis(this);
+        stemStudioPopOutWindow->onWindowClosed = [safeThis]() {
+            if (safeThis != nullptr)
+                safeThis->setStemStudioPoppedOut(false);
+        };
+
+        stemStudioPopOutWindow->present(UI::StemStudioPopOutContent::kDefaultWidth,
+                                        UI::StemStudioPopOutContent::kDefaultHeight,
+                                        this);
+        stemStudioPopOutContent->setVisible(true);
+        stemStudioPopOutContent->resized();
+        audioStemInspector->setVisible(true);
+        audioStemInspector->resized();
+
+        if (pianoRoll != nullptr && pianoRoll->isAudioInspectorOverlayMode())
+            pianoRoll->setAudioInspectorOverlayMode(false);
+
+        resized();
+        repaint();
+    }
+    else
+    {
+        const bool alreadyCleanlyDocked = !audioStemInspector->isPoppedOut()
+            && stemStudioPopOutWindow == nullptr
+            && stemStudioPopOutContent == nullptr
+            && audioStemInspector->getParentComponent() == this;
+        if (alreadyCleanlyDocked)
+            return;
+
+        // Keep callback closure alive on the stack if invoked from FloatingToolWindow::closeButtonPressed()
+        std::function<void()> savedCloseCallback;
+        if (stemStudioPopOutWindow != nullptr)
+        {
+            savedCloseCallback = std::move(stemStudioPopOutWindow->onWindowClosed);
+            stemStudioPopOutWindow->clearContentComponent();
+            stemStudioPopOutWindow->setVisible(false);
+            stemStudioPopOutWindow.reset();
+        }
+
+        if (stemStudioPopOutContent != nullptr)
+        {
+            stemStudioPopOutContent->onFxChainChanged = nullptr;
+            stemStudioPopOutContent->onFxParamLiveChanged = nullptr;
+            stemStudioPopOutContent->onOpenFullFxDrawerRequested = nullptr;
+            stemStudioPopOutContent->onFxDrawerToggled = nullptr;
+            stemStudioPopOutContent->detachHostedInspector();
+            stemStudioPopOutContent.reset();
+        }
+
+        addChildComponent(*audioStemInspector);
+        audioStemInspector->setPoppedOut(false);
+        audioStemInspector->setCollapsed(false);
+        audioStemInspector->setLayoutMode(currentTab == 1
+                                              ? UI::AudioStemInspector::LayoutMode::FullEditor
+                                              : UI::AudioStemInspector::LayoutMode::CompactDock);
+
+        refreshAudioStemInspectorFromProjectState();
+        refreshTrackDeviceStripFromProjectState();
+        resized();
+        if (audioStemInspector->isVisible())
+            audioStemInspector->resized();
+        repaint();
+    }
+}
+
+void VisualizationPanel::closeStemStudioPopOutForTest()
+{
+    if (stemStudioPopOutWindow != nullptr)
+        stemStudioPopOutWindow->closeButtonPressed();
+    else
+        setStemStudioPoppedOut(false);
 }
 
 FXChainData VisualizationPanel::parseFxChainJsonString(const juce::String& jsonText)
@@ -3576,6 +3814,8 @@ void VisualizationPanel::refreshTrackDeviceStripFromProjectState()
     const bool fullAudioOverlay = (currentTab == 1)
         && audioStemInspector != nullptr
         && audioStemInspector->isVisible()
+        && !audioStemInspector->isPoppedOut()
+        && audioStemInspector->getParentComponent() == this
         && audioStemInspector->getLayoutMode() == UI::AudioStemInspector::LayoutMode::FullEditor;
     const bool shouldShow = (currentTab == 0 || currentTab == 1) && !fullAudioOverlay;
 
@@ -3623,12 +3863,36 @@ void VisualizationPanel::refreshTrackDeviceStripFromProjectState()
         }
     }
 
+    const bool externalInspectorDockedBeside =
+        (!defaultSynthGroup.isVisible()
+         && ((synthInspector != nullptr && synthInspector->isVisible()
+              && !synthInspector->isPoppedOut() && synthInspector->getParentComponent() == this)
+             || (currentTab == 0 && audioStemInspector != nullptr && audioStemInspector->isVisible()
+                 && !audioStemInspector->isPoppedOut() && audioStemInspector->getParentComponent() == this
+                 && audioStemInspector->getLayoutMode() == UI::AudioStemInspector::LayoutMode::CompactDock)));
+
     {
         juce::ScopedValueSetter<bool> guard(isUpdatingTrackDeviceStrip, true);
+        trackDeviceStrip->setExternalInspectorDocked(externalInspectorDockedBeside);
         trackDeviceStrip->setTargetInfo(trackBusKey, targetName, badge, accent);
         const juce::String effectiveBusKey = trackDeviceStrip->getActiveBusKey();
         const auto chain = parseFxChainJsonString(ps.getFXChainForBus(effectiveBusKey));
         trackDeviceStrip->setFxChain(effectiveBusKey, chain);
+
+        // Slice 16.1: Keep AudioStemInspector FX (N) badge & floating Stem Studio FX drawer live-synced
+        const juce::String stemSyncBusKey = boundAudioStemBusKey.isNotEmpty()
+            ? boundAudioStemBusKey
+            : ((trackNode.isValid() && Project::ProjectState::isAudioTrack(trackNode)) ? trackBusKey : juce::String());
+        if (stemSyncBusKey.isNotEmpty())
+        {
+            const auto stemChain = (stemSyncBusKey == effectiveBusKey)
+                ? chain
+                : parseFxChainJsonString(ps.getFXChainForBus(stemSyncBusKey));
+            if (audioStemInspector != nullptr)
+                audioStemInspector->setFxCount(stemChain.size());
+            if (stemStudioPopOutContent != nullptr)
+                stemStudioPopOutContent->setFxChain(stemSyncBusKey, stemChain);
+        }
     }
 
     const bool visChanged = (trackDeviceStrip->isVisible() != shouldShow);

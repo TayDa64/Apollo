@@ -73,6 +73,21 @@ public:
     void setDeepMode(bool shouldUseDeepHeight);
     bool isDeepMode() const noexcept { return deepMode; }
 
+    /** When true, hides the redundant CompactBusCard for track targets when no Slot 0
+        component is docked (so inline FX cards + '+' start cleanly at the left edge),
+        while still showing CompactBusCard when pivoted to Master/Drums/Bass/Melodic. */
+    void setExternalInspectorDocked(bool externalDocked);
+    bool isExternalInspectorDocked() const noexcept { return externalInspectorDocked; }
+
+    /** Show or hide the built-in 26 px header bar (default true; hidden inside
+        StemStudioPopOutContent's collapsible FX drawer which supplies its own header). */
+    void setHeaderVisible(bool visible);
+    bool isHeaderVisible() const noexcept { return headerVisible; }
+
+    /** Open the contextual categorized FX + presets insert menu anchored to targetComponent
+        (defaults to the inline '+' button). */
+    void showInsertMenu(juce::Component* targetComponent = nullptr);
+
     //==========================================================================
     // Callbacks
     //==========================================================================
@@ -114,6 +129,7 @@ private:
     class FxRackCanvas;
 
     bool isBusTargetKey(const juce::String& key) const noexcept;
+    bool shouldHideSlotZeroArea() const noexcept;
     juce::String displayNameForActiveTarget() const;
     juce::String badgeForActiveTarget() const;
     juce::Colour accentForActiveTarget() const;
@@ -122,7 +138,6 @@ private:
     void updateSlotZeroVisibility();
     void rebuildFxCards();
     void layoutFxRackContent();
-    void showInsertMenu();
     void applyPresetToActiveBus(const juce::String& presetId);
     void emitChainChanged();
     void emitParamLiveChanged(const juce::String& slotId,
@@ -132,6 +147,8 @@ private:
     // State
     bool collapsed = false;
     bool deepMode = false;
+    bool externalInspectorDocked = false;
+    bool headerVisible = true;
     bool updatingControls = false;
 
     juce::String trackTargetBusKey = "track_0";

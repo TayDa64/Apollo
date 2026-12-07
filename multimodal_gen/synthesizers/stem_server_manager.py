@@ -56,10 +56,10 @@ def is_pid_alive(pid: int) -> bool:
 
             process_query_limited = 0x1000
             still_active = 259
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
             handle = kernel32.OpenProcess(process_query_limited, False, pid_int)
             if not handle:
-                return ctypes.GetLastError() == 5  # type: ignore[attr-defined]
+                return ctypes.get_last_error() == 5  # type: ignore[attr-defined]
             try:
                 exit_code = ctypes.c_ulong(0)
                 if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
@@ -384,9 +384,20 @@ class LocalStemServerManager:
                 return True
             child_pid = int(data.get("pid") or 0)
             owner_pid = int(data.get("managed_by_pid") or 0)
-            if (child_pid > 0 and is_pid_alive(child_pid)) or (
-                owner_pid > 0 and owner_pid != os.getpid() and is_pid_alive(owner_pid)
-            ):
+            started_at = float(data.get("started_at") or 0.0)
+            age_seconds = max(0.0, time.time() - started_at) if started_at > 0.0 else 9999.0
+
+            # Once the child GPU server PID is recorded, child liveness is authoritative:
+            # if the child server is dead, the lock is stale even if Windows recycled owner_pid.
+            if child_pid > 0:
+                if is_pid_alive(child_pid):
+                    return False
+                lock_path.unlink(missing_ok=True)
+                return True
+
+            # Pre-spawn handshake (child_pid == 0): only valid while another live owner
+            # is within a short spawn window (< 20s) so recycled/crashed PIDs never deadlock.
+            if owner_pid > 0 and owner_pid != os.getpid() and age_seconds < 20.0 and is_pid_alive(owner_pid):
                 return False
             lock_path.unlink(missing_ok=True)
             return True

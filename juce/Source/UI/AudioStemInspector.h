@@ -19,6 +19,7 @@
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include "TrackDeviceStrip.h"
 
 #include <functional>
 #include <memory>
@@ -85,6 +86,12 @@ public:
     void setCollapsed(bool shouldCollapse);
     bool isCollapsed() const noexcept { return collapsed; }
 
+    void setPoppedOut(bool shouldPopOut);
+    bool isPoppedOut() const noexcept { return poppedOut; }
+
+    void setFxCount(int count);
+    int getFxCount() const noexcept { return boundState.fxCount; }
+
     void setLoopletExpanded(bool shouldExpand);
     bool isLoopletExpanded() const noexcept { return loopletExpanded; }
 
@@ -122,6 +129,7 @@ public:
     std::function<void(int trackIdx)> onOpenFxChainClicked;
     std::function<void()> onOpenInArrangeClicked;
     std::function<void()> onCollapsedToggled;
+    std::function<void(bool wantPopOut)> onPopOutToggled;
 
     //==========================================================================
     // Headless Test & Inspection Getters
@@ -139,6 +147,7 @@ public:
     juce::String getBadgeText() const;
     juce::Rectangle<int> getWaveformBounds() const noexcept { return waveformBounds; }
     void clickNormalizeForTest();
+    void clickPopOutButtonForTest();
     bool areControlsLaidOut() const noexcept;
 
     //==========================================================================
@@ -177,6 +186,7 @@ private:
     BoundStemState boundState;
     LayoutMode layoutMode = LayoutMode::CompactDock;
     bool collapsed = false;
+    bool poppedOut = false;
     bool loopletExpanded = false;
     bool isUpdatingControls = false;
 
@@ -218,6 +228,7 @@ private:
     juce::TextButton fxButton { "FX (0)" };
     juce::TextButton loopletDrawerButton { "LOOP" };
     juce::TextButton arrangeButton { "Arrange" };
+    juce::TextButton popOutButton { "^" };
     juce::TextButton collapseButton { "v" };
 
     // Primary audio stem DSP controls
@@ -252,6 +263,93 @@ private:
     juce::Label fadeInfoLabel;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AudioStemInspector)
+};
+
+//==============================================================================
+/**
+    Composite content component for the floating Stem Studio pop-out window:
+    - Top Area (Main Focus): hosts a non-owning AudioStemInspector in
+      LayoutMode::FullEditor filling all remaining height above the FX drawer.
+    - Bottom Attached Optional Collapsible FX Drawer: starts collapsed by
+      default (28 px summary bar showing FX signal flow, quick '+ FX', and
+      'Full FX Rack'), expanding to 136 px to show a live inline TrackDeviceStrip.
+*/
+class StemStudioPopOutContent : public juce::Component
+{
+public:
+    static constexpr int kDefaultWidth = 860;
+    static constexpr int kDefaultHeight = 440;
+    static constexpr int kMinWidth = 640;
+    static constexpr int kMinHeight = 320;
+    static constexpr int kFxDrawerCollapsedHeight = 28;
+    static constexpr int kFxDrawerExpandedHeight = 136;
+
+    explicit StemStudioPopOutContent(AudioStemInspector* inspectorToHost);
+    ~StemStudioPopOutContent() override;
+
+    //==========================================================================
+    // Public API
+    //==========================================================================
+
+    void setFxChain(const juce::String& busKey, const FXChainData& chain);
+    void setTargetInfo(const juce::String& busKey, const juce::String& trackName);
+
+    void setFxDrawerExpanded(bool expanded);
+    bool isFxDrawerExpanded() const noexcept { return fxDrawerExpanded; }
+
+    /** Safely detach the non-owning hosted AudioStemInspector before window close. */
+    void detachHostedInspector();
+
+    UI::TrackDeviceStrip& getAttachedFxStrip() noexcept { return attachedFxStrip; }
+    const UI::TrackDeviceStrip& getAttachedFxStrip() const noexcept { return attachedFxStrip; }
+
+    // Headless inspection helpers
+    juce::String getDrawerSummaryText() const;
+    juce::Rectangle<int> getHostedInspectorBounds() const noexcept;
+    juce::Rectangle<int> getFxDrawerBounds() const noexcept { return fxDrawerBounds; }
+    bool hasZeroOverlappingChildren() const noexcept;
+
+    //==========================================================================
+    // Forwarded Callbacks
+    //==========================================================================
+
+    std::function<void(const juce::String& busKey, const FXChainData& chain)> onFxChainChanged;
+    std::function<void(const juce::String& busKey,
+                       const juce::String& slotId,
+                       const juce::String& paramKey,
+                       float value)> onFxParamLiveChanged;
+    std::function<void(const juce::String& busKey)> onOpenFullFxDrawerRequested;
+    std::function<void(bool expanded)> onFxDrawerToggled;
+
+    //==========================================================================
+    // Component Overrides
+    //==========================================================================
+
+    void paint(juce::Graphics& g) override;
+    void resized() override;
+    void mouseUp(const juce::MouseEvent& event) override;
+
+private:
+    void refreshDrawerHeader();
+
+    AudioStemInspector* hostedInspector = nullptr;
+    UI::TrackDeviceStrip attachedFxStrip;
+
+    bool fxDrawerExpanded = false;
+    juce::String currentBusKey = "track_0";
+    juce::String currentTrackName = "Audio Track";
+    FXChainData cachedChain;
+
+    juce::Rectangle<int> fxDrawerBounds;
+    juce::Rectangle<int> fxDrawerHeaderBounds;
+    juce::Rectangle<int> fxDrawerBodyBounds;
+    juce::Rectangle<int> drawerSummaryBounds;
+
+    juce::TextButton drawerToggleButton { ">" };
+    juce::TextButton quickAddFxButton { "+ FX" };
+    juce::TextButton fullFxRackButton { "Full FX Rack" };
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(StemStudioPopOutContent)
 };
 
 } // namespace UI

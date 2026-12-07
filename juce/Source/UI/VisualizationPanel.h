@@ -139,11 +139,16 @@ public:
     void setSynthInspectorPoppedOutForTest(bool shouldPopOut) { setSynthInspectorPoppedOut(shouldPopOut); }
     void simulateSynthPopOutWindowClosedForTest();
 
-    /** Slice 16A: First-class Audio & Neural Stem Inspector access & headless inspection helpers. */
+    /** Slice 16A/16.1: First-class Audio & Neural Stem Inspector + Pop-Out Stem Studio access & headless helpers. */
     UI::AudioStemInspector* getAudioStemInspector() { return audioStemInspector.get(); }
     const UI::AudioStemInspector* getAudioStemInspector() const { return audioStemInspector.get(); }
     bool isAudioStemInspectorVisible() const noexcept { return audioStemInspector != nullptr && audioStemInspector->isVisible(); }
     void refreshAudioStemInspectorFromProjectState();
+    void setStemStudioPoppedOut(bool shouldPopOut);
+    bool isStemStudioPoppedOut() const noexcept { return audioStemInspector != nullptr && audioStemInspector->isPoppedOut(); }
+    UI::StemStudioPopOutContent* getStemStudioPopOutContent() { return stemStudioPopOutContent.get(); }
+    const UI::StemStudioPopOutContent* getStemStudioPopOutContent() const { return stemStudioPopOutContent.get(); }
+    void closeStemStudioPopOutForTest();
     PianoRollComponent* getPianoRollComponent() { return pianoRoll.get(); }
     const PianoRollComponent* getPianoRollComponent() const { return pianoRoll.get(); }
     void selectTrackForTest(int trackIndex) { arrangementTrackSelected(trackIndex); }
@@ -456,10 +461,14 @@ private:
     bool isUpdatingSynthInspector = false;
     bool isChangingSynthPopOut = false;
 
-    // Slice 16A: First-class Audio & Neural Stem Inspector (CompactDock on Tab 0, FullEditor on Tab 1)
+    // Slice 16A/16.1: First-class Audio & Neural Stem Inspector + Floating Stem Studio Pop-Out
     std::unique_ptr<UI::AudioStemInspector> audioStemInspector;
+    std::unique_ptr<FloatingToolWindow> stemStudioPopOutWindow;
+    std::unique_ptr<UI::StemStudioPopOutContent> stemStudioPopOutContent;
     bool isUpdatingAudioStemInspector = false;
+    bool isChangingStemPopOut = false;
     juce::String boundAudioStemClipId;
+    juce::String boundAudioStemBusKey;
     int boundAudioStemTrackId = -1;
     double boundAudioStemClipStartSec = 0.0;
     double boundAudioStemClipDurSec = 0.0;

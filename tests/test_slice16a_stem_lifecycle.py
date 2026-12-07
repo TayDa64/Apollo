@@ -1016,3 +1016,77 @@ raise SystemExit(0 if ok else 2)
             parent_proc.kill()
         if child_proc.poll() is None:
             child_proc.kill()
+
+
+# ---------------------------------------------------------------------------
+# G16.1: Windows Exclusive Port Binding (Stale Gateway Prevention)
+# ---------------------------------------------------------------------------
+
+
+def test_g161_jsonrpc_http_exclusive_port_bind(tmp_path: Path) -> None:
+    """Binding a second MusicGenJSONRPCServer on an active port must raise OSError."""
+    from multimodal_gen.server.jsonrpc_server import _ExclusiveThreadingHTTPServer
+
+    assert _ExclusiveThreadingHTTPServer.allow_reuse_address is (sys.platform != "win32")
+
+    srv1 = MusicGenJSONRPCServer(
+        config=ServerConfig(default_output_dir=str(tmp_path / "gw1")),
+        host="127.0.0.1",
+        port=0,
+    )
+    srv2: Optional[MusicGenJSONRPCServer] = None
+    try:
+        srv1.start_async()
+        bound_port = srv1.port
+        assert bound_port > 0
+        assert srv1._httpd is not None
+        assert isinstance(srv1._httpd, _ExclusiveThreadingHTTPServer)
+
+        srv2 = MusicGenJSONRPCServer(
+            config=ServerConfig(default_output_dir=str(tmp_path / "gw2")),
+            host="127.0.0.1",
+            port=bound_port,
+        )
+        with pytest.raises(OSError):
+            srv2.start_async()
+    finally:
+        if srv2 is not None:
+            srv2.stop()
+            try:
+                srv2._worker.shutdown(wait=False, timeout=2.0)
+            except Exception:
+                pass
+        srv1.stop()
+        try:
+            srv1._worker.shutdown(wait=False, timeout=2.0)
+        except Exception:
+            pass
+
+
+def test_g161_stale_lockfile_pruned_when_child_dead_even_if_owner_pid_recycled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When child GPU server PID is dead, prune lockfile even if Windows recycled managed_by_pid."""
+    import multimodal_gen.synthesizers.stem_server_manager as mgr_mod
+
+    runtime_dir = tmp_path / "_runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = runtime_dir / "stem_server_8790.lock"
+    lock_path.write_text(
+        json.dumps(
+            {
+                "pid": 999991,
+                "port": 8790,
+                "managed_by_pid": 999992,
+                "started_at": time.time(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(mgr_mod, "is_pid_alive", lambda pid: int(pid) == 999992)
+    manager = LocalStemServerManager(runtime_dir=runtime_dir)
+    assert manager._prune_stale_lockfile(lock_path) is True
+    assert not lock_path.exists()
+
+

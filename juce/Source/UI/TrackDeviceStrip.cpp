@@ -13,6 +13,7 @@
 */
 
 #include "TrackDeviceStrip.h"
+#include "AudioStemInspector.h"
 #include "Theme/ColourScheme.h"
 #include "Theme/ScientificNomenclature.h"
 
@@ -756,6 +757,11 @@ bool TrackDeviceStrip::isBusTargetKey(const juce::String& key) const noexcept
     return key == "master" || key == "drums" || key == "bass" || key == "melodic";
 }
 
+bool TrackDeviceStrip::shouldHideSlotZeroArea() const noexcept
+{
+    return externalInspectorDocked && !isBusTargetKey(activeBusKey) && (slotZeroComponent == nullptr);
+}
+
 juce::String TrackDeviceStrip::displayNameForActiveTarget() const
 {
     if (activeBusKey == "master")  return "Master Bus";
@@ -874,8 +880,38 @@ void TrackDeviceStrip::setDeepMode(bool shouldUseDeepHeight)
     repaint();
 }
 
+void TrackDeviceStrip::setExternalInspectorDocked(bool externalDocked)
+{
+    if (externalInspectorDocked == externalDocked)
+        return;
+    externalInspectorDocked = externalDocked;
+    updateSlotZeroVisibility();
+    resized();
+    repaint();
+}
+
+void TrackDeviceStrip::setHeaderVisible(bool visible)
+{
+    if (headerVisible == visible)
+        return;
+    headerVisible = visible;
+    if (!headerVisible && collapsed)
+        collapsed = false;
+    updateSlotZeroVisibility();
+    resized();
+    repaint();
+    if (onPreferredHeightChanged)
+        onPreferredHeightChanged();
+}
+
 int TrackDeviceStrip::getPreferredHeight() const noexcept
 {
+    if (!headerVisible)
+    {
+        if (collapsed)
+            return 0;
+        return (deepMode ? kDeepMaxHeight : kStandardHeight) - kHeaderHeight;
+    }
     if (collapsed)
         return kCollapsedHeight;
     return deepMode ? kDeepMaxHeight : kStandardHeight;
@@ -908,12 +944,13 @@ void TrackDeviceStrip::syncBusPivotCombo()
 void TrackDeviceStrip::updateSlotZeroVisibility()
 {
     const bool showBody = !collapsed;
-    slotZeroHost.setVisible(showBody);
+    const bool hideSlotZero = shouldHideSlotZeroArea();
+    slotZeroHost.setVisible(showBody && !hideSlotZero);
     fxViewport.setVisible(showBody);
 
-    const bool useBusCard = isBusTargetKey(activeBusKey) || (slotZeroComponent == nullptr);
+    const bool useBusCard = !hideSlotZero && (isBusTargetKey(activeBusKey) || (slotZeroComponent == nullptr));
     if (slotZeroComponent != nullptr)
-        slotZeroComponent->setVisible(showBody && !useBusCard);
+        slotZeroComponent->setVisible(showBody && !hideSlotZero && !useBusCard);
 
     if (compactBusCard != nullptr)
     {
@@ -1020,7 +1057,7 @@ void TrackDeviceStrip::layoutFxRackContent()
     fxRackCanvas->repaint();
 }
 
-void TrackDeviceStrip::showInsertMenu()
+void TrackDeviceStrip::showInsertMenu(juce::Component* targetComponent)
 {
     juce::PopupMenu menu;
     menu.addSectionHeader("DYNAMICS");
@@ -1051,7 +1088,8 @@ void TrackDeviceStrip::showInsertMenu()
     menu.addItem(60, "Open Full FX Rack");
 
     juce::Component::SafePointer<TrackDeviceStrip> safeThis(this);
-    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&addFxButton),
+    juce::Component* anchor = (targetComponent != nullptr) ? targetComponent : &addFxButton;
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(anchor),
         [safeThis](int result) {
             if (safeThis == nullptr || result <= 0)
                 return;
@@ -1124,84 +1162,87 @@ void TrackDeviceStrip::paint(juce::Graphics& g)
     g.setColour(AppColours::border);
     g.drawHorizontalLine(0, 0.0f, (float)bounds.getWidth());
 
-    // Header bar background
-    auto headerArea = bounds.removeFromTop(kHeaderHeight);
-    g.setColour(AppColours::surfaceAlt.darker(0.15f));
-    g.fillRect(headerArea);
-    g.setColour(AppColours::borderSubtle);
-    g.drawHorizontalLine(kHeaderHeight - 1, 0.0f, (float)bounds.getWidth());
-
-    // Target badge pill & name in header (between collapseButton and right-side controls)
-    const int leftStart = collapseButton.getRight() + 6;
-    const int rightLimit = busPivotCombo.getX() - 8;
-    if (rightLimit > leftStart + 40)
+    if (headerVisible)
     {
-        const juce::String badge = badgeForActiveTarget();
-        const juce::Colour accent = accentForActiveTarget();
-        const int badgeW = juce::jlimit(34, 52, badge.length() * 7 + 12);
-        auto badgeRect = juce::Rectangle<float>((float)leftStart, 5.0f, (float)badgeW, 16.0f);
-        g.setColour(accent.withAlpha(0.22f));
-        g.fillRoundedRectangle(badgeRect, 3.5f);
-        g.setColour(accent.withAlpha(0.75f));
-        g.drawRoundedRectangle(badgeRect, 3.5f, 0.9f);
-        g.setColour(accent.brighter(0.25f));
-        g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
-        g.drawText(badge, badgeRect, juce::Justification::centred);
+        // Header bar background
+        auto headerArea = bounds.removeFromTop(kHeaderHeight);
+        g.setColour(AppColours::surfaceAlt.darker(0.15f));
+        g.fillRect(headerArea);
+        g.setColour(AppColours::borderSubtle);
+        g.drawHorizontalLine(kHeaderHeight - 1, 0.0f, (float)bounds.getWidth());
 
-        const int nameX = leftStart + badgeW + 6;
-        const int maxNameW = collapsed ? juce::jmin(150, rightLimit - nameX) : (rightLimit - nameX);
-        if (maxNameW > 20)
+        // Target badge pill & name in header (between collapseButton and right-side controls)
+        const int leftStart = collapseButton.getRight() + 6;
+        const int rightLimit = busPivotCombo.getX() - 8;
+        if (rightLimit > leftStart + 40)
         {
-            g.setColour(AppColours::textPrimary);
-            g.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
-            g.drawFittedText(displayNameForActiveTarget(),
-                             juce::Rectangle<int>(nameX, 3, maxNameW, 20),
-                             juce::Justification::centredLeft, 1);
-        }
+            const juce::String badge = badgeForActiveTarget();
+            const juce::Colour accent = accentForActiveTarget();
+            const int badgeW = juce::jlimit(34, 52, badge.length() * 7 + 12);
+            auto badgeRect = juce::Rectangle<float>((float)leftStart, 5.0f, (float)badgeW, 16.0f);
+            g.setColour(accent.withAlpha(0.22f));
+            g.fillRoundedRectangle(badgeRect, 3.5f);
+            g.setColour(accent.withAlpha(0.75f));
+            g.drawRoundedRectangle(badgeRect, 3.5f, 0.9f);
+            g.setColour(accent.brighter(0.25f));
+            g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+            g.drawText(badge, badgeRect, juce::Justification::centred);
 
-        // Collapsed mini signal-flow pills: [SLOT 0] -> [EQ] -> [CLIP] -> [+]
-        if (collapsed)
-        {
-            int px = nameX + maxNameW + 10;
-            const juce::String arrow = SciTerms::symArrow();
-            auto drawPill = [&](const juce::String& text, juce::Colour col, bool active) -> bool {
-                const int pw = juce::jmax(24, text.length() * 6 + 10);
-                if (px + pw > rightLimit)
-                    return false;
-                auto pr = juce::Rectangle<float>((float)px, 5.0f, (float)pw, 16.0f);
-                g.setColour(col.withAlpha(active ? 0.22f : 0.08f));
-                g.fillRoundedRectangle(pr, 3.5f);
-                g.setColour(col.withAlpha(active ? 0.70f : 0.30f));
-                g.drawRoundedRectangle(pr, 3.5f, 0.8f);
-                g.setColour(active ? AppColours::textPrimary : AppColours::textDisabled);
-                g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
-                g.drawText(text, pr, juce::Justification::centred);
-                px += pw + 3;
-                return true;
-            };
-            auto drawArrow = [&]() -> bool {
-                if (px + 12 > rightLimit)
-                    return false;
-                g.setColour(AppColours::textSecondary);
-                g.setFont(juce::Font(juce::FontOptions(10.0f)));
-                g.drawText(arrow, px, 5, 11, 16, juce::Justification::centred);
-                px += 12;
-                return true;
-            };
-
-            if (drawPill(badge, accent, true))
+            const int nameX = leftStart + badgeW + 6;
+            const int maxNameW = collapsed ? juce::jmin(150, rightLimit - nameX) : (rightLimit - nameX);
+            if (maxNameW > 20)
             {
-                for (const auto& unit : currentChain)
+                g.setColour(AppColours::textPrimary);
+                g.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+                g.drawFittedText(displayNameForActiveTarget(),
+                                 juce::Rectangle<int>(nameX, 3, maxNameW, 20),
+                                 juce::Justification::centredLeft, 1);
+            }
+
+            // Collapsed mini signal-flow pills: [SLOT 0] -> [EQ] -> [CLIP] -> [+]
+            if (collapsed)
+            {
+                int px = nameX + maxNameW + 10;
+                const juce::String arrow = SciTerms::symArrow();
+                auto drawPill = [&](const juce::String& text, juce::Colour col, bool active) -> bool {
+                    const int pw = juce::jmax(24, text.length() * 6 + 10);
+                    if (px + pw > rightLimit)
+                        return false;
+                    auto pr = juce::Rectangle<float>((float)px, 5.0f, (float)pw, 16.0f);
+                    g.setColour(col.withAlpha(active ? 0.22f : 0.08f));
+                    g.fillRoundedRectangle(pr, 3.5f);
+                    g.setColour(col.withAlpha(active ? 0.70f : 0.30f));
+                    g.drawRoundedRectangle(pr, 3.5f, 0.8f);
+                    g.setColour(active ? AppColours::textPrimary : AppColours::textDisabled);
+                    g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+                    g.drawText(text, pr, juce::Justification::centred);
+                    px += pw + 3;
+                    return true;
+                };
+                auto drawArrow = [&]() -> bool {
+                    if (px + 12 > rightLimit)
+                        return false;
+                    g.setColour(AppColours::textSecondary);
+                    g.setFont(juce::Font(juce::FontOptions(10.0f)));
+                    g.drawText(arrow, px, 5, 11, 16, juce::Justification::centred);
+                    px += 12;
+                    return true;
+                };
+
+                if (drawPill(badge, accent, true))
                 {
-                    if (!drawArrow())
-                        break;
-                    if (!drawPill(FXChainPanel::getShortCodeForFxType(unit.type),
-                                  FXChainPanel::getAccentColourForFxType(unit.type),
-                                  unit.enabled))
-                        break;
+                    for (const auto& unit : currentChain)
+                    {
+                        if (!drawArrow())
+                            break;
+                        if (!drawPill(FXChainPanel::getShortCodeForFxType(unit.type),
+                                      FXChainPanel::getAccentColourForFxType(unit.type),
+                                      unit.enabled))
+                            break;
+                    }
+                    if (drawArrow())
+                        drawPill("+", AppColours::mpcAccent, true);
                 }
-                if (drawArrow())
-                    drawPill("+", AppColours::mpcAccent, true);
             }
         }
     }
@@ -1210,25 +1251,42 @@ void TrackDeviceStrip::paint(juce::Graphics& g)
     if (!collapsed && slotZeroHost.isVisible() && fxViewport.isVisible())
     {
         const int seamX = slotZeroHost.getRight() + 3;
+        const float seamTop = headerVisible ? ((float)kHeaderHeight + 4.0f) : 4.0f;
         g.setColour(AppColours::border);
-        g.drawVerticalLine(seamX, (float)kHeaderHeight + 4.0f, (float)getHeight() - 4.0f);
+        g.drawVerticalLine(seamX, seamTop, (float)getHeight() - 4.0f);
     }
 }
 
 void TrackDeviceStrip::resized()
 {
     auto bounds = getLocalBounds();
-    auto header = bounds.removeFromTop(kHeaderHeight);
+    if (headerVisible)
+    {
+        auto header = bounds.removeFromTop(kHeaderHeight);
 
-    const int btnY = 3;
-    const int btnH = 20;
-    collapseButton.setBounds(6, btnY, 22, btnH);
+        const int btnY = 3;
+        const int btnH = 20;
+        collapseButton.setVisible(true);
+        busPivotCombo.setVisible(true);
+        openFxDrawerButton.setVisible(true);
 
-    const int rightPad = 6;
-    const int drawerW = 64;
-    const int comboW = 104;
-    openFxDrawerButton.setBounds(header.getRight() - rightPad - drawerW, btnY, drawerW, btnH);
-    busPivotCombo.setBounds(openFxDrawerButton.getX() - 6 - comboW, btnY, comboW, btnH);
+        collapseButton.setBounds(6, btnY, 22, btnH);
+
+        const int rightPad = 6;
+        const int drawerW = 64;
+        const int comboW = 104;
+        openFxDrawerButton.setBounds(header.getRight() - rightPad - drawerW, btnY, drawerW, btnH);
+        busPivotCombo.setBounds(openFxDrawerButton.getX() - 6 - comboW, btnY, comboW, btnH);
+    }
+    else
+    {
+        collapseButton.setVisible(false);
+        collapseButton.setBounds({});
+        busPivotCombo.setVisible(false);
+        busPivotCombo.setBounds({});
+        openFxDrawerButton.setVisible(false);
+        openFxDrawerButton.setBounds({});
+    }
 
     if (collapsed)
     {
@@ -1238,6 +1296,16 @@ void TrackDeviceStrip::resized()
     }
 
     auto body = bounds.reduced(6, 2);
+    if (shouldHideSlotZeroArea())
+    {
+        slotZeroHost.setBounds({});
+        if (compactBusCard != nullptr)
+            compactBusCard->setBounds({});
+        fxViewport.setBounds(body);
+        layoutFxRackContent();
+        return;
+    }
+
     const int totalW = body.getWidth();
     const bool useBusCard = isBusTargetKey(activeBusKey) || (slotZeroComponent == nullptr);
 
@@ -1353,6 +1421,297 @@ bool TrackDeviceStrip::hasZeroOverlappingChildren() const noexcept
 bool TrackDeviceStrip::allControlsHaveTooltips() const noexcept
 {
     return checkInteractiveTooltips(*this, slotZeroComponent);
+}
+
+//==============================================================================
+// StemStudioPopOutContent (declared in AudioStemInspector.h)
+//==============================================================================
+
+StemStudioPopOutContent::StemStudioPopOutContent(AudioStemInspector* inspectorToHost)
+    : hostedInspector(inspectorToHost)
+{
+    if (hostedInspector != nullptr)
+    {
+        hostedInspector->setLayoutMode(AudioStemInspector::LayoutMode::FullEditor);
+        addAndMakeVisible(*hostedInspector);
+    }
+
+    attachedFxStrip.setExternalInspectorDocked(true);
+    attachedFxStrip.setHeaderVisible(false);
+    attachedFxStrip.setCollapsed(false);
+    attachedFxStrip.setVisible(false);
+    addChildComponent(attachedFxStrip);
+
+    attachedFxStrip.onFxChainChanged = [this](const juce::String& busKey, const FXChainData& chain) {
+        if (busKey.trim().isNotEmpty())
+            currentBusKey = busKey.trim();
+        cachedChain = chain;
+        if (hostedInspector != nullptr)
+            hostedInspector->setFxCount(chain.size());
+        refreshDrawerHeader();
+        repaint();
+        if (onFxChainChanged)
+            onFxChainChanged(currentBusKey, chain);
+    };
+
+    attachedFxStrip.onFxParamLiveChanged = [this](const juce::String& busKey,
+                                                  const juce::String& slotId,
+                                                  const juce::String& paramKey,
+                                                  float value) {
+        if (onFxParamLiveChanged)
+            onFxParamLiveChanged(busKey, slotId, paramKey, value);
+    };
+
+    attachedFxStrip.onOpenFullFxDrawerRequested = [this](const juce::String& busKey) {
+        if (onOpenFullFxDrawerRequested)
+            onOpenFullFxDrawerRequested(busKey);
+    };
+
+    drawerToggleButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcControlRaised);
+    drawerToggleButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    drawerToggleButton.setTooltip("Expand or collapse the inline FX Chain drawer.");
+    drawerToggleButton.onClick = [this]() {
+        setFxDrawerExpanded(!fxDrawerExpanded);
+    };
+    addAndMakeVisible(drawerToggleButton);
+
+    quickAddFxButton.getProperties().set("fontSize", 10.5);
+    quickAddFxButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    quickAddFxButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAccent);
+    quickAddFxButton.setTooltip("Insert an FX module or studio chain preset onto this stem track.");
+    quickAddFxButton.onClick = [this]() {
+        attachedFxStrip.showInsertMenu(&quickAddFxButton);
+    };
+    addAndMakeVisible(quickAddFxButton);
+
+    fullFxRackButton.getProperties().set("fontSize", 10.5);
+    fullFxRackButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcControlRaised);
+    fullFxRackButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    fullFxRackButton.setTooltip("Open the full FX Chain Rack drawer with interactive DSP curves.");
+    fullFxRackButton.onClick = [this]() {
+        if (onOpenFullFxDrawerRequested)
+            onOpenFullFxDrawerRequested(currentBusKey);
+    };
+    addAndMakeVisible(fullFxRackButton);
+
+    refreshDrawerHeader();
+}
+
+StemStudioPopOutContent::~StemStudioPopOutContent()
+{
+    detachHostedInspector();
+}
+
+void StemStudioPopOutContent::detachHostedInspector()
+{
+    if (hostedInspector != nullptr)
+    {
+        if (hostedInspector->getParentComponent() == this)
+            removeChildComponent(hostedInspector);
+        hostedInspector = nullptr;
+    }
+}
+
+void StemStudioPopOutContent::setFxChain(const juce::String& busKey, const FXChainData& chain)
+{
+    if (busKey.trim().isNotEmpty())
+        currentBusKey = busKey.trim();
+    cachedChain = chain;
+    attachedFxStrip.setFxChain(currentBusKey, chain);
+    if (hostedInspector != nullptr)
+        hostedInspector->setFxCount(chain.size());
+    refreshDrawerHeader();
+    repaint();
+}
+
+void StemStudioPopOutContent::setTargetInfo(const juce::String& busKey, const juce::String& trackName)
+{
+    if (busKey.trim().isNotEmpty())
+        currentBusKey = busKey.trim();
+    if (trackName.trim().isNotEmpty())
+        currentTrackName = trackName.trim();
+
+    const juce::String badge = (hostedInspector != nullptr)
+        ? hostedInspector->getBadgeText()
+        : juce::String("STEM");
+    const juce::Colour accent = (badge == "STEM")
+        ? SciTerms::accentColour(SciTerms::kStemGainDb)
+        : AppColours::info;
+
+    attachedFxStrip.setTargetInfo(currentBusKey, currentTrackName, badge, accent);
+    refreshDrawerHeader();
+    repaint();
+}
+
+void StemStudioPopOutContent::setFxDrawerExpanded(bool expanded)
+{
+    if (fxDrawerExpanded == expanded)
+        return;
+    fxDrawerExpanded = expanded;
+    attachedFxStrip.setVisible(fxDrawerExpanded);
+    refreshDrawerHeader();
+    resized();
+    repaint();
+    if (onFxDrawerToggled)
+        onFxDrawerToggled(fxDrawerExpanded);
+}
+
+juce::String StemStudioPopOutContent::getDrawerSummaryText() const
+{
+    const juce::String chevron = fxDrawerExpanded ? "v" : ">";
+    const int n = cachedChain.size();
+    juce::String text = chevron + " FX Chain (" + juce::String(n) + "): ";
+    if (n == 0)
+    {
+        text += "No inserts";
+        return text;
+    }
+
+    for (int i = 0; i < n; ++i)
+    {
+        if (i > 0)
+            text += " -> ";
+        text += FXChainPanel::getShortCodeForFxType(cachedChain[i].type);
+    }
+    return text;
+}
+
+juce::Rectangle<int> StemStudioPopOutContent::getHostedInspectorBounds() const noexcept
+{
+    if (hostedInspector != nullptr && hostedInspector->getParentComponent() == this)
+        return hostedInspector->getBounds();
+    return {};
+}
+
+bool StemStudioPopOutContent::hasZeroOverlappingChildren() const noexcept
+{
+    if (!checkChildrenNonOverlapping(*this))
+        return false;
+    if (fxDrawerExpanded && !attachedFxStrip.hasZeroOverlappingChildren())
+        return false;
+    return true;
+}
+
+void StemStudioPopOutContent::refreshDrawerHeader()
+{
+    drawerToggleButton.setButtonText(fxDrawerExpanded ? "v" : ">");
+}
+
+void StemStudioPopOutContent::paint(juce::Graphics& g)
+{
+    g.fillAll(AppColours::surface);
+
+    if (!fxDrawerHeaderBounds.isEmpty())
+    {
+        g.setColour(AppColours::surfaceAlt.darker(0.15f));
+        g.fillRect(fxDrawerHeaderBounds);
+        g.setColour(AppColours::border);
+        g.drawHorizontalLine(fxDrawerHeaderBounds.getY(),
+                             static_cast<float>(fxDrawerHeaderBounds.getX()),
+                             static_cast<float>(fxDrawerHeaderBounds.getRight()));
+        g.setColour(AppColours::borderSubtle);
+        g.drawHorizontalLine(fxDrawerHeaderBounds.getBottom() - 1,
+                             static_cast<float>(fxDrawerHeaderBounds.getX()),
+                             static_cast<float>(fxDrawerHeaderBounds.getRight()));
+
+        if (!drawerSummaryBounds.isEmpty())
+        {
+            const int n = cachedChain.size();
+            juce::String label = "FX Chain (" + juce::String(n) + "): ";
+            if (n == 0)
+            {
+                label += "No inserts";
+            }
+            else
+            {
+                for (int i = 0; i < n; ++i)
+                {
+                    if (i > 0)
+                        label += " " + SciTerms::symArrow() + " ";
+                    label += FXChainPanel::getShortCodeForFxType(cachedChain[i].type);
+                }
+            }
+
+            g.setColour(n > 0 ? AppColours::textPrimary : AppColours::textSecondary);
+            g.setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
+            g.drawFittedText(label, drawerSummaryBounds, juce::Justification::centredLeft, 1);
+        }
+    }
+}
+
+void StemStudioPopOutContent::resized()
+{
+    auto area = getLocalBounds();
+    if (area.isEmpty())
+    {
+        fxDrawerBounds = {};
+        fxDrawerHeaderBounds = {};
+        fxDrawerBodyBounds = {};
+        drawerSummaryBounds = {};
+        attachedFxStrip.setVisible(false);
+        attachedFxStrip.setBounds({});
+        return;
+    }
+
+    const int targetDrawerH = fxDrawerExpanded
+        ? juce::jmin(kFxDrawerExpandedHeight, juce::jmax(kFxDrawerCollapsedHeight, area.getHeight() / 2))
+        : kFxDrawerCollapsedHeight;
+    const int drawerH = juce::jmin(targetDrawerH, area.getHeight());
+
+    fxDrawerBounds = area.removeFromBottom(drawerH);
+    auto drawerRemaining = fxDrawerBounds;
+    fxDrawerHeaderBounds = drawerRemaining.removeFromTop(juce::jmin(kFxDrawerCollapsedHeight, drawerRemaining.getHeight()));
+    fxDrawerBodyBounds = fxDrawerExpanded ? drawerRemaining : juce::Rectangle<int>();
+
+    // Header row controls: [> / v]  FX Chain (N): REV -> XOVER    [+ FX] [Full FX Rack]
+    auto hdr = fxDrawerHeaderBounds.reduced(6, 4);
+    const int btnH = juce::jmin(20, hdr.getHeight());
+    drawerToggleButton.setBounds(hdr.removeFromLeft(22).withSizeKeepingCentre(22, btnH));
+    hdr.removeFromLeft(6);
+
+    const int rackBtnW = 88;
+    const int addBtnW = 46;
+    if (hdr.getWidth() >= rackBtnW + addBtnW + 12)
+    {
+        fullFxRackButton.setVisible(true);
+        fullFxRackButton.setBounds(hdr.removeFromRight(rackBtnW).withSizeKeepingCentre(rackBtnW, btnH));
+        hdr.removeFromRight(6);
+
+        quickAddFxButton.setVisible(true);
+        quickAddFxButton.setBounds(hdr.removeFromRight(addBtnW).withSizeKeepingCentre(addBtnW, btnH));
+        hdr.removeFromRight(6);
+    }
+    else
+    {
+        fullFxRackButton.setVisible(false);
+        fullFxRackButton.setBounds({});
+        quickAddFxButton.setVisible(false);
+        quickAddFxButton.setBounds({});
+    }
+    drawerSummaryBounds = hdr;
+
+    if (fxDrawerExpanded && !fxDrawerBodyBounds.isEmpty())
+    {
+        attachedFxStrip.setVisible(true);
+        attachedFxStrip.setBounds(fxDrawerBodyBounds);
+    }
+    else
+    {
+        attachedFxStrip.setVisible(false);
+        attachedFxStrip.setBounds({});
+    }
+
+    if (hostedInspector != nullptr && hostedInspector->getParentComponent() == this)
+    {
+        hostedInspector->setVisible(!area.isEmpty());
+        hostedInspector->setBounds(area);
+    }
+}
+
+void StemStudioPopOutContent::mouseUp(const juce::MouseEvent& event)
+{
+    if (fxDrawerHeaderBounds.contains(event.getPosition()))
+        setFxDrawerExpanded(!fxDrawerExpanded);
 }
 
 } // namespace UI

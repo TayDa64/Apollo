@@ -128,6 +128,16 @@ AudioStemInspector::AudioStemInspector()
     };
     addAndMakeVisible(arrangeButton);
 
+    popOutButton.setTooltip("Pop out Stem Studio into a floating window.");
+    popOutButton.onClick = [this]() {
+        const bool wantPopOut = !poppedOut;
+        if (onPopOutToggled)
+            onPopOutToggled(wantPopOut);
+        else
+            setPoppedOut(wantPopOut);
+    };
+    addAndMakeVisible(popOutButton);
+
     collapseButton.setTooltip("Collapse or expand the Audio Stem Inspector dock.");
     collapseButton.onClick = [this]() {
         setCollapsed(!collapsed);
@@ -166,6 +176,7 @@ AudioStemInspector::AudioStemInspector()
     configureValueLabel(clipGainValueLabel, "0.0 dB");
 
     normalizeButton.setTooltip(SciTerms::tooltipFor("autoNormalize16"));
+    normalizeButton.getProperties().set("fontSize", 10.5);
     normalizeButton.setColour(juce::TextButton::buttonColourId, stemAccent.withAlpha(0.24f));
     normalizeButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAccentStrong);
     normalizeButton.onClick = [this]() {
@@ -420,13 +431,36 @@ void AudioStemInspector::setLayoutMode(LayoutMode mode)
 
 void AudioStemInspector::setCollapsed(bool shouldCollapse)
 {
-    if (layoutMode == LayoutMode::FullEditor)
+    if (layoutMode == LayoutMode::FullEditor || poppedOut)
         shouldCollapse = false;
     if (collapsed == shouldCollapse)
         return;
     collapsed = shouldCollapse;
     updateButtonStyles();
     resized();
+    repaint();
+}
+
+void AudioStemInspector::setPoppedOut(bool shouldPopOut)
+{
+    if (poppedOut == shouldPopOut)
+        return;
+    poppedOut = shouldPopOut;
+    if (poppedOut)
+        collapsed = false;
+    updateButtonStyles();
+    resized();
+    repaint();
+}
+
+void AudioStemInspector::setFxCount(int count)
+{
+    const int clamped = juce::jmax(0, count);
+    if (boundState.fxCount == clamped)
+        return;
+    boundState.fxCount = clamped;
+    refreshDynamicLabels();
+    updateButtonStyles();
     repaint();
 }
 
@@ -466,6 +500,8 @@ void AudioStemInspector::setLiveMeters(float peakL,
 
 int AudioStemInspector::getPreferredHeight() const noexcept
 {
+    if (poppedOut)
+        return 0;
     if (collapsed)
         return kCollapsedHeight;
     if (layoutMode == LayoutMode::FullEditor)
@@ -482,6 +518,12 @@ void AudioStemInspector::clickNormalizeForTest()
 {
     if (normalizeButton.isEnabled() && normalizeButton.onClick)
         normalizeButton.onClick();
+}
+
+void AudioStemInspector::clickPopOutButtonForTest()
+{
+    if (popOutButton.isEnabled() && popOutButton.onClick)
+        popOutButton.onClick();
 }
 
 bool AudioStemInspector::areControlsLaidOut() const noexcept
@@ -665,6 +707,15 @@ void AudioStemInspector::updateButtonStyles()
 
     arrangeButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcControlRaised);
     arrangeButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+
+    popOutButton.setButtonText(poppedOut ? "Dock" : "^");
+    popOutButton.setTooltip(poppedOut
+        ? "Dock Stem Studio back into the bottom inspector."
+        : "Pop out Stem Studio into a floating window.");
+    popOutButton.setColour(juce::TextButton::buttonColourId,
+                           poppedOut ? AppColours::primary : AppColours::mpcControlRaised);
+    popOutButton.setColour(juce::TextButton::textColourOffId,
+                           poppedOut ? juce::Colours::white : AppColours::textPrimary);
 
     collapseButton.setButtonText(collapsed ? ">" : "v");
     collapseButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcControlRaised);
@@ -990,16 +1041,33 @@ void AudioStemInspector::resized()
     const bool fullMode = (layoutMode == LayoutMode::FullEditor);
 
     // Right-side header pills
-    collapseButton.setVisible(!fullMode);
-    arrangeButton.setVisible(fullMode);
-    if (!fullMode)
+    const bool showCollapse = (!fullMode && !poppedOut);
+    const bool showArrange = (fullMode && !poppedOut);
+    collapseButton.setVisible(showCollapse);
+    arrangeButton.setVisible(showArrange);
+    popOutButton.setVisible(true);
+
+    if (poppedOut)
     {
+        collapseButton.setBounds({});
+        arrangeButton.setBounds({});
+        popOutButton.setBounds(hdr.removeFromRight(44));
+        hdr.removeFromRight(4);
+    }
+    else if (!fullMode)
+    {
+        arrangeButton.setBounds({});
         collapseButton.setBounds(hdr.removeFromRight(22));
+        hdr.removeFromRight(3);
+        popOutButton.setBounds(hdr.removeFromRight(22));
         hdr.removeFromRight(4);
     }
     else
     {
+        collapseButton.setBounds({});
         arrangeButton.setBounds(hdr.removeFromRight(66));
+        hdr.removeFromRight(3);
+        popOutButton.setBounds(hdr.removeFromRight(22));
         hdr.removeFromRight(4);
     }
 
@@ -1081,8 +1149,27 @@ void AudioStemInspector::resized()
     // Helper to lay out a 5-knob + NORM button DSP strip inside a target rectangle
     auto layoutKnobRack = [this](juce::Rectangle<int> rackArea) {
         const int totalW = rackArea.getWidth();
-        const int normW = juce::jlimit(48, 76, totalW / 6);
         const int gap = 4;
+        const int btnH = juce::jmin(26, juce::jmax(18, rackArea.getHeight() - 12));
+
+        auto normFont = getLookAndFeel().getTextButtonFont(normalizeButton, btnH);
+        if (normalizeButton.getProperties().contains("fontSize"))
+        {
+            const float customSize = static_cast<float>(normalizeButton.getProperties().getWithDefault("fontSize", 0.0));
+            if (customSize > 4.0f)
+                normFont = normFont.withHeight(customSize);
+        }
+
+        const int fullNormW = juce::jmax(76, juce::GlyphArrangement::getStringWidthInt(normFont, "NORM -16") + 16);
+        const int shortNormW = juce::jmax(50, juce::GlyphArrangement::getStringWidthInt(normFont, "NORM") + 14);
+        const bool fitsFullNorm = (totalW - fullNormW - gap * 5) >= (5 * 40);
+        const juce::String desiredLabel = fitsFullNorm ? juce::String("NORM -16") : juce::String("NORM");
+        if (normalizeButton.getButtonText() != desiredLabel)
+            normalizeButton.setButtonText(desiredLabel);
+
+        const int minNormW = fitsFullNorm ? fullNormW : shortNormW;
+        const int maxNormW = juce::jmax(minNormW, juce::jmin(108, totalW / 4));
+        const int normW = juce::jlimit(minNormW, maxNormW, juce::jmax(minNormW, totalW / 6));
         const int knobsAvailW = juce::jmax(5, totalW - normW - gap * 5);
         const int cellW = juce::jmax(1, knobsAvailW / 5);
 
@@ -1102,7 +1189,6 @@ void AudioStemInspector::resized()
         rackArea.removeFromLeft(gap);
 
         auto normCell = rackArea.removeFromLeft(normW);
-        const int btnH = juce::jmin(26, juce::jmax(18, normCell.getHeight() - 12));
         normalizeButton.setBounds(normCell.withSizeKeepingCentre(normCell.getWidth(), btnH));
         rackArea.removeFromLeft(gap);
 
@@ -1156,14 +1242,16 @@ void AudioStemInspector::resized()
 
     if (fullMode)
     {
-        // FullEditor mode (Tab 1 Piano Roll audio/stem workspace):
+        // FullEditor mode (Tab 1 Piano Roll audio/stem workspace & StemStudioPopOutContent):
         // Large top waveform + live meters, middle DSP control strip, bottom Looplet bar.
-        const int loopletH = 38;
-        const int controlsH = 92;
+        const int availH = body.getHeight();
+        const int loopletH = (availH >= 190) ? 38 : juce::jmax(28, availH / 5);
+        const int controlsH = (availH >= 190) ? 92 : juce::jmax(64, availH * 42 / 100);
+        const int rowGap = (availH >= 190) ? 6 : 4;
         auto loopletRow = body.removeFromBottom(loopletH);
-        body.removeFromBottom(6);
+        body.removeFromBottom(rowGap);
         auto controlsRow = body.removeFromBottom(controlsH);
-        body.removeFromBottom(6);
+        body.removeFromBottom(rowGap);
 
         meterBounds = body.removeFromRight(22);
         body.removeFromRight(6);
