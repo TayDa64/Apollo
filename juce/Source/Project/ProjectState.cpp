@@ -546,14 +546,38 @@ namespace Project
                 trackNode.setProperty(IDs::monitorMode, 1, nullptr); // 1 = Auto
             if (!trackNode.hasProperty(IDs::inputTrimDb))
                 trackNode.setProperty(IDs::inputTrimDb, 0.0f, nullptr);
+            if (!trackNode.hasProperty(IDs::gainTrimDb))
+                trackNode.setProperty(IDs::gainTrimDb, 0.0f, nullptr);
             if (!trackNode.hasProperty(IDs::hpfMode))
                 trackNode.setProperty(IDs::hpfMode, 0, nullptr); // 0 = Off
+            if (!trackNode.hasProperty(IDs::hpfCutoffHz))
+                trackNode.setProperty(IDs::hpfCutoffHz, 0.0f, nullptr); // 0 = legacy hpfMode
+            if (!trackNode.hasProperty(IDs::lpfCutoffHz))
+                trackNode.setProperty(IDs::lpfCutoffHz, 20000.0f, nullptr); // 20000 = bypass
             if (!trackNode.hasProperty(IDs::phaseInvert))
                 trackNode.setProperty(IDs::phaseInvert, false, nullptr);
             if (!trackNode.hasProperty(IDs::armed))
                 trackNode.setProperty(IDs::armed, false, nullptr);
-            if (!trackNode.getChildWithName(IDs::AUDIO_CLIPS).isValid())
-                trackNode.addChild(juce::ValueTree(IDs::AUDIO_CLIPS), -1, nullptr);
+            auto clipsNode = trackNode.getChildWithName(IDs::AUDIO_CLIPS);
+            if (!clipsNode.isValid())
+            {
+                clipsNode = juce::ValueTree(IDs::AUDIO_CLIPS);
+                trackNode.addChild(clipsNode, -1, nullptr);
+            }
+            for (int i = 0; i < clipsNode.getNumChildren(); ++i)
+            {
+                auto clipNode = clipsNode.getChild(i);
+                if (!clipNode.hasType(IDs::AUDIO_CLIP))
+                    continue;
+                if (!clipNode.hasProperty(IDs::clipLoopEnabled))
+                    clipNode.setProperty(IDs::clipLoopEnabled, false, nullptr);
+                if (!clipNode.hasProperty(IDs::clipLoopStartFrac))
+                    clipNode.setProperty(IDs::clipLoopStartFrac, 0.0f, nullptr);
+                if (!clipNode.hasProperty(IDs::clipLoopEndFrac))
+                    clipNode.setProperty(IDs::clipLoopEndFrac, 1.0f, nullptr);
+                if (!clipNode.hasProperty(IDs::clipReverse))
+                    clipNode.setProperty(IDs::clipReverse, false, nullptr);
+            }
             return;
         }
 
@@ -1616,6 +1640,10 @@ namespace Project
         clipNode.setProperty(IDs::fadeOutSeconds, juce::jmax(0.0, fadeOutSeconds), nullptr);
         clipNode.setProperty(IDs::clipMuted, clipMuted, nullptr);
         clipNode.setProperty(IDs::colour, static_cast<juce::int64>(colour), nullptr);
+        clipNode.setProperty(IDs::clipLoopEnabled, false, nullptr);
+        clipNode.setProperty(IDs::clipLoopStartFrac, 0.0f, nullptr);
+        clipNode.setProperty(IDs::clipLoopEndFrac, 1.0f, nullptr);
+        clipNode.setProperty(IDs::clipReverse, false, nullptr);
 
         if (beginTransaction)
             undoManager.beginNewTransaction("Add Audio Clip");
@@ -1813,6 +1841,257 @@ namespace Project
             }
         }
         return false;
+    }
+
+    namespace
+    {
+        inline float sanitizeAudioTrackGainTrimDb(float trimDb) noexcept
+        {
+            return std::isfinite(trimDb) ? juce::jlimit(-24.0f, 24.0f, trimDb) : 0.0f;
+        }
+
+        inline float sanitizeAudioTrackHpfHz(float hz) noexcept
+        {
+            if (!std::isfinite(hz) || hz <= 0.0f)
+                return 0.0f;
+            return juce::jlimit(20.0f, 2000.0f, hz);
+        }
+
+        inline float sanitizeAudioTrackLpfHz(float hz) noexcept
+        {
+            if (!std::isfinite(hz))
+                return 20000.0f;
+            return juce::jlimit(400.0f, 20000.0f, hz);
+        }
+
+        inline void sanitizeAudioClipLoopletFracs(float& startFrac, float& endFrac) noexcept
+        {
+            startFrac = std::isfinite(startFrac) ? juce::jlimit(0.0f, 0.99f, startFrac) : 0.0f;
+            endFrac = std::isfinite(endFrac) ? juce::jlimit(0.01f, 1.0f, endFrac) : 1.0f;
+            if (endFrac <= startFrac + 0.005f)
+            {
+                endFrac = juce::jmin(1.0f, startFrac + 0.01f);
+                if (endFrac <= startFrac + 0.005f)
+                {
+                    startFrac = 0.0f;
+                    endFrac = 1.0f;
+                }
+            }
+        }
+
+        juce::ValueTree findClipNodeOnAudioTrack(const juce::ValueTree& trackNode, const juce::String& clipId)
+        {
+            if (!ProjectState::isAudioTrack(trackNode) || clipId.isEmpty())
+                return {};
+            auto clipsNode = trackNode.getChildWithName(IDs::AUDIO_CLIPS);
+            if (!clipsNode.isValid())
+                return {};
+            for (const auto& clip : clipsNode)
+            {
+                if (clip.hasType(IDs::AUDIO_CLIP) && clip.getProperty(IDs::clipId).toString() == clipId)
+                    return clip;
+            }
+            return {};
+        }
+
+        juce::ValueTree findClipNodeOnAudioTrackByIntId(const juce::ValueTree& trackNode, int clipId)
+        {
+            if (!ProjectState::isAudioTrack(trackNode) || clipId < 0)
+                return {};
+            auto clipsNode = trackNode.getChildWithName(IDs::AUDIO_CLIPS);
+            if (!clipsNode.isValid())
+                return {};
+            const juce::String idStr(clipId);
+            for (const auto& clip : clipsNode)
+            {
+                if (clip.hasType(IDs::AUDIO_CLIP) && clip.getProperty(IDs::clipId).toString() == idStr)
+                    return clip;
+            }
+            int audioClipIdx = 0;
+            for (int i = 0; i < clipsNode.getNumChildren(); ++i)
+            {
+                auto clip = clipsNode.getChild(i);
+                if (!clip.hasType(IDs::AUDIO_CLIP))
+                    continue;
+                if (audioClipIdx == clipId)
+                    return clip;
+                ++audioClipIdx;
+            }
+            return {};
+        }
+    }
+
+    void ProjectState::setAudioTrackGainTrimDb(int trackIndex, float trimDb, bool useUndo)
+    {
+        auto track = findTrackNode(trackIndex);
+        if (!isAudioTrack(track))
+            return;
+
+        const float clamped = sanitizeAudioTrackGainTrimDb(trimDb);
+        juce::UndoManager* um = useUndo ? &undoManager : nullptr;
+        if (useUndo)
+            undoManager.beginNewTransaction("Set Audio Track Gain Trim");
+        track.setProperty(IDs::gainTrimDb, clamped, um);
+    }
+
+    float ProjectState::getAudioTrackGainTrimDb(int trackIndex) const
+    {
+        auto track = findTrackNode(trackIndex);
+        if (!isAudioTrack(track) || !track.hasProperty(IDs::gainTrimDb))
+            return 0.0f;
+        const float val = static_cast<float>(static_cast<double>(track.getProperty(IDs::gainTrimDb, 0.0f)));
+        return sanitizeAudioTrackGainTrimDb(val);
+    }
+
+    void ProjectState::setAudioTrackFilterCutoffs(int trackIndex, float hpfHz, float lpfHz, bool useUndo)
+    {
+        auto track = findTrackNode(trackIndex);
+        if (!isAudioTrack(track))
+            return;
+
+        const float safeHpf = sanitizeAudioTrackHpfHz(hpfHz);
+        const float safeLpf = sanitizeAudioTrackLpfHz(lpfHz);
+        juce::UndoManager* um = useUndo ? &undoManager : nullptr;
+        if (useUndo)
+            undoManager.beginNewTransaction("Set Audio Track Filter Cutoffs");
+        track.setProperty(IDs::hpfCutoffHz, safeHpf, um);
+        track.setProperty(IDs::lpfCutoffHz, safeLpf, um);
+    }
+
+    float ProjectState::getAudioTrackHpfCutoffHz(int trackIndex) const
+    {
+        auto track = findTrackNode(trackIndex);
+        if (!isAudioTrack(track) || !track.hasProperty(IDs::hpfCutoffHz))
+            return 0.0f;
+        const float val = static_cast<float>(static_cast<double>(track.getProperty(IDs::hpfCutoffHz, 0.0f)));
+        return sanitizeAudioTrackHpfHz(val);
+    }
+
+    float ProjectState::getAudioTrackLpfCutoffHz(int trackIndex) const
+    {
+        auto track = findTrackNode(trackIndex);
+        if (!isAudioTrack(track) || !track.hasProperty(IDs::lpfCutoffHz))
+            return 20000.0f;
+        const float val = static_cast<float>(static_cast<double>(track.getProperty(IDs::lpfCutoffHz, 20000.0f)));
+        return sanitizeAudioTrackLpfHz(val);
+    }
+
+    void ProjectState::setAudioClipLooplet(int trackIndex,
+                                           int clipId,
+                                           bool loopEnabled,
+                                           float loopStartFrac,
+                                           float loopEndFrac,
+                                           bool reverse,
+                                           bool useUndo)
+    {
+        auto track = findTrackNode(trackIndex);
+        auto clipNode = findClipNodeOnAudioTrackByIntId(track, clipId);
+        if (!clipNode.isValid())
+            return;
+
+        sanitizeAudioClipLoopletFracs(loopStartFrac, loopEndFrac);
+        juce::UndoManager* um = useUndo ? &undoManager : nullptr;
+        if (useUndo)
+            undoManager.beginNewTransaction("Set Audio Clip Looplet");
+        clipNode.setProperty(IDs::clipLoopEnabled, loopEnabled, um);
+        clipNode.setProperty(IDs::clipLoopStartFrac, loopStartFrac, um);
+        clipNode.setProperty(IDs::clipLoopEndFrac, loopEndFrac, um);
+        clipNode.setProperty(IDs::clipReverse, reverse, um);
+    }
+
+    void ProjectState::setAudioClipLooplet(int trackIndex,
+                                           const juce::String& clipId,
+                                           bool loopEnabled,
+                                           float loopStartFrac,
+                                           float loopEndFrac,
+                                           bool reverse,
+                                           bool useUndo)
+    {
+        auto track = findTrackNode(trackIndex);
+        auto clipNode = findClipNodeOnAudioTrack(track, clipId);
+        if (!clipNode.isValid())
+            clipNode = findAudioClipNode(clipId);
+        if (!clipNode.isValid())
+            return;
+
+        sanitizeAudioClipLoopletFracs(loopStartFrac, loopEndFrac);
+        juce::UndoManager* um = useUndo ? &undoManager : nullptr;
+        if (useUndo)
+            undoManager.beginNewTransaction("Set Audio Clip Looplet");
+        clipNode.setProperty(IDs::clipLoopEnabled, loopEnabled, um);
+        clipNode.setProperty(IDs::clipLoopStartFrac, loopStartFrac, um);
+        clipNode.setProperty(IDs::clipLoopEndFrac, loopEndFrac, um);
+        clipNode.setProperty(IDs::clipReverse, reverse, um);
+    }
+
+    bool ProjectState::setAudioClipLooplet(const juce::String& clipId,
+                                           bool loopEnabled,
+                                           float loopStartFrac,
+                                           float loopEndFrac,
+                                           bool reverse,
+                                           bool useUndo)
+    {
+        auto clipNode = findAudioClipNode(clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        sanitizeAudioClipLoopletFracs(loopStartFrac, loopEndFrac);
+        juce::UndoManager* um = useUndo ? &undoManager : nullptr;
+        if (useUndo)
+            undoManager.beginNewTransaction("Set Audio Clip Looplet");
+        clipNode.setProperty(IDs::clipLoopEnabled, loopEnabled, um);
+        clipNode.setProperty(IDs::clipLoopStartFrac, loopStartFrac, um);
+        clipNode.setProperty(IDs::clipLoopEndFrac, loopEndFrac, um);
+        clipNode.setProperty(IDs::clipReverse, reverse, um);
+        return true;
+    }
+
+    bool ProjectState::getAudioClipLooplet(int trackIndex,
+                                           int clipId,
+                                           bool& outLoopEnabled,
+                                           float& outLoopStartFrac,
+                                           float& outLoopEndFrac,
+                                           bool& outReverse) const
+    {
+        outLoopEnabled = false;
+        outLoopStartFrac = 0.0f;
+        outLoopEndFrac = 1.0f;
+        outReverse = false;
+
+        auto track = findTrackNode(trackIndex);
+        auto clipNode = findClipNodeOnAudioTrackByIntId(track, clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        outLoopEnabled = (bool)clipNode.getProperty(IDs::clipLoopEnabled, false);
+        outLoopStartFrac = static_cast<float>(static_cast<double>(clipNode.getProperty(IDs::clipLoopStartFrac, 0.0f)));
+        outLoopEndFrac = static_cast<float>(static_cast<double>(clipNode.getProperty(IDs::clipLoopEndFrac, 1.0f)));
+        sanitizeAudioClipLoopletFracs(outLoopStartFrac, outLoopEndFrac);
+        outReverse = (bool)clipNode.getProperty(IDs::clipReverse, false);
+        return true;
+    }
+
+    bool ProjectState::getAudioClipLooplet(const juce::String& clipId,
+                                           bool& outLoopEnabled,
+                                           float& outLoopStartFrac,
+                                           float& outLoopEndFrac,
+                                           bool& outReverse) const
+    {
+        outLoopEnabled = false;
+        outLoopStartFrac = 0.0f;
+        outLoopEndFrac = 1.0f;
+        outReverse = false;
+
+        auto clipNode = findAudioClipNode(clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        outLoopEnabled = (bool)clipNode.getProperty(IDs::clipLoopEnabled, false);
+        outLoopStartFrac = static_cast<float>(static_cast<double>(clipNode.getProperty(IDs::clipLoopStartFrac, 0.0f)));
+        outLoopEndFrac = static_cast<float>(static_cast<double>(clipNode.getProperty(IDs::clipLoopEndFrac, 1.0f)));
+        sanitizeAudioClipLoopletFracs(outLoopStartFrac, outLoopEndFrac);
+        outReverse = (bool)clipNode.getProperty(IDs::clipReverse, false);
+        return true;
     }
     
     void ProjectState::setInstrument(int trackIndex, const juce::String& name, const juce::String& path)
@@ -2023,6 +2302,86 @@ namespace Project
                 return true;
         }
         return false;
+    }
+
+    void ProjectState::setTrackSynthDeepParamsJson(int trackIndex, const juce::String& jsonStr, bool useUndo)
+    {
+        if (trackIndex < 0)
+            return;
+
+        const juce::String trimmed = jsonStr.trim();
+        auto track = trimmed.isEmpty() ? findTrackNode(trackIndex) : getTrackNode(trackIndex);
+        if (!track.isValid() || isAudioTrack(track))
+            return;
+
+        juce::UndoManager* um = useUndo ? &undoManager : nullptr;
+
+        if (trimmed.isEmpty())
+        {
+            if (!track.hasProperty(IDs::synthDeepParamsJson))
+                return;
+
+            if (useUndo)
+                undoManager.beginNewTransaction("Reset Synth Deep Params");
+            track.removeProperty(IDs::synthDeepParamsJson, um);
+            return;
+        }
+
+        if (track.hasProperty(IDs::synthDeepParamsJson)
+            && track.getProperty(IDs::synthDeepParamsJson).toString() == trimmed)
+        {
+            return;
+        }
+
+        if (useUndo)
+            undoManager.beginNewTransaction("Set Synth Deep Params");
+        track.setProperty(IDs::synthDeepParamsJson, trimmed, um);
+    }
+
+    juce::String ProjectState::getTrackSynthDeepParamsJson(int trackIndex) const
+    {
+        if (trackIndex < 0)
+            return {};
+
+        auto track = findTrackNode(trackIndex);
+        if (!track.isValid() || isAudioTrack(track) || !track.hasProperty(IDs::synthDeepParamsJson))
+            return {};
+
+        return track.getProperty(IDs::synthDeepParamsJson).toString();
+    }
+
+    void ProjectState::setTrackDefaultSynthControl(int trackIndex,
+                                                   const juce::Identifier& propId,
+                                                   const juce::var& val,
+                                                   bool useUndo)
+    {
+        if (trackIndex < 0)
+            return;
+
+        const bool isAllowedProp =
+               propId == IDs::defaultSynthWaveform
+            || propId == IDs::defaultSynthAttack
+            || propId == IDs::defaultSynthDecay
+            || propId == IDs::defaultSynthSustain
+            || propId == IDs::defaultSynthRelease
+            || propId == IDs::defaultSynthCutoff
+            || propId == IDs::defaultSynthCutoffVelocityDelta
+            || propId == IDs::defaultSynthLfoRate
+            || propId == IDs::defaultSynthLfoDepth;
+        if (!isAllowedProp)
+            return;
+
+        auto track = getTrackNode(trackIndex);
+        if (!track.isValid() || isAudioTrack(track))
+            return;
+
+        if (track.hasProperty(propId) && track.getProperty(propId) == val)
+            return;
+
+        juce::UndoManager* um = useUndo ? &undoManager : nullptr;
+        if (useUndo)
+            undoManager.beginNewTransaction("Set Default Synth Parameter");
+        track.setProperty(propId, val, um);
     }
 
     //==============================================================================

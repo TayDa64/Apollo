@@ -66,6 +66,19 @@ public:
     void triggerNeuralStemProbeForTesting();
     void triggerSaveNeuralStemConfigForTesting();
 
+    // Slice 16A: Local GPU Stem Server lifecycle & VRAM idle policy controls/testing helpers
+    void refreshNeuralStemServerStatus();
+    void updateNeuralStemServerStatusJson(const juce::String& json);
+    juce::String getNeuralStemLocalServerStatusText() const;
+    int getNeuralStemIdleOffloadSeconds() const;
+    bool isEnableAndStartLocalGpuVisible() const;
+    void triggerStartLocalStemServerForTesting();
+    void triggerOffloadStemVramForTesting();
+    void triggerStopLocalStemServerForTesting();
+    void triggerExtendStemIdleForTesting(int extendSeconds = 600);
+    void setStemIdleOffloadSecondsForTesting(int seconds);
+    void triggerEnableAndStartLocalGpuForTesting();
+
     // Inspection helpers for unit testing and diagnostics
     int getTabCount() const { return tabs.getNumTabs(); }
     int getByokRowCount() const;

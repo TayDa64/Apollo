@@ -46,6 +46,21 @@ namespace Audio
         void getStateInformation(juce::MemoryBlock& destData) override {}
         void setStateInformation(const void* data, int sizeInBytes) override {}
 
+        //==============================================================================
+        /** Lock-free live parameter update by canonical JSON key (safe from UI thread).
+            Returns true if key was recognized and applied. */
+        virtual bool setParameterByName(const juce::String& key, float value) noexcept
+        {
+            juce::ignoreUnused(key, value);
+            return false;
+        }
+
+        /** Export current live parameter values into a JSON DynamicObject for offline parity. */
+        virtual void writeParametersToObject(juce::DynamicObject& obj) const
+        {
+            juce::ignoreUnused(obj);
+        }
+
     private:
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ProcessorBase)
     };

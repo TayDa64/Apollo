@@ -106,6 +106,120 @@ std::optional<std::array<float, UI::ApolloSynthInspector::kNumMacros>> parseAiBa
     return foundAny ? std::optional<std::array<float, UI::ApolloSynthInspector::kNumMacros>>(baseline)
                     : std::nullopt;
 }
+
+bool resolveBasicSynthParam(const juce::String& paramKey,
+                            mmg::AudioEngine::DefaultSynthParam& outEngineParam,
+                            juce::Identifier& outProjectId)
+{
+    if (paramKey == "defaultSynthAttack")
+    {
+        outEngineParam = mmg::AudioEngine::DefaultSynthParam::AttackSeconds;
+        outProjectId = Project::IDs::defaultSynthAttack;
+        return true;
+    }
+    if (paramKey == "defaultSynthDecay")
+    {
+        outEngineParam = mmg::AudioEngine::DefaultSynthParam::DecaySeconds;
+        outProjectId = Project::IDs::defaultSynthDecay;
+        return true;
+    }
+    if (paramKey == "defaultSynthSustain")
+    {
+        outEngineParam = mmg::AudioEngine::DefaultSynthParam::SustainLevel;
+        outProjectId = Project::IDs::defaultSynthSustain;
+        return true;
+    }
+    if (paramKey == "defaultSynthRelease")
+    {
+        outEngineParam = mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds;
+        outProjectId = Project::IDs::defaultSynthRelease;
+        return true;
+    }
+    if (paramKey == "defaultSynthCutoff")
+    {
+        outEngineParam = mmg::AudioEngine::DefaultSynthParam::CutoffHz;
+        outProjectId = Project::IDs::defaultSynthCutoff;
+        return true;
+    }
+    if (paramKey == "defaultSynthLfoRate")
+    {
+        outEngineParam = mmg::AudioEngine::DefaultSynthParam::LfoRateHz;
+        outProjectId = Project::IDs::defaultSynthLfoRate;
+        return true;
+    }
+    if (paramKey == "defaultSynthLfoDepth")
+    {
+        outEngineParam = mmg::AudioEngine::DefaultSynthParam::LfoDepth;
+        outProjectId = Project::IDs::defaultSynthLfoDepth;
+        return true;
+    }
+    return false;
+}
+
+bool isDefaultSynthTrackProperty(const juce::Identifier& property)
+{
+    return property == Project::IDs::defaultSynthWaveform
+        || property == Project::IDs::defaultSynthAttack
+        || property == Project::IDs::defaultSynthDecay
+        || property == Project::IDs::defaultSynthSustain
+        || property == Project::IDs::defaultSynthRelease
+        || property == Project::IDs::defaultSynthCutoff
+        || property == Project::IDs::defaultSynthLfoRate
+        || property == Project::IDs::defaultSynthLfoDepth;
+}
+
+void overlayDeepParamsJsonIntoUiMaps(
+    const juce::String& deepJson,
+    std::unordered_map<std::string, float>& ioDeepVals,
+    std::array<mmg::DrumCategoryOverride, mmg::ApolloAnalogSynth::kNumDrumCategories>& ioDrums)
+{
+    const auto trimmed = deepJson.trim();
+    if (trimmed.isEmpty())
+        return;
+
+    const auto parsed = juce::JSON::parse(trimmed);
+    auto* root = parsed.getDynamicObject();
+    if (root == nullptr)
+        return;
+
+    if (auto* paramsObj = root->getProperty("params").getDynamicObject())
+    {
+        for (const auto& kv : paramsObj->getProperties())
+        {
+            const auto paramOpt = mmg::ApolloAnalogSynth::findDeepParamByKey(kv.name.toString());
+            if (!paramOpt.has_value())
+                continue;
+            const float v = static_cast<float>(static_cast<double>(kv.value));
+            if (std::isfinite(v))
+            {
+                if (const char* canonKey = mmg::ApolloAnalogSynth::getDeepParamKey(*paramOpt))
+                    ioDeepVals[canonKey] = v;
+            }
+        }
+    }
+
+    if (auto* drumsObj = root->getProperty("drums").getDynamicObject())
+    {
+        for (int c = 0; c < mmg::ApolloAnalogSynth::kNumDrumCategories; ++c)
+        {
+            const char* catKey = mmg::ApolloAnalogSynth::getDrumCategoryKey(static_cast<mmg::DrumSynthCategory>(c));
+            if (catKey == nullptr || !drumsObj->hasProperty(catKey))
+                continue;
+            auto* catObj = drumsObj->getProperty(catKey).getDynamicObject();
+            if (catObj == nullptr)
+                continue;
+
+            auto& ov = ioDrums[static_cast<size_t>(c)];
+            if (catObj->hasProperty("model"))      ov.model      = static_cast<int>(catObj->getProperty("model"));
+            if (catObj->hasProperty("tuneSemi"))   ov.tuneSemi   = static_cast<float>(static_cast<double>(catObj->getProperty("tuneSemi")));
+            if (catObj->hasProperty("decayScale")) ov.decayScale = static_cast<float>(static_cast<double>(catObj->getProperty("decayScale")));
+            if (catObj->hasProperty("snapAmt"))    ov.snapAmt    = static_cast<float>(static_cast<double>(catObj->getProperty("snapAmt")));
+            if (catObj->hasProperty("toneOffset")) ov.toneOffset = static_cast<float>(static_cast<double>(catObj->getProperty("toneOffset")));
+            if (catObj->hasProperty("levelDb"))    ov.levelDb    = static_cast<float>(static_cast<double>(catObj->getProperty("levelDb")));
+            if (catObj->hasProperty("pan"))        ov.pan        = static_cast<float>(static_cast<double>(catObj->getProperty("pan")));
+        }
+    }
+}
 }
 
 //==============================================================================
@@ -252,21 +366,21 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     infoLabel.setJustificationType(juce::Justification::centredRight);
     addAndMakeVisible(infoLabel);
 
-    // Default synth controls (shown when a track uses "Default (Sine)")
+    // Legacy Default Synth controls kept hidden (unified into ApolloSynthInspector Basic mode; .mmg state preserved)
     defaultSynthGroup.setText("Default Synth");
     defaultSynthGroup.setColour(juce::GroupComponent::textColourId, AppColours::textSecondary);
     defaultSynthGroup.setColour(juce::GroupComponent::outlineColourId, AppColours::border);
-    addAndMakeVisible(defaultSynthGroup);
+    addChildComponent(defaultSynthGroup);
 
     defaultSynthTitle.setFont(juce::Font(11.0f).boldened());
     defaultSynthTitle.setColour(juce::Label::textColourId, AppColours::textPrimary);
     defaultSynthTitle.setJustificationType(juce::Justification::centredLeft);
-    addAndMakeVisible(defaultSynthTitle);
+    addChildComponent(defaultSynthTitle);
 
     defaultSynthWaveformLabel.setText("Wave", juce::dontSendNotification);
     defaultSynthWaveformLabel.setFont(juce::Font(10.0f));
     defaultSynthWaveformLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-    addAndMakeVisible(defaultSynthWaveformLabel);
+    addChildComponent(defaultSynthWaveformLabel);
 
     defaultSynthWaveform.addItem("Sine", 1);
     defaultSynthWaveform.addItem("Triangle", 2);
@@ -300,7 +414,7 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     defaultSynthWaveform.setColour(juce::ComboBox::textColourId, AppColours::textPrimary);
     defaultSynthWaveform.setColour(juce::ComboBox::outlineColourId, AppColours::inputBorder);
     defaultSynthWaveform.setColour(juce::ComboBox::arrowColourId, AppColours::textSecondary);
-    addAndMakeVisible(defaultSynthWaveform);
+    addChildComponent(defaultSynthWaveform);
 
     auto setupSlider = [](juce::Slider& s, double min, double max, double step, const juce::String& suffix) {
         s.setSliderStyle(juce::Slider::LinearHorizontal);
@@ -320,7 +434,7 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     defaultSynthAttackLabel.setText("Attack", juce::dontSendNotification);
     defaultSynthAttackLabel.setFont(juce::Font(10.0f));
     defaultSynthAttackLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-    addAndMakeVisible(defaultSynthAttackLabel);
+    addChildComponent(defaultSynthAttackLabel);
     setupSlider(defaultSynthAttack, 0.001, 2.0, 0.001, " s");
     defaultSynthAttack.setValue(0.001, juce::dontSendNotification);
     defaultSynthAttack.onValueChange = [this]() {
@@ -335,12 +449,12 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
         }
         persistDefaultSynthControlToProject(selectedTrackIndex, Project::IDs::defaultSynthAttack, (float)defaultSynthAttack.getValue());
     };
-    addAndMakeVisible(defaultSynthAttack);
+    addChildComponent(defaultSynthAttack);
 
     defaultSynthReleaseLabel.setText("Release", juce::dontSendNotification);
     defaultSynthReleaseLabel.setFont(juce::Font(10.0f));
     defaultSynthReleaseLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-    addAndMakeVisible(defaultSynthReleaseLabel);
+    addChildComponent(defaultSynthReleaseLabel);
     setupSlider(defaultSynthRelease, 0.01, 5.0, 0.001, " s");
     defaultSynthRelease.setValue(0.2, juce::dontSendNotification);
     defaultSynthRelease.onValueChange = [this]() {
@@ -355,12 +469,12 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
         }
         persistDefaultSynthControlToProject(selectedTrackIndex, Project::IDs::defaultSynthRelease, (float)defaultSynthRelease.getValue());
     };
-    addAndMakeVisible(defaultSynthRelease);
+    addChildComponent(defaultSynthRelease);
 
     defaultSynthCutoffLabel.setText("Cutoff", juce::dontSendNotification);
     defaultSynthCutoffLabel.setFont(juce::Font(10.0f));
     defaultSynthCutoffLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-    addAndMakeVisible(defaultSynthCutoffLabel);
+    addChildComponent(defaultSynthCutoffLabel);
     setupSlider(defaultSynthCutoff, 50.0, 20000.0, 1.0, " Hz");
     defaultSynthCutoff.setSkewFactorFromMidPoint(1500.0);
     defaultSynthCutoff.setValue(16000.0, juce::dontSendNotification);
@@ -376,12 +490,12 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
         }
         persistDefaultSynthControlToProject(selectedTrackIndex, Project::IDs::defaultSynthCutoff, (float)defaultSynthCutoff.getValue());
     };
-    addAndMakeVisible(defaultSynthCutoff);
+    addChildComponent(defaultSynthCutoff);
 
     defaultSynthLfoRateLabel.setText("LFO Rate", juce::dontSendNotification);
     defaultSynthLfoRateLabel.setFont(juce::Font(10.0f));
     defaultSynthLfoRateLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-    addAndMakeVisible(defaultSynthLfoRateLabel);
+    addChildComponent(defaultSynthLfoRateLabel);
     setupSlider(defaultSynthLfoRate, 0.0, 20.0, 0.01, " Hz");
     defaultSynthLfoRate.setValue(5.0, juce::dontSendNotification);
     defaultSynthLfoRate.onValueChange = [this]() {
@@ -396,12 +510,12 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
         }
         persistDefaultSynthControlToProject(selectedTrackIndex, Project::IDs::defaultSynthLfoRate, (float)defaultSynthLfoRate.getValue());
     };
-    addAndMakeVisible(defaultSynthLfoRate);
+    addChildComponent(defaultSynthLfoRate);
 
     defaultSynthLfoDepthLabel.setText("LFO Depth", juce::dontSendNotification);
     defaultSynthLfoDepthLabel.setFont(juce::Font(10.0f));
     defaultSynthLfoDepthLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-    addAndMakeVisible(defaultSynthLfoDepthLabel);
+    addChildComponent(defaultSynthLfoDepthLabel);
     setupSlider(defaultSynthLfoDepth, 0.0, 1.0, 0.001, "");
     defaultSynthLfoDepth.setValue(0.0, juce::dontSendNotification);
     defaultSynthLfoDepth.onValueChange = [this]() {
@@ -416,7 +530,7 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
         }
         persistDefaultSynthControlToProject(selectedTrackIndex, Project::IDs::defaultSynthLfoDepth, (float)defaultSynthLfoDepth.getValue());
     };
-    addAndMakeVisible(defaultSynthLfoDepth);
+    addChildComponent(defaultSynthLfoDepth);
 
     // Slice 10D-2: Mount ApolloSynthInspector alongside untouched defaultSynthGroup
     synthInspector = std::make_unique<UI::ApolloSynthInspector>();
@@ -466,6 +580,7 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
             return;
         auto& ps = appState.getProjectState();
         ps.clearTrackSynthMacros(selectedTrackIndex, false);
+        ps.setTrackSynthDeepParamsJson(selectedTrackIndex, {}, false);
         auto trackNode = ps.findTrackNode(selectedTrackIndex);
         if (trackNode.isValid() && !Project::ProjectState::isAudioTrack(trackNode)
             && trackNode.hasProperty(Project::IDs::synthMacroAiBaseline))
@@ -473,6 +588,12 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
             trackNode.removeProperty(Project::IDs::synthMacroAiBaseline, nullptr);
         }
         arrangementTrackInstrumentSelected(selectedTrackIndex, presetId);
+        if (listeners.isEmpty())
+        {
+            const int audioCh = resolveAudioChannelForProjectTrack(ps, selectedTrackIndex);
+            if (audioCh >= 0)
+                audioEngine.loadTrackInstrument(audioCh, presetId);
+        }
         refreshSynthInspectorFromProjectState();
     };
     synthInspector->onUserPresetSelected = [this](const juce::String& basePresetId,
@@ -530,7 +651,468 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
         if (synthInspector != nullptr)
             synthInspector->repaint();
     };
+
+    // Slice 16C: Unified Synth Engine Switcher, Basic Synth, Deep Params & Live-13 Drum Tuner Callbacks
+    synthInspector->onEngineSwitchRequested = [this](int trackIdx, const juce::String& targetPresetId) {
+        if (isUpdatingSynthInspector)
+            return;
+        const int idx = (trackIdx >= 0) ? trackIdx : selectedTrackIndex;
+        if (idx < 0)
+            return;
+
+        auto& ps = appState.getProjectState();
+        ps.clearTrackSynthMacros(idx, false);
+        ps.setTrackSynthDeepParamsJson(idx, {}, false);
+        auto trackNode = ps.findTrackNode(idx);
+        if (trackNode.isValid() && !Project::ProjectState::isAudioTrack(trackNode)
+            && trackNode.hasProperty(Project::IDs::synthMacroAiBaseline))
+        {
+            trackNode.removeProperty(Project::IDs::synthMacroAiBaseline, nullptr);
+        }
+
+        arrangementTrackInstrumentSelected(idx, targetPresetId);
+
+        if (listeners.isEmpty())
+        {
+            const int audioCh = resolveAudioChannelForProjectTrack(ps, idx);
+            if (audioCh >= 0)
+            {
+                if (targetPresetId.isEmpty() || targetPresetId == "default_sine")
+                {
+                    audioEngine.loadTrackInstrument(audioCh, "");
+                    applyDefaultSynthControlsToEngine(idx);
+                }
+                else if (mmg::ApolloAnalogSynth::isApolloStudioSynthId(targetPresetId))
+                {
+                    audioEngine.loadTrackInstrument(audioCh, targetPresetId);
+                }
+            }
+        }
+        refreshSynthInspectorFromProjectState();
+    };
+
+    synthInspector->onBasicWaveformChanged = [this](int trackIdx, int waveformId) {
+        if (isUpdatingSynthInspector)
+            return;
+        const int idx = (trackIdx >= 0) ? trackIdx : selectedTrackIndex;
+        if (idx < 0)
+            return;
+
+        const int clampedWf = juce::jlimit(1, 4, waveformId);
+        auto& ps = appState.getProjectState();
+        const int audioCh = resolveAudioChannelForProjectTrack(ps, idx);
+        if (audioCh >= 0)
+        {
+            audioEngine.setTrackDefaultSynthWaveform(
+                audioCh,
+                static_cast<mmg::AudioEngine::DefaultSynthWaveform>(clampedWf - 1));
+        }
+
+        juce::ScopedValueSetter<bool> guard(isUpdatingSynthInspector, true);
+        ps.setTrackDefaultSynthControl(idx, Project::IDs::defaultSynthWaveform, clampedWf, true);
+    };
+
+    synthInspector->onBasicParamLiveChanged = [this](int trackIdx, const juce::String& paramKey, float value) {
+        if (isUpdatingSynthInspector)
+            return;
+        const int idx = (trackIdx >= 0) ? trackIdx : selectedTrackIndex;
+        if (idx < 0)
+            return;
+
+        mmg::AudioEngine::DefaultSynthParam engineParam;
+        juce::Identifier propId;
+        if (!resolveBasicSynthParam(paramKey, engineParam, propId))
+            return;
+
+        const int audioCh = resolveAudioChannelForProjectTrack(appState.getProjectState(), idx);
+        if (audioCh >= 0)
+            audioEngine.setTrackDefaultSynthParam(audioCh, engineParam, value);
+    };
+
+    synthInspector->onBasicParamCommitted = [this](int trackIdx, const juce::String& paramKey, float value) {
+        if (isUpdatingSynthInspector)
+            return;
+        const int idx = (trackIdx >= 0) ? trackIdx : selectedTrackIndex;
+        if (idx < 0)
+            return;
+
+        mmg::AudioEngine::DefaultSynthParam engineParam;
+        juce::Identifier propId;
+        if (!resolveBasicSynthParam(paramKey, engineParam, propId))
+            return;
+
+        auto& ps = appState.getProjectState();
+        const int audioCh = resolveAudioChannelForProjectTrack(ps, idx);
+        if (audioCh >= 0)
+            audioEngine.setTrackDefaultSynthParam(audioCh, engineParam, value);
+
+        juce::ScopedValueSetter<bool> guard(isUpdatingSynthInspector, true);
+        ps.setTrackDefaultSynthControl(idx, propId, value, true);
+    };
+
+    synthInspector->onDeepParamLiveChanged = [this](int trackIdx, const juce::String& paramKey, float value) {
+        if (isUpdatingSynthInspector)
+            return;
+        const int idx = (trackIdx >= 0) ? trackIdx : selectedTrackIndex;
+        if (idx < 0)
+            return;
+
+        const auto paramOpt = mmg::ApolloAnalogSynth::findDeepParamByKey(paramKey);
+        if (!paramOpt.has_value())
+            return;
+
+        const int audioCh = resolveAudioChannelForProjectTrack(appState.getProjectState(), idx);
+        if (audioCh >= 0)
+            audioEngine.setTrackSynthDeepParam(audioCh, *paramOpt, value);
+    };
+
+    synthInspector->onDeepParamCommitted = [this](int trackIdx, const juce::String& paramKey, float value) {
+        if (isUpdatingSynthInspector)
+            return;
+        const int idx = (trackIdx >= 0) ? trackIdx : selectedTrackIndex;
+        if (idx < 0)
+            return;
+
+        auto& ps = appState.getProjectState();
+        const int audioCh = resolveAudioChannelForProjectTrack(ps, idx);
+        if (audioCh < 0)
+            return;
+
+        if (const auto paramOpt = mmg::ApolloAnalogSynth::findDeepParamByKey(paramKey); paramOpt.has_value())
+            audioEngine.setTrackSynthDeepParam(audioCh, *paramOpt, value);
+
+        juce::ScopedValueSetter<bool> guard(isUpdatingSynthInspector, true);
+        ps.setTrackSynthDeepParamsJson(idx, audioEngine.exportTrackSynthDeepParamsJson(audioCh), true);
+    };
+
+    synthInspector->onDrumCategoryChanged = [this](int trackIdx,
+                                                   int categoryIndex,
+                                                   int model,
+                                                   float tuneSemi,
+                                                   float decayScale,
+                                                   float snapAmt,
+                                                   float toneOffset,
+                                                   float levelDb,
+                                                   float pan) {
+        if (isUpdatingSynthInspector)
+            return;
+        const int idx = (trackIdx >= 0) ? trackIdx : selectedTrackIndex;
+        if (idx < 0 || categoryIndex < 0 || categoryIndex >= mmg::ApolloAnalogSynth::kNumDrumCategories)
+            return;
+
+        const int audioCh = resolveAudioChannelForProjectTrack(appState.getProjectState(), idx);
+        if (audioCh >= 0)
+        {
+            mmg::DrumCategoryOverride ov;
+            ov.model = model;
+            ov.tuneSemi = tuneSemi;
+            ov.decayScale = decayScale;
+            ov.snapAmt = snapAmt;
+            ov.toneOffset = toneOffset;
+            ov.levelDb = levelDb;
+            ov.pan = pan;
+            audioEngine.setTrackDrumCategoryOverride(audioCh,
+                                                     static_cast<mmg::DrumSynthCategory>(categoryIndex),
+                                                     ov);
+        }
+    };
+
+    synthInspector->onDrumCategoryCommitted = [this](int trackIdx,
+                                                     int categoryIndex,
+                                                     int model,
+                                                     float tuneSemi,
+                                                     float decayScale,
+                                                     float snapAmt,
+                                                     float toneOffset,
+                                                     float levelDb,
+                                                     float pan) {
+        if (isUpdatingSynthInspector)
+            return;
+        const int idx = (trackIdx >= 0) ? trackIdx : selectedTrackIndex;
+        if (idx < 0 || categoryIndex < 0 || categoryIndex >= mmg::ApolloAnalogSynth::kNumDrumCategories)
+            return;
+
+        auto& ps = appState.getProjectState();
+        const int audioCh = resolveAudioChannelForProjectTrack(ps, idx);
+        if (audioCh < 0)
+            return;
+
+        mmg::DrumCategoryOverride ov;
+        ov.model = model;
+        ov.tuneSemi = tuneSemi;
+        ov.decayScale = decayScale;
+        ov.snapAmt = snapAmt;
+        ov.toneOffset = toneOffset;
+        ov.levelDb = levelDb;
+        ov.pan = pan;
+        audioEngine.setTrackDrumCategoryOverride(audioCh,
+                                                 static_cast<mmg::DrumSynthCategory>(categoryIndex),
+                                                 ov);
+
+        juce::ScopedValueSetter<bool> guard(isUpdatingSynthInspector, true);
+        ps.setTrackSynthDeepParamsJson(idx, audioEngine.exportTrackSynthDeepParamsJson(audioCh), true);
+    };
+
+    synthInspector->onDrumCategoryAuditionClicked = [this](int trackIdx, int midiNote) {
+        const int idx = (trackIdx >= 0) ? trackIdx : selectedTrackIndex;
+        if (idx < 0)
+            return;
+        const int audioCh = resolveAudioChannelForProjectTrack(appState.getProjectState(), idx);
+        if (audioCh >= 0)
+            audioEngine.playNote(audioCh, juce::jlimit(0, 127, midiNote), 0.85f, 0.25f);
+    };
+
+    synthInspector->onPreferredHeightChanged = [this]() {
+        if (synthInspectorPopOutWindow != nullptr && synthInspector != nullptr && synthInspector->isPoppedOut())
+        {
+            const int targetH = synthInspector->isDeepViewActive()
+                ? UI::ApolloSynthInspector::kDeepPopOutHeight
+                : UI::ApolloSynthInspector::kPopOutHeight;
+            const int desiredH = targetH + synthInspectorPopOutWindow->getTitleBarHeight();
+            if (synthInspectorPopOutWindow->getHeight() != desiredH)
+                synthInspectorPopOutWindow->setSize(synthInspectorPopOutWindow->getWidth(), desiredH);
+        }
+        resized();
+        repaint();
+    };
     addChildComponent(*synthInspector);
+
+    // Slice 16A: First-class Audio & Neural Stem Inspector (CompactDock on Tab 0, FullEditor on Tab 1)
+    audioStemInspector = std::make_unique<UI::AudioStemInspector>();
+    audioStemInspector->onClipGainLiveChanged = [this](int trackIdx, int clipOrdinal, float gainDb) {
+        if (isUpdatingAudioStemInspector || trackIdx < 0)
+            return;
+        const int audioTrackId = appState.getProjectState().getAudioTrackId(trackIdx);
+        if (audioTrackId <= 0)
+            return;
+        const juce::String clipIdStr = resolveAudioClipIdForInspector(trackIdx, clipOrdinal);
+        if (clipIdStr.isNotEmpty())
+            audioEngine.getAudioTrackEngine().setClipGainDbLive(audioTrackId, clipIdStr, gainDb);
+        else
+            audioEngine.getAudioTrackEngine().setClipGainDbLive(audioTrackId, clipOrdinal, gainDb);
+    };
+    audioStemInspector->onClipGainCommitted = [this](int trackIdx, int clipOrdinal, float gainDb) {
+        if (isUpdatingAudioStemInspector || trackIdx < 0)
+            return;
+        auto& ps = appState.getProjectState();
+        const int audioTrackId = ps.getAudioTrackId(trackIdx);
+        const juce::String clipIdStr = resolveAudioClipIdForInspector(trackIdx, clipOrdinal);
+        if (audioTrackId > 0)
+        {
+            if (clipIdStr.isNotEmpty())
+                audioEngine.getAudioTrackEngine().setClipGainDbLive(audioTrackId, clipIdStr, gainDb);
+            else
+                audioEngine.getAudioTrackEngine().setClipGainDbLive(audioTrackId, clipOrdinal, gainDb);
+        }
+        if (clipIdStr.isNotEmpty())
+        {
+            juce::ScopedValueSetter<bool> guard(isUpdatingAudioStemInspector, true);
+            ps.setAudioClipGain(clipIdStr, gainDb);
+        }
+        if (arrangementView != nullptr)
+            arrangementView->repaint();
+    };
+    audioStemInspector->onAutoNormalizeClicked = [this](int trackIdx, int clipOrdinal) {
+        if (trackIdx < 0)
+            return;
+        auto& ps = appState.getProjectState();
+        const int audioTrackId = ps.getAudioTrackId(trackIdx);
+        const juce::String clipIdStr = resolveAudioClipIdForInspector(trackIdx, clipOrdinal);
+        if (clipIdStr.isEmpty())
+            return;
+
+        auto clipNode = ps.findAudioClipNode(clipIdStr);
+        const juce::String filePath = clipNode.isValid()
+            ? clipNode.getProperty(Project::IDs::path).toString()
+            : juce::String();
+        double sr = 44100.0;
+        auto decoded = resolveDecodedAudioForClip(audioTrackId, clipIdStr, filePath, sr);
+        if (decoded == nullptr || decoded->getNumSamples() <= 0)
+            return;
+
+        const float normGainDb = mmg::StemLoudnessAnalyzer::computeNormalizeGainDb(*decoded, sr, -16.0f, -2.0f);
+        if (audioTrackId > 0)
+            audioEngine.getAudioTrackEngine().setClipGainDbLive(audioTrackId, clipIdStr, normGainDb);
+        {
+            juce::ScopedValueSetter<bool> guard(isUpdatingAudioStemInspector, true);
+            ps.setAudioClipGain(clipIdStr, normGainDb);
+        }
+        refreshAudioStemInspectorFromProjectState();
+        if (arrangementView != nullptr)
+            arrangementView->repaint();
+    };
+    audioStemInspector->onGainTrimLiveChanged = [this](int trackIdx, float trimDb) {
+        if (isUpdatingAudioStemInspector || trackIdx < 0)
+            return;
+        const int audioTrackId = appState.getProjectState().getAudioTrackId(trackIdx);
+        if (audioTrackId > 0)
+            audioEngine.getAudioTrackEngine().setTrackGainTrimDb(audioTrackId, trimDb);
+    };
+    audioStemInspector->onGainTrimCommitted = [this](int trackIdx, float trimDb) {
+        if (isUpdatingAudioStemInspector || trackIdx < 0)
+            return;
+        auto& ps = appState.getProjectState();
+        const int audioTrackId = ps.getAudioTrackId(trackIdx);
+        if (audioTrackId > 0)
+            audioEngine.getAudioTrackEngine().setTrackGainTrimDb(audioTrackId, trimDb);
+        juce::ScopedValueSetter<bool> guard(isUpdatingAudioStemInspector, true);
+        ps.setAudioTrackGainTrimDb(trackIdx, trimDb, true);
+    };
+    audioStemInspector->onFilterCutoffsLiveChanged = [this](int trackIdx, float hpfHz, float lpfHz) {
+        if (isUpdatingAudioStemInspector || trackIdx < 0)
+            return;
+        const int audioTrackId = appState.getProjectState().getAudioTrackId(trackIdx);
+        if (audioTrackId > 0)
+        {
+            auto& ate = audioEngine.getAudioTrackEngine();
+            ate.setTrackHpfCutoffHz(audioTrackId, hpfHz);
+            ate.setTrackLpfCutoffHz(audioTrackId, lpfHz);
+        }
+    };
+    audioStemInspector->onFilterCutoffsCommitted = [this](int trackIdx, float hpfHz, float lpfHz) {
+        if (isUpdatingAudioStemInspector || trackIdx < 0)
+            return;
+        auto& ps = appState.getProjectState();
+        const int audioTrackId = ps.getAudioTrackId(trackIdx);
+        if (audioTrackId > 0)
+        {
+            auto& ate = audioEngine.getAudioTrackEngine();
+            ate.setTrackHpfCutoffHz(audioTrackId, hpfHz);
+            ate.setTrackLpfCutoffHz(audioTrackId, lpfHz);
+        }
+        juce::ScopedValueSetter<bool> guard(isUpdatingAudioStemInspector, true);
+        ps.setAudioTrackFilterCutoffs(trackIdx, hpfHz, lpfHz, true);
+    };
+    audioStemInspector->onPanChanged = [this](int trackIdx, float pan) {
+        if (isUpdatingAudioStemInspector || trackIdx < 0)
+            return;
+        auto& ps = appState.getProjectState();
+        const int audioTrackId = ps.getAudioTrackId(trackIdx);
+        if (audioTrackId > 0)
+            audioEngine.getAudioTrackEngine().setTrackPan(audioTrackId, pan);
+        juce::ScopedValueSetter<bool> guard(isUpdatingAudioStemInspector, true);
+        ps.setTrackPan(trackIdx, pan);
+    };
+    audioStemInspector->onMuteToggled = [this](int trackIdx, bool muted) {
+        if (isUpdatingAudioStemInspector || trackIdx < 0)
+            return;
+        auto& ps = appState.getProjectState();
+        const int audioTrackId = ps.getAudioTrackId(trackIdx);
+        if (audioTrackId > 0)
+            audioEngine.getAudioTrackEngine().setTrackMute(audioTrackId, muted);
+        juce::ScopedValueSetter<bool> guard(isUpdatingAudioStemInspector, true);
+        ps.setTrackMute(trackIdx, muted);
+    };
+    audioStemInspector->onSoloToggled = [this](int trackIdx, bool soloed) {
+        if (isUpdatingAudioStemInspector || trackIdx < 0)
+            return;
+        auto& ps = appState.getProjectState();
+        const int audioTrackId = ps.getAudioTrackId(trackIdx);
+        if (audioTrackId > 0)
+            audioEngine.getAudioTrackEngine().setTrackSolo(audioTrackId, soloed);
+        juce::ScopedValueSetter<bool> guard(isUpdatingAudioStemInspector, true);
+        ps.setTrackSolo(trackIdx, soloed);
+    };
+    audioStemInspector->onPhaseInvertToggled = [this](int trackIdx, bool inverted) {
+        if (isUpdatingAudioStemInspector || trackIdx < 0)
+            return;
+        auto& ps = appState.getProjectState();
+        const int audioTrackId = ps.getAudioTrackId(trackIdx);
+        if (audioTrackId > 0)
+            audioEngine.getAudioTrackEngine().setTrackPhaseInvert(audioTrackId, inverted);
+        juce::ScopedValueSetter<bool> guard(isUpdatingAudioStemInspector, true);
+        ps.setAudioTrackParam(trackIdx, Project::IDs::phaseInvert, inverted);
+    };
+    audioStemInspector->onLoopletChanged = [this](int trackIdx, int clipOrdinal, bool loopEnabled, float startFrac, float endFrac, bool reverse) {
+        if (isUpdatingAudioStemInspector || trackIdx < 0)
+            return;
+        auto& ps = appState.getProjectState();
+        const int audioTrackId = ps.getAudioTrackId(trackIdx);
+        const juce::String clipIdStr = resolveAudioClipIdForInspector(trackIdx, clipOrdinal);
+        {
+            juce::ScopedValueSetter<bool> guard(isUpdatingAudioStemInspector, true);
+            if (clipIdStr.isNotEmpty())
+                ps.setAudioClipLooplet(trackIdx, clipIdStr, loopEnabled, startFrac, endFrac, reverse, true);
+            else
+                ps.setAudioClipLooplet(trackIdx, clipOrdinal, loopEnabled, startFrac, endFrac, reverse, true);
+        }
+        if (audioTrackId > 0 && clipIdStr.isNotEmpty())
+        {
+            auto clips = audioEngine.getAudioTrackEngine().getTrackClips(audioTrackId);
+            for (auto& clip : clips)
+            {
+                if (clip.id == clipIdStr)
+                {
+                    clip.loopEnabled = loopEnabled;
+                    clip.loopStartFrac = startFrac;
+                    clip.loopEndFrac = endFrac;
+                    clip.reverse = reverse;
+                    audioEngine.getAudioTrackEngine().updateClip(audioTrackId, clip);
+                    break;
+                }
+            }
+        }
+    };
+    audioStemInspector->onOpenFxChainClicked = [this](int trackIdx) {
+        listeners.call([trackIdx](Listener& l) {
+            l.trackOpenFxChainRequested(trackIdx);
+        });
+    };
+    audioStemInspector->onOpenInArrangeClicked = [this]() {
+        showTab(0);
+    };
+    audioStemInspector->onCollapsedToggled = [this]() {
+        resized();
+        repaint();
+    };
+    addChildComponent(*audioStemInspector);
+
+    // Slice 16B: Inline horizontal Track Device Strip (docked on Tab 0 & Tab 1 when not FullEditor)
+    trackDeviceStrip = std::make_unique<UI::TrackDeviceStrip>();
+    trackDeviceStrip->onFxParamLiveChanged = [this](const juce::String& busKey,
+                                                    const juce::String& slotId,
+                                                    const juce::String& paramKey,
+                                                    float value) {
+        if (isUpdatingTrackDeviceStrip)
+            return;
+        applyTrackDeviceStripLiveParamToEngine(busKey, slotId, paramKey, value);
+    };
+    trackDeviceStrip->onFxChainChanged = [this](const juce::String& busKey, const FXChainData& chain) {
+        if (isUpdatingTrackDeviceStrip)
+            return;
+        {
+            juce::ScopedValueSetter<bool> guard(isUpdatingTrackDeviceStrip, true);
+            const juce::var chainVar = serializeFxChainToVar(chain);
+            const juce::String chainJson = juce::JSON::toString(chainVar, true);
+            appState.getProjectState().setFXChainForBus(busKey, chainJson);
+            applyTrackDeviceStripFxChainToEngine(busKey, chain);
+        }
+        if (onDeviceStripFxChainChanged)
+            onDeviceStripFxChainChanged(busKey, chain);
+    };
+    trackDeviceStrip->onTargetBusSelected = [this](const juce::String& busKey) {
+        if (isUpdatingTrackDeviceStrip || trackDeviceStrip == nullptr)
+            return;
+        juce::ScopedValueSetter<bool> guard(isUpdatingTrackDeviceStrip, true);
+        const auto chain = parseFxChainJsonString(appState.getProjectState().getFXChainForBus(busKey));
+        trackDeviceStrip->setFxChain(busKey, chain);
+    };
+    trackDeviceStrip->onOpenFullFxDrawerRequested = [this](const juce::String& busKey) {
+        if (onDeviceStripOpenFullFxDrawerRequested)
+        {
+            onDeviceStripOpenFullFxDrawerRequested(busKey);
+            return;
+        }
+        const int fallbackIdx = juce::jmax(0, selectedTrackIndex);
+        listeners.call([fallbackIdx](Listener& l) {
+            l.trackOpenFxChainRequested(fallbackIdx);
+        });
+    };
+    trackDeviceStrip->onPreferredHeightChanged = [this]() {
+        resized();
+        repaint();
+    };
+    addChildComponent(*trackDeviceStrip);
 
     // Listen for ProjectState synthMacro* undo/redo/.mmg changes
     appState.getProjectState().addStateListener(this);
@@ -600,30 +1182,49 @@ void VisualizationPanel::syncDefaultSynthControlsFromProject(int trackIndex)
 
 void VisualizationPanel::applyDefaultSynthControlsToEngine(int trackIndex)
 {
-    const int audioTrackIndex = resolveAudioChannelForProjectTrack(appState.getProjectState(), trackIndex);
+    auto& ps = appState.getProjectState();
+    const int audioTrackIndex = resolveAudioChannelForProjectTrack(ps, trackIndex);
     if (audioTrackIndex < 0)
         return;
 
-    const int wf = defaultSynthWaveform.getSelectedId();
-    if (wf > 0)
-    {
-        mmg::AudioEngine::DefaultSynthWaveform waveformEnum = mmg::AudioEngine::DefaultSynthWaveform::Sine;
-        switch (wf)
-        {
-            case 1: waveformEnum = mmg::AudioEngine::DefaultSynthWaveform::Sine; break;
-            case 2: waveformEnum = mmg::AudioEngine::DefaultSynthWaveform::Triangle; break;
-            case 3: waveformEnum = mmg::AudioEngine::DefaultSynthWaveform::Saw; break;
-            case 4: waveformEnum = mmg::AudioEngine::DefaultSynthWaveform::Square; break;
-            default: break;
-        }
-        audioEngine.setTrackDefaultSynthWaveform(audioTrackIndex, waveformEnum);
-    }
+    auto trackNode = ps.findTrackNode(trackIndex);
+    const int wf = trackNode.isValid()
+        ? juce::jlimit(1, 4, (int)trackNode.getProperty(Project::IDs::defaultSynthWaveform, defaultSynthWaveform.getSelectedId() > 0 ? defaultSynthWaveform.getSelectedId() : 1))
+        : juce::jlimit(1, 4, defaultSynthWaveform.getSelectedId() > 0 ? defaultSynthWaveform.getSelectedId() : 1);
 
-    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, (float)defaultSynthAttack.getValue());
-    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds, (float)defaultSynthRelease.getValue());
-    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::CutoffHz, (float)defaultSynthCutoff.getValue());
-    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::LfoRateHz, (float)defaultSynthLfoRate.getValue());
-    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::LfoDepth, (float)defaultSynthLfoDepth.getValue());
+    audioEngine.setTrackDefaultSynthWaveform(
+        audioTrackIndex,
+        static_cast<mmg::AudioEngine::DefaultSynthWaveform>(wf - 1));
+
+    const float atk = trackNode.isValid()
+        ? (float)(double)trackNode.getProperty(Project::IDs::defaultSynthAttack, defaultSynthAttack.getValue())
+        : (float)defaultSynthAttack.getValue();
+    const float dec = trackNode.isValid()
+        ? (float)(double)trackNode.getProperty(Project::IDs::defaultSynthDecay, 0.0f)
+        : 0.0f;
+    const float sus = trackNode.isValid()
+        ? (float)(double)trackNode.getProperty(Project::IDs::defaultSynthSustain, 1.0f)
+        : 1.0f;
+    const float rel = trackNode.isValid()
+        ? (float)(double)trackNode.getProperty(Project::IDs::defaultSynthRelease, defaultSynthRelease.getValue())
+        : (float)defaultSynthRelease.getValue();
+    const float cut = trackNode.isValid()
+        ? (float)(double)trackNode.getProperty(Project::IDs::defaultSynthCutoff, defaultSynthCutoff.getValue())
+        : (float)defaultSynthCutoff.getValue();
+    const float lfoRate = trackNode.isValid()
+        ? (float)(double)trackNode.getProperty(Project::IDs::defaultSynthLfoRate, defaultSynthLfoRate.getValue())
+        : (float)defaultSynthLfoRate.getValue();
+    const float lfoDepth = trackNode.isValid()
+        ? (float)(double)trackNode.getProperty(Project::IDs::defaultSynthLfoDepth, defaultSynthLfoDepth.getValue())
+        : (float)defaultSynthLfoDepth.getValue();
+
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, atk);
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::DecaySeconds, dec);
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::SustainLevel, sus);
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds, rel);
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::CutoffHz, cut);
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::LfoRateHz, lfoRate);
+    audioEngine.setTrackDefaultSynthParam(audioTrackIndex, mmg::AudioEngine::DefaultSynthParam::LfoDepth, lfoDepth);
 }
 
 void VisualizationPanel::updatePianoRollDrumModeForCurrentSoloTrack()
@@ -734,6 +1335,7 @@ void VisualizationPanel::refreshMpcPadsFromProjectState()
 
 VisualizationPanel::~VisualizationPanel()
 {
+    stopTimer();
     appState.getProjectState().removeStateListener(this);
 
     if (synthInspector != nullptr)
@@ -741,6 +1343,25 @@ VisualizationPanel::~VisualizationPanel()
         synthInspector->setScopeSampleProvider({});
         synthInspector->setLiveMixActiveProvider({});
         synthInspector->onSwitchToLiveMixRequested = nullptr;
+        synthInspector->onEngineSwitchRequested = nullptr;
+        synthInspector->onBasicWaveformChanged = nullptr;
+        synthInspector->onBasicParamLiveChanged = nullptr;
+        synthInspector->onBasicParamCommitted = nullptr;
+        synthInspector->onDeepParamLiveChanged = nullptr;
+        synthInspector->onDeepParamCommitted = nullptr;
+        synthInspector->onDrumCategoryChanged = nullptr;
+        synthInspector->onDrumCategoryCommitted = nullptr;
+        synthInspector->onDrumCategoryAuditionClicked = nullptr;
+        synthInspector->onPreferredHeightChanged = nullptr;
+    }
+
+    if (trackDeviceStrip != nullptr)
+    {
+        trackDeviceStrip->onFxParamLiveChanged = nullptr;
+        trackDeviceStrip->onFxChainChanged = nullptr;
+        trackDeviceStrip->onTargetBusSelected = nullptr;
+        trackDeviceStrip->onOpenFullFxDrawerRequested = nullptr;
+        trackDeviceStrip->onPreferredHeightChanged = nullptr;
     }
 
     if (synthInspectorPopOutWindow != nullptr)
@@ -845,25 +1466,90 @@ void VisualizationPanel::resized()
     // Content area
     // Needs enough vertical space for labels + visible slider tracks/thumbs.
     // (On high DPI, the previous 92px effectively collapsed slider hit targets.)
-    int synthStripHeight = 0;
     const bool showDefaultSynth = defaultSynthGroup.isVisible();
     const bool showDockedInspector = !showDefaultSynth
         && synthInspector != nullptr
         && synthInspector->isVisible()
         && !synthInspector->isPoppedOut()
         && synthInspector->getParentComponent() == this;
+    const bool showDockedAudioStemInspector = !showDefaultSynth
+        && !showDockedInspector
+        && currentTab == 0
+        && audioStemInspector != nullptr
+        && audioStemInspector->isVisible()
+        && audioStemInspector->getLayoutMode() == UI::AudioStemInspector::LayoutMode::CompactDock;
+    const bool showFullAudioStemInspector = (currentTab == 1)
+        && audioStemInspector != nullptr
+        && audioStemInspector->isVisible()
+        && audioStemInspector->getLayoutMode() == UI::AudioStemInspector::LayoutMode::FullEditor;
+    const bool showDeviceStrip = (currentTab == 0 || currentTab == 1)
+        && !showFullAudioStemInspector
+        && trackDeviceStrip != nullptr
+        && trackDeviceStrip->isVisible();
+
+    int synthStripHeight = 0;
     if (showDefaultSynth)
         synthStripHeight = 148;
     else if (showDockedInspector)
-        synthStripHeight = synthInspector->getPreferredHeight();
-    auto synthArea = bounds.removeFromBottom(synthStripHeight);
+    {
+        const int maxDockedH = juce::jmax(UI::ApolloSynthInspector::kExpandedHeight,
+                                          juce::jmin(UI::ApolloSynthInspector::kDeepExpandedHeight,
+                                                     getHeight() * 30 / 100));
+        synthStripHeight = juce::jmin(synthInspector->getPreferredHeight(), maxDockedH);
+    }
+    else if (showDockedAudioStemInspector)
+        synthStripHeight = audioStemInspector->getPreferredHeight();
+
+    const int deviceStripHeight = showDeviceStrip
+        ? juce::jlimit(UI::TrackDeviceStrip::kCollapsedHeight,
+                       UI::TrackDeviceStrip::kDeepMaxHeight,
+                       trackDeviceStrip->getPreferredHeight())
+        : 0;
+
+    const bool hasDockedTrackInspector = (showDefaultSynth || showDockedInspector || showDockedAudioStemInspector)
+        && synthStripHeight > 0;
+    const bool dockSideBySide = showDeviceStrip
+        && !trackDeviceStrip->isCollapsed()
+        && hasDockedTrackInspector
+        && bounds.getWidth() >= 640;
+
+    juce::Rectangle<int> synthArea;
+    juce::Rectangle<int> deviceStripArea;
+
+    if (dockSideBySide)
+    {
+        const int unifiedH = juce::jmax(synthStripHeight, deviceStripHeight);
+        auto unifiedDock = bounds.removeFromBottom(unifiedH);
+        const int totalW = unifiedDock.getWidth();
+        const int leftW = juce::jlimit(380, juce::jmax(380, totalW - 260), totalW * 52 / 100);
+        auto leftSlot = unifiedDock.removeFromLeft(leftW);
+        synthArea = leftSlot.removeFromBottom(synthStripHeight);
+        deviceStripArea = unifiedDock.removeFromBottom(deviceStripHeight);
+    }
+    else
+    {
+        if (showDeviceStrip && deviceStripHeight > 0)
+            deviceStripArea = bounds.removeFromBottom(deviceStripHeight);
+        if (hasDockedTrackInspector)
+            synthArea = bounds.removeFromBottom(synthStripHeight);
+    }
+
     auto contentArea = bounds;
     
     if (arrangementView)
         arrangementView->setBounds(contentArea);
     if (pianoRoll)
     {
-        if (currentTab == 1 && mpcPadDeckVisible && mpcPadDeck != nullptr)
+        if (showFullAudioStemInspector)
+        {
+            pianoRoll->setBounds(contentArea);
+            const int toolbarH = pianoRoll->getToolbarHeight();
+            audioStemInspector->setBounds(contentArea.withTrimmedTop(toolbarH));
+            audioStemInspector->toFront(false);
+            if (mpcPadDeck != nullptr)
+                mpcPadDeck->setVisible(false);
+        }
+        else if (currentTab == 1 && mpcPadDeckVisible && mpcPadDeck != nullptr)
         {
             auto splitArea = contentArea;
             const int totalW = splitArea.getWidth();
@@ -933,6 +1619,15 @@ void VisualizationPanel::resized()
     else if (showDockedInspector && synthStripHeight > 0)
     {
         synthInspector->setBounds(synthArea);
+    }
+    else if (showDockedAudioStemInspector && synthStripHeight > 0)
+    {
+        audioStemInspector->setBounds(synthArea);
+    }
+
+    if (showDeviceStrip && !deviceStripArea.isEmpty())
+    {
+        trackDeviceStrip->setBounds(deviceStripArea);
     }
 }
 
@@ -1204,7 +1899,8 @@ void VisualizationPanel::showTab(int index)
     // Sync track count, active track focus, drum mode, and MPC pad routing when switching to Piano Roll
     if (currentTab == 1 && pianoRoll && arrangementView)
     {
-        int trackCount = arrangementView->getTrackList().getTrackCount();
+        const int mixerCount = appState.getProjectState().getMixerNode().getNumChildren();
+        const int trackCount = juce::jmax(arrangementView->getTrackList().getTrackCount(), mixerCount);
         pianoRoll->setTrackCount(trackCount);
         if (pianoRoll->getSoloedTrack() >= trackCount && trackCount > 0)
             pianoRoll->soloTrack(0);
@@ -1414,14 +2110,25 @@ void VisualizationPanel::pianoRollSeekRequested(double positionSeconds)
 void VisualizationPanel::pianoRollSoloTrackChanged(int soloedTrack)
 {
     // When the user selects a specific track in the Piano Roll, treat it as the active track
-    // for Default Synth controls, MPC Pad Deck routing, and per-track UI context.
+    // for Default Synth / Audio Stem Inspector controls, MPC Pad Deck routing, and per-track UI context.
     if (soloedTrack >= 0)
     {
         selectedTrackIndex = soloedTrack;
+        if (appState.getProjectState().isTrackAudio(soloedTrack))
+        {
+            updateDefaultSynthControlsVisibility();
+            infoLabel.setText("Audio / Stem Inspector", juce::dontSendNotification);
+            return;
+        }
+
         updateDefaultSynthControlsVisibility();
         syncDefaultSynthControlsFromProject(soloedTrack);
         applyDefaultSynthControlsToEngine(soloedTrack);
         updatePianoRollDrumModeForCurrentSoloTrack();
+    }
+    else
+    {
+        updateDefaultSynthControlsVisibility();
     }
     syncMpcPadDeckTrackContext();
 }
@@ -1791,11 +2498,15 @@ void VisualizationPanel::mpcHardwareActionReceived(mmg::MpcHardwareAction action
 void VisualizationPanel::arrangementTrackSelected(int trackIndex)
 {
     selectedTrackIndex = trackIndex;
-    updateDefaultSynthControlsVisibility();
-
-    // Linear Audio Tracks do not use Default Synth controls, Piano Roll, or MPC MIDI track routing
     if (appState.getProjectState().isTrackAudio(trackIndex))
+    {
+        if (pianoRoll != nullptr && pianoRoll->getSoloedTrack() >= 0)
+            pianoRoll->soloTrack(trackIndex);
+        updateDefaultSynthControlsVisibility();
         return;
+    }
+
+    updateDefaultSynthControlsVisibility();
 
     // Sync Default Synth controls from saved per-track state
     syncDefaultSynthControlsFromProject(trackIndex);
@@ -1828,22 +2539,25 @@ void VisualizationPanel::arrangementTrackPianoRollRequested(int trackIndex)
     
     selectedTrackIndex = trackIndex;
 
+    // Switch to Piano Roll tab and focus the requested track (Audio/Stem tracks open FullEditor AudioStemInspector)
+    showTab(1);  // Piano Roll is tab 1
+    
+    if (pianoRoll)
+        pianoRoll->soloTrack(trackIndex);
+
     if (appState.getProjectState().isTrackAudio(trackIndex))
     {
         updateDefaultSynthControlsVisibility();
-        infoLabel.setText("Audio Track " + juce::String(trackIndex + 1) + " selected (linear audio - no Piano Roll)",
+        infoLabel.setText("Audio / Stem Inspector - Track " + juce::String(trackIndex + 1),
                           juce::dontSendNotification);
         return;
     }
 
-    // Switch to Piano Roll tab and solo the requested track
-    showTab(1);  // Piano Roll is tab 1
-    
     if (pianoRoll)
     {
-        pianoRoll->soloTrack(trackIndex);
         updatePianoRollDrumModeForCurrentSoloTrack();
         syncMpcPadDeckTrackContext();
+        updateDefaultSynthControlsVisibility();
         infoLabel.setText("Editing Track " + juce::String(trackIndex + 1), juce::dontSendNotification);
     }
 }
@@ -1945,35 +2659,8 @@ void VisualizationPanel::arrangementTrackInstrumentSelected(int trackIndex, cons
 
 void VisualizationPanel::updateDefaultSynthControlsVisibility()
 {
-    const bool inRelevantTab = (currentTab == 0 || currentTab == 1);
-    bool isDefaultSynth = true;
-
-    if (selectedTrackIndex >= 0)
-    {
-        // Prefer persisted state.
-        auto trackNode = appState.getProjectState().getTrackNode(selectedTrackIndex);
-        if (trackNode.isValid())
-        {
-            if (Project::ProjectState::isAudioTrack(trackNode))
-            {
-                isDefaultSynth = false;
-            }
-            else
-            {
-                auto id = trackNode.getProperty(Project::IDs::instrumentId).toString();
-                if (id.isEmpty())
-                    id = "default_sine";
-                isDefaultSynth = (id.isEmpty() || id == "default_sine");
-            }
-        }
-        else if (selectedTrackIndex < trackInstrumentIds.size())
-        {
-            const auto& id = trackInstrumentIds.getReference(selectedTrackIndex);
-            isDefaultSynth = (id.isEmpty() || id == "default_sine");
-        }
-    }
-
-    const bool shouldShow = inRelevantTab && isDefaultSynth && selectedTrackIndex >= 0;
+    // Slice 16C: Legacy bare defaultSynthGroup stays hidden; Default Synth is unified into ApolloSynthInspector Basic mode.
+    const bool shouldShow = false;
 
     if (defaultSynthGroup.isVisible() != shouldShow)
     {
@@ -1995,10 +2682,9 @@ void VisualizationPanel::updateDefaultSynthControlsVisibility()
         resized();
     }
 
-    if (shouldShow)
-        defaultSynthTitle.setText("Track " + juce::String(selectedTrackIndex + 1), juce::dontSendNotification);
-
     refreshSynthInspectorFromProjectState();
+    refreshAudioStemInspectorFromProjectState();
+    refreshTrackDeviceStripFromProjectState();
 }
 
 void VisualizationPanel::refreshSynthInspectorFromProjectState()
@@ -2008,6 +2694,7 @@ void VisualizationPanel::refreshSynthInspectorFromProjectState()
 
     const bool inRelevantTab = (currentTab == 0 || currentTab == 1);
     bool isStudioSynth = false;
+    bool isBasicSynth = false;
     juce::String instrumentId;
     juce::String trackName;
 
@@ -2022,12 +2709,14 @@ void VisualizationPanel::refreshSynthInspectorFromProjectState()
                 instrumentId = trackNode.getProperty(Project::IDs::instrumentId).toString().trim();
                 trackName = trackNode.getProperty(Project::IDs::name).toString().trim();
                 isStudioSynth = mmg::ApolloAnalogSynth::isApolloStudioSynthId(instrumentId);
+                isBasicSynth = (instrumentId.isEmpty() || instrumentId == "default_sine");
             }
         }
         else if (selectedTrackIndex < trackInstrumentIds.size())
         {
             instrumentId = trackInstrumentIds.getReference(selectedTrackIndex).trim();
             isStudioSynth = mmg::ApolloAnalogSynth::isApolloStudioSynthId(instrumentId);
+            isBasicSynth = (instrumentId.isEmpty() || instrumentId == "default_sine");
         }
     }
 
@@ -2035,12 +2724,91 @@ void VisualizationPanel::refreshSynthInspectorFromProjectState()
         trackName = "Track " + juce::String(selectedTrackIndex + 1);
 
     const bool shouldShow = (inRelevantTab || synthInspector->isPoppedOut())
-        && isStudioSynth
+        && (isStudioSynth || isBasicSynth)
         && selectedTrackIndex >= 0;
 
     bool needsLayout = false;
 
-    if (shouldShow)
+    if (shouldShow && isBasicSynth)
+    {
+        auto& ps = appState.getProjectState();
+        auto trackNode = ps.findTrackNode(selectedTrackIndex);
+        const int audioCh = resolveAudioChannelForProjectTrack(ps, selectedTrackIndex);
+
+        int wfId = (audioCh >= 0)
+            ? (static_cast<int>(audioEngine.getTrackDefaultSynthWaveform(audioCh)) + 1)
+            : 1;
+        float atk = (audioCh >= 0)
+            ? audioEngine.getTrackDefaultSynthParam(audioCh, mmg::AudioEngine::DefaultSynthParam::AttackSeconds)
+            : 0.001f;
+        float dec = (audioCh >= 0)
+            ? audioEngine.getTrackDefaultSynthParam(audioCh, mmg::AudioEngine::DefaultSynthParam::DecaySeconds)
+            : 0.15f;
+        float sus = (audioCh >= 0)
+            ? audioEngine.getTrackDefaultSynthParam(audioCh, mmg::AudioEngine::DefaultSynthParam::SustainLevel)
+            : 0.80f;
+        float rel = (audioCh >= 0)
+            ? audioEngine.getTrackDefaultSynthParam(audioCh, mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds)
+            : 0.20f;
+        float cut = (audioCh >= 0)
+            ? audioEngine.getTrackDefaultSynthParam(audioCh, mmg::AudioEngine::DefaultSynthParam::CutoffHz)
+            : 16000.0f;
+        float lfoRate = (audioCh >= 0)
+            ? audioEngine.getTrackDefaultSynthParam(audioCh, mmg::AudioEngine::DefaultSynthParam::LfoRateHz)
+            : 5.0f;
+        float lfoDepth = (audioCh >= 0)
+            ? audioEngine.getTrackDefaultSynthParam(audioCh, mmg::AudioEngine::DefaultSynthParam::LfoDepth)
+            : 0.0f;
+
+        if (trackNode.isValid() && !Project::ProjectState::isAudioTrack(trackNode))
+        {
+            if (trackNode.hasProperty(Project::IDs::defaultSynthWaveform))
+                wfId = static_cast<int>(trackNode.getProperty(Project::IDs::defaultSynthWaveform));
+            if (trackNode.hasProperty(Project::IDs::defaultSynthAttack))
+                atk = static_cast<float>(static_cast<double>(trackNode.getProperty(Project::IDs::defaultSynthAttack)));
+            if (trackNode.hasProperty(Project::IDs::defaultSynthDecay))
+                dec = static_cast<float>(static_cast<double>(trackNode.getProperty(Project::IDs::defaultSynthDecay)));
+            if (trackNode.hasProperty(Project::IDs::defaultSynthSustain))
+                sus = static_cast<float>(static_cast<double>(trackNode.getProperty(Project::IDs::defaultSynthSustain)));
+            if (trackNode.hasProperty(Project::IDs::defaultSynthRelease))
+                rel = static_cast<float>(static_cast<double>(trackNode.getProperty(Project::IDs::defaultSynthRelease)));
+            if (trackNode.hasProperty(Project::IDs::defaultSynthCutoff))
+                cut = static_cast<float>(static_cast<double>(trackNode.getProperty(Project::IDs::defaultSynthCutoff)));
+            if (trackNode.hasProperty(Project::IDs::defaultSynthLfoRate))
+                lfoRate = static_cast<float>(static_cast<double>(trackNode.getProperty(Project::IDs::defaultSynthLfoRate)));
+            if (trackNode.hasProperty(Project::IDs::defaultSynthLfoDepth))
+                lfoDepth = static_cast<float>(static_cast<double>(trackNode.getProperty(Project::IDs::defaultSynthLfoDepth)));
+        }
+
+        {
+            juce::ScopedValueSetter<bool> guard(isUpdatingSynthInspector, true);
+            synthInspector->bindToBasicSynthTrack(selectedTrackIndex,
+                                                  trackName,
+                                                  wfId,
+                                                  atk,
+                                                  dec,
+                                                  sus,
+                                                  rel,
+                                                  cut,
+                                                  lfoRate,
+                                                  lfoDepth);
+            synthInspector->setScopeSampleProvider({});
+        }
+
+        if (!synthInspector->isPoppedOut())
+        {
+            if (!synthInspector->isVisible())
+            {
+                synthInspector->setVisible(true);
+                needsLayout = true;
+            }
+        }
+        else if (synthInspectorPopOutWindow != nullptr)
+        {
+            synthInspectorPopOutWindow->setName("Apollo Basic Synth - " + trackName);
+        }
+    }
+    else if (shouldShow && isStudioSynth)
     {
         auto& ps = appState.getProjectState();
         const auto defaultArr = synthMacrosToArray(mmg::ApolloAnalogSynth::getPresetDefaultMacros(instrumentId));
@@ -2082,6 +2850,41 @@ void VisualizationPanel::refreshSynthInspectorFromProjectState()
         else
         {
             synthInspector->setScopeSampleProvider({});
+        }
+
+        // Slice 16C: Sync deep synth parameters & 6-category drum overrides from AudioEngine + ProjectState
+        const juce::String deepJson = ps.getTrackSynthDeepParamsJson(selectedTrackIndex);
+        std::unordered_map<std::string, float> deepVals;
+        std::array<mmg::DrumCategoryOverride, mmg::ApolloAnalogSynth::kNumDrumCategories> drumOverrides {};
+        if (scopeAudioCh >= 0 && audioEngine.isTrackUsingApolloAnalog(scopeAudioCh))
+        {
+            if (deepJson.isNotEmpty() && audioEngine.exportTrackSynthDeepParamsJson(scopeAudioCh).isEmpty())
+                audioEngine.applyTrackSynthDeepParamsJson(scopeAudioCh, deepJson);
+
+            for (int p = 0; p < mmg::ApolloAnalogSynth::kNumDeepParams; ++p)
+            {
+                const auto paramId = static_cast<mmg::SynthDeepParamId>(p);
+                if (const char* key = mmg::ApolloAnalogSynth::getDeepParamKey(paramId))
+                    deepVals[key] = audioEngine.getTrackSynthDeepParam(scopeAudioCh, paramId);
+            }
+            for (int c = 0; c < mmg::ApolloAnalogSynth::kNumDrumCategories; ++c)
+                drumOverrides[static_cast<size_t>(c)] = audioEngine.getTrackDrumCategoryOverride(
+                    scopeAudioCh, static_cast<mmg::DrumSynthCategory>(c));
+        }
+        overlayDeepParamsJsonIntoUiMaps(deepJson, deepVals, drumOverrides);
+        if (!deepVals.empty())
+            synthInspector->setDeepParamValues(deepVals);
+        for (int c = 0; c < mmg::ApolloAnalogSynth::kNumDrumCategories; ++c)
+        {
+            const auto& ov = drumOverrides[static_cast<size_t>(c)];
+            synthInspector->setDrumCategoryValues(c,
+                                                  ov.model,
+                                                  ov.tuneSemi,
+                                                  ov.decayScale,
+                                                  ov.snapAmt,
+                                                  ov.toneOffset,
+                                                  ov.levelDb,
+                                                  ov.pan);
         }
 
         if (!synthInspector->isPoppedOut())
@@ -2238,8 +3041,74 @@ void VisualizationPanel::simulateSynthPopOutWindowClosedForTest()
 
 void VisualizationPanel::valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property)
 {
-    if (!tree.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(tree))
+    if (tree.hasType(Project::IDs::FX_UNIT) || tree.hasType(Project::IDs::FX_BUS))
+    {
+        if (!isUpdatingTrackDeviceStrip)
+            refreshTrackDeviceStripFromProjectState();
         return;
+    }
+
+    if (tree.hasType(Project::IDs::AUDIO_CLIP))
+    {
+        auto clipsNode = tree.getParent();
+        auto trackNode = clipsNode.isValid() ? clipsNode.getParent() : juce::ValueTree();
+        if (Project::ProjectState::isAudioTrack(trackNode))
+        {
+            const int audioTrackId = static_cast<int>(trackNode.getProperty(Project::IDs::audioTrackId, -1));
+            const juce::String clipIdStr = tree.getProperty(Project::IDs::clipId).toString();
+            if (audioTrackId > 0 && clipIdStr.isNotEmpty() && property == Project::IDs::gainDb)
+            {
+                const float gainDb = static_cast<float>(static_cast<double>(tree.getProperty(Project::IDs::gainDb, 0.0f)));
+                audioEngine.getAudioTrackEngine().setClipGainDbLive(audioTrackId, clipIdStr, gainDb);
+            }
+            if (!isUpdatingAudioStemInspector
+                && (property == Project::IDs::gainDb
+                    || property == Project::IDs::clipLoopEnabled
+                    || property == Project::IDs::clipLoopStartFrac
+                    || property == Project::IDs::clipLoopEndFrac
+                    || property == Project::IDs::clipReverse
+                    || property == Project::IDs::fadeInSeconds
+                    || property == Project::IDs::fadeOutSeconds
+                    || property == Project::IDs::name
+                    || property == Project::IDs::path))
+            {
+                refreshAudioStemInspectorFromProjectState();
+            }
+        }
+        return;
+    }
+
+    if (!tree.hasType(Project::IDs::TRACK))
+        return;
+
+    if (Project::ProjectState::isAudioTrack(tree))
+    {
+        const int audioTrackId = static_cast<int>(tree.getProperty(Project::IDs::audioTrackId, -1));
+        if (audioTrackId > 0)
+        {
+            auto& ate = audioEngine.getAudioTrackEngine();
+            if (property == Project::IDs::gainTrimDb)
+                ate.setTrackGainTrimDb(audioTrackId, static_cast<float>(static_cast<double>(tree.getProperty(property, 0.0f))));
+            else if (property == Project::IDs::hpfCutoffHz)
+                ate.setTrackHpfCutoffHz(audioTrackId, static_cast<float>(static_cast<double>(tree.getProperty(property, 0.0f))));
+            else if (property == Project::IDs::lpfCutoffHz)
+                ate.setTrackLpfCutoffHz(audioTrackId, static_cast<float>(static_cast<double>(tree.getProperty(property, 20000.0f))));
+        }
+
+        if (!isUpdatingAudioStemInspector
+            && (property == Project::IDs::gainTrimDb
+                || property == Project::IDs::hpfCutoffHz
+                || property == Project::IDs::lpfCutoffHz
+                || property == Project::IDs::pan
+                || property == Project::IDs::mute
+                || property == Project::IDs::solo
+                || property == Project::IDs::phaseInvert
+                || property == Project::IDs::name))
+        {
+            refreshAudioStemInspectorFromProjectState();
+        }
+        return;
+    }
 
     const int trackIdx = static_cast<int>(tree.getProperty(Project::IDs::index, -1));
     if (trackIdx < 0)
@@ -2275,10 +3144,547 @@ void VisualizationPanel::valueTreePropertyChanged(juce::ValueTree& tree, const j
         if (trackIdx == selectedTrackIndex && !isUpdatingSynthInspector)
             refreshSynthInspectorFromProjectState();
     }
+    else if (property == Project::IDs::synthDeepParamsJson)
+    {
+        auto& ps = appState.getProjectState();
+        const int audioCh = resolveAudioChannelForProjectTrack(ps, trackIdx);
+        if (audioCh >= 0)
+            audioEngine.applyTrackSynthDeepParamsJson(audioCh, ps.getTrackSynthDeepParamsJson(trackIdx));
+
+        if (trackIdx == selectedTrackIndex && !isUpdatingSynthInspector)
+            refreshSynthInspectorFromProjectState();
+    }
+    else if (isDefaultSynthTrackProperty(property))
+    {
+        applyDefaultSynthControlsToEngine(trackIdx);
+        if (trackIdx == selectedTrackIndex && !isUpdatingSynthInspector)
+            refreshSynthInspectorFromProjectState();
+    }
     else if (property == Project::IDs::instrumentId && trackIdx == selectedTrackIndex && !isUpdatingSynthInspector)
     {
         updateDefaultSynthControlsVisibility();
     }
+}
+
+void VisualizationPanel::valueTreeChildAdded(juce::ValueTree& parentTree, juce::ValueTree& childWhichHasBeenAdded)
+{
+    if (!isUpdatingTrackDeviceStrip
+        && (childWhichHasBeenAdded.hasType(Project::IDs::FX_UNIT)
+            || childWhichHasBeenAdded.hasType(Project::IDs::FX_BUS)
+            || parentTree.hasType(Project::IDs::FX_BUS)
+            || parentTree.hasType(Project::IDs::FX_CHAINS)))
+    {
+        refreshTrackDeviceStripFromProjectState();
+    }
+    if (isUpdatingAudioStemInspector)
+        return;
+    if (childWhichHasBeenAdded.hasType(Project::IDs::AUDIO_CLIP)
+        || Project::ProjectState::isAudioTrack(childWhichHasBeenAdded))
+    {
+        refreshAudioStemInspectorFromProjectState();
+    }
+}
+
+void VisualizationPanel::valueTreeChildRemoved(juce::ValueTree& parentTree, juce::ValueTree& childWhichHasBeenRemoved, int indexFromWhichChildWasRemoved)
+{
+    juce::ignoreUnused(indexFromWhichChildWasRemoved);
+    if (!isUpdatingTrackDeviceStrip
+        && (childWhichHasBeenRemoved.hasType(Project::IDs::FX_UNIT)
+            || childWhichHasBeenRemoved.hasType(Project::IDs::FX_BUS)
+            || parentTree.hasType(Project::IDs::FX_BUS)
+            || parentTree.hasType(Project::IDs::FX_CHAINS)))
+    {
+        refreshTrackDeviceStripFromProjectState();
+    }
+    if (isUpdatingAudioStemInspector)
+        return;
+    if (childWhichHasBeenRemoved.hasType(Project::IDs::AUDIO_CLIP)
+        || Project::ProjectState::isAudioTrack(childWhichHasBeenRemoved))
+    {
+        refreshAudioStemInspectorFromProjectState();
+    }
+}
+
+juce::String VisualizationPanel::resolveAudioClipIdForInspector(int trackIndex, int clipOrdinal) const
+{
+    auto trackNode = appState.getProjectState().findTrackNode(trackIndex);
+    if (!Project::ProjectState::isAudioTrack(trackNode))
+        return {};
+
+    auto clipsNode = trackNode.getChildWithName(Project::IDs::AUDIO_CLIPS);
+    if (!clipsNode.isValid())
+        return {};
+
+    int ordinal = 0;
+    juce::String firstId;
+    for (const auto& child : clipsNode)
+    {
+        if (!child.hasType(Project::IDs::AUDIO_CLIP))
+            continue;
+        const juce::String cid = child.getProperty(Project::IDs::clipId).toString();
+        if (firstId.isEmpty() && cid.isNotEmpty())
+            firstId = cid;
+        if (ordinal == clipOrdinal && cid.isNotEmpty())
+            return cid;
+        ++ordinal;
+    }
+
+    if (boundAudioStemClipId.isNotEmpty())
+    {
+        for (const auto& child : clipsNode)
+        {
+            if (child.hasType(Project::IDs::AUDIO_CLIP)
+                && child.getProperty(Project::IDs::clipId).toString() == boundAudioStemClipId)
+            {
+                return boundAudioStemClipId;
+            }
+        }
+    }
+
+    return firstId;
+}
+
+std::shared_ptr<const juce::AudioBuffer<float>> VisualizationPanel::resolveDecodedAudioForClip(
+    int audioTrackId,
+    const juce::String& clipId,
+    const juce::String& filePath,
+    double& outSampleRate) const
+{
+    outSampleRate = 44100.0;
+    if (audioTrackId > 0 && clipId.isNotEmpty())
+    {
+        mmg::AudioTrackEngine::DecodedClipView view;
+        if (audioEngine.getAudioTrackEngine().getClipDecodedView(audioTrackId, clipId, view)
+            && view.buffer != nullptr && view.numSamples > 0)
+        {
+            outSampleRate = view.sampleRate > 0.0 ? view.sampleRate : 44100.0;
+            return view.buffer;
+        }
+    }
+
+    if (filePath.isNotEmpty())
+    {
+        juce::File resolvedFile(filePath);
+        if (!juce::File::isAbsolutePath(filePath))
+        {
+            auto projFile = appState.getCurrentProjectFile();
+            if (projFile.existsAsFile())
+                resolvedFile = projFile.getParentDirectory().getChildFile(filePath);
+        }
+        if (resolvedFile.existsAsFile())
+        {
+            std::unique_ptr<juce::AudioFormatReader> reader(
+                audioEngine.getAudioFormatManager().createReaderFor(resolvedFile));
+            if (reader != nullptr && reader->sampleRate > 0.0 && reader->lengthInSamples > 0)
+            {
+                const int numCh = juce::jlimit(1, 2, static_cast<int>(reader->numChannels));
+                const int numSamples = static_cast<int>(juce::jmin<juce::int64>(reader->lengthInSamples, 44100LL * 600LL));
+                auto decoded = std::make_shared<juce::AudioBuffer<float>>(numCh, numSamples);
+                if (reader->read(decoded.get(), 0, numSamples, 0, true, numCh > 1))
+                {
+                    outSampleRate = reader->sampleRate;
+                    return decoded;
+                }
+            }
+        }
+    }
+
+    return nullptr;
+}
+
+void VisualizationPanel::refreshAudioStemInspectorFromProjectState()
+{
+    if (audioStemInspector == nullptr)
+        return;
+
+    auto& ps = appState.getProjectState();
+    int activeTrackIdx = -1;
+    if (currentTab == 0)
+        activeTrackIdx = selectedTrackIndex;
+    else if (currentTab == 1)
+        activeTrackIdx = (pianoRoll != nullptr) ? pianoRoll->getSoloedTrack() : selectedTrackIndex;
+
+    auto trackNode = (activeTrackIdx >= 0) ? ps.findTrackNode(activeTrackIdx) : juce::ValueTree();
+    const bool shouldShow = (currentTab == 0 || currentTab == 1)
+        && trackNode.isValid()
+        && Project::ProjectState::isAudioTrack(trackNode);
+
+    bool needsLayout = false;
+
+    if (shouldShow)
+    {
+        const auto targetMode = (currentTab == 1)
+            ? UI::AudioStemInspector::LayoutMode::FullEditor
+            : UI::AudioStemInspector::LayoutMode::CompactDock;
+        if (audioStemInspector->getLayoutMode() != targetMode)
+        {
+            audioStemInspector->setLayoutMode(targetMode);
+            needsLayout = true;
+        }
+
+        UI::AudioStemInspector::BoundStemState state;
+        state.projectTrackIndex = activeTrackIdx;
+        state.audioTrackId = static_cast<int>(trackNode.getProperty(Project::IDs::audioTrackId, -1));
+        state.trackName = trackNode.getProperty(Project::IDs::name).toString().trim();
+        if (state.trackName.isEmpty())
+            state.trackName = "Audio " + juce::String(activeTrackIdx + 1);
+        state.gainTrimDb = ps.getAudioTrackGainTrimDb(activeTrackIdx);
+        state.hpfCutoffHz = ps.getAudioTrackHpfCutoffHz(activeTrackIdx);
+        state.lpfCutoffHz = ps.getAudioTrackLpfCutoffHz(activeTrackIdx);
+        state.pan = static_cast<float>(static_cast<double>(trackNode.getProperty(Project::IDs::pan, 0.0f)));
+        state.muted = static_cast<bool>(trackNode.getProperty(Project::IDs::mute, false));
+        state.soloed = static_cast<bool>(trackNode.getProperty(Project::IDs::solo, false));
+        state.phaseInvert = static_cast<bool>(trackNode.getProperty(Project::IDs::phaseInvert, false));
+
+        juce::String clipPath;
+        juce::String chosenClipId;
+        int chosenOrdinal = -1;
+        juce::ValueTree chosenClipNode;
+        auto clipsNode = trackNode.getChildWithName(Project::IDs::AUDIO_CLIPS);
+        if (clipsNode.isValid())
+        {
+            int ordinal = 0;
+            for (const auto& child : clipsNode)
+            {
+                if (!child.hasType(Project::IDs::AUDIO_CLIP))
+                    continue;
+                const juce::String cid = child.getProperty(Project::IDs::clipId).toString();
+                if (!chosenClipNode.isValid())
+                {
+                    chosenClipNode = child;
+                    chosenClipId = cid;
+                    chosenOrdinal = ordinal;
+                }
+                if (boundAudioStemClipId.isNotEmpty() && cid == boundAudioStemClipId)
+                {
+                    chosenClipNode = child;
+                    chosenClipId = cid;
+                    chosenOrdinal = ordinal;
+                    break;
+                }
+                ++ordinal;
+            }
+        }
+
+        boundAudioStemTrackId = state.audioTrackId;
+        boundAudioStemClipId = chosenClipId;
+        boundAudioStemClipStartSec = 0.0;
+        boundAudioStemClipDurSec = 0.0;
+
+        if (chosenClipNode.isValid())
+        {
+            state.primaryClipId = chosenOrdinal;
+            clipPath = chosenClipNode.getProperty(Project::IDs::path).toString();
+            const juce::String clipName = chosenClipNode.getProperty(Project::IDs::name).toString().trim();
+            state.clipFileName = clipPath.isNotEmpty() ? juce::File(clipPath).getFileName() : clipName;
+            state.clipGainDb = static_cast<float>(static_cast<double>(chosenClipNode.getProperty(Project::IDs::gainDb, 0.0f)));
+            state.fadeInSec = static_cast<float>(static_cast<double>(chosenClipNode.getProperty(Project::IDs::fadeInSeconds, 0.0)));
+            state.fadeOutSec = static_cast<float>(static_cast<double>(chosenClipNode.getProperty(Project::IDs::fadeOutSeconds, 0.0)));
+            ps.getAudioClipLooplet(chosenClipId,
+                                   state.loopEnabled,
+                                   state.loopStartFrac,
+                                   state.loopEndFrac,
+                                   state.reverse);
+
+            const double bpm = juce::jmax(20.0, static_cast<double>(appState.getBPM()));
+            const double startBeats = static_cast<double>(chosenClipNode.getProperty(Project::IDs::startBeats, 0.0));
+            boundAudioStemClipStartSec = startBeats * (60.0 / bpm);
+            boundAudioStemClipDurSec = static_cast<double>(chosenClipNode.getProperty(Project::IDs::durationSeconds, 0.0));
+        }
+
+        state.isNeuralStem = state.trackName.containsIgnoreCase("neural")
+            || state.trackName.containsIgnoreCase("stem")
+            || clipPath.containsIgnoreCase("neural_stem_")
+            || clipPath.containsIgnoreCase("/stems/")
+            || clipPath.containsIgnoreCase("\\stems\\");
+
+        int fxCount = (state.audioTrackId > 0)
+            ? audioEngine.getAudioTrackEngine().getTrackFXCount(state.audioTrackId)
+            : 0;
+        if (fxCount == 0 && state.audioTrackId > 0)
+        {
+            const juce::String fxJson = ps.getAudioTrackFXChain(state.audioTrackId, activeTrackIdx);
+            if (fxJson.trim().length() > 2)
+            {
+                const auto parsed = juce::JSON::parse(fxJson);
+                if (auto* arr = parsed.getArray())
+                    fxCount = arr->size();
+            }
+        }
+        state.fxCount = fxCount;
+
+        double sampleRate = 44100.0;
+        auto decoded = resolveDecodedAudioForClip(state.audioTrackId, chosenClipId, clipPath, sampleRate);
+        if (decoded != nullptr && decoded->getNumSamples() > 0)
+        {
+            const auto metrics = mmg::StemLoudnessAnalyzer::analyzeBuffer(*decoded, sampleRate);
+            state.approxLufs = metrics.approxLufs;
+            state.peakDbfs = metrics.peakDbfs;
+        }
+
+        {
+            juce::ScopedValueSetter<bool> guard(isUpdatingAudioStemInspector, true);
+            audioStemInspector->bindToAudioTrack(state, decoded, sampleRate);
+        }
+
+        if (!audioStemInspector->isVisible())
+        {
+            audioStemInspector->setVisible(true);
+            needsLayout = true;
+        }
+
+        if (currentTab == 1)
+        {
+            if (pianoRoll != nullptr && !pianoRoll->isAudioInspectorOverlayMode())
+            {
+                pianoRoll->setAudioInspectorOverlayMode(true);
+                needsLayout = true;
+            }
+            if (mpcPadDeck != nullptr && mpcPadDeck->isVisible())
+            {
+                mpcPadDeck->setVisible(false);
+                needsLayout = true;
+            }
+        }
+        else if (pianoRoll != nullptr && pianoRoll->isAudioInspectorOverlayMode())
+        {
+            pianoRoll->setAudioInspectorOverlayMode(false);
+            needsLayout = true;
+        }
+
+        if (!isTimerRunning())
+            startTimer(50);
+    }
+    else
+    {
+        boundAudioStemTrackId = -1;
+        boundAudioStemClipId.clear();
+        boundAudioStemClipStartSec = 0.0;
+        boundAudioStemClipDurSec = 0.0;
+
+        if (audioStemInspector->isVisible())
+        {
+            audioStemInspector->setVisible(false);
+            needsLayout = true;
+        }
+        if (pianoRoll != nullptr && pianoRoll->isAudioInspectorOverlayMode())
+        {
+            pianoRoll->setAudioInspectorOverlayMode(false);
+            needsLayout = true;
+        }
+        if (currentTab == 1 && mpcPadDeck != nullptr)
+        {
+            const bool shouldShowPadDeck = mpcPadDeckVisible;
+            if (mpcPadDeck->isVisible() != shouldShowPadDeck)
+            {
+                mpcPadDeck->setVisible(shouldShowPadDeck);
+                needsLayout = true;
+            }
+        }
+        if (isTimerRunning())
+            stopTimer();
+    }
+
+    if (needsLayout)
+    {
+        resized();
+        repaint();
+    }
+}
+
+FXChainData VisualizationPanel::parseFxChainJsonString(const juce::String& jsonText)
+{
+    FXChainData chain;
+    const auto trimmed = jsonText.trim();
+    if (trimmed.isEmpty() || trimmed == "[]")
+        return chain;
+
+    const auto parsed = juce::JSON::parse(trimmed);
+    if (auto* arr = parsed.getArray())
+    {
+        for (const auto& item : *arr)
+            chain.add(FXUnit::fromJSON(item));
+    }
+    return chain;
+}
+
+juce::var VisualizationPanel::serializeFxChainToVar(const FXChainData& chain)
+{
+    juce::Array<juce::var> arr;
+    for (const auto& unit : chain)
+        arr.add(unit.toJSON());
+    return juce::var(arr);
+}
+
+void VisualizationPanel::applyTrackDeviceStripFxChainToEngine(const juce::String& busKey, const FXChainData& chain)
+{
+    const juce::String cleanKey = busKey.trim();
+    const juce::var chainVar = serializeFxChainToVar(chain);
+
+    if (cleanKey == "master" || cleanKey == "drums" || cleanKey == "bass" || cleanKey == "melodic")
+    {
+        audioEngine.setBusFXChain(cleanKey, chainVar);
+        audioEngine.getMixerGraph().setFXChainForBus(cleanKey, chainVar);
+    }
+    else if (cleanKey.startsWith("audio_track_"))
+    {
+        const int audioTrackId = cleanKey.fromFirstOccurrenceOf("audio_track_", false, false).getIntValue();
+        if (audioTrackId > 0)
+            audioEngine.getAudioTrackEngine().setTrackFXChain(audioTrackId, chainVar);
+    }
+    else if (cleanKey.startsWith("track_"))
+    {
+        const int projTrackIdx = cleanKey.fromFirstOccurrenceOf("track_", false, false).getIntValue();
+        const int audioCh = resolveAudioChannelForProjectTrack(appState.getProjectState(), projTrackIdx);
+        if (audioCh >= 0 && audioCh < 16)
+            audioEngine.setMidiTrackFXChain(audioCh, chainVar);
+    }
+
+    audioEngine.collectRetiredLiveFxChains();
+}
+
+void VisualizationPanel::applyTrackDeviceStripLiveParamToEngine(const juce::String& busKey,
+                                                                const juce::String& slotId,
+                                                                const juce::String& paramKey,
+                                                                float value)
+{
+    const juce::String cleanKey = busKey.trim();
+    if (cleanKey == "master" || cleanKey == "drums" || cleanKey == "bass" || cleanKey == "melodic")
+    {
+        audioEngine.setBusFXParameterLive(cleanKey, slotId, paramKey, value);
+    }
+    else if (cleanKey.startsWith("audio_track_"))
+    {
+        const int audioTrackId = cleanKey.fromFirstOccurrenceOf("audio_track_", false, false).getIntValue();
+        if (audioTrackId > 0)
+            audioEngine.getAudioTrackEngine().setTrackFXParameterLive(audioTrackId, slotId, paramKey, value);
+    }
+    else if (cleanKey.startsWith("track_"))
+    {
+        const int projTrackIdx = cleanKey.fromFirstOccurrenceOf("track_", false, false).getIntValue();
+        const int audioCh = resolveAudioChannelForProjectTrack(appState.getProjectState(), projTrackIdx);
+        if (audioCh >= 0 && audioCh < 16)
+            audioEngine.setMidiTrackFXParameterLive(audioCh, slotId, paramKey, value);
+    }
+}
+
+void VisualizationPanel::refreshTrackDeviceStripFromProjectState()
+{
+    if (trackDeviceStrip == nullptr)
+        return;
+
+    const bool fullAudioOverlay = (currentTab == 1)
+        && audioStemInspector != nullptr
+        && audioStemInspector->isVisible()
+        && audioStemInspector->getLayoutMode() == UI::AudioStemInspector::LayoutMode::FullEditor;
+    const bool shouldShow = (currentTab == 0 || currentTab == 1) && !fullAudioOverlay;
+
+    auto& ps = appState.getProjectState();
+    int activeTrackIdx = selectedTrackIndex;
+    if (currentTab == 1 && pianoRoll != nullptr && pianoRoll->getSoloedTrack() >= 0)
+        activeTrackIdx = pianoRoll->getSoloedTrack();
+    if (activeTrackIdx < 0)
+        activeTrackIdx = 0;
+
+    juce::String trackBusKey = Project::ProjectState::getMidiTrackFxBusKey(activeTrackIdx);
+    juce::String targetName = "Track " + juce::String(activeTrackIdx + 1);
+    juce::String badge = "MIDI";
+    juce::Colour accent = AppColours::primaryLight;
+
+    auto trackNode = ps.findTrackNode(activeTrackIdx);
+    if (trackNode.isValid())
+    {
+        const juce::String propName = trackNode.getProperty(Project::IDs::name).toString().trim();
+        if (propName.isNotEmpty())
+            targetName = propName;
+
+        trackBusKey = Project::ProjectState::getTrackFxBusKey(trackNode);
+
+        if (Project::ProjectState::isAudioTrack(trackNode))
+        {
+            const bool isStem = targetName.containsIgnoreCase("stem")
+                || targetName.containsIgnoreCase("neural");
+            badge = isStem ? "STEM" : "AUD";
+            accent = AppColours::mpcAccent;
+        }
+        else
+        {
+            const juce::String instId = trackNode.getProperty(Project::IDs::instrumentId).toString().trim();
+            if (mmg::ApolloAnalogSynth::isApolloStudioSynthId(instId))
+            {
+                badge = "SYNTH";
+                accent = juce::Colour(0xFFFFB74D);
+            }
+            else if (instId.isEmpty() || instId == "default_sine")
+            {
+                badge = "SINE";
+                accent = AppColours::primary;
+            }
+        }
+    }
+
+    {
+        juce::ScopedValueSetter<bool> guard(isUpdatingTrackDeviceStrip, true);
+        trackDeviceStrip->setTargetInfo(trackBusKey, targetName, badge, accent);
+        const juce::String effectiveBusKey = trackDeviceStrip->getActiveBusKey();
+        const auto chain = parseFxChainJsonString(ps.getFXChainForBus(effectiveBusKey));
+        trackDeviceStrip->setFxChain(effectiveBusKey, chain);
+    }
+
+    const bool visChanged = (trackDeviceStrip->isVisible() != shouldShow);
+    trackDeviceStrip->setVisible(shouldShow);
+    if (visChanged)
+    {
+        resized();
+        repaint();
+    }
+}
+
+void VisualizationPanel::setExternalFxDrawerOpen(bool open)
+{
+    if (externalFxDrawerOpen == open)
+        return;
+
+    externalFxDrawerOpen = open;
+    if (trackDeviceStrip != nullptr)
+    {
+        if (open)
+        {
+            trackDeviceStripCollapsedBeforeDrawer = trackDeviceStrip->isCollapsed();
+            trackDeviceStrip->setCollapsed(true);
+        }
+        else
+        {
+            trackDeviceStrip->setCollapsed(trackDeviceStripCollapsedBeforeDrawer);
+        }
+    }
+
+    resized();
+    repaint();
+}
+
+void VisualizationPanel::timerCallback()
+{
+    if (audioStemInspector == nullptr || !audioStemInspector->isVisible())
+    {
+        stopTimer();
+        return;
+    }
+
+    float peak = 0.0f;
+    float rms = 0.0f;
+    if (boundAudioStemTrackId > 0)
+    {
+        const auto meters = audioEngine.getAudioTrackEngine().getTrackMeters(boundAudioStemTrackId);
+        peak = meters.outputPeak;
+        rms = meters.outputRms;
+    }
+
+    const double playheadSec = audioEngine.getPlaybackPosition();
+    audioStemInspector->setLiveMeters(peak, peak, rms, rms,
+                                      playheadSec,
+                                      boundAudioStemClipStartSec,
+                                      boundAudioStemClipDurSec);
 }
 
 void VisualizationPanel::arrangementTrackLoadSF2Requested(int trackIndex)

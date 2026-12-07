@@ -1257,6 +1257,286 @@ juce::String ApolloAnalogSynth::getEngineDisplayName(SynthEngineType engine)
     return "Analog";
 }
 
+const char* ApolloAnalogSynth::getDeepParamKey(SynthDeepParamId id) noexcept
+{
+    static constexpr std::array<const char*, kNumDeepParams> kKeys = {
+        "osc1Wave",
+        "osc1Mix",
+        "osc1PulseWidth",
+        "osc2Wave",
+        "osc2Mix",
+        "osc2SemitoneOffset",
+        "osc2DetuneCents",
+        "subSineMix",
+        "monophonic",
+        "glideMs",
+        "filterMode",
+        "filterCutoffHz",
+        "filterResonance",
+        "filterDrive",
+        "filterEnvDepthHz",
+        "filterKeyTrack",
+        "velToFilter",
+        "ampAttackSec",
+        "ampDecaySec",
+        "ampSustain",
+        "ampReleaseSec",
+        "filterAttackSec",
+        "filterDecaySec",
+        "filterSustain",
+        "filterReleaseSec",
+        "lfoRateHz",
+        "lfoDepth",
+        "vibratoDelaySec",
+        "analogDriftCents",
+        "pitchDropSemitones",
+        "stereoSpread",
+        "chorusMix",
+        "fmMod1Ratio",
+        "fmMod1Index",
+        "fmFeedback",
+        "fmMod1DecaySec",
+        "fmMod2Ratio",
+        "fmMod2Index",
+        "fmTineMix",
+        "fmBarkMix",
+        "fmTremRateHz",
+        "fmTremDepth",
+        "wgDampingS",
+        "wgT60Sec",
+        "wgPickPos",
+        "wgBody1Hz",
+        "wgBody1Db",
+        "wgBuzzMix",
+        "formantF1Hz",
+        "formantF2Hz",
+        "formantQ",
+        "formantBodyMix",
+        "formantBreathMix"
+    };
+
+    const int idx = static_cast<int>(id);
+    if (idx < 0 || idx >= kNumDeepParams)
+        return "";
+    return kKeys[static_cast<size_t>(idx)];
+}
+
+std::optional<SynthDeepParamId> ApolloAnalogSynth::findDeepParamByKey(const juce::String& key) noexcept
+{
+    const auto normalized = key.trim().toLowerCase();
+    if (normalized.isEmpty())
+        return std::nullopt;
+
+    for (int i = 0; i < kNumDeepParams; ++i)
+    {
+        const auto id = static_cast<SynthDeepParamId>(i);
+        if (normalized == juce::String(getDeepParamKey(id)).toLowerCase())
+            return id;
+    }
+
+    // Aliases for schema / UI nomenclature compatibility
+    if (normalized == "filtertype")             return SynthDeepParamId::FilterMode;
+    if (normalized == "velocitytofilter")       return SynthDeepParamId::VelToFilter;
+    if (normalized == "vibratoratehz")          return SynthDeepParamId::LfoRateHz;
+    if (normalized == "vibratobasesemitones")   return SynthDeepParamId::LfoDepth;
+    if (normalized == "fmmod1baseindex")        return SynthDeepParamId::FmMod1Index;
+    if (normalized == "fmmod2baseindex")        return SynthDeepParamId::FmMod2Index;
+    if (normalized == "fmmod1feedback")         return SynthDeepParamId::FmFeedback;
+    if (normalized == "fmtinebellmix")          return SynthDeepParamId::FmTineMix;
+    if (normalized == "fmasymbark")             return SynthDeepParamId::FmBarkMix;
+    if (normalized == "fmtremoloratehz")        return SynthDeepParamId::FmTremRateHz;
+    if (normalized == "fmtremolodepth")         return SynthDeepParamId::FmTremDepth;
+    if (normalized == "wgbasedampings")         return SynthDeepParamId::WgDampingS;
+    if (normalized == "wgpickposition")         return SynthDeepParamId::WgPickPos;
+    if (normalized == "wgbody1freqhz")          return SynthDeepParamId::WgBody1Hz;
+    if (normalized == "wgbody1gaindb")          return SynthDeepParamId::WgBody1Db;
+    if (normalized == "wgbridgebuzz")           return SynthDeepParamId::WgBuzzMix;
+    if (normalized == "formantq1")              return SynthDeepParamId::FormantQ;
+
+    return std::nullopt;
+}
+
+const char* ApolloAnalogSynth::getDrumCategoryKey(DrumSynthCategory cat) noexcept
+{
+    switch (cat)
+    {
+        case DrumSynthCategory::Kick:    return "kick";
+        case DrumSynthCategory::Snare:   return "snare";
+        case DrumSynthCategory::Clap:    return "clap";
+        case DrumSynthCategory::Hat:     return "hat";
+        case DrumSynthCategory::Tom:     return "tom";
+        case DrumSynthCategory::CymPerc: return "cym";
+        case DrumSynthCategory::Count:   break;
+    }
+    return "";
+}
+
+juce::String ApolloAnalogSynth::getCanonicalPresetIdForEngine(SynthEngineType engine)
+{
+    switch (engine)
+    {
+        case SynthEngineType::VirtualAnalog:   return "analog:classic_saw_lead";
+        case SynthEngineType::FmElectricPiano: return "studio:rhodes_mk1";
+        case SynthEngineType::WaveguidePluck:  return "studio:acoustic_guitar";
+        case SynthEngineType::PhysicalDrumKit: return "studio:gm_808_drum_kit";
+        case SynthEngineType::FormantEnsemble: return "studio:warm_string_ensemble";
+    }
+    return "analog:classic_saw_lead";
+}
+
+float ApolloAnalogSynth::sanitizeDeepParamValue(SynthDeepParamId id, float value) noexcept
+{
+    const float v = std::isfinite(value) ? value : 0.0f;
+    switch (id)
+    {
+        case SynthDeepParamId::Osc1Wave:           return static_cast<float>(juce::jlimit(0, 3, static_cast<int>(std::lround(v))));
+        case SynthDeepParamId::Osc1Mix:            return juce::jlimit(0.0f, 1.5f, v);
+        case SynthDeepParamId::Osc1PulseWidth:     return juce::jlimit(0.08f, 0.92f, v);
+        case SynthDeepParamId::Osc2Wave:           return static_cast<float>(juce::jlimit(0, 3, static_cast<int>(std::lround(v))));
+        case SynthDeepParamId::Osc2Mix:            return juce::jlimit(0.0f, 1.5f, v);
+        case SynthDeepParamId::Osc2SemitoneOffset: return juce::jlimit(-24.0f, 24.0f, v);
+        case SynthDeepParamId::Osc2DetuneCents:    return juce::jlimit(-50.0f, 50.0f, v);
+        case SynthDeepParamId::SubSineMix:         return juce::jlimit(0.0f, 1.5f, v);
+        case SynthDeepParamId::Monophonic:         return (v >= 0.5f) ? 1.0f : 0.0f;
+        case SynthDeepParamId::GlideMs:            return juce::jlimit(0.0f, 1000.0f, v);
+        case SynthDeepParamId::FilterMode:         return static_cast<float>(juce::jlimit(0, 3, static_cast<int>(std::lround(v))));
+        case SynthDeepParamId::FilterCutoffHz:     return juce::jlimit(20.0f, 20000.0f, v);
+        case SynthDeepParamId::FilterResonance:    return juce::jlimit(0.0f, 0.95f, v);
+        case SynthDeepParamId::FilterDrive:        return juce::jlimit(1.0f, 4.0f, v);
+        case SynthDeepParamId::FilterEnvDepthHz:   return juce::jlimit(-8000.0f, 12000.0f, v);
+        case SynthDeepParamId::FilterKeyTrack:     return juce::jlimit(0.0f, 1.5f, v);
+        case SynthDeepParamId::VelToFilter:        return juce::jlimit(0.0f, 1.0f, v);
+        case SynthDeepParamId::AmpAttackSec:       return juce::jlimit(0.001f, 2.5f, v);
+        case SynthDeepParamId::AmpDecaySec:        return juce::jlimit(0.005f, 4.0f, v);
+        case SynthDeepParamId::AmpSustain:         return juce::jlimit(0.0f, 1.0f, v);
+        case SynthDeepParamId::AmpReleaseSec:      return juce::jlimit(0.010f, 5.0f, v);
+        case SynthDeepParamId::FilterAttackSec:    return juce::jlimit(0.001f, 2.5f, v);
+        case SynthDeepParamId::FilterDecaySec:     return juce::jlimit(0.005f, 4.0f, v);
+        case SynthDeepParamId::FilterSustain:      return juce::jlimit(0.0f, 1.0f, v);
+        case SynthDeepParamId::FilterReleaseSec:   return juce::jlimit(0.010f, 5.0f, v);
+        case SynthDeepParamId::LfoRateHz:          return juce::jlimit(0.05f, 20.0f, v);
+        case SynthDeepParamId::LfoDepth:           return juce::jlimit(0.0f, 2.0f, v);
+        case SynthDeepParamId::VibratoDelaySec:    return juce::jlimit(0.0f, 2.0f, v);
+        case SynthDeepParamId::AnalogDriftCents:   return juce::jlimit(0.0f, 25.0f, v);
+        case SynthDeepParamId::PitchDropSemitones: return juce::jlimit(0.0f, 36.0f, v);
+        case SynthDeepParamId::StereoSpread:       return juce::jlimit(0.0f, 1.0f, v);
+        case SynthDeepParamId::ChorusMix:          return juce::jlimit(0.0f, 1.0f, v);
+        case SynthDeepParamId::FmMod1Ratio:        return juce::jlimit(0.25f, 16.0f, v);
+        case SynthDeepParamId::FmMod1Index:        return juce::jlimit(0.0f, 8.0f, v);
+        case SynthDeepParamId::FmFeedback:         return juce::jlimit(0.0f, 0.85f, v);
+        case SynthDeepParamId::FmMod1DecaySec:     return juce::jlimit(0.01f, 4.0f, v);
+        case SynthDeepParamId::FmMod2Ratio:        return juce::jlimit(0.5f, 16.0f, v);
+        case SynthDeepParamId::FmMod2Index:        return juce::jlimit(0.0f, 8.0f, v);
+        case SynthDeepParamId::FmTineMix:          return juce::jlimit(0.0f, 1.5f, v);
+        case SynthDeepParamId::FmBarkMix:          return juce::jlimit(0.0f, 1.0f, v);
+        case SynthDeepParamId::FmTremRateHz:       return juce::jlimit(0.0f, 16.0f, v);
+        case SynthDeepParamId::FmTremDepth:        return juce::jlimit(0.0f, 1.0f, v);
+        case SynthDeepParamId::WgDampingS:         return juce::jlimit(0.02f, 0.48f, v);
+        case SynthDeepParamId::WgT60Sec:           return juce::jlimit(0.10f, 8.0f, v);
+        case SynthDeepParamId::WgPickPos:          return juce::jlimit(0.05f, 0.50f, v);
+        case SynthDeepParamId::WgBody1Hz:          return juce::jlimit(50.0f, 500.0f, v);
+        case SynthDeepParamId::WgBody1Db:          return juce::jlimit(-12.0f, 12.0f, v);
+        case SynthDeepParamId::WgBuzzMix:          return juce::jlimit(0.0f, 0.50f, v);
+        case SynthDeepParamId::FormantF1Hz:        return juce::jlimit(160.0f, 1600.0f, v);
+        case SynthDeepParamId::FormantF2Hz:        return juce::jlimit(520.0f, 3200.0f, v);
+        case SynthDeepParamId::FormantQ:           return juce::jlimit(1.5f, 14.0f, v);
+        case SynthDeepParamId::FormantBodyMix:     return juce::jlimit(0.0f, 1.0f, v);
+        case SynthDeepParamId::FormantBreathMix:   return juce::jlimit(0.0f, 0.60f, v);
+        case SynthDeepParamId::Count:              break;
+    }
+    return 0.0f;
+}
+
+float ApolloAnalogSynth::readPresetDeepParam(const PresetParams& p, SynthDeepParamId id) noexcept
+{
+    switch (id)
+    {
+        case SynthDeepParamId::Osc1Wave:           return static_cast<float>(p.osc1Wave);
+        case SynthDeepParamId::Osc1Mix:            return p.osc1Mix;
+        case SynthDeepParamId::Osc1PulseWidth:     return p.osc1PulseWidth;
+        case SynthDeepParamId::Osc2Wave:           return static_cast<float>(p.osc2Wave);
+        case SynthDeepParamId::Osc2Mix:            return p.osc2Mix;
+        case SynthDeepParamId::Osc2SemitoneOffset: return p.osc2SemitoneOffset;
+        case SynthDeepParamId::Osc2DetuneCents:    return p.osc2DetuneCents;
+        case SynthDeepParamId::SubSineMix:         return p.subSineMix;
+        case SynthDeepParamId::Monophonic:         return p.monophonic ? 1.0f : 0.0f;
+        case SynthDeepParamId::GlideMs:            return p.glideMs;
+        case SynthDeepParamId::FilterMode:         return 0.0f;
+        case SynthDeepParamId::FilterCutoffHz:     return p.filterCutoffHz;
+        case SynthDeepParamId::FilterResonance:    return p.filterResonance;
+        case SynthDeepParamId::FilterDrive:        return p.filterDrive;
+        case SynthDeepParamId::FilterEnvDepthHz:   return p.filterEnvDepthHz;
+        case SynthDeepParamId::FilterKeyTrack:     return p.filterKeyTrack;
+        case SynthDeepParamId::VelToFilter:        return p.velocityToFilter;
+        case SynthDeepParamId::AmpAttackSec:       return p.ampAttackSec;
+        case SynthDeepParamId::AmpDecaySec:        return p.ampDecaySec;
+        case SynthDeepParamId::AmpSustain:         return p.ampSustain;
+        case SynthDeepParamId::AmpReleaseSec:      return p.ampReleaseSec;
+        case SynthDeepParamId::FilterAttackSec:    return p.filterAttackSec;
+        case SynthDeepParamId::FilterDecaySec:     return p.filterDecaySec;
+        case SynthDeepParamId::FilterSustain:      return p.filterSustain;
+        case SynthDeepParamId::FilterReleaseSec:   return p.filterReleaseSec;
+        case SynthDeepParamId::LfoRateHz:          return p.vibratoRateHz;
+        case SynthDeepParamId::LfoDepth:           return p.vibratoBaseSemitones;
+        case SynthDeepParamId::VibratoDelaySec:    return p.vibratoDelaySec;
+        case SynthDeepParamId::AnalogDriftCents:   return p.analogDriftCents;
+        case SynthDeepParamId::PitchDropSemitones: return p.pitchDropSemitones;
+        case SynthDeepParamId::StereoSpread:       return p.stereoSpread;
+        case SynthDeepParamId::ChorusMix:          return p.chorusMix;
+        case SynthDeepParamId::FmMod1Ratio:        return p.fmMod1Ratio;
+        case SynthDeepParamId::FmMod1Index:        return p.fmMod1BaseIndex;
+        case SynthDeepParamId::FmFeedback:         return p.fmMod1Feedback;
+        case SynthDeepParamId::FmMod1DecaySec:     return p.fmMod1DecaySec;
+        case SynthDeepParamId::FmMod2Ratio:        return p.fmMod2Ratio;
+        case SynthDeepParamId::FmMod2Index:        return p.fmMod2BaseIndex;
+        case SynthDeepParamId::FmTineMix:          return p.fmTineBellMix;
+        case SynthDeepParamId::FmBarkMix:          return p.fmAsymBark;
+        case SynthDeepParamId::FmTremRateHz:       return p.fmTremoloRateHz;
+        case SynthDeepParamId::FmTremDepth:        return p.fmTremoloDepth;
+        case SynthDeepParamId::WgDampingS:         return p.wgBaseDampingS;
+        case SynthDeepParamId::WgT60Sec:           return p.wgT60Sec;
+        case SynthDeepParamId::WgPickPos:          return p.wgPickPosition;
+        case SynthDeepParamId::WgBody1Hz:          return p.wgBody1FreqHz;
+        case SynthDeepParamId::WgBody1Db:          return p.wgBody1GainDb;
+        case SynthDeepParamId::WgBuzzMix:          return p.wgBridgeBuzz;
+        case SynthDeepParamId::FormantF1Hz:        return p.formantF1Hz;
+        case SynthDeepParamId::FormantF2Hz:        return p.formantF2Hz;
+        case SynthDeepParamId::FormantQ:           return p.formantQ1;
+        case SynthDeepParamId::FormantBodyMix:     return p.formantBodyMix;
+        case SynthDeepParamId::FormantBreathMix:   return p.formantBreathMix;
+        case SynthDeepParamId::Count:              break;
+    }
+    return 0.0f;
+}
+
+DrumSynthCategory ApolloAnalogSynth::mapMidiNoteToDrumCategory(int normalizedMidiNote) noexcept
+{
+    if (normalizedMidiNote == 35 || normalizedMidiNote == 36)
+        return DrumSynthCategory::Kick;
+    if (normalizedMidiNote == 38 || normalizedMidiNote == 40)
+        return DrumSynthCategory::Snare;
+    if (normalizedMidiNote == 39)
+        return DrumSynthCategory::Clap;
+    if (normalizedMidiNote == 42 || normalizedMidiNote == 44 || normalizedMidiNote == 46)
+        return DrumSynthCategory::Hat;
+    if (normalizedMidiNote == 41 || normalizedMidiNote == 43 || normalizedMidiNote == 45
+        || normalizedMidiNote == 47 || normalizedMidiNote == 48 || normalizedMidiNote == 50)
+        return DrumSynthCategory::Tom;
+    return DrumSynthCategory::CymPerc;
+}
+
+juce::dsp::LadderFilterMode ApolloAnalogSynth::toLadderFilterMode(int modeIdx) noexcept
+{
+    switch (modeIdx)
+    {
+        case 1:  return juce::dsp::LadderFilterMode::LPF12;
+        case 2:  return juce::dsp::LadderFilterMode::BPF12;
+        case 3:  return juce::dsp::LadderFilterMode::HPF12;
+        case 0:
+        default: return juce::dsp::LadderFilterMode::LPF24;
+    }
+}
+
 juce::String ApolloAnalogSynth::suggestPresetForRole(const juce::String& roleOrTrackName,
                                                      const juce::String& genre)
 {
@@ -1537,6 +1817,8 @@ ApolloAnalogSynth::ApolloAnalogSynth()
         macroAtomics[static_cast<size_t>(m)].store(v, std::memory_order_relaxed);
         macroSmoothed[static_cast<size_t>(m)] = v;
     }
+    for (int d = 0; d < kNumDeepParams; ++d)
+        deepParamAtomics[static_cast<size_t>(d)].store(0.0f, std::memory_order_relaxed);
 
     requestedPresetIndex.store(0, std::memory_order_release);
     prepare(44100.0, kInternalBlockSize);
@@ -1604,15 +1886,26 @@ void ApolloAnalogSynth::reset()
     enqueueEvent(EventKind::Reset, 0, 0.0f);
 }
 
-bool ApolloAnalogSynth::loadPresetById(const juce::String& presetId)
+bool ApolloAnalogSynth::loadPresetById(const juce::String& presetId,
+                                       bool preserveMacros,
+                                       bool preserveDeepOverrides)
 {
     const int idx = findPresetIndexById(presetId);
     if (idx < 0)
         return false;
 
-    const auto& defaults = getPresetTable()[static_cast<size_t>(idx)].defaultMacros;
-    for (int m = 0; m < kNumMacros; ++m)
-        macroAtomics[static_cast<size_t>(m)].store(getMacroField(defaults, m), std::memory_order_relaxed);
+    if (!preserveMacros)
+    {
+        const auto& defaults = getPresetTable()[static_cast<size_t>(idx)].defaultMacros;
+        for (int m = 0; m < kNumMacros; ++m)
+            macroAtomics[static_cast<size_t>(m)].store(getMacroField(defaults, m), std::memory_order_relaxed);
+    }
+
+    if (!preserveDeepOverrides)
+    {
+        clearDeepParamOverrides();
+        clearDrumCategoryOverrides();
+    }
 
     requestedPresetIndex.store(idx, std::memory_order_release);
     return true;
@@ -1701,6 +1994,272 @@ void ApolloAnalogSynth::resetSynthMacrosToPreset() noexcept
     const int idx = juce::jlimit(0, kNumTotalPresets - 1,
                                  requestedPresetIndex.load(std::memory_order_acquire));
     setSynthMacros(getPresetTable()[static_cast<size_t>(idx)].defaultMacros);
+}
+
+//==============================================================================
+// Lock-Free Deep Synth Parameters & Per-Category Drum Overrides (Slice 16C)
+//==============================================================================
+
+void ApolloAnalogSynth::setDeepParam(SynthDeepParamId id, float value) noexcept
+{
+    const int idx = static_cast<int>(id);
+    if (idx < 0 || idx >= kNumDeepParams)
+        return;
+
+    const float sanitized = sanitizeDeepParamValue(id, value);
+    deepParamAtomics[static_cast<size_t>(idx)].store(sanitized, std::memory_order_relaxed);
+    deepParamOverrideMask.fetch_or(1ull << static_cast<uint64_t>(idx), std::memory_order_release);
+    deepParamGeneration.fetch_add(1u, std::memory_order_release);
+}
+
+float ApolloAnalogSynth::getDeepParam(SynthDeepParamId id) const noexcept
+{
+    const int idx = static_cast<int>(id);
+    if (idx < 0 || idx >= kNumDeepParams)
+        return 0.0f;
+
+    const uint64_t mask = deepParamOverrideMask.load(std::memory_order_acquire);
+    if ((mask & (1ull << static_cast<uint64_t>(idx))) != 0ull)
+        return deepParamAtomics[static_cast<size_t>(idx)].load(std::memory_order_relaxed);
+
+    const int presetIdx = juce::jlimit(0, kNumTotalPresets - 1,
+                                       requestedPresetIndex.load(std::memory_order_acquire));
+    return readPresetDeepParam(getPresetTable()[static_cast<size_t>(presetIdx)], id);
+}
+
+uint64_t ApolloAnalogSynth::getDeepParamOverrideMask() const noexcept
+{
+    return deepParamOverrideMask.load(std::memory_order_acquire);
+}
+
+void ApolloAnalogSynth::clearDeepParamOverrides() noexcept
+{
+    deepParamOverrideMask.store(0ull, std::memory_order_release);
+    deepParamGeneration.fetch_add(1u, std::memory_order_release);
+}
+
+void ApolloAnalogSynth::setDrumCategoryOverride(DrumSynthCategory cat, const DrumCategoryOverride& ov) noexcept
+{
+    const int c = static_cast<int>(cat);
+    if (c < 0 || c >= kNumDrumCategories)
+        return;
+
+    DrumCategoryOverride clean {};
+    clean.model      = (ov.model < 0) ? -1 : juce::jlimit(0, 2, ov.model);
+    clean.tuneSemi   = std::isfinite(ov.tuneSemi) ? juce::jlimit(-24.0f, 24.0f, ov.tuneSemi) : 0.0f;
+    clean.decayScale = std::isfinite(ov.decayScale) ? juce::jlimit(0.15f, 4.0f, ov.decayScale) : 1.0f;
+    clean.snapAmt    = (!std::isfinite(ov.snapAmt) || ov.snapAmt < 0.0f)
+                           ? -1.0f : juce::jlimit(0.0f, 1.0f, ov.snapAmt);
+    clean.toneOffset = std::isfinite(ov.toneOffset) ? juce::jlimit(-1.0f, 1.0f, ov.toneOffset) : 0.0f;
+    clean.levelDb    = std::isfinite(ov.levelDb) ? juce::jlimit(-24.0f, 12.0f, ov.levelDb) : 0.0f;
+    clean.pan        = (!std::isfinite(ov.pan) || ov.pan > 1.5f)
+                           ? 2.0f : juce::jlimit(-1.0f, 1.0f, ov.pan);
+
+    auto& dst = drumCategoryAtomics[static_cast<size_t>(c)];
+    dst.model.store(clean.model, std::memory_order_relaxed);
+    dst.tuneSemi.store(clean.tuneSemi, std::memory_order_relaxed);
+    dst.decayScale.store(clean.decayScale, std::memory_order_relaxed);
+    dst.snapAmt.store(clean.snapAmt, std::memory_order_relaxed);
+    dst.toneOffset.store(clean.toneOffset, std::memory_order_relaxed);
+    dst.levelDb.store(clean.levelDb, std::memory_order_relaxed);
+    dst.pan.store(clean.pan, std::memory_order_relaxed);
+
+    const uint32_t bit = 1u << static_cast<uint32_t>(c);
+    if (clean.isIdentityDefault())
+        drumCategoryOverrideMask.fetch_and(~bit, std::memory_order_release);
+    else
+        drumCategoryOverrideMask.fetch_or(bit, std::memory_order_release);
+}
+
+DrumCategoryOverride ApolloAnalogSynth::getDrumCategoryOverride(DrumSynthCategory cat) const noexcept
+{
+    DrumCategoryOverride ov {};
+    const int c = static_cast<int>(cat);
+    if (c < 0 || c >= kNumDrumCategories)
+        return ov;
+
+    const uint32_t mask = drumCategoryOverrideMask.load(std::memory_order_acquire);
+    if ((mask & (1u << static_cast<uint32_t>(c))) == 0u)
+        return ov;
+
+    const auto& src = drumCategoryAtomics[static_cast<size_t>(c)];
+    ov.model      = src.model.load(std::memory_order_relaxed);
+    ov.tuneSemi   = src.tuneSemi.load(std::memory_order_relaxed);
+    ov.decayScale = src.decayScale.load(std::memory_order_relaxed);
+    ov.snapAmt    = src.snapAmt.load(std::memory_order_relaxed);
+    ov.toneOffset = src.toneOffset.load(std::memory_order_relaxed);
+    ov.levelDb    = src.levelDb.load(std::memory_order_relaxed);
+    ov.pan        = src.pan.load(std::memory_order_relaxed);
+    return ov;
+}
+
+void ApolloAnalogSynth::clearDrumCategoryOverrides() noexcept
+{
+    for (int c = 0; c < kNumDrumCategories; ++c)
+    {
+        auto& dst = drumCategoryAtomics[static_cast<size_t>(c)];
+        dst.model.store(-1, std::memory_order_relaxed);
+        dst.tuneSemi.store(0.0f, std::memory_order_relaxed);
+        dst.decayScale.store(1.0f, std::memory_order_relaxed);
+        dst.snapAmt.store(-1.0f, std::memory_order_relaxed);
+        dst.toneOffset.store(0.0f, std::memory_order_relaxed);
+        dst.levelDb.store(0.0f, std::memory_order_relaxed);
+        dst.pan.store(2.0f, std::memory_order_relaxed);
+    }
+    drumCategoryOverrideMask.store(0u, std::memory_order_release);
+}
+
+juce::String ApolloAnalogSynth::exportDeepParamsToJson() const
+{
+    const uint64_t paramMask = deepParamOverrideMask.load(std::memory_order_acquire);
+    const uint32_t drumMask  = drumCategoryOverrideMask.load(std::memory_order_acquire);
+    if (paramMask == 0ull && drumMask == 0u)
+        return {};
+
+    auto* rootObj = new juce::DynamicObject();
+    juce::var rootVar(rootObj);
+
+    if (paramMask != 0ull)
+    {
+        auto* paramsObj = new juce::DynamicObject();
+        for (int i = 0; i < kNumDeepParams; ++i)
+        {
+            if ((paramMask & (1ull << static_cast<uint64_t>(i))) != 0ull)
+            {
+                const auto id = static_cast<SynthDeepParamId>(i);
+                const float val = deepParamAtomics[static_cast<size_t>(i)].load(std::memory_order_relaxed);
+                paramsObj->setProperty(getDeepParamKey(id), static_cast<double>(val));
+            }
+        }
+        if (paramsObj->getProperties().size() > 0)
+            rootObj->setProperty("params", juce::var(paramsObj));
+        else
+            delete paramsObj;
+    }
+
+    if (drumMask != 0u)
+    {
+        auto* drumsObj = new juce::DynamicObject();
+        for (int c = 0; c < kNumDrumCategories; ++c)
+        {
+            if ((drumMask & (1u << static_cast<uint32_t>(c))) != 0u)
+            {
+                const auto cat = static_cast<DrumSynthCategory>(c);
+                const auto ov = getDrumCategoryOverride(cat);
+                if (ov.isIdentityDefault())
+                    continue;
+
+                auto* catObj = new juce::DynamicObject();
+                if (ov.model != -1)
+                    catObj->setProperty("model", ov.model);
+                if (std::abs(ov.tuneSemi) >= 1.0e-4f)
+                    catObj->setProperty("tuneSemi", static_cast<double>(ov.tuneSemi));
+                if (std::abs(ov.decayScale - 1.0f) >= 1.0e-4f)
+                    catObj->setProperty("decayScale", static_cast<double>(ov.decayScale));
+                if (ov.snapAmt >= 0.0f)
+                    catObj->setProperty("snapAmt", static_cast<double>(ov.snapAmt));
+                if (std::abs(ov.toneOffset) >= 1.0e-4f)
+                    catObj->setProperty("toneOffset", static_cast<double>(ov.toneOffset));
+                if (std::abs(ov.levelDb) >= 1.0e-4f)
+                    catObj->setProperty("levelDb", static_cast<double>(ov.levelDb));
+                if (ov.pan <= 1.5f)
+                    catObj->setProperty("pan", static_cast<double>(ov.pan));
+
+                if (catObj->getProperties().size() > 0)
+                    drumsObj->setProperty(getDrumCategoryKey(cat), juce::var(catObj));
+                else
+                    delete catObj;
+            }
+        }
+        if (drumsObj->getProperties().size() > 0)
+            rootObj->setProperty("drums", juce::var(drumsObj));
+        else
+            delete drumsObj;
+    }
+
+    if (rootObj->getProperties().size() == 0)
+        return {};
+
+    return juce::JSON::toString(rootVar, true);
+}
+
+void ApolloAnalogSynth::applyDeepParamsFromJson(const juce::String& jsonStr) noexcept
+{
+    try
+    {
+        clearDeepParamOverrides();
+        clearDrumCategoryOverrides();
+
+        const auto trimmed = jsonStr.trim();
+        if (trimmed.isEmpty())
+            return;
+
+        const juce::var parsed = juce::JSON::parse(trimmed);
+        auto* rootObj = parsed.getDynamicObject();
+        if (rootObj == nullptr)
+            return;
+
+        auto applyParamMap = [this](const juce::DynamicObject* obj)
+        {
+            if (obj == nullptr)
+                return;
+            for (const auto& kv : obj->getProperties())
+            {
+                const auto keyStr = kv.name.toString();
+                if (keyStr == "params" || keyStr == "drums")
+                    continue;
+                if (const auto optId = findDeepParamByKey(keyStr))
+                {
+                    if (kv.value.isInt() || kv.value.isInt64() || kv.value.isDouble() || kv.value.isBool())
+                        setDeepParam(*optId, static_cast<float>(static_cast<double>(kv.value)));
+                }
+            }
+        };
+
+        if (rootObj->hasProperty("params"))
+            applyParamMap(rootObj->getProperty("params").getDynamicObject());
+
+        // Also gracefully accept top-level deep param keys if provided directly
+        applyParamMap(rootObj);
+
+        if (rootObj->hasProperty("drums"))
+        {
+            if (auto* drumsObj = rootObj->getProperty("drums").getDynamicObject())
+            {
+                for (int c = 0; c < kNumDrumCategories; ++c)
+                {
+                    const auto cat = static_cast<DrumSynthCategory>(c);
+                    const juce::Identifier catKey(getDrumCategoryKey(cat));
+                    if (!drumsObj->hasProperty(catKey))
+                        continue;
+
+                    if (auto* catObj = drumsObj->getProperty(catKey).getDynamicObject())
+                    {
+                        DrumCategoryOverride ov {};
+                        if (catObj->hasProperty("model"))
+                            ov.model = static_cast<int>(catObj->getProperty("model"));
+                        if (catObj->hasProperty("tuneSemi"))
+                            ov.tuneSemi = static_cast<float>(static_cast<double>(catObj->getProperty("tuneSemi")));
+                        if (catObj->hasProperty("decayScale"))
+                            ov.decayScale = static_cast<float>(static_cast<double>(catObj->getProperty("decayScale")));
+                        if (catObj->hasProperty("snapAmt"))
+                            ov.snapAmt = static_cast<float>(static_cast<double>(catObj->getProperty("snapAmt")));
+                        if (catObj->hasProperty("toneOffset"))
+                            ov.toneOffset = static_cast<float>(static_cast<double>(catObj->getProperty("toneOffset")));
+                        if (catObj->hasProperty("levelDb"))
+                            ov.levelDb = static_cast<float>(static_cast<double>(catObj->getProperty("levelDb")));
+                        if (catObj->hasProperty("pan"))
+                            ov.pan = static_cast<float>(static_cast<double>(catObj->getProperty("pan")));
+                        setDrumCategoryOverride(cat, ov);
+                    }
+                }
+            }
+        }
+    }
+    catch (...)
+    {
+        // noexcept boundary
+    }
 }
 
 //==============================================================================
@@ -1957,6 +2516,190 @@ void ApolloAnalogSynth::syncPresetOnAudioThread() noexcept
     if (reqIdx != activePresetIndex)
     {
         applyPresetParameters(reqIdx);
+        return;
+    }
+    syncDeepParamsOnAudioThread(false);
+}
+
+void ApolloAnalogSynth::syncDeepParamsOnAudioThread(bool forceReapply) noexcept
+{
+    const uint32_t gen = deepParamGeneration.load(std::memory_order_acquire);
+    if (!forceReapply && gen == lastSyncedDeepGeneration)
+        return;
+
+    lastSyncedDeepGeneration = gen;
+    const uint64_t mask = deepParamOverrideMask.load(std::memory_order_acquire);
+    const uint64_t prevMask = activeDeepParamMask;
+
+    if (!forceReapply && mask == 0ull && prevMask == 0ull)
+        return;
+
+    const bool prevMono = activePreset.monophonic;
+    const float prevSpread = activePreset.stereoSpread;
+    const juce::dsp::LadderFilterMode prevFilterMode = activeFilterMode;
+
+    activePreset = basePreset;
+    activeFilterMode = juce::dsp::LadderFilterMode::LPF24;
+    activeDeepParamMask = mask;
+
+    auto readBit = [this, mask](SynthDeepParamId id, float& outVal) noexcept -> bool
+    {
+        const int idx = static_cast<int>(id);
+        if ((mask & (1ull << static_cast<uint64_t>(idx))) == 0ull)
+            return false;
+        outVal = deepParamAtomics[static_cast<size_t>(idx)].load(std::memory_order_relaxed);
+        return true;
+    };
+
+    if (mask != 0ull)
+    {
+        float v = 0.0f;
+        if (readBit(SynthDeepParamId::Osc1Wave, v))
+            activePreset.osc1Wave = static_cast<OscWave>(juce::jlimit(0, 3, static_cast<int>(std::lround(v))));
+        if (readBit(SynthDeepParamId::Osc1Mix, v))            activePreset.osc1Mix = v;
+        if (readBit(SynthDeepParamId::Osc1PulseWidth, v))     activePreset.osc1PulseWidth = v;
+        if (readBit(SynthDeepParamId::Osc2Wave, v))
+            activePreset.osc2Wave = static_cast<OscWave>(juce::jlimit(0, 3, static_cast<int>(std::lround(v))));
+        if (readBit(SynthDeepParamId::Osc2Mix, v))            activePreset.osc2Mix = v;
+        if (readBit(SynthDeepParamId::Osc2SemitoneOffset, v)) activePreset.osc2SemitoneOffset = v;
+        if (readBit(SynthDeepParamId::Osc2DetuneCents, v))    activePreset.osc2DetuneCents = v;
+        if (readBit(SynthDeepParamId::SubSineMix, v))         activePreset.subSineMix = v;
+        if (readBit(SynthDeepParamId::Monophonic, v))         activePreset.monophonic = (v >= 0.5f);
+        if (readBit(SynthDeepParamId::GlideMs, v))            activePreset.glideMs = v;
+        if (readBit(SynthDeepParamId::FilterMode, v))
+            activeFilterMode = toLadderFilterMode(static_cast<int>(std::lround(v)));
+        if (readBit(SynthDeepParamId::FilterCutoffHz, v))     activePreset.filterCutoffHz = v;
+        if (readBit(SynthDeepParamId::FilterResonance, v))    activePreset.filterResonance = v;
+        if (readBit(SynthDeepParamId::FilterDrive, v))        activePreset.filterDrive = v;
+        if (readBit(SynthDeepParamId::FilterEnvDepthHz, v))   activePreset.filterEnvDepthHz = v;
+        if (readBit(SynthDeepParamId::FilterKeyTrack, v))     activePreset.filterKeyTrack = v;
+        if (readBit(SynthDeepParamId::VelToFilter, v))        activePreset.velocityToFilter = v;
+        if (readBit(SynthDeepParamId::AmpAttackSec, v))       activePreset.ampAttackSec = v;
+        if (readBit(SynthDeepParamId::AmpDecaySec, v))        activePreset.ampDecaySec = v;
+        if (readBit(SynthDeepParamId::AmpSustain, v))         activePreset.ampSustain = v;
+        if (readBit(SynthDeepParamId::AmpReleaseSec, v))      activePreset.ampReleaseSec = v;
+        if (readBit(SynthDeepParamId::FilterAttackSec, v))    activePreset.filterAttackSec = v;
+        if (readBit(SynthDeepParamId::FilterDecaySec, v))     activePreset.filterDecaySec = v;
+        if (readBit(SynthDeepParamId::FilterSustain, v))      activePreset.filterSustain = v;
+        if (readBit(SynthDeepParamId::FilterReleaseSec, v))   activePreset.filterReleaseSec = v;
+        if (readBit(SynthDeepParamId::LfoRateHz, v))          activePreset.vibratoRateHz = v;
+        if (readBit(SynthDeepParamId::LfoDepth, v))           activePreset.vibratoBaseSemitones = v;
+        if (readBit(SynthDeepParamId::VibratoDelaySec, v))    activePreset.vibratoDelaySec = v;
+        if (readBit(SynthDeepParamId::AnalogDriftCents, v))   activePreset.analogDriftCents = v;
+        if (readBit(SynthDeepParamId::PitchDropSemitones, v)) activePreset.pitchDropSemitones = v;
+        if (readBit(SynthDeepParamId::StereoSpread, v))       activePreset.stereoSpread = v;
+        if (readBit(SynthDeepParamId::ChorusMix, v))          activePreset.chorusMix = v;
+        if (readBit(SynthDeepParamId::FmMod1Ratio, v))        activePreset.fmMod1Ratio = v;
+        if (readBit(SynthDeepParamId::FmMod1Index, v))        activePreset.fmMod1BaseIndex = v;
+        if (readBit(SynthDeepParamId::FmFeedback, v))         activePreset.fmMod1Feedback = v;
+        if (readBit(SynthDeepParamId::FmMod1DecaySec, v))     activePreset.fmMod1DecaySec = v;
+        if (readBit(SynthDeepParamId::FmMod2Ratio, v))        activePreset.fmMod2Ratio = v;
+        if (readBit(SynthDeepParamId::FmMod2Index, v))        activePreset.fmMod2BaseIndex = v;
+        if (readBit(SynthDeepParamId::FmTineMix, v))          activePreset.fmTineBellMix = v;
+        if (readBit(SynthDeepParamId::FmBarkMix, v))          activePreset.fmAsymBark = v;
+        if (readBit(SynthDeepParamId::FmTremRateHz, v))       activePreset.fmTremoloRateHz = v;
+        if (readBit(SynthDeepParamId::FmTremDepth, v))        activePreset.fmTremoloDepth = v;
+        if (readBit(SynthDeepParamId::WgDampingS, v))         activePreset.wgBaseDampingS = v;
+        if (readBit(SynthDeepParamId::WgT60Sec, v))           activePreset.wgT60Sec = v;
+        if (readBit(SynthDeepParamId::WgPickPos, v))          activePreset.wgPickPosition = v;
+        if (readBit(SynthDeepParamId::WgBody1Hz, v))          activePreset.wgBody1FreqHz = v;
+        if (readBit(SynthDeepParamId::WgBody1Db, v))          activePreset.wgBody1GainDb = v;
+        if (readBit(SynthDeepParamId::WgBuzzMix, v))          activePreset.wgBridgeBuzz = v;
+        if (readBit(SynthDeepParamId::FormantF1Hz, v))        activePreset.formantF1Hz = v;
+        if (readBit(SynthDeepParamId::FormantF2Hz, v))        activePreset.formantF2Hz = v;
+        if (readBit(SynthDeepParamId::FormantQ, v))
+        {
+            const float r2 = (basePreset.formantQ1 > 0.1f) ? (basePreset.formantQ2 / basePreset.formantQ1) : 1.0f;
+            const float r3 = (basePreset.formantQ1 > 0.1f) ? (basePreset.formantQ3 / basePreset.formantQ1) : 1.0f;
+            activePreset.formantQ1 = v;
+            activePreset.formantQ2 = juce::jlimit(1.5f, 14.0f, v * r2);
+            activePreset.formantQ3 = juce::jlimit(1.5f, 14.0f, v * r3);
+        }
+        if (readBit(SynthDeepParamId::FormantBodyMix, v))     activePreset.formantBodyMix = v;
+        if (readBit(SynthDeepParamId::FormantBreathMix, v))   activePreset.formantBreathMix = v;
+    }
+
+    const uint64_t changedMask = mask | prevMask;
+
+    if (activeFilterMode != prevFilterMode || forceReapply)
+    {
+        for (int i = 0; i < kMaxVoices; ++i)
+            voices[static_cast<size_t>(i)].filter.setMode(activeFilterMode);
+    }
+
+    constexpr uint64_t kAdsrBits =
+        (1ull << static_cast<uint64_t>(SynthDeepParamId::AmpAttackSec))
+      | (1ull << static_cast<uint64_t>(SynthDeepParamId::AmpDecaySec))
+      | (1ull << static_cast<uint64_t>(SynthDeepParamId::AmpSustain))
+      | (1ull << static_cast<uint64_t>(SynthDeepParamId::AmpReleaseSec))
+      | (1ull << static_cast<uint64_t>(SynthDeepParamId::FilterAttackSec))
+      | (1ull << static_cast<uint64_t>(SynthDeepParamId::FilterDecaySec))
+      | (1ull << static_cast<uint64_t>(SynthDeepParamId::FilterSustain))
+      | (1ull << static_cast<uint64_t>(SynthDeepParamId::FilterReleaseSec));
+
+    if ((changedMask & kAdsrBits) != 0ull)
+    {
+        for (int i = 0; i < kMaxMelodicVoices; ++i)
+            updateVoiceAdsrForMacros(voices[static_cast<size_t>(i)]);
+    }
+
+    constexpr uint64_t kWgBodyBits =
+        (1ull << static_cast<uint64_t>(SynthDeepParamId::WgBody1Hz))
+      | (1ull << static_cast<uint64_t>(SynthDeepParamId::WgBody1Db));
+
+    if (activePreset.engineType == SynthEngineType::WaveguidePluck && (changedMask & kWgBodyBits) != 0ull)
+    {
+        const float resDelta = macroSmoothed[static_cast<size_t>(SynthMacroId::Resonance)]
+                             - activePreset.defaultMacros.resonance;
+        const float bodyGainScale = std::pow(2.0f, resDelta * 1.1f);
+        for (int i = 0; i < kMaxMelodicVoices; ++i)
+        {
+            voices[static_cast<size_t>(i)].bodyEq1.configurePeaking(
+                currentSampleRate, activePreset.wgBody1FreqHz,
+                activePreset.wgBody1Q, activePreset.wgBody1GainDb * bodyGainScale);
+        }
+    }
+
+    if (prevMono != activePreset.monophonic)
+    {
+        monoStackCount = 0;
+        if (activePreset.monophonic)
+        {
+            for (int i = 1; i < kMaxVoices; ++i)
+            {
+                auto& voice = voices[static_cast<size_t>(i)];
+                voice.active = false;
+                voice.sustainedByPedal = false;
+                voice.released = false;
+                voice.choking = false;
+                voice.midiNote = -1;
+                voice.ampEnv.reset();
+                voice.filterEnv.reset();
+            }
+            updateActiveVoiceCountAtomic();
+        }
+    }
+
+    if (activePreset.engineType != SynthEngineType::PhysicalDrumKit
+        && (prevMono != activePreset.monophonic || std::abs(prevSpread - activePreset.stereoSpread) > 1.0e-4f))
+    {
+        for (int i = 0; i < kMaxMelodicVoices; ++i)
+        {
+            auto& voice = voices[static_cast<size_t>(i)];
+            if (activePreset.monophonic || activePreset.stereoSpread <= 0.001f)
+            {
+                voice.panL = 0.70710678f;
+                voice.panR = 0.70710678f;
+            }
+            else
+            {
+                const float pan = juce::jlimit(-0.85f, 0.85f,
+                                               kPolyPanOffsets[static_cast<size_t>(i)] * activePreset.stereoSpread);
+                const float angle = (pan + 1.0f) * static_cast<float>(kPi * 0.25);
+                voice.panL = std::cos(angle);
+                voice.panR = std::sin(angle);
+            }
+        }
     }
 }
 
@@ -1993,7 +2736,10 @@ void ApolloAnalogSynth::applyPresetParameters(int presetIdx) noexcept
     const bool switchingMode = (activePresetIndex >= 0) && (activePreset.monophonic != nextPreset.monophonic);
 
     activePresetIndex = clampedIdx;
+    basePreset = nextPreset;
     activePreset = nextPreset;
+    activeFilterMode = juce::dsp::LadderFilterMode::LPF24;
+    activeDeepParamMask = 0ull;
 
     // Snap smoothed macros to current atomic targets when changing presets
     for (int m = 0; m < kNumMacros; ++m)
@@ -2086,6 +2832,8 @@ void ApolloAnalogSynth::applyPresetParameters(int presetIdx) noexcept
     chorusR.setFeedback(safeFb);
     chorusR.setMix(safeMix);
     lastAppliedChorusMix = safeMix;
+
+    syncDeepParamsOnAudioThread(true);
 
     updateActiveVoiceCountAtomic();
 }
@@ -2275,7 +3023,9 @@ float ApolloAnalogSynth::computeVoiceTargetCutoff(const Voice& v,
     const float envOffset = filterEnvValue * activePreset.filterEnvDepthHz * velScale * std::pow(2.0f, toneDelta * 1.5f);
 
     const float maxSafeHz = std::min(18000.0f, static_cast<float>(currentSampleRate * 0.42));
-    return juce::jlimit(55.0f, maxSafeHz, baseCutoff + envOffset + filterDriftHz);
+    const float minSafeHz = ((activeDeepParamMask & (1ull << static_cast<uint64_t>(SynthDeepParamId::FilterCutoffHz))) != 0ull)
+        ? 20.0f : 55.0f;
+    return juce::jlimit(minSafeHz, maxSafeHz, baseCutoff + envOffset + filterDriftHz);
 }
 
 void ApolloAnalogSynth::initWaveguideVoice(Voice& v, int midiNote, float velocity) noexcept
@@ -2355,7 +3105,21 @@ void ApolloAnalogSynth::initWaveguideVoice(Voice& v, int midiNote, float velocit
 
 void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) noexcept
 {
-    const bool acoustic = activePreset.drumAcousticStyle;
+    // Map GM drum notes 35..81 (and graceful fallback for out-of-range notes)
+    int n = midiNote;
+    if (n < 35 || n > 82)
+        n = 36 + (std::abs(n) % 12);
+
+    const DrumSynthCategory cat = mapMidiNoteToDrumCategory(n);
+    const uint32_t catBit = 1u << static_cast<uint32_t>(static_cast<int>(cat));
+    const bool hasCatOverride = (drumCategoryOverrideMask.load(std::memory_order_acquire) & catBit) != 0u;
+    DrumCategoryOverride catOv {};
+    if (hasCatOverride)
+        catOv = getDrumCategoryOverride(cat);
+
+    const bool acoustic = (hasCatOverride && catOv.model >= 0)
+        ? (catOv.model == 1)
+        : activePreset.drumAcousticStyle;
     const float toneDelta = macroSmoothed[static_cast<size_t>(SynthMacroId::Tone)]
                           - activePreset.defaultMacros.tone;
     const float toneMult = std::pow(2.0f, toneDelta * 1.4f);
@@ -2365,6 +3129,12 @@ void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) no
     const float glideDelta = macroSmoothed[static_cast<size_t>(SynthMacroId::Glide)]
                            - activePreset.defaultMacros.glide;
     const float pitchDropMult = std::pow(2.0f, glideDelta * 1.6f);
+
+    v.drumModel = hasCatOverride ? catOv.model : -1;
+    v.drumLevelGain = (hasCatOverride && std::abs(catOv.levelDb) >= 1.0e-4f)
+        ? std::pow(10.0f, catOv.levelDb / 20.0f)
+        : 1.0f;
+    v.drumClapDecayScale = hasCatOverride ? catOv.decayScale : 1.0f;
 
     v.phase1 = 0.0;
     v.phase2 = 0.0;
@@ -2390,11 +3160,6 @@ void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) no
     // Stereo drum pan positioning
     float pan = 0.0f;
 
-    // Map GM drum notes 35..81 (and graceful fallback for out-of-range notes)
-    int n = midiNote;
-    if (n < 35 || n > 82)
-        n = 36 + (std::abs(n) % 12);
-
     if (n == 35 || n == 36) // Kick
     {
         v.drumClass = kDrumKick;
@@ -2407,6 +3172,18 @@ void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) no
         setDecayTau(v.drumNoiseDecay, 0.0032f * std::pow(2.0f, std::max(0.0f, toneDelta) * 1.6f));
         v.svfNoise.setParams(currentSampleRate, 2200.0f * toneMult, 1.2f);
         pan = 0.0f;
+
+        if (hasCatOverride)
+        {
+            const float tuneMult  = std::pow(2.0f, catOv.tuneSemi / 12.0f);
+            const float toneShift = std::pow(2.0f, catOv.toneOffset * 1.5f);
+            v.drumBaseHz  *= tuneMult;
+            v.drumStartHz *= tuneMult * toneShift;
+            if (catOv.snapAmt >= 0.0f)
+                v.drumNoiseMix = 0.05f + 0.85f * catOv.snapAmt;
+            setDecayTau(v.drumAmpDecay, (acoustic ? 0.110f : 0.132f) * relMult * catOv.decayScale);
+            v.svfNoise.setParams(currentSampleRate, 2200.0f * toneMult * toneShift, 1.2f);
+        }
     }
     else if (n == 38 || n == 40) // Snare
     {
@@ -2421,6 +3198,20 @@ void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) no
         v.svf[0].setParams(currentSampleRate, 3200.0f * toneMult, 0.65f);
         v.svf[1].setParams(currentSampleRate, 1550.0f * toneMult, 0.707f);
         pan = 0.0f;
+
+        if (hasCatOverride)
+        {
+            const float tuneMult  = std::pow(2.0f, catOv.tuneSemi / 12.0f);
+            const float toneShift = std::pow(2.0f, catOv.toneOffset * 1.5f);
+            v.drumBaseHz  *= tuneMult;
+            v.drumStartHz  = v.drumBaseHz * 1.65f;
+            if (catOv.snapAmt >= 0.0f)
+                v.drumNoiseMix = 0.10f + 1.35f * catOv.snapAmt;
+            setDecayTau(v.drumAmpDecay, (acoustic ? 0.058f : 0.050f) * relMult * catOv.decayScale);
+            setDecayTau(v.drumNoiseDecay, (acoustic ? 0.128f : 0.110f) * relMult * catOv.decayScale);
+            v.svf[0].setParams(currentSampleRate, 3200.0f * toneMult * toneShift, 0.65f);
+            v.svf[1].setParams(currentSampleRate, 1550.0f * toneMult * toneShift, 0.707f);
+        }
     }
     else if (n == 37 || n == 75 || n == 76 || n == 77) // Rimshot / Clave / Woodblock
     {
@@ -2434,6 +3225,19 @@ void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) no
         setDecayTau(v.drumNoiseDecay, 0.008f);
         v.svfNoise.setParams(currentSampleRate, 3400.0f * toneMult, 1.5f);
         pan = -0.15f;
+
+        if (hasCatOverride)
+        {
+            const float tuneMult  = std::pow(2.0f, catOv.tuneSemi / 12.0f);
+            const float toneShift = std::pow(2.0f, catOv.toneOffset * 1.5f);
+            v.drumBaseHz  *= tuneMult;
+            v.drumStartHz *= tuneMult;
+            if (catOv.snapAmt >= 0.0f)
+                v.drumNoiseMix = 0.05f + 0.90f * catOv.snapAmt;
+            setDecayTau(v.drumAmpDecay, 0.022f * relMult * catOv.decayScale);
+            setDecayTau(v.drumNoiseDecay, 0.008f * catOv.decayScale);
+            v.svfNoise.setParams(currentSampleRate, 3400.0f * toneMult * toneShift, 1.5f);
+        }
     }
     else if (n == 39) // Hand Clap
     {
@@ -2448,6 +3252,19 @@ void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) no
         v.svf[0].setParams(currentSampleRate, 1280.0f * toneMult, 1.4f);
         v.svf[1].setParams(currentSampleRate, 950.0f * toneMult, 0.707f);
         pan = 0.10f;
+
+        if (hasCatOverride)
+        {
+            const float tuneMult  = std::pow(2.0f, catOv.tuneSemi / 12.0f);
+            const float toneShift = std::pow(2.0f, catOv.toneOffset * 1.5f);
+            v.drumBaseHz *= tuneMult;
+            if (catOv.snapAmt >= 0.0f)
+                v.drumNoiseMix = 0.35f + 1.15f * catOv.snapAmt;
+            setDecayTau(v.drumAmpDecay, 0.115f * relMult * catOv.decayScale);
+            setDecayTau(v.drumNoiseDecay, 0.125f * relMult * catOv.decayScale);
+            v.svf[0].setParams(currentSampleRate, 1280.0f * toneMult * toneShift * tuneMult, 1.4f);
+            v.svf[1].setParams(currentSampleRate, 950.0f * toneMult * toneShift, 0.707f);
+        }
     }
     else if (n == 42 || n == 44 || n == 46) // Closed / Pedal / Open Hi-Hat
     {
@@ -2461,6 +3278,19 @@ void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) no
         v.svf[0].setParams(currentSampleRate, 6800.0f * std::pow(2.0f, toneDelta * 0.6f), 0.75f);
         v.svf[1].setParams(currentSampleRate, 5900.0f * std::pow(2.0f, toneDelta * 0.6f), 0.75f);
         pan = -0.22f;
+
+        if (hasCatOverride)
+        {
+            const float tuneMult  = std::pow(2.0f, catOv.tuneSemi / 12.0f);
+            const float toneShift = std::pow(2.0f, catOv.toneOffset * 1.5f);
+            v.drumBaseHz *= tuneMult;
+            if (catOv.snapAmt >= 0.0f)
+                v.drumNoiseMix = 0.10f + 0.85f * catOv.snapAmt;
+            setDecayTau(v.drumAmpDecay, hatTau * (n == 46 ? relMult : juce::jlimit(0.6f, 2.0f, relMult)) * catOv.decayScale);
+            setDecayTau(v.drumNoiseDecay, hatTau * 1.05f * catOv.decayScale);
+            v.svf[0].setParams(currentSampleRate, 6800.0f * std::pow(2.0f, toneDelta * 0.6f) * toneShift, 0.75f);
+            v.svf[1].setParams(currentSampleRate, 5900.0f * std::pow(2.0f, toneDelta * 0.6f) * toneShift, 0.75f);
+        }
     }
     else if (n == 41 || n == 43 || n == 45 || n == 47 || n == 48 || n == 50) // Toms
     {
@@ -2476,6 +3306,18 @@ void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) no
         setDecayTau(v.drumNoiseDecay, 0.008f);
         v.svfNoise.setParams(currentSampleRate, 1800.0f * toneMult, 1.0f);
         pan = (n <= 43) ? 0.35f : ((n <= 47) ? 0.08f : -0.28f);
+
+        if (hasCatOverride)
+        {
+            const float tuneMult  = std::pow(2.0f, catOv.tuneSemi / 12.0f);
+            const float toneShift = std::pow(2.0f, catOv.toneOffset * 1.5f);
+            v.drumBaseHz *= tuneMult;
+            v.drumStartHz = v.drumBaseHz * 1.65f;
+            if (catOv.snapAmt >= 0.0f)
+                v.drumNoiseMix = 0.05f + 0.75f * catOv.snapAmt;
+            setDecayTau(v.drumAmpDecay, (acoustic ? 0.165f : 0.190f) * relMult * catOv.decayScale);
+            v.svfNoise.setParams(currentSampleRate, 1800.0f * toneMult * toneShift, 1.0f);
+        }
     }
     else if (n == 56) // Cowbell
     {
@@ -2489,6 +3331,16 @@ void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) no
         setDecayTau(v.drumNoiseDecay, 0.008f);
         v.svf[0].setParams(currentSampleRate, 950.0f * toneMult, 2.2f);
         pan = 0.20f;
+
+        if (hasCatOverride)
+        {
+            const float tuneMult  = std::pow(2.0f, catOv.tuneSemi / 12.0f);
+            const float toneShift = std::pow(2.0f, catOv.toneOffset * 1.5f);
+            v.drumBaseHz  *= tuneMult;
+            v.drumStartHz *= tuneMult;
+            setDecayTau(v.drumAmpDecay, 0.135f * relMult * catOv.decayScale);
+            v.svf[0].setParams(currentSampleRate, 950.0f * toneMult * toneShift, 2.2f);
+        }
     }
     else if (n == 49 || n == 51 || n == 52 || n == 53 || n == 55 || n == 57 || n == 59) // Cymbals
     {
@@ -2502,6 +3354,19 @@ void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) no
         v.svf[0].setParams(currentSampleRate, (n == 49 || n == 57 ? 3800.0f : 4600.0f) * std::pow(2.0f, toneDelta * 0.5f), 0.707f);
         v.svf[1].setParams(currentSampleRate, 6200.0f * std::pow(2.0f, toneDelta * 0.5f), 0.707f);
         pan = (n == 49 || n == 55) ? -0.36f : 0.36f;
+
+        if (hasCatOverride)
+        {
+            const float tuneMult  = std::pow(2.0f, catOv.tuneSemi / 12.0f);
+            const float toneShift = std::pow(2.0f, catOv.toneOffset * 1.5f);
+            v.drumBaseHz *= tuneMult;
+            if (catOv.snapAmt >= 0.0f)
+                v.drumNoiseMix = 0.10f + 0.85f * catOv.snapAmt;
+            setDecayTau(v.drumAmpDecay, cymTau * relMult * catOv.decayScale);
+            setDecayTau(v.drumNoiseDecay, cymTau * 0.90f * relMult * catOv.decayScale);
+            v.svf[0].setParams(currentSampleRate, (n == 49 || n == 57 ? 3800.0f : 4600.0f) * std::pow(2.0f, toneDelta * 0.5f) * toneShift, 0.707f);
+            v.svf[1].setParams(currentSampleRate, 6200.0f * std::pow(2.0f, toneDelta * 0.5f) * toneShift, 0.707f);
+        }
     }
     else if (n == 54 || n == 69 || n == 70 || n == 82) // Tambourine / Cabasa / Maracas / Shaker
     {
@@ -2513,6 +3378,14 @@ void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) no
         setDecayTau(v.drumNoiseDecay, (n == 54 ? 0.090f : 0.045f) * relMult);
         v.svf[0].setParams(currentSampleRate, 7200.0f * std::pow(2.0f, toneDelta * 0.5f), 0.85f);
         pan = 0.28f;
+
+        if (hasCatOverride)
+        {
+            const float toneShift = std::pow(2.0f, catOv.toneOffset * 1.5f);
+            setDecayTau(v.drumAmpDecay, (n == 54 ? 0.085f : 0.042f) * relMult * catOv.decayScale);
+            setDecayTau(v.drumNoiseDecay, (n == 54 ? 0.090f : 0.045f) * relMult * catOv.decayScale);
+            v.svf[0].setParams(currentSampleRate, 7200.0f * std::pow(2.0f, toneDelta * 0.5f) * toneShift, 0.85f);
+        }
     }
     else // Conga / Bongo / Timbale / Agogo / Kebero / Triangle / Other GM Perc
     {
@@ -2528,9 +3401,23 @@ void ApolloAnalogSynth::initDrumVoice(Voice& v, int midiNote, float velocity) no
         setDecayTau(v.drumNoiseDecay, 0.012f);
         v.svfNoise.setParams(currentSampleRate, (isTriangle ? 5500.0f : 2000.0f) * toneMult, 1.2f);
         pan = (n % 2 == 0) ? -0.20f : 0.20f;
+
+        if (hasCatOverride)
+        {
+            const float tuneMult  = std::pow(2.0f, catOv.tuneSemi / 12.0f);
+            const float toneShift = std::pow(2.0f, catOv.toneOffset * 1.5f);
+            v.drumBaseHz *= tuneMult;
+            v.drumStartHz = v.drumBaseHz * 1.45f;
+            if (catOv.snapAmt >= 0.0f)
+                v.drumNoiseMix = 0.05f + 0.85f * catOv.snapAmt;
+            setDecayTau(v.drumAmpDecay, (n == 81 ? 0.55f : (n == 80 ? 0.045f : 0.115f)) * relMult * catOv.decayScale);
+            v.svfNoise.setParams(currentSampleRate, (isTriangle ? 5500.0f : 2000.0f) * toneMult * toneShift, 1.2f);
+        }
     }
 
-    const float spreadPan = juce::jlimit(-0.85f, 0.85f, pan * (0.4f + activePreset.stereoSpread * 2.5f));
+    const float spreadPan = (hasCatOverride && catOv.pan <= 1.5f)
+        ? juce::jlimit(-1.0f, 1.0f, catOv.pan)
+        : juce::jlimit(-0.85f, 0.85f, pan * (0.4f + activePreset.stereoSpread * 2.5f));
     const float angle = (spreadPan + 1.0f) * static_cast<float>(kPi * 0.25);
     v.panL = std::cos(angle);
     v.panR = std::sin(angle);
@@ -2634,8 +3521,10 @@ void ApolloAnalogSynth::triggerNoteOnAudio(int midiNote, float velocity) noexcep
 
         const float glideSec = getEffectiveGlideSeconds();
         const bool glideMacroBoosted = (macroSmoothed[static_cast<size_t>(SynthMacroId::Glide)] > 0.02f);
+        const bool glideDeepOverridden = ((activeDeepParamMask & (1ull << static_cast<uint64_t>(SynthDeepParamId::GlideMs))) != 0ull)
+            && (activePreset.glideMs > 0.5f);
         const bool shouldGlide = (lastPlayedMidiNote >= 0)
-            && (wasLegatoHeld || activePreset.alwaysGlide || portamentoEnabled || glideMacroBoosted)
+            && (wasLegatoHeld || activePreset.alwaysGlide || portamentoEnabled || glideMacroBoosted || glideDeepOverridden)
             && (glideSec > 0.0005f);
 
         v.midiNote = note;
@@ -2761,7 +3650,9 @@ void ApolloAnalogSynth::triggerNoteOnAudio(int midiNote, float velocity) noexcep
     const bool wasFresh = !v.active;
     const float glideSec = getEffectiveGlideSeconds();
     const bool glideMacroOn = (macroSmoothed[static_cast<size_t>(SynthMacroId::Glide)] > 0.02f);
-    const bool shouldGlide = (portamentoEnabled || glideMacroOn)
+    const bool glideDeepOverridden = ((activeDeepParamMask & (1ull << static_cast<uint64_t>(SynthDeepParamId::GlideMs))) != 0ull)
+        && (activePreset.glideMs > 0.5f);
+    const bool shouldGlide = (portamentoEnabled || glideMacroOn || glideDeepOverridden)
                           && (lastPlayedMidiNote >= 0)
                           && (glideSec > 0.0005f);
 
@@ -3219,17 +4110,28 @@ void ApolloAnalogSynth::renderVirtualAnalogVoice(Voice& v,
     const double invSr = 1.0 / currentSampleRate;
     const float resDelta = macroSmoothed[static_cast<size_t>(SynthMacroId::Resonance)]
                          - activePreset.defaultMacros.resonance;
-    const float effRes = juce::jlimit(0.0f, 0.88f, activePreset.filterResonance + resDelta * 0.65f);
+    const float maxRes = ((activeDeepParamMask & (1ull << static_cast<uint64_t>(SynthDeepParamId::FilterResonance))) != 0ull)
+        ? 0.95f : 0.88f;
+    const float effRes = juce::jlimit(0.0f, maxRes, activePreset.filterResonance + resDelta * 0.65f);
     v.filter.setResonance(effRes);
 
     const float macroDrive = macroSmoothed[static_cast<size_t>(SynthMacroId::Drive)];
-    // Ultra-clean headroom below drive=0.30 (< 1.18x pre-gain), ramping rich ladder drive smoothly across 0.30..1.0
-    const float lowDriveFactor = juce::jlimit(0.0f, 1.0f, macroDrive / 0.30f);
-    const float highDriveT = juce::jlimit(0.0f, 1.0f, (macroDrive - 0.30f) / 0.70f);
-    const float cleanBaseFilterDrive = 1.0f + juce::jmin(0.18f, std::max(0.0f, activePreset.filterDrive - 1.0f)) * lowDriveFactor;
-    const float presetOverdrive = std::max(0.0f, activePreset.filterDrive - 1.18f);
-    const float effFilterDrive = juce::jlimit(1.0f, 3.6f,
-        cleanBaseFilterDrive + (presetOverdrive + 2.35f * highDriveT) * highDriveT);
+    float effFilterDrive = 1.0f;
+    if ((activeDeepParamMask & (1ull << static_cast<uint64_t>(SynthDeepParamId::FilterDrive))) != 0ull)
+    {
+        const float driveMacroDelta = std::max(0.0f, macroDrive - activePreset.defaultMacros.drive);
+        effFilterDrive = juce::jlimit(1.0f, 4.0f, activePreset.filterDrive + driveMacroDelta * 2.0f);
+    }
+    else
+    {
+        // Ultra-clean headroom below drive=0.30 (< 1.18x pre-gain), ramping rich ladder drive smoothly across 0.30..1.0
+        const float lowDriveFactor = juce::jlimit(0.0f, 1.0f, macroDrive / 0.30f);
+        const float highDriveT = juce::jlimit(0.0f, 1.0f, (macroDrive - 0.30f) / 0.70f);
+        const float cleanBaseFilterDrive = 1.0f + juce::jmin(0.18f, std::max(0.0f, activePreset.filterDrive - 1.0f)) * lowDriveFactor;
+        const float presetOverdrive = std::max(0.0f, activePreset.filterDrive - 1.18f);
+        effFilterDrive = juce::jlimit(1.0f, 3.6f,
+            cleanBaseFilterDrive + (presetOverdrive + 2.35f * highDriveT) * highDriveT);
+    }
     v.filter.setDrive(effFilterDrive);
 
     const float breathDelta = macroSmoothed[static_cast<size_t>(SynthMacroId::Breath)]
@@ -3508,7 +4410,12 @@ void ApolloAnalogSynth::renderFmVoice(Voice& v,
         }
 
         float sample = pair1 + activePreset.fmPair2Mix * pair2 * (0.35f + 0.65f * v.fmMod2Env) + tinePing + thump;
-        sample = v.svfBody.processLowpass(sample);
+        if (activeFilterMode == juce::dsp::LadderFilterMode::HPF12)
+            sample = v.svfBody.processHighpass(sample);
+        else if (activeFilterMode == juce::dsp::LadderFilterMode::BPF12)
+            sample = v.svfBody.processBandpass(sample);
+        else
+            sample = v.svfBody.processLowpass(sample);
 
         const float env = v.ampEnv.getNextSample();
         if (v.choking)
@@ -3669,7 +4576,12 @@ void ApolloAnalogSynth::renderWaveguideVoice(Voice& v,
 
         out = v.bodyEq1.processSample(out);
         out = v.bodyEq2.processSample(out);
-        out = v.svfBody.processLowpass(out);
+        if (activeFilterMode == juce::dsp::LadderFilterMode::HPF12)
+            out = v.svfBody.processHighpass(out);
+        else if (activeFilterMode == juce::dsp::LadderFilterMode::BPF12)
+            out = v.svfBody.processBandpass(out);
+        else
+            out = v.svfBody.processLowpass(out);
 
         if (v.wgAttackRamp < 1.0f)
             v.wgAttackRamp = std::min(1.0f, v.wgAttackRamp + attackStep);
@@ -3723,7 +4635,20 @@ void ApolloAnalogSynth::renderDrumVoice(Voice& v,
             {
                 const float pitchDrop = static_cast<float>(std::exp(-v.noteAgeSec / std::max(0.004, static_cast<double>(v.drumPitchTau))));
                 const double instHz = static_cast<double>(v.drumBaseHz + (v.drumStartHz - v.drumBaseHz) * pitchDrop);
-                const float body = static_cast<float>(std::sin(kTwoPi * v.phase1)) * v.drumAmpEnv;
+                float body = 0.0f;
+                if (v.drumModel == 2)
+                {
+                    const double modHz = instHz * 2.13;
+                    const double fmIdx = static_cast<double>(2.2f * v.drumClickEnv + 0.55f * v.drumAmpEnv);
+                    const double fmMod = std::sin(kTwoPi * v.phase2) * fmIdx;
+                    body = static_cast<float>(std::sin(kTwoPi * v.phase1 + fmMod)) * v.drumAmpEnv;
+                    v.phase2 += modHz * invSr;
+                    if (v.phase2 >= 1.0) v.phase2 -= std::floor(v.phase2);
+                }
+                else
+                {
+                    body = static_cast<float>(std::sin(kTwoPi * v.phase1)) * v.drumAmpEnv;
+                }
                 v.phase1 += instHz * invSr;
                 if (v.phase1 >= 1.0) v.phase1 -= std::floor(v.phase1);
 
@@ -3738,10 +4663,19 @@ void ApolloAnalogSynth::renderDrumVoice(Voice& v,
             {
                 const float pitchDrop = static_cast<float>(std::exp(-v.noteAgeSec / std::max(0.003, static_cast<double>(v.drumPitchTau))));
                 const double f1 = static_cast<double>(v.drumBaseHz + (v.drumStartHz - v.drumBaseHz) * pitchDrop);
-                const double f2 = f1 * 1.58;
-                const float body = (0.65f * static_cast<float>(std::sin(kTwoPi * v.phase1))
-                                  + 0.35f * static_cast<float>(std::sin(kTwoPi * v.phase2)))
-                                 * v.drumAmpEnv * v.drumToneMix;
+                const double f2 = (v.drumModel == 2) ? (f1 * 2.71) : (f1 * 1.58);
+                float body = 0.0f;
+                if (v.drumModel == 2)
+                {
+                    const double fmMod = std::sin(kTwoPi * v.phase2) * static_cast<double>(1.8f * v.drumAmpEnv);
+                    body = static_cast<float>(std::sin(kTwoPi * v.phase1 + fmMod)) * v.drumAmpEnv * v.drumToneMix;
+                }
+                else
+                {
+                    body = (0.65f * static_cast<float>(std::sin(kTwoPi * v.phase1))
+                          + 0.35f * static_cast<float>(std::sin(kTwoPi * v.phase2)))
+                         * v.drumAmpEnv * v.drumToneMix;
+                }
                 v.phase1 += f1 * invSr;
                 if (v.phase1 >= 1.0) v.phase1 -= std::floor(v.phase1);
                 v.phase2 += f2 * invSr;
@@ -3772,6 +4706,8 @@ void ApolloAnalogSynth::renderDrumVoice(Voice& v,
             {
                 // Classic 3-tap micro-delayed handclap slaps (0 / 11 / 23 ms) + bloomed tail
                 const double tMs = v.noteAgeSec * 1000.0;
+                const double tailTauMs = (v.drumClapDecayScale == 1.0f)
+                    ? 85.0 : (85.0 * static_cast<double>(v.drumClapDecayScale));
                 float slapEnv = 0.0f;
                 if (tMs < 11.0)
                     slapEnv = static_cast<float>(std::exp(-tMs / 3.2));
@@ -3780,11 +4716,13 @@ void ApolloAnalogSynth::renderDrumVoice(Voice& v,
                 else if (tMs < 35.0)
                     slapEnv = 0.85f * static_cast<float>(std::exp(-(tMs - 23.0) / 3.5));
                 else
-                    slapEnv = 0.65f * static_cast<float>(std::exp(-(tMs - 35.0) / 85.0));
+                    slapEnv = 0.65f * static_cast<float>(std::exp(-(tMs - 35.0) / tailTauMs));
 
                 const float n = nextNoiseSample();
                 const float filtered = 0.72f * v.svf[0].processBandpass(n) + 0.28f * v.svf[1].processHighpass(n);
-                sample = filtered * slapEnv * wireBoost;
+                sample = (v.drumNoiseMix == 1.0f)
+                    ? (filtered * slapEnv * wireBoost)
+                    : (filtered * slapEnv * wireBoost * v.drumNoiseMix);
                 break;
             }
 
@@ -3816,12 +4754,21 @@ void ApolloAnalogSynth::renderDrumVoice(Voice& v,
             {
                 const float pitchDrop = static_cast<float>(std::exp(-v.noteAgeSec / std::max(0.005, static_cast<double>(v.drumPitchTau))));
                 const double f = static_cast<double>(v.drumBaseHz + (v.drumStartHz - v.drumBaseHz) * pitchDrop);
-                const float body = (0.78f * static_cast<float>(std::sin(kTwoPi * v.phase1))
-                                  + 0.22f * static_cast<float>(std::sin(kTwoPi * v.phase2)))
-                                 * v.drumAmpEnv * v.drumToneMix;
+                float body = 0.0f;
+                if (v.drumModel == 2)
+                {
+                    const double fmMod = std::sin(kTwoPi * v.phase2) * static_cast<double>(1.5f * v.drumAmpEnv);
+                    body = static_cast<float>(std::sin(kTwoPi * v.phase1 + fmMod)) * v.drumAmpEnv * v.drumToneMix;
+                }
+                else
+                {
+                    body = (0.78f * static_cast<float>(std::sin(kTwoPi * v.phase1))
+                          + 0.22f * static_cast<float>(std::sin(kTwoPi * v.phase2)))
+                         * v.drumAmpEnv * v.drumToneMix;
+                }
                 v.phase1 += f * invSr;
                 if (v.phase1 >= 1.0) v.phase1 -= std::floor(v.phase1);
-                v.phase2 += (f * 1.48) * invSr;
+                v.phase2 += (f * (v.drumModel == 2 ? 1.92 : 1.48)) * invSr;
                 if (v.phase2 >= 1.0) v.phase2 -= std::floor(v.phase2);
 
                 const float mallet = v.svfNoise.processBandpass(nextNoiseSample()) * v.drumNoiseEnv * v.drumNoiseMix;
@@ -3858,7 +4805,9 @@ void ApolloAnalogSynth::renderDrumVoice(Voice& v,
         if (v.choking)
             v.chokeGain *= chokeCoeff;
 
-        const float out = sample * velAmp * v.chokeGain;
+        const float out = (v.drumLevelGain == 1.0f)
+            ? (sample * velAmp * v.chokeGain)
+            : (sample * velAmp * v.chokeGain * v.drumLevelGain);
         destL[i] += out * v.panL;
         destR[i] += out * v.panR;
 
@@ -3868,8 +4817,10 @@ void ApolloAnalogSynth::renderDrumVoice(Voice& v,
         v.noteAgeSec += invSr;
     }
 
+    const double clapFinishSec = (v.drumClapDecayScale == 1.0f)
+        ? 0.55 : (0.55 * std::max(1.0, static_cast<double>(v.drumClapDecayScale)));
     const bool finished = (v.drumClass == kDrumClap)
-        ? (v.noteAgeSec > 0.55)
+        ? (v.noteAgeSec > clapFinishSec)
         : (v.drumAmpEnv < 1.0e-4f && v.drumNoiseEnv < 1.0e-4f);
 
     if (finished || (v.choking && v.chokeGain < 1.0e-4f))
@@ -3926,7 +4877,8 @@ void ApolloAnalogSynth::renderFormantVoice(Voice& v,
 
     const float breathLevel = activePreset.formantBreathMix * (0.25f + 1.65f * breathVal);
     const double osc1DetuneSemi = static_cast<double>(activePreset.osc1DetuneCents) * 0.01;
-    const double osc2DetuneSemi = static_cast<double>(activePreset.osc2DetuneCents) * 0.01;
+    const double osc2DetuneSemi = static_cast<double>(activePreset.osc2DetuneCents) * 0.01
+                                + static_cast<double>(activePreset.osc2SemitoneOffset);
     const float chokeCoeff = static_cast<float>(std::exp(-invSr / 0.0012));
 
     const double driftSample = 0.62 * std::sin(kTwoPi * v.driftPhaseA)
@@ -4142,6 +5094,8 @@ void ApolloAnalogSynth::processBlock(juce::AudioBuffer<float>& buffer,
 
 void ApolloAnalogSynth::renderSubBlock(float* destL, float* destR, int numSamples) noexcept
 {
+    syncDeepParamsOnAudioThread(false);
+
     std::fill_n(destL, numSamples, 0.0f);
     std::fill_n(destR, numSamples, 0.0f);
 
@@ -4243,9 +5197,11 @@ void ApolloAnalogSynth::renderSubBlock(float* destL, float* destR, int numSample
     const float spaceDelta = macroSpace - defSpace;
 
     // Keep chorus stable at preset calibration (only gently widening above default) so Space never comb-dips dry tails
+    const float maxChorusMix = ((activeDeepParamMask & (1ull << static_cast<uint64_t>(SynthDeepParamId::ChorusMix))) != 0ull)
+        ? 1.0f : 0.55f;
     const float effChorusMix = (activePreset.engineType == SynthEngineType::PhysicalDrumKit)
         ? 0.0f
-        : juce::jlimit(0.0f, 0.55f, activePreset.chorusMix + std::max(0.0f, spaceDelta) * 0.22f);
+        : juce::jlimit(0.0f, maxChorusMix, activePreset.chorusMix + std::max(0.0f, spaceDelta) * 0.22f);
     if (std::abs(effChorusMix - lastAppliedChorusMix) > 0.002f)
     {
         chorusL.setMix(effChorusMix);

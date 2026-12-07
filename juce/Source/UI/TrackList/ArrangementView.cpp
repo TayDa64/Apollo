@@ -457,7 +457,7 @@ void applyPlayableRangeForTrack(PianoRollComponent& roll,
 
     if (state != nullptr && trackIndex >= 0)
     {
-        auto trackNode = const_cast<Project::ProjectState*>(state)->getTrackNode(trackIndex);
+        auto trackNode = state->findTrackNode(trackIndex);
         if (trackNode.isValid())
         {
             if (trackNode.hasProperty(Project::IDs::midiChannel)

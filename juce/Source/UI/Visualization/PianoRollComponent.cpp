@@ -897,10 +897,16 @@ void PianoRollComponent::updateTrackList()
     auto mixerNode = projectState ? projectState->getMixerNode() : juce::ValueTree();
 
     juce::StringArray newLabels;
+    juce::Array<bool> isAudioFlags;
     newLabels.ensureStorageAllocated(numTracks);
+    isAudioFlags.ensureStorageAllocated(numTracks);
+
     for (int i = 0; i < numTracks; ++i)
     {
         juce::String name = "Track " + juce::String(i + 1);
+        bool isAudio = false;
+        bool isNeuralStem = false;
+
         if (mixerNode.isValid())
         {
             for (const auto& child : mixerNode)
@@ -910,11 +916,44 @@ void PianoRollComponent::updateTrackList()
                     juce::String trackName = child.getProperty(Project::IDs::name);
                     if (trackName.isNotEmpty())
                         name = juce::String(i + 1) + ". " + trackName;
+
+                    isAudio = Project::ProjectState::isAudioTrack(child);
+                    if (isAudio)
+                    {
+                        const auto lowerName = trackName.toLowerCase();
+                        if (lowerName.contains("stem") || lowerName.contains("neural"))
+                        {
+                            isNeuralStem = true;
+                        }
+                        else
+                        {
+                            auto clipsNode = child.getChildWithName(Project::IDs::AUDIO_CLIPS);
+                            if (clipsNode.isValid())
+                            {
+                                for (const auto& clipChild : clipsNode)
+                                {
+                                    if (!clipChild.hasType(Project::IDs::AUDIO_CLIP))
+                                        continue;
+                                    const auto clipPath = clipChild.getProperty(Project::IDs::path).toString().toLowerCase();
+                                    if (clipPath.contains("neural_stem_"))
+                                    {
+                                        isNeuralStem = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     break;
                 }
             }
         }
+
+        if (isAudio)
+            name = (isNeuralStem ? "[STEM] " : "[AUD] ") + name;
+
         newLabels.add(name);
+        isAudioFlags.add(isAudio);
     }
 
     // Clamp active track if track count shrank
@@ -922,15 +961,39 @@ void PianoRollComponent::updateTrackList()
         soloedTrack = 0;
 
     const bool needsRebuild = (newLabels != lastTrackSelectorLabels)
-                           || (trackSelector.getNumItems() != numTracks + 1);
+                           || (trackSelector.indexOfItemId(1) < 0);
     if (needsRebuild)
     {
         lastTrackSelectorLabels = newLabels;
         trackSelector.clear(juce::dontSendNotification);
 
-        // Industry-standard workflow: single tracks first, explicit All Tracks overlay at bottom
+        // Group MIDI tracks first, then Audio / Stems section, preserving exact IDs (trackIdx + 2)
+        int midiAdded = 0;
+        int audioCount = 0;
         for (int i = 0; i < numTracks; ++i)
-            trackSelector.addItem(newLabels[i], i + 2);
+        {
+            if (isAudioFlags[i])
+            {
+                ++audioCount;
+            }
+            else
+            {
+                trackSelector.addItem(newLabels[i], i + 2);
+                ++midiAdded;
+            }
+        }
+
+        if (audioCount > 0)
+        {
+            if (midiAdded > 0)
+                trackSelector.addSeparator();
+            trackSelector.addSectionHeading("Audio / Stems");
+            for (int i = 0; i < numTracks; ++i)
+            {
+                if (isAudioFlags[i])
+                    trackSelector.addItem(newLabels[i], i + 2);
+            }
+        }
 
         if (numTracks > 0)
             trackSelector.addSeparator();
@@ -946,9 +1009,23 @@ void PianoRollComponent::updateTrackList()
     updateToolbarButtonStyles();
 }
 
+juce::String PianoRollComponent::getTrackSelectorLabelForTrack(int trackIndex) const
+{
+    const int targetId = (trackIndex < 0) ? 1 : (trackIndex + 2);
+    const int idx = trackSelector.indexOfItemId(targetId);
+    return (idx >= 0) ? trackSelector.getItemText(idx) : juce::String();
+}
+
 //==============================================================================
 void PianoRollComponent::paint(juce::Graphics& g)
 {
+    if (!embeddedMode && audioInspectorOverlayMode)
+    {
+        g.fillAll(AppColours::background);
+        drawStandaloneToolbar(g);
+        return;
+    }
+
     drawBackground(g);
     drawGridLines(g);
     drawLoopRegion(g);  // Draw loop region behind notes
@@ -986,7 +1063,9 @@ void PianoRollComponent::drawStandaloneToolbar(juce::Graphics& g)
     // Active track color swatch on far left
     const int swatchX = 8;
     const int swatchY = (toolbarHeight - 10) / 2;
-    const auto activeCol = (soloedTrack >= 0) ? getTrackColour(soloedTrack) : AppColours::primary;
+    const auto activeCol = audioInspectorOverlayMode
+        ? AppColours::mpcAccent
+        : ((soloedTrack >= 0) ? getTrackColour(soloedTrack) : AppColours::primary);
     g.setColour(activeCol);
     g.fillRoundedRectangle((float)swatchX, (float)swatchY, 10.0f, 10.0f, 3.0f);
     g.setColour(activeCol.brighter(0.35f));
@@ -1001,16 +1080,18 @@ void PianoRollComponent::drawStandaloneToolbar(juce::Graphics& g)
     }
 
     // Compact mode status on the right side of the toolbar (if space allows)
-    const int rightOfButtons = padDeckToggleButton.getRight() + 12;
+    const int rightOfButtons = (audioInspectorOverlayMode ? trackSelector.getRight() : padDeckToggleButton.getRight()) + 12;
     if (getWidth() - rightOfButtons > 110)
     {
         juce::String modeHint;
-        if (soloedTrack < 0)
+        if (audioInspectorOverlayMode)
+            modeHint = "Audio / Stem Inspector";
+        else if (soloedTrack < 0)
             modeHint = "Overlay: All Tracks";
         else if (showGhostNotes)
-            modeHint = drumMode ? "Drum Focus · Ghost ON" : "Track Focus · Ghost ON";
+            modeHint = drumMode ? "Drum Focus - Ghost ON" : "Track Focus - Ghost ON";
         else
-            modeHint = drumMode ? "Drum Focus · Solo" : "Track Focus · Solo";
+            modeHint = drumMode ? "Drum Focus - Solo" : "Track Focus - Solo";
 
         g.setColour(AppColours::textSecondary.withAlpha(0.75f));
         g.setFont(10.5f);
@@ -1914,12 +1995,33 @@ void PianoRollComponent::setEmbeddedMode(bool embedded)
     const bool changed = (embeddedMode != embedded);
     embeddedMode = embedded;
     trackSelector.setVisible(!embedded);
-    ghostNotesButton.setVisible(!embedded);
-    padDeckToggleButton.setVisible(!embedded);
+    ghostNotesButton.setVisible(!embedded && !audioInspectorOverlayMode);
+    padDeckToggleButton.setVisible(!embedded && !audioInspectorOverlayMode);
     if (changed && projectState != nullptr)
         syncNotesFromState();
     else
         repaint();
+}
+
+void PianoRollComponent::setAudioInspectorOverlayMode(bool active)
+{
+    if (audioInspectorOverlayMode == active)
+        return;
+
+    audioInspectorOverlayMode = active;
+    if (!embeddedMode)
+    {
+        trackSelector.setVisible(true);
+        ghostNotesButton.setVisible(!active);
+        padDeckToggleButton.setVisible(!active);
+    }
+    if (active)
+    {
+        selectedNotes.clear();
+        hoveredNote = nullptr;
+    }
+    resized();
+    repaint();
 }
 
 void PianoRollComponent::resized() 
@@ -1966,7 +2068,7 @@ void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
 
     const int toolbarHeight = getEffectiveToolbarHeight();
     const int topOffset = getEffectiveTopOffset();
-    if (!embeddedMode && event.y < toolbarHeight)
+    if (!embeddedMode && (event.y < toolbarHeight || audioInspectorOverlayMode))
         return;
     
     if (event.mods.isLeftButtonDown())
@@ -2334,7 +2436,7 @@ void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& event)
 
     const int toolbarHeight = getEffectiveToolbarHeight();
     const int topOffset = getEffectiveTopOffset();
-    if (!embeddedMode && event.y < toolbarHeight)
+    if (!embeddedMode && (event.y < toolbarHeight || audioInspectorOverlayMode))
         return;
 
     // Standalone timeline ruler: double-click activates/moves playhead (never adds a note)
@@ -2599,6 +2701,11 @@ void PianoRollComponent::valueTreePropertyChanged(juce::ValueTree& tree, const j
 {
     if (tree.hasType(Project::IDs::NOTE))
         syncNotesFromState();
+    else if (tree.hasType(Project::IDs::TRACK)
+             && (property == Project::IDs::name || property == Project::IDs::trackType))
+        updateTrackList();
+    else if (tree.hasType(Project::IDs::AUDIO_CLIP) && property == Project::IDs::path)
+        updateTrackList();
 }
 
 void PianoRollComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::ValueTree& child)
@@ -2606,11 +2713,16 @@ void PianoRollComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::Valu
     juce::ignoreUnused(parent);
     if (child.hasType(Project::IDs::NOTE) || child.hasType(Project::IDs::NOTES))
         syncNotesFromState();
+    else if (child.hasType(Project::IDs::TRACK) || child.hasType(Project::IDs::AUDIO_CLIP))
+        syncNotesFromState();
 }
 
 void PianoRollComponent::valueTreeChildRemoved(juce::ValueTree& parent, juce::ValueTree& child, int index)
 {
+    juce::ignoreUnused(parent, index);
     if (child.hasType(Project::IDs::NOTE))
+        syncNotesFromState();
+    else if (child.hasType(Project::IDs::TRACK) || child.hasType(Project::IDs::AUDIO_CLIP))
         syncNotesFromState();
 }
 

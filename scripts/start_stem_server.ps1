@@ -9,15 +9,18 @@
 
 .EXAMPLE
     .\scripts\start_stem_server.ps1
-    .\scripts\start_stem_server.ps1 -Port 8790 -IsolateStem off
+    .\scripts\start_stem_server.ps1 -Port 8790 -IsolateStem off -IdleOffloadSeconds 900
 #>
 [CmdletBinding()]
 param(
     [string]$HostAddr = "127.0.0.1",
     [int]$Port = 8790,
-    [string]$Dtype = "bfloat16",
+    [ValidateSet("auto", "bfloat16", "float16", "float32")]
+    [string]$Dtype = "auto",
     [ValidateSet("auto", "demucs", "off")]
     [string]$IsolateStem = "auto",
+    [int]$IdleOffloadSeconds = 420,
+    [string]$TargetLufs = "auto",
     [switch]$NoCpuOffload,
     [string]$VenvPython = (Join-Path $env:USERPROFILE ".apollo\venv-stem-gpu\Scripts\python.exe"),
     [string]$CheckpointDir = (Join-Path $env:USERPROFILE ".apollo\models\ace-step-v1")
@@ -43,7 +46,9 @@ $ArgsList = @(
     "--host", $HostAddr,
     "--port", "$Port",
     "--dtype", $Dtype,
-    "--isolate-stem", $IsolateStem
+    "--isolate-stem", $IsolateStem,
+    "--idle-offload-seconds", "$IdleOffloadSeconds",
+    "--target-lufs", $TargetLufs
 )
 
 if (Test-Path -LiteralPath $CheckpointDir) {
@@ -55,8 +60,9 @@ if (-not $NoCpuOffload) {
 }
 
 Write-Host "Starting Apollo ACE-Step Neural Stem Server on http://${HostAddr}:${Port} ..." -ForegroundColor Cyan
-Write-Host "  Python:      $VenvPython" -ForegroundColor DarkGray
-Write-Host "  Checkpoints: $CheckpointDir" -ForegroundColor DarkGray
-Write-Host "  Dtype:       $Dtype | CPU Offload: $(-not $NoCpuOffload) | Isolate: $IsolateStem" -ForegroundColor DarkGray
+Write-Host "  Python:       $VenvPython" -ForegroundColor DarkGray
+Write-Host "  Checkpoints:  $CheckpointDir" -ForegroundColor DarkGray
+Write-Host "  Dtype:        $Dtype | CPU Offload: $(-not $NoCpuOffload) | Isolate: $IsolateStem" -ForegroundColor DarkGray
+Write-Host "  Idle Offload: ${IdleOffloadSeconds}s | Target LUFS: $TargetLufs" -ForegroundColor DarkGray
 
 & $VenvPython @ArgsList

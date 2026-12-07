@@ -220,6 +220,7 @@ class MusicGenJSONRPCServer:
         instrument_catalog: Optional[Any] = None,
         neural_stem_provider: Optional[Any] = None,
         stem_config_path: Optional[Any] = None,
+        stem_server_manager: Optional[Any] = None,
     ) -> None:
         self.config = config or ServerConfig()
         self.host = host
@@ -276,10 +277,18 @@ class MusicGenJSONRPCServer:
         self._instrument_catalog: Any = instrument_catalog
         self._catalog_lock = threading.Lock()
 
-        # Neural stem provider override & optional config path (Slice 12 — neural_stem_v1)
+        # Neural stem provider override & optional config path (Slice 12/16A — neural_stem_v1)
         self._neural_stem_provider: Any = neural_stem_provider
         self._stem_config_path: Any = stem_config_path
         self._stem_lock = threading.Lock()
+        if stem_server_manager is not None:
+            self._stem_server_manager: Any = stem_server_manager
+        else:
+            from ..synthesizers.stem_server_manager import LocalStemServerManager
+
+            self._stem_server_manager = LocalStemServerManager(
+                config_path=self._stem_config_path,
+            )
 
         # Method dispatch table
         self._methods: Dict[str, Callable[..., Any]] = {
@@ -314,6 +323,11 @@ class MusicGenJSONRPCServer:
             "stems/probe": self._handle_stems_probe,
             "stems/configure": self._handle_stems_configure,
             "stems/generate": self._handle_stems_generate,
+            "stems/server_status": self._handle_stems_server_status,
+            "stems/start_local": self._handle_stems_start_local,
+            "stems/stop_local": self._handle_stems_stop_local,
+            "stems/offload_vram": self._handle_stems_offload_vram,
+            "stems/set_idle_policy": self._handle_stems_set_idle_policy,
         }
 
         # Slice 5A/5B/6/7 additive JSON-RPC methods forwarded to AgentBridgeRegistry.handle_jsonrpc
@@ -411,7 +425,13 @@ class MusicGenJSONRPCServer:
         )
 
     def stop(self) -> None:
-        """Gracefully stop the server and the worker."""
+        """Gracefully stop the server, worker, and any Apollo-managed local GPU stem server."""
+        try:
+            if self._stem_server_manager is not None:
+                self._stem_server_manager.shutdown_if_managed()
+        except Exception:
+            pass
+
         if not self._running.is_set():
             return
         self._running.clear()
@@ -1989,6 +2009,24 @@ class MusicGenJSONRPCServer:
                         stem_req = NeuralStemRequestV1.model_validate(updated_payload)
 
             provider = self._get_neural_stem_provider()
+            provider_cfg = getattr(provider, "config", None)
+            if (
+                provider_cfg is not None
+                and getattr(provider_cfg, "backend", "") == "local_gpu_http"
+                and self._stem_server_manager is not None
+            ):
+                srv_status = self._stem_server_manager.get_status(config=provider_cfg)
+                if (
+                    srv_status.get("is_loopback")
+                    and not srv_status.get("available")
+                    and srv_status.get("local_install_detected")
+                ):
+                    self._stem_server_manager.ensure_started(
+                        preload=True,
+                        wait_for_http_seconds=15.0,
+                        wait_for_ready_seconds=90.0,
+                        config=provider_cfg,
+                    )
             resp = provider.generate_stem(stem_req, output_dir=out_dir)
         finally:
             if temp_cond_path is not None:
@@ -2005,6 +2043,75 @@ class MusicGenJSONRPCServer:
         )
         is_ok = (getattr(resp, "status", None) or resp_dict.get("status")) == "ok"
         return {"ok": bool(is_ok), **resp_dict}
+
+    # -- Local GPU Stem Server Lifecycle handlers (Slice 16A) -------------
+
+    def _handle_stems_server_status(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Return non-blocking status of the local GPU ACE-Step stem server."""
+        _ = params
+        return dict(self._stem_server_manager.get_status())
+
+    def _handle_stems_start_local(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Idempotently start the local loopback ACE-Step GPU server."""
+        preload = self._parse_bool(params.get("preload"), True)
+        raw_http_wait = params.get("wait_for_http_seconds", 15.0)
+        raw_ready_wait = params.get("wait_for_ready_seconds", 0.0)
+        try:
+            wait_http = max(0.0, float(raw_http_wait)) if not isinstance(raw_http_wait, bool) else 15.0
+            wait_ready = max(0.0, float(raw_ready_wait)) if not isinstance(raw_ready_wait, bool) else 0.0
+        except (TypeError, ValueError) as exc:
+            raise TypeError(f"Invalid wait timeout parameter: {exc}") from exc
+        return dict(
+            self._stem_server_manager.ensure_started(
+                preload=preload,
+                wait_for_http_seconds=wait_http,
+                wait_for_ready_seconds=wait_ready,
+            )
+        )
+
+    def _handle_stems_stop_local(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Stop the local GPU stem server (refuses external servers unless force=True)."""
+        force = self._parse_bool(params.get("force"), False)
+        return dict(self._stem_server_manager.stop_local(force=force))
+
+    def _handle_stems_offload_vram(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Request immediate GPU VRAM offload while keeping the HTTP server alive."""
+        _ = params
+        return dict(self._stem_server_manager.offload_vram())
+
+    def _handle_stems_set_idle_policy(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Update idle VRAM offload timeout and/or extend the active idle countdown live."""
+        raw_idle = params.get("idle_offload_seconds")
+        raw_extend = params.get("extend_seconds")
+
+        idle_val: Optional[int] = None
+        if raw_idle is not None:
+            if isinstance(raw_idle, bool):
+                raise TypeError("idle_offload_seconds must be an integer >= 0")
+            try:
+                idle_val = int(raw_idle)
+            except (TypeError, ValueError) as exc:
+                raise TypeError(f"Invalid idle_offload_seconds: {raw_idle!r}") from exc
+            if idle_val < 0:
+                raise TypeError("idle_offload_seconds must be >= 0")
+
+        extend_val: Optional[int] = None
+        if raw_extend is not None:
+            if isinstance(raw_extend, bool):
+                raise TypeError("extend_seconds must be an integer >= 0")
+            try:
+                extend_val = int(raw_extend)
+            except (TypeError, ValueError) as exc:
+                raise TypeError(f"Invalid extend_seconds: {raw_extend!r}") from exc
+            if extend_val < 0:
+                raise TypeError("extend_seconds must be >= 0")
+
+        return dict(
+            self._stem_server_manager.set_idle_policy(
+                idle_offload_seconds=idle_val,
+                extend_seconds=extend_val,
+            )
+        )
 
     # ------------------------------------------------------------------
     # Internal helpers

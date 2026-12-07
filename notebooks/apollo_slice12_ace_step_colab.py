@@ -1,75 +1,47 @@
 #!/usr/bin/env python3
-"""Apollo Slice 12 — Apache-2.0 ACE-Step Neural Stem Server (Colab Pro / Local NVIDIA GPU).
+"""Apollo Slice 12/16A — Apache-2.0 ACE-Step Neural Stem Server (Colab Pro / Local NVIDIA GPU).
 
 Exposes an HTTP server speaking Apollo's frozen ``neural_stem_v1`` contract:
-  - ``GET  /health``             -> truthful device, model, license & readiness probe
-  - ``POST /v1/stems/generate``  -> bar-aligned, BPM-locked audio stem generation
+  - ``GET  /``                      -> friendly offline studio status page (HTML or JSON)
+  - ``GET  /favicon.ico``           -> 204 No Content
+  - ``GET  /health``                -> truthful device, model, license & readiness probe
+  - ``POST /v1/stems/generate``     -> bar-aligned, BPM-locked audio stem generation
+  - ``POST /v1/internal/warmup``    -> loopback control: background weight load
+  - ``POST /v1/internal/offload``   -> loopback control: immediate VRAM release
+  - ``POST /v1/internal/idle_policy`` -> loopback control: extend/configure idle offload
+  - ``POST /v1/internal/shutdown``  -> loopback control: graceful server exit
 
 Commercial-safe weights:
   - ACE-Step v1 (``ACE-Step/ACE-Step-v1-3.5B``) is released under **Apache-2.0**.
-
----------------------------------------------------------------------------
-Quickstart 1 — Local NVIDIA GPU (8 GB+ VRAM recommended)
----------------------------------------------------------------------------
-    pip install fastapi uvicorn pydantic soundfile
-    pip install git+https://github.com/ace-step/ACE-Step.git
-    python notebooks/apollo_slice12_ace_step_colab.py --host 127.0.0.1 --port 8790
-
-Then in Apollo Desktop -> Setup -> Neural Stems:
-    Backend:      Local GPU (ACE-Step)
-    Endpoint URL: http://127.0.0.1:8790
-    Model ID:     ace-step-v1
-
----------------------------------------------------------------------------
-Quickstart 2 — Google Colab Pro GPU (T4 / L4 / A100) + Tunnel
----------------------------------------------------------------------------
-In a Colab GPU runtime cell:
-
-    !pip -q install fastapi uvicorn pydantic soundfile pyngrok
-    !pip -q install git+https://github.com/ace-step/ACE-Step.git
-
-Option A (cloudflared — no account required):
-    !wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O /usr/local/bin/cloudflared
-    !chmod +x /usr/local/bin/cloudflared
-    # Run server in background, then expose port 8790:
-    !python apollo_slice12_ace_step_colab.py --host 0.0.0.0 --port 8790 --api-key "my-secret-token" &
-    !cloudflared tunnel --url http://127.0.0.1:8790
-
-Option B (ngrok):
-    from pyngrok import ngrok
-    ngrok.set_auth_token("YOUR_NGROK_TOKEN")
-    public_url = ngrok.connect(8790).public_url
-    print("Paste into Apollo Setup -> Neural Stems -> Endpoint URL:", public_url)
-
-Then in Apollo Desktop -> Setup -> Neural Stems:
-    Backend:      Colab Tunnel (ACE-Step)
-    Endpoint URL: https://<your-tunnel-url>
-    API Key:      my-secret-token   (optional, matches --api-key)
-    Model ID:     ace-step-v1
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import gc
 import hashlib
+import html
 import inspect
 import io
+import json
 import math
 import os
 import secrets
 import struct
 import tempfile
+import threading
 import time
 import wave
 from pathlib import Path
-from typing import Any, Dict, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, Literal, Optional, Tuple
 
 
 NEURAL_STEM_CONTRACT_VERSION = "neural_stem_v1"
 DEFAULT_MODEL_ID = "ace-step-v1"
 DEFAULT_CHECKPOINT_REPO = "ACE-Step/ACE-Step-v1-3.5B"
 DEFAULT_LICENSE_ID = "Apache-2.0"
+DEFAULT_IDLE_OFFLOAD_SECONDS = 420  # 7 minutes default; user-extendable live
 
 DEFAULT_NEGATIVE_PROMPT = (
     "drums, drum kit, kick drum, snare, hi-hat, percussion, "
@@ -85,6 +57,28 @@ ROLE_STRENGTH_BANDS: Dict[str, Tuple[float, float]] = {
     "guitar": (0.38, 0.45),
     "brass": (0.38, 0.45),
 }
+
+ROLE_TARGET_LUFS: Dict[str, float] = {
+    "strings": -18.0,
+    "pad": -18.0,
+    "lead": -16.0,
+    "solo": -16.0,
+    "brass": -16.0,
+    "guitar": -16.0,
+    "vocal_texture": -16.0,
+}
+
+# Soft-knee safety ceiling: -2.0 dBFS (~0.7943), strictly below neural_stem.py's 0.841 cap.
+CALIBRATION_PEAK_CEILING_DBFS = -2.0
+CALIBRATION_PEAK_CEILING_LINEAR = 10.0 ** (CALIBRATION_PEAK_CEILING_DBFS / 20.0)
+CALIBRATION_SOFT_KNEE_DBFS = -4.0
+CALIBRATION_SOFT_KNEE_LINEAR = 10.0 ** (CALIBRATION_SOFT_KNEE_DBFS / 20.0)
+CALIBRATION_MIN_GAIN_DB = -12.0
+CALIBRATION_MAX_GAIN_DB = 24.0
+CALIBRATION_ABS_GATE_LUFS = -50.0
+CALIBRATION_REL_GATE_DB = -10.0
+CALIBRATION_SILENCE_PEAK_LINEAR = 1e-4
+CALIBRATION_SILENCE_LUFS = -55.0
 
 STEM_ROLE_STYLE_HINTS: Dict[str, str] = {
     "lead": (
@@ -117,6 +111,8 @@ STEM_ROLE_STYLE_HINTS: Dict[str, str] = {
     ),
 }
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+
 
 def map_conditioning_strength(role: str, conditioning_mix_level: float = 0.7) -> float:
     """Map user ``conditioning_mix_level`` [0..1] into role-calibrated ACE-Step strength [0.18..0.52].
@@ -137,6 +133,59 @@ def map_conditioning_strength(role: str, conditioning_mix_level: float = 0.7) ->
     mix = max(0.0, min(1.0, mix))
     mapped = mid + (mix - 0.7) * 0.35
     return round(max(0.18, min(0.52, mapped)), 4)
+
+
+def _resolve_dtype(dtype: str) -> str:
+    """Resolve ``"auto"`` dtype to ``bfloat16`` (CUDA bf16) -> ``float16`` (CUDA) -> ``float32``."""
+    raw = str(dtype or "auto").strip().lower()
+    if raw in ("bfloat16", "float16", "float32"):
+        return raw
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            bf16_fn = getattr(torch.cuda, "is_bf16_supported", None)
+            if callable(bf16_fn) and bool(bf16_fn()):
+                return "bfloat16"
+            return "float16"
+    except Exception:
+        pass
+    return "float32"
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Cross-platform check whether process ``pid`` is still running."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            process_query_limited = 0x1000
+            still_active = 259
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(process_query_limited, False, int(pid))
+            if not handle:
+                # ERROR_ACCESS_DENIED (5) means process exists but is protected
+                return ctypes.GetLastError() == 5  # type: ignore[attr-defined]
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == still_active
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def _inspect_wav_header(wav_bytes: bytes) -> Tuple[int, int, int, int]:
@@ -188,6 +237,261 @@ def _encode_pcm_float(samples: list[float], sampwidth: int) -> bytes:
     if sampwidth == 1:
         return bytes(max(0, min(255, int(round(s * 127.0)) + 128)) for s in samples)
     raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+
+
+def _resolve_target_lufs(role: str, target_lufs_setting: Any) -> Optional[float]:
+    """Resolve target LUFS from ``"auto"`` | ``"off"`` | numeric value."""
+    if target_lufs_setting is None:
+        return ROLE_TARGET_LUFS.get(str(role or "").strip().lower(), -16.0)
+    if isinstance(target_lufs_setting, bool):
+        return None if not target_lufs_setting else ROLE_TARGET_LUFS.get(str(role or "").strip().lower(), -16.0)
+    text = str(target_lufs_setting).strip().lower()
+    if text in ("off", "none", "false", "disabled"):
+        return None
+    if not text or text == "auto":
+        return ROLE_TARGET_LUFS.get(str(role or "").strip().lower(), -16.0)
+    try:
+        parsed = float(text)
+        if math.isfinite(parsed):
+            return max(-40.0, min(-6.0, parsed))
+    except ValueError:
+        pass
+    return ROLE_TARGET_LUFS.get(str(role or "").strip().lower(), -16.0)
+
+
+def _measure_gated_loudness_stdlib(
+    samples: list[float],
+    *,
+    nchannels: int,
+    sample_rate: int,
+) -> Tuple[float, float]:
+    """Pure-stdlib 400 ms overlapping gated loudness (LUFS-aligned dBFS) and peak linear."""
+    total_samples = len(samples)
+    if total_samples == 0 or nchannels < 1 or sample_rate < 1:
+        return -120.0, 0.0
+    nframes = total_samples // nchannels
+    if nframes <= 0:
+        return -120.0, 0.0
+
+    peak = max(abs(x) for x in samples)
+    if peak < CALIBRATION_SILENCE_PEAK_LINEAR:
+        return -120.0, peak
+
+    # Frame-averaged squared amplitude: mean across channels per frame
+    frame_sq: list[float] = [0.0] * nframes
+    if nchannels == 1:
+        for i in range(nframes):
+            v = samples[i]
+            frame_sq[i] = v * v
+    else:
+        inv_ch = 1.0 / float(nchannels)
+        for i in range(nframes):
+            base = i * nchannels
+            acc = 0.0
+            for ch in range(nchannels):
+                v = samples[base + ch]
+                acc += v * v
+            frame_sq[i] = acc * inv_ch
+
+    block_frames = max(1, int(round(0.400 * sample_rate)))
+    hop_frames = max(1, int(round(0.100 * sample_rate)))
+
+    block_energies: list[float] = []
+    if nframes <= block_frames:
+        block_energies.append(sum(frame_sq) / float(nframes))
+    else:
+        # Prefix sum for O(N) block averages
+        prefix = [0.0] * (nframes + 1)
+        running = 0.0
+        for idx, val in enumerate(frame_sq):
+            running += val
+            prefix[idx + 1] = running
+        pos = 0
+        while pos + block_frames <= nframes:
+            block_energies.append((prefix[pos + block_frames] - prefix[pos]) / float(block_frames))
+            pos += hop_frames
+
+    abs_thresh_lin = 10.0 ** (CALIBRATION_ABS_GATE_LUFS / 10.0)
+    abs_passing = [e for e in block_energies if e > abs_thresh_lin]
+    if not abs_passing:
+        overall = sum(frame_sq) / float(nframes)
+        overall_db = 10.0 * math.log10(max(overall, 1e-12))
+        return overall_db, peak
+
+    abs_mean = sum(abs_passing) / float(len(abs_passing))
+    abs_db = 10.0 * math.log10(max(abs_mean, 1e-12))
+    rel_thresh_lin = 10.0 ** ((abs_db + CALIBRATION_REL_GATE_DB) / 10.0)
+    rel_passing = [e for e in abs_passing if e > rel_thresh_lin]
+    final_mean = (sum(rel_passing) / float(len(rel_passing))) if rel_passing else abs_mean
+    gated_lufs = 10.0 * math.log10(max(final_mean, 1e-12))
+    return gated_lufs, peak
+
+
+def _calibrate_stem_loudness_pcm(
+    wav_bytes: bytes,
+    role: str,
+    target_lufs_setting: str = "auto",
+) -> bytes:
+    """Calibrate stem WAV loudness in float32 before final PCM conform.
+
+    - 400 ms gated loudness with ``-50 LUFS`` absolute gate and ``-10 dB`` relative gate.
+    - Silence guard: ``peak < 1e-4`` or ``gated_lufs < -55.0`` -> ``0 dB`` (no noise boost).
+    - Role targets: ``strings``/``pad`` -> ``-18.0 LUFS``; others -> ``-16.0 LUFS``.
+    - Gain clamped to ``[-12.0, +24.0] dB`` with smooth monotonic ``tanh`` soft-knee
+      above ``-4.0 dBFS`` asymptotic to ``-2.0 dBFS`` (``0.7943``, strictly ``< 0.841``).
+    - Lazy ``numpy`` fast-path with pure-stdlib fallback (zero top-level heavy imports).
+    """
+    target_lufs = _resolve_target_lufs(role, target_lufs_setting)
+    if target_lufs is None:
+        return wav_bytes
+
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as reader:
+            nchannels = reader.getnchannels()
+            sampwidth = reader.getsampwidth()
+            sample_rate = reader.getframerate()
+            nframes = reader.getnframes()
+            raw_frames = reader.readframes(nframes)
+    except (wave.Error, EOFError, OSError):
+        return wav_bytes
+
+    frame_size = nchannels * sampwidth
+    actual_frames = len(raw_frames) // frame_size if frame_size > 0 else 0
+    if actual_frames <= 0 or sample_rate < 1:
+        return wav_bytes
+    raw_frames = raw_frames[: actual_frames * frame_size]
+
+    knee = CALIBRATION_SOFT_KNEE_LINEAR
+    ceiling = CALIBRATION_PEAK_CEILING_LINEAR
+    headroom_span = max(1e-6, ceiling - knee)
+
+    # Fast vectorized numpy path when installed
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+
+        if sampwidth == 2:
+            arr = np.frombuffer(raw_frames, dtype="<i2").astype(np.float32) / 32768.0
+        elif sampwidth == 4:
+            arr = np.frombuffer(raw_frames, dtype="<i4").astype(np.float32) / 2147483648.0
+        else:
+            arr = np.asarray(
+                _decode_pcm_float(raw_frames, sampwidth, actual_frames * nchannels),
+                dtype=np.float32,
+            )
+
+        mat = arr.reshape(actual_frames, nchannels)
+        peak = float(np.max(np.abs(mat)))
+        if not math.isfinite(peak) or peak < CALIBRATION_SILENCE_PEAK_LINEAR:
+            return wav_bytes
+
+        frame_sq = np.mean(mat * mat, axis=1, dtype=np.float64)
+        block_frames = max(1, int(round(0.400 * sample_rate)))
+        hop_frames = max(1, int(round(0.100 * sample_rate)))
+
+        if actual_frames <= block_frames:
+            block_energies = np.array([float(np.mean(frame_sq))], dtype=np.float64)
+        else:
+            csum = np.empty(actual_frames + 1, dtype=np.float64)
+            csum[0] = 0.0
+            np.cumsum(frame_sq, out=csum[1:])
+            starts = np.arange(0, actual_frames - block_frames + 1, hop_frames, dtype=np.int64)
+            block_energies = (csum[starts + block_frames] - csum[starts]) / float(block_frames)
+
+        abs_thresh_lin = 10.0 ** (CALIBRATION_ABS_GATE_LUFS / 10.0)
+        abs_passing = block_energies[block_energies > abs_thresh_lin]
+        if abs_passing.size == 0:
+            overall_db = 10.0 * math.log10(max(float(np.mean(frame_sq)), 1e-12))
+            if overall_db < CALIBRATION_SILENCE_LUFS:
+                return wav_bytes
+            gated_lufs = overall_db
+        else:
+            abs_mean = float(np.mean(abs_passing))
+            abs_db = 10.0 * math.log10(max(abs_mean, 1e-12))
+            rel_thresh_lin = 10.0 ** ((abs_db + CALIBRATION_REL_GATE_DB) / 10.0)
+            rel_passing = abs_passing[abs_passing > rel_thresh_lin]
+            final_mean = float(np.mean(rel_passing)) if rel_passing.size > 0 else abs_mean
+            gated_lufs = 10.0 * math.log10(max(final_mean, 1e-12))
+
+        if not math.isfinite(gated_lufs) or gated_lufs < CALIBRATION_SILENCE_LUFS:
+            return wav_bytes
+
+        gain_db = max(CALIBRATION_MIN_GAIN_DB, min(CALIBRATION_MAX_GAIN_DB, target_lufs - gated_lufs))
+        peak_db = 20.0 * math.log10(max(peak, 1e-12))
+        peak_headroom_to_ceiling = CALIBRATION_PEAK_CEILING_DBFS - peak_db
+        if gain_db > 0.0:
+            gain_db = min(gain_db, peak_headroom_to_ceiling + 4.0)
+
+        gain_lin = float(10.0 ** (gain_db / 20.0))
+        work = mat.astype(np.float64) * gain_lin
+        abs_w = np.abs(work)
+        over_mask = abs_w > knee
+        if np.any(over_mask):
+            excess = (abs_w[over_mask] - knee) / headroom_span
+            shaped = knee + headroom_span * np.tanh(excess)
+            work[over_mask] = np.sign(work[over_mask]) * shaped
+
+        # Safety clamp strictly within ceiling
+        np.clip(work, -ceiling, ceiling, out=work)
+        if sampwidth == 2:
+            out_pcm = np.clip(np.rint(work.reshape(-1) * 32767.0), -32767, 32767).astype("<i2").tobytes()
+        elif sampwidth == 4:
+            out_pcm = np.clip(np.rint(work.reshape(-1) * 2147483647.0), -2147483647, 2147483647).astype("<i4").tobytes()
+        else:
+            out_pcm = _encode_pcm_float(work.reshape(-1).tolist(), sampwidth)
+
+        out_buf = io.BytesIO()
+        with wave.open(out_buf, "wb") as writer:
+            writer.setnchannels(nchannels)
+            writer.setsampwidth(sampwidth)
+            writer.setframerate(sample_rate)
+            writer.writeframes(out_pcm)
+        return out_buf.getvalue()
+    except ImportError:
+        pass
+
+    # Pure-stdlib fallback (zero heavy dependencies)
+    samples = _decode_pcm_float(raw_frames, sampwidth, actual_frames * nchannels)
+    gated_lufs, peak = _measure_gated_loudness_stdlib(
+        samples,
+        nchannels=nchannels,
+        sample_rate=sample_rate,
+    )
+    if (
+        not math.isfinite(peak)
+        or peak < CALIBRATION_SILENCE_PEAK_LINEAR
+        or not math.isfinite(gated_lufs)
+        or gated_lufs < CALIBRATION_SILENCE_LUFS
+    ):
+        return wav_bytes
+
+    gain_db = max(CALIBRATION_MIN_GAIN_DB, min(CALIBRATION_MAX_GAIN_DB, target_lufs - gated_lufs))
+    peak_db = 20.0 * math.log10(max(peak, 1e-12))
+    peak_headroom_to_ceiling = CALIBRATION_PEAK_CEILING_DBFS - peak_db
+    if gain_db > 0.0:
+        gain_db = min(gain_db, peak_headroom_to_ceiling + 4.0)
+    gain_lin = 10.0 ** (gain_db / 20.0)
+
+    out_samples: list[float] = []
+    for s in samples:
+        x = s * gain_lin
+        ax = abs(x)
+        if ax > knee:
+            shaped = knee + headroom_span * math.tanh((ax - knee) / headroom_span)
+            x = shaped if x >= 0.0 else -shaped
+        if x > ceiling:
+            x = ceiling
+        elif x < -ceiling:
+            x = -ceiling
+        out_samples.append(x)
+
+    out_pcm = _encode_pcm_float(out_samples, sampwidth)
+    out_buf = io.BytesIO()
+    with wave.open(out_buf, "wb") as writer:
+        writer.setnchannels(nchannels)
+        writer.setsampwidth(sampwidth)
+        writer.setframerate(sample_rate)
+        writer.writeframes(out_pcm)
+    return out_buf.getvalue()
 
 
 def _conform_wav_rate_and_duration(
@@ -335,28 +639,67 @@ def build_ace_step_caption(payload: Dict[str, Any]) -> str:
 
 
 class AceStepRuntime:
-    """Lazy wrapper around Apache-2.0 ``ACEStepPipeline`` with truthful availability reporting."""
+    """Lazy wrapper around Apache-2.0 ``ACEStepPipeline`` with lifecycle telemetry & idle VRAM offload."""
 
     def __init__(
         self,
         *,
         model_id: str = DEFAULT_MODEL_ID,
         checkpoint_dir: str = "",
-        dtype: str = "bfloat16",
+        dtype: str = "auto",
         cpu_offload: bool = False,
         infer_steps: int = 27,
         isolate_stem: str = "auto",
+        idle_offload_seconds: int = DEFAULT_IDLE_OFFLOAD_SECONDS,
+        target_lufs: str = "auto",
     ) -> None:
         self.model_id = model_id or DEFAULT_MODEL_ID
         self.checkpoint_dir = checkpoint_dir
-        self.dtype = dtype
-        self.cpu_offload = cpu_offload
+        self.dtype = _resolve_dtype(dtype)
+        self.cpu_offload = bool(cpu_offload)
         self.infer_steps = max(8, int(infer_steps))
         self.isolate_stem = isolate_stem if isolate_stem in ("auto", "demucs", "off") else "auto"
+        self.target_lufs = str(target_lufs or "auto").strip() or "auto"
         self.license_id = DEFAULT_LICENSE_ID
+
+        self._state_lock = threading.RLock()
+        self._pipeline_lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._warmup_thread: Optional[threading.Thread] = None
+        self._idle_thread: Optional[threading.Thread] = None
+        self._watchdog_thread: Optional[threading.Thread] = None
+
         self._pipeline: Any = None
         self._load_error: str = ""
         self._device: str = self._detect_device()
+
+        now_mono = time.monotonic()
+        self.state: str = "idle_cold"
+        self.progress: float = 0.0
+        self.stage_detail: str = "Waiting for warmup or first stem request."
+        self.vram_allocated_mb: float = 0.0
+        self.active_requests: int = 0
+        self.last_activity_ts: float = now_mono
+        self.started_at: float = time.time()
+        self.idle_offload_seconds: int = max(0, int(idle_offload_seconds))
+        self._idle_deadline_ts: float = (
+            now_mono + float(self.idle_offload_seconds) if self.idle_offload_seconds > 0 else 0.0
+        )
+        self.requests_served: int = 0
+
+    def _emit_stage(self, state: str, progress: float, detail: str) -> None:
+        with self._state_lock:
+            self.state = state
+            self.progress = round(max(0.0, min(1.0, float(progress))), 3)
+            self.stage_detail = detail
+        try:
+            marker = json.dumps(
+                {"state": state, "progress": self.progress, "detail": detail},
+                ensure_ascii=True,
+            )
+            print(f"[APOLLO_STEM_STAGE] {marker}", flush=True)
+        except Exception:
+            pass
 
     def _detect_device(self) -> str:
         try:
@@ -371,6 +714,16 @@ class AceStepRuntime:
         except Exception:
             return "unavailable"
 
+    def _query_vram_mb(self) -> float:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                return round(float(torch.cuda.memory_allocated(0)) / (1024.0 * 1024.0), 1)
+        except Exception:
+            pass
+        return 0.0
+
     def _check_packages(self) -> Optional[str]:
         import importlib.util
 
@@ -383,88 +736,321 @@ class AceStepRuntime:
             )
         return None
 
+    def _has_demucs(self) -> bool:
+        try:
+            import importlib.util
+
+            return importlib.util.find_spec("demucs") is not None
+        except Exception:
+            return False
+
+    def _refresh_idle_deadline_locked(self, now_mono: Optional[float] = None) -> None:
+        now = time.monotonic() if now_mono is None else now_mono
+        self.last_activity_ts = now
+        if self.idle_offload_seconds > 0:
+            next_deadline = now + float(self.idle_offload_seconds)
+            if next_deadline > self._idle_deadline_ts:
+                self._idle_deadline_ts = next_deadline
+        else:
+            self._idle_deadline_ts = 0.0
+
+    def set_idle_policy(
+        self,
+        *,
+        idle_offload_seconds: Optional[int] = None,
+        extend_seconds: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Update idle VRAM offload timeout and/or extend the active idle countdown live."""
+        now = time.monotonic()
+        with self._state_lock:
+            if idle_offload_seconds is not None:
+                val = max(0, int(idle_offload_seconds))
+                self.idle_offload_seconds = val
+                self._idle_deadline_ts = (now + float(val)) if val > 0 else 0.0
+            if extend_seconds is not None:
+                ext = int(extend_seconds)
+                if ext > 0 and self.idle_offload_seconds > 0:
+                    base = max(now, self._idle_deadline_ts)
+                    self._idle_deadline_ts = base + float(ext)
+            return self.health_dict()
+
     def load(self) -> None:
         """Load the ACE-Step pipeline into GPU/CPU memory."""
-        missing = self._check_packages()
-        if missing:
-            self._load_error = missing
-            return
-        try:
-            # torchaudio >= 2.10 defaults load/save to torchcodec; wrap with a
-            # zero-dependency soundfile fallback when torchcodec is absent.
+        with self._pipeline_lock:
+            if self._pipeline is not None:
+                with self._state_lock:
+                    self.state = "ready"
+                    self.progress = 1.0
+                    self.stage_detail = "ACE-Step pipeline loaded and ready."
+                    self.vram_allocated_mb = self._query_vram_mb()
+                    self._refresh_idle_deadline_locked()
+                return
+
+            self._emit_stage("loading_weights", 0.15, "Verifying PyTorch & CUDA runtime...")
+            missing = self._check_packages()
+            if missing:
+                with self._state_lock:
+                    self._load_error = missing
+                    self.state = "error"
+                    self.progress = 0.0
+                    self.stage_detail = missing
+                return
             try:
-                import importlib.util as _imp_util
+                # torchaudio >= 2.10 defaults load/save to torchcodec; wrap with a
+                # zero-dependency soundfile fallback when torchcodec is absent.
+                try:
+                    import importlib.util as _imp_util
 
-                if _imp_util.find_spec("torchcodec") is None:
-                    import soundfile as _sf  # type: ignore[import-not-found]
-                    import torch as _torch  # type: ignore[import-not-found]
-                    import torchaudio as _ta  # type: ignore[import-not-found]
+                    if _imp_util.find_spec("torchcodec") is None:
+                        import soundfile as _sf  # type: ignore[import-not-found]
+                        import torch as _torch  # type: ignore[import-not-found]
+                        import torchaudio as _ta  # type: ignore[import-not-found]
 
-                    def _sf_load(uri: Any, *args: Any, **kwargs: Any) -> Any:
-                        data, sr = _sf.read(str(uri), dtype="float32", always_2d=True)
-                        return _torch.from_numpy(data.T.copy()), int(sr)
+                        def _sf_load(uri: Any, *args: Any, **kwargs: Any) -> Any:
+                            data, sr = _sf.read(str(uri), dtype="float32", always_2d=True)
+                            return _torch.from_numpy(data.T.copy()), int(sr)
 
-                    def _sf_save(uri: Any, src: Any, sample_rate: int, *args: Any, **kwargs: Any) -> None:
-                        arr = src.detach().cpu().float().numpy()
-                        if arr.ndim == 2:
-                            arr = arr.T
-                        _sf.write(str(uri), arr, int(sample_rate))
+                        def _sf_save(uri: Any, src: Any, sample_rate: int, *args: Any, **kwargs: Any) -> None:
+                            arr = src.detach().cpu().float().numpy()
+                            if arr.ndim == 2:
+                                arr = arr.T
+                            _sf.write(str(uri), arr, int(sample_rate))
 
-                    _ta.load = _sf_load  # type: ignore[assignment]
-                    _ta.save = _sf_save  # type: ignore[assignment]
-            except Exception:
-                pass
+                        _ta.load = _sf_load  # type: ignore[assignment]
+                        _ta.save = _sf_save  # type: ignore[assignment]
+                except Exception:
+                    pass
 
-            from acestep.pipeline_ace_step import ACEStepPipeline  # type: ignore[import-not-found]
+                self._emit_stage("loading_weights", 0.55, "Loading ACE-Step 3.5B transformer & DCAE weights...")
+                from acestep.pipeline_ace_step import ACEStepPipeline  # type: ignore[import-not-found]
 
-            self._pipeline = ACEStepPipeline(
-                checkpoint_dir=self.checkpoint_dir or None,
-                dtype=self.dtype,
-                torch_compile=False,
-                cpu_offload=self.cpu_offload,
-            )
-            if hasattr(self._pipeline, "load_checkpoint"):
-                self._pipeline.load_checkpoint(self.checkpoint_dir or None)
-            self._load_error = ""
-        except Exception as exc:
-            self._pipeline = None
-            self._load_error = f"Failed to initialize ACEStepPipeline: {exc}"
+                pipeline = ACEStepPipeline(
+                    checkpoint_dir=self.checkpoint_dir or None,
+                    dtype=self.dtype,
+                    torch_compile=False,
+                    cpu_offload=self.cpu_offload,
+                )
+                self._emit_stage("loading_weights", 0.90, "Finalizing checkpoint & vocoder...")
+                if hasattr(pipeline, "load_checkpoint"):
+                    pipeline.load_checkpoint(self.checkpoint_dir or None)
+
+                with self._state_lock:
+                    self._pipeline = pipeline
+                    self._load_error = ""
+                    self.vram_allocated_mb = self._query_vram_mb()
+                    self._idle_deadline_ts = (
+                        time.monotonic() + float(self.idle_offload_seconds)
+                        if self.idle_offload_seconds > 0
+                        else 0.0
+                    )
+                    self.last_activity_ts = time.monotonic()
+                self._emit_stage("ready", 1.0, "ACE-Step pipeline loaded and ready.")
+            except Exception as exc:
+                with self._state_lock:
+                    self._pipeline = None
+                    self._load_error = f"Failed to initialize ACEStepPipeline: {exc}"
+                    self.state = "error"
+                    self.progress = 0.0
+                    self.stage_detail = self._load_error
+
+    def start_warmup_async(self) -> Dict[str, Any]:
+        """Trigger ``load()`` asynchronously in a daemon thread if not already warm/loading."""
+        with self._state_lock:
+            if self._pipeline is not None:
+                return self.health_dict()
+            if self._warmup_thread is not None and self._warmup_thread.is_alive():
+                return self.health_dict()
+            self.state = "loading_weights"
+            self.progress = 0.1
+            self.stage_detail = "Starting background weight warmup..."
+            t = threading.Thread(target=self.load, name="apollo-acestep-warmup", daemon=True)
+            self._warmup_thread = t
+            t.start()
+            return self.health_dict()
+
+    def offload(self, *, reason: str = "manual", blocking: bool = True) -> bool:
+        """Release pipeline weights and free GPU VRAM while keeping HTTP server alive."""
+        acquired = self._pipeline_lock.acquire(blocking=blocking)
+        if not acquired:
+            return False
+        try:
+            with self._state_lock:
+                if self.active_requests > 0:
+                    return False
+                had_pipeline = self._pipeline is not None
+                self._pipeline = None
+
+            if had_pipeline:
+                gc.collect()
+                try:
+                    import torch  # type: ignore[import-not-found]
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                        ipc_collect = getattr(torch.cuda, "ipc_collect", None)
+                        if callable(ipc_collect):
+                            ipc_collect()
+                except Exception:
+                    pass
+
+            with self._state_lock:
+                self.state = "offloaded"
+                self.progress = 0.0
+                self.vram_allocated_mb = 0.0
+                self._idle_deadline_ts = 0.0
+                self.stage_detail = f"VRAM offloaded ({reason}); weights reload automatically on next request."
+            return True
+        finally:
+            self._pipeline_lock.release()
+
+    def maybe_idle_offload(self) -> bool:
+        """Check idle deadline and offload weights if expired with zero active requests."""
+        now = time.monotonic()
+        with self._state_lock:
+            if self.idle_offload_seconds <= 0:
+                return False
+            if self._pipeline is None or self.active_requests > 0:
+                return False
+            if self._idle_deadline_ts <= 0.0:
+                self._idle_deadline_ts = self.last_activity_ts + float(self.idle_offload_seconds)
+            if now < self._idle_deadline_ts:
+                return False
+        return self.offload(reason="idle_timeout", blocking=False)
+
+    def start_idle_offload_thread(self, poll_interval: float = 15.0) -> threading.Thread:
+        """Start daemon loop that checks idle VRAM offload every ``poll_interval`` seconds."""
+        interval = max(0.05, float(poll_interval))
+
+        def _loop() -> None:
+            while not self._stop_event.wait(interval):
+                try:
+                    self.maybe_idle_offload()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=_loop, name="apollo-acestep-idle-offload", daemon=True)
+        self._idle_thread = thread
+        thread.start()
+        return thread
+
+    def start_parent_watchdog(
+        self,
+        parent_pid: int,
+        on_orphan: Callable[[], None],
+        poll_interval: float = 5.0,
+    ) -> Optional[threading.Thread]:
+        """Watch ``parent_pid`` every ``poll_interval`` seconds; exit cleanly if parent dies."""
+        if int(parent_pid) <= 0:
+            return None
+        interval = max(0.2, float(poll_interval))
+
+        def _watch() -> None:
+            while not self._stop_event.wait(interval):
+                if not _is_pid_alive(int(parent_pid)):
+                    # Wait briefly for any in-flight stem generation to finish cleanly
+                    deadline = time.monotonic() + 60.0
+                    while time.monotonic() < deadline:
+                        with self._state_lock:
+                            if self.active_requests <= 0:
+                                break
+                        time.sleep(0.2)
+                    try:
+                        on_orphan()
+                    except Exception:
+                        pass
+                    return
+
+        thread = threading.Thread(target=_watch, name="apollo-acestep-parent-watchdog", daemon=True)
+        self._watchdog_thread = thread
+        thread.start()
+        return thread
+
+    def stop_background_threads(self) -> None:
+        self._stop_event.set()
+
+    def _compute_idle_remaining_locked(self) -> Optional[float]:
+        if self.idle_offload_seconds <= 0 or self._pipeline is None:
+            return None
+        now = time.monotonic()
+        if self.active_requests > 0:
+            return round(float(self.idle_offload_seconds), 1)
+        if self._idle_deadline_ts <= 0.0:
+            return round(max(0.0, float(self.idle_offload_seconds) - (now - self.last_activity_ts)), 1)
+        return round(max(0.0, self._idle_deadline_ts - now), 1)
+
+    def _base_telemetry_locked(self) -> Dict[str, Any]:
+        warm = self._pipeline is not None
+        effective_state = self.state
+        if warm and effective_state in ("starting", "idle_cold", "offloaded"):
+            effective_state = "ready"
+        vram_mb = self._query_vram_mb() if warm else 0.0
+        self.vram_allocated_mb = vram_mb
+        return {
+            "state": effective_state,
+            "warm": warm,
+            "progress": 1.0 if (warm and effective_state == "ready") else round(self.progress, 3),
+            "stage_detail": self.stage_detail,
+            "vram_mb": vram_mb,
+            "uptime_seconds": round(max(0.0, time.time() - self.started_at), 1),
+            "idle_offload_seconds": int(self.idle_offload_seconds),
+            "idle_remaining_seconds": self._compute_idle_remaining_locked(),
+            "isolate_stem": self.isolate_stem,
+            "dtype": self.dtype,
+            "cpu_offload": bool(self.cpu_offload),
+            "target_lufs": self.target_lufs,
+            "requests_served": int(self.requests_served),
+            "active_requests": int(self.active_requests),
+            "pid": os.getpid(),
+        }
 
     def health_dict(self) -> Dict[str, Any]:
         missing = self._check_packages()
-        if missing:
+        with self._state_lock:
+            telemetry = self._base_telemetry_locked()
+            if missing:
+                telemetry["state"] = "error"
+                telemetry["warm"] = False
+                return {
+                    "schema_version": NEURAL_STEM_CONTRACT_VERSION,
+                    "status": "unavailable",
+                    "available": False,
+                    "model_id": self.model_id,
+                    "license_id": self.license_id,
+                    "device": self._device,
+                    "reason": missing,
+                    **telemetry,
+                }
+            if self._load_error:
+                telemetry["state"] = "error"
+                telemetry["warm"] = False
+                return {
+                    "schema_version": NEURAL_STEM_CONTRACT_VERSION,
+                    "status": "unavailable",
+                    "available": False,
+                    "model_id": self.model_id,
+                    "license_id": self.license_id,
+                    "device": self._device,
+                    "reason": self._load_error,
+                    **telemetry,
+                }
+            if telemetry["state"] == "offloaded":
+                reason = "ACE-Step weights offloaded to free VRAM; will reload automatically on next request."
+            elif telemetry["state"] == "loading_weights":
+                reason = self.stage_detail or "Loading ACE-Step weights onto GPU..."
+            elif telemetry["warm"]:
+                reason = "ACE-Step pipeline loaded and ready."
+            else:
+                reason = "ACE-Step packages verified; pipeline will initialize on first request."
             return {
                 "schema_version": NEURAL_STEM_CONTRACT_VERSION,
-                "status": "unavailable",
-                "available": False,
+                "status": "ok",
+                "available": True,
                 "model_id": self.model_id,
                 "license_id": self.license_id,
                 "device": self._device,
-                "reason": missing,
+                "reason": reason,
+                **telemetry,
             }
-        if self._load_error:
-            return {
-                "schema_version": NEURAL_STEM_CONTRACT_VERSION,
-                "status": "unavailable",
-                "available": False,
-                "model_id": self.model_id,
-                "license_id": self.license_id,
-                "device": self._device,
-                "reason": self._load_error,
-            }
-        return {
-            "schema_version": NEURAL_STEM_CONTRACT_VERSION,
-            "status": "ok",
-            "available": True,
-            "model_id": self.model_id,
-            "license_id": self.license_id,
-            "device": self._device,
-            "reason": (
-                "ACE-Step pipeline loaded and ready."
-                if self._pipeline is not None
-                else "ACE-Step packages verified; pipeline will initialize on first request."
-            ),
-        }
 
     def _pipeline_call_params(self) -> set[str]:
         if self._pipeline is None:
@@ -543,93 +1129,319 @@ class AceStepRuntime:
             return wav_bytes
 
     def generate_wav_bytes(self, payload: Dict[str, Any]) -> bytes:
-        """Run ACE-Step inference and return verified PCM WAV bytes."""
-        if self._pipeline is None:
-            self.load()
-        if self._pipeline is None:
-            raise RuntimeError(self._load_error or "ACE-Step pipeline is not available.")
-
+        """Run ACE-Step inference, calibrate stem loudness, and return verified PCM WAV bytes."""
         role = str(payload.get("role", "lead")).strip().lower()
-        caption = build_ace_step_caption(payload)
-        duration_seconds = float(payload.get("duration_seconds", 16.0))
-        target_sample_rate = int(payload.get("sample_rate", 44100))
-        guidance_scale = float(payload.get("guidance_scale", 7.5))
-        seed_raw = payload.get("seed")
-        if seed_raw is None:
-            digest = hashlib.sha256(f"{caption}:{duration_seconds}".encode("utf-8")).hexdigest()
-            seed = int(digest[:8], 16)
-        else:
-            seed = int(seed_raw)
+        with self._pipeline_lock:
+            with self._state_lock:
+                self.active_requests += 1
+                self.last_activity_ts = time.monotonic()
+            try:
+                if self._pipeline is None:
+                    self.load()
+                if self._pipeline is None:
+                    raise RuntimeError(self._load_error or "ACE-Step pipeline is not available.")
 
-        cond_b64 = payload.get("conditioning_audio_base64")
-        mix_level = float(payload.get("conditioning_mix_level", 0.7))
-        sig_params = self._pipeline_call_params()
+                with self._state_lock:
+                    self.state = "generating"
+                    self.progress = 1.0
+                    self.stage_detail = f"Generating {role} stem..."
 
-        with tempfile.TemporaryDirectory(prefix="apollo_acestep_") as tmp_dir:
-            out_wav = Path(tmp_dir) / "generated_stem.wav"
-            cond_wav_path: Optional[str] = None
-            if isinstance(cond_b64, str) and cond_b64.strip():
-                cond_file = Path(tmp_dir) / "conditioning_bed.wav"
-                cond_file.write_bytes(base64.b64decode(cond_b64))
-                cond_wav_path = str(cond_file)
-
-            kwargs: Dict[str, Any] = {
-                "audio_duration": duration_seconds,
-                "prompt": caption,
-                "lyrics": "[instrumental]",
-                "infer_step": self.infer_steps,
-                "guidance_scale": guidance_scale,
-                "manual_seeds": [seed],
-                "save_path": str(out_wav),
-            }
-            if "negative_prompt" in sig_params:
-                kwargs["negative_prompt"] = DEFAULT_NEGATIVE_PROMPT
-            if "cfg_type" in sig_params:
-                kwargs["cfg_type"] = "apg"
-            if "use_erg_tag" in sig_params:
-                kwargs["use_erg_tag"] = True
-
-            if cond_wav_path is not None:
-                # Audio-to-audio rhythmic & harmonic conditioning against Apollo's bed WAV.
-                strength = map_conditioning_strength(role, mix_level)
-                if "audio2audio_enable" in sig_params:
-                    kwargs["audio2audio_enable"] = True
-                    if "task" in sig_params:
-                        kwargs["task"] = "text2music"
+                caption = build_ace_step_caption(payload)
+                duration_seconds = float(payload.get("duration_seconds", 16.0))
+                target_sample_rate = int(payload.get("sample_rate", 44100))
+                guidance_scale = float(payload.get("guidance_scale", 7.5))
+                seed_raw = payload.get("seed")
+                if seed_raw is None:
+                    digest = hashlib.sha256(f"{caption}:{duration_seconds}".encode("utf-8")).hexdigest()
+                    seed = int(digest[:8], 16)
                 else:
-                    kwargs["task"] = "audio2audio"
-                kwargs["ref_audio_input"] = cond_wav_path
-                kwargs["ref_audio_strength"] = strength
+                    seed = int(seed_raw)
 
-            result = self._pipeline(**kwargs)
+                cond_b64 = payload.get("conditioning_audio_base64")
+                mix_level = float(payload.get("conditioning_mix_level", 0.7))
+                sig_params = self._pipeline_call_params()
 
-            raw_wav: Optional[bytes] = None
-            if out_wav.is_file() and out_wav.stat().st_size >= 44:
-                raw_wav = out_wav.read_bytes()
-            elif isinstance(result, (list, tuple)) and result:
-                candidate = Path(str(result[0]))
-                if candidate.is_file():
-                    raw_wav = candidate.read_bytes()
+                with tempfile.TemporaryDirectory(prefix="apollo_acestep_") as tmp_dir:
+                    out_wav = Path(tmp_dir) / "generated_stem.wav"
+                    cond_wav_path: Optional[str] = None
+                    if isinstance(cond_b64, str) and cond_b64.strip():
+                        cond_file = Path(tmp_dir) / "conditioning_bed.wav"
+                        cond_file.write_bytes(base64.b64decode(cond_b64))
+                        cond_wav_path = str(cond_file)
 
-            if raw_wav is None:
-                raise RuntimeError("ACE-Step pipeline completed without producing a WAV file.")
+                    kwargs: Dict[str, Any] = {
+                        "audio_duration": duration_seconds,
+                        "prompt": caption,
+                        "lyrics": "[instrumental]",
+                        "infer_step": self.infer_steps,
+                        "guidance_scale": guidance_scale,
+                        "manual_seeds": [seed],
+                        "save_path": str(out_wav),
+                    }
+                    if "negative_prompt" in sig_params:
+                        kwargs["negative_prompt"] = DEFAULT_NEGATIVE_PROMPT
+                    if "cfg_type" in sig_params:
+                        kwargs["cfg_type"] = "apg"
+                    if "use_erg_tag" in sig_params:
+                        kwargs["use_erg_tag"] = True
 
-            isolated_wav = self._maybe_isolate_stem(raw_wav, role)
-            conformed_wav, _, _ = _conform_wav_rate_and_duration(
-                isolated_wav,
-                target_sample_rate=target_sample_rate,
-                target_duration_seconds=duration_seconds,
-            )
-            return conformed_wav
+                    if cond_wav_path is not None:
+                        # Audio-to-audio rhythmic & harmonic conditioning against Apollo's bed WAV.
+                        strength = map_conditioning_strength(role, mix_level)
+                        if "audio2audio_enable" in sig_params:
+                            kwargs["audio2audio_enable"] = True
+                            if "task" in sig_params:
+                                kwargs["task"] = "text2music"
+                        else:
+                            kwargs["task"] = "audio2audio"
+                        kwargs["ref_audio_input"] = cond_wav_path
+                        kwargs["ref_audio_strength"] = strength
+
+                    result = self._pipeline(**kwargs)
+
+                    raw_wav: Optional[bytes] = None
+                    if out_wav.is_file() and out_wav.stat().st_size >= 44:
+                        raw_wav = out_wav.read_bytes()
+                    elif isinstance(result, (list, tuple)) and result:
+                        candidate = Path(str(result[0]))
+                        if candidate.is_file():
+                            raw_wav = candidate.read_bytes()
+
+                    if raw_wav is None:
+                        raise RuntimeError("ACE-Step pipeline completed without producing a WAV file.")
+
+                    isolated_wav = self._maybe_isolate_stem(raw_wav, role)
+                    calibrated_wav = _calibrate_stem_loudness_pcm(
+                        isolated_wav,
+                        role,
+                        target_lufs_setting=self.target_lufs,
+                    )
+                    conformed_wav, _, _ = _conform_wav_rate_and_duration(
+                        calibrated_wav,
+                        target_sample_rate=target_sample_rate,
+                        target_duration_seconds=duration_seconds,
+                    )
+                    with self._state_lock:
+                        self.requests_served += 1
+                    return conformed_wav
+            finally:
+                with self._state_lock:
+                    self.active_requests = max(0, self.active_requests - 1)
+                    self._refresh_idle_deadline_locked()
+                    if self._pipeline is not None:
+                        self.state = "ready"
+                        self.progress = 1.0
+                        self.stage_detail = "ACE-Step pipeline loaded and ready."
+                        self.vram_allocated_mb = self._query_vram_mb()
+                    elif self._load_error:
+                        self.state = "error"
+                    else:
+                        self.state = "idle_cold"
+
+
+def _prefers_json(accept_header: Optional[str]) -> bool:
+    if not accept_header:
+        return False
+    low = accept_header.lower()
+    if "application/json" not in low:
+        return False
+    if "text/html" not in low:
+        return True
+    # Compare position as simple tie-breaker when both are listed
+    return low.find("application/json") < low.find("text/html")
+
+
+def _safe_checkpoint_label(checkpoint_dir: str) -> str:
+    raw = str(checkpoint_dir or "").strip()
+    if not raw:
+        return "HuggingFace Cache (ACE-Step-v1-3.5B)"
+    name = Path(raw).name
+    return name or "local-checkpoint"
+
+
+def _render_status_html(
+    health: Dict[str, Any],
+    *,
+    auth_required: bool,
+    checkpoint_label: str,
+    demucs_installed: bool,
+) -> str:
+    state = str(health.get("state") or "idle_cold")
+    available = bool(health.get("available"))
+    warm = bool(health.get("warm"))
+    progress_pct = int(round(float(health.get("progress") or 0.0) * 100.0))
+    vram_mb = float(health.get("vram_mb") or 0.0)
+    uptime_s = float(health.get("uptime_seconds") or 0.0)
+    idle_sec = int(health.get("idle_offload_seconds") or 0)
+    idle_rem = health.get("idle_remaining_seconds")
+
+    if not available:
+        pill_text = "UNAVAILABLE"
+        pill_bg = "#3b1d24"
+        pill_fg = "#ff7b72"
+    elif state == "loading_weights":
+        pill_text = f"LOADING WEIGHTS ({progress_pct}%)"
+        pill_bg = "#2b2416"
+        pill_fg = "#e3b341"
+    elif state == "generating":
+        pill_text = "GENERATING STEM"
+        pill_bg = "#132c33"
+        pill_fg = "#58a6ff"
+    elif state == "offloaded":
+        pill_text = "OFFLOADED - 0 MB VRAM"
+        pill_bg = "#1f2430"
+        pill_fg = "#a5b4fc"
+    elif warm:
+        pill_text = "READY - WARM"
+        pill_bg = "#122c29"
+        pill_fg = "#2ec4b6"
+    else:
+        pill_text = "READY - COLD"
+        pill_bg = "#192531"
+        pill_fg = "#79c0ff"
+
+    auto_refresh = (
+        '<meta http-equiv="refresh" content="3">'
+        if state in ("starting", "loading_weights")
+        else ""
+    )
+    auth_badge = (
+        '<span class="badge badge-warn">Bearer Auth: Enabled on /health &amp; /v1/stems/generate</span>'
+        if auth_required
+        else '<span class="badge">Loopback / Open Auth</span>'
+    )
+    if idle_sec <= 0:
+        idle_text = "Disabled (Keep Loaded)"
+    elif idle_rem is not None:
+        idle_text = f"{idle_sec}s policy ({idle_rem:.0f}s remaining)"
+    else:
+        idle_text = f"{idle_sec}s policy"
+
+    esc = html.escape
+    device_html = esc(str(health.get("device") or "unknown"))
+    model_html = esc(str(health.get("model_id") or DEFAULT_MODEL_ID))
+    license_html = esc(str(health.get("license_id") or DEFAULT_LICENSE_ID))
+    reason_html = esc(str(health.get("reason") or ""))
+    stage_html = esc(str(health.get("stage_detail") or ""))
+    dtype_html = esc(str(health.get("dtype") or "auto"))
+    cpu_offload_html = "Enabled" if health.get("cpu_offload") else "Disabled"
+    isolate_html = esc(
+        f"{health.get('isolate_stem', 'auto')} (demucs: {'installed' if demucs_installed else 'absent'})"
+    )
+    lufs_html = esc(str(health.get("target_lufs") or "auto"))
+    ckpt_html = esc(checkpoint_label)
+    reqs_html = esc(str(health.get("requests_served", 0)))
+    contract_html = esc(str(health.get("schema_version") or NEURAL_STEM_CONTRACT_VERSION))
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+{auto_refresh}
+<title>Apollo ACE-Step Neural Stem Server</title>
+<style>
+  :root {{
+    color-scheme: dark;
+    --bg: #0d1117;
+    --card: #141922;
+    --border: #242c3a;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #2ec4b6;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 28px 20px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.45;
+  }}
+  .wrap {{ max-width: 880px; margin: 0 auto; }}
+  .header {{
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 12px; margin-bottom: 18px;
+  }}
+  h1 {{ margin: 0; font-size: 21px; font-weight: 600; letter-spacing: 0.2px; }}
+  .sub {{ color: var(--muted); font-size: 13px; margin-top: 4px; }}
+  .pill {{
+    display: inline-block; padding: 6px 12px; border-radius: 999px;
+    font-size: 12px; font-weight: 700; letter-spacing: 0.5px;
+    background: {pill_bg}; color: {pill_fg}; border: 1px solid {pill_fg}55;
+  }}
+  .badges {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }}
+  .badge {{
+    font-size: 12px; padding: 4px 10px; border-radius: 6px;
+    background: #1a212e; color: #c9d1d9; border: 1px solid var(--border);
+  }}
+  .badge-warn {{ color: #e3b341; border-color: #e3b34155; }}
+  .grid {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 12px; margin-bottom: 16px;
+  }}
+  .card {{
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 16px;
+  }}
+  .k {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); }}
+  .v {{ font-size: 14px; font-weight: 600; margin-top: 4px; word-break: break-word; }}
+  .links {{ display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }}
+  a.btn {{
+    display: inline-block; text-decoration: none; font-size: 13px; font-weight: 600;
+    color: var(--bg); background: var(--accent); padding: 7px 14px; border-radius: 7px;
+  }}
+  a.btn-sec {{
+    background: #1c2432; color: var(--text); border: 1px solid var(--border);
+  }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div>
+      <h1>Apollo ACE-Step Neural Stem Server</h1>
+      <div class="sub">{reason_html}</div>
+    </div>
+    <span class="pill">{esc(pill_text)}</span>
+  </div>
+  <div class="badges">
+    <span class="badge">Contract: {contract_html}</span>
+    <span class="badge">License: {license_html}</span>
+    {auth_badge}
+  </div>
+  <div class="grid">
+    <div class="card"><div class="k">Compute Device</div><div class="v">{device_html}</div></div>
+    <div class="card"><div class="k">Model / Checkpoint</div><div class="v">{model_html} ({ckpt_html})</div></div>
+    <div class="card"><div class="k">Precision &amp; CPU Offload</div><div class="v">{dtype_html} | {cpu_offload_html}</div></div>
+    <div class="card"><div class="k">VRAM Allocated</div><div class="v">{vram_mb:.1f} MB</div></div>
+    <div class="card"><div class="k">Idle VRAM Offload</div><div class="v">{esc(idle_text)}</div></div>
+    <div class="card"><div class="k">Stem Isolation / Target LUFS</div><div class="v">{isolate_html} | {lufs_html}</div></div>
+    <div class="card"><div class="k">Uptime &amp; Requests</div><div class="v">{uptime_s:.0f}s | {reqs_html} served</div></div>
+    <div class="card"><div class="k">Stage Detail</div><div class="v">{stage_html}</div></div>
+  </div>
+  <div class="links">
+    <a class="btn" href="/health">Health JSON (/health)</a>
+    <a class="btn btn-sec" href="/docs">OpenAPI Docs (/docs)</a>
+    <a class="btn btn-sec" href="/openapi.json">Schema (/openapi.json)</a>
+  </div>
+</div>
+</body>
+</html>
+"""
 
 
 def create_app(
     runtime: AceStepRuntime,
     *,
     expected_api_key: str = "",
+    control_token: str = "",
+    shutdown_callback: Optional[Callable[[], None]] = None,
 ) -> Any:
-    """Create the FastAPI application speaking ``neural_stem_v1``."""
-    from fastapi import Body, FastAPI, Header, HTTPException  # type: ignore[import-not-found]
+    """Create the FastAPI application speaking ``neural_stem_v1`` + Slice 16A lifecycle endpoints."""
+    from fastapi import Body, FastAPI, Header, HTTPException, Request, Response  # type: ignore[import-not-found]
+    from fastapi.responses import HTMLResponse, JSONResponse  # type: ignore[import-not-found]
     from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
     class StemGenerateBody(BaseModel):
@@ -653,6 +1465,16 @@ def create_app(
         sample_rate: int = Field(default=44100, ge=8000, le=192000)
         guidance_scale: float = Field(default=7.5, ge=0.0, le=30.0)
 
+    class IdlePolicyBody(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        idle_offload_seconds: Optional[int] = Field(default=None, ge=0, le=86400)
+        extend_seconds: Optional[int] = Field(default=None, ge=0, le=86400)
+
+    _ns: Dict[str, Any] = {"Optional": Optional, "Literal": Literal}
+    StemGenerateBody.model_rebuild(_types_namespace=_ns)
+    IdlePolicyBody.model_rebuild(_types_namespace=_ns)
+
     def _check_auth(authorization: Optional[str]) -> None:
         if not expected_api_key:
             return
@@ -662,16 +1484,122 @@ def create_app(
         if not token or not secrets.compare_digest(token, expected_api_key):
             raise HTTPException(status_code=401, detail="Invalid or missing Bearer API key.")
 
+    def _check_control_auth(
+        request: Request,
+        x_apollo_control_token: Optional[str],
+    ) -> None:
+        client_host = str(request.client.host if request.client else "").strip().lower()
+        if client_host not in _LOOPBACK_HOSTS:
+            raise HTTPException(status_code=403, detail="Control endpoint is loopback-only.")
+        if control_token:
+            provided = str(x_apollo_control_token or "").strip()
+            if not provided or not secrets.compare_digest(provided, control_token):
+                raise HTTPException(status_code=403, detail="Invalid or missing X-Apollo-Control-Token.")
+
     app = FastAPI(
         title="Apollo Slice 12 — ACE-Step Neural Stem Server",
-        version="1.0.0",
+        version="1.1.0",
         description="Apache-2.0 ACE-Step server speaking Apollo neural_stem_v1.",
     )
+
+    @app.get("/")
+    def root_status(
+        request: Request,
+        accept: Optional[str] = Header(default=None),
+    ) -> Response:
+        _ = request
+        health_info = runtime.health_dict()
+        ckpt_label = _safe_checkpoint_label(runtime.checkpoint_dir)
+        if _prefers_json(accept):
+            safe_payload = {
+                "service": "Apollo ACE-Step Neural Stem Server",
+                **health_info,
+                "auth_required": bool(expected_api_key),
+                "checkpoint_label": ckpt_label,
+                "endpoints": {
+                    "health": "/health",
+                    "generate": "/v1/stems/generate",
+                    "docs": "/docs",
+                    "openapi": "/openapi.json",
+                },
+            }
+            return JSONResponse(status_code=200, content=safe_payload, headers={"Cache-Control": "no-store"})
+
+        body_html = _render_status_html(
+            health_info,
+            auth_required=bool(expected_api_key),
+            checkpoint_label=ckpt_label,
+            demucs_installed=runtime._has_demucs(),
+        )
+        return HTMLResponse(
+            status_code=200,
+            content=body_html,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/favicon.ico")
+    def favicon() -> Response:
+        return Response(status_code=204)
 
     @app.get("/health")
     def health(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
         _check_auth(authorization)
         return runtime.health_dict()
+
+    @app.post("/v1/internal/warmup")
+    def internal_warmup(
+        request: Request,
+        x_apollo_control_token: Optional[str] = Header(default=None, alias="X-Apollo-Control-Token"),
+    ) -> Dict[str, Any]:
+        _check_control_auth(request, x_apollo_control_token)
+        info = runtime.start_warmup_async()
+        return {"ok": True, **info}
+
+    @app.post("/v1/internal/offload")
+    def internal_offload(
+        request: Request,
+        x_apollo_control_token: Optional[str] = Header(default=None, alias="X-Apollo-Control-Token"),
+    ) -> Dict[str, Any]:
+        _check_control_auth(request, x_apollo_control_token)
+        offloaded = runtime.offload(reason="manual", blocking=False)
+        return {"ok": True, "offloaded": offloaded, **runtime.health_dict()}
+
+    @app.post("/v1/internal/idle_policy")
+    def internal_idle_policy(
+        request: Request,
+        raw_body: Dict[str, Any] = Body(default={}),
+        x_apollo_control_token: Optional[str] = Header(default=None, alias="X-Apollo-Control-Token"),
+    ) -> Dict[str, Any]:
+        _check_control_auth(request, x_apollo_control_token)
+        try:
+            policy = IdlePolicyBody.model_validate(raw_body or {})
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        info = runtime.set_idle_policy(
+            idle_offload_seconds=policy.idle_offload_seconds,
+            extend_seconds=policy.extend_seconds,
+        )
+        return {"ok": True, **info}
+
+    @app.post("/v1/internal/shutdown")
+    def internal_shutdown(
+        request: Request,
+        x_apollo_control_token: Optional[str] = Header(default=None, alias="X-Apollo-Control-Token"),
+    ) -> Dict[str, Any]:
+        _check_control_auth(request, x_apollo_control_token)
+        runtime.stop_background_threads()
+        if shutdown_callback is not None:
+            cb = shutdown_callback
+
+            def _trigger() -> None:
+                time.sleep(0.15)
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_trigger, name="apollo-acestep-shutdown", daemon=True).start()
+        return {"ok": True, "shutting_down": True}
 
     @app.post("/v1/stems/generate")
     def generate_stem(
@@ -753,9 +1681,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--dtype",
-        default="bfloat16",
-        choices=("bfloat16", "float16", "float32"),
-        help="Inference precision (default: bfloat16).",
+        default="auto",
+        choices=("auto", "bfloat16", "float16", "float32"),
+        help="Inference precision: auto (bfloat16 on bf16 CUDA, float16 on CUDA, else float32), bfloat16, float16, or float32.",
     )
     parser.add_argument(
         "--infer-steps",
@@ -784,6 +1712,28 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         choices=("auto", "demucs", "off"),
         help="Post-isolation mode for bleed removal: auto (use demucs if installed), demucs, or off.",
     )
+    parser.add_argument(
+        "--idle-offload-seconds",
+        type=int,
+        default=DEFAULT_IDLE_OFFLOAD_SECONDS,
+        help="Auto-offload GPU weights after N idle seconds (default: 420 = 7 min; 0 disables).",
+    )
+    parser.add_argument(
+        "--parent-pid",
+        type=int,
+        default=0,
+        help="Optional parent PID; server exits cleanly if parent process disappears.",
+    )
+    parser.add_argument(
+        "--control-token",
+        default=os.environ.get("APOLLO_STEM_CONTROL_TOKEN", ""),
+        help="Optional X-Apollo-Control-Token required for /v1/internal/* loopback control endpoints.",
+    )
+    parser.add_argument(
+        "--target-lufs",
+        default="auto",
+        help="Server-side stem loudness calibration target: auto (-18 strings/pad, -16 leads), off, or numeric LUFS.",
+    )
     return parser.parse_args(argv)
 
 
@@ -802,12 +1752,38 @@ def main(argv: Optional[list[str]] = None) -> int:
         cpu_offload=bool(args.cpu_offload),
         infer_steps=args.infer_steps,
         isolate_stem=args.isolate_stem,
+        idle_offload_seconds=max(0, int(args.idle_offload_seconds)),
+        target_lufs=str(args.target_lufs or "auto"),
     )
     if args.preload:
         runtime.load()
 
-    app = create_app(runtime, expected_api_key=str(args.api_key or "").strip())
-    uvicorn.run(app, host=args.host, port=int(args.port), log_level="info")
+    server_holder: Dict[str, Any] = {}
+
+    def _request_shutdown() -> None:
+        runtime.stop_background_threads()
+        srv = server_holder.get("server")
+        if srv is not None:
+            srv.should_exit = True
+
+    app = create_app(
+        runtime,
+        expected_api_key=str(args.api_key or "").strip(),
+        control_token=str(args.control_token or "").strip(),
+        shutdown_callback=_request_shutdown,
+    )
+    config = uvicorn.Config(app, host=args.host, port=int(args.port), log_level="info")
+    server = uvicorn.Server(config)
+    server_holder["server"] = server
+
+    runtime.start_idle_offload_thread(poll_interval=15.0)
+    if int(args.parent_pid) > 0:
+        runtime.start_parent_watchdog(int(args.parent_pid), on_orphan=_request_shutdown, poll_interval=5.0)
+
+    try:
+        server.run()
+    finally:
+        runtime.stop_background_threads()
     return 0
 
 

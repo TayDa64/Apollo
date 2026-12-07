@@ -170,6 +170,10 @@ public:
     // FXChainPanel::Listener
     void fxChainChanged(FXChainPanel* panel) override;
     void fxChainPopOutRequested(bool shouldPopOut) override;
+    void fxParameterLiveChanged(const juce::String& busName,
+                                const juce::String& slotId,
+                                const juce::String& paramKey,
+                                float value) override;
     
     //==============================================================================
     // ExpansionBrowserPanel::Listener
@@ -820,6 +824,113 @@ private:
         });
     }
 
+    void applyAutoLevelGainToStemClip(int trackIdx, const juce::String& clipId)
+    {
+        if (trackIdx < 0 || clipId.isEmpty())
+            return;
+        auto& ps = appState.getProjectState();
+        const int audioTrackId = ps.getAudioTrackId(trackIdx);
+        if (audioTrackId <= 0)
+            return;
+        mmg::AudioTrackEngine::DecodedClipView view;
+        if (!audioEngine.getAudioTrackEngine().getClipDecodedView(audioTrackId, clipId, view)
+            || view.buffer == nullptr || view.numSamples <= 0)
+            return;
+        const float autoGainDb = mmg::StemLoudnessAnalyzer::computeAutoLevelGainDb(*view.buffer, view.sampleRate);
+        if (std::abs(autoGainDb) <= 0.05f)
+            return;
+        auto clipNode = ps.findAudioClipNode(clipId);
+        if (clipNode.isValid())
+            clipNode.setProperty(Project::IDs::gainDb, autoGainDb, nullptr);
+        audioEngine.getAudioTrackEngine().setClipGainDbLive(audioTrackId, clipId, autoGainDb);
+    }
+
+    static inline void ensureLocalStemServerReadyForGenerate(juce::Component::SafePointer<MainComponent> safeThis,
+                                                             const juce::String& endpoint)
+    {
+        auto buildRpcJson = [](const juce::String& method, const juce::var& params, const juce::String& id) {
+            return juce::JSON::toString(AgentBridgeClient::buildJsonRpcEnvelope(method, params, id), true);
+        };
+
+        juce::DynamicObject::Ptr statusParams = new juce::DynamicObject();
+        statusParams->setProperty("schema_version", SCHEMA_VERSION);
+        const auto statusResp = postNeuralStemRpcSync(
+            endpoint, "stem_status_pre", buildRpcJson("stems/server_status", juce::var(statusParams.get()), "stem_status_pre"),
+            4000, "stems/server_status");
+        auto* statusObj = statusResp.result.getDynamicObject();
+        if (!statusResp.ok || statusObj == nullptr)
+            return;
+
+        const juce::String state = statusObj->getProperty("state").toString().trim().toLowerCase();
+        const bool localDetected = static_cast<bool>(statusObj->getProperty("local_install_detected"));
+        if (state != "stopped" || !localDetected)
+            return;
+
+        auto postStatus = [safeThis](const juce::String& msg) {
+            juce::MessageManager::callAsync([safeThis, msg]() {
+                if (safeThis != nullptr)
+                    safeThis->notifyNeuralStemStatus(msg, AppColours::info, false);
+            });
+        };
+
+        postStatus("Starting local GPU Stem Server (loading weights)...");
+
+        juce::DynamicObject::Ptr startParams = new juce::DynamicObject();
+        startParams->setProperty("schema_version", SCHEMA_VERSION);
+        startParams->setProperty("preload", true);
+        startParams->setProperty("wait_for_http_seconds", 5.0);
+        (void)postNeuralStemRpcSync(
+            endpoint, "stem_start_local", buildRpcJson("stems/start_local", juce::var(startParams.get()), "stem_start_local"),
+            15000, "stems/start_local");
+
+        const juce::int64 startMs = juce::Time::currentTimeMillis();
+        constexpr juce::int64 kMaxWaitMs = 90000;
+        juce::String lastMsg;
+        int pollIdx = 0;
+
+        while (juce::Time::currentTimeMillis() - startMs < kMaxWaitMs)
+        {
+            if (safeThis == nullptr)
+                return;
+
+            juce::Thread::sleep(500);
+            if (safeThis == nullptr)
+                return;
+
+            const juce::String pollId = "stem_status_" + juce::String(++pollIdx);
+            juce::DynamicObject::Ptr pollParams = new juce::DynamicObject();
+            pollParams->setProperty("schema_version", SCHEMA_VERSION);
+            const auto pollResp = postNeuralStemRpcSync(
+                endpoint, pollId, buildRpcJson("stems/server_status", juce::var(pollParams.get()), pollId),
+                4000, "stems/server_status");
+            auto* pollObj = pollResp.result.getDynamicObject();
+            if (!pollResp.ok || pollObj == nullptr)
+                continue;
+
+            const juce::String pollState = pollObj->getProperty("state").toString().trim().toLowerCase();
+            const bool pollWarm = static_cast<bool>(pollObj->getProperty("warm"));
+            const bool pollAvail = static_cast<bool>(pollObj->getProperty("available"));
+            if (pollState == "ready" || pollState == "warm" || pollState == "offloaded"
+                || pollState == "idle_cold" || pollWarm
+                || (pollAvail && pollState != "starting" && pollState != "loading_weights")
+                || pollState == "error" || pollState == "failed")
+            {
+                break;
+            }
+
+            const juce::String detail = pollObj->getProperty("detail").toString().trim();
+            const int elapsedSec = static_cast<int>((juce::Time::currentTimeMillis() - startMs) / 1000);
+            const juce::String progressMsg = detail.isNotEmpty()
+                ? (detail + " (" + juce::String(elapsedSec) + "s)")
+                : ("Starting local GPU Stem Server (" + juce::String(elapsedSec) + "s)...");
+            if (progressMsg != lastMsg)
+            {
+                lastMsg = progressMsg;
+                postStatus(progressMsg);
+            }
+        }
+    }
+
     void dispatchNeuralStemRpc(const VisualizationPanel::NeuralStemUiRequest& req,
                                const juce::String& reqId,
                                const juce::String& role,
@@ -834,7 +945,8 @@ private:
         const juce::String suffix = usingBed
             ? (mode == "rhythm_bed" ? " (conditioned on rhythm bed)..." : " (conditioned on full mix)...")
             : "...";
-        notifyNeuralStemStatus("Generating Neural " + roleTitle + " stem" + suffix, AppColours::info, false);
+        const juce::String generatingMsg = "Generating Neural " + roleTitle + " stem" + suffix;
+        notifyNeuralStemStatus(generatingMsg, AppColours::info, false);
 
         const juce::String endpoint = promptPanel ? promptPanel->getRsiBridgeClient().getEndpointUrl() : juce::String("http://127.0.0.1:8765");
         const juce::String genre = currentSongGenre.isNotEmpty() ? currentSongGenre : currentGenre;
@@ -844,8 +956,15 @@ private:
         const bool muteMatching = req.muteMatchingMidiTrack;
 
         juce::Component::SafePointer<MainComponent> safeThis(this);
-        juce::Thread::launch([safeThis, endpoint, reqId, payload, role, startBar, bpm, bedFile, muteMatching]() {
-            const auto resp = postNeuralStemRpcSync(endpoint, reqId, payload);
+        juce::Thread::launch([safeThis, endpoint, reqId, payload, role, startBar, bpm, bedFile, muteMatching, generatingMsg]() {
+            ensureLocalStemServerReadyForGenerate(safeThis, endpoint);
+            if (safeThis == nullptr)
+                return;
+            juce::MessageManager::callAsync([safeThis, generatingMsg]() {
+                if (safeThis != nullptr)
+                    safeThis->notifyNeuralStemStatus(generatingMsg, AppColours::info, false);
+            });
+            const auto resp = postNeuralStemRpcSync(endpoint, reqId, payload, 360000);
             juce::MessageManager::callAsync([safeThis, resp, role, startBar, bpm, bedFile, muteMatching]() {
                 if (bedFile != juce::File())
                     bedFile.deleteFile();
@@ -912,10 +1031,11 @@ private:
     static inline AgentBridgeClient::RpcResponse postNeuralStemRpcSync(const juce::String& endpointUrl,
                                                                        const juce::String& reqId,
                                                                        const juce::String& payloadJson,
-                                                                       int timeoutMs = 125000)
+                                                                       int timeoutMs = 360000,
+                                                                       const juce::String& method = "stems/generate")
     {
         AgentBridgeClient::RpcResponse resp;
-        resp.method = "stems/generate";
+        resp.method = method;
         resp.requestId = reqId;
         juce::URL url = juce::URL(endpointUrl).withPOSTData(payloadJson);
         int statusCode = 0;
@@ -925,7 +1045,7 @@ private:
                         .withStatusCode(&statusCode);
         if (auto stream = url.createInputStream(opts))
         {
-            resp = AgentBridgeClient::RpcResponse::fromJsonString("stems/generate", reqId, stream->readEntireStreamAsString());
+            resp = AgentBridgeClient::RpcResponse::fromJsonString(method, reqId, stream->readEntireStreamAsString());
             if (statusCode >= 400 && resp.ok)
             {
                 resp.ok = false;

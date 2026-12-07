@@ -134,6 +134,7 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/Audio/InstrumentCatalog.h
     Source/Audio/AudioTrackEngine.cpp
     Source/Audio/AudioTrackEngine.h
+    Source/Audio/StemLoudnessAnalyzer.h
     Source/Audio/IndependentAudioInput.cpp
     Source/Audio/IndependentAudioInput.h
     Source/Audio/MidiPlayer.cpp
@@ -170,6 +171,9 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/Audio/Processors/PanProcessor.h
     Source/Audio/Processors/MSProcessor.cpp
     Source/Audio/Processors/MSProcessor.h
+    Source/Audio/Processors/ClipperProcessor.h
+    Source/Audio/Processors/TransientShaperProcessor.h
+    Source/Audio/Processors/MultibandProcessor.h
     Source/Audio/Processors/TonalBalanceEQProcessor.cpp
     Source/Audio/Processors/TonalBalanceEQProcessor.h
     Source/Audio/TonalBalanceAnalyzer.cpp
@@ -210,6 +214,10 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/UI/VisualizationPanel.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/AudioStemInspector.cpp
+    Source/UI/AudioStemInspector.h
+    Source/UI/TrackDeviceStrip.cpp
+    Source/UI/TrackDeviceStrip.h
     
     # Mixer UI
     Source/UI/Mixer/LevelMeter.cpp
@@ -271,6 +279,7 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/UI/Theme/ColourScheme.h
     Source/UI/Theme/ThemeManager.h
     Source/UI/Theme/LayoutConstants.h
+    Source/UI/Theme/ScientificNomenclature.h
 )
 
 # ==============================================================================
@@ -589,6 +598,7 @@ target_sources(ApolloMpcSlice2BTests PRIVATE
     Source/Audio/InstrumentCatalog.h
     Source/Audio/AudioTrackEngine.cpp
     Source/Audio/AudioTrackEngine.h
+    Source/Audio/StemLoudnessAnalyzer.h
     Source/Audio/IndependentAudioInput.cpp
     Source/Audio/IndependentAudioInput.h
     Source/Audio/MidiPlayer.cpp
@@ -674,6 +684,7 @@ target_sources(ApolloAudioTrackTests PRIVATE
     tests/AudioTrackTests.cpp
     Source/Audio/AudioTrackEngine.cpp
     Source/Audio/AudioTrackEngine.h
+    Source/Audio/StemLoudnessAnalyzer.h
     Source/Audio/IndependentAudioInput.cpp
     Source/Audio/IndependentAudioInput.h
     Source/Audio/AudioEngine.cpp
@@ -702,6 +713,9 @@ target_sources(ApolloAudioTrackTests PRIVATE
     Source/Audio/Processors/GainProcessor.cpp
     Source/Audio/Processors/PanProcessor.cpp
     Source/Audio/Processors/MSProcessor.cpp
+    Source/Audio/Processors/ClipperProcessor.h
+    Source/Audio/Processors/TransientShaperProcessor.h
+    Source/Audio/Processors/MultibandProcessor.h
     Source/Audio/Processors/TonalBalanceEQProcessor.cpp
     Source/Audio/MpcNoteRepeatEngine.cpp
     Source/Audio/MpcNoteRepeatEngine.h
@@ -717,6 +731,8 @@ target_sources(ApolloAudioTrackTests PRIVATE
     Source/Project/ProjectState.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/AudioStemInspector.cpp
+    Source/UI/AudioStemInspector.h
     Source/Application/AppState.cpp
     Source/Application/AppState.h
     Source/Application/AppConfig.h
@@ -790,6 +806,7 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/Audio/InstrumentCatalog.h
     Source/Audio/AudioTrackEngine.cpp
     Source/Audio/AudioTrackEngine.h
+    Source/Audio/StemLoudnessAnalyzer.h
     Source/Audio/IndependentAudioInput.cpp
     Source/Audio/IndependentAudioInput.h
     Source/Audio/MidiPlayer.cpp
@@ -808,6 +825,9 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/Audio/Processors/GainProcessor.cpp
     Source/Audio/Processors/PanProcessor.cpp
     Source/Audio/Processors/MSProcessor.cpp
+    Source/Audio/Processors/ClipperProcessor.h
+    Source/Audio/Processors/TransientShaperProcessor.h
+    Source/Audio/Processors/MultibandProcessor.h
     Source/Audio/Processors/TonalBalanceEQProcessor.cpp
     Source/Audio/TonalBalanceAnalyzer.cpp
     Source/Audio/TonalBalanceAnalyzer.h
@@ -861,6 +881,10 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/UI/VisualizationPanel.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/AudioStemInspector.cpp
+    Source/UI/AudioStemInspector.h
+    Source/UI/TrackDeviceStrip.cpp
+    Source/UI/TrackDeviceStrip.h
     Source/UI/TrackList/TrackHeaderComponent.cpp
     Source/UI/TrackList/TrackHeaderComponent.h
     Source/UI/TrackList/ArrangementView.cpp
@@ -931,6 +955,7 @@ target_sources(ApolloLifecycleAndLiveMixTests PRIVATE
     tests/ProjectLifecycleAndLiveMixTests.cpp
     Source/Audio/AudioTrackEngine.cpp
     Source/Audio/AudioTrackEngine.h
+    Source/Audio/StemLoudnessAnalyzer.h
     Source/Audio/IndependentAudioInput.cpp
     Source/Audio/IndependentAudioInput.h
     Source/Audio/AudioEngine.cpp
@@ -959,6 +984,9 @@ target_sources(ApolloLifecycleAndLiveMixTests PRIVATE
     Source/Audio/Processors/GainProcessor.cpp
     Source/Audio/Processors/PanProcessor.cpp
     Source/Audio/Processors/MSProcessor.cpp
+    Source/Audio/Processors/ClipperProcessor.h
+    Source/Audio/Processors/TransientShaperProcessor.h
+    Source/Audio/Processors/MultibandProcessor.h
     Source/Audio/Processors/TonalBalanceEQProcessor.cpp
     Source/Audio/MpcNoteRepeatEngine.cpp
     Source/Audio/MpcNoteRepeatEngine.h
@@ -974,6 +1002,8 @@ target_sources(ApolloLifecycleAndLiveMixTests PRIVATE
     Source/Project/ProjectState.h
     Source/UI/ApolloSynthInspector.cpp
     Source/UI/ApolloSynthInspector.h
+    Source/UI/AudioStemInspector.cpp
+    Source/UI/AudioStemInspector.h
     Source/UI/TrackList/TrackHeaderComponent.cpp
     Source/UI/TrackList/TrackHeaderComponent.h
     Source/Application/AppState.cpp

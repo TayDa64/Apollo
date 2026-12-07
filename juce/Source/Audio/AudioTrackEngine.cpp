@@ -21,6 +21,9 @@
 #include "Processors/GainProcessor.h"
 #include "Processors/PanProcessor.h"
 #include "Processors/MSProcessor.h"
+#include "Processors/ClipperProcessor.h"
+#include "Processors/TransientShaperProcessor.h"
+#include "Processors/MultibandProcessor.h"
 
 #include <juce_dsp/juce_dsp.h>
 #include <algorithm>
@@ -111,6 +114,57 @@ inline float catmullRomSample(const float* samples, int numSamples, double pos)
                    + (-y0 + 3.0f * y1 - 3.0f * y2 + y3) * t3);
 }
 
+inline float sanitizeGainTrimDb(float db) noexcept
+{
+    return std::isfinite(db) ? juce::jlimit(-24.0f, 24.0f, db) : 0.0f;
+}
+
+inline float sanitizeHpfCutoffHz(float hz) noexcept
+{
+    if (!std::isfinite(hz) || hz <= 0.0f)
+        return 0.0f;
+    return juce::jlimit(20.0f, 2000.0f, hz);
+}
+
+inline float sanitizeLpfCutoffHz(float hz) noexcept
+{
+    if (!std::isfinite(hz))
+        return 20000.0f;
+    return juce::jlimit(400.0f, 20000.0f, hz);
+}
+
+inline void sanitizeLoopletFracs(float& startFrac, float& endFrac) noexcept
+{
+    startFrac = std::isfinite(startFrac) ? juce::jlimit(0.0f, 0.99f, startFrac) : 0.0f;
+    endFrac = std::isfinite(endFrac) ? juce::jlimit(0.01f, 1.0f, endFrac) : 1.0f;
+    if (endFrac <= startFrac + 0.005f)
+    {
+        endFrac = juce::jmin(1.0f, startFrac + 0.01f);
+        if (endFrac <= startFrac + 0.005f)
+        {
+            startFrac = 0.0f;
+            endFrac = 1.0f;
+        }
+    }
+}
+
+inline bool stringMatchesDecimalInt(const juce::String& s, int value) noexcept
+{
+    if (s.isEmpty() || value < 0)
+        return false;
+    int parsed = 0;
+    for (auto ptr = s.getCharPointer(); !ptr.isEmpty(); ++ptr)
+    {
+        const auto ch = *ptr;
+        if (ch < '0' || ch > '9')
+            return false;
+        if (parsed > 214748364)
+            return false;
+        parsed = parsed * 10 + static_cast<int>(ch - '0');
+    }
+    return parsed == value;
+}
+
 // Lightweight stereo SVF low-pass filter processor for per-track "filter" inserts
 class AudioTrackFilterProcessor : public Audio::ProcessorBase
 {
@@ -135,18 +189,23 @@ public:
         filter.prepare(spec);
         dryScratch.setSize(2, juce::jmax(512, samplesPerBlock), false, true, false);
         updateFilter();
+        dirty.store(false, std::memory_order_release);
     }
 
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
     {
-        if (mix <= 0.001f)
+        const float curMix = mix.load(std::memory_order_relaxed);
+        if (curMix <= 0.001f)
             return;
         const int numSamples = buffer.getNumSamples();
         const int numCh = juce::jmin(2, buffer.getNumChannels());
         if (numSamples <= 0 || numCh <= 0)
             return;
 
-        if (mix < 0.999f && dryScratch.getNumSamples() >= numSamples)
+        if (dirty.exchange(false, std::memory_order_acq_rel))
+            updateFilter();
+
+        if (curMix < 0.999f && dryScratch.getNumSamples() >= numSamples)
         {
             for (int ch = 0; ch < numCh; ++ch)
                 dryScratch.copyFrom(ch, 0, buffer, ch, 0, numSamples);
@@ -156,55 +215,81 @@ public:
         juce::dsp::ProcessContextReplacing<float> context(block);
         filter.process(context);
 
-        if (mix < 0.999f && dryScratch.getNumSamples() >= numSamples)
+        if (curMix < 0.999f && dryScratch.getNumSamples() >= numSamples)
         {
-            const float dry = 1.0f - mix;
+            const float dry = 1.0f - curMix;
             for (int ch = 0; ch < numCh; ++ch)
             {
                 float* dst = buffer.getWritePointer(ch);
                 const float* dryPtr = dryScratch.getReadPointer(ch);
                 for (int i = 0; i < numSamples; ++i)
-                    dst[i] = dryPtr[i] * dry + dst[i] * mix;
+                    dst[i] = dryPtr[i] * dry + dst[i] * curMix;
             }
         }
     }
 
     void reset() override { filter.reset(); }
 
-    void setCutoffNormalizedOrHz(float val)
+    void setCutoffNormalizedOrHz(float val) noexcept
     {
         if (val > 1.5f)
-            cutoffHz = juce::jlimit(40.0f, 18000.0f, val);
+        {
+            cutoffIsHz.store(true, std::memory_order_relaxed);
+            cutoffRawParam.store(juce::jlimit(40.0f, 18000.0f, val), std::memory_order_relaxed);
+            cutoffHz.store(juce::jlimit(40.0f, 18000.0f, val), std::memory_order_relaxed);
+        }
         else
         {
             const float t = juce::jlimit(0.0f, 1.0f, val);
-            cutoffHz = 60.0f * std::pow(300.0f, t); // 60 Hz .. 18 kHz
+            cutoffIsHz.store(false, std::memory_order_relaxed);
+            cutoffRawParam.store(t, std::memory_order_relaxed);
+            cutoffHz.store(60.0f * std::pow(300.0f, t), std::memory_order_relaxed); // 60 Hz .. 18 kHz
         }
-        updateFilter();
+        dirty.store(true, std::memory_order_release);
     }
 
-    void setResonance(float res)
+    void setResonance(float res) noexcept
     {
-        resonance = juce::jlimit(0.0f, 0.95f, res);
-        updateFilter();
+        resonance.store(juce::jlimit(0.0f, 0.95f, res), std::memory_order_relaxed);
+        dirty.store(true, std::memory_order_release);
     }
 
-    void setMix(float m) { mix = juce::jlimit(0.0f, 1.0f, m); }
+    void setMix(float m) noexcept { mix.store(juce::jlimit(0.0f, 1.0f, m), std::memory_order_relaxed); }
+
+    bool setParameterByName(const juce::String& key, float value) noexcept override
+    {
+        if (!std::isfinite(value))
+            return false;
+        if (key == "cutoff")    { setCutoffNormalizedOrHz(value); return true; }
+        if (key == "resonance") { setResonance(value);            return true; }
+        if (key == "mix")       { setMix(value);                  return true; }
+        return false;
+    }
+
+    void writeParametersToObject(juce::DynamicObject& obj) const override
+    {
+        obj.setProperty("cutoff",    static_cast<double>(cutoffRawParam.load(std::memory_order_relaxed)));
+        obj.setProperty("resonance", static_cast<double>(resonance.load(std::memory_order_relaxed)));
+        obj.setProperty("mix",       static_cast<double>(mix.load(std::memory_order_relaxed)));
+    }
 
 private:
-    void updateFilter()
+    void updateFilter() noexcept
     {
         const float nyquistGuard = static_cast<float>(currentSampleRate * 0.45);
-        filter.setCutoffFrequency(juce::jlimit(40.0f, nyquistGuard, cutoffHz));
-        filter.setResonance(0.707f + resonance * 6.0f);
+        filter.setCutoffFrequency(juce::jlimit(40.0f, nyquistGuard, cutoffHz.load(std::memory_order_relaxed)));
+        filter.setResonance(0.707f + resonance.load(std::memory_order_relaxed) * 6.0f);
     }
 
     juce::dsp::StateVariableTPTFilter<float> filter;
     juce::AudioBuffer<float> dryScratch;
     double currentSampleRate = 44100.0;
-    float cutoffHz = 8000.0f;
-    float resonance = 0.25f;
-    float mix = 1.0f;
+    std::atomic<float> cutoffHz { 8000.0f };
+    std::atomic<float> cutoffRawParam { 0.7f };
+    std::atomic<bool> cutoffIsHz { false };
+    std::atomic<float> resonance { 0.25f };
+    std::atomic<float> mix { 1.0f };
+    std::atomic<bool> dirty { false };
 };
 
 // Lightweight stereo Chorus processor for per-track "chorus" inserts
@@ -231,12 +316,15 @@ public:
         spec.numChannels = 2;
         chorus.prepare(spec);
         updateParams();
+        dirty.store(false, std::memory_order_release);
     }
 
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
     {
-        if (mix <= 0.001f)
+        if (mix.load(std::memory_order_relaxed) <= 0.001f)
             return;
+        if (dirty.exchange(false, std::memory_order_acq_rel))
+            updateParams();
         juce::dsp::AudioBlock<float> block(buffer);
         juce::dsp::ProcessContextReplacing<float> context(block);
         chorus.process(context);
@@ -244,22 +332,54 @@ public:
 
     void reset() override { chorus.reset(); }
 
-    void setRate(float hz) { rateHz = juce::jlimit(0.05f, 10.0f, hz); updateParams(); }
-    void setDepth(float d) { depth = juce::jlimit(0.0f, 1.0f, d); updateParams(); }
-    void setMix(float m) { mix = juce::jlimit(0.0f, 1.0f, m); updateParams(); }
+    void setRate(float hz) noexcept
+    {
+        rateHz.store(juce::jlimit(0.05f, 10.0f, hz), std::memory_order_relaxed);
+        dirty.store(true, std::memory_order_release);
+    }
+
+    void setDepth(float d) noexcept
+    {
+        depth.store(juce::jlimit(0.0f, 1.0f, d), std::memory_order_relaxed);
+        dirty.store(true, std::memory_order_release);
+    }
+
+    void setMix(float m) noexcept
+    {
+        mix.store(juce::jlimit(0.0f, 1.0f, m), std::memory_order_relaxed);
+        dirty.store(true, std::memory_order_release);
+    }
+
+    bool setParameterByName(const juce::String& key, float value) noexcept override
+    {
+        if (!std::isfinite(value))
+            return false;
+        if (key == "rate")  { setRate(value);  return true; }
+        if (key == "depth") { setDepth(value); return true; }
+        if (key == "mix")   { setMix(value);   return true; }
+        return false;
+    }
+
+    void writeParametersToObject(juce::DynamicObject& obj) const override
+    {
+        obj.setProperty("rate",  static_cast<double>(rateHz.load(std::memory_order_relaxed)));
+        obj.setProperty("depth", static_cast<double>(depth.load(std::memory_order_relaxed)));
+        obj.setProperty("mix",   static_cast<double>(mix.load(std::memory_order_relaxed)));
+    }
 
 private:
-    void updateParams()
+    void updateParams() noexcept
     {
-        chorus.setRate(rateHz);
-        chorus.setDepth(depth);
-        chorus.setMix(mix);
+        chorus.setRate(rateHz.load(std::memory_order_relaxed));
+        chorus.setDepth(depth.load(std::memory_order_relaxed));
+        chorus.setMix(mix.load(std::memory_order_relaxed));
     }
 
     juce::dsp::Chorus<float> chorus;
-    float rateHz = 1.2f;
-    float depth = 0.45f;
-    float mix = 0.35f;
+    std::atomic<float> rateHz { 1.2f };
+    std::atomic<float> depth { 0.45f };
+    std::atomic<float> mix { 0.35f };
+    std::atomic<bool> dirty { false };
 };
 } // namespace
 
@@ -439,6 +559,73 @@ void AudioTrackEngine::ButterworthHpf2::processBlock(juce::AudioBuffer<float>& b
 }
 
 //==============================================================================
+// StereoTptSvf2 (Zero-Alloc 2nd-Order Butterworth TPT SVF)
+//==============================================================================
+
+void AudioTrackEngine::StereoTptSvf2::reset() noexcept
+{
+    ic1eq[0] = ic1eq[1] = 0.0;
+    ic2eq[0] = ic2eq[1] = 0.0;
+    wasActive = false;
+}
+
+void AudioTrackEngine::StereoTptSvf2::updateCoefficients(double sampleRate, double cutoffHz) noexcept
+{
+    const double fc = juce::jlimit(10.0, sampleRate * 0.45, cutoffHz);
+    if (std::abs(sampleRate - cachedSampleRate) < 1e-6 && std::abs(fc - cachedCutoffHz) < 1e-4)
+        return;
+
+    cachedSampleRate = sampleRate;
+    cachedCutoffHz = fc;
+    constexpr double k = kSqrt2; // 1 / Q for 2nd-order Butterworth (Q = 1 / sqrt(2))
+    g = std::tan(juce::MathConstants<double>::pi * fc / sampleRate);
+    a1 = 1.0 / (1.0 + g * (g + k));
+    a2 = g * a1;
+    a3 = g * a2;
+}
+
+void AudioTrackEngine::StereoTptSvf2::processBlock(juce::AudioBuffer<float>& buffer,
+                                                   int numSamples,
+                                                   double sampleRate,
+                                                   double cutoffHz,
+                                                   bool isHighpass) noexcept
+{
+    if (sampleRate <= 0.0 || numSamples <= 0)
+        return;
+
+    if (!wasActive)
+    {
+        ic1eq[0] = ic1eq[1] = 0.0;
+        ic2eq[0] = ic2eq[1] = 0.0;
+        wasActive = true;
+    }
+
+    updateCoefficients(sampleRate, cutoffHz);
+    constexpr double k = kSqrt2;
+    const int numCh = juce::jmin(2, buffer.getNumChannels());
+
+    for (int ch = 0; ch < numCh; ++ch)
+    {
+        float* data = buffer.getWritePointer(ch);
+        double s1 = ic1eq[ch];
+        double s2 = ic2eq[ch];
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const double v0 = std::isfinite(data[i]) ? static_cast<double>(data[i]) : 0.0;
+            const double v3 = v0 - s2;
+            const double v1 = a1 * s1 + a2 * v3;
+            const double v2 = s2 + a2 * s1 + a3 * v3;
+            s1 = 2.0 * v1 - s1;
+            s2 = 2.0 * v2 - s2;
+            const double y = isHighpass ? (v0 - k * v1 - v2) : v2;
+            data[i] = std::isfinite(y) ? static_cast<float>(y) : 0.0f;
+        }
+        ic1eq[ch] = (!std::isfinite(s1) || std::abs(s1) < 1e-24) ? 0.0 : s1;
+        ic2eq[ch] = (!std::isfinite(s2) || std::abs(s2) < 1e-24) ? 0.0 : s2;
+    }
+}
+
+//==============================================================================
 // TrackNode Helpers
 //==============================================================================
 
@@ -510,24 +697,243 @@ bool AudioTrackEngine::TrackFxChain::hasActiveReverb() const noexcept
     return false;
 }
 
+bool AudioTrackEngine::TrackFxChain::updateSlotParameter(const juce::String& slotId,
+                                                         const juce::String& paramKey,
+                                                         float value) noexcept
+{
+    if (slotId.isEmpty() || paramKey.isEmpty() || !std::isfinite(value))
+        return false;
+
+    for (auto& slot : slots)
+    {
+        if (slot.id != slotId)
+            continue;
+
+        if (paramKey == "routing")
+        {
+            const int r = juce::jlimit(0, 2, static_cast<int>(std::lround(value)));
+            slot.routing.store(r, std::memory_order_relaxed);
+            liveParamsMutated.store(true, std::memory_order_release);
+            return true;
+        }
+
+        if ((slot.type == "compressor" || slot.type == "comp") && paramKey == "makeup")
+        {
+            const float db = juce::jlimit(-12.0f, 24.0f, value);
+            slot.postGainLinear.store(juce::Decibels::decibelsToGain(db), std::memory_order_relaxed);
+            liveParamsMutated.store(true, std::memory_order_release);
+            return true;
+        }
+
+        if ((slot.type == "saturation" || slot.type == "sat"
+             || slot.type == "distortion" || slot.type == "tape")
+            && (paramKey == "output" || paramKey == "output_db"))
+        {
+            const float db = juce::jlimit(-12.0f, 12.0f, value);
+            slot.postGainLinear.store(juce::Decibels::decibelsToGain(db), std::memory_order_relaxed);
+            liveParamsMutated.store(true, std::memory_order_release);
+            return true;
+        }
+
+        if ((slot.type == "limiter" || slot.type == "lim") && paramKey == "gain")
+        {
+            const float db = juce::jlimit(0.0f, 18.0f, value);
+            slot.preGainLinear.store(juce::Decibels::decibelsToGain(db), std::memory_order_relaxed);
+            liveParamsMutated.store(true, std::memory_order_release);
+            return true;
+        }
+
+        if (auto* base = dynamic_cast<Audio::ProcessorBase*>(slot.processor.get()))
+        {
+            if (base->setParameterByName(paramKey, value))
+            {
+                liveParamsMutated.store(true, std::memory_order_release);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    return false;
+}
+
+juce::String AudioTrackEngine::TrackFxChain::exportCurrentJson() const
+{
+    if (sourceJson.isEmpty())
+        return {};
+
+    if (!liveParamsMutated.load(std::memory_order_acquire))
+        return sourceJson;
+
+    juce::var parsed = juce::JSON::parse(sourceJson);
+    auto* arr = parsed.getArray();
+    if (arr == nullptr)
+        return sourceJson;
+
+    for (const auto& slot : slots)
+    {
+        juce::DynamicObject* slotObj = nullptr;
+
+        if (slot.sourceJsonIndex >= 0 && slot.sourceJsonIndex < arr->size())
+        {
+            slotObj = arr->getReference(slot.sourceJsonIndex).getDynamicObject();
+        }
+        if (slotObj == nullptr)
+        {
+            for (int i = 0; i < arr->size(); ++i)
+            {
+                auto* cand = arr->getReference(i).getDynamicObject();
+                if (cand != nullptr && cand->getProperty("id").toString() == slot.id)
+                {
+                    slotObj = cand;
+                    break;
+                }
+            }
+        }
+        if (slotObj == nullptr)
+            continue;
+
+        juce::var paramsVar = slotObj->getProperty("parameters");
+        auto* paramsObj = paramsVar.getDynamicObject();
+        if (paramsObj == nullptr)
+        {
+            auto newParams = new juce::DynamicObject();
+            slotObj->setProperty("parameters", juce::var(newParams));
+            paramsObj = newParams;
+        }
+
+        if (const auto* base = dynamic_cast<const Audio::ProcessorBase*>(slot.processor.get()))
+            base->writeParametersToObject(*paramsObj);
+
+        const int routingVal = slot.routing.load(std::memory_order_relaxed);
+        if (routingVal != 0 || paramsObj->hasProperty("routing"))
+            paramsObj->setProperty("routing", static_cast<double>(routingVal));
+
+        if (slot.type == "compressor" || slot.type == "comp")
+        {
+            const float postLin = slot.postGainLinear.load(std::memory_order_relaxed);
+            if (paramsObj->hasProperty("makeup") || std::abs(postLin - 1.0f) > 1e-5f)
+                paramsObj->setProperty("makeup", static_cast<double>(juce::Decibels::gainToDecibels(postLin)));
+        }
+        else if (slot.type == "saturation" || slot.type == "sat"
+                 || slot.type == "distortion" || slot.type == "tape")
+        {
+            const float postLin = slot.postGainLinear.load(std::memory_order_relaxed);
+            if (paramsObj->hasProperty("output") || std::abs(postLin - 1.0f) > 1e-5f)
+                paramsObj->setProperty("output", static_cast<double>(juce::Decibels::gainToDecibels(postLin)));
+        }
+        else if (slot.type == "limiter" || slot.type == "lim")
+        {
+            const float preLin = slot.preGainLinear.load(std::memory_order_relaxed);
+            if (paramsObj->hasProperty("gain") || std::abs(preLin - 1.0f) > 1e-5f)
+                paramsObj->setProperty("gain", static_cast<double>(juce::Decibels::gainToDecibels(preLin)));
+        }
+    }
+
+    return juce::JSON::toString(parsed, true);
+}
+
 void AudioTrackEngine::TrackFxChain::process(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     const int numSamples = buffer.getNumSamples();
     if (numSamples <= 0)
         return;
 
+    const int numCh = buffer.getNumChannels();
+
     for (auto& slot : slots)
     {
         if (!slot.enabled || !slot.processor)
             continue;
 
-        if (std::abs(slot.preGainLinear - 1.0f) > 1e-5f)
-            buffer.applyGain(0, numSamples, slot.preGainLinear);
+        const float preGain = slot.preGainLinear.load(std::memory_order_relaxed);
+        const float postGain = slot.postGainLinear.load(std::memory_order_relaxed);
+        const auto routing = static_cast<TrackFxSlot::SlotRouting>(
+            juce::jlimit(0, 2, slot.routing.load(std::memory_order_relaxed)));
 
-        slot.processor->processBlock(buffer, midi);
+        if (routing == TrackFxSlot::SlotRouting::Stereo || numCh < 2 || msScratch.getNumSamples() <= 0)
+        {
+            if (std::abs(preGain - 1.0f) > 1e-5f)
+                buffer.applyGain(0, numSamples, preGain);
 
-        if (std::abs(slot.postGainLinear - 1.0f) > 1e-5f)
-            buffer.applyGain(0, numSamples, slot.postGainLinear);
+            slot.processor->processBlock(buffer, midi);
+
+            if (std::abs(postGain - 1.0f) > 1e-5f)
+                buffer.applyGain(0, numSamples, postGain);
+        }
+        else
+        {
+            // Zero-alloc MidOnly or SideOnly slot wrapper using pre-allocated msScratch
+            const int maxChunk = juce::jmax(1, msScratch.getNumSamples());
+            float* baseL = buffer.getWritePointer(0);
+            float* baseR = buffer.getWritePointer(1);
+            float* scratchPreserved = msScratch.getWritePointer(
+                routing == TrackFxSlot::SlotRouting::MidOnly ? 1 : 0);
+
+            for (int offset = 0; offset < numSamples; offset += maxChunk)
+            {
+                const int chunkLen = juce::jmin(maxChunk, numSamples - offset);
+                float* chL = baseL + offset;
+                float* chR = baseR + offset;
+
+                if (routing == TrackFxSlot::SlotRouting::MidOnly)
+                {
+                    for (int i = 0; i < chunkLen; ++i)
+                    {
+                        const float l = chL[i];
+                        const float r = chR[i];
+                        const float m = 0.5f * (l + r);
+                        scratchPreserved[i] = 0.5f * (l - r); // Preserve untouched Side
+                        chL[i] = m;
+                        chR[i] = m;
+                    }
+                }
+                else // SideOnly
+                {
+                    for (int i = 0; i < chunkLen; ++i)
+                    {
+                        const float l = chL[i];
+                        const float r = chR[i];
+                        scratchPreserved[i] = 0.5f * (l + r); // Preserve untouched Mid
+                        const float s = 0.5f * (l - r);
+                        chL[i] = s;
+                        chR[i] = s;
+                    }
+                }
+
+                float* subPtrs[2] = { chL, chR };
+                juce::AudioBuffer<float> subView(subPtrs, 2, chunkLen);
+
+                if (std::abs(preGain - 1.0f) > 1e-5f)
+                    subView.applyGain(0, chunkLen, preGain);
+
+                slot.processor->processBlock(subView, midi);
+
+                if (std::abs(postGain - 1.0f) > 1e-5f)
+                    subView.applyGain(0, chunkLen, postGain);
+
+                if (routing == TrackFxSlot::SlotRouting::MidOnly)
+                {
+                    for (int i = 0; i < chunkLen; ++i)
+                    {
+                        const float mPrime = 0.5f * (chL[i] + chR[i]);
+                        const float s = scratchPreserved[i];
+                        chL[i] = mPrime + s;
+                        chR[i] = mPrime - s;
+                    }
+                }
+                else // SideOnly
+                {
+                    for (int i = 0; i < chunkLen; ++i)
+                    {
+                        const float m = scratchPreserved[i];
+                        const float sPrime = 0.5f * (chL[i] + chR[i]);
+                        chL[i] = m + sPrime;
+                        chR[i] = m - sPrime;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -648,6 +1054,18 @@ void AudioTrackEngine::prepareToPlay(double sampleRate, int maxBlockSize)
             if (!t)
                 continue;
             t->hpf.reset();
+            t->continuousHpf.reset();
+            t->continuousLpf.reset();
+            t->smoothedGainTrim.reset(sr, 0.005);
+            t->smoothedGainTrimSampleRate = sr;
+            t->smoothedGainTrim.setCurrentAndTargetValue(
+                juce::Decibels::decibelsToGain(sanitizeGainTrimDb(t->gainTrimDb.load(std::memory_order_relaxed))));
+            t->hadClipSignalPrevBlock = false;
+            if (auto clips = t->getClipsSnapshot())
+            {
+                for (const auto& entry : *clips)
+                    entry.lastLinearGain.store(-1.0f);
+            }
             t->fxStateDirty = false;
             t->dspResetRequested.store(false, std::memory_order_relaxed);
 
@@ -657,7 +1075,7 @@ void AudioTrackEngine::prepareToPlay(double sampleRate, int maxBlockSize)
                                           || curFx->preparedBlockSize < bs;
                 if (needsRebuild && curFx->sourceJson.isNotEmpty())
                 {
-                    auto rebuilt = buildPreparedFxChain(juce::JSON::parse(curFx->sourceJson),
+                    auto rebuilt = buildPreparedFxChain(juce::JSON::parse(curFx->exportCurrentJson()),
                                                         sr,
                                                         bs);
                     if (auto old = t->swapFxChainSnapshot(std::move(rebuilt)))
@@ -685,6 +1103,9 @@ void AudioTrackEngine::releaseResources()
             if (t)
             {
                 t->hpf.reset();
+                t->continuousHpf.reset();
+                t->continuousLpf.reset();
+                t->hadClipSignalPrevBlock = false;
                 if (auto fx = t->getFxChainSnapshot())
                     fx->reset();
                 t->inputPeak.store(0.0f, std::memory_order_relaxed);
@@ -778,8 +1199,11 @@ void AudioTrackEngine::addOrUpdateTrack(const AudioTrackConfig& config)
     track->soloed.store(config.soloed, std::memory_order_relaxed);
     track->armed.store(config.armed, std::memory_order_relaxed);
     track->inputTrimDb.store(juce::jlimit(-24.0f, 24.0f, config.inputTrimDb), std::memory_order_relaxed);
+    track->gainTrimDb.store(sanitizeGainTrimDb(config.gainTrimDb), std::memory_order_relaxed);
     track->phaseInvert.store(config.phaseInvert, std::memory_order_relaxed);
     track->hpfMode.store(static_cast<int>(config.hpfMode), std::memory_order_relaxed);
+    track->hpfCutoffHz.store(sanitizeHpfCutoffHz(config.hpfCutoffHz), std::memory_order_relaxed);
+    track->lpfCutoffHz.store(sanitizeLpfCutoffHz(config.lpfCutoffHz), std::memory_order_relaxed);
     track->inputChannelIndex.store(juce::jmax(0, config.inputChannelIndex), std::memory_order_relaxed);
     track->isStereoInput.store(config.isStereoInput, std::memory_order_relaxed);
     track->monitorMode.store(static_cast<int>(config.monitorMode), std::memory_order_relaxed);
@@ -875,8 +1299,11 @@ bool AudioTrackEngine::getTrackConfig(int trackId, AudioTrackConfig& outConfig) 
     outConfig.soloed = t->soloed.load(std::memory_order_relaxed);
     outConfig.armed = t->armed.load(std::memory_order_relaxed);
     outConfig.inputTrimDb = t->inputTrimDb.load(std::memory_order_relaxed);
+    outConfig.gainTrimDb = t->gainTrimDb.load(std::memory_order_relaxed);
     outConfig.phaseInvert = t->phaseInvert.load(std::memory_order_relaxed);
     outConfig.hpfMode = static_cast<AudioHpfMode>(t->hpfMode.load(std::memory_order_relaxed));
+    outConfig.hpfCutoffHz = t->hpfCutoffHz.load(std::memory_order_relaxed);
+    outConfig.lpfCutoffHz = t->lpfCutoffHz.load(std::memory_order_relaxed);
     outConfig.inputChannelIndex = t->inputChannelIndex.load(std::memory_order_relaxed);
     outConfig.isStereoInput = t->isStereoInput.load(std::memory_order_relaxed);
     outConfig.monitorMode = static_cast<AudioMonitorMode>(t->monitorMode.load(std::memory_order_relaxed));
@@ -959,7 +1386,7 @@ std::vector<AudioTrackEngine::TrackMuteSoloSnapshot> AudioTrackEngine::snapshotT
                     const double totalAssetSec = static_cast<double>(entry.asset->numSamples) / entry.asset->sampleRate;
                     const double maxAvailSec = juce::jmax(0.0, totalAssetSec - srcOffsetSec);
                     const double durSec = (clip.durationSeconds > 0.0)
-                        ? juce::jmin(clip.durationSeconds, maxAvailSec)
+                        ? (clip.loopEnabled ? clip.durationSeconds : juce::jmin(clip.durationSeconds, maxAvailSec))
                         : maxAvailSec;
                     if (durSec <= 0.0)
                         continue;
@@ -1009,6 +1436,19 @@ void AudioTrackEngine::setTrackInputTrimDb(int trackId, float trimDb)
         t->inputTrimDb.store(juce::jlimit(-24.0f, 24.0f, trimDb), std::memory_order_relaxed);
 }
 
+void AudioTrackEngine::setTrackGainTrimDb(int trackId, float trimDb)
+{
+    if (auto t = findTrack(trackId))
+        t->gainTrimDb.store(sanitizeGainTrimDb(trimDb), std::memory_order_relaxed);
+}
+
+float AudioTrackEngine::getTrackGainTrimDb(int trackId) const
+{
+    if (auto t = findTrack(trackId))
+        return t->gainTrimDb.load(std::memory_order_relaxed);
+    return 0.0f;
+}
+
 void AudioTrackEngine::setTrackPhaseInvert(int trackId, bool inverted)
 {
     if (auto t = findTrack(trackId))
@@ -1019,6 +1459,32 @@ void AudioTrackEngine::setTrackHpfMode(int trackId, AudioHpfMode mode)
 {
     if (auto t = findTrack(trackId))
         t->hpfMode.store(static_cast<int>(mode), std::memory_order_relaxed);
+}
+
+void AudioTrackEngine::setTrackHpfCutoffHz(int trackId, float hz)
+{
+    if (auto t = findTrack(trackId))
+        t->hpfCutoffHz.store(sanitizeHpfCutoffHz(hz), std::memory_order_relaxed);
+}
+
+float AudioTrackEngine::getTrackHpfCutoffHz(int trackId) const
+{
+    if (auto t = findTrack(trackId))
+        return t->hpfCutoffHz.load(std::memory_order_relaxed);
+    return 0.0f;
+}
+
+void AudioTrackEngine::setTrackLpfCutoffHz(int trackId, float hz)
+{
+    if (auto t = findTrack(trackId))
+        t->lpfCutoffHz.store(sanitizeLpfCutoffHz(hz), std::memory_order_relaxed);
+}
+
+float AudioTrackEngine::getTrackLpfCutoffHz(int trackId) const
+{
+    if (auto t = findTrack(trackId))
+        return t->lpfCutoffHz.load(std::memory_order_relaxed);
+    return 20000.0f;
 }
 
 void AudioTrackEngine::setTrackInputChannel(int trackId, int inputChannelIndex, bool isStereoInput)
@@ -1055,10 +1521,12 @@ AudioTrackEngine::TrackFxChainPtr AudioTrackEngine::buildPreparedFxChain(const j
     chain->preparedSampleRate = sr;
     chain->preparedBlockSize = bs;
     chain->sourceJson = juce::JSON::toString(chainJson, true);
+    chain->msScratch.setSize(2, bs, false, true, false);
     chain->slots.reserve(static_cast<size_t>(chainArray->size()));
 
-    for (const auto& fxVar : *chainArray)
+    for (int jsonIdx = 0; jsonIdx < chainArray->size(); ++jsonIdx)
     {
+        const auto& fxVar = chainArray->getReference(jsonIdx);
         const juce::String rawType = fxVar.getProperty("type", "").toString().trim().toLowerCase();
         if (rawType.isEmpty())
             continue;
@@ -1082,51 +1550,49 @@ AudioTrackEngine::TrackFxChainPtr AudioTrackEngine::buildPreparedFxChain(const j
         slot.id = fxId.isNotEmpty() ? fxId : juce::Uuid().toString();
         slot.type = rawType;
         slot.enabled = enabled;
+        slot.sourceJsonIndex = jsonIdx;
+        slot.routing.store(juce::jlimit(0, 2, static_cast<int>(std::lround(getParam("routing", 0.0f)))),
+                           std::memory_order_relaxed);
 
         if (rawType == "eq" || rawType == "equalizer")
         {
             auto eq = std::make_unique<Audio::EQProcessor>();
             eq->setPlayConfigDetails(2, 2, sr, bs);
-            eq->prepareToPlay(sr, bs);
             eq->setLowFreq(getParam("low_freq", 200.0f));
             eq->setHighFreq(getParam("high_freq", 5000.0f));
             eq->setLowGain(getParam("low_gain", 0.0f));
             eq->setMidGain(getParam("mid_gain", 0.0f));
             eq->setHighGain(getParam("high_gain", 0.0f));
             eq->setEnabled(enabled);
+            eq->prepareToPlay(sr, bs);
             slot.processor = std::move(eq);
         }
         else if (rawType == "compressor" || rawType == "comp")
         {
             auto comp = std::make_unique<Audio::CompressorProcessor>();
             comp->setPlayConfigDetails(2, 2, sr, bs);
-            comp->prepareToPlay(sr, bs);
             comp->setThreshold(getParam("threshold", -18.0f));
             comp->setRatio(getParam("ratio", 4.0f));
             comp->setAttack(getParam("attack", 12.0f));
             comp->setRelease(getParam("release", 140.0f));
             comp->setEnabled(enabled);
+            comp->prepareToPlay(sr, bs);
             const float makeupDb = juce::jlimit(-12.0f, 24.0f, getParam("makeup", 0.0f));
-            slot.postGainLinear = juce::Decibels::decibelsToGain(makeupDb);
+            slot.postGainLinear.store(juce::Decibels::decibelsToGain(makeupDb), std::memory_order_relaxed);
             slot.processor = std::move(comp);
         }
         else if (rawType == "reverb" || rawType == "rev")
         {
             auto rev = std::make_unique<Audio::ReverbProcessor>();
             rev->setPlayConfigDetails(2, 2, sr, bs);
-            rev->prepareToPlay(sr, bs);
             const bool hasSize = hasParam("room_size");
             const bool hasDecay = hasParam("decay");
-            float roomSize = getParam("room_size", 0.55f);
+            if (hasSize)
+                rev->setRoomSize(getParam("room_size", 0.55f));
             if (hasDecay)
-            {
-                // Map UI Decay (0.2s..10s) smoothly into JUCE Reverb roomSize so BOTH Size and Decay knobs work
-                const float decayNorm = juce::jlimit(0.05f, 0.98f, (getParam("decay", 2.2f) - 0.1f) / 6.0f);
-                roomSize = hasSize
-                    ? juce::jlimit(0.05f, 0.98f, 0.5f * juce::jlimit(0.0f, 1.0f, roomSize) + 0.5f * decayNorm)
-                    : decayNorm;
-            }
-            rev->setRoomSize(roomSize);
+                rev->setDecaySeconds(getParam("decay", 2.2f));
+            if (!hasSize && !hasDecay)
+                rev->setRoomSize(0.55f);
             rev->setDamping(getParam("damping", 0.45f));
             if (hasParam("wet") || hasParam("dry"))
             {
@@ -1135,12 +1601,11 @@ AudioTrackEngine::TrackFxChainPtr AudioTrackEngine::buildPreparedFxChain(const j
             }
             else
             {
-                const float mix = juce::jlimit(0.0f, 1.0f, getParam("mix", 0.28f));
-                rev->setWetLevel(mix);
-                rev->setDryLevel(1.0f - mix * 0.5f); // Keep vocal dry presence natural while blending reverb
+                rev->setMix(getParam("mix", 0.28f));
             }
             rev->setWidth(getParam("width", 1.0f));
             rev->setEnabled(enabled);
+            rev->prepareToPlay(sr, bs);
             slot.hasTail = true;
             slot.processor = std::move(rev);
         }
@@ -1148,7 +1613,6 @@ AudioTrackEngine::TrackFxChainPtr AudioTrackEngine::buildPreparedFxChain(const j
         {
             auto dly = std::make_unique<Audio::DelayProcessor>();
             dly->setPlayConfigDetails(2, 2, sr, bs);
-            dly->prepareToPlay(sr, bs);
             float timeMs = 280.0f;
             if (hasParam("time_ms")) timeMs = getParam("time_ms", 280.0f);
             else if (hasParam("time")) timeMs = getParam("time", 280.0f);
@@ -1162,11 +1626,10 @@ AudioTrackEngine::TrackFxChainPtr AudioTrackEngine::buildPreparedFxChain(const j
             }
             else
             {
-                const float mix = juce::jlimit(0.0f, 1.0f, getParam("mix", 0.30f));
-                dly->setWetLevel(mix);
-                dly->setDryLevel(1.0f - mix * 0.5f);
+                dly->setMix(getParam("mix", 0.30f));
             }
             dly->setEnabled(enabled);
+            dly->prepareToPlay(sr, bs);
             slot.hasTail = true;
             slot.processor = std::move(dly);
         }
@@ -1174,31 +1637,80 @@ AudioTrackEngine::TrackFxChainPtr AudioTrackEngine::buildPreparedFxChain(const j
         {
             auto sat = std::make_unique<Audio::SaturationProcessor>();
             sat->setPlayConfigDetails(2, 2, sr, bs);
-            sat->prepareToPlay(sr, bs);
-            float drive = getParam("drive", 0.35f);
-            if (drive > 1.0f)
-                drive = juce::jlimit(0.0f, 1.0f, drive / 100.0f);
-            sat->setDrive(drive);
+            sat->setParameterByName("drive", getParam("drive", 0.35f));
             sat->setMix(getParam("mix", 0.5f));
             sat->setEnabled(enabled);
-            const float outDb = juce::jlimit(-12.0f, 12.0f, getParam("output", 0.0f));
-            slot.postGainLinear = juce::Decibels::decibelsToGain(outDb);
+            sat->prepareToPlay(sr, bs);
+            const float outDb = juce::jlimit(-12.0f, 12.0f,
+                hasParam("output") ? getParam("output", 0.0f) : getParam("output_db", 0.0f));
+            slot.postGainLinear.store(juce::Decibels::decibelsToGain(outDb), std::memory_order_relaxed);
             slot.processor = std::move(sat);
         }
         else if (rawType == "limiter" || rawType == "lim")
         {
             auto lim = std::make_unique<Audio::LimiterProcessor>();
             lim->setPlayConfigDetails(2, 2, sr, bs);
-            lim->prepareToPlay(sr, bs);
             const float ceilingDb = hasParam("ceiling")
                 ? getParam("ceiling", -1.0f)
                 : getParam("threshold", -1.0f);
             lim->setThreshold(ceilingDb);
             lim->setRelease(getParam("release", 80.0f));
             lim->setEnabled(enabled);
+            lim->prepareToPlay(sr, bs);
             const float inputDriveDb = juce::jlimit(0.0f, 18.0f, getParam("gain", 0.0f));
-            slot.preGainLinear = juce::Decibels::decibelsToGain(inputDriveDb);
+            slot.preGainLinear.store(juce::Decibels::decibelsToGain(inputDriveDb), std::memory_order_relaxed);
             slot.processor = std::move(lim);
+        }
+        else if (rawType == "clipper" || rawType == "clip")
+        {
+            auto clip = std::make_unique<Audio::ClipperProcessor>();
+            clip->setPlayConfigDetails(2, 2, sr, bs);
+            clip->setDriveDb(hasParam("drive_db") ? getParam("drive_db", 0.0f) : getParam("drive", 0.0f));
+            clip->setCeilingDb(hasParam("ceiling_db") ? getParam("ceiling_db", -0.3f) : getParam("ceiling", -0.3f));
+            clip->setKnee(getParam("knee", 0.35f));
+            clip->setMix(getParam("mix", 1.0f));
+            clip->setOutputDb(hasParam("output_db") ? getParam("output_db", 0.0f) : getParam("output", 0.0f));
+            const float deltaVal = hasParam("delta") ? getParam("delta", 0.0f) : getParam("delta_mode", 0.0f);
+            clip->setDelta(deltaVal >= 0.5f);
+            clip->setOversample(getParam("oversample", 0.0f) >= 0.5f);
+            clip->setEnabled(enabled);
+            clip->prepareToPlay(sr, bs);
+            slot.processor = std::move(clip);
+        }
+        else if (rawType == "transient" || rawType == "tran" || rawType == "transient_shaper")
+        {
+            auto tran = std::make_unique<Audio::TransientShaperProcessor>();
+            tran->setPlayConfigDetails(2, 2, sr, bs);
+            tran->setAttackDb(hasParam("attack_db") ? getParam("attack_db", 0.0f) : getParam("attack", 0.0f));
+            tran->setSustainDb(hasParam("sustain_db") ? getParam("sustain_db", 0.0f) : getParam("sustain", 0.0f));
+            tran->setSidechainHpfHz(getParam("sc_hpf_hz", 20.0f));
+            tran->setSensitivityMs(getParam("sensitivity_ms", 15.0f));
+            tran->setMix(getParam("mix", 1.0f));
+            tran->setOutputDb(hasParam("output_db") ? getParam("output_db", 0.0f) : getParam("output", 0.0f));
+            tran->setEnabled(enabled);
+            tran->prepareToPlay(sr, bs);
+            slot.processor = std::move(tran);
+        }
+        else if (rawType == "multiband" || rawType == "xover" || rawType == "mb")
+        {
+            auto mb = std::make_unique<Audio::MultibandProcessor>();
+            mb->setPlayConfigDetails(2, 2, sr, bs);
+            mb->setXoverLowHz(hasParam("xover_low_hz") ? getParam("xover_low_hz", 180.0f) : getParam("xo1_hz", 180.0f));
+            mb->setXoverHighHz(hasParam("xover_high_hz") ? getParam("xover_high_hz", 3200.0f) : getParam("xo2_hz", 3200.0f));
+            mb->setLowGainDb(hasParam("low_gain_db") ? getParam("low_gain_db", 0.0f) : getParam("low_gain", 0.0f));
+            mb->setMidGainDb(hasParam("mid_gain_db") ? getParam("mid_gain_db", 0.0f) : getParam("mid_gain", 0.0f));
+            mb->setHighGainDb(hasParam("high_gain_db") ? getParam("high_gain_db", 0.0f) : getParam("high_gain", 0.0f));
+            mb->setLowWidth(getParam("low_width", 1.0f));
+            mb->setMidWidth(getParam("mid_width", 1.0f));
+            mb->setHighWidth(getParam("high_width", 1.0f));
+            const float soloVal = hasParam("band_solo") ? getParam("band_solo", 0.0f) : getParam("solo", 0.0f);
+            mb->setBandSolo(static_cast<int>(std::lround(soloVal)));
+            mb->setLowMute(getParam("low_mute", 0.0f) >= 0.5f);
+            mb->setMidMute(getParam("mid_mute", 0.0f) >= 0.5f);
+            mb->setHighMute(getParam("high_mute", 0.0f) >= 0.5f);
+            mb->setEnabled(enabled);
+            mb->prepareToPlay(sr, bs);
+            slot.processor = std::move(mb);
         }
         else if (rawType == "gain")
         {
@@ -1228,10 +1740,12 @@ AudioTrackEngine::TrackFxChainPtr AudioTrackEngine::buildPreparedFxChain(const j
         {
             auto ms = std::make_unique<Audio::MSProcessor>();
             ms->setPlayConfigDetails(2, 2, sr, bs);
-            ms->prepareToPlay(sr, bs);
             ms->setWidth(getParam("width", 1.0f));
-            ms->setMidGain(getParam("mid_gain", 0.0f));
-            ms->setSideGain(getParam("side_gain", 0.0f));
+            ms->setMidGain(hasParam("mid_gain") ? getParam("mid_gain", 0.0f) : getParam("mid_gain_db", 0.0f));
+            ms->setSideGain(hasParam("side_gain") ? getParam("side_gain", 0.0f) : getParam("side_gain_db", 0.0f));
+            ms->setXoverHz(hasParam("xover_hz") ? getParam("xover_hz", 0.0f) : getParam("bass_mono_hz", 0.0f));
+            ms->setEnabled(enabled);
+            ms->prepareToPlay(sr, bs);
             ms->reset();
             slot.processor = std::move(ms);
         }
@@ -1239,20 +1753,20 @@ AudioTrackEngine::TrackFxChainPtr AudioTrackEngine::buildPreparedFxChain(const j
         {
             auto flt = std::make_unique<AudioTrackFilterProcessor>();
             flt->setPlayConfigDetails(2, 2, sr, bs);
-            flt->prepareToPlay(sr, bs);
             flt->setCutoffNormalizedOrHz(getParam("cutoff", 0.7f));
             flt->setResonance(getParam("resonance", 0.25f));
             flt->setMix(getParam("mix", 1.0f));
+            flt->prepareToPlay(sr, bs);
             slot.processor = std::move(flt);
         }
         else if (rawType == "chorus")
         {
             auto chr = std::make_unique<AudioTrackChorusProcessor>();
             chr->setPlayConfigDetails(2, 2, sr, bs);
-            chr->prepareToPlay(sr, bs);
             chr->setRate(getParam("rate", 1.2f));
             chr->setDepth(getParam("depth", 0.45f));
             chr->setMix(getParam("mix", 0.35f));
+            chr->prepareToPlay(sr, bs);
             slot.hasTail = true;
             slot.processor = std::move(chr);
         }
@@ -1294,11 +1808,12 @@ bool AudioTrackEngine::setTrackFXChain(int trackId, const juce::var& chainJson)
     const int bs = preparedBlockSize.load(std::memory_order_acquire);
     const juce::String normalizedJson = juce::JSON::toString(chainJson, true);
     if (curChain
+        && !curChain->liveParamsMutated.load(std::memory_order_acquire)
         && curChain->sourceJson == normalizedJson
         && std::abs(curChain->preparedSampleRate - sr) < 0.5
         && curChain->preparedBlockSize >= bs)
     {
-        return true; // Identical chain already prepared at current rate — preserve live reverb/delay tails!
+        return true; // Identical chain already prepared at current rate -- preserve live reverb/delay tails!
     }
 
     auto nextChain = buildPreparedFxChain(chainJson, sr, bs);
@@ -1318,6 +1833,20 @@ bool AudioTrackEngine::setTrackFXChainFromJsonString(int trackId, const juce::St
     return setTrackFXChain(trackId, juce::JSON::parse(jsonText));
 }
 
+bool AudioTrackEngine::setTrackFXParameterLive(int trackId,
+                                               const juce::String& slotId,
+                                               const juce::String& paramKey,
+                                               float value) noexcept
+{
+    auto track = findTrack(trackId);
+    if (!track)
+        return false;
+    auto fx = track->getFxChainSnapshot();
+    if (!fx)
+        return false;
+    return fx->updateSlotParameter(slotId, paramKey, value);
+}
+
 void AudioTrackEngine::clearTrackFXChain(int trackId)
 {
     if (auto track = findTrack(trackId))
@@ -1332,7 +1861,7 @@ juce::String AudioTrackEngine::getTrackFXChainJson(int trackId) const
     if (auto track = findTrack(trackId))
     {
         if (auto fx = track->getFxChainSnapshot())
-            return fx->sourceJson;
+            return fx->exportCurrentJson();
     }
     return {};
 }
@@ -1353,11 +1882,25 @@ void AudioTrackEngine::resetAllTrackDspStates()
     if (!snapshot)
         return;
 
+    const double sr = preparedSampleRate.load(std::memory_order_acquire);
     for (const auto& t : *snapshot)
     {
         if (!t)
             continue;
         t->hpf.reset();
+        t->continuousHpf.reset();
+        t->continuousLpf.reset();
+        const double safeSr = (sr > 0.0) ? sr : 44100.0;
+        t->smoothedGainTrim.reset(safeSr, 0.005);
+        t->smoothedGainTrimSampleRate = safeSr;
+        t->smoothedGainTrim.setCurrentAndTargetValue(
+            juce::Decibels::decibelsToGain(sanitizeGainTrimDb(t->gainTrimDb.load(std::memory_order_relaxed))));
+        t->hadClipSignalPrevBlock = false;
+        if (auto clips = t->getClipsSnapshot())
+        {
+            for (const auto& entry : *clips)
+                entry.lastLinearGain.store(-1.0f);
+        }
         t->fxStateDirty = false;
         t->dspResetRequested.store(false, std::memory_order_relaxed);
         if (auto fx = t->getFxChainSnapshot())
@@ -1465,6 +2008,7 @@ juce::String AudioTrackEngine::addClip(int trackId,
     clip.fadeInSeconds = juce::jmax(0.0, clip.fadeInSeconds);
     clip.fadeOutSeconds = juce::jmax(0.0, clip.fadeOutSeconds);
     clip.gainDb = juce::jlimit(-60.0f, 24.0f, clip.gainDb);
+    sanitizeLoopletFracs(clip.loopStartFrac, clip.loopEndFrac);
 
     auto curClips = track->getClipsSnapshot();
 
@@ -1509,12 +2053,23 @@ juce::String AudioTrackEngine::addClip(int trackId,
                 existing.data.filePath = prevPath;
             if (asset)
                 existing.asset = asset;
+            if (!existing.liveGainDb)
+                existing.liveGainDb = std::make_shared<std::atomic<float>>(clip.gainDb);
+            else
+                existing.liveGainDb->store(clip.gainDb, std::memory_order_relaxed);
             replaced = true;
             break;
         }
     }
     if (!replaced)
-        nextClips->push_back(ClipEntry{ clip, std::move(asset) });
+    {
+        ClipEntry newEntry;
+        newEntry.data = clip;
+        newEntry.asset = std::move(asset);
+        newEntry.liveGainDb = std::make_shared<std::atomic<float>>(clip.gainDb);
+        newEntry.lastLinearGain.store(-1.0f);
+        nextClips->push_back(std::move(newEntry));
+    }
 
     track->setClipsSnapshot(std::move(nextClips));
     return clip.id;
@@ -1560,6 +2115,7 @@ juce::String AudioTrackEngine::addClipFromBuffer(int trackId,
     clip.fadeInSeconds = juce::jmax(0.0, clip.fadeInSeconds);
     clip.fadeOutSeconds = juce::jmax(0.0, clip.fadeOutSeconds);
     clip.gainDb = juce::jlimit(-60.0f, 24.0f, clip.gainDb);
+    sanitizeLoopletFracs(clip.loopStartFrac, clip.loopEndFrac);
 
     if (clip.durationSeconds <= 0.0)
     {
@@ -1576,12 +2132,23 @@ juce::String AudioTrackEngine::addClipFromBuffer(int trackId,
         {
             existing.data = clip;
             existing.asset = asset;
+            if (!existing.liveGainDb)
+                existing.liveGainDb = std::make_shared<std::atomic<float>>(clip.gainDb);
+            else
+                existing.liveGainDb->store(clip.gainDb, std::memory_order_relaxed);
             replaced = true;
             break;
         }
     }
     if (!replaced)
-        nextClips->push_back(ClipEntry{ clip, std::move(asset) });
+    {
+        ClipEntry newEntry;
+        newEntry.data = clip;
+        newEntry.asset = std::move(asset);
+        newEntry.liveGainDb = std::make_shared<std::atomic<float>>(clip.gainDb);
+        newEntry.lastLinearGain.store(-1.0f);
+        nextClips->push_back(std::move(newEntry));
+    }
     track->setClipsSnapshot(std::move(nextClips));
     return clip.id;
 }
@@ -1613,6 +2180,11 @@ bool AudioTrackEngine::updateClip(int trackId, const AudioClipData& clip)
             entry.data.fadeInSeconds = juce::jmax(0.0, entry.data.fadeInSeconds);
             entry.data.fadeOutSeconds = juce::jmax(0.0, entry.data.fadeOutSeconds);
             entry.data.gainDb = juce::jlimit(-60.0f, 24.0f, entry.data.gainDb);
+            sanitizeLoopletFracs(entry.data.loopStartFrac, entry.data.loopEndFrac);
+            if (!entry.liveGainDb)
+                entry.liveGainDb = std::make_shared<std::atomic<float>>(entry.data.gainDb);
+            else
+                entry.liveGainDb->store(entry.data.gainDb, std::memory_order_relaxed);
 
             if (pathChanged)
             {
@@ -1639,6 +2211,66 @@ bool AudioTrackEngine::updateClip(int trackId, const AudioClipData& clip)
         track->setClipsSnapshot(std::move(nextClips));
 
     return updated;
+}
+
+bool AudioTrackEngine::setClipGainDbLive(int trackId, const juce::String& clipId, float gainDb) noexcept
+{
+    if (clipId.isEmpty())
+        return false;
+
+    auto track = findTrack(trackId);
+    if (!track)
+        return false;
+
+    auto clips = track->getClipsSnapshot();
+    if (!clips)
+        return false;
+
+    const float clamped = std::isfinite(gainDb) ? juce::jlimit(-60.0f, 24.0f, gainDb) : 0.0f;
+    for (const auto& entry : *clips)
+    {
+        if (entry.data.id == clipId && entry.liveGainDb)
+        {
+            entry.liveGainDb->store(clamped, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AudioTrackEngine::setClipGainDbLive(int trackId, int clipId, float gainDb) noexcept
+{
+    if (clipId < 0)
+        return false;
+
+    auto track = findTrack(trackId);
+    if (!track)
+        return false;
+
+    auto clips = track->getClipsSnapshot();
+    if (!clips || clips->empty())
+        return false;
+
+    const float clamped = std::isfinite(gainDb) ? juce::jlimit(-60.0f, 24.0f, gainDb) : 0.0f;
+    for (const auto& entry : *clips)
+    {
+        if (stringMatchesDecimalInt(entry.data.id, clipId) && entry.liveGainDb)
+        {
+            entry.liveGainDb->store(clamped, std::memory_order_relaxed);
+            return true;
+        }
+    }
+
+    if (static_cast<size_t>(clipId) < clips->size())
+    {
+        const auto& entry = (*clips)[static_cast<size_t>(clipId)];
+        if (entry.liveGainDb)
+        {
+            entry.liveGainDb->store(clamped, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool AudioTrackEngine::removeClip(int trackId, const juce::String& clipId)
@@ -1881,7 +2513,12 @@ std::vector<AudioClipData> AudioTrackEngine::getTrackClips(int trackId) const
 
     result.reserve(clips->size());
     for (const auto& entry : *clips)
-        result.push_back(entry.data);
+    {
+        AudioClipData d = entry.data;
+        if (entry.liveGainDb)
+            d.gainDb = entry.liveGainDb->load(std::memory_order_relaxed);
+        result.push_back(std::move(d));
+    }
 
     return result;
 }
@@ -2391,7 +3028,7 @@ void AudioTrackEngine::renderMetronomeClick(const RenderContext& ctx,
 // Clip Playback Rendering (Beat-Anchored Start, Original Pitch & Speed)
 //==============================================================================
 
-void AudioTrackEngine::renderClipToBuffer(const ClipEntry& entry,
+bool AudioTrackEngine::renderClipToBuffer(const ClipEntry& entry,
                                           double blockStartBeat,
                                           double effectiveBpm,
                                           double deviceSampleRate,
@@ -2402,7 +3039,7 @@ void AudioTrackEngine::renderClipToBuffer(const ClipEntry& entry,
     if (clip.muted || !entry.asset || !entry.asset->buffer || entry.asset->numSamples <= 0
         || entry.asset->sampleRate <= 0.0 || deviceSampleRate <= 0.0 || effectiveBpm <= 0.0)
     {
-        return;
+        return false;
     }
 
     const auto& asset = *entry.asset;
@@ -2417,11 +3054,14 @@ void AudioTrackEngine::renderClipToBuffer(const ClipEntry& entry,
     const double totalAssetSec = static_cast<double>(asset.numSamples) / asset.sampleRate;
     const double maxAvailableSec = juce::jmax(0.0, totalAssetSec - srcOffsetSec);
     const double effectiveDurSec = (clip.durationSeconds > 0.0)
-        ? juce::jmin(clip.durationSeconds, maxAvailableSec)
+        ? (clip.loopEnabled ? clip.durationSeconds : juce::jmin(clip.durationSeconds, maxAvailableSec))
         : maxAvailableSec;
 
-    if (effectiveDurSec <= 0.0 || clipElapsedAtBlockEnd <= 0.0 || clipElapsedAtBlockStart >= effectiveDurSec)
-        return;
+    if (effectiveDurSec <= 0.0 || maxAvailableSec <= 0.0
+        || clipElapsedAtBlockEnd <= 0.0 || clipElapsedAtBlockStart >= effectiveDurSec)
+    {
+        return false;
+    }
 
     const int firstSample = (clipElapsedAtBlockStart < 0.0)
         ? juce::jmax(0, static_cast<int>(std::ceil(-clipElapsedAtBlockStart * deviceSampleRate - 1e-9)))
@@ -2431,17 +3071,63 @@ void AudioTrackEngine::renderClipToBuffer(const ClipEntry& entry,
         static_cast<int>(std::ceil((effectiveDurSec - clipElapsedAtBlockStart) * deviceSampleRate - 1e-9)));
 
     if (firstSample >= endSample)
-        return;
+        return false;
 
-    const float clipGain = juce::Decibels::decibelsToGain(juce::jlimit(-60.0f, 24.0f, clip.gainDb));
+    const float rawGainDb = entry.liveGainDb
+        ? entry.liveGainDb->load(std::memory_order_relaxed)
+        : clip.gainDb;
+    const float targetClipGain = juce::Decibels::decibelsToGain(
+        std::isfinite(rawGainDb) ? juce::jlimit(-60.0f, 24.0f, rawGainDb) : 0.0f);
+    float prevClipGain = entry.lastLinearGain.load();
+    if (prevClipGain < 0.0f || !std::isfinite(prevClipGain))
+        prevClipGain = targetClipGain;
+
+    const int activeSamples = endSample - firstSample;
+    const bool shouldRampGain = (std::abs(targetClipGain - prevClipGain) > 1e-4f) && (activeSamples > 1);
+    const int rampSamples = shouldRampGain ? juce::jmin(64, activeSamples) : 0;
+    const float gainStep = (rampSamples > 0)
+        ? (targetClipGain - prevClipGain) / static_cast<float>(rampSamples)
+        : 0.0f;
+
     const double fadeInSec = juce::jlimit(0.0, effectiveDurSec, clip.fadeInSeconds);
     const double fadeOutSec = juce::jlimit(0.0, effectiveDurSec, clip.fadeOutSeconds);
     const double invDeviceSr = 1.0 / deviceSampleRate;
+    const double maxSrcSamplePos = static_cast<double>(asset.numSamples - 1);
+
+    const bool useLoop = clip.loopEnabled;
+    const bool useReverse = clip.reverse;
+
+    // Precompute Looplet region & 5 ms raised-cosine overlap-add crossfade parameters
+    double loopStartSec = srcOffsetSec;
+    double loopEndSec = srcOffsetSec + maxAvailableSec;
+    double loopLenSec = maxAvailableSec;
+    double xfadeSec = 0.0;
+    double periodSec = maxAvailableSec;
+    if (useLoop)
+    {
+        float sFrac = clip.loopStartFrac;
+        float eFrac = clip.loopEndFrac;
+        sanitizeLoopletFracs(sFrac, eFrac);
+        loopStartSec = srcOffsetSec + static_cast<double>(sFrac) * maxAvailableSec;
+        loopEndSec = srcOffsetSec + static_cast<double>(eFrac) * maxAvailableSec;
+        loopLenSec = juce::jmax(1.0 / asset.sampleRate, loopEndSec - loopStartSec);
+        xfadeSec = juce::jmin(0.005, loopLenSec * 0.25);
+        periodSec = juce::jmax(1.0 / asset.sampleRate, loopLenSec - xfadeSec);
+    }
 
     const float* srcL = asset.buffer->getReadPointer(0);
     const float* srcR = (asset.buffer->getNumChannels() > 1) ? asset.buffer->getReadPointer(1) : srcL;
     float* dstL = destBuffer.getWritePointer(0);
     float* dstR = (destBuffer.getNumChannels() > 1) ? destBuffer.getWritePointer(1) : nullptr;
+
+    auto readStereoAtTime = [&](double srcTimeSec, float& outL, float& outR) noexcept
+    {
+        const double srcPos = juce::jlimit(0.0, maxSrcSamplePos, srcTimeSec * asset.sampleRate);
+        outL = catmullRomSample(srcL, asset.numSamples, srcPos);
+        outR = (srcR != srcL) ? catmullRomSample(srcR, asset.numSamples, srcPos) : outL;
+        if (!std::isfinite(outL)) outL = 0.0f;
+        if (!std::isfinite(outR)) outR = 0.0f;
+    };
 
     for (int i = firstSample; i < endSample; ++i)
     {
@@ -2449,11 +3135,67 @@ void AudioTrackEngine::renderClipToBuffer(const ClipEntry& entry,
         if (t < 0.0 || t >= effectiveDurSec)
             continue;
 
-        const double srcPos = (srcOffsetSec + t) * asset.sampleRate;
-        const float sampleL = catmullRomSample(srcL, asset.numSamples, srcPos);
-        const float sampleR = (srcR != srcL) ? catmullRomSample(srcR, asset.numSamples, srcPos) : sampleL;
+        float sampleL = 0.0f;
+        float sampleR = 0.0f;
 
-        float env = clipGain;
+        if (!useLoop)
+        {
+            const double srcTimeSec = useReverse
+                ? (srcOffsetSec + (effectiveDurSec - t))
+                : (srcOffsetSec + t);
+            readStereoAtTime(srcTimeSec, sampleL, sampleR);
+        }
+        else if (t < periodSec || xfadeSec <= 1e-6)
+        {
+            const double u = (periodSec > 1e-9) ? std::fmod(t, periodSec) : 0.0;
+            const double srcTimeSec = useReverse ? (loopEndSec - u) : (loopStartSec + u);
+            readStereoAtTime(srcTimeSec, sampleL, sampleR);
+        }
+        else
+        {
+            double posInPeriod = std::fmod(t, periodSec);
+            if (posInPeriod < 0.0)
+                posInPeriod += periodSec;
+
+            if (posInPeriod < xfadeSec)
+            {
+                // Seamless 5 ms raised-cosine overlap-add crossfade across loop wrap boundary
+                const double alpha = juce::jlimit(0.0, 1.0, posInPeriod / xfadeSec);
+                const float wHead = static_cast<float>(0.5 * (1.0 - std::cos(juce::MathConstants<double>::pi * alpha)));
+                const float wTail = 1.0f - wHead;
+
+                const double uHead = posInPeriod;
+                const double uTail = juce::jmin(loopLenSec, periodSec + posInPeriod);
+
+                const double headTime = useReverse ? (loopEndSec - uHead) : (loopStartSec + uHead);
+                const double tailTime = useReverse ? (loopEndSec - uTail) : (loopStartSec + uTail);
+
+                float headL = 0.0f, headR = 0.0f;
+                float tailL = 0.0f, tailR = 0.0f;
+                readStereoAtTime(headTime, headL, headR);
+                readStereoAtTime(tailTime, tailL, tailR);
+
+                sampleL = headL * wHead + tailL * wTail;
+                sampleR = headR * wHead + tailR * wTail;
+            }
+            else
+            {
+                const double srcTimeSec = useReverse
+                    ? (loopEndSec - posInPeriod)
+                    : (loopStartSec + posInPeriod);
+                readStereoAtTime(srcTimeSec, sampleL, sampleR);
+            }
+        }
+
+        float currentClipGain = targetClipGain;
+        if (shouldRampGain)
+        {
+            const int rampIdx = i - firstSample;
+            if (rampIdx < rampSamples)
+                currentClipGain = prevClipGain + gainStep * static_cast<float>(rampIdx + 1);
+        }
+
+        float env = currentClipGain;
         if (fadeInSec > 0.0 && t < fadeInSec)
             env *= static_cast<float>(t / fadeInSec);
         if (fadeOutSec > 0.0)
@@ -2467,6 +3209,9 @@ void AudioTrackEngine::renderClipToBuffer(const ClipEntry& entry,
         if (dstR != nullptr)
             dstR[i] += sampleR * env;
     }
+
+    entry.lastLinearGain.store(targetClipGain);
+    return true;
 }
 
 //==============================================================================
@@ -2622,6 +3367,13 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
             if (track->dspResetRequested.exchange(false, std::memory_order_acq_rel))
             {
                 track->hpf.reset();
+                track->continuousHpf.reset();
+                track->continuousLpf.reset();
+                track->smoothedGainTrim.reset(sr, 0.005);
+                track->smoothedGainTrimSampleRate = sr;
+                track->smoothedGainTrim.setCurrentAndTargetValue(
+                    juce::Decibels::decibelsToGain(sanitizeGainTrimDb(track->gainTrimDb.load(std::memory_order_relaxed))));
+                track->hadClipSignalPrevBlock = false;
                 if (fxChain)
                     fxChain->reset();
                 track->fxStateDirty = false;
@@ -2630,6 +3382,9 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
             if (silencedByMix)
             {
                 track->hpf.reset();
+                track->continuousHpf.reset();
+                track->continuousLpf.reset();
+                track->hadClipSignalPrevBlock = false;
                 if (track->fxStateDirty && fxChain)
                     fxChain->reset();
                 track->fxStateDirty = false;
@@ -2638,9 +3393,68 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                 continue;
             }
 
-            // 3. Mix track sources (live monitor + beat-anchored timeline clips)
+            // 3. Mix track sources: timeline clips -> pre-fader gainTrimDb -> + monitored inputScratch
             trackMixScratch.clear(0, numSamples);
             bool hasTrackSignal = false;
+            bool renderedAnyClipThisBlock = false;
+
+            if (ctx.transportPlaying)
+            {
+                auto clips = track->getClipsSnapshot();
+                if (clips && !clips->empty())
+                {
+                    for (const auto& entry : *clips)
+                    {
+                        if (renderClipToBuffer(entry, blockStartBeat, effectiveBpm, sr, trackMixScratch, numSamples))
+                            renderedAnyClipThisBlock = true;
+                    }
+                    hasTrackSignal = true;
+                }
+            }
+
+            // Apply pre-fader timeline gainTrimDb (-24..+24 dB) BEFORE summing monitored hardware input
+            const float targetTrimDb = sanitizeGainTrimDb(track->gainTrimDb.load(std::memory_order_relaxed));
+            const float targetTrimLinear = juce::Decibels::decibelsToGain(targetTrimDb);
+            if (std::abs(track->smoothedGainTrimSampleRate - sr) > 0.5)
+            {
+                track->smoothedGainTrim.reset(sr, 0.005);
+                track->smoothedGainTrimSampleRate = sr;
+                track->smoothedGainTrim.setCurrentAndTargetValue(targetTrimLinear);
+            }
+
+            if (!track->hadClipSignalPrevBlock)
+                track->smoothedGainTrim.setCurrentAndTargetValue(targetTrimLinear);
+            else
+                track->smoothedGainTrim.setTargetValue(targetTrimLinear);
+
+            if (renderedAnyClipThisBlock)
+            {
+                if (track->smoothedGainTrim.isSmoothing())
+                {
+                    float* ch0 = trackMixScratch.getWritePointer(0);
+                    float* ch1 = trackMixScratch.getWritePointer(1);
+                    for (int i = 0; i < numSamples; ++i)
+                    {
+                        const float g = track->smoothedGainTrim.getNextValue();
+                        ch0[i] *= g;
+                        ch1[i] *= g;
+                    }
+                }
+                else
+                {
+                    const float g = track->smoothedGainTrim.getCurrentValue();
+                    if (std::abs(g - 1.0f) > 1e-6f)
+                    {
+                        trackMixScratch.applyGain(0, 0, numSamples, g);
+                        trackMixScratch.applyGain(1, 0, numSamples, g);
+                    }
+                }
+            }
+            else
+            {
+                track->smoothedGainTrim.setCurrentAndTargetValue(targetTrimLinear);
+            }
+            track->hadClipSignalPrevBlock = renderedAnyClipThisBlock;
 
             if (shouldMonitor && hasLiveInputAudio)
             {
@@ -2649,20 +3463,12 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                 hasTrackSignal = true;
             }
 
-            if (ctx.transportPlaying)
-            {
-                auto clips = track->getClipsSnapshot();
-                if (clips && !clips->empty())
-                {
-                    for (const auto& entry : *clips)
-                        renderClipToBuffer(entry, blockStartBeat, effectiveBpm, sr, trackMixScratch, numSamples);
-                    hasTrackSignal = true;
-                }
-            }
-
             if (!hasTrackSignal)
             {
                 track->hpf.reset();
+                track->continuousHpf.reset();
+                track->continuousLpf.reset();
+                track->hadClipSignalPrevBlock = false;
                 if (track->fxStateDirty && fxChain)
                     fxChain->reset();
                 track->fxStateDirty = false;
@@ -2671,7 +3477,7 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                 continue;
             }
 
-            // 4. Channel strip DSP: Phase Invert (Ø) -> 2nd-order Butterworth HPF ->
+            // 4. Channel strip DSP: Phase Invert -> HPF/LPF ->
             //    Per-Track Live FX Inserts (audible during BOTH live monitoring & clip playback) ->
             //    Volume + Equal-Power Pan
             if (track->phaseInvert.load(std::memory_order_relaxed))
@@ -2680,8 +3486,28 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                 trackMixScratch.applyGain(1, 0, numSamples, -1.0f);
             }
 
-            const auto hpfMode = static_cast<AudioHpfMode>(track->hpfMode.load(std::memory_order_relaxed));
-            track->hpf.processBlock(trackMixScratch, numSamples, sr, hpfMode);
+            const float contHpfHz = track->hpfCutoffHz.load(std::memory_order_relaxed);
+            if (contHpfHz >= 20.0f)
+            {
+                track->hpf.reset();
+                track->continuousHpf.processBlock(trackMixScratch, numSamples, sr, static_cast<double>(contHpfHz), true);
+            }
+            else
+            {
+                track->continuousHpf.reset();
+                const auto hpfMode = static_cast<AudioHpfMode>(track->hpfMode.load(std::memory_order_relaxed));
+                track->hpf.processBlock(trackMixScratch, numSamples, sr, hpfMode);
+            }
+
+            const float contLpfHz = track->lpfCutoffHz.load(std::memory_order_relaxed);
+            if (contLpfHz < 19900.0f)
+            {
+                track->continuousLpf.processBlock(trackMixScratch, numSamples, sr, static_cast<double>(contLpfHz), false);
+            }
+            else
+            {
+                track->continuousLpf.reset();
+            }
 
             if (fxChain && fxChain->hasActiveFx())
             {

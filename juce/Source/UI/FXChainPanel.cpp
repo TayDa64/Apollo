@@ -15,37 +15,78 @@
 #include "FXChainPanel.h"
 #include "Theme/ColourScheme.h"
 #include "Theme/LayoutConstants.h"
+#include "Theme/ScientificNomenclature.h"
 #include "../Project/ProjectState.h"
+#include <algorithm>
 #include <cmath>
 
 namespace
 {
+juce::String normalizeFXType(const juce::String& rawType)
+{
+    const auto t = rawType.trim().toLowerCase();
+    if (t == "clip" || t == "clipper") return "clipper";
+    if (t == "tran" || t == "transient" || t == "transient_shaper") return "transient";
+    if (t == "ms" || t == "m/s" || t == "midside" || t == "mid_side") return "ms";
+    if (t == "multiband" || t == "xover" || t == "mb") return "multiband";
+    if (t == "equalizer" || t == "eq") return "eq";
+    if (t == "comp" || t == "compressor") return "compressor";
+    if (t == "rev" || t == "reverb") return "reverb";
+    if (t == "dly" || t == "delay") return "delay";
+    if (t == "sat" || t == "saturation" || t == "distortion") return "saturation";
+    if (t == "lim" || t == "limiter") return "limiter";
+    if (t == "chr" || t == "chorus") return "chorus";
+    if (t == "flt" || t == "filter") return "filter";
+    return t;
+}
+
 juce::Colour accentForFXType(const juce::String& rawType)
 {
-    const auto type = rawType.toLowerCase();
-    if (type == "eq" || type == "equalizer")
-        return juce::Colour(100, 200, 255);  // Sky Blue
-    if (type == "compressor" || type == "comp")
-        return juce::Colour(255, 195, 95);   // Amber
-    if (type == "reverb" || type == "rev")
-        return juce::Colour(198, 148, 255);  // Violet
-    if (type == "delay")
-        return juce::Colour(110, 238, 190);  // Mint
-    if (type == "saturation" || type == "sat" || type == "distortion")
-        return juce::Colour(255, 110, 105);  // Coral Red
-    if (type == "limiter" || type == "lim")
-        return juce::Colour(245, 224, 96);   // Gold
-    if (type == "chorus")
-        return juce::Colour(90, 235, 215);   // Teal
-    if (type == "filter")
-        return juce::Colour(255, 140, 200);  // Rose
+    const auto type = normalizeFXType(rawType);
+    if (type == "clipper")    return juce::Colour(UI::SciTerms::Accents::kClip);
+    if (type == "transient")  return juce::Colour(UI::SciTerms::Accents::kTran);
+    if (type == "ms")         return juce::Colour(UI::SciTerms::Accents::kMs);
+    if (type == "multiband")  return juce::Colour(UI::SciTerms::Accents::kXover);
+    if (type == "eq")         return juce::Colour(UI::SciTerms::Accents::kEq);
+    if (type == "compressor") return juce::Colour(UI::SciTerms::Accents::kCmp);
+    if (type == "reverb")     return juce::Colour(UI::SciTerms::Accents::kRev);
+    if (type == "delay")      return juce::Colour(UI::SciTerms::Accents::kDly);
+    if (type == "saturation") return juce::Colour(UI::SciTerms::Accents::kSat);
+    if (type == "limiter")    return juce::Colour(UI::SciTerms::Accents::kLim);
+    if (type == "chorus")     return juce::Colour(UI::SciTerms::Accents::kChr);
+    if (type == "filter")     return juce::Colour(UI::SciTerms::Accents::kFlt);
     return AppColours::primary;
+}
+
+juce::String shortCodeForFXType(const juce::String& rawType)
+{
+    const auto type = normalizeFXType(rawType);
+    if (type == "clipper")    return "CLIP";
+    if (type == "transient")  return "TRAN";
+    if (type == "ms")         return "M/S";
+    if (type == "multiband")  return "XOVER";
+    if (type == "eq")         return "EQ";
+    if (type == "compressor") return "CMP";
+    if (type == "reverb")     return "REV";
+    if (type == "delay")      return "DLY";
+    if (type == "saturation") return "SAT";
+    if (type == "limiter")    return "LIM";
+    if (type == "chorus")     return "CHR";
+    if (type == "filter")     return "FLT";
+    return "FX";
+}
+
+juce::String routingLabelForMode(int mode)
+{
+    if (mode == 1) return "M";
+    if (mode == 2) return "S";
+    return "ST";
 }
 
 void drawFXVectorIcon(juce::Graphics& g, const juce::String& rawType,
                       juce::Rectangle<float> area, juce::Colour colour)
 {
-    const auto type = rawType.toLowerCase();
+    const auto type = normalizeFXType(rawType);
     g.setColour(colour);
     const float cx = area.getCentreX();
     const float cy = area.getCentreY();
@@ -59,7 +100,58 @@ void drawFXVectorIcon(juce::Graphics& g, const juce::String& rawType,
     juce::Path p;
     const juce::PathStrokeType stroke(1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
 
-    if (type == "eq" || type == "equalizer")
+    if (type == "clipper")
+    {
+        g.setColour(colour.withAlpha(0.45f));
+        g.drawHorizontalLine((int)(top + 1.5f), left, right);
+        g.drawHorizontalLine((int)(bottom - 1.5f), left, right);
+        g.setColour(colour);
+        p.startNewSubPath(left, bottom - 2.0f);
+        p.lineTo(left + w * 0.28f, bottom - 2.0f);
+        p.cubicTo(left + w * 0.36f, bottom - 2.0f, right - w * 0.36f, top + 2.0f, right - w * 0.28f, top + 2.0f);
+        p.lineTo(right, top + 2.0f);
+        g.strokePath(p, stroke);
+    }
+    else if (type == "transient")
+    {
+        p.startNewSubPath(left, bottom - 1.0f);
+        p.lineTo(left + w * 0.22f, top);
+        p.lineTo(left + w * 0.44f, cy + h * 0.05f);
+        p.quadraticTo(right - w * 0.20f, cy + h * 0.12f, right, bottom - 1.0f);
+        g.strokePath(p, stroke);
+        g.fillEllipse(left + w * 0.22f - 2.0f, top - 1.5f, 4.0f, 4.0f);
+    }
+    else if (type == "ms")
+    {
+        // Mid vertical axis + Side stereo diamond
+        g.setColour(colour.withAlpha(0.55f));
+        g.drawVerticalLine((int)cx, top, bottom);
+        g.setColour(colour);
+        p.startNewSubPath(cx, top + 1.0f);
+        p.lineTo(right - 1.0f, cy);
+        p.lineTo(cx, bottom - 1.0f);
+        p.lineTo(left + 1.0f, cy);
+        p.closeSubPath();
+        g.strokePath(p, stroke);
+    }
+    else if (type == "multiband")
+    {
+        // 3-band crossover split curves
+        juce::Path lo, mid, hi;
+        lo.startNewSubPath(left, top + 2.0f);
+        lo.quadraticTo(left + w * 0.32f, top + 2.0f, cx - w * 0.05f, bottom - 1.0f);
+        mid.startNewSubPath(left + w * 0.20f, bottom - 1.0f);
+        mid.quadraticTo(cx, top - 1.0f, right - w * 0.20f, bottom - 1.0f);
+        hi.startNewSubPath(cx + w * 0.05f, bottom - 1.0f);
+        hi.quadraticTo(right - w * 0.32f, top + 2.0f, right, top + 2.0f);
+        g.setColour(colour.withAlpha(0.75f));
+        g.strokePath(lo, stroke);
+        g.setColour(colour);
+        g.strokePath(mid, stroke);
+        g.setColour(colour.brighter(0.25f));
+        g.strokePath(hi, stroke);
+    }
+    else if (type == "eq")
     {
         p.startNewSubPath(left, cy + h * 0.2f);
         p.cubicTo(left + w * 0.25f, cy + h * 0.2f, left + w * 0.30f, top, cx, top + h * 0.1f);
@@ -158,6 +250,14 @@ juce::Colour trackPaletteColour(int index)
 FXUnitComponent::FXUnitComponent(const FXUnit& unit)
     : fxUnit(unit)
 {
+    routingButton.setTooltip("Per-slot stereo routing: ST (Stereo), M (Mid-only center), or S (Side-only stereo difference).");
+    routingButton.onClick = [this]() {
+        const int nextMode = (getRoutingMode() + 1) % 3;
+        setRoutingMode(nextMode, true);
+    };
+    updateRoutingButtonAppearance();
+    addAndMakeVisible(routingButton);
+
     bypassButton.setClickingTogglesState(true);
     bypassButton.setToggleState(unit.enabled, juce::dontSendNotification);
     bypassButton.setButtonText(unit.enabled ? "ON" : "BYP");
@@ -165,7 +265,7 @@ FXUnitComponent::FXUnitComponent(const FXUnit& unit)
     bypassButton.setColour(juce::TextButton::buttonOnColourId, AppColours::success.withAlpha(0.32f));
     bypassButton.setColour(juce::TextButton::textColourOffId, AppColours::textDisabled);
     bypassButton.setColour(juce::TextButton::textColourOnId, AppColours::success);
-    bypassButton.setTooltip("Toggle effect active / bypass");
+    bypassButton.setTooltip("Toggle effect active / bypass.");
     bypassButton.onClick = [this]() {
         fxUnit.enabled = bypassButton.getToggleState();
         bypassButton.setButtonText(fxUnit.enabled ? "ON" : "BYP");
@@ -177,12 +277,47 @@ FXUnitComponent::FXUnitComponent(const FXUnit& unit)
 
     removeButton.setColour(juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
     removeButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
-    removeButton.setTooltip("Remove effect from chain");
+    removeButton.setTooltip("Remove effect from chain.");
     removeButton.onClick = [this]() {
         if (listener)
             listener->fxUnitRemoveRequested(this);
     };
     addAndMakeVisible(removeButton);
+}
+
+int FXUnitComponent::getRoutingMode() const noexcept
+{
+    auto it = fxUnit.parameters.find("routing");
+    if (it == fxUnit.parameters.end())
+        return 0;
+    return juce::jlimit(0, 2, (int)std::round(it->second));
+}
+
+void FXUnitComponent::setRoutingMode(int mode, bool notify)
+{
+    const int clamped = juce::jlimit(0, 2, mode);
+    fxUnit.parameters["routing"] = (float)clamped;
+    updateRoutingButtonAppearance();
+    if (notify && listener != nullptr)
+        listener->fxUnitRoutingChanged(this, clamped);
+    repaint();
+}
+
+void FXUnitComponent::updateRoutingButtonAppearance()
+{
+    const int mode = getRoutingMode();
+    routingButton.setButtonText(routingLabelForMode(mode));
+    const juce::Colour msAccent(UI::SciTerms::Accents::kMs);
+    if (mode == 0)
+    {
+        routingButton.setColour(juce::TextButton::buttonColourId, AppColours::surface.darker(0.10f));
+        routingButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    }
+    else
+    {
+        routingButton.setColour(juce::TextButton::buttonColourId, msAccent.withAlpha(0.28f));
+        routingButton.setColour(juce::TextButton::textColourOffId, msAccent.brighter(0.25f));
+    }
 }
 
 juce::Colour FXUnitComponent::getTypeColor() const
@@ -192,15 +327,7 @@ juce::Colour FXUnitComponent::getTypeColor() const
 
 juce::String FXUnitComponent::getTypeIcon() const
 {
-    if (fxUnit.type == "eq" || fxUnit.type == "equalizer") return "EQ";
-    if (fxUnit.type == "compressor" || fxUnit.type == "comp") return "CMP";
-    if (fxUnit.type == "reverb" || fxUnit.type == "rev") return "REV";
-    if (fxUnit.type == "delay") return "DLY";
-    if (fxUnit.type == "saturation" || fxUnit.type == "sat" || fxUnit.type == "distortion") return "SAT";
-    if (fxUnit.type == "limiter" || fxUnit.type == "lim") return "LIM";
-    if (fxUnit.type == "chorus") return "CHR";
-    if (fxUnit.type == "filter") return "FLT";
-    return "FX";
+    return shortCodeForFXType(fxUnit.type);
 }
 
 void FXUnitComponent::paint(juce::Graphics& g)
@@ -243,21 +370,22 @@ void FXUnitComponent::paint(juce::Graphics& g)
             g.fillRect(bounds.getRight() + 1, bounds.getY(), 3, bounds.getHeight());
     }
     
-    // Content region above bypass button
-    auto contentBounds = bounds.withTrimmedTop(6).withTrimmedBottom(20);
-    auto iconBounds = contentBounds.removeFromTop(juce::jmax(18, contentBounds.getHeight() / 2))
+    // Content region between top utility buttons and bottom bypass button
+    auto contentBounds = bounds.withTrimmedTop(18).withTrimmedBottom(20);
+    auto iconBounds = contentBounds.removeFromTop(juce::jmax(14, contentBounds.getHeight() / 2))
                           .toFloat().reduced(12.0f, 1.0f);
     drawFXVectorIcon(g, fxUnit.type, iconBounds,
                      fxUnit.enabled ? accentColour.brighter(0.25f) : AppColours::textDisabled);
     
     g.setColour(fxUnit.enabled ? AppColours::textPrimary : AppColours::textDisabled);
-    g.setFont(juce::Font(11.5f, juce::Font::bold));
+    g.setFont(juce::Font(11.0f, juce::Font::bold));
     g.drawFittedText(fxUnit.displayName, contentBounds.reduced(4, 0), juce::Justification::centred, 1);
 }
 
 void FXUnitComponent::resized()
 {
     auto bounds = getLocalBounds().reduced(3);
+    routingButton.setBounds(bounds.getX() + 2, bounds.getY() + 3, 24, 15);
     removeButton.setBounds(bounds.getRight() - 16, bounds.getY() + 3, 15, 15);
     bypassButton.setBounds(bounds.removeFromBottom(17).reduced(8, 0));
 }
@@ -269,6 +397,11 @@ void FXUnitComponent::mouseDown(const juce::MouseEvent& e)
         juce::PopupMenu menu;
         menu.addItem(1, fxUnit.enabled ? "Bypass Effect" : "Enable Effect");
         menu.addItem(2, "Duplicate Effect");
+        menu.addSeparator();
+        const int rMode = getRoutingMode();
+        menu.addItem(10, "Routing: Stereo (ST)", true, rMode == 0);
+        menu.addItem(11, "Routing: Mid Only (M)", true, rMode == 1);
+        menu.addItem(12, "Routing: Side Only (S)", true, rMode == 2);
         menu.addSeparator();
         menu.addItem(3, "Remove Effect");
 
@@ -289,6 +422,10 @@ void FXUnitComponent::mouseDown(const juce::MouseEvent& e)
                 else if (result == 3)
                 {
                     safeThis->listener->fxUnitRemoveRequested(safeThis.getComponent());
+                }
+                else if (result >= 10 && result <= 12)
+                {
+                    safeThis->setRoutingMode(result - 10, true);
                 }
             });
         return;
@@ -353,12 +490,15 @@ void FXUnitComponent::setFXUnit(const FXUnit& unit)
     fxUnit = unit;
     bypassButton.setToggleState(unit.enabled, juce::dontSendNotification);
     bypassButton.setButtonText(unit.enabled ? "ON" : "BYP");
+    updateRoutingButtonAppearance();
     repaint();
 }
 
 void FXUnitComponent::setParameter(const juce::String& paramName, float value)
 {
     fxUnit.parameters[paramName] = value;
+    if (paramName == "routing")
+        updateRoutingButtonAppearance();
 }
 
 void FXUnitComponent::setSelected(bool sel)
@@ -398,17 +538,28 @@ FXChainStrip::FXChainStrip()
     
     addButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     addButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
-    addButton.setTooltip("Add an effect module to this signal chain");
+    addButton.setTooltip("Add an effect module to this signal chain.");
     addButton.onClick = [this]() {
         juce::PopupMenu menu;
-        menu.addItem(1, "EQ (3-Band Parametric)");
-        menu.addItem(2, "Compressor");
-        menu.addItem(3, "Reverb");
-        menu.addItem(4, "Delay");
-        menu.addItem(5, "Saturation");
-        menu.addItem(6, "Limiter");
-        menu.addItem(7, "Chorus");
-        menu.addItem(8, "Filter");
+        menu.addSectionHeader("DYNAMICS");
+        menu.addItem(10, "CLIP - Peak Clipper");
+        menu.addItem(2,  "CMP - Compressor");
+        menu.addItem(11, "TRAN - Transient Shaper");
+        menu.addItem(6,  "LIM - Brickwall Limiter");
+        menu.addSeparator();
+        menu.addSectionHeader("TONE");
+        menu.addItem(1,  "EQ - 3-Band Parametric EQ");
+        menu.addItem(8,  "FLT - Resonant Filter");
+        menu.addSeparator();
+        menu.addSectionHeader("STEREO / SPLIT");
+        menu.addItem(12, "M/S - Mid/Side Utility");
+        menu.addItem(13, "XOVER - 3-Band Multiband");
+        menu.addSeparator();
+        menu.addSectionHeader("SPACE / COLOR");
+        menu.addItem(5,  "SAT - Analog Saturation");
+        menu.addItem(3,  "REV - Stereo Reverb");
+        menu.addItem(4,  "DLY - Stereo Delay");
+        menu.addItem(7,  "CHR - Stereo Chorus");
         
         juce::Component::SafePointer<FXChainStrip> safeThis(this);
         menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&addButton),
@@ -416,22 +567,24 @@ FXChainStrip::FXChainStrip()
                 if (safeThis == nullptr || result <= 0)
                     return;
 
-                FXUnit newUnit;
-                newUnit.id = juce::Uuid().toString();
-                newUnit.enabled = true;
+                juce::String fxType;
                 switch (result)
                 {
-                    case 1: newUnit.type = "eq";         newUnit.displayName = "EQ";      break;
-                    case 2: newUnit.type = "compressor"; newUnit.displayName = "Comp";    break;
-                    case 3: newUnit.type = "reverb";     newUnit.displayName = "Reverb";  break;
-                    case 4: newUnit.type = "delay";      newUnit.displayName = "Delay";   break;
-                    case 5: newUnit.type = "saturation"; newUnit.displayName = "Sat";     break;
-                    case 6: newUnit.type = "limiter";    newUnit.displayName = "Limiter"; break;
-                    case 7: newUnit.type = "chorus";     newUnit.displayName = "Chorus";  break;
-                    case 8: newUnit.type = "filter";     newUnit.displayName = "Filter";  break;
+                    case 1:  fxType = "eq";         break;
+                    case 2:  fxType = "compressor"; break;
+                    case 3:  fxType = "reverb";     break;
+                    case 4:  fxType = "delay";      break;
+                    case 5:  fxType = "saturation"; break;
+                    case 6:  fxType = "limiter";    break;
+                    case 7:  fxType = "chorus";     break;
+                    case 8:  fxType = "filter";     break;
+                    case 10: fxType = "clipper";    break;
+                    case 11: fxType = "transient";  break;
+                    case 12: fxType = "ms";         break;
+                    case 13: fxType = "multiband";  break;
                     default: return;
                 }
-                safeThis->addFXUnit(newUnit);
+                safeThis->addFXUnit(FXChainPanel::makeDefaultUnitForType(fxType));
             });
     };
     addAndMakeVisible(addButton);
@@ -731,6 +884,11 @@ void FXChainStrip::fxUnitDuplicateRequested(FXUnitComponent* unit)
     }
 }
 
+void FXChainStrip::fxUnitRoutingChanged(FXUnitComponent*, int)
+{
+    listeners.call([this](Listener& l) { l.chainChanged(this); });
+}
+
 void FXChainStrip::updateLayout()
 {
     auto bounds = getLocalBounds().reduced(8, 6);
@@ -764,7 +922,7 @@ void FXChainStrip::clearDragHovers()
 }
 
 //==============================================================================
-// FXParameterPanel — Pro Rotary Knobs + Interactive Live DSP Curve Visualizer
+// FXParameterPanel - Pro Rotary Knobs + Interactive Live DSP Curve Visualizer
 //==============================================================================
 
 FXParameterPanel::FXParameterPanel()
@@ -790,19 +948,40 @@ float FXParameterPanel::getParamValue(const juce::String& key, float fallback) c
     auto it = currentUnit.parameters.find(key);
     if (it != currentUnit.parameters.end())
         return it->second;
+    if (key == "delta")
+    {
+        auto alt = currentUnit.parameters.find("delta_mode");
+        if (alt != currentUnit.parameters.end())
+            return alt->second;
+    }
     return fallback;
 }
 
 juce::String FXParameterPanel::formatParamValue(float val, const ParamSpec& spec)
 {
+    if (spec.kind == ControlKind::Toggle)
+    {
+        if (spec.cycleLabels.size() >= 2)
+            return val >= 0.5f ? spec.cycleLabels[1] : spec.cycleLabels[0];
+        return val >= 0.5f ? "ON" : "OFF";
+    }
+    if (spec.kind == ControlKind::Cycle && !spec.cycleLabels.isEmpty())
+    {
+        const int idx = juce::jlimit(0, spec.cycleLabels.size() - 1, (int)std::round(val));
+        return spec.cycleLabels[idx];
+    }
+    if (spec.paramKey == "xover_hz" && val < 40.0f)
+        return "OFF";
     if (spec.suffix == " Hz" && val >= 1000.0f)
         return juce::String(val / 1000.0f, 1) + " kHz";
     if (spec.suffix == "%")
         return juce::String((int)std::round(val * 100.0f)) + "%";
+    if (spec.suffix == "%raw")
+        return juce::String((int)std::round(val)) + "%";
     if (spec.suffix == ":1")
         return juce::String(val, 1) + ":1";
-    if (spec.suffix == " dB" && val > 0.05f)
-        return "+" + juce::String(val, spec.decimals) + " dB";
+    if ((spec.suffix == " dB" || spec.suffix == " dBFS") && val > 0.05f)
+        return "+" + juce::String(val, spec.decimals) + spec.suffix;
     return juce::String(val, spec.decimals) + spec.suffix;
 }
 
@@ -843,11 +1022,196 @@ void FXParameterPanel::paintCurveVisualizer(juce::Graphics& g, juce::Rectangle<f
         g.drawVerticalLine((int)gx, inner.getY(), inner.getBottom());
     }
 
-    const auto type = currentUnit.type.toLowerCase();
+    const auto type = normalizeFXType(currentUnit.type);
     juce::Path curve;
     const int samples = 64;
 
-    if (type == "eq" || type == "equalizer")
+    if (type == "clipper")
+    {
+        const float driveDb = getParamValue("drive_db", 0.0f);
+        const float ceilDb  = getParamValue("ceiling_db", -0.3f);
+        const float knee    = juce::jlimit(0.0f, 1.0f, getParamValue("knee", 0.35f));
+        const bool deltaOn  = getParamValue("delta", 0.0f) >= 0.5f;
+        const float driveLin = std::pow(10.0f, driveDb / 20.0f);
+        const float ceilLin  = std::pow(10.0f, ceilDb / 20.0f);
+        const float thresh   = 1.0f - 0.5f * knee;
+
+        // Unity diagonal and ceiling lines
+        g.setColour(AppColours::textSecondary.withAlpha(0.30f));
+        g.drawLine(inner.getX(), inner.getBottom(), inner.getRight(), inner.getY(), 1.0f);
+
+        const float ceilPosY = inner.getCentreY() - ceilLin * (inner.getHeight() * 0.45f);
+        const float ceilNegY = inner.getCentreY() + ceilLin * (inner.getHeight() * 0.45f);
+        g.setColour(accent.withAlpha(0.45f));
+        g.drawHorizontalLine((int)ceilPosY, inner.getX(), inner.getRight());
+        g.drawHorizontalLine((int)ceilNegY, inner.getX(), inner.getRight());
+
+        auto shapeClip = [ceilLin, knee, thresh](float xd) -> float {
+            const float u = xd / juce::jmax(1.0e-5f, ceilLin);
+            const float au = std::abs(u);
+            const float sgn = (u >= 0.0f) ? 1.0f : -1.0f;
+            float y = u;
+            if (au > thresh)
+            {
+                if (knee < 1.0e-4f)
+                    y = sgn;
+                else
+                {
+                    const float span = juce::jmax(1.0e-4f, 1.0f - thresh);
+                    y = sgn * (thresh + span * std::tanh((au - thresh) / span));
+                }
+            }
+            return y * ceilLin;
+        };
+
+        juce::Path deltaPath;
+        for (int i = 0; i <= samples; ++i)
+        {
+            const float t = (float)i / (float)samples;
+            const float x = -1.0f + 2.0f * t;
+            const float xd = x * driveLin;
+            const float yc = shapeClip(xd);
+            const float px = inner.getX() + t * inner.getWidth();
+            const float py = inner.getCentreY() - juce::jlimit(-1.05f, 1.05f, yc) * (inner.getHeight() * 0.45f);
+            if (i == 0) curve.startNewSubPath(px, py);
+            else curve.lineTo(px, py);
+
+            if (deltaOn)
+            {
+                const float yd = juce::jlimit(-1.05f, 1.05f, xd - yc);
+                const float dy = inner.getCentreY() - yd * (inner.getHeight() * 0.45f);
+                if (i == 0) deltaPath.startNewSubPath(px, dy);
+                else deltaPath.lineTo(px, dy);
+            }
+        }
+        g.setColour(deltaOn ? accent.withAlpha(0.45f) : accent);
+        g.strokePath(curve, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        if (deltaOn)
+        {
+            g.setColour(AppColours::mpcAmber);
+            g.strokePath(deltaPath, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+    }
+    else if (type == "transient")
+    {
+        const float atkDb = getParamValue("attack_db", 0.0f);
+        const float susDb = getParamValue("sustain_db", 0.0f);
+        const float atkMul = std::pow(10.0f, atkDb / 36.0f);
+        const float susMul = std::pow(10.0f, susDb / 36.0f);
+
+        juce::Path dryCurve;
+        juce::Path fillPath;
+        fillPath.startNewSubPath(inner.getX(), inner.getBottom());
+        for (int i = 0; i <= samples; ++i)
+        {
+            const float t = (float)i / (float)samples;
+            const float onset = (t < 0.16f) ? std::sin((t / 0.16f) * juce::MathConstants<float>::halfPi)
+                                            : std::exp(-(t - 0.16f) * 6.5f);
+            const float tail = (t < 0.16f) ? 0.0f : 0.36f * std::exp(-(t - 0.16f) * 2.2f);
+            const float dryEnv = juce::jlimit(0.0f, 1.0f, 0.58f * onset + tail);
+            const float wetEnv = juce::jlimit(0.0f, 0.98f, 0.58f * onset * atkMul + tail * susMul);
+
+            const float px = inner.getX() + t * inner.getWidth();
+            const float dryY = inner.getBottom() - dryEnv * inner.getHeight() * 0.90f;
+            const float wetY = inner.getBottom() - wetEnv * inner.getHeight() * 0.90f;
+            if (i == 0)
+            {
+                dryCurve.startNewSubPath(px, dryY);
+                curve.startNewSubPath(px, wetY);
+            }
+            else
+            {
+                dryCurve.lineTo(px, dryY);
+                curve.lineTo(px, wetY);
+            }
+            fillPath.lineTo(px, wetY);
+        }
+        fillPath.lineTo(inner.getRight(), inner.getBottom());
+        fillPath.closeSubPath();
+
+        g.setColour(AppColours::textSecondary.withAlpha(0.35f));
+        g.strokePath(dryCurve, juce::PathStrokeType(1.3f));
+        g.setColour(accent.withAlpha(0.20f));
+        g.fillPath(fillPath);
+        g.setColour(accent);
+        g.strokePath(curve, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+    else if (type == "ms")
+    {
+        const float width   = juce::jlimit(0.0f, 2.0f, getParamValue("width", 1.0f));
+        const float midDb   = getParamValue("mid_gain", 0.0f);
+        const float sideDb  = getParamValue("side_gain", 0.0f);
+        const float xoverHz = getParamValue("xover_hz", 0.0f);
+
+        const float cx = inner.getCentreX();
+        const float cy = inner.getCentreY();
+        const float rx = inner.getWidth() * 0.42f * juce::jlimit(0.05f, 1.0f, (width * 0.5f) * std::pow(10.0f, sideDb / 36.0f));
+        const float ry = inner.getHeight() * 0.44f * juce::jlimit(0.18f, 1.0f, 0.65f * std::pow(10.0f, midDb / 36.0f));
+
+        // Axes
+        g.setColour(AppColours::textSecondary.withAlpha(0.35f));
+        g.drawHorizontalLine((int)cy, inner.getX(), inner.getRight());
+        g.drawVerticalLine((int)cx, inner.getY(), inner.getBottom());
+
+        // Stereo diamond field
+        juce::Path diamond;
+        diamond.startNewSubPath(cx, cy - ry);
+        diamond.lineTo(cx + rx, cy);
+        diamond.lineTo(cx, cy + ry);
+        diamond.lineTo(cx - rx, cy);
+        diamond.closeSubPath();
+        g.setColour(accent.withAlpha(0.22f));
+        g.fillPath(diamond);
+        g.setColour(accent);
+        g.strokePath(diamond, juce::PathStrokeType(2.0f));
+
+        if (xoverHz >= 40.0f)
+        {
+            g.setColour(AppColours::mpcAmber);
+            g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+            g.drawText("MONO < " + juce::String((int)std::round(xoverHz)) + " Hz",
+                       inner.toNearestInt().removeFromBottom(14), juce::Justification::centredRight);
+        }
+    }
+    else if (type == "multiband")
+    {
+        const float xlo   = juce::jlimit(60.0f, 600.0f, getParamValue("xover_low_hz", 180.0f));
+        const float xhi   = juce::jlimit(1200.0f, 10000.0f, getParamValue("xover_high_hz", 3200.0f));
+        const float loDb  = getParamValue("low_gain_db", 0.0f);
+        const float midDb = getParamValue("mid_gain_db", 0.0f);
+        const float hiDb  = getParamValue("high_gain_db", 0.0f);
+        const int solo    = juce::jlimit(0, 3, (int)std::round(getParamValue("band_solo", 0.0f)));
+
+        g.setColour(AppColours::textSecondary.withAlpha(0.35f));
+        g.drawHorizontalLine((int)inner.getCentreY(), inner.getX(), inner.getRight());
+
+        auto freqToX = [&inner](float hz) {
+            const float t = juce::jlimit(0.0f, 1.0f, std::log10(juce::jmax(20.0f, hz) / 20.0f) / 3.0f);
+            return inner.getX() + t * inner.getWidth();
+        };
+        const float x1 = freqToX(xlo);
+        const float x2 = freqToX(xhi);
+
+        auto drawBand = [&](float startX, float endX, float gainDb, juce::Colour col, bool active) {
+            const float y0 = inner.getCentreY();
+            const float yVal = y0 - (juce::jlimit(-18.0f, 12.0f, gainDb) / 18.0f) * (inner.getHeight() * 0.44f);
+            juce::Rectangle<float> bandRect(startX, juce::jmin(y0, yVal), juce::jmax(2.0f, endX - startX), std::abs(yVal - y0));
+            g.setColour(col.withAlpha(active ? 0.24f : 0.07f));
+            g.fillRect(bandRect);
+            g.setColour(col.withAlpha(active ? 0.95f : 0.28f));
+            g.drawLine(startX, yVal, endX, yVal, 2.2f);
+        };
+
+        drawBand(inner.getX(), x1, loDb,  juce::Colour(UI::SciTerms::Accents::kEq),    solo == 0 || solo == 1);
+        drawBand(x1, x2,           midDb, accent,                                      solo == 0 || solo == 2);
+        drawBand(x2, inner.getRight(), hiDb, juce::Colour(UI::SciTerms::Accents::kMs), solo == 0 || solo == 3);
+
+        // Crossover vertical markers
+        g.setColour(AppColours::textPrimary.withAlpha(0.65f));
+        g.drawVerticalLine((int)x1, inner.getY(), inner.getBottom());
+        g.drawVerticalLine((int)x2, inner.getY(), inner.getBottom());
+    }
+    else if (type == "eq")
     {
         const float lowDb = getParamValue("low_gain", 0.0f);
         const float midDb = getParamValue("mid_gain", 0.0f);
@@ -1028,7 +1392,10 @@ void FXParameterPanel::paintCurveVisualizer(juce::Graphics& g, juce::Rectangle<f
     // Corner caption
     g.setColour(AppColours::textSecondary);
     g.setFont(juce::Font(10.5f, juce::Font::bold));
-    g.drawText(currentUnit.displayName.toUpperCase() + " CURVE",
+    juce::String caption = currentUnit.displayName.toUpperCase() + " CURVE";
+    if (type == "clipper" && getParamValue("delta", 0.0f) >= 0.5f)
+        caption = "CLIP " + UI::SciTerms::symDelta() + " DELTA";
+    g.drawText(caption,
                area.reduced(8.0f, 3.0f).removeFromTop(14.0f),
                juce::Justification::centredLeft);
 }
@@ -1042,28 +1409,51 @@ void FXParameterPanel::resized()
     subtitleLabel.setBounds(header);
     bounds.removeFromTop(6);
 
-    if (!hasUnit || knobs.isEmpty())
+    if (!hasUnit || controlWidgets.isEmpty())
     {
         visualizerBounds = {};
         return;
     }
 
     // Left: Interactive DSP curve visualizer
-    const int visW = juce::jlimit(150, 250, bounds.getWidth() * 36 / 100);
+    const int visW = juce::jlimit(140, 235, bounds.getWidth() * 32 / 100);
     visualizerBounds = bounds.removeFromLeft(visW).toFloat();
-    bounds.removeFromLeft(12);
+    bounds.removeFromLeft(10);
 
-    // Right: Evenly spaced rotary knob columns
-    const int count = knobs.size();
-    const int colW = juce::jmax(58, bounds.getWidth() / juce::jmax(1, count));
+    // Right: Responsive 1-row or 2-row grid of rotary knobs and toggle pills
+    const int count = controlWidgets.size();
+    const bool useTwoRows = (count > 5) || (bounds.getWidth() / juce::jmax(1, count) < 58 && count > 3);
+    const int rows = useTwoRows ? 2 : 1;
+    const int colsPerRow = (count + rows - 1) / rows;
+    const int rowH = juce::jmax(54, bounds.getHeight() / rows);
+
     for (int i = 0; i < count; ++i)
     {
-        auto col = bounds.removeFromLeft(colW).reduced(3, 0);
-        nameLabels[i]->setBounds(col.removeFromTop(16));
-        valueLabels[i]->setBounds(col.removeFromBottom(16));
+        const int r = i / colsPerRow;
+        const int c = i % colsPerRow;
+        const int itemsInThisRow = (r == rows - 1) ? (count - r * colsPerRow) : colsPerRow;
+        const int colW = juce::jmax(52, bounds.getWidth() / juce::jmax(1, itemsInThisRow));
 
-        const int knobSide = juce::jlimit(36, 68, juce::jmin(col.getWidth(), col.getHeight()));
-        knobs[i]->setBounds(col.withSizeKeepingCentre(knobSide, knobSide));
+        auto cell = juce::Rectangle<int>(bounds.getX() + c * colW,
+                                         bounds.getY() + r * rowH,
+                                         colW,
+                                         rowH).reduced(2, 2);
+        const int labelH = rows == 2 ? 14 : 16;
+        nameLabels[i]->setBounds(cell.removeFromTop(labelH));
+        valueLabels[i]->setBounds(cell.removeFromBottom(labelH));
+
+        if (paramSpecs[(size_t)i].kind == ControlKind::Rotary)
+        {
+            const int maxSide = (rows == 2) ? 46 : 64;
+            const int knobSide = juce::jlimit(28, maxSide, juce::jmin(cell.getWidth(), cell.getHeight()));
+            controlWidgets[i]->setBounds(cell.withSizeKeepingCentre(knobSide, knobSide));
+        }
+        else
+        {
+            const int btnW = juce::jlimit(36, 62, cell.getWidth() - 4);
+            const int btnH = juce::jlimit(20, 28, cell.getHeight() - 2);
+            controlWidgets[i]->setBounds(cell.withSizeKeepingCentre(btnW, btnH));
+        }
     }
 }
 
@@ -1071,7 +1461,8 @@ void FXParameterPanel::setFXUnit(const FXUnit& unit)
 {
     currentUnit = unit;
     hasUnit = true;
-    titleLabel.setText(unit.displayName + " Inspector", juce::dontSendNotification);
+    titleLabel.setText(unit.displayName + " (" + shortCodeForFXType(unit.type) + ") Inspector",
+                       juce::dontSendNotification);
     setUnitEnabled(unit.enabled);
     updateControls();
     repaint();
@@ -1082,7 +1473,7 @@ void FXParameterPanel::setUnitEnabled(bool enabled)
     if (!hasUnit)
         return;
     currentUnit.enabled = enabled;
-    subtitleLabel.setText(enabled ? "Active | Real-time curve" : "Bypassed", juce::dontSendNotification);
+    subtitleLabel.setText(enabled ? "Active | Real-time atomic DSP" : "Bypassed", juce::dontSendNotification);
     subtitleLabel.setColour(juce::Label::textColourId,
                             enabled ? AppColours::success : AppColours::textDisabled);
     repaint();
@@ -1095,7 +1486,7 @@ void FXParameterPanel::clearFXUnit()
     titleLabel.setText("Select an effect module above to edit parameters", juce::dontSendNotification);
     subtitleLabel.setText("", juce::dontSendNotification);
     paramSpecs.clear();
-    knobs.clear();
+    controlWidgets.clear();
     nameLabels.clear();
     valueLabels.clear();
     visualizerBounds = {};
@@ -1105,82 +1496,129 @@ void FXParameterPanel::clearFXUnit()
 void FXParameterPanel::updateControls()
 {
     paramSpecs.clear();
-    knobs.clear();
+    controlWidgets.clear();
     nameLabels.clear();
     valueLabels.clear();
 
-    const auto type = currentUnit.type.toLowerCase();
-    if (type == "eq" || type == "equalizer")
+    using namespace UI::SciTerms;
+    const auto type = normalizeFXType(currentUnit.type);
+    if (type == "clipper")
     {
         paramSpecs = {
-            { "Low",      "low_gain",  " dB", -12.0f,  12.0f,    0.0f, 1 },
-            { "Mid",      "mid_gain",  " dB", -12.0f,  12.0f,    0.0f, 1 },
-            { "High",     "high_gain", " dB", -12.0f,  12.0f,    0.0f, 1 },
-            { "Low Freq", "low_freq",  " Hz",  50.0f, 500.0f,  180.0f, 0 },
-            { "Hi Freq",  "high_freq", " Hz", 1800.0f, 12000.0f, 5000.0f, 0 }
+            { "DRV dB",   "drive_db",   " dB",   0.0f,  24.0f,   0.0f, 1, tooltipFor("drive_db"), ControlKind::Rotary, {} },
+            { "CEIL",     "ceiling_db", " dBFS", -18.0f, 0.0f,  -0.3f, 1, tooltipFor("ceiling_db"), ControlKind::Rotary, {} },
+            { "KNEE %",   "knee",       "%",     0.0f,   1.0f,  0.35f, 0, tooltipFor("knee"), ControlKind::Rotary, {} },
+            { symDelta(), "delta",      "",      0.0f,   1.0f,   0.0f, 0, tooltipFor("delta_mode"), ControlKind::Toggle, { "OFF", "DELTA" } },
+            { "OS",       "oversample", "",      0.0f,   1.0f,   0.0f, 0, "Oversampling mode: 1x low latency or 2x anti-aliased clipping.", ControlKind::Toggle, { "1x", "2x" } },
+            { "OUT dB",   "output_db",  " dB",  -12.0f, 12.0f,   0.0f, 1, "Post-clipper output trim level (-12 to +12 dB).", ControlKind::Rotary, {} },
+            { "MIX %",    "mix",        "%",     0.0f,   1.0f,   1.0f, 0, "Dry/wet parallel clipper blend (0% dry to 100% clipped).", ControlKind::Rotary, {} }
         };
     }
-    else if (type == "compressor" || type == "comp")
+    else if (type == "transient")
     {
         paramSpecs = {
-            { "Thresh",  "threshold", " dB", -60.0f,    0.0f, -18.0f, 1 },
-            { "Ratio",   "ratio",     ":1",    1.0f,   20.0f,   4.0f, 1 },
-            { "Attack",  "attack",    " ms",   0.5f,  100.0f,  12.0f, 1 },
-            { "Release", "release",   " ms",  10.0f, 1000.0f, 140.0f, 0 },
-            { "Makeup",  "makeup",    " dB",   0.0f,   24.0f,   2.0f, 1 }
+            { "ATK dB",  "attack_db",      " dB", -18.0f,  18.0f,  0.0f, 1, tooltipFor("attack_db"), ControlKind::Rotary, {} },
+            { "SUS dB",  "sustain_db",     " dB", -18.0f,  18.0f,  0.0f, 1, tooltipFor("sustain_db"), ControlKind::Rotary, {} },
+            { "SENS ms", "sensitivity_ms", " ms",   1.0f,  30.0f, 15.0f, 0, tooltipFor("sensitivity_ms"), ControlKind::Rotary, {} },
+            { "SC Hz",   "sc_hpf_hz",      " Hz",  20.0f, 500.0f, 20.0f, 0, tooltipFor("sc_hpf_hz"), ControlKind::Rotary, {} },
+            { "OUT dB",  "output_db",      " dB", -12.0f,  12.0f,  0.0f, 1, "Post-transient shaper output trim (-12 to +12 dB).", ControlKind::Rotary, {} },
+            { "MIX %",   "mix",            "%",     0.0f,   1.0f,  1.0f, 0, "Dry/wet parallel transient blend (0% dry to 100% wet).", ControlKind::Rotary, {} }
         };
     }
-    else if (type == "reverb" || type == "rev")
+    else if (type == "ms")
     {
         paramSpecs = {
-            { "Size",      "room_size", "%",    0.0f,   1.0f,  0.55f, 0 },
-            { "Decay",     "decay",     " s",   0.2f,  10.0f,  2.2f,  1 },
-            { "Damping",   "damping",   "%",    0.0f,   1.0f,  0.45f, 0 },
-            { "Mix",       "mix",       "%",    0.0f,   1.0f,  0.28f, 0 },
-            { "Pre-Delay", "pre_delay", " ms",  0.0f, 100.0f, 15.0f,  0 }
+            { "WID %",    "width",     "%",    0.0f,   2.0f, 1.0f, 0, tooltipFor("width"), ControlKind::Rotary, {} },
+            { "MID dB",   "mid_gain",  " dB", -12.0f, 12.0f, 0.0f, 1, tooltipFor("mid_gain"), ControlKind::Rotary, {} },
+            { "SIDE dB",  "side_gain", " dB", -12.0f, 12.0f, 0.0f, 1, tooltipFor("side_gain"), ControlKind::Rotary, {} },
+            { "XOVER Hz", "xover_hz",  " Hz",  0.0f, 500.0f, 0.0f, 0, "Bass-mono crossover (OFF or 40 to 500 Hz): keeps low frequencies strictly centered.", ControlKind::Rotary, {} }
+        };
+    }
+    else if (type == "multiband")
+    {
+        paramSpecs = {
+            { "XLO Hz", "xover_low_hz",  " Hz",   60.0f,   600.0f,  180.0f, 0, tooltipFor("xo1_hz"), ControlKind::Rotary, {} },
+            { "XHI Hz", "xover_high_hz", " Hz", 1200.0f, 10000.0f, 3200.0f, 0, tooltipFor("xo2_hz"), ControlKind::Rotary, {} },
+            { "LO dB",  "low_gain_db",   " dB",  -18.0f,    12.0f,    0.0f, 1, "Low band output gain (-18 to +12 dB) below XLO Hz.", ControlKind::Rotary, {} },
+            { "MID dB", "mid_gain_db",   " dB",  -18.0f,    12.0f,    0.0f, 1, "Mid band output gain (-18 to +12 dB) between XLO and XHI Hz.", ControlKind::Rotary, {} },
+            { "HI dB",  "high_gain_db",  " dB",  -18.0f,    12.0f,    0.0f, 1, "High band output gain (-18 to +12 dB) above XHI Hz.", ControlKind::Rotary, {} },
+            { "LO W",   "low_width",     "%",      0.0f,     2.0f,    1.0f, 0, "Low band stereo width (0% mono bass, 100% unity, 200% wide).", ControlKind::Rotary, {} },
+            { "MID W",  "mid_width",     "%",      0.0f,     2.0f,    1.0f, 0, "Mid band stereo width (0% mono, 100% unity, 200% wide).", ControlKind::Rotary, {} },
+            { "HI W",   "high_width",    "%",      0.0f,     2.0f,    1.0f, 0, "High band stereo width (0% mono, 100% unity, 200% wide).", ControlKind::Rotary, {} },
+            { "SOLO",   "band_solo",     "",       0.0f,     3.0f,    0.0f, 0, "Solo audition a single crossover band: ALL, LO, MID, or HI.", ControlKind::Cycle, { "ALL", "LO", "MID", "HI" } }
+        };
+    }
+    else if (type == "eq")
+    {
+        paramSpecs = {
+            { "LO dB", "low_gain",  " dB",  -12.0f,    12.0f,    0.0f, 1, "Low shelf equalizer gain (-12 to +12 dB).", ControlKind::Rotary, {} },
+            { "MID dB","mid_gain",  " dB",  -12.0f,    12.0f,    0.0f, 1, "Midrange peaking equalizer gain (-12 to +12 dB).", ControlKind::Rotary, {} },
+            { "HI dB", "high_gain", " dB",  -12.0f,    12.0f,    0.0f, 1, "High shelf equalizer gain (-12 to +12 dB).", ControlKind::Rotary, {} },
+            { "Fc LO", "low_freq",  " Hz",   50.0f,   500.0f,  180.0f, 0, "Low shelf corner frequency (50 to 500 Hz).", ControlKind::Rotary, {} },
+            { "Fc HI", "high_freq", " Hz", 1800.0f, 12000.0f, 5000.0f, 0, "High shelf corner frequency (1.8 to 12 kHz).", ControlKind::Rotary, {} }
+        };
+    }
+    else if (type == "compressor")
+    {
+        paramSpecs = {
+            { "THR dB",  "threshold", " dB", -60.0f,    0.0f, -18.0f, 1, "Compressor threshold (-60 to 0 dB) where gain reduction starts.", ControlKind::Rotary, {} },
+            { "RAT :1",  "ratio",     ":1",    1.0f,   20.0f,   4.0f, 1, "Compression ratio (1:1 bypass to 20:1 heavy limiting).", ControlKind::Rotary, {} },
+            { "ATK ms",  "attack",    " ms",   0.5f,  100.0f,  12.0f, 1, "Compressor attack time in milliseconds.", ControlKind::Rotary, {} },
+            { "REL ms",  "release",   " ms",  10.0f, 1000.0f, 140.0f, 0, "Compressor release recovery time in milliseconds.", ControlKind::Rotary, {} },
+            { "MKUP dB", "makeup",    " dB",   0.0f,   24.0f,   2.0f, 1, "Post-compression makeup gain (0 to +24 dB).", ControlKind::Rotary, {} }
+        };
+    }
+    else if (type == "reverb")
+    {
+        paramSpecs = {
+            { "SIZE %",  "room_size", "%",    0.0f,   1.0f,  0.55f, 0, "Reverb room size and reflection density.", ControlKind::Rotary, {} },
+            { "DEC s",   "decay",     " s",   0.2f,  10.0f,  2.2f,  1, "Reverb tail decay duration in seconds.", ControlKind::Rotary, {} },
+            { "DAMP %",  "damping",   "%",    0.0f,   1.0f,  0.45f, 0, "High-frequency absorption in the reverb tail.", ControlKind::Rotary, {} },
+            { "MIX %",   "mix",       "%",    0.0f,   1.0f,  0.28f, 0, "Dry/wet stereo reverb blend.", ControlKind::Rotary, {} },
+            { "PRED ms", "pre_delay", " ms",  0.0f, 100.0f, 15.0f,  0, "Initial pre-delay time before reverb reflections start.", ControlKind::Rotary, {} }
         };
     }
     else if (type == "delay")
     {
         paramSpecs = {
-            { "Time",     "time_ms",  " ms",  20.0f, 1200.0f, 280.0f, 0 },
-            { "Feedback", "feedback", "%",     0.0f,    0.92f,  0.38f, 0 },
-            { "Mix",      "mix",      "%",     0.0f,    1.0f,   0.30f, 0 },
-            { "HP Cut",   "hp_freq",  " Hz",  20.0f, 2000.0f, 160.0f, 0 },
-            { "LP Cut",   "lp_freq",  " Hz", 1000.0f, 18000.0f, 6500.0f, 0 }
+            { "TIME ms", "time_ms",  " ms",   20.0f,  1200.0f,  280.0f, 0, "Stereo delay echo time in milliseconds.", ControlKind::Rotary, {} },
+            { "FB %",    "feedback", "%",      0.0f,     0.92f,   0.38f, 0, "Delay feedback regeneration amount.", ControlKind::Rotary, {} },
+            { "MIX %",   "mix",      "%",      0.0f,     1.0f,    0.30f, 0, "Dry/wet stereo delay blend.", ControlKind::Rotary, {} },
+            { "HPF Hz",  "hp_freq",  " Hz",   20.0f,  2000.0f,  160.0f, 0, "Wet delay high-pass filter cutoff.", ControlKind::Rotary, {} },
+            { "LPF Hz",  "lp_freq",  " Hz", 1000.0f, 18000.0f, 6500.0f, 0, "Wet delay low-pass filter cutoff.", ControlKind::Rotary, {} }
         };
     }
-    else if (type == "saturation" || type == "sat" || type == "distortion")
+    else if (type == "saturation")
     {
         paramSpecs = {
-            { "Drive",  "drive",  "%",    0.0f,  100.0f, 35.0f, 0 },
-            { "Mix",    "mix",    "%",    0.0f,    1.0f,  0.5f, 0 },
-            { "Tone",   "tone",   "%",    0.0f,    1.0f,  0.5f, 0 },
-            { "Output", "output", " dB", -12.0f,  12.0f,  0.0f, 1 }
+            { "DRV %",  "drive",  "%raw", 0.0f, 100.0f, 35.0f, 0, "Analog tape/tube harmonic saturation drive.", ControlKind::Rotary, {} },
+            { "MIX %",  "mix",    "%",    0.0f,   1.0f,  0.5f, 0, "Dry/wet parallel saturation blend.", ControlKind::Rotary, {} },
+            { "TONE %", "tone",   "%",    0.0f,   1.0f,  0.5f, 0, "Post-saturation tilt tone balance.", ControlKind::Rotary, {} },
+            { "OUT dB", "output", " dB", -12.0f, 12.0f,  0.0f, 1, "Post-saturation output trim level.", ControlKind::Rotary, {} }
         };
     }
-    else if (type == "limiter" || type == "lim")
+    else if (type == "limiter")
     {
         paramSpecs = {
-            { "Ceiling", "ceiling", " dB", -12.0f,   0.0f,  -1.0f, 1 },
-            { "Release", "release", " ms",  10.0f, 500.0f,  80.0f, 0 },
-            { "Gain",    "gain",    " dB",   0.0f,  18.0f,   2.0f, 1 }
+            { "CEIL",    "ceiling", " dBFS", -12.0f,   0.0f, -1.0f, 1, tooltipFor("ceiling_db"), ControlKind::Rotary, {} },
+            { "REL ms",  "release", " ms",    10.0f, 500.0f, 80.0f, 0, "Brickwall limiter release recovery time.", ControlKind::Rotary, {} },
+            { "GAIN dB", "gain",    " dB",     0.0f,  18.0f,  2.0f, 1, "Pre-limiter input drive gain for loudness.", ControlKind::Rotary, {} }
         };
     }
     else if (type == "chorus")
     {
         paramSpecs = {
-            { "Rate",  "rate",  " Hz", 0.1f, 6.0f, 1.2f, 1 },
-            { "Depth", "depth", "%",   0.0f, 1.0f, 0.45f, 0 },
-            { "Mix",   "mix",   "%",   0.0f, 1.0f, 0.35f, 0 }
+            { "LFO Hz", "rate",  " Hz", 0.1f, 6.0f, 1.2f, 1, "Stereo chorus modulation LFO rate in Hz.", ControlKind::Rotary, {} },
+            { "DEP %",  "depth", "%",   0.0f, 1.0f, 0.45f, 0, "Stereo chorus pitch-modulation depth.", ControlKind::Rotary, {} },
+            { "MIX %",  "mix",   "%",   0.0f, 1.0f, 0.35f, 0, "Dry/wet stereo chorus blend.", ControlKind::Rotary, {} }
         };
     }
     else
     {
         paramSpecs = {
-            { "Cutoff",    "cutoff",    "%", 0.05f, 1.0f, 0.7f, 0 },
-            { "Resonance", "resonance", "%", 0.0f,  0.95f, 0.25f, 0 },
-            { "Mix",       "mix",       "%", 0.0f,  1.0f, 1.0f, 0 }
+            { "Fc %",  "cutoff",    "%", 0.05f, 1.0f,  0.7f,  0, "Insert resonant filter cutoff frequency.", ControlKind::Rotary, {} },
+            { "Q",     "resonance", "%", 0.0f,  0.95f, 0.25f, 0, "Insert filter resonance peak emphasis.", ControlKind::Rotary, {} },
+            { "MIX %", "mix",       "%", 0.0f,  1.0f,  1.0f,  0, "Dry/wet filter blend.", ControlKind::Rotary, {} }
         };
     }
 
@@ -1188,48 +1626,127 @@ void FXParameterPanel::updateControls()
 
     for (size_t i = 0; i < paramSpecs.size(); ++i)
     {
-        const auto& spec = paramSpecs[i];
+        const auto spec = paramSpecs[i];
         const float initialVal = getParamValue(spec.paramKey, spec.defaultVal);
         currentUnit.parameters[spec.paramKey] = initialVal;
 
         auto* nLabel = nameLabels.add(new juce::Label({}, spec.displayLabel));
-        nLabel->setFont(juce::Font(11.5f, juce::Font::bold));
+        nLabel->setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
         nLabel->setColour(juce::Label::textColourId, AppColours::textSecondary);
         nLabel->setJustificationType(juce::Justification::centred);
         addAndMakeVisible(nLabel);
 
-        auto* knob = knobs.add(new juce::Slider(juce::Slider::RotaryHorizontalVerticalDrag,
-                                                juce::Slider::NoTextBox));
-        knob->setRange(spec.minVal, spec.maxVal);
-        knob->setDoubleClickReturnValue(true, spec.defaultVal);
-        knob->setValue(initialVal, juce::dontSendNotification);
-        knob->setColour(juce::Slider::rotarySliderFillColourId, accent);
-        knob->setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
-        knob->setTooltip(spec.displayLabel + " (double-click to reset)");
-        addAndMakeVisible(knob);
-
         auto* vLabel = valueLabels.add(new juce::Label({}, formatParamValue(initialVal, spec)));
-        vLabel->setFont(juce::Font(11.0f));
+        vLabel->setFont(juce::Font(juce::FontOptions(10.5f)));
         vLabel->setColour(juce::Label::textColourId, AppColours::textPrimary);
         vLabel->setJustificationType(juce::Justification::centred);
         addAndMakeVisible(vLabel);
 
-        knob->onValueChange = [this, knob, vLabel, spec]() {
-            const float val = (float)knob->getValue();
-            currentUnit.parameters[spec.paramKey] = val;
-            vLabel->setText(formatParamValue(val, spec), juce::dontSendNotification);
-            repaint();
-            listeners.call([this, &spec, val](Listener& l) {
-                l.parameterChanged(currentUnit.id, spec.paramKey, val);
-            });
-        };
+        const juce::String tip = spec.tooltip.isNotEmpty()
+            ? spec.tooltip
+            : (spec.displayLabel + " parameter (double-click to reset).");
+
+        if (spec.kind == ControlKind::Rotary)
+        {
+            auto* knob = new juce::Slider(juce::Slider::RotaryHorizontalVerticalDrag,
+                                          juce::Slider::NoTextBox);
+            controlWidgets.add(knob);
+            knob->setRange(spec.minVal, spec.maxVal);
+            knob->setDoubleClickReturnValue(true, spec.defaultVal);
+            knob->setValue(initialVal, juce::dontSendNotification);
+            knob->setColour(juce::Slider::rotarySliderFillColourId, accent);
+            knob->setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
+            knob->setTooltip(tip);
+            addAndMakeVisible(knob);
+
+            knob->onValueChange = [this, knob, vLabel, spec]() {
+                const float val = (float)knob->getValue();
+                currentUnit.parameters[spec.paramKey] = val;
+                vLabel->setText(formatParamValue(val, spec), juce::dontSendNotification);
+                repaint();
+                listeners.call([this, &spec, val](Listener& l) {
+                    l.parameterLiveChanged(currentUnit.id, spec.paramKey, val);
+                });
+                if (!knob->isMouseButtonDown())
+                {
+                    listeners.call([this, &spec, val](Listener& l) {
+                        l.parameterChanged(currentUnit.id, spec.paramKey, val);
+                    });
+                }
+            };
+            knob->onDragEnd = [this, knob, spec]() {
+                const float val = (float)knob->getValue();
+                currentUnit.parameters[spec.paramKey] = val;
+                listeners.call([this, &spec, val](Listener& l) {
+                    l.parameterChanged(currentUnit.id, spec.paramKey, val);
+                });
+            };
+        }
+        else if (spec.kind == ControlKind::Toggle)
+        {
+            const bool isOn = initialVal >= 0.5f;
+            auto* btn = new juce::TextButton(formatParamValue(initialVal, spec));
+            controlWidgets.add(btn);
+            btn->setClickingTogglesState(true);
+            btn->setToggleState(isOn, juce::dontSendNotification);
+            btn->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+            btn->setColour(juce::TextButton::buttonOnColourId, accent.withAlpha(0.35f));
+            btn->setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+            btn->setColour(juce::TextButton::textColourOnId, accent.brighter(0.25f));
+            btn->setTooltip(tip);
+            addAndMakeVisible(btn);
+
+            btn->onClick = [this, btn, vLabel, spec]() {
+                const float val = btn->getToggleState() ? 1.0f : 0.0f;
+                currentUnit.parameters[spec.paramKey] = val;
+                const auto text = formatParamValue(val, spec);
+                btn->setButtonText(text);
+                vLabel->setText(text, juce::dontSendNotification);
+                repaint();
+                listeners.call([this, &spec, val](Listener& l) {
+                    l.parameterLiveChanged(currentUnit.id, spec.paramKey, val);
+                    l.parameterChanged(currentUnit.id, spec.paramKey, val);
+                });
+            };
+        }
+        else
+        {
+            auto* btn = new juce::TextButton(formatParamValue(initialVal, spec));
+            controlWidgets.add(btn);
+            btn->setColour(juce::TextButton::buttonColourId,
+                           initialVal > 0.5f ? accent.withAlpha(0.35f) : AppColours::surfaceAlt);
+            btn->setColour(juce::TextButton::textColourOffId,
+                           initialVal > 0.5f ? accent.brighter(0.25f) : AppColours::textPrimary);
+            btn->setTooltip(tip);
+            addAndMakeVisible(btn);
+
+            btn->onClick = [this, btn, vLabel, spec, accent]() {
+                const int countStates = juce::jmax(2, spec.cycleLabels.size());
+                const int cur = (int)std::round(getParamValue(spec.paramKey, spec.defaultVal));
+                const int next = (cur + 1) % countStates;
+                const float val = (float)next;
+                currentUnit.parameters[spec.paramKey] = val;
+                const auto text = formatParamValue(val, spec);
+                btn->setButtonText(text);
+                btn->setColour(juce::TextButton::buttonColourId,
+                               next > 0 ? accent.withAlpha(0.35f) : AppColours::surfaceAlt);
+                btn->setColour(juce::TextButton::textColourOffId,
+                               next > 0 ? accent.brighter(0.25f) : AppColours::textPrimary);
+                vLabel->setText(text, juce::dontSendNotification);
+                repaint();
+                listeners.call([this, &spec, val](Listener& l) {
+                    l.parameterLiveChanged(currentUnit.id, spec.paramKey, val);
+                    l.parameterChanged(currentUnit.id, spec.paramKey, val);
+                });
+            };
+        }
     }
 
     resized();
 }
 
 //==============================================================================
-// TargetRowButton — sleek bus/track selector row with color dot & FX count badge
+// TargetRowButton - sleek bus/track selector row with color dot & FX count badge
 //==============================================================================
 class FXChainPanel::LiveStatusBadge : public juce::Component,
                                       public juce::SettableTooltipClient
@@ -1373,9 +1890,10 @@ FXChainPanel::FXChainPanel()
     vocalChainButton.onClick = [this]() { applyVocalChainToActiveTarget(); };
     addAndMakeVisible(vocalChainButton);
     
-    presetComboBox.setTextWhenNothingSelected("Genre Preset...");
+    presetComboBox.setTextWhenNothingSelected("FX Preset...");
+    presetComboBox.setTooltip("Load a categorized Studio FX chain or Genre preset onto the active target/buses.");
     presetComboBox.onChange = [this]() {
-        int idx = presetComboBox.getSelectedItemIndex();
+        const int idx = presetComboBox.getSelectedId() - 1;
         if (idx >= 0 && idx < availablePresets.size())
             loadPreset(availablePresets[idx]);
     };
@@ -1767,9 +2285,194 @@ juce::Array<FXUnit> FXChainPanel::makeVocalChainPreset()
     return chain;
 }
 
+juce::Colour FXChainPanel::getAccentColourForFxType(const juce::String& rawType)
+{
+    return accentForFXType(rawType);
+}
+
+juce::String FXChainPanel::getShortCodeForFxType(const juce::String& rawType)
+{
+    return shortCodeForFXType(rawType);
+}
+
+void FXChainPanel::drawFxTypeIcon(juce::Graphics& g, const juce::String& rawType,
+                                  juce::Rectangle<float> area, juce::Colour colour)
+{
+    drawFXVectorIcon(g, rawType, area, colour);
+}
+
+FXUnit FXChainPanel::makeDefaultUnitForType(const juce::String& rawType)
+{
+    FXUnit unit;
+    unit.id = juce::Uuid().toString();
+    unit.type = normalizeFXType(rawType);
+    unit.enabled = true;
+
+    if (unit.type == "clipper")
+    {
+        unit.displayName = "Clipper";
+        unit.parameters["drive_db"]   = 0.0f;
+        unit.parameters["ceiling_db"] = -0.3f;
+        unit.parameters["knee"]       = 0.35f;
+        unit.parameters["delta"]      = 0.0f;
+        unit.parameters["oversample"] = 0.0f;
+        unit.parameters["output_db"]  = 0.0f;
+        unit.parameters["mix"]        = 1.0f;
+    }
+    else if (unit.type == "transient")
+    {
+        unit.displayName = "Transient";
+        unit.parameters["attack_db"]      = 0.0f;
+        unit.parameters["sustain_db"]     = 0.0f;
+        unit.parameters["sensitivity_ms"] = 15.0f;
+        unit.parameters["sc_hpf_hz"]      = 20.0f;
+        unit.parameters["output_db"]      = 0.0f;
+        unit.parameters["mix"]            = 1.0f;
+    }
+    else if (unit.type == "ms")
+    {
+        unit.displayName = "Mid/Side";
+        unit.parameters["width"]     = 1.0f;
+        unit.parameters["mid_gain"]  = 0.0f;
+        unit.parameters["side_gain"] = 0.0f;
+        unit.parameters["xover_hz"]  = 0.0f;
+    }
+    else if (unit.type == "multiband")
+    {
+        unit.displayName = "Multiband";
+        unit.parameters["xover_low_hz"]  = 180.0f;
+        unit.parameters["xover_high_hz"] = 3200.0f;
+        unit.parameters["low_gain_db"]   = 0.0f;
+        unit.parameters["mid_gain_db"]   = 0.0f;
+        unit.parameters["high_gain_db"]  = 0.0f;
+        unit.parameters["low_width"]     = 1.0f;
+        unit.parameters["mid_width"]     = 1.0f;
+        unit.parameters["high_width"]    = 1.0f;
+        unit.parameters["band_solo"]     = 0.0f;
+    }
+    else if (unit.type == "eq")         unit.displayName = "EQ";
+    else if (unit.type == "compressor") unit.displayName = "Comp";
+    else if (unit.type == "reverb")     unit.displayName = "Reverb";
+    else if (unit.type == "delay")      unit.displayName = "Delay";
+    else if (unit.type == "saturation") unit.displayName = "Sat";
+    else if (unit.type == "limiter")    unit.displayName = "Limiter";
+    else if (unit.type == "chorus")     unit.displayName = "Chorus";
+    else if (unit.type == "filter")     unit.displayName = "Filter";
+    else                                unit.displayName = rawType.isNotEmpty() ? rawType : "FX";
+
+    return unit;
+}
+
+juce::Array<FXUnit> FXChainPanel::makeStemPunchPreset()
+{
+    juce::Array<FXUnit> chain;
+
+    // 1. Clean Low-Cut / Presence EQ
+    FXUnit eq = makeDefaultUnitForType("eq");
+    eq.displayName = "Stem HPF";
+    eq.parameters["low_gain"]  = -4.5f;
+    eq.parameters["mid_gain"]  =  1.0f;
+    eq.parameters["high_gain"] =  1.5f;
+    eq.parameters["low_freq"]  = 110.0f;
+    eq.parameters["high_freq"] = 6000.0f;
+    chain.add(eq);
+
+    // 2. Transient Punch Shaper
+    FXUnit tran = makeDefaultUnitForType("transient");
+    tran.displayName = "Punch Tran";
+    tran.parameters["attack_db"]      =  4.5f;
+    tran.parameters["sustain_db"]     = -2.0f;
+    tran.parameters["sensitivity_ms"] = 12.0f;
+    tran.parameters["sc_hpf_hz"]      = 90.0f;
+    tran.parameters["output_db"]      =  0.0f;
+    tran.parameters["mix"]            =  1.0f;
+    chain.add(tran);
+
+    // 3. Peak Clipper for clean loudness
+    FXUnit clip = makeDefaultUnitForType("clipper");
+    clip.displayName = "Stem Clip";
+    clip.parameters["drive_db"]   =  3.0f;
+    clip.parameters["ceiling_db"] = -1.0f;
+    clip.parameters["knee"]       =  0.30f;
+    clip.parameters["delta"]      =  0.0f;
+    clip.parameters["oversample"] =  1.0f;
+    clip.parameters["output_db"]  =  0.0f;
+    clip.parameters["mix"]        =  1.0f;
+    chain.add(clip);
+
+    return chain;
+}
+
+juce::Array<FXUnit> FXChainPanel::makeMasterGluePreset()
+{
+    juce::Array<FXUnit> chain;
+
+    // 1. 3-Band Crossover (tight mono bass + gentle air)
+    FXUnit mb = makeDefaultUnitForType("multiband");
+    mb.displayName = "Master Split";
+    mb.parameters["xover_low_hz"]  =  150.0f;
+    mb.parameters["xover_high_hz"] = 3500.0f;
+    mb.parameters["low_gain_db"]   =    0.5f;
+    mb.parameters["mid_gain_db"]   =    0.0f;
+    mb.parameters["high_gain_db"]  =    1.0f;
+    mb.parameters["low_width"]     =    0.0f;
+    mb.parameters["mid_width"]     =    1.0f;
+    mb.parameters["high_width"]    =    1.15f;
+    mb.parameters["band_solo"]     =    0.0f;
+    chain.add(mb);
+
+    // 2. Glue Bus Compressor
+    FXUnit comp = makeDefaultUnitForType("compressor");
+    comp.displayName = "Glue Comp";
+    comp.parameters["threshold"] = -14.0f;
+    comp.parameters["ratio"]     =   2.5f;
+    comp.parameters["attack"]    =  20.0f;
+    comp.parameters["release"]   = 120.0f;
+    comp.parameters["makeup"]    =   1.5f;
+    chain.add(comp);
+
+    // 3. Soft Mastering Peak Clipper
+    FXUnit clip = makeDefaultUnitForType("clipper");
+    clip.displayName = "Soft Clip";
+    clip.parameters["drive_db"]   =  2.0f;
+    clip.parameters["ceiling_db"] = -0.5f;
+    clip.parameters["knee"]       =  0.45f;
+    clip.parameters["delta"]      =  0.0f;
+    clip.parameters["oversample"] =  1.0f;
+    clip.parameters["output_db"]  =  0.0f;
+    clip.parameters["mix"]        =  1.0f;
+    chain.add(clip);
+
+    // 4. Final Brickwall Limiter
+    FXUnit lim = makeDefaultUnitForType("limiter");
+    lim.displayName = "Master Lim";
+    lim.parameters["ceiling"] = -0.3f;
+    lim.parameters["release"] = 60.0f;
+    lim.parameters["gain"]    =  1.5f;
+    chain.add(lim);
+
+    return chain;
+}
+
 void FXChainPanel::applyVocalChainToActiveTarget()
 {
     chainsByTarget[activeTargetKey] = makeVocalChainPreset();
+    selectTarget(activeTargetKey);
+    saveTargetToProjectState(activeTargetKey);
+    notifyFxChainChanged();
+}
+
+void FXChainPanel::applyStemPunchToActiveTarget()
+{
+    chainsByTarget[activeTargetKey] = makeStemPunchPreset();
+    selectTarget(activeTargetKey);
+    saveTargetToProjectState(activeTargetKey);
+    notifyFxChainChanged();
+}
+
+void FXChainPanel::applyMasterGlueToActiveTarget()
+{
+    chainsByTarget[activeTargetKey] = makeMasterGluePreset();
     selectTarget(activeTargetKey);
     saveTargetToProjectState(activeTargetKey);
     notifyFxChainChanged();
@@ -1833,6 +2536,16 @@ void FXChainPanel::loadPreset(const juce::String& presetName)
     if (presetName == "vocal_chain")
     {
         applyVocalChainToActiveTarget();
+        return;
+    }
+    if (presetName == "stem_punch")
+    {
+        applyStemPunchToActiveTarget();
+        return;
+    }
+    if (presetName == "master_glue")
+    {
+        applyMasterGlueToActiveTarget();
         return;
     }
     applyGenrePreset(presetName);
@@ -2161,11 +2874,26 @@ void FXChainPanel::parameterChanged(const juce::String& fxId,
                                     const juce::String& paramName,
                                     float value)
 {
-    // Persist live rotary knob change into the active FXUnit & storage
+    // Commit rotary knob / toggle change into the active FXUnit, persist, and notify structural sync
     activeStrip.updateUnitParameter(fxId, paramName, value);
     syncActiveStripToStorage();
     saveTargetToProjectState(activeTargetKey);
     notifyFxChainChanged();
+}
+
+void FXChainPanel::parameterLiveChanged(const juce::String& fxId,
+                                        const juce::String& paramName,
+                                        float value)
+{
+    // Lock-free live drag update: sync in-memory value and notify atomic audio listeners without chain rebuild
+    activeStrip.updateUnitParameter(fxId, paramName, value);
+    syncActiveStripToStorage();
+    if (!suppressChangeNotifications)
+    {
+        listeners.call([this, &fxId, &paramName, value](Listener& l) {
+            l.fxParameterLiveChanged(activeTargetKey, fxId, paramName, value);
+        });
+    }
 }
 
 void FXChainPanel::scheduleTrackRefresh()
@@ -2280,19 +3008,22 @@ void FXChainPanel::applyGenrePreset(const juce::String& genreId)
 
 void FXChainPanel::populatePresetComboBox()
 {
-    availablePresets = { "vocal_chain", "trap", "trap_soul", "lofi", "boom_bap", "house",
+    availablePresets = { "vocal_chain", "stem_punch", "master_glue",
+                         "trap", "trap_soul", "lofi", "boom_bap", "house",
                          "drill", "g_funk", "rnb", "ethiopian_traditional", "eskista" };
     
     presetComboBox.clear(juce::dontSendNotification);
-    int id = 1;
-    for (const auto& preset : availablePresets)
+    presetComboBox.addSectionHeading("STUDIO CHAINS");
+    presetComboBox.addItem("Vocal Chain (Active Target)", 1);
+    presetComboBox.addItem("Stem Punch (EQ + TRAN + CLIP)", 2);
+    presetComboBox.addItem("Master Glue (XOVER + CMP + CLIP + LIM)", 3);
+    presetComboBox.addSeparator();
+    presetComboBox.addSectionHeading("GENRE CHAINS");
+    for (int i = 3; i < availablePresets.size(); ++i)
     {
-        juce::String displayName = (preset == "vocal_chain")
-            ? juce::String("Vocal Chain (Active Track)")
-            : preset.replace("_", " ");
-        if (preset != "vocal_chain")
-            displayName = displayName.substring(0, 1).toUpperCase() + displayName.substring(1);
-        presetComboBox.addItem(displayName, id++);
+        juce::String displayName = availablePresets[i].replace("_", " ");
+        displayName = displayName.substring(0, 1).toUpperCase() + displayName.substring(1);
+        presetComboBox.addItem(displayName, i + 1);
     }
 }
 

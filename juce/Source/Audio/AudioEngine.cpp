@@ -264,6 +264,12 @@ void AudioEngine::Track::setDefaultSynthWaveform(DefaultSynthWaveform waveform)
     defaultSynth.waveform.store((int)waveform);
 }
 
+AudioEngine::DefaultSynthWaveform AudioEngine::Track::getDefaultSynthWaveform() const noexcept
+{
+    const int raw = juce::jlimit(0, 3, defaultSynth.waveform.load(std::memory_order_relaxed));
+    return static_cast<DefaultSynthWaveform>(raw);
+}
+
 void AudioEngine::Track::setDefaultSynthParam(DefaultSynthParam param, float value)
 {
     switch (param)
@@ -294,6 +300,22 @@ void AudioEngine::Track::setDefaultSynthParam(DefaultSynthParam param, float val
             break;
         default:
             break;
+    }
+}
+
+float AudioEngine::Track::getDefaultSynthParam(DefaultSynthParam param) const noexcept
+{
+    switch (param)
+    {
+        case DefaultSynthParam::AttackSeconds:         return defaultSynth.attackSeconds.load(std::memory_order_relaxed);
+        case DefaultSynthParam::DecaySeconds:          return defaultSynth.decaySeconds.load(std::memory_order_relaxed);
+        case DefaultSynthParam::SustainLevel:          return defaultSynth.sustainLevel.load(std::memory_order_relaxed);
+        case DefaultSynthParam::ReleaseSeconds:        return defaultSynth.releaseSeconds.load(std::memory_order_relaxed);
+        case DefaultSynthParam::CutoffHz:              return defaultSynth.cutoffHz.load(std::memory_order_relaxed);
+        case DefaultSynthParam::CutoffVelocityDeltaHz: return defaultSynth.cutoffVelocityDeltaHz.load(std::memory_order_relaxed);
+        case DefaultSynthParam::LfoRateHz:             return defaultSynth.lfoRateHz.load(std::memory_order_relaxed);
+        case DefaultSynthParam::LfoDepth:              return defaultSynth.lfoDepth.load(std::memory_order_relaxed);
+        default:                                       return 0.0f;
     }
 }
 
@@ -1389,7 +1411,9 @@ bool AudioEngine::Track::loadSFZ(const juce::File& sfzFile, const juce::String& 
     return true;
 }
 
-bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId, bool preserveCachedMacros)
+bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId,
+                                                bool preserveCachedMacros,
+                                                bool preserveCachedDeepParams)
 {
     if (!ApolloAnalogSynth::isApolloStudioSynthId(presetId))
         return false;
@@ -1400,6 +1424,9 @@ bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId, bo
                                && currentInstrumentId.equalsIgnoreCase(presetId.trim()));
     const bool shouldReapplyMacros = hasCachedSynthMacros.load(std::memory_order_relaxed)
                                      && (preserveCachedMacros || isSamePreset);
+    const bool shouldPreserveDeep = preserveCachedDeepParams || isSamePreset;
+    const bool shouldReapplyCachedDeep = hasCachedDeepParams.load(std::memory_order_acquire)
+                                         && shouldPreserveDeep;
 
     if (!analogSynth)
     {
@@ -1412,7 +1439,7 @@ bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId, bo
     const int bs = currentBufferSize > 0 ? currentBufferSize : 512;
     candidate->prepare(sr, bs);
 
-    if (!candidate->loadPresetById(presetId))
+    if (!candidate->loadPresetById(presetId, false, shouldPreserveDeep && !shouldReapplyCachedDeep))
     {
         DBG("Track " << id << ": Unknown Apollo Studio/Analog preset " << presetId);
         return false;
@@ -1461,6 +1488,26 @@ bool AudioEngine::Track::loadApolloAnalogPreset(const juce::String& presetId, bo
         cachedSynthMacros[6].store(defaults.breath, std::memory_order_relaxed);
         cachedSynthMacros[7].store(defaults.space, std::memory_order_relaxed);
         hasCachedSynthMacros.store(false, std::memory_order_relaxed);
+    }
+
+    if (shouldReapplyCachedDeep)
+    {
+        juce::String stagedJson;
+        {
+            const juce::SpinLock::ScopedLockType dsl(cachedDeepParamsLock);
+            stagedJson = cachedDeepParamsJson;
+        }
+        candidate->applyDeepParamsFromJson(stagedJson);
+    }
+    else if (!shouldPreserveDeep)
+    {
+        candidate->clearDeepParamOverrides();
+        candidate->clearDrumCategoryOverrides();
+        {
+            const juce::SpinLock::ScopedLockType dsl(cachedDeepParamsLock);
+            cachedDeepParamsJson.clear();
+        }
+        hasCachedDeepParams.store(false, std::memory_order_release);
     }
 
     currentInstrumentId = info.id;
@@ -1594,6 +1641,142 @@ void AudioEngine::Track::resetSynthMacrosToPreset()
     cachedSynthMacros[6].store(defaults.breath, std::memory_order_relaxed);
     cachedSynthMacros[7].store(defaults.space, std::memory_order_relaxed);
     hasCachedSynthMacros.store(false, std::memory_order_relaxed);
+}
+
+void AudioEngine::Track::setSynthDeepParam(SynthDeepParamId paramId, float value)
+{
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+    {
+        synth->setDeepParam(paramId, value);
+        return;
+    }
+
+    const juce::SpinLock::ScopedLockType dsl(cachedDeepParamsLock);
+    juce::var rootVar = cachedDeepParamsJson.isNotEmpty()
+        ? juce::JSON::parse(cachedDeepParamsJson) : juce::var();
+    auto* rootObj = rootVar.getDynamicObject();
+    if (rootObj == nullptr)
+    {
+        rootObj = new juce::DynamicObject();
+        rootVar = juce::var(rootObj);
+    }
+    auto* paramsObj = rootObj->getProperty("params").getDynamicObject();
+    if (paramsObj == nullptr)
+    {
+        paramsObj = new juce::DynamicObject();
+        rootObj->setProperty("params", juce::var(paramsObj));
+    }
+    const char* key = ApolloAnalogSynth::getDeepParamKey(paramId);
+    if (key != nullptr && key[0] != '\0')
+    {
+        paramsObj->setProperty(key, static_cast<double>(value));
+        cachedDeepParamsJson = juce::JSON::toString(rootVar, true);
+        hasCachedDeepParams.store(true, std::memory_order_release);
+    }
+}
+
+float AudioEngine::Track::getSynthDeepParam(SynthDeepParamId paramId) const
+{
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+        return synth->getDeepParam(paramId);
+    return 0.0f;
+}
+
+void AudioEngine::Track::clearSynthDeepParams()
+{
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+    {
+        synth->clearDeepParamOverrides();
+        synth->clearDrumCategoryOverrides();
+    }
+    {
+        const juce::SpinLock::ScopedLockType dsl(cachedDeepParamsLock);
+        cachedDeepParamsJson.clear();
+    }
+    hasCachedDeepParams.store(false, std::memory_order_release);
+}
+
+void AudioEngine::Track::setDrumCategoryOverride(DrumSynthCategory cat, const DrumCategoryOverride& ov)
+{
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+    {
+        synth->setDrumCategoryOverride(cat, ov);
+        return;
+    }
+
+    const char* catKey = ApolloAnalogSynth::getDrumCategoryKey(cat);
+    if (catKey == nullptr || catKey[0] == '\0')
+        return;
+
+    const juce::SpinLock::ScopedLockType dsl(cachedDeepParamsLock);
+    juce::var rootVar = cachedDeepParamsJson.isNotEmpty()
+        ? juce::JSON::parse(cachedDeepParamsJson) : juce::var();
+    auto* rootObj = rootVar.getDynamicObject();
+    if (rootObj == nullptr)
+    {
+        rootObj = new juce::DynamicObject();
+        rootVar = juce::var(rootObj);
+    }
+    auto* drumsObj = rootObj->getProperty("drums").getDynamicObject();
+    if (drumsObj == nullptr)
+    {
+        drumsObj = new juce::DynamicObject();
+        rootObj->setProperty("drums", juce::var(drumsObj));
+    }
+    if (ov.isIdentityDefault())
+    {
+        drumsObj->removeProperty(catKey);
+    }
+    else
+    {
+        auto* catObj = new juce::DynamicObject();
+        if (ov.model != -1)
+            catObj->setProperty("model", ov.model);
+        if (std::abs(ov.tuneSemi) >= 1.0e-4f)
+            catObj->setProperty("tuneSemi", static_cast<double>(ov.tuneSemi));
+        if (std::abs(ov.decayScale - 1.0f) >= 1.0e-4f)
+            catObj->setProperty("decayScale", static_cast<double>(ov.decayScale));
+        if (ov.snapAmt >= 0.0f)
+            catObj->setProperty("snapAmt", static_cast<double>(ov.snapAmt));
+        if (std::abs(ov.toneOffset) >= 1.0e-4f)
+            catObj->setProperty("toneOffset", static_cast<double>(ov.toneOffset));
+        if (std::abs(ov.levelDb) >= 1.0e-4f)
+            catObj->setProperty("levelDb", static_cast<double>(ov.levelDb));
+        if (ov.pan <= 1.5f)
+            catObj->setProperty("pan", static_cast<double>(ov.pan));
+        drumsObj->setProperty(catKey, juce::var(catObj));
+    }
+    cachedDeepParamsJson = juce::JSON::toString(rootVar, true);
+    hasCachedDeepParams.store(cachedDeepParamsJson.isNotEmpty(), std::memory_order_release);
+}
+
+DrumCategoryOverride AudioEngine::Track::getDrumCategoryOverride(DrumSynthCategory cat) const
+{
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+        return synth->getDrumCategoryOverride(cat);
+    return {};
+}
+
+juce::String AudioEngine::Track::exportSynthDeepParamsJson() const
+{
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+        return synth->exportDeepParamsToJson();
+
+    const juce::SpinLock::ScopedLockType dsl(cachedDeepParamsLock);
+    return cachedDeepParamsJson;
+}
+
+void AudioEngine::Track::applySynthDeepParamsJson(const juce::String& jsonStr)
+{
+    const auto trimmed = jsonStr.trim();
+    {
+        const juce::SpinLock::ScopedLockType dsl(cachedDeepParamsLock);
+        cachedDeepParamsJson = trimmed;
+    }
+    hasCachedDeepParams.store(trimmed.isNotEmpty(), std::memory_order_release);
+
+    if (auto* synth = fastAnalogSynth.load(std::memory_order_acquire))
+        synth->applyDeepParamsFromJson(trimmed);
 }
 
 bool AudioEngine::Track::copySynthScopeSamples(float* dest, int numSamples) const noexcept
@@ -1734,11 +1917,18 @@ void AudioEngine::Track::resetToDefaultSynth()
     {
         analogSynth->allNotesOff();
         analogSynth->allSoundOff();
+        analogSynth->clearDeepParamOverrides();
+        analogSynth->clearDrumCategoryOverrides();
         analogSynth->reset();
     }
     for (auto& m : cachedSynthMacros)
         m.store(0.5f, std::memory_order_relaxed);
     hasCachedSynthMacros.store(false, std::memory_order_relaxed);
+    {
+        const juce::SpinLock::ScopedLockType dsl(cachedDeepParamsLock);
+        cachedDeepParamsJson.clear();
+    }
+    hasCachedDeepParams.store(false, std::memory_order_release);
     if (hostedPlugin)
     {
         hostedPlugin->allNotesOff();
@@ -1792,11 +1982,18 @@ void AudioEngine::Track::resetToCleanState()
     {
         analogSynth->allNotesOff();
         analogSynth->allSoundOff();
+        analogSynth->clearDeepParamOverrides();
+        analogSynth->clearDrumCategoryOverrides();
         analogSynth->reset();
     }
     for (auto& m : cachedSynthMacros)
         m.store(0.5f, std::memory_order_relaxed);
     hasCachedSynthMacros.store(false, std::memory_order_relaxed);
+    {
+        const juce::SpinLock::ScopedLockType dsl(cachedDeepParamsLock);
+        cachedDeepParamsJson.clear();
+    }
+    hasCachedDeepParams.store(false, std::memory_order_release);
     if (hostedPlugin)
     {
         hostedPlugin->allNotesOff();
@@ -3858,7 +4055,7 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
             if (needsRebuild && curFx->sourceJson.isNotEmpty())
             {
                 auto rebuilt = AudioTrackEngine::buildPreparedFxChain(
-                    juce::JSON::parse(curFx->sourceJson), fxSr, fxBs);
+                    juce::JSON::parse(curFx->exportCurrentJson()), fxSr, fxBs);
                 if (auto old = swapBusFxChainSnapshot(busIdx, std::move(rebuilt)))
                     retireLiveFxChain(std::move(old));
             }
@@ -3882,7 +4079,7 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
                     const bool needsRebuild = std::abs(curFx->preparedSampleRate - fxSr) > 0.5
                                               || curFx->preparedBlockSize < fxBs;
                     if (needsRebuild && curFx->sourceJson.isNotEmpty())
-                        trackFxToRebuild.emplace_back(track.get(), curFx->sourceJson);
+                        trackFxToRebuild.emplace_back(track.get(), curFx->exportCurrentJson());
                     else
                         curFx->reset();
                 }
@@ -5907,7 +6104,10 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
     {
         if (!src || !src->hasActiveFx() || src->sourceJson.isEmpty())
             return nullptr;
-        return AudioTrackEngine::buildPreparedFxChain(juce::JSON::parse(src->sourceJson), renderSr, kBlockSize);
+        const juce::String currentJson = src->exportCurrentJson();
+        if (currentJson.isEmpty())
+            return nullptr;
+        return AudioTrackEngine::buildPreparedFxChain(juce::JSON::parse(currentJson), renderSr, kBlockSize);
     };
 
     AudioTrackEngine::TrackFxChainPtr offlineMasterFx = cloneChainForOffline(getBusFxChainSnapshot(kLiveFxBusMaster));
@@ -5942,7 +6142,7 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
                     if (auto tfx = tracks[i]->getFxChainSnapshot())
                     {
                         if (tfx->hasActiveFx() && tfx->sourceJson.isNotEmpty())
-                            trackFxJsons[i] = tfx->sourceJson;
+                            trackFxJsons[i] = tfx->exportCurrentJson();
                     }
                 }
             }
@@ -6963,7 +7163,10 @@ bool AudioEngine::renderConditioningBedWav(const juce::File& outputFile,
     {
         if (!src || !src->hasActiveFx() || src->sourceJson.isEmpty())
             return nullptr;
-        return AudioTrackEngine::buildPreparedFxChain(juce::JSON::parse(src->sourceJson), renderSr, kBlockSize);
+        const juce::String currentJson = src->exportCurrentJson();
+        if (currentJson.isEmpty())
+            return nullptr;
+        return AudioTrackEngine::buildPreparedFxChain(juce::JSON::parse(currentJson), renderSr, kBlockSize);
     };
 
     AudioTrackEngine::TrackFxChainPtr offlineMasterFx = cloneChainForOffline(getBusFxChainSnapshot(kLiveFxBusMaster));
@@ -6989,7 +7192,7 @@ bool AudioEngine::renderConditioningBedWav(const juce::File& outputFile,
                     if (auto tfx = tracks[i]->getFxChainSnapshot())
                     {
                         if (tfx->hasActiveFx() && tfx->sourceJson.isNotEmpty())
-                            trackFxJsons[i] = tfx->sourceJson;
+                            trackFxJsons[i] = tfx->exportCurrentJson();
                     }
                 }
             }
@@ -7743,6 +7946,7 @@ bool AudioEngine::setMidiTrackFXChain(int trackIndex, const juce::var& chainJson
     const int bs = preparedFxBlockSize.load(std::memory_order_acquire);
     const juce::String normalizedJson = juce::JSON::toString(chainJson, true);
     if (curChain
+        && !curChain->liveParamsMutated.load(std::memory_order_acquire)
         && curChain->sourceJson == normalizedJson
         && std::abs(curChain->preparedSampleRate - sr) < 0.5
         && curChain->preparedBlockSize >= bs)
@@ -7770,6 +7974,20 @@ bool AudioEngine::setMidiTrackFXChainFromJsonString(int trackIndex, const juce::
     return setMidiTrackFXChain(trackIndex, juce::JSON::parse(jsonText));
 }
 
+bool AudioEngine::setMidiTrackFXParameterLive(int trackIndex,
+                                              const juce::String& slotId,
+                                              const juce::String& paramKey,
+                                              float value) noexcept
+{
+    Track* track = getFastTrackPointer(trackIndex);
+    if (track == nullptr)
+        return false;
+    auto fx = track->getFxChainSnapshot();
+    if (!fx)
+        return false;
+    return fx->updateSlotParameter(slotId, paramKey, value);
+}
+
 void AudioEngine::clearMidiTrackFXChain(int trackIndex)
 {
     if (Track* track = getFastTrackPointer(trackIndex))
@@ -7784,7 +8002,7 @@ juce::String AudioEngine::getMidiTrackFXChainJson(int trackIndex) const
     if (Track* track = getFastTrackPointer(trackIndex))
     {
         if (auto fx = track->getFxChainSnapshot())
-            return fx->sourceJson;
+            return fx->exportCurrentJson();
     }
     return {};
 }
@@ -7812,6 +8030,7 @@ bool AudioEngine::setBusFXChain(const juce::String& busName, const juce::var& ch
     const int bs = preparedFxBlockSize.load(std::memory_order_acquire);
     const juce::String normalizedJson = juce::JSON::toString(chainJson, true);
     if (curChain
+        && !curChain->liveParamsMutated.load(std::memory_order_acquire)
         && curChain->sourceJson == normalizedJson
         && std::abs(curChain->preparedSampleRate - sr) < 0.5
         && curChain->preparedBlockSize >= bs)
@@ -7837,6 +8056,20 @@ bool AudioEngine::setBusFXChainFromJsonString(const juce::String& busName, const
         return true;
     }
     return setBusFXChain(busName, juce::JSON::parse(jsonText));
+}
+
+bool AudioEngine::setBusFXParameterLive(const juce::String& busName,
+                                        const juce::String& slotId,
+                                        const juce::String& paramKey,
+                                        float value) noexcept
+{
+    const int busIdx = parseLiveFxBusIndex(busName);
+    if (busIdx < 0)
+        return false;
+    auto fx = getBusFxChainSnapshot(busIdx);
+    if (!fx)
+        return false;
+    return fx->updateSlotParameter(slotId, paramKey, value);
 }
 
 void AudioEngine::clearBusFXChain(const juce::String& busName)
@@ -7875,7 +8108,7 @@ juce::String AudioEngine::getBusFXChainJson(const juce::String& busName) const
         return {};
 
     if (auto fx = getBusFxChainSnapshot(busIdx))
-        return fx->sourceJson;
+        return fx->exportCurrentJson();
     return {};
 }
 
@@ -9185,10 +9418,36 @@ void AudioEngine::setTrackDefaultSynthWaveform(int trackIndex, DefaultSynthWavef
         track->setDefaultSynthWaveform(waveform);
 }
 
+AudioEngine::DefaultSynthWaveform AudioEngine::getTrackDefaultSynthWaveform(int trackIndex) const
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+            return track->getDefaultSynthWaveform();
+    }
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) || tracks[static_cast<size_t>(trackIndex)] == nullptr)
+        return DefaultSynthWaveform::Sine;
+    return tracks[static_cast<size_t>(trackIndex)]->getDefaultSynthWaveform();
+}
+
 void AudioEngine::setTrackDefaultSynthParam(int trackIndex, DefaultSynthParam param, float value)
 {
     if (auto* track = getTrack(trackIndex))
         track->setDefaultSynthParam(param, value);
+}
+
+float AudioEngine::getTrackDefaultSynthParam(int trackIndex, DefaultSynthParam param) const
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+            return track->getDefaultSynthParam(param);
+    }
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) || tracks[static_cast<size_t>(trackIndex)] == nullptr)
+        return 0.0f;
+    return tracks[static_cast<size_t>(trackIndex)]->getDefaultSynthParam(param);
 }
 
 bool AudioEngine::setTrackSynthMacro(int trackIndex, int macroIndex, float value01)
@@ -9280,6 +9539,101 @@ void AudioEngine::resetTrackSynthMacrosToPreset(int trackIndex)
     }
     if (auto* track = getTrack(trackIndex))
         track->resetSynthMacrosToPreset();
+}
+
+void AudioEngine::setTrackSynthDeepParam(int trackIndex, SynthDeepParamId id, float value)
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+        {
+            track->setSynthDeepParam(id, value);
+            return;
+        }
+    }
+    if (auto* track = getTrack(trackIndex))
+        track->setSynthDeepParam(id, value);
+}
+
+float AudioEngine::getTrackSynthDeepParam(int trackIndex, SynthDeepParamId id) const
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+            return track->getSynthDeepParam(id);
+    }
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) || tracks[static_cast<size_t>(trackIndex)] == nullptr)
+        return 0.0f;
+    return tracks[static_cast<size_t>(trackIndex)]->getSynthDeepParam(id);
+}
+
+void AudioEngine::clearTrackSynthDeepParams(int trackIndex)
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+        {
+            track->clearSynthDeepParams();
+            return;
+        }
+    }
+    if (auto* track = getTrack(trackIndex))
+        track->clearSynthDeepParams();
+}
+
+void AudioEngine::setTrackDrumCategoryOverride(int trackIndex, DrumSynthCategory cat, const DrumCategoryOverride& ov)
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+        {
+            track->setDrumCategoryOverride(cat, ov);
+            return;
+        }
+    }
+    if (auto* track = getTrack(trackIndex))
+        track->setDrumCategoryOverride(cat, ov);
+}
+
+DrumCategoryOverride AudioEngine::getTrackDrumCategoryOverride(int trackIndex, DrumSynthCategory cat) const
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+            return track->getDrumCategoryOverride(cat);
+    }
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) || tracks[static_cast<size_t>(trackIndex)] == nullptr)
+        return {};
+    return tracks[static_cast<size_t>(trackIndex)]->getDrumCategoryOverride(cat);
+}
+
+juce::String AudioEngine::exportTrackSynthDeepParamsJson(int trackIndex) const
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+            return track->exportSynthDeepParamsJson();
+    }
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= static_cast<int>(tracks.size()) || tracks[static_cast<size_t>(trackIndex)] == nullptr)
+        return {};
+    return tracks[static_cast<size_t>(trackIndex)]->exportSynthDeepParamsJson();
+}
+
+void AudioEngine::applyTrackSynthDeepParamsJson(int trackIndex, const juce::String& jsonStr)
+{
+    if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
+    {
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+        {
+            track->applySynthDeepParamsJson(jsonStr);
+            return;
+        }
+    }
+    if (auto* track = getTrack(trackIndex))
+        track->applySynthDeepParamsJson(jsonStr);
 }
 
 bool AudioEngine::copyTrackSynthScopeSamples(int trackIndex, float* dest, int numSamples) const

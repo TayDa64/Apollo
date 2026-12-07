@@ -366,10 +366,15 @@ public:
     void probeNeuralStems() { neuralStemsCard.triggerProbe(false); }
     void saveNeuralStemConfig() { neuralStemsCard.triggerSave(); }
     void updateNeuralStemProbeFromVar(const juce::var& probeVar) { neuralStemsCard.applyProbePayload(probeVar, true); }
+    void refreshNeuralStemServerStatus() { neuralStemsCard.triggerServerStatus(false); }
+    void updateNeuralStemServerStatusFromVar(const juce::var& statusVar) { neuralStemsCard.applyServerStatusPayload(statusVar); }
     juce::String getNeuralStemBackend() const { return neuralStemsCard.getBackendId(); }
     juce::String getNeuralStemEndpointUrl() const { return neuralStemsCard.getEndpointUrl(); }
     juce::String getNeuralStemModelId() const { return neuralStemsCard.getModelId(); }
     juce::String getNeuralStemStatusText() const { return neuralStemsCard.getStatusText(); }
+    juce::String getNeuralStemLocalServerStatusText() const { return neuralStemsCard.getLocalGpuStatusText(); }
+    int getNeuralStemIdleOffloadSeconds() const { return neuralStemsCard.getIdleOffloadSeconds(); }
+    bool isEnableAndStartLocalGpuVisible() const { return neuralStemsCard.isEnableAndStartLocalGpuVisible(); }
     bool isNeuralStemAvailable() const { return neuralStemsCard.isAvailable(); }
     void setNeuralStemInputsForTesting(const juce::String& backend,
                                        const juce::String& endpointUrl,
@@ -378,6 +383,12 @@ public:
     {
         neuralStemsCard.setInputsForTesting(backend, endpointUrl, apiKey, modelId);
     }
+    void triggerStartLocalStemServerForTesting() { neuralStemsCard.triggerStartLocal(); }
+    void triggerOffloadStemVramForTesting() { neuralStemsCard.triggerOffloadVram(); }
+    void triggerStopLocalStemServerForTesting() { neuralStemsCard.triggerStopLocal(); }
+    void triggerExtendStemIdleForTesting(int extendSeconds) { neuralStemsCard.triggerExtendIdle(extendSeconds); }
+    void setStemIdleOffloadSecondsForTesting(int seconds) { neuralStemsCard.setIdleOffloadPolicy(seconds); }
+    void triggerEnableAndStartLocalGpuForTesting() { neuralStemsCard.triggerEnableAndStartLocalGpu(); }
 
     void updateSettingsFromJson(const juce::var& parsed)
     {
@@ -2112,7 +2123,10 @@ private:
             backendCombo.addItem("Colab Tunnel (ACE-Step)", 3);
             backendCombo.addItem("BYOK Cloud Audio API", 4);
             backendCombo.setSelectedId(1, juce::dontSendNotification);
-            backendCombo.onChange = [this]() { userEditedInputs = true; };
+            backendCombo.onChange = [this]() {
+                userEditedInputs = true;
+                updateEnableStartBannerVisibility();
+            };
             addAndMakeVisible(backendCombo);
 
             endpointLabel.setText("Endpoint URL:", juce::dontSendNotification);
@@ -2166,15 +2180,88 @@ private:
             statusBadgeLabel.setJustificationType(juce::Justification::centredLeft);
             addAndMakeVisible(statusBadgeLabel);
 
+            // Slice 16A: Local GPU Server lifecycle & VRAM idle policy controls
+            localGpuHeaderLabel.setText("Local GPU Server:", juce::dontSendNotification);
+            localGpuHeaderLabel.setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
+            localGpuHeaderLabel.setColour(juce::Label::textColourId, AppColours::mpcAccent);
+            addAndMakeVisible(localGpuHeaderLabel);
+
+            localGpuStatusLabel.setText("Stopped", juce::dontSendNotification);
+            localGpuStatusLabel.setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
+            localGpuStatusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            localGpuStatusLabel.setJustificationType(juce::Justification::centredLeft);
+            localGpuStatusLabel.setTooltip("Live local GPU stem server state, allocated VRAM, and idle offload countdown.");
+            addAndMakeVisible(localGpuStatusLabel);
+
+            styleButton(startGpuBtn, false);
+            startGpuBtn.setColour(juce::TextButton::buttonColourId, AppColours::mpcAccent.withAlpha(0.22f));
+            startGpuBtn.setColour(juce::TextButton::textColourOffId, AppColours::mpcAccentStrong);
+            startGpuBtn.setTooltip("Start local ACE-Step GPU server and warm weights via stems/start_local");
+            startGpuBtn.onClick = [this]() { triggerStartLocal(); };
+            addAndMakeVisible(startGpuBtn);
+
+            styleButton(freeVramBtn, false);
+            freeVramBtn.setTooltip("Immediately offload ACE-Step weights from GPU VRAM (server stays ready) via stems/offload_vram");
+            freeVramBtn.onClick = [this]() { triggerOffloadVram(); };
+            addAndMakeVisible(freeVramBtn);
+
+            styleButton(stopGpuBtn, false);
+            stopGpuBtn.setTooltip("Stop Apollo-managed local GPU stem server cleanly via stems/stop_local");
+            stopGpuBtn.onClick = [this]() { triggerStopLocal(); };
+            addAndMakeVisible(stopGpuBtn);
+
+            styleButton(openStatusPageBtn, false);
+            openStatusPageBtn.setTooltip("Open local GPU stem server HTML status page in your browser");
+            openStatusPageBtn.onClick = [this]() {
+                juce::String targetUrl = getEndpointUrl();
+                if (!targetUrl.startsWithIgnoreCase("http://") && !targetUrl.startsWithIgnoreCase("https://"))
+                    targetUrl = "http://127.0.0.1:8790";
+                juce::URL(targetUrl).launchInDefaultBrowser();
+            };
+            addAndMakeVisible(openStatusPageBtn);
+
+            idleOffloadLabel.setText("VRAM Idle Offload:", juce::dontSendNotification);
+            idleOffloadLabel.setFont(juce::Font(juce::FontOptions(11.0f)));
+            idleOffloadLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(idleOffloadLabel);
+
+            idleOffloadCombo.addItem("7 min (Default)", 1);
+            idleOffloadCombo.addItem("15 min", 2);
+            idleOffloadCombo.addItem("30 min", 3);
+            idleOffloadCombo.addItem("Never", 4);
+            idleOffloadCombo.setSelectedId(1, juce::dontSendNotification);
+            idleOffloadCombo.setTooltip("Automatically offload GPU VRAM after this idle period to save GPU memory.");
+            idleOffloadCombo.onChange = [this]() {
+                if (syncingIdleCombo)
+                    return;
+                setIdleOffloadPolicy(comboIdToIdleSeconds(idleOffloadCombo.getSelectedId()));
+            };
+            addAndMakeVisible(idleOffloadCombo);
+
+            styleButton(extendIdleBtn, false);
+            extendIdleBtn.setTooltip("Extend GPU VRAM warmth by +10 minutes without restarting the server");
+            extendIdleBtn.onClick = [this]() { triggerExtendIdle(600); };
+            addAndMakeVisible(extendIdleBtn);
+
+            styleButton(enableStartLocalGpuBtn, true);
+            enableStartLocalGpuBtn.setColour(juce::TextButton::buttonColourId, AppColours::mpcAccent.withAlpha(0.32f));
+            enableStartLocalGpuBtn.setColour(juce::TextButton::textColourOffId, AppColours::mpcAccentStrong);
+            enableStartLocalGpuBtn.setTooltip("Local GPU ACE-Step install detected: 1-click configure Local GPU and start server");
+            enableStartLocalGpuBtn.onClick = [this]() { triggerEnableAndStartLocalGpu(); };
+            addChildComponent(enableStartLocalGpuBtn);
+
             hintLabel.setText(
-                "Tip: Run notebooks/apollo_slice12_ace_step_colab.py on Colab Pro or local NVIDIA GPU.",
+                "Tip: Local GPU auto-starts on demand, offloads VRAM after idle timeout, or run Colab Pro tunnel.",
                 juce::dontSendNotification);
             hintLabel.setFont(juce::Font(juce::FontOptions(10.5f)));
             hintLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
             addAndMakeVisible(hintLabel);
         }
 
-        int getPreferredHeight() const { return 194; }
+        int getPreferredHeight() const
+        {
+            return enableStartLocalGpuBtn.isVisible() ? 314 : 282;
+        }
 
         juce::String getBackendId() const
         {
@@ -2197,6 +2284,9 @@ private:
         }
 
         juce::String getStatusText() const { return statusBadgeLabel.getText(); }
+        juce::String getLocalGpuStatusText() const { return localGpuStatusLabel.getText(); }
+        int getIdleOffloadSeconds() const { return currentIdleOffloadSeconds; }
+        bool isEnableAndStartLocalGpuVisible() const { return enableStartLocalGpuBtn.isVisible(); }
         bool isAvailable() const { return available; }
 
         void setInputsForTesting(const juce::String& backend,
@@ -2210,6 +2300,154 @@ private:
             modelIdInput.setText(modelId.isNotEmpty() ? modelId : juce::String("ace-step-v1"),
                                  juce::dontSendNotification);
             userEditedInputs = true;
+            updateEnableStartBannerVisibility();
+        }
+
+        void applyServerStatusPayload(const juce::var& payload)
+        {
+            juce::var targetVar = payload;
+            if (auto* top = payload.getDynamicObject())
+            {
+                if (top->hasProperty("result") && top->getProperty("result").isObject())
+                {
+                    targetVar = top->getProperty("result");
+                    top = targetVar.getDynamicObject();
+                }
+                if (top != nullptr && top->hasProperty("server_status") && top->getProperty("server_status").isObject())
+                    targetVar = top->getProperty("server_status");
+            }
+
+            auto* obj = targetVar.getDynamicObject();
+            if (obj == nullptr)
+                return;
+
+            juce::DynamicObject* healthObj = nullptr;
+            if (obj->hasProperty("health") && obj->getProperty("health").isObject())
+                healthObj = obj->getProperty("health").getDynamicObject();
+
+            auto readStr = [](juce::DynamicObject* a, juce::DynamicObject* b, const char* key) -> juce::String {
+                if (a != nullptr && a->hasProperty(key))
+                {
+                    const auto v = a->getProperty(key);
+                    if (!v.isVoid() && !v.isUndefined())
+                        return v.toString().trim();
+                }
+                if (b != nullptr && b->hasProperty(key))
+                {
+                    const auto v = b->getProperty(key);
+                    if (!v.isVoid() && !v.isUndefined())
+                        return v.toString().trim();
+                }
+                return {};
+            };
+
+            auto hasAny = [](juce::DynamicObject* a, juce::DynamicObject* b, const char* key) -> bool {
+                return (a != nullptr && a->hasProperty(key)) || (b != nullptr && b->hasProperty(key));
+            };
+
+            auto readBool = [](juce::DynamicObject* a, juce::DynamicObject* b, const char* key, bool fallback) -> bool {
+                if (a != nullptr && a->hasProperty(key))
+                    return (bool)a->getProperty(key);
+                if (b != nullptr && b->hasProperty(key))
+                    return (bool)b->getProperty(key);
+                return fallback;
+            };
+
+            auto readDouble = [](juce::DynamicObject* a, juce::DynamicObject* b, const char* key, double fallback) -> double {
+                if (a != nullptr && a->hasProperty(key))
+                {
+                    const auto v = a->getProperty(key);
+                    if (!v.isVoid() && !v.isUndefined())
+                        return (double)v;
+                }
+                if (b != nullptr && b->hasProperty(key))
+                {
+                    const auto v = b->getProperty(key);
+                    if (!v.isVoid() && !v.isUndefined())
+                        return (double)v;
+                }
+                return fallback;
+            };
+
+            if (hasAny(obj, healthObj, "local_install_detected"))
+                localInstallDetected = readBool(obj, healthObj, "local_install_detected", localInstallDetected);
+
+            if (hasAny(obj, healthObj, "idle_offload_seconds"))
+            {
+                const int sec = juce::jmax(0, static_cast<int>(std::round(readDouble(obj, healthObj, "idle_offload_seconds", 420.0))));
+                currentIdleOffloadSeconds = sec;
+                syncIdleComboToSeconds(sec);
+            }
+
+            const juce::String stateRaw = readStr(obj, healthObj, "state").toLowerCase();
+            const bool warm = readBool(obj, healthObj, "warm", false);
+            const bool running = readBool(obj, healthObj, "running",
+                                          stateRaw.isNotEmpty() && stateRaw != "stopped" && stateRaw != "error");
+            double vramMb = readDouble(obj, healthObj, "vram_mb", -1.0);
+            if (vramMb < 0.0)
+                vramMb = readDouble(obj, healthObj, "vram_allocated_mb", 0.0);
+            const double idleRemSec = readDouble(obj, healthObj, "idle_remaining_seconds", -1.0);
+            const juce::String stageDetail = readStr(obj, healthObj, "stage_detail");
+            const double progress = readDouble(obj, healthObj, "progress", -1.0);
+
+            // Only update local GPU status text when payload actually carries lifecycle fields
+            const bool hasLifecycleFields = stateRaw.isNotEmpty()
+                || hasAny(obj, healthObj, "warm")
+                || hasAny(obj, healthObj, "running")
+                || hasAny(obj, healthObj, "vram_mb")
+                || hasAny(obj, healthObj, "vram_allocated_mb")
+                || hasAny(obj, healthObj, "idle_remaining_seconds")
+                || hasAny(obj, healthObj, "local_install_detected");
+
+            if (hasLifecycleFields)
+            {
+                juce::String badge;
+                juce::Colour colour = AppColours::textSecondary;
+
+                if (stateRaw == "starting" || stateRaw == "loading_weights")
+                {
+                    badge = "Starting...";
+                    if (progress > 0.0 && progress <= 1.0)
+                        badge << " (" << juce::String(static_cast<int>(std::round(progress * 100.0))) << "%)";
+                    if (stageDetail.isNotEmpty())
+                        badge << " - " << stageDetail;
+                    colour = AppColours::warning;
+                }
+                else if (stateRaw == "offloaded")
+                {
+                    badge = "Offloaded (0 MB VRAM)";
+                    colour = AppColours::mpcAccent;
+                }
+                else if (stateRaw == "ready" || stateRaw == "generating" || (running && warm))
+                {
+                    badge = (stateRaw == "generating") ? "Warm (Generating)" : "Warm";
+                    if (vramMb > 0.5)
+                        badge << " | " << juce::String(static_cast<int>(std::round(vramMb))) << " MB VRAM";
+                    if (currentIdleOffloadSeconds > 0 && idleRemSec >= 0.0)
+                        badge << " | offload in " << formatIdleCountdown(idleRemSec);
+                    else if (currentIdleOffloadSeconds == 0)
+                        badge << " | offload Never";
+                    colour = AppColours::success;
+                }
+                else if (stateRaw == "idle_cold" || stateRaw == "cold" || running)
+                {
+                    badge = "Cold";
+                    if (vramMb > 0.5)
+                        badge << " | " << juce::String(static_cast<int>(std::round(vramMb))) << " MB VRAM";
+                    else
+                        badge << " (0 MB VRAM)";
+                    colour = AppColours::info;
+                }
+                else
+                {
+                    badge = localInstallDetected ? "Stopped (Local GPU detected)" : "Stopped";
+                    colour = AppColours::textSecondary;
+                }
+
+                setLocalGpuStatusBadge(badge, colour);
+            }
+
+            updateEnableStartBannerVisibility();
         }
 
         void applyProbePayload(const juce::var& payload, bool hydrateFields)
@@ -2292,6 +2530,11 @@ private:
                 setStatusBadge("Unavailable: " + detail, AppColours::warning);
             }
 
+            // Hydrate additive local GPU lifecycle fields if present in payload
+            applyServerStatusPayload(payload);
+            if (probeVar != payload)
+                applyServerStatusPayload(probeVar);
+
             if (owner.onNeuralStemProbeUpdated)
                 owner.onNeuralStemProbeUpdated(toJsonString(probeVar));
         }
@@ -2328,6 +2571,221 @@ private:
                         safeThis->setStatusBadge("Unavailable: " + err, AppColours::warning);
                         if (userInitiated)
                             safeThis->tab.setFeedbackMessage("Neural Stems probe error: " + err, AppColours::warning);
+                    }
+                });
+        }
+
+        void triggerServerStatus(bool userInitiated)
+        {
+            juce::DynamicObject::Ptr params = new juce::DynamicObject();
+            params->setProperty("schema_version", SCHEMA_VERSION);
+
+            juce::Component::SafePointer<NeuralStemsCard> safeThis(this);
+            dispatchStemRpc("stems/server_status", juce::var(params.get()),
+                [safeThis, userInitiated](bool ok, const juce::var& result, const juce::String& errorMessage)
+                {
+                    if (safeThis == nullptr)
+                        return;
+                    if (ok && result.isObject())
+                    {
+                        safeThis->applyServerStatusPayload(result);
+                    }
+                    else if (userInitiated && errorMessage.trim().isNotEmpty())
+                    {
+                        safeThis->tab.setFeedbackMessage("Local GPU status error: " + errorMessage.trim(),
+                                                         AppColours::warning);
+                    }
+                });
+        }
+
+        void triggerStartLocal()
+        {
+            setLocalGpuStatusBadge("Starting...", AppColours::warning);
+
+            juce::DynamicObject::Ptr params = new juce::DynamicObject();
+            params->setProperty("schema_version", SCHEMA_VERSION);
+            params->setProperty("preload", true);
+
+            juce::Component::SafePointer<NeuralStemsCard> safeThis(this);
+            dispatchStemRpc("stems/start_local", juce::var(params.get()),
+                [safeThis](bool ok, const juce::var& result, const juce::String& errorMessage)
+                {
+                    if (safeThis == nullptr)
+                        return;
+                    if (ok && result.isObject())
+                    {
+                        safeThis->applyServerStatusPayload(result);
+                        safeThis->tab.setFeedbackMessage(
+                            "Local GPU Stem Server: " + safeThis->getLocalGpuStatusText(),
+                            AppColours::success);
+                    }
+                    else
+                    {
+                        const juce::String err = errorMessage.trim().isNotEmpty()
+                            ? errorMessage.trim()
+                            : juce::String("Unable to start local GPU server");
+                        safeThis->setLocalGpuStatusBadge("Stopped (" + err + ")", AppColours::warning);
+                        safeThis->tab.setFeedbackMessage("Start GPU error: " + err, AppColours::warning);
+                    }
+                });
+        }
+
+        void triggerOffloadVram()
+        {
+            juce::DynamicObject::Ptr params = new juce::DynamicObject();
+            params->setProperty("schema_version", SCHEMA_VERSION);
+
+            juce::Component::SafePointer<NeuralStemsCard> safeThis(this);
+            dispatchStemRpc("stems/offload_vram", juce::var(params.get()),
+                [safeThis](bool ok, const juce::var& result, const juce::String& errorMessage)
+                {
+                    if (safeThis == nullptr)
+                        return;
+                    if (ok && result.isObject())
+                    {
+                        safeThis->applyServerStatusPayload(result);
+                        safeThis->tab.setFeedbackMessage("GPU VRAM offloaded (0 MB VRAM).", AppColours::mpcAccent);
+                    }
+                    else
+                    {
+                        const juce::String err = errorMessage.trim().isNotEmpty()
+                            ? errorMessage.trim()
+                            : juce::String("Offload failed");
+                        safeThis->tab.setFeedbackMessage("Free VRAM error: " + err, AppColours::warning);
+                    }
+                });
+        }
+
+        void triggerStopLocal()
+        {
+            juce::DynamicObject::Ptr params = new juce::DynamicObject();
+            params->setProperty("schema_version", SCHEMA_VERSION);
+
+            juce::Component::SafePointer<NeuralStemsCard> safeThis(this);
+            dispatchStemRpc("stems/stop_local", juce::var(params.get()),
+                [safeThis](bool ok, const juce::var& result, const juce::String& errorMessage)
+                {
+                    if (safeThis == nullptr)
+                        return;
+                    if (ok && result.isObject())
+                    {
+                        safeThis->applyServerStatusPayload(result);
+                        safeThis->tab.setFeedbackMessage("Local GPU Stem Server stopped.", AppColours::textSecondary);
+                    }
+                    else
+                    {
+                        const juce::String err = errorMessage.trim().isNotEmpty()
+                            ? errorMessage.trim()
+                            : juce::String("Stop failed");
+                        safeThis->tab.setFeedbackMessage("Stop GPU error: " + err, AppColours::warning);
+                    }
+                });
+        }
+
+        void setIdleOffloadPolicy(int idleSeconds)
+        {
+            const int clamped = juce::jmax(0, idleSeconds);
+            currentIdleOffloadSeconds = clamped;
+            syncIdleComboToSeconds(clamped);
+
+            juce::DynamicObject::Ptr params = new juce::DynamicObject();
+            params->setProperty("schema_version", SCHEMA_VERSION);
+            params->setProperty("idle_offload_seconds", clamped);
+
+            juce::Component::SafePointer<NeuralStemsCard> safeThis(this);
+            dispatchStemRpc("stems/set_idle_policy", juce::var(params.get()),
+                [safeThis, clamped](bool ok, const juce::var& result, const juce::String& errorMessage)
+                {
+                    if (safeThis == nullptr)
+                        return;
+                    if (ok && result.isObject())
+                    {
+                        safeThis->applyServerStatusPayload(result);
+                        const juce::String desc = (clamped == 0)
+                            ? "Never"
+                            : (juce::String(clamped / 60) + " min");
+                        safeThis->tab.setFeedbackMessage("VRAM idle offload set to " + desc + ".",
+                                                         AppColours::success);
+                    }
+                    else if (errorMessage.trim().isNotEmpty())
+                    {
+                        safeThis->tab.setFeedbackMessage("Idle policy error: " + errorMessage.trim(),
+                                                         AppColours::warning);
+                    }
+                });
+        }
+
+        void triggerExtendIdle(int extendSeconds = 600)
+        {
+            const int delta = juce::jmax(60, extendSeconds);
+            juce::DynamicObject::Ptr params = new juce::DynamicObject();
+            params->setProperty("schema_version", SCHEMA_VERSION);
+            params->setProperty("extend_seconds", delta);
+
+            juce::Component::SafePointer<NeuralStemsCard> safeThis(this);
+            dispatchStemRpc("stems/set_idle_policy", juce::var(params.get()),
+                [safeThis, delta](bool ok, const juce::var& result, const juce::String& errorMessage)
+                {
+                    if (safeThis == nullptr)
+                        return;
+                    if (ok && result.isObject())
+                    {
+                        safeThis->applyServerStatusPayload(result);
+                        safeThis->tab.setFeedbackMessage(
+                            "Extended GPU VRAM warmth by +" + juce::String(delta / 60) + " min.",
+                            AppColours::success);
+                    }
+                    else if (errorMessage.trim().isNotEmpty())
+                    {
+                        safeThis->tab.setFeedbackMessage("Extend idle error: " + errorMessage.trim(),
+                                                         AppColours::warning);
+                    }
+                });
+        }
+
+        void triggerEnableAndStartLocalGpu()
+        {
+            selectBackendId("local_gpu_http");
+            if (getEndpointUrl().isEmpty())
+                endpointInput.setText("http://127.0.0.1:8790", juce::dontSendNotification);
+            if (modelIdInput.getText().trim().isEmpty())
+                modelIdInput.setText("ace-step-v1", juce::dontSendNotification);
+            userEditedInputs = false;
+            updateEnableStartBannerVisibility();
+
+            const juce::String backend = getBackendId();
+            const juce::String endpoint = getEndpointUrl();
+            const juce::String modelId = getModelId();
+
+            setStatusBadge("Enabling Local GPU...", AppColours::textSecondary);
+            setLocalGpuStatusBadge("Starting...", AppColours::warning);
+
+            juce::DynamicObject::Ptr params = new juce::DynamicObject();
+            params->setProperty("schema_version", SCHEMA_VERSION);
+            params->setProperty("backend", backend);
+            params->setProperty("endpoint_url", endpoint);
+            params->setProperty("model_id", modelId);
+
+            juce::Component::SafePointer<NeuralStemsCard> safeThis(this);
+            dispatchStemRpc("stems/configure", juce::var(params.get()),
+                [safeThis, backend, endpoint, modelId](bool ok, const juce::var& result, const juce::String& errorMessage)
+                {
+                    if (safeThis == nullptr)
+                        return;
+                    if (ok && result.isObject())
+                    {
+                        safeThis->applyProbePayload(result, false);
+                        if (safeThis->owner.onNeuralStemConfigSaved)
+                            safeThis->owner.onNeuralStemConfigSaved(backend, endpoint, modelId);
+                        safeThis->triggerStartLocal();
+                    }
+                    else
+                    {
+                        const juce::String err = errorMessage.trim().isNotEmpty()
+                            ? errorMessage.trim()
+                            : juce::String("Enable failed");
+                        safeThis->setStatusBadge("Unavailable: " + err, AppColours::warning);
+                        safeThis->tab.setFeedbackMessage("Enable Local GPU error: " + err, AppColours::warning);
                     }
                 });
         }
@@ -2385,6 +2843,12 @@ private:
             g.fillRoundedRectangle(bounds, 5.0f);
             g.setColour(AppColours::mpcAccent.withAlpha(0.35f));
             g.drawRoundedRectangle(bounds.reduced(0.5f), 5.0f, 1.0f);
+
+            if (localGpuDividerY > 0)
+            {
+                g.setColour(AppColours::borderSubtle);
+                g.drawHorizontalLine(localGpuDividerY, 10.0f, bounds.getWidth() - 10.0f);
+            }
         }
 
         void resized() override
@@ -2430,13 +2894,105 @@ private:
             saveBtn.setBounds(row5.removeFromLeft(126));
             row5.removeFromLeft(10);
             statusBadgeLabel.setBounds(row5);
-            r.removeFromTop(4);
+            r.removeFromTop(6);
 
-            // Row 6: Compact Colab / GPU server tip
+            localGpuDividerY = r.getY();
+            r.removeFromTop(6);
+
+            // Row 6: Local GPU Server live status badge + VRAM & idle countdown
+            auto row6 = r.removeFromTop(22);
+            localGpuHeaderLabel.setBounds(row6.removeFromLeft(labelW));
+            row6.removeFromLeft(6);
+            localGpuStatusLabel.setBounds(row6);
+            r.removeFromTop(6);
+
+            // Row 7: Compact local GPU lifecycle buttons
+            auto row7 = r.removeFromTop(24);
+            const int btnGap = 6;
+            const int startW = juce::jmin(92, row7.getWidth() / 4);
+            const int offloadW = juce::jmin(92, row7.getWidth() / 4);
+            const int stopW = juce::jmin(68, row7.getWidth() / 5);
+            startGpuBtn.setBounds(row7.removeFromLeft(startW));
+            row7.removeFromLeft(btnGap);
+            freeVramBtn.setBounds(row7.removeFromLeft(offloadW));
+            row7.removeFromLeft(btnGap);
+            stopGpuBtn.setBounds(row7.removeFromLeft(stopW));
+            row7.removeFromLeft(btnGap);
+            openStatusPageBtn.setBounds(row7.removeFromLeft(juce::jmin(138, row7.getWidth())));
+            r.removeFromTop(6);
+
+            // Row 8: VRAM Idle Offload selector + "+10m Extend" button
+            auto row8 = r.removeFromTop(24);
+            idleOffloadLabel.setBounds(row8.removeFromLeft(labelW));
+            row8.removeFromLeft(6);
+            extendIdleBtn.setBounds(row8.removeFromRight(juce::jmin(104, row8.getWidth() / 3)));
+            row8.removeFromRight(6);
+            idleOffloadCombo.setBounds(row8);
+            r.removeFromTop(6);
+
+            // Optional Row 9: 1-click "Enable & Start Local GPU" when local install detected & disabled
+            if (enableStartLocalGpuBtn.isVisible())
+            {
+                auto row9 = r.removeFromTop(26);
+                enableStartLocalGpuBtn.setBounds(row9);
+                r.removeFromTop(6);
+            }
+
+            // Bottom Row: Compact Colab / GPU server tip
             hintLabel.setBounds(r.removeFromTop(18));
         }
 
     private:
+        static int comboIdToIdleSeconds(int id) noexcept
+        {
+            switch (id)
+            {
+                case 2:  return 900;
+                case 3:  return 1800;
+                case 4:  return 0;
+                case 1:
+                default: return 420;
+            }
+        }
+
+        void syncIdleComboToSeconds(int seconds)
+        {
+            int targetId = 1;
+            if (seconds == 0)
+                targetId = 4;
+            else if (seconds >= 1500)
+                targetId = 3;
+            else if (seconds >= 700)
+                targetId = 2;
+            else
+                targetId = 1;
+
+            syncingIdleCombo = true;
+            idleOffloadCombo.setSelectedId(targetId, juce::dontSendNotification);
+            syncingIdleCombo = false;
+        }
+
+        static juce::String formatIdleCountdown(double seconds)
+        {
+            const int totalSec = juce::jmax(0, static_cast<int>(std::round(seconds)));
+            const int mins = totalSec / 60;
+            const int rem = totalSec % 60;
+            if (mins > 0)
+                return juce::String(mins) + "m " + juce::String(rem).paddedLeft('0', 2) + "s";
+            return juce::String(rem) + "s";
+        }
+
+        void updateEnableStartBannerVisibility()
+        {
+            const bool shouldShow = localInstallDetected && (getBackendId() == "disabled");
+            if (enableStartLocalGpuBtn.isVisible() != shouldShow)
+            {
+                enableStartLocalGpuBtn.setVisible(shouldShow);
+                resized();
+                tab.resized();
+            }
+        }
+
         void selectBackendId(const juce::String& backendId)
         {
             const auto norm = backendId.trim().toLowerCase();
@@ -2455,6 +3011,13 @@ private:
             statusBadgeLabel.setText(text, juce::dontSendNotification);
             statusBadgeLabel.setColour(juce::Label::textColourId, colour);
             statusBadgeLabel.repaint();
+        }
+
+        void setLocalGpuStatusBadge(const juce::String& text, juce::Colour colour)
+        {
+            localGpuStatusLabel.setText(text, juce::dontSendNotification);
+            localGpuStatusLabel.setColour(juce::Label::textColourId, colour);
+            localGpuStatusLabel.repaint();
         }
 
         void dispatchStemRpc(const juce::String& method,
@@ -2533,6 +3096,10 @@ private:
         AgentSettingsContent& owner;
         bool available = false;
         bool userEditedInputs = false;
+        bool localInstallDetected = false;
+        bool syncingIdleCombo = false;
+        int currentIdleOffloadSeconds = 420;
+        int localGpuDividerY = 0;
         int rpcSeq = 0;
 
         juce::Label backendLabel;
@@ -2547,6 +3114,19 @@ private:
         juce::TextButton testBtn { "Test Connection" };
         juce::TextButton saveBtn { "Save Stem Config" };
         juce::Label statusBadgeLabel;
+
+        // Slice 16A: Local GPU server management controls
+        juce::Label localGpuHeaderLabel;
+        juce::Label localGpuStatusLabel;
+        juce::TextButton startGpuBtn { "Start GPU" };
+        juce::TextButton freeVramBtn { "Free VRAM" };
+        juce::TextButton stopGpuBtn { "Stop" };
+        juce::TextButton openStatusPageBtn { "Open Status Page" };
+        juce::Label idleOffloadLabel;
+        juce::ComboBox idleOffloadCombo;
+        juce::TextButton extendIdleBtn { "+10m Extend" };
+        juce::TextButton enableStartLocalGpuBtn { "Enable & Start Local GPU" };
+
         juce::Label hintLabel;
     };
 
@@ -3513,6 +4093,7 @@ void AgentSettingsContent::visibilityChanged()
             || (bridgeClient != nullptr && bridgeClient->isNetworkEnabled() && bridgeClient->getEndpointUrl().isNotEmpty()))
         {
             probeNeuralStems();
+            refreshNeuralStemServerStatus();
         }
     }
 }
@@ -3591,6 +4172,70 @@ void AgentSettingsContent::triggerNeuralStemProbeForTesting()
 void AgentSettingsContent::triggerSaveNeuralStemConfigForTesting()
 {
     saveNeuralStemConfig();
+}
+
+void AgentSettingsContent::refreshNeuralStemServerStatus()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->refreshNeuralStemServerStatus();
+}
+
+void AgentSettingsContent::updateNeuralStemServerStatusJson(const juce::String& json)
+{
+    auto parsed = juce::JSON::parse(json);
+    if (parsed.isObject() && providersAuthTab != nullptr)
+        providersAuthTab->updateNeuralStemServerStatusFromVar(parsed);
+}
+
+juce::String AgentSettingsContent::getNeuralStemLocalServerStatusText() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getNeuralStemLocalServerStatusText() : juce::String();
+}
+
+int AgentSettingsContent::getNeuralStemIdleOffloadSeconds() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getNeuralStemIdleOffloadSeconds() : 420;
+}
+
+bool AgentSettingsContent::isEnableAndStartLocalGpuVisible() const
+{
+    return providersAuthTab != nullptr && providersAuthTab->isEnableAndStartLocalGpuVisible();
+}
+
+void AgentSettingsContent::triggerStartLocalStemServerForTesting()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerStartLocalStemServerForTesting();
+}
+
+void AgentSettingsContent::triggerOffloadStemVramForTesting()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerOffloadStemVramForTesting();
+}
+
+void AgentSettingsContent::triggerStopLocalStemServerForTesting()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerStopLocalStemServerForTesting();
+}
+
+void AgentSettingsContent::triggerExtendStemIdleForTesting(int extendSeconds)
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerExtendStemIdleForTesting(extendSeconds);
+}
+
+void AgentSettingsContent::setStemIdleOffloadSecondsForTesting(int seconds)
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->setStemIdleOffloadSecondsForTesting(seconds);
+}
+
+void AgentSettingsContent::triggerEnableAndStartLocalGpuForTesting()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerEnableAndStartLocalGpuForTesting();
 }
 
 int AgentSettingsContent::getByokRowCount() const

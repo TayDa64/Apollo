@@ -30,6 +30,8 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include "StemLoudnessAnalyzer.h"
+
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -70,6 +72,10 @@ struct AudioClipData
     double fadeOutSeconds = 0.0;
     bool muted = false;
     uint32_t colour = 0xff2ec4b6u;
+    bool loopEnabled = false;
+    float loopStartFrac = 0.0f;
+    float loopEndFrac = 1.0f;
+    bool reverse = false;
 };
 
 //==============================================================================
@@ -83,8 +89,11 @@ struct AudioTrackConfig
     bool soloed = false;
     bool armed = false;
     float inputTrimDb = 0.0f;
+    float gainTrimDb = 0.0f;       // Pre-fader timeline playback gain trim (-24..+24 dB)
     bool phaseInvert = false;
     AudioHpfMode hpfMode = AudioHpfMode::Off;
+    float hpfCutoffHz = 0.0f;      // 0 = legacy hpfMode; 20..2000 Hz = continuous 2nd-order TPT HPF
+    float lpfCutoffHz = 20000.0f;  // >= 19900 Hz = bypass; 400..20000 Hz = continuous 2nd-order TPT LPF
     int inputChannelIndex = 0;
     bool isStereoInput = false;
     AudioMonitorMode monitorMode = AudioMonitorMode::Auto;
@@ -222,8 +231,14 @@ public:
     /** Restore per-track muted/soloed flags from a prior snapshot. */
     void restoreTrackMuteSolo(const std::vector<TrackMuteSoloSnapshot>& snap);
     void setTrackInputTrimDb(int trackId, float trimDb);
+    void setTrackGainTrimDb(int trackId, float trimDb);
+    float getTrackGainTrimDb(int trackId) const;
     void setTrackPhaseInvert(int trackId, bool inverted);
     void setTrackHpfMode(int trackId, AudioHpfMode mode);
+    void setTrackHpfCutoffHz(int trackId, float hz);
+    float getTrackHpfCutoffHz(int trackId) const;
+    void setTrackLpfCutoffHz(int trackId, float hz);
+    float getTrackLpfCutoffHz(int trackId) const;
     void setTrackInputChannel(int trackId, int inputChannelIndex, bool isStereoInput);
     void setTrackMonitorMode(int trackId, AudioMonitorMode mode);
 
@@ -232,14 +247,59 @@ public:
     //==========================================================================
     struct TrackFxSlot
     {
+        enum class SlotRouting : uint8_t
+        {
+            Stereo   = 0,
+            MidOnly  = 1,
+            SideOnly = 2
+        };
+
         juce::String id;
         juce::String type;
         bool enabled = true;
-        float preGainLinear = 1.0f;
-        float postGainLinear = 1.0f;
+        std::atomic<float> preGainLinear { 1.0f };
+        std::atomic<float> postGainLinear { 1.0f };
+        std::atomic<int> routing { static_cast<int>(SlotRouting::Stereo) };
+        int sourceJsonIndex = -1;
         bool hasTail = false;
         std::unique_ptr<juce::AudioProcessor> processor;
+
+        TrackFxSlot() = default;
+        TrackFxSlot(TrackFxSlot&& other) noexcept
+            : id(std::move(other.id)),
+              type(std::move(other.type)),
+              enabled(other.enabled),
+              preGainLinear(other.preGainLinear.load(std::memory_order_relaxed)),
+              postGainLinear(other.postGainLinear.load(std::memory_order_relaxed)),
+              routing(other.routing.load(std::memory_order_relaxed)),
+              sourceJsonIndex(other.sourceJsonIndex),
+              hasTail(other.hasTail),
+              processor(std::move(other.processor))
+        {
+        }
+
+        TrackFxSlot& operator=(TrackFxSlot&& other) noexcept
+        {
+            if (this != &other)
+            {
+                id = std::move(other.id);
+                type = std::move(other.type);
+                enabled = other.enabled;
+                preGainLinear.store(other.preGainLinear.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                postGainLinear.store(other.postGainLinear.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                routing.store(other.routing.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                sourceJsonIndex = other.sourceJsonIndex;
+                hasTail = other.hasTail;
+                processor = std::move(other.processor);
+            }
+            return *this;
+        }
+
+        TrackFxSlot(const TrackFxSlot&) = delete;
+        TrackFxSlot& operator=(const TrackFxSlot&) = delete;
     };
+
+    using SlotRouting = TrackFxSlot::SlotRouting;
 
     struct TrackFxChain
     {
@@ -248,9 +308,15 @@ public:
         double preparedSampleRate = 44100.0;
         int preparedBlockSize = 512;
         bool hasAnyTail = false;
+        juce::AudioBuffer<float> msScratch;
+        std::atomic<bool> liveParamsMutated { false };
 
         bool hasActiveFx() const noexcept;
         bool hasActiveReverb() const noexcept;
+        bool updateSlotParameter(const juce::String& slotId,
+                                 const juce::String& paramKey,
+                                 float value) noexcept;
+        juce::String exportCurrentJson() const;
         void process(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi);
         void processChunked(juce::AudioBuffer<float>& buffer,
                             int startSample,
@@ -271,6 +337,10 @@ public:
         a tiny SpinLock with deferred retirement so the audio thread never allocates or frees. */
     bool setTrackFXChain(int trackId, const juce::var& chainJson);
     bool setTrackFXChainFromJsonString(int trackId, const juce::String& jsonText);
+    bool setTrackFXParameterLive(int trackId,
+                                 const juce::String& slotId,
+                                 const juce::String& paramKey,
+                                 float value) noexcept;
     void clearTrackFXChain(int trackId);
     juce::String getTrackFXChainJson(int trackId) const;
     int getTrackFXCount(int trackId) const;
@@ -301,6 +371,8 @@ public:
                                    double bufferSampleRate);
 
     bool updateClip(int trackId, const AudioClipData& clip);
+    bool setClipGainDbLive(int trackId, const juce::String& clipId, float gainDb) noexcept;
+    bool setClipGainDbLive(int trackId, int clipId, float gainDb) noexcept;
     bool removeClip(int trackId, const juce::String& clipId);
     bool moveClipToTrack(int fromTrackId, int toTrackId, const juce::String& clipId, double newStartBeats);
     void clearTrackClips(int trackId);
@@ -315,6 +387,22 @@ public:
         int sourceChannels = 1;
     };
     bool getClipDecodedView(int trackId, const juce::String& clipId, DecodedClipView& outView) const;
+
+    /** Convenience static wrapper forwarding to StemLoudnessAnalyzer::computeAutoLevelGainDb(). */
+    static float computeAutoLevelGainDb(const juce::AudioBuffer<float>& buffer,
+                                        double sampleRate,
+                                        float targetRmsDbfs = -18.0f,
+                                        float peakCeilingDbfs = -3.0f,
+                                        float maxBoostDb = 24.0f,
+                                        float minFloorDbfs = -65.0f) noexcept
+    {
+        return StemLoudnessAnalyzer::computeAutoLevelGainDb(buffer,
+                                                           sampleRate,
+                                                           targetRmsDbfs,
+                                                           peakCeilingDbfs,
+                                                           maxBoostDb,
+                                                           minFloorDbfs);
+    }
 
     /** Deferred asset & FX-chain garbage collection (call on message/UI thread).
         Releases retired DecodedAudioAsset buffers and TrackFxChains that are no longer
@@ -392,10 +480,28 @@ private:
         int sourceChannels = 1;
     };
 
+    struct CopyableAtomicFloat
+    {
+        std::atomic<float> value { -1.0f };
+        CopyableAtomicFloat() = default;
+        explicit CopyableAtomicFloat(float v) noexcept : value(v) {}
+        CopyableAtomicFloat(const CopyableAtomicFloat& other) noexcept
+            : value(other.value.load(std::memory_order_relaxed)) {}
+        CopyableAtomicFloat& operator=(const CopyableAtomicFloat& other) noexcept
+        {
+            value.store(other.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            return *this;
+        }
+        float load() const noexcept { return value.load(std::memory_order_relaxed); }
+        void store(float v) noexcept { value.store(v, std::memory_order_relaxed); }
+    };
+
     struct ClipEntry
     {
         AudioClipData data;
         std::shared_ptr<const DecodedAudioAsset> asset;
+        std::shared_ptr<std::atomic<float>> liveGainDb;
+        mutable CopyableAtomicFloat lastLinearGain { -1.0f };
     };
 
     using ClipList = std::vector<ClipEntry>;
@@ -415,6 +521,27 @@ private:
         void processBlock(juce::AudioBuffer<float>& buffer, int numSamples, double sampleRate, AudioHpfMode mode);
     };
 
+    struct StereoTptSvf2
+    {
+        double ic1eq[2] { 0.0, 0.0 };
+        double ic2eq[2] { 0.0, 0.0 };
+        double g = 0.0;
+        double a1 = 0.0;
+        double a2 = 0.0;
+        double a3 = 0.0;
+        double cachedSampleRate = 0.0;
+        double cachedCutoffHz = 0.0;
+        bool wasActive = false;
+
+        void reset() noexcept;
+        void updateCoefficients(double sampleRate, double cutoffHz) noexcept;
+        void processBlock(juce::AudioBuffer<float>& buffer,
+                          int numSamples,
+                          double sampleRate,
+                          double cutoffHz,
+                          bool isHighpass) noexcept;
+    };
+
     struct TrackNode
     {
         int trackId = 0;
@@ -427,8 +554,11 @@ private:
         std::atomic<bool> soloed { false };
         std::atomic<bool> armed { false };
         std::atomic<float> inputTrimDb { 0.0f };
+        std::atomic<float> gainTrimDb { 0.0f };
         std::atomic<bool> phaseInvert { false };
         std::atomic<int> hpfMode { static_cast<int>(AudioHpfMode::Off) };
+        std::atomic<float> hpfCutoffHz { 0.0f };
+        std::atomic<float> lpfCutoffHz { 20000.0f };
         std::atomic<int> inputChannelIndex { 0 };
         std::atomic<bool> isStereoInput { false };
         std::atomic<int> monitorMode { static_cast<int>(AudioMonitorMode::Auto) };
@@ -446,8 +576,13 @@ private:
         TrackFxChainPtr fxChainSnapshot;
         std::atomic<bool> dspResetRequested { false };
 
-        // Audio-thread-only filter & FX tail state
+        // Audio-thread-only filter, gain smoother & FX tail state
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> smoothedGainTrim;
+        double smoothedGainTrimSampleRate = 0.0;
+        bool hadClipSignalPrevBlock = false;
         ButterworthHpf2 hpf;
+        StereoTptSvf2 continuousHpf;
+        StereoTptSvf2 continuousLpf;
         bool fxStateDirty = false;
 
         void setNameLocked(const juce::String& newName);
@@ -502,7 +637,7 @@ private:
     void retireTrackAssets(const TrackPtr& track);
     std::shared_ptr<const DecodedAudioAsset> decodeAudioFile(const juce::File& file,
                                                              juce::AudioFormatManager* externalFormatManager);
-    static void renderClipToBuffer(const ClipEntry& entry,
+    static bool renderClipToBuffer(const ClipEntry& entry,
                                    double blockStartBeat,
                                    double effectiveBpm,
                                    double deviceSampleRate,

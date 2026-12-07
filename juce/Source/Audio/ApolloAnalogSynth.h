@@ -24,7 +24,9 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace mmg
@@ -64,6 +66,100 @@ struct SynthMacroParams
     float space     = 0.5f;
 };
 
+enum class SynthDeepParamId : uint16_t
+{
+    Osc1Wave = 0,
+    Osc1Mix,
+    Osc1PulseWidth,
+    Osc2Wave,
+    Osc2Mix,
+    Osc2SemitoneOffset,
+    Osc2DetuneCents,
+    SubSineMix,
+    Monophonic,
+    GlideMs,
+    FilterMode,
+    FilterCutoffHz,
+    FilterResonance,
+    FilterDrive,
+    FilterEnvDepthHz,
+    FilterKeyTrack,
+    VelToFilter,
+    AmpAttackSec,
+    AmpDecaySec,
+    AmpSustain,
+    AmpReleaseSec,
+    FilterAttackSec,
+    FilterDecaySec,
+    FilterSustain,
+    FilterReleaseSec,
+    LfoRateHz,
+    LfoDepth,
+    VibratoDelaySec,
+    AnalogDriftCents,
+    PitchDropSemitones,
+    StereoSpread,
+    ChorusMix,
+    FmMod1Ratio,
+    FmMod1Index,
+    FmFeedback,
+    FmMod1DecaySec,
+    FmMod2Ratio,
+    FmMod2Index,
+    FmTineMix,
+    FmBarkMix,
+    FmTremRateHz,
+    FmTremDepth,
+    WgDampingS,
+    WgT60Sec,
+    WgPickPos,
+    WgBody1Hz,
+    WgBody1Db,
+    WgBuzzMix,
+    FormantF1Hz,
+    FormantF2Hz,
+    FormantQ,
+    FormantBodyMix,
+    FormantBreathMix,
+    Count
+};
+
+static_assert(static_cast<size_t>(SynthDeepParamId::Count) == 53,
+              "SynthDeepParamId must contain 53 parameters fitting inside uint64_t override bitmask");
+
+enum class DrumSynthCategory : int
+{
+    Kick    = 0,
+    Snare   = 1,
+    Clap    = 2,
+    Hat     = 3,
+    Tom     = 4,
+    CymPerc = 5,
+    Count   = 6
+};
+
+struct DrumCategoryOverride
+{
+    int   model      = -1;   // -1 = inherit preset, 0 = Analog/808, 1 = Acoustic, 2 = FM
+    float tuneSemi   = 0.0f; // -24..+24 semitones
+    float decayScale = 1.0f; // 0.15..4.0x
+    float snapAmt    = -1.0f; // < 0 = inherit preset, 0..1 = click/snare wire snap
+    float toneOffset = 0.0f; // -1..+1 relative tone shift
+    float levelDb    = 0.0f; // -24..+12 dB
+    float pan        = 2.0f; // > 1.5 = inherit preset, -1..+1 explicit stereo pan
+
+    bool isIdentityDefault() const noexcept
+    {
+        return model == -1
+            && std::abs(tuneSemi) < 1.0e-4f
+            && std::abs(decayScale - 1.0f) < 1.0e-4f
+            && snapAmt < 0.0f
+            && std::abs(toneOffset) < 1.0e-4f
+            && std::abs(levelDb) < 1.0e-4f
+            && pan > 1.5f;
+    }
+};
+
 //==============================================================================
 /**
     Built-in 5-Engine Studio Synthesizer (8 legacy "analog:*" + 16 "studio:*" = 24 presets).
@@ -89,6 +185,8 @@ public:
     static constexpr int kNumStudioPresets  = 16;
     static constexpr int kNumTotalPresets   = kNumFactoryPresets + kNumStudioPresets;
     static constexpr int kNumMacros         = 8;
+    static constexpr int kNumDeepParams     = static_cast<int>(SynthDeepParamId::Count);
+    static constexpr int kNumDrumCategories = static_cast<int>(DrumSynthCategory::Count);
     static constexpr int kMaxMelodicVoices  = 8;
     static constexpr int kMaxVoices         = 12;
     static constexpr int kInternalBlockSize = 64;
@@ -137,6 +235,18 @@ public:
         "Analog", "FM-Tine", "Pluck", "Drums", or "Ensemble". */
     static juce::String getEngineDisplayName(SynthEngineType engine);
 
+    /** Returns the canonical camelCase JSON key for a SynthDeepParamId. */
+    static const char* getDeepParamKey(SynthDeepParamId id) noexcept;
+
+    /** Looks up a SynthDeepParamId by canonical key (or legacy alias), case-insensitive. */
+    static std::optional<SynthDeepParamId> findDeepParamByKey(const juce::String& key) noexcept;
+
+    /** Returns the canonical JSON key for a DrumSynthCategory ("kick", "snare", "clap", "hat", "tom", "cym"). */
+    static const char* getDrumCategoryKey(DrumSynthCategory cat) noexcept;
+
+    /** Returns the canonical default preset ID for a given SynthEngineType. */
+    static juce::String getCanonicalPresetIdForEngine(SynthEngineType engine);
+
     //==========================================================================
     // Lifecycle & Preset Selection
     //==========================================================================
@@ -154,9 +264,12 @@ public:
 
     /** Load one of the 24 built-in presets ("analog:*" or "studio:*") by exact ID.
         Lock-free and safe to call from the message thread while audio is streaming.
-        Resets macro atomics to the preset's calibrated defaultMacros.
+        Resets macro atomics unless preserveMacros is true, and clears deep/drum overrides
+        unless preserveDeepOverrides is true.
         @returns true if presetId matched a built-in preset. */
-    bool loadPresetById(const juce::String& presetId);
+    bool loadPresetById(const juce::String& presetId,
+                        bool preserveMacros = false,
+                        bool preserveDeepOverrides = false);
 
     /** Returns the currently selected preset ID. */
     juce::String getCurrentPresetId() const;
@@ -177,6 +290,25 @@ public:
     void setSynthMacros(const SynthMacroParams& params) noexcept;
     SynthMacroParams getSynthMacros() const noexcept;
     void resetSynthMacrosToPreset() noexcept;
+
+    //==========================================================================
+    // Lock-Free Deep Synth Parameters & Per-Category Drum Synth Overrides (Slice 16C)
+    //==========================================================================
+
+    void setDeepParam(SynthDeepParamId id, float value) noexcept;
+    float getDeepParam(SynthDeepParamId id) const noexcept;
+    uint64_t getDeepParamOverrideMask() const noexcept;
+    void clearDeepParamOverrides() noexcept;
+
+    void setDrumCategoryOverride(DrumSynthCategory cat, const DrumCategoryOverride& ov) noexcept;
+    DrumCategoryOverride getDrumCategoryOverride(DrumSynthCategory cat) const noexcept;
+    void clearDrumCategoryOverrides() noexcept;
+
+    /** Returns compact JSON {"params":{...},"drums":{...}}, or empty string when all overrides are clear/default. */
+    juce::String exportDeepParamsToJson() const;
+
+    /** Parses sparse delta JSON and updates lock-free atomics; empty string clears all deep & drum overrides. */
+    void applyDeepParamsFromJson(const juce::String& jsonStr) noexcept;
 
     //==========================================================================
     // Real-Time Performance & MIDI Control (Lock-Free, Zero Allocations)
@@ -572,6 +704,9 @@ private:
 
         // PhysicalDrumKit per-hit state
         int drumClass = 0;
+        int drumModel = -1;
+        float drumLevelGain = 1.0f;
+        float drumClapDecayScale = 1.0f;
         float drumBaseHz = 50.0f;
         float drumStartHz = 160.0f;
         float drumPitchTau = 0.025f;
@@ -631,12 +766,17 @@ private:
     static float getMacroField(const SynthMacroParams& p, int idx) noexcept;
     static void setMacroField(SynthMacroParams& p, int idx, float v) noexcept;
     static int nextPowerOfTwo(int n) noexcept;
+    static float sanitizeDeepParamValue(SynthDeepParamId id, float value) noexcept;
+    static float readPresetDeepParam(const PresetParams& p, SynthDeepParamId id) noexcept;
+    static DrumSynthCategory mapMidiNoteToDrumCategory(int normalizedMidiNote) noexcept;
+    static juce::dsp::LadderFilterMode toLadderFilterMode(int modeIdx) noexcept;
 
     void enqueueEvent(EventKind kind, int param1, float param2) noexcept;
     void drainPendingEvents() noexcept;
     void handleMidiMessage(const juce::MidiMessage& msg) noexcept;
 
     void syncPresetOnAudioThread() noexcept;
+    void syncDeepParamsOnAudioThread(bool forceReapply = false) noexcept;
     void applyPresetParameters(int presetIdx) noexcept;
     void resetAudioStateInternal() noexcept;
 
@@ -708,10 +848,30 @@ private:
     std::atomic<float> aftertouchAtomic { 0.0f };
     std::atomic<int> activeVoiceCountAtomic { 0 };
     std::array<std::atomic<float>, kNumMacros> macroAtomics {};
+    std::array<std::atomic<float>, kNumDeepParams> deepParamAtomics {};
+    std::atomic<uint64_t> deepParamOverrideMask { 0u };
+    std::atomic<uint32_t> deepParamGeneration { 0u };
+
+    struct AtomicDrumCategoryOverride
+    {
+        std::atomic<int>   model      { -1 };
+        std::atomic<float> tuneSemi   { 0.0f };
+        std::atomic<float> decayScale { 1.0f };
+        std::atomic<float> snapAmt    { -1.0f };
+        std::atomic<float> toneOffset { 0.0f };
+        std::atomic<float> levelDb    { 0.0f };
+        std::atomic<float> pan        { 2.0f };
+    };
+    std::array<AtomicDrumCategoryOverride, kNumDrumCategories> drumCategoryAtomics {};
+    std::atomic<uint32_t> drumCategoryOverrideMask { 0u };
 
     // Audio-thread active preset and performance state
     int activePresetIndex = -1;
+    PresetParams basePreset {};
     PresetParams activePreset {};
+    juce::dsp::LadderFilterMode activeFilterMode { juce::dsp::LadderFilterMode::LPF24 };
+    uint32_t lastSyncedDeepGeneration { 0u };
+    uint64_t activeDeepParamMask { 0u };
     std::array<float, kNumMacros> macroSmoothed { 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f };
     uint32_t rngState = kDeterministicRngSeed;
 

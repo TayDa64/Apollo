@@ -125,6 +125,9 @@ namespace Project
         static const juce::Identifier synthMacroSource("synthMacroSource");
         static const juce::Identifier synthMacroAiBaseline("synthMacroAiBaseline");
         static const juce::Identifier synthUserPresetId("synthUserPresetId");
+        // Slice 16C: Optional sparse JSON for Apollo Studio Synth deep params & drum overrides
+        // (absent/empty on unmodified and legacy tracks)
+        static const juce::Identifier synthDeepParamsJson("synthDeepParamsJson");
         
         // MPC 16-Pad Deck
         static const juce::Identifier MPC_PADS("MPC_PADS");
@@ -162,7 +165,10 @@ namespace Project
         static const juce::Identifier stereoInput("stereoInput");
         static const juce::Identifier monitorMode("monitorMode");
         static const juce::Identifier inputTrimDb("inputTrimDb");
+        static const juce::Identifier gainTrimDb("gainTrimDb");
         static const juce::Identifier hpfMode("hpfMode");
+        static const juce::Identifier hpfCutoffHz("hpfCutoffHz");
+        static const juce::Identifier lpfCutoffHz("lpfCutoffHz");
         static const juce::Identifier phaseInvert("phaseInvert");
         static const juce::Identifier armed("armed");
 
@@ -178,6 +184,10 @@ namespace Project
         static const juce::Identifier fadeOutSeconds("fadeOutSeconds");
         static const juce::Identifier clipMuted("clipMuted");
         static const juce::Identifier colour("colour");
+        static const juce::Identifier clipLoopEnabled("loopEnabled");
+        static const juce::Identifier clipLoopStartFrac("loopStartFrac");
+        static const juce::Identifier clipLoopEndFrac("loopEndFrac");
+        static const juce::Identifier clipReverse("reverse");
 
         static const juce::Identifier path("path");
         static const juce::Identifier id("id");
@@ -336,6 +346,44 @@ namespace Project
         bool setAudioClipMuted(const juce::String& clipId, bool muted);
         bool deleteAudioClip(const juce::String& clipId);
         bool setAudioTrackParam(int trackIndex, const juce::Identifier& property, const juce::var& value);
+
+        // Slice 16A: Pre-fader audio track trim, continuous HPF/LPF & non-destructive Looplet persistence
+        void setAudioTrackGainTrimDb(int trackIndex, float trimDb, bool useUndo = true);
+        float getAudioTrackGainTrimDb(int trackIndex) const;
+        void setAudioTrackFilterCutoffs(int trackIndex, float hpfHz, float lpfHz, bool useUndo = true);
+        float getAudioTrackHpfCutoffHz(int trackIndex) const;
+        float getAudioTrackLpfCutoffHz(int trackIndex) const;
+        void setAudioClipLooplet(int trackIndex,
+                                 int clipId,
+                                 bool loopEnabled,
+                                 float loopStartFrac,
+                                 float loopEndFrac,
+                                 bool reverse,
+                                 bool useUndo = true);
+        void setAudioClipLooplet(int trackIndex,
+                                 const juce::String& clipId,
+                                 bool loopEnabled,
+                                 float loopStartFrac,
+                                 float loopEndFrac,
+                                 bool reverse,
+                                 bool useUndo = true);
+        bool setAudioClipLooplet(const juce::String& clipId,
+                                 bool loopEnabled,
+                                 float loopStartFrac,
+                                 float loopEndFrac,
+                                 bool reverse,
+                                 bool useUndo = true);
+        bool getAudioClipLooplet(int trackIndex,
+                                 int clipId,
+                                 bool& outLoopEnabled,
+                                 float& outLoopStartFrac,
+                                 float& outLoopEndFrac,
+                                 bool& outReverse) const;
+        bool getAudioClipLooplet(const juce::String& clipId,
+                                 bool& outLoopEnabled,
+                                 float& outLoopStartFrac,
+                                 float& outLoopEndFrac,
+                                 bool& outReverse) const;
         
         // Instrument Data
         void setInstrument(int trackIndex, const juce::String& name, const juce::String& path);
@@ -356,6 +404,11 @@ namespace Project
         float getTrackSynthMacro(int trackIndex, int macroIndex, float defaultValue) const;
         void clearTrackSynthMacros(int trackIndex, bool useUndo = true);
         bool hasAnyTrackSynthMacros(int trackIndex) const;
+
+        // Apollo Studio Synth Deep Params & Default Synth Undoable Persistence (Slice 16C)
+        void setTrackSynthDeepParamsJson(int trackIndex, const juce::String& jsonStr, bool useUndo = true);
+        juce::String getTrackSynthDeepParamsJson(int trackIndex) const;
+        void setTrackDefaultSynthControl(int trackIndex, const juce::Identifier& propId, const juce::var& val, bool useUndo = true);
 
         //==============================================================================
         // Note Editing

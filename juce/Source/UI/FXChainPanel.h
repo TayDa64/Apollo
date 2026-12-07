@@ -73,6 +73,9 @@ struct FXUnit
     }
 };
 
+/** Canonical FX chain container alias shared with TrackDeviceStrip. */
+using FXChainData = juce::Array<FXUnit>;
+
 //==============================================================================
 /**
     FX chain preset for a specific bus (master, drums, bass, melodic).
@@ -146,13 +149,17 @@ public:
         virtual void fxUnitDropped(FXUnitComponent* source, FXUnitComponent* target, bool dropLeft) = 0;
         virtual void fxUnitRemoveRequested(FXUnitComponent* unit) { juce::ignoreUnused(unit); }
         virtual void fxUnitDuplicateRequested(FXUnitComponent* unit) { juce::ignoreUnused(unit); }
+        virtual void fxUnitRoutingChanged(FXUnitComponent* unit, int routingMode) { juce::ignoreUnused(unit, routingMode); }
     };
     
     void setListener(Listener* l) { listener = l; }
+    int getRoutingMode() const noexcept;
+    void setRoutingMode(int mode, bool notify = false);
     
 private:
     juce::Colour getTypeColor() const;
     juce::String getTypeIcon() const;
+    void updateRoutingButtonAppearance();
     
     FXUnit fxUnit;
     bool selected = false;
@@ -160,6 +167,7 @@ private:
     bool dragHoverLeft = false;
     Listener* listener = nullptr;
     
+    juce::TextButton routingButton { "ST" };
     juce::TextButton bypassButton { "ON" };
     juce::TextButton removeButton { "x" };
     
@@ -228,6 +236,7 @@ private:
     void fxUnitDropped(FXUnitComponent* source, FXUnitComponent* target, bool dropLeft) override;
     void fxUnitRemoveRequested(FXUnitComponent* unit) override;
     void fxUnitDuplicateRequested(FXUnitComponent* unit) override;
+    void fxUnitRoutingChanged(FXUnitComponent* unit, int routingMode) override;
     
     void updateLayout();
     void clearDragHovers();
@@ -272,12 +281,25 @@ public:
         virtual void parameterChanged(const juce::String& fxId, 
                                        const juce::String& paramName, 
                                        float value) = 0;
+        virtual void parameterLiveChanged(const juce::String& fxId,
+                                          const juce::String& paramName,
+                                          float value)
+        {
+            juce::ignoreUnused(fxId, paramName, value);
+        }
     };
     
     void addListener(Listener* l) { listeners.add(l); }
     void removeListener(Listener* l) { listeners.remove(l); }
     
 private:
+    enum class ControlKind
+    {
+        Rotary,
+        Toggle,
+        Cycle
+    };
+
     struct ParamSpec
     {
         juce::String displayLabel;
@@ -287,6 +309,9 @@ private:
         float maxVal = 1.0f;
         float defaultVal = 0.5f;
         int decimals = 1;
+        juce::String tooltip;
+        ControlKind kind = ControlKind::Rotary;
+        juce::StringArray cycleLabels;
     };
 
     void updateControls();
@@ -302,7 +327,7 @@ private:
     juce::Label subtitleLabel;
     juce::Rectangle<float> visualizerBounds;
     std::vector<ParamSpec> paramSpecs;
-    juce::OwnedArray<juce::Slider> knobs;
+    juce::OwnedArray<juce::Component> controlWidgets;
     juce::OwnedArray<juce::Label> nameLabels;
     juce::OwnedArray<juce::Label> valueLabels;
     
@@ -340,8 +365,27 @@ public:
     /** Build the 1-click studio Vocal Chain preset (Vocal EQ -> Vocal Comp -> Vocal Plate). */
     static juce::Array<FXUnit> makeVocalChainPreset();
 
+    /** Build the 1-click Stem Punch preset (EQ HPF -> Transient Shaper -> Peak Clipper). */
+    static juce::Array<FXUnit> makeStemPunchPreset();
+
+    /** Build the 1-click Master Glue preset (Multiband -> Bus Comp -> Peak Clipper -> Limiter). */
+    static juce::Array<FXUnit> makeMasterGluePreset();
+
+    /** Canonical FX type metadata helpers shared with TrackDeviceStrip. */
+    static juce::Colour getAccentColourForFxType(const juce::String& rawType);
+    static juce::String getShortCodeForFxType(const juce::String& rawType);
+    static FXUnit makeDefaultUnitForType(const juce::String& rawType);
+    static void drawFxTypeIcon(juce::Graphics& g, const juce::String& rawType,
+                               juce::Rectangle<float> area, juce::Colour colour);
+
     /** Apply the 1-click studio Vocal Chain preset to the currently selected bus or track. */
     void applyVocalChainToActiveTarget();
+
+    /** Apply the Stem Punch preset to the currently selected bus or track. */
+    void applyStemPunchToActiveTarget();
+
+    /** Apply the Master Glue preset to the currently selected bus or track. */
+    void applyMasterGlueToActiveTarget();
 
     /** Focus the FX Chain rack on a specific Arrange / ProjectState track index ("track_<index>"). */
     void selectTrackTarget(int trackIndex);
@@ -426,6 +470,13 @@ public:
         virtual ~Listener() = default;
         virtual void fxChainChanged(FXChainPanel* panel) = 0;
         virtual void fxChainPopOutRequested(bool shouldPopOut) { juce::ignoreUnused(shouldPopOut); }
+        virtual void fxParameterLiveChanged(const juce::String& busName,
+                                            const juce::String& slotId,
+                                            const juce::String& paramKey,
+                                            float value)
+        {
+            juce::ignoreUnused(busName, slotId, paramKey, value);
+        }
     };
     
     void addListener(Listener* l) { listeners.add(l); }
@@ -443,6 +494,9 @@ private:
     void parameterChanged(const juce::String& fxId, 
                           const juce::String& paramName, 
                           float value) override;
+    void parameterLiveChanged(const juce::String& fxId,
+                              const juce::String& paramName,
+                              float value) override;
 
     // ValueTree::Listener (syncs Arrange tracks into sidebar)
     void valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property) override;

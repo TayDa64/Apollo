@@ -1671,6 +1671,37 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
             if (safeThis != nullptr)
                 safeThis->requestNeuralStemGeneration(req);
         };
+        visualizationPanel->onDeviceStripFxChainChanged = [safeThis](const juce::String& busKey, const FXChainData& chain) {
+            if (safeThis == nullptr)
+                return;
+            if (safeThis->fxChainPanel != nullptr)
+                safeThis->fxChainPanel->setChainForBus(busKey, chain, false);
+            if (safeThis->oscBridge != nullptr && safeThis->oscBridge->isConnected() && safeThis->fxChainPanel != nullptr)
+                safeThis->oscBridge->sendFXChain(safeThis->fxChainPanel->toJSON());
+        };
+        visualizationPanel->onDeviceStripOpenFullFxDrawerRequested = [safeThis](const juce::String& busKey) {
+            if (safeThis == nullptr)
+                return;
+            if (busKey.startsWith("track_"))
+            {
+                safeThis->openFxChainForTrack(busKey.fromFirstOccurrenceOf("track_", false, false).getIntValue());
+            }
+            else if (busKey.startsWith("audio_track_"))
+            {
+                const int audioId = busKey.fromFirstOccurrenceOf("audio_track_", false, false).getIntValue();
+                auto node = safeThis->appState.getProjectState().getAudioTrackNodeByAudioId(audioId);
+                const int projIdx = node.isValid() ? (int)node.getProperty(Project::IDs::index, 0) : 0;
+                safeThis->openFxChainForTrack(projIdx);
+            }
+            else if (!(safeThis->bottomPanelVisible && safeThis->currentBottomTool == 2) && !safeThis->fxChainPoppedOut)
+            {
+                safeThis->showToolWindow(2);
+            }
+            else if (safeThis->fxChainPoppedOut && safeThis->fxChainWindow != nullptr)
+            {
+                safeThis->fxChainWindow->toFront(true);
+            }
+        };
     }
     visualizationPanel->setVisible(true);
     addAndMakeVisible(*visualizationPanel);
@@ -1956,8 +1987,11 @@ void MainComponent::hydrateAudioTracksFromProjectState(bool clearExisting)
         cfg.soloed = (bool)child.getProperty(Project::IDs::solo, false);
         cfg.armed = (bool)child.getProperty(Project::IDs::armed, false);
         cfg.inputTrimDb = (float)(double)child.getProperty(Project::IDs::inputTrimDb, 0.0f);
+        cfg.gainTrimDb = (float)(double)child.getProperty(Project::IDs::gainTrimDb, 0.0f);
         cfg.phaseInvert = (bool)child.getProperty(Project::IDs::phaseInvert, false);
         cfg.hpfMode = static_cast<mmg::AudioHpfMode>((int)child.getProperty(Project::IDs::hpfMode, 0));
+        cfg.hpfCutoffHz = (float)(double)child.getProperty(Project::IDs::hpfCutoffHz, 0.0f);
+        cfg.lpfCutoffHz = (float)(double)child.getProperty(Project::IDs::lpfCutoffHz, 20000.0f);
         cfg.inputChannelIndex = (int)child.getProperty(Project::IDs::inputChannel, 0);
         cfg.isStereoInput = (bool)child.getProperty(Project::IDs::stereoInput, false);
         cfg.monitorMode = static_cast<mmg::AudioMonitorMode>((int)child.getProperty(Project::IDs::monitorMode, 1));
@@ -1987,6 +2021,10 @@ void MainComponent::hydrateAudioTracksFromProjectState(bool clearExisting)
                 clip.fadeOutSeconds = (double)clipNode.getProperty(Project::IDs::fadeOutSeconds, 0.0);
                 clip.muted = (bool)clipNode.getProperty(Project::IDs::clipMuted, false);
                 clip.colour = static_cast<uint32_t>((juce::int64)clipNode.getProperty(Project::IDs::colour, (juce::int64)0xff2ec4b6u));
+                clip.loopEnabled = (bool)clipNode.getProperty(Project::IDs::clipLoopEnabled, false);
+                clip.loopStartFrac = (float)(double)clipNode.getProperty(Project::IDs::clipLoopStartFrac, 0.0f);
+                clip.loopEndFrac = (float)(double)clipNode.getProperty(Project::IDs::clipLoopEndFrac, 1.0f);
+                clip.reverse = (bool)clipNode.getProperty(Project::IDs::clipReverse, false);
 
                 audioTrackEngine.addClip(audioTrackId, clip, &audioEngine.getAudioFormatManager());
             }
@@ -2118,6 +2156,9 @@ void MainComponent::syncTrackAudioFromProjectState()
                     if (projectState.hasTrackSynthMacro(trackIndex, m))
                         audioEngine.setTrackSynthMacro(audioTrackIndex, m, projectState.getTrackSynthMacro(trackIndex, m, 0.5f));
             }
+            const juce::String deepJson = projectState.getTrackSynthDeepParamsJson(trackIndex);
+            if (deepJson.isNotEmpty())
+                audioEngine.applyTrackSynthDeepParamsJson(audioTrackIndex, deepJson);
         }
         else if (mmg::PluginHostManager::isVst3Id(instrumentId))
         {
@@ -8223,6 +8264,8 @@ void MainComponent::fxChainChanged(FXChainPanel* panel)
     DBG("FX chain updated");
     
     syncAllLiveFxChainsToEngine();
+    if (visualizationPanel != nullptr)
+        visualizationPanel->refreshTrackDeviceStripFromProjectState();
 
     currentStatus = "Live Mix FX active (Master, Buses, MIDI & Audio Tracks synced in real time)";
     
@@ -8235,6 +8278,29 @@ void MainComponent::fxChainChanged(FXChainPanel* panel)
     }
     
     repaint();
+}
+
+void MainComponent::fxParameterLiveChanged(const juce::String& busName,
+                                           const juce::String& slotId,
+                                           const juce::String& paramKey,
+                                           float value)
+{
+    const juce::String key = busName.trim();
+    if (key == "master" || key == "drums" || key == "bass" || key == "melodic")
+        audioEngine.setBusFXParameterLive(key, slotId, paramKey, value);
+    else if (key.startsWith("audio_track_"))
+    {
+        const int audioId = key.fromFirstOccurrenceOf("audio_track_", false, false).getIntValue();
+        if (audioId > 0)
+            audioEngine.getAudioTrackEngine().setTrackFXParameterLive(audioId, slotId, paramKey, value);
+    }
+    else if (key.startsWith("track_"))
+    {
+        const int projIdx = key.fromFirstOccurrenceOf("track_", false, false).getIntValue();
+        const int midiCh = resolveAudioTrackIndexForProjectTrack(projIdx);
+        if (midiCh >= 0 && midiCh < 16)
+            audioEngine.setMidiTrackFXParameterLive(midiCh, slotId, paramKey, value);
+    }
 }
 
 void MainComponent::trackOpenFxChainRequested(int trackIndex)
@@ -9237,6 +9303,7 @@ void MainComponent::syncTakesToggleChipState()
                           || appState.getProjectState().hasAnyTakes();
     const bool isOpen = bottomPanelVisible && currentBottomTool == 5;
     visualizationPanel->setTakesToggleAvailable(hasTakes, isOpen);
+    visualizationPanel->setExternalFxDrawerOpen(bottomPanelVisible && currentBottomTool == 2 && !fxChainPoppedOut);
 }
 
 void MainComponent::clearTakeLanePlayingBadges()
@@ -9570,11 +9637,12 @@ bool MainComponent::addNeuralStemAudioTrack(const juce::String& role, const juce
     const int trackIdx = (int)ps.addAudioTrack("Neural " + roleTitle, 0, true).getProperty(Project::IDs::index, -1);
     if (trackIdx < 0)
         return false;
-    ps.addAudioClip(trackIdx, {}, "Neural " + roleTitle, audioFile.getFullPathName(),
-                    static_cast<double>(bar - 1) * 4.0, bpm > 0.0 ? bpm : 120.0, 0.0,
-                    static_cast<double>(reader->lengthInSamples) / reader->sampleRate);
+    auto clipNode = ps.addAudioClip(trackIdx, {}, "Neural " + roleTitle, audioFile.getFullPathName(),
+                                    static_cast<double>(bar - 1) * 4.0, bpm > 0.0 ? bpm : 120.0, 0.0,
+                                    static_cast<double>(reader->lengthInSamples) / reader->sampleRate);
     const juce::StringArray mutedNames = muteMatchingMidiTrack ? muteMatchingMidiTracksForStemRole(role) : juce::StringArray();
     hydrateAudioTracksFromProjectState(false);
+    applyAutoLevelGainToStemClip(trackIdx, clipNode.getProperty(Project::IDs::clipId).toString());
     if (visualizationPanel != nullptr)
         visualizationPanel->refreshArrangementView();
     notifyNeuralStemStatus(formatNeuralStemAddedStatus(roleTitle, bar, mutedNames), AppColours::success);
@@ -9632,10 +9700,16 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
                     ate.setTrackArmed(audioTrackId, (bool)tree.getProperty(property));
                 else if (property == Project::IDs::inputTrimDb)
                     ate.setTrackInputTrimDb(audioTrackId, (float)(double)tree.getProperty(property));
+                else if (property == Project::IDs::gainTrimDb)
+                    ate.setTrackGainTrimDb(audioTrackId, (float)(double)tree.getProperty(property));
                 else if (property == Project::IDs::phaseInvert)
                     ate.setTrackPhaseInvert(audioTrackId, (bool)tree.getProperty(property));
                 else if (property == Project::IDs::hpfMode)
                     ate.setTrackHpfMode(audioTrackId, static_cast<mmg::AudioHpfMode>((int)tree.getProperty(property)));
+                else if (property == Project::IDs::hpfCutoffHz)
+                    ate.setTrackHpfCutoffHz(audioTrackId, (float)(double)tree.getProperty(property));
+                else if (property == Project::IDs::lpfCutoffHz)
+                    ate.setTrackLpfCutoffHz(audioTrackId, (float)(double)tree.getProperty(property));
                 else if (property == Project::IDs::inputChannel || property == Project::IDs::stereoInput)
                     ate.setTrackInputChannel(audioTrackId,
                                              (int)tree.getProperty(Project::IDs::inputChannel, 0),
@@ -9721,6 +9795,10 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
                 clip.fadeOutSeconds = (double)tree.getProperty(Project::IDs::fadeOutSeconds, 0.0);
                 clip.muted = (bool)tree.getProperty(Project::IDs::clipMuted, false);
                 clip.colour = static_cast<uint32_t>((juce::int64)tree.getProperty(Project::IDs::colour, (juce::int64)0xff2ec4b6u));
+                clip.loopEnabled = (bool)tree.getProperty(Project::IDs::clipLoopEnabled, false);
+                clip.loopStartFrac = (float)(double)tree.getProperty(Project::IDs::clipLoopStartFrac, 0.0f);
+                clip.loopEndFrac = (float)(double)tree.getProperty(Project::IDs::clipLoopEndFrac, 1.0f);
+                clip.reverse = (bool)tree.getProperty(Project::IDs::clipReverse, false);
                 audioEngine.getAudioTrackEngine().updateClip(audioTrackId, clip);
             }
         }

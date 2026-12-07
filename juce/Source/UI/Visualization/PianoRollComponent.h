@@ -184,6 +184,14 @@ public:
     // Embedded mode (for use inside ArrangementView - hides track selector)
     void setEmbeddedMode(bool embedded);
     bool isEmbeddedMode() const { return embeddedMode; }
+
+    //==============================================================================
+    // Audio / Stem Inspector overlay mode (Slice 16A: keeps top 30 px track toolbar visible)
+    void setAudioInspectorOverlayMode(bool active);
+    bool isAudioInspectorOverlayMode() const noexcept { return audioInspectorOverlayMode; }
+    int getToolbarHeight() const noexcept { return getEffectiveToolbarHeight(); }
+    juce::Rectangle<int> getTrackSelectorBounds() const noexcept { return trackSelector.getBounds(); }
+    juce::String getTrackSelectorLabelForTrack(int trackIndex) const;
     
     //==============================================================================
     // Component overrides
@@ -354,6 +362,7 @@ private:
     void centerVerticalOnTrackNotes(int trackIndex);
     bool needsStandaloneVerticalCenter = true;
     bool embeddedMode = false;  // When true, hides toolbar & track selector (for ArrangementView)
+    bool audioInspectorOverlayMode = false; // When true, shows top toolbar only while AudioStemInspector overlays grid
     
     // Mouse interaction
     MidiNoteEvent* hoveredNote = nullptr;

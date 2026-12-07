@@ -49,6 +49,7 @@
 #include "MainComponent.h"
 #include "Project/ProjectState.h"
 #include "UI/ApolloSynthInspector.h"
+#include "UI/AudioStemInspector.h"
 #include "UI/TrackList/TrackHeaderComponent.h"
 
 #include <algorithm>
@@ -250,11 +251,17 @@ void applyProjectStateCleanReloadToEngine(AppState& appState,
             else
             {
                 engine.loadTrackInstrument(audioCh, instId);
-                if (mmg::ApolloAnalogSynth::isApolloStudioSynthId(instId) && ps.hasAnyTrackSynthMacros(trackIndex))
+                if (mmg::ApolloAnalogSynth::isApolloStudioSynthId(instId))
                 {
-                    for (int m = 0; m < mmg::ApolloAnalogSynth::kNumMacros; ++m)
-                        if (ps.hasTrackSynthMacro(trackIndex, m))
-                            engine.setTrackSynthMacro(audioCh, m, ps.getTrackSynthMacro(trackIndex, m, 0.5f));
+                    if (ps.hasAnyTrackSynthMacros(trackIndex))
+                    {
+                        for (int m = 0; m < mmg::ApolloAnalogSynth::kNumMacros; ++m)
+                            if (ps.hasTrackSynthMacro(trackIndex, m))
+                                engine.setTrackSynthMacro(audioCh, m, ps.getTrackSynthMacro(trackIndex, m, 0.5f));
+                    }
+                    const juce::String deepJson = ps.getTrackSynthDeepParamsJson(trackIndex);
+                    if (deepJson.isNotEmpty())
+                        engine.applyTrackSynthDeepParamsJson(audioCh, deepJson);
                 }
             }
 
@@ -4697,6 +4704,803 @@ void testSlice15RhythmBedConditioningGates()
               << " | G15-3a leadDb=" << g15_3aBedLeadDb << " dBFS"
               << ", G15-3b corr=" << g15_3bSliceCorr << std::endl;
 }
+
+//==============================================================================
+// [TEST 24] Slice 16A: .mmg Persistence of GainTrim/HPF/LPF/Looplet + Undo + AudioStemInspector Headless Gate
+//==============================================================================
+void testSlice16aAudioStemPersistenceAndInspectorGate()
+{
+    std::cout << "[TEST 24] Slice 16A: Audio Stem .mmg persistence (gainTrimDb/HPF/LPF/Looplet), Undo & AudioStemInspector..." << std::endl;
+
+    ScopedTempDir tmp("apollo_slice16a_lifecycle");
+    const auto wavFile = tmp.dir.getChildFile("neural_stem_strings.wav");
+    {
+        juce::AudioBuffer<float> buf(2, 44100);
+        const float amp = std::pow(10.0f, -24.0f / 20.0f);
+        for (int i = 0; i < buf.getNumSamples(); ++i)
+        {
+            const float v = std::sin(juce::MathConstants<float>::twoPi * 440.0f * static_cast<float>(i) / 44100.0f) * amp;
+            buf.setSample(0, i, v);
+            buf.setSample(1, i, v);
+        }
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> out(wavFile.createOutputStream());
+        EXPECT(out != nullptr);
+        auto writer = wav.createWriterFor(
+            out,
+            juce::AudioFormatWriterOptions()
+                .withSampleRate(44100.0)
+                .withNumChannels(2)
+                .withBitsPerSample(24));
+        EXPECT(writer != nullptr);
+        EXPECT(writer->writeFromAudioSampleBuffer(buf, 0, buf.getNumSamples()));
+    }
+
+    const auto mmgFile = tmp.dir.getChildFile("slice16a_stem_roundtrip.mmg");
+    juce::String savedClipId;
+    int savedTrackIdx = -1;
+
+    // 1. Create audio track + clip, set gainTrimDb, HPF/LPF, Looplet, test Undo/Redo, then save .mmg
+    {
+        Project::ProjectState ps;
+        ps.newProject();
+        auto trackNode = ps.addAudioTrack("Neural Strings", 0, true);
+        savedTrackIdx = static_cast<int>(trackNode.getProperty(Project::IDs::index, -1));
+        EXPECT(savedTrackIdx >= 0);
+
+        auto clipNode = ps.addAudioClip(savedTrackIdx, "clip_s16a_1", "Neural Strings",
+                                        wavFile.getFullPathName(), 4.0, 120.0, 0.0, 1.0, 0.0f);
+        savedClipId = clipNode.getProperty(Project::IDs::clipId).toString();
+        EXPECT(savedClipId == "clip_s16a_1");
+
+        // Verify defaults
+        EXPECT_NEAR(ps.getAudioTrackGainTrimDb(savedTrackIdx), 0.0f, 1e-4f);
+        EXPECT_NEAR(ps.getAudioTrackHpfCutoffHz(savedTrackIdx), 0.0f, 1e-4f);
+        EXPECT_NEAR(ps.getAudioTrackLpfCutoffHz(savedTrackIdx), 20000.0f, 1e-3f);
+
+        // Undoable setters
+        ps.setAudioTrackGainTrimDb(savedTrackIdx, 9.5f, true);
+        EXPECT_NEAR(ps.getAudioTrackGainTrimDb(savedTrackIdx), 9.5f, 1e-4f);
+        ps.undo();
+        EXPECT_NEAR(ps.getAudioTrackGainTrimDb(savedTrackIdx), 0.0f, 1e-4f);
+        ps.redo();
+        EXPECT_NEAR(ps.getAudioTrackGainTrimDb(savedTrackIdx), 9.5f, 1e-4f);
+
+        ps.setAudioTrackFilterCutoffs(savedTrackIdx, 260.0f, 3400.0f, true);
+        EXPECT_NEAR(ps.getAudioTrackHpfCutoffHz(savedTrackIdx), 260.0f, 1e-3f);
+        EXPECT_NEAR(ps.getAudioTrackLpfCutoffHz(savedTrackIdx), 3400.0f, 1e-2f);
+
+        ps.setAudioClipLooplet(savedTrackIdx, savedClipId, true, 0.25f, 0.75f, true, true);
+        bool loopOn = false, revOn = false;
+        float sFrac = 0.0f, eFrac = 1.0f;
+        EXPECT(ps.getAudioClipLooplet(savedClipId, loopOn, sFrac, eFrac, revOn));
+        EXPECT(loopOn == true);
+        EXPECT_NEAR(sFrac, 0.25f, 1e-4f);
+        EXPECT_NEAR(eFrac, 0.75f, 1e-4f);
+        EXPECT(revOn == true);
+
+        EXPECT(ps.saveProject(mmgFile));
+    }
+
+    // 2. Reload .mmg into a fresh ProjectState and verify exact preservation
+    {
+        Project::ProjectState reloaded;
+        EXPECT(reloaded.loadProject(mmgFile));
+        EXPECT(reloaded.isTrackAudio(savedTrackIdx));
+        EXPECT_NEAR(reloaded.getAudioTrackGainTrimDb(savedTrackIdx), 9.5f, 1e-4f);
+        EXPECT_NEAR(reloaded.getAudioTrackHpfCutoffHz(savedTrackIdx), 260.0f, 1e-3f);
+        EXPECT_NEAR(reloaded.getAudioTrackLpfCutoffHz(savedTrackIdx), 3400.0f, 1e-2f);
+
+        bool loopOn = false, revOn = false;
+        float sFrac = 0.0f, eFrac = 1.0f;
+        EXPECT(reloaded.getAudioClipLooplet(savedClipId, loopOn, sFrac, eFrac, revOn));
+        EXPECT(loopOn == true);
+        EXPECT_NEAR(sFrac, 0.25f, 1e-4f);
+        EXPECT_NEAR(eFrac, 0.75f, 1e-4f);
+        EXPECT(revOn == true);
+    }
+
+    // 3. Headless AudioStemInspector CompactDock (124/28/196 px) + FullEditor + NORM -16 callback
+    {
+        UI::AudioStemInspector inspector;
+        UI::AudioStemInspector::BoundStemState st;
+        st.projectTrackIndex = 1;
+        st.audioTrackId = 1;
+        st.primaryClipId = 0;
+        st.trackName = "Neural Strings";
+        st.clipFileName = "neural_stem_strings.wav";
+        st.isNeuralStem = true;
+        st.clipGainDb = 0.0f;
+        st.gainTrimDb = 6.0f;
+        st.hpfCutoffHz = 260.0f;
+        st.lpfCutoffHz = 3400.0f;
+        st.loopEnabled = true;
+        st.loopStartFrac = 0.25f;
+        st.loopEndFrac = 0.75f;
+        st.reverse = true;
+
+        auto buf = std::make_shared<juce::AudioBuffer<float>>(2, 44100);
+        buf->clear();
+        inspector.bindToAudioTrack(st, buf, 44100.0);
+
+        inspector.setLayoutMode(UI::AudioStemInspector::LayoutMode::CompactDock);
+        EXPECT(inspector.getPreferredHeight() == UI::AudioStemInspector::kCompactHeight);
+        EXPECT(UI::AudioStemInspector::kCompactHeight == 124);
+        inspector.setSize(960, inspector.getPreferredHeight());
+        EXPECT(inspector.areControlsLaidOut());
+        EXPECT(inspector.getBadgeText().containsIgnoreCase("STEM"));
+
+        inspector.setLoopletExpanded(true);
+        EXPECT(inspector.getPreferredHeight() == UI::AudioStemInspector::kExpandedLoopletHeight);
+        EXPECT(UI::AudioStemInspector::kExpandedLoopletHeight == 196);
+        inspector.setCollapsed(true);
+        EXPECT(inspector.getPreferredHeight() == UI::AudioStemInspector::kCollapsedHeight);
+        EXPECT(UI::AudioStemInspector::kCollapsedHeight == 28);
+
+        inspector.setLayoutMode(UI::AudioStemInspector::LayoutMode::FullEditor);
+        inspector.setSize(960, 480);
+        EXPECT(inspector.areControlsLaidOut());
+        EXPECT(inspector.getWaveformBounds().getHeight() > 60);
+
+        bool normClicked = false;
+        inspector.onAutoNormalizeClicked = [&](int tidx, int cid) {
+            normClicked = (tidx == 1 && cid == 0);
+        };
+        inspector.clickNormalizeForTest();
+        EXPECT(normClicked);
+    }
+
+    std::cout << "[PASS] Slice 16A Audio Stem .mmg persistence, Undo & AudioStemInspector gate passed!" << std::endl;
+}
+
+// =============================================================================
+// [TEST 25] Slice 16B: G16-DSP-5 Real-Time vs Offline Parity (<0.1 dB RMS),
+// Zero-Rebuild Live Parameter Mutation & .mmg Round-Trip (clipper/transient/ms/multiband/routing)
+// =============================================================================
+void testSlice16bRealtimeOfflineParityLiveMutationAndMmgRoundTrip()
+{
+    std::cout << "[TEST 25] Slice 16B: G16-DSP-5 RT vs Offline Parity (<0.1 dB), Live Atomic FX Update & .mmg Round-Trip..." << std::endl;
+
+    ScopedTempDir tmp("apollo_slice16b_dsp5");
+    constexpr double sr = 44100.0;
+    constexpr int blockSize = 512;
+    constexpr double bpm = 120.0;
+
+    auto makeFxObj = [](const juce::String& id,
+                        const juce::String& type,
+                        std::initializer_list<std::pair<const char*, float>> params) -> juce::var {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty("id", id);
+        obj->setProperty("type", type);
+        obj->setProperty("display_name", type);
+        obj->setProperty("enabled", true);
+        auto* pObj = new juce::DynamicObject();
+        for (const auto& kv : params)
+            pObj->setProperty(kv.first, kv.second);
+        obj->setProperty("parameters", juce::var(pObj));
+        return juce::var(obj);
+    };
+
+    auto makeChainVar = [](std::initializer_list<juce::var> units) -> juce::var {
+        juce::Array<juce::var> arr;
+        for (const auto& u : units)
+            arr.add(u);
+        return juce::var(arr);
+    };
+
+    // Create deterministic 1.5-second stereo audio clip with stereo spread + transient bursts
+    const int clipSamples = static_cast<int>(sr * 1.5);
+    juce::File stemWav = tmp.dir.getChildFile("s16b_stem.wav");
+    {
+        juce::AudioBuffer<float> buf(2, clipSamples);
+        for (int i = 0; i < clipSamples; ++i)
+        {
+            const double t = static_cast<double>(i) / sr;
+            const double localCycle = std::fmod(t, 0.5);
+            const float env = (localCycle < 0.015) ? 0.55f : 0.16f;
+            const float l = env * (0.65f * std::sin(2.0f * juce::MathConstants<float>::pi * 220.0f * static_cast<float>(t))
+                                 + 0.35f * std::sin(2.0f * juce::MathConstants<float>::pi * 1100.0f * static_cast<float>(t)));
+            const float r = env * (0.65f * std::sin(2.0f * juce::MathConstants<float>::pi * 220.0f * static_cast<float>(t))
+                                 - 0.25f * std::sin(2.0f * juce::MathConstants<float>::pi * 1100.0f * static_cast<float>(t)));
+            buf.setSample(0, i, l);
+            buf.setSample(1, i, r);
+        }
+        std::unique_ptr<juce::OutputStream> out(stemWav.createOutputStream());
+        EXPECT(out != nullptr);
+        juce::WavAudioFormat wav;
+        auto writer = wav.createWriterFor(out, juce::AudioFormatWriterOptions{}
+                                                   .withSampleRate(sr)
+                                                   .withNumChannels(2)
+                                                   .withBitsPerSample(24));
+        EXPECT(writer != nullptr);
+        EXPECT(writer->writeFromAudioSampleBuffer(buf, 0, clipSamples));
+    }
+
+    // Build simple 1-track MIDI file (1.5 seconds at 120 BPM = 3 beats)
+    juce::MidiFile midiFile;
+    midiFile.setTicksPerQuarterNote(480);
+    {
+        juce::MidiMessageSequence seq;
+        seq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+        seq.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8)100), 0.0);
+        seq.addEvent(juce::MidiMessage::noteOff(1, 60), 2.5 * 480.0);
+        seq.addEvent(juce::MidiMessage::endOfTrack(), 3.0 * 480.0);
+        seq.updateMatchedPairs();
+        midiFile.addTrack(seq);
+    }
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(blockSize, sr);
+    engine.setNativeBpm(bpm);
+    engine.setPlaybackBpm(bpm);
+    engine.setPreferLiveTracksMix(true);
+    engine.loadMidiData(midiFile, false);
+    if (engine.getNumTracks() == 0)
+        engine.addTrack("Lead");
+    if (auto* t0 = engine.getTrack(0))
+    {
+        t0->setVolume(0.75f);
+        t0->setPan(0.0f);
+        t0->setMute(false);
+        t0->setSolo(false);
+    }
+    engine.setTrackDefaultSynthWaveform(0, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+    engine.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.005f);
+    engine.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+    engine.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds, 0.02f);
+
+    // Add linear audio track with gainTrimDb + clipper (MidOnly) + transient
+    auto& ate = engine.getAudioTrackEngine();
+    const int audioTrackId = ate.addTrack("Stem Bus Test");
+    EXPECT(audioTrackId > 0);
+    ate.setTrackVolume(audioTrackId, 0.85f);
+    ate.setTrackGainTrimDb(audioTrackId, 4.0f);
+
+    mmg::AudioClipData clip;
+    clip.id = "clip_s16b_parity";
+    clip.name = "StemParity";
+    clip.filePath = stemWav.getFullPathName();
+    clip.startBeats = 0.0;
+    clip.recordedBpm = bpm;
+    clip.durationSeconds = 1.5;
+    clip.gainDb = 0.0f;
+    EXPECT(ate.addClip(audioTrackId, clip, &engine.getAudioFormatManager()).isNotEmpty());
+
+    const juce::var audioTrackFx = makeChainVar({
+        makeFxObj("slot_aud_tran", "transient", {
+            { "attack_db", 6.0f }, { "sustain_db", 2.0f }, { "sc_hpf_hz", 80.0f }, { "sensitivity_ms", 15.0f }, { "mix", 1.0f }, { "output_db", 0.0f }
+        }),
+        makeFxObj("slot_aud_clip", "clipper", {
+            { "drive_db", 6.0f }, { "ceiling_db", -3.0f }, { "knee", 0.35f }, { "mix", 1.0f }, { "output_db", 0.0f }, { "routing", 1.0f }
+        })
+    });
+    EXPECT(ate.setTrackFXChain(audioTrackId, audioTrackFx));
+
+    const juce::var midiTrackFx = makeChainVar({
+        makeFxObj("slot_midi_clip", "clipper", {
+            { "drive_db", 3.0f }, { "ceiling_db", -4.0f }, { "knee", 0.3f }, { "mix", 1.0f }, { "output_db", 0.0f }, { "routing", 0.0f }
+        })
+    });
+    EXPECT(engine.setMidiTrackFXChain(0, midiTrackFx));
+
+    const juce::var masterFx = makeChainVar({
+        makeFxObj("slot_master_mb", "multiband", {
+            { "xover_low_hz", 180.0f }, { "xover_high_hz", 3200.0f },
+            { "low_gain_db", 1.5f }, { "mid_gain_db", 0.0f }, { "high_gain_db", 0.5f },
+            { "low_width", 0.25f }, { "mid_width", 1.0f }, { "high_width", 1.0f }, { "band_solo", 0.0f }
+        }),
+        makeFxObj("slot_master_clip", "clipper", {
+            { "drive_db", 2.0f }, { "ceiling_db", -1.5f }, { "knee", 0.1f }, { "mix", 1.0f }, { "output_db", 0.0f }
+        })
+    });
+    EXPECT(engine.setBusFXChain("master", masterFx));
+
+    auto captureRealtimeAndOffline = [&](const juce::String& tag,
+                                         juce::AudioBuffer<float>& rtOut,
+                                         juce::AudioBuffer<float>& offOut) {
+        // 1. Offline bounce
+        juce::File wav = tmp.dir.getChildFile(tag + ".wav");
+        wav.deleteFile();
+        EXPECT(engine.renderToWavFile(wav, sr, 24));
+        double outSr = 0.0;
+        EXPECT(readWavFile(wav, offOut, outSr));
+        EXPECT_NEAR(outSr, sr, 0.5);
+
+        // 2. Real-time block-by-block render over exact same length
+        const int totalN = juce::jmin(offOut.getNumSamples(), static_cast<int>(sr * 1.5));
+        rtOut.setSize(2, totalN);
+        rtOut.clear();
+        engine.stop();
+        engine.prepareToPlay(blockSize, sr);
+        engine.setPlaybackPosition(0.0);
+        engine.play();
+        for (int off = 0; off < totalN; off += blockSize)
+        {
+            const int n = juce::jmin(blockSize, totalN - off);
+            juce::AudioSourceChannelInfo info(&rtOut, off, n);
+            engine.processAudioBlock(nullptr, 0, info);
+        }
+        engine.stop();
+    };
+
+    // Part A: Initial RT vs Offline parity (< 0.1 dB RMS), 0 NaN/Inf, peak <= -1.0 dBFS
+    juce::AudioBuffer<float> rtBuf1, offBuf1;
+    captureRealtimeAndOffline("s16b_parity_initial", rtBuf1, offBuf1);
+    EXPECT(PerceptualProbe::allFinite(rtBuf1));
+    EXPECT(PerceptualProbe::allFinite(offBuf1));
+
+    const int cmpLen1 = juce::jmin(rtBuf1.getNumSamples(), offBuf1.getNumSamples());
+    const double rtRms1 = PerceptualProbe::measureRms(rtBuf1, 0, cmpLen1);
+    const double offRms1 = PerceptualProbe::measureRms(offBuf1, 0, cmpLen1);
+    EXPECT(rtRms1 > 0.05 && offRms1 > 0.05);
+    const double parityDelta1 = std::abs(20.0 * std::log10(offRms1 / juce::jmax(1e-12, rtRms1)));
+    EXPECT(parityDelta1 < 0.1);
+
+    const float maxPeakLin = juce::Decibels::decibelsToGain(-1.0f) + 1e-3f;
+    const float rtPeak1 = juce::jmax(rtBuf1.getMagnitude(0, 0, cmpLen1), rtBuf1.getMagnitude(1, 0, cmpLen1));
+    const float offPeak1 = juce::jmax(offBuf1.getMagnitude(0, 0, cmpLen1), offBuf1.getMagnitude(1, 0, cmpLen1));
+    EXPECT(rtPeak1 <= maxPeakLin);
+    EXPECT(offPeak1 <= maxPeakLin);
+
+    // Part B: Live atomic parameter mutation keeps chain pointer identical AND matches subsequent offline bounce
+    auto* midiTrack = engine.getTrack(0);
+    EXPECT(midiTrack != nullptr);
+    const auto* chainPtrBefore = (midiTrack != nullptr) ? midiTrack->getFxChainSnapshot().get() : nullptr;
+    EXPECT(chainPtrBefore != nullptr);
+
+    EXPECT(engine.setMidiTrackFXParameterLive(0, "slot_midi_clip", "output_db", -9.0f));
+    EXPECT(ate.setTrackFXParameterLive(audioTrackId, "slot_aud_clip", "output_db", -6.0f));
+    EXPECT(engine.setBusFXParameterLive("master", "slot_master_mb", "low_gain_db", -4.0f));
+
+    const auto* chainPtrAfter = (midiTrack != nullptr) ? midiTrack->getFxChainSnapshot().get() : nullptr;
+    EXPECT(chainPtrAfter == chainPtrBefore);
+
+    juce::AudioBuffer<float> rtBuf2, offBuf2;
+    captureRealtimeAndOffline("s16b_parity_after_live", rtBuf2, offBuf2);
+    EXPECT(PerceptualProbe::allFinite(rtBuf2));
+    EXPECT(PerceptualProbe::allFinite(offBuf2));
+
+    const int cmpLen2 = juce::jmin(rtBuf2.getNumSamples(), offBuf2.getNumSamples());
+    const double rtRms2 = PerceptualProbe::measureRms(rtBuf2, 0, cmpLen2);
+    const double offRms2 = PerceptualProbe::measureRms(offBuf2, 0, cmpLen2);
+    const double parityDelta2 = std::abs(20.0 * std::log10(offRms2 / juce::jmax(1e-12, rtRms2)));
+    EXPECT(parityDelta2 < 0.1);
+    EXPECT(offRms2 < offRms1 * 0.78); // Live attenuation clearly persisted into subsequent offline bounce
+
+    // Part C: .mmg save/reload round-trips clipper, transient, multiband, ms + routing
+    {
+        Project::ProjectState ps;
+        ps.newProject();
+
+        const juce::var roundTripChain = makeChainVar({
+            makeFxObj("rt_clip", "clipper", {
+                { "drive_db", 9.5f }, { "ceiling_db", -3.0f }, { "knee", 0.45f }, { "delta", 0.0f }, { "oversample", 1.0f }, { "routing", 1.0f }
+            }),
+            makeFxObj("rt_tran", "transient", {
+                { "attack_db", 7.5f }, { "sustain_db", -3.5f }, { "sc_hpf_hz", 180.0f }, { "sensitivity_ms", 12.0f }, { "routing", 2.0f }
+            }),
+            makeFxObj("rt_ms", "ms", {
+                { "width", 1.35f }, { "mid_gain", 1.5f }, { "side_gain", -1.0f }, { "xover_hz", 140.0f }, { "routing", 0.0f }
+            }),
+            makeFxObj("rt_mb", "multiband", {
+                { "xover_low_hz", 160.0f }, { "xover_high_hz", 3600.0f },
+                { "low_gain_db", -2.5f }, { "mid_gain_db", 1.0f }, { "high_gain_db", 2.0f },
+                { "low_width", 0.0f }, { "mid_width", 1.0f }, { "high_width", 1.25f }, { "band_solo", 0.0f }, { "routing", 0.0f }
+            })
+        });
+        ps.setFXChainForBus("master", juce::JSON::toString(roundTripChain, true));
+
+        const juce::File mmgFile = tmp.dir.getChildFile("s16b_fx_roundtrip.mmg");
+        EXPECT(ps.saveProject(mmgFile));
+        EXPECT(mmgFile.existsAsFile());
+
+        Project::ProjectState reloaded;
+        EXPECT(reloaded.loadProject(mmgFile));
+        const juce::var parsed = juce::JSON::parse(reloaded.getFXChainForBus("master"));
+        auto* arr = parsed.getArray();
+        EXPECT(arr != nullptr && arr->size() == 4);
+        if (arr != nullptr && arr->size() == 4)
+        {
+            auto readParam = [](const juce::var& unitVar, const char* key, float defVal) -> float {
+                if (auto* params = unitVar.getProperty("parameters", juce::var()).getDynamicObject())
+                    if (params->hasProperty(key))
+                        return static_cast<float>(static_cast<double>(params->getProperty(key)));
+                return defVal;
+            };
+
+            EXPECT((*arr)[0].getProperty("type", "").toString() == "clipper");
+            EXPECT_NEAR(readParam((*arr)[0], "drive_db", 0.0f), 9.5f, 1e-3f);
+            EXPECT_NEAR(readParam((*arr)[0], "oversample", 0.0f), 1.0f, 1e-3f);
+            EXPECT_NEAR(readParam((*arr)[0], "routing", 0.0f), 1.0f, 1e-3f);
+
+            EXPECT((*arr)[1].getProperty("type", "").toString() == "transient");
+            EXPECT_NEAR(readParam((*arr)[1], "attack_db", 0.0f), 7.5f, 1e-3f);
+            EXPECT_NEAR(readParam((*arr)[1], "sc_hpf_hz", 0.0f), 180.0f, 1e-3f);
+            EXPECT_NEAR(readParam((*arr)[1], "routing", 0.0f), 2.0f, 1e-3f);
+
+            EXPECT((*arr)[2].getProperty("type", "").toString() == "ms");
+            EXPECT_NEAR(readParam((*arr)[2], "xover_hz", 0.0f), 140.0f, 1e-3f);
+            EXPECT_NEAR(readParam((*arr)[2], "width", 0.0f), 1.35f, 1e-3f);
+
+            EXPECT((*arr)[3].getProperty("type", "").toString() == "multiband");
+            EXPECT_NEAR(readParam((*arr)[3], "xover_low_hz", 0.0f), 160.0f, 1e-3f);
+            EXPECT_NEAR(readParam((*arr)[3], "low_gain_db", 0.0f), -2.5f, 1e-3f);
+            EXPECT_NEAR(readParam((*arr)[3], "low_width", 1.0f), 0.0f, 1e-3f);
+        }
+    }
+
+    std::cout << "[PASS] Slice 16B G16-DSP-5 RT vs Offline Parity, Live Mutation & .mmg Round-Trip gate passed!" << std::endl;
+}
+
+//==============================================================================
+// [TEST 26] Slice 16C G16-5: Deep Synth DSP Shaping, 6-Category Drum Synth,
+//           Zero-Regression Mask==0, .mmg Round-Trip, 1-Undo & Legacy Parity
+//==============================================================================
+void testSlice16cDeepSynthDspDrumCategoriesAndMmgRoundTrip()
+{
+    std::cout << "[TEST 26] Slice 16C G16-5: Deep Synth DSP Shaping, 6-Cat Drum Synth, .mmg Round-Trip & Undo..." << std::endl;
+
+    ScopedTempDir tmp("apollo_s16c_deep_synth");
+    constexpr double sr = 44100.0;
+    constexpr int blockSize = 512;
+
+    auto renderSynthNote = [&](mmg::ApolloAnalogSynth& synth,
+                               int midiNote,
+                               float vel,
+                               double seconds,
+                               double noteOffSec = -1.0) -> juce::AudioBuffer<float>
+    {
+        const int totalSamples = juce::jmax(blockSize, static_cast<int>(std::round(seconds * sr)));
+        const int offSample = (noteOffSec >= 0.0) ? static_cast<int>(std::round(noteOffSec * sr)) : -1;
+        juce::AudioBuffer<float> buf(2, totalSamples);
+        buf.clear();
+        synth.reset();
+        synth.noteOn(midiNote, vel);
+        bool sentOff = false;
+        for (int pos = 0; pos < totalSamples; pos += blockSize)
+        {
+            const int n = juce::jmin(blockSize, totalSamples - pos);
+            if (!sentOff && offSample >= 0 && pos >= offSample)
+            {
+                synth.noteOff(midiNote);
+                sentOff = true;
+            }
+            juce::AudioBuffer<float> slice(buf.getArrayOfWritePointers(), 2, pos, n);
+            synth.renderNextBlock(slice, 0, n);
+        }
+        return buf;
+    };
+
+    // 1. Zero-regression baseline: deepParamOverrideMask == 0 produces corr > 0.99999 across all 5 engines
+    {
+        struct EngineCase { const char* presetId; int note; };
+        const EngineCase cases[] = {
+            { "analog:classic_saw_lead", 60 },
+            { "studio:rhodes_mk1", 60 },
+            { "studio:acoustic_guitar", 55 },
+            { "studio:gm_808_drum_kit", 36 },
+            { "studio:warm_string_ensemble", 60 }
+        };
+
+        for (const auto& ec : cases)
+        {
+            mmg::ApolloAnalogSynth synthA;
+            synthA.prepare(sr, blockSize);
+            EXPECT(synthA.loadPresetById(ec.presetId));
+            EXPECT(synthA.getDeepParamOverrideMask() == 0ULL);
+            const auto baseBuf = renderSynthNote(synthA, ec.note, 0.85f, 0.45, 0.30);
+            EXPECT(PerceptualProbe::allFinite(baseBuf));
+            EXPECT(PerceptualProbe::measureRms(baseBuf) > 0.005);
+
+            // Mutate deep param & drum override, then clear back to mask == 0
+            synthA.setDeepParam(mmg::SynthDeepParamId::FilterCutoffHz, 600.0f);
+            EXPECT(synthA.getDeepParamOverrideMask() != 0ULL);
+            synthA.applyDeepParamsFromJson("");
+            EXPECT(synthA.getDeepParamOverrideMask() == 0ULL);
+            EXPECT(synthA.exportDeepParamsToJson().isEmpty());
+
+            const auto restoredBuf = renderSynthNote(synthA, ec.note, 0.85f, 0.45, 0.30);
+            const double corr = PerceptualProbe::measureCorrelation(baseBuf, restoredBuf);
+            EXPECT(corr > 0.99999);
+        }
+    }
+
+    // 2. Deep params measurably shape DSP:
+    //    (a) FilterMode::HPF12 (3) @ 2000 Hz cuts ~200 Hz fundamental >= 15 dB vs LPF24 (0)
+    {
+        mmg::ApolloAnalogSynth synth;
+        synth.prepare(sr, blockSize);
+        EXPECT(synth.loadPresetById("analog:classic_saw_lead"));
+
+        // Note 55 = G3 = 196.0 Hz fundamental
+        synth.setDeepParam(mmg::SynthDeepParamId::FilterMode, 0.0f); // LPF24
+        synth.setDeepParam(mmg::SynthDeepParamId::FilterCutoffHz, 2000.0f);
+        synth.setDeepParam(mmg::SynthDeepParamId::FilterResonance, 0.0f);
+        synth.setDeepParam(mmg::SynthDeepParamId::FilterEnvDepthHz, 0.0f);
+        const auto lpfBuf = renderSynthNote(synth, 55, 0.9f, 0.55, 0.48);
+
+        synth.setDeepParam(mmg::SynthDeepParamId::FilterMode, 3.0f); // HPF12
+        synth.setDeepParam(mmg::SynthDeepParamId::FilterCutoffHz, 2000.0f);
+        synth.setDeepParam(mmg::SynthDeepParamId::FilterResonance, 0.0f);
+        synth.setDeepParam(mmg::SynthDeepParamId::FilterEnvDepthHz, 0.0f);
+        const auto hpfBuf = renderSynthNote(synth, 55, 0.9f, 0.55, 0.48);
+
+        const int s0 = static_cast<int>(0.08 * sr);
+        const int len = static_cast<int>(0.35 * sr);
+        const double lpfFundDb = PerceptualProbe::measureBandRmsDb(lpfBuf, sr, 170.0, 225.0, s0, len, 15);
+        const double hpfFundDb = PerceptualProbe::measureBandRmsDb(hpfBuf, sr, 170.0, 225.0, s0, len, 15);
+        const double cutDb = lpfFundDb - hpfFundDb;
+        EXPECT(PerceptualProbe::allFinite(lpfBuf));
+        EXPECT(PerceptualProbe::allFinite(hpfBuf));
+        EXPECT(cutDb >= 15.0);
+    }
+
+    //    (b) SubSineMix boosts sub-octave (220 Hz when playing A4 = 440 Hz)
+    {
+        mmg::ApolloAnalogSynth synth;
+        synth.prepare(sr, blockSize);
+        EXPECT(synth.loadPresetById("analog:classic_saw_lead"));
+        synth.setDeepParam(mmg::SynthDeepParamId::FilterCutoffHz, 8000.0f);
+        synth.setDeepParam(mmg::SynthDeepParamId::FilterEnvDepthHz, 0.0f);
+
+        synth.setDeepParam(mmg::SynthDeepParamId::SubSineMix, 0.0f);
+        const auto noSubBuf = renderSynthNote(synth, 69, 0.9f, 0.50, 0.42);
+
+        synth.setDeepParam(mmg::SynthDeepParamId::SubSineMix, 0.9f);
+        const auto withSubBuf = renderSynthNote(synth, 69, 0.9f, 0.50, 0.42);
+
+        const int s0 = static_cast<int>(0.08 * sr);
+        const int len = static_cast<int>(0.32 * sr);
+        const double subOffDb = PerceptualProbe::measureBandRmsDb(noSubBuf, sr, 200.0, 240.0, s0, len, 15);
+        const double subOnDb = PerceptualProbe::measureBandRmsDb(withSubBuf, sr, 200.0, 240.0, s0, len, 15);
+        EXPECT(subOnDb > subOffDb + 10.0);
+    }
+
+    //    (c) FmMod1Index raises FM-Tine spectral centroid
+    {
+        mmg::ApolloAnalogSynth synth;
+        synth.prepare(sr, blockSize);
+        EXPECT(synth.loadPresetById("studio:rhodes_mk1"));
+
+        synth.setDeepParam(mmg::SynthDeepParamId::FmMod1Index, 0.25f);
+        const auto softFmBuf = renderSynthNote(synth, 60, 0.9f, 0.45, 0.35);
+
+        synth.setDeepParam(mmg::SynthDeepParamId::FmMod1Index, 7.5f);
+        const auto brightFmBuf = renderSynthNote(synth, 60, 0.9f, 0.45, 0.35);
+
+        const int s0 = static_cast<int>(0.02 * sr);
+        const int len = static_cast<int>(0.25 * sr);
+        const double cLow = PerceptualProbe::measureSpectralCentroidHz(softFmBuf, sr, s0, len);
+        const double cHigh = PerceptualProbe::measureSpectralCentroidHz(brightFmBuf, sr, s0, len);
+        EXPECT(PerceptualProbe::allFinite(softFmBuf));
+        EXPECT(PerceptualProbe::allFinite(brightFmBuf));
+        EXPECT(cHigh > cLow + 150.0);
+    }
+
+    // 3. 6-Category Live-13 Drum Synth: Kick override changes Kick measurably, Hat stays bit-identical,
+    //    and hi-hat choke (MIDI 42 chokes MIDI 46) still holds
+    {
+        mmg::ApolloAnalogSynth drums;
+        drums.prepare(sr, blockSize);
+        EXPECT(drums.loadPresetById("studio:gm_808_drum_kit"));
+
+        const auto kickBase = renderSynthNote(drums, 36, 0.95f, 0.55);
+        const auto hatBase = renderSynthNote(drums, 42, 0.90f, 0.25);
+
+        mmg::DrumCategoryOverride kickOv;
+        kickOv.model = 2; // FM
+        kickOv.tuneSemi = -5.0f;
+        kickOv.decayScale = 2.0f;
+        drums.setDrumCategoryOverride(mmg::DrumSynthCategory::Kick, kickOv);
+
+        const auto kickTuned = renderSynthNote(drums, 36, 0.95f, 0.55);
+        const auto hatAfterKick = renderSynthNote(drums, 42, 0.90f, 0.25);
+
+        EXPECT(PerceptualProbe::allFinite(kickTuned));
+        EXPECT(PerceptualProbe::allFinite(hatAfterKick));
+        const double kickCorr = PerceptualProbe::measureCorrelation(kickBase, kickTuned);
+        const double hatCorr = PerceptualProbe::measureCorrelation(hatBase, hatAfterKick);
+        EXPECT(kickCorr < 0.90);
+        EXPECT(hatCorr > 0.9999);
+
+        // Hi-hat choke gate: MIDI 46 open hat choked at t = 0.08s by MIDI 42 closed hat
+        auto renderOpenHatChoke = [&](bool triggerChoke) -> juce::AudioBuffer<float>
+        {
+            const int totalSamples = static_cast<int>(std::round(0.50 * sr));
+            const int chokeSample = static_cast<int>(std::round(0.08 * sr));
+            juce::AudioBuffer<float> out(2, totalSamples);
+            out.clear();
+            drums.reset();
+            drums.noteOn(46, 0.95f);
+            bool choked = false;
+            for (int pos = 0; pos < totalSamples; pos += blockSize)
+            {
+                const int n = juce::jmin(blockSize, totalSamples - pos);
+                if (triggerChoke && !choked && pos >= chokeSample)
+                {
+                    drums.noteOn(42, 0.90f);
+                    choked = true;
+                }
+                juce::AudioBuffer<float> slice(out.getArrayOfWritePointers(), 2, pos, n);
+                drums.renderNextBlock(slice, 0, n);
+            }
+            return out;
+        };
+
+        const auto openHatFree = renderOpenHatChoke(false);
+        const auto openHatChoked = renderOpenHatChoke(true);
+        const int tailStart = static_cast<int>(0.24 * sr);
+        const int tailLen = static_cast<int>(0.20 * sr);
+        const double freeTailRms = PerceptualProbe::measureRms(openHatFree, tailStart, tailLen);
+        const double chokedTailRms = PerceptualProbe::measureRms(openHatChoked, tailStart, tailLen);
+        EXPECT(freeTailRms > 0.004);
+        EXPECT(chokedTailRms < freeTailRms * 0.25);
+    }
+
+    // 4. .mmg Save -> Load Song B -> Reload Song A restores synthDeepParamsJson (corr > 0.999, rmsDeltaDb < 0.05 dB),
+    //    1-drag = 1-Undo restores baseline, and legacy .mmg without synthDeepParamsJson has absentMaxDiff < 1e-6
+    {
+        constexpr double bpm = 120.0;
+        const juce::File songAMmg = tmp.dir.getChildFile("s16c_songA.mmg");
+        const juce::File songBMmg = tmp.dir.getChildFile("s16c_songB.mmg");
+        const juce::File legacyMmg = tmp.dir.getChildFile("s16c_legacy.mmg");
+
+        auto renderEngineWav = [&](mmg::AudioEngine& eng, const juce::String& tag) -> juce::AudioBuffer<float>
+        {
+            const juce::File wav = tmp.dir.getChildFile(tag + ".wav");
+            wav.deleteFile();
+            EXPECT(eng.renderToWavFile(wav, sr, 24));
+            juce::AudioBuffer<float> buf;
+            double outSr = 0.0;
+            EXPECT(readWavFile(wav, buf, outSr));
+            EXPECT_NEAR(outSr, sr, 0.5);
+            EXPECT(PerceptualProbe::allFinite(buf));
+            return buf;
+        };
+
+        // Build Song A (2 tracks: VA lead with deep HPF+Sub + Drums with FM Kick override)
+        AppState appA;
+        auto& psA = appA.getProjectState();
+        psA.newProject();
+        appA.setBPM(static_cast<int>(bpm));
+        psA.setPreferLiveMix(true);
+        psA.getMixerNode().removeAllChildren(nullptr);
+        auto t0 = psA.addMidiTrack("Lead VA", "analog:classic_saw_lead");
+        auto t1 = psA.addMidiTrack("Drum Kit", "studio:gm_808_drum_kit");
+        t0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+        t1.setProperty(Project::IDs::midiChannel, 9, nullptr);
+        psA.clearNotes();
+        psA.addNote(55, 0.0, 1.5, 108, 0);
+        psA.addNote(62, 2.0, 1.5, 104, 0);
+        psA.addNote(36, 0.0, 0.5, 118, 9);
+        psA.addNote(42, 1.0, 0.25, 100, 9);
+        psA.addNote(36, 2.0, 0.5, 118, 9);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(blockSize, sr);
+        applyProjectStateCleanReloadToEngine(appA, engine, songAMmg);
+
+        // Render clean baseline before deep edits
+        const auto songABaseline = renderEngineWav(engine, "s16c_songA_baseline");
+
+        // 10 live drags + 1 commit on track 0 = 1 Undo step
+        psA.getUndoManager().clearUndoHistory();
+        for (int step = 0; step < 10; ++step)
+        {
+            engine.setTrackSynthDeepParam(0, mmg::SynthDeepParamId::FilterCutoffHz, 600.0f + 120.0f * static_cast<float>(step));
+        }
+        EXPECT(!psA.getUndoManager().canUndo());
+        engine.setTrackSynthDeepParam(0, mmg::SynthDeepParamId::FilterMode, 3.0f);
+        engine.setTrackSynthDeepParam(0, mmg::SynthDeepParamId::FilterCutoffHz, 1800.0f);
+        engine.setTrackSynthDeepParam(0, mmg::SynthDeepParamId::SubSineMix, 0.75f);
+        const juce::String t0DeepJson = engine.exportTrackSynthDeepParamsJson(0);
+        EXPECT(t0DeepJson.isNotEmpty());
+        psA.setTrackSynthDeepParamsJson(0, t0DeepJson, true);
+        EXPECT(psA.getUndoManager().canUndo());
+
+        // Single undo restores baseline exactly
+        psA.undo();
+        EXPECT(!psA.getUndoManager().canUndo());
+        EXPECT(psA.getTrackSynthDeepParamsJson(0).isEmpty());
+        engine.applyTrackSynthDeepParamsJson(0, psA.getTrackSynthDeepParamsJson(0));
+        const auto songAAfterUndo = renderEngineWav(engine, "s16c_songA_after_undo");
+        EXPECT(PerceptualProbe::measureCorrelation(songABaseline, songAAfterUndo) > 0.99999);
+
+        // Redo restores deep params on track 0, then also add Kick override on track 1
+        psA.redo();
+        EXPECT(psA.getTrackSynthDeepParamsJson(0).isNotEmpty());
+        engine.applyTrackSynthDeepParamsJson(0, psA.getTrackSynthDeepParamsJson(0));
+
+        mmg::DrumCategoryOverride kickOv;
+        kickOv.model = 2;
+        kickOv.tuneSemi = -5.0f;
+        kickOv.decayScale = 2.0f;
+        engine.setTrackDrumCategoryOverride(9, mmg::DrumSynthCategory::Kick, kickOv);
+        const juce::String t1DeepJson = engine.exportTrackSynthDeepParamsJson(9);
+        EXPECT(t1DeepJson.containsIgnoreCase("kick"));
+        psA.setTrackSynthDeepParamsJson(1, t1DeepJson, true);
+
+        const auto songARender1 = renderEngineWav(engine, "s16c_songA_render1");
+        EXPECT(appA.saveProjectAs(songAMmg));
+        EXPECT(songAMmg.existsAsFile());
+
+        // Create and load Song B (different clean project)
+        {
+            AppState appB;
+            auto& psB = appB.getProjectState();
+            psB.newProject();
+            appB.setBPM(100);
+            psB.getMixerNode().removeAllChildren(nullptr);
+            auto b0 = psB.addMidiTrack("Rhodes B", "studio:rhodes_mk1");
+            b0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+            psB.clearNotes();
+            psB.addNote(64, 0.0, 2.0, 96, 0);
+            EXPECT(appB.saveProjectAs(songBMmg));
+            applyProjectStateCleanReloadToEngine(appB, engine, songBMmg);
+            EXPECT(engine.exportTrackSynthDeepParamsJson(0).isEmpty());
+            EXPECT(engine.exportTrackSynthDeepParamsJson(9).isEmpty());
+        }
+
+        // Reload Song A -> hydrate -> verify corr > 0.999 and rmsDeltaDb < 0.05 dB
+        AppState appAReloaded;
+        EXPECT(appAReloaded.loadProject(songAMmg));
+        EXPECT(appAReloaded.getProjectState().getTrackSynthDeepParamsJson(0).containsIgnoreCase("filterMode"));
+        EXPECT(appAReloaded.getProjectState().getTrackSynthDeepParamsJson(1).containsIgnoreCase("kick"));
+        applyProjectStateCleanReloadToEngine(appAReloaded, engine, songAMmg);
+
+        const auto songARender2 = renderEngineWav(engine, "s16c_songA_render2");
+        const double rtCorr = PerceptualProbe::measureCorrelation(songARender1, songARender2);
+        const int cmpLen = juce::jmin(songARender1.getNumSamples(), songARender2.getNumSamples());
+        const double r1 = PerceptualProbe::measureRms(songARender1, 0, cmpLen);
+        const double r2 = PerceptualProbe::measureRms(songARender2, 0, cmpLen);
+        const double rmsDeltaDb = std::abs(20.0 * std::log10(juce::jmax(1e-12, r2) / juce::jmax(1e-12, r1)));
+        EXPECT(rtCorr > 0.999);
+        EXPECT(rmsDeltaDb < 0.05);
+
+        // Legacy .mmg without synthDeepParamsJson -> absentMaxDiff < 1e-6 vs fresh baseline
+        {
+            AppState appLegacy;
+            auto& psL = appLegacy.getProjectState();
+            psL.newProject();
+            appLegacy.setBPM(static_cast<int>(bpm));
+            psL.setPreferLiveMix(true);
+            psL.getMixerNode().removeAllChildren(nullptr);
+            auto l0 = psL.addMidiTrack("Lead Legacy", "analog:classic_saw_lead");
+            l0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+            psL.clearNotes();
+            psL.addNote(60, 0.0, 1.5, 104, 0);
+            EXPECT(appLegacy.saveProjectAs(legacyMmg));
+            const juce::String rawXml = legacyMmg.loadFileAsString();
+            EXPECT(!rawXml.contains("synthDeepParamsJson"));
+
+            mmg::AudioEngine engFresh;
+            engFresh.prepareToPlay(blockSize, sr);
+            applyProjectStateCleanReloadToEngine(appLegacy, engFresh, legacyMmg);
+            const auto freshBuf = renderEngineWav(engFresh, "s16c_legacy_fresh");
+
+            AppState appLegacyReload;
+            EXPECT(appLegacyReload.loadProject(legacyMmg));
+            EXPECT(appLegacyReload.getProjectState().getTrackSynthDeepParamsJson(0).isEmpty());
+            mmg::AudioEngine engReload;
+            engReload.prepareToPlay(blockSize, sr);
+            applyProjectStateCleanReloadToEngine(appLegacyReload, engReload, legacyMmg);
+            const auto reloadBuf = renderEngineWav(engReload, "s16c_legacy_reload");
+
+            const int n = juce::jmin(freshBuf.getNumSamples(), reloadBuf.getNumSamples());
+            double absentMaxDiff = 0.0;
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                const float* a = freshBuf.getReadPointer(ch);
+                const float* b = reloadBuf.getReadPointer(ch);
+                for (int i = 0; i < n; ++i)
+                    absentMaxDiff = juce::jmax(absentMaxDiff, std::abs(static_cast<double>(a[i]) - static_cast<double>(b[i])));
+            }
+            EXPECT(absentMaxDiff < 1.0e-6);
+        }
+    }
+
+    std::cout << "[PASS] Slice 16C G16-5 Deep Synth DSP, 6-Cat Drum Synth, .mmg Round-Trip & Undo gate passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -4743,9 +5547,18 @@ int main()
     // [TEST 23] Slice 15 Rhythm-Bed Conditioning Gates (G15-3b, G15-1, G15-2, G15-3)
     testSlice15RhythmBedConditioningGates();
 
+    // [TEST 24] Slice 16A Audio Stem .mmg Persistence, Undo & AudioStemInspector Headless Gate
+    testSlice16aAudioStemPersistenceAndInspectorGate();
+
+    // [TEST 25] Slice 16B G16-DSP-5 Real-Time vs Offline Parity, Live Mutation & .mmg Round-Trip
+    testSlice16bRealtimeOfflineParityLiveMutationAndMmgRoundTrip();
+
+    // [TEST 26] Slice 16C G16-5 Deep Synth DSP Shaping, 6-Category Drum Synth, .mmg Round-Trip & Undo
+    testSlice16cDeepSynthDspDrumCategoriesAndMmgRoundTrip();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 23 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 26 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C Gates) passed!" << std::endl;
         return 0;
     }
 

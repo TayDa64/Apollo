@@ -640,7 +640,9 @@ public:
         bool loadSFZ(const juce::File& sfzFile, const juce::String& explicitInstrumentId = {});
 
         // Load a built-in Apollo Studio/Analog DSP synth preset ("analog:*" or "studio:*")
-        bool loadApolloAnalogPreset(const juce::String& presetId, bool preserveCachedMacros = false);
+        bool loadApolloAnalogPreset(const juce::String& presetId,
+                                    bool preserveCachedMacros = false,
+                                    bool preserveCachedDeepParams = false);
 
         // Per-track 8-macro Studio Synth controls (lock-free atomic live updates + preset reset)
         bool setSynthMacro(int macroIndex, float value01);
@@ -650,6 +652,15 @@ public:
         SynthMacroParams getSynthMacros() const;
         void setSynthMacros(const SynthMacroParams& params);
         void resetSynthMacrosToPreset();
+
+        // Per-track Deep Synth & Drum Category controls (Slice 16C; lock-free when synth active)
+        void setSynthDeepParam(SynthDeepParamId paramId, float value);
+        float getSynthDeepParam(SynthDeepParamId paramId) const;
+        void clearSynthDeepParams();
+        void setDrumCategoryOverride(DrumSynthCategory cat, const DrumCategoryOverride& ov);
+        DrumCategoryOverride getDrumCategoryOverride(DrumSynthCategory cat) const;
+        juce::String exportSynthDeepParamsJson() const;
+        void applySynthDeepParamsJson(const juce::String& jsonStr);
 
         // Lock-free per-track oscilloscope ring tap (returns true when ApolloAnalog synth is active)
         bool copySynthScopeSamples(float* dest, int numSamples) const noexcept;
@@ -762,7 +773,9 @@ public:
 
         // Default synth controls (used when instrument is "default_sine" / empty)
         void setDefaultSynthWaveform(DefaultSynthWaveform waveform);
+        DefaultSynthWaveform getDefaultSynthWaveform() const noexcept;
         void setDefaultSynthParam(DefaultSynthParam param, float value);
+        float getDefaultSynthParam(DefaultSynthParam param) const noexcept;
         
     private:
         int id;
@@ -788,6 +801,9 @@ public:
         std::atomic<bool> fastApolloAnalogActive { false };
         std::array<std::atomic<float>, ApolloAnalogSynth::kNumMacros> cachedSynthMacros {};
         std::atomic<bool> hasCachedSynthMacros { false };
+        mutable juce::SpinLock cachedDeepParamsLock;
+        juce::String cachedDeepParamsJson;
+        std::atomic<bool> hasCachedDeepParams { false };
 
         // Hosted third-party instrument plugin (VST3 / IHostedInstrument)
         std::unique_ptr<IHostedInstrument> hostedPlugin;
@@ -879,11 +895,13 @@ public:
     /** Get the master bus peak level (linear, 0.0-1.0+). Thread-safe (atomic). */
     float getMasterPeakLevel() const { return masterPeakLevel.load(); }
 
-    /** Set the waveform used by a track's Default Synth ("Default (Sine)"). */
+    /** Set/get the waveform used by a track's Default Synth ("Default (Sine)"). */
     void setTrackDefaultSynthWaveform(int trackIndex, DefaultSynthWaveform waveform);
+    DefaultSynthWaveform getTrackDefaultSynthWaveform(int trackIndex) const;
 
-    /** Set a numeric parameter on a track's Default Synth ("Default (Sine)"). */
+    /** Set/get a numeric parameter on a track's Default Synth ("Default (Sine)"). */
     void setTrackDefaultSynthParam(int trackIndex, DefaultSynthParam param, float value);
+    float getTrackDefaultSynthParam(int trackIndex, DefaultSynthParam param) const;
 
     /** Per-track 8-macro controls for built-in Apollo Analog & Apollo Studio synths. */
     bool setTrackSynthMacro(int trackIndex, int macroIndex, float value01);
@@ -893,6 +911,15 @@ public:
     SynthMacroParams getTrackSynthMacros(int trackIndex) const;
     void setTrackSynthMacros(int trackIndex, const SynthMacroParams& params);
     void resetTrackSynthMacrosToPreset(int trackIndex);
+
+    /** Per-track Deep Synth & Drum Category controls (Slice 16C; lock-free when synth active). */
+    void setTrackSynthDeepParam(int trackIndex, SynthDeepParamId id, float value);
+    float getTrackSynthDeepParam(int trackIndex, SynthDeepParamId id) const;
+    void clearTrackSynthDeepParams(int trackIndex);
+    void setTrackDrumCategoryOverride(int trackIndex, DrumSynthCategory cat, const DrumCategoryOverride& ov);
+    DrumCategoryOverride getTrackDrumCategoryOverride(int trackIndex, DrumSynthCategory cat) const;
+    juce::String exportTrackSynthDeepParamsJson(int trackIndex) const;
+    void applyTrackSynthDeepParamsJson(int trackIndex, const juce::String& jsonStr);
 
     /** Lock-free per-track oscilloscope ring tap for built-in Apollo Studio/Analog synths. */
     bool copyTrackSynthScopeSamples(int trackIndex, float* dest, int numSamples) const;
@@ -915,12 +942,20 @@ public:
         Prepares DSP processors off the audio thread and swaps atomically via SpinLock. */
     bool setMidiTrackFXChain(int trackIndex, const juce::var& chainJson);
     bool setMidiTrackFXChainFromJsonString(int trackIndex, const juce::String& jsonText);
+    bool setMidiTrackFXParameterLive(int trackIndex,
+                                     const juce::String& slotId,
+                                     const juce::String& paramKey,
+                                     float value) noexcept;
     void clearMidiTrackFXChain(int trackIndex);
     juce::String getMidiTrackFXChainJson(int trackIndex) const;
 
     /** Replace the live FX insert chain for a mix bus ("drums", "bass", "melodic", or "master"). */
     bool setBusFXChain(const juce::String& busName, const juce::var& chainJson);
     bool setBusFXChainFromJsonString(const juce::String& busName, const juce::String& jsonText);
+    bool setBusFXParameterLive(const juce::String& busName,
+                               const juce::String& slotId,
+                               const juce::String& paramKey,
+                               float value) noexcept;
     void clearBusFXChain(const juce::String& busName);
     void clearAllLiveFxChains();
     juce::String getBusFXChainJson(const juce::String& busName) const;

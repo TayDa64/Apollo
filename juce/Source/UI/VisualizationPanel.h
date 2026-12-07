@@ -22,10 +22,13 @@
 #include "Agent/AgentTypes.h"
 #include "RecentFilesPanel.h"
 #include "ApolloSynthInspector.h"
+#include "AudioStemInspector.h"
+#include "TrackDeviceStrip.h"
 #include "FloatingToolWindow.h"
 #include "Browser/StudioBrowserComponent.h"
 #include "../Application/AppState.h"
 #include "../Audio/AudioEngine.h"
+#include "../Audio/StemLoudnessAnalyzer.h"
 #include "../Audio/ExpansionInstrumentLoader.h"
 
 //==============================================================================
@@ -44,6 +47,7 @@ class VisualizationPanel : public juce::Component,
                            public MpcPadDeckComponent::Listener,
                            public UI::ArrangementView::Listener,
                            private juce::ValueTree::Listener,
+                           private juce::Timer,
                            private mmg::AudioEngine::Listener,
                            private mmg::AudioEngine::VisualizationListener
 {
@@ -131,8 +135,29 @@ public:
     bool isSynthInspectorPoppedOut() const noexcept { return synthInspector != nullptr && synthInspector->isPoppedOut(); }
     bool hasSynthInspectorPopOutWindow() const noexcept { return synthInspectorPopOutWindow != nullptr; }
     UI::ApolloSynthInspector* getSynthInspectorForTest() { return synthInspector.get(); }
+    bool isDefaultSynthGroupVisible() const noexcept { return defaultSynthGroup.isVisible(); }
     void setSynthInspectorPoppedOutForTest(bool shouldPopOut) { setSynthInspectorPoppedOut(shouldPopOut); }
     void simulateSynthPopOutWindowClosedForTest();
+
+    /** Slice 16A: First-class Audio & Neural Stem Inspector access & headless inspection helpers. */
+    UI::AudioStemInspector* getAudioStemInspector() { return audioStemInspector.get(); }
+    const UI::AudioStemInspector* getAudioStemInspector() const { return audioStemInspector.get(); }
+    bool isAudioStemInspectorVisible() const noexcept { return audioStemInspector != nullptr && audioStemInspector->isVisible(); }
+    void refreshAudioStemInspectorFromProjectState();
+    PianoRollComponent* getPianoRollComponent() { return pianoRoll.get(); }
+    const PianoRollComponent* getPianoRollComponent() const { return pianoRoll.get(); }
+    void selectTrackForTest(int trackIndex) { arrangementTrackSelected(trackIndex); }
+    void selectPianoRollTrackForTest(int trackIndex) { if (pianoRoll != nullptr) pianoRoll->soloTrack(trackIndex); pianoRollSoloTrackChanged(trackIndex); }
+    void requestTrackPianoRollForTest(int trackIndex) { arrangementTrackPianoRollRequested(trackIndex); }
+
+    /** Slice 16B: Ableton Live 13-inspired Track Device Strip (inline FX rack + bus pivot). */
+    UI::TrackDeviceStrip* getTrackDeviceStrip() { return trackDeviceStrip.get(); }
+    const UI::TrackDeviceStrip* getTrackDeviceStrip() const { return trackDeviceStrip.get(); }
+    bool isTrackDeviceStripVisible() const noexcept { return trackDeviceStrip != nullptr && trackDeviceStrip->isVisible(); }
+    void refreshTrackDeviceStripFromProjectState();
+    void setExternalFxDrawerOpen(bool open);
+    std::function<void(const juce::String& busKey, const FXChainData& chain)> onDeviceStripFxChainChanged;
+    std::function<void(const juce::String& busKey)> onDeviceStripOpenFullFxDrawerRequested;
 
     /** Currently selected track index in ArrangementView. */
     int getSelectedTrackIndex() const
@@ -327,12 +352,15 @@ private:
     // AudioEngine::Listener (Akai MPC hardware workspace controls)
     void mpcHardwareActionReceived(mmg::MpcHardwareAction action, int value, bool isPressed) override;
 
-    // juce::ValueTree::Listener (sync ProjectState synthMacro* undo/redo/.mmg changes -> AudioEngine & Inspector)
+    // juce::ValueTree::Listener (sync ProjectState synthMacro* and audio stem changes -> AudioEngine & Inspectors)
     void valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property) override;
-    void valueTreeChildAdded(juce::ValueTree&, juce::ValueTree&) override {}
-    void valueTreeChildRemoved(juce::ValueTree&, juce::ValueTree&, int) override {}
+    void valueTreeChildAdded(juce::ValueTree& parentTree, juce::ValueTree& childWhichHasBeenAdded) override;
+    void valueTreeChildRemoved(juce::ValueTree& parentTree, juce::ValueTree& childWhichHasBeenRemoved, int indexFromWhichChildWasRemoved) override;
     void valueTreeChildOrderChanged(juce::ValueTree&, int, int) override {}
     void valueTreeParentChanged(juce::ValueTree&) override {}
+
+    // juce::Timer (live meters & playhead feed for AudioStemInspector when visible)
+    void timerCallback() override;
 
     // AudioEngine::VisualizationListener (called from audio thread)
     void audioSamplesReady(const float* leftSamples, 
@@ -427,6 +455,32 @@ private:
     std::unique_ptr<FloatingToolWindow> synthInspectorPopOutWindow;
     bool isUpdatingSynthInspector = false;
     bool isChangingSynthPopOut = false;
+
+    // Slice 16A: First-class Audio & Neural Stem Inspector (CompactDock on Tab 0, FullEditor on Tab 1)
+    std::unique_ptr<UI::AudioStemInspector> audioStemInspector;
+    bool isUpdatingAudioStemInspector = false;
+    juce::String boundAudioStemClipId;
+    int boundAudioStemTrackId = -1;
+    double boundAudioStemClipStartSec = 0.0;
+    double boundAudioStemClipDurSec = 0.0;
+    juce::String resolveAudioClipIdForInspector(int trackIndex, int clipOrdinal) const;
+    std::shared_ptr<const juce::AudioBuffer<float>> resolveDecodedAudioForClip(int audioTrackId,
+                                                                               const juce::String& clipId,
+                                                                               const juce::String& filePath,
+                                                                               double& outSampleRate) const;
+
+    // Slice 16B: Inline horizontal Track Device Strip (docked on Tab 0 & Tab 1 when not FullEditor)
+    std::unique_ptr<UI::TrackDeviceStrip> trackDeviceStrip;
+    bool isUpdatingTrackDeviceStrip = false;
+    bool externalFxDrawerOpen = false;
+    bool trackDeviceStripCollapsedBeforeDrawer = false;
+    void applyTrackDeviceStripFxChainToEngine(const juce::String& busKey, const FXChainData& chain);
+    void applyTrackDeviceStripLiveParamToEngine(const juce::String& busKey,
+                                                const juce::String& slotId,
+                                                const juce::String& paramKey,
+                                                float value);
+    static FXChainData parseFxChainJsonString(const juce::String& jsonText);
+    static juce::var serializeFxChainToVar(const FXChainData& chain);
 
     // Track mode flags (e.g., drum kit vs chromatic)
     juce::Array<bool> trackIsDrumKit;

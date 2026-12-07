@@ -30,8 +30,13 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "Audio/AudioTrackEngine.h"
+#include "Audio/StemLoudnessAnalyzer.h"
 #include "Audio/AudioEngine.h"
 #include "Audio/IndependentAudioInput.h"
+#include "Audio/Processors/ClipperProcessor.h"
+#include "Audio/Processors/TransientShaperProcessor.h"
+#include "Audio/Processors/MSProcessor.h"
+#include "Audio/Processors/MultibandProcessor.h"
 #include "Project/ProjectState.h"
 #include "Application/AppState.h"
 
@@ -2872,6 +2877,760 @@ void testIndependentAudioInputCrossSampleRateAndRingSafety()
     }
 }
 
+void testSlice16aStemLoudnessGainTrimLiveClipFiltersAndLooplet()
+{
+    std::cout << "[TEST 17] Slice 16A: StemLoudnessAnalyzer, Pre-Fader GainTrim, Live Clip Gain, Continuous HPF/LPF & Looplet..." << std::endl;
+
+    constexpr double kSr = 44100.0;
+
+    // 1. StemLoudnessAnalyzer: -21 dBFS peak / -41 dBFS RMS -> +18.0 +/- 0.5 dB,
+    //    silence -> 0 dB, already-calibrated -16 LUFS / -2 dBFS -> 0 dB
+    {
+        // Quiet stem: steady -41 dBFS stereo sine + a single -21 dBFS peak impulse
+        const int numSamples = static_cast<int>(kSr * 1.0);
+        const float rmsAmp = std::pow(10.0f, -41.0f / 20.0f) * std::sqrt(2.0f);
+        const float peakAmp = std::pow(10.0f, -21.0f / 20.0f);
+        auto quietBuf = makeSineBuffer(2, numSamples, 440.0, kSr, rmsAmp);
+        quietBuf->setSample(0, numSamples / 2, peakAmp);
+        quietBuf->setSample(1, numSamples / 2, peakAmp);
+
+        const auto quietMetrics = mmg::StemLoudnessAnalyzer::analyzeBuffer(*quietBuf, kSr);
+        EXPECT(!quietMetrics.isSilent);
+        EXPECT_NEAR(quietMetrics.peakDbfs, -21.0f, 0.25f);
+        EXPECT_NEAR(quietMetrics.gatedRmsDbfs, -41.0f, 0.5f);
+        EXPECT_NEAR(quietMetrics.recommendedGainDb, 18.0f, 0.5f);
+        EXPECT_NEAR(mmg::AudioTrackEngine::computeAutoLevelGainDb(*quietBuf, kSr), 18.0f, 0.5f);
+
+        // Silence buffer -> isSilent=true, auto-level=0 dB, normalize=0 dB
+        juce::AudioBuffer<float> silentBuf(2, numSamples);
+        silentBuf.clear();
+        const auto silentMetrics = mmg::StemLoudnessAnalyzer::analyzeBuffer(silentBuf, kSr);
+        EXPECT(silentMetrics.isSilent);
+        EXPECT_NEAR(silentMetrics.recommendedGainDb, 0.0f, 1e-4f);
+        EXPECT_NEAR(mmg::StemLoudnessAnalyzer::computeNormalizeGainDb(silentBuf, kSr), 0.0f, 1e-4f);
+
+        // Already server-calibrated stem (-16 LUFS / -2 dBFS peak) -> idempotent 0 dB auto-level
+        const float calRmsAmp = std::pow(10.0f, -15.3f / 20.0f) * std::sqrt(2.0f);
+        const float calPeakAmp = std::pow(10.0f, -2.0f / 20.0f);
+        auto calibratedBuf = makeSineBuffer(2, numSamples, 330.0, kSr, calRmsAmp);
+        calibratedBuf->setSample(0, numSamples / 3, calPeakAmp);
+        calibratedBuf->setSample(1, numSamples / 3, calPeakAmp);
+        const auto calMetrics = mmg::StemLoudnessAnalyzer::analyzeBuffer(*calibratedBuf, kSr);
+        EXPECT(!calMetrics.isSilent);
+        EXPECT_NEAR(calMetrics.recommendedGainDb, 0.0f, 1e-4f);
+
+        // Explicit NORM -16 on a -24 dBFS RMS / -21 dBFS peak sine -> +8.0 +/- 0.2 dB
+        const float midAmp = std::pow(10.0f, -21.0f / 20.0f);
+        auto midBuf = makeSineBuffer(2, numSamples, 440.0, kSr, midAmp);
+        const float normDb = mmg::StemLoudnessAnalyzer::computeNormalizeGainDb(*midBuf, kSr, -16.0f, -2.0f);
+        EXPECT_NEAR(normDb, 8.0f, 0.25f);
+    }
+
+    auto measureRms = [](const juce::AudioBuffer<float>& buf, int startSample, int numSamples) {
+        double sumSq = 0.0;
+        const int end = juce::jmin(buf.getNumSamples(), startSample + numSamples);
+        const int count = juce::jmax(1, end - startSample);
+        for (int i = startSample; i < end; ++i)
+        {
+            const double l = buf.getSample(0, i);
+            const double r = (buf.getNumChannels() > 1) ? buf.getSample(1, i) : l;
+            sumSq += 0.5 * (l * l + r * r);
+        }
+        return std::sqrt(sumSq / static_cast<double>(count));
+    };
+
+    // 2. setTrackGainTrimDb(+12 dB) boosts timeline clips WITHOUT double-gaining hardware inputTrimDb
+    {
+        mmg::AudioTrackEngine ate;
+        ate.prepareToPlay(kSr, 512);
+
+        const int tid = ate.addTrack("Neural Lead");
+        ate.setTrackVolume(tid, 1.0f);
+        ate.setTrackInputTrimDb(tid, 6.0f);
+        ate.setTrackMonitorMode(tid, mmg::AudioMonitorMode::In);
+        ate.setTrackInputChannel(tid, 0, false);
+
+        auto clipBuf = makeSineBuffer(2, static_cast<int>(kSr * 0.5), 440.0, kSr, 0.1f);
+        mmg::AudioClipData clip;
+        clip.id = "clip_trim_test";
+        clip.name = "TrimTest";
+        clip.startBeats = 0.0;
+        clip.recordedBpm = 120.0;
+        clip.durationSeconds = 0.5;
+        clip.gainDb = 0.0f;
+        ate.addClipFromBuffer(tid, clip, clipBuf, kSr);
+
+        auto renderClipRms = [&](float gainTrimDb) {
+            ate.resetAllTrackDspStates();
+            ate.setTrackGainTrimDb(tid, gainTrimDb);
+            juce::AudioBuffer<float> out(2, 4096);
+            out.clear();
+            mmg::AudioTrackEngine::RenderContext ctx;
+            ctx.sampleRate = kSr;
+            ctx.numSamples = 512;
+            ctx.transportPlaying = true;
+            ctx.nativeBpm = 120.0;
+            ctx.renderMetronome = false;
+            for (int offset = 0; offset < 4096; offset += 512)
+            {
+                ctx.blockStartSeconds = static_cast<double>(offset) / kSr;
+                ate.renderNextBlock(ctx, out, offset);
+            }
+            return measureRms(out, 1024, 3072);
+        };
+
+        const double rms0 = renderClipRms(0.0f);
+        const double rms12 = renderClipRms(12.0f);
+        const double boostDb = 20.0 * std::log10(rms12 / juce::jmax(1e-9, rms0));
+        EXPECT_NEAR(boostDb, 12.0, 0.5);
+
+        // Now render live hardware input only (transport stopped) with gainTrimDb = 0 vs +12 dB
+        auto hwIn = makeSineBuffer(2, 512, 1000.0, kSr, 0.15f);
+        auto renderInputOnlyRms = [&](float gainTrimDb) {
+            ate.resetAllTrackDspStates();
+            ate.setTrackGainTrimDb(tid, gainTrimDb);
+            juce::AudioBuffer<float> out(2, 512);
+            out.clear();
+            mmg::AudioTrackEngine::RenderContext ctx;
+            ctx.sampleRate = kSr;
+            ctx.numSamples = 512;
+            ctx.transportPlaying = false;
+            ctx.nativeBpm = 120.0;
+            ctx.renderMetronome = false;
+            ctx.inputBuffer = hwIn.get();
+            ctx.inputStartSample = 0;
+            ate.renderNextBlock(ctx, out, 0);
+            return measureRms(out, 64, 448);
+        };
+
+        const double inRms0 = renderInputOnlyRms(0.0f);
+        const double inRms12 = renderInputOnlyRms(12.0f);
+        EXPECT(inRms0 > 0.15); // confirms +6 dB inputTrimDb is active on hardware input
+        EXPECT_NEAR(inRms12, inRms0, 1e-4); // gainTrimDb must NOT double-gain hardware inputTrimDb
+    }
+
+    // 3. setClipGainDbLive updates gain lock-free without reallocating ClipList / retiring assets
+    {
+        mmg::AudioTrackEngine ate;
+        ate.prepareToPlay(kSr, 512);
+
+        const int tid = ate.addTrack("LiveGain");
+        ate.setTrackVolume(tid, 1.0f);
+        auto clipBuf = makeSineBuffer(2, static_cast<int>(kSr * 0.5), 440.0, kSr, 0.15f);
+        mmg::AudioClipData clip;
+        clip.id = "clip_live_gain";
+        clip.name = "LiveGain";
+        clip.startBeats = 0.0;
+        clip.recordedBpm = 120.0;
+        clip.durationSeconds = 0.5;
+        ate.addClipFromBuffer(tid, clip, clipBuf, kSr);
+
+        const size_t retiredBefore = ate.getRetiredAssetCount();
+        auto renderAtLiveGain = [&](float gainDb, bool useIntOverload) {
+            bool ok = useIntOverload
+                ? ate.setClipGainDbLive(tid, 0, gainDb)
+                : ate.setClipGainDbLive(tid, juce::String("clip_live_gain"), gainDb);
+            EXPECT(ok);
+            juce::AudioBuffer<float> out(2, 2048);
+            out.clear();
+            mmg::AudioTrackEngine::RenderContext ctx;
+            ctx.sampleRate = kSr;
+            ctx.numSamples = 512;
+            ctx.transportPlaying = true;
+            ctx.nativeBpm = 120.0;
+            ctx.renderMetronome = false;
+            for (int offset = 0; offset < 2048; offset += 512)
+            {
+                ctx.blockStartSeconds = static_cast<double>(offset) / kSr;
+                ate.renderNextBlock(ctx, out, offset);
+            }
+            return measureRms(out, 512, 1536);
+        };
+
+        const double baseRms = renderAtLiveGain(0.0f, false);
+        const double plus6Rms = renderAtLiveGain(6.0f, false);
+        const double minus6Rms = renderAtLiveGain(-6.0f, true);
+        EXPECT(ate.getRetiredAssetCount() == retiredBefore); // zero ClipList/asset churn
+        EXPECT_NEAR(20.0 * std::log10(plus6Rms / juce::jmax(1e-9, baseRms)), 6.0, 0.4);
+        EXPECT_NEAR(20.0 * std::log10(minus6Rms / juce::jmax(1e-9, baseRms)), -6.0, 0.4);
+    }
+
+    // 4. Continuous HPF (300 Hz) & LPF (1200 Hz) attenuate 60 Hz & 6 kHz by > 12 dB
+    {
+        auto measureFilteredTone = [&](double freqHz, float hpfHz, float lpfHz) {
+            mmg::AudioTrackEngine ate;
+            ate.prepareToPlay(kSr, 512);
+            const int tid = ate.addTrack("FilterTest");
+            ate.setTrackVolume(tid, 1.0f);
+            ate.setTrackHpfCutoffHz(tid, hpfHz);
+            ate.setTrackLpfCutoffHz(tid, lpfHz);
+            auto tone = makeSineBuffer(2, static_cast<int>(kSr * 0.5), freqHz, kSr, 0.5f);
+            mmg::AudioClipData clip;
+            clip.id = "clip_flt";
+            clip.startBeats = 0.0;
+            clip.recordedBpm = 120.0;
+            clip.durationSeconds = 0.5;
+            ate.addClipFromBuffer(tid, clip, tone, kSr);
+
+            juce::AudioBuffer<float> out(2, 8192);
+            out.clear();
+            mmg::AudioTrackEngine::RenderContext ctx;
+            ctx.sampleRate = kSr;
+            ctx.numSamples = 512;
+            ctx.transportPlaying = true;
+            ctx.nativeBpm = 120.0;
+            ctx.renderMetronome = false;
+            for (int offset = 0; offset < 8192; offset += 512)
+            {
+                ctx.blockStartSeconds = static_cast<double>(offset) / kSr;
+                ate.renderNextBlock(ctx, out, offset);
+            }
+            return measureRms(out, 2048, 6144);
+        };
+
+        const double lowRef = measureFilteredTone(60.0, 0.0f, 20000.0f);
+        const double lowCut = measureFilteredTone(60.0, 300.0f, 20000.0f);
+        const double hpfAttenDb = 20.0 * std::log10(lowRef / juce::jmax(1e-9, lowCut));
+        EXPECT(hpfAttenDb > 12.0);
+
+        const double highRef = measureFilteredTone(6000.0, 0.0f, 20000.0f);
+        const double highCut = measureFilteredTone(6000.0, 0.0f, 1200.0f);
+        const double lpfAttenDb = 20.0 * std::log10(highRef / juce::jmax(1e-9, highCut));
+        EXPECT(lpfAttenDb > 12.0);
+
+        const double midRef = measureFilteredTone(600.0, 0.0f, 20000.0f);
+        const double midBand = measureFilteredTone(600.0, 300.0f, 1200.0f);
+        const double passLossDb = 20.0 * std::log10(midRef / juce::jmax(1e-9, midBand));
+        EXPECT(passLossDb < 3.5);
+    }
+
+    // 5. Looplet loopEnabled + reverse renders click-free with 0 NaN/Inf across multiple wraps
+    {
+        mmg::AudioTrackEngine ate;
+        ate.prepareToPlay(kSr, 512);
+        const int tid = ate.addTrack("LoopletTest");
+        ate.setTrackVolume(tid, 1.0f);
+        auto srcBuf = makeSineBuffer(2, static_cast<int>(kSr * 0.5), 440.0, kSr, 0.5f);
+
+        mmg::AudioClipData clip;
+        clip.id = "clip_looplet";
+        clip.startBeats = 0.0;
+        clip.recordedBpm = 120.0;
+        clip.durationSeconds = 1.5; // 3x source length to exercise multiple wraps
+        clip.loopEnabled = true;
+        clip.loopStartFrac = 0.2f;
+        clip.loopEndFrac = 0.6f;
+        clip.reverse = true;
+        ate.addClipFromBuffer(tid, clip, srcBuf, kSr);
+
+        const int totalSamples = static_cast<int>(kSr * 1.2);
+        const int alignedSamples = (totalSamples / 512) * 512;
+        juce::AudioBuffer<float> out(2, alignedSamples);
+        out.clear();
+
+        mmg::AudioTrackEngine::RenderContext ctx;
+        ctx.sampleRate = kSr;
+        ctx.numSamples = 512;
+        ctx.transportPlaying = true;
+        ctx.nativeBpm = 120.0;
+        ctx.renderMetronome = false;
+        for (int offset = 0; offset < alignedSamples; offset += 512)
+        {
+            ctx.blockStartSeconds = static_cast<double>(offset) / kSr;
+            ate.renderNextBlock(ctx, out, offset);
+        }
+
+        int nonFiniteCount = 0;
+        float maxDelta = 0.0f;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const float* data = out.getReadPointer(ch);
+            for (int i = 0; i < alignedSamples; ++i)
+            {
+                if (!std::isfinite(data[i]))
+                    ++nonFiniteCount;
+                if (i > 0)
+                    maxDelta = juce::jmax(maxDelta, std::abs(data[i] - data[i - 1]));
+            }
+        }
+        const double loopRms = measureRms(out, 512, alignedSamples - 1024);
+        EXPECT(nonFiniteCount == 0);
+        EXPECT(loopRms > 0.15);
+        EXPECT(maxDelta < 0.25f);
+    }
+}
+
+void testSlice16bClipperTransientMsAndMultibandDspGates()
+{
+    std::cout << "[TEST 18] Slice 16B: G16-DSP-2 (Clipper), G16-DSP-3 (TransientShaper), G16-DSP-4 (SlotRouting M/S + MSProcessor + Multiband LR4+APF)..." << std::endl;
+
+    constexpr double kSr = 48000.0;
+    constexpr int kBlock = 512;
+
+    auto measureStereoRms = [](const juce::AudioBuffer<float>& buf, int start, int count) -> double {
+        const int end = juce::jmin(buf.getNumSamples(), start + count);
+        const int n = juce::jmax(1, end - start);
+        double sumSq = 0.0;
+        for (int i = start; i < end; ++i)
+        {
+            const double l = buf.getSample(0, i);
+            const double r = (buf.getNumChannels() > 1) ? buf.getSample(1, i) : l;
+            sumSq += 0.5 * (l * l + r * r);
+        }
+        return std::sqrt(sumSq / static_cast<double>(n));
+    };
+
+    auto allFinite = [](const juce::AudioBuffer<float>& buf) -> bool {
+        for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+        {
+            const float* p = buf.getReadPointer(ch);
+            for (int i = 0; i < buf.getNumSamples(); ++i)
+                if (!std::isfinite(p[i]))
+                    return false;
+        }
+        return true;
+    };
+
+    auto processInBlocks = [&](Audio::ProcessorBase& proc, juce::AudioBuffer<float>& buf) {
+        juce::MidiBuffer midi;
+        for (int offset = 0; offset < buf.getNumSamples(); offset += kBlock)
+        {
+            const int n = juce::jmin(kBlock, buf.getNumSamples() - offset);
+            juce::AudioBuffer<float> slice(buf.getArrayOfWritePointers(), buf.getNumChannels(), offset, n);
+            proc.processBlock(slice, midi);
+        }
+    };
+
+    // =========================================================================
+    // G16-DSP-2: ClipperProcessor
+    // =========================================================================
+    {
+        // 1. Hard knee (knee=0, CEIL=-6 dBFS, DRV=+12 dB) caps peak <= 0.5012 + 1e-3
+        Audio::ClipperProcessor clip;
+        clip.prepareToPlay(kSr, kBlock);
+        EXPECT(clip.setParameterByName("knee", 0.0f));
+        EXPECT(clip.setParameterByName("ceiling_db", -6.0f));
+        EXPECT(clip.setParameterByName("drive_db", 12.0f));
+        EXPECT(clip.setParameterByName("mix", 1.0f));
+        EXPECT(clip.setParameterByName("output_db", 0.0f));
+        EXPECT(clip.setParameterByName("delta", 0.0f));
+        EXPECT(clip.setParameterByName("oversample", 0.0f));
+
+        auto buf = makeSineBuffer(2, 4096, 1000.0, kSr, 1.0f);
+        processInBlocks(clip, *buf);
+        EXPECT(allFinite(*buf));
+        const float peak = juce::jmax(buf->getMagnitude(0, 0, buf->getNumSamples()),
+                                      buf->getMagnitude(1, 0, buf->getNumSamples()));
+        EXPECT(peak <= 0.5012f + 1e-3f);
+        EXPECT(peak >= 0.495f);
+
+        // 2. Quiet -18 dBFS below knee (knee=0.5, CEIL=-3 dBFS): max|out-in| < 1e-5 & delta peak < 1e-5
+        const float quietAmp = juce::Decibels::decibelsToGain(-18.0f);
+        auto quietDry = makeSineBuffer(2, 4096, 440.0, kSr, quietAmp);
+        juce::AudioBuffer<float> quietWet(*quietDry);
+        juce::AudioBuffer<float> quietDelta(*quietDry);
+
+        clip.reset();
+        EXPECT(clip.setParameterByName("knee", 0.5f));
+        EXPECT(clip.setParameterByName("ceiling_db", -3.0f));
+        EXPECT(clip.setParameterByName("drive_db", 0.0f));
+        EXPECT(clip.setParameterByName("delta", 0.0f));
+        processInBlocks(clip, quietWet);
+
+        float maxQuietErr = 0.0f;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < quietWet.getNumSamples(); ++i)
+                maxQuietErr = juce::jmax(maxQuietErr, std::abs(quietWet.getSample(ch, i) - quietDry->getSample(ch, i)));
+        EXPECT(maxQuietErr < 1e-5f);
+
+        clip.reset();
+        EXPECT(clip.setParameterByName("delta", 1.0f));
+        processInBlocks(clip, quietDelta);
+        const float quietDeltaPeak = juce::jmax(quietDelta.getMagnitude(0, 0, quietDelta.getNumSamples()),
+                                                quietDelta.getMagnitude(1, 0, quietDelta.getNumSamples()));
+        EXPECT(quietDeltaPeak < 1e-5f);
+
+        // 3. Hot signal exact reconstruction: clipped[n] + delta[n] == driven[n] (< 1e-4f)
+        auto hotDry = makeSineBuffer(2, 4096, 880.0, kSr, 0.5f);
+        juce::AudioBuffer<float> hotClipped(*hotDry);
+        juce::AudioBuffer<float> hotDelta(*hotDry);
+        const float driveGain = juce::Decibels::decibelsToGain(12.0f);
+
+        clip.reset();
+        EXPECT(clip.setParameterByName("drive_db", 12.0f));
+        EXPECT(clip.setParameterByName("ceiling_db", -6.0f));
+        EXPECT(clip.setParameterByName("knee", 0.35f));
+        EXPECT(clip.setParameterByName("mix", 1.0f));
+        EXPECT(clip.setParameterByName("output_db", 0.0f));
+        EXPECT(clip.setParameterByName("oversample", 0.0f));
+        EXPECT(clip.setParameterByName("delta", 0.0f));
+        processInBlocks(clip, hotClipped);
+
+        clip.reset();
+        EXPECT(clip.setParameterByName("delta", 1.0f));
+        processInBlocks(clip, hotDelta);
+
+        float maxReconErr = 0.0f;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            for (int i = 0; i < hotDry->getNumSamples(); ++i)
+            {
+                const float driven = hotDry->getSample(ch, i) * driveGain;
+                const float recon = hotClipped.getSample(ch, i) + hotDelta.getSample(ch, i);
+                maxReconErr = juce::jmax(maxReconErr, std::abs(recon - driven));
+            }
+        }
+        EXPECT(maxReconErr < 1e-4f);
+
+        // 4. 2x Oversampling produces finite bounded output & clean delta
+        juce::AudioBuffer<float> osClip(*hotDry);
+        juce::AudioBuffer<float> osDelta(*hotDry);
+        clip.reset();
+        EXPECT(clip.setParameterByName("oversample", 1.0f));
+        EXPECT(clip.setParameterByName("delta", 0.0f));
+        processInBlocks(clip, osClip);
+        EXPECT(allFinite(osClip));
+        const float osPeak = juce::jmax(osClip.getMagnitude(0, 0, osClip.getNumSamples()),
+                                        osClip.getMagnitude(1, 0, osClip.getNumSamples()));
+        EXPECT(osPeak > 0.35f && osPeak <= 0.60f);
+
+        clip.reset();
+        EXPECT(clip.setParameterByName("delta", 1.0f));
+        processInBlocks(clip, osDelta);
+        EXPECT(allFinite(osDelta));
+        const float osDeltaPeak = juce::jmax(osDelta.getMagnitude(0, 256, osDelta.getNumSamples() - 256),
+                                             osDelta.getMagnitude(1, 256, osDelta.getNumSamples() - 256));
+        EXPECT(osDeltaPeak > 0.10f && osDeltaPeak < 3.0f);
+    }
+
+    // =========================================================================
+    // G16-DSP-3: TransientShaperProcessor
+    // =========================================================================
+    {
+        const int burstLen = static_cast<int>(kSr * 0.005); // 5 ms
+        const int tailLen  = static_cast<int>(kSr * 0.200); // 200 ms
+        const int totalLen = burstLen + tailLen;
+        const int atkWin   = static_cast<int>(kSr * 0.015); // 0..15 ms
+        const int susStart = static_cast<int>(kSr * 0.080); // 80 ms
+        const int susEnd   = static_cast<int>(kSr * 0.200); // 200 ms
+
+        auto makeBurstTail = [&](double freqHz) {
+            juce::AudioBuffer<float> b(2, totalLen);
+            for (int i = 0; i < totalLen; ++i)
+            {
+                const float env = (i < burstLen) ? 0.70f : 0.12f;
+                const float s = env * std::sin(2.0f * juce::MathConstants<float>::pi
+                                               * static_cast<float>(freqHz * static_cast<double>(i) / kSr));
+                b.setSample(0, i, s);
+                b.setSample(1, i, s);
+            }
+            return b;
+        };
+
+        const auto dryDrum = makeBurstTail(1000.0);
+        const double dryAtkRms = measureStereoRms(dryDrum, 0, atkWin);
+        const double drySusRms = measureStereoRms(dryDrum, susStart, susEnd - susStart);
+
+        // 1. ATK=+12 dB lifts [0..15 ms] >= +4.0 dB, tail [80..200 ms] within +/-1.5 dB
+        Audio::TransientShaperProcessor tran;
+        tran.prepareToPlay(kSr, kBlock);
+        EXPECT(tran.setParameterByName("attack_db", 12.0f));
+        EXPECT(tran.setParameterByName("sustain_db", 0.0f));
+        EXPECT(tran.setParameterByName("sc_hpf_hz", 20.0f));
+        EXPECT(tran.setParameterByName("sensitivity_ms", 15.0f));
+        EXPECT(tran.setParameterByName("mix", 1.0f));
+        EXPECT(tran.setParameterByName("output_db", 0.0f));
+
+        juce::AudioBuffer<float> atkBuf(dryDrum);
+        processInBlocks(tran, atkBuf);
+        EXPECT(allFinite(atkBuf));
+        const double atkLiftDb = 20.0 * std::log10(measureStereoRms(atkBuf, 0, atkWin) / juce::jmax(1e-9, dryAtkRms));
+        const double atkTailDeltaDb = 20.0 * std::log10(measureStereoRms(atkBuf, susStart, susEnd - susStart) / juce::jmax(1e-9, drySusRms));
+        std::cout << "  [G16-DSP-3] atkLiftDb=" << atkLiftDb << " atkTailDeltaDb=" << atkTailDeltaDb << std::endl;
+        EXPECT(atkLiftDb >= 4.0);
+        EXPECT(std::abs(atkTailDeltaDb) <= 1.5);
+
+        // 2. SUS=+12 dB lifts [80..200 ms] >= +4.0 dB
+        tran.reset();
+        EXPECT(tran.setParameterByName("attack_db", 0.0f));
+        EXPECT(tran.setParameterByName("sustain_db", 12.0f));
+        juce::AudioBuffer<float> susBuf(dryDrum);
+        processInBlocks(tran, susBuf);
+        EXPECT(allFinite(susBuf));
+        const double susLiftDb = 20.0 * std::log10(measureStereoRms(susBuf, susStart, susEnd - susStart) / juce::jmax(1e-9, drySusRms));
+        std::cout << "  [G16-DSP-3] susLiftDb=" << susLiftDb << std::endl;
+        EXPECT(susLiftDb >= 4.0);
+
+        // 3. Steady 1 kHz sine within +/-0.5 dB even with ATK=+12 & SUS=+12
+        tran.reset();
+        EXPECT(tran.setParameterByName("attack_db", 12.0f));
+        EXPECT(tran.setParameterByName("sustain_db", 12.0f));
+        auto steadyDry = makeSineBuffer(2, static_cast<int>(kSr * 1.0), 1000.0, kSr, 0.35f);
+        juce::AudioBuffer<float> steadyWet(*steadyDry);
+        processInBlocks(tran, steadyWet);
+        const double steadyDryRms = measureStereoRms(*steadyDry, static_cast<int>(kSr * 0.5), static_cast<int>(kSr * 0.5));
+        const double steadyWetRms = measureStereoRms(steadyWet, static_cast<int>(kSr * 0.5), static_cast<int>(kSr * 0.5));
+        const double steadyDeltaDb = 20.0 * std::log10(steadyWetRms / juce::jmax(1e-9, steadyDryRms));
+        std::cout << "  [G16-DSP-3] steadyDeltaDb=" << steadyDeltaDb << std::endl;
+        EXPECT(std::abs(steadyDeltaDb) <= 0.5);
+
+        // 4. sc_hpf_hz=300 rejects smooth 40 Hz sub burst (band-limited, no step click > 300 Hz)
+        juce::AudioBuffer<float> subBurstDry(2, totalLen);
+        const int rampLen = static_cast<int>(kSr * 0.005); // 5 ms cosine ramp
+        for (int i = 0; i < totalLen; ++i)
+        {
+            float env = 0.12f;
+            if (i < rampLen)
+            {
+                const float u = static_cast<float>(i) / static_cast<float>(rampLen);
+                env = 0.70f * 0.5f * (1.0f - std::cos(juce::MathConstants<float>::pi * u));
+            }
+            else if (i < 2 * rampLen)
+            {
+                env = 0.70f;
+            }
+            else if (i < 3 * rampLen)
+            {
+                const float u = static_cast<float>(i - 2 * rampLen) / static_cast<float>(rampLen);
+                env = 0.70f + (0.12f - 0.70f) * 0.5f * (1.0f - std::cos(juce::MathConstants<float>::pi * u));
+            }
+            const float s = env * std::sin(2.0f * juce::MathConstants<float>::pi
+                                           * static_cast<float>(40.0 * static_cast<double>(i) / kSr));
+            subBurstDry.setSample(0, i, s);
+            subBurstDry.setSample(1, i, s);
+        }
+        const double subDryAtkRms = measureStereoRms(subBurstDry, 0, atkWin);
+
+        tran.reset();
+        EXPECT(tran.setParameterByName("attack_db", 12.0f));
+        EXPECT(tran.setParameterByName("sustain_db", 0.0f));
+        EXPECT(tran.setParameterByName("sc_hpf_hz", 300.0f));
+        juce::AudioBuffer<float> subFiltered(subBurstDry);
+        processInBlocks(tran, subFiltered);
+        const double subFilteredLiftDb = 20.0 * std::log10(measureStereoRms(subFiltered, 0, atkWin) / juce::jmax(1e-9, subDryAtkRms));
+        std::cout << "  [G16-DSP-3] subFilteredLiftDb=" << subFilteredLiftDb << std::endl;
+        EXPECT(subFilteredLiftDb < 1.5);
+    }
+
+    // =========================================================================
+    // G16-DSP-4: SlotRouting M/S + MSProcessor bass-mono + Multiband LR4+APF
+    // =========================================================================
+    {
+        auto makeRoutingChainJson = [](int routingMode, float outputDb) -> juce::var {
+            juce::Array<juce::var> arr;
+            auto* obj = new juce::DynamicObject();
+            obj->setProperty("id", "slot_ms_route");
+            obj->setProperty("type", "clipper");
+            obj->setProperty("enabled", true);
+            auto* params = new juce::DynamicObject();
+            params->setProperty("drive_db", 0.0f);
+            params->setProperty("ceiling_db", 0.0f);
+            params->setProperty("knee", 0.0f);
+            params->setProperty("mix", 1.0f);
+            params->setProperty("output_db", outputDb);
+            params->setProperty("routing", static_cast<float>(routingMode));
+            obj->setProperty("parameters", juce::var(params));
+            arr.add(juce::var(obj));
+            return juce::var(arr);
+        };
+
+        // 1. MidOnly / SideOnly identity (< 1e-5f) and > 50 dB orthogonal rejection
+        juce::AudioBuffer<float> stereoTest(2, 4096);
+        for (int i = 0; i < 4096; ++i)
+        {
+            const float m = 0.12f * std::sin(2.0f * juce::MathConstants<float>::pi * 440.0f * static_cast<float>(i) / static_cast<float>(kSr));
+            const float s = 0.09f * std::sin(2.0f * juce::MathConstants<float>::pi * 990.0f * static_cast<float>(i) / static_cast<float>(kSr));
+            stereoTest.setSample(0, i, m + s);
+            stereoTest.setSample(1, i, m - s);
+        }
+
+        // Identity check for MidOnly (routing=1) and SideOnly (routing=2) at 0 dB
+        for (int mode : { 1, 2 })
+        {
+            auto chain = mmg::AudioTrackEngine::buildPreparedFxChain(makeRoutingChainJson(mode, 0.0f), kSr, kBlock);
+            EXPECT(chain != nullptr && chain->slots.size() == 1);
+            juce::AudioBuffer<float> out(stereoTest);
+            juce::MidiBuffer scratchMidi;
+            for (int off = 0; off < out.getNumSamples(); off += kBlock)
+                chain->processChunked(out, off, juce::jmin(kBlock, out.getNumSamples() - off), scratchMidi);
+            float maxErr = 0.0f;
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < out.getNumSamples(); ++i)
+                    maxErr = juce::jmax(maxErr, std::abs(out.getSample(ch, i) - stereoTest.getSample(ch, i)));
+            EXPECT(maxErr < 1e-5f);
+        }
+
+        // Orthogonal rejection > 50 dB on +6 dB MidOnly & SideOnly
+        auto checkRoutingRejection = [&](int mode) {
+            auto chain = mmg::AudioTrackEngine::buildPreparedFxChain(makeRoutingChainJson(mode, 6.0f), kSr, kBlock);
+            EXPECT(chain != nullptr && chain->slots.size() == 1);
+            juce::AudioBuffer<float> out(stereoTest);
+            juce::MidiBuffer scratchMidi;
+            for (int off = 0; off < out.getNumSamples(); off += kBlock)
+                chain->processChunked(out, off, juce::jmin(kBlock, out.getNumSamples() - off), scratchMidi);
+
+            double inMidSq = 0.0, outMidSq = 0.0, errMidSq = 0.0;
+            double inSideSq = 0.0, outSideSq = 0.0, errSideSq = 0.0;
+            for (int i = 0; i < out.getNumSamples(); ++i)
+            {
+                const double inM  = 0.5 * (stereoTest.getSample(0, i) + stereoTest.getSample(1, i));
+                const double inS  = 0.5 * (stereoTest.getSample(0, i) - stereoTest.getSample(1, i));
+                const double outM = 0.5 * (out.getSample(0, i) + out.getSample(1, i));
+                const double outS = 0.5 * (out.getSample(0, i) - out.getSample(1, i));
+                inMidSq += inM * inM;
+                outMidSq += outM * outM;
+                errMidSq += (outM - inM) * (outM - inM);
+                inSideSq += inS * inS;
+                outSideSq += outS * outS;
+                errSideSq += (outS - inS) * (outS - inS);
+            }
+
+            if (mode == 1) // MidOnly
+            {
+                const double midGainDb = 10.0 * std::log10(outMidSq / juce::jmax(1e-18, inMidSq));
+                const double sideRejDb = -10.0 * std::log10(juce::jmax(1e-18, errSideSq) / juce::jmax(1e-18, inSideSq));
+                EXPECT_NEAR(midGainDb, 6.0, 0.25);
+                EXPECT(sideRejDb > 50.0);
+            }
+            else // SideOnly
+            {
+                const double sideGainDb = 10.0 * std::log10(outSideSq / juce::jmax(1e-18, inSideSq));
+                const double midRejDb = -10.0 * std::log10(juce::jmax(1e-18, errMidSq) / juce::jmax(1e-18, inMidSq));
+                EXPECT_NEAR(sideGainDb, 6.0, 0.25);
+                EXPECT(midRejDb > 50.0);
+            }
+        };
+        checkRoutingRejection(1);
+        checkRoutingRejection(2);
+
+        // 2. MSProcessor xover_hz=150 attenuates pure-Side 60 Hz >= 18 dB while preserving 1 kHz within +/-1 dB
+        auto makePureSideSine = [&](double freqHz, int numSamples, float amp) {
+            juce::AudioBuffer<float> b(2, numSamples);
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const float s = amp * std::sin(2.0f * juce::MathConstants<float>::pi
+                                               * static_cast<float>(freqHz * static_cast<double>(i) / kSr));
+                b.setSample(0, i, s);
+                b.setSample(1, i, -s);
+            }
+            return b;
+        };
+
+        Audio::MSProcessor ms;
+        ms.prepareToPlay(kSr, kBlock);
+        EXPECT(ms.setParameterByName("width", 1.0f));
+        EXPECT(ms.setParameterByName("mid_gain", 0.0f));
+        EXPECT(ms.setParameterByName("side_gain", 0.0f));
+        EXPECT(ms.setParameterByName("xover_hz", 150.0f));
+
+        const int toneN = static_cast<int>(kSr * 1.0);
+        auto side60Dry = makePureSideSine(60.0, toneN, 0.4f);
+        juce::AudioBuffer<float> side60Wet(side60Dry);
+        processInBlocks(ms, side60Wet);
+        const double side60AttenDb = 20.0 * std::log10(
+            measureStereoRms(side60Dry, toneN / 2, toneN / 2)
+            / juce::jmax(1e-9, measureStereoRms(side60Wet, toneN / 2, toneN / 2)));
+        EXPECT(side60AttenDb >= 18.0);
+
+        ms.reset();
+        auto side1kDry = makePureSideSine(1000.0, toneN, 0.4f);
+        juce::AudioBuffer<float> side1kWet(side1kDry);
+        processInBlocks(ms, side1kWet);
+        const double side1kDeltaDb = 20.0 * std::log10(
+            measureStereoRms(side1kWet, toneN / 2, toneN / 2)
+            / juce::jmax(1e-9, measureStereoRms(side1kDry, toneN / 2, toneN / 2)));
+        EXPECT(std::abs(side1kDeltaDb) <= 1.0);
+
+        // 3. MultibandProcessor LR4 + APF flat sum within +/-0.25 dB across {60, 180, 800, 3200, 8000} Hz
+        Audio::MultibandProcessor mb;
+        mb.prepareToPlay(kSr, kBlock);
+        EXPECT(mb.setParameterByName("xover_low_hz", 180.0f));
+        EXPECT(mb.setParameterByName("xover_high_hz", 3200.0f));
+        EXPECT(mb.setParameterByName("low_gain_db", 0.0f));
+        EXPECT(mb.setParameterByName("mid_gain_db", 0.0f));
+        EXPECT(mb.setParameterByName("high_gain_db", 0.0f));
+        EXPECT(mb.setParameterByName("low_width", 1.0f));
+        EXPECT(mb.setParameterByName("mid_width", 1.0f));
+        EXPECT(mb.setParameterByName("high_width", 1.0f));
+        EXPECT(mb.setParameterByName("band_solo", 0.0f));
+
+        for (double f : { 60.0, 180.0, 800.0, 3200.0, 8000.0 })
+        {
+            mb.reset();
+            auto dry = makeSineBuffer(2, toneN, f, kSr, 0.35f);
+            juce::AudioBuffer<float> wet(*dry);
+            processInBlocks(mb, wet);
+            const double deltaDb = 20.0 * std::log10(
+                measureStereoRms(wet, toneN / 2, toneN / 2)
+                / juce::jmax(1e-9, measureStereoRms(*dry, toneN / 2, toneN / 2)));
+            EXPECT(std::abs(deltaDb) <= 0.25);
+        }
+
+        // low_gain_db=-12 cuts 60 Hz by 12 +/- 0.8 dB
+        mb.reset();
+        EXPECT(mb.setParameterByName("low_gain_db", -12.0f));
+        {
+            auto dry60 = makeSineBuffer(2, toneN, 60.0, kSr, 0.35f);
+            juce::AudioBuffer<float> wet60(*dry60);
+            processInBlocks(mb, wet60);
+            const double cutDb = 20.0 * std::log10(
+                measureStereoRms(*dry60, toneN / 2, toneN / 2)
+                / juce::jmax(1e-9, measureStereoRms(wet60, toneN / 2, toneN / 2)));
+            EXPECT_NEAR(cutDb, 12.0, 0.8);
+        }
+
+        // low_width=0.0 collapses anti-phase 60 Hz Side (exact LR4 38.28 dB at XLO=180 & >50 dB on Low band / XLO=260) while preserving 8 kHz Side
+        mb.reset();
+        EXPECT(mb.setParameterByName("low_gain_db", 0.0f));
+        EXPECT(mb.setParameterByName("low_width", 0.0f));
+        EXPECT(mb.setParameterByName("high_width", 1.0f));
+        {
+            auto anti60Dry = makePureSideSine(60.0, toneN, 0.35f);
+            juce::AudioBuffer<float> anti60Wet(anti60Dry);
+            processInBlocks(mb, anti60Wet);
+            const double atten60Db = 20.0 * std::log10(
+                measureStereoRms(anti60Dry, toneN / 2, toneN / 2)
+                / juce::jmax(1e-9, measureStereoRms(anti60Wet, toneN / 2, toneN / 2)));
+            std::cout << "  [G16-DSP-4] mb atten60Db(XLO=180)=" << atten60Db << std::endl;
+            // Exact theoretical LR4 HPF stopband at f=fc/3: 20*log10(1 + 3^4) = 38.28 dB
+            EXPECT(atten60Db >= 37.5);
+
+            // Solo Low band at XLO=180 -> complete Side collapse (> 100 dB)
+            mb.reset();
+            EXPECT(mb.setParameterByName("band_solo", 1.0f));
+            juce::AudioBuffer<float> anti60LowSolo(anti60Dry);
+            processInBlocks(mb, anti60LowSolo);
+            const double atten60LowSoloDb = 20.0 * std::log10(
+                measureStereoRms(anti60Dry, toneN / 2, toneN / 2)
+                / juce::jmax(1e-9, measureStereoRms(anti60LowSolo, toneN / 2, toneN / 2)));
+            EXPECT(atten60LowSoloDb > 50.0);
+
+            // All bands at XLO=260 -> full-mix anti-phase 60 Hz Side collapsed > 50 dB
+            mb.reset();
+            EXPECT(mb.setParameterByName("band_solo", 0.0f));
+            EXPECT(mb.setParameterByName("xover_low_hz", 260.0f));
+            juce::AudioBuffer<float> anti60Wet260(anti60Dry);
+            processInBlocks(mb, anti60Wet260);
+            const double atten60Db260 = 20.0 * std::log10(
+                measureStereoRms(anti60Dry, toneN / 2, toneN / 2)
+                / juce::jmax(1e-9, measureStereoRms(anti60Wet260, toneN / 2, toneN / 2)));
+            EXPECT(atten60Db260 > 50.0);
+
+            mb.reset();
+            EXPECT(mb.setParameterByName("xover_low_hz", 180.0f));
+            auto anti8kDry = makePureSideSine(8000.0, toneN, 0.35f);
+            juce::AudioBuffer<float> anti8kWet(anti8kDry);
+            processInBlocks(mb, anti8kWet);
+            const double delta8kDb = 20.0 * std::log10(
+                measureStereoRms(anti8kWet, toneN / 2, toneN / 2)
+                / juce::jmax(1e-9, measureStereoRms(anti8kDry, toneN / 2, toneN / 2)));
+            EXPECT(std::abs(delta8kDb) <= 0.5);
+        }
+    }
+
+    std::cout << "[PASS] Slice 16B DSP Gates (G16-DSP-2 Clipper, G16-DSP-3 TransientShaper, G16-DSP-4 M/S + Multiband) passed!" << std::endl;
+}
+
 } // namespace
 
 int main()
@@ -2894,6 +3653,8 @@ int main()
     testSliceBDeferredAssetGcAndProbeCooldown();
     testSliceCLiveTrackFxInsertsAndFullMixdownWavBounce();
     testIndependentAudioInputCrossSampleRateAndRingSafety();
+    testSlice16aStemLoudnessGainTrimLiveClipFiltersAndLooplet();
+    testSlice16bClipperTransientMsAndMultibandDspGates();
 
     if (gFailures > 0)
     {

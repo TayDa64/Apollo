@@ -7338,6 +7338,436 @@ void testSlice15RhythmBedUiPayloadAndWorkspaceContracts()
 
     tmpDir.deleteRecursively();
 }
+
+void testSlice16aStemInspectorPianoRollAndGpuSettingsGates()
+{
+    std::cout << "[TEST] Slice 16A: VisualizationPanel AudioStemInspector (Tab 0/1), PianoRoll [STEM]/[AUD] tags, NORM -16 Undo & AgentSettings GPU Controls..." << std::endl;
+
+    const auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                            .getChildFile("apollo_s16a_ui_" + juce::Uuid().toString().substring(0, 8));
+    tmpDir.createDirectory();
+
+    // Create a quiet stereo WAV (-21 dBFS peak, -41 dBFS RMS) for NORM -16 & waveform verification
+    const auto quietStemWav = tmpDir.getChildFile("neural_stem_strings.wav");
+    {
+        constexpr double kSr = 44100.0;
+        const int numSamples = static_cast<int>(kSr * 1.0);
+        juce::AudioBuffer<float> buf(2, numSamples);
+        const float rmsAmp = std::pow(10.0f, -41.0f / 20.0f) * std::sqrt(2.0f);
+        const float peakAmp = std::pow(10.0f, -21.0f / 20.0f);
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float v = std::sin(juce::MathConstants<float>::twoPi * 440.0f * static_cast<float>(i) / static_cast<float>(kSr)) * rmsAmp;
+            buf.setSample(0, i, v);
+            buf.setSample(1, i, v);
+        }
+        buf.setSample(0, numSamples / 2, peakAmp);
+        buf.setSample(1, numSamples / 2, peakAmp);
+
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> out(quietStemWav.createOutputStream());
+        EXPECT(out != nullptr);
+        auto writer = wav.createWriterFor(
+            out,
+            juce::AudioFormatWriterOptions()
+                .withSampleRate(kSr)
+                .withNumChannels(2)
+                .withBitsPerSample(24));
+        EXPECT(writer != nullptr);
+        EXPECT(writer->writeFromAudioSampleBuffer(buf, 0, numSamples));
+    }
+
+    // 1. VisualizationPanel Tab 0 (CompactDock 124px) & Tab 1 (FullEditor below 30px toolbar) + NORM -16 1-step Undo
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+
+        auto midiTrack = ps.addMidiTrack("Grand Piano", "analog:studio_keys");
+        auto stemTrack = ps.addAudioTrack("Neural Strings", 0, true);
+        auto audioTrack = ps.addAudioTrack("Guitar Mic", 0, false);
+
+        const int midiIdx = static_cast<int>(midiTrack.getProperty(Project::IDs::index, -1));
+        const int stemIdx = static_cast<int>(stemTrack.getProperty(Project::IDs::index, -1));
+        const int audIdx = static_cast<int>(audioTrack.getProperty(Project::IDs::index, -1));
+        const int stemAudioId = ps.getAudioTrackId(stemIdx);
+        EXPECT(midiIdx == 0 && stemIdx == 1 && audIdx == 2 && stemAudioId > 0);
+
+        auto clipNode = ps.addAudioClip(stemIdx, "clip_s16a_ui", "Neural Strings",
+                                        quietStemWav.getFullPathName(), 0.0, 120.0, 0.0, 1.0, 0.0f);
+        const juce::String clipIdStr = clipNode.getProperty(Project::IDs::clipId).toString();
+        EXPECT(clipIdStr == "clip_s16a_ui");
+
+        mmg::AudioEngine engine;
+        engine.getAudioTrackEngine().addTrack("Neural Strings", stemAudioId);
+        mmg::AudioClipData engClip;
+        engClip.id = clipIdStr;
+        engClip.name = "Neural Strings";
+        engClip.filePath = quietStemWav.getFullPathName();
+        engClip.startBeats = 0.0;
+        engClip.recordedBpm = 120.0;
+        engClip.durationSeconds = 1.0;
+        engine.getAudioTrackEngine().addClip(stemAudioId, engClip, &engine.getAudioFormatManager());
+
+        VisualizationPanel viz(appState, engine);
+        viz.setBounds(0, 0, 1120, 680);
+
+        auto* pr = viz.getPianoRollComponent();
+        auto* inspector = viz.getAudioStemInspector();
+        EXPECT(pr != nullptr && inspector != nullptr);
+
+        // Verify Piano Roll dropdown tags [STEM] and [AUD]
+        const juce::String stemLabel = pr->getTrackSelectorLabelForTrack(stemIdx);
+        const juce::String audLabel = pr->getTrackSelectorLabelForTrack(audIdx);
+        EXPECT(stemLabel.startsWith("[STEM]"));
+        EXPECT(audLabel.startsWith("[AUD]"));
+
+        // Tab 0 (Arrange): select MIDI track -> AudioStemInspector hidden
+        viz.showTab(0);
+        viz.selectTrackForTest(midiIdx);
+        EXPECT(!viz.isAudioStemInspectorVisible());
+
+        // Tab 0 (Arrange): select Neural Stem track -> CompactDock 124 px mounted at bottom
+        viz.selectTrackForTest(stemIdx);
+        EXPECT(viz.isAudioStemInspectorVisible());
+        EXPECT(inspector->getLayoutMode() == UI::AudioStemInspector::LayoutMode::CompactDock);
+        EXPECT(inspector->getPreferredHeight() == UI::AudioStemInspector::kCompactHeight);
+        EXPECT(inspector->getBounds().getHeight() == 124);
+        EXPECT(inspector->getBadgeText().containsIgnoreCase("STEM"));
+        EXPECT(inspector->areControlsLaidOut());
+
+        // Tab 1 (Piano Roll): request Piano Roll on Audio/Stem track -> FullEditor below 30px toolbar
+        viz.requestTrackPianoRollForTest(stemIdx);
+        EXPECT(viz.getCurrentTab() == 1);
+        EXPECT(viz.isAudioStemInspectorVisible());
+        EXPECT(inspector->getLayoutMode() == UI::AudioStemInspector::LayoutMode::FullEditor);
+        EXPECT(pr->isAudioInspectorOverlayMode());
+        EXPECT(pr->getToolbarHeight() == 30);
+        EXPECT(pr->getTrackSelectorBounds().getHeight() > 0);
+        EXPECT(inspector->getBounds().getY() == pr->getBounds().getY() + pr->getToolbarHeight());
+        EXPECT(inspector->getBounds().getHeight() > 300);
+
+        // Click NORM -16 -> commits gainDb in 1 Undo step; undo() restores 0.0 dB
+        ps.getUndoManager().clearUndoHistory();
+        EXPECT(std::abs(inspector->getClipGainValue()) < 0.05f);
+        inspector->clickNormalizeForTest();
+        const float normalizedDb = static_cast<float>(static_cast<double>(
+            ps.findAudioClipNode(clipIdStr).getProperty(Project::IDs::gainDb, 0.0f)));
+        EXPECT(normalizedDb > 17.0f && normalizedDb < 20.0f); // -2 dBFS ceiling - (-21 dBFS peak) = +19.0 dB
+        EXPECT(std::abs(inspector->getClipGainValue() - normalizedDb) < 0.25f);
+
+        ps.undo();
+        const float undoneDb = static_cast<float>(static_cast<double>(
+            ps.findAudioClipNode(clipIdStr).getProperty(Project::IDs::gainDb, 0.0f)));
+        EXPECT(std::abs(undoneDb) < 0.05f);
+        EXPECT(std::abs(inspector->getClipGainValue()) < 0.05f);
+
+        // Switching Tab 1 back to MIDI track restores Piano Roll grid cleanly
+        viz.selectPianoRollTrackForTest(midiIdx);
+        EXPECT(!pr->isAudioInspectorOverlayMode());
+        EXPECT(!viz.isAudioStemInspectorVisible());
+    }
+
+    // 2. AgentSettingsContent Local GPU Stem Server controls: 7-min (420s) default, +10m Extend, Enable & Start Local GPU
+    {
+        AgentSettingsContent settings;
+        settings.setBounds(0, 0, 960, 720);
+        settings.selectProvidersTab();
+
+        // Default idle offload policy MUST be 7 minutes (420 s)
+        EXPECT(settings.getNeuralStemIdleOffloadSeconds() == 420);
+
+        // When backend is disabled and local_install_detected == true, 1-click Enable & Start button is visible
+        settings.setNeuralStemInputsForTesting("disabled", "http://127.0.0.1:8788", "", "ace-step-v1");
+        settings.updateNeuralStemServerStatusJson(
+            R"({"ok":true,"state":"stopped","local_install_detected":true,"backend":"disabled","idle_offload_seconds":420,"vram_mb":0})");
+        EXPECT(settings.isEnableAndStartLocalGpuVisible());
+        EXPECT(settings.getNeuralStemLocalServerStatusText().containsIgnoreCase("Stopped"));
+
+        juce::StringArray capturedMethods;
+        int capturedExtendSec = 0;
+        int capturedIdleSec = -1;
+        settings.onStemRpcDispatch = [&](const juce::String& method,
+                                         const juce::var& envelope,
+                                         AgentSettingsContent::StemRpcResponseCallback cb) {
+            capturedMethods.add(method);
+            auto* envObj = envelope.getDynamicObject();
+            auto* paramsObj = envObj != nullptr ? envObj->getProperty("params").getDynamicObject() : nullptr;
+            if (method == "stems/set_idle_policy" && paramsObj != nullptr)
+            {
+                if (paramsObj->hasProperty("extend_seconds"))
+                    capturedExtendSec = static_cast<int>(paramsObj->getProperty("extend_seconds"));
+                if (paramsObj->hasProperty("idle_offload_seconds"))
+                    capturedIdleSec = static_cast<int>(paramsObj->getProperty("idle_offload_seconds"));
+            }
+            if (cb)
+            {
+                juce::DynamicObject::Ptr res = new juce::DynamicObject();
+                res->setProperty("ok", true);
+                res->setProperty("state", method == "stems/offload_vram" ? "offloaded"
+                                        : (method == "stems/stop_local" ? "stopped" : "ready"));
+                res->setProperty("warm", method != "stems/offload_vram" && method != "stems/stop_local");
+                res->setProperty("available", method != "stems/stop_local");
+                res->setProperty("local_install_detected", true);
+                res->setProperty("idle_offload_seconds", capturedIdleSec >= 0 ? capturedIdleSec : 420);
+                res->setProperty("idle_remaining_seconds", capturedExtendSec > 0 ? 1020 : 420);
+                res->setProperty("vram_mb", method == "stems/offload_vram" ? 0 : 4200);
+                cb(true, juce::var(res.get()), {});
+            }
+        };
+
+        // 1-click Enable & Start Local GPU switches to local_gpu_http and dispatches configure + start_local
+        settings.triggerEnableAndStartLocalGpuForTesting();
+        EXPECT(capturedMethods.contains("stems/configure"));
+        EXPECT(capturedMethods.contains("stems/start_local"));
+
+        // +10m Extend sends extend_seconds == 600 via stems/set_idle_policy
+        settings.triggerExtendStemIdleForTesting(600);
+        EXPECT(capturedMethods.contains("stems/set_idle_policy"));
+        EXPECT(capturedExtendSec == 600);
+
+        // Changing idle offload timeout to 15 min (900 s) sends idle_offload_seconds == 900
+        settings.setStemIdleOffloadSecondsForTesting(900);
+        EXPECT(capturedIdleSec == 900);
+        EXPECT(settings.getNeuralStemIdleOffloadSeconds() == 900);
+
+        // Offload VRAM & Stop GPU controls dispatch exact RPCs
+        settings.triggerOffloadStemVramForTesting();
+        EXPECT(capturedMethods.contains("stems/offload_vram"));
+        settings.triggerStopLocalStemServerForTesting();
+        EXPECT(capturedMethods.contains("stems/stop_local"));
+    }
+
+    tmpDir.deleteRecursively();
+}
+
+void testSlice16bTrackDeviceStripLayoutAndBidirectionalFxSync()
+{
+    std::cout << "[TEST] Slice 16B G16-4: TrackDeviceStrip Responsive Sweep (880..2100px), Tooltips, Auto-Collapse & Bidirectional FX Sync..." << std::endl;
+
+    // 1. Standalone responsive layout sweep across {880, 1040, 1500, 2100}
+    {
+        UI::TrackDeviceStrip strip;
+        strip.setTargetInfo("track_0", "Lead Synth", "SYNTH", juce::Colour(0xFFFFB74D));
+        strip.insertFxForTest("eq");
+        strip.insertFxForTest("clipper");
+        strip.insertFxForTest("transient");
+        strip.selectFxSlotForTest(1); // Expanded clipper card (210x90)
+
+        EXPECT(strip.getInlineFxSlotCount() == 3);
+        EXPECT(strip.getSelectedFxSlotIndex() == 1);
+        EXPECT(strip.getPreferredHeight() == UI::TrackDeviceStrip::kStandardHeight);
+        EXPECT(strip.getPreferredHeight() == 124);
+
+        for (int w : { 880, 1040, 1500, 2100 })
+        {
+            strip.setCollapsed(false);
+            EXPECT(strip.getPreferredHeight() == 124);
+            strip.setBounds(0, 0, w, strip.getPreferredHeight());
+            EXPECT(strip.hasZeroOverlappingChildren());
+            EXPECT(strip.allControlsHaveTooltips());
+
+            strip.setCollapsed(true);
+            EXPECT(strip.getPreferredHeight() == 28);
+            strip.setBounds(0, 0, w, strip.getPreferredHeight());
+            EXPECT(strip.hasZeroOverlappingChildren());
+            EXPECT(strip.allControlsHaveTooltips());
+        }
+    }
+
+    // 2. End-to-end VisualizationPanel <-> ProjectState <-> FXChainPanel bidirectional sync + drawer auto-collapse
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+        auto midiTrack = ps.addMidiTrack("Lead Synth", "analog:studio_keys");
+        auto stemTrack = ps.addAudioTrack("Neural Strings", 0, true);
+        auto audioTrack = ps.addAudioTrack("Guitar Mic", 0, false);
+        const int midiIdx = static_cast<int>(midiTrack.getProperty(Project::IDs::index, 0));
+        const int stemIdx = static_cast<int>(stemTrack.getProperty(Project::IDs::index, 1));
+        const int audioIdx = static_cast<int>(audioTrack.getProperty(Project::IDs::index, 2));
+        EXPECT(midiIdx == 0 && stemIdx == 1 && audioIdx == 2);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 44100.0);
+        engine.getAudioTrackEngine().addTrack("Neural Strings", ps.getAudioTrackId(stemIdx));
+        engine.getAudioTrackEngine().addTrack("Guitar Mic", ps.getAudioTrackId(audioIdx));
+
+        VisualizationPanel viz(appState, engine);
+        FXChainPanel fxPanel;
+        fxPanel.setProjectState(&ps);
+        viz.setBounds(0, 0, 1280, 720);
+        viz.showTab(0);
+        viz.selectTrackForTest(midiIdx);
+
+        int deviceStripCbCount = 0;
+        viz.onDeviceStripFxChainChanged = [&](const juce::String& busKey, const FXChainData& chain) {
+            ++deviceStripCbCount;
+            fxPanel.setChainForBus(busKey, chain, false);
+        };
+
+        auto* strip = viz.getTrackDeviceStrip();
+        EXPECT(strip != nullptr);
+        EXPECT(viz.isTrackDeviceStripVisible());
+        EXPECT(strip->getPreferredHeight() == 124);
+        EXPECT(strip->hasZeroOverlappingChildren());
+        EXPECT(strip->allControlsHaveTooltips());
+
+        // Contextual '+' insert of "clipper" syncs TrackDeviceStrip -> ProjectState -> FXChainPanel -> AudioEngine
+        strip->insertFxForTest("clipper");
+        EXPECT(deviceStripCbCount == 1);
+        EXPECT(strip->getInlineFxSlotCount() == 1);
+
+        const juce::String persistedJson = ps.getFXChainForBus("track_0");
+        EXPECT(persistedJson.containsIgnoreCase("clipper"));
+
+        const auto panelChain = fxPanel.getChainForBus("track_0");
+        EXPECT(panelChain.size() == 1);
+        EXPECT(panelChain[0].type == "clipper");
+
+        // Reverse direction: FXChainPanel adds "transient" -> ProjectState ValueTree updates TrackDeviceStrip silently
+        fxPanel.addUnitToTarget("track_0", FXChainPanel::makeDefaultUnitForType("transient"), true);
+        EXPECT(strip->getInlineFxSlotCount() == 2);
+        EXPECT(deviceStripCbCount == 1); // Zero feedback loop!
+
+        // External FX drawer open -> auto-collapses TrackDeviceStrip to 28 px; close restores 124 px
+        EXPECT(!strip->isCollapsed());
+        viz.setExternalFxDrawerOpen(true);
+        EXPECT(strip->isCollapsed());
+        EXPECT(strip->getPreferredHeight() == 28);
+        viz.setExternalFxDrawerOpen(false);
+        EXPECT(!strip->isCollapsed());
+        EXPECT(strip->getPreferredHeight() == 124);
+
+        // Tab 1 FullEditor overlay for Audio/Stem hides TrackDeviceStrip; switching back to MIDI shows it
+        viz.requestTrackPianoRollForTest(stemIdx);
+        EXPECT(viz.getCurrentTab() == 1);
+        EXPECT(!viz.isTrackDeviceStripVisible());
+        viz.selectPianoRollTrackForTest(midiIdx);
+        EXPECT(viz.isTrackDeviceStripVisible());
+    }
+
+    std::cout << "[PASS] Slice 16B G16-4 TrackDeviceStrip layout & bidirectional FX sync gate passed!" << std::endl;
+}
+
+void testSlice16cUnifiedSynthConfiguratorAndDeepUiGate()
+{
+    std::cout << "[TEST] Slice 16C G16-5 UI: Unified Basic/Studio Switcher, DEEP Multi-Engine Layout & 1-Undo Gesture Gate..." << std::endl;
+
+    AppState appState;
+    auto& ps = appState.getProjectState();
+    ps.newProject();
+    ps.getMixerNode().removeAllChildren(nullptr);
+    auto track0 = ps.addMidiTrack("Lead Track", "default_sine");
+    track0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, 44100.0);
+    EXPECT(engine.loadTrackInstrument(0, "default_sine"));
+
+    VisualizationPanel viz(appState, engine);
+    viz.setBounds(0, 0, 1280, 720);
+    viz.showTab(0);
+    viz.selectTrackForTest(0);
+
+    auto* inspector = viz.getSynthInspectorForTest();
+    EXPECT(inspector != nullptr);
+    if (inspector == nullptr)
+        return;
+
+    // 1. Default_sine track binds to ApolloSynthInspector Basic mode; legacy defaultSynthGroup stays hidden
+    EXPECT(inspector->isVisible());
+    EXPECT(!viz.isDefaultSynthGroupVisible());
+    EXPECT(inspector->isBasicMode());
+    EXPECT(inspector->getEngineBadgeText() == "Basic");
+    EXPECT(inspector->getPreferredHeight() == UI::ApolloSynthInspector::kExpandedHeight);
+    EXPECT(inspector->getPreferredHeight() == 110);
+    EXPECT(inspector->hasZeroOverlappingDeepControls());
+
+    // 2. Click [Drums] pill -> switches to "studio:gm_808_drum_kit" ("Drums"), click [Basic] -> restores "default_sine"
+    inspector->clickEnginePillForTest("Drums");
+    EXPECT(!inspector->isBasicMode());
+    EXPECT(inspector->getEngineBadgeText() == "Drums");
+    EXPECT(ps.findTrackNode(0).getProperty(Project::IDs::instrumentId).toString() == "studio:gm_808_drum_kit");
+    EXPECT(engine.getTrackInstrumentId(0) == "studio:gm_808_drum_kit");
+
+    inspector->clickEnginePillForTest("Basic");
+    EXPECT(inspector->isBasicMode());
+    EXPECT(inspector->getEngineBadgeText() == "Basic");
+    EXPECT(ps.findTrackNode(0).getProperty(Project::IDs::instrumentId).toString() == "default_sine");
+    EXPECT(engine.isTrackUsingDefaultSynth(0));
+
+    // 3. Toggle DEEP view across Analog / FM-Tine / Pluck / Drums / Ensemble:
+    //    default fresh bind keeps getPreferredHeight() == 110, DEEP expands cleanly up to 186 px (<= 30% viz H)
+    //    and hasZeroOverlappingDeepControls() == true on EVERY sub-tab of EVERY engine!
+    struct EngineUiCheck
+    {
+        const char* pillName;
+        const char* expectedBadge;
+        const char* expectedPresetId;
+        int subTabCount;
+    };
+    const EngineUiCheck checks[] = {
+        { "Analog",   "Analog",   "analog:classic_saw_lead",     4 },
+        { "FM-Tine",  "FM-Tine",  "studio:rhodes_mk1",           2 },
+        { "Pluck",    "Pluck",    "studio:acoustic_guitar",      1 },
+        { "Drums",    "Drums",    "studio:gm_808_drum_kit",      6 },
+        { "Ensemble", "Ensemble", "studio:warm_string_ensemble", 2 }
+    };
+
+    for (const auto& ec : checks)
+    {
+        inspector->setDeepViewActiveForTest(false);
+        inspector->clickEnginePillForTest(ec.pillName);
+        EXPECT(inspector->getEngineBadgeText() == ec.expectedBadge);
+        EXPECT(ps.findTrackNode(0).getProperty(Project::IDs::instrumentId).toString() == ec.expectedPresetId);
+        EXPECT(!inspector->isDeepViewActive());
+        EXPECT(inspector->getPreferredHeight() == 110);
+
+        inspector->setDeepViewActiveForTest(true);
+        EXPECT(inspector->isDeepViewActive());
+        EXPECT(inspector->getPreferredHeight() == UI::ApolloSynthInspector::kDeepExpandedHeight);
+        EXPECT(inspector->getPreferredHeight() == 186);
+        EXPECT(inspector->getBounds().getHeight() <= 186);
+        EXPECT(inspector->getBounds().getHeight() <= (viz.getHeight() * 30 / 100));
+
+        for (int tab = 0; tab < ec.subTabCount; ++tab)
+        {
+            inspector->setActiveDeepSubTabForTest(tab);
+            EXPECT(inspector->getActiveDeepSubTabIndex() == tab);
+            EXPECT(inspector->hasZeroOverlappingDeepControls());
+        }
+    }
+
+    // 4. 10 live drags + 1 commit = exactly 1 Undo step (both AudioEngine & ProjectState + Inspector stay synced)
+    inspector->clickEnginePillForTest("Analog");
+    inspector->setDeepViewActiveForTest(true);
+    ps.getUndoManager().clearUndoHistory();
+    EXPECT(!ps.getUndoManager().canUndo());
+
+    for (int i = 0; i < 10; ++i)
+    {
+        const float liveCutoff = 500.0f + 90.0f * static_cast<float>(i);
+        inspector->setDeepParamForTest("filterCutoffHz", liveCutoff, false);
+        EXPECT(!ps.getUndoManager().canUndo());
+        EXPECT(std::abs(engine.getTrackSynthDeepParam(0, mmg::SynthDeepParamId::FilterCutoffHz) - liveCutoff) <= 1.0f);
+    }
+
+    inspector->setDeepParamForTest("filterCutoffHz", 1420.0f, true);
+    EXPECT(ps.getUndoManager().canUndo());
+    EXPECT(ps.getTrackSynthDeepParamsJson(0).containsIgnoreCase("filterCutoffHz"));
+    EXPECT(std::abs(engine.getTrackSynthDeepParam(0, mmg::SynthDeepParamId::FilterCutoffHz) - 1420.0f) <= 1.0f);
+
+    // Single Undo step restores baseline cleanly in ProjectState, AudioEngine, and Inspector
+    ps.undo();
+    EXPECT(!ps.getUndoManager().canUndo());
+    EXPECT(ps.getTrackSynthDeepParamsJson(0).isEmpty());
+    EXPECT(engine.exportTrackSynthDeepParamsJson(0).isEmpty());
+
+    std::cout << "[PASS] Slice 16C G16-5 UI Unified Synth Configurator & Deep View gate passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -7416,6 +7846,11 @@ int main()
     testSlice14StudioWorkspaceAndOpenAudioImport();
     resetStore();
     testSlice15RhythmBedUiPayloadAndWorkspaceContracts();
+    resetStore();
+    testSlice16aStemInspectorPianoRollAndGpuSettingsGates();
+    resetStore();
+    testSlice16bTrackDeviceStripLayoutAndBidirectionalFxSync();
+    testSlice16cUnifiedSynthConfiguratorAndDeepUiGate();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();
