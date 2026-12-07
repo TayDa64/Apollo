@@ -203,6 +203,24 @@ public:
     void setTrackMute(int trackId, bool muted);
     void setTrackSolo(int trackId, bool soloed);
     void setTrackArmed(int trackId, bool armed);
+
+    struct TrackMuteSoloSnapshot
+    {
+        int trackId = 0;
+        juce::String name;
+        bool muted = false;
+        bool soloed = false;
+        bool hasClipsInWindow = false;
+    };
+
+    /** Thread-safe snapshot of all Audio Tracks' mute/solo state and whether each track
+        has at least one unmuted playable clip overlapping [windowStartBeats, windowEndBeats). */
+    std::vector<TrackMuteSoloSnapshot> snapshotTrackMuteSoloForWindow(double windowStartBeats,
+                                                                      double windowEndBeats,
+                                                                      double effectiveBpm = 0.0) const;
+
+    /** Restore per-track muted/soloed flags from a prior snapshot. */
+    void restoreTrackMuteSolo(const std::vector<TrackMuteSoloSnapshot>& snap);
     void setTrackInputTrimDb(int trackId, float trimDb);
     void setTrackPhaseInvert(int trackId, bool inverted);
     void setTrackHpfMode(int trackId, AudioHpfMode mode);

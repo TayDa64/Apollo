@@ -11,9 +11,11 @@
 
 #include "AudioEngine.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <initializer_list>
 
 #if JUCE_WINDOWS
   #ifndef NOMINMAX
@@ -6280,6 +6282,1148 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
     }
 
     DBG("AudioEngine::renderToWavFile - Successfully rendered full mixdown to " << outputFile.getFullPathName());
+    return true;
+}
+
+bool AudioEngine::doesTrackMatchStemRole(const juce::String& trackName,
+                                         const juce::String& instrumentId,
+                                         const juce::String& stemRole)
+{
+    const juce::String role = stemRole.trim().toLowerCase();
+    if (role != "lead"
+        && role != "solo"
+        && role != "vocal_texture"
+        && role != "strings"
+        && role != "pad"
+        && role != "brass"
+        && role != "guitar")
+    {
+        return false;
+    }
+
+    auto appendCamelAndWordTokens = [](const juce::String& text, juce::StringArray& outTokens)
+    {
+        const int len = text.length();
+        juce::String cur;
+        auto flushCur = [&]()
+        {
+            if (cur.isNotEmpty())
+            {
+                outTokens.add(cur.toLowerCase());
+                cur.clear();
+            }
+        };
+
+        for (int i = 0; i < len; ++i)
+        {
+            const juce::juce_wchar c = text[i];
+            const bool isUpper = (c >= 'A' && c <= 'Z');
+            const bool isLower = (c >= 'a' && c <= 'z');
+            const bool isDigit = (c >= '0' && c <= '9');
+
+            if (!isUpper && !isLower && !isDigit)
+            {
+                flushCur();
+                continue;
+            }
+
+            if (cur.isNotEmpty() && isUpper)
+            {
+                const juce::juce_wchar prev = text[i - 1];
+                const bool prevIsLower = (prev >= 'a' && prev <= 'z');
+                const bool prevIsDigit = (prev >= '0' && prev <= '9');
+                const bool prevIsUpper = (prev >= 'A' && prev <= 'Z');
+                const bool nextIsLower = (i + 1 < len) && (text[i + 1] >= 'a' && text[i + 1] <= 'z');
+
+                if (prevIsLower || prevIsDigit || (prevIsUpper && nextIsLower))
+                    flushCur();
+            }
+
+            cur += c;
+        }
+        flushCur();
+    };
+
+    juce::StringArray tokens;
+    appendCamelAndWordTokens(trackName, tokens);
+    appendCamelAndWordTokens(instrumentId, tokens);
+
+    auto hasAnyToken = [&tokens](std::initializer_list<const char*> candidates) -> bool
+    {
+        for (const char* cand : candidates)
+        {
+            if (tokens.contains(cand))
+                return true;
+        }
+        return false;
+    };
+
+    auto hasLdDigitsToken = [&tokens]() -> bool
+    {
+        for (const auto& tok : tokens)
+        {
+            if (tok.length() >= 3 && tok[0] == 'l' && tok[1] == 'd')
+            {
+                bool allDigits = true;
+                for (int i = 2; i < tok.length(); ++i)
+                {
+                    if (tok[i] < '0' || tok[i] > '9')
+                    {
+                        allDigits = false;
+                        break;
+                    }
+                }
+                if (allDigits)
+                    return true;
+            }
+        }
+        return false;
+    };
+
+    const juce::String instLower = instrumentId.trim().toLowerCase();
+    int gmProg = -1;
+    if (instLower.startsWith("gm_program:"))
+    {
+        const juce::String suffix = instLower.fromFirstOccurrenceOf("gm_program:", false, false).trim();
+        if (suffix.isNotEmpty())
+        {
+            bool allDigits = true;
+            for (int i = 0; i < suffix.length(); ++i)
+            {
+                if (suffix[i] < '0' || suffix[i] > '9')
+                {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (allDigits)
+            {
+                const int parsed = suffix.getIntValue();
+                if (parsed >= 0 && parsed <= 127)
+                    gmProg = parsed;
+            }
+        }
+    }
+
+    const juce::String busGroup = classifyTrackBusGroup(-1, trackName, instrumentId);
+
+    // Hard Rhythm-Section Guard 1: NEVER match Drums
+    if (busGroup == "drums"
+        || instLower == "mpc_pads"
+        || instLower == "gm_program:drums"
+        || instLower == "midi:drums"
+        || hasAnyToken({ "drum", "drums", "drumkit", "kit", "kits", "kick", "snare",
+                         "hihat", "hat", "hats", "clap", "perc", "percussion",
+                         "cymbal", "tom", "toms", "kebero", "atamo", "timpani" }))
+    {
+        return false;
+    }
+
+    // Hard Rhythm-Section Guard 2: NEVER match Bass (prevents "Bass Guitar" matching "guitar")
+    if (busGroup == "bass"
+        || (gmProg >= 32 && gmProg <= 39)
+        || instLower == "studio:upright_acoustic_bass"
+        || instLower == "studio:fm_solid_bass"
+        || instLower == "studio:808_sub_glide"
+        || instLower == "analog:moog_sub_bass"
+        || hasAnyToken({ "bass", "basses", "sub", "subbass", "moog", "reese", "808" }))
+    {
+        return false;
+    }
+
+    // Hard Rhythm-Section Guard 3: NEVER match Keys / Chords / Organ / Clav
+    if ((gmProg >= 0 && gmProg <= 23)
+        || hasAnyToken({ "keys", "key", "piano", "epiano", "rhodes", "rhds",
+                         "wurli", "wurlitzer", "clav", "clavinet", "organ",
+                         "hammond", "harpsichord", "celesta", "chords", "chord" }))
+    {
+        return false;
+    }
+
+    // Vocal Guard
+    const bool hasVocals = hasAnyToken({ "vocal", "vocals", "vox", "voice", "voices", "choir",
+                                         "sing", "singer", "singing", "chant", "acapella",
+                                         "adlib", "adlibs" })
+                        && !hasAnyToken({ "talkbox", "vocoder" });
+
+    if (role == "lead")
+    {
+        if (hasVocals)
+            return false;
+
+        return hasAnyToken({ "lead", "leads", "solo", "solos", "whine",
+                             "talkbox", "vocoder", "melody", "washint" })
+            || hasLdDigitsToken()
+            || (gmProg >= 80 && gmProg <= 87)
+            || instLower == "studio:airy_flute_washint";
+    }
+
+    if (role == "solo")
+    {
+        if (hasVocals)
+            return false;
+
+        return hasAnyToken({ "solo", "solos", "lead", "leads", "whine",
+                             "talkbox", "vocoder", "melody" })
+            || hasLdDigitsToken()
+            || (gmProg >= 80 && gmProg <= 87);
+    }
+
+    if (role == "vocal_texture")
+    {
+        return hasVocals
+            || hasAnyToken({ "aahs", "oohs" })
+            || (gmProg >= 52 && gmProg <= 54)
+            || instLower == "studio:vocal_choir_pad";
+    }
+
+    if (role == "strings")
+    {
+        if (hasVocals || hasAnyToken({ "pad", "pads", "guitar", "gtr" }))
+            return false;
+
+        return hasAnyToken({ "string", "strings", "str", "violin", "viola", "cello",
+                             "contrabass", "fiddle", "masenqo", "masinko", "orchestra",
+                             "orchestral", "pizzicato", "pizz", "harp" })
+            || (gmProg >= 40 && gmProg <= 46)
+            || (gmProg >= 48 && gmProg <= 51)
+            || gmProg == 110;
+    }
+
+    if (role == "pad")
+    {
+        const bool isVocalTexture = hasAnyToken({ "vocal_texture" })
+            || (hasAnyToken({ "vocal", "vocals" }) && hasAnyToken({ "texture" }));
+        if (isVocalTexture)
+            return false;
+        if (hasVocals && !hasAnyToken({ "pad", "pads" }))
+            return false;
+
+        return hasAnyToken({ "pad", "pads", "warm_pad", "polysynth",
+                             "atmos", "atmosphere", "ambient", "drone", "swell" })
+            || (gmProg >= 88 && gmProg <= 95);
+    }
+
+    if (role == "brass")
+    {
+        if (hasVocals)
+            return false;
+
+        return hasAnyToken({ "brass", "brs", "horn", "horns", "trumpet", "trp",
+                             "trombone", "tuba", "flugel", "flugelhorn",
+                             "sax", "saxophone", "brass_stabs" })
+            || (gmProg >= 56 && gmProg <= 67);
+    }
+
+    if (role == "guitar")
+    {
+        if (hasVocals)
+            return false;
+
+        return hasAnyToken({ "guitar", "guitars", "gtr", "strat", "tele", "lespaul",
+                             "nylon", "ukulele", "banjo", "mandolin",
+                             "sitar", "oud", "krar", "lyre" })
+            || instLower == "studio:acoustic_guitar"
+            || instLower == "studio:ethiopian_krar"
+            || (gmProg >= 24 && gmProg <= 31);
+    }
+
+    return false;
+}
+
+bool AudioEngine::renderConditioningBedWav(const juce::File& outputFile,
+                                           int startBar,
+                                           int durationBars,
+                                           const juce::String& excludeStemRole,
+                                           ConditioningBedResult* outResult,
+                                           double sampleRate,
+                                           int bitDepth,
+                                           double bpmOverride)
+{
+    ConditioningBedResult result;
+    struct ResultPublisher
+    {
+        ConditioningBedResult* out;
+        ConditioningBedResult& res;
+        ~ResultPublisher()
+        {
+            if (out != nullptr)
+                *out = res;
+        }
+    } publisher { outResult, result };
+
+    if (outputFile == juce::File())
+    {
+        DBG("AudioEngine::renderConditioningBedWav - Empty output file path");
+        return false;
+    }
+
+    if (audioRecordingActive.load())
+    {
+        DBG("AudioEngine::renderConditioningBedWav - Cannot bounce while audio recording is active");
+        return false;
+    }
+
+    const juce::ScopedLock renderLock(offlineRenderLock);
+
+    // Pause live audio device callbacks safely while we run deterministic offline DSP
+    offlineRendering.store(true, std::memory_order_release);
+    const juce::int64 waitStartMs = juce::Time::getMillisecondCounter();
+    while (activeAudioCallbacks.load(std::memory_order_acquire) > 0
+           && (juce::Time::getMillisecondCounter() - waitStartMs) < 500)
+    {
+        std::this_thread::yield();
+    }
+
+    struct MidiTrackSavedState
+    {
+        size_t index = 0;
+        juce::String name;
+        juce::String instrumentId;
+        bool muted = false;
+        bool soloed = false;
+        int sf2Preset = -1;
+    };
+
+    const TransportState savedTransportState = transportState.load();
+    const double savedSampleRate = currentSampleRate;
+    const int savedBufferSize = currentBufferSize;
+    const bool savedUsingFreeClock = usingFreeRunningClock.load();
+    const double savedFreeRunningPos = freeRunningPositionSeconds.load();
+    const bool savedMidiPlaying = midiPlayer.isPlaying();
+    const double savedMidiPosition = midiPlayer.getPosition();
+    const bool savedMidiExtendBeyondEnd = midiPlayer.isExtendBeyondEnd();
+    const double savedRateRatio = playbackRateRatio.load();
+    const double savedNativeBpm = nativeAudioBpm.load();
+
+    std::vector<MidiTrackSavedState> savedMidiTrackStates;
+    {
+        const juce::ScopedLock sl(tracksLock);
+        savedMidiTrackStates.reserve(tracks.size());
+        for (size_t i = 0; i < tracks.size(); ++i)
+        {
+            if (tracks[i])
+            {
+                MidiTrackSavedState st;
+                st.index = i;
+                st.name = tracks[i]->getName();
+                st.instrumentId = tracks[i]->getInstrumentId();
+                st.muted = tracks[i]->isMuted();
+                st.soloed = tracks[i]->isSoloed();
+                st.sf2Preset = tracks[i]->getActiveSf2Preset();
+                savedMidiTrackStates.push_back(std::move(st));
+            }
+        }
+    }
+
+    const double renderSr = (sampleRate > 0.0)
+        ? sampleRate
+        : (savedSampleRate > 0.0 ? savedSampleRate : 44100.0);
+    const int clampedBits = (bitDepth == 16 || bitDepth == 24 || bitDepth == 32) ? bitDepth : 16;
+    const double safeRatio = juce::jlimit(0.25, 4.0, savedRateRatio > 0.0 ? savedRateRatio : 1.0);
+    const double safeBpm = juce::jlimit(
+        20.0, 320.0,
+        savedNativeBpm > 0.0 ? savedNativeBpm : (midiPlayer.getBPM() > 0.0 ? midiPlayer.getBPM() : 120.0));
+    const double effectiveBpm = (bpmOverride > 0.0)
+        ? juce::jlimit(20.0, 320.0, bpmOverride)
+        : (safeBpm * safeRatio);
+
+    const int rawBeatsPerBar = midiPlayer.hasMidiLoaded()
+        ? midiPlayer.getTimeSignatureNumerator()
+        : audioTrackEngine.getTimeSignatureNumerator();
+    const int beatsPerBar = (rawBeatsPerBar > 0 && rawBeatsPerBar <= 16) ? rawBeatsPerBar : 4;
+
+    const int safeStartBar = juce::jmax(1, startBar);
+    const int safeDurationBars = juce::jmax(1, durationBars);
+    const double windowStartBeats = static_cast<double>(safeStartBar - 1) * static_cast<double>(beatsPerBar);
+    const double windowBeats = static_cast<double>(safeDurationBars) * static_cast<double>(beatsPerBar);
+    const double windowEndBeats = windowStartBeats + windowBeats;
+
+    const auto savedAudioTracks = audioTrackEngine.snapshotTrackMuteSoloForWindow(
+        windowStartBeats, windowEndBeats, effectiveBpm);
+
+    struct BedBounceStateRestorer
+    {
+        AudioEngine& engine;
+        TransportState transportState;
+        double sampleRate;
+        int bufferSize;
+        bool usingFreeClock;
+        double freeRunningPos;
+        bool midiPlaying;
+        double midiPosition;
+        bool midiExtendBeyondEnd;
+        double rateRatio;
+        const std::vector<MidiTrackSavedState>& midiTrackStates;
+        const std::vector<AudioTrackEngine::TrackMuteSoloSnapshot>& audioTrackStates;
+        bool needsTrackMuteRestore = false;
+        bool needsDspRestore = false;
+
+        ~BedBounceStateRestorer()
+        {
+            if (needsTrackMuteRestore)
+            {
+                {
+                    const juce::ScopedLock sl(engine.tracksLock);
+                    for (const auto& st : midiTrackStates)
+                    {
+                        if (st.index < engine.tracks.size() && engine.tracks[st.index])
+                        {
+                            engine.tracks[st.index]->setMute(st.muted);
+                            engine.tracks[st.index]->setSolo(st.soloed);
+                        }
+                    }
+                }
+                engine.audioTrackEngine.restoreTrackMuteSolo(audioTrackStates);
+            }
+
+            if (needsDspRestore)
+            {
+                engine.allTracksNotesOff(false);
+                engine.mpcPadSampler.allNotesOff();
+                engine.audioTrackEngine.resetAllTrackDspStates();
+                engine.audioTrackEngine.resetClickPhase();
+                engine.tonalBalanceEQ.reset();
+                engine.masterLimiter.reset();
+                engine.liveMixRoomReverb.reset();
+                engine.liveMixRoomReverbDirty = false;
+                engine.resetAllLiveFxDspStates();
+
+                {
+                    const juce::ScopedLock sl(engine.tracksLock);
+                    for (const auto& st : midiTrackStates)
+                    {
+                        if (st.index < engine.tracks.size() && engine.tracks[st.index])
+                        {
+                            if (st.sf2Preset >= 0)
+                                engine.tracks[st.index]->setActiveSf2Preset(st.sf2Preset);
+                        }
+                    }
+                    for (auto& track : engine.tracks)
+                    {
+                        if (track)
+                            track->setHostedPluginNonRealtime(false);
+                    }
+                }
+
+                if (sampleRate > 0.0 && bufferSize > 0)
+                {
+                    engine.midiPlayer.prepareToPlay(sampleRate, bufferSize);
+                    {
+                        const juce::ScopedLock sl(engine.tracksLock);
+                        for (auto& track : engine.tracks)
+                        {
+                            if (track)
+                                track->prepareToPlay(sampleRate, bufferSize);
+                        }
+                    }
+                    engine.mpcPadSampler.prepareToPlay(sampleRate, bufferSize);
+                    engine.audioTrackEngine.prepareToPlay(sampleRate, bufferSize);
+                    engine.tonalBalanceEQ.prepare(sampleRate, bufferSize);
+                    engine.masterLimiter.prepare(sampleRate, juce::jmax(2048, bufferSize * 2));
+                    engine.liveMixRoomReverb.setSampleRate(sampleRate);
+                    engine.liveMixRoomReverb.setParameters(AudioEngine::getLiveMixRoomReverbParams());
+                    engine.liveMixRoomReverb.reset();
+                }
+                else
+                {
+                    const juce::ScopedLock sl(engine.tracksLock);
+                    for (auto& track : engine.tracks)
+                    {
+                        if (track && track->isUsingHostedPlugin())
+                            track->prepareToPlay(44100.0, 512);
+                    }
+                }
+
+                engine.midiPlayer.setExtendBeyondEnd(midiExtendBeyondEnd);
+                engine.midiPlayer.setTempoMultiplier(rateRatio);
+                engine.midiPlayer.setPosition(midiPosition);
+                engine.midiPlayer.setPlaying(midiPlaying);
+                engine.usingFreeRunningClock.store(usingFreeClock);
+                engine.freeRunningPositionSeconds.store(freeRunningPos);
+                engine.transportState.store(transportState);
+            }
+
+            engine.offlineRendering.store(false, std::memory_order_release);
+        }
+    } restorer {
+        *this,
+        savedTransportState,
+        savedSampleRate,
+        savedBufferSize,
+        savedUsingFreeClock,
+        savedFreeRunningPos,
+        savedMidiPlaying,
+        savedMidiPosition,
+        savedMidiExtendBeyondEnd,
+        savedRateRatio,
+        savedMidiTrackStates,
+        savedAudioTracks,
+        false,
+        false
+    };
+
+    const double wallStartSec = windowStartBeats * (60.0 / effectiveBpm);
+    const double wallDurationSec = windowBeats * (60.0 / effectiveBpm);
+    const int64_t exactFrames = std::llround(wallDurationSec * renderSr);
+    if (exactFrames <= 0 || exactFrames > static_cast<int64_t>(renderSr * 3600.0))
+    {
+        DBG("AudioEngine::renderConditioningBedWav - Invalid window frame count");
+        return false;
+    }
+
+    // Master WAV override rule: prefer Live MIDI when MIDI is loaded (without ever mutating preferLiveTracksMix)
+    const bool useMidi = midiPlayer.hasMidiLoaded();
+    const bool useMasterWav = !useMidi && audioFileLoaded.load();
+    const bool hasClips = audioTrackEngine.hasAnyClips();
+
+    if (!useMasterWav && !useMidi && !hasClips)
+    {
+        DBG("AudioEngine::renderConditioningBedWav - No playable content (Master WAV, MIDI, or Audio Clips)");
+        return false;
+    }
+
+    if (useMidi && !isPreferLiveTracksMix())
+        result.usedLiveTracksOverride = true;
+    if (useMasterWav)
+        result.usedMasterWavFallback = true;
+
+    // Ensure GM SoundFont presets finish loading if they were preloading in background
+    if (useMidi && (defaultGmSf2Loading.load() || pendingGmPresetApplication.load()))
+        applyDefaultGmPresetsForLoadedMidi(true, true);
+
+    // Re-capture instrument IDs in case GM preset application updated any track
+    if (useMidi)
+    {
+        const juce::ScopedLock sl(tracksLock);
+        for (auto& st : savedMidiTrackStates)
+        {
+            if (st.index < tracks.size() && tracks[st.index])
+            {
+                st.name = tracks[st.index]->getName();
+                st.instrumentId = tracks[st.index]->getInstrumentId();
+            }
+        }
+    }
+
+    const double midiBpm = (midiPlayer.getBPM() > 0.0) ? midiPlayer.getBPM() : safeBpm;
+    const double midiTempoMult = effectiveBpm / midiBpm;
+    const double audioRatio = effectiveBpm / safeBpm;
+    const double midiWindowStartSec = windowStartBeats * (60.0 / midiBpm);
+    const double midiWindowEndSec = windowEndBeats * (60.0 / midiBpm);
+
+    // Role-exclusion + Active-Content Single-Track Safety Guard
+    const juce::String trimmedRole = excludeStemRole.trim();
+    if (trimmedRole.isNotEmpty())
+    {
+        const uint16_t activeMidiMask = useMidi
+            ? midiPlayer.getActiveNoteChannelMask(midiWindowStartSec, midiWindowEndSec)
+            : 0;
+
+        int totalActiveContentTracks = useMasterWav ? 1 : 0;
+        int matchedActiveContentTracks = 0;
+
+        std::vector<size_t> matchedMidiIndices;
+        std::vector<size_t> matchedAudioIndices;
+
+        if (useMidi)
+        {
+            for (const auto& st : savedMidiTrackStates)
+            {
+                if (st.muted)
+                    continue;
+
+                const bool hasNotes = (st.index < 16)
+                    && ((activeMidiMask & static_cast<uint16_t>(1u << st.index)) != 0);
+                const bool matches = doesTrackMatchStemRole(st.name, st.instrumentId, trimmedRole);
+
+                if (hasNotes)
+                {
+                    ++totalActiveContentTracks;
+                    if (matches)
+                        ++matchedActiveContentTracks;
+                }
+
+                if (matches)
+                    matchedMidiIndices.push_back(st.index);
+            }
+        }
+
+        for (size_t i = 0; i < savedAudioTracks.size(); ++i)
+        {
+            const auto& at = savedAudioTracks[i];
+            if (at.muted)
+                continue;
+
+            const bool matches = doesTrackMatchStemRole(at.name, {}, trimmedRole);
+            if (at.hasClipsInWindow)
+            {
+                ++totalActiveContentTracks;
+                if (matches)
+                    ++matchedActiveContentTracks;
+            }
+
+            if (matches)
+                matchedAudioIndices.push_back(i);
+        }
+
+        if (totalActiveContentTracks > 0 && matchedActiveContentTracks >= totalActiveContentTracks)
+        {
+            // Single-track / all-tracks-matched safety guard: NEVER produce dead silence
+            result.allTracksMatchedGuard = true;
+            result.fellBackToFullMix = true;
+        }
+        else if (matchedMidiIndices.empty() && matchedAudioIndices.empty())
+        {
+            result.fellBackToFullMix = true;
+        }
+        else
+        {
+            restorer.needsTrackMuteRestore = true;
+            {
+                const juce::ScopedLock sl(tracksLock);
+                for (size_t idx : matchedMidiIndices)
+                {
+                    if (idx < tracks.size() && tracks[idx])
+                    {
+                        tracks[idx]->setMute(true);
+                        if (tracks[idx]->isSoloed())
+                            tracks[idx]->setSolo(false);
+                        ++result.matchedMidiTrackCount;
+                        result.mutedTrackNames.add(tracks[idx]->getName());
+                    }
+                }
+            }
+
+            for (size_t aIdx : matchedAudioIndices)
+            {
+                const auto& at = savedAudioTracks[aIdx];
+                audioTrackEngine.setTrackMute(at.trackId, true);
+                if (at.soloed)
+                    audioTrackEngine.setTrackSolo(at.trackId, false);
+                ++result.matchedAudioTrackCount;
+                result.mutedTrackNames.add(at.name);
+            }
+        }
+    }
+
+    // Prepare dedicated offline Master WAV reader (only when Master-WAV-only fallback is active)
+    constexpr int kBlockSize = 512;
+    std::unique_ptr<juce::AudioFormatReader> directWavReader;
+    int64_t directWavStartSample = 0;
+    int64_t directWavLengthSamples = 0;
+    std::unique_ptr<juce::AudioFormatReaderSource> offlineWavSource;
+    std::unique_ptr<juce::ResamplingAudioSource> offlineWavResampler;
+    double offlineWavWallDurationSec = 0.0;
+
+    if (useMasterWav)
+    {
+        const juce::File wavFile = getLoadedAudioFile();
+        if (wavFile.existsAsFile())
+        {
+            std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(wavFile));
+            if (reader != nullptr && reader->lengthInSamples > 0 && reader->sampleRate > 0.0)
+            {
+                const double srcSr = reader->sampleRate;
+                const int64_t srcLenSamples = reader->lengthInSamples;
+                const double srcLenSec = static_cast<double>(srcLenSamples) / srcSr;
+                const double resampleRatio = (srcSr / renderSr) * audioRatio;
+                offlineWavWallDurationSec = srcLenSec / audioRatio;
+
+                if (std::abs(resampleRatio - 1.0) < 1e-9)
+                {
+                    // Direct bit-exact slice path (avoids ResamplingAudioSource's 2-sample Lagrange delay)
+                    directWavStartSample = std::llround(wallStartSec * srcSr);
+                    directWavLengthSamples = srcLenSamples;
+                    directWavReader = std::move(reader);
+                }
+                else
+                {
+                    const int64_t srcStartSample = juce::jlimit<int64_t>(
+                        0, srcLenSamples, std::llround(wallStartSec * audioRatio * srcSr));
+                    offlineWavSource = std::make_unique<juce::AudioFormatReaderSource>(reader.release(), true);
+                    offlineWavSource->setLooping(false);
+                    offlineWavSource->setNextReadPosition(srcStartSample);
+                    offlineWavResampler = std::make_unique<juce::ResamplingAudioSource>(offlineWavSource.get(), false, 2);
+                    offlineWavResampler->setResamplingRatio(resampleRatio);
+                    offlineWavResampler->prepareToPlay(kBlockSize, renderSr);
+                }
+            }
+        }
+
+        if (directWavReader == nullptr && offlineWavResampler == nullptr && !hasClips)
+        {
+            DBG("AudioEngine::renderConditioningBedWav - Backing Master WAV missing/unreadable and no Audio Clips");
+            return false;
+        }
+    }
+
+    // Clone active Live Mix FX chains at (renderSr, kBlockSize) for offline parity
+    auto cloneChainForOffline = [renderSr, kBlockSize](const AudioTrackEngine::TrackFxChainPtr& src) -> AudioTrackEngine::TrackFxChainPtr
+    {
+        if (!src || !src->hasActiveFx() || src->sourceJson.isEmpty())
+            return nullptr;
+        return AudioTrackEngine::buildPreparedFxChain(juce::JSON::parse(src->sourceJson), renderSr, kBlockSize);
+    };
+
+    AudioTrackEngine::TrackFxChainPtr offlineMasterFx = cloneChainForOffline(getBusFxChainSnapshot(kLiveFxBusMaster));
+    AudioTrackEngine::TrackFxChainPtr offlineDrumsFx;
+    AudioTrackEngine::TrackFxChainPtr offlineBassFx;
+    AudioTrackEngine::TrackFxChainPtr offlineMelodicFx;
+    std::vector<AudioTrackEngine::TrackFxChainPtr> offlineTrackFx;
+
+    if (!useMasterWav)
+    {
+        offlineDrumsFx   = cloneChainForOffline(getBusFxChainSnapshot(kLiveFxBusDrums));
+        offlineBassFx    = cloneChainForOffline(getBusFxChainSnapshot(kLiveFxBusBass));
+        offlineMelodicFx = cloneChainForOffline(getBusFxChainSnapshot(kLiveFxBusMelodic));
+
+        std::vector<juce::String> trackFxJsons;
+        {
+            const juce::ScopedLock sl(tracksLock);
+            trackFxJsons.resize(tracks.size());
+            for (size_t i = 0; i < tracks.size(); ++i)
+            {
+                if (tracks[i])
+                {
+                    if (auto tfx = tracks[i]->getFxChainSnapshot())
+                    {
+                        if (tfx->hasActiveFx() && tfx->sourceJson.isNotEmpty())
+                            trackFxJsons[i] = tfx->sourceJson;
+                    }
+                }
+            }
+        }
+
+        offlineTrackFx.resize(trackFxJsons.size());
+        for (size_t i = 0; i < trackFxJsons.size(); ++i)
+        {
+            if (trackFxJsons[i].isNotEmpty())
+            {
+                offlineTrackFx[i] = AudioTrackEngine::buildPreparedFxChain(
+                    juce::JSON::parse(trackFxJsons[i]), renderSr, kBlockSize);
+            }
+        }
+    }
+
+    const bool offlineDrumsFxActive   = (offlineDrumsFx != nullptr && offlineDrumsFx->hasActiveFx());
+    const bool offlineBassFxActive    = (offlineBassFx != nullptr && offlineBassFx->hasActiveFx());
+    const bool offlineMelodicFxActive = (offlineMelodicFx != nullptr && offlineMelodicFx->hasActiveFx());
+    const bool offlineAnyBusFxActive  = offlineDrumsFxActive || offlineBassFxActive || offlineMelodicFxActive;
+    const bool offlineUserReverbActive = (offlineMasterFx != nullptr && offlineMasterFx->hasActiveReverb())
+                                      || (offlineDrumsFx != nullptr && offlineDrumsFx->hasActiveReverb())
+                                      || (offlineBassFx != nullptr && offlineBassFx->hasActiveReverb())
+                                      || (offlineMelodicFx != nullptr && offlineMelodicFx->hasActiveReverb());
+
+    // Prepare DSP cleanly for offline render at renderSr
+    restorer.needsDspRestore = true;
+
+    allTracksNotesOff(false);
+    mpcPadSampler.allNotesOff();
+    audioTrackEngine.resetAllTrackDspStates();
+    tonalBalanceEQ.reset();
+
+    midiPlayer.prepareToPlay(renderSr, kBlockSize);
+    {
+        const juce::ScopedLock sl(tracksLock);
+        for (auto& track : tracks)
+        {
+            if (track)
+            {
+                track->setHostedPluginNonRealtime(true);
+                track->prepareToPlay(renderSr, kBlockSize);
+            }
+        }
+    }
+    mpcPadSampler.prepareToPlay(renderSr, kBlockSize);
+    audioTrackEngine.prepareToPlay(renderSr, kBlockSize);
+    tonalBalanceEQ.prepare(renderSr, kBlockSize);
+
+    // Recompute solo state AFTER temporary role-exclusion mute/solo adjustments
+    const bool anyAudioSolo = audioTrackEngine.hasAnySoloedTrack();
+    bool anyMidiSolo = false;
+    if (!useMasterWav)
+    {
+        const juce::ScopedLock sl(tracksLock);
+        for (const auto& track : tracks)
+        {
+            if (track && track->isSoloed())
+            {
+                anyMidiSolo = true;
+                break;
+            }
+        }
+    }
+    const bool anyGlobalSolo = anyAudioSolo || anyMidiSolo;
+
+    // Acoustic pre-roll for startBar > 1 so sustaining pads, envelopes, and FX reach steady state
+    const int64_t preRollSamples = (safeStartBar > 1 && (useMidi || hasClips))
+        ? std::llround(juce::jmin(0.5, wallStartSec * 0.9) * renderSr)
+        : 0;
+
+    if (useMidi)
+    {
+        midiPlayer.setExtendBeyondEnd(true);
+        midiPlayer.setTempoMultiplier(midiTempoMult);
+        if (preRollSamples > 0)
+        {
+            const double preRollMidiDurSec = (static_cast<double>(preRollSamples) / renderSr) * midiTempoMult;
+            const double preRollStartMidiSec = juce::jmax(0.0, midiWindowStartSec - preRollMidiDurSec - 1e-7);
+            midiPlayer.seekWithStateChase(preRollStartMidiSec);
+        }
+        else
+        {
+            midiPlayer.setPosition(0.0);
+        }
+        midiPlayer.setPlaying(true);
+    }
+
+    juce::AudioBuffer<float> blockBuffer(2, kBlockSize);
+    juce::AudioBuffer<float> midiScratch(2, kBlockSize);
+    juce::AudioBuffer<float> offlineTrackFxScratch(2, kBlockSize);
+    juce::AudioBuffer<float> offlineDrumsScratch(2, kBlockSize);
+    juce::AudioBuffer<float> offlineBassScratch(2, kBlockSize);
+    juce::AudioBuffer<float> offlineMelodicScratch(2, kBlockSize);
+    juce::MidiBuffer offlineFxMidi;
+
+    juce::Reverb bounceRoomReverb;
+    bounceRoomReverb.setSampleRate(renderSr);
+    bounceRoomReverb.setParameters(getLiveMixRoomReverbParams());
+    bounceRoomReverb.reset();
+
+    auto renderOneBlock = [&](int numSamples, double blockStartNativeSec, bool isPreRoll, int64_t windowSamplePos)
+    {
+        blockBuffer.clear(0, numSamples);
+
+        if (useMasterWav)
+        {
+            if (!isPreRoll)
+            {
+                if (directWavReader != nullptr)
+                {
+                    const int64_t readPos = directWavStartSample + windowSamplePos;
+                    if (readPos >= 0 && readPos < directWavLengthSamples)
+                    {
+                        const int toRead = static_cast<int>(
+                            juce::jmin<int64_t>(numSamples, directWavLengthSamples - readPos));
+                        if (toRead > 0)
+                            directWavReader->read(&blockBuffer, 0, toRead, readPos, true, true);
+                    }
+                }
+                else if (offlineWavResampler != nullptr)
+                {
+                    const double blockWallStartSec = wallStartSec + static_cast<double>(windowSamplePos) / renderSr;
+                    if (blockWallStartSec < offlineWavWallDurationSec + (2.0 / renderSr))
+                    {
+                        juce::AudioSourceChannelInfo info(&blockBuffer, 0, numSamples);
+                        offlineWavResampler->getNextAudioBlock(info);
+
+                        const double blockWallEndSec = blockWallStartSec + static_cast<double>(numSamples) / renderSr;
+                        if (blockWallEndSec > offlineWavWallDurationSec)
+                        {
+                            const int validSamples = juce::jlimit(
+                                0, numSamples,
+                                static_cast<int>(std::floor((offlineWavWallDurationSec - blockWallStartSec) * renderSr)));
+                            if (validSamples < numSamples)
+                                blockBuffer.clear(validSamples, numSamples - validSamples);
+                        }
+                    }
+                }
+
+                if (anyAudioSolo)
+                    blockBuffer.clear(0, numSamples);
+            }
+        }
+        else
+        {
+            if (useMidi && midiPlayer.isPlaying())
+            {
+                midiScratch.clear(0, numSamples);
+                midiPlayer.renderNextBlock(midiScratch, numSamples);
+                for (int ch = 0; ch < 2; ++ch)
+                    blockBuffer.addFrom(ch, 0, midiScratch, ch, 0, numSamples);
+            }
+
+            {
+                const juce::ScopedLock sl(tracksLock);
+                if (offlineDrumsFxActive)   offlineDrumsScratch.clear(0, numSamples);
+                if (offlineBassFxActive)    offlineBassScratch.clear(0, numSamples);
+                if (offlineMelodicFxActive) offlineMelodicScratch.clear(0, numSamples);
+
+                for (size_t i = 0; i < tracks.size(); ++i)
+                {
+                    auto& track = tracks[i];
+                    if (!track)
+                        continue;
+                    if (anyGlobalSolo && !track->isSoloed())
+                    {
+                        track->discardPendingMidiAndSilence();
+                        continue;
+                    }
+
+                    const AudioTrackEngine::TrackFxChainPtr& trackFx = (i < offlineTrackFx.size())
+                        ? offlineTrackFx[i]
+                        : AudioTrackEngine::TrackFxChainPtr{};
+                    const bool trackFxActive = (trackFx != nullptr && trackFx->hasActiveFx());
+
+                    if (!trackFxActive && !offlineAnyBusFxActive)
+                    {
+                        track->renderNextBlock(blockBuffer, 0, numSamples);
+                        continue;
+                    }
+
+                    if (track->isMuted())
+                    {
+                        track->discardPendingMidiAndSilence();
+                        continue;
+                    }
+
+                    juce::AudioBuffer<float>* targetBusScratch = nullptr;
+                    if (offlineAnyBusFxActive)
+                    {
+                        const int busIdx = track->getEffectiveBusGroupIndex();
+                        if (busIdx == kLiveFxBusDrums && offlineDrumsFxActive)
+                            targetBusScratch = &offlineDrumsScratch;
+                        else if (busIdx == kLiveFxBusBass && offlineBassFxActive)
+                            targetBusScratch = &offlineBassScratch;
+                        else if (busIdx == kLiveFxBusMelodic && offlineMelodicFxActive)
+                            targetBusScratch = &offlineMelodicScratch;
+                    }
+
+                    if (!trackFxActive)
+                    {
+                        if (targetBusScratch != nullptr)
+                            track->renderNextBlock(*targetBusScratch, 0, numSamples);
+                        else
+                            track->renderNextBlock(blockBuffer, 0, numSamples);
+                    }
+                    else if (numSamples > 0)
+                    {
+                        offlineTrackFxScratch.clear(0, numSamples);
+                        track->renderNextBlock(offlineTrackFxScratch, 0, numSamples);
+                        trackFx->processChunked(offlineTrackFxScratch, 0, numSamples, offlineFxMidi);
+
+                        if (targetBusScratch != nullptr)
+                        {
+                            targetBusScratch->addFrom(0, 0, offlineTrackFxScratch, 0, 0, numSamples);
+                            targetBusScratch->addFrom(1, 0, offlineTrackFxScratch, 1, 0, numSamples);
+                        }
+                        else
+                        {
+                            blockBuffer.addFrom(0, 0, offlineTrackFxScratch, 0, 0, numSamples);
+                            blockBuffer.addFrom(1, 0, offlineTrackFxScratch, 1, 0, numSamples);
+                        }
+                    }
+                }
+
+                if (offlineAnyBusFxActive && numSamples > 0)
+                {
+                    if (offlineDrumsFxActive)
+                    {
+                        offlineDrumsFx->processChunked(offlineDrumsScratch, 0, numSamples, offlineFxMidi);
+                        blockBuffer.addFrom(0, 0, offlineDrumsScratch, 0, 0, numSamples);
+                        blockBuffer.addFrom(1, 0, offlineDrumsScratch, 1, 0, numSamples);
+                    }
+                    if (offlineBassFxActive)
+                    {
+                        offlineBassFx->processChunked(offlineBassScratch, 0, numSamples, offlineFxMidi);
+                        blockBuffer.addFrom(0, 0, offlineBassScratch, 0, 0, numSamples);
+                        blockBuffer.addFrom(1, 0, offlineBassScratch, 1, 0, numSamples);
+                    }
+                    if (offlineMelodicFxActive)
+                    {
+                        offlineMelodicFx->processChunked(offlineMelodicScratch, 0, numSamples, offlineFxMidi);
+                        blockBuffer.addFrom(0, 0, offlineMelodicScratch, 0, 0, numSamples);
+                        blockBuffer.addFrom(1, 0, offlineMelodicScratch, 1, 0, numSamples);
+                    }
+                }
+            }
+
+            if (useMidi && numSamples > 0 && !offlineUserReverbActive)
+            {
+                bounceRoomReverb.processStereo(blockBuffer.getWritePointer(0),
+                                               blockBuffer.getWritePointer(1),
+                                               numSamples);
+            }
+
+            mpcPadSampler.renderNextBlock(blockBuffer, 0, numSamples);
+        }
+
+        // Linear Audio Tracks (never live mic input, never metronome click)
+        {
+            AudioTrackEngine::RenderContext audioCtx;
+            audioCtx.sampleRate = renderSr;
+            audioCtx.numSamples = numSamples;
+            audioCtx.transportPlaying = true;
+            audioCtx.blockStartSeconds = blockStartNativeSec;
+            audioCtx.nativeBpm = safeBpm;
+            audioCtx.playbackRateRatio = audioRatio;
+            audioCtx.anySoloExternal = anyMidiSolo;
+            audioCtx.audioRecordingActive = false;
+            audioCtx.renderMetronome = false;
+            audioCtx.inputBuffer = nullptr;
+            audioCtx.inputStartSample = 0;
+
+            audioTrackEngine.renderNextBlock(audioCtx, blockBuffer, 0, nullptr);
+        }
+
+        if (offlineMasterFx != nullptr && offlineMasterFx->hasActiveFx())
+            offlineMasterFx->processChunked(blockBuffer, 0, numSamples, offlineFxMidi);
+
+        tonalBalanceEQ.processBlock(blockBuffer, 0, numSamples);
+
+        // Apply master gain/mute without bounceLimiter (zero nonlinear pumping)
+        const float effectiveGain = masterMuted.load() ? 0.0f : masterGain.load();
+        if (effectiveGain <= 0.0001f)
+            blockBuffer.clear(0, numSamples);
+        else if (std::abs(effectiveGain - 1.0f) > 0.0001f)
+            blockBuffer.applyGain(0, numSamples, effectiveGain);
+    };
+
+    // 1. Acoustic pre-roll warm-up (render & discard)
+    if (preRollSamples > 0)
+    {
+        const double preRollWallSec = static_cast<double>(preRollSamples) / renderSr;
+        double preRollNativeSec = juce::jmax(0.0, (wallStartSec - preRollWallSec) * audioRatio);
+
+        for (int64_t p = 0; p < preRollSamples; p += kBlockSize)
+        {
+            const int numSamples = static_cast<int>(juce::jmin<int64_t>(kBlockSize, preRollSamples - p));
+            renderOneBlock(numSamples, preRollNativeSec, true, 0);
+            preRollNativeSec += (static_cast<double>(numSamples) / renderSr) * audioRatio;
+        }
+
+        if (useMidi)
+            midiPlayer.advancePositionWithoutReset(juce::jmax(0.0, midiWindowStartSec - 5e-8));
+    }
+
+    // 2. Render exactFrames stereo float32 conditioning bed (zero tail frames appended)
+    const int numFrames = static_cast<int>(exactFrames);
+    juce::AudioBuffer<float> bedBuffer(2, numFrames);
+    bedBuffer.clear();
+
+    double blockStartNativeSec = wallStartSec * audioRatio;
+    for (int64_t samplePos = 0; samplePos < exactFrames; samplePos += kBlockSize)
+    {
+        const int numSamples = static_cast<int>(juce::jmin<int64_t>(kBlockSize, exactFrames - samplePos));
+        renderOneBlock(numSamples, blockStartNativeSec, false, samplePos);
+
+        const int dstOffset = static_cast<int>(samplePos);
+        bedBuffer.copyFrom(0, dstOffset, blockBuffer, 0, 0, numSamples);
+        bedBuffer.copyFrom(1, dstOffset, blockBuffer, 1, 0, numSamples);
+
+        blockStartNativeSec += (static_cast<double>(numSamples) / renderSr) * audioRatio;
+    }
+
+    // 3. Post-process bedBuffer:
+    //    (a) Flush NaN/Inf to 0.0f and subtract per-channel DC mean
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        float* data = bedBuffer.getWritePointer(ch);
+        double sum = 0.0;
+        for (int i = 0; i < numFrames; ++i)
+        {
+            if (!std::isfinite(data[i]))
+                data[i] = 0.0f;
+            sum += static_cast<double>(data[i]);
+        }
+        const float mean = static_cast<float>(sum / static_cast<double>(numFrames));
+        if (std::abs(mean) > 1e-9f)
+        {
+            for (int i = 0; i < numFrames; ++i)
+                data[i] -= mean;
+        }
+    }
+
+    //    (b) Uniform attenuate-only -3.0 dBFS peak cap (0.7079f); NEVER boost quiet beds
+    constexpr float kBedPeakCeiling = 0.7079f;
+    float preCapPeak = 0.0f;
+    for (int ch = 0; ch < 2; ++ch)
+        preCapPeak = juce::jmax(preCapPeak, bedBuffer.getMagnitude(ch, 0, numFrames));
+    if (preCapPeak > kBedPeakCeiling)
+        bedBuffer.applyGain(0, numFrames, kBedPeakCeiling / preCapPeak);
+
+    //    (c) ZERO head fade (Bar startBar Beat 1 transient lands at sample 0..1)
+    //        2 ms raised-cosine tail fade ONLY
+    const int fadeOutSamples = static_cast<int>(
+        juce::jmin<int64_t>(exactFrames, std::llround(0.002 * renderSr)));
+    if (fadeOutSamples > 1)
+    {
+        const int fadeStart = numFrames - fadeOutSamples;
+        const double denom = static_cast<double>(fadeOutSamples - 1);
+        float* chL = bedBuffer.getWritePointer(0);
+        float* chR = bedBuffer.getWritePointer(1);
+        for (int i = 0; i < fadeOutSamples; ++i)
+        {
+            const float gain = static_cast<float>(
+                0.5 * (1.0 + std::cos(juce::MathConstants<double>::pi * static_cast<double>(i) / denom)));
+            chL[fadeStart + i] *= gain;
+            chR[fadeStart + i] *= gain;
+        }
+    }
+    else if (fadeOutSamples == 1 && numFrames >= 1)
+    {
+        bedBuffer.getWritePointer(0)[numFrames - 1] = 0.0f;
+        bedBuffer.getWritePointer(1)[numFrames - 1] = 0.0f;
+    }
+
+    //    (d) Measure final post-processed peak and RMS
+    float finalPeak = 0.0f;
+    double sumSq = 0.0;
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        const float* data = bedBuffer.getReadPointer(ch);
+        for (int i = 0; i < numFrames; ++i)
+        {
+            const float s = data[i];
+            const float a = std::abs(s);
+            if (a > finalPeak)
+                finalPeak = a;
+            sumSq += static_cast<double>(s) * static_cast<double>(s);
+        }
+    }
+    const float finalRms = static_cast<float>(
+        std::sqrt(sumSq / static_cast<double>(static_cast<int64_t>(numFrames) * 2)));
+
+    // 4. Write exactFrames stereo WAV
+    outputFile.getParentDirectory().createDirectory();
+    outputFile.deleteFile();
+    std::unique_ptr<juce::FileOutputStream> outStream(outputFile.createOutputStream());
+    if (outStream == nullptr || !outStream->openedOk())
+    {
+        DBG("AudioEngine::renderConditioningBedWav - Could not create output file");
+        return false;
+    }
+
+    juce::WavAudioFormat wavFormat;
+    std::unique_ptr<juce::AudioFormatWriter> writer(
+        wavFormat.createWriterFor(outStream.get(), renderSr, 2, clampedBits, {}, 0));
+    if (writer == nullptr)
+    {
+        DBG("AudioEngine::renderConditioningBedWav - Could not create WAV writer");
+        return false;
+    }
+    outStream.release(); // writer now owns outStream
+
+    const bool writeOk = writer->writeFromAudioSampleBuffer(bedBuffer, 0, numFrames);
+    writer.reset(); // Flush & finalize WAV RIFF header cleanly
+    if (!writeOk)
+    {
+        outputFile.deleteFile();
+        DBG("AudioEngine::renderConditioningBedWav - Failed to write WAV frames");
+        return false;
+    }
+
+    result.ok = true;
+    result.numFramesWritten = exactFrames;
+    result.peakLinear = finalPeak;
+    result.rmsLinear = finalRms;
+
+    DBG("AudioEngine::renderConditioningBedWav - Wrote " << exactFrames
+        << " frames @ " << renderSr << " Hz / " << clampedBits << "-bit"
+        << " (peak=" << finalPeak << ", rms=" << finalRms
+        << ", mutedMidi=" << result.matchedMidiTrackCount
+        << ", mutedAudio=" << result.matchedAudioTrackCount << ")");
     return true;
 }
 

@@ -44,6 +44,7 @@
 #include "UI/TrackList/TrackHeaderComponent.h"
 #include "UI/TransportComponent.h"
 #include "UI/VisualizationPanel.h"
+#include "MainComponent.h"
 
 #include <chrono>
 #include <cmath>
@@ -7164,6 +7165,179 @@ void testSlice14StudioWorkspaceAndOpenAudioImport()
 
     wsDir.deleteRecursively();
 }
+
+void testSlice15RhythmBedUiPayloadAndWorkspaceContracts()
+{
+    std::cout << "[TEST] Slice 15 G15-5: RPC Payload, Bed Preview Helper, Undoable Mute & Stems Workspace..." << std::endl;
+
+    auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                      .getChildFile("apollo_s15_g15_5_" + juce::Uuid().toString().substring(0, 8));
+    tmpDir.createDirectory();
+    const juce::File stemsDir = tmpDir.getChildFile("stems");
+    const juce::File bedDir = tmpDir.getChildFile("_runtime").getChildFile("stem_beds");
+    stemsDir.createDirectory();
+    bedDir.createDirectory();
+
+    const juce::File bedWav = bedDir.getChildFile("stem_req1_bed.wav");
+    bedWav.replaceWithText("RIFF....WAVE");
+
+    // 1. MainComponent::buildNeuralStemRpcPayload for rhythm_bed, full_mix, and prompt_only
+    {
+        auto parseParams = [](const juce::String& jsonStr) -> juce::var
+        {
+            const juce::var root = juce::JSON::parse(jsonStr);
+            auto* rootObj = root.getDynamicObject();
+            EXPECT(rootObj != nullptr);
+            if (rootObj == nullptr)
+                return {};
+            EXPECT(rootObj->getProperty("method").toString() == "stems/generate");
+            return rootObj->getProperty("params");
+        };
+
+        // (a) rhythm_bed with prewindowed bed + output_dir + duration clamp (64 -> 32)
+        VisualizationPanel::NeuralStemUiRequest req;
+        req.role = "lead";
+        req.prompt = "classic west coast g-funk whine lead";
+        req.startBar = 5;
+        req.durationBars = 64;
+        req.conditioningMode = "rhythm_bed";
+        req.muteMatchingMidiTrack = true;
+
+        const juce::var pRhythm = parseParams(MainComponent::buildNeuralStemRpcPayload(
+            req, "req_rhythm", "g_funk", 96.0, "G minor", bedWav, stemsDir, true));
+        auto* oRhythm = pRhythm.getDynamicObject();
+        EXPECT(oRhythm != nullptr);
+        if (oRhythm != nullptr)
+        {
+            EXPECT(oRhythm->getProperty("role").toString() == "lead");
+            EXPECT((int)oRhythm->getProperty("start_bar") == 5);
+            EXPECT((int)oRhythm->getProperty("duration_bars") == 32);
+            EXPECT(oRhythm->getProperty("output_dir").toString() == stemsDir.getFullPathName());
+            EXPECT(oRhythm->getProperty("conditioning_audio_path").toString() == bedWav.getFullPathName());
+            EXPECT(oRhythm->hasProperty("conditioning_prewindowed"));
+            EXPECT((bool)oRhythm->getProperty("conditioning_prewindowed") == true);
+        }
+
+        // (b) full_mix with prewindowed bed + output_dir
+        req.conditioningMode = "full_mix";
+        req.durationBars = 8;
+        const juce::var pFull = parseParams(MainComponent::buildNeuralStemRpcPayload(
+            req, "req_full", "g_funk", 96.0, "G minor", bedWav, stemsDir, true));
+        auto* oFull = pFull.getDynamicObject();
+        EXPECT(oFull != nullptr);
+        if (oFull != nullptr)
+        {
+            EXPECT(oFull->getProperty("output_dir").toString() == stemsDir.getFullPathName());
+            EXPECT(oFull->getProperty("conditioning_audio_path").toString() == bedWav.getFullPathName());
+            EXPECT(oFull->hasProperty("conditioning_prewindowed"));
+            EXPECT((bool)oFull->getProperty("conditioning_prewindowed") == true);
+        }
+
+        // (c) prompt_only MUST omit BOTH conditioning_audio_path and conditioning_prewindowed
+        req.conditioningMode = "prompt_only";
+        const juce::var pPrompt = parseParams(MainComponent::buildNeuralStemRpcPayload(
+            req, "req_prompt", "g_funk", 96.0, "G minor", bedWav, stemsDir, true));
+        auto* oPrompt = pPrompt.getDynamicObject();
+        EXPECT(oPrompt != nullptr);
+        if (oPrompt != nullptr)
+        {
+            EXPECT(oPrompt->getProperty("output_dir").toString() == stemsDir.getFullPathName());
+            EXPECT(!oPrompt->hasProperty("conditioning_audio_path"));
+            EXPECT(!oPrompt->hasProperty("conditioning_prewindowed"));
+        }
+    }
+
+    // 2. VisualizationPanel::describeStemBed + hasMatchingMidiTrackForRole + triggerGenerateNeuralStemForTest
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        // Clear default tracks so we have exact 4-track topology
+        ps.getMixerNode().removeAllChildren(nullptr);
+        ps.addMidiTrack("Drums", "midi:drums");
+        ps.addMidiTrack("Bass", "analog:moog_sub_bass");
+        ps.addMidiTrack("Keys", "studio:rhodes_mk1");
+        auto leadNode = ps.addMidiTrack("Whine Lead", "analog:classic_saw_lead");
+        const int leadTrackIdx = (int)leadNode.getProperty(Project::IDs::index);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 44100.0);
+        VisualizationPanel viz(appState, engine);
+        viz.setBounds(0, 0, 1100, 720);
+
+        EXPECT(viz.hasMatchingMidiTrackForRole("lead") == true);
+        EXPECT(viz.hasMatchingMidiTrackForRole("brass") == false);
+
+        EXPECT(viz.describeStemBed("lead", "rhythm_bed") == "Bed: Drums + Bass + Keys (muting: Whine Lead)");
+        EXPECT(viz.describeStemBed("brass", "rhythm_bed") == "Bed: Full Mix (no matching track to mute)");
+        EXPECT(viz.describeStemBed("lead", "full_mix") == "Bed: Full Mix (Drums + Bass + Keys + Whine Lead)");
+        EXPECT(viz.describeStemBed("lead", "prompt_only") == "No audio bed - text prompt only");
+
+        // Normalization in triggerGenerateNeuralStemForTest
+        VisualizationPanel::NeuralStemUiRequest captured;
+        viz.onGenerateNeuralStemRequested = [&](const VisualizationPanel::NeuralStemUiRequest& r) { captured = r; };
+        VisualizationPanel::NeuralStemUiRequest raw;
+        raw.role = "lead";
+        raw.durationBars = 99;
+        raw.conditioningMode = "unknown_mode";
+        viz.triggerGenerateNeuralStemForTest(raw);
+        EXPECT(captured.conditioningMode == "rhythm_bed");
+        EXPECT(captured.durationBars == 32);
+
+        // 3. Undoable ProjectState::setTrackMute preserves MIDI track & undo() restores unmuted state
+        const int trackCountBefore = ps.getMixerNode().getNumChildren();
+        ps.getUndoManager().clearUndoHistory();
+        ps.setTrackMute(leadTrackIdx, true);
+        EXPECT(ps.getMixerNode().getNumChildren() == trackCountBefore);
+        EXPECT((bool)ps.findTrackNode(leadTrackIdx).getProperty(Project::IDs::mute, false) == true);
+        EXPECT(ps.getUndoManager().canUndo() == true);
+
+        ps.undo();
+        EXPECT(ps.getMixerNode().getNumChildren() == trackCountBefore);
+        EXPECT((bool)ps.findTrackNode(leadTrackIdx).getProperty(Project::IDs::mute, false) == false);
+
+        // Single-audible-track lead-only preview text matches G15-3c fallback
+        ps.setTrackMute(0, true);
+        ps.setTrackMute(1, true);
+        ps.setTrackMute(2, true);
+        EXPECT(viz.describeStemBed("lead", "rhythm_bed") == "Bed: Full Mix (Whine Lead is the only track)");
+    }
+
+    // 4. RecentFilesPanel::scanDirectorySynchronouslyForTest with output/stems/x_stem.wav & _runtime/stem_beds/bed.wav
+    {
+        using WF = RecentFilesPanel::WorkspaceFolder;
+        const juce::File stemWav = stemsDir.getChildFile("x_stem.wav");
+        stemWav.replaceWithText("RIFF....WAVE");
+        const juce::File bedWav2 = bedDir.getChildFile("bed.wav");
+        bedWav2.replaceWithText("RIFF....WAVE");
+
+        AppState appState;
+        mmg::AudioEngine engine;
+        RecentFilesPanel panel(appState, engine);
+        panel.setBounds(0, 0, 760, 480);
+        panel.setOutputDirectory(tmpDir);
+        panel.scanDirectorySynchronouslyForTest();
+
+        EXPECT(panel.getFolderFileCount(WF::Stems) == 1);
+        EXPECT(panel.getTotalFileCount() == 1);
+        EXPECT(RecentFilesPanel::getFolderColour(WF::Stems) == juce::Colour(0xffa78bfa));
+
+        bool sawBed = false;
+        bool sawStem = false;
+        for (int i = 0; i < panel.getVisibleFileCount(); ++i)
+        {
+            const auto name = panel.getVisibleFileAt(i).getFileName();
+            if (name == "bed.wav" || name == "stem_req1_bed.wav")
+                sawBed = true;
+            if (name == "x_stem.wav")
+                sawStem = true;
+        }
+        EXPECT(!sawBed);
+        EXPECT(sawStem);
+    }
+
+    tmpDir.deleteRecursively();
+}
 } // namespace
 
 int main()
@@ -7240,6 +7414,8 @@ int main()
     testSlice13FxChainPanelLiveBadgeAndPersistence();
     resetStore();
     testSlice14StudioWorkspaceAndOpenAudioImport();
+    resetStore();
+    testSlice15RhythmBedUiPayloadAndWorkspaceContracts();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

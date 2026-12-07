@@ -917,6 +917,86 @@ void AudioTrackEngine::setTrackSolo(int trackId, bool soloed)
         t->soloed.store(soloed, std::memory_order_relaxed);
 }
 
+std::vector<AudioTrackEngine::TrackMuteSoloSnapshot> AudioTrackEngine::snapshotTrackMuteSoloForWindow(
+    double windowStartBeats,
+    double windowEndBeats,
+    double effectiveBpm) const
+{
+    std::vector<TrackMuteSoloSnapshot> result;
+    auto snapshot = getTracksSnapshot();
+    if (!snapshot)
+        return result;
+
+    result.reserve(snapshot->size());
+    const bool validWindow = (windowEndBeats > windowStartBeats);
+
+    for (const auto& t : *snapshot)
+    {
+        if (!t)
+            continue;
+
+        TrackMuteSoloSnapshot item;
+        item.trackId = t->trackId;
+        item.name = t->getNameCopy();
+        item.muted = t->muted.load(std::memory_order_relaxed);
+        item.soloed = t->soloed.load(std::memory_order_relaxed);
+        item.hasClipsInWindow = false;
+
+        if (validWindow)
+        {
+            if (auto clips = t->getClipsSnapshot())
+            {
+                for (const auto& entry : *clips)
+                {
+                    const auto& clip = entry.data;
+                    if (clip.muted || !entry.asset || !entry.asset->buffer
+                        || entry.asset->numSamples <= 0 || entry.asset->sampleRate <= 0.0)
+                    {
+                        continue;
+                    }
+
+                    const double srcOffsetSec = juce::jmax(0.0, clip.sourceOffsetSeconds);
+                    const double totalAssetSec = static_cast<double>(entry.asset->numSamples) / entry.asset->sampleRate;
+                    const double maxAvailSec = juce::jmax(0.0, totalAssetSec - srcOffsetSec);
+                    const double durSec = (clip.durationSeconds > 0.0)
+                        ? juce::jmin(clip.durationSeconds, maxAvailSec)
+                        : maxAvailSec;
+                    if (durSec <= 0.0)
+                        continue;
+
+                    const double bpm = (effectiveBpm > 0.0)
+                        ? juce::jlimit(20.0, 320.0, effectiveBpm)
+                        : juce::jlimit(20.0, 320.0, clip.recordedBpm > 0.0 ? clip.recordedBpm : 120.0);
+                    const double clipStartBeats = juce::jmax(0.0, clip.startBeats);
+                    const double clipEndBeats = clipStartBeats + durSec * (bpm / 60.0);
+
+                    if (clipEndBeats > windowStartBeats && clipStartBeats < windowEndBeats)
+                    {
+                        item.hasClipsInWindow = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        result.push_back(std::move(item));
+    }
+
+    return result;
+}
+
+void AudioTrackEngine::restoreTrackMuteSolo(const std::vector<TrackMuteSoloSnapshot>& snap)
+{
+    for (const auto& item : snap)
+    {
+        if (auto t = findTrack(item.trackId))
+        {
+            t->muted.store(item.muted, std::memory_order_relaxed);
+            t->soloed.store(item.soloed, std::memory_order_relaxed);
+        }
+    }
+}
+
 void AudioTrackEngine::setTrackArmed(int trackId, bool armed)
 {
     if (auto t = findTrack(trackId))

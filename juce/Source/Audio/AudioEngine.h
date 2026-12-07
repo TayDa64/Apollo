@@ -372,6 +372,41 @@ public:
         @param bitDepth Bit depth (16, 24, or 32; default 24)
         @returns true if rendering succeeded */
     bool renderToWavFile(const juce::File& outputFile, double sampleRate = 44100.0, int bitDepth = 24);
+
+    /** Diagnostic metadata returned by renderConditioningBedWav(). */
+    struct ConditioningBedResult
+    {
+        bool ok = false;
+        int64_t numFramesWritten = 0;
+        float peakLinear = 0.0f;
+        float rmsLinear = 0.0f;
+        int matchedMidiTrackCount = 0;
+        int matchedAudioTrackCount = 0;
+        juce::StringArray mutedTrackNames;
+        bool usedLiveTracksOverride = false;
+        bool usedMasterWavFallback = false;
+        bool allTracksMatchedGuard = false;
+        bool fellBackToFullMix = false;
+    };
+
+    /** Single-source-of-truth deterministic matcher mapping a track (MIDI or Audio)
+        to a Slice 15 neural stem role ("lead", "solo", "vocal_texture", "strings",
+        "pad", "brass", "guitar") for rhythm-bed exclusion and UI bed preview. */
+    static bool doesTrackMatchStemRole(const juce::String& trackName,
+                                       const juce::String& instrumentId,
+                                       const juce::String& stemRole);
+
+    /** Render a sample-exact windowed conditioning rhythm-bed WAV for neural stem generation
+        over [startBar, startBar + durationBars), optionally muting tracks matching
+        excludeStemRole without mutating live playback, mix, or transport state. */
+    bool renderConditioningBedWav(const juce::File& outputFile,
+                                  int startBar,
+                                  int durationBars,
+                                  const juce::String& excludeStemRole = {},
+                                  ConditioningBedResult* outResult = nullptr,
+                                  double sampleRate = 44100.0,
+                                  int bitDepth = 16,
+                                  double bpmOverride = 0.0);
     
     //==========================================================================
     // Live Synthesis (Preview)
@@ -655,6 +690,12 @@ public:
         bool isUsingDefaultSynth() const { const juce::ScopedLock sl(trackLock); return activeInstrumentType == InstrumentType::SimpleSynth && !usingSingleSample; }
         bool isUsingSingleSample() const noexcept { return usingSingleSample; }
         int getActiveSf2Preset() const { const juce::ScopedLock sl(trackLock); return (sf2Instrument && sf2Instrument->isLoaded()) ? sf2Instrument->getActivePreset() : -1; }
+        void setActiveSf2Preset(int presetIndex)
+        {
+            const juce::ScopedLock sl(trackLock);
+            if (activeInstrumentType == InstrumentType::SF2 && sf2Instrument && sf2Instrument->isLoaded() && presetIndex >= 0)
+                sf2Instrument->setActivePreset(presetIndex);
+        }
         
         void setVolume(float newVolume);
         float getVolume() const { return volume.load(); }

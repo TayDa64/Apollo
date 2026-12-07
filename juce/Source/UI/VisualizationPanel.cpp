@@ -2374,6 +2374,98 @@ void VisualizationPanel::refreshTrackTakeBadges()
         arrangementView->refreshTrackTakeBadges();
 }
 
+namespace
+{
+juce::String normalizeStemConditioningMode(const juce::String& mode)
+{
+    const auto trimmed = mode.trim().toLowerCase();
+    if (trimmed == "rhythm_bed" || trimmed == "full_mix" || trimmed == "prompt_only")
+        return trimmed;
+    return "rhythm_bed";
+}
+
+juce::String resolveStemTrackDisplayName(const juce::ValueTree& trackNode, int fallbackOrdinal)
+{
+    juce::String name = trackNode.getProperty(Project::IDs::name).toString().trim();
+    if (name.isEmpty())
+    {
+        const int idx = (int)trackNode.getProperty(Project::IDs::index, fallbackOrdinal);
+        name = (Project::ProjectState::isAudioTrack(trackNode) ? "Audio " : "Track ")
+             + juce::String(idx + 1);
+    }
+    return name;
+}
+
+juce::String resolveStemTrackInstrumentId(const juce::ValueTree& trackNode)
+{
+    if (Project::ProjectState::isAudioTrack(trackNode))
+        return {};
+
+    juce::String instrumentId = trackNode.getProperty(Project::IDs::instrumentId).toString().trim();
+    if (instrumentId.isEmpty())
+    {
+        const int midiChannel = trackNode.hasProperty(Project::IDs::midiChannel)
+            ? (int)trackNode.getProperty(Project::IDs::midiChannel)
+            : (int)trackNode.getProperty(Project::IDs::index, -1);
+        if (midiChannel == 9)
+            instrumentId = "midi:drums";
+        else if (trackNode.hasProperty(Project::IDs::midiProgram))
+            instrumentId = "gm_program:"
+                + juce::String(juce::jlimit(0, 127, (int)trackNode.getProperty(Project::IDs::midiProgram, 0)));
+    }
+    return instrumentId;
+}
+
+juce::String formatStemBedTrackList(const juce::StringArray& names)
+{
+    constexpr int kMaxShown = 4;
+    juce::StringArray shown;
+    const int limit = juce::jmin(kMaxShown, names.size());
+    for (int i = 0; i < limit; ++i)
+        shown.add(names[i]);
+
+    juce::String out = shown.joinIntoString(" + ");
+    if (names.size() > kMaxShown)
+        out += " + " + juce::String(names.size() - kMaxShown) + " more";
+    return out;
+}
+
+juce::String defaultPromptForStemRole(const juce::String& role)
+{
+    const auto normalized = role.trim().toLowerCase();
+    if (normalized == "lead")
+        return "expressive analog synth lead melody with smooth portamento and warm saturation";
+    if (normalized == "pad")
+        return "lush warm atmospheric synth pad swell with gentle stereo movement";
+    if (normalized == "brass")
+        return "punchy soulful brass section stabs and warm horn harmonies";
+    if (normalized == "vocal_texture")
+        return "ethereal soulful vocal harmonies and airy choir texture";
+    if (normalized == "guitar")
+        return "clean expressive electric guitar chords and melodic fills with warm amp tone";
+    if (normalized == "solo")
+        return "expressive melodic solo improvisation with dynamic phrasing and room air";
+    return "expressive soulful acoustic strings swell with warm room air";
+}
+
+bool isBuiltInDefaultStemPrompt(const juce::String& prompt)
+{
+    const auto trimmed = prompt.trim();
+    if (trimmed.isEmpty())
+        return true;
+
+    static const char* const kRoles[] = {
+        "lead", "strings", "pad", "brass", "vocal_texture", "guitar", "solo"
+    };
+    for (const char* role : kRoles)
+    {
+        if (trimmed == defaultPromptForStemRole(role))
+            return true;
+    }
+    return false;
+}
+} // namespace
+
 void VisualizationPanel::triggerGenerateNeuralStemForTest(const NeuralStemUiRequest& req)
 {
     NeuralStemUiRequest normalized = req;
@@ -2382,10 +2474,97 @@ void VisualizationPanel::triggerGenerateNeuralStemForTest(const NeuralStemUiRequ
         normalized.role = "strings";
     normalized.prompt = normalized.prompt.trim();
     normalized.startBar = juce::jmax(1, normalized.startBar);
-    normalized.durationBars = juce::jlimit(1, 128, normalized.durationBars);
+    normalized.durationBars = juce::jlimit(1, 32, normalized.durationBars);
+    normalized.conditioningMode = normalizeStemConditioningMode(normalized.conditioningMode);
 
     if (onGenerateNeuralStemRequested)
         onGenerateNeuralStemRequested(normalized);
+}
+
+bool VisualizationPanel::hasMatchingMidiTrackForRole(const juce::String& role) const
+{
+    const juce::String normalizedRole = role.trim().toLowerCase();
+    if (normalizedRole.isEmpty())
+        return false;
+
+    auto mixer = appState.getProjectState().getMixerNode();
+    for (int i = 0; i < mixer.getNumChildren(); ++i)
+    {
+        const auto child = mixer.getChild(i);
+        if (!child.hasType(Project::IDs::TRACK))
+            continue;
+        if (Project::ProjectState::isAudioTrack(child))
+            continue;
+        if ((bool)child.getProperty(Project::IDs::mute, false))
+            continue;
+
+        const juce::String trackName = resolveStemTrackDisplayName(child, i);
+        const juce::String instrumentId = resolveStemTrackInstrumentId(child);
+        if (mmg::AudioEngine::doesTrackMatchStemRole(trackName, instrumentId, normalizedRole))
+            return true;
+    }
+    return false;
+}
+
+juce::String VisualizationPanel::describeStemBed(const juce::String& role,
+                                                 const juce::String& conditioningMode) const
+{
+    const juce::String normalizedMode = normalizeStemConditioningMode(conditioningMode);
+    if (normalizedMode == "prompt_only")
+        return "No audio bed - text prompt only";
+
+    const juce::String normalizedRole = role.trim().toLowerCase();
+    auto mixer = appState.getProjectState().getMixerNode();
+
+    juce::StringArray audibleNames;
+    juce::StringArray bedNames;
+    juce::StringArray matchedNames;
+
+    for (int i = 0; i < mixer.getNumChildren(); ++i)
+    {
+        const auto child = mixer.getChild(i);
+        if (!child.hasType(Project::IDs::TRACK))
+            continue;
+        if ((bool)child.getProperty(Project::IDs::mute, false))
+            continue;
+
+        const juce::String trackName = resolveStemTrackDisplayName(child, i);
+        const juce::String instrumentId = resolveStemTrackInstrumentId(child);
+        audibleNames.add(trackName);
+
+        if (normalizedMode == "rhythm_bed"
+            && mmg::AudioEngine::doesTrackMatchStemRole(trackName, instrumentId, normalizedRole))
+        {
+            matchedNames.add(trackName);
+        }
+        else
+        {
+            bedNames.add(trackName);
+        }
+    }
+
+    if (audibleNames.isEmpty())
+    {
+        const bool hasMasterAudio = audioEngine.hasAudioFileLoaded()
+                                    || appState.getGeneratedAudioFile().existsAsFile();
+        if (!hasMasterAudio)
+            return "No audio in project - text prompt only";
+        if (normalizedMode == "full_mix")
+            return "Bed: Full Mix (Master Audio)";
+        return "Bed: Full Mix (no matching track to mute)";
+    }
+
+    if (normalizedMode == "full_mix")
+        return "Bed: Full Mix (" + formatStemBedTrackList(audibleNames) + ")";
+
+    if (matchedNames.isEmpty())
+        return "Bed: Full Mix (no matching track to mute)";
+
+    if (bedNames.isEmpty())
+        return "Bed: Full Mix (" + matchedNames.joinIntoString(", ") + " is the only track)";
+
+    return "Bed: " + formatStemBedTrackList(bedNames)
+         + " (muting: " + matchedNames.joinIntoString(", ") + ")";
 }
 
 void VisualizationPanel::dismissNeuralStemRequestDialog()
@@ -2417,7 +2596,7 @@ void VisualizationPanel::openNeuralStemRequestDialog()
         const int selStart0 = juce::jmax(0, getSelectionStartBar());
         const int selEnd0 = juce::jmax(selStart0 + 1, getSelectionEndBar());
         defaultStartBar = selStart0 + 1;
-        defaultDurationBars = juce::jlimit(1, 128, selEnd0 - selStart0);
+        defaultDurationBars = juce::jlimit(1, 32, selEnd0 - selStart0);
     }
     else
     {
@@ -2428,12 +2607,17 @@ void VisualizationPanel::openNeuralStemRequestDialog()
     class NeuralStemRequestContent : public juce::Component
     {
     public:
-        NeuralStemRequestContent(int initStartBar,
-                                 int initDurationBars,
-                                 std::function<void(const VisualizationPanel::NeuralStemUiRequest&)> onSubmitCb,
-                                 std::function<void()> onSetupCb,
-                                 std::function<void()> onCancelCb)
-            : onSubmit(std::move(onSubmitCb)),
+        NeuralStemRequestContent(
+            int initStartBar,
+            int initDurationBars,
+            std::function<juce::String(const juce::String&, const juce::String&)> describeBedCb,
+            std::function<bool(const juce::String&)> hasMatchingMidiCb,
+            std::function<void(const VisualizationPanel::NeuralStemUiRequest&)> onSubmitCb,
+            std::function<void()> onSetupCb,
+            std::function<void()> onCancelCb)
+            : describeBed(std::move(describeBedCb)),
+              hasMatchingMidi(std::move(hasMatchingMidiCb)),
+              onSubmit(std::move(onSubmitCb)),
               onSetup(std::move(onSetupCb)),
               onCancel(std::move(onCancelCb))
         {
@@ -2453,7 +2637,36 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             roleCombo.setColour(juce::ComboBox::backgroundColourId, AppColours::inputBg);
             roleCombo.setColour(juce::ComboBox::textColourId, AppColours::textPrimary);
             roleCombo.setColour(juce::ComboBox::outlineColourId, AppColours::inputBorder);
+            roleCombo.onChange = [this]() {
+                if (isBuiltInDefaultStemPrompt(promptEditor.getText()))
+                    promptEditor.setText(defaultPromptForStemRole(getSelectedRoleId()), juce::dontSendNotification);
+                updateBedPreview();
+                updateMuteMatchingToggle();
+            };
             addAndMakeVisible(roleCombo);
+
+            condLabel.setText("Conditioning", juce::dontSendNotification);
+            condLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            condLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(condLabel);
+
+            condCombo.addItem("Rhythm Bed (mute target role)", 1);
+            condCombo.addItem("Full Current Mix", 2);
+            condCombo.addItem("Prompt Only (no audio bed)", 3);
+            condCombo.setSelectedId(1, juce::dontSendNotification);
+            condCombo.setColour(juce::ComboBox::backgroundColourId, AppColours::inputBg);
+            condCombo.setColour(juce::ComboBox::textColourId, AppColours::textPrimary);
+            condCombo.setColour(juce::ComboBox::outlineColourId, AppColours::inputBorder);
+            condCombo.onChange = [this]() {
+                updateBedPreview();
+            };
+            addAndMakeVisible(condCombo);
+
+            bedPreviewLabel.setFont(juce::Font(juce::FontOptions(10.5f)));
+            bedPreviewLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            bedPreviewLabel.setJustificationType(juce::Justification::centredLeft);
+            bedPreviewLabel.setMinimumHorizontalScale(1.0f);
+            addAndMakeVisible(bedPreviewLabel);
 
             promptLabel.setText("Prompt", juce::dontSendNotification);
             promptLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
@@ -2470,7 +2683,7 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             promptEditor.setTextToShowWhenEmpty(
                 "Describe the neural stem timbre, phrasing, and space...",
                 AppColours::textSecondary.withAlpha(0.75f));
-            promptEditor.setText("expressive soulful acoustic strings swell with warm room air",
+            promptEditor.setText(defaultPromptForStemRole(getSelectedRoleId()),
                                  juce::dontSendNotification);
             addAndMakeVisible(promptEditor);
 
@@ -2487,7 +2700,7 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             startBarEditor.setText(juce::String(juce::jmax(1, initStartBar)), juce::dontSendNotification);
             addAndMakeVisible(startBarEditor);
 
-            lengthBarsLabel.setText("Length (Bars)", juce::dontSendNotification);
+            lengthBarsLabel.setText("Length (Bars, max 32)", juce::dontSendNotification);
             lengthBarsLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
             lengthBarsLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
             addAndMakeVisible(lengthBarsLabel);
@@ -2497,8 +2710,15 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             lengthBarsEditor.setColour(juce::TextEditor::backgroundColourId, AppColours::inputBg);
             lengthBarsEditor.setColour(juce::TextEditor::textColourId, AppColours::textPrimary);
             lengthBarsEditor.setColour(juce::TextEditor::outlineColourId, AppColours::inputBorder);
-            lengthBarsEditor.setText(juce::String(juce::jlimit(1, 128, initDurationBars)), juce::dontSendNotification);
+            lengthBarsEditor.setText(juce::String(juce::jlimit(1, 32, initDurationBars)), juce::dontSendNotification);
             addAndMakeVisible(lengthBarsEditor);
+
+            muteMatchingToggle.setButtonText("Mute matching MIDI track when stem lands");
+            muteMatchingToggle.setColour(juce::ToggleButton::textColourId, AppColours::textPrimary);
+            muteMatchingToggle.setColour(juce::ToggleButton::tickColourId, AppColours::mpcAccent);
+            muteMatchingToggle.setColour(juce::ToggleButton::tickDisabledColourId, AppColours::textDisabled);
+            muteMatchingToggle.setTooltip("Keeps your MIDI track - unmute or Ctrl+Z anytime");
+            addAndMakeVisible(muteMatchingToggle);
 
             setupBtn.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
             setupBtn.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
@@ -2523,16 +2743,21 @@ void VisualizationPanel::openNeuralStemRequestDialog()
                 req.role = getSelectedRoleId();
                 req.prompt = promptEditor.getText().trim();
                 if (req.prompt.isEmpty())
-                    req.prompt = "expressive soulful acoustic strings swell with warm room air";
+                    req.prompt = defaultPromptForStemRole(req.role);
                 req.startBar = juce::jmax(1, startBarEditor.getText().trim().getIntValue());
                 const int rawLen = lengthBarsEditor.getText().trim().getIntValue();
-                req.durationBars = juce::jlimit(1, 128, rawLen > 0 ? rawLen : 8);
+                req.durationBars = juce::jlimit(1, 32, rawLen > 0 ? rawLen : 8);
+                req.conditioningMode = getSelectedConditioningMode();
+                req.muteMatchingMidiTrack = muteMatchingToggle.isEnabled() && muteMatchingToggle.getToggleState();
                 if (onSubmit)
                     onSubmit(req);
             };
             addAndMakeVisible(generateBtn);
 
-            setSize(440, 268);
+            updateBedPreview();
+            updateMuteMatchingToggle();
+
+            setSize(440, 330);
         }
 
         void paint(juce::Graphics& g) override
@@ -2548,22 +2773,33 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             roleLabel.setBounds(roleRow.removeFromLeft(88));
             roleRow.removeFromLeft(8);
             roleCombo.setBounds(roleRow);
+            r.removeFromTop(8);
+
+            auto condRow = r.removeFromTop(24);
+            condLabel.setBounds(condRow.removeFromLeft(88));
+            condRow.removeFromLeft(8);
+            condCombo.setBounds(condRow);
+            r.removeFromTop(4);
+
+            bedPreviewLabel.setBounds(r.removeFromTop(18));
             r.removeFromTop(10);
 
             promptLabel.setBounds(r.removeFromTop(18));
             r.removeFromTop(4);
-            promptEditor.setBounds(r.removeFromTop(78));
+            promptEditor.setBounds(r.removeFromTop(62));
             r.removeFromTop(10);
 
             auto barsRow = r.removeFromTop(24);
-            startBarLabel.setBounds(barsRow.removeFromLeft(74));
+            startBarLabel.setBounds(barsRow.removeFromLeft(64));
             barsRow.removeFromLeft(6);
-            startBarEditor.setBounds(barsRow.removeFromLeft(78));
-            barsRow.removeFromLeft(18);
-            lengthBarsLabel.setBounds(barsRow.removeFromLeft(94));
+            startBarEditor.setBounds(barsRow.removeFromLeft(68));
+            barsRow.removeFromLeft(14);
+            lengthBarsLabel.setBounds(barsRow.removeFromLeft(148));
             barsRow.removeFromLeft(6);
-            lengthBarsEditor.setBounds(barsRow.removeFromLeft(78));
-            r.removeFromTop(16);
+            lengthBarsEditor.setBounds(barsRow.removeFromLeft(68));
+            r.removeFromTop(10);
+
+            muteMatchingToggle.setBounds(r.removeFromTop(24));
 
             auto btnRow = r.removeFromBottom(28);
             setupBtn.setBounds(btnRow.removeFromLeft(108));
@@ -2588,18 +2824,51 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             }
         }
 
+        juce::String getSelectedConditioningMode() const
+        {
+            switch (condCombo.getSelectedId())
+            {
+                case 1: return "rhythm_bed";
+                case 2: return "full_mix";
+                case 3: return "prompt_only";
+                default: return "rhythm_bed";
+            }
+        }
+
+        void updateBedPreview()
+        {
+            const juce::String preview = describeBed
+                ? describeBed(getSelectedRoleId(), getSelectedConditioningMode())
+                : juce::String("No audio bed - text prompt only");
+            bedPreviewLabel.setText(preview, juce::dontSendNotification);
+            bedPreviewLabel.setTooltip(preview);
+        }
+
+        void updateMuteMatchingToggle()
+        {
+            const bool hasMatch = hasMatchingMidi && hasMatchingMidi(getSelectedRoleId());
+            muteMatchingToggle.setEnabled(hasMatch);
+            muteMatchingToggle.setToggleState(hasMatch, juce::dontSendNotification);
+        }
+
+        std::function<juce::String(const juce::String&, const juce::String&)> describeBed;
+        std::function<bool(const juce::String&)> hasMatchingMidi;
         std::function<void(const VisualizationPanel::NeuralStemUiRequest&)> onSubmit;
         std::function<void()> onSetup;
         std::function<void()> onCancel;
 
         juce::Label roleLabel;
         juce::ComboBox roleCombo;
+        juce::Label condLabel;
+        juce::ComboBox condCombo;
+        juce::Label bedPreviewLabel;
         juce::Label promptLabel;
         juce::TextEditor promptEditor;
         juce::Label startBarLabel;
         juce::TextEditor startBarEditor;
         juce::Label lengthBarsLabel;
         juce::TextEditor lengthBarsEditor;
+        juce::ToggleButton muteMatchingToggle;
         juce::TextButton setupBtn { "Stem Setup..." };
         juce::TextButton cancelBtn { "Cancel" };
         juce::TextButton generateBtn { "Generate Stem" };
@@ -2639,6 +2908,16 @@ void VisualizationPanel::openNeuralStemRequestDialog()
     auto* content = new NeuralStemRequestContent(
         defaultStartBar,
         defaultDurationBars,
+        [safeThis](const juce::String& role, const juce::String& mode) -> juce::String {
+            if (safeThis == nullptr)
+                return "No audio bed - text prompt only";
+            return safeThis->describeStemBed(role, mode);
+        },
+        [safeThis](const juce::String& role) -> bool {
+            if (safeThis == nullptr)
+                return false;
+            return safeThis->hasMatchingMidiTrackForRole(role);
+        },
         [safeThis](const NeuralStemUiRequest& req) {
             if (safeThis == nullptr)
                 return;

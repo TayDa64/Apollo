@@ -327,6 +327,59 @@ public:
         return sourceFile.copyFileTo(candidate) ? candidate : juce::File();
     }
 
+    /** Slice 15: Normalize neural stem conditioning mode ("rhythm_bed" | "full_mix" | "prompt_only"). */
+    static inline juce::String normalizeNeuralStemConditioningMode(const juce::String& mode)
+    {
+        const auto lower = mode.trim().toLowerCase();
+        if (lower == "full_mix" || lower == "prompt_only" || lower == "rhythm_bed")
+            return lower;
+        return "rhythm_bed";
+    }
+
+    /** Slice 15: Delete crash leftover conditioning bed WAVs older than maxAgeMs (default 1 hour). */
+    static inline void cleanupStaleStemBeds(const juce::File& bedDir, juce::int64 maxAgeMs = 3600000)
+    {
+        if (!bedDir.isDirectory())
+            return;
+        const juce::int64 nowMs = juce::Time::currentTimeMillis();
+        for (const auto& f : bedDir.findChildFiles(juce::File::findFiles, false, "*.wav"))
+        {
+            if (nowMs - f.getLastModificationTime().toMilliseconds() > maxAgeMs)
+                f.deleteFile();
+        }
+    }
+
+    /** Slice 12/15: Build JSON-RPC stems/generate payload with optional output_dir and conditioning_prewindowed. */
+    static inline juce::String buildNeuralStemRpcPayload(const VisualizationPanel::NeuralStemUiRequest& req,
+                                                         const juce::String& reqId,
+                                                         const juce::String& genre,
+                                                         double bpm,
+                                                         const juce::String& key,
+                                                         const juce::File& conditioningWav,
+                                                         const juce::File& outputStemsDir = juce::File(),
+                                                         bool conditioningPrewindowed = false)
+    {
+        juce::DynamicObject::Ptr p = new juce::DynamicObject();
+        const juce::String role = req.role.trim().isNotEmpty() ? req.role.trim() : juce::String("lead");
+        const juce::String mode = normalizeNeuralStemConditioningMode(req.conditioningMode);
+        p->setProperty("role", role);
+        p->setProperty("prompt", req.prompt.trim().isNotEmpty() ? req.prompt.trim() : ("expressive " + role + " stem"));
+        p->setProperty("genre", genre);
+        p->setProperty("bpm", bpm);
+        p->setProperty("key", key.isNotEmpty() ? key : juce::String("C"));
+        p->setProperty("start_bar", juce::jmax(1, req.startBar));
+        p->setProperty("duration_bars", juce::jlimit(1, 32, req.durationBars));
+        if (outputStemsDir != juce::File())
+            p->setProperty("output_dir", outputStemsDir.getFullPathName());
+        if (mode != "prompt_only" && conditioningWav.existsAsFile())
+        {
+            p->setProperty("conditioning_audio_path", conditioningWav.getFullPathName());
+            if (conditioningPrewindowed)
+                p->setProperty("conditioning_prewindowed", true);
+        }
+        return juce::JSON::toString(AgentBridgeClient::buildJsonRpcEnvelope("stems/generate", juce::var(p.get()), reqId), true);
+    }
+
     /** Slice 10C guard: returns true if a generated asset path/ID is a raw single-shot audio file (.wav/.aif/.flac/etc.). */
     static inline bool isSingleShotAudioSamplePath(const juce::String& pathOrId)
     {
@@ -678,7 +731,137 @@ private:
     void handleSaveProducerCritique(const ProducerFeedbackPayload& payload);
     void handleRepairHighlightedRequested(const ProducerFeedbackPayload& payload);
     void requestNeuralStemGeneration(const VisualizationPanel::NeuralStemUiRequest& req);
-    bool addNeuralStemAudioTrack(const juce::String& role, const juce::File& audioFile, int startBar, double bpm);
+    bool addNeuralStemAudioTrack(const juce::String& role,
+                                 const juce::File& audioFile,
+                                 int startBar,
+                                 double bpm,
+                                 bool muteMatchingMidiTrack = false);
+
+    juce::StringArray muteMatchingMidiTracksForStemRole(const juce::String& role)
+    {
+        juce::StringArray mutedNames;
+        const juce::String normRole = role.trim().toLowerCase();
+        if (normRole.isEmpty())
+            return mutedNames;
+        auto& ps = appState.getProjectState();
+        auto mixer = ps.getMixerNode();
+        juce::Array<int> toMute;
+        for (int i = 0; i < mixer.getNumChildren(); ++i)
+        {
+            const auto child = mixer.getChild(i);
+            if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
+                continue;
+            if ((bool)child.getProperty(Project::IDs::mute, false))
+                continue;
+            const int trackIdx = (int)child.getProperty(Project::IDs::index, i);
+            juce::String trackName = child.getProperty(Project::IDs::name).toString().trim();
+            if (trackName.isEmpty())
+                trackName = "Track " + juce::String(trackIdx + 1);
+            juce::String instId = child.getProperty(Project::IDs::instrumentId).toString().trim();
+            if (instId.isEmpty())
+            {
+                const int ch = child.hasProperty(Project::IDs::midiChannel) ? (int)child.getProperty(Project::IDs::midiChannel) : trackIdx;
+                if (ch == 9) instId = "midi:drums";
+                else if (child.hasProperty(Project::IDs::midiProgram))
+                    instId = "gm_program:" + juce::String((int)child.getProperty(Project::IDs::midiProgram, 0));
+            }
+            if (mmg::AudioEngine::doesTrackMatchStemRole(trackName, instId, normRole))
+            {
+                toMute.add(trackIdx);
+                mutedNames.add(trackName);
+            }
+        }
+        if (!toMute.isEmpty())
+        {
+            juce::ScopedValueSetter<bool> syncGuard(suppressProjectMidiSync, true);
+            for (int idx : toMute)
+                ps.setTrackMute(idx, true);
+        }
+        return mutedNames;
+    }
+
+    juce::String formatNeuralStemAddedStatus(const juce::String& roleTitle, int bar, const juce::StringArray& mutedNames) const
+    {
+        juce::String status = "Added Neural " + roleTitle + " stem at Bar " + juce::String(bar);
+        if (!mutedNames.isEmpty())
+        {
+            status += " (muted " + mutedNames.joinIntoString(", ") + ")";
+            if (!audioEngine.isPreferLiveTracksMix() && audioEngine.hasAudioFileLoaded())
+                status += "; switch to Live Mix to drop the baked lead";
+        }
+        return status;
+    }
+
+    void runDeferredNeuralStemBedRender(const VisualizationPanel::NeuralStemUiRequest& req,
+                                        const juce::String& reqId,
+                                        const juce::String& role,
+                                        const juce::String& mode,
+                                        int startBar,
+                                        int bars,
+                                        double bpm,
+                                        const juce::File& stemsDir,
+                                        const juce::File& bedFile)
+    {
+        notifyNeuralStemStatus("Rendering Bar " + juce::String(startBar) + "-" + juce::String(startBar + bars - 1)
+                               + (mode == "rhythm_bed" ? " rhythm bed..." : " full-mix bed..."), AppColours::info, false);
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::Timer::callAfterDelay(30, [safeThis, req, reqId, role, mode, startBar, bars, bpm, stemsDir, bedFile]() {
+            if (safeThis == nullptr) return;
+            mmg::AudioEngine::ConditioningBedResult bedRes;
+            const bool ok = safeThis->audioEngine.renderConditioningBedWav(
+                bedFile, startBar, bars, mode == "rhythm_bed" ? role : juce::String(), &bedRes, 44100.0, 16, bpm);
+            const bool usingBed = ok && bedRes.peakLinear >= 1e-3f;
+            if (!usingBed)
+            {
+                bedFile.deleteFile();
+                safeThis->notifyNeuralStemStatus("Rhythm bed render failed - generating " + formatNeuralStemRoleTitle(role) + " from prompt only", AppColours::warning);
+            }
+            safeThis->dispatchNeuralStemRpc(req, reqId, role, mode, startBar, bpm, stemsDir, bedFile, usingBed);
+        });
+    }
+
+    void dispatchNeuralStemRpc(const VisualizationPanel::NeuralStemUiRequest& req,
+                               const juce::String& reqId,
+                               const juce::String& role,
+                               const juce::String& mode,
+                               int startBar,
+                               double bpm,
+                               const juce::File& stemsDir,
+                               const juce::File& bedFile,
+                               bool usingBed)
+    {
+        const juce::String roleTitle = formatNeuralStemRoleTitle(role);
+        const juce::String suffix = usingBed
+            ? (mode == "rhythm_bed" ? " (conditioned on rhythm bed)..." : " (conditioned on full mix)...")
+            : "...";
+        notifyNeuralStemStatus("Generating Neural " + roleTitle + " stem" + suffix, AppColours::info, false);
+
+        const juce::String endpoint = promptPanel ? promptPanel->getRsiBridgeClient().getEndpointUrl() : juce::String("http://127.0.0.1:8765");
+        const juce::String genre = currentSongGenre.isNotEmpty() ? currentSongGenre : currentGenre;
+        const juce::String payload = buildNeuralStemRpcPayload(req, reqId, genre, bpm, currentSongKey,
+                                                               usingBed ? bedFile : juce::File(),
+                                                               stemsDir, usingBed);
+        const bool muteMatching = req.muteMatchingMidiTrack;
+
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::Thread::launch([safeThis, endpoint, reqId, payload, role, startBar, bpm, bedFile, muteMatching]() {
+            const auto resp = postNeuralStemRpcSync(endpoint, reqId, payload);
+            juce::MessageManager::callAsync([safeThis, resp, role, startBar, bpm, bedFile, muteMatching]() {
+                if (bedFile != juce::File())
+                    bedFile.deleteFile();
+                if (safeThis == nullptr)
+                    return;
+                if (safeThis->visualizationPanel != nullptr)
+                    safeThis->visualizationPanel->refreshRecentFiles();
+                auto* resObj = resp.result.getDynamicObject();
+                const juce::String audioPath = (resp.ok && resObj != nullptr && (bool)resObj->getProperty("ok"))
+                    ? resObj->getProperty("audio_path").toString()
+                    : juce::String();
+                if (audioPath.isEmpty() || !safeThis->addNeuralStemAudioTrack(role, juce::File(audioPath), startBar, bpm, muteMatching))
+                    safeThis->notifyNeuralStemStatus(formatNeuralStemFailure(resp), AppColours::warning);
+            });
+        });
+    }
 
     void notifyNeuralStemStatus(const juce::String& msg, juce::Colour colour, bool showInChat = true)
     {
@@ -712,27 +895,6 @@ private:
             }
         }
         return out.trim();
-    }
-
-    static inline juce::String buildNeuralStemRpcPayload(const VisualizationPanel::NeuralStemUiRequest& req,
-                                                         const juce::String& reqId,
-                                                         const juce::String& genre,
-                                                         double bpm,
-                                                         const juce::String& key,
-                                                         const juce::File& conditioningWav)
-    {
-        juce::DynamicObject::Ptr p = new juce::DynamicObject();
-        const juce::String role = req.role.trim().isNotEmpty() ? req.role.trim() : juce::String("lead");
-        p->setProperty("role", role);
-        p->setProperty("prompt", req.prompt.trim().isNotEmpty() ? req.prompt.trim() : ("expressive " + role + " stem"));
-        p->setProperty("genre", genre);
-        p->setProperty("bpm", bpm);
-        p->setProperty("key", key.isNotEmpty() ? key : juce::String("C"));
-        p->setProperty("start_bar", juce::jmax(1, req.startBar));
-        p->setProperty("duration_bars", juce::jlimit(1, 32, req.durationBars));
-        if (conditioningWav.existsAsFile())
-            p->setProperty("conditioning_audio_path", conditioningWav.getFullPathName());
-        return juce::JSON::toString(AgentBridgeClient::buildJsonRpcEnvelope("stems/generate", juce::var(p.get()), reqId), true);
     }
 
     static inline juce::String formatNeuralStemFailure(const AgentBridgeClient::RpcResponse& resp)

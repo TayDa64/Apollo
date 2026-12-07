@@ -443,6 +443,223 @@ void MidiPlayer::setPosition(double positionInSeconds)
     synth.allNotesOff(0, false);
 }
 
+uint16_t MidiPlayer::getActiveNoteChannelMask(double startSec, double endSec) const
+{
+    const juce::ScopedLock sl(playbackLock);
+    if (!midiLoaded || combinedSequence.getNumEvents() <= 0 || endSec <= startSec)
+        return 0;
+
+    std::array<std::array<int, 128>, numMidiChannels> activeCount {};
+    uint16_t mask = 0;
+    bool checkedSustainingAfterStart = false;
+
+    auto markSustainingChannels = [&]()
+    {
+        for (int ch = 0; ch < numMidiChannels; ++ch)
+        {
+            if ((mask & static_cast<uint16_t>(1u << ch)) != 0)
+                continue;
+            for (int note = 0; note < 128; ++note)
+            {
+                if (activeCount[(size_t)ch][(size_t)note] > 0)
+                {
+                    mask |= static_cast<uint16_t>(1u << ch);
+                    break;
+                }
+            }
+        }
+    };
+
+    const int numEvents = combinedSequence.getNumEvents();
+    for (int i = 0; i < numEvents; ++i)
+    {
+        const auto& msg = combinedSequence.getEventPointer(i)->message;
+        const double t = msg.getTimeStamp();
+
+        if (!checkedSustainingAfterStart && t > startSec)
+        {
+            markSustainingChannels();
+            checkedSustainingAfterStart = true;
+        }
+
+        if (t >= endSec)
+            break;
+
+        if (msg.isMetaEvent())
+            continue;
+
+        const int ch = msg.getChannel() - 1;
+        if (ch < 0 || ch >= numMidiChannels)
+            continue;
+
+        if (msg.isNoteOn(false))
+        {
+            const int note = msg.getNoteNumber();
+            if (note >= 0 && note < 128)
+                activeCount[(size_t)ch][(size_t)note]++;
+
+            if (t >= startSec)
+                mask |= static_cast<uint16_t>(1u << ch);
+        }
+        else if (msg.isNoteOff(true))
+        {
+            const int note = msg.getNoteNumber();
+            if (note >= 0 && note < 128 && activeCount[(size_t)ch][(size_t)note] > 0)
+                activeCount[(size_t)ch][(size_t)note]--;
+        }
+        else if (msg.isAllNotesOff() || msg.isAllSoundOff())
+        {
+            activeCount[(size_t)ch].fill(0);
+        }
+    }
+
+    if (!checkedSustainingAfterStart)
+        markSustainingChannels();
+
+    return mask;
+}
+
+void MidiPlayer::seekWithStateChase(double positionSeconds)
+{
+    const juce::ScopedLock sl(playbackLock);
+    if (extendBeyondEnd.load() || totalDurationSeconds <= 0.0)
+        currentPositionSeconds = juce::jmax(0.0, positionSeconds);
+    else
+        currentPositionSeconds = juce::jlimit(0.0, totalDurationSeconds, positionSeconds);
+
+    synth.allNotesOff(0, false);
+    resetBankSelectState();
+
+    static constexpr int kTrackedCcs[8] = { 1, 5, 7, 10, 11, 64, 65, 74 };
+
+    std::array<std::array<int, 128>, numMidiChannels> activeCount {};
+    std::array<std::array<float, 128>, numMidiChannels> activeVel {};
+    std::array<int, numMidiChannels> lastProgram {};
+    std::array<int, numMidiChannels> lastProgramBank {};
+    std::array<int, numMidiChannels> lastPitchWheel {};
+    std::array<bool, numMidiChannels> hasPitchWheel {};
+    std::array<std::array<int, 8>, numMidiChannels> lastCcValue {};
+    std::array<std::array<bool, 8>, numMidiChannels> hasCcValue {};
+
+    lastProgram.fill(-1);
+    lastProgramBank.fill(0);
+    lastPitchWheel.fill(8192);
+
+    const int numEvents = combinedSequence.getNumEvents();
+    currentEventIndex = numEvents;
+
+    for (int i = 0; i < numEvents; ++i)
+    {
+        const auto& msg = combinedSequence.getEventPointer(i)->message;
+        if (msg.getTimeStamp() >= currentPositionSeconds)
+        {
+            currentEventIndex = i;
+            break;
+        }
+
+        if (msg.isMetaEvent())
+            continue;
+
+        const int ch = msg.getChannel() - 1;
+        if (ch < 0 || ch >= numMidiChannels)
+            continue;
+
+        if (msg.isController())
+        {
+            applyBankSelectMessage(msg);
+            const int cc = msg.getControllerNumber();
+            const int val = juce::jlimit(0, 127, msg.getControllerValue());
+            for (int k = 0; k < 8; ++k)
+            {
+                if (kTrackedCcs[k] == cc)
+                {
+                    lastCcValue[(size_t)ch][(size_t)k] = val;
+                    hasCcValue[(size_t)ch][(size_t)k] = true;
+                    break;
+                }
+            }
+            if (cc == 120 || cc == 123)
+                activeCount[(size_t)ch].fill(0);
+        }
+        else if (msg.isProgramChange())
+        {
+            lastProgram[(size_t)ch] = msg.getProgramChangeNumber();
+            lastProgramBank[(size_t)ch] = getEffectiveBankForChannelIndex(ch);
+        }
+        else if (msg.isPitchWheel())
+        {
+            lastPitchWheel[(size_t)ch] = msg.getPitchWheelValue();
+            hasPitchWheel[(size_t)ch] = true;
+        }
+        else if (msg.isNoteOn(false))
+        {
+            const int note = msg.getNoteNumber();
+            if (note >= 0 && note < 128)
+            {
+                activeCount[(size_t)ch][(size_t)note]++;
+                activeVel[(size_t)ch][(size_t)note] = msg.getVelocity() / 127.0f;
+            }
+        }
+        else if (msg.isNoteOff(true))
+        {
+            const int note = msg.getNoteNumber();
+            if (note >= 0 && note < 128 && activeCount[(size_t)ch][(size_t)note] > 0)
+                activeCount[(size_t)ch][(size_t)note]--;
+        }
+    }
+
+    const bool shouldTriggerInternalSynth = renderInternalSynth.load();
+    for (int ch = 0; ch < numMidiChannels; ++ch)
+    {
+        if (lastProgram[(size_t)ch] >= 0 && midiListener != nullptr)
+            midiListener->midiProgramChange(ch, lastProgram[(size_t)ch], lastProgramBank[(size_t)ch]);
+
+        if (midiListener != nullptr)
+        {
+            for (int k = 0; k < 8; ++k)
+            {
+                if (hasCcValue[(size_t)ch][(size_t)k])
+                    midiListener->midiControlChange(ch, kTrackedCcs[k], lastCcValue[(size_t)ch][(size_t)k], 0);
+            }
+
+            if (hasPitchWheel[(size_t)ch])
+                midiListener->midiPitchWheel(ch, lastPitchWheel[(size_t)ch], 0);
+        }
+
+        for (int note = 0; note < 128; ++note)
+        {
+            if (activeCount[(size_t)ch][(size_t)note] > 0)
+            {
+                const float vel = activeVel[(size_t)ch][(size_t)note];
+                if (midiListener != nullptr)
+                    midiListener->midiNoteOnAtOffset(ch, note, vel, 0);
+                if (shouldTriggerInternalSynth)
+                    synth.noteOn(ch + 1, note, vel);
+            }
+        }
+    }
+}
+
+void MidiPlayer::advancePositionWithoutReset(double positionSeconds)
+{
+    const juce::ScopedLock sl(playbackLock);
+    if (extendBeyondEnd.load() || totalDurationSeconds <= 0.0)
+        currentPositionSeconds = juce::jmax(0.0, positionSeconds);
+    else
+        currentPositionSeconds = juce::jlimit(0.0, totalDurationSeconds, positionSeconds);
+
+    const int numEvents = combinedSequence.getNumEvents();
+    currentEventIndex = numEvents;
+    for (int i = 0; i < numEvents; ++i)
+    {
+        if (combinedSequence.getEventPointer(i)->message.getTimeStamp() >= currentPositionSeconds)
+        {
+            currentEventIndex = i;
+            break;
+        }
+    }
+}
+
 //==============================================================================
 void MidiPlayer::renderNextBlock(juce::AudioBuffer<float>& buffer, int numSamples)
 {

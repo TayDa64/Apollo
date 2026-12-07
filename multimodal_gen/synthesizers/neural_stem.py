@@ -59,6 +59,9 @@ DEFAULT_STEM_LICENSE_ID = "Apache-2.0"
 DEFAULT_PROBE_TIMEOUT_SECONDS = 3.0
 DEFAULT_GENERATE_TIMEOUT_SECONDS = 120.0
 DEFAULT_PEAK_CEILING_LINEAR = 0.891  # ~ -1.0 dBFS
+DEFAULT_RETURN_STEM_CEILING_LINEAR = 0.841  # ~ -1.5 dBFS (attenuate-only)
+DEFAULT_RETURN_STEM_FADE_MS = 10.0
+MAX_SHORTFALL_PAD_SECONDS = 0.5
 
 _VALID_BACKENDS = frozenset(STEM_BACKENDS)
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -324,6 +327,191 @@ def extract_conditioning_bed_wav(
     return _atomic_write_bytes(dst, buf.getvalue())
 
 
+def prepare_prewindowed_conditioning_wav(
+    source_wav_path: Union[str, Path],
+    duration_bars: int,
+    bpm: float,
+    temp_output_path: Union[str, Path],
+    beats_per_bar: int = 4,
+) -> Tuple[Path, bool]:
+    """Prepare an already-windowed (``t=0`` = ``start_bar``) conditioning bed WAV.
+
+    Returns ``(path_to_use, created_temp_file)``:
+    - If ``source_wav_path`` already matches the requested bar window within
+      ``+/- 1`` sample frame, returns ``(Path(source_wav_path), False)`` with
+      zero re-encoding (byte-identical pass-through).
+    - Otherwise trims or zero-pads strictly from ``start_bar=1`` (``t=0``) into
+      ``temp_output_path`` and returns ``(temp_output_path, True)``.
+    """
+    src = Path(source_wav_path)
+    dst = Path(temp_output_path)
+
+    if isinstance(duration_bars, bool) or duration_bars < 1:
+        raise ValueError(f"duration_bars must be an integer >= 1, got {duration_bars!r}")
+    if isinstance(beats_per_bar, bool) or beats_per_bar < 1:
+        raise ValueError(f"beats_per_bar must be an integer >= 1, got {beats_per_bar!r}")
+    if isinstance(bpm, bool) or not math.isfinite(float(bpm)) or float(bpm) <= 0.0:
+        raise ValueError(f"bpm must be finite and > 0, got {bpm!r}")
+
+    if not src.is_file():
+        return src, False
+
+    try:
+        with wave.open(str(src), "rb") as reader:
+            nchannels = reader.getnchannels()
+            sampwidth = reader.getsampwidth()
+            framerate = reader.getframerate()
+            total_frames = reader.getnframes()
+    except (wave.Error, OSError, EOFError):
+        return src, False
+
+    if nchannels < 1 or sampwidth not in (1, 2, 3, 4) or framerate < 8000:
+        return src, False
+
+    duration_sec = float(duration_bars) * float(beats_per_bar) * 60.0 / float(bpm)
+    target_frames = max(1, int(round(duration_sec * framerate)))
+    if abs(total_frames - target_frames) <= 1:
+        return src, False
+
+    sliced = extract_conditioning_bed_wav(
+        source_wav_path=src,
+        start_bar=1,
+        duration_bars=duration_bars,
+        bpm=bpm,
+        output_wav_path=dst,
+        beats_per_bar=beats_per_bar,
+    )
+    if sliced is not None:
+        return sliced, True
+    return src, False
+
+
+def _decode_signed_pcm(raw_frames: bytes, sampwidth: int, sample_count: int) -> list[int]:
+    """Decode signed 16/24/32-bit (or unsigned 8-bit centered) PCM bytes to integers."""
+    if sampwidth == 2:
+        return list(struct.unpack(f"<{sample_count}h", raw_frames[: sample_count * 2]))
+    if sampwidth == 4:
+        return list(struct.unpack(f"<{sample_count}i", raw_frames[: sample_count * 4]))
+    if sampwidth == 3:
+        mv = memoryview(raw_frames)
+        return [
+            int.from_bytes(mv[idx : idx + 3], byteorder="little", signed=True)
+            for idx in range(0, sample_count * 3, 3)
+        ]
+    if sampwidth == 1:
+        return [b - 128 for b in raw_frames[:sample_count]]
+    raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+
+
+def _encode_signed_pcm(samples: list[float], sampwidth: int) -> bytes:
+    """Encode float sample values back into little-endian PCM bytes."""
+    if sampwidth == 2:
+        clamped = [max(-32767, min(32767, int(round(s)))) for s in samples]
+        return struct.pack(f"<{len(clamped)}h", *clamped)
+    if sampwidth == 4:
+        max_i32 = 2147483647
+        clamped = [max(-max_i32, min(max_i32, int(round(s)))) for s in samples]
+        return struct.pack(f"<{len(clamped)}i", *clamped)
+    if sampwidth == 3:
+        max_i24 = 8388607
+        out = bytearray(len(samples) * 3)
+        pos = 0
+        for s in samples:
+            val = max(-max_i24, min(max_i24, int(round(s))))
+            out[pos : pos + 3] = val.to_bytes(3, byteorder="little", signed=True)
+            pos += 3
+        return bytes(out)
+    if sampwidth == 1:
+        return bytes(max(0, min(255, int(round(s)) + 128)) for s in samples)
+    raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+
+
+def condition_stem_pcm(
+    raw_frames: bytes,
+    *,
+    nchannels: int,
+    sampwidth: int,
+    sample_rate: int,
+    expected_duration_seconds: Optional[float] = None,
+    fade_ms: float = DEFAULT_RETURN_STEM_FADE_MS,
+) -> Tuple[bytes, int]:
+    """Pure-stdlib return-stem DSP conditioning for 16/24/32-bit PCM frames.
+
+    Applies in order:
+    1. Exact trim if ``actual_frames > target_frames`` (when ``expected_duration_seconds > 0``);
+       zero-pads ONLY small rounding shortfalls (``<= 0.5 s``) so intentionally short clips
+       are never expanded.
+    2. Per-channel DC mean subtraction (zero-phase, drives ``|mean| < 1e-4``).
+    3. Raised-cosine anti-click head & tail micro-fades (default ``10.0 ms``).
+
+    Returns ``(conditioned_pcm_bytes, frame_count)``.
+    """
+    if nchannels < 1:
+        raise ValueError(f"nchannels must be >= 1, got {nchannels!r}")
+    if sampwidth not in (1, 2, 3, 4):
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+    if sample_rate < 1:
+        raise ValueError(f"sample_rate must be >= 1, got {sample_rate!r}")
+
+    frame_size = nchannels * sampwidth
+    actual_frames = len(raw_frames) // frame_size
+    if actual_frames <= 0:
+        return b"", 0
+
+    pcm = raw_frames[: actual_frames * frame_size]
+
+    # 1. Exact trim overshoot; zero-pad ONLY small rounding shortfalls (<= 0.5 s)
+    if (
+        expected_duration_seconds is not None
+        and not isinstance(expected_duration_seconds, bool)
+        and math.isfinite(float(expected_duration_seconds))
+        and float(expected_duration_seconds) > 0.0
+    ):
+        target_frames = max(1, int(round(float(expected_duration_seconds) * sample_rate)))
+        max_pad_frames = int(round(MAX_SHORTFALL_PAD_SECONDS * sample_rate))
+        if actual_frames > target_frames:
+            pcm = pcm[: target_frames * frame_size]
+            actual_frames = target_frames
+        elif 0 < (target_frames - actual_frames) <= max_pad_frames:
+            missing_frames = target_frames - actual_frames
+            pad_byte = b"\x80" if sampwidth == 1 else b"\x00"
+            pcm = pcm + (pad_byte * (missing_frames * frame_size))
+            actual_frames = target_frames
+
+    sample_count = actual_frames * nchannels
+    decoded = _decode_signed_pcm(pcm, sampwidth, sample_count)
+
+    # 2. Per-channel DC mean subtraction
+    inv_frames = 1.0 / float(actual_frames)
+    if nchannels == 1:
+        mean0 = sum(decoded) * inv_frames
+        work: list[float] = [s - mean0 for s in decoded]
+    else:
+        work = [float(s) for s in decoded]
+        for ch in range(nchannels):
+            ch_slice = decoded[ch::nchannels]
+            ch_mean = sum(ch_slice) * inv_frames
+            work[ch::nchannels] = [s - ch_mean for s in ch_slice]
+
+    # 3. Raised-cosine anti-click micro-fades on head & tail
+    if not isinstance(fade_ms, bool) and math.isfinite(float(fade_ms)) and float(fade_ms) > 0.0:
+        fade_frames = min(
+            actual_frames // 2,
+            int(round((float(fade_ms) / 1000.0) * sample_rate)),
+        )
+        if fade_frames > 0:
+            denom = float(max(1, fade_frames))
+            for i in range(fade_frames):
+                gain = 0.5 * (1.0 - math.cos(math.pi * i / denom))
+                head_base = i * nchannels
+                tail_base = (actual_frames - 1 - i) * nchannels
+                for ch in range(nchannels):
+                    work[head_base + ch] *= gain
+                    work[tail_base + ch] *= gain
+
+    return _encode_signed_pcm(work, sampwidth), actual_frames
+
+
 def _normalize_pcm_frames(
     raw_frames: bytes,
     sampwidth: int,
@@ -400,8 +588,15 @@ def validate_and_normalize_wav_bytes(
     wav_bytes: bytes,
     target_path: Union[str, Path],
     ceiling_linear: float = DEFAULT_PEAK_CEILING_LINEAR,
+    condition: bool = False,
+    expected_duration_seconds: Optional[float] = None,
 ) -> Tuple[Path, int, float]:
-    """Verify RIFF/WAVE header, peak-normalize above ``ceiling_linear``, and write atomically.
+    """Verify RIFF/WAVE header, optionally condition PCM, peak-normalize above ``ceiling_linear``, and write atomically.
+
+    When ``condition=False`` (default), preserves byte-identical backward-compatible behavior.
+    When ``condition=True``, runs ``condition_stem_pcm`` (trim/shortfall-pad, per-channel DC
+    removal, and 10 ms raised-cosine head/tail anti-click fades) prior to attenuate-only peak
+    normalization.
 
     Returns ``(saved_path, sample_rate, duration_seconds)``.
     """
@@ -433,6 +628,14 @@ def validate_and_normalize_wav_bytes(
         raise ValueError("WAV payload contains zero audio frames")
 
     frames = frames[: actual_frames * frame_size]
+    if condition:
+        frames, actual_frames = condition_stem_pcm(
+            frames,
+            nchannels=nchannels,
+            sampwidth=sampwidth,
+            sample_rate=sample_rate,
+            expected_duration_seconds=expected_duration_seconds,
+        )
     normalized_frames = _normalize_pcm_frames(frames, sampwidth, float(ceiling_linear))
 
     out_buf = io.BytesIO()
@@ -695,6 +898,9 @@ class NeuralStemProvider:
         saved_path, sample_rate, duration_sec = validate_and_normalize_wav_bytes(
             wav_bytes,
             target_path,
+            ceiling_linear=DEFAULT_RETURN_STEM_CEILING_LINEAR,
+            condition=True,
+            expected_duration_seconds=req.duration_seconds,
         )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return NeuralStemResponseV1(
@@ -979,11 +1185,16 @@ __all__ = [
     "DEFAULT_PROBE_TIMEOUT_SECONDS",
     "DEFAULT_GENERATE_TIMEOUT_SECONDS",
     "DEFAULT_PEAK_CEILING_LINEAR",
+    "DEFAULT_RETURN_STEM_CEILING_LINEAR",
+    "DEFAULT_RETURN_STEM_FADE_MS",
+    "MAX_SHORTFALL_PAD_SECONDS",
     "StemCallback",
     "StemProviderConfig",
     "load_stem_provider_config",
     "save_stem_provider_config",
     "extract_conditioning_bed_wav",
+    "prepare_prewindowed_conditioning_wav",
+    "condition_stem_pcm",
     "validate_and_normalize_wav_bytes",
     "NeuralStemProvider",
 ]

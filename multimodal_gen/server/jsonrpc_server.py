@@ -1887,15 +1887,23 @@ class MusicGenJSONRPCServer:
         }
 
     def _handle_stems_generate(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Validate ``NeuralStemRequestV1``, slice conditioning WAV if present, and generate stem."""
+        """Validate ``NeuralStemRequestV1``, prepare conditioning WAV if present, and generate stem."""
         from pydantic import ValidationError
         from apollo_colab_kit.schemas.neural_stem import NeuralStemRequestV1
-        from ..synthesizers.neural_stem import extract_conditioning_bed_wav
+        from ..synthesizers.neural_stem import (
+            extract_conditioning_bed_wav,
+            prepare_prewindowed_conditioning_wav,
+        )
 
         if not params.get("role"):
             raise TypeError("Missing required param: role")
         if not params.get("prompt"):
             raise TypeError("Missing required param: prompt")
+
+        # Handler-only flag (never passed into frozen NeuralStemRequestV1 schema)
+        conditioning_prewindowed = self._parse_bool(
+            params.get("conditioning_prewindowed"), False
+        )
 
         req_payload: Dict[str, Any] = {
             "request_id": str(params.get("request_id") or f"stem_{uuid.uuid4().hex[:10]}"),
@@ -1940,27 +1948,56 @@ class MusicGenJSONRPCServer:
             out_dir = Path(__file__).resolve().parents[2] / "output" / "neural_stems"
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        # Slice bar-aligned conditioning WAV window when a source WAV file is provided
-        if (
-            stem_req.conditioning_audio_path
-            and not stem_req.conditioning_audio_base64
-            and Path(stem_req.conditioning_audio_path).is_file()
-        ):
-            cond_slice_path = out_dir / f"_cond_{stem_req.request_id}_bar{stem_req.start_bar}.wav"
-            sliced = extract_conditioning_bed_wav(
-                source_wav_path=stem_req.conditioning_audio_path,
-                start_bar=stem_req.start_bar,
-                duration_bars=stem_req.duration_bars,
-                bpm=stem_req.bpm,
-                output_wav_path=cond_slice_path,
-            )
-            if sliced is not None:
-                updated_payload = stem_req.model_dump(mode="python")
-                updated_payload["conditioning_audio_path"] = str(sliced)
-                stem_req = NeuralStemRequestV1.model_validate(updated_payload)
+        # Keep temp conditioning slices strictly out of out_dir (RecentFilesPanel skips _runtime/)
+        bed_temp_dir = out_dir.parent / "_runtime" / "stem_beds"
+        temp_cond_path: Optional[Path] = None
 
-        provider = self._get_neural_stem_provider()
-        resp = provider.generate_stem(stem_req, output_dir=out_dir)
+        try:
+            if (
+                stem_req.conditioning_audio_path
+                and not stem_req.conditioning_audio_base64
+                and Path(stem_req.conditioning_audio_path).is_file()
+            ):
+                cond_slice_path = (
+                    bed_temp_dir
+                    / f"_cond_{stem_req.request_id}_bar{stem_req.start_bar}.wav"
+                )
+                if conditioning_prewindowed:
+                    cond_path_to_use, created_temp = prepare_prewindowed_conditioning_wav(
+                        source_wav_path=stem_req.conditioning_audio_path,
+                        duration_bars=stem_req.duration_bars,
+                        bpm=stem_req.bpm,
+                        temp_output_path=cond_slice_path,
+                    )
+                    if created_temp:
+                        temp_cond_path = cond_path_to_use
+                        updated_payload = stem_req.model_dump(mode="python")
+                        updated_payload["conditioning_audio_path"] = str(cond_path_to_use)
+                        stem_req = NeuralStemRequestV1.model_validate(updated_payload)
+                else:
+                    sliced = extract_conditioning_bed_wav(
+                        source_wav_path=stem_req.conditioning_audio_path,
+                        start_bar=stem_req.start_bar,
+                        duration_bars=stem_req.duration_bars,
+                        bpm=stem_req.bpm,
+                        output_wav_path=cond_slice_path,
+                    )
+                    if sliced is not None:
+                        temp_cond_path = sliced
+                        updated_payload = stem_req.model_dump(mode="python")
+                        updated_payload["conditioning_audio_path"] = str(sliced)
+                        stem_req = NeuralStemRequestV1.model_validate(updated_payload)
+
+            provider = self._get_neural_stem_provider()
+            resp = provider.generate_stem(stem_req, output_dir=out_dir)
+        finally:
+            if temp_cond_path is not None:
+                try:
+                    if temp_cond_path.exists():
+                        temp_cond_path.unlink()
+                except OSError:
+                    pass
+
         resp_dict = (
             resp.to_schema_dict()
             if hasattr(resp, "to_schema_dict")

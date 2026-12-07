@@ -169,18 +169,22 @@ public:
     void refreshTrackTakeBadges();
     std::function<void()> onToggleTakeLanesRequested;
 
-    /** Slice 12: Compact + Stem Arrange trigger & lightweight bar-aligned stem request dialog. */
+    /** Slice 12/15: Compact + Stem Arrange trigger & lightweight bar-aligned stem request dialog. */
     struct NeuralStemUiRequest
     {
         juce::String role;
         juce::String prompt;
         int startBar = 1;
         int durationBars = 8;
+        juce::String conditioningMode = "rhythm_bed"; // "rhythm_bed" | "full_mix" | "prompt_only"
+        bool muteMatchingMidiTrack = true;
     };
     std::function<void(const NeuralStemUiRequest&)> onGenerateNeuralStemRequested;
     std::function<void()> onOpenStemSetupRequested;
     bool isGenerateStemButtonVisible() const noexcept { return generateStemButton.isVisible(); }
     void triggerGenerateNeuralStemForTest(const NeuralStemUiRequest& req);
+    juce::String describeStemBed(const juce::String& role, const juce::String& conditioningMode) const;
+    bool hasMatchingMidiTrackForRole(const juce::String& role) const;
 
     /** Slice 7 (#6): Render glowing section & track highlights on the Arranger timeline. */
     void setHighlightedSections(const juce::StringArray& sectionNames,

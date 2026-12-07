@@ -2168,6 +2168,8 @@ void MainComponent::syncTrackAudioFromProjectState()
         // Explicitly push mix parameters (volume, pan, mute, solo) for EVERY MIDI track
         if (auto* track = audioEngine.getTrack(audioTrackIndex))
         {
+            if (roleHint.isNotEmpty())
+                track->setName(roleHint);
             track->setVolume((float)(double)child.getProperty(Project::IDs::volume, 0.8f));
             track->setPan((float)(double)child.getProperty(Project::IDs::pan, 0.0f));
             track->setMute((bool)child.getProperty(Project::IDs::mute, false));
@@ -9557,7 +9559,7 @@ void MainComponent::sendTakePreferenceRsiAsync(const juce::String& track, const 
     }).detach();
 }
 
-bool MainComponent::addNeuralStemAudioTrack(const juce::String& role, const juce::File& audioFile, int startBar, double bpm)
+bool MainComponent::addNeuralStemAudioTrack(const juce::String& role, const juce::File& audioFile, int startBar, double bpm, bool muteMatchingMidiTrack)
 {
     std::unique_ptr<juce::AudioFormatReader> reader(audioFile.existsAsFile() ? audioEngine.getAudioFormatManager().createReaderFor(audioFile) : nullptr);
     if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
@@ -9571,10 +9573,11 @@ bool MainComponent::addNeuralStemAudioTrack(const juce::String& role, const juce
     ps.addAudioClip(trackIdx, {}, "Neural " + roleTitle, audioFile.getFullPathName(),
                     static_cast<double>(bar - 1) * 4.0, bpm > 0.0 ? bpm : 120.0, 0.0,
                     static_cast<double>(reader->lengthInSamples) / reader->sampleRate);
+    const juce::StringArray mutedNames = muteMatchingMidiTrack ? muteMatchingMidiTracksForStemRole(role) : juce::StringArray();
     hydrateAudioTracksFromProjectState(false);
     if (visualizationPanel != nullptr)
         visualizationPanel->refreshArrangementView();
-    notifyNeuralStemStatus("Added Neural " + roleTitle + " stem at Bar " + juce::String(bar), AppColours::success);
+    notifyNeuralStemStatus(formatNeuralStemAddedStatus(roleTitle, bar, mutedNames), AppColours::success);
     return true;
 }
 
@@ -9582,23 +9585,20 @@ void MainComponent::requestNeuralStemGeneration(const VisualizationPanel::Neural
 {
     const double bpm = static_cast<double>(juce::jlimit(40, 240, appState.getBPM()));
     const int startBar = juce::jmax(1, req.startBar);
+    const int bars = juce::jlimit(1, 32, req.durationBars);
     const juce::String role = req.role.trim().isNotEmpty() ? req.role.trim() : juce::String("lead");
-    const juce::String endpoint = promptPanel ? promptPanel->getRsiBridgeClient().getEndpointUrl() : juce::String("http://127.0.0.1:8765");
+    const juce::String mode = normalizeNeuralStemConditioningMode(req.conditioningMode);
     const juce::String reqId = "stem_" + juce::Uuid().toString().substring(0, 8);
-    const juce::String payload = buildNeuralStemRpcPayload(req, reqId, currentSongGenre.isNotEmpty() ? currentSongGenre : currentGenre, bpm, currentSongKey, appState.getGeneratedAudioFile());
-    notifyNeuralStemStatus("Generating Neural " + formatNeuralStemRoleTitle(role) + " stem...", AppColours::info, false);
-
-    juce::Component::SafePointer<MainComponent> safeThis(this);
-    juce::Thread::launch([safeThis, endpoint, reqId, payload, role, startBar, bpm]() {
-        const auto resp = postNeuralStemRpcSync(endpoint, reqId, payload);
-        juce::MessageManager::callAsync([safeThis, resp, role, startBar, bpm]() {
-            if (safeThis == nullptr) return;
-            auto* resObj = resp.result.getDynamicObject();
-            const juce::String audioPath = (resp.ok && resObj != nullptr && (bool)resObj->getProperty("ok")) ? resObj->getProperty("audio_path").toString() : juce::String();
-            if (audioPath.isEmpty() || !safeThis->addNeuralStemAudioTrack(role, juce::File(audioPath), startBar, bpm))
-                safeThis->notifyNeuralStemStatus(formatNeuralStemFailure(resp), AppColours::warning);
-        });
-    });
+    const juce::File outRoot = resolveDefaultOutputDir();
+    const juce::File stemsDir = outRoot.getChildFile("stems");
+    const juce::File bedDir = outRoot.getChildFile("_runtime").getChildFile("stem_beds");
+    stemsDir.createDirectory();
+    bedDir.createDirectory();
+    cleanupStaleStemBeds(bedDir);
+    if (mode == "prompt_only")
+        dispatchNeuralStemRpc(req, reqId, role, mode, startBar, bpm, stemsDir, juce::File(), false);
+    else
+        runDeferredNeuralStemBedRender(req, reqId, role, mode, startBar, bars, bpm, stemsDir, bedDir.getChildFile(reqId + "_bed.wav"));
 }
 
 //==============================================================================
@@ -9650,7 +9650,7 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
                              || property == Project::IDs::pan
                              || property == Project::IDs::mute
                              || property == Project::IDs::solo);
-        if (isMixProp)
+        if (isMixProp || property == Project::IDs::name)
         {
             const int audioTrackIndex = tree.hasProperty(Project::IDs::midiChannel)
                 ? (int)tree.getProperty(Project::IDs::midiChannel)
@@ -9669,11 +9669,14 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
                     track->setMute((bool)tree.getProperty(property));
                 else if (property == Project::IDs::solo)
                     track->setSolo((bool)tree.getProperty(property));
+                else if (property == Project::IDs::name)
+                    track->setName(tree.getProperty(property).toString());
             }
 
             // Option A: Auto-switch from stereo Master WAV to live per-track MIDI mix
             // when the user edits a MIDI track's Vol / Pan / Mute / Solo so controls are heard live.
-            if (!suppressProjectMidiSync
+            if (isMixProp
+                && !suppressProjectMidiSync
                 && audioEngine.hasAudioFileLoaded()
                 && audioEngine.hasMidiLoaded()
                 && !audioEngine.isPreferLiveTracksMix())

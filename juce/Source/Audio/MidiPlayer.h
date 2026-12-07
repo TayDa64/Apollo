@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_audio_formats/juce_audio_formats.h>
@@ -159,6 +160,21 @@ public:
     
     /** Set playback position in seconds */
     void setPosition(double positionInSeconds);
+
+    /** Scan combinedSequence and return a 16-bit channel mask (bit ch = 0-based MIDI channel)
+        of all channels that have at least one NoteOn (velocity > 0) whose duration overlaps
+        the half-open interval [startSec, endSec). */
+    uint16_t getActiveNoteChannelMask(double startSec, double endSec) const;
+
+    /** Seek to positionSeconds while chasing MIDI state over [0, positionSeconds):
+        restores Bank Select (CC0/CC32), latest ProgramChange, tracked CCs (1, 5, 7, 10, 11,
+        64, 65, 74), PitchWheel, and triggers midiNoteOnAtOffset(..., 0) for notes still
+        sustaining at positionSeconds. Sets currentEventIndex to first event >= positionSeconds. */
+    void seekWithStateChase(double positionSeconds);
+
+    /** Advance currentPositionSeconds and update currentEventIndex to the first event at
+        >= positionSeconds WITHOUT silencing voices or resetting bank/controller state. */
+    void advancePositionWithoutReset(double positionSeconds);
     
     /** Get current playback position in seconds */
     double getPosition() const { return currentPositionSeconds; }

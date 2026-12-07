@@ -4072,6 +4072,631 @@ void testSlice14NonDestructiveAudioImportFxExportAndPersistence()
               << ", reloadCorr=" << reloadCorr
               << ", reloadDeltaDb=" << reloadDeltaDb << " dB" << std::endl;
 }
+
+//==============================================================================
+// [TEST 23] Slice 15 Rhythm-Bed Conditioning Gates (G15-3b, G15-1, G15-2, G15-3)
+//==============================================================================
+double measureGoertzelDb(const juce::AudioBuffer<float>& buf,
+                         double sr,
+                         double targetHz,
+                         int startSample,
+                         int numSamples)
+{
+    const int n = juce::jmin(numSamples, buf.getNumSamples() - startSample);
+    if (n <= 0 || buf.getNumChannels() <= 0)
+        return -140.0;
+
+    const double omega = juce::MathConstants<double>::twoPi * targetHz / sr;
+    const double coeff = 2.0 * std::cos(omega);
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        double sample = 0.0;
+        for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+            sample += static_cast<double>(buf.getSample(ch, startSample + i));
+        sample /= static_cast<double>(buf.getNumChannels());
+
+        const double w = 0.5 * (1.0 - std::cos(juce::MathConstants<double>::twoPi * static_cast<double>(i)
+                                               / static_cast<double>(juce::jmax(1, n - 1))));
+        s0 = sample * w + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+
+    const double power = juce::jmax(s1 * s1 + s2 * s2 - coeff * s1 * s2, 0.0);
+    const double mag = std::sqrt(power) / juce::jmax(1.0, static_cast<double>(n) * 0.25);
+    return 20.0 * std::log10(juce::jmax(mag, 1e-7));
+}
+
+void testSlice15RhythmBedConditioningGates()
+{
+    std::cout << "[TEST 23] Slice 15 Rhythm-Bed Conditioning Gates (G15-3b, G15-1, G15-2, G15-3)..." << std::endl;
+
+    ScopedTempDir tmp("apollo_s15_bed_gates");
+    constexpr double sr = 44100.0;
+    constexpr double bpm = 120.0;
+    constexpr int tpq = 480;
+
+    // -------------------------------------------------------------------------
+    // G15-3b: Deterministic whole-word stem role matcher (exhaustive table)
+    // -------------------------------------------------------------------------
+    {
+        // Lead matches
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Whine Lead", "", "lead") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Lead", "", "lead") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Neural Lead", "", "lead") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Track 1", "analog:classic_saw_lead", "lead") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Solo", "", "lead") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Track 3", "gm_program:80", "lead") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("LD1", "", "lead") == true);
+
+        // Lead non-matches (whole-word, vocal guard, drum/bass/keys guards, empty role)
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Leadership", "", "lead") == false);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Pleading", "", "lead") == false);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Drums", "", "lead") == false);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Bass", "", "lead") == false);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Rhodes Keys", "", "lead") == false);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Lead Vocal", "", "lead") == false);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Backing Vocals", "", "lead") == false);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Lead", "", "") == false);
+
+        // Solo
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Guitar Solo", "", "solo") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Whine Lead", "", "solo") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Lead Vocal", "", "solo") == false);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Rhodes Keys", "", "solo") == false);
+
+        // Vocal texture
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Lead Vocal", "", "vocal_texture") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Backing Vocals", "", "vocal_texture") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Choir Aahs", "", "vocal_texture") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Track 4", "studio:vocal_choir_pad", "vocal_texture") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Whine Lead", "", "vocal_texture") == false);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Bass", "", "vocal_texture") == false);
+
+        // Strings
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Orchestral Strings", "", "strings") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Violin Section", "", "strings") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Track 5", "gm_program:48", "strings") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("String Pad", "", "strings") == false);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Acoustic Guitar", "", "strings") == false);
+
+        // Pad
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Warm Pad", "", "pad") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Ambient Atmos", "", "pad") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Track 6", "gm_program:89", "pad") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Lead Vocal", "", "pad") == false);
+
+        // Brass
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Brass Stabs", "", "brass") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Horn Section", "", "brass") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Alto Sax", "", "brass") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Track 7", "gm_program:61", "brass") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Whine Lead", "", "brass") == false);
+
+        // Guitar
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Electric Guitar", "", "guitar") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Track 8", "studio:acoustic_guitar", "guitar") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Track 8", "gm_program:25", "guitar") == true);
+        EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Bass Guitar", "", "guitar") == false);
+
+        // Drums NEVER matched for ANY role
+        const char* allRoles[] = { "lead", "solo", "vocal_texture", "strings", "pad", "brass", "guitar" };
+        for (const char* role : allRoles)
+        {
+            EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Drums", "midi:drums", role) == false);
+            EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Lead Drums", "midi:drums", role) == false);
+            EXPECT(mmg::AudioEngine::doesTrackMatchStemRole("Drum Kit", "studio:gm_808_drum_kit", role) == false);
+        }
+    }
+
+    // Helper: build 4-track distinct-band MIDI (Drums ch 10, Bass ~61.7 Hz ch 1, Keys ~523.3 Hz ch 2, Whine Lead ~2489 Hz ch 3)
+    auto buildFourTrackDistinctBandMidi = [&]() -> juce::MidiFile
+    {
+        juce::MidiFile midi;
+        midi.setTicksPerQuarterNote(tpq);
+
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0); // 120 BPM
+        tempoSeq.updateMatchedPairs();
+        midi.addTrack(tempoSeq);
+
+        auto addSustainedChannel = [&](int ch1Based, int midiNote, int vel)
+        {
+            juce::MidiMessageSequence seq;
+            seq.addEvent(juce::MidiMessage::noteOn(ch1Based, midiNote, static_cast<juce::uint8>(vel)), 0.5 * tpq);
+            seq.addEvent(juce::MidiMessage::noteOff(ch1Based, midiNote), 3.75 * tpq);
+            seq.addEvent(juce::MidiMessage::noteOn(ch1Based, midiNote, static_cast<juce::uint8>(vel)), 4.5 * tpq);
+            seq.addEvent(juce::MidiMessage::noteOff(ch1Based, midiNote), 7.75 * tpq);
+            seq.addEvent(juce::MidiMessage::endOfTrack(), 8.0 * tpq);
+            seq.updateMatchedPairs();
+            midi.addTrack(seq);
+        };
+
+        addSustainedChannel(1, 35, 92);  // Bass: B1 = 61.735 Hz
+        addSustainedChannel(2, 72, 90);  // Keys: C5 = 523.251 Hz
+        addSustainedChannel(3, 99, 100); // Whine Lead: D#7 = 2489.016 Hz
+
+        juce::MidiMessageSequence drumSeq;
+        for (int bar = 0; bar < 2; ++bar)
+        {
+            const double hitTick = static_cast<double>(bar * 4) * tpq;
+            drumSeq.addEvent(juce::MidiMessage::noteOn(10, 36, static_cast<juce::uint8>(105)), hitTick);
+            drumSeq.addEvent(juce::MidiMessage::noteOff(10, 36), hitTick + 0.25 * tpq);
+            drumSeq.addEvent(juce::MidiMessage::noteOn(10, 42, static_cast<juce::uint8>(85)), hitTick);
+            drumSeq.addEvent(juce::MidiMessage::noteOff(10, 42), hitTick + 0.125 * tpq);
+        }
+        drumSeq.addEvent(juce::MidiMessage::endOfTrack(), 8.0 * tpq);
+        drumSeq.updateMatchedPairs();
+        midi.addTrack(drumSeq);
+
+        return midi;
+    };
+
+    auto configureFourTrackEngine = [&](mmg::AudioEngine& engine, const juce::MidiFile& midi)
+    {
+        engine.resetAllTracksToCleanState();
+        engine.getAudioTrackEngine().clearAllTracks();
+        engine.setNativeBpm(bpm);
+        engine.setPlaybackBpm(bpm);
+        engine.setPreferLiveTracksMix(true);
+        engine.loadMidiData(midi, false);
+
+        while (engine.getNumTracks() <= 9)
+            engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+
+        // Use pure sine DefaultSynth for distinct non-overlapping tonal bands + built-in 808 drum kit
+        auto setupSineTrack = [&](int idx, const char* name, float vol)
+        {
+            engine.loadTrackInstrument(idx, "");
+            engine.setTrackDefaultSynthWaveform(idx, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+            engine.setTrackDefaultSynthParam(idx, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.005f);
+            engine.setTrackDefaultSynthParam(idx, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+            engine.setTrackDefaultSynthParam(idx, mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds, 0.02f);
+            if (auto* tr = engine.getTrack(idx))
+            {
+                tr->setName(name);
+                tr->setVolume(vol);
+                tr->setPan(0.0f);
+                tr->setMute(false);
+                tr->setSolo(false);
+            }
+        };
+
+        setupSineTrack(0, "Bass", 0.22f);
+        setupSineTrack(1, "Keys", 0.20f);
+        setupSineTrack(2, "Whine Lead", 0.25f);
+        if (auto* aux = engine.getTrack(3))
+        {
+            aux->setName("Muted Aux");
+            aux->setMute(true);
+            aux->setSolo(false);
+        }
+
+        EXPECT(engine.loadTrackInstrument(9, "studio:gm_808_drum_kit", "Drums"));
+        if (auto* dr = engine.getTrack(9))
+        {
+            dr->setName("Drums");
+            dr->setVolume(0.30f);
+            dr->setPan(0.0f);
+            dr->setMute(false);
+            dr->setSolo(false);
+        }
+    };
+
+    // -------------------------------------------------------------------------
+    // G15-1: 4-track distinct-band isolation & exact pre/post live state equality
+    // -------------------------------------------------------------------------
+    double g15_1LeadDropDb = 0.0;
+    double g15_1BassDeltaDb = 0.0;
+    double g15_1KeysDeltaDb = 0.0;
+    double g15_1DrumDeltaDb = 0.0;
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.setPreferLiveMix(true);
+        auto tBass = ps.addMidiTrack("Bass", "default_sine");
+        auto tKeys = ps.addMidiTrack("Keys", "default_sine");
+        auto tLead = ps.addMidiTrack("Whine Lead", "analog:classic_saw_lead");
+        auto tAux  = ps.addMidiTrack("Muted Aux", "default_sine");
+        ps.setTrackMute((int)tAux.getProperty(Project::IDs::index), true);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, sr);
+        const auto midi = buildFourTrackDistinctBandMidi();
+        configureFourTrackEngine(engine, midi);
+        engine.setPlaybackPosition(1.234, true);
+
+        // Snapshot all pre-call state
+        const int numTracksBefore = engine.getNumTracks();
+        std::vector<bool> mutedBefore(static_cast<size_t>(numTracksBefore), false);
+        std::vector<bool> soloedBefore(static_cast<size_t>(numTracksBefore), false);
+        for (int i = 0; i < numTracksBefore; ++i)
+        {
+            if (auto* tr = engine.getTrack(i))
+            {
+                mutedBefore[static_cast<size_t>(i)] = tr->isMuted();
+                soloedBefore[static_cast<size_t>(i)] = tr->isSoloed();
+            }
+        }
+        const bool playingBefore = engine.isPlaying();
+        const double posBefore = engine.getPlaybackPosition();
+        const bool preferLiveBefore = engine.isPreferLiveTracksMix();
+        const bool psPreferLiveBefore = ps.getPreferLiveMix();
+        const bool psBassMuteBefore = (bool)tBass.getProperty(Project::IDs::mute, false);
+        const bool psKeysMuteBefore = (bool)tKeys.getProperty(Project::IDs::mute, false);
+        const bool psLeadMuteBefore = (bool)tLead.getProperty(Project::IDs::mute, false);
+        const bool psAuxMuteBefore  = (bool)tAux.getProperty(Project::IDs::mute, false);
+
+        const juce::File refWav = tmp.dir.getChildFile("g15_1_ref.wav");
+        const juce::File bedWav = tmp.dir.getChildFile("g15_1_bed.wav");
+        mmg::AudioEngine::ConditioningBedResult refRes, bedRes;
+
+        EXPECT(engine.renderConditioningBedWav(refWav, 1, 2, {}, &refRes, sr, 16, bpm));
+        EXPECT(engine.renderConditioningBedWav(bedWav, 1, 2, "lead", &bedRes, sr, 16, bpm));
+
+        EXPECT(bedRes.ok);
+        EXPECT(bedRes.matchedMidiTrackCount == 1);
+        EXPECT(bedRes.mutedTrackNames.contains("Whine Lead"));
+        EXPECT(!bedRes.fellBackToFullMix);
+
+        // Verify EXACT pre/post equality of every live track & ProjectState field
+        EXPECT(engine.getNumTracks() == numTracksBefore);
+        for (int i = 0; i < numTracksBefore; ++i)
+        {
+            if (auto* tr = engine.getTrack(i))
+            {
+                EXPECT(tr->isMuted() == mutedBefore[static_cast<size_t>(i)]);
+                EXPECT(tr->isSoloed() == soloedBefore[static_cast<size_t>(i)]);
+            }
+        }
+        EXPECT(engine.isPlaying() == playingBefore);
+        EXPECT_NEAR(engine.getPlaybackPosition(), posBefore, 1e-9);
+        EXPECT(engine.isPreferLiveTracksMix() == preferLiveBefore);
+        EXPECT(ps.getPreferLiveMix() == psPreferLiveBefore);
+        EXPECT((bool)tBass.getProperty(Project::IDs::mute, false) == psBassMuteBefore);
+        EXPECT((bool)tKeys.getProperty(Project::IDs::mute, false) == psKeysMuteBefore);
+        EXPECT((bool)tLead.getProperty(Project::IDs::mute, false) == psLeadMuteBefore);
+        EXPECT((bool)tAux.getProperty(Project::IDs::mute, false) == psAuxMuteBefore);
+
+        juce::AudioBuffer<float> refBuf, bedBuf;
+        double refSr = 0.0, bedSr = 0.0;
+        EXPECT(readWavFile(refWav, refBuf, refSr));
+        EXPECT(readWavFile(bedWav, bedBuf, bedSr));
+        EXPECT(refBuf.getNumSamples() == 176400);
+        EXPECT(bedBuf.getNumSamples() == 176400);
+
+        const int tonalStart = static_cast<int>(0.60 * sr);
+        const int tonalLen   = static_cast<int>(1.10 * sr);
+        const double refBassDb = measureGoertzelDb(refBuf, sr, 61.735, tonalStart, tonalLen);
+        const double bedBassDb = measureGoertzelDb(bedBuf, sr, 61.735, tonalStart, tonalLen);
+        const double refKeysDb = measureGoertzelDb(refBuf, sr, 523.251, tonalStart, tonalLen);
+        const double bedKeysDb = measureGoertzelDb(bedBuf, sr, 523.251, tonalStart, tonalLen);
+        const double refLeadDb = measureGoertzelDb(refBuf, sr, 2489.016, tonalStart, tonalLen);
+        const double bedLeadDb = measureGoertzelDb(bedBuf, sr, 2489.016, tonalStart, tonalLen);
+
+        g15_1LeadDropDb  = refLeadDb - bedLeadDb;
+        g15_1BassDeltaDb = std::abs(bedBassDb - refBassDb);
+        g15_1KeysDeltaDb = std::abs(bedKeysDb - refKeysDb);
+
+        const int drumLen = static_cast<int>(0.20 * sr);
+        const double refDrumRms = PerceptualProbe::measureRms(refBuf, 0, drumLen);
+        const double bedDrumRms = PerceptualProbe::measureRms(bedBuf, 0, drumLen);
+        g15_1DrumDeltaDb = std::abs(20.0 * std::log10(juce::jmax(bedDrumRms, 1e-9) / juce::jmax(refDrumRms, 1e-9)));
+
+        EXPECT(refLeadDb > -35.0);
+        EXPECT(g15_1LeadDropDb >= 25.0);
+        EXPECT(g15_1BassDeltaDb <= 0.5);
+        EXPECT(g15_1KeysDeltaDb <= 0.5);
+        EXPECT(bedDrumRms > 0.01);
+        EXPECT(g15_1DrumDeltaDb <= 0.5);
+    }
+
+    // -------------------------------------------------------------------------
+    // G15-2: Bar 5..8 @ 120 BPM (352,800 frames), pre-roll sustain, onset <= 2 samples,
+    //        active Master FX tail trimmed, peak <= 0.7079f + 1e-4f, |mean| < 1e-4, finite
+    // -------------------------------------------------------------------------
+    int g15_2OnsetSample = -1;
+    double g15_2PreRollRms = 0.0;
+    float g15_2Peak = 0.0f;
+    double g15_2MaxAbsMean = 0.0;
+    {
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, sr);
+
+        juce::MidiFile midi;
+        midi.setTicksPerQuarterNote(tpq);
+
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+        tempoSeq.updateMatchedPairs();
+        midi.addTrack(tempoSeq);
+
+        // Bar 3 Beat 1 (beat 8.0) -> Bar 9 Beat 1 (beat 32.0): sustaining pad across Bar 5..8
+        juce::MidiMessageSequence padSeq;
+        padSeq.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<juce::uint8>(96)), 8.0 * tpq);
+        padSeq.addEvent(juce::MidiMessage::noteOff(1, 60), 33.0 * tpq);
+        padSeq.addEvent(juce::MidiMessage::endOfTrack(), 34.0 * tpq);
+        padSeq.updateMatchedPairs();
+        midi.addTrack(padSeq);
+
+        // Bar 5 Beat 1 (beat 16.0): sharp 10 ms 3-voice chord hit (exceeds 0.7079f pre-cap, tests 0 head fade & onset <= 2)
+        juce::MidiMessageSequence hitSeq;
+        for (int n : { 69, 76, 81 })
+        {
+            hitSeq.addEvent(juce::MidiMessage::noteOn(2, n, static_cast<juce::uint8>(127)), 16.0 * tpq);
+            hitSeq.addEvent(juce::MidiMessage::noteOff(2, n), 16.02 * tpq);
+        }
+        hitSeq.addEvent(juce::MidiMessage::endOfTrack(), 34.0 * tpq);
+        hitSeq.updateMatchedPairs();
+        midi.addTrack(hitSeq);
+
+        engine.setNativeBpm(bpm);
+        engine.setPlaybackBpm(bpm);
+        engine.setPreferLiveTracksMix(true);
+        engine.loadMidiData(midi, false);
+
+        while (engine.getNumTracks() < 2)
+            engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+
+        engine.loadTrackInstrument(0, "");
+        engine.setTrackDefaultSynthWaveform(0, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+        engine.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.005f);
+        engine.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+        if (auto* tr0 = engine.getTrack(0)) { tr0->setName("Warm Pad"); tr0->setVolume(0.18f); }
+
+        engine.loadTrackInstrument(1, "");
+        engine.setTrackDefaultSynthWaveform(1, mmg::AudioEngine::DefaultSynthWaveform::Square);
+        engine.setTrackDefaultSynthParam(1, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.0f);
+        engine.setTrackDefaultSynthParam(1, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+        engine.setTrackDefaultSynthParam(1, mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds, 0.002f);
+        if (auto* tr1 = engine.getTrack(1)) { tr1->setName("Drums"); tr1->setVolume(1.0f); }
+
+        // Activate a Master FX chain with reverb (must NOT extend frame count beyond 352,800)
+        const juce::String masterFxJson = R"json([
+            {"id":"s15_m_rev","type":"reverb","enabled":true,"parameters":{"room_size":0.7,"damping":0.4,"wet":0.25,"dry":0.85}}
+        ])json";
+        EXPECT(engine.setBusFXChainFromJsonString("master", masterFxJson));
+
+        const juce::File bar58Wav = tmp.dir.getChildFile("g15_2_bar5_8.wav");
+        mmg::AudioEngine::ConditioningBedResult res;
+        EXPECT(engine.renderConditioningBedWav(bar58Wav, 5, 4, {}, &res, sr, 16, bpm));
+        EXPECT(res.ok);
+        EXPECT(res.numFramesWritten == 352800);
+
+        juce::AudioBuffer<float> buf;
+        double outSr = 0.0;
+        EXPECT(readWavFile(bar58Wav, buf, outSr));
+        EXPECT(buf.getNumSamples() == 352800);
+        EXPECT_NEAR(outSr, sr, 1e-3);
+        EXPECT(PerceptualProbe::allFinite(buf));
+
+        // Peak <= 0.7079f + 1e-4f and per-channel |mean| < 1e-4
+        g15_2Peak = static_cast<float>(PerceptualProbe::measurePeak(buf));
+        EXPECT(g15_2Peak > 0.50f);
+        EXPECT(g15_2Peak <= 0.7079f + 1e-4f);
+
+        for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+        {
+            double sum = 0.0;
+            const float* ptr = buf.getReadPointer(ch);
+            for (int i = 0; i < buf.getNumSamples(); ++i)
+                sum += static_cast<double>(ptr[i]);
+            const double absMean = std::abs(sum / static_cast<double>(buf.getNumSamples()));
+            g15_2MaxAbsMean = juce::jmax(g15_2MaxAbsMean, absMean);
+            EXPECT(absMean < 1e-4);
+        }
+
+        // First-50ms pre-rolled sustain check (verify pad-only pass at Bar 5 Beat 1 [0..50ms] RMS > 0.01)
+        if (auto* tr1 = engine.getTrack(1))
+            tr1->setMute(true);
+        const juce::File padOnlyWav = tmp.dir.getChildFile("g15_2_pad_only.wav");
+        mmg::AudioEngine::ConditioningBedResult padRes;
+        EXPECT(engine.renderConditioningBedWav(padOnlyWav, 5, 4, {}, &padRes, sr, 16, bpm));
+        juce::AudioBuffer<float> padBuf;
+        double padSr = 0.0;
+        EXPECT(readWavFile(padOnlyWav, padBuf, padSr));
+        g15_2PreRollRms = PerceptualProbe::measureRms(padBuf, 0, static_cast<int>(0.05 * sr));
+        EXPECT(g15_2PreRollRms > 0.01);
+
+        // Clean onset check on Bar 5 Beat 1 hit (mute pad -> pure hit starts at sample <= 2, 0 head fade)
+        if (auto* tr0 = engine.getTrack(0)) tr0->setMute(true);
+        if (auto* tr1 = engine.getTrack(1)) tr1->setMute(false);
+        const juce::File onsetWav = tmp.dir.getChildFile("g15_2_onset.wav");
+        mmg::AudioEngine::ConditioningBedResult onsetRes;
+        EXPECT(engine.renderConditioningBedWav(onsetWav, 5, 4, {}, &onsetRes, sr, 16, bpm));
+        juce::AudioBuffer<float> onsetBuf;
+        double onsetSr = 0.0;
+        EXPECT(readWavFile(onsetWav, onsetBuf, onsetSr));
+        for (int i = 0; i < juce::jmin(128, onsetBuf.getNumSamples()); ++i)
+        {
+            const float a = juce::jmax(std::abs(onsetBuf.getSample(0, i)), std::abs(onsetBuf.getSample(1, i)));
+            if (a > 0.05f)
+            {
+                g15_2OnsetSample = i;
+                break;
+            }
+        }
+        EXPECT(g15_2OnsetSample >= 0 && g15_2OnsetSample <= 2);
+    }
+
+    // -------------------------------------------------------------------------
+    // G15-3: (a) Master WAV override, (b) Master-WAV-only slice,
+    //        (c) Single-track safety guard, (d) No-match fallback
+    // -------------------------------------------------------------------------
+    double g15_3aBedLeadDb = 0.0;
+    double g15_3bSliceCorr = 0.0;
+    {
+        // (a) preferLiveMix == false + Master WAV with loud 2.5 kHz tone + MIDI tracks
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.setPreferLiveMix(false);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, sr);
+        const auto midi = buildFourTrackDistinctBandMidi();
+        configureFourTrackEngine(engine, midi);
+
+        // Reference unmuted MIDI render
+        const juce::File unmutedRefWav = tmp.dir.getChildFile("g15_3a_midi_ref.wav");
+        mmg::AudioEngine::ConditioningBedResult unmutedRefRes;
+        EXPECT(engine.renderConditioningBedWav(unmutedRefWav, 1, 2, {}, &unmutedRefRes, sr, 16, bpm));
+        juce::AudioBuffer<float> unmutedRefBuf;
+        double refSr = 0.0;
+        EXPECT(readWavFile(unmutedRefWav, unmutedRefBuf, refSr));
+        const int tonalStart = static_cast<int>(0.60 * sr);
+        const int tonalLen   = static_cast<int>(1.10 * sr);
+        const double refLeadDb = measureGoertzelDb(unmutedRefBuf, sr, 2489.016, tonalStart, tonalLen);
+
+        // Load loud 2.5 kHz Master WAV and switch to Master WAV mode (preferLiveMix == false)
+        const juce::File masterToneWav = tmp.dir.getChildFile("g15_3a_master_2k5.wav");
+        EXPECT(writeWavFile(masterToneWav, makeSineWav(2, static_cast<int>(sr * 6.0), 2489.016, sr, 0.75f), sr, 16));
+        EXPECT(engine.loadAudioFile(masterToneWav));
+        engine.setPreferLiveTracksMix(false);
+        EXPECT(engine.isPreferLiveTracksMix() == false);
+        EXPECT(engine.hasAudioFileLoaded() == true);
+
+        const juce::File bedWav = tmp.dir.getChildFile("g15_3a_bed.wav");
+        mmg::AudioEngine::ConditioningBedResult bedRes;
+        EXPECT(engine.renderConditioningBedWav(bedWav, 1, 2, "lead", &bedRes, sr, 16, bpm));
+        EXPECT(bedRes.ok);
+        EXPECT(bedRes.usedLiveTracksOverride == true);
+        EXPECT(bedRes.usedMasterWavFallback == false);
+
+        // State preserved: still Master WAV mode & Master WAV loaded
+        EXPECT(engine.isPreferLiveTracksMix() == false);
+        EXPECT(ps.getPreferLiveMix() == false);
+        EXPECT(engine.hasAudioFileLoaded() == true);
+
+        juce::AudioBuffer<float> bedBuf;
+        double bedSr = 0.0;
+        EXPECT(readWavFile(bedWav, bedBuf, bedSr));
+        g15_3aBedLeadDb = measureGoertzelDb(bedBuf, sr, 2489.016, tonalStart, tonalLen);
+        EXPECT((refLeadDb - g15_3aBedLeadDb) >= 25.0);
+        EXPECT(g15_3aBedLeadDb < -60.0);
+
+        // (d) No-match role ("brass" with no brass track) -> fellBackToFullMix == true
+        const juce::File noMatchWav = tmp.dir.getChildFile("g15_3d_nomatch.wav");
+        mmg::AudioEngine::ConditioningBedResult noMatchRes;
+        EXPECT(engine.renderConditioningBedWav(noMatchWav, 1, 2, "brass", &noMatchRes, sr, 16, bpm));
+        EXPECT(noMatchRes.ok);
+        EXPECT(noMatchRes.fellBackToFullMix == true);
+        EXPECT(noMatchRes.matchedMidiTrackCount == 0);
+        EXPECT(noMatchRes.rmsLinear > 0.01f);
+        juce::AudioBuffer<float> noMatchBuf;
+        double noMatchSr = 0.0;
+        EXPECT(readWavFile(noMatchWav, noMatchBuf, noMatchSr));
+        EXPECT(PerceptualProbe::measureCorrelation(unmutedRefBuf, noMatchBuf) > 0.999);
+    }
+
+    {
+        // (b) Master-WAV-only project (no MIDI, no audio tracks) -> exact bar-window slice
+        const int barSamples = static_cast<int>(2.0 * sr); // 1 bar @ 120 BPM = 88,200 frames
+        juce::AudioBuffer<float> masterBuf(2, barSamples * 4);
+        const double barFreqs[4] = { 200.0, 400.0, 800.0, 1600.0 };
+        for (int b = 0; b < 4; ++b)
+        {
+            const double inc = juce::MathConstants<double>::twoPi * barFreqs[b] / sr;
+            for (int i = 0; i < barSamples; ++i)
+            {
+                const float v = static_cast<float>(std::sin(inc * static_cast<double>(i))) * 0.45f;
+                masterBuf.setSample(0, b * barSamples + i, v);
+                masterBuf.setSample(1, b * barSamples + i, v);
+            }
+        }
+        const juce::File masterOnlyWav = tmp.dir.getChildFile("g15_3b_master_only.wav");
+        EXPECT(writeWavFile(masterOnlyWav, masterBuf, sr, 16));
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, sr);
+        engine.setNativeBpm(bpm);
+        engine.setPlaybackBpm(bpm);
+        EXPECT(engine.loadAudioFile(masterOnlyWav));
+
+        const juce::File sliceWav = tmp.dir.getChildFile("g15_3b_slice_bar3.wav");
+        mmg::AudioEngine::ConditioningBedResult sliceRes;
+        EXPECT(engine.renderConditioningBedWav(sliceWav, 3, 1, "lead", &sliceRes, sr, 16, bpm));
+        EXPECT(sliceRes.ok);
+        EXPECT(sliceRes.usedMasterWavFallback == true);
+        EXPECT(sliceRes.fellBackToFullMix == true);
+        EXPECT(sliceRes.numFramesWritten == barSamples);
+
+        juce::AudioBuffer<float> sliceBuf;
+        double sliceSr = 0.0;
+        EXPECT(readWavFile(sliceWav, sliceBuf, sliceSr));
+        EXPECT(sliceBuf.getNumSamples() == barSamples);
+
+        // Compare interior (excluding 2 ms tail fade) against exact Bar 3 slice of masterBuf
+        const int checkLen = barSamples - 256;
+        juce::AudioBuffer<float> expectedSlice(2, checkLen);
+        juce::AudioBuffer<float> actualSlice(2, checkLen);
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            expectedSlice.copyFrom(ch, 0, masterBuf, ch, 2 * barSamples, checkLen);
+            actualSlice.copyFrom(ch, 0, sliceBuf, ch, 0, checkLen);
+        }
+        g15_3bSliceCorr = PerceptualProbe::measureCorrelation(expectedSlice, actualSlice);
+        EXPECT(g15_3bSliceCorr > 0.9999);
+        EXPECT(measureGoertzelDb(sliceBuf, sr, 800.0, 0, checkLen) > -15.0);
+        EXPECT(measureGoertzelDb(sliceBuf, sr, 200.0, 0, checkLen) < -50.0);
+    }
+
+    {
+        // (c) Single-track lead-only project (with empty sibling track slots) -> safety guard fallback
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, sr);
+
+        juce::MidiFile leadOnlyMidi;
+        leadOnlyMidi.setTicksPerQuarterNote(tpq);
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+        tempoSeq.updateMatchedPairs();
+        leadOnlyMidi.addTrack(tempoSeq);
+
+        juce::MidiMessageSequence leadSeq;
+        leadSeq.addEvent(juce::MidiMessage::noteOn(1, 76, static_cast<juce::uint8>(100)), 0.0);
+        leadSeq.addEvent(juce::MidiMessage::noteOff(1, 76), 7.5 * tpq);
+        leadSeq.addEvent(juce::MidiMessage::endOfTrack(), 8.0 * tpq);
+        leadSeq.updateMatchedPairs();
+        leadOnlyMidi.addTrack(leadSeq);
+
+        engine.setNativeBpm(bpm);
+        engine.setPlaybackBpm(bpm);
+        engine.setPreferLiveTracksMix(true);
+        engine.loadMidiData(leadOnlyMidi, false);
+        while (engine.getNumTracks() < 4)
+            engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+
+        engine.loadTrackInstrument(0, "");
+        engine.setTrackDefaultSynthWaveform(0, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+        if (auto* tr0 = engine.getTrack(0)) { tr0->setName("Whine Lead"); tr0->setVolume(0.40f); tr0->setMute(false); }
+        if (auto* tr1 = engine.getTrack(1)) { tr1->setName("Drums"); tr1->setMute(false); } // empty slot!
+
+        const juce::File leadOnlyWav = tmp.dir.getChildFile("g15_3c_lead_only.wav");
+        mmg::AudioEngine::ConditioningBedResult leadOnlyRes;
+        EXPECT(engine.renderConditioningBedWav(leadOnlyWav, 1, 2, "lead", &leadOnlyRes, sr, 16, bpm));
+        EXPECT(leadOnlyRes.ok);
+        EXPECT(leadOnlyRes.fellBackToFullMix == true);
+        EXPECT(leadOnlyRes.allTracksMatchedGuard == true);
+        EXPECT(leadOnlyRes.rmsLinear > 0.01f);
+        for (int i = 0; i < engine.getNumTracks(); ++i)
+            if (auto* tr = engine.getTrack(i))
+                EXPECT(tr->isMuted() == false);
+    }
+
+    std::cout << "  [Slice 15] G15-1 leadDrop=" << g15_1LeadDropDb << " dB"
+              << ", bassDelta=" << g15_1BassDeltaDb << " dB"
+              << ", keysDelta=" << g15_1KeysDeltaDb << " dB"
+              << ", drumDelta=" << g15_1DrumDeltaDb << " dB"
+              << " | G15-2 onset=" << g15_2OnsetSample << " smp"
+              << ", preRollRms=" << g15_2PreRollRms
+              << ", peak=" << g15_2Peak
+              << ", maxAbsMean=" << g15_2MaxAbsMean
+              << " | G15-3a leadDb=" << g15_3aBedLeadDb << " dBFS"
+              << ", G15-3b corr=" << g15_3bSliceCorr << std::endl;
+}
 } // namespace
 
 int main()
@@ -4115,9 +4740,12 @@ int main()
     // [TEST 22] Slice 14 Non-Destructive Vocal/Stem Audio Import, FX-Aware Bounce & .mmg Persistence
     testSlice14NonDestructiveAudioImportFxExportAndPersistence();
 
+    // [TEST 23] Slice 15 Rhythm-Bed Conditioning Gates (G15-3b, G15-1, G15-2, G15-3)
+    testSlice15RhythmBedConditioningGates();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 22 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 23 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 Gates) passed!" << std::endl;
         return 0;
     }
 
