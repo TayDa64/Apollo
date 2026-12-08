@@ -3535,6 +3535,21 @@ void ApolloAnalogSynth::triggerNoteOnAudio(int midiNote, float velocity) noexcep
         v.chokeGain = 1.0f;
         v.ageOrder = ++voiceAgeCounter;
 
+        if (activePreset.engineType == SynthEngineType::WaveguidePluck)
+        {
+            v.active = true;
+            v.velocity = vel;
+            v.targetVelocity = vel;
+            v.currentMidiNote = shouldGlide ? static_cast<double>(lastPlayedMidiNote)
+                                            : static_cast<double>(note);
+            v.noteAgeSec = 0.0;
+            v.vibratoPhase = 0.0;
+            initWaveguideVoice(v, note, vel);
+            lastPlayedMidiNote = note;
+            updateActiveVoiceCountAtomic();
+            return;
+        }
+
         if (wasLegatoHeld)
         {
             v.targetVelocity = vel;

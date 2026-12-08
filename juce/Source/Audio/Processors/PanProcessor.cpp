@@ -12,14 +12,23 @@ namespace Audio
 
     void PanProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     {
-        smoothedPan.reset(sampleRate, 0.05); // 50ms smoothing
+        juce::ignoreUnused(samplesPerBlock);
+        smoothedPan.reset(sampleRate > 0.0 ? sampleRate : 44100.0, 0.05); // 50ms smoothing
+        smoothedPan.setCurrentAndTargetValue(targetPan.load(std::memory_order_relaxed));
+        dirty.store(false, std::memory_order_release);
+        prepared = true;
     }
 
     void PanProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
     {
-        // Ensure stereo
-        if (buffer.getNumChannels() != 2)
+        juce::ignoreUnused(midiMessages);
+
+        // Ensure stereo and prepared
+        if (!prepared || buffer.getNumChannels() < 2 || buffer.getNumSamples() <= 0)
             return;
+
+        if (dirty.exchange(false, std::memory_order_acq_rel))
+            smoothedPan.setTargetValue(targetPan.load(std::memory_order_relaxed));
 
         const int numSamples = buffer.getNumSamples();
         auto* left = buffer.getWritePointer(0);
@@ -27,15 +36,13 @@ namespace Audio
 
         for (int i = 0; i < numSamples; ++i)
         {
-            float pan = smoothedPan.getNextValue();
-            
-            // Constant power panning
-            // pan is -1 to 1
-            // normalized to 0 to 1
-            float normPan = (pan + 1.0f) * 0.5f;
-            
-            float gainL = std::cos(normPan * juce::MathConstants<float>::halfPi);
-            float gainR = std::sin(normPan * juce::MathConstants<float>::halfPi);
+            const float pan = smoothedPan.getNextValue();
+
+            // Constant power panning: pan in [-1, 1] -> normalized [0, 1]
+            const float normPan = (pan + 1.0f) * 0.5f;
+
+            const float gainL = std::cos(normPan * juce::MathConstants<float>::halfPi);
+            const float gainR = std::sin(normPan * juce::MathConstants<float>::halfPi);
 
             left[i] *= gainL;
             right[i] *= gainR;
@@ -44,12 +51,31 @@ namespace Audio
 
     void PanProcessor::reset()
     {
-        smoothedPan.setCurrentAndTargetValue(currentPan);
+        smoothedPan.setCurrentAndTargetValue(targetPan.load(std::memory_order_relaxed));
+        dirty.store(false, std::memory_order_release);
     }
 
-    void PanProcessor::setPan(float newPan)
+    void PanProcessor::setPan(float newPan) noexcept
     {
-        currentPan = juce::jlimit(-1.0f, 1.0f, newPan);
-        smoothedPan.setTargetValue(currentPan);
+        const float clamped = std::isfinite(newPan) ? juce::jlimit(-1.0f, 1.0f, newPan) : 0.0f;
+        targetPan.store(clamped, std::memory_order_relaxed);
+        dirty.store(true, std::memory_order_release);
+    }
+
+    bool PanProcessor::setParameterByName(const juce::String& key, float value) noexcept
+    {
+        if (!std::isfinite(value))
+            return false;
+        if (key == "pan")
+        {
+            setPan(value);
+            return true;
+        }
+        return false;
+    }
+
+    void PanProcessor::writeParametersToObject(juce::DynamicObject& obj) const
+    {
+        obj.setProperty("pan", static_cast<double>(targetPan.load(std::memory_order_relaxed)));
     }
 }

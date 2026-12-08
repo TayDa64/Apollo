@@ -193,6 +193,8 @@ namespace Project
         bool isDrumTrackMetadata(const juce::String& name, const juce::String& instrumentId)
         {
             const auto instLower = instrumentId.trim().toLowerCase();
+            if (instLower == "mpc_pads")
+                return false;
             if (instLower == "gm_program:drums"
                 || instLower == "midi:drums"
                 || instLower == "drums"
@@ -1391,7 +1393,8 @@ namespace Project
     //==============================================================================
     // Linear Audio Tracks & Audio Clips CRUD (UndoManager-backed)
     juce::ValueTree ProjectState::addMidiTrack(const juce::String& name,
-                                               const juce::String& instrumentId)
+                                               const juce::String& instrumentId,
+                                               bool beginTransaction)
     {
         auto mixerNode = getMixerNode();
         if (!mixerNode.isValid())
@@ -1420,9 +1423,127 @@ namespace Project
         trackNode.setProperty(IDs::midiChannel, assignedMidiChannel, nullptr);
         ensureTrackDefaults(trackNode);
 
-        undoManager.beginNewTransaction("Add MIDI Track");
+        if (beginTransaction)
+            undoManager.beginNewTransaction("Add MIDI Track");
         mixerNode.addChild(trackNode, -1, &undoManager);
         return trackNode;
+    }
+
+    bool ProjectState::commitMpcChopToPadsTransaction(const std::array<mmg::MpcPadConfig, 16>& padConfigs,
+                                                      int playbackTrackAudioChannel,
+                                                      const juce::String& trackMuteMasksCsv,
+                                                      bool createNewSampleTrack,
+                                                      const juce::String& sampleTrackName,
+                                                      int& outProjectTrackIdx,
+                                                      int& outAudioMidiChannel)
+    {
+        outProjectTrackIdx = -1;
+        outAudioMidiChannel = playbackTrackAudioChannel;
+
+        undoManager.beginNewTransaction("Chop Stem to 16 Pads");
+
+        if (createNewSampleTrack)
+        {
+            const juce::String resolvedTrackName = sampleTrackName.trim().isNotEmpty()
+                ? sampleTrackName.trim()
+                : juce::String("Sample: Chop");
+            auto trackNode = addMidiTrack(resolvedTrackName, "mpc_pads", false);
+            if (!trackNode.isValid())
+                return false;
+
+            outProjectTrackIdx = (int)trackNode.getProperty(IDs::index, -1);
+            outAudioMidiChannel = (int)trackNode.getProperty(IDs::midiChannel, -1);
+            if (outAudioMidiChannel < 0 || outAudioMidiChannel == 9)
+            {
+                outAudioMidiChannel = allocateNextMelodicMidiChannel();
+                trackNode.setProperty(IDs::midiChannel, outAudioMidiChannel, &undoManager);
+            }
+        }
+
+        const int effectivePlaybackTrack = (createNewSampleTrack && playbackTrackAudioChannel < 0)
+            ? outAudioMidiChannel
+            : playbackTrackAudioChannel;
+
+        auto padsNode = projectTree.getChildWithName(IDs::MPC_PADS);
+        if (!padsNode.isValid())
+        {
+            padsNode = juce::ValueTree(IDs::MPC_PADS);
+            projectTree.addChild(padsNode, -1, &undoManager);
+        }
+
+        padsNode.setProperty(IDs::playbackTrack, effectivePlaybackTrack, &undoManager);
+        if (trackMuteMasksCsv.isNotEmpty() || padsNode.hasProperty(IDs::trackMuteMasks))
+            padsNode.setProperty(IDs::trackMuteMasks, trackMuteMasksCsv, &undoManager);
+
+        auto writePadProperties = [](juce::ValueTree& padTree,
+                                     int padIndex,
+                                     const mmg::MpcPadConfig& cfg,
+                                     juce::UndoManager* um)
+        {
+            padTree.setProperty(IDs::index, padIndex, um);
+            padTree.setProperty(IDs::name, cfg.name, um);
+            padTree.setProperty(IDs::midiNote, cfg.midiNote, um);
+            padTree.setProperty(IDs::keyCode, cfg.keyCode, um);
+            padTree.setProperty(IDs::sourceType, (int)cfg.sourceType, um);
+            padTree.setProperty(IDs::samplePath, cfg.samplePath, um);
+            padTree.setProperty(IDs::instrumentId, cfg.instrumentId, um);
+            padTree.setProperty(IDs::rootNote, cfg.rootNote, um);
+            padTree.setProperty(IDs::volume, cfg.volume, um);
+            padTree.setProperty(IDs::pan, cfg.pan, um);
+            padTree.setProperty(IDs::tune, cfg.tuneSemitones, um);
+            padTree.setProperty(IDs::muteGroup, cfg.muteGroup, um);
+            padTree.setProperty(IDs::playMode, (int)cfg.playMode, um);
+            padTree.setProperty(IDs::polyphonyMode, (int)cfg.polyphonyMode, um);
+            padTree.setProperty(IDs::padMuted, cfg.padMuted, um);
+            padTree.setProperty(IDs::reverse, cfg.reverse, um);
+            padTree.setProperty(IDs::sliceStartSample, (juce::int64)cfg.sliceStartSample, um);
+            padTree.setProperty(IDs::sliceEndSample, (juce::int64)cfg.sliceEndSample, um);
+            padTree.setProperty(IDs::sampleStartFrac, cfg.sampleStartFrac, um);
+            padTree.setProperty(IDs::sampleEndFrac, cfg.sampleEndFrac, um);
+            padTree.setProperty(IDs::attackMs, cfg.attackMs, um);
+            padTree.setProperty(IDs::decayMs, cfg.decayMs, um);
+            padTree.setProperty(IDs::releaseMs, cfg.releaseMs, um);
+            padTree.setProperty(IDs::filterCutoffHz, cfg.filterCutoffHz, um);
+            padTree.setProperty(IDs::muteTarget0, cfg.muteTargets[0], um);
+            padTree.setProperty(IDs::muteTarget1, cfg.muteTargets[1], um);
+            padTree.setProperty(IDs::muteTarget2, cfg.muteTargets[2], um);
+            padTree.setProperty(IDs::muteTarget3, cfg.muteTargets[3], um);
+
+            const float clampedGainDb = std::isfinite(cfg.gainDb)
+                ? juce::jlimit(-24.0f, 24.0f, cfg.gainDb)
+                : 0.0f;
+            if (std::abs(clampedGainDb) > 1.0e-4f)
+                padTree.setProperty(IDs::gainDb, clampedGainDb, um);
+            else if (padTree.hasProperty(IDs::gainDb))
+                padTree.removeProperty(IDs::gainDb, um);
+        };
+
+        for (int i = 0; i < 16; ++i)
+        {
+            juce::ValueTree existingPad;
+            for (int c = 0; c < padsNode.getNumChildren(); ++c)
+            {
+                auto child = padsNode.getChild(c);
+                if (child.hasType(IDs::PAD) && (int)child.getProperty(IDs::index, -1) == i)
+                {
+                    existingPad = child;
+                    break;
+                }
+            }
+
+            if (existingPad.isValid())
+            {
+                writePadProperties(existingPad, i, padConfigs[(size_t)i], &undoManager);
+            }
+            else
+            {
+                juce::ValueTree created(IDs::PAD);
+                writePadProperties(created, i, padConfigs[(size_t)i], nullptr);
+                padsNode.addChild(created, -1, &undoManager);
+            }
+        }
+
+        return true;
     }
 
     juce::ValueTree ProjectState::addAudioTrack(const juce::String& name,

@@ -2,6 +2,9 @@
 
 #include "ProcessorBase.h"
 
+#include <atomic>
+#include <cmath>
+
 namespace Audio
 {
     class PanProcessor : public ProcessorBase
@@ -17,15 +20,20 @@ namespace Audio
         const juce::String getName() const override { return "Pan"; }
 
         /**
-         * Set pan position.
+         * Set pan position (lock-free).
          * @param newPan -1.0 (left) to 1.0 (right)
          */
-        void setPan(float newPan);
-        float getPan() const { return currentPan; }
+        void setPan(float newPan) noexcept;
+        float getPan() const noexcept { return targetPan.load(std::memory_order_relaxed); }
+
+        bool setParameterByName(const juce::String& key, float value) noexcept override;
+        void writeParametersToObject(juce::DynamicObject& obj) const override;
 
     private:
-        float currentPan = 0.0f;
+        std::atomic<float> targetPan { 0.0f };
+        std::atomic<bool> dirty { false };
         juce::LinearSmoothedValue<float> smoothedPan;
+        bool prepared = false;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PanProcessor)
     };

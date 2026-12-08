@@ -210,6 +210,19 @@ ApolloSynthInspector::ApolloSynthInspector()
         else if (auditionMouseDown)
         {
             auditionMouseDown = false;
+            if (st == juce::Button::buttonNormal)
+            {
+                suppressNextAuditionClick = false;
+            }
+            else
+            {
+                juce::Component::SafePointer<ApolloSynthInspector> safeThis(this);
+                juce::MessageManager::callAsync([safeThis]()
+                {
+                    if (safeThis != nullptr && !safeThis->auditionMouseDown)
+                        safeThis->suppressNextAuditionClick = false;
+                });
+            }
             const double heldMs = juce::Time::getMillisecondCounterHiRes() - auditionMouseDownMs;
             if (heldMs >= 220.0)
             {
@@ -719,32 +732,32 @@ void ApolloSynthInspector::bindToTrack(int trackIndex,
     if (!macrosModified)
         recomputeModifiedFlag();
 
-    isUpdatingControls = true;
-    compareButton.setToggleState(false, juce::dontSendNotification);
-    deepToggleButton.setToggleState(deepViewActive, juce::dontSendNotification);
-
-    for (int i = 0; i < kNumMacros; ++i)
     {
-        macroSliders[(size_t)i].setDoubleClickReturnValue(true, static_cast<double>(defaultMacros[(size_t)i]));
-        macroSliders[(size_t)i].setValue(static_cast<double>(currentMacros[(size_t)i]), juce::dontSendNotification);
-    }
+        const juce::ScopedValueSetter<bool> updateGuard(isUpdatingControls, true);
+        compareButton.setToggleState(false, juce::dontSendNotification);
+        deepToggleButton.setToggleState(deepViewActive, juce::dontSendNotification);
 
-    // Match built-in preset in ComboBox
-    int matchedComboId = 0;
-    for (int i = 0; i < static_cast<int>(builtInPresets.size()); ++i)
-    {
-        if (builtInPresets[(size_t)i].id.equalsIgnoreCase(boundPresetId))
+        for (int i = 0; i < kNumMacros; ++i)
         {
-            matchedComboId = kBuiltInPresetBaseId + i;
-            break;
+            macroSliders[(size_t)i].setDoubleClickReturnValue(true, static_cast<double>(defaultMacros[(size_t)i]));
+            macroSliders[(size_t)i].setValue(static_cast<double>(currentMacros[(size_t)i]), juce::dontSendNotification);
         }
-    }
-    if (matchedComboId > 0)
-        presetCombo.setSelectedId(matchedComboId, juce::dontSendNotification);
-    else
-        presetCombo.setSelectedId(0, juce::dontSendNotification);
 
-    isUpdatingControls = false;
+        // Match built-in preset in ComboBox
+        int matchedComboId = 0;
+        for (int i = 0; i < static_cast<int>(builtInPresets.size()); ++i)
+        {
+            if (builtInPresets[(size_t)i].id.equalsIgnoreCase(boundPresetId))
+            {
+                matchedComboId = kBuiltInPresetBaseId + i;
+                break;
+            }
+        }
+        if (matchedComboId > 0)
+            presetCombo.setSelectedId(matchedComboId, juce::dontSendNotification);
+        else
+            presetCombo.setSelectedId(0, juce::dontSendNotification);
+    }
 
     updateMacroLabelsAndTheme();
     updateEngineSwitcherTheme();
@@ -804,12 +817,13 @@ void ApolloSynthInspector::bindToBasicSynthTrack(int trackIndex,
     basicParamValues[6] = std::isfinite(lfoDepth)     ? juce::jlimit(0.0f, 1.0f, lfoDepth)          : kBasicParamDefaults[6];
     basicSliderDragging.fill(false);
 
-    isUpdatingControls = true;
-    deepToggleButton.setToggleState(false, juce::dontSendNotification);
-    basicWaveCombo.setSelectedId(basicWaveformId, juce::dontSendNotification);
-    for (int i = 0; i < kNumBasicParams; ++i)
-        basicSliders[(size_t)i].setValue(static_cast<double>(basicParamValues[(size_t)i]), juce::dontSendNotification);
-    isUpdatingControls = false;
+    {
+        const juce::ScopedValueSetter<bool> updateGuard(isUpdatingControls, true);
+        deepToggleButton.setToggleState(false, juce::dontSendNotification);
+        basicWaveCombo.setSelectedId(basicWaveformId, juce::dontSendNotification);
+        for (int i = 0; i < kNumBasicParams; ++i)
+            basicSliders[(size_t)i].setValue(static_cast<double>(basicParamValues[(size_t)i]), juce::dontSendNotification);
+    }
 
     updateEngineSwitcherTheme();
     updateAuditionButtonStyles();
@@ -826,18 +840,18 @@ void ApolloSynthInspector::setDeepViewActive(bool active)
     const bool desired = basicMode ? false : active;
     if (deepViewActive == desired)
     {
-        isUpdatingControls = true;
+        const juce::ScopedValueSetter<bool> updateGuard(isUpdatingControls, true);
         deepToggleButton.setToggleState(deepViewActive, juce::dontSendNotification);
-        isUpdatingControls = false;
         return;
     }
 
     const int prevHeight = getPreferredHeight();
     deepViewActive = desired;
 
-    isUpdatingControls = true;
-    deepToggleButton.setToggleState(deepViewActive, juce::dontSendNotification);
-    isUpdatingControls = false;
+    {
+        const juce::ScopedValueSetter<bool> updateGuard(isUpdatingControls, true);
+        deepToggleButton.setToggleState(deepViewActive, juce::dontSendNotification);
+    }
 
     if (deepViewActive)
         rebuildDeepSubTabsAndSlots();
@@ -1286,6 +1300,7 @@ void ApolloSynthInspector::stopAuditionForTest()
 {
     ++auditionReleaseToken;
     auditionMouseDown = false;
+    suppressNextAuditionClick = false;
     setAuditionHolding(false);
     if (onSynthAuditionStopped)
         onSynthAuditionStopped(boundTrackIndex);
@@ -2731,10 +2746,11 @@ void ApolloSynthInspector::updateEngineSwitcherTheme()
                       isActive ? col.brighter(0.35f) : AppColours::textSecondary);
     }
 
-    isUpdatingControls = true;
-    engineCombo.setSelectedId(activeIdx + 1, juce::dontSendNotification);
-    engineCombo.setColour(juce::ComboBox::outlineColourId, getEnginePillAccentColour(activeIdx).withAlpha(0.85f));
-    isUpdatingControls = false;
+    {
+        const juce::ScopedValueSetter<bool> updateGuard(isUpdatingControls, true);
+        engineCombo.setSelectedId(activeIdx + 1, juce::dontSendNotification);
+        engineCombo.setColour(juce::ComboBox::outlineColourId, getEnginePillAccentColour(activeIdx).withAlpha(0.85f));
+    }
 }
 
 void ApolloSynthInspector::handleEngineSwitchByIndex(int enginePillIndex)
@@ -2797,7 +2813,7 @@ juce::String ApolloSynthInspector::makeUserPresetSlug(const juce::String& name)
 
 void ApolloSynthInspector::rebuildPresetCombo()
 {
-    isUpdatingControls = true;
+    const juce::ScopedValueSetter<bool> updateGuard(isUpdatingControls, true);
     presetCombo.clear(juce::dontSendNotification);
 
     auto* root = presetCombo.getRootMenu();
@@ -2861,8 +2877,6 @@ void ApolloSynthInspector::rebuildPresetCombo()
     }
     if (matchedComboId > 0)
         presetCombo.setSelectedId(matchedComboId, juce::dontSendNotification);
-
-    isUpdatingControls = false;
 }
 
 void ApolloSynthInspector::updateMacroLabelsAndTheme()
@@ -2976,14 +2990,15 @@ void ApolloSynthInspector::onPresetComboChanged()
             if (onPresetSelected)
                 onPresetSelected(chosen.basePresetId);
 
-            isUpdatingControls = true;
-            currentMacros = chosen.macros;
-            savedAMacros = chosen.macros;
-            compareModeB = false;
-            compareButton.setToggleState(false, juce::dontSendNotification);
-            for (int i = 0; i < kNumMacros; ++i)
-                macroSliders[(size_t)i].setValue(static_cast<double>(chosen.macros[(size_t)i]), juce::dontSendNotification);
-            isUpdatingControls = false;
+            {
+                const juce::ScopedValueSetter<bool> updateGuard(isUpdatingControls, true);
+                currentMacros = chosen.macros;
+                savedAMacros = chosen.macros;
+                compareModeB = false;
+                compareButton.setToggleState(false, juce::dontSendNotification);
+                for (int i = 0; i < kNumMacros; ++i)
+                    macroSliders[(size_t)i].setValue(static_cast<double>(chosen.macros[(size_t)i]), juce::dontSendNotification);
+            }
 
             recomputeModifiedFlag();
             for (int i = 0; i < kNumMacros; ++i)
@@ -3004,20 +3019,21 @@ void ApolloSynthInspector::onCompareToggled()
 
     compareModeB = compareButton.getToggleState();
 
-    isUpdatingControls = true;
-    if (compareModeB)
     {
-        savedAMacros = currentMacros;
-        for (int i = 0; i < kNumMacros; ++i)
-            macroSliders[(size_t)i].setValue(static_cast<double>(defaultMacros[(size_t)i]), juce::dontSendNotification);
+        const juce::ScopedValueSetter<bool> updateGuard(isUpdatingControls, true);
+        if (compareModeB)
+        {
+            savedAMacros = currentMacros;
+            for (int i = 0; i < kNumMacros; ++i)
+                macroSliders[(size_t)i].setValue(static_cast<double>(defaultMacros[(size_t)i]), juce::dontSendNotification);
+        }
+        else
+        {
+            currentMacros = savedAMacros;
+            for (int i = 0; i < kNumMacros; ++i)
+                macroSliders[(size_t)i].setValue(static_cast<double>(currentMacros[(size_t)i]), juce::dontSendNotification);
+        }
     }
-    else
-    {
-        currentMacros = savedAMacros;
-        for (int i = 0; i < kNumMacros; ++i)
-            macroSliders[(size_t)i].setValue(static_cast<double>(currentMacros[(size_t)i]), juce::dontSendNotification);
-    }
-    isUpdatingControls = false;
 
     const auto& activeValues = compareModeB ? defaultMacros : currentMacros;
     for (int i = 0; i < kNumMacros; ++i)
@@ -3036,11 +3052,12 @@ void ApolloSynthInspector::onResetClicked()
         for (int i = 0; i < kNumBasicParams; ++i)
             basicParamValues[(size_t)i] = kBasicParamDefaults[i];
 
-        isUpdatingControls = true;
-        basicWaveCombo.setSelectedId(basicWaveformId, juce::dontSendNotification);
-        for (int i = 0; i < kNumBasicParams; ++i)
-            basicSliders[(size_t)i].setValue(static_cast<double>(basicParamValues[(size_t)i]), juce::dontSendNotification);
-        isUpdatingControls = false;
+        {
+            const juce::ScopedValueSetter<bool> updateGuard(isUpdatingControls, true);
+            basicWaveCombo.setSelectedId(basicWaveformId, juce::dontSendNotification);
+            for (int i = 0; i < kNumBasicParams; ++i)
+                basicSliders[(size_t)i].setValue(static_cast<double>(basicParamValues[(size_t)i]), juce::dontSendNotification);
+        }
 
         if (onBasicWaveformChanged)
             onBasicWaveformChanged(boundTrackIndex, basicWaveformId);
@@ -3058,13 +3075,14 @@ void ApolloSynthInspector::onResetClicked()
     }
 
     compareModeB = false;
-    isUpdatingControls = true;
-    compareButton.setToggleState(false, juce::dontSendNotification);
-    currentMacros = defaultMacros;
-    savedAMacros = defaultMacros;
-    for (int i = 0; i < kNumMacros; ++i)
-        macroSliders[(size_t)i].setValue(static_cast<double>(defaultMacros[(size_t)i]), juce::dontSendNotification);
-    isUpdatingControls = false;
+    {
+        const juce::ScopedValueSetter<bool> updateGuard(isUpdatingControls, true);
+        compareButton.setToggleState(false, juce::dontSendNotification);
+        currentMacros = defaultMacros;
+        savedAMacros = defaultMacros;
+        for (int i = 0; i < kNumMacros; ++i)
+            macroSliders[(size_t)i].setValue(static_cast<double>(defaultMacros[(size_t)i]), juce::dontSendNotification);
+    }
 
     macrosModified = false;
     resized();
@@ -3089,12 +3107,13 @@ void ApolloSynthInspector::showSavePresetDialog()
     dialog->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
 
     juce::Component::SafePointer<ApolloSynthInspector> safeThis(this);
+    juce::Component::SafePointer<juce::AlertWindow> safeDialog(dialog);
     dialog->enterModalState(true, juce::ModalCallbackFunction::create(
-        [safeThis, dialog](int result)
+        [safeThis, safeDialog](int result)
         {
-            if (result == 1 && safeThis != nullptr)
+            if (result == 1 && safeThis != nullptr && safeDialog != nullptr)
             {
-                const juce::String entered = dialog->getTextEditorContents("presetName").trim();
+                const juce::String entered = safeDialog->getTextEditorContents("presetName").trim();
                 if (entered.isNotEmpty())
                     safeThis->saveCurrentAsUserPreset(entered);
             }
@@ -3402,7 +3421,7 @@ void ApolloSynthInspector::populateDeepSlotsForCurrentTab()
 
     visibleDeepSlotCount = juce::jmin(kMaxDeepSlots, static_cast<int>(specs.size()));
 
-    isUpdatingControls = true;
+    const juce::ScopedValueSetter<bool> updateGuard(isUpdatingControls, true);
     for (int i = 0; i < kMaxDeepSlots; ++i)
     {
         auto& slot = deepSlots[(size_t)i];
@@ -3449,12 +3468,11 @@ void ApolloSynthInspector::populateDeepSlotsForCurrentTab()
             slot.toggle.setTooltip(slot.spec.tooltip);
         }
     }
-    isUpdatingControls = false;
 }
 
 void ApolloSynthInspector::syncDeepSlotValuesFromState()
 {
-    isUpdatingControls = true;
+    const juce::ScopedValueSetter<bool> updateGuard(isUpdatingControls, true);
 
     const auto& drumCat = drumCategories[(size_t)juce::jlimit(0, kNumDrumCategories - 1, activeDrumCategory)];
 
@@ -3514,8 +3532,6 @@ void ApolloSynthInspector::syncDeepSlotValuesFromState()
             slot.toggle.setToggleState(val >= 0.5f, juce::dontSendNotification);
         }
     }
-
-    isUpdatingControls = false;
 }
 
 void ApolloSynthInspector::handleDeepSlotLiveChange(int slotIdx)

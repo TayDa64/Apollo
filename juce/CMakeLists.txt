@@ -1052,6 +1052,175 @@ if(WIN32)
 endif()
 
 # ==============================================================================
+# Headless C++ E2E Tests (Slice 17B: Zero-Copy Stem / Vocal / Loop -> 16 MPC Pads,
+# Precision Loop Zero-Pop, Atomic 1-Step Undo/Redo, Files Entry & Chop Handoff)
+# ==============================================================================
+juce_add_console_app(ApolloStemChop16PadsTests
+    PRODUCT_NAME "ApolloStemChop16PadsTests"
+)
+
+target_sources(ApolloStemChop16PadsTests PRIVATE
+    tests/StemChopTo16PadsTests.cpp
+    Source/Application/AppState.cpp
+    Source/Application/AppState.h
+    Source/Application/AppConfig.h
+    Source/Project/ProjectState.cpp
+    Source/Project/ProjectState.h
+    Source/Project/AgentThreadState.cpp
+    Source/Project/AgentThreadState.h
+    Source/Project/DawToolExecutor.cpp
+    Source/Project/DawToolExecutor.h
+    Source/Audio/AudioEngine.cpp
+    Source/Audio/AudioEngine.h
+    Source/Audio/ApolloAnalogSynth.cpp
+    Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HostedPluginInstrument.cpp
+    Source/Audio/HostedPluginInstrument.h
+    Source/Audio/PluginHostManager.cpp
+    Source/Audio/PluginHostManager.h
+    Source/Audio/InstrumentCatalog.cpp
+    Source/Audio/InstrumentCatalog.h
+    Source/Audio/AudioTrackEngine.cpp
+    Source/Audio/AudioTrackEngine.h
+    Source/Audio/StemLoudnessAnalyzer.h
+    Source/Audio/IndependentAudioInput.cpp
+    Source/Audio/IndependentAudioInput.h
+    Source/Audio/MidiPlayer.cpp
+    Source/Audio/MidiPlayer.h
+    Source/Audio/SimpleSynthVoice.h
+    Source/Audio/SamplerInstrument.cpp
+    Source/Audio/SamplerInstrument.h
+    Source/Audio/SF2Instrument.cpp
+    Source/Audio/SF2Instrument.h
+    Source/Audio/SFZParser.cpp
+    Source/Audio/SFZParser.h
+    Source/Audio/SFZInstrument.cpp
+    Source/Audio/SFZInstrument.h
+    Source/Audio/MixerGraph.cpp
+    Source/Audio/MixerGraph.h
+    Source/Audio/Processors/GainProcessor.cpp
+    Source/Audio/Processors/PanProcessor.cpp
+    Source/Audio/Processors/MSProcessor.cpp
+    Source/Audio/Processors/ClipperProcessor.h
+    Source/Audio/Processors/TransientShaperProcessor.h
+    Source/Audio/Processors/MultibandProcessor.h
+    Source/Audio/Processors/TonalBalanceEQProcessor.cpp
+    Source/Audio/TonalBalanceAnalyzer.cpp
+    Source/Audio/TonalBalanceAnalyzer.h
+    Source/Audio/WasapiLoopbackCapture.cpp
+    Source/Audio/WasapiLoopbackCapture.h
+    Source/Audio/MpcNoteRepeatEngine.cpp
+    Source/Audio/MpcNoteRepeatEngine.h
+    Source/Audio/MpcPadSampler.cpp
+    Source/Audio/MpcPadSampler.h
+    Source/Audio/MpcSampleChopper.cpp
+    Source/Audio/MpcSampleChopper.h
+    Source/Audio/MpcSampleCaptureEngine.cpp
+    Source/Audio/MpcSampleCaptureEngine.h
+    Source/Audio/AkaiMpcController.cpp
+    Source/Audio/AkaiMpcController.h
+    Source/Audio/ExpansionInstrumentLoader.cpp
+    Source/Audio/ExpansionInstrumentLoader.h
+    Source/Communication/AgentBridgeClient.cpp
+    Source/Communication/AgentBridgeClient.h
+    Source/Communication/Messages.h
+    Source/Communication/OSCBridge.cpp
+    Source/Communication/OSCBridge.h
+    Source/Communication/PythonManager.cpp
+    Source/Communication/PythonManager.h
+    Source/UI/Agent/AgentTypes.h
+    Source/UI/Agent/AgentSettingsDialog.cpp
+    Source/UI/Agent/AgentSettingsDialog.h
+    Source/UI/Browser/StudioBrowserComponent.cpp
+    Source/UI/Browser/StudioBrowserComponent.h
+    Source/UI/ExpansionBrowserPanel.cpp
+    Source/UI/ExpansionBrowserPanel.h
+    Source/UI/GenreSelector.cpp
+    Source/UI/GenreSelector.h
+    Source/UI/PromptHistoryManager.cpp
+    Source/UI/PromptHistoryManager.h
+    Source/UI/PromptPanel.cpp
+    Source/UI/PromptPanel.h
+    Source/UI/TransportComponent.cpp
+    Source/UI/TransportComponent.h
+    Source/UI/AudioSettingsDialog.cpp
+    Source/UI/AudioSettingsDialog.h
+    Source/UI/TimelineComponent.cpp
+    Source/UI/TimelineComponent.h
+    Source/UI/FloatingToolWindow.cpp
+    Source/UI/FloatingToolWindow.h
+    Source/UI/RecentFilesPanel.cpp
+    Source/UI/RecentFilesPanel.h
+    Source/UI/TakeLaneComponent.cpp
+    Source/UI/TakeLaneComponent.h
+    Source/UI/VisualizationPanel.cpp
+    Source/UI/VisualizationPanel.h
+    Source/UI/ApolloSynthInspector.cpp
+    Source/UI/ApolloSynthInspector.h
+    Source/UI/AudioStemInspector.cpp
+    Source/UI/AudioStemInspector.h
+    Source/UI/TrackDeviceStrip.cpp
+    Source/UI/TrackDeviceStrip.h
+    Source/UI/FXChainPanel.cpp
+    Source/UI/FXChainPanel.h
+    Source/UI/TrackList/TrackHeaderComponent.cpp
+    Source/UI/TrackList/TrackHeaderComponent.h
+    Source/UI/TrackList/ArrangementView.cpp
+    Source/UI/TrackList/ArrangementView.h
+    Source/UI/Visualization/PianoRollComponent.cpp
+    Source/UI/Visualization/PianoRollComponent.h
+    Source/UI/Visualization/MpcPadDeckComponent.cpp
+    Source/UI/Visualization/MpcPadDeckComponent.h
+    Source/UI/Visualization/MpcSampleChopComponent.cpp
+    Source/UI/Visualization/MpcSampleChopComponent.h
+    Source/UI/Visualization/WaveformComponent.cpp
+    Source/UI/Visualization/WaveformComponent.h
+    Source/UI/Visualization/SpectrumComponent.cpp
+    Source/UI/Visualization/SpectrumComponent.h
+    Source/UI/Visualization/GenreTheme.h
+)
+
+target_include_directories(ApolloStemChop16PadsTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_link_libraries(ApolloStemChop16PadsTests PRIVATE
+    juce::juce_core
+    juce::juce_data_structures
+    juce::juce_events
+    juce::juce_audio_basics
+    juce::juce_audio_devices
+    juce::juce_audio_formats
+    juce::juce_audio_processors
+    juce::juce_audio_utils
+    juce::juce_dsp
+    juce::juce_graphics
+    juce::juce_gui_basics
+    juce::juce_gui_extra
+    juce::juce_osc
+    PUBLIC
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)
+
+target_compile_definitions(ApolloStemChop16PadsTests PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_DIRECT2D=0
+    JUCE_USE_OSC=1
+    JUCE_PLUGINHOST_VST3=1
+    JUCE_VST3_CAN_REPLACE_VST2=0
+)
+
+if(WIN32)
+    target_compile_definitions(ApolloStemChop16PadsTests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN JUCE_ASIO=1)
+    if(MSVC)
+        target_compile_options(ApolloStemChop16PadsTests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(ApolloStemChop16PadsTests PRIVATE ws2_32 winmm ole32)
+endif()
+
+# ==============================================================================
 # Summary
 # ==============================================================================
 

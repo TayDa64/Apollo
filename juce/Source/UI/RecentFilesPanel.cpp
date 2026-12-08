@@ -599,6 +599,15 @@ RecentFilesPanel::RecentFilesPanel(AppState& state, mmg::AudioEngine& engine)
     addToTrackButton.setEnabled(false);
     addAndMakeVisible(addToTrackButton);
 
+    // 16 Pads quick-chop button (enabled when an audio file is selected)
+    chopToPadsButton.setWantsKeyboardFocus(false);
+    chopToPadsButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcAccent.withAlpha(0.22f));
+    chopToPadsButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAccentStrong);
+    chopToPadsButton.setTooltip("Chop selected audio file into 16 MPC Pads (Equal 16)");
+    chopToPadsButton.onClick = [this] { chopSelectedAudioToPads(0, false); };
+    chopToPadsButton.setEnabled(false);
+    addAndMakeVisible(chopToPadsButton);
+
     // Sync button
     refreshButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     refreshButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
@@ -716,19 +725,21 @@ void RecentFilesPanel::resized()
     {
         auto headerRow = bounds.removeFromTop(28);
 
-        titleLabel.setBounds(headerRow.removeFromLeft(94));
+        titleLabel.setBounds(headerRow.removeFromLeft(88));
         headerRow.removeFromLeft(6);
 
-        deleteButton.setBounds(headerRow.removeFromRight(36).withSizeKeepingCentre(36, 24));
-        headerRow.removeFromRight(4);
-        openFolderButton.setBounds(headerRow.removeFromRight(44).withSizeKeepingCentre(44, 24));
-        headerRow.removeFromRight(4);
-        refreshButton.setBounds(headerRow.removeFromRight(44).withSizeKeepingCentre(44, 24));
-        headerRow.removeFromRight(4);
-        addToTrackButton.setBounds(headerRow.removeFromRight(60).withSizeKeepingCentre(60, 24));
-        headerRow.removeFromRight(4);
-        importAudioButton.setBounds(headerRow.removeFromRight(66).withSizeKeepingCentre(66, 24));
-        headerRow.removeFromRight(8);
+        deleteButton.setBounds(headerRow.removeFromRight(34).withSizeKeepingCentre(34, 24));
+        headerRow.removeFromRight(3);
+        openFolderButton.setBounds(headerRow.removeFromRight(42).withSizeKeepingCentre(42, 24));
+        headerRow.removeFromRight(3);
+        refreshButton.setBounds(headerRow.removeFromRight(42).withSizeKeepingCentre(42, 24));
+        headerRow.removeFromRight(3);
+        chopToPadsButton.setBounds(headerRow.removeFromRight(56).withSizeKeepingCentre(56, 24));
+        headerRow.removeFromRight(3);
+        addToTrackButton.setBounds(headerRow.removeFromRight(56).withSizeKeepingCentre(56, 24));
+        headerRow.removeFromRight(3);
+        importAudioButton.setBounds(headerRow.removeFromRight(62).withSizeKeepingCentre(62, 24));
+        headerRow.removeFromRight(6);
 
         searchEditor.setBounds(headerRow.withSizeKeepingCentre(headerRow.getWidth(), 24));
         headerDividerY = headerRow.getBottom() + 5;
@@ -738,20 +749,24 @@ void RecentFilesPanel::resized()
     {
         auto headerRow = bounds.removeFromTop(26);
         const bool veryNarrow = (panelWidth < 420);
-        const int delW = 32;
-        const int openW = veryNarrow ? 38 : 42;
-        const int syncW = veryNarrow ? 38 : 42;
-        const int trackW = veryNarrow ? 50 : 56;
-        const int importW = veryNarrow ? 56 : 62;
+        const int gap = veryNarrow ? 2 : 3;
+        const int delW = veryNarrow ? 28 : 30;
+        const int openW = veryNarrow ? 34 : 38;
+        const int syncW = veryNarrow ? 34 : 38;
+        const int padsW = veryNarrow ? 46 : 52;
+        const int trackW = veryNarrow ? 46 : 52;
+        const int importW = veryNarrow ? 52 : 58;
 
         deleteButton.setBounds(headerRow.removeFromRight(delW).withSizeKeepingCentre(delW, 22));
-        headerRow.removeFromRight(3);
+        headerRow.removeFromRight(gap);
         openFolderButton.setBounds(headerRow.removeFromRight(openW).withSizeKeepingCentre(openW, 22));
-        headerRow.removeFromRight(3);
+        headerRow.removeFromRight(gap);
         refreshButton.setBounds(headerRow.removeFromRight(syncW).withSizeKeepingCentre(syncW, 22));
-        headerRow.removeFromRight(3);
+        headerRow.removeFromRight(gap);
+        chopToPadsButton.setBounds(headerRow.removeFromRight(padsW).withSizeKeepingCentre(padsW, 22));
+        headerRow.removeFromRight(gap);
         addToTrackButton.setBounds(headerRow.removeFromRight(trackW).withSizeKeepingCentre(trackW, 22));
-        headerRow.removeFromRight(3);
+        headerRow.removeFromRight(gap);
         importAudioButton.setBounds(headerRow.removeFromRight(importW).withSizeKeepingCentre(importW, 22));
         headerRow.removeFromRight(4);
 
@@ -914,6 +929,19 @@ void RecentFilesPanel::triggerImportSelectedToTrackForTest(bool atPlayhead, bool
             listeners.call(&Listener::importAudioToTrackRequested, info.file, atPlayhead, copyToImports);
         }
     }
+}
+
+bool RecentFilesPanel::triggerChopSelectedToPadsForTest(int chopModeId, bool openChopEditor)
+{
+    if (selectedRow < 0 || selectedRow >= files.size())
+        return false;
+
+    const auto& info = files[selectedRow];
+    if (!info.isAudio || !info.file.existsAsFile())
+        return false;
+
+    listeners.call(&Listener::chopAudioFileToPadsRequested, info.file, chopModeId, openChopEditor);
+    return true;
 }
 
 void RecentFilesPanel::selectRowForTest(int row)
@@ -1363,6 +1391,7 @@ void RecentFilesPanel::updateActionButtonStates()
     const bool hasValidSelection = (selectedRow >= 0 && selectedRow < files.size());
     const bool audioSelected = hasValidSelection && files[selectedRow].isAudio;
     addToTrackButton.setEnabled(audioSelected);
+    chopToPadsButton.setEnabled(audioSelected);
     deleteButton.setEnabled(hasValidSelection);
 }
 
@@ -1692,6 +1721,24 @@ void RecentFilesPanel::importSelectedAudioToTrack(bool atPlayhead, bool copyToIm
     listeners.call(&Listener::importAudioToTrackRequested, info.file, atPlayhead, copyToImports);
 }
 
+void RecentFilesPanel::chopSelectedAudioToPads(int chopModeId, bool openChopEditor)
+{
+    if (selectedRow < 0 || selectedRow >= files.size())
+        return;
+
+    const auto info = files[selectedRow];
+    if (!info.isAudio)
+        return;
+
+    if (!info.file.existsAsFile())
+    {
+        refresh();
+        return;
+    }
+
+    listeners.call(&Listener::chopAudioFileToPadsRequested, info.file, chopModeId, openChopEditor);
+}
+
 void RecentFilesPanel::auditionSelectedAsMasterReference()
 {
     if (selectedRow < 0 || selectedRow >= files.size())
@@ -1784,6 +1831,10 @@ void RecentFilesPanel::showContextMenu(int row)
         menu.addItem(11, "Add as Audio Track at Playhead (Keep Project)", true);
         menu.addItem(12, "Audition as Master Reference WAV", true);
         menu.addSeparator();
+        menu.addItem(14, "Chop into 16 MPC Pads (Equal 16)", true);
+        menu.addItem(15, "Chop into 16 MPC Pads (Transient)", true);
+        menu.addItem(16, "Open in MPC Sample Chop Editor...", true);
+        menu.addSeparator();
         menu.addItem(13, "Analyze Reference Audio", true);
         menu.addSeparator();
         menu.addItem(2, "Reveal in Explorer", true);
@@ -1803,6 +1854,9 @@ void RecentFilesPanel::showContextMenu(int row)
                     case 10: safeThis->importSelectedAudioToTrack(false, false); break;
                     case 11: safeThis->importSelectedAudioToTrack(true, false); break;
                     case 12: safeThis->auditionSelectedAsMasterReference(); break;
+                    case 14: safeThis->chopSelectedAudioToPads(0, false); break;
+                    case 15: safeThis->chopSelectedAudioToPads(1, false); break;
+                    case 16: safeThis->chopSelectedAudioToPads(0, true); break;
                     case 13:
                         if (audioFile.existsAsFile())
                             safeThis->listeners.call(&Listener::analyzeFileRequested, audioFile);

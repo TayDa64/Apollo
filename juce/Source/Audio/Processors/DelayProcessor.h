@@ -39,11 +39,17 @@ namespace Audio
 
             updateDelay();
             delayDirty.store(false, std::memory_order_release);
+            prepared = true;
         }
 
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
         {
-            if (!enabled.load(std::memory_order_relaxed))
+            if (!prepared || !enabled.load(std::memory_order_relaxed))
+                return;
+
+            const auto numSamples = buffer.getNumSamples();
+            const auto numChannels = juce::jmin(2, buffer.getNumChannels());
+            if (numSamples <= 0 || numChannels <= 0)
                 return;
 
             if (delayDirty.exchange(false, std::memory_order_acq_rel))
@@ -53,27 +59,28 @@ namespace Audio
             const float curWet = wetLevel.load(std::memory_order_relaxed);
             const float curDry = dryLevel.load(std::memory_order_relaxed);
 
-            const auto numSamples = buffer.getNumSamples();
-            const auto numChannels = juce::jmin(2, buffer.getNumChannels());
-
             for (int sample = 0; sample < numSamples; ++sample)
             {
                 for (int channel = 0; channel < numChannels; ++channel)
                 {
-                    const float inputSample = buffer.getSample(channel, sample);
-                    const float delayedSample = delayLine.popSample(channel);
+                    const float rawInput = buffer.getSample(channel, sample);
+                    const float inputSample = std::isfinite(rawInput) ? rawInput : 0.0f;
+                    const float rawDelayed = delayLine.popSample(channel);
+                    const float delayedSample = std::isfinite(rawDelayed) ? rawDelayed : 0.0f;
 
-                    delayLine.pushSample(channel, inputSample + (delayedSample * curFeedback));
+                    const float feedSample = inputSample + (delayedSample * curFeedback);
+                    delayLine.pushSample(channel, std::isfinite(feedSample) ? feedSample : 0.0f);
 
                     const float outputSample = (inputSample * curDry) + (delayedSample * curWet);
-                    buffer.setSample(channel, sample, outputSample);
+                    buffer.setSample(channel, sample, std::isfinite(outputSample) ? outputSample : 0.0f);
                 }
             }
         }
 
         void reset() override
         {
-            delayLine.reset();
+            if (prepared)
+                delayLine.reset();
         }
 
         // Parameters (lock-free, safe from UI or audio thread)
@@ -166,6 +173,7 @@ namespace Audio
         juce::dsp::DelayLine<float, juce::dsp::DelayLineInterpolationTypes::Linear> delayLine { 96000 };
 
         double currentSampleRate = 44100.0;
+        bool prepared = false;
         std::atomic<float> delayTimeMs { 250.0f };
         std::atomic<float> feedback { 0.3f };
         std::atomic<float> wetLevel { 0.3f };

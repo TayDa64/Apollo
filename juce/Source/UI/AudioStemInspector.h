@@ -23,6 +23,7 @@
 
 #include <functional>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace UI
@@ -69,6 +70,16 @@ public:
         int fxCount = 0;
     };
 
+    struct StemChopUiOptions
+    {
+        int modeIndex = 0; // 0=Equal16, 1=Transient, 2=BarQuarter, 3=BarHalf, 4=BarFull
+        bool useLoopRegion = false;
+        int muteGroup = 1;
+        bool oneShot = true;
+        bool bakeGainAndReverse = true;
+        bool snapZeroCrossings = true;
+    };
+
     AudioStemInspector();
     ~AudioStemInspector() override = default;
 
@@ -97,6 +108,14 @@ public:
 
     void setAuditionActive(bool active);
     bool isAuditionActive() const noexcept { return auditionActive; }
+
+    bool isZeroCrossingSnapEnabled() const noexcept { return zeroCrossingSnapEnabled; }
+    void setZeroCrossingSnapEnabled(bool enabled);
+
+    void setChopPreviewSlices(const std::vector<std::pair<float, float>>& normalizedSlices, bool active);
+    void clearChopPreviewSlices();
+    int getChopPreviewSliceCount() const noexcept { return static_cast<int>(chopPreviewSlices.size()); }
+    bool isChopPreviewActive() const noexcept { return chopPreviewActive; }
 
     void setLiveMeters(float peakL,
                        float peakR,
@@ -135,6 +154,11 @@ public:
     std::function<void(bool wantPopOut)> onPopOutToggled;
     std::function<void(int trackIndex, int clipId, bool wantAudition)> onAuditionToggled;
 
+    std::function<void(int trackIdx, int clipId, const StemChopUiOptions& opts)> onChopToPadsRequested;
+    std::function<void(int trackIdx, int clipId, const StemChopUiOptions& opts)> onOpenInChopEditorRequested;
+    std::function<void(int trackIdx, int clipId, const StemChopUiOptions& opts)> onChopPreviewRequested;
+    std::function<void(int sliceIndex)> onChopPreviewSliceClicked;
+
     //==========================================================================
     // Headless Test & Inspection Getters
     //==========================================================================
@@ -148,12 +172,18 @@ public:
     float getPanValue() const noexcept { return static_cast<float>(panSlider.getValue()); }
     bool isLoopEnabled() const noexcept { return loopToggleButton.getToggleState(); }
     bool isReverseEnabled() const noexcept { return reverseToggleButton.getToggleState(); }
+    float getLoopStartFrac() const noexcept { return boundState.loopStartFrac; }
+    float getLoopEndFrac() const noexcept { return boundState.loopEndFrac; }
     juce::String getBadgeText() const;
     juce::Rectangle<int> getWaveformBounds() const noexcept { return waveformBounds; }
     void clickNormalizeForTest();
     void clickPopOutButtonForTest();
     void clickAuditionButtonForTest();
+    bool isChopToPadsButtonEnabled() const noexcept { return chopToPadsButton.isEnabled(); }
+    void triggerChopToPadsForTest(const StemChopUiOptions& opts);
+    void clickChopPreviewSliceForTest(int sliceIndex);
     bool areControlsLaidOut() const noexcept;
+    bool hasZeroOverlappingChildren() const noexcept;
 
     //==========================================================================
     // Component Overrides
@@ -162,6 +192,11 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
     bool keyPressed(const juce::KeyPress& key) override;
+    void mouseMove(const juce::MouseEvent& event) override;
+    void mouseExit(const juce::MouseEvent& event) override;
+    void mouseDown(const juce::MouseEvent& event) override;
+    void mouseDrag(const juce::MouseEvent& event) override;
+    void mouseUp(const juce::MouseEvent& event) override;
 
 private:
     void rebuildWaveformCache(const juce::AudioBuffer<float>* buffer, double sampleRate);
@@ -185,9 +220,25 @@ private:
     void paintWaveformCanvas(juce::Graphics& g, juce::Rectangle<int> area) const;
     void paintLiveMeters(juce::Graphics& g, juce::Rectangle<int> area) const;
 
+    enum class LoopHandle
+    {
+        None = 0,
+        Start,
+        End
+    };
+
+    juce::Rectangle<int> getWaveformInnerBounds() const noexcept;
+    LoopHandle hitTestLoopHandle(juce::Point<int> pos) const noexcept;
+    int hitTestChopPreviewSlice(juce::Point<int> pos) const noexcept;
+    float snapFracToZeroCrossing(float frac) const noexcept;
+    double getEffectiveClipDurationSeconds() const noexcept;
+    StemChopUiOptions buildDefaultChopOptions() const noexcept;
+    void openQuickChopPopover();
+
     static juce::String formatDb(float db);
     static juce::String formatHz(float hz, bool isHpf);
     static juce::String formatPan(float pan);
+    static juce::String formatTimecodeMs(double seconds);
 
     BoundStemState boundState;
     LayoutMode layoutMode = LayoutMode::CompactDock;
@@ -199,10 +250,24 @@ private:
 
     // Cached downsampled stereo waveform peak envelope (0..1 per bin)
     static constexpr int kWaveformBins = 256;
+    std::shared_ptr<const juce::AudioBuffer<float>> decodedBuffer;
     std::vector<float> wavePeaksL;
     std::vector<float> wavePeaksR;
     double cachedSampleRate = 44100.0;
     double cachedAudioDurationSec = 0.0;
+
+    // Precision zero-pop loop handle drag & zero-crossing snap state
+    bool zeroCrossingSnapEnabled = true;
+    LoopHandle hoveredLoopHandle = LoopHandle::None;
+    LoopHandle draggedLoopHandle = LoopHandle::None;
+    int loopDragLastMouseX = 0;
+    float loopDragAccumFrac = 0.0f;
+
+    // Visual 1..16 chop preview overlay state
+    std::vector<std::pair<float, float>> chopPreviewSlices;
+    bool chopPreviewActive = false;
+    int hoveredChopSliceIndex = -1;
+    StemChopUiOptions lastChopOptions;
 
     // Live metering and playhead state
     float livePeakL = 0.0f;
@@ -235,6 +300,7 @@ private:
     juce::TextButton phaseButton;
     juce::TextButton fxButton { "FX (0)" };
     juce::TextButton loopletDrawerButton { "LOOP" };
+    juce::TextButton chopToPadsButton { "-> 16 Pads" };
     juce::TextButton arrangeButton { "Arrange" };
     juce::TextButton popOutButton { "^" };
     juce::TextButton collapseButton { "v" };
@@ -264,6 +330,7 @@ private:
     // Collapsible Looplet controls
     juce::TextButton loopToggleButton { "LOOP" };
     juce::TextButton reverseToggleButton { "REV" };
+    juce::TextButton zeroSnapToggleButton { "Z-Snap" };
     juce::Label loopStartCaption;
     juce::Slider loopStartSlider;
     juce::Label loopEndCaption;

@@ -267,11 +267,16 @@ FXUnitComponent::FXUnitComponent(const FXUnit& unit)
     bypassButton.setColour(juce::TextButton::textColourOnId, AppColours::success);
     bypassButton.setTooltip("Toggle effect active / bypass.");
     bypassButton.onClick = [this]() {
-        fxUnit.enabled = bypassButton.getToggleState();
-        bypassButton.setButtonText(fxUnit.enabled ? "ON" : "BYP");
-        if (listener)
-            listener->fxUnitToggled(this, fxUnit.enabled);
+        const bool enabled = bypassButton.getToggleState();
+        fxUnit.enabled = enabled;
+        bypassButton.setButtonText(enabled ? "ON" : "BYP");
         repaint();
+        if (listener != nullptr)
+        {
+            juce::Component::SafePointer<FXUnitComponent> safeThis(this);
+            auto* l = listener;
+            l->fxUnitToggled(safeThis.getComponent(), enabled);
+        }
     };
     addAndMakeVisible(bypassButton);
 
@@ -279,8 +284,11 @@ FXUnitComponent::FXUnitComponent(const FXUnit& unit)
     removeButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
     removeButton.setTooltip("Remove effect from chain.");
     removeButton.onClick = [this]() {
-        if (listener)
-            listener->fxUnitRemoveRequested(this);
+        juce::Component::SafePointer<FXUnitComponent> safeThis(this);
+        juce::MessageManager::callAsync([safeThis]() {
+            if (safeThis != nullptr && safeThis->listener != nullptr)
+                safeThis->listener->fxUnitRemoveRequested(safeThis.getComponent());
+        });
     };
     addAndMakeVisible(removeButton);
 }
@@ -298,9 +306,13 @@ void FXUnitComponent::setRoutingMode(int mode, bool notify)
     const int clamped = juce::jlimit(0, 2, mode);
     fxUnit.parameters["routing"] = (float)clamped;
     updateRoutingButtonAppearance();
-    if (notify && listener != nullptr)
-        listener->fxUnitRoutingChanged(this, clamped);
     repaint();
+    if (notify && listener != nullptr)
+    {
+        juce::Component::SafePointer<FXUnitComponent> safeThis(this);
+        auto* l = listener;
+        l->fxUnitRoutingChanged(safeThis.getComponent(), clamped);
+    }
 }
 
 void FXUnitComponent::updateRoutingButtonAppearance()
@@ -445,10 +457,15 @@ void FXUnitComponent::mouseDrag(const juce::MouseEvent& e)
         if (auto* container = juce::DragAndDropContainer::findParentDragContainerFor(this))
         {
             auto snapshot = createComponentSnapshot(getLocalBounds());
-            auto scaledImage = snapshot.rescaled((int)(getWidth() * 0.85f), (int)(getHeight() * 0.85f));
-            container->startDragging(fxUnit.id, this, juce::ScaledImage(scaledImage), true, nullptr, &e.source);
-            if (listener)
-                listener->fxUnitDragStarted(this);
+            if (snapshot.isValid())
+            {
+                const int scaledW = juce::jmax(1, (int)(getWidth() * 0.85f));
+                const int scaledH = juce::jmax(1, (int)(getHeight() * 0.85f));
+                auto scaledImage = snapshot.rescaled(scaledW, scaledH);
+                container->startDragging(fxUnit.id, this, juce::ScaledImage(scaledImage), true, nullptr, &e.source);
+                if (listener)
+                    listener->fxUnitDragStarted(this);
+            }
         }
     }
 }
@@ -794,6 +811,22 @@ void FXChainStrip::selectFirstUnit()
         selectedUnit = nullptr;
         listeners.call([this](Listener& l) { l.fxUnitSelected(this, nullptr); });
     }
+}
+
+bool FXChainStrip::selectUnitById(const juce::String& id)
+{
+    if (id.isEmpty())
+        return false;
+
+    for (auto* comp : fxUnits)
+    {
+        if (comp != nullptr && comp->getFXUnit().id == id)
+        {
+            fxUnitClicked(comp);
+            return true;
+        }
+    }
+    return false;
 }
 
 void FXChainStrip::clearSelection()
@@ -1216,8 +1249,10 @@ void FXParameterPanel::paintCurveVisualizer(juce::Graphics& g, juce::Rectangle<f
         const float lowDb = getParamValue("low_gain", 0.0f);
         const float midDb = getParamValue("mid_gain", 0.0f);
         const float highDb = getParamValue("high_gain", 0.0f);
-        const float lowFreq = getParamValue("low_freq", 180.0f);
-        const float highFreq = getParamValue("high_freq", 5000.0f);
+        const float rawLowFreq = getParamValue("low_freq", 180.0f);
+        const float rawHighFreq = getParamValue("high_freq", 5000.0f);
+        const float lowFreq = std::isfinite(rawLowFreq) ? juce::jmax(20.0f, rawLowFreq) : 180.0f;
+        const float highFreq = std::isfinite(rawHighFreq) ? juce::jmax(20.0f, rawHighFreq) : 5000.0f;
 
         // Zero-dB reference line
         g.setColour(AppColours::textSecondary.withAlpha(0.35f));
@@ -1298,8 +1333,11 @@ void FXParameterPanel::paintCurveVisualizer(juce::Graphics& g, juce::Rectangle<f
     }
     else if (type == "saturation" || type == "sat" || type == "distortion")
     {
-        const float drive = 1.0f + getParamValue("drive", 35.0f) * 0.09f;
-        const float mix = getParamValue("mix", 0.5f);
+        const float rawDriveParam = getParamValue("drive", 35.0f);
+        const float drive = juce::jmax(0.1f, 1.0f + (std::isfinite(rawDriveParam) ? rawDriveParam : 35.0f) * 0.09f);
+        const float rawMix = getParamValue("mix", 0.5f);
+        const float mix = juce::jlimit(0.0f, 1.0f, std::isfinite(rawMix) ? rawMix : 0.5f);
+        const float denom = juce::jmax(1.0e-4f, std::tanh(drive));
 
         g.setColour(AppColours::textSecondary.withAlpha(0.3f));
         g.drawLine(inner.getX(), inner.getBottom(), inner.getRight(), inner.getY(), 1.0f);
@@ -1308,7 +1346,7 @@ void FXParameterPanel::paintCurveVisualizer(juce::Graphics& g, juce::Rectangle<f
         {
             const float t = (float)i / (float)samples;
             const float x = -1.0f + 2.0f * t;
-            const float wet = std::tanh(x * drive) / std::tanh(drive);
+            const float wet = std::tanh(x * drive) / denom;
             const float y = x * (1.0f - mix) + wet * mix;
             const float px = inner.getX() + t * inner.getWidth();
             const float py = inner.getCentreY() - y * (inner.getHeight() * 0.45f);
@@ -1486,6 +1524,7 @@ void FXParameterPanel::clearFXUnit()
     titleLabel.setText("Select an effect module above to edit parameters", juce::dontSendNotification);
     subtitleLabel.setText("", juce::dontSendNotification);
     paramSpecs.clear();
+    knobDragging.clear();
     controlWidgets.clear();
     nameLabels.clear();
     valueLabels.clear();
@@ -1496,6 +1535,7 @@ void FXParameterPanel::clearFXUnit()
 void FXParameterPanel::updateControls()
 {
     paramSpecs.clear();
+    knobDragging.clear();
     controlWidgets.clear();
     nameLabels.clear();
     valueLabels.clear();
@@ -1622,6 +1662,7 @@ void FXParameterPanel::updateControls()
         };
     }
 
+    knobDragging.assign(paramSpecs.size(), false);
     const auto accent = getActiveAccentColour();
 
     for (size_t i = 0; i < paramSpecs.size(); ++i)
@@ -1659,26 +1700,39 @@ void FXParameterPanel::updateControls()
             knob->setTooltip(tip);
             addAndMakeVisible(knob);
 
-            knob->onValueChange = [this, knob, vLabel, spec]() {
+            knob->onDragStart = [this, i]() {
+                if (i < knobDragging.size())
+                    knobDragging[i] = true;
+            };
+            knob->onValueChange = [this, i, knob, vLabel, spec]() {
                 const float val = (float)knob->getValue();
                 currentUnit.parameters[spec.paramKey] = val;
                 vLabel->setText(formatParamValue(val, spec), juce::dontSendNotification);
                 repaint();
-                listeners.call([this, &spec, val](Listener& l) {
-                    l.parameterLiveChanged(currentUnit.id, spec.paramKey, val);
+                juce::Component::SafePointer<FXParameterPanel> safeThis(this);
+                const juce::String unitId = currentUnit.id;
+                listeners.call([&unitId, &spec, val](Listener& l) {
+                    l.parameterLiveChanged(unitId, spec.paramKey, val);
                 });
-                if (!knob->isMouseButtonDown())
+                if (safeThis == nullptr)
+                    return;
+                const bool isDragging = (i < safeThis->knobDragging.size()) && safeThis->knobDragging[i];
+                if (!isDragging)
                 {
-                    listeners.call([this, &spec, val](Listener& l) {
-                        l.parameterChanged(currentUnit.id, spec.paramKey, val);
+                    listeners.call([&unitId, &spec, val](Listener& l) {
+                        l.parameterChanged(unitId, spec.paramKey, val);
                     });
                 }
             };
-            knob->onDragEnd = [this, knob, spec]() {
+            knob->onDragEnd = [this, i, knob, spec]() {
+                if (i >= knobDragging.size() || !knobDragging[i])
+                    return;
+                knobDragging[i] = false;
                 const float val = (float)knob->getValue();
                 currentUnit.parameters[spec.paramKey] = val;
-                listeners.call([this, &spec, val](Listener& l) {
-                    l.parameterChanged(currentUnit.id, spec.paramKey, val);
+                const juce::String unitId = currentUnit.id;
+                listeners.call([&unitId, &spec, val](Listener& l) {
+                    l.parameterChanged(unitId, spec.paramKey, val);
                 });
             };
         }
@@ -1854,6 +1908,17 @@ public:
         g.setColour(isSelected ? AppColours::textPrimary : AppColours::textSecondary);
         g.setFont(juce::Font(12.0f, isSelected ? juce::Font::bold : juce::Font::plain));
         g.drawFittedText(getButtonText(), content, juce::Justification::centredLeft, 1);
+    }
+
+    void updateState(int fxCount, bool hasEnabled, bool selected)
+    {
+        if (count == fxCount && hasEnabledFx == hasEnabled && isSelected == selected)
+            return;
+        count = fxCount;
+        hasEnabledFx = hasEnabled;
+        isSelected = selected;
+        setTooltip(hasEnabledFx ? "Active in Real-Time Live Mix & Offline Export" : "");
+        repaint();
     }
 
     juce::String targetKey;
@@ -2060,8 +2125,55 @@ juce::String FXChainPanel::displayTitleForTarget(const juce::String& targetKey) 
     return targetKey;
 }
 
+void FXChainPanel::scheduleRebuildSidebarTargets()
+{
+    if (pendingSidebarRebuild)
+        return;
+
+    pendingSidebarRebuild = true;
+    juce::Component::SafePointer<FXChainPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]() {
+        if (safeThis == nullptr)
+            return;
+        safeThis->pendingSidebarRebuild = false;
+        if (safeThis->activeSidebarClickDepth > 0)
+        {
+            safeThis->scheduleRebuildSidebarTargets();
+            return;
+        }
+        safeThis->rebuildSidebarTargets();
+    });
+}
+
+bool FXChainPanel::updateSidebarRowsInPlace()
+{
+    bool foundActive = false;
+    bool hasAnyRowButtons = false;
+    for (auto* child : sidebarRows)
+    {
+        if (auto* rowBtn = dynamic_cast<TargetRowButton*>(child))
+        {
+            hasAnyRowButtons = true;
+            const int count = chainsByTarget[rowBtn->targetKey].size();
+            const bool enabledFx = hasEnabledFxForTarget(rowBtn->targetKey);
+            const bool selected = (rowBtn->targetKey == activeTargetKey);
+            if (selected)
+                foundActive = true;
+            rowBtn->updateState(count, enabledFx, selected);
+        }
+    }
+    return hasAnyRowButtons && foundActive;
+}
+
 void FXChainPanel::rebuildSidebarTargets()
 {
+    if (activeSidebarClickDepth > 0)
+    {
+        scheduleRebuildSidebarTargets();
+        return;
+    }
+
+    pendingSidebarRebuild = false;
     sidebarRows.clear();
 
     const int rowW = juce::jmax(130, sidebarViewport.getWidth() - 10);
@@ -2082,7 +2194,15 @@ void FXChainPanel::rebuildSidebarTargets()
         const bool enabledFx = hasEnabledFxForTarget(key);
         auto* btn = new TargetRowButton(key, name, dot, count, enabledFx, key == activeTargetKey);
         btn->setBounds(0, y, rowW, 26);
-        btn->onClick = [this, key]() { selectTarget(key); };
+        btn->onClick = [this, key]() {
+            struct ScopedSidebarClickGuard
+            {
+                int& depth;
+                explicit ScopedSidebarClickGuard(int& d) : depth(d) { ++depth; }
+                ~ScopedSidebarClickGuard() { --depth; }
+            } clickGuard(activeSidebarClickDepth);
+            selectTarget(key);
+        };
         sidebarContainer.addAndMakeVisible(btn);
         sidebarRows.add(btn);
         y += 27;
@@ -2118,7 +2238,7 @@ void FXChainPanel::rebuildSidebarTargets()
     sidebarContainer.setSize(rowW, juce::jmax(sidebarViewport.getHeight(), y + 6));
 }
 
-void FXChainPanel::selectTarget(const juce::String& targetKey)
+void FXChainPanel::selectTarget(juce::String targetKey)
 {
     activeTargetKey = targetKey;
     activeTargetBadge.setText(displayTitleForTarget(activeTargetKey), juce::dontSendNotification);
@@ -2138,7 +2258,8 @@ void FXChainPanel::selectTarget(const juce::String& targetKey)
     activeStrip.setBusName(stripLabel);
     activeStrip.setChain(chainsByTarget[activeTargetKey], false);
     activeStrip.selectFirstUnit();
-    rebuildSidebarTargets();
+    if (!updateSidebarRowsInPlace())
+        rebuildSidebarTargets();
     updateLiveStatusBadge();
     repaint();
 }
@@ -2686,7 +2807,10 @@ bool FXChainPanel::isLiveBadgeVisible() const
     return liveStatusBadge != nullptr && liveStatusBadge->isVisible();
 }
 
-void FXChainPanel::setChainForBus(const juce::String& bus, const juce::Array<FXUnit>& chain, bool notify)
+void FXChainPanel::setChainForBus(const juce::String& bus,
+                                  const juce::Array<FXUnit>& chain,
+                                  bool notify,
+                                  bool persistToProjectState)
 {
     const juce::String targetKey = bus.trim();
     if (targetKey.isEmpty())
@@ -2705,13 +2829,20 @@ void FXChainPanel::setChainForBus(const juce::String& bus, const juce::Array<FXU
     chainsByTarget[targetKey] = sanitized;
     if (targetKey == activeTargetKey)
     {
+        juce::String prevSelectedId;
+        if (auto* sel = activeStrip.getSelectedUnit())
+            prevSelectedId = sel->getFXUnit().id;
+
         activeStrip.setChain(sanitized, false);
-        activeStrip.selectFirstUnit();
+        if (!activeStrip.selectUnitById(prevSelectedId))
+            activeStrip.selectFirstUnit();
     }
 
-    rebuildSidebarTargets();
+    if (!updateSidebarRowsInPlace())
+        rebuildSidebarTargets();
     updateLiveStatusBadge();
-    saveTargetToProjectState(targetKey);
+    if (persistToProjectState)
+        saveTargetToProjectState(targetKey);
     if (notify)
         notifyFxChainChanged();
 }

@@ -50,8 +50,26 @@
 #include <cmath>
 #include <iostream>
 
+namespace juce::detail
+{
+bool dispatchNextMessageOnSystemQueue(bool returnIfNoPendingMessages);
+}
+
 namespace
 {
+void pumpJuceMessageQueue(int millisecondsToRunFor = 20)
+{
+    const auto endTime = juce::Time::currentTimeMillis() + millisecondsToRunFor;
+    do
+    {
+        while (juce::detail::dispatchNextMessageOnSystemQueue(true))
+        {
+        }
+        if (millisecondsToRunFor > 0 && juce::Time::currentTimeMillis() < endTime)
+            juce::Thread::sleep(1);
+    } while (juce::Time::currentTimeMillis() < endTime);
+}
+
 int gFailures = 0;
 
 void expect(bool condition, const char* expr, int line)
@@ -724,23 +742,17 @@ void testOscBridgeAgentChunkReassemblyAndHardening()
 
     // 7. Live loopback UDP socket reassembly (juce::OSCSender -> OSCBridge UDP receiver -> Listener)
     {
-        struct UdpLoopbackListener : public OSCBridge::Listener, public juce::Timer
+        struct UdpLoopbackListener : public OSCBridge::Listener
         {
             int settingsCount = 0;
+            bool done = false;
             juce::String lastSettingsJson;
 
             void onAgentSettingsReceived(const juce::String& json) override
             {
                 ++settingsCount;
                 lastSettingsJson = json;
-                stopTimer();
-                juce::MessageManager::getInstance()->stopDispatchLoop();
-            }
-
-            void timerCallback() override
-            {
-                stopTimer();
-                juce::MessageManager::getInstance()->stopDispatchLoop();
+                done = true;
             }
         };
 
@@ -787,9 +799,9 @@ void testOscBridgeAgentChunkReassemblyAndHardening()
             EXPECT(sender.send(msg));
         }
 
-        udpListener.startTimer(3000);
-        juce::MessageManager::getInstance()->runDispatchLoop();
-        udpListener.stopTimer();
+        const auto udpDeadline = juce::Time::currentTimeMillis() + 3000;
+        while (!udpListener.done && juce::Time::currentTimeMillis() < udpDeadline)
+            pumpJuceMessageQueue(10);
 
         EXPECT(udpListener.settingsCount == 1);
         EXPECT(udpListener.lastSettingsJson == udpPayload);
@@ -7629,6 +7641,7 @@ void testSlice16bTrackDeviceStripLayoutAndBidirectionalFxSync()
 
         // Reverse direction: FXChainPanel adds "transient" -> ProjectState ValueTree updates TrackDeviceStrip silently
         fxPanel.addUnitToTarget("track_0", FXChainPanel::makeDefaultUnitForType("transient"), true);
+        pumpJuceMessageQueue(20);
         EXPECT(strip->getInlineFxSlotCount() == 2);
         EXPECT(deviceStripCbCount == 1); // Zero feedback loop!
 
@@ -8004,8 +8017,9 @@ void testSlice161StemStudioPopOutFxSyncAndUiPolishGate()
         EXPECT(stemInspector->getFxCount() == 1);
         EXPECT(strip->isExternalInspectorDocked());
 
-        // Reverse sync while docked: adding FX in FXChainPanel immediately updates AudioStemInspector FX(N) (1 -> 2)
+        // Reverse sync while docked: adding FX in FXChainPanel updates AudioStemInspector FX(N) (1 -> 2)
         fxPanel.addUnitToTarget(stemBusKey, FXChainPanel::makeDefaultUnitForType("eq"), true);
+        pumpJuceMessageQueue(20);
         EXPECT(stemInspector->getFxCount() == 2);
     }
 
@@ -8255,6 +8269,891 @@ void testSlice162AuditionScrollAndFocusGuardsGate()
 
     std::cout << "[PASS] Slice 16.2 Audition, Scroll-Lock & Focus Guards gate passed!" << std::endl;
 }
+
+//==============================================================================
+// Slice 17A Headless UI Crash-Repro Stress Gates: G17-CRASH-UI-1 .. G17-CRASH-UI-6
+//==============================================================================
+void testSlice17aMasterGlueCrashHardeningUiGates()
+{
+    std::cout << "[TEST] Slice 17A UI Crash-Repro Stress Gates (G17-CRASH-UI-1..6)..." << std::endl;
+
+    auto pumpMessages = [](int ms = 20)
+    {
+        pumpJuceMessageQueue(ms);
+    };
+
+    auto makeMouseEvent = [](juce::Component* target,
+                             juce::Point<float> pos,
+                             juce::Point<float> downPos,
+                             int clicks = 1,
+                             bool dragged = false) -> juce::MouseEvent
+    {
+        auto src = juce::Desktop::getInstance().getMainMouseSource();
+        const auto now = juce::Time::getCurrentTime();
+        return juce::MouseEvent(src,
+                                pos,
+                                juce::ModifierKeys::leftButtonModifier,
+                                juce::MouseInputSource::defaultPressure,
+                                juce::MouseInputSource::defaultOrientation,
+                                juce::MouseInputSource::defaultRotation,
+                                juce::MouseInputSource::defaultTiltX,
+                                juce::MouseInputSource::defaultTiltY,
+                                target,
+                                target,
+                                now,
+                                downPos,
+                                now,
+                                clicks,
+                                dragged);
+    };
+
+    auto collectButtons = [](juce::Component* root, std::vector<juce::Button*>& out)
+    {
+        auto walk = [&](auto&& self, juce::Component* node) -> void
+        {
+            if (node == nullptr)
+                return;
+            if (auto* b = dynamic_cast<juce::Button*>(node))
+                out.push_back(b);
+            for (int i = 0; i < node->getNumChildComponents(); ++i)
+                self(self, node->getChildComponent(i));
+        };
+        walk(walk, root);
+    };
+
+    auto collectSliders = [](juce::Component* root, std::vector<juce::Slider*>& out)
+    {
+        auto walk = [&](auto&& self, juce::Component* node) -> void
+        {
+            if (node == nullptr)
+                return;
+            if (auto* s = dynamic_cast<juce::Slider*>(node))
+                out.push_back(s);
+            for (int i = 0; i < node->getNumChildComponents(); ++i)
+                self(self, node->getChildComponent(i));
+        };
+        walk(walk, root);
+    };
+
+    auto findInlineFxCards = [](UI::TrackDeviceStrip* strip) -> std::vector<juce::Component*>
+    {
+        std::vector<juce::Component*> cards;
+        if (strip == nullptr)
+            return cards;
+        for (int i = 0; i < strip->getNumChildComponents(); ++i)
+        {
+            if (auto* vp = dynamic_cast<juce::Viewport*>(strip->getChildComponent(i)))
+            {
+                if (auto* canvas = vp->getViewedComponent())
+                {
+                    for (int c = 0; c < canvas->getNumChildComponents(); ++c)
+                    {
+                        auto* child = canvas->getChildComponent(c);
+                        if (child != nullptr
+                            && dynamic_cast<juce::TextButton*>(child) == nullptr
+                            && child->getHeight() >= UI::TrackDeviceStrip::kCardHeight - 4)
+                        {
+                            cards.push_back(child);
+                        }
+                    }
+                }
+            }
+        }
+        return cards;
+    };
+
+    auto makeMasterGlueChain = [](bool unsanitizedFirstSlot = false) -> FXChainData
+    {
+        FXChainData chain;
+        FXUnit mb = FXChainPanel::makeDefaultUnitForType("multiband");
+        mb.id = "mg_xover";
+        if (unsanitizedFirstSlot)
+        {
+            mb.type = "Multiband";
+            mb.displayName = "";
+        }
+        chain.add(mb);
+
+        FXUnit cmp = FXChainPanel::makeDefaultUnitForType("compressor");
+        cmp.id = "mg_cmp";
+        chain.add(cmp);
+
+        FXUnit clip = FXChainPanel::makeDefaultUnitForType("clipper");
+        clip.id = "mg_clip";
+        clip.parameters["oversample"] = 1.0f;
+        chain.add(clip);
+
+        FXUnit lim = FXChainPanel::makeDefaultUnitForType("limiter");
+        lim.id = "mg_lim";
+        chain.add(lim);
+        return chain;
+    };
+
+    auto serializeChainJson = [](const FXChainData& chain) -> juce::String
+    {
+        juce::Array<juce::var> arr;
+        for (const auto& u : chain)
+            arr.add(u.toJSON());
+        return juce::JSON::toString(juce::var(arr), true);
+    };
+
+    //--------------------------------------------------------------------------
+    // G17-CRASH-UI-1: Master Glue Inline Card Click / Expand / Collapse / Remove UAF Stress
+    //--------------------------------------------------------------------------
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+        auto track0 = ps.addMidiTrack("Lead Track", "analog:gfunk_whine_lead");
+        track0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+        ps.setTrackSolo(0, true);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 48000.0);
+        if (engine.getNumTracks() == 0)
+            engine.addTrack("Lead Track");
+        engine.loadTrackInstrument(0, "analog:gfunk_whine_lead");
+        engine.play();
+
+        VisualizationPanel viz(appState, engine);
+        FXChainPanel fxPanel;
+        fxPanel.setProjectState(&ps);
+        viz.setBounds(0, 0, 1280, 720);
+        fxPanel.setBounds(0, 0, 960, 320);
+        viz.showTab(0);
+        viz.selectTrackForTest(0);
+
+        struct MainMirrorListener : public FXChainPanel::Listener
+        {
+            VisualizationPanel* vizPtr = nullptr;
+            void fxChainChanged(FXChainPanel*) override
+            {
+                if (vizPtr != nullptr)
+                    vizPtr->refreshTrackDeviceStripFromProjectState();
+            }
+        } mirrorListener;
+        mirrorListener.vizPtr = &viz;
+        fxPanel.addListener(&mirrorListener);
+
+        viz.onDeviceStripFxChainChanged = [&](const juce::String& busKey, const FXChainData& chain) {
+            fxPanel.setChainForBus(busKey, chain, false, false);
+        };
+
+        const auto mg = makeMasterGlueChain(false);
+        ps.setFXChainForBus("track_0", serializeChainJson(mg));
+        ps.setFXChainForBus("master", serializeChainJson(mg));
+        pumpMessages();
+
+        auto* strip = viz.getTrackDeviceStrip();
+        EXPECT(strip != nullptr);
+        EXPECT(strip->getInlineFxSlotCount() == 4);
+
+        // Real mouse clicks cycling card expansion 0 -> 1 -> 2 -> 3 -> 0
+        for (int targetSlot : { 0, 1, 2, 3, 0 })
+        {
+            auto cards = findInlineFxCards(strip);
+            EXPECT(static_cast<int>(cards.size()) == 4);
+            if (targetSlot < static_cast<int>(cards.size()))
+            {
+                auto* card = cards[static_cast<size_t>(targetSlot)];
+                const juce::Point<float> pt(12.0f, static_cast<float>(card->getHeight()) * 0.5f);
+                card->mouseDown(makeMouseEvent(card, pt, pt, 1, false));
+                pumpMessages();
+                EXPECT(strip->getInlineFxSlotCount() == 4);
+                EXPECT(strip->hasZeroOverlappingChildren());
+            }
+        }
+
+        // Click real removeButton ("x") on slot 2 -> 4 -> 3 cleanly without UAF
+        {
+            auto cards = findInlineFxCards(strip);
+            EXPECT(static_cast<int>(cards.size()) == 4);
+            if (cards.size() >= 3)
+            {
+                std::vector<juce::Button*> btns;
+                collectButtons(cards[2], btns);
+                juce::TextButton* removeBtn = nullptr;
+                for (auto* b : btns)
+                {
+                    if (auto* tb = dynamic_cast<juce::TextButton*>(b); tb != nullptr && tb->getButtonText() == "x")
+                    {
+                        removeBtn = tb;
+                        break;
+                    }
+                }
+                EXPECT(removeBtn != nullptr);
+                if (removeBtn != nullptr)
+                    removeBtn->triggerClick();
+                pumpMessages();
+                EXPECT(strip->getInlineFxSlotCount() == 3);
+                EXPECT(strip->hasZeroOverlappingChildren());
+            }
+        }
+
+        fxPanel.removeListener(&mirrorListener);
+        engine.stop();
+    }
+
+    //--------------------------------------------------------------------------
+    // G17-CRASH-UI-2: Master Glue Live Knob Drag, Double-Click, Mouse-Wheel,
+    // SOLO, DELTA, ST/M/S, ON/BYP Re-Entrancy & Single-Commit Gesture Stress
+    //--------------------------------------------------------------------------
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+        auto track0 = ps.addMidiTrack("Lead Track", "analog:gfunk_whine_lead");
+        track0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 48000.0);
+        if (engine.getNumTracks() == 0)
+            engine.addTrack("Lead Track");
+
+        VisualizationPanel viz(appState, engine);
+        FXChainPanel fxPanel;
+        fxPanel.setProjectState(&ps);
+        viz.setBounds(0, 0, 1280, 720);
+        fxPanel.setBounds(0, 0, 960, 320);
+        viz.showTab(0);
+        viz.selectTrackForTest(0);
+
+        int commitCount = 0;
+        viz.onDeviceStripFxChainChanged = [&](const juce::String& busKey, const FXChainData& chain) {
+            ++commitCount;
+            fxPanel.setChainForBus(busKey, chain, false, false);
+        };
+
+        // Include unsanitized "Multiband" / empty displayName on slot 0
+        const auto mg = makeMasterGlueChain(true);
+        ps.setFXChainForBus("track_0", serializeChainJson(mg));
+        pumpMessages();
+
+        auto* strip = viz.getTrackDeviceStrip();
+        EXPECT(strip != nullptr);
+        EXPECT(strip->getInlineFxSlotCount() == 4);
+
+        for (int slot = 0; slot < 4; ++slot)
+        {
+            strip->selectFxSlotForTest(slot);
+            pumpMessages();
+            auto cards = findInlineFxCards(strip);
+            EXPECT(static_cast<int>(cards.size()) == 4);
+            if (slot >= static_cast<int>(cards.size()))
+                continue;
+
+            auto* card = cards[static_cast<size_t>(slot)];
+            juce::Component::SafePointer<juce::Component> cardGuard(card);
+
+            std::vector<juce::Slider*> sliders;
+            collectSliders(card, sliders);
+            EXPECT(!sliders.empty());
+
+            // Test first slider with drag, double-click, and mouse-wheel
+            if (!sliders.empty())
+            {
+                auto* s = sliders[0];
+                const juce::Point<float> cPos(static_cast<float>(s->getWidth()) * 0.5f,
+                                              static_cast<float>(s->getHeight()) * 0.5f);
+
+                // (a) Real mouseDown -> mouseDrag -> mouseUp gesture
+                const int beforeDrag = commitCount;
+                s->mouseDown(makeMouseEvent(s, cPos, cPos, 1, false));
+                for (int step = 1; step <= 8; ++step)
+                {
+                    const juce::Point<float> dPos(cPos.x, cPos.y - static_cast<float>(step * 3));
+                    s->mouseDrag(makeMouseEvent(s, dPos, cPos, 1, true));
+                }
+                s->mouseUp(makeMouseEvent(s, juce::Point<float>(cPos.x, cPos.y - 24.0f), cPos, 1, true));
+                EXPECT(cardGuard != nullptr);
+                EXPECT(commitCount - beforeDrag <= 1);
+
+                // (b) Mouse double-click must NOT double-commit or free card
+                const int beforeDbl = commitCount;
+                s->mouseDoubleClick(makeMouseEvent(s, cPos, cPos, 2, false));
+                EXPECT(cardGuard != nullptr);
+                EXPECT(commitCount - beforeDbl <= 1);
+
+                // (c) Mouse-wheel move must NOT double-commit or free card
+                const int beforeWheel = commitCount;
+                juce::MouseWheelDetails wheel;
+                wheel.deltaX = 0.0f;
+                wheel.deltaY = 0.5f;
+                wheel.isReversed = false;
+                wheel.isSmooth = false;
+                wheel.isInertial = false;
+                s->mouseWheelMove(makeMouseEvent(s, cPos, cPos, 0, false), wheel);
+                EXPECT(cardGuard != nullptr);
+                EXPECT(commitCount - beforeWheel <= 1);
+            }
+
+            // Click SOLO / DELTA / ST-M-S / ON-BYP buttons on expanded card
+            std::vector<juce::Button*> btns;
+            collectButtons(card, btns);
+            for (auto* b : btns)
+            {
+                auto* tb = dynamic_cast<juce::TextButton*>(b);
+                if (tb == nullptr)
+                    continue;
+                const juce::String txt = tb->getButtonText();
+                if (txt == "x")
+                    continue;
+                if (txt == "ST" || txt == "M" || txt == "S"
+                    || txt == "ON" || txt == "BYP"
+                    || txt == "ALL" || txt == "LO" || txt == "MID" || txt == "HI"
+                    || txt.containsIgnoreCase("DEL") || txt.containsIgnoreCase("DLT")
+                    || txt == "2x" || txt == "1x")
+                {
+                    tb->triggerClick();
+                    EXPECT(cardGuard != nullptr);
+                }
+            }
+            pumpMessages();
+            EXPECT(strip->getInlineFxSlotCount() == 4);
+        }
+    }
+
+    //--------------------------------------------------------------------------
+    // G17-CRASH-UI-3: FXChainPanel Sidebar Target Click, Unit Remove & Coalesced
+    // VisualizationPanel ValueTree Refresh Stress
+    //--------------------------------------------------------------------------
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+        auto track0 = ps.addMidiTrack("Lead Track", "analog:gfunk_whine_lead");
+        track0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 48000.0);
+        VisualizationPanel viz(appState, engine);
+        FXChainPanel fxPanel;
+        fxPanel.setProjectState(&ps);
+        viz.setBounds(0, 0, 1280, 720);
+        fxPanel.setBounds(0, 0, 960, 320);
+        viz.showTab(0);
+        viz.selectTrackForTest(0);
+        pumpMessages();
+
+        // Coalescing check: 4-unit Master Glue save (8 ValueTree child events) -> <= 1 strip refresh!
+        viz.resetTrackDeviceStripRefreshCountForTest();
+        const auto mg = makeMasterGlueChain(false);
+        ps.setFXChainForBus("track_0", serializeChainJson(mg));
+        ps.setFXChainForBus("master", serializeChainJson(mg));
+        pumpMessages();
+        EXPECT(viz.getTrackDeviceStripRefreshCountForTest() <= 1);
+
+        // Click real TargetRowButton rows in FXChainPanel sidebar
+        std::vector<juce::Button*> panelButtons;
+        collectButtons(&fxPanel, panelButtons);
+        int sidebarClicks = 0;
+        for (auto* b : panelButtons)
+        {
+            if (dynamic_cast<juce::TextButton*>(b) == nullptr && b->isVisible())
+            {
+                b->triggerClick();
+                ++sidebarClicks;
+                if (sidebarClicks >= 4)
+                    break;
+            }
+        }
+        pumpMessages();
+        EXPECT(sidebarClicks >= 2);
+
+        // Find FXParameterPanel sliders & drag
+        std::vector<juce::Slider*> paramSliders;
+        collectSliders(&fxPanel, paramSliders);
+        if (!paramSliders.empty())
+        {
+            auto* s = paramSliders[0];
+            const juce::Point<float> pt(static_cast<float>(s->getWidth()) * 0.5f,
+                                        static_cast<float>(s->getHeight()) * 0.5f);
+            s->mouseDown(makeMouseEvent(s, pt, pt, 1, false));
+            s->mouseDrag(makeMouseEvent(s, juce::Point<float>(pt.x, pt.y - 12.0f), pt, 1, true));
+            s->mouseUp(makeMouseEvent(s, juce::Point<float>(pt.x, pt.y - 12.0f), pt, 1, true));
+            pumpMessages();
+        }
+
+        // Click real FXUnitComponent removeButton ("x")
+        fxPanel.setChainForTargetForTesting("master", mg);
+        pumpMessages();
+        std::vector<juce::Button*> postBtns;
+        collectButtons(&fxPanel, postBtns);
+        for (auto* b : postBtns)
+        {
+            if (auto* tb = dynamic_cast<juce::TextButton*>(b); tb != nullptr && tb->getButtonText() == "x" && tb->isVisible())
+            {
+                tb->triggerClick();
+                break;
+            }
+        }
+        pumpMessages();
+        EXPECT(fxPanel.getChainForBus("master").size() <= 4);
+    }
+
+    //--------------------------------------------------------------------------
+    // G17-CRASH-UI-4: End-to-End User Repro (Solo Track 0, Playing, Audition Hold,
+    // 10+ Synth Preset Switches, Pop-Out Inspector, Master Glue + Knob Drags)
+    //--------------------------------------------------------------------------
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+        auto track0 = ps.addMidiTrack("Lead Track", "analog:gfunk_whine_lead");
+        track0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+        ps.setTrackSolo(0, true);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 48000.0);
+        if (engine.getNumTracks() == 0)
+            engine.addTrack("Lead Track");
+        engine.loadTrackInstrument(0, "analog:gfunk_whine_lead");
+        engine.play();
+
+        VisualizationPanel viz(appState, engine);
+        FXChainPanel fxPanel;
+        fxPanel.setProjectState(&ps);
+        viz.setBounds(0, 0, 1280, 720);
+        viz.showTab(0);
+        viz.selectTrackForTest(0);
+        viz.onDeviceStripFxChainChanged = [&](const juce::String& busKey, const FXChainData& chain) {
+            fxPanel.setChainForBus(busKey, chain, false, false);
+        };
+
+        auto* synthInspector = viz.getSynthInspector();
+        EXPECT(synthInspector != nullptr);
+        if (synthInspector != nullptr)
+        {
+            synthInspector->clickAuditionForTest(true);
+            EXPECT(viz.isSynthAuditionActiveForTest());
+
+            viz.setSynthInspectorPoppedOutForTest(true);
+            EXPECT(viz.isSynthInspectorPoppedOut());
+
+            // Cycle 10+ presets across Basic, Analog, FM-Tine, Pluck, Drums, Ensemble
+            const char* presetCycle[] = {
+                "analog:classic_saw_lead",
+                "analog:moog_sub_bass",
+                "analog:gfunk_whine_lead",
+                "studio:rhodes_mk1",
+                "studio:wurlitzer_200a",
+                "studio:nylon_guitar_pluck",
+                "studio:gm_808_drum_kit",
+                "studio:gm_acoustic_drum_kit",
+                "studio:warm_string_ensemble",
+                "studio:brass_section_ensemble"
+            };
+            for (const char* pid : presetCycle)
+            {
+                viz.resetSynthInspectorRefreshCountForTest();
+                if (synthInspector->onPresetSelected)
+                    synthInspector->onPresetSelected(pid);
+                EXPECT(viz.getSynthInspectorRefreshCountForTest() == 1);
+            }
+
+            // Switch to Basic and back via onEngineSwitchRequested -> also == 1 refresh
+            viz.resetSynthInspectorRefreshCountForTest();
+            synthInspector->clickEnginePillForTest("Basic");
+            EXPECT(viz.getSynthInspectorRefreshCountForTest() == 1);
+
+            viz.resetSynthInspectorRefreshCountForTest();
+            synthInspector->clickEnginePillForTest("Analog");
+            EXPECT(viz.getSynthInspectorRefreshCountForTest() == 1);
+
+            // Apply Master Glue and drag knobs across slots while playing + popped out
+            const auto mg = makeMasterGlueChain(false);
+            ps.setFXChainForBus("track_0", serializeChainJson(mg));
+            ps.setFXChainForBus("master", serializeChainJson(mg));
+            pumpMessages();
+
+            auto* strip = viz.getTrackDeviceStrip();
+            EXPECT(strip != nullptr && strip->getInlineFxSlotCount() == 4);
+            for (int sIdx = 0; sIdx < 4; ++sIdx)
+            {
+                strip->selectFxSlotForTest(sIdx);
+                pumpMessages();
+                auto cards = findInlineFxCards(strip);
+                if (sIdx < static_cast<int>(cards.size()))
+                {
+                    std::vector<juce::Slider*> knobs;
+                    collectSliders(cards[static_cast<size_t>(sIdx)], knobs);
+                    if (!knobs.empty())
+                    {
+                        auto* k = knobs[0];
+                        const juce::Point<float> p(static_cast<float>(k->getWidth()) * 0.5f,
+                                                   static_cast<float>(k->getHeight()) * 0.5f);
+                        k->mouseDown(makeMouseEvent(k, p, p, 1, false));
+                        k->mouseDrag(makeMouseEvent(k, juce::Point<float>(p.x, p.y - 10.0f), p, 1, true));
+                        k->mouseUp(makeMouseEvent(k, juce::Point<float>(p.x, p.y - 10.0f), p, 1, true));
+                    }
+                }
+            }
+            pumpMessages();
+
+            synthInspector->stopAuditionForTest();
+            viz.setSynthInspectorPoppedOutForTest(false);
+            EXPECT(!viz.isSynthInspectorPoppedOut());
+        }
+        engine.stop();
+    }
+
+    //--------------------------------------------------------------------------
+    // G17-CRASH-UI-5: StemStudioPopOutContent Attached FX Drawer Re-Entrancy Stress
+    //--------------------------------------------------------------------------
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+        auto stemNode = ps.addAudioTrack("Lead Stem", 0, false);
+        const int stemIdx = static_cast<int>(stemNode.getProperty(Project::IDs::index, 0));
+        const juce::String stemBusKey = Project::ProjectState::getTrackFxBusKey(stemNode);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 48000.0);
+        VisualizationPanel viz(appState, engine);
+        FXChainPanel fxPanel;
+        fxPanel.setProjectState(&ps);
+        viz.setBounds(0, 0, 1280, 720);
+        viz.showTab(0);
+        viz.selectTrackForTest(stemIdx);
+
+        viz.onDeviceStripFxChainChanged = [&](const juce::String& busKey, const FXChainData& chain) {
+            fxPanel.setChainForBus(busKey, chain, false, false);
+        };
+
+        viz.setStemStudioPoppedOut(true);
+        auto* popContent = viz.getStemStudioPopOutContent();
+        EXPECT(popContent != nullptr);
+        if (popContent != nullptr)
+        {
+            popContent->setFxDrawerExpanded(true);
+            popContent->setBounds(0, 0, 960, 520);
+
+            const auto mg = makeMasterGlueChain(false);
+            ps.setFXChainForBus(stemBusKey, serializeChainJson(mg));
+            pumpMessages();
+
+            auto& attachedStrip = popContent->getAttachedFxStrip();
+            EXPECT(attachedStrip.getInlineFxSlotCount() == 4);
+
+            attachedStrip.selectFxSlotForTest(0);
+            pumpMessages();
+            auto cards = findInlineFxCards(&attachedStrip);
+            EXPECT(static_cast<int>(cards.size()) == 4);
+            if (!cards.empty())
+            {
+                juce::Component::SafePointer<juce::Component> cardGuard(cards[0]);
+                std::vector<juce::Slider*> knobs;
+                collectSliders(cards[0], knobs);
+                if (!knobs.empty())
+                {
+                    auto* k = knobs[0];
+                    const juce::Point<float> p(static_cast<float>(k->getWidth()) * 0.5f,
+                                               static_cast<float>(k->getHeight()) * 0.5f);
+                    k->mouseDown(makeMouseEvent(k, p, p, 1, false));
+                    k->mouseDrag(makeMouseEvent(k, juce::Point<float>(p.x, p.y - 10.0f), p, 1, true));
+                    k->mouseUp(makeMouseEvent(k, juce::Point<float>(p.x, p.y - 10.0f), p, 1, true));
+                    EXPECT(cardGuard != nullptr);
+                }
+
+                std::vector<juce::Button*> btns;
+                collectButtons(cards[0], btns);
+                for (auto* b : btns)
+                {
+                    if (auto* tb = dynamic_cast<juce::TextButton*>(b))
+                    {
+                        const auto txt = tb->getButtonText();
+                        if (txt == "ST" || txt == "ON")
+                        {
+                            tb->triggerClick();
+                            EXPECT(cardGuard != nullptr);
+                        }
+                    }
+                }
+                // Remove slot 0 via real "x" button
+                for (auto* b : btns)
+                {
+                    if (auto* tb = dynamic_cast<juce::TextButton*>(b); tb != nullptr && tb->getButtonText() == "x")
+                    {
+                        tb->triggerClick();
+                        break;
+                    }
+                }
+                pumpMessages();
+                EXPECT(attachedStrip.getInlineFxSlotCount() == 3);
+            }
+            viz.closeStemStudioPopOutForTest();
+        }
+    }
+
+    //--------------------------------------------------------------------------
+    // G17-CRASH-UI-6: Async Teardown / SafePointer + 1x1 Degenerate Drag +
+    // Degenerate EQ/Saturation Curve Paint Stress
+    //--------------------------------------------------------------------------
+    {
+        {
+            AppState appState;
+            auto& ps = appState.getProjectState();
+            ps.newProject();
+            ps.getMixerNode().removeAllChildren(nullptr);
+            auto track0 = ps.addMidiTrack("Lead Track", "analog:classic_saw_lead");
+            track0.setProperty(Project::IDs::midiChannel, 0, nullptr);
+
+            mmg::AudioEngine engine;
+            engine.prepareToPlay(512, 48000.0);
+
+            auto viz = std::make_unique<VisualizationPanel>(appState, engine);
+            auto fxPanel = std::make_unique<FXChainPanel>();
+            fxPanel->setProjectState(&ps);
+            viz->setBounds(0, 0, 1024, 600);
+            viz->showTab(0);
+            viz->selectTrackForTest(0);
+
+            // Queue momentary audition callAfterDelay + ValueTree callAsync refresh
+            if (auto* synth = viz->getSynthInspector())
+                synth->clickAuditionForTest(false);
+            ps.setFXChainForBus("track_0", serializeChainJson(makeMasterGlueChain(false)));
+
+            // 1x1 degenerate FXUnitComponent drag (must not hit jassert in Image::rescaled)
+            FXUnit eqUnit = FXChainPanel::makeDefaultUnitForType("eq");
+            eqUnit.parameters["low_freq"] = 0.0f;
+            eqUnit.parameters["high_freq"] = -12.0f;
+            FXUnitComponent unitComp(eqUnit);
+            unitComp.setBounds(0, 0, 1, 1);
+            const juce::Point<float> p0(0.0f, 0.0f);
+            const juce::Point<float> p1(10.0f, 10.0f);
+            unitComp.mouseDown(makeMouseEvent(&unitComp, p0, p0, 1, false));
+            unitComp.mouseDrag(makeMouseEvent(&unitComp, p1, p0, 1, true));
+
+            // Degenerate EQ (0 / -12 Hz) & Saturation (drive 0 / -12) curve visualizer paint
+            FXParameterPanel paramPanel;
+            paramPanel.setBounds(0, 0, 480, 220);
+            juce::Image canvas(juce::Image::ARGB, 480, 220, true);
+            {
+                juce::Graphics g(canvas);
+                paramPanel.setFXUnit(eqUnit);
+                paramPanel.paint(g);
+
+                FXUnit sat0 = FXChainPanel::makeDefaultUnitForType("saturation");
+                sat0.parameters["drive"] = 0.0f;
+                paramPanel.setFXUnit(sat0);
+                paramPanel.paint(g);
+
+                FXUnit satNeg = FXChainPanel::makeDefaultUnitForType("saturation");
+                satNeg.parameters["drive"] = -12.0f;
+                paramPanel.setFXUnit(satNeg);
+                paramPanel.paint(g);
+            }
+
+            // Destroy components BEFORE draining queued callAsync / callAfterDelay callbacks!
+            viz.reset();
+            fxPanel.reset();
+        }
+
+        // Drain message queue after teardown -> all SafePointer callbacks must exit cleanly!
+        pumpMessages(60);
+    }
+
+    std::cout << "[PASS] Slice 17A UI Crash-Repro Stress Gates (G17-CRASH-UI-1..6) passed!" << std::endl;
+}
+
+void testSlice17cStemKeySplitRoleDefaultsAndBedLabelGate()
+{
+    std::cout << "[TEST] Slice 17C G17-ROLE-5: Compound Key/Mode Split, Role-Aware Defaults & Strict Bed Label..." << std::endl;
+
+    // 1. Compound key/mode splitter (never produces "key of G dorian minor")
+    {
+        const auto gDorian = MainComponent::splitCompoundKeyAndMode("G dorian", "minor");
+        EXPECT(gDorian.key == "G");
+        EXPECT(gDorian.mode == "dorian");
+
+        const auto fSharpPhrygian = MainComponent::splitCompoundKeyAndMode("F# phrygian", "minor");
+        EXPECT(fSharpPhrygian.key == "F#");
+        EXPECT(fSharpPhrygian.mode == "phrygian");
+
+        const auto cMinor = MainComponent::splitCompoundKeyAndMode("C minor", "minor");
+        EXPECT(cMinor.key == "C");
+        EXPECT(cMinor.mode == "minor");
+
+        const auto bbFallback = MainComponent::splitCompoundKeyAndMode("Bb", "minor");
+        EXPECT(bbFallback.key == "Bb");
+        EXPECT(bbFallback.mode == "minor");
+
+        const auto bbCustomFallback = MainComponent::splitCompoundKeyAndMode("Bb", "dorian");
+        EXPECT(bbCustomFallback.key == "Bb");
+        EXPECT(bbCustomFallback.mode == "dorian");
+
+        const auto aHarmonicMinor = MainComponent::splitCompoundKeyAndMode("A harmonic minor", "minor");
+        EXPECT(aHarmonicMinor.key == "A");
+        EXPECT(aHarmonicMinor.mode == "harmonic minor");
+
+        const auto gShortMinor = MainComponent::splitCompoundKeyAndMode("Gm", "major");
+        EXPECT(gShortMinor.key == "G");
+        EXPECT(gShortMinor.mode == "minor");
+
+        const auto emptyFallback = MainComponent::splitCompoundKeyAndMode("", "");
+        EXPECT(emptyFallback.key == "C");
+        EXPECT(emptyFallback.mode == "minor");
+    }
+
+    // 2. Role-aware smart defaults (+ Stem dialog presets)
+    {
+        const char* melodicRoles[] = {
+            "brass", "strings", "synth_lead", "guitar", "woodwinds", "vocal_texture", "choir"
+        };
+        for (const char* role : melodicRoles)
+        {
+            EXPECT(VisualizationPanel::isMelodicTimbralStemRole(role) == true);
+            const auto def = VisualizationPanel::resolveDefaultStemSettingsForRole(role);
+            EXPECT(def.conditioningMode == "drums_bass_only");
+            EXPECT(def.conditioningMixLevel <= 0.25);
+            EXPECT(def.guidanceScale >= 13.5);
+        }
+
+        const auto brassIndep = VisualizationPanel::resolveDefaultStemSettingsForRole("brass", "independent");
+        EXPECT(brassIndep.conditioningMode == "drums_bass_only");
+        EXPECT(std::abs(brassIndep.conditioningMixLevel - 0.15) < 1e-6);
+        EXPECT(std::abs(brassIndep.guidanceScale - 14.5) < 1e-6);
+
+        const auto brassBalanced = VisualizationPanel::resolveDefaultStemSettingsForRole("brass", "balanced");
+        EXPECT(brassBalanced.conditioningMode == "drums_bass_only");
+        EXPECT(std::abs(brassBalanced.conditioningMixLevel - 0.25) < 1e-6);
+        EXPECT(std::abs(brassBalanced.guidanceScale - 13.5) < 1e-6);
+
+        const auto brassTight = VisualizationPanel::resolveDefaultStemSettingsForRole("brass", "tight");
+        EXPECT(brassTight.conditioningMode == "drums_bass_only");
+        EXPECT(std::abs(brassTight.conditioningMixLevel - 0.40) < 1e-6);
+        EXPECT(std::abs(brassTight.guidanceScale - 12.5) < 1e-6);
+
+        EXPECT(VisualizationPanel::isMelodicTimbralStemRole("drums") == false);
+        EXPECT(VisualizationPanel::isMelodicTimbralStemRole("bass") == false);
+        EXPECT(VisualizationPanel::resolveDefaultStemSettingsForRole("drums").conditioningMode == "rhythm_bed");
+    }
+
+    // 3. MainComponent::buildNeuralStemRpcPayload splits key/mode & forwards conditioning_mode, mix_level, guidance_scale
+    {
+        auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                          .getChildFile("apollo_s17c_g17_5_" + juce::Uuid().toString().substring(0, 8));
+        tmpDir.createDirectory();
+        const juce::File bedWav = tmpDir.getChildFile("bed.wav");
+        bedWav.replaceWithText("RIFF....WAVE");
+
+        auto parseParams = [](const juce::String& jsonStr) -> juce::var
+        {
+            const juce::var root = juce::JSON::parse(jsonStr);
+            auto* rootObj = root.getDynamicObject();
+            EXPECT(rootObj != nullptr);
+            return rootObj ? rootObj->getProperty("params") : juce::var();
+        };
+
+        VisualizationPanel::NeuralStemUiRequest brassStrictReq;
+        brassStrictReq.role = "brass";
+        brassStrictReq.prompt = "punchy soulful brass section stabs";
+        brassStrictReq.conditioningMode = "drums_bass_only";
+        brassStrictReq.bedFollowPreset = "balanced";
+
+        const juce::var pStrict = parseParams(MainComponent::buildNeuralStemRpcPayload(
+            brassStrictReq, "req_s17c_strict", "g_funk", 90.0, "G dorian", bedWav, tmpDir, true));
+        auto* oStrict = pStrict.getDynamicObject();
+        EXPECT(oStrict != nullptr);
+        if (oStrict != nullptr)
+        {
+            EXPECT(oStrict->getProperty("key").toString() == "G");
+            EXPECT(oStrict->getProperty("mode").toString() == "dorian");
+            EXPECT(oStrict->getProperty("conditioning_mode").toString() == "drums_bass_only");
+            EXPECT(static_cast<double>(oStrict->getProperty("conditioning_mix_level")) <= 0.25);
+            EXPECT(static_cast<double>(oStrict->getProperty("conditioning_mix_level")) > 0.0);
+            EXPECT(static_cast<double>(oStrict->getProperty("guidance_scale")) >= 13.5);
+            EXPECT(oStrict->getProperty("conditioning_audio_path").toString() == bedWav.getFullPathName());
+            EXPECT((bool)oStrict->getProperty("conditioning_prewindowed") == true);
+        }
+
+        VisualizationPanel::NeuralStemUiRequest brassRhythmReq;
+        brassRhythmReq.role = "brass";
+        brassRhythmReq.conditioningMode = "rhythm_bed";
+        const juce::var pRhythm = parseParams(MainComponent::buildNeuralStemRpcPayload(
+            brassRhythmReq, "req_s17c_rhythm", "g_funk", 90.0, "F# phrygian", bedWav, tmpDir, true));
+        auto* oRhythm = pRhythm.getDynamicObject();
+        EXPECT(oRhythm != nullptr);
+        if (oRhythm != nullptr)
+        {
+            EXPECT(oRhythm->getProperty("key").toString() == "F#");
+            EXPECT(oRhythm->getProperty("mode").toString() == "phrygian");
+            EXPECT(oRhythm->getProperty("conditioning_mode").toString() == "rhythm_bed");
+            EXPECT(static_cast<double>(oRhythm->getProperty("conditioning_mix_level")) <= 0.30);
+            EXPECT(static_cast<double>(oRhythm->getProperty("guidance_scale")) >= 12.0);
+        }
+
+        VisualizationPanel::NeuralStemUiRequest noneReq;
+        noneReq.role = "brass";
+        noneReq.conditioningMode = "none";
+        const juce::var pNone = parseParams(MainComponent::buildNeuralStemRpcPayload(
+            noneReq, "req_s17c_none", "g_funk", 90.0, "A harmonic minor", bedWav, tmpDir, true));
+        auto* oNone = pNone.getDynamicObject();
+        EXPECT(oNone != nullptr);
+        if (oNone != nullptr)
+        {
+            EXPECT(oNone->getProperty("key").toString() == "A");
+            EXPECT(oNone->getProperty("mode").toString() == "harmonic minor");
+            EXPECT(oNone->getProperty("conditioning_mode").toString() == "prompt_only");
+            EXPECT(!oNone->hasProperty("conditioning_audio_path"));
+        }
+
+        tmpDir.deleteRecursively();
+    }
+
+    // 4. VisualizationPanel::describeStemBed accurately labels "Drums + Bass Only"
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+        ps.addMidiTrack("West Coast Bounce Kit", "studio:gm_808_drum_kit");
+        ps.addMidiTrack("Synth Bass", "analog:moog_sub_bass");
+        ps.addMidiTrack("Rhodes (Keys)", "studio:rhodes_mk1");
+        ps.addMidiTrack("Whine Lead", "analog:classic_saw_lead");
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 44100.0);
+        VisualizationPanel viz(appState, engine);
+        viz.setBounds(0, 0, 1100, 720);
+
+        const juce::String desc = viz.describeStemBed("brass", "drums_bass_only");
+        EXPECT(desc == "Bed: Drums + Bass Only (2 tracks; muting: Rhodes (Keys), Whine Lead)");
+        EXPECT(desc.contains("Drums + Bass Only"));
+        EXPECT(desc.contains("Rhodes (Keys)"));
+        EXPECT(desc.contains("Whine Lead"));
+
+        // Normalization preserves drums_bass_only and clamps mix/guidance
+        VisualizationPanel::NeuralStemUiRequest captured;
+        viz.onGenerateNeuralStemRequested = [&](const VisualizationPanel::NeuralStemUiRequest& r) { captured = r; };
+        VisualizationPanel::NeuralStemUiRequest raw;
+        raw.role = "brass";
+        raw.conditioningMode = "drums_bass_only";
+        raw.bedFollowPreset = "independent";
+        raw.conditioningMixLevel = 1.5;
+        raw.guidanceScale = 45.0;
+        viz.triggerGenerateNeuralStemForTest(raw);
+        EXPECT(captured.conditioningMode == "drums_bass_only");
+        EXPECT(captured.bedFollowPreset == "independent");
+        EXPECT(std::abs(captured.conditioningMixLevel - 1.0) < 1e-6);
+        EXPECT(std::abs(captured.guidanceScale - 30.0) < 1e-6);
+
+        // Rhodes-only project reports 0 rhythm tracks clearly
+        ps.setTrackMute(0, true);
+        ps.setTrackMute(1, true);
+        const juce::String rhodesOnlyDesc = viz.describeStemBed("brass", "drums_bass_only");
+        EXPECT(rhodesOnlyDesc.contains("Drums + Bass Only"));
+        EXPECT(rhodesOnlyDesc.contains("0 rhythm tracks"));
+    }
+
+    std::cout << "[PASS] Slice 17C G17-ROLE-5 passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -8342,6 +9241,10 @@ int main()
     testSlice161StemStudioPopOutFxSyncAndUiPolishGate();
     resetStore();
     testSlice162AuditionScrollAndFocusGuardsGate();
+    resetStore();
+    testSlice17aMasterGlueCrashHardeningUiGates();
+    resetStore();
+    testSlice17cStemKeySplitRoleDefaultsAndBedLabelGate();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

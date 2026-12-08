@@ -44,6 +44,7 @@ namespace Audio
             clearDelayRings();
             wasOversamplingActive = false;
             lastClipReductionDb.store(0.0f, std::memory_order_relaxed);
+            prepared = true;
         }
 
         void reset() override
@@ -56,7 +57,7 @@ namespace Audio
 
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
         {
-            if (!enabled.load(std::memory_order_relaxed))
+            if (!prepared || !enabled.load(std::memory_order_relaxed))
             {
                 lastClipReductionDb.store(0.0f, std::memory_order_relaxed);
                 return;
@@ -75,6 +76,9 @@ namespace Audio
             const bool isDelta = delta.load(std::memory_order_relaxed) >= 0.5f;
             const bool useOs = (oversample.load(std::memory_order_relaxed) >= 0.5f)
                                && (preparedBlockSize > 0)
+                               && (dryScratch.getNumChannels() >= 2)
+                               && (drivenScratch.getNumChannels() >= 2)
+                               && (dryScratch.getNumSamples() >= preparedBlockSize)
                                && (drivenScratch.getNumSamples() >= preparedBlockSize);
 
             const float driveGain = juce::Decibels::decibelsToGain(drvDb);
@@ -98,7 +102,7 @@ namespace Audio
                     float* data = buffer.getWritePointer(ch);
                     for (int i = 0; i < totalSamples; ++i)
                     {
-                        const float dry = data[i];
+                        const float dry = std::isfinite(data[i]) ? data[i] : 0.0f;
                         const float driven = dry * driveGain;
                         const float clipped = shapeSample(driven, ceilingLin, kneeVal);
 
@@ -107,19 +111,21 @@ namespace Audio
                         if (absDriven > absClipped && absDriven > 1e-6f)
                         {
                             const float redDb = 20.0f * std::log10(absDriven / juce::jmax(1e-6f, absClipped));
-                            if (redDb > peakReductionDb)
+                            if (std::isfinite(redDb) && redDb > peakReductionDb)
                                 peakReductionDb = redDb;
                         }
 
+                        float outSample = 0.0f;
                         if (isDelta)
                         {
-                            data[i] = (driven - clipped) * outGain;
+                            outSample = (driven - clipped) * outGain;
                         }
                         else
                         {
                             const float wet = clipped * outGain;
-                            data[i] = dry * dryMix + wet * mixVal;
+                            outSample = dry * dryMix + wet * mixVal;
                         }
+                        data[i] = std::isfinite(outSample) ? outSample : 0.0f;
                     }
                 }
             }
@@ -129,6 +135,7 @@ namespace Audio
                 const int maxChunk = juce::jmax(1, preparedBlockSize);
                 const int delayInt = static_cast<int>(std::floor(osLatencySamples));
                 const float delayFrac = osLatencySamples - static_cast<float>(delayInt);
+                bool osHadNonFinite = false;
 
                 for (int offset = 0; offset < totalSamples; offset += maxChunk)
                 {
@@ -142,8 +149,9 @@ namespace Audio
                         float* drvDst = drivenScratch.getWritePointer(ch);
                         for (int i = 0; i < chunkLen; ++i)
                         {
-                            dryDst[i] = src[i];
-                            drvDst[i] = src[i] * driveGain;
+                            const float s = std::isfinite(src[i]) ? src[i] : 0.0f;
+                            dryDst[i] = s;
+                            drvDst[i] = s * driveGain;
                         }
                     }
                     if (numCh == 1)
@@ -202,17 +210,22 @@ namespace Audio
                         float* osData = osBlock.getChannelPointer(ch);
                         for (size_t i = 0; i < osSamples; ++i)
                         {
-                            const float d = osData[i];
+                            float d = osData[i];
+                            if (!std::isfinite(d))
+                            {
+                                d = 0.0f;
+                                osHadNonFinite = true;
+                            }
                             const float c = shapeSample(d, ceilingLin, kneeVal);
                             const float absD = std::abs(d);
                             const float absC = std::abs(c);
                             if (absD > absC && absD > 1e-6f)
                             {
                                 const float redDb = 20.0f * std::log10(absD / juce::jmax(1e-6f, absC));
-                                if (redDb > peakReductionDb)
+                                if (std::isfinite(redDb) && redDb > peakReductionDb)
                                     peakReductionDb = redDb;
                             }
-                            osData[i] = c;
+                            osData[i] = std::isfinite(c) ? c : 0.0f;
                         }
                     }
                     oversampler.processSamplesDown(subBlock);
@@ -225,17 +238,32 @@ namespace Audio
                         const float* auxPtr = dryScratch.getReadPointer(ch);
                         for (int i = 0; i < chunkLen; ++i)
                         {
-                            const float clipped = juce::jlimit(-ceilingLin, ceilingLin, clippedPtr[i]);
+                            float rawClipped = clippedPtr[i];
+                            if (!std::isfinite(rawClipped))
+                            {
+                                rawClipped = 0.0f;
+                                osHadNonFinite = true;
+                            }
+                            const float clipped = juce::jlimit(-ceilingLin, ceilingLin, rawClipped);
+                            float outSample = 0.0f;
                             if (isDelta)
                             {
-                                dst[i] = (auxPtr[i] - clipped) * outGain;
+                                outSample = (auxPtr[i] - clipped) * outGain;
                             }
                             else
                             {
                                 const float wet = clipped * outGain;
-                                dst[i] = auxPtr[i] * dryMix + wet * mixVal;
+                                outSample = auxPtr[i] * dryMix + wet * mixVal;
                             }
+                            dst[i] = std::isfinite(outSample) ? outSample : 0.0f;
                         }
+                    }
+
+                    if (osHadNonFinite)
+                    {
+                        oversampler.reset();
+                        clearDelayRings();
+                        osHadNonFinite = false;
                     }
                 }
             }
@@ -248,9 +276,12 @@ namespace Audio
         //==============================================================================
         static inline float shapeSample(float driven, float ceilingLin, float kneeVal) noexcept
         {
+            if (!std::isfinite(driven) || !std::isfinite(ceilingLin) || ceilingLin <= 0.0f)
+                return 0.0f;
+            const float safeKnee = std::isfinite(kneeVal) ? kneeVal : 0.0f;
             const float u = driven / ceilingLin;
             const float absU = std::abs(u);
-            const float k = juce::jlimit(0.0f, 1.0f, kneeVal);
+            const float k = juce::jlimit(0.0f, 1.0f, safeKnee);
             const float t = 1.0f - 0.5f * k; // [0.5, 1.0]
 
             // Bit-exact linear transparency below knee threshold
@@ -266,7 +297,8 @@ namespace Audio
             // Smooth C1 tanh transition strictly bounded by |y_c| <= ceilingLin
             const float w = 1.0f - t; // 0.5 * k >= 5e-5
             const float shaped = t + w * std::tanh((absU - t) / w);
-            return sign * ceilingLin * juce::jmin(1.0f, shaped);
+            const float out = sign * ceilingLin * juce::jmin(1.0f, shaped);
+            return std::isfinite(out) ? out : 0.0f;
         }
 
         //==============================================================================
@@ -352,6 +384,7 @@ namespace Audio
         int preparedBlockSize = 512;
         float osLatencySamples = 0.0f;
         bool wasOversamplingActive = false;
+        bool prepared = false;
 
         std::atomic<float> driveDb { 0.0f };
         std::atomic<float> ceilingDb { -0.3f };

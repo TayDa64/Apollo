@@ -443,7 +443,7 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
             {
                 mmg::MpcSampleChopper::moveSliceBoundary(slices, i, true,
                     slices[(size_t)i].startSample, len, true,
-                    &loadedSample->buffer, true);
+                    &loadedSample->getBuffer(), true);
             }
             emitStatus("No-Click ON: snapped " + juce::String((int)slices.size()) + " slice edges to silent points (prevents pops)");
             repaint();
@@ -559,7 +559,7 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
     addAndMakeVisible(sliceNowButton);
 
     // Lazy Chop controls
-    lazyStartButton.setTooltip("Start Lazy Chop: plays sample live — tap pads on MPC Studio Mk2, QWERTY, 10-Key, or 'Tap Slice' to drop chops in real time!");
+    lazyStartButton.setTooltip("Start Lazy Chop: plays sample live - tap pads on MPC Studio Mk2, QWERTY, 10-Key, or 'Tap Slice' to drop chops in real time!");
     lazyStartButton.onClick = [this]
     {
         if (lazyChopSession.isActive())
@@ -868,7 +868,7 @@ void MpcSampleChopComponent::splitAtPlayheadOrSelectedMidpoint()
 
     const int created = mmg::MpcSampleChopper::insertManualSplit(
         slices, splitPos, len, mmg::MpcPadSampler::numPads,
-        &loadedSample->buffer, zeroSnapEnabled);
+        &loadedSample->getBuffer(), zeroSnapEnabled);
     if (created >= 0)
     {
         selectedSliceIndex = created;
@@ -957,6 +957,86 @@ void MpcSampleChopComponent::loadSharedSample(std::shared_ptr<const mmg::MpcPadS
     repaint();
 }
 
+void MpcSampleChopComponent::loadSharedSampleWithSlices(std::shared_ptr<const mmg::MpcPadSampleData> sample,
+                                                        const std::vector<mmg::MpcChopSlice>& initialSlices,
+                                                        double hintBpm,
+                                                        const juce::String& statusMsg)
+{
+    stopLazyChop(false);
+    audioEngine.getMpcPadSampler().stopChopPreview();
+
+    lastCapturedWavFile = juce::File();
+    lastCaptureSavedOrApplied = true; // External/stem sample must never be deleted by Discard/Retake
+
+    loadedSample = std::move(sample);
+    selectedSliceIndex = -1;
+    slices.clear();
+
+    if (hintBpm >= 40.0 && hintBpm <= 240.0)
+        sampleBpmSlider.setValue(hintBpm, juce::dontSendNotification);
+    else
+        sampleBpmSlider.setValue(getProjectBpm(), juce::dontSendNotification);
+
+    if (loadedSample != nullptr && loadedSample->lengthInSamples > 1)
+    {
+        const int64_t totalLen = static_cast<int64_t>(loadedSample->lengthInSamples);
+        const size_t maxCount = static_cast<size_t>(mmg::MpcPadSampler::numPads);
+        slices.reserve(juce::jmin(initialSlices.size(), maxCount));
+
+        for (const auto& s : initialSlices)
+        {
+            if (slices.size() >= maxCount)
+                break;
+            const int64_t s0 = juce::jlimit<int64_t>(0, totalLen - 1, s.startSample);
+            const int64_t s1 = juce::jlimit<int64_t>(s0 + 1, totalLen, s.endSample);
+            if (s1 > s0)
+                slices.push_back({ s0, s1 });
+        }
+
+        if (slices.empty())
+            slices.push_back({ 0, totalLen });
+
+        selectedSliceIndex = 0;
+
+        // Frame waveform viewport around sub-region slices (e.g. Looplet window) with breathing room
+        int64_t minStart = slices.front().startSample;
+        int64_t maxEnd = slices.front().endSample;
+        for (const auto& s : slices)
+        {
+            minStart = juce::jmin(minStart, s.startSample);
+            maxEnd = juce::jmax(maxEnd, s.endSample);
+        }
+        const double sFrac = static_cast<double>(minStart) / static_cast<double>(totalLen);
+        const double eFrac = static_cast<double>(maxEnd) / static_cast<double>(totalLen);
+        if (eFrac - sFrac < 0.96 && eFrac > sFrac + 0.01)
+        {
+            const double pad = (eFrac - sFrac) * 0.05;
+            viewStartFrac = juce::jlimit(0.0, 0.98, sFrac - pad);
+            viewEndFrac = juce::jlimit(viewStartFrac + 0.02, 1.0, eFrac + pad);
+        }
+        else
+        {
+            viewStartFrac = 0.0;
+            viewEndFrac = 1.0;
+        }
+    }
+    else
+    {
+        viewStartFrac = 0.0;
+        viewEndFrac = 1.0;
+    }
+
+    rebuildWaveformCache();
+    updateControlVisibilityAndStyles();
+
+    if (statusMsg.isNotEmpty())
+        emitStatus(statusMsg);
+    else if (loadedSample != nullptr && loadedSample->lengthInSamples > 1)
+        emitStatus("Loaded " + loadedSample->sampleName + " (" + juce::String((int)slices.size()) + " slices ready)");
+
+    repaint();
+}
+
 //==============================================================================
 void MpcSampleChopComponent::refreshAudioAppsList()
 {
@@ -1031,7 +1111,7 @@ void MpcSampleChopComponent::runCurrentAutoChop()
     {
         const float sens = (float)(thresholdSensSlider.getValue() / 100.0);
         const float minMs = (float)juce::jmax(20, minSliceMsCombo.getSelectedId());
-        slices = mmg::MpcSampleChopper::chopByThreshold(loadedSample->buffer,
+        slices = mmg::MpcSampleChopper::chopByThreshold(loadedSample->getBuffer(),
                                                         loadedSample->sampleRate,
                                                         len,
                                                         sens,
@@ -1046,7 +1126,7 @@ void MpcSampleChopComponent::runCurrentAutoChop()
     else if (activeChopMode == ChopMode::Regions)
     {
         const int regions = juce::jlimit(2, 16, regionCountCombo.getSelectedId());
-        slices = mmg::MpcSampleChopper::chopByRegions(len, regions, &loadedSample->buffer, zeroSnapEnabled);
+        slices = mmg::MpcSampleChopper::chopByRegions(len, regions, &loadedSample->getBuffer(), zeroSnapEnabled);
         emitStatus("Regions chop: " + juce::String((int)slices.size()) + " equal slices");
     }
     else if (activeChopMode == ChopMode::BpmGrid)
@@ -1066,7 +1146,7 @@ void MpcSampleChopComponent::runCurrentAutoChop()
                                                       sampleBpm,
                                                       beats,
                                                       mmg::MpcPadSampler::numPads,
-                                                      &loadedSample->buffer,
+                                                      &loadedSample->getBuffer(),
                                                       zeroSnapEnabled);
         juce::String msg = "BPM Grid (" + juce::String(sampleBpm, 1) + " BPM): " + juce::String((int)slices.size()) + " slices";
         if (autoRepitchEnabled)
@@ -1124,7 +1204,7 @@ bool MpcSampleChopComponent::handleLazyChopPadTap(int /*padIndex*/)
     auto& sampler = audioEngine.getMpcPadSampler();
     const int64_t pos = sampler.getChopPreviewSamplePosition();
 
-    if (lazyChopSession.recordTap(pos, &loadedSample->buffer, zeroSnapEnabled))
+    if (lazyChopSession.recordTap(pos, &loadedSample->getBuffer(), zeroSnapEnabled))
     {
         slices = lazyChopSession.buildSlices();
         selectedSliceIndex = (int)slices.size() - 1;
@@ -1564,9 +1644,17 @@ void MpcSampleChopComponent::rebuildWaveformCache()
     peakMinCache.assign((size_t)w, 0.0f);
     peakMaxCache.assign((size_t)w, 0.0f);
 
-    const auto& buf = loadedSample->buffer;
-    const int totalLen = loadedSample->lengthInSamples;
+    const auto& buf = loadedSample->getBuffer();
+    const int totalLen = juce::jmin(loadedSample->lengthInSamples, buf.getNumSamples());
     const int numCh = buf.getNumChannels();
+    if (totalLen <= 0 || numCh <= 0)
+    {
+        peakMinCache.clear();
+        peakMaxCache.clear();
+        cachedPeakWidth = 0;
+        cachedPeakSamplePtr = nullptr;
+        return;
+    }
     const float* ch0 = buf.getReadPointer(0);
     const float* ch1 = (numCh > 1) ? buf.getReadPointer(1) : ch0;
 
@@ -1734,7 +1822,7 @@ void MpcSampleChopComponent::mouseDrag(const juce::MouseEvent& event)
                                                  target,
                                                  loadedSample->lengthInSamples,
                                                  linkAdjacent,
-                                                 &loadedSample->buffer,
+                                                 &loadedSample->getBuffer(),
                                                  zeroSnapEnabled);
         repaint(waveformBounds);
     }
@@ -1762,7 +1850,7 @@ void MpcSampleChopComponent::mouseDoubleClick(const juce::MouseEvent& event)
                                                                  splitSample,
                                                                  loadedSample->lengthInSamples,
                                                                  mmg::MpcPadSampler::numPads,
-                                                                 &loadedSample->buffer,
+                                                                 &loadedSample->getBuffer(),
                                                                  zeroSnapEnabled);
     if (created >= 0)
     {
@@ -1822,7 +1910,7 @@ void MpcSampleChopComponent::showWaveformContextMenu(juce::Point<int> screenPos,
                            {
                                const int created = mmg::MpcSampleChopper::insertManualSplit(
                                    safeThis->slices, clickSample, len, mmg::MpcPadSampler::numPads,
-                                   &safeThis->loadedSample->buffer, safeThis->zeroSnapEnabled);
+                                   &safeThis->loadedSample->getBuffer(), safeThis->zeroSnapEnabled);
                                if (created >= 0)
                                    safeThis->auditionSlice(created);
                            }
@@ -1844,7 +1932,7 @@ void MpcSampleChopComponent::showWaveformContextMenu(juce::Point<int> screenPos,
                                {
                                    mmg::MpcSampleChopper::moveSliceBoundary(safeThis->slices, i, true,
                                        safeThis->slices[(size_t)i].startSample, len, true,
-                                       &safeThis->loadedSample->buffer, true);
+                                       &safeThis->loadedSample->getBuffer(), true);
                                }
                                safeThis->emitStatus("Snapped all slice markers to zero-crossings");
                                safeThis->repaint();

@@ -119,6 +119,33 @@ public:
     /** Save current pad configs into ProjectState (<MPC_PADS>). */
     void savePadsToProjectState();
 
+    /** Save current pad configs into ProjectState (<MPC_PADS>) with an optional UndoManager. */
+    void savePadsToProjectState(juce::UndoManager* undoManagerToUse);
+
+    /** Register an AudioTrackEngine whose already-decoded clip buffers are checked by canonical
+        path before hitting disk during loadPadsFromProjectState() (zero-I/O Undo/Redo reload). */
+    void setAudioTrackEngineForZeroCopyReload(mmg::AudioTrackEngine* engine) noexcept
+    {
+        zeroCopyAudioTrackEngine = engine;
+    }
+
+    /** Switch to the 16-Pad Grid, clear Pad Mute / Lazy Chop overlays, refresh all 16 pads &
+        hardware LEDs, optionally update the status banner, and grab keyboard focus cleanly. */
+    void showPadsViewAndRefresh(const juce::String& statusSummary = {});
+
+    /** Switch to Sample Chop Editor and load an already-decoded shared sample with precomputed slices. */
+    void openChopViewWithSharedSample(std::shared_ptr<const mmg::MpcPadSampleData> sample,
+                                      const std::vector<mmg::MpcChopSlice>& slices,
+                                      double hintBpm = 0.0,
+                                      const juce::String& statusSummary = {});
+
+    /** True when the docked deck is showing the 16-Pad Grid (not the docked Chop Editor). */
+    bool isShowingPadsView() const noexcept { return !showingChopView; }
+
+    /** Direct typed access to the owned Sample Chop Editor (avoids brittle child scraping). */
+    MpcSampleChopComponent* getChopEditor() noexcept { return chopEditor.get(); }
+    const MpcSampleChopComponent* getChopEditor() const noexcept { return chopEditor.get(); }
+
     /** True while the Sample Chop Editor is popped out in its floating window. */
     bool isChopPoppedOut() const { return chopEditor != nullptr && chopEditor->isPoppedOut() && chopPopOutWindow != nullptr && chopPopOutWindow->isVisible(); }
 
@@ -206,6 +233,7 @@ private:
     //==========================================================================
     mmg::AudioEngine& audioEngine;
     Project::ProjectState* projectState = nullptr;
+    mmg::AudioTrackEngine* zeroCopyAudioTrackEngine = nullptr;
     juce::ListenerList<Listener> listeners;
 
     int activeProjectTrackIndex = 0;
@@ -317,7 +345,7 @@ private:
     // Windows thread-local WH_KEYBOARD handle for NumLock-OFF ten-key pad capture
     void* winKeyboardHookHandle = nullptr;
 
-    juce::String statusText { "Drop WAV/XPM on pads · NumLock OFF = 10-Key Pads · Right-click for instruments" };
+    juce::String statusText { "Drop WAV/XPM on pads | NumLock OFF = 10-Key Pads | Right-click for instruments" };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MpcPadDeckComponent)
 };

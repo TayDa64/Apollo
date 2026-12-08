@@ -1675,7 +1675,7 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
             if (safeThis == nullptr)
                 return;
             if (safeThis->fxChainPanel != nullptr)
-                safeThis->fxChainPanel->setChainForBus(busKey, chain, false);
+                safeThis->fxChainPanel->setChainForBus(busKey, chain, false, false);
             if (safeThis->oscBridge != nullptr && safeThis->oscBridge->isConnected() && safeThis->fxChainPanel != nullptr)
                 safeThis->oscBridge->sendFXChain(safeThis->fxChainPanel->toJSON());
         };
@@ -5939,9 +5939,11 @@ void MainComponent::onConnectionStatusChanged(bool connected)
         initialInstrumentsRequested = true;
     }
     
-    juce::MessageManager::callAsync([this]()
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]()
     {
-        repaint();
+        if (safeThis != nullptr)
+            safeThis->repaint();
     });
 }
 
@@ -5952,9 +5954,11 @@ void MainComponent::onProgress(float percent, const juce::String& step, const ju
         if (instrumentBrowser)
             instrumentBrowser->updateScanProgress(percent, message);
         currentStatus = message.isNotEmpty() ? message : "Scanning instrument library...";
-        juce::MessageManager::callAsync([this]()
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::MessageManager::callAsync([safeThis]()
         {
-            repaint();
+            if (safeThis != nullptr)
+                safeThis->repaint();
         });
         return;
     }
@@ -5968,9 +5972,11 @@ void MainComponent::onProgress(float percent, const juce::String& step, const ju
     progress.message = message;
     appState.notifyGenerationProgress(progress);
     
-    juce::MessageManager::callAsync([this]()
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]()
     {
-        repaint();
+        if (safeThis != nullptr)
+            safeThis->repaint();
     });
 }
 
@@ -5996,8 +6002,16 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
     generationCompleteTime = juce::Time::getCurrentTime();
     songLoadEpoch.fetch_add(1, std::memory_order_acq_rel);
     
-        juce::MessageManager::callAsync([this, result]()
-        {
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, result]()
+    {
+        if (safeThis != nullptr)
+            safeThis->handleGenerationCompleteAsync(result);
+    });
+}
+
+void MainComponent::handleGenerationCompleteAsync(const GenerationResult& result)
+{
             songLoadEpoch.fetch_add(1, std::memory_order_acq_rel);
 
             // Track BOTH generated MIDI and Master WAV files in AppState so .mmg saves preserve both paths
@@ -6200,8 +6214,10 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
                         syncTrackAudioFromProjectState();
                     }
 
-                    juce::MessageManager::callAsync([this]() {
-                        suppressProjectMidiSync = false;
+                    juce::Component::SafePointer<MainComponent> safeThis(this);
+                    juce::MessageManager::callAsync([safeThis]() {
+                        if (safeThis != nullptr)
+                            safeThis->suppressProjectMidiSync = false;
                     });
                 }
                 else
@@ -6357,7 +6373,6 @@ void MainComponent::onGenerationComplete(const GenerationResult& result)
         GenerationSummaryDialog::showAsync(summaryDetails, this);
         
         repaint();
-    });
 }
 
 void MainComponent::onError(int code, const juce::String& message)
@@ -6367,11 +6382,14 @@ void MainComponent::onError(int code, const juce::String& message)
         takeRenderPending = false;
         currentStatus = "Current comp render failed";
 
-        juce::MessageManager::callAsync([this, message]()
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::MessageManager::callAsync([safeThis, message]()
         {
-            if (takeLanePanel)
-                takeLanePanel->setStatusMessage("Current comp render failed: " + message, AppColours::error);
-            repaint();
+            if (safeThis == nullptr)
+                return;
+            if (safeThis->takeLanePanel)
+                safeThis->takeLanePanel->setStatusMessage("Current comp render failed: " + message, AppColours::error);
+            safeThis->repaint();
         });
         return;
     }
@@ -6381,11 +6399,14 @@ void MainComponent::onError(int code, const juce::String& message)
         expansionResolvePending = false;
         currentStatus = "Expansion resolution failed";
 
-        juce::MessageManager::callAsync([this, message]()
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::MessageManager::callAsync([safeThis, message]()
         {
-            if (expansionBrowser)
-                expansionBrowser->showResolutionFailure(message);
-            repaint();
+            if (safeThis == nullptr)
+                return;
+            if (safeThis->expansionBrowser)
+                safeThis->expansionBrowser->showResolutionFailure(message);
+            safeThis->repaint();
         });
         return;
     }
@@ -6394,11 +6415,14 @@ void MainComponent::onError(int code, const juce::String& message)
         && (code == 400 || code == 401 || (code == 102 && message.containsIgnoreCase("instrument"))))
     {
         currentStatus = "Instrument scan failed: " + message;
-        juce::MessageManager::callAsync([this, message]()
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::MessageManager::callAsync([safeThis, message]()
         {
-            if (instrumentBrowser)
-                instrumentBrowser->notifyScanFailed(message);
-            repaint();
+            if (safeThis == nullptr)
+                return;
+            if (safeThis->instrumentBrowser)
+                safeThis->instrumentBrowser->notifyScanFailed(message);
+            safeThis->repaint();
         });
         return;
     }
@@ -6407,35 +6431,41 @@ void MainComponent::onError(int code, const juce::String& message)
 
     if (!appState.isGenerating())
     {
-        juce::MessageManager::callAsync([this, message]()
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::MessageManager::callAsync([safeThis, message]()
         {
+            if (safeThis == nullptr)
+                return;
             juce::AlertWindow::showMessageBoxAsync(
                 juce::MessageBoxIconType::WarningIcon,
                 "Backend Error",
                 message
             );
 
-            repaint();
+            safeThis->repaint();
         });
         return;
     }
 
     generationStatus = GenerationStatus::Error;
     
-    juce::MessageManager::callAsync([this, message]()
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, message]()
     {
+        if (safeThis == nullptr)
+            return;
         // Notify all AppState listeners about the error first
-        appState.notifyGenerationError(message);
+        safeThis->appState.notifyGenerationError(message);
         
         // Then reset generating state
-        lastRequestWasRegeneration = false;
-        preferLiveMixBeforeRegeneration = false;
-        pendingTargetedRegen = false;
-        pendingRegenTracks.clear();
-        pendingRegenSections.clear();
-        if (visualizationPanel)
-            visualizationPanel->clearRegeneratingHighlight();
-        appState.setGenerating(false);
+        safeThis->lastRequestWasRegeneration = false;
+        safeThis->preferLiveMixBeforeRegeneration = false;
+        safeThis->pendingTargetedRegen = false;
+        safeThis->pendingRegenTracks.clear();
+        safeThis->pendingRegenSections.clear();
+        if (safeThis->visualizationPanel)
+            safeThis->visualizationPanel->clearRegeneratingHighlight();
+        safeThis->appState.setGenerating(false);
         
         juce::AlertWindow::showMessageBoxAsync(
             juce::MessageBoxIconType::WarningIcon,
@@ -6443,7 +6473,7 @@ void MainComponent::onError(int code, const juce::String& message)
             message
         );
         
-        repaint();
+        safeThis->repaint();
     });
 }
 
@@ -6509,23 +6539,29 @@ void MainComponent::onAnalyzeResultReceived(const AnalyzeResult& result)
         currentStatus = result.success ? "Reference hints ready (not auto-applied)"
                                        : "Reference analyze failed";
 
-        juce::MessageManager::callAsync([this, result, summary, detail]()
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::MessageManager::callAsync([safeThis, result, summary, detail]()
         {
-            if (masteringSuitePanel)
+            if (safeThis == nullptr)
+                return;
+            if (safeThis->masteringSuitePanel)
             {
                 if (result.success)
-                    masteringSuitePanel->setReferenceAnalysisResult(summary, detail);
+                    safeThis->masteringSuitePanel->setReferenceAnalysisResult(summary, detail);
                 else
-                    masteringSuitePanel->setReferenceAnalysisFailure("Analyze returned no usable reference hints.");
+                    safeThis->masteringSuitePanel->setReferenceAnalysisFailure("Analyze returned no usable reference hints.");
             }
 
-            repaint();
+            safeThis->repaint();
         });
         return;
     }
 
-    juce::MessageManager::callAsync([this, result]()
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, result]()
     {
+        if (safeThis == nullptr)
+            return;
         juce::String msg;
         msg += "Analysis complete!\n\n";
         if (result.bpm > 0.0f)
@@ -6551,15 +6587,17 @@ void MainComponent::onAnalyzeResultReceived(const AnalyzeResult& result)
         window->addButton("Apply", 1, juce::KeyPress(juce::KeyPress::returnKey));
         window->addButton("Close", 0, juce::KeyPress(juce::KeyPress::escapeKey));
         
-        window->enterModalState(true, juce::ModalCallbackFunction::create([this, result](int buttonClicked)
+        window->enterModalState(true, juce::ModalCallbackFunction::create([safeThis, result](int buttonClicked)
         {
+            if (safeThis == nullptr)
+                return;
             if (buttonClicked == 1)  // Apply clicked
             {
-                applyAnalysisResult(result);
+                safeThis->applyAnalysisResult(result);
             }
         }), true);
 
-        repaint();
+        safeThis->repaint();
     });
 }
 
@@ -6572,26 +6610,32 @@ void MainComponent::onAnalyzeError(int code, const juce::String& message)
 
     if (isMasteringReferenceAnalyze)
     {
-        juce::MessageManager::callAsync([this, message]()
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::MessageManager::callAsync([safeThis, message]()
         {
-            if (masteringSuitePanel)
-                masteringSuitePanel->setReferenceAnalysisFailure(message);
+            if (safeThis == nullptr)
+                return;
+            if (safeThis->masteringSuitePanel)
+                safeThis->masteringSuitePanel->setReferenceAnalysisFailure(message);
 
-            currentStatus = "Reference analyze failed";
-            repaint();
+            safeThis->currentStatus = "Reference analyze failed";
+            safeThis->repaint();
         });
         return;
     }
 
-    juce::MessageManager::callAsync([this, code, message]()
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, code, message]()
     {
         juce::ignoreUnused(code);
+        if (safeThis == nullptr)
+            return;
         juce::AlertWindow::showMessageBoxAsync(
             juce::MessageBoxIconType::WarningIcon,
             "Analyze Error",
             message
         );
-        repaint();
+        safeThis->repaint();
     });
 }
 
@@ -6602,15 +6646,18 @@ void MainComponent::onSchemaVersionWarning(int clientVersion, int serverVersion,
     // Surface schema version warning in status bar (non-blocking)
     currentStatus = "Warning: " + message;
     
-    juce::MessageManager::callAsync([this, message]()
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, message]()
     {
+        if (safeThis == nullptr)
+            return;
         // Show a toast-like notification (use AlertWindow for simplicity, but non-modal)
         juce::AlertWindow::showMessageBoxAsync(
             juce::MessageBoxIconType::WarningIcon,
             "Protocol Version Mismatch",
             message + "\n\nGeneration will proceed with best-effort compatibility."
         );
-        repaint();
+        safeThis->repaint();
     });
 }
 
@@ -6817,9 +6864,11 @@ void MainComponent::cancelRequested()
     currentStatus = "Generation cancelled";
     generationStatus = GenerationStatus::Cancelled;
     
-    juce::MessageManager::callAsync([this]()
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]()
     {
-        repaint();
+        if (safeThis != nullptr)
+            safeThis->repaint();
     });
 }
 
@@ -8499,8 +8548,10 @@ void MainComponent::requestExpansionEnableOSC(const juce::String& expansionId, b
     oscBridge->sendExpansionEnable(expansionId, enabled);
 
     // Refresh expansion list to get updated state
-    juce::Timer::callAfterDelay(500, [this]() {
-        requestExpansionListOSC();
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::Timer::callAfterDelay(500, [safeThis]() {
+        if (safeThis != nullptr)
+            safeThis->requestExpansionListOSC();
     });
 }
 
@@ -8598,9 +8649,10 @@ void MainComponent::onExpansionListReceived(const juce::String& json)
 {
     DBG("MainComponent: Received expansion list");
     
-    juce::MessageManager::callAsync([this, json]() {
-        if (expansionBrowser)
-            expansionBrowser->loadExpansionsFromJSON(json);
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, json]() {
+        if (safeThis != nullptr && safeThis->expansionBrowser)
+            safeThis->expansionBrowser->loadExpansionsFromJSON(json);
     });
 }
 
@@ -8608,9 +8660,10 @@ void MainComponent::onExpansionInstrumentsReceived(const juce::String& json)
 {
     DBG("MainComponent: Received expansion instruments");
     
-    juce::MessageManager::callAsync([this, json]() {
-        if (expansionBrowser)
-            expansionBrowser->loadInstrumentsFromJSON(json);
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, json]() {
+        if (safeThis != nullptr && safeThis->expansionBrowser)
+            safeThis->expansionBrowser->loadInstrumentsFromJSON(json);
     });
 }
 
@@ -8619,21 +8672,24 @@ void MainComponent::onExpansionResolveReceived(const juce::String& json)
     DBG("MainComponent: Received resolution result");
     expansionResolvePending = false;
     
-    juce::MessageManager::callAsync([this, json]() {
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, json]() {
+        if (safeThis == nullptr)
+            return;
         auto parsed = juce::JSON::parse(json);
         auto result = ResolvedInstrumentInfo::fromJSON(parsed);
 
-        if (expansionBrowser)
-            expansionBrowser->showResolutionResult(json);
+        if (safeThis->expansionBrowser)
+            safeThis->expansionBrowser->showResolutionResult(json);
 
         if (result.path.isEmpty())
-            currentStatus = "Expansion resolve: no match found";
+            safeThis->currentStatus = "Expansion resolve: no match found";
         else if (isResolutionFallbackLike(result))
-            currentStatus = "Expansion resolve: fallback/default suggestion returned";
+            safeThis->currentStatus = "Expansion resolve: fallback/default suggestion returned";
         else
-            currentStatus = "Expansion resolve: matched " + result.name;
+            safeThis->currentStatus = "Expansion resolve: matched " + result.name;
 
-        repaint();
+        safeThis->repaint();
     });
 }
 
@@ -8662,16 +8718,19 @@ void MainComponent::onTakeSelected(const juce::String& track, const juce::String
 {
     DBG("MainComponent: Take selected - " << track << " / " << takeId);
     
-    juce::MessageManager::callAsync([this, track, takeId]() {
-        if (takeLanePanel)
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, track, takeId]() {
+        if (safeThis == nullptr)
+            return;
+        if (safeThis->takeLanePanel)
         {
-            takeLanePanel->confirmTakeSelection(track, takeId);
-            takeLanePanel->setStatusMessage("Current comp selection confirmed: " + track + " / " + takeId,
+            safeThis->takeLanePanel->confirmTakeSelection(track, takeId);
+            safeThis->takeLanePanel->setStatusMessage("Current comp selection confirmed: " + track + " / " + takeId,
                                             AppColours::success);
         }
         
-        currentStatus = "Current comp selection confirmed: " + track + " / " + takeId;
-        repaint();
+        safeThis->currentStatus = "Current comp selection confirmed: " + track + " / " + takeId;
+        safeThis->repaint();
     });
 }
 
@@ -8680,37 +8739,41 @@ void MainComponent::onTakeRendered(const juce::String& track, const juce::String
     DBG("MainComponent: Take rendered - " << track << " -> " << outputPath);
     takeRenderPending = false;
     
-    juce::MessageManager::callAsync([this, track, outputPath]() {
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis, track, outputPath]() {
+        juce::ignoreUnused(track);
+        if (safeThis == nullptr)
+            return;
         // Load the rendered audio
         juce::File audioFile(outputPath);
         if (audioFile.existsAsFile())
         {
-            audioEngine.loadAudioFile(audioFile);
-            syncPlaybackModeAndSafetyRamp(false);
+            safeThis->audioEngine.loadAudioFile(audioFile);
+            safeThis->syncPlaybackModeAndSafetyRamp(false);
 
-            if (visualizationPanel)
-                visualizationPanel->refreshRecentFiles();
+            if (safeThis->visualizationPanel)
+                safeThis->visualizationPanel->refreshRecentFiles();
 
             const juce::String msg = "Mastered comp WAV ready: " + audioFile.getFileName();
-            if (takeLanePanel)
-                takeLanePanel->setStatusMessage(msg, AppColours::success);
-            if (transportBar)
-                transportBar->showTransientStatus(msg, AppColours::success);
+            if (safeThis->takeLanePanel)
+                safeThis->takeLanePanel->setStatusMessage(msg, AppColours::success);
+            if (safeThis->transportBar)
+                safeThis->transportBar->showTransientStatus(msg, AppColours::success);
 
-            currentStatus = msg;
+            safeThis->currentStatus = msg;
         }
         else
         {
             const juce::String msg = "Comp render reported, but output file was not found.";
-            if (takeLanePanel)
-                takeLanePanel->setStatusMessage(msg, AppColours::warning);
-            if (transportBar)
-                transportBar->showTransientStatus(msg, AppColours::warning);
+            if (safeThis->takeLanePanel)
+                safeThis->takeLanePanel->setStatusMessage(msg, AppColours::warning);
+            if (safeThis->transportBar)
+                safeThis->transportBar->showTransientStatus(msg, AppColours::warning);
 
-            currentStatus = msg;
+            safeThis->currentStatus = msg;
         }
 
-        repaint();
+        safeThis->repaint();
     });
 }
 
@@ -9997,8 +10060,10 @@ void MainComponent::pollJsonRpcStatus()
     lastJsonRpcPollMs = juce::Time::currentTimeMillis();
 
     const auto taskId = generationTaskId;
+    const int timeoutMs = jsonRpcTimeoutMs;
+    juce::Component::SafePointer<MainComponent> safeThis(this);
 
-    std::thread([this, taskId]()
+    std::thread([safeThis, taskId, timeoutMs]()
     {
         juce::String responseText;
         juce::var responseJson;
@@ -10023,7 +10088,7 @@ void MainComponent::pollJsonRpcStatus()
             auto options = juce::URL::InputStreamOptions(juce::URL::ParameterHandling::inPostData)
                                .withHttpRequestCmd("POST")
                                .withExtraHeaders("Content-Type: application/json\r\n")
-                               .withConnectionTimeoutMs(jsonRpcTimeoutMs)
+                               .withConnectionTimeoutMs(timeoutMs)
                                .withNumRedirectsToFollow(0);
 
             if (auto stream = std::unique_ptr<juce::InputStream>(url.createInputStream(options)))
@@ -10045,12 +10110,15 @@ void MainComponent::pollJsonRpcStatus()
             errorText = "Unknown exception";
         }
 
-        juce::MessageManager::callAsync([this, taskId, responseJson, responseText, errorText]()
+        juce::MessageManager::callAsync([safeThis, taskId, responseJson, responseText, errorText]()
         {
-            jsonRpcPollInFlight = false;
+            juce::ignoreUnused(responseText);
+            if (safeThis == nullptr)
+                return;
+            safeThis->jsonRpcPollInFlight = false;
 
             // If the user started a new generation, ignore stale polls.
-            if (taskId != generationTaskId)
+            if (taskId != safeThis->generationTaskId)
                 return;
 
             if (errorText.isNotEmpty())
@@ -10084,7 +10152,7 @@ void MainComponent::pollJsonRpcStatus()
                     const juce::String step = progObj->getProperty("step").toString();
                     const juce::String message = progObj->getProperty("message").toString();
                     if (message.isNotEmpty() || step.isNotEmpty())
-                        onProgress(percent, step, message.isNotEmpty() ? message : step);
+                        safeThis->onProgress(percent, step, message.isNotEmpty() ? message : step);
                 }
             }
 
@@ -10098,25 +10166,25 @@ void MainComponent::pollJsonRpcStatus()
                     const auto genResult = GenerationResult::fromJson(resJsonStr);
 
                     // Stop polling before dispatching completion UI.
-                    generationTaskId.clear();
+                    safeThis->generationTaskId.clear();
 
                     if (genResult.success)
-                        onGenerationComplete(genResult);
+                        safeThis->onGenerationComplete(genResult);
                     else
-                        onError(genResult.errorCode != 0 ? genResult.errorCode : 201,
+                        safeThis->onError(genResult.errorCode != 0 ? genResult.errorCode : 201,
                                 genResult.errorMessage.isNotEmpty() ? genResult.errorMessage
                                                                    : ("Generation " + status));
-                    jsonRpcMissingResultPolls = 0;
+                    safeThis->jsonRpcMissingResultPolls = 0;
                 }
                 else
                 {
-                    jsonRpcMissingResultPolls += 1;
-                    currentStatus = "Finalizing result...";
-                    if (jsonRpcMissingResultPolls >= 5)
+                    safeThis->jsonRpcMissingResultPolls += 1;
+                    safeThis->currentStatus = "Finalizing result...";
+                    if (safeThis->jsonRpcMissingResultPolls >= 5)
                     {
-                        generationTaskId.clear();
-                        onError(201, "Backend reported completion but no result payload was returned");
-                        jsonRpcMissingResultPolls = 0;
+                        safeThis->generationTaskId.clear();
+                        safeThis->onError(201, "Backend reported completion but no result payload was returned");
+                        safeThis->jsonRpcMissingResultPolls = 0;
                     }
                 }
             }

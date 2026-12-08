@@ -78,6 +78,7 @@ struct MpcPadConfig
     juce::String instrumentId;        // Expansion/catalog instrument ID if Instrument
     int rootNote = 36;                // Natural pitch MIDI note for sample/instrument
     float volume = 1.0f;              // 0.0 .. 1.5
+    float gainDb = 0.0f;              // -24.0 .. +24.0 dB (non-destructive baked/trim gain)
     float pan = 0.0f;                 // -1.0 (L) .. 0.0 (C) .. +1.0 (R)
     float tuneSemitones = 0.0f;       // -24.0 .. +24.0 semitones
 
@@ -104,10 +105,27 @@ struct MpcPadConfig
 struct MpcPadSampleData
 {
     juce::AudioBuffer<float> buffer;
+    std::shared_ptr<const juce::AudioBuffer<float>> sharedBuffer;
     double sampleRate = 44100.0;
     int lengthInSamples = 0;
     juce::String sampleName;
     juce::File sourceFile;
+
+    const juce::AudioBuffer<float>& getBuffer() const noexcept
+    {
+        return sharedBuffer != nullptr ? *sharedBuffer : buffer;
+    }
+};
+
+//==============================================================================
+struct MpcChopApplyOptions
+{
+    int startPadIndex = 0;
+    int muteGroup = 1;
+    float repitchSemitones = 0.0f;
+    MpcPadPlayMode playMode = MpcPadPlayMode::OneShot;
+    float bakedGainDb = 0.0f;
+    bool bakedReverse = false;
 };
 
 //==============================================================================
@@ -166,6 +184,13 @@ public:
                                                                     juce::AudioFormatManager& formatManager,
                                                                     double maxSeconds = kMaxChopSourceSeconds);
 
+    /** Zero-copy wrapper around an already-decoded immutable AudioBuffer (zero PCM copy, zero disk I/O). */
+    static std::shared_ptr<MpcPadSampleData> wrapSharedAudioBuffer(
+        std::shared_ptr<const juce::AudioBuffer<float>> buf,
+        double sampleRate,
+        const juce::String& sampleName,
+        const juce::File& sourceFile = {});
+
     void resetAllPadsToDefaults();
     void clearPadToTrackNote(int padIndex);
     void clearAllCustomSamples();
@@ -190,6 +215,7 @@ public:
     void setPadFilterCutoffHz(int padIndex, float cutoffHz);
     void setPadKeyCode(int padIndex, int keyCode);
     void setPadVolume(int padIndex, float volume);
+    void setPadGainDb(int padIndex, float gainDb);
     void setPadPan(int padIndex, float pan);
     void setPadTuneSemitones(int padIndex, float semitones);
 
@@ -242,6 +268,12 @@ public:
                          int muteGroupForChops = 1,
                          float repitchSemitones = 0.0f,
                          MpcPadPlayMode playMode = MpcPadPlayMode::OneShot);
+
+    /** Assign multiple chop slices with explicit baked gainDb and reverse-order options.
+        Returns number of pads populated. */
+    int applyChopsToPads(std::shared_ptr<const MpcPadSampleData> sharedSample,
+                         const std::vector<MpcChopSlice>& slices,
+                         const MpcChopApplyOptions& options);
 
     bool loadInstrumentForPad(int padIndex,
                               const juce::String& instrumentId,

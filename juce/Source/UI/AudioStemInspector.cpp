@@ -14,6 +14,7 @@
 #include "Theme/ScientificNomenclature.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iterator>
 
@@ -24,6 +25,11 @@ namespace
 {
     constexpr float kMinHpfActiveHz = 20.0f;
     constexpr float kMaxLpfBypassHz = 19900.0f;
+    constexpr float kMinLoopSpanFrac = 0.005f;
+    constexpr int kZeroCrossingSearchRadius = 256;
+    constexpr int kLoopHandleHitRadiusPx = 7;
+    constexpr int kLoopHandleTabWidthPx = 6;
+    constexpr int kLoopHandleTabHeightPx = 10;
 
     float linearToMeterNorm(float lin) noexcept
     {
@@ -47,6 +53,295 @@ namespace
         btn.setColour(juce::TextButton::textColourOnId,
                       active ? activeFg : AppColours::textSecondary);
     }
+
+    class QuickChopPopoverContent : public juce::Component
+    {
+    public:
+        QuickChopPopoverContent(AudioStemInspector* ownerInspector,
+                                int trackIdx,
+                                int clipId,
+                                const juce::String& clipTitle,
+                                bool loopAvailable,
+                                float loopStartPct,
+                                float loopEndPct,
+                                AudioStemInspector::StemChopUiOptions initialOpts)
+            : owner(ownerInspector),
+              boundTrackIdx(trackIdx),
+              boundClipId(clipId),
+              titleText(clipTitle),
+              loopEnabledAvailable(loopAvailable),
+              options(initialOpts)
+        {
+            setSize(348, 212);
+
+            const auto cyan = AppColours::mpcAccent;
+            const auto amber = AppColours::mpcAmber;
+
+            // Scope radio buttons (group 101)
+            const juce::String loopLabel = juce::String::formatted("Loop [%.1f%%..%.1f%%]",
+                                                                   static_cast<double>(loopStartPct),
+                                                                   static_cast<double>(loopEndPct));
+            scopeLoopButton.setButtonText(loopLabel);
+            scopeLoopButton.setWantsKeyboardFocus(false);
+            scopeLoopButton.setClickingTogglesState(true);
+            scopeLoopButton.setRadioGroupId(101);
+            scopeLoopButton.setEnabled(loopEnabledAvailable);
+            scopeLoopButton.setToggleState(options.useLoopRegion && loopEnabledAvailable, juce::dontSendNotification);
+            scopeLoopButton.setTooltip(loopEnabledAvailable
+                ? "Chop only the active Looplet region."
+                : "Enable LOOP on this stem to chop a loop region.");
+            scopeLoopButton.onClick = [this]() {
+                if (scopeLoopButton.getToggleState())
+                {
+                    options.useLoopRegion = true;
+                    refreshStyles();
+                    emitPreview();
+                }
+            };
+            addAndMakeVisible(scopeLoopButton);
+
+            scopeFullButton.setButtonText("Full Clip");
+            scopeFullButton.setWantsKeyboardFocus(false);
+            scopeFullButton.setClickingTogglesState(true);
+            scopeFullButton.setRadioGroupId(101);
+            scopeFullButton.setToggleState(!(options.useLoopRegion && loopEnabledAvailable), juce::dontSendNotification);
+            scopeFullButton.setTooltip("Chop the entire clip duration.");
+            scopeFullButton.onClick = [this]() {
+                if (scopeFullButton.getToggleState())
+                {
+                    options.useLoopRegion = false;
+                    refreshStyles();
+                    emitPreview();
+                }
+            };
+            addAndMakeVisible(scopeFullButton);
+
+            // Mode pills (group 102)
+            static constexpr const char* kModeLabels[5] = {
+                "Equal 16", "Transient", "1/4 Bar", "1/2 Bar", "1 Bar"
+            };
+            const int clampedMode = juce::jlimit(0, 4, options.modeIndex);
+            options.modeIndex = clampedMode;
+            for (int i = 0; i < 5; ++i)
+            {
+                auto& btn = modeButtons[static_cast<size_t>(i)];
+                btn.setButtonText(kModeLabels[i]);
+                btn.setWantsKeyboardFocus(false);
+                btn.setClickingTogglesState(true);
+                btn.setRadioGroupId(102);
+                btn.setToggleState(i == clampedMode, juce::dontSendNotification);
+                btn.onClick = [this, i]() {
+                    if (modeButtons[static_cast<size_t>(i)].getToggleState())
+                    {
+                        options.modeIndex = i;
+                        refreshStyles();
+                        emitPreview();
+                    }
+                };
+                addAndMakeVisible(btn);
+            }
+
+            // Option toggles
+            chokeButton.setButtonText("Choke G1");
+            chokeButton.setWantsKeyboardFocus(false);
+            chokeButton.setClickingTogglesState(true);
+            chokeButton.setToggleState(options.muteGroup > 0, juce::dontSendNotification);
+            chokeButton.setTooltip("Assign all 16 pads to Mute Group 1 so new slices choke previous ones cleanly.");
+            chokeButton.onClick = [this]() {
+                options.muteGroup = chokeButton.getToggleState() ? 1 : 0;
+                refreshStyles();
+            };
+            addAndMakeVisible(chokeButton);
+
+            oneShotButton.setButtonText("1-Shot");
+            oneShotButton.setWantsKeyboardFocus(false);
+            oneShotButton.setClickingTogglesState(true);
+            oneShotButton.setToggleState(options.oneShot, juce::dontSendNotification);
+            oneShotButton.setTooltip("Play each slice to completion on pad tap (OFF = Hold/NoteOn gate).");
+            oneShotButton.onClick = [this]() {
+                options.oneShot = oneShotButton.getToggleState();
+                refreshStyles();
+            };
+            addAndMakeVisible(oneShotButton);
+
+            bakeButton.setButtonText("Bake Gain/Rev");
+            bakeButton.setWantsKeyboardFocus(false);
+            bakeButton.setClickingTogglesState(true);
+            bakeButton.setToggleState(options.bakeGainAndReverse, juce::dontSendNotification);
+            bakeButton.setTooltip("Carry current stem Clip Gain + Trim and Reverse playback onto the 16 pads.");
+            bakeButton.onClick = [this]() {
+                options.bakeGainAndReverse = bakeButton.getToggleState();
+                refreshStyles();
+            };
+            addAndMakeVisible(bakeButton);
+
+            zSnapButton.setButtonText("Z-Snap");
+            zSnapButton.setWantsKeyboardFocus(false);
+            zSnapButton.setClickingTogglesState(true);
+            zSnapButton.setToggleState(options.snapZeroCrossings, juce::dontSendNotification);
+            zSnapButton.setTooltip("Snap chop slice boundaries to zero-crossings to prevent pops and clicks.");
+            zSnapButton.onClick = [this]() {
+                options.snapZeroCrossings = zSnapButton.getToggleState();
+                if (owner != nullptr)
+                    owner->setZeroCrossingSnapEnabled(options.snapZeroCrossings);
+                refreshStyles();
+                emitPreview();
+            };
+            addAndMakeVisible(zSnapButton);
+
+            // Primary & secondary CTAs
+            chopNowButton.setButtonText("Chop -> 16 Pads");
+            chopNowButton.setWantsKeyboardFocus(false);
+            chopNowButton.setColour(juce::TextButton::buttonColourId, cyan.withAlpha(0.90f));
+            chopNowButton.setColour(juce::TextButton::textColourOffId, juce::Colours::black);
+            chopNowButton.onClick = [this]() {
+                auto safeOwner = owner;
+                const int tIdx = boundTrackIdx;
+                const int cId = boundClipId;
+                const auto chosen = options;
+                if (auto* callout = findParentComponentOfClass<juce::CallOutBox>())
+                    callout->dismiss();
+                if (safeOwner != nullptr && safeOwner->onChopToPadsRequested)
+                    safeOwner->onChopToPadsRequested(tIdx, cId, chosen);
+            };
+            addAndMakeVisible(chopNowButton);
+
+            openEditorButton.setButtonText("Open in Chop Editor...");
+            openEditorButton.setWantsKeyboardFocus(false);
+            openEditorButton.setColour(juce::TextButton::buttonColourId, amber.withAlpha(0.20f));
+            openEditorButton.setColour(juce::TextButton::textColourOffId, amber);
+            openEditorButton.onClick = [this]() {
+                auto safeOwner = owner;
+                const int tIdx = boundTrackIdx;
+                const int cId = boundClipId;
+                const auto chosen = options;
+                if (auto* callout = findParentComponentOfClass<juce::CallOutBox>())
+                    callout->dismiss();
+                if (safeOwner != nullptr && safeOwner->onOpenInChopEditorRequested)
+                    safeOwner->onOpenInChopEditorRequested(tIdx, cId, chosen);
+            };
+            addAndMakeVisible(openEditorButton);
+
+            refreshStyles();
+            emitPreview();
+        }
+
+        void paint(juce::Graphics& g) override
+        {
+            g.fillAll(AppColours::surface);
+            auto area = getLocalBounds().reduced(10, 8);
+            auto hdr = area.removeFromTop(26);
+            g.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
+            g.setColour(AppColours::textPrimary);
+            g.drawText("Quick Chop -> 16 MPC Pads", hdr.removeFromTop(15), juce::Justification::centredLeft, true);
+            g.setFont(juce::Font(juce::FontOptions(10.0f)));
+            g.setColour(AppColours::textSecondary);
+            g.drawText(titleText, hdr, juce::Justification::centredLeft, true);
+
+            g.setColour(AppColours::borderSubtle);
+            g.drawHorizontalLine(38, 10.0f, static_cast<float>(getWidth() - 10));
+        }
+
+        void resized() override
+        {
+            auto area = getLocalBounds().reduced(10, 8);
+            area.removeFromTop(34);
+
+            // Scope row
+            auto scopeRow = area.removeFromTop(24);
+            const int halfW = (scopeRow.getWidth() - 6) / 2;
+            scopeLoopButton.setBounds(scopeRow.removeFromLeft(halfW));
+            scopeRow.removeFromLeft(6);
+            scopeFullButton.setBounds(scopeRow);
+            area.removeFromTop(8);
+
+            // Mode row
+            auto modeRow = area.removeFromTop(24);
+            const int gap = 4;
+            const int btnW = (modeRow.getWidth() - gap * 4) / 5;
+            for (int i = 0; i < 5; ++i)
+            {
+                const int w = (i == 4) ? modeRow.getWidth() : btnW;
+                modeButtons[static_cast<size_t>(i)].setBounds(modeRow.removeFromLeft(w));
+                if (i < 4)
+                    modeRow.removeFromLeft(gap);
+            }
+            area.removeFromTop(8);
+
+            // Toggles row
+            auto togRow = area.removeFromTop(24);
+            const int togGap = 4;
+            const int chokeW = 72;
+            const int oneShotW = 58;
+            const int zSnapW = 56;
+            const int bakeW = juce::jmax(60, togRow.getWidth() - chokeW - oneShotW - zSnapW - togGap * 3);
+            chokeButton.setBounds(togRow.removeFromLeft(chokeW));
+            togRow.removeFromLeft(togGap);
+            oneShotButton.setBounds(togRow.removeFromLeft(oneShotW));
+            togRow.removeFromLeft(togGap);
+            bakeButton.setBounds(togRow.removeFromLeft(bakeW));
+            togRow.removeFromLeft(togGap);
+            zSnapButton.setBounds(togRow);
+            area.removeFromTop(14);
+
+            // CTA row
+            auto ctaRow = area.removeFromTop(28);
+            const int primaryW = (ctaRow.getWidth() - 8) / 2;
+            chopNowButton.setBounds(ctaRow.removeFromLeft(primaryW));
+            ctaRow.removeFromLeft(8);
+            openEditorButton.setBounds(ctaRow);
+        }
+
+    private:
+        void refreshStyles()
+        {
+            const auto cyan = AppColours::mpcAccent;
+            const auto amber = AppColours::mpcAmber;
+
+            styleTogglePill(scopeLoopButton, options.useLoopRegion && loopEnabledAvailable,
+                            cyan.withAlpha(0.28f), AppColours::mpcAccentStrong);
+            styleTogglePill(scopeFullButton, !(options.useLoopRegion && loopEnabledAvailable),
+                            cyan.withAlpha(0.28f), AppColours::mpcAccentStrong);
+
+            for (int i = 0; i < 5; ++i)
+            {
+                styleTogglePill(modeButtons[static_cast<size_t>(i)], i == options.modeIndex,
+                                amber.withAlpha(0.28f), amber);
+            }
+
+            styleTogglePill(chokeButton, options.muteGroup > 0,
+                            cyan.withAlpha(0.24f), AppColours::mpcAccentStrong);
+            styleTogglePill(oneShotButton, options.oneShot,
+                            cyan.withAlpha(0.24f), AppColours::mpcAccentStrong);
+            styleTogglePill(bakeButton, options.bakeGainAndReverse,
+                            amber.withAlpha(0.24f), amber);
+            styleTogglePill(zSnapButton, options.snapZeroCrossings,
+                            cyan.withAlpha(0.24f), AppColours::mpcAccentStrong);
+        }
+
+        void emitPreview()
+        {
+            if (owner != nullptr && owner->onChopPreviewRequested)
+                owner->onChopPreviewRequested(boundTrackIdx, boundClipId, options);
+        }
+
+        juce::Component::SafePointer<AudioStemInspector> owner;
+        int boundTrackIdx = -1;
+        int boundClipId = -1;
+        juce::String titleText;
+        bool loopEnabledAvailable = false;
+        AudioStemInspector::StemChopUiOptions options;
+
+        juce::TextButton scopeLoopButton;
+        juce::TextButton scopeFullButton;
+        std::array<juce::TextButton, 5> modeButtons;
+        juce::TextButton chokeButton;
+        juce::TextButton oneShotButton;
+        juce::TextButton bakeButton;
+        juce::TextButton zSnapButton;
+        juce::TextButton chopNowButton;
+        juce::TextButton openEditorButton;
+    };
 }
 
 //==============================================================================
@@ -140,6 +435,17 @@ AudioStemInspector::AudioStemInspector()
         }
     };
     addAndMakeVisible(loopletDrawerButton);
+
+    chopToPadsButton.setWantsKeyboardFocus(false);
+    chopToPadsButton.getProperties().set("fontSize", 10.5);
+    chopToPadsButton.setTooltip("Chop this stem/audio clip into 16 MPC Pads (Equal 16, Transient, or Bar-Locked).");
+    chopToPadsButton.setEnabled(false);
+    chopToPadsButton.onClick = [this]() {
+        if (isUpdatingControls || boundState.primaryClipId < 0)
+            return;
+        openQuickChopPopover();
+    };
+    addAndMakeVisible(chopToPadsButton);
 
     arrangeButton.setWantsKeyboardFocus(false);
     arrangeButton.setTooltip("Switch back to Arrange timeline view.");
@@ -332,24 +638,62 @@ AudioStemInspector::AudioStemInspector()
     };
     addAndMakeVisible(reverseToggleButton);
 
-    configureCaptionLabel(loopStartCaption, "START", "Loop region start position as percentage of clip length.");
+    zeroSnapToggleButton.setWantsKeyboardFocus(false);
+    zeroSnapToggleButton.setClickingTogglesState(true);
+    zeroSnapToggleButton.setToggleState(true, juce::dontSendNotification);
+    zeroSnapToggleButton.setTooltip("Snap loop & chop boundaries to zero-crossings to prevent pops and clicks");
+    zeroSnapToggleButton.onClick = [this]() {
+        if (isUpdatingControls)
+            return;
+        setZeroCrossingSnapEnabled(zeroSnapToggleButton.getToggleState());
+    };
+    addAndMakeVisible(zeroSnapToggleButton);
+
+    auto formatLoopSliderValue = [this](double pctVal) -> juce::String {
+        const double clampedPct = juce::jlimit(0.0, 100.0, pctVal);
+        const juce::String pctStr = juce::String(clampedPct, 2) + "%";
+        const double durSec = getEffectiveClipDurationSeconds();
+        if (durSec > 0.0005)
+            return pctStr + " " + formatTimecodeMs((clampedPct * 0.01) * durSec);
+        return pctStr;
+    };
+
+    auto parseLoopSliderText = [this](const juce::String& text) -> double {
+        const auto trimmed = text.trim();
+        const double durSec = getEffectiveClipDurationSeconds();
+        if (trimmed.containsChar(':') && !trimmed.containsChar('%') && durSec > 0.0005)
+        {
+            const auto minsStr = trimmed.upToFirstOccurrenceOf(":", false, false);
+            const auto secStr = trimmed.fromFirstOccurrenceOf(":", false, false);
+            const double totalSec = minsStr.getDoubleValue() * 60.0 + secStr.getDoubleValue();
+            return juce::jlimit(0.0, 100.0, (totalSec / durSec) * 100.0);
+        }
+        const auto pctPart = trimmed.upToFirstOccurrenceOf("%", false, false).trim();
+        return juce::jlimit(0.0, 100.0, pctPart.getDoubleValue());
+    };
+
+    configureCaptionLabel(loopStartCaption, "START", "Loop region start position (% and mm:ss.mmm). Hold Shift while dragging for fine control.");
     loopStartSlider.setSliderStyle(juce::Slider::LinearHorizontal);
-    loopStartSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 44, 18);
-    loopStartSlider.setRange(0.0, 95.0, 1.0);
-    loopStartSlider.setTextValueSuffix("%");
+    loopStartSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 106, 18);
+    loopStartSlider.setRange(0.0, 99.5, 0.05);
+    loopStartSlider.setVelocityModeParameters(0.35, 1, 0.05, true,
+                                              static_cast<juce::ModifierKeys::Flags>(
+                                                  juce::ModifierKeys::shiftModifier | juce::ModifierKeys::ctrlAltCommandModifiers));
+    loopStartSlider.textFromValueFunction = formatLoopSliderValue;
+    loopStartSlider.valueFromTextFunction = parseLoopSliderText;
     loopStartSlider.setColour(juce::Slider::thumbColourId, stemAccent);
     loopStartSlider.setColour(juce::Slider::trackColourId, stemAccent.withAlpha(0.55f));
     loopStartSlider.setColour(juce::Slider::backgroundColourId, AppColours::mpcControlBg);
     loopStartSlider.setColour(juce::Slider::textBoxTextColourId, AppColours::textPrimary);
     loopStartSlider.setColour(juce::Slider::textBoxOutlineColourId, AppColours::borderSubtle);
-    loopStartSlider.setTooltip("Loop region start point (% of clip).");
+    loopStartSlider.setTooltip("Loop region start point (% and mm:ss.mmm). Hold Shift for fine precision.");
     loopStartSlider.onValueChange = [this]() {
         if (isUpdatingControls)
             return;
         float startF = static_cast<float>(loopStartSlider.getValue() * 0.01);
-        float endF = juce::jmax(startF + 0.05f, boundState.loopEndFrac);
-        endF = juce::jlimit(0.05f, 1.0f, endF);
-        startF = juce::jmin(startF, endF - 0.05f);
+        float endF = juce::jmax(startF + kMinLoopSpanFrac, boundState.loopEndFrac);
+        endF = juce::jlimit(kMinLoopSpanFrac, 1.0f, endF);
+        startF = juce::jmin(startF, endF - kMinLoopSpanFrac);
         boundState.loopStartFrac = startF;
         boundState.loopEndFrac = endF;
         isUpdatingControls = true;
@@ -358,30 +702,58 @@ AudioStemInspector::AudioStemInspector()
         repaint();
         emitLoopletChanged();
     };
+    loopStartSlider.onDragEnd = [this]() {
+        if (isUpdatingControls || !zeroCrossingSnapEnabled || decodedBuffer == nullptr)
+            return;
+        float snapped = snapFracToZeroCrossing(boundState.loopStartFrac);
+        snapped = juce::jlimit(0.0f, boundState.loopEndFrac - kMinLoopSpanFrac, snapped);
+        boundState.loopStartFrac = snapped;
+        isUpdatingControls = true;
+        loopStartSlider.setValue(static_cast<double>(snapped) * 100.0, juce::dontSendNotification);
+        isUpdatingControls = false;
+        repaint();
+        emitLoopletChanged();
+    };
     addAndMakeVisible(loopStartSlider);
 
-    configureCaptionLabel(loopEndCaption, "END", "Loop region end position as percentage of clip length.");
+    configureCaptionLabel(loopEndCaption, "END", "Loop region end position (% and mm:ss.mmm). Hold Shift while dragging for fine control.");
     loopEndSlider.setSliderStyle(juce::Slider::LinearHorizontal);
-    loopEndSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 44, 18);
-    loopEndSlider.setRange(5.0, 100.0, 1.0);
-    loopEndSlider.setTextValueSuffix("%");
+    loopEndSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 106, 18);
+    loopEndSlider.setRange(0.5, 100.0, 0.05);
+    loopEndSlider.setVelocityModeParameters(0.35, 1, 0.05, true,
+                                            static_cast<juce::ModifierKeys::Flags>(
+                                                juce::ModifierKeys::shiftModifier | juce::ModifierKeys::ctrlAltCommandModifiers));
+    loopEndSlider.textFromValueFunction = formatLoopSliderValue;
+    loopEndSlider.valueFromTextFunction = parseLoopSliderText;
     loopEndSlider.setColour(juce::Slider::thumbColourId, stemAccent);
     loopEndSlider.setColour(juce::Slider::trackColourId, stemAccent.withAlpha(0.55f));
     loopEndSlider.setColour(juce::Slider::backgroundColourId, AppColours::mpcControlBg);
     loopEndSlider.setColour(juce::Slider::textBoxTextColourId, AppColours::textPrimary);
     loopEndSlider.setColour(juce::Slider::textBoxOutlineColourId, AppColours::borderSubtle);
-    loopEndSlider.setTooltip("Loop region end point (% of clip).");
+    loopEndSlider.setTooltip("Loop region end point (% and mm:ss.mmm). Hold Shift for fine precision.");
     loopEndSlider.onValueChange = [this]() {
         if (isUpdatingControls)
             return;
         float endF = static_cast<float>(loopEndSlider.getValue() * 0.01);
-        float startF = juce::jmin(boundState.loopStartFrac, endF - 0.05f);
-        startF = juce::jlimit(0.0f, 0.95f, startF);
-        endF = juce::jmax(endF, startF + 0.05f);
+        float startF = juce::jmin(boundState.loopStartFrac, endF - kMinLoopSpanFrac);
+        startF = juce::jlimit(0.0f, 1.0f - kMinLoopSpanFrac, startF);
+        endF = juce::jmax(endF, startF + kMinLoopSpanFrac);
         boundState.loopStartFrac = startF;
         boundState.loopEndFrac = endF;
         isUpdatingControls = true;
         loopStartSlider.setValue(static_cast<double>(startF) * 100.0, juce::dontSendNotification);
+        isUpdatingControls = false;
+        repaint();
+        emitLoopletChanged();
+    };
+    loopEndSlider.onDragEnd = [this]() {
+        if (isUpdatingControls || !zeroCrossingSnapEnabled || decodedBuffer == nullptr)
+            return;
+        float snapped = snapFracToZeroCrossing(boundState.loopEndFrac);
+        snapped = juce::jlimit(boundState.loopStartFrac + kMinLoopSpanFrac, 1.0f, snapped);
+        boundState.loopEndFrac = snapped;
+        isUpdatingControls = true;
+        loopEndSlider.setValue(static_cast<double>(snapped) * 100.0, juce::dontSendNotification);
         isUpdatingControls = false;
         repaint();
         emitLoopletChanged();
@@ -403,14 +775,20 @@ void AudioStemInspector::bindToAudioTrack(const BoundStemState& state,
                                           std::shared_ptr<const juce::AudioBuffer<float>> decodedAudio,
                                           double sampleRate)
 {
+    const bool clipChanged = (boundState.projectTrackIndex != state.projectTrackIndex
+                              || boundState.primaryClipId != state.primaryClipId);
+
     boundState = state;
     boundState.clipGainDb   = juce::jlimit(-24.0f, 24.0f, boundState.clipGainDb);
     boundState.gainTrimDb   = juce::jlimit(-24.0f, 24.0f, boundState.gainTrimDb);
     boundState.hpfCutoffHz  = juce::jlimit(0.0f, 2000.0f, boundState.hpfCutoffHz);
     boundState.lpfCutoffHz  = juce::jlimit(400.0f, 20000.0f, boundState.lpfCutoffHz);
     boundState.pan          = juce::jlimit(-1.0f, 1.0f, boundState.pan);
-    boundState.loopStartFrac = juce::jlimit(0.0f, 0.95f, boundState.loopStartFrac);
-    boundState.loopEndFrac   = juce::jlimit(boundState.loopStartFrac + 0.05f, 1.0f, boundState.loopEndFrac);
+    boundState.loopStartFrac = juce::jlimit(0.0f, 1.0f - kMinLoopSpanFrac, boundState.loopStartFrac);
+    boundState.loopEndFrac   = juce::jlimit(boundState.loopStartFrac + kMinLoopSpanFrac, 1.0f, boundState.loopEndFrac);
+
+    decodedBuffer = std::move(decodedAudio);
+    rebuildWaveformCache(decodedBuffer.get(), sampleRate);
 
     isUpdatingControls = true;
     clipGainSlider.setValue(boundState.clipGainDb, juce::dontSendNotification);
@@ -424,20 +802,27 @@ void AudioStemInspector::bindToAudioTrack(const BoundStemState& state,
     phaseButton.setToggleState(boundState.phaseInvert, juce::dontSendNotification);
     loopToggleButton.setToggleState(boundState.loopEnabled, juce::dontSendNotification);
     reverseToggleButton.setToggleState(boundState.reverse, juce::dontSendNotification);
+    zeroSnapToggleButton.setToggleState(zeroCrossingSnapEnabled, juce::dontSendNotification);
     loopStartSlider.setValue(static_cast<double>(boundState.loopStartFrac) * 100.0, juce::dontSendNotification);
     loopEndSlider.setValue(static_cast<double>(boundState.loopEndFrac) * 100.0, juce::dontSendNotification);
+    loopStartSlider.updateText();
+    loopEndSlider.updateText();
 
     const bool hasClip = (boundState.primaryClipId >= 0);
     clipGainSlider.setEnabled(hasClip);
     normalizeButton.setEnabled(hasClip);
+    chopToPadsButton.setEnabled(hasClip);
     loopToggleButton.setEnabled(hasClip);
     reverseToggleButton.setEnabled(hasClip);
+    zeroSnapToggleButton.setEnabled(hasClip);
     loopStartSlider.setEnabled(hasClip);
     loopEndSlider.setEnabled(hasClip);
 
     isUpdatingControls = false;
 
-    rebuildWaveformCache(decodedAudio.get(), sampleRate);
+    if (clipChanged)
+        clearChopPreviewSlices();
+
     updateButtonStyles();
     refreshDynamicLabels();
     repaint();
@@ -509,6 +894,42 @@ void AudioStemInspector::setAuditionActive(bool active)
     repaint();
 }
 
+void AudioStemInspector::setZeroCrossingSnapEnabled(bool enabled)
+{
+    zeroCrossingSnapEnabled = enabled;
+    lastChopOptions.snapZeroCrossings = enabled;
+    zeroSnapToggleButton.setToggleState(enabled, juce::dontSendNotification);
+    updateButtonStyles();
+    repaint();
+}
+
+void AudioStemInspector::setChopPreviewSlices(const std::vector<std::pair<float, float>>& normalizedSlices,
+                                              bool active)
+{
+    chopPreviewSlices.clear();
+    const size_t count = juce::jmin(static_cast<size_t>(16), normalizedSlices.size());
+    chopPreviewSlices.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        const float s0 = juce::jlimit(0.0f, 1.0f, normalizedSlices[i].first);
+        const float s1 = juce::jlimit(s0, 1.0f, normalizedSlices[i].second);
+        chopPreviewSlices.emplace_back(s0, s1);
+    }
+    chopPreviewActive = active && !chopPreviewSlices.empty();
+    hoveredChopSliceIndex = -1;
+    repaint();
+}
+
+void AudioStemInspector::clearChopPreviewSlices()
+{
+    if (chopPreviewSlices.empty() && !chopPreviewActive && hoveredChopSliceIndex < 0)
+        return;
+    chopPreviewSlices.clear();
+    chopPreviewActive = false;
+    hoveredChopSliceIndex = -1;
+    repaint();
+}
+
 void AudioStemInspector::setLiveMeters(float peakL,
                                        float peakR,
                                        float rmsL,
@@ -517,6 +938,7 @@ void AudioStemInspector::setLiveMeters(float peakL,
                                        double clipStartSec,
                                        double clipDurSec)
 {
+    const bool durChanged = (std::abs(liveClipDurSec - clipDurSec) > 0.001);
     livePeakL = juce::jlimit(0.0f, 4.0f, peakL);
     livePeakR = juce::jlimit(0.0f, 4.0f, peakR);
     liveRmsL  = juce::jlimit(0.0f, 4.0f, rmsL);
@@ -524,6 +946,12 @@ void AudioStemInspector::setLiveMeters(float peakL,
     livePlayheadSec = playheadSec;
     liveClipStartSec = clipStartSec;
     liveClipDurSec = clipDurSec;
+
+    if (durChanged)
+    {
+        loopStartSlider.updateText();
+        loopEndSlider.updateText();
+    }
 
     const float livePeakMax = juce::jmax(livePeakL, livePeakR);
     if (livePeakMax > 1.0e-5f)
@@ -565,6 +993,23 @@ void AudioStemInspector::clickAuditionButtonForTest()
 {
     if (auditionButton.isEnabled() && auditionButton.onClick)
         auditionButton.onClick();
+}
+
+void AudioStemInspector::triggerChopToPadsForTest(const StemChopUiOptions& opts)
+{
+    if (boundState.primaryClipId < 0)
+        return;
+    lastChopOptions = opts;
+    if (onChopToPadsRequested)
+        onChopToPadsRequested(boundState.projectTrackIndex, boundState.primaryClipId, opts);
+}
+
+void AudioStemInspector::clickChopPreviewSliceForTest(int sliceIndex)
+{
+    if (!chopPreviewActive || sliceIndex < 0 || sliceIndex >= static_cast<int>(chopPreviewSlices.size()))
+        return;
+    if (onChopPreviewSliceClicked)
+        onChopPreviewSliceClicked(sliceIndex);
 }
 
 bool AudioStemInspector::keyPressed(const juce::KeyPress& key)
@@ -621,7 +1066,7 @@ bool AudioStemInspector::areControlsLaidOut() const noexcept
     if (showLooplet)
     {
         const juce::Component* loopControls[] = {
-            &loopToggleButton, &reverseToggleButton, &loopStartSlider, &loopEndSlider
+            &loopToggleButton, &reverseToggleButton, &zeroSnapToggleButton, &loopStartSlider, &loopEndSlider
         };
         for (auto* c : loopControls)
         {
@@ -630,7 +1075,319 @@ bool AudioStemInspector::areControlsLaidOut() const noexcept
         }
     }
 
+    return hasZeroOverlappingChildren();
+}
+
+bool AudioStemInspector::hasZeroOverlappingChildren() const noexcept
+{
+    std::vector<juce::Rectangle<int>> visibleRects;
+    const int count = getNumChildComponents();
+    visibleRects.reserve(static_cast<size_t>(count));
+
+    for (int i = 0; i < count; ++i)
+    {
+        const auto* child = getChildComponent(i);
+        if (child != nullptr && child->isVisible() && !child->getBounds().isEmpty())
+            visibleRects.push_back(child->getBounds());
+    }
+
+    for (size_t i = 0; i < visibleRects.size(); ++i)
+    {
+        for (size_t j = i + 1; j < visibleRects.size(); ++j)
+        {
+            if (visibleRects[i].intersects(visibleRects[j]))
+                return false;
+        }
+    }
     return true;
+}
+
+juce::Rectangle<int> AudioStemInspector::getWaveformInnerBounds() const noexcept
+{
+    if (waveformBounds.isEmpty())
+        return {};
+    return waveformBounds.reduced(4, 3);
+}
+
+AudioStemInspector::LoopHandle AudioStemInspector::hitTestLoopHandle(juce::Point<int> pos) const noexcept
+{
+    if (!boundState.loopEnabled || boundState.primaryClipId < 0 || waveformBounds.isEmpty())
+        return LoopHandle::None;
+
+    const auto inner = getWaveformInnerBounds();
+    if (inner.getWidth() <= 4 || inner.getHeight() <= 4)
+        return LoopHandle::None;
+
+    if (!inner.expanded(kLoopHandleHitRadiusPx, 2).contains(pos))
+        return LoopHandle::None;
+
+    const float lx0 = static_cast<float>(inner.getX()) + boundState.loopStartFrac * static_cast<float>(inner.getWidth());
+    const float lx1 = static_cast<float>(inner.getX()) + boundState.loopEndFrac * static_cast<float>(inner.getWidth());
+    const float dx0 = std::abs(static_cast<float>(pos.x) - lx0);
+    const float dx1 = std::abs(static_cast<float>(pos.x) - lx1);
+
+    if (dx0 <= static_cast<float>(kLoopHandleHitRadiusPx) && dx1 <= static_cast<float>(kLoopHandleHitRadiusPx))
+        return (dx0 <= dx1) ? LoopHandle::Start : LoopHandle::End;
+    if (dx0 <= static_cast<float>(kLoopHandleHitRadiusPx))
+        return LoopHandle::Start;
+    if (dx1 <= static_cast<float>(kLoopHandleHitRadiusPx))
+        return LoopHandle::End;
+    return LoopHandle::None;
+}
+
+int AudioStemInspector::hitTestChopPreviewSlice(juce::Point<int> pos) const noexcept
+{
+    if (!chopPreviewActive || chopPreviewSlices.empty() || waveformBounds.isEmpty())
+        return -1;
+
+    const auto inner = getWaveformInnerBounds();
+    if (inner.getWidth() <= 4 || inner.getHeight() <= 4 || !inner.contains(pos))
+        return -1;
+
+    const float visualNorm = juce::jlimit(0.0f, 1.0f,
+        static_cast<float>(pos.x - inner.getX()) / static_cast<float>(inner.getWidth()));
+    const float sourceNorm = boundState.reverse ? (1.0f - visualNorm) : visualNorm;
+
+    const int n = static_cast<int>(chopPreviewSlices.size());
+    for (int i = 0; i < n; ++i)
+    {
+        const float s0 = chopPreviewSlices[static_cast<size_t>(i)].first;
+        const float s1 = chopPreviewSlices[static_cast<size_t>(i)].second;
+        if (sourceNorm >= s0 && (sourceNorm < s1 || (i == n - 1 && sourceNorm <= s1)))
+            return i;
+    }
+    return -1;
+}
+
+float AudioStemInspector::snapFracToZeroCrossing(float frac) const noexcept
+{
+    const float clamped = juce::jlimit(0.0f, 1.0f, frac);
+    if (clamped <= 0.0001f)
+        return 0.0f;
+    if (clamped >= 0.9999f)
+        return 1.0f;
+    if (decodedBuffer == nullptr || decodedBuffer->getNumSamples() < 4 || decodedBuffer->getNumChannels() <= 0)
+        return clamped;
+
+    const int numSamples = decodedBuffer->getNumSamples();
+    const int numChannels = decodedBuffer->getNumChannels();
+    const float* ch0 = decodedBuffer->getReadPointer(0);
+    const float* ch1 = (numChannels > 1) ? decodedBuffer->getReadPointer(1) : nullptr;
+
+    auto monoSample = [ch0, ch1](int idx) noexcept -> float {
+        return (ch1 != nullptr) ? (0.5f * (ch0[idx] + ch1[idx])) : ch0[idx];
+    };
+
+    const int target = juce::jlimit(1, numSamples - 1,
+        static_cast<int>(std::llround(static_cast<double>(clamped) * static_cast<double>(numSamples))));
+    const int lo = juce::jmax(1, target - kZeroCrossingSearchRadius);
+    const int hi = juce::jmin(numSamples - 1, target + kZeroCrossingSearchRadius);
+
+    int bestCrossing = -1;
+    int bestCrossingDist = kZeroCrossingSearchRadius + 1;
+    int bestMinAbsIdx = target;
+    float bestMinAbsVal = std::abs(monoSample(target));
+
+    for (int i = lo; i <= hi; ++i)
+    {
+        const float prev = monoSample(i - 1);
+        const float curr = monoSample(i);
+        const float absCurr = std::abs(curr);
+        const int dist = std::abs(i - target);
+
+        if ((prev <= 0.0f && curr >= 0.0f) || (prev >= 0.0f && curr <= 0.0f))
+        {
+            if (dist < bestCrossingDist)
+            {
+                bestCrossingDist = dist;
+                bestCrossing = i;
+            }
+        }
+
+        if (absCurr < bestMinAbsVal
+            || (std::abs(absCurr - bestMinAbsVal) < 1.0e-6f && dist < std::abs(bestMinAbsIdx - target)))
+        {
+            bestMinAbsVal = absCurr;
+            bestMinAbsIdx = i;
+        }
+    }
+
+    const int snappedIdx = (bestCrossing >= 0) ? bestCrossing : bestMinAbsIdx;
+    return juce::jlimit(0.0f, 1.0f, static_cast<float>(static_cast<double>(snappedIdx) / static_cast<double>(numSamples)));
+}
+
+double AudioStemInspector::getEffectiveClipDurationSeconds() const noexcept
+{
+    if (liveClipDurSec > 0.0)
+        return liveClipDurSec;
+    return cachedAudioDurationSec;
+}
+
+AudioStemInspector::StemChopUiOptions AudioStemInspector::buildDefaultChopOptions() const noexcept
+{
+    StemChopUiOptions opts = lastChopOptions;
+    opts.useLoopRegion = boundState.loopEnabled;
+    opts.muteGroup = (lastChopOptions.muteGroup > 0) ? lastChopOptions.muteGroup : 1;
+    opts.oneShot = true;
+    opts.bakeGainAndReverse = (std::abs(boundState.clipGainDb + boundState.gainTrimDb) > 0.1f) || boundState.reverse;
+    opts.snapZeroCrossings = zeroCrossingSnapEnabled;
+    return opts;
+}
+
+void AudioStemInspector::openQuickChopPopover()
+{
+    if (boundState.primaryClipId < 0)
+        return;
+
+    const auto opts = buildDefaultChopOptions();
+    juce::String clipTitle = boundState.trackName.isNotEmpty() ? boundState.trackName : juce::String("Audio Track");
+    if (boundState.clipFileName.isNotEmpty())
+        clipTitle << " - " << boundState.clipFileName;
+
+    auto content = std::make_unique<QuickChopPopoverContent>(
+        this,
+        boundState.projectTrackIndex,
+        boundState.primaryClipId,
+        clipTitle,
+        boundState.loopEnabled,
+        boundState.loopStartFrac * 100.0f,
+        boundState.loopEndFrac * 100.0f,
+        opts);
+
+    juce::CallOutBox::launchAsynchronously(std::move(content),
+                                           chopToPadsButton.getScreenBounds(),
+                                           nullptr);
+}
+
+void AudioStemInspector::mouseMove(const juce::MouseEvent& event)
+{
+    const auto prevHandle = hoveredLoopHandle;
+    const int prevSlice = hoveredChopSliceIndex;
+
+    hoveredLoopHandle = hitTestLoopHandle(event.getPosition());
+    if (hoveredLoopHandle != LoopHandle::None)
+    {
+        hoveredChopSliceIndex = -1;
+        setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
+    }
+    else
+    {
+        hoveredChopSliceIndex = hitTestChopPreviewSlice(event.getPosition());
+        setMouseCursor(hoveredChopSliceIndex >= 0
+                           ? juce::MouseCursor::PointingHandCursor
+                           : juce::MouseCursor::NormalCursor);
+    }
+
+    if (prevHandle != hoveredLoopHandle || prevSlice != hoveredChopSliceIndex)
+        repaint();
+}
+
+void AudioStemInspector::mouseExit(const juce::MouseEvent&)
+{
+    if (draggedLoopHandle == LoopHandle::None)
+    {
+        const bool changed = (hoveredLoopHandle != LoopHandle::None || hoveredChopSliceIndex >= 0);
+        hoveredLoopHandle = LoopHandle::None;
+        hoveredChopSliceIndex = -1;
+        setMouseCursor(juce::MouseCursor::NormalCursor);
+        if (changed)
+            repaint();
+    }
+}
+
+void AudioStemInspector::mouseDown(const juce::MouseEvent& event)
+{
+    if (!event.mods.isLeftButtonDown())
+        return;
+
+    const auto handle = hitTestLoopHandle(event.getPosition());
+    if (handle != LoopHandle::None)
+    {
+        draggedLoopHandle = handle;
+        hoveredLoopHandle = handle;
+        loopDragLastMouseX = event.x;
+        loopDragAccumFrac = (handle == LoopHandle::Start) ? boundState.loopStartFrac : boundState.loopEndFrac;
+        setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
+        repaint();
+        return;
+    }
+
+    const int sliceIdx = hitTestChopPreviewSlice(event.getPosition());
+    if (sliceIdx >= 0)
+    {
+        hoveredChopSliceIndex = sliceIdx;
+        if (onChopPreviewSliceClicked)
+            onChopPreviewSliceClicked(sliceIdx);
+        repaint();
+    }
+}
+
+void AudioStemInspector::mouseDrag(const juce::MouseEvent& event)
+{
+    if (draggedLoopHandle == LoopHandle::None)
+        return;
+
+    const auto inner = getWaveformInnerBounds();
+    if (inner.getWidth() <= 4)
+        return;
+
+    const int dx = event.x - loopDragLastMouseX;
+    loopDragLastMouseX = event.x;
+    const float scale = event.mods.isShiftDown() ? 0.15f : 1.0f;
+    loopDragAccumFrac = juce::jlimit(0.0f, 1.0f,
+        loopDragAccumFrac + (static_cast<float>(dx) * scale) / static_cast<float>(inner.getWidth()));
+
+    if (draggedLoopHandle == LoopHandle::Start)
+    {
+        boundState.loopStartFrac = juce::jlimit(0.0f, boundState.loopEndFrac - kMinLoopSpanFrac, loopDragAccumFrac);
+    }
+    else if (draggedLoopHandle == LoopHandle::End)
+    {
+        boundState.loopEndFrac = juce::jlimit(boundState.loopStartFrac + kMinLoopSpanFrac, 1.0f, loopDragAccumFrac);
+    }
+
+    isUpdatingControls = true;
+    loopStartSlider.setValue(static_cast<double>(boundState.loopStartFrac) * 100.0, juce::dontSendNotification);
+    loopEndSlider.setValue(static_cast<double>(boundState.loopEndFrac) * 100.0, juce::dontSendNotification);
+    isUpdatingControls = false;
+
+    repaint();
+    emitLoopletChanged();
+}
+
+void AudioStemInspector::mouseUp(const juce::MouseEvent& event)
+{
+    if (draggedLoopHandle == LoopHandle::None)
+        return;
+
+    const auto releasedHandle = draggedLoopHandle;
+    draggedLoopHandle = LoopHandle::None;
+
+    if (zeroCrossingSnapEnabled && decodedBuffer != nullptr)
+    {
+        if (releasedHandle == LoopHandle::Start)
+        {
+            const float snapped = snapFracToZeroCrossing(boundState.loopStartFrac);
+            boundState.loopStartFrac = juce::jlimit(0.0f, boundState.loopEndFrac - kMinLoopSpanFrac, snapped);
+        }
+        else if (releasedHandle == LoopHandle::End)
+        {
+            const float snapped = snapFracToZeroCrossing(boundState.loopEndFrac);
+            boundState.loopEndFrac = juce::jlimit(boundState.loopStartFrac + kMinLoopSpanFrac, 1.0f, snapped);
+        }
+
+        isUpdatingControls = true;
+        loopStartSlider.setValue(static_cast<double>(boundState.loopStartFrac) * 100.0, juce::dontSendNotification);
+        loopEndSlider.setValue(static_cast<double>(boundState.loopEndFrac) * 100.0, juce::dontSendNotification);
+        isUpdatingControls = false;
+        emitLoopletChanged();
+    }
+
+    hoveredLoopHandle = hitTestLoopHandle(event.getPosition());
+    setMouseCursor(hoveredLoopHandle != LoopHandle::None
+                       ? juce::MouseCursor::LeftRightResizeCursor
+                       : juce::MouseCursor::NormalCursor);
+    repaint();
 }
 
 //==============================================================================
@@ -772,10 +1529,18 @@ void AudioStemInspector::updateButtonStyles()
     styleTogglePill(loopletDrawerButton, loopDrawerActive,
                     stemAccent.withAlpha(0.26f), AppColours::mpcAccentStrong);
 
+    const bool canChop = (boundState.primaryClipId >= 0);
+    chopToPadsButton.setColour(juce::TextButton::buttonColourId,
+                               canChop ? AppColours::mpcAmber.withAlpha(0.24f) : AppColours::mpcControlRaised);
+    chopToPadsButton.setColour(juce::TextButton::textColourOffId,
+                               canChop ? AppColours::mpcAmber : AppColours::textDisabled);
+
     styleTogglePill(loopToggleButton, boundState.loopEnabled,
                     stemAccent.withAlpha(0.30f), AppColours::mpcAccentStrong);
     styleTogglePill(reverseToggleButton, boundState.reverse,
                     AppColours::mpcAmber.withAlpha(0.28f), AppColours::mpcAmber);
+    styleTogglePill(zeroSnapToggleButton, zeroCrossingSnapEnabled,
+                    stemAccent.withAlpha(0.28f), AppColours::mpcAccentStrong);
 
     arrangeButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcControlRaised);
     arrangeButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
@@ -831,6 +1596,16 @@ juce::String AudioStemInspector::formatPan(float pan)
     if (std::abs(pct) <= 2)
         return "C";
     return (pct < 0 ? "L" : "R") + juce::String(std::abs(pct));
+}
+
+juce::String AudioStemInspector::formatTimecodeMs(double seconds)
+{
+    const double clamped = juce::jmax(0.0, seconds);
+    const int64_t totalMs = static_cast<int64_t>(std::llround(clamped * 1000.0));
+    const int mins = static_cast<int>(totalMs / 60000);
+    const int secs = static_cast<int>((totalMs / 1000) % 60);
+    const int ms   = static_cast<int>(totalMs % 1000);
+    return juce::String::formatted("%02d:%02d.%03d", mins, secs, ms);
 }
 
 //==============================================================================
@@ -1026,7 +1801,7 @@ void AudioStemInspector::paintWaveformCanvas(juce::Graphics& g, juce::Rectangle<
         }
     }
 
-    // Loop region shading + brackets
+    // Loop region shading + draggable precision Start/End handles (6 px top grab tabs)
     if (boundState.loopEnabled)
     {
         const float lx0 = static_cast<float>(inner.getX()) + boundState.loopStartFrac * static_cast<float>(inner.getWidth());
@@ -1034,9 +1809,85 @@ void AudioStemInspector::paintWaveformCanvas(juce::Graphics& g, juce::Rectangle<
         const auto loopCol = SciTerms::accentColour(SciTerms::kStemLoop);
         g.setColour(loopCol.withAlpha(0.14f));
         g.fillRect(lx0, static_cast<float>(inner.getY()), juce::jmax(2.0f, lx1 - lx0), static_cast<float>(inner.getHeight()));
-        g.setColour(loopCol.withAlpha(0.90f));
-        g.drawVerticalLine(static_cast<int>(lx0), static_cast<float>(inner.getY()), static_cast<float>(inner.getBottom()));
-        g.drawVerticalLine(static_cast<int>(lx1), static_cast<float>(inner.getY()), static_cast<float>(inner.getBottom()));
+
+        const bool startHot = (draggedLoopHandle == LoopHandle::Start || hoveredLoopHandle == LoopHandle::Start);
+        const bool endHot = (draggedLoopHandle == LoopHandle::End || hoveredLoopHandle == LoopHandle::End);
+
+        const auto startCol = startHot ? AppColours::mpcAccentStrong : loopCol.withAlpha(0.95f);
+        const auto endCol = endHot ? AppColours::mpcAccentStrong : loopCol.withAlpha(0.95f);
+
+        g.setColour(startCol);
+        g.fillRect(lx0 - (startHot ? 1.0f : 0.5f), static_cast<float>(inner.getY()),
+                   startHot ? 2.0f : 1.5f, static_cast<float>(inner.getHeight()));
+        const float startTabX = juce::jlimit(static_cast<float>(inner.getX()),
+                                             static_cast<float>(inner.getRight() - kLoopHandleTabWidthPx),
+                                             lx0);
+        g.fillRoundedRectangle(startTabX, static_cast<float>(inner.getY()),
+                               static_cast<float>(kLoopHandleTabWidthPx),
+                               static_cast<float>(kLoopHandleTabHeightPx), 1.5f);
+
+        g.setColour(endCol);
+        g.fillRect(lx1 - (endHot ? 1.0f : 0.5f), static_cast<float>(inner.getY()),
+                   endHot ? 2.0f : 1.5f, static_cast<float>(inner.getHeight()));
+        const float endTabX = juce::jlimit(static_cast<float>(inner.getX()),
+                                           static_cast<float>(inner.getRight() - kLoopHandleTabWidthPx),
+                                           lx1 - static_cast<float>(kLoopHandleTabWidthPx));
+        g.fillRoundedRectangle(endTabX, static_cast<float>(inner.getY()),
+                               static_cast<float>(kLoopHandleTabWidthPx),
+                               static_cast<float>(kLoopHandleTabHeightPx), 1.5f);
+    }
+
+    // Visual 1..16 chop preview slice overlay (after loop shading, before playhead)
+    if (chopPreviewActive && !chopPreviewSlices.empty())
+    {
+        const int sliceCount = juce::jmin(16, static_cast<int>(chopPreviewSlices.size()));
+        const float innerX = static_cast<float>(inner.getX());
+        const float innerY = static_cast<float>(inner.getY());
+        const float innerW = static_cast<float>(inner.getWidth());
+        const float innerH = static_cast<float>(inner.getHeight());
+        const float badgeY = boundState.loopEnabled ? (innerY + static_cast<float>(kLoopHandleTabHeightPx) + 1.0f)
+                                                    : (innerY + 2.0f);
+
+        g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+
+        for (int i = 0; i < sliceCount; ++i)
+        {
+            const float s0 = chopPreviewSlices[static_cast<size_t>(i)].first;
+            const float s1 = chopPreviewSlices[static_cast<size_t>(i)].second;
+            const float v0 = boundState.reverse ? (1.0f - s1) : s0;
+            const float v1 = boundState.reverse ? (1.0f - s0) : s1;
+
+            const float sx0 = innerX + v0 * innerW;
+            const float sx1 = innerX + v1 * innerW;
+            const float sw = juce::jmax(1.0f, sx1 - sx0);
+
+            const int displayNum = boundState.reverse ? (sliceCount - i) : (i + 1);
+            const auto sliceCol = ((displayNum % 2) == 1) ? AppColours::mpcAccent : AppColours::mpcAmber;
+
+            if (i == hoveredChopSliceIndex)
+            {
+                g.setColour(sliceCol.withAlpha(0.18f));
+                g.fillRect(sx0, innerY, sw, innerH);
+            }
+
+            // Crisp vertical slice divider
+            g.setColour(sliceCol.withAlpha(0.82f));
+            g.drawVerticalLine(static_cast<int>(std::round(sx0)), innerY, innerY + innerH);
+            if (i == sliceCount - 1)
+                g.drawVerticalLine(static_cast<int>(std::round(sx1)), innerY, innerY + innerH);
+
+            // Top-edge numbered badge 1..16
+            if (sw >= 10.0f)
+            {
+                const float bw = juce::jmin(sw - 2.0f, (displayNum >= 10) ? 15.0f : 12.0f);
+                const float bh = 12.0f;
+                const juce::Rectangle<float> badgeRect(sx0 + 1.5f, badgeY, bw, bh);
+                g.setColour(sliceCol.withAlpha(0.88f));
+                g.fillRoundedRectangle(badgeRect, 2.0f);
+                g.setColour(juce::Colours::black);
+                g.drawText(juce::String(displayNum), badgeRect.toNearestInt(), juce::Justification::centred, false);
+            }
+        }
     }
 
     // Live playhead line
@@ -1143,6 +1994,40 @@ void AudioStemInspector::resized()
         hdr.removeFromRight(4);
     }
 
+    // -> 16 Pads quick-chop pill beside LOOP (collapses gracefully at narrow widths)
+    {
+        auto chopFont = getLookAndFeel().getTextButtonFont(chopToPadsButton, hdr.getHeight());
+        if (chopToPadsButton.getProperties().contains("fontSize"))
+        {
+            const float customSize = static_cast<float>(chopToPadsButton.getProperties().getWithDefault("fontSize", 0.0));
+            if (customSize > 4.0f)
+                chopFont = chopFont.withHeight(customSize);
+        }
+        const int fullChopW = juce::jmax(72, juce::GlyphArrangement::getStringWidthInt(chopFont, "-> 16 Pads") + 14);
+        const int shortChopW = juce::jmax(52, juce::GlyphArrangement::getStringWidthInt(chopFont, "16 Pads") + 12);
+        if (hdr.getWidth() >= fullChopW + 170)
+        {
+            if (chopToPadsButton.getButtonText() != "-> 16 Pads")
+                chopToPadsButton.setButtonText("-> 16 Pads");
+            chopToPadsButton.setVisible(true);
+            chopToPadsButton.setBounds(hdr.removeFromRight(fullChopW));
+            hdr.removeFromRight(4);
+        }
+        else if (hdr.getWidth() >= shortChopW + 150)
+        {
+            if (chopToPadsButton.getButtonText() != "16 Pads")
+                chopToPadsButton.setButtonText("16 Pads");
+            chopToPadsButton.setVisible(true);
+            chopToPadsButton.setBounds(hdr.removeFromRight(shortChopW));
+            hdr.removeFromRight(4);
+        }
+        else
+        {
+            chopToPadsButton.setVisible(false);
+            chopToPadsButton.setBounds({});
+        }
+    }
+
     loopletDrawerButton.setVisible(true);
     loopletDrawerButton.setBounds(hdr.removeFromRight(44));
     hdr.removeFromRight(4);
@@ -1228,11 +2113,24 @@ void AudioStemInspector::resized()
 
     loopToggleButton.setVisible(showLooplet);
     reverseToggleButton.setVisible(showLooplet);
+    zeroSnapToggleButton.setVisible(showLooplet);
     loopStartCaption.setVisible(showLooplet);
     loopStartSlider.setVisible(showLooplet);
     loopEndCaption.setVisible(showLooplet);
     loopEndSlider.setVisible(showLooplet);
     fadeInfoLabel.setVisible(showLooplet);
+
+    if (!showLooplet)
+    {
+        loopToggleButton.setBounds({});
+        reverseToggleButton.setBounds({});
+        zeroSnapToggleButton.setBounds({});
+        loopStartCaption.setBounds({});
+        loopStartSlider.setBounds({});
+        loopEndCaption.setBounds({});
+        loopEndSlider.setBounds({});
+        fadeInfoLabel.setBounds({});
+    }
 
     if (!showBody)
     {
@@ -1311,30 +2209,33 @@ void AudioStemInspector::resized()
         auto inner = barArea.reduced(6, 4);
         const int btnH = juce::jmin(24, inner.getHeight());
 
-        loopToggleButton.setBounds(inner.removeFromLeft(52).withSizeKeepingCentre(52, btnH));
-        inner.removeFromLeft(6);
-        reverseToggleButton.setBounds(inner.removeFromLeft(44).withSizeKeepingCentre(44, btnH));
-        inner.removeFromLeft(10);
+        loopToggleButton.setBounds(inner.removeFromLeft(46).withSizeKeepingCentre(46, btnH));
+        inner.removeFromLeft(4);
+        reverseToggleButton.setBounds(inner.removeFromLeft(38).withSizeKeepingCentre(38, btnH));
+        inner.removeFromLeft(4);
+        zeroSnapToggleButton.setBounds(inner.removeFromLeft(52).withSizeKeepingCentre(52, btnH));
+        inner.removeFromLeft(8);
 
-        if (inner.getWidth() >= 340)
+        if (inner.getWidth() >= 540)
         {
             fadeInfoLabel.setVisible(true);
-            fadeInfoLabel.setBounds(inner.removeFromRight(128));
+            fadeInfoLabel.setBounds(inner.removeFromRight(120));
             inner.removeFromRight(6);
         }
         else
         {
             fadeInfoLabel.setVisible(false);
+            fadeInfoLabel.setBounds({});
         }
 
-        const int pairW = juce::jmax(90, (inner.getWidth() - 10) / 2);
+        const int pairW = juce::jmax(1, (inner.getWidth() - 8) / 2);
         auto startArea = inner.removeFromLeft(pairW);
-        loopStartCaption.setBounds(startArea.removeFromLeft(38));
+        loopStartCaption.setBounds(startArea.removeFromLeft(juce::jmin(36, startArea.getWidth())));
         loopStartSlider.setBounds(startArea);
 
-        inner.removeFromLeft(10);
+        inner.removeFromLeft(juce::jmin(8, inner.getWidth()));
         auto endArea = inner;
-        loopEndCaption.setBounds(endArea.removeFromLeft(30));
+        loopEndCaption.setBounds(endArea.removeFromLeft(juce::jmin(28, endArea.getWidth())));
         loopEndSlider.setBounds(endArea);
     };
 

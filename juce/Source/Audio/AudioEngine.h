@@ -396,9 +396,20 @@ public:
                                        const juce::String& instrumentId,
                                        const juce::String& stemRole);
 
+    /** Slice 17C: Single-source-of-truth strict rhythm-section classifier.
+        Returns true ONLY for Drums, Percussion, Kit, 808, Bass, and Sub tracks
+        (plus GM drum channel 9). Strictly returns false for Rhodes, Electric Piano,
+        Keys, Piano, Organ, Clav, Pad, Brass, Strings, Guitar, Lead, Synth, Choir,
+        Vocal, and non-rhythm Audio Stems so harmonic/melodic tracks never bleed
+        into a strict Drums+Bass conditioning bed. */
+    static bool isTrackPureRhythmSection(const juce::String& trackName,
+                                         const juce::String& instrumentId,
+                                         int midiChannel = -1) noexcept;
+
     /** Render a sample-exact windowed conditioning rhythm-bed WAV for neural stem generation
         over [startBar, startBar + durationBars), optionally muting tracks matching
-        excludeStemRole without mutating live playback, mix, or transport state. */
+        excludeStemRole (or muting every non-Drums/Bass track when strictDrumsBassOnly == true)
+        without mutating live playback, mix, or transport state. */
     bool renderConditioningBedWav(const juce::File& outputFile,
                                   int startBar,
                                   int durationBars,
@@ -406,7 +417,8 @@ public:
                                   ConditioningBedResult* outResult = nullptr,
                                   double sampleRate = 44100.0,
                                   int bitDepth = 16,
-                                  double bpmOverride = 0.0);
+                                  double bpmOverride = 0.0,
+                                  bool strictDrumsBassOnly = false);
     
     //==========================================================================
     // Live Synthesis (Preview)
@@ -874,6 +886,9 @@ public:
         int drainExpressiveEvents(ExpressiveMidiEvent* dest, int maxCount) noexcept;
         void clearExpressiveQueueAndResetState() noexcept;
 
+        juce::SpinLock expressiveWriteLock;
+        std::atomic<bool> expressiveResetRequested { false };
+        std::atomic<uint32_t> expressiveResetTargetWriteIdx { 0 };
         std::array<ExpressiveMidiEvent, kExpressiveQueueCapacity> expressiveQueue {};
         std::atomic<uint32_t> expressiveWriteIdx { 0 };
         std::atomic<uint32_t> expressiveReadIdx { 0 };
@@ -1304,7 +1319,8 @@ private:
     std::atomic<double> preparedFxSampleRate { 44100.0 };
     std::atomic<int> preparedFxBlockSize { 512 };
 
-    // Pre-allocated zero-allocation stereo scratch buffers for live FX routing
+    // Pre-allocated zero-allocation stereo scratch buffers for live FX routing & MIDI playback
+    juce::AudioBuffer<float> midiPlayerScratch;
     juce::AudioBuffer<float> midiTrackFxScratch;
     juce::AudioBuffer<float> drumsBusScratch;
     juce::AudioBuffer<float> bassBusScratch;
@@ -1388,6 +1404,10 @@ private:
     std::array<std::atomic<Track*>, kMaxFastTrackSlots> fastTrackSlots {};
     std::vector<std::unique_ptr<Track>> tracks;
     juce::CriticalSection tracksLock;
+    mutable juce::SpinLock retiredTracksLock;
+    std::vector<std::unique_ptr<Track>> retiredTracks;
+    mutable std::atomic<int> activeFastTrackReaders { 0 };
+    void collectRetiredTracks();
     void allTracksNotesOff(bool allowTailOff = false);
 
     // Lock-free-compatible per-track synth audition state (Slice 16.2)
@@ -1412,6 +1432,7 @@ private:
     // Visualization listeners (lock-free array for audio thread safety)
     static constexpr int maxVisualizationListeners = 8;
     std::array<std::atomic<VisualizationListener*>, maxVisualizationListeners> visualizationListeners;
+    std::atomic<int> activeVisualizationCallbacks { 0 };
     
     // Listeners
     juce::ListenerList<Listener> listeners;

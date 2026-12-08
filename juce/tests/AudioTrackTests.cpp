@@ -34,15 +34,20 @@
 #include "Audio/AudioEngine.h"
 #include "Audio/IndependentAudioInput.h"
 #include "Audio/Processors/ClipperProcessor.h"
+#include "Audio/Processors/CompressorProcessor.h"
+#include "Audio/Processors/DelayProcessor.h"
+#include "Audio/Processors/LimiterProcessor.h"
 #include "Audio/Processors/TransientShaperProcessor.h"
 #include "Audio/Processors/MSProcessor.h"
 #include "Audio/Processors/MultibandProcessor.h"
+#include "Audio/Processors/ReverbProcessor.h"
 #include "Project/ProjectState.h"
 #include "Application/AppState.h"
 
 #include <atomic>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -3631,6 +3636,284 @@ void testSlice16bClipperTransientMsAndMultibandDspGates()
     std::cout << "[PASS] Slice 16B DSP Gates (G16-DSP-2 Clipper, G16-DSP-3 TransientShaper, G16-DSP-4 M/S + Multiband) passed!" << std::endl;
 }
 
+//==============================================================================
+// [TEST 19] Slice 17A Crash-Repro DSP Gates: G17-CRASH-AUDIO-3 & G17-CRASH-AUDIO-5
+//==============================================================================
+void testSlice17aMasterGlueDspHardeningGates()
+{
+    using namespace mmg;
+    std::cout << "[TEST 19] Slice 17A DSP Gates: G17-CRASH-AUDIO-3 (Unprepared/Mono/Surround/Oversized) & G17-CRASH-AUDIO-5 (NaN/Inf Recovery)..." << std::endl;
+
+    auto assertAllFiniteAndBounded = [](const juce::AudioBuffer<float>& buf, float maxAbs) -> bool
+    {
+        for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+        {
+            const float* ptr = buf.getReadPointer(ch);
+            for (int i = 0; i < buf.getNumSamples(); ++i)
+            {
+                if (!std::isfinite(ptr[i]) || std::abs(ptr[i]) > maxAbs)
+                    return false;
+            }
+        }
+        return true;
+    };
+
+    auto fillTestSine = [](juce::AudioBuffer<float>& buf, double sr, double freqHz, float amp)
+    {
+        for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+        {
+            float* dst = buf.getWritePointer(ch);
+            const double phaseOff = 0.25 * static_cast<double>(ch);
+            for (int i = 0; i < buf.getNumSamples(); ++i)
+            {
+                const double t = static_cast<double>(i) / sr;
+                dst[i] = amp * static_cast<float>(std::sin(juce::MathConstants<double>::twoPi * freqHz * t + phaseOff));
+            }
+        }
+    };
+
+    auto makeFxSlotVar = [](const juce::String& id,
+                            const juce::String& type,
+                            bool enabled,
+                            std::initializer_list<std::pair<const char*, float>> params) -> juce::var
+    {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty("id", id);
+        obj->setProperty("type", type);
+        obj->setProperty("enabled", enabled);
+        auto* pObj = new juce::DynamicObject();
+        for (const auto& kv : params)
+            pObj->setProperty(kv.first, kv.second);
+        obj->setProperty("parameters", juce::var(pObj));
+        return juce::var(obj);
+    };
+
+    //--------------------------------------------------------------------------
+    // G17-CRASH-AUDIO-3: Unprepared, Mono (1 ch), Surround (4/6 ch), and
+    // Oversized-block (1024, 2048 when prepared at 480) DSP Torture
+    //--------------------------------------------------------------------------
+    {
+        constexpr double kSr = 48000.0;
+        constexpr int kPreparedBlock = 480;
+        juce::MidiBuffer midi;
+
+        auto tortureDirectProcessor = [&](juce::AudioProcessor& proc, bool configureClipper2xDelta = false)
+        {
+            if (configureClipper2xDelta)
+            {
+                if (auto* clip = dynamic_cast<Audio::ClipperProcessor*>(&proc))
+                {
+                    clip->setParameterByName("drive_db", 8.0f);
+                    clip->setParameterByName("ceiling_db", -1.0f);
+                    clip->setParameterByName("oversample", 1.0f);
+                    clip->setParameterByName("delta", 1.0f);
+                }
+            }
+
+            // 1. Unprepared processBlock across 1ch, 2ch, 4ch and 64 / 1024 samples
+            for (int ch : { 1, 2, 4 })
+            {
+                for (int n : { 64, 1024 })
+                {
+                    juce::AudioBuffer<float> buf(ch, n);
+                    fillTestSine(buf, kSr, 440.0, 0.5f);
+                    proc.processBlock(buf, midi);
+                    EXPECT(assertAllFiniteAndBounded(buf, 100.0f));
+                }
+            }
+
+            // 2. Prepared at (48000, 480), hammered with 1/2/4/6 channels & oversized blocks (1024, 2048)
+            proc.prepareToPlay(kSr, kPreparedBlock);
+            for (int ch : { 1, 2, 4, 6 })
+            {
+                for (int n : { 480, 1024, 2048 })
+                {
+                    juce::AudioBuffer<float> buf(ch, n);
+                    fillTestSine(buf, kSr, 440.0, 0.45f);
+                    proc.processBlock(buf, midi);
+                    EXPECT(assertAllFiniteAndBounded(buf, 100.0f));
+                }
+            }
+
+            // 3. After releaseResources(), unprepared guard must still stay safe
+            proc.releaseResources();
+            {
+                juce::AudioBuffer<float> buf(2, 512);
+                fillTestSine(buf, kSr, 440.0, 0.3f);
+                proc.processBlock(buf, midi);
+                EXPECT(assertAllFiniteAndBounded(buf, 100.0f));
+            }
+        };
+
+        Audio::MultibandProcessor mb;
+        tortureDirectProcessor(mb);
+
+        Audio::ClipperProcessor clipOsDelta;
+        tortureDirectProcessor(clipOsDelta, true);
+
+        Audio::ClipperProcessor clipOsWet;
+        clipOsWet.setParameterByName("oversample", 1.0f);
+        clipOsWet.setParameterByName("delta", 0.0f);
+        tortureDirectProcessor(clipOsWet);
+
+        Audio::CompressorProcessor comp;
+        tortureDirectProcessor(comp);
+
+        Audio::LimiterProcessor lim;
+        tortureDirectProcessor(lim);
+
+        Audio::ReverbProcessor rev;
+        tortureDirectProcessor(rev);
+
+        Audio::DelayProcessor del;
+        tortureDirectProcessor(del);
+
+        // Full TrackFxChain torture including AudioTrackChorusProcessor & AudioTrackFilterProcessor
+        juce::Array<juce::var> allFxArr;
+        allFxArr.add(makeFxSlotVar("s_mb", "multiband", true, {
+            { "xover_low_hz", 180.0f }, { "xover_high_hz", 3200.0f }, { "band_solo", 0.0f }
+        }));
+        allFxArr.add(makeFxSlotVar("s_cmp", "compressor", true, {
+            { "threshold", -18.0f }, { "ratio", 4.0f }, { "attack", 10.0f }, { "release", 100.0f }
+        }));
+        allFxArr.add(makeFxSlotVar("s_clip", "clipper", true, {
+            { "drive_db", 6.0f }, { "ceiling_db", -0.5f }, { "oversample", 1.0f }, { "delta", 0.0f }
+        }));
+        allFxArr.add(makeFxSlotVar("s_lim", "limiter", true, {
+            { "ceiling", -1.0f }, { "release", 60.0f }, { "gain", 2.0f }
+        }));
+        allFxArr.add(makeFxSlotVar("s_chr", "chorus", true, {
+            { "rate", 1.2f }, { "depth", 0.4f }, { "mix", 0.5f }
+        }));
+        allFxArr.add(makeFxSlotVar("s_flt", "filter", true, {
+            { "cutoff", 0.45f }, { "resonance", 0.25f }, { "mix", 0.5f }
+        }));
+        allFxArr.add(makeFxSlotVar("s_rev", "reverb", true, {
+            { "room_size", 0.5f }, { "damping", 0.4f }, { "mix", 0.3f }
+        }));
+        allFxArr.add(makeFxSlotVar("s_del", "delay", true, {
+            { "time_ms", 120.0f }, { "feedback", 0.3f }, { "mix", 0.25f }
+        }));
+
+        auto chain = AudioTrackEngine::buildPreparedFxChain(juce::var(allFxArr), kSr, kPreparedBlock);
+        EXPECT(chain != nullptr);
+        if (chain != nullptr)
+        {
+            EXPECT(chain->slots.size() == 8);
+            // Direct oversized + mono + surround processBlock on AudioTrackChorusProcessor & AudioTrackFilterProcessor slots
+            for (auto& slot : chain->slots)
+            {
+                if (slot.processor != nullptr && (slot.type == "chorus" || slot.type == "filter"))
+                {
+                    for (int ch : { 1, 2, 4, 6 })
+                    {
+                        for (int n : { 480, 1024, 2048 })
+                        {
+                            juce::AudioBuffer<float> buf(ch, n);
+                            fillTestSine(buf, kSr, 440.0, 0.4f);
+                            slot.processor->processBlock(buf, midi);
+                            EXPECT(assertAllFiniteAndBounded(buf, 100.0f));
+                        }
+                    }
+                    // Also test post-release unprepared safety on filter & chorus
+                    slot.processor->releaseResources();
+                    {
+                        juce::AudioBuffer<float> unp(1, 1024);
+                        fillTestSine(unp, kSr, 440.0, 0.4f);
+                        slot.processor->processBlock(unp, midi);
+                        EXPECT(assertAllFiniteAndBounded(unp, 100.0f));
+                    }
+                    slot.processor->prepareToPlay(kSr, kPreparedBlock);
+                }
+            }
+
+            // Both process() and processChunked() across 1, 2, 4, 6 channels and oversized blocks
+            for (int ch : { 1, 2, 4, 6 })
+            {
+                for (int n : { 64, 480, 1024, 2048 })
+                {
+                    juce::AudioBuffer<float> bufDirect(ch, n);
+                    fillTestSine(bufDirect, kSr, 440.0, 0.35f);
+                    chain->process(bufDirect, midi);
+                    EXPECT(assertAllFiniteAndBounded(bufDirect, 100.0f));
+
+                    juce::AudioBuffer<float> bufChunked(ch, n);
+                    fillTestSine(bufChunked, kSr, 440.0, 0.35f);
+                    chain->processChunked(bufChunked, 0, n, midi);
+                    EXPECT(assertAllFiniteAndBounded(bufChunked, 100.0f));
+                }
+            }
+        }
+    }
+
+    //--------------------------------------------------------------------------
+    // G17-CRASH-AUDIO-5: NaN / +Inf / -Inf Injection Recovery in Master Glue
+    //--------------------------------------------------------------------------
+    {
+        constexpr double kSr = 48000.0;
+        constexpr int kBlock = 480;
+        juce::MidiBuffer midi;
+
+        juce::Array<juce::var> masterGlue;
+        masterGlue.add(makeFxSlotVar("mg_xover", "multiband", true, {
+            { "xover_low_hz", 180.0f }, { "xover_high_hz", 3200.0f },
+            { "low_gain_db", 0.5f }, { "mid_gain_db", 0.0f }, { "high_gain_db", 0.5f },
+            { "low_width", 0.85f }, { "mid_width", 1.0f }, { "high_width", 1.15f },
+            { "band_solo", 0.0f }
+        }));
+        masterGlue.add(makeFxSlotVar("mg_cmp", "compressor", true, {
+            { "threshold", -16.0f }, { "ratio", 2.5f }, { "attack", 15.0f }, { "release", 120.0f }, { "makeup", 1.5f }
+        }));
+        masterGlue.add(makeFxSlotVar("mg_clip", "clipper", true, {
+            { "drive_db", 3.0f }, { "ceiling_db", -0.5f }, { "curve", 0.35f },
+            { "oversample", 1.0f }, { "delta", 0.0f }, { "mix", 1.0f }
+        }));
+        masterGlue.add(makeFxSlotVar("mg_lim", "limiter", true, {
+            { "ceiling", -1.0f }, { "release", 80.0f }, { "gain", 2.0f }
+        }));
+
+        auto mgChain = AudioTrackEngine::buildPreparedFxChain(juce::var(masterGlue), kSr, kBlock);
+        EXPECT(mgChain != nullptr);
+        if (mgChain != nullptr)
+        {
+            // Block 0: inject NaN, +Inf, -Inf impulses
+            juce::AudioBuffer<float> poison(2, kBlock);
+            fillTestSine(poison, kSr, 440.0, 0.35f);
+            poison.setSample(0, 10, std::numeric_limits<float>::quiet_NaN());
+            poison.setSample(1, 10, std::numeric_limits<float>::infinity());
+            poison.setSample(0, 120, -std::numeric_limits<float>::infinity());
+            poison.setSample(1, 240, std::numeric_limits<float>::quiet_NaN());
+            mgChain->processChunked(poison, 0, kBlock, midi);
+            EXPECT(assertAllFiniteAndBounded(poison, 2.0f));
+
+            // Blocks 1..10: valid 440 Hz stereo sine must remain 100% finite and recover cleanly!
+            double tailRmsSum = 0.0;
+            for (int b = 0; b < 10; ++b)
+            {
+                juce::AudioBuffer<float> sineBlk(2, kBlock);
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    float* dst = sineBlk.getWritePointer(ch);
+                    for (int i = 0; i < kBlock; ++i)
+                    {
+                        const double t = static_cast<double>(b * kBlock + i) / kSr;
+                        dst[i] = 0.45f * static_cast<float>(std::sin(juce::MathConstants<double>::twoPi * 440.0 * t));
+                    }
+                }
+                mgChain->processChunked(sineBlk, 0, kBlock, midi);
+                EXPECT(assertAllFiniteAndBounded(sineBlk, 1.05f));
+                if (b >= 5)
+                    tailRmsSum += 0.5 * (static_cast<double>(sineBlk.getRMSLevel(0, 0, kBlock))
+                                         + static_cast<double>(sineBlk.getRMSLevel(1, 0, kBlock)));
+            }
+            const double avgTailRms = tailRmsSum / 5.0;
+            EXPECT(avgTailRms > 0.05);
+        }
+    }
+
+    std::cout << "[PASS] Slice 17A DSP Gates (G17-CRASH-AUDIO-3 & G17-CRASH-AUDIO-5) passed!" << std::endl;
+}
+
 } // namespace
 
 int main()
@@ -3655,6 +3938,7 @@ int main()
     testIndependentAudioInputCrossSampleRateAndRingSafety();
     testSlice16aStemLoudnessGainTrimLiveClipFiltersAndLooplet();
     testSlice16bClipperTransientMsAndMultibandDspGates();
+    testSlice17aMasterGlueDspHardeningGates();
 
     if (gFailures > 0)
     {

@@ -409,6 +409,7 @@ void AudioEngine::Track::discardPendingMidiAndSilence()
 
 void AudioEngine::Track::enqueueExpressiveEvent(ExpressiveKind kind, int value1, int value2, int sampleOffset) noexcept
 {
+    const juce::SpinLock::ScopedLockType sl(expressiveWriteLock);
     const uint32_t w = expressiveWriteIdx.load(std::memory_order_relaxed);
     const uint32_t nextW = (w + 1u) & kExpressiveQueueMask;
     if (nextW == expressiveReadIdx.load(std::memory_order_acquire))
@@ -420,15 +421,23 @@ void AudioEngine::Track::enqueueExpressiveEvent(ExpressiveKind kind, int value1,
 
 bool AudioEngine::Track::hasPendingExpressiveEvents() const noexcept
 {
-    return expressiveReadIdx.load(std::memory_order_acquire)
-        != expressiveWriteIdx.load(std::memory_order_acquire);
+    const uint32_t r = expressiveResetRequested.load(std::memory_order_acquire)
+        ? expressiveResetTargetWriteIdx.load(std::memory_order_acquire)
+        : expressiveReadIdx.load(std::memory_order_acquire);
+    return r != expressiveWriteIdx.load(std::memory_order_acquire);
 }
 
 int AudioEngine::Track::drainExpressiveEvents(ExpressiveMidiEvent* dest, int maxCount) noexcept
 {
-    int count = 0;
     uint32_t r = expressiveReadIdx.load(std::memory_order_relaxed);
     const uint32_t w = expressiveWriteIdx.load(std::memory_order_acquire);
+    if (expressiveResetRequested.exchange(false, std::memory_order_acq_rel))
+    {
+        r = expressiveResetTargetWriteIdx.load(std::memory_order_acquire);
+        expressiveReadIdx.store(r, std::memory_order_release);
+    }
+
+    int count = 0;
     while (r != w && count < maxCount)
     {
         dest[count++] = expressiveQueue[r];
@@ -440,7 +449,12 @@ int AudioEngine::Track::drainExpressiveEvents(ExpressiveMidiEvent* dest, int max
 
 void AudioEngine::Track::clearExpressiveQueueAndResetState() noexcept
 {
-    expressiveReadIdx.store(expressiveWriteIdx.load(std::memory_order_acquire), std::memory_order_release);
+    {
+        const juce::SpinLock::ScopedLockType sl(expressiveWriteLock);
+        expressiveResetTargetWriteIdx.store(expressiveWriteIdx.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+        expressiveResetRequested.store(true, std::memory_order_release);
+    }
     lastPitchWheel.store(8192, std::memory_order_relaxed);
     lastModWheel.store(0, std::memory_order_relaxed);
     lastExpression.store(127, std::memory_order_relaxed);
@@ -1307,11 +1321,13 @@ bool AudioEngine::Track::loadSharedSF2(const SF2Instrument& masterSf2, int bank,
         sfzInstrument->allNotesOff();
         sfzInstrument.reset();
     }
+    // Disarm lock-free Apollo Analog fast-path BEFORE silencing/resetting;
+    // keep analogSynth alive until ~Track() per AudioEngine.h invariant.
+    fastApolloAnalogActive.store(false, std::memory_order_release);
     if (analogSynth)
     {
         analogSynth->allSoundOff();
         analogSynth->reset();
-        analogSynth.reset();
     }
     if (hostedPlugin)
     {
@@ -2438,7 +2454,8 @@ AudioEngine::AudioEngine()
     liveMixRoomReverb.reset();
     liveMixRoomReverbDirty = false;
 
-    // Pre-allocate stereo scratch buffers for zero-allocation Live Mix FX routing
+    // Pre-allocate stereo scratch buffers for zero-allocation Live Mix FX routing & MIDI playback
+    midiPlayerScratch.setSize(2, 2048, false, true, false);
     midiTrackFxScratch.setSize(2, 2048, false, true, false);
     drumsBusScratch.setSize(2, 2048, false, true, false);
     bassBusScratch.setSize(2, 2048, false, true, false);
@@ -2494,6 +2511,14 @@ AudioEngine::~AudioEngine()
     shutdown();
     clearAllLiveFxChains();
     collectRetiredLiveFxChains();
+    {
+        std::vector<std::unique_ptr<Track>> tracksToFree;
+        {
+            const juce::SpinLock::ScopedLockType sl(retiredTracksLock);
+            tracksToFree.swap(retiredTracks);
+        }
+        tracksToFree.clear();
+    }
     if (deviceManager != nullptr)
     {
         deviceManager->removeChangeListener(this);
@@ -4021,6 +4046,7 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     const int scratchLen = juce::jmax(2048, samplesPerBlockExpected * 2);
     callbackInputScratch.setSize(16, scratchLen, false, true, true);
     callbackOutputScratch.setSize(2, scratchLen, false, true, true);
+    midiPlayerScratch.setSize(2, scratchLen, false, true, true);
     midiTrackFxScratch.setSize(2, scratchLen, false, true, true);
     drumsBusScratch.setSize(2, scratchLen, false, true, true);
     bassBusScratch.setSize(2, scratchLen, false, true, true);
@@ -4069,18 +4095,27 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     
     // Prepare Tracks & rebuild/reset per-MIDI-track live FX chains
     {
-        std::vector<std::pair<Track*, juce::String>> trackFxToRebuild;
+        struct TrackFxRebuildItem
+        {
+            size_t index = 0;
+            int trackId = -1;
+            juce::String json;
+        };
+        std::vector<TrackFxRebuildItem> trackFxToRebuild;
         {
             const juce::ScopedLock sl(tracksLock);
-            for (auto& track : tracks)
+            for (size_t i = 0; i < tracks.size(); ++i)
             {
+                auto& track = tracks[i];
+                if (!track)
+                    continue;
                 track->prepareToPlay(sampleRate, samplesPerBlockExpected);
                 if (auto curFx = track->getFxChainSnapshot())
                 {
                     const bool needsRebuild = std::abs(curFx->preparedSampleRate - fxSr) > 0.5
                                               || curFx->preparedBlockSize < fxBs;
                     if (needsRebuild && curFx->sourceJson.isNotEmpty())
-                        trackFxToRebuild.emplace_back(track.get(), curFx->exportCurrentJson());
+                        trackFxToRebuild.push_back({ i, track->getId(), curFx->exportCurrentJson() });
                     else
                         curFx->reset();
                 }
@@ -4089,8 +4124,18 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
         for (const auto& item : trackFxToRebuild)
         {
             auto rebuilt = AudioTrackEngine::buildPreparedFxChain(
-                juce::JSON::parse(item.second), fxSr, fxBs);
-            if (auto old = item.first->swapFxChainSnapshot(std::move(rebuilt)))
+                juce::JSON::parse(item.json), fxSr, fxBs);
+            AudioTrackEngine::TrackFxChainPtr old;
+            {
+                const juce::ScopedLock sl(tracksLock);
+                if (item.index < tracks.size()
+                    && tracks[item.index]
+                    && tracks[item.index]->getId() == item.trackId)
+                {
+                    old = tracks[item.index]->swapFxChainSnapshot(std::move(rebuilt));
+                }
+            }
+            if (old)
                 retireLiveFxChain(std::move(old));
         }
     }
@@ -4328,10 +4373,31 @@ void AudioEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferTo
     processAudioBlock(nullptr, 0, bufferToFill);
 }
 
+namespace
+{
+thread_local bool gInVisualizationCallbackOnThisThread = false;
+
+struct AtomicCounterScopeGuard
+{
+    std::atomic<int>& counter;
+    explicit AtomicCounterScopeGuard(std::atomic<int>& c) noexcept : counter(c)
+    {
+        counter.fetch_add(1, std::memory_order_seq_cst);
+    }
+    ~AtomicCounterScopeGuard() noexcept
+    {
+        counter.fetch_sub(1, std::memory_order_release);
+    }
+};
+} // namespace
+
 void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                                     int inputStartSample,
                                     const juce::AudioSourceChannelInfo& bufferToFill)
 {
+    AtomicCounterScopeGuard processBlockCallbackGuard(activeAudioCallbacks);
+    AtomicCounterScopeGuard fastTrackReaderGuard(activeFastTrackReaders);
+
     // Clear the buffer first
     bufferToFill.clearActiveBufferRegion();
 
@@ -4352,7 +4418,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
         if (masterBusFx)  masterBusFx->reset();
         for (auto& slot : fastTrackSlots)
         {
-            if (auto* t = slot.load(std::memory_order_acquire))
+            if (auto* t = slot.load(std::memory_order_seq_cst))
             {
                 if (auto tfx = t->getFxChainSnapshot())
                     tfx->reset();
@@ -4435,20 +4501,31 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     // MIDI playback (renders to buffer) - fallback only when no audio file is driving
     if (shouldRenderMidiTrack)
     {
-        // Create temporary buffer for MIDI rendering
-        juce::AudioBuffer<float> midiBuffer(bufferToFill.buffer->getNumChannels(), bufferToFill.numSamples);
-        midiBuffer.clear();
-        
-        midiPlayer.setPlaying(true);
-        midiPlayer.renderNextBlock(midiBuffer, bufferToFill.numSamples);
-        
-        // Copy MIDI output to the main buffer
-        for (int ch = 0; ch < midiBuffer.getNumChannels(); ++ch)
+        const int outCh = bufferToFill.buffer != nullptr ? bufferToFill.buffer->getNumChannels() : 0;
+        const int numSamples = bufferToFill.numSamples;
+        if (outCh > 0 && numSamples > 0)
         {
-            auto* src = midiBuffer.getReadPointer(ch);
-            auto* dst = bufferToFill.buffer->getWritePointer(ch, bufferToFill.startSample);
-            for (int i = 0; i < bufferToFill.numSamples; ++i)
-                dst[i] = src[i];
+            if (midiPlayerScratch.getNumChannels() < outCh || midiPlayerScratch.getNumSamples() < numSamples)
+                midiPlayerScratch.setSize(juce::jmax(2, outCh), juce::jmax(2048, numSamples), false, false, true);
+
+            // Non-owning view into pre-allocated scratch (zero heap allocations on audio thread)
+            juce::AudioBuffer<float> midiView(midiPlayerScratch.getArrayOfWritePointers(), outCh, numSamples);
+            midiView.clear();
+
+            midiPlayer.setPlaying(true);
+            midiPlayer.renderNextBlock(midiView, numSamples);
+
+            // Copy MIDI output to the main buffer
+            for (int ch = 0; ch < outCh; ++ch)
+            {
+                auto* src = midiView.getReadPointer(ch);
+                auto* dst = bufferToFill.buffer->getWritePointer(ch, bufferToFill.startSample);
+                juce::FloatVectorOperations::copy(dst, src, numSamples);
+            }
+        }
+        else
+        {
+            midiPlayer.setPlaying(true);
         }
 
         freeRunningPositionSeconds.store(midiPlayer.getPosition());
@@ -5059,7 +5136,12 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     }
     
     // Send clean click-free master audio + live hardware input to visualization/resample listeners (lock-free)
+    if (bufferToFill.buffer != nullptr && bufferToFill.buffer->getNumChannels() > 0 && bufferToFill.numSamples > 0)
     {
+        AtomicCounterScopeGuard vizCallbackGuard(activeVisualizationCallbacks);
+        const bool prevInViz = gInVisualizationCallbackOnThisThread;
+        gInVisualizationCallbackOnThisThread = true;
+
         auto* leftChannel = bufferToFill.buffer->getReadPointer(0, bufferToFill.startSample);
         auto* rightChannel = bufferToFill.buffer->getNumChannels() > 1
                            ? bufferToFill.buffer->getReadPointer(1, bufferToFill.startSample)
@@ -5067,7 +5149,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
         
         for (auto& listenerPtr : visualizationListeners)
         {
-            if (auto* listener = listenerPtr.load())
+            if (auto* listener = listenerPtr.load(std::memory_order_seq_cst))
             {
                 listener->audioSamplesAndInputReady(leftChannel,
                                                     rightChannel,
@@ -5076,6 +5158,8 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                                                     bufferToFill.numSamples);
             }
         }
+
+        gInVisualizationCallbackOnThisThread = prevInViz;
     }
 
     // Mix Metronome Click / Count-In strictly post-tap for live headphone monitoring
@@ -5722,7 +5806,8 @@ void AudioEngine::midiPitchWheel(int channel, int pitchWheelValue, int sampleOff
     if (channel < 0 || channel >= kMaxFastTrackSlots)
         return;
 
-    if (auto* track = fastTrackSlots[(size_t)channel].load(std::memory_order_acquire))
+    AtomicCounterScopeGuard readerGuard(activeFastTrackReaders);
+    if (auto* track = fastTrackSlots[(size_t)channel].load(std::memory_order_seq_cst))
         track->setPitchWheel(pitchWheelValue, sampleOffset);
 }
 
@@ -5732,7 +5817,8 @@ void AudioEngine::midiControlChange(int channel, int controllerNumber, int contr
     if (channel < 0 || channel >= kMaxFastTrackSlots)
         return;
 
-    if (auto* track = fastTrackSlots[(size_t)channel].load(std::memory_order_acquire))
+    AtomicCounterScopeGuard readerGuard(activeFastTrackReaders);
+    if (auto* track = fastTrackSlots[(size_t)channel].load(std::memory_order_seq_cst))
         track->handleControlChange(controllerNumber, controllerValue, sampleOffset);
 }
 
@@ -5742,7 +5828,8 @@ void AudioEngine::midiAftertouch(int channel, float pressure01, int sampleOffset
     if (channel < 0 || channel >= kMaxFastTrackSlots)
         return;
 
-    if (auto* track = fastTrackSlots[(size_t)channel].load(std::memory_order_acquire))
+    AtomicCounterScopeGuard readerGuard(activeFastTrackReaders);
+    if (auto* track = fastTrackSlots[(size_t)channel].load(std::memory_order_seq_cst))
         track->setAftertouch(pressure01, sampleOffset);
 }
 
@@ -5768,11 +5855,23 @@ void AudioEngine::removeListener(Listener* listener)
 
 void AudioEngine::addVisualizationListener(VisualizationListener* listener)
 {
+    if (listener == nullptr)
+        return;
+
+    // Avoid duplicate registration
+    for (auto& slot : visualizationListeners)
+    {
+        if (slot.load(std::memory_order_acquire) == listener)
+            return;
+    }
+
     // Find an empty slot (lock-free for audio thread safety)
     for (auto& slot : visualizationListeners)
     {
         VisualizationListener* expected = nullptr;
-        if (slot.compare_exchange_strong(expected, listener))
+        if (slot.compare_exchange_strong(expected, listener,
+                                         std::memory_order_seq_cst,
+                                         std::memory_order_acquire))
             return;
     }
     DBG("AudioEngine: Warning - max visualization listeners reached!");
@@ -5780,11 +5879,27 @@ void AudioEngine::addVisualizationListener(VisualizationListener* listener)
 
 void AudioEngine::removeVisualizationListener(VisualizationListener* listener)
 {
-    // Find and clear the slot
+    if (listener == nullptr)
+        return;
+
+    // Clear all matching slots before waiting for any in-flight audio callback
+    bool removed = false;
     for (auto& slot : visualizationListeners)
     {
         VisualizationListener* expected = listener;
-        slot.compare_exchange_strong(expected, nullptr);
+        if (slot.compare_exchange_strong(expected, nullptr,
+                                         std::memory_order_seq_cst,
+                                         std::memory_order_acquire))
+        {
+            removed = true;
+        }
+    }
+
+    // Ensure no audio thread is still mid-call on `listener` before returning
+    if (removed && !gInVisualizationCallbackOnThisThread)
+    {
+        while (activeVisualizationCallbacks.load(std::memory_order_seq_cst) > 0)
+            std::this_thread::yield();
     }
 }
 
@@ -5839,13 +5954,14 @@ void AudioEngine::resetAllTracksToCleanState()
     directVocalTrackRms.store(0.0f);
 
     masterBusDspResetPending.store(true, std::memory_order_release);
-    if (activeAudioCallbacks.load(std::memory_order_acquire) == 0)
+    if ((!initialised.load(std::memory_order_acquire) || offlineRendering.load(std::memory_order_acquire))
+        && activeAudioCallbacks.load(std::memory_order_acquire) == 0)
     {
         masterLimiter.reset();
         liveMixRoomReverb.reset();
         liveMixRoomReverbDirty = false;
-        collectRetiredLiveFxChains();
     }
+    collectRetiredLiveFxChains();
 }
 
 bool AudioEngine::loadMidiFile(const juce::File& midiFile)
@@ -6813,6 +6929,140 @@ bool AudioEngine::doesTrackMatchStemRole(const juce::String& trackName,
     return false;
 }
 
+bool AudioEngine::isTrackPureRhythmSection(const juce::String& trackName,
+                                           const juce::String& instrumentId,
+                                           int midiChannel) noexcept
+{
+    try
+    {
+        if (midiChannel == 9)
+            return true;
+
+        auto appendCamelAndWordTokens = [](const juce::String& text, juce::StringArray& outTokens)
+        {
+            const int len = text.length();
+            juce::String cur;
+            auto flushCur = [&]()
+            {
+                if (cur.isNotEmpty())
+                {
+                    outTokens.add(cur.toLowerCase());
+                    cur.clear();
+                }
+            };
+
+            for (int i = 0; i < len; ++i)
+            {
+                const juce::juce_wchar c = text[i];
+                const bool isUpper = (c >= 'A' && c <= 'Z');
+                const bool isLower = (c >= 'a' && c <= 'z');
+                const bool isDigit = (c >= '0' && c <= '9');
+
+                if (!isUpper && !isLower && !isDigit)
+                {
+                    flushCur();
+                    continue;
+                }
+
+                if (cur.isNotEmpty() && isUpper)
+                {
+                    const juce::juce_wchar prev = text[i - 1];
+                    const bool prevIsLower = (prev >= 'a' && prev <= 'z');
+                    const bool prevIsDigit = (prev >= '0' && prev <= '9');
+                    const bool prevIsUpper = (prev >= 'A' && prev <= 'Z');
+                    const bool nextIsLower = (i + 1 < len) && (text[i + 1] >= 'a' && text[i + 1] <= 'z');
+
+                    if (prevIsLower || prevIsDigit || (prevIsUpper && nextIsLower))
+                        flushCur();
+                }
+
+                cur += c;
+            }
+            flushCur();
+        };
+
+        juce::StringArray tokens;
+        appendCamelAndWordTokens(trackName, tokens);
+        appendCamelAndWordTokens(instrumentId, tokens);
+
+        auto hasAnyToken = [&tokens](std::initializer_list<const char*> candidates) -> bool
+        {
+            for (const char* cand : candidates)
+            {
+                if (tokens.contains(cand))
+                    return true;
+            }
+            return false;
+        };
+
+        const juce::String instLower = instrumentId.trim().toLowerCase();
+        int gmProg = -1;
+        if (instLower.startsWith("gm_program:"))
+        {
+            const juce::String suffix = instLower.fromFirstOccurrenceOf("gm_program:", false, false).trim();
+            if (suffix.isNotEmpty())
+            {
+                bool allDigits = true;
+                for (int i = 0; i < suffix.length(); ++i)
+                {
+                    if (suffix[i] < '0' || suffix[i] > '9')
+                    {
+                        allDigits = false;
+                        break;
+                    }
+                }
+                if (allDigits)
+                {
+                    const int parsed = suffix.getIntValue();
+                    if (parsed >= 0 && parsed <= 127)
+                        gmProg = parsed;
+                }
+            }
+        }
+
+        // Strict Drums / Percussion / Kit / 808 check
+        if (instLower == "mpc_pads"
+            || instLower == "gm_program:drums"
+            || instLower == "midi:drums"
+            || instLower.contains("drum_kit")
+            || instLower.contains("gm_808")
+            || hasAnyToken({ "drum", "drums", "drumkit", "kit", "kits", "kick", "kicks",
+                             "snare", "snares", "hihat", "hihats", "hat", "hats",
+                             "clap", "claps", "perc", "percussion", "cymbal", "cymbals",
+                             "tom", "toms", "rim", "rimshot", "shaker", "conga", "bongo",
+                             "tambourine", "cowbell", "kebero", "atamo", "timpani",
+                             "808", "909", "707" }))
+        {
+            return true;
+        }
+
+        // Strict Bass / Sub check (never matches Rhodes, Piano, Keys, Organ, Clav, Pad, Brass, Strings, Guitar, Lead, Synth, Choir, Vocal, Audio Stems)
+        if ((gmProg >= 32 && gmProg <= 39)
+            || instLower == "studio:upright_acoustic_bass"
+            || instLower == "studio:fm_solid_bass"
+            || instLower == "studio:808_sub_glide"
+            || instLower == "analog:moog_sub_bass"
+            || hasAnyToken({ "bass", "basses", "bassline", "sub", "subbass", "reese" }))
+        {
+            return true;
+        }
+
+        if (hasAnyToken({ "moog" })
+            && !hasAnyToken({ "lead", "leads", "solo", "pad", "pads", "keys", "key",
+                              "piano", "epiano", "rhodes", "organ", "clav", "brass",
+                              "horn", "strings", "string", "guitar", "vocal", "vocals", "choir" }))
+        {
+            return true;
+        }
+
+        return false;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 bool AudioEngine::renderConditioningBedWav(const juce::File& outputFile,
                                            int startBar,
                                            int durationBars,
@@ -6820,7 +7070,8 @@ bool AudioEngine::renderConditioningBedWav(const juce::File& outputFile,
                                            ConditioningBedResult* outResult,
                                            double sampleRate,
                                            int bitDepth,
-                                           double bpmOverride)
+                                           double bpmOverride,
+                                           bool strictDrumsBassOnly)
 {
     ConditioningBedResult result;
     struct ResultPublisher
@@ -7094,12 +7345,15 @@ bool AudioEngine::renderConditioningBedWav(const juce::File& outputFile,
     const double midiWindowStartSec = windowStartBeats * (60.0 / midiBpm);
     const double midiWindowEndSec = windowEndBeats * (60.0 / midiBpm);
 
-    // Role-exclusion + Active-Content Single-Track Safety Guard
+    // Role-exclusion / Strict Drums+Bass Bed + Active-Content Single-Track Safety Guard
     const juce::String trimmedRole = excludeStemRole.trim();
-    if (trimmedRole.isNotEmpty())
+    if (strictDrumsBassOnly || trimmedRole.isNotEmpty())
     {
         const uint16_t activeMidiMask = useMidi
             ? midiPlayer.getActiveNoteChannelMask(midiWindowStartSec, midiWindowEndSec)
+            : 0;
+        const uint16_t strictMidiMask = (useMidi && strictDrumsBassOnly)
+            ? midiPlayer.getActiveNoteChannelMask(0.0, midiWindowEndSec)
             : 0;
 
         int totalActiveContentTracks = useMasterWav ? 1 : 0;
@@ -7117,7 +7371,11 @@ bool AudioEngine::renderConditioningBedWav(const juce::File& outputFile,
 
                 const bool hasNotes = (st.index < 16)
                     && ((activeMidiMask & static_cast<uint16_t>(1u << st.index)) != 0);
-                const bool matches = doesTrackMatchStemRole(st.name, st.instrumentId, trimmedRole);
+                const bool hasAnyNotesUpToWindowEnd = (st.index < 16)
+                    && ((strictMidiMask & static_cast<uint16_t>(1u << st.index)) != 0);
+                const bool matches = strictDrumsBassOnly
+                    ? (hasAnyNotesUpToWindowEnd && !isTrackPureRhythmSection(st.name, st.instrumentId, static_cast<int>(st.index)))
+                    : doesTrackMatchStemRole(st.name, st.instrumentId, trimmedRole);
 
                 if (hasNotes)
                 {
@@ -7137,7 +7395,9 @@ bool AudioEngine::renderConditioningBedWav(const juce::File& outputFile,
             if (at.muted)
                 continue;
 
-            const bool matches = doesTrackMatchStemRole(at.name, {}, trimmedRole);
+            const bool matches = strictDrumsBassOnly
+                ? (at.hasClipsInWindow && !isTrackPureRhythmSection(at.name, {}, -1))
+                : doesTrackMatchStemRole(at.name, {}, trimmedRole);
             if (at.hasClipsInWindow)
             {
                 ++totalActiveContentTracks;
@@ -7149,15 +7409,15 @@ bool AudioEngine::renderConditioningBedWav(const juce::File& outputFile,
                 matchedAudioIndices.push_back(i);
         }
 
-        if (totalActiveContentTracks > 0 && matchedActiveContentTracks >= totalActiveContentTracks)
+        if (!strictDrumsBassOnly && totalActiveContentTracks > 0 && matchedActiveContentTracks >= totalActiveContentTracks)
         {
-            // Single-track / all-tracks-matched safety guard: NEVER produce dead silence
+            // Single-track / all-tracks-matched safety guard: NEVER produce dead silence in rhythm_bed mode
             result.allTracksMatchedGuard = true;
             result.fellBackToFullMix = true;
         }
         else if (matchedMidiIndices.empty() && matchedAudioIndices.empty())
         {
-            result.fellBackToFullMix = true;
+            result.fellBackToFullMix = !strictDrumsBassOnly;
         }
         else
         {
@@ -7837,21 +8097,61 @@ AudioEngine::Track* AudioEngine::addTrack(const juce::String& name)
 
 void AudioEngine::removeTrack(int index)
 {
-    const juce::ScopedLock sl(tracksLock);
-    if (index >= 0 && index < (int)tracks.size())
+    std::unique_ptr<Track> retiredTrack;
     {
-        if (tracks[(size_t)index])
+        const juce::ScopedLock sl(tracksLock);
+        if (index >= 0 && index < (int)tracks.size())
         {
-            if (auto oldFx = tracks[(size_t)index]->swapFxChainSnapshot(nullptr))
-                retireLiveFxChain(std::move(oldFx));
-        }
-        tracks.erase(tracks.begin() + index);
-        for (int i = 0; i < kMaxFastTrackSlots; ++i)
-        {
-            Track* slotPtr = (i < (int)tracks.size()) ? tracks[(size_t)i].get() : nullptr;
-            fastTrackSlots[(size_t)i].store(slotPtr, std::memory_order_release);
+            if (tracks[(size_t)index])
+            {
+                if (auto oldFx = tracks[(size_t)index]->swapFxChainSnapshot(nullptr))
+                    retireLiveFxChain(std::move(oldFx));
+            }
+
+            // Publish updated fastTrackSlots BEFORE removing the Track from `tracks`
+            // so no lock-free audio-thread reader can ever observe a freed Track*.
+            for (int i = 0; i < kMaxFastTrackSlots; ++i)
+            {
+                Track* slotPtr = nullptr;
+                if (i < index)
+                    slotPtr = tracks[(size_t)i].get();
+                else if (i + 1 < (int)tracks.size())
+                    slotPtr = tracks[(size_t)(i + 1)].get();
+                fastTrackSlots[(size_t)i].store(slotPtr, std::memory_order_seq_cst);
+            }
+
+            retiredTrack = std::move(tracks[(size_t)index]);
+            tracks.erase(tracks.begin() + index);
         }
     }
+
+    if (retiredTrack)
+    {
+        {
+            const juce::SpinLock::ScopedLockType rsl(retiredTracksLock);
+            retiredTracks.push_back(std::move(retiredTrack));
+        }
+        collectRetiredTracks();
+    }
+}
+
+void AudioEngine::collectRetiredTracks()
+{
+    if (activeAudioCallbacks.load(std::memory_order_seq_cst) > 0
+        || activeFastTrackReaders.load(std::memory_order_seq_cst) > 0)
+        return;
+
+    std::vector<std::unique_ptr<Track>> readyToFree;
+    {
+        const juce::SpinLock::ScopedLockType sl(retiredTracksLock);
+        if (retiredTracks.empty())
+            return;
+        if (activeAudioCallbacks.load(std::memory_order_seq_cst) > 0
+            || activeFastTrackReaders.load(std::memory_order_seq_cst) > 0)
+            return;
+        readyToFree.swap(retiredTracks);
+    }
+    readyToFree.clear(); // Destroy retired Track instances outside all locks
 }
 
 //==============================================================================
@@ -7890,7 +8190,7 @@ juce::String AudioEngine::trackBusGroupIndexToString(int busIndex)
 AudioEngine::Track* AudioEngine::getFastTrackPointer(int trackIndex) const
 {
     if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
-        return fastTrackSlots[(size_t)trackIndex].load(std::memory_order_acquire);
+        return fastTrackSlots[(size_t)trackIndex].load(std::memory_order_seq_cst);
 
     const juce::ScopedLock sl(tracksLock);
     if (trackIndex >= 0 && trackIndex < (int)tracks.size())
@@ -7981,6 +8281,7 @@ juce::String AudioEngine::classifyTrackBusGroup(int trackIndex,
 
 void AudioEngine::setTrackBusGroup(int trackIndex, const juce::String& busGroup)
 {
+    AtomicCounterScopeGuard readerGuard(activeFastTrackReaders);
     Track* track = getFastTrackPointer(trackIndex);
     if (track == nullptr)
         return;
@@ -7999,6 +8300,7 @@ void AudioEngine::setTrackBusGroup(int trackIndex, const juce::String& busGroup)
 
 juce::String AudioEngine::getTrackBusGroup(int trackIndex) const
 {
+    AtomicCounterScopeGuard readerGuard(activeFastTrackReaders);
     Track* track = getFastTrackPointer(trackIndex);
     if (track == nullptr)
         return "melodic";
@@ -8007,6 +8309,7 @@ juce::String AudioEngine::getTrackBusGroup(int trackIndex) const
 
 bool AudioEngine::setMidiTrackFXChain(int trackIndex, const juce::var& chainJson)
 {
+    AtomicCounterScopeGuard readerGuard(activeFastTrackReaders);
     Track* track = getFastTrackPointer(trackIndex);
     if (track == nullptr)
         return false;
@@ -8044,6 +8347,7 @@ bool AudioEngine::setMidiTrackFXChain(int trackIndex, const juce::var& chainJson
 
 bool AudioEngine::setMidiTrackFXChainFromJsonString(int trackIndex, const juce::String& jsonText)
 {
+    AtomicCounterScopeGuard readerGuard(activeFastTrackReaders);
     Track* track = getFastTrackPointer(trackIndex);
     if (track == nullptr)
         return false;
@@ -8061,6 +8365,7 @@ bool AudioEngine::setMidiTrackFXParameterLive(int trackIndex,
                                               const juce::String& paramKey,
                                               float value) noexcept
 {
+    AtomicCounterScopeGuard readerGuard(activeFastTrackReaders);
     Track* track = getFastTrackPointer(trackIndex);
     if (track == nullptr)
         return false;
@@ -8072,6 +8377,7 @@ bool AudioEngine::setMidiTrackFXParameterLive(int trackIndex,
 
 void AudioEngine::clearMidiTrackFXChain(int trackIndex)
 {
+    AtomicCounterScopeGuard readerGuard(activeFastTrackReaders);
     if (Track* track = getFastTrackPointer(trackIndex))
     {
         if (auto oldChain = track->swapFxChainSnapshot(nullptr))
@@ -8081,6 +8387,7 @@ void AudioEngine::clearMidiTrackFXChain(int trackIndex)
 
 juce::String AudioEngine::getMidiTrackFXChainJson(int trackIndex) const
 {
+    AtomicCounterScopeGuard readerGuard(activeFastTrackReaders);
     if (Track* track = getFastTrackPointer(trackIndex))
     {
         if (auto fx = track->getFxChainSnapshot())
@@ -8218,6 +8525,7 @@ int AudioEngine::collectRetiredLiveFxChains()
 
     const int freedCount = static_cast<int>(readyToFree.size());
     readyToFree.clear(); // Free retired DSP processor chains outside all locks on message/UI thread
+    collectRetiredTracks();
     return freedCount;
 }
 
@@ -9878,9 +10186,10 @@ bool AudioEngine::copyTrackSynthScopeSamples(int trackIndex, float* dest, int nu
     if (dest == nullptr || numSamples <= 0)
         return false;
 
+    AtomicCounterScopeGuard readerGuard(activeFastTrackReaders);
     if (trackIndex >= 0 && trackIndex < kMaxFastTrackSlots)
     {
-        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_acquire))
+        if (auto* track = fastTrackSlots[static_cast<size_t>(trackIndex)].load(std::memory_order_seq_cst))
             return track->copySynthScopeSamples(dest, numSamples);
     }
 

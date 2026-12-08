@@ -5708,6 +5708,738 @@ void testSlice162SynthAuditionAndMasterWavOverlayGate()
 
     std::cout << "[PASS] Slice 16.2 Synth Audition (4 engines + Master WAV Overlay) gate passed!" << std::endl;
 }
+
+//==============================================================================
+// [TEST 29] Slice 17A Audio-Thread Crash-Repro Stress Gates:
+//           G17-CRASH-AUDIO-1, G17-CRASH-AUDIO-2, G17-CRASH-AUDIO-4, G17-CRASH-AUDIO-6
+//==============================================================================
+void testSlice17aAudioThreadAndMasterGlueCrashHardeningGates()
+{
+    std::cout << "Running [TEST 29] Slice 17A Audio-Thread Crash-Repro Gates (G17-CRASH-AUDIO-1, 2, 4, 6)..." << std::endl;
+
+    auto makeFxSlot = [](const juce::String& id,
+                         const juce::String& type,
+                         bool enabled,
+                         std::initializer_list<std::pair<const char*, float>> params) -> juce::var
+    {
+        auto* obj = new juce::DynamicObject();
+        obj->setProperty("id", id);
+        obj->setProperty("type", type);
+        obj->setProperty("enabled", enabled);
+        auto* pObj = new juce::DynamicObject();
+        for (const auto& kv : params)
+            pObj->setProperty(kv.first, kv.second);
+        obj->setProperty("parameters", juce::var(pObj));
+        return juce::var(obj);
+    };
+
+    auto makeMasterGlueChainVar = [&]() -> juce::var
+    {
+        juce::Array<juce::var> arr;
+        arr.add(makeFxSlot("mg_xover", "multiband", true, {
+            { "xover_low_hz", 180.0f }, { "xover_high_hz", 3200.0f },
+            { "low_gain_db", 0.5f }, { "mid_gain_db", 0.0f }, { "high_gain_db", 0.5f },
+            { "low_width", 0.9f }, { "mid_width", 1.0f }, { "high_width", 1.15f },
+            { "band_solo", 0.0f }
+        }));
+        arr.add(makeFxSlot("mg_cmp", "compressor", true, {
+            { "threshold", -16.0f }, { "ratio", 2.5f }, { "attack", 15.0f },
+            { "release", 120.0f }, { "makeup", 1.5f }
+        }));
+        arr.add(makeFxSlot("mg_clip", "clipper", true, {
+            { "drive_db", 3.0f }, { "ceiling_db", -0.5f }, { "curve", 0.35f },
+            { "oversample", 1.0f }, { "delta", 0.0f }, { "mix", 1.0f }
+        }));
+        arr.add(makeFxSlot("mg_lim", "limiter", true, {
+            { "ceiling", -1.0f }, { "release", 80.0f }, { "gain", 2.0f }
+        }));
+        return juce::var(arr);
+    };
+
+    auto makeVocalChainVar = [&]() -> juce::var
+    {
+        juce::Array<juce::var> arr;
+        arr.add(makeFxSlot("vc_eq", "eq", true, { { "low_gain", -2.5f }, { "high_gain", 2.5f } }));
+        arr.add(makeFxSlot("vc_cmp", "compressor", true, { { "threshold", -18.0f }, { "ratio", 3.0f } }));
+        arr.add(makeFxSlot("vc_rev", "reverb", true, { { "room_size", 0.55f }, { "mix", 0.22f } }));
+        return juce::var(arr);
+    };
+
+    auto makeStemPunchVar = [&]() -> juce::var
+    {
+        juce::Array<juce::var> arr;
+        arr.add(makeFxSlot("sp_tr", "transient", true, { { "attack", 0.35f }, { "sustain", -0.15f } }));
+        arr.add(makeFxSlot("sp_clip", "clipper", true, { { "drive_db", 4.0f }, { "ceiling_db", -0.8f }, { "oversample", 1.0f } }));
+        arr.add(makeFxSlot("sp_ms", "ms", true, { { "width", 1.15f }, { "xover_hz", 140.0f } }));
+        return juce::var(arr);
+    };
+
+    //--------------------------------------------------------------------------
+    // G17-CRASH-AUDIO-1: fastAnalogSynth UAF Repro (P0-AUDIO-1)
+    // Load analog:gfunk_whine_lead -> audition -> switch to GM SF2 (loadSharedSF2 /
+    // restoreTrackGmInstrument) while 2 threads hammer macro/deep-param + scope reads
+    //--------------------------------------------------------------------------
+    {
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 48000.0);
+        if (engine.getNumTracks() == 0)
+            engine.addTrack("Lead");
+
+        const juce::File sf2File = findDefaultGmSoundFont();
+        mmg::SF2Instrument sharedSf2;
+        const bool hasSf2 = sf2File.existsAsFile() && sharedSf2.load(sf2File);
+        if (hasSf2)
+            sharedSf2.prepareToPlay(48000.0, 512);
+
+        EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+        engine.triggerTrackSynthAudition(0, 60, 0.85f, false);
+        {
+            juce::AudioBuffer<float> tmp(2, 512);
+            for (int b = 0; b < 8; ++b)
+            {
+                tmp.clear();
+                juce::AudioSourceChannelInfo info(&tmp, 0, 512);
+                engine.getNextAudioBlock(info);
+            }
+        }
+        float scopeInit[256] = {};
+        EXPECT(engine.copyTrackSynthScopeSamples(0, scopeInit, 256));
+
+        std::atomic<bool> stopWorkers { false };
+        std::atomic<int> readerIterations { 0 };
+        std::thread readerThread([&]()
+        {
+            float scopeBuf[256];
+            while (!stopWorkers.load(std::memory_order_acquire))
+            {
+                const int iter = readerIterations.fetch_add(1, std::memory_order_relaxed);
+                (void)engine.getTrackSynthMacro(0, iter % mmg::ApolloAnalogSynth::kNumMacros);
+                (void)engine.setTrackSynthMacro(0, (iter + 1) % mmg::ApolloAnalogSynth::kNumMacros,
+                                                0.2f + 0.6f * static_cast<float>(iter % 10) / 10.0f);
+                engine.setTrackSynthDeepParam(0, mmg::SynthDeepParamId::FilterResonance, 0.35f);
+                (void)engine.exportTrackSynthDeepParamsJson(0);
+                (void)engine.copyTrackSynthScopeSamples(0, scopeBuf, 256);
+            }
+        });
+
+        std::thread audioThread([&]()
+        {
+            juce::AudioBuffer<float> blk(2, 512);
+            while (!stopWorkers.load(std::memory_order_acquire))
+            {
+                blk.clear();
+                juce::AudioSourceChannelInfo info(&blk, 0, 512);
+                engine.getNextAudioBlock(info);
+            }
+        });
+
+        for (int cycle = 0; cycle < 32; ++cycle)
+        {
+            if (hasSf2)
+            {
+                if ((cycle % 2) == 0)
+                {
+                    if (auto* tr = engine.getTrack(0))
+                        tr->loadSharedSF2(sharedSf2, 0, cycle % 16);
+                }
+                else
+                {
+                    engine.restoreTrackGmInstrument(0, cycle % 16, 0);
+                }
+            }
+            else
+            {
+                engine.restoreTrackGmInstrument(0, 0, 0);
+            }
+            if (cycle < 31)
+            {
+                EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+                engine.triggerTrackSynthAudition(0, 60 + (cycle % 7), 0.8f, false);
+            }
+        }
+
+        // End on GM SF2 (loadSharedSF2) to verify scope returns false & zeroes output cleanly
+        if (hasSf2)
+        {
+            if (auto* tr = engine.getTrack(0))
+                EXPECT(tr->loadSharedSF2(sharedSf2, 0, 0));
+        }
+        else
+        {
+            engine.restoreTrackGmInstrument(0, 0, 0);
+        }
+
+        stopWorkers.store(true, std::memory_order_release);
+        readerThread.join();
+        audioThread.join();
+        EXPECT(readerIterations.load() > 0);
+
+        float scopeAfter[256];
+        std::fill(std::begin(scopeAfter), std::end(scopeAfter), 99.0f);
+        EXPECT(!engine.copyTrackSynthScopeSamples(0, scopeAfter, 256));
+        bool allZeroed = true;
+        for (float v : scopeAfter)
+        {
+            if (v != 0.0f)
+            {
+                allZeroed = false;
+                break;
+            }
+        }
+        EXPECT(allZeroed);
+        engine.stopTrackSynthAudition(0);
+    }
+
+    //--------------------------------------------------------------------------
+    // G17-CRASH-AUDIO-2: Concurrent processAudioBlock + midiPitchWheel/CC
+    // while main thread adds/removes tracks across 120 iterations (P0-AUDIO-2)
+    //--------------------------------------------------------------------------
+    {
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 48000.0);
+        engine.setNativeBpm(140.0);
+
+        // Load a dense looping MIDI sequence with PitchWheel + CC1 + Notes across ch 1..6
+        // so MidiPlayer continuously dispatches midiPitchWheel / midiControlChange / notes
+        // through fastTrackSlots during processAudioBlock!
+        juce::MidiFile denseMidi;
+        denseMidi.setTicksPerQuarterNote(960);
+        for (int ch = 1; ch <= 6; ++ch)
+        {
+            juce::MidiMessageSequence seq;
+            if (ch == 1)
+                seq.addEvent(juce::MidiMessage::tempoMetaEvent(428571), 0.0);
+            for (int step = 0; step < 32; ++step)
+            {
+                const double t = static_cast<double>(step) * 120.0;
+                seq.addEvent(juce::MidiMessage::pitchWheel(ch, 8192 + ((step % 9) - 4) * 512), t);
+                seq.addEvent(juce::MidiMessage::controllerEvent(ch, 1, (step * 17) % 128), t);
+                seq.addEvent(juce::MidiMessage::noteOn(ch, 48 + ch * 3, (juce::uint8)96), t);
+                seq.addEvent(juce::MidiMessage::noteOff(ch, 48 + ch * 3), t + 90.0);
+            }
+            seq.updateMatchedPairs();
+            denseMidi.addTrack(seq);
+        }
+        engine.loadMidiData(denseMidi, false);
+        while (engine.getNumTracks() < 6)
+            engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+        engine.loadTrackInstrument(0, "analog:classic_saw_lead");
+        engine.setPreferLiveTracksMix(true);
+        engine.setLooping(true);
+        engine.play();
+        engine.triggerTrackSynthAudition(0, 60, 0.8f, false);
+
+        std::atomic<bool> stopAudio { false };
+        std::atomic<int> audioBlocks { 0 };
+        std::thread audioThread([&]()
+        {
+            juce::AudioBuffer<float> blk(2, 512);
+            while (!stopAudio.load(std::memory_order_acquire))
+            {
+                blk.clear();
+                juce::AudioSourceChannelInfo info(&blk, 0, 512);
+                engine.getNextAudioBlock(info);
+                audioBlocks.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+
+        for (int iter = 0; iter < 120; ++iter)
+        {
+            auto* added = engine.addTrack("TempTrack_" + juce::String(iter));
+            EXPECT(added != nullptr);
+            const int lastIdx = engine.getNumTracks() - 1;
+            if (lastIdx >= 1)
+            {
+                engine.setMidiTrackFXChain(lastIdx, makeVocalChainVar());
+                engine.removeTrack(lastIdx);
+            }
+            if ((iter % 15) == 0)
+                engine.collectRetiredLiveFxChains();
+        }
+
+        stopAudio.store(true, std::memory_order_release);
+        audioThread.join();
+        engine.stopTrackSynthAudition(0);
+        engine.stop();
+        engine.collectRetiredLiveFxChains();
+        EXPECT(audioBlocks.load() > 0);
+    }
+
+    //--------------------------------------------------------------------------
+    // G17-CRASH-AUDIO-4: Full User Master Glue Repro (Solo Track 0, Playing,
+    // Audition Hold, Master Glue on track_0 & master, variable WASAPI block sizes,
+    // live param sweeps, exportCurrentJson(), preset hot-swaps, retired GC)
+    //--------------------------------------------------------------------------
+    {
+        constexpr double kSr = 48000.0;
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(480, kSr);
+        engine.setNativeBpm(100.0);
+
+        // Build a looping 2-track MIDI song
+        juce::MidiFile song;
+        song.setTicksPerQuarterNote(960);
+        juce::MidiMessageSequence leadSeq;
+        leadSeq.addEvent(juce::MidiMessage::tempoMetaEvent(600000), 0.0); // 100 BPM
+        for (int bar = 0; bar < 4; ++bar)
+        {
+            const double t0 = static_cast<double>(bar) * 960.0 * 4.0;
+            leadSeq.addEvent(juce::MidiMessage::noteOn(1, 60 + (bar % 4) * 2, (juce::uint8)104), t0);
+            leadSeq.addEvent(juce::MidiMessage::noteOff(1, 60 + (bar % 4) * 2), t0 + 960.0 * 3.5);
+        }
+        leadSeq.updateMatchedPairs();
+        song.addTrack(leadSeq);
+
+        juce::MidiMessageSequence bassSeq;
+        for (int bar = 0; bar < 4; ++bar)
+        {
+            const double t0 = static_cast<double>(bar) * 960.0 * 4.0;
+            bassSeq.addEvent(juce::MidiMessage::noteOn(2, 36, (juce::uint8)110), t0);
+            bassSeq.addEvent(juce::MidiMessage::noteOff(2, 36), t0 + 960.0 * 3.5);
+        }
+        bassSeq.updateMatchedPairs();
+        song.addTrack(bassSeq);
+
+        engine.loadMidiData(song, false);
+        while (engine.getNumTracks() < 2)
+            engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+
+        EXPECT(engine.loadTrackInstrument(0, "analog:gfunk_whine_lead"));
+        EXPECT(engine.loadTrackInstrument(1, "analog:moog_sub_bass"));
+        if (auto* t0 = engine.getTrack(0))
+            t0->setSolo(true);
+
+        engine.setPreferLiveTracksMix(true);
+        engine.setLooping(true);
+        engine.play();
+        engine.triggerTrackSynthAudition(0, 60, 0.85f, true);
+
+        const juce::var mgVar = makeMasterGlueChainVar();
+        const juce::var vocalVar = makeVocalChainVar();
+        const juce::var punchVar = makeStemPunchVar();
+        EXPECT(engine.setMidiTrackFXChain(0, mgVar));
+        EXPECT(engine.setBusFXChain("master", mgVar));
+
+        std::atomic<bool> stopAudio { false };
+        std::atomic<bool> anyNonFinite { false };
+        std::atomic<float> maxAbsPeak { 0.0f };
+        std::atomic<int> blocksRendered { 0 };
+
+        std::thread audioThread([&]()
+        {
+            static constexpr int kSizes[] = { 441, 480, 512, 960, 1024 };
+            juce::AudioBuffer<float> buf(2, 1024);
+            int idx = 0;
+            while (!stopAudio.load(std::memory_order_acquire))
+            {
+                const int n = kSizes[idx % 5];
+                buf.clear(0, n);
+                juce::AudioSourceChannelInfo info(&buf, 0, n);
+                engine.getNextAudioBlock(info);
+                float localPeak = 0.0f;
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const float* p = buf.getReadPointer(ch);
+                    for (int s = 0; s < n; ++s)
+                    {
+                        if (!std::isfinite(p[s]))
+                            anyNonFinite.store(true, std::memory_order_relaxed);
+                        else
+                            localPeak = juce::jmax(localPeak, std::abs(p[s]));
+                    }
+                }
+                float prevPeak = maxAbsPeak.load(std::memory_order_relaxed);
+                while (localPeak > prevPeak
+                       && !maxAbsPeak.compare_exchange_weak(prevPeak, localPeak, std::memory_order_relaxed))
+                {
+                }
+                blocksRendered.fetch_add(1, std::memory_order_relaxed);
+                ++idx;
+            }
+        });
+
+        for (int step = 0; step < 120; ++step)
+        {
+            const float norm = static_cast<float>(step % 20) / 19.0f;
+            engine.setMidiTrackFXParameterLive(0, "mg_xover", "xover_low_hz", 80.0f + norm * 320.0f);
+            engine.setMidiTrackFXParameterLive(0, "mg_xover", "xover_high_hz", 1800.0f + norm * 4200.0f);
+            engine.setMidiTrackFXParameterLive(0, "mg_xover", "band_solo", static_cast<float>(step % 4));
+            engine.setMidiTrackFXParameterLive(0, "mg_cmp", "threshold", -28.0f + norm * 18.0f);
+            engine.setMidiTrackFXParameterLive(0, "mg_cmp", "ratio", 1.5f + norm * 6.5f);
+            engine.setMidiTrackFXParameterLive(0, "mg_clip", "oversample", static_cast<float>(step % 2));
+            engine.setMidiTrackFXParameterLive(0, "mg_clip", "delta", static_cast<float>((step / 2) % 2));
+            engine.setMidiTrackFXParameterLive(0, "mg_clip", "ceiling_db", -3.0f + norm * 2.5f);
+            engine.setMidiTrackFXParameterLive(0, "mg_lim", "gain", norm * 4.0f);
+            engine.setMidiTrackFXParameterLive(0, "mg_lim", "routing", static_cast<float>(step % 3));
+
+            engine.setBusFXParameterLive("master", "mg_xover", "band_solo", static_cast<float>((step + 1) % 4));
+            engine.setBusFXParameterLive("master", "mg_clip", "oversample", static_cast<float>((step + 1) % 2));
+            engine.setBusFXParameterLive("master", "mg_clip", "delta", 0.0f);
+            engine.setBusFXParameterLive("master", "mg_lim", "ceiling", -1.0f);
+
+            if ((step % 5) == 0)
+            {
+                const juce::String trackJson = engine.getMidiTrackFXChainJson(0);
+                const juce::String masterJson = engine.getBusFXChainJson("master");
+                EXPECT(trackJson.isNotEmpty());
+                EXPECT(masterJson.isNotEmpty());
+            }
+
+            if ((step % 10) == 9)
+            {
+                EXPECT(engine.setMidiTrackFXChain(0, vocalVar));
+                EXPECT(engine.setBusFXChain("master", punchVar));
+                EXPECT(engine.setMidiTrackFXChain(0, punchVar));
+                EXPECT(engine.setBusFXChain("master", mgVar));
+                EXPECT(engine.setMidiTrackFXChain(0, mgVar));
+                engine.collectRetiredLiveFxChains();
+            }
+        }
+
+        stopAudio.store(true, std::memory_order_release);
+        audioThread.join();
+        engine.stopTrackSynthAudition(0);
+        engine.stop();
+        engine.collectRetiredLiveFxChains();
+
+        EXPECT(blocksRendered.load() > 0);
+        EXPECT(!anyNonFinite.load());
+        EXPECT(maxAbsPeak.load() <= 1.0f);
+        EXPECT(engine.getRetiredLiveFxChainCount() == 0);
+    }
+
+    //--------------------------------------------------------------------------
+    // G17-CRASH-AUDIO-6: VisualizationListener Register/Unregister + Free
+    // 250x Under Active processAudioBlock (P1-AUDIO-1)
+    //--------------------------------------------------------------------------
+    {
+        struct HeapVizListener : public mmg::AudioEngine::VisualizationListener
+        {
+            enum : uint32_t
+            {
+                kAliveMagic = 0xA11CE777u,
+                kDeadMagic  = 0xDEADBEEFu
+            };
+            std::atomic<uint32_t> magic { kAliveMagic };
+            std::atomic<int>* corruptCounter = nullptr;
+            std::atomic<int>* callCounter = nullptr;
+
+            ~HeapVizListener() override
+            {
+                magic.store(kDeadMagic, std::memory_order_release);
+            }
+
+            void audioSamplesReady(const float* left, const float* right, int numSamples) override
+            {
+                if (magic.load(std::memory_order_acquire) != kAliveMagic)
+                {
+                    if (corruptCounter != nullptr)
+                        corruptCounter->fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                if (left != nullptr && right != nullptr && numSamples > 0 && callCounter != nullptr)
+                    callCounter->fetch_add(1, std::memory_order_relaxed);
+            }
+        };
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 48000.0);
+        if (engine.getNumTracks() == 0)
+            engine.addTrack("Lead");
+        engine.loadTrackInstrument(0, "analog:classic_saw_lead");
+        engine.triggerTrackSynthAudition(0, 60, 0.8f, false);
+
+        std::atomic<bool> stopAudio { false };
+        std::atomic<int> corruptReads { 0 };
+        std::atomic<int> vizCallbacks { 0 };
+
+        std::thread audioThread([&]()
+        {
+            juce::AudioBuffer<float> blk(2, 512);
+            while (!stopAudio.load(std::memory_order_acquire))
+            {
+                blk.clear();
+                juce::AudioSourceChannelInfo info(&blk, 0, 512);
+                engine.getNextAudioBlock(info);
+            }
+        });
+
+        for (int i = 0; i < 250; ++i)
+        {
+            auto listener = std::make_unique<HeapVizListener>();
+            listener->corruptCounter = &corruptReads;
+            listener->callCounter = &vizCallbacks;
+            engine.addVisualizationListener(listener.get());
+            std::this_thread::yield();
+            engine.removeVisualizationListener(listener.get());
+            listener.reset();
+        }
+
+        stopAudio.store(true, std::memory_order_release);
+        audioThread.join();
+        engine.stopTrackSynthAudition(0);
+
+        EXPECT(corruptReads.load() == 0);
+        EXPECT(vizCallbacks.load() >= 0);
+    }
+
+    std::cout << "[PASS] Slice 17A Audio-Thread Crash-Repro Gates (G17-CRASH-AUDIO-1, 2, 4, 6) passed!" << std::endl;
+}
+
+//==============================================================================
+// [TEST 30] Slice 17C Strict Drums+Bass Conditioning Bed Gate (G17-ROLE-4)
+//==============================================================================
+void testSlice17cStrictDrumsBassConditioningBedGate()
+{
+    std::cout << "[TEST 30] Slice 17C Strict Drums+Bass Conditioning Bed Gate (G17-ROLE-4)..." << std::endl;
+
+    // 1. Exhaustive pure rhythm-section classifier truth table
+    {
+        // Pure rhythm section -> TRUE
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Drums", "midi:drums") == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("West Coast Bounce Kit", "studio:gm_808_drum_kit") == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Percussion", "") == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Track 10", "", 9) == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Drum Kit", "") == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("808 Sub", "studio:808_sub_glide") == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Synth Bass", "analog:moog_sub_bass") == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Bass", "") == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Sub Bass", "gm_program:38") == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Bass Guitar", "") == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("MPC Pads", "mpc_pads") == true);
+
+        // Harmonic / melodic / vocal / stem tracks -> FALSE (must NEVER bleed into strict bed)
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Rhodes (Keys)", "studio:rhodes_mk1") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Electric Piano", "gm_program:4") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Keys", "") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Piano", "gm_program:0") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Organ", "gm_program:16") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Clav", "studio:funk_clav") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Warm Pad", "gm_program:89") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Neural Brass", "") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Brass Stabs", "gm_program:61") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Warm String Ensemble", "gm_program:48") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Electric Guitar", "studio:acoustic_guitar") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Whine Lead", "analog:classic_saw_lead") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Synth", "") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Synth Lead", "") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Moog Lead", "") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Choir", "studio:vocal_choir_pad") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Lead Vocal", "") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Audio Stem", "") == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Contrabass", "gm_program:43") == false);
+    }
+
+    ScopedTempDir tmp("apollo_s17c_strict_bed");
+    constexpr double sr = 44100.0;
+    constexpr double bpm = 120.0;
+    constexpr int tpq = 480;
+
+    auto addSustainedChannel = [&](juce::MidiFile& midi, int ch1Based, int midiNote, int vel)
+    {
+        juce::MidiMessageSequence seq;
+        seq.addEvent(juce::MidiMessage::noteOn(ch1Based, midiNote, static_cast<juce::uint8>(vel)), 0.5 * tpq);
+        seq.addEvent(juce::MidiMessage::noteOff(ch1Based, midiNote), 3.75 * tpq);
+        seq.addEvent(juce::MidiMessage::noteOn(ch1Based, midiNote, static_cast<juce::uint8>(vel)), 4.5 * tpq);
+        seq.addEvent(juce::MidiMessage::noteOff(ch1Based, midiNote), 7.75 * tpq);
+        seq.addEvent(juce::MidiMessage::endOfTrack(), 8.0 * tpq);
+        seq.updateMatchedPairs();
+        midi.addTrack(seq);
+    };
+
+    // 2. 4-track distinct-band Goertzel spectral proof: Drums + Bass preserved, Rhodes/Keys + Whine Lead dropped >= 25 dB
+    double keysDropDb = 0.0;
+    double leadDropDb = 0.0;
+    double bassDeltaDb = 0.0;
+    double drumDeltaDb = 0.0;
+    {
+        juce::MidiFile midi;
+        midi.setTicksPerQuarterNote(tpq);
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+        tempoSeq.updateMatchedPairs();
+        midi.addTrack(tempoSeq);
+
+        addSustainedChannel(midi, 1, 35, 92);  // Bass: B1 = 61.735 Hz
+        addSustainedChannel(midi, 2, 72, 92);  // Rhodes (Keys): C5 = 523.251 Hz
+        addSustainedChannel(midi, 3, 99, 100); // Whine Lead: D#7 = 2489.016 Hz
+
+        juce::MidiMessageSequence drumSeq;
+        for (int bar = 0; bar < 2; ++bar)
+        {
+            const double hitTick = static_cast<double>(bar * 4) * tpq;
+            drumSeq.addEvent(juce::MidiMessage::noteOn(10, 36, static_cast<juce::uint8>(105)), hitTick);
+            drumSeq.addEvent(juce::MidiMessage::noteOff(10, 36), hitTick + 0.25 * tpq);
+            drumSeq.addEvent(juce::MidiMessage::noteOn(10, 42, static_cast<juce::uint8>(85)), hitTick);
+            drumSeq.addEvent(juce::MidiMessage::noteOff(10, 42), hitTick + 0.125 * tpq);
+        }
+        drumSeq.addEvent(juce::MidiMessage::endOfTrack(), 8.0 * tpq);
+        drumSeq.updateMatchedPairs();
+        midi.addTrack(drumSeq);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, sr);
+        engine.resetAllTracksToCleanState();
+        engine.getAudioTrackEngine().clearAllTracks();
+        engine.setNativeBpm(bpm);
+        engine.setPlaybackBpm(bpm);
+        engine.setPreferLiveTracksMix(true);
+        engine.loadMidiData(midi, false);
+
+        while (engine.getNumTracks() <= 9)
+            engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+
+        auto setupSineTrack = [&](int idx, const char* name, float vol)
+        {
+            engine.loadTrackInstrument(idx, "");
+            engine.setTrackDefaultSynthWaveform(idx, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+            engine.setTrackDefaultSynthParam(idx, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.005f);
+            engine.setTrackDefaultSynthParam(idx, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+            engine.setTrackDefaultSynthParam(idx, mmg::AudioEngine::DefaultSynthParam::ReleaseSeconds, 0.02f);
+            if (auto* tr = engine.getTrack(idx))
+            {
+                tr->setName(name);
+                tr->setVolume(vol);
+                tr->setPan(0.0f);
+                tr->setMute(false);
+                tr->setSolo(false);
+            }
+        };
+
+        setupSineTrack(0, "Synth Bass", 0.22f);
+        setupSineTrack(1, "Rhodes (Keys)", 0.22f);
+        setupSineTrack(2, "Whine Lead", 0.24f);
+        EXPECT(engine.loadTrackInstrument(9, "studio:gm_808_drum_kit", "West Coast Bounce Kit"));
+        if (auto* dr = engine.getTrack(9))
+        {
+            dr->setName("West Coast Bounce Kit");
+            dr->setVolume(0.30f);
+            dr->setPan(0.0f);
+            dr->setMute(false);
+            dr->setSolo(false);
+        }
+
+        const juce::File fullRefWav = tmp.dir.getChildFile("g17_4_ref.wav");
+        const juce::File brassRhythmWav = tmp.dir.getChildFile("g17_4_brass_rhythm.wav");
+        const juce::File strictBedWav = tmp.dir.getChildFile("g17_4_strict_drums_bass.wav");
+
+        mmg::AudioEngine::ConditioningBedResult refRes, brassRes, strictRes;
+        EXPECT(engine.renderConditioningBedWav(fullRefWav, 1, 2, {}, &refRes, sr, 16, bpm, false));
+        EXPECT(engine.renderConditioningBedWav(brassRhythmWav, 1, 2, "brass", &brassRes, sr, 16, bpm, false));
+        EXPECT(engine.renderConditioningBedWav(strictBedWav, 1, 2, {}, &strictRes, sr, 16, bpm, true));
+
+        EXPECT(brassRes.ok);
+        EXPECT(brassRes.fellBackToFullMix);
+        EXPECT(strictRes.ok);
+        EXPECT(!strictRes.fellBackToFullMix);
+        EXPECT(strictRes.matchedMidiTrackCount == 2);
+        EXPECT(strictRes.mutedTrackNames.contains("Rhodes (Keys)"));
+        EXPECT(strictRes.mutedTrackNames.contains("Whine Lead"));
+
+        // Live mute/solo state strictly unchanged after strict render
+        for (int i : { 0, 1, 2, 9 })
+        {
+            if (auto* tr = engine.getTrack(i))
+            {
+                EXPECT(!tr->isMuted());
+                EXPECT(!tr->isSoloed());
+            }
+        }
+
+        juce::AudioBuffer<float> refBuf, brassBuf, strictBuf;
+        double refSr = 0.0, brassSr = 0.0, strictSr = 0.0;
+        EXPECT(readWavFile(fullRefWav, refBuf, refSr));
+        EXPECT(readWavFile(brassRhythmWav, brassBuf, brassSr));
+        EXPECT(readWavFile(strictBedWav, strictBuf, strictSr));
+
+        const int tonalStart = static_cast<int>(0.60 * sr);
+        const int tonalLen   = static_cast<int>(1.10 * sr);
+        const double refBassDb    = measureGoertzelDb(refBuf, sr, 61.735, tonalStart, tonalLen);
+        const double strictBassDb = measureGoertzelDb(strictBuf, sr, 61.735, tonalStart, tonalLen);
+        const double refKeysDb    = measureGoertzelDb(refBuf, sr, 523.251, tonalStart, tonalLen);
+        const double brassKeysDb  = measureGoertzelDb(brassBuf, sr, 523.251, tonalStart, tonalLen);
+        const double strictKeysDb = measureGoertzelDb(strictBuf, sr, 523.251, tonalStart, tonalLen);
+        const double refLeadDb    = measureGoertzelDb(refBuf, sr, 2489.016, tonalStart, tonalLen);
+        const double strictLeadDb = measureGoertzelDb(strictBuf, sr, 2489.016, tonalStart, tonalLen);
+
+        keysDropDb  = refKeysDb - strictKeysDb;
+        leadDropDb  = refLeadDb - strictLeadDb;
+        bassDeltaDb = std::abs(strictBassDb - refBassDb);
+
+        const int drumLen = static_cast<int>(0.20 * sr);
+        const double refDrumRms    = PerceptualProbe::measureRms(refBuf, 0, drumLen);
+        const double strictDrumRms = PerceptualProbe::measureRms(strictBuf, 0, drumLen);
+        drumDeltaDb = std::abs(20.0 * std::log10(juce::jmax(strictDrumRms, 1e-9) / juce::jmax(refDrumRms, 1e-9)));
+
+        EXPECT(refKeysDb > -35.0);
+        EXPECT(brassKeysDb > -35.0);
+        EXPECT(keysDropDb >= 25.0);
+        EXPECT((brassKeysDb - strictKeysDb) >= 25.0);
+        EXPECT(leadDropDb >= 25.0);
+        EXPECT(bassDeltaDb <= 0.5);
+        EXPECT(strictDrumRms > 0.01);
+        EXPECT(drumDeltaDb <= 0.5);
+    }
+
+    // 3. Rhodes-only project: strictDrumsBassOnly=true mutes Rhodes completely (near-zero RMS) while preserving live state
+    {
+        juce::MidiFile midi;
+        midi.setTicksPerQuarterNote(tpq);
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+        tempoSeq.updateMatchedPairs();
+        midi.addTrack(tempoSeq);
+        addSustainedChannel(midi, 1, 72, 96); // Rhodes only
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, sr);
+        engine.resetAllTracksToCleanState();
+        engine.getAudioTrackEngine().clearAllTracks();
+        engine.setNativeBpm(bpm);
+        engine.setPlaybackBpm(bpm);
+        engine.setPreferLiveTracksMix(true);
+        engine.loadMidiData(midi, false);
+        engine.loadTrackInstrument(0, "");
+        engine.setTrackDefaultSynthWaveform(0, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+        engine.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.005f);
+        engine.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+        if (auto* tr = engine.getTrack(0))
+        {
+            tr->setName("Rhodes (Keys)");
+            tr->setVolume(0.25f);
+            tr->setMute(false);
+            tr->setSolo(false);
+        }
+
+        const juce::File rhodesNonStrictWav = tmp.dir.getChildFile("g17_4_rhodes_nonstrict.wav");
+        const juce::File rhodesStrictWav    = tmp.dir.getChildFile("g17_4_rhodes_strict.wav");
+        mmg::AudioEngine::ConditioningBedResult nonStrictRes, strictRes;
+
+        EXPECT(engine.renderConditioningBedWav(rhodesNonStrictWav, 1, 2, {}, &nonStrictRes, sr, 16, bpm, false));
+        EXPECT(engine.renderConditioningBedWav(rhodesStrictWav, 1, 2, {}, &strictRes, sr, 16, bpm, true));
+
+        EXPECT(nonStrictRes.rmsLinear > 0.01f);
+        EXPECT(strictRes.ok);
+        EXPECT(strictRes.matchedMidiTrackCount == 1);
+        EXPECT(strictRes.mutedTrackNames.contains("Rhodes (Keys)"));
+        EXPECT(strictRes.rmsLinear < 1e-4f);
+        EXPECT(strictRes.peakLinear < 1e-3f);
+
+        juce::AudioBuffer<float> strictOnlyBuf;
+        double strictOnlySr = 0.0;
+        EXPECT(readWavFile(rhodesStrictWav, strictOnlyBuf, strictOnlySr));
+        const double strictOnlyRms = PerceptualProbe::measureRms(strictOnlyBuf, 0, strictOnlyBuf.getNumSamples());
+        EXPECT(strictOnlyRms < 1e-4);
+
+        // Live Rhodes track remains unmuted after render
+        if (auto* tr = engine.getTrack(0))
+            EXPECT(!tr->isMuted());
+    }
+
+    std::cout << "[PASS] Slice 17C Strict Drums+Bass Bed Gate (G17-ROLE-4) passed! "
+              << "keysDrop=" << keysDropDb << " dB, leadDrop=" << leadDropDb
+              << " dB, bassDelta=" << bassDeltaDb << " dB, drumDelta=" << drumDeltaDb << " dB" << std::endl;
+}
 } // namespace
 
 int main()
@@ -5769,9 +6501,15 @@ int main()
     // [TEST 28] Slice 16.2 Standalone Synth Audition (4 Engines + Master WAV Overlay)
     testSlice162SynthAuditionAndMasterWavOverlayGate();
 
+    // [TEST 29] Slice 17A Audio-Thread Crash-Repro Stress Gates (G17-CRASH-AUDIO-1, 2, 4, 6)
+    testSlice17aAudioThreadAndMasterGlueCrashHardeningGates();
+
+    // [TEST 30] Slice 17C Strict Drums+Bass Conditioning Bed Gate (G17-ROLE-4)
+    testSlice17cStrictDrumsBassConditioningBedGate();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 28 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 30 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C Gates) passed!" << std::endl;
         return 0;
     }
 

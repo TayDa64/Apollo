@@ -28,6 +28,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace mmg
 {
@@ -181,54 +182,102 @@ public:
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override
     {
-        currentSampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
+        currentSampleRate = (std::isfinite(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 44100.0;
+        preparedBlockSize = juce::jmax(64, samplesPerBlock > 0 ? samplesPerBlock : 512);
         juce::dsp::ProcessSpec spec;
         spec.sampleRate = currentSampleRate;
-        spec.maximumBlockSize = static_cast<juce::uint32>(juce::jmax(1, samplesPerBlock));
+        spec.maximumBlockSize = static_cast<juce::uint32>(preparedBlockSize);
         spec.numChannels = 2;
         filter.prepare(spec);
-        dryScratch.setSize(2, juce::jmax(512, samplesPerBlock), false, true, false);
+        dryScratch.setSize(2, preparedBlockSize, false, true, false);
         updateFilter();
         dirty.store(false, std::memory_order_release);
+        prepared = true;
     }
 
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
     {
+        if (!prepared)
+            return;
+
         const float curMix = mix.load(std::memory_order_relaxed);
         if (curMix <= 0.001f)
             return;
-        const int numSamples = buffer.getNumSamples();
+        const int totalSamples = buffer.getNumSamples();
         const int numCh = juce::jmin(2, buffer.getNumChannels());
-        if (numSamples <= 0 || numCh <= 0)
+        if (totalSamples <= 0 || numCh <= 0)
             return;
 
         if (dirty.exchange(false, std::memory_order_acq_rel))
             updateFilter();
 
-        if (curMix < 0.999f && dryScratch.getNumSamples() >= numSamples)
-        {
-            for (int ch = 0; ch < numCh; ++ch)
-                dryScratch.copyFrom(ch, 0, buffer, ch, 0, numSamples);
-        }
+        const int maxChunk = juce::jmax(1, juce::jmin(preparedBlockSize,
+                                                      dryScratch.getNumSamples() > 0 ? dryScratch.getNumSamples() : preparedBlockSize));
+        const bool blendDry = (curMix < 0.999f)
+                              && (dryScratch.getNumChannels() >= numCh)
+                              && (dryScratch.getNumSamples() >= maxChunk);
 
-        juce::dsp::AudioBlock<float> block(buffer);
-        juce::dsp::ProcessContextReplacing<float> context(block);
-        filter.process(context);
-
-        if (curMix < 0.999f && dryScratch.getNumSamples() >= numSamples)
+        for (int offset = 0; offset < totalSamples; offset += maxChunk)
         {
-            const float dry = 1.0f - curMix;
+            const int chunkLen = juce::jmin(maxChunk, totalSamples - offset);
+
             for (int ch = 0; ch < numCh; ++ch)
             {
-                float* dst = buffer.getWritePointer(ch);
-                const float* dryPtr = dryScratch.getReadPointer(ch);
-                for (int i = 0; i < numSamples; ++i)
-                    dst[i] = dryPtr[i] * dry + dst[i] * curMix;
+                float* data = buffer.getWritePointer(ch, offset);
+                for (int i = 0; i < chunkLen; ++i)
+                {
+                    if (!std::isfinite(data[i]))
+                        data[i] = 0.0f;
+                }
+            }
+
+            if (blendDry)
+            {
+                for (int ch = 0; ch < numCh; ++ch)
+                    dryScratch.copyFrom(ch, 0, buffer, ch, offset, chunkLen);
+            }
+
+            auto block = juce::dsp::AudioBlock<float>(buffer)
+                .getSubsetChannelBlock(0, static_cast<size_t>(numCh))
+                .getSubBlock(static_cast<size_t>(offset), static_cast<size_t>(chunkLen));
+            juce::dsp::ProcessContextReplacing<float> context(block);
+            filter.process(context);
+
+            bool hadNonFinite = false;
+            for (int ch = 0; ch < numCh; ++ch)
+            {
+                float* dst = buffer.getWritePointer(ch, offset);
+                for (int i = 0; i < chunkLen; ++i)
+                {
+                    if (!std::isfinite(dst[i]))
+                    {
+                        dst[i] = 0.0f;
+                        hadNonFinite = true;
+                    }
+                }
+            }
+            if (hadNonFinite)
+                filter.reset();
+
+            if (blendDry)
+            {
+                const float dry = 1.0f - curMix;
+                for (int ch = 0; ch < numCh; ++ch)
+                {
+                    float* dst = buffer.getWritePointer(ch, offset);
+                    const float* dryPtr = dryScratch.getReadPointer(ch);
+                    for (int i = 0; i < chunkLen; ++i)
+                        dst[i] = dryPtr[i] * dry + dst[i] * curMix;
+                }
             }
         }
     }
 
-    void reset() override { filter.reset(); }
+    void reset() override
+    {
+        if (prepared)
+            filter.reset();
+    }
 
     void setCutoffNormalizedOrHz(float val) noexcept
     {
@@ -276,7 +325,7 @@ public:
 private:
     void updateFilter() noexcept
     {
-        const float nyquistGuard = static_cast<float>(currentSampleRate * 0.45);
+        const float nyquistGuard = juce::jmax(40.0f, static_cast<float>(currentSampleRate * 0.45));
         filter.setCutoffFrequency(juce::jlimit(40.0f, nyquistGuard, cutoffHz.load(std::memory_order_relaxed)));
         filter.setResonance(0.707f + resonance.load(std::memory_order_relaxed) * 6.0f);
     }
@@ -284,6 +333,8 @@ private:
     juce::dsp::StateVariableTPTFilter<float> filter;
     juce::AudioBuffer<float> dryScratch;
     double currentSampleRate = 44100.0;
+    int preparedBlockSize = 512;
+    bool prepared = false;
     std::atomic<float> cutoffHz { 8000.0f };
     std::atomic<float> cutoffRawParam { 0.7f };
     std::atomic<bool> cutoffIsHz { false };
@@ -310,27 +361,121 @@ public:
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override
     {
+        const double safeSr = (std::isfinite(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 44100.0;
+        preparedBlockSize = juce::jmax(64, samplesPerBlock > 0 ? samplesPerBlock : 512);
         juce::dsp::ProcessSpec spec;
-        spec.sampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
-        spec.maximumBlockSize = static_cast<juce::uint32>(juce::jmax(1, samplesPerBlock));
+        spec.sampleRate = safeSr;
+        spec.maximumBlockSize = static_cast<juce::uint32>(preparedBlockSize);
         spec.numChannels = 2;
         chorus.prepare(spec);
+        stereoScratch.setSize(2, preparedBlockSize, false, true, false);
         updateParams();
         dirty.store(false, std::memory_order_release);
+        prepared = true;
     }
 
     void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
     {
-        if (mix.load(std::memory_order_relaxed) <= 0.001f)
+        if (!prepared || mix.load(std::memory_order_relaxed) <= 0.001f)
             return;
+
+        const int totalSamples = buffer.getNumSamples();
+        const int numCh = juce::jmin(2, buffer.getNumChannels());
+        if (totalSamples <= 0 || numCh <= 0)
+            return;
+
         if (dirty.exchange(false, std::memory_order_acq_rel))
             updateParams();
-        juce::dsp::AudioBlock<float> block(buffer);
-        juce::dsp::ProcessContextReplacing<float> context(block);
-        chorus.process(context);
+
+        const int maxChunk = juce::jmax(1, preparedBlockSize);
+
+        if (numCh == 1)
+        {
+            if (stereoScratch.getNumChannels() < 2 || stereoScratch.getNumSamples() <= 0)
+                return;
+            const int monoChunk = juce::jmin(maxChunk, stereoScratch.getNumSamples());
+
+            for (int offset = 0; offset < totalSamples; offset += monoChunk)
+            {
+                const int chunkLen = juce::jmin(monoChunk, totalSamples - offset);
+                const float* src = buffer.getReadPointer(0, offset);
+                float* dstL = stereoScratch.getWritePointer(0);
+                float* dstR = stereoScratch.getWritePointer(1);
+                for (int i = 0; i < chunkLen; ++i)
+                {
+                    const float s = std::isfinite(src[i]) ? src[i] : 0.0f;
+                    dstL[i] = s;
+                    dstR[i] = s;
+                }
+
+                auto subBlock = juce::dsp::AudioBlock<float>(stereoScratch)
+                    .getSubBlock(0, static_cast<size_t>(chunkLen));
+                juce::dsp::ProcessContextReplacing<float> context(subBlock);
+                chorus.process(context);
+
+                float* outPtr = buffer.getWritePointer(0, offset);
+                const float* wetPtr = stereoScratch.getReadPointer(0);
+                bool hadNonFinite = false;
+                for (int i = 0; i < chunkLen; ++i)
+                {
+                    if (std::isfinite(wetPtr[i]))
+                    {
+                        outPtr[i] = wetPtr[i];
+                    }
+                    else
+                    {
+                        outPtr[i] = 0.0f;
+                        hadNonFinite = true;
+                    }
+                }
+                if (hadNonFinite)
+                    chorus.reset();
+            }
+            return;
+        }
+
+        for (int offset = 0; offset < totalSamples; offset += maxChunk)
+        {
+            const int chunkLen = juce::jmin(maxChunk, totalSamples - offset);
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                float* data = buffer.getWritePointer(ch, offset);
+                for (int i = 0; i < chunkLen; ++i)
+                {
+                    if (!std::isfinite(data[i]))
+                        data[i] = 0.0f;
+                }
+            }
+
+            auto block = juce::dsp::AudioBlock<float>(buffer)
+                .getSubsetChannelBlock(0, 2)
+                .getSubBlock(static_cast<size_t>(offset), static_cast<size_t>(chunkLen));
+            juce::dsp::ProcessContextReplacing<float> context(block);
+            chorus.process(context);
+
+            bool hadNonFinite = false;
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                float* data = buffer.getWritePointer(ch, offset);
+                for (int i = 0; i < chunkLen; ++i)
+                {
+                    if (!std::isfinite(data[i]))
+                    {
+                        data[i] = 0.0f;
+                        hadNonFinite = true;
+                    }
+                }
+            }
+            if (hadNonFinite)
+                chorus.reset();
+        }
     }
 
-    void reset() override { chorus.reset(); }
+    void reset() override
+    {
+        if (prepared)
+            chorus.reset();
+    }
 
     void setRate(float hz) noexcept
     {
@@ -376,6 +521,9 @@ private:
     }
 
     juce::dsp::Chorus<float> chorus;
+    juce::AudioBuffer<float> stereoScratch;
+    int preparedBlockSize = 512;
+    bool prepared = false;
     std::atomic<float> rateHz { 1.2f };
     std::atomic<float> depth { 0.45f };
     std::atomic<float> mix { 0.35f };
@@ -933,6 +1081,17 @@ void AudioTrackEngine::TrackFxChain::process(juce::AudioBuffer<float>& buffer, j
                     }
                 }
             }
+        }
+    }
+
+    // Final audio-thread NaN/Inf sanitization firewall
+    for (int ch = 0; ch < numCh; ++ch)
+    {
+        float* dst = buffer.getWritePointer(ch);
+        for (int i = 0; i < numSamples; ++i)
+        {
+            if (!std::isfinite(dst[i]))
+                dst[i] = 0.0f;
         }
     }
 }
@@ -3097,7 +3256,12 @@ bool AudioTrackEngine::renderClipToBuffer(const ClipEntry& entry,
     const bool useLoop = clip.loopEnabled;
     const bool useReverse = clip.reverse;
 
-    // Precompute Looplet region & 5 ms raised-cosine overlap-add crossfade parameters
+    const float* srcL = asset.buffer->getReadPointer(0);
+    const float* srcR = (asset.buffer->getNumChannels() > 1) ? asset.buffer->getReadPointer(1) : srcL;
+    float* dstL = destBuffer.getWritePointer(0);
+    float* dstR = (destBuffer.getNumChannels() > 1) ? destBuffer.getWritePointer(1) : nullptr;
+
+    // Precompute Looplet region with zero-crossing snap (+/-256 samples) & 6 ms equal-power raised-cosine crossfade
     double loopStartSec = srcOffsetSec;
     double loopEndSec = srcOffsetSec + maxAvailableSec;
     double loopLenSec = maxAvailableSec;
@@ -3108,17 +3272,118 @@ bool AudioTrackEngine::renderClipToBuffer(const ClipEntry& entry,
         float sFrac = clip.loopStartFrac;
         float eFrac = clip.loopEndFrac;
         sanitizeLoopletFracs(sFrac, eFrac);
-        loopStartSec = srcOffsetSec + static_cast<double>(sFrac) * maxAvailableSec;
-        loopEndSec = srcOffsetSec + static_cast<double>(eFrac) * maxAvailableSec;
+
+        const int64_t clipSrcStart = juce::jlimit<int64_t>(
+            0, juce::jmax<int64_t>(0, static_cast<int64_t>(asset.numSamples) - 1),
+            static_cast<int64_t>(std::llround(srcOffsetSec * asset.sampleRate)));
+        const int64_t clipSrcEnd = static_cast<int64_t>(asset.numSamples);
+        const int64_t maxAvailSamples = juce::jmax<int64_t>(0, clipSrcEnd - clipSrcStart);
+
+        int64_t loopStartSample = clipSrcStart + static_cast<int64_t>(
+            std::llround(static_cast<double>(sFrac) * static_cast<double>(maxAvailSamples)));
+        int64_t loopEndSample = clipSrcStart + static_cast<int64_t>(
+            std::llround(static_cast<double>(eFrac) * static_cast<double>(maxAvailSamples)));
+        loopStartSample = juce::jlimit<int64_t>(clipSrcStart, juce::jmax(clipSrcStart, clipSrcEnd - 1), loopStartSample);
+        loopEndSample = juce::jlimit<int64_t>(juce::jmin(clipSrcEnd, loopStartSample + 1), clipSrcEnd, loopEndSample);
+
+        auto snapBoundary = [&](int64_t targetSample, int64_t minSample, int64_t maxSample) noexcept -> int64_t
+        {
+            if (srcL == nullptr || asset.numSamples <= 1 || minSample >= maxSample)
+                return juce::jlimit(minSample, maxSample, targetSample);
+
+            const int64_t loBound = juce::jmax<int64_t>(0, minSample);
+            const int64_t hiBound = juce::jmin<int64_t>(static_cast<int64_t>(asset.numSamples) - 1, maxSample);
+            if (loBound >= hiBound)
+                return loBound;
+
+            const int64_t center = juce::jlimit(loBound, hiBound, targetSample);
+            constexpr int64_t kRadius = 256;
+            const int64_t lo = juce::jmax(loBound, center - kRadius);
+            const int64_t hi = juce::jmin(hiBound, center + kRadius);
+
+            auto monoAt = [srcL, srcR](int64_t idx) noexcept -> float
+            {
+                const int sIdx = static_cast<int>(idx);
+                return (srcR != srcL) ? 0.5f * (srcL[sIdx] + srcR[sIdx]) : srcL[sIdx];
+            };
+
+            int64_t bestIdx = -1;
+            int64_t bestDist = std::numeric_limits<int64_t>::max();
+            float bestMag = std::numeric_limits<float>::max();
+
+            for (int64_t sIdx = juce::jmax(loBound + 1, lo); sIdx <= hi; ++sIdx)
+            {
+                const float prev = monoAt(sIdx - 1);
+                const float curr = monoAt(sIdx);
+                const bool crosses = (prev < 0.0f && curr >= 0.0f)
+                                  || (prev > 0.0f && curr <= 0.0f)
+                                  || (prev == 0.0f && curr != 0.0f)
+                                  || (curr == 0.0f && prev != 0.0f);
+                if (!crosses)
+                    continue;
+
+                const int64_t candidate = (std::abs(prev) < std::abs(curr) && (sIdx - 1) >= lo) ? (sIdx - 1) : sIdx;
+                const int64_t dist = std::abs(candidate - center);
+                const float mag = std::abs(monoAt(candidate));
+                if (dist < bestDist || (dist == bestDist && mag < bestMag))
+                {
+                    bestDist = dist;
+                    bestMag = mag;
+                    bestIdx = candidate;
+                }
+            }
+
+            if (bestIdx >= 0)
+                return bestIdx;
+
+            int64_t minMagIdx = center;
+            float minMag = std::abs(monoAt(center));
+            bool anyNonZero = (minMag > 0.0f);
+            for (int64_t sIdx = lo; sIdx <= hi; ++sIdx)
+            {
+                const float m = std::abs(monoAt(sIdx));
+                if (m > 0.0f)
+                    anyNonZero = true;
+                if (m < minMag || (m == minMag && std::abs(sIdx - center) < std::abs(minMagIdx - center)))
+                {
+                    minMag = m;
+                    minMagIdx = sIdx;
+                }
+            }
+            return anyNonZero ? minMagIdx : center;
+        };
+
+        constexpr int64_t kMinLoopSamples = 64;
+        if (maxAvailSamples >= kMinLoopSamples)
+        {
+            if (loopEndSample - loopStartSample < kMinLoopSamples)
+            {
+                loopEndSample = juce::jmin(clipSrcEnd, loopStartSample + kMinLoopSamples);
+                if (loopEndSample - loopStartSample < kMinLoopSamples)
+                    loopStartSample = juce::jmax(clipSrcStart, loopEndSample - kMinLoopSamples);
+            }
+
+            const int64_t snappedStart = snapBoundary(
+                loopStartSample,
+                clipSrcStart,
+                juce::jmax(clipSrcStart, loopEndSample - kMinLoopSamples));
+            const int64_t endSearchMin = juce::jmin(clipSrcEnd - 1, snappedStart + kMinLoopSamples);
+            const int64_t endTarget = juce::jmin(clipSrcEnd - 1, loopEndSample);
+            const int64_t snappedEnd = snapBoundary(
+                endTarget,
+                endSearchMin,
+                juce::jmax(endSearchMin, clipSrcEnd - 1));
+
+            loopStartSample = juce::jlimit(clipSrcStart, juce::jmax(clipSrcStart, clipSrcEnd - kMinLoopSamples), snappedStart);
+            loopEndSample = juce::jlimit(juce::jmin(clipSrcEnd, loopStartSample + kMinLoopSamples), clipSrcEnd, snappedEnd);
+        }
+
+        loopStartSec = static_cast<double>(loopStartSample) / asset.sampleRate;
+        loopEndSec = static_cast<double>(loopEndSample) / asset.sampleRate;
         loopLenSec = juce::jmax(1.0 / asset.sampleRate, loopEndSec - loopStartSec);
-        xfadeSec = juce::jmin(0.005, loopLenSec * 0.25);
+        xfadeSec = juce::jmin(0.006, loopLenSec * 0.25);
         periodSec = juce::jmax(1.0 / asset.sampleRate, loopLenSec - xfadeSec);
     }
-
-    const float* srcL = asset.buffer->getReadPointer(0);
-    const float* srcR = (asset.buffer->getNumChannels() > 1) ? asset.buffer->getReadPointer(1) : srcL;
-    float* dstL = destBuffer.getWritePointer(0);
-    float* dstR = (destBuffer.getNumChannels() > 1) ? destBuffer.getWritePointer(1) : nullptr;
 
     auto readStereoAtTime = [&](double srcTimeSec, float& outL, float& outR) noexcept
     {
@@ -3159,10 +3424,11 @@ bool AudioTrackEngine::renderClipToBuffer(const ClipEntry& entry,
 
             if (posInPeriod < xfadeSec)
             {
-                // Seamless 5 ms raised-cosine overlap-add crossfade across loop wrap boundary
+                // Seamless 6 ms equal-power raised-cosine crossfade across loop wrap boundary
                 const double alpha = juce::jlimit(0.0, 1.0, posInPeriod / xfadeSec);
-                const float wHead = static_cast<float>(0.5 * (1.0 - std::cos(juce::MathConstants<double>::pi * alpha)));
-                const float wTail = 1.0f - wHead;
+                const double angle = 0.5 * juce::MathConstants<double>::pi * alpha;
+                const float wHead = static_cast<float>(std::sin(angle));
+                const float wTail = static_cast<float>(std::cos(angle));
 
                 const double uHead = posInPeriod;
                 const double uTail = juce::jmin(loopLenSec, periodSec + posInPeriod);

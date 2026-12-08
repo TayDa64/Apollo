@@ -137,6 +137,8 @@ private:
     void syncBusPivotCombo();
     void updateSlotZeroVisibility();
     void rebuildFxCards();
+    void scheduleRebuildFxCards();
+    bool isAnyCardDragging() const noexcept;
     void layoutFxRackContent();
     void applyPresetToActiveBus(const juce::String& presetId);
     void emitChainChanged();
@@ -150,6 +152,9 @@ private:
     bool externalInspectorDocked = false;
     bool headerVisible = true;
     bool updatingControls = false;
+    bool pendingCardRebuild = false;
+    bool deferredRebuildRequested = false;
+    int activeChildCallbackDepth = 0;
 
     juce::String trackTargetBusKey = "track_0";
     juce::String trackTargetName   = "Track 1";

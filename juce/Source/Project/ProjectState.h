@@ -14,6 +14,7 @@
 #include <juce_core/juce_core.h>
 #include <juce_data_structures/juce_data_structures.h>
 #include <juce_audio_formats/juce_audio_formats.h>
+#include "../Audio/MpcPadSampler.h"
 #include <array>
 #include <map>
 #include <vector>
@@ -311,7 +312,15 @@ namespace Project
         int allocateNextMelodicMidiChannel() const;
 
         juce::ValueTree addMidiTrack(const juce::String& name = {},
-                                     const juce::String& instrumentId = "default_sine");
+                                     const juce::String& instrumentId = "default_sine",
+                                     bool beginTransaction = true);
+        bool commitMpcChopToPadsTransaction(const std::array<mmg::MpcPadConfig, 16>& padConfigs,
+                                            int playbackTrackAudioChannel,
+                                            const juce::String& trackMuteMasksCsv,
+                                            bool createNewSampleTrack,
+                                            const juce::String& sampleTrackName,
+                                            int& outProjectTrackIdx,
+                                            int& outAudioMidiChannel);
         juce::ValueTree addAudioTrack(const juce::String& name = {},
                                       int inputChannelIndex = 0,
                                       bool stereoInput = false);

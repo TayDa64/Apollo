@@ -332,9 +332,10 @@ public:
             const int next = (getRoutingMode() + 1) % 3;
             fxUnit.parameters["routing"] = (float)next;
             updateRoutingStyle();
-            if (onRoutingChanged)
-                onRoutingChanged(next);
             repaint();
+            juce::Component::SafePointer<InlineFxCard> safeCard(this);
+            if (safeCard != nullptr && safeCard->onRoutingChanged)
+                safeCard->onRoutingChanged(next);
         };
         updateRoutingStyle();
         addAndMakeVisible(routingButton);
@@ -343,11 +344,13 @@ public:
         bypassButton.setToggleState(fxUnit.enabled, juce::dontSendNotification);
         bypassButton.setTooltip("Toggle this FX module active (ON) or bypassed (BYP).");
         bypassButton.onClick = [this]() {
-            fxUnit.enabled = bypassButton.getToggleState();
+            const bool enabled = bypassButton.getToggleState();
+            fxUnit.enabled = enabled;
             updateBypassStyle();
-            if (onBypassToggled)
-                onBypassToggled(fxUnit.enabled);
             repaint();
+            juce::Component::SafePointer<InlineFxCard> safeCard(this);
+            if (safeCard != nullptr && safeCard->onBypassToggled)
+                safeCard->onBypassToggled(enabled);
         };
         updateBypassStyle();
         addAndMakeVisible(bypassButton);
@@ -357,8 +360,9 @@ public:
         removeButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
         removeButton.setTooltip("Remove this FX module from the signal chain.");
         removeButton.onClick = [this]() {
-            if (onRemoveClicked)
-                onRemoveClicked();
+            juce::Component::SafePointer<InlineFxCard> safeCard(this);
+            if (safeCard != nullptr && safeCard->onRemoveClicked)
+                safeCard->onRemoveClicked();
         };
         addAndMakeVisible(removeButton);
 
@@ -456,12 +460,86 @@ public:
             onCardClicked();
     }
 
+    const juce::String& getUnitId() const noexcept { return fxUnit.id; }
+    const juce::String& getUnitType() const noexcept { return fxUnit.type; }
+    bool isExpanded() const noexcept { return expanded; }
+
+    bool isAnyKnobDragging() const noexcept
+    {
+        for (bool d : knobDragging)
+            if (d)
+                return true;
+        return false;
+    }
+
+    void updateUnitInPlace(const FXUnit& unit)
+    {
+        fxUnit = unit;
+        bypassButton.setToggleState(fxUnit.enabled, juce::dontSendNotification);
+        updateBypassStyle();
+        updateRoutingStyle();
+
+        if (expanded)
+        {
+            const juce::Colour accent = FXChainPanel::getAccentColourForFxType(fxUnit.type);
+            for (size_t i = 0; i < specs.size() && (int)i < controlWidgets.size(); ++i)
+            {
+                const auto& spec = specs[i];
+                const float val = readParam(spec.paramKey, spec.defaultVal);
+                fxUnit.parameters[spec.paramKey] = val;
+
+                if (spec.isToggle)
+                {
+                    if (auto* btn = dynamic_cast<juce::TextButton*>(controlWidgets[(int)i]))
+                    {
+                        const auto txt = formatInlineValue(val, spec);
+                        btn->setToggleState(val >= 0.5f, juce::dontSendNotification);
+                        btn->setButtonText(txt);
+                        if ((int)i < valueLabels.size())
+                            valueLabels[(int)i]->setText(txt, juce::dontSendNotification);
+                    }
+                }
+                else if (spec.isCycle)
+                {
+                    if (auto* btn = dynamic_cast<juce::TextButton*>(controlWidgets[(int)i]))
+                    {
+                        const int cur = (int)std::round(val);
+                        const auto txt = formatInlineValue(val, spec);
+                        btn->setButtonText(txt);
+                        btn->setColour(juce::TextButton::buttonColourId,
+                                       cur > 0 ? accent.withAlpha(0.38f) : AppColours::mpcControlRaised);
+                        btn->setColour(juce::TextButton::textColourOffId,
+                                       cur > 0 ? accent.brighter(0.28f) : AppColours::textPrimary);
+                        if ((int)i < valueLabels.size())
+                            valueLabels[(int)i]->setText(txt, juce::dontSendNotification);
+                    }
+                }
+                else
+                {
+                    const bool isDragging = (i < knobDragging.size()) && knobDragging[i];
+                    if (!isDragging)
+                    {
+                        if (auto* knob = dynamic_cast<juce::Slider*>(controlWidgets[(int)i]))
+                        {
+                            knob->setValue(val, juce::dontSendNotification);
+                            if ((int)i < valueLabels.size())
+                                valueLabels[(int)i]->setText(formatInlineValue(val, spec), juce::dontSendNotification);
+                        }
+                    }
+                }
+            }
+        }
+
+        repaint();
+    }
+
     std::function<void()> onCardClicked;
     std::function<void(bool enabled)> onBypassToggled;
     std::function<void(int routingMode)> onRoutingChanged;
     std::function<void()> onRemoveClicked;
     std::function<void(const juce::String& paramKey, float value)> onParamLiveChanged;
     std::function<void(const juce::String& paramKey, float value)> onParamCommitted;
+    std::function<void()> onCardDragEnded;
 
 private:
     int getRoutingMode() const noexcept
@@ -515,6 +593,7 @@ private:
     void buildExpandedControls()
     {
         specs = getInlineSpecsForType(fxUnit.type);
+        knobDragging.assign(specs.size(), false);
         const juce::Colour accent = FXChainPanel::getAccentColourForFxType(fxUnit.type);
 
         for (size_t i = 0; i < specs.size(); ++i)
@@ -561,10 +640,11 @@ private:
                     const auto txt = formatInlineValue(val, spec);
                     btn->setButtonText(txt);
                     vLbl->setText(txt, juce::dontSendNotification);
-                    if (onParamLiveChanged)
-                        onParamLiveChanged(spec.paramKey, val);
-                    if (onParamCommitted)
-                        onParamCommitted(spec.paramKey, val);
+                    juce::Component::SafePointer<InlineFxCard> safeCard(this);
+                    if (safeCard != nullptr && safeCard->onParamLiveChanged)
+                        safeCard->onParamLiveChanged(spec.paramKey, val);
+                    if (safeCard != nullptr && safeCard->onParamCommitted)
+                        safeCard->onParamCommitted(spec.paramKey, val);
                 };
             }
             else if (spec.isCycle)
@@ -591,10 +671,11 @@ private:
                     btn->setColour(juce::TextButton::textColourOffId,
                                    next > 0 ? accent.brighter(0.28f) : AppColours::textPrimary);
                     vLbl->setText(txt, juce::dontSendNotification);
-                    if (onParamLiveChanged)
-                        onParamLiveChanged(spec.paramKey, val);
-                    if (onParamCommitted)
-                        onParamCommitted(spec.paramKey, val);
+                    juce::Component::SafePointer<InlineFxCard> safeCard(this);
+                    if (safeCard != nullptr && safeCard->onParamLiveChanged)
+                        safeCard->onParamLiveChanged(spec.paramKey, val);
+                    if (safeCard != nullptr && safeCard->onParamCommitted)
+                        safeCard->onParamCommitted(spec.paramKey, val);
                 };
             }
             else
@@ -610,20 +691,34 @@ private:
                 knob->setTooltip(tip);
                 addAndMakeVisible(knob);
 
-                knob->onValueChange = [this, knob, vLbl, spec]() {
+                knob->onDragStart = [this, i]() {
+                    if (i < knobDragging.size())
+                        knobDragging[i] = true;
+                };
+                knob->onValueChange = [this, i, knob, vLbl, spec]() {
                     const float val = (float)knob->getValue();
                     fxUnit.parameters[spec.paramKey] = val;
                     vLbl->setText(formatInlineValue(val, spec), juce::dontSendNotification);
-                    if (onParamLiveChanged)
-                        onParamLiveChanged(spec.paramKey, val);
-                    if (!knob->isMouseButtonDown() && onParamCommitted)
-                        onParamCommitted(spec.paramKey, val);
+                    juce::Component::SafePointer<InlineFxCard> safeCard(this);
+                    if (safeCard != nullptr && safeCard->onParamLiveChanged)
+                        safeCard->onParamLiveChanged(spec.paramKey, val);
+                    if (safeCard == nullptr)
+                        return;
+                    const bool isDragging = (i < safeCard->knobDragging.size()) && safeCard->knobDragging[i];
+                    if (!isDragging && safeCard->onParamCommitted)
+                        safeCard->onParamCommitted(spec.paramKey, val);
                 };
-                knob->onDragEnd = [this, knob, spec]() {
+                knob->onDragEnd = [this, i, knob, spec]() {
+                    if (i >= knobDragging.size() || !knobDragging[i])
+                        return;
+                    knobDragging[i] = false;
                     const float val = (float)knob->getValue();
                     fxUnit.parameters[spec.paramKey] = val;
-                    if (onParamCommitted)
-                        onParamCommitted(spec.paramKey, val);
+                    juce::Component::SafePointer<InlineFxCard> safeCard(this);
+                    if (safeCard != nullptr && safeCard->onParamCommitted)
+                        safeCard->onParamCommitted(spec.paramKey, val);
+                    if (safeCard != nullptr && safeCard->onCardDragEnded)
+                        safeCard->onCardDragEnded();
                 };
             }
         }
@@ -637,6 +732,7 @@ private:
     juce::TextButton removeButton { "x" };
 
     std::vector<InlineControlSpec> specs;
+    std::vector<bool> knobDragging;
     juce::OwnedArray<juce::Component> controlWidgets;
     juce::OwnedArray<juce::Label> nameLabels;
     juce::OwnedArray<juce::Label> valueLabels;
@@ -864,7 +960,37 @@ void TrackDeviceStrip::setFxChain(const juce::String& busKey, const FXChainData&
 
     syncBusPivotCombo();
     updateSlotZeroVisibility();
-    rebuildFxCards();
+
+    // Fast path: when card count, slot IDs, normalized types, and expansion state match,
+    // update existing InlineFxCards in place with zero component destruction.
+    bool canUpdateInPlace = (fxCards.size() == currentChain.size());
+    if (canUpdateInPlace)
+    {
+        for (int i = 0; i < currentChain.size(); ++i)
+        {
+            const auto* card = fxCards[i];
+            if (card == nullptr
+                || card->getUnitId() != currentChain[i].id
+                || normalizeInlineFxType(card->getUnitType()) != normalizeInlineFxType(currentChain[i].type)
+                || card->isExpanded() != (i == selectedSlotIndex))
+            {
+                canUpdateInPlace = false;
+                break;
+            }
+        }
+    }
+
+    if (canUpdateInPlace)
+    {
+        for (int i = 0; i < currentChain.size(); ++i)
+            fxCards[i]->updateUnitInPlace(currentChain[i]);
+        layoutFxRackContent();
+    }
+    else
+    {
+        rebuildFxCards();
+    }
+
     resized();
     repaint();
 }
@@ -964,9 +1090,81 @@ void TrackDeviceStrip::updateSlotZeroVisibility()
     }
 }
 
+bool TrackDeviceStrip::isAnyCardDragging() const noexcept
+{
+    for (const auto* card : fxCards)
+        if (card != nullptr && card->isAnyKnobDragging())
+            return true;
+    return false;
+}
+
+void TrackDeviceStrip::scheduleRebuildFxCards()
+{
+    if (pendingCardRebuild)
+        return;
+
+    pendingCardRebuild = true;
+    juce::Component::SafePointer<TrackDeviceStrip> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]() {
+        if (safeThis == nullptr)
+            return;
+        safeThis->pendingCardRebuild = false;
+        if (safeThis->activeChildCallbackDepth > 0 || safeThis->isAnyCardDragging())
+        {
+            safeThis->deferredRebuildRequested = true;
+            if (!safeThis->isAnyCardDragging())
+                safeThis->scheduleRebuildFxCards();
+            return;
+        }
+        safeThis->rebuildFxCards();
+        safeThis->resized();
+        safeThis->repaint();
+    });
+}
+
 void TrackDeviceStrip::rebuildFxCards()
 {
+    if (activeChildCallbackDepth > 0 || isAnyCardDragging())
+    {
+        deferredRebuildRequested = true;
+        if (!isAnyCardDragging())
+            scheduleRebuildFxCards();
+        return;
+    }
+
+    deferredRebuildRequested = false;
+    pendingCardRebuild = false;
     fxCards.clear();
+
+    struct ScopedChildCallbackGuard
+    {
+        TrackDeviceStrip& owner;
+        explicit ScopedChildCallbackGuard(TrackDeviceStrip& strip) : owner(strip)
+        {
+            ++owner.activeChildCallbackDepth;
+        }
+        ~ScopedChildCallbackGuard()
+        {
+            --owner.activeChildCallbackDepth;
+            if (owner.activeChildCallbackDepth == 0
+                && owner.deferredRebuildRequested
+                && !owner.isAnyCardDragging())
+            {
+                owner.scheduleRebuildFxCards();
+            }
+        }
+    };
+
+    auto findSlotIndex = [this](const juce::String& slotId, int fallbackIndex) -> int {
+        if (slotId.isNotEmpty())
+        {
+            for (int idx = 0; idx < currentChain.size(); ++idx)
+                if (currentChain[idx].id == slotId)
+                    return idx;
+            return -1;
+        }
+        return (fallbackIndex >= 0 && fallbackIndex < currentChain.size()) ? fallbackIndex : -1;
+    };
 
     for (int i = 0; i < currentChain.size(); ++i)
     {
@@ -974,57 +1172,91 @@ void TrackDeviceStrip::rebuildFxCards()
         auto* card = fxCards.add(new InlineFxCard(currentChain[i], isExpanded));
         const juce::String slotId = currentChain[i].id;
 
-        card->onCardClicked = [this, i]() {
-            selectedSlotIndex = (selectedSlotIndex == i) ? -1 : i;
-            rebuildFxCards();
-            layoutFxRackContent();
-            repaint();
+        card->onCardClicked = [this, i, slotId, findSlotIndex]() {
+            const int slotIdx = findSlotIndex(slotId, i);
+            if (slotIdx < 0)
+                return;
+            selectedSlotIndex = (selectedSlotIndex == slotIdx) ? -1 : slotIdx;
+            scheduleRebuildFxCards();
         };
 
-        card->onBypassToggled = [this, i](bool enabled) {
-            if (i >= 0 && i < currentChain.size())
+        card->onBypassToggled = [this, i, slotId, findSlotIndex](bool enabled) {
+            ScopedChildCallbackGuard cbGuard(*this);
+            const int slotIdx = findSlotIndex(slotId, i);
+            if (slotIdx >= 0 && slotIdx < currentChain.size())
             {
-                currentChain.getReference(i).enabled = enabled;
+                currentChain.getReference(slotIdx).enabled = enabled;
                 updateSlotZeroVisibility();
                 emitChainChanged();
                 repaint();
             }
         };
 
-        card->onRoutingChanged = [this, i](int routingMode) {
-            if (i >= 0 && i < currentChain.size())
+        card->onRoutingChanged = [this, i, slotId, findSlotIndex](int routingMode) {
+            ScopedChildCallbackGuard cbGuard(*this);
+            const int slotIdx = findSlotIndex(slotId, i);
+            if (slotIdx >= 0 && slotIdx < currentChain.size())
             {
-                currentChain.getReference(i).parameters["routing"] = (float)routingMode;
+                currentChain.getReference(slotIdx).parameters["routing"] = (float)routingMode;
                 emitChainChanged();
             }
         };
 
-        card->onRemoveClicked = [this, i]() {
-            if (i >= 0 && i < currentChain.size())
-            {
-                currentChain.remove(i);
-                if (selectedSlotIndex == i)
-                    selectedSlotIndex = -1;
-                else if (selectedSlotIndex > i)
-                    --selectedSlotIndex;
-                updateSlotZeroVisibility();
-                rebuildFxCards();
-                layoutFxRackContent();
-                emitChainChanged();
-                repaint();
-            }
+        card->onRemoveClicked = [safeThis = juce::Component::SafePointer<TrackDeviceStrip>(this), i, slotId]() {
+            juce::MessageManager::callAsync([safeThis, i, slotId]() {
+                if (safeThis == nullptr)
+                    return;
+                int removeIdx = -1;
+                if (slotId.isNotEmpty())
+                {
+                    for (int idx = 0; idx < safeThis->currentChain.size(); ++idx)
+                    {
+                        if (safeThis->currentChain[idx].id == slotId)
+                        {
+                            removeIdx = idx;
+                            break;
+                        }
+                    }
+                }
+                else if (i >= 0 && i < safeThis->currentChain.size())
+                {
+                    removeIdx = i;
+                }
+                if (removeIdx < 0 || removeIdx >= safeThis->currentChain.size())
+                    return;
+
+                safeThis->currentChain.remove(removeIdx);
+                if (safeThis->selectedSlotIndex == removeIdx)
+                    safeThis->selectedSlotIndex = -1;
+                else if (safeThis->selectedSlotIndex > removeIdx)
+                    --safeThis->selectedSlotIndex;
+                safeThis->updateSlotZeroVisibility();
+                safeThis->rebuildFxCards();
+                safeThis->layoutFxRackContent();
+                safeThis->emitChainChanged();
+                safeThis->repaint();
+            });
         };
 
-        card->onParamLiveChanged = [this, i, slotId](const juce::String& paramKey, float value) {
-            if (i >= 0 && i < currentChain.size())
-                currentChain.getReference(i).parameters[paramKey] = value;
+        card->onParamLiveChanged = [this, i, slotId, findSlotIndex](const juce::String& paramKey, float value) {
+            ScopedChildCallbackGuard cbGuard(*this);
+            const int slotIdx = findSlotIndex(slotId, i);
+            if (slotIdx >= 0 && slotIdx < currentChain.size())
+                currentChain.getReference(slotIdx).parameters[paramKey] = value;
             emitParamLiveChanged(slotId, paramKey, value);
         };
 
-        card->onParamCommitted = [this, i](const juce::String& paramKey, float value) {
-            if (i >= 0 && i < currentChain.size())
-                currentChain.getReference(i).parameters[paramKey] = value;
+        card->onParamCommitted = [this, i, slotId, findSlotIndex](const juce::String& paramKey, float value) {
+            ScopedChildCallbackGuard cbGuard(*this);
+            const int slotIdx = findSlotIndex(slotId, i);
+            if (slotIdx >= 0 && slotIdx < currentChain.size())
+                currentChain.getReference(slotIdx).parameters[paramKey] = value;
             emitChainChanged();
+        };
+
+        card->onCardDragEnded = [this]() {
+            if (deferredRebuildRequested && activeChildCallbackDepth == 0 && !isAnyCardDragging())
+                scheduleRebuildFxCards();
         };
 
         fxRackCanvas->addAndMakeVisible(card);

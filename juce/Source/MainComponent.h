@@ -43,17 +43,17 @@
     Main component that serves as the root of the UI hierarchy.
     
     Layout:
-    ┌─────────────────────────────────────────────────────────────────────────┐
-    │  Transport Bar (play/pause/stop, position, BPM)                         │
-    ├─────────────────────────────────────────────────────────────────────────┤
-    │                           │                                              │
-    │   Prompt Panel            │          Recent Files / Visualization        │
-    │   (text input,            │          (file browser, piano roll)          │
-    │    generate btn)          │                                              │
-    │                           │                                              │
-    ├───────────────────────────┴──────────────────────────────────────────────┤
-    │  Status Bar / Quick Actions                                              │
-    └─────────────────────────────────────────────────────────────────────────┘
+    +-------------------------------------------------------------------------+
+    |  Transport Bar (play/pause/stop, position, BPM)                         |
+    +-------------------------------------------------------------------------+
+    |                           |                                             |
+    |   Prompt Panel            |          Recent Files / Visualization       |
+    |   (text input,            |          (file browser, piano roll)         |
+    |    generate btn)          |                                             |
+    |                           |                                             |
+    +---------------------------+---------------------------------------------+
+    |  Status Bar / Quick Actions                                             |
+    +-------------------------------------------------------------------------+
 */
 class MainComponent : public juce::Component,
                       public AppState::Listener,
@@ -331,13 +331,94 @@ public:
         return sourceFile.copyFileTo(candidate) ? candidate : juce::File();
     }
 
-    /** Slice 15: Normalize neural stem conditioning mode ("rhythm_bed" | "full_mix" | "prompt_only"). */
+    /** Slice 15/17C: Normalize neural stem conditioning mode ("drums_bass_only" | "rhythm_bed" | "full_mix" | "prompt_only"). */
     static inline juce::String normalizeNeuralStemConditioningMode(const juce::String& mode)
     {
         const auto lower = mode.trim().toLowerCase();
-        if (lower == "full_mix" || lower == "prompt_only" || lower == "rhythm_bed")
+        if (lower == "drums_bass_only" || lower == "full_mix" || lower == "prompt_only" || lower == "rhythm_bed")
             return lower;
+        if (lower == "none")
+            return "prompt_only";
         return "rhythm_bed";
+    }
+
+    /** Slice 17C: Split compound key/mode strings (e.g. "G dorian", "F# phrygian", "A harmonic minor")
+        into separate tonic key + mode fields so "key of G dorian minor" can never occur. */
+    struct SplitKeyAndMode
+    {
+        juce::String key;
+        juce::String mode;
+    };
+
+    static inline SplitKeyAndMode splitCompoundKeyAndMode(const juce::String& rawKey,
+                                                          const juce::String& fallbackMode = "minor")
+    {
+        juce::String safeFallback = fallbackMode.trim().toLowerCase();
+        if (safeFallback.isEmpty())
+            safeFallback = "minor";
+
+        const juce::String trimmed = rawKey.trim();
+        if (trimmed.isEmpty())
+            return { "C", safeFallback };
+
+        juce::StringArray tokens;
+        tokens.addTokens(trimmed, " \t\r\n", "");
+        tokens.removeEmptyStrings();
+        if (tokens.isEmpty())
+            return { "C", safeFallback };
+
+        auto normalizeNoteRoot = [](const juce::String& tok) -> juce::String
+        {
+            if (tok.isEmpty())
+                return "C";
+            juce::String out;
+            out += juce::CharacterFunctions::toUpperCase(tok[0]);
+            if (tok.length() > 1)
+                out += tok.substring(1);
+            return out.substring(0, 16);
+        };
+
+        auto isPitchLetter = [](juce::juce_wchar c) -> bool
+        {
+            return (c >= 'A' && c <= 'G') || (c >= 'a' && c <= 'g');
+        };
+
+        if (tokens.size() == 1)
+        {
+            const juce::String tok = tokens[0];
+            if (isPitchLetter(tok[0]))
+            {
+                int rootLen = 1;
+                if (tok.length() > 1 && (tok[1] == '#' || tok[1] == 'b'))
+                    rootLen = 2;
+
+                const juce::String root = normalizeNoteRoot(tok.substring(0, rootLen));
+                const juce::String suffix = tok.substring(rootLen).trim().toLowerCase();
+                if (suffix.isEmpty())
+                    return { root, safeFallback };
+                if (suffix == "m" || suffix == "min" || suffix == "minor")
+                    return { root, "minor" };
+                if (suffix == "maj" || suffix == "major")
+                    return { root, "major" };
+                return { root, suffix.substring(0, 32) };
+            }
+            return { normalizeNoteRoot(tok), safeFallback };
+        }
+
+        const juce::String root = normalizeNoteRoot(tokens[0]);
+        juce::StringArray modeTokens;
+        for (int i = 1; i < tokens.size(); ++i)
+            modeTokens.add(tokens[i].toLowerCase());
+
+        juce::String mode = modeTokens.joinIntoString(" ").trim();
+        if (mode == "min" || mode == "m")
+            mode = "minor";
+        else if (mode == "maj")
+            mode = "major";
+        if (mode.isEmpty())
+            mode = safeFallback;
+
+        return { root, mode.substring(0, 32) };
     }
 
     /** Slice 15: Delete crash leftover conditioning bed WAVs older than maxAgeMs (default 1 hour). */
@@ -353,7 +434,8 @@ public:
         }
     }
 
-    /** Slice 12/15: Build JSON-RPC stems/generate payload with optional output_dir and conditioning_prewindowed. */
+    /** Slice 12/15/17C: Build JSON-RPC stems/generate payload with split key/mode, conditioning_mode,
+        conditioning_mix_level, guidance_scale, output_dir, and conditioning_prewindowed. */
     static inline juce::String buildNeuralStemRpcPayload(const VisualizationPanel::NeuralStemUiRequest& req,
                                                          const juce::String& reqId,
                                                          const juce::String& genre,
@@ -366,16 +448,45 @@ public:
         juce::DynamicObject::Ptr p = new juce::DynamicObject();
         const juce::String role = req.role.trim().isNotEmpty() ? req.role.trim() : juce::String("lead");
         const juce::String mode = normalizeNeuralStemConditioningMode(req.conditioningMode);
+        const auto splitKey = splitCompoundKeyAndMode(key, "minor");
+        const auto roleDefaults = VisualizationPanel::resolveDefaultStemSettingsForRole(role, req.bedFollowPreset);
+        const bool hasCondBed = (mode != "prompt_only" && conditioningWav.existsAsFile());
+
+        double resolvedMixLevel = 0.0;
+        if (req.conditioningMixLevel >= 0.0)
+        {
+            resolvedMixLevel = juce::jlimit(0.0, 1.0, req.conditioningMixLevel);
+        }
+        else if (hasCondBed)
+        {
+            if (mode == "full_mix")
+                resolvedMixLevel = juce::jmin(0.20, roleDefaults.conditioningMixLevel);
+            else if (mode == "rhythm_bed" && VisualizationPanel::isMelodicTimbralStemRole(role))
+                resolvedMixLevel = juce::jmin(0.22, roleDefaults.conditioningMixLevel);
+            else
+                resolvedMixLevel = roleDefaults.conditioningMixLevel;
+        }
+
+        double resolvedGuidanceScale = 10.0;
+        if (req.guidanceScale >= 0.0)
+            resolvedGuidanceScale = juce::jlimit(0.0, 30.0, req.guidanceScale);
+        else if (hasCondBed)
+            resolvedGuidanceScale = roleDefaults.guidanceScale;
+
         p->setProperty("role", role);
         p->setProperty("prompt", req.prompt.trim().isNotEmpty() ? req.prompt.trim() : ("expressive " + role + " stem"));
         p->setProperty("genre", genre);
         p->setProperty("bpm", bpm);
-        p->setProperty("key", key.isNotEmpty() ? key : juce::String("C"));
+        p->setProperty("key", splitKey.key);
+        p->setProperty("mode", splitKey.mode);
         p->setProperty("start_bar", juce::jmax(1, req.startBar));
         p->setProperty("duration_bars", juce::jlimit(1, 32, req.durationBars));
+        p->setProperty("conditioning_mode", mode);
+        p->setProperty("conditioning_mix_level", resolvedMixLevel);
+        p->setProperty("guidance_scale", resolvedGuidanceScale);
         if (outputStemsDir != juce::File())
             p->setProperty("output_dir", outputStemsDir.getFullPathName());
-        if (mode != "prompt_only" && conditioningWav.existsAsFile())
+        if (hasCondBed)
         {
             p->setProperty("conditioning_audio_path", conditioningWav.getFullPathName());
             if (conditioningPrewindowed)
@@ -574,13 +685,13 @@ private:
     static constexpr int transportHeight = Layout::transportHeightDefault;
 
     //==============================================================================
+    void handleGenerationCompleteAsync(const GenerationResult& result);
     void syncTrackAudioFromProjectState();
     void hydrateAudioTracksFromProjectState(bool clearExisting = true);
     void syncAllAudioTrackFxChainsToEngine();
     void syncAllLiveFxChainsToEngine()
     {
         auto& ps = appState.getProjectState();
-        auto& mixerGraph = audioEngine.getMixerGraph();
 
         static constexpr const char* kLiveFxBuses[] = { "master", "drums", "bass", "melodic" };
         for (const char* busName : kLiveFxBuses)
@@ -590,7 +701,6 @@ private:
                 ? fxChainPanel->getChainVarForBus(bus)
                 : juce::JSON::parse(ps.getBusFXChainJson(bus));
             audioEngine.setBusFXChain(bus, chainVar);
-            mixerGraph.setFXChainForBus(bus, chainVar);
         }
 
         bool syncedMidiSlots[16] = {};
@@ -842,19 +952,29 @@ private:
         if (!isNeuralStemGenerating)
             neuralStemPulseStartMs = juce::Time::getMillisecondCounterHiRes();
         isNeuralStemGenerating = true;
+        const juce::String bedLabel = (mode == "drums_bass_only")
+            ? " Drums+Bass bed..."
+            : (mode == "rhythm_bed" ? " rhythm bed..." : " full-mix bed...");
         notifyNeuralStemStatus("Rendering Bar " + juce::String(startBar) + "-" + juce::String(startBar + bars - 1)
-                               + (mode == "rhythm_bed" ? " rhythm bed..." : " full-mix bed..."), AppColours::info, false);
+                               + bedLabel, AppColours::info, false);
         juce::Component::SafePointer<MainComponent> safeThis(this);
         juce::Timer::callAfterDelay(30, [safeThis, req, reqId, role, mode, startBar, bars, bpm, stemsDir, bedFile]() {
             if (safeThis == nullptr) return;
             mmg::AudioEngine::ConditioningBedResult bedRes;
+            const bool strictDrumsBassOnly = (mode == "drums_bass_only");
             const bool ok = safeThis->audioEngine.renderConditioningBedWav(
-                bedFile, startBar, bars, mode == "rhythm_bed" ? role : juce::String(), &bedRes, 44100.0, 16, bpm);
+                bedFile, startBar, bars,
+                mode == "rhythm_bed" ? role : juce::String(),
+                &bedRes, 44100.0, 16, bpm,
+                strictDrumsBassOnly);
             const bool usingBed = ok && bedRes.peakLinear >= 1e-3f;
             if (!usingBed)
             {
                 bedFile.deleteFile();
-                safeThis->notifyNeuralStemStatus("Rhythm bed render failed - generating " + formatNeuralStemRoleTitle(role) + " from prompt only", AppColours::warning);
+                safeThis->notifyNeuralStemStatus(
+                    (strictDrumsBassOnly ? "No Drums/Bass tracks for strict bed - generating " : "Rhythm bed render failed - generating ")
+                    + formatNeuralStemRoleTitle(role) + " from prompt only",
+                    AppColours::warning);
             }
             safeThis->dispatchNeuralStemRpc(req, reqId, role, mode, startBar, bpm, stemsDir, bedFile, usingBed);
         });
@@ -984,7 +1104,9 @@ private:
     {
         const juce::String roleTitle = formatNeuralStemRoleTitle(role);
         const juce::String suffix = usingBed
-            ? (mode == "rhythm_bed" ? " (conditioned on rhythm bed)..." : " (conditioned on full mix)...")
+            ? (mode == "drums_bass_only"
+                ? " (conditioned on Drums+Bass bed)..."
+                : (mode == "rhythm_bed" ? " (conditioned on rhythm bed)..." : " (conditioned on full mix)..."))
             : "...";
         const juce::String generatingMsg = "Generating Neural " + roleTitle + " stem" + suffix;
         if (!isNeuralStemGenerating)

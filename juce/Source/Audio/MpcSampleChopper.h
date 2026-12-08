@@ -16,6 +16,7 @@
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace mmg
@@ -26,6 +27,32 @@ struct MpcChopSlice
 {
     int64_t startSample = 0;
     int64_t endSample = 0;
+};
+
+//==============================================================================
+enum class StemChopMode
+{
+    Equal16 = 0,
+    Transient = 1,
+    BarQuarter = 2,
+    BarHalf = 3,
+    BarFull = 4
+};
+
+//==============================================================================
+struct StemChopRequest
+{
+    StemChopMode mode = StemChopMode::Equal16;
+    bool useLoopRegion = false;
+    float loopStartFrac = 0.0f;
+    float loopEndFrac = 1.0f;
+    double sourceOffsetSeconds = 0.0;
+    double clipDurationSeconds = 0.0;
+    double projectBpm = 120.0;
+    float transientSensitivity = 0.55f;
+    float minSliceMs = 60.0f;
+    int maxSlices = 16;
+    bool snapZeroCrossings = true;
 };
 
 //==============================================================================
@@ -91,6 +118,19 @@ public:
                                   bool linkAdjacent = true,
                                   const juce::AudioBuffer<float>* bufferForZeroSnap = nullptr,
                                   bool snapZeroCrossings = true);
+
+    /** Compute the exact [winStart, winEnd) source sample window for a clip chop request,
+        matching AudioTrackEngine::renderClipToBuffer (Full Clip vs Active Loop). */
+    static std::pair<int64_t, int64_t> computeClipChopWindow(double sampleRate,
+                                                             int64_t totalLengthSamples,
+                                                             const StemChopRequest& req) noexcept;
+
+    /** Chop a clip window [winStart, winEnd) directly in absolute buffer coordinates
+        with zero buffer copy (Equal16, Transient with Equal16 fallback, or BPM bar-locked). */
+    static std::vector<MpcChopSlice> chopWindow(const juce::AudioBuffer<float>& buffer,
+                                                double sampleRate,
+                                                int64_t totalLengthSamples,
+                                                const StemChopRequest& req);
 };
 
 //==============================================================================

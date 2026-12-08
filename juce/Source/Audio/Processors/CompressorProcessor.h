@@ -34,24 +34,58 @@ namespace Audio
             compressor.prepare(spec);
             updateCompressor();
             dirty.store(false, std::memory_order_release);
+            prepared = true;
         }
 
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
         {
-            if (!enabled.load(std::memory_order_relaxed))
+            if (!prepared || !enabled.load(std::memory_order_relaxed))
+                return;
+
+            const int numSamples = buffer.getNumSamples();
+            const int numCh = juce::jmin(2, buffer.getNumChannels());
+            if (numSamples <= 0 || numCh <= 0)
                 return;
 
             if (dirty.exchange(false, std::memory_order_acq_rel))
                 updateCompressor();
 
-            juce::dsp::AudioBlock<float> block(buffer);
+            for (int ch = 0; ch < numCh; ++ch)
+            {
+                float* data = buffer.getWritePointer(ch);
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    if (!std::isfinite(data[i]))
+                        data[i] = 0.0f;
+                }
+            }
+
+            auto block = juce::dsp::AudioBlock<float>(buffer).getSubsetChannelBlock(
+                0, static_cast<size_t>(numCh));
             juce::dsp::ProcessContextReplacing<float> context(block);
             compressor.process(context);
+
+            bool hadNonFinite = false;
+            for (int ch = 0; ch < numCh; ++ch)
+            {
+                float* data = buffer.getWritePointer(ch);
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    if (!std::isfinite(data[i]))
+                    {
+                        data[i] = 0.0f;
+                        hadNonFinite = true;
+                    }
+                }
+            }
+            if (hadNonFinite)
+                compressor.reset();
         }
 
         void reset() override
         {
-            compressor.reset();
+            if (prepared)
+                compressor.reset();
         }
 
         // Parameters (lock-free, safe from UI or audio thread)
@@ -111,6 +145,7 @@ namespace Audio
         }
 
         juce::dsp::Compressor<float> compressor;
+        bool prepared = false;
 
         std::atomic<float> threshold { -20.0f };
         std::atomic<float> ratio { 4.0f };

@@ -73,6 +73,10 @@ public:
     /** Direct access to the Studio Workspace Files panel. */
     RecentFilesPanel* getRecentFilesPanel() { return recentFiles.get(); }
     const RecentFilesPanel* getRecentFilesPanel() const { return recentFiles.get(); }
+
+    /** Direct access to the MPC 16-Pad Deck (Slice 17B integration & headless verification). */
+    MpcPadDeckComponent* getMpcPadDeck() { return mpcPadDeck.get(); }
+    const MpcPadDeckComponent* getMpcPadDeck() const { return mpcPadDeck.get(); }
     
     /** Switch to a specific tab (0=Piano Roll, 1=Waveform, 2=Spectrum, 3=Files) */
     void showTab(int index);
@@ -165,6 +169,10 @@ public:
     bool isTrackDeviceStripVisible() const noexcept { return trackDeviceStrip != nullptr && trackDeviceStrip->isVisible(); }
     void refreshTrackDeviceStripFromProjectState();
     void setExternalFxDrawerOpen(bool open);
+    int getSynthInspectorRefreshCountForTest() const noexcept { return synthInspectorRefreshCountForTest; }
+    void resetSynthInspectorRefreshCountForTest() noexcept { synthInspectorRefreshCountForTest = 0; }
+    int getTrackDeviceStripRefreshCountForTest() const noexcept { return trackDeviceStripRefreshCountForTest; }
+    void resetTrackDeviceStripRefreshCountForTest() noexcept { trackDeviceStripRefreshCountForTest = 0; }
     std::function<void(const juce::String& busKey, const FXChainData& chain)> onDeviceStripFxChainChanged;
     std::function<void(const juce::String& busKey)> onDeviceStripOpenFullFxDrawerRequested;
 
@@ -203,15 +211,25 @@ public:
     void refreshTrackTakeBadges();
     std::function<void()> onToggleTakeLanesRequested;
 
-    /** Slice 12/15: Compact + Stem Arrange trigger & lightweight bar-aligned stem request dialog. */
+    /** Slice 12/15/17C: Compact + Stem Arrange trigger & lightweight bar-aligned stem request dialog. */
     struct NeuralStemUiRequest
     {
         juce::String role;
         juce::String prompt;
         int startBar = 1;
         int durationBars = 8;
-        juce::String conditioningMode = "rhythm_bed"; // "rhythm_bed" | "full_mix" | "prompt_only"
+        juce::String conditioningMode = "rhythm_bed"; // "drums_bass_only" | "rhythm_bed" | "full_mix" | "prompt_only"
         bool muteMatchingMidiTrack = true;
+        double conditioningMixLevel = -1.0;           // < 0 => auto-resolve from role + conditioningMode
+        double guidanceScale = -1.0;                  // < 0 => auto-resolve from role + conditioningMode
+        juce::String bedFollowPreset = "balanced";    // "balanced" | "independent" | "tight"
+    };
+    struct StemRoleDefaults
+    {
+        juce::String conditioningMode = "rhythm_bed";
+        juce::String bedFollowPreset = "balanced";
+        double conditioningMixLevel = 0.25;
+        double guidanceScale = 13.5;
     };
     std::function<void(const NeuralStemUiRequest&)> onGenerateNeuralStemRequested;
     std::function<void()> onOpenStemSetupRequested;
@@ -219,6 +237,9 @@ public:
     void triggerGenerateNeuralStemForTest(const NeuralStemUiRequest& req);
     juce::String describeStemBed(const juce::String& role, const juce::String& conditioningMode) const;
     bool hasMatchingMidiTrackForRole(const juce::String& role) const;
+    static bool isMelodicTimbralStemRole(const juce::String& role) noexcept;
+    static StemRoleDefaults resolveDefaultStemSettingsForRole(const juce::String& role,
+                                                              const juce::String& bedFollowPreset = "balanced");
 
     /** Slice 7 (#6): Render glowing section & track highlights on the Arranger timeline. */
     void setHighlightedSections(const juce::StringArray& sectionNames,
@@ -325,6 +346,9 @@ private:
                                      bool atPlayhead,
                                      bool copyToImports) override;
     void loadAudioAsMasterReferenceRequested(const juce::File& audioFile) override;
+    void chopAudioFileToPadsRequested(const juce::File& audioFile,
+                                      int chopModeId,
+                                      bool openChopEditor) override;
     
     // PianoRollComponent::Listener
     void pianoRollNoteHovered(const MidiNoteEvent* note) override;
@@ -507,11 +531,55 @@ private:
                                                                                const juce::String& filePath,
                                                                                double& outSampleRate) const;
 
+    // Slice 17B: Zero-Copy Stem / Vocal / Loop -> 16 MPC Pads & Undo/Redo Sync
+    struct ResolvedStemChopSource
+    {
+        std::shared_ptr<const mmg::MpcPadSampleData> wrappedSample;
+        int audioTrackId = -1;
+        juce::String clipId;
+        juce::String displayName;
+        float clipGainDb = 0.0f;
+        float trackGainTrimDb = 0.0f;
+        bool loopEnabled = false;
+        float loopStartFrac = 0.0f;
+        float loopEndFrac = 1.0f;
+        bool clipReverse = false;
+        double sourceOffsetSeconds = 0.0;
+        double clipDurationSeconds = 0.0;
+    };
+
+    bool isUpdatingMpcPads = false;
+    bool pendingMpcPadsUndoSync = false;
+    std::shared_ptr<const mmg::MpcPadSampleData> cachedStemChopPreviewSample;
+    std::vector<mmg::MpcChopSlice> cachedStemChopPreviewSlices;
+
+    bool resolveStemChopSource(int trackIdx, int clipOrdinal, ResolvedStemChopSource& outSource) const;
+    static mmg::StemChopRequest buildStemChopRequest(const UI::AudioStemInspector::StemChopUiOptions& opts,
+                                                     const ResolvedStemChopSource& src,
+                                                     double projectBpm);
+    std::shared_ptr<const mmg::MpcPadSampleData> lookupOrDecodeAudioFileZeroCopy(const juce::File& audioFile) const;
+    void clearStemChopPreviewCache();
+    void handleStemChopPreviewRequested(int trackIdx, int clipOrdinal, const UI::AudioStemInspector::StemChopUiOptions& opts);
+    void handleStemChopPreviewSliceClicked(int sliceIdx);
+    void handleStemChopToPadsRequested(int trackIdx, int clipOrdinal, const UI::AudioStemInspector::StemChopUiOptions& opts);
+    void handleOpenStemInChopEditorRequested(int trackIdx, int clipOrdinal, const UI::AudioStemInspector::StemChopUiOptions& opts);
+    bool commitSharedSampleChopsToPads(std::shared_ptr<const mmg::MpcPadSampleData> wrappedSample,
+                                       const std::vector<mmg::MpcChopSlice>& slices,
+                                       const mmg::MpcChopApplyOptions& applyOpts,
+                                       const juce::String& sampleDisplayName,
+                                       const juce::String& statusSummary);
+    void scheduleMpcPadsReloadFromProjectState();
+
     // Slice 16B: Inline horizontal Track Device Strip (docked on Tab 0 & Tab 1 when not FullEditor)
     std::unique_ptr<UI::TrackDeviceStrip> trackDeviceStrip;
     bool isUpdatingTrackDeviceStrip = false;
+    bool pendingTrackDeviceStripRefresh = false;
+    uint32_t trackDeviceStripRefreshGen = 0;
+    int synthInspectorRefreshCountForTest = 0;
+    int trackDeviceStripRefreshCountForTest = 0;
     bool externalFxDrawerOpen = false;
     bool trackDeviceStripCollapsedBeforeDrawer = false;
+    void scheduleTrackDeviceStripRefresh();
     void applyTrackDeviceStripFxChainToEngine(const juce::String& busKey, const FXChainData& chain);
     void applyTrackDeviceStripLiveParamToEngine(const juce::String& busKey,
                                                 const juce::String& slotId,

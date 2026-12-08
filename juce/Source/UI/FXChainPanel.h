@@ -207,6 +207,7 @@ public:
     void moveUnit(int fromIndex, int toIndex);
     bool updateUnitParameter(const juce::String& fxId, const juce::String& paramName, float value);
     void selectFirstUnit();
+    bool selectUnitById(const juce::String& id);
     void clearSelection();
     
     void setBusName(const juce::String& name);
@@ -327,6 +328,7 @@ private:
     juce::Label subtitleLabel;
     juce::Rectangle<float> visualizerBounds;
     std::vector<ParamSpec> paramSpecs;
+    std::vector<bool> knobDragging;
     juce::OwnedArray<juce::Component> controlWidgets;
     juce::OwnedArray<juce::Label> nameLabels;
     juce::OwnedArray<juce::Label> valueLabels;
@@ -427,8 +429,11 @@ public:
     /** True when the subtle teal LIVE indicator badge is currently visible for the active target. */
     bool isLiveBadgeVisible() const;
 
-    /** Programmatically replace the FX chain for a bus or target key, persist to ProjectState, and notify listeners. */
-    void setChainForBus(const juce::String& bus, const juce::Array<FXUnit>& chain, bool notify = true);
+    /** Programmatically replace the FX chain for a bus or target key, optionally persist to ProjectState, and notify listeners. */
+    void setChainForBus(const juce::String& bus,
+                        const juce::Array<FXUnit>& chain,
+                        bool notify = true,
+                        bool persistToProjectState = true);
 
     /** Programmatically replace the FX chain for a MIDI/Arrange track ("track_<projectTrackIndex>"). */
     void setChainForTrack(int projectTrackIndex, const juce::Array<FXUnit>& chain, bool notify = true);
@@ -508,8 +513,10 @@ private:
     void applyGenrePreset(const juce::String& genreId);
     void populatePresetComboBox();
     void scheduleTrackRefresh();
+    void scheduleRebuildSidebarTargets();
     void rebuildSidebarTargets();
-    void selectTarget(const juce::String& targetKey);
+    bool updateSidebarRowsInPlace();
+    void selectTarget(juce::String targetKey);
     bool isTargetKeyValid(const juce::String& targetKey) const;
     void saveTargetToProjectState(const juce::String& targetKey);
     void syncActiveStripToStorage();
@@ -530,6 +537,8 @@ private:
     juce::TextButton popOutButton { "Pop Out" };
     bool poppedOut = false;
     bool pendingTrackRefresh = false;
+    bool pendingSidebarRebuild = false;
+    int activeSidebarClickDepth = 0;
     bool suppressChangeNotifications = false;
     
     // Left Bus & Track selector sidebar

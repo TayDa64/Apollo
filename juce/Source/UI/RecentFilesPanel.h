@@ -95,6 +95,14 @@ public:
         {
             juce::ignoreUnused(audioFile);
         }
+
+        // Optional: chop an audio file into 16 MPC pads (or open in MPC Sample Chop Editor)
+        virtual void chopAudioFileToPadsRequested(const juce::File& audioFile,
+                                                  int chopModeId,
+                                                  bool openChopEditor)
+        {
+            juce::ignoreUnused(audioFile, chopModeId, openChopEditor);
+        }
     };
 
     //==============================================================================
@@ -137,6 +145,8 @@ public:
     juce::File getVisibleFileAt(int row) const;
     WorkspaceFolder getVisibleFileFolderAt(int row) const;
     bool isAddToTrackButtonEnabled() const { return addToTrackButton.isEnabled(); }
+    bool isChopToPadsButtonEnabled() const noexcept { return chopToPadsButton.isEnabled(); }
+    bool triggerChopSelectedToPadsForTest(int chopModeId = 0, bool openChopEditor = false);
 
     //==============================================================================
     void addListener(Listener* listener);
@@ -212,6 +222,7 @@ private:
     juce::TextEditor searchEditor;
     juce::TextButton importAudioButton { "+ Import" };
     juce::TextButton addToTrackButton { "+ Track" };
+    juce::TextButton chopToPadsButton { "16 Pads" };
     juce::TextButton refreshButton { "Sync" };
     juce::TextButton openFolderButton { "Open" };
     juce::TextButton deleteButton { "Del" };
@@ -305,6 +316,7 @@ private:
     void loadSelectedFile();
     void browseAndImportExternalAudio();
     void importSelectedAudioToTrack(bool atPlayhead, bool copyToImports);
+    void chopSelectedAudioToPads(int chopModeId, bool openChopEditor);
     void auditionSelectedAsMasterReference();
 
     // File management operations

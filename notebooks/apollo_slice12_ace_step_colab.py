@@ -27,6 +27,7 @@ import io
 import json
 import math
 import os
+import re
 import secrets
 import struct
 import tempfile
@@ -34,10 +35,11 @@ import threading
 import time
 import wave
 from pathlib import Path
-from typing import Any, Callable, Dict, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Literal, Optional, Tuple
 
 
 NEURAL_STEM_CONTRACT_VERSION = "neural_stem_v1"
+ROLE_ADHERENCE_VERSION = "17C"
 DEFAULT_MODEL_ID = "ace-step-v1"
 DEFAULT_CHECKPOINT_REPO = "ACE-Step/ACE-Step-v1-3.5B"
 DEFAULT_LICENSE_ID = "Apache-2.0"
@@ -54,18 +56,67 @@ ROLE_STRENGTH_BANDS: Dict[str, Tuple[float, float]] = {
     "lead": (0.30, 0.40),
     "solo": (0.30, 0.40),
     "vocal_texture": (0.30, 0.40),
+    "synth_lead": (0.30, 0.40),
+    "woodwinds": (0.30, 0.38),
+    "choir": (0.28, 0.36),
     "guitar": (0.38, 0.45),
     "brass": (0.38, 0.45),
+    "keys": (0.30, 0.38),
+    "drums": (0.34, 0.42),
+    "bass": (0.34, 0.42),
+    "percussion": (0.34, 0.42),
 }
+
+# Clean Drums+Bass-only conditioning bed (no Rhodes/Keys midband competition):
+# slightly lower default anchor so rhythm-section transients do not leak into melodic timbre.
+DRUMS_BASS_ONLY_STRENGTH_BANDS: Dict[str, Tuple[float, float]] = {
+    "pad": (0.24, 0.32),
+    "strings": (0.24, 0.32),
+    "lead": (0.26, 0.34),
+    "solo": (0.26, 0.34),
+    "vocal_texture": (0.26, 0.34),
+    "synth_lead": (0.26, 0.34),
+    "woodwinds": (0.26, 0.34),
+    "choir": (0.24, 0.32),
+    "guitar": (0.30, 0.38),
+    "brass": (0.30, 0.38),
+    "keys": (0.28, 0.36),
+    "drums": (0.36, 0.44),
+    "bass": (0.36, 0.44),
+    "percussion": (0.34, 0.42),
+}
+
+MELODIC_SOLO_ROLES = frozenset(
+    {
+        "brass",
+        "strings",
+        "synth_lead",
+        "lead",
+        "solo",
+        "guitar",
+        "woodwinds",
+        "vocal_texture",
+        "choir",
+    }
+)
+
+DEMUCS_BLEED_STRIP_ROLES = frozenset({"brass", "strings", "woodwinds", "vocal_texture"})
 
 ROLE_TARGET_LUFS: Dict[str, float] = {
     "strings": -18.0,
     "pad": -18.0,
+    "choir": -18.0,
     "lead": -16.0,
     "solo": -16.0,
+    "synth_lead": -16.0,
     "brass": -16.0,
     "guitar": -16.0,
+    "woodwinds": -16.0,
     "vocal_texture": -16.0,
+    "keys": -16.0,
+    "drums": -14.0,
+    "bass": -15.0,
+    "percussion": -16.0,
 }
 
 # Soft-knee safety ceiling: -2.0 dBFS (~0.7943), strictly below neural_stem.py's 0.841 cap.
@@ -80,49 +131,262 @@ CALIBRATION_REL_GATE_DB = -10.0
 CALIBRATION_SILENCE_PEAK_LINEAR = 1e-4
 CALIBRATION_SILENCE_LUFS = -55.0
 
-STEM_ROLE_STYLE_HINTS: Dict[str, str] = {
-    "lead": (
-        "isolated solo lead stem only, expressive solo lead melody, clear front-of-mix articulation, "
-        "musical phrasing with rests, no drums, no percussion, no bass, no rhythm section"
+# Front-loaded concrete acoustic/instrument timbral descriptors (Slice 17C).
+# Concrete instrument nouns MUST appear first so UMT5 embeddings anchor on the
+# target instrument rather than leaking piano/keys from the conditioning bed.
+ROLE_PROMPTS: Dict[str, str] = {
+    "brass": (
+        "solo brass horn section, trumpet, trombone, french horn, "
+        "warm punchy brassy horn swells, bold brass stabs, brass ensemble only, "
+        "bright metallic brassy attack, crisp breath articulation"
     ),
     "strings": (
-        "isolated solo strings stem only, lush acoustic orchestral string section swell, "
-        "warm bowing dynamics, natural room air, no drums, no percussion, no bass, no rhythm section"
+        "solo orchestral string section, violin, viola, cello, "
+        "lush bowed string swells, expressive legato bowing dynamics, "
+        "acoustic chamber strings only, natural wood resonance"
     ),
-    "pad": (
-        "isolated solo pad stem only, evolving lush atmospheric pad texture, wide stereo warmth, "
-        "smooth harmonic glue, no drums, no percussion, no bass, no rhythm section"
+    "synth_lead": (
+        "solo analog synthesizer lead, monophonic sawtooth and square synth melody, "
+        "expressive portamento glide, resonant filter sweep, solo synth lead only"
     ),
-    "brass": (
-        "isolated solo brass stem only, authentic warm studio brass horn section stabs and swells, "
-        "crisp breath articulation, no drums, no percussion, no bass, no rhythm section"
-    ),
-    "vocal_texture": (
-        "isolated solo vocal texture stem only, ethereal wordless vocal chop texture and airy choir "
-        "harmonies, soulful ambience, no drums, no percussion, no bass, no rhythm section"
-    ),
-    "guitar": (
-        "isolated solo guitar stem only, organic expressive guitar phrasing, realistic fret and pick "
-        "nuance, locked pocket, no drums, no percussion, no bass, no rhythm section"
+    "lead": (
+        "solo melodic lead instrument, expressive front-of-mix lead melody, "
+        "focused singing articulation, musical phrasing with rests, solo lead only"
     ),
     "solo": (
-        "isolated solo instrumental stem only, virtuosic expressive instrumental solo improvisation, "
-        "dynamic phrasing, spotlight tone, no drums, no percussion, no bass, no rhythm section"
+        "solo featured instrumental improvisation, virtuosic spotlight lead tone, "
+        "expressive dynamic phrasing and articulation, solo instrument only"
+    ),
+    "guitar": (
+        "solo electric and acoustic guitar, crisp pick and fret articulation, "
+        "expressive guitar riffs and melodic phrasing, realistic amp tone, solo guitar only"
+    ),
+    "woodwinds": (
+        "solo woodwind section, flute, clarinet, oboe, alto saxophone, "
+        "organic airy reed and breath articulation, expressive woodwind phrasing, woodwinds only"
+    ),
+    "vocal_texture": (
+        "solo ethereal wordless vocal texture, airy breathy voice harmonies, "
+        "soulful vocal chops and sustained vocalise vowels, solo voice texture only"
+    ),
+    "choir": (
+        "solo vocal choir ensemble, rich SATB choral harmonies, "
+        "warm resonant choir swells, blended human voices, choir ensemble only"
+    ),
+    "drums": (
+        "solo studio drum kit, punchy kick drum, crisp snare crack, "
+        "tight hi-hats and overhead cymbals, locked pocket drum groove, drums only"
+    ),
+    "bass": (
+        "solo electric and analog synth bassline, deep punchy low-end foundation, "
+        "tight fingered and plucked bass groove, solo bass only"
+    ),
+    "percussion": (
+        "solo hand percussion ensemble, congas, bongos, shakers, tambourine, rimshots, "
+        "crisp rhythmic pocket percussion, percussion only"
+    ),
+    "keys": (
+        "solo electric piano and acoustic keys, warm Rhodes, Wurlitzer, grand piano voicings, "
+        "soulful harmonic chord comping, solo keyboard only"
+    ),
+    "pad": (
+        "solo atmospheric synthesizer pad, evolving lush ambient harmonic texture, "
+        "wide stereo warmth, slow smooth filter swell, solo pad only"
     ),
 }
+
+# Backward-compatible alias preserved for Slice 12/15/16A callers.
+STEM_ROLE_STYLE_HINTS: Dict[str, str] = ROLE_PROMPTS
+
+ROLE_NEGATIVE_PROMPTS: Dict[str, str] = {
+    "brass": (
+        "piano, electric piano, rhodes, wurlitzer, keyboard, keys, organ, clavinet, synth keys, "
+        "acoustic guitar, electric guitar, strings, choir, vocals, "
+        + DEFAULT_NEGATIVE_PROMPT
+    ),
+    "strings": (
+        "piano, electric piano, rhodes, keyboard, keys, organ, brass, trumpet, trombone, "
+        "saxophone, guitar, vocals, "
+        + DEFAULT_NEGATIVE_PROMPT
+    ),
+    "synth_lead": (
+        "piano, electric piano, rhodes, acoustic piano, acoustic guitar, brass, choir, "
+        + DEFAULT_NEGATIVE_PROMPT
+    ),
+    "lead": (
+        "piano chords, electric piano, rhodes chords, rhythm guitar, choir, "
+        + DEFAULT_NEGATIVE_PROMPT
+    ),
+    "solo": (
+        "piano chords, electric piano, rhodes chords, rhythm guitar, choir, "
+        + DEFAULT_NEGATIVE_PROMPT
+    ),
+    "guitar": (
+        "piano, electric piano, rhodes, keyboard, brass, horns, strings, vocals, "
+        + DEFAULT_NEGATIVE_PROMPT
+    ),
+    "woodwinds": (
+        "piano, electric piano, rhodes, keyboard, brass, trumpet, trombone, electric guitar, "
+        + DEFAULT_NEGATIVE_PROMPT
+    ),
+    "vocal_texture": (
+        "piano, electric piano, rhodes, keyboard, brass, trumpet, guitar, "
+        + DEFAULT_NEGATIVE_PROMPT
+    ),
+    "choir": (
+        "piano, electric piano, rhodes, keyboard, brass, guitar, synth lead, "
+        + DEFAULT_NEGATIVE_PROMPT
+    ),
+    "drums": (
+        "piano, electric piano, keyboard, guitar, bassline, sub bass, strings, brass, "
+        "vocals, melody, chords, full band mix, crowd noise"
+    ),
+    "bass": (
+        "drums, drum kit, kick drum, snare, hi-hat, percussion, piano, keyboard, "
+        "guitar, brass, strings, vocals, full band mix, crowd noise"
+    ),
+    "percussion": (
+        "piano, keyboard, guitar, bassline, sub bass, strings, brass, vocals, "
+        "melody, chords, full band mix, crowd noise"
+    ),
+    "keys": (
+        "brass, trumpet, saxophone, vocals, choir, "
+        + DEFAULT_NEGATIVE_PROMPT
+    ),
+    "pad": (
+        "staccato piano, brass stabs, vocals, lead guitar, "
+        + DEFAULT_NEGATIVE_PROMPT
+    ),
+}
+
+_KNOWN_MODES: Tuple[str, ...] = (
+    "major pentatonic",
+    "minor pentatonic",
+    "harmonic minor",
+    "melodic minor",
+    "natural minor",
+    "whole tone",
+    "mixolydian",
+    "phrygian",
+    "aeolian",
+    "locrian",
+    "dorian",
+    "lydian",
+    "ionian",
+    "pentatonic",
+    "chromatic",
+    "blues",
+    "major",
+    "minor",
+)
+_MODE_ALIASES: Dict[str, str] = {
+    "maj": "major",
+    "min": "minor",
+    "m": "minor",
+}
+_SPACE_KEY_RE = re.compile(r"^([A-Ga-g][#b\u266f\u266d]?)\s+(.+)$")
+_COMPACT_KEY_RE = re.compile(r"^([A-Ga-g][#b\u266f\u266d]?)(maj|min|m)$")
+_PLAIN_KEY_RE = re.compile(r"^([A-Ga-g][#b\u266f\u266d]?)$")
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 
 
-def map_conditioning_strength(role: str, conditioning_mix_level: float = 0.7) -> float:
+def _extract_mode_token(text: str) -> Optional[str]:
+    low = " ".join(str(text or "").strip().lower().replace("_", " ").replace("-", " ").split())
+    if not low:
+        return None
+    for known in _KNOWN_MODES:
+        if re.search(rf"\b{re.escape(known)}\b", low):
+            return known
+    for token in low.split():
+        if token in _MODE_ALIASES:
+            return _MODE_ALIASES[token]
+    return None
+
+
+def normalize_key_and_mode(key: str, mode: str = "minor") -> Tuple[str, str]:
+    """Split compound key strings like ``("G dorian", "minor") -> ("G", "dorian")``.
+
+    Guarantees prompts never emit duplicated mode tokens such as ``"key of G dorian minor"``
+    or ``"key of C minor minor"``.
+    """
+    raw_key = " ".join(str(key or "").strip().split())
+    raw_mode = " ".join(str(mode or "").strip().split())
+
+    if not raw_key:
+        norm_mode = _extract_mode_token(raw_mode) or (raw_mode.lower() if raw_mode else "minor")
+        return "C", norm_mode
+
+    # Check explicit space-separated compound form first (e.g. "G dorian", "F# phrygian", "C minor")
+    space_match = _SPACE_KEY_RE.match(raw_key)
+    if space_match:
+        root = space_match.group(1)
+        root_norm = root[0].upper() + root[1:].replace("\u266f", "#").replace("\u266d", "b")
+        remainder = space_match.group(2).strip()
+        embedded_mode = _extract_mode_token(remainder)
+        if embedded_mode:
+            return root_norm, embedded_mode
+        fallback_mode = _extract_mode_token(raw_mode) or remainder.lower() or "minor"
+        return root_norm, fallback_mode
+
+    # Check compact suffix form (e.g. "Am", "F#m", "Cmaj", "Gmin")
+    compact_match = _COMPACT_KEY_RE.match(raw_key)
+    if compact_match:
+        root = compact_match.group(1)
+        root_norm = root[0].upper() + root[1:].replace("\u266f", "#").replace("\u266d", "b")
+        suffix = compact_match.group(2).lower()
+        return root_norm, _MODE_ALIASES.get(suffix, "minor")
+
+    # Plain root note (e.g. "G", "F#", "Bb")
+    plain_match = _PLAIN_KEY_RE.match(raw_key)
+    if plain_match:
+        root = plain_match.group(1)
+        root_norm = root[0].upper() + root[1:].replace("\u266f", "#").replace("\u266d", "b")
+    else:
+        root_norm = raw_key
+
+    # Normalize mode and deduplicate repeated tokens (e.g. "minor minor" or "G dorian")
+    norm_mode = _extract_mode_token(raw_mode)
+    if not norm_mode:
+        tokens = raw_mode.lower().split()
+        deduped: list[str] = []
+        for tok in tokens:
+            if tok != root_norm.lower() and (not deduped or deduped[-1] != tok):
+                deduped.append(tok)
+        norm_mode = " ".join(deduped) if deduped else "minor"
+    return root_norm, norm_mode
+
+
+def build_ace_step_negative_prompt(role: str) -> str:
+    """Return a role-tailored anti-bleed negative prompt for forks/models that accept it."""
+    norm_role = str(role or "lead").strip().lower()
+    return ROLE_NEGATIVE_PROMPTS.get(norm_role, DEFAULT_NEGATIVE_PROMPT)
+
+
+def map_conditioning_strength(
+    role: str,
+    conditioning_mix_level: float = 0.7,
+    conditioning_mode: Optional[str] = None,
+) -> float:
     """Map user ``conditioning_mix_level`` [0..1] into role-calibrated ACE-Step strength [0.18..0.52].
 
-    Default ``0.7`` lands cleanly inside each role's low-bleed sweet spot:
+    Default ``0.7`` (when ``conditioning_mode`` is omitted / ``"rhythm_bed"``) lands cleanly
+    inside each role's Slice 15 sweet spot:
     - ``pad`` / ``strings`` -> ``0.28..0.35``
     - ``lead`` / ``solo`` / ``vocal_texture`` -> ``0.30..0.40``
     - ``guitar`` / ``brass`` -> ``0.38..0.45``
+
+    When ``conditioning_mode == "drums_bass_only"``, uses ``DRUMS_BASS_ONLY_STRENGTH_BANDS``
+    for clean pocket locking against a pure Drums+Bass bed with reduced timbre bleed.
     """
-    lo, hi = ROLE_STRENGTH_BANDS.get(str(role or "").strip().lower(), (0.30, 0.40))
+    norm_role = str(role or "").strip().lower()
+    norm_mode = str(conditioning_mode or "").strip().lower()
+    bands = (
+        DRUMS_BASS_ONLY_STRENGTH_BANDS
+        if norm_mode == "drums_bass_only"
+        else ROLE_STRENGTH_BANDS
+    )
+    lo, hi = bands.get(norm_role, (0.30, 0.40))
     mid = 0.5 * (lo + hi)
     try:
         mix = float(conditioning_mix_level)
@@ -133,6 +397,172 @@ def map_conditioning_strength(role: str, conditioning_mix_level: float = 0.7) ->
     mix = max(0.0, min(1.0, mix))
     mapped = mid + (mix - 0.7) * 0.35
     return round(max(0.18, min(0.52, mapped)), 4)
+
+
+def compute_ace_step_a2a_params(
+    *,
+    role: str,
+    base_infer_step: int = 27,
+    guidance_scale: float = 7.5,
+    audio2audio_enable: bool = False,
+    conditioning_mix_level: float = 0.7,
+    conditioning_mode: Optional[str] = None,
+    effective_strength: Optional[float] = None,
+    cfg_type: str = "apg",
+    pipeline_params: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Compute Slice 17C ACE-Step A2A diffusion parameters for reliable instrument adherence.
+
+    Fixes three verified stock ACE-Step v1 A2A failure modes:
+    1. Forces ``guidance_interval = 1.0`` during A2A so CFG steers instrument timbre from step 0.
+    2. Compensates ``infer_step`` for A2A start-timestep truncation
+       ``min(60, max(base_infer_step, round(base_infer_step / max(0.35, 1.0 - effective_strength))))``.
+    3. Enforces an APG guidance floor during A2A (``>= 13.5`` for melodic/timbral solo roles,
+       ``>= 12.0`` for general A2A) while preserving any higher caller-requested ``guidance_scale``.
+    4. Gates ``negative_prompt`` strictly on ``"negative_prompt" in pipeline_params`` so stock
+       ACE-Step v1 never raises ``TypeError``.
+    """
+    norm_role = str(role or "lead").strip().lower()
+    base_steps = max(8, int(base_infer_step))
+    try:
+        req_guidance = float(guidance_scale)
+        if not math.isfinite(req_guidance) or req_guidance < 0.0:
+            req_guidance = 7.5
+    except (TypeError, ValueError):
+        req_guidance = 7.5
+
+    sig_set = set(pipeline_params) if pipeline_params is not None else set()
+    include_negative_prompt = "negative_prompt" in sig_set
+    include_guidance_interval = (
+        ("guidance_interval" in sig_set) if pipeline_params is not None else True
+    )
+    neg_prompt = build_ace_step_negative_prompt(norm_role)
+
+    if audio2audio_enable:
+        if effective_strength is not None:
+            try:
+                eff_strength = float(effective_strength)
+                if not math.isfinite(eff_strength):
+                    eff_strength = map_conditioning_strength(
+                        norm_role, conditioning_mix_level, conditioning_mode=conditioning_mode
+                    )
+            except (TypeError, ValueError):
+                eff_strength = map_conditioning_strength(
+                    norm_role, conditioning_mix_level, conditioning_mode=conditioning_mode
+                )
+            eff_strength = round(max(0.0, min(0.95, eff_strength)), 4)
+        else:
+            eff_strength = map_conditioning_strength(
+                norm_role, conditioning_mix_level, conditioning_mode=conditioning_mode
+            )
+
+        denom = max(0.35, 1.0 - eff_strength)
+        effective_infer_step = min(60, max(base_steps, int(round(base_steps / denom))))
+        guidance_interval = 1.0
+
+        norm_cfg = str(cfg_type or "apg").strip().lower()
+        if norm_cfg == "apg":
+            apg_floor = 13.5 if norm_role in MELODIC_SOLO_ROLES else 12.0
+            effective_guidance_scale = max(req_guidance, apg_floor)
+        else:
+            effective_guidance_scale = req_guidance
+    else:
+        eff_strength = None
+        effective_infer_step = base_steps
+        effective_guidance_scale = req_guidance
+        guidance_interval = 0.5
+
+    return {
+        "audio2audio_enable": bool(audio2audio_enable),
+        "effective_infer_step": int(effective_infer_step),
+        "effective_guidance_scale": round(float(effective_guidance_scale), 4),
+        "guidance_interval": float(guidance_interval),
+        "effective_ref_audio_strength": eff_strength,
+        "negative_prompt": neg_prompt if include_negative_prompt else None,
+        "include_negative_prompt": include_negative_prompt,
+        "include_guidance_interval": include_guidance_interval,
+        "role_adherence_version": ROLE_ADHERENCE_VERSION,
+    }
+
+
+def strip_bleed_with_demucs(
+    wav_bytes: bytes,
+    *,
+    role: str,
+    audio2audio_enabled: bool = True,
+    enabled: bool = True,
+    piano_attenuation_db: float = -18.0,
+) -> Tuple[bytes, bool]:
+    """Optionally attenuate piano/rhythm bleed using lazy-imported Demucs (``htdemucs_6s``).
+
+    Active ONLY when ``enabled=True``, ``audio2audio_enabled=True``, ``role`` is a
+    non-keyboard melodic role (``brass``, ``strings``, ``woodwinds``, ``vocal_texture``),
+    and ``demucs`` + ``torch`` are installed in the runtime venv. Gracefully no-ops
+    returning ``(wav_bytes, False)`` with zero error when Demucs is absent.
+    """
+    if not enabled or not audio2audio_enabled:
+        return wav_bytes, False
+
+    norm_role = str(role or "").strip().lower()
+    if norm_role not in DEMUCS_BLEED_STRIP_ROLES:
+        return wav_bytes, False
+
+    try:
+        import torch  # type: ignore[import-not-found]
+        import demucs.api  # type: ignore[import-not-found]
+    except ImportError:
+        return wav_bytes, False
+
+    try:
+        nchannels, sampwidth, sample_rate, nframes = _inspect_wav_header(wav_bytes)
+        if nframes <= 0 or nchannels < 1 or sample_rate < 1:
+            return wav_bytes, False
+        with wave.open(io.BytesIO(wav_bytes), "rb") as reader:
+            raw_frames = reader.readframes(nframes)
+        floats = _decode_pcm_float(raw_frames, sampwidth, nframes * nchannels)
+        wav_tensor = torch.tensor(floats, dtype=torch.float32).reshape(nframes, nchannels).T
+        if wav_tensor.shape[0] == 1:
+            wav_tensor = wav_tensor.repeat(2, 1)
+
+        separator = demucs.api.Separator(model="htdemucs_6s")
+        _, separated = separator.separate_tensor(wav_tensor, sr=sample_rate)
+
+        if norm_role == "vocal_texture" and "vocals" in separated:
+            chosen = separated["vocals"]
+        else:
+            other = separated.get("other")
+            drums = separated.get("drums")
+            bass = separated.get("bass")
+            piano = separated.get("piano")
+            if other is None:
+                return wav_bytes, False
+            raw_rms = float(torch.sqrt(torch.mean(wav_tensor * wav_tensor)).item())
+            other_rms = float(torch.sqrt(torch.mean(other * other)).item())
+            # 18 dB drop safety guard: fall back to targeted bleed subtraction
+            if raw_rms > 1e-6 and other_rms < raw_rms * (10.0 ** (-18.0 / 20.0)):
+                chosen = wav_tensor
+                if drums is not None:
+                    chosen = chosen - drums
+                if bass is not None:
+                    chosen = chosen - bass
+                if piano is not None:
+                    atten_lin = max(0.0, min(1.0, 10.0 ** (float(piano_attenuation_db) / 20.0)))
+                    chosen = chosen - piano * (1.0 - atten_lin)
+            else:
+                chosen = other
+
+        if nchannels == 1 and chosen.shape[0] > 1:
+            chosen = chosen.mean(dim=0, keepdim=True)
+        out_pcm = _encode_pcm_float(chosen.T.contiguous().reshape(-1).tolist(), sampwidth)
+        out_buf = io.BytesIO()
+        with wave.open(out_buf, "wb") as writer:
+            writer.setnchannels(nchannels)
+            writer.setsampwidth(sampwidth)
+            writer.setframerate(sample_rate)
+            writer.writeframes(out_pcm)
+        return out_buf.getvalue(), True
+    except Exception:
+        return wav_bytes, False
 
 
 def _resolve_dtype(dtype: str) -> str:
@@ -615,27 +1045,51 @@ def _resample_pcm_frames(
     return _encode_pcm_float(out_floats, sampwidth)
 
 
-def build_ace_step_caption(payload: Dict[str, Any]) -> str:
-    """Compose a musical, BPM/key-locked ACE-Step conditioning prompt from ``neural_stem_v1``."""
-    role = str(payload.get("role", "lead")).strip()
-    user_prompt = str(payload.get("prompt", "")).strip()
-    genre = str(payload.get("genre", "")).strip()
-    bpm = float(payload.get("bpm", 120.0))
-    key = str(payload.get("key", "C")).strip()
-    mode = str(payload.get("mode", "minor")).strip()
-    role_hint = STEM_ROLE_STYLE_HINTS.get(role, f"isolated {role} stem")
+def build_stem_caption(
+    role: str,
+    prompt: str = "",
+    *,
+    genre: str = "",
+    bpm: float = 120.0,
+    key: str = "C",
+    mode: str = "minor",
+) -> str:
+    """Compose a front-loaded, instrument-anchored ACE-Step caption with deduplicated key/mode."""
+    norm_role = str(role or "lead").strip().lower()
+    user_prompt = str(prompt or "").strip()
+    genre_clean = str(genre or "").strip()
+    try:
+        bpm_val = float(bpm)
+        if not math.isfinite(bpm_val) or bpm_val <= 0.0:
+            bpm_val = 120.0
+    except (TypeError, ValueError):
+        bpm_val = 120.0
+
+    norm_key, norm_mode = normalize_key_and_mode(key, mode)
+    role_prompt = ROLE_PROMPTS.get(norm_role, f"solo {norm_role} instrument stem only")
 
     parts = [
-        f"isolated {role} instrumental stem",
-        role_hint,
+        role_prompt,
         user_prompt,
     ]
-    if genre:
-        parts.append(f"{genre} style")
-    parts.append(f"{bpm:.1f} BPM")
-    parts.append(f"key of {key} {mode}")
-    parts.append("clean isolated single-instrument studio stem, no drums, no percussion, no bass, tempo locked")
+    if genre_clean:
+        parts.append(f"{genre_clean} style")
+    parts.append(f"{bpm_val:.1f} BPM")
+    parts.append(f"key of {norm_key} {norm_mode}")
+    parts.append("isolated single-instrument studio stem, tempo locked")
     return ", ".join(p for p in parts if p)
+
+
+def build_ace_step_caption(payload: Dict[str, Any]) -> str:
+    """Compose a musical, BPM/key-locked ACE-Step conditioning prompt from ``neural_stem_v1``."""
+    return build_stem_caption(
+        role=str(payload.get("role", "lead")).strip(),
+        prompt=str(payload.get("prompt", "")).strip(),
+        genre=str(payload.get("genre", "")).strip(),
+        bpm=float(payload.get("bpm", 120.0)),
+        key=str(payload.get("key", "C")).strip(),
+        mode=str(payload.get("mode", "minor")).strip(),
+    )
 
 
 class AceStepRuntime:
@@ -686,6 +1140,7 @@ class AceStepRuntime:
             now_mono + float(self.idle_offload_seconds) if self.idle_offload_seconds > 0 else 0.0
         )
         self.requests_served: int = 0
+        self.last_generation_metadata: Dict[str, Any] = {}
 
     def _emit_stage(self, state: str, progress: float, detail: str) -> None:
         with self._state_lock:
@@ -1060,24 +1515,40 @@ class AceStepRuntime:
         except (TypeError, ValueError, AttributeError):
             return set()
 
-    def _maybe_isolate_stem(self, wav_bytes: bytes, role: str) -> bytes:
+    def _maybe_isolate_stem(
+        self,
+        wav_bytes: bytes,
+        role: str,
+        *,
+        audio2audio_enabled: bool = False,
+    ) -> Tuple[bytes, bool]:
         """Optionally isolate the target stem with lazy-imported Demucs on GPU.
 
         Always falls back cleanly to ``wav_bytes`` if ``demucs`` is unavailable or
-        ``self.isolate_stem == "off"``. For melodic roles, falls back from ``other``
-        to ``raw_mix - drums - bass`` if ``other`` drops > 18 dB in energy.
+        ``self.isolate_stem == "off"``. For non-keyboard melodic roles during A2A,
+        runs ``strip_bleed_with_demucs`` (``htdemucs_6s``) to attenuate piano/rhythm bleed.
         """
         if self.isolate_stem == "off":
-            return wav_bytes
+            return wav_bytes, False
+
+        norm_role = str(role or "lead").strip().lower()
+        if audio2audio_enabled and norm_role in DEMUCS_BLEED_STRIP_ROLES:
+            stripped_wav, applied = strip_bleed_with_demucs(
+                wav_bytes,
+                role=norm_role,
+                audio2audio_enabled=True,
+                enabled=True,
+            )
+            if applied or self.isolate_stem == "auto":
+                return stripped_wav, applied
 
         try:
             import torch  # type: ignore[import-not-found]
             import demucs.api  # type: ignore[import-not-found]
         except ImportError:
-            return wav_bytes
+            return wav_bytes, False
 
-        norm_role = str(role or "lead").strip().lower()
-        model_name = "htdemucs_6s" if norm_role == "guitar" else "htdemucs"
+        model_name = "htdemucs_6s" if norm_role in ("guitar", "brass", "strings", "woodwinds") else "htdemucs"
         try:
             nchannels, sampwidth, sample_rate, nframes = _inspect_wav_header(wav_bytes)
             with wave.open(io.BytesIO(wav_bytes), "rb") as reader:
@@ -1099,7 +1570,7 @@ class AceStepRuntime:
                 drums = separated.get("drums")
                 bass = separated.get("bass")
                 if other is None:
-                    return wav_bytes
+                    return wav_bytes, False
                 raw_rms = float(torch.sqrt(torch.mean(wav_tensor * wav_tensor)).item())
                 other_rms = float(torch.sqrt(torch.mean(other * other)).item())
                 # 18 dB drop threshold: 10 ** (-18 / 20) ~= 0.12589
@@ -1122,14 +1593,14 @@ class AceStepRuntime:
                 writer.setsampwidth(sampwidth)
                 writer.setframerate(sample_rate)
                 writer.writeframes(out_pcm)
-            return out_buf.getvalue()
+            return out_buf.getvalue(), True
         except Exception:
             if self.isolate_stem == "demucs":
                 raise
-            return wav_bytes
+            return wav_bytes, False
 
-    def generate_wav_bytes(self, payload: Dict[str, Any]) -> bytes:
-        """Run ACE-Step inference, calibrate stem loudness, and return verified PCM WAV bytes."""
+    def generate_wav_with_metadata(self, payload: Dict[str, Any]) -> Tuple[bytes, Dict[str, Any]]:
+        """Run ACE-Step inference and return ``(conformed_wav_bytes, telemetry_metadata)``."""
         role = str(payload.get("role", "lead")).strip().lower()
         with self._pipeline_lock:
             with self._state_lock:
@@ -1146,6 +1617,10 @@ class AceStepRuntime:
                     self.progress = 1.0
                     self.stage_detail = f"Generating {role} stem..."
 
+                norm_key, norm_mode = normalize_key_and_mode(
+                    str(payload.get("key", "C")),
+                    str(payload.get("mode", "minor")),
+                )
                 caption = build_ace_step_caption(payload)
                 duration_seconds = float(payload.get("duration_seconds", 16.0))
                 target_sample_rate = int(payload.get("sample_rate", 44100))
@@ -1158,6 +1633,8 @@ class AceStepRuntime:
                     seed = int(seed_raw)
 
                 cond_b64 = payload.get("conditioning_audio_base64")
+                cond_mode_raw = payload.get("conditioning_mode")
+                cond_mode = str(cond_mode_raw).strip().lower() if cond_mode_raw else None
                 mix_level = float(payload.get("conditioning_mix_level", 0.7))
                 sig_params = self._pipeline_call_params()
 
@@ -1169,25 +1646,39 @@ class AceStepRuntime:
                         cond_file.write_bytes(base64.b64decode(cond_b64))
                         cond_wav_path = str(cond_file)
 
+                    audio2audio_enabled = cond_wav_path is not None
+                    a2a = compute_ace_step_a2a_params(
+                        role=role,
+                        base_infer_step=self.infer_steps,
+                        guidance_scale=guidance_scale,
+                        audio2audio_enable=audio2audio_enabled,
+                        conditioning_mix_level=mix_level,
+                        conditioning_mode=cond_mode,
+                        cfg_type="apg",
+                        pipeline_params=sig_params,
+                    )
+
                     kwargs: Dict[str, Any] = {
                         "audio_duration": duration_seconds,
                         "prompt": caption,
                         "lyrics": "[instrumental]",
-                        "infer_step": self.infer_steps,
-                        "guidance_scale": guidance_scale,
+                        "infer_step": a2a["effective_infer_step"],
+                        "guidance_scale": a2a["effective_guidance_scale"],
                         "manual_seeds": [seed],
                         "save_path": str(out_wav),
                     }
-                    if "negative_prompt" in sig_params:
-                        kwargs["negative_prompt"] = DEFAULT_NEGATIVE_PROMPT
+                    if a2a["include_negative_prompt"] and a2a["negative_prompt"]:
+                        kwargs["negative_prompt"] = a2a["negative_prompt"]
                     if "cfg_type" in sig_params:
                         kwargs["cfg_type"] = "apg"
                     if "use_erg_tag" in sig_params:
                         kwargs["use_erg_tag"] = True
+                    if audio2audio_enabled and a2a["include_guidance_interval"]:
+                        kwargs["guidance_interval"] = a2a["guidance_interval"]
 
                     if cond_wav_path is not None:
                         # Audio-to-audio rhythmic & harmonic conditioning against Apollo's bed WAV.
-                        strength = map_conditioning_strength(role, mix_level)
+                        strength = float(a2a["effective_ref_audio_strength"])
                         if "audio2audio_enable" in sig_params:
                             kwargs["audio2audio_enable"] = True
                             if "task" in sig_params:
@@ -1210,7 +1701,11 @@ class AceStepRuntime:
                     if raw_wav is None:
                         raise RuntimeError("ACE-Step pipeline completed without producing a WAV file.")
 
-                    isolated_wav = self._maybe_isolate_stem(raw_wav, role)
+                    isolated_wav, demucs_applied = self._maybe_isolate_stem(
+                        raw_wav,
+                        role,
+                        audio2audio_enabled=audio2audio_enabled,
+                    )
                     calibrated_wav = _calibrate_stem_loudness_pcm(
                         isolated_wav,
                         role,
@@ -1221,9 +1716,23 @@ class AceStepRuntime:
                         target_sample_rate=target_sample_rate,
                         target_duration_seconds=duration_seconds,
                     )
+                    metadata: Dict[str, Any] = {
+                        "effective_infer_step": int(a2a["effective_infer_step"]),
+                        "effective_guidance_scale": float(a2a["effective_guidance_scale"]),
+                        "guidance_interval": float(a2a["guidance_interval"]),
+                        "effective_ref_audio_strength": a2a["effective_ref_audio_strength"],
+                        "normalized_key": norm_key,
+                        "normalized_mode": norm_mode,
+                        "conditioning_mode": cond_mode,
+                        "audio2audio_enable": bool(audio2audio_enabled),
+                        "negative_prompt_supported": bool(a2a["include_negative_prompt"]),
+                        "demucs_bleed_stripped": bool(demucs_applied),
+                        "role_adherence_version": ROLE_ADHERENCE_VERSION,
+                    }
                     with self._state_lock:
                         self.requests_served += 1
-                    return conformed_wav
+                        self.last_generation_metadata = dict(metadata)
+                    return conformed_wav, metadata
             finally:
                 with self._state_lock:
                     self.active_requests = max(0, self.active_requests - 1)
@@ -1237,6 +1746,11 @@ class AceStepRuntime:
                         self.state = "error"
                     else:
                         self.state = "idle_cold"
+
+    def generate_wav_bytes(self, payload: Dict[str, Any]) -> bytes:
+        """Run ACE-Step inference, calibrate stem loudness, and return verified PCM WAV bytes."""
+        wav_bytes, _ = self.generate_wav_with_metadata(payload)
+        return wav_bytes
 
 
 def _prefers_json(accept_header: Optional[str]) -> bool:
@@ -1449,11 +1963,26 @@ def create_app(
 
         schema_version: Literal["neural_stem_v1"] = NEURAL_STEM_CONTRACT_VERSION
         request_id: str = Field(default="", max_length=128)
-        role: Literal["lead", "strings", "pad", "brass", "vocal_texture", "guitar", "solo"]
+        role: Literal[
+            "lead",
+            "strings",
+            "pad",
+            "brass",
+            "vocal_texture",
+            "guitar",
+            "solo",
+            "synth_lead",
+            "woodwinds",
+            "choir",
+            "drums",
+            "bass",
+            "percussion",
+            "keys",
+        ]
         prompt: str = Field(..., min_length=1, max_length=2000)
         genre: str = Field(default="", max_length=128)
         bpm: float = Field(default=120.0, ge=30.0, le=240.0)
-        key: str = Field(default="C", min_length=1, max_length=16)
+        key: str = Field(default="C", min_length=1, max_length=32)
         mode: str = Field(default="minor", min_length=1, max_length=32)
         start_bar: int = Field(default=1, ge=1)
         duration_bars: int = Field(default=8, ge=1, le=128)
@@ -1461,6 +1990,7 @@ def create_app(
         conditioning_audio_path: Optional[str] = None
         conditioning_audio_base64: Optional[str] = None
         conditioning_mix_level: float = Field(default=0.7, ge=0.0, le=1.0)
+        conditioning_mode: Optional[str] = Field(default=None, max_length=64)
         seed: Optional[int] = None
         sample_rate: int = Field(default=44100, ge=8000, le=192000)
         guidance_scale: float = Field(default=7.5, ge=0.0, le=30.0)
@@ -1625,6 +2155,7 @@ def create_app(
             threading.Thread(target=_trigger, name="apollo-acestep-shutdown", daemon=True).start()
         return {"ok": True, "shutting_down": True}
 
+    @app.post("/v1/generate-stem")
     @app.post("/v1/stems/generate")
     def generate_stem(
         raw_body: Dict[str, Any] = Body(...),
@@ -1652,7 +2183,7 @@ def create_app(
             }
 
         try:
-            wav_bytes = runtime.generate_wav_bytes(body.model_dump(mode="python"))
+            wav_bytes, gen_metadata = runtime.generate_wav_with_metadata(body.model_dump(mode="python"))
             try:
                 _, _, actual_sr, actual_frames = _inspect_wav_header(wav_bytes)
                 actual_duration = round(actual_frames / float(actual_sr), 4) if actual_sr > 0 else body.duration_seconds
@@ -1673,6 +2204,7 @@ def create_app(
                 "license_id": runtime.license_id,
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "error_message": "",
+                "metadata": gen_metadata,
             }
         except Exception as exc:
             return {

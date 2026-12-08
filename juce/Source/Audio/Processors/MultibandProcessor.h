@@ -36,7 +36,7 @@ namespace Audio
 
         void prepareToPlay(double sampleRate, int samplesPerBlock) override
         {
-            currentSampleRate = sampleRate > 0.0 ? sampleRate : 44100.0;
+            currentSampleRate = (std::isfinite(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 44100.0;
             preparedBlockSize = juce::jmax(64, samplesPerBlock > 0 ? samplesPerBlock : 512);
 
             bandLow.setSize(2, preparedBlockSize, false, true, false);
@@ -47,6 +47,7 @@ namespace Audio
             cachedHighHz = -1.0f;
             syncFilterCoefficientsIfNeeded();
             reset();
+            prepared = true;
         }
 
         void reset() override
@@ -67,12 +68,17 @@ namespace Audio
 
         void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
         {
-            if (!enabled.load(std::memory_order_relaxed))
+            if (!prepared || !enabled.load(std::memory_order_relaxed))
                 return;
 
             const int totalSamples = buffer.getNumSamples();
             const int numCh = juce::jmin(2, buffer.getNumChannels());
-            if (totalSamples <= 0 || numCh <= 0)
+            const int bandSamples = juce::jmin(bandLow.getNumSamples(),
+                                               juce::jmin(bandMid.getNumSamples(), bandHigh.getNumSamples()));
+            if (totalSamples <= 0 || numCh <= 0 || bandSamples <= 0
+                || bandLow.getNumChannels() < numCh
+                || bandMid.getNumChannels() < numCh
+                || bandHigh.getNumChannels() < numCh)
                 return;
 
             syncFilterCoefficientsIfNeeded();
@@ -97,9 +103,7 @@ namespace Audio
             const float midW = midWidth.load(std::memory_order_relaxed);
             const float hiW = highWidth.load(std::memory_order_relaxed);
 
-            const int maxChunk = juce::jmax(1, juce::jmin(preparedBlockSize,
-                juce::jmin(bandLow.getNumSamples(),
-                           juce::jmin(bandMid.getNumSamples(), bandHigh.getNumSamples()))));
+            const int maxChunk = juce::jmax(1, juce::jmin(preparedBlockSize, bandSamples));
 
             for (int offset = 0; offset < totalSamples; offset += maxChunk)
             {
@@ -115,7 +119,7 @@ namespace Audio
 
                     for (int i = 0; i < chunkLen; ++i)
                     {
-                        const double x = static_cast<double>(src[i]);
+                        const double x = std::isfinite(src[i]) ? static_cast<double>(src[i]) : 0.0;
 
                         // Split 1 at xover_low_hz: Low_raw (LR4 LP) and MidHigh (LR4 HP)
                         const double loRaw = lpLow2.processSample(ch, lpLow1.processSample(ch, x));
@@ -339,9 +343,17 @@ namespace Audio
 
             inline double processSample(int ch, double x) noexcept
             {
+                if (!std::isfinite(x))
+                    x = 0.0;
                 const double y = b0 * x + z1[ch];
                 double nextZ1 = b1 * x - a1 * y + z2[ch];
                 double nextZ2 = b2 * x - a2 * y;
+                if (!std::isfinite(y) || !std::isfinite(nextZ1) || !std::isfinite(nextZ2))
+                {
+                    z1[ch] = 0.0;
+                    z2[ch] = 0.0;
+                    return 0.0;
+                }
                 if (std::abs(nextZ1) < 1e-18) nextZ1 = 0.0;
                 if (std::abs(nextZ2) < 1e-18) nextZ2 = 0.0;
                 z1[ch] = nextZ1;
@@ -366,12 +378,14 @@ namespace Audio
 
         void updateCrossoverCoefficients(double sr, double lowHz, double highHz) noexcept
         {
-            const double safeSr = sr > 0.0 ? sr : 44100.0;
+            const double safeSr = (std::isfinite(sr) && sr >= 8000.0) ? sr : 44100.0;
             const double nyquistGuard = safeSr * 0.45;
-            const double f1 = juce::jlimit(60.0, juce::jmin(600.0, nyquistGuard * 0.5), lowHz);
-            const double f2 = juce::jlimit(juce::jmax(1200.0, f1 * 1.5),
-                                           juce::jmin(10000.0, nyquistGuard),
-                                           highHz);
+            const double f1Lo = 60.0;
+            const double f1Hi = juce::jmax(f1Lo, juce::jmin(600.0, nyquistGuard * 0.5));
+            const double f1 = juce::jlimit(f1Lo, f1Hi, std::isfinite(lowHz) ? lowHz : 180.0);
+            const double f2Hi = juce::jmax(f1 * 1.1, juce::jmin(10000.0, nyquistGuard));
+            const double f2Lo = juce::jmin(f2Hi, juce::jmax(1200.0, f1 * 1.5));
+            const double f2 = juce::jlimit(f2Lo, f2Hi, std::isfinite(highHz) ? highHz : 3200.0);
 
             lpLow1.setButterworthLP2(safeSr, f1);
             lpLow2.setButterworthLP2(safeSr, f1);
@@ -398,6 +412,7 @@ namespace Audio
 
         double currentSampleRate = 44100.0;
         int preparedBlockSize = 512;
+        bool prepared = false;
         float cachedLowHz = 180.0f;
         float cachedHighHz = 3200.0f;
 

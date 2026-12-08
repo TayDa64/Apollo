@@ -82,6 +82,16 @@ public:
                           const juce::String& statusMsg = {},
                           bool autoSliceOnLoad = true);
 
+    /** Load an already-decoded shared sample buffer together with precomputed chop slices
+        (zero-copy handoff from AudioStemInspector / Stem Studio). */
+    void loadSharedSampleWithSlices(std::shared_ptr<const mmg::MpcPadSampleData> sample,
+                                    const std::vector<mmg::MpcChopSlice>& initialSlices,
+                                    double hintBpm = 0.0,
+                                    const juce::String& statusMsg = {});
+
+    int getNumSlices() const noexcept { return static_cast<int>(slices.size()); }
+    std::shared_ptr<const mmg::MpcPadSampleData> getLoadedSample() const noexcept { return loadedSample; }
+
     /** Delete/merge the currently selected slice (returns true if a slice was removed). */
     bool deleteSelectedSlice();
 
