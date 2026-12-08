@@ -5594,6 +5594,120 @@ void testSlice161StemPopOutPulseAndErrorContractGate()
 
     std::cout << "[PASS] Slice 16.1 Breathing Pulse, Local GPU Error Formatter & Inspector Polish gate passed!" << std::endl;
 }
+
+void testSlice162SynthAuditionAndMasterWavOverlayGate()
+{
+    std::cout << "[TEST 28] Slice 16.2: Standalone Synth Audition (Basic/Analog/Drums/Ensemble + Master WAV Overlay)..." << std::endl;
+
+    constexpr double sr = 48000.0;
+    constexpr int blockSize = 512;
+    ScopedTempDir tmp("apollo_s162_audition");
+
+    auto renderLiveBlocks = [&](mmg::AudioEngine& eng, int numBlocks) -> juce::AudioBuffer<float>
+    {
+        juce::AudioBuffer<float> full(2, numBlocks * blockSize);
+        full.clear();
+        juce::AudioBuffer<float> chunk(2, blockSize);
+        for (int b = 0; b < numBlocks; ++b)
+        {
+            chunk.clear();
+            juce::AudioSourceChannelInfo info(&chunk, 0, blockSize);
+            eng.getNextAudioBlock(info);
+            for (int ch = 0; ch < 2; ++ch)
+                full.copyFrom(ch, b * blockSize, chunk, ch, 0, blockSize);
+        }
+        return full;
+    };
+
+    // 1. Audition renders finite non-silent audio while transport is STOPPED across
+    //    Basic (default_sine), Analog (analog:classic_saw_lead), Drums (studio:gm_808_drum_kit),
+    //    and Ensemble (studio:warm_string_ensemble)
+    {
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(blockSize, sr);
+        while (engine.getNumTracks() < 4)
+            engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+
+        struct CaseSpec
+        {
+            const char* label;
+            int trackIdx;
+            const char* presetId;
+            int midiNote;
+            bool chordMode;
+        };
+        const CaseSpec cases[] = {
+            { "Basic",    0, "default_sine",              60, false },
+            { "Analog",   1, "analog:classic_saw_lead",   60, true  },
+            { "Drums",    2, "studio:gm_808_drum_kit",    36, false },
+            { "Ensemble", 3, "studio:warm_string_ensemble", 60, true }
+        };
+
+        for (const auto& c : cases)
+        {
+            EXPECT(!engine.isPlaying());
+            EXPECT(engine.loadTrackInstrument(c.trackIdx, c.presetId));
+            EXPECT(!engine.isTrackSynthAuditionActive(c.trackIdx));
+
+            engine.triggerTrackSynthAudition(c.trackIdx, c.midiNote, 0.85f, c.chordMode);
+            EXPECT(engine.isTrackSynthAuditionActive(c.trackIdx));
+
+            const auto buf = renderLiveBlocks(engine, 20); // ~213 ms
+            EXPECT(PerceptualProbe::allFinite(buf));
+            const double rms = PerceptualProbe::measureRms(buf, 0, buf.getNumSamples());
+            EXPECT(rms > 0.005);
+
+            engine.stopTrackSynthAudition(c.trackIdx);
+            EXPECT(!engine.isTrackSynthAuditionActive(c.trackIdx));
+            // Drain release tail before next case
+            (void)renderLiveBlocks(engine, 4);
+        }
+    }
+
+    // 2. Audition renders audibly even when playbackMode == Master WAV (both STOPPED and PLAYING)
+    {
+        const juce::File silentMasterWav = tmp.dir.getChildFile("silent_master_ref.wav");
+        juce::AudioBuffer<float> silentBuf(2, static_cast<int>(sr * 2.0));
+        silentBuf.clear();
+        EXPECT(writeWavFile(silentMasterWav, silentBuf, sr, 24));
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(blockSize, sr);
+        if (engine.getNumTracks() < 1)
+            engine.addTrack("Lead Synth");
+        EXPECT(engine.loadAudioFile(silentMasterWav));
+        engine.setPreferLiveTracksMix(false);
+        EXPECT(engine.hasAudioFileLoaded());
+        EXPECT(engine.isUsingAudioFilePlayback());
+        EXPECT(engine.loadTrackInstrument(0, "analog:classic_saw_lead"));
+
+        // (a) Master WAV mode while STOPPED
+        EXPECT(!engine.isPlaying());
+        engine.triggerTrackSynthAudition(0, 60, 0.85f, true);
+        EXPECT(engine.isTrackSynthAuditionActive(0));
+        const auto stoppedMasterBuf = renderLiveBlocks(engine, 16);
+        EXPECT(PerceptualProbe::allFinite(stoppedMasterBuf));
+        EXPECT(PerceptualProbe::measureRms(stoppedMasterBuf, 0, stoppedMasterBuf.getNumSamples()) > 0.005);
+        engine.stopTrackSynthAudition(0);
+        EXPECT(!engine.isTrackSynthAuditionActive(0));
+
+        // (b) Master WAV mode while PLAYING
+        engine.play();
+        EXPECT(engine.isPlaying());
+        EXPECT(engine.isUsingAudioFilePlayback());
+        engine.triggerTrackSynthAudition(0, 64, 0.85f, true);
+        EXPECT(engine.isTrackSynthAuditionActive(0));
+        const auto playingMasterBuf = renderLiveBlocks(engine, 16);
+        EXPECT(PerceptualProbe::allFinite(playingMasterBuf));
+        EXPECT(PerceptualProbe::measureRms(playingMasterBuf, 0, playingMasterBuf.getNumSamples()) > 0.005);
+        engine.stopTrackSynthAudition(0);
+        EXPECT(!engine.isTrackSynthAuditionActive(0));
+        engine.stop();
+        EXPECT(!engine.isPlaying());
+    }
+
+    std::cout << "[PASS] Slice 16.2 Synth Audition (4 engines + Master WAV Overlay) gate passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -5652,9 +5766,12 @@ int main()
     // [TEST 27] Slice 16.1 Breathing Pulse Math, Truthful Local GPU Error Formatter & Inspector Polish Contracts
     testSlice161StemPopOutPulseAndErrorContractGate();
 
+    // [TEST 28] Slice 16.2 Standalone Synth Audition (4 Engines + Master WAV Overlay)
+    testSlice162SynthAuditionAndMasterWavOverlayGate();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 27 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 28 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 Gates) passed!" << std::endl;
         return 0;
     }
 

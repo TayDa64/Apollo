@@ -862,6 +862,57 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
             audioEngine.playNote(audioCh, juce::jlimit(0, 127, midiNote), 0.85f, 0.25f);
     };
 
+    // Slice 16.2: Standalone Built-in Synth Audition (works when transport is stopped & in Master WAV mode)
+    synthInspector->onSynthAuditionTriggered = [this](int trackIdx, int midiNote, bool chordMode, bool holdMode) {
+        const int idx = (trackIdx >= 0) ? trackIdx : selectedTrackIndex;
+        if (idx < 0)
+            return;
+        const int audioCh = resolveAudioChannelForProjectTrack(appState.getProjectState(), idx);
+        if (audioCh < 0)
+            return;
+
+        if (activeSynthAuditionChannel >= 0 && activeSynthAuditionChannel != audioCh)
+            audioEngine.stopTrackSynthAudition(activeSynthAuditionChannel);
+
+        const uint32_t gen = ++synthAuditionReleaseGen;
+        activeSynthAuditionChannel = audioCh;
+        activeSynthAuditionHold = holdMode;
+        audioEngine.triggerTrackSynthAudition(audioCh, juce::jlimit(0, 127, midiNote), 0.85f, chordMode);
+
+        if (!holdMode)
+        {
+            juce::Component::SafePointer<VisualizationPanel> safeThis(this);
+            juce::Timer::callAfterDelay(850, [safeThis, gen, audioCh]() {
+                if (safeThis == nullptr)
+                    return;
+                if (safeThis->synthAuditionReleaseGen != gen)
+                    return;
+                safeThis->audioEngine.stopTrackSynthAudition(audioCh);
+                if (safeThis->activeSynthAuditionChannel == audioCh && !safeThis->activeSynthAuditionHold)
+                    safeThis->activeSynthAuditionChannel = -1;
+            });
+        }
+    };
+
+    synthInspector->onSynthAuditionStopped = [this](int trackIdx) {
+        int audioCh = (trackIdx >= 0)
+            ? resolveAudioChannelForProjectTrack(appState.getProjectState(), trackIdx)
+            : activeSynthAuditionChannel;
+        if (audioCh < 0)
+            audioCh = activeSynthAuditionChannel;
+
+        ++synthAuditionReleaseGen;
+        if (audioCh >= 0)
+            audioEngine.stopTrackSynthAudition(audioCh);
+        if (activeSynthAuditionChannel >= 0 && activeSynthAuditionChannel != audioCh)
+            audioEngine.stopTrackSynthAudition(activeSynthAuditionChannel);
+
+        activeSynthAuditionChannel = -1;
+        activeSynthAuditionHold = false;
+        if (synthInspector != nullptr && synthInspector->isAuditionHolding())
+            synthInspector->setAuditionHolding(false);
+    };
+
     synthInspector->onPreferredHeightChanged = [this]() {
         if (synthInspectorPopOutWindow != nullptr && synthInspector != nullptr && synthInspector->isPoppedOut())
         {
@@ -1048,6 +1099,30 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
                     clip.loopEndFrac = endFrac;
                     clip.reverse = reverse;
                     audioEngine.getAudioTrackEngine().updateClip(audioTrackId, clip);
+                    if (stemAuditionSnapshot.active && stemAuditionSnapshot.audioTrackId == audioTrackId)
+                    {
+                        const double bpm = juce::jmax(20.0,
+                            audioEngine.getNativeBpm() > 0.0
+                                ? audioEngine.getNativeBpm()
+                                : static_cast<double>(appState.getBPM()));
+                        const double clipStartSec = juce::jmax(0.0, clip.startBeats * (60.0 / bpm));
+                        const double clipDurSec = clip.durationSeconds > 0.02
+                            ? clip.durationSeconds
+                            : (boundAudioStemClipDurSec > 0.02 ? boundAudioStemClipDurSec : 4.0);
+                        double loopStartSec = clipStartSec;
+                        double loopEndSec = clipStartSec + clipDurSec;
+                        if (loopEnabled)
+                        {
+                            const double f0 = juce::jlimit(0.0, 0.95, static_cast<double>(startFrac));
+                            const double f1 = juce::jlimit(f0 + 0.05, 1.0, static_cast<double>(endFrac));
+                            if (clipDurSec * (f1 - f0) > 0.02)
+                            {
+                                loopStartSec = clipStartSec + f0 * clipDurSec;
+                                loopEndSec = clipStartSec + f1 * clipDurSec;
+                            }
+                        }
+                        audioEngine.setLoopRegion(loopStartSec, loopEndSec);
+                    }
                     break;
                 }
             }
@@ -1073,6 +1148,12 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     };
     audioStemInspector->onPopOutToggled = [this](bool wantPopOut) {
         setStemStudioPoppedOut(wantPopOut);
+    };
+    audioStemInspector->onAuditionToggled = [this](int trackIdx, int clipOrdinal, bool wantAudition) {
+        if (wantAudition)
+            startStemAudition(trackIdx, clipOrdinal);
+        else
+            stopStemAuditionIfActive();
     };
     addChildComponent(*audioStemInspector);
 
@@ -1352,6 +1433,8 @@ void VisualizationPanel::refreshMpcPadsFromProjectState()
 VisualizationPanel::~VisualizationPanel()
 {
     stopTimer();
+    stopStemAuditionIfActive();
+    stopSynthAuditionIfActive();
     appState.getProjectState().removeStateListener(this);
 
     if (synthInspector != nullptr)
@@ -1368,6 +1451,8 @@ VisualizationPanel::~VisualizationPanel()
         synthInspector->onDrumCategoryChanged = nullptr;
         synthInspector->onDrumCategoryCommitted = nullptr;
         synthInspector->onDrumCategoryAuditionClicked = nullptr;
+        synthInspector->onSynthAuditionTriggered = nullptr;
+        synthInspector->onSynthAuditionStopped = nullptr;
         synthInspector->onPreferredHeightChanged = nullptr;
     }
 
@@ -1383,6 +1468,7 @@ VisualizationPanel::~VisualizationPanel()
     if (audioStemInspector != nullptr)
     {
         audioStemInspector->onPopOutToggled = nullptr;
+        audioStemInspector->onAuditionToggled = nullptr;
         audioStemInspector->onOpenFxChainClicked = nullptr;
         audioStemInspector->onOpenInArrangeClicked = nullptr;
         audioStemInspector->onCollapsedToggled = nullptr;
@@ -2162,6 +2248,11 @@ void VisualizationPanel::pianoRollSeekRequested(double positionSeconds)
 
 void VisualizationPanel::pianoRollSoloTrackChanged(int soloedTrack)
 {
+    if (soloedTrack != selectedTrackIndex)
+        stopSynthAuditionIfActive();
+    if (stemAuditionSnapshot.active && soloedTrack != stemAuditionSnapshot.projectTrackIndex)
+        stopStemAuditionIfActive();
+
     // When the user selects a specific track in the Piano Roll, treat it as the active track
     // for Default Synth / Audio Stem Inspector controls, MPC Pad Deck routing, and per-track UI context.
     if (soloedTrack >= 0)
@@ -2401,6 +2492,23 @@ void VisualizationPanel::mpcPadStatusMessage(const juce::String& message)
         infoLabel.setText(message, juce::dontSendNotification);
 }
 
+void VisualizationPanel::transportStateChanged(mmg::AudioEngine::TransportState newState)
+{
+    if (newState == mmg::AudioEngine::TransportState::Stopped)
+    {
+        if (stemAuditionSnapshot.active && !isRestoringStemAudition)
+            stopStemAuditionIfActive();
+        if (activeSynthAuditionChannel >= 0 || activeSynthAuditionHold)
+        {
+            ++synthAuditionReleaseGen;
+            activeSynthAuditionChannel = -1;
+            activeSynthAuditionHold = false;
+            if (synthInspector != nullptr && synthInspector->isAuditionHolding())
+                synthInspector->setAuditionHolding(false);
+        }
+    }
+}
+
 void VisualizationPanel::mpcHardwareActionReceived(mmg::MpcHardwareAction action, int value, bool isPressed)
 {
     if (!isPressed)
@@ -2550,6 +2658,11 @@ void VisualizationPanel::mpcHardwareActionReceived(mmg::MpcHardwareAction action
 
 void VisualizationPanel::arrangementTrackSelected(int trackIndex)
 {
+    if (trackIndex != selectedTrackIndex)
+        stopSynthAuditionIfActive();
+    if (stemAuditionSnapshot.active && trackIndex != stemAuditionSnapshot.projectTrackIndex)
+        stopStemAuditionIfActive();
+
     selectedTrackIndex = trackIndex;
     if (appState.getProjectState().isTrackAudio(trackIndex))
     {
@@ -2589,7 +2702,12 @@ void VisualizationPanel::arrangementTrackSelected(int trackIndex)
 void VisualizationPanel::arrangementTrackPianoRollRequested(int trackIndex)
 {
     DBG("ArrangementView requested Piano Roll for track " << trackIndex);
-    
+
+    if (trackIndex != selectedTrackIndex)
+        stopSynthAuditionIfActive();
+    if (stemAuditionSnapshot.active && trackIndex != stemAuditionSnapshot.projectTrackIndex)
+        stopStemAuditionIfActive();
+
     selectedTrackIndex = trackIndex;
 
     // Switch to Piano Roll tab and focus the requested track (Audio/Stem tracks open FullEditor AudioStemInspector)
@@ -3061,6 +3179,8 @@ void VisualizationPanel::setSynthInspectorPoppedOut(bool shouldPopOut)
         if (alreadyCleanlyDocked)
             return;
 
+        stopSynthAuditionIfActive();
+
         // Keep callback closure alive on the stack if invoked from FloatingToolWindow::closeButtonPressed()
         std::function<void()> savedCloseCallback;
         if (synthInspectorPopOutWindow != nullptr)
@@ -3090,6 +3210,201 @@ void VisualizationPanel::simulateSynthPopOutWindowClosedForTest()
         synthInspectorPopOutWindow->closeButtonPressed();
     else
         setSynthInspectorPoppedOut(false);
+}
+
+bool VisualizationPanel::isSynthAuditionActiveForTest() const noexcept
+{
+    return activeSynthAuditionChannel >= 0
+        && audioEngine.isTrackSynthAuditionActive(activeSynthAuditionChannel);
+}
+
+void VisualizationPanel::stopSynthAuditionIfActive()
+{
+    ++synthAuditionReleaseGen;
+    if (activeSynthAuditionChannel >= 0)
+        audioEngine.stopTrackSynthAudition(activeSynthAuditionChannel);
+    activeSynthAuditionChannel = -1;
+    activeSynthAuditionHold = false;
+    if (synthInspector != nullptr && synthInspector->isAuditionHolding())
+        synthInspector->setAuditionHolding(false);
+}
+
+void VisualizationPanel::startStemAudition(int trackIndex, int clipOrdinal)
+{
+    if (stemAuditionSnapshot.active)
+        stopStemAuditionIfActive();
+
+    auto& ps = appState.getProjectState();
+    const int targetTrackIdx = (trackIndex >= 0) ? trackIndex : selectedTrackIndex;
+    int audioTrackId = (targetTrackIdx >= 0) ? ps.getAudioTrackId(targetTrackIdx) : -1;
+    if (audioTrackId <= 0)
+        audioTrackId = boundAudioStemTrackId;
+    if (audioTrackId <= 0)
+    {
+        if (audioStemInspector != nullptr)
+            audioStemInspector->setAuditionActive(false);
+        return;
+    }
+
+    stopSynthAuditionIfActive();
+
+    auto& ate = audioEngine.getAudioTrackEngine();
+    StemAuditionSnapshot snap;
+    snap.active = true;
+    snap.projectTrackIndex = targetTrackIdx;
+    snap.audioTrackId = audioTrackId;
+    snap.prevWasPlaying = audioEngine.isPlaying();
+    snap.prevLooping = audioEngine.isLooping();
+    snap.prevLoopStart = audioEngine.getLoopRegionStart();
+    snap.prevLoopEnd = audioEngine.getLoopRegionEnd();
+    snap.prevPlayhead = audioEngine.getPlaybackPosition();
+    snap.prevPreferLiveTracksMix = audioEngine.isPreferLiveTracksMix();
+
+    for (const int id : ate.getTrackIds())
+    {
+        mmg::AudioTrackConfig cfg;
+        if (ate.getTrackConfig(id, cfg))
+        {
+            snap.prevAudioTrackSolos.emplace_back(id, cfg.soloed);
+            snap.prevAudioTrackMutes.emplace_back(id, cfg.muted);
+        }
+    }
+
+    const int midiTrackCount = audioEngine.getNumTracks();
+    for (int i = 0; i < midiTrackCount; ++i)
+    {
+        if (auto* track = audioEngine.getTrack(i))
+            snap.prevMidiTrackMutes.emplace_back(i, track->isMuted());
+    }
+
+    const double bpm = juce::jmax(20.0,
+        audioEngine.getNativeBpm() > 0.0
+            ? audioEngine.getNativeBpm()
+            : static_cast<double>(appState.getBPM()));
+    const juce::String clipIdStr = resolveAudioClipIdForInspector(targetTrackIdx, clipOrdinal);
+
+    double clipStartSec = juce::jmax(0.0, boundAudioStemClipStartSec);
+    double clipDurSec = boundAudioStemClipDurSec;
+    bool loopEnabled = false;
+    float loopStartFrac = 0.0f;
+    float loopEndFrac = 1.0f;
+
+    bool foundEngineClip = false;
+    const auto engineClips = ate.getTrackClips(audioTrackId);
+    const mmg::AudioClipData* chosenClip = nullptr;
+    for (const auto& c : engineClips)
+    {
+        if (clipIdStr.isNotEmpty() && c.id == clipIdStr)
+        {
+            chosenClip = &c;
+            break;
+        }
+        if (chosenClip == nullptr)
+            chosenClip = &c;
+    }
+    if (chosenClip != nullptr)
+    {
+        foundEngineClip = true;
+        clipStartSec = juce::jmax(0.0, chosenClip->startBeats * (60.0 / bpm));
+        if (chosenClip->durationSeconds > 0.02)
+            clipDurSec = chosenClip->durationSeconds;
+        loopEnabled = chosenClip->loopEnabled;
+        loopStartFrac = chosenClip->loopStartFrac;
+        loopEndFrac = chosenClip->loopEndFrac;
+    }
+
+    if (!foundEngineClip && clipIdStr.isNotEmpty())
+    {
+        auto clipNode = ps.findAudioClipNode(clipIdStr);
+        if (clipNode.isValid())
+        {
+            clipStartSec = juce::jmax(0.0,
+                static_cast<double>(clipNode.getProperty(Project::IDs::startBeats, 0.0)) * (60.0 / bpm));
+            const double nodeDur = static_cast<double>(clipNode.getProperty(Project::IDs::durationSeconds, 0.0));
+            if (nodeDur > 0.02)
+                clipDurSec = nodeDur;
+            bool rev = false;
+            ps.getAudioClipLooplet(clipIdStr, loopEnabled, loopStartFrac, loopEndFrac, rev);
+        }
+    }
+
+    if (clipDurSec <= 0.02)
+        clipDurSec = 4.0;
+
+    double startSec = clipStartSec;
+    double endSec = clipStartSec + clipDurSec;
+    if (loopEnabled)
+    {
+        const double f0 = juce::jlimit(0.0, 0.95, static_cast<double>(loopStartFrac));
+        const double f1 = juce::jlimit(f0 + 0.05, 1.0, static_cast<double>(loopEndFrac));
+        const double subStart = clipStartSec + f0 * clipDurSec;
+        const double subEnd = clipStartSec + f1 * clipDurSec;
+        if (subEnd > subStart + 0.02)
+        {
+            startSec = subStart;
+            endSec = subEnd;
+        }
+    }
+
+    stemAuditionSnapshot = std::move(snap);
+
+    if (!audioEngine.isPreferLiveTracksMix())
+        audioEngine.setPreferLiveTracksMix(true);
+
+    for (const auto& kv : stemAuditionSnapshot.prevMidiTrackMutes)
+    {
+        if (auto* track = audioEngine.getTrack(kv.first))
+            track->setMute(true);
+    }
+
+    for (const auto& kv : stemAuditionSnapshot.prevAudioTrackSolos)
+        ate.setTrackSolo(kv.first, kv.first == audioTrackId);
+    ate.setTrackSolo(audioTrackId, true);
+    ate.setTrackMute(audioTrackId, false);
+
+    audioEngine.setLoopRegion(startSec, endSec);
+    audioEngine.setLooping(true);
+    audioEngine.setPlaybackPosition(startSec);
+    audioEngine.play();
+
+    if (audioStemInspector != nullptr)
+        audioStemInspector->setAuditionActive(true);
+}
+
+void VisualizationPanel::stopStemAuditionIfActive()
+{
+    if (!stemAuditionSnapshot.active || isRestoringStemAudition)
+    {
+        if (audioStemInspector != nullptr && audioStemInspector->isAuditionActive())
+            audioStemInspector->setAuditionActive(false);
+        return;
+    }
+
+    juce::ScopedValueSetter<bool> restoreGuard(isRestoringStemAudition, true);
+    StemAuditionSnapshot snap = std::move(stemAuditionSnapshot);
+    stemAuditionSnapshot = {};
+
+    audioEngine.stop();
+
+    auto& ate = audioEngine.getAudioTrackEngine();
+    for (const auto& kv : snap.prevAudioTrackSolos)
+        ate.setTrackSolo(kv.first, kv.second);
+    for (const auto& kv : snap.prevAudioTrackMutes)
+        ate.setTrackMute(kv.first, kv.second);
+
+    for (const auto& kv : snap.prevMidiTrackMutes)
+    {
+        if (auto* track = audioEngine.getTrack(kv.first))
+            track->setMute(kv.second);
+    }
+
+    audioEngine.setPreferLiveTracksMix(snap.prevPreferLiveTracksMix);
+    audioEngine.setLoopRegion(snap.prevLoopStart, snap.prevLoopEnd);
+    audioEngine.setLooping(snap.prevLooping);
+    audioEngine.setPlaybackPosition(snap.prevPlayhead);
+
+    if (audioStemInspector != nullptr)
+        audioStemInspector->setAuditionActive(false);
 }
 
 void VisualizationPanel::valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property)
@@ -3523,6 +3838,9 @@ void VisualizationPanel::refreshAudioStemInspectorFromProjectState()
     }
     else
     {
+        if (stemAuditionSnapshot.active)
+            stopStemAuditionIfActive();
+
         boundAudioStemTrackId = -1;
         boundAudioStemBusKey.clear();
         boundAudioStemClipId.clear();
@@ -3685,6 +4003,8 @@ void VisualizationPanel::setStemStudioPoppedOut(bool shouldPopOut)
             && audioStemInspector->getParentComponent() == this;
         if (alreadyCleanlyDocked)
             return;
+
+        stopStemAuditionIfActive();
 
         // Keep callback closure alive on the stack if invoked from FloatingToolWindow::closeButtonPressed()
         std::function<void()> savedCloseCallback;

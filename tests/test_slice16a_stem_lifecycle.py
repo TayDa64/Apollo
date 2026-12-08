@@ -334,7 +334,7 @@ def test_g16_stem_2_root_status_page_redaction_and_control_auth(monkeypatch: pyt
 
     if isinstance(app, _FakeFastAPI):
         # 1. GET / with text/html (no Bearer required)
-        resp_html = app.routes[("GET", "/")](_FakeRequest("127.0.0.1"), accept="text/html,application/xhtml+xml")
+        resp_html = app.routes[("GET", "/")](accept="text/html,application/xhtml+xml")
         assert resp_html.status_code == 200
         assert "text/html" in resp_html.media_type
         assert "ace-step-v1" in resp_html.text
@@ -355,13 +355,13 @@ def test_g16_stem_2_root_status_page_redaction_and_control_auth(monkeypatch: pyt
         # Auto-refresh IS present while loading_weights
         rt.state = "loading_weights"
         rt.progress = 0.55
-        resp_loading = app.routes[("GET", "/")](_FakeRequest("127.0.0.1"), accept="text/html")
+        resp_loading = app.routes[("GET", "/")](accept="text/html")
         assert 'http-equiv="refresh"' in resp_loading.text
         assert "LOADING WEIGHTS (55%)" in resp_loading.text
         rt.state = "idle_cold"
 
         # 2. GET / with Accept: application/json
-        resp_json = app.routes[("GET", "/")](_FakeRequest("127.0.0.1"), accept="application/json")
+        resp_json = app.routes[("GET", "/")](accept="application/json")
         assert resp_json.status_code == 200
         data = resp_json.json()
         assert data["schema_version"] == "neural_stem_v1"
@@ -1088,5 +1088,116 @@ def test_g161_stale_lockfile_pruned_when_child_dead_even_if_owner_pid_recycled(
     manager = LocalStemServerManager(runtime_dir=runtime_dir)
     assert manager._prune_stale_lockfile(lock_path) is True
     assert not lock_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# G16.2: FastAPI Route Annotations + No Missing Query `request` HTTP 422
+# ---------------------------------------------------------------------------
+
+
+def test_g162_fastapi_routes_no_query_request_422(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify no route leaves unresolved string Request/Response annotations or requires query `request` (HTTP 422)."""
+    import inspect
+    import typing
+
+    _install_fake_fastapi(monkeypatch)
+    import fastapi  # type: ignore[import-not-found]
+
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_s162")
+    rt = mod.AceStepRuntime(model_id="ace-step-v1", dtype="float16", isolate_stem="off")
+    monkeypatch.setattr(rt, "_check_packages", lambda: None)
+    monkeypatch.setattr(rt, "start_warmup_async", lambda: rt.health_dict())
+
+    shutdown_called = threading.Event()
+    ctrl_tok = "s162-ctrl-token"
+    app = mod.create_app(
+        rt,
+        expected_api_key="",
+        control_token=ctrl_tok,
+        shutdown_callback=lambda: shutdown_called.set(),
+    )
+
+    if isinstance(app, _FakeFastAPI):
+        # 1. GET / must not take a `request` parameter at all
+        root_fn = app.routes[("GET", "/")]
+        root_sig = inspect.signature(root_fn)
+        assert "request" not in root_sig.parameters
+        assert "accept" in root_sig.parameters
+
+        # 2. Every route handler must resolve cleanly via typing.get_type_hints()
+        #    (which evaluates string annotations against module globals, exactly like FastAPI)
+        for (method, path), fn in app.routes.items():
+            raw_ann = getattr(fn, "__annotations__", {})
+            assert raw_ann.get("request") != "Request", f"Unresolved string Request annotation on {method} {path}"
+            assert raw_ann.get("return") != "Response", f"Unresolved string Response annotation on {method} {path}"
+            hints = typing.get_type_hints(fn)
+            if "request" in inspect.signature(fn).parameters:
+                assert hints["request"] is fastapi.Request, f"Expected resolved Request class on {method} {path}"
+
+        # 3. Smoke-call all affected endpoints directly
+        r_html = root_fn(accept="text/html")
+        assert r_html.status_code == 200 and "text/html" in r_html.media_type
+        r_json = root_fn(accept="application/json")
+        assert r_json.status_code == 200 and r_json.json()["schema_version"] == "neural_stem_v1"
+        assert app.routes[("GET", "/favicon.ico")]().status_code == 204
+        assert app.routes[("POST", "/v1/internal/warmup")](
+            _FakeRequest("127.0.0.1"), x_apollo_control_token=ctrl_tok
+        )["ok"] is True
+        assert app.routes[("POST", "/v1/internal/offload")](
+            _FakeRequest("127.0.0.1"), x_apollo_control_token=ctrl_tok
+        )["ok"] is True
+        assert app.routes[("POST", "/v1/internal/idle_policy")](
+            _FakeRequest("127.0.0.1"), raw_body=None, x_apollo_control_token=ctrl_tok
+        )["ok"] is True
+        assert app.routes[("POST", "/v1/internal/shutdown")](
+            _FakeRequest("127.0.0.1"), x_apollo_control_token=ctrl_tok
+        )["shutting_down"] is True
+        assert shutdown_called.wait(timeout=2.0)
+    else:
+        from fastapi.testclient import TestClient  # type: ignore[import-not-found]
+
+        # 1. OpenAPI schema must generate cleanly and NEVER include query param `request`
+        schema = app.openapi()
+        for path, methods in schema.get("paths", {}).items():
+            for method, op in methods.items():
+                for param in op.get("parameters", []):
+                    assert not (
+                        param.get("in") == "query" and param.get("name") == "request"
+                    ), f"Route {method.upper()} {path} erroneously exposes query param 'request'"
+
+        # 2. Real ASGI HTTP calls via TestClient
+        client = TestClient(app)
+        r_html = client.get("/", headers={"Accept": "text/html"})
+        assert r_html.status_code == 200
+        assert "text/html" in r_html.headers["content-type"]
+        assert "Apollo ACE-Step" in r_html.text
+
+        r_json = client.get("/", headers={"Accept": "application/json"})
+        assert r_json.status_code == 200
+        assert r_json.json()["schema_version"] == "neural_stem_v1"
+
+        assert client.get("/favicon.ico").status_code == 204
+        assert client.get("/openapi.json").status_code == 200
+
+        ctrl_headers = {"X-Apollo-Control-Token": ctrl_tok}
+        r_warm = client.post("/v1/internal/warmup", headers=ctrl_headers)
+        assert r_warm.status_code == 200 and r_warm.json()["ok"] is True
+
+        r_off = client.post("/v1/internal/offload", headers=ctrl_headers)
+        assert r_off.status_code == 200 and r_off.json()["ok"] is True
+
+        r_idle_empty = client.post("/v1/internal/idle_policy", headers=ctrl_headers)
+        assert r_idle_empty.status_code == 200 and r_idle_empty.json()["ok"] is True
+
+        r_idle = client.post("/v1/internal/idle_policy", json={"idle_offload_seconds": 600}, headers=ctrl_headers)
+        assert r_idle.status_code == 200 and r_idle.json()["idle_offload_seconds"] == 600
+
+        remote_client = TestClient(app, client=("192.168.1.50", 54321))
+        assert remote_client.post("/v1/internal/offload", headers=ctrl_headers).status_code == 403
+
+        r_shut = client.post("/v1/internal/shutdown", headers=ctrl_headers)
+        assert r_shut.status_code == 200 and r_shut.json()["shutting_down"] is True
+        assert shutdown_called.wait(timeout=2.0)
+
 
 

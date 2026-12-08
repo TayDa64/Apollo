@@ -1496,6 +1496,26 @@ def create_app(
             if not provided or not secrets.compare_digest(provided, control_token):
                 raise HTTPException(status_code=403, detail="Invalid or missing X-Apollo-Control-Token.")
 
+    def _resolve_route_annotations(fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Resolve local FastAPI types on nested handlers before route registration.
+
+        ``from __future__ import annotations`` stringifies annotations on closures
+        inside ``create_app()``. Because ``fastapi`` is intentionally imported lazily
+        (zero heavy top-level imports), module globals lack ``Request``/``Response``,
+        which otherwise causes FastAPI to treat ``request`` as a required query
+        parameter (HTTP 422) and fail OpenAPI generation on ``-> Response``.
+        """
+        local_types: Dict[str, Any] = {
+            "Request": Request,
+            "Response": Response,
+        }
+        ann = getattr(fn, "__annotations__", None)
+        if isinstance(ann, dict):
+            for key, val in list(ann.items()):
+                if isinstance(val, str) and val in local_types:
+                    ann[key] = local_types[val]
+        return fn
+
     app = FastAPI(
         title="Apollo Slice 12 — ACE-Step Neural Stem Server",
         version="1.1.0",
@@ -1503,11 +1523,10 @@ def create_app(
     )
 
     @app.get("/")
+    @_resolve_route_annotations
     def root_status(
-        request: Request,
-        accept: Optional[str] = Header(default=None),
-    ) -> Response:
-        _ = request
+        accept: Optional[str] = Header(default=""),
+    ) -> Any:
         health_info = runtime.health_dict()
         ckpt_label = _safe_checkpoint_label(runtime.checkpoint_dir)
         if _prefers_json(accept):
@@ -1538,7 +1557,8 @@ def create_app(
         )
 
     @app.get("/favicon.ico")
-    def favicon() -> Response:
+    @_resolve_route_annotations
+    def favicon() -> Any:
         return Response(status_code=204)
 
     @app.get("/health")
@@ -1547,6 +1567,7 @@ def create_app(
         return runtime.health_dict()
 
     @app.post("/v1/internal/warmup")
+    @_resolve_route_annotations
     def internal_warmup(
         request: Request,
         x_apollo_control_token: Optional[str] = Header(default=None, alias="X-Apollo-Control-Token"),
@@ -1556,6 +1577,7 @@ def create_app(
         return {"ok": True, **info}
 
     @app.post("/v1/internal/offload")
+    @_resolve_route_annotations
     def internal_offload(
         request: Request,
         x_apollo_control_token: Optional[str] = Header(default=None, alias="X-Apollo-Control-Token"),
@@ -1565,9 +1587,10 @@ def create_app(
         return {"ok": True, "offloaded": offloaded, **runtime.health_dict()}
 
     @app.post("/v1/internal/idle_policy")
+    @_resolve_route_annotations
     def internal_idle_policy(
         request: Request,
-        raw_body: Dict[str, Any] = Body(default={}),
+        raw_body: Optional[Dict[str, Any]] = Body(default=None),
         x_apollo_control_token: Optional[str] = Header(default=None, alias="X-Apollo-Control-Token"),
     ) -> Dict[str, Any]:
         _check_control_auth(request, x_apollo_control_token)
@@ -1582,6 +1605,7 @@ def create_app(
         return {"ok": True, **info}
 
     @app.post("/v1/internal/shutdown")
+    @_resolve_route_annotations
     def internal_shutdown(
         request: Request,
         x_apollo_control_token: Optional[str] = Header(default=None, alias="X-Apollo-Control-Token"),

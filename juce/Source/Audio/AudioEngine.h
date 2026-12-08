@@ -416,6 +416,26 @@ public:
     void playNote(int trackIndex, int noteNumber, float velocity, float durationSeconds = 0.2f);
 
     //==========================================================================
+    // Live Track Synth Audition (Slice 16.2)
+    //==========================================================================
+
+    /** Trigger a live synth audition note (or musical triad {n, n+3, n+7} when
+        chordMode == true) directly on track audioTrackIndex's active instrument
+        even while transport is stopped or Master WAV playback is active.
+        Cleanly releases any prior audition notes on that track first. */
+    void triggerTrackSynthAudition(int audioTrackIndex,
+                                   int midiNote = 60,
+                                   float velocity = 0.85f,
+                                   bool chordMode = false);
+
+    /** Send note-off for all active audition notes on audioTrackIndex
+        (pass audioTrackIndex < 0 to stop audition on all tracks). */
+    void stopTrackSynthAudition(int audioTrackIndex);
+
+    /** Lock-free check whether audioTrackIndex currently has active audition notes. */
+    bool isTrackSynthAuditionActive(int audioTrackIndex) const noexcept;
+
+    //==========================================================================
     // Akai MPC 16-Pad Sampler & Hardware MIDI Input Routing
     //==========================================================================
 
@@ -1369,6 +1389,21 @@ private:
     std::vector<std::unique_ptr<Track>> tracks;
     juce::CriticalSection tracksLock;
     void allTracksNotesOff(bool allowTailOff = false);
+
+    // Lock-free-compatible per-track synth audition state (Slice 16.2)
+    static constexpr int kMaxAuditionNotesPerTrack = 4;
+    struct TrackSynthAuditionSlot
+    {
+        std::atomic<bool> active { false };
+        std::atomic<int> tailSamplesRemaining { 0 };
+        std::array<int, kMaxAuditionNotesPerTrack> activeNotes { -1, -1, -1, -1 };
+        int numActiveNotes { 0 };
+    };
+    mutable juce::SpinLock synthAuditionLock;
+    std::array<TrackSynthAuditionSlot, kMaxFastTrackSlots> trackSynthAuditionSlots {};
+    std::atomic<uint32_t> activeSynthAuditionMask { 0 };
+    std::atomic<bool> anySynthAuditionTailActive { false };
+    void clearAllTrackSynthAuditionState() noexcept;
 
     // Master bus metering (written on audio thread, read on UI thread)
     std::atomic<float> masterRmsLevel { 0.0f };

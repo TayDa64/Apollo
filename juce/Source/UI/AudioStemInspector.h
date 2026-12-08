@@ -95,6 +95,9 @@ public:
     void setLoopletExpanded(bool shouldExpand);
     bool isLoopletExpanded() const noexcept { return loopletExpanded; }
 
+    void setAuditionActive(bool active);
+    bool isAuditionActive() const noexcept { return auditionActive; }
+
     void setLiveMeters(float peakL,
                        float peakR,
                        float rmsL,
@@ -130,6 +133,7 @@ public:
     std::function<void()> onOpenInArrangeClicked;
     std::function<void()> onCollapsedToggled;
     std::function<void(bool wantPopOut)> onPopOutToggled;
+    std::function<void(int trackIndex, int clipId, bool wantAudition)> onAuditionToggled;
 
     //==========================================================================
     // Headless Test & Inspection Getters
@@ -148,6 +152,7 @@ public:
     juce::Rectangle<int> getWaveformBounds() const noexcept { return waveformBounds; }
     void clickNormalizeForTest();
     void clickPopOutButtonForTest();
+    void clickAuditionButtonForTest();
     bool areControlsLaidOut() const noexcept;
 
     //==========================================================================
@@ -156,6 +161,7 @@ public:
 
     void paint(juce::Graphics& g) override;
     void resized() override;
+    bool keyPressed(const juce::KeyPress& key) override;
 
 private:
     void rebuildWaveformCache(const juce::AudioBuffer<float>* buffer, double sampleRate);
@@ -188,6 +194,7 @@ private:
     bool collapsed = false;
     bool poppedOut = false;
     bool loopletExpanded = false;
+    bool auditionActive = false;
     bool isUpdatingControls = false;
 
     // Cached downsampled stereo waveform peak envelope (0..1 per bin)
@@ -222,6 +229,7 @@ private:
     juce::Rectangle<int> loopletBarBounds;
 
     // Header buttons
+    juce::TextButton auditionButton { "> Aud" };
     juce::TextButton muteButton { "M" };
     juce::TextButton soloButton { "S" };
     juce::TextButton phaseButton;

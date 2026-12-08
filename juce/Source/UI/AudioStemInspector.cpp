@@ -55,7 +55,23 @@ AudioStemInspector::AudioStemInspector()
     const auto stemAccent = SciTerms::accentColour(SciTerms::kStemGainDb);
     const auto vcfAccent  = SciTerms::accentColour(SciTerms::kStemHpfFc);
 
-    // Header buttons
+    // Header buttons (all buttons disable keyboard focus so pressing Enter never triggers toggles or NORM)
+    setWantsKeyboardFocus(true);
+
+    auditionButton.setWantsKeyboardFocus(false);
+    auditionButton.getProperties().set("fontSize", 10.5);
+    auditionButton.setTooltip("Solo-loop this stem through live Gain, Trim, Filters, Looplet, and FX without playing the full mix (Space)");
+    auditionButton.onClick = [this]() {
+        if (isUpdatingControls)
+            return;
+        const bool wantAudition = !auditionActive;
+        setAuditionActive(wantAudition);
+        if (onAuditionToggled)
+            onAuditionToggled(boundState.projectTrackIndex, boundState.primaryClipId, wantAudition);
+    };
+    addAndMakeVisible(auditionButton);
+
+    muteButton.setWantsKeyboardFocus(false);
     muteButton.setClickingTogglesState(true);
     muteButton.setTooltip("Mute this audio/stem track.");
     muteButton.onClick = [this]() {
@@ -68,6 +84,7 @@ AudioStemInspector::AudioStemInspector()
     };
     addAndMakeVisible(muteButton);
 
+    soloButton.setWantsKeyboardFocus(false);
     soloButton.setClickingTogglesState(true);
     soloButton.setTooltip("Solo this audio/stem track.");
     soloButton.onClick = [this]() {
@@ -80,6 +97,7 @@ AudioStemInspector::AudioStemInspector()
     };
     addAndMakeVisible(soloButton);
 
+    phaseButton.setWantsKeyboardFocus(false);
     phaseButton.setButtonText(SciTerms::symPhase());
     phaseButton.setClickingTogglesState(true);
     phaseButton.setTooltip(SciTerms::tooltipFor("phaseInvert"));
@@ -93,6 +111,7 @@ AudioStemInspector::AudioStemInspector()
     };
     addAndMakeVisible(phaseButton);
 
+    fxButton.setWantsKeyboardFocus(false);
     fxButton.setTooltip("Open insert FX chain for this audio/stem track.");
     fxButton.onClick = [this]() {
         if (onOpenFxChainClicked && boundState.projectTrackIndex >= 0)
@@ -100,6 +119,7 @@ AudioStemInspector::AudioStemInspector()
     };
     addAndMakeVisible(fxButton);
 
+    loopletDrawerButton.setWantsKeyboardFocus(false);
     loopletDrawerButton.setClickingTogglesState(true);
     loopletDrawerButton.setTooltip("Expand or collapse Looplet (LOOP / REV / Start / End) controls.");
     loopletDrawerButton.onClick = [this]() {
@@ -121,6 +141,7 @@ AudioStemInspector::AudioStemInspector()
     };
     addAndMakeVisible(loopletDrawerButton);
 
+    arrangeButton.setWantsKeyboardFocus(false);
     arrangeButton.setTooltip("Switch back to Arrange timeline view.");
     arrangeButton.onClick = [this]() {
         if (onOpenInArrangeClicked)
@@ -128,6 +149,7 @@ AudioStemInspector::AudioStemInspector()
     };
     addAndMakeVisible(arrangeButton);
 
+    popOutButton.setWantsKeyboardFocus(false);
     popOutButton.setTooltip("Pop out Stem Studio into a floating window.");
     popOutButton.onClick = [this]() {
         const bool wantPopOut = !poppedOut;
@@ -138,6 +160,7 @@ AudioStemInspector::AudioStemInspector()
     };
     addAndMakeVisible(popOutButton);
 
+    collapseButton.setWantsKeyboardFocus(false);
     collapseButton.setTooltip("Collapse or expand the Audio Stem Inspector dock.");
     collapseButton.onClick = [this]() {
         setCollapsed(!collapsed);
@@ -175,6 +198,7 @@ AudioStemInspector::AudioStemInspector()
     configureCaptionLabel(clipGainCaption, SciTerms::kStemGainDb.shortLabel, SciTerms::tooltipFor("clipGainDb"));
     configureValueLabel(clipGainValueLabel, "0.0 dB");
 
+    normalizeButton.setWantsKeyboardFocus(false);
     normalizeButton.setTooltip(SciTerms::tooltipFor("autoNormalize16"));
     normalizeButton.getProperties().set("fontSize", 10.5);
     normalizeButton.setColour(juce::TextButton::buttonColourId, stemAccent.withAlpha(0.24f));
@@ -282,6 +306,7 @@ AudioStemInspector::AudioStemInspector()
     configureValueLabel(panValueLabel, "C");
 
     // Collapsible Looplet bar controls
+    loopToggleButton.setWantsKeyboardFocus(false);
     loopToggleButton.setClickingTogglesState(true);
     loopToggleButton.setTooltip(SciTerms::tooltipFor("clipLoopEnabled"));
     loopToggleButton.onClick = [this]() {
@@ -294,6 +319,7 @@ AudioStemInspector::AudioStemInspector()
     };
     addAndMakeVisible(loopToggleButton);
 
+    reverseToggleButton.setWantsKeyboardFocus(false);
     reverseToggleButton.setClickingTogglesState(true);
     reverseToggleButton.setTooltip(SciTerms::tooltipFor("clipReverse"));
     reverseToggleButton.onClick = [this]() {
@@ -474,6 +500,15 @@ void AudioStemInspector::setLoopletExpanded(bool shouldExpand)
     repaint();
 }
 
+void AudioStemInspector::setAuditionActive(bool active)
+{
+    if (auditionActive == active)
+        return;
+    auditionActive = active;
+    updateButtonStyles();
+    repaint();
+}
+
 void AudioStemInspector::setLiveMeters(float peakL,
                                        float peakR,
                                        float rmsL,
@@ -524,6 +559,32 @@ void AudioStemInspector::clickPopOutButtonForTest()
 {
     if (popOutButton.isEnabled() && popOutButton.onClick)
         popOutButton.onClick();
+}
+
+void AudioStemInspector::clickAuditionButtonForTest()
+{
+    if (auditionButton.isEnabled() && auditionButton.onClick)
+        auditionButton.onClick();
+}
+
+bool AudioStemInspector::keyPressed(const juce::KeyPress& key)
+{
+    if (dynamic_cast<juce::TextEditor*>(juce::Component::getCurrentlyFocusedComponent()) != nullptr)
+        return false;
+
+    if (key == juce::KeyPress::spaceKey)
+    {
+        const bool wantAudition = !auditionActive;
+        setAuditionActive(wantAudition);
+        if (onAuditionToggled)
+            onAuditionToggled(boundState.projectTrackIndex, boundState.primaryClipId, wantAudition);
+        return true;
+    }
+
+    if (key == juce::KeyPress::returnKey)
+        return true;
+
+    return false;
 }
 
 bool AudioStemInspector::areControlsLaidOut() const noexcept
@@ -683,6 +744,17 @@ void AudioStemInspector::refreshDynamicLabels()
 void AudioStemInspector::updateButtonStyles()
 {
     const auto stemAccent = SciTerms::accentColour(SciTerms::kStemGainDb);
+
+    auditionButton.setButtonText(auditionActive ? "[] Stop" : "> Aud");
+    auditionButton.setToggleState(auditionActive, juce::dontSendNotification);
+    auditionButton.setColour(juce::TextButton::buttonColourId,
+                             auditionActive ? AppColours::mpcAccent.withAlpha(0.92f)
+                                            : AppColours::mpcAccent.withAlpha(0.18f));
+    auditionButton.setColour(juce::TextButton::buttonOnColourId,
+                             AppColours::mpcAccent.withAlpha(0.92f));
+    auditionButton.setColour(juce::TextButton::textColourOffId,
+                             auditionActive ? juce::Colours::black : AppColours::mpcAccentStrong);
+    auditionButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
 
     styleTogglePill(muteButton, boundState.muted,
                     AppColours::error.withAlpha(0.32f), AppColours::error.brighter(0.3f));
@@ -1089,7 +1161,33 @@ void AudioStemInspector::resized()
 
     muteButton.setVisible(true);
     muteButton.setBounds(hdr.removeFromRight(22));
-    hdr.removeFromRight(6);
+    hdr.removeFromRight(4);
+
+    // Prominent standalone solo-loop Audition toggle (> Aud / [] Stop)
+    {
+        auto audFont = getLookAndFeel().getTextButtonFont(auditionButton, hdr.getHeight());
+        if (auditionButton.getProperties().contains("fontSize"))
+        {
+            const float customSize = static_cast<float>(auditionButton.getProperties().getWithDefault("fontSize", 0.0));
+            if (customSize > 4.0f)
+                audFont = audFont.withHeight(customSize);
+        }
+        const int stopW = juce::GlyphArrangement::getStringWidthInt(audFont, "[] Stop") + 14;
+        const int playW = juce::GlyphArrangement::getStringWidthInt(audFont, "> Aud") + 14;
+        const int audW = juce::jmax(60, juce::jmax(stopW, playW));
+        if (hdr.getWidth() >= audW)
+        {
+            auditionButton.setVisible(true);
+            auditionButton.setBounds(hdr.removeFromRight(audW));
+            if (hdr.getWidth() >= 6)
+                hdr.removeFromRight(6);
+        }
+        else
+        {
+            auditionButton.setVisible(false);
+            auditionButton.setBounds({});
+        }
+    }
 
     // Loudness readout sits between title and M/S pills when space permits
     if (hdr.getWidth() >= 260)

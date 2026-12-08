@@ -46,6 +46,11 @@ public:
     void selectProvidersTab();
     void focusNeuralStemsSection();
 
+    // Slice 16.2: Providers scroll-lock headless test helpers
+    int getProvidersScrollYForTest() const;
+    int getNeuralStemsHeaderYForTest() const;
+    void triggerProvidersAsyncRelayoutForTest();
+
     // Slice 12: Neural Stems configuration & JSON-RPC probe/configure helpers
     using StemRpcResponseCallback = std::function<void(bool ok, const juce::var& result, const juce::String& errorMessage)>;
     using StemRpcDispatchCallback = std::function<void(const juce::String& method,

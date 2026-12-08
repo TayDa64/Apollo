@@ -3796,6 +3796,7 @@ void AudioEngine::stop()
         
         // Immediately silence any sustaining track voices and MPC pads
         allTracksNotesOff(false);
+        clearAllTrackSynthAuditionState();
         mpcPadSampler.allNotesOff();
         mpcNoteRepeatEngine.clearAllHeldPads();
         {
@@ -4668,9 +4669,25 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
             if (melodicFxActive) prepareScratchBuffer(melodicBusScratch);
         }
 
-        for (auto& track : tracks)
+        for (size_t trackIdx = 0; trackIdx < tracks.size(); ++trackIdx)
         {
-            if (anyGlobalSolo && !track->isSoloed())
+            auto& track = tracks[trackIdx];
+            bool isAuditionRendering = false;
+            if (trackIdx < static_cast<size_t>(kMaxFastTrackSlots))
+            {
+                auto& audSlot = trackSynthAuditionSlots[trackIdx];
+                const bool audActive = audSlot.active.load(std::memory_order_acquire);
+                int audTail = audSlot.tailSamplesRemaining.load(std::memory_order_acquire);
+                if (!audActive && audTail > 0)
+                {
+                    audTail = juce::jmax(0, audTail - numSamples);
+                    if (!audSlot.active.load(std::memory_order_acquire))
+                        audSlot.tailSamplesRemaining.store(audTail, std::memory_order_release);
+                }
+                isAuditionRendering = audActive || (audTail > 0);
+            }
+
+            if (anyGlobalSolo && !track->isSoloed() && !isAuditionRendering)
             {
                 // Drain queued MIDI and silence voices so un-soloing never blasts stacked notes
                 track->discardPendingMidiAndSilence();
@@ -4806,6 +4823,70 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
             liveMixRoomReverb.reset();
             liveMixRoomReverbDirty = false;
         }
+    }
+    else if (!testToneOn
+             && (activeSynthAuditionMask.load(std::memory_order_acquire) != 0
+                 || anySynthAuditionTailActive.load(std::memory_order_acquire)))
+    {
+        // Master WAV playback overlay: render actively auditioning (or release-tailing)
+        // track synths directly on top so synth knob tweaks are always immediately audible.
+        const juce::ScopedLock sl(tracksLock);
+        const int numSamples = bufferToFill.numSamples;
+        const int outCh = bufferToFill.buffer->getNumChannels();
+        const size_t limit = juce::jmin(tracks.size(), static_cast<size_t>(kMaxFastTrackSlots));
+        bool anyTailRemaining = false;
+
+        for (size_t trackIdx = 0; trackIdx < limit; ++trackIdx)
+        {
+            auto& audSlot = trackSynthAuditionSlots[trackIdx];
+            const bool audActive = audSlot.active.load(std::memory_order_acquire);
+            int audTail = audSlot.tailSamplesRemaining.load(std::memory_order_acquire);
+            if (!audActive && audTail <= 0)
+                continue;
+
+            if (!audActive && audTail > 0)
+            {
+                audTail = juce::jmax(0, audTail - numSamples);
+                if (!audSlot.active.load(std::memory_order_acquire))
+                    audSlot.tailSamplesRemaining.store(audTail, std::memory_order_release);
+                if (audTail > 0)
+                    anyTailRemaining = true;
+            }
+
+            auto& track = tracks[trackIdx];
+            if (!track || track->isMuted())
+                continue;
+
+            auto trackFx = track->getFxChainSnapshot();
+            const bool trackFxActive = (trackFx != nullptr && trackFx->hasActiveFx());
+            if (!trackFxActive)
+            {
+                track->renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, numSamples);
+            }
+            else if (numSamples > 0)
+            {
+                if (midiTrackFxScratch.getNumChannels() < 2 || midiTrackFxScratch.getNumSamples() < numSamples)
+                    midiTrackFxScratch.setSize(2, juce::jmax(2048, numSamples), false, true, true);
+                midiTrackFxScratch.clear(0, numSamples);
+                track->renderNextBlock(midiTrackFxScratch, 0, numSamples);
+                trackFx->processChunked(midiTrackFxScratch, 0, numSamples, liveFxScratchMidi);
+                track->updateMetersFromBuffer(midiTrackFxScratch, numSamples);
+
+                if (outCh >= 2)
+                {
+                    bufferToFill.buffer->addFrom(0, bufferToFill.startSample, midiTrackFxScratch, 0, 0, numSamples);
+                    bufferToFill.buffer->addFrom(1, bufferToFill.startSample, midiTrackFxScratch, 1, 0, numSamples);
+                }
+                else if (outCh == 1)
+                {
+                    bufferToFill.buffer->addFrom(0, bufferToFill.startSample, midiTrackFxScratch, 0, 0, numSamples, 0.5f);
+                    bufferToFill.buffer->addFrom(0, bufferToFill.startSample, midiTrackFxScratch, 1, 0, numSamples, 0.5f);
+                }
+            }
+        }
+
+        if (!anyTailRemaining && activeSynthAuditionMask.load(std::memory_order_acquire) == 0)
+            anySynthAuditionTailActive.store(false, std::memory_order_release);
     }
 
     // ALWAYS render linear Audio Tracks simultaneously alongside Master WAV & Live MIDI Mix
@@ -5742,6 +5823,7 @@ void AudioEngine::notifyListeners(std::function<void(Listener*)> callback)
 void AudioEngine::resetAllTracksToCleanState()
 {
     clearAllLiveFxChains();
+    clearAllTrackSynthAuditionState();
 
     {
         const juce::ScopedLock sl(tracksLock);
@@ -8203,6 +8285,160 @@ void AudioEngine::playNote(int trackIndex, int noteNumber, float velocity, float
 }
 
 //==============================================================================
+// Live Track Synth Audition (Slice 16.2)
+//==============================================================================
+
+void AudioEngine::clearAllTrackSynthAuditionState() noexcept
+{
+    const juce::SpinLock::ScopedLockType sl(synthAuditionLock);
+    for (auto& slot : trackSynthAuditionSlots)
+    {
+        slot.active.store(false, std::memory_order_release);
+        slot.tailSamplesRemaining.store(0, std::memory_order_release);
+        slot.activeNotes.fill(-1);
+        slot.numActiveNotes = 0;
+    }
+    activeSynthAuditionMask.store(0, std::memory_order_release);
+    anySynthAuditionTailActive.store(false, std::memory_order_release);
+}
+
+void AudioEngine::triggerTrackSynthAudition(int audioTrackIndex,
+                                            int midiNote,
+                                            float velocity,
+                                            bool chordMode)
+{
+    if (audioTrackIndex < 0 || audioTrackIndex >= kMaxFastTrackSlots)
+        return;
+
+    auto* track = getTrack(audioTrackIndex);
+    if (track == nullptr)
+        return;
+
+    const int rootNote = juce::jlimit(0, 127, midiNote);
+    const float clampedVel = juce::jlimit(0.05f, 1.0f, velocity);
+
+    std::array<int, kMaxAuditionNotesPerTrack> prevNotes {};
+    int numPrevNotes = 0;
+
+    std::array<int, kMaxAuditionNotesPerTrack> nextNotes { -1, -1, -1, -1 };
+    int numNextNotes = 0;
+    nextNotes[static_cast<size_t>(numNextNotes++)] = rootNote;
+    if (chordMode)
+    {
+        if (rootNote + 3 <= 127)
+            nextNotes[static_cast<size_t>(numNextNotes++)] = rootNote + 3;
+        if (rootNote + 7 <= 127)
+            nextNotes[static_cast<size_t>(numNextNotes++)] = rootNote + 7;
+    }
+
+    {
+        const juce::SpinLock::ScopedLockType sl(synthAuditionLock);
+        auto& slot = trackSynthAuditionSlots[static_cast<size_t>(audioTrackIndex)];
+        numPrevNotes = juce::jlimit(0, kMaxAuditionNotesPerTrack, slot.numActiveNotes);
+        for (int i = 0; i < numPrevNotes; ++i)
+            prevNotes[static_cast<size_t>(i)] = slot.activeNotes[static_cast<size_t>(i)];
+
+        slot.activeNotes = nextNotes;
+        slot.numActiveNotes = numNextNotes;
+        slot.tailSamplesRemaining.store(0, std::memory_order_release);
+        slot.active.store(true, std::memory_order_release);
+        activeSynthAuditionMask.fetch_or(1u << static_cast<uint32_t>(audioTrackIndex),
+                                         std::memory_order_acq_rel);
+    }
+
+    const bool isMpcSampleOnly = track->isMpcSampleTrack();
+
+    // Cleanly release prior audition notes before triggering new ones (zero voice buildup)
+    for (int i = 0; i < numPrevNotes; ++i)
+    {
+        const int prevNote = prevNotes[static_cast<size_t>(i)];
+        if (prevNote >= 0 && prevNote <= 127)
+        {
+            if (isMpcSampleOnly)
+                mpcPadSampler.releaseByMidiNote(prevNote);
+            else
+                track->noteOff(prevNote);
+        }
+    }
+
+    for (int i = 0; i < numNextNotes; ++i)
+    {
+        const int note = nextNotes[static_cast<size_t>(i)];
+        if (note >= 0 && note <= 127)
+        {
+            if (isMpcSampleOnly)
+                mpcPadSampler.triggerByMidiNote(note, clampedVel);
+            else
+                track->noteOn(note, clampedVel);
+        }
+    }
+}
+
+void AudioEngine::stopTrackSynthAudition(int audioTrackIndex)
+{
+    if (audioTrackIndex < 0)
+    {
+        for (int idx = 0; idx < kMaxFastTrackSlots; ++idx)
+            stopTrackSynthAudition(idx);
+        return;
+    }
+
+    if (audioTrackIndex >= kMaxFastTrackSlots)
+        return;
+
+    std::array<int, kMaxAuditionNotesPerTrack> prevNotes {};
+    int numPrevNotes = 0;
+    const double sr = (currentSampleRate > 0.0) ? currentSampleRate : 44100.0;
+    const int releaseTailSamples = static_cast<int>(sr * 2.5);
+
+    {
+        const juce::SpinLock::ScopedLockType sl(synthAuditionLock);
+        auto& slot = trackSynthAuditionSlots[static_cast<size_t>(audioTrackIndex)];
+        numPrevNotes = juce::jlimit(0, kMaxAuditionNotesPerTrack, slot.numActiveNotes);
+        for (int i = 0; i < numPrevNotes; ++i)
+            prevNotes[static_cast<size_t>(i)] = slot.activeNotes[static_cast<size_t>(i)];
+
+        slot.activeNotes.fill(-1);
+        slot.numActiveNotes = 0;
+        slot.active.store(false, std::memory_order_release);
+        activeSynthAuditionMask.fetch_and(~(1u << static_cast<uint32_t>(audioTrackIndex)),
+                                          std::memory_order_acq_rel);
+
+        if (numPrevNotes > 0)
+        {
+            slot.tailSamplesRemaining.store(releaseTailSamples, std::memory_order_release);
+            anySynthAuditionTailActive.store(true, std::memory_order_release);
+        }
+    }
+
+    if (numPrevNotes > 0)
+    {
+        if (auto* track = getTrack(audioTrackIndex))
+        {
+            const bool isMpcSampleOnly = track->isMpcSampleTrack();
+            for (int i = 0; i < numPrevNotes; ++i)
+            {
+                const int prevNote = prevNotes[static_cast<size_t>(i)];
+                if (prevNote >= 0 && prevNote <= 127)
+                {
+                    if (isMpcSampleOnly)
+                        mpcPadSampler.releaseByMidiNote(prevNote);
+                    else
+                        track->noteOff(prevNote);
+                }
+            }
+        }
+    }
+}
+
+bool AudioEngine::isTrackSynthAuditionActive(int audioTrackIndex) const noexcept
+{
+    if (audioTrackIndex < 0 || audioTrackIndex >= kMaxFastTrackSlots)
+        return false;
+    return trackSynthAuditionSlots[static_cast<size_t>(audioTrackIndex)].active.load(std::memory_order_acquire);
+}
+
+//==============================================================================
 // Akai MPC 16-Pad Sampler & Hardware MIDI Input Helpers
 //==============================================================================
 
@@ -8655,6 +8891,7 @@ void AudioEngine::stopAllLiveNotes()
 {
     mpcNoteRepeatEngine.clearAllHeldPads();
     allTracksNotesOff(false);
+    clearAllTrackSynthAuditionState();
     mpcPadSampler.allNotesOff();
     {
         const juce::ScopedLock sl(tracksLock);

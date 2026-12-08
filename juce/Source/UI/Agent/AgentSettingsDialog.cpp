@@ -145,12 +145,17 @@ class AgentSettingsContent::ProvidersAuthTab : public juce::Component,
 public:
     static constexpr int64_t kProbeTimeoutMs = 25000;
     static constexpr int64_t kLoginTimeoutMs = 15000;
+    static constexpr int64_t kNeuralStemsFocusLockMs = 1800;
 
     explicit ProvidersAuthTab(AgentSettingsContent& p)
         : owner(p), modelStorageCard(*this, p), rsiLocalModelsCard(*this, p), neuralStemsCard(*this, p)
     {
         viewport.setViewedComponent(&listContainer, false);
         viewport.setScrollBarsShown(true, false);
+        viewport.onUserScroll = [this]() {
+            pendingFocusNeuralStems = false;
+            pendingFocusUntilMs = 0;
+        };
         addAndMakeVisible(viewport);
 
         modelStorageHeader.setText("Local Model Storage & Tiers (External GGUF / Remote 26B)", juce::dontSendNotification);
@@ -359,8 +364,33 @@ public:
 
     void focusNeuralStemsSection()
     {
+        pendingFocusNeuralStems = true;
+        pendingFocusUntilMs = juce::Time::currentTimeMillis() + kNeuralStemsFocusLockMs;
+        scrollToNeuralStemsNow();
+
+        if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+        {
+            juce::Component::SafePointer<ProvidersAuthTab> safeThis(this);
+            juce::MessageManager::callAsync([safeThis]() {
+                if (safeThis != nullptr && safeThis->isPendingFocusNeuralStemsActive())
+                    safeThis->scrollToNeuralStemsNow();
+            });
+        }
+    }
+
+    int getScrollYForTest() const { return viewport.getViewPositionY(); }
+    int getNeuralStemsHeaderYForTest() const { return neuralStemsHeader.getY(); }
+
+    void triggerAsyncRelayoutForTest()
+    {
+        neuralStemsCard.resized();
         resized();
-        viewport.setViewPosition(0, juce::jmax(0, neuralStemsHeader.getY() - 8));
+    }
+
+    void refreshScrollPinAfterAsyncUpdate()
+    {
+        if (isPendingFocusNeuralStemsActive())
+            pinViewportToNeuralStems();
     }
 
     void probeNeuralStems() { neuralStemsCard.triggerProbe(false); }
@@ -741,6 +771,9 @@ public:
         byokBaseUrlInput.setBounds(byokRow2);
 
         b.removeFromBottom(8);
+
+        const auto prevPos = viewport.getViewPosition();
+        ScrollDetectingViewport::ScopedProgrammaticGuard scrollGuard(viewport);
         viewport.setBounds(b);
 
         const int rowW = juce::jmax(240, viewport.getWidth() - 18);
@@ -776,10 +809,95 @@ public:
         neuralStemsCard.setBounds(4, y, rowW - 8, stemCardH);
         y += stemCardH + 6;
 
-        listContainer.setBounds(0, 0, rowW, juce::jmax(viewport.getHeight(), y + 6));
+        const int contentH = juce::jmax(viewport.getHeight(), y + 6);
+        listContainer.setSize(rowW, contentH);
+
+        if (isPendingFocusNeuralStemsActive())
+        {
+            pinViewportToNeuralStems();
+        }
+        else if (viewport.getHeight() > 0)
+        {
+            const int maxX = juce::jmax(0, listContainer.getWidth() - viewport.getViewWidth());
+            const int maxY = juce::jmax(0, listContainer.getHeight() - viewport.getViewHeight());
+            viewport.setViewPositionProgrammatic(
+                juce::jlimit(0, maxX, prevPos.x),
+                juce::jlimit(0, maxY, prevPos.y));
+        }
     }
 
 private:
+    class ScrollDetectingViewport : public juce::Viewport
+    {
+    public:
+        struct ScopedProgrammaticGuard
+        {
+            explicit ScopedProgrammaticGuard(ScrollDetectingViewport& vp) noexcept
+                : viewportRef(vp)
+            {
+                ++viewportRef.programmaticDepth;
+            }
+
+            ~ScopedProgrammaticGuard() noexcept
+            {
+                if (viewportRef.programmaticDepth > 0)
+                    --viewportRef.programmaticDepth;
+            }
+
+        private:
+            ScrollDetectingViewport& viewportRef;
+            JUCE_DECLARE_NON_COPYABLE(ScopedProgrammaticGuard)
+        };
+
+        std::function<void()> onUserScroll;
+
+        void visibleAreaChanged(const juce::Rectangle<int>& newVisibleArea) override
+        {
+            const auto newPos = newVisibleArea.getPosition();
+            const bool posChanged = (newPos != lastSeenViewPos);
+            lastSeenViewPos = newPos;
+            juce::Viewport::visibleAreaChanged(newVisibleArea);
+            if (programmaticDepth == 0 && posChanged && onUserScroll)
+                onUserScroll();
+        }
+
+        void setViewPositionProgrammatic(int x, int y)
+        {
+            ScopedProgrammaticGuard guard(*this);
+            setViewPosition(x, y);
+        }
+
+    private:
+        int programmaticDepth = 0;
+        juce::Point<int> lastSeenViewPos { 0, 0 };
+    };
+
+    bool isPendingFocusNeuralStemsActive()
+    {
+        if (!pendingFocusNeuralStems)
+            return false;
+        if (juce::Time::currentTimeMillis() > pendingFocusUntilMs)
+        {
+            pendingFocusNeuralStems = false;
+            pendingFocusUntilMs = 0;
+            return false;
+        }
+        return true;
+    }
+
+    void pinViewportToNeuralStems()
+    {
+        if (viewport.getHeight() <= 0)
+            return;
+        const int targetY = juce::jmax(0, neuralStemsHeader.getY() - 8);
+        viewport.setViewPositionProgrammatic(0, targetY);
+    }
+
+    void scrollToNeuralStemsNow()
+    {
+        resized();
+        pinViewportToNeuralStems();
+    }
     struct RegistryEntry
     {
         juce::String registryId;
@@ -2448,6 +2566,7 @@ private:
             }
 
             updateEnableStartBannerVisibility();
+            tab.refreshScrollPinAfterAsyncUpdate();
         }
 
         void applyProbePayload(const juce::var& payload, bool hydrateFields)
@@ -3344,8 +3463,10 @@ private:
     }
 
     AgentSettingsContent& owner;
-    juce::Viewport viewport;
+    ScrollDetectingViewport viewport;
     juce::Component listContainer;
+    bool pendingFocusNeuralStems = false;
+    int64_t pendingFocusUntilMs = 0;
     juce::OwnedArray<juce::Component> rows;
     std::vector<int> rowHeights;
     juce::Label modelStorageHeader;
@@ -4125,6 +4246,22 @@ void AgentSettingsContent::focusNeuralStemsSection()
     selectProvidersTab();
     if (providersAuthTab != nullptr)
         providersAuthTab->focusNeuralStemsSection();
+}
+
+int AgentSettingsContent::getProvidersScrollYForTest() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getScrollYForTest() : 0;
+}
+
+int AgentSettingsContent::getNeuralStemsHeaderYForTest() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getNeuralStemsHeaderYForTest() : 0;
+}
+
+void AgentSettingsContent::triggerProvidersAsyncRelayoutForTest()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerAsyncRelayoutForTest();
 }
 
 void AgentSettingsContent::probeNeuralStems()

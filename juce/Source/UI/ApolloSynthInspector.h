@@ -131,6 +131,9 @@ public:
     void setPoppedOut(bool shouldPopOut);
     bool isPoppedOut() const noexcept { return poppedOut; }
 
+    void setAuditionHolding(bool holding);
+    bool isAuditionHolding() const noexcept { return auditionHolding; }
+
     /** Connect a lock-free per-track oscilloscope sample provider (returns true when active). */
     void setScopeSampleProvider(std::function<bool(float*, int)> provider);
 
@@ -171,6 +174,10 @@ public:
     void setActiveDeepSubTabForTest(int subTabIndex);
     int getActiveDeepSubTabIndex() const noexcept { return activeDeepSubTab; }
     bool hasZeroOverlappingDeepControls() const noexcept;
+
+    void clickAuditionForTest(bool holdMode = false);
+    void stopAuditionForTest();
+    bool resetButtonWantsKeyboardFocus() const noexcept { return resetButton.getWantsKeyboardFocus(); }
 
     //==========================================================================
     // State Inspection & User Presets (~/.apollo/synth_user_presets.json)
@@ -247,6 +254,8 @@ public:
                        float pan)> onDrumCategoryCommitted;
 
     std::function<void(int trackIndex, int midiNote)> onDrumCategoryAuditionClicked;
+    std::function<void(int trackIndex, int midiNote, bool chordMode, bool holdMode)> onSynthAuditionTriggered;
+    std::function<void(int trackIndex)> onSynthAuditionStopped;
     std::function<void()> onPreferredHeightChanged;
 
     //==========================================================================
@@ -256,6 +265,7 @@ public:
     void paint(juce::Graphics& g) override;
     void paintOverChildren(juce::Graphics& g) override;
     void resized() override;
+    bool keyPressed(const juce::KeyPress& key) override;
     void visibilityChanged() override;
     void parentHierarchyChanged() override;
     void mouseMove(const juce::MouseEvent& event) override;
@@ -333,6 +343,9 @@ private:
     void handleDeepSlotCommitted(int slotIdx);
     void fireDrumCategoryCallback(bool commit);
     int getAuditionMidiNoteForDrumCategory(int catIndex) const noexcept;
+    int getCurrentAuditionMidiNote() const noexcept;
+    bool shouldAuditionUseChordMode(bool holdMode) const noexcept;
+    void updateAuditionButtonStyles();
     void hideAllMacroWidgets();
     void hideAllBasicWidgets();
     void hideAllDeepWidgets();
@@ -370,6 +383,11 @@ private:
     bool compareModeB = false;
     bool collapsed = false;
     bool poppedOut = false;
+    bool auditionHolding = false;
+    bool auditionMouseDown = false;
+    bool suppressNextAuditionClick = false;
+    double auditionMouseDownMs = 0.0;
+    uint32_t auditionReleaseToken = 0;
     bool visualizerVisible = false;
     bool isUpdatingControls = false;
     int activeKnobPage = 0; // 0 = knobs 1-4, 1 = knobs 5-8 (used only when width < 560)
@@ -401,6 +419,8 @@ private:
     juce::TextButton prevPresetButton { "<" };
     juce::TextButton nextPresetButton { ">" };
     juce::TextButton pageToggleButton { "1-4" };
+    juce::TextButton auditionButton { "Aud" };
+    juce::TextButton holdButton { "Hold" };
     juce::TextButton deepToggleButton { "DEEP" };
     juce::TextButton compareButton { "A/B" };
     juce::TextButton resetButton { "Reset" };

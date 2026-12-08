@@ -571,6 +571,7 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     pluginEditorButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcAccent.withAlpha(0.28f));
     pluginEditorButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAccentStrong);
     pluginEditorButton.setTooltip("Open/Close Plugin Editor");
+    pluginEditorButton.setWantsKeyboardFocus(false);
     pluginEditorButton.onClick = [this]() {
         listeners.call(&Listener::trackOpenPluginEditorRequested, this);
     };
@@ -582,6 +583,7 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     synthInspectorButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAmber);
     synthInspectorButton.getProperties().set("fontSize", 10.5f);
     synthInspectorButton.setTooltip("Open/Close Studio Synth Controls");
+    synthInspectorButton.setWantsKeyboardFocus(false);
     synthInspectorButton.onClick = [this]() {
         listeners.call(&Listener::trackOpenSynthInspectorRequested, this);
     };
@@ -605,6 +607,7 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     fxButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF7B1FA2).withAlpha(0.32f));
     fxButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xFFE1BEE7));
     fxButton.setTooltip("Open Live Vocal FX Insert Chain for this Audio Track");
+    fxButton.setWantsKeyboardFocus(false);
     fxButton.onClick = [this]() {
         listeners.call(&Listener::trackOpenFxChainRequested, this);
     };
@@ -615,6 +618,7 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     importAudioButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF2196F3).withAlpha(0.24f));
     importAudioButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xFF90CAF9));
     importAudioButton.setTooltip("Import Audio File... (.wav, .aif, .aiff, .flac, .mp3, .ogg)");
+    importAudioButton.setWantsKeyboardFocus(false);
     importAudioButton.onClick = [this]() {
         listeners.call(&Listener::trackImportAudioRequested, this);
     };
@@ -626,6 +630,7 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     expandButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     expandButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     expandButton.setTooltip("Expand / collapse inline Piano Roll (double-click clip also toggles)");
+    expandButton.setWantsKeyboardFocus(false);
     expandButton.onClick = [this]() {
         setExpanded(!expanded);
         listeners.call(&Listener::trackExpandToggled, this, expanded);
@@ -639,6 +644,7 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     armButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
     armButton.setClickingTogglesState(true);
     armButton.setTooltip("Record Arm Audio Track [R]");
+    armButton.setWantsKeyboardFocus(false);
     armButton.onClick = [this]() {
         armed = armButton.getToggleState();
         if (boundTrackNode.isValid())
@@ -652,6 +658,7 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     // Input Monitor cycling pill button (Off -> Auto -> In -> Off, shown ONLY on Audio Tracks)
     monitorButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     monitorButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    monitorButton.setWantsKeyboardFocus(false);
     monitorButton.onClick = [this]() {
         const int nextMode = (monitorMode + 1) % 3;
         setMonitorMode(nextMode);
@@ -671,6 +678,7 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     muteButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
     muteButton.setClickingTogglesState(true);
     muteButton.setTooltip("Mute track");
+    muteButton.setWantsKeyboardFocus(false);
     muteButton.onClick = [this]() {
         muted = muteButton.getToggleState();
         listeners.call(&Listener::trackMuteToggled, this, muted);
@@ -685,6 +693,7 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     soloButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
     soloButton.setClickingTogglesState(true);
     soloButton.setTooltip("Solo track");
+    soloButton.setWantsKeyboardFocus(false);
     soloButton.onClick = [this]() {
         soloed = soloButton.getToggleState();
         listeners.call(&Listener::trackSoloToggled, this, soloed);
@@ -698,6 +707,8 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     volumeSlider.setRange(0.0, 1.0, 0.01);
     volumeSlider.setValue(0.8, juce::dontSendNotification);
     volumeSlider.setDoubleClickReturnValue(true, 0.8);
+    volumeSlider.setScrollWheelEnabled(false);
+    volumeSlider.setWantsKeyboardFocus(false);
     volumeSlider.setColour(juce::Slider::trackColourId, AppColours::primary);
     volumeSlider.setColour(juce::Slider::thumbColourId, AppColours::primaryLight);
     volumeSlider.setTooltip("Track Volume (double-click to reset)");
@@ -713,6 +724,8 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     panSlider.setRange(-1.0, 1.0, 0.01);
     panSlider.setValue(0.0, juce::dontSendNotification);
     panSlider.setDoubleClickReturnValue(true, 0.0);
+    panSlider.setScrollWheelEnabled(false);
+    panSlider.setWantsKeyboardFocus(false);
     panSlider.setColour(juce::Slider::rotarySliderFillColourId, AppColours::accent);
     panSlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
     panSlider.setTooltip("Track Pan L/R (double-click to center)");
@@ -2358,6 +2371,7 @@ TrackListComponent::TrackListComponent()
     addTrackButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     addTrackButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     addTrackButton.setTooltip("Add a new MIDI, Audio (Mono/Stereo), or Sample Pad Track");
+    addTrackButton.setWantsKeyboardFocus(false);
     addTrackButton.onClick = [this]() {
         showAddTrackMenu();
     };

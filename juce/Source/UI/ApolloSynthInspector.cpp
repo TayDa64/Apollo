@@ -86,6 +86,7 @@ juce::String toLowerKey(const juce::String& key)
 
 void styleCompactControlButton(juce::TextButton& btn, const juce::String& tooltip)
 {
+    btn.setWantsKeyboardFocus(false);
     btn.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     btn.setColour(juce::TextButton::buttonOnColourId, AppColours::primary);
     btn.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
@@ -121,6 +122,8 @@ juce::StringArray makeDrumModelChoices()
 //==============================================================================
 ApolloSynthInspector::ApolloSynthInspector()
 {
+    setWantsKeyboardFocus(true);
+
     builtInPresets = mmg::ApolloAnalogSynth::getAllBuiltInPresets();
     loadUserPresets();
 
@@ -177,6 +180,110 @@ ApolloSynthInspector::ApolloSynthInspector()
     pageToggleButton.onClick = [this]() { toggleKnobPage(); };
     pageToggleButton.setVisible(false);
     addChildComponent(pageToggleButton);
+
+    // Standalone Synth Audition controls (Aud = tap or press-and-hold; Hold = latched sustained chord/note)
+    styleCompactControlButton(auditionButton,
+                              "Audition this track's live synth engine while tweaking controls");
+    auditionButton.setWantsKeyboardFocus(false);
+    auditionButton.onStateChange = [this]()
+    {
+        const auto st = auditionButton.getState();
+        if (st == juce::Button::buttonDown)
+        {
+            if (!auditionMouseDown)
+            {
+                auditionMouseDown = true;
+                suppressNextAuditionClick = true;
+                auditionMouseDownMs = juce::Time::getMillisecondCounterHiRes();
+                ++auditionReleaseToken;
+                if (auditionHolding)
+                    setAuditionHolding(false);
+                if (onSynthAuditionTriggered)
+                {
+                    onSynthAuditionTriggered(boundTrackIndex,
+                                             getCurrentAuditionMidiNote(),
+                                             shouldAuditionUseChordMode(false),
+                                             true);
+                }
+            }
+        }
+        else if (auditionMouseDown)
+        {
+            auditionMouseDown = false;
+            const double heldMs = juce::Time::getMillisecondCounterHiRes() - auditionMouseDownMs;
+            if (heldMs >= 220.0)
+            {
+                if (!auditionHolding && onSynthAuditionStopped)
+                    onSynthAuditionStopped(boundTrackIndex);
+            }
+            else
+            {
+                const uint32_t tok = ++auditionReleaseToken;
+                const int targetTrack = boundTrackIndex;
+                const int remainMs = juce::jlimit(60, 350, static_cast<int>(std::round(350.0 - heldMs)));
+                juce::Component::SafePointer<ApolloSynthInspector> safeThis(this);
+                juce::Timer::callAfterDelay(remainMs, [safeThis, tok, targetTrack]()
+                {
+                    if (safeThis == nullptr)
+                        return;
+                    if (safeThis->auditionReleaseToken == tok
+                        && !safeThis->auditionHolding
+                        && !safeThis->auditionMouseDown)
+                    {
+                        if (safeThis->onSynthAuditionStopped)
+                            safeThis->onSynthAuditionStopped(targetTrack);
+                    }
+                });
+            }
+        }
+    };
+    auditionButton.onClick = [this]()
+    {
+        if (suppressNextAuditionClick)
+        {
+            suppressNextAuditionClick = false;
+            return;
+        }
+        ++auditionReleaseToken;
+        if (auditionHolding)
+            setAuditionHolding(false);
+        if (onSynthAuditionTriggered)
+        {
+            onSynthAuditionTriggered(boundTrackIndex,
+                                     getCurrentAuditionMidiNote(),
+                                     shouldAuditionUseChordMode(false),
+                                     false);
+        }
+    };
+    addAndMakeVisible(auditionButton);
+
+    styleCompactControlButton(holdButton,
+                              "Latch a sustained audition chord/note ON while tweaking synth controls (Space)");
+    holdButton.setWantsKeyboardFocus(false);
+    holdButton.onClick = [this]()
+    {
+        if (isUpdatingControls)
+            return;
+        ++auditionReleaseToken;
+        const bool wantHold = !auditionHolding;
+        setAuditionHolding(wantHold);
+        if (wantHold)
+        {
+            if (onSynthAuditionTriggered)
+            {
+                onSynthAuditionTriggered(boundTrackIndex,
+                                         getCurrentAuditionMidiNote(),
+                                         shouldAuditionUseChordMode(true),
+                                         true);
+            }
+        }
+        else
+        {
+            if (onSynthAuditionStopped)
+                onSynthAuditionStopped(boundTrackIndex);
+        }
+    };
+    addAndMakeVisible(holdButton);
 
     // [Macro | Deep] View Toggle Button
     styleCompactControlButton(deepToggleButton,
@@ -539,6 +646,7 @@ ApolloSynthInspector::ApolloSynthInspector()
     rebuildPresetCombo();
     updateMacroLabelsAndTheme();
     updateEngineSwitcherTheme();
+    updateAuditionButtonStyles();
     rebuildDeepSubTabsAndSlots();
 }
 
@@ -556,9 +664,17 @@ void ApolloSynthInspector::bindToTrack(int trackIndex,
                                        bool isModifiedFlag)
 {
     const int prevHeight = getPreferredHeight();
+    const int prevTrackIndex = boundTrackIndex;
     const bool trackChanged = (boundTrackIndex != trackIndex);
     const bool modeChanged = basicMode;
     const auto prevEngine = currentEngineType;
+
+    if (trackChanged && auditionHolding)
+    {
+        setAuditionHolding(false);
+        if (onSynthAuditionStopped && prevTrackIndex >= 0)
+            onSynthAuditionStopped(prevTrackIndex);
+    }
 
     basicMode = false;
     boundTrackIndex = trackIndex;
@@ -632,6 +748,7 @@ void ApolloSynthInspector::bindToTrack(int trackIndex,
 
     updateMacroLabelsAndTheme();
     updateEngineSwitcherTheme();
+    updateAuditionButtonStyles();
     rebuildDeepSubTabsAndSlots();
 
     if (trackChanged || modeChanged || prevEngine != currentEngineType)
@@ -655,7 +772,15 @@ void ApolloSynthInspector::bindToBasicSynthTrack(int trackIndex,
                                                  float lfoDepth)
 {
     const int prevHeight = getPreferredHeight();
+    const int prevTrackIndex = boundTrackIndex;
     const bool trackChanged = (boundTrackIndex != trackIndex);
+
+    if (trackChanged && auditionHolding)
+    {
+        setAuditionHolding(false);
+        if (onSynthAuditionStopped && prevTrackIndex >= 0)
+            onSynthAuditionStopped(prevTrackIndex);
+    }
 
     basicMode = true;
     deepViewActive = false;
@@ -687,6 +812,7 @@ void ApolloSynthInspector::bindToBasicSynthTrack(int trackIndex,
     isUpdatingControls = false;
 
     updateEngineSwitcherTheme();
+    updateAuditionButtonStyles();
     resized();
 
     if (getPreferredHeight() != prevHeight && onPreferredHeightChanged)
@@ -845,6 +971,15 @@ void ApolloSynthInspector::setPoppedOut(bool shouldPopOut)
 
     if (getPreferredHeight() != prevHeight && onPreferredHeightChanged)
         onPreferredHeightChanged();
+}
+
+void ApolloSynthInspector::setAuditionHolding(bool holding)
+{
+    if (auditionHolding == holding)
+        return;
+    auditionHolding = holding;
+    updateAuditionButtonStyles();
+    repaint();
 }
 
 void ApolloSynthInspector::setScopeSampleProvider(std::function<bool(float*, int)> provider)
@@ -1082,6 +1217,8 @@ bool ApolloSynthInspector::hasZeroOverlappingDeepControls() const noexcept
     if (!collectIfVisible(prevPresetButton)) return false;
     if (!collectIfVisible(nextPresetButton)) return false;
     if (!collectIfVisible(pageToggleButton)) return false;
+    if (!collectIfVisible(auditionButton)) return false;
+    if (!collectIfVisible(holdButton)) return false;
     if (!collectIfVisible(deepToggleButton)) return false;
     if (!collectIfVisible(compareButton)) return false;
     if (!collectIfVisible(resetButton)) return false;
@@ -1123,6 +1260,69 @@ bool ApolloSynthInspector::hasZeroOverlappingDeepControls() const noexcept
     }
 
     return true;
+}
+
+void ApolloSynthInspector::clickAuditionForTest(bool holdMode)
+{
+    if (holdMode)
+    {
+        ++auditionReleaseToken;
+        setAuditionHolding(true);
+        if (onSynthAuditionTriggered)
+        {
+            onSynthAuditionTriggered(boundTrackIndex,
+                                     getCurrentAuditionMidiNote(),
+                                     shouldAuditionUseChordMode(true),
+                                     true);
+        }
+        return;
+    }
+
+    if (auditionButton.isEnabled() && auditionButton.onClick)
+        auditionButton.onClick();
+}
+
+void ApolloSynthInspector::stopAuditionForTest()
+{
+    ++auditionReleaseToken;
+    auditionMouseDown = false;
+    setAuditionHolding(false);
+    if (onSynthAuditionStopped)
+        onSynthAuditionStopped(boundTrackIndex);
+}
+
+bool ApolloSynthInspector::keyPressed(const juce::KeyPress& key)
+{
+    if (dynamic_cast<juce::TextEditor*>(juce::Component::getCurrentlyFocusedComponent()) != nullptr)
+        return false;
+
+    if (key == juce::KeyPress::returnKey)
+        return true;
+
+    if (key == juce::KeyPress::spaceKey)
+    {
+        ++auditionReleaseToken;
+        const bool wantHold = !auditionHolding;
+        setAuditionHolding(wantHold);
+        if (wantHold)
+        {
+            if (onSynthAuditionTriggered)
+            {
+                onSynthAuditionTriggered(boundTrackIndex,
+                                         getCurrentAuditionMidiNote(),
+                                         shouldAuditionUseChordMode(true),
+                                         true);
+            }
+        }
+        else
+        {
+            if (onSynthAuditionStopped)
+                onSynthAuditionStopped(boundTrackIndex);
+        }
+        return true;
+    }
+
+    return false;
 }
 
 //==============================================================================
@@ -1820,6 +2020,10 @@ void ApolloSynthInspector::resized()
         prevPresetButton.setVisible(false);
         nextPresetButton.setVisible(false);
         pageToggleButton.setVisible(false);
+        auditionButton.setVisible(false);
+        auditionButton.setBounds(0, 0, 0, 0);
+        holdButton.setVisible(false);
+        holdButton.setBounds(0, 0, 0, 0);
         deepToggleButton.setVisible(false);
         compareButton.setVisible(false);
         resetButton.setVisible(false);
@@ -1866,7 +2070,7 @@ void ApolloSynthInspector::resized()
             totalPillWidth += 1;
     }
 
-    const int minRightAndPresetReserve = basicMode ? 160 : 320;
+    const int minRightAndPresetReserve = basicMode ? 235 : 395;
     const int effectivePillThreshold = juce::jmax(kEnginePillCollapseThresholdPx,
                                                   totalPillWidth + minRightAndPresetReserve);
     const bool showEnginePills = (bounds.getWidth() >= effectivePillThreshold);
@@ -1960,6 +2164,8 @@ void ApolloSynthInspector::resized()
     }
 
     const bool useNarrowPaging = (!isDockedCollapsed && !deepViewActive && bounds.getWidth() < kNarrowPagingThresholdPx);
+    const int audBtnW = juce::jmax(34, juce::GlyphArrangement::getStringWidthInt(pillFont, "Aud") + 12);
+    const int holdBtnW = juce::jmax(38, juce::GlyphArrangement::getStringWidthInt(pillFont, "Hold") + 12);
 
     if (basicMode)
     {
@@ -1971,6 +2177,8 @@ void ApolloSynthInspector::resized()
         deepToggleButton.setBounds(0, 0, 0, 0);
 
         placeRightBtn(resetButton, 38, 3);
+        placeRightBtn(holdButton, holdBtnW, 2);
+        placeRightBtn(auditionButton, audBtnW, 3);
         if (useNarrowPaging)
             placeRightBtn(pageToggleButton, 32, 3);
         else
@@ -1995,6 +2203,8 @@ void ApolloSynthInspector::resized()
         placeRightBtn(resetButton, 38, 2);
         placeRightBtn(compareButton, 28, 2);
         placeRightBtn(deepToggleButton, 36, 3);
+        placeRightBtn(holdButton, holdBtnW, 2);
+        placeRightBtn(auditionButton, audBtnW, 3);
 
         if (useNarrowPaging)
             placeRightBtn(pageToggleButton, 32, 3);
@@ -3420,6 +3630,43 @@ void ApolloSynthInspector::fireDrumCategoryCallback(bool commit)
 int ApolloSynthInspector::getAuditionMidiNoteForDrumCategory(int catIndex) const noexcept
 {
     return kDrumCategoryAuditionNotes[juce::jlimit(0, kNumDrumCategories - 1, catIndex)];
+}
+
+int ApolloSynthInspector::getCurrentAuditionMidiNote() const noexcept
+{
+    if (!basicMode && currentEngineType == mmg::SynthEngineType::PhysicalDrumKit)
+        return getAuditionMidiNoteForDrumCategory(activeDrumCategory);
+    return 60;
+}
+
+bool ApolloSynthInspector::shouldAuditionUseChordMode(bool holdMode) const noexcept
+{
+    if (!holdMode)
+        return false;
+    if (!basicMode && currentEngineType == mmg::SynthEngineType::PhysicalDrumKit)
+        return false;
+    return true;
+}
+
+void ApolloSynthInspector::updateAuditionButtonStyles()
+{
+    const juce::Colour accent = basicMode ? getBasicEngineAccentColour()
+                                          : getEngineAccentColour(currentEngineType);
+
+    auditionButton.setColour(juce::TextButton::buttonColourId, accent.withAlpha(0.24f));
+    auditionButton.setColour(juce::TextButton::buttonOnColourId, accent.withAlpha(0.85f));
+    auditionButton.setColour(juce::TextButton::textColourOffId, accent.brighter(0.35f));
+    auditionButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+
+    holdButton.setToggleState(auditionHolding, juce::dontSendNotification);
+    holdButton.setColour(juce::TextButton::buttonColourId,
+                         auditionHolding ? AppColours::mpcAccent.withAlpha(0.92f)
+                                         : AppColours::surfaceAlt);
+    holdButton.setColour(juce::TextButton::buttonOnColourId,
+                         AppColours::mpcAccent.withAlpha(0.92f));
+    holdButton.setColour(juce::TextButton::textColourOffId,
+                         auditionHolding ? juce::Colours::black : AppColours::textPrimary);
+    holdButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
 }
 
 } // namespace UI

@@ -10212,6 +10212,21 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
         return false;
     }
 
+    // Slice 16.2: Never let stray Enter inside AudioStemInspector, ApolloSynthInspector,
+    // or StemStudioPopOutContent bubble to unrelated buttons (e.g., Test Tone or Reset).
+    if (key.isKeyCode(juce::KeyPress::returnKey) && focusedComponent != nullptr)
+    {
+        if (dynamic_cast<UI::AudioStemInspector*>(focusedComponent) != nullptr
+            || dynamic_cast<UI::ApolloSynthInspector*>(focusedComponent) != nullptr
+            || dynamic_cast<UI::StemStudioPopOutContent*>(focusedComponent) != nullptr
+            || focusedComponent->findParentComponentOfClass<UI::AudioStemInspector>() != nullptr
+            || focusedComponent->findParentComponentOfClass<UI::ApolloSynthInspector>() != nullptr
+            || focusedComponent->findParentComponentOfClass<UI::StemStudioPopOutContent>() != nullptr)
+        {
+            return true;
+        }
+    }
+
     // Route QWERTY pad keys & active Key Learn capture to the MPC 16-Pad Deck when visible
     if (visualizationPanel && visualizationPanel->handlePadKeyPressed(key))
         return true;

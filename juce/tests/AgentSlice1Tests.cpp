@@ -8011,6 +8011,250 @@ void testSlice161StemStudioPopOutFxSyncAndUiPolishGate()
 
     std::cout << "[PASS] Slice 16.1 Stem Studio Pop-Out, Live FX(N) Sync & UI Polish gate passed!" << std::endl;
 }
+
+void testSlice162AuditionScrollAndFocusGuardsGate()
+{
+    std::cout << "[TEST] Slice 16.2: Standalone Stem & Synth Audition, Enter Focus Guards, Settings Scroll-Lock & Fader Wheel Guard..." << std::endl;
+
+    // 1. ApolloSynthInspector: clickAuditionForTest(true), stopAuditionForTest(),
+    //    resetButtonWantsKeyboardFocus() == false, and stray Enter does NOT reset macros
+    {
+        UI::ApolloSynthInspector synth;
+        const std::array<float, UI::ApolloSynthInspector::kNumMacros> defaults {
+            0.5f, 0.25f, 0.2f, 0.1f, 0.3f, 0.0f, 0.15f, 0.2f
+        };
+        const std::array<float, UI::ApolloSynthInspector::kNumMacros> tweaked {
+            0.82f, 0.64f, 0.55f, 0.18f, 0.44f, 0.12f, 0.33f, 0.48f
+        };
+        synth.bindToTrack(0, "Lead Synth", "analog:classic_saw_lead", tweaked, defaults, true);
+        synth.setBounds(0, 0, 960, UI::ApolloSynthInspector::kExpandedHeight);
+
+        int trigCount = 0;
+        bool lastHoldMode = false;
+        int stopCount = 0;
+        int resetCount = 0;
+        synth.onSynthAuditionTriggered = [&](int /*trackIdx*/, int /*midiNote*/, bool /*chordMode*/, bool holdMode) {
+            ++trigCount;
+            lastHoldMode = holdMode;
+        };
+        synth.onSynthAuditionStopped = [&](int /*trackIdx*/) {
+            ++stopCount;
+        };
+        synth.onResetMacrosRequested = [&]() {
+            ++resetCount;
+        };
+
+        synth.clickAuditionForTest(true);
+        EXPECT(trigCount == 1);
+        EXPECT(lastHoldMode == true);
+        EXPECT(synth.isAuditionHolding());
+
+        synth.stopAuditionForTest();
+        EXPECT(stopCount == 1);
+        EXPECT(!synth.isAuditionHolding());
+
+        EXPECT(synth.resetButtonWantsKeyboardFocus() == false);
+
+        const auto macrosBefore = synth.getCurrentMacros();
+        const bool handledReturn = synth.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+        EXPECT(handledReturn);
+        EXPECT(resetCount == 0);
+        EXPECT(std::abs(synth.getCurrentMacros()[0] - macrosBefore[0]) < 1.0e-5f);
+    }
+
+    // 2. AudioStemInspector: clickAuditionButtonForTest() triggers onAuditionToggled,
+    //    and stray Enter does NOT reset clip gain
+    {
+        UI::AudioStemInspector stem;
+        UI::AudioStemInspector::BoundStemState st;
+        st.projectTrackIndex = 1;
+        st.audioTrackId = 2;
+        st.primaryClipId = 0;
+        st.trackName = "Neural Strings";
+        st.isNeuralStem = true;
+        st.clipGainDb = 5.5f;
+        stem.bindToAudioTrack(st);
+        stem.setBounds(0, 0, 720, UI::AudioStemInspector::kCompactHeight);
+
+        int audToggleCount = 0;
+        bool lastWantAud = false;
+        stem.onAuditionToggled = [&](int /*trackIdx*/, int /*clipId*/, bool wantAudition) {
+            ++audToggleCount;
+            lastWantAud = wantAudition;
+        };
+
+        stem.clickAuditionButtonForTest();
+        EXPECT(audToggleCount == 1);
+        EXPECT(lastWantAud == true);
+        EXPECT(stem.isAuditionActive());
+
+        stem.clickAuditionButtonForTest();
+        EXPECT(audToggleCount == 2);
+        EXPECT(lastWantAud == false);
+        EXPECT(!stem.isAuditionActive());
+
+        const float gainBefore = stem.getClipGainValue();
+        const bool handledReturn = stem.keyPressed(juce::KeyPress(juce::KeyPress::returnKey));
+        EXPECT(handledReturn);
+        EXPECT(std::abs(stem.getClipGainValue() - gainBefore) < 1.0e-4f);
+    }
+
+    // 3. AgentSettingsContent: focusNeuralStemsSection() scrolls to Neural Stems header
+    //    and survives triggerProvidersAsyncRelayoutForTest() without snapping back to 0
+    {
+        AgentSettingsContent settings;
+        settings.setBounds(0, 0, 760, 520);
+        settings.focusNeuralStemsSection();
+
+        const int headerY = settings.getNeuralStemsHeaderYForTest();
+        const int scrollBefore = settings.getProvidersScrollYForTest();
+        EXPECT(headerY > 0);
+        EXPECT(scrollBefore > 0);
+
+        settings.triggerProvidersAsyncRelayoutForTest();
+        const int headerYAfter = settings.getNeuralStemsHeaderYForTest();
+        const int scrollAfter = settings.getProvidersScrollYForTest();
+        EXPECT(scrollAfter > 0);
+        EXPECT(std::abs(scrollAfter - juce::jmax(0, headerYAfter - 8)) <= 40);
+    }
+
+    // 4. TrackHeaderComponent: volume & pan juce::Slider children disable scroll-wheel hijacking
+    {
+        UI::TrackHeaderComponent header(0);
+        header.setBounds(0, 0, 220, 96);
+
+        int sliderCount = 0;
+        for (int i = 0; i < header.getNumChildComponents(); ++i)
+        {
+            if (auto* slider = dynamic_cast<juce::Slider*>(header.getChildComponent(i)))
+            {
+                ++sliderCount;
+                EXPECT(slider->isScrollWheelEnabled() == false);
+            }
+        }
+        EXPECT(sliderCount >= 2);
+    }
+
+    // 5. End-to-end VisualizationPanel Stem Solo-Loop Audition + Synth Audition wiring & exact restore
+    {
+        AppState appState;
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        appState.setBPM(120);
+        ps.getMixerNode().removeAllChildren(nullptr);
+
+        auto midiTrack = ps.addMidiTrack("Lead Synth", "analog:classic_saw_lead");
+        midiTrack.setProperty(Project::IDs::midiChannel, 0, nullptr);
+        auto stemA = ps.addAudioTrack("Neural Strings", 0, true);
+        auto stemB = ps.addAudioTrack("Vocal Backing", 0, true);
+
+        const int midiIdx = static_cast<int>(midiTrack.getProperty(Project::IDs::index, 0));
+        const int stemAIdx = static_cast<int>(stemA.getProperty(Project::IDs::index, 1));
+        const int stemBIdx = static_cast<int>(stemB.getProperty(Project::IDs::index, 2));
+        const int audioIdA = ps.getAudioTrackId(stemAIdx);
+        const int audioIdB = ps.getAudioTrackId(stemBIdx);
+        EXPECT(audioIdA > 0 && audioIdB > 0 && audioIdA != audioIdB);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 44100.0);
+        engine.setNativeBpm(120.0);
+        if (engine.getNumTracks() < 1)
+            engine.addTrack("Lead Synth");
+        engine.loadTrackInstrument(0, "analog:classic_saw_lead");
+        engine.getTrack(0)->setMute(false);
+
+        auto& ate = engine.getAudioTrackEngine();
+        ate.addTrack("Neural Strings", audioIdA);
+        ate.addTrack("Vocal Backing", audioIdB);
+        ate.setTrackSolo(audioIdA, false);
+        ate.setTrackSolo(audioIdB, true);
+
+        auto clipBuf = std::make_shared<juce::AudioBuffer<float>>(2, 44100 * 2);
+        clipBuf->clear();
+        for (int i = 0; i < clipBuf->getNumSamples(); ++i)
+        {
+            const float s = 0.25f * std::sin(2.0f * juce::MathConstants<float>::pi * 440.0f
+                                             * static_cast<float>(i) / 44100.0f);
+            clipBuf->setSample(0, i, s);
+            clipBuf->setSample(1, i, s);
+        }
+        mmg::AudioClipData clipA;
+        clipA.id = "clip_s162_a";
+        clipA.name = "Neural Strings";
+        clipA.startBeats = 4.0; // 2.0 sec at 120 BPM
+        clipA.recordedBpm = 120.0;
+        clipA.durationSeconds = 2.0;
+        ate.addClipFromBuffer(audioIdA, clipA, clipBuf, 44100.0);
+        ps.addAudioClip(stemAIdx, clipA.id, clipA.name, {}, clipA.startBeats, clipA.recordedBpm, 0.0, clipA.durationSeconds);
+
+        // Set explicit prior playbackMode, loop region, looping, and playhead before audition
+        engine.setPreferLiveTracksMix(false);
+        engine.setLoopRegion(0.5, 1.5);
+        engine.setLooping(false);
+        engine.setPlaybackPosition(0.25);
+
+        VisualizationPanel viz(appState, engine);
+        viz.setBounds(0, 0, 1280, 720);
+        viz.showTab(0);
+        viz.selectTrackForTest(stemAIdx);
+
+        auto* stemInspector = viz.getAudioStemInspector();
+        EXPECT(stemInspector != nullptr && stemInspector->isVisible());
+        if (stemInspector != nullptr)
+        {
+            EXPECT(!viz.isStemAuditionActive());
+            stemInspector->clickAuditionButtonForTest();
+            EXPECT(viz.isStemAuditionActive());
+            EXPECT(stemInspector->isAuditionActive());
+            EXPECT(engine.isPlaying());
+            EXPECT(engine.isLooping());
+            EXPECT(engine.isPreferLiveTracksMix());
+            EXPECT(std::abs(engine.getLoopRegionStart() - 2.0) < 0.05);
+            EXPECT(std::abs(engine.getLoopRegionEnd() - 4.0) < 0.05);
+
+            mmg::AudioTrackConfig cfgA, cfgB;
+            EXPECT(ate.getTrackConfig(audioIdA, cfgA));
+            EXPECT(ate.getTrackConfig(audioIdB, cfgB));
+            EXPECT(cfgA.soloed == true);
+            EXPECT(cfgB.soloed == false);
+            EXPECT(engine.getTrack(0)->isMuted() == true);
+
+            // Second click stops audition and restores exact prior solo/mute/loop/playbackMode/playhead
+            stemInspector->clickAuditionButtonForTest();
+            EXPECT(!viz.isStemAuditionActive());
+            EXPECT(!stemInspector->isAuditionActive());
+            EXPECT(!engine.isPlaying());
+            EXPECT(!engine.isLooping());
+            EXPECT(!engine.isPreferLiveTracksMix());
+            EXPECT(std::abs(engine.getLoopRegionStart() - 0.5) < 0.05);
+            EXPECT(std::abs(engine.getLoopRegionEnd() - 1.5) < 0.05);
+            EXPECT(std::abs(engine.getPlaybackPosition() - 0.25) < 0.05);
+            EXPECT(ate.getTrackConfig(audioIdA, cfgA));
+            EXPECT(ate.getTrackConfig(audioIdB, cfgB));
+            EXPECT(cfgA.soloed == false);
+            EXPECT(cfgB.soloed == true);
+            EXPECT(engine.getTrack(0)->isMuted() == false);
+        }
+
+        // Built-in synth audition wiring + auto-stop on track switch
+        viz.selectTrackForTest(midiIdx);
+        auto* synthInspector = viz.getSynthInspector();
+        EXPECT(synthInspector != nullptr && synthInspector->isVisible());
+        if (synthInspector != nullptr)
+        {
+            EXPECT(!viz.isSynthAuditionActiveForTest());
+            synthInspector->clickAuditionForTest(true);
+            EXPECT(viz.isSynthAuditionActiveForTest());
+            EXPECT(engine.isTrackSynthAuditionActive(0));
+
+            viz.selectTrackForTest(stemAIdx);
+            EXPECT(!viz.isSynthAuditionActiveForTest());
+            EXPECT(!engine.isTrackSynthAuditionActive(0));
+        }
+    }
+
+    std::cout << "[PASS] Slice 16.2 Audition, Scroll-Lock & Focus Guards gate passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -8096,6 +8340,8 @@ int main()
     testSlice16cUnifiedSynthConfiguratorAndDeepUiGate();
     resetStore();
     testSlice161StemStudioPopOutFxSyncAndUiPolishGate();
+    resetStore();
+    testSlice162AuditionScrollAndFocusGuardsGate();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

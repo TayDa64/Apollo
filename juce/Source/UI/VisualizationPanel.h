@@ -138,8 +138,9 @@ public:
     bool isDefaultSynthGroupVisible() const noexcept { return defaultSynthGroup.isVisible(); }
     void setSynthInspectorPoppedOutForTest(bool shouldPopOut) { setSynthInspectorPoppedOut(shouldPopOut); }
     void simulateSynthPopOutWindowClosedForTest();
+    bool isSynthAuditionActiveForTest() const noexcept;
 
-    /** Slice 16A/16.1: First-class Audio & Neural Stem Inspector + Pop-Out Stem Studio access & headless helpers. */
+    /** Slice 16A/16.1/16.2: First-class Audio & Neural Stem Inspector + Pop-Out Stem Studio access & headless helpers. */
     UI::AudioStemInspector* getAudioStemInspector() { return audioStemInspector.get(); }
     const UI::AudioStemInspector* getAudioStemInspector() const { return audioStemInspector.get(); }
     bool isAudioStemInspectorVisible() const noexcept { return audioStemInspector != nullptr && audioStemInspector->isVisible(); }
@@ -149,6 +150,9 @@ public:
     UI::StemStudioPopOutContent* getStemStudioPopOutContent() { return stemStudioPopOutContent.get(); }
     const UI::StemStudioPopOutContent* getStemStudioPopOutContent() const { return stemStudioPopOutContent.get(); }
     void closeStemStudioPopOutForTest();
+    bool isStemAuditionActive() const noexcept { return stemAuditionSnapshot.active; }
+    void stopStemAuditionIfActive();
+    void stopSynthAuditionIfActive();
     PianoRollComponent* getPianoRollComponent() { return pianoRoll.get(); }
     const PianoRollComponent* getPianoRollComponent() const { return pianoRoll.get(); }
     void selectTrackForTest(int trackIndex) { arrangementTrackSelected(trackIndex); }
@@ -354,7 +358,8 @@ private:
     void arrangementTrackOpenFxChainRequested(int trackIndex) override;
     void arrangementStatusMessage(const juce::String& message, bool isError) override;
     
-    // AudioEngine::Listener (Akai MPC hardware workspace controls)
+    // AudioEngine::Listener (Akai MPC hardware workspace controls & transport audition sync)
+    void transportStateChanged(mmg::AudioEngine::TransportState newState) override;
     void mpcHardwareActionReceived(mmg::MpcHardwareAction action, int value, bool isPressed) override;
 
     // juce::ValueTree::Listener (sync ProjectState synthMacro* and audio stem changes -> AudioEngine & Inspectors)
@@ -461,7 +466,12 @@ private:
     bool isUpdatingSynthInspector = false;
     bool isChangingSynthPopOut = false;
 
-    // Slice 16A/16.1: First-class Audio & Neural Stem Inspector + Floating Stem Studio Pop-Out
+    // Slice 16.2: Standalone Built-in Synth Audition state
+    int activeSynthAuditionChannel = -1;
+    bool activeSynthAuditionHold = false;
+    uint32_t synthAuditionReleaseGen = 0;
+
+    // Slice 16A/16.1/16.2: First-class Audio & Neural Stem Inspector + Floating Stem Studio Pop-Out
     std::unique_ptr<UI::AudioStemInspector> audioStemInspector;
     std::unique_ptr<FloatingToolWindow> stemStudioPopOutWindow;
     std::unique_ptr<UI::StemStudioPopOutContent> stemStudioPopOutContent;
@@ -472,6 +482,25 @@ private:
     int boundAudioStemTrackId = -1;
     double boundAudioStemClipStartSec = 0.0;
     double boundAudioStemClipDurSec = 0.0;
+
+    struct StemAuditionSnapshot
+    {
+        bool active = false;
+        int projectTrackIndex = -1;
+        int audioTrackId = -1;
+        std::vector<std::pair<int, bool>> prevAudioTrackSolos;
+        std::vector<std::pair<int, bool>> prevAudioTrackMutes;
+        std::vector<std::pair<int, bool>> prevMidiTrackMutes;
+        bool prevWasPlaying = false;
+        bool prevLooping = false;
+        double prevLoopStart = -1.0;
+        double prevLoopEnd = -1.0;
+        double prevPlayhead = 0.0;
+        bool prevPreferLiveTracksMix = true;
+    };
+    StemAuditionSnapshot stemAuditionSnapshot;
+    bool isRestoringStemAudition = false;
+    void startStemAudition(int trackIndex, int clipOrdinal);
     juce::String resolveAudioClipIdForInspector(int trackIndex, int clipOrdinal) const;
     std::shared_ptr<const juce::AudioBuffer<float>> resolveDecodedAudioForClip(int audioTrackId,
                                                                                const juce::String& clipId,
