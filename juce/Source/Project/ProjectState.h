@@ -133,6 +133,8 @@ namespace Project
         // MPC 16-Pad Deck
         static const juce::Identifier MPC_PADS("MPC_PADS");
         static const juce::Identifier PAD("PAD");
+        static const juce::Identifier mpcKitName("mpcKitName");
+        static const juce::Identifier mpcKitPath("mpcKitPath");
         static const juce::Identifier playbackTrack("playbackTrack");
         static const juce::Identifier trackMuteMasks("trackMuteMasks");
         static const juce::Identifier midiNote("midiNote");
@@ -320,7 +322,14 @@ namespace Project
                                             bool createNewSampleTrack,
                                             const juce::String& sampleTrackName,
                                             int& outProjectTrackIdx,
-                                            int& outAudioMidiChannel);
+                                            int& outAudioMidiChannel,
+                                            const juce::String& kitName = {},
+                                            const juce::String& kitPath = {});
+        void saveTrackMpcPads(int projectTrackIndex,
+                              const std::array<mmg::MpcPadConfig, 16>& padConfigs,
+                              const juce::String& kitName,
+                              const juce::String& kitPath,
+                              juce::UndoManager* um = nullptr);
         juce::ValueTree addAudioTrack(const juce::String& name = {},
                                       int inputChannelIndex = 0,
                                       bool stereoInput = false);

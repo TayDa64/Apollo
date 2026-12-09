@@ -838,6 +838,7 @@ private:
     bool applyingGeneratedInstruments = false;
     bool pendingAudioRecordAfterCountIn = false;
     bool audioRecordStartedFromStopped = false;
+    bool midiRecordStartedFromStopped = false;
     juce::int64 lastOscReconnectAttemptMs = 0;
     void scheduleProjectMidiSync();
     

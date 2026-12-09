@@ -1123,9 +1123,8 @@ namespace Project
             }
         }
 
-        // Collect unique MPC_PADS sample files into <project>_files/audio/samples/ and relativize them
-        auto mpcPadsNode = projectTree.getChildWithName(IDs::MPC_PADS);
-        if (mpcPadsNode.isValid())
+        // Collect unique MPC_PADS sample files from EVERY <MIXER>/<TRACK>/<MPC_PADS> child
+        // AND root <MPC_PADS> into <project>_files/audio/samples/, deduplicating across all tracks.
         {
             auto samplesDir = audioDir.getChildFile("samples");
             bool samplesDirCreated = false;
@@ -1146,76 +1145,101 @@ namespace Project
                 ? currentFile.getParentDirectory()
                 : projectDir;
 
-            for (auto child : mpcPadsNode)
+            auto collectFromMpcPadsNode = [&](juce::ValueTree padsNode)
             {
-                if (!child.hasType(IDs::PAD))
-                    continue;
+                if (!padsNode.isValid())
+                    return;
 
-                const juce::String samplePathStr = child.getProperty(IDs::samplePath).toString().trim();
-                if (samplePathStr.isEmpty())
-                    continue;
-
-                juce::File srcFile;
-                if (juce::File::isAbsolutePath(samplePathStr))
+                for (auto child : padsNode)
                 {
-                    srcFile = juce::File(samplePathStr);
+                    if (!child.hasType(IDs::PAD))
+                        continue;
+
+                    const juce::String samplePathStr = child.getProperty(IDs::samplePath).toString().trim();
+                    if (samplePathStr.isEmpty())
+                        continue;
+
+                    juce::File srcFile;
+                    if (juce::File::isAbsolutePath(samplePathStr))
+                    {
+                        srcFile = juce::File(samplePathStr);
+                    }
+                    else
+                    {
+                        srcFile = projectDir.getChildFile(samplePathStr);
+                        if (!srcFile.existsAsFile() && prevProjectDir != projectDir)
+                            srcFile = prevProjectDir.getChildFile(samplePathStr);
+                    }
+
+                    if (!srcFile.existsAsFile())
+                        continue;
+
+                    const juce::String canonKey = makeCanonKey(srcFile);
+                    if (auto it = collectedCanonicalToRel.find(canonKey); it != collectedCanonicalToRel.end())
+                    {
+                        child.setProperty(IDs::samplePath, it->second, nullptr);
+                        continue;
+                    }
+
+                    if (!samplesDirCreated)
+                    {
+                        samplesDir.createDirectory();
+                        samplesDirCreated = true;
+                    }
+
+                    // Resolve destination filename without clobbering a distinct file of the same leaf name
+                    const juce::String baseStem = srcFile.getFileNameWithoutExtension();
+                    const juce::String ext = srcFile.getFileExtension();
+                    juce::File destFile = samplesDir.getChildFile(srcFile.getFileName());
+                    int suffix = 1;
+                    while (true)
+                    {
+                        const juce::String destKey = destFile.getFileName().toLowerCase();
+                        auto usedIt = destNameToCanonical.find(destKey);
+                        if (usedIt == destNameToCanonical.end() || usedIt->second == canonKey)
+                            break;
+                        destFile = samplesDir.getChildFile(baseStem + "_" + juce::String(suffix++) + ext);
+                    }
+
+                    bool ok = false;
+                    if (makeCanonKey(destFile) == canonKey)
+                    {
+                        ok = true;
+                    }
+                    else if (srcFile.copyFileTo(destFile))
+                    {
+                        ok = true;
+                        ++filesCopied;
+                    }
+
+                    if (ok)
+                    {
+                        const juce::String relPath = destFile.getRelativePathFrom(projectDir).replaceCharacter('\\', '/');
+                        collectedCanonicalToRel.emplace(canonKey, relPath);
+                        destNameToCanonical.emplace(destFile.getFileName().toLowerCase(), canonKey);
+                        child.setProperty(IDs::samplePath, relPath, nullptr);
+                    }
                 }
-                else
-                {
-                    srcFile = projectDir.getChildFile(samplePathStr);
-                    if (!srcFile.existsAsFile() && prevProjectDir != projectDir)
-                        srcFile = prevProjectDir.getChildFile(samplePathStr);
-                }
+            };
 
-                if (!srcFile.existsAsFile())
-                    continue;
-
-                const juce::String canonKey = makeCanonKey(srcFile);
-                if (auto it = collectedCanonicalToRel.find(canonKey); it != collectedCanonicalToRel.end())
+            // 1. Per-track <MIXER>/<TRACK>/<MPC_PADS> children
+            auto mixerForPads = projectTree.getChildWithName(IDs::MIXER);
+            if (mixerForPads.isValid())
+            {
+                for (auto trackChild : mixerForPads)
                 {
-                    child.setProperty(IDs::samplePath, it->second, nullptr);
-                    continue;
-                }
-
-                if (!samplesDirCreated)
-                {
-                    samplesDir.createDirectory();
-                    samplesDirCreated = true;
-                }
-
-                // Resolve destination filename without clobbering a distinct file of the same leaf name
-                const juce::String baseStem = srcFile.getFileNameWithoutExtension();
-                const juce::String ext = srcFile.getFileExtension();
-                juce::File destFile = samplesDir.getChildFile(srcFile.getFileName());
-                int suffix = 1;
-                while (true)
-                {
-                    const juce::String destKey = destFile.getFileName().toLowerCase();
-                    auto usedIt = destNameToCanonical.find(destKey);
-                    if (usedIt == destNameToCanonical.end() || usedIt->second == canonKey)
-                        break;
-                    destFile = samplesDir.getChildFile(baseStem + "_" + juce::String(suffix++) + ext);
-                }
-
-                bool ok = false;
-                if (makeCanonKey(destFile) == canonKey)
-                {
-                    ok = true;
-                }
-                else if (srcFile.copyFileTo(destFile))
-                {
-                    ok = true;
-                    ++filesCopied;
-                }
-
-                if (ok)
-                {
-                    const juce::String relPath = destFile.getRelativePathFrom(projectDir).replaceCharacter('\\', '/');
-                    collectedCanonicalToRel.emplace(canonKey, relPath);
-                    destNameToCanonical.emplace(destFile.getFileName().toLowerCase(), canonKey);
-                    child.setProperty(IDs::samplePath, relPath, nullptr);
+                    if (!trackChild.hasType(IDs::TRACK))
+                        continue;
+                    auto trackPads = trackChild.getChildWithName(IDs::MPC_PADS);
+                    if (trackPads.isValid())
+                        collectFromMpcPadsNode(trackPads);
                 }
             }
+
+            // 2. Root <MPC_PADS> mirror / legacy node
+            auto mpcPadsNode = projectTree.getChildWithName(IDs::MPC_PADS);
+            if (mpcPadsNode.isValid())
+                collectFromMpcPadsNode(mpcPadsNode);
         }
         
         DBG("ProjectState::collectAndCopy - Collected " << filesCopied << " files into " << filesDir.getFullPathName());
@@ -1429,56 +1453,12 @@ namespace Project
         return trackNode;
     }
 
-    bool ProjectState::commitMpcChopToPadsTransaction(const std::array<mmg::MpcPadConfig, 16>& padConfigs,
-                                                      int playbackTrackAudioChannel,
-                                                      const juce::String& trackMuteMasksCsv,
-                                                      bool createNewSampleTrack,
-                                                      const juce::String& sampleTrackName,
-                                                      int& outProjectTrackIdx,
-                                                      int& outAudioMidiChannel)
+    namespace
     {
-        outProjectTrackIdx = -1;
-        outAudioMidiChannel = playbackTrackAudioChannel;
-
-        undoManager.beginNewTransaction("Chop Stem to 16 Pads");
-
-        if (createNewSampleTrack)
-        {
-            const juce::String resolvedTrackName = sampleTrackName.trim().isNotEmpty()
-                ? sampleTrackName.trim()
-                : juce::String("Sample: Chop");
-            auto trackNode = addMidiTrack(resolvedTrackName, "mpc_pads", false);
-            if (!trackNode.isValid())
-                return false;
-
-            outProjectTrackIdx = (int)trackNode.getProperty(IDs::index, -1);
-            outAudioMidiChannel = (int)trackNode.getProperty(IDs::midiChannel, -1);
-            if (outAudioMidiChannel < 0 || outAudioMidiChannel == 9)
-            {
-                outAudioMidiChannel = allocateNextMelodicMidiChannel();
-                trackNode.setProperty(IDs::midiChannel, outAudioMidiChannel, &undoManager);
-            }
-        }
-
-        const int effectivePlaybackTrack = (createNewSampleTrack && playbackTrackAudioChannel < 0)
-            ? outAudioMidiChannel
-            : playbackTrackAudioChannel;
-
-        auto padsNode = projectTree.getChildWithName(IDs::MPC_PADS);
-        if (!padsNode.isValid())
-        {
-            padsNode = juce::ValueTree(IDs::MPC_PADS);
-            projectTree.addChild(padsNode, -1, &undoManager);
-        }
-
-        padsNode.setProperty(IDs::playbackTrack, effectivePlaybackTrack, &undoManager);
-        if (trackMuteMasksCsv.isNotEmpty() || padsNode.hasProperty(IDs::trackMuteMasks))
-            padsNode.setProperty(IDs::trackMuteMasks, trackMuteMasksCsv, &undoManager);
-
-        auto writePadProperties = [](juce::ValueTree& padTree,
-                                     int padIndex,
-                                     const mmg::MpcPadConfig& cfg,
-                                     juce::UndoManager* um)
+        void writePadPropertiesToTree(juce::ValueTree& padTree,
+                                      int padIndex,
+                                      const mmg::MpcPadConfig& cfg,
+                                      juce::UndoManager* um)
         {
             padTree.setProperty(IDs::index, padIndex, um);
             padTree.setProperty(IDs::name, cfg.name, um);
@@ -1516,32 +1496,191 @@ namespace Project
                 padTree.setProperty(IDs::gainDb, clampedGainDb, um);
             else if (padTree.hasProperty(IDs::gainDb))
                 padTree.removeProperty(IDs::gainDb, um);
-        };
+        }
 
-        for (int i = 0; i < 16; ++i)
+        void writeMpcPadsArrayToNode(juce::ValueTree& padsNode,
+                                     const std::array<mmg::MpcPadConfig, 16>& padConfigs,
+                                     juce::UndoManager* um)
         {
-            juce::ValueTree existingPad;
-            for (int c = 0; c < padsNode.getNumChildren(); ++c)
+            for (int i = 0; i < 16; ++i)
             {
-                auto child = padsNode.getChild(c);
-                if (child.hasType(IDs::PAD) && (int)child.getProperty(IDs::index, -1) == i)
+                juce::ValueTree existingPad;
+                for (int c = 0; c < padsNode.getNumChildren(); ++c)
                 {
-                    existingPad = child;
-                    break;
+                    auto child = padsNode.getChild(c);
+                    if (child.hasType(IDs::PAD) && (int)child.getProperty(IDs::index, -1) == i)
+                    {
+                        existingPad = child;
+                        break;
+                    }
+                }
+
+                if (existingPad.isValid())
+                {
+                    writePadPropertiesToTree(existingPad, i, padConfigs[(size_t)i], um);
+                }
+                else
+                {
+                    juce::ValueTree created(IDs::PAD);
+                    writePadPropertiesToTree(created, i, padConfigs[(size_t)i], nullptr);
+                    padsNode.addChild(created, -1, um);
+                }
+            }
+        }
+    } // namespace
+
+    void ProjectState::saveTrackMpcPads(int projectTrackIndex,
+                                        const std::array<mmg::MpcPadConfig, 16>& padConfigs,
+                                        const juce::String& kitName,
+                                        const juce::String& kitPath,
+                                        juce::UndoManager* um)
+    {
+        auto trackNode = findTrackNode(projectTrackIndex);
+        if (!trackNode.isValid())
+            return;
+
+        const juce::String trimmedName = kitName.trim();
+        if (trimmedName.isNotEmpty())
+            trackNode.setProperty(IDs::mpcKitName, trimmedName, um);
+        else if (trackNode.hasProperty(IDs::mpcKitName))
+            trackNode.removeProperty(IDs::mpcKitName, um);
+
+        const juce::String trimmedPath = kitPath.trim();
+        if (trimmedPath.isNotEmpty())
+            trackNode.setProperty(IDs::mpcKitPath, trimmedPath, um);
+        else if (trackNode.hasProperty(IDs::mpcKitPath))
+            trackNode.removeProperty(IDs::mpcKitPath, um);
+
+        auto trackPadsNode = trackNode.getChildWithName(IDs::MPC_PADS);
+        if (!trackPadsNode.isValid())
+        {
+            trackPadsNode = juce::ValueTree(IDs::MPC_PADS);
+            writeMpcPadsArrayToNode(trackPadsNode, padConfigs, nullptr);
+            trackNode.addChild(trackPadsNode, -1, um);
+        }
+        else
+        {
+            writeMpcPadsArrayToNode(trackPadsNode, padConfigs, um);
+        }
+    }
+
+    bool ProjectState::commitMpcChopToPadsTransaction(const std::array<mmg::MpcPadConfig, 16>& padConfigs,
+                                                      int playbackTrackAudioChannel,
+                                                      const juce::String& trackMuteMasksCsv,
+                                                      bool createNewSampleTrack,
+                                                      const juce::String& sampleTrackName,
+                                                      int& outProjectTrackIdx,
+                                                      int& outAudioMidiChannel,
+                                                      const juce::String& kitName,
+                                                      const juce::String& kitPath)
+    {
+        const int requestedProjectTrackIdx = outProjectTrackIdx;
+        outProjectTrackIdx = -1;
+        outAudioMidiChannel = playbackTrackAudioChannel;
+
+        undoManager.beginNewTransaction("Chop Stem to 16 Pads");
+
+        juce::ValueTree targetTrackNode;
+        if (createNewSampleTrack)
+        {
+            const juce::String resolvedTrackName = sampleTrackName.trim().isNotEmpty()
+                ? sampleTrackName.trim()
+                : juce::String("Sample: Chop");
+            targetTrackNode = addMidiTrack(resolvedTrackName, "mpc_pads", false);
+            if (!targetTrackNode.isValid())
+                return false;
+
+            outProjectTrackIdx = (int)targetTrackNode.getProperty(IDs::index, -1);
+            outAudioMidiChannel = (int)targetTrackNode.getProperty(IDs::midiChannel, -1);
+            if (outAudioMidiChannel < 0 || outAudioMidiChannel == 9)
+            {
+                outAudioMidiChannel = allocateNextMelodicMidiChannel();
+                targetTrackNode.setProperty(IDs::midiChannel, outAudioMidiChannel, &undoManager);
+            }
+        }
+        else
+        {
+            if (requestedProjectTrackIdx >= 0)
+                targetTrackNode = findTrackNode(requestedProjectTrackIdx);
+
+            if (!targetTrackNode.isValid() && playbackTrackAudioChannel >= 0)
+            {
+                auto mixerNode = getMixerNode();
+                if (mixerNode.isValid())
+                {
+                    juce::ValueTree fallbackMatch;
+                    for (auto child : mixerNode)
+                    {
+                        if (!child.hasType(IDs::TRACK) || isAudioTrack(child))
+                            continue;
+                        if ((int)child.getProperty(IDs::midiChannel, -1) == playbackTrackAudioChannel)
+                        {
+                            if (child.getProperty(IDs::instrumentId).toString().equalsIgnoreCase("mpc_pads"))
+                            {
+                                targetTrackNode = child;
+                                break;
+                            }
+                            if (!fallbackMatch.isValid())
+                                fallbackMatch = child;
+                        }
+                    }
+                    if (!targetTrackNode.isValid())
+                        targetTrackNode = fallbackMatch;
                 }
             }
 
-            if (existingPad.isValid())
+            if (targetTrackNode.isValid())
+                outProjectTrackIdx = (int)targetTrackNode.getProperty(IDs::index, -1);
+        }
+
+        const int effectivePlaybackTrack = (createNewSampleTrack && playbackTrackAudioChannel < 0)
+            ? outAudioMidiChannel
+            : playbackTrackAudioChannel;
+
+        // Resolve kit display name (prefer explicit kitName; otherwise strip "Sample: " prefix from track name)
+        juce::String effectiveKitName = kitName.trim();
+        if (effectiveKitName.isEmpty() && sampleTrackName.trim().isNotEmpty())
+        {
+            effectiveKitName = sampleTrackName.trim();
+            if (effectiveKitName.startsWithIgnoreCase("Sample:"))
+                effectiveKitName = effectiveKitName.substring(7).trim();
+        }
+        const juce::String effectiveKitPath = kitPath.trim();
+
+        // Store per-track <MPC_PADS> + kit metadata directly on the target <MIXER>/<TRACK> node
+        if (targetTrackNode.isValid())
+        {
+            if (effectiveKitName.isNotEmpty())
+                targetTrackNode.setProperty(IDs::mpcKitName, effectiveKitName, &undoManager);
+            if (effectiveKitPath.isNotEmpty())
+                targetTrackNode.setProperty(IDs::mpcKitPath, effectiveKitPath, &undoManager);
+
+            auto trackPadsNode = targetTrackNode.getChildWithName(IDs::MPC_PADS);
+            if (!trackPadsNode.isValid())
             {
-                writePadProperties(existingPad, i, padConfigs[(size_t)i], &undoManager);
+                trackPadsNode = juce::ValueTree(IDs::MPC_PADS);
+                writeMpcPadsArrayToNode(trackPadsNode, padConfigs, nullptr);
+                targetTrackNode.addChild(trackPadsNode, -1, &undoManager);
             }
             else
             {
-                juce::ValueTree created(IDs::PAD);
-                writePadProperties(created, i, padConfigs[(size_t)i], nullptr);
-                padsNode.addChild(created, -1, &undoManager);
+                writeMpcPadsArrayToNode(trackPadsNode, padConfigs, &undoManager);
             }
         }
+
+        // Keep root <MPC_PADS> updated with trackMuteMasks + active-track mirror (1-step Undo/Redo & legacy compat)
+        auto padsNode = projectTree.getChildWithName(IDs::MPC_PADS);
+        if (!padsNode.isValid())
+        {
+            padsNode = juce::ValueTree(IDs::MPC_PADS);
+            projectTree.addChild(padsNode, -1, &undoManager);
+        }
+
+        padsNode.setProperty(IDs::playbackTrack, effectivePlaybackTrack, &undoManager);
+        if (trackMuteMasksCsv.isNotEmpty() || padsNode.hasProperty(IDs::trackMuteMasks))
+            padsNode.setProperty(IDs::trackMuteMasks, trackMuteMasksCsv, &undoManager);
+
+        writeMpcPadsArrayToNode(padsNode, padConfigs, &undoManager);
 
         return true;
     }

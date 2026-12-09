@@ -102,7 +102,8 @@ bool isReservedGlobalNavigationKey(const juce::KeyPress& key)
 MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::ProjectState* state)
     : audioEngine(engine),
       projectState(state),
-      zeroCopyAudioTrackEngine(&engine.getAudioTrackEngine())
+      zeroCopyAudioTrackEngine(&engine.getAudioTrackEngine()),
+      activeAudioTrackIndex(juce::jlimit(0, 15, engine.getMpcPadMidiTrack()))
 {
     setWantsKeyboardFocus(true);
 
@@ -369,9 +370,9 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     clearPadButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
     clearPadButton.onClick = [this]
     {
-        auto& sampler = audioEngine.getMpcPadSampler();
+        auto& sampler = getActivePadSampler();
         sampler.clearPadToTrackNote(selectedPadIndex);
-        if (!sampler.hasAnyCustomSamples())
+        if (!sampler.hasAnyCustomSamples() && audioEngine.getMpcPadPlaybackTrack() == getActiveAudioMidiChannel())
             audioEngine.setMpcPadPlaybackTrack(-1);
         savePadsToProjectState();
         syncInspectorFromSelectedPad();
@@ -395,7 +396,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     {
         if (updatingInspector) return;
         const int mg = juce::jmax(0, padMuteGroupCombo.getSelectedId() - 1);
-        audioEngine.getMpcPadSampler().setPadMuteGroup(selectedPadIndex, mg);
+        getActivePadSampler().setPadMuteGroup(selectedPadIndex, mg);
         savePadsToProjectState();
         setStatusText(formatPadCode(selectedPadIndex, activeBankIndex)
                       + (mg > 0 ? (" -> Choke Group G" + juce::String(mg)) : " -> Choke Group Off"));
@@ -406,7 +407,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     padPlayModeButton.setTooltip("Toggle Play Mode: Hold (Gate: plays while held up to slice end, stops on release) vs 1-Shot (plays full slice on tap)");
     padPlayModeButton.onClick = [this]
     {
-        auto& sampler = audioEngine.getMpcPadSampler();
+        auto& sampler = getActivePadSampler();
         const auto cur = sampler.getPadConfig(selectedPadIndex).playMode;
         const auto next = (cur == mmg::MpcPadPlayMode::OneShot)
             ? mmg::MpcPadPlayMode::NoteOn
@@ -423,7 +424,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     padPolyModeButton.setTooltip("Toggle Polyphony: Poly (overlapping tails) vs Mono (self-chokes same pad)");
     padPolyModeButton.onClick = [this]
     {
-        auto& sampler = audioEngine.getMpcPadSampler();
+        auto& sampler = getActivePadSampler();
         const auto cur = sampler.getPadConfig(selectedPadIndex).polyphonyMode;
         const auto next = (cur == mmg::MpcPadPolyphonyMode::Poly)
             ? mmg::MpcPadPolyphonyMode::Mono
@@ -441,7 +442,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     padReverseButton.setTooltip("Reverse sample playback on the selected pad");
     padReverseButton.onClick = [this]
     {
-        auto& sampler = audioEngine.getMpcPadSampler();
+        auto& sampler = getActivePadSampler();
         const bool nextRev = padReverseButton.getToggleState();
         sampler.setPadReverse(selectedPadIndex, nextRev);
         savePadsToProjectState();
@@ -471,7 +472,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     padVolumeSlider.onValueChange = [this]
     {
         if (updatingInspector) return;
-        audioEngine.getMpcPadSampler().setPadVolume(selectedPadIndex, (float)(padVolumeSlider.getValue() / 100.0));
+        getActivePadSampler().setPadVolume(selectedPadIndex, (float)(padVolumeSlider.getValue() / 100.0));
         savePadsToProjectState();
     };
     addAndMakeVisible(padVolumeSlider);
@@ -481,7 +482,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     padPanSlider.onValueChange = [this]
     {
         if (updatingInspector) return;
-        audioEngine.getMpcPadSampler().setPadPan(selectedPadIndex, (float)(padPanSlider.getValue() / 100.0));
+        getActivePadSampler().setPadPan(selectedPadIndex, (float)(padPanSlider.getValue() / 100.0));
         savePadsToProjectState();
     };
     addAndMakeVisible(padPanSlider);
@@ -491,7 +492,7 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
     padTuneSlider.onValueChange = [this]
     {
         if (updatingInspector) return;
-        audioEngine.getMpcPadSampler().setPadTuneSemitones(selectedPadIndex, (float)padTuneSlider.getValue());
+        getActivePadSampler().setPadTuneSemitones(selectedPadIndex, (float)padTuneSlider.getValue());
         savePadsToProjectState();
     };
     addAndMakeVisible(padTuneSlider);
@@ -502,7 +503,20 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
 
     // Embedded / Pop-Out Sample Chop Editor & Live Sampler
     chopEditor = std::make_unique<MpcSampleChopComponent>(audioEngine, projectState);
+    chopEditor->setActiveAudioTrackIndex(activeAudioTrackIndex);
     chopEditor->onPopOutRequested = [this](bool popOut) { setChopPoppedOut(popOut); };
+    chopEditor->onPrepareTrackForApply = [this](const juce::String& sampleName, bool createNewSampleTrack) -> int
+    {
+        int resolvedCh = -1;
+        listeners.call([&](Listener& l)
+        {
+            const int ch = l.mpcPrepareTrackForChopApply(sampleName, createNewSampleTrack);
+            if (ch >= 0)
+                resolvedCh = ch;
+        });
+        chopTrackPreparedByHost = (resolvedCh >= 0);
+        return resolvedCh;
+    };
     chopEditor->onChopsApplied = [this](int /*assigned*/,
                                         const juce::String& sampleName,
                                         bool createNewSampleTrack,
@@ -513,8 +527,14 @@ MpcPadDeckComponent::MpcPadDeckComponent(mmg::AudioEngine& engine, Project::Proj
             setPadMuteMode(false);
         audioEngine.setMpcLazyChopMode(false);
 
-        // Link/promote the track in Arrange + Piano Roll BEFORE persisting <MPC_PADS> playbackTrack
-        listeners.call(&Listener::mpcChopsAppliedToTrack, sampleName, createNewSampleTrack);
+        const bool wasPrepared = chopTrackPreparedByHost;
+        chopTrackPreparedByHost = false;
+
+        // If host didn't already prepare/create the track in onPrepareTrackForApply, link/promote now
+        if (!wasPrepared)
+            listeners.call(&Listener::mpcChopsAppliedToTrack, sampleName, createNewSampleTrack);
+        else if (sampleName.trim().isNotEmpty())
+            updateActiveTrackKitMetadata(sampleName.trim(), {});
 
         savePadsToProjectState();
         syncInspectorFromSelectedPad();
@@ -592,12 +612,53 @@ void MpcPadDeckComponent::setProjectState(Project::ProjectState* state)
     repaint();
 }
 
+int MpcPadDeckComponent::getActiveAudioMidiChannel() const noexcept
+{
+    return juce::jlimit(0, 15, activeAudioTrackIndex);
+}
+
+mmg::MpcPadSampler& MpcPadDeckComponent::getActivePadSampler()
+{
+    return audioEngine.getMpcPadSamplerForTrack(getActiveAudioMidiChannel());
+}
+
+const mmg::MpcPadSampler& MpcPadDeckComponent::getActivePadSampler() const
+{
+    return audioEngine.getMpcPadSamplerForTrack(getActiveAudioMidiChannel());
+}
+
+void MpcPadDeckComponent::updateActiveTrackKitMetadata(const juce::String& kitName,
+                                                       const juce::String& kitPath,
+                                                       juce::UndoManager* undoManagerToUse)
+{
+    if (projectState == nullptr)
+        return;
+    if (projectState->isTrackAudio(activeProjectTrackIndex))
+        return;
+
+    auto trackNode = projectState->findTrackNode(activeProjectTrackIndex);
+    if (!trackNode.isValid())
+        return;
+
+    const juce::String trimmedName = kitName.trim();
+    if (trimmedName.isNotEmpty())
+        trackNode.setProperty(Project::IDs::mpcKitName, trimmedName, undoManagerToUse);
+    else if (trackNode.hasProperty(Project::IDs::mpcKitName))
+        trackNode.removeProperty(Project::IDs::mpcKitName, undoManagerToUse);
+
+    const juce::String trimmedPath = kitPath.trim();
+    if (trimmedPath.isNotEmpty())
+        trackNode.setProperty(Project::IDs::mpcKitPath, trimmedPath, undoManagerToUse);
+    else if (trackNode.hasProperty(Project::IDs::mpcKitPath))
+        trackNode.removeProperty(Project::IDs::mpcKitPath, undoManagerToUse);
+}
+
 void MpcPadDeckComponent::setActiveTrackContext(int projectTrackIndex,
                                                 int audioTrackIndex,
                                                 const juce::String& trackName)
 {
     activeProjectTrackIndex = juce::jmax(0, projectTrackIndex);
-    activeAudioTrackIndex = juce::jmax(0, audioTrackIndex);
+    activeAudioTrackIndex = juce::jlimit(0, 15, audioTrackIndex);
     activeTrackName = trackName.isNotEmpty()
         ? trackName
         : ("Track " + juce::String(activeProjectTrackIndex + 1));
@@ -605,6 +666,7 @@ void MpcPadDeckComponent::setActiveTrackContext(int projectTrackIndex,
     audioEngine.setMpcPadMidiTrack(activeAudioTrackIndex);
     if (chopEditor != nullptr)
         chopEditor->setActiveAudioTrackIndex(activeAudioTrackIndex);
+    syncInspectorFromSelectedPad();
     syncHardwareLeds(true);
     repaint();
 }
@@ -652,35 +714,38 @@ void MpcPadDeckComponent::visibilityChanged()
 
 void MpcPadDeckComponent::loadPadsFromProjectState()
 {
-    auto& sampler = audioEngine.getMpcPadSampler();
-    // Always reset to clean Bank A defaults first so projects without <MPC_PADS>
-    // (or partial pad sets) never inherit stale samples from a previous project.
-    sampler.resetAllPadsToDefaults();
+    // Always reset all 16 per-track samplers to clean Bank A defaults first so projects
+    // without <MPC_PADS> (or partial pad sets) never inherit stale samples from a previous project.
+    audioEngine.resetAllMpcPadSamplersToDefaults();
     audioEngine.clearAllMpcTrackPadMutes();
     audioEngine.setMpcPadPlaybackTrack(-1);
 
     if (projectState == nullptr)
+    {
+        syncInspectorFromSelectedPad();
+        syncHardwareLeds(true);
         return;
+    }
 
     auto root = projectState->getState();
-    auto padsNode = root.getChildWithName(Project::IDs::MPC_PADS);
-    if (!padsNode.isValid() || padsNode.getNumChildren() == 0)
-        return;
-
-    const int savedPlaybackTrack = (int)padsNode.getProperty(Project::IDs::playbackTrack, -1);
-    const bool hasTrackMuteMasks = padsNode.hasProperty(Project::IDs::trackMuteMasks);
+    auto rootPadsNode = root.getChildWithName(Project::IDs::MPC_PADS);
+    const int savedPlaybackTrack = rootPadsNode.isValid()
+        ? (int)rootPadsNode.getProperty(Project::IDs::playbackTrack, -1)
+        : -1;
+    const bool hasTrackMuteMasks = rootPadsNode.isValid()
+        && rootPadsNode.hasProperty(Project::IDs::trackMuteMasks);
     if (hasTrackMuteMasks)
     {
         juce::StringArray maskTokens;
-        maskTokens.addTokens(padsNode.getProperty(Project::IDs::trackMuteMasks).toString(), ",", "");
+        maskTokens.addTokens(rootPadsNode.getProperty(Project::IDs::trackMuteMasks).toString(), ",", "");
         for (int t = 0; t < juce::jmin(16, maskTokens.size()); ++t)
             audioEngine.setMpcTrackPadMuteMask(t, static_cast<uint16_t>(maskTokens[t].trim().getIntValue() & 0xFFFF));
     }
     const juce::File projectFile = projectState->getCurrentFile();
     const juce::File projectDir = (projectFile != juce::File()) ? projectFile.getParentDirectory() : juce::File();
 
-    // Canonical-path decoded cache so chopped pads sharing one WAV decode once zero-copy,
-    // checking already-decoded AudioTrackEngine clips BEFORE hitting disk (zero-I/O Undo/Redo).
+    // Shared canonical-path decoded cache across ALL tracks so chopped pads sharing one WAV
+    // decode once zero-copy, checking already-decoded AudioTrackEngine clips BEFORE hitting disk.
     std::map<juce::String, std::shared_ptr<const mmg::MpcPadSampleData>> decodedCache;
     auto resolvePathToFile = [&](const juce::String& trimmed) -> juce::File
     {
@@ -768,138 +833,208 @@ void MpcPadDeckComponent::loadPadsFromProjectState()
         return { resolvedFile, decoded };
     };
 
-    for (const auto& child : padsNode)
+    auto hydratePadsNodeIntoTrack = [&](const juce::ValueTree& padsNode, int targetAudioCh) -> bool
     {
-        if (!child.hasType(Project::IDs::PAD))
-            continue;
+        const int ch = juce::jlimit(0, 15, targetAudioCh);
+        auto& sampler = audioEngine.getMpcPadSamplerForTrack(ch);
 
-        const int padIdx = (int)child.getProperty(Project::IDs::index, -1);
-        if (padIdx < 0 || padIdx >= mmg::MpcPadSampler::numPads)
-            continue;
-
-        auto cfg = sampler.getPadConfig(padIdx);
-        if (child.hasProperty(Project::IDs::name))
-            cfg.name = child.getProperty(Project::IDs::name).toString();
-        if (child.hasProperty(Project::IDs::midiNote))
-            cfg.midiNote = (int)child.getProperty(Project::IDs::midiNote);
-        if (child.hasProperty(Project::IDs::keyCode))
-            cfg.keyCode = (int)child.getProperty(Project::IDs::keyCode);
-        if (child.hasProperty(Project::IDs::volume))
-            cfg.volume = (float)child.getProperty(Project::IDs::volume);
-        if (child.hasProperty(Project::IDs::pan))
-            cfg.pan = (float)child.getProperty(Project::IDs::pan);
-        if (child.hasProperty(Project::IDs::tune))
-            cfg.tuneSemitones = (float)child.getProperty(Project::IDs::tune);
-        if (child.hasProperty(Project::IDs::gainDb))
-            cfg.gainDb = juce::jlimit(-24.0f, 24.0f, (float)child.getProperty(Project::IDs::gainDb));
-        else
-            cfg.gainDb = 0.0f;
-        if (child.hasProperty(Project::IDs::rootNote))
-            cfg.rootNote = (int)child.getProperty(Project::IDs::rootNote);
-        else
-            cfg.rootNote = cfg.midiNote;
-        if (child.hasProperty(Project::IDs::muteGroup))
-            cfg.muteGroup = (int)child.getProperty(Project::IDs::muteGroup);
-        if (child.hasProperty(Project::IDs::playMode))
-            cfg.playMode = static_cast<mmg::MpcPadPlayMode>(juce::jlimit(0, 1, (int)child.getProperty(Project::IDs::playMode)));
-        if (child.hasProperty(Project::IDs::polyphonyMode))
-            cfg.polyphonyMode = static_cast<mmg::MpcPadPolyphonyMode>(juce::jlimit(0, 1, (int)child.getProperty(Project::IDs::polyphonyMode)));
-        if (child.hasProperty(Project::IDs::padMuted))
-            cfg.padMuted = (bool)child.getProperty(Project::IDs::padMuted);
-        if (child.hasProperty(Project::IDs::reverse))
-            cfg.reverse = (bool)child.getProperty(Project::IDs::reverse);
-        if (child.hasProperty(Project::IDs::sliceStartSample))
-            cfg.sliceStartSample = (int64_t)(juce::int64)child.getProperty(Project::IDs::sliceStartSample);
-        if (child.hasProperty(Project::IDs::sliceEndSample))
-            cfg.sliceEndSample = (int64_t)(juce::int64)child.getProperty(Project::IDs::sliceEndSample);
-        if (child.hasProperty(Project::IDs::sampleStartFrac))
-            cfg.sampleStartFrac = (float)child.getProperty(Project::IDs::sampleStartFrac);
-        if (child.hasProperty(Project::IDs::sampleEndFrac))
-            cfg.sampleEndFrac = (float)child.getProperty(Project::IDs::sampleEndFrac);
-        if (child.hasProperty(Project::IDs::attackMs))
-            cfg.attackMs = (float)child.getProperty(Project::IDs::attackMs);
-        if (child.hasProperty(Project::IDs::decayMs))
-            cfg.decayMs = (float)child.getProperty(Project::IDs::decayMs);
-        if (child.hasProperty(Project::IDs::releaseMs))
-            cfg.releaseMs = (float)child.getProperty(Project::IDs::releaseMs);
-        if (child.hasProperty(Project::IDs::filterCutoffHz))
-            cfg.filterCutoffHz = (float)child.getProperty(Project::IDs::filterCutoffHz);
-        if (child.hasProperty(Project::IDs::muteTarget0))
-            cfg.muteTargets[0] = (int)child.getProperty(Project::IDs::muteTarget0);
-        if (child.hasProperty(Project::IDs::muteTarget1))
-            cfg.muteTargets[1] = (int)child.getProperty(Project::IDs::muteTarget1);
-        if (child.hasProperty(Project::IDs::muteTarget2))
-            cfg.muteTargets[2] = (int)child.getProperty(Project::IDs::muteTarget2);
-        if (child.hasProperty(Project::IDs::muteTarget3))
-            cfg.muteTargets[3] = (int)child.getProperty(Project::IDs::muteTarget3);
-
-        const int srcTypeInt = (int)child.getProperty(Project::IDs::sourceType, 0);
-        const auto savedSourceType = static_cast<mmg::MpcPadSourceType>(juce::jlimit(0, 2, srcTypeInt));
-        const auto savedSamplePath = child.getProperty(Project::IDs::samplePath).toString();
-        const auto savedInstrumentId = child.getProperty(Project::IDs::instrumentId).toString();
-
-        // Start in TrackNote mode; only promote to SampleFile/Instrument if decoding actually succeeds
-        cfg.sourceType = mmg::MpcPadSourceType::TrackNote;
-        cfg.samplePath.clear();
-        cfg.instrumentId.clear();
-        sampler.setPadConfig(padIdx, cfg);
-
-        bool loadedAudio = false;
-        if (savedSourceType == mmg::MpcPadSourceType::Instrument && savedInstrumentId.isNotEmpty())
+        for (const auto& child : padsNode)
         {
-            loadedAudio = audioEngine.loadMpcPadInstrument(padIdx, savedInstrumentId);
-            if (!loadedAudio && savedSamplePath.isNotEmpty())
+            if (!child.hasType(Project::IDs::PAD))
+                continue;
+
+            const int padIdx = (int)child.getProperty(Project::IDs::index, -1);
+            if (padIdx < 0 || padIdx >= mmg::MpcPadSampler::numPads)
+                continue;
+
+            auto cfg = sampler.getPadConfig(padIdx);
+            if (child.hasProperty(Project::IDs::name))
+                cfg.name = child.getProperty(Project::IDs::name).toString();
+            if (child.hasProperty(Project::IDs::midiNote))
+                cfg.midiNote = (int)child.getProperty(Project::IDs::midiNote);
+            if (child.hasProperty(Project::IDs::keyCode))
+                cfg.keyCode = (int)child.getProperty(Project::IDs::keyCode);
+            if (child.hasProperty(Project::IDs::volume))
+                cfg.volume = (float)child.getProperty(Project::IDs::volume);
+            if (child.hasProperty(Project::IDs::pan))
+                cfg.pan = (float)child.getProperty(Project::IDs::pan);
+            if (child.hasProperty(Project::IDs::tune))
+                cfg.tuneSemitones = (float)child.getProperty(Project::IDs::tune);
+            if (child.hasProperty(Project::IDs::gainDb))
+                cfg.gainDb = juce::jlimit(-24.0f, 24.0f, (float)child.getProperty(Project::IDs::gainDb));
+            else
+                cfg.gainDb = 0.0f;
+            if (child.hasProperty(Project::IDs::rootNote))
+                cfg.rootNote = (int)child.getProperty(Project::IDs::rootNote);
+            else
+                cfg.rootNote = cfg.midiNote;
+            if (child.hasProperty(Project::IDs::muteGroup))
+                cfg.muteGroup = (int)child.getProperty(Project::IDs::muteGroup);
+            if (child.hasProperty(Project::IDs::playMode))
+                cfg.playMode = static_cast<mmg::MpcPadPlayMode>(juce::jlimit(0, 1, (int)child.getProperty(Project::IDs::playMode)));
+            if (child.hasProperty(Project::IDs::polyphonyMode))
+                cfg.polyphonyMode = static_cast<mmg::MpcPadPolyphonyMode>(juce::jlimit(0, 1, (int)child.getProperty(Project::IDs::polyphonyMode)));
+            if (child.hasProperty(Project::IDs::padMuted))
+                cfg.padMuted = (bool)child.getProperty(Project::IDs::padMuted);
+            if (child.hasProperty(Project::IDs::reverse))
+                cfg.reverse = (bool)child.getProperty(Project::IDs::reverse);
+            if (child.hasProperty(Project::IDs::sliceStartSample))
+                cfg.sliceStartSample = (int64_t)(juce::int64)child.getProperty(Project::IDs::sliceStartSample);
+            if (child.hasProperty(Project::IDs::sliceEndSample))
+                cfg.sliceEndSample = (int64_t)(juce::int64)child.getProperty(Project::IDs::sliceEndSample);
+            if (child.hasProperty(Project::IDs::sampleStartFrac))
+                cfg.sampleStartFrac = (float)child.getProperty(Project::IDs::sampleStartFrac);
+            if (child.hasProperty(Project::IDs::sampleEndFrac))
+                cfg.sampleEndFrac = (float)child.getProperty(Project::IDs::sampleEndFrac);
+            if (child.hasProperty(Project::IDs::attackMs))
+                cfg.attackMs = (float)child.getProperty(Project::IDs::attackMs);
+            if (child.hasProperty(Project::IDs::decayMs))
+                cfg.decayMs = (float)child.getProperty(Project::IDs::decayMs);
+            if (child.hasProperty(Project::IDs::releaseMs))
+                cfg.releaseMs = (float)child.getProperty(Project::IDs::releaseMs);
+            if (child.hasProperty(Project::IDs::filterCutoffHz))
+                cfg.filterCutoffHz = (float)child.getProperty(Project::IDs::filterCutoffHz);
+            if (child.hasProperty(Project::IDs::muteTarget0))
+                cfg.muteTargets[0] = (int)child.getProperty(Project::IDs::muteTarget0);
+            if (child.hasProperty(Project::IDs::muteTarget1))
+                cfg.muteTargets[1] = (int)child.getProperty(Project::IDs::muteTarget1);
+            if (child.hasProperty(Project::IDs::muteTarget2))
+                cfg.muteTargets[2] = (int)child.getProperty(Project::IDs::muteTarget2);
+            if (child.hasProperty(Project::IDs::muteTarget3))
+                cfg.muteTargets[3] = (int)child.getProperty(Project::IDs::muteTarget3);
+
+            const int srcTypeInt = (int)child.getProperty(Project::IDs::sourceType, 0);
+            const auto savedSourceType = static_cast<mmg::MpcPadSourceType>(juce::jlimit(0, 2, srcTypeInt));
+            const auto savedSamplePath = child.getProperty(Project::IDs::samplePath).toString();
+            const auto savedInstrumentId = child.getProperty(Project::IDs::instrumentId).toString();
+
+            // Start in TrackNote mode; only promote to SampleFile/Instrument if decoding actually succeeds
+            cfg.sourceType = mmg::MpcPadSourceType::TrackNote;
+            cfg.samplePath.clear();
+            cfg.instrumentId.clear();
+            sampler.setPadConfig(padIdx, cfg);
+
+            bool loadedAudio = false;
+            if (savedSourceType == mmg::MpcPadSourceType::Instrument && savedInstrumentId.isNotEmpty())
+            {
+                loadedAudio = audioEngine.loadMpcPadInstrumentForTrack(ch, padIdx, savedInstrumentId);
+                if (!loadedAudio && savedSamplePath.isNotEmpty())
+                {
+                    auto [f, decoded] = resolveAndDecodeCached(savedSamplePath);
+                    if (decoded != nullptr)
+                        loadedAudio = audioEngine.loadMpcPadSharedSampleForTrack(ch, padIdx, std::move(decoded),
+                                                                                 cfg.sliceStartSample, cfg.sliceEndSample,
+                                                                                 cfg.name, cfg.rootNote);
+                }
+            }
+            else if (savedSourceType == mmg::MpcPadSourceType::SampleFile && savedSamplePath.isNotEmpty())
             {
                 auto [f, decoded] = resolveAndDecodeCached(savedSamplePath);
                 if (decoded != nullptr)
-                    loadedAudio = audioEngine.loadMpcPadSharedSample(padIdx, std::move(decoded),
-                                                                     cfg.sliceStartSample, cfg.sliceEndSample,
-                                                                     cfg.name, cfg.rootNote);
+                    loadedAudio = audioEngine.loadMpcPadSharedSampleForTrack(ch, padIdx, std::move(decoded),
+                                                                             cfg.sliceStartSample, cfg.sliceEndSample,
+                                                                             cfg.name, cfg.rootNote);
+            }
+
+            // Re-apply user parameters after sample load
+            sampler.setPadVolume(padIdx, cfg.volume);
+            sampler.setPadPan(padIdx, cfg.pan);
+            sampler.setPadTuneSemitones(padIdx, cfg.tuneSemitones);
+            sampler.setPadGainDb(padIdx, cfg.gainDb);
+            sampler.setPadMidiNote(padIdx, cfg.midiNote);
+            sampler.setPadRootNote(padIdx, cfg.rootNote);
+            sampler.setPadMuteGroup(padIdx, cfg.muteGroup);
+            sampler.setPadMuteTargets(padIdx, cfg.muteTargets);
+            sampler.setPadPlayMode(padIdx, cfg.playMode);
+            sampler.setPadPolyphonyMode(padIdx, cfg.polyphonyMode);
+            // Keep per-track mutes authoritative in AudioEngine (migrate legacy padMuted if trackMuteMasks absent)
+            sampler.setPadMuted(padIdx, false);
+            if (!hasTrackMuteMasks && cfg.padMuted)
+                audioEngine.setMpcPadMutedForTrack(ch, padIdx, true);
+            sampler.setPadReverse(padIdx, cfg.reverse);
+            sampler.setPadEnvelope(padIdx, cfg.attackMs, cfg.decayMs, cfg.releaseMs);
+            sampler.setPadFilterCutoffHz(padIdx, cfg.filterCutoffHz);
+            if (cfg.sliceEndSample > cfg.sliceStartSample && cfg.sliceEndSample > 0)
+                sampler.setPadSliceBounds(padIdx, cfg.sliceStartSample, cfg.sliceEndSample);
+            else if (cfg.sampleStartFrac > 0.0f || cfg.sampleEndFrac < 1.0f)
+                sampler.setPadSliceFractions(padIdx, cfg.sampleStartFrac, cfg.sampleEndFrac);
+            sampler.setPadKeyCode(padIdx, cfg.keyCode);
+
+            if (loadedAudio && cfg.name.isNotEmpty())
+                sampler.setPadName(padIdx, cfg.name);
+            else if (!loadedAudio && savedSourceType != mmg::MpcPadSourceType::TrackNote)
+                sampler.setPadName(padIdx, mmg::MpcPadSampler::createDefaultPadConfig(padIdx).name);
+        }
+
+        return sampler.hasAnyCustomSamples();
+    };
+
+    bool anyTrackHadPadsNode = false;
+    int firstLoadedTrackCh = -1;
+    int firstMpcTrackCh = -1;
+
+    if (auto mixerNode = projectState->getMixerNode(); mixerNode.isValid())
+    {
+        for (const auto& trackNode : mixerNode)
+        {
+            if (!trackNode.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(trackNode))
+                continue;
+
+            const int idx = (int)trackNode.getProperty(Project::IDs::index, -1);
+            const int trackAudioCh = trackNode.hasProperty(Project::IDs::midiChannel)
+                ? juce::jlimit(0, 15, (int)trackNode.getProperty(Project::IDs::midiChannel))
+                : juce::jlimit(0, 15, juce::jmax(0, idx));
+
+            if (firstMpcTrackCh < 0
+                && trackNode.getProperty(Project::IDs::instrumentId).toString().equalsIgnoreCase("mpc_pads"))
+            {
+                firstMpcTrackCh = trackAudioCh;
+            }
+
+            auto trackPadsNode = trackNode.getChildWithName(Project::IDs::MPC_PADS);
+            if (trackPadsNode.isValid() && trackPadsNode.getNumChildren() > 0)
+            {
+                anyTrackHadPadsNode = true;
+                if (hydratePadsNodeIntoTrack(trackPadsNode, trackAudioCh) && firstLoadedTrackCh < 0)
+                    firstLoadedTrackCh = trackAudioCh;
             }
         }
-        else if (savedSourceType == mmg::MpcPadSourceType::SampleFile && savedSamplePath.isNotEmpty())
-        {
-            auto [f, decoded] = resolveAndDecodeCached(savedSamplePath);
-            if (decoded != nullptr)
-                loadedAudio = audioEngine.loadMpcPadSharedSample(padIdx, std::move(decoded),
-                                                                 cfg.sliceStartSample, cfg.sliceEndSample,
-                                                                 cfg.name, cfg.rootNote);
-        }
-
-        // Re-apply user parameters after sample load
-        sampler.setPadVolume(padIdx, cfg.volume);
-        sampler.setPadPan(padIdx, cfg.pan);
-        sampler.setPadTuneSemitones(padIdx, cfg.tuneSemitones);
-        sampler.setPadGainDb(padIdx, cfg.gainDb);
-        sampler.setPadMidiNote(padIdx, cfg.midiNote);
-        sampler.setPadRootNote(padIdx, cfg.rootNote);
-        sampler.setPadMuteGroup(padIdx, cfg.muteGroup);
-        sampler.setPadMuteTargets(padIdx, cfg.muteTargets);
-        sampler.setPadPlayMode(padIdx, cfg.playMode);
-        sampler.setPadPolyphonyMode(padIdx, cfg.polyphonyMode);
-        // Keep per-track mutes authoritative in AudioEngine (migrate legacy padMuted if trackMuteMasks absent)
-        sampler.setPadMuted(padIdx, false);
-        if (!hasTrackMuteMasks && cfg.padMuted)
-            audioEngine.setMpcPadMutedForTrack(savedPlaybackTrack >= 0 ? savedPlaybackTrack : 0, padIdx, true);
-        sampler.setPadReverse(padIdx, cfg.reverse);
-        sampler.setPadEnvelope(padIdx, cfg.attackMs, cfg.decayMs, cfg.releaseMs);
-        sampler.setPadFilterCutoffHz(padIdx, cfg.filterCutoffHz);
-        if (cfg.sliceEndSample > cfg.sliceStartSample && cfg.sliceEndSample > 0)
-            sampler.setPadSliceBounds(padIdx, cfg.sliceStartSample, cfg.sliceEndSample);
-        else if (cfg.sampleStartFrac > 0.0f || cfg.sampleEndFrac < 1.0f)
-            sampler.setPadSliceFractions(padIdx, cfg.sampleStartFrac, cfg.sampleEndFrac);
-        sampler.setPadKeyCode(padIdx, cfg.keyCode);
-
-        if (loadedAudio && cfg.name.isNotEmpty())
-            sampler.setPadName(padIdx, cfg.name);
-        else if (!loadedAudio && savedSourceType != mmg::MpcPadSourceType::TrackNote)
-            sampler.setPadName(padIdx, mmg::MpcPadSampler::createDefaultPadConfig(padIdx).name);
     }
 
-    if (sampler.hasAnyCustomSamples())
-        audioEngine.setMpcPadPlaybackTrack(savedPlaybackTrack >= 0 ? savedPlaybackTrack : activeAudioTrackIndex);
-    else
-        audioEngine.setMpcPadPlaybackTrack(-1);
+    // Legacy fallback: if NO <TRACK> has a child <MPC_PADS> and root <MPC_PADS> exists
+    if (!anyTrackHadPadsNode && rootPadsNode.isValid() && rootPadsNode.getNumChildren() > 0)
+    {
+        const int fallbackCh = (savedPlaybackTrack >= 0 && savedPlaybackTrack < 16)
+            ? savedPlaybackTrack
+            : (firstMpcTrackCh >= 0 ? firstMpcTrackCh : getActiveAudioMidiChannel());
+        if (hydratePadsNodeIntoTrack(rootPadsNode, fallbackCh) && firstLoadedTrackCh < 0)
+            firstLoadedTrackCh = fallbackCh;
+    }
+
+    int resolvedPlaybackTrack = -1;
+    if (savedPlaybackTrack >= 0 && savedPlaybackTrack < 16
+        && audioEngine.getMpcPadSamplerForTrack(savedPlaybackTrack).hasAnyCustomSamples())
+    {
+        resolvedPlaybackTrack = savedPlaybackTrack;
+    }
+    else if (firstLoadedTrackCh >= 0)
+    {
+        resolvedPlaybackTrack = firstLoadedTrackCh;
+    }
+
+    audioEngine.setMpcPadPlaybackTrack(resolvedPlaybackTrack);
+
+    // Ensure legacy callers (e.g. engine.getMpcPadSampler() immediately after loadPadsFromProjectState())
+    // resolve to a loaded track kit whenever the currently selected MIDI channel has no kit.
+    if (resolvedPlaybackTrack >= 0)
+    {
+        const int curMidiTrack = juce::jlimit(0, 15, audioEngine.getMpcPadMidiTrack());
+        if (!audioEngine.getMpcPadSamplerForTrack(curMidiTrack).hasAnyCustomSamples())
+        {
+            audioEngine.setMpcPadMidiTrack(resolvedPlaybackTrack);
+            activeAudioTrackIndex = resolvedPlaybackTrack;
+        }
+    }
 
     syncInspectorFromSelectedPad();
     syncHardwareLeds(true);
@@ -915,6 +1050,30 @@ void MpcPadDeckComponent::savePadsToProjectState(juce::UndoManager* undoManagerT
     if (projectState == nullptr)
         return;
 
+    const int activeCh = getActiveAudioMidiChannel();
+    const auto& sampler = getActivePadSampler();
+
+    // 1. Persist active track's per-track <TRACK>/<MPC_PADS> (preserving mpcKitName & mpcKitPath)
+    if (!projectState->isTrackAudio(activeProjectTrackIndex))
+    {
+        auto trackNode = projectState->findTrackNode(activeProjectTrackIndex);
+        if (trackNode.isValid())
+        {
+            std::array<mmg::MpcPadConfig, mmg::MpcPadSampler::numPads> padConfigs {};
+            for (int i = 0; i < mmg::MpcPadSampler::numPads; ++i)
+                padConfigs[(size_t)i] = sampler.getPadConfig(i);
+
+            const juce::String existingKitName = trackNode.getProperty(Project::IDs::mpcKitName).toString();
+            const juce::String existingKitPath = trackNode.getProperty(Project::IDs::mpcKitPath).toString();
+            projectState->saveTrackMpcPads(activeProjectTrackIndex,
+                                           padConfigs,
+                                           existingKitName,
+                                           existingKitPath,
+                                           undoManagerToUse);
+        }
+    }
+
+    // 2. Keep root <MPC_PADS> updated (playbackTrack, trackMuteMasks, active-track mirror)
     auto root = projectState->getState();
     auto padsNode = root.getChildWithName(Project::IDs::MPC_PADS);
     if (!padsNode.isValid())
@@ -932,13 +1091,15 @@ void MpcPadDeckComponent::savePadsToProjectState(juce::UndoManager* undoManagerT
     if (!padsNode.isValid())
         return;
 
-    padsNode.setProperty(Project::IDs::playbackTrack, audioEngine.getMpcPadPlaybackTrack(), undoManagerToUse);
+    const int playbackTrackToSave = sampler.hasAnyCustomSamples()
+        ? activeCh
+        : audioEngine.getMpcPadPlaybackTrack();
+    padsNode.setProperty(Project::IDs::playbackTrack, playbackTrackToSave, undoManagerToUse);
     juce::StringArray maskTokens;
     for (int t = 0; t < 16; ++t)
         maskTokens.add(juce::String((int)audioEngine.getMpcTrackPadMuteMask(t)));
     padsNode.setProperty(Project::IDs::trackMuteMasks, maskTokens.joinIntoString(","), undoManagerToUse);
 
-    const auto& sampler = audioEngine.getMpcPadSampler();
     auto findOrCreatePadTree = [&padsNode, undoManagerToUse](int padIndex) -> juce::ValueTree
     {
         for (int c = 0; c < padsNode.getNumChildren(); ++c)
@@ -1009,7 +1170,7 @@ void MpcPadDeckComponent::showPadsViewAndRefresh(const juce::String& statusSumma
 
     for (int i = 0; i < mmg::MpcPadSampler::numPads; ++i)
     {
-        if (audioEngine.getMpcPadSampler().hasCustomSample(i))
+        if (getActivePadSampler().hasCustomSample(i))
             padFlash[(size_t)i] = juce::jmax(padFlash[(size_t)i], 0.65f);
     }
 
@@ -1020,6 +1181,20 @@ void MpcPadDeckComponent::showPadsViewAndRefresh(const juce::String& statusSumma
         grabKeyboardFocus();
 
     repaint();
+}
+
+void MpcPadDeckComponent::showChopView()
+{
+    if (chopEditor == nullptr)
+        return;
+
+    if (padMuteModeEnabled)
+        setPadMuteMode(false);
+
+    if (chopEditor->isPoppedOut() && chopPopOutWindow != nullptr)
+        chopPopOutWindow->toFront(true);
+    else
+        setChopViewVisible(true);
 }
 
 void MpcPadDeckComponent::openChopViewWithSharedSample(std::shared_ptr<const mmg::MpcPadSampleData> sample,
@@ -1089,7 +1264,8 @@ void MpcPadDeckComponent::refreshMidiInputSelector()
 
 void MpcPadDeckComponent::syncInspectorFromSelectedPad()
 {
-    const auto cfg = audioEngine.getMpcPadSampler().getPadConfig(selectedPadIndex);
+    const auto& sampler = getActivePadSampler();
+    const auto cfg = sampler.getPadConfig(selectedPadIndex);
     updatingInspector = true;
     padVolumeSlider.setValue((double)cfg.volume * 100.0, juce::dontSendNotification);
     padPanSlider.setValue((double)cfg.pan * 100.0, juce::dontSendNotification);
@@ -1107,7 +1283,7 @@ void MpcPadDeckComponent::syncInspectorFromSelectedPad()
     padReverseButton.setToggleState(cfg.reverse, juce::dontSendNotification);
     updatingInspector = false;
 
-    const bool hasCustom = audioEngine.getMpcPadSampler().hasCustomSample(selectedPadIndex);
+    const bool hasCustom = sampler.hasCustomSample(selectedPadIndex);
     clearPadButton.setEnabled(hasCustom);
     updateToggleStyles();
 }
@@ -1158,7 +1334,7 @@ void MpcPadDeckComponent::updateToggleStyles()
     midiLearnButton.setColour(juce::TextButton::textColourOffId,
                               learningMidi ? AppColours::mpcAccentStrong : AppColours::textPrimary);
 
-    const auto selCfg = audioEngine.getMpcPadSampler().getPadConfig(selectedPadIndex);
+    const auto selCfg = getActivePadSampler().getPadConfig(selectedPadIndex);
     stylePill(padPlayModeButton, selCfg.playMode == mmg::MpcPadPlayMode::NoteOn, AppColours::mpcAccent);
     stylePill(padPolyModeButton, selCfg.polyphonyMode == mmg::MpcPadPolyphonyMode::Mono, AppColours::mpcAmber);
     stylePill(padReverseButton, selCfg.reverse, AppColours::secondary);
@@ -1173,17 +1349,27 @@ void MpcPadDeckComponent::setStatusText(const juce::String& text)
 
 void MpcPadDeckComponent::setRecordOverdubState(bool recActive, bool ovrActive, const juce::String& statusMsg)
 {
-    const bool willBeArmed = recActive || (ovrActive && !recActive);
+    const bool nextRec = recActive;
+    const bool nextOvr = ovrActive && !recActive;
+    const bool willBeArmed = nextRec || nextOvr;
     if (!willBeArmed)
         finalizeAllRecordedHolds();
 
-    stepRecordEnabled = recActive;
-    overdubEnabled = ovrActive && !recActive;
+    stepRecordEnabled = nextRec;
+    overdubEnabled = nextOvr;
     audioEngine.setRecordingArmed(isRecordingOrOverdubbing());
     updateToggleStyles();
     syncHardwareLeds();
     if (statusMsg.isNotEmpty())
         setStatusText(statusMsg);
+    listeners.call(&Listener::mpcPadRecordOverdubStateChanged, activeProjectTrackIndex, stepRecordEnabled, overdubEnabled);
+}
+
+void MpcPadDeckComponent::transportStateChanged(mmg::AudioEngine::TransportState newState)
+{
+    if (newState == mmg::AudioEngine::TransportState::Stopped)
+        finalizeAllRecordedHolds();
+    syncHardwareLeds();
 }
 
 void MpcPadDeckComponent::setChopViewVisible(bool showChop)
@@ -1297,7 +1483,7 @@ void MpcPadDeckComponent::openPadSampleInChopEditor(int padIndex)
     if (chopEditor == nullptr)
         return;
 
-    auto sampleData = audioEngine.getMpcPadSampler().getPadSampleData(padIndex);
+    auto sampleData = getActivePadSampler().getPadSampleData(padIndex);
     if (sampleData != nullptr)
         chopEditor->loadSharedSample(sampleData, 0.0, "Editing " + formatPadCode(padIndex, activeBankIndex) + " (" + sampleData->sampleName + ")");
 
@@ -1330,7 +1516,7 @@ void MpcPadDeckComponent::setPadMuteMode(bool enabled)
 void MpcPadDeckComponent::unmuteAllPads()
 {
     audioEngine.setMpcTrackPadMuteMask(activeAudioTrackIndex, 0);
-    auto& sampler = audioEngine.getMpcPadSampler();
+    auto& sampler = getActivePadSampler();
     for (int i = 0; i < mmg::MpcPadSampler::numPads; ++i)
         sampler.setPadMuted(i, false);
     savePadsToProjectState();
@@ -1385,7 +1571,7 @@ void MpcPadDeckComponent::beginRecordedHoldForPad(int padIndex, int sourcePad, i
     if (padIndex < 0 || padIndex >= mmg::MpcPadSampler::numPads)
         return;
 
-    const auto& sampler = audioEngine.getMpcPadSampler();
+    const auto& sampler = getActivePadSampler();
     const auto srcCfg = (sourcePad >= 0 && sourcePad < mmg::MpcPadSampler::numPads)
         ? sampler.getPadConfig(sourcePad)
         : mmg::MpcPadConfig{};
@@ -1526,10 +1712,10 @@ void MpcPadDeckComponent::beginRecordedHoldForExternalMidi(int midiNote, int mid
         startBeat = getStepRecordAnchorBeatFromHost();
     }
 
-    const auto& sampler = audioEngine.getMpcPadSampler();
+    const auto& sampler = getActivePadSampler();
     const int kitTrack = audioEngine.getMpcPadPlaybackTrack();
     const bool sampleOnlyTrack = audioEngine.isTrackMpcSampleOnly(activeAudioTrackIndex);
-    const int mappedPad = (sampleOnlyTrack || (kitTrack >= 0 && kitTrack == activeAudioTrackIndex))
+    const int mappedPad = (sampleOnlyTrack || sampler.hasAnyCustomSamples() || (kitTrack >= 0 && kitTrack == activeAudioTrackIndex))
         ? sampler.findPadIndexForMidiNote(clampedNote)
         : -1;
 
@@ -1972,7 +2158,7 @@ bool MpcPadDeckComponent::handleKeyPress(const juce::KeyPress& key)
         if (code > 0)
         {
             const int targetPad = keyLearnPadIndex;
-            audioEngine.getMpcPadSampler().setPadKeyCode(targetPad, code);
+            getActivePadSampler().setPadKeyCode(targetPad, code);
             keyLearnPadIndex = -1;
             savePadsToProjectState();
             updateToggleStyles();
@@ -1996,7 +2182,7 @@ bool MpcPadDeckComponent::handleKeyPress(const juce::KeyPress& key)
     if (isReservedGlobalNavigationKey(key))
         return false;
 
-    const int padIdx = audioEngine.getMpcPadSampler().findPadIndexForKeyCode(key.getKeyCode());
+    const int padIdx = getActivePadSampler().findPadIndexForKeyCode(key.getKeyCode());
     if (padIdx < 0)
         return false;
 
@@ -2038,7 +2224,7 @@ void MpcPadDeckComponent::hardwareMidiNoteReceived(int noteNumber, float velocit
             return;
         }
         const int targetPad = midiLearnPadIndex;
-        audioEngine.getMpcPadSampler().setPadMidiNote(targetPad, noteNumber);
+        getActivePadSampler().setPadMidiNote(targetPad, noteNumber);
         midiLearnPadIndex = -1;
         audioEngine.setMidiLearnActive(false);
         savePadsToProjectState();
@@ -2054,7 +2240,7 @@ void MpcPadDeckComponent::hardwareMidiNoteReceived(int noteNumber, float velocit
         return;
     }
 
-    const int padIdx = audioEngine.getMpcPadSampler().findPadIndexForMidiNote(noteNumber);
+    const int padIdx = getActivePadSampler().findPadIndexForMidiNote(noteNumber);
     if (padIdx >= 0)
     {
         padFlash[(size_t)padIdx] = juce::jlimit(0.45f, 1.0f, velocity);
@@ -2186,7 +2372,7 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
             syncHardwareLeds();
             if (sixteenLevelEnabled)
             {
-                const auto lockedCfg = audioEngine.getMpcPadSampler().getPadConfig(sixteenLevelPadIndex);
+                const auto lockedCfg = getActivePadSampler().getPadConfig(sixteenLevelPadIndex);
                 setStatusText("MPC 16 Level ON (" + mmg::AkaiMpcController::getSixteenLevelModeName(sixteenLevelMode)
                               + "): " + formatPadCode(sixteenLevelPadIndex, activeBankIndex) + " (" + lockedCfg.name + ")");
             }
@@ -2279,9 +2465,9 @@ void MpcPadDeckComponent::mpcHardwareActionReceived(mmg::MpcHardwareAction actio
             }
             else
             {
-                auto& sampler = audioEngine.getMpcPadSampler();
+                auto& sampler = getActivePadSampler();
                 sampler.clearPadToTrackNote(selectedPadIndex);
-                if (!sampler.hasAnyCustomSamples())
+                if (!sampler.hasAnyCustomSamples() && audioEngine.getMpcPadPlaybackTrack() == getActiveAudioMidiChannel())
                     audioEngine.setMpcPadPlaybackTrack(-1);
                 savePadsToProjectState();
                 syncInspectorFromSelectedPad();
@@ -2531,11 +2717,12 @@ void MpcPadDeckComponent::mouseExit(const juce::MouseEvent&)
 void MpcPadDeckComponent::showPadContextMenu(int padIndex, juce::Point<int> screenPos)
 {
     juce::PopupMenu menu;
-    const auto cfg = audioEngine.getMpcPadSampler().getPadConfig(padIndex);
+    const auto& activeSampler = getActivePadSampler();
+    const auto cfg = activeSampler.getPadConfig(padIndex);
 
     menu.addSectionHeader(formatPadCode(padIndex) + " | " + cfg.name + " (" + formatMidiNoteShort(cfg.midiNote) + ")");
     menu.addItem(1, "Load Audio Sample (.wav/.aif/.flac)...");
-    menu.addItem(4, audioEngine.getMpcPadSampler().hasCustomSample(padIndex)
+    menu.addItem(4, activeSampler.hasCustomSample(padIndex)
                     ? "Edit / Chop Sample in Chop Editor..."
                     : "Open Sample Chop Editor & Live Sampler...");
     menu.addItem(2, "Load Pad Kit (.xpm)...");
@@ -2641,8 +2828,8 @@ void MpcPadDeckComponent::showPadContextMenu(int padIndex, juce::Point<int> scre
     menu.addSubMenu("Set MIDI Note (" + formatMidiNoteShort(cfg.midiNote) + ")", noteMenu);
 
     menu.addSeparator();
-    menu.addItem(3, "Export Pad Kit (.xpm)...", audioEngine.getMpcPadSampler().hasAnyCustomSamples());
-    menu.addItem(30, "Reset Pad to Track Note", audioEngine.getMpcPadSampler().hasCustomSample(padIndex));
+    menu.addItem(3, "Export Pad Kit (.xpm)...", activeSampler.hasAnyCustomSamples());
+    menu.addItem(30, "Reset Pad to Track Note", activeSampler.hasCustomSample(padIndex));
     menu.addItem(31, "Reset All 16 Pads to Defaults");
 
     juce::Component::SafePointer<MpcPadDeckComponent> safeThis(this);
@@ -2652,7 +2839,7 @@ void MpcPadDeckComponent::showPadContextMenu(int padIndex, juce::Point<int> scre
                            if (safeThis == nullptr || chosen <= 0)
                                return;
 
-                           auto& sampler = safeThis->audioEngine.getMpcPadSampler();
+                           auto& sampler = safeThis->getActivePadSampler();
                            const auto currentCfg = sampler.getPadConfig(padIndex);
 
                            if (chosen == 1)
@@ -2750,8 +2937,11 @@ void MpcPadDeckComponent::showPadContextMenu(int padIndex, juce::Point<int> scre
                            else if (chosen == 30)
                            {
                                sampler.clearPadToTrackNote(padIndex);
-                               if (!sampler.hasAnyCustomSamples())
+                               if (!sampler.hasAnyCustomSamples()
+                                   && safeThis->audioEngine.getMpcPadPlaybackTrack() == safeThis->getActiveAudioMidiChannel())
+                               {
                                    safeThis->audioEngine.setMpcPadPlaybackTrack(-1);
+                               }
                                safeThis->savePadsToProjectState();
                                safeThis->syncInspectorFromSelectedPad();
                                safeThis->syncHardwareLeds();
@@ -2761,7 +2951,9 @@ void MpcPadDeckComponent::showPadContextMenu(int padIndex, juce::Point<int> scre
                            else if (chosen == 31)
                            {
                                sampler.resetAllPadsToDefaults();
-                               safeThis->audioEngine.setMpcPadPlaybackTrack(-1);
+                               if (safeThis->audioEngine.getMpcPadPlaybackTrack() == safeThis->getActiveAudioMidiChannel())
+                                   safeThis->audioEngine.setMpcPadPlaybackTrack(-1);
+                               safeThis->updateActiveTrackKitMetadata({}, {});
                                safeThis->savePadsToProjectState();
                                safeThis->syncInspectorFromSelectedPad();
                                safeThis->syncHardwareLeds(true);
@@ -2804,7 +2996,7 @@ void MpcPadDeckComponent::browseAndLoadSampleForPad(int padIndex)
 void MpcPadDeckComponent::showXpmKitMenu()
 {
     juce::PopupMenu menu;
-    const bool hasSamples = audioEngine.getMpcPadSampler().hasAnyCustomSamples();
+    const bool hasSamples = getActivePadSampler().hasAnyCustomSamples();
     menu.addItem(1, "Save Current Pads as Reusable Kit / Instrument (.xpm)...", hasSamples);
     menu.addItem(2, "Load Pad Kit / Instrument (.xpm)...");
 
@@ -2882,7 +3074,7 @@ void MpcPadDeckComponent::browseAndExportXpmKit(const juce::String& suggestedKit
     juce::String baseStem = suggestedKitName.trim();
     if (baseStem.isEmpty())
     {
-        const auto pad0 = audioEngine.getMpcPadSampler().getPadConfig(0);
+        const auto pad0 = getActivePadSampler().getPadConfig(0);
         baseStem = pad0.name.upToLastOccurrenceOf(" #", false, false).trim();
     }
     baseStem = mmg::MpcSampleCaptureEngine::sanitizeFileStem(baseStem.isNotEmpty() ? baseStem : juce::String("apollo_chop_kit"));
@@ -2926,26 +3118,33 @@ void MpcPadDeckComponent::browseAndExportXpmKit(const juce::String& suggestedKit
                                        }
                                        if (!file.hasFileExtension(".xpm"))
                                            file = file.withFileExtension(".xpm");
-                                       const bool ok = safeThis->audioEngine.getMpcPadSampler().exportXpmKit(file, file.getFileNameWithoutExtension(), true);
+                                       const bool ok = safeThis->getActivePadSampler().exportXpmKit(file, file.getFileNameWithoutExtension(), true);
                                        cleanupUnusedSubdir();
+                                       if (ok)
+                                       {
+                                           safeThis->updateActiveTrackKitMetadata(file.getFileNameWithoutExtension(),
+                                                                                  file.getFullPathName());
+                                           safeThis->savePadsToProjectState();
+                                       }
                                        safeThis->setStatusText(ok
-                                           ? ("Saved Kit Instrument: " + file.getFileNameWithoutExtension() + " (recall anytime from XPM -> Saved User Kits!)")
+                                           ? ("Saved Kit Instrument: " + file.getFileNameWithoutExtension() + " (recall anytime from Track Dropdown -> Saved Sample Kits!)")
                                            : ("Failed to save XPM: " + file.getFileName()));
                                    });
 }
 
 void MpcPadDeckComponent::loadSampleFileForPad(int padIndex, const juce::File& file)
 {
-    if (audioEngine.loadMpcPadSample(padIndex, file))
+    const int targetCh = getActiveAudioMidiChannel();
+    if (audioEngine.loadMpcPadSampleForTrack(targetCh, padIndex, file))
     {
-        audioEngine.setMpcPadPlaybackTrack(activeAudioTrackIndex);
+        audioEngine.setMpcPadPlaybackTrack(targetCh);
         savePadsToProjectState();
         selectPad(padIndex);
         syncInspectorFromSelectedPad();
         syncHardwareLeds();
         padFlash[(size_t)padIndex] = 1.0f;
         uiTriggeredLedFlash[(size_t)padIndex] = true;
-        audioEngine.triggerMpcPad(padIndex, 0.9f, activeAudioTrackIndex);
+        audioEngine.triggerMpcPad(padIndex, 0.9f, targetCh);
         setStatusText("Loaded " + file.getFileName() + " -> " + formatPadCode(padIndex, activeBankIndex));
     }
     else
@@ -2959,22 +3158,23 @@ void MpcPadDeckComponent::loadCatalogInstrumentForPad(int padIndex,
                                                       const juce::String& instrumentId,
                                                       const juce::String& displayName)
 {
+    const int targetCh = getActiveAudioMidiChannel();
     // Library items may encode direct audio files as "sample:<fullPath>"
     if (instrumentId.startsWith("sample:"))
     {
         juce::File f(instrumentId.substring(7));
         if (f.existsAsFile())
         {
-            if (audioEngine.loadMpcPadSample(padIndex, f, displayName))
+            if (audioEngine.loadMpcPadSampleForTrack(targetCh, padIndex, f, displayName))
             {
-                audioEngine.setMpcPadPlaybackTrack(activeAudioTrackIndex);
+                audioEngine.setMpcPadPlaybackTrack(targetCh);
                 savePadsToProjectState();
                 selectPad(padIndex);
                 syncInspectorFromSelectedPad();
                 syncHardwareLeds();
                 padFlash[(size_t)padIndex] = 1.0f;
                 uiTriggeredLedFlash[(size_t)padIndex] = true;
-                audioEngine.triggerMpcPad(padIndex, 0.9f, activeAudioTrackIndex);
+                audioEngine.triggerMpcPad(padIndex, 0.9f, targetCh);
                 setStatusText("Assigned " + displayName + " -> " + formatPadCode(padIndex, activeBankIndex));
                 repaint();
                 return;
@@ -2982,16 +3182,16 @@ void MpcPadDeckComponent::loadCatalogInstrumentForPad(int padIndex,
         }
     }
 
-    if (audioEngine.loadMpcPadInstrument(padIndex, instrumentId))
+    if (audioEngine.loadMpcPadInstrumentForTrack(targetCh, padIndex, instrumentId))
     {
-        audioEngine.setMpcPadPlaybackTrack(activeAudioTrackIndex);
+        audioEngine.setMpcPadPlaybackTrack(targetCh);
         savePadsToProjectState();
         selectPad(padIndex);
         syncInspectorFromSelectedPad();
         syncHardwareLeds();
         padFlash[(size_t)padIndex] = 1.0f;
         uiTriggeredLedFlash[(size_t)padIndex] = true;
-        audioEngine.triggerMpcPad(padIndex, 0.9f, activeAudioTrackIndex);
+        audioEngine.triggerMpcPad(padIndex, 0.9f, targetCh);
         setStatusText("Assigned " + displayName + " -> " + formatPadCode(padIndex, activeBankIndex));
     }
     else
@@ -3003,13 +3203,38 @@ void MpcPadDeckComponent::loadCatalogInstrumentForPad(int padIndex,
 
 void MpcPadDeckComponent::loadXpmKitFile(const juce::File& xpmFile)
 {
-    const auto res = audioEngine.loadMpcPadXpmKit(xpmFile);
+    // If currently focused track is an Audio track, ask host to allocate a new Sample Track FIRST
+    // so we load the XPM kit directly into the new track's sampler without touching any prior kit.
+    int targetCh = getActiveAudioMidiChannel();
+    bool hostPrepared = false;
+    if (projectState != nullptr && projectState->isTrackAudio(activeProjectTrackIndex))
+    {
+        int preparedCh = -1;
+        listeners.call([&](Listener& l)
+        {
+            const int ch = l.mpcPrepareTrackForChopApply(xpmFile.getFileNameWithoutExtension(), true);
+            if (ch >= 0)
+                preparedCh = ch;
+        });
+        if (preparedCh >= 0)
+        {
+            targetCh = juce::jlimit(0, 15, preparedCh);
+            hostPrepared = true;
+        }
+    }
+
+    const auto res = audioEngine.loadMpcPadXpmKitForTrack(targetCh, xpmFile);
     if (res.success)
     {
         if (padMuteModeEnabled)
             setPadMuteMode(false);
-        audioEngine.setMpcPadPlaybackTrack(activeAudioTrackIndex);
-        listeners.call(&Listener::mpcChopsAppliedToTrack, res.programName, false);
+        audioEngine.setMpcPadPlaybackTrack(targetCh);
+        if (!hostPrepared)
+            listeners.call(&Listener::mpcChopsAppliedToTrack, res.programName, false);
+        const juce::String kitName = res.programName.trim().isNotEmpty()
+            ? res.programName.trim()
+            : xpmFile.getFileNameWithoutExtension().trim();
+        updateActiveTrackKitMetadata(kitName, xpmFile.getFullPathName());
         savePadsToProjectState();
         syncInspectorFromSelectedPad();
         syncHardwareLeds(true);
@@ -3017,12 +3242,13 @@ void MpcPadDeckComponent::loadXpmKitFile(const juce::File& xpmFile)
             setChopViewVisible(false);
         if (isShowing())
             grabKeyboardFocus();
+        const auto& activeSampler = getActivePadSampler();
         for (int i = 0; i < mmg::MpcPadSampler::numPads; ++i)
         {
-            if (audioEngine.getMpcPadSampler().hasCustomSample(i))
+            if (activeSampler.hasCustomSample(i))
                 padFlash[(size_t)i] = 0.75f;
         }
-        juce::String msg = "Loaded XPM: " + res.programName + " (" + juce::String(res.padsLoaded) + " pads)";
+        juce::String msg = "Loaded XPM: " + kitName + " (" + juce::String(res.padsLoaded) + " pads)";
         if (res.missingSamples > 0)
             msg += " | " + juce::String(res.missingSamples) + " missing";
         setStatusText(msg);
@@ -3319,7 +3545,7 @@ void MpcPadDeckComponent::paint(juce::Graphics& g)
     }
 
     // Draw 16 tactile Akai MPC pads
-    const auto& sampler = audioEngine.getMpcPadSampler();
+    const auto& sampler = getActivePadSampler();
     for (int i = 0; i < mmg::MpcPadSampler::numPads; ++i)
     {
         const auto bounds = padBounds[(size_t)i];

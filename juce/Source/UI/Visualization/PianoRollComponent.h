@@ -59,6 +59,7 @@ struct MidiNoteEvent
 class PianoRollComponent : public juce::Component,
                            private mmg::AudioEngine::Listener,
                            private juce::Timer,
+                           private juce::ScrollBar::Listener,
                            public Project::ProjectState::Listener
 {
 public:
@@ -113,6 +114,32 @@ public:
     // Scroll controls (for sync with ArrangementView)
     void setScrollX(double scrollSeconds);
     double getScrollX() const { return scrollX; }
+    double getPlayheadPosition() const noexcept { return playheadPosition; }
+
+    /** Enable/disable auto-scrolling to follow the playhead during playback (standalone mode). */
+    void setFollowPlayheadEnabled(bool enabled);
+    bool isFollowPlayheadEnabled() const noexcept { return followPlayhead; }
+
+    /** Trigger the standalone Fit toolbar action (fits actual song/note content, not 600s floor). */
+    void triggerFitButtonForTest();
+
+    /** Headless accessors for standalone scrollbars, geometry, and live piano-key hold state. */
+    juce::ScrollBar& getHScrollBarForTest() noexcept { return hScrollBar; }
+    juce::ScrollBar& getVScrollBarForTest() noexcept { return vScrollBar; }
+    const juce::ScrollBar& getHScrollBarForTest() const noexcept { return hScrollBar; }
+    const juce::ScrollBar& getVScrollBarForTest() const noexcept { return vScrollBar; }
+    juce::Rectangle<int> getGridArea() const noexcept;
+    juce::Rectangle<int> getRulerGridBadgeBounds() const noexcept;
+    juce::Rectangle<int> getTimeRulerBoundsForTest() const noexcept;
+    int getKeyStripWidthForTest() const noexcept { return getEffectiveKeyWidth(); }
+    float getNoteRowYForTest(int noteNumber) const { return noteToY(noteNumber); }
+    float getCurrentNoteRowHeight() const noexcept { return static_cast<float>(whiteKeyHeight) * vZoom; }
+    bool isPianoKeyHeldForTest() const noexcept { return isPressingPianoKey; }
+    int getActivePianoKeyNoteForTest() const noexcept { return activePianoKeyNote; }
+    bool hasActivePianoKeyHoldPreviewForTest() const noexcept { return activePianoKeyHold.active; }
+
+    /** Compute smallest power-of-2 bar label stride in {1, 2, 4, 8, 16, 32} preventing overlap. */
+    static int computeBarLabelStep(float pixelsPerBar, float minSpacingPx) noexcept;
     
     //==============================================================================
     // Track filtering
@@ -160,7 +187,8 @@ public:
                                 int velocity,
                                 double startBeats,
                                 double lengthBeats,
-                                bool advancePlayheadWhenStopped = true);
+                                bool advancePlayheadWhenStopped = true,
+                                const juce::String& transactionName = "MPC Pad Note");
 
     /** Current snapped beat anchor for stopped step-record and current grid step duration in beats. */
     double getStepRecordAnchorBeat() const;
@@ -176,9 +204,16 @@ public:
     void quantizeActiveTrackNotes(mmg::MpcNoteRepeatDivision division, double swingPercent);
 
     //==============================================================================
-    // Drum mode (labels keys with drum names)
+    // Drum mode & MPC Sample Pad mode (labels keys with GM drum names or A01..A16 chop names)
     void setDrumMode(bool enabled);
     bool isDrumMode() const { return drumMode; }
+
+    void setMpcPadMode(bool enabled);
+    bool isMpcPadMode() const noexcept { return mpcPadMode; }
+
+    /** Return the display key label for a MIDI note in the current mode
+        (A01..A16 + chop/sample name in mpcPadMode, GM drum name in drumMode, else note name). */
+    juce::String getKeyLabelForNote(int noteNumber) const;
     
     //==============================================================================
     // Embedded mode (for use inside ArrangementView - hides track selector)
@@ -197,6 +232,7 @@ public:
     // Component overrides
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void visibilityChanged() override;
     void mouseDown(const juce::MouseEvent& event) override;
     void mouseUp(const juce::MouseEvent& event) override;
     void mouseDrag(const juce::MouseEvent& event) override;
@@ -241,6 +277,9 @@ private:
     
     // Timer for position updates
     void timerCallback() override;
+
+    // ScrollBar::Listener
+    void scrollBarMoved(juce::ScrollBar* scrollBarThatHasMoved, double newRangeStart) override;
     
     //==============================================================================
     // Drawing methods
@@ -307,15 +346,31 @@ private:
     int scrollY = 60;            // Vertical scroll position (center note)
     double playheadPosition = 0.0;
     
-    // Piano key dimensions
+    // Piano key & chrome dimensions
     static constexpr int pianoKeyWidth = 60;
+    static constexpr int enlargedPianoKeyWidth = 76;
+    static constexpr int mpcPadKeyWidth = 136;
     static constexpr int whiteKeyHeight = 12;
     static constexpr int blackKeyWidth = 35;
-    static constexpr int standaloneToolbarHeight = 30; // Track Focus, Ghost Notes, 16 Pads bar
+    static constexpr int standaloneToolbarHeight = 30; // Track Focus, Ghost Notes, 16 Pads, Zoom, Follow bar
     static constexpr int timeRulerHeight = 24;         // Height of bar:beat time ruler
-    
-    // Get effective key width (0 in embedded mode to maximize note area)
-    int getEffectiveKeyWidth() const { return embeddedMode ? 0 : pianoKeyWidth; }
+    static constexpr int scrollBarThickness = 12;      // Visible standalone H/V scrollbars
+
+    bool shouldShowScrollBars() const noexcept { return !embeddedMode && !audioInspectorOverlayMode; }
+    int getEffectiveHScrollBarHeight() const noexcept { return shouldShowScrollBars() ? scrollBarThickness : 0; }
+    int getEffectiveVScrollBarWidth() const noexcept { return shouldShowScrollBars() ? scrollBarThickness : 0; }
+
+    // Get effective key width (0 in embedded mode; widened in mpcPadMode or enlarged 2-line zoom)
+    int getEffectiveKeyWidth() const noexcept
+    {
+        if (embeddedMode)
+            return 0;
+        if (mpcPadMode)
+            return mpcPadKeyWidth;
+        if (vZoom >= 2.0f)
+            return enlargedPianoKeyWidth;
+        return pianoKeyWidth;
+    }
     
     // Get effective toolbar height (standalone mode only)
     int getEffectiveToolbarHeight() const { return embeddedMode ? 0 : standaloneToolbarHeight; }
@@ -349,13 +404,57 @@ private:
     // Audition routing in "All Tracks" mode
     int lastAuditionTrackIndex = 0;
 
-    // Drum-mode labelling (for drum kits)
+    // Drum-mode & MPC Sample Pad labelling
     bool drumMode = false;
-    
+    bool mpcPadMode = false;
+    float savedVZoomBeforeMpcMode = 1.0f;
+    bool hasSavedVZoomBeforeMpcMode = false;
+
     // Standalone Toolbar UI
     juce::ComboBox trackSelector;
     juce::TextButton ghostNotesButton { "Ghost" };
     juce::TextButton padDeckToggleButton { "16 Pads" };
+    juce::TextButton vZoomOutButton { "V-" };
+    juce::TextButton vZoomInButton { "V+" };
+    juce::TextButton zoomOutButton { "-" };
+    juce::TextButton zoomFitButton { "Fit" };
+    juce::TextButton zoomInButton { "+" };
+    juce::TextButton followPlayheadButton { "Follow" };
+    bool followPlayhead = true;
+
+    // Standalone visible scrollbars (hidden in embedded & audioInspectorOverlayMode)
+    juce::ScrollBar hScrollBar { false };
+    juce::ScrollBar vScrollBar { true };
+    bool isSyncingScrollBars = false;
+    void updateScrollBars();
+    double computeActualContentEndSeconds() const;
+    double computeScrollableDurationSeconds() const;
+    double getVisibleDurationSeconds() const;
+    double getMaxScrollXSeconds() const;
+
+    // Sustained press-and-hold piano key audition & live/overdub recording state
+    struct ActivePianoKeyHold
+    {
+        bool active = false;
+        int midiNote = 60;
+        int velocity = 108;
+        int mappedPadIndex = -1;
+        int audioTrackIndex = 0;
+        double startBeat = 0.0;
+        double pressWallSeconds = 0.0;
+        double maxDurationBeats = 0.0;
+        bool isGatedPlayMode = true;
+        bool startedWhilePlaying = false;
+    };
+    bool isPressingPianoKey = false;
+    int activePianoKeyNote = -1;
+    int activePianoKeyAudioTrack = -1;
+    ActivePianoKeyHold activePianoKeyHold;
+    void startPianoKeyPress(int noteNumber, float velocity);
+    void finishPianoKeyPress(bool clearPressState);
+
+    static juce::String getGmDrumNameForNote(int noteNumber);
+    static juce::String formatMpcPadCode(int padIndex, int bankIndex);
     juce::StringArray lastTrackSelectorLabels;
     void updateTrackList();
     void updateToolbarButtonStyles();

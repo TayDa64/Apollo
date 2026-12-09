@@ -301,16 +301,58 @@ void MpcPadSampler::syncSliceBoundsAndFractions(MpcPadConfig& cfg, int totalLen)
 
 void MpcPadSampler::resetAllPadsToDefaults()
 {
-    const juce::ScopedLock sl(samplerLock);
-    for (int i = 0; i < numPads; ++i)
+    std::array<std::shared_ptr<const MpcPadSampleData>, numPads> retiredPadSamples;
+    std::array<std::shared_ptr<const MpcPadSampleData>, maxVoices> retiredVoiceSamples;
+    std::shared_ptr<const MpcPadSampleData> retiredPreview;
     {
-        pads[(size_t)i].config = createDefaultPadConfig(i);
-        pads[(size_t)i].sample.reset();
+        const juce::ScopedLock sl(samplerLock);
+        for (int i = 0; i < numPads; ++i)
+        {
+            pads[(size_t)i].config = createDefaultPadConfig(i);
+            retiredPadSamples[(size_t)i] = std::move(pads[(size_t)i].sample);
+        }
+        for (size_t i = 0; i < voices.size(); ++i)
+        {
+            voices[i].active = false;
+            retiredVoiceSamples[i] = std::move(voices[i].sample);
+        }
+        chopPreview.active = false;
+        retiredPreview = std::move(chopPreview.sample);
+        chopPreviewActive.store(false, std::memory_order_relaxed);
+        chopPreviewSamplePos.store(0, std::memory_order_relaxed);
+        hasActiveVoicesFlag.store(false, std::memory_order_release);
     }
-    for (auto& v : voices)
+}
+
+void MpcPadSampler::copyPadSlotsFrom(const MpcPadSampler& other)
+{
+    if (this == &other)
+        return;
+
+    // Copy source slots under other's lock first, then swap into destination under this's lock
+    // so two sampler locks are never held simultaneously (zero deadlock risk), and retire
+    // overwritten sample shared_ptrs strictly outside samplerLock.
+    std::array<PadSlot, numPads> copiedSlots;
     {
-        v.active = false;
-        v.sample.reset();
+        const juce::ScopedLock sl(other.samplerLock);
+        copiedSlots = other.pads;
+    }
+
+    std::array<std::shared_ptr<const MpcPadSampleData>, numPads> retiredPadSamples;
+    std::array<std::shared_ptr<const MpcPadSampleData>, maxVoices> retiredVoiceSamples;
+    {
+        const juce::ScopedLock sl(samplerLock);
+        for (size_t i = 0; i < static_cast<size_t>(numPads); ++i)
+        {
+            retiredPadSamples[i] = std::move(pads[i].sample);
+            pads[i].config = std::move(copiedSlots[i].config);
+            pads[i].sample = std::move(copiedSlots[i].sample);
+        }
+        for (size_t v = 0; v < voices.size(); ++v)
+        {
+            if (!voices[v].active && voices[v].sample != nullptr)
+                retiredVoiceSamples[v] = std::move(voices[v].sample);
+        }
     }
 }
 
@@ -391,6 +433,7 @@ void MpcPadSampler::clearAllCustomSamples()
         v.active = false;
         v.sample.reset();
     }
+    hasActiveVoicesFlag.store(false, std::memory_order_release);
 }
 
 //==============================================================================
@@ -416,6 +459,7 @@ void MpcPadSampler::allNotesOff()
     chopPreview.active = false;
     chopPreview.sample.reset();
     chopPreviewActive.store(false, std::memory_order_relaxed);
+    hasActiveVoicesFlag.store(false, std::memory_order_release);
 }
 
 //==============================================================================
@@ -1129,6 +1173,21 @@ bool MpcPadSampler::loadInstrumentForPad(int padIndex,
     if (def == nullptr || def->zones.empty())
         return false;
 
+    InstrumentDefinition copyWithId = *def;
+    if (instrumentId.isNotEmpty())
+        copyWithId.id = instrumentId;
+    return loadInstrumentForPad(padIndex, copyWithId, formatManager);
+}
+
+bool MpcPadSampler::loadInstrumentForPad(int padIndex,
+                                         const InstrumentDefinition& def,
+                                         juce::AudioFormatManager& formatManager,
+                                         const juce::String& customName,
+                                         int customRootNote)
+{
+    if (padIndex < 0 || padIndex >= numPads || def.zones.empty())
+        return false;
+
     int targetNote = 60;
     {
         const juce::ScopedLock sl(samplerLock);
@@ -1138,7 +1197,7 @@ bool MpcPadSampler::loadInstrumentForPad(int padIndex,
     // Pick best matching zone for this pad's MIDI note (or nearest zone)
     const SampleZone* bestZone = nullptr;
     int bestDistance = std::numeric_limits<int>::max();
-    for (const auto& zone : def->zones)
+    for (const auto& zone : def.zones)
     {
         if (!zone.sampleFile.existsAsFile())
             continue;
@@ -1155,7 +1214,7 @@ bool MpcPadSampler::loadInstrumentForPad(int padIndex,
 
     if (bestZone == nullptr)
     {
-        for (const auto& zone : def->zones)
+        for (const auto& zone : def.zones)
         {
             if (!zone.sampleFile.existsAsFile())
                 continue;
@@ -1175,20 +1234,27 @@ bool MpcPadSampler::loadInstrumentForPad(int padIndex,
     if (!decoded)
         return false;
 
-    const juce::ScopedLock sl(samplerLock);
-    auto& slot = pads[(size_t)padIndex];
-    const int totalLen = decoded->lengthInSamples;
-    slot.sample = std::move(decoded);
-    slot.config.sourceType = MpcPadSourceType::Instrument;
-    slot.config.instrumentId = instrumentId;
-    slot.config.samplePath = bestZone->sampleFile.getFullPathName();
-    slot.config.name = def->name;
-    slot.config.rootNote = def->isChromatic
-        ? juce::jlimit(0, 127, bestZone->rootNote)
-        : slot.config.midiNote;
-    slot.config.sliceStartSample = 0;
-    slot.config.sliceEndSample = totalLen;
-    syncSliceBoundsAndFractions(slot.config, totalLen);
+    std::shared_ptr<const MpcPadSampleData> retiredPadSample;
+    {
+        const juce::ScopedLock sl(samplerLock);
+        auto& slot = pads[(size_t)padIndex];
+        const int totalLen = decoded->lengthInSamples;
+        retiredPadSample = std::move(slot.sample);
+        slot.sample = std::move(decoded);
+        slot.config.sourceType = MpcPadSourceType::Instrument;
+        slot.config.instrumentId = def.id;
+        slot.config.samplePath = bestZone->sampleFile.getFullPathName();
+        slot.config.name = customName.isNotEmpty() ? customName : def.name;
+        if (customRootNote >= 0 && customRootNote <= 127)
+            slot.config.rootNote = customRootNote;
+        else
+            slot.config.rootNote = def.isChromatic
+                ? juce::jlimit(0, 127, bestZone->rootNote)
+                : slot.config.midiNote;
+        slot.config.sliceStartSample = 0;
+        slot.config.sliceEndSample = totalLen;
+        syncSliceBoundsAndFractions(slot.config, totalLen);
+    }
     return true;
 }
 
@@ -2283,6 +2349,7 @@ void MpcPadSampler::startVoiceLocked(int padIndex,
     chosen->lpL2 = 0.0f;
     chosen->lpR1 = 0.0f;
     chosen->lpR2 = 0.0f;
+    hasActiveVoicesFlag.store(true, std::memory_order_release);
 }
 
 bool MpcPadSampler::triggerPad(int padIndex, float velocity, const MpcVoiceOverride& voiceOverride)
@@ -2446,10 +2513,16 @@ void MpcPadSampler::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
         ? outputBuffer.getWritePointer(1, startSample)
         : nullptr;
 
+    bool anyActiveVoice = false;
     for (auto& voice : voices)
     {
-        if (!voice.active || voice.sample == nullptr)
+        if (!voice.active)
             continue;
+        if (voice.sample == nullptr)
+        {
+            voice.active = false;
+            continue;
+        }
 
         const auto& sampleBuf = voice.sample->getBuffer();
         const int totalLen = juce::jmin(voice.sample->lengthInSamples, sampleBuf.getNumSamples());
@@ -2573,7 +2646,12 @@ void MpcPadSampler::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
             voice.samplePosition += voice.reverse ? -voice.pitchRatio : voice.pitchRatio;
             voice.ageSamples++;
         }
+
+        if (voice.active)
+            anyActiveVoice = true;
     }
+
+    hasActiveVoicesFlag.store(anyActiveVoice, std::memory_order_release);
 
     // Render Chop Editor preview / Lazy Chop audition voice if active
     if (chopPreview.active && chopPreview.sample != nullptr)

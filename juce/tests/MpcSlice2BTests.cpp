@@ -26,6 +26,8 @@
 #include "Audio/MpcSampleCaptureEngine.h"
 #include "Audio/AkaiMpcController.h"
 #include "Audio/WasapiLoopbackCapture.h"
+#include "UI/Browser/StudioBrowserComponent.h"
+#include "UI/Visualization/MpcSampleChopComponent.h"
 
 #include <atomic>
 #include <chrono>
@@ -847,6 +849,357 @@ void testAudioEngineSampleTrackPadMuteAuditionAndHoldDsp()
     engine.stopAllLiveNotes();
 }
 
+//==============================================================================
+// Slice 18C Gates: G18C-1, G18C-2, G18C-3, G18C-5
+//==============================================================================
+
+double estimateZeroCrossingFreqHz(const juce::AudioBuffer<float>& buf, int numSamples, double sr)
+{
+    if (numSamples < 64 || sr <= 0.0 || buf.getNumChannels() < 1)
+        return 0.0;
+    const float* ch = buf.getReadPointer(0);
+    const int startIdx = numSamples / 10;
+    const int endIdx = (numSamples * 9) / 10;
+    int crossings = 0;
+    for (int i = startIdx + 1; i < endIdx; ++i)
+    {
+        if (ch[i - 1] <= 0.0f && ch[i] > 0.0f)
+            ++crossings;
+    }
+    const double elapsedSec = static_cast<double>(endIdx - startIdx) / sr;
+    return (elapsedSec > 0.0) ? (static_cast<double>(crossings) / elapsedSec) : 0.0;
+}
+
+void testSlice18C_G1_UrlTimestampAndSectionFormatting()
+{
+    using namespace mmg;
+
+    // 1. URL timestamp extraction across all supported formats
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=75"), 75.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://youtu.be/dQw4w9WgXcQ?t=75"), 75.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1m15s"), 75.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1h02m03s"), 3723.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://www.youtube.com/shorts/Fna_LG8sMNQ?t=12"), 12.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://youtu.be/abc123?start=24"), 24.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://www.youtube.com/watch?v=x#t=0:45"), 45.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://www.youtube.com/watch?v=x&t=12.5s"), 12.5, 1e-6);
+
+    // Reject invalid / negative / missing timestamp strings
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds(""), 0.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("not_a_url"), 0.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://www.youtube.com/watch?v=x"), 0.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://youtu.be/x?t=-10"), 0.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://youtu.be/x?t=abc"), 0.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://youtu.be/x?t=12xyz"), 0.0, 1e-6);
+    EXPECT_NEAR(MpcSampleCaptureEngine::extractUrlStartSeconds("https://youtu.be/x?start=-5"), 0.0, 1e-6);
+
+    // 2. Section arg formatting: fractional seconds, >= 1h H:MM:SS, and 2.0s minimum duration
+    EXPECT(MpcSampleCaptureEngine::formatYtDlpSectionArg(12.5, 4.5) == "*0:12.5-0:17");
+    EXPECT(MpcSampleCaptureEngine::formatYtDlpSectionArg(3910.0, 30.0) == "*1:05:10-1:05:40");
+    EXPECT(MpcSampleCaptureEngine::formatYtDlpSectionArg(10.0, 0.5) == "*0:10-0:12");
+    EXPECT(MpcSampleCaptureEngine::formatYtDlpSectionArg(30.0, 60.0) == "*0:30-1:30");
+
+    std::cout << "[G18C-1] URL timestamp & section formatting checks passed" << std::endl;
+}
+
+void testSlice18C_G2_AccurateSectionGrabAndFallbackTrim()
+{
+    using namespace mmg;
+
+    const juce::File tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                   .getChildFile("apollo_slice18c_g2_test");
+    tempDir.deleteRecursively();
+    tempDir.createDirectory();
+
+    // Generate 10.0s stereo two-tone WAV: 220 Hz in [0..3s), 880 Hz in [3..10s]
+    const double sr = 44100.0;
+    const int totalSamples = static_cast<int>(sr * 10.0);
+    const int splitSample = static_cast<int>(sr * 3.0);
+    auto twoTone = std::make_shared<MpcPadSampleData>();
+    twoTone->sampleRate = sr;
+    twoTone->lengthInSamples = totalSamples;
+    twoTone->sampleName = "two_tone_10s";
+    twoTone->buffer.setSize(2, totalSamples + 4, false, true, false);
+    for (int i = 0; i < totalSamples; ++i)
+    {
+        const double freq = (i < splitSample) ? 220.0 : 880.0;
+        const float v = 0.55f * static_cast<float>(std::sin(juce::MathConstants<double>::twoPi * freq * (double)i / sr));
+        twoTone->buffer.setSample(0, i, v);
+        twoTone->buffer.setSample(1, i, v);
+    }
+
+    // Part A: Pure C++ fallback trim helper (trimAudioFileToRange)
+    const juce::File trimWav = tempDir.getChildFile("fallback_source.wav");
+    EXPECT(MpcSampleCaptureEngine::writeSampleDataToWav(*twoTone, trimWav));
+
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    juce::String trimErr;
+    auto trimmed = MpcSampleCaptureEngine::trimAudioFileToRange(trimWav, 4.0, 3.0, fm, &trimErr);
+    EXPECT(trimmed != nullptr);
+    EXPECT(trimErr.isEmpty());
+    if (trimmed != nullptr)
+    {
+        const double trimmedSec = static_cast<double>(trimmed->lengthInSamples) / juce::jmax(1.0, trimmed->sampleRate);
+        EXPECT_NEAR(trimmedSec, 3.0, 0.15);
+        const double freqHz = estimateZeroCrossingFreqHz(trimmed->buffer, trimmed->lengthInSamples, trimmed->sampleRate);
+        EXPECT_NEAR(freqHz, 880.0, 45.0);
+
+        // Verify rewritten WAV on disk is ALSO accurately trimmed to 3.0s @ 880 Hz
+        auto diskReloaded = MpcPadSampler::decodeSampleFile(trimWav, fm, MpcSampleCaptureEngine::kMaxCaptureSeconds);
+        EXPECT(diskReloaded != nullptr);
+        if (diskReloaded != nullptr)
+        {
+            const double diskSec = static_cast<double>(diskReloaded->lengthInSamples) / juce::jmax(1.0, diskReloaded->sampleRate);
+            EXPECT_NEAR(diskSec, 3.0, 0.15);
+            const double diskFreqHz = estimateZeroCrossingFreqHz(diskReloaded->buffer, diskReloaded->lengthInSamples, diskReloaded->sampleRate);
+            EXPECT_NEAR(diskFreqHz, 880.0, 45.0);
+        }
+    }
+
+    // Out-of-bounds start time must cleanly fail with diagnostic error
+    juce::String oobErr;
+    auto oobRes = MpcSampleCaptureEngine::trimAudioFileToRange(trimWav, 15.0, 3.0, fm, &oobErr);
+    EXPECT(oobRes == nullptr);
+    EXPECT(oobErr.isNotEmpty());
+
+#if JUCE_WINDOWS
+    // Part B: End-to-end startYouTubeUrlGrab against local HTTP 10s two-tone WAV requesting [4.0s, +3.0s]
+    auto exeDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
+    auto repoRoot = exeDir.getParentDirectory().getParentDirectory().getParentDirectory().getParentDirectory();
+    auto venvPy = repoRoot.getChildFile(".venv/Scripts/python.exe");
+    if (venvPy.existsAsFile())
+    {
+        const juce::File serveDir = tempDir.getChildFile("http");
+        serveDir.createDirectory();
+        const juce::File outDir = tempDir.getChildFile("out");
+        outDir.createDirectory();
+        const juce::File servedWav = serveDir.getChildFile("two_tone.wav");
+        EXPECT(MpcSampleCaptureEngine::writeSampleDataToWav(*twoTone, servedWav));
+
+        const juce::File portFile = serveDir.getChildFile("port.txt");
+        const juce::File serverScript = serveDir.getChildFile("serve.py");
+        const juce::String pyCode =
+            "import http.server, os, sys\n"
+            "d = sys.argv[1]\n"
+            "wav_path = os.path.join(d, 'two_tone.wav')\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    protocol_version = 'HTTP/1.1'\n"
+            "    def do_HEAD(self):\n"
+            "        sz = os.path.getsize(wav_path)\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('Content-Type', 'audio/wav')\n"
+            "        self.send_header('Content-Length', str(sz))\n"
+            "        self.send_header('Accept-Ranges', 'bytes')\n"
+            "        self.send_header('Connection', 'close')\n"
+            "        self.end_headers()\n"
+            "    def do_GET(self):\n"
+            "        sz = os.path.getsize(wav_path)\n"
+            "        rng = self.headers.get('Range')\n"
+            "        start, end, status = 0, sz - 1, 200\n"
+            "        if rng and rng.startswith('bytes='):\n"
+            "            parts = rng[6:].split(',')[0].split('-')\n"
+            "            if parts[0]: start = int(parts[0])\n"
+            "            if len(parts) > 1 and parts[1]: end = min(sz - 1, int(parts[1]))\n"
+            "            status = 206\n"
+            "        length = max(0, end - start + 1)\n"
+            "        self.send_response(status)\n"
+            "        self.send_header('Content-Type', 'audio/wav')\n"
+            "        self.send_header('Accept-Ranges', 'bytes')\n"
+            "        if status == 206:\n"
+            "            self.send_header('Content-Range', f'bytes {start}-{end}/{sz}')\n"
+            "        self.send_header('Content-Length', str(length))\n"
+            "        self.send_header('Connection', 'close')\n"
+            "        self.end_headers()\n"
+            "        with open(wav_path, 'rb') as f:\n"
+            "            f.seek(start)\n"
+            "            rem = length\n"
+            "            while rem > 0:\n"
+            "                chunk = f.read(min(65536, rem))\n"
+            "                if not chunk: break\n"
+            "                try: self.wfile.write(chunk)\n"
+            "                except OSError: break\n"
+            "                rem -= len(chunk)\n"
+            "    def log_message(self, *a): pass\n"
+            "srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)\n"
+            "with open(os.path.join(d, 'port.txt'), 'w') as f: f.write(str(srv.server_address[1]))\n"
+            "srv.serve_forever()\n";
+        serverScript.replaceWithText(pyCode);
+
+        juce::ChildProcess serverProc;
+        juce::StringArray serverArgs { venvPy.getFullPathName(), serverScript.getFullPathName(), serveDir.getFullPathName() };
+        EXPECT(serverProc.start(serverArgs, 0));
+
+        int port = 0;
+        for (int i = 0; i < 80; ++i)
+        {
+            if (portFile.existsAsFile())
+            {
+                port = portFile.loadFileAsString().trim().getIntValue();
+                if (port > 0)
+                    break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        EXPECT(port > 0);
+
+        if (port > 0)
+        {
+            MpcSampleCaptureEngine engine;
+            engine.setOutputDirectory(outDir);
+
+            std::atomic<bool> done { false };
+            MpcCaptureResult captured;
+            engine.setCompletionCallback([&](MpcCaptureResult r)
+            {
+                captured = std::move(r);
+                done.store(true, std::memory_order_release);
+            });
+
+            const juce::String url = "http://127.0.0.1:" + juce::String(port) + "/two_tone.wav";
+            EXPECT(engine.startYouTubeUrlGrab(url, 4.0, 3.0, venvPy.getFullPathName(), fm));
+
+            for (int i = 0; i < 300 && !done.load(std::memory_order_acquire); ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+            EXPECT(done.load(std::memory_order_acquire));
+            EXPECT(captured.success);
+            EXPECT(captured.sampleData != nullptr);
+            if (captured.sampleData != nullptr)
+            {
+                const double sec = static_cast<double>(captured.sampleData->lengthInSamples)
+                                 / juce::jmax(1.0, captured.sampleData->sampleRate);
+                EXPECT_NEAR(sec, 3.0, 0.25);
+                const double freqHz = estimateZeroCrossingFreqHz(captured.sampleData->buffer,
+                                                                 captured.sampleData->lengthInSamples,
+                                                                 captured.sampleData->sampleRate);
+                EXPECT_NEAR(freqHz, 880.0, 60.0);
+                std::cout << "[G18C-2] E2E local HTTP section grab: " << sec << "s @ " << freqHz << " Hz" << std::endl;
+            }
+        }
+
+        serverProc.kill();
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    }
+#endif
+
+    tempDir.deleteRecursively();
+}
+
+void testSlice18C_G3_BrowserMediaProbeAndInOutSelection()
+{
+    StudioBrowserComponent browser;
+    browser.setSize(960, 640);
+    browser.resized();
+
+    // In/Out mark buttons visible on Web, hidden on Sandbox
+    EXPECT(browser.areSamplerMarkButtonsVisible());
+    browser.setSubTab(StudioBrowserComponent::SubTab::Sandbox);
+    EXPECT(!browser.areSamplerMarkButtonsVisible());
+    browser.setSubTab(StudioBrowserComponent::SubTab::Web);
+    EXPECT(browser.areSamplerMarkButtonsVisible());
+
+    StudioBrowserComponent::SamplerCaptureSelection lastSel;
+    juce::String lastLegacyUrl;
+    int selCount = 0;
+    int legacyCount = 0;
+    browser.onSendSelectionToSamplerRequested = [&](const StudioBrowserComponent::SamplerCaptureSelection& s)
+    {
+        lastSel = s;
+        ++selCount;
+    };
+    browser.onSendToSamplerRequested = [&](const juce::String& url)
+    {
+        lastLegacyUrl = url;
+        ++legacyCount;
+    };
+
+    // (a) Live playback time at 12.4s of a 25.0s YouTube Short -> start=12.4, dur=12.6 (capped to remaining)
+    browser.injectMediaProbeJsonForTest(
+        R"({"href":"https://www.youtube.com/shorts/Fna_LG8sMNQ","hasVideo":true,"currentTime":12.4,"duration":25.0,"paused":false})");
+    browser.triggerSendToSamplerForTest();
+    EXPECT(selCount == 1);
+    EXPECT(legacyCount == 1);
+    EXPECT(lastSel.url == "https://www.youtube.com/shorts/Fna_LG8sMNQ");
+    EXPECT(lastLegacyUrl == lastSel.url);
+    EXPECT_NEAR(lastSel.startSeconds, 12.4, 0.1);
+    EXPECT_NEAR(lastSel.durationSeconds, 12.6, 0.1);
+    EXPECT(lastSel.hasExplicitStart);
+    EXPECT_NEAR(lastSel.videoDurationSeconds, 25.0, 0.1);
+
+    // (b) Mark In @ 5.0s + Mark Out @ 13.0s -> emits [5.0, 8.0]
+    browser.injectMediaProbeJsonForTest(
+        R"({"href":"https://www.youtube.com/shorts/Fna_LG8sMNQ","hasVideo":true,"currentTime":5.0,"duration":25.0,"paused":false})");
+    browser.triggerMarkInForTest();
+    EXPECT(browser.hasMarkedInPoint());
+    EXPECT(browser.getMarkInButtonText() == "In 0:05");
+
+    browser.injectMediaProbeJsonForTest(
+        R"({"href":"https://www.youtube.com/shorts/Fna_LG8sMNQ","hasVideo":true,"currentTime":13.0,"duration":25.0,"paused":false})");
+    browser.triggerMarkOutForTest();
+    EXPECT(browser.hasMarkedOutPoint());
+    EXPECT(browser.getMarkOutButtonText() == "Out 0:13");
+
+    browser.triggerSendToSamplerForTest();
+    EXPECT(selCount == 2);
+    EXPECT_NEAR(lastSel.startSeconds, 5.0, 0.05);
+    EXPECT_NEAR(lastSel.durationSeconds, 8.0, 0.05);
+    EXPECT(lastSel.hasExplicitStart && lastSel.hasExplicitDuration);
+
+    // (c) Navigating to a new Shorts URL auto-clears In/Out marks
+    browser.injectMediaProbeJsonForTest(
+        R"({"href":"https://www.youtube.com/shorts/NEXT_SHORT_42","hasVideo":true,"currentTime":0.2,"duration":18.0,"paused":false})");
+    EXPECT(!browser.hasMarkedInPoint());
+    EXPECT(!browser.hasMarkedOutPoint());
+    EXPECT(browser.getMarkInButtonText() == "In");
+    EXPECT(browser.getMarkOutButtonText() == "Out");
+    const auto nextShortSel = browser.resolveCurrentSamplerSelection();
+    EXPECT(nextShortSel.url == "https://www.youtube.com/shorts/NEXT_SHORT_42");
+    EXPECT_NEAR(nextShortSel.startSeconds, 0.0, 0.05);
+    EXPECT_NEAR(nextShortSel.durationSeconds, 18.0, 0.05);
+
+    // (d) Non-video page falls back to URL ?t= / &t= query param
+    browser.injectMediaProbeJsonForTest(
+        R"({"href":"https://www.youtube.com/watch?v=abc123XYZ&t=1m15s","hasVideo":false,"currentTime":0.0,"duration":0.0,"paused":true})");
+    const auto urlParamSel = browser.resolveCurrentSamplerSelection();
+    EXPECT_NEAR(urlParamSel.startSeconds, 75.0, 0.05);
+    EXPECT_NEAR(urlParamSel.durationSeconds, 30.0, 0.05);
+    EXPECT(urlParamSel.hasExplicitStart);
+
+    std::cout << "[G18C-3] Browser media probe & In/Out selection resolution passed" << std::endl;
+}
+
+void testSlice18C_G5_ChopComponentLayoutZeroClipAndOverlap()
+{
+    mmg::AudioEngine engine;
+    MpcSampleChopComponent chop(engine, nullptr);
+
+    int syncClicks = 0;
+    chop.onRequestBrowserSync = [&]() { ++syncClicks; };
+
+    chop.prefillYouTubeSection("https://www.youtube.com/shorts/Fna_LG8sMNQ", 12.4, 8.0, 25.0);
+    EXPECT(chop.getActiveCaptureTab() == MpcSampleChopComponent::CaptureTab::YouTubeUrl);
+    EXPECT(chop.getYouTubeUrlText() == "https://www.youtube.com/shorts/Fna_LG8sMNQ");
+    EXPECT(chop.getYouTubeStartText() == "0:12.4");
+    EXPECT(chop.getYouTubeEndText() == "0:20.4");
+    EXPECT_NEAR(chop.getYouTubeDurationSeconds(), 8.0, 0.1);
+
+    chop.triggerYouTubeSyncButtonForTest();
+    EXPECT(syncClicks == 1);
+
+    // Verify zero text clipping (including "1 Whole", "Del Slice", "No-Click", "Discard") &
+    // zero pairwise overlap across docked narrow (268/310/350px) and wide (640/900px) widths
+    const int widths[] = { 268, 310, 350, 640, 900 };
+    for (int w : widths)
+    {
+        chop.setBounds(0, 0, w, 460);
+        chop.resized();
+        EXPECT(chop.hasCleanYouTubeAndWaveBarLayoutForTest());
+    }
+
+    std::cout << "[G18C-5] Chop Editor zero-clipping & zero-overlap layout gate passed (268..900px)" << std::endl;
+}
+
 } // namespace
 
 int main()
@@ -861,6 +1214,10 @@ int main()
     testWindowsWasapiProcessLoopbackAndEnumeration();
     testApplyChopsAuditionHoldDurationMuteAndUserKitsRoundTrip();
     testAudioEngineSampleTrackPadMuteAuditionAndHoldDsp();
+    testSlice18C_G1_UrlTimestampAndSectionFormatting();
+    testSlice18C_G2_AccurateSectionGrabAndFallbackTrim();
+    testSlice18C_G3_BrowserMediaProbeAndInOutSelection();
+    testSlice18C_G5_ChopComponentLayoutZeroClipAndOverlap();
 
     if (gFailures > 0)
     {

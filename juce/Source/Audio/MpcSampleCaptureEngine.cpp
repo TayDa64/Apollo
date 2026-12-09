@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <string_view>
 
 #if JUCE_WINDOWS
   #ifndef NOMINMAX
@@ -30,10 +31,224 @@ namespace
 
 juce::String formatMmSs(double seconds)
 {
-    const int total = juce::jmax(0, (int)std::floor(seconds));
-    const int mins = total / 60;
-    const int secs = total % 60;
-    return juce::String(mins) + ":" + juce::String(secs).paddedLeft('0', 2);
+    return MpcSampleCaptureEngine::formatTimestamp(seconds);
+}
+
+bool isAsciiDigitChar(char c) noexcept
+{
+    return c >= '0' && c <= '9';
+}
+
+char toAsciiLowerChar(char c) noexcept
+{
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool parseNonNegDecimalSv(std::string_view sv, double& outVal, bool allowDecimal) noexcept
+{
+    if (sv.empty())
+        return false;
+
+    double intPart = 0.0;
+    double fracPart = 0.0;
+    double fracDiv = 1.0;
+    bool seenDigit = false;
+    bool seenDot = false;
+
+    for (char c : sv)
+    {
+        if (isAsciiDigitChar(c))
+        {
+            seenDigit = true;
+            const int d = c - '0';
+            if (!seenDot)
+            {
+                intPart = intPart * 10.0 + static_cast<double>(d);
+                if (intPart > 1e8)
+                    return false;
+            }
+            else
+            {
+                fracDiv *= 10.0;
+                fracPart += static_cast<double>(d) / fracDiv;
+            }
+        }
+        else if (c == '.' && allowDecimal && !seenDot)
+        {
+            seenDot = true;
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    if (!seenDigit)
+        return false;
+
+    outVal = intPart + fracPart;
+    return std::isfinite(outVal) && outVal >= 0.0;
+}
+
+bool parseUrlTimestampValueSv(std::string_view raw, double& outSeconds) noexcept
+{
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t'))
+        raw.remove_prefix(1);
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t'))
+        raw.remove_suffix(1);
+
+    if (raw.empty() || raw.front() == '-' || raw.front() == '+')
+        return false;
+
+    // 1. Colon-separated format: M:SS, H:MM:SS, M:SS.d
+    if (raw.find(':') != std::string_view::npos)
+    {
+        std::string_view parts[3];
+        size_t count = 0;
+        size_t pos = 0;
+        while (pos <= raw.size())
+        {
+            if (count >= 3)
+                return false;
+            const size_t next = raw.find(':', pos);
+            if (next == std::string_view::npos)
+            {
+                parts[count++] = raw.substr(pos);
+                break;
+            }
+            parts[count++] = raw.substr(pos, next - pos);
+            pos = next + 1;
+        }
+
+        if (count == 2)
+        {
+            double mins = 0.0, secs = 0.0;
+            if (!parseNonNegDecimalSv(parts[0], mins, false) || !parseNonNegDecimalSv(parts[1], secs, true))
+                return false;
+            outSeconds = mins * 60.0 + secs;
+            return std::isfinite(outSeconds) && outSeconds >= 0.0;
+        }
+        if (count == 3)
+        {
+            double hrs = 0.0, mins = 0.0, secs = 0.0;
+            if (!parseNonNegDecimalSv(parts[0], hrs, false)
+                || !parseNonNegDecimalSv(parts[1], mins, false)
+                || !parseNonNegDecimalSv(parts[2], secs, true))
+                return false;
+            outSeconds = hrs * 3600.0 + mins * 60.0 + secs;
+            return std::isfinite(outSeconds) && outSeconds >= 0.0;
+        }
+        return false;
+    }
+
+    // 2. Unit-suffixed format: 75s, 1m15s, 1h02m03s, 12.5s
+    bool hasUnit = false;
+    for (char c : raw)
+    {
+        const char lc = toAsciiLowerChar(c);
+        if (lc == 'h' || lc == 'm' || lc == 's')
+        {
+            hasUnit = true;
+            break;
+        }
+    }
+
+    if (hasUnit)
+    {
+        double total = 0.0;
+        bool seenH = false, seenM = false, seenS = false;
+        size_t i = 0;
+        while (i < raw.size())
+        {
+            const size_t numStart = i;
+            while (i < raw.size() && (isAsciiDigitChar(raw[i]) || raw[i] == '.'))
+                ++i;
+            if (i == numStart || i >= raw.size())
+                return false;
+
+            const char unit = toAsciiLowerChar(raw[i]);
+            ++i;
+
+            double val = 0.0;
+            const bool allowDec = (unit == 's');
+            if (!parseNonNegDecimalSv(raw.substr(numStart, i - 1 - numStart), val, allowDec))
+                return false;
+
+            if (unit == 'h')
+            {
+                if (seenH || seenM || seenS)
+                    return false;
+                seenH = true;
+                total += val * 3600.0;
+            }
+            else if (unit == 'm')
+            {
+                if (seenM || seenS)
+                    return false;
+                seenM = true;
+                total += val * 60.0;
+            }
+            else if (unit == 's')
+            {
+                if (seenS)
+                    return false;
+                seenS = true;
+                total += val;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        outSeconds = total;
+        return std::isfinite(outSeconds) && outSeconds >= 0.0;
+    }
+
+    // 3. Plain numeric seconds: "75", "12.5"
+    return parseNonNegDecimalSv(raw, outSeconds, true);
+}
+
+bool matchKeyIgnoreCaseSv(std::string_view key, const char* expected) noexcept
+{
+    size_t i = 0;
+    while (expected[i] != '\0')
+    {
+        if (i >= key.size() || toAsciiLowerChar(key[i]) != expected[i])
+            return false;
+        ++i;
+    }
+    return i == key.size();
+}
+
+bool scanParamsForTimestampSv(std::string_view segment, double& outSeconds) noexcept
+{
+    size_t pos = 0;
+    while (pos < segment.size())
+    {
+        size_t amp = segment.find('&', pos);
+        if (amp == std::string_view::npos)
+            amp = segment.size();
+
+        const auto pair = segment.substr(pos, amp - pos);
+        const size_t eq = pair.find('=');
+        if (eq != std::string_view::npos)
+        {
+            const auto key = pair.substr(0, eq);
+            const auto val = pair.substr(eq + 1);
+            if (matchKeyIgnoreCaseSv(key, "t") || matchKeyIgnoreCaseSv(key, "start"))
+            {
+                double parsed = 0.0;
+                if (parseUrlTimestampValueSv(val, parsed) && parsed >= 0.0 && parsed <= 86400.0 * 7.0)
+                {
+                    outSeconds = parsed;
+                    return true;
+                }
+            }
+        }
+
+        pos = (amp < segment.size()) ? (amp + 1) : segment.size();
+    }
+    return false;
 }
 
 juce::File findFfmpegDirectory()
@@ -348,11 +563,161 @@ double MpcSampleCaptureEngine::parseTimeToSeconds(const juce::String& text)
     return 0.0;
 }
 
+double MpcSampleCaptureEngine::extractUrlStartSeconds(const juce::String& url) noexcept
+{
+    const char* rawPtr = url.toRawUTF8();
+    if (rawPtr == nullptr || *rawPtr == '\0')
+        return 0.0;
+
+    std::string_view sv(rawPtr);
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+        sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+        sv.remove_suffix(1);
+
+    if (sv.empty())
+        return 0.0;
+
+    const size_t hashPos = sv.find('#');
+    const auto beforeHash = (hashPos != std::string_view::npos) ? sv.substr(0, hashPos) : sv;
+    const auto fragment = (hashPos != std::string_view::npos) ? sv.substr(hashPos + 1) : std::string_view {};
+
+    // Check query string (?...) first
+    const size_t qPos = beforeHash.find('?');
+    if (qPos != std::string_view::npos)
+    {
+        double found = 0.0;
+        if (scanParamsForTimestampSv(beforeHash.substr(qPos + 1), found))
+            return found;
+    }
+
+    // Check fragment (#t=0:45 or #...&t=...)
+    if (!fragment.empty())
+    {
+        double found = 0.0;
+        if (scanParamsForTimestampSv(fragment, found))
+            return found;
+    }
+
+    return 0.0;
+}
+
+juce::String MpcSampleCaptureEngine::formatTimestamp(double seconds)
+{
+    const double safeSec = (std::isfinite(seconds) && seconds > 0.0) ? seconds : 0.0;
+    const int64_t tenthsTotal = static_cast<int64_t>(std::llround(safeSec * 10.0));
+    const int64_t wholeSecs = tenthsTotal / 10;
+    const int tenths = static_cast<int>(tenthsTotal % 10);
+
+    const int64_t hours = wholeSecs / 3600;
+    const int mins = static_cast<int>((wholeSecs % 3600) / 60);
+    const int secs = static_cast<int>(wholeSecs % 60);
+
+    juce::String out;
+    if (hours > 0)
+    {
+        out << juce::String(hours) << ":"
+            << juce::String(mins).paddedLeft('0', 2) << ":"
+            << juce::String(secs).paddedLeft('0', 2);
+    }
+    else
+    {
+        out << juce::String(mins) << ":"
+            << juce::String(secs).paddedLeft('0', 2);
+    }
+
+    if (tenths > 0)
+        out << "." << juce::String(tenths);
+
+    return out;
+}
+
 juce::String MpcSampleCaptureEngine::formatYtDlpSectionArg(double startSeconds, double durationSeconds)
 {
-    const double s = juce::jmax(0.0, startSeconds);
-    const double d = juce::jlimit(2.0, kMaxCaptureSeconds, durationSeconds);
-    return "*" + formatMmSs(s) + "-" + formatMmSs(s + d);
+    const double s = (std::isfinite(startSeconds) && startSeconds > 0.0) ? startSeconds : 0.0;
+    const double rawDur = std::isfinite(durationSeconds) ? durationSeconds : 30.0;
+    const double d = juce::jlimit(2.0, kMaxCaptureSeconds, rawDur);
+    return "*" + formatTimestamp(s) + "-" + formatTimestamp(s + d);
+}
+
+std::shared_ptr<MpcPadSampleData> MpcSampleCaptureEngine::trimAudioFileToRange(
+    const juce::File& wavFile,
+    double startSec,
+    double durSec,
+    juce::AudioFormatManager& formatManager,
+    juce::String* outError)
+{
+    auto fail = [&](const juce::String& msg) -> std::shared_ptr<MpcPadSampleData>
+    {
+        if (outError != nullptr)
+            *outError = msg;
+        return nullptr;
+    };
+
+    if (!wavFile.existsAsFile())
+        return fail("Audio file to trim does not exist.");
+
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(wavFile));
+    if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
+        return fail("Could not open downloaded WAV for trimming.");
+
+    const double sr = reader->sampleRate;
+    const int64_t totalFrames = reader->lengthInSamples;
+    const double safeStart = (std::isfinite(startSec) && startSec > 0.0) ? startSec : 0.0;
+    const int64_t startFrame = juce::jmax<int64_t>(0, static_cast<int64_t>(std::llround(safeStart * sr)));
+    if (startFrame >= totalFrames)
+        return fail("Requested start timestamp exceeds downloaded audio duration.");
+
+    const double safeDur = (std::isfinite(durSec) && durSec > 0.0) ? durSec : kMaxCaptureSeconds;
+    const double clampedDur = juce::jlimit(0.05, kMaxCaptureSeconds, safeDur);
+    const int64_t requestedFrames = juce::jmax<int64_t>(1, static_cast<int64_t>(std::llround(clampedDur * sr)));
+    const int64_t maxFrames = static_cast<int64_t>(std::llround(kMaxCaptureSeconds * sr));
+    const int64_t availFrames = totalFrames - startFrame;
+    const int numFrames = static_cast<int>(juce::jmin<int64_t>(juce::jmin<int64_t>(requestedFrames, availFrames), maxFrames));
+    if (numFrames <= 1)
+        return fail("Trimmed audio section was empty.");
+
+    auto data = std::make_shared<MpcPadSampleData>();
+    data->sampleRate = sr;
+    data->lengthInSamples = numFrames;
+    data->sampleName = wavFile.getFileNameWithoutExtension();
+    data->sourceFile = wavFile;
+    data->buffer.setSize(2, numFrames + 4, false, true, false);
+
+    const bool readOk = (reader->numChannels >= 2)
+        ? reader->read(&data->buffer, 0, numFrames, startFrame, true, true)
+        : reader->read(&data->buffer, 0, numFrames, startFrame, true, false);
+    if (!readOk)
+        return fail("Failed to read requested sample range from WAV.");
+
+    if (reader->numChannels == 1)
+        data->buffer.copyFrom(1, 0, data->buffer, 0, 0, numFrames);
+
+    // Release file handle before rewriting WAV on Windows
+    reader.reset();
+
+    const juce::File tmpWav = wavFile.getSiblingFile(wavFile.getFileNameWithoutExtension() + "_trim_tmp.wav");
+    if (writeSampleDataToWav(*data, tmpWav))
+    {
+        if (wavFile.existsAsFile())
+            wavFile.deleteFile();
+        if (!tmpWav.moveFileTo(wavFile))
+        {
+            tmpWav.deleteFile();
+            if (!writeSampleDataToWav(*data, wavFile))
+                return fail("Failed to rewrite trimmed 24-bit WAV file.");
+        }
+    }
+    else
+    {
+        tmpWav.deleteFile();
+        if (!writeSampleDataToWav(*data, wavFile))
+            return fail("Failed to write trimmed 24-bit WAV file.");
+    }
+
+    if (outError != nullptr)
+        outError->clear();
+    return data;
 }
 
 juce::String MpcSampleCaptureEngine::sanitizeFileStem(const juce::String& label)
@@ -1010,7 +1375,7 @@ bool MpcSampleCaptureEngine::startYouTubeUrlGrab(const juce::String& url,
     }
 
     const double clampedStart = juce::jmax(0.0, startSeconds);
-    const double clampedDur = juce::jlimit(4.0, kMaxCaptureSeconds, durationSeconds);
+    const double clampedDur = juce::jlimit(2.0, kMaxCaptureSeconds, durationSeconds);
     const auto targetDir = getOutputDirectory();
     targetDir.createDirectory();
 
@@ -1081,6 +1446,8 @@ bool MpcSampleCaptureEngine::startYouTubeUrlGrab(const juce::String& url,
             {
                 args.add("--download-sections");
                 args.add(sectionArg);
+                if (clampedStart > 0.0 || clampedDur < kMaxCaptureSeconds)
+                    args.add("--force-keyframes-at-cuts");
             }
             args.add("-o");
             args.add(outTemplate.getFullPathName());
@@ -1138,10 +1505,14 @@ bool MpcSampleCaptureEngine::startYouTubeUrlGrab(const juce::String& url,
         };
 
         auto [ok, errMsg] = runYtDlp(true);
+        bool usedFallback = false;
         if (!ok && !urlCancelRequested.load(std::memory_order_relaxed))
         {
-            // Fallback without --download-sections (some audio URLs/streams reject partial range cuts)
-            setStatusText("Retrying full audio grab (capped to 120s)...");
+            // Fallback without --download-sections (some audio URLs/streams reject partial range cuts).
+            // We will trim the downloaded WAV to [clampedStart, clampedStart + clampedDur] in C++ below.
+            usedFallback = true;
+            setStatusText("Retrying full audio grab + trimming to " + formatMmSs(clampedStart)
+                          + " - " + formatMmSs(clampedStart + clampedDur) + "...");
             expectedWav.deleteFile();
             std::tie(ok, errMsg) = runYtDlp(false);
         }
@@ -1159,7 +1530,30 @@ bool MpcSampleCaptureEngine::startYouTubeUrlGrab(const juce::String& url,
             // Thread-local AudioFormatManager avoids any cross-thread race with AudioEngine
             juce::AudioFormatManager localFormatManager;
             localFormatManager.registerBasicFormats();
-            auto decoded = MpcPadSampler::decodeSampleFile(expectedWav, localFormatManager, kMaxCaptureSeconds);
+
+            bool needsTrim = usedFallback;
+            if (!needsTrim)
+            {
+                if (std::unique_ptr<juce::AudioFormatReader> probeReader(localFormatManager.createReaderFor(expectedWav));
+                    probeReader != nullptr && probeReader->sampleRate > 0.0 && probeReader->lengthInSamples > 0)
+                {
+                    const double fileSec = static_cast<double>(probeReader->lengthInSamples) / probeReader->sampleRate;
+                    if (fileSec > clampedDur + 1.5)
+                        needsTrim = true;
+                }
+            }
+
+            juce::String trimError;
+            std::shared_ptr<const MpcPadSampleData> decoded;
+            if (needsTrim)
+            {
+                decoded = trimAudioFileToRange(expectedWav, clampedStart, clampedDur, localFormatManager, &trimError);
+            }
+            else
+            {
+                decoded = MpcPadSampler::decodeSampleFile(expectedWav, localFormatManager, kMaxCaptureSeconds);
+            }
+
             if (decoded != nullptr && decoded->lengthInSamples > 0)
             {
                 result.success = true;
@@ -1172,7 +1566,9 @@ bool MpcSampleCaptureEngine::startYouTubeUrlGrab(const juce::String& url,
             else
             {
                 result.success = false;
-                result.errorMessage = "Downloaded file could not be decoded as WAV audio.";
+                result.errorMessage = trimError.isNotEmpty()
+                    ? trimError
+                    : juce::String("Downloaded file could not be decoded as WAV audio.");
                 setStatusText(result.errorMessage);
             }
         }

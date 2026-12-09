@@ -917,6 +917,88 @@ void testG17Chop10OpenInChopEditorHandoff(const juce::File& tempRoot)
     }
 }
 
+//==============================================================================
+// G18C-4: Studio Browser -> Live Sampler Typed Section Prefill & Sync Button
+//==============================================================================
+void testG18C04BrowserToSamplerTypedPrefillAndSync()
+{
+    std::cout << "[TEST] G18C-4 Studio Browser -> Live Sampler Typed Prefill & Sync..." << std::endl;
+
+    AppState appState;
+    auto& ps = appState.getProjectState();
+    ps.newProject();
+    ps.getMixerNode().removeAllChildren(nullptr);
+    ps.addMidiTrack("Drums", "default_sine", false);
+
+    mmg::AudioEngine engine;
+    engine.getMpcPadSampler().prepareToPlay(44100.0, 512);
+
+    VisualizationPanel visPanel(appState, engine);
+    visPanel.setBounds(0, 0, 1280, 720);
+    visPanel.showTab(5); // Browser tab
+
+    auto* browser = visPanel.getStudioBrowser();
+    EXPECT(browser != nullptr);
+    if (browser == nullptr)
+        return;
+
+    // 1. Inject simulated YouTube Shorts media probe @ 14.0s, mark In @ 14s, advance to 22s, mark Out @ 22s
+    browser->injectMediaProbeJsonForTest(
+        R"({"href":"https://youtube.com/shorts/Fna_LG8sMNQ","hasVideo":true,"currentTime":14.0,"duration":28.0,"paused":false})");
+    browser->triggerMarkInForTest();
+    EXPECT(browser->hasMarkedInPoint());
+    EXPECT(browser->getMarkInButtonText() == "In 0:14");
+
+    browser->injectMediaProbeJsonForTest(
+        R"({"href":"https://youtube.com/shorts/Fna_LG8sMNQ","hasVideo":true,"currentTime":22.0,"duration":28.0,"paused":false})");
+    browser->triggerMarkOutForTest();
+    EXPECT(browser->hasMarkedOutPoint());
+    EXPECT(browser->getMarkOutButtonText() == "Out 0:22");
+
+    // 2. Click "Send to Sampler" -> switches to Tab 1 + Pad Deck + Chop view + YouTube tab with exact 0:14..0:22
+    browser->triggerSendToSamplerForTest();
+    pumpJuceMessageQueue(15);
+
+    EXPECT(visPanel.getCurrentTab() == 1);
+    auto* padDeck = visPanel.getMpcPadDeck();
+    EXPECT(padDeck != nullptr);
+    if (padDeck == nullptr)
+        return;
+    EXPECT(padDeck->isVisible());
+    EXPECT(!padDeck->isShowingPadsView());
+
+    auto* chop = padDeck->getChopEditor();
+    EXPECT(chop != nullptr);
+    if (chop == nullptr)
+        return;
+    EXPECT(chop->getActiveCaptureTab() == MpcSampleChopComponent::CaptureTab::YouTubeUrl);
+    EXPECT(chop->getYouTubeUrlText() == "https://youtube.com/shorts/Fna_LG8sMNQ");
+    EXPECT(chop->getYouTubeStartText() == "0:14");
+    EXPECT(chop->getYouTubeEndText() == "0:22");
+    EXPECT(std::abs(chop->getYouTubeDurationSeconds() - 8.0) < 0.15);
+
+    // 3. Clear marks via URL navigation & inject live probe time 18.0s -> Sync updates Start cleanly to "0:18"
+    browser->injectMediaProbeJsonForTest(
+        R"({"href":"https://youtube.com/shorts/SYNC_CLIP_18","hasVideo":true,"currentTime":18.0,"duration":28.0,"paused":false})");
+    EXPECT(!browser->hasMarkedInPoint());
+    EXPECT(!browser->hasMarkedOutPoint());
+
+    chop->triggerYouTubeSyncButtonForTest();
+    pumpJuceMessageQueue(10);
+
+    EXPECT(chop->getActiveCaptureTab() == MpcSampleChopComponent::CaptureTab::YouTubeUrl);
+    EXPECT(chop->getYouTubeUrlText() == "https://youtube.com/shorts/SYNC_CLIP_18");
+    EXPECT(chop->getYouTubeStartText() == "0:18");
+    EXPECT(chop->getYouTubeEndText() == "0:28");
+    EXPECT(std::abs(chop->getYouTubeDurationSeconds() - 10.0) < 0.15);
+
+    // 4. Legacy sendUrlToSampler(url) delegates through sendSelectionToSampler and honors ?t= timestamps
+    EXPECT(visPanel.sendUrlToSampler("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=45"));
+    EXPECT(chop->getYouTubeStartText() == "0:45");
+    EXPECT(chop->getYouTubeEndText() == "1:15");
+    EXPECT(std::abs(chop->getYouTubeDurationSeconds() - 30.0) < 0.15);
+}
+
 } // namespace
 
 int main()
@@ -937,13 +1019,14 @@ int main()
     testG17Chop08FilesTabEntry(tempRoot);
     testG17Chop09AudioStemInspectorOverlayAndLayout(tempRoot);
     testG17Chop10OpenInChopEditorHandoff(tempRoot);
+    testG18C04BrowserToSamplerTypedPrefillAndSync();
 
     pumpJuceMessageQueue(20);
     tempRoot.deleteRecursively();
 
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All ApolloStemChop16PadsTests passed! (10/10 gates, "
+        std::cout << "[PASS] All ApolloStemChop16PadsTests passed! (11/11 gates, "
                   << gChecks << " checks)" << std::endl;
         return 0;
     }

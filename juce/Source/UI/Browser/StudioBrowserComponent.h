@@ -58,6 +58,16 @@ public:
         juce::String url;
     };
 
+    struct SamplerCaptureSelection
+    {
+        juce::String url;
+        double startSeconds = 0.0;
+        double durationSeconds = 30.0;
+        bool hasExplicitStart = false;
+        bool hasExplicitDuration = false;
+        double videoDurationSeconds = 0.0;
+    };
+
     struct BrowserHostInfo
     {
         int schemaVersion = 1;
@@ -128,9 +138,30 @@ public:
     int getChromeHeight() const { return computeChromeHeightForWidth(getWidth()); }
     bool areWebNavigationControlsVisible() const noexcept;
     bool areWebDawBridgeButtonsVisible() const noexcept;
+    bool areSamplerMarkButtonsVisible() const noexcept;
     juce::Rectangle<int> getContentViewportBounds() const;
     juce::String getWebUserDataPath() const { return webUserDataDir.getFullPathName(); }
     juce::String getSandboxUserDataPath() const { return sandboxUserDataDir.getFullPathName(); }
+
+    //==========================================================================
+    // Slice 18C: Live Media Probe, In/Out Section Pickers & Headless Test Helpers
+    /** Resolve active URL + Start/Duration section from In/Out marks, live <video>, or URL ?t=. */
+    SamplerCaptureSelection resolveCurrentSamplerSelection() const;
+
+    /** Inject a simulated JS media probe JSON payload ({href, hasVideo, currentTime, duration, paused}). */
+    void injectMediaProbeJsonForTest(const juce::String& jsonText);
+
+    /** Headless test triggers for In / Out / Send to Sampler actions. */
+    void triggerMarkInForTest();
+    void triggerMarkOutForTest();
+    void triggerSendToSamplerForTest();
+
+    bool hasMarkedInPoint() const noexcept { return hasMarkedIn; }
+    bool hasMarkedOutPoint() const noexcept { return hasMarkedOut; }
+    double getMarkedInSeconds() const noexcept { return markedInSeconds; }
+    double getMarkedOutSeconds() const noexcept { return markedOutSeconds; }
+    juce::String getMarkInButtonText() const { return markInButton.getButtonText(); }
+    juce::String getMarkOutButtonText() const { return markOutButton.getButtonText(); }
 
     //==========================================================================
     // Backend /agent/browser/info_response integration
@@ -202,6 +233,7 @@ public:
     // Callbacks wired by VisualizationPanel / MainComponent
     std::function<void()> onPopOutRequested;
     std::function<void(const juce::String& url)> onSendToSamplerRequested;
+    std::function<void(const SamplerCaptureSelection& selection)> onSendSelectionToSamplerRequested;
     std::function<void(const juce::String& url)> onAnalyzeUrlRequested;
     std::function<void(bool attached, const juce::String& url)> onAttachUrlChanged;
     std::function<void(const juce::String& url, const juce::String& note)> onAskAgentRequested;
@@ -215,12 +247,30 @@ public:
     void resized() override;
     void visibilityChanged() override;
     void parentHierarchyChanged() override;
+    void mouseDown(const juce::MouseEvent& event) override;
 
 private:
     class IsolatedWebView;
 
+    struct LiveMediaSnapshot
+    {
+        juce::String href;
+        bool hasVideo = false;
+        double currentTime = 0.0;
+        double duration = 0.0;
+        bool paused = true;
+    };
+
     void timerCallback() override;
     void updateActivePollTimer();
+    void applyMediaProbeJson(const juce::String& jsonText);
+    void probeMediaThenRun(std::function<void()> action);
+    void performMarkIn(bool clearMark);
+    void performMarkOut(bool clearMark);
+    void performSendToSampler();
+    void clearSamplerInOutMarks(bool relayout = true);
+    void updateSamplerMarkButtonAppearance(bool relayout = true);
+    double getActiveMediaTimestampOrUrlStart() const;
     void handleSandboxPageFinished(const juce::String& url);
     void installSandboxEvalBridge();
     void setupDefaultBookmarks();
@@ -279,6 +329,14 @@ private:
     juce::String currentSandboxUrl;
     juce::String lastErrorMessage;
 
+    // Live <video>/<audio> probe snapshot & In/Out section pickers (Web sub-tab)
+    LiveMediaSnapshot lastMediaSnapshot;
+    juce::String lastCanonicalVideoKey;
+    bool hasMarkedIn = false;
+    bool hasMarkedOut = false;
+    double markedInSeconds = 0.0;
+    double markedOutSeconds = 0.0;
+
     // Top bar: sub-tabs + nav + address bar + pop-out
     juce::TextButton webSubTabButton { "Web" };
     juce::TextButton sandboxSubTabButton { "Sandbox" };
@@ -289,9 +347,11 @@ private:
     juce::TextButton goButton { "Go" };
     juce::TextButton popOutButton { "Pop Out" };
 
-    // Second row (or wrapped 2nd+3rd rows when narrow): bookmarks / status + 4 DAW bridges
+    // Second row (or wrapped 2nd+3rd rows when narrow): bookmarks / status + In/Out + 4 DAW bridges
     juce::OwnedArray<juce::TextButton> bookmarkButtons;
     juce::Label sandboxStatusLabel;
+    juce::TextButton markInButton { "In" };
+    juce::TextButton markOutButton { "Out" };
     juce::TextButton sendToSamplerButton { "Send to Sampler" };
     juce::TextButton analyzeRefButton { "Analyze Ref" };
     juce::TextButton attachUrlButton { "Attach URL" };

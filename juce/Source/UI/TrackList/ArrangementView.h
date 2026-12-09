@@ -240,6 +240,14 @@ public:
         {
             juce::ignoreUnused(trackIndex, oneBasedTakeNumber);
         }
+        virtual void arrangementMidiTrackRecordArmChanged(int trackIndex, bool armed)
+        {
+            juce::ignoreUnused(trackIndex, armed);
+        }
+        virtual void arrangementTrackOverdubChanged(int trackIndex, bool overdub)
+        {
+            juce::ignoreUnused(trackIndex, overdub);
+        }
         virtual void arrangementStatusMessage(const juce::String& message, bool isError)
         {
             juce::ignoreUnused(message, isError);
@@ -298,6 +306,9 @@ public:
     //==============================================================================
     // Slice 9: Inline [1] [2] [3] Take Pills sync & callback
     void refreshTrackTakeBadges();
+
+    // Slice 18B: Sync Arranger MIDI/Sample Pad track R/OVR pills (clears non-matching MIDI tracks)
+    void setMidiTrackRecordOverdubState(int activeProjectTrackIndex, bool recArmed, bool overdubArmed);
     std::function<void(int trackIndex, int oneBasedTakeNumber)> onTrackTakePillClicked;
     std::function<void(int trackIndex)> onTrackOpenPluginEditorRequested;
     std::function<void(int trackIndex)> onTrackOpenSynthInspectorRequested;
@@ -383,6 +394,7 @@ public:
     void trackOrderChanged(int fromIndex, int toIndex) override;
     void trackColourChanged(int trackIndex, juce::Colour newColour) override;
     void trackArmChanged(int trackIndex, bool armed) override;
+    void trackOverdubChanged(int trackIndex, bool overdub) override;
     void trackMonitorModeChanged(int trackIndex, int monitorMode) override;
     void trackAudioInputChanged(int trackIndex, int inputChannelIndex, bool isStereo, bool forceRetry) override;
     void trackImportAudioRequested(int trackIndex) override;

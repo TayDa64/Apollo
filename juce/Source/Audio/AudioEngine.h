@@ -427,6 +427,17 @@ public:
     /** Trigger a note for preview (fire and forget, auto-release) */
     void playNote(int trackIndex, int noteNumber, float velocity, float durationSeconds = 0.2f);
 
+    /** Trigger a sustained live piano-key note (mouseDown on Piano Roll keys).
+        Holds cleanly until stopLiveKeyNote() without auto-release cutoff;
+        honors per-track MPC Sample Pad Hold vs 1-Shot modes and sounds across
+        stopped, Live Mix, soloed, and Master WAV playback modes. */
+    void startLiveKeyNote(int audioTrackIndex, int noteNumber, float velocity);
+
+    /** Release a sustained live piano-key note started via startLiveKeyNote().
+        On MPC Sample Pad tracks, releases NoteOn (Hold) voices while allowing
+        OneShot (1-Shot) voices to ring naturally to slice end. */
+    void stopLiveKeyNote(int audioTrackIndex, int noteNumber);
+
     //==========================================================================
     // Live Track Synth Audition (Slice 16.2)
     //==========================================================================
@@ -451,13 +462,45 @@ public:
     // Akai MPC 16-Pad Sampler & Hardware MIDI Input Routing
     //==========================================================================
 
-    MpcPadSampler& getMpcPadSampler() { return mpcPadSampler; }
-    const MpcPadSampler& getMpcPadSampler() const { return mpcPadSampler; }
+    static constexpr int kMaxFastTrackSlots = 16;
+
+    MpcPadSampler& getMpcPadSamplerForTrack(int audioTrackIndex);
+    const MpcPadSampler& getMpcPadSamplerForTrack(int audioTrackIndex) const;
+
+    MpcPadSampler& getChopPreviewSampler() noexcept { return chopPreviewSampler; }
+    const MpcPadSampler& getChopPreviewSampler() const noexcept { return chopPreviewSampler; }
+
+    /** Legacy active-track proxy returning the sampler for the active MPC MIDI/playback track. */
+    MpcPadSampler& getMpcPadSampler() { return getMpcPadSamplerForTrack(resolveLegacyActiveMpcTrackIndex()); }
+    const MpcPadSampler& getMpcPadSampler() const { return getMpcPadSamplerForTrack(resolveLegacyActiveMpcTrackIndex()); }
 
     MpcNoteRepeatEngine& getMpcNoteRepeatEngine() { return mpcNoteRepeatEngine; }
     const MpcNoteRepeatEngine& getMpcNoteRepeatEngine() const { return mpcNoteRepeatEngine; }
 
     juce::AudioFormatManager& getAudioFormatManager() { return formatManager; }
+
+    bool loadMpcPadSampleForTrack(int audioTrackIndex,
+                                  int padIndex,
+                                  const juce::File& audioFile,
+                                  const juce::String& customName = {},
+                                  int customRootNote = -1);
+    bool loadMpcPadSharedSampleForTrack(int audioTrackIndex,
+                                        int padIndex,
+                                        std::shared_ptr<const MpcPadSampleData> sharedSample,
+                                        int64_t sliceStartSample = 0,
+                                        int64_t sliceEndSample = 0,
+                                        const juce::String& customName = {},
+                                        int customRootNote = -1);
+    bool loadMpcPadInstrumentForTrack(int audioTrackIndex,
+                                      int padIndex,
+                                      const InstrumentDefinition& def,
+                                      const juce::String& customName = {},
+                                      int customRootNote = -1);
+    bool loadMpcPadInstrumentForTrack(int audioTrackIndex,
+                                      int padIndex,
+                                      const juce::String& instrumentId);
+    MpcXpmLoadResult loadMpcPadXpmKitForTrack(int audioTrackIndex, const juce::File& xpmFile);
+    void resetAllMpcPadSamplersToDefaults();
 
     bool loadMpcPadSample(int padIndex,
                           const juce::File& audioFile,
@@ -488,7 +531,7 @@ public:
 
     /** Sequencer playback track/channel (0..15, or -1 if unbound) that plays custom MPC pad samples.
         Kept separate from active UI track focus so inspecting another track never hijacks its notes. */
-    void setMpcPadPlaybackTrack(int audioTrackIndex) { mpcPadPlaybackTrack.store(audioTrackIndex); }
+    void setMpcPadPlaybackTrack(int audioTrackIndex);
     int getMpcPadPlaybackTrack() const { return mpcPadPlaybackTrack.load(); }
 
     /** Hardware MIDI input device management. "" = All connected devices, "none" = Off. */
@@ -532,7 +575,8 @@ public:
                                         int& outResolvedMidiNote,
                                         float& outEffectiveVelocity,
                                         MpcVoiceOverride& outVoiceOverride,
-                                        bool& outUseSixteenLevelVelocity) const;
+                                        bool& outUseSixteenLevelVelocity,
+                                        int targetAudioTrackIndex = -1) const;
 
     void setMpcPadBank(int bankIndex) { mpcPadBank.store(juce::jlimit(0, 3, bankIndex)); }
     int getMpcPadBank() const { return mpcPadBank.load(); }
@@ -623,7 +667,14 @@ public:
         void releaseResources();
         void allNotesOff(bool allowTailOff = false);
         void discardPendingMidiAndSilence();
-        void renderNextBlock(juce::AudioBuffer<float>& outputBuffer, int startSample, int numSamples);
+        void renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
+                             int startSample,
+                             int numSamples,
+                             const MpcRepeatBlockEvent* repeatEvents = nullptr,
+                             int numRepeatEvents = 0);
+
+        void setAttachedPadSampler(MpcPadSampler* samplerPtr) noexcept { attachedPadSampler = samplerPtr; }
+        MpcPadSampler* getAttachedPadSampler() const noexcept { return attachedPadSampler; }
         
         void noteOn(int note, float velocity, int sampleOffset = 0);
         void noteOff(int note, int sampleOffset = 0);
@@ -840,6 +891,9 @@ public:
         // Hosted third-party instrument plugin (VST3 / IHostedInstrument)
         std::unique_ptr<IHostedInstrument> hostedPlugin;
         juce::MidiBuffer hostedMidiScratch;
+
+        // Non-owning pointer to this track's pre-allocated per-track MpcPadSampler slot
+        MpcPadSampler* attachedPadSampler = nullptr;
         
         // Fallback simple synth (sine wave)
         juce::Synthesiser simpleSynth;
@@ -1363,8 +1417,9 @@ private:
     mmg::InstrumentCatalog instrumentCatalog;
     mmg::PluginHostManager pluginHostManager;
 
-    // MPC 16-Pad Sampler, Sample-Accurate Note Repeat & Akai MPC Controller state
-    MpcPadSampler mpcPadSampler;
+    // Per-Track Independent 16-Pad Samplers (0..15) + Dedicated Chop Editor Preview Sampler
+    std::array<MpcPadSampler, kMaxFastTrackSlots> perTrackPadSamplers;
+    MpcPadSampler chopPreviewSampler;
     MpcNoteRepeatEngine mpcNoteRepeatEngine;
     AkaiMpcController mpcController;
     std::atomic<int> mpcPadMidiTrack { 0 };
@@ -1386,6 +1441,7 @@ private:
     std::array<int, MpcPadSampler::numPads> activeMpcPadTrackNotes {};
     std::array<int, MpcPadSampler::numPads> activeMpcPadTrackIndices {};
     std::array<int, MpcPadSampler::numPads> activeMpcPadSourceIndices {};
+    std::array<int, MpcPadSampler::numPads> activeMpcPadSamplerTracks {};
     std::array<int, MpcPadSampler::numPads> lastMpcPadTrackNotes {};
     std::array<int, MpcPadSampler::numPads> lastMpcPadTrackIndices {};
     std::array<int, MpcPadSampler::numPads> lastMpcPadSourceIndices {};
@@ -1393,14 +1449,16 @@ private:
     mutable juce::CriticalSection midiInputLock;
     juce::String selectedMidiInputId; // "" = all devices, "none" = off, otherwise device identifier
 
+    int resolveLegacyActiveMpcTrackIndex() const noexcept;
+    void allMpcPadSamplersNotesOff();
     void chokeMpcTrackPadsLocked(int triggeredSourcePad,
                                  int triggeredPhysicalPad,
                                  int sampleOffset = 0,
-                                 bool chokeSamplerVoices = true);
+                                 bool chokeSamplerVoices = true,
+                                 int targetTrackIndex = -1);
     void ensureBlankMidiSeededForRecording();
     
     // Tracks
-    static constexpr int kMaxFastTrackSlots = 16;
     std::array<std::atomic<Track*>, kMaxFastTrackSlots> fastTrackSlots {};
     std::vector<std::unique_ptr<Track>> tracks;
     juce::CriticalSection tracksLock;

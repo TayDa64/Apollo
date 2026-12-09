@@ -194,6 +194,8 @@ public:
     void resetAllPadsToDefaults();
     void clearPadToTrackNote(int padIndex);
     void clearAllCustomSamples();
+    /** Shallow-copy all 16 pad configs and shared sample pointers from another sampler (zero PCM copy). */
+    void copyPadSlotsFrom(const MpcPadSampler& other);
 
     MpcPadConfig getPadConfig(int padIndex) const;
     void setPadConfig(int padIndex, const MpcPadConfig& config);
@@ -236,6 +238,8 @@ public:
     static std::vector<juce::File> scanSavedUserKits(const juce::File& kitsDir = {});
     std::shared_ptr<const MpcPadSampleData> getPadSampleData(int padIndex) const;
     int getActiveVoiceCount() const;
+    /** Lock-free O(1) check whether any pad playback voice is currently active (safe on audio thread). */
+    bool hasActiveVoicesAtomic() const noexcept { return hasActiveVoicesFlag.load(std::memory_order_acquire); }
 
     /** Find pad index mapped to midiNote, or -1 if none. */
     int findPadIndexForMidiNote(int midiNote) const;
@@ -279,6 +283,12 @@ public:
                               const juce::String& instrumentId,
                               const ExpansionInstrumentLoader& loader,
                               juce::AudioFormatManager& formatManager);
+
+    bool loadInstrumentForPad(int padIndex,
+                              const InstrumentDefinition& def,
+                              juce::AudioFormatManager& formatManager,
+                              const juce::String& customName = {},
+                              int customRootNote = -1);
 
     MpcXpmLoadResult loadXpmKit(const juce::File& xpmFile,
                                 juce::AudioFormatManager& formatManager);
@@ -402,6 +412,7 @@ private:
     std::array<PadSlot, numPads> pads;
     std::array<PadVoice, maxVoices> voices;
     ChopPreviewVoice chopPreview;
+    std::atomic<bool> hasActiveVoicesFlag { false };
     std::atomic<bool> chopPreviewActive { false };
     std::atomic<int64_t> chopPreviewSamplePos { 0 };
     double currentSampleRate = 44100.0;

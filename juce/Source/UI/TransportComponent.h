@@ -99,6 +99,10 @@ public:
     juce::String getStatusText() const { return statusLabel.getText(); }
     juce::String getStatusTooltip() { return statusLabel.getTooltip(); }
 
+    /** Slice 18B: Sync/inspect Transport Rec button ("Rec" / "ARM" / "REC" / "CI.."). */
+    void refreshTransportButtonStates() { updateButtonStates(); }
+    juce::String getRecordButtonTextForTest() const { return recButton.getButtonText(); }
+
 private:
     //==============================================================================
     /** Custom vector-drawn Metronome Pendulum icon button (left-click toggles click, right-click opens Count-In menu). */
@@ -231,6 +235,7 @@ private:
     double currentPosition = 0.0;
     double totalDuration = 0.0;
     bool lastHasAudioState = false;
+    bool lastMidiRecArmedState = false;
     bool lastUnsavedChangesState = false;
     bool lastHasProjectFileState = false;
     bool bpmDivergedWarning = false;

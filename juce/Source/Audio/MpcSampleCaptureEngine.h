@@ -78,11 +78,27 @@ public:
     /** Validate an HTTP/HTTPS URL for safe yt-dlp invocation (rejects control chars/whitespace). */
     static bool isValidSampleUrl(const juce::String& url);
 
-    /** Parse a user start-time string ("30", "1:15", "00:45") into non-negative seconds. */
+    /** Parse a user start-time string ("30", "1:15", "00:45", "1:05:10", "12.5") into non-negative seconds. */
     static double parseTimeToSeconds(const juce::String& text);
 
-    /** Build yt-dlp --download-sections argument (e.g. "*0:30-1:30"). */
+    /** Extract a start timestamp in seconds from a YouTube / media URL (?t=, &t=, #t=, start=).
+        Supports seconds ("75", "12.5s"), h/m/s ("1m15s", "1h02m03s"), and colon ("0:45", "1:02:03").
+        Returns 0.0 for missing, invalid, or negative timestamps. */
+    static double extractUrlStartSeconds(const juce::String& url) noexcept;
+
+    /** Format non-negative seconds as M:SS or H:MM:SS (preserving 0.1s fractional precision when non-integer). */
+    static juce::String formatTimestamp(double seconds);
+
+    /** Build yt-dlp --download-sections argument (e.g. "*0:30-1:30", "*0:12.5-0:17", "*1:05:10-1:05:40"). */
     static juce::String formatYtDlpSectionArg(double startSeconds, double durationSeconds);
+
+    /** Pure C++ section trim: seeks AudioFormatReader to startSec, reads durSec, rewrites wavFile as
+        a trimmed 24-bit WAV, and returns exact MpcPadSampleData (used on fallback / oversized downloads). */
+    static std::shared_ptr<MpcPadSampleData> trimAudioFileToRange(const juce::File& wavFile,
+                                                                  double startSec,
+                                                                  double durSec,
+                                                                  juce::AudioFormatManager& formatManager,
+                                                                  juce::String* outError = nullptr);
 
     /** Sanitize a source label for use as a clean WAV filename stem. */
     static juce::String sanitizeFileStem(const juce::String& label);
@@ -111,7 +127,7 @@ public:
 
     /** Start live Desktop App or System Audio capture via Windows WASAPI Loopback.
         @param targetPid           0 = System Audio (excluding Apollo); >0 = specific app process tree
-        @param sourceLabel         Human-readable label (e.g. "Google Chrome — YouTube", "Spotify")
+        @param sourceLabel         Human-readable label (e.g. "Google Chrome - YouTube", "Spotify")
         @param waitForThreshold    If true, arms and auto-starts recording when input peak >= thresholdLinear
         @param thresholdLinear     Auto-start linear peak threshold (default -36 dB) */
     bool startAppOrSystemCapture(uint32_t targetPid,

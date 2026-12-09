@@ -10,6 +10,7 @@
 
 #include "TrackHeaderComponent.h"
 #include "../../Audio/ApolloAnalogSynth.h"
+#include "../../Audio/MpcPadSampler.h"
 #include "../Theme/ThemeManager.h"
 #include "../Theme/LayoutConstants.h"
 #include <algorithm>
@@ -32,8 +33,52 @@ constexpr int kApolloAnalogPresetBaseId = 1001000;
 constexpr int kApolloStudioPresetBaseId = 1001100;
 constexpr int kInstalledVst3EmptyHintId = 1001999;
 constexpr int kInstalledVst3BaseId = 1002000;
+constexpr int kSavedUserKitEmptyHintId = 1002999;
+constexpr int kSavedUserKitBaseId = 1003000;
 constexpr int kInstrumentMenuItemBaseId = 200000;
 constexpr int kMaxSearchResults = 120;
+
+juce::File& savedUserKitsDirOverrideStorage()
+{
+    static juce::File overrideDir;
+    return overrideDir;
+}
+
+void appendSavedUserKitsSubmenu(
+    juce::PopupMenu& targetMenu,
+    const std::vector<juce::File>& savedUserKits,
+    const juce::String& activeKitPath)
+{
+    juce::PopupMenu kitsMenu;
+    if (savedUserKits.empty())
+    {
+        kitsMenu.addItem(kSavedUserKitEmptyHintId,
+                         "(No saved kits yet - use Save Kit in Pad Deck / Chop Editor)",
+                         false,
+                         false);
+    }
+    else
+    {
+        const juce::File activeKitFile = activeKitPath.isNotEmpty()
+            ? juce::File(activeKitPath)
+            : juce::File();
+        for (int i = 0; i < (int)savedUserKits.size(); ++i)
+        {
+            const auto& kitFile = savedUserKits[(size_t)i];
+            const juce::String kitName = kitFile.getFileNameWithoutExtension().trim();
+            const bool isTicked = (activeKitPath.isNotEmpty()
+                                   && (kitFile.getFullPathName().equalsIgnoreCase(activeKitPath)
+                                       || (activeKitFile != juce::File() && kitFile == activeKitFile)));
+            kitsMenu.addItem(kSavedUserKitBaseId + i,
+                             kitName.isNotEmpty() ? kitName : kitFile.getFileName(),
+                             true,
+                             isTicked);
+        }
+    }
+    targetMenu.addSubMenu("Saved Sample Kits (" + juce::String((int)savedUserKits.size()) + ")",
+                          kitsMenu,
+                          true);
+}
 
 bool isVst3InstrumentId(const juce::String& instrumentId)
 {
@@ -637,23 +682,60 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     };
     addAndMakeVisible(expandButton);
     
-    // Arm button (explicitly shown ONLY on Audio Tracks)
+    // Arm button (visible on ALL tracks: Audio + MIDI/Sample Pad)
     armButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     armButton.setColour(juce::TextButton::buttonOnColourId, AppColours::error);
     armButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
     armButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
     armButton.setClickingTogglesState(true);
-    armButton.setTooltip("Record Arm Audio Track [R]");
+    armButton.setTooltip("Record Arm MIDI / Sample Pad Track [R]");
     armButton.setWantsKeyboardFocus(false);
     armButton.onClick = [this]() {
-        armed = armButton.getToggleState();
-        if (boundTrackNode.isValid())
-            boundTrackNode.setProperty(Project::IDs::armed, armed, nullptr);
-        listeners.call(&Listener::trackArmToggled, this, armed);
+        if (trackType == TrackType::Audio)
+        {
+            armed = armButton.getToggleState();
+            if (boundTrackNode.isValid())
+                boundTrackNode.setProperty(Project::IDs::armed, armed, nullptr);
+            listeners.call(&Listener::trackArmToggled, this, armed);
+        }
+        else
+        {
+            const bool nextState = armButton.getToggleState();
+            midiRecordArmed = nextState;
+            if (nextState && midiOverdubArmed)
+            {
+                midiOverdubArmed = false;
+                overdubButton.setToggleState(false, juce::dontSendNotification);
+            }
+            listeners.call(&Listener::trackArmToggled, this, nextState);
+        }
         repaint();
     };
-    armButton.setVisible(false);
-    addChildComponent(armButton);
+    addAndMakeVisible(armButton);
+
+    // Overdub button (visible ONLY on MIDI / Sample Pad tracks)
+    overdubButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    overdubButton.setColour(juce::TextButton::buttonOnColourId, AppColours::mpcAmber);
+    overdubButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    overdubButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+    overdubButton.getProperties().set("fontSize", 9.5f);
+    overdubButton.setClickingTogglesState(true);
+    overdubButton.setTooltip("Overdub Arm MIDI / Sample Pad Track [OVR]");
+    overdubButton.setWantsKeyboardFocus(false);
+    overdubButton.onClick = [this]() {
+        if (trackType == TrackType::Audio)
+            return;
+        const bool nextOverdub = overdubButton.getToggleState();
+        midiOverdubArmed = nextOverdub;
+        if (nextOverdub && midiRecordArmed)
+        {
+            midiRecordArmed = false;
+            armButton.setToggleState(false, juce::dontSendNotification);
+        }
+        listeners.call(&Listener::trackOverdubToggled, this, nextOverdub);
+        repaint();
+    };
+    addAndMakeVisible(overdubButton);
 
     // Input Monitor cycling pill button (Off -> Auto -> In -> Off, shown ONLY on Audio Tracks)
     monitorButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
@@ -781,8 +863,15 @@ void TrackHeaderComponent::updateControlsForTrackType()
     inputCombo.setVisible(isAudio);
     fxButton.setVisible(isAudio);
     importAudioButton.setVisible(isAudio);
-    armButton.setVisible(isAudio);
+    armButton.setVisible(true);
+    overdubButton.setVisible(!isAudio);
     monitorButton.setVisible(isAudio);
+
+    armButton.setTooltip(isAudio
+        ? "Record Arm Audio Track [R]"
+        : "Record Arm MIDI / Sample Pad Track [R]");
+    armButton.setToggleState(isAudio ? armed : midiRecordArmed, juce::dontSendNotification);
+    overdubButton.setToggleState(isAudio ? false : midiOverdubArmed, juce::dontSendNotification);
 
     expandButton.setTooltip(isAudio
         ? "Expand / collapse tall Audio Waveform & Input Trim / HPF / Phase controls"
@@ -1104,7 +1193,20 @@ void TrackHeaderComponent::setExpanded(bool isExpanded)
 void TrackHeaderComponent::setArmed(bool isArmed)
 {
     armed = isArmed;
-    armButton.setToggleState(isArmed, juce::dontSendNotification);
+    if (trackType == TrackType::Audio)
+        armButton.setToggleState(isArmed, juce::dontSendNotification);
+    repaint();
+}
+
+void TrackHeaderComponent::setMidiRecordOverdubState(bool recArmed, bool overdubArmed)
+{
+    midiRecordArmed = recArmed;
+    midiOverdubArmed = overdubArmed && !recArmed;
+    if (trackType != TrackType::Audio)
+    {
+        armButton.setToggleState(midiRecordArmed, juce::dontSendNotification);
+        overdubButton.setToggleState(midiOverdubArmed, juce::dontSendNotification);
+    }
     repaint();
 }
 
@@ -1322,8 +1424,8 @@ void TrackHeaderComponent::resized()
     const bool isAudio = (trackType == TrackType::Audio);
 
     // Row 1 (24 px):
-    //   MIDI : [>] [Track Name] [M] [S]
-    //   Audio: [>] [Track Name] [R] [I] [M] [S]
+    //   MIDI : [>] [Track Name] [R] [OVR] [M] [S]
+    //   Audio: [>] [Track Name] [R] [I]   [M] [S]
     auto row1 = headerArea.removeFromTop(24);
     expandButton.setBounds(row1.removeFromLeft(20).withSizeKeepingCentre(19, 20));
     row1.removeFromLeft(2);
@@ -1335,12 +1437,16 @@ void TrackHeaderComponent::resized()
         row1.removeFromRight(2);
         monitorButton.setBounds(row1.removeFromRight(28).withSizeKeepingCentre(27, 20));
         row1.removeFromRight(2);
-        armButton.setBounds(row1.removeFromRight(20).withSizeKeepingCentre(19, 20));
+        armButton.setBounds(row1.removeFromRight(20).withSizeKeepingCentre(20, 20));
+        overdubButton.setBounds(0, 0, 0, 0);
     }
     else
     {
-        armButton.setBounds(0, 0, 0, 0);
         monitorButton.setBounds(0, 0, 0, 0);
+        row1.removeFromRight(2);
+        overdubButton.setBounds(row1.removeFromRight(28).withSizeKeepingCentre(28, 20));
+        row1.removeFromRight(2);
+        armButton.setBounds(row1.removeFromRight(20).withSizeKeepingCentre(20, 20));
     }
     row1.removeFromRight(3);
     nameLabel.setBounds(row1);
@@ -1645,13 +1751,19 @@ void TrackHeaderComponent::updateFromBoundNode()
         else
             instId = "default_sine";
     }
+    const auto boundKitName = boundTrackNode.getProperty(Project::IDs::mpcKitName).toString().trim();
+    const auto boundKitPath = boundTrackNode.getProperty(Project::IDs::mpcKitPath).toString().trim();
+    const bool mpcKitChanged = (cachedMpcKitName != boundKitName || cachedMpcKitPath != boundKitPath);
+    cachedMpcKitName = boundKitName;
+    cachedMpcKitPath = boundKitPath;
+
     const bool instrumentChanged = (selectedInstrumentId != instId);
     selectedInstrumentId = instId;
     updatePluginEditorButtonVisibility();
     updateSynthInspectorButtonVisibility();
-    if (instrumentChanged || instrumentCombo.getSelectedId() == 0 || isGeneratedMidiInstrumentId(selectedInstrumentId))
+    if (instrumentChanged || mpcKitChanged || instrumentCombo.getSelectedId() == 0 || isGeneratedMidiInstrumentId(selectedInstrumentId))
     {
-        rebuildInstrumentCombo();
+        rebuildInstrumentCombo(false);
     }
     
     repaint();
@@ -1793,10 +1905,56 @@ void TrackHeaderComponent::setInstalledVst3Plugins(const std::vector<std::pair<j
     rebuildInstrumentCombo(false);
 }
 
+void TrackHeaderComponent::setSavedUserKitsDirectoryOverrideForTest(const juce::File& dir)
+{
+    savedUserKitsDirOverrideStorage() = dir;
+}
+
+void TrackHeaderComponent::refreshSavedUserKits()
+{
+    const auto& overrideDir = savedUserKitsDirOverrideStorage();
+    savedUserKits = mmg::MpcPadSampler::scanSavedUserKits(overrideDir);
+}
+
+bool TrackHeaderComponent::selectSavedUserKitForTest(const juce::String& kitNameOrPath)
+{
+    rebuildInstrumentCombo(true);
+    const juce::String target = kitNameOrPath.trim();
+    if (target.isEmpty())
+        return false;
+
+    for (int i = 0; i < (int)savedUserKits.size(); ++i)
+    {
+        const auto& kitFile = savedUserKits[(size_t)i];
+        if (kitFile.getFileNameWithoutExtension().equalsIgnoreCase(target)
+            || kitFile.getFileName().equalsIgnoreCase(target)
+            || kitFile.getFullPathName().equalsIgnoreCase(target))
+        {
+            instrumentCombo.setSelectedId(kSavedUserKitBaseId + i, juce::sendNotificationSync);
+            return true;
+        }
+    }
+    return false;
+}
+
+juce::StringArray TrackHeaderComponent::getSavedUserKitNamesForTest()
+{
+    rebuildInstrumentCombo(true);
+    juce::StringArray names;
+    for (const auto& kitFile : savedUserKits)
+        names.add(kitFile.getFileNameWithoutExtension());
+    return names;
+}
+
+juce::PopupMenu* TrackHeaderComponent::getInstrumentRootMenuForTest()
+{
+    rebuildInstrumentCombo(true);
+    return instrumentCombo.getRootMenu();
+}
+
 void TrackHeaderComponent::ensureCatalogPopupPopulated()
 {
-    if (!catalogPopupPopulated)
-        rebuildInstrumentCombo(true);
+    rebuildInstrumentCombo(true);
 }
 
 void TrackHeaderComponent::rebuildInstrumentCombo(bool includeCatalogSubmenus)
@@ -1836,7 +1994,19 @@ void TrackHeaderComponent::rebuildInstrumentCombo(bool includeCatalogSubmenus)
                 compactComboInstrumentIndexById[kCurrentInstrumentComboId] = currentIndex;
         }
 
-        rootMenu->addItem(kMpcSampleTrackComboId, "Sample Pad Track", true, isMpcSample);
+        rootMenu->addItem(kMpcSampleTrackComboId,
+                          isMpcSample ? currentInstrumentDisplayName() : juce::String("Sample Pad Track"),
+                          true,
+                          isMpcSample);
+
+        if (includeCatalogSubmenus)
+        {
+            refreshSavedUserKits();
+            const juce::String activeKitPath = boundTrackNode.isValid()
+                ? boundTrackNode.getProperty(Project::IDs::mpcKitPath).toString().trim()
+                : juce::String();
+            appendSavedUserKitsSubmenu(*rootMenu, savedUserKits, isMpcSample ? activeKitPath : juce::String());
+        }
 
         const auto defaultIndex = findInstrumentItemIndex("default_sine");
         if (defaultIndex >= 0)
@@ -2000,6 +2170,18 @@ void TrackHeaderComponent::onInstrumentSelected()
         }
     }
 
+    if (selectedId >= kSavedUserKitBaseId
+        && selectedId < kSavedUserKitBaseId + (int)savedUserKits.size())
+    {
+        const auto& chosenFile = savedUserKits[(size_t)(selectedId - kSavedUserKitBaseId)];
+        const juce::String chosenPath = chosenFile.getFullPathName();
+        selectedInstrumentId = "mpc_pads";
+        rebuildInstrumentCombo(false);
+        setSelectedInstrument(selectedInstrumentId);
+        listeners.call(&Listener::trackInstrumentChanged, this, "mpc_kit:" + chosenPath);
+        return;
+    }
+
     if (selectedId >= kInstalledVst3BaseId
         && selectedId < kInstalledVst3BaseId + (int)installedVst3Plugins.size())
     {
@@ -2028,9 +2210,9 @@ void TrackHeaderComponent::setSelectedInstrument(const juce::String& instrumentI
 
     if (instrumentId == "mpc_pads")
     {
-        if (instrumentCombo.indexOfItemId(kMpcSampleTrackComboId) < 0 && changed)
+        if (changed)
         {
-            rebuildInstrumentCombo();
+            rebuildInstrumentCombo(false);
             return;
         }
         instrumentCombo.setSelectedId(kMpcSampleTrackComboId, juce::dontSendNotification);
@@ -2310,7 +2492,14 @@ int TrackHeaderComponent::findInstrumentItemIndex(const juce::String& instrument
 juce::String TrackHeaderComponent::currentInstrumentDisplayName() const
 {
     if (selectedInstrumentId == "mpc_pads")
+    {
+        const auto kitName = boundTrackNode.isValid()
+            ? boundTrackNode.getProperty(Project::IDs::mpcKitName).toString().trim()
+            : juce::String();
+        if (kitName.isNotEmpty())
+            return "Sample Kit: " + kitName;
         return "Sample Pad Track";
+    }
 
     if (isGeneratedMidiInstrumentId(selectedInstrumentId))
     {
@@ -2888,6 +3077,21 @@ void TrackListComponent::refreshTrackTakeBadges()
     }
 }
 
+void TrackListComponent::setMidiTrackRecordOverdubState(int activeProjectTrackIndex, bool recArmed, bool overdubArmed)
+{
+    for (int i = 0; i < trackHeaders.size(); ++i)
+    {
+        auto* header = trackHeaders[i];
+        if (header == nullptr || header->getTrackType() == TrackType::Audio)
+            continue;
+
+        if (i == activeProjectTrackIndex)
+            header->setMidiRecordOverdubState(recArmed, overdubArmed);
+        else
+            header->setMidiRecordOverdubState(false, false);
+    }
+}
+
 //==============================================================================
 void TrackListComponent::addListener(Listener* listener)
 {
@@ -2936,6 +3140,14 @@ void TrackListComponent::trackArmToggled(TrackHeaderComponent* track, bool armed
         return;
     DBG("Track " + juce::String(track->getTrackIndex() + 1) + " arm: " + (armed ? "ON" : "OFF"));
     listeners.call(&Listener::trackArmChanged, track->getTrackIndex(), armed);
+}
+
+void TrackListComponent::trackOverdubToggled(TrackHeaderComponent* track, bool overdub)
+{
+    if (track == nullptr)
+        return;
+    DBG("Track " + juce::String(track->getTrackIndex() + 1) + " overdub: " + (overdub ? "ON" : "OFF"));
+    listeners.call(&Listener::trackOverdubChanged, track->getTrackIndex(), overdub);
 }
 
 void TrackListComponent::trackMuteToggled(TrackHeaderComponent* track, bool muted)

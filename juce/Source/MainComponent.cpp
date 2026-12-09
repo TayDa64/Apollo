@@ -2708,6 +2708,10 @@ void MainComponent::transportStopRequested()
         hasAuditionBackupMidi = false;
         clearTakeLanePlayingBadges();
     }
+
+    midiRecordStartedFromStopped = false;
+    if (transportBar)
+        transportBar->refreshTransportButtonStates();
 }
 
 void MainComponent::transportRecordRequested()
@@ -2756,18 +2760,63 @@ void MainComponent::toggleGlobalAudioRecord()
         return;
     }
 
-    // 3. Ensure at least one Audio Track is armed; if none armed, auto-arm currently selected Audio Track
+    // 3. Ensure at least one Audio Track is armed; if none armed, route MIDI/Sample Pad Rec or auto-arm Audio Track
     auto& ps = appState.getProjectState();
     if (!ate.hasAnyArmedTrack())
     {
         const int selIdx = visualizationPanel ? visualizationPanel->getSelectedTrackIndex() : -1;
+        const bool midiRecArmed = (visualizationPanel != nullptr && visualizationPanel->isMidiRecordOrOverdubArmed())
+                                  || audioEngine.isRecordingArmed();
+        const bool selectedIsMidi = (selIdx >= 0 && !ps.isTrackAudio(selIdx));
+
+        if (midiRecArmed || selectedIsMidi)
+        {
+            if (audioEngine.isRecordingArmed() && audioEngine.isPlaying())
+            {
+                if (visualizationPanel)
+                    visualizationPanel->setMidiRecordOverdubState(false, false);
+                else
+                    audioEngine.setRecordingArmed(false);
+
+                const bool shouldStop = midiRecordStartedFromStopped;
+                midiRecordStartedFromStopped = false;
+                if (shouldStop)
+                    audioEngine.stop();
+                currentStatus = shouldStop ? "MIDI/Pad Recording stopped" : "MIDI/Pad Recording punched out";
+            }
+            else
+            {
+                if (visualizationPanel)
+                {
+                    const bool keepOvr = visualizationPanel->getMpcPadDeck() != nullptr
+                                         && visualizationPanel->getMpcPadDeck()->isOverdubEnabled();
+                    visualizationPanel->setMidiRecordOverdubState(!keepOvr, keepOvr);
+                }
+                else
+                {
+                    audioEngine.setRecordingArmed(true);
+                }
+                midiRecordStartedFromStopped = !audioEngine.isPlaying();
+                if (!audioEngine.isPlaying())
+                    audioEngine.play();
+                currentStatus = "Recording MIDI / Pads...";
+            }
+            if (transportBar)
+            {
+                transportBar->refreshTransportButtonStates();
+                transportBar->showTransientStatus(currentStatus, AppColours::error);
+            }
+            repaint();
+            return;
+        }
+
         if (selIdx >= 0 && ps.isTrackAudio(selIdx))
         {
             ps.setAudioTrackParam(selIdx, Project::IDs::armed, true);
         }
         else
         {
-            const juce::String msg = "Arm an Audio Track [R] (or open 16-Pad Deck Rec) to record";
+            const juce::String msg = "Arm an Audio or MIDI/Sample Track [R] to record";
             currentStatus = msg;
             if (transportBar)
                 transportBar->showTransientStatus(msg, AppColours::warning);

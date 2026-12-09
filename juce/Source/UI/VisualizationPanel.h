@@ -77,6 +77,14 @@ public:
     /** Direct access to the MPC 16-Pad Deck (Slice 17B integration & headless verification). */
     MpcPadDeckComponent* getMpcPadDeck() { return mpcPadDeck.get(); }
     const MpcPadDeckComponent* getMpcPadDeck() const { return mpcPadDeck.get(); }
+
+    /** Direct access to ArrangementView (Slice 18B headless verification). */
+    UI::ArrangementView* getArrangementView() { return arrangementView.get(); }
+    const UI::ArrangementView* getArrangementView() const { return arrangementView.get(); }
+
+    /** Slice 18B: Bidirectional MIDI/Sample Pad Record & Overdub arming state for Transport Rec routing. */
+    bool isMidiRecordOrOverdubArmed() const noexcept;
+    void setMidiRecordOverdubState(bool rec, bool ovr);
     
     /** Switch to a specific tab (0=Piano Roll, 1=Waveform, 2=Spectrum, 3=Files) */
     void showTab(int index);
@@ -285,12 +293,15 @@ public:
 
     /** Access the lazy Studio Browser component for pop-out floating window docking & info updates. */
     StudioBrowserComponent* getStudioBrowserComponent() { return studioBrowser.get(); }
+    StudioBrowserComponent* getStudioBrowser() { return studioBrowser.get(); }
+    const StudioBrowserComponent* getStudioBrowser() const { return studioBrowser.get(); }
     void setBrowserPoppedOut(bool poppedOut);
     bool isBrowserPoppedOut() const { return browserPoppedOut; }
     void showBrowserTab() { showTab(5); }
     int getCurrentTab() const noexcept { return currentTab; }
 
-    /** Open the MPC Live Sampler YouTube/URL tab and prefill it with the given browser URL. */
+    /** Open the MPC Live Sampler YouTube/URL tab and prefill it with the given browser URL or selection. */
+    bool sendSelectionToSampler(const StudioBrowserComponent::SamplerCaptureSelection& sel);
     bool sendUrlToSampler(const juce::String& url);
     
     //==============================================================================
@@ -367,6 +378,8 @@ private:
     double mpcPadRequestStepRecordAnchorBeat() override;
     double mpcPadRequestGridStepBeats() override;
     void mpcChopsAppliedToTrack(const juce::String& sampleName, bool createNewSampleTrack) override;
+    int mpcPrepareTrackForChopApply(const juce::String& sampleName, bool createNewSampleTrack) override;
+    void mpcPadRecordOverdubStateChanged(int projectTrackIndex, bool rec, bool ovr) override;
     void mpcPadNotesBatchRecorded(const std::vector<mmg::MpcRecordedNoteEvent>& events,
                                   bool startNewTransaction) override;
     void mpcQuantizeTrackRequested(mmg::MpcNoteRepeatDivision division, double swingPercent) override;
@@ -380,6 +393,8 @@ private:
     void arrangementTrackLoadSF2Requested(int trackIndex) override;
     void arrangementTrackLoadSFZRequested(int trackIndex) override;
     void arrangementTrackOpenFxChainRequested(int trackIndex) override;
+    void arrangementMidiTrackRecordArmChanged(int trackIndex, bool armed) override;
+    void arrangementTrackOverdubChanged(int trackIndex, bool overdub) override;
     void arrangementStatusMessage(const juce::String& message, bool isError) override;
     
     // AudioEngine::Listener (Akai MPC hardware workspace controls & transport audition sync)
@@ -550,7 +565,9 @@ private:
 
     bool isUpdatingMpcPads = false;
     bool pendingMpcPadsUndoSync = false;
+    bool isSyncingMidiRecordState = false;
     std::shared_ptr<const mmg::MpcPadSampleData> cachedStemChopPreviewSample;
+    void syncMidiRecordPillToFocusedTrack(int projectTrackIndex);
     std::vector<mmg::MpcChopSlice> cachedStemChopPreviewSlices;
 
     bool resolveStemChopSource(int trackIdx, int clipOrdinal, ResolvedStemChopSource& outSource) const;

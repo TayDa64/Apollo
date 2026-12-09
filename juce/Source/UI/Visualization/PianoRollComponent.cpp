@@ -73,6 +73,41 @@ PianoRollComponent::PianoRollComponent(mmg::AudioEngine& engine)
     };
     addAndMakeVisible(padDeckToggleButton);
 
+    vZoomOutButton.setTooltip("Decrease key row height (Shift+Wheel down)");
+    vZoomOutButton.onClick = [this] { setVerticalZoom(vZoom / 1.25f); };
+    addAndMakeVisible(vZoomOutButton);
+
+    vZoomInButton.setTooltip("Enlarge key row height for 2-line labels (Shift+Wheel up)");
+    vZoomInButton.onClick = [this] { setVerticalZoom(vZoom * 1.25f); };
+    addAndMakeVisible(vZoomInButton);
+
+    zoomOutButton.setTooltip("Zoom out horizontally (Ctrl+Wheel down)");
+    zoomOutButton.onClick = [this] { setHorizontalZoom(hZoom / 1.25f); };
+    addAndMakeVisible(zoomOutButton);
+
+    zoomFitButton.setTooltip("Fit song/note content horizontally and center vertically");
+    zoomFitButton.onClick = [this] { zoomToFit(); };
+    addAndMakeVisible(zoomFitButton);
+
+    zoomInButton.setTooltip("Zoom in horizontally (Ctrl+Wheel up)");
+    zoomInButton.onClick = [this] { setHorizontalZoom(hZoom * 1.25f); };
+    addAndMakeVisible(zoomInButton);
+
+    followPlayheadButton.setClickingTogglesState(true);
+    followPlayheadButton.setToggleState(followPlayhead, juce::dontSendNotification);
+    followPlayheadButton.setTooltip("Auto-scroll to follow the playhead during playback (manual pan pauses Follow)");
+    followPlayheadButton.onClick = [this] {
+        setFollowPlayheadEnabled(followPlayheadButton.getToggleState());
+    };
+    addAndMakeVisible(followPlayheadButton);
+
+    hScrollBar.setAutoHide(false);
+    vScrollBar.setAutoHide(false);
+    hScrollBar.addListener(this);
+    vScrollBar.addListener(this);
+    addAndMakeVisible(hScrollBar);
+    addAndMakeVisible(vScrollBar);
+
     updateToolbarButtonStyles();
     
     DBG("PianoRollComponent created");
@@ -80,11 +115,27 @@ PianoRollComponent::PianoRollComponent(mmg::AudioEngine& engine)
 
 PianoRollComponent::~PianoRollComponent()
 {
+    if (activePianoKeyNote >= 0 && activePianoKeyAudioTrack >= 0)
+        audioEngine.stopLiveKeyNote(activePianoKeyAudioTrack, activePianoKeyNote);
+    activePianoKeyHold.active = false;
+    activePianoKeyNote = -1;
+    activePianoKeyAudioTrack = -1;
+    isPressingPianoKey = false;
+
+    hScrollBar.removeListener(this);
+    vScrollBar.removeListener(this);
+
     if (projectState)
         projectState->removeStateListener(this);
         
     audioEngine.removeListener(this);
     stopTimer();
+}
+
+void PianoRollComponent::visibilityChanged()
+{
+    if (!isVisible() && isPressingPianoKey)
+        finishPianoKeyPress(true);
 }
 
 //==============================================================================
@@ -199,6 +250,7 @@ void PianoRollComponent::syncNotesFromState()
         needsStandaloneVerticalCenter = false;
     }
     
+    updateScrollBars();
     repaint();
 }
 
@@ -339,37 +391,229 @@ void PianoRollComponent::clearLoopRegion()
 void PianoRollComponent::setHorizontalZoom(float zoom)
 {
     hZoom = juce::jlimit(0.1f, 10.0f, zoom);
+    updateScrollBars();
     repaint();
 }
 
 void PianoRollComponent::setScrollX(double scrollSeconds)
 {
     scrollX = juce::jmax(0.0, scrollSeconds);
+    updateScrollBars();
     repaint();
+}
+
+void PianoRollComponent::setFollowPlayheadEnabled(bool enabled)
+{
+    const bool changed = (followPlayhead != enabled);
+    followPlayhead = enabled;
+    followPlayheadButton.setToggleState(followPlayhead, juce::dontSendNotification);
+    updateToolbarButtonStyles();
+    if (changed && followPlayhead)
+    {
+        ensurePlayheadVisible(false);
+        updateScrollBars();
+    }
+    repaint();
+}
+
+void PianoRollComponent::triggerFitButtonForTest()
+{
+    zoomToFit();
+}
+
+juce::Rectangle<int> PianoRollComponent::getGridArea() const noexcept
+{
+    return getLocalBounds()
+        .withTrimmedLeft(getEffectiveKeyWidth())
+        .withTrimmedTop(getEffectiveTopOffset())
+        .withTrimmedRight(getEffectiveVScrollBarWidth())
+        .withTrimmedBottom(getEffectiveHScrollBarHeight());
+}
+
+juce::Rectangle<int> PianoRollComponent::getTimeRulerBoundsForTest() const noexcept
+{
+    const int rulerH = getEffectiveRulerHeight();
+    if (rulerH <= 0)
+        return {};
+    const int rightLimit = juce::jmax(0, getWidth() - getEffectiveVScrollBarWidth());
+    return { 0, getEffectiveToolbarHeight(), rightLimit, rulerH };
+}
+
+juce::Rectangle<int> PianoRollComponent::getRulerGridBadgeBounds() const noexcept
+{
+    const int toolbarH = getEffectiveToolbarHeight();
+    const int rulerH = getEffectiveRulerHeight();
+    if (rulerH <= 0)
+        return {};
+
+    const int rightLimit = juce::jmax(0, getWidth() - getEffectiveVScrollBarWidth());
+    const int gridDiv = getGridDivisionsPerBeat();
+    const int denom = 4 * juce::jmax(1, gridDiv);
+    const juce::String gridLabel = "Grid: 1/" + juce::String(denom);
+    const juce::Font badgeFont(juce::FontOptions(11.0f));
+    const int textW = static_cast<int>(std::ceil(juce::GlyphArrangement::getStringWidth(badgeFont, gridLabel)));
+    const int pillW = juce::jmax(58, textW + 14);
+    const int pillH = juce::jmax(14, rulerH - 6);
+    const int pillX = juce::jmax(getEffectiveKeyWidth() + 4, rightLimit - pillW - 4);
+    const int pillY = toolbarH + (rulerH - pillH) / 2;
+    const int clampedW = juce::jmax(0, juce::jmin(pillW, rightLimit - pillX - 2));
+    return { pillX, pillY, clampedW, pillH };
+}
+
+int PianoRollComponent::computeBarLabelStep(float pixelsPerBar, float minSpacingPx) noexcept
+{
+    const float safeMinSpacing = juce::jmax(1.0f, minSpacingPx);
+    const float safePpb = juce::jmax(0.01f, pixelsPerBar);
+    static constexpr int kSteps[] = { 1, 2, 4, 8, 16, 32 };
+    for (int stride : kSteps)
+    {
+        if (static_cast<float>(stride) * safePpb >= safeMinSpacing)
+            return stride;
+    }
+    return 32;
+}
+
+double PianoRollComponent::getVisibleDurationSeconds() const
+{
+    const int gridW = juce::jmax(1, getGridArea().getWidth());
+    return static_cast<double>(gridW) / (100.0 * static_cast<double>(juce::jmax(0.1f, hZoom)));
+}
+
+double PianoRollComponent::computeActualContentEndSeconds() const
+{
+    double maxSoloNoteEnd = 0.0;
+    double maxAnyNoteEnd = 0.0;
+    for (const auto& note : notes)
+    {
+        maxAnyNoteEnd = juce::jmax(maxAnyNoteEnd, note.endTime);
+        if (soloedTrack >= 0 && note.trackIndex == soloedTrack)
+            maxSoloNoteEnd = juce::jmax(maxSoloNoteEnd, note.endTime);
+    }
+
+    double contentEnd = (soloedTrack >= 0 && maxSoloNoteEnd > 0.0) ? maxSoloNoteEnd : maxAnyNoteEnd;
+    if (contentEnd <= 0.0)
+    {
+        const double engineDur = audioEngine.getTotalDuration();
+        if (engineDur > 0.0)
+            contentEnd = engineDur;
+    }
+    if (hasLoopRegion())
+        contentEnd = juce::jmax(contentEnd, loopRegionEnd);
+    return contentEnd;
+}
+
+double PianoRollComponent::computeScrollableDurationSeconds() const
+{
+    const double secondsPerBar = juce::jmax(0.5, getSecondsPerBeat() * 4.0);
+    const double contentEnd = computeActualContentEndSeconds();
+    const double engineDur = audioEngine.getTotalDuration();
+    const double visibleSec = getVisibleDurationSeconds();
+
+    double dur = juce::jmax(16.0 * secondsPerBar, contentEnd + 8.0 * secondsPerBar);
+    if (engineDur > 0.0)
+        dur = juce::jmax(dur, engineDur + 8.0 * secondsPerBar);
+    dur = juce::jmax(dur, scrollX + visibleSec + 4.0 * secondsPerBar);
+    dur = juce::jmax(dur, playheadPosition + 4.0 * secondsPerBar);
+    return dur;
+}
+
+double PianoRollComponent::getMaxScrollXSeconds() const
+{
+    const double totalRange = computeScrollableDurationSeconds();
+    const double visibleSec = getVisibleDurationSeconds();
+    return juce::jmax(0.0, totalRange - visibleSec);
+}
+
+void PianoRollComponent::updateScrollBars()
+{
+    if (isSyncingScrollBars || !shouldShowScrollBars())
+        return;
+
+    juce::ScopedValueSetter<bool> guard(isSyncingScrollBars, true);
+
+    const double totalRange = computeScrollableDurationSeconds();
+    const double visibleSec = juce::jmin(totalRange, getVisibleDurationSeconds());
+    scrollX = juce::jlimit(0.0, juce::jmax(0.0, totalRange - visibleSec), scrollX);
+    hScrollBar.setRangeLimits(0.0, totalRange, juce::dontSendNotification);
+    hScrollBar.setCurrentRange(scrollX, visibleSec, juce::dontSendNotification);
+
+    const int effMin = getEffectiveMinNote();
+    const int effMax = getEffectiveMaxNote();
+    const double totalNotes = static_cast<double>(juce::jmax(1, effMax - effMin + 1));
+    const float noteH = juce::jmax(1.0f, static_cast<float>(whiteKeyHeight) * vZoom);
+    const double visibleNotes = juce::jmin(
+        totalNotes,
+        static_cast<double>(juce::jmax(1, getGridArea().getHeight())) / static_cast<double>(noteH));
+    const double topNote = static_cast<double>(scrollY) + visibleNotes * 0.5;
+    const double maxScrollPos = juce::jmax(0.0, totalNotes - visibleNotes);
+    const double vPos = juce::jlimit(0.0, maxScrollPos, static_cast<double>(effMax) + 0.5 - topNote);
+    vScrollBar.setRangeLimits(0.0, totalNotes, juce::dontSendNotification);
+    vScrollBar.setCurrentRange(vPos, visibleNotes, juce::dontSendNotification);
+}
+
+void PianoRollComponent::scrollBarMoved(juce::ScrollBar* scrollBarThatHasMoved, double newRangeStart)
+{
+    if (isSyncingScrollBars)
+        return;
+
+    if (scrollBarThatHasMoved == &hScrollBar)
+    {
+        const double nextX = juce::jmax(0.0, newRangeStart);
+        if (std::abs(nextX - scrollX) > 1.0e-5)
+        {
+            scrollX = nextX;
+            if (audioEngine.isPlaying() && followPlayhead)
+                setFollowPlayheadEnabled(false);
+            repaint();
+        }
+    }
+    else if (scrollBarThatHasMoved == &vScrollBar)
+    {
+        const int effMax = getEffectiveMaxNote();
+        const float noteH = juce::jmax(1.0f, static_cast<float>(whiteKeyHeight) * vZoom);
+        const double visibleNotes = static_cast<double>(juce::jmax(1, getGridArea().getHeight())) / static_cast<double>(noteH);
+        const double topNote = static_cast<double>(effMax) + 0.5 - newRangeStart;
+        const int targetCenter = static_cast<int>(std::round(topNote - visibleNotes * 0.5));
+        const int clamped = clampScrollY(targetCenter);
+        if (clamped != scrollY)
+        {
+            scrollY = clamped;
+            repaint();
+        }
+    }
 }
 
 void PianoRollComponent::setMinimumDuration(double seconds)
 {
     minimumDuration = seconds;
     totalDuration = juce::jmax(totalDuration, minimumDuration);
+    updateScrollBars();
     repaint();
 }
 
 void PianoRollComponent::setVerticalZoom(float zoom)
 {
+    const int prevKeyW = getEffectiveKeyWidth();
     vZoom = juce::jlimit(0.5f, 4.0f, zoom);
+    scrollY = clampScrollY(scrollY);
+    if (!embeddedMode && getEffectiveKeyWidth() != prevKeyW)
+        resized();
+    updateScrollBars();
     repaint();
 }
 
 void PianoRollComponent::zoomToFit()
 {
-    if (notes.isEmpty() || totalDuration <= 0)
-        return;
-    
-    float availableWidth = (float)(getWidth() - getEffectiveKeyWidth());
-    if (availableWidth > 0)
+    const double secondsPerBar = juce::jmax(0.5, getSecondsPerBeat() * 4.0);
+    const double contentEnd = computeActualContentEndSeconds();
+    const double targetDuration = (contentEnd > 0.0)
+        ? juce::jmax(4.0 * secondsPerBar, contentEnd + secondsPerBar)
+        : (8.0 * secondsPerBar);
+
+    const float availableWidth = static_cast<float>(getGridArea().getWidth());
+    if (availableWidth > 20.0f && targetDuration > 0.0)
     {
-        float targetPixelsPerSecond = availableWidth / (float)totalDuration;
+        const float targetPixelsPerSecond = availableWidth / static_cast<float>(targetDuration);
         hZoom = juce::jlimit(0.1f, 10.0f, targetPixelsPerSecond / 100.0f);
     }
     
@@ -386,14 +630,20 @@ void PianoRollComponent::zoomToFit()
     
     if (minNoteFound <= maxNoteFound)
     {
-        scrollY = (minNoteFound + maxNoteFound) / 2;
+        scrollY = clampScrollY((minNoteFound + maxNoteFound) / 2);
         
         // In embedded mode, tighten vertical zoom & playable range to this track's notes
         if (embeddedMode)
             fitVerticalToNotes();
     }
+    else if (mpcPadMode)
+    {
+        scrollY = clampScrollY(43);
+    }
     
     scrollX = 0.0;
+    updateScrollBars();
+    repaint();
 }
 
 void PianoRollComponent::setPlayableRange(int minPlayableNote, int maxPlayableNote)
@@ -410,7 +660,7 @@ int PianoRollComponent::clampScrollY(int targetScrollY) const
 {
     const int effMin = getEffectiveMinNote();
     const int effMax = getEffectiveMaxNote();
-    const int viewportHeight = juce::jmax(0, getHeight() - getEffectiveTopOffset());
+    const int viewportHeight = juce::jmax(0, getGridArea().getHeight());
     if (viewportHeight <= 0)
         return juce::jlimit(effMin, effMax, targetScrollY);
 
@@ -510,6 +760,9 @@ bool PianoRollComponent::isTrackVisible(int trackIndex) const
 void PianoRollComponent::soloTrack(int trackIndex)
 {
     const bool changed = (soloedTrack != trackIndex);
+    if (changed && isPressingPianoKey)
+        finishPianoKeyPress(true);
+
     soloedTrack = trackIndex;
     if (soloedTrack >= 0)
         lastAuditionTrackIndex = soloedTrack;
@@ -537,6 +790,7 @@ void PianoRollComponent::soloTrack(int trackIndex)
     {
         if (changed && !embeddedMode && soloedTrack >= 0)
             centerVerticalOnTrackNotes(soloedTrack);
+        updateScrollBars();
         repaint();
     }
 }
@@ -609,7 +863,8 @@ void PianoRollComponent::commitHeldRecordedNote(int noteNumber,
                                                 int velocity,
                                                 double startBeats,
                                                 double lengthBeats,
-                                                bool advancePlayheadWhenStopped)
+                                                bool advancePlayheadWhenStopped,
+                                                const juce::String& transactionName)
 {
     if (projectState == nullptr)
         return;
@@ -622,7 +877,7 @@ void PianoRollComponent::commitHeldRecordedNote(int noteNumber,
     const double exactStartBeats = juce::jmax(0.0, startBeats);
     const double exactLenBeats = juce::jmax(1.0 / 32.0, lengthBeats);
 
-    projectState->getUndoManager().beginNewTransaction("MPC Pad Note");
+    projectState->getUndoManager().beginNewTransaction(transactionName.isNotEmpty() ? transactionName : "MPC Pad Note");
     projectState->addNote(juce::jlimit(0, 127, noteNumber),
                           exactStartBeats,
                           exactLenBeats,
@@ -637,16 +892,18 @@ void PianoRollComponent::commitHeldRecordedNote(int noteNumber,
         audioEngine.setPlaybackPosition(playheadPosition, false);
         listeners.call(&PianoRollComponent::Listener::pianoRollSeekRequested, playheadPosition);
 
-        if (!embeddedMode && getWidth() > getEffectiveKeyWidth() + 40)
+        const auto gridArea = getGridArea();
+        if (!embeddedMode && gridArea.getWidth() > 40)
         {
             const float px = timeToX(playheadPosition);
-            if (px > (float)getWidth() - 36.0f)
+            if (px > static_cast<float>(gridArea.getRight()) - 36.0f)
             {
-                const double visibleSeconds = (double)(getWidth() - getEffectiveKeyWidth()) / (100.0 * (double)hZoom);
+                const double visibleSeconds = static_cast<double>(gridArea.getWidth()) / (100.0 * static_cast<double>(hZoom));
                 scrollX = juce::jmax(0.0, playheadPosition - visibleSeconds * 0.25);
             }
         }
     }
+    updateScrollBars();
     repaint();
 }
 
@@ -830,6 +1087,27 @@ void PianoRollComponent::updateToolbarButtonStyles()
                                   padDeckVisible ? AppColours::mpcAmber.withAlpha(0.30f) : AppColours::mpcControlRaised);
     padDeckToggleButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
     padDeckToggleButton.setColour(juce::TextButton::textColourOnId, AppColours::mpcAmber);
+
+    auto styleMiniButton = [](juce::TextButton& btn)
+    {
+        btn.setColour(juce::TextButton::buttonColourId, AppColours::mpcControlRaised);
+        btn.setColour(juce::TextButton::buttonOnColourId, AppColours::mpcControlRaised);
+        btn.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+        btn.setColour(juce::TextButton::textColourOnId, AppColours::textPrimary);
+    };
+    styleMiniButton(vZoomOutButton);
+    styleMiniButton(vZoomInButton);
+    styleMiniButton(zoomOutButton);
+    styleMiniButton(zoomFitButton);
+    styleMiniButton(zoomInButton);
+
+    followPlayheadButton.setToggleState(followPlayhead, juce::dontSendNotification);
+    followPlayheadButton.setColour(juce::TextButton::buttonColourId,
+                                   followPlayhead ? AppColours::primary.withAlpha(0.26f) : AppColours::mpcControlRaised);
+    followPlayheadButton.setColour(juce::TextButton::buttonOnColourId,
+                                   followPlayhead ? AppColours::primary.withAlpha(0.32f) : AppColours::mpcControlRaised);
+    followPlayheadButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    followPlayheadButton.setColour(juce::TextButton::textColourOnId, AppColours::primary.brighter(0.35f));
 }
 
 void PianoRollComponent::setAuditionTrackIndex(int trackIndex)
@@ -847,6 +1125,253 @@ void PianoRollComponent::setDrumMode(bool enabled)
     if (drumMode == enabled)
         return;
     drumMode = enabled;
+    repaint();
+}
+
+void PianoRollComponent::setMpcPadMode(bool enabled)
+{
+    if (mpcPadMode == enabled)
+        return;
+
+    mpcPadMode = enabled;
+
+    if (!embeddedMode)
+    {
+        if (mpcPadMode)
+        {
+            if (!hasSavedVZoomBeforeMpcMode)
+            {
+                savedVZoomBeforeMpcMode = vZoom;
+                hasSavedVZoomBeforeMpcMode = true;
+            }
+            if (vZoom < 2.5f)
+                vZoom = 2.6f; // 12 * 2.6 = 31.2 px per row (crisp 2-line pad rows)
+
+            // Center on mapped pad range when track has no notes yet so A01..A16 are visible immediately.
+            bool trackHasNotes = false;
+            for (const auto& n : notes)
+            {
+                if (soloedTrack < 0 || n.trackIndex == soloedTrack)
+                {
+                    trackHasNotes = true;
+                    break;
+                }
+            }
+            if (!trackHasNotes)
+            {
+                const auto& sampler = audioEngine.getMpcPadSamplerForTrack(getActiveAudioTrackIndex());
+                int minPadNote = 127;
+                int maxPadNote = 0;
+                for (int p = 0; p < mmg::MpcPadSampler::numPads; ++p)
+                {
+                    const int mn = sampler.getPadConfig(p).midiNote;
+                    if (mn >= minNote && mn <= maxNote)
+                    {
+                        minPadNote = juce::jmin(minPadNote, mn);
+                        maxPadNote = juce::jmax(maxPadNote, mn);
+                    }
+                }
+                scrollY = clampScrollY((minPadNote <= maxPadNote) ? ((minPadNote + maxPadNote) / 2) : 43);
+            }
+            else
+            {
+                scrollY = clampScrollY(scrollY);
+            }
+        }
+        else if (hasSavedVZoomBeforeMpcMode)
+        {
+            vZoom = juce::jlimit(0.5f, 4.0f, savedVZoomBeforeMpcMode);
+            hasSavedVZoomBeforeMpcMode = false;
+            scrollY = clampScrollY(scrollY);
+        }
+    }
+
+    resized();
+    updateScrollBars();
+    repaint();
+}
+
+juce::String PianoRollComponent::getGmDrumNameForNote(int noteNumber)
+{
+    switch (noteNumber)
+    {
+        case 35: return "Acoustic Bass Drum";
+        case 36: return "Kick";
+        case 37: return "Rimshot";
+        case 38: return "Snare";
+        case 39: return "Clap";
+        case 40: return "Snare (Alt)";
+        case 41: return "Low Tom";
+        case 42: return "Closed Hat";
+        case 43: return "High Floor Tom";
+        case 44: return "Pedal Hat";
+        case 45: return "Low Tom (Alt)";
+        case 46: return "Open Hat";
+        case 47: return "Mid Tom";
+        case 48: return "Hi Mid Tom";
+        case 49: return "Crash";
+        case 50: return "High Tom";
+        case 51: return "Ride";
+        case 52: return "China";
+        case 54: return "Tambourine";
+        case 55: return "Splash";
+        case 56: return "Cowbell";
+        case 57: return "Crash 2";
+        case 59: return "Ride 2";
+        case 60: return "Hi Bongo";
+        case 61: return "Low Bongo";
+        case 62: return "Mute Conga";
+        case 63: return "Open Conga";
+        case 64: return "Low Conga";
+        default: return {};
+    }
+}
+
+juce::String PianoRollComponent::formatMpcPadCode(int padIndex, int bankIndex)
+{
+    const int bank = juce::jlimit(0, 3, bankIndex);
+    const char bankChar = static_cast<char>('A' + bank);
+    const int padNum = juce::jlimit(1, mmg::MpcPadSampler::numPads, padIndex + 1);
+    return juce::String::charToString(bankChar)
+        + (padNum < 10 ? "0" : "")
+        + juce::String(padNum);
+}
+
+juce::String PianoRollComponent::getKeyLabelForNote(int noteNumber) const
+{
+    if (mpcPadMode)
+    {
+        const int audioCh = getActiveAudioTrackIndex();
+        const auto& sampler = audioEngine.getMpcPadSamplerForTrack(audioCh);
+        const int padIdx = sampler.findPadIndexForMidiNote(noteNumber);
+        if (padIdx >= 0)
+        {
+            const juce::String code = formatMpcPadCode(padIdx, audioEngine.getMpcPadBank());
+            const auto cfg = sampler.getPadConfig(padIdx);
+            const juce::String padName = cfg.name.trim();
+            if (padName.isNotEmpty())
+                return code + " " + padName;
+            return code + " " + MidiNoteEvent::getNoteName(noteNumber);
+        }
+        return MidiNoteEvent::getNoteName(noteNumber);
+    }
+
+    if (drumMode)
+    {
+        const juce::String gmName = getGmDrumNameForNote(noteNumber);
+        if (gmName.isNotEmpty())
+            return gmName;
+    }
+
+    return MidiNoteEvent::getNoteName(noteNumber);
+}
+
+void PianoRollComponent::startPianoKeyPress(int noteNumber, float velocity)
+{
+    const int clampedNote = juce::jlimit(getEffectiveMinNote(), getEffectiveMaxNote(), noteNumber);
+    const float clampedVel = juce::jlimit(0.05f, 1.0f, velocity);
+    const int targetTrack = juce::jmax(0, getActiveEditTrackIndex());
+    const int audioCh = resolveAudioTrackIndex(targetTrack);
+
+    lastAuditionTrackIndex = targetTrack;
+    isPressingPianoKey = true;
+    activePianoKeyNote = clampedNote;
+    activePianoKeyAudioTrack = audioCh;
+
+    audioEngine.startLiveKeyNote(audioCh, clampedNote, clampedVel);
+
+    if (audioEngine.isRecordingArmed() && projectState != nullptr)
+    {
+        const double bpm = juce::jmax(30.0, audioEngine.getNativeBpm());
+        const double rate = juce::jmax(0.25, audioEngine.getPlaybackRateRatio());
+        const double effectiveBpm = bpm * rate;
+        const bool playing = audioEngine.isPlaying();
+        auto& nr = audioEngine.getMpcNoteRepeatEngine();
+
+        double startBeat = 0.0;
+        if (playing)
+        {
+            const double rawBeat = juce::jmax(0.0, audioEngine.getPlaybackPosition() * (bpm / 60.0));
+            startBeat = nr.isQuantizeEnabled()
+                ? mmg::MpcNoteRepeatEngine::quantizeBeatWithSwing(rawBeat, nr.getDivision(), nr.getSwingPercent())
+                : rawBeat;
+        }
+        else
+        {
+            startBeat = getStepRecordAnchorBeat();
+        }
+
+        int mappedPad = -1;
+        double maxSliceBeats = 0.0;
+        bool isGated = true;
+        const auto& trackSampler = audioEngine.getMpcPadSamplerForTrack(audioCh);
+        if (mpcPadMode || audioEngine.isTrackMpcSampleOnly(audioCh) || trackSampler.hasAnyCustomSamples())
+        {
+            mappedPad = trackSampler.findPadIndexForMidiNote(clampedNote);
+            if (mappedPad >= 0 && trackSampler.hasCustomSample(mappedPad))
+            {
+                const double sliceSec = trackSampler.getPadSliceDurationSeconds(mappedPad);
+                if (sliceSec > 0.0)
+                    maxSliceBeats = sliceSec * (effectiveBpm / 60.0);
+                isGated = (trackSampler.getPadConfig(mappedPad).playMode == mmg::MpcPadPlayMode::NoteOn);
+            }
+        }
+
+        activePianoKeyHold.active = true;
+        activePianoKeyHold.midiNote = clampedNote;
+        activePianoKeyHold.velocity = juce::jlimit(1, 127, static_cast<int>(std::round(clampedVel * 127.0f)));
+        activePianoKeyHold.mappedPadIndex = mappedPad;
+        activePianoKeyHold.audioTrackIndex = audioCh;
+        activePianoKeyHold.startBeat = juce::jmax(0.0, startBeat);
+        activePianoKeyHold.pressWallSeconds = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        activePianoKeyHold.maxDurationBeats = maxSliceBeats;
+        activePianoKeyHold.isGatedPlayMode = isGated;
+        activePianoKeyHold.startedWhilePlaying = playing;
+    }
+
+    repaint();
+}
+
+void PianoRollComponent::finishPianoKeyPress(bool clearPressState)
+{
+    if (activePianoKeyNote >= 0 && activePianoKeyAudioTrack >= 0)
+        audioEngine.stopLiveKeyNote(activePianoKeyAudioTrack, activePianoKeyNote);
+
+    if (activePianoKeyHold.active)
+    {
+        const auto hold = activePianoKeyHold;
+        activePianoKeyHold.active = false;
+
+        const double bpm = juce::jmax(30.0, audioEngine.getNativeBpm());
+        const double rate = juce::jmax(0.25, audioEngine.getPlaybackRateRatio());
+        const double nowWall = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        double rawHeldBeats = juce::jmax(0.0, (nowWall - hold.pressWallSeconds) * ((bpm * rate) / 60.0));
+
+        if (hold.startedWhilePlaying && audioEngine.isPlaying())
+        {
+            const double curBeat = audioEngine.getPlaybackPosition() * (bpm / 60.0);
+            if (curBeat >= hold.startBeat)
+                rawHeldBeats = curBeat - hold.startBeat;
+        }
+
+        const double finalBeats = mmg::MpcPadSampler::computeHeldRecordedDurationBeats(
+            rawHeldBeats,
+            getGridStepBeats(),
+            hold.maxDurationBeats,
+            hold.isGatedPlayMode);
+
+        commitHeldRecordedNote(hold.midiNote,
+                               hold.velocity,
+                               hold.startBeat,
+                               finalBeats,
+                               !hold.startedWhilePlaying,
+                               "Piano Key Note");
+    }
+
+    activePianoKeyNote = -1;
+    activePianoKeyAudioTrack = -1;
+    if (clearPressState)
+        isPressingPianoKey = false;
     repaint();
 }
 
@@ -1041,7 +1566,22 @@ void PianoRollComponent::paint(juce::Graphics& g)
     drawTimeRuler(g);        // Bar:Beat timeline ruler above grid
     drawLoopBrackets(g);     // Loop bracket caps visible on top of ruler
     drawPlayhead(g);         // Playhead over ruler + grid
-    drawStandaloneToolbar(g); // Dedicated top toolbar (Track Focus, Ghost, 16 Pads)
+    drawStandaloneToolbar(g); // Dedicated top toolbar (Track Focus, Ghost, 16 Pads, Zoom, Follow)
+
+    // Cleanly fill standalone scrollbar corner & bottom-left key footer
+    if (shouldShowScrollBars())
+    {
+        const int sb = scrollBarThickness;
+        const int keyW = getEffectiveKeyWidth();
+        g.setColour(AppColours::surfaceAlt);
+        g.fillRect(0, getHeight() - sb, keyW, sb);
+        g.setColour(AppColours::surfaceRaised);
+        g.fillRect(getWidth() - sb, getHeight() - sb, sb, sb);
+        g.fillRect(getWidth() - sb, getEffectiveToolbarHeight(), sb, getEffectiveRulerHeight());
+        g.setColour(AppColours::border);
+        g.drawHorizontalLine(getHeight() - sb, 0.0f, static_cast<float>(getWidth()));
+        g.drawVerticalLine(getWidth() - sb, static_cast<float>(getEffectiveToolbarHeight()), static_cast<float>(getHeight()));
+    }
     
     if (hoveredNote != nullptr)
         drawNoteTooltip(g);
@@ -1079,15 +1619,20 @@ void PianoRollComponent::drawStandaloneToolbar(juce::Graphics& g)
         g.drawText("Track", 22, 0, 38, toolbarHeight, juce::Justification::centredLeft, false);
     }
 
-    // Compact mode status on the right side of the toolbar (if space allows)
-    const int rightOfButtons = (audioInspectorOverlayMode ? trackSelector.getRight() : padDeckToggleButton.getRight()) + 12;
-    if (getWidth() - rightOfButtons > 110)
+    // Compact mode status between left and right toolbar clusters (only if clean space exists)
+    const int leftEdge = (audioInspectorOverlayMode ? trackSelector.getRight() : padDeckToggleButton.getRight()) + 10;
+    const int rightEdge = audioInspectorOverlayMode
+        ? (getWidth() - 10)
+        : (vZoomOutButton.isVisible() ? (vZoomOutButton.getX() - 10) : (getWidth() - 10));
+    if (rightEdge - leftEdge > 95)
     {
         juce::String modeHint;
         if (audioInspectorOverlayMode)
             modeHint = "Audio / Stem Inspector";
         else if (soloedTrack < 0)
             modeHint = "Overlay: All Tracks";
+        else if (mpcPadMode)
+            modeHint = showGhostNotes ? "Sample Pads - Ghost ON" : "Sample Pads - Solo";
         else if (showGhostNotes)
             modeHint = drumMode ? "Drum Focus - Ghost ON" : "Track Focus - Ghost ON";
         else
@@ -1096,9 +1641,9 @@ void PianoRollComponent::drawStandaloneToolbar(juce::Graphics& g)
         g.setColour(AppColours::textSecondary.withAlpha(0.75f));
         g.setFont(10.5f);
         g.drawText(modeHint,
-                   rightOfButtons,
+                   leftEdge,
                    0,
-                   getWidth() - rightOfButtons - 10,
+                   rightEdge - leftEdge,
                    toolbarHeight,
                    juce::Justification::centredRight,
                    true);
@@ -1109,9 +1654,7 @@ void PianoRollComponent::drawBackground(juce::Graphics& g)
 {
     g.fillAll(AppColours::background);
     
-    const int keyWidth = getEffectiveKeyWidth();
-    const int topOffset = getEffectiveTopOffset();
-    auto noteArea = getLocalBounds().withTrimmedLeft(keyWidth).withTrimmedTop(topOffset);
+    const auto noteArea = getGridArea();
     juce::Graphics::ScopedSaveState clipState(g);
     g.reduceClipRegion(noteArea);
 
@@ -1139,6 +1682,9 @@ void PianoRollComponent::drawBackground(juce::Graphics& g)
         }
     }
 
+    const int activeAudioCh = getActiveAudioTrackIndex();
+    const auto& activePadSampler = audioEngine.getMpcPadSamplerForTrack(activeAudioCh);
+
     for (int i = 0; i < visibleNotes; ++i)
     {
         int noteNum = startNote + i;
@@ -1148,51 +1694,38 @@ void PianoRollComponent::drawBackground(juce::Graphics& g)
         bool isBlackKey = juce::MidiMessage::isMidiNoteBlack(noteNum);
         
         g.setColour(isBlackKey ? AppColours::surface.darker(0.1f) : AppColours::surface);
-        g.fillRect(noteArea.getX(), (int)y, noteArea.getWidth(), (int)noteHeight);
+        g.fillRect(noteArea.getX(), (int)y, noteArea.getWidth(), (int)std::ceil(noteHeight));
 
         if (embeddedMode && noteHeight >= 9.0f)
         {
             const bool isOctaveC = (noteNum % 12 == 0);
-            if (drumMode || isOctaveC || noteNum == effMinNote || noteNum == effMaxNote)
+            const bool isMappedMpcPad = mpcPadMode && (activePadSampler.findPadIndexForMidiNote(noteNum) >= 0);
+            if (isMappedMpcPad || drumMode || isOctaveC || noteNum == effMinNote || noteNum == effMaxNote)
             {
                 juce::String label;
-                if (drumMode)
+                if (mpcPadMode)
                 {
-                    switch (noteNum)
-                    {
-                        case 35: label = "Kick 2"; break;
-                        case 36: label = "Kick"; break;
-                        case 37: label = "Rim"; break;
-                        case 38: label = "Snare"; break;
-                        case 39: label = "Clap"; break;
-                        case 40: label = "Snare 2"; break;
-                        case 41: label = "Fl Tom"; break;
-                        case 42: label = "CHat"; break;
-                        case 43: label = "Hi Fl Tom"; break;
-                        case 44: label = "PHat"; break;
-                        case 45: label = "Lo Tom"; break;
-                        case 46: label = "OHat"; break;
-                        case 47: label = "Mid Tom"; break;
-                        case 48: label = "Hi Tom"; break;
-                        case 49: label = "Crash"; break;
-                        case 51: label = "Ride"; break;
-                        default:
-                            if (isOctaveC)
-                                label = juce::MidiMessage::getMidiNoteName(noteNum, true, true, 3);
-                            break;
-                    }
+                    if (isMappedMpcPad || isOctaveC || noteNum == effMinNote || noteNum == effMaxNote)
+                        label = getKeyLabelForNote(noteNum);
+                }
+                else if (drumMode)
+                {
+                    label = getGmDrumNameForNote(noteNum);
+                    if (label.isEmpty() && isOctaveC)
+                        label = MidiNoteEvent::getNoteName(noteNum);
                 }
                 else
                 {
-                    label = juce::MidiMessage::getMidiNoteName(noteNum, true, true, 3);
+                    label = MidiNoteEvent::getNoteName(noteNum);
                 }
 
                 if (label.isNotEmpty())
                 {
-                    g.setColour(AppColours::textSecondary.withAlpha(isOctaveC ? 0.65f : 0.45f));
+                    const int labelW = mpcPadMode ? 128 : 56;
+                    g.setColour(AppColours::textSecondary.withAlpha((isOctaveC || isMappedMpcPad) ? 0.68f : 0.45f));
                     g.setFont(juce::jmin(9.5f, noteHeight - 1.5f));
-                    g.drawText(label, visibleLeftX + 4, (int)y, 52, (int)noteHeight,
-                               juce::Justification::centredLeft, false);
+                    g.drawText(label, visibleLeftX + 4, (int)y, labelW, (int)noteHeight,
+                               juce::Justification::centredLeft, true);
                 }
             }
         }
@@ -1228,15 +1761,16 @@ void PianoRollComponent::drawBackground(juce::Graphics& g)
 
 void PianoRollComponent::drawTimeRuler(juce::Graphics& g)
 {
-    int keyWidth = getEffectiveKeyWidth();
-    int toolbarHeight = getEffectiveToolbarHeight();
-    int rulerHeight = getEffectiveRulerHeight();
+    const int keyWidth = getEffectiveKeyWidth();
+    const int toolbarHeight = getEffectiveToolbarHeight();
+    const int rulerHeight = getEffectiveRulerHeight();
     
     // Skip drawing ruler in embedded mode - ArrangementView has its own timeline ruler
     if (rulerHeight <= 0)
         return;
     
-    auto rulerBounds = getLocalBounds().withTrimmedTop(toolbarHeight).removeFromTop(rulerHeight);
+    const int rightLimit = juce::jmax(keyWidth, getWidth() - getEffectiveVScrollBarWidth());
+    auto rulerBounds = juce::Rectangle<int>(0, toolbarHeight, rightLimit, rulerHeight);
     
     // Background
     g.setColour(AppColours::surface.darker(0.1f));
@@ -1251,27 +1785,19 @@ void PianoRollComponent::drawTimeRuler(juce::Graphics& g)
         return;
 
     const int gridDiv = getGridDivisionsPerBeat();
-
-    // Grid label (e.g. 1/4, 1/8, 1/16) so users can see the current snap resolution.
     const int denom = 4 * juce::jmax(1, gridDiv);
     const juce::String gridLabel = "Grid: 1/" + juce::String(denom);
-    {
-        g.setColour(AppColours::textSecondary.withAlpha(0.85f));
-        g.setFont(11.0f);
-        auto labelBounds = rulerBounds.withTrimmedLeft(keyWidth + 6).withTrimmedRight(6);
-        g.drawText(gridLabel, labelBounds, juce::Justification::centredRight);
-    }
+    const auto gridPill = getRulerGridBadgeBounds();
+    const int labelClipRight = juce::jmax(keyWidth, gridPill.getX() - 4);
 
     const float pixelsPerBeat = (float)(secondsPerBeat * (double)(100.0f * hZoom));
+    const float pixelsPerBar = pixelsPerBeat * 4.0f;
     const bool showBeatNumbers = pixelsPerBeat >= 65.0f;
     
     // Calculate visible time range
-    double startTime = juce::jmax(0.0, scrollX);
-    double endTime = scrollX + getWidth() / (100.0f * hZoom);
+    const double startTime = juce::jmax(0.0, scrollX);
+    const double endTime = scrollX + static_cast<double>(juce::jmax(1, rightLimit - keyWidth)) / (100.0 * static_cast<double>(hZoom));
     
-    // Draw bar/beat/subdivision markers (iterate by integer subdivision index to avoid float drift)
-    g.setFont(10.0f);
-
     const double startBeats = startTime / secondsPerBeat;
     const double endBeats = endTime / secondsPerBeat;
     const int startSub = juce::jmax(0, (int)std::floor(startBeats * (double)gridDiv) - gridDiv * 4);
@@ -1286,9 +1812,15 @@ void PianoRollComponent::drawTimeRuler(juce::Graphics& g)
     const int fractionLabelY = rulerBounds.getY();
     const int beatLabelY = rulerBounds.getY() + labelBandH;
 
-    const juce::Font barFont(13.0f, juce::Font::bold); // ~3px larger than beat numbers
-    const juce::Font beatFont(10.0f);
-    const juce::Font fracFont(9.0f);
+    const juce::Font barFont(juce::FontOptions(13.0f, juce::Font::bold)); // ~3px larger than beat numbers
+    const juce::Font beatFont(juce::FontOptions(10.0f));
+    const juce::Font fracFont(juce::FontOptions(9.0f));
+
+    // Power-of-2 bar-label stride + hard right-edge collision guard (prevents 28/29 overlap)
+    const int maxVisibleBar = juce::jmax(1, endSub / juce::jmax(1, barSubDiv));
+    const float maxBarTextW = std::ceil(juce::GlyphArrangement::getStringWidth(barFont, juce::String(juce::jmax(99, maxVisibleBar))));
+    const float minBarSpacingPx = juce::jmax(32.0f, maxBarTextW + 10.0f);
+    const int barLabelStep = computeBarLabelStep(pixelsPerBar, minBarSpacingPx);
 
     // Avoid too-dense fraction labels when grid is 1/16+.
     const int minSubLabelStep = (gridDiv >= 4) ? juce::jmax(1, gridDiv / 2) : 1; // cap at 1/8 in 4/4
@@ -1302,17 +1834,16 @@ void PianoRollComponent::drawTimeRuler(juce::Graphics& g)
         if (posInBar <= 0 || barSubDiv <= 0)
             return {};
 
-        // Reduce to canonical fraction (e.g. 8/16 -> 1/2) so labels remain consistent.
         const int gcd = juce::jmax(1, std::gcd(posInBar, barSubDiv));
         const int num = posInBar / gcd;
         const int den = barSubDiv / gcd;
         return juce::String(num) + "/" + juce::String(den);
     };
 
+    float lastBarLabelRightX = -1.0e9f;
     float lastFractionLabelX = -1.0e9f;
     auto canDrawFractionLabelAt = [&lastFractionLabelX](float x) -> bool
     {
-        // Simple spacing guard to prevent label overlaps at high zoom.
         constexpr float minLabelSpacingPx = 26.0f;
         if (x - lastFractionLabelX < minLabelSpacingPx)
             return false;
@@ -1320,81 +1851,112 @@ void PianoRollComponent::drawTimeRuler(juce::Graphics& g)
         return true;
     };
 
-    for (int subIndex = startSub; subIndex <= endSub; ++subIndex)
     {
-        const double time = ((double)subIndex / (double)gridDiv) * secondsPerBeat;
-        float x = timeToX(time);
-        if (x < keyWidth || x > getWidth())
-            continue;
+        juce::Graphics::ScopedSaveState rulerClip(g);
+        g.reduceClipRegion(juce::Rectangle<int>(keyWidth, rulerBounds.getY(),
+                                                juce::jmax(0, labelClipRight - keyWidth),
+                                                rulerBounds.getHeight()));
 
-        const bool isBar = (subIndex % (gridDiv * 4)) == 0;
-        const bool isBeat = (subIndex % gridDiv) == 0;
-        
-        if (isBar)
+        for (int subIndex = startSub; subIndex <= endSub; ++subIndex)
         {
-            // Bar marker - tall line with bar number
-            g.setColour(AppColours::textPrimary);
-            g.drawVerticalLine((int)x, (float)rulerBounds.getY() + 10, (float)rulerBounds.getBottom());
+            const double time = ((double)subIndex / (double)gridDiv) * secondsPerBeat;
+            const float x = timeToX(time);
+            if (x < (float)keyWidth || x > (float)labelClipRight)
+                continue;
+
+            const bool isBar = (subIndex % (gridDiv * 4)) == 0;
+            const bool isBeat = (subIndex % gridDiv) == 0;
             
-            // Bar number
-            const int barNumber = subIndex / (gridDiv * 4);
-            g.setFont(barFont);
-            g.setColour(AppColours::textPrimary.withAlpha(0.95f));
-
-            g.drawText(juce::String(barNumber),
-                       (int)x + 3, fractionLabelY, 30, labelBandH,
-                       juce::Justification::centredLeft);
-        }
-        else if (isBeat)
-        {
-            // Beat marker - short line
-            g.setColour(AppColours::textSecondary.withAlpha(0.5f));
-            g.drawVerticalLine((int)x, (float)rulerBounds.getBottom() - 6, (float)rulerBounds.getBottom());
-
-            if (showBeatNumbers)
+            if (isBar)
             {
-                const int beatIndex = (subIndex / gridDiv) % 4; // 0..3 in 4/4
-                const juce::String beatText = juce::String(beatIndex + 1);
-                g.setColour(AppColours::textSecondary.withAlpha(0.85f));
-                g.setFont(beatFont);
-                g.drawText(beatText, (int)x + 2, beatLabelY, 16, rulerHeight - labelBandH,
-                           juce::Justification::centredLeft);
-            }
-
-            // Optional fraction labels inside the bar for extra clarity (1/4, 1/2, 3/4...).
-            const int posInBar = (barSubDiv > 0) ? (subIndex % barSubDiv) : 0;
-            // When beat numbers are shown, fractions at beat boundaries are redundant and tend to overlap.
-            if (showFractionLabels && !showBeatNumbers && posInBar > 0 && (posInBar % subLabelStep) == 0)
-            {
-                const auto frac = formatBarFraction(posInBar);
-                if (frac.isNotEmpty() && canDrawFractionLabelAt(x))
+                // Bar marker - tall line
+                g.setColour(AppColours::textPrimary);
+                g.drawVerticalLine((int)x, (float)rulerBounds.getY() + 10, (float)rulerBounds.getBottom());
+                
+                const int barNumber = subIndex / (gridDiv * 4);
+                if ((barNumber % barLabelStep) == 0)
                 {
-                    g.setColour(AppColours::textSecondary.withAlpha(0.60f));
-                    g.setFont(fracFont);
-                    g.drawText(frac, (int)x + 2, fractionLabelY, 34, labelBandH,
+                    const juce::String barText = juce::String(barNumber);
+                    const float labelW = std::ceil(juce::GlyphArrangement::getStringWidth(barFont, barText)) + 4.0f;
+                    const float labelLeft = x + 3.0f;
+                    const float labelRight = labelLeft + labelW;
+                    if (labelLeft >= lastBarLabelRightX + 4.0f && labelRight <= static_cast<float>(labelClipRight))
+                    {
+                        g.setFont(barFont);
+                        g.setColour(AppColours::textPrimary.withAlpha(0.95f));
+                        g.drawText(barText,
+                                   static_cast<int>(labelLeft),
+                                   fractionLabelY,
+                                   static_cast<int>(labelW),
+                                   labelBandH,
+                                   juce::Justification::centredLeft,
+                                   false);
+                        lastBarLabelRightX = labelRight;
+                    }
+                }
+            }
+            else if (isBeat)
+            {
+                // Beat marker - short line
+                g.setColour(AppColours::textSecondary.withAlpha(0.5f));
+                g.drawVerticalLine((int)x, (float)rulerBounds.getBottom() - 6, (float)rulerBounds.getBottom());
+
+                if (showBeatNumbers && (x + 18.0f) <= static_cast<float>(labelClipRight))
+                {
+                    const int beatIndex = (subIndex / gridDiv) % 4; // 0..3 in 4/4
+                    const juce::String beatText = juce::String(beatIndex + 1);
+                    g.setColour(AppColours::textSecondary.withAlpha(0.85f));
+                    g.setFont(beatFont);
+                    g.drawText(beatText, (int)x + 2, beatLabelY, 16, rulerHeight - labelBandH,
                                juce::Justification::centredLeft);
+                }
+
+                const int posInBar = (barSubDiv > 0) ? (subIndex % barSubDiv) : 0;
+                if (showFractionLabels && !showBeatNumbers && posInBar > 0 && (posInBar % subLabelStep) == 0
+                    && (x + 36.0f) <= static_cast<float>(labelClipRight))
+                {
+                    const auto frac = formatBarFraction(posInBar);
+                    if (frac.isNotEmpty() && canDrawFractionLabelAt(x))
+                    {
+                        g.setColour(AppColours::textSecondary.withAlpha(0.60f));
+                        g.setFont(fracFont);
+                        g.drawText(frac, (int)x + 2, fractionLabelY, 34, labelBandH,
+                                   juce::Justification::centredLeft);
+                    }
+                }
+            }
+            else
+            {
+                g.setColour(AppColours::textSecondary.withAlpha(0.25f));
+                g.drawVerticalLine((int)x, (float)rulerBounds.getBottom() - 3, (float)rulerBounds.getBottom());
+
+                const int posInBar = (barSubDiv > 0) ? (subIndex % barSubDiv) : 0;
+                if (showFractionLabels && posInBar > 0 && (posInBar % subLabelStep) == 0
+                    && (x + 36.0f) <= static_cast<float>(labelClipRight))
+                {
+                    const auto frac = formatBarFraction(posInBar);
+                    if (frac.isNotEmpty() && canDrawFractionLabelAt(x))
+                    {
+                        g.setColour(AppColours::textSecondary.withAlpha(0.50f));
+                        g.setFont(fracFont);
+                        g.drawText(frac, (int)x + 2, fractionLabelY, 34, labelBandH,
+                                   juce::Justification::centredLeft);
+                    }
                 }
             }
         }
-        else
-        {
-            // Subdivision tick (only visible when zoomed in enough)
-            g.setColour(AppColours::textSecondary.withAlpha(0.25f));
-            g.drawVerticalLine((int)x, (float)rulerBounds.getBottom() - 3, (float)rulerBounds.getBottom());
+    }
 
-            const int posInBar = (barSubDiv > 0) ? (subIndex % barSubDiv) : 0;
-            if (showFractionLabels && posInBar > 0 && (posInBar % subLabelStep) == 0)
-            {
-                const auto frac = formatBarFraction(posInBar);
-                if (frac.isNotEmpty() && canDrawFractionLabelAt(x))
-                {
-                    g.setColour(AppColours::textSecondary.withAlpha(0.50f));
-                    g.setFont(fracFont);
-                    g.drawText(frac, (int)x + 2, fractionLabelY, 34, labelBandH,
-                               juce::Justification::centredLeft);
-                }
-            }
-        }
+    // Opaque right-aligned Grid: 1/X pill (never overlaps bar numbers)
+    if (gridPill.getWidth() > 24 && gridPill.getHeight() > 8)
+    {
+        g.setColour(AppColours::surfaceRaised);
+        g.fillRoundedRectangle(gridPill.toFloat(), 3.0f);
+        g.setColour(AppColours::border);
+        g.drawRoundedRectangle(gridPill.toFloat(), 3.0f, 1.0f);
+        g.setColour(AppColours::textSecondary.withAlpha(0.92f));
+        g.setFont(11.0f);
+        g.drawText(gridLabel, gridPill, juce::Justification::centred, false);
     }
     
     // Draw current position in bar:beat format at left side
@@ -1412,95 +1974,242 @@ void PianoRollComponent::drawTimeRuler(juce::Graphics& g)
 
 void PianoRollComponent::drawPianoKeys(juce::Graphics& g)
 {
+    const int keyWidth = getEffectiveKeyWidth();
+    if (keyWidth <= 0)
+        return;
+
     const int topOffset = getEffectiveTopOffset();
-    auto keyArea = getLocalBounds().removeFromLeft(pianoKeyWidth).withTrimmedTop(topOffset);
+    const int bottomTrim = getEffectiveHScrollBarHeight();
+    auto keyArea = getLocalBounds().removeFromLeft(keyWidth).withTrimmedTop(topOffset).withTrimmedBottom(bottomTrim);
     juce::Graphics::ScopedSaveState clipState(g);
     g.reduceClipRegion(keyArea);
 
     g.setColour(AppColours::surfaceAlt);
     g.fillRect(keyArea);
     
-    float noteHeight = whiteKeyHeight * vZoom;
-    int visibleNotes = (int)(keyArea.getHeight() / noteHeight) + 3;
-    int startNote = scrollY - visibleNotes / 2;
+    const float noteHeight = static_cast<float>(whiteKeyHeight) * vZoom;
+    const bool twoLineMode = (noteHeight >= 26.0f);
+    const int visibleNotes = static_cast<int>(static_cast<float>(keyArea.getHeight()) / juce::jmax(1.0f, noteHeight)) + 3;
+    const int startNote = scrollY - visibleNotes / 2;
     
     const int effMinNote = getEffectiveMinNote();
     const int effMaxNote = getEffectiveMaxNote();
+    const int activeAudioCh = getActiveAudioTrackIndex();
+    const auto& trackSampler = audioEngine.getMpcPadSamplerForTrack(activeAudioCh);
+    const int bankIdx = audioEngine.getMpcPadBank();
+
     for (int i = 0; i < visibleNotes; ++i)
     {
-        int noteNum = startNote + i;
-        if (noteNum < effMinNote || noteNum > effMaxNote) continue;
+        const int noteNum = startNote + i;
+        if (noteNum < effMinNote || noteNum > effMaxNote)
+            continue;
         
-        float y = noteToY(noteNum);
-        bool isBlackKey = juce::MidiMessage::isMidiNoteBlack(noteNum);
-        
-        if (isBlackKey)
-        {
-            g.setColour(juce::Colours::black);
-            g.fillRect(0, (int)y, blackKeyWidth, (int)noteHeight);
-        }
-        else
-        {
-            g.setColour(juce::Colours::white);
-            g.fillRect(0, (int)y, pianoKeyWidth - 1, (int)noteHeight);
-            g.setColour(AppColours::border);
-            g.drawHorizontalLine((int)(y + noteHeight - 1), 0.0f, (float)pianoKeyWidth);
-        }
-        
-        int noteName = noteNum % 12;
-        if (drumMode || noteName == 0 || vZoom >= 1.5f)
-        {
-            g.setColour(isBlackKey ? juce::Colours::white : juce::Colours::black);
-            g.setFont(juce::jmin(10.0f, noteHeight - 2));
+        const float y = noteToY(noteNum);
+        const int rowY = static_cast<int>(y);
+        const int rowH = juce::jmax(1, static_cast<int>(std::ceil(noteHeight)));
+        const bool isBlackKey = juce::MidiMessage::isMidiNoteBlack(noteNum);
+        const bool isPressed = isPressingPianoKey && (activePianoKeyNote == noteNum);
 
-            juce::String label;
-            if (drumMode)
+        if (mpcPadMode)
+        {
+            const int padIdx = trackSampler.findPadIndexForMidiNote(noteNum);
+            const bool isMapped = (padIdx >= 0);
+            const bool isMuted = isMapped && audioEngine.isMpcPadMutedForTrack(activeAudioCh, padIdx);
+
+            // Flat full-width pad-lane key row (no half-width black-key overlay)
+            juce::Colour rowBg = isMapped ? AppColours::mpcControlBg : AppColours::surfaceSunken;
+            if (isMuted)
+                rowBg = rowBg.darker(0.25f);
+            if (isPressed)
+                rowBg = AppColours::mpcAmber.interpolatedWith(AppColours::surfaceRaised, 0.45f);
+
+            g.setColour(rowBg);
+            g.fillRect(0, rowY, keyWidth - 1, rowH);
+
+            if (isPressed)
             {
-                // General MIDI drum map (common subset)
-                switch (noteNum)
+                g.setColour(AppColours::mpcAmber);
+                g.fillRect(0, rowY, 3, rowH);
+            }
+
+            g.setColour(AppColours::border);
+            g.drawHorizontalLine(rowY + rowH - 1, 0.0f, static_cast<float>(keyWidth));
+
+            const juce::String noteNameStr = MidiNoteEvent::getNoteName(noteNum);
+
+            if (twoLineMode)
+            {
+                const int line1H = juce::jmax(12, rowH / 2);
+                const int line2Y = rowY + line1H;
+                const int line2H = juce::jmax(10, rowH - line1H - 1);
+
+                if (isMapped)
                 {
-                    case 35: label = "Acoustic Bass Drum"; break;
-                    case 36: label = "Kick"; break;
-                    case 38: label = "Snare"; break;
-                    case 40: label = "Snare (Alt)"; break;
-                    case 41: label = "Low Tom"; break;
-                    case 43: label = "High Floor Tom"; break;
-                    case 45: label = "Low Tom (Alt)"; break;
-                    case 47: label = "Mid Tom"; break;
-                    case 48: label = "Hi Mid Tom"; break;
-                    case 50: label = "High Tom"; break;
-                    case 42: label = "Closed Hat"; break;
-                    case 44: label = "Pedal Hat"; break;
-                    case 46: label = "Open Hat"; break;
-                    case 49: label = "Crash"; break;
-                    case 51: label = "Ride"; break;
-                    case 52: label = "China"; break;
-                    case 55: label = "Splash"; break;
-                    case 57: label = "Crash 2"; break;
-                    case 59: label = "Ride 2"; break;
-                    case 37: label = "Rimshot"; break;
-                    case 39: label = "Clap"; break;
-                    case 54: label = "Tambourine"; break;
-                    case 56: label = "Cowbell"; break;
-                    case 60: label = "Hi Bongo"; break;
-                    case 61: label = "Low Bongo"; break;
-                    case 62: label = "Mute Conga"; break;
-                    case 63: label = "Open Conga"; break;
-                    case 64: label = "Low Conga"; break;
-                    default: label = MidiNoteEvent::getNoteName(noteNum); break;
+                    const juce::String padCode = formatMpcPadCode(padIdx, bankIdx);
+                    const auto cfg = trackSampler.getPadConfig(padIdx);
+                    const juce::String sampleName = cfg.name.trim().isNotEmpty() ? cfg.name.trim() : noteNameStr;
+
+                    // Line 1: [A01] accent pill + MIDI note (C1) + optional [M] mute pill
+                    const int pillX = 4;
+                    const int pillW = 30;
+                    const int pillH = juce::jmax(11, juce::jmin(14, line1H - 2));
+                    const int pillY = rowY + juce::jmax(1, (line1H - pillH) / 2);
+                    const auto pillBg = isMuted ? AppColours::error.withAlpha(0.75f)
+                                                : (isPressed ? AppColours::mpcAmber : AppColours::mpcAmber.withAlpha(0.85f));
+                    g.setColour(pillBg);
+                    g.fillRoundedRectangle(static_cast<float>(pillX), static_cast<float>(pillY),
+                                           static_cast<float>(pillW), static_cast<float>(pillH), 3.0f);
+                    g.setColour(juce::Colours::black);
+                    g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+                    g.drawText(padCode, pillX, pillY, pillW, pillH, juce::Justification::centred, false);
+
+                    int noteLabelRight = keyWidth - 4;
+                    if (isMuted)
+                    {
+                        const int muteW = 20;
+                        const int muteX = keyWidth - muteW - 4;
+                        g.setColour(AppColours::error.withAlpha(0.90f));
+                        g.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+                        g.drawText("[M]", muteX, rowY, muteW, line1H, juce::Justification::centredRight, false);
+                        noteLabelRight = muteX - 2;
+                    }
+
+                    const int noteLabelX = pillX + pillW + 4;
+                    g.setColour(isPressed ? juce::Colours::black : AppColours::textSecondary);
+                    g.setFont(9.5f);
+                    g.drawText(noteNameStr, noteLabelX, rowY, juce::jmax(10, noteLabelRight - noteLabelX), line1H,
+                               juce::Justification::centredLeft, true);
+
+                    // Line 2: chop/sample name (crisp 10.5pt, elided only if exceeding lane width)
+                    g.setColour(isPressed ? juce::Colours::black
+                                          : (isMuted ? AppColours::textDisabled : AppColours::textPrimary));
+                    g.setFont(10.5f);
+                    g.drawText(sampleName, 5, line2Y, juce::jmax(12, keyWidth - 9), line2H,
+                               juce::Justification::centredLeft, true);
+                }
+                else
+                {
+                    // Unmapped note in mpcPadMode: Line 1 = note name, Line 2 = Unmapped (NEVER GM Kick/Snare)
+                    g.setColour(isPressed ? juce::Colours::black : AppColours::textSecondary);
+                    g.setFont(10.0f);
+                    g.drawText(noteNameStr, 5, rowY, keyWidth - 9, line1H, juce::Justification::centredLeft, false);
+
+                    g.setColour(isPressed ? juce::Colours::black.withAlpha(0.75f) : AppColours::textDisabled);
+                    g.setFont(9.5f);
+                    g.drawText("Unmapped", 5, line2Y, keyWidth - 9, line2H, juce::Justification::centredLeft, true);
                 }
             }
             else
             {
-                label = MidiNoteEvent::getNoteName(noteNum);
+                // Single-line compact collapse when zoomed out (< 26 px) with zero clipping
+                if (isMapped)
+                {
+                    juce::String line = "[" + formatMpcPadCode(padIdx, bankIdx) + "] ";
+                    const auto cfg = trackSampler.getPadConfig(padIdx);
+                    line += cfg.name.trim().isNotEmpty() ? cfg.name.trim() : noteNameStr;
+                    if (isMuted)
+                        line += " [M]";
+                    g.setColour(isPressed ? juce::Colours::black
+                                          : (isMuted ? AppColours::textDisabled : AppColours::textPrimary));
+                    g.setFont(juce::jlimit(8.0f, 10.0f, noteHeight - 2.0f));
+                    g.drawText(line, 4, rowY, juce::jmax(8, keyWidth - 7), rowH,
+                               juce::Justification::centredLeft, true);
+                }
+                else if (noteNum % 12 == 0 || noteHeight >= 11.0f)
+                {
+                    g.setColour(isPressed ? juce::Colours::black : AppColours::textSecondary.withAlpha(0.7f));
+                    g.setFont(juce::jlimit(8.0f, 9.5f, noteHeight - 2.0f));
+                    g.drawText(noteNameStr, 4, rowY, juce::jmax(8, keyWidth - 7), rowH,
+                               juce::Justification::centredLeft, true);
+                }
             }
-            int labelX = isBlackKey ? blackKeyWidth + 2 : 2;
-            g.drawText(label, labelX, (int)y, pianoKeyWidth - labelX - 2, (int)noteHeight,
-                      juce::Justification::centredLeft);
+            continue;
+        }
+
+        if (drumMode && twoLineMode)
+        {
+            // Enlarged 2-line GM drum lanes: Line 1 = note name (C1), Line 2 = GM drum name (Kick)
+            juce::Colour rowBg = isBlackKey ? AppColours::surfaceSunken : AppColours::surfaceRaised;
+            if (isPressed)
+                rowBg = AppColours::primary.interpolatedWith(AppColours::surfaceRaised, 0.35f);
+
+            g.setColour(rowBg);
+            g.fillRect(0, rowY, keyWidth - 1, rowH);
+            g.setColour(AppColours::border);
+            g.drawHorizontalLine(rowY + rowH - 1, 0.0f, static_cast<float>(keyWidth));
+
+            const int line1H = juce::jmax(11, rowH / 2);
+            const int line2Y = rowY + line1H;
+            const int line2H = juce::jmax(10, rowH - line1H - 1);
+            const juce::String noteNameStr = MidiNoteEvent::getNoteName(noteNum);
+            const juce::String gmName = getGmDrumNameForNote(noteNum);
+
+            g.setColour(isPressed ? juce::Colours::white : AppColours::textSecondary);
+            g.setFont(9.5f);
+            g.drawText(noteNameStr, 4, rowY, keyWidth - 8, line1H, juce::Justification::centredLeft, false);
+
+            g.setColour(isPressed ? juce::Colours::white
+                                  : (gmName.isNotEmpty() ? AppColours::textPrimary : AppColours::textDisabled));
+            g.setFont(10.5f);
+            g.drawText(gmName.isNotEmpty() ? gmName : noteNameStr,
+                       4, line2Y, keyWidth - 8, line2H,
+                       juce::Justification::centredLeft, true);
+            continue;
+        }
+
+        // Standard chromatic / compact drum piano keys with pressed-key highlight
+        if (isBlackKey)
+        {
+            g.setColour(isPressed ? AppColours::primary : juce::Colours::black);
+            g.fillRect(0, rowY, blackKeyWidth, rowH);
+            if (isPressed)
+            {
+                g.setColour(AppColours::primary.withAlpha(0.28f));
+                g.fillRect(blackKeyWidth, rowY, juce::jmax(0, keyWidth - blackKeyWidth - 1), rowH);
+            }
+        }
+        else
+        {
+            g.setColour(isPressed ? AppColours::primary.interpolatedWith(juce::Colours::white, 0.35f)
+                                  : juce::Colours::white);
+            g.fillRect(0, rowY, keyWidth - 1, rowH);
+            g.setColour(AppColours::border);
+            g.drawHorizontalLine(rowY + rowH - 1, 0.0f, static_cast<float>(keyWidth));
+        }
+
+        const int noteInOctave = noteNum % 12;
+        if (twoLineMode)
+        {
+            const int line1H = juce::jmax(11, rowH / 2);
+            const int line2Y = rowY + line1H;
+            const int line2H = juce::jmax(10, rowH - line1H - 1);
+            const int labelX = isBlackKey ? (blackKeyWidth + 3) : 4;
+            const int labelW = juce::jmax(10, keyWidth - labelX - 3);
+            const juce::String noteNameStr = MidiNoteEvent::getNoteName(noteNum);
+
+            g.setColour(isBlackKey ? juce::Colours::white : juce::Colours::black);
+            g.setFont(10.0f);
+            g.drawText(noteNameStr, labelX, rowY, labelW, line1H, juce::Justification::centredLeft, true);
+
+            g.setColour(isBlackKey ? juce::Colours::lightgrey : juce::Colours::dimgrey);
+            g.setFont(9.0f);
+            g.drawText("MIDI " + juce::String(noteNum), labelX, line2Y, labelW, line2H,
+                       juce::Justification::centredLeft, true);
+        }
+        else if (drumMode || noteInOctave == 0 || vZoom >= 1.5f)
+        {
+            g.setColour(isBlackKey ? juce::Colours::white : juce::Colours::black);
+            g.setFont(juce::jlimit(7.5f, 10.0f, noteHeight - 2.0f));
+
+            const juce::String label = getKeyLabelForNote(noteNum);
+            const int labelX = isBlackKey ? blackKeyWidth + 2 : 2;
+            g.drawText(label, labelX, rowY, juce::jmax(8, keyWidth - labelX - 2), rowH,
+                       juce::Justification::centredLeft, true);
         }
     }
+
     g.setColour(AppColours::border);
-    g.drawVerticalLine(pianoKeyWidth - 1, 0.0f, (float)getHeight());
+    g.drawVerticalLine(keyWidth - 1, static_cast<float>(keyArea.getY()), static_cast<float>(keyArea.getBottom()));
 }
 
 void PianoRollComponent::drawGridLines(juce::Graphics& g)
@@ -1510,18 +2219,16 @@ void PianoRollComponent::drawGridLines(juce::Graphics& g)
     if (embeddedMode)
         return;
     
-    const int keyWidth = getEffectiveKeyWidth();
-    const int topOffset = getEffectiveTopOffset();
-    auto noteArea = getLocalBounds().withTrimmedLeft(keyWidth).withTrimmedTop(topOffset);
+    const auto noteArea = getGridArea();
     const double secondsPerBeat = getSecondsPerBeat();
-    if (secondsPerBeat <= 0.0)
+    if (secondsPerBeat <= 0.0 || noteArea.isEmpty())
         return;
 
-    float pixelsPerSecond = 100.0f * hZoom;
+    const float pixelsPerSecond = 100.0f * hZoom;
     const int gridDiv = getGridDivisionsPerBeat();
     
-    double startTime = juce::jmax(0.0, scrollX);
-    double endTime = scrollX + noteArea.getWidth() / pixelsPerSecond;
+    const double startTime = juce::jmax(0.0, scrollX);
+    const double endTime = scrollX + static_cast<double>(noteArea.getWidth()) / static_cast<double>(pixelsPerSecond);
     
     g.setColour(AppColours::border.withAlpha(0.3f));
 
@@ -1533,25 +2240,25 @@ void PianoRollComponent::drawGridLines(juce::Graphics& g)
     for (int subIndex = startSub; subIndex <= endSub; ++subIndex)
     {
         const double time = ((double)subIndex / (double)gridDiv) * secondsPerBeat;
-        float x = timeToX(time);
-        if (x >= keyWidth && x < getWidth())
+        const float x = timeToX(time);
+        if (x >= (float)noteArea.getX() && x < (float)noteArea.getRight())
         {
             const bool isBar = (subIndex % (gridDiv * 4)) == 0;
             const bool isBeat = (subIndex % gridDiv) == 0;
             if (isBar)
             {
                 g.setColour(AppColours::border.withAlpha(0.6f));
-                g.drawVerticalLine((int)x, (float)topOffset, (float)getHeight());
+                g.drawVerticalLine((int)x, (float)noteArea.getY(), (float)noteArea.getBottom());
             }
             else if (isBeat)
             {
                 g.setColour(AppColours::border.withAlpha(0.25f));
-                g.drawVerticalLine((int)x, (float)topOffset, (float)getHeight());
+                g.drawVerticalLine((int)x, (float)noteArea.getY(), (float)noteArea.getBottom());
             }
             else
             {
                 g.setColour(AppColours::border.withAlpha(0.12f));
-                g.drawVerticalLine((int)x, (float)topOffset, (float)getHeight());
+                g.drawVerticalLine((int)x, (float)noteArea.getY(), (float)noteArea.getBottom());
             }
         }
     }
@@ -1594,28 +2301,32 @@ void PianoRollComponent::drawLoopRegion(juce::Graphics& g)
     if (!hasLoopRegion())
         return;
     
+    const auto gridArea = getGridArea();
+    if (gridArea.isEmpty())
+        return;
+
     float startX = timeToX(loopRegionStart);
     float endX = timeToX(loopRegionEnd);
     
-    // Clamp to visible area
-    int keyWidth = getEffectiveKeyWidth();
-    startX = juce::jmax(startX, (float)keyWidth);
-    endX = juce::jmin(endX, (float)getWidth());
+    // Clamp to visible grid area
+    startX = juce::jmax(startX, static_cast<float>(gridArea.getX()));
+    endX = juce::jmin(endX, static_cast<float>(gridArea.getRight()));
     
     if (endX <= startX)
         return;
     
     // Draw loop region background (semi-transparent cyan) in the note grid below toolbar+ruler
-    const float loopTop = (float)getEffectiveTopOffset();
-    const float loopH = juce::jmax(0.0f, (float)getHeight() - loopTop);
+    const float loopTop = static_cast<float>(gridArea.getY());
+    const float loopBottom = static_cast<float>(gridArea.getBottom());
+    const float loopH = juce::jmax(0.0f, loopBottom - loopTop);
     juce::Colour loopColour = juce::Colour(0xFF00BCD4);  // Cyan
     g.setColour(loopColour.withAlpha(0.1f));
     g.fillRect(startX, loopTop, endX - startX, loopH);
     
     // Draw loop region borders
     g.setColour(loopColour.withAlpha(0.6f));
-    g.drawLine(startX, loopTop, startX, (float)getHeight(), 2.0f);
-    g.drawLine(endX, loopTop, endX, (float)getHeight(), 2.0f);
+    g.drawLine(startX, loopTop, startX, loopBottom, 2.0f);
+    g.drawLine(endX, loopTop, endX, loopBottom, 2.0f);
 }
 
 void PianoRollComponent::drawLoopBrackets(juce::Graphics& g)
@@ -1627,8 +2338,9 @@ void PianoRollComponent::drawLoopBrackets(juce::Graphics& g)
     float endX = timeToX(loopRegionEnd);
 
     const int keyWidth = getEffectiveKeyWidth();
-    startX = juce::jmax(startX, (float)keyWidth);
-    endX = juce::jmin(endX, (float)getWidth());
+    const int rightLimit = getWidth() - getEffectiveVScrollBarWidth();
+    startX = juce::jmax(startX, static_cast<float>(keyWidth));
+    endX = juce::jmin(endX, static_cast<float>(rightLimit));
     if (endX <= startX)
         return;
 
@@ -1654,11 +2366,16 @@ void PianoRollComponent::drawLoopBrackets(juce::Graphics& g)
 void PianoRollComponent::drawNotes(juce::Graphics& g)
 {
     const float noteHeight = whiteKeyHeight * vZoom;
-    const int keyWidth = getEffectiveKeyWidth();
-    const int topOffset = getEffectiveTopOffset();
+    const auto gridArea = getGridArea();
+    if (gridArea.isEmpty())
+        return;
+    const int keyWidth = gridArea.getX();
+    const int topOffset = gridArea.getY();
+    const int rightLimit = gridArea.getRight();
+    const int bottomLimit = gridArea.getBottom();
 
     juce::Graphics::ScopedSaveState clipState(g);
-    g.reduceClipRegion(getLocalBounds().withTrimmedLeft(keyWidth).withTrimmedTop(topOffset));
+    g.reduceClipRegion(gridArea);
 
     // Pass 1 (Standalone single-track mode): draw translucent non-editable Ghost Notes
     // from other tracks underneath the active track's notes for harmonic/rhythmic reference.
@@ -1676,8 +2393,8 @@ void PianoRollComponent::drawNotes(juce::Graphics& g)
             const float y = noteToY(note.noteNumber);
             float width = juce::jmax(2.0f, endX - x);
 
-            if (endX < keyWidth || x > getWidth()) continue;
-            if (y + noteHeight < topOffset || y > getHeight()) continue;
+            if (endX < keyWidth || x > rightLimit) continue;
+            if (y + noteHeight < topOffset || y > bottomLimit) continue;
 
             if (x < keyWidth)
             {
@@ -1707,8 +2424,8 @@ void PianoRollComponent::drawNotes(juce::Graphics& g)
         float y = noteToY(note.noteNumber);
         float width = juce::jmax(2.0f, endX - x);
         
-        if (endX < keyWidth || x > getWidth()) continue;
-        if (y + noteHeight < topOffset || y > getHeight()) continue;
+        if (endX < keyWidth || x > rightLimit) continue;
+        if (y + noteHeight < topOffset || y > bottomLimit) continue;
         
         if (x < keyWidth)
         {
@@ -1732,14 +2449,12 @@ void PianoRollComponent::drawNotes(juce::Graphics& g)
         // Draw note release tail (decay visualization)
         if (showReleaseTails && !isSelected)
         {
-            // Calculate release tail length (proportional to velocity)
             double releaseTime = defaultReleaseTime * (note.velocity / 127.0f);
             float releaseEndX = timeToX(note.endTime + releaseTime);
             float releaseWidth = releaseEndX - endX;
             
-            if (releaseWidth > 0 && releaseEndX <= getWidth())
+            if (releaseWidth > 0 && releaseEndX <= rightLimit)
             {
-                // Draw gradient tail showing decay
                 juce::ColourGradient gradient(
                     noteColour.withAlpha(0.6f), endX, y + noteHeight / 2,
                     noteColour.withAlpha(0.0f), releaseEndX, y + noteHeight / 2,
@@ -1764,27 +2479,48 @@ void PianoRollComponent::drawNotes(juce::Graphics& g)
     }
 
     // Pass 3: Glowing live-held recording preview bars (stretch in real time as pad/key is held)
-    if (!liveRecordedPreviews.empty())
+    const double secondsPerBeat = getSecondsPerBeat();
+    if (secondsPerBeat > 0.0)
     {
-        const double secondsPerBeat = getSecondsPerBeat();
-        if (secondsPerBeat > 0.0)
+        auto drawLivePreviewBar = [&](int midiNote, double startBeats, double lengthBeats)
         {
-            for (const auto& lp : liveRecordedPreviews)
+            const float x = timeToX(startBeats * secondsPerBeat);
+            const float endX = timeToX((startBeats + juce::jmax(1.0 / 32.0, lengthBeats)) * secondsPerBeat);
+            const float width = juce::jmax(6.0f, endX - x);
+            const float y = noteToY(midiNote);
+
+            if (x + width < keyWidth || x > rightLimit || y + noteHeight < topOffset || y > bottomLimit)
+                return;
+
+            const juce::Rectangle<float> liveRect(x, y + 1.0f, width, juce::jmax(2.0f, noteHeight - 2.0f));
+            g.setColour(AppColours::error.withAlpha(0.55f));
+            g.fillRoundedRectangle(liveRect, 2.5f);
+            g.setColour(AppColours::mpcAmber);
+            g.drawRoundedRectangle(liveRect, 2.5f, 1.4f);
+        };
+
+        for (const auto& lp : liveRecordedPreviews)
+            drawLivePreviewBar(lp.midiNote, lp.startBeats, lp.lengthBeats);
+
+        // Independent piano-key hold preview (never clobbered by Pad Deck's 30 Hz preview clear)
+        if (activePianoKeyHold.active)
+        {
+            const double bpm = juce::jmax(30.0, audioEngine.getNativeBpm());
+            const double rate = juce::jmax(0.25, audioEngine.getPlaybackRateRatio());
+            const double nowWall = juce::Time::getMillisecondCounterHiRes() * 0.001;
+            double liveBeats = juce::jmax(0.0, (nowWall - activePianoKeyHold.pressWallSeconds) * ((bpm * rate) / 60.0));
+            if (activePianoKeyHold.startedWhilePlaying && audioEngine.isPlaying())
             {
-                const float x = timeToX(lp.startBeats * secondsPerBeat);
-                const float endX = timeToX((lp.startBeats + juce::jmax(1.0 / 32.0, lp.lengthBeats)) * secondsPerBeat);
-                const float width = juce::jmax(6.0f, endX - x);
-                const float y = noteToY(lp.midiNote);
-
-                if (x + width < keyWidth || x > getWidth() || y + noteHeight < topOffset || y > getHeight())
-                    continue;
-
-                const juce::Rectangle<float> liveRect(x, y + 1.0f, width, noteHeight - 2.0f);
-                g.setColour(AppColours::error.withAlpha(0.55f));
-                g.fillRoundedRectangle(liveRect, 2.5f);
-                g.setColour(AppColours::mpcAmber);
-                g.drawRoundedRectangle(liveRect, 2.5f, 1.4f);
+                const double curBeat = audioEngine.getPlaybackPosition() * (bpm / 60.0);
+                if (curBeat >= activePianoKeyHold.startBeat)
+                    liveBeats = curBeat - activePianoKeyHold.startBeat;
             }
+            const double previewBeats = mmg::MpcPadSampler::computeHeldRecordedDurationBeats(
+                liveBeats,
+                getGridStepBeats(),
+                activePianoKeyHold.maxDurationBeats,
+                activePianoKeyHold.isGatedPlayMode);
+            drawLivePreviewBar(activePianoKeyHold.midiNote, activePianoKeyHold.startBeat, previewBeats);
         }
     }
 }
@@ -1799,12 +2535,14 @@ void PianoRollComponent::drawSelectionRect(juce::Graphics& g)
 
 void PianoRollComponent::drawPlayhead(juce::Graphics& g)
 {
-    float x = timeToX(playheadPosition);
-    const float topY = (float)getEffectiveToolbarHeight();
-    if (x >= getEffectiveKeyWidth() && x <= getWidth())
+    const float x = timeToX(playheadPosition);
+    const auto gridArea = getGridArea();
+    const float topY = static_cast<float>(getEffectiveToolbarHeight());
+    const float bottomY = static_cast<float>(gridArea.getBottom());
+    if (x >= static_cast<float>(gridArea.getX()) && x <= static_cast<float>(gridArea.getRight()))
     {
         g.setColour(AppColours::primary);
-        g.drawVerticalLine((int)x, topY, (float)getHeight());
+        g.drawVerticalLine((int)x, topY, bottomY);
         juce::Path triangle;
         triangle.addTriangle(x - 5, topY, x + 5, topY, x, topY + 8.0f);
         g.fillPath(triangle);
@@ -1815,8 +2553,11 @@ void PianoRollComponent::drawNoteTooltip(juce::Graphics& g)
 {
     if (hoveredNote == nullptr) return;
     
-    // Build tooltip with note info and bar:beat position
-    juce::String text = MidiNoteEvent::getNoteName(hoveredNote->noteNumber);
+    // Build tooltip with note/pad/drum label and bar:beat position
+    juce::String text = getKeyLabelForNote(hoveredNote->noteNumber);
+    const juce::String rawNote = MidiNoteEvent::getNoteName(hoveredNote->noteNumber);
+    if ((mpcPadMode || drumMode) && text != rawNote)
+        text += " (" + rawNote + ")";
     text += " | Vel: " + juce::String(hoveredNote->velocity);
     text += " | " + formatBarBeat(hoveredNote->startTime);
     text += " | " + juce::String(hoveredNote->getDuration() * 1000.0, 0) + "ms";
@@ -1828,7 +2569,8 @@ void PianoRollComponent::drawNoteTooltip(juce::Graphics& g)
     int x = (int)lastMousePos.x + 10;
     int y = (int)lastMousePos.y - textHeight - 5;
     
-    if (x + textWidth > getWidth()) x = getWidth() - textWidth - 5;
+    const int rightLimit = getWidth() - getEffectiveVScrollBarWidth();
+    if (x + textWidth > rightLimit) x = rightLimit - textWidth - 5;
     if (y < 0) y = (int)lastMousePos.y + 15;
     
     g.setColour(AppColours::surface);
@@ -1856,19 +2598,19 @@ double PianoRollComponent::xToTime(float x) const
 
 float PianoRollComponent::noteToY(int noteNumber) const
 {
-    const float noteHeight = whiteKeyHeight * vZoom;
-    const float topOffset = (float)getEffectiveTopOffset();
-    const float viewportCenterY = topOffset + ((float)getHeight() - topOffset) * 0.5f;
+    const float noteHeight = static_cast<float>(whiteKeyHeight) * vZoom;
+    const auto gridArea = getGridArea();
+    const float viewportCenterY = static_cast<float>(gridArea.getY()) + static_cast<float>(gridArea.getHeight()) * 0.5f;
     const int noteOffset = scrollY - noteNumber;
-    return viewportCenterY + noteOffset * noteHeight;
+    return viewportCenterY + static_cast<float>(noteOffset) * noteHeight;
 }
 
 int PianoRollComponent::yToNote(float y) const
 {
-    const float noteHeight = juce::jmax(1.0f, whiteKeyHeight * vZoom);
-    const float topOffset = (float)getEffectiveTopOffset();
-    const float viewportCenterY = topOffset + ((float)getHeight() - topOffset) * 0.5f;
-    const int noteOffset = (int)std::floor((y - viewportCenterY) / noteHeight);
+    const float noteHeight = juce::jmax(1.0f, static_cast<float>(whiteKeyHeight) * vZoom);
+    const auto gridArea = getGridArea();
+    const float viewportCenterY = static_cast<float>(gridArea.getY()) + static_cast<float>(gridArea.getHeight()) * 0.5f;
+    const int noteOffset = static_cast<int>(std::floor((y - viewportCenterY) / noteHeight));
     return juce::jlimit(getEffectiveMinNote(), getEffectiveMaxNote(), scrollY - noteOffset);
 }
 
@@ -1902,7 +2644,7 @@ juce::String PianoRollComponent::formatBarBeat(double timeSeconds) const
 
 MidiNoteEvent* PianoRollComponent::getNoteAt(juce::Point<float> position)
 {
-    if (position.x < getEffectiveKeyWidth() || position.y < getEffectiveTopOffset())
+    if (!getGridArea().toFloat().contains(position))
         return nullptr;
     float noteHeight = whiteKeyHeight * vZoom;
     
@@ -1993,10 +2735,24 @@ juce::ValueTree PianoRollComponent::resolveNoteStateNode(const MidiNoteEvent& no
 void PianoRollComponent::setEmbeddedMode(bool embedded)
 {
     const bool changed = (embeddedMode != embedded);
+    if (embedded && isPressingPianoKey)
+        finishPianoKeyPress(true);
+
     embeddedMode = embedded;
+    const bool showStandaloneControls = !embedded && !audioInspectorOverlayMode;
     trackSelector.setVisible(!embedded);
-    ghostNotesButton.setVisible(!embedded && !audioInspectorOverlayMode);
-    padDeckToggleButton.setVisible(!embedded && !audioInspectorOverlayMode);
+    ghostNotesButton.setVisible(showStandaloneControls);
+    padDeckToggleButton.setVisible(showStandaloneControls);
+    vZoomOutButton.setVisible(showStandaloneControls);
+    vZoomInButton.setVisible(showStandaloneControls);
+    zoomOutButton.setVisible(showStandaloneControls);
+    zoomFitButton.setVisible(showStandaloneControls);
+    zoomInButton.setVisible(showStandaloneControls);
+    followPlayheadButton.setVisible(showStandaloneControls);
+    hScrollBar.setVisible(showStandaloneControls);
+    vScrollBar.setVisible(showStandaloneControls);
+
+    resized();
     if (changed && projectState != nullptr)
         syncNotesFromState();
     else
@@ -2008,12 +2764,24 @@ void PianoRollComponent::setAudioInspectorOverlayMode(bool active)
     if (audioInspectorOverlayMode == active)
         return;
 
+    if (active && isPressingPianoKey)
+        finishPianoKeyPress(true);
+
     audioInspectorOverlayMode = active;
     if (!embeddedMode)
     {
+        const bool showStandaloneControls = !active;
         trackSelector.setVisible(true);
-        ghostNotesButton.setVisible(!active);
-        padDeckToggleButton.setVisible(!active);
+        ghostNotesButton.setVisible(showStandaloneControls);
+        padDeckToggleButton.setVisible(showStandaloneControls);
+        vZoomOutButton.setVisible(showStandaloneControls);
+        vZoomInButton.setVisible(showStandaloneControls);
+        zoomOutButton.setVisible(showStandaloneControls);
+        zoomFitButton.setVisible(showStandaloneControls);
+        zoomInButton.setVisible(showStandaloneControls);
+        followPlayheadButton.setVisible(showStandaloneControls);
+        hScrollBar.setVisible(showStandaloneControls);
+        vScrollBar.setVisible(showStandaloneControls);
     }
     if (active)
     {
@@ -2033,26 +2801,81 @@ void PianoRollComponent::resized()
         const int y = (toolbarHeight - controlH) / 2;
         const int totalW = getWidth();
         const int rightMargin = 6;
-        const int gap = (totalW >= 340) ? 6 : 4;
+        const int gap = (totalW >= 420) ? 5 : 3;
+
+        const bool showMiniControls = !audioInspectorOverlayMode;
+        int rightClusterLeft = totalW - rightMargin;
+        if (showMiniControls)
+        {
+            const int followW = (totalW >= 480) ? 46 : 40;
+            const int hBtnW = 22;
+            const int fitW = (totalW >= 480) ? 30 : 26;
+            const int vBtnW = 24;
+            const int tightGap = 2;
+
+            int rx = totalW - rightMargin;
+            rx -= followW;
+            followPlayheadButton.setBounds(rx, y, followW, controlH);
+
+            rx -= (4 + hBtnW);
+            zoomInButton.setBounds(rx, y, hBtnW, controlH);
+
+            rx -= (tightGap + fitW);
+            zoomFitButton.setBounds(rx, y, fitW, controlH);
+
+            rx -= (tightGap + hBtnW);
+            zoomOutButton.setBounds(rx, y, hBtnW, controlH);
+
+            rx -= (5 + vBtnW);
+            vZoomInButton.setBounds(rx, y, vBtnW, controlH);
+
+            rx -= (tightGap + vBtnW);
+            vZoomOutButton.setBounds(rx, y, vBtnW, controlH);
+
+            rightClusterLeft = rx - gap;
+        }
 
         // Hide "Track" text label on narrow widths so Track selector, Ghost, and 16 Pads always fit
         const int selectorX = (totalW >= 340) ? 62 : 24;
-        const int ghostW = (totalW >= 320) ? 60 : 48;
-        const int padW = (totalW >= 320) ? 72 : 58;
-        const int maxSelectorW = juce::jmax(64, totalW - selectorX - rightMargin - ghostW - padW - gap * 2);
-        const int desiredSelectorW = juce::jlimit(84, 210, totalW / 4);
+        const int ghostW = (totalW >= 460) ? 56 : 44;
+        const int padW = (totalW >= 460) ? 66 : 52;
+        const int leftBudget = juce::jmax(64, rightClusterLeft - selectorX);
+        const int reservedButtonsW = showMiniControls ? (ghostW + padW + gap * 2) : 0;
+        const int maxSelectorW = juce::jmax(64, leftBudget - reservedButtonsW);
+        const int desiredSelectorW = juce::jlimit(84, 200, totalW / 4);
         const int selectorW = juce::jmin(desiredSelectorW, maxSelectorW);
 
         trackSelector.setBounds(selectorX, y, selectorW, controlH);
 
-        const int ghostX = selectorX + selectorW + gap;
-        ghostNotesButton.setBounds(ghostX, y, ghostW, controlH);
+        if (showMiniControls)
+        {
+            const int ghostX = selectorX + selectorW + gap;
+            ghostNotesButton.setBounds(ghostX, y, ghostW, controlH);
 
-        const int padX = ghostX + ghostW + gap;
-        padDeckToggleButton.setBounds(padX, y, juce::jmin(padW, juce::jmax(48, totalW - padX - rightMargin)), controlH);
+            const int padX = ghostX + ghostW + gap;
+            padDeckToggleButton.setBounds(padX, y, juce::jmin(padW, juce::jmax(44, rightClusterLeft - padX)), controlH);
+        }
+
+        const bool showBars = shouldShowScrollBars();
+        hScrollBar.setVisible(showBars);
+        vScrollBar.setVisible(showBars);
+        if (showBars)
+        {
+            const int keyW = getEffectiveKeyWidth();
+            const int topOff = getEffectiveTopOffset();
+            const int sb = scrollBarThickness;
+            const int hW = juce::jmax(0, totalW - keyW - sb);
+            const int vH = juce::jmax(0, getHeight() - topOff - sb);
+            hScrollBar.setBounds(keyW, getHeight() - sb, hW, sb);
+            vScrollBar.setBounds(totalW - sb, topOff, sb, vH);
+            scrollY = clampScrollY(scrollY);
+            updateScrollBars();
+        }
     }
     else
     {
+        hScrollBar.setVisible(false);
+        vScrollBar.setVisible(false);
         if (!hasInitialVerticalFit)
             fitVerticalToNotes();
         else
@@ -2091,14 +2914,14 @@ void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
             return;
         }
 
-        // Piano keys area: audition the clicked note.
+        // Piano keys area: sustained press-and-hold audition & live/overdub recording.
         if (event.x <= getEffectiveKeyWidth())
         {
-            if (event.y < topOffset)
+            const auto gridArea = getGridArea();
+            if (event.y < topOffset || event.y >= gridArea.getBottom())
                 return;
             const int noteNum = yToNote(event.position.y);
-            const int targetTrack = (soloedTrack >= 0) ? soloedTrack : lastAuditionTrackIndex;
-            audioEngine.playNote(resolveAudioTrackIndex(targetTrack), noteNum, 0.85f);
+            startPianoKeyPress(noteNum, 0.85f);
             return;
         }
         
@@ -2204,6 +3027,17 @@ void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
 
 void PianoRollComponent::mouseDrag(const juce::MouseEvent& event)
 {
+    if (isPressingPianoKey)
+    {
+        const int nextNote = yToNote(event.position.y);
+        if (nextNote != activePianoKeyNote)
+        {
+            finishPianoKeyPress(false);
+            startPianoKeyPress(nextNote, 0.85f);
+        }
+        return;
+    }
+
     if (isScrubbingRuler)
     {
         double time = juce::jmax(0.0, xToTime(event.position.x));
@@ -2225,12 +3059,20 @@ void PianoRollComponent::mouseDrag(const juce::MouseEvent& event)
 
     if (isDragging) // Pan
     {
-        float deltaX = event.position.x - lastMousePos.x;
-        float deltaY = event.position.y - lastMousePos.y;
-        scrollX = juce::jmax(0.0, scrollX - deltaX / (100.0f * hZoom));
-        float noteHeight = whiteKeyHeight * vZoom;
-        scrollY = clampScrollY(scrollY + (int)(deltaY / noteHeight));
+        const float deltaX = event.position.x - lastMousePos.x;
+        const float deltaY = event.position.y - lastMousePos.y;
+        const double nextScrollX = juce::jlimit(0.0, getMaxScrollXSeconds(),
+                                                scrollX - static_cast<double>(deltaX) / (100.0 * static_cast<double>(hZoom)));
+        if (std::abs(nextScrollX - scrollX) > 1.0e-5)
+        {
+            scrollX = nextScrollX;
+            if (audioEngine.isPlaying() && followPlayhead)
+                setFollowPlayheadEnabled(false);
+        }
+        const float noteHeight = static_cast<float>(whiteKeyHeight) * vZoom;
+        scrollY = clampScrollY(scrollY + static_cast<int>(deltaY / juce::jmax(1.0f, noteHeight)));
         lastMousePos = event.position;
+        updateScrollBars();
         repaint();
         return;
     }
@@ -2405,8 +3247,14 @@ void PianoRollComponent::mouseDrag(const juce::MouseEvent& event)
     }
 }
 
-void PianoRollComponent::mouseUp(const juce::MouseEvent& event)
+void PianoRollComponent::mouseUp(const juce::MouseEvent& /*event*/)
 {
+    if (isPressingPianoKey)
+    {
+        finishPianoKeyPress(true);
+        return;
+    }
+
     if (isScrubbingRuler)
     {
         isScrubbingRuler = false;
@@ -2536,11 +3384,31 @@ void PianoRollComponent::mouseMove(const juce::MouseEvent& event)
 
 void PianoRollComponent::mouseWheelMove(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel)
 {
-    if (event.mods.isCtrlDown() || event.mods.isCommandDown())
+    auto panHorizontally = [this](double signedDelta, double speedMultiplier)
+    {
+        const double deltaSec = signedDelta * (speedMultiplier / juce::jmax(0.1, static_cast<double>(hZoom)));
+        const double maxX = getMaxScrollXSeconds();
+        const double nextX = juce::jlimit(0.0, maxX, scrollX + deltaSec);
+        scrollX = nextX;
+        if (audioEngine.isPlaying() && followPlayhead)
+            setFollowPlayheadEnabled(false);
+        updateScrollBars();
+        repaint();
+    };
+
+    const bool ctrlDown = event.mods.isCtrlDown() || event.mods.isCommandDown();
+    const bool shiftDown = event.mods.isShiftDown();
+    const bool altDown = event.mods.isAltDown() || juce::ModifierKeys::getCurrentModifiersRealtime().isAltDown();
+    const int toolbarH = getEffectiveToolbarHeight();
+    const int topOff = getEffectiveTopOffset();
+    const bool overTimeRuler = !embeddedMode && !audioInspectorOverlayMode
+                            && event.y >= toolbarH && event.y < topOff;
+
+    if (ctrlDown)
     {
         // Ctrl+scroll = horizontal zoom (time axis) - consistent with ArrangementView
-        float zoomFactor = wheel.deltaY > 0 ? 1.15f : 0.87f;
-        float newZoom = juce::jlimit(0.1f, 10.0f, hZoom * zoomFactor);
+        const float zoomFactor = wheel.deltaY > 0.0f ? 1.15f : 0.87f;
+        const float newZoom = juce::jlimit(0.1f, 10.0f, hZoom * zoomFactor);
         
         if (embeddedMode)
         {
@@ -2550,56 +3418,96 @@ void PianoRollComponent::mouseWheelMove(const juce::MouseEvent& event, const juc
         else
         {
             hZoom = newZoom;
+            updateScrollBars();
             repaint();
         }
+        return;
     }
-    else if (event.mods.isShiftDown())
+
+    if (overTimeRuler)
     {
+        // Direct scroll over the time ruler pans horizontally without needing any modifier key!
+        const double d = (std::abs(wheel.deltaY) > 1.0e-4f)
+            ? -static_cast<double>(wheel.deltaY)
+            : -static_cast<double>(wheel.deltaX);
+        if (std::abs(d) > 1.0e-5)
+            panHorizontally(d, 2.5);
+        return;
+    }
+
+    if (shiftDown)
+    {
+        // Windows WM_MOUSEHWHEEL translated from Shift+Wheel sends deltaX != 0, deltaY == 0
+        if (!embeddedMode && std::abs(wheel.deltaX) > 1.0e-4f && std::abs(wheel.deltaY) <= 1.0e-4f)
+        {
+            panHorizontally(-static_cast<double>(wheel.deltaX), 2.5);
+            return;
+        }
+
         // Shift+scroll = vertical zoom (note height)
-        float zoomFactor = wheel.deltaY > 0 ? 1.15f : 0.87f;
+        const int prevKeyW = getEffectiveKeyWidth();
+        const float zoomFactor = wheel.deltaY > 0.0f ? 1.15f : 0.87f;
         vZoom = juce::jlimit(0.5f, 4.0f, vZoom * zoomFactor);
         scrollY = clampScrollY(scrollY);
+        if (!embeddedMode && getEffectiveKeyWidth() != prevKeyW)
+            resized();
+        updateScrollBars();
         repaint();
+        return;
     }
-    else
+
+    if (embeddedMode)
     {
-        if (embeddedMode)
+        if (std::abs(wheel.deltaY) > 0.0001f)
         {
-            if (std::abs(wheel.deltaY) > 0.0001f)
+            const int step = (wheel.deltaY > 0.0f ? 1 : -1)
+                           * juce::jmax(1, (int)std::round(std::abs(wheel.deltaY) * 6.0f));
+            const int nextScrollY = clampScrollY(scrollY + step);
+            if (nextScrollY != scrollY)
             {
-                const int step = (wheel.deltaY > 0.0f ? 1 : -1)
-                               * juce::jmax(1, (int)std::round(std::abs(wheel.deltaY) * 6.0f));
-                const int nextScrollY = clampScrollY(scrollY + step);
-                if (nextScrollY != scrollY)
-                {
-                    scrollY = nextScrollY;
-                    repaint();
-                    return;
-                }
+                scrollY = nextScrollY;
+                repaint();
+                return;
             }
-
-            // Already at top/bottom boundary of this track's playable keys: forward to ArrangementView
-            if (auto* parent = getParentComponent())
-                parent->mouseWheelMove(event.getEventRelativeTo(parent), wheel);
-            return;
         }
 
-        if (event.mods.isAltDown())
-        {
-            // Alt+scroll = horizontal pan for standard vertical mouse wheels
-            const double deltaSec = -(double)wheel.deltaY * (2.5 / juce::jmax(0.1, (double)hZoom));
-            scrollX = juce::jmax(0.0, scrollX + deltaSec);
-            repaint();
-            return;
-        }
-
-        if (std::abs(wheel.deltaX) > 0.001f)
-            scrollX = juce::jmax(0.0, scrollX - wheel.deltaX * 2.0);
-        
-        int scrollAmount = (int)(wheel.deltaY * 8);
-        scrollY = clampScrollY(scrollY + scrollAmount);
-        repaint();
+        // Already at top/bottom boundary of this track's playable keys: forward to ArrangementView
+        if (auto* parent = getParentComponent())
+            parent->mouseWheelMove(event.getEventRelativeTo(parent), wheel);
+        return;
     }
+
+    if (altDown)
+    {
+        // Bulletproof Windows Alt+Wheel horizontal pan: consume BOTH deltaY and deltaX (WM_MOUSEHWHEEL)
+        const double d = (std::abs(wheel.deltaY) > 1.0e-4f)
+            ? -static_cast<double>(wheel.deltaY)
+            : -static_cast<double>(wheel.deltaX);
+        if (std::abs(d) > 1.0e-5)
+            panHorizontally(d, 2.5);
+        return;
+    }
+
+    bool changed = false;
+    if (std::abs(wheel.deltaX) > 0.001f)
+    {
+        panHorizontally(-static_cast<double>(wheel.deltaX), 2.0);
+        changed = true;
+    }
+
+    if (std::abs(wheel.deltaY) > 0.0001f)
+    {
+        const int scrollAmount = static_cast<int>(wheel.deltaY * 8.0f);
+        if (scrollAmount != 0)
+        {
+            scrollY = clampScrollY(scrollY + scrollAmount);
+            updateScrollBars();
+            changed = true;
+        }
+    }
+
+    if (changed)
+        repaint();
 }
 
 void PianoRollComponent::mouseExit(const juce::MouseEvent& /*event*/)
@@ -2615,10 +3523,10 @@ void PianoRollComponent::mouseExit(const juce::MouseEvent& /*event*/)
 //==============================================================================
 void PianoRollComponent::ensurePlayheadVisible(bool alignLeftWhenBehind)
 {
-    if (embeddedMode)
+    if (embeddedMode || !followPlayhead)
         return;
 
-    const int viewW = getWidth() - getEffectiveKeyWidth();
+    const int viewW = getGridArea().getWidth();
     if (viewW <= 40)
         return;
 
@@ -2627,6 +3535,7 @@ void PianoRollComponent::ensurePlayheadVisible(bool alignLeftWhenBehind)
     if (visibleSeconds <= 0.0)
         return;
 
+    const double prevScrollX = scrollX;
     if (playheadPosition < scrollX)
     {
         if (playheadPosition <= 0.01 || alignLeftWhenBehind)
@@ -2638,6 +3547,9 @@ void PianoRollComponent::ensurePlayheadVisible(bool alignLeftWhenBehind)
     {
         scrollX = juce::jmax(0.0, playheadPosition - visibleSeconds * 0.15);
     }
+
+    if (std::abs(scrollX - prevScrollX) > 1.0e-5)
+        updateScrollBars();
 }
 
 void PianoRollComponent::transportStateChanged(mmg::AudioEngine::TransportState newState)
@@ -2648,6 +3560,8 @@ void PianoRollComponent::transportStateChanged(mmg::AudioEngine::TransportState 
             return;
         if (newState == mmg::AudioEngine::TransportState::Stopped)
         {
+            if (safeThis->activePianoKeyHold.active && safeThis->activePianoKeyHold.startedWhilePlaying)
+                safeThis->finishPianoKeyPress(true);
             safeThis->playheadPosition = 0.0;
             safeThis->ensurePlayheadVisible(true);
         }
@@ -2680,6 +3594,21 @@ void PianoRollComponent::playbackPositionChanged(double positionSeconds)
 
 void PianoRollComponent::timerCallback()
 {
+    if (activePianoKeyHold.active && activePianoKeyHold.startedWhilePlaying)
+    {
+        if (!audioEngine.isPlaying())
+        {
+            finishPianoKeyPress(true);
+        }
+        else
+        {
+            const double bpm = juce::jmax(30.0, audioEngine.getNativeBpm());
+            const double curBeat = audioEngine.getPlaybackPosition() * (bpm / 60.0);
+            if (curBeat + 0.05 < activePianoKeyHold.startBeat)
+                finishPianoKeyPress(true);
+        }
+    }
+
     if (!isShowing())
         return;
 
@@ -2687,6 +3616,10 @@ void PianoRollComponent::timerCallback()
     {
         playheadPosition = audioEngine.getPlaybackPosition();
         ensurePlayheadVisible(false);
+        repaint();
+    }
+    else if (activePianoKeyHold.active)
+    {
         repaint();
     }
 }
@@ -2700,12 +3633,26 @@ void PianoRollComponent::removeListener(Listener* listener) { listeners.remove(l
 void PianoRollComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property)
 {
     if (tree.hasType(Project::IDs::NOTE))
+    {
         syncNotesFromState();
-    else if (tree.hasType(Project::IDs::TRACK)
-             && (property == Project::IDs::name || property == Project::IDs::trackType))
-        updateTrackList();
+    }
+    else if (tree.hasType(Project::IDs::MPC_PADS) || tree.hasType(Project::IDs::PAD))
+    {
+        repaint();
+    }
+    else if (tree.hasType(Project::IDs::TRACK))
+    {
+        if (property == Project::IDs::name || property == Project::IDs::trackType)
+            updateTrackList();
+        if (property == Project::IDs::mpcKitName
+            || property == Project::IDs::mpcKitPath
+            || property == Project::IDs::instrumentId)
+            repaint();
+    }
     else if (tree.hasType(Project::IDs::AUDIO_CLIP) && property == Project::IDs::path)
+    {
         updateTrackList();
+    }
 }
 
 void PianoRollComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::ValueTree& child)
@@ -2715,6 +3662,8 @@ void PianoRollComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::Valu
         syncNotesFromState();
     else if (child.hasType(Project::IDs::TRACK) || child.hasType(Project::IDs::AUDIO_CLIP))
         syncNotesFromState();
+    else if (child.hasType(Project::IDs::MPC_PADS) || child.hasType(Project::IDs::PAD))
+        repaint();
 }
 
 void PianoRollComponent::valueTreeChildRemoved(juce::ValueTree& parent, juce::ValueTree& child, int index)
@@ -2724,6 +3673,8 @@ void PianoRollComponent::valueTreeChildRemoved(juce::ValueTree& parent, juce::Va
         syncNotesFromState();
     else if (child.hasType(Project::IDs::TRACK) || child.hasType(Project::IDs::AUDIO_CLIP))
         syncNotesFromState();
+    else if (child.hasType(Project::IDs::MPC_PADS) || child.hasType(Project::IDs::PAD))
+        repaint();
 }
 
 void PianoRollComponent::valueTreeChildOrderChanged(juce::ValueTree&, int, int) {}

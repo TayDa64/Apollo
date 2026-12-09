@@ -107,8 +107,34 @@ public:
     /** Stop any active preview playback or live capture cleanly. */
     void stopAllActivity();
 
+    /** Switch active capture source sub-tab (App/System, Mic/Resample, or YouTube URL). */
+    void setCaptureTab(CaptureTab tab);
+    CaptureTab getActiveCaptureTab() const noexcept { return activeCaptureTab; }
+
+    /** Prefill the YouTube capture tab with URL, start, and duration (typed API for Studio Browser sync). */
+    void prefillYouTubeSection(const juce::String& url,
+                               double startSeconds,
+                               double durationSeconds,
+                               double videoDurationSeconds = 0.0);
+
+    // Slice 18C test getters & helpers
+    juce::String getYouTubeUrlText() const { return urlEditor.getText(); }
+    juce::String getYouTubeStartText() const { return urlStartEditor.getText(); }
+    juce::String getYouTubeEndText() const { return urlEndEditor.getText(); }
+    double getYouTubeDurationSeconds() const;
+    bool hasCleanYouTubeAndWaveBarLayoutForTest() const;
+    void triggerYouTubeSyncButtonForTest();
+
+    /** Headless test helper: apply current slices to pads (or create a new Sample Track). */
+    bool triggerApplySlicesToPadsForTest(bool createNewSampleTrack = false)
+    {
+        return applySlicesToPads(createNewSampleTrack);
+    }
+
     // Callbacks to parent MpcPadDeckComponent
     std::function<void(bool shouldPopOut)> onPopOutRequested;
+    std::function<void()> onRequestBrowserSync;
+    std::function<int(const juce::String& sampleName, bool createNewSampleTrack)> onPrepareTrackForApply;
     std::function<void(int padsAssigned,
                        const juce::String& sampleName,
                        bool createNewSampleTrack,
@@ -151,8 +177,11 @@ private:
     // Internal helpers
     void browseAndLoadAudioFile();
     void refreshAudioAppsList();
-    void setCaptureTab(CaptureTab tab);
     void setChopMode(ChopMode mode);
+    void syncYouTubeDurationComboToSpan(double durSec);
+    void syncYouTubeEndFromStartAndDuration();
+    void syncYouTubeDurationFromStartEnd();
+    void autoExtractYouTubeTimestampIfStartZero();
     void runCurrentAutoChop();
     void startLazyChop();
     bool applySlicesToPads(bool createNewSampleTrack = false);
@@ -250,9 +279,16 @@ private:
 
     // Capture strip: YouTube / Audio URL
     juce::TextEditor urlEditor;
+    juce::Label urlStartLabel;
     juce::TextEditor urlStartEditor;
+    juce::Label urlEndLabel;
+    juce::TextEditor urlEndEditor;
     juce::ComboBox urlDurationCombo;
+    juce::TextButton urlSyncFromBrowserButton { "Sync" };
     juce::TextButton urlGrabButton { "Grab" };
+    bool syncingYouTubeRangeControls = false;
+    double activeYouTubeDurationSec = 30.0;
+    double lastKnownVideoDurationSec = 0.0;
 
     // Waveform toolbar controls
     juce::TextButton playPreviewButton { "Play" };

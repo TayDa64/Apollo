@@ -261,6 +261,33 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     // Create togglable Akai MPC 16-Pad Deck (docks cleanly inside Piano Roll tab)
     mpcPadDeck = std::make_unique<MpcPadDeckComponent>(audioEngine, &appState.getProjectState());
     mpcPadDeck->addListener(this);
+    if (auto* chopEditor = mpcPadDeck->getChopEditor())
+    {
+        chopEditor->onRequestBrowserSync = [this]() {
+            if (studioBrowser == nullptr || mpcPadDeck == nullptr)
+                return;
+            auto* chop = mpcPadDeck->getChopEditor();
+            if (chop == nullptr)
+                return;
+            const auto sel = studioBrowser->resolveCurrentSamplerSelection();
+            if (sel.url.isEmpty())
+            {
+                const juce::String msg = "No active Studio Browser URL to sync";
+                infoLabel.setText(msg, juce::dontSendNotification);
+                listeners.call([&msg](Listener& l) { l.statusMessageRequested(msg, false); });
+                return;
+            }
+            chop->prefillYouTubeSection(sel.url, sel.startSeconds, sel.durationSeconds, sel.videoDurationSeconds);
+            const double clampedStart = (std::isfinite(sel.startSeconds) && sel.startSeconds > 0.0) ? sel.startSeconds : 0.0;
+            const double resolvedDur = chop->getYouTubeDurationSeconds();
+            const juce::String msg = "Synced Sampler from Browser -> "
+                + mmg::MpcSampleCaptureEngine::formatTimestamp(clampedStart)
+                + " - "
+                + mmg::MpcSampleCaptureEngine::formatTimestamp(clampedStart + resolvedDur);
+            infoLabel.setText(msg, juce::dontSendNotification);
+            listeners.call([&msg](Listener& l) { l.statusMessageRequested(msg, false); });
+        };
+    }
     addChildComponent(*mpcPadDeck);
     
     // Create waveform visualizer
@@ -293,9 +320,11 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     studioBrowser->onPopOutRequested = [this]() {
         listeners.call(&Listener::browserPopOutRequested);
     };
-    studioBrowser->onSendToSamplerRequested = [this](const juce::String& url) {
-        listeners.call([&](Listener& l) { l.browserSendToSamplerRequested(url); });
+    studioBrowser->onSendSelectionToSamplerRequested = [this](const StudioBrowserComponent::SamplerCaptureSelection& sel) {
+        sendSelectionToSampler(sel);
     };
+    // Leave legacy studioBrowser->onSendToSamplerRequested unbound so MainComponent::browserSendToSamplerRequested
+    // does not double-prefill and clobber the explicit Start/End selection resolved by StudioBrowserComponent.
     studioBrowser->onAnalyzeUrlRequested = [this](const juce::String& url) {
         listeners.call([&](Listener& l) { l.browserAnalyzeUrlRequested(url); });
     };
@@ -1359,28 +1388,106 @@ void VisualizationPanel::updatePianoRollDrumModeForCurrentSoloTrack()
 
     const int solo = pianoRoll->getSoloedTrack();
     bool shouldBeDrum = false;
+    bool isMpcTrack = false;
     if (solo >= 0 && solo < trackIsDrumKit.size())
     {
         shouldBeDrum = trackIsDrumKit[solo];
     }
 
-    // Also infer drum mode from ProjectState track metadata (MIDI channel 9 / track name)
-    if (!shouldBeDrum && solo >= 0)
+    // Detect dedicated MPC/Sample pad tracks AND infer drum mode from ProjectState track metadata
+    if (solo >= 0)
     {
+        int audioCh = solo;
+        juce::String instId;
         auto trackNode = appState.getProjectState().getTrackNode(solo);
         if (trackNode.isValid())
         {
+            if (trackNode.hasProperty(Project::IDs::midiChannel))
+                audioCh = juce::jlimit(0, 15, (int)trackNode.getProperty(Project::IDs::midiChannel));
             const int midiCh = (int)trackNode.getProperty(Project::IDs::midiChannel, -1);
             const auto trackName = trackNode.getProperty(Project::IDs::name).toString();
-            const auto instId = trackNode.getProperty(Project::IDs::instrumentId).toString();
-            if (midiCh == 9 || instId == "mpc_pads"
-                || trackName.containsIgnoreCase("drum") || trackName.containsIgnoreCase("kit")
-                || trackName.containsIgnoreCase("perc") || trackName.containsIgnoreCase("sample"))
+            instId = trackNode.getProperty(Project::IDs::instrumentId).toString();
+            if (!shouldBeDrum
+                && (midiCh == 9
+                    || trackName.containsIgnoreCase("drum") || trackName.containsIgnoreCase("kit")
+                    || trackName.containsIgnoreCase("perc") || trackName.containsIgnoreCase("sample")))
+            {
                 shouldBeDrum = true;
+            }
+        }
+
+        if (instId.isEmpty() && solo < trackInstrumentIds.size())
+            instId = trackInstrumentIds[solo];
+
+        const bool isAudio = trackNode.isValid() && Project::ProjectState::isAudioTrack(trackNode);
+        if (!isAudio && audioCh >= 0 && audioCh < 16)
+        {
+            isMpcTrack = (instId == "mpc_pads")
+                || audioEngine.isTrackMpcSampleOnly(audioCh)
+                || (audioEngine.getMpcPadPlaybackTrack() == audioCh
+                    && audioEngine.getMpcPadSamplerForTrack(audioCh).hasAnyCustomSamples());
         }
     }
 
-    pianoRoll->setDrumMode(shouldBeDrum);
+    pianoRoll->setMpcPadMode(isMpcTrack);
+    pianoRoll->setDrumMode(!isMpcTrack && shouldBeDrum);
+}
+
+bool VisualizationPanel::isMidiRecordOrOverdubArmed() const noexcept
+{
+    return mpcPadDeck != nullptr
+        && (mpcPadDeck->isStepRecordEnabled() || mpcPadDeck->isOverdubEnabled());
+}
+
+void VisualizationPanel::setMidiRecordOverdubState(bool rec, bool ovr)
+{
+    if (isSyncingMidiRecordState)
+        return;
+
+    juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
+    const bool nextRec = rec;
+    const bool nextOvr = ovr && !rec;
+    const int targetProjIdx = (pianoRoll != nullptr && pianoRoll->getSoloedTrack() >= 0)
+        ? pianoRoll->getSoloedTrack()
+        : juce::jmax(0, selectedTrackIndex);
+
+    if (arrangementView != nullptr)
+    {
+        arrangementView->setMidiTrackRecordOverdubState(
+            (nextRec || nextOvr) ? targetProjIdx : -1,
+            nextRec,
+            nextOvr);
+    }
+
+    if (mpcPadDeck != nullptr)
+    {
+        const juce::String msg = nextRec
+            ? "Record ON: MIDI/Pad hits record into active track"
+            : (nextOvr ? "Overdub ON: layering new hits over active track" : "Record/Overdub OFF");
+        mpcPadDeck->setRecordOverdubState(nextRec, nextOvr, msg);
+    }
+    else
+    {
+        audioEngine.setRecordingArmed(nextRec || nextOvr);
+    }
+}
+
+void VisualizationPanel::syncMidiRecordPillToFocusedTrack(int projectTrackIndex)
+{
+    if (isSyncingMidiRecordState || projectTrackIndex < 0)
+        return;
+    if (appState.getProjectState().isTrackAudio(projectTrackIndex))
+        return;
+    if (mpcPadDeck == nullptr || arrangementView == nullptr)
+        return;
+
+    const bool rec = mpcPadDeck->isStepRecordEnabled();
+    const bool ovr = mpcPadDeck->isOverdubEnabled();
+    if (!rec && !ovr)
+        return;
+
+    juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
+    arrangementView->setMidiTrackRecordOverdubState(projectTrackIndex, rec, ovr);
 }
 
 void VisualizationPanel::syncMpcPadDeckTrackContext()
@@ -1456,6 +1563,8 @@ void VisualizationPanel::refreshMpcPadsFromProjectState()
     }
     updateDefaultSynthControlsVisibility();
     updatePianoRollDrumModeForCurrentSoloTrack();
+    if (pianoRoll != nullptr)
+        pianoRoll->repaint();
 }
 
 VisualizationPanel::~VisualizationPanel()
@@ -1464,6 +1573,14 @@ VisualizationPanel::~VisualizationPanel()
     stopStemAuditionIfActive();
     stopSynthAuditionIfActive();
     appState.getProjectState().removeStateListener(this);
+
+    if (mpcPadDeck != nullptr)
+    {
+        if (auto* chopEditor = mpcPadDeck->getChopEditor())
+            chopEditor->onRequestBrowserSync = nullptr;
+    }
+    if (studioBrowser != nullptr)
+        studioBrowser->onSendSelectionToSamplerRequested = nullptr;
 
     if (synthInspector != nullptr)
     {
@@ -1962,9 +2079,9 @@ void VisualizationPanel::setBrowserPoppedOut(bool poppedOut)
     repaint();
 }
 
-bool VisualizationPanel::sendUrlToSampler(const juce::String& url)
+bool VisualizationPanel::sendSelectionToSampler(const StudioBrowserComponent::SamplerCaptureSelection& sel)
 {
-    const auto trimmed = url.trim();
+    const auto trimmed = sel.url.trim();
     if (trimmed.isEmpty() || mpcPadDeck == nullptr)
         return false;
 
@@ -1973,75 +2090,38 @@ bool VisualizationPanel::sendUrlToSampler(const juce::String& url)
         pianoRoll->setPadDeckVisible(true);
     pianoRollPadDeckToggled(true);
 
-    // Activate Chop view on the MPC Pad Deck
-    for (int i = 0; i < mpcPadDeck->getNumChildComponents(); ++i)
-    {
-        if (auto* btn = dynamic_cast<juce::TextButton*>(mpcPadDeck->getChildComponent(i)))
-        {
-            if (btn->getButtonText().equalsIgnoreCase("Chop"))
-            {
-                btn->triggerClick();
-                break;
-            }
-        }
-    }
-
-    // Locate MpcSampleChopComponent (docked child of mpcPadDeck or popped-out top-level window)
-    MpcSampleChopComponent* chopComp = nullptr;
-    for (int i = 0; i < mpcPadDeck->getNumChildComponents(); ++i)
-    {
-        if (auto* found = dynamic_cast<MpcSampleChopComponent*>(mpcPadDeck->getChildComponent(i)))
-        {
-            chopComp = found;
-            break;
-        }
-    }
-    if (chopComp == nullptr)
-    {
-        auto& desktop = juce::Desktop::getInstance();
-        for (int i = 0; i < desktop.getNumComponents(); ++i)
-        {
-            if (auto* win = dynamic_cast<juce::DocumentWindow*>(desktop.getComponent(i)))
-            {
-                if (auto* found = dynamic_cast<MpcSampleChopComponent*>(win->getContentComponent()))
-                {
-                    chopComp = found;
-                    break;
-                }
-            }
-        }
-    }
-    if (chopComp == nullptr)
+    mpcPadDeck->showChopView();
+    auto* chop = mpcPadDeck->getChopEditor();
+    if (chop == nullptr)
         return false;
 
-    // Switch to YouTube / URL capture tab and prefill URL input
-    for (int i = 0; i < chopComp->getNumChildComponents(); ++i)
-    {
-        if (auto* btn = dynamic_cast<juce::TextButton*>(chopComp->getChildComponent(i)))
-        {
-            if (btn->getButtonText().equalsIgnoreCase("YouTube"))
-            {
-                btn->triggerClick();
-                break;
-            }
-        }
-    }
+    chop->prefillYouTubeSection(trimmed, sel.startSeconds, sel.durationSeconds, sel.videoDurationSeconds);
 
-    for (int i = 0; i < chopComp->getNumChildComponents(); ++i)
-    {
-        if (auto* editor = dynamic_cast<juce::TextEditor*>(chopComp->getChildComponent(i)))
-        {
-            if (editor->getTextToShowWhenEmpty().containsIgnoreCase("YouTube")
-                || editor->getTextToShowWhenEmpty().containsIgnoreCase("URL"))
-            {
-                editor->setText(trimmed, true);
-                editor->grabKeyboardFocus();
-                return true;
-            }
-        }
-    }
+    const double clampedStart = (std::isfinite(sel.startSeconds) && sel.startSeconds > 0.0) ? sel.startSeconds : 0.0;
+    const double resolvedDur = chop->getYouTubeDurationSeconds();
+    const juce::String msg = "Sent to Live Sampler: "
+        + mmg::MpcSampleCaptureEngine::formatTimestamp(clampedStart) + " - "
+        + mmg::MpcSampleCaptureEngine::formatTimestamp(clampedStart + resolvedDur)
+        + " -> " + trimmed;
+    infoLabel.setText(msg, juce::dontSendNotification);
+    listeners.call([&msg](Listener& l) { l.statusMessageRequested(msg, false); });
+    return true;
+}
 
-    return false;
+bool VisualizationPanel::sendUrlToSampler(const juce::String& url)
+{
+    const auto trimmed = url.trim();
+    if (trimmed.isEmpty())
+        return false;
+
+    StudioBrowserComponent::SamplerCaptureSelection sel;
+    sel.url = trimmed;
+    sel.startSeconds = mmg::MpcSampleCaptureEngine::extractUrlStartSeconds(trimmed);
+    sel.durationSeconds = 30.0;
+    sel.hasExplicitStart = (sel.startSeconds > 0.0);
+    sel.hasExplicitDuration = false;
+    sel.videoDurationSeconds = 0.0;
+    return sendSelectionToSampler(sel);
 }
 
 void VisualizationPanel::refreshRecentFiles()
@@ -2377,6 +2457,8 @@ void VisualizationPanel::pianoRollSoloTrackChanged(int soloedTrack)
         updateDefaultSynthControlsVisibility();
     }
     syncMpcPadDeckTrackContext();
+    if (soloedTrack >= 0)
+        syncMidiRecordPillToFocusedTrack(soloedTrack);
 }
 
 void VisualizationPanel::pianoRollPadDeckToggled(bool visible)
@@ -2426,6 +2508,37 @@ double VisualizationPanel::mpcPadRequestStepRecordAnchorBeat()
 double VisualizationPanel::mpcPadRequestGridStepBeats()
 {
     return pianoRoll ? pianoRoll->getGridStepBeats() : 0.25;
+}
+
+int VisualizationPanel::mpcPrepareTrackForChopApply(const juce::String& sampleName, bool createNewSampleTrack)
+{
+    mpcChopsAppliedToTrack(sampleName, createNewSampleTrack);
+
+    const int projTrack = (pianoRoll != nullptr && pianoRoll->getSoloedTrack() >= 0)
+        ? pianoRoll->getSoloedTrack()
+        : juce::jmax(0, selectedTrackIndex);
+
+    int audioTrack = projTrack;
+    auto trackNode = appState.getProjectState().getTrackNode(projTrack);
+    if (trackNode.isValid() && trackNode.hasProperty(Project::IDs::midiChannel))
+        audioTrack = juce::jlimit(0, 15, (int)trackNode.getProperty(Project::IDs::midiChannel));
+
+    return juce::jlimit(0, 15, audioTrack);
+}
+
+void VisualizationPanel::mpcPadRecordOverdubStateChanged(int projectTrackIndex, bool rec, bool ovr)
+{
+    if (isSyncingMidiRecordState)
+        return;
+
+    juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
+    if (arrangementView != nullptr)
+    {
+        arrangementView->setMidiTrackRecordOverdubState(
+            (rec || ovr) ? projectTrackIndex : -1,
+            rec,
+            ovr);
+    }
 }
 
 void VisualizationPanel::mpcChopsAppliedToTrack(const juce::String& sampleName, bool createNewSampleTrack)
@@ -2485,6 +2598,10 @@ void VisualizationPanel::mpcChopsAppliedToTrack(const juce::String& sampleName, 
             newTrackNode.setProperty(Project::IDs::name, sampleTrackName, nullptr);
             newTrackNode.setProperty(Project::IDs::midiChannel, freeCh, nullptr);
             newTrackNode.setProperty(Project::IDs::instrumentId, "mpc_pads", nullptr);
+            if (cleanSample.isNotEmpty())
+                newTrackNode.setProperty(Project::IDs::mpcKitName, cleanSample, nullptr);
+            if (newTrackNode.hasProperty(Project::IDs::mpcKitPath))
+                newTrackNode.removeProperty(Project::IDs::mpcKitPath, nullptr);
         }
 
         if (auto* hdr = trackList.getTrackHeader(newTrackIdx))
@@ -2520,6 +2637,8 @@ void VisualizationPanel::mpcChopsAppliedToTrack(const juce::String& sampleName, 
         updateDefaultSynthControlsVisibility();
         updatePianoRollDrumModeForCurrentSoloTrack();
         syncMpcPadDeckTrackContext();
+        if (pianoRoll != nullptr)
+            pianoRoll->repaint();
         return;
     }
 
@@ -2540,6 +2659,8 @@ void VisualizationPanel::mpcChopsAppliedToTrack(const juce::String& sampleName, 
         if (curInst.isEmpty() || curInst == "default_sine" || curInst == "mpc_pads")
         {
             trackNode.setProperty(Project::IDs::instrumentId, "mpc_pads", nullptr);
+            if (cleanSample.isNotEmpty())
+                trackNode.setProperty(Project::IDs::mpcKitName, cleanSample, nullptr);
             audioEngine.setTrackMpcSampleOnly(audioTrack, true);
 
             const auto curName = trackNode.getProperty(Project::IDs::name).toString();
@@ -2573,6 +2694,8 @@ void VisualizationPanel::mpcChopsAppliedToTrack(const juce::String& sampleName, 
     updateDefaultSynthControlsVisibility();
     updatePianoRollDrumModeForCurrentSoloTrack();
     syncMpcPadDeckTrackContext();
+    if (pianoRoll != nullptr)
+        pianoRoll->repaint();
 }
 
 void VisualizationPanel::mpcPadNotesBatchRecorded(const std::vector<mmg::MpcRecordedNoteEvent>& events,
@@ -2799,6 +2922,7 @@ void VisualizationPanel::arrangementTrackSelected(int trackIndex)
     }
 
     syncMpcPadDeckTrackContext();
+    syncMidiRecordPillToFocusedTrack(trackIndex);
 }
 
 void VisualizationPanel::arrangementTrackPianoRollRequested(int trackIndex)
@@ -2851,15 +2975,88 @@ void VisualizationPanel::arrangementTrackInstrumentSelected(int trackIndex, cons
 
     // Resolve audio MIDI channel for this project track
     int audioTrackIndex = trackIndex;
+    auto trackNode = appState.getProjectState().getTrackNode(trackIndex);
+    if (trackNode.isValid() && trackNode.hasProperty(Project::IDs::midiChannel))
+        audioTrackIndex = juce::jlimit(0, 15, (int)trackNode.getProperty(Project::IDs::midiChannel));
+
+    // Slice 18B: Intercept saved user Sample Kit selection ("mpc_kit:<fullPath>") locally
+    if (instrumentId.startsWithIgnoreCase("mpc_kit:"))
     {
-        auto trackNode = appState.getProjectState().getTrackNode(trackIndex);
-        if (trackNode.isValid())
+        const juce::File xpmFile(instrumentId.substring(8).trim());
+        const auto res = audioEngine.loadMpcPadXpmKitForTrack(audioTrackIndex, xpmFile);
+        if (!res.success)
         {
-            trackNode.setProperty(Project::IDs::instrumentId, instrumentId.isEmpty() ? "default_sine" : instrumentId, nullptr);
-            if (trackNode.hasProperty(Project::IDs::midiChannel))
-                audioTrackIndex = juce::jlimit(0, 15, (int)trackNode.getProperty(Project::IDs::midiChannel));
+            const juce::String err = "Failed to load Sample Kit: "
+                + (res.errorMessage.isNotEmpty() ? res.errorMessage : xpmFile.getFileName());
+            infoLabel.setText(err, juce::dontSendNotification);
+            listeners.call([&err](Listener& l) { l.statusMessageRequested(err, true); });
+            return;
         }
+
+        audioEngine.setTrackMpcSampleOnly(audioTrackIndex, true);
+        audioEngine.setMpcPadPlaybackTrack(audioTrackIndex);
+        if (audioEngine.hasAudioFileLoaded() && audioEngine.hasMidiLoaded() && !audioEngine.isPreferLiveTracksMix())
+            audioEngine.setPreferLiveTracksMix(true);
+
+        const juce::String kitName = res.programName.trim().isNotEmpty()
+            ? res.programName.trim()
+            : xpmFile.getFileNameWithoutExtension().trim();
+        const juce::String kitPath = xpmFile.getFullPathName();
+
+        std::array<mmg::MpcPadConfig, mmg::MpcPadSampler::numPads> padConfigs {};
+        const auto& trackSampler = audioEngine.getMpcPadSamplerForTrack(audioTrackIndex);
+        for (int p = 0; p < mmg::MpcPadSampler::numPads; ++p)
+            padConfigs[(size_t)p] = trackSampler.getPadConfig(p);
+
+        {
+            juce::ScopedValueSetter<bool> padGuard(isUpdatingMpcPads, true);
+            if (trackNode.isValid())
+            {
+                trackNode.setProperty(Project::IDs::instrumentId, "mpc_pads", nullptr);
+                trackNode.setProperty(Project::IDs::mpcKitName, kitName, nullptr);
+                trackNode.setProperty(Project::IDs::mpcKitPath, kitPath, nullptr);
+            }
+            appState.getProjectState().saveTrackMpcPads(trackIndex, padConfigs, kitName, kitPath, nullptr);
+        }
+
+        if (trackIndex >= 0)
+        {
+            while (trackIsDrumKit.size() <= trackIndex)
+                trackIsDrumKit.add(false);
+            trackIsDrumKit.set(trackIndex, true);
+
+            while (trackInstrumentIds.size() <= trackIndex)
+                trackInstrumentIds.add("default_sine");
+            trackInstrumentIds.set(trackIndex, "mpc_pads");
+        }
+
+        if (trackIndex == selectedTrackIndex && !isUpdatingSynthInspector)
+            updateDefaultSynthControlsVisibility();
+        if (pianoRoll && pianoRoll->getSoloedTrack() == trackIndex)
+        {
+            updatePianoRollDrumModeForCurrentSoloTrack();
+            pianoRoll->repaint();
+        }
+
+        if (trackIndex == selectedTrackIndex || (pianoRoll != nullptr && pianoRoll->getSoloedTrack() == trackIndex))
+        {
+            syncMpcPadDeckTrackContext();
+            if (mpcPadDeck != nullptr)
+            {
+                juce::ScopedValueSetter<bool> padGuard(isUpdatingMpcPads, true);
+                mpcPadDeck->savePadsToProjectState();
+                mpcPadDeck->repaint();
+            }
+        }
+
+        const juce::String msg = "Loaded Sample Kit: " + kitName + " (" + juce::String(res.padsLoaded) + " pads)";
+        infoLabel.setText(msg, juce::dontSendNotification);
+        listeners.call([&msg](Listener& l) { l.statusMessageRequested(msg, false); });
+        return;
     }
+
+    if (trackNode.isValid())
+        trackNode.setProperty(Project::IDs::instrumentId, instrumentId.isEmpty() ? "default_sine" : instrumentId, nullptr);
 
     // Handle dedicated MPC Sample Track ("mpc_pads") locally without falling through to Default Sine
     if (instrumentId == "mpc_pads")
@@ -2883,7 +3080,10 @@ void VisualizationPanel::arrangementTrackInstrumentSelected(int trackIndex, cons
         if (trackIndex == selectedTrackIndex && !isUpdatingSynthInspector)
             updateDefaultSynthControlsVisibility();
         if (pianoRoll && pianoRoll->getSoloedTrack() == trackIndex)
+        {
             updatePianoRollDrumModeForCurrentSoloTrack();
+            pianoRoll->repaint();
+        }
         syncMpcPadDeckTrackContext();
         return;
     }
@@ -3649,7 +3849,9 @@ void VisualizationPanel::valueTreeChildAdded(juce::ValueTree& parentTree, juce::
     if (!isUpdatingMpcPads
         && (childWhichHasBeenAdded.hasType(Project::IDs::MPC_PADS)
             || childWhichHasBeenAdded.hasType(Project::IDs::PAD)
-            || parentTree.hasType(Project::IDs::MPC_PADS)))
+            || parentTree.hasType(Project::IDs::MPC_PADS)
+            || (childWhichHasBeenAdded.hasType(Project::IDs::TRACK)
+                && childWhichHasBeenAdded.getChildWithName(Project::IDs::MPC_PADS).isValid())))
     {
         scheduleMpcPadsReloadFromProjectState();
     }
@@ -3676,7 +3878,9 @@ void VisualizationPanel::valueTreeChildRemoved(juce::ValueTree& parentTree, juce
     if (!isUpdatingMpcPads
         && (childWhichHasBeenRemoved.hasType(Project::IDs::MPC_PADS)
             || childWhichHasBeenRemoved.hasType(Project::IDs::PAD)
-            || parentTree.hasType(Project::IDs::MPC_PADS)))
+            || parentTree.hasType(Project::IDs::MPC_PADS)
+            || (childWhichHasBeenRemoved.hasType(Project::IDs::TRACK)
+                && childWhichHasBeenRemoved.getChildWithName(Project::IDs::MPC_PADS).isValid())))
     {
         scheduleMpcPadsReloadFromProjectState();
     }
@@ -4367,44 +4571,76 @@ bool VisualizationPanel::commitSharedSampleChopsToPads(
 
     stopStemAuditionIfActive();
 
-    auto& sampler = audioEngine.getMpcPadSampler();
-    const int applied = sampler.applyChopsToPads(wrappedSample, slices, applyOpts);
+    const juce::String cleanDisplay = sampleDisplayName.trim().isNotEmpty()
+        ? sampleDisplayName.trim()
+        : juce::String("Chop");
+    const juce::String sampleTrackName = "Sample: " + cleanDisplay;
+
+    // Determine target track & whether to allocate a new Sample Track FIRST so applying
+    // chops NEVER mutates the previously selected track's per-track MpcPadSampler.
+    auto& ps = appState.getProjectState();
+    const int curTrackIdx = (currentTab == 1 && pianoRoll != nullptr && pianoRoll->getSoloedTrack() >= 0)
+        ? pianoRoll->getSoloedTrack()
+        : selectedTrackIndex;
+    auto curTrackNode = (curTrackIdx >= 0) ? ps.findTrackNode(curTrackIdx) : juce::ValueTree();
+    bool reuseExistingMpcTrack = curTrackNode.isValid()
+        && !Project::ProjectState::isAudioTrack(curTrackNode)
+        && curTrackNode.getProperty(Project::IDs::instrumentId).toString().trim() == "mpc_pads";
+
+    int targetProjectTrackIdx = reuseExistingMpcTrack ? curTrackIdx : -1;
+    juce::ValueTree targetTrackNode = reuseExistingMpcTrack ? curTrackNode : juce::ValueTree();
+
+    // If re-chopping the exact same stem while focused on its Audio Stem track, reuse its
+    // existing "Sample: <name>" mpc_pads track in place instead of spawning duplicate tracks.
+    if (!reuseExistingMpcTrack)
+    {
+        if (auto mixerNode = ps.getMixerNode(); mixerNode.isValid())
+        {
+            for (const auto& child : mixerNode)
+            {
+                if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
+                    continue;
+                if (child.getProperty(Project::IDs::instrumentId).toString().trim() == "mpc_pads"
+                    && child.getProperty(Project::IDs::name).toString().trim().equalsIgnoreCase(sampleTrackName))
+                {
+                    reuseExistingMpcTrack = true;
+                    targetTrackNode = child;
+                    targetProjectTrackIdx = static_cast<int>(child.getProperty(Project::IDs::index, -1));
+                    break;
+                }
+            }
+        }
+    }
+
+    const bool createNewSampleTrack = !reuseExistingMpcTrack;
+    int existingAudioCh = -1;
+    if (reuseExistingMpcTrack && targetTrackNode.isValid())
+    {
+        existingAudioCh = targetTrackNode.hasProperty(Project::IDs::midiChannel)
+            ? juce::jlimit(0, 15, static_cast<int>(targetTrackNode.getProperty(Project::IDs::midiChannel)))
+            : juce::jlimit(0, 15, juce::jmax(0, targetProjectTrackIdx));
+    }
+
+    // Stage the chop layout off-track (zero PCM copy) so live track samplers stay untouched
+    // until commitMpcChopToPadsTransaction resolves the exact target channel.
+    mmg::MpcPadSampler stagingSampler;
+    if (reuseExistingMpcTrack && existingAudioCh >= 0)
+        stagingSampler.copyPadSlotsFrom(audioEngine.getMpcPadSamplerForTrack(existingAudioCh));
+
+    const int applied = stagingSampler.applyChopsToPads(wrappedSample, slices, applyOpts);
     if (applied <= 0)
         return false;
 
     std::array<mmg::MpcPadConfig, 16> padConfigs {};
     for (int p = 0; p < mmg::MpcPadSampler::numPads; ++p)
-        padConfigs[static_cast<size_t>(p)] = sampler.getPadConfig(p);
+        padConfigs[static_cast<size_t>(p)] = stagingSampler.getPadConfig(p);
 
     juce::StringArray maskTokens;
     for (int t = 0; t < 16; ++t)
         maskTokens.add(juce::String(static_cast<int>(audioEngine.getMpcTrackPadMuteMask(t))));
     const juce::String muteMasksCsv = maskTokens.joinIntoString(",");
 
-    auto& ps = appState.getProjectState();
-    const int curTrackIdx = (currentTab == 1 && pianoRoll != nullptr && pianoRoll->getSoloedTrack() >= 0)
-        ? pianoRoll->getSoloedTrack()
-        : selectedTrackIndex;
-    auto curTrackNode = (curTrackIdx >= 0) ? ps.findTrackNode(curTrackIdx) : juce::ValueTree();
-    const bool reuseExistingMpcTrack = curTrackNode.isValid()
-        && !Project::ProjectState::isAudioTrack(curTrackNode)
-        && curTrackNode.getProperty(Project::IDs::instrumentId).toString().trim() == "mpc_pads";
-
-    const bool createNewSampleTrack = !reuseExistingMpcTrack;
-    int existingAudioCh = -1;
-    if (reuseExistingMpcTrack)
-    {
-        existingAudioCh = curTrackNode.hasProperty(Project::IDs::midiChannel)
-            ? juce::jlimit(0, 15, static_cast<int>(curTrackNode.getProperty(Project::IDs::midiChannel)))
-            : juce::jlimit(0, 15, curTrackIdx);
-    }
-
-    const juce::String cleanDisplay = sampleDisplayName.trim().isNotEmpty()
-        ? sampleDisplayName.trim()
-        : juce::String("Chop");
-    const juce::String sampleTrackName = "Sample: " + cleanDisplay;
-
-    int outProjectTrackIdx = reuseExistingMpcTrack ? curTrackIdx : -1;
+    int outProjectTrackIdx = reuseExistingMpcTrack ? targetProjectTrackIdx : -1;
     int outAudioMidiChannel = existingAudioCh;
     bool committed = false;
     {
@@ -4415,17 +4651,19 @@ bool VisualizationPanel::commitSharedSampleChopsToPads(
                                                      createNewSampleTrack,
                                                      sampleTrackName,
                                                      outProjectTrackIdx,
-                                                     outAudioMidiChannel);
+                                                     outAudioMidiChannel,
+                                                     cleanDisplay);
     }
 
     if (!committed)
         return false;
 
     if (reuseExistingMpcTrack && outProjectTrackIdx < 0)
-        outProjectTrackIdx = curTrackIdx;
+        outProjectTrackIdx = targetProjectTrackIdx;
     if (outAudioMidiChannel < 0)
         outAudioMidiChannel = juce::jlimit(0, 15, outProjectTrackIdx >= 0 ? outProjectTrackIdx : 0);
 
+    audioEngine.getMpcPadSamplerForTrack(outAudioMidiChannel).copyPadSlotsFrom(stagingSampler);
     audioEngine.setTrackMpcSampleOnly(outAudioMidiChannel, true);
     audioEngine.setMpcPadPlaybackTrack(outAudioMidiChannel);
     audioEngine.setMpcPadMidiTrack(outAudioMidiChannel);
@@ -4474,6 +4712,8 @@ bool VisualizationPanel::commitSharedSampleChopsToPads(
     updateDefaultSynthControlsVisibility();
     updatePianoRollDrumModeForCurrentSoloTrack();
     syncMpcPadDeckTrackContext();
+    if (pianoRoll != nullptr)
+        pianoRoll->repaint();
 
     if (mpcPadDeck != nullptr)
         mpcPadDeck->showPadsViewAndRefresh(statusSummary);
@@ -4498,10 +4738,28 @@ void VisualizationPanel::scheduleMpcPadsReloadFromProjectState()
             return;
 
         auto& ps = safeThis->appState.getProjectState();
-        auto padsNode = ps.getState().getChildWithName(Project::IDs::MPC_PADS);
-        if (!padsNode.isValid() || padsNode.getNumChildren() == 0)
+        auto rootPadsNode = ps.getState().getChildWithName(Project::IDs::MPC_PADS);
+        bool hasAnyPersistedPads = (rootPadsNode.isValid() && rootPadsNode.getNumChildren() > 0);
+        if (!hasAnyPersistedPads)
         {
-            safeThis->audioEngine.getMpcPadSampler().resetAllPadsToDefaults();
+            if (auto mixerNode = ps.getMixerNode(); mixerNode.isValid())
+            {
+                for (const auto& trackNode : mixerNode)
+                {
+                    if (!trackNode.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(trackNode))
+                        continue;
+                    auto trackPads = trackNode.getChildWithName(Project::IDs::MPC_PADS);
+                    if (trackPads.isValid() && trackPads.getNumChildren() > 0)
+                    {
+                        hasAnyPersistedPads = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!hasAnyPersistedPads)
+        {
+            safeThis->audioEngine.resetAllMpcPadSamplersToDefaults();
             safeThis->mpcPadDeck->repaint();
         }
         else
@@ -4511,6 +4769,8 @@ void VisualizationPanel::scheduleMpcPadsReloadFromProjectState()
 
         safeThis->syncMpcPadDeckTrackContext();
         safeThis->updatePianoRollDrumModeForCurrentSoloTrack();
+        if (safeThis->pianoRoll != nullptr)
+            safeThis->pianoRoll->repaint();
     });
 }
 
@@ -4942,6 +5202,70 @@ void VisualizationPanel::arrangementTrackOpenFxChainRequested(int trackIndex)
     listeners.call([trackIndex](Listener& l) {
         l.trackOpenFxChainRequested(trackIndex);
     });
+}
+
+void VisualizationPanel::arrangementMidiTrackRecordArmChanged(int trackIndex, bool armed)
+{
+    if (isSyncingMidiRecordState)
+        return;
+    if (trackIndex < 0 || appState.getProjectState().isTrackAudio(trackIndex))
+        return;
+
+    juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
+    if (armed)
+    {
+        if (arrangementView != nullptr && arrangementView->getSelectedTrackIndex() != trackIndex)
+            arrangementView->getTrackList().selectTrack(trackIndex);
+        arrangementTrackSelected(trackIndex);
+
+        if (arrangementView != nullptr)
+            arrangementView->setMidiTrackRecordOverdubState(trackIndex, true, false);
+        if (mpcPadDeck != nullptr)
+            mpcPadDeck->setRecordOverdubState(true, false, "Record ON: MIDI/Pad hits record into active track");
+        else
+            audioEngine.setRecordingArmed(true);
+    }
+    else
+    {
+        if (arrangementView != nullptr)
+            arrangementView->setMidiTrackRecordOverdubState(-1, false, false);
+        if (mpcPadDeck != nullptr)
+            mpcPadDeck->setRecordOverdubState(false, false, "Record OFF");
+        else
+            audioEngine.setRecordingArmed(false);
+    }
+}
+
+void VisualizationPanel::arrangementTrackOverdubChanged(int trackIndex, bool overdub)
+{
+    if (isSyncingMidiRecordState)
+        return;
+    if (trackIndex < 0 || appState.getProjectState().isTrackAudio(trackIndex))
+        return;
+
+    juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
+    if (overdub)
+    {
+        if (arrangementView != nullptr && arrangementView->getSelectedTrackIndex() != trackIndex)
+            arrangementView->getTrackList().selectTrack(trackIndex);
+        arrangementTrackSelected(trackIndex);
+
+        if (arrangementView != nullptr)
+            arrangementView->setMidiTrackRecordOverdubState(trackIndex, false, true);
+        if (mpcPadDeck != nullptr)
+            mpcPadDeck->setRecordOverdubState(false, true, "Overdub ON: layering new hits over existing track notes");
+        else
+            audioEngine.setRecordingArmed(true);
+    }
+    else
+    {
+        if (arrangementView != nullptr)
+            arrangementView->setMidiTrackRecordOverdubState(-1, false, false);
+        if (mpcPadDeck != nullptr)
+            mpcPadDeck->setRecordOverdubState(false, false, "Overdub OFF");
+        else
+            audioEngine.setRecordingArmed(false);
+    }
 }
 
 void VisualizationPanel::arrangementStatusMessage(const juce::String& message, bool isError)

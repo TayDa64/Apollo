@@ -75,6 +75,19 @@ public:
         {
             juce::ignoreUnused(sampleName, createNewSampleTrack);
         }
+        /** Optional pre-apply hook allowing host to allocate/select a target Sample Track BEFORE chops
+            or an XPM kit are written into its per-track MpcPadSampler. Returns resolved audio MIDI
+            channel (0..15), or -1 if unhandled. */
+        virtual int mpcPrepareTrackForChopApply(const juce::String& sampleName, bool createNewSampleTrack)
+        {
+            juce::ignoreUnused(sampleName, createNewSampleTrack);
+            return -1;
+        }
+        /** Fired when Step Record or Overdub state changes on the Pad Deck or MPC hardware. */
+        virtual void mpcPadRecordOverdubStateChanged(int projectTrackIndex, bool rec, bool ovr)
+        {
+            juce::ignoreUnused(projectTrackIndex, rec, ovr);
+        }
         /** Fired when sample-accurate Note Repeat or swung Timing Correct records exact-beat notes. */
         virtual void mpcPadNotesBatchRecorded(const std::vector<mmg::MpcRecordedNoteEvent>& events,
                                               bool startNewTransaction)
@@ -133,6 +146,9 @@ public:
         hardware LEDs, optionally update the status banner, and grab keyboard focus cleanly. */
     void showPadsViewAndRefresh(const juce::String& statusSummary = {});
 
+    /** Switch cleanly to the Sample Chop Editor (docked or brings popped-out Chop window to front). */
+    void showChopView();
+
     /** Switch to Sample Chop Editor and load an already-decoded shared sample with precomputed slices. */
     void openChopViewWithSharedSample(std::shared_ptr<const mmg::MpcPadSampleData> sample,
                                       const std::vector<mmg::MpcChopSlice>& slices,
@@ -148,6 +164,11 @@ public:
 
     /** True while the Sample Chop Editor is popped out in its floating window. */
     bool isChopPoppedOut() const { return chopEditor != nullptr && chopEditor->isPoppedOut() && chopPopOutWindow != nullptr && chopPopOutWindow->isVisible(); }
+
+    /** Set Record / Overdub arming state (mutually exclusive) and sync AudioEngine + listeners. */
+    void setRecordOverdubState(bool recActive, bool ovrActive, const juce::String& statusMsg);
+    bool isStepRecordEnabled() const noexcept { return stepRecordEnabled; }
+    bool isOverdubEnabled() const noexcept { return overdubEnabled; }
 
     void addListener(Listener* listener) { listeners.add(listener); }
     void removeListener(Listener* listener) { listeners.remove(listener); }
@@ -174,6 +195,7 @@ public:
 
 private:
     // AudioEngine::Listener
+    void transportStateChanged(mmg::AudioEngine::TransportState newState) override;
     void hardwareMidiNoteReceived(int noteNumber, float velocity, bool isNoteOn) override;
     void mpcHardwarePadTriggered(int padIndex, int resolvedMidiNote, float velocity, bool isNoteOn) override;
     void mpcHardwareActionReceived(mmg::MpcHardwareAction action, int value, bool isPressed) override;
@@ -209,7 +231,12 @@ private:
     void syncHardwareLeds(bool forceFullRefresh = false);
     void updateToggleStyles();
     void setStatusText(const juce::String& text);
-    void setRecordOverdubState(bool recActive, bool ovrActive, const juce::String& statusMsg);
+    int getActiveAudioMidiChannel() const noexcept;
+    mmg::MpcPadSampler& getActivePadSampler();
+    const mmg::MpcPadSampler& getActivePadSampler() const;
+    void updateActiveTrackKitMetadata(const juce::String& kitName,
+                                      const juce::String& kitPath,
+                                      juce::UndoManager* undoManagerToUse = nullptr);
     void setChopViewVisible(bool showChop);
     void setChopPoppedOut(bool popOut);
     void openPadSampleInChopEditor(int padIndex);
@@ -327,6 +354,7 @@ private:
     bool stepRecordEnabled = false;
     bool overdubEnabled = false;
     bool cachedNumLockOff = false;
+    bool chopTrackPreparedByHost = false;
 
     // Sample Chop Editor (docked in [Pads | Chop] OR popped out into FloatingToolWindow)
     // Declared BEFORE chopPopOutWindow so reverse destruction destroys the window first.

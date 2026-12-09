@@ -109,9 +109,18 @@ public:
     void setExpanded(bool isExpanded);
     bool isExpanded() const { return expanded; }
     
-    /** Get/set arm state. */
+    /** Get/set arm state (Audio tracks). */
     void setArmed(bool isArmed);
     bool isArmed() const { return armed; }
+
+    /** Slice 18B: Set/query MIDI/Sample Pad track R (Record Arm) & OVR (Overdub) pills without triggering listeners. */
+    void setMidiRecordOverdubState(bool recArmed, bool overdubArmed);
+    bool isMidiRecordArmed() const noexcept { return midiRecordArmed; }
+    bool isMidiOverdubArmed() const noexcept { return midiOverdubArmed; }
+    bool isOverdubButtonVisible() const noexcept { return overdubButton.isVisible(); }
+    bool isArmButtonVisible() const noexcept { return armButton.isVisible(); }
+    void triggerArmButtonClickForTest() { armButton.triggerClick(); }
+    void triggerOverdubButtonClickForTest() { overdubButton.triggerClick(); }
 
     /** Get/set Audio Track monitor mode (0 = Off, 1 = Auto, 2 = In). */
     void setMonitorMode(int mode);
@@ -192,6 +201,14 @@ public:
 
     /** Returns the clean human-readable display label for the currently selected instrument. */
     juce::String getDisplayedInstrumentName() const { return currentInstrumentDisplayName(); }
+
+    /** Slice 18B: Override Saved Sample Kits scan directory for isolated deterministic tests. */
+    static void setSavedUserKitsDirectoryOverrideForTest(const juce::File& dir);
+
+    /** Slice 18B: Headless test helpers for Saved Sample Kits popup menu inspection & selection. */
+    bool selectSavedUserKitForTest(const juce::String& kitNameOrPath);
+    juce::StringArray getSavedUserKitNamesForTest();
+    juce::PopupMenu* getInstrumentRootMenuForTest();
     
     //==============================================================================
     /** Listener interface for track events. */
@@ -203,6 +220,7 @@ public:
         virtual void trackSelected(TrackHeaderComponent* track) = 0;
         virtual void trackExpandToggled(TrackHeaderComponent* track, bool expanded) = 0;
         virtual void trackArmToggled(TrackHeaderComponent* track, bool armed) = 0;
+        virtual void trackOverdubToggled(TrackHeaderComponent* track, bool overdub) { juce::ignoreUnused(track, overdub); }
         virtual void trackMuteToggled(TrackHeaderComponent* track, bool muted) = 0;
         virtual void trackSoloToggled(TrackHeaderComponent* track, bool soloed) = 0;
         virtual void trackNameChanged(TrackHeaderComponent* track, const juce::String& newName) = 0;
@@ -258,6 +276,8 @@ private:
     bool selected = false;
     bool expanded = false;
     bool armed = false;
+    bool midiRecordArmed = false;
+    bool midiOverdubArmed = false;
     bool muted = false;
     bool soloed = false;
     bool masterWavBypassed = false;
@@ -274,6 +294,9 @@ private:
     
     // Instrument selection
     juce::String selectedInstrumentId;
+    juce::String cachedMpcKitName;
+    juce::String cachedMpcKitPath;
+    std::vector<juce::File> savedUserKits;
     std::vector<InstrumentMenuItem> expansionInstrumentItems;
     std::vector<InstrumentMenuItem> additionalInstrumentItems;
     std::vector<std::pair<juce::String, juce::String>> installedVst3Plugins;
@@ -341,6 +364,7 @@ private:
     juce::TextButton importAudioButton { "+ Audio" }; // Import audio file button (Audio tracks)
     juce::TextButton expandButton { ">" };
     juce::TextButton armButton { "R" };
+    juce::TextButton overdubButton { "OVR" };
     juce::TextButton monitorButton { "I" };
     juce::TextButton muteButton { "M" };
     juce::TextButton soloButton { "S" };
@@ -373,6 +397,7 @@ private:
     void onInputComboChanged();
     void onNameEdited();
     void onInstrumentSelected();
+    void refreshSavedUserKits();
     void rebuildInstrumentCombo(bool includeCatalogSubmenus = false);
     void ensureCatalogPopupPopulated();
     void showInstrumentBrowserMenu();
@@ -501,6 +526,9 @@ public:
 
     /** Slice 9: Sync inline take pill counts, active takes, and ratings from bound ProjectState. */
     void refreshTrackTakeBadges();
+
+    /** Slice 18B: Set active MIDI/Sample Pad track R/OVR pills and clear all other MIDI tracks. */
+    void setMidiTrackRecordOverdubState(int activeProjectTrackIndex, bool recArmed, bool overdubArmed);
     
     /** Set available instruments for all tracks (from expansion loader). */
     void setAvailableInstruments(const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory);
@@ -538,6 +566,7 @@ public:
         virtual void trackOrderChanged(int fromIndex, int toIndex) { juce::ignoreUnused(fromIndex, toIndex); }
         virtual void trackColourChanged(int trackIndex, juce::Colour newColour) { juce::ignoreUnused(trackIndex, newColour); }
         virtual void trackArmChanged(int trackIndex, bool armed) { juce::ignoreUnused(trackIndex, armed); }
+        virtual void trackOverdubChanged(int trackIndex, bool overdub) { juce::ignoreUnused(trackIndex, overdub); }
         virtual void trackMonitorModeChanged(int trackIndex, int monitorMode) { juce::ignoreUnused(trackIndex, monitorMode); }
         virtual void trackAudioInputChanged(int trackIndex, int inputChannelIndex, bool isStereo, bool forceRetry)
         {
@@ -564,6 +593,7 @@ public:
     void trackSelected(TrackHeaderComponent* track) override;
     void trackExpandToggled(TrackHeaderComponent* track, bool expanded) override;
     void trackArmToggled(TrackHeaderComponent* track, bool armed) override;
+    void trackOverdubToggled(TrackHeaderComponent* track, bool overdub) override;
     void trackMuteToggled(TrackHeaderComponent* track, bool muted) override;
     void trackSoloToggled(TrackHeaderComponent* track, bool soloed) override;
     void trackNameChanged(TrackHeaderComponent* track, const juce::String& newName) override;

@@ -12,6 +12,7 @@
 #include "StudioBrowserComponent.h"
 #include "../Theme/ColourScheme.h"
 #include "../Theme/LayoutConstants.h"
+#include "../../Audio/MpcSampleCaptureEngine.h"
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -175,6 +176,144 @@ int measureButtonWidth(const juce::String& label, int minWidth = 28, int padX = 
     const int textW = juce::roundToInt(std::ceil(bounds.getWidth()));
     return juce::jmax(minWidth, textW + padX);
 }
+
+juce::String extractQueryParamValue(const juce::String& query, const juce::String& keyName)
+{
+    auto pairs = juce::StringArray::fromTokens(query, "&", "");
+    for (const auto& pair : pairs)
+    {
+        const int eq = pair.indexOfChar('=');
+        if (eq > 0 && pair.substring(0, eq).equalsIgnoreCase(keyName))
+            return pair.substring(eq + 1).trim();
+    }
+    return {};
+}
+
+juce::String extractCanonicalVideoKey(const juce::String& normalizedUrl)
+{
+    const auto trimmed = normalizedUrl.trim();
+    if (trimmed.isEmpty())
+        return {};
+
+    const int hashPos = trimmed.indexOfChar('#');
+    const auto beforeHash = (hashPos >= 0) ? trimmed.substring(0, hashPos) : trimmed;
+    const int qPos = beforeHash.indexOfChar('?');
+    const auto baseNoQuery = (qPos >= 0) ? beforeHash.substring(0, qPos) : beforeHash;
+    const auto query = (qPos >= 0) ? beforeHash.substring(qPos + 1) : juce::String();
+
+    const int schemeEnd = baseNoQuery.indexOf("://");
+    if (schemeEnd < 0)
+        return baseNoQuery.toLowerCase();
+
+    const int hostStart = schemeEnd + 3;
+    const int pathStart = baseNoQuery.indexOfChar(hostStart, '/');
+    const auto hostLower = ((pathStart >= 0) ? baseNoQuery.substring(hostStart, pathStart)
+                                             : baseNoQuery.substring(hostStart)).toLowerCase();
+    const auto path = (pathStart >= 0) ? baseNoQuery.substring(pathStart) : juce::String("/");
+
+    // YouTube /watch?v=ID -> canonical key by video ID (preserve marks across &t= / #... edits)
+    if (hostLower.contains("youtube.com") && path.equalsIgnoreCase("/watch"))
+    {
+        const auto vid = extractQueryParamValue(query, "v");
+        if (vid.isNotEmpty())
+            return "youtube:watch:" + vid;
+    }
+
+    // YouTube Shorts /shorts/ID -> canonical key by Shorts ID (swipe to next Short auto-clears marks)
+    if (hostLower.contains("youtube.com") && path.startsWithIgnoreCase("/shorts/"))
+    {
+        const auto rest = path.substring(8);
+        const int nextSlash = rest.indexOfChar('/');
+        const auto shortId = (nextSlash >= 0) ? rest.substring(0, nextSlash) : rest;
+        if (shortId.isNotEmpty())
+            return "youtube:shorts:" + shortId;
+    }
+
+    // Shortened youtu.be/ID
+    if (hostLower == "youtu.be" || hostLower == "www.youtu.be")
+    {
+        const auto rest = path.trimCharactersAtStart("/");
+        const int nextSlash = rest.indexOfChar('/');
+        const auto vid = (nextSlash >= 0) ? rest.substring(0, nextSlash) : rest;
+        if (vid.isNotEmpty())
+            return "youtube:watch:" + vid;
+    }
+
+    return hostLower + path;
+}
+
+juce::String formatCompactMarkTime(double seconds)
+{
+    const double safeSec = (std::isfinite(seconds) && seconds > 0.0) ? seconds : 0.0;
+    const int total = static_cast<int>(std::floor(safeSec + 0.05));
+    const int hrs = total / 3600;
+    const int mins = (total % 3600) / 60;
+    const int secs = total % 60;
+    if (hrs > 0)
+        return juce::String(hrs) + ":" + juce::String(mins).paddedLeft('0', 2) + ":" + juce::String(secs).paddedLeft('0', 2);
+    return juce::String(mins) + ":" + juce::String(secs).paddedLeft('0', 2);
+}
+
+#if JUCE_WEB_BROWSER
+// Zero-side-effect Web sub-tab media probe: reads window.location.href and scans all <video>/<audio>
+// elements, preferring the playing + viewport-visible element (handles YouTube Shorts multi-<video> carousels).
+static constexpr const char* kWebMediaProbeScript = R"JS(
+(function() {
+  try {
+    var href = String((window.location && window.location.href) ? window.location.href : '');
+    var nodes = Array.prototype.slice.call(document.querySelectorAll('video, audio'));
+    var vw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 1) || 1;
+    var vh = window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 1) || 1;
+    var vcx = vw * 0.5;
+    var vcy = vh * 0.5;
+    var best = null;
+    var bestRank = -1;
+    var bestDist = 1e18;
+    for (var i = 0; i < nodes.length; ++i) {
+      var el = nodes[i];
+      if (!el) continue;
+      var ct = Number(el.currentTime);
+      if (!isFinite(ct) || ct < 0) ct = 0;
+      var dur = Number(el.duration);
+      if (!isFinite(dur) || dur < 0) dur = 0;
+      var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      var visible = false;
+      var dist = 1e17;
+      if (rect && rect.width > 4 && rect.height > 4) {
+        var ix = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+        var iy = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+        visible = (ix > 4 && iy > 4);
+        var cx = rect.left + rect.width * 0.5;
+        var cy = rect.top + rect.height * 0.5;
+        dist = Math.hypot(cx - vcx, cy - vcy);
+      }
+      var playing = (!el.paused && !el.ended);
+      var rank = 0;
+      if (playing && visible && dur > 0) rank = 4;
+      else if (playing && dur > 0) rank = 3;
+      else if (visible && el.readyState >= 1 && (dur > 0 || ct > 0)) rank = 2;
+      else if (ct > 0 || dur > 0) rank = 1;
+      else continue;
+      if (rank > bestRank || (rank === bestRank && dist < bestDist)) {
+        bestRank = rank;
+        bestDist = dist;
+        best = { hasVideo: true, currentTime: ct, duration: dur, paused: !!el.paused };
+      }
+    }
+    if (!best) best = { hasVideo: false, currentTime: 0, duration: 0, paused: true };
+    return JSON.stringify({
+      href: href,
+      hasVideo: best.hasVideo,
+      currentTime: best.currentTime,
+      duration: best.duration,
+      paused: best.paused
+    });
+  } catch (e) {
+    return JSON.stringify({ href: '', hasVideo: false, currentTime: 0, duration: 0, paused: true });
+  }
+})();
+)JS";
+#endif
 
 #if JUCE_WEB_BROWSER
 // Transparent shim for the isolated COOP/COEP Sandbox origin ONLY:
@@ -443,12 +582,32 @@ StudioBrowserComponent::StudioBrowserComponent()
         addAndMakeVisible(btn);
     };
 
-    setupBridgeBtn(sendToSamplerButton, AppColours::surfaceRaised,
-                   "Send current URL to MPC Live Sampler (YouTube / Audio Grab)",
+    setupBridgeBtn(markInButton, AppColours::surfaceAlt,
+                   "Mark section Start (In) from live video playback time (Shift-click or right-click to clear)",
                    [this]() {
-                       const auto url = getCurrentUrl();
-                       if (url.isNotEmpty() && onSendToSamplerRequested)
-                           onSendToSamplerRequested(url);
+                       const bool clearReq = juce::ModifierKeys::getCurrentModifiersRealtime().isShiftDown();
+                       if (clearReq)
+                           performMarkIn(true);
+                       else
+                           probeMediaThenRun([this]() { performMarkIn(false); });
+                   });
+    markInButton.addMouseListener(this, false);
+
+    setupBridgeBtn(markOutButton, AppColours::surfaceAlt,
+                   "Mark section End (Out) from live video playback time (Shift-click or right-click to clear)",
+                   [this]() {
+                       const bool clearReq = juce::ModifierKeys::getCurrentModifiersRealtime().isShiftDown();
+                       if (clearReq)
+                           performMarkOut(true);
+                       else
+                           probeMediaThenRun([this]() { performMarkOut(false); });
+                   });
+    markOutButton.addMouseListener(this, false);
+
+    setupBridgeBtn(sendToSamplerButton, AppColours::surfaceRaised,
+                   "Send current URL & live timestamp (or In/Out marks) to MPC Live Sampler",
+                   [this]() {
+                       probeMediaThenRun([this]() { performSendToSampler(); });
                    });
 
     setupBridgeBtn(analyzeRefButton, AppColours::surfaceRaised,
@@ -484,6 +643,8 @@ StudioBrowserComponent::StudioBrowserComponent()
     addAndMakeVisible(placeholderLabel);
 
     rebuildBookmarkButtons();
+    lastCanonicalVideoKey = extractCanonicalVideoKey(currentWebUrl);
+    updateSamplerMarkButtonAppearance(false);
     updateSubTabAppearance();
     updateAttachButtonAppearance();
     updateSandboxStatusBanner();
@@ -495,6 +656,8 @@ StudioBrowserComponent::StudioBrowserComponent()
 StudioBrowserComponent::~StudioBrowserComponent()
 {
     stopTimer();
+    markInButton.removeMouseListener(this);
+    markOutButton.removeMouseListener(this);
 }
 
 //==============================================================================
@@ -941,7 +1104,7 @@ void StudioBrowserComponent::timerCallback()
     spaPollInFlight = true;
     juce::Component::SafePointer<StudioBrowserComponent> safeThis(this);
     webView->evaluateJavascript(
-        "window.location.href",
+        kWebMediaProbeScript,
         [safeThis](juce::WebBrowserComponent::EvaluationResult result) {
             if (safeThis == nullptr)
                 return;
@@ -949,10 +1112,275 @@ void StudioBrowserComponent::timerCallback()
             if (const auto* val = result.getResult())
             {
                 if (val->isString())
-                    safeThis->syncLiveWebUrlFromBrowser(val->toString());
+                    safeThis->applyMediaProbeJson(val->toString());
+                else if (val->isObject())
+                    safeThis->applyMediaProbeJson(juce::JSON::toString(*val, true));
             }
         });
 #endif
+}
+
+void StudioBrowserComponent::applyMediaProbeJson(const juce::String& jsonText)
+{
+    const auto trimmed = jsonText.trim();
+    if (trimmed.isEmpty())
+        return;
+
+    auto parsed = juce::JSON::parse(trimmed);
+    auto* obj = parsed.getDynamicObject();
+    if (obj == nullptr)
+    {
+        // Backward compatibility if raw URL string passed
+        syncLiveWebUrlFromBrowser(trimmed);
+        return;
+    }
+
+    const auto href = obj->getProperty("href").toString().trim();
+    if (href.isNotEmpty())
+        syncLiveWebUrlFromBrowser(href);
+
+    LiveMediaSnapshot snap;
+    snap.href = href.isNotEmpty() ? currentWebUrl : lastMediaSnapshot.href;
+    snap.hasVideo = (bool)obj->getProperty("hasVideo");
+    const double rawTime = (double)obj->getProperty("currentTime");
+    const double rawDur = (double)obj->getProperty("duration");
+    snap.currentTime = (std::isfinite(rawTime) && rawTime > 0.0) ? rawTime : 0.0;
+    snap.duration = (std::isfinite(rawDur) && rawDur > 0.0) ? rawDur : 0.0;
+    snap.paused = obj->hasProperty("paused") ? (bool)obj->getProperty("paused") : true;
+    lastMediaSnapshot = snap;
+}
+
+void StudioBrowserComponent::probeMediaThenRun(std::function<void()> action)
+{
+    if (!action)
+        return;
+
+#if JUCE_WEB_BROWSER
+    if (activeSubTab == SubTab::Web && webView != nullptr && browserActivated)
+    {
+        juce::Component::SafePointer<StudioBrowserComponent> safeThis(this);
+        webView->evaluateJavascript(
+            kWebMediaProbeScript,
+            [safeThis, action = std::move(action)](juce::WebBrowserComponent::EvaluationResult result) {
+                if (safeThis == nullptr)
+                    return;
+                if (const auto* val = result.getResult())
+                {
+                    if (val->isString())
+                        safeThis->applyMediaProbeJson(val->toString());
+                    else if (val->isObject())
+                        safeThis->applyMediaProbeJson(juce::JSON::toString(*val, true));
+                }
+                action();
+            });
+        return;
+    }
+#endif
+
+    action();
+}
+
+double StudioBrowserComponent::getActiveMediaTimestampOrUrlStart() const
+{
+    if (lastMediaSnapshot.hasVideo)
+        return juce::jmax(0.0, std::round(lastMediaSnapshot.currentTime * 10.0) * 0.1);
+    return mmg::MpcSampleCaptureEngine::extractUrlStartSeconds(getCurrentUrl());
+}
+
+void StudioBrowserComponent::performMarkIn(bool clearMark)
+{
+    if (clearMark)
+    {
+        hasMarkedIn = false;
+        markedInSeconds = 0.0;
+    }
+    else
+    {
+        markedInSeconds = getActiveMediaTimestampOrUrlStart();
+        hasMarkedIn = true;
+        if (hasMarkedOut && markedOutSeconds <= markedInSeconds)
+        {
+            hasMarkedOut = false;
+            markedOutSeconds = 0.0;
+        }
+    }
+    updateSamplerMarkButtonAppearance(true);
+}
+
+void StudioBrowserComponent::performMarkOut(bool clearMark)
+{
+    if (clearMark)
+    {
+        hasMarkedOut = false;
+        markedOutSeconds = 0.0;
+    }
+    else
+    {
+        markedOutSeconds = getActiveMediaTimestampOrUrlStart();
+        hasMarkedOut = true;
+    }
+    updateSamplerMarkButtonAppearance(true);
+}
+
+void StudioBrowserComponent::performSendToSampler()
+{
+    const auto sel = resolveCurrentSamplerSelection();
+    if (sel.url.isEmpty())
+        return;
+
+    if (onSendSelectionToSamplerRequested)
+        onSendSelectionToSamplerRequested(sel);
+    if (onSendToSamplerRequested)
+        onSendToSamplerRequested(sel.url);
+}
+
+void StudioBrowserComponent::clearSamplerInOutMarks(bool relayout)
+{
+    if (!hasMarkedIn && !hasMarkedOut)
+        return;
+    hasMarkedIn = false;
+    hasMarkedOut = false;
+    markedInSeconds = 0.0;
+    markedOutSeconds = 0.0;
+    updateSamplerMarkButtonAppearance(relayout);
+}
+
+void StudioBrowserComponent::updateSamplerMarkButtonAppearance(bool relayout)
+{
+    const juce::String nextIn = hasMarkedIn
+        ? ("In " + formatCompactMarkTime(markedInSeconds))
+        : juce::String("In");
+    const juce::String nextOut = hasMarkedOut
+        ? ("Out " + formatCompactMarkTime(markedOutSeconds))
+        : juce::String("Out");
+
+    const bool changed = (markInButton.getButtonText() != nextIn)
+                      || (markOutButton.getButtonText() != nextOut);
+
+    markInButton.setButtonText(nextIn);
+    markInButton.setColour(juce::TextButton::buttonColourId,
+                           hasMarkedIn ? AppColours::mpcAccent.withAlpha(0.28f) : AppColours::surfaceAlt);
+    markInButton.setColour(juce::TextButton::textColourOffId,
+                           hasMarkedIn ? AppColours::mpcAccentStrong : AppColours::textSecondary);
+
+    markOutButton.setButtonText(nextOut);
+    markOutButton.setColour(juce::TextButton::buttonColourId,
+                            hasMarkedOut ? AppColours::mpcAmber.withAlpha(0.28f) : AppColours::surfaceAlt);
+    markOutButton.setColour(juce::TextButton::textColourOffId,
+                            hasMarkedOut ? AppColours::mpcAmber : AppColours::textSecondary);
+
+    if (relayout && changed && getWidth() > 0 && getHeight() > 0)
+        resized();
+    markInButton.repaint();
+    markOutButton.repaint();
+}
+
+StudioBrowserComponent::SamplerCaptureSelection StudioBrowserComponent::resolveCurrentSamplerSelection() const
+{
+    SamplerCaptureSelection sel;
+    sel.url = getCurrentUrl().trim();
+
+    const double videoDur = (lastMediaSnapshot.hasVideo && lastMediaSnapshot.duration > 0.0)
+        ? lastMediaSnapshot.duration
+        : 0.0;
+    sel.videoDurationSeconds = videoDur;
+
+    auto computeDefaultDur = [videoDur](double startSec) -> double
+    {
+        if (videoDur > startSec + 0.05)
+        {
+            const double remaining = videoDur - startSec;
+            return juce::jlimit(2.0, mmg::MpcSampleCaptureEngine::kMaxCaptureSeconds, juce::jmin(30.0, remaining));
+        }
+        return 30.0;
+    };
+
+    // (1) Both In & Out marked (Out > In)
+    if (hasMarkedIn && hasMarkedOut && markedOutSeconds > markedInSeconds)
+    {
+        sel.startSeconds = juce::jmax(0.0, markedInSeconds);
+        sel.durationSeconds = juce::jlimit(2.0, mmg::MpcSampleCaptureEngine::kMaxCaptureSeconds,
+                                           markedOutSeconds - markedInSeconds);
+        sel.hasExplicitStart = true;
+        sel.hasExplicitDuration = true;
+        return sel;
+    }
+
+    // (2) Only In marked
+    if (hasMarkedIn)
+    {
+        sel.startSeconds = juce::jmax(0.0, markedInSeconds);
+        sel.durationSeconds = computeDefaultDur(sel.startSeconds);
+        sel.hasExplicitStart = true;
+        sel.hasExplicitDuration = (videoDur > sel.startSeconds + 0.05);
+        return sel;
+    }
+
+    // (3) Neither marked & live video currentTime > 0.5s
+    if (lastMediaSnapshot.hasVideo && lastMediaSnapshot.currentTime > 0.5)
+    {
+        sel.startSeconds = std::round(lastMediaSnapshot.currentTime * 10.0) * 0.1;
+        sel.durationSeconds = computeDefaultDur(sel.startSeconds);
+        sel.hasExplicitStart = true;
+        sel.hasExplicitDuration = (videoDur > sel.startSeconds + 0.05);
+        return sel;
+    }
+
+    // (4) URL ?t= / &t= / #t= / start=
+    const double urlStart = mmg::MpcSampleCaptureEngine::extractUrlStartSeconds(sel.url);
+    if (urlStart > 0.0)
+    {
+        sel.startSeconds = urlStart;
+        sel.durationSeconds = computeDefaultDur(sel.startSeconds);
+        sel.hasExplicitStart = true;
+        sel.hasExplicitDuration = (videoDur > sel.startSeconds + 0.05);
+        return sel;
+    }
+
+    // (5) Fallback: 0.0 + min(30.0, videoDuration)
+    sel.startSeconds = 0.0;
+    sel.durationSeconds = computeDefaultDur(0.0);
+    sel.hasExplicitStart = false;
+    sel.hasExplicitDuration = (videoDur > 0.05 && videoDur < 30.0);
+    return sel;
+}
+
+void StudioBrowserComponent::injectMediaProbeJsonForTest(const juce::String& jsonText)
+{
+    applyMediaProbeJson(jsonText);
+}
+
+void StudioBrowserComponent::triggerMarkInForTest()
+{
+    performMarkIn(false);
+}
+
+void StudioBrowserComponent::triggerMarkOutForTest()
+{
+    performMarkOut(false);
+}
+
+void StudioBrowserComponent::triggerSendToSamplerForTest()
+{
+    performSendToSampler();
+}
+
+void StudioBrowserComponent::mouseDown(const juce::MouseEvent& event)
+{
+    if (event.mods.isRightButtonDown())
+    {
+        if (event.originalComponent == &markInButton)
+        {
+            performMarkIn(true);
+            return;
+        }
+        if (event.originalComponent == &markOutButton)
+        {
+            performMarkOut(true);
+            return;
+        }
+    }
+    juce::Component::mouseDown(event);
 }
 
 bool StudioBrowserComponent::syncLiveWebUrlFromBrowser(const juce::String& liveUrl)
@@ -961,6 +1389,14 @@ bool StudioBrowserComponent::syncLiveWebUrlFromBrowser(const juce::String& liveU
     const auto normalized = normalizeUrl(liveUrl, safe);
     if (!safe || normalized.isEmpty())
         return false;
+
+    const auto nextCanonical = extractCanonicalVideoKey(normalized);
+    if (lastCanonicalVideoKey.isNotEmpty() && nextCanonical != lastCanonicalVideoKey)
+    {
+        clearSamplerInOutMarks(true);
+        lastMediaSnapshot = {};
+    }
+    lastCanonicalVideoKey = nextCanonical;
 
     const bool urlChanged = (normalized != currentWebUrl);
     currentWebUrl = normalized;
@@ -1115,6 +1551,14 @@ bool StudioBrowserComponent::navigateToUrl(const juce::String& rawInput)
     }
 
     lastErrorMessage.clear();
+    const auto nextCanonical = extractCanonicalVideoKey(normalized);
+    if (lastCanonicalVideoKey.isNotEmpty() && nextCanonical != lastCanonicalVideoKey)
+    {
+        clearSamplerInOutMarks(true);
+        lastMediaSnapshot = {};
+    }
+    lastCanonicalVideoKey = nextCanonical;
+
     currentWebUrl = normalized;
     if (activeSubTab == SubTab::Web)
         addressBar.setText(currentWebUrl, juce::dontSendNotification);
@@ -1747,6 +2191,8 @@ void StudioBrowserComponent::updateSubTabAppearance()
 
     for (auto* btn : bookmarkButtons)
         btn->setVisible(isWeb);
+    markInButton.setVisible(isWeb);
+    markOutButton.setVisible(isWeb);
     sendToSamplerButton.setVisible(isWeb);
     analyzeRefButton.setVisible(isWeb);
     attachUrlButton.setVisible(isWeb);
@@ -1838,10 +2284,17 @@ bool StudioBrowserComponent::areWebNavigationControlsVisible() const noexcept
 
 bool StudioBrowserComponent::areWebDawBridgeButtonsVisible() const noexcept
 {
-    return sendToSamplerButton.isVisible()
+    return markInButton.isVisible()
+        || markOutButton.isVisible()
+        || sendToSamplerButton.isVisible()
         || analyzeRefButton.isVisible()
         || attachUrlButton.isVisible()
         || askAgentButton.isVisible();
+}
+
+bool StudioBrowserComponent::areSamplerMarkButtonsVisible() const noexcept
+{
+    return markInButton.isVisible() && markOutButton.isVisible();
 }
 
 juce::Rectangle<int> StudioBrowserComponent::getContentViewportBounds() const
@@ -1858,11 +2311,13 @@ int StudioBrowserComponent::computeChromeHeightForWidth(int width) const
     if (activeSubTab == SubTab::Sandbox)
         return kRow1Height;
 
+    const int markInW = measureButtonWidth(markInButton.getButtonText(), 34, 16);
+    const int markOutW = measureButtonWidth(markOutButton.getButtonText(), 40, 16);
     const int samplerW = measureButtonWidth(sendToSamplerButton.getButtonText(), 118, 26);
     const int analyzeW = measureButtonWidth(analyzeRefButton.getButtonText(), 94, 26);
     const int attachW = measureButtonWidth(attachUrlButton.getButtonText(), 92, 26);
     const int askW = measureButtonWidth(askAgentButton.getButtonText(), 86, 26);
-    const int bridgesTotalW = samplerW + analyzeW + attachW + askW + 20;
+    const int bridgesTotalW = markInW + markOutW + samplerW + analyzeW + attachW + askW + 28;
 
     int leftNeededW = 0;
     for (auto* btn : bookmarkButtons)
@@ -1935,10 +2390,14 @@ void StudioBrowserComponent::resized()
             btn->setVisible(false);
             btn->setBounds({});
         }
+        markInButton.setVisible(false);
+        markOutButton.setVisible(false);
         sendToSamplerButton.setVisible(false);
         analyzeRefButton.setVisible(false);
         attachUrlButton.setVisible(false);
         askAgentButton.setVisible(false);
+        markInButton.setBounds({});
+        markOutButton.setBounds({});
         sendToSamplerButton.setBounds({});
         analyzeRefButton.setBounds({});
         attachUrlButton.setBounds({});
@@ -1955,12 +2414,14 @@ void StudioBrowserComponent::resized()
         return;
     }
 
-    // Web mode: restore full Web nav, address bar, bookmarks, and 4 Studio DAW Bridge buttons
+    // Web mode: restore full Web nav, address bar, bookmarks, In/Out pickers, and 4 Studio DAW Bridge buttons
     backButton.setVisible(true);
     forwardButton.setVisible(true);
     reloadButton.setVisible(true);
     addressBar.setVisible(true);
     goButton.setVisible(true);
+    markInButton.setVisible(true);
+    markOutButton.setVisible(true);
     sendToSamplerButton.setVisible(true);
     analyzeRefButton.setVisible(true);
     attachUrlButton.setVisible(true);
@@ -1982,11 +2443,13 @@ void StudioBrowserComponent::resized()
     addressBar.setBounds(row1);
 
     // Measure DAW Bridge widths generously so ZERO button titles ever truncate
+    const int markInW = measureButtonWidth(markInButton.getButtonText(), 34, 16);
+    const int markOutW = measureButtonWidth(markOutButton.getButtonText(), 40, 16);
     const int samplerW = measureButtonWidth(sendToSamplerButton.getButtonText(), 118, 26);
     const int analyzeW = measureButtonWidth(analyzeRefButton.getButtonText(), 94, 26);
     const int attachW = measureButtonWidth(attachUrlButton.getButtonText(), 92, 26);
     const int askW = measureButtonWidth(askAgentButton.getButtonText(), 86, 26);
-    const int bridgesTotalW = samplerW + analyzeW + attachW + askW + 20;
+    const int bridgesTotalW = markInW + markOutW + samplerW + analyzeW + attachW + askW + 28;
 
     int leftNeededW = 0;
     for (auto* btn : bookmarkButtons)
@@ -2004,9 +2467,17 @@ void StudioBrowserComponent::resized()
             analyzeRefButton.setBounds(strip.removeFromRight(analyzeW));
             strip.removeFromRight(4);
             sendToSamplerButton.setBounds(strip.removeFromRight(samplerW));
+            strip.removeFromRight(4);
+            markOutButton.setBounds(strip.removeFromRight(markOutW));
+            strip.removeFromRight(3);
+            markInButton.setBounds(strip.removeFromRight(markInW));
         }
         else
         {
+            markInButton.setBounds(strip.removeFromLeft(markInW));
+            strip.removeFromLeft(3);
+            markOutButton.setBounds(strip.removeFromLeft(markOutW));
+            strip.removeFromLeft(4);
             sendToSamplerButton.setBounds(strip.removeFromLeft(samplerW));
             strip.removeFromLeft(4);
             analyzeRefButton.setBounds(strip.removeFromLeft(analyzeW));

@@ -75,6 +75,30 @@ void stylePillButton(juce::TextButton& btn, bool active, juce::Colour accent)
     btn.setColour(juce::TextButton::textColourOnId, accent);
 }
 
+int measureGlyphWidth(const juce::Font& font, const juce::String& text)
+{
+    juce::GlyphArrangement ga;
+    ga.addLineOfText(font, text, 0.0f, 0.0f);
+    const auto bounds = ga.getBoundingBox(0, -1, false);
+    return juce::roundToInt(std::ceil(bounds.getWidth()));
+}
+
+int measureChopButtonWidth(const juce::TextButton& btn,
+                           const juce::String& textOverride = {},
+                           int buttonHeight = 20,
+                           int minWidth = 22,
+                           int padX = 14)
+{
+    const auto font = btn.getLookAndFeel().getTextButtonFont(const_cast<juce::TextButton&>(btn), buttonHeight);
+    const auto text = textOverride.isNotEmpty() ? textOverride : btn.getButtonText();
+    return juce::jmax(minWidth, measureGlyphWidth(font, text) + padX);
+}
+
+int measureChopLabelWidth(const juce::Label& lbl, int minWidth = 20, int padX = 6)
+{
+    return juce::jmax(minWidth, measureGlyphWidth(lbl.getFont(), lbl.getText()) + padX);
+}
+
 } // namespace
 
 //==============================================================================
@@ -165,7 +189,7 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
         else
         {
             stopLazyChop(true);
-            audioEngine.getMpcPadSampler().stopChopPreview();
+            audioEngine.getChopPreviewSampler().stopChopPreview();
             if (projectState != nullptr)
                 captureEngine.setOutputDirectory(mmg::MpcSampleCaptureEngine::resolveCapturedSamplesDirectory(projectState->getCurrentFile()));
 
@@ -269,36 +293,106 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
     urlEditor.setColour(juce::TextEditor::outlineColourId, AppColours::border);
     urlEditor.setColour(juce::TextEditor::focusedOutlineColourId, AppColours::mpcAccent);
     urlEditor.setFont(juce::Font(juce::FontOptions(11.0f)));
+    urlEditor.onTextChange = [this]
+    {
+        autoExtractYouTubeTimestampIfStartZero();
+    };
     urlEditor.onReturnKey = [this]
     {
+        autoExtractYouTubeTimestampIfStartZero();
         dismissTextEditorFocus();
         if (urlEditor.getText().trim().isNotEmpty())
             urlGrabButton.triggerClick();
     };
     addChildComponent(urlEditor);
 
+    auto styleCompactLabel = [this](juce::Label& lbl, const juce::String& text)
+    {
+        lbl.setText(text, juce::dontSendNotification);
+        lbl.setFont(juce::Font(juce::FontOptions(10.0f)));
+        lbl.setColour(juce::Label::textColourId, AppColours::textSecondary);
+        lbl.setJustificationType(juce::Justification::centredRight);
+        lbl.setBorderSize(juce::BorderSize<int>(0));
+        addChildComponent(lbl);
+    };
+    styleCompactLabel(urlStartLabel, "Start");
+    styleCompactLabel(urlEndLabel, "End");
+
     urlStartEditor.setText("0:00", juce::dontSendNotification);
-    urlStartEditor.setTooltip("Start timestamp (e.g. 0:00, 0:30, 1:15)");
+    urlStartEditor.setTooltip("Start timestamp (e.g. 0:00, 0:12.5, 1:15, 1:05:10)");
     urlStartEditor.setColour(juce::TextEditor::backgroundColourId, AppColours::mpcControlBg);
     urlStartEditor.setColour(juce::TextEditor::textColourId, AppColours::textPrimary);
     urlStartEditor.setColour(juce::TextEditor::outlineColourId, AppColours::border);
     urlStartEditor.setFont(juce::Font(juce::FontOptions(11.0f)));
+    urlStartEditor.onTextChange = [this]
+    {
+        if (!syncingYouTubeRangeControls)
+            syncYouTubeEndFromStartAndDuration();
+    };
     urlStartEditor.onReturnKey = [this]
     {
+        syncYouTubeEndFromStartAndDuration();
         dismissTextEditorFocus();
         if (urlEditor.getText().trim().isNotEmpty())
             urlGrabButton.triggerClick();
     };
     addChildComponent(urlStartEditor);
 
+    urlEndEditor.setText("0:30", juce::dontSendNotification);
+    urlEndEditor.setTooltip("End timestamp (editable; synced with Duration presets, min 2s, max 120s)");
+    urlEndEditor.setColour(juce::TextEditor::backgroundColourId, AppColours::mpcControlBg);
+    urlEndEditor.setColour(juce::TextEditor::textColourId, AppColours::textPrimary);
+    urlEndEditor.setColour(juce::TextEditor::outlineColourId, AppColours::border);
+    urlEndEditor.setFont(juce::Font(juce::FontOptions(11.0f)));
+    urlEndEditor.onTextChange = [this]
+    {
+        if (!syncingYouTubeRangeControls)
+            syncYouTubeDurationFromStartEnd();
+    };
+    urlEndEditor.onReturnKey = [this]
+    {
+        syncYouTubeDurationFromStartEnd();
+        dismissTextEditorFocus();
+        if (urlEditor.getText().trim().isNotEmpty())
+            urlGrabButton.triggerClick();
+    };
+    addChildComponent(urlEndEditor);
+
     styleCombo(urlDurationCombo);
-    urlDurationCombo.setTooltip("Clip duration to extract from the URL (max 120s)");
+    urlDurationCombo.setTooltip("Clip duration preset (synced with Start & End, 2s - 120s)");
+    urlDurationCombo.addItem("5s", 5);
+    urlDurationCombo.addItem("10s", 10);
     urlDurationCombo.addItem("15s", 15);
     urlDurationCombo.addItem("30s", 30);
     urlDurationCombo.addItem("60s", 60);
     urlDurationCombo.addItem("120s", 120);
+    urlDurationCombo.addItem("Custom", 999);
     urlDurationCombo.setSelectedId(30, juce::dontSendNotification);
+    urlDurationCombo.onChange = [this]
+    {
+        if (syncingYouTubeRangeControls)
+            return;
+        const int selId = urlDurationCombo.getSelectedId();
+        if (selId > 0 && selId != 999)
+        {
+            activeYouTubeDurationSec = juce::jlimit(2.0, mmg::MpcSampleCaptureEngine::kMaxCaptureSeconds, (double)selId);
+            syncYouTubeEndFromStartAndDuration();
+        }
+    };
     addChildComponent(urlDurationCombo);
+
+    urlSyncFromBrowserButton.setTooltip("Pull live URL & playback time (or In/Out marks) from Studio Browser");
+    urlSyncFromBrowserButton.setColour(juce::TextButton::buttonColourId, AppColours::mpcControlRaised);
+    urlSyncFromBrowserButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAccent);
+    urlSyncFromBrowserButton.onClick = [this]
+    {
+        dismissTextEditorFocus();
+        if (onRequestBrowserSync)
+            onRequestBrowserSync();
+        else
+            emitStatus("Open Studio Browser on a video to sync timestamp/marks");
+    };
+    addChildComponent(urlSyncFromBrowserButton);
 
     urlGrabButton.setTooltip("Download audio clip from YouTube/URL directly into the Chop Editor (or Cancel)");
     urlGrabButton.onClick = [this]
@@ -312,13 +406,16 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
         else
         {
             stopLazyChop(true);
-            audioEngine.getMpcPadSampler().stopChopPreview();
+            audioEngine.getChopPreviewSampler().stopChopPreview();
             if (projectState != nullptr)
                 captureEngine.setOutputDirectory(mmg::MpcSampleCaptureEngine::resolveCapturedSamplesDirectory(projectState->getCurrentFile()));
 
+            autoExtractYouTubeTimestampIfStartZero();
             const auto url = urlEditor.getText().trim();
             const double startSec = mmg::MpcSampleCaptureEngine::parseTimeToSeconds(urlStartEditor.getText());
-            const double durSec = (double)juce::jmax(10, urlDurationCombo.getSelectedId());
+            const double endSec = mmg::MpcSampleCaptureEngine::parseTimeToSeconds(urlEndEditor.getText());
+            const double rawDur = (endSec > startSec + 0.05) ? (endSec - startSec) : activeYouTubeDurationSec;
+            const double durSec = juce::jlimit(2.0, mmg::MpcSampleCaptureEngine::kMaxCaptureSeconds, rawDur);
             const auto pyExe = PythonManager::findPython();
 
             if (captureEngine.startYouTubeUrlGrab(url, startSec, durSec, pyExe, audioEngine.getAudioFormatManager()))
@@ -335,7 +432,7 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
     playPreviewButton.onClick = [this]
     {
         dismissTextEditorFocus();
-        auto& sampler = audioEngine.getMpcPadSampler();
+        auto& sampler = audioEngine.getChopPreviewSampler();
         if (sampler.isChopPreviewPlaying())
         {
             if (lazyChopSession.isActive())
@@ -639,7 +736,8 @@ MpcSampleChopComponent::MpcSampleChopComponent(mmg::AudioEngine& engine, Project
 
     // Prevent toolbar buttons/sliders from hijacking Spacebar DAW transport
     for (auto* b : { &loadFileButton, &tabAppButton, &tabResampleButton, &tabUrlButton, &popOutButton,
-                     &refreshAppsButton, &threshAutoToggle, &appRecordButton, &retakeButton, &resampleButton, &urlGrabButton,
+                     &refreshAppsButton, &threshAutoToggle, &appRecordButton, &retakeButton, &resampleButton,
+                     &urlSyncFromBrowserButton, &urlGrabButton,
                      &playPreviewButton, &splitSliceButton, &deleteSliceButton, &clearSlicesButton, &discardSampleButton,
                      &zoomInButton, &zoomOutButton, &zoomFitButton, &zeroSnapToggle,
                      &autoRepitchToggle, &sliceNowButton, &lazyStartButton, &lazyTapButton, &lazyUndoButton,
@@ -693,11 +791,195 @@ void MpcSampleChopComponent::dismissTextEditorFocus()
 {
     urlEditor.giveAwayKeyboardFocus();
     urlStartEditor.giveAwayKeyboardFocus();
+    urlEndEditor.giveAwayKeyboardFocus();
     if (auto* top = getTopLevelComponent())
     {
         if (top->isShowing() && top->getWantsKeyboardFocus())
             top->grabKeyboardFocus();
     }
+}
+
+void MpcSampleChopComponent::syncYouTubeDurationComboToSpan(double durSec)
+{
+    static constexpr int kPresets[] = { 5, 10, 15, 30, 60, 120 };
+    int matchedId = 999;
+    for (int preset : kPresets)
+    {
+        if (std::abs(durSec - (double)preset) < 0.06)
+        {
+            matchedId = preset;
+            break;
+        }
+    }
+    urlDurationCombo.setSelectedId(matchedId, juce::dontSendNotification);
+}
+
+void MpcSampleChopComponent::syncYouTubeEndFromStartAndDuration()
+{
+    const double startSec = mmg::MpcSampleCaptureEngine::parseTimeToSeconds(urlStartEditor.getText());
+    const double dur = juce::jlimit(2.0, mmg::MpcSampleCaptureEngine::kMaxCaptureSeconds, activeYouTubeDurationSec);
+    syncingYouTubeRangeControls = true;
+    urlEndEditor.setText(mmg::MpcSampleCaptureEngine::formatTimestamp(startSec + dur), juce::dontSendNotification);
+    syncYouTubeDurationComboToSpan(dur);
+    syncingYouTubeRangeControls = false;
+}
+
+void MpcSampleChopComponent::syncYouTubeDurationFromStartEnd()
+{
+    const double startSec = mmg::MpcSampleCaptureEngine::parseTimeToSeconds(urlStartEditor.getText());
+    const double endSec = mmg::MpcSampleCaptureEngine::parseTimeToSeconds(urlEndEditor.getText());
+    if (endSec > startSec + 0.05)
+    {
+        activeYouTubeDurationSec = juce::jlimit(2.0, mmg::MpcSampleCaptureEngine::kMaxCaptureSeconds, endSec - startSec);
+        syncingYouTubeRangeControls = true;
+        syncYouTubeDurationComboToSpan(activeYouTubeDurationSec);
+        syncingYouTubeRangeControls = false;
+    }
+}
+
+void MpcSampleChopComponent::autoExtractYouTubeTimestampIfStartZero()
+{
+    if (syncingYouTubeRangeControls)
+        return;
+
+    const double curStart = mmg::MpcSampleCaptureEngine::parseTimeToSeconds(urlStartEditor.getText());
+    if (curStart > 0.001)
+        return;
+
+    const double extracted = mmg::MpcSampleCaptureEngine::extractUrlStartSeconds(urlEditor.getText());
+    if (extracted > 0.0)
+    {
+        syncingYouTubeRangeControls = true;
+        urlStartEditor.setText(mmg::MpcSampleCaptureEngine::formatTimestamp(extracted), juce::dontSendNotification);
+        urlEndEditor.setText(mmg::MpcSampleCaptureEngine::formatTimestamp(extracted + activeYouTubeDurationSec),
+                             juce::dontSendNotification);
+        syncYouTubeDurationComboToSpan(activeYouTubeDurationSec);
+        syncingYouTubeRangeControls = false;
+    }
+}
+
+void MpcSampleChopComponent::prefillYouTubeSection(const juce::String& url,
+                                                   double startSeconds,
+                                                   double durationSeconds,
+                                                   double videoDurationSeconds)
+{
+    const double clampedStart = (std::isfinite(startSeconds) && startSeconds > 0.0) ? startSeconds : 0.0;
+    double resolvedDur = 30.0;
+    if (std::isfinite(durationSeconds) && durationSeconds > 0.0)
+    {
+        resolvedDur = juce::jlimit(2.0, mmg::MpcSampleCaptureEngine::kMaxCaptureSeconds, durationSeconds);
+    }
+    else if (std::isfinite(videoDurationSeconds) && videoDurationSeconds > clampedStart + 0.05)
+    {
+        resolvedDur = juce::jlimit(2.0, mmg::MpcSampleCaptureEngine::kMaxCaptureSeconds,
+                                   juce::jmin(30.0, videoDurationSeconds - clampedStart));
+    }
+
+    lastKnownVideoDurationSec = (std::isfinite(videoDurationSeconds) && videoDurationSeconds > 0.0)
+        ? videoDurationSeconds
+        : 0.0;
+    activeYouTubeDurationSec = resolvedDur;
+
+    setCaptureTab(CaptureTab::YouTubeUrl);
+
+    syncingYouTubeRangeControls = true;
+    urlEditor.setText(url.trim(), juce::dontSendNotification);
+    urlStartEditor.setText(mmg::MpcSampleCaptureEngine::formatTimestamp(clampedStart), juce::dontSendNotification);
+    urlEndEditor.setText(mmg::MpcSampleCaptureEngine::formatTimestamp(clampedStart + resolvedDur),
+                         juce::dontSendNotification);
+    syncYouTubeDurationComboToSpan(resolvedDur);
+    syncingYouTubeRangeControls = false;
+
+    emitStatus("YouTube section ready: "
+               + mmg::MpcSampleCaptureEngine::formatTimestamp(clampedStart) + " - "
+               + mmg::MpcSampleCaptureEngine::formatTimestamp(clampedStart + resolvedDur)
+               + " (" + juce::String(resolvedDur, 1) + "s) - click Grab");
+    updateControlVisibilityAndStyles();
+    resized();
+    repaint();
+}
+
+double MpcSampleChopComponent::getYouTubeDurationSeconds() const
+{
+    const double startSec = mmg::MpcSampleCaptureEngine::parseTimeToSeconds(urlStartEditor.getText());
+    const double endSec = mmg::MpcSampleCaptureEngine::parseTimeToSeconds(urlEndEditor.getText());
+    if (endSec > startSec + 0.05)
+        return juce::jlimit(2.0, mmg::MpcSampleCaptureEngine::kMaxCaptureSeconds, endSec - startSec);
+    return juce::jlimit(2.0, mmg::MpcSampleCaptureEngine::kMaxCaptureSeconds, activeYouTubeDurationSec);
+}
+
+void MpcSampleChopComponent::triggerYouTubeSyncButtonForTest()
+{
+    if (onRequestBrowserSync)
+        onRequestBrowserSync();
+}
+
+bool MpcSampleChopComponent::hasCleanYouTubeAndWaveBarLayoutForTest() const
+{
+    const auto local = getLocalBounds();
+    if (local.isEmpty())
+        return false;
+
+    // 1. Verify all 9 waveBar buttons: visible, unclipped (width >= GlyphWidth + 10), zero pairwise overlap
+    const juce::TextButton* const waveButtons[] = {
+        &playPreviewButton, &splitSliceButton, &deleteSliceButton, &clearSlicesButton,
+        &zeroSnapToggle, &discardSampleButton, &zoomInButton, &zoomOutButton, &zoomFitButton
+    };
+    constexpr int kNumWave = 9;
+    for (int i = 0; i < kNumWave; ++i)
+    {
+        const auto* btn = waveButtons[i];
+        const auto b = btn->getBounds();
+        if (!btn->isVisible() || b.isEmpty() || !local.contains(b))
+            return false;
+        const auto font = btn->getLookAndFeel().getTextButtonFont(const_cast<juce::TextButton&>(*btn), b.getHeight());
+        const int minW = measureGlyphWidth(font, btn->getButtonText()) + 10;
+        if (b.getWidth() < minW)
+            return false;
+        for (int j = i + 1; j < kNumWave; ++j)
+        {
+            if (b.intersects(waveButtons[j]->getBounds()))
+                return false;
+        }
+    }
+
+    // 2. If YouTubeUrl tab is active, verify all 8 YouTube controls inside captureStripBounds
+    if (activeCaptureTab == CaptureTab::YouTubeUrl)
+    {
+        const juce::Component* const ytControls[] = {
+            &urlEditor, &urlStartLabel, &urlStartEditor, &urlEndLabel,
+            &urlEndEditor, &urlDurationCombo, &urlSyncFromBrowserButton, &urlGrabButton
+        };
+        constexpr int kNumYt = 8;
+        for (int i = 0; i < kNumYt; ++i)
+        {
+            const auto* c = ytControls[i];
+            const auto b = c->getBounds();
+            if (!c->isVisible() || b.isEmpty() || !captureStripBounds.contains(b))
+                return false;
+            for (int j = i + 1; j < kNumYt; ++j)
+            {
+                if (b.intersects(ytControls[j]->getBounds()))
+                    return false;
+            }
+        }
+
+        if (urlStartLabel.getWidth() < measureGlyphWidth(urlStartLabel.getFont(), urlStartLabel.getText()))
+            return false;
+        if (urlEndLabel.getWidth() < measureGlyphWidth(urlEndLabel.getFont(), urlEndLabel.getText()))
+            return false;
+
+        const juce::TextButton* const ytBtns[] = { &urlSyncFromBrowserButton, &urlGrabButton };
+        for (const auto* btn : ytBtns)
+        {
+            const auto b = btn->getBounds();
+            const auto font = btn->getLookAndFeel().getTextButtonFont(const_cast<juce::TextButton&>(*btn), b.getHeight());
+            if (b.getWidth() < measureGlyphWidth(font, btn->getButtonText()) + 10)
+                return false;
+        }
+    }
+
+    return true;
 }
 
 void MpcSampleChopComponent::emitStatus(const juce::String& text)
@@ -721,7 +1003,7 @@ void MpcSampleChopComponent::stopResampleTransportIfOwned()
 void MpcSampleChopComponent::startResampleOrMicCapture()
 {
     stopLazyChop(true);
-    audioEngine.getMpcPadSampler().stopChopPreview();
+    audioEngine.getChopPreviewSampler().stopChopPreview();
     if (projectState != nullptr)
         captureEngine.setOutputDirectory(mmg::MpcSampleCaptureEngine::resolveCapturedSamplesDirectory(projectState->getCurrentFile()));
 
@@ -780,7 +1062,7 @@ void MpcSampleChopComponent::startResampleOrMicCapture()
 void MpcSampleChopComponent::stopAllActivity()
 {
     stopLazyChop(true);
-    audioEngine.getMpcPadSampler().stopChopPreview();
+    audioEngine.getChopPreviewSampler().stopChopPreview();
     if (visualizationListenerAttached)
     {
         audioEngine.removeVisualizationListener(this);
@@ -794,7 +1076,7 @@ void MpcSampleChopComponent::stopAllActivity()
 void MpcSampleChopComponent::discardCurrentSample(bool deleteTempWavFile)
 {
     stopLazyChop(false);
-    audioEngine.getMpcPadSampler().stopChopPreview();
+    audioEngine.getChopPreviewSampler().stopChopPreview();
 
     bool removedTempFile = false;
     if (deleteTempWavFile && !lastCaptureSavedOrApplied && lastCapturedWavFile.existsAsFile())
@@ -850,7 +1132,7 @@ void MpcSampleChopComponent::splitAtPlayheadOrSelectedMidpoint()
     const int64_t len = loadedSample->lengthInSamples;
     int64_t splitPos = len / 2;
 
-    auto& sampler = audioEngine.getMpcPadSampler();
+    auto& sampler = audioEngine.getChopPreviewSampler();
     if (sampler.isChopPreviewPlaying())
     {
         splitPos = juce::jlimit<int64_t>(1, len - 1, sampler.getChopPreviewSamplePosition());
@@ -923,7 +1205,7 @@ void MpcSampleChopComponent::loadSharedSample(std::shared_ptr<const mmg::MpcPadS
                                               bool autoSliceOnLoad)
 {
     stopLazyChop(false);
-    audioEngine.getMpcPadSampler().stopChopPreview();
+    audioEngine.getChopPreviewSampler().stopChopPreview();
 
     loadedSample = std::move(sample);
     viewStartFrac = 0.0;
@@ -963,7 +1245,7 @@ void MpcSampleChopComponent::loadSharedSampleWithSlices(std::shared_ptr<const mm
                                                         const juce::String& statusMsg)
 {
     stopLazyChop(false);
-    audioEngine.getMpcPadSampler().stopChopPreview();
+    audioEngine.getChopPreviewSampler().stopChopPreview();
 
     lastCapturedWavFile = juce::File();
     lastCaptureSavedOrApplied = true; // External/stem sample must never be deleted by Discard/Retake
@@ -1186,7 +1468,7 @@ void MpcSampleChopComponent::startLazyChop()
     selectedSliceIndex = -1;
 
     audioEngine.setMpcLazyChopMode(true);
-    audioEngine.getMpcPadSampler().startChopPreview(loadedSample, 0, loadedSample->lengthInSamples, false, 0.92f);
+    audioEngine.getChopPreviewSampler().startChopPreview(loadedSample, 0, loadedSample->lengthInSamples, false, 0.92f);
 
     if (onLazyChopStateChanged)
         onLazyChopStateChanged(true, 0);
@@ -1201,7 +1483,7 @@ bool MpcSampleChopComponent::handleLazyChopPadTap(int /*padIndex*/)
     if (!lazyChopSession.isActive() || loadedSample == nullptr)
         return false;
 
-    auto& sampler = audioEngine.getMpcPadSampler();
+    auto& sampler = audioEngine.getChopPreviewSampler();
     const int64_t pos = sampler.getChopPreviewSamplePosition();
 
     if (lazyChopSession.recordTap(pos, &loadedSample->getBuffer(), zeroSnapEnabled))
@@ -1235,7 +1517,7 @@ void MpcSampleChopComponent::stopLazyChop(bool keepSlices)
 
     if (wasActive)
     {
-        audioEngine.getMpcPadSampler().stopChopPreview();
+        audioEngine.getChopPreviewSampler().stopChopPreview();
         if (keepSlices)
         {
             const auto built = lazyChopSession.buildSlices();
@@ -1268,7 +1550,7 @@ bool MpcSampleChopComponent::applySlicesToPads(bool createNewSampleTrack)
     if (lazyChopSession.isActive())
         stopLazyChop(true);
 
-    audioEngine.getMpcPadSampler().stopChopPreview();
+    audioEngine.getChopPreviewSampler().stopChopPreview();
 
     if (slices.empty())
         slices.push_back({ 0, loadedSample->lengthInSamples });
@@ -1278,17 +1560,31 @@ bool MpcSampleChopComponent::applySlicesToPads(bool createNewSampleTrack)
         ? mmg::MpcSampleChopper::computeAutoRepitchSemitones(getProjectBpm(), sampleBpmSlider.getValue())
         : 0.0f;
 
-    const int assigned = audioEngine.getMpcPadSampler().applyChopsToPads(loadedSample,
-                                                                         slices,
-                                                                         0,
-                                                                         chokeGroup,
-                                                                         repitchSt,
-                                                                         applyPlayMode);
+    // Allocate/select target Sample Track BEFORE mutating any per-track MpcPadSampler so
+    // "+ Sample Trk" never overwrites the previously selected track's kit.
+    bool trackPreparedByHost = false;
+    if (onPrepareTrackForApply)
+    {
+        const int preparedCh = onPrepareTrackForApply(loadedSample->sampleName, createNewSampleTrack);
+        if (preparedCh >= 0)
+        {
+            activeAudioTrackIndex = juce::jlimit(0, 15, preparedCh);
+            trackPreparedByHost = true;
+        }
+    }
+
+    const int targetAudioTrack = juce::jlimit(0, 15, activeAudioTrackIndex);
+    const int assigned = audioEngine.getMpcPadSamplerForTrack(targetAudioTrack).applyChopsToPads(loadedSample,
+                                                                                                  slices,
+                                                                                                  0,
+                                                                                                  chokeGroup,
+                                                                                                  repitchSt,
+                                                                                                  applyPlayMode);
     if (assigned > 0)
     {
         lastCaptureSavedOrApplied = true;
-        if (!createNewSampleTrack)
-            audioEngine.setMpcPadPlaybackTrack(activeAudioTrackIndex);
+        if (trackPreparedByHost || !createNewSampleTrack)
+            audioEngine.setMpcPadPlaybackTrack(targetAudioTrack);
 
         juce::String summary = "Applied " + juce::String(assigned) + " chops (" + loadedSample->sampleName + ") to A01.."
                              + formatPadBadge(assigned - 1)
@@ -1300,7 +1596,7 @@ bool MpcSampleChopComponent::applySlicesToPads(bool createNewSampleTrack)
 
         emitStatus(summary);
         if (onChopsApplied)
-            onChopsApplied(assigned, loadedSample->sampleName, createNewSampleTrack, summary);
+            onChopsApplied(assigned, loadedSample->sampleName, trackPreparedByHost ? false : createNewSampleTrack, summary);
         return true;
     }
 
@@ -1315,7 +1611,7 @@ void MpcSampleChopComponent::auditionSlice(int sliceIndex)
 
     selectedSliceIndex = sliceIndex;
     const auto& s = slices[(size_t)sliceIndex];
-    audioEngine.getMpcPadSampler().startChopPreview(loadedSample, s.startSample, s.endSample, false, 0.92f);
+    audioEngine.getChopPreviewSampler().startChopPreview(loadedSample, s.startSample, s.endSample, false, 0.92f);
     const double dur = (double)(s.endSample - s.startSample) / juce::jmax(1.0, loadedSample->sampleRate);
     emitStatus("Selected " + formatPadBadge(sliceIndex) + " (" + formatDurationSec(dur)
                + ") | drag line to trim, double-click / + Split to cut, Del Slice to remove");
@@ -1327,7 +1623,7 @@ void MpcSampleChopComponent::auditionFullSample()
 {
     if (loadedSample == nullptr)
         return;
-    audioEngine.getMpcPadSampler().startChopPreview(loadedSample, 0, loadedSample->lengthInSamples, false, 0.92f);
+    audioEngine.getChopPreviewSampler().startChopPreview(loadedSample, 0, loadedSample->lengthInSamples, false, 0.92f);
     repaint();
 }
 
@@ -1477,7 +1773,7 @@ void MpcSampleChopComponent::timerCallback()
     }
 
     // 3. Auto-finish Lazy Chop if preview reached end of sample
-    auto& sampler = audioEngine.getMpcPadSampler();
+    auto& sampler = audioEngine.getChopPreviewSampler();
     if (lazyChopSession.isActive() && !sampler.isChopPreviewPlaying())
     {
         stopLazyChop(true);
@@ -1793,7 +2089,7 @@ void MpcSampleChopComponent::mouseDown(const juce::MouseEvent& event)
     if (clickedSlice >= 0)
         auditionSlice(clickedSlice);
     else
-        audioEngine.getMpcPadSampler().startChopPreview(loadedSample, clickSample, loadedSample->lengthInSamples, false, 0.92f);
+        audioEngine.getChopPreviewSampler().startChopPreview(loadedSample, clickSample, loadedSample->lengthInSamples, false, 0.92f);
 }
 
 void MpcSampleChopComponent::mouseDrag(const juce::MouseEvent& event)
@@ -1984,7 +2280,7 @@ void MpcSampleChopComponent::updateControlVisibilityAndStyles()
     lazyTapButton.setEnabled(lazyActive);
     lazyUndoButton.setEnabled(lazyChopSession.getNumDroppedSlices() > 0);
 
-    const bool playingPreview = audioEngine.getMpcPadSampler().isChopPreviewPlaying();
+    const bool playingPreview = audioEngine.getChopPreviewSampler().isChopPreviewPlaying();
     playPreviewButton.setButtonText(playingPreview ? "Stop" : "Play");
     stylePillButton(playPreviewButton, playingPreview, AppColours::success);
 
@@ -2004,8 +2300,12 @@ void MpcSampleChopComponent::updateControlVisibilityAndStyles()
     resampleButton.setVisible(showRes);
 
     urlEditor.setVisible(showUrl);
+    urlStartLabel.setVisible(showUrl);
     urlStartEditor.setVisible(showUrl);
+    urlEndLabel.setVisible(showUrl);
+    urlEndEditor.setVisible(showUrl);
     urlDurationCombo.setVisible(showUrl);
+    urlSyncFromBrowserButton.setVisible(showUrl);
     urlGrabButton.setVisible(showUrl);
 
     // Chop mode controls visibility
@@ -2059,7 +2359,7 @@ void MpcSampleChopComponent::resized()
     area.removeFromTop(4);
 
     // Row 2: Active Live Capture Strip (App/Sys Loopback | Master Resample | YouTube URL)
-    const int capH = (activeCaptureTab == CaptureTab::YouTubeUrl && !wide) ? 46 : 24;
+    const int capH = (activeCaptureTab == CaptureTab::YouTubeUrl && !wide) ? 48 : 24;
     captureStripBounds = area.removeFromTop(capH);
     auto capInner = captureStripBounds.reduced(4, 2);
     meterBounds = {};
@@ -2094,27 +2394,51 @@ void MpcSampleChopComponent::resized()
     }
     else // YouTube URL
     {
+        const int syncW = measureChopButtonWidth(urlSyncFromBrowserButton, "Sync", 20, 40, 14);
+        const int grabW = juce::jmax(measureChopButtonWidth(urlGrabButton, "Grab", 20, 44, 14),
+                                     measureChopButtonWidth(urlGrabButton, "Cancel", 20, 52, 14));
+        const int startLblW = measureChopLabelWidth(urlStartLabel, 26, 4);
+        const int endLblW = measureChopLabelWidth(urlEndLabel, 20, 4);
+
         if (wide)
         {
-            urlGrabButton.setBounds(capInner.removeFromRight(64));
+            urlGrabButton.setBounds(capInner.removeFromRight(grabW));
             capInner.removeFromRight(4);
-            urlDurationCombo.setBounds(capInner.removeFromRight(62));
+            urlSyncFromBrowserButton.setBounds(capInner.removeFromRight(syncW));
             capInner.removeFromRight(4);
-            urlStartEditor.setBounds(capInner.removeFromRight(52));
+            urlDurationCombo.setBounds(capInner.removeFromRight(68));
+            capInner.removeFromRight(4);
+            urlEndEditor.setBounds(capInner.removeFromRight(50));
+            capInner.removeFromRight(2);
+            urlEndLabel.setBounds(capInner.removeFromRight(endLblW));
+            capInner.removeFromRight(4);
+            urlStartEditor.setBounds(capInner.removeFromRight(50));
+            capInner.removeFromRight(2);
+            urlStartLabel.setBounds(capInner.removeFromRight(startLblW));
             capInner.removeFromRight(4);
             urlEditor.setBounds(capInner);
         }
         else
         {
             auto r1 = capInner.removeFromTop(20);
+            urlGrabButton.setBounds(r1.removeFromRight(grabW));
+            r1.removeFromRight(3);
+            urlSyncFromBrowserButton.setBounds(r1.removeFromRight(syncW));
+            r1.removeFromRight(3);
             urlEditor.setBounds(r1);
-            capInner.removeFromTop(2);
-            auto r2 = capInner;
-            urlGrabButton.setBounds(r2.removeFromRight(54));
-            r2.removeFromRight(3);
-            urlDurationCombo.setBounds(r2.removeFromRight(56));
-            r2.removeFromRight(3);
-            urlStartEditor.setBounds(r2.removeFromLeft(52));
+
+            capInner.removeFromTop(3);
+            auto r2 = capInner.removeFromTop(20);
+            const int timeEdW = (r2.getWidth() >= 270) ? 50 : 44;
+            urlStartLabel.setBounds(r2.removeFromLeft(startLblW));
+            r2.removeFromLeft(2);
+            urlStartEditor.setBounds(r2.removeFromLeft(timeEdW));
+            r2.removeFromLeft(4);
+            urlEndLabel.setBounds(r2.removeFromLeft(endLblW));
+            r2.removeFromLeft(2);
+            urlEndEditor.setBounds(r2.removeFromLeft(timeEdW));
+            r2.removeFromLeft(4);
+            urlDurationCombo.setBounds(r2);
         }
     }
     area.removeFromTop(4);
@@ -2225,24 +2549,68 @@ void MpcSampleChopComponent::resized()
     }
     area.removeFromBottom(4);
 
-    // Waveform transport, slice editing & zoom bar (20px)
-    auto waveBar = area.removeFromBottom(20);
-    playPreviewButton.setBounds(waveBar.removeFromLeft(wide ? 46 : 38));
-    waveBar.removeFromLeft(3);
-    splitSliceButton.setBounds(waveBar.removeFromLeft(wide ? 54 : 44));
-    waveBar.removeFromLeft(3);
-    deleteSliceButton.setBounds(waveBar.removeFromLeft(wide ? 64 : 52));
-    waveBar.removeFromLeft(3);
-    clearSlicesButton.setBounds(waveBar.removeFromLeft(wide ? 58 : 48));
-    waveBar.removeFromLeft(3);
-    zeroSnapToggle.setBounds(waveBar.removeFromLeft(wide ? 60 : 50));
-    waveBar.removeFromLeft(3);
-    discardSampleButton.setBounds(waveBar.removeFromLeft(wide ? 58 : 46));
-    zoomFitButton.setBounds(waveBar.removeFromRight(30));
-    waveBar.removeFromRight(2);
-    zoomOutButton.setBounds(waveBar.removeFromRight(22));
-    waveBar.removeFromRight(2);
-    zoomInButton.setBounds(waveBar.removeFromRight(22));
+    // Waveform transport, slice editing & zoom bar: exact GlyphArrangement button sizing +
+    // clean 2-row dynamic wrap whenever docked narrow (zero "1 Who..." clipping & zero overlap).
+    const int playW = juce::jmax(measureChopButtonWidth(playPreviewButton, "Play", 20, 38, 14),
+                                 measureChopButtonWidth(playPreviewButton, "Stop", 20, 38, 14));
+    const int splitW = measureChopButtonWidth(splitSliceButton, {}, 20, 48, 14);
+    const int delW = measureChopButtonWidth(deleteSliceButton, {}, 20, 60, 14);
+    const int clearW = measureChopButtonWidth(clearSlicesButton, {}, 20, 58, 14);
+    const int snapW = measureChopButtonWidth(zeroSnapToggle, {}, 20, 58, 14);
+    const int discardW = measureChopButtonWidth(discardSampleButton, {}, 20, 54, 14);
+    const int zoomInW = measureChopButtonWidth(zoomInButton, {}, 20, 22, 12);
+    const int zoomOutW = measureChopButtonWidth(zoomOutButton, {}, 20, 22, 12);
+    const int zoomFitW = measureChopButtonWidth(zoomFitButton, {}, 20, 30, 14);
+
+    const int singleRowRequiredW = playW + 3 + splitW + 3 + delW + 3 + clearW + 3
+                                 + snapW + 3 + discardW + 6 + zoomInW + 2 + zoomOutW + 2 + zoomFitW;
+
+    if (singleRowRequiredW <= area.getWidth())
+    {
+        auto waveBar = area.removeFromBottom(20);
+        playPreviewButton.setBounds(waveBar.removeFromLeft(playW));
+        waveBar.removeFromLeft(3);
+        splitSliceButton.setBounds(waveBar.removeFromLeft(splitW));
+        waveBar.removeFromLeft(3);
+        deleteSliceButton.setBounds(waveBar.removeFromLeft(delW));
+        waveBar.removeFromLeft(3);
+        clearSlicesButton.setBounds(waveBar.removeFromLeft(clearW));
+        waveBar.removeFromLeft(3);
+        zeroSnapToggle.setBounds(waveBar.removeFromLeft(snapW));
+        waveBar.removeFromLeft(3);
+        discardSampleButton.setBounds(waveBar.removeFromLeft(discardW));
+
+        zoomFitButton.setBounds(waveBar.removeFromRight(zoomFitW));
+        waveBar.removeFromRight(2);
+        zoomOutButton.setBounds(waveBar.removeFromRight(zoomOutW));
+        waveBar.removeFromRight(2);
+        zoomInButton.setBounds(waveBar.removeFromRight(zoomInW));
+    }
+    else
+    {
+        // Clean 2-row layout (Row 1 top: Play, + Split, Del Slice, 1 Whole; Row 2 bottom: No-Click, Discard, +, -, Fit)
+        auto waveRow2 = area.removeFromBottom(20);
+        area.removeFromBottom(3);
+        auto waveRow1 = area.removeFromBottom(20);
+
+        playPreviewButton.setBounds(waveRow1.removeFromLeft(playW));
+        waveRow1.removeFromLeft(3);
+        splitSliceButton.setBounds(waveRow1.removeFromLeft(splitW));
+        waveRow1.removeFromLeft(3);
+        deleteSliceButton.setBounds(waveRow1.removeFromLeft(delW));
+        waveRow1.removeFromLeft(3);
+        clearSlicesButton.setBounds(waveRow1.removeFromLeft(clearW));
+
+        zeroSnapToggle.setBounds(waveRow2.removeFromLeft(snapW));
+        waveRow2.removeFromLeft(3);
+        discardSampleButton.setBounds(waveRow2.removeFromLeft(discardW));
+
+        zoomFitButton.setBounds(waveRow2.removeFromRight(zoomFitW));
+        waveRow2.removeFromRight(2);
+        zoomOutButton.setBounds(waveRow2.removeFromRight(zoomOutW));
+        waveRow2.removeFromRight(2);
+        zoomInButton.setBounds(waveRow2.removeFromRight(zoomInW));
+    }
     area.removeFromBottom(4);
 
     // Remaining vertical space -> Waveform Canvas (never overflow into lower toolbars)
@@ -2384,7 +2752,7 @@ void MpcSampleChopComponent::paint(juce::Graphics& g)
         }
 
         // 4. Live Playhead during audition or Lazy Chop
-        auto& sampler = audioEngine.getMpcPadSampler();
+        auto& sampler = audioEngine.getChopPreviewSampler();
         if (sampler.isChopPreviewPlaying())
         {
             const int64_t pos = sampler.getChopPreviewSamplePosition();

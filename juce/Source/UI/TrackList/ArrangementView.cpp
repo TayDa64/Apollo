@@ -254,7 +254,7 @@ void AudioWaveformPeakCache::clear()
 }
 
 //==============================================================================
-// TrackLaneContent — Hybrid MIDI Clip Blocks <-> Expandable Inline Piano Roll
+// TrackLaneContent - Hybrid MIDI Clip Blocks <-> Expandable Inline Piano Roll
 //                    & Interactive Audio Waveform Clips + Expanded Audio Strip
 //==============================================================================
 
@@ -477,13 +477,13 @@ void applyPlayableRangeForTrack(PianoRollComponent& roll,
 
     roll.setDrumMode(isDrums);
     if (isDrums)
-        roll.setPlayableRange(35, 81);      // Full GM drum kit range (B0–A5)
+        roll.setPlayableRange(35, 81);      // Full GM drum kit range (B0-A5)
     else if (hint.contains("bass") || hint.contains("808") || hint.contains("sub"))
-        roll.setPlayableRange(24, 64);      // Full playable bass range (C1–E4)
+        roll.setPlayableRange(24, 64);      // Full playable bass range (C1-E4)
     else if (hint.contains("guitar") || hint.contains("gtr"))
-        roll.setPlayableRange(40, 88);      // Full playable guitar range (E2–E6)
+        roll.setPlayableRange(40, 88);      // Full playable guitar range (E2-E6)
     else
-        roll.setPlayableRange(21, 108);     // Full 88-key range (A0–C8) — never truncates playable keys
+        roll.setPlayableRange(21, 108);     // Full 88-key range (A0-C8) - never truncates playable keys
 }
 } // namespace
 
@@ -1480,7 +1480,7 @@ void TrackLaneContent::resized()
 
 
 //==============================================================================
-// LanesCanvasComponent — paints section bands aligned with TrackListComponent
+// LanesCanvasComponent - paints section bands aligned with TrackListComponent
 //==============================================================================
 
 void ArrangementView::LanesCanvasComponent::paint(juce::Graphics& g)
@@ -3330,8 +3330,31 @@ void ArrangementView::trackLoadSFZRequested(int trackIndex)
 
 void ArrangementView::trackArmChanged(int trackIndex, bool armed)
 {
-    if (armed)
-        ensureAudioInputForTrackWithFeedback(trackIndex, false);
+    bool isAudio = false;
+    if (projectState != nullptr)
+        isAudio = projectState->isTrackAudio(trackIndex);
+    else if (auto* header = trackList.getTrackHeader(trackIndex))
+        isAudio = (header->getTrackType() == TrackType::Audio);
+
+    if (isAudio)
+    {
+        if (armed)
+            ensureAudioInputForTrackWithFeedback(trackIndex, false);
+        return;
+    }
+
+    // MIDI / Sample Pad track: never probe WASAPI audio input; forward to MIDI record listener
+    listeners.call(&ArrangementView::Listener::arrangementMidiTrackRecordArmChanged, trackIndex, armed);
+}
+
+void ArrangementView::trackOverdubChanged(int trackIndex, bool overdub)
+{
+    listeners.call(&ArrangementView::Listener::arrangementTrackOverdubChanged, trackIndex, overdub);
+}
+
+void ArrangementView::setMidiTrackRecordOverdubState(int activeProjectTrackIndex, bool recArmed, bool overdubArmed)
+{
+    trackList.setMidiTrackRecordOverdubState(activeProjectTrackIndex, recArmed, overdubArmed);
 }
 
 void ArrangementView::trackMonitorModeChanged(int trackIndex, int monitorMode)

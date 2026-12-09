@@ -313,11 +313,11 @@ void TransportComponent::setupButtons()
     stopButton.setEnabled(false);
     addAndMakeVisible(stopButton);
 
-    // Global Record button (Audio Track recording with Count-In / punch-in)
+    // Global Record button (Audio Track + MIDI / Sample Pad recording)
     recButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF6E2228));
     recButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
     recButton.getProperties().set("fontSize", 12.5f);
-    recButton.setTooltip("Record armed Audio Tracks [R]. Auto-arms selected Audio Track if none armed.");
+    recButton.setTooltip("Record armed Audio or MIDI / Sample Pad Tracks [R].");
     recButton.onClick = [this] {
         listeners.call(&Listener::transportRecordRequested);
     };
@@ -756,20 +756,23 @@ void TransportComponent::resized()
 //==============================================================================
 void TransportComponent::updateButtonStates()
 {
-    // Enable play if the engine has Master WAV, MIDI, Audio Clips, armed/active audio recording, or Metronome Click.
+    // Enable play if the engine has Master WAV, MIDI, Audio Clips, armed/active recording, or Metronome Click.
     // ALWAYS keep Stop & Pause enabled whenever transport is playing/paused/counting-in/recording/test-tone
     // (even on a blank project with free-running transport!).
     const bool hasAudio = audioEngine.hasPlayableContent();
     const bool isCountingIn = audioEngine.getAudioTrackEngine().isCountingIn();
-    const bool isRec = audioEngine.isAudioRecording();
+    const bool isAudioRec = audioEngine.isAudioRecording();
+    const bool isMidiRecArmed = audioEngine.isRecordingArmed();
     const bool isPaused = (audioEngine.getTransportState() == mmg::AudioEngine::TransportState::Paused);
     const bool isTestTone = audioEngine.isTestToneEnabled();
     const bool isClickOn = audioEngine.getAudioTrackEngine().isClickEnabled();
     isPlaying = audioEngine.isPlaying();
+    const bool isAnyRecActive = isAudioRec || (isMidiRecArmed && isPlaying);
+    lastMidiRecArmedState = isMidiRecArmed;
     
-    playButton.setEnabled((hasAudio || isClickOn) && !isPlaying && !isCountingIn);
+    playButton.setEnabled((hasAudio || isClickOn || isMidiRecArmed) && !isPlaying && !isCountingIn);
     pauseButton.setEnabled(isPlaying);
-    stopButton.setEnabled(isCountingIn || isRec || isPlaying || isPaused || isTestTone || currentPosition > 0.001);
+    stopButton.setEnabled(isCountingIn || isAnyRecActive || isPlaying || isPaused || isTestTone || currentPosition > 0.001);
     positionSlider.setEnabled((hasAudio || isPlaying || currentPosition > 0.001) && !isCountingIn);
 
     if (isCountingIn)
@@ -778,10 +781,16 @@ void TransportComponent::updateButtonStates()
         recButton.setColour(juce::TextButton::buttonColourId, AppColours::warning);
         recButton.setColour(juce::TextButton::textColourOffId, juce::Colours::black);
     }
-    else if (isRec)
+    else if (isAnyRecActive)
     {
         recButton.setButtonText("REC");
         recButton.setColour(juce::TextButton::buttonColourId, AppColours::error);
+        recButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+    }
+    else if (isMidiRecArmed && !isPlaying && !isAudioRec)
+    {
+        recButton.setButtonText("ARM");
+        recButton.setColour(juce::TextButton::buttonColourId, AppColours::error.withAlpha(0.55f));
         recButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
     }
     else
@@ -1095,7 +1104,7 @@ void TransportComponent::playClicked()
     bool hasPlayable = audioEngine.hasPlayableContent();
     double duration = audioEngine.getTotalDuration();
     
-    if (!hasPlayable)
+    if (!hasPlayable && !audioEngine.isRecordingArmed() && !audioEngine.getAudioTrackEngine().isClickEnabled())
     {
         setStatusText("No audio or MIDI loaded - generate or load a file first", AppColours::error);
         return;
@@ -1392,6 +1401,8 @@ void TransportComponent::timerCallback()
     auto& ate = audioEngine.getAudioTrackEngine();
     const bool isCountingIn = ate.isCountingIn();
     const bool isRec = audioEngine.isAudioRecording();
+    const bool isMidiRecArmed = audioEngine.isRecordingArmed();
+    const bool isMidiRecActive = isMidiRecArmed && audioEngine.isPlaying();
 
     if (isCountingIn)
     {
@@ -1415,7 +1426,8 @@ void TransportComponent::timerCallback()
     else
     {
         countInButton.setCountdownState(false, 0, 0.0f);
-        barBeatDisplay.setColour(juce::Label::textColourId, isRec ? AppColours::error : AppColours::primary);
+        barBeatDisplay.setColour(juce::Label::textColourId,
+                                 (isRec || isMidiRecActive) ? AppColours::error : AppColours::primary);
 
         // Animate metronome pendulum cleanly in sync with BPM when playing with click ON
         if (audioEngine.isPlaying() && ate.isClickEnabled())
@@ -1434,6 +1446,9 @@ void TransportComponent::timerCallback()
         }
     }
 
+    if (isMidiRecArmed != lastMidiRecArmedState)
+        updateButtonStates();
+
     // Update playback position if playing
     const bool hasLoadedAudio = audioEngine.hasAudioFileLoaded();
     const bool hasMidi = audioEngine.hasMidiLoaded();
@@ -1449,7 +1464,7 @@ void TransportComponent::timerCallback()
         }
     }
 
-    if (audioEngine.isPlaying() && hasPlayableMedia)
+    if (audioEngine.isPlaying() && (hasPlayableMedia || isMidiRecArmed))
     {
         if (!isScrubbingSlider && !positionSlider.isMouseButtonDown())
         {
@@ -1461,6 +1476,10 @@ void TransportComponent::timerCallback()
         if (isRec)
         {
             setStatusText("Recording Audio Track(s)... press Stop or Rec [R] to finish", AppColours::error);
+        }
+        else if (isMidiRecArmed)
+        {
+            setStatusText("Recording MIDI / Sample Pads... press Stop or Rec [R] to finish", AppColours::error);
         }
         else
         {
