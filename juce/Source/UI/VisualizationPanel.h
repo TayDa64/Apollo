@@ -132,8 +132,11 @@ public:
             arrangementView->setInstalledVst3Plugins(plugins);
     }
 
-    /** Route QWERTY key presses to the MPC 16-Pad Deck when Piano Roll + Pad Deck are active. */
+    /** Route QWERTY key presses to the MPC 16-Pad Deck (Piano Roll, Arrange sample track, or armed MIDI rec). */
     bool handlePadKeyPressed(const juce::KeyPress& key);
+
+    /** Release any held QWERTY pad keys on keyboard state change (e.g., on Arrange tab). */
+    void handlePadKeyStateChanged();
 
     /** Reload persisted MPC pad assignments after loading/creating a project. */
     void refreshMpcPadsFromProjectState();
@@ -208,6 +211,7 @@ public:
     bool isMasterWavPlaybackMode() const;
     int getMixModeButtonWidth() const;
     std::function<void(bool isLiveMix)> onPlaybackModeToggled;
+    std::function<void()> onMidiRecordDisarmed;
     std::function<void(int trackIndex, int oneBasedTakeNumber)> onTrackTakePillClicked;
     std::function<void(int trackIndex)> onTrackOpenPluginEditorRequested;
 
@@ -343,6 +347,7 @@ public:
         {
             juce::ignoreUnused(message, isError);
         }
+        virtual void midiRecordDisarmed() {}
     };
     
     void addListener(Listener* listener);
@@ -566,8 +571,10 @@ private:
     bool isUpdatingMpcPads = false;
     bool pendingMpcPadsUndoSync = false;
     bool isSyncingMidiRecordState = false;
+    bool lastMidiRecordArmed = false;
     std::shared_ptr<const mmg::MpcPadSampleData> cachedStemChopPreviewSample;
     void syncMidiRecordPillToFocusedTrack(int projectTrackIndex);
+    void notifyMidiRecordDisarmed();
     std::vector<mmg::MpcChopSlice> cachedStemChopPreviewSlices;
 
     bool resolveStemChopSource(int trackIdx, int clipOrdinal, ResolvedStemChopSource& outSource) const;
@@ -617,6 +624,7 @@ private:
 
     void updatePianoRollDrumModeForCurrentSoloTrack();
     void syncMpcPadDeckTrackContext();
+    void syncArrangeSampleTrackFlag();
     
     static constexpr int tabHeight = 28;
     static constexpr int generationResultSummaryHeight = 76;

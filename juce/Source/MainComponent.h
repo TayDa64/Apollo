@@ -71,7 +71,8 @@ class MainComponent : public juce::Component,
                       public Project::ProjectState::Listener,
                       public ControlsPanel::Listener,
                       public MasteringSuitePanel::Listener,
-                      public juce::Timer
+                      public juce::Timer,
+                      private mmg::AudioEngine::Listener
 {
 public:
     //==============================================================================
@@ -155,6 +156,7 @@ public:
     void browserAskAgentRequested(const juce::String& url, const juce::String& note) override;
     void browserSendToSamplerRequested(const juce::String& url) override;
     void statusMessageRequested(const juce::String& message, bool isError) override;
+    void midiRecordDisarmed() override;
     
     //==============================================================================
     // GenreSelector::Listener
@@ -619,6 +621,7 @@ public:
     //==============================================================================
     // Key listener
     bool keyPressed(const juce::KeyPress& key) override;
+    bool keyStateChanged(bool isKeyDown) override;
 
 private:
     //==============================================================================
@@ -835,12 +838,16 @@ private:
     bool expansionResolvePending = false;
     bool suppressProjectMidiSync = false;
     bool pendingProjectMidiSync = false;
+    bool pendingMidiSyncAfterLiveRecord = false;
     bool applyingGeneratedInstruments = false;
     bool pendingAudioRecordAfterCountIn = false;
     bool audioRecordStartedFromStopped = false;
     bool midiRecordStartedFromStopped = false;
     juce::int64 lastOscReconnectAttemptMs = 0;
     void scheduleProjectMidiSync();
+    void flushPendingLiveRecordMidiSync();
+    void transportStateChanged(mmg::AudioEngine::TransportState newState) override;
+    void transportLoopWrapped() override;
     
     //==============================================================================
     void startPythonServer();

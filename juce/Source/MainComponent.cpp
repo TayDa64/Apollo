@@ -1536,6 +1536,7 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
 
     // Listen to project state changes
     appState.getProjectState().addStateListener(this);
+    audioEngine.addListener(this);
 
     // Set size with enforced minimum dimensions for responsive design
     setSize(Layout::defaultWindowWidth, Layout::defaultWindowHeight);
@@ -1767,6 +1768,7 @@ MainComponent::~MainComponent()
 {
     appState.removeListener(this);
     appState.getProjectState().removeStateListener(this);
+    audioEngine.removeListener(this);
     stopTimer();
 
     // Always detach & destroy hosted VST3 plugin editors BEFORE audio engine or track teardown
@@ -2686,6 +2688,11 @@ void MainComponent::statusMessageRequested(const juce::String& message, bool isE
     repaint();
 }
 
+void MainComponent::midiRecordDisarmed()
+{
+    flushPendingLiveRecordMidiSync();
+}
+
 void MainComponent::transportStopRequested()
 {
     if (audioEngine.getAudioTrackEngine().isCountingIn() || pendingAudioRecordAfterCountIn)
@@ -2710,6 +2717,7 @@ void MainComponent::transportStopRequested()
     }
 
     midiRecordStartedFromStopped = false;
+    flushPendingLiveRecordMidiSync();
     if (transportBar)
         transportBar->refreshTransportButtonStates();
 }
@@ -2771,12 +2779,16 @@ void MainComponent::toggleGlobalAudioRecord()
 
         if (midiRecArmed || selectedIsMidi)
         {
+            bool punchedOut = false;
             if (audioEngine.isRecordingArmed() && audioEngine.isPlaying())
             {
+                punchedOut = true;
                 if (visualizationPanel)
                     visualizationPanel->setMidiRecordOverdubState(false, false);
                 else
                     audioEngine.setRecordingArmed(false);
+
+                flushPendingLiveRecordMidiSync();
 
                 const bool shouldStop = midiRecordStartedFromStopped;
                 midiRecordStartedFromStopped = false;
@@ -2804,7 +2816,8 @@ void MainComponent::toggleGlobalAudioRecord()
             if (transportBar)
             {
                 transportBar->refreshTransportButtonStates();
-                transportBar->showTransientStatus(currentStatus, AppColours::error);
+                transportBar->showTransientStatus(currentStatus,
+                                                  punchedOut ? AppColours::textSecondary : AppColours::mpcAmber);
             }
             repaint();
             return;
@@ -9959,7 +9972,16 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
 
 void MainComponent::scheduleProjectMidiSync()
 {
-    if (suppressProjectMidiSync || pendingProjectMidiSync)
+    if (suppressProjectMidiSync)
+        return;
+
+    if (audioEngine.isPlaying() && audioEngine.isRecordingArmed())
+    {
+        pendingMidiSyncAfterLiveRecord = true;
+        return;
+    }
+
+    if (pendingProjectMidiSync)
         return;
 
     pendingProjectMidiSync = true;
@@ -9972,9 +9994,39 @@ void MainComponent::scheduleProjectMidiSync()
         if (safeThis->suppressProjectMidiSync)
             return;
 
+        if (safeThis->audioEngine.isPlaying() && safeThis->audioEngine.isRecordingArmed())
+        {
+            safeThis->pendingMidiSyncAfterLiveRecord = true;
+            return;
+        }
+
         auto midi = safeThis->appState.getProjectState().exportCompedMidiFile();
         safeThis->audioEngine.updateMidiDataPreservingTransport(midi);
     });
+}
+
+void MainComponent::flushPendingLiveRecordMidiSync()
+{
+    if (!pendingMidiSyncAfterLiveRecord || suppressProjectMidiSync)
+        return;
+
+    pendingMidiSyncAfterLiveRecord = false;
+    auto midi = appState.getProjectState().exportCompedMidiFile();
+    audioEngine.updateMidiDataPreservingTransport(midi);
+}
+
+void MainComponent::transportStateChanged(mmg::AudioEngine::TransportState newState)
+{
+    if (newState == mmg::AudioEngine::TransportState::Stopped
+        || newState == mmg::AudioEngine::TransportState::Paused)
+    {
+        flushPendingLiveRecordMidiSync();
+    }
+}
+
+void MainComponent::transportLoopWrapped()
+{
+    flushPendingLiveRecordMidiSync();
 }
 
 void MainComponent::valueTreeChildAdded(juce::ValueTree& parent, juce::ValueTree& child)
@@ -10608,5 +10660,12 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
         return true;
     }
     
+    return false;
+}
+
+bool MainComponent::keyStateChanged(bool /*isKeyDown*/)
+{
+    if (visualizationPanel != nullptr)
+        visualizationPanel->handlePadKeyStateChanged();
     return false;
 }

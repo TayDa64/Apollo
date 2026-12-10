@@ -920,8 +920,9 @@ void PianoRollComponent::insertNoteAtPlayhead(int noteNumber,
         return;
 
     const int targetTrack = juce::jmax(0, getActiveEditTrackIndex());
-    const double currentPos = audioEngine.isPlaying() ? audioEngine.getPlaybackPosition() : playheadPosition;
-    double startBeat = juce::jmax(0.0, currentPos / secondsPerBeat);
+    double startBeat = audioEngine.isPlaying()
+        ? computeCompensatedLiveBeat()
+        : juce::jmax(0.0, playheadPosition / secondsPerBeat);
     startBeat = snapBeatsToGrid(startBeat);
 
     const int gridDiv = juce::jmax(1, getGridDivisionsPerBeat());
@@ -1291,7 +1292,7 @@ void PianoRollComponent::startPianoKeyPress(int noteNumber, float velocity)
         double startBeat = 0.0;
         if (playing)
         {
-            const double rawBeat = juce::jmax(0.0, audioEngine.getPlaybackPosition() * (bpm / 60.0));
+            const double rawBeat = computeCompensatedLiveBeat();
             startBeat = nr.isQuantizeEnabled()
                 ? mmg::MpcNoteRepeatEngine::quantizeBeatWithSwing(rawBeat, nr.getDivision(), nr.getSwingPercent())
                 : rawBeat;
@@ -1349,7 +1350,7 @@ void PianoRollComponent::finishPianoKeyPress(bool clearPressState)
 
         if (hold.startedWhilePlaying && audioEngine.isPlaying())
         {
-            const double curBeat = audioEngine.getPlaybackPosition() * (bpm / 60.0);
+            const double curBeat = computeCompensatedLiveBeat();
             if (curBeat >= hold.startBeat)
                 rawHeldBeats = curBeat - hold.startBeat;
         }
@@ -2272,6 +2273,11 @@ double PianoRollComponent::getSecondsPerBeat() const
     return 60.0 / (double)currentBPM;
 }
 
+double PianoRollComponent::computeCompensatedLiveBeat() const
+{
+    return juce::jmax(0.0, audioEngine.getLiveRecordBeatPosition());
+}
+
 int PianoRollComponent::getGridDivisionsPerBeat() const
 {
     const double secondsPerBeat = getSecondsPerBeat();
@@ -2511,7 +2517,7 @@ void PianoRollComponent::drawNotes(juce::Graphics& g)
             double liveBeats = juce::jmax(0.0, (nowWall - activePianoKeyHold.pressWallSeconds) * ((bpm * rate) / 60.0));
             if (activePianoKeyHold.startedWhilePlaying && audioEngine.isPlaying())
             {
-                const double curBeat = audioEngine.getPlaybackPosition() * (bpm / 60.0);
+                const double curBeat = computeCompensatedLiveBeat();
                 if (curBeat >= activePianoKeyHold.startBeat)
                     liveBeats = curBeat - activePianoKeyHold.startBeat;
             }
@@ -3602,8 +3608,7 @@ void PianoRollComponent::timerCallback()
         }
         else
         {
-            const double bpm = juce::jmax(30.0, audioEngine.getNativeBpm());
-            const double curBeat = audioEngine.getPlaybackPosition() * (bpm / 60.0);
+            const double curBeat = computeCompensatedLiveBeat();
             if (curBeat + 0.05 < activePianoKeyHold.startBeat)
                 finishPianoKeyPress(true);
         }

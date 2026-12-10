@@ -3,7 +3,7 @@
 
     PerTrackPadKitsAndRecordTests.cpp
 
-    Headless C++ E2E verification for Slice 18B:
+    Headless C++ E2E verification for Slice 18B & Slice 18.1:
       - G18B-01: Concurrent per-track 16-pad kits isolation, DSP routing
                  (mute/vol/pan/meters), "+ Sample Trk" ordering, & offline WAV bounce
       - G18B-02: Multi-kit .mmg persistence round-trip, collectAndCopy bundling,
@@ -14,6 +14,10 @@
                  Audio track OVR hiding, & single-target mutual exclusion
       - G18B-05: Transport Rec visual ARM/REC states & Zero Master WAV Hijack guard
       - G18B-06: Chop Preview sampler track-switch isolation sanity check
+      - G18.1-01: Arrange-Tab QWERTY & 10-Key audition + live recording
+      - G18.1-02: Clean non-error Transport ARM/REC status banner
+      - G18.1-03: Zero-drift lock-safe MidiPlayer swap & zero double-trigger
+      - G18.1-04: Output latency compensation & loop-wrap notification
 
   ==============================================================================
 */
@@ -31,6 +35,7 @@
 #include "Project/ProjectState.h"
 #include "UI/VisualizationPanel.h"
 #include "UI/TransportComponent.h"
+#include "UI/Theme/ColourScheme.h"
 #include "UI/TrackList/TrackHeaderComponent.h"
 #include "UI/TrackList/ArrangementView.h"
 #include "UI/Visualization/MpcPadDeckComponent.h"
@@ -892,6 +897,367 @@ void testG18B06ChopPreviewTrackSwitchIsolation(const juce::File& tempRoot)
     EXPECT(!engine.getChopPreviewSampler().isChopPreviewPlaying());
 }
 
+//==============================================================================
+// G18.1-01: Arrange-Tab QWERTY & 10-Key Audition + Live Recording
+//==============================================================================
+void testG18101ArrangeTabKeyboardAuditionAndLiveRecord(const juce::File& tempRoot)
+{
+    std::cout << "[TEST] G18.1-01 Arrange-Tab QWERTY & 10-Key Audition + Live Recording..." << std::endl;
+
+    const double sr = 44100.0;
+    const auto padWav = tempRoot.getChildFile("g181_01_pad_440.wav");
+    EXPECT(writeWavFile(padWav, *makeSineBuffer(sr, 1.0, 440.0, 0.75f, 2), sr));
+
+    AppState appState;
+    auto& ps = appState.getProjectState();
+    ps.newProject();
+    ps.getMixerNode().removeAllChildren(nullptr);
+    ps.addMidiTrack("Synth Lead", "default_sine", false); // Track 0
+    ps.addMidiTrack("Sample Pads", "mpc_pads", false);    // Track 1
+    ps.addAudioTrack("Audio Stem", 0, false);             // Track 2
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    engine.getAudioTrackEngine().setClickEnabled(false);
+
+    const int ch0 = getTrackAudioMidiChannel(ps, 0);
+    const int ch1 = getTrackAudioMidiChannel(ps, 1);
+    EXPECT(ch0 >= 0 && ch1 >= 0 && ch0 != ch1);
+
+    while (engine.getNumTracks() <= juce::jmax(ch0, ch1))
+        engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+    engine.setTrackMpcSampleOnly(ch1, true);
+
+    VisualizationPanel viz(appState, engine);
+    viz.setBounds(0, 0, 1280, 720);
+    viz.showTab(0);
+    pumpJuceMessageQueue(12);
+
+    // Load sample onto Track 1 Pad 0 after VisualizationPanel/MpcPadDeck initialization
+    EXPECT(engine.getMpcPadSamplerForTrack(ch1).loadSampleForPad(0, padWav, engine.getAudioFormatManager()));
+
+    auto* arr = viz.getArrangementView();
+    auto* padDeck = viz.getMpcPadDeck();
+    EXPECT(arr != nullptr && padDeck != nullptr);
+    EXPECT(viz.getCurrentTab() == 0);
+    EXPECT(!padDeck->isShowing());
+    EXPECT(!padDeck->isVisible());
+
+    const int pad0Key = engine.getMpcPadSamplerForTrack(ch1).getPadConfig(0).keyCode;
+    EXPECT(pad0Key > 0);
+
+    // Track 0 (unarmed default_sine) on Tab 0: keyboard pad input is NOT active
+    viz.selectTrackForTest(0);
+    pumpJuceMessageQueue(8);
+    EXPECT(!padDeck->isArrangeSampleTrackActive());
+    EXPECT(!padDeck->canAcceptKeyboardPadInputForTest());
+    EXPECT(!viz.handlePadKeyPressed(juce::KeyPress(pad0Key)));
+    EXPECT(!padDeck->triggerTenKeyPadForTest(0, true));
+
+    auto renderPeak = [&](int numBlocks) -> float
+    {
+        float peak = 0.0f;
+        juce::AudioBuffer<float> block(2, 512);
+        for (int b = 0; b < numBlocks; ++b)
+        {
+            block.clear();
+            juce::AudioSourceChannelInfo info(&block, 0, 512);
+            engine.getNextAudioBlock(info);
+            peak = juce::jmax(peak, block.getMagnitude(0, 512), block.getMagnitude(1, 512));
+        }
+        return peak;
+    };
+
+    // (a) Select mpc_pads Track 1 on Tab 0 -> enables keyboard pad input & triggers pads via QWERTY + 10-Key
+    viz.selectTrackForTest(1);
+    pumpJuceMessageQueue(8);
+    EXPECT(!padDeck->isShowing());
+    EXPECT(padDeck->isArrangeSampleTrackActive());
+    EXPECT(padDeck->canAcceptKeyboardPadInputForTest());
+
+    engine.stopAllLiveNotes();
+    EXPECT(viz.handlePadKeyPressed(juce::KeyPress(pad0Key)));
+    EXPECT(renderPeak(3) > 0.02f);
+    viz.handlePadKeyStateChanged();
+
+    engine.stopAllLiveNotes();
+    EXPECT(padDeck->triggerTenKeyPadForTest(0, true));
+    EXPECT(renderPeak(3) > 0.02f);
+    EXPECT(padDeck->triggerTenKeyPadForTest(0, false));
+
+    // Tab switch away from Arrange clears arrangeSampleTrackActive; returning restores it
+    viz.showTab(2);
+    EXPECT(!padDeck->isArrangeSampleTrackActive());
+    viz.showTab(0);
+    EXPECT(padDeck->isArrangeSampleTrackActive());
+
+    // Selecting Audio Track 2 clears arrangeSampleTrackActive
+    viz.selectTrackForTest(2);
+    pumpJuceMessageQueue(8);
+    EXPECT(!padDeck->isArrangeSampleTrackActive());
+    EXPECT(!padDeck->canAcceptKeyboardPadInputForTest());
+
+    // (b) Arm MIDI synth Track 0 (R / OVR) on Tab 0 -> QWERTY & 10-Key commit recorded notes to ProjectState
+    viz.selectTrackForTest(0);
+    pumpJuceMessageQueue(8);
+    EXPECT(!padDeck->isArrangeSampleTrackActive());
+    EXPECT(!padDeck->canAcceptKeyboardPadInputForTest());
+
+    auto* hdr0 = arr->getTrackList().getTrackHeader(0);
+    EXPECT(hdr0 != nullptr);
+
+    int disarmCallbackCount = 0;
+    viz.onMidiRecordDisarmed = [&disarmCallbackCount]() { ++disarmCallbackCount; };
+
+    hdr0->triggerArmButtonClickForTest();
+    pumpJuceMessageQueue(10);
+    EXPECT(engine.isRecordingArmed());
+    EXPECT(!padDeck->isShowing());
+    EXPECT(padDeck->canAcceptKeyboardPadInputForTest());
+
+    const int notesBeforeQwerty = ps.copyNotesForTrack(0).getNumChildren();
+    const int synthPad0Key = engine.getMpcPadSamplerForTrack(ch0).getPadConfig(0).keyCode;
+    EXPECT(synthPad0Key > 0);
+    EXPECT(viz.handlePadKeyPressed(juce::KeyPress(synthPad0Key)));
+    viz.handlePadKeyStateChanged();
+    pumpJuceMessageQueue(12);
+    EXPECT(ps.copyNotesForTrack(0).getNumChildren() > notesBeforeQwerty);
+
+    // Switch to OVR on Tab 0 and record via 10-Key trigger + release
+    hdr0->triggerOverdubButtonClickForTest();
+    pumpJuceMessageQueue(10);
+    EXPECT(engine.isRecordingArmed());
+    EXPECT(padDeck->canAcceptKeyboardPadInputForTest());
+
+    const int notesBeforeTenKey = ps.copyNotesForTrack(0).getNumChildren();
+    EXPECT(padDeck->triggerTenKeyPadForTest(1, true));
+    EXPECT(padDeck->triggerTenKeyPadForTest(1, false));
+    pumpJuceMessageQueue(12);
+    EXPECT(ps.copyNotesForTrack(0).getNumChildren() > notesBeforeTenKey);
+
+    // Disarming OVR fires onMidiRecordDisarmed & disables Tab 0 keyboard pad capture on synth track
+    hdr0->triggerOverdubButtonClickForTest();
+    pumpJuceMessageQueue(10);
+    EXPECT(!engine.isRecordingArmed());
+    EXPECT(!padDeck->canAcceptKeyboardPadInputForTest());
+    EXPECT(disarmCallbackCount >= 1);
+}
+
+//==============================================================================
+// G18.1-02: Clean Non-Error Transport ARM/REC Status Banner
+//==============================================================================
+void testG18102TransportNonErrorArmRecStatusBanner()
+{
+    std::cout << "[TEST] G18.1-02 Clean Non-Error Transport ARM/REC Status Banner..." << std::endl;
+
+    AppState appState;
+    auto& ps = appState.getProjectState();
+    ps.newProject();
+    ps.getMixerNode().removeAllChildren(nullptr);
+    ps.addMidiTrack("Keys", "default_sine", false);
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, 44100.0);
+
+    juce::MidiFile midiFile;
+    midiFile.setTicksPerQuarterNote(480);
+    juce::MidiMessageSequence seq;
+    seq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+    seq.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8)96), 0.0);
+    seq.addEvent(juce::MidiMessage::noteOff(1, 60), 1920.0);
+    seq.updateMatchedPairs();
+    midiFile.addTrack(seq);
+    engine.loadMidiData(midiFile);
+
+    TransportComponent transport(appState, engine);
+    transport.setBounds(0, 0, 1000, 48);
+
+    // Armed + Stopped -> "ARMED (MIDI / Pads)" in mpcAmber (NEVER error)
+    engine.setRecordingArmed(true);
+    transport.refreshTransportButtonStates();
+    EXPECT(transport.getStatusTextForTest().contains("ARMED (MIDI / Pads)"));
+    EXPECT(transport.getStatusColourForTest() == AppColours::mpcAmber);
+    EXPECT(transport.getStatusColourForTest() != AppColours::error);
+
+    // Armed + Playing -> "REC MIDI / Pads" in mpcAmber (NEVER error)
+    engine.play();
+    pumpJuceMessageQueue(10);
+    transport.refreshTransportButtonStates();
+    EXPECT(engine.isPlaying());
+    EXPECT(transport.getStatusTextForTest().contains("REC MIDI / Pads"));
+    EXPECT(transport.getStatusColourForTest() == AppColours::mpcAmber);
+    EXPECT(transport.getStatusColourForTest() != AppColours::error);
+
+    // Disarmed + Stopped -> resets cleanly to "Ready"
+    engine.stop();
+    engine.setRecordingArmed(false);
+    pumpJuceMessageQueue(10);
+    transport.refreshTransportButtonStates();
+    EXPECT(!engine.isPlaying());
+    EXPECT(!engine.isRecordingArmed());
+    EXPECT(transport.getStatusTextForTest() == "Ready");
+    EXPECT(transport.getStatusColourForTest() == AppColours::textSecondary);
+}
+
+//==============================================================================
+// G18.1-03: Zero-Drift Lock-Safe MidiPlayer Swap & Zero Double-Trigger
+//==============================================================================
+void testG18103ZeroDriftMidiSwapAndZeroDoubleTrigger()
+{
+    std::cout << "[TEST] G18.1-03 Zero-Drift Lock-Safe MidiPlayer Swap & Zero Double-Trigger..." << std::endl;
+
+    const double sr = 44100.0;
+    const int blockSize = 512;
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(blockSize, sr);
+    engine.getAudioTrackEngine().setClickEnabled(false);
+
+    auto buildMidi = [](int extraFutureNotes)
+    {
+        juce::MidiFile mf;
+        mf.setTicksPerQuarterNote(480); // 120 BPM => 960 ticks/sec
+        juce::MidiMessageSequence seq;
+        seq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+        // Past events strictly before t = 1.5s (at 0.0s, 0.5s, 1.0s)
+        seq.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8)120), 0.0);
+        seq.addEvent(juce::MidiMessage::noteOff(1, 60), 96.0);
+        seq.addEvent(juce::MidiMessage::noteOn(1, 64, (juce::uint8)120), 480.0);
+        seq.addEvent(juce::MidiMessage::noteOff(1, 64), 576.0);
+        seq.addEvent(juce::MidiMessage::noteOn(1, 67, (juce::uint8)120), 960.0);
+        seq.addEvent(juce::MidiMessage::noteOff(1, 67), 1056.0);
+        // Future events strictly after our swap test window (1.5s .. 1.75s)
+        for (int k = 0; k < extraFutureNotes; ++k)
+        {
+            const double startTick = 2688.0 + static_cast<double>(k) * 24.0; // >= 2.8s
+            seq.addEvent(juce::MidiMessage::noteOn(1, 72, (juce::uint8)100), startTick);
+            seq.addEvent(juce::MidiMessage::noteOff(1, 72), startTick + 48.0);
+        }
+        seq.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8)96), 3648.0);
+        seq.addEvent(juce::MidiMessage::noteOff(1, 60), 3840.0); // 4.0s total
+        seq.updateMatchedPairs();
+        mf.addTrack(seq);
+        return mf;
+    };
+
+    engine.loadMidiData(buildMidi(0));
+    engine.setNativeBpm(120.0);
+    engine.setPlaybackPosition(1.5, true);
+    engine.play();
+
+    EXPECT(engine.isPlaying());
+    EXPECT(engine.getMidiPlayer().isPlaying());
+    const double initialPos = engine.getPlaybackPosition();
+    EXPECT(std::abs(initialPos - 1.5) < 0.01);
+
+    juce::AudioBuffer<float> block(2, blockSize);
+    constexpr int numSwaps = 20;
+    double prevPos = initialPos;
+
+    for (int i = 0; i < numSwaps; ++i)
+    {
+        engine.updateMidiDataPreservingTransport(buildMidi(i + 1));
+
+        EXPECT(engine.getMidiPlayer().isPlaying());
+        const double posAfterSwap = engine.getPlaybackPosition();
+        EXPECT(posAfterSwap >= prevPos - 1.0e-6);
+        EXPECT(std::abs(posAfterSwap - prevPos) < 0.002);
+
+        block.clear();
+        juce::AudioSourceChannelInfo info(&block, 0, blockSize);
+        engine.getNextAudioBlock(info);
+
+        const double posAfterBlock = engine.getPlaybackPosition();
+        EXPECT(posAfterBlock > posAfterSwap);
+        const float peak = juce::jmax(block.getMagnitude(0, blockSize), block.getMagnitude(1, blockSize));
+        EXPECT(peak < 1.0e-4f);
+
+        prevPos = posAfterBlock;
+    }
+
+    const double expectedEnd = initialPos + (static_cast<double>(numSwaps * blockSize) / sr);
+    EXPECT(std::abs(prevPos - expectedEnd) < 0.005);
+
+    engine.stop();
+}
+
+//==============================================================================
+// G18.1-04: Output Latency Compensation & Loop-Wrap Notification
+//==============================================================================
+void testG18104OutputLatencyCompensationAndLoopWrap()
+{
+    std::cout << "[TEST] G18.1-04 Output Latency Compensation & Loop-Wrap Notification..." << std::endl;
+
+    const double sr = 44100.0;
+    const int blockSize = 512;
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(blockSize, sr);
+    engine.getAudioTrackEngine().setClickEnabled(false);
+
+    juce::MidiFile mf;
+    mf.setTicksPerQuarterNote(480); // 120 BPM => 960 ticks/sec
+    juce::MidiMessageSequence seq;
+    seq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+    seq.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8)90), 0.0);
+    seq.addEvent(juce::MidiMessage::noteOff(1, 60), 1920.0); // 2.0s total
+    seq.updateMatchedPairs();
+    mf.addTrack(seq);
+    engine.loadMidiData(mf);
+    engine.setNativeBpm(120.0);
+
+    // (a) Output latency compensation override: 0.0 when stopped, 0.030 * (bpm/60) beats earlier when playing
+    engine.setLiveRecordLatencyOverrideForTest(0.030);
+    engine.setPlaybackPosition(1.0, true);
+    EXPECT(!engine.isPlaying());
+
+    const double bpm = engine.getNativeBpm();
+    EXPECT(std::abs(bpm - 120.0) < 0.01);
+    const double expectedUncompensatedBeat = 1.0 * (bpm / 60.0);
+    const double stoppedBeat = engine.getLiveRecordBeatPosition();
+    EXPECT(std::abs(stoppedBeat - expectedUncompensatedBeat) < 1.0e-5);
+
+    engine.play();
+    EXPECT(engine.isPlaying());
+    const double playingPosSec = engine.getPlaybackPosition();
+    const double playingRawBeat = playingPosSec * (bpm / 60.0);
+    const double expectedShiftBeats = 0.030 * (bpm / 60.0);
+    const double playingCompensatedBeat = engine.getLiveRecordBeatPosition();
+    EXPECT(std::abs((playingRawBeat - playingCompensatedBeat) - expectedShiftBeats) < 1.0e-5);
+
+    engine.setLiveRecordLatencyOverrideForTest(-1.0);
+    engine.stop();
+
+    // (b) AudioEngine::Listener::transportLoopWrapped() fires cleanly when playback wraps a loop
+    struct LoopWrapCounter : public mmg::AudioEngine::Listener
+    {
+        int wraps = 0;
+        void transportLoopWrapped() override { ++wraps; }
+    };
+    LoopWrapCounter wrapListener;
+    engine.addListener(&wrapListener);
+
+    engine.setLoopRegion(0.0, 0.25);
+    engine.setLooping(true);
+    engine.setPlaybackPosition(0.20, true);
+    engine.play();
+
+    juce::AudioBuffer<float> block(2, blockSize);
+    for (int b = 0; b < 10; ++b)
+    {
+        block.clear();
+        juce::AudioSourceChannelInfo info(&block, 0, blockSize);
+        engine.getNextAudioBlock(info);
+    }
+
+    pumpJuceMessageQueue(45);
+    EXPECT(wrapListener.wraps >= 1);
+    EXPECT(engine.getPlaybackPosition() < 0.20);
+
+    engine.removeListener(&wrapListener);
+    engine.stop();
+}
+
 } // namespace
 
 int main()
@@ -908,6 +1274,10 @@ int main()
     testG18B04ArrangerPadDeckRecordSync();
     testG18B05TransportRecAndZeroMasterWavHijack(tempRoot);
     testG18B06ChopPreviewTrackSwitchIsolation(tempRoot);
+    testG18101ArrangeTabKeyboardAuditionAndLiveRecord(tempRoot);
+    testG18102TransportNonErrorArmRecStatusBanner();
+    testG18103ZeroDriftMidiSwapAndZeroDoubleTrigger();
+    testG18104OutputLatencyCompensationAndLoopWrap();
 
     tempRoot.deleteRecursively();
 
@@ -917,7 +1287,7 @@ int main()
     std::cout << "============================================================" << std::endl;
 
     if (gChecksFailed == 0)
-        std::cout << "[PASS] All ApolloPerTrackKitsRecTests (G18B-01..06) passed!" << std::endl;
+        std::cout << "[PASS] All ApolloPerTrackKitsRecTests (G18B-01..06, G18.1-01..04) passed!" << std::endl;
 
     return gChecksFailed == 0 ? 0 : 1;
 }

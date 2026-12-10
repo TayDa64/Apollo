@@ -2554,10 +2554,14 @@ AudioEngine::AudioEngine()
     // Load cached VST3 plugin descriptions (<5ms XML load; zero blocking scan at startup)
     pluginHostManager.loadKnownPluginsFromDisk();
     pluginHostManager.loadCustomSearchPathsFromDisk();
+
+    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+        startTimer(10);
 }
 
 AudioEngine::~AudioEngine()
 {
+    stopTimer();
     pluginHostManager.cancelAsyncScan();
     if (aliveToken)
         aliveToken->store(false);
@@ -2694,6 +2698,8 @@ juce::String AudioEngine::initialise(const juce::XmlElement* savedAudioState)
     }
     
     initialised = true;
+    if (!isTimerRunning() && juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+        startTimer(10);
     preloadDefaultGmSoundFontAsync();
     return {};
 }
@@ -3641,6 +3647,30 @@ void AudioEngine::setSimulatedLatencyForTesting(int inputSamples, int outputSamp
     simulatedOutputLatencySamples.store(outputSamples, std::memory_order_relaxed);
 }
 
+void AudioEngine::setLiveRecordLatencyOverrideForTest(double seconds) noexcept
+{
+    if (seconds < 0.0 || !std::isfinite(seconds))
+        liveRecordLatencyOverrideSeconds.store(-1.0, std::memory_order_release);
+    else
+        liveRecordLatencyOverrideSeconds.store(seconds, std::memory_order_release);
+}
+
+double AudioEngine::getLiveRecordLatencyCompensationSeconds() const noexcept
+{
+    const double overrideSec = liveRecordLatencyOverrideSeconds.load(std::memory_order_acquire);
+    if (overrideSec >= 0.0)
+        return overrideSec;
+    return juce::jlimit(0.0, 0.08, liveOutputLatencySeconds.load(std::memory_order_acquire));
+}
+
+double AudioEngine::getLiveRecordBeatPosition() const noexcept
+{
+    const double compensationSec = isPlaying() ? getLiveRecordLatencyCompensationSeconds() : 0.0;
+    const double posSec = getPlaybackPosition() - compensationSec;
+    const double bpm = juce::jmax(30.0, getNativeBpm());
+    return juce::jmax(0.0, posSec * (bpm / 60.0));
+}
+
 bool AudioEngine::hasPlayableContent() const
 {
     return audioFileLoaded.load()
@@ -3722,6 +3752,9 @@ void AudioEngine::play()
     }
 
     endOfStreamStopQueued.store(false);
+    pendingLoopWrapNotify.store(false, std::memory_order_release);
+    if (!isTimerRunning() && juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+        startTimer(10);
     audioTrackEngine.resetClickPhase();
 
     const double loopStart = loopRegionStart.load();
@@ -3852,6 +3885,7 @@ void AudioEngine::stop()
         return;
 
     endOfStreamStopQueued.store(false);
+    pendingLoopWrapNotify.store(false, std::memory_order_release);
     const auto currentState = transportState.load();
     const bool hadNonZeroPos = getPlaybackPosition() > 0.001;
 
@@ -4101,6 +4135,23 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     const int fxBs = juce::jmax(64, samplesPerBlockExpected > 0 ? samplesPerBlockExpected : 512);
     preparedFxSampleRate.store(fxSr, std::memory_order_release);
     preparedFxBlockSize.store(fxBs, std::memory_order_release);
+
+    double computedLatencySec = 0.0;
+    if (sampleRate > 0.0 && samplesPerBlockExpected > 0)
+    {
+        computedLatencySec = static_cast<double>(samplesPerBlockExpected) / sampleRate;
+        if (deviceManager != nullptr)
+        {
+            if (auto* dev = deviceManager->getCurrentAudioDevice())
+            {
+                const int devOutSamples = dev->getOutputLatencyInSamples();
+                if (devOutSamples > 0 && static_cast<double>(devOutSamples) / sampleRate <= 0.25)
+                    computedLatencySec += static_cast<double>(devOutSamples) / sampleRate;
+            }
+        }
+        computedLatencySec = juce::jlimit(0.0, 0.08, computedLatencySec);
+    }
+    liveOutputLatencySeconds.store(computedLatencySec, std::memory_order_release);
 
     const int scratchLen = juce::jmax(2048, samplesPerBlockExpected * 2);
     callbackInputScratch.setSize(16, scratchLen, false, true, true);
@@ -4525,6 +4576,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 audioResamplingSource.flushBuffers();
                 audioTransportSource.start();
                 audioTrackEngine.resetClickPhase();
+                pendingLoopWrapNotify.store(true, std::memory_order_release);
             }
         }
 
@@ -4541,6 +4593,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 audioTransportSource.setPosition(loopStart >= 0.0 ? loopStart : 0.0);
                 audioTransportSource.start();
                 audioTrackEngine.resetClickPhase();
+                pendingLoopWrapNotify.store(true, std::memory_order_release);
             }
             else if (audioRecActive || overallDur > wavLen + 0.02)
             {
@@ -4602,12 +4655,12 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
             {
                 double loopStart = loopRegionStart.load();
                 double loopEnd = loopRegionEnd.load();
-                if (loopStart >= 0 && loopEnd > loopStart)
-                    midiPlayer.setPosition(loopStart);
-                else
-                    midiPlayer.setPosition(0.0);
+                const double wrapTarget = (loopStart >= 0 && loopEnd > loopStart) ? loopStart : 0.0;
+                midiPlayer.setPosition(wrapTarget);
                 midiPlayer.setPlaying(true);
+                freeRunningPositionSeconds.store(wrapTarget);
                 audioTrackEngine.resetClickPhase();
+                pendingLoopWrapNotify.store(true, std::memory_order_release);
             }
             else if (audioRecActive || overallDur > midiLen + 0.02)
             {
@@ -4635,7 +4688,9 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 if (currentPos < loopStart - 0.02 || currentPos >= loopEnd)
                 {
                     midiPlayer.setPosition(loopStart);
+                    freeRunningPositionSeconds.store(loopStart);
                     audioTrackEngine.resetClickPhase();
+                    pendingLoopWrapNotify.store(true, std::memory_order_release);
                 }
             }
         }
@@ -4657,6 +4712,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 {
                     nextPos = loopStart;
                     audioTrackEngine.resetClickPhase();
+                    pendingLoopWrapNotify.store(true, std::memory_order_release);
                     if (isUsingAudioFilePlayback() && loopStart < audioTransportSource.getLengthInSeconds())
                     {
                         usingFreeRunningClock.store(false);
@@ -4679,6 +4735,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 {
                     nextPos = 0.0;
                     audioTrackEngine.resetClickPhase();
+                    pendingLoopWrapNotify.store(true, std::memory_order_release);
                     if (isUsingAudioFilePlayback())
                     {
                         usingFreeRunningClock.store(false);
@@ -6031,6 +6088,19 @@ void AudioEngine::removeVisualizationListener(VisualizationListener* listener)
     }
 }
 
+void AudioEngine::timerCallback()
+{
+    if (shuttingDown.load(std::memory_order_acquire))
+        return;
+
+    if (pendingLoopWrapNotify.exchange(false, std::memory_order_acq_rel))
+    {
+        notifyListeners([](Listener* l) {
+            l->transportLoopWrapped();
+        });
+    }
+}
+
 void AudioEngine::notifyListeners(std::function<void(Listener*)> callback)
 {
     if (shuttingDown.load())
@@ -6183,21 +6253,13 @@ void AudioEngine::loadMidiData(const juce::MidiFile& midi, bool resetTracks)
 void AudioEngine::updateMidiDataPreservingTransport(const juce::MidiFile& midi)
 {
     const bool wasPlaying = (transportState.load() == TransportState::Playing);
-    const double savedPos = getPlaybackPosition();
+    midiPlayer.setMidiDataPreservingPosition(midi, recordingArmed.load());
 
-    midiPlayer.setPlaying(false);
-    midiPlayer.setMidiData(midi);
-
-    const double totalDur = midiPlayer.getTotalDuration();
-    const double clampedPos = (recordingArmed.load() || totalDur <= 0.0)
-        ? juce::jmax(0.0, savedPos)
-        : juce::jlimit(0.0, totalDur, savedPos);
-    midiPlayer.setPosition(clampedPos);
-
-    if (wasPlaying && !isUsingAudioFilePlayback())
+    if (wasPlaying && !isUsingAudioFilePlayback() && !midiPlayer.isPlaying())
         midiPlayer.setPlaying(true);
 
-    DBG("AudioEngine: Updated MIDI data in place (preserving WAV & playhead @ " << clampedPos << "s)");
+    DBG("AudioEngine: Updated MIDI data in place (preserving WAV & live playhead @ "
+        << midiPlayer.getPosition() << "s)");
 }
 
 void AudioEngine::clearMidiFile()

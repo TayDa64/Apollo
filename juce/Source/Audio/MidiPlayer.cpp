@@ -124,6 +124,118 @@ void MidiPlayer::releaseResources()
 }
 
 //==============================================================================
+MidiPlayer::ParsedMidiData MidiPlayer::parseMidiData(const juce::MidiFile& sourceMidi)
+{
+    ParsedMidiData out;
+    out.midiFile = sourceMidi;
+    out.midiFile.convertTimestampTicksToSeconds();
+
+    for (int track = 0; track < out.midiFile.getNumTracks(); ++track)
+    {
+        const auto* trackSequence = out.midiFile.getTrack(track);
+        if (trackSequence != nullptr)
+            out.combinedSequence.addSequence(*trackSequence, 0.0);
+    }
+
+    out.combinedSequence.sort();
+
+    // Extract metadata (tempo, time signature, initial Bank Select + Program Change)
+    out.bpm = 120.0;
+    out.timeSignatureNumerator = 4;
+    out.timeSignatureDenominator = 4;
+    out.initialChannelProgram.fill(-1);
+    out.initialChannelBank.fill(0);
+    out.initialChannelBank[9] = 128; // GM Drums on MIDI channel 10 (0-based 9)
+
+    const auto* track0 = out.midiFile.getTrack(0);
+    if (track0 != nullptr)
+    {
+        for (int i = 0; i < track0->getNumEvents(); ++i)
+        {
+            const auto& midiEvent = track0->getEventPointer(i)->message;
+
+            if (midiEvent.isTempoMetaEvent())
+            {
+                const double secondsPerQuarterNote = midiEvent.getTempoSecondsPerQuarterNote();
+                if (secondsPerQuarterNote > 0.0)
+                    out.bpm = 60.0 / secondsPerQuarterNote;
+            }
+            else if (midiEvent.isTimeSignatureMetaEvent())
+            {
+                int numerator = 4;
+                int denominator = 4;
+                midiEvent.getTimeSignatureInfo(numerator, denominator);
+                out.timeSignatureNumerator = numerator;
+                out.timeSignatureDenominator = denominator;
+            }
+        }
+    }
+
+    std::array<int, numMidiChannels> msb {};
+    std::array<int, numMidiChannels> lsb {};
+    for (int i = 0; i < out.combinedSequence.getNumEvents(); ++i)
+    {
+        const auto& msg = out.combinedSequence.getEventPointer(i)->message;
+        if (msg.isMetaEvent())
+            continue;
+
+        const int ch = msg.getChannel() - 1;
+        if (ch < 0 || ch >= numMidiChannels)
+            continue;
+
+        if (msg.isController())
+        {
+            const int cc = msg.getControllerNumber();
+            if (cc == 0)
+                msb[(size_t)ch] = juce::jlimit(0, 127, msg.getControllerValue());
+            else if (cc == 32)
+                lsb[(size_t)ch] = juce::jlimit(0, 127, msg.getControllerValue());
+        }
+        else if (msg.isProgramChange() && out.initialChannelProgram[(size_t)ch] < 0)
+        {
+            out.initialChannelProgram[(size_t)ch] = msg.getProgramChangeNumber();
+            const int explicitBank = (msb[(size_t)ch] << 7) | lsb[(size_t)ch];
+            out.initialChannelBank[(size_t)ch] = (ch == 9 && explicitBank == 0) ? 128 : explicitBank;
+        }
+    }
+
+    // Calculate total duration (rounded up to full bar for musical looping)
+    if (out.combinedSequence.getNumEvents() > 0)
+    {
+        const double lastEventTime = out.combinedSequence.getEndTime();
+
+        if (out.bpm > 0.0 && out.timeSignatureNumerator > 0)
+        {
+            const double secondsPerBeat = 60.0 / out.bpm;
+            const double beatsPerBar = static_cast<double>(out.timeSignatureNumerator);
+            const double secondsPerBar = secondsPerBeat * beatsPerBar;
+
+            if (secondsPerBar > 0.0)
+            {
+                const double totalBars = lastEventTime / secondsPerBar;
+                double roundedBars = std::ceil(totalBars);
+                if (roundedBars < 1.0)
+                    roundedBars = 1.0;
+                out.totalDurationSeconds = roundedBars * secondsPerBar;
+            }
+            else
+            {
+                out.totalDurationSeconds = lastEventTime + 1.0;
+            }
+        }
+        else
+        {
+            out.totalDurationSeconds = lastEventTime + 1.0;
+        }
+    }
+    else
+    {
+        out.totalDurationSeconds = 0.0;
+    }
+
+    return out;
+}
+
 bool MidiPlayer::loadMidiFile(const juce::File& file)
 {
     if (!file.existsAsFile())
@@ -140,185 +252,176 @@ bool MidiPlayer::loadMidiFile(const juce::File& file)
         return false;
     }
     
-    // Parse MIDI
-    if (!midiFile.readFrom(fileStream))
+    // Parse MIDI outside playbackLock
+    juce::MidiFile rawMidi;
+    if (!rawMidi.readFrom(fileStream))
     {
         DBG("MidiPlayer: Failed to parse MIDI file: " << file.getFullPathName());
         return false;
     }
-    
-    // Convert timestamps to seconds
-    midiFile.convertTimestampTicksToSeconds();
-    
-    // Merge all tracks into one sequence for easier playback
-    combinedSequence.clear();
-    for (int track = 0; track < midiFile.getNumTracks(); ++track)
+
+    ParsedMidiData next = parseMidiData(rawMidi);
+    const int numTracks = next.midiFile.getNumTracks();
+    const int numEvents = next.combinedSequence.getNumEvents();
+    const double nextDur = next.totalDurationSeconds;
+    const double nextBpm = next.bpm;
+
+    juce::MidiFile oldMidiFile;
+    juce::MidiMessageSequence oldSequence;
     {
-        const auto* trackSequence = midiFile.getTrack(track);
-        if (trackSequence != nullptr)
-        {
-            combinedSequence.addSequence(*trackSequence, 0.0);
-        }
-    }
-    
-    // Sort by timestamp
-    combinedSequence.sort();
-    
-    // Update state
-    loadedFile = file;
-    midiLoaded = true;
-    currentEventIndex = 0;
-    currentPositionSeconds = 0.0;
-    resetBankSelectState();
-    
-    // Extract metadata (tempo, time signature, etc.)
-    extractMetadata();
-    
-    // Calculate total duration
-    if (combinedSequence.getNumEvents() > 0)
-    {
-        double lastEventTime = combinedSequence.getEndTime();
-        
-        // Round up to the next bar for musical looping
-        if (bpm > 0 && timeSignatureNumerator > 0)
-        {
-            double secondsPerBeat = 60.0 / bpm;
-            // Assuming 4/4 or similar where beat is a quarter note. 
-            // For more complex signatures, we might need to adjust, but this is a good baseline.
-            double beatsPerBar = (double)timeSignatureNumerator; 
-            double secondsPerBar = secondsPerBeat * beatsPerBar;
-            
-            if (secondsPerBar > 0)
-            {
-                double totalBars = lastEventTime / secondsPerBar;
-                double roundedBars = std::ceil(totalBars);
-                // Ensure we have at least 1 bar if there are notes
-                if (roundedBars < 1.0) roundedBars = 1.0;
-                
-                // Add a small buffer if the last note ends exactly on the bar line? 
-                // No, exact bar length is better for looping.
-                totalDurationSeconds = roundedBars * secondsPerBar;
-                
-                // If the rounded duration is significantly longer than the last event (e.g. > 1 bar of silence),
-                // maybe we shouldn't round up that much? 
-                // But for a loop, we usually want full bars.
-            }
-            else
-            {
-                totalDurationSeconds = lastEventTime + 1.0; // Fallback buffer
-            }
-        }
-        else
-        {
-            totalDurationSeconds = lastEventTime + 1.0; // Fallback buffer
-        }
-    }
-    else
-    {
-        totalDurationSeconds = 0.0;
+        const juce::ScopedLock sl(playbackLock);
+        oldMidiFile = std::move(midiFile);
+        oldSequence = std::move(combinedSequence);
+
+        midiFile = std::move(next.midiFile);
+        combinedSequence = std::move(next.combinedSequence);
+        loadedFile = file;
+        midiLoaded.store(true, std::memory_order_release);
+        cachedNumTracks.store(numTracks, std::memory_order_release);
+        cachedNumEvents.store(numEvents, std::memory_order_release);
+        currentEventIndex = 0;
+        currentPositionSeconds.store(0.0, std::memory_order_release);
+        totalDurationSeconds.store(nextDur, std::memory_order_release);
+        bpm = nextBpm;
+        timeSignatureNumerator = next.timeSignatureNumerator;
+        timeSignatureDenominator = next.timeSignatureDenominator;
+        initialChannelProgram = next.initialChannelProgram;
+        initialChannelBank = next.initialChannelBank;
+        resetBankSelectState();
     }
     
     DBG("MidiPlayer: Loaded " << file.getFileName());
-    DBG("  Tracks: " << midiFile.getNumTracks());
-    DBG("  Events: " << combinedSequence.getNumEvents());
-    DBG("  Duration: " << totalDurationSeconds << "s");
-    DBG("  BPM: " << bpm);
+    DBG("  Tracks: " << numTracks);
+    DBG("  Events: " << numEvents);
+    DBG("  Duration: " << nextDur << "s");
+    DBG("  BPM: " << nextBpm);
     
     return true;
 }
 
 void MidiPlayer::setMidiData(const juce::MidiFile& midi)
 {
-    midiFile = midi;
-    
-    // Convert timestamps to seconds
-    midiFile.convertTimestampTicksToSeconds();
-    
-    // Merge all tracks into one sequence for easier playback
-    combinedSequence.clear();
-    for (int track = 0; track < midiFile.getNumTracks(); ++track)
+    ParsedMidiData next = parseMidiData(midi);
+    const int numTracks = next.midiFile.getNumTracks();
+    const int numEvents = next.combinedSequence.getNumEvents();
+    const double nextDur = next.totalDurationSeconds;
+    const double nextBpm = next.bpm;
+
+    juce::MidiFile oldMidiFile;
+    juce::MidiMessageSequence oldSequence;
     {
-        const auto* trackSequence = midiFile.getTrack(track);
-        if (trackSequence != nullptr)
-        {
-            combinedSequence.addSequence(*trackSequence, 0.0);
-        }
-    }
-    
-    // Sort by timestamp
-    combinedSequence.sort();
-    
-    // Update state
-    loadedFile = juce::File(); // Clear file path as it's memory-based
-    midiLoaded = true;
-    currentEventIndex = 0;
-    currentPositionSeconds = 0.0;
-    resetBankSelectState();
-    
-    // Extract metadata (tempo, time signature, etc.)
-    extractMetadata();
-    
-    // Calculate total duration
-    if (combinedSequence.getNumEvents() > 0)
-    {
-        double lastEventTime = combinedSequence.getEndTime();
-        
-        // Round up to the next bar for musical looping
-        if (bpm > 0 && timeSignatureNumerator > 0)
-        {
-            double secondsPerBeat = 60.0 / bpm;
-            double beatsPerBar = (double)timeSignatureNumerator;
-            double secondsPerBar = secondsPerBeat * beatsPerBar;
-            
-            if (secondsPerBar > 0)
-            {
-                double totalBars = lastEventTime / secondsPerBar;
-                double roundedBars = std::ceil(totalBars);
-                if (roundedBars < 1.0) roundedBars = 1.0;
-                totalDurationSeconds = roundedBars * secondsPerBar;
-            }
-            else
-            {
-                totalDurationSeconds = lastEventTime + 1.0;
-            }
-        }
-        else
-        {
-            totalDurationSeconds = lastEventTime + 1.0;
-        }
-    }
-    else
-    {
-        totalDurationSeconds = 0.0;
+        const juce::ScopedLock sl(playbackLock);
+        oldMidiFile = std::move(midiFile);
+        oldSequence = std::move(combinedSequence);
+
+        midiFile = std::move(next.midiFile);
+        combinedSequence = std::move(next.combinedSequence);
+        loadedFile = juce::File(); // Clear file path as it's memory-based
+        midiLoaded.store(true, std::memory_order_release);
+        cachedNumTracks.store(numTracks, std::memory_order_release);
+        cachedNumEvents.store(numEvents, std::memory_order_release);
+        currentEventIndex = 0;
+        currentPositionSeconds.store(0.0, std::memory_order_release);
+        totalDurationSeconds.store(nextDur, std::memory_order_release);
+        bpm = nextBpm;
+        timeSignatureNumerator = next.timeSignatureNumerator;
+        timeSignatureDenominator = next.timeSignatureDenominator;
+        initialChannelProgram = next.initialChannelProgram;
+        initialChannelBank = next.initialChannelBank;
+        resetBankSelectState();
     }
     
     DBG("MidiPlayer: Loaded MIDI from memory");
-    DBG("  Tracks: " << midiFile.getNumTracks());
-    DBG("  Events: " << combinedSequence.getNumEvents());
-    DBG("  Duration: " << totalDurationSeconds << "s");
-    DBG("  BPM: " << bpm);
+    DBG("  Tracks: " << numTracks);
+    DBG("  Events: " << numEvents);
+    DBG("  Duration: " << nextDur << "s");
+    DBG("  BPM: " << nextBpm);
+}
+
+void MidiPlayer::setMidiDataPreservingPosition(const juce::MidiFile& midi, bool allowExtendBeyondEnd)
+{
+    // Parse, convert ticks to seconds, merge, sort, and compute duration strictly outside playbackLock
+    ParsedMidiData next = parseMidiData(midi);
+    const int numTracks = next.midiFile.getNumTracks();
+    const int numEvents = next.combinedSequence.getNumEvents();
+    const double nextDur = next.totalDurationSeconds;
+    const double nextBpm = next.bpm;
+
+    juce::MidiFile oldMidiFile;
+    juce::MidiMessageSequence oldSequence;
+    double preservedPos = 0.0;
+    {
+        const juce::ScopedLock sl(playbackLock);
+        oldMidiFile = std::move(midiFile);
+        oldSequence = std::move(combinedSequence);
+
+        midiFile = std::move(next.midiFile);
+        combinedSequence = std::move(next.combinedSequence);
+        midiLoaded.store(true, std::memory_order_release);
+        cachedNumTracks.store(numTracks, std::memory_order_release);
+        cachedNumEvents.store(numEvents, std::memory_order_release);
+        totalDurationSeconds.store(nextDur, std::memory_order_release);
+        extendBeyondEnd.store(allowExtendBeyondEnd, std::memory_order_release);
+        bpm = nextBpm;
+        timeSignatureNumerator = next.timeSignatureNumerator;
+        timeSignatureDenominator = next.timeSignatureDenominator;
+        initialChannelProgram = next.initialChannelProgram;
+        initialChannelBank = next.initialChannelBank;
+
+        // NEVER set playing = false and NEVER rewind currentPositionSeconds.
+        // Clamp only when extending beyond end is disallowed and totalDurationSeconds > 0.
+        double livePos = juce::jmax(0.0, currentPositionSeconds.load(std::memory_order_relaxed));
+        if (!allowExtendBeyondEnd && nextDur > 0.0)
+            livePos = juce::jlimit(0.0, nextDur, livePos);
+        currentPositionSeconds.store(livePos, std::memory_order_release);
+
+        // Update currentEventIndex to the first event strictly >= livePos
+        currentEventIndex = numEvents;
+        for (int i = 0; i < numEvents; ++i)
+        {
+            if (combinedSequence.getEventPointer(i)->message.getTimeStamp() >= livePos)
+            {
+                currentEventIndex = i;
+                break;
+            }
+        }
+
+        rebuildBankSelectStateUpToEventIndex(currentEventIndex);
+        preservedPos = livePos;
+    }
+
+    DBG("MidiPlayer: Swapped MIDI in place @ " << preservedPos
+        << "s (tracks=" << numTracks << ", events=" << numEvents << ", dur=" << nextDur << "s)");
 }
 
 void MidiPlayer::clearMidiFile()
 {
-    playing = false;
-    midiLoaded = false;
-    combinedSequence.clear();
-    midiFile.clear();
-    loadedFile = juce::File();
-    currentEventIndex = 0;
-    currentPositionSeconds = 0.0;
-    totalDurationSeconds = 0.0;
-    resetBankSelectState();
-    
-    // Turn off any playing notes
-    synth.allNotesOff(0, true);
+    juce::MidiFile oldMidiFile;
+    juce::MidiMessageSequence oldSequence;
+    {
+        const juce::ScopedLock sl(playbackLock);
+        playing.store(false, std::memory_order_release);
+        midiLoaded.store(false, std::memory_order_release);
+        cachedNumTracks.store(0, std::memory_order_release);
+        cachedNumEvents.store(0, std::memory_order_release);
+        oldSequence = std::move(combinedSequence);
+        oldMidiFile = std::move(midiFile);
+        loadedFile = juce::File();
+        currentEventIndex = 0;
+        currentPositionSeconds.store(0.0, std::memory_order_release);
+        totalDurationSeconds.store(0.0, std::memory_order_release);
+        resetBankSelectState();
+
+        // Turn off any playing notes
+        synth.allNotesOff(0, true);
+    }
 }
 
 int MidiPlayer::getInitialChannelProgram(int channelIndex) const
 {
     if (channelIndex < 0 || channelIndex >= numMidiChannels)
         return -1;
+    const juce::ScopedLock sl(playbackLock);
     return initialChannelProgram[(size_t)channelIndex];
 }
 
@@ -326,80 +429,15 @@ int MidiPlayer::getInitialChannelBank(int channelIndex) const
 {
     if (channelIndex < 0 || channelIndex >= numMidiChannels)
         return 0;
+    const juce::ScopedLock sl(playbackLock);
     return initialChannelBank[(size_t)channelIndex];
-}
-
-void MidiPlayer::extractMetadata()
-{
-    // Default values
-    bpm = 120.0;
-    timeSignatureNumerator = 4;
-    timeSignatureDenominator = 4;
-    initialChannelProgram.fill(-1);
-    initialChannelBank.fill(0);
-    initialChannelBank[9] = 128; // GM Drums on MIDI channel 10 (0-based 9)
-    
-    // Look for tempo and time signature in track 0 (conductor track)
-    const auto* track0 = midiFile.getTrack(0);
-    if (track0 != nullptr)
-    {
-        for (int i = 0; i < track0->getNumEvents(); ++i)
-        {
-            auto& midiEvent = track0->getEventPointer(i)->message;
-            
-            if (midiEvent.isTempoMetaEvent())
-            {
-                double secondsPerQuarterNote = midiEvent.getTempoSecondsPerQuarterNote();
-                if (secondsPerQuarterNote > 0)
-                {
-                    bpm = 60.0 / secondsPerQuarterNote;
-                }
-            }
-            else if (midiEvent.isTimeSignatureMetaEvent())
-            {
-                int numerator, denominator;
-                midiEvent.getTimeSignatureInfo(numerator, denominator);
-                timeSignatureNumerator = numerator;
-                timeSignatureDenominator = denominator;
-            }
-        }
-    }
-
-    // Extract initial Bank Select (CC0/CC32) + Program Change per MIDI channel
-    std::array<int, numMidiChannels> msb {};
-    std::array<int, numMidiChannels> lsb {};
-    for (int i = 0; i < combinedSequence.getNumEvents(); ++i)
-    {
-        const auto& msg = combinedSequence.getEventPointer(i)->message;
-        if (msg.isMetaEvent())
-            continue;
-
-        const int ch = msg.getChannel() - 1;
-        if (ch < 0 || ch >= numMidiChannels)
-            continue;
-
-        if (msg.isController())
-        {
-            const int cc = msg.getControllerNumber();
-            if (cc == 0)
-                msb[(size_t)ch] = juce::jlimit(0, 127, msg.getControllerValue());
-            else if (cc == 32)
-                lsb[(size_t)ch] = juce::jlimit(0, 127, msg.getControllerValue());
-        }
-        else if (msg.isProgramChange() && initialChannelProgram[(size_t)ch] < 0)
-        {
-            initialChannelProgram[(size_t)ch] = msg.getProgramChangeNumber();
-            const int explicitBank = (msb[(size_t)ch] << 7) | lsb[(size_t)ch];
-            initialChannelBank[(size_t)ch] = (ch == 9 && explicitBank == 0) ? 128 : explicitBank;
-        }
-    }
 }
 
 //==============================================================================
 void MidiPlayer::setPlaying(bool shouldPlay)
 {
     const juce::ScopedLock sl(playbackLock);
-    if (shouldPlay && !midiLoaded)
+    if (shouldPlay && !midiLoaded.load(std::memory_order_acquire))
     {
         DBG("MidiPlayer: Cannot play - no MIDI loaded");
         return;
@@ -411,23 +449,26 @@ void MidiPlayer::setPlaying(bool shouldPlay)
         synth.allNotesOff(0, false);
     }
     
-    playing = shouldPlay;
+    playing.store(shouldPlay, std::memory_order_release);
 }
 
 void MidiPlayer::setPosition(double positionInSeconds)
 {
     const juce::ScopedLock sl(playbackLock);
     // Allow advancing past current end when recording/step-recording new bars
-    if (extendBeyondEnd.load() || totalDurationSeconds <= 0.0)
-        currentPositionSeconds = juce::jmax(0.0, positionInSeconds);
+    const double totalDur = totalDurationSeconds.load(std::memory_order_relaxed);
+    double newPos = 0.0;
+    if (extendBeyondEnd.load(std::memory_order_acquire) || totalDur <= 0.0)
+        newPos = juce::jmax(0.0, positionInSeconds);
     else
-        currentPositionSeconds = juce::jlimit(0.0, totalDurationSeconds, positionInSeconds);
+        newPos = juce::jlimit(0.0, totalDur, positionInSeconds);
+    currentPositionSeconds.store(newPos, std::memory_order_release);
     
     // Find the event index for this position
     currentEventIndex = 0;
     for (int i = 0; i < combinedSequence.getNumEvents(); ++i)
     {
-        if (combinedSequence.getEventPointer(i)->message.getTimeStamp() >= currentPositionSeconds)
+        if (combinedSequence.getEventPointer(i)->message.getTimeStamp() >= newPos)
         {
             currentEventIndex = i;
             break;
@@ -446,7 +487,7 @@ void MidiPlayer::setPosition(double positionInSeconds)
 uint16_t MidiPlayer::getActiveNoteChannelMask(double startSec, double endSec) const
 {
     const juce::ScopedLock sl(playbackLock);
-    if (!midiLoaded || combinedSequence.getNumEvents() <= 0 || endSec <= startSec)
+    if (!midiLoaded.load(std::memory_order_acquire) || combinedSequence.getNumEvents() <= 0 || endSec <= startSec)
         return 0;
 
     std::array<std::array<int, 128>, numMidiChannels> activeCount {};
@@ -522,10 +563,13 @@ uint16_t MidiPlayer::getActiveNoteChannelMask(double startSec, double endSec) co
 void MidiPlayer::seekWithStateChase(double positionSeconds)
 {
     const juce::ScopedLock sl(playbackLock);
-    if (extendBeyondEnd.load() || totalDurationSeconds <= 0.0)
-        currentPositionSeconds = juce::jmax(0.0, positionSeconds);
+    const double totalDur = totalDurationSeconds.load(std::memory_order_relaxed);
+    double targetPos = 0.0;
+    if (extendBeyondEnd.load(std::memory_order_acquire) || totalDur <= 0.0)
+        targetPos = juce::jmax(0.0, positionSeconds);
     else
-        currentPositionSeconds = juce::jlimit(0.0, totalDurationSeconds, positionSeconds);
+        targetPos = juce::jlimit(0.0, totalDur, positionSeconds);
+    currentPositionSeconds.store(targetPos, std::memory_order_release);
 
     synth.allNotesOff(0, false);
     resetBankSelectState();
@@ -551,7 +595,7 @@ void MidiPlayer::seekWithStateChase(double positionSeconds)
     for (int i = 0; i < numEvents; ++i)
     {
         const auto& msg = combinedSequence.getEventPointer(i)->message;
-        if (msg.getTimeStamp() >= currentPositionSeconds)
+        if (msg.getTimeStamp() >= targetPos)
         {
             currentEventIndex = i;
             break;
@@ -643,16 +687,19 @@ void MidiPlayer::seekWithStateChase(double positionSeconds)
 void MidiPlayer::advancePositionWithoutReset(double positionSeconds)
 {
     const juce::ScopedLock sl(playbackLock);
-    if (extendBeyondEnd.load() || totalDurationSeconds <= 0.0)
-        currentPositionSeconds = juce::jmax(0.0, positionSeconds);
+    const double totalDur = totalDurationSeconds.load(std::memory_order_relaxed);
+    double targetPos = 0.0;
+    if (extendBeyondEnd.load(std::memory_order_acquire) || totalDur <= 0.0)
+        targetPos = juce::jmax(0.0, positionSeconds);
     else
-        currentPositionSeconds = juce::jlimit(0.0, totalDurationSeconds, positionSeconds);
+        targetPos = juce::jlimit(0.0, totalDur, positionSeconds);
+    currentPositionSeconds.store(targetPos, std::memory_order_release);
 
     const int numEvents = combinedSequence.getNumEvents();
     currentEventIndex = numEvents;
     for (int i = 0; i < numEvents; ++i)
     {
-        if (combinedSequence.getEventPointer(i)->message.getTimeStamp() >= currentPositionSeconds)
+        if (combinedSequence.getEventPointer(i)->message.getTimeStamp() >= targetPos)
         {
             currentEventIndex = i;
             break;
@@ -664,7 +711,7 @@ void MidiPlayer::advancePositionWithoutReset(double positionSeconds)
 void MidiPlayer::renderNextBlock(juce::AudioBuffer<float>& buffer, int numSamples)
 {
     const juce::ScopedLock sl(playbackLock);
-    if (!playing || !midiLoaded)
+    if (!playing.load(std::memory_order_acquire) || !midiLoaded.load(std::memory_order_acquire))
     {
         buffer.clear();
         return;
@@ -675,8 +722,9 @@ void MidiPlayer::renderNextBlock(juce::AudioBuffer<float>& buffer, int numSample
         buffer.clear();
     
     // Calculate time advance for this block
-    double blockDurationSeconds = numSamples / sampleRate;
-    double endPositionSeconds = currentPositionSeconds + (blockDurationSeconds * tempoMultiplier);
+    const double curPos = currentPositionSeconds.load(std::memory_order_relaxed);
+    const double blockDurationSeconds = numSamples / sampleRate;
+    const double endPositionSeconds = curPos + (blockDurationSeconds * tempoMultiplier);
     
     // Create MIDI buffer for events in this time range (only needed if we're rendering the internal synth)
     juce::MidiBuffer midiBuffer;
@@ -692,7 +740,7 @@ void MidiPlayer::renderNextBlock(juce::AudioBuffer<float>& buffer, int numSample
             break;
         
         // Calculate sample offset within this block
-        double offsetSeconds = eventTime - currentPositionSeconds;
+        double offsetSeconds = eventTime - curPos;
         int sampleOffset = juce::jmax(0, static_cast<int>(offsetSeconds * sampleRate / tempoMultiplier));
         sampleOffset = juce::jmin(sampleOffset, numSamples - 1);
         
@@ -773,13 +821,14 @@ void MidiPlayer::renderNextBlock(juce::AudioBuffer<float>& buffer, int numSample
     lastEventsInBlock.store(eventsAdded);
     
     // Update position
-    currentPositionSeconds = endPositionSeconds;
+    currentPositionSeconds.store(endPositionSeconds, std::memory_order_release);
     
     // Check for end of file (keep running freely when recording is armed so tracks aren't capped to 1 bar)
-    if (!extendBeyondEnd.load() && currentPositionSeconds >= totalDurationSeconds)
+    const double totalDur = totalDurationSeconds.load(std::memory_order_relaxed);
+    if (!extendBeyondEnd.load(std::memory_order_acquire) && endPositionSeconds >= totalDur)
     {
-        playing = false;
-        currentPositionSeconds = 0.0;
+        playing.store(false, std::memory_order_release);
+        currentPositionSeconds.store(0.0, std::memory_order_release);
         currentEventIndex = 0;
         resetBankSelectState();
         synth.allNotesOff(0, true);

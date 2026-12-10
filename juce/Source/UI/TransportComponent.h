@@ -103,6 +103,10 @@ public:
     void refreshTransportButtonStates() { updateButtonStates(); }
     juce::String getRecordButtonTextForTest() const { return recButton.getButtonText(); }
 
+    /** Slice 18.1: Inspect Transport status banner text and colour (G18.1-02). */
+    juce::String getStatusTextForTest() const { return statusLabel.getText(); }
+    juce::Colour getStatusColourForTest() const { return statusLabel.findColour(juce::Label::textColourId); }
+
 private:
     //==============================================================================
     /** Custom vector-drawn Metronome Pendulum icon button (left-click toggles click, right-click opens Count-In menu). */
@@ -149,6 +153,7 @@ private:
     void setupSliders();
     void setupLabels();
     void setStatusText(const juce::String& text, juce::Colour colour);
+    void syncRecordingStatusBanner(bool isAudioRec, bool isMidiRecArmed, bool isEnginePlaying);
     juce::String getCapabilityHelperText() const;
     juce::String buildStatusTooltip(const juce::String& status) const;
     void updateButtonStates();

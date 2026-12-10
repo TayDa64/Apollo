@@ -116,6 +116,17 @@ public:
     void setAvailableInstruments(const std::map<juce::String, std::vector<const mmg::InstrumentDefinition*>>& byCategory);
     void setAdditionalInstrumentMenuItems(const std::vector<UI::InstrumentMenuItem>& items);
 
+    /** Enable/disable Arrange-tab keyboard & external MIDI pad audition when an mpc_pads track is selected. */
+    void setArrangeSampleTrackActive(bool active) noexcept;
+    bool isArrangeSampleTrackActive() const noexcept { return arrangeSampleTrackActive; }
+
+    /** True when computer-keyboard pad triggering (QWERTY + 10-Key) is currently accepted. */
+    bool canAcceptKeyboardPadInput() const noexcept;
+
+    /** Headless test helpers for Arrange-tab QWERTY / 10-Key pad input gating (G18.1-01). */
+    bool canAcceptKeyboardPadInputForTest() const noexcept { return canAcceptKeyboardPadInput(); }
+    bool triggerTenKeyPadForTest(int padIndex, bool isPressed);
+
     /** Handle QWERTY pad trigger or active Key Learn capture. Returns true if consumed. */
     bool handleKeyPress(const juce::KeyPress& key);
 
@@ -243,7 +254,8 @@ private:
     void setPadMuteMode(bool enabled);
     void unmuteAllPads();
     bool hasAnyMutedPads() const;
-    bool isRecordingOrOverdubbing() const { return stepRecordEnabled || overdubEnabled; }
+    bool isRecordingOrOverdubbing() const { return stepRecordEnabled || overdubEnabled || audioEngine.isRecordingArmed(); }
+    double computeCompensatedLiveBeat() const;
     void releaseAnyReleasedQwertyKeys();
     void beginRecordedHoldForPad(int padIndex, int sourcePad, int resolvedNote, int midiVel);
     void finishRecordedHoldForPad(int padIndex);
@@ -355,6 +367,7 @@ private:
     bool overdubEnabled = false;
     bool cachedNumLockOff = false;
     bool chopTrackPreparedByHost = false;
+    bool arrangeSampleTrackActive = false;
 
     // Sample Chop Editor (docked in [Pads | Chop] OR popped out into FloatingToolWindow)
     // Declared BEFORE chopPopOutWindow so reverse destruction destroys the window first.

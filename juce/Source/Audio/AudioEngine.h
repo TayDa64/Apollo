@@ -56,7 +56,8 @@ class AudioEngine : public juce::AudioSource,
                     public juce::AudioIODeviceCallback,
                     public juce::ChangeListener,
                     public juce::MidiInputCallback,
-                    public MidiPlayerListener  // Receive MIDI events from MidiPlayer
+                    public MidiPlayerListener,  // Receive MIDI events from MidiPlayer
+                    private juce::Timer
 {
 public:
     //==========================================================================
@@ -86,6 +87,9 @@ public:
         
         /** Called with current playback position in seconds (on message thread) */
         virtual void playbackPositionChanged(double positionSeconds) {}
+
+        /** Called when transport playback wraps at a loop boundary (on message thread) */
+        virtual void transportLoopWrapped() {}
 
         /** Called when a hardware MIDI input note-on/off arrives (on message thread) */
         virtual void hardwareMidiNoteReceived(int noteNumber, float velocity, bool isNoteOn)
@@ -222,6 +226,15 @@ public:
 
     /** Override reported hardware latency in headless unit tests (pass < 0 to clear). */
     void setSimulatedLatencyForTesting(int inputSamples, int outputSamples);
+
+    /** Override live MIDI recording output latency compensation in tests (pass < 0 to clear). */
+    void setLiveRecordLatencyOverrideForTest(double seconds) noexcept;
+
+    /** Effective output latency compensation in seconds for live MIDI recording. */
+    double getLiveRecordLatencyCompensationSeconds() const noexcept;
+
+    /** Latency-compensated transport position in beats for live Rec/Ovr note stamping. */
+    double getLiveRecordBeatPosition() const noexcept;
     
     //==========================================================================
     // Transport Controls
@@ -1280,6 +1293,7 @@ private:
     // Internal Methods
     //==========================================================================
     
+    void timerCallback() override;
     void setTransportState(TransportState newState);
     void notifyListeners(std::function<void(Listener*)> callback);
     void clearLoadedAudioFile();
@@ -1306,6 +1320,9 @@ private:
     std::atomic<int> cachedOutputLatencySamples { 0 };
     std::atomic<int> simulatedInputLatencySamples { -1 };
     std::atomic<int> simulatedOutputLatencySamples { -1 };
+    std::atomic<double> liveOutputLatencySeconds { 0.0 };
+    std::atomic<double> liveRecordLatencyOverrideSeconds { -1.0 };
+    std::atomic<bool> pendingLoopWrapNotify { false };
     std::atomic<float> duplexInputPeak { 0.0f };
     std::atomic<float> duplexInputRms { 0.0f };
     std::atomic<int> duplexInputPeakChannel { -1 };

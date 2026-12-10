@@ -1444,32 +1444,48 @@ void VisualizationPanel::setMidiRecordOverdubState(bool rec, bool ovr)
     if (isSyncingMidiRecordState)
         return;
 
-    juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
+    const bool wasArmed = lastMidiRecordArmed || isMidiRecordOrOverdubArmed() || audioEngine.isRecordingArmed();
     const bool nextRec = rec;
     const bool nextOvr = ovr && !rec;
-    const int targetProjIdx = (pianoRoll != nullptr && pianoRoll->getSoloedTrack() >= 0)
-        ? pianoRoll->getSoloedTrack()
-        : juce::jmax(0, selectedTrackIndex);
+    const bool isNowArmed = nextRec || nextOvr;
 
-    if (arrangementView != nullptr)
     {
-        arrangementView->setMidiTrackRecordOverdubState(
-            (nextRec || nextOvr) ? targetProjIdx : -1,
-            nextRec,
-            nextOvr);
+        juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
+        const int targetProjIdx = (pianoRoll != nullptr && pianoRoll->getSoloedTrack() >= 0)
+            ? pianoRoll->getSoloedTrack()
+            : juce::jmax(0, selectedTrackIndex);
+
+        if (arrangementView != nullptr)
+        {
+            arrangementView->setMidiTrackRecordOverdubState(
+                isNowArmed ? targetProjIdx : -1,
+                nextRec,
+                nextOvr);
+        }
+
+        if (mpcPadDeck != nullptr)
+        {
+            const juce::String msg = nextRec
+                ? "Record ON: MIDI/Pad hits record into active track"
+                : (nextOvr ? "Overdub ON: layering new hits over active track" : "Record/Overdub OFF");
+            mpcPadDeck->setRecordOverdubState(nextRec, nextOvr, msg);
+        }
+        else
+        {
+            audioEngine.setRecordingArmed(isNowArmed);
+        }
+        lastMidiRecordArmed = isNowArmed;
     }
 
-    if (mpcPadDeck != nullptr)
-    {
-        const juce::String msg = nextRec
-            ? "Record ON: MIDI/Pad hits record into active track"
-            : (nextOvr ? "Overdub ON: layering new hits over active track" : "Record/Overdub OFF");
-        mpcPadDeck->setRecordOverdubState(nextRec, nextOvr, msg);
-    }
-    else
-    {
-        audioEngine.setRecordingArmed(nextRec || nextOvr);
-    }
+    if (wasArmed && !isNowArmed)
+        notifyMidiRecordDisarmed();
+}
+
+void VisualizationPanel::notifyMidiRecordDisarmed()
+{
+    if (onMidiRecordDisarmed)
+        onMidiRecordDisarmed();
+    listeners.call(&VisualizationPanel::Listener::midiRecordDisarmed);
 }
 
 void VisualizationPanel::syncMidiRecordPillToFocusedTrack(int projectTrackIndex)
@@ -1512,13 +1528,58 @@ void VisualizationPanel::syncMpcPadDeckTrackContext()
     }
 
     mpcPadDeck->setActiveTrackContext(projTrack, audioTrack, trackName);
+    syncArrangeSampleTrackFlag();
+}
+
+void VisualizationPanel::syncArrangeSampleTrackFlag()
+{
+    if (mpcPadDeck == nullptr)
+        return;
+
+    bool isSelectedMpcSampleTrack = false;
+    if (currentTab == 0 && selectedTrackIndex >= 0)
+    {
+        auto& ps = appState.getProjectState();
+        auto trackNode = ps.findTrackNode(selectedTrackIndex);
+        if (trackNode.isValid() && !Project::ProjectState::isAudioTrack(trackNode))
+        {
+            const auto instId = trackNode.getProperty(Project::IDs::instrumentId).toString().trim();
+            const int audioCh = trackNode.hasProperty(Project::IDs::midiChannel)
+                ? juce::jlimit(0, 15, static_cast<int>(trackNode.getProperty(Project::IDs::midiChannel)))
+                : juce::jlimit(0, 15, selectedTrackIndex);
+            isSelectedMpcSampleTrack = instId.equalsIgnoreCase("mpc_pads")
+                                       || instId.startsWithIgnoreCase("mpc_kit:")
+                                       || audioEngine.isTrackMpcSampleOnly(audioCh);
+        }
+        else if (!trackNode.isValid() && selectedTrackIndex < trackInstrumentIds.size())
+        {
+            const auto& cachedInst = trackInstrumentIds.getReference(selectedTrackIndex);
+            isSelectedMpcSampleTrack = cachedInst.equalsIgnoreCase("mpc_pads")
+                                       || cachedInst.startsWithIgnoreCase("mpc_kit:");
+        }
+    }
+
+    mpcPadDeck->setArrangeSampleTrackActive(isSelectedMpcSampleTrack);
 }
 
 bool VisualizationPanel::handlePadKeyPressed(const juce::KeyPress& key)
 {
-    if (mpcPadDeck != nullptr && ((currentTab == 1 && mpcPadDeckVisible) || mpcPadDeck->isChopPoppedOut()))
+    if (mpcPadDeck == nullptr)
+        return false;
+
+    if ((currentTab == 1 && mpcPadDeckVisible)
+        || mpcPadDeck->isChopPoppedOut()
+        || mpcPadDeck->canAcceptKeyboardPadInput())
+    {
         return mpcPadDeck->handleKeyPress(key);
+    }
     return false;
+}
+
+void VisualizationPanel::handlePadKeyStateChanged()
+{
+    if (mpcPadDeck != nullptr)
+        mpcPadDeck->keyStateChanged(false);
 }
 
 void VisualizationPanel::refreshMpcPadsFromProjectState()
@@ -2161,6 +2222,8 @@ void VisualizationPanel::showTab(int index)
         syncMpcPadDeckTrackContext();
     }
 
+    syncArrangeSampleTrackFlag();
+
     resized();
     
     updateTabButtons();
@@ -2531,14 +2594,23 @@ void VisualizationPanel::mpcPadRecordOverdubStateChanged(int projectTrackIndex, 
     if (isSyncingMidiRecordState)
         return;
 
-    juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
-    if (arrangementView != nullptr)
+    const bool wasArmed = lastMidiRecordArmed;
+    const bool isNowArmed = rec || ovr;
+    lastMidiRecordArmed = isNowArmed;
+
     {
-        arrangementView->setMidiTrackRecordOverdubState(
-            (rec || ovr) ? projectTrackIndex : -1,
-            rec,
-            ovr);
+        juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
+        if (arrangementView != nullptr)
+        {
+            arrangementView->setMidiTrackRecordOverdubState(
+                isNowArmed ? projectTrackIndex : -1,
+                rec,
+                ovr);
+        }
     }
+
+    if (wasArmed && !isNowArmed)
+        notifyMidiRecordDisarmed();
 }
 
 void VisualizationPanel::mpcChopsAppliedToTrack(const juce::String& sampleName, bool createNewSampleTrack)
@@ -2894,10 +2966,12 @@ void VisualizationPanel::arrangementTrackSelected(int trackIndex)
         if (pianoRoll != nullptr && pianoRoll->getSoloedTrack() >= 0)
             pianoRoll->soloTrack(trackIndex);
         updateDefaultSynthControlsVisibility();
+        syncArrangeSampleTrackFlag();
         return;
     }
 
     updateDefaultSynthControlsVisibility();
+    syncArrangeSampleTrackFlag();
 
     // Sync Default Synth controls from saved per-track state
     syncDefaultSynthControlsFromProject(trackIndex);
@@ -3123,6 +3197,8 @@ void VisualizationPanel::arrangementTrackInstrumentSelected(int trackIndex, cons
     // If the piano roll is currently editing this track, update labels immediately.
     if (pianoRoll && pianoRoll->getSoloedTrack() == trackIndex)
         updatePianoRollDrumModeForCurrentSoloTrack();
+
+    syncArrangeSampleTrackFlag();
     
     // Forward to MainComponent via listener
     listeners.call([trackIndex, &instrumentId](Listener& l) {
@@ -3838,9 +3914,11 @@ void VisualizationPanel::valueTreePropertyChanged(juce::ValueTree& tree, const j
         if (trackIdx == selectedTrackIndex && !isUpdatingSynthInspector)
             refreshSynthInspectorFromProjectState();
     }
-    else if (property == Project::IDs::instrumentId && trackIdx == selectedTrackIndex && !isUpdatingSynthInspector)
+    else if (property == Project::IDs::instrumentId && trackIdx == selectedTrackIndex)
     {
-        updateDefaultSynthControlsVisibility();
+        if (!isUpdatingSynthInspector)
+            updateDefaultSynthControlsVisibility();
+        syncArrangeSampleTrackFlag();
     }
 }
 
@@ -5211,29 +5289,37 @@ void VisualizationPanel::arrangementMidiTrackRecordArmChanged(int trackIndex, bo
     if (trackIndex < 0 || appState.getProjectState().isTrackAudio(trackIndex))
         return;
 
-    juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
-    if (armed)
+    const bool wasArmed = lastMidiRecordArmed || isMidiRecordOrOverdubArmed() || audioEngine.isRecordingArmed();
     {
-        if (arrangementView != nullptr && arrangementView->getSelectedTrackIndex() != trackIndex)
-            arrangementView->getTrackList().selectTrack(trackIndex);
-        arrangementTrackSelected(trackIndex);
+        juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
+        if (armed)
+        {
+            if (arrangementView != nullptr && arrangementView->getSelectedTrackIndex() != trackIndex)
+                arrangementView->getTrackList().selectTrack(trackIndex);
+            arrangementTrackSelected(trackIndex);
 
-        if (arrangementView != nullptr)
-            arrangementView->setMidiTrackRecordOverdubState(trackIndex, true, false);
-        if (mpcPadDeck != nullptr)
-            mpcPadDeck->setRecordOverdubState(true, false, "Record ON: MIDI/Pad hits record into active track");
+            if (arrangementView != nullptr)
+                arrangementView->setMidiTrackRecordOverdubState(trackIndex, true, false);
+            if (mpcPadDeck != nullptr)
+                mpcPadDeck->setRecordOverdubState(true, false, "Record ON: MIDI/Pad hits record into active track");
+            else
+                audioEngine.setRecordingArmed(true);
+            lastMidiRecordArmed = true;
+        }
         else
-            audioEngine.setRecordingArmed(true);
+        {
+            if (arrangementView != nullptr)
+                arrangementView->setMidiTrackRecordOverdubState(-1, false, false);
+            if (mpcPadDeck != nullptr)
+                mpcPadDeck->setRecordOverdubState(false, false, "Record OFF");
+            else
+                audioEngine.setRecordingArmed(false);
+            lastMidiRecordArmed = false;
+        }
     }
-    else
-    {
-        if (arrangementView != nullptr)
-            arrangementView->setMidiTrackRecordOverdubState(-1, false, false);
-        if (mpcPadDeck != nullptr)
-            mpcPadDeck->setRecordOverdubState(false, false, "Record OFF");
-        else
-            audioEngine.setRecordingArmed(false);
-    }
+
+    if (wasArmed && !armed)
+        notifyMidiRecordDisarmed();
 }
 
 void VisualizationPanel::arrangementTrackOverdubChanged(int trackIndex, bool overdub)
@@ -5243,29 +5329,37 @@ void VisualizationPanel::arrangementTrackOverdubChanged(int trackIndex, bool ove
     if (trackIndex < 0 || appState.getProjectState().isTrackAudio(trackIndex))
         return;
 
-    juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
-    if (overdub)
+    const bool wasArmed = lastMidiRecordArmed || isMidiRecordOrOverdubArmed() || audioEngine.isRecordingArmed();
     {
-        if (arrangementView != nullptr && arrangementView->getSelectedTrackIndex() != trackIndex)
-            arrangementView->getTrackList().selectTrack(trackIndex);
-        arrangementTrackSelected(trackIndex);
+        juce::ScopedValueSetter<bool> guard(isSyncingMidiRecordState, true);
+        if (overdub)
+        {
+            if (arrangementView != nullptr && arrangementView->getSelectedTrackIndex() != trackIndex)
+                arrangementView->getTrackList().selectTrack(trackIndex);
+            arrangementTrackSelected(trackIndex);
 
-        if (arrangementView != nullptr)
-            arrangementView->setMidiTrackRecordOverdubState(trackIndex, false, true);
-        if (mpcPadDeck != nullptr)
-            mpcPadDeck->setRecordOverdubState(false, true, "Overdub ON: layering new hits over existing track notes");
+            if (arrangementView != nullptr)
+                arrangementView->setMidiTrackRecordOverdubState(trackIndex, false, true);
+            if (mpcPadDeck != nullptr)
+                mpcPadDeck->setRecordOverdubState(false, true, "Overdub ON: layering new hits over existing track notes");
+            else
+                audioEngine.setRecordingArmed(true);
+            lastMidiRecordArmed = true;
+        }
         else
-            audioEngine.setRecordingArmed(true);
+        {
+            if (arrangementView != nullptr)
+                arrangementView->setMidiTrackRecordOverdubState(-1, false, false);
+            if (mpcPadDeck != nullptr)
+                mpcPadDeck->setRecordOverdubState(false, false, "Overdub OFF");
+            else
+                audioEngine.setRecordingArmed(false);
+            lastMidiRecordArmed = false;
+        }
     }
-    else
-    {
-        if (arrangementView != nullptr)
-            arrangementView->setMidiTrackRecordOverdubState(-1, false, false);
-        if (mpcPadDeck != nullptr)
-            mpcPadDeck->setRecordOverdubState(false, false, "Overdub OFF");
-        else
-            audioEngine.setRecordingArmed(false);
-    }
+
+    if (wasArmed && !overdub)
+        notifyMidiRecordDisarmed();
 }
 
 void VisualizationPanel::arrangementStatusMessage(const juce::String& message, bool isError)

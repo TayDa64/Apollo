@@ -310,6 +310,7 @@ private:
     //==============================================================================
     // Grid helpers (must match drawing + snapping)
     double getSecondsPerBeat() const;
+    double computeCompensatedLiveBeat() const;
     int getGridDivisionsPerBeat() const;
     double snapBeatsToGrid(double beats) const;
     void ensurePlayheadVisible(bool alignLeftWhenBehind = false);

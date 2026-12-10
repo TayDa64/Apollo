@@ -615,6 +615,32 @@ void TransportComponent::setStatusText(const juce::String& text, juce::Colour co
     statusLabel.setTooltip(buildStatusTooltip(text));
 }
 
+void TransportComponent::syncRecordingStatusBanner(bool isAudioRec, bool isMidiRecArmed, bool isEnginePlaying)
+{
+    if (isAudioRec)
+    {
+        setStatusText("Recording Audio Track(s)... press Stop or Rec to finish", AppColours::error);
+    }
+    else if (isMidiRecArmed && isEnginePlaying)
+    {
+        setStatusText("REC MIDI / Pads - live take active (press Stop or Rec to finish)", AppColours::mpcAmber);
+    }
+    else if (isMidiRecArmed && !isEnginePlaying)
+    {
+        setStatusText("ARMED (MIDI / Pads) - press Play or Rec, or play keys/pads", AppColours::mpcAmber);
+    }
+    else if (!isEnginePlaying)
+    {
+        const juce::String currentStatus = statusLabel.getText();
+        if (currentStatus.startsWith("REC MIDI")
+            || currentStatus.startsWith("ARMED (MIDI")
+            || currentStatus.startsWith("Recording MIDI"))
+        {
+            setStatusText("Ready", AppColours::textSecondary);
+        }
+    }
+}
+
 juce::String TransportComponent::getCapabilityHelperText() const
 {
     return "Scope: backend WAV/reference = mastered offline | live MIDI = dry/no live FX/mastering | external audio = generic reference";
@@ -799,6 +825,9 @@ void TransportComponent::updateButtonStates()
         recButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF6E2228));
         recButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
     }
+
+    if (!isCountingIn)
+        syncRecordingStatusBanner(isAudioRec, isMidiRecArmed, isPlaying);
 }
 
 void TransportComponent::showTransientStatus(const juce::String& text, juce::Colour colour)
@@ -1114,13 +1143,16 @@ void TransportComponent::playClicked()
     isPlaying = true;
     updateButtonStates();
     
-    setStatusText(juce::String(hasLoadedAudio
-                                   ? "Playing loaded audio file/reference... (dur: "
-                                   : (hasMidi ? "Playing dry/unmastered MIDI preview... (dur: "
-                                              : "Playing Audio Tracks... (dur: "))
-                      + juce::String(duration, 1)
-                      + (hasLoadedAudio || !hasMidi ? "s)" : "s, no live FX/mastering)"),
-                  AppColours::success);
+    if (!audioEngine.isRecordingArmed() && !audioEngine.isAudioRecording())
+    {
+        setStatusText(juce::String(hasLoadedAudio
+                                       ? "Playing loaded audio file/reference... (dur: "
+                                       : (hasMidi ? "Playing dry/unmastered MIDI preview... (dur: "
+                                                  : "Playing Audio Tracks... (dur: "))
+                          + juce::String(duration, 1)
+                          + (hasLoadedAudio || !hasMidi ? "s)" : "s, no live FX/mastering)"),
+                      AppColours::success);
+    }
     
     listeners.call(&TransportComponent::Listener::transportPlayRequested);
 }
@@ -1427,7 +1459,8 @@ void TransportComponent::timerCallback()
     {
         countInButton.setCountdownState(false, 0, 0.0f);
         barBeatDisplay.setColour(juce::Label::textColourId,
-                                 (isRec || isMidiRecActive) ? AppColours::error : AppColours::primary);
+                                 isRec ? AppColours::error
+                                       : (isMidiRecActive ? AppColours::mpcAmber : AppColours::primary));
 
         // Animate metronome pendulum cleanly in sync with BPM when playing with click ON
         if (audioEngine.isPlaying() && ate.isClickEnabled())
@@ -1473,13 +1506,9 @@ void TransportComponent::timerCallback()
             updateTimeDisplay();
         }
         
-        if (isRec)
+        if (isRec || isMidiRecArmed)
         {
-            setStatusText("Recording Audio Track(s)... press Stop or Rec [R] to finish", AppColours::error);
-        }
-        else if (isMidiRecArmed)
-        {
-            setStatusText("Recording MIDI / Sample Pads... press Stop or Rec [R] to finish", AppColours::error);
+            syncRecordingStatusBanner(isRec, isMidiRecArmed, true);
         }
         else
         {
@@ -1493,15 +1522,19 @@ void TransportComponent::timerCallback()
         }
         updateButtonStates();
     }
-    else if (hasPlayableMedia && !isScrubbingSlider && !positionSlider.isMouseButtonDown())
+    else
     {
-        const double enginePos = audioEngine.getPlaybackPosition();
-        if (std::abs(enginePos - currentPosition) > 0.02)
+        if (hasPlayableMedia && !isScrubbingSlider && !positionSlider.isMouseButtonDown())
         {
-            currentPosition = enginePos;
-            updateTimeDisplay();
-            updateButtonStates();
+            const double enginePos = audioEngine.getPlaybackPosition();
+            if (std::abs(enginePos - currentPosition) > 0.02)
+            {
+                currentPosition = enginePos;
+                updateTimeDisplay();
+                updateButtonStates();
+            }
         }
+        syncRecordingStatusBanner(isRec, isMidiRecArmed, false);
     }
     
     // Check if button states need update (e.g. if MIDI/audio was loaded externally)

@@ -138,12 +138,16 @@ public:
 
     /** Set MIDI data directly from memory */
     void setMidiData(const juce::MidiFile& midi);
+
+    /** Swap MIDI data in place without pausing playback or rewinding currentPositionSeconds.
+        All parsing, merging, sorting, and duration calculation happen outside playbackLock. */
+    void setMidiDataPreservingPosition(const juce::MidiFile& midi, bool allowExtendBeyondEnd);
     
     /** Clear the currently loaded MIDI data */
     void clearMidiFile();
     
     /** Check if a MIDI file is loaded */
-    bool hasMidiLoaded() const { return midiLoaded; }
+    bool hasMidiLoaded() const { return midiLoaded.load(std::memory_order_acquire); }
     
     /** Get the file that was loaded */
     juce::File getLoadedFile() const { return loadedFile; }
@@ -177,10 +181,10 @@ public:
     void advancePositionWithoutReset(double positionSeconds);
     
     /** Get current playback position in seconds */
-    double getPosition() const { return currentPositionSeconds; }
+    double getPosition() const { return currentPositionSeconds.load(std::memory_order_acquire); }
     
     /** Get total duration of loaded MIDI in seconds */
-    double getTotalDuration() const { return totalDurationSeconds; }
+    double getTotalDuration() const { return totalDurationSeconds.load(std::memory_order_acquire); }
     
     /** Set tempo multiplier (1.0 = normal speed) */
     void setTempoMultiplier(double multiplier) { tempoMultiplier = multiplier; }
@@ -202,10 +206,10 @@ public:
     //==========================================================================
     
     /** Get the number of tracks in loaded MIDI */
-    int getNumTracks() const { return midiFile.getNumTracks(); }
+    int getNumTracks() const { return cachedNumTracks.load(std::memory_order_acquire); }
     
     /** Get number of MIDI events in the combined sequence */
-    int getNumEvents() const { return combinedSequence.getNumEvents(); }
+    int getNumEvents() const { return cachedNumEvents.load(std::memory_order_acquire); }
     
     /** Get time signature (if available) */
     int getTimeSignatureNumerator() const { return timeSignatureNumerator; }
@@ -247,13 +251,27 @@ public:
     bool hasExternalInstruments() const { return midiListener != nullptr; }
 
 private:
+    static constexpr int numMidiChannels { 16 };
+
+    struct ParsedMidiData
+    {
+        juce::MidiFile midiFile;
+        juce::MidiMessageSequence combinedSequence;
+        double bpm { 120.0 };
+        int timeSignatureNumerator { 4 };
+        int timeSignatureDenominator { 4 };
+        double totalDurationSeconds { 0.0 };
+        std::array<int, numMidiChannels> initialChannelProgram {};
+        std::array<int, numMidiChannels> initialChannelBank {};
+    };
+
     //==========================================================================
     // Internal Methods
     //==========================================================================
     
+    static ParsedMidiData parseMidiData(const juce::MidiFile& sourceMidi);
     void processNextMidiEvents(int numSamples);
     void setupSynthesiser();
-    void extractMetadata();
 
     void resetBankSelectState();
     void rebuildBankSelectStateUpToEventIndex(int eventIndex);
@@ -271,14 +289,16 @@ private:
     juce::MidiFile midiFile;
     juce::MidiMessageSequence combinedSequence; // All tracks merged
     juce::File loadedFile;
-    bool midiLoaded { false };
+    std::atomic<bool> midiLoaded { false };
+    std::atomic<int> cachedNumTracks { 0 };
+    std::atomic<int> cachedNumEvents { 0 };
     
     // Playback state
     mutable juce::CriticalSection playbackLock;
     std::atomic<bool> playing { false };
-    double currentPositionSeconds { 0.0 };
+    std::atomic<double> currentPositionSeconds { 0.0 };
     int currentEventIndex { 0 };
-    double totalDurationSeconds { 0.0 };
+    std::atomic<double> totalDurationSeconds { 0.0 };
     
     // Audio settings
     double sampleRate { 44100.0 };
@@ -307,7 +327,6 @@ private:
 
     // Bank Select state (per MIDI channel) for bounded SF2 preset switching.
     // Only CC0 (Bank Select MSB) and CC32 (Bank Select LSB) are tracked.
-    static constexpr int numMidiChannels { 16 };
     std::array<std::atomic<int>, numMidiChannels> bankSelectMsb;
     std::array<std::atomic<int>, numMidiChannels> bankSelectLsb;
     std::array<int, numMidiChannels> initialChannelProgram;

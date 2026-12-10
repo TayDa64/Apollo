@@ -24,8 +24,9 @@ namespace
 #if JUCE_WINDOWS
 MpcPadDeckComponent* gActiveMpcPadDeckForHook = nullptr;
 HHOOK gMpcNumpadKeyboardHook = nullptr;
+#endif
 
-bool isTextEditorFocused()
+bool isTextEditorFocused() noexcept
 {
     for (auto* c = juce::Component::getCurrentlyFocusedComponent(); c != nullptr; c = c->getParentComponent())
     {
@@ -34,7 +35,6 @@ bool isTextEditorFocused()
     }
     return false;
 }
-#endif
 
 bool isSupportedAudioPath(const juce::String& path)
 {
@@ -1357,7 +1357,7 @@ void MpcPadDeckComponent::setRecordOverdubState(bool recActive, bool ovrActive, 
 
     stepRecordEnabled = nextRec;
     overdubEnabled = nextOvr;
-    audioEngine.setRecordingArmed(isRecordingOrOverdubbing());
+    audioEngine.setRecordingArmed(willBeArmed);
     updateToggleStyles();
     syncHardwareLeds();
     if (statusMsg.isNotEmpty())
@@ -1538,6 +1538,11 @@ void MpcPadDeckComponent::releaseAnyReleasedQwertyKeys()
     }
 }
 
+double MpcPadDeckComponent::computeCompensatedLiveBeat() const
+{
+    return juce::jmax(0.0, audioEngine.getLiveRecordBeatPosition());
+}
+
 double MpcPadDeckComponent::getStepRecordAnchorBeatFromHost() const
 {
     double anchor = -1.0;
@@ -1612,7 +1617,7 @@ void MpcPadDeckComponent::beginRecordedHoldForPad(int padIndex, int sourcePad, i
     double startBeat = 0.0;
     if (playing)
     {
-        const double rawBeat = juce::jmax(0.0, audioEngine.getPlaybackPosition() * (bpm / 60.0));
+        const double rawBeat = computeCompensatedLiveBeat();
         startBeat = nr.isQuantizeEnabled()
             ? mmg::MpcNoteRepeatEngine::quantizeBeatWithSwing(rawBeat, nr.getDivision(), nr.getSwingPercent())
             : rawBeat;
@@ -1664,7 +1669,7 @@ void MpcPadDeckComponent::finishRecordedHoldForPad(int padIndex)
 
     if (hold.startedWhilePlaying && audioEngine.isPlaying())
     {
-        const double curBeat = audioEngine.getPlaybackPosition() * (bpm / 60.0);
+        const double curBeat = computeCompensatedLiveBeat();
         if (curBeat >= hold.startBeat)
             rawHeldBeats = curBeat - hold.startBeat;
     }
@@ -1702,7 +1707,7 @@ void MpcPadDeckComponent::beginRecordedHoldForExternalMidi(int midiNote, int mid
     double startBeat = 0.0;
     if (playing)
     {
-        const double rawBeat = juce::jmax(0.0, audioEngine.getPlaybackPosition() * (bpm / 60.0));
+        const double rawBeat = computeCompensatedLiveBeat();
         startBeat = nr.isQuantizeEnabled()
             ? mmg::MpcNoteRepeatEngine::quantizeBeatWithSwing(rawBeat, nr.getDivision(), nr.getSwingPercent())
             : rawBeat;
@@ -1761,7 +1766,7 @@ void MpcPadDeckComponent::finishRecordedHoldForExternalMidi(int midiNote)
 
     if (hold.startedWhilePlaying && audioEngine.isPlaying())
     {
-        const double curBeat = audioEngine.getPlaybackPosition() * (bpm / 60.0);
+        const double curBeat = computeCompensatedLiveBeat();
         if (curBeat >= hold.startBeat)
             rawHeldBeats = curBeat - hold.startBeat;
     }
@@ -1807,7 +1812,7 @@ void MpcPadDeckComponent::updateLiveRecordedHoldPreviews()
     const double rate = juce::jmax(0.25, audioEngine.getPlaybackRateRatio());
     const double nowWall = juce::Time::getMillisecondCounterHiRes() * 0.001;
     const bool playing = audioEngine.isPlaying();
-    const double curBeat = playing ? (audioEngine.getPlaybackPosition() * (bpm / 60.0)) : 0.0;
+    const double curBeat = playing ? computeCompensatedLiveBeat() : 0.0;
     const double stepBeats = getGridStepBeatsFromHost();
 
     std::vector<int> padsToAutoFinish;
@@ -1879,6 +1884,48 @@ bool MpcPadDeckComponent::isNumLockOff() const
 #endif
 }
 
+void MpcPadDeckComponent::setArrangeSampleTrackActive(bool active) noexcept
+{
+    arrangeSampleTrackActive = active;
+}
+
+bool MpcPadDeckComponent::canAcceptKeyboardPadInput() const noexcept
+{
+    if (!qwertyEnabled || isTextEditorFocused())
+        return false;
+
+    return isShowing()
+        || (chopPopOutWindow != nullptr && chopPopOutWindow->isVisible())
+        || audioEngine.isRecordingArmed()
+        || arrangeSampleTrackActive;
+}
+
+bool MpcPadDeckComponent::triggerTenKeyPadForTest(int padIndex, bool isPressed)
+{
+    if (padIndex < 0 || padIndex >= mmg::MpcPadSampler::numPads)
+        return false;
+
+    if (!isPressed)
+    {
+        if (!numpadPadHeld[(size_t)padIndex])
+            return false;
+        numpadPadHeld[(size_t)padIndex] = false;
+        releasePadFromUI(padIndex);
+        return true;
+    }
+
+    if (!canAcceptKeyboardPadInput() || keyLearnPadIndex >= 0)
+        return false;
+
+    if (numpadPadHeld[(size_t)padIndex])
+        return true;
+
+    numpadPadHeld[(size_t)padIndex] = true;
+    const float vel = fullLevelEnabled ? (115.0f / 127.0f) : (98.0f / 127.0f);
+    triggerPadFromUI(padIndex, vel, false);
+    return true;
+}
+
 bool MpcPadDeckComponent::handleWindowsNumpadKeyEvent(unsigned int scanCode,
                                                       bool isExtended,
                                                       unsigned int virtualKey,
@@ -1899,8 +1946,7 @@ bool MpcPadDeckComponent::handleWindowsNumpadKeyEvent(unsigned int scanCode,
         return false;
     }
 
-    const bool deckOrChopVisible = isShowing() || (chopPopOutWindow != nullptr && chopPopOutWindow->isVisible());
-    if (padIdx < 0 || !deckOrChopVisible || !qwertyEnabled || keyLearnPadIndex >= 0 || !isNumLockOff())
+    if (padIdx < 0 || !canAcceptKeyboardPadInput() || keyLearnPadIndex >= 0 || !isNumLockOff())
         return false;
 
     if (juce::Component::getCurrentlyModalComponent() != nullptr)
@@ -2137,12 +2183,13 @@ void MpcPadDeckComponent::releasePadFromUI(int padIndex)
 //==============================================================================
 bool MpcPadDeckComponent::handleKeyPress(const juce::KeyPress& key)
 {
-    const bool deckOrChopVisible = isShowing() || (chopPopOutWindow != nullptr && chopPopOutWindow->isVisible());
-    if (!deckOrChopVisible || isTextEditorFocused())
+    if (isTextEditorFocused())
         return false;
 
     if (keyLearnPadIndex >= 0)
     {
+        if (!isShowing())
+            return false;
         if (key.isKeyCode(juce::KeyPress::escapeKey))
         {
             cancelKeyLearn();
@@ -2172,11 +2219,13 @@ bool MpcPadDeckComponent::handleKeyPress(const juce::KeyPress& key)
 
     if (midiLearnPadIndex >= 0 && key.isKeyCode(juce::KeyPress::escapeKey))
     {
+        if (!isShowing())
+            return false;
         cancelMidiLearn();
         return true;
     }
 
-    if (!qwertyEnabled || key.getModifiers().isCommandDown() || key.getModifiers().isAltDown())
+    if (!canAcceptKeyboardPadInput() || key.getModifiers().isCommandDown() || key.getModifiers().isAltDown())
         return false;
 
     if (isReservedGlobalNavigationKey(key))
@@ -2240,11 +2289,20 @@ void MpcPadDeckComponent::hardwareMidiNoteReceived(int noteNumber, float velocit
         return;
     }
 
+    const bool canHandleExternalMidi = isShowing()
+        || (chopPopOutWindow != nullptr && chopPopOutWindow->isVisible())
+        || audioEngine.isRecordingArmed()
+        || arrangeSampleTrackActive
+        || isRecordingOrOverdubbing();
+    if (!canHandleExternalMidi)
+        return;
+
     const int padIdx = getActivePadSampler().findPadIndexForMidiNote(noteNumber);
     if (padIdx >= 0)
     {
         padFlash[(size_t)padIdx] = juce::jlimit(0.45f, 1.0f, velocity);
-        repaint();
+        if (isShowing())
+            repaint();
     }
 
     if (isRecordingOrOverdubbing())
@@ -2616,13 +2674,14 @@ void MpcPadDeckComponent::timerCallback()
     if (nowNumLockOff != cachedNumLockOff)
     {
         cachedNumLockOff = nowNumLockOff;
-        if (isShowing() && qwertyEnabled)
+        if (canAcceptKeyboardPadInput())
         {
             setStatusText(cachedNumLockOff
                 ? "NumLock OFF: Ten-Key Numpad 16-Pad Mode ACTIVE (QWERTY keys still active)"
                 : "NumLock ON: Ten-Key Numpad restored to numeric input");
         }
-        repaint();
+        if (isShowing())
+            repaint();
     }
 
     if (++midiRefreshTickCounter >= 45) // ~1.5s hot-plug MIDI device poll
@@ -2633,7 +2692,7 @@ void MpcPadDeckComponent::timerCallback()
             refreshMidiInputSelector();
     }
 
-    if (needsRepaint)
+    if (needsRepaint && isShowing())
         repaint(padGridBounds);
 }
 
