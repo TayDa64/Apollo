@@ -1759,6 +1759,14 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
     // Scan expansions immediately at startup
     scanLocalExpansions();
 
+    // Slice 18.2: Sync single project clock (AudioEngine nativeAudioBpm, GENERATION.bpm,
+    // Arrange, Piano Roll, Timeline, Transport) to AppState's initial BPM on startup.
+    const int startupBpm = juce::jlimit(40, 240, appState.getBPM());
+    syncProjectClockToNativeBpm((double)startupBpm, true);
+    if (transportBar)
+        transportBar->setBPM(startupBpm, false);
+    appState.markClean();
+
     // Apply any persisted per-track state (instrument + Default Synth params) to the audio engine.
     // This avoids needing to click through tracks after startup or project load.
     syncTrackAudioFromProjectState();
@@ -1838,6 +1846,79 @@ MainComponent::~MainComponent()
     }
 }
 
+void MainComponent::syncProjectClockToNativeBpm(double bpm, bool updateProjectStateBpm)
+{
+    const double safeBpm = (std::isfinite(bpm) && bpm > 0.0) ? bpm : 120.0;
+    const double clamped = juce::jlimit(40.0, 240.0, safeBpm);
+    const int rounded = juce::jlimit(40, 240, (int)std::round(clamped));
+
+    audioEngine.setNativeBpm(clamped);
+    if (updateProjectStateBpm)
+        appState.getProjectState().setGenerationBpm(clamped, false);
+
+    if (visualizationPanel)
+        visualizationPanel->setBPM(rounded);
+    if (timelineComponent)
+        timelineComponent->setBPM(rounded);
+}
+
+void MainComponent::applyRuntimeBpmChange(int newBPM, bool preserveGenerationBpmInVarispeed)
+{
+    const int clamped = juce::jlimit(40, 240, newBPM);
+    const bool hasAudioAssets = audioEngine.hasAudioFileLoaded()
+                             || audioEngine.getAudioTrackEngine().hasAnyClips();
+
+    if (!hasAudioAssets)
+    {
+        // Pure MIDI-only / blank session: keep a single unified clock at clamped BPM
+        // so nativeAudioBpm == GENERATION.bpm == MidiPlayer == UI rulers (playbackRateRatio == 1.0).
+        const double prevNativeBpm = audioEngine.getNativeBpm();
+        const double safePrevBpm = (std::isfinite(prevNativeBpm) && prevNativeBpm > 0.0) ? prevNativeBpm : 120.0;
+        const double curBeat = juce::jmax(0.0, audioEngine.getPlaybackPosition()) * (safePrevBpm / 60.0);
+        const bool hadLoop = audioEngine.hasLoopRegion();
+        const double loopStartBeats = hadLoop ? juce::jmax(0.0, audioEngine.getLoopRegionStart()) * (safePrevBpm / 60.0) : 0.0;
+        const double loopEndBeats = hadLoop ? juce::jmax(0.0, audioEngine.getLoopRegionEnd()) * (safePrevBpm / 60.0) : 0.0;
+
+        const auto genNode = appState.getProjectState().getState().getChildWithName(Project::IDs::GENERATION);
+        const bool genMatches = genNode.isValid()
+                             && genNode.hasProperty(Project::IDs::bpm)
+                             && std::abs((double)genNode.getProperty(Project::IDs::bpm) - (double)clamped) < 0.01;
+        syncProjectClockToNativeBpm((double)clamped, !genMatches);
+
+        const auto notesNode = appState.getProjectState().getState().getChildWithName(Project::IDs::NOTES);
+        const bool hasNotes = notesNode.isValid() && notesNode.getNumChildren() > 0;
+        if (audioEngine.hasMidiLoaded() || hasNotes)
+            audioEngine.updateMidiDataPreservingTransport(appState.getProjectState().exportCompedMidiFile());
+
+        if (hadLoop && loopEndBeats > loopStartBeats)
+        {
+            const double secPerBeat = 60.0 / (double)clamped;
+            audioEngine.setLoopRegion(loopStartBeats * secPerBeat, loopEndBeats * secPerBeat);
+        }
+
+        if (curBeat > 0.0)
+            audioEngine.setPlaybackPosition(curBeat * (60.0 / (double)clamped), false);
+    }
+    else
+    {
+        // Varispeed mode (Master WAV or linear Audio Clips present):
+        // Scale playback speed via playbackRateRatio while keeping UI rulers locked to nativeAudioBpm
+        // so playhead, notes, audio waveforms, loop region, and click stay sample-locked.
+        const double nativeBpm = audioEngine.getNativeBpm();
+        const double safeNativeBpm = (std::isfinite(nativeBpm) && nativeBpm > 0.0) ? nativeBpm : 120.0;
+        const int lockedNativeBpm = juce::jlimit(40, 240, (int)std::round(safeNativeBpm));
+
+        audioEngine.setPlaybackBpm((double)clamped);
+        if (!preserveGenerationBpmInVarispeed)
+            appState.getProjectState().setGenerationBpm(safeNativeBpm, false);
+
+        if (visualizationPanel)
+            visualizationPanel->setBPM(lockedNativeBpm);
+        if (timelineComponent)
+            timelineComponent->setBPM(lockedNativeBpm);
+    }
+}
+
 //==============================================================================
 // AppState::Listener
 void MainComponent::onNewProjectCreated()
@@ -1846,6 +1927,10 @@ void MainComponent::onNewProjectCreated()
     closeAllPluginEditorWindows(false);
     audioEngine.resetAllTracksToCleanState();
     audioEngine.getAudioTrackEngine().clearAllTracks();
+    const int initialBpm = juce::jlimit(40, 240, appState.getBPM());
+    syncProjectClockToNativeBpm((double)initialBpm, true);
+    if (transportBar)
+        transportBar->setBPM(initialBpm, false);
     if (fxChainPanel)
         fxChainPanel->loadFromProjectState();
     syncTrackAudioFromProjectState();
@@ -1853,6 +1938,7 @@ void MainComponent::onNewProjectCreated()
     if (visualizationPanel)
         visualizationPanel->refreshMpcPadsFromProjectState();
     syncTakeLanesForCurrentProject({}, false);
+    appState.markClean();
 }
 
 void MainComponent::onProjectLoaded(const juce::File& file)
@@ -1877,7 +1963,12 @@ void MainComponent::onProjectLoaded(const juce::File& file)
 
     auto& projectState = appState.getProjectState();
     const int loadedBpm = juce::jlimit(40, 240, appState.getBPM());
-    audioEngine.setNativeBpm((double)loadedBpm);
+    const auto loadedGenNode = projectState.getState().getChildWithName(Project::IDs::GENERATION);
+    const double existingGenBpm = (loadedGenNode.isValid() && loadedGenNode.hasProperty(Project::IDs::bpm))
+        ? (double)loadedGenNode.getProperty(Project::IDs::bpm)
+        : 0.0;
+    const bool needsGenBpm = !(std::isfinite(existingGenBpm) && existingGenBpm > 20.0 && existingGenBpm <= 320.0);
+    syncProjectClockToNativeBpm((double)loadedBpm, needsGenBpm);
 
     // 3. Export lossless comped MIDI (preserving <MIDI_EVENTS> CCs/PitchBend and active takes)
     auto midi = projectState.exportCompedMidiFile();
@@ -2974,12 +3065,7 @@ void MainComponent::stopAndCommitAudioRecording(bool stopTransport)
 void MainComponent::transportBPMChanged(int newBPM)
 {
     const int clamped = juce::jlimit(40, 240, newBPM);
-    audioEngine.setPlaybackBpm((double)clamped);
-
-    if (visualizationPanel)
-        visualizationPanel->setBPM(clamped);
-    if (timelineComponent)
-        timelineComponent->setBPM(clamped);
+    applyRuntimeBpmChange(clamped, false);
 
     syncPromptPanelContextForSynthesis();
     currentStatus = "Tempo: " + juce::String(clamped) + " BPM";
@@ -4944,13 +5030,10 @@ void MainComponent::applyAnalysisResult(const AnalyzeResult& result)
     // Apply BPM if confidence is above threshold (0.5)
     if (result.bpm > 0.0f && result.bpmConfidence >= 0.5f)
     {
-        int bpm = static_cast<int>(result.bpm + 0.5f);  // Round to nearest int
+        const int bpm = juce::jlimit(40, 240, static_cast<int>(result.bpm + 0.5f));  // Round to nearest int
         appState.setBPM(bpm);
-        
-        // Update timeline
-        if (timelineComponent)
-            timelineComponent->setBPM(bpm);
-        
+        applyRuntimeBpmChange(bpm, false);
+
         DBG("Applied BPM from analysis: " << bpm);
     }
     
@@ -7034,8 +7117,12 @@ void MainComponent::agentApplyParametersRequested(int bpm, const juce::String& g
     const juce::String effectiveGenre = genre.isNotEmpty() ? genre : currentGenre;
     appState.applyGenerationParameters(bpm, effectiveGenre);
 
-    if (bpm >= 40 && bpm <= 240 && transportBar)
-        transportBar->setBPM(bpm, false);
+    if (bpm >= 40 && bpm <= 240)
+    {
+        applyRuntimeBpmChange(bpm, false);
+        if (transportBar)
+            transportBar->setBPM(bpm, false);
+    }
 
     if (genre.isNotEmpty())
     {
@@ -7055,13 +7142,9 @@ void MainComponent::agentApplyDawActionsRequested(const std::vector<DawActionSpe
 
     if (result.bpmChanged && result.newBpm >= 40 && result.newBpm <= 240)
     {
-        audioEngine.setPlaybackBpm((double)result.newBpm);
+        applyRuntimeBpmChange(result.newBpm, true);
         if (transportBar)
             transportBar->setBPM(result.newBpm, false);
-        if (visualizationPanel)
-            visualizationPanel->setBPM(result.newBpm);
-        if (timelineComponent)
-            timelineComponent->setBPM(result.newBpm);
     }
 
     if (result.genreChanged && result.newGenre.isNotEmpty())
@@ -7134,16 +7217,11 @@ void MainComponent::agentUndoRequested()
     Project::DawToolExecutor::syncAppStateFromProjectState(appState);
 
     const int restoredBpm = juce::jlimit(40, 240, appState.getBPM());
-    audioEngine.setPlaybackBpm((double)restoredBpm);
+    applyRuntimeBpmChange(restoredBpm, true);
     if (transportBar)
         transportBar->setBPM(restoredBpm, false);
     if (visualizationPanel)
-    {
-        visualizationPanel->setBPM(restoredBpm);
         visualizationPanel->refreshArrangementView();
-    }
-    if (timelineComponent)
-        timelineComponent->setBPM(restoredBpm);
 
     const auto restoredGenre = appState.getGenre();
     if (restoredGenre.isNotEmpty())
@@ -8204,6 +8282,8 @@ void MainComponent::genreChanged(const juce::String& genreId, const GenreTemplat
     int midBpm = (genre.bpmMin + genre.bpmMax) / 2;
     appState.setGenre(genreId);
     appState.setBPM(midBpm);
+    if (!audioEngine.hasAudioFileLoaded() && !audioEngine.getAudioTrackEngine().hasAnyClips())
+        applyRuntimeBpmChange(midBpm, false);
     syncPromptPanelContextForSynthesis();
     
     currentStatus = "Genre: " + genre.displayName;
@@ -10546,7 +10626,10 @@ bool MainComponent::keyPressed(const juce::KeyPress& key)
     if (key.isKeyCode(juce::KeyPress::leftKey) || key.isKeyCode(juce::KeyPress::rightKey))
     {
         double currentPos = audioEngine.getPlaybackPosition();
-        int bpm = appState.getBPM();
+        const double nativeBpm = audioEngine.getNativeBpm();
+        const double bpm = (std::isfinite(nativeBpm) && nativeBpm > 0.0)
+            ? nativeBpm
+            : (double)juce::jlimit(40, 240, appState.getBPM());
         double secondsPerBeat = 60.0 / bpm;
         double secondsPerBar = secondsPerBeat * 4.0;  // Assume 4/4 time
         

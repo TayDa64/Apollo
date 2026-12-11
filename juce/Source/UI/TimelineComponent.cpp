@@ -172,42 +172,45 @@ void TimelineComponent::drawSections(juce::Graphics& g)
 
 void TimelineComponent::drawBarMarkers(juce::Graphics& g)
 {
-    if (currentBPM <= 0 || totalDuration <= 0)
+    const double effectiveBpm = getEffectiveBpm();
+    if (effectiveBpm <= 0.0 || totalDuration <= 0.0)
         return;
     
     auto bounds = getLocalBounds();
     float markerAreaTop = (float)(headerHeight + sectionHeight);
     float markerAreaBottom = (float)bounds.getHeight();
     
-    // Calculate seconds per bar (4 beats per bar)
-    double secondsPerBeat = 60.0 / currentBPM;
-    double secondsPerBar = secondsPerBeat * 4.0;
+    // Calculate seconds per bar (4 beats per bar, 1-based bar numbers)
+    const double secondsPerBeat = 60.0 / effectiveBpm;
+    const double secondsPerBar = secondsPerBeat * 4.0;
     
     g.setColour(AppColours::textSecondary.withAlpha(0.5f));
     g.setFont(10.0f);
     
-    int barNumber = 1;
-    for (double time = 0.0; time < totalDuration; time += secondsPerBar)
+    for (int barNumber = 1; ; ++barNumber)
     {
+        const double time = (double)(barNumber - 1) * secondsPerBar;
+        if (time >= totalDuration)
+            break;
+
         float x = (float)positionToX(time);
         
         // Bar line (taller, more prominent)
         g.setColour(AppColours::border.brighter(0.2f));
         g.drawLine(x, markerAreaTop, x, markerAreaBottom, 1.5f);
         
-        // Bar number label
+        // Bar number label (1-based)
         g.setColour(AppColours::textSecondary);
         g.drawText(juce::String(barNumber), 
                   (int)x + 2, (int)markerAreaTop, 20, 12,
                   juce::Justification::left);
-        
-        barNumber++;
     }
 }
 
 void TimelineComponent::drawBeatMarkers(juce::Graphics& g)
 {
-    if (currentBPM <= 0 || totalDuration <= 0)
+    const double effectiveBpm = getEffectiveBpm();
+    if (effectiveBpm <= 0.0 || totalDuration <= 0.0)
         return;
     
     auto bounds = getLocalBounds();
@@ -215,16 +218,18 @@ void TimelineComponent::drawBeatMarkers(juce::Graphics& g)
     float markerAreaBottom = (float)bounds.getHeight();
     
     // Calculate seconds per beat
-    double secondsPerBeat = 60.0 / currentBPM;
-    double secondsPerBar = secondsPerBeat * 4.0;
+    const double secondsPerBeat = 60.0 / effectiveBpm;
     
     g.setColour(AppColours::border.withAlpha(0.3f));
     
-    for (double time = 0.0; time < totalDuration; time += secondsPerBeat)
+    for (int beatIndex = 0; ; ++beatIndex)
     {
+        const double time = (double)beatIndex * secondsPerBeat;
+        if (time >= totalDuration)
+            break;
+
         // Skip bar lines (drawn separately)
-        double barPosition = std::fmod(time, secondsPerBar);
-        if (barPosition < 0.001)
+        if ((beatIndex % 4) == 0)
             continue;
         
         float x = (float)positionToX(time);
@@ -319,6 +324,18 @@ void TimelineComponent::drawLoopRegion(juce::Graphics& g)
 }
 
 //==============================================================================
+double TimelineComponent::getEffectiveBpm() const noexcept
+{
+    if (currentBPM > 0)
+        return (double)currentBPM;
+
+    const double nativeBpm = audioEngine.getNativeBpm();
+    if (nativeBpm > 0.0)
+        return nativeBpm;
+
+    return (double)appState.getBPM();
+}
+
 double TimelineComponent::positionToX(double timeSeconds) const
 {
     if (totalDuration <= 0)
@@ -461,9 +478,11 @@ void TimelineComponent::playbackPositionChanged(double positionSeconds)
 {
     currentPosition = positionSeconds;
     
-    juce::MessageManager::callAsync([this]()
+    juce::Component::SafePointer<TimelineComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]()
     {
-        repaint();
+        if (safeThis != nullptr)
+            safeThis->repaint();
     });
 }
 

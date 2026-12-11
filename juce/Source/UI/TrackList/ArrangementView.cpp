@@ -23,6 +23,21 @@ namespace UI
 
 namespace
 {
+double getProjectGenerationBpmOrFallback(Project::ProjectState* state, double fallback = 120.0) noexcept
+{
+    if (state != nullptr)
+    {
+        const auto genNode = state->getState().getChildWithName(Project::IDs::GENERATION);
+        if (genNode.isValid() && genNode.hasProperty(Project::IDs::bpm))
+        {
+            const double genBpm = (double)genNode.getProperty(Project::IDs::bpm, fallback);
+            if (genBpm > 0.0)
+                return juce::jlimit(30.0, 300.0, genBpm);
+        }
+    }
+    return fallback;
+}
+
 std::vector<CritiqueSectionSpec> buildDefaultStudioSections(int totalBars)
 {
     std::vector<CritiqueSectionSpec> sections;
@@ -1362,7 +1377,7 @@ void TrackLaneContent::paintHybridClips(juce::Graphics& g)
 
     const double bpm = (currentBPM > 0)
         ? (double)currentBPM
-        : (double)projectState->getState().getProperty(Project::IDs::bpm, 120.0);
+        : getProjectGenerationBpmOrFallback(projectState, 120.0);
     const double secondsPerBeat = 60.0 / juce::jmax(40.0, bpm);
     const float pixelsPerSecond = 100.0f * hZoom;
 
@@ -1749,7 +1764,7 @@ void ArrangementView::zoomToShowFullSong()
     double maxTime = 0.0;
     const double bpm = (currentBPM > 0)
         ? (double)currentBPM
-        : (double)projectState->getState().getProperty(Project::IDs::bpm, 120.0);
+        : getProjectGenerationBpmOrFallback(projectState, 120.0);
     const double secondsPerBeat = 60.0 / juce::jmax(40.0, bpm);
 
     auto notesNode = projectState->getState().getChildWithName(Project::IDs::NOTES);
@@ -3677,7 +3692,7 @@ int ArrangementView::estimateSongBars() const
         // Also scan Audio Clip end times (startBeats + durationSeconds * (bpm / 60.0))
         const double bpm = (currentBPM > 0)
             ? (double)currentBPM
-            : (double)projectState->getState().getProperty(Project::IDs::bpm, 120.0);
+            : getProjectGenerationBpmOrFallback(projectState, 120.0);
         auto mixerNode = projectState->getMixerNode();
         if (mixerNode.isValid())
         {
@@ -4188,11 +4203,12 @@ void ArrangementView::timeToBarBeat(double timeSeconds, int& bar, int& beat, int
         return;
     }
     const double secondsPerBeat = 60.0 / (double)currentBPM;
-    const double beatsTotal = timeSeconds / secondsPerBeat;
-    const int beatsInt = (int)beatsTotal;
+    const double beatsTotal = juce::jmax(0.0, timeSeconds) / secondsPerBeat;
+    const int totalTicks = (int)std::floor(beatsTotal * 480.0 + 1.0e-6);
+    const int beatsInt = totalTicks / 480;
     bar = beatsInt / 4;
     beat = beatsInt % 4;
-    tick = (int)((beatsTotal - beatsInt) * 480.0);
+    tick = totalTicks % 480;
 }
 
 juce::String ArrangementView::formatBarBeat(double timeSeconds) const

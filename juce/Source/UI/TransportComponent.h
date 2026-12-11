@@ -107,6 +107,10 @@ public:
     juce::String getStatusTextForTest() const { return statusLabel.getText(); }
     juce::Colour getStatusColourForTest() const { return statusLabel.findColour(juce::Label::textColourId); }
 
+    /** Slice 18.2: Inspect Transport bar:beat readout (G18.2-03). */
+    juce::String getBarBeatTextForTest() const { return barBeatDisplay.getText(); }
+    void refreshTimeDisplay() { currentPosition = audioEngine.getPlaybackPosition(); updateTimeDisplay(); }
+
 private:
     //==============================================================================
     /** Custom vector-drawn Metronome Pendulum icon button (left-click toggles click, right-click opens Count-In menu). */
@@ -246,6 +250,8 @@ private:
     bool bpmDivergedWarning = false;
     int lastReferenceBpmShown = 0;
     int lastCurrentBpmShown = 0;
+    double lastNativeBpmShown = 0.0;
+    bool wasCountingIn = false;
     std::function<bool(int)> toolActiveProvider;
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TransportComponent)

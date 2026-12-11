@@ -77,6 +77,7 @@ public:
     TrackType getTrackType() const { return trackType; }
     void setTrackAppearance(const juce::String& name, juce::Colour colour, bool isSelected);
     void setBPM(int bpm);
+    int getCurrentBPM() const noexcept { return currentBPM; }
     void setSnapDivisionPerBar(int divPerBar) { snapDivisionPerBar = divPerBar; }
     void setPlayheadPositionSeconds(double posSec) { playheadPositionSeconds = posSec; }
     void setSelectedClipId(const juce::String& clipId);
@@ -262,6 +263,9 @@ public:
     Project::ProjectState* getProjectState() const { return projectState; }
     void refreshFromProjectState();
     void setBPM(int bpm);
+    int getCurrentBPM() const noexcept { return currentBPM; }
+    /** Slice 18.2: Format time in seconds as 1-based Bar.Beat.Tick (G18.2-03). */
+    juce::String formatBarBeat(double timeSeconds) const;
     void setHorizontalZoom(float zoom);
     float getHorizontalZoom() const { return hZoom; }
     void zoomToShowFullSong();
@@ -540,7 +544,6 @@ private:
     int estimateSongBars() const;
     
     void timeToBarBeat(double timeSeconds, int& bar, int& beat, int& tick) const;
-    juce::String formatBarBeat(double timeSeconds) const;
     
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ArrangementView)
 };

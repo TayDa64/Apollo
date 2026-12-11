@@ -689,6 +689,8 @@ private:
 
     //==============================================================================
     void handleGenerationCompleteAsync(const GenerationResult& result);
+    void syncProjectClockToNativeBpm(double bpm, bool updateProjectStateBpm = true);
+    void applyRuntimeBpmChange(int newBPM, bool preserveGenerationBpmInVarispeed = false);
     void syncTrackAudioFromProjectState();
     void hydrateAudioTracksFromProjectState(bool clearExisting = true);
     void syncAllAudioTrackFxChainsToEngine();

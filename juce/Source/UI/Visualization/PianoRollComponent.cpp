@@ -360,12 +360,15 @@ void PianoRollComponent::clearNotes()
 void PianoRollComponent::setBPM(int bpm)
 {
     const int clamped = juce::jlimit(30, 300, bpm);
-    if (clamped == currentBPM && !notes.isEmpty())
+    const bool bpmChanged = (clamped != currentBPM);
+    currentBPM = clamped;
+
+    if (!bpmChanged && !notes.isEmpty())
         return;
 
-    currentBPM = clamped;
-    // Re-sync to update seconds based on new BPM
-    syncNotesFromState(); 
+    // Re-sync to update note X coordinates (seconds) and scrollbar/grid scale for new BPM
+    syncNotesFromState();
+    updateScrollBars();
     repaint();
 }
 
@@ -1818,7 +1821,7 @@ void PianoRollComponent::drawTimeRuler(juce::Graphics& g)
     const juce::Font fracFont(juce::FontOptions(9.0f));
 
     // Power-of-2 bar-label stride + hard right-edge collision guard (prevents 28/29 overlap)
-    const int maxVisibleBar = juce::jmax(1, endSub / juce::jmax(1, barSubDiv));
+    const int maxVisibleBar = juce::jmax(1, (endSub / juce::jmax(1, barSubDiv)) + 1);
     const float maxBarTextW = std::ceil(juce::GlyphArrangement::getStringWidth(barFont, juce::String(juce::jmax(99, maxVisibleBar))));
     const float minBarSpacingPx = juce::jmax(32.0f, maxBarTextW + 10.0f);
     const int barLabelStep = computeBarLabelStep(pixelsPerBar, minBarSpacingPx);
@@ -1874,10 +1877,10 @@ void PianoRollComponent::drawTimeRuler(juce::Graphics& g)
                 g.setColour(AppColours::textPrimary);
                 g.drawVerticalLine((int)x, (float)rulerBounds.getY() + 10, (float)rulerBounds.getBottom());
                 
-                const int barNumber = subIndex / (gridDiv * 4);
-                if ((barNumber % barLabelStep) == 0)
+                const int barIndex = subIndex / (gridDiv * 4);
+                if ((barIndex % barLabelStep) == 0)
                 {
-                    const juce::String barText = juce::String(barNumber);
+                    const juce::String barText = juce::String(barIndex + 1);
                     const float labelW = std::ceil(juce::GlyphArrangement::getStringWidth(barFont, barText)) + 4.0f;
                     const float labelLeft = x + 3.0f;
                     const float labelRight = labelLeft + labelW;
@@ -2629,23 +2632,23 @@ void PianoRollComponent::timeToBarBeat(double timeSeconds, int& bar, int& beat, 
         bar = 0; beat = 0; tick = 0;
         return;
     }
-    
-    double secondsPerBeat = 60.0 / currentBPM;
-    double beatsTotal = timeSeconds / secondsPerBeat;
-    
-    int beatsInt = (int)beatsTotal;
-    bar = beatsInt / 4;  // 4/4 time signature, 0-indexed
-    beat = beatsInt % 4;  // 0-indexed beats (0-3)
-    tick = (int)((beatsTotal - beatsInt) * 480);  // 480 ticks per beat (standard MIDI)
+
+    const double secondsPerBeat = 60.0 / (double)currentBPM;
+    const double beatsTotal = juce::jmax(0.0, timeSeconds) / secondsPerBeat;
+    const int totalTicks = (int)std::floor(beatsTotal * 480.0 + 1.0e-6);
+    const int beatsInt = totalTicks / 480;
+    bar = beatsInt / 4;      // 4/4 time signature, 0-indexed
+    beat = beatsInt % 4;     // 0-indexed beats (0-3)
+    tick = totalTicks % 480; // 480 ticks per beat (standard MIDI)
 }
 
 juce::String PianoRollComponent::formatBarBeat(double timeSeconds) const
 {
-    int bar, beat, tick;
+    int bar = 0, beat = 0, tick = 0;
     timeToBarBeat(timeSeconds, bar, beat, tick);
-    
-    // Format as "Bar.Beat.Tick" like Cubase/DAWs
-    return juce::String(bar) + "." + juce::String(beat) + "." + juce::String(tick).paddedLeft('0', 3);
+
+    // Format as 1-based "Bar.Beat.Tick" matching ArrangementView and Transport (e.g. "1.1.000")
+    return juce::String(bar + 1) + "." + juce::String(beat + 1) + "." + juce::String(tick).paddedLeft('0', 3);
 }
 
 MidiNoteEvent* PianoRollComponent::getNoteAt(juce::Point<float> position)

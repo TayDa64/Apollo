@@ -270,6 +270,9 @@ TransportComponent::TransportComponent(AppState& state, mmg::AudioEngine& engine
     setupButtons();
     setupSliders();
     setupLabels();
+    currentPosition = audioEngine.getPlaybackPosition();
+    totalDuration = audioEngine.getTotalDuration();
+    updateTimeDisplay();
     updateSaveButtonState(true);
     updateBpmSafeguardHighlight();
     
@@ -1103,17 +1106,18 @@ void TransportComponent::updateTimeDisplay()
     timeDisplay.setText(currentStr, juce::dontSendNotification);
     durationDisplay.setText("/ " + totalStr, juce::dontSendNotification);
     
-    // Calculate bar:beat display
-    int bpm = appState.getBPM();
-    if (bpm > 0)
+    // Calculate bar:beat display from nativeAudioBpm (getPlaybackPosition() is always in native-tempo seconds)
+    const double nativeBpm = audioEngine.getNativeBpm();
+    lastNativeBpmShown = nativeBpm;
+    const double effectiveBpm = (nativeBpm > 0.0) ? nativeBpm : (double)appState.getBPM();
+    if (effectiveBpm > 0.0)
     {
-        double secondsPerBeat = 60.0 / bpm;
-        double totalBeats = juce::jmax(0.0, currentPosition) / secondsPerBeat;
-        
-        int bar = (int)(totalBeats / 4.0) + 1;  // 4 beats per bar
-        int beat = (int)std::fmod(totalBeats, 4.0) + 1;
-        
-        barBeatDisplay.setText(juce::String(bar) + ":" + juce::String(beat), 
+        const double totalBeats = juce::jmax(0.0, currentPosition) * (effectiveBpm / 60.0);
+        const int totalWholeBeats = (int)std::floor(totalBeats + 1.0e-9);
+        const int bar = (totalWholeBeats / 4) + 1;   // 4 beats per bar, 1-based
+        const int beat = (totalWholeBeats % 4) + 1;  // 1..4
+
+        barBeatDisplay.setText(juce::String(bar) + ":" + juce::String(beat),
                                juce::dontSendNotification);
     }
     
@@ -1222,12 +1226,16 @@ void TransportComponent::onNewProjectCreated()
     if (juce::MessageManager::existsAndIsCurrentThread())
     {
         updateBpmSafeguardHighlight();
+        updateTimeDisplay();
         return;
     }
     juce::Component::SafePointer<TransportComponent> safeThis(this);
     juce::MessageManager::callAsync([safeThis] {
         if (safeThis != nullptr)
+        {
             safeThis->updateBpmSafeguardHighlight();
+            safeThis->updateTimeDisplay();
+        }
     });
 }
 
@@ -1236,12 +1244,16 @@ void TransportComponent::onProjectLoaded(const juce::File& /*file*/)
     if (juce::MessageManager::existsAndIsCurrentThread())
     {
         updateBpmSafeguardHighlight();
+        updateTimeDisplay();
         return;
     }
     juce::Component::SafePointer<TransportComponent> safeThis(this);
     juce::MessageManager::callAsync([safeThis] {
         if (safeThis != nullptr)
+        {
             safeThis->updateBpmSafeguardHighlight();
+            safeThis->updateTimeDisplay();
+        }
     });
 }
 
@@ -1250,12 +1262,16 @@ void TransportComponent::onSessionContextChanged()
     if (juce::MessageManager::existsAndIsCurrentThread())
     {
         updateBpmSafeguardHighlight();
+        updateTimeDisplay();
         return;
     }
     juce::Component::SafePointer<TransportComponent> safeThis(this);
     juce::MessageManager::callAsync([safeThis] {
         if (safeThis != nullptr)
+        {
             safeThis->updateBpmSafeguardHighlight();
+            safeThis->updateTimeDisplay();
+        }
     });
 }
 
@@ -1266,6 +1282,7 @@ void TransportComponent::onTransportBpmChanged(int newBpm)
         if (newBpm >= 40 && newBpm <= 240 && (int)bpmSlider.getValue() != newBpm)
             bpmSlider.setValue((double)newBpm, juce::dontSendNotification);
         updateBpmSafeguardHighlight();
+        updateTimeDisplay();
         return;
     }
     juce::Component::SafePointer<TransportComponent> safeThis(this);
@@ -1275,6 +1292,7 @@ void TransportComponent::onTransportBpmChanged(int newBpm)
         if (newBpm >= 40 && newBpm <= 240 && (int)safeThis->bpmSlider.getValue() != newBpm)
             safeThis->bpmSlider.setValue((double)newBpm, juce::dontSendNotification);
         safeThis->updateBpmSafeguardHighlight();
+        safeThis->updateTimeDisplay();
     });
 }
 
@@ -1394,6 +1412,18 @@ void TransportComponent::audioDeviceChanged()
 
 void TransportComponent::playbackPositionChanged(double positionSeconds)
 {
+    if (juce::MessageManager::existsAndIsCurrentThread())
+    {
+        const double dur = audioEngine.getTotalDuration();
+        if (dur > 0.0)
+            totalDuration = dur;
+
+        currentPosition = positionSeconds;
+        updateTimeDisplay();
+        updateButtonStates();
+        return;
+    }
+
     juce::Component::SafePointer<TransportComponent> safeThis(this);
     juce::MessageManager::callAsync([safeThis, positionSeconds] {
         if (safeThis == nullptr)
@@ -1438,6 +1468,7 @@ void TransportComponent::timerCallback()
 
     if (isCountingIn)
     {
+        wasCountingIn = true;
         const double remBeats = ate.getRemainingCountInBeats();
         const int beatCountdown = juce::jmax(1, (int)std::ceil(remBeats));
         const double beatFrac = remBeats - std::floor(remBeats);
@@ -1461,12 +1492,19 @@ void TransportComponent::timerCallback()
         barBeatDisplay.setColour(juce::Label::textColourId,
                                  isRec ? AppColours::error
                                        : (isMidiRecActive ? AppColours::mpcAmber : AppColours::primary));
+        if (wasCountingIn)
+        {
+            wasCountingIn = false;
+            currentPosition = audioEngine.getPlaybackPosition();
+            updateTimeDisplay();
+        }
 
-        // Animate metronome pendulum cleanly in sync with BPM when playing with click ON
+        // Animate metronome pendulum cleanly in sync with nativeAudioBpm when playing with click ON
         if (audioEngine.isPlaying() && ate.isClickEnabled())
         {
-            const int bpm = juce::jmax(40, appState.getBPM());
-            const double totalBeats = juce::jmax(0.0, audioEngine.getPlaybackPosition()) / (60.0 / (double)bpm);
+            const double nativeBpm = audioEngine.getNativeBpm();
+            const double effectiveBpm = (nativeBpm > 0.0) ? nativeBpm : (double)juce::jmax(40, appState.getBPM());
+            const double totalBeats = juce::jmax(0.0, audioEngine.getPlaybackPosition()) * (effectiveBpm / 60.0);
             const double beatFrac = totalBeats - std::floor(totalBeats);
             const float pulse = juce::jlimit(0.0f, 1.0f, 1.0f - (float)beatFrac * 3.5f);
             const float swingPhase = (float)std::fmod(totalBeats, 2.0);
@@ -1524,14 +1562,18 @@ void TransportComponent::timerCallback()
     }
     else
     {
-        if (hasPlayableMedia && !isScrubbingSlider && !positionSlider.isMouseButtonDown())
+        if (!isScrubbingSlider && !positionSlider.isMouseButtonDown())
         {
             const double enginePos = audioEngine.getPlaybackPosition();
-            if (std::abs(enginePos - currentPosition) > 0.02)
+            const double curNativeBpm = audioEngine.getNativeBpm();
+            const bool posChanged = std::abs(enginePos - currentPosition) > 1.0e-4;
+            const bool nativeBpmChanged = std::abs(curNativeBpm - lastNativeBpmShown) > 1.0e-4;
+            if (posChanged || nativeBpmChanged)
             {
                 currentPosition = enginePos;
                 updateTimeDisplay();
-                updateButtonStates();
+                if (hasPlayableMedia)
+                    updateButtonStates();
             }
         }
         syncRecordingStatusBanner(isRec, isMidiRecArmed, false);
@@ -1582,4 +1624,5 @@ void TransportComponent::setBPM(int bpm, bool sendNotification)
     const int clamped = juce::jlimit(40, 240, bpm);
     bpmSlider.setValue((double)clamped, sendNotification ? juce::sendNotificationSync : juce::dontSendNotification);
     updateBpmSafeguardHighlight();
+    updateTimeDisplay();
 }

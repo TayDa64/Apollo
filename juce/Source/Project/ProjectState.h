@@ -294,6 +294,8 @@ namespace Project
         // Generation Data
         void setGenerationData(const juce::String& prompt, int bpm, const juce::String& key, const juce::String& genre);
         void setGeneratedFiles(const juce::String& midiPath, const juce::String& audioPath);
+        void setGenerationBpm(double bpm, bool recordUndo = false);
+        double getGenerationBpm(double fallbackBpm = 120.0) const noexcept;
 
         // Playback Mode Persistence (Slice 10C)
         void setPreferLiveMix(bool preferLive);

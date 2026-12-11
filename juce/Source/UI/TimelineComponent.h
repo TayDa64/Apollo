@@ -123,6 +123,7 @@ private:
     void drawLoopRegion(juce::Graphics& g);
     
     // Coordinate conversion
+    double getEffectiveBpm() const noexcept;
     double positionToX(double timeSeconds) const;
     double xToPosition(float x) const;
     

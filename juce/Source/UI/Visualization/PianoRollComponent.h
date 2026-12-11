@@ -82,6 +82,7 @@ public:
     
     /** Set BPM for grid calculation */
     void setBPM(int bpm);
+    int getCurrentBPM() const noexcept { return currentBPM; }
     
     //==============================================================================
     // Loop Region
@@ -140,6 +141,9 @@ public:
 
     /** Compute smallest power-of-2 bar label stride in {1, 2, 4, 8, 16, 32} preventing overlap. */
     static int computeBarLabelStep(float pixelsPerBar, float minSpacingPx) noexcept;
+
+    /** Slice 18.2: Inspect 1-based Bar.Beat.Tick formatting (G18.2-03). */
+    juce::String formatBarBeatForTest(double timeSeconds) const { return formatBarBeat(timeSeconds); }
     
     //==============================================================================
     // Track filtering

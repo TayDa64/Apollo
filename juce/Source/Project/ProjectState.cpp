@@ -1273,6 +1273,41 @@ namespace Project
         }
     }
 
+    void ProjectState::setGenerationBpm(double bpm, bool recordUndo)
+    {
+        const double safeBpm = (std::isfinite(bpm) && bpm > 0.0) ? bpm : 120.0;
+        const double clampedBpm = juce::jlimit(30.0, 300.0, safeBpm);
+        juce::UndoManager* um = recordUndo ? &undoManager : nullptr;
+
+        auto genNode = projectTree.getChildWithName(IDs::GENERATION);
+        if (!genNode.isValid())
+        {
+            genNode = juce::ValueTree(IDs::GENERATION);
+            projectTree.addChild(genNode, -1, um);
+        }
+
+        if (recordUndo)
+            undoManager.beginNewTransaction("Update BPM");
+
+        genNode.setProperty(IDs::bpm, clampedBpm, um);
+    }
+
+    double ProjectState::getGenerationBpm(double fallbackBpm) const noexcept
+    {
+        const double safeFallback = juce::jlimit(30.0, 300.0,
+            (std::isfinite(fallbackBpm) && fallbackBpm > 0.0) ? fallbackBpm : 120.0);
+
+        const auto genNode = projectTree.getChildWithName(IDs::GENERATION);
+        if (genNode.isValid() && genNode.hasProperty(IDs::bpm))
+        {
+            const double storedBpm = (double)genNode.getProperty(IDs::bpm);
+            if (std::isfinite(storedBpm) && storedBpm > 20.0 && storedBpm <= 320.0)
+                return storedBpm;
+        }
+
+        return safeFallback;
+    }
+
     void ProjectState::setPreferLiveMix(bool preferLive)
     {
         projectTree.setProperty(IDs::preferLiveMix, preferLive, nullptr);
@@ -3279,15 +3314,7 @@ namespace Project
                 }
             }
             if (importedBpm > 0.0)
-            {
-                auto genNode = projectTree.getChildWithName(IDs::GENERATION);
-                if (!genNode.isValid())
-                {
-                    genNode = juce::ValueTree(IDs::GENERATION);
-                    projectTree.addChild(genNode, -1, nullptr);
-                }
-                genNode.setProperty(IDs::bpm, importedBpm, nullptr);
-            }
+                setGenerationBpm(importedBpm, false);
 
             // Build replacement MIXER and NOTES subtrees off-tree so ValueTree listeners
             // fire once per subtree swap instead of O(N) per-note/per-track callbacks.
@@ -3656,13 +3683,7 @@ namespace Project
         size_t orderCounter = 0;
 
         // Emit native song tempo so Live Mix edits never snap back to 120 BPM
-        double exportBpm = 120.0;
-        if (auto genNode = projectTree.getChildWithName(IDs::GENERATION); genNode.isValid() && genNode.hasProperty(IDs::bpm))
-        {
-            const double storedBpm = (double)genNode.getProperty(IDs::bpm);
-            if (storedBpm > 20.0 && storedBpm <= 320.0)
-                exportBpm = storedBpm;
-        }
+        const double exportBpm = getGenerationBpm(120.0);
         const int microsecondsPerQuarterNote = juce::jmax(1, (int)std::round(60000000.0 / exportBpm));
         staged.push_back({ 0, 0, orderCounter++, juce::MidiMessage::tempoMetaEvent(microsecondsPerQuarterNote) });
 
@@ -3765,13 +3786,7 @@ namespace Project
         midi.setTicksPerQuarterNote(960);
 
         // Track 0: tempo meta track
-        double exportBpm = 120.0;
-        if (auto genNode = projectTree.getChildWithName(IDs::GENERATION); genNode.isValid() && genNode.hasProperty(IDs::bpm))
-        {
-            const double storedBpm = (double)genNode.getProperty(IDs::bpm);
-            if (storedBpm > 20.0 && storedBpm <= 320.0)
-                exportBpm = storedBpm;
-        }
+        const double exportBpm = getGenerationBpm(120.0);
         const int microsecondsPerQuarterNote = juce::jmax(1, (int)std::round(60000000.0 / exportBpm));
         juce::MidiMessageSequence tempoSeq;
         tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(microsecondsPerQuarterNote), 0.0);
@@ -3919,13 +3934,7 @@ namespace Project
         midi.setTicksPerQuarterNote(960);
 
         // Track 0: native song tempo meta track
-        double exportBpm = 120.0;
-        if (auto genNode = projectTree.getChildWithName(IDs::GENERATION); genNode.isValid() && genNode.hasProperty(IDs::bpm))
-        {
-            const double storedBpm = (double)genNode.getProperty(IDs::bpm);
-            if (storedBpm > 20.0 && storedBpm <= 320.0)
-                exportBpm = storedBpm;
-        }
+        const double exportBpm = getGenerationBpm(120.0);
         const int microsecondsPerQuarterNote = juce::jmax(1, (int)std::round(60000000.0 / exportBpm));
         juce::MidiMessageSequence tempoSeq;
         tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(microsecondsPerQuarterNote), 0.0);

@@ -15,6 +15,10 @@
       - G18A-04: Visible ScrollBars, V-/V+/-/Fit/+/Follow Controls, Follow Pause,
                  Content-End Fit, Windows Wheel/Ruler Pan, and Embedded Hide Gate
       - G18A-05: Ruler Bar-Label Zero-Overlap Geometry & Grid Pill Exclusion Gate
+      - G18.2-01: Startup 90 BPM Single-Clock Lock (Zero 120 vs 90 Speed Mismatch)
+      - G18.2-02: Varispeed BPM Change Zero-Drift Lock
+      - G18.2-03: Unified 1-Based Bar Numbering Across Arrange, Piano Roll & Transport
+      - G18.2-04: Pure MIDI-Only BPM Change & GENERATION.bpm Export Sync
 
   ==============================================================================
 */
@@ -27,9 +31,12 @@
 
 #include "Application/AppState.h"
 #include "Audio/AudioEngine.h"
+#include "Audio/MidiPlayer.h"
 #include "Audio/MpcPadSampler.h"
 #include "Audio/MpcSampleChopper.h"
 #include "Project/ProjectState.h"
+#include "UI/TrackList/ArrangementView.h"
+#include "UI/TransportComponent.h"
 #include "UI/Visualization/PianoRollComponent.h"
 #include "UI/VisualizationPanel.h"
 
@@ -716,6 +723,296 @@ void testG18A05RulerBarLabelNonOverlapGeometry()
     pr.paint(g);
 }
 
+//==============================================================================
+// Helper: Sample-accurate MidiPlayer note-on timestamp capture
+//==============================================================================
+class NoteOnTimestampCaptureListener final : public mmg::MidiPlayerListener
+{
+public:
+    double currentBlockStartSeconds = 0.0;
+    double sampleRate = 44100.0;
+    int targetNote = 60;
+    bool captured = false;
+    double capturedTimeSeconds = -1.0;
+
+    void midiNoteOn(int /*channel*/, int note, float /*velocity*/) override
+    {
+        if (!captured && note == targetNote)
+        {
+            captured = true;
+            capturedTimeSeconds = currentBlockStartSeconds;
+        }
+    }
+
+    void midiNoteOnAtOffset(int /*channel*/, int note, float /*velocity*/, int sampleOffset) override
+    {
+        if (!captured && note == targetNote)
+        {
+            captured = true;
+            capturedTimeSeconds = currentBlockStartSeconds
+                + (static_cast<double>(sampleOffset) / juce::jmax(1.0, sampleRate));
+        }
+    }
+
+    void midiNoteOff(int /*channel*/, int /*note*/) override {}
+    void midiProgramChange(int /*channel*/, int /*program*/, int /*bank*/) override {}
+};
+
+//==============================================================================
+// G18.2-01: Startup 90 BPM Single-Clock Lock (Zero 120 vs 90 Speed Mismatch)
+//==============================================================================
+void testG18201Startup90BpmSingleClockLock()
+{
+    std::cout << "[TEST] G18.2-01 Startup 90 BPM Single-Clock Lock..." << std::endl;
+
+    AppState appState;
+    auto& ps = appState.getProjectState();
+    ps.newProject();
+    ps.getMixerNode().removeAllChildren(nullptr);
+    ps.addMidiTrack("Keys", "default_sine", false);
+    ps.setGenerationBpm(90.0, false);
+    EXPECT(std::abs(ps.getGenerationBpm() - 90.0) < 1.0e-6);
+
+    // Add a note at Beat 4 (Bar 2.1 -> 2.6667 s at 90 BPM, NOT 2.000 s at 120 BPM)
+    ps.addNote(60, 4.0, 1.0, 100, 0);
+
+    const double sr = 44100.0;
+    const int blockSize = 256;
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(blockSize, sr);
+    engine.setNativeBpm(90.0);
+    while (engine.getNumTracks() < 1)
+        engine.addTrack("Keys");
+
+    PianoRollComponent pr(engine);
+    pr.setProjectState(&ps);
+    pr.setBPM(90);
+
+    UI::ArrangementView arrange(engine);
+    arrange.setProjectState(&ps);
+    arrange.setBPM(90);
+
+    EXPECT(std::abs(engine.getNativeBpm() - 90.0) < 1.0e-6);
+    EXPECT(pr.getCurrentBPM() == 90);
+    EXPECT(arrange.getCurrentBPM() == 90);
+
+    const juce::MidiFile exported = ps.exportCompedMidiFile();
+    engine.loadMidiData(exported, false);
+    EXPECT(std::abs(engine.getMidiPlayer().getBPM() - 90.0) <= 0.1);
+
+    // Verify note does NOT trigger at 120 BPM position (2.000 s), and DOES trigger at 90 BPM (2.6667 s)
+    EXPECT(engine.getMidiPlayer().getActiveNoteChannelMask(0.0, 2.650) == 0u);
+    EXPECT(engine.getMidiPlayer().getActiveNoteChannelMask(2.655, 2.680) != 0u);
+
+    // Measure exact sample-accurate trigger timestamp in MidiPlayer
+    mmg::MidiPlayer directPlayer;
+    directPlayer.prepareToPlay(sr, blockSize);
+    directPlayer.setRenderInternalSynth(false);
+
+    NoteOnTimestampCaptureListener capture;
+    capture.sampleRate = sr;
+    capture.targetNote = 60;
+    directPlayer.setMidiListener(&capture);
+    directPlayer.setMidiData(exported);
+    EXPECT(std::abs(directPlayer.getBPM() - 90.0) <= 0.1);
+
+    directPlayer.setPlaying(true);
+    juce::AudioBuffer<float> block(2, blockSize);
+    const double expectedBeat4Sec = 4.0 * (60.0 / 90.0); // 2.6666667 s
+    const int totalBlocks = static_cast<int>(std::ceil((3.2 * sr) / static_cast<double>(blockSize)));
+    for (int b = 0; b < totalBlocks && !capture.captured; ++b)
+    {
+        capture.currentBlockStartSeconds = directPlayer.getPosition();
+        block.clear();
+        directPlayer.renderNextBlock(block, blockSize);
+    }
+    directPlayer.setPlaying(false);
+    directPlayer.setMidiListener(nullptr);
+
+    EXPECT(capture.captured);
+    EXPECT(std::abs(capture.capturedTimeSeconds - expectedBeat4Sec) <= 0.005);
+    EXPECT(pr.formatBarBeatForTest(2.6667) == "2.1.000");
+    EXPECT(pr.formatBarBeatForTest(expectedBeat4Sec) == "2.1.000");
+    EXPECT(arrange.formatBarBeat(2.6667) == "2.1.000");
+}
+
+//==============================================================================
+// G18.2-02: Varispeed BPM Change Zero-Drift Lock
+//==============================================================================
+void testG18202VarispeedBpmZeroDriftLock(const juce::File& tempRoot)
+{
+    std::cout << "[TEST] G18.2-02 Varispeed BPM Change Zero-Drift Lock..." << std::endl;
+
+    AppState appState;
+    appState.getProjectState().newProject();
+    appState.setBPM(96);
+
+    const double sr = 44100.0;
+    const auto wavFile = tempRoot.getChildFile("g182_02_varispeed_master.wav");
+    EXPECT(writeSilentWavFile(wavFile, sr, 10.0));
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+    EXPECT(engine.loadAudioFile(wavFile));
+    engine.setNativeBpm(96.0);
+
+    PianoRollComponent pr(engine);
+    pr.setBPM(96);
+
+    UI::ArrangementView arrange(engine);
+    arrange.setBPM(96);
+
+    TransportComponent transport(appState, engine);
+
+    // Beat 8 = Bar 3.1 = 5.000 s at nativeAudioBpm = 96.0
+    const double nativeBar3Sec = 8.0 * (60.0 / 96.0); // exact 5.000 s
+    EXPECT(std::abs(nativeBar3Sec - 5.0) < 1.0e-9);
+
+    // 1. Varispeed UP to 120 BPM while keeping UI rulers locked at native 96 BPM
+    appState.setBPM(120);
+    engine.setPlaybackBpm(120.0);
+    engine.setPlaybackPosition(5.000, false);
+    pumpJuceMessageQueue(20);
+    transport.refreshTimeDisplay();
+
+    EXPECT(std::abs(engine.getNativeBpm() - 96.0) < 1.0e-6);
+    EXPECT(std::abs(engine.getPlaybackRateRatio() - (120.0 / 96.0)) < 1.0e-4);
+    EXPECT(std::abs(engine.getPlaybackPosition() - 5.000) < 0.001);
+    EXPECT(transport.getBarBeatTextForTest() == "3:1");
+    EXPECT(pr.formatBarBeatForTest(5.000) == "3.1.000");
+    EXPECT(arrange.formatBarBeat(5.000) == "3.1.000");
+
+    // 2. Varispeed DOWN to 72 BPM while keeping UI rulers locked at native 96 BPM
+    appState.setBPM(72);
+    engine.setPlaybackBpm(72.0);
+    engine.setPlaybackPosition(5.000, false);
+    pumpJuceMessageQueue(20);
+    transport.refreshTimeDisplay();
+
+    EXPECT(std::abs(engine.getNativeBpm() - 96.0) < 1.0e-6);
+    EXPECT(std::abs(engine.getPlaybackRateRatio() - (72.0 / 96.0)) < 1.0e-4);
+    EXPECT(std::abs(engine.getPlaybackPosition() - 5.000) < 0.001);
+    EXPECT(transport.getBarBeatTextForTest() == "3:1");
+    EXPECT(pr.formatBarBeatForTest(5.000) == "3.1.000");
+    EXPECT(arrange.formatBarBeat(5.000) == "3.1.000");
+
+    // Verify < 1 ms agreement on bar boundary at 5.000 s (and 5.0005 s stays on 3.1.000 / 3:1)
+    engine.setPlaybackPosition(5.0005, false);
+    transport.refreshTimeDisplay();
+    EXPECT(transport.getBarBeatTextForTest() == "3:1");
+    EXPECT(pr.formatBarBeatForTest(5.0005) == "3.1.000");
+    EXPECT(arrange.formatBarBeat(5.0005) == "3.1.000");
+}
+
+//==============================================================================
+// G18.2-03: Unified 1-Based Bar Numbering Across Arrange, Piano Roll & Transport
+//==============================================================================
+void testG18203UnifiedOneBasedBarNumbering()
+{
+    std::cout << "[TEST] G18.2-03 Unified 1-Based Bar Numbering Across Arrange, Piano Roll & Transport..." << std::endl;
+
+    AppState appState;
+    appState.getProjectState().newProject();
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, 44100.0);
+
+    PianoRollComponent pr(engine);
+    UI::ArrangementView arrange(engine);
+    TransportComponent transport(appState, engine);
+
+    const int testBpms[] = { 90, 120 };
+    for (int bpm : testBpms)
+    {
+        appState.setBPM(bpm);
+        engine.setNativeBpm(static_cast<double>(bpm));
+        pr.setBPM(bpm);
+        arrange.setBPM(bpm);
+
+        const double secPerBeat = 60.0 / static_cast<double>(bpm);
+
+        // Beat 0 -> Bar 1.1 (1.1.000 / 1:1)
+        const double tBeat0 = 0.0;
+        engine.setPlaybackPosition(tBeat0, false);
+        transport.refreshTimeDisplay();
+        EXPECT(pr.formatBarBeatForTest(tBeat0) == "1.1.000");
+        EXPECT(transport.getBarBeatTextForTest() == "1:1");
+        EXPECT(arrange.formatBarBeat(tBeat0) == "1.1.000");
+
+        // Beat 4 -> Bar 2.1 (2.1.000 / 2:1)
+        const double tBeat4 = 4.0 * secPerBeat;
+        engine.setPlaybackPosition(tBeat4, false);
+        transport.refreshTimeDisplay();
+        EXPECT(pr.formatBarBeatForTest(tBeat4) == "2.1.000");
+        EXPECT(transport.getBarBeatTextForTest() == "2:1");
+        EXPECT(arrange.formatBarBeat(tBeat4) == "2.1.000");
+
+        // Beat 16 -> Bar 5.1 (5.1.000 / 5:1)
+        const double tBeat16 = 16.0 * secPerBeat;
+        engine.setPlaybackPosition(tBeat16, false);
+        transport.refreshTimeDisplay();
+        EXPECT(pr.formatBarBeatForTest(tBeat16) == "5.1.000");
+        EXPECT(transport.getBarBeatTextForTest() == "5:1");
+        EXPECT(arrange.formatBarBeat(tBeat16) == "5.1.000");
+    }
+}
+
+//==============================================================================
+// G18.2-04: Pure MIDI-Only BPM Change & GENERATION.bpm Export Sync
+//==============================================================================
+void testG18204PureMidiBpmChangeAndGenerationExportSync()
+{
+    std::cout << "[TEST] G18.2-04 Pure MIDI-Only BPM Change & GENERATION.bpm Export Sync..." << std::endl;
+
+    AppState appState;
+    auto& ps = appState.getProjectState();
+    ps.newProject();
+    ps.getMixerNode().removeAllChildren(nullptr);
+    ps.addMidiTrack("Lead", "default_sine", false);
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, 44100.0);
+    while (engine.getNumTracks() < 1)
+        engine.addTrack("Lead");
+
+    // 1. PianoRollComponent::setBPM(140) MUST update getCurrentBPM() even when notes is empty
+    PianoRollComponent pr(engine);
+    pr.setProjectState(&ps);
+    pr.clearNotes();
+    pr.setBPM(140);
+    EXPECT(pr.getCurrentBPM() == 140);
+
+    // 2. ProjectState::setGenerationBpm(140.0, false) persists to GENERATION.bpm & exports 140 BPM MIDI
+    ps.setGenerationBpm(140.0, false);
+    EXPECT(std::abs(ps.getGenerationBpm() - 140.0) < 1.0e-6);
+
+    ps.addNote(64, 4.0, 1.0, 100, 0);
+    const juce::MidiFile exported140 = ps.exportCompedMidiFile();
+
+    mmg::MidiPlayer directPlayer;
+    directPlayer.prepareToPlay(44100.0, 256);
+    directPlayer.setMidiData(exported140);
+    EXPECT(std::abs(directPlayer.getBPM() - 140.0) <= 0.1);
+
+    // Also verify AudioEngine::updateMidiDataPreservingTransport picks up 140 BPM and Beat 4 at 1.7143 s
+    engine.setNativeBpm(140.0);
+    engine.updateMidiDataPreservingTransport(exported140);
+    EXPECT(std::abs(engine.getMidiPlayer().getBPM() - 140.0) <= 0.1);
+
+    const double beat4At140Sec = 4.0 * (60.0 / 140.0); // 1.7142857 s
+    EXPECT(engine.getMidiPlayer().getActiveNoteChannelMask(0.0, beat4At140Sec - 0.015) == 0u);
+    EXPECT(engine.getMidiPlayer().getActiveNoteChannelMask(beat4At140Sec - 0.010, beat4At140Sec + 0.015) != 0u);
+    EXPECT(pr.formatBarBeatForTest(beat4At140Sec) == "2.1.000");
+
+    // Verify empty-note setBPM transitions again cleanly
+    pr.clearNotes();
+    pr.setBPM(88);
+    EXPECT(pr.getCurrentBPM() == 88);
+    pr.setBPM(140);
+    EXPECT(pr.getCurrentBPM() == 140);
+}
+
 } // namespace
 
 int main()
@@ -731,6 +1028,10 @@ int main()
     testG18A03MpcPadLabelsAndTwoLineRows();
     testG18A04ScrollBarsControlsAndWindowsWheelPan();
     testG18A05RulerBarLabelNonOverlapGeometry();
+    testG18201Startup90BpmSingleClockLock();
+    testG18202VarispeedBpmZeroDriftLock(tempRoot);
+    testG18203UnifiedOneBasedBarNumbering();
+    testG18204PureMidiBpmChangeAndGenerationExportSync();
 
     tempRoot.deleteRecursively();
 
