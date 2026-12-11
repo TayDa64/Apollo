@@ -1,117 +1,359 @@
 #include "ChannelStrip.h"
 #include "../Theme/ColourScheme.h"
+#include <cmath>
 
 namespace UI
 {
-    ChannelStrip::ChannelStrip(const juce::String& trackName)
+    namespace
     {
-        // Name
+        const juce::Colour kAudioTrackBlue(0xFF2196F3);
+        const juce::Colour kRevSendTeal(0xFF00D4AA);
+        const juce::Colour kDlySendAmber(0xFFFFB74D);
+
+        void setupCompactCaption(juce::Label& label, const juce::String& text, juce::Colour colour)
+        {
+            label.setText(text, juce::dontSendNotification);
+            label.setJustificationType(juce::Justification::centred);
+            label.setColour(juce::Label::textColourId, colour);
+            label.setFont(juce::Font(juce::FontOptions(9.0f, juce::Font::bold)));
+            label.setInterceptsMouseClicks(false, false);
+        }
+    }
+
+    ChannelStrip::ChannelStrip(const juce::String& trackName, StripRole role)
+        : stripRole(role),
+          accentColour(role == StripRole::AuxReturn ? kRevSendTeal : AppColours::primary)
+    {
+        // Track / Return name
         nameLabel.setText(trackName, juce::dontSendNotification);
         nameLabel.setJustificationType(juce::Justification::centred);
         nameLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
-        nameLabel.setFont(12.0f);
+        nameLabel.setFont(juce::Font(juce::FontOptions(11.0f, juce::Font::bold)));
+        nameLabel.setMinimumHorizontalScale(0.75f);
         addAndMakeVisible(nameLabel);
 
-        // Subtle MIDI instrument label (hidden on Audio Tracks)
+        // Subtle MIDI / Sample Pad instrument label (hidden on Audio Tracks and Aux Returns)
         instrumentLabel.setJustificationType(juce::Justification::centred);
         instrumentLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-        instrumentLabel.setFont(9.5f);
+        instrumentLabel.setFont(juce::Font(juce::FontOptions(9.0f)));
+        instrumentLabel.setMinimumHorizontalScale(0.75f);
         addChildComponent(instrumentLabel);
 
-        // Volume
+        // Live dB value label
+        dbLabel.setJustificationType(juce::Justification::centred);
+        dbLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+        dbLabel.setFont(juce::Font(juce::FontOptions(10.0f)));
+        addAndMakeVisible(dbLabel);
+
+        // Compact rotary captions
+        setupCompactCaption(panLabel, "PAN", AppColours::textSecondary);
+        setupCompactCaption(widthLabel, "WID", AppColours::textSecondary);
+        setupCompactCaption(sendALabel, "REV", kRevSendTeal.withAlpha(0.90f));
+        setupCompactCaption(sendBLabel, "DLY", kDlySendAmber.withAlpha(0.90f));
+        addChildComponent(panLabel);
+        addChildComponent(widthLabel);
+        addChildComponent(sendALabel);
+        addChildComponent(sendBLabel);
+
+        // Logarithmic dB Volume fader (normalized 0.0..1.0 mapped via MixerFaderLaw; 0.75 = 0.0 dB unity)
+        const float initialLinear = (stripRole == StripRole::AuxReturn) ? 1.0f : 0.8f;
         volumeSlider.setSliderStyle(juce::Slider::LinearVertical);
         volumeSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-        volumeSlider.setRange(0.0, 1.0, 0.01); // Linear gain for now
-        volumeSlider.setValue(0.8, juce::dontSendNotification);
-        volumeSlider.setDoubleClickReturnValue(true, 0.8);
-        volumeSlider.setColour(juce::Slider::thumbColourId, AppColours::primary);
-        volumeSlider.setColour(juce::Slider::trackColourId, AppColours::primary.withAlpha(0.85f));
+        volumeSlider.setRange(0.0, 1.0, 0.0);
+        volumeSlider.setValue((double)MixerFaderLaw::linearToNormalized(initialLinear), juce::dontSendNotification);
+        volumeSlider.setDoubleClickReturnValue(true, (double)MixerFaderLaw::kUnityNormalized);
+        volumeSlider.setScrollWheelEnabled(false);
+        volumeSlider.setColour(juce::Slider::thumbColourId, accentColour);
+        volumeSlider.setColour(juce::Slider::trackColourId, accentColour.withAlpha(0.85f));
         volumeSlider.setColour(juce::Slider::backgroundColourId, AppColours::surfaceAlt);
-        volumeSlider.setTooltip("Channel Volume");
+        volumeSlider.onValueChange = [this]()
+        {
+            const float linearGain = getVolumeLinear();
+            updateDbReadout(linearGain);
+            if (!suppressValueCallbacks)
+            {
+                if (onVolumeLinearChanged)
+                    onVolumeLinearChanged(linearGain);
+                listeners.call(&Listener::channelStripVolumeChanged, this, linearGain);
+            }
+        };
         addAndMakeVisible(volumeSlider);
+        updateDbReadout(initialLinear);
 
-        // Pan
+        // Pan rotary
         panSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
         panSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-        panSlider.setRange(-1.0, 1.0);
-        panSlider.setValue(0.0);
+        panSlider.setRange(-1.0, 1.0, 0.0);
+        panSlider.setValue(0.0, juce::dontSendNotification);
+        panSlider.setDoubleClickReturnValue(true, 0.0);
+        panSlider.setScrollWheelEnabled(false);
         panSlider.setColour(juce::Slider::rotarySliderFillColourId, AppColours::accent);
         panSlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
-        addAndMakeVisible(panSlider);
+        panSlider.setTooltip("Stereo Pan L/R (double-click to center)");
+        addChildComponent(panSlider);
 
-        // Width (stereo width control)
+        // Width rotary (MIDI / Sample tracks)
         widthSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
         widthSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-        widthSlider.setRange(0.0, 2.0);  // 0=mono, 1=normal, 2=extra wide
-        widthSlider.setValue(1.0);       // Default: no change
+        widthSlider.setRange(0.0, 2.0, 0.0);
+        widthSlider.setValue(1.0, juce::dontSendNotification);
+        widthSlider.setDoubleClickReturnValue(true, 1.0);
+        widthSlider.setScrollWheelEnabled(false);
         widthSlider.setColour(juce::Slider::rotarySliderFillColourId, AppColours::primary);
         widthSlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
         widthSlider.setTooltip("Stereo Width: 0% (mono) to 200% (extra wide)");
-        addAndMakeVisible(widthSlider);
+        addChildComponent(widthSlider);
+
+        // Aux Send A (Reverb) rotary: 0.0 .. 1.0
+        sendASlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+        sendASlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+        sendASlider.setRange(0.0, 1.0, 0.0);
+        sendASlider.setValue(0.0, juce::dontSendNotification);
+        sendASlider.setDoubleClickReturnValue(true, 0.0);
+        sendASlider.setScrollWheelEnabled(false);
+        sendASlider.setColour(juce::Slider::rotarySliderFillColourId, kRevSendTeal);
+        sendASlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
+        sendASlider.onValueChange = [this]()
+        {
+            const float level = (float)sendASlider.getValue();
+            updateSendTooltip(0, level);
+            if (!suppressValueCallbacks)
+            {
+                if (onSendChanged)
+                    onSendChanged(0, level);
+                listeners.call(&Listener::channelStripSendChanged, this, 0, level);
+            }
+        };
+        updateSendTooltip(0, 0.0f);
+        addChildComponent(sendASlider);
+
+        // Aux Send B (Delay) rotary: 0.0 .. 1.0
+        sendBSlider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
+        sendBSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+        sendBSlider.setRange(0.0, 1.0, 0.0);
+        sendBSlider.setValue(0.0, juce::dontSendNotification);
+        sendBSlider.setDoubleClickReturnValue(true, 0.0);
+        sendBSlider.setScrollWheelEnabled(false);
+        sendBSlider.setColour(juce::Slider::rotarySliderFillColourId, kDlySendAmber);
+        sendBSlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
+        sendBSlider.onValueChange = [this]()
+        {
+            const float level = (float)sendBSlider.getValue();
+            updateSendTooltip(1, level);
+            if (!suppressValueCallbacks)
+            {
+                if (onSendChanged)
+                    onSendChanged(1, level);
+                listeners.call(&Listener::channelStripSendChanged, this, 1, level);
+            }
+        };
+        updateSendTooltip(1, 0.0f);
+        addChildComponent(sendBSlider);
 
         // Live FX insert quick button (shown on Audio Tracks)
         fxButton.setColour(juce::TextButton::buttonColourId, juce::Colour(0xFF7B1FA2).withAlpha(0.35f));
         fxButton.setColour(juce::TextButton::textColourOffId, juce::Colour(0xFFE1BEE7));
         fxButton.setTooltip("Open Live Vocal FX Insert Chain for this Audio Track");
-        fxButton.onClick = [this]() {
+        fxButton.onClick = [this]()
+        {
             if (onFxClicked)
                 onFxClicked();
         };
         fxButton.setVisible(false);
         addChildComponent(fxButton);
 
-        // Mute/Solo
+        // Mute / Solo buttons
         muteButton.setButtonText("M");
         muteButton.setColour(juce::TextButton::buttonColourId, AppColours::surface.brighter(0.05f));
         muteButton.setColour(juce::TextButton::buttonOnColourId, AppColours::error);
         muteButton.setColour(juce::TextButton::textColourOnId, AppColours::textPrimary);
-        
+        muteButton.setTooltip(stripRole == StripRole::AuxReturn ? "Mute Aux Return" : "Mute Track");
+
         soloButton.setButtonText("S");
         soloButton.setColour(juce::TextButton::buttonColourId, AppColours::surface.brighter(0.05f));
         soloButton.setColour(juce::TextButton::buttonOnColourId, AppColours::warning);
         soloButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+        soloButton.setTooltip("Solo Track");
 
         addAndMakeVisible(muteButton);
-        addAndMakeVisible(soloButton);
+        addChildComponent(soloButton);
 
-        // Meter
+        // Stereo Level Meter
         addAndMakeVisible(levelMeter);
+
+        configureControlsForRole();
     }
 
-    ChannelStrip::~ChannelStrip()
+    ChannelStrip::~ChannelStrip() = default;
+
+    void ChannelStrip::configureControlsForRole()
     {
+        const bool isAux = (stripRole == StripRole::AuxReturn);
+
+        panSlider.setVisible(!isAux);
+        panLabel.setVisible(!isAux);
+        sendASlider.setVisible(!isAux);
+        sendBSlider.setVisible(!isAux);
+        sendALabel.setVisible(!isAux);
+        sendBLabel.setVisible(!isAux);
+        soloButton.setVisible(!isAux);
+
+        widthSlider.setVisible(!isAux && !audioTrack);
+        widthLabel.setVisible(!isAux && !audioTrack);
+        fxButton.setVisible(!isAux && audioTrack);
+    }
+
+    void ChannelStrip::updateDbReadout(float linearGain)
+    {
+        const auto label = MixerFaderLaw::formatDbLabel(linearGain);
+        dbLabel.setText(label, juce::dontSendNotification);
+        const bool isBoost = linearGain > 1.005f;
+        dbLabel.setColour(juce::Label::textColourId, isBoost ? AppColours::mpcAmber : AppColours::textSecondary);
+        volumeSlider.setTooltip(
+            (stripRole == StripRole::AuxReturn ? "Aux Return Level: " : "Channel Volume: ")
+            + label + " (double-click for 0.0 dB)");
+    }
+
+    void ChannelStrip::updateSendTooltip(int busIndex, float level)
+    {
+        const int pct = juce::jlimit(0, 100, static_cast<int>(std::round(level * 100.0f)));
+        if (busIndex == 0)
+            sendASlider.setTooltip("Aux Send A (Reverb): " + juce::String(pct) + "% (double-click to reset)");
+        else if (busIndex == 1)
+            sendBSlider.setTooltip("Aux Send B (Delay): " + juce::String(pct) + "% (double-click to reset)");
+    }
+
+    void ChannelStrip::setVolumeLinear(float linearGain, juce::NotificationType notification)
+    {
+        const float clamped = juce::jlimit(0.0f, MixerFaderLaw::kMaxLinearGain,
+                                           std::isfinite(linearGain) ? linearGain : 0.0f);
+        const float norm = MixerFaderLaw::linearToNormalized(clamped);
+
+        const bool prevSuppress = suppressValueCallbacks;
+        suppressValueCallbacks = true;
+        volumeSlider.setValue((double)norm, juce::dontSendNotification);
+        suppressValueCallbacks = prevSuppress;
+
+        updateDbReadout(clamped);
+
+        if (notification != juce::dontSendNotification)
+        {
+            if (onVolumeLinearChanged)
+                onVolumeLinearChanged(clamped);
+            listeners.call(&Listener::channelStripVolumeChanged, this, clamped);
+        }
+    }
+
+    float ChannelStrip::getVolumeLinear() const noexcept
+    {
+        return MixerFaderLaw::normalizedToLinear((float)volumeSlider.getValue());
+    }
+
+    void ChannelStrip::setSendLevel(int busIndex, float level, juce::NotificationType notification)
+    {
+        const float clamped = juce::jlimit(0.0f, 1.0f, std::isfinite(level) ? level : 0.0f);
+        const bool prevSuppress = suppressValueCallbacks;
+        suppressValueCallbacks = true;
+        if (busIndex == 0)
+            sendASlider.setValue((double)clamped, juce::dontSendNotification);
+        else if (busIndex == 1)
+            sendBSlider.setValue((double)clamped, juce::dontSendNotification);
+        suppressValueCallbacks = prevSuppress;
+
+        updateSendTooltip(busIndex, clamped);
+
+        if (notification != juce::dontSendNotification && (busIndex == 0 || busIndex == 1))
+        {
+            if (onSendChanged)
+                onSendChanged(busIndex, clamped);
+            listeners.call(&Listener::channelStripSendChanged, this, busIndex, clamped);
+        }
+    }
+
+    float ChannelStrip::getSendLevel(int busIndex) const noexcept
+    {
+        if (busIndex == 0)
+            return (float)sendASlider.getValue();
+        if (busIndex == 1)
+            return (float)sendBSlider.getValue();
+        return 0.0f;
+    }
+
+    void ChannelStrip::setFaderLinearGainForTest(float linearGain)
+    {
+        setVolumeLinear(linearGain, juce::sendNotificationSync);
+    }
+
+    void ChannelStrip::setSendLevelForTest(int busIndex, float level)
+    {
+        setSendLevel(busIndex, level, juce::sendNotificationSync);
     }
 
     void ChannelStrip::paint(juce::Graphics& g)
     {
         auto bounds = getLocalBounds();
-        
-        // Background
-        g.fillAll(AppColours::surface.darker(0.2f));
 
-        // Audio Track blue top accent & AUD badge
-        if (audioTrack)
+        // Strip surface background
+        g.fillAll(stripRole == StripRole::AuxReturn
+                      ? AppColours::surface.darker(0.12f)
+                      : AppColours::surface.darker(0.22f));
+
+        // Top accent bar and badge for Audio Track or Aux Return
+        if (stripRole == StripRole::AuxReturn)
         {
-            const juce::Colour audBlue(0xFF2196F3);
-            g.setColour(audBlue.withAlpha(0.10f));
-            g.fillRect(bounds.withHeight(28));
-            g.setColour(audBlue);
+            g.setColour(accentColour.withAlpha(0.12f));
+            g.fillRect(bounds.withHeight(24));
+            g.setColour(accentColour);
             g.fillRect(bounds.withHeight(3));
 
-            if (!audioBadgeBounds.isEmpty())
+            if (!topBadgeBounds.isEmpty())
             {
-                g.setColour(audBlue);
-                g.fillRoundedRectangle(audioBadgeBounds.toFloat(), 4.0f);
-                g.setColour(juce::Colours::white);
-                g.setFont(juce::Font(10.0f, juce::Font::bold));
-                g.drawText("AUD", audioBadgeBounds, juce::Justification::centred);
+                g.setColour(accentColour.withAlpha(0.26f));
+                g.fillRoundedRectangle(topBadgeBounds.toFloat(), 3.0f);
+                g.setColour(accentColour);
+                g.drawRoundedRectangle(topBadgeBounds.toFloat().reduced(0.5f), 3.0f, 1.0f);
+                g.setColour(AppColours::textPrimary);
+                g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+                g.drawText("AUX", topBadgeBounds, juce::Justification::centred);
             }
         }
-        
-        // Selection highlight
-        if (selected)
+        else if (audioTrack)
         {
-            g.setColour(AppColours::accent.withAlpha(0.12f));
+            g.setColour(kAudioTrackBlue.withAlpha(0.10f));
+            g.fillRect(bounds.withHeight(24));
+            g.setColour(kAudioTrackBlue);
+            g.fillRect(bounds.withHeight(3));
+
+            if (!topBadgeBounds.isEmpty())
+            {
+                g.setColour(kAudioTrackBlue);
+                g.fillRoundedRectangle(topBadgeBounds.toFloat(), 3.0f);
+                g.setColour(juce::Colours::white);
+                g.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
+                g.drawText("AUD", topBadgeBounds, juce::Justification::centred);
+            }
+        }
+
+        // Etched logarithmic dB scale ticks alongside fader
+        if (!faderTickBounds.isEmpty() && volumeSlider.getHeight() > 20)
+        {
+            static constexpr float kTicksDb[] = { 12.0f, 6.0f, 0.0f, -6.0f, -12.0f, -24.0f, -48.0f };
+            for (const float db : kTicksDb)
+            {
+                const float norm = MixerFaderLaw::dbToNormalized(db);
+                const float tickY = (float)volumeSlider.getY() + volumeSlider.getPositionOfValue((double)norm);
+                const bool isUnity = (std::abs(db) < 0.01f);
+                g.setColour(isUnity ? accentColour.withAlpha(0.95f) : AppColours::textDisabled.withAlpha(0.65f));
+                const float xLeft = isUnity ? (float)faderTickBounds.getX() : (float)faderTickBounds.getX() + 2.0f;
+                const float xRight = (float)faderTickBounds.getRight();
+                g.drawHorizontalLine(static_cast<int>(std::round(tickY)), xLeft, xRight);
+            }
+        }
+
+        // Selection highlight or strip border
+        if (selected && stripRole == StripRole::Track)
+        {
+            g.setColour(AppColours::accent.withAlpha(0.10f));
             g.fillRect(bounds);
             g.setColour(AppColours::accent);
             g.drawRect(bounds, 2);
@@ -121,99 +363,154 @@ namespace UI
             g.setColour(AppColours::border);
             g.drawRect(bounds, 1);
         }
-        
-        // Separator lines
-        g.setColour(AppColours::border.withAlpha(0.6f));
-        const int sepY = muteButton.getBottom() + 4;
-        if (sepY > 10 && sepY < getHeight() - 30)
-            g.drawHorizontalLine(sepY, 5.0f, (float)getWidth() - 5.0f);
-        // Line above name
-        g.drawHorizontalLine(getHeight() - 25, 5.0f, (float)getWidth() - 5.0f);
+
+        // Subtle horizontal separators
+        g.setColour(AppColours::border.withAlpha(0.55f));
+        const int sepTopY = muteButton.getBottom() + 3;
+        if (sepTopY > 10 && sepTopY < dbLabel.getY() - 10)
+            g.drawHorizontalLine(sepTopY, 4.0f, (float)getWidth() - 4.0f);
+
+        const int sepBotY = dbLabel.getY() - 2;
+        if (sepBotY > sepTopY + 10)
+            g.drawHorizontalLine(sepBotY, 4.0f, (float)getWidth() - 4.0f);
     }
 
     void ChannelStrip::resized()
     {
         auto area = getLocalBounds().reduced(4);
 
-        // Name at bottom
-        nameLabel.setBounds(area.removeFromBottom(20));
-        if (!audioTrack && instrumentLabel.getText().isNotEmpty())
+        // Footer: Name, optional instrument label, live dB readout
+        nameLabel.setBounds(area.removeFromBottom(16));
+        if (stripRole == StripRole::Track && !audioTrack && instrumentLabel.getText().isNotEmpty())
         {
             instrumentLabel.setVisible(true);
-            instrumentLabel.setBounds(area.removeFromBottom(14));
+            instrumentLabel.setBounds(area.removeFromBottom(11));
         }
         else
         {
             instrumentLabel.setVisible(false);
             instrumentLabel.setBounds(0, 0, 0, 0);
         }
-        area.removeFromBottom(4); // Gap
+        dbLabel.setBounds(area.removeFromBottom(13));
+        area.removeFromBottom(3);
 
-        if (audioTrack)
+        if (stripRole == StripRole::AuxReturn)
         {
-            // Distinct blue AUD badge at top of Audio Track strip
-            auto badgeRow = area.removeFromTop(22);
-            audioBadgeBounds = badgeRow.withSizeKeepingCentre(44, 16);
+            // Aux Return top badge + Mute button
+            auto badgeRow = area.removeFromTop(18);
+            topBadgeBounds = badgeRow.withSizeKeepingCentre(40, 14);
             area.removeFromTop(4);
 
-            // Pan knob
-            auto panArea = area.removeFromTop(38);
-            panSlider.setBounds(panArea.withSizeKeepingCentre(34, 34));
-            area.removeFromTop(4);
+            auto muteRow = area.removeFromTop(18);
+            muteButton.setBounds(muteRow.reduced(8, 0));
+            area.removeFromTop(6);
 
-            // Quick Live FX insert button on Audio Track channel strip
-            fxButton.setVisible(true);
-            auto fxArea = area.removeFromTop(20);
-            fxButton.setBounds(fxArea.reduced(8, 0));
-            area.removeFromTop(4);
-
-            // Hide MIDI-only stereo width knob on linear Audio Tracks
-            widthSlider.setVisible(false);
+            panSlider.setBounds(0, 0, 0, 0);
+            panLabel.setBounds(0, 0, 0, 0);
             widthSlider.setBounds(0, 0, 0, 0);
+            widthLabel.setBounds(0, 0, 0, 0);
+            sendASlider.setBounds(0, 0, 0, 0);
+            sendBSlider.setBounds(0, 0, 0, 0);
+            sendALabel.setBounds(0, 0, 0, 0);
+            sendBLabel.setBounds(0, 0, 0, 0);
+            fxButton.setBounds(0, 0, 0, 0);
+            soloButton.setBounds(0, 0, 0, 0);
         }
         else
         {
-            audioBadgeBounds = {};
-            fxButton.setVisible(false);
-            fxButton.setBounds(0, 0, 0, 0);
-            widthSlider.setVisible(true);
+            // Track strip: Pan/Width (or Badge + Pan/FX), Sends (REV + DLY), Mute/Solo
+            if (audioTrack)
+            {
+                auto badgeRow = area.removeFromTop(16);
+                topBadgeBounds = badgeRow.withSizeKeepingCentre(40, 14);
+                area.removeFromTop(2);
 
-            // Pan at top
-            auto panArea = area.removeFromTop(40);
-            panSlider.setBounds(panArea.withSizeKeepingCentre(36, 36));
-            
-            area.removeFromTop(4); // Gap
+                auto panFxRow = area.removeFromTop(30);
+                const int halfW = panFxRow.getWidth() / 2;
+                auto leftCol = panFxRow.removeFromLeft(halfW);
+                panLabel.setBounds(leftCol.removeFromBottom(9));
+                const int knobSize = juce::jmin(22, juce::jmin(leftCol.getWidth(), leftCol.getHeight()));
+                panSlider.setBounds(leftCol.withSizeKeepingCentre(knobSize, knobSize));
 
-            // Width below pan
-            auto widthArea = area.removeFromTop(40);
-            widthSlider.setBounds(widthArea.withSizeKeepingCentre(36, 36));
-            
-            area.removeFromTop(4); // Gap
+                fxButton.setVisible(true);
+                fxButton.setBounds(panFxRow.reduced(2, 4));
+
+                widthSlider.setVisible(false);
+                widthSlider.setBounds(0, 0, 0, 0);
+                widthLabel.setVisible(false);
+                widthLabel.setBounds(0, 0, 0, 0);
+            }
+            else
+            {
+                topBadgeBounds = {};
+                fxButton.setVisible(false);
+                fxButton.setBounds(0, 0, 0, 0);
+                widthSlider.setVisible(true);
+                widthLabel.setVisible(true);
+
+                auto panWidthRow = area.removeFromTop(34);
+                const int halfW = panWidthRow.getWidth() / 2;
+                auto leftCol = panWidthRow.removeFromLeft(halfW);
+                auto rightCol = panWidthRow;
+
+                panLabel.setBounds(leftCol.removeFromBottom(10));
+                widthLabel.setBounds(rightCol.removeFromBottom(10));
+                const int knobSize = juce::jmin(24, juce::jmin(leftCol.getWidth(), leftCol.getHeight()));
+                panSlider.setBounds(leftCol.withSizeKeepingCentre(knobSize, knobSize));
+                widthSlider.setBounds(rightCol.withSizeKeepingCentre(knobSize, knobSize));
+            }
+
+            area.removeFromTop(2);
+
+            // Compact Aux Send A (REV) & Send B (DLY) rotary row
+            auto sendsRow = area.removeFromTop(34);
+            const int halfSendW = sendsRow.getWidth() / 2;
+            auto sendACol = sendsRow.removeFromLeft(halfSendW);
+            auto sendBCol = sendsRow;
+
+            sendALabel.setBounds(sendACol.removeFromBottom(10));
+            sendBLabel.setBounds(sendBCol.removeFromBottom(10));
+            const int sendKnobSize = juce::jmin(24, juce::jmin(sendACol.getWidth(), sendACol.getHeight()));
+            sendASlider.setBounds(sendACol.withSizeKeepingCentre(sendKnobSize, sendKnobSize));
+            sendBSlider.setBounds(sendBCol.withSizeKeepingCentre(sendKnobSize, sendKnobSize));
+
+            area.removeFromTop(2);
+
+            // Mute / Solo row
+            auto buttonArea = area.removeFromTop(18);
+            const int buttonWidth = buttonArea.getWidth() / 2;
+            muteButton.setBounds(buttonArea.removeFromLeft(buttonWidth).reduced(2, 0));
+            soloButton.setBounds(buttonArea.reduced(2, 0));
+            area.removeFromTop(5);
         }
 
-        // Mute/Solo
-        auto buttonArea = area.removeFromTop(20);
-        int buttonWidth = buttonArea.getWidth() / 2;
-        muteButton.setBounds(buttonArea.removeFromLeft(buttonWidth).reduced(2, 0));
-        soloButton.setBounds(buttonArea.reduced(2, 0));
-        
-        area.removeFromTop(8); // Gap
+        // Remaining center section: Ticks + Fader + Stereo LevelMeter
+        const int meterWidth = (stripRole == StripRole::AuxReturn) ? 16 : 18;
+        auto meterArea = area.removeFromRight(meterWidth);
+        levelMeter.setBounds(meterArea.reduced(1, 0));
 
-        // Meter and Fader
-        // Meter on the right, 10px wide
-        auto meterArea = area.removeFromRight(12);
-        levelMeter.setBounds(meterArea.reduced(2, 0));
-        
-        area.removeFromRight(4); // Gap
-        
-        // Fader centered in remaining space
-        // Restrict width to make it look like a fader, not a huge block
-        volumeSlider.setBounds(area.withSizeKeepingCentre(juce::jmin(40, area.getWidth()), area.getHeight()));
+        area.removeFromRight(3);
+
+        // Etched dB ticks strip on left of fader
+        const int tickW = juce::jmin(8, juce::jmax(0, area.getWidth() - 28));
+        if (tickW >= 4)
+        {
+            faderTickBounds = area.removeFromLeft(tickW);
+            area.removeFromLeft(1);
+        }
+        else
+        {
+            faderTickBounds = {};
+        }
+
+        const int faderW = juce::jmin(36, juce::jmax(16, area.getWidth()));
+        volumeSlider.setBounds(area.withSizeKeepingCentre(faderW, juce::jmax(24, area.getHeight())));
     }
 
     void ChannelStrip::mouseDown(const juce::MouseEvent& event)
     {
-        if (onSelectionChange)
+        juce::ignoreUnused(event);
+        if (stripRole == StripRole::Track && onSelectionChange)
             onSelectionChange();
     }
 
@@ -231,22 +528,48 @@ namespace UI
         levelMeter.setLevel(level);
     }
 
+    void ChannelStrip::updateStereoLevels(float rmsL, float rmsR, float peakL, float peakR)
+    {
+        levelMeter.setStereoLevels(rmsL, rmsR, peakL, peakR);
+    }
+
+    void ChannelStrip::updateStereoLevels(const mmg::StereoMeterLevels& levels)
+    {
+        levelMeter.setStereoLevels(levels);
+    }
+
+    void ChannelStrip::stepMeterBallistics(float dtSeconds)
+    {
+        levelMeter.stepBallistics(dtSeconds);
+    }
+
     void ChannelStrip::setName(const juce::String& newName)
     {
         nameLabel.setText(newName, juce::dontSendNotification);
     }
 
+    void ChannelStrip::setAccentColour(juce::Colour colour)
+    {
+        accentColour = colour;
+        volumeSlider.setColour(juce::Slider::thumbColourId, accentColour);
+        volumeSlider.setColour(juce::Slider::trackColourId, accentColour.withAlpha(0.85f));
+        repaint();
+    }
+
     void ChannelStrip::setIsAudioTrack(bool isAudio)
     {
+        if (stripRole == StripRole::AuxReturn)
+            return;
+
         if (audioTrack != isAudio)
         {
             audioTrack = isAudio;
-            volumeSlider.setColour(juce::Slider::thumbColourId,
-                                   audioTrack ? juce::Colour(0xFF2196F3) : AppColours::primary);
-            volumeSlider.setColour(juce::Slider::trackColourId,
-                                   (audioTrack ? juce::Colour(0xFF2196F3) : AppColours::primary).withAlpha(0.85f));
+            accentColour = audioTrack ? kAudioTrackBlue : AppColours::primary;
+            volumeSlider.setColour(juce::Slider::thumbColourId, accentColour);
+            volumeSlider.setColour(juce::Slider::trackColourId, accentColour.withAlpha(0.85f));
             if (audioTrack)
                 instrumentLabel.setText({}, juce::dontSendNotification);
+            configureControlsForRole();
             resized();
             repaint();
         }
@@ -254,7 +577,7 @@ namespace UI
 
     void ChannelStrip::setInstrumentLabel(const juce::String& text)
     {
-        if (audioTrack)
+        if (audioTrack || stripRole == StripRole::AuxReturn)
         {
             instrumentLabel.setText({}, juce::dontSendNotification);
             return;

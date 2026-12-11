@@ -9,16 +9,18 @@ staging so both Hybrid and Procedural-only renders naturally satisfy
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import mido
 import numpy as np
 from scipy import signal as scipy_signal
 
+from .orchestral_stage import get_stage_profile, normalize_stage_role
 from .patch_voice_synth import synthesize_patch_note, synthesize_warm_kebero_hit
 from .utils import SAMPLE_RATE
 
@@ -60,13 +62,16 @@ class TrackRoute:
 
     track_index: int
     track_name: str
-    role: str  # "drums" | "bass" | "chords" | "lead" | "ethio"
+    role: str  # "drums" | "timpani" | "bass" | "chords" | "lead" | "ethio"
     backend: str  # "fluidsynth" | "patch_voice" | "procedural"
     patch_family: Optional[str] = None
     pattern_hint: Optional[str] = None
     programs: Tuple[int, ...] = ()
     is_drums: bool = False
     note_count: int = 0
+    stage_profile: Optional[str] = None
+    stage_role: Optional[str] = None
+    stage_pan: Optional[float] = None
 
 
 @dataclass
@@ -74,6 +79,7 @@ class HybridMixProfile:
     """Genre-calibrated relative bus RMS weights and spectral hygiene cutoffs."""
 
     drums_weight: float = 0.72
+    timpani_weight: float = 0.65
     bass_weight: float = 0.70
     chords_weight: float = 0.58
     lead_weight: float = 0.52
@@ -81,6 +87,8 @@ class HybridMixProfile:
     master_lowpass_hz: float = 9500.0
     drum_highpass_hz: float = 35.0
     drum_lowpass_hz: float = 9000.0
+    timpani_highpass_hz: float = 32.0
+    timpani_lowpass_hz: float = 4800.0
     chords_highpass_hz: float = 130.0
     chords_lowpass_hz: float = 4200.0
     lead_highpass_hz: float = 180.0
@@ -93,6 +101,11 @@ class HybridMixProfile:
     reverb_wet: float = 0.10  # Subtle genre acoustic space on chords/leads/ethio
     reverb_decay_s: float = 0.65
     sidechain_depth: float = 0.0  # Kick-triggered ducking on chords/pads (e.g., house)
+    master_high_shelf_db: float = 0.0  # Dynamic brightness tilt (apollo_mastering)
+    master_warmth_shelf_db: float = 0.0  # Dynamic low-mid warmth (apollo_mastering)
+    stem_headroom_db: Optional[float] = None
+    stereo_width: float = 1.0  # Gentle M/S stereo width on orchestral melodic buses
+    limiter_release_ms: float = 80.0
 
 
 GENRE_HYBRID_PROFILES: Dict[str, HybridMixProfile] = {
@@ -131,22 +144,22 @@ GENRE_HYBRID_PROFILES: Dict[str, HybridMixProfile] = {
         reverb_decay_s=0.40,
     ),
     "ethio_jazz": HybridMixProfile(
-        drums_weight=1.24,
+        drums_weight=1.38,
         bass_weight=0.52,
-        chords_weight=0.72,
-        lead_weight=0.74,
+        chords_weight=0.70,
+        lead_weight=0.72,
         ethio_weight=0.44,
-        master_lowpass_hz=6800.0,
-        drum_highpass_hz=105.0,
-        drum_lowpass_hz=5800.0,
+        master_lowpass_hz=8800.0,
+        drum_highpass_hz=68.0,
+        drum_lowpass_hz=9200.0,
         chords_highpass_hz=160.0,
         chords_lowpass_hz=3200.0,
         lead_highpass_hz=200.0,
         lead_lowpass_hz=3600.0,
         bass_lowpass_hz=380.0,
         bass_sub_boost_db=-6.5,
-        reverb_wet=0.20,
-        reverb_decay_s=1.05,
+        reverb_wet=0.16,
+        reverb_decay_s=0.95,
     ),
     "ethiopian_traditional": HybridMixProfile(
         drums_weight=1.02,
@@ -278,16 +291,53 @@ GENRE_HYBRID_PROFILES: Dict[str, HybridMixProfile] = {
         reverb_wet=0.30,
         reverb_decay_s=1.60,
     ),
+    "classical": HybridMixProfile(
+        drums_weight=0.52,
+        timpani_weight=0.60,
+        bass_weight=0.62,
+        chords_weight=0.80,
+        lead_weight=0.72,
+        master_lowpass_hz=8200.0,
+        drum_highpass_hz=32.0,
+        drum_lowpass_hz=6800.0,
+        timpani_highpass_hz=30.0,
+        timpani_lowpass_hz=4500.0,
+        chords_highpass_hz=65.0,
+        chords_lowpass_hz=4200.0,
+        lead_highpass_hz=150.0,
+        lead_lowpass_hz=4600.0,
+        bass_lowpass_hz=460.0,
+        bass_sub_boost_db=0.0,
+        target_peak=0.82,
+        target_lufs=-16.0,
+        true_peak_ceiling_dbtp=-1.5,
+        reverb_wet=0.24,
+        reverb_decay_s=1.45,
+        limiter_release_ms=120.0,
+    ),
     "cinematic": HybridMixProfile(
-        drums_weight=0.85,
-        bass_weight=0.58,
-        chords_weight=0.76,
-        lead_weight=0.66,
-        master_lowpass_hz=9200.0,
+        drums_weight=0.76,
+        timpani_weight=0.72,
+        bass_weight=0.62,
+        chords_weight=0.78,
+        lead_weight=0.70,
+        master_lowpass_hz=9000.0,
+        drum_highpass_hz=30.0,
+        drum_lowpass_hz=7600.0,
+        timpani_highpass_hz=28.0,
+        timpani_lowpass_hz=4800.0,
+        chords_highpass_hz=65.0,
         chords_lowpass_hz=4400.0,
+        lead_highpass_hz=150.0,
         lead_lowpass_hz=4800.0,
-        reverb_wet=0.25,
-        reverb_decay_s=1.40,
+        bass_lowpass_hz=440.0,
+        bass_sub_boost_db=0.5,
+        target_peak=0.85,
+        target_lufs=-15.0,
+        true_peak_ceiling_dbtp=-1.5,
+        reverb_wet=0.26,
+        reverb_decay_s=1.50,
+        limiter_release_ms=120.0,
     ),
 }
 
@@ -329,6 +379,233 @@ def _apply_low_shelf(audio: np.ndarray, cutoff_hz: float, gain_db: float, sample
     return audio + low * scale
 
 
+def _apply_high_shelf(audio: np.ndarray, cutoff_hz: float, gain_db: float, sample_rate: int) -> np.ndarray:
+    if abs(gain_db) < 0.1 or audio.size < 32:
+        return audio
+    high = _sos_filter(audio, cutoff_hz, sample_rate, btype="high", order=2)
+    scale = (10.0 ** (gain_db / 20.0)) - 1.0
+    return audio + high * scale
+
+
+def _apply_stereo_width(stereo: np.ndarray, width: float) -> np.ndarray:
+    """Apply gentle M/S stereo width scaling (1.0 = neutral)."""
+    if stereo.ndim != 2 or stereo.shape[1] != 2 or abs(width - 1.0) < 1e-3:
+        return stereo
+    w = max(0.0, min(1.6, float(width)))
+    mid = 0.5 * (stereo[:, 0] + stereo[:, 1])
+    side = 0.5 * (stereo[:, 0] - stereo[:, 1]) * w
+    return np.stack([mid + side, mid - side], axis=1)
+
+
+_APOLLO_MASTERING_PREFIX = "apollo_mastering:"
+_ORCHESTRAL_STAGE_PREFIX = "orchestral_stage:"
+
+
+def parse_apollo_mastering_meta(midi: mido.MidiFile) -> Dict[str, Any]:
+    """Parse ``apollo_mastering:<json>`` SMF text meta messages from *midi*.
+
+    Supported keys (matching ``ScorePlanV1.mastering``):
+    - ``target_lufs`` (float, clamped to ``[-30.0, -6.0]``)
+    - ``master_ceiling_db`` (float, clamped to ``[-6.0, 0.0]``)
+    - ``stem_headroom_db`` (float, clamped to ``[-18.0, 0.0]``)
+    - ``brightness_target`` (float, clamped to ``[0.0, 1.0]``)
+    - ``warmth_target`` (float, clamped to ``[0.0, 1.0]``)
+    - ``production_preset`` (str)
+    """
+    parsed: Dict[str, Any] = {}
+    for track in midi.tracks:
+        for msg in track:
+            if not getattr(msg, "is_meta", False) or getattr(msg, "type", "") != "text":
+                continue
+            raw_text = str(getattr(msg, "text", "") or "").strip()
+            if not raw_text.lower().startswith(_APOLLO_MASTERING_PREFIX):
+                continue
+            payload_str = raw_text[len(_APOLLO_MASTERING_PREFIX) :].strip()
+            if not payload_str:
+                continue
+            try:
+                payload = json.loads(payload_str)
+            except Exception as exc:
+                logger.debug("Ignoring malformed apollo_mastering meta JSON: %s", exc)
+                continue
+            if not isinstance(payload, dict):
+                continue
+            for key, lo, hi in (
+                ("target_lufs", -30.0, -6.0),
+                ("master_ceiling_db", -6.0, 0.0),
+                ("stem_headroom_db", -18.0, 0.0),
+                ("brightness_target", 0.0, 1.0),
+                ("warmth_target", 0.0, 1.0),
+            ):
+                val = payload.get(key)
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        fval = float(val)
+                        if np.isfinite(fval):
+                            parsed[key] = max(lo, min(hi, fval))
+                    except (TypeError, ValueError):
+                        pass
+            preset_val = payload.get("production_preset")
+            if isinstance(preset_val, str) and preset_val.strip():
+                parsed["production_preset"] = preset_val.strip()
+    return parsed
+
+
+def parse_orchestral_stage_meta(track: mido.MidiTrack) -> Tuple[Optional[str], Optional[str]]:
+    """Parse ``orchestral_stage:<profile>:<role>`` SMF text meta from a single track."""
+    for msg in track:
+        if not getattr(msg, "is_meta", False) or getattr(msg, "type", "") != "text":
+            continue
+        raw_text = str(getattr(msg, "text", "") or "").strip()
+        if not raw_text.lower().startswith(_ORCHESTRAL_STAGE_PREFIX):
+            continue
+        body = raw_text[len(_ORCHESTRAL_STAGE_PREFIX) :].strip()
+        if not body:
+            continue
+        parts = [p.strip().lower() for p in body.split(":") if p.strip()]
+        if len(parts) >= 2:
+            return parts[0], normalize_stage_role(parts[1])
+        if len(parts) == 1:
+            return parts[0], None
+    return None, None
+
+
+def parse_midi_orchestral_stage_profile(midi: mido.MidiFile) -> Optional[str]:
+    """Return the active orchestral stage profile name across *midi*, if any."""
+    for track in midi.tracks:
+        profile_name, _ = parse_orchestral_stage_meta(track)
+        if profile_name:
+            return get_stage_profile(profile_name).name
+    return None
+
+
+def _extract_initial_cc10_pan(track: mido.MidiTrack) -> Optional[float]:
+    """Return initial MIDI CC10 pan mapped to ``[-1.0, +1.0]`` if explicitly set on *track*."""
+    for msg in track:
+        if getattr(msg, "type", "") == "control_change" and getattr(msg, "control", -1) == 10:
+            val = max(0, min(127, int(getattr(msg, "value", 64))))
+            if val == 64:
+                return 0.0
+            return max(-1.0, min(1.0, (val - 63.5) / 63.5))
+    return None
+
+
+def apply_mastering_and_stage_to_profile(
+    base_profile: HybridMixProfile,
+    *,
+    mastering: Optional[Dict[str, Any]] = None,
+    stage_profile: Optional[str] = None,
+    genre: Optional[str] = None,
+) -> HybridMixProfile:
+    """Layer ``orchestral_stage`` and ``apollo_mastering`` overrides onto *base_profile*."""
+    profile = replace(base_profile)
+
+    # 1. Orchestral stage acoustic hall & symphonic headroom defaults
+    if stage_profile:
+        stage_name = get_stage_profile(stage_profile).name
+        if stage_name == "chamber":
+            profile.reverb_wet = max(0.14, min(0.22, max(profile.reverb_wet, 0.16)))
+            profile.reverb_decay_s = 0.95
+            profile.stereo_width = 0.88
+            profile.limiter_release_ms = max(profile.limiter_release_ms, 120.0)
+            if profile.target_lufs is None or profile.target_lufs > -15.5:
+                profile.target_lufs = -16.0
+            profile.true_peak_ceiling_dbtp = min(profile.true_peak_ceiling_dbtp, -1.5)
+        elif stage_name == "epic":
+            profile.reverb_wet = max(profile.reverb_wet, 0.28)
+            profile.reverb_decay_s = max(profile.reverb_decay_s, 1.65)
+            profile.stereo_width = 1.16
+            profile.limiter_release_ms = max(profile.limiter_release_ms, 110.0)
+            if profile.target_lufs is None or profile.target_lufs > -14.5:
+                profile.target_lufs = -14.8
+            profile.true_peak_ceiling_dbtp = min(profile.true_peak_ceiling_dbtp, -1.2)
+        else:  # "concert"
+            profile.reverb_wet = max(profile.reverb_wet, 0.24)
+            profile.reverb_decay_s = max(profile.reverb_decay_s, 1.45)
+            profile.stereo_width = 1.0
+            profile.limiter_release_ms = max(profile.limiter_release_ms, 120.0)
+            if profile.target_lufs is None or profile.target_lufs > -15.0:
+                profile.target_lufs = -15.5
+            profile.true_peak_ceiling_dbtp = min(profile.true_peak_ceiling_dbtp, -1.5)
+
+    if not mastering:
+        return profile
+
+    # 2. Production preset subtle profile shaping (explicit numeric fields below take precedence)
+    preset_raw = mastering.get("production_preset")
+    if isinstance(preset_raw, str) and preset_raw.strip():
+        preset_key = preset_raw.strip().lower().replace("-", "_").replace(" ", "_")
+        if preset_key in {"polished", "clean", "studio", "modern", "crisp"}:
+            profile.master_lowpass_hz = min(14000.0, profile.master_lowpass_hz * 1.08)
+            profile.master_high_shelf_db += 0.8
+        elif preset_key in {"demo_rough", "rough", "vintage", "warm", "warm_analog", "tape", "lofi"}:
+            profile.master_lowpass_hz = max(4200.0, profile.master_lowpass_hz * 0.84)
+            profile.master_warmth_shelf_db += 1.5
+            profile.master_high_shelf_db -= 1.0
+        elif preset_key in {
+            "orchestral",
+            "symphonic",
+            "classical",
+            "cinematic",
+            "concert_hall",
+            "cinematic_orchestral",
+            "classical_symphonic",
+        }:
+            profile.target_lufs = -15.5
+            profile.true_peak_ceiling_dbtp = -1.5
+            profile.reverb_wet = max(profile.reverb_wet, 0.24)
+            profile.reverb_decay_s = max(profile.reverb_decay_s, 1.40)
+            profile.limiter_release_ms = max(profile.limiter_release_ms, 120.0)
+        elif preset_key in {"loud", "club", "punchy", "aggressive", "mastered_loud"}:
+            cur_t = profile.target_lufs if profile.target_lufs is not None else -13.5
+            profile.target_lufs = max(-10.0, min(-9.5, cur_t + 2.0))
+            profile.true_peak_ceiling_dbtp = -0.8
+        elif preset_key in {"broadcast", "streaming", "balanced"}:
+            profile.target_lufs = -14.0
+            profile.true_peak_ceiling_dbtp = -1.0
+        elif preset_key in {"experimental", "wide"}:
+            profile.stereo_width = max(profile.stereo_width, 1.15)
+            profile.reverb_wet = min(0.35, profile.reverb_wet + 0.06)
+
+    # 3. Explicit numeric mastering overrides (highest precedence)
+    if "target_lufs" in mastering and mastering["target_lufs"] is not None:
+        t_lufs = max(-30.0, min(-6.0, float(mastering["target_lufs"])))
+        profile.target_lufs = t_lufs
+        if t_lufs <= -14.5:
+            profile.limiter_release_ms = max(profile.limiter_release_ms, 110.0)
+
+    if "master_ceiling_db" in mastering and mastering["master_ceiling_db"] is not None:
+        ceil_db = max(-6.0, min(0.0, float(mastering["master_ceiling_db"])))
+        profile.true_peak_ceiling_dbtp = ceil_db
+        profile.target_peak = min(0.99, float(10.0 ** (ceil_db / 20.0)))
+
+    if "stem_headroom_db" in mastering and mastering["stem_headroom_db"] is not None:
+        profile.stem_headroom_db = max(-18.0, min(0.0, float(mastering["stem_headroom_db"])))
+
+    if "brightness_target" in mastering and mastering["brightness_target"] is not None:
+        b_val = max(0.0, min(1.0, float(mastering["brightness_target"])))
+        b_delta = b_val - 0.5
+        profile.master_lowpass_hz = max(
+            2600.0, min(16500.0, profile.master_lowpass_hz * (2.0 ** (b_delta * 1.15)))
+        )
+        profile.chords_lowpass_hz = max(
+            1800.0, min(10000.0, profile.chords_lowpass_hz * (2.0 ** (b_delta * 0.75)))
+        )
+        profile.lead_lowpass_hz = max(
+            2000.0, min(12000.0, profile.lead_lowpass_hz * (2.0 ** (b_delta * 0.75)))
+        )
+        profile.master_high_shelf_db = max(-6.0, min(6.0, profile.master_high_shelf_db + b_delta * 8.0))
+
+    if "warmth_target" in mastering and mastering["warmth_target"] is not None:
+        w_val = max(0.0, min(1.0, float(mastering["warmth_target"])))
+        w_delta = w_val - 0.5
+        profile.master_warmth_shelf_db = max(-5.0, min(5.0, profile.master_warmth_shelf_db + w_delta * 7.0))
+        if w_delta > 0.0:
+            profile.master_lowpass_hz = max(2400.0, profile.master_lowpass_hz * (1.0 - 0.16 * w_delta))
+
+    return profile
+
+
 def compute_musical_end_tick(midi: mido.MidiFile) -> int:
     """Return the last active note tick across all tracks, ignoring padded meta tails."""
     last_note_tick = 0
@@ -365,19 +642,23 @@ def classify_midi_tracks(
         hint = _extract_hint_from_track_name(name)
         progs = tuple(dict.fromkeys(int(m.program) for m in track if m.type == "program_change"))
         is_drums = any(getattr(m, "channel", 0) == 9 for m in notes)
+        stage_profile, stage_role = parse_orchestral_stage_meta(track)
 
-        # Role inference (honor explicit "Pad:" / "Keys:" / "Strings:" chord prefixes and brass_stabs BEFORE lead tokens)
+        # Role inference (honor melodic GM 47 timpani, explicit chord prefixes, and brass_stabs BEFORE lead tokens)
+        is_timpani = (not is_drums) and (47 in progs or "timpani" in name_low)
         is_chord_prefix = name_low.startswith(("pad:", "keys:", "strings:"))
         is_brass_stabs = (
             "brass_stab" in name_low
             or "brass_funk" in name_low
             or (hint is not None and ("brass_stab" in hint or "brass_funk" in hint))
         )
-        if is_drums or "drum" in name_low or "kebero" in name_low or "perc" in name_low:
+        if is_timpani:
+            role = "timpani"
+        elif is_drums or "drum" in name_low or "kebero" in name_low or "perc" in name_low:
             role = "drums"
         elif any(t in name_low for t in ETHIOPIAN_TRACK_TOKENS) or any(p in ETHIOPIAN_PROGRAMS for p in progs):
             role = "ethio"
-        elif "bass" in name_low or "808" in name_low or any(32 <= p <= 39 for p in progs):
+        elif "bass" in name_low or "808" in name_low or any(32 <= p <= 39 for p in progs) or (43 in progs):
             role = "bass"
         elif is_chord_prefix or is_brass_stabs:
             role = "chords"
@@ -403,6 +684,13 @@ def classify_midi_tracks(
         else:
             role = "chords"
 
+        stage_pan: Optional[float] = None
+        if stage_profile:
+            slot_role = stage_role or ("timpani" if role == "timpani" else role)
+            stage_pan = float(get_stage_profile(stage_profile).get_slot(slot_role).pan)
+        else:
+            stage_pan = _extract_initial_cc10_pan(track)
+
         # Backend & patch selection
         has_ethio_prog = any(p in ETHIOPIAN_PROGRAMS for p in progs)
         has_ethio_token = any(t in name_low for t in ETHIOPIAN_TRACK_TOKENS)
@@ -421,6 +709,8 @@ def classify_midi_tracks(
                 patch_family = "krar_warm"
             else:
                 backend = "procedural"
+        elif role == "timpani":
+            backend = "fluidsynth" if fluidsynth_available else "procedural"
         elif role == "drums":
             if has_kebero_notes and not fluidsynth_available:
                 backend = "procedural"
@@ -496,6 +786,9 @@ def classify_midi_tracks(
                 programs=progs,
                 is_drums=is_drums,
                 note_count=len(notes),
+                stage_profile=stage_profile,
+                stage_role=stage_role,
+                stage_pan=stage_pan,
             )
         )
     return routes
@@ -512,11 +805,13 @@ def should_use_hybrid_renderer(
     backends = {r.backend for r in routes}
     if fluidsynth_available and "fluidsynth" in backends:
         # Use hybrid stem mixing whenever FluidSynth is mixed with patch_voice/procedural
-        # OR when we have both drums and melodic tracks to balance cleanly per role.
+        # OR when we have drums/timpani or orchestral stage seating alongside melodic roles.
         if len(backends) > 1:
             return True
         roles = {r.role for r in routes}
-        if "drums" in roles and len(roles) >= 2:
+        if ("drums" in roles or "timpani" in roles) and len(roles) >= 2:
+            return True
+        if any(r.stage_profile for r in routes) and len(roles) >= 2:
             return True
     return False
 
@@ -933,6 +1228,7 @@ def _master_loudness_and_true_peak(
     target_lufs: Optional[float],
     ceiling_dbtp: float,
     fallback_peak: float,
+    limiter_release_ms: float = 80.0,
 ) -> np.ndarray:
     """Apply vectorized AutoGainStaging + 4x oversampled TruePeakLimiter."""
     from .auto_gain_staging import AutoGainStaging, GainStagingParams, LUFSMeter
@@ -944,26 +1240,29 @@ def _master_loudness_and_true_peak(
 
     meter = LUFSMeter(sample_rate)
     cur_lufs = meter.measure_integrated(out)
+    rel_ms = max(40.0, min(250.0, float(limiter_release_ms)))
 
     if target_lufs is not None and np.isfinite(cur_lufs) and cur_lufs > -65.0:
+        target_val = float(target_lufs)
         ags = AutoGainStaging(
             GainStagingParams(
-                target_lufs=float(target_lufs),
+                target_lufs=target_val,
                 target_true_peak=float(ceiling_dbtp),
-                max_gain_db=22.0,
-                min_gain_db=-18.0,
+                max_gain_db=26.0,
+                min_gain_db=-26.0,
                 use_limiter=True,
-                limiter_release_ms=80.0,
+                limiter_release_ms=rel_ms,
             ),
             sample_rate=sample_rate,
         )
         out = np.asarray(ags.process(out), dtype=np.float64)
 
-        # Single bounded makeup trim if transient limiting pulled integrated loudness below target
+        # Bounded trim if transient limiting or wide targets left loudness off by >0.5 LUFS
         post_lufs = meter.measure_integrated(out)
-        if np.isfinite(post_lufs) and post_lufs < float(target_lufs) - 0.8:
-            makeup_db = min(3.5, float(target_lufs) - post_lufs)
-            out = out * (10.0 ** (makeup_db / 20.0))
+        if np.isfinite(post_lufs) and abs(post_lufs - target_val) > 0.5:
+            diff_db = target_val - post_lufs
+            trim_db = max(-10.0, min(5.0, diff_db))
+            out = out * (10.0 ** (trim_db / 20.0))
     else:
         # Sub-400ms or near-silent fallback: gentle peak staging
         peak = float(np.max(np.abs(out)))
@@ -971,11 +1270,40 @@ def _master_loudness_and_true_peak(
             out = out * (fallback_peak / peak)
 
     tpl = TruePeakLimiter(
-        TruePeakLimiterParams(ceiling_dbtp=float(ceiling_dbtp), release_ms=80.0),
+        TruePeakLimiterParams(ceiling_dbtp=float(ceiling_dbtp), release_ms=rel_ms),
         sample_rate=sample_rate,
     )
     out = np.asarray(tpl.process(out), dtype=np.float64)
+
+    # Post-TPL loudness accuracy check (strictly preserving ceiling_dbtp)
+    if target_lufs is not None and np.isfinite(cur_lufs) and cur_lufs > -65.0:
+        final_lufs = meter.measure_integrated(out)
+        target_val = float(target_lufs)
+        if np.isfinite(final_lufs):
+            if final_lufs > target_val + 0.5:
+                # Pure attenuation can never exceed ceiling_dbtp
+                atten_db = max(-10.0, target_val - final_lufs)
+                out = out * (10.0 ** (atten_db / 20.0))
+            elif final_lufs < target_val - 0.9:
+                makeup_db = min(3.5, target_val - final_lufs)
+                out = out * (10.0 ** (makeup_db / 20.0))
+                out = np.asarray(tpl.process(out), dtype=np.float64)
     return out
+
+
+def _rms_active_only(audio: np.ndarray) -> float:
+    """Compute RMS strictly over active frames (prevents sparse overlays from over-boosting)."""
+    if audio.size == 0:
+        return 0.0
+    mono = audio.mean(axis=1) if audio.ndim == 2 else audio
+    abs_m = np.abs(mono)
+    peak = float(np.max(abs_m))
+    if peak < 1e-7:
+        return 0.0
+    active = mono[abs_m > peak * 0.06]
+    if active.size < 64:
+        return float(np.sqrt(np.mean(mono * mono)))
+    return float(np.sqrt(np.mean(active * active)))
 
 
 def _rms_active(audio: np.ndarray) -> float:
@@ -1018,7 +1346,15 @@ def render_hybrid_stems(
     midi = mido.MidiFile(midi_path)
     tempo_map = tempo_map_cls.from_midi_file(midi)
     genre_key = _normalize_genre_key(genre)
-    profile = GENRE_HYBRID_PROFILES.get(genre_key, DEFAULT_HYBRID_PROFILE)
+    base_profile = GENRE_HYBRID_PROFILES.get(genre_key, DEFAULT_HYBRID_PROFILE)
+    mastering_meta = parse_apollo_mastering_meta(midi)
+    midi_stage_profile = parse_midi_orchestral_stage_profile(midi)
+    profile = apply_mastering_and_stage_to_profile(
+        base_profile,
+        mastering=mastering_meta or None,
+        stage_profile=midi_stage_profile,
+        genre=genre_key,
+    )
 
     routes = classify_midi_tracks(
         midi,
@@ -1035,7 +1371,7 @@ def render_hybrid_stems(
     bounded_tail = min(max(0.4, float(tail_seconds)), 1.5)
     total_samples = max(sample_rate, musical_samples + int(bounded_tail * sample_rate))
 
-    # Group FluidSynth tracks by role so drums, bass, chords, and leads get clean bus gain staging
+    # Group FluidSynth tracks by role so drums, timpani, bass, chords, and leads get clean bus gain staging
     fs_role_groups: Dict[str, List[TrackRoute]] = {}
     non_fs_routes: List[TrackRoute] = []
     for route in routes:
@@ -1044,8 +1380,10 @@ def render_hybrid_stems(
         else:
             non_fs_routes.append(route)
 
-    role_buffers: Dict[str, List[Tuple[np.ndarray, float]]] = {
+    # Each entry: (stereo_audio, pan, stem_weight, stem_tag)
+    role_buffers: Dict[str, List[Tuple[np.ndarray, float, float, str]]] = {
         "drums": [],
+        "timpani": [],
         "bass": [],
         "chords": [],
         "lead": [],
@@ -1067,18 +1405,21 @@ def render_hybrid_stems(
             total_samples=total_samples,
         )
         if stem is not None and float(np.max(np.abs(stem))) > 1e-6:
-            role_buffers[role].append((stem, 0.0))
+            role_buffers[role].append((stem, 0.0, 1.0, "fluidsynth"))
             used_backends.add("fluidsynth")
             for r in group_routes:
-                diagnostics.append(
-                    {
-                        "track": r.track_name,
-                        "role": r.role,
-                        "backend": "fluidsynth",
-                        "programs": list(r.programs),
-                        "notes": r.note_count,
-                    }
-                )
+                diag_entry: Dict[str, Any] = {
+                    "track": r.track_name,
+                    "role": r.role,
+                    "backend": "fluidsynth",
+                    "programs": list(r.programs),
+                    "notes": r.note_count,
+                }
+                if r.stage_profile:
+                    diag_entry["stage_profile"] = r.stage_profile
+                    diag_entry["stage_role"] = r.stage_role
+                    diag_entry["stage_pan"] = r.stage_pan
+                diagnostics.append(diag_entry)
         else:
             # Graceful per-track fallback if FluidSynth failed for a role
             for r in group_routes:
@@ -1092,6 +1433,9 @@ def render_hybrid_stems(
                     programs=r.programs,
                     is_drums=r.is_drums,
                     note_count=r.note_count,
+                    stage_profile=r.stage_profile,
+                    stage_role=r.stage_role,
+                    stage_pan=r.stage_pan,
                 )
                 non_fs_routes.append(fallback_route)
 
@@ -1109,25 +1453,31 @@ def render_hybrid_stems(
                 sample_rate=sample_rate,
                 genre=genre_key,
             )
-            pan = 0.0
-            if route.role == "lead":
+            if route.stage_pan is not None:
+                pan = float(route.stage_pan)
+            elif route.role == "lead":
                 pan = lead_pan_slots[lead_idx % len(lead_pan_slots)]
                 lead_idx += 1
             elif route.role == "chords":
                 pan = 0.06
-            role_buffers[route.role].append((_to_stereo(mono, pan=pan), pan))
+            else:
+                pan = 0.0
+            role_buffers[route.role].append((_to_stereo(mono, pan=pan), pan, 1.0, "patch_voice"))
             used_backends.add("patch_voice")
-            diagnostics.append(
-                {
-                    "track": route.track_name,
-                    "role": route.role,
-                    "backend": "patch_voice",
-                    "patch_family": route.patch_family,
-                    "pattern_hint": route.pattern_hint,
-                    "programs": list(route.programs),
-                    "notes": route.note_count,
-                }
-            )
+            diag_pv: Dict[str, Any] = {
+                "track": route.track_name,
+                "role": route.role,
+                "backend": "patch_voice",
+                "patch_family": route.patch_family,
+                "pattern_hint": route.pattern_hint,
+                "programs": list(route.programs),
+                "notes": route.note_count,
+            }
+            if route.stage_profile:
+                diag_pv["stage_profile"] = route.stage_profile
+                diag_pv["stage_role"] = route.stage_role
+                diag_pv["stage_pan"] = route.stage_pan
+            diagnostics.append(diag_pv)
         else:
             is_warm_kebero = (
                 route.role == "drums"
@@ -1149,24 +1499,38 @@ def render_hybrid_stems(
                     tempo_map=tempo_map,
                 )
             if mono is not None and float(np.max(np.abs(mono))) > 1e-6:
-                pan = 0.14 if route.role == "ethio" else (0.0 if route.role in ("drums", "bass") else -0.08)
-                role_buffers[route.role].append((_to_stereo(np.asarray(mono, dtype=np.float64), pan=pan), pan))
-                used_backends.add("procedural")
-                diagnostics.append(
-                    {
-                        "track": route.track_name,
-                        "role": route.role,
-                        "backend": "procedural",
-                        "patch_family": "kebero_warm" if is_warm_kebero else None,
-                        "programs": list(route.programs),
-                        "notes": route.note_count,
-                    }
+                if route.stage_pan is not None:
+                    pan = float(route.stage_pan)
+                elif route.role == "ethio":
+                    pan = 0.14
+                elif route.role in ("drums", "timpani", "bass"):
+                    pan = 0.0
+                else:
+                    pan = -0.08
+                stem_tag = "kebero_warm" if is_warm_kebero else "procedural"
+                role_buffers[route.role].append(
+                    (_to_stereo(np.asarray(mono, dtype=np.float64), pan=pan), pan, 1.0, stem_tag)
                 )
+                used_backends.add("procedural")
+                diag_proc: Dict[str, Any] = {
+                    "track": route.track_name,
+                    "role": route.role,
+                    "backend": "procedural",
+                    "patch_family": "kebero_warm" if is_warm_kebero else None,
+                    "programs": list(route.programs),
+                    "notes": route.note_count,
+                }
+                if route.stage_profile:
+                    diag_proc["stage_profile"] = route.stage_profile
+                    diag_proc["stage_role"] = route.stage_role
+                    diag_proc["stage_pan"] = route.stage_pan
+                diagnostics.append(diag_proc)
 
     # 3. Bus filtering & genre-calibrated RMS staging
     base_bus_rms = 0.14
     role_weights = {
         "drums": profile.drums_weight,
+        "timpani": profile.timpani_weight,
         "bass": profile.bass_weight,
         "chords": profile.chords_weight,
         "lead": profile.lead_weight,
@@ -1181,16 +1545,29 @@ def render_hybrid_stems(
         if not stems:
             continue
         bus = np.zeros((total_samples, 2), dtype=np.float64)
-        for stem_audio, _ in stems:
-            s_rms = _rms_active(stem_audio)
+        has_non_kebero_drum_kit = (
+            role == "drums" and any(tag != "kebero_warm" for _, _, _, tag in stems)
+        )
+        for stem_audio, _, stem_weight, stem_tag in stems:
+            if stem_tag == "kebero_warm" and has_non_kebero_drum_kit:
+                # Seat warm goatskin kebero beneath acoustic jazz kit transients in ethio_jazz
+                # (avoid equal-RMS summing that swamps crisp snare/brush/ride transients)
+                s_rms = _rms_active_only(stem_audio)
+                rel_w = 0.28 if genre_key == "ethio_jazz" else 0.55
+            else:
+                s_rms = _rms_active(stem_audio)
+                rel_w = stem_weight
             if s_rms > 1e-5:
-                bus += stem_audio * (base_bus_rms / max(s_rms, 1e-4))
+                bus += stem_audio * ((base_bus_rms * rel_w) / max(s_rms, 1e-4))
         if float(np.max(np.abs(bus))) < 1e-6:
             continue
 
         if role == "drums":
             bus = _sos_filter(bus, profile.drum_highpass_hz, sample_rate, btype="high", order=2)
             bus = _sos_filter(bus, profile.drum_lowpass_hz, sample_rate, btype="low", order=2)
+        elif role == "timpani":
+            bus = _sos_filter(bus, profile.timpani_highpass_hz, sample_rate, btype="high", order=2)
+            bus = _sos_filter(bus, profile.timpani_lowpass_hz, sample_rate, btype="low", order=2)
         elif role == "bass":
             bass_hp = 82.0 if genre_key == "ethio_jazz" else 28.0
             bus = _sos_filter(bus, bass_hp, sample_rate, btype="high", order=2)
@@ -1211,12 +1588,23 @@ def render_hybrid_stems(
             bus = _sos_filter(bus, 150.0, sample_rate, btype="high", order=2)
             bus = _sos_filter(bus, ethio_lp, sample_rate, btype="low", order=2)
 
-        # Genre acoustic space on melodic/ethio stems (keeps drums & sub bass tight and focused)
+        # Gentle orchestral stage M/S width on harmonic/melodic buses (keeps bass/drums/timpani centered)
+        if role in ("chords", "lead") and abs(profile.stereo_width - 1.0) > 1e-3:
+            bus = _apply_stereo_width(bus, profile.stereo_width)
+
+        # Genre acoustic space on melodic/ethio/timpani stems (keeps kit drums & sub bass tight and focused)
         if role in ("chords", "lead", "ethio") and profile.reverb_wet > 0.01:
             bus = _apply_genre_reverb(
                 bus,
                 sample_rate=sample_rate,
                 wet=profile.reverb_wet,
+                decay_s=profile.reverb_decay_s,
+            )
+        elif role == "timpani" and profile.reverb_wet > 0.02:
+            bus = _apply_genre_reverb(
+                bus,
+                sample_rate=sample_rate,
+                wet=min(0.16, profile.reverb_wet * 0.5),
                 decay_s=profile.reverb_decay_s,
             )
 
@@ -1229,7 +1617,11 @@ def render_hybrid_stems(
             scaled_bus = bus * (target / bus_rms)
             if role == "drums":
                 # Soft-limit raw drum transient spikes before summing to preserve mix headroom
-                scaled_bus = _soft_limit_drum_bus(scaled_bus, ceiling=max(0.36, target * 2.2))
+                drum_ceil_mult = 2.6 if genre_key == "ethio_jazz" else 2.2
+                scaled_bus = _soft_limit_drum_bus(scaled_bus, ceiling=max(0.36, target * drum_ceil_mult))
+            elif role == "timpani":
+                # Preserve wide orchestral timpani crescendo crest factor
+                scaled_bus = _soft_limit_drum_bus(scaled_bus, ceiling=max(0.55, target * 3.5))
             staged_buses[role] = scaled_bus
             has_any_audio = True
 
@@ -1251,9 +1643,13 @@ def render_hybrid_stems(
     for bus_audio in staged_buses.values():
         mix += bus_audio
 
-    # Master bus hygiene: DC remove, gentle top-end rolloff, vectorized LUFS staging & true-peak ceiling
+    # Master bus hygiene: DC remove, tonal warmth/brightness shelves, top-end rolloff, LUFS & true-peak ceiling
     mix = mix - np.mean(mix, axis=0, keepdims=True)
     mix = _sos_filter(mix, 26.0, sample_rate, btype="high", order=2)
+    if abs(profile.master_warmth_shelf_db) >= 0.1:
+        mix = _apply_low_shelf(mix, 240.0, profile.master_warmth_shelf_db, sample_rate)
+    if abs(profile.master_high_shelf_db) >= 0.1:
+        mix = _apply_high_shelf(mix, 3000.0, profile.master_high_shelf_db, sample_rate)
     mix = _sos_filter(mix, profile.master_lowpass_hz, sample_rate, btype="low", order=2)
 
     mix = _master_loudness_and_true_peak(
@@ -1262,6 +1658,7 @@ def render_hybrid_stems(
         target_lufs=profile.target_lufs,
         ceiling_dbtp=profile.true_peak_ceiling_dbtp,
         fallback_peak=profile.target_peak,
+        limiter_release_ms=profile.limiter_release_ms,
     )
 
     # 15ms fade-out at end to avoid clicks
@@ -1284,6 +1681,10 @@ __all__ = [
     "TrackRoute",
     "HybridMixProfile",
     "GENRE_HYBRID_PROFILES",
+    "parse_apollo_mastering_meta",
+    "parse_orchestral_stage_meta",
+    "parse_midi_orchestral_stage_profile",
+    "apply_mastering_and_stage_to_profile",
     "compute_musical_end_tick",
     "classify_midi_tracks",
     "should_use_hybrid_renderer",

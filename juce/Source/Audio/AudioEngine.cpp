@@ -246,17 +246,17 @@ void AudioEngine::Track::updateMetersFromBuffer(const juce::AudioBuffer<float>& 
     if (numChannels <= 0)
         return;
 
-    float rms = 0.0f;
-    float peak = 0.0f;
-    for (int ch = 0; ch < numChannels; ++ch)
-    {
-        rms += buffer.getRMSLevel(ch, 0, numSamples);
-        peak = juce::jmax(peak, buffer.getMagnitude(ch, 0, numSamples));
-    }
+    const float rmsL = buffer.getRMSLevel(0, 0, numSamples);
+    const float peakL = buffer.getMagnitude(0, 0, numSamples);
+    const float rmsR = (numChannels >= 2) ? buffer.getRMSLevel(1, 0, numSamples) : rmsL;
+    const float peakR = (numChannels >= 2) ? buffer.getMagnitude(1, 0, numSamples) : peakL;
 
-    rms /= static_cast<float>(numChannels);
-    rmsLevel.store(rms, std::memory_order_relaxed);
-    peakLevel.store(peak, std::memory_order_relaxed);
+    rmsLevelL.store(rmsL, std::memory_order_relaxed);
+    rmsLevelR.store(rmsR, std::memory_order_relaxed);
+    peakLevelL.store(peakL, std::memory_order_relaxed);
+    peakLevelR.store(peakR, std::memory_order_relaxed);
+    rmsLevel.store(0.5f * (rmsL + rmsR), std::memory_order_relaxed);
+    peakLevel.store(juce::jmax(peakL, peakR), std::memory_order_relaxed);
 }
 
 void AudioEngine::Track::setDefaultSynthWaveform(DefaultSynthWaveform waveform)
@@ -385,6 +385,10 @@ void AudioEngine::Track::discardPendingMidiAndSilence()
 {
     rmsLevel.store(0.0f);
     peakLevel.store(0.0f);
+    rmsLevelL.store(0.0f, std::memory_order_relaxed);
+    rmsLevelR.store(0.0f, std::memory_order_relaxed);
+    peakLevelL.store(0.0f, std::memory_order_relaxed);
+    peakLevelR.store(0.0f, std::memory_order_relaxed);
 
     const juce::ScopedLock sl(trackLock);
     midiBuffer.clear();
@@ -575,7 +579,9 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                                          int startSample,
                                          int numSamples,
                                          const MpcRepeatBlockEvent* repeatEvents,
-                                         int numRepeatEvents)
+                                         int numRepeatEvents,
+                                         juce::AudioBuffer<float>* auxSendABuffer,
+                                         juce::AudioBuffer<float>* auxSendBBuffer)
 {
     if (muted.load())
     {
@@ -1011,23 +1017,60 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
         tempBuffer.applyGain(vol);
     }
     
-    // Compute RMS and peak for metering (average across channels)
+    // Compute stereo L/R and mono RMS and peak for metering
     {
-        float rms = 0.0f;
-        float peak = 0.0f;
-        int numChannels = tempBuffer.getNumChannels();
-        
-        for (int ch = 0; ch < numChannels; ++ch)
+        const int numChannels = tempBuffer.getNumChannels();
+        if (numChannels > 0 && numSamples > 0)
         {
-            rms += tempBuffer.getRMSLevel(ch, 0, numSamples);
-            peak = juce::jmax(peak, tempBuffer.getMagnitude(ch, 0, numSamples));
+            const float rmsL = tempBuffer.getRMSLevel(0, 0, numSamples);
+            const float peakL = tempBuffer.getMagnitude(0, 0, numSamples);
+            const float rmsR = (numChannels >= 2) ? tempBuffer.getRMSLevel(1, 0, numSamples) : rmsL;
+            const float peakR = (numChannels >= 2) ? tempBuffer.getMagnitude(1, 0, numSamples) : peakL;
+
+            rmsLevelL.store(rmsL, std::memory_order_relaxed);
+            rmsLevelR.store(rmsR, std::memory_order_relaxed);
+            peakLevelL.store(peakL, std::memory_order_relaxed);
+            peakLevelR.store(peakR, std::memory_order_relaxed);
+            rmsLevel.store(0.5f * (rmsL + rmsR), std::memory_order_relaxed);
+            peakLevel.store(juce::jmax(peakL, peakR), std::memory_order_relaxed);
         }
-        
-        if (numChannels > 0)
-            rms /= (float)numChannels;
-        
-        rmsLevel.store(rms);
-        peakLevel.store(peak);
+        else
+        {
+            rmsLevelL.store(0.0f, std::memory_order_relaxed);
+            rmsLevelR.store(0.0f, std::memory_order_relaxed);
+            peakLevelL.store(0.0f, std::memory_order_relaxed);
+            peakLevelR.store(0.0f, std::memory_order_relaxed);
+            rmsLevel.store(0.0f, std::memory_order_relaxed);
+            peakLevel.store(0.0f, std::memory_order_relaxed);
+        }
+    }
+
+    // Tap post-fader / post-pan signal into Aux Send A (Reverb) & Send B (Delay) buses
+    if (numSamples > 0 && tempBuffer.getNumChannels() > 0)
+    {
+        const int ch1 = (tempBuffer.getNumChannels() >= 2) ? 1 : 0;
+        if (auxSendABuffer != nullptr
+            && auxSendABuffer->getNumChannels() >= 2
+            && auxSendABuffer->getNumSamples() >= numSamples)
+        {
+            const float sA = sendA.load(std::memory_order_relaxed);
+            if (sA > 1.0e-5f)
+            {
+                auxSendABuffer->addFrom(0, 0, tempBuffer, 0, 0, numSamples, sA);
+                auxSendABuffer->addFrom(1, 0, tempBuffer, ch1, 0, numSamples, sA);
+            }
+        }
+        if (auxSendBBuffer != nullptr
+            && auxSendBBuffer->getNumChannels() >= 2
+            && auxSendBBuffer->getNumSamples() >= numSamples)
+        {
+            const float sB = sendB.load(std::memory_order_relaxed);
+            if (sB > 1.0e-5f)
+            {
+                auxSendBBuffer->addFrom(0, 0, tempBuffer, 0, 0, numSamples, sB);
+                auxSendBBuffer->addFrom(1, 0, tempBuffer, ch1, 0, numSamples, sB);
+            }
+        }
     }
     
     // Mix into output
@@ -1192,7 +1235,7 @@ void AudioEngine::Track::handleProgramChange(int programNumber, int bankNumber)
         << " (bank=" << effectiveBank << ", program=" << safeProg << ")");
 }
 
-void AudioEngine::Track::setVolume(float newVolume) { volume = juce::jlimit(0.0f, 1.5f, newVolume); }
+void AudioEngine::Track::setVolume(float newVolume) { volume = juce::jlimit(0.0f, AudioEngine::kMaxLinearGain, newVolume); }
 void AudioEngine::Track::setPan(float newPan) { pan = juce::jlimit(-1.0f, 1.0f, newPan); }
 void AudioEngine::Track::setMute(bool shouldMute) { muted = shouldMute; }
 void AudioEngine::Track::setSolo(bool shouldSolo) { soloed = shouldSolo; }
@@ -2107,8 +2150,14 @@ void AudioEngine::Track::resetToCleanState()
     pan.store(0.0f);
     muted.store(false);
     soloed.store(false);
+    sendA.store(0.0f, std::memory_order_relaxed);
+    sendB.store(0.0f, std::memory_order_relaxed);
     rmsLevel.store(0.0f);
     peakLevel.store(0.0f);
+    rmsLevelL.store(0.0f, std::memory_order_relaxed);
+    rmsLevelR.store(0.0f, std::memory_order_relaxed);
+    peakLevelL.store(0.0f, std::memory_order_relaxed);
+    peakLevelR.store(0.0f, std::memory_order_relaxed);
 }
 
 void AudioEngine::Track::setMpcSampleTrack(bool enabled)
@@ -2517,6 +2566,22 @@ AudioEngine::AudioEngine()
     drumsBusScratch.setSize(2, 2048, false, true, false);
     bassBusScratch.setSize(2, 2048, false, true, false);
     melodicBusScratch.setSize(2, 2048, false, true, false);
+    auxSendABuffer.setSize(2, 2048, false, true, false);
+    auxSendBBuffer.setSize(2, 2048, false, true, false);
+
+    // Pre-configure 100% wet Aux Send A (Reverb) & Send B (Delay) processors for 44.1 kHz default
+    auxReverbProcessor.setRoomSize(auxReverbSize.load(std::memory_order_relaxed));
+    auxReverbProcessor.setDamping(auxReverbDamping.load(std::memory_order_relaxed));
+    auxReverbProcessor.setWetLevel(1.0f);
+    auxReverbProcessor.setDryLevel(0.0f);
+    auxReverbProcessor.setWidth(1.0f);
+    auxReverbProcessor.prepareToPlay(44100.0, 2048);
+
+    auxDelayProcessor.setDelayTime(auxDelayTimeMs.load(std::memory_order_relaxed));
+    auxDelayProcessor.setFeedback(auxDelayFeedback.load(std::memory_order_relaxed));
+    auxDelayProcessor.setWetLevel(1.0f);
+    auxDelayProcessor.setDryLevel(0.0f);
+    auxDelayProcessor.prepareToPlay(44100.0, 2048);
     
     // Register as listener for device changes
     deviceManager->addChangeListener(this);
@@ -4161,6 +4226,8 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     drumsBusScratch.setSize(2, scratchLen, false, true, true);
     bassBusScratch.setSize(2, scratchLen, false, true, true);
     melodicBusScratch.setSize(2, scratchLen, false, true, true);
+    auxSendABuffer.setSize(2, scratchLen, false, true, true);
+    auxSendBBuffer.setSize(2, scratchLen, false, true, true);
     
     // Prepare MIDI player
     midiPlayer.prepareToPlay(sampleRate, samplesPerBlockExpected);
@@ -4172,7 +4239,7 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     // Prepare linear Audio Track engine
     audioTrackEngine.prepareToPlay(sampleRate, samplesPerBlockExpected);
     
-    // Prepare Mixer, Tonal Balance live bus EQ, Master Lookahead Limiter & Live Mix Room Polish
+    // Prepare Mixer, Tonal Balance live bus EQ, Master Lookahead Limiter, Aux Returns & Live Mix Room Polish
     mixerGraph.prepareToPlay(sampleRate, samplesPerBlockExpected);
     tonalBalanceEQ.prepare(sampleRate, samplesPerBlockExpected);
     masterLimiter.prepare(sampleRate, juce::jmax(2048, samplesPerBlockExpected * 2));
@@ -4180,6 +4247,29 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     liveMixRoomReverb.setParameters(getLiveMixRoomReverbParams());
     liveMixRoomReverb.reset();
     liveMixRoomReverbDirty = false;
+
+    auxReverbProcessor.setRoomSize(auxReverbSize.load(std::memory_order_relaxed));
+    auxReverbProcessor.setDamping(auxReverbDamping.load(std::memory_order_relaxed));
+    auxReverbProcessor.setWetLevel(1.0f);
+    auxReverbProcessor.setDryLevel(0.0f);
+    auxReverbProcessor.setWidth(1.0f);
+    auxReverbProcessor.prepareToPlay(fxSr, scratchLen);
+    auxReverbProcessor.reset();
+
+    auxDelayProcessor.setDelayTime(auxDelayTimeMs.load(std::memory_order_relaxed));
+    auxDelayProcessor.setFeedback(auxDelayFeedback.load(std::memory_order_relaxed));
+    auxDelayProcessor.setWetLevel(1.0f);
+    auxDelayProcessor.setDryLevel(0.0f);
+    auxDelayProcessor.prepareToPlay(fxSr, scratchLen);
+    auxDelayProcessor.reset();
+
+    auxReturnADirty = false;
+    auxReturnBDirty = false;
+    auxReturnASilentTailSamples = 0;
+    auxReturnBSilentTailSamples = 0;
+    auxReturnMeterA.reset();
+    auxReturnMeterB.reset();
+    masterStereoMeters.reset();
     masterBusDspResetPending.store(false, std::memory_order_release);
 
     // Rebuild or reset bus FX chains (drums, bass, melodic, master) at the new sample rate / block size
@@ -4272,6 +4362,15 @@ void AudioEngine::releaseResources()
     masterLimiter.reset();
     liveMixRoomReverb.reset();
     liveMixRoomReverbDirty = false;
+    auxReverbProcessor.reset();
+    auxDelayProcessor.reset();
+    auxReturnADirty = false;
+    auxReturnBDirty = false;
+    auxReturnASilentTailSamples = 0;
+    auxReturnBSilentTailSamples = 0;
+    auxReturnMeterA.reset();
+    auxReturnMeterB.reset();
+    masterStereoMeters.reset();
     resetAllLiveFxDspStates();
     collectRetiredLiveFxChains();
     for (auto& padSampler : perTrackPadSamplers)
@@ -4526,6 +4625,14 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
         masterLimiter.reset();
         liveMixRoomReverb.reset();
         liveMixRoomReverbDirty = false;
+        auxReverbProcessor.reset();
+        auxDelayProcessor.reset();
+        auxReturnADirty = false;
+        auxReturnBDirty = false;
+        auxReturnASilentTailSamples = 0;
+        auxReturnBSilentTailSamples = 0;
+        auxReturnMeterA.reset();
+        auxReturnMeterB.reset();
         if (drumsBusFx)   drumsBusFx->reset();
         if (bassBusFx)    bassBusFx->reset();
         if (melodicBusFx) melodicBusFx->reset();
@@ -4833,6 +4940,18 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
         }
     }
 
+    // Prepare pre-allocated stereo Aux Send A (Reverb) & Send B (Delay) buses for this block
+    const int blockNumSamples = bufferToFill.numSamples;
+    if (!testToneOn && blockNumSamples > 0)
+    {
+        if (auxSendABuffer.getNumChannels() < 2 || auxSendABuffer.getNumSamples() < blockNumSamples)
+            auxSendABuffer.setSize(2, juce::jmax(2048, blockNumSamples), false, true, true);
+        if (auxSendBBuffer.getNumChannels() < 2 || auxSendBBuffer.getNumSamples() < blockNumSamples)
+            auxSendBBuffer.setSize(2, juce::jmax(2048, blockNumSamples), false, true, true);
+        auxSendABuffer.clear(0, blockNumSamples);
+        auxSendBBuffer.clear(0, blockNumSamples);
+    }
+
     // Check MIDI solo state (unified with AudioTrackEngine solo)
     bool anyMidiSolo = false;
     float midiVocalRmsSqSum = 0.0f;
@@ -4847,6 +4966,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
         const bool anyGlobalSolo = anyMidiSolo || anyAudioSolo;
         const int numSamples = bufferToFill.numSamples;
         const int outCh = bufferToFill.buffer->getNumChannels();
+        bool anyMidiAuxSendA = false;
 
         const bool drumsFxActive   = (drumsBusFx != nullptr && drumsBusFx->hasActiveFx());
         const bool bassFxActive    = (bassBusFx != nullptr && bassBusFx->hasActiveFx());
@@ -4892,6 +5012,9 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 continue;
             }
 
+            if (!track->isMuted() && track->getAuxSendLevel(0) > 1.0e-4f)
+                anyMidiAuxSendA = true;
+
             auto trackFx = track->getFxChainSnapshot();
             const bool trackFxActive = (trackFx != nullptr && trackFx->hasActiveFx());
 
@@ -4899,7 +5022,9 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
             if (!trackFxActive && !anyBusFxActive)
             {
                 track->renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, numSamples,
-                                       repeatEvents.data(), numRepeatEvents);
+                                       repeatEvents.data(), numRepeatEvents,
+                                       testToneOn ? nullptr : &auxSendABuffer,
+                                       testToneOn ? nullptr : &auxSendBBuffer);
                 if (!track->isMuted() && track->isVocalTrackHint())
                 {
                     const float r = track->getRmsLevel();
@@ -4930,10 +5055,14 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
             {
                 if (targetBusScratch != nullptr)
                     track->renderNextBlock(*targetBusScratch, 0, numSamples,
-                                           repeatEvents.data(), numRepeatEvents);
+                                           repeatEvents.data(), numRepeatEvents,
+                                           testToneOn ? nullptr : &auxSendABuffer,
+                                           testToneOn ? nullptr : &auxSendBBuffer);
                 else
                     track->renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, numSamples,
-                                           repeatEvents.data(), numRepeatEvents);
+                                           repeatEvents.data(), numRepeatEvents,
+                                           testToneOn ? nullptr : &auxSendABuffer,
+                                           testToneOn ? nullptr : &auxSendBBuffer);
             }
             else if (numSamples > 0)
             {
@@ -4942,6 +5071,22 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                                        repeatEvents.data(), numRepeatEvents);
                 trackFx->processChunked(midiTrackFxScratch, 0, numSamples, liveFxScratchMidi);
                 track->updateMetersFromBuffer(midiTrackFxScratch, numSamples);
+
+                if (!testToneOn)
+                {
+                    const float sA = track->getAuxSendLevel(0);
+                    if (sA > 1.0e-5f)
+                    {
+                        auxSendABuffer.addFrom(0, 0, midiTrackFxScratch, 0, 0, numSamples, sA);
+                        auxSendABuffer.addFrom(1, 0, midiTrackFxScratch, 1, 0, numSamples, sA);
+                    }
+                    const float sB = track->getAuxSendLevel(1);
+                    if (sB > 1.0e-5f)
+                    {
+                        auxSendBBuffer.addFrom(0, 0, midiTrackFxScratch, 0, 0, numSamples, sB);
+                        auxSendBBuffer.addFrom(1, 0, midiTrackFxScratch, 1, 0, numSamples, sB);
+                    }
+                }
 
                 if (targetBusScratch != nullptr)
                 {
@@ -4994,11 +5139,13 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 processAndSumBus(melodicBusScratch, melodicBusFx);
         }
 
-        // Subtle Room Polish Guard: skip default room reverb when user has active reverb on master or any group bus
+        // Subtle Room Polish Guard: skip default room reverb when user has active reverb on master, any group bus, or Aux Send A
         const bool userReverbActive = (masterBusFx != nullptr && masterBusFx->hasActiveReverb())
                                    || (drumsBusFx != nullptr && drumsBusFx->hasActiveReverb())
                                    || (bassBusFx != nullptr && bassBusFx->hasActiveReverb())
-                                   || (melodicBusFx != nullptr && melodicBusFx->hasActiveReverb());
+                                   || (melodicBusFx != nullptr && melodicBusFx->hasActiveReverb())
+                                   || anyMidiAuxSendA
+                                   || audioTrackEngine.hasAnyActiveAuxSend(0);
 
         // Apply subtle zero-allocation stereo room polish ONLY to the Live Mix MIDI bus
         // (never double-reverb Master WAV, and never wet-process dry linear Audio Tracks).
@@ -5065,7 +5212,8 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
             if (!trackFxActive)
             {
                 track->renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, numSamples,
-                                       repeatEvents.data(), numRepeatEvents);
+                                       repeatEvents.data(), numRepeatEvents,
+                                       &auxSendABuffer, &auxSendBBuffer);
             }
             else if (numSamples > 0)
             {
@@ -5076,6 +5224,19 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                                        repeatEvents.data(), numRepeatEvents);
                 trackFx->processChunked(midiTrackFxScratch, 0, numSamples, liveFxScratchMidi);
                 track->updateMetersFromBuffer(midiTrackFxScratch, numSamples);
+
+                const float sA = track->getAuxSendLevel(0);
+                if (sA > 1.0e-5f)
+                {
+                    auxSendABuffer.addFrom(0, 0, midiTrackFxScratch, 0, 0, numSamples, sA);
+                    auxSendABuffer.addFrom(1, 0, midiTrackFxScratch, 1, 0, numSamples, sA);
+                }
+                const float sB = track->getAuxSendLevel(1);
+                if (sB > 1.0e-5f)
+                {
+                    auxSendBBuffer.addFrom(0, 0, midiTrackFxScratch, 0, 0, numSamples, sB);
+                    auxSendBBuffer.addFrom(1, 0, midiTrackFxScratch, 1, 0, numSamples, sB);
+                }
 
                 if (outCh >= 2)
                 {
@@ -5139,6 +5300,8 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
 
         audioCtx.inputBuffer = effectiveInputBuffer;
         audioCtx.inputStartSample = effectiveInputStartSample;
+        audioCtx.auxSendABuffer = &auxSendABuffer;
+        audioCtx.auxSendBBuffer = &auxSendBBuffer;
 
         audioTrackEngine.renderNextBlock(audioCtx, *bufferToFill.buffer, bufferToFill.startSample, &audioVocalRmsSqSum);
     }
@@ -5245,6 +5408,156 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
         }
     }
     
+    // Process real-time Aux Return A (Reverb) & Return B (Delay) buses pre-Master FX / EQ / Gain / Limiter
+    // Zero-allocation non-owning views; skips DSP cleanly when input & tail are silent.
+    if (!testToneOn && blockNumSamples > 0 && bufferToFill.buffer != nullptr && bufferToFill.buffer->getNumChannels() > 0)
+    {
+        const int outCh = bufferToFill.buffer->getNumChannels();
+
+        // Aux Return A: 100% wet Studio Hall Reverb
+        {
+            const float inMagA = juce::jmax(auxSendABuffer.getMagnitude(0, 0, blockNumSamples),
+                                            auxSendABuffer.getMagnitude(1, 0, blockNumSamples));
+            if (inMagA > 1.0e-7f)
+            {
+                auxReturnADirty = true;
+                auxReturnASilentTailSamples = 0;
+            }
+
+            if (auxReturnADirty)
+            {
+                juce::AudioBuffer<float> auxAView(auxSendABuffer.getArrayOfWritePointers(), 2, blockNumSamples);
+                auxScratchMidi.clear();
+                auxReverbProcessor.processBlock(auxAView, auxScratchMidi);
+
+                const float rawOutMagA = juce::jmax(auxAView.getMagnitude(0, 0, blockNumSamples),
+                                                    auxAView.getMagnitude(1, 0, blockNumSamples));
+                if (inMagA <= 1.0e-7f && rawOutMagA <= 1.0e-6f)
+                {
+                    auxReturnASilentTailSamples += blockNumSamples;
+                    if (auxReturnASilentTailSamples >= static_cast<int>(sr * 0.25))
+                    {
+                        auxReverbProcessor.reset();
+                        auxReturnADirty = false;
+                        auxReturnASilentTailSamples = 0;
+                    }
+                }
+                else if (rawOutMagA > 1.0e-6f)
+                {
+                    auxReturnASilentTailSamples = 0;
+                }
+
+                const float retGainA = auxReturnAMuted.load(std::memory_order_relaxed)
+                    ? 0.0f
+                    : auxReturnALevel.load(std::memory_order_relaxed);
+                if (retGainA <= 1.0e-5f)
+                {
+                    auxReturnMeterA.reset();
+                }
+                else
+                {
+                    if (std::abs(retGainA - 1.0f) > 1.0e-5f)
+                        auxAView.applyGain(retGainA);
+
+                    auxReturnMeterA.store(auxAView.getRMSLevel(0, 0, blockNumSamples),
+                                          auxAView.getRMSLevel(1, 0, blockNumSamples),
+                                          auxAView.getMagnitude(0, 0, blockNumSamples),
+                                          auxAView.getMagnitude(1, 0, blockNumSamples));
+
+                    if (outCh >= 2)
+                    {
+                        bufferToFill.buffer->addFrom(0, bufferToFill.startSample, auxAView, 0, 0, blockNumSamples);
+                        bufferToFill.buffer->addFrom(1, bufferToFill.startSample, auxAView, 1, 0, blockNumSamples);
+                    }
+                    else
+                    {
+                        bufferToFill.buffer->addFrom(0, bufferToFill.startSample, auxAView, 0, 0, blockNumSamples, 0.5f);
+                        bufferToFill.buffer->addFrom(0, bufferToFill.startSample, auxAView, 1, 0, blockNumSamples, 0.5f);
+                    }
+                }
+            }
+            else
+            {
+                auxReturnMeterA.reset();
+            }
+        }
+
+        // Aux Return B: 100% wet Stereo Delay
+        {
+            const float inMagB = juce::jmax(auxSendBBuffer.getMagnitude(0, 0, blockNumSamples),
+                                            auxSendBBuffer.getMagnitude(1, 0, blockNumSamples));
+            if (inMagB > 1.0e-7f)
+            {
+                auxReturnBDirty = true;
+                auxReturnBSilentTailSamples = 0;
+            }
+
+            if (auxReturnBDirty)
+            {
+                juce::AudioBuffer<float> auxBView(auxSendBBuffer.getArrayOfWritePointers(), 2, blockNumSamples);
+                auxScratchMidi.clear();
+                auxDelayProcessor.processBlock(auxBView, auxScratchMidi);
+
+                const float rawOutMagB = juce::jmax(auxBView.getMagnitude(0, 0, blockNumSamples),
+                                                    auxBView.getMagnitude(1, 0, blockNumSamples));
+                const double delaySec = static_cast<double>(auxDelayTimeMs.load(std::memory_order_relaxed)) * 0.001;
+                const int minSilentSamples = static_cast<int>(sr * juce::jmax(0.5, delaySec + 0.25));
+                if (inMagB <= 1.0e-7f && rawOutMagB <= 1.0e-6f)
+                {
+                    auxReturnBSilentTailSamples += blockNumSamples;
+                    if (auxReturnBSilentTailSamples >= minSilentSamples)
+                    {
+                        auxDelayProcessor.reset();
+                        auxReturnBDirty = false;
+                        auxReturnBSilentTailSamples = 0;
+                    }
+                }
+                else if (rawOutMagB > 1.0e-6f)
+                {
+                    auxReturnBSilentTailSamples = 0;
+                }
+
+                const float retGainB = auxReturnBMuted.load(std::memory_order_relaxed)
+                    ? 0.0f
+                    : auxReturnBLevel.load(std::memory_order_relaxed);
+                if (retGainB <= 1.0e-5f)
+                {
+                    auxReturnMeterB.reset();
+                }
+                else
+                {
+                    if (std::abs(retGainB - 1.0f) > 1.0e-5f)
+                        auxBView.applyGain(retGainB);
+
+                    auxReturnMeterB.store(auxBView.getRMSLevel(0, 0, blockNumSamples),
+                                          auxBView.getRMSLevel(1, 0, blockNumSamples),
+                                          auxBView.getMagnitude(0, 0, blockNumSamples),
+                                          auxBView.getMagnitude(1, 0, blockNumSamples));
+
+                    if (outCh >= 2)
+                    {
+                        bufferToFill.buffer->addFrom(0, bufferToFill.startSample, auxBView, 0, 0, blockNumSamples);
+                        bufferToFill.buffer->addFrom(1, bufferToFill.startSample, auxBView, 1, 0, blockNumSamples);
+                    }
+                    else
+                    {
+                        bufferToFill.buffer->addFrom(0, bufferToFill.startSample, auxBView, 0, 0, blockNumSamples, 0.5f);
+                        bufferToFill.buffer->addFrom(0, bufferToFill.startSample, auxBView, 1, 0, blockNumSamples, 0.5f);
+                    }
+                }
+            }
+            else
+            {
+                auxReturnMeterB.reset();
+            }
+        }
+    }
+    else
+    {
+        auxReturnMeterA.reset();
+        auxReturnMeterB.reset();
+    }
+
     // Apply Master Bus live FX chain right before Tonal Balance EQ -> Master Gain -> Master Limiter
     // (applies to both Live Mix and Master WAV playback; zero-cost no-op when empty or bypassed)
     if (!testToneEnabled.load() && masterBusFx != nullptr && masterBusFx->hasActiveFx())
@@ -5285,23 +5598,30 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
         }
     }
 
-    // Compute master bus RMS and peak for metering
+    // Compute master bus stereo L/R and mono RMS and peak for metering
     {
-        float rms = 0.0f;
-        float peak = 0.0f;
-        int numChannels = bufferToFill.buffer->getNumChannels();
-        
-        for (int ch = 0; ch < numChannels; ++ch)
+        const int numChannels = bufferToFill.buffer != nullptr ? bufferToFill.buffer->getNumChannels() : 0;
+        if (numChannels > 0 && bufferToFill.numSamples > 0)
         {
-            rms += bufferToFill.buffer->getRMSLevel(ch, bufferToFill.startSample, bufferToFill.numSamples);
-            peak = juce::jmax(peak, bufferToFill.buffer->getMagnitude(ch, bufferToFill.startSample, bufferToFill.numSamples));
+            const float rmsL = bufferToFill.buffer->getRMSLevel(0, bufferToFill.startSample, bufferToFill.numSamples);
+            const float peakL = bufferToFill.buffer->getMagnitude(0, bufferToFill.startSample, bufferToFill.numSamples);
+            const float rmsR = (numChannels >= 2)
+                ? bufferToFill.buffer->getRMSLevel(1, bufferToFill.startSample, bufferToFill.numSamples)
+                : rmsL;
+            const float peakR = (numChannels >= 2)
+                ? bufferToFill.buffer->getMagnitude(1, bufferToFill.startSample, bufferToFill.numSamples)
+                : peakL;
+
+            masterStereoMeters.store(rmsL, rmsR, peakL, peakR);
+            masterRmsLevel.store(0.5f * (rmsL + rmsR));
+            masterPeakLevel.store(juce::jmax(peakL, peakR));
         }
-        
-        if (numChannels > 0)
-            rms /= (float)numChannels;
-        
-        masterRmsLevel.store(rms);
-        masterPeakLevel.store(peak);
+        else
+        {
+            masterStereoMeters.reset();
+            masterRmsLevel.store(0.0f);
+            masterPeakLevel.store(0.0f);
+        }
     }
     
     // Send clean click-free master audio + live hardware input to visualization/resample listeners (lock-free)
@@ -6150,6 +6470,9 @@ void AudioEngine::resetAllTracksToCleanState()
 
     masterRmsLevel.store(0.0f);
     masterPeakLevel.store(0.0f);
+    masterStereoMeters.reset();
+    auxReturnMeterA.reset();
+    auxReturnMeterB.reset();
     directVocalTrackRms.store(0.0f);
 
     masterBusDspResetPending.store(true, std::memory_order_release);
@@ -6159,6 +6482,12 @@ void AudioEngine::resetAllTracksToCleanState()
         masterLimiter.reset();
         liveMixRoomReverb.reset();
         liveMixRoomReverbDirty = false;
+        auxReverbProcessor.reset();
+        auxDelayProcessor.reset();
+        auxReturnADirty = false;
+        auxReturnBDirty = false;
+        auxReturnASilentTailSamples = 0;
+        auxReturnBSilentTailSamples = 0;
     }
     collectRetiredLiveFxChains();
 }
@@ -6508,6 +6837,8 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
     std::vector<AudioTrackEngine::TrackFxChainPtr> offlineTrackFx;
 
     bool hasAnyLiveFxTail = (offlineMasterFx != nullptr && offlineMasterFx->hasAnyTail);
+    bool hasAnyAuxSendA = audioTrackEngine.hasAnyActiveAuxSend(0);
+    bool hasAnyAuxSendB = audioTrackEngine.hasAnyActiveAuxSend(1);
 
     if (!useMasterWav)
     {
@@ -6530,6 +6861,13 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
             {
                 if (tracks[i])
                 {
+                    if (!tracks[i]->isMuted())
+                    {
+                        if (tracks[i]->getAuxSendLevel(0) > 1.0e-4f)
+                            hasAnyAuxSendA = true;
+                        if (tracks[i]->getAuxSendLevel(1) > 1.0e-4f)
+                            hasAnyAuxSendB = true;
+                    }
                     if (auto tfx = tracks[i]->getFxChainSnapshot())
                     {
                         if (tfx->hasActiveFx() && tfx->sourceJson.isNotEmpty())
@@ -6552,6 +6890,9 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
         }
     }
 
+    if (hasAnyAuxSendA || hasAnyAuxSendB)
+        hasAnyLiveFxTail = true;
+
     const bool offlineDrumsFxActive   = (offlineDrumsFx != nullptr && offlineDrumsFx->hasActiveFx());
     const bool offlineBassFxActive    = (offlineBassFx != nullptr && offlineBassFx->hasActiveFx());
     const bool offlineMelodicFxActive = (offlineMelodicFx != nullptr && offlineMelodicFx->hasActiveFx());
@@ -6559,7 +6900,8 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
     const bool offlineUserReverbActive = (offlineMasterFx != nullptr && offlineMasterFx->hasActiveReverb())
                                       || (offlineDrumsFx != nullptr && offlineDrumsFx->hasActiveReverb())
                                       || (offlineBassFx != nullptr && offlineBassFx->hasActiveReverb())
-                                      || (offlineMelodicFx != nullptr && offlineMelodicFx->hasActiveReverb());
+                                      || (offlineMelodicFx != nullptr && offlineMelodicFx->hasActiveReverb())
+                                      || hasAnyAuxSendA;
 
     // Add clean 1.0 s reverb/release tail (extended to 2.0 s when live reverb/delay/chorus tail FX are active)
     const double kTailSeconds = hasAnyLiveFxTail ? 2.0 : 1.0;
@@ -6647,13 +6989,40 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
     juce::AudioBuffer<float> offlineDrumsScratch(2, kBlockSize);
     juce::AudioBuffer<float> offlineBassScratch(2, kBlockSize);
     juce::AudioBuffer<float> offlineMelodicScratch(2, kBlockSize);
+    juce::AudioBuffer<float> offlineAuxSendA(2, kBlockSize);
+    juce::AudioBuffer<float> offlineAuxSendB(2, kBlockSize);
     juce::MidiBuffer offlineFxMidi;
+    juce::MidiBuffer offlineAuxMidi;
     LookaheadBrickwallLimiter bounceLimiter;
     bounceLimiter.prepare(renderSr, kBlockSize);
     juce::Reverb bounceRoomReverb;
     bounceRoomReverb.setSampleRate(renderSr);
     bounceRoomReverb.setParameters(getLiveMixRoomReverbParams());
     bounceRoomReverb.reset();
+
+    Audio::ReverbProcessor offlineAuxReverb;
+    offlineAuxReverb.setRoomSize(auxReverbSize.load(std::memory_order_relaxed));
+    offlineAuxReverb.setDamping(auxReverbDamping.load(std::memory_order_relaxed));
+    offlineAuxReverb.setWetLevel(1.0f);
+    offlineAuxReverb.setDryLevel(0.0f);
+    offlineAuxReverb.setWidth(1.0f);
+    offlineAuxReverb.prepareToPlay(renderSr, kBlockSize);
+    offlineAuxReverb.reset();
+
+    Audio::DelayProcessor offlineAuxDelay;
+    offlineAuxDelay.setDelayTime(auxDelayTimeMs.load(std::memory_order_relaxed));
+    offlineAuxDelay.setFeedback(auxDelayFeedback.load(std::memory_order_relaxed));
+    offlineAuxDelay.setWetLevel(1.0f);
+    offlineAuxDelay.setDryLevel(0.0f);
+    offlineAuxDelay.prepareToPlay(renderSr, kBlockSize);
+    offlineAuxDelay.reset();
+
+    const float offlineAuxRetGainA = auxReturnAMuted.load(std::memory_order_relaxed)
+        ? 0.0f
+        : auxReturnALevel.load(std::memory_order_relaxed);
+    const float offlineAuxRetGainB = auxReturnBMuted.load(std::memory_order_relaxed)
+        ? 0.0f
+        : auxReturnBLevel.load(std::memory_order_relaxed);
 
     double wallElapsedSec = 0.0;
     double blockStartNativeSec = 0.0;
@@ -6664,6 +7033,8 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
     {
         const int numSamples = static_cast<int>(juce::jmin<int64_t>(kBlockSize, totalRenderSamples - samplePos));
         blockBuffer.clear(0, numSamples);
+        offlineAuxSendA.clear(0, numSamples);
+        offlineAuxSendB.clear(0, numSamples);
 
         // 1. Active Backing Source: Master WAV OR Live MIDI Tracks + MPC Pad Sampler
         if (useMasterWav)
@@ -6732,7 +7103,9 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
 
                     if (!trackFxActive && !offlineAnyBusFxActive)
                     {
-                        track->renderNextBlock(blockBuffer, 0, numSamples);
+                        track->renderNextBlock(blockBuffer, 0, numSamples,
+                                               nullptr, 0,
+                                               &offlineAuxSendA, &offlineAuxSendB);
                         continue;
                     }
 
@@ -6757,15 +7130,32 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
                     if (!trackFxActive)
                     {
                         if (targetBusScratch != nullptr)
-                            track->renderNextBlock(*targetBusScratch, 0, numSamples);
+                            track->renderNextBlock(*targetBusScratch, 0, numSamples,
+                                                   nullptr, 0,
+                                                   &offlineAuxSendA, &offlineAuxSendB);
                         else
-                            track->renderNextBlock(blockBuffer, 0, numSamples);
+                            track->renderNextBlock(blockBuffer, 0, numSamples,
+                                                   nullptr, 0,
+                                                   &offlineAuxSendA, &offlineAuxSendB);
                     }
                     else if (numSamples > 0)
                     {
                         offlineTrackFxScratch.clear(0, numSamples);
                         track->renderNextBlock(offlineTrackFxScratch, 0, numSamples);
                         trackFx->processChunked(offlineTrackFxScratch, 0, numSamples, offlineFxMidi);
+
+                        const float sA = track->getAuxSendLevel(0);
+                        if (sA > 1.0e-5f)
+                        {
+                            offlineAuxSendA.addFrom(0, 0, offlineTrackFxScratch, 0, 0, numSamples, sA);
+                            offlineAuxSendA.addFrom(1, 0, offlineTrackFxScratch, 1, 0, numSamples, sA);
+                        }
+                        const float sB = track->getAuxSendLevel(1);
+                        if (sB > 1.0e-5f)
+                        {
+                            offlineAuxSendB.addFrom(0, 0, offlineTrackFxScratch, 0, 0, numSamples, sB);
+                            offlineAuxSendB.addFrom(1, 0, offlineTrackFxScratch, 1, 0, numSamples, sB);
+                        }
 
                         if (targetBusScratch != nullptr)
                         {
@@ -6828,8 +7218,34 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
             audioCtx.renderMetronome = false;
             audioCtx.inputBuffer = nullptr;
             audioCtx.inputStartSample = 0;
+            audioCtx.auxSendABuffer = &offlineAuxSendA;
+            audioCtx.auxSendBBuffer = &offlineAuxSendB;
 
             audioTrackEngine.renderNextBlock(audioCtx, blockBuffer, 0, nullptr);
+        }
+
+        // 2b. Offline Aux Return A (Reverb) & Return B (Delay) Buses (pre-Master FX / EQ / Gain / Limiter)
+        if (hasAnyAuxSendA && numSamples > 0)
+        {
+            juce::AudioBuffer<float> auxAView(offlineAuxSendA.getArrayOfWritePointers(), 2, numSamples);
+            offlineAuxMidi.clear();
+            offlineAuxReverb.processBlock(auxAView, offlineAuxMidi);
+            if (offlineAuxRetGainA > 1.0e-5f)
+            {
+                blockBuffer.addFrom(0, 0, auxAView, 0, 0, numSamples, offlineAuxRetGainA);
+                blockBuffer.addFrom(1, 0, auxAView, 1, 0, numSamples, offlineAuxRetGainA);
+            }
+        }
+        if (hasAnyAuxSendB && numSamples > 0)
+        {
+            juce::AudioBuffer<float> auxBView(offlineAuxSendB.getArrayOfWritePointers(), 2, numSamples);
+            offlineAuxMidi.clear();
+            offlineAuxDelay.processBlock(auxBView, offlineAuxMidi);
+            if (offlineAuxRetGainB > 1.0e-5f)
+            {
+                blockBuffer.addFrom(0, 0, auxBView, 0, 0, numSamples, offlineAuxRetGainB);
+                blockBuffer.addFrom(1, 0, auxBView, 1, 0, numSamples, offlineAuxRetGainB);
+            }
         }
 
         // 3. Master Bus Live FX -> Live Tonal Balance Control 3 6-band Parametric + Dynamic EQ
@@ -10684,6 +11100,85 @@ bool AudioEngine::isTrackMute(int trackIndex) const
     if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
         return false;
     return tracks[(size_t)trackIndex]->isMuted();
+}
+
+void AudioEngine::setTrackAuxSend(int trackIndex, int busIndex, float level)
+{
+    const juce::ScopedLock sl(tracksLock);
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return;
+    tracks[(size_t)trackIndex]->setAuxSendLevel(busIndex, level);
+}
+
+float AudioEngine::getTrackAuxSend(int trackIndex, int busIndex) const
+{
+    const juce::ScopedLock sl(const_cast<juce::CriticalSection&>(tracksLock));
+    if (trackIndex < 0 || trackIndex >= (int)tracks.size() || tracks[(size_t)trackIndex] == nullptr)
+        return 0.0f;
+    return tracks[(size_t)trackIndex]->getAuxSendLevel(busIndex);
+}
+
+void AudioEngine::setAuxReturnLevel(int busIndex, float linearGain)
+{
+    const float clamped = juce::jlimit(0.0f, kMaxLinearGain, linearGain);
+    if (busIndex == 0)
+        auxReturnALevel.store(clamped, std::memory_order_relaxed);
+    else if (busIndex == 1)
+        auxReturnBLevel.store(clamped, std::memory_order_relaxed);
+}
+
+float AudioEngine::getAuxReturnLevel(int busIndex) const noexcept
+{
+    if (busIndex == 0)
+        return auxReturnALevel.load(std::memory_order_relaxed);
+    if (busIndex == 1)
+        return auxReturnBLevel.load(std::memory_order_relaxed);
+    return 0.0f;
+}
+
+void AudioEngine::setAuxReturnMuted(int busIndex, bool muted)
+{
+    if (busIndex == 0)
+        auxReturnAMuted.store(muted, std::memory_order_relaxed);
+    else if (busIndex == 1)
+        auxReturnBMuted.store(muted, std::memory_order_relaxed);
+}
+
+bool AudioEngine::isAuxReturnMuted(int busIndex) const noexcept
+{
+    if (busIndex == 0)
+        return auxReturnAMuted.load(std::memory_order_relaxed);
+    if (busIndex == 1)
+        return auxReturnBMuted.load(std::memory_order_relaxed);
+    return false;
+}
+
+void AudioEngine::setAuxReverbSize(float size)
+{
+    const float clamped = juce::jlimit(0.0f, 1.0f, size);
+    auxReverbSize.store(clamped, std::memory_order_relaxed);
+    auxReverbProcessor.setRoomSize(clamped);
+}
+
+void AudioEngine::setAuxReverbDamping(float damping)
+{
+    const float clamped = juce::jlimit(0.0f, 1.0f, damping);
+    auxReverbDamping.store(clamped, std::memory_order_relaxed);
+    auxReverbProcessor.setDamping(clamped);
+}
+
+void AudioEngine::setAuxDelayTimeMs(float ms)
+{
+    const float clamped = juce::jlimit(1.0f, 2000.0f, ms);
+    auxDelayTimeMs.store(clamped, std::memory_order_relaxed);
+    auxDelayProcessor.setDelayTime(clamped);
+}
+
+void AudioEngine::setAuxDelayFeedback(float fb)
+{
+    const float clamped = juce::jlimit(0.0f, 0.95f, fb);
+    auxDelayFeedback.store(clamped, std::memory_order_relaxed);
+    auxDelayProcessor.setFeedback(clamped);
 }
 
 const InstrumentDefinition* AudioEngine::getInstrumentDefinition(const juce::String& instrumentId) const

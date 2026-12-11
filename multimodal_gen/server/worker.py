@@ -1156,6 +1156,89 @@ _VALID_SCORE_PLAN_TRACK_FIELDS = frozenset(
 _AUTO_GENRE_SENTINELS = frozenset(
     {"", "auto", "auto-detect", "auto_detect", "auto (from prompt)", "auto_from_prompt"}
 )
+_VALID_ORCHESTRAL_STAGE_PRESETS = frozenset({"chamber", "concert", "epic"})
+_SCORE_PLAN_KEY_RE = re.compile(r"^[A-G](#|b)?$")
+
+
+def reconcile_score_plan_overrides(
+    score_plan: Dict[str, Any],
+    *,
+    genre_override: Optional[str] = None,
+    bpm_override: Any = None,
+    key_override: Optional[str] = None,
+    orchestral_stage_preset: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Reconcile request-level overrides non-destructively onto a ``ScorePlanV1`` copy.
+
+    Applied in ``GenerationWorker._execute_task`` BEFORE ``main.run_generation`` builds
+    ``score_plan_context`` so explicit UI/request overrides (``genre_override``,
+    ``bpm_override``, ``key_override``, ``orchestral_stage_preset``) are never silently
+    dropped by the ScorePlan path while keeping the frozen ``score_plan_v1`` schema
+    (``additionalProperties: false``) 100% valid.
+    """
+    reconciled: Dict[str, Any] = json.loads(json.dumps(score_plan))
+
+    if isinstance(genre_override, str):
+        raw_genre = genre_override.strip()
+        if raw_genre and raw_genre.lower() not in _AUTO_GENRE_SENTINELS:
+            try:
+                from ..utils import normalize_genre
+
+                reconciled["genre"] = normalize_genre(raw_genre)
+            except Exception:
+                reconciled["genre"] = raw_genre.lower().replace("-", "_").replace(" ", "_")
+
+    if bpm_override is not None and not isinstance(bpm_override, bool):
+        try:
+            bpm_f = float(bpm_override)
+            if 30.0 <= bpm_f <= 240.0:
+                clamped_bpm = max(30.0, min(220.0, bpm_f))
+                reconciled["bpm"] = (
+                    int(round(clamped_bpm))
+                    if abs(clamped_bpm - round(clamped_bpm)) < 1e-6
+                    else round(clamped_bpm, 2)
+                )
+        except (TypeError, ValueError):
+            pass
+
+    if isinstance(key_override, str):
+        raw_key = key_override.strip()
+        if raw_key:
+            key_low = raw_key.lower()
+            parsed_root = raw_key
+            parsed_mode: Optional[str] = None
+            if key_low.endswith(" minor"):
+                parsed_root = raw_key[:-6].strip()
+                parsed_mode = "minor"
+            elif key_low.endswith(" major"):
+                parsed_root = raw_key[:-6].strip()
+                parsed_mode = "major"
+            elif len(raw_key) >= 2 and raw_key.endswith("m"):
+                parsed_root = raw_key[:-1].strip()
+                parsed_mode = "minor"
+            else:
+                parsed_mode = "major"
+            if parsed_root:
+                norm_root = parsed_root[0].upper() + parsed_root[1:]
+                if _SCORE_PLAN_KEY_RE.match(norm_root):
+                    reconciled["key"] = norm_root
+                    if parsed_mode is not None:
+                        reconciled["mode"] = parsed_mode
+
+    if isinstance(orchestral_stage_preset, str):
+        preset_key = orchestral_stage_preset.strip().lower()
+        if preset_key in _VALID_ORCHESTRAL_STAGE_PRESETS:
+            raw_influences = reconciled.get("influences")
+            influences: List[str] = [
+                str(inf).strip()
+                for inf in (raw_influences if isinstance(raw_influences, list) else [])
+                if str(inf or "").strip()
+                and not str(inf).strip().lower().startswith("orchestral_stage:")
+            ]
+            influences.append(f"orchestral_stage:{preset_key}")
+            reconciled["influences"] = influences
+
+    return reconciled
 
 
 def _format_genre_label(raw_genre: str) -> str:
@@ -2342,6 +2425,17 @@ class GenerationWorker:
                 kwargs["score_plan"] = apply_genre_mix_to_score_plan(
                     kwargs["score_plan"],
                     resolved_mix,
+                )
+
+            # Slice 20B: Reconcile request-level overrides non-destructively onto active
+            # ScorePlan BEFORE vocal pocket carving & run_generation build score_plan_context.
+            if isinstance(kwargs.get("score_plan"), dict):
+                kwargs["score_plan"] = reconcile_score_plan_overrides(
+                    kwargs["score_plan"],
+                    genre_override=kwargs.get("genre_override"),
+                    bpm_override=kwargs.get("bpm_override"),
+                    key_override=kwargs.get("key_override"),
+                    orchestral_stage_preset=kwargs.get("orchestral_stage_preset"),
                 )
 
             # Slice 6.5: Proactive VocalPocketConfig space carving when vocal_pocket is active

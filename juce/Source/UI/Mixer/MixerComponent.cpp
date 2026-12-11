@@ -6,30 +6,57 @@
 
 namespace UI
 {
+    namespace
+    {
+        constexpr int kNoticeBarHeight = 26;
+        constexpr int kTrackStripWidth = 90;
+        constexpr int kReturnStripWidth = 74;
+        constexpr int kMasterStripWidth = 108;
+        constexpr int kSectionSeparatorWidth = 4;
+
+        bool isMessageThreadAvailable() noexcept
+        {
+            auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+            return mm != nullptr && mm->isThisTheMessageThread();
+        }
+    }
+
     MixerComponent::MixerComponent()
     {
-        scopeNoticeLabel.setFont(juce::Font(12.0f));
+        scopeNoticeLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
         scopeNoticeLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
         scopeNoticeLabel.setJustificationType(juce::Justification::centredLeft);
-        scopeNoticeLabel.setText("Scope: Audio Track FX inserts & Tonal Balance EQ run LIVE; MIDI bus FX targets offline backend render.",
-                                 juce::dontSendNotification);
-        scopeNoticeLabel.setTooltip("Linear Audio Track FX inserts and Tonal Balance 6-band EQ run in real time and print into Export Mix WAV. Bus FX targets backend render parity.");
+        scopeNoticeLabel.setText(
+            "Pro Studio Mixer: Live stereo metering, -inf to +12 dB faders, Aux Send A (Reverb) & Send B (Delay), and Master bus.",
+            juce::dontSendNotification);
+        scopeNoticeLabel.setTooltip(
+            "All track faders (-inf..+12 dB), Aux Send A/B Reverb & Delay buses, Audio Track FX inserts, and Master bus run live and print to Export Mix WAV.");
         addAndMakeVisible(scopeNoticeLabel);
 
         addAndMakeVisible(viewport);
         viewport.setViewedComponent(&container, false);
-        viewport.setScrollBarsShown(true, true); // Allow both horizontal and vertical scrolling
-        
-        // Create master strip
-        masterStrip = std::make_unique<ChannelStrip>("Master");
+        viewport.setScrollBarsShown(true, true);
+
+        // Pinned right-hand Aux Return A (Reverb), Aux Return B (Delay), and Master bus strips
+        returnAStrip = std::make_unique<ChannelStrip>("RET A: REV", ChannelStrip::StripRole::AuxReturn);
+        returnAStrip->setAccentColour(AppColours::mpcAccent);
+        addAndMakeVisible(*returnAStrip);
+
+        returnBStrip = std::make_unique<ChannelStrip>("RET B: DLY", ChannelStrip::StripRole::AuxReturn);
+        returnBStrip->setAccentColour(AppColours::mpcAmber);
+        addAndMakeVisible(*returnBStrip);
+
+        masterStrip = std::make_unique<MasterChannelStrip>();
         addAndMakeVisible(*masterStrip);
+
+        bindReturnAndMasterCallbacks();
     }
 
     MixerComponent::~MixerComponent()
     {
         stopTimer();
-        
-        if (projectState)
+
+        if (projectState != nullptr)
             projectState->removeStateListener(this);
     }
 
@@ -37,18 +64,22 @@ namespace UI
     {
         g.fillAll(AppColours::background);
 
-        // Top notice bar subtle divider
+        // Top notice bar
         g.setColour(AppColours::surface);
-        g.fillRect(0, 0, getWidth(), 26);
+        g.fillRect(0, 0, getWidth(), kNoticeBarHeight);
         g.setColour(AppColours::border);
-        g.drawHorizontalLine(26, 0.0f, (float)getWidth());
-        
-        // Draw separator line before master strip
-        if (masterStrip)
+        g.drawHorizontalLine(kNoticeBarHeight, 0.0f, (float)getWidth());
+
+        // Vertical section separators before Returns and before Master
+        if (returnAStrip != nullptr && !returnAStrip->getBounds().isEmpty())
         {
-            auto masterBounds = masterStrip->getBounds();
-            g.setColour(AppColours::border.brighter(0.2f));
-            g.drawVerticalLine(masterBounds.getX() - 2, 26.0f, (float)getHeight());
+            g.setColour(AppColours::border.brighter(0.20f));
+            g.drawVerticalLine(returnAStrip->getX() - 2, (float)kNoticeBarHeight, (float)getHeight());
+        }
+        if (masterStrip != nullptr && !masterStrip->getBounds().isEmpty())
+        {
+            g.setColour(AppColours::border.brighter(0.30f));
+            g.drawVerticalLine(masterStrip->getX() - 2, (float)kNoticeBarHeight, (float)getHeight());
         }
     }
 
@@ -56,183 +87,441 @@ namespace UI
     {
         auto area = getLocalBounds();
 
-        auto noticeArea = area.removeFromTop(26).reduced(10, 0);
+        auto noticeArea = area.removeFromTop(kNoticeBarHeight).reduced(10, 0);
         scopeNoticeLabel.setBounds(noticeArea);
         area.removeFromTop(4);
-        
-        // Reserve space for master strip on the right (88px + 2px separator)
-        static constexpr int masterStripWidth = 90;
-        auto masterArea = area.removeFromRight(masterStripWidth);
-        masterArea.removeFromLeft(2); // separator gap
-        if (masterStrip)
-            masterStrip->setBounds(masterArea);
-        
-        // Channel strips viewport fills the rest
-        viewport.setBounds(area);
-        
-        // Update container size
-        if (strips.size() > 0)
+
+        // Pinned right-hand console section: [RET A: REV] [RET B: DLY] | [MASTER]
+        if (masterStrip != nullptr)
         {
-            int stripWidth = 86;
-            int totalWidth = strips.size() * stripWidth;
-            
-            // Ensure minimum height for strips to be usable
-            int minHeight = 300;
-            int containerHeight = juce::jmax(minHeight, viewport.getHeight() - 16); // -16 for scrollbar
-            
-            container.setBounds(0, 0, totalWidth, containerHeight);
-            
-            // Layout strips
-            for (int i = 0; i < strips.size(); ++i)
-            {
-                strips[i]->setBounds(i * stripWidth, 0, stripWidth, container.getHeight());
-            }
+            auto masterArea = area.removeFromRight(kMasterStripWidth);
+            masterStrip->setBounds(masterArea);
+            area.removeFromRight(kSectionSeparatorWidth);
         }
+
+        if (returnBStrip != nullptr)
+        {
+            auto retBArea = area.removeFromRight(kReturnStripWidth);
+            returnBStrip->setBounds(retBArea);
+        }
+
+        if (returnAStrip != nullptr)
+        {
+            auto retAArea = area.removeFromRight(kReturnStripWidth);
+            returnAStrip->setBounds(retAArea);
+            area.removeFromRight(kSectionSeparatorWidth);
+        }
+
+        // Scrollable track channel strip viewport occupies remaining left area
+        viewport.setBounds(area);
+
+        const int totalWidth = juce::jmax(0, strips.size() * kTrackStripWidth);
+        const bool needsHScroll = totalWidth > viewport.getWidth();
+        const int scrollReserve = needsHScroll ? 12 : 0;
+        const int containerHeight = juce::jmax(250, viewport.getHeight() - scrollReserve);
+
+        container.setBounds(0, 0, totalWidth, containerHeight);
+
+        for (int i = 0; i < strips.size(); ++i)
+            strips[i]->setBounds(i * kTrackStripWidth, 0, kTrackStripWidth, containerHeight);
+    }
+
+    void MixerComponent::bindReturnAndMasterCallbacks()
+    {
+        if (returnAStrip != nullptr)
+        {
+            returnAStrip->onVolumeLinearChanged = [this](float linearGain)
+            {
+                if (projectState != nullptr)
+                    projectState->setAuxReturnLevel(0, linearGain);
+                if (audioEngine != nullptr)
+                    audioEngine->setAuxReturnLevel(0, linearGain);
+            };
+            returnAStrip->getMuteButton().onClick = [this]()
+            {
+                const bool muted = returnAStrip->getMuteButton().getToggleState();
+                if (projectState != nullptr)
+                    projectState->setAuxReturnMuted(0, muted);
+                if (audioEngine != nullptr)
+                    audioEngine->setAuxReturnMuted(0, muted);
+            };
+        }
+
+        if (returnBStrip != nullptr)
+        {
+            returnBStrip->onVolumeLinearChanged = [this](float linearGain)
+            {
+                if (projectState != nullptr)
+                    projectState->setAuxReturnLevel(1, linearGain);
+                if (audioEngine != nullptr)
+                    audioEngine->setAuxReturnLevel(1, linearGain);
+            };
+            returnBStrip->getMuteButton().onClick = [this]()
+            {
+                const bool muted = returnBStrip->getMuteButton().getToggleState();
+                if (projectState != nullptr)
+                    projectState->setAuxReturnMuted(1, muted);
+                if (audioEngine != nullptr)
+                    audioEngine->setAuxReturnMuted(1, muted);
+            };
+        }
+
+        if (masterStrip != nullptr)
+        {
+            masterStrip->onMasterVolumeLinearChanged = [this](float linearGain)
+            {
+                if (projectState != nullptr)
+                    projectState->setMasterVolume(linearGain);
+                if (audioEngine != nullptr)
+                    audioEngine->setMasterVolume(linearGain);
+            };
+            masterStrip->onMasterMuteChanged = [this](bool muted)
+            {
+                if (projectState != nullptr)
+                    projectState->setMasterMuted(muted);
+                if (audioEngine != nullptr)
+                    audioEngine->setMasterMuted(muted);
+            };
+        }
+    }
+
+    void MixerComponent::bindStripCallbacks(int index, ChannelStrip* strip)
+    {
+        if (strip == nullptr)
+            return;
+
+        strip->onSelectionChange = [this, index]()
+        {
+            selectTrack(index);
+        };
+
+        strip->onFxClicked = [this, index]()
+        {
+            selectTrack(index);
+            if (onTrackFxRequested)
+                onTrackFxRequested(index);
+        };
+
+        strip->onVolumeLinearChanged = [this, index](float linearGain)
+        {
+            if (projectState != nullptr)
+                projectState->setTrackVolume(index, linearGain);
+            pushTrackIndexToAudioEngine(index);
+        };
+
+        strip->onSendChanged = [this, index](int busIndex, float level)
+        {
+            if (projectState != nullptr)
+                projectState->setTrackAuxSend(index, busIndex, level);
+            pushTrackIndexToAudioEngine(index);
+        };
+
+        strip->getPanSlider().onValueChange = [this, index, strip]()
+        {
+            if (projectState != nullptr)
+                projectState->setTrackPan(index, (float)strip->getPanSlider().getValue());
+            pushTrackIndexToAudioEngine(index);
+        };
+
+        strip->getWidthSlider().onValueChange = [this, index, strip]()
+        {
+            if (projectState != nullptr)
+                projectState->setTrackStereoWidth(index, (float)strip->getWidthSlider().getValue());
+        };
+
+        strip->getMuteButton().onClick = [this, index, strip]()
+        {
+            if (projectState != nullptr)
+                projectState->setTrackMute(index, strip->getMuteButton().getToggleState());
+            pushTrackIndexToAudioEngine(index);
+        };
+
+        strip->getSoloButton().onClick = [this, index, strip]()
+        {
+            if (projectState != nullptr)
+                projectState->setTrackSolo(index, strip->getSoloButton().getToggleState());
+            pushTrackIndexToAudioEngine(index);
+        };
     }
 
     void MixerComponent::setTracks(const juce::StringArray& trackNames)
     {
         strips.clear();
-        
+
         for (int i = 0; i < trackNames.size(); ++i)
         {
-            auto* strip = new ChannelStrip(trackNames[i]);
+            auto* strip = new ChannelStrip(trackNames[i], ChannelStrip::StripRole::Track);
             container.addAndMakeVisible(strip);
             strips.add(strip);
-            
-            // Selection & Audio Track Live FX shortcut
-            strip->onSelectionChange = [this, i]() {
-                selectTrack(i);
-            };
-            strip->onFxClicked = [this, i]() {
-                selectTrack(i);
-                if (onTrackFxRequested)
-                    onTrackFxRequested(i);
-            };
-            
-            if (projectState)
-            {
-                // Bind sliders to project state
-                // Volume
-                strip->getVolumeSlider().onValueChange = [this, i, strip]() {
-                    projectState->setTrackVolume(i, (float)strip->getVolumeSlider().getValue());
-                };
-                
-                // Pan
-                strip->getPanSlider().onValueChange = [this, i, strip]() {
-                    projectState->setTrackPan(i, (float)strip->getPanSlider().getValue());
-                };
-                
-                // Mute
-                strip->getMuteButton().onClick = [this, i, strip]() {
-                    projectState->setTrackMute(i, strip->getMuteButton().getToggleState());
-                };
-                
-                // Solo
-                strip->getSoloButton().onClick = [this, i, strip]() {
-                    projectState->setTrackSolo(i, strip->getSoloButton().getToggleState());
-                };
-                
-                // Initialize from state
+
+            bindStripCallbacks(i, strip);
+
+            if (projectState != nullptr)
                 updateStripFromState(i);
-            }
         }
-        
-        // Restore selection or default to 0
-        if (selectedTrackIndex >= strips.size()) selectedTrackIndex = 0;
-        selectTrack(selectedTrackIndex);
-        
+
+        if (selectedTrackIndex >= strips.size())
+            selectedTrackIndex = 0;
+        if (strips.size() > 0)
+            selectTrack(selectedTrackIndex);
+
+        updateReturnsAndMasterFromState();
         resized();
+    }
+
+    void MixerComponent::syncTracksFromProjectNow()
+    {
+        if (projectState == nullptr)
+            return;
+
+        std::vector<juce::ValueTree> tracks;
+        auto mixerNode = projectState->getMixerNode();
+        for (const auto& child : mixerNode)
+            if (child.hasType(Project::IDs::TRACK))
+                tracks.push_back(child);
+
+        std::stable_sort(tracks.begin(), tracks.end(), [](const juce::ValueTree& a, const juce::ValueTree& b)
+        {
+            return (int)a.getProperty(Project::IDs::index, 0) < (int)b.getProperty(Project::IDs::index, 0);
+        });
+
+        juce::StringArray names;
+        for (const auto& t : tracks)
+            names.add(t.getProperty(Project::IDs::name).toString());
+
+        setTracks(names);
+        syncAuxAndMasterToAudioEngine();
+        syncAllTrackSendsToAudioEngine();
     }
 
     void MixerComponent::selectTrack(int index)
     {
-        if (index < 0 || index >= strips.size()) return;
-        
+        if (index < 0 || index >= strips.size())
+            return;
+
         selectedTrackIndex = index;
-        
+
         for (int i = 0; i < strips.size(); ++i)
-        {
             strips[i]->setSelected(i == selectedTrackIndex);
-        }
-        
+
         if (onTrackSelected)
             onTrackSelected(selectedTrackIndex);
     }
 
     void MixerComponent::bindToProject(Project::ProjectState& state)
     {
-        if (projectState)
+        if (projectState != nullptr)
             projectState->removeStateListener(this);
-            
+
         projectState = &state;
         projectState->addStateListener(this);
-        
-        // Re-bind existing strips
-        for (int i = 0; i < strips.size(); ++i)
-        {
-            auto* strip = strips[i];
-            
-            strip->getVolumeSlider().onValueChange = [this, i, strip]() {
-                projectState->setTrackVolume(i, (float)strip->getVolumeSlider().getValue());
-            };
-            
-            strip->getPanSlider().onValueChange = [this, i, strip]() {
-                projectState->setTrackPan(i, (float)strip->getPanSlider().getValue());
-            };
-            
-            strip->getMuteButton().onClick = [this, i, strip]() {
-                projectState->setTrackMute(i, strip->getMuteButton().getToggleState());
-            };
-            
-            strip->getSoloButton().onClick = [this, i, strip]() {
-                projectState->setTrackSolo(i, strip->getSoloButton().getToggleState());
-            };
-            
-            updateStripFromState(i);
-        }
+
+        syncTracksFromProjectNow();
     }
 
     void MixerComponent::updateStripFromState(int index)
     {
-        if (!projectState || index < 0 || index >= strips.size()) return;
-        
-        auto trackNode = projectState->getTrackNode(index);
-        if (trackNode.isValid())
-        {
-            auto* strip = strips[index];
-            
-            // Update UI without triggering callbacks
-            juce::ScopedValueSetter<std::function<void()>> volGuard(strip->getVolumeSlider().onValueChange, nullptr);
-            strip->getVolumeSlider().setValue(trackNode.getProperty(Project::IDs::volume, 0.8f));
-            
-            juce::ScopedValueSetter<std::function<void()>> panGuard(strip->getPanSlider().onValueChange, nullptr);
-            strip->getPanSlider().setValue(trackNode.getProperty(Project::IDs::pan, 0.0f));
-            
-            juce::ScopedValueSetter<std::function<void()>> muteGuard(strip->getMuteButton().onClick, nullptr);
-            strip->getMuteButton().setToggleState(trackNode.getProperty(Project::IDs::mute, false), juce::dontSendNotification);
-            
-            juce::ScopedValueSetter<std::function<void()>> soloGuard(strip->getSoloButton().onClick, nullptr);
-            strip->getSoloButton().setToggleState(trackNode.getProperty(Project::IDs::solo, false), juce::dontSendNotification);
-            
-            strip->setName(trackNode.getProperty(Project::IDs::name));
+        if (projectState == nullptr || index < 0 || index >= strips.size())
+            return;
 
-            const bool isAudio = Project::ProjectState::isAudioTrack(trackNode);
-            strip->setIsAudioTrack(isAudio);
-            if (!isAudio)
+        auto trackNode = projectState->findTrackNode(index);
+        if (!trackNode.isValid())
+            return;
+
+        auto* strip = strips[index];
+
+        // Volume (logarithmic dB taper via MixerFaderLaw, preserving linear gain losslessly)
+        const float linearVol = (float)trackNode.getProperty(Project::IDs::volume, 0.8f);
+        strip->setVolumeLinear(linearVol, juce::dontSendNotification);
+
+        // Pan & Width
+        {
+            juce::ScopedValueSetter<std::function<void()>> panGuard(strip->getPanSlider().onValueChange, nullptr);
+            strip->getPanSlider().setValue((double)trackNode.getProperty(Project::IDs::pan, 0.0f), juce::dontSendNotification);
+        }
+        {
+            juce::ScopedValueSetter<std::function<void()>> widthGuard(strip->getWidthSlider().onValueChange, nullptr);
+            strip->getWidthSlider().setValue((double)trackNode.getProperty(Project::IDs::stereoWidth, 1.0f), juce::dontSendNotification);
+        }
+
+        // Aux Sends A (REV) & B (DLY)
+        strip->setSendLevel(0, (float)trackNode.getProperty(Project::IDs::sendA, 0.0f), juce::dontSendNotification);
+        strip->setSendLevel(1, (float)trackNode.getProperty(Project::IDs::sendB, 0.0f), juce::dontSendNotification);
+
+        // Mute & Solo
+        {
+            juce::ScopedValueSetter<std::function<void()>> muteGuard(strip->getMuteButton().onClick, nullptr);
+            strip->getMuteButton().setToggleState((bool)trackNode.getProperty(Project::IDs::mute, false), juce::dontSendNotification);
+        }
+        {
+            juce::ScopedValueSetter<std::function<void()>> soloGuard(strip->getSoloButton().onClick, nullptr);
+            strip->getSoloButton().setToggleState((bool)trackNode.getProperty(Project::IDs::solo, false), juce::dontSendNotification);
+        }
+
+        strip->setName(trackNode.getProperty(Project::IDs::name).toString());
+
+        const bool isAudio = Project::ProjectState::isAudioTrack(trackNode);
+        strip->setIsAudioTrack(isAudio);
+        if (!isAudio)
+        {
+            juce::String instText = trackNode.getProperty(Project::IDs::midiInstrumentName).toString();
+            if (instText.isEmpty())
             {
-                juce::String instText = trackNode.getProperty(Project::IDs::midiInstrumentName).toString();
-                if (instText.isEmpty())
+                const auto instId = trackNode.getProperty(Project::IDs::instrumentId).toString();
+                if (instId == "mpc_pads")
+                    instText = "Sample Pads";
+            }
+            strip->setInstrumentLabel(instText);
+        }
+        else
+        {
+            strip->setInstrumentLabel({});
+        }
+    }
+
+    void MixerComponent::updateReturnsAndMasterFromState()
+    {
+        if (projectState != nullptr)
+        {
+            if (returnAStrip != nullptr)
+            {
+                returnAStrip->setVolumeLinear(projectState->getAuxReturnLevel(0), juce::dontSendNotification);
+                juce::ScopedValueSetter<std::function<void()>> guard(returnAStrip->getMuteButton().onClick, nullptr);
+                returnAStrip->getMuteButton().setToggleState(projectState->isAuxReturnMuted(0), juce::dontSendNotification);
+            }
+            if (returnBStrip != nullptr)
+            {
+                returnBStrip->setVolumeLinear(projectState->getAuxReturnLevel(1), juce::dontSendNotification);
+                juce::ScopedValueSetter<std::function<void()>> guard(returnBStrip->getMuteButton().onClick, nullptr);
+                returnBStrip->getMuteButton().setToggleState(projectState->isAuxReturnMuted(1), juce::dontSendNotification);
+            }
+            if (masterStrip != nullptr)
+            {
+                masterStrip->setMasterVolumeLinear(projectState->getMasterVolume(), juce::dontSendNotification);
+                masterStrip->setMasterMuted(projectState->isMasterMuted(), juce::dontSendNotification);
+            }
+            return;
+        }
+
+        if (audioEngine != nullptr)
+        {
+            if (returnAStrip != nullptr)
+            {
+                returnAStrip->setVolumeLinear(audioEngine->getAuxReturnLevel(0), juce::dontSendNotification);
+                juce::ScopedValueSetter<std::function<void()>> guard(returnAStrip->getMuteButton().onClick, nullptr);
+                returnAStrip->getMuteButton().setToggleState(audioEngine->isAuxReturnMuted(0), juce::dontSendNotification);
+            }
+            if (returnBStrip != nullptr)
+            {
+                returnBStrip->setVolumeLinear(audioEngine->getAuxReturnLevel(1), juce::dontSendNotification);
+                juce::ScopedValueSetter<std::function<void()>> guard(returnBStrip->getMuteButton().onClick, nullptr);
+                returnBStrip->getMuteButton().setToggleState(audioEngine->isAuxReturnMuted(1), juce::dontSendNotification);
+            }
+            if (masterStrip != nullptr)
+            {
+                masterStrip->setMasterVolumeLinear(audioEngine->getMasterVolume(), juce::dontSendNotification);
+                masterStrip->setMasterMuted(audioEngine->isMasterMuted(), juce::dontSendNotification);
+            }
+        }
+    }
+
+    void MixerComponent::pushTrackNodeToAudioEngine(const juce::ValueTree& trackNode)
+    {
+        if (audioEngine == nullptr || !trackNode.isValid())
+            return;
+
+        const float vol = (float)trackNode.getProperty(Project::IDs::volume, 0.8f);
+        const float pan = (float)trackNode.getProperty(Project::IDs::pan, 0.0f);
+        const bool mute = (bool)trackNode.getProperty(Project::IDs::mute, false);
+        const bool solo = (bool)trackNode.getProperty(Project::IDs::solo, false);
+        const float sendA = (float)trackNode.getProperty(Project::IDs::sendA, 0.0f);
+        const float sendB = (float)trackNode.getProperty(Project::IDs::sendB, 0.0f);
+
+        if (Project::ProjectState::isAudioTrack(trackNode))
+        {
+            const int audioTrackId = (int)trackNode.getProperty(Project::IDs::audioTrackId, -1);
+            if (audioTrackId > 0)
+            {
+                auto& ate = audioEngine->getAudioTrackEngine();
+                ate.setTrackVolume(audioTrackId, vol);
+                ate.setTrackPan(audioTrackId, pan);
+                ate.setTrackMute(audioTrackId, mute);
+                ate.setTrackSolo(audioTrackId, solo);
+                ate.setTrackAuxSend(audioTrackId, 0, sendA);
+                ate.setTrackAuxSend(audioTrackId, 1, sendB);
+            }
+            return;
+        }
+
+        const int trackIdx = (int)trackNode.getProperty(Project::IDs::index, 0);
+        const int midiCh = trackNode.hasProperty(Project::IDs::midiChannel)
+            ? (int)trackNode.getProperty(Project::IDs::midiChannel)
+            : trackIdx;
+
+        if (auto* track = audioEngine->getTrack(midiCh))
+        {
+            track->setVolume(vol);
+            track->setPan(pan);
+            track->setMute(mute);
+            track->setSolo(solo);
+            track->setAuxSendLevel(0, sendA);
+            track->setAuxSendLevel(1, sendB);
+        }
+    }
+
+    void MixerComponent::pushTrackIndexToAudioEngine(int index)
+    {
+        if (projectState == nullptr || audioEngine == nullptr)
+            return;
+        auto trackNode = projectState->findTrackNode(index);
+        if (trackNode.isValid())
+            pushTrackNodeToAudioEngine(trackNode);
+    }
+
+    void MixerComponent::syncAuxAndMasterToAudioEngine()
+    {
+        if (projectState == nullptr || audioEngine == nullptr)
+            return;
+
+        audioEngine->setAuxReturnLevel(0, projectState->getAuxReturnLevel(0));
+        audioEngine->setAuxReturnMuted(0, projectState->isAuxReturnMuted(0));
+        audioEngine->setAuxReturnLevel(1, projectState->getAuxReturnLevel(1));
+        audioEngine->setAuxReturnMuted(1, projectState->isAuxReturnMuted(1));
+        audioEngine->setMasterVolume(projectState->getMasterVolume());
+        audioEngine->setMasterMuted(projectState->isMasterMuted());
+    }
+
+    void MixerComponent::syncAllTrackSendsToAudioEngine()
+    {
+        if (projectState == nullptr || audioEngine == nullptr)
+            return;
+
+        auto mixerNode = projectState->getMixerNode();
+        for (const auto& child : mixerNode)
+        {
+            if (!child.hasType(Project::IDs::TRACK))
+                continue;
+
+            const float sendA = (float)child.getProperty(Project::IDs::sendA, 0.0f);
+            const float sendB = (float)child.getProperty(Project::IDs::sendB, 0.0f);
+
+            if (Project::ProjectState::isAudioTrack(child))
+            {
+                const int audioTrackId = (int)child.getProperty(Project::IDs::audioTrackId, -1);
+                if (audioTrackId > 0)
                 {
-                    const auto instId = trackNode.getProperty(Project::IDs::instrumentId).toString();
-                    if (instId == "mpc_pads")
-                        instText = "Sample Pads";
+                    audioEngine->getAudioTrackEngine().setTrackAuxSend(audioTrackId, 0, sendA);
+                    audioEngine->getAudioTrackEngine().setTrackAuxSend(audioTrackId, 1, sendB);
                 }
-                strip->setInstrumentLabel(instText);
             }
             else
             {
-                strip->setInstrumentLabel({});
+                const int trackIdx = (int)child.getProperty(Project::IDs::index, 0);
+                const int midiCh = child.hasProperty(Project::IDs::midiChannel)
+                    ? (int)child.getProperty(Project::IDs::midiChannel)
+                    : trackIdx;
+                audioEngine->setTrackAuxSend(midiCh, 0, sendA);
+                audioEngine->setTrackAuxSend(midiCh, 1, sendB);
             }
         }
     }
@@ -244,42 +533,81 @@ namespace UI
 
         pendingTrackSync = true;
         juce::Component::SafePointer<MixerComponent> safeThis(this);
-        juce::MessageManager::callAsync([safeThis]() {
+        juce::MessageManager::callAsync([safeThis]()
+        {
             if (safeThis == nullptr)
                 return;
             safeThis->pendingTrackSync = false;
-            if (safeThis->projectState == nullptr)
-                return;
-            std::vector<juce::ValueTree> tracks;
-            auto mixerNode = safeThis->projectState->getMixerNode();
-            for (const auto& child : mixerNode)
-                if (child.hasType(Project::IDs::TRACK))
-                    tracks.push_back(child);
-            std::stable_sort(tracks.begin(), tracks.end(), [](const juce::ValueTree& a, const juce::ValueTree& b) {
-                return (int)a.getProperty(Project::IDs::index, 0) < (int)b.getProperty(Project::IDs::index, 0);
-            });
-            juce::StringArray names;
-            for (const auto& t : tracks)
-                names.add(t.getProperty(Project::IDs::name).toString());
-            if (!names.isEmpty())
-                safeThis->setTracks(names);
+            safeThis->syncTracksFromProjectNow();
         });
     }
 
     // ProjectState::Listener overrides
     void MixerComponent::valueTreePropertyChanged(juce::ValueTree& treeWhosePropertyHasChanged, const juce::Identifier& property)
     {
-        juce::ignoreUnused(property);
+        if (treeWhosePropertyHasChanged.hasType(Project::IDs::MIXER))
+        {
+            if (property == Project::IDs::mixerRevision)
+            {
+                syncAuxAndMasterToAudioEngine();
+                syncAllTrackSendsToAudioEngine();
+                if (isMessageThreadAvailable())
+                    updateReturnsAndMasterFromState();
+                scheduleTrackSyncFromProject();
+                return;
+            }
+
+            if (property == Project::IDs::returnALevel
+                || property == Project::IDs::returnAMuted
+                || property == Project::IDs::returnBLevel
+                || property == Project::IDs::returnBMuted
+                || property == Project::IDs::masterVolume
+                || property == Project::IDs::masterMuted)
+            {
+                syncAuxAndMasterToAudioEngine();
+                if (isMessageThreadAvailable())
+                {
+                    updateReturnsAndMasterFromState();
+                }
+                else
+                {
+                    juce::Component::SafePointer<MixerComponent> safeThis(this);
+                    juce::MessageManager::callAsync([safeThis]()
+                    {
+                        if (safeThis != nullptr)
+                            safeThis->updateReturnsAndMasterFromState();
+                    });
+                }
+            }
+            return;
+        }
+
         if (treeWhosePropertyHasChanged.hasType(Project::IDs::TRACK))
         {
-            int index = treeWhosePropertyHasChanged.getProperty(Project::IDs::index);
-            
-            // We need to update on the message thread
-            juce::Component::SafePointer<MixerComponent> safeThis(this);
-            juce::MessageManager::callAsync([safeThis, index]() {
-                if (safeThis != nullptr)
-                    safeThis->updateStripFromState(index);
-            });
+            if (property == Project::IDs::volume
+                || property == Project::IDs::pan
+                || property == Project::IDs::mute
+                || property == Project::IDs::solo
+                || property == Project::IDs::sendA
+                || property == Project::IDs::sendB)
+            {
+                pushTrackNodeToAudioEngine(treeWhosePropertyHasChanged);
+            }
+
+            const int index = (int)treeWhosePropertyHasChanged.getProperty(Project::IDs::index, -1);
+            if (isMessageThreadAvailable())
+            {
+                updateStripFromState(index);
+            }
+            else
+            {
+                juce::Component::SafePointer<MixerComponent> safeThis(this);
+                juce::MessageManager::callAsync([safeThis, index]()
+                {
+                    if (safeThis != nullptr)
+                        safeThis->updateStripFromState(index);
+                });
+            }
         }
     }
 
@@ -298,44 +626,55 @@ namespace UI
         if (childWhichHasBeenRemoved.hasType(Project::IDs::TRACK) && projectState != nullptr)
             scheduleTrackSyncFromProject();
     }
-    void MixerComponent::valueTreeChildOrderChanged(juce::ValueTree& parentTreeWhichHasChanged, int oldIndex, int newIndex) {}
-    void MixerComponent::valueTreeParentChanged(juce::ValueTree& treeWhoseParentHasChanged) {}
+
+    void MixerComponent::valueTreeChildOrderChanged(juce::ValueTree& /*parentTreeWhichHasChanged*/, int /*oldIndex*/, int /*newIndex*/) {}
+    void MixerComponent::valueTreeParentChanged(juce::ValueTree& /*treeWhoseParentHasChanged*/) {}
 
     void MixerComponent::setAudioEngine(mmg::AudioEngine* engine)
     {
         audioEngine = engine;
 
-        if (masterStrip && audioEngine != nullptr)
-        {
-            masterStrip->getVolumeSlider().setRange(0.0, 1.25, 0.01);
-            masterStrip->getVolumeSlider().setDoubleClickReturnValue(true, 1.0);
-            masterStrip->getVolumeSlider().setValue(audioEngine->getMasterGain(), juce::dontSendNotification);
-            masterStrip->getVolumeSlider().onValueChange = [this]() {
-                if (audioEngine != nullptr && masterStrip != nullptr)
-                    audioEngine->setMasterGain((float)masterStrip->getVolumeSlider().getValue());
-            };
-            masterStrip->getMuteButton().setToggleState(audioEngine->isMasterMuted(), juce::dontSendNotification);
-            masterStrip->getMuteButton().onClick = [this]() {
-                if (audioEngine != nullptr && masterStrip != nullptr)
-                    audioEngine->setMasterMuted(masterStrip->getMuteButton().getToggleState());
-            };
-        }
-        
         if (audioEngine != nullptr)
-            startTimerHz(30); // 30 Hz meter polling — matches industry standard
+        {
+            if (projectState != nullptr)
+            {
+                syncAuxAndMasterToAudioEngine();
+                syncAllTrackSendsToAudioEngine();
+            }
+            updateReturnsAndMasterFromState();
+            startTimerHz(30); // 30 Hz stereo meter polling
+        }
         else
+        {
             stopTimer();
+        }
     }
 
     void MixerComponent::timerCallback()
     {
         if (audioEngine == nullptr || !isShowing())
             return;
-        
-        // Check unified global solo state (MIDI tracks OR linear Audio Tracks)
+
+        pollMeters(1.0f / 30.0f);
+    }
+
+    void MixerComponent::triggerMeterPollForTest(float dtSeconds)
+    {
+        if (audioEngine == nullptr)
+            return;
+
+        pollMeters(dtSeconds);
+    }
+
+    void MixerComponent::pollMeters(float dtSeconds)
+    {
+        if (audioEngine == nullptr)
+            return;
+
+        // Check unified global solo state (MIDI/Sample tracks OR linear Audio Tracks)
         bool anySolo = audioEngine->getAudioTrackEngine().hasAnySoloedTrack();
-        int numMidiTracks = audioEngine->getNumTracks();
-        
+        const int numMidiTracks = audioEngine->getNumTracks();
+
         if (!anySolo)
         {
             for (int i = 0; i < numMidiTracks; ++i)
@@ -350,25 +689,27 @@ namespace UI
                 }
             }
         }
-        
-        // Update per-track meters (route Audio Tracks to AudioTrackEngine, MIDI tracks to AudioEngine::Track)
+
+        // Update per-track stereo meters (Audio Tracks -> AudioTrackEngine, MIDI/Sample -> AudioEngine::Track)
         for (int i = 0; i < strips.size(); ++i)
         {
             if (projectState != nullptr && projectState->isTrackAudio(i))
             {
                 const int audioTrackId = projectState->getAudioTrackId(i);
-                float level = 0.0f;
+                mmg::StereoMeterLevels stereo;
                 if (audioTrackId > 0)
                 {
                     const auto meters = audioEngine->getAudioTrackEngine().getTrackMeters(audioTrackId);
                     mmg::AudioTrackConfig cfg;
                     const bool hasCfg = audioEngine->getAudioTrackEngine().getTrackConfig(audioTrackId, cfg);
                     const bool showLiveInput = hasCfg && (cfg.armed || cfg.monitorMode != mmg::AudioMonitorMode::Off);
-                    const float rms = showLiveInput ? juce::jmax(meters.outputRms, meters.inputRms) : meters.outputRms;
-                    const float peak = showLiveInput ? juce::jmax(meters.outputPeak, meters.inputPeak) : meters.outputPeak;
-                    level = juce::jmax(rms, peak * 0.85f);
+                    stereo.rmsL  = showLiveInput ? juce::jmax(meters.outputRmsL,  meters.inputRmsL)  : meters.outputRmsL;
+                    stereo.rmsR  = showLiveInput ? juce::jmax(meters.outputRmsR,  meters.inputRmsR)  : meters.outputRmsR;
+                    stereo.peakL = showLiveInput ? juce::jmax(meters.outputPeakL, meters.inputPeakL) : meters.outputPeakL;
+                    stereo.peakR = showLiveInput ? juce::jmax(meters.outputPeakR, meters.inputPeakR) : meters.outputPeakR;
                 }
-                strips[i]->updateLevel(level);
+                strips[i]->updateStereoLevels(stereo);
+                strips[i]->stepMeterBallistics(dtSeconds);
                 continue;
             }
 
@@ -382,22 +723,35 @@ namespace UI
 
             if (auto* track = audioEngine->getTrack(midiCh))
             {
-                float level = 0.0f;
-                if (anySolo && !track->isSoloed())
-                    level = 0.0f; // Muted by solo — show 0
-                else
-                    level = track->getRmsLevel();
-                strips[i]->updateLevel(level);
+                const mmg::StereoMeterLevels stereo = (anySolo && !track->isSoloed())
+                    ? mmg::StereoMeterLevels {}
+                    : track->getStereoLevels();
+                strips[i]->updateStereoLevels(stereo);
             }
             else
             {
-                strips[i]->updateLevel(0.0f);
+                strips[i]->updateStereoLevels(mmg::StereoMeterLevels {});
             }
+            strips[i]->stepMeterBallistics(dtSeconds);
         }
-        
-        // Update master strip
-        if (masterStrip)
-            masterStrip->updateLevel(audioEngine->getMasterRmsLevel());
+
+        // Update Aux Return A (Reverb) & Return B (Delay) stereo meters
+        if (returnAStrip != nullptr)
+        {
+            returnAStrip->updateStereoLevels(audioEngine->getAuxReturnStereoLevels(0));
+            returnAStrip->stepMeterBallistics(dtSeconds);
+        }
+        if (returnBStrip != nullptr)
+        {
+            returnBStrip->updateStereoLevels(audioEngine->getAuxReturnStereoLevels(1));
+            returnBStrip->stepMeterBallistics(dtSeconds);
+        }
+
+        // Update Master bus stereo meter & peak readout
+        if (masterStrip != nullptr)
+        {
+            masterStrip->updateStereoLevels(audioEngine->getMasterStereoLevels());
+            masterStrip->stepMeterBallistics(dtSeconds);
+        }
     }
 }
-

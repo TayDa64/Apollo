@@ -1271,6 +1271,14 @@ void AudioTrackEngine::releaseResources()
                 t->inputRms.store(0.0f, std::memory_order_relaxed);
                 t->outputPeak.store(0.0f, std::memory_order_relaxed);
                 t->outputRms.store(0.0f, std::memory_order_relaxed);
+                t->inputPeakL.store(0.0f, std::memory_order_relaxed);
+                t->inputPeakR.store(0.0f, std::memory_order_relaxed);
+                t->inputRmsL.store(0.0f, std::memory_order_relaxed);
+                t->inputRmsR.store(0.0f, std::memory_order_relaxed);
+                t->outputPeakL.store(0.0f, std::memory_order_relaxed);
+                t->outputPeakR.store(0.0f, std::memory_order_relaxed);
+                t->outputRmsL.store(0.0f, std::memory_order_relaxed);
+                t->outputRmsR.store(0.0f, std::memory_order_relaxed);
             }
         }
     }
@@ -1352,7 +1360,7 @@ void AudioTrackEngine::addOrUpdateTrack(const AudioTrackConfig& config)
 
     if (config.name.isNotEmpty())
         track->setNameLocked(config.name);
-    track->volume.store(juce::jlimit(0.0f, 1.5f, config.volume), std::memory_order_relaxed);
+    track->volume.store(juce::jlimit(0.0f, kMaxLinearGain, config.volume), std::memory_order_relaxed);
     track->pan.store(juce::jlimit(-1.0f, 1.0f, config.pan), std::memory_order_relaxed);
     track->muted.store(config.muted, std::memory_order_relaxed);
     track->soloed.store(config.soloed, std::memory_order_relaxed);
@@ -1366,6 +1374,8 @@ void AudioTrackEngine::addOrUpdateTrack(const AudioTrackConfig& config)
     track->inputChannelIndex.store(juce::jmax(0, config.inputChannelIndex), std::memory_order_relaxed);
     track->isStereoInput.store(config.isStereoInput, std::memory_order_relaxed);
     track->monitorMode.store(static_cast<int>(config.monitorMode), std::memory_order_relaxed);
+    track->sendA.store(juce::jlimit(0.0f, 1.0f, config.sendA), std::memory_order_relaxed);
+    track->sendB.store(juce::jlimit(0.0f, 1.0f, config.sendB), std::memory_order_relaxed);
 }
 
 bool AudioTrackEngine::removeTrack(int trackId)
@@ -1466,6 +1476,8 @@ bool AudioTrackEngine::getTrackConfig(int trackId, AudioTrackConfig& outConfig) 
     outConfig.inputChannelIndex = t->inputChannelIndex.load(std::memory_order_relaxed);
     outConfig.isStereoInput = t->isStereoInput.load(std::memory_order_relaxed);
     outConfig.monitorMode = static_cast<AudioMonitorMode>(t->monitorMode.load(std::memory_order_relaxed));
+    outConfig.sendA = t->sendA.load(std::memory_order_relaxed);
+    outConfig.sendB = t->sendB.load(std::memory_order_relaxed);
     return true;
 }
 
@@ -1482,7 +1494,7 @@ void AudioTrackEngine::setTrackName(int trackId, const juce::String& name)
 void AudioTrackEngine::setTrackVolume(int trackId, float volume)
 {
     if (auto t = findTrack(trackId))
-        t->volume.store(juce::jlimit(0.0f, 1.5f, volume), std::memory_order_relaxed);
+        t->volume.store(juce::jlimit(0.0f, kMaxLinearGain, volume), std::memory_order_relaxed);
 }
 
 void AudioTrackEngine::setTrackPan(int trackId, float pan)
@@ -1659,6 +1671,49 @@ void AudioTrackEngine::setTrackMonitorMode(int trackId, AudioMonitorMode mode)
 {
     if (auto t = findTrack(trackId))
         t->monitorMode.store(static_cast<int>(mode), std::memory_order_relaxed);
+}
+
+void AudioTrackEngine::setTrackAuxSend(int trackId, int busIndex, float level)
+{
+    if (auto t = findTrack(trackId))
+    {
+        const float clamped = juce::jlimit(0.0f, 1.0f, level);
+        if (busIndex == 0)
+            t->sendA.store(clamped, std::memory_order_relaxed);
+        else if (busIndex == 1)
+            t->sendB.store(clamped, std::memory_order_relaxed);
+    }
+}
+
+float AudioTrackEngine::getTrackAuxSend(int trackId, int busIndex) const
+{
+    if (auto t = findTrack(trackId))
+    {
+        if (busIndex == 0)
+            return t->sendA.load(std::memory_order_relaxed);
+        if (busIndex == 1)
+            return t->sendB.load(std::memory_order_relaxed);
+    }
+    return 0.0f;
+}
+
+bool AudioTrackEngine::hasAnyActiveAuxSend(int busIndex) const
+{
+    auto snapshot = getTracksSnapshot();
+    if (!snapshot)
+        return false;
+
+    for (const auto& t : *snapshot)
+    {
+        if (!t || t->muted.load(std::memory_order_relaxed))
+            continue;
+        const float level = (busIndex == 0)
+            ? t->sendA.load(std::memory_order_relaxed)
+            : (busIndex == 1 ? t->sendB.load(std::memory_order_relaxed) : 0.0f);
+        if (level > 1.0e-4f)
+            return true;
+    }
+    return false;
 }
 
 //==============================================================================
@@ -1957,7 +2012,7 @@ bool AudioTrackEngine::setTrackFXChain(int trackId, const juce::var& chainJson)
     if (isEmptyRequest)
     {
         if (!curChain)
-            return true; // Already empty — zero-churn no-op
+            return true; // Already empty - zero-churn no-op
         if (auto oldChain = track->swapFxChainSnapshot(nullptr))
             retireFxChain(std::move(oldChain));
         return true;
@@ -2068,6 +2123,14 @@ void AudioTrackEngine::resetAllTrackDspStates()
         t->inputRms.store(0.0f, std::memory_order_relaxed);
         t->outputPeak.store(0.0f, std::memory_order_relaxed);
         t->outputRms.store(0.0f, std::memory_order_relaxed);
+        t->inputPeakL.store(0.0f, std::memory_order_relaxed);
+        t->inputPeakR.store(0.0f, std::memory_order_relaxed);
+        t->inputRmsL.store(0.0f, std::memory_order_relaxed);
+        t->inputRmsR.store(0.0f, std::memory_order_relaxed);
+        t->outputPeakL.store(0.0f, std::memory_order_relaxed);
+        t->outputPeakR.store(0.0f, std::memory_order_relaxed);
+        t->outputRmsL.store(0.0f, std::memory_order_relaxed);
+        t->outputRmsR.store(0.0f, std::memory_order_relaxed);
     }
 }
 
@@ -2093,6 +2156,14 @@ AudioTrackMeters AudioTrackEngine::getTrackMeters(int trackId) const
         m.inputRms = t->inputRms.load(std::memory_order_relaxed);
         m.outputPeak = t->outputPeak.load(std::memory_order_relaxed);
         m.outputRms = t->outputRms.load(std::memory_order_relaxed);
+        m.inputPeakL = t->inputPeakL.load(std::memory_order_relaxed);
+        m.inputPeakR = t->inputPeakR.load(std::memory_order_relaxed);
+        m.inputRmsL = t->inputRmsL.load(std::memory_order_relaxed);
+        m.inputRmsR = t->inputRmsR.load(std::memory_order_relaxed);
+        m.outputPeakL = t->outputPeakL.load(std::memory_order_relaxed);
+        m.outputPeakR = t->outputPeakR.load(std::memory_order_relaxed);
+        m.outputRmsL = t->outputRmsL.load(std::memory_order_relaxed);
+        m.outputRmsR = t->outputRmsR.load(std::memory_order_relaxed);
     }
     return m;
 }
@@ -2976,7 +3047,7 @@ std::vector<std::pair<int, AudioClipData>> AudioTrackEngine::finishRecording(boo
 std::vector<LiveRecordingSnapshot> AudioTrackEngine::getLiveRecordingSnapshots() const
 {
     std::vector<LiveRecordingSnapshot> snapshots;
-    // O(1) snapshot grab — NEVER holds any lock across heap allocations or peak copying,
+    // O(1) snapshot grab - NEVER holds any lock across heap allocations or peak copying,
     // so 30-60 Hz UI waveform polling NEVER contends with audio-thread WAV recording!
     auto sessions = getRecordingsSnapshot();
     if (!sessions || sessions->empty())
@@ -3487,10 +3558,15 @@ bool AudioTrackEngine::renderClipToBuffer(const ClipEntry& entry,
 void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                                        juce::AudioBuffer<float>& outputBuffer,
                                        int outputStartSample,
-                                       float* outVocalRmsSqSum)
+                                       float* outVocalRmsSqSum,
+                                       juce::AudioBuffer<float>* auxSendABuf,
+                                       juce::AudioBuffer<float>* auxSendBBuf)
 {
     if (outVocalRmsSqSum != nullptr)
         *outVocalRmsSqSum = 0.0f;
+
+    juce::AudioBuffer<float>* effectiveAuxSendA = (auxSendABuf != nullptr) ? auxSendABuf : ctx.auxSendABuffer;
+    juce::AudioBuffer<float>* effectiveAuxSendB = (auxSendBBuf != nullptr) ? auxSendBBuf : ctx.auxSendBBuffer;
 
     const int numSamples = ctx.numSamples;
     const double sr = (ctx.sampleRate > 0.0) ? ctx.sampleRate : preparedSampleRate.load(std::memory_order_acquire);
@@ -3592,6 +3668,10 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                 const float rmsR = inputScratch.getRMSLevel(1, 0, numSamples);
                 track->inputPeak.store(juce::jmax(peakL, peakR), std::memory_order_relaxed);
                 track->inputRms.store(0.5f * (rmsL + rmsR), std::memory_order_relaxed);
+                track->inputPeakL.store(peakL, std::memory_order_relaxed);
+                track->inputPeakR.store(peakR, std::memory_order_relaxed);
+                track->inputRmsL.store(rmsL, std::memory_order_relaxed);
+                track->inputRmsR.store(rmsR, std::memory_order_relaxed);
 
                 // 2. Lock-free multi-track 24-bit WAV recording write.
                 // recordingWriterLock is NEVER held by UI polling (getLiveRecordingSnapshots),
@@ -3627,6 +3707,10 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
             {
                 track->inputPeak.store(0.0f, std::memory_order_relaxed);
                 track->inputRms.store(0.0f, std::memory_order_relaxed);
+                track->inputPeakL.store(0.0f, std::memory_order_relaxed);
+                track->inputPeakR.store(0.0f, std::memory_order_relaxed);
+                track->inputRmsL.store(0.0f, std::memory_order_relaxed);
+                track->inputRmsR.store(0.0f, std::memory_order_relaxed);
             }
 
             auto fxChain = track->getFxChainSnapshot();
@@ -3656,6 +3740,10 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                 track->fxStateDirty = false;
                 track->outputPeak.store(0.0f, std::memory_order_relaxed);
                 track->outputRms.store(0.0f, std::memory_order_relaxed);
+                track->outputPeakL.store(0.0f, std::memory_order_relaxed);
+                track->outputPeakR.store(0.0f, std::memory_order_relaxed);
+                track->outputRmsL.store(0.0f, std::memory_order_relaxed);
+                track->outputRmsR.store(0.0f, std::memory_order_relaxed);
                 continue;
             }
 
@@ -3740,6 +3828,10 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                 track->fxStateDirty = false;
                 track->outputPeak.store(0.0f, std::memory_order_relaxed);
                 track->outputRms.store(0.0f, std::memory_order_relaxed);
+                track->outputPeakL.store(0.0f, std::memory_order_relaxed);
+                track->outputPeakR.store(0.0f, std::memory_order_relaxed);
+                track->outputRmsL.store(0.0f, std::memory_order_relaxed);
+                track->outputRmsR.store(0.0f, std::memory_order_relaxed);
                 continue;
             }
 
@@ -3807,9 +3899,37 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
 
             track->outputPeak.store(juce::jmax(outPeakL, outPeakR), std::memory_order_relaxed);
             track->outputRms.store(outRms, std::memory_order_relaxed);
+            track->outputPeakL.store(outPeakL, std::memory_order_relaxed);
+            track->outputPeakR.store(outPeakR, std::memory_order_relaxed);
+            track->outputRmsL.store(outRmsL, std::memory_order_relaxed);
+            track->outputRmsR.store(outRmsR, std::memory_order_relaxed);
 
             if (track->vocalTrackHint.load(std::memory_order_relaxed))
                 vocalRmsSqSum += outRms * outRms;
+
+            // Tap post-FX / post-fader / post-pan signal into Aux Send A (Reverb) & Send B (Delay) buses
+            if (effectiveAuxSendA != nullptr
+                && effectiveAuxSendA->getNumChannels() >= 2
+                && effectiveAuxSendA->getNumSamples() >= numSamples)
+            {
+                const float sA = track->sendA.load(std::memory_order_relaxed);
+                if (sA > 1.0e-5f)
+                {
+                    effectiveAuxSendA->addFrom(0, 0, trackMixScratch, 0, 0, numSamples, sA);
+                    effectiveAuxSendA->addFrom(1, 0, trackMixScratch, 1, 0, numSamples, sA);
+                }
+            }
+            if (effectiveAuxSendB != nullptr
+                && effectiveAuxSendB->getNumChannels() >= 2
+                && effectiveAuxSendB->getNumSamples() >= numSamples)
+            {
+                const float sB = track->sendB.load(std::memory_order_relaxed);
+                if (sB > 1.0e-5f)
+                {
+                    effectiveAuxSendB->addFrom(0, 0, trackMixScratch, 0, 0, numSamples, sB);
+                    effectiveAuxSendB->addFrom(1, 0, trackMixScratch, 1, 0, numSamples, sB);
+                }
+            }
 
             // 6. Sum into master output buffer
             const int outChannels = outputBuffer.getNumChannels();

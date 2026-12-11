@@ -19,6 +19,7 @@ any protected monoliths or breaking the frozen ``ScorePlanV1`` JSON Schema:
 from __future__ import annotations
 
 import contextvars
+import json
 import math
 import random
 import re
@@ -26,7 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from mido import MetaMessage, MidiFile, MidiTrack
+from mido import Message, MetaMessage, MidiFile, MidiTrack
 
 from .arranger import Arrangement, SectionType
 from .articulation_translator import (
@@ -50,12 +51,20 @@ from .ethiopian_sot import (
 from .genre_harmony import generate_section_chord_map, voice_lead_chord_sequence
 from .groove_clock import MasterGrooveClock
 from .groove_templates import GrooveTemplate
+from .orchestral_stage import (
+    apply_stage_ride,
+    get_stage_profile,
+    midi_pan_from_unit,
+    normalize_stage_role,
+    resolve_stage_profile_name,
+)
 from .phrase_composer import (
     PhraseNote,
     compose_bass_section,
     compose_drum_section,
     compose_harmony_section,
     compose_melody_section,
+    compose_timpani_section,
 )
 from .prompt_parser import ParsedPrompt
 from .tension_arc import TensionArc, TensionPoint
@@ -297,6 +306,9 @@ class ScorePlanExecutionContext:
     bass_kick_mode: Optional[str] = None
     is_duet_mode: bool = False
     archetype_id: Optional[str] = None
+    mastering: Dict[str, Any] = field(default_factory=dict)
+    orchestral_stage_preset: Optional[str] = None
+    filter_cutoff_by_bar: List[float] = field(default_factory=list)
 
     def chord_for_bar(self, bar_1based: int) -> ParsedChord:
         if bar_1based in self.chord_map_by_bar:
@@ -330,9 +342,14 @@ _INSTRUMENT_GM_PROGRAMS: Dict[str, int] = {
     "wurlitzer": 5,
     "clavinet": 7,
     "celesta": 8,
+    "glockenspiel": 9,
     "vibraphone": 11,
     "vibe": 11,
     "marimba": 12,
+    "xylophone": 13,
+    "tubular_bells": 14,
+    "chimes": 14,
+    "orchestral_chimes": 14,
     "organ": 16,
     "hammond": 16,
     "hammond_organ": 16,
@@ -368,15 +385,19 @@ _INSTRUMENT_GM_PROGRAMS: Dict[str, int] = {
     "violin": 40,
     "viola": 41,
     "cello": 42,
+    "double_bass": 43,
+    "tremolo_strings": 44,
     "pizzicato_strings": 45,
     "harp": 46,
     "timpani": 47,
     "strings": 48,
     "string_ensemble": 48,
     "string_quartet": 48,
+    "slow_strings": 49,
     "choir": 52,
     "trumpet": 56,
     "trombone": 57,
+    "tuba": 58,
     "french_horn": 60,
     "brass": 61,
     "horns": 61,
@@ -389,7 +410,11 @@ _INSTRUMENT_GM_PROGRAMS: Dict[str, int] = {
     "saxophone": 66,
     "tenor_sax": 66,
     "oboe": 68,
+    "english_horn": 69,
+    "cor_anglais": 69,
+    "bassoon": 70,
     "clarinet": 71,
+    "piccolo": 72,
     "flute": 73,
     "synth_flute": 73,
     "whistle": 73,
@@ -445,6 +470,7 @@ _IMPLICIT_CHORD_INSTRUMENT_BY_GENRE: Dict[str, Tuple[str, int]] = {
     "amapiano": ("rhodes", 4),
     "tezeta_6_8": ("organ", 16),
     "cinematic": ("strings", 48),
+    "classical": ("strings", 48),
     "ambient": ("warm_pad", 89),
     "pop": ("piano", 0),
     "soul": ("rhodes", 4),
@@ -467,6 +493,15 @@ def _norm_token(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().lower()).strip("_")
 
 
+def _is_orchestral_genre(genre: str) -> bool:
+    return normalize_genre(str(genre or "").strip()) in ("cinematic", "classical", "orchestral", "film_score")
+
+
+def _is_timpani_instrument(instrument: str) -> bool:
+    tok = _norm_token(instrument)
+    return "timpani" in tok or "kettledrum" in tok
+
+
 def _effective_section_type(sec_type: str, sec_name: str = "") -> str:
     """Resolve effective musical section type, recognizing Solo sections named in frozen ScorePlanV1."""
     st = str(sec_type or "verse").strip().lower()
@@ -480,8 +515,21 @@ def _resolve_gm_program(role: str, instrument: str, pattern_hint: Optional[str],
     inst_tok = _norm_token(instrument)
     hint_tok = _norm_token(pattern_hint or "")
 
+    # Melodic GM 47 Timpani ALWAYS overrides drum-kit program 0 (even when role == "drums" or "percussion")
+    if _is_timpani_instrument(instrument):
+        return 47
     if role == "drums":
         return 0
+    if inst_tok in ("contrabass", "double_bass"):
+        return 43 if _is_orchestral_genre(genre) else 32
+    if "english_horn" in inst_tok or "cor_anglais" in inst_tok:
+        return 69
+    if "bassoon" in inst_tok:
+        return 70
+    if "tuba" in inst_tok:
+        return 58
+    if "piccolo" in inst_tok:
+        return 72
     if (
         "talkbox" in inst_tok
         or "talk_box" in inst_tok
@@ -513,6 +561,8 @@ def _resolve_gm_program(role: str, instrument: str, pattern_hint: Optional[str],
         if role == "bass" and inst_tok == "bass":
             if genre == "funk":
                 return 36
+            if _is_orchestral_genre(genre):
+                return 43
             if genre in ("ethio_jazz", "jazz", "ethiopian_traditional"):
                 return 32
             if genre in ("g_funk", "house", "trap_soul", "trap", "drill"):
@@ -525,6 +575,8 @@ def _resolve_gm_program(role: str, instrument: str, pattern_hint: Optional[str],
     if role == "bass":
         if genre == "funk":
             return 36
+        if _is_orchestral_genre(genre):
+            return 43
         return 32 if genre in ("ethio_jazz", "jazz") else (38 if genre in ("g_funk", "house", "trap_soul", "trap", "drill") else 33)
     if role == "keys":
         return 4
@@ -570,6 +622,7 @@ def build_arrangement_from_plan(
     )
     from .score_plan_adapter import (
         build_sections_from_plan,
+        extract_mastering_overrides,
         extract_seed,
         resolve_score_plan_genre,
         validate_score_plan,
@@ -708,18 +761,54 @@ def build_arrangement_from_plan(
             continue
     cue_points.sort(key=lambda c: (c.bar, c.cue_type))
 
-    # Tension curve normalized to total_bars
+    # Tension curve normalized to total_bars (honors plan.tension_curve AND sections[].tension!)
     raw_tension = plan.get("tension_curve") or []
     tension_by_bar: List[float] = []
     if raw_tension:
         vals = [max(0.0, min(1.0, float(v))) for v in raw_tension]
         for b in range(total_bars):
-            pos = int(round((b / max(1, total_bars - 1)) * (len(vals) - 1))) if total_bars > 1 else 0
-            tension_by_bar.append(vals[max(0, min(len(vals) - 1, pos))])
+            if total_bars > 1 and len(vals) > 1:
+                pos_f = (b / float(total_bars - 1)) * (len(vals) - 1)
+                lo = int(math.floor(pos_f))
+                hi = min(len(vals) - 1, lo + 1)
+                frac = pos_f - lo
+                t_interp = vals[lo] * (1.0 - frac) + vals[hi] * frac
+                tension_by_bar.append(max(0.0, min(1.0, t_interp)))
+            else:
+                tension_by_bar.append(vals[0])
     else:
-        for sec in sections:
-            t_val = float(getattr(sec.config, "energy_level", 0.5))
+        for i, sec in enumerate(sections):
+            raw_sec = raw_sections[i] if i < len(raw_sections) and isinstance(raw_sections[i], dict) else {}
+            if raw_sec.get("tension") is not None:
+                t_val = max(0.0, min(1.0, float(raw_sec["tension"])))
+            else:
+                t_val = max(0.0, min(1.0, float(getattr(sec.config, "energy_level", 0.5))))
             tension_by_bar.extend([t_val] * sec.bars)
+
+    filter_cutoff_by_bar: List[float] = []
+    for sec in sections:
+        fc_val = max(0.15, min(1.0, float(getattr(sec.config, "filter_cutoff", 0.5))))
+        filter_cutoff_by_bar.extend([fc_val] * sec.bars)
+
+    mastering_overrides = extract_mastering_overrides(plan)
+    if not mastering_overrides:
+        parsed_mastering = getattr(parsed, "mastering_overrides", None) or getattr(parsed, "_apollo_mastering", None)
+        if isinstance(parsed_mastering, dict):
+            mastering_overrides = dict(parsed_mastering)
+
+    orchestral_stage_preset: Optional[str] = None
+    explicit_stage = str(getattr(parsed, "orchestral_stage_preset", "") or "").strip().lower()
+    if explicit_stage in ("chamber", "concert", "epic"):
+        orchestral_stage_preset = explicit_stage
+    else:
+        for inf in plan.get("influences") or []:
+            inf_str = str(inf or "").strip()
+            low_inf = inf_str.lower()
+            if low_inf.startswith("orchestral_stage:") or low_inf.startswith("stage:"):
+                cand_stage = inf_str.split(":", 1)[1].strip().lower()
+                if cand_stage in ("chamber", "concert", "epic"):
+                    orchestral_stage_preset = cand_stage
+                    break
 
     tension_points = [
         TensionPoint(
@@ -758,14 +847,17 @@ def build_arrangement_from_plan(
             if isinstance(act, dict) and act.get("section"):
                 activation[str(act["section"]).strip().lower()] = bool(act.get("active", True))
 
-        if role != "drums" and _is_instrument_avoided(instrument, avoid_instruments):
+        is_timpani = _is_timpani_instrument(instrument)
+
+        if role != "drums" and not is_timpani and _is_instrument_avoided(instrument, avoid_instruments):
             if role == "bass":
                 instrument = "moog_bass" if genre_key in ("g_funk", "house") else "electric_bass"
             else:
                 continue
 
-        # Collapse duplicate drum tracks onto one single unified MasterGrooveClock drum track
-        if role == "drums":
+        # Collapse duplicate Western drum-kit tracks onto one unified MasterGrooveClock track,
+        # but NEVER route orchestral Timpani (GM 47) onto Ch 9 rock drum kit!
+        if role == "drums" and not is_timpani:
             if has_drums_track:
                 continue
             has_drums_track = True
@@ -774,7 +866,7 @@ def build_arrangement_from_plan(
             has_harmonic_track = True
 
         gm_prog = _resolve_gm_program(role, instrument, pattern_hint, genre_key)
-        if role == "drums":
+        if role == "drums" and not is_timpani:
             ch = GM_DRUM_CHANNEL
         else:
             ch = available_channels[ch_cursor % len(available_channels)]
@@ -896,9 +988,9 @@ def build_arrangement_from_plan(
         s for s in track_specs
         if s.role == "lead" and not (is_ethiopian_genre(genre_key) and any(k in _norm_token(s.instrument) for k in ("krar", "begena")))
     ]
-    # Only engage duet mode when at least 2 non-lyre lead tracks actually exist;
-    # never flip duet mode on a single lead track even if prompt/archetype mentions "call and response".
-    is_duet_mode = len(non_lyre_leads) >= 2
+    # Only engage pop 2-bar duet trading when >= 2 non-lyre leads exist in a non-orchestral genre;
+    # orchestral leads (e.g. french_horn + flute) weave genuine symphonic theme + countermelody!
+    is_duet_mode = (len(non_lyre_leads) >= 2) and not _is_orchestral_genre(genre_key)
 
     ctx = ScorePlanExecutionContext(
         genre=genre_key,
@@ -923,6 +1015,9 @@ def build_arrangement_from_plan(
         bass_kick_mode=bass_kick_mode or None,
         is_duet_mode=is_duet_mode,
         archetype_id=archetype_id,
+        mastering=mastering_overrides,
+        orchestral_stage_preset=orchestral_stage_preset,
+        filter_cutoff_by_bar=filter_cutoff_by_bar,
     )
 
     arrangement = Arrangement(
@@ -1760,6 +1855,7 @@ def _build_drum_tracks(
                     section_type=eff_sec_type,
                     section_occurrence=occ,
                     is_duet_mode=ctx.is_duet_mode,
+                    bar_tensions=[ctx.tension_at_bar(bar_cursor + b) for b in range(section.bars)],
                 )
             all_kit.extend(kit_sec)
             all_kebero.extend(keb_sec)
@@ -1778,13 +1874,38 @@ def _build_drum_tracks(
         bar_cursor += section.bars
 
     # Inject bar-aligned cue points (fill, build, drop) on the exact same MasterGrooveClock!
-    # Skip Western drum-kit fills for ethiopian_traditional (zero Western kit).
-    if ctx.genre != "ethiopian_traditional":
+    # Strictly enforce ctx.avoid_drums AND never inject Western rock kit fills/snares/kicks/toms
+    # in orchestral genres (orchestral cues use melodic GM 47 timpani swells & CC11 rides!).
+    avoid_set = {_norm_token(d) for d in ctx.avoid_drums}
+    is_orchestral = _is_orchestral_genre(ctx.genre)
+
+    def _drum_pitch_allowed(pitch: int) -> bool:
+        if "drums" in avoid_set:
+            return False
+        if pitch in (35, 36):
+            return not (is_orchestral or "kick" in avoid_set or "bass_drum" in avoid_set)
+        if pitch in (38, 40):
+            return not (is_orchestral or "snare" in avoid_set or "snare_drum" in avoid_set)
+        if pitch in (37, 39):
+            return not (is_orchestral or "snare" in avoid_set or "clap" in avoid_set or "rim" in avoid_set or "rimshot" in avoid_set)
+        if pitch in (42, 44, 46):
+            return not (is_orchestral or "hihat" in avoid_set or "hi_hat" in avoid_set or "hats" in avoid_set or "open_hihat" in avoid_set or "hihat_roll" in avoid_set)
+        if pitch in (41, 43, 45, 47, 48, 50):
+            return not (is_orchestral or "tom" in avoid_set or "toms" in avoid_set)
+        if pitch in (49, 55, 57):
+            return not ("crash" in avoid_set or "cymbal" in avoid_set)
+        if pitch in (51, 59):
+            return not ("ride" in avoid_set or "cymbal" in avoid_set)
+        return True
+
+    if ctx.genre != "ethiopian_traditional" and "drums" not in avoid_set:
         for cue in ctx.cue_points:
             bar_start = (cue.bar - 1) * clock.ticks_per_bar
             if cue.cue_type == "fill":
                 fill_pitches = [38, 48, 45, 43, 38, 45, 43, 38]
                 for step_i, fp in enumerate(fill_pitches):
+                    if not _drum_pitch_allowed(fp):
+                        continue
                     beat = 2.0 + step_i * 0.25
                     if beat >= clock.beats_per_bar:
                         break
@@ -1792,19 +1913,32 @@ def _build_drum_tracks(
                     v = max(48, min(122, int((62 + step_i * 6) * (0.65 + 0.45 * cue.intensity))))
                     all_kit.append(PhraseNote(fp, st, TICKS_PER_16TH, v, GM_DRUM_CHANNEL, cue.bar, beat))
             elif cue.cue_type == "build":
-                for step_i in range(12):
-                    beat = 1.0 + step_i * 0.25
-                    if beat >= clock.beats_per_bar:
-                        break
-                    st = clock.resolve_tick(bar_start, beat, role="drums", limb="snare", jitter=True)
-                    v = max(42, min(124, int((48 + step_i * 6) * (0.65 + 0.45 * cue.intensity))))
-                    all_kit.append(PhraseNote(38, st, TICKS_PER_16TH, v, GM_DRUM_CHANNEL, cue.bar, beat))
+                if is_orchestral:
+                    # Orchestral suspended cymbal swell on build (never rock snare roll!)
+                    cym = GM_DRUM_NOTES.get("crash", 49)
+                    if _drum_pitch_allowed(cym):
+                        st = clock.resolve_tick(bar_start, max(0.0, clock.beats_per_bar - 1.0), role="drums", limb="crash", jitter=False)
+                        v = max(56, min(114, int(86 * (0.65 + 0.40 * cue.intensity))))
+                        all_kit.append(PhraseNote(cym, st, TICKS_PER_BEAT, v, GM_DRUM_CHANNEL, cue.bar, max(0.0, clock.beats_per_bar - 1.0)))
+                else:
+                    for step_i in range(12):
+                        if not _drum_pitch_allowed(38):
+                            break
+                        beat = 1.0 + step_i * 0.25
+                        if beat >= clock.beats_per_bar:
+                            break
+                        st = clock.resolve_tick(bar_start, beat, role="drums", limb="snare", jitter=True)
+                        v = max(42, min(124, int((48 + step_i * 6) * (0.65 + 0.45 * cue.intensity))))
+                        all_kit.append(PhraseNote(38, st, TICKS_PER_16TH, v, GM_DRUM_CHANNEL, cue.bar, beat))
             elif cue.cue_type == "drop":
                 st = clock.resolve_tick(bar_start, 0.0, role="drums", limb="kick", jitter=False)
-                crash_v = max(72, min(124, int(92 * (0.7 + 0.35 * cue.intensity))))
-                kick_v = max(92, min(127, int(112 * (0.75 + 0.25 * cue.intensity))))
-                all_kit.append(PhraseNote(GM_DRUM_NOTES.get("crash", 49), st, TICKS_PER_BEAT, crash_v, GM_DRUM_CHANNEL, cue.bar, 0.0))
-                all_kit.append(PhraseNote(36, st, TICKS_PER_8TH, kick_v, GM_DRUM_CHANNEL, cue.bar, 0.0))
+                crash_pitch = GM_DRUM_NOTES.get("crash", 49)
+                if _drum_pitch_allowed(crash_pitch):
+                    crash_v = max(72, min(124, int(92 * (0.7 + 0.35 * cue.intensity))))
+                    all_kit.append(PhraseNote(crash_pitch, st, TICKS_PER_BEAT, crash_v, GM_DRUM_CHANNEL, cue.bar, 0.0))
+                if _drum_pitch_allowed(36):
+                    kick_v = max(92, min(127, int(112 * (0.75 + 0.25 * cue.intensity))))
+                    all_kit.append(PhraseNote(36, st, TICKS_PER_8TH, kick_v, GM_DRUM_CHANNEL, cue.bar, 0.0))
 
     # Deduplicate overlapping identical drum hits within 15 ticks
     dedup_kit: List[PhraseNote] = []
@@ -1833,6 +1967,79 @@ def _build_drum_tracks(
             )
         )
     return tracks
+
+
+def _track_filter_cutoff(ctx: ScorePlanExecutionContext) -> Optional[float]:
+    if ctx.mastering.get("brightness_target") is not None:
+        try:
+            return max(0.0, min(1.0, float(ctx.mastering["brightness_target"])))
+        except (TypeError, ValueError):
+            pass
+    if ctx.filter_cutoff_by_bar:
+        return sum(ctx.filter_cutoff_by_bar) / float(len(ctx.filter_cutoff_by_bar))
+    return None
+
+
+def _build_timpani_track(
+    spec: TrackSpec,
+    arrangement: Arrangement,
+    ctx: ScorePlanExecutionContext,
+    clock: MasterGrooveClock,
+    rng: random.Random,
+) -> MidiTrack:
+    """Build a tuned melodic GM 47 Timpani track (NEVER Ch 9 rock drum kit)."""
+    cues_by_bar: Dict[int, List[Tuple[str, float]]] = {}
+    for cue in ctx.cue_points:
+        cues_by_bar.setdefault(cue.bar, []).append((cue.cue_type, cue.intensity))
+
+    raw_notes: List[PhraseNote] = []
+    bar_cursor = 1
+    for sec_idx, section in enumerate(arrangement.sections):
+        sec_name = ctx.section_names[sec_idx] if sec_idx < len(ctx.section_names) else section.section_type.value
+        sec_type = section.section_type.value
+        eff_sec_type = _effective_section_type(sec_type, sec_name)
+        sec_start_tick = (bar_cursor - 1) * clock.ticks_per_bar
+        if spec.is_active_in_section(sec_name, sec_type):
+            sec_energy = float(getattr(section.config, "energy_level", 0.7))
+            bar_root_pcs = [ctx.chord_for_bar(bar_cursor + b_off).bass_pc for b_off in range(section.bars)]
+            bar_tensions = [ctx.tension_at_bar(bar_cursor + b_off) for b_off in range(section.bars)]
+            raw_notes.extend(
+                compose_timpani_section(
+                    key=ctx.key,
+                    clock=clock,
+                    section_start_tick=sec_start_tick,
+                    section_start_bar=bar_cursor,
+                    bars=section.bars,
+                    bar_root_pcs=bar_root_pcs,
+                    energy=sec_energy,
+                    density=spec.density,
+                    channel=spec.midi_channel,
+                    section_type=eff_sec_type,
+                    cue_types_by_bar=cues_by_bar,
+                    bar_tensions=bar_tensions,
+                    rng=rng,
+                )
+            )
+        bar_cursor += section.bars
+
+    translated, cc_events = translate_and_express(
+        raw_notes,
+        role="percussion",
+        instrument="timpani",
+        gm_program=47,
+        genre=ctx.genre,
+        bpm=ctx.bpm,
+        channel=spec.midi_channel,
+        tension_by_bar=ctx.tension_by_bar,
+        filter_cutoff=_track_filter_cutoff(ctx),
+    )
+    return build_expressive_midi_track(
+        translated,
+        cc_events,
+        track_name=spec.track_name or "Percussion: timpani",
+        channel=spec.midi_channel,
+        program=47,
+    )
 
 
 def _build_bass_track(
@@ -1929,6 +2136,7 @@ def _build_bass_track(
                         section_type=eff_sec_type,
                         section_occurrence=occ,
                         is_duet_mode=ctx.is_duet_mode,
+                        bar_tensions=[ctx.tension_at_bar(bar_cursor + b) for b in range(section.bars)],
                     )
                 )
         elif fallbacks.get(sec_idx) == spec.index:
@@ -1964,6 +2172,8 @@ def _build_bass_track(
         bpm=ctx.bpm,
         channel=spec.midi_channel,
         allowed_pitch_classes=allowed_pcs,
+        tension_by_bar=ctx.tension_by_bar,
+        filter_cutoff=_track_filter_cutoff(ctx),
     )
     if motif_cc_events:
         cc_events.extend(motif_cc_events)
@@ -2100,6 +2310,7 @@ def _build_harmonic_track(
                         section_type=eff_sec_type,
                         section_occurrence=occ,
                         is_duet_mode=ctx.is_duet_mode,
+                        bar_tensions=[ctx.tension_at_bar(bar_cursor + b) for b in range(section.bars)],
                     )
                 )
         elif fallbacks.get(sec_idx) == spec.index:
@@ -2136,6 +2347,8 @@ def _build_harmonic_track(
         bpm=ctx.bpm,
         channel=spec.midi_channel,
         allowed_pitch_classes=allowed_pcs,
+        tension_by_bar=ctx.tension_by_bar,
+        filter_cutoff=_track_filter_cutoff(ctx),
     )
     if motif_cc_events:
         cc_events.extend(motif_cc_events)
@@ -2285,6 +2498,8 @@ def _build_lead_track(
                         section_occurrence=occ,
                         is_duet_mode=ctx.is_duet_mode,
                         song_seed=ctx.seed,
+                        bar_tensions=[ctx.tension_at_bar(bar_cursor + b) for b in range(section.bars)],
+                        is_countermelody=(_is_orchestral_genre(ctx.genre) and lead_slot_index >= 1),
                     )
                 )
         bar_cursor += section.bars
@@ -2299,6 +2514,8 @@ def _build_lead_track(
         bpm=ctx.bpm,
         channel=spec.midi_channel,
         allowed_pitch_classes=allowed_pcs,
+        tension_by_bar=ctx.tension_by_bar,
+        filter_cutoff=_track_filter_cutoff(ctx),
     )
     if motif_cc_events:
         cc_events.extend(motif_cc_events)
@@ -2666,6 +2883,118 @@ def _ensure_ensemble_continuity(
     return mid
 
 
+def _resolve_orchestral_stage_role(spec: TrackSpec) -> str:
+    """Map a TrackSpec to its canonical orchestral_stage role for stereo seating."""
+    inst = _norm_token(spec.instrument)
+    role = _norm_token(spec.role)
+    if any(k in inst for k in ("violin", "viola", "cello", "contrabass", "double_bass", "string", "pizzicato", "tremolo", "slow_strings")):
+        return "strings"
+    if "harp" in inst:
+        return "harp"
+    if any(k in inst for k in ("french_horn", "horn", "brass", "trumpet", "trombone", "tuba")):
+        return "brass"
+    if any(k in inst for k in ("choir", "voice", "vocal")):
+        return "choir"
+    if any(k in inst for k in ("timpani", "kettledrum", "tubular_bells", "chimes", "glockenspiel")):
+        return "timpani"
+    if any(k in inst for k in ("flute", "piccolo", "oboe", "english_horn", "cor_anglais", "clarinet", "bassoon", "woodwind")):
+        return "woodwinds"
+    if role == "strings":
+        return "strings"
+    return normalize_stage_role(inst or role)
+
+
+def _apply_orchestral_stage_to_track(
+    track: MidiTrack,
+    *,
+    channel: int,
+    stage_role: str,
+    profile_name: str,
+    arrangement: Arrangement,
+    ctx: ScorePlanExecutionContext,
+) -> None:
+    """Inject ``orchestral_stage:<profile>:<role>`` meta, CC10 seating, and section CC7/CC11 rides."""
+    if channel == GM_DRUM_CHANNEL:
+        return
+    profile = get_stage_profile(profile_name)
+    slot = profile.get_slot(stage_role)
+    pan_cc10 = midi_pan_from_unit(slot.pan)
+
+    # Convert existing track to absolute-tick list
+    existing_events: List[Tuple[int, int, Any]] = []
+    abs_tick = 0
+    for idx, msg in enumerate(track):
+        abs_tick += int(getattr(msg, "time", 0))
+        existing_events.append((abs_tick, idx, msg))
+
+    regular_events = [
+        (t, idx, msg)
+        for t, idx, msg in existing_events
+        if not (getattr(msg, "is_meta", False) and getattr(msg, "type", "") == "end_of_track")
+    ]
+    eot_events = [
+        (t, idx, msg)
+        for t, idx, msg in existing_events
+        if getattr(msg, "is_meta", False) and getattr(msg, "type", "") == "end_of_track"
+    ]
+
+    # Header stage metadata & CC10 stereo seating at tick 0 (ordered before note_on!)
+    stage_events: List[Tuple[int, int, Any]] = [
+        (0, -50, MetaMessage("text", text=f"orchestral_stage:{profile_name}:{stage_role}", time=0)),
+        (0, -49, Message("control_change", channel=channel, control=7, value=slot.cc7_volume, time=0)),
+        (0, -48, Message("control_change", channel=channel, control=10, value=pan_cc10, time=0)),
+    ]
+
+    # Section-level CC7/CC11 dynamic rides blended with bar tension
+    bar_cursor = 1
+    for section in arrangement.sections:
+        sec_type_str = section.section_type.value if hasattr(section.section_type, "value") else str(section.section_type)
+        ride = profile.get_ride(sec_type_str)
+        base_cc7, base_cc11 = apply_stage_ride(slot, ride)
+        sec_tensions = [ctx.tension_at_bar(bar_cursor + b) for b in range(max(1, section.bars))]
+        avg_t = sum(sec_tensions) / float(len(sec_tensions))
+        cc7 = max(48, min(126, int(round(base_cc7 + (avg_t - 0.5) * 16))))
+        cc11 = max(54, min(126, int(round(base_cc11 + (avg_t - 0.5) * 32))))
+        tick = max(0, int(section.start_tick))
+        stage_events.append((tick, -40, Message("control_change", channel=channel, control=7, value=cc7, time=0)))
+        stage_events.append((tick, -39, Message("control_change", channel=channel, control=11, value=cc11, time=0)))
+        bar_cursor += section.bars
+
+    # Keep track_name and program_change at the very front of tick 0
+    def _sort_key(item: Tuple[int, int, Any]) -> Tuple[int, int, int]:
+        t, order_idx, msg = item
+        mtype = getattr(msg, "type", "")
+        if t == 0:
+            if mtype == "track_name":
+                return (0, 0, order_idx)
+            if mtype == "program_change":
+                return (0, 1, order_idx)
+            if mtype == "text":
+                return (0, 2, order_idx)
+            if mtype == "control_change":
+                return (0, 3, order_idx)
+            return (0, 4, order_idx)
+        if mtype == "note_off":
+            return (t, 0, order_idx)
+        if mtype in ("control_change", "pitchwheel", "text"):
+            return (t, 1, order_idx)
+        return (t, 2, order_idx)
+
+    merged = regular_events + stage_events
+    merged.sort(key=_sort_key)
+
+    track.clear()
+    prev_tick = 0
+    for t, _, msg in merged:
+        track.append(msg.copy(time=max(0, int(t) - prev_tick)))
+        prev_tick = int(t)
+
+    eot_tick = max([t for t, _, _ in merged], default=0)
+    if eot_events:
+        eot_tick = max(eot_tick, max(t for t, _, _ in eot_events))
+    track.append(MetaMessage("end_of_track", time=max(0, eot_tick - prev_tick)))
+
+
 def generate_score_plan_midi(
     arrangement: Arrangement,
     parsed: ParsedPrompt,
@@ -2702,7 +3031,62 @@ def generate_score_plan_midi(
             time=0,
         )
     )
+
+    # Emit apollo_mastering:<json> SMF text meta so hybrid_stem_renderer honors ScorePlanV1.mastering
+    mastering_payload: Dict[str, Any] = {}
+    raw_mastering = dict(ctx.mastering or {})
+    parsed_mastering = getattr(parsed, "mastering_overrides", None) or getattr(parsed, "_apollo_mastering", None)
+    if isinstance(parsed_mastering, dict):
+        for k, v in parsed_mastering.items():
+            if k not in raw_mastering and v is not None:
+                raw_mastering[k] = v
+    for m_key in (
+        "target_lufs",
+        "master_ceiling_db",
+        "stem_headroom_db",
+        "brightness_target",
+        "warmth_target",
+        "production_preset",
+    ):
+        if raw_mastering.get(m_key) is not None:
+            mastering_payload[m_key] = raw_mastering[m_key]
+    if mastering_payload:
+        meta.append(
+            MetaMessage(
+                "text",
+                text=f"apollo_mastering:{json.dumps(mastering_payload, sort_keys=True, separators=(',', ':'))}",
+                time=0,
+            )
+        )
     mid.tracks.append(meta)
+
+    is_orchestral = _is_orchestral_genre(ctx.genre) or _is_orchestral_genre(getattr(parsed, "genre", ""))
+    stage_profile_name = "concert"
+    if is_orchestral:
+        explicit_preset = str(
+            getattr(parsed, "orchestral_stage_preset", "") or ctx.orchestral_stage_preset or ""
+        ).strip().lower()
+        if explicit_preset in ("chamber", "concert", "epic"):
+            stage_profile_name = explicit_preset
+        else:
+            stage_profile_name = resolve_stage_profile_name(
+                genre=ctx.genre,
+                prompt=getattr(parsed, "raw_prompt", "") or "",
+                instruments=[s.instrument for s in ctx.track_specs],
+            )
+
+    def _finalize_track(trk: MidiTrack, spec: TrackSpec) -> MidiTrack:
+        if is_orchestral and spec.midi_channel != GM_DRUM_CHANNEL:
+            stage_role = _resolve_orchestral_stage_role(spec)
+            _apply_orchestral_stage_to_track(
+                trk,
+                channel=spec.midi_channel,
+                stage_role=stage_role,
+                profile_name=stage_profile_name,
+                arrangement=arrangement,
+                ctx=ctx,
+            )
+        return trk
 
     anchor_fallbacks = _resolve_section_anchor_fallbacks(arrangement, ctx)
 
@@ -2713,9 +3097,14 @@ def generate_score_plan_midi(
 
     lead_specs = [s for s in ctx.track_specs if s.role == "lead" and not _is_lyre_spec(s)]
     lead_counter = 0
+    avoid_set = {_norm_token(d) for d in ctx.avoid_drums}
 
     for spec in ctx.track_specs:
-        if spec.role == "drums":
+        if _is_timpani_instrument(spec.instrument):
+            mid.tracks.append(
+                _finalize_track(_build_timpani_track(spec, arrangement, ctx, clock, rng), spec)
+            )
+        elif spec.role == "drums":
             for d_trk in _build_drum_tracks(
                 spec,
                 arrangement,
@@ -2728,14 +3117,17 @@ def generate_score_plan_midi(
                 mid.tracks.append(d_trk)
         elif spec.role == "bass":
             mid.tracks.append(
-                _build_bass_track(
+                _finalize_track(
+                    _build_bass_track(
+                        spec,
+                        arrangement,
+                        ctx,
+                        clock,
+                        rng,
+                        anchor_fallbacks=anchor_fallbacks,
+                        custom_motif=motifs_by_role.get("bass"),
+                    ),
                     spec,
-                    arrangement,
-                    ctx,
-                    clock,
-                    rng,
-                    anchor_fallbacks=anchor_fallbacks,
-                    custom_motif=motifs_by_role.get("bass"),
                 )
             )
         elif spec.role in ("keys", "pad", "strings"):
@@ -2747,39 +3139,46 @@ def generate_score_plan_midi(
                 if has_explicit_same_role:
                     role_motif = None
             mid.tracks.append(
-                _build_harmonic_track(
+                _finalize_track(
+                    _build_harmonic_track(
+                        spec,
+                        arrangement,
+                        ctx,
+                        clock,
+                        rng,
+                        anchor_fallbacks=anchor_fallbacks,
+                        custom_motif=role_motif,
+                    ),
                     spec,
-                    arrangement,
-                    ctx,
-                    clock,
-                    rng,
-                    anchor_fallbacks=anchor_fallbacks,
-                    custom_motif=role_motif,
                 )
             )
         elif spec.role == "lead":
             is_lyre = _is_lyre_spec(spec)
             mid.tracks.append(
-                _build_lead_track(
+                _finalize_track(
+                    _build_lead_track(
+                        spec,
+                        arrangement,
+                        ctx,
+                        clock,
+                        rng,
+                        lead_slot_index=0 if is_lyre else lead_counter,
+                        total_lead_tracks=1 if is_lyre else max(1, len(lead_specs)),
+                        custom_motif=None if is_lyre else motifs_by_role.get("lead"),
+                    ),
                     spec,
-                    arrangement,
-                    ctx,
-                    clock,
-                    rng,
-                    lead_slot_index=0 if is_lyre else lead_counter,
-                    total_lead_tracks=1 if is_lyre else max(1, len(lead_specs)),
-                    custom_motif=None if is_lyre else motifs_by_role.get("lead"),
                 )
             )
             if not is_lyre:
                 lead_counter += 1
         elif spec.role == "fx":
             fx_notes: List[PhraseNote] = []
-            for cue in ctx.cue_points:
-                if cue.cue_type == "drop":
-                    bar_start = (cue.bar - 1) * clock.ticks_per_bar
-                    st = clock.resolve_tick(bar_start, 0.0, role="drums", jitter=False)
-                    fx_notes.append(PhraseNote(49, st, TICKS_PER_BEAT, int(84 * cue.intensity), GM_DRUM_CHANNEL, cue.bar, 0.0))
+            if "drums" not in avoid_set and "crash" not in avoid_set and "cymbal" not in avoid_set:
+                for cue in ctx.cue_points:
+                    if cue.cue_type == "drop":
+                        bar_start = (cue.bar - 1) * clock.ticks_per_bar
+                        st = clock.resolve_tick(bar_start, 0.0, role="drums", jitter=False)
+                        fx_notes.append(PhraseNote(49, st, TICKS_PER_BEAT, int(84 * cue.intensity), GM_DRUM_CHANNEL, cue.bar, 0.0))
             if fx_notes:
                 mid.tracks.append(
                     build_expressive_midi_track(

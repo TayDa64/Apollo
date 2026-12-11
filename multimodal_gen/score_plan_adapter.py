@@ -194,6 +194,43 @@ def score_plan_to_parsed_prompt(plan: Dict[str, Any], parser: Optional[PromptPar
         parsed.brightness = float(mastering["brightness_target"])
     if mastering.get("warmth_target") is not None:
         parsed.warmth = float(mastering["warmth_target"])
+    if mastering:
+        setattr(parsed, "mastering_overrides", dict(mastering))
+        setattr(parsed, "_apollo_mastering", dict(mastering))
+        if mastering.get("target_lufs") is not None:
+            setattr(parsed, "target_lufs", float(mastering["target_lufs"]))
+        if mastering.get("master_ceiling_db") is not None:
+            setattr(parsed, "master_ceiling_db", float(mastering["master_ceiling_db"]))
+
+    # Propagate tension curve / section tension overrides cleanly onto ParsedPrompt
+    raw_tension_curve = plan.get("tension_curve")
+    propagated_tension: List[float] = []
+    if isinstance(raw_tension_curve, list) and raw_tension_curve:
+        for val in raw_tension_curve:
+            try:
+                propagated_tension.append(max(0.0, min(1.0, float(val))))
+            except (TypeError, ValueError):
+                continue
+    else:
+        for entry in plan.get("sections", []) or []:
+            if isinstance(entry, dict) and entry.get("tension") is not None:
+                try:
+                    propagated_tension.append(max(0.0, min(1.0, float(entry["tension"]))))
+                except (TypeError, ValueError):
+                    continue
+    if propagated_tension:
+        setattr(parsed, "tension_curve", propagated_tension)
+        parsed.tension_intensity = max(propagated_tension)
+
+    # Propagate optional stage preset hinted via influences ("orchestral_stage:<preset>" or "stage:<preset>")
+    for inf in plan.get("influences") or []:
+        inf_str = str(inf or "").strip()
+        low_inf = inf_str.lower()
+        if low_inf.startswith("orchestral_stage:") or low_inf.startswith("stage:"):
+            preset_val = inf_str.split(":", 1)[1].strip().lower()
+            if preset_val in ("chamber", "concert", "epic"):
+                setattr(parsed, "orchestral_stage_preset", preset_val)
+                break
 
     # Instruments/drums from tracks
     instruments: List[str] = []
@@ -217,6 +254,7 @@ def score_plan_to_parsed_prompt(plan: Dict[str, Any], parser: Optional[PromptPar
 
     constraints = plan.get("constraints") or {}
     if isinstance(constraints, dict):
+        setattr(parsed, "plan_constraints", dict(constraints))
         avoid_insts = constraints.get("avoid_instruments") or []
         avoid_drums = constraints.get("avoid_drums") or []
         if avoid_insts:
@@ -229,6 +267,11 @@ def score_plan_to_parsed_prompt(plan: Dict[str, Any], parser: Optional[PromptPar
             parsed.drum_elements = [
                 drum for drum in parsed.drum_elements if drum not in parsed.excluded_drums
             ]
+        if constraints.get("max_polyphony") is not None:
+            try:
+                setattr(parsed, "max_polyphony", max(1, int(constraints["max_polyphony"])))
+            except (TypeError, ValueError):
+                pass
 
     setattr(parsed, "_apollo_hybrid_stems", True)
     return parsed

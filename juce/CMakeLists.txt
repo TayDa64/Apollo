@@ -220,10 +220,13 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/UI/TrackDeviceStrip.h
     
     # Mixer UI
+    Source/UI/Mixer/MixerFaderLaw.h
     Source/UI/Mixer/LevelMeter.cpp
     Source/UI/Mixer/LevelMeter.h
     Source/UI/Mixer/ChannelStrip.cpp
     Source/UI/Mixer/ChannelStrip.h
+    Source/UI/Mixer/MasterChannelStrip.cpp
+    Source/UI/Mixer/MasterChannelStrip.h
     Source/UI/Mixer/MixerComponent.cpp
     Source/UI/Mixer/MixerComponent.h
     
@@ -1732,6 +1735,113 @@ if(WIN32)
         target_compile_options(ApolloMidiClipRegionsTests PRIVATE /utf-8)
     endif()
     target_link_libraries(ApolloMidiClipRegionsTests PRIVATE ws2_32 winmm ole32)
+endif()
+
+# ==============================================================================
+# Headless C++ E2E Tests (Slice 20A: Pro Studio Mixer - G20A-01..06)
+# ==============================================================================
+juce_add_console_app(ApolloStudioMixerTests
+    PRODUCT_NAME "ApolloStudioMixerTests"
+)
+
+target_sources(ApolloStudioMixerTests PRIVATE
+    tests/StudioMixerTests.cpp
+    Source/Project/ProjectState.cpp
+    Source/Project/ProjectState.h
+    Source/Audio/AudioEngine.cpp
+    Source/Audio/AudioEngine.h
+    Source/Audio/ApolloAnalogSynth.cpp
+    Source/Audio/ApolloAnalogSynth.h
+    Source/Audio/HostedPluginInstrument.cpp
+    Source/Audio/HostedPluginInstrument.h
+    Source/Audio/PluginHostManager.cpp
+    Source/Audio/PluginHostManager.h
+    Source/Audio/InstrumentCatalog.cpp
+    Source/Audio/InstrumentCatalog.h
+    Source/Audio/AudioTrackEngine.cpp
+    Source/Audio/AudioTrackEngine.h
+    Source/Audio/StemLoudnessAnalyzer.h
+    Source/Audio/IndependentAudioInput.cpp
+    Source/Audio/IndependentAudioInput.h
+    Source/Audio/MidiPlayer.cpp
+    Source/Audio/MidiPlayer.h
+    Source/Audio/SimpleSynthVoice.h
+    Source/Audio/SamplerInstrument.cpp
+    Source/Audio/SamplerInstrument.h
+    Source/Audio/SF2Instrument.cpp
+    Source/Audio/SF2Instrument.h
+    Source/Audio/SFZParser.cpp
+    Source/Audio/SFZParser.h
+    Source/Audio/SFZInstrument.cpp
+    Source/Audio/SFZInstrument.h
+    Source/Audio/MixerGraph.cpp
+    Source/Audio/MixerGraph.h
+    Source/Audio/Processors/GainProcessor.cpp
+    Source/Audio/Processors/PanProcessor.cpp
+    Source/Audio/Processors/MSProcessor.cpp
+    Source/Audio/Processors/ClipperProcessor.h
+    Source/Audio/Processors/TransientShaperProcessor.h
+    Source/Audio/Processors/MultibandProcessor.h
+    Source/Audio/Processors/TonalBalanceEQProcessor.cpp
+    Source/Audio/MpcNoteRepeatEngine.cpp
+    Source/Audio/MpcNoteRepeatEngine.h
+    Source/Audio/MpcPadSampler.cpp
+    Source/Audio/MpcPadSampler.h
+    Source/Audio/MpcSampleChopper.cpp
+    Source/Audio/MpcSampleChopper.h
+    Source/Audio/AkaiMpcController.cpp
+    Source/Audio/AkaiMpcController.h
+    Source/Audio/ExpansionInstrumentLoader.cpp
+    Source/Audio/ExpansionInstrumentLoader.h
+    Source/UI/Mixer/MixerFaderLaw.h
+    Source/UI/Mixer/LevelMeter.cpp
+    Source/UI/Mixer/LevelMeter.h
+    Source/UI/Mixer/ChannelStrip.cpp
+    Source/UI/Mixer/ChannelStrip.h
+    Source/UI/Mixer/MasterChannelStrip.cpp
+    Source/UI/Mixer/MasterChannelStrip.h
+    Source/UI/Mixer/MixerComponent.cpp
+    Source/UI/Mixer/MixerComponent.h
+    Source/UI/TrackList/TrackHeaderComponent.cpp
+    Source/UI/TrackList/TrackHeaderComponent.h
+)
+
+target_include_directories(ApolloStudioMixerTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source
+)
+
+target_link_libraries(ApolloStudioMixerTests PRIVATE
+    juce::juce_core
+    juce::juce_data_structures
+    juce::juce_events
+    juce::juce_audio_basics
+    juce::juce_audio_devices
+    juce::juce_audio_formats
+    juce::juce_audio_processors
+    juce::juce_audio_utils
+    juce::juce_dsp
+    juce::juce_graphics
+    juce::juce_gui_basics
+    juce::juce_gui_extra
+    PUBLIC
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags
+)
+
+target_compile_definitions(ApolloStudioMixerTests PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_DIRECT2D=0
+    JUCE_PLUGINHOST_VST3=1
+    JUCE_VST3_CAN_REPLACE_VST2=0
+)
+
+if(WIN32)
+    target_compile_definitions(ApolloStudioMixerTests PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN JUCE_ASIO=1)
+    if(MSVC)
+        target_compile_options(ApolloStudioMixerTests PRIVATE /utf-8)
+    endif()
+    target_link_libraries(ApolloStudioMixerTests PRIVATE winmm ole32)
 endif()
 
 # ==============================================================================

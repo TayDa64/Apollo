@@ -9,6 +9,7 @@
 */
 
 #include "DawToolExecutor.h"
+#include "../UI/Mixer/MixerFaderLaw.h"
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <algorithm>
 #include <cmath>
@@ -41,10 +42,10 @@ namespace Project
 
         float dbToClampedLinearGain(float db)
         {
-            const float clampedDb = juce::jlimit(-60.0f, 6.0f, db);
+            const float clampedDb = juce::jlimit(UI::MixerFaderLaw::kMinGainDb, UI::MixerFaderLaw::kMaxGainDb, db);
             if (clampedDb <= -59.9f)
                 return 0.0f;
-            return juce::jlimit(0.0f, 1.5f, juce::Decibels::decibelsToGain(clampedDb, -60.0f));
+            return juce::jlimit(0.0f, UI::MixerFaderLaw::kMaxLinearGain, juce::Decibels::decibelsToGain(clampedDb, -60.0f));
         }
 
         juce::String normalizeFxAlias(const juce::String& raw)
@@ -729,12 +730,12 @@ namespace Project
                         const float baseVol = (newVol > 0.0001f)
                             ? newVol
                             : juce::Decibels::decibelsToGain(-60.0f);
-                        newVol = juce::jlimit(0.0f, 1.5f, baseVol * juce::Decibels::decibelsToGain(deltaDb));
+                        newVol = juce::jlimit(0.0f, Project::ProjectState::kMaxLinearGain, baseVol * juce::Decibels::decibelsToGain(deltaDb));
                         hasValidParam = true;
                     }
                     else if (params->hasProperty("volume"))
                     {
-                        newVol = juce::jlimit(0.0f, 1.5f, (float)(double)params->getProperty("volume"));
+                        newVol = juce::jlimit(0.0f, Project::ProjectState::kMaxLinearGain, (float)(double)params->getProperty("volume"));
                         hasValidParam = true;
                     }
 

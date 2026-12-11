@@ -21,6 +21,8 @@
 #include "IndependentAudioInput.h"
 #include "MixerGraph.h"
 #include "Processors/TonalBalanceEQProcessor.h"
+#include "Processors/ReverbProcessor.h"
+#include "Processors/DelayProcessor.h"
 #include "ExpansionInstrumentLoader.h"
 #include "ApolloAnalogSynth.h"
 #include "HostedPluginInstrument.h"
@@ -36,6 +38,16 @@
 
 namespace mmg // Multimodal Music Generator
 {
+
+//==============================================================================
+/** Lock-free stereo L/R RMS and peak meter snapshot (linear 0.0..1.0+). */
+struct StereoMeterLevels
+{
+    float rmsL = 0.0f;
+    float rmsR = 0.0f;
+    float peakL = 0.0f;
+    float peakR = 0.0f;
+};
 
 //==============================================================================
 /**
@@ -366,11 +378,34 @@ public:
     /** Direct RMS of any active vocal/lead track in live MIDI mix (0.0 when unavailable). */
     float getDirectVocalTrackRms() const { return directVocalTrackRms.load(std::memory_order_relaxed); }
 
-    /** Master output gain (0.0 to 1.5, default 1.0) and mute (applies to WAV and MIDI playback). */
-    void setMasterGain(float gain) { masterGain.store(juce::jlimit(0.0f, 1.5f, gain)); }
+    /** Maximum linear gain (+12.0 dB = 10^(12/20)). */
+    static constexpr float kMaxLinearGain = 3.9810717f;
+
+    /** Master output gain (0.0 to 3.9810717 [+12 dB], default 1.0) and mute (applies to WAV and MIDI playback). */
+    void setMasterGain(float gain) { masterGain.store(juce::jlimit(0.0f, kMaxLinearGain, gain)); }
     float getMasterGain() const { return masterGain.load(); }
+    void setMasterVolume(float linearGain) { setMasterGain(linearGain); }
+    float getMasterVolume() const { return getMasterGain(); }
     void setMasterMuted(bool muted) { masterMuted.store(muted); }
     bool isMasterMuted() const { return masterMuted.load(); }
+
+    /** Real-time & offline Aux Return Bus controls (busIndex: 0 = Return A Reverb, 1 = Return B Delay). */
+    void setAuxReturnLevel(int busIndex, float linearGain);
+    float getAuxReturnLevel(int busIndex) const noexcept;
+    void setAuxReturnMuted(int busIndex, bool muted);
+    bool isAuxReturnMuted(int busIndex) const noexcept;
+    void setAuxReverbSize(float size);
+    float getAuxReverbSize() const noexcept { return auxReverbSize.load(std::memory_order_relaxed); }
+    void setAuxReverbDamping(float damping);
+    float getAuxReverbDamping() const noexcept { return auxReverbDamping.load(std::memory_order_relaxed); }
+    void setAuxDelayTimeMs(float ms);
+    float getAuxDelayTimeMs() const noexcept { return auxDelayTimeMs.load(std::memory_order_relaxed); }
+    void setAuxDelayFeedback(float fb);
+    float getAuxDelayFeedback() const noexcept { return auxDelayFeedback.load(std::memory_order_relaxed); }
+
+    /** Per-MIDI-track Aux Send convenience accessors (busIndex: 0 = Send A Reverb, 1 = Send B Delay). */
+    void setTrackAuxSend(int trackIndex, int busIndex, float level);
+    float getTrackAuxSend(int trackIndex, int busIndex) const;
     
     //==========================================================================
     // Offline Rendering
@@ -684,7 +719,9 @@ public:
                              int startSample,
                              int numSamples,
                              const MpcRepeatBlockEvent* repeatEvents = nullptr,
-                             int numRepeatEvents = 0);
+                             int numRepeatEvents = 0,
+                             juce::AudioBuffer<float>* auxSendABuffer = nullptr,
+                             juce::AudioBuffer<float>* auxSendBBuffer = nullptr);
 
         void setAttachedPadSampler(MpcPadSampler* samplerPtr) noexcept { attachedPadSampler = samplerPtr; }
         MpcPadSampler* getAttachedPadSampler() const noexcept { return attachedPadSampler; }
@@ -815,12 +852,42 @@ public:
         
         void setSolo(bool shouldSolo);
         bool isSoloed() const { return soloed.load(); }
+
+        /** Post-fader Aux Send level (busIndex: 0 = Send A Reverb, 1 = Send B Delay; 0.0..1.0). */
+        void setAuxSendLevel(int busIndex, float level) noexcept
+        {
+            const float clamped = juce::jlimit(0.0f, 1.0f, level);
+            if (busIndex == 0)
+                sendA.store(clamped, std::memory_order_relaxed);
+            else if (busIndex == 1)
+                sendB.store(clamped, std::memory_order_relaxed);
+        }
+
+        float getAuxSendLevel(int busIndex) const noexcept
+        {
+            if (busIndex == 0)
+                return sendA.load(std::memory_order_relaxed);
+            if (busIndex == 1)
+                return sendB.load(std::memory_order_relaxed);
+            return 0.0f;
+        }
         
         /** Get the current RMS level (linear, 0.0-1.0+). Thread-safe (atomic). */
         float getRmsLevel() const { return rmsLevel.load(); }
         
         /** Get the current peak level (linear, 0.0-1.0+). Thread-safe (atomic). */
         float getPeakLevel() const { return peakLevel.load(); }
+
+        /** Get stereo L/R RMS & peak levels (lock-free, non-destructive). */
+        StereoMeterLevels getStereoLevels() const noexcept
+        {
+            StereoMeterLevels levels;
+            levels.rmsL  = rmsLevelL.load(std::memory_order_relaxed);
+            levels.rmsR  = rmsLevelR.load(std::memory_order_relaxed);
+            levels.peakL = peakLevelL.load(std::memory_order_relaxed);
+            levels.peakR = peakLevelR.load(std::memory_order_relaxed);
+            return levels;
+        }
         
         int getId() const { return id; }
         juce::String getName() const { return name; }
@@ -924,10 +991,16 @@ public:
         std::atomic<bool> muted { false };
         std::atomic<bool> soloed { false };
         std::atomic<bool> vocalTrackHint { false };
+        std::atomic<float> sendA { 0.0f };
+        std::atomic<float> sendB { 0.0f };
         
         // Level metering (written on audio thread, read on UI thread)
         std::atomic<float> rmsLevel { 0.0f };
         std::atomic<float> peakLevel { 0.0f };
+        std::atomic<float> rmsLevelL { 0.0f };
+        std::atomic<float> rmsLevelR { 0.0f };
+        std::atomic<float> peakLevelL { 0.0f };
+        std::atomic<float> peakLevelR { 0.0f };
 
         // Lock-free audio-thread queue for expressive MIDI (pitchwheel, CC & aftertouch)
         enum class ExpressiveKind : uint8_t
@@ -996,6 +1069,19 @@ public:
     
     /** Get the master bus peak level (linear, 0.0-1.0+). Thread-safe (atomic). */
     float getMasterPeakLevel() const { return masterPeakLevel.load(); }
+
+    /** Get stereo L/R RMS & peak levels for the Master bus (lock-free). */
+    StereoMeterLevels getMasterStereoLevels() const noexcept { return masterStereoMeters.load(); }
+
+    /** Get stereo L/R RMS & peak levels for Aux Return A (0 = Reverb) or B (1 = Delay). */
+    StereoMeterLevels getAuxReturnStereoLevels(int busIndex) const noexcept
+    {
+        if (busIndex == 0)
+            return auxReturnMeterA.load();
+        if (busIndex == 1)
+            return auxReturnMeterB.load();
+        return {};
+    }
 
     /** Set/get the waveform used by a track's Default Synth ("Default (Sine)"). */
     void setTrackDefaultSynthWaveform(int trackIndex, DefaultSynthWaveform waveform);
@@ -1398,6 +1484,25 @@ private:
     juce::AudioBuffer<float> melodicBusScratch;
     juce::MidiBuffer liveFxScratchMidi;
 
+    // Pre-allocated zero-allocation Aux Send A (Reverb) & Send B (Delay) buses
+    juce::AudioBuffer<float> auxSendABuffer;
+    juce::AudioBuffer<float> auxSendBBuffer;
+    Audio::ReverbProcessor auxReverbProcessor;
+    Audio::DelayProcessor auxDelayProcessor;
+    juce::MidiBuffer auxScratchMidi;
+    std::atomic<float> auxReturnALevel { 1.0f };
+    std::atomic<float> auxReturnBLevel { 1.0f };
+    std::atomic<bool> auxReturnAMuted { false };
+    std::atomic<bool> auxReturnBMuted { false };
+    std::atomic<float> auxReverbSize { 0.62f };
+    std::atomic<float> auxReverbDamping { 0.45f };
+    std::atomic<float> auxDelayTimeMs { 250.0f };
+    std::atomic<float> auxDelayFeedback { 0.38f };
+    bool auxReturnADirty { false };
+    bool auxReturnBDirty { false };
+    int auxReturnASilentTailSamples { 0 };
+    int auxReturnBSilentTailSamples { 0 };
+
     static int parseLiveFxBusIndex(const juce::String& busName) noexcept;
     static int parseTrackBusGroupIndex(const juce::String& busGroup) noexcept;
     static juce::String trackBusGroupIndexToString(int busIndex);
@@ -1500,9 +1605,40 @@ private:
     std::atomic<bool> anySynthAuditionTailActive { false };
     void clearAllTrackSynthAuditionState() noexcept;
 
-    // Master bus metering (written on audio thread, read on UI thread)
+    // Master & Aux Return bus metering (written on audio thread, read on UI thread)
+    struct AtomicStereoMeters
+    {
+        std::atomic<float> rmsL { 0.0f };
+        std::atomic<float> rmsR { 0.0f };
+        std::atomic<float> peakL { 0.0f };
+        std::atomic<float> peakR { 0.0f };
+
+        void store(float rL, float rR, float pL, float pR) noexcept
+        {
+            rmsL.store(rL, std::memory_order_relaxed);
+            rmsR.store(rR, std::memory_order_relaxed);
+            peakL.store(pL, std::memory_order_relaxed);
+            peakR.store(pR, std::memory_order_relaxed);
+        }
+
+        void reset() noexcept { store(0.0f, 0.0f, 0.0f, 0.0f); }
+
+        StereoMeterLevels load() const noexcept
+        {
+            StereoMeterLevels m;
+            m.rmsL  = rmsL.load(std::memory_order_relaxed);
+            m.rmsR  = rmsR.load(std::memory_order_relaxed);
+            m.peakL = peakL.load(std::memory_order_relaxed);
+            m.peakR = peakR.load(std::memory_order_relaxed);
+            return m;
+        }
+    };
+
     std::atomic<float> masterRmsLevel { 0.0f };
     std::atomic<float> masterPeakLevel { 0.0f };
+    AtomicStereoMeters masterStereoMeters;
+    AtomicStereoMeters auxReturnMeterA;
+    AtomicStereoMeters auxReturnMeterB;
     
     // Visualization listeners (lock-free array for audio thread safety)
     static constexpr int maxVisualizationListeners = 8;

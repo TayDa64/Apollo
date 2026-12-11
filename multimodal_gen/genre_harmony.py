@@ -551,17 +551,26 @@ def generate_section_chord_map(
     use_flats = (key_clean in _FLAT_KEYS) or (f"{key_clean}m" in _FLAT_KEYS and not is_major) or ("b" in key_clean)
 
     total_bars = sum(max(1, int(bars)) for _, bars in sections)
-    existing = dict(existing_chord_map or {})
-    unique_existing = {str(v).strip() for v in existing.values() if str(v).strip()}
+    clean_existing: Dict[int, str] = {}
+    for b_raw, sym_raw in (existing_chord_map or {}).items():
+        sym_clean = str(sym_raw).strip()
+        if sym_clean:
+            try:
+                clean_existing[max(1, int(b_raw))] = sym_clean
+            except (TypeError, ValueError):
+                continue
+    unique_existing = set(clean_existing.values())
 
-    # If the caller/model already gave a rich chord map covering >= half the bars, preserve it
-    # and fill any unmapped trailing bars seamlessly.
-    if len(unique_existing) >= 2 and len(existing) >= max(4, total_bars // 2):
+    # Preserve explicit user/plan chord maps whenever >= 2 distinct bar-anchored
+    # chords exist (including sparse anchors like bars 1/5/9/13 in a 16-bar piece)
+    # by holding each anchor chord until the next anchor bar.
+    if len(unique_existing) >= 2 and len(clean_existing) >= 2:
+        sorted_bars = sorted(clean_existing.keys())
         filled: Dict[int, str] = {}
-        last_sym = next(iter(existing.values()))
+        last_sym = clean_existing[sorted_bars[0]]
         for b in range(1, total_bars + 1):
-            if b in existing and str(existing[b]).strip():
-                last_sym = str(existing[b]).strip()
+            if b in clean_existing:
+                last_sym = clean_existing[b]
             filled[b] = last_sym
         return filled
 

@@ -88,6 +88,17 @@ namespace Project
         static const juce::Identifier mute("mute");
         static const juce::Identifier solo("solo");
 
+        // Studio Mixer Aux Sends, Aux Returns & Master Bus (Slice 20A)
+        static const juce::Identifier sendA("sendA");
+        static const juce::Identifier sendB("sendB");
+        static const juce::Identifier returnALevel("returnALevel");
+        static const juce::Identifier returnAMuted("returnAMuted");
+        static const juce::Identifier returnBLevel("returnBLevel");
+        static const juce::Identifier returnBMuted("returnBMuted");
+        static const juce::Identifier masterVolume("masterVolume");
+        static const juce::Identifier masterMuted("masterMuted");
+        static const juce::Identifier mixerRevision("mixerRevision");
+
         // Instrument selection (UI-level id, e.g. "default_sine")
         static const juce::Identifier instrumentId("instrumentId");
         static const juce::Identifier midiProgram("midiProgram");
@@ -317,11 +328,24 @@ namespace Project
         bool getPreferLiveMix() const;
         
         // Mixer Data
+        static constexpr float kMaxLinearGain = 3.9810717f; // +12.0 dB
         void setTrackVolume(int trackIndex, float volume);
         void setTrackPan(int trackIndex, float pan);
         void setTrackMute(int trackIndex, bool mute);
         void setTrackSolo(int trackIndex, bool solo);
         void setTrackStereoWidth(int trackIndex, float width);
+
+        // Studio Mixer Aux Sends, Aux Returns & Master Bus (Slice 20A, UndoManager-backed)
+        void setTrackAuxSend(int trackIdx, int busIdx, float level);
+        float getTrackAuxSend(int trackIdx, int busIdx) const;
+        void setAuxReturnLevel(int busIdx, float linearGain);
+        float getAuxReturnLevel(int busIdx) const;
+        void setAuxReturnMuted(int busIdx, bool muted);
+        bool isAuxReturnMuted(int busIdx) const;
+        void setMasterVolume(float linearGain);
+        float getMasterVolume() const;
+        void setMasterMuted(bool muted);
+        bool isMasterMuted() const;
 
         // Linear Audio Tracks & Audio Clips (with UndoManager support)
         static bool isAudioTrack(const juce::ValueTree& trackNode);
@@ -609,6 +633,7 @@ namespace Project
         std::map<int, TrackTakeCollection> trackTakesByIndex;
 
         void createDefaultProject();
+        void ensureMixerDefaults(juce::ValueTree& mixerNode);
         void ensureTrackDefaults(juce::ValueTree& trackNode);
         void syncTakesToValueTree();
         void loadTakesFromValueTree();

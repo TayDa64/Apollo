@@ -9,6 +9,7 @@
 */
 
 #include "TrackHeaderComponent.h"
+#include "../Mixer/MixerFaderLaw.h"
 #include "../../Audio/ApolloAnalogSynth.h"
 #include "../../Audio/MpcPadSampler.h"
 #include "../Theme/ThemeManager.h"
@@ -783,20 +784,23 @@ TrackHeaderComponent::TrackHeaderComponent(int index)
     };
     addAndMakeVisible(soloButton);
 
-    // Inline mini Volume slider
+    // Inline mini Volume slider (logarithmic -inf .. +12 dB mapped via MixerFaderLaw)
     volumeSlider.setSliderStyle(juce::Slider::LinearHorizontal);
     volumeSlider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-    volumeSlider.setRange(0.0, 1.0, 0.01);
-    volumeSlider.setValue(0.8, juce::dontSendNotification);
-    volumeSlider.setDoubleClickReturnValue(true, 0.8);
+    volumeSlider.setRange(0.0, 1.0, 0.0);
+    volumeSlider.setValue((double)MixerFaderLaw::linearToNormalized(0.8f), juce::dontSendNotification);
+    volumeSlider.setDoubleClickReturnValue(true, (double)MixerFaderLaw::kUnityNormalized);
     volumeSlider.setScrollWheelEnabled(false);
     volumeSlider.setWantsKeyboardFocus(false);
     volumeSlider.setColour(juce::Slider::trackColourId, AppColours::primary);
     volumeSlider.setColour(juce::Slider::thumbColourId, AppColours::primaryLight);
-    volumeSlider.setTooltip("Track Volume (double-click to reset)");
+    volumeSlider.setTooltip("Track Volume (" + MixerFaderLaw::formatDbLabel(0.8f) + ", double-click for 0.0 dB)");
     volumeSlider.onValueChange = [this]() {
+        const float linearGain = MixerFaderLaw::normalizedToLinear((float)volumeSlider.getValue());
+        if (!masterWavBypassed)
+            volumeSlider.setTooltip("Track Volume (" + MixerFaderLaw::formatDbLabel(linearGain) + ", double-click for 0.0 dB)");
         if (boundTrackNode.isValid())
-            boundTrackNode.setProperty(Project::IDs::volume, (float)volumeSlider.getValue(), nullptr);
+            boundTrackNode.setProperty(Project::IDs::volume, linearGain, nullptr);
     };
     addAndMakeVisible(volumeSlider);
 
@@ -969,7 +973,8 @@ void TrackHeaderComponent::setMasterWavBypassed(bool bypassed)
         volumeSlider.setAlpha(1.0f);
         volumeSlider.setColour(juce::Slider::trackColourId, AppColours::primary);
         volumeSlider.setColour(juce::Slider::thumbColourId, AppColours::primaryLight);
-        volumeSlider.setTooltip("Track Volume (double-click to reset)");
+        const float linearGain = MixerFaderLaw::normalizedToLinear((float)volumeSlider.getValue());
+        volumeSlider.setTooltip("Track Volume (" + MixerFaderLaw::formatDbLabel(linearGain) + ", double-click for 0.0 dB)");
 
         panSlider.setAlpha(1.0f);
         panSlider.setColour(juce::Slider::rotarySliderFillColourId, AppColours::accent);
@@ -1721,7 +1726,12 @@ void TrackHeaderComponent::updateFromBoundNode()
     soloButton.setToggleState(soloed, juce::dontSendNotification);
 
     if (boundTrackNode.hasProperty(Project::IDs::volume))
-        volumeSlider.setValue((double)boundTrackNode.getProperty(Project::IDs::volume), juce::dontSendNotification);
+    {
+        const float linearVol = (float)boundTrackNode.getProperty(Project::IDs::volume);
+        volumeSlider.setValue((double)MixerFaderLaw::linearToNormalized(linearVol), juce::dontSendNotification);
+        if (!masterWavBypassed)
+            volumeSlider.setTooltip("Track Volume (" + MixerFaderLaw::formatDbLabel(linearVol) + ", double-click for 0.0 dB)");
+    }
     if (boundTrackNode.hasProperty(Project::IDs::pan))
         panSlider.setValue((double)boundTrackNode.getProperty(Project::IDs::pan), juce::dontSendNotification);
 

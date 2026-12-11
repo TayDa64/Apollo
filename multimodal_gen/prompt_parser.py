@@ -601,6 +601,18 @@ INSTRUMENT_KEYWORDS: Dict[str, List[str]] = {
         'rhodes', 'fender rhodes', 'electric piano', 'wurly',
         'wurlitzer'
     ],
+    'clavinet': [
+        'clavinet', 'hohner clavinet', 'funky clav'
+    ],
+    'celesta': [
+        'celesta', 'celeste'
+    ],
+    'glockenspiel': [
+        'glockenspiel', 'orchestra bells'
+    ],
+    'tubular_bells': [
+        'tubular bells', 'orchestral chimes'
+    ],
     'organ': [
         'organ', 'organs', 'hammond', 'hammond organ',
         'drawbar organ', 'tonewheel organ'
@@ -608,13 +620,28 @@ INSTRUMENT_KEYWORDS: Dict[str, List[str]] = {
     'synth': [
         'synth', 'synthesizer', 'analog', 'digital synth', 'lead synth'
     ],
+    'talkbox': [
+        'talkbox', 'talk box', 'voice box'
+    ],
     'pad': [
         'pad', 'pads', 'synth pad', 'ambient pad', 'warm pad',
         'string pad', 'drone', 'drone pad'
     ],
     'strings': [
-        'strings', 'orchestral', 'violin', 'cello', 'viola',
-        'string section', 'orchestra'
+        'strings', 'orchestral', 'string section', 'string ensemble',
+        'orchestra', 'tremolo strings', 'slow strings'
+    ],
+    'pizzicato_strings': [
+        'pizzicato', 'pizzicato strings'
+    ],
+    'violin': [
+        'violin', 'violins', 'solo violin'
+    ],
+    'viola': [
+        'viola', 'violas'
+    ],
+    'cello': [
+        'cello', 'cellos', 'violoncello'
     ],
     'tenor_sax': [
         'tenor sax', 'tenor saxophone'
@@ -639,6 +666,9 @@ INSTRUMENT_KEYWORDS: Dict[str, List[str]] = {
         'electric guitar', 'electric guitars', 'rock guitar', 'rock guitars',
         'crunchy guitar', 'crunchy guitars', 'crunchy electric guitar',
         'distorted guitar', 'distorted guitars', 'nylon', 'fingerpick'
+    ],
+    'moog_bass': [
+        'moog bass', 'minimoog bass', 'moog sub', 'synth bass'
     ],
     'bass': [
         'bass', 'bass guitar', 'bass guitars', 'electric bass', 'upright bass',
@@ -679,7 +709,16 @@ INSTRUMENT_KEYWORDS: Dict[str, List[str]] = {
         'french horn', 'horn', 'french horns'
     ],
     'oboe': [
-        'oboe', 'english horn', 'cor anglais'
+        'oboe'
+    ],
+    'english_horn': [
+        'english horn', 'cor anglais'
+    ],
+    'bassoon': [
+        'bassoon', 'bassoons', 'contrabassoon'
+    ],
+    'piccolo': [
+        'piccolo'
     ],
     'clarinet': [
         'clarinet', 'bass clarinet'
@@ -1102,7 +1141,12 @@ class PromptParser:
         key, scale_type = self._extract_key(prompt_lower, genre=genre)
         instruments = self._extract_instruments(prompt_lower)
         drum_elements = self._extract_drums(prompt_lower)
-        drum_intent = bool(drum_elements) or self._has_explicit_drum_intent(prompt_lower)
+        _orch_perc_elements = {'timpani_drum', 'cymbal_crash', 'triangle', 'gong', 'chimes'}
+        if genre in ('ambient', 'cinematic', 'classical'):
+            kit_drum_elements = [d for d in drum_elements if d not in _orch_perc_elements]
+            drum_intent = bool(kit_drum_elements) or self._has_explicit_drum_intent(prompt_lower)
+        else:
+            drum_intent = bool(drum_elements) or self._has_explicit_drum_intent(prompt_lower)
         textures = self._extract_textures(prompt_lower)
         mood = self._extract_mood(prompt_lower)
         sections = self._extract_sections(prompt_lower)
@@ -1552,7 +1596,7 @@ class PromptParser:
         """Detect explicit drum/percussion intent beyond keyword mapping."""
         intent_keywords = [
             'drum', 'drums', 'drum kit', 'percussion', 'beat', 'rhythm', 'groove',
-            'kick', 'snare', 'clap', 'hi-hat', 'hihat', '808', 'cymbal', 'timpani',
+            'kick', 'snare', 'clap', 'hi-hat', 'hihat', '808', 'cymbal',
         ]
         return any(kw in prompt for kw in intent_keywords)
     

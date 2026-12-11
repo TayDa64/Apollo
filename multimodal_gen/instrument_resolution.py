@@ -113,12 +113,20 @@ DEFAULT_INSTRUMENT_TO_PROGRAM: Dict[str, int] = {
     'acoustic_grand': 0,
     'electric_piano': 4,
     'rhodes': 4,
+    'wurlitzer': 5,
+    'electric_piano_2': 5,
     'honky_tonk': 3,
+    'clavinet': 7,
     
     # Chromatic Percussion (8-15)
+    'celesta': 8,
+    'glockenspiel': 9,
     'vibraphone': 11,
     'marimba': 12,
     'xylophone': 13,
+    'tubular_bells': 14,
+    'chimes': 14,
+    'orchestral_chimes': 14,
     
     # Organ (16-23)
     'organ': 16,
@@ -137,14 +145,20 @@ DEFAULT_INSTRUMENT_TO_PROGRAM: Dict[str, int] = {
     'upright_bass': 32,
     'electric_bass': 33,
     'synth_bass': 38,
+    'moog_bass': 38,
+    'moog_sub': 38,
+    'sub_bass': 38,
     '808': 38,  # 808 bass uses synth bass
     
     # Strings (40-47)
     'strings': 48,
     'string_ensemble': 48,
+    'slow_strings': 49,
     'violin': 40,
     'viola': 41,
     'cello': 42,
+    'tremolo_strings': 44,
+    'pizzicato_strings': 45,
     
     # Strings solo (40-47) — orchestral additions
     'harp': 46,
@@ -187,6 +201,8 @@ DEFAULT_INSTRUMENT_TO_PROGRAM: Dict[str, int] = {
     'baritone sax': 67,
     'baritone saxophone': 67,
     'oboe': 68,
+    'english_horn': 69,
+    'cor_anglais': 69,
     'bassoon': 70,
     'clarinet': 71,
     
@@ -195,6 +211,10 @@ DEFAULT_INSTRUMENT_TO_PROGRAM: Dict[str, int] = {
     'piccolo': 72,
     'recorder': 74,
     'pan_flute': 75,
+    'ocarina': 79,
+    'whine_lead': 79,
+    'clean_whine_lead': 79,
+    'moog_whine': 79,
     
     # Synth Lead (80-87)
     'synth': 81,
@@ -202,6 +222,11 @@ DEFAULT_INSTRUMENT_TO_PROGRAM: Dict[str, int] = {
     'lead': 81,
     'square_lead': 80,
     'sawtooth_lead': 81,
+    'talkbox': 87,
+    'talk_box': 87,
+    'talkbox_lead': 87,
+    'moog_lead': 87,
+    'pfunk_synth_lead': 87,
     
     # Synth Pad (88-95)
     'pad': 89,
@@ -458,7 +483,7 @@ class InstrumentResolutionService:
         self,
         name: str,
         genre: str = "",
-        prefer_expansion: str = None
+        prefer_expansion: Optional[str] = None
     ) -> ResolvedInstrument:
         """
         Resolve an instrument request to a concrete instrument with program.
@@ -495,11 +520,17 @@ class InstrumentResolutionService:
         
         # Try ExpansionManager resolution first
         if self._expansion_manager:
-            exp_result = self._expansion_manager.resolve_instrument(
-                name, 
-                genre=genre,
-                prefer_expansion=prefer_expansion
-            )
+            if prefer_expansion is not None:
+                exp_result = self._expansion_manager.resolve_instrument(
+                    name,
+                    genre=genre,
+                    prefer_expansion=prefer_expansion,
+                )
+            else:
+                exp_result = self._expansion_manager.resolve_instrument(
+                    name,
+                    genre=genre,
+                )
             
             if exp_result and exp_result.path:
                 # Get or lazily allocate an exact program for this concrete
@@ -777,7 +808,7 @@ class InstrumentResolutionService:
 # =============================================================================
 
 def create_instrument_service(
-    expansions_dir: str = None,
+    expansions_dir: Optional[str] = None,
     auto_scan: bool = True
 ) -> InstrumentResolutionService:
     """
@@ -796,7 +827,6 @@ def create_instrument_service(
         try:
             from .expansion_manager import create_expansion_manager
             expansion_manager = create_expansion_manager(
-                project_root=None,
                 auto_scan=auto_scan
             )
             

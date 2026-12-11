@@ -512,6 +512,25 @@ namespace Project
         return kMelodicChannels[midiTrackCount % 15];
     }
 
+    void ProjectState::ensureMixerDefaults(juce::ValueTree& mixerNode)
+    {
+        if (!mixerNode.isValid() || !mixerNode.hasType(IDs::MIXER))
+            return;
+
+        if (!mixerNode.hasProperty(IDs::returnALevel))
+            mixerNode.setProperty(IDs::returnALevel, 1.0f, nullptr);
+        if (!mixerNode.hasProperty(IDs::returnAMuted))
+            mixerNode.setProperty(IDs::returnAMuted, false, nullptr);
+        if (!mixerNode.hasProperty(IDs::returnBLevel))
+            mixerNode.setProperty(IDs::returnBLevel, 1.0f, nullptr);
+        if (!mixerNode.hasProperty(IDs::returnBMuted))
+            mixerNode.setProperty(IDs::returnBMuted, false, nullptr);
+        if (!mixerNode.hasProperty(IDs::masterVolume))
+            mixerNode.setProperty(IDs::masterVolume, 1.0f, nullptr);
+        if (!mixerNode.hasProperty(IDs::masterMuted))
+            mixerNode.setProperty(IDs::masterMuted, false, nullptr);
+    }
+
     void ProjectState::ensureTrackDefaults(juce::ValueTree& trackNode)
     {
         if (!trackNode.isValid() || !trackNode.hasType(IDs::TRACK))
@@ -536,6 +555,10 @@ namespace Project
             trackNode.setProperty(IDs::mute, false, nullptr);
         if (!trackNode.hasProperty(IDs::solo))
             trackNode.setProperty(IDs::solo, false, nullptr);
+        if (!trackNode.hasProperty(IDs::sendA))
+            trackNode.setProperty(IDs::sendA, 0.0f, nullptr);
+        if (!trackNode.hasProperty(IDs::sendB))
+            trackNode.setProperty(IDs::sendB, 0.0f, nullptr);
 
         if (audioTrack)
         {
@@ -624,6 +647,7 @@ namespace Project
         
         // Create Mixer Node
         juce::ValueTree mixerNode(IDs::MIXER);
+        ensureMixerDefaults(mixerNode);
         projectTree.addChild(mixerNode, -1, &undoManager);
         
         // Create 4 default tracks
@@ -655,6 +679,9 @@ namespace Project
         
         undoManager.clearUndoHistory();
         currentFile = juce::File();
+
+        if (mixerNode.isValid())
+            mixerNode.sendPropertyChangeMessage(IDs::mixerRevision);
     }
 
     void ProjectState::newProject()
@@ -686,6 +713,7 @@ namespace Project
                 auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
                 if (mixerNode.isValid())
                 {
+                    ensureMixerDefaults(mixerNode);
                     for (auto child : mixerNode)
                         if (child.hasType(IDs::TRACK))
                             ensureTrackDefaults(child);
@@ -748,6 +776,8 @@ namespace Project
                 undoManager.clearUndoHistory();
                 loadTakesFromValueTree();
                 currentFile = file;
+                if (mixerNode.isValid())
+                    mixerNode.sendPropertyChangeMessage(IDs::mixerRevision);
                 isDirty = false;
                 return true;
             }
@@ -1409,7 +1439,7 @@ namespace Project
             // Don't start a new transaction for continuous updates like sliders, 
             // usually handled by the UI calling beginNewTransaction on mouse down.
             // For now, we'll just set it.
-            track.setProperty(IDs::volume, volume, &undoManager);
+            track.setProperty(IDs::volume, juce::jlimit(0.0f, kMaxLinearGain, volume), &undoManager);
         }
     }
 
@@ -1448,6 +1478,120 @@ namespace Project
         {
             track.setProperty(IDs::stereoWidth, juce::jlimit(0.0f, 2.0f, width), &undoManager);
         }
+    }
+
+    void ProjectState::setTrackAuxSend(int trackIdx, int busIdx, float level)
+    {
+        if (busIdx != 0 && busIdx != 1)
+            return;
+
+        auto track = getTrackNode(trackIdx);
+        if (track.isValid())
+        {
+            const auto& propId = (busIdx == 0) ? IDs::sendA : IDs::sendB;
+            track.setProperty(propId, juce::jlimit(0.0f, 1.0f, level), &undoManager);
+        }
+    }
+
+    float ProjectState::getTrackAuxSend(int trackIdx, int busIdx) const
+    {
+        if (busIdx != 0 && busIdx != 1)
+            return 0.0f;
+
+        auto track = findTrackNode(trackIdx);
+        if (!track.isValid())
+            return 0.0f;
+
+        const auto& propId = (busIdx == 0) ? IDs::sendA : IDs::sendB;
+        return juce::jlimit(0.0f, 1.0f, static_cast<float>(static_cast<double>(track.getProperty(propId, 0.0))));
+    }
+
+    void ProjectState::setAuxReturnLevel(int busIdx, float linearGain)
+    {
+        if (busIdx != 0 && busIdx != 1)
+            return;
+
+        auto mixer = getMixerNode();
+        if (mixer.isValid())
+        {
+            const auto& propId = (busIdx == 0) ? IDs::returnALevel : IDs::returnBLevel;
+            mixer.setProperty(propId, juce::jlimit(0.0f, kMaxLinearGain, linearGain), &undoManager);
+        }
+    }
+
+    float ProjectState::getAuxReturnLevel(int busIdx) const
+    {
+        if (busIdx != 0 && busIdx != 1)
+            return 1.0f;
+
+        auto mixer = projectTree.getChildWithName(IDs::MIXER);
+        if (!mixer.isValid())
+            return 1.0f;
+
+        const auto& propId = (busIdx == 0) ? IDs::returnALevel : IDs::returnBLevel;
+        return juce::jlimit(0.0f, kMaxLinearGain, static_cast<float>(static_cast<double>(mixer.getProperty(propId, 1.0))));
+    }
+
+    void ProjectState::setAuxReturnMuted(int busIdx, bool muted)
+    {
+        if (busIdx != 0 && busIdx != 1)
+            return;
+
+        auto mixer = getMixerNode();
+        if (mixer.isValid())
+        {
+            undoManager.beginNewTransaction("Toggle Aux Return Mute");
+            const auto& propId = (busIdx == 0) ? IDs::returnAMuted : IDs::returnBMuted;
+            mixer.setProperty(propId, muted, &undoManager);
+        }
+    }
+
+    bool ProjectState::isAuxReturnMuted(int busIdx) const
+    {
+        if (busIdx != 0 && busIdx != 1)
+            return false;
+
+        auto mixer = projectTree.getChildWithName(IDs::MIXER);
+        if (!mixer.isValid())
+            return false;
+
+        const auto& propId = (busIdx == 0) ? IDs::returnAMuted : IDs::returnBMuted;
+        return static_cast<bool>(mixer.getProperty(propId, false));
+    }
+
+    void ProjectState::setMasterVolume(float linearGain)
+    {
+        auto mixer = getMixerNode();
+        if (mixer.isValid())
+            mixer.setProperty(IDs::masterVolume, juce::jlimit(0.0f, kMaxLinearGain, linearGain), &undoManager);
+    }
+
+    float ProjectState::getMasterVolume() const
+    {
+        auto mixer = projectTree.getChildWithName(IDs::MIXER);
+        if (!mixer.isValid())
+            return 1.0f;
+
+        return juce::jlimit(0.0f, kMaxLinearGain, static_cast<float>(static_cast<double>(mixer.getProperty(IDs::masterVolume, 1.0))));
+    }
+
+    void ProjectState::setMasterMuted(bool muted)
+    {
+        auto mixer = getMixerNode();
+        if (mixer.isValid())
+        {
+            undoManager.beginNewTransaction("Toggle Master Mute");
+            mixer.setProperty(IDs::masterMuted, muted, &undoManager);
+        }
+    }
+
+    bool ProjectState::isMasterMuted() const
+    {
+        auto mixer = projectTree.getChildWithName(IDs::MIXER);
+        if (!mixer.isValid())
+            return false;
+
+        return static_cast<bool>(mixer.getProperty(IDs::masterMuted, false));
     }
 
     //==============================================================================
@@ -5068,9 +5212,11 @@ namespace Project
     // ValueTree::Listener overrides
     void ProjectState::valueTreePropertyChanged(juce::ValueTree& treeWhosePropertyHasChanged, const juce::Identifier& property)
     {
-        // Broadcast changes if needed, or rely on ValueTree listeners elsewhere
+        juce::ignoreUnused(treeWhosePropertyHasChanged);
+        if (property == IDs::mixerRevision)
+            return;
+
         isDirty = true;
-        // Broadcast changes if needed, or rely on ValueTree listeners elsewhere
         DBG("Property changed: " << property.toString());
     }
 

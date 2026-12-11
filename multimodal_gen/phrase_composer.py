@@ -112,6 +112,7 @@ def compose_drum_section(
     section_type: str = "verse",
     section_occurrence: int = 0,
     is_duet_mode: bool = False,
+    bar_tensions: Optional[Sequence[float]] = None,
 ) -> Tuple[List[PhraseNote], List[PhraseNote]]:
     """Compose a section-aware, 4-bar-evolving drum groove strictly locked to ``MasterGrooveClock``.
 
@@ -195,28 +196,42 @@ def compose_drum_section(
     ) -> None:
         if beat < 0.0 or beat >= max_b - 1e-4:
             return
-        if limb in avoid:
+        if "drums" in avoid or limb in avoid:
             return
-        if limb == "hihat" and ("hihat" in avoid or "hihats" in avoid):
+        if (limb in ("hihat", "open_hat") or pitch in (42, 44, 46)) and (
+            "hihat" in avoid or "hi_hat" in avoid or "hihats" in avoid or "hats" in avoid
+        ):
             return
-        if limb == "open_hat" and ("hihat" in avoid or "open_hihat" in avoid):
+        if (limb == "open_hat" or pitch == 46) and "open_hihat" in avoid:
             return
-        if limb == "snare" and ("snare" in avoid or "snare_drum" in avoid):
+        if (limb in ("snare", "ghost_snare") or pitch in (38, 40)) and ("snare" in avoid or "snare_drum" in avoid):
             return
-        if limb == "kick" and "kick" in avoid:
+        if (limb == "kick" or pitch in (35, 36)) and ("kick" in avoid or "bass_drum" in avoid):
             return
-        if limb == "clap" and "clap" in avoid:
+        if (limb == "clap" or pitch == 39) and "clap" in avoid:
+            return
+        if (limb == "tom" or pitch in (41, 43, 45, 47, 48, 50)) and ("tom" in avoid or "toms" in avoid):
+            return
+        if (limb == "crash" or pitch in (49, 55, 57)) and ("crash" in avoid or "cymbal" in avoid):
+            return
+        if (limb == "ride" or pitch in (51, 59)) and ("ride" in avoid or "cymbal" in avoid):
             return
         if limb == "cowbell" and ("cowbell" in avoid or "cowbell_808" in avoid):
             return
-        if limb == "rimshot" and ("rimshot" in avoid or "sidestick" in avoid):
+        if (limb == "rimshot" or pitch == 37) and ("rimshot" in avoid or "sidestick" in avoid or "rim" in avoid):
             return
         if limb.startswith("kebero") and "kebero" in avoid:
             return
 
         b_start = section_start_tick + bar_off * bar_ticks
+        bar_t = (
+            max(0.0, min(1.0, float(bar_tensions[min(bar_off, len(bar_tensions) - 1)])))
+            if bar_tensions
+            else energy
+        )
+        t_mult = 0.84 + 0.34 * bar_t
         st = clock.resolve_tick(b_start, beat, role="drums", limb=limb, jitter=True)
-        v = max(24, min(124, int(vel * vel_scale) + rng.randint(-4, 4)))
+        v = max(24, min(124, int(vel * vel_scale * t_mult) + rng.randint(-4, 4)))
         dest.append(
             PhraseNote(
                 pitch=pitch,
@@ -250,6 +265,7 @@ def compose_drum_section(
             "rnb",
             "neo_soul",
             "cinematic",
+            "classical",
             "pop",
         }
     )
@@ -675,12 +691,17 @@ def compose_drum_section(
             if not is_bd and phase4 in (1, 3):
                 add_hit(kit, b_off, 1.75, 38, 46, "snare")
 
+        elif g == "classical":
+            # Classical orchestration NEVER falls through to a pop/rock drum kit!
+            # Orchestral timpani is routed on a melodic GM 47 channel instead.
+            pass
+
         elif g == "cinematic":
-            if not is_bd:
+            if not is_bd and "drums" not in avoid:
                 add_hit(kit, b_off, 0.0, 36, 92, "kick")
-                if phase4 in (1, 3):
-                    add_hit(kit, b_off, 2.5, 41, 78, "kick")  # Low floor tom pulse
-                    add_hit(kit, b_off, 3.5, 43, 82, "kick")
+                if phase4 in (1, 3) and "tom" not in avoid and "toms" not in avoid:
+                    add_hit(kit, b_off, 2.5, 41, 78, "tom")  # Low floor tom pulse
+                    add_hit(kit, b_off, 3.5, 43, 82, "tom")
 
         elif spec is not None and g not in known_legacy:
             # Declarative GenrePack v1 fallback for any custom drop-in YAML pack!
@@ -725,8 +746,39 @@ def compose_drum_section(
             for sb in (1.0, 3.0):
                 add_hit(kit, b_off, sb, 38, 96, "snare")
 
+    # Density & tension modulation across rhythmic kit tracks (measurable hit-count delta!)
+    if g not in ("ambient", "cinematic", "classical", "ethiopian_traditional") and kit:
+        if density < 0.42:
+            # Thin busy offbeat hihats/ghost notes while keeping anchor kicks & backbeats
+            thinned_kit: List[PhraseNote] = []
+            for n in kit:
+                if n.pitch in (42, 46, 70) and abs(n.beat_in_bar - round(n.beat_in_bar)) > 0.08:
+                    continue
+                if n.pitch == 38 and n.velocity < 62:
+                    continue
+                thinned_kit.append(n)
+            if thinned_kit:
+                kit = thinned_kit
+        elif density > 0.78:
+            # High density adds tasteful 16th/offbeat hat or ride pulse (respecting avoid_drums!)
+            for b_off in range(bars):
+                abs_bar = section_start_bar + b_off
+                if abs_bar in bd_set:
+                    continue
+                bar_t = (
+                    max(0.0, min(1.0, float(bar_tensions[min(b_off, len(bar_tensions) - 1)])))
+                    if bar_tensions
+                    else energy
+                )
+                if bar_t >= 0.45 and max_b >= 3.5:
+                    for extra_b in (0.75, 1.75, 2.75, 3.75):
+                        if g in ("ethio_jazz", "jazz"):
+                            add_hit(kit, b_off, extra_b, 51, 52, "ride", dur_beats=0.18)
+                        else:
+                            add_hit(kit, b_off, extra_b, 42, 54, "hihat", dur_beats=0.14)
+
     # Section-aware drum texture shaping + bar-end transition fills across all rhythmic genres
-    if g not in ("ambient", "ethiopian_traditional") and kit:
+    if g not in ("ambient", "cinematic", "classical", "ethiopian_traditional") and kit:
         is_dark_trap = g == "dark_trap" or (hint and "half_time_snare" in hint)
         solo_half = max(1, bars // 2)
         shaped_kit: List[PhraseNote] = []
@@ -926,6 +978,7 @@ def compose_bass_section(
     section_type: str = "verse",
     section_occurrence: int = 0,
     is_duet_mode: bool = False,
+    bar_tensions: Optional[Sequence[float]] = None,
 ) -> List[PhraseNote]:
     """Compose a section-aware, 4-bar-evolving bassline locked strictly to ``MasterGrooveClock``.
 
@@ -988,16 +1041,25 @@ def compose_bass_section(
             "house",
             "ambient",
             "cinematic",
+            "classical",
             "pop",
             "ethiopian_traditional",
             "eskista",
         }
     )
 
+    is_orchestral_genre = g in ("cinematic", "classical", "orchestral", "film_score")
+
     for b_off in range(bars):
         abs_bar = section_start_bar + b_off
         phase4 = b_off % 4
         b_start = section_start_tick + b_off * bar_ticks
+        bar_t = (
+            max(0.0, min(1.0, float(bar_tensions[min(b_off, len(bar_tensions) - 1)])))
+            if bar_tensions
+            else energy
+        )
+        t_vel_delta = int(round((bar_t - 0.5) * (28 if is_orchestral_genre else 20))) if bar_tensions else 0
 
         root_pc, third_iv, fifth_iv = bar_roots_and_thirds[min(b_off, len(bar_roots_and_thirds) - 1)]
         next_pc = bar_roots_and_thirds[min(b_off + 1, len(bar_roots_and_thirds) - 1)][0]
@@ -1048,7 +1110,7 @@ def compose_bass_section(
                 cells = [
                     (0.0, 0.75, root_midi, 8, 0),
                     (1.5, 0.48, third_midi, -4, 0),
-                    (2.5, 0.62, fifth_midi, -2, 0),
+                    (2.75, 0.62, fifth_midi, -2, 0),
                 ]
             else:
                 cells = [
@@ -1169,6 +1231,53 @@ def compose_bass_section(
             )
             cells = [(i * 0.5, 0.42, step_pitches[i], 4 if i % 2 == 0 else -4, 0) for i in range(8) if i * 0.5 < max_b]
 
+        elif (
+            (is_orchestral_genre and hint and any(tok in hint for tok in ("ostinato", "driving", "spiccato", "cello", "motor", "staccato")))
+            or (
+                hint
+                and any(tok in hint for tok in ("ostinato", "hypnotic"))
+                and g not in ("tezeta_6_8", "ethio_jazz", "ethiopian_traditional", "eskista")
+            )
+        ):
+            # 100% diatonic driving 8th-note / 16th-note orchestral cello/string ostinato
+            # Uses strictly diatonic chord tones (root, third, fifth, oct) — ZERO chromatic Tezeta notes!
+            if density < 0.35 and bar_t < 0.45:
+                # Sparse low-density orchestral exposition pulse
+                step_beats = [0.0, 1.0, 2.0, 3.0] if max_b >= 3.5 else [0.0, round(max_b * 0.5, 2)]
+                ost_pitches = [root_midi, fifth_midi, third_midi, fifth_midi]
+                cells = [
+                    (sb, 0.85, ost_pitches[i % len(ost_pitches)], 2 if i == 0 else -4, 0)
+                    for i, sb in enumerate(step_beats)
+                    if sb < max_b - 1e-4
+                ]
+            else:
+                n_eighths = max(4, int(round(max_b * 2)))
+                if phase4 == 0:
+                    p_seq = [root_midi, root_midi, fifth_midi, root_midi, third_midi, fifth_midi, root_midi, fifth_midi]
+                elif phase4 == 1:
+                    p_seq = [root_midi, fifth_midi, root_midi, third_midi, fifth_midi, root_midi, oct_midi, fifth_midi]
+                elif phase4 == 2:
+                    p_seq = [root_midi, root_midi, third_midi, fifth_midi, root_midi, fifth_midi, third_midi, fifth_midi]
+                else:
+                    p_seq = [root_midi, fifth_midi, oct_midi, fifth_midi, third_midi, fifth_midi, oct_midi, fifth_midi]
+
+                cells = []
+                use_16th_drive = (bar_t >= 0.72 or density >= 0.82 or sec in ("chorus", "drop")) and max_b >= 3.0
+                for i in range(n_eighths):
+                    sb = i * 0.5
+                    if sb >= max_b - 1e-4:
+                        break
+                    p_main = p_seq[i % len(p_seq)]
+                    v_acc = 8 if i == 0 else (4 if i % 2 == 0 else -3)
+                    if use_16th_drive and i >= n_eighths // 2:
+                        # Driving 16th-note spiccato cello climax motor on second half of bar
+                        p_sub = fifth_midi if p_main == root_midi else root_midi
+                        cells.append((sb, 0.22, p_main, v_acc + 3, 0))
+                        if sb + 0.25 < max_b - 1e-4:
+                            cells.append((sb + 0.25, 0.22, p_sub, v_acc - 2, 0))
+                    else:
+                        cells.append((sb, 0.42, p_main, v_acc, 0))
+
         elif hint and any(tok in hint for tok in ("ostinato", "hypnotic")) or g == "tezeta_6_8":
             if max_b <= 3.25:
                 # 6/8 compound ostinato (3.0 quarter-note beats per bar)
@@ -1176,14 +1285,14 @@ def compose_bass_section(
                     (0.0, 0.70, root_midi, 4, 0),
                     (1.25, 0.45, fifth_midi, -4, 0),
                     (1.5, 0.65, root_midi, 2, 0),
-                    (2.25, 0.55, third_midi if phase4 % 2 == 0 else approach, -4, 0),
+                    (2.25, 0.55, third_midi if phase4 % 2 == 0 else fifth_midi, -4, 0),
                 ]
             else:
                 cells = [
                     (0.0, 0.85, root_midi, 4, 0),
                     (1.5, 0.55, fifth_midi, -4, 0),
                     (2.0, 0.80, root_midi, 0, 0),
-                    (3.0, 0.70, third_midi if phase4 < 3 else approach, -4, 0),
+                    (3.0, 0.70, third_midi if phase4 < 3 else fifth_midi, -4, 0),
                 ]
 
         elif hint and any(tok in hint for tok in ("staccato", "pumping", "bouncy", "syncopated")):
@@ -1269,7 +1378,7 @@ def compose_bass_section(
                 cells = [
                     (0.0, 0.75, root_midi, 8, 0),
                     (1.5, 0.48, third_midi, -4, 0),
-                    (2.5, 0.62, fifth_midi, -2, 0),
+                    (2.75, 0.62, fifth_midi, -2, 0),
                 ]
             else:  # Bar 4 Funkadelic turnaround pickup into next phrase's "One"
                 cells = [
@@ -1311,8 +1420,44 @@ def compose_bass_section(
             else:
                 cells = [(0.0, 0.45, root_midi, 0, 0), (0.75, 0.45, root_midi, -6, 0), (1.5, 0.45, third_midi, -4, 0), (2.25, 0.45, fifth_midi, -6, 0), (3.0, 0.45, oct_midi, -4, 0), (3.5, 0.45, approach, -2, 0)]
 
-        elif g in ("ambient", "cinematic"):
+        elif g == "ambient":
             cells = [(0.0, max_b - 0.15, root_midi, -8, 0)]
+
+        elif g in ("cinematic", "classical"):
+            # Authentic diatonic orchestral cello/contrabass writing (NEVER falls through to pop bass!)
+            if sec in ("intro", "outro") or (bar_t < 0.42 and density < 0.50):
+                # Noble sustained pedal / half-note foundation
+                cells = [(0.0, max(0.85, max_b - 0.15), root_midi, -6, 0)]
+                if max_b >= 3.5 and phase4 in (1, 3):
+                    cells = [
+                        (0.0, 1.85, root_midi, -4, 0),
+                        (2.0, 1.80, fifth_midi, -6, 0),
+                    ]
+            elif bar_t >= 0.70 or density >= 0.75 or sec in ("chorus", "drop", "buildup", "pre_chorus"):
+                # Driving 8th-note diatonic orchestral bass/cello pulse
+                n_eighths = max(4, int(round(max_b * 2)))
+                p_seq = (
+                    [root_midi, root_midi, fifth_midi, root_midi, third_midi, fifth_midi, root_midi, fifth_midi]
+                    if phase4 % 2 == 0
+                    else [root_midi, fifth_midi, third_midi, fifth_midi, oct_midi, fifth_midi, third_midi, fifth_midi]
+                )
+                cells = [
+                    (i * 0.5, 0.42, p_seq[i % len(p_seq)], 6 if i == 0 else (2 if i % 2 == 0 else -4), 0)
+                    for i in range(n_eighths)
+                    if i * 0.5 < max_b - 1e-4
+                ]
+            else:
+                # Active classical/cinematic quarter-note diatonic bass foundation
+                q_seq = (
+                    [root_midi, fifth_midi, third_midi, fifth_midi]
+                    if phase4 % 2 == 0
+                    else [root_midi, third_midi, fifth_midi, oct_midi]
+                )
+                cells = [
+                    (float(i), 0.88, q_seq[i % len(q_seq)], 4 if i == 0 else -4, 0)
+                    for i in range(int(max_b))
+                    if float(i) < max_b - 1e-4
+                ]
 
         elif rock_family:
             # Authentic driving rock bass for ALL 6 rock genres (NEVER pop fallback!)
@@ -1358,7 +1503,7 @@ def compose_bass_section(
         # Section-aware bass groove evolution & bar-end turnaround pickups
         # Always honor Intro/Bridge/Outro stripping even when pattern_hint is set!
         is_interweave = g == "amapiano" or bass_kick_mode == "interweave"
-        if not is_interweave and g not in ("ambient", "cinematic"):
+        if not is_interweave and g not in ("ambient", "cinematic", "classical"):
             if sec == "intro":
                 # Stripped intro: warm root-anchor foundation so Verse entrance hits hard
                 cells = [(0.0, min(1.80, max_b * 0.45), root_midi, -4, 0)]
@@ -1410,7 +1555,7 @@ def compose_bass_section(
 
         # Spotlight Solo Second-Half Climax (runs regardless of pattern_hint across ALL genres!):
         # Bring Bass roaring back in with rising energy + intense final-bar pickup into Final Chorus!
-        if sec in ("solo", "variation") and bars >= 2 and b_off >= solo_half and g not in ("ambient", "cinematic"):
+        if sec in ("solo", "variation") and bars >= 2 and b_off >= solo_half and g not in ("ambient", "cinematic", "classical"):
             second_span = max(1, bars - solo_half - 1)
             solo_ramp = 4 + int(10 * ((b_off - solo_half) / float(second_span)))
             if len(cells) <= 3 and max_b >= 3.5:
@@ -1437,7 +1582,7 @@ def compose_bass_section(
         if (
             not is_interweave
             and sec != "outro"
-            and g not in ("ambient", "cinematic")
+            and g not in ("ambient", "cinematic", "classical")
             and bars >= 2
             and b_off == bars - 1
             and max_b >= 3.5
@@ -1445,15 +1590,26 @@ def compose_bass_section(
         ):
             cells = list(cells) + [(3.5, 0.22, fifth_midi, 0, 0), (3.75, 0.22, approach, 4, -1)]
 
+        # Active density & tension modulation on bass note density
+        if g != "ambient" and cells:
+            if density < 0.30 and len(cells) > 1:
+                cells = cells[:1]
+            elif density < 0.45 and len(cells) > 2:
+                cells = cells[:2]
+            elif (density > 0.80 or (bar_tensions and bar_t >= 0.82)) and len(cells) <= 4 and max_b >= 3.5 and not is_orchestral_genre:
+                existing_beats = {round(c[0], 2) for c in cells}
+                for cand_b, cand_p in ((1.0, fifth_midi), (2.0, root_midi), (3.0, fifth_midi)):
+                    if cand_b not in existing_beats and cand_b < max_b - 0.1:
+                        cells = sorted(list(cells) + [(cand_b, 0.40, cand_p, -2, 0)], key=lambda x: x[0])
+                        break
+
         for c_i, (beat, dur_b, pitch, v_delta, slide) in enumerate(cells):
             if beat < 0.0 or beat >= max_b - 1e-4:
-                continue
-            if density < 0.45 and c_i > 0 and c_i == len(cells) - 1 and phase4 != 3:
                 continue
             st = clock.resolve_tick(b_start, beat, role="bass", jitter=True)
             if sec in ("solo", "variation") and bars >= 2 and b_off == solo_half and beat < 0.08 and st < b_start:
                 st = b_start
-            vel = max(44, min(122, base_vel + boost + v_delta + rng.randint(-3, 3)))
+            vel = max(44, min(124, base_vel + boost + v_delta + t_vel_delta + rng.randint(-3, 3)))
             notes.append(
                 PhraseNote(
                     pitch=pitch,
@@ -1499,6 +1655,7 @@ def compose_harmony_section(
     section_type: str = "verse",
     section_occurrence: int = 0,
     is_duet_mode: bool = False,
+    bar_tensions: Optional[Sequence[float]] = None,
 ) -> List[PhraseNote]:
     """Compose section-aware, 4-bar-evolving chord comping or ostinato locked to ``MasterGrooveClock``.
 
@@ -1547,11 +1704,18 @@ def compose_harmony_section(
         or any(tok in hint for tok in ("arpeggio", "broken_chord", "broken", "plucked", "ostinato"))
     )
     solo_half = max(1, bars // 2)
+    is_orchestral_genre = g in ("cinematic", "classical", "orchestral", "film_score")
 
     for b_off in range(bars):
         abs_bar = section_start_bar + b_off
         phase4 = b_off % 4
         b_start = section_start_tick + b_off * bar_ticks
+        bar_t = (
+            max(0.0, min(1.0, float(bar_tensions[min(b_off, len(bar_tensions) - 1)])))
+            if bar_tensions
+            else energy
+        )
+        t_vel_delta = int(round((bar_t - 0.5) * (30 if is_orchestral_genre else 22))) if bar_tensions else 0
         voicing = bar_voicings[min(b_off, len(bar_voicings) - 1)]
         if not voicing:
             continue
@@ -1765,12 +1929,16 @@ def compose_harmony_section(
                     3: [(0.0, 0.65), (1.5, 0.60), (2.5, 0.90)],  # Breathing cadence on bar 4
                 }
                 arp_steps = ostinato_patterns[phase4]
+            if density < 0.38 and len(arp_steps) > 3:
+                arp_steps = arp_steps[::2]
+            elif (density > 0.80 or (bar_tensions and bar_t >= 0.80)) and len(arp_steps) < 6 and max_b >= 3.5:
+                arp_steps = [(i * 0.5, 0.44) for i in range(int(max_b * 2))]
             for step_i, (beat, dur_b) in enumerate(arp_steps):
                 if beat >= max_b - 1e-4:
                     continue
                 st = clock.resolve_tick(b_start, beat, role=role, jitter=True)
                 p = voicing[(step_i + phase4) % len(voicing)]
-                vel = max(42, min(104, base_vel + (6 if step_i == 0 else -6) + rng.randint(-4, 4)))
+                vel = max(40, min(118, base_vel + t_vel_delta + (6 if step_i == 0 else -6) + rng.randint(-4, 4)))
                 notes.append(
                     PhraseNote(
                         pitch=p,
@@ -1980,6 +2148,31 @@ def compose_harmony_section(
             if sec_voicing and (sec_voicing[0] + 12) <= 84 and (sec_voicing[0] + 12) not in sec_voicing:
                 sec_voicing = sorted([*sec_voicing, sec_voicing[0] + 12])
 
+        # Active tracks[].density & bar tension modulation on harmonic voicing width and rhythmic motion
+        if density < 0.38:
+            if len(sec_voicing) > 2:
+                sec_voicing = [sec_voicing[0], sec_voicing[-1]]
+            if len(stabs) > 1:
+                stabs = [stabs[0]]
+        elif density < 0.52:
+            if len(sec_voicing) > 3:
+                sec_voicing = [sec_voicing[0], sec_voicing[1], sec_voicing[-1]]
+            if len(stabs) > 2:
+                stabs = stabs[:2]
+        elif density > 0.78 or (bar_tensions and bar_t >= 0.78):
+            # High density / climax tension: enrich voicing with octave doubling & add rhythmic re-articulation
+            if sec_voicing and (sec_voicing[0] + 12) <= 84 and (sec_voicing[0] + 12) not in sec_voicing:
+                sec_voicing = sorted([*sec_voicing, sec_voicing[0] + 12])
+            if len(stabs) == 1 and max_b >= 3.5:
+                half_b = round(max_b * 0.5, 2)
+                stabs = [
+                    (0.0, max(0.85, half_b - 0.12), stabs[0][2] + 2),
+                    (half_b, max(0.85, max_b - half_b - 0.12), stabs[0][2] + 4),
+                ]
+            elif len(stabs) == 2 and max_b >= 3.5 and (density >= 0.85 or (bar_tensions and bar_t >= 0.85)):
+                if not any(abs(b - 3.0) < 0.1 for b, _, _ in stabs):
+                    stabs = list(stabs) + [(3.0, 0.75, 4)]
+
         for stab_i, (beat, dur_b, v_delta) in enumerate(stabs):
             if beat >= max_b - 1e-4:
                 continue
@@ -1987,7 +2180,7 @@ def compose_harmony_section(
             if sec in ("solo", "variation") and bars >= 2 and b_off == solo_half and beat < 0.08 and st < b_start:
                 st = b_start
             for v_idx, pitch in enumerate(sec_voicing):
-                vel = max(36, min(116, base_vel + v_delta + solo_climax_boost - v_idx * 2 + rng.randint(-3, 3)))
+                vel = max(34, min(122, base_vel + v_delta + t_vel_delta + solo_climax_boost - v_idx * 2 + rng.randint(-3, 3)))
                 notes.append(
                     PhraseNote(
                         pitch=pitch,
@@ -2293,6 +2486,123 @@ def _build_section_motif_bars(
 
     # Seeded variant index (0..2) so every song gets a fresh melodic identity
     v_idx = song_rng.randrange(3)
+
+    # Dedicated Symphonic / Orchestral Theme & Countermelody Bank (cinematic / classical)
+    if genre in ("cinematic", "classical") and not is_compound:
+        is_counter = any(tok in hint for tok in ("counter", "countermelody", "descant", "woodwind", "flute", "oboe"))
+        if is_counter:
+            # Lyrical orchestral countermelody weaving in complementary rhythmic spaces
+            if sec == "intro":
+                return [
+                    [(1.5, 1.40, 2), (3.0, 0.90, 3)],
+                    [(0.5, 1.50, 4), (2.5, 1.20, 2)],
+                    [(1.0, 1.35, 3), (2.5, 1.25, 5)],
+                    [(0.0, 2.40, 4)],
+                ]
+            if sec in ("pre_chorus", "buildup"):
+                return [
+                    [(0.5, 0.90, 2), (1.5, 0.90, 3), (2.5, 1.20, 4)],
+                    [(0.5, 0.85, 3), (1.5, 0.90, 4), (2.5, 1.25, 5)],
+                    [(0.0, 0.85, 4), (1.0, 0.85, 5), (2.0, 0.85, 6), (3.0, 0.90, 5)],
+                    [(0.0, 0.85, 5), (1.0, 0.90, 6), (2.0, 1.85, 7)],
+                ]
+            if sec in ("chorus", "drop"):
+                peak = 1 if occ >= 2 else 0
+                return [
+                    [(0.5, 0.95, 4 + peak), (1.5, 0.90, 5 + peak), (2.5, 1.35, 7 + peak)],
+                    [(0.0, 1.35, 6 + peak), (1.5, 0.90, 5 + peak), (2.5, 1.30, 4 + peak)],
+                    [(0.5, 0.90, 5 + peak), (1.5, 0.95, 7 + peak), (2.5, 1.35, 6 + peak)],
+                    [(0.0, 1.45, 5 + peak), (2.0, 1.85, 4 + peak)],
+                ]
+            if sec == "outro":
+                return [
+                    [(1.0, 1.40, 4), (2.5, 1.30, 3)],
+                    [(0.5, 2.20, 2)],
+                    [(1.0, 1.50, 1), (2.5, 1.35, 2)],
+                    [(0.0, 2.80, 0)],
+                ]
+            # Verse / Exposition / Bridge countermelody
+            return [
+                [(1.0, 0.90, 2), (2.0, 0.90, 3), (3.0, 0.90, 4)],
+                [(0.5, 1.40, 3), (2.5, 1.25, 2)],
+                [(1.0, 0.90, 4), (2.0, 0.90, 5), (3.0, 0.90, 3)],
+                [(0.0, 1.65, 2), (2.0, 1.50, 0)],
+            ]
+
+        # Primary Symphonic Theme (noble horn / soaring strings / classical lead)
+        if sec == "intro":
+            return [
+                [(0.0, 1.85, 0), (2.0, 1.80, 4)],
+                [(0.0, 2.50, 3), (3.0, 0.85, 2)],
+                [(0.0, 1.85, 1), (2.0, 1.80, 2)],
+                [(0.0, 3.20, 0)],
+            ]
+        if sec in ("pre_chorus", "buildup"):
+            return [
+                [(0.0, 1.35, 0), (1.5, 0.50, 2), (2.0, 1.75, 4)],
+                [(0.0, 1.35, 3), (1.5, 0.50, 4), (2.0, 1.75, 5)],
+                [(0.0, 0.90, 4), (1.0, 0.90, 5), (2.0, 0.90, 6), (3.0, 0.90, 5)],
+                [(0.0, 1.35, 6), (1.5, 0.50, 5), (2.0, 1.85, 7)],
+            ]
+        if sec in ("chorus", "drop"):
+            peak = 1 if occ >= 2 else 0
+            climax_bank = [
+                [
+                    [(0.0, 1.40, 4 + peak), (1.5, 0.50, 5 + peak), (2.0, 1.80, 7 + peak)],
+                    [(0.0, 1.40, 6 + peak), (1.5, 0.50, 5 + peak), (2.0, 1.80, 4 + peak)],
+                    [(0.0, 0.95, 5 + peak), (1.0, 0.95, 7 + peak), (2.0, 0.95, 6 + peak), (3.0, 0.90, 4 + peak)],
+                    [(0.0, 1.85, 5 + peak), (2.0, 1.90, 4 + peak)],
+                ],
+                [
+                    [(0.0, 1.85, 0 + peak), (2.0, 0.95, 4 + peak), (3.0, 0.90, 5 + peak)],
+                    [(0.0, 2.40, 7 + peak), (2.5, 1.35, 6 + peak)],
+                    [(0.0, 1.40, 5 + peak), (1.5, 0.50, 4 + peak), (2.0, 1.80, 3 + peak)],
+                    [(0.0, 1.85, 2 + peak), (2.0, 1.90, 0 + peak)],
+                ],
+                [
+                    [(0.0, 1.40, 2 + peak), (1.5, 0.50, 4 + peak), (2.0, 1.85, 6 + peak)],
+                    [(0.0, 1.40, 7 + peak), (1.5, 0.50, 6 + peak), (2.0, 1.80, 4 + peak)],
+                    [(0.0, 0.95, 5 + peak), (1.0, 0.95, 4 + peak), (2.0, 1.85, 3 + peak)],
+                    [(0.0, 1.85, 2 + peak), (2.0, 1.90, 0 + peak)],
+                ],
+            ]
+            return climax_bank[v_idx]
+        if sec in ("bridge", "breakdown"):
+            return [
+                [(0.0, 1.85, 3), (2.0, 1.80, 2)],
+                [(0.0, 2.50, 1), (3.0, 0.85, 2)],
+                [(0.0, 1.85, 4), (2.0, 1.80, 3)],
+                [(0.0, 3.00, 2)],
+            ]
+        if sec == "outro":
+            return [
+                [(0.0, 1.85, 4), (2.0, 1.80, 2)],
+                [(0.0, 2.80, 1)],
+                [(0.0, 1.85, 2), (2.0, 1.80, 1)],
+                [(0.0, 3.40, 0)],
+            ]
+        # Symphonic Verse / Exposition / Solo theme
+        orch_verse_bank = [
+            [
+                [(0.0, 1.40, 0), (1.5, 0.50, 2), (2.0, 1.80, 4)],
+                [(0.0, 1.40, 3), (1.5, 0.50, 2), (2.0, 1.75, 1)],
+                [(0.0, 0.95, 2), (1.0, 0.95, 4), (2.0, 0.95, 5), (3.0, 0.90, 4)],
+                [(0.0, 1.85, 2), (2.0, 1.80, 0)],
+            ],
+            [
+                [(0.0, 1.85, 0), (2.0, 0.95, 3), (3.0, 0.90, 4)],
+                [(0.0, 2.35, 5), (2.5, 1.30, 4)],
+                [(0.0, 1.40, 3), (1.5, 0.50, 2), (2.0, 1.80, 1)],
+                [(0.0, 3.10, 0)],
+            ],
+            [
+                [(0.0, 0.95, 0), (1.0, 0.95, 1), (2.0, 1.85, 4)],
+                [(0.0, 1.40, 3), (1.5, 0.50, 4), (2.0, 1.75, 2)],
+                [(0.0, 0.95, 1), (1.0, 0.95, 3), (2.0, 1.85, 5)],
+                [(0.0, 1.85, 4), (2.0, 1.80, 0)],
+            ],
+        ]
+        return [list(b) for b in orch_verse_bank[v_idx]]
 
     if is_compound:
         # 6/8 compound meter (3.0 quarter-note beats per bar)
@@ -2645,8 +2955,10 @@ def compose_melody_section(
     section_occurrence: int = 0,
     is_duet_mode: bool = False,
     song_seed: Optional[int] = None,
+    bar_tensions: Optional[Sequence[float]] = None,
+    is_countermelody: bool = False,
 ) -> List[PhraseNote]:
-    """Compose a seeded, section-distinct 4/8-bar melody with Duet call-and-response & harmony."""
+    """Compose a seeded, section-distinct 4/8-bar melody with Duet call-and-response or orchestral countermelody."""
     g = normalize_genre(genre)
     sec = str(section_type or "verse").strip().lower()
     occ = max(0, int(section_occurrence))
@@ -2654,6 +2966,7 @@ def compose_melody_section(
     hint = _norm_hint(pattern_hint)
     _arch_dict, _drum_accents, motif_family = _extract_archetype_info(spec)
     rock_family = _is_rock_family(g, spec)
+    is_orchestral_genre = g in ("cinematic", "classical", "orchestral", "film_score")
     tpb = clock.ticks_per_beat
     bar_ticks = clock.ticks_per_bar
     max_b = clock.beats_per_bar
@@ -2682,7 +2995,9 @@ def compose_melody_section(
     base_vel = max(50, min(116, int(82 * (0.74 + 0.30 * max(0.3, energy))) + sec_vel_shift))
 
     is_chorus = sec in ("chorus", "drop")
-    is_duet_active = is_duet_mode or total_lead_tracks >= 2
+    # Orchestral pieces weave theme + countermelody simultaneously instead of pop 2-bar duet trading!
+    use_orch_countermelody = is_orchestral_genre and (is_countermelody or (total_lead_tracks >= 2 and lead_slot_index >= 1))
+    is_duet_active = (is_duet_mode or total_lead_tracks >= 2) and not is_orchestral_genre
     is_voice_b = is_duet_active and (lead_slot_index % 2 == 1)
 
     want_slide = (
@@ -2712,10 +3027,11 @@ def compose_melody_section(
     }.get(sec, 23)
     song_rng = random.Random(effective_song_seed ^ (sec_salt * 2654435761))
 
+    eff_hint = f"{hint} countermelody".strip() if use_orch_countermelody else hint
     phrase_bars = _build_section_motif_bars(
         sec=sec,
         genre=g,
-        hint=hint,
+        hint=eff_hint,
         rock_family=rock_family,
         max_b=max_b,
         song_rng=song_rng,
@@ -2818,9 +3134,24 @@ def compose_melody_section(
 
         # Outro gentle taper across bars
         outro_vel_drop = int(12 * (b_off / float(max(1, bars - 1)))) if sec == "outro" else 0
+        bar_t = (
+            max(0.0, min(1.0, float(bar_tensions[min(b_off, len(bar_tensions) - 1)])))
+            if bar_tensions
+            else energy
+        )
+        t_vel_delta = int(round((bar_t - 0.5) * (32 if is_orchestral_genre else 22))) if bar_tensions else 0
+        t_reg_lift = (2 if bar_t >= 0.82 else (1 if bar_t >= 0.68 else 0)) if (bar_tensions and g != "g_funk") else 0
 
-        if density < 0.45 and len(cells) > 2 and not is_solo_sec:
+        if density < 0.35 and len(cells) > 1 and not is_solo_sec:
+            cells = cells[:1]
+        elif density < 0.48 and len(cells) > 2 and not is_solo_sec:
             cells = cells[:2]
+        elif (density > 0.78 or (bar_tensions and bar_t >= 0.82)) and len(cells) < 5 and g != "g_funk" and max_b >= 3.5:
+            # High density / climax tension adds a tasteful diatonic passing/ornamental note in open gaps
+            last_b, last_d, last_delta = cells[-1]
+            if last_b + 0.5 < max_b - 0.25 and last_d >= 1.1:
+                cells[-1] = (last_b, round(last_d * 0.55, 2), last_delta)
+                cells.append((round(last_b + last_d * 0.55, 2), round(last_d * 0.45, 2), last_delta + 1))
 
         bar_had_glide = False
         for c_i, (beat, dur_b, delta) in enumerate(cells):
@@ -2829,12 +3160,12 @@ def compose_melody_section(
 
             # Duet Chorus/Pre-Chorus harmony: Voice B sings a lush diatonic 3rd below (or above if low) Voice A!
             if is_voice_b and (is_chorus or sec in ("pre_chorus", "buildup")):
-                raw_idx = anchor_idx + second_half_lift + delta
+                raw_idx = anchor_idx + second_half_lift + t_reg_lift + delta
                 harm_idx = raw_idx - 2 if raw_idx >= 2 else min(pool_len - 1, raw_idx + 2)
                 target_idx = max(0, min(pool_len - 1, harm_idx))
                 pitch = scale_pool[target_idx]
             else:
-                target_idx = max(0, min(pool_len - 1, anchor_idx + second_half_lift + delta))
+                target_idx = max(0, min(pool_len - 1, anchor_idx + second_half_lift + t_reg_lift + delta))
                 candidate = scale_pool[target_idx]
                 # Snap phrase entry & cadential endings to nearest chord tone (within 4 semitones so register lift holds!)
                 if c_i == 0 or (phase4 in (1, 3) and c_i == len(cells) - 1):
@@ -2880,7 +3211,7 @@ def compose_melody_section(
                 gfunk_max = 82 if (is_solo_sec or (is_chorus and occ >= 2)) else 78
                 vel = max(64, min(gfunk_max, gfunk_sec_vel + gfunk_arch + duet_vel_adj + rng.randint(-2, 2)))
             else:
-                vel = max(44, min(124, base_vel + arch + solo_vel_lift + duet_vel_adj - outro_vel_drop + rng.randint(-3, 3)))
+                vel = max(44, min(126, base_vel + arch + solo_vel_lift + duet_vel_adj + t_vel_delta - outro_vel_drop + rng.randint(-3, 3)))
             dur_ticks = max(95, int(dur_b * tpb))
 
             # Clean & minimal G-Funk portamento glides (at most 1 genuine legato glide per active bar!)
@@ -2922,10 +3253,196 @@ def compose_melody_section(
     return notes
 
 
+# =============================================================================
+# 5. MELODIC ORCHESTRAL TIMPANI (GM 47) & CRESCENDO ROLL COMPOSER
+# =============================================================================
+
+def compose_timpani_section(
+    *,
+    key: str,
+    clock: MasterGrooveClock,
+    section_start_tick: int,
+    section_start_bar: int,
+    bars: int,
+    bar_root_pcs: Sequence[int],
+    energy: float,
+    density: float,
+    channel: int,
+    section_type: str,
+    cue_types_by_bar: Optional[Dict[int, List[Tuple[str, float]]]] = None,
+    bar_tensions: Optional[Sequence[float]] = None,
+    rng: Optional[random.Random] = None,
+) -> List[PhraseNote]:
+    """Compose tuned orchestral Timpani (GM Program 47) on a melodic channel.
+
+    Uses ``instrument_ranges.get_timpani_pitches(key)`` + per-bar chord roots
+    clamped into the authentic concert timpani register (D2..C4, MIDI 38..60),
+    generating authoritative orchestral punctuations, dramatic crescendo rolls
+    on ``build`` cues, thunderous tonic impacts on ``drop`` cues, and crisp
+    cadential figures on ``fill`` cues.
+    """
+    from .instrument_ranges import get_timpani_pitches
+
+    r = rng or random.Random(47)
+    sec = str(section_type or "verse").strip().lower()
+    tpb = clock.ticks_per_beat
+    bar_ticks = clock.ticks_per_bar
+    max_b = clock.beats_per_bar
+    cues_map = cue_types_by_bar or {}
+
+    tuned_pitches = get_timpani_pitches(key)  # sorted MIDI pitches in [38, 60]
+    tonic_pitch = tuned_pitches[0]
+    dom_pitch = tuned_pitches[-1] if len(tuned_pitches) >= 2 else min(60, tonic_pitch + 7)
+
+    def _nearest_timpani_pitch(pc: int) -> int:
+        # Prefer exact chord root pitch inside [38, 60]; else nearest tuned kettle
+        for octave_base in (36, 48):
+            cand = octave_base + (pc % 12)
+            if 38 <= cand <= 60:
+                return cand
+        return min(tuned_pitches, key=lambda p: abs((p % 12) - (pc % 12)))
+
+    notes: List[PhraseNote] = []
+    for b_off in range(bars):
+        abs_bar = section_start_bar + b_off
+        phase4 = b_off % 4
+        b_start = section_start_tick + b_off * bar_ticks
+        bar_t = (
+            max(0.0, min(1.0, float(bar_tensions[min(b_off, len(bar_tensions) - 1)])))
+            if bar_tensions
+            else energy
+        )
+        root_pc = bar_root_pcs[min(b_off, len(bar_root_pcs) - 1)] if bar_root_pcs else (tonic_pitch % 12)
+        bar_tonic = _nearest_timpani_pitch(root_pc)
+        bar_dom = _nearest_timpani_pitch((root_pc + 7) % 12)
+        if bar_dom == bar_tonic:
+            bar_dom = dom_pitch
+
+        bar_cues = cues_map.get(abs_bar, [])
+        cue_kinds = {ck for ck, _ in bar_cues}
+
+        if "breakdown" in cue_kinds:
+            # Hushed single soft roll or low tonic pulse
+            st = clock.resolve_tick(b_start, 0.0, role="pad", jitter=False)
+            notes.append(
+                PhraseNote(bar_tonic, st, max(120, int(0.85 * tpb)), max(42, min(68, int(52 + bar_t * 16))), channel, abs_bar, 0.0, True)
+            )
+            continue
+
+        base_vel = max(46, min(122, int(round(58 + bar_t * 46 + (energy - 0.5) * 18))))
+
+        if "build" in cue_kinds:
+            intensity = max((ci for ck, ci in bar_cues if ck == "build"), default=0.75)
+            # Authentic orchestral timpani crescendo roll (16th-note tremolo rising into next downbeat!)
+            n_steps = max(8, int(round(max_b * 4)))
+            roll_start = 0 if (bar_t >= 0.65 or intensity >= 0.70) else n_steps // 2
+            span = max(1, n_steps - roll_start - 1)
+            for s_i in range(roll_start, n_steps):
+                beat = s_i * 0.25
+                if beat >= max_b - 1e-4:
+                    break
+                frac = (s_i - roll_start) / float(span)
+                roll_pitch = bar_dom if s_i >= n_steps - 4 else bar_tonic
+                v = max(44, min(125, int(round((46 + frac * 72) * (0.78 + 0.28 * intensity)))))
+                st = clock.resolve_tick(b_start, beat, role="bass", jitter=False)
+                notes.append(
+                    PhraseNote(roll_pitch, st, max(55, int(0.22 * tpb)), v, channel, abs_bar, beat, is_accent=(s_i == n_steps - 1))
+                )
+            continue
+
+        if "drop" in cue_kinds:
+            intensity = max((ci for ck, ci in bar_cues if ck == "drop"), default=0.85)
+            st0 = clock.resolve_tick(b_start, 0.0, role="bass", jitter=False)
+            impact_v = max(96, min(127, int(round(108 + 18 * intensity))))
+            notes.append(PhraseNote(bar_tonic, st0, max(180, int(0.85 * tpb)), impact_v, channel, abs_bar, 0.0, True, True, False, True))
+            if max_b >= 2.5:
+                st2 = clock.resolve_tick(b_start, 2.0, role="bass", jitter=False)
+                notes.append(PhraseNote(bar_dom, st2, max(140, int(0.55 * tpb)), max(78, impact_v - 14), channel, abs_bar, 2.0))
+            if max_b >= 3.75:
+                st35 = clock.resolve_tick(b_start, 3.5, role="bass", jitter=False)
+                notes.append(PhraseNote(bar_dom, st35, max(110, int(0.40 * tpb)), max(74, impact_v - 18), channel, abs_bar, 3.5))
+            continue
+
+        if "fill" in cue_kinds:
+            intensity = max((ci for ck, ci in bar_cues if ck == "fill"), default=0.70)
+            fill_hits = [(0.0, bar_tonic, 0.75, 4), (2.0, bar_dom, 0.45, 2), (2.5, bar_tonic, 0.40, 4), (3.0, bar_dom, 0.30, 8), (3.5, bar_dom, 0.25, 12)]
+            for beat, pitch, dur_b, vd in fill_hits:
+                if beat >= max_b - 1e-4:
+                    break
+                st = clock.resolve_tick(b_start, beat, role="bass", jitter=False)
+                v = max(52, min(124, int(round((base_vel + vd) * (0.80 + 0.25 * intensity)))))
+                notes.append(PhraseNote(pitch, st, max(80, int(dur_b * tpb)), v, channel, abs_bar, beat, is_accent=(beat == 0.0)))
+            continue
+
+        # Standard section-aware & tension-aware orchestral timpani punctuation
+        hits: List[Tuple[float, int, float, int]] = []
+        if sec in ("intro", "outro"):
+            if phase4 in (0, 2) or bar_t >= 0.45:
+                hits = [(0.0, bar_tonic, 0.90, -8)]
+        elif sec in ("buildup", "pre_chorus"):
+            if b_off == bars - 1 and max_b >= 3.0:
+                # Bar-end orchestral crescendo roll into climax!
+                for s_i in range(8):
+                    beat = 2.0 + s_i * 0.25
+                    if beat < max_b - 1e-4:
+                        hits.append((beat, bar_dom, 0.22, -6 + s_i * 4))
+                hits.insert(0, (0.0, bar_tonic, 0.85, 2))
+            else:
+                hits = [(0.0, bar_tonic, 0.80, 0), (2.0, bar_dom, 0.65, -4)]
+                if density >= 0.60 and max_b >= 3.75:
+                    hits.append((3.5, bar_dom, 0.38, 2))
+        elif sec in ("chorus", "drop") or bar_t >= 0.72:
+            # Bold heroic orchestral timpani accents
+            if phase4 % 2 == 0:
+                hits = [(0.0, bar_tonic, 0.75, 10), (1.5, bar_dom, 0.42, 0), (2.0, bar_tonic, 0.65, 6), (3.5, bar_dom, 0.38, 4)]
+            else:
+                hits = [(0.0, bar_tonic, 0.75, 10), (2.0, bar_dom, 0.60, 4), (3.0, bar_tonic, 0.45, 6), (3.5, bar_dom, 0.35, 8)]
+            if phase4 == 3 and max_b >= 3.75 and (bar_t >= 0.75 or density >= 0.70):
+                # Short 16th-note cadential roll on beat 4
+                hits = [h for h in hits if h[0] < 3.0] + [
+                    (3.0, bar_dom, 0.22, 2),
+                    (3.25, bar_dom, 0.22, 6),
+                    (3.5, bar_dom, 0.22, 10),
+                    (3.75, bar_dom, 0.22, 14),
+                ]
+        else:
+            # Verse / Exposition / Bridge: tasteful orchestral punctuation
+            if density < 0.40:
+                hits = [(0.0, bar_tonic, 0.85, -4)] if phase4 % 2 == 0 else []
+            else:
+                hits = [(0.0, bar_tonic, 0.80, 0)]
+                if phase4 in (1, 3) and max_b >= 3.0:
+                    hits.append((2.0, bar_dom, 0.65, -4))
+                if phase4 == 3 and density >= 0.65 and max_b >= 3.75:
+                    hits.append((3.5, bar_dom, 0.38, 2))
+
+        for h_i, (beat, pitch, dur_b, vd) in enumerate(hits):
+            if beat < 0.0 or beat >= max_b - 1e-4:
+                continue
+            st = clock.resolve_tick(b_start, beat, role="bass", jitter=False)
+            v = max(40, min(125, base_vel + vd + r.randint(-2, 2)))
+            notes.append(
+                PhraseNote(
+                    pitch=pitch,
+                    start_tick=st,
+                    duration_ticks=max(55, int(dur_b * tpb)),
+                    velocity=v,
+                    channel=channel,
+                    bar_1based=abs_bar,
+                    beat_in_bar=beat,
+                    is_accent=(h_i == 0),
+                    is_chord_change=(h_i == 0),
+                )
+            )
+
+    return notes
+
+
 __all__ = [
     "PhraseNote",
     "compose_drum_section",
     "compose_bass_section",
     "compose_harmony_section",
     "compose_melody_section",
+    "compose_timpani_section",
 ]

@@ -784,6 +784,165 @@ DEFAULT_GENRE_RULES: Dict[str, Dict] = {
             }
         },
         "mix_rules": {}
+    },
+
+    "ethio_jazz": {
+        "version": "1.0.0",
+        "mandatory_patterns": {
+            "ethio_jazz_qenet_harmony": {
+                "type": "harmonic",
+                "description": "Ethiopian qenet modal harmony (Tezeta, Bati, Ambassel, Anchihoye)"
+            },
+            "ethio_jazz_groove": {
+                "type": "drum",
+                "description": "Acoustic jazz ride/brush kit layered with kebero percussion",
+                "swing_percent": 0.14
+            }
+        },
+        "forbidden_signatures": {
+            "no_808": {
+                "description": "808 sub bass breaks acoustic Ethio-Jazz authenticity",
+                "severity": "error",
+                "elements": ["808", "808_glide", "808_distorted", "808_clean"],
+                "replacement": "upright_bass",
+                "repair_action": "replace"
+            },
+            "no_trap_hihat_rolls": {
+                "description": "Trap hi-hat rolls are forbidden in Ethio-Jazz",
+                "severity": "error",
+                "elements": ["hihat_roll", "trap_hihat"],
+                "patterns": ["trap_hihat_16th", "trap_hihat_roll", "trap_hihat_32nd"],
+                "repair_action": "remove"
+            },
+            "no_edm_synth_leads": {
+                "description": "Modern EDM synth leads clash with vintage Ethio-Jazz horns and organs",
+                "severity": "warning",
+                "elements": ["synth_lead_bright", "supersaw", "whine_lead"],
+                "replacement": "tenor_sax",
+                "repair_action": "replace"
+            }
+        },
+        "mix_rules": {
+            "ethio_jazz_warmth": {
+                "type": "spectral",
+                "description": "Warm vintage analog hall character with clear jazz kit transients",
+                "min_warmth": 0.72,
+                "max_brightness": 0.75
+            },
+            "ethio_jazz_dynamics": {
+                "type": "dynamics",
+                "description": "Preserve organic jazz dynamic range",
+                "min_dynamic_range_db": 8.0,
+                "allow_hard_clip": False,
+                "forbidden_fx": ["brickwall_limiter", "sidechain"]
+            }
+        }
+    },
+
+    "cinematic": {
+        "version": "1.0.0",
+        "mandatory_patterns": {
+            "cinematic_orchestral_voicing": {
+                "type": "harmonic",
+                "description": "Symphonic orchestral chordal bed (strings, brass, choir, woodwinds)"
+            },
+            "cinematic_dynamic_arc": {
+                "type": "melodic",
+                "description": "Expressive rising thematic arc with tension-scaled orchestral dynamics"
+            }
+        },
+        "forbidden_signatures": {
+            "no_808_sub": {
+                "description": "808 bass breaks orchestral cinematic authenticity",
+                "severity": "error",
+                "elements": ["808", "808_glide", "808_distorted", "808_clean"],
+                "replacement": "contrabass",
+                "repair_action": "replace"
+            },
+            "no_trap_hihat_rolls": {
+                "description": "Trap hi-hat rolls are forbidden in cinematic orchestral scores",
+                "severity": "error",
+                "elements": ["hihat_roll", "trap_hihat"],
+                "patterns": ["trap_hihat_16th", "trap_hihat_roll", "trap_hihat_32nd"],
+                "repair_action": "remove"
+            },
+            "no_pop_rock_drum_kit": {
+                "description": "Pop/rock drum kit elements should yield to orchestral timpani and percussion",
+                "severity": "warning",
+                "elements": ["hihat", "clap", "snare_trap"],
+                "patterns": ["four_on_floor", "boom_bap_swing", "trap_hihat_16th"],
+                "replacement": "timpani",
+                "repair_action": "replace"
+            }
+        },
+        "mix_rules": {
+            "cinematic_symphonic_headroom": {
+                "type": "dynamics",
+                "description": "Wide symphonic dynamic headroom without brickwall squashing",
+                "min_dynamic_range_db": 10.0,
+                "allow_hard_clip": False,
+                "forbidden_fx": ["brickwall_limiter", "bitcrusher"]
+            },
+            "cinematic_hall_tone": {
+                "type": "spectral",
+                "description": "Warm concert-hall orchestral balance",
+                "min_warmth": 0.65,
+                "max_brightness": 0.78
+            }
+        }
+    },
+
+    "classical": {
+        "version": "1.0.0",
+        "mandatory_patterns": {
+            "classical_orchestral_harmony": {
+                "type": "harmonic",
+                "description": "Functional diatonic voice-leading for orchestral strings, woodwinds, brass, or piano"
+            },
+            "classical_thematic_phrasing": {
+                "type": "melodic",
+                "description": "Lyrical thematic exposition and countermelody with natural acoustic dynamics"
+            }
+        },
+        "forbidden_signatures": {
+            "no_808_or_synth_bass": {
+                "description": "Electronic 808 or synth bass is forbidden in classical music",
+                "severity": "error",
+                "elements": ["808", "808_glide", "808_distorted", "808_clean", "synth_bass"],
+                "replacement": "contrabass",
+                "repair_action": "replace"
+            },
+            "no_drum_kit": {
+                "description": "Pop/trap/rock drum kits are forbidden in classical orchestration",
+                "severity": "error",
+                "elements": ["hihat", "hihat_roll", "clap", "snare", "kick"],
+                "patterns": ["trap_hihat_16th", "trap_hihat_roll", "four_on_floor", "half_time_snare"],
+                "replacement": "timpani",
+                "repair_action": "replace"
+            },
+            "no_electronic_synth_leads": {
+                "description": "Electronic synth leads and distorted guitars break classical instrumentation",
+                "severity": "error",
+                "elements": ["synth_lead", "synth_lead_bright", "talkbox", "whine_lead", "distortion_guitar"],
+                "replacement": "violin",
+                "repair_action": "replace"
+            }
+        },
+        "mix_rules": {
+            "classical_concert_headroom": {
+                "type": "dynamics",
+                "description": "Concert-hall acoustic dynamic range without limiting or pumping",
+                "min_dynamic_range_db": 12.0,
+                "allow_hard_clip": False,
+                "forbidden_fx": ["brickwall_limiter", "distortion", "bitcrusher", "sidechain"]
+            },
+            "classical_natural_tone": {
+                "type": "spectral",
+                "description": "Natural acoustic orchestral timbre",
+                "min_warmth": 0.70,
+                "max_brightness": 0.75
+            }
+        }
     }
 }
 
@@ -1049,17 +1208,17 @@ class GenreRulesEngine:
         Returns:
             Tuple of (repaired_elements, repair_log)
         """
-        repair_log = []
-        result_elements = elements.copy()
+        repair_log: List[Dict[str, Any]] = []
+        working_elements: List[Optional[str]] = list(elements)
         
         ruleset = self._rulesets.get(genre)
         if not ruleset:
-            return (result_elements, repair_log)
+            return (list(elements), repair_log)
         
         for signature in ruleset.forbidden_signatures.values():
-            for i, element in enumerate(result_elements):
-                if element in signature.elements:
-                    repair_entry = {
+            for i, element in enumerate(working_elements):
+                if element is not None and element in signature.elements:
+                    repair_entry: Dict[str, Any] = {
                         "original": element,
                         "rule_id": signature.id,
                         "reason": signature.description,
@@ -1068,10 +1227,10 @@ class GenreRulesEngine:
                     
                     if auto_repair:
                         if signature.repair_action == "remove":
-                            result_elements[i] = None  # Mark for removal
+                            working_elements[i] = None  # Mark for removal
                             repair_entry["result"] = "removed"
                         elif signature.repair_action == "replace" and signature.replacement:
-                            result_elements[i] = signature.replacement
+                            working_elements[i] = signature.replacement
                             repair_entry["result"] = signature.replacement
                         else:
                             repair_entry["result"] = "no_repair_available"
@@ -1081,7 +1240,7 @@ class GenreRulesEngine:
                     repair_log.append(repair_entry)
         
         # Remove None entries
-        result_elements = [e for e in result_elements if e is not None]
+        result_elements: List[str] = [e for e in working_elements if e is not None]
         
         return (result_elements, repair_log)
     
@@ -1280,6 +1439,8 @@ if __name__ == "__main__":
     
     for genre in engine.get_all_genres():
         ruleset = engine.get_ruleset(genre)
+        if ruleset is None:
+            continue
         print(f"\n  [{genre}]")
         print(f"    Mandatory patterns: {len(ruleset.mandatory_patterns)}")
         print(f"    Forbidden signatures: {len(ruleset.forbidden_signatures)}")

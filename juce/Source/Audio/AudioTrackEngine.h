@@ -9,7 +9,7 @@
     Features:
     - Unlimited linear Audio Tracks keyed by stable int trackId (independent of
       AudioEngine's 16 MIDI tracks)
-    - Per-track Input Trim (-24..+24 dB), Phase Invert (Ø), 2nd-order Butterworth
+    - Per-track Input Trim (-24..+24 dB), Phase Invert, 2nd-order Butterworth
       HPF (Off / 80 Hz / 120 Hz), Mono/Stereo hardware input routing, Input
       Monitoring (Off / Auto / In), Equal-Power Pan, Volume, Mute, Solo, Armed,
       and lock-free Input/Output Peak & RMS meters
@@ -97,6 +97,8 @@ struct AudioTrackConfig
     int inputChannelIndex = 0;
     bool isStereoInput = false;
     AudioMonitorMode monitorMode = AudioMonitorMode::Auto;
+    float sendA = 0.0f;
+    float sendB = 0.0f;
 };
 
 //==============================================================================
@@ -106,6 +108,14 @@ struct AudioTrackMeters
     float inputRms = 0.0f;
     float outputPeak = 0.0f;
     float outputRms = 0.0f;
+    float inputPeakL = 0.0f;
+    float inputPeakR = 0.0f;
+    float inputRmsL = 0.0f;
+    float inputRmsR = 0.0f;
+    float outputPeakL = 0.0f;
+    float outputPeakR = 0.0f;
+    float outputRmsL = 0.0f;
+    float outputRmsR = 0.0f;
 };
 
 //==============================================================================
@@ -166,6 +176,8 @@ struct AudioClipMath
 class AudioTrackEngine
 {
 public:
+    static constexpr float kMaxLinearGain = 3.9810717f; // +12.0 dB
+
     struct RenderContext
     {
         double sampleRate = 44100.0;
@@ -179,6 +191,8 @@ public:
         bool renderMetronome = true;
         const juce::AudioBuffer<float>* inputBuffer = nullptr;
         int inputStartSample = 0;
+        juce::AudioBuffer<float>* auxSendABuffer = nullptr;
+        juce::AudioBuffer<float>* auxSendBBuffer = nullptr;
     };
 
     AudioTrackEngine();
@@ -241,6 +255,9 @@ public:
     float getTrackLpfCutoffHz(int trackId) const;
     void setTrackInputChannel(int trackId, int inputChannelIndex, bool isStereoInput);
     void setTrackMonitorMode(int trackId, AudioMonitorMode mode);
+    void setTrackAuxSend(int trackId, int busIndex, float level);
+    float getTrackAuxSend(int trackId, int busIndex) const;
+    bool hasAnyActiveAuxSend(int busIndex) const;
 
     //==========================================================================
     // Per-Track Live FX Inserts (off-thread prepare, lock-free audio-thread swap)
@@ -462,7 +479,9 @@ public:
     void renderNextBlock(const RenderContext& ctx,
                          juce::AudioBuffer<float>& outputBuffer,
                          int outputStartSample,
-                         float* outVocalRmsSqSum = nullptr);
+                         float* outVocalRmsSqSum = nullptr,
+                         juce::AudioBuffer<float>* auxSendABuf = nullptr,
+                         juce::AudioBuffer<float>* auxSendBBuf = nullptr);
 
     /** Render only the audio-thread Metronome Click / Count-In into outputBuffer.
         Called by AudioEngine AFTER Master Bus taps (MPC Resample / Spectrum / Limiter)
@@ -563,11 +582,21 @@ private:
         std::atomic<bool> isStereoInput { false };
         std::atomic<int> monitorMode { static_cast<int>(AudioMonitorMode::Auto) };
         std::atomic<bool> vocalTrackHint { false };
+        std::atomic<float> sendA { 0.0f };
+        std::atomic<float> sendB { 0.0f };
 
         std::atomic<float> inputPeak { 0.0f };
         std::atomic<float> inputRms { 0.0f };
         std::atomic<float> outputPeak { 0.0f };
         std::atomic<float> outputRms { 0.0f };
+        std::atomic<float> inputPeakL { 0.0f };
+        std::atomic<float> inputPeakR { 0.0f };
+        std::atomic<float> inputRmsL { 0.0f };
+        std::atomic<float> inputRmsR { 0.0f };
+        std::atomic<float> outputPeakL { 0.0f };
+        std::atomic<float> outputPeakR { 0.0f };
+        std::atomic<float> outputRmsL { 0.0f };
+        std::atomic<float> outputRmsR { 0.0f };
 
         juce::SpinLock clipsLock;
         ClipListPtr clipsSnapshot { std::make_shared<ClipList>() };
