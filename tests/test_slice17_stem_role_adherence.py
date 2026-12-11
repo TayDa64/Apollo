@@ -1,4 +1,4 @@
-"""Slice 17C — ACE-Step Instrument-Role & Brass Adherence Gates (G17-ROLE-1..3).
+"""Slice 17C & 19A — ACE-Step Instrument-Role, Demucs 4.1.0 Safety & Colab T4 Sync Gates (G17-ROLE-1..3, G19A-4..5).
 
 Verifies:
 - **G17-ROLE-1**: ``compute_ace_step_a2a_params`` enforces ``guidance_interval == 1.0``
@@ -28,8 +28,10 @@ from __future__ import annotations
 import ast
 import base64
 import builtins
+import importlib.machinery
 import importlib.util
 import io
+import json
 import math
 import struct
 import sys
@@ -43,6 +45,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 COLAB_SCRIPT_PATH = REPO_ROOT / "notebooks" / "apollo_slice12_ace_step_colab.py"
+COLAB_T4_NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "apollo_ace_step_colab_t4.ipynb"
 
 
 def _load_colab_module(name: str = "apollo_slice12_ace_step_colab_s17c") -> Any:
@@ -608,3 +611,354 @@ def test_g17_role_3_ast_zero_heavy_top_level_imports_and_demucs_noop(
         )
         assert noop_applied is False
         assert noop_wav == sample_wav
+
+
+# ---------------------------------------------------------------------------
+# Gate G19A-4: Demucs 4.1.0 htdemucs_6s Sample-Rate (48k->44.1k) & Device Safety
+# ---------------------------------------------------------------------------
+
+
+class _FakeTorchTensor:
+    """Minimal 2D tensor stub enforcing strict shape, device, and detach checks."""
+
+    def __init__(
+        self,
+        rows: List[List[float]],
+        *,
+        device: str = "cpu",
+        requires_grad: bool = False,
+    ) -> None:
+        self._rows: List[List[float]] = [[float(x) for x in row] for row in rows]
+        self.device = device
+        self.requires_grad = requires_grad
+
+    @property
+    def shape(self) -> Tuple[int, int]:
+        if not self._rows:
+            return (0, 0)
+        return (len(self._rows), len(self._rows[0]))
+
+    @property
+    def T(self) -> "_FakeTorchTensor":
+        if not self._rows:
+            return _FakeTorchTensor([], device=self.device, requires_grad=self.requires_grad)
+        n_rows, n_cols = self.shape
+        transposed = [[self._rows[r][c] for r in range(n_rows)] for c in range(n_cols)]
+        return _FakeTorchTensor(transposed, device=self.device, requires_grad=self.requires_grad)
+
+    def detach(self) -> "_FakeTorchTensor":
+        return _FakeTorchTensor(self._rows, device=self.device, requires_grad=False)
+
+    def cpu(self) -> "_FakeTorchTensor":
+        return _FakeTorchTensor(self._rows, device="cpu", requires_grad=self.requires_grad)
+
+    def contiguous(self) -> "_FakeTorchTensor":
+        return self
+
+    def repeat(self, mult_r: int, mult_c: int) -> "_FakeTorchTensor":
+        out = [row * int(mult_c) for _ in range(int(mult_r)) for row in self._rows]
+        return _FakeTorchTensor(out, device=self.device, requires_grad=self.requires_grad)
+
+    def mean(self, dim: Optional[int] = None, keepdim: bool = False) -> "_FakeTorchTensor":
+        if dim == 0:
+            n_rows, n_cols = self.shape
+            avg = [sum(self._rows[r][c] for r in range(n_rows)) / float(max(1, n_rows)) for c in range(n_cols)]
+            return _FakeTorchTensor([avg], device=self.device, requires_grad=self.requires_grad)
+        flat = [v for row in self._rows for v in row]
+        val = sum(flat) / float(max(1, len(flat)))
+        return _FakeTorchTensor([[val]], device=self.device, requires_grad=self.requires_grad)
+
+    def reshape(self, *dims: int) -> Any:
+        flat = [v for row in self._rows for v in row]
+        if len(dims) == 1 and dims[0] == -1:
+            return _FakeFlatTensor(flat, device=self.device, requires_grad=self.requires_grad)
+        if len(dims) == 2:
+            r, c = dims
+            if r == -1:
+                r = len(flat) // c
+            elif c == -1:
+                c = len(flat) // r
+            rows = [flat[i * c : (i + 1) * c] for i in range(r)]
+            return _FakeTorchTensor(rows, device=self.device, requires_grad=self.requires_grad)
+        raise ValueError(f"Unsupported reshape dims: {dims}")
+
+    def item(self) -> float:
+        return float(self._rows[0][0])
+
+    def _check_compat(self, other: "_FakeTorchTensor") -> None:
+        if self.device != other.device:
+            raise RuntimeError(
+                f"Expected all tensors to be on the same device, got {self.device} and {other.device}"
+            )
+        if self.shape != other.shape:
+            raise RuntimeError(f"Tensor shape mismatch: {self.shape} vs {other.shape}")
+
+    def __sub__(self, other: "_FakeTorchTensor") -> "_FakeTorchTensor":
+        self._check_compat(other)
+        out = [
+            [a - b for a, b in zip(r1, r2)]
+            for r1, r2 in zip(self._rows, other._rows)
+        ]
+        return _FakeTorchTensor(out, device=self.device, requires_grad=self.requires_grad or other.requires_grad)
+
+    def __mul__(self, other: Any) -> "_FakeTorchTensor":
+        if isinstance(other, _FakeTorchTensor):
+            self._check_compat(other)
+            out = [
+                [a * b for a, b in zip(r1, r2)]
+                for r1, r2 in zip(self._rows, other._rows)
+            ]
+            return _FakeTorchTensor(
+                out,
+                device=self.device,
+                requires_grad=self.requires_grad or other.requires_grad,
+            )
+        scale = float(other)
+        out = [[a * scale for a in row] for row in self._rows]
+        return _FakeTorchTensor(out, device=self.device, requires_grad=self.requires_grad)
+
+
+class _FakeFlatTensor:
+    def __init__(self, values: List[float], *, device: str = "cpu", requires_grad: bool = False) -> None:
+        self._values = values
+        self.device = device
+        self.requires_grad = requires_grad
+
+    def tolist(self) -> List[float]:
+        if self.device != "cpu":
+            raise RuntimeError(f"Cannot convert non-CPU tensor ({self.device}) directly to PCM")
+        if self.requires_grad:
+            raise RuntimeError("Cannot convert tensor requiring grad directly to PCM")
+        return list(self._values)
+
+
+def _install_fake_torch_and_demucs(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    other_scale: float,
+    sep_samplerate: int = 44100,
+) -> List[Dict[str, Any]]:
+    """Install lightweight torch + demucs.api stubs returning CUDA 44.1 kHz tensors."""
+    calls: List[Dict[str, Any]] = []
+
+    torch_mod = types.ModuleType("torch")
+    torch_mod.__spec__ = importlib.machinery.ModuleSpec("torch", loader=None)
+    torch_mod.float32 = "float32"  # type: ignore[attr-defined]
+    torch_mod.tensor = lambda data, dtype=None: _FakeTorchTensor([list(data)], device="cpu")  # type: ignore[attr-defined]
+    torch_mod.mean = lambda t: t.mean()  # type: ignore[attr-defined]
+    torch_mod.sqrt = lambda t: _FakeTorchTensor([[math.sqrt(max(0.0, t.item()))]], device=t.device)  # type: ignore[attr-defined]
+
+    class _FakeSeparator:
+        def __init__(self, model: str = "htdemucs_6s") -> None:
+            self.model = model
+            self.samplerate = sep_samplerate
+
+        def separate_tensor(
+            self,
+            wav_tensor: _FakeTorchTensor,
+            sr: Optional[int] = None,
+        ) -> Tuple[_FakeTorchTensor, Dict[str, _FakeTorchTensor]]:
+            in_sr = int(sr or sep_samplerate)
+            in_channels, in_frames = wav_tensor.shape
+            out_frames = max(1, int(round(in_frames * float(sep_samplerate) / float(in_sr))))
+            calls.append(
+                {
+                    "model": self.model,
+                    "in_sr": in_sr,
+                    "in_frames": in_frames,
+                    "out_sr": sep_samplerate,
+                    "out_frames": out_frames,
+                }
+            )
+            # Generate 44.1 kHz stereo origin & stems on simulated CUDA with requires_grad=True
+            origin_rows = [
+                [0.4 * math.sin(2.0 * math.pi * 440.0 * i / float(sep_samplerate)) for i in range(out_frames)]
+                for _ in range(max(2, in_channels))
+            ]
+            origin = _FakeTorchTensor(origin_rows, device="cuda:0", requires_grad=True)
+            separated = {
+                "other": origin * other_scale,
+                "drums": origin * 0.15,
+                "bass": origin * 0.10,
+                "piano": origin * 0.20,
+                "vocals": origin * 0.05,
+                "guitar": origin * 0.30,
+            }
+            return origin, separated
+
+    demucs_mod = types.ModuleType("demucs")
+    demucs_mod.__spec__ = importlib.machinery.ModuleSpec("demucs", loader=None)
+    demucs_api_mod = types.ModuleType("demucs.api")
+    demucs_api_mod.__spec__ = importlib.machinery.ModuleSpec("demucs.api", loader=None)
+    demucs_api_mod.Separator = _FakeSeparator  # type: ignore[attr-defined]
+    demucs_mod.api = demucs_api_mod  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+    monkeypatch.setitem(sys.modules, "demucs", demucs_mod)
+    monkeypatch.setitem(sys.modules, "demucs.api", demucs_api_mod)
+    return calls
+
+
+@pytest.mark.parametrize("mode_label,other_scale", [("other_direct", 0.85), ("fallback_18db", 0.02)])
+def test_g19a_4_demucs_48k_to_44k1_samplerate_and_device_safety(
+    monkeypatch: pytest.MonkeyPatch,
+    mode_label: str,
+    other_scale: float,
+) -> None:
+    mod = _load_colab_module()
+    calls = _install_fake_torch_and_demucs(monkeypatch, other_scale=other_scale, sep_samplerate=44100)
+
+    # 48 kHz stereo input (ACE-Step native rate) -> 0.25 s == 12000 frames
+    in_duration = 0.25
+    in_wav_48k = _make_sine_wav_bytes(duration_sec=in_duration, sample_rate=48000, nchannels=2, amplitude=0.4)
+
+    # 1. strip_bleed_with_demucs (A2A melodic bleed stripping via htdemucs_6s)
+    stripped_wav, stripped_ok = mod.strip_bleed_with_demucs(
+        in_wav_48k,
+        role="brass",
+        audio2audio_enabled=True,
+        enabled=True,
+    )
+    assert stripped_ok is True, f"strip_bleed_with_demucs failed on {mode_label}"
+    ch1, sw1, sr1, nf1 = mod._inspect_wav_header(stripped_wav)
+    assert ch1 == 2
+    assert sw1 == 2
+    # Must write Separator's 44100 Hz header (zero +8.8% pitch-shift / speedup)
+    assert sr1 == 44100
+    assert nf1 == int(round(in_duration * 44100))
+    assert (nf1 / float(sr1)) == pytest.approx(in_duration, abs=1e-3)
+
+    # Downstream _conform_wav_rate_and_duration cleanly restores exact 48 kHz & duration
+    conformed_wav, conf_sr, conf_dur = mod._conform_wav_rate_and_duration(
+        stripped_wav,
+        target_sample_rate=48000,
+        target_duration_seconds=in_duration,
+    )
+    assert conf_sr == 48000
+    assert conf_dur == pytest.approx(in_duration, abs=1e-4)
+    _, _, conf_hdr_sr, conf_hdr_nf = mod._inspect_wav_header(conformed_wav)
+    assert conf_hdr_sr == 48000
+    assert conf_hdr_nf == int(round(in_duration * 48000))
+
+    # 2. AceStepRuntime._maybe_isolate_stem direct path (non-A2A so it exercises _maybe_isolate_stem's own Demucs block)
+    rt = mod.AceStepRuntime(isolate_stem="demucs", target_lufs="off")
+    iso_wav, iso_ok = rt._maybe_isolate_stem(in_wav_48k, role="strings", audio2audio_enabled=False)
+    assert iso_ok is True, f"_maybe_isolate_stem failed on {mode_label}"
+    ch2, sw2, sr2, nf2 = mod._inspect_wav_header(iso_wav)
+    assert ch2 == 2
+    assert sw2 == 2
+    assert sr2 == 44100
+    assert nf2 == int(round(in_duration * 44100))
+
+    conformed_iso, iso_conf_sr, iso_conf_dur = mod._conform_wav_rate_and_duration(
+        iso_wav,
+        target_sample_rate=48000,
+        target_duration_seconds=in_duration,
+    )
+    assert iso_conf_sr == 48000
+    assert iso_conf_dur == pytest.approx(in_duration, abs=1e-4)
+    _, _, iso_hdr_sr, iso_hdr_nf = mod._inspect_wav_header(conformed_iso)
+    assert iso_hdr_sr == 48000
+    assert iso_hdr_nf == int(round(in_duration * 48000))
+    assert len(calls) == 2
+    assert all(c["in_sr"] == 48000 and c["out_sr"] == 44100 for c in calls)
+
+    # Also verify /health exposes Slice 17C role_adherence_version
+    assert rt.health_dict()["role_adherence_version"] == "17C"
+
+
+def test_g19a_4_absent_demucs_noop_on_both_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_colab_module()
+    in_wav_48k = _make_sine_wav_bytes(duration_sec=0.2, sample_rate=48000, nchannels=2, amplitude=0.35)
+    real_import = builtins.__import__
+
+    def _block_demucs(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "demucs" or name.startswith("demucs."):
+            raise ImportError("demucs not installed")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_demucs)
+
+    out1, applied1 = mod.strip_bleed_with_demucs(
+        in_wav_48k,
+        role="brass",
+        audio2audio_enabled=True,
+        enabled=True,
+    )
+    assert applied1 is False
+    assert out1 == in_wav_48k
+
+    rt = mod.AceStepRuntime(isolate_stem="auto", target_lufs="off")
+    out2, applied2 = rt._maybe_isolate_stem(in_wav_48k, role="strings", audio2audio_enabled=False)
+    assert applied2 is False
+    assert out2 == in_wav_48k
+
+
+# ---------------------------------------------------------------------------
+# Gate G19A-5: Colab T4 Backup Launcher Notebook Sync Contract
+# ---------------------------------------------------------------------------
+
+
+def test_g19a_5_colab_t4_notebook_sync_contract() -> None:
+    assert COLAB_T4_NOTEBOOK_PATH.is_file(), f"Missing Colab T4 notebook: {COLAB_T4_NOTEBOOK_PATH}"
+    nb = json.loads(COLAB_T4_NOTEBOOK_PATH.read_text(encoding="utf-8"))
+
+    assert isinstance(nb, dict)
+    assert int(nb.get("nbformat", 0)) >= 4
+    cells = nb.get("cells")
+    assert isinstance(cells, list) and len(cells) >= 4
+
+    code_sources: List[str] = []
+    all_sources: List[str] = []
+    for cell in cells:
+        src_raw = cell.get("source", [])
+        src = "".join(src_raw) if isinstance(src_raw, list) else str(src_raw)
+        all_sources.append(src)
+        if cell.get("cell_type") == "code":
+            code_sources.append(src)
+            # Every code cell must be valid Python (no raw shell magic drift)
+            ast.parse(src)
+
+    combined_code = "\n".join(code_sources)
+    combined_all = "\n".join(all_sources)
+
+    # Zero duplicated server classes or prompt/DSP functions
+    for forbidden_def in (
+        "class AceStepRuntime",
+        "class StemGenerateBody",
+        "class IdlePolicyBody",
+        "def create_app(",
+        "def strip_bleed_with_demucs(",
+        "def build_stem_caption(",
+    ):
+        assert forbidden_def not in combined_all, f"Notebook must not duplicate server definition: {forbidden_def}"
+
+    # References canonical server script without duplication
+    assert "apollo_slice12_ace_step_colab.py" in combined_code
+    assert "notebooks/apollo_slice12_ace_step_colab.py" in combined_all
+
+    # Installs demucs (4.1.0), ACE-Step, fastapi & uvicorn
+    assert "demucs==4.1.0" in combined_code
+    assert "ACE-Step" in combined_code
+    assert "fastapi" in combined_code
+    assert "uvicorn" in combined_code
+
+    # Passes Slice 16A / 16.2 / 17C server flags + Bearer auth
+    for required_flag in (
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "--dtype",
+        "auto",
+        "--isolate-stem",
+        "--idle-offload-seconds",
+        "--target-lufs",
+        "--api-key",
+    ):
+        assert required_flag in combined_code, f"Missing required launcher flag/value: {required_flag}"
+
+    # Starts HTTPS tunnel & verifies /health with role_adherence_version == "17C"
+    assert "cloudflared" in combined_code
+    assert "/health" in combined_code
+    assert "role_adherence_version" in combined_code
+    assert "17C" in combined_code

@@ -199,9 +199,18 @@ Analyze a local audio/MIDI file or reference URL for BPM, key, and musical chara
 }
 ```
 
-**Notes:**
+**Notes & Smart Routing Matrix (`OSC /analyze` & JSON-RPC `analyze_reference` parity):**
 - Provide either `path` (canonical; `file_path` is accepted as a legacy alias) OR `url`.
-- Local files route to `file_analysis.py` (offline-first, supports WAV/MIDI with graceful degradation when `librosa` is absent). URLs route to `reference_analyzer.py` (requires optional `librosa`/`yt-dlp`).
+- Missing both `path` and `url` emits Error Code `102` (`MISSING_PARAMETER`); a newer `schema_version` emits `103` (`SCHEMA_VERSION_MISMATCH`); a non-existent local `path` emits `500` (`FILE_NOT_FOUND`).
+
+| Input | Installed Optional Deps | Route / Analyzer | Outcome |
+|-------|-------------------------|------------------|---------|
+| Local MIDI (`.mid`, `.midi`) | Any (`librosa` not required; warns if `mido` absent) | `file_analysis` | `/analyze_result` (`source_kind="file"`, `analyzer="file_analysis"`) |
+| Local audio (`.wav`, `.mp3`, `.flac`, etc.) | `librosa` available | `reference_analyzer` | `/analyze_result` (`source_kind="file"`, `analyzer="reference_analyzer"`) |
+| Local `.wav` | `librosa` absent | `file_analysis` fallback (stdlib `wave`) | `/analyze_result` (`source_kind="file"`, `analyzer="file_analysis"`, fallback warning in `warnings`) |
+| Local non-WAV audio (`.mp3`, `.flac`, `.ogg`, etc.) | `librosa` absent and `soundfile` absent | `file_analysis` fail-fast | `/error` `code=600` (`OPTIONAL_DEPENDENCY_MISSING`, `recoverable=true`, `pip install soundfile`) |
+| URL (`http://` / `https://`) | `yt-dlp` and `librosa` available | `reference_analyzer` | `/analyze_result` (`source_kind="url"`, `analyzer="reference_analyzer"`) |
+| URL (`http://` / `https://`) | `yt-dlp` or `librosa` absent | `reference_analyzer` fail-fast (checked **before** download) | `/error` `code=600` (`OPTIONAL_DEPENDENCY_MISSING`, `recoverable=true`, `pip install yt-dlp` or `pip install librosa`) |
 
 ### `/fx_chain`
 Send FX chain configuration for offline render parity.
@@ -467,7 +476,7 @@ Structured error notification.
 ```
 
 ### `/analyze_result`
-Analysis completed with nested `analysis` object and routing metadata.
+Analysis completed with unified, JUCE-compatible `analysis` object and routing metadata across all analyzer branches (`file_analysis` MIDI, `file_analysis` audio fallback, and `reference_analyzer` file/URL).
 
 **Payload:**
 ```json
@@ -485,7 +494,8 @@ Analysis completed with nested `analysis` object and routing metadata.
     "key_confidence": 0.72,
     "estimated_genre": "hip-hop",
     "genre_confidence": 0.68,
-    "style_tags": ["punchy"]
+    "style_tags": ["punchy"],
+    "source_url": "file:///path/to/audio.wav"
   },
   "prompt_hints": "98 BPM hip-hop track in G minor",
   "generation_params": {
@@ -496,6 +506,11 @@ Analysis completed with nested `analysis` object and routing metadata.
   "warnings": []
 }
 ```
+
+**Unified Contract Guarantees (Slice 19A, strictly `SCHEMA_VERSION = 1`):**
+- Top-level keys `analyzer` (`"file_analysis"` or `"reference_analyzer"`), `source_kind` (`"file"` or `"url"`), `prompt_hints`, `generation_params`, and `warnings` (array of strings, `[]` when empty) are always emitted on every branch.
+- `analysis` always includes canonical JUCE `AnalyzeResult::fromJson` keys (`bpm`, `bpm_confidence`, `key`, `mode`, `key_confidence`, `estimated_genre`, `genre_confidence`, `style_tags`, `source_url`) alongside any native `file_analysis` keys (`bpm_estimate`, `key_estimate`, `mode_estimate`, `detected_genre`, `loudness_rms_db`, etc.) for backward compatibility.
+- Strict RFC 8259 JSON serialization (`allow_nan=False`): NumPy scalars/arrays (`np.generic`, `np.ndarray`) are converted to native Python types, non-finite canonical numeric fields default to `0.0`, and non-finite auxiliary floats (`NaN`, `±Inf`) are sanitized to `null`.
 
 ### `/pong`
 Response to `/ping`.
@@ -693,7 +708,7 @@ In addition to OSC, MUSE exposes an HTTP JSON-RPC 2.0 server (`multimodal_gen/se
 | `500` | `FILE_NOT_FOUND` | Referenced file not found on disk |
 | `501` | `FILE_WRITE_FAILED` | Failed to write output artifact |
 | `502` | `OUTPUT_DIR_NOT_WRITABLE` | Output directory cannot be created or written |
-| `600` | `OPTIONAL_DEPENDENCY_MISSING` | Optional library (`librosa`, `yt-dlp`, `mido`, etc.) not installed |
+| `600` | `OPTIONAL_DEPENDENCY_MISSING` | Optional library (`librosa`, `yt-dlp`/`yt_dlp`, `soundfile`, `mido`) not installed. Always `recoverable: true`, echoes `request_id`, includes an actionable `pip install <pkg>` hint, and fails fast before any URL download in `ReferenceAnalyzer.analyze_url` |
 | `700` | `ANALYZE_FAILED` | Reference/file analysis failed |
 | `900` | `SERVER_BUSY` | Server cannot accept new generation request |
 | `901` | `WORKER_CRASHED` | Worker thread crashed (non-recoverable) |

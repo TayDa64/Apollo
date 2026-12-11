@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import re
 import signal
 import sys
@@ -18,9 +19,14 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import dataclasses
 from enum import Enum
+
+try:
+    import numpy as _np
+except ImportError:
+    _np = None
 
 try:
     from pythonosc import dispatcher, osc_server, udp_client
@@ -126,6 +132,186 @@ _TRACK_ROLE_ALIASES: Dict[str, str] = {
     "vox": "vocal",
     "voice": "vocal",
 }
+
+
+def _to_jsonable(obj: Any) -> Any:
+    """Recursively convert dataclasses, Enums, Paths, and NumPy values to strict JSON primitives.
+
+    Non-finite floats (NaN, +Inf, -Inf) are sanitized to None so strict JSON serialization
+    (``allow_nan=False``) never fails.
+    """
+    if obj is None or isinstance(obj, str):
+        return obj
+    if _np is not None:
+        if isinstance(obj, _np.generic):
+            return _to_jsonable(obj.item())
+        if isinstance(obj, _np.ndarray):
+            return [_to_jsonable(v) for v in obj.tolist()]
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, int):
+        return int(obj)
+    if isinstance(obj, float):
+        return None if (math.isnan(obj) or math.isinf(obj)) else float(obj)
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, Enum):
+        return _to_jsonable(obj.value)
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return {f.name: _to_jsonable(getattr(obj, f.name)) for f in dataclasses.fields(obj)}
+    if isinstance(obj, dict):
+        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_jsonable(v) for v in obj]
+    return obj
+
+
+def _finite_float(val: Any, default: float = 0.0) -> float:
+    """Coerce a numeric value (including NumPy scalars) to a finite Python float."""
+    if val is None or isinstance(val, bool):
+        return default
+    if _np is not None and isinstance(val, _np.generic):
+        val = val.item()
+        if isinstance(val, bool):
+            return default
+    try:
+        f = float(val)
+        return default if (math.isnan(f) or math.isinf(f)) else f
+    except (TypeError, ValueError):
+        return default
+
+
+def _detect_missing_optional_dependency(exc: BaseException) -> Tuple[str, str]:
+    """Identify a known optional analysis dependency and its ``pip install`` hint."""
+    mod_name = str(getattr(exc, "name", "") or "").strip().lower()
+    err_text = str(exc).lower()
+
+    known: Tuple[Tuple[Tuple[str, ...], str, str], ...] = (
+        (("soundfile",), "soundfile", "pip install soundfile"),
+        (("yt-dlp", "yt_dlp", "ytdlp"), "yt-dlp", "pip install yt-dlp"),
+        (("librosa",), "librosa", "pip install librosa"),
+        (("mido",), "mido", "pip install mido"),
+    )
+    for tokens, dep, cmd in known:
+        if mod_name and any(tok == mod_name or mod_name.startswith(f"{tok}.") for tok in tokens):
+            return dep, cmd
+    for tokens, dep, cmd in known:
+        if any(tok in err_text for tok in tokens):
+            return dep, cmd
+    if mod_name:
+        pkg = mod_name.split(".")[0].replace("_", "-")
+        return pkg, f"pip install {pkg}"
+    return "optional dependency", str(exc)
+
+
+def _build_analyze_result_payload(
+    *,
+    request_id: str,
+    schema_version: int,
+    source_kind: str,
+    analyzer: str,
+    raw_analysis: Any,
+    source_ref: str,
+    prompt_hints: str,
+    generation_params: Optional[Dict[str, Any]] = None,
+    warnings: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Build a unified, strict-JSON `/analyze_result` payload for all analyzer branches.
+
+    Preserves all native `file_analysis` / `reference_analyzer` fields while guaranteeing
+    every canonical JUCE `AnalyzeResult::fromJson` key (`bpm`, `bpm_confidence`, `key`,
+    `mode`, `key_confidence`, `estimated_genre`, `genre_confidence`, `style_tags`,
+    `source_url`) and top-level routing metadata (`analyzer`, `source_kind`,
+    `prompt_hints`, `generation_params`, `warnings`).
+    """
+    sanitized = _to_jsonable(raw_analysis)
+    analysis_dict: Dict[str, Any] = dict(sanitized) if isinstance(sanitized, dict) else {}
+    raw_extra = analysis_dict.get("extra")
+    extra: Dict[str, Any] = raw_extra if isinstance(raw_extra, dict) else {}
+
+    bpm = _finite_float(
+        analysis_dict.get("bpm")
+        if analysis_dict.get("bpm") is not None
+        else analysis_dict.get("bpm_estimate"),
+        0.0,
+    )
+    bpm_confidence = _finite_float(analysis_dict.get("bpm_confidence"), 0.0)
+    key = str(analysis_dict.get("key") or analysis_dict.get("key_estimate") or "")
+    mode = str(analysis_dict.get("mode") or analysis_dict.get("mode_estimate") or "")
+    key_confidence = _finite_float(
+        analysis_dict.get("key_confidence")
+        if analysis_dict.get("key_confidence") is not None
+        else extra.get("key_confidence"),
+        0.0,
+    )
+    estimated_genre = str(
+        analysis_dict.get("estimated_genre") or analysis_dict.get("detected_genre") or ""
+    )
+    genre_confidence = _finite_float(
+        analysis_dict.get("genre_confidence")
+        if analysis_dict.get("genre_confidence") is not None
+        else extra.get("genre_confidence"),
+        0.0,
+    )
+
+    raw_tags = analysis_dict.get("style_tags")
+    if raw_tags is None:
+        raw_tags = extra.get("style_tags")
+    style_tags: List[str] = (
+        [str(tag) for tag in raw_tags if tag is not None and str(tag)]
+        if isinstance(raw_tags, (list, tuple))
+        else []
+    )
+
+    existing_source_url = str(analysis_dict.get("source_url") or "").strip()
+    if existing_source_url:
+        resolved_source_url = existing_source_url
+    elif source_kind == "file" and source_ref:
+        resolved_source_url = (
+            source_ref
+            if source_ref.startswith("file://")
+            else f"file://{Path(source_ref).absolute()}"
+        )
+    else:
+        resolved_source_url = source_ref
+
+    analysis_dict["bpm"] = bpm
+    analysis_dict["bpm_confidence"] = bpm_confidence
+    analysis_dict["key"] = key
+    analysis_dict["mode"] = mode
+    analysis_dict["key_confidence"] = key_confidence
+    analysis_dict["estimated_genre"] = estimated_genre
+    analysis_dict["genre_confidence"] = genre_confidence
+    analysis_dict["style_tags"] = style_tags
+    analysis_dict["source_url"] = resolved_source_url
+
+    gen_params: Dict[str, Any]
+    if generation_params is not None:
+        gp_sanitized = _to_jsonable(generation_params)
+        gen_params = dict(gp_sanitized) if isinstance(gp_sanitized, dict) else {}
+    else:
+        gen_params = {}
+    gen_params["bpm"] = _finite_float(gen_params.get("bpm"), bpm)
+    gen_params.setdefault("key", key)
+    gen_params.setdefault("mode", mode)
+    if estimated_genre and not gen_params.get("genre"):
+        gen_params["genre"] = estimated_genre
+
+    resolved_warnings: List[str] = [
+        str(w) for w in (warnings or []) if w is not None and str(w)
+    ]
+
+    return {
+        "request_id": request_id,
+        "schema_version": schema_version,
+        "success": True,
+        "source_kind": source_kind,
+        "analyzer": analyzer,
+        "analysis": analysis_dict,
+        "prompt_hints": str(prompt_hints or ""),
+        "generation_params": gen_params,
+        "warnings": resolved_warnings,
+    }
 
 
 class MusicGenOSCServer:
@@ -862,24 +1048,22 @@ class MusicGenOSCServer:
                             step, pct, msg
                         ) if verbose else None,
                     )
-                    analysis_dict = fa_result.to_dict()
-                    response: Dict[str, Any] = {
-                        "request_id": request_id,
-                        "schema_version": schema_version,
-                        "success": True,
-                        "source_kind": "file",
-                        "analyzer": "file_analysis",
-                        "analysis": analysis_dict,
-                        "prompt_hints": fa_result.prompt_suggestion,
-                        "generation_params": {
+                    response = _build_analyze_result_payload(
+                        request_id=request_id,
+                        schema_version=schema_version,
+                        source_kind="file",
+                        analyzer="file_analysis",
+                        raw_analysis=fa_result.to_dict(),
+                        source_ref=str(path),
+                        prompt_hints=fa_result.prompt_suggestion,
+                        generation_params={
                             "bpm": fa_result.bpm_estimate,
                             "key": fa_result.key_estimate,
                             "mode": fa_result.mode_estimate,
                         },
-                    }
-                    if fa_result.warnings:
-                        response["warnings"] = fa_result.warnings
-                    self._send_message(OSCAddresses.ANALYZE_RESULT, json.dumps(response))
+                        warnings=list(fa_result.warnings),
+                    )
+                    self._send_message(OSCAddresses.ANALYZE_RESULT, json.dumps(response, allow_nan=False))
                     return
 
                 # Local audio file: try reference_analyzer first, fall back to file_analysis
@@ -888,6 +1072,7 @@ class MusicGenOSCServer:
                     analyzer = ReferenceAnalyzer(verbose=verbose)
                     analysis = analyzer.analyze_file(str(path))
                     source_kind = "file"
+                    source_ref = str(path)
                 except ImportError:
                     # librosa not available — fall back to lightweight file_analysis
                     self._log("   ℹ️ librosa not available, using lightweight file analysis")
@@ -898,24 +1083,30 @@ class MusicGenOSCServer:
                             step, pct, msg
                         ) if verbose else None,
                     )
-                    analysis_dict = fa_result.to_dict()
-                    response = {
-                        "request_id": request_id,
-                        "schema_version": schema_version,
-                        "success": True,
-                        "source_kind": "file",
-                        "analyzer": "file_analysis",
-                        "analysis": analysis_dict,
-                        "prompt_hints": fa_result.prompt_suggestion,
-                        "generation_params": {
+                    fallback_warnings = list(fa_result.warnings)
+                    if not any(
+                        "librosa" in w.lower() or "lightweight" in w.lower()
+                        for w in fallback_warnings
+                    ):
+                        fallback_warnings.append(
+                            "librosa not available; fell back to lightweight file_analysis"
+                        )
+                    response = _build_analyze_result_payload(
+                        request_id=request_id,
+                        schema_version=schema_version,
+                        source_kind="file",
+                        analyzer="file_analysis",
+                        raw_analysis=fa_result.to_dict(),
+                        source_ref=str(path),
+                        prompt_hints=fa_result.prompt_suggestion,
+                        generation_params={
                             "bpm": fa_result.bpm_estimate,
                             "key": fa_result.key_estimate,
                             "mode": fa_result.mode_estimate,
                         },
-                    }
-                    if fa_result.warnings:
-                        response["warnings"] = fa_result.warnings
-                    self._send_message(OSCAddresses.ANALYZE_RESULT, json.dumps(response))
+                        warnings=fallback_warnings,
+                    )
+                    self._send_message(OSCAddresses.ANALYZE_RESULT, json.dumps(response, allow_nan=False))
                     return
             else:
                 # URL analysis: requires reference_analyzer (librosa + yt-dlp)
@@ -924,50 +1115,47 @@ class MusicGenOSCServer:
                     analyzer = ReferenceAnalyzer(verbose=verbose)
                     analysis = analyzer.analyze_url(source_url)
                     source_kind = "url"
+                    source_ref = source_url
                 except ImportError as e:
-                    dep_name = "librosa" if "librosa" in str(e) else "yt-dlp"
-                    install_cmd = f"pip install {dep_name}"
+                    dep_name, install_cmd = _detect_missing_optional_dependency(e)
+                    msg = (
+                        f"URL analysis requires {dep_name}. Install with: {install_cmd}"
+                        if install_cmd.startswith("pip install ")
+                        else f"URL analysis requires {dep_name}: {install_cmd}"
+                    )
                     self._send_error(
                         ErrorCode.OPTIONAL_DEPENDENCY_MISSING,
-                        f"URL analysis requires {dep_name}. Install with: {install_cmd}",
+                        msg,
                         request_id=request_id,
                     )
                     return
 
-            def _to_jsonable(obj: Any) -> Any:
-                if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-                    return {k: _to_jsonable(v) for k, v in dataclasses.asdict(obj).items()}
-                if isinstance(obj, Enum):
-                    return obj.value
-                if isinstance(obj, (list, tuple)):
-                    return [_to_jsonable(v) for v in obj]
-                if isinstance(obj, dict):
-                    return {str(k): _to_jsonable(v) for k, v in obj.items()}
-                return obj
+            response = _build_analyze_result_payload(
+                request_id=request_id,
+                schema_version=schema_version,
+                source_kind=source_kind,
+                analyzer="reference_analyzer",
+                raw_analysis=analysis,
+                source_ref=source_ref,
+                prompt_hints=analysis.to_prompt_hints(include_genre=False),
+                generation_params=analysis.to_generation_params(),
+                warnings=[],
+            )
 
-            analysis_dict = _to_jsonable(analysis)
-
-            response: Dict[str, Any] = {
-                "request_id": request_id,
-                "schema_version": schema_version,
-                "success": True,
-                "source_kind": source_kind,
-                "analysis": analysis_dict,
-                "prompt_hints": analysis.to_prompt_hints(include_genre=False),
-                "generation_params": analysis.to_generation_params(),
-            }
-
-            self._send_message(OSCAddresses.ANALYZE_RESULT, json.dumps(response))
+            self._send_message(OSCAddresses.ANALYZE_RESULT, json.dumps(response, allow_nan=False))
 
         except json.JSONDecodeError as e:
             self._send_error(ErrorCode.INVALID_MESSAGE, f"Invalid JSON: {e}", request_id=request_id)
         except ImportError as e:
-            # librosa / yt-dlp are optional; surface a clear, actionable message
-            dep_name = "librosa" if "librosa" in str(e) else ("yt-dlp" if "yt" in str(e).lower() else "unknown")
-            install_cmd = f"pip install {dep_name}" if dep_name != "unknown" else str(e)
+            dep_name, install_cmd = _detect_missing_optional_dependency(e)
+            msg = (
+                f"Analysis requires {dep_name}. Install with: {install_cmd}"
+                if install_cmd.startswith("pip install ")
+                else f"Analysis requires {dep_name}: {install_cmd}"
+            )
             self._send_error(
                 ErrorCode.OPTIONAL_DEPENDENCY_MISSING,
-                f"Analysis requires {dep_name}. Install with: {install_cmd}",
+                msg,
                 request_id=request_id,
             )
         except Exception as e:

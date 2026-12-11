@@ -177,8 +177,11 @@ namespace Project
 
         static const juce::Identifier AUDIO_CLIPS("AUDIO_CLIPS");
         static const juce::Identifier AUDIO_CLIP("AUDIO_CLIP");
+        static const juce::Identifier MIDI_CLIPS("MIDI_CLIPS");
+        static const juce::Identifier MIDI_CLIP("MIDI_CLIP");
         static const juce::Identifier clipId("clipId");
         static const juce::Identifier startBeats("startBeats");
+        static const juce::Identifier endBeats("endBeats");
         static const juce::Identifier recordedBpm("recordedBpm");
         static const juce::Identifier sourceOffsetSeconds("sourceOffsetSeconds");
         static const juce::Identifier durationSeconds("durationSeconds");
@@ -247,6 +250,18 @@ namespace Project
         juce::String displayTrackName;       // display name in MIXER
         int activeTakeNumber = 1;            // 1-based active take number
         std::vector<TrackTakeData> takes;    // sorted ascending by takeNumber
+    };
+
+    // Non-destructive MIDI Clip Region descriptor (Slice 19B)
+    struct MidiClipData
+    {
+        juce::String clipId;
+        juce::String name;
+        double startBeats = 0.0;
+        double endBeats = 0.0;
+        bool muted = false;
+        juce::uint32 colour = 0;
+        bool isSynthesized = false;
     };
 
     //==============================================================================
@@ -431,6 +446,35 @@ namespace Project
         void setTrackDefaultSynthControl(int trackIndex, const juce::Identifier& propId, const juce::var& val, bool useUndo = true);
 
         //==============================================================================
+        // MIDI Clip Regions (Slice 19B; non-destructive regions over flat <NOTES>)
+        juce::ValueTree getMidiClipsNode(juce::ValueTree trackNode,
+                                         bool createIfMissing = true,
+                                         juce::UndoManager* um = nullptr);
+        juce::ValueTree findMidiClipNode(int trackIndex, const juce::String& clipId) const;
+        std::vector<MidiClipData> getMidiClipsForTrack(int trackIndex) const;
+        static bool doesNoteBelongToMidiClip(const juce::ValueTree& noteNode,
+                                             const MidiClipData& targetClip,
+                                             const std::vector<MidiClipData>& allTrackClips);
+        bool isNoteMutedByMidiClip(int trackIndex,
+                                   double noteStartBeats,
+                                   const juce::String& noteClipId = {}) const;
+
+        juce::ValueTree addMidiClip(int trackIndex,
+                                    const juce::String& clipId,
+                                    const juce::String& name,
+                                    double startBeats,
+                                    double endBeats,
+                                    bool clipMuted = false,
+                                    juce::uint32 colour = 0,
+                                    bool beginTransaction = true);
+        bool moveMidiClip(int trackIndex, const juce::String& clipId, double deltaBeats);
+        juce::String duplicateMidiClip(int trackIndex, const juce::String& clipId);
+        juce::String splitMidiClipAtBeat(int trackIndex, const juce::String& clipId, double splitBeat);
+        bool setMidiClipMuted(int trackIndex, const juce::String& clipId, bool muted);
+        bool renameMidiClip(int trackIndex, const juce::String& clipId, const juce::String& newName);
+        bool deleteMidiClip(int trackIndex, const juce::String& clipId);
+
+        //==============================================================================
         // Note Editing
         void clearNotes();
         void addNote(int noteNum, double startBeats, double lengthBeats, int velocity, int channel);
@@ -568,6 +612,9 @@ namespace Project
         void ensureTrackDefaults(juce::ValueTree& trackNode);
         void syncTakesToValueTree();
         void loadTakesFromValueTree();
+        bool materializeMidiClipsIfSynthesized(int trackIndex,
+                                               const juce::String& targetClipId,
+                                               juce::UndoManager* um);
         
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ProjectState)
     };

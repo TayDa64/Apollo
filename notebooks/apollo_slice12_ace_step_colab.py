@@ -485,6 +485,15 @@ def compute_ace_step_a2a_params(
     }
 
 
+def _to_cpu_detached(tensor: Any) -> Any:
+    """Safely detach and move a tensor-like object to CPU before arithmetic or PCM encoding."""
+    if hasattr(tensor, "detach"):
+        tensor = tensor.detach()
+    if hasattr(tensor, "cpu"):
+        tensor = tensor.cpu()
+    return tensor
+
+
 def strip_bleed_with_demucs(
     wav_bytes: bytes,
     *,
@@ -525,22 +534,24 @@ def strip_bleed_with_demucs(
             wav_tensor = wav_tensor.repeat(2, 1)
 
         separator = demucs.api.Separator(model="htdemucs_6s")
-        _, separated = separator.separate_tensor(wav_tensor, sr=sample_rate)
+        origin, separated = separator.separate_tensor(wav_tensor, sr=sample_rate)
+        origin_cpu = _to_cpu_detached(origin if origin is not None else wav_tensor)
+        separated_cpu = {k: _to_cpu_detached(v) for k, v in separated.items() if v is not None}
 
-        if norm_role == "vocal_texture" and "vocals" in separated:
-            chosen = separated["vocals"]
+        if norm_role == "vocal_texture" and "vocals" in separated_cpu:
+            chosen = separated_cpu["vocals"]
         else:
-            other = separated.get("other")
-            drums = separated.get("drums")
-            bass = separated.get("bass")
-            piano = separated.get("piano")
+            other = separated_cpu.get("other")
+            drums = separated_cpu.get("drums")
+            bass = separated_cpu.get("bass")
+            piano = separated_cpu.get("piano")
             if other is None:
                 return wav_bytes, False
-            raw_rms = float(torch.sqrt(torch.mean(wav_tensor * wav_tensor)).item())
+            raw_rms = float(torch.sqrt(torch.mean(origin_cpu * origin_cpu)).item())
             other_rms = float(torch.sqrt(torch.mean(other * other)).item())
             # 18 dB drop safety guard: fall back to targeted bleed subtraction
             if raw_rms > 1e-6 and other_rms < raw_rms * (10.0 ** (-18.0 / 20.0)):
-                chosen = wav_tensor
+                chosen = origin_cpu
                 if drums is not None:
                     chosen = chosen - drums
                 if bass is not None:
@@ -551,14 +562,17 @@ def strip_bleed_with_demucs(
             else:
                 chosen = other
 
+        chosen = _to_cpu_detached(chosen)
         if nchannels == 1 and chosen.shape[0] > 1:
             chosen = chosen.mean(dim=0, keepdim=True)
+        sep_sr_raw = getattr(separator, "samplerate", sample_rate)
+        sep_sr = int(sep_sr_raw) if isinstance(sep_sr_raw, (int, float)) and int(sep_sr_raw) > 0 else sample_rate
         out_pcm = _encode_pcm_float(chosen.T.contiguous().reshape(-1).tolist(), sampwidth)
         out_buf = io.BytesIO()
         with wave.open(out_buf, "wb") as writer:
             writer.setnchannels(nchannels)
             writer.setsampwidth(sampwidth)
-            writer.setframerate(sample_rate)
+            writer.setframerate(sep_sr)
             writer.writeframes(out_pcm)
         return out_buf.getvalue(), True
     except Exception:
@@ -1455,6 +1469,7 @@ class AceStepRuntime:
             "target_lufs": self.target_lufs,
             "requests_served": int(self.requests_served),
             "active_requests": int(self.active_requests),
+            "role_adherence_version": ROLE_ADHERENCE_VERSION,
             "pid": os.getpid(),
         }
 
@@ -1559,19 +1574,21 @@ class AceStepRuntime:
                 wav_tensor = wav_tensor.repeat(2, 1)
 
             separator = demucs.api.Separator(model=model_name)
-            _, separated = separator.separate_tensor(wav_tensor, sr=sample_rate)
+            origin, separated = separator.separate_tensor(wav_tensor, sr=sample_rate)
+            origin_cpu = _to_cpu_detached(origin if origin is not None else wav_tensor)
+            separated_cpu = {k: _to_cpu_detached(v) for k, v in separated.items() if v is not None}
 
-            if norm_role == "vocal_texture" and "vocals" in separated:
-                chosen = separated["vocals"]
-            elif norm_role == "guitar" and "guitar" in separated:
-                chosen = separated["guitar"]
+            if norm_role == "vocal_texture" and "vocals" in separated_cpu:
+                chosen = separated_cpu["vocals"]
+            elif norm_role == "guitar" and "guitar" in separated_cpu:
+                chosen = separated_cpu["guitar"]
             else:
-                other = separated.get("other")
-                drums = separated.get("drums")
-                bass = separated.get("bass")
+                other = separated_cpu.get("other")
+                drums = separated_cpu.get("drums")
+                bass = separated_cpu.get("bass")
                 if other is None:
                     return wav_bytes, False
-                raw_rms = float(torch.sqrt(torch.mean(wav_tensor * wav_tensor)).item())
+                raw_rms = float(torch.sqrt(torch.mean(origin_cpu * origin_cpu)).item())
                 other_rms = float(torch.sqrt(torch.mean(other * other)).item())
                 # 18 dB drop threshold: 10 ** (-18 / 20) ~= 0.12589
                 if (
@@ -1580,18 +1597,21 @@ class AceStepRuntime:
                     and drums is not None
                     and bass is not None
                 ):
-                    chosen = wav_tensor - drums - bass
+                    chosen = origin_cpu - drums - bass
                 else:
                     chosen = other
 
+            chosen = _to_cpu_detached(chosen)
             if nchannels == 1 and chosen.shape[0] > 1:
                 chosen = chosen.mean(dim=0, keepdim=True)
+            sep_sr_raw = getattr(separator, "samplerate", sample_rate)
+            sep_sr = int(sep_sr_raw) if isinstance(sep_sr_raw, (int, float)) and int(sep_sr_raw) > 0 else sample_rate
             out_pcm = _encode_pcm_float(chosen.T.contiguous().reshape(-1).tolist(), sampwidth)
             out_buf = io.BytesIO()
             with wave.open(out_buf, "wb") as writer:
                 writer.setnchannels(nchannels)
                 writer.setsampwidth(sampwidth)
-                writer.setframerate(sample_rate)
+                writer.setframerate(sep_sr)
                 writer.writeframes(out_pcm)
             return out_buf.getvalue(), True
         except Exception:

@@ -3033,6 +3033,36 @@ void VisualizationPanel::arrangementTrackPianoRollRequested(int trackIndex)
     }
 }
 
+void VisualizationPanel::arrangementMidiClipPianoRollRequested(int trackIndex, double startBeats, double endBeats)
+{
+    arrangementTrackPianoRollRequested(trackIndex);
+    if (pianoRoll != nullptr && !appState.getProjectState().isTrackAudio(trackIndex))
+        pianoRoll->frameBeatRange(startBeats, endBeats);
+}
+
+void VisualizationPanel::scheduleMidiClipPlaybackSync()
+{
+    if (pendingMidiClipPlaybackSync)
+        return;
+    pendingMidiClipPlaybackSync = true;
+    juce::Component::SafePointer<VisualizationPanel> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]() {
+        if (safeThis == nullptr)
+            return;
+        safeThis->pendingMidiClipPlaybackSync = false;
+
+        // Guard against clobbering active live Audio or MIDI recording mid-take
+        if (safeThis->audioEngine.isAudioRecording()
+            || (safeThis->audioEngine.isPlaying() && safeThis->isMidiRecordOrOverdubArmed()))
+        {
+            return;
+        }
+
+        auto compedMidi = safeThis->appState.getProjectState().exportCompedMidiFile();
+        safeThis->audioEngine.updateMidiDataPreservingTransport(compedMidi);
+    });
+}
+
 void VisualizationPanel::arrangementRegenerateRequested(int startBar, int endBar, const juce::StringArray& tracks)
 {
     DBG("ArrangementView requested regeneration: bars " << startBar << "-" << endBar);
@@ -3802,6 +3832,17 @@ void VisualizationPanel::valueTreePropertyChanged(juce::ValueTree& tree, const j
         return;
     }
 
+    if (tree.hasType(Project::IDs::MIDI_CLIP))
+    {
+        if (property == Project::IDs::clipMuted
+            || property == Project::IDs::startBeats
+            || property == Project::IDs::endBeats)
+        {
+            scheduleMidiClipPlaybackSync();
+        }
+        return;
+    }
+
     if (tree.hasType(Project::IDs::AUDIO_CLIP))
     {
         auto clipsNode = tree.getParent();
@@ -3941,6 +3982,12 @@ void VisualizationPanel::valueTreeChildAdded(juce::ValueTree& parentTree, juce::
     {
         scheduleTrackDeviceStripRefresh();
     }
+    if (childWhichHasBeenAdded.hasType(Project::IDs::MIDI_CLIP)
+        || childWhichHasBeenAdded.hasType(Project::IDs::MIDI_CLIPS)
+        || parentTree.hasType(Project::IDs::MIDI_CLIPS))
+    {
+        scheduleMidiClipPlaybackSync();
+    }
     if (isUpdatingAudioStemInspector)
         return;
     if (childWhichHasBeenAdded.hasType(Project::IDs::AUDIO_CLIP)
@@ -3969,6 +4016,12 @@ void VisualizationPanel::valueTreeChildRemoved(juce::ValueTree& parentTree, juce
             || parentTree.hasType(Project::IDs::FX_CHAINS)))
     {
         scheduleTrackDeviceStripRefresh();
+    }
+    if (childWhichHasBeenRemoved.hasType(Project::IDs::MIDI_CLIP)
+        || childWhichHasBeenRemoved.hasType(Project::IDs::MIDI_CLIPS)
+        || parentTree.hasType(Project::IDs::MIDI_CLIPS))
+    {
+        scheduleMidiClipPlaybackSync();
     }
     if (isUpdatingAudioStemInspector)
         return;

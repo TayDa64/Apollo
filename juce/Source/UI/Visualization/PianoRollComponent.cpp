@@ -649,6 +649,34 @@ void PianoRollComponent::zoomToFit()
     repaint();
 }
 
+void PianoRollComponent::frameBeatRange(double startBeats, double endBeats)
+{
+    const double safeStartBeats = juce::jmax(0.0, startBeats);
+    const double safeEndBeats = juce::jmax(safeStartBeats + 0.5, endBeats);
+    const double secPerBeat = juce::jmax(0.05, getSecondsPerBeat());
+
+    const double startSec = safeStartBeats * secPerBeat;
+    const double endSec = safeEndBeats * secPerBeat;
+    const double spanSec = juce::jmax(secPerBeat * 0.5, endSec - startSec);
+    const double marginSec = spanSec * 0.12;
+    const double targetDuration = spanSec + 2.0 * marginSec;
+
+    const float availableWidth = static_cast<float>(getGridArea().getWidth());
+    if (availableWidth > 20.0f && targetDuration > 0.0)
+    {
+        const float targetPixelsPerSecond = availableWidth / static_cast<float>(targetDuration);
+        hZoom = juce::jlimit(0.1f, 10.0f, targetPixelsPerSecond / 100.0f);
+    }
+
+    const double desiredScrollX = juce::jmax(0.0, startSec - marginSec);
+    scrollX = juce::jlimit(0.0, getMaxScrollXSeconds(), desiredScrollX);
+    hasInitialZoom = true;
+
+    fitVerticalToNotes();
+    updateScrollBars();
+    repaint();
+}
+
 void PianoRollComponent::setPlayableRange(int minPlayableNote, int maxPlayableNote)
 {
     const int lo = juce::jlimit(0, 127, juce::jmin(minPlayableNote, maxPlayableNote));

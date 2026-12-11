@@ -734,52 +734,187 @@ class MusicGenJSONRPCServer:
     def _handle_analyze_reference(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Analyze a reference URL/file and return a JSON-safe music profile.
 
+        Mirrors OSC `/analyze` smart routing so JSON-RPC and OSC behave identically:
+        - Local MIDI (`.mid`/`.midi`) -> lightweight `file_analysis` (no `librosa` needed)
+        - Local audio -> `reference_analyzer`, falling back to `file_analysis` with warning
+          when `librosa` is unavailable
+        - URL (`http://` / `https://`) -> `reference_analyzer` (fail-fast Error Code 600
+          when `yt-dlp` or `librosa` is missing)
+
         Params:
             url (str): Optional URL (YouTube/audio URL).
-            file_path (str): Optional local audio path.
+            file_path (str): Optional local audio/MIDI path.
             path (str): Optional alias for file_path.
+            request_id (str): Optional correlation ID echoed in responses/errors.
             verbose (bool): Optional analyzer verbosity.
             include_genre_in_hints (bool): Include estimated genre in prompt hints.
 
         Returns:
-            Dict with compact profile fields and a raw nested analysis object.
+            Dict combining unified `/analyze_result` fields (`analyzer`, `source_kind`,
+            `analysis`, `prompt_hints`, `generation_params`, `warnings`) with compact
+            top-level convenience fields (`source`, `title`, `bpm`, `key`, `mode`,
+            `estimated_genre`, `style_tags`, `raw`).
         """
-        from ..reference_analyzer import analyze_reference
+        from .osc_server import (
+            _build_analyze_result_payload,
+            _detect_missing_optional_dependency,
+        )
 
-        source = params.get("url") or params.get("file_path") or params.get("path")
-        if not source or not isinstance(source, str):
+        raw_url = params.get("url")
+        raw_path = params.get("path") or params.get("file_path")
+
+        source_url = raw_url.strip() if isinstance(raw_url, str) else ""
+        source_path = raw_path.strip() if isinstance(raw_path, str) else ""
+
+        if not source_url and not source_path:
             raise TypeError("Missing required param: url or file_path")
 
+        if source_path and not source_url and source_path.startswith(("http://", "https://")):
+            source_url = source_path
+            source_path = ""
+
+        request_id = str(params.get("request_id") or "")
         verbose = bool(params.get("verbose", False))
         include_genre_in_hints = bool(params.get("include_genre_in_hints", False))
 
-        analysis = analyze_reference(source, verbose=verbose)
+        def _format_rpc_result(unified: Dict[str, Any], source_val: str) -> Dict[str, Any]:
+            analysis_norm = unified["analysis"]
+            default_title = Path(source_val).stem if unified["source_kind"] == "file" else ""
+            return {
+                **unified,
+                "source": source_val,
+                "title": str(analysis_norm.get("title") or default_title),
+                "bpm": analysis_norm["bpm"],
+                "key": analysis_norm["key"],
+                "mode": analysis_norm["mode"],
+                "estimated_genre": analysis_norm["estimated_genre"],
+                "style_tags": analysis_norm["style_tags"],
+                "raw": analysis_norm,
+            }
 
-        def _json_safe(value: Any) -> Any:
-            if isinstance(value, Enum):
-                return value.value
-            if dataclasses.is_dataclass(value) and not isinstance(value, type):
-                return {k: _json_safe(v) for k, v in dataclasses.asdict(value).items()}
-            if isinstance(value, dict):
-                return {k: _json_safe(v) for k, v in value.items()}
-            if isinstance(value, list):
-                return [_json_safe(v) for v in value]
-            if isinstance(value, tuple):
-                return [_json_safe(v) for v in value]
-            return value
+        def _dep_error_payload(exc: ImportError, *, is_url: bool) -> Dict[str, Any]:
+            dep_name, install_cmd = _detect_missing_optional_dependency(exc)
+            prefix = "URL analysis" if is_url else "Analysis"
+            msg = (
+                f"{prefix} requires {dep_name}. Install with: {install_cmd}"
+                if install_cmd.startswith("pip install ")
+                else f"{prefix} requires {dep_name}: {install_cmd}"
+            )
+            return {
+                "request_id": request_id,
+                "schema_version": SCHEMA_VERSION,
+                "success": False,
+                "code": ErrorCode.OPTIONAL_DEPENDENCY_MISSING,
+                "error_code": ErrorCode.OPTIONAL_DEPENDENCY_MISSING,
+                "message": msg,
+                "error_message": msg,
+                "recoverable": True,
+            }
 
-        return {
-            "source": source,
-            "title": analysis.title,
-            "bpm": analysis.bpm,
-            "key": analysis.key,
-            "mode": analysis.mode,
-            "estimated_genre": analysis.estimated_genre,
-            "style_tags": analysis.style_tags,
-            "prompt_hints": analysis.to_prompt_hints(include_genre=include_genre_in_hints),
-            "generation_params": analysis.to_generation_params(),
-            "raw": _json_safe(analysis),
-        }
+        try:
+            if source_path:
+                path = Path(source_path)
+                if not path.exists():
+                    msg = f"File not found: {source_path}"
+                    return {
+                        "request_id": request_id,
+                        "schema_version": SCHEMA_VERSION,
+                        "success": False,
+                        "code": ErrorCode.FILE_NOT_FOUND,
+                        "error_code": ErrorCode.FILE_NOT_FOUND,
+                        "message": msg,
+                        "error_message": msg,
+                        "recoverable": True,
+                    }
+
+                is_midi = path.suffix.lower() in (".mid", ".midi")
+                if is_midi:
+                    from ..file_analysis import analyze_path as fa_analyze_path
+
+                    fa_result = fa_analyze_path(str(path), request_id=request_id)
+                    unified = _build_analyze_result_payload(
+                        request_id=request_id,
+                        schema_version=SCHEMA_VERSION,
+                        source_kind="file",
+                        analyzer="file_analysis",
+                        raw_analysis=fa_result.to_dict(),
+                        source_ref=str(path),
+                        prompt_hints=fa_result.prompt_suggestion,
+                        generation_params={
+                            "bpm": fa_result.bpm_estimate,
+                            "key": fa_result.key_estimate,
+                            "mode": fa_result.mode_estimate,
+                        },
+                        warnings=list(fa_result.warnings),
+                    )
+                    return _format_rpc_result(unified, source_path)
+
+                try:
+                    from ..reference_analyzer import ReferenceAnalyzer
+
+                    analyzer = ReferenceAnalyzer(verbose=verbose)
+                    analysis = analyzer.analyze_file(str(path))
+                except ImportError:
+                    from ..file_analysis import analyze_path as fa_analyze_path
+
+                    fa_result = fa_analyze_path(str(path), request_id=request_id)
+                    fallback_warnings = list(fa_result.warnings)
+                    if not any(
+                        "librosa" in w.lower() or "lightweight" in w.lower()
+                        for w in fallback_warnings
+                    ):
+                        fallback_warnings.append(
+                            "librosa not available; fell back to lightweight file_analysis"
+                        )
+                    unified = _build_analyze_result_payload(
+                        request_id=request_id,
+                        schema_version=SCHEMA_VERSION,
+                        source_kind="file",
+                        analyzer="file_analysis",
+                        raw_analysis=fa_result.to_dict(),
+                        source_ref=str(path),
+                        prompt_hints=fa_result.prompt_suggestion,
+                        generation_params={
+                            "bpm": fa_result.bpm_estimate,
+                            "key": fa_result.key_estimate,
+                            "mode": fa_result.mode_estimate,
+                        },
+                        warnings=fallback_warnings,
+                    )
+                    return _format_rpc_result(unified, source_path)
+
+                unified = _build_analyze_result_payload(
+                    request_id=request_id,
+                    schema_version=SCHEMA_VERSION,
+                    source_kind="file",
+                    analyzer="reference_analyzer",
+                    raw_analysis=analysis,
+                    source_ref=str(path),
+                    prompt_hints=analysis.to_prompt_hints(include_genre=include_genre_in_hints),
+                    generation_params=analysis.to_generation_params(),
+                    warnings=[],
+                )
+                return _format_rpc_result(unified, source_path)
+
+            # URL analysis
+            from ..reference_analyzer import ReferenceAnalyzer
+
+            analyzer = ReferenceAnalyzer(verbose=verbose)
+            analysis = analyzer.analyze_url(source_url)
+            unified = _build_analyze_result_payload(
+                request_id=request_id,
+                schema_version=SCHEMA_VERSION,
+                source_kind="url",
+                analyzer="reference_analyzer",
+                raw_analysis=analysis,
+                source_ref=source_url,
+                prompt_hints=analysis.to_prompt_hints(include_genre=include_genre_in_hints),
+                generation_params=analysis.to_generation_params(),
+                warnings=[],
+            )
+            return _format_rpc_result(unified, source_url)
+        except ImportError as exc:
+            return _dep_error_payload(exc, is_url=bool(source_url and not source_path))
 
     def _handle_run_critics_midi(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Extract critic features from a MIDI file and run all critics.

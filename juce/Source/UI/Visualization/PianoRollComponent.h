@@ -104,6 +104,8 @@ public:
     float getHorizontalZoom() const { return hZoom; }
     float getVerticalZoom() const { return vZoom; }
     void zoomToFit();
+    /** Slice 19B: Frame horizontal zoom & scroll cleanly onto [startBeats, endBeats] with ~12% margin + vertical note fit. */
+    void frameBeatRange(double startBeats, double endBeats);
     /** Frame initial vertical viewport on this track's notes without truncating playable keys. */
     void fitVerticalToNotes();
     /** Set this track's full playable MIDI note range (expanded automatically if notes fall outside). */

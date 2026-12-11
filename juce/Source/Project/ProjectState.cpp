@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <set>
 
 namespace Project
 {
@@ -2680,6 +2681,796 @@ namespace Project
     }
 
     //==============================================================================
+    // MIDI Clip Regions (Slice 19B)
+    namespace
+    {
+        juce::String resolveOwnerClipIdForNote(const juce::ValueTree& noteNode,
+                                               const std::vector<MidiClipData>& allTrackClips)
+        {
+            if (!noteNode.hasType(IDs::NOTE) || allTrackClips.empty())
+                return {};
+
+            const juce::String taggedId = noteNode.getProperty(IDs::clipId).toString();
+            if (taggedId.isNotEmpty())
+            {
+                for (const auto& clip : allTrackClips)
+                {
+                    if (clip.clipId == taggedId)
+                        return taggedId;
+                }
+            }
+
+            const double noteStart = static_cast<double>(noteNode.getProperty(IDs::start, 0.0));
+            constexpr double kEps = 1e-6;
+
+            // Explicit clips take precedence over synthesized clips; topmost (last) wins on overlap.
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                const bool wantSynth = (pass == 1);
+                for (int i = static_cast<int>(allTrackClips.size()) - 1; i >= 0; --i)
+                {
+                    const auto& clip = allTrackClips[static_cast<size_t>(i)];
+                    if (clip.isSynthesized != wantSynth)
+                        continue;
+                    if (noteStart >= clip.startBeats - kEps && noteStart < clip.endBeats - kEps)
+                        return clip.clipId;
+                }
+            }
+
+            return {};
+        }
+
+        juce::String makeDefaultMidiClipName(const juce::ValueTree& trackNode, int trackIndex, int ordinalOneBased)
+        {
+            juce::String trackName = trackNode.isValid()
+                ? trackNode.getProperty(IDs::name).toString().trim()
+                : juce::String();
+            if (trackName.isEmpty())
+                trackName = "Track " + juce::String(trackIndex + 1);
+            return trackName + " " + juce::String(juce::jmax(1, ordinalOneBased));
+        }
+    }
+
+    juce::ValueTree ProjectState::getMidiClipsNode(juce::ValueTree trackNode,
+                                                   bool createIfMissing,
+                                                   juce::UndoManager* um)
+    {
+        if (!trackNode.isValid() || isAudioTrack(trackNode))
+            return {};
+
+        auto clipsNode = trackNode.getChildWithName(IDs::MIDI_CLIPS);
+        if (!clipsNode.isValid() && createIfMissing)
+        {
+            clipsNode = juce::ValueTree(IDs::MIDI_CLIPS);
+            trackNode.addChild(clipsNode, -1, um);
+        }
+        return clipsNode;
+    }
+
+    juce::ValueTree ProjectState::findMidiClipNode(int trackIndex, const juce::String& clipId) const
+    {
+        if (trackIndex < 0 || clipId.isEmpty())
+            return {};
+
+        auto trackNode = findTrackNode(trackIndex);
+        if (!trackNode.isValid() || isAudioTrack(trackNode))
+            return {};
+
+        auto clipsNode = trackNode.getChildWithName(IDs::MIDI_CLIPS);
+        if (!clipsNode.isValid())
+            return {};
+
+        for (const auto& clip : clipsNode)
+        {
+            if (clip.hasType(IDs::MIDI_CLIP) && clip.getProperty(IDs::clipId).toString() == clipId)
+                return clip;
+        }
+        return {};
+    }
+
+    std::vector<MidiClipData> ProjectState::getMidiClipsForTrack(int trackIndex) const
+    {
+        std::vector<MidiClipData> result;
+        if (trackIndex < 0)
+            return result;
+
+        auto trackNode = findTrackNode(trackIndex);
+        if (!trackNode.isValid() || isAudioTrack(trackNode))
+            return result;
+
+        std::vector<MidiClipData> explicitClips;
+        if (auto clipsNode = trackNode.getChildWithName(IDs::MIDI_CLIPS); clipsNode.isValid())
+        {
+            explicitClips.reserve(static_cast<size_t>(clipsNode.getNumChildren()));
+            for (const auto& c : clipsNode)
+            {
+                if (!c.hasType(IDs::MIDI_CLIP))
+                    continue;
+                MidiClipData d;
+                d.clipId = c.getProperty(IDs::clipId).toString();
+                if (d.clipId.isEmpty())
+                    continue;
+                d.name = c.getProperty(IDs::name).toString();
+                d.startBeats = juce::jmax(0.0, static_cast<double>(c.getProperty(IDs::startBeats, 0.0)));
+                d.endBeats = juce::jmax(d.startBeats + 0.25, static_cast<double>(c.getProperty(IDs::endBeats, d.startBeats + 16.0)));
+                d.muted = static_cast<bool>(c.getProperty(IDs::clipMuted, false));
+                d.colour = static_cast<juce::uint32>(static_cast<juce::int64>(c.getProperty(IDs::colour, static_cast<juce::int64>(0))));
+                d.isSynthesized = false;
+                explicitClips.push_back(std::move(d));
+            }
+        }
+
+        result = explicitClips;
+
+        auto notesNode = projectTree.getChildWithName(IDs::NOTES);
+        if (!notesNode.isValid())
+            return result;
+
+        // Collect orphan notes (notes not owned by any explicit clip)
+        std::vector<double> orphanStarts;
+        for (int i = 0; i < notesNode.getNumChildren(); ++i)
+        {
+            const auto note = notesNode.getChild(i);
+            if (!note.hasType(IDs::NOTE))
+                continue;
+            if (static_cast<int>(note.getProperty(IDs::channel, -1)) != trackIndex)
+                continue;
+
+            if (!explicitClips.empty() && resolveOwnerClipIdForNote(note, explicitClips).isNotEmpty())
+                continue;
+
+            orphanStarts.push_back(juce::jmax(0.0, static_cast<double>(note.getProperty(IDs::start, 0.0))));
+        }
+
+        if (orphanStarts.empty())
+            return result;
+
+        struct SynthSpan
+        {
+            int blockStartBar = 0;
+            double startBeats = 0.0;
+            double endBeats = 16.0;
+        };
+        std::vector<SynthSpan> synthSpans;
+
+        for (double noteStart : orphanStarts)
+        {
+            const int barIdx = juce::jmax(0, static_cast<int>(std::floor(noteStart / 4.0)));
+            const int blockStartBar = (barIdx / 4) * 4;
+            const double blockStart = static_cast<double>(blockStartBar) * 4.0;
+            const double blockEnd = blockStart + 16.0;
+
+            std::vector<std::pair<double, double>> gaps;
+            gaps.emplace_back(blockStart, blockEnd);
+
+            for (const auto& ec : explicitClips)
+            {
+                if (ec.endBeats <= blockStart + 1e-6 || ec.startBeats >= blockEnd - 1e-6)
+                    continue;
+                std::vector<std::pair<double, double>> nextGaps;
+                for (const auto& g : gaps)
+                {
+                    if (ec.endBeats <= g.first + 1e-6 || ec.startBeats >= g.second - 1e-6)
+                    {
+                        nextGaps.push_back(g);
+                    }
+                    else
+                    {
+                        if (ec.startBeats > g.first + 1e-6)
+                            nextGaps.emplace_back(g.first, ec.startBeats);
+                        if (ec.endBeats < g.second - 1e-6)
+                            nextGaps.emplace_back(ec.endBeats, g.second);
+                    }
+                }
+                gaps = std::move(nextGaps);
+            }
+
+            double chosenStart = blockStart;
+            double chosenEnd = blockEnd;
+            bool matchedGap = false;
+            for (const auto& g : gaps)
+            {
+                if (noteStart >= g.first - 1e-6 && noteStart < g.second - 1e-6)
+                {
+                    chosenStart = g.first;
+                    chosenEnd = juce::jmax(g.first + 0.25, g.second);
+                    matchedGap = true;
+                    break;
+                }
+            }
+            if (!matchedGap)
+                continue;
+
+            bool alreadyPresent = false;
+            for (const auto& existing : synthSpans)
+            {
+                if (std::abs(existing.startBeats - chosenStart) < 1e-6
+                    && std::abs(existing.endBeats - chosenEnd) < 1e-6)
+                {
+                    alreadyPresent = true;
+                    break;
+                }
+            }
+            if (!alreadyPresent)
+                synthSpans.push_back({ blockStartBar, chosenStart, chosenEnd });
+        }
+
+        std::sort(synthSpans.begin(), synthSpans.end(), [](const SynthSpan& a, const SynthSpan& b) {
+            if (std::abs(a.startBeats - b.startBeats) > 1e-6)
+                return a.startBeats < b.startBeats;
+            return a.endBeats < b.endBeats;
+        });
+
+        std::map<int, int> countPerStartBar;
+        for (const auto& sp : synthSpans)
+        {
+            const int subIdx = countPerStartBar[sp.blockStartBar]++;
+            MidiClipData synth;
+            synth.clipId = "synth_" + juce::String(trackIndex) + "_" + juce::String(sp.blockStartBar);
+            if (subIdx > 0)
+                synth.clipId += "_" + juce::String(subIdx);
+            synth.name = makeDefaultMidiClipName(trackNode, trackIndex, (sp.blockStartBar / 4) + 1);
+            synth.startBeats = sp.startBeats;
+            synth.endBeats = sp.endBeats;
+            synth.muted = false;
+            synth.colour = 0;
+            synth.isSynthesized = true;
+            result.push_back(std::move(synth));
+        }
+
+        return result;
+    }
+
+    bool ProjectState::doesNoteBelongToMidiClip(const juce::ValueTree& noteNode,
+                                                const MidiClipData& targetClip,
+                                                const std::vector<MidiClipData>& allTrackClips)
+    {
+        if (targetClip.clipId.isEmpty())
+            return false;
+        return resolveOwnerClipIdForNote(noteNode, allTrackClips) == targetClip.clipId;
+    }
+
+    bool ProjectState::isNoteMutedByMidiClip(int trackIndex,
+                                             double noteStartBeats,
+                                             const juce::String& noteClipId) const
+    {
+        if (trackIndex < 0)
+            return false;
+
+        auto trackNode = findTrackNode(trackIndex);
+        if (!trackNode.isValid() || isAudioTrack(trackNode))
+            return false;
+
+        auto clipsNode = trackNode.getChildWithName(IDs::MIDI_CLIPS);
+        if (!clipsNode.isValid() || clipsNode.getNumChildren() == 0)
+            return false;
+
+        // O(1)-style fast-path: if no clip on this track is muted, return false immediately
+        bool anyMuted = false;
+        for (int i = 0; i < clipsNode.getNumChildren(); ++i)
+        {
+            const auto c = clipsNode.getChild(i);
+            if (c.hasType(IDs::MIDI_CLIP) && static_cast<bool>(c.getProperty(IDs::clipMuted, false)))
+            {
+                anyMuted = true;
+                break;
+            }
+        }
+        if (!anyMuted)
+            return false;
+
+        if (noteClipId.isNotEmpty())
+        {
+            for (int i = 0; i < clipsNode.getNumChildren(); ++i)
+            {
+                const auto c = clipsNode.getChild(i);
+                if (c.hasType(IDs::MIDI_CLIP) && c.getProperty(IDs::clipId).toString() == noteClipId)
+                    return static_cast<bool>(c.getProperty(IDs::clipMuted, false));
+            }
+        }
+
+        constexpr double kEps = 1e-6;
+        for (int i = clipsNode.getNumChildren() - 1; i >= 0; --i)
+        {
+            const auto c = clipsNode.getChild(i);
+            if (!c.hasType(IDs::MIDI_CLIP))
+                continue;
+            const double s = static_cast<double>(c.getProperty(IDs::startBeats, 0.0));
+            const double e = static_cast<double>(c.getProperty(IDs::endBeats, s));
+            if (noteStartBeats >= s - kEps && noteStartBeats < e - kEps)
+                return static_cast<bool>(c.getProperty(IDs::clipMuted, false));
+        }
+
+        return false;
+    }
+
+    bool ProjectState::materializeMidiClipsIfSynthesized(int trackIndex,
+                                                         const juce::String& targetClipId,
+                                                         juce::UndoManager* um)
+    {
+        if (trackIndex < 0 || targetClipId.isEmpty())
+            return false;
+
+        if (findMidiClipNode(trackIndex, targetClipId).isValid())
+            return true;
+
+        auto trackNode = findTrackNode(trackIndex);
+        if (!trackNode.isValid() || isAudioTrack(trackNode))
+            return false;
+
+        const auto allClips = getMidiClipsForTrack(trackIndex);
+        bool targetIsSynthesized = false;
+        for (const auto& c : allClips)
+        {
+            if (c.isSynthesized && c.clipId == targetClipId)
+            {
+                targetIsSynthesized = true;
+                break;
+            }
+        }
+        if (!targetIsSynthesized)
+            return false;
+
+        auto clipsNode = getMidiClipsNode(trackNode, true, um);
+        if (!clipsNode.isValid())
+            return false;
+
+        for (const auto& c : allClips)
+        {
+            if (!c.isSynthesized)
+                continue;
+            juce::ValueTree clipNode(IDs::MIDI_CLIP);
+            clipNode.setProperty(IDs::clipId, c.clipId, nullptr);
+            clipNode.setProperty(IDs::name, c.name, nullptr);
+            clipNode.setProperty(IDs::startBeats, c.startBeats, nullptr);
+            clipNode.setProperty(IDs::endBeats, c.endBeats, nullptr);
+            clipNode.setProperty(IDs::clipMuted, c.muted, nullptr);
+            clipNode.setProperty(IDs::colour, static_cast<juce::int64>(c.colour), nullptr);
+            clipsNode.addChild(clipNode, -1, um);
+        }
+
+        return findMidiClipNode(trackIndex, targetClipId).isValid();
+    }
+
+    juce::ValueTree ProjectState::addMidiClip(int trackIndex,
+                                              const juce::String& clipId,
+                                              const juce::String& name,
+                                              double startBeats,
+                                              double endBeats,
+                                              bool clipMuted,
+                                              juce::uint32 colour,
+                                              bool beginTransaction)
+    {
+        auto trackNode = findTrackNode(trackIndex);
+        if (!trackNode.isValid() || isAudioTrack(trackNode))
+            return {};
+
+        const double safeStart = juce::jmax(0.0, startBeats);
+        const double safeEnd = juce::jmax(safeStart + 0.25, endBeats);
+        const juce::String effectiveId = clipId.isNotEmpty() ? clipId : juce::Uuid().toString();
+
+        if (beginTransaction)
+            undoManager.beginNewTransaction("Add MIDI Clip");
+
+        auto clipsNode = getMidiClipsNode(trackNode, true, &undoManager);
+        if (!clipsNode.isValid())
+            return {};
+
+        const juce::String effectiveName = name.trim().isNotEmpty()
+            ? name.trim()
+            : makeDefaultMidiClipName(trackNode, trackIndex, clipsNode.getNumChildren() + 1);
+
+        juce::ValueTree clipNode(IDs::MIDI_CLIP);
+        clipNode.setProperty(IDs::clipId, effectiveId, nullptr);
+        clipNode.setProperty(IDs::name, effectiveName, nullptr);
+        clipNode.setProperty(IDs::startBeats, safeStart, nullptr);
+        clipNode.setProperty(IDs::endBeats, safeEnd, nullptr);
+        clipNode.setProperty(IDs::clipMuted, clipMuted, nullptr);
+        clipNode.setProperty(IDs::colour, static_cast<juce::int64>(colour), nullptr);
+
+        clipsNode.addChild(clipNode, -1, &undoManager);
+        return clipNode;
+    }
+
+    bool ProjectState::moveMidiClip(int trackIndex, const juce::String& clipId, double deltaBeats)
+    {
+        if (trackIndex < 0 || clipId.isEmpty())
+            return false;
+
+        const auto allClips = getMidiClipsForTrack(trackIndex);
+        const MidiClipData* targetClip = nullptr;
+        for (const auto& c : allClips)
+        {
+            if (c.clipId == clipId)
+            {
+                targetClip = &c;
+                break;
+            }
+        }
+        if (targetClip == nullptr)
+            return false;
+
+        auto notesNode = projectTree.getChildWithName(IDs::NOTES);
+        std::vector<juce::ValueTree> ownedNotes;
+        std::vector<std::pair<juce::ValueTree, juce::String>> otherUntaggedNotes;
+
+        if (notesNode.isValid())
+        {
+            for (int i = 0; i < notesNode.getNumChildren(); ++i)
+            {
+                auto note = notesNode.getChild(i);
+                if (!note.hasType(IDs::NOTE))
+                    continue;
+                if (static_cast<int>(note.getProperty(IDs::channel, -1)) != trackIndex)
+                    continue;
+
+                const juce::String ownerId = resolveOwnerClipIdForNote(note, allClips);
+                if (ownerId == clipId)
+                {
+                    ownedNotes.push_back(note);
+                }
+                else if (ownerId.isEmpty() == false && note.getProperty(IDs::clipId).toString().isEmpty())
+                {
+                    otherUntaggedNotes.emplace_back(note, ownerId);
+                }
+            }
+        }
+
+        double effectiveDelta = deltaBeats;
+        effectiveDelta = juce::jmax(effectiveDelta, -targetClip->startBeats);
+        for (const auto& note : ownedNotes)
+        {
+            const double ns = static_cast<double>(note.getProperty(IDs::start, 0.0));
+            effectiveDelta = juce::jmax(effectiveDelta, -ns);
+        }
+
+        if (std::abs(effectiveDelta) < 1e-6)
+            return false;
+
+        const double newStart = juce::jmax(0.0, targetClip->startBeats + effectiveDelta);
+        const double newEnd = juce::jmax(newStart + 0.25, targetClip->endBeats + effectiveDelta);
+
+        undoManager.beginNewTransaction("Move MIDI Clip");
+
+        if (!materializeMidiClipsIfSynthesized(trackIndex, clipId, &undoManager))
+            return false;
+
+        auto clipNode = findMidiClipNode(trackIndex, clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        // Lock ownership of untagged notes belonging to other clips so overlapping moves never steal them.
+        for (auto& [otherNote, ownerId] : otherUntaggedNotes)
+        {
+            if (findMidiClipNode(trackIndex, ownerId).isValid())
+                otherNote.setProperty(IDs::clipId, ownerId, &undoManager);
+        }
+
+        clipNode.setProperty(IDs::startBeats, newStart, &undoManager);
+        clipNode.setProperty(IDs::endBeats, newEnd, &undoManager);
+
+        for (auto& note : ownedNotes)
+        {
+            const double oldStart = static_cast<double>(note.getProperty(IDs::start, 0.0));
+            note.setProperty(IDs::start, juce::jmax(0.0, oldStart + effectiveDelta), &undoManager);
+            note.setProperty(IDs::clipId, clipId, &undoManager);
+        }
+
+        return true;
+    }
+
+    juce::String ProjectState::duplicateMidiClip(int trackIndex, const juce::String& clipId)
+    {
+        if (trackIndex < 0 || clipId.isEmpty())
+            return {};
+
+        const auto allClips = getMidiClipsForTrack(trackIndex);
+        const MidiClipData* targetClip = nullptr;
+        for (const auto& c : allClips)
+        {
+            if (c.clipId == clipId)
+            {
+                targetClip = &c;
+                break;
+            }
+        }
+        if (targetClip == nullptr)
+            return {};
+
+        auto notesNode = projectTree.getChildWithName(IDs::NOTES);
+        std::vector<juce::ValueTree> ownedNotes;
+        std::vector<std::pair<juce::ValueTree, juce::String>> otherUntaggedNotes;
+
+        if (notesNode.isValid())
+        {
+            for (int i = 0; i < notesNode.getNumChildren(); ++i)
+            {
+                auto note = notesNode.getChild(i);
+                if (!note.hasType(IDs::NOTE))
+                    continue;
+                if (static_cast<int>(note.getProperty(IDs::channel, -1)) != trackIndex)
+                    continue;
+
+                const juce::String ownerId = resolveOwnerClipIdForNote(note, allClips);
+                if (ownerId == clipId)
+                    ownedNotes.push_back(note);
+                else if (ownerId.isNotEmpty() && note.getProperty(IDs::clipId).toString().isEmpty())
+                    otherUntaggedNotes.emplace_back(note, ownerId);
+            }
+        }
+
+        const double clipLen = juce::jmax(0.25, targetClip->endBeats - targetClip->startBeats);
+        const double newStart = targetClip->endBeats;
+        const double newEnd = newStart + clipLen;
+        const juce::String newClipId = juce::Uuid().toString();
+
+        undoManager.beginNewTransaction("Duplicate MIDI Clip");
+
+        if (!materializeMidiClipsIfSynthesized(trackIndex, clipId, &undoManager))
+            return {};
+
+        auto srcClipNode = findMidiClipNode(trackIndex, clipId);
+        if (!srcClipNode.isValid() || !srcClipNode.getParent().isValid())
+            return {};
+
+        for (auto& [otherNote, ownerId] : otherUntaggedNotes)
+        {
+            if (findMidiClipNode(trackIndex, ownerId).isValid())
+                otherNote.setProperty(IDs::clipId, ownerId, &undoManager);
+        }
+
+        auto dupClip = srcClipNode.createCopy();
+        dupClip.setProperty(IDs::clipId, newClipId, nullptr);
+        dupClip.setProperty(IDs::startBeats, newStart, nullptr);
+        dupClip.setProperty(IDs::endBeats, newEnd, nullptr);
+        srcClipNode.getParent().addChild(dupClip, -1, &undoManager);
+
+        if (notesNode.isValid())
+        {
+            for (auto& srcNote : ownedNotes)
+            {
+                if (srcNote.getProperty(IDs::clipId).toString() != clipId)
+                    srcNote.setProperty(IDs::clipId, clipId, &undoManager);
+
+                auto noteCopy = srcNote.createCopy();
+                const double oldStart = static_cast<double>(srcNote.getProperty(IDs::start, 0.0));
+                noteCopy.setProperty(IDs::start, juce::jmax(0.0, oldStart + clipLen), nullptr);
+                noteCopy.setProperty(IDs::clipId, newClipId, nullptr);
+                notesNode.addChild(noteCopy, -1, &undoManager);
+            }
+        }
+
+        return newClipId;
+    }
+
+    juce::String ProjectState::splitMidiClipAtBeat(int trackIndex, const juce::String& clipId, double splitBeat)
+    {
+        if (trackIndex < 0 || clipId.isEmpty())
+            return {};
+
+        const auto allClips = getMidiClipsForTrack(trackIndex);
+        const MidiClipData* targetClip = nullptr;
+        for (const auto& c : allClips)
+        {
+            if (c.clipId == clipId)
+            {
+                targetClip = &c;
+                break;
+            }
+        }
+        if (targetClip == nullptr)
+            return {};
+
+        constexpr double kMinSplitMarginBeats = 0.0625;
+        if (splitBeat <= targetClip->startBeats + kMinSplitMarginBeats
+            || splitBeat >= targetClip->endBeats - kMinSplitMarginBeats)
+        {
+            return {};
+        }
+
+        auto notesNode = projectTree.getChildWithName(IDs::NOTES);
+        std::vector<juce::ValueTree> ownedNotes;
+        if (notesNode.isValid())
+        {
+            for (int i = 0; i < notesNode.getNumChildren(); ++i)
+            {
+                auto note = notesNode.getChild(i);
+                if (!note.hasType(IDs::NOTE))
+                    continue;
+                if (static_cast<int>(note.getProperty(IDs::channel, -1)) != trackIndex)
+                    continue;
+                if (resolveOwnerClipIdForNote(note, allClips) == clipId)
+                    ownedNotes.push_back(note);
+            }
+        }
+
+        const juce::String rightClipId = juce::Uuid().toString();
+
+        undoManager.beginNewTransaction("Split MIDI Clip");
+
+        if (!materializeMidiClipsIfSynthesized(trackIndex, clipId, &undoManager))
+            return {};
+
+        auto leftClipNode = findMidiClipNode(trackIndex, clipId);
+        if (!leftClipNode.isValid() || !leftClipNode.getParent().isValid())
+            return {};
+
+        auto clipsParent = leftClipNode.getParent();
+        const int leftIdx = clipsParent.indexOf(leftClipNode);
+
+        auto rightClipNode = leftClipNode.createCopy();
+        rightClipNode.setProperty(IDs::clipId, rightClipId, nullptr);
+        rightClipNode.setProperty(IDs::startBeats, splitBeat, nullptr);
+        rightClipNode.setProperty(IDs::endBeats, targetClip->endBeats, nullptr);
+
+        leftClipNode.setProperty(IDs::endBeats, splitBeat, &undoManager);
+        clipsParent.addChild(rightClipNode, (leftIdx >= 0 ? leftIdx + 1 : -1), &undoManager);
+
+        constexpr double kEps = 1e-6;
+        constexpr double kMinSplitTailBeats = 0.03125;
+
+        if (notesNode.isValid())
+        {
+            for (auto& note : ownedNotes)
+            {
+                const double ns = static_cast<double>(note.getProperty(IDs::start, 0.0));
+                const double nl = juce::jmax(0.0, static_cast<double>(note.getProperty(IDs::length, 0.25)));
+                const double ne = ns + nl;
+
+                if (ns >= splitBeat - kEps)
+                {
+                    note.setProperty(IDs::clipId, rightClipId, &undoManager);
+                }
+                else if (ne <= splitBeat + kEps)
+                {
+                    note.setProperty(IDs::clipId, clipId, &undoManager);
+                }
+                else
+                {
+                    // Note crosses splitBeat: trim left half and emit right continuation if long enough
+                    note.setProperty(IDs::length, juce::jmax(kMinSplitTailBeats, splitBeat - ns), &undoManager);
+                    note.setProperty(IDs::clipId, clipId, &undoManager);
+
+                    const double rightLen = ne - splitBeat;
+                    if (rightLen >= kMinSplitTailBeats)
+                    {
+                        auto rightNote = note.createCopy();
+                        rightNote.setProperty(IDs::start, splitBeat, nullptr);
+                        rightNote.setProperty(IDs::length, rightLen, nullptr);
+                        rightNote.setProperty(IDs::clipId, rightClipId, nullptr);
+                        notesNode.addChild(rightNote, -1, &undoManager);
+                    }
+                }
+            }
+        }
+
+        return rightClipId;
+    }
+
+    bool ProjectState::setMidiClipMuted(int trackIndex, const juce::String& clipId, bool muted)
+    {
+        if (trackIndex < 0 || clipId.isEmpty())
+            return false;
+
+        const auto allClips = getMidiClipsForTrack(trackIndex);
+        const MidiClipData* targetClip = nullptr;
+        for (const auto& c : allClips)
+        {
+            if (c.clipId == clipId)
+            {
+                targetClip = &c;
+                break;
+            }
+        }
+        if (targetClip == nullptr)
+            return false;
+
+        if (targetClip->muted == muted)
+            return true;
+
+        undoManager.beginNewTransaction(muted ? "Mute MIDI Clip" : "Unmute MIDI Clip");
+
+        if (!materializeMidiClipsIfSynthesized(trackIndex, clipId, &undoManager))
+            return false;
+
+        auto clipNode = findMidiClipNode(trackIndex, clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        clipNode.setProperty(IDs::clipMuted, muted, &undoManager);
+        return true;
+    }
+
+    bool ProjectState::renameMidiClip(int trackIndex, const juce::String& clipId, const juce::String& newName)
+    {
+        const juce::String trimmed = newName.trim();
+        if (trackIndex < 0 || clipId.isEmpty() || trimmed.isEmpty())
+            return false;
+
+        const auto allClips = getMidiClipsForTrack(trackIndex);
+        bool found = false;
+        for (const auto& c : allClips)
+        {
+            if (c.clipId == clipId)
+            {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            return false;
+
+        undoManager.beginNewTransaction("Rename MIDI Clip");
+
+        if (!materializeMidiClipsIfSynthesized(trackIndex, clipId, &undoManager))
+            return false;
+
+        auto clipNode = findMidiClipNode(trackIndex, clipId);
+        if (!clipNode.isValid())
+            return false;
+
+        clipNode.setProperty(IDs::name, trimmed, &undoManager);
+        return true;
+    }
+
+    bool ProjectState::deleteMidiClip(int trackIndex, const juce::String& clipId)
+    {
+        if (trackIndex < 0 || clipId.isEmpty())
+            return false;
+
+        const auto allClips = getMidiClipsForTrack(trackIndex);
+        bool found = false;
+        for (const auto& c : allClips)
+        {
+            if (c.clipId == clipId)
+            {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            return false;
+
+        auto notesNode = projectTree.getChildWithName(IDs::NOTES);
+        std::vector<juce::ValueTree> ownedNotes;
+        if (notesNode.isValid())
+        {
+            for (int i = 0; i < notesNode.getNumChildren(); ++i)
+            {
+                auto note = notesNode.getChild(i);
+                if (!note.hasType(IDs::NOTE))
+                    continue;
+                if (static_cast<int>(note.getProperty(IDs::channel, -1)) != trackIndex)
+                    continue;
+                if (resolveOwnerClipIdForNote(note, allClips) == clipId)
+                    ownedNotes.push_back(note);
+            }
+        }
+
+        undoManager.beginNewTransaction("Delete MIDI Clip");
+
+        if (!materializeMidiClipsIfSynthesized(trackIndex, clipId, &undoManager))
+            return false;
+
+        auto clipNode = findMidiClipNode(trackIndex, clipId);
+        if (!clipNode.isValid() || !clipNode.getParent().isValid())
+            return false;
+
+        if (notesNode.isValid())
+        {
+            for (int i = static_cast<int>(ownedNotes.size()) - 1; i >= 0; --i)
+            {
+                const auto& note = ownedNotes[static_cast<size_t>(i)];
+                if (note.isValid() && note.isAChildOf(notesNode))
+                    notesNode.removeChild(note, &undoManager);
+            }
+        }
+
+        clipNode.getParent().removeChild(clipNode, &undoManager);
+        return true;
+    }
+
+    //==============================================================================
     // Note Editing
     void ProjectState::clearNotes()
     {
@@ -2689,13 +3480,37 @@ namespace Project
 
         auto notesNode = projectTree.getChildWithName(IDs::NOTES);
         auto midiEventsNode = projectTree.getChildWithName(IDs::MIDI_EVENTS);
-        if (notesNode.isValid() || midiEventsNode.isValid())
+        auto mixerNode = projectTree.getChildWithName(IDs::MIXER);
+        bool hasMidiClips = false;
+        if (mixerNode.isValid())
+        {
+            for (const auto& tr : mixerNode)
+            {
+                if (tr.hasType(IDs::TRACK) && !isAudioTrack(tr) && tr.getChildWithName(IDs::MIDI_CLIPS).isValid())
+                {
+                    hasMidiClips = true;
+                    break;
+                }
+            }
+        }
+        if (notesNode.isValid() || midiEventsNode.isValid() || hasMidiClips)
         {
             undoManager.beginNewTransaction("Clear Notes");
             if (notesNode.isValid())
                 notesNode.removeAllChildren(&undoManager);
             if (midiEventsNode.isValid())
                 midiEventsNode.removeAllChildren(&undoManager);
+            if (hasMidiClips && mixerNode.isValid())
+            {
+                for (auto tr : mixerNode)
+                {
+                    if (tr.hasType(IDs::TRACK) && !isAudioTrack(tr))
+                    {
+                        if (auto mc = tr.getChildWithName(IDs::MIDI_CLIPS); mc.isValid())
+                            tr.removeChild(mc, &undoManager);
+                    }
+                }
+            }
         }
     }
 
@@ -2788,6 +3603,26 @@ namespace Project
         {
             noteNode.setProperty(IDs::start, newStart, &undoManager);
             noteNode.setProperty(IDs::noteNumber, newNoteNum, &undoManager);
+
+            // Slice 19B: If a note tagged with a MIDI clipId is moved outside its clip span
+            // in the Piano Roll, clear its stale clipId so it cleanly re-binds at its new beat.
+            if (noteNode.hasProperty(IDs::clipId))
+            {
+                const juce::String taggedClipId = noteNode.getProperty(IDs::clipId).toString();
+                const int trackIdx = static_cast<int>(noteNode.getProperty(IDs::channel, -1));
+                auto clipNode = findMidiClipNode(trackIdx, taggedClipId);
+                if (!clipNode.isValid())
+                {
+                    noteNode.removeProperty(IDs::clipId, &undoManager);
+                }
+                else
+                {
+                    const double cStart = static_cast<double>(clipNode.getProperty(IDs::startBeats, 0.0));
+                    const double cEnd = static_cast<double>(clipNode.getProperty(IDs::endBeats, cStart));
+                    if (newStart < cStart - 1e-6 || newStart >= cEnd - 1e-6)
+                        noteNode.removeProperty(IDs::clipId, &undoManager);
+                }
+            }
         }
     }
 
@@ -3759,6 +4594,9 @@ namespace Project
                     double length = note.getProperty(IDs::length);
                     int vel = note.getProperty(IDs::velocity);
                     int trackIndex = (int)note.getProperty(IDs::channel);
+                    const juce::String noteClipId = note.getProperty(IDs::clipId).toString();
+                    if (isNoteMutedByMidiClip(trackIndex, start, noteClipId))
+                        continue;
                     const int midiCh0 = resolveMidiCh0(trackIndex);
                     int ch = juce::jlimit(1, 16, midiCh0 + 1);
                     
@@ -3807,6 +4645,9 @@ namespace Project
                 nd.lengthBeats = juce::jmax(0.0, (double)note.getProperty(IDs::length));
                 nd.velocity = (int)note.getProperty(IDs::velocity);
                 const int trackIndex = (int)note.getProperty(IDs::channel);
+                const juce::String noteClipId = note.getProperty(IDs::clipId).toString();
+                if (isNoteMutedByMidiClip(trackIndex, nd.startBeats, noteClipId))
+                    continue;
                 notesByTrack[trackIndex].push_back(nd);
             }
         }
@@ -3966,6 +4807,8 @@ namespace Project
 
         for (const auto& nd : targetTake->notes)
         {
+            if (isNoteMutedByMidiClip(trackIndex, nd.startBeats))
+                continue;
             const int startTicks = juce::jmax(0, (int)std::round(nd.startBeats * 960.0));
             const int endTicks = juce::jmax(startTicks + 1, (int)std::round((nd.startBeats + nd.lengthBeats) * 960.0));
             const auto vel = (juce::uint8)juce::jlimit(1, 127, nd.velocity);

@@ -127,18 +127,6 @@ std::vector<CritiqueSectionSpec> buildDefaultStudioSections(int totalBars)
         sections.push_back({ "Outro", cur, bars, "outro" });
     return sections;
 }
-
-juce::String sectionNameForBar(int barStart, int totalBars)
-{
-    const int bar1 = juce::jmax(1, barStart + 1);
-    const auto sections = buildDefaultStudioSections(totalBars);
-    for (const auto& sec : sections)
-    {
-        if (bar1 >= sec.startBar && bar1 <= sec.endBar)
-            return sec.name;
-    }
-    return sections.empty() ? juce::String("Outro") : sections.back().name;
-}
 } // namespace
 
 //==============================================================================
@@ -438,6 +426,140 @@ void TrackLaneContent::setSelectedClipId(const juce::String& clipId)
     }
 }
 
+void TrackLaneContent::setSelectedMidiClipId(const juce::String& clipId)
+{
+    if (selectedMidiClipId != clipId)
+    {
+        selectedMidiClipId = clipId;
+        repaint();
+    }
+}
+
+juce::Rectangle<float> TrackLaneContent::getMidiClipRectForData(const Project::MidiClipData& clip,
+                                                                double deltaBeats) const
+{
+    const double bpm = (currentBPM > 0)
+        ? static_cast<double>(currentBPM)
+        : getProjectGenerationBpmOrFallback(projectState, 120.0);
+    const double secondsPerBeat = 60.0 / juce::jmax(40.0, bpm);
+    const float pixelsPerSecond = 100.0f * hZoom;
+    const double sBeats = juce::jmax(0.0, clip.startBeats + deltaBeats);
+    const double eBeats = juce::jmax(sBeats + 0.25, clip.endBeats + deltaBeats);
+    const float x1 = static_cast<float>(sBeats * secondsPerBeat * pixelsPerSecond) + 1.0f;
+    const float x2 = static_cast<float>(eBeats * secondsPerBeat * pixelsPerSecond) - 1.0f;
+    return juce::Rectangle<float>(x1,
+                                  5.0f,
+                                  juce::jmax(18.0f, x2 - x1),
+                                  juce::jmax(20.0f, static_cast<float>(getHeight()) - 11.0f));
+}
+
+TrackLaneContent::MidiClipHit TrackLaneContent::hitTestMidiClip(juce::Point<float> pos) const
+{
+    MidiClipHit hit;
+    if (trackType == TrackType::Audio || expanded || projectState == nullptr)
+        return hit;
+
+    const auto clips = projectState->getMidiClipsForTrack(trackIndex);
+    for (int i = static_cast<int>(clips.size()) - 1; i >= 0; --i)
+    {
+        const auto& clip = clips[static_cast<size_t>(i)];
+        const double previewDelta = (isDraggingMidiClip && midiDragExceededDeadzone && clip.clipId == draggingMidiClipId)
+            ? midiDragPreviewDeltaBeats
+            : 0.0;
+        const auto rect = getMidiClipRectForData(clip, previewDelta);
+        if (rect.contains(pos))
+        {
+            hit.clipId = clip.clipId;
+            hit.clip = clip;
+            hit.rect = rect;
+            hit.inHeader = (pos.y <= rect.getY() + 20.0f);
+            return hit;
+        }
+    }
+    return hit;
+}
+
+juce::Rectangle<float> TrackLaneContent::getMidiClipRectForTest(const juce::String& clipId) const
+{
+    if (projectState == nullptr || clipId.isEmpty())
+        return {};
+    const auto clips = projectState->getMidiClipsForTrack(trackIndex);
+    for (const auto& c : clips)
+    {
+        if (c.clipId == clipId)
+            return getMidiClipRectForData(c, 0.0);
+    }
+    return {};
+}
+
+juce::String TrackLaneContent::hitTestMidiClipIdForTest(juce::Point<float> pos) const
+{
+    return hitTestMidiClip(pos).clipId;
+}
+
+bool TrackLaneContent::simulateMidiClipHeaderDragForTest(const juce::String& clipId,
+                                                         double deltaPixels,
+                                                         bool altBypass)
+{
+    if (trackType == TrackType::Audio || expanded || projectState == nullptr || clipId.isEmpty())
+        return false;
+
+    const auto clips = projectState->getMidiClipsForTrack(trackIndex);
+    const Project::MidiClipData* found = nullptr;
+    for (const auto& c : clips)
+    {
+        if (c.clipId == clipId)
+        {
+            found = &c;
+            break;
+        }
+    }
+    if (found == nullptr)
+        return false;
+
+    setSelectedMidiClipId(clipId);
+    if (onMidiClipSelected)
+        onMidiClipSelected(trackIndex, clipId);
+
+    if (std::abs(deltaPixels) < 3.0)
+        return false;
+
+    const float pixelsPerSecond = 100.0f * hZoom;
+    if (pixelsPerSecond <= 0.0f)
+        return false;
+
+    const double bpm = (currentBPM > 0)
+        ? static_cast<double>(currentBPM)
+        : getProjectGenerationBpmOrFallback(projectState, 120.0);
+    const double secPerBeat = 60.0 / juce::jmax(40.0, bpm);
+    const double deltaBeats = (deltaPixels / static_cast<double>(pixelsPerSecond)) / secPerBeat;
+    const double rawTargetStart = juce::jmax(0.0, found->startBeats + deltaBeats);
+    const double targetStart = altBypass ? rawTargetStart : snapBeats(rawTargetStart);
+    const double effectiveDelta = targetStart - found->startBeats;
+
+    const bool moved = projectState->moveMidiClip(trackIndex, clipId, effectiveDelta);
+    repaint();
+    return moved;
+}
+
+bool TrackLaneContent::triggerMidiClipDoubleClickForTest(const juce::String& clipId)
+{
+    if (trackType == TrackType::Audio || expanded || projectState == nullptr || clipId.isEmpty())
+        return false;
+
+    const auto clips = projectState->getMidiClipsForTrack(trackIndex);
+    for (const auto& c : clips)
+    {
+        if (c.clipId == clipId)
+        {
+            if (onMidiClipOpenInPianoRoll)
+                onMidiClipOpenInPianoRoll(trackIndex, c.startBeats, c.endBeats);
+            return true;
+        }
+    }
+    return false;
+}
+
 void TrackLaneContent::setTrackIndex(int index)
 {
     trackIndex = index;
@@ -730,7 +852,20 @@ void TrackLaneContent::mouseMove(const juce::MouseEvent& event)
 {
     if (trackType != TrackType::Audio)
     {
-        setMouseCursor(juce::MouseCursor::NormalCursor);
+        if (!expanded)
+        {
+            const auto hit = hitTestMidiClip(event.position);
+            if (hit.clipId.isNotEmpty() && hit.inHeader)
+                setMouseCursor(juce::MouseCursor::DraggingHandCursor);
+            else if (hit.clipId.isNotEmpty())
+                setMouseCursor(juce::MouseCursor::PointingHandCursor);
+            else
+                setMouseCursor(juce::MouseCursor::NormalCursor);
+        }
+        else
+        {
+            setMouseCursor(juce::MouseCursor::NormalCursor);
+        }
         return;
     }
 
@@ -761,7 +896,52 @@ void TrackLaneContent::mouseDown(const juce::MouseEvent& event)
         onTrackClicked(trackIndex);
 
     if (trackType != TrackType::Audio)
+    {
+        if (expanded)
+            return;
+
+        grabKeyboardFocus();
+        const auto hit = hitTestMidiClip(event.position);
+
+        if (event.mods.isPopupMenu())
+        {
+            if (hit.clipId.isNotEmpty())
+            {
+                setSelectedMidiClipId(hit.clipId);
+                if (onMidiClipSelected)
+                    onMidiClipSelected(trackIndex, hit.clipId);
+                showMidiClipContextMenu(hit.clip, event);
+            }
+            return;
+        }
+
+        if (event.mods.isLeftButtonDown())
+        {
+            if (hit.clipId.isNotEmpty())
+            {
+                setSelectedMidiClipId(hit.clipId);
+                if (onMidiClipSelected)
+                    onMidiClipSelected(trackIndex, hit.clipId);
+
+                if (hit.inHeader)
+                {
+                    isDraggingMidiClip = true;
+                    midiDragExceededDeadzone = false;
+                    draggingMidiClipId = hit.clipId;
+                    midiDragStartClip = hit.clip;
+                    midiDragStartMouseX = static_cast<double>(event.position.x);
+                    midiDragPreviewDeltaBeats = 0.0;
+                }
+            }
+            else
+            {
+                setSelectedMidiClipId({});
+                if (onMidiClipSelected)
+                    onMidiClipSelected(trackIndex, {});
+            }
+        }
         return;
+    }
 
     grabKeyboardFocus();
     const auto hit = hitTestAudioClip(event.position);
@@ -814,7 +994,34 @@ void TrackLaneContent::mouseDown(const juce::MouseEvent& event)
 
 void TrackLaneContent::mouseDrag(const juce::MouseEvent& event)
 {
-    if (trackType != TrackType::Audio || activeDragMode == ClipDragMode::None)
+    if (trackType != TrackType::Audio)
+    {
+        if (!isDraggingMidiClip)
+            return;
+
+        const double deltaX = static_cast<double>(event.position.x) - midiDragStartMouseX;
+        if (!midiDragExceededDeadzone && std::abs(deltaX) < 3.0)
+            return;
+
+        midiDragExceededDeadzone = true;
+
+        const float pixelsPerSecond = 100.0f * hZoom;
+        if (pixelsPerSecond <= 0.0f)
+            return;
+
+        const double bpm = (currentBPM > 0)
+            ? static_cast<double>(currentBPM)
+            : getProjectGenerationBpmOrFallback(projectState, 120.0);
+        const double secPerBeat = 60.0 / juce::jmax(40.0, bpm);
+        const double deltaBeats = (deltaX / static_cast<double>(pixelsPerSecond)) / secPerBeat;
+        const double rawTargetStart = juce::jmax(0.0, midiDragStartClip.startBeats + deltaBeats);
+        const double targetStart = event.mods.isAltDown() ? rawTargetStart : snapBeats(rawTargetStart);
+        midiDragPreviewDeltaBeats = targetStart - midiDragStartClip.startBeats;
+        repaint();
+        return;
+    }
+
+    if (activeDragMode == ClipDragMode::None)
         return;
 
     const float pixelsPerSecond = 100.0f * hZoom;
@@ -876,6 +1083,24 @@ void TrackLaneContent::mouseDrag(const juce::MouseEvent& event)
 
 void TrackLaneContent::mouseUp(const juce::MouseEvent&)
 {
+    if (isDraggingMidiClip)
+    {
+        const bool shouldCommit = midiDragExceededDeadzone && std::abs(midiDragPreviewDeltaBeats) > 1e-6;
+        const juce::String cid = draggingMidiClipId;
+        const double delta = midiDragPreviewDeltaBeats;
+
+        isDraggingMidiClip = false;
+        midiDragExceededDeadzone = false;
+        draggingMidiClipId.clear();
+        midiDragPreviewDeltaBeats = 0.0;
+
+        if (shouldCommit && projectState != nullptr && cid.isNotEmpty())
+            projectState->moveMidiClip(trackIndex, cid, delta);
+
+        repaint();
+        return;
+    }
+
     if (activeDragMode == ClipDragMode::None)
         return;
 
@@ -920,6 +1145,56 @@ void TrackLaneContent::mouseUp(const juce::MouseEvent&)
     repaint();
 }
 
+bool TrackLaneContent::duplicateSelectedMidiClip()
+{
+    if (trackType == TrackType::Audio || selectedMidiClipId.isEmpty() || projectState == nullptr)
+        return false;
+
+    const juce::String newId = projectState->duplicateMidiClip(trackIndex, selectedMidiClipId);
+    if (newId.isEmpty())
+        return false;
+
+    setSelectedMidiClipId(newId);
+    if (onMidiClipSelected)
+        onMidiClipSelected(trackIndex, newId);
+    repaint();
+    return true;
+}
+
+bool TrackLaneContent::splitSelectedMidiClipAtPlayhead()
+{
+    if (trackType == TrackType::Audio || selectedMidiClipId.isEmpty() || projectState == nullptr)
+        return false;
+
+    const double bpm = (currentBPM > 0)
+        ? static_cast<double>(currentBPM)
+        : getProjectGenerationBpmOrFallback(projectState, 120.0);
+    const double playheadBeat = juce::jmax(0.0, playheadPositionSeconds) * (juce::jmax(40.0, bpm) / 60.0);
+    const juce::String rightId = projectState->splitMidiClipAtBeat(trackIndex, selectedMidiClipId, playheadBeat);
+    if (rightId.isEmpty())
+        return false;
+
+    setSelectedMidiClipId(rightId);
+    if (onMidiClipSelected)
+        onMidiClipSelected(trackIndex, rightId);
+    repaint();
+    return true;
+}
+
+bool TrackLaneContent::deleteSelectedMidiClip()
+{
+    if (trackType == TrackType::Audio || selectedMidiClipId.isEmpty() || projectState == nullptr)
+        return false;
+
+    const auto toDelete = selectedMidiClipId;
+    selectedMidiClipId.clear();
+    if (onMidiClipSelected)
+        onMidiClipSelected(trackIndex, {});
+    const bool deleted = projectState->deleteMidiClip(trackIndex, toDelete);
+    repaint();
+    return deleted;
+}
+
 bool TrackLaneContent::keyPressed(const juce::KeyPress& key)
 {
     if (trackType == TrackType::Audio && selectedClipId.isNotEmpty() && projectState != nullptr)
@@ -935,7 +1210,118 @@ bool TrackLaneContent::keyPressed(const juce::KeyPress& key)
             return true;
         }
     }
+    if (trackType != TrackType::Audio && !expanded && selectedMidiClipId.isNotEmpty() && projectState != nullptr)
+    {
+        const auto mods = key.getModifiers();
+        const int code = key.getKeyCode();
+        if (mods.isCommandDown() && !mods.isShiftDown() && !mods.isAltDown() && (code == 'D' || code == 'd'))
+            return duplicateSelectedMidiClip();
+        if (key.isKeyCode(juce::KeyPress::deleteKey) || key.isKeyCode(juce::KeyPress::backspaceKey))
+            return deleteSelectedMidiClip();
+        if (!mods.isAnyModifierKeyDown() && (code == 'S' || code == 's'))
+            return splitSelectedMidiClipAtPlayhead();
+    }
     return false;
+}
+
+void TrackLaneContent::showMidiClipContextMenu(const Project::MidiClipData& clip, const juce::MouseEvent& event)
+{
+    if (projectState == nullptr)
+        return;
+
+    const double bpm = (currentBPM > 0)
+        ? static_cast<double>(currentBPM)
+        : getProjectGenerationBpmOrFallback(projectState, 120.0);
+    const double playheadBeat = juce::jmax(0.0, playheadPositionSeconds) * (juce::jmax(40.0, bpm) / 60.0);
+    const bool canSplit = (playheadBeat > clip.startBeats + 0.0625 && playheadBeat < clip.endBeats - 0.0625);
+
+    juce::PopupMenu menu;
+    menu.addItem(1, "Duplicate (Ctrl+D)");
+    menu.addItem(2, "Split at Playhead", canSplit);
+    menu.addItem(3, clip.muted ? "Unmute Clip" : "Mute Clip");
+    menu.addItem(4, "Rename Clip...");
+    menu.addItem(5, "Open in Piano Roll");
+    menu.addSeparator();
+    menu.addItem(6, "Delete Clip");
+
+    juce::Component::SafePointer<TrackLaneContent> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(
+        juce::Rectangle<int>(event.getScreenX(), event.getScreenY(), 1, 1)),
+        [safeThis, clip, playheadBeat](int result) {
+            if (safeThis == nullptr || safeThis->projectState == nullptr || result <= 0)
+                return;
+
+            if (result == 1)
+            {
+                const juce::String newId = safeThis->projectState->duplicateMidiClip(safeThis->trackIndex, clip.clipId);
+                if (newId.isNotEmpty())
+                {
+                    safeThis->setSelectedMidiClipId(newId);
+                    if (safeThis->onMidiClipSelected)
+                        safeThis->onMidiClipSelected(safeThis->trackIndex, newId);
+                }
+            }
+            else if (result == 2)
+            {
+                const juce::String rightId = safeThis->projectState->splitMidiClipAtBeat(safeThis->trackIndex, clip.clipId, playheadBeat);
+                if (rightId.isNotEmpty())
+                {
+                    safeThis->setSelectedMidiClipId(rightId);
+                    if (safeThis->onMidiClipSelected)
+                        safeThis->onMidiClipSelected(safeThis->trackIndex, rightId);
+                }
+            }
+            else if (result == 3)
+            {
+                safeThis->projectState->setMidiClipMuted(safeThis->trackIndex, clip.clipId, !clip.muted);
+            }
+            else if (result == 4)
+            {
+                safeThis->showRenameMidiClipDialog(clip);
+            }
+            else if (result == 5)
+            {
+                if (safeThis->onMidiClipOpenInPianoRoll)
+                    safeThis->onMidiClipOpenInPianoRoll(safeThis->trackIndex, clip.startBeats, clip.endBeats);
+            }
+            else if (result == 6)
+            {
+                if (safeThis->selectedMidiClipId == clip.clipId)
+                {
+                    safeThis->selectedMidiClipId.clear();
+                    if (safeThis->onMidiClipSelected)
+                        safeThis->onMidiClipSelected(safeThis->trackIndex, {});
+                }
+                safeThis->projectState->deleteMidiClip(safeThis->trackIndex, clip.clipId);
+            }
+            safeThis->repaint();
+        });
+}
+
+void TrackLaneContent::showRenameMidiClipDialog(const Project::MidiClipData& clip)
+{
+    auto* dialog = new juce::AlertWindow("Rename MIDI Clip",
+        "Enter new clip name:",
+        juce::MessageBoxIconType::NoIcon,
+        this);
+    dialog->addTextEditor("name", clip.name, "Name:");
+    dialog->addButton("Rename", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    dialog->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+
+    juce::Component::SafePointer<TrackLaneContent> safeThis(this);
+    const juce::String cid = clip.clipId;
+    dialog->enterModalState(true, juce::ModalCallbackFunction::create(
+        [safeThis, dialog, cid](int result) {
+            if (result == 1 && safeThis != nullptr && safeThis->projectState != nullptr)
+            {
+                const juce::String newName = dialog->getTextEditorContents("name").trim();
+                if (newName.isNotEmpty())
+                {
+                    safeThis->projectState->renameMidiClip(safeThis->trackIndex, cid, newName);
+                    safeThis->repaint();
+                }
+            }
+        }), true);
 }
 
 void TrackLaneContent::showAudioClipContextMenu(const mmg::AudioClipData& clip, const juce::MouseEvent& event)
@@ -1067,6 +1453,22 @@ void TrackLaneContent::mouseDoubleClick(const juce::MouseEvent& event)
 {
     if (trackType == TrackType::Audio && expanded && event.position.y < (float)kAudioControlsStripHeight)
         return;
+
+    if (trackType != TrackType::Audio && !expanded)
+    {
+        isDraggingMidiClip = false;
+        midiDragExceededDeadzone = false;
+        draggingMidiClipId.clear();
+        midiDragPreviewDeltaBeats = 0.0;
+
+        const auto hit = hitTestMidiClip(event.position);
+        if (hit.clipId.isNotEmpty() && onMidiClipOpenInPianoRoll)
+        {
+            onMidiClipOpenInPianoRoll(trackIndex, hit.clip.startBeats, hit.clip.endBeats);
+            return;
+        }
+    }
+
     if (onClipDoubleClicked)
         onClipDoubleClicked(trackIndex);
 }
@@ -1371,112 +1773,133 @@ void TrackLaneContent::paintHybridClips(juce::Graphics& g)
     if (projectState == nullptr)
         return;
 
-    auto notesNode = projectState->getState().getChildWithName(Project::IDs::NOTES);
-    if (!notesNode.isValid())
-        return;
-
-    const double bpm = (currentBPM > 0)
-        ? (double)currentBPM
-        : getProjectGenerationBpmOrFallback(projectState, 120.0);
-    const double secondsPerBeat = 60.0 / juce::jmax(40.0, bpm);
-    const float pixelsPerSecond = 100.0f * hZoom;
-
-    // Collect notes belonging to this track and group into 4-bar clip blocks
-    std::map<int, std::vector<MiniNote>> notesByClipBlock;
-    int minPitch = 127;
-    int maxPitch = 0;
-    int highestBar = 0;
-
-    for (int i = 0; i < notesNode.getNumChildren(); ++i)
-    {
-        auto n = notesNode.getChild(i);
-        if (!n.hasType(Project::IDs::NOTE))
-            continue;
-        if ((int)n.getProperty(Project::IDs::channel, 0) != trackIndex)
-            continue;
-
-        MiniNote mn;
-        mn.startBeats = (double)n.getProperty(Project::IDs::start, 0.0);
-        mn.lengthBeats = juce::jmax(0.125, (double)n.getProperty(Project::IDs::length, 0.25));
-        mn.pitch = (int)n.getProperty(Project::IDs::noteNumber, 60);
-
-        minPitch = juce::jmin(minPitch, mn.pitch);
-        maxPitch = juce::jmax(maxPitch, mn.pitch);
-
-        const int barIdx = juce::jmax(0, (int)std::floor(mn.startBeats / 4.0));
-        const int endBar = juce::jmax(barIdx + 1, (int)std::ceil((mn.startBeats + mn.lengthBeats) / 4.0));
-        highestBar = juce::jmax(highestBar, endBar);
-
-        const int blockStartBar = (barIdx / 4) * 4;
-        notesByClipBlock[blockStartBar].push_back(mn);
-    }
-
-    if (notesByClipBlock.empty())
+    const auto clips = projectState->getMidiClipsForTrack(trackIndex);
+    if (clips.empty())
     {
         g.setColour(AppColours::textDisabled.withAlpha(0.6f));
-        g.setFont(juce::Font(11.5f));
+        g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText("Empty MIDI lane - double-click to open Piano Roll",
                    12, 0, 320, getHeight(), juce::Justification::centredLeft);
         return;
     }
 
+    const double bpm = (currentBPM > 0)
+        ? static_cast<double>(currentBPM)
+        : getProjectGenerationBpmOrFallback(projectState, 120.0);
+    const double secondsPerBeat = 60.0 / juce::jmax(40.0, bpm);
+    const float pixelsPerSecond = 100.0f * hZoom;
+
+    // Collect notes belonging to this track and bucket them by owning MIDI clip
+    std::map<juce::String, std::vector<MiniNote>> notesByClipId;
+    int minPitch = 127;
+    int maxPitch = 0;
+
+    auto notesNode = projectState->getState().getChildWithName(Project::IDs::NOTES);
+    if (notesNode.isValid())
+    {
+        for (int i = 0; i < notesNode.getNumChildren(); ++i)
+        {
+            const auto n = notesNode.getChild(i);
+            if (!n.hasType(Project::IDs::NOTE))
+                continue;
+            if (static_cast<int>(n.getProperty(Project::IDs::channel, 0)) != trackIndex)
+                continue;
+
+            MiniNote mn;
+            mn.startBeats = static_cast<double>(n.getProperty(Project::IDs::start, 0.0));
+            mn.lengthBeats = juce::jmax(0.125, static_cast<double>(n.getProperty(Project::IDs::length, 0.25)));
+            mn.pitch = static_cast<int>(n.getProperty(Project::IDs::noteNumber, 60));
+
+            minPitch = juce::jmin(minPitch, mn.pitch);
+            maxPitch = juce::jmax(maxPitch, mn.pitch);
+
+            for (const auto& c : clips)
+            {
+                if (Project::ProjectState::doesNoteBelongToMidiClip(n, c, clips))
+                {
+                    notesByClipId[c.clipId].push_back(mn);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (minPitch > maxPitch)
+    {
+        minPitch = 48;
+        maxPitch = 72;
+    }
+
     const int pitchSpan = juce::jmax(12, maxPitch - minPitch + 4);
-    const int totalBars = juce::jmax(8, ((highestBar + 3) / 4) * 4);
     const auto clipBoundsVis = g.getClipBounds();
 
-    for (const auto& [blockStartBar, blockNotes] : notesByClipBlock)
+    for (const auto& clip : clips)
     {
-        const double clipStartSec = (double)blockStartBar * 4.0 * secondsPerBeat;
-        const double clipEndSec = (double)(blockStartBar + 4) * 4.0 * secondsPerBeat;
-        const float x1 = (float)(clipStartSec * pixelsPerSecond) + 2.0f;
-        const float x2 = (float)(clipEndSec * pixelsPerSecond) - 2.0f;
+        const bool isBeingDragged = (isDraggingMidiClip && midiDragExceededDeadzone && clip.clipId == draggingMidiClipId);
+        const double previewDelta = isBeingDragged ? midiDragPreviewDeltaBeats : 0.0;
+        const auto clipRect = getMidiClipRectForData(clip, previewDelta);
 
-        if (x2 < (float)clipBoundsVis.getX() - 10.0f || x1 > (float)clipBoundsVis.getRight() + 10.0f)
+        if (clipRect.getRight() < static_cast<float>(clipBoundsVis.getX()) - 12.0f
+            || clipRect.getX() > static_cast<float>(clipBoundsVis.getRight()) + 12.0f)
+        {
             continue;
+        }
 
-        const auto clipRect = juce::Rectangle<float>(x1, 5.0f, juce::jmax(18.0f, x2 - x1), (float)getHeight() - 11.0f);
+        const bool isClipSelected = (clip.clipId == selectedMidiClipId);
+        const juce::Colour baseCol = clip.muted
+            ? juce::Colour(0xFF607D8B)
+            : (clip.colour != 0u ? juce::Colour(clip.colour) : trackColour);
 
-        // Clip body
-        g.setColour(trackColour.withAlpha(selected ? 0.22f : (hovered ? 0.19f : 0.15f)));
+        // Clip body (Audio-Clip visual parity)
+        g.setColour(baseCol.withAlpha(clip.muted ? 0.12f : (isClipSelected ? 0.28f : (selected ? 0.22f : (hovered ? 0.19f : 0.15f)))));
         g.fillRoundedRectangle(clipRect, 5.0f);
 
-        // Colored clip header bar
+        // Header bar (18 px)
         auto headerRect = clipRect.withHeight(18.0f);
-        g.setColour(trackColour.withAlpha(selected ? 0.85f : 0.68f));
+        g.setColour(baseCol.withAlpha(clip.muted ? 0.40f : (isClipSelected ? 0.92f : (selected ? 0.85f : 0.68f))));
         g.fillRoundedRectangle(headerRect, 4.0f);
 
-        // Clip title (Section - TrackName)
-        const juce::String clipTitle = sectionNameForBar(blockStartBar, totalBars)
-            + (trackName.isNotEmpty() ? (" - " + trackName) : juce::String());
+        juce::String clipTitle = clip.name.isNotEmpty()
+            ? clip.name
+            : (trackName.isNotEmpty() ? trackName : juce::String("MIDI Clip"));
+        if (clip.muted)
+            clipTitle += " [MUTE]";
+
         g.setColour(juce::Colours::white);
-        g.setFont(juce::Font(10.5f, juce::Font::bold));
+        g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
         g.drawFittedText(clipTitle, headerRect.toNearestInt().reduced(6, 0),
                          juce::Justification::centredLeft, 1);
 
-        // Subtle border
-        g.setColour(selected ? trackColour.brighter(0.2f) : trackColour.withAlpha(0.55f));
-        g.drawRoundedRectangle(clipRect.reduced(0.5f), 5.0f, selected ? 1.4f : 1.0f);
-
-        // Mini-MIDI note silhouettes inside clip body
+        // Mini piano-roll note silhouettes inside clip body
         auto noteArea = clipRect.withTrimmedTop(21.0f).reduced(3.0f, 3.0f);
         if (noteArea.getHeight() >= 8.0f)
         {
-            g.setColour(trackColour.brighter(0.45f).withAlpha(0.92f));
-            const float noteH = juce::jlimit(2.0f, 5.5f, noteArea.getHeight() / (float)juce::jmin(18, pitchSpan));
-            for (const auto& mn : blockNotes)
+            if (auto it = notesByClipId.find(clip.clipId); it != notesByClipId.end() && !it->second.empty())
             {
-                const float nx1 = (float)(mn.startBeats * secondsPerBeat * pixelsPerSecond);
-                const float nx2 = (float)((mn.startBeats + mn.lengthBeats) * secondsPerBeat * pixelsPerSecond);
-                const float clampedX1 = juce::jmax(noteArea.getX(), nx1);
-                const float clampedW = juce::jmax(2.5f, juce::jmin(noteArea.getRight(), nx2) - clampedX1);
-                if (clampedX1 >= noteArea.getRight())
-                    continue;
+                g.setColour(clip.muted
+                    ? juce::Colours::lightgrey.withAlpha(0.38f)
+                    : baseCol.brighter(0.45f).withAlpha(0.92f));
+                const float noteH = juce::jlimit(2.0f, 5.5f, noteArea.getHeight() / static_cast<float>(juce::jmin(18, pitchSpan)));
+                for (const auto& mn : it->second)
+                {
+                    const double effStart = juce::jmax(0.0, mn.startBeats + previewDelta);
+                    const float nx1 = static_cast<float>(effStart * secondsPerBeat * pixelsPerSecond);
+                    const float nx2 = static_cast<float>((effStart + mn.lengthBeats) * secondsPerBeat * pixelsPerSecond);
+                    const float clampedX1 = juce::jmax(noteArea.getX(), nx1);
+                    const float clampedW = juce::jmax(2.5f, juce::jmin(noteArea.getRight(), nx2) - clampedX1);
+                    if (clampedX1 >= noteArea.getRight())
+                        continue;
 
-                const float normPitch = (float)(mn.pitch - minPitch) / (float)pitchSpan;
-                const float ny = noteArea.getBottom() - noteH - normPitch * (noteArea.getHeight() - noteH);
-                g.fillRoundedRectangle(clampedX1, ny, clampedW, noteH, 1.0f);
+                    const float normPitch = static_cast<float>(mn.pitch - minPitch) / static_cast<float>(pitchSpan);
+                    const float ny = noteArea.getBottom() - noteH - normPitch * (noteArea.getHeight() - noteH);
+                    g.fillRoundedRectangle(clampedX1, ny, clampedW, noteH, 1.0f);
+                }
             }
         }
+
+        // Outer border (1.8f white selection border matching Audio Clips)
+        g.setColour(isClipSelected ? juce::Colours::white : (selected ? baseCol.brighter(0.2f) : baseCol.withAlpha(0.55f)));
+        g.drawRoundedRectangle(clipRect.reduced(0.5f), 5.0f, isClipSelected ? 1.8f : (selected ? 1.4f : 1.0f));
     }
 }
 
@@ -1780,25 +2203,39 @@ void ArrangementView::zoomToShowFullSong()
         }
     }
 
-    // Also scan linear Audio Clips so Audio-only or vocal-outro projects fit properly
+    // Also scan linear Audio Clips and explicit MIDI Clips so project bounds fit properly
     auto mixerNode = projectState->getMixerNode();
     if (mixerNode.isValid())
     {
         for (const auto& trackNode : mixerNode)
         {
-            if (!Project::ProjectState::isAudioTrack(trackNode))
-                continue;
-            auto clipsNode = trackNode.getChildWithName(Project::IDs::AUDIO_CLIPS);
-            if (!clipsNode.isValid())
-                continue;
-            for (const auto& clipNode : clipsNode)
+            if (Project::ProjectState::isAudioTrack(trackNode))
             {
-                if (!clipNode.hasType(Project::IDs::AUDIO_CLIP))
+                auto clipsNode = trackNode.getChildWithName(Project::IDs::AUDIO_CLIPS);
+                if (!clipsNode.isValid())
                     continue;
-                const double startBeats = (double)clipNode.getProperty(Project::IDs::startBeats, 0.0);
-                const double durSec = (double)clipNode.getProperty(Project::IDs::durationSeconds, 0.0);
-                const double endTime = startBeats * secondsPerBeat + durSec;
-                maxTime = juce::jmax(maxTime, endTime);
+                for (const auto& clipNode : clipsNode)
+                {
+                    if (!clipNode.hasType(Project::IDs::AUDIO_CLIP))
+                        continue;
+                    const double startBeats = (double)clipNode.getProperty(Project::IDs::startBeats, 0.0);
+                    const double durSec = (double)clipNode.getProperty(Project::IDs::durationSeconds, 0.0);
+                    const double endTime = startBeats * secondsPerBeat + durSec;
+                    maxTime = juce::jmax(maxTime, endTime);
+                }
+            }
+            else if (trackNode.hasType(Project::IDs::TRACK))
+            {
+                auto midiClipsNode = trackNode.getChildWithName(Project::IDs::MIDI_CLIPS);
+                if (!midiClipsNode.isValid())
+                    continue;
+                for (const auto& clipNode : midiClipsNode)
+                {
+                    if (!clipNode.hasType(Project::IDs::MIDI_CLIP))
+                        continue;
+                    const double endBeats = (double)clipNode.getProperty(Project::IDs::endBeats, 0.0);
+                    maxTime = juce::jmax(maxTime, endBeats * secondsPerBeat);
+                }
             }
         }
     }
@@ -2739,6 +3176,9 @@ void ArrangementView::updateTrackMeters()
                 const int ch = (int)n.getProperty(Project::IDs::channel, 0);
                 if (ch >= 0 && ch < count)
                 {
+                    const juce::String noteClipId = n.getProperty(Project::IDs::clipId).toString();
+                    if (projectState->isNoteMutedByMidiClip(ch, s, noteClipId))
+                        continue;
                     const float vel = juce::jlimit(0.15f, 1.0f, (float)(int)n.getProperty(Project::IDs::velocity, 96) / 127.0f);
                     const float decay = (float)juce::jlimit(0.35, 1.0, 1.0 - (currentBeat - s) / juce::jmax(0.25, l) * 0.55);
                     peaks[(size_t)ch] = juce::jmax(peaks[(size_t)ch], vel * decay);
@@ -3047,6 +3487,10 @@ bool ArrangementView::importAudioFileDirect(int trackIndex, const juce::File& au
     if (clipNode.isValid())
     {
         selectedAudioClipId = clipNode.getProperty(Project::IDs::clipId).toString();
+        selectedMidiClipId.clear();
+        selectedMidiClipTrackIndex = -1;
+        for (auto* l : trackLanes)
+            l->setSelectedMidiClipId({});
         if (trackIndex >= 0 && trackIndex < trackLanes.size())
         {
             trackLanes[trackIndex]->setSelectedClipId(selectedAudioClipId);
@@ -3104,12 +3548,174 @@ bool ArrangementView::deleteSelectedAudioClip()
     return false;
 }
 
+bool ArrangementView::duplicateSelectedMidiClip()
+{
+    if (projectState == nullptr || selectedMidiClipId.isEmpty() || selectedMidiClipTrackIndex < 0)
+        return false;
+
+    const juce::String newId = projectState->duplicateMidiClip(selectedMidiClipTrackIndex, selectedMidiClipId);
+    if (newId.isEmpty())
+        return false;
+
+    selectedMidiClipId = newId;
+    for (int i = 0; i < trackLanes.size(); ++i)
+        trackLanes[i]->setSelectedMidiClipId(i == selectedMidiClipTrackIndex ? newId : juce::String());
+    repaint();
+    return true;
+}
+
+bool ArrangementView::splitSelectedMidiClipAtPlayhead()
+{
+    if (projectState == nullptr || selectedMidiClipId.isEmpty() || selectedMidiClipTrackIndex < 0)
+        return false;
+
+    const double bpm = (currentBPM > 0)
+        ? static_cast<double>(currentBPM)
+        : getProjectGenerationBpmOrFallback(projectState, 120.0);
+    const double playheadBeat = juce::jmax(0.0, playheadPosition) * (juce::jmax(40.0, bpm) / 60.0);
+    const juce::String rightId = projectState->splitMidiClipAtBeat(selectedMidiClipTrackIndex, selectedMidiClipId, playheadBeat);
+    if (rightId.isEmpty())
+        return false;
+
+    selectedMidiClipId = rightId;
+    for (int i = 0; i < trackLanes.size(); ++i)
+        trackLanes[i]->setSelectedMidiClipId(i == selectedMidiClipTrackIndex ? rightId : juce::String());
+    repaint();
+    return true;
+}
+
+bool ArrangementView::deleteSelectedMidiClip()
+{
+    if (projectState == nullptr || selectedMidiClipId.isEmpty() || selectedMidiClipTrackIndex < 0)
+        return false;
+
+    const int trackIdx = selectedMidiClipTrackIndex;
+    const auto clipId = selectedMidiClipId;
+    if (projectState->deleteMidiClip(trackIdx, clipId))
+    {
+        selectedMidiClipId.clear();
+        selectedMidiClipTrackIndex = -1;
+        for (auto* lane : trackLanes)
+            lane->setSelectedMidiClipId({});
+        repaint();
+        return true;
+    }
+    return false;
+}
+
+bool ArrangementView::selectMidiClipForTest(int trackIndex, const juce::String& clipId)
+{
+    if (trackIndex < 0 || trackIndex >= trackLanes.size() || projectState == nullptr)
+        return false;
+
+    if (clipId.isEmpty())
+    {
+        selectedMidiClipId.clear();
+        selectedMidiClipTrackIndex = -1;
+        for (auto* lane : trackLanes)
+            lane->setSelectedMidiClipId({});
+        return true;
+    }
+
+    const auto clips = projectState->getMidiClipsForTrack(trackIndex);
+    bool exists = false;
+    for (const auto& c : clips)
+    {
+        if (c.clipId == clipId)
+        {
+            exists = true;
+            break;
+        }
+    }
+    if (!exists)
+        return false;
+
+    selectedAudioClipId.clear();
+    for (auto* lane : trackLanes)
+        lane->setSelectedClipId({});
+
+    selectedMidiClipTrackIndex = trackIndex;
+    selectedMidiClipId = clipId;
+    for (int i = 0; i < trackLanes.size(); ++i)
+        trackLanes[i]->setSelectedMidiClipId(i == trackIndex ? clipId : juce::String());
+    repaint();
+    return true;
+}
+
+juce::String ArrangementView::triggerMidiClipDuplicateForTest()
+{
+    if (!duplicateSelectedMidiClip())
+        return {};
+    return selectedMidiClipId;
+}
+
+juce::String ArrangementView::triggerMidiClipSplitAtBeatForTest(int trackIndex,
+                                                                const juce::String& clipId,
+                                                                double splitBeat)
+{
+    if (projectState == nullptr || trackIndex < 0 || clipId.isEmpty())
+        return {};
+
+    const juce::String rightId = projectState->splitMidiClipAtBeat(trackIndex, clipId, splitBeat);
+    if (rightId.isNotEmpty())
+        selectMidiClipForTest(trackIndex, rightId);
+    return rightId;
+}
+
+bool ArrangementView::triggerMidiClipDoubleClickForTest(int trackIndex, const juce::String& clipId)
+{
+    if (trackIndex < 0 || trackIndex >= trackLanes.size())
+        return false;
+    return trackLanes[trackIndex]->triggerMidiClipDoubleClickForTest(clipId);
+}
+
+bool ArrangementView::simulateMidiClipHeaderDragForTest(int trackIndex,
+                                                        const juce::String& clipId,
+                                                        double deltaPixels,
+                                                        bool altBypass)
+{
+    if (trackIndex < 0 || trackIndex >= trackLanes.size())
+        return false;
+    return trackLanes[trackIndex]->simulateMidiClipHeaderDragForTest(clipId, deltaPixels, altBypass);
+}
+
+void ArrangementView::setSnapDivisionPerBarForTest(int divPerBar)
+{
+    snapDivisionPerBar = juce::jmax(0, divPerBar);
+    int comboId = 4;
+    switch (snapDivisionPerBar)
+    {
+        case 0:  comboId = 1; break;
+        case 1:  comboId = 2; break;
+        case 2:  comboId = 3; break;
+        case 4:  comboId = 4; break;
+        case 8:  comboId = 5; break;
+        case 16: comboId = 6; break;
+        default: comboId = 4; break;
+    }
+    snapCombo.setSelectedId(comboId, juce::dontSendNotification);
+    for (auto* lane : trackLanes)
+        lane->setSnapDivisionPerBar(snapDivisionPerBar);
+    repaint();
+}
+
 bool ArrangementView::keyPressed(const juce::KeyPress& key)
 {
     if ((key.isKeyCode(juce::KeyPress::deleteKey) || key.isKeyCode(juce::KeyPress::backspaceKey))
         && selectedAudioClipId.isNotEmpty())
     {
         return deleteSelectedAudioClip();
+    }
+    if (selectedMidiClipId.isNotEmpty() && selectedMidiClipTrackIndex >= 0)
+    {
+        const auto mods = key.getModifiers();
+        const int code = key.getKeyCode();
+        if (mods.isCommandDown() && !mods.isShiftDown() && !mods.isAltDown() && (code == 'D' || code == 'd'))
+            return duplicateSelectedMidiClip();
+        if (key.isKeyCode(juce::KeyPress::deleteKey) || key.isKeyCode(juce::KeyPress::backspaceKey))
+            return deleteSelectedMidiClip();
+        if (!mods.isAnyModifierKeyDown() && (code == 'S' || code == 's'))
+            return splitSelectedMidiClipAtPlayhead();
     }
     return false;
 }
@@ -3451,6 +4057,13 @@ void ArrangementView::valueTreePropertyChanged(juce::ValueTree& tree, const juce
                 lane->repaint();
         repaint();
     }
+    else if (tree.hasType(Project::IDs::MIDI_CLIP) || tree.hasType(Project::IDs::MIDI_CLIPS))
+    {
+        for (auto* lane : trackLanes)
+            if (lane->getTrackType() != TrackType::Audio)
+                lane->repaint();
+        repaint();
+    }
     else if (tree.hasType(Project::IDs::NOTE))
     {
         repaint();
@@ -3477,6 +4090,13 @@ void ArrangementView::valueTreeChildAdded(juce::ValueTree&, juce::ValueTree& chi
                 lane->repaint();
         repaint();
     }
+    else if (child.hasType(Project::IDs::MIDI_CLIP) || child.hasType(Project::IDs::MIDI_CLIPS))
+    {
+        for (auto* lane : trackLanes)
+            if (lane->getTrackType() != TrackType::Audio)
+                lane->repaint();
+        repaint();
+    }
     else if (child.hasType(Project::IDs::NOTE))
     {
         for (auto* lane : trackLanes)
@@ -3498,6 +4118,31 @@ void ArrangementView::valueTreeChildRemoved(juce::ValueTree&, juce::ValueTree& c
             selectedAudioClipId.clear();
         for (auto* lane : trackLanes)
             if (lane->getTrackType() == TrackType::Audio)
+                lane->repaint();
+        repaint();
+    }
+    else if (child.hasType(Project::IDs::MIDI_CLIP) || child.hasType(Project::IDs::MIDI_CLIPS))
+    {
+        if (child.hasType(Project::IDs::MIDI_CLIPS))
+        {
+            selectedMidiClipId.clear();
+            selectedMidiClipTrackIndex = -1;
+            for (auto* lane : trackLanes)
+                lane->setSelectedMidiClipId({});
+        }
+        else
+        {
+            const juce::String removedId = child.getProperty(Project::IDs::clipId).toString();
+            if (removedId.isNotEmpty() && selectedMidiClipId == removedId)
+            {
+                selectedMidiClipId.clear();
+                selectedMidiClipTrackIndex = -1;
+                for (auto* lane : trackLanes)
+                    lane->setSelectedMidiClipId({});
+            }
+        }
+        for (auto* lane : trackLanes)
+            if (lane->getTrackType() != TrackType::Audio)
                 lane->repaint();
         repaint();
     }
@@ -3577,9 +4222,33 @@ void ArrangementView::syncTrackLanes()
         };
         lane->onAudioClipSelected = [this](int idx, const juce::String& clipId) {
             selectedAudioClipId = clipId;
+            if (clipId.isNotEmpty())
+            {
+                selectedMidiClipId.clear();
+                selectedMidiClipTrackIndex = -1;
+                for (auto* l : trackLanes)
+                    l->setSelectedMidiClipId({});
+            }
             for (int j = 0; j < trackLanes.size(); ++j)
                 if (j != idx)
                     trackLanes[j]->setSelectedClipId({});
+        };
+        lane->onMidiClipSelected = [this](int idx, const juce::String& clipId) {
+            selectedMidiClipId = clipId;
+            selectedMidiClipTrackIndex = clipId.isNotEmpty() ? idx : -1;
+            if (clipId.isNotEmpty())
+            {
+                selectedAudioClipId.clear();
+                for (auto* l : trackLanes)
+                    l->setSelectedClipId({});
+            }
+            for (int j = 0; j < trackLanes.size(); ++j)
+                if (j != idx)
+                    trackLanes[j]->setSelectedMidiClipId({});
+        };
+        lane->onMidiClipOpenInPianoRoll = [this](int idx, double startBeats, double endBeats) {
+            listeners.call(&ArrangementView::Listener::arrangementMidiClipPianoRollRequested,
+                           idx, startBeats, endBeats);
         };
         lane->onImportAudioAtBeatRequested = [this](int idx, double beat) {
             importAudioFileToTrack(idx, beat);
@@ -3689,7 +4358,7 @@ int ArrangementView::estimateSongBars() const
             }
         }
 
-        // Also scan Audio Clip end times (startBeats + durationSeconds * (bpm / 60.0))
+        // Also scan Audio Clip and explicit MIDI Clip end times
         const double bpm = (currentBPM > 0)
             ? (double)currentBPM
             : getProjectGenerationBpmOrFallback(projectState, 120.0);
@@ -3698,19 +4367,33 @@ int ArrangementView::estimateSongBars() const
         {
             for (const auto& trackNode : mixerNode)
             {
-                if (!Project::ProjectState::isAudioTrack(trackNode))
-                    continue;
-                auto clipsNode = trackNode.getChildWithName(Project::IDs::AUDIO_CLIPS);
-                if (!clipsNode.isValid())
-                    continue;
-                for (const auto& clipNode : clipsNode)
+                if (Project::ProjectState::isAudioTrack(trackNode))
                 {
-                    if (!clipNode.hasType(Project::IDs::AUDIO_CLIP))
+                    auto clipsNode = trackNode.getChildWithName(Project::IDs::AUDIO_CLIPS);
+                    if (!clipsNode.isValid())
                         continue;
-                    const double startBeats = (double)clipNode.getProperty(Project::IDs::startBeats, 0.0);
-                    const double durSec = (double)clipNode.getProperty(Project::IDs::durationSeconds, 0.0);
-                    const double endBeat = startBeats + durSec * (juce::jmax(40.0, bpm) / 60.0);
-                    highestBar = juce::jmax(highestBar, (int)std::ceil(endBeat / 4.0));
+                    for (const auto& clipNode : clipsNode)
+                    {
+                        if (!clipNode.hasType(Project::IDs::AUDIO_CLIP))
+                            continue;
+                        const double startBeats = (double)clipNode.getProperty(Project::IDs::startBeats, 0.0);
+                        const double durSec = (double)clipNode.getProperty(Project::IDs::durationSeconds, 0.0);
+                        const double endBeat = startBeats + durSec * (juce::jmax(40.0, bpm) / 60.0);
+                        highestBar = juce::jmax(highestBar, (int)std::ceil(endBeat / 4.0));
+                    }
+                }
+                else if (trackNode.hasType(Project::IDs::TRACK))
+                {
+                    auto midiClipsNode = trackNode.getChildWithName(Project::IDs::MIDI_CLIPS);
+                    if (!midiClipsNode.isValid())
+                        continue;
+                    for (const auto& clipNode : midiClipsNode)
+                    {
+                        if (!clipNode.hasType(Project::IDs::MIDI_CLIP))
+                            continue;
+                        const double endBeat = (double)clipNode.getProperty(Project::IDs::endBeats, 0.0);
+                        highestBar = juce::jmax(highestBar, (int)std::ceil(endBeat / 4.0));
+                    }
                 }
             }
         }

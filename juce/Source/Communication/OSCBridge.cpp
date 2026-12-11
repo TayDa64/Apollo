@@ -575,7 +575,7 @@ void OSCBridge::handleError(const juce::OSCMessage& message)
     }
 
     // If error is related to analyze request, just clear that request id
-    if (error.requestId == currentAnalyzeRequestId)
+    if (currentAnalyzeRequestId.isNotEmpty() && error.requestId == currentAnalyzeRequestId)
     {
         currentAnalyzeRequestId.clear();
 

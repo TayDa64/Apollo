@@ -20,7 +20,7 @@ import tempfile
 import subprocess
 from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Tuple, Any, cast
 from enum import Enum
 import json
 
@@ -342,17 +342,21 @@ class ReferenceAnalyzer:
         if self.verbose:
             print(f"Analyzing reference: {url}")
         
+        # Fail-fast: check both optional dependencies before downloading anything
+        _get_yt_dlp()
+        librosa = _get_librosa()
+        
         # Download audio
         audio_path, metadata = self._download_audio(url)
         
         try:
             # Load audio
-            librosa = _get_librosa()
             if self.verbose:
                 print("Loading audio...")
             
             # Load at 22050 Hz for analysis (standard for librosa)
-            y, sr = librosa.load(str(audio_path), sr=22050, mono=True)
+            y, sr_raw = librosa.load(str(audio_path), sr=22050, mono=True)
+            sr = int(sr_raw)
             duration = len(y) / sr
             
             if self.verbose:
@@ -449,7 +453,8 @@ class ReferenceAnalyzer:
         if not path.exists():
             raise FileNotFoundError(f"Audio file not found: {file_path}")
         
-        y, sr = librosa.load(str(path), sr=22050, mono=True)
+        y, sr_raw = librosa.load(str(path), sr=22050, mono=True)
+        sr = int(sr_raw)
         duration = len(y) / sr
         
         bpm, bpm_conf = self._detect_bpm(y, sr)
@@ -547,7 +552,7 @@ class ReferenceAnalyzer:
         }
         
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            with yt_dlp.YoutubeDL(cast(Any, ydl_opts)) as ydl:
                 info = ydl.extract_info(url, download=True)
                 metadata = {
                     "title": info.get("title", "Unknown"),
@@ -877,9 +882,9 @@ class ReferenceAnalyzer:
             kick_pattern=kick_positions,
             snare_pattern=snare_positions,
             hihat_density=hihat_density,
-            has_rolls=has_rolls,
-            four_on_floor=four_on_floor,
-            trap_hihats=trap_hihats,
+            has_rolls=bool(has_rolls),
+            four_on_floor=bool(four_on_floor),
+            trap_hihats=bool(trap_hihats),
             boom_bap_feel=boom_bap_feel,
             compound_meter=compound_meter,
             hihat_pattern=hihat_positions,
@@ -963,7 +968,7 @@ class ReferenceAnalyzer:
             brightness=brightness,
             warmth=warmth,
             sub_bass_presence=sub_bass_presence,
-            has_808=has_808,
+            has_808=bool(has_808),
             lofi_character=lofi_character,
             clarity=clarity,
             pentatonic=pentatonic,
@@ -1083,8 +1088,8 @@ class ReferenceAnalyzer:
             librosa = _get_librosa()
             hop_length = 512
             f0, voiced_flag, voiced_probs = librosa.pyin(
-                audio, fmin=librosa.note_to_hz('C2'),
-                fmax=librosa.note_to_hz('C7'), sr=sr
+                audio, fmin=float(librosa.note_to_hz('C2')),
+                fmax=float(librosa.note_to_hz('C7')), sr=sr
             )
             if f0 is None or len(f0) == 0:
                 return []
@@ -1227,7 +1232,7 @@ class ReferenceAnalyzer:
         if not scores:
             return "hip_hop", 0.5
         
-        best_genre = max(scores, key=scores.get)
+        best_genre = max(scores, key=lambda g: scores[g])
         return best_genre, scores[best_genre]
     
     def _generate_style_tags(
@@ -1367,7 +1372,8 @@ def extract_drum_pattern(audio_path: str, quantize_grid: int = 16) -> dict:
     if not path.exists():
         raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
-    y, sr = librosa.load(str(path), sr=22050, mono=True)
+    y, sr_raw = librosa.load(str(path), sr=22050, mono=True)
+    sr = int(sr_raw)
 
     # Detect tempo for drum analysis
     tempo_arr = librosa.beat.beat_track(y=y, sr=sr)[0]

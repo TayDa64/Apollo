@@ -393,6 +393,7 @@ private:
     // ArrangementView::Listener
     void arrangementTrackSelected(int trackIndex) override;
     void arrangementTrackPianoRollRequested(int trackIndex) override;
+    void arrangementMidiClipPianoRollRequested(int trackIndex, double startBeats, double endBeats) override;
     void arrangementRegenerateRequested(int startBar, int endBar, const juce::StringArray& tracks) override;
     void arrangementTrackInstrumentSelected(int trackIndex, const juce::String& instrumentId) override;
     void arrangementTrackLoadSF2Requested(int trackIndex) override;
@@ -570,6 +571,7 @@ private:
 
     bool isUpdatingMpcPads = false;
     bool pendingMpcPadsUndoSync = false;
+    bool pendingMidiClipPlaybackSync = false;
     bool isSyncingMidiRecordState = false;
     bool lastMidiRecordArmed = false;
     std::shared_ptr<const mmg::MpcPadSampleData> cachedStemChopPreviewSample;
@@ -593,6 +595,7 @@ private:
                                        const juce::String& sampleDisplayName,
                                        const juce::String& statusSummary);
     void scheduleMpcPadsReloadFromProjectState();
+    void scheduleMidiClipPlaybackSync();
 
     // Slice 16B: Inline horizontal Track Device Strip (docked on Tab 0 & Tab 1 when not FullEditor)
     std::unique_ptr<UI::TrackDeviceStrip> trackDeviceStrip;

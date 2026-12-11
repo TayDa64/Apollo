@@ -147,7 +147,10 @@ def _read_audio(path: Path) -> Tuple[np.ndarray, int, list[str]]:
 
     # Fallback supports WAV only
     if path.suffix.lower() != ".wav":
-        raise RuntimeError("soundfile not installed; only .wav analysis is supported")
+        raise ImportError(
+            "Optional dependency 'soundfile' is required for non-WAV audio analysis. "
+            "Install with: pip install soundfile"
+        )
 
     import wave
 

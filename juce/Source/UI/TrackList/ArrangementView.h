@@ -82,6 +82,14 @@ public:
     void setPlayheadPositionSeconds(double posSec) { playheadPositionSeconds = posSec; }
     void setSelectedClipId(const juce::String& clipId);
     juce::String getSelectedClipId() const { return selectedClipId; }
+    void setSelectedMidiClipId(const juce::String& clipId);
+    juce::String getSelectedMidiClipId() const { return selectedMidiClipId; }
+
+    /** Slice 19B: Headless inspection & interaction helpers for MIDI clip regions. */
+    juce::Rectangle<float> getMidiClipRectForTest(const juce::String& clipId) const;
+    juce::String hitTestMidiClipIdForTest(juce::Point<float> pos) const;
+    bool simulateMidiClipHeaderDragForTest(const juce::String& clipId, double deltaPixels, bool altBypass = false);
+    bool triggerMidiClipDoubleClickForTest(const juce::String& clipId);
 
     /** Toggle between Hybrid Clip Blocks (false) and Expanded Inline Piano Roll / Audio Controls (true). */
     void setExpanded(bool shouldExpand);
@@ -98,6 +106,8 @@ public:
     std::function<void(int)> onTrackClicked;
     std::function<void(int)> onClipDoubleClicked;
     std::function<void(int, const juce::String&)> onAudioClipSelected;
+    std::function<void(int, const juce::String&)> onMidiClipSelected;
+    std::function<void(int, double, double)> onMidiClipOpenInPianoRoll;
     std::function<void(int, double)> onImportAudioAtBeatRequested;
     std::function<void(int)> onDeleteAudioTrackRequested;
     std::function<void(int, int)> onMonitorModeChangedFromStrip;
@@ -142,6 +152,14 @@ private:
         juce::Rectangle<float> rect;
     };
 
+    struct MidiClipHit
+    {
+        juce::String clipId;
+        Project::MidiClipData clip;
+        juce::Rectangle<float> rect;
+        bool inHeader = false;
+    };
+
     static constexpr int kAudioControlsStripHeight = 36;
 
     void setupAudioControlsStrip();
@@ -150,11 +168,18 @@ private:
     void paintAudioClips(juce::Graphics& g);
     juce::Rectangle<float> getAudioClipArea() const;
     juce::Rectangle<float> getClipRectForData(const mmg::AudioClipData& clip) const;
+    juce::Rectangle<float> getMidiClipRectForData(const Project::MidiClipData& clip, double deltaBeats = 0.0) const;
     std::vector<mmg::AudioClipData> collectAudioClipsFromProject() const;
     AudioClipHit hitTestAudioClip(juce::Point<float> pos) const;
+    MidiClipHit hitTestMidiClip(juce::Point<float> pos) const;
     double snapBeats(double rawBeats) const;
     double getMaxSourceDurationForClip(const mmg::AudioClipData& clip) const;
     void showAudioClipContextMenu(const mmg::AudioClipData& clip, const juce::MouseEvent& event);
+    void showMidiClipContextMenu(const Project::MidiClipData& clip, const juce::MouseEvent& event);
+    void showRenameMidiClipDialog(const Project::MidiClipData& clip);
+    bool duplicateSelectedMidiClip();
+    bool splitSelectedMidiClipAtPlayhead();
+    bool deleteSelectedMidiClip();
     void showCustomClipGainDialog(const mmg::AudioClipData& clip);
     void showEmptyAudioLaneContextMenu(double clickedBeat, const juce::MouseEvent& event);
 
@@ -195,6 +220,15 @@ private:
     double dragStartMouseX = 0.0;
     double dragMaxSourceDurationSec = 0.0;
     bool dragModifiedClip = false;
+
+    // Interactive MIDI Clip Region editing state (Slice 19B)
+    juce::String selectedMidiClipId;
+    bool isDraggingMidiClip = false;
+    bool midiDragExceededDeadzone = false;
+    juce::String draggingMidiClipId;
+    Project::MidiClipData midiDragStartClip;
+    double midiDragStartMouseX = 0.0;
+    double midiDragPreviewDeltaBeats = 0.0;
     
     float hZoom = 1.0f;
     double scrollPosX = 0.0;
@@ -230,6 +264,11 @@ public:
         virtual ~Listener() = default;
         virtual void arrangementTrackSelected(int trackIndex) { juce::ignoreUnused(trackIndex); }
         virtual void arrangementTrackPianoRollRequested(int trackIndex) = 0;
+        virtual void arrangementMidiClipPianoRollRequested(int trackIndex, double startBeats, double endBeats)
+        {
+            juce::ignoreUnused(startBeats, endBeats);
+            arrangementTrackPianoRollRequested(trackIndex);
+        }
         virtual void arrangementRegenerateRequested(int startBar, int endBar, const juce::StringArray& tracks) {}
         virtual void arrangementTrackInstrumentSelected(int trackIndex, const juce::String& instrumentId) {}
         virtual void arrangementTrackLoadSF2Requested(int trackIndex) {}
@@ -290,6 +329,20 @@ public:
     int getSelectedTrackIndex() const { return trackList.getSelectedTrackIndex(); }
     juce::String getSelectedAudioClipId() const { return selectedAudioClipId; }
     bool deleteSelectedAudioClip();
+    juce::String getSelectedMidiClipId() const { return selectedMidiClipId; }
+    int getSelectedMidiClipTrackIndex() const noexcept { return selectedMidiClipTrackIndex; }
+    bool duplicateSelectedMidiClip();
+    bool splitSelectedMidiClipAtPlayhead();
+    bool deleteSelectedMidiClip();
+
+    /** Slice 19B: Headless test helpers for MIDI Clip Regions (G19B-01..06). */
+    bool selectMidiClipForTest(int trackIndex, const juce::String& clipId);
+    juce::String triggerMidiClipDuplicateForTest();
+    juce::String triggerMidiClipSplitAtBeatForTest(int trackIndex, const juce::String& clipId, double splitBeat);
+    bool triggerMidiClipDoubleClickForTest(int trackIndex, const juce::String& clipId);
+    bool simulateMidiClipHeaderDragForTest(int trackIndex, const juce::String& clipId, double deltaPixels, bool altBypass = false);
+    TrackLaneContent* getTrackLaneForTest(int trackIndex) { return (trackIndex >= 0 && trackIndex < trackLanes.size()) ? trackLanes[trackIndex] : nullptr; }
+    void setSnapDivisionPerBarForTest(int divPerBar);
     void importAudioFileToTrack(int trackIndex, double targetBeat = -1.0);
     bool importAudioFileDirect(int trackIndex, const juce::File& audioFile, double targetBeat = -1.0);
     
@@ -500,6 +553,8 @@ private:
     juce::Viewport lanesViewport;
     LanesCanvasComponent lanesContent;
     juce::String selectedAudioClipId;
+    int selectedMidiClipTrackIndex = -1;
+    juce::String selectedMidiClipId;
     std::unique_ptr<juce::FileChooser> importAudioChooser;
 
     // External audio file drag-and-drop highlight state
