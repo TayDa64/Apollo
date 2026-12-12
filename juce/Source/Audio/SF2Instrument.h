@@ -131,8 +131,12 @@ public:
     void chokeNote(int channel, int midiNoteNumber);
     void chokeNote(int midiNoteNumber);
     
-    /** Stop all notes. */
+    /** Stop all notes and reset channel controllers (fires CC121 and flushes MIDI FIFO). */
     void allNotesOff();
+
+    /** Stop all sounding voices without firing CC121 Reset All Controllers or clearing midiEventFifo.
+        Preserves active CC7/10/11/64/74, mod wheel, portamento, RPN, and pitch wheel state. */
+    void silenceActiveVoicesPreservingControllers();
 
     //==========================================================================
     // Expressive MIDI Controls (Audio-Thread Safe: Zero Locks, Zero Allocations)
@@ -158,6 +162,10 @@ public:
     bool isPortamentoEnabled() const noexcept { return portamentoEnabledAtomic.load(std::memory_order_relaxed); }
     int getPortamentoTime() const noexcept { return portamentoTimeAtomic.load(std::memory_order_relaxed); }
     int getBrightness() const noexcept { return brightnessAtomic.load(std::memory_order_relaxed); }
+    /** Normalized channel pan [0.0 = hard left, 0.5 = center, 1.0 = hard right]. */
+    float getChannelPan() const noexcept { return channelPanAtomic.load(std::memory_order_relaxed); }
+    /** Effective linear channel volume [0.0..1.0] computed via SF2/FluidSynth quadratic CC7*CC11 curve. */
+    float getChannelVolume() const noexcept { return channelVolumeAtomic.load(std::memory_order_relaxed); }
     float getCurrentPortamentoOffsetSemitones() const noexcept { return portamentoOffsetAtomic.load(std::memory_order_relaxed); }
     int getHeldNoteCount() const noexcept { return heldNoteCountAtomic.load(std::memory_order_relaxed); }
     int getActiveVoiceCount() const noexcept { return activeVoiceCountAtomic.load(std::memory_order_relaxed); }
@@ -207,6 +215,7 @@ private:
     };
 
     static constexpr int kDefaultChannel = 0;
+    static constexpr int kMaxPreallocatedVoices = 64;
     static constexpr int kMidiEventFifoCapacity = 2048;
     static constexpr size_t kDefaultPreallocatedFrames = 4096;
 
@@ -217,6 +226,11 @@ private:
     void drainMidiEventsLocked() noexcept;
     void applyMidiEventLocked(const MidiEvent& ev, int& noteOnsInBlock) noexcept;
     void clearPortamentoTuningLocked() noexcept;
+    void applyQuadraticVolumeLocked() noexcept;
+    void applyChannelPanLocked() noexcept;
+    void updateBrightnessFilterCoefficientsLocked() noexcept;
+    void resetBrightnessFilterStateLocked() noexcept;
+    void applyBrightnessFilterLocked(int numFrames) noexcept;
 
     tsf* soundFont = nullptr;
     std::atomic<bool> loadedAtomic { false };
@@ -231,8 +245,8 @@ private:
     std::atomic<int> activePreset { 0 };
     std::atomic<bool> activePresetDirty { false };
     float gain = 1.0f;
-    float globalVolumeDb = -2.6f; // ~0.74 linear headroom calibrated to match ApolloAnalogSynth
-    std::atomic<float> globalVolumeDbAtomic { -2.6f };
+    float globalVolumeDb = -0.5f; // Calibrated to match FluidSynth Master WAV headroom safely below -1.0 dBFS limiter
+    std::atomic<float> globalVolumeDbAtomic { -0.5f };
 
     // Pre-allocated render buffer for interleaved stereo audio
     std::vector<float> renderBuffer;
@@ -251,6 +265,11 @@ private:
     std::atomic<bool> portamentoEnabledAtomic { false };
     std::atomic<int> portamentoTimeAtomic { 0 };
     std::atomic<int> brightnessAtomic { 64 };
+    std::atomic<uint16_t> volume14Atomic { 16383 };
+    std::atomic<uint16_t> expression14Atomic { 16383 };
+    std::atomic<uint16_t> pan14Atomic { 8192 };
+    std::atomic<float> channelVolumeAtomic { 1.0f };
+    std::atomic<float> channelPanAtomic { 0.5f };
     std::atomic<int> rpnMsbAtomic { 127 };
     std::atomic<int> rpnLsbAtomic { 127 };
     std::atomic<int> rpnDataMsbAtomic { 2 };
@@ -266,6 +285,9 @@ private:
     bool activePortamentoEnabled = false;
     int activePortamentoTime = 0;
     int activeBrightness = 64;
+    uint16_t audioVolume14 = 16383;
+    uint16_t audioExpression14 = 16383;
+    uint16_t audioPan14 = 8192;
     int lastMidiNote = -1;
     float portamentoOffsetSemitones = 0.0f;
     double vibratoPhase = 0.0;
@@ -275,6 +297,19 @@ private:
     int audioRpnLsb = 127;
     int audioRpnDataMsb = 2;
     int audioRpnDataLsb = 0;
+
+    // Lock-free, zero-allocation CC74 Brightness stereo biquad filter (bypassed bit-exact at CC74 == 64)
+    int brightnessFilterLastCc = 64;
+    double brightnessFilterLastSr = 0.0;
+    float bfB0 = 1.0f;
+    float bfB1 = 0.0f;
+    float bfB2 = 0.0f;
+    float bfA1 = 0.0f;
+    float bfA2 = 0.0f;
+    float bfZ1L = 0.0f;
+    float bfZ2L = 0.0f;
+    float bfZ1R = 0.0f;
+    float bfZ2R = 0.0f;
     
     juce::CriticalSection lock;
     

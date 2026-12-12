@@ -1,0 +1,1034 @@
+"""Slice 21C — Stale Stem Server Auto-Recycle, Conditioning Header Forwarding & Orchestral Brass Gates (G21C-1..3).
+
+Verifies:
+- **G21C-1**: Stale Apollo-managed lockfile-backed loopback server (missing ``role_adherence_version``
+  or mismatched ``script_sha256``) auto-recycles cleanly when ``active_requests == 0`` (both via
+  ``/v1/internal/shutdown`` and via real PID termination fallback when pre-21C lockfile lacks
+  ``control_token``), updates lockfile with real ``/health["pid"]``, ``launcher_pid``,
+  ``script_sha256``, and ``control_token``, defers recycle while ``active_requests > 0``, and
+  preserves zero-spawn reuse for external (non-lockfile) servers (``G16-STEM-4``) while still
+  reporting ``server_stale == True``. Also verifies ``jsonrpc_server._handle_stems_generate``
+  triggers ``ensure_started()`` on loopback when ``server_stale`` is True.
+- **G21C-2**: End-to-end ``jsonrpc_server._handle_stems_generate`` with
+  ``conditioning_mode="drums_bass_only"`` forwards ``X-Apollo-Conditioning-Mode: drums_bass_only``
+  while keeping the outbound JSON body strictly compliant with frozen ``NeuralStemRequestV1``
+  (zero extra JSON keys), activating ``DRUMS_BASS_ONLY_STRENGTH_BANDS``, ``guidance_interval=1.0``,
+  compensated ``infer_step`` (actual executed steps ``>= 26``, not ``20``), and ``htdemucs_6s``
+  for ``brass``.
+- **G21C-3**: Orchestral ``build_stem_caption("brass", ..., genre=...)`` front-loads warm
+  orchestral French horns, trumpets, and trombones, omits ``"bright metallic"`` and
+  ``"punchy soulful"``, keeps non-orchestral genres (``g_funk``) 100% intact (``G17-ROLE-2``),
+  and ``ROLE_NEGATIVE_PROMPTS["brass"]`` / ``build_ace_step_negative_prompt("brass")`` includes
+  ``bell``, ``tubular bells``, ``chimes``, ``gong``, and ``timpani``; plus ``/health`` exposes
+  16-hex ``script_sha256``, ``role_adherence_version == "17C"``, and ``pid``, with zero heavy
+  top-level imports.
+"""
+
+from __future__ import annotations
+
+import ast
+import http.server
+import importlib.machinery
+import importlib.util
+import io
+import json
+import math
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import types
+import wave
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import pytest
+
+from apollo_colab_kit.schemas.neural_stem import NeuralStemRequestV1
+from multimodal_gen.server.config import ServerConfig
+from multimodal_gen.server.jsonrpc_server import MusicGenJSONRPCServer
+from multimodal_gen.synthesizers.neural_stem import DEFAULT_RETURN_STEM_CEILING_LINEAR
+from multimodal_gen.synthesizers.stem_server_manager import (
+    LocalStemServerManager,
+    compute_script_sha256,
+)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+COLAB_SCRIPT_PATH = REPO_ROOT / "notebooks" / "apollo_slice12_ace_step_colab.py"
+MANAGER_MODULE_PATH = REPO_ROOT / "multimodal_gen" / "synthesizers" / "stem_server_manager.py"
+
+
+def _load_colab_module(name: str = "apollo_slice12_ace_step_colab_s21c") -> Any:
+    spec = importlib.util.spec_from_file_location(name, COLAB_SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _free_ephemeral_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _make_sine_wav_bytes(
+    *,
+    duration_sec: float = 0.25,
+    sample_rate: int = 44100,
+    nchannels: int = 2,
+    freq_hz: float = 440.0,
+    amplitude: float = 0.35,
+) -> bytes:
+    nframes = max(1, int(round(duration_sec * sample_rate)))
+    samples: List[int] = []
+    for i in range(nframes):
+        val = int(round(amplitude * 32767.0 * math.sin(2.0 * math.pi * freq_hz * i / sample_rate)))
+        val = max(-32767, min(32767, val))
+        for _ in range(nchannels):
+            samples.append(val)
+    pcm = struct.pack(f"<{len(samples)}h", *samples)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(nchannels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+def _write_mock_versioned_server_script(
+    script_path: Path,
+    *,
+    include_role_version: bool,
+    include_script_sha: bool,
+    force_sha: Optional[str] = None,
+    active_requests: int = 0,
+    reject_shutdown: bool = False,
+) -> None:
+    """Write a pure-stdlib mock ACE-Step server script with configurable staleness telemetry."""
+    script_path.write_text(
+        f'''
+import argparse
+import hashlib
+import http.server
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+INCLUDE_ROLE_VERSION = {include_role_version!r}
+INCLUDE_SCRIPT_SHA = {include_script_sha!r}
+FORCE_SHA = {force_sha!r}
+INITIAL_ACTIVE_REQUESTS = {int(active_requests)!r}
+REJECT_SHUTDOWN = {reject_shutdown!r}
+
+SCRIPT_SHA256 = (
+    FORCE_SHA
+    if FORCE_SHA is not None
+    else hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
+)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8790)
+    p.add_argument("--control-token", default="")
+    args, _ = p.parse_known_args()
+
+    state = {{
+        "warm": False,
+        "state": "idle_cold",
+        "active_requests": INITIAL_ACTIVE_REQUESTS,
+        "started_at": time.time(),
+    }}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def _send(self, code, obj):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _health(self):
+            payload = {{
+                "schema_version": "neural_stem_v1",
+                "status": "ok",
+                "available": True,
+                "model_id": "ace-step-v1",
+                "license_id": "Apache-2.0",
+                "device": "cuda:0 (Mock GPU)",
+                "state": state["state"],
+                "warm": state["warm"],
+                "progress": 1.0 if state["warm"] else 0.0,
+                "active_requests": state["active_requests"],
+                "uptime_seconds": round(time.time() - state["started_at"], 1),
+                "pid": os.getpid(),
+            }}
+            if INCLUDE_ROLE_VERSION:
+                payload["role_adherence_version"] = "17C"
+            if INCLUDE_SCRIPT_SHA:
+                payload["script_sha256"] = SCRIPT_SHA256
+            return payload
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send(200, self._health())
+                return
+            self._send(404, {{"error": "not found"}})
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(n) if n > 0 else b"{{}}"
+            body = json.loads(raw.decode("utf-8") or "{{}}")
+            tok = self.headers.get("X-Apollo-Control-Token", "")
+            if self.path == "/v1/internal/set_active":
+                state["active_requests"] = int(body.get("active_requests", 0))
+                self._send(200, {{"ok": True, "active_requests": state["active_requests"]}})
+                return
+            if self.path.startswith("/v1/internal/") and args.control_token and tok != args.control_token:
+                self._send(403, {{"error": "bad token"}})
+                return
+            if self.path == "/v1/internal/warmup":
+                state["warm"] = True
+                state["state"] = "ready"
+                self._send(200, {{"ok": True, **self._health()}})
+                return
+            if self.path == "/v1/internal/shutdown":
+                if REJECT_SHUTDOWN:
+                    self._send(403, {{"error": "token mismatch"}})
+                    return
+                self._send(200, {{"ok": True, "shutting_down": True}})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            self._send(404, {{"error": "not found"}})
+
+    srv = http.server.ThreadingHTTPServer((args.host, args.port), Handler)
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()
+'''.lstrip(),
+        encoding="utf-8",
+    )
+
+
+def _wait_health(port: int, timeout: float = 8.0) -> Dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        h = LocalStemServerManager._probe_health("127.0.0.1", port, timeout=0.5)
+        if h is not None:
+            return h
+        time.sleep(0.1)
+    raise AssertionError(f"Mock server on port {port} did not become healthy within {timeout}s")
+
+
+# ---------------------------------------------------------------------------
+# Gate G21C-1: Stale Apollo-Managed Auto-Recycle vs External Zero-Spawn Reuse
+# ---------------------------------------------------------------------------
+
+
+def test_g21c_1_stale_apollo_managed_recycles_and_external_reuses(tmp_path: Path) -> None:
+    ckpt_dir = tmp_path / "ace-step-v1"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ckpt_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    # 1. Stale Apollo-managed lockfile server (missing role_adherence_version, active_requests=0)
+    #    auto-recycles cleanly into updated script and updates lockfile fields.
+    port1 = _free_ephemeral_port()
+    stale_script = tmp_path / "stale_v16_server.py"
+    fresh_script = tmp_path / "fresh_v21c_server.py"
+    _write_mock_versioned_server_script(
+        stale_script,
+        include_role_version=False,
+        include_script_sha=False,
+        active_requests=0,
+        reject_shutdown=False,
+    )
+    _write_mock_versioned_server_script(
+        fresh_script,
+        include_role_version=True,
+        include_script_sha=True,
+        active_requests=0,
+        reject_shutdown=False,
+    )
+    expected_fresh_sha = compute_script_sha256(fresh_script)
+    assert len(expected_fresh_sha) == 16
+
+    runtime_dir1 = tmp_path / "_runtime1"
+    runtime_dir1.mkdir(parents=True, exist_ok=True)
+    cfg1 = tmp_path / "stem_provider_1.json"
+    cfg1.write_text(
+        json.dumps({"backend": "local_gpu_http", "endpoint_url": f"http://127.0.0.1:{port1}"}),
+        encoding="utf-8",
+    )
+
+    old_ctrl_token = "old-session-ctrl-token-123"
+    stale_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            str(stale_script),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port1),
+            "--control-token",
+            old_ctrl_token,
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    spawn_calls1: List[List[str]] = []
+    real_popen = subprocess.Popen
+
+    def _counting_popen1(cmd: List[str], _log_path: Path) -> Any:
+        spawn_calls1.append(list(cmd))
+        return real_popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+
+    mgr1 = LocalStemServerManager(
+        config_path=cfg1,
+        runtime_dir=runtime_dir1,
+        prefs_path=tmp_path / "prefs1.json",
+        venv_python=sys.executable,
+        checkpoint_dir=ckpt_dir,
+        server_script=fresh_script,
+        popen_factory=_counting_popen1,
+    )
+    try:
+        old_health = _wait_health(port1)
+        old_pid = int(old_health["pid"])
+        assert old_pid > 0
+
+        # Simulate lockfile left by previous Apollo session (on Windows venv, launcher_pid != worker pid!)
+        lock1 = runtime_dir1 / f"stem_server_{port1}.lock"
+        lock1.write_text(
+            json.dumps(
+                {
+                    "pid": old_pid,
+                    "launcher_pid": stale_proc.pid,
+                    "port": port1,
+                    "managed_by_pid": os.getpid(),
+                    "started_at": time.time() - 3600.0,
+                    "log_path": str(runtime_dir1 / "stem_server.log"),
+                    "script_sha256": "",
+                    "control_token": old_ctrl_token,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        st_before = mgr1.get_status()
+        assert st_before["available"] is True
+        assert st_before["managed_by_apollo"] is True
+        assert st_before["server_stale"] is True
+        assert st_before["role_adherence_version"] == ""
+        assert st_before["script_sha256"] == ""
+
+        # ensure_started() must recycle stale server and respawn updated script
+        st_after = mgr1.ensure_started(preload=True, wait_for_http_seconds=10.0)
+        assert st_after["ok"] is True
+        assert st_after["available"] is True
+        assert st_after["managed_by_apollo"] is True
+        assert st_after["server_stale"] is False
+        assert st_after["role_adherence_version"] == "17C"
+        assert st_after["script_sha256"] == expected_fresh_sha
+        assert int(st_after["pid"]) != old_pid
+        assert len(spawn_calls1) == 1
+        assert stale_proc.wait(timeout=5.0) is not None
+
+        # Verify updated lockfile persists real /health["pid"], launcher_pid, script_sha256, control_token
+        lock_data = json.loads(lock1.read_text(encoding="utf-8"))
+        assert int(lock_data["pid"]) == int(st_after["pid"])
+        assert int(lock_data["launcher_pid"]) > 0
+        assert lock_data["script_sha256"] == expected_fresh_sha
+        assert isinstance(lock_data["control_token"], str) and len(lock_data["control_token"]) >= 16
+
+        # Subsequent ensure_started() is idempotent (0 additional spawns)
+        st_again = mgr1.ensure_started(preload=True, wait_for_http_seconds=5.0)
+        assert st_again["server_stale"] is False
+        assert len(spawn_calls1) == 1
+    finally:
+        mgr1.shutdown_if_managed()
+        if stale_proc.poll() is None:
+            stale_proc.kill()
+
+    # 2. Pre-21C stale lockfile WITHOUT control_token (403 on shutdown) + active_requests guard:
+    #    defers recycle while active_requests > 0, then terminates real PID & respawns when idle!
+    port2 = _free_ephemeral_port()
+    stale_busy_script = tmp_path / "stale_busy_server.py"
+    _write_mock_versioned_server_script(
+        stale_busy_script,
+        include_role_version=True,
+        include_script_sha=True,
+        force_sha="00000000deadbeef",
+        active_requests=1,
+        reject_shutdown=True,
+    )
+    runtime_dir2 = tmp_path / "_runtime2"
+    runtime_dir2.mkdir(parents=True, exist_ok=True)
+    cfg2 = tmp_path / "stem_provider_2.json"
+    cfg2.write_text(
+        json.dumps({"backend": "local_gpu_http", "endpoint_url": f"http://127.0.0.1:{port2}"}),
+        encoding="utf-8",
+    )
+    busy_proc = subprocess.Popen(
+        [sys.executable, "-u", str(stale_busy_script), "--host", "127.0.0.1", "--port", str(port2)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    spawn_calls2: List[List[str]] = []
+
+    def _counting_popen2(cmd: List[str], _log_path: Path) -> Any:
+        spawn_calls2.append(list(cmd))
+        return real_popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+
+    mgr2 = LocalStemServerManager(
+        config_path=cfg2,
+        runtime_dir=runtime_dir2,
+        prefs_path=tmp_path / "prefs2.json",
+        venv_python=sys.executable,
+        checkpoint_dir=ckpt_dir,
+        server_script=fresh_script,
+        popen_factory=_counting_popen2,
+    )
+    try:
+        busy_health = _wait_health(port2)
+        busy_pid = int(busy_health["pid"])
+        lock2 = runtime_dir2 / f"stem_server_{port2}.lock"
+        # Pre-21C Windows lockfile shape (recorded venv launcher stub PID, no control_token, no script_sha256)
+        lock2.write_text(
+            json.dumps(
+                {
+                    "pid": busy_proc.pid,
+                    "port": port2,
+                    "managed_by_pid": os.getpid(),
+                    "started_at": time.time() - 7200.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # While active_requests == 1, MUST NOT recycle
+        st_busy = mgr2.ensure_started(preload=False, wait_for_http_seconds=5.0)
+        assert st_busy["server_stale"] is True
+        assert int(st_busy["pid"]) == busy_pid
+        assert len(spawn_calls2) == 0
+
+        # Clear active_requests -> now recycles via PID termination fallback (since shutdown returns 403)
+        ok_set, _, _ = mgr2._post_control("127.0.0.1", port2, "/v1/internal/set_active", {"active_requests": 0})
+        assert ok_set is True
+
+        st_recycled = mgr2.ensure_started(preload=True, wait_for_http_seconds=10.0)
+        assert st_recycled["ok"] is True
+        assert st_recycled["server_stale"] is False
+        assert st_recycled["script_sha256"] == expected_fresh_sha
+        assert int(st_recycled["pid"]) != busy_pid
+        assert len(spawn_calls2) == 1
+        assert busy_proc.wait(timeout=5.0) is not None
+    finally:
+        mgr2.shutdown_if_managed()
+        if busy_proc.poll() is None:
+            busy_proc.kill()
+
+    # 3. External (non-lockfile) server -> zero-spawn reuse (G16-STEM-4) while reporting server_stale=True!
+    ext_port = _free_ephemeral_port()
+
+    class _ExternalStaleHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *a: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                payload = json.dumps(
+                    {
+                        "schema_version": "neural_stem_v1",
+                        "status": "ok",
+                        "available": True,
+                        "model_id": "ace-step-v1",
+                        "license_id": "Apache-2.0",
+                        "device": "cuda:0 (External)",
+                        "state": "ready",
+                        "warm": True,
+                        "active_requests": 0,
+                        "pid": os.getpid(),
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+    ext_srv = http.server.ThreadingHTTPServer(("127.0.0.1", ext_port), _ExternalStaleHandler)
+    ext_thread = threading.Thread(target=ext_srv.serve_forever, daemon=True)
+    ext_thread.start()
+    try:
+        ext_spawns: List[List[str]] = []
+        cfg_ext = tmp_path / "stem_ext.json"
+        cfg_ext.write_text(
+            json.dumps({"backend": "local_gpu_http", "endpoint_url": f"http://127.0.0.1:{ext_port}"}),
+            encoding="utf-8",
+        )
+        mgr_ext = LocalStemServerManager(
+            config_path=cfg_ext,
+            runtime_dir=tmp_path / "_runtime_ext",
+            prefs_path=tmp_path / "prefs_ext.json",
+            venv_python=sys.executable,
+            checkpoint_dir=ckpt_dir,
+            server_script=fresh_script,
+            popen_factory=lambda cmd, lp: ext_spawns.append(list(cmd)),
+        )
+        st_ext = mgr_ext.get_status()
+        assert st_ext["available"] is True
+        assert st_ext["managed_by_apollo"] is False
+        assert st_ext["server_stale"] is True
+
+        res_ext = mgr_ext.ensure_started(preload=False)
+        assert res_ext["ok"] is True
+        assert res_ext["available"] is True
+        assert res_ext["managed_by_apollo"] is False
+        assert res_ext["server_stale"] is True
+        assert len(ext_spawns) == 0
+    finally:
+        ext_srv.shutdown()
+        ext_srv.server_close()
+
+    # 4. jsonrpc_server._handle_stems_generate triggers ensure_started() when server_stale is True
+    #    even when available is True!
+    ensure_started_calls: List[Dict[str, Any]] = []
+
+    class _FakeStaleManager:
+        def get_status(self, *, config: Optional[Any] = None) -> Dict[str, Any]:
+            return {
+                "ok": True,
+                "available": True,
+                "is_loopback": True,
+                "local_install_detected": True,
+                "server_stale": True,
+            }
+
+        def ensure_started(self, **kwargs: Any) -> Dict[str, Any]:
+            ensure_started_calls.append(dict(kwargs))
+            return {"ok": True, "available": True, "server_stale": False}
+
+        def shutdown_if_managed(self) -> None:
+            pass
+
+    cfg_rpc = tmp_path / "stem_rpc_stale.json"
+    cfg_rpc.write_text(
+        json.dumps({"backend": "local_gpu_http", "endpoint_url": "http://127.0.0.1:1"}),
+        encoding="utf-8",
+    )
+    rpc_srv = MusicGenJSONRPCServer(
+        config=ServerConfig(default_output_dir=str(tmp_path / "rpc_stems")),
+        stem_config_path=cfg_rpc,
+        stem_server_manager=_FakeStaleManager(),  # type: ignore[arg-type]
+    )
+    try:
+        rpc_srv.dispatch(
+            "stems/generate",
+            {
+                "role": "brass",
+                "prompt": "warm orchestral horns",
+                "bpm": 88.0,
+                "start_bar": 1,
+                "duration_bars": 2,
+                "output_dir": str(tmp_path / "rpc_stems"),
+            },
+            req_id=21,
+        )
+        assert len(ensure_started_calls) == 1
+        assert ensure_started_calls[0]["preload"] is True
+    finally:
+        rpc_srv.stop()
+
+
+# ---------------------------------------------------------------------------
+# Gate G21C-2: End-to-End X-Apollo-Conditioning-Mode Header Forwarding
+# ---------------------------------------------------------------------------
+
+
+class _FakeTorchTensor:
+    """Minimal 2D tensor stub for testing htdemucs_6s isolation in pure-stdlib .venv."""
+
+    def __init__(self, rows: List[List[float]]) -> None:
+        self._rows = [[float(x) for x in r] for r in rows]
+
+    @property
+    def shape(self) -> Tuple[int, int]:
+        if not self._rows:
+            return (0, 0)
+        return (len(self._rows), len(self._rows[0]))
+
+    @property
+    def T(self) -> "_FakeTorchTensor":
+        nr, nc = self.shape
+        return _FakeTorchTensor([[self._rows[r][c] for r in range(nr)] for c in range(nc)])
+
+    def detach(self) -> "_FakeTorchTensor":
+        return self
+
+    def cpu(self) -> "_FakeTorchTensor":
+        return self
+
+    def contiguous(self) -> "_FakeTorchTensor":
+        return self
+
+    def repeat(self, mult_r: int, mult_c: int) -> "_FakeTorchTensor":
+        return _FakeTorchTensor([row * int(mult_c) for _ in range(int(mult_r)) for row in self._rows])
+
+    def mean(self, dim: Optional[int] = None, keepdim: bool = False) -> "_FakeTorchTensor":
+        if dim == 0:
+            nr, nc = self.shape
+            avg = [sum(self._rows[r][c] for r in range(nr)) / float(max(1, nr)) for c in range(nc)]
+            return _FakeTorchTensor([avg])
+        flat = [v for row in self._rows for v in row]
+        return _FakeTorchTensor([[sum(flat) / float(max(1, len(flat)))]])
+
+    def reshape(self, *dims: int) -> Any:
+        flat = [v for row in self._rows for v in row]
+        if len(dims) == 1 and dims[0] == -1:
+            return _FakeFlatTensor(flat)
+        if len(dims) == 2:
+            r, c = dims[0], dims[1]
+            return _FakeTorchTensor([flat[i * c : (i + 1) * c] for i in range(r)])
+        raise ValueError(f"Unsupported reshape dims: {dims}")
+
+    def item(self) -> float:
+        return float(self._rows[0][0])
+
+    def __mul__(self, other: Any) -> "_FakeTorchTensor":
+        if isinstance(other, _FakeTorchTensor):
+            return _FakeTorchTensor(
+                [[a * b for a, b in zip(r1, r2)] for r1, r2 in zip(self._rows, other._rows)]
+            )
+        scale = float(other)
+        return _FakeTorchTensor([[a * scale for a in row] for row in self._rows])
+
+    def __sub__(self, other: "_FakeTorchTensor") -> "_FakeTorchTensor":
+        return _FakeTorchTensor(
+            [[a - b for a, b in zip(r1, r2)] for r1, r2 in zip(self._rows, other._rows)]
+        )
+
+
+class _FakeFlatTensor:
+    def __init__(self, vals: List[float]) -> None:
+        self._vals = vals
+
+    def tolist(self) -> List[float]:
+        return list(self._vals)
+
+
+def test_g21c_2_end_to_end_conditioning_mode_header_and_htdemucs_6s(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert DEFAULT_RETURN_STEM_CEILING_LINEAR == pytest.approx(0.841)
+
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g21c2")
+
+    # Install lightweight torch + demucs.api stub to verify htdemucs_6s runs for brass
+    demucs_calls: List[Dict[str, Any]] = []
+    torch_mod = types.ModuleType("torch")
+    torch_mod.__spec__ = importlib.machinery.ModuleSpec("torch", loader=None)
+    torch_mod.float32 = "float32"  # type: ignore[attr-defined]
+    torch_mod.tensor = lambda data, dtype=None: _FakeTorchTensor([list(data)])  # type: ignore[attr-defined]
+    torch_mod.mean = lambda t: t.mean()  # type: ignore[attr-defined]
+    torch_mod.sqrt = lambda t: _FakeTorchTensor([[math.sqrt(max(0.0, t.item()))]])  # type: ignore[attr-defined]
+
+    class _StubSeparator:
+        def __init__(self, model: str = "htdemucs_6s") -> None:
+            self.model = model
+            self.samplerate = 44100
+
+        def separate_tensor(
+            self,
+            wav_tensor: _FakeTorchTensor,
+            sr: Optional[int] = None,
+        ) -> Tuple[_FakeTorchTensor, Dict[str, _FakeTorchTensor]]:
+            demucs_calls.append({"model": self.model, "sr": int(sr or 44100)})
+            return wav_tensor, {
+                "other": wav_tensor * 0.9,
+                "drums": wav_tensor * 0.05,
+                "bass": wav_tensor * 0.05,
+                "piano": wav_tensor * 0.05,
+                "vocals": wav_tensor * 0.01,
+                "guitar": wav_tensor * 0.01,
+            }
+
+    demucs_mod = types.ModuleType("demucs")
+    demucs_mod.__spec__ = importlib.machinery.ModuleSpec("demucs", loader=None)
+    demucs_api_mod = types.ModuleType("demucs.api")
+    demucs_api_mod.__spec__ = importlib.machinery.ModuleSpec("demucs.api", loader=None)
+    demucs_api_mod.Separator = _StubSeparator  # type: ignore[attr-defined]
+    demucs_mod.api = demucs_api_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+    monkeypatch.setitem(sys.modules, "demucs", demucs_mod)
+    monkeypatch.setitem(sys.modules, "demucs.api", demucs_api_mod)
+
+    # Stock ACE-Step v1 pipeline stub (HAS guidance_interval, NO negative_prompt)
+    pipeline_calls: List[Dict[str, Any]] = []
+
+    class _StockPipelineStub:
+        def __call__(
+            self,
+            *,
+            audio_duration: float,
+            prompt: str,
+            lyrics: str,
+            infer_step: int,
+            guidance_scale: float,
+            manual_seeds: List[int],
+            save_path: str,
+            task: str = "text2music",
+            audio2audio_enable: bool = False,
+            ref_audio_input: Optional[str] = None,
+            ref_audio_strength: float = 0.5,
+            guidance_interval: float = 0.5,
+            cfg_type: str = "apg",
+            use_erg_tag: bool = True,
+        ) -> List[str]:
+            pipeline_calls.append(
+                {
+                    "prompt": prompt,
+                    "infer_step": infer_step,
+                    "guidance_scale": guidance_scale,
+                    "audio2audio_enable": audio2audio_enable,
+                    "ref_audio_strength": ref_audio_strength,
+                    "guidance_interval": guidance_interval,
+                }
+            )
+            Path(save_path).write_bytes(
+                _make_sine_wav_bytes(duration_sec=audio_duration, sample_rate=44100, nchannels=2, amplitude=0.35)
+            )
+            return [save_path]
+
+    runtime = mod.AceStepRuntime(infer_steps=27, isolate_stem="auto", target_lufs="off")
+    runtime._pipeline = _StockPipelineStub()
+    monkeypatch.setattr(runtime, "_check_packages", lambda: None)
+
+    # Install lightweight FastAPI shim if fastapi is absent so we exercise create_app() route directly too!
+    if importlib.util.find_spec("fastapi") is None:
+        class _FakeApp:
+            def __init__(self, **kwargs: Any) -> None:
+                self.routes: Dict[Tuple[str, str], Callable[..., Any]] = {}
+
+            def get(self, path: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+                def _d(fn: Callable[..., Any]) -> Callable[..., Any]:
+                    self.routes[("GET", path)] = fn
+                    return fn
+                return _d
+
+            def post(self, path: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+                def _d(fn: Callable[..., Any]) -> Callable[..., Any]:
+                    self.routes[("POST", path)] = fn
+                    return fn
+                return _d
+
+        fa_mod = types.ModuleType("fastapi")
+        fa_mod.Body = lambda default=...: default  # type: ignore[attr-defined]
+        fa_mod.FastAPI = _FakeApp  # type: ignore[attr-defined]
+        fa_mod.Header = lambda default=None, alias=None: default  # type: ignore[attr-defined]
+        fa_mod.HTTPException = RuntimeError  # type: ignore[attr-defined]
+        fa_mod.Request = object  # type: ignore[attr-defined]
+        fa_mod.Response = object  # type: ignore[attr-defined]
+        resp_mod = types.ModuleType("fastapi.responses")
+        resp_mod.HTMLResponse = object  # type: ignore[attr-defined]
+        resp_mod.JSONResponse = object  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "fastapi", fa_mod)
+        monkeypatch.setitem(sys.modules, "fastapi.responses", resp_mod)
+
+    app = mod.create_app(runtime)
+    captured_http: List[Dict[str, Any]] = []
+
+    port = _free_ephemeral_port()
+
+    class _BridgeHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *a: Any) -> None:
+            pass
+
+        def _send(self, code: int, obj: Dict[str, Any]) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                self._send(200, runtime.health_dict())
+                return
+            self._send(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            body = json.loads(raw.decode("utf-8"))
+            hdr_mode = self.headers.get("X-Apollo-Conditioning-Mode")
+            captured_http.append(
+                {
+                    "path": self.path,
+                    "body": dict(body),
+                    "x_apollo_conditioning_mode": hdr_mode,
+                }
+            )
+            if hasattr(app, "routes"):
+                result = app.routes[("POST", self.path)](
+                    raw_body=body,
+                    authorization=self.headers.get("Authorization"),
+                    x_apollo_conditioning_mode=hdr_mode,
+                )
+            else:
+                from fastapi.testclient import TestClient  # type: ignore[import-not-found]
+
+                client = TestClient(app)
+                hdrs: Dict[str, str] = {}
+                if hdr_mode:
+                    hdrs["X-Apollo-Conditioning-Mode"] = hdr_mode
+                result = client.post(self.path, json=body, headers=hdrs).json()
+            self._send(200, result)
+
+    http_srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), _BridgeHandler)
+    http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+    http_thread.start()
+
+    # Prepare a real bar-aligned conditioning WAV file on disk
+    cond_wav_path = tmp_path / "rhythm_bed.wav"
+    cond_wav_path.write_bytes(
+        _make_sine_wav_bytes(duration_sec=0.5, sample_rate=44100, nchannels=2, amplitude=0.3)
+    )
+
+    cfg_path = tmp_path / "stem_provider.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "backend": "local_gpu_http",
+                "endpoint_url": f"http://127.0.0.1:{port}",
+                "model_id": "ace-step-v1",
+                "license_id": "Apache-2.0",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # No-op manager pointing at our in-process bridge server (non-stale)
+    class _ReadyManager:
+        def get_status(self, *, config: Optional[Any] = None) -> Dict[str, Any]:
+            return {
+                "ok": True,
+                "available": True,
+                "is_loopback": True,
+                "local_install_detected": False,
+                "server_stale": False,
+            }
+
+        def ensure_started(self, **kwargs: Any) -> Dict[str, Any]:
+            return {"ok": True, "available": True, "server_stale": False}
+
+        def shutdown_if_managed(self) -> None:
+            pass
+
+    rpc = MusicGenJSONRPCServer(
+        config=ServerConfig(default_output_dir=str(tmp_path / "stems")),
+        stem_config_path=cfg_path,
+        stem_server_manager=_ReadyManager(),  # type: ignore[arg-type]
+    )
+    try:
+        rpc_resp = rpc.dispatch(
+            "stems/generate",
+            {
+                "request_id": "g21c2-brass-e2e",
+                "role": "brass",
+                "prompt": "warm symphonic horn fanfare",
+                "genre": "cinematic",
+                "bpm": 120.0,
+                "key": "D",
+                "mode": "minor",
+                "start_bar": 1,
+                "duration_bars": 1,
+                "duration_seconds": 0.25,
+                "conditioning_audio_path": str(cond_wav_path),
+                "conditioning_prewindowed": True,
+                "conditioning_mix_level": 0.7,
+                "conditioning_mode": "drums_bass_only",
+                "guidance_scale": 7.5,
+                "output_dir": str(tmp_path / "stems"),
+            },
+            req_id=42,
+        )["result"]
+
+        assert rpc_resp["ok"] is True
+        assert rpc_resp["status"] == "ok"
+        assert Path(rpc_resp["audio_path"]).is_file()
+
+        # 1. Frozen neural_stem_v1 JSON body has NO extra conditioning_mode key & validates strictly!
+        assert len(captured_http) == 1
+        sent_body = captured_http[0]["body"]
+        assert "conditioning_mode" not in sent_body
+        validated = NeuralStemRequestV1.model_validate(sent_body)
+        assert validated.schema_version == "neural_stem_v1"
+        assert captured_http[0]["x_apollo_conditioning_mode"] == "drums_bass_only"
+
+        # 2. AceStepRuntime received drums_bass_only via X-Apollo-Conditioning-Mode header fallback!
+        assert len(pipeline_calls) == 1
+        pcall = pipeline_calls[0]
+        expected_db_strength = mod.map_conditioning_strength(
+            "brass", 0.7, conditioning_mode="drums_bass_only"
+        )
+        default_rb_strength = mod.map_conditioning_strength("brass", 0.7, conditioning_mode=None)
+        assert expected_db_strength == pytest.approx(0.34)
+        assert expected_db_strength < default_rb_strength
+        assert pcall["ref_audio_strength"] == pytest.approx(expected_db_strength)
+
+        # 3. guidance_interval=1.0 (CFG active from step 0..N) & compensated infer_step >= 26 actual steps
+        assert pcall["audio2audio_enable"] is True
+        assert pcall["guidance_interval"] == pytest.approx(1.0)
+        assert pcall["guidance_scale"] >= 13.5
+        actual_executed_steps = int((1.0 - pcall["ref_audio_strength"]) * pcall["infer_step"])
+        assert actual_executed_steps >= 26, f"Expected >= 26 actual steps, got {actual_executed_steps}"
+        assert runtime.last_generation_metadata["conditioning_mode"] == "drums_bass_only"
+        assert runtime.last_generation_metadata["guidance_interval"] == pytest.approx(1.0)
+        assert runtime.last_generation_metadata["demucs_bleed_stripped"] is True
+
+        # 4. Demucs bleed stripping used htdemucs_6s for brass!
+        assert len(demucs_calls) == 1
+        assert demucs_calls[0]["model"] == "htdemucs_6s"
+
+        # 5. Orchestral brass prompt reached the diffusion pipeline without "bright metallic"
+        assert "orchestral french horns" in pcall["prompt"].lower()
+        assert "bright metallic" not in pcall["prompt"].lower()
+    finally:
+        rpc.stop()
+        http_srv.shutdown()
+        http_srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Gate G21C-3: Orchestral Brass Caption, Anti-Bell Negative Prompt & /health Telemetry
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "genre",
+    ["cinematic", "classical", "orchestral", "film_score", "symphony"],
+)
+def test_g21c_3_orchestral_brass_caption_omits_metallic_and_front_loads_horns(genre: str) -> None:
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g21c3")
+
+    cap = mod.build_stem_caption(
+        "brass",
+        "soaring heroic theme",
+        genre=genre,
+        bpm=88.0,
+        key="D",
+        mode="minor",
+    )
+    low = cap.lower()
+
+    expected_prefix = (
+        "orchestral french horns, trumpets, and trombones playing rich legato brass fanfare "
+        "and warm symphonic horn chords"
+    )
+    assert low.startswith(expected_prefix)
+    assert "bright metallic" not in low
+    assert "punchy soulful" not in low
+    assert "stabs" not in low
+
+    # Concrete orchestral brass instruments appear before genre style, BPM, and key
+    genre_idx = low.index(f"{genre.lower()} style")
+    bpm_idx = low.index("88.0 bpm")
+    for token in ("french horns", "trumpets", "trombones"):
+        assert low.index(token) < genre_idx < bpm_idx
+    assert "key of d minor" in low
+
+
+def test_g21c_3_gfunk_non_regression_anti_bell_negatives_health_and_zero_heavy_imports() -> None:
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g21c3_extra")
+
+    # 1. Non-orchestral genre (g_funk) remains 100% intact for G17-ROLE-2
+    gfunk_cap = mod.build_stem_caption(
+        "brass",
+        "punchy west coast horn stabs",
+        genre="g_funk",
+        bpm=90.0,
+        key="G dorian",
+        mode="minor",
+    )
+    assert gfunk_cap.lower().startswith("solo brass horn section, trumpet, trombone, french horn")
+    assert "brass ensemble only" in gfunk_cap.lower()
+
+    # 2. Brass negative prompt explicitly excludes bell/timpani pitched percussion
+    brass_neg = mod.build_ace_step_negative_prompt("brass").lower()
+    assert brass_neg == mod.ROLE_NEGATIVE_PROMPTS["brass"].lower()
+    for excluded in ("bell", "tubular bells", "chimes", "gong", "timpani", "piano", "rhodes", "drums"):
+        assert excluded in brass_neg, f"Missing '{excluded}' in brass negative prompt: {brass_neg}"
+
+    # 3. /health exposes script_sha256 (16 hex chars), role_adherence_version == "17C", and pid
+    expected_sha = compute_script_sha256(COLAB_SCRIPT_PATH)
+    assert re.fullmatch(r"[0-9a-f]{16}", expected_sha) is not None
+    assert mod.SCRIPT_SHA256 == expected_sha
+    assert mod.compute_script_sha256(COLAB_SCRIPT_PATH) == expected_sha
+
+    rt = mod.AceStepRuntime(isolate_stem="off")
+    health = rt.health_dict()
+    assert health["script_sha256"] == expected_sha
+    assert health["role_adherence_version"] == "17C"
+    assert int(health["pid"]) == os.getpid()
+
+    # 4. Zero top-level heavy imports preserved in server script and pure-stdlib manager
+    forbidden_colab = {
+        "torch",
+        "torchaudio",
+        "numpy",
+        "scipy",
+        "librosa",
+        "soundfile",
+        "demucs",
+        "fastapi",
+        "uvicorn",
+        "acestep",
+    }
+    for node in ast.parse(COLAB_SCRIPT_PATH.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in forbidden_colab
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] not in forbidden_colab
+
+    forbidden_mgr = forbidden_colab | {"pydantic", "apollo_colab_kit", "multimodal_gen", "mido", "yaml"}
+    for node in ast.parse(MANAGER_MODULE_PATH.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in forbidden_mgr
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] not in forbidden_mgr

@@ -26,6 +26,34 @@ juce::CriticalSection& getTsfRefCountLock()
     static juce::CriticalSection sharedLock;
     return sharedLock;
 }
+
+inline uint16_t expand7BitTo14Bit(int val) noexcept
+{
+    const uint16_t clamped = static_cast<uint16_t>(juce::jlimit(0, 127, val));
+    return static_cast<uint16_t>((clamped << 7) | clamped);
+}
+
+inline uint16_t expandPanMsbTo14Bit(int val) noexcept
+{
+    const int clamped = juce::jlimit(0, 127, val);
+    if (clamped == 64)
+        return 8192u;
+    return expand7BitTo14Bit(clamped);
+}
+
+inline float computeQuadraticChannelVolume(uint16_t vol14, uint16_t expr14) noexcept
+{
+    const float v = static_cast<float>(vol14) / 16383.0f;
+    const float e = static_cast<float>(expr14) / 16383.0f;
+    return std::pow(v * e, 2.0f);
+}
+
+inline float computeNormalizedChannelPan(uint16_t pan14) noexcept
+{
+    if (pan14 == 8192u)
+        return 0.5f;
+    return juce::jlimit(0.0f, 1.0f, static_cast<float>(pan14) / 16383.0f);
+}
 } // namespace
 
 //==============================================================================
@@ -84,6 +112,150 @@ void SF2Instrument::clearPortamentoTuningLocked() noexcept
     }
 }
 
+void SF2Instrument::applyQuadraticVolumeLocked() noexcept
+{
+    const float vol = computeQuadraticChannelVolume(audioVolume14, audioExpression14);
+    channelVolumeAtomic.store(vol, std::memory_order_relaxed);
+    if (soundFont != nullptr && soundFont->channels != nullptr)
+        tsf_channel_set_volume(soundFont, kDefaultChannel, vol);
+}
+
+void SF2Instrument::applyChannelPanLocked() noexcept
+{
+    const float pan01 = computeNormalizedChannelPan(audioPan14);
+    channelPanAtomic.store(pan01, std::memory_order_relaxed);
+    if (soundFont != nullptr && soundFont->channels != nullptr)
+        tsf_channel_set_pan(soundFont, kDefaultChannel, pan01);
+}
+
+void SF2Instrument::resetBrightnessFilterStateLocked() noexcept
+{
+    bfZ1L = 0.0f;
+    bfZ2L = 0.0f;
+    bfZ1R = 0.0f;
+    bfZ2R = 0.0f;
+}
+
+void SF2Instrument::updateBrightnessFilterCoefficientsLocked() noexcept
+{
+    const int cc = juce::jlimit(0, 127, activeBrightness);
+    const double sr = currentSampleRate;
+
+    if (cc == 64 || sr <= 0.0)
+    {
+        bfB0 = 1.0f;
+        bfB1 = 0.0f;
+        bfB2 = 0.0f;
+        bfA1 = 0.0f;
+        bfA2 = 0.0f;
+        if (brightnessFilterLastCc != 64)
+            resetBrightnessFilterStateLocked();
+        brightnessFilterLastCc = 64;
+        brightnessFilterLastSr = sr;
+        return;
+    }
+
+    if (cc == brightnessFilterLastCc && std::abs(sr - brightnessFilterLastSr) <= 0.5)
+        return;
+
+    if (brightnessFilterLastCc == 64 || std::abs(sr - brightnessFilterLastSr) > 0.5)
+        resetBrightnessFilterStateLocked();
+
+    constexpr double kInvSqrt2 = 0.7071067811865475;
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a0 = 1.0, a1 = 0.0, a2 = 0.0;
+
+    if (cc < 64)
+    {
+        // Smooth warm 2nd-order Butterworth LPF: 550 Hz (CC74=0) -> 14 kHz (CC74=63)
+        const double t = static_cast<double>(cc) / 64.0;
+        const double fc = juce::jlimit(80.0, sr * 0.42, 550.0 * std::pow(14000.0 / 550.0, t));
+        const double w0 = (2.0 * juce::MathConstants<double>::pi * fc) / sr;
+        const double cosw0 = std::cos(w0);
+        const double sinw0 = std::sin(w0);
+        const double alpha = sinw0 / (2.0 * kInvSqrt2);
+
+        a0 = 1.0 + alpha;
+        b0 = (1.0 - cosw0) * 0.5;
+        b1 = 1.0 - cosw0;
+        b2 = (1.0 - cosw0) * 0.5;
+        a1 = -2.0 * cosw0;
+        a2 = 1.0 - alpha;
+    }
+    else
+    {
+        // Gentle air/presence RBJ High-Shelf up to +2.5 dB @ 3.2 kHz (CC74=65..127)
+        const double norm = static_cast<double>(cc - 64) / 63.0;
+        const double gainDb = 2.5 * norm;
+        const double fc = juce::jlimit(200.0, sr * 0.42, 3200.0);
+        const double A = std::pow(10.0, gainDb / 40.0);
+        const double w0 = (2.0 * juce::MathConstants<double>::pi * fc) / sr;
+        const double cosw0 = std::cos(w0);
+        const double sinw0 = std::sin(w0);
+        const double twoSqrtAAlpha = 2.0 * std::sqrt(A) * (sinw0 * kInvSqrt2);
+
+        a0 = (A + 1.0) - (A - 1.0) * cosw0 + twoSqrtAAlpha;
+        b0 = A * ((A + 1.0) + (A - 1.0) * cosw0 + twoSqrtAAlpha);
+        b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cosw0);
+        b2 = A * ((A + 1.0) + (A - 1.0) * cosw0 - twoSqrtAAlpha);
+        a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cosw0);
+        a2 = (A + 1.0) - (A - 1.0) * cosw0 - twoSqrtAAlpha;
+    }
+
+    const double invA0 = (std::abs(a0) > 1.0e-12) ? (1.0 / a0) : 1.0;
+    bfB0 = static_cast<float>(b0 * invA0);
+    bfB1 = static_cast<float>(b1 * invA0);
+    bfB2 = static_cast<float>(b2 * invA0);
+    bfA1 = static_cast<float>(a1 * invA0);
+    bfA2 = static_cast<float>(a2 * invA0);
+    brightnessFilterLastCc = cc;
+    brightnessFilterLastSr = sr;
+}
+
+void SF2Instrument::applyBrightnessFilterLocked(int numFrames) noexcept
+{
+    if (activeBrightness == 64 || numFrames <= 0)
+    {
+        if (brightnessFilterLastCc != 64)
+            updateBrightnessFilterCoefficientsLocked();
+        return;
+    }
+
+    updateBrightnessFilterCoefficientsLocked();
+
+    const float b0 = bfB0;
+    const float b1 = bfB1;
+    const float b2 = bfB2;
+    const float a1 = bfA1;
+    const float a2 = bfA2;
+    float z1L = bfZ1L;
+    float z2L = bfZ2L;
+    float z1R = bfZ1R;
+    float z2R = bfZ2R;
+
+    float* data = renderBuffer.data();
+    for (int i = 0; i < numFrames; ++i)
+    {
+        const size_t idx = static_cast<size_t>(i) * 2;
+
+        const float inL = data[idx];
+        const float outL = b0 * inL + z1L;
+        z1L = b1 * inL - a1 * outL + z2L;
+        z2L = b2 * inL - a2 * outL;
+        data[idx] = outL;
+
+        const float inR = data[idx + 1];
+        const float outR = b0 * inR + z1R;
+        z1R = b1 * inR - a1 * outR + z2R;
+        z2R = b2 * inR - a2 * outR;
+        data[idx + 1] = outR;
+    }
+
+    bfZ1L = (std::abs(z1L) < 1.0e-20f) ? 0.0f : z1L;
+    bfZ2L = (std::abs(z2L) < 1.0e-20f) ? 0.0f : z2L;
+    bfZ1R = (std::abs(z1R) < 1.0e-20f) ? 0.0f : z1R;
+    bfZ2R = (std::abs(z2R) < 1.0e-20f) ? 0.0f : z2R;
+}
+
 void SF2Instrument::resetChannelStateInPlaceLocked() noexcept
 {
     // Flush any pending MIDI events (including queued noteOns) cleanly on the consumer side
@@ -115,6 +287,11 @@ void SF2Instrument::resetChannelStateInPlaceLocked() noexcept
     portamentoEnabledAtomic.store(false, std::memory_order_relaxed);
     portamentoTimeAtomic.store(0, std::memory_order_relaxed);
     brightnessAtomic.store(64, std::memory_order_relaxed);
+    volume14Atomic.store(16383u, std::memory_order_relaxed);
+    expression14Atomic.store(16383u, std::memory_order_relaxed);
+    pan14Atomic.store(8192u, std::memory_order_relaxed);
+    channelVolumeAtomic.store(1.0f, std::memory_order_relaxed);
+    channelPanAtomic.store(0.5f, std::memory_order_relaxed);
     rpnMsbAtomic.store(127, std::memory_order_relaxed);
     rpnLsbAtomic.store(127, std::memory_order_relaxed);
     rpnDataMsbAtomic.store(2, std::memory_order_relaxed);
@@ -129,6 +306,9 @@ void SF2Instrument::resetChannelStateInPlaceLocked() noexcept
     activePortamentoEnabled = false;
     activePortamentoTime = 0;
     activeBrightness = 64;
+    audioVolume14 = 16383u;
+    audioExpression14 = 16383u;
+    audioPan14 = 8192u;
     lastMidiNote = -1;
     portamentoOffsetSemitones = 0.0f;
     vibratoPhase = 0.0;
@@ -138,6 +318,13 @@ void SF2Instrument::resetChannelStateInPlaceLocked() noexcept
     audioRpnLsb = 127;
     audioRpnDataMsb = 2;
     audioRpnDataLsb = 0;
+    brightnessFilterLastCc = 64;
+    bfB0 = 1.0f;
+    bfB1 = 0.0f;
+    bfB2 = 0.0f;
+    bfA1 = 0.0f;
+    bfA2 = 0.0f;
+    resetBrightnessFilterStateLocked();
 }
 
 void SF2Instrument::enqueueMidiEvent(const MidiEvent& ev) noexcept
@@ -367,10 +554,38 @@ void SF2Instrument::applyMidiEventLocked(const MidiEvent& ev, int& noteOnsInBloc
                         clearPortamentoTuningLocked();
                     break;
 
-                case 74: // Brightness / Filter Cutoff
+                case 7: // Channel Volume MSB (SF2/FluidSynth quadratic curve)
+                    audioVolume14 = expand7BitTo14Bit(val);
+                    applyQuadraticVolumeLocked();
+                    break;
+
+                case 39: // Channel Volume LSB
+                    audioVolume14 = static_cast<uint16_t>((audioVolume14 & 0x3F80u) | static_cast<uint16_t>(val));
+                    applyQuadraticVolumeLocked();
+                    break;
+
+                case 11: // Expression MSB (SF2/FluidSynth quadratic curve)
+                    audioExpression14 = expand7BitTo14Bit(val);
+                    applyQuadraticVolumeLocked();
+                    break;
+
+                case 43: // Expression LSB
+                    audioExpression14 = static_cast<uint16_t>((audioExpression14 & 0x3F80u) | static_cast<uint16_t>(val));
+                    applyQuadraticVolumeLocked();
+                    break;
+
+                case 10: // Pan MSB
+                    audioPan14 = expandPanMsbTo14Bit(val);
+                    applyChannelPanLocked();
+                    break;
+
+                case 42: // Pan LSB
+                    audioPan14 = static_cast<uint16_t>((audioPan14 & 0x3F80u) | static_cast<uint16_t>(val));
+                    applyChannelPanLocked();
+                    break;
+
+                case 74: // Brightness / Filter Cutoff (processed lock-free in renderNextBlock)
                     activeBrightness = val;
-                    if (hasTsfChannel)
-                        tsf_channel_midi_control(soundFont, kDefaultChannel, cc, val);
                     break;
 
                 case 101: // RPN MSB
@@ -452,6 +667,18 @@ void SF2Instrument::applyMidiEventLocked(const MidiEvent& ev, int& noteOnsInBloc
                     activePortamentoEnabled = false;
                     activePortamentoTime = 0;
                     activeBrightness = 64;
+                    audioVolume14 = 16383u;
+                    audioExpression14 = 16383u;
+                    audioPan14 = 8192u;
+                    channelVolumeAtomic.store(1.0f, std::memory_order_relaxed);
+                    channelPanAtomic.store(0.5f, std::memory_order_relaxed);
+                    brightnessFilterLastCc = 64;
+                    bfB0 = 1.0f;
+                    bfB1 = 0.0f;
+                    bfB2 = 0.0f;
+                    bfA1 = 0.0f;
+                    bfA2 = 0.0f;
+                    resetBrightnessFilterStateLocked();
                     portamentoOffsetSemitones = 0.0f;
                     portamentoOffsetAtomic.store(0.0f, std::memory_order_relaxed);
                     vibratoPhase = 0.0;
@@ -511,9 +738,10 @@ bool SF2Instrument::load(const juce::File& sf2File)
     }
     loadedAtomic.store(true, std::memory_order_release);
 
-    // Configure output with calibrated multi-track headroom (-2.6 dB, ~0.74x linear)
+    // Configure output headroom (-0.5 dB) and pre-allocate voice pool off the audio thread
     tsf_set_output(soundFont, TSF_STEREO_INTERLEAVED,
                    static_cast<int>(currentSampleRate), globalVolumeDb);
+    tsf_set_max_voices(soundFont, kMaxPreallocatedVoices);
     initializeChannelStateLocked();
     rebuildPresetCacheLocked();
 
@@ -545,6 +773,7 @@ bool SF2Instrument::loadFromMemory(const void* data, int size)
 
     tsf_set_output(soundFont, TSF_STEREO_INTERLEAVED,
                    static_cast<int>(currentSampleRate), globalVolumeDb);
+    tsf_set_max_voices(soundFont, kMaxPreallocatedVoices);
     initializeChannelStateLocked();
     rebuildPresetCacheLocked();
 
@@ -580,6 +809,7 @@ bool SF2Instrument::loadFromShared(const SF2Instrument& source)
 
     tsf_set_output(soundFont, TSF_STEREO_INTERLEAVED,
                    static_cast<int>(currentSampleRate), globalVolumeDb);
+    tsf_set_max_voices(soundFont, kMaxPreallocatedVoices);
     initializeChannelStateLocked();
     rebuildPresetCacheLocked();
 
@@ -689,6 +919,8 @@ void SF2Instrument::prepareToPlay(double sampleRate, int samplesPerBlock)
         if (soundFont->channels == nullptr)
             initializeChannelStateLocked();
     }
+    brightnessFilterLastSr = 0.0;
+    resetBrightnessFilterStateLocked();
 }
 
 void SF2Instrument::setSampleRate(double sampleRate)
@@ -703,6 +935,8 @@ void SF2Instrument::setSampleRate(double sampleRate)
         tsf_set_output(soundFont, TSF_STEREO_INTERLEAVED,
                        static_cast<int>(currentSampleRate), globalVolumeDb);
     }
+    brightnessFilterLastSr = 0.0;
+    resetBrightnessFilterStateLocked();
 }
 
 void SF2Instrument::releaseResources()
@@ -786,6 +1020,29 @@ void SF2Instrument::allNotesOff()
     }
 }
 
+void SF2Instrument::silenceActiveVoicesPreservingControllers()
+{
+    const juce::ScopedLock sl(lock);
+
+    if (soundFont != nullptr && soundFont->voices != nullptr)
+    {
+        struct tsf_voice* v = soundFont->voices;
+        struct tsf_voice* vEnd = v + soundFont->voiceNum;
+        for (; v != vEnd; ++v)
+        {
+            if (v->playingPreset != -1 && (v->ampenv.segment < TSF_SEGMENT_RELEASE || v->ampenv.parameters.release))
+                tsf_voice_endquick(soundFont, v);
+        }
+    }
+
+    heldNotes.fill(0);
+    heldNoteCount = 0;
+    heldNoteCountAtomic.store(0, std::memory_order_relaxed);
+    activeVoiceCountAtomic.store(0, std::memory_order_relaxed);
+    lastMidiNote = -1;
+    clearPortamentoTuningLocked();
+}
+
 void SF2Instrument::setPitchWheel(int pitchWheelValue) noexcept
 {
     const int clamped = juce::jlimit(0, 16383, pitchWheelValue);
@@ -820,9 +1077,56 @@ void SF2Instrument::handleMidiControlChange(int controllerNumber, int controller
         case 5:
             portamentoTimeAtomic.store(val, std::memory_order_relaxed);
             break;
-        case 11:
-            expressionAtomic.store(val, std::memory_order_relaxed);
+        case 7:
+        {
+            const uint16_t v14 = expand7BitTo14Bit(val);
+            volume14Atomic.store(v14, std::memory_order_relaxed);
+            const uint16_t e14 = expression14Atomic.load(std::memory_order_relaxed);
+            channelVolumeAtomic.store(computeQuadraticChannelVolume(v14, e14), std::memory_order_relaxed);
             break;
+        }
+        case 39:
+        {
+            const uint16_t prev = volume14Atomic.load(std::memory_order_relaxed);
+            const uint16_t v14 = static_cast<uint16_t>((prev & 0x3F80u) | static_cast<uint16_t>(val));
+            volume14Atomic.store(v14, std::memory_order_relaxed);
+            const uint16_t e14 = expression14Atomic.load(std::memory_order_relaxed);
+            channelVolumeAtomic.store(computeQuadraticChannelVolume(v14, e14), std::memory_order_relaxed);
+            break;
+        }
+        case 10:
+        {
+            const uint16_t p14 = expandPanMsbTo14Bit(val);
+            pan14Atomic.store(p14, std::memory_order_relaxed);
+            channelPanAtomic.store(computeNormalizedChannelPan(p14), std::memory_order_relaxed);
+            break;
+        }
+        case 42:
+        {
+            const uint16_t prev = pan14Atomic.load(std::memory_order_relaxed);
+            const uint16_t p14 = static_cast<uint16_t>((prev & 0x3F80u) | static_cast<uint16_t>(val));
+            pan14Atomic.store(p14, std::memory_order_relaxed);
+            channelPanAtomic.store(computeNormalizedChannelPan(p14), std::memory_order_relaxed);
+            break;
+        }
+        case 11:
+        {
+            expressionAtomic.store(val, std::memory_order_relaxed);
+            const uint16_t e14 = expand7BitTo14Bit(val);
+            expression14Atomic.store(e14, std::memory_order_relaxed);
+            const uint16_t v14 = volume14Atomic.load(std::memory_order_relaxed);
+            channelVolumeAtomic.store(computeQuadraticChannelVolume(v14, e14), std::memory_order_relaxed);
+            break;
+        }
+        case 43:
+        {
+            const uint16_t prev = expression14Atomic.load(std::memory_order_relaxed);
+            const uint16_t e14 = static_cast<uint16_t>((prev & 0x3F80u) | static_cast<uint16_t>(val));
+            expression14Atomic.store(e14, std::memory_order_relaxed);
+            const uint16_t v14 = volume14Atomic.load(std::memory_order_relaxed);
+            channelVolumeAtomic.store(computeQuadraticChannelVolume(v14, e14), std::memory_order_relaxed);
+            break;
+        }
         case 64:
             sustainActiveAtomic.store(val >= 64, std::memory_order_relaxed);
             break;
@@ -874,6 +1178,11 @@ void SF2Instrument::handleMidiControlChange(int controllerNumber, int controller
             portamentoEnabledAtomic.store(false, std::memory_order_relaxed);
             portamentoTimeAtomic.store(0, std::memory_order_relaxed);
             brightnessAtomic.store(64, std::memory_order_relaxed);
+            volume14Atomic.store(16383u, std::memory_order_relaxed);
+            expression14Atomic.store(16383u, std::memory_order_relaxed);
+            pan14Atomic.store(8192u, std::memory_order_relaxed);
+            channelVolumeAtomic.store(1.0f, std::memory_order_relaxed);
+            channelPanAtomic.store(0.5f, std::memory_order_relaxed);
             rpnMsbAtomic.store(127, std::memory_order_relaxed);
             rpnLsbAtomic.store(127, std::memory_order_relaxed);
             rpnDataMsbAtomic.store(2, std::memory_order_relaxed);
@@ -979,6 +1288,9 @@ void SF2Instrument::renderNextBlock(juce::AudioBuffer<float>& buffer, int startS
                 subOffset += subFrames;
             }
         }
+
+        // Apply lock-free CC74 Brightness LPF/High-Shelf (bit-exact bypass at CC74 == 64)
+        applyBrightnessFilterLocked(blockFrames);
 
         // De-interleave and mix into output buffer
         auto* leftOut = leftOutBase + rendered;

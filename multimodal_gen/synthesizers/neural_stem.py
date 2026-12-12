@@ -923,6 +923,7 @@ class NeuralStemProvider:
         self,
         request: Union[NeuralStemRequestV1, Dict[str, Any]],
         output_dir: Union[str, Path],
+        conditioning_mode: Optional[str] = None,
     ) -> NeuralStemResponseV1:
         """Generate a bar-aligned neural audio stem using the configured adapter."""
         t0 = time.perf_counter()
@@ -976,7 +977,12 @@ class NeuralStemProvider:
                 error_message="API key is required for BYOK Cloud Audio API.",
             )
 
-        return self._generate_via_http(req, out_dir, t0)
+        return self._generate_via_http(
+            req,
+            out_dir,
+            t0,
+            conditioning_mode=conditioning_mode,
+        )
 
     def _generate_via_callback(
         self,
@@ -1059,12 +1065,17 @@ class NeuralStemProvider:
         req: NeuralStemRequestV1,
         output_dir: Path,
         t0: float,
+        conditioning_mode: Optional[str] = None,
     ) -> NeuralStemResponseV1:
         cfg = self.config
         url = self._generate_url()
         body_bytes = json.dumps(req.to_schema_dict(), ensure_ascii=True).encode("utf-8")
         headers = self._build_headers(include_auth=True)
         headers["Content-Type"] = "application/json"
+        if conditioning_mode is not None:
+            cleaned_mode = str(conditioning_mode).strip()
+            if cleaned_mode:
+                headers["X-Apollo-Conditioning-Mode"] = cleaned_mode
 
         http_req = urllib.request.Request(
             url,

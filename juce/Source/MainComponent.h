@@ -1029,7 +1029,9 @@ private:
 
         const juce::String state = statusObj->getProperty("state").toString().trim().toLowerCase();
         const bool localDetected = static_cast<bool>(statusObj->getProperty("local_install_detected"));
-        if (state != "stopped" || !localDetected)
+        const bool serverStale = statusObj->hasProperty("server_stale")
+            && static_cast<bool>(statusObj->getProperty("server_stale"));
+        if ((!serverStale && state != "stopped") || !localDetected)
             return;
 
         auto postStatus = [safeThis](const juce::String& msg) {
@@ -1044,7 +1046,9 @@ private:
             });
         };
 
-        postStatus("Starting local GPU Stem Server (loading weights)...");
+        postStatus(serverStale
+            ? "Recycling updated local GPU Stem Server (loading weights)..."
+            : "Starting local GPU Stem Server (loading weights)...");
 
         juce::DynamicObject::Ptr startParams = new juce::DynamicObject();
         startParams->setProperty("schema_version", SCHEMA_VERSION);

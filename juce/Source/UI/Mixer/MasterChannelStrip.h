@@ -11,7 +11,7 @@ namespace UI
     /**
      * Dedicated right-docked Master Bus channel strip:
      * - "MASTER" accent header
-     * - Live peak dBFS readout + clickable CLIP latch reset button
+     * - Single full-width clickable Peak Hold / Clip Reset button
      * - Master Mute (M) button
      * - Calibrated dB scale tick ruler (+12, +6, 0, -6, -12, -24, -48, -inf)
      * - Logarithmic dB fader (-inf .. +12 dB via MixerFaderLaw, double-click 0.0 dB)
@@ -48,7 +48,7 @@ namespace UI
 
         // Readout / headless test helpers
         juce::String getDisplayedDbLabel() const { return dbLabel.getText(); }
-        juce::String getDisplayedPeakDbLabel() const { return peakDbLabel.getText(); }
+        juce::String getDisplayedPeakDbLabel() const { return peakResetButton.getButtonText(); }
         void setFaderLinearGainForTest(float linearGain);
         void setMutedForTest(bool muted);
         void triggerClipResetClickForTest() { clearClip(); }
@@ -62,8 +62,7 @@ namespace UI
         void updatePeakAndClipUi();
 
         juce::Label headerLabel;
-        juce::Label peakDbLabel;
-        juce::TextButton clipButton { "CLIP" };
+        juce::TextButton peakResetButton { "-inf" };
         juce::ToggleButton muteButton;
         juce::Slider volumeSlider;
         LevelMeter levelMeter;

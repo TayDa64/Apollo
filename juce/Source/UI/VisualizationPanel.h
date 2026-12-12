@@ -249,9 +249,12 @@ public:
     void triggerGenerateNeuralStemForTest(const NeuralStemUiRequest& req);
     juce::String describeStemBed(const juce::String& role, const juce::String& conditioningMode) const;
     bool hasMatchingMidiTrackForRole(const juce::String& role) const;
+    bool hasPureRhythmSectionTracks() const;
+    static juce::String defaultPromptForStemRole(const juce::String& role, const juce::String& genre = {});
     static bool isMelodicTimbralStemRole(const juce::String& role) noexcept;
     static StemRoleDefaults resolveDefaultStemSettingsForRole(const juce::String& role,
-                                                              const juce::String& bedFollowPreset = "balanced");
+                                                              const juce::String& bedFollowPreset = "balanced",
+                                                              bool hasPureRhythmTracks = true);
 
     /** Slice 7 (#6): Render glowing section & track highlights on the Arranger timeline. */
     void setHighlightedSections(const juce::StringArray& sectionNames,

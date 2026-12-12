@@ -176,6 +176,12 @@ public:
         sustaining at positionSeconds. Sets currentEventIndex to first event >= positionSeconds. */
     void seekWithStateChase(double positionSeconds);
 
+    /** Chase MIDI controller and program state over [0, positionInSeconds) without triggering
+        any notes (safe to call while stopped or scrubbing): restores Bank Select (CC0/CC32),
+        latest ProgramChange, tracked CCs (1, 5, 7, 10, 11, 64, 65, 74), and PitchWheel via
+        listener callbacks, and aligns currentPositionSeconds and currentEventIndex. */
+    void chaseControllersToPosition(double positionInSeconds);
+
     /** Advance currentPositionSeconds and update currentEventIndex to the first event at
         >= positionSeconds WITHOUT silencing voices or resetting bank/controller state. */
     void advancePositionWithoutReset(double positionSeconds);
@@ -277,6 +283,7 @@ private:
     void rebuildBankSelectStateUpToEventIndex(int eventIndex);
     void applyBankSelectMessage(const juce::MidiMessage& msg);
     int getEffectiveBankForChannelIndex(int channelIndex) const;
+    void chaseStateLocked(double positionSeconds, bool triggerSustainingNotes);
     
     //==========================================================================
     // Members

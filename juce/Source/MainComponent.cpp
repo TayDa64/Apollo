@@ -5282,9 +5282,11 @@ void MainComponent::applyCatalogRoleRoutingForMidiTracks(const juce::String& gen
         const int midiChannel = child.hasProperty(Project::IDs::midiChannel)
             ? (int)child.getProperty(Project::IDs::midiChannel)
             : audioTrackIndex;
-        const int midiProgram = child.hasProperty(Project::IDs::midiProgram)
+        int midiProgram = child.hasProperty(Project::IDs::midiProgram)
             ? (int)child.getProperty(Project::IDs::midiProgram)
             : -1;
+        if (midiProgram < 0)
+            midiProgram = audioEngine.getMidiPlayer().getInitialChannelProgram(midiChannel);
 
         const juce::String resolvedId = catalog.resolveDefaultForRole(roleQuery, effectiveGenre, true);
         if (resolvedId.isEmpty())
@@ -5303,7 +5305,13 @@ void MainComponent::applyCatalogRoleRoutingForMidiTracks(const juce::String& gen
             // Priority 2: Route Synth Lead, Synth Bass, Pad, and Synth Brass to Apollo Analog.
             // Leave Drums, Clavinet, Rhodes, Piano, Guitar, and Acoustic instruments on GM SF2
             // unless user-pinned above.
-            if (midiChannel != 9)
+            if (audioEngine.isDefaultGmSoundFontAvailableOrLoading()
+                && mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(
+                    midiProgram, midiChannel, roleQuery, effectiveGenre, resolvedId))
+            {
+                shouldApply = false;
+            }
+            else if (midiChannel != 9)
             {
                 const bool isTargetAnalogSynthPreset =
                     resolvedId.equalsIgnoreCase("analog:gfunk_whine_lead")
@@ -5363,7 +5371,9 @@ void MainComponent::applyAiSynthMacrosFromGenerationResult(const juce::String& s
     auto mixerNode = ps.getMixerNode();
     if (specs.empty() || !mixerNode.isValid()) return;
     const auto& catalog = audioEngine.getInstrumentCatalog();
-    const juce::String genre = currentSongGenre.trim().isNotEmpty() ? currentSongGenre.trim() : currentGenre.trim();
+    const juce::String genre = currentSongGenre.trim().isNotEmpty()
+        ? currentSongGenre.trim()
+        : (appState.getGenre().trim().isNotEmpty() ? appState.getGenre().trim() : currentGenre.trim());
     juce::ScopedValueSetter<bool> guard(applyingGeneratedInstruments, true);
     for (const auto& spec : specs)
     {
@@ -5386,6 +5396,11 @@ void MainComponent::applyAiSynthMacrosFromGenerationResult(const juce::String& s
         const auto* curCat = catalog.findById(target.getProperty(Project::IDs::instrumentId).toString().trim());
         const auto* roleCat = catalog.findById(catalog.resolveDefaultForRole(trackName, genre, true));
         if (audioCh < 0 || (curCat && curCat->pinnedRole.isNotEmpty()) || (roleCat && roleCat->pinnedRole.isNotEmpty())) continue;
+        const int midiCh = target.hasProperty(Project::IDs::midiChannel) ? (int)target.getProperty(Project::IDs::midiChannel) : audioCh;
+        int midiProg = target.hasProperty(Project::IDs::midiProgram) ? (int)target.getProperty(Project::IDs::midiProgram) : -1;
+        if (midiProg < 0) midiProg = audioEngine.getMidiPlayer().getInitialChannelProgram(midiCh);
+        if (audioEngine.isDefaultGmSoundFontAvailableOrLoading()
+            && mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(midiProg, midiCh, trackName, genre, spec.preset)) continue;
         while (audioEngine.getNumTracks() <= audioCh) audioEngine.addTrack("Track " + juce::String(audioEngine.getNumTracks() + 1));
         if (!audioEngine.loadTrackInstrument(audioCh, spec.preset, trackName, genre)) continue;
         target.setProperty(Project::IDs::instrumentId, spec.preset, nullptr); ps.clearTrackSynthMacros(projIdx, false);
@@ -6326,8 +6341,37 @@ void MainComponent::handleGenerationCompleteAsync(const GenerationResult& result
                     // Live Mix customizations survive sectional regeneration.
                     applyGeneratedInstrumentSamples(result);
                     applyGeneratedInstrumentPatchSubset(result);
-                    applyCatalogRoleRoutingForMidiTracks(result.genre.isNotEmpty() ? result.genre : currentGenre);
+                    if (result.genre.trim().isNotEmpty() && !result.genre.trim().equalsIgnoreCase("auto"))
+                        currentSongGenre = result.genre.trim();
+                    const juce::String genGenre = currentSongGenre.trim().isNotEmpty()
+                        ? currentSongGenre.trim()
+                        : (appState.getGenre().trim().isNotEmpty() ? appState.getGenre().trim() : currentGenre.trim());
+                    applyCatalogRoleRoutingForMidiTracks(genGenre);
                     applyAiSynthMacrosFromGenerationResult(result.synthMacrosJson);
+
+                    if (!wasRegen)
+                    {
+                        const auto revBus = mmg::AudioEngine::computeDefaultAuxReverbBusParams(genGenre);
+                        audioEngine.setAuxReverbSize(revBus.roomSize);
+                        audioEngine.setAuxReverbDamping(revBus.damping);
+                        auto mixerNode = appState.getProjectState().getMixerNode();
+                        for (auto child : mixerNode)
+                        {
+                            if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
+                                continue;
+                            const int trackIdx = (int)child.getProperty(Project::IDs::index, -1);
+                            const int audioCh = resolveAudioTrackIndexForProjectTrack(trackIdx);
+                            if (trackIdx < 0 || audioCh < 0)
+                                continue;
+                            const int midiCh = child.hasProperty(Project::IDs::midiChannel) ? (int)child.getProperty(Project::IDs::midiChannel) : audioCh;
+                            int midiProg = child.hasProperty(Project::IDs::midiProgram) ? (int)child.getProperty(Project::IDs::midiProgram) : -1;
+                            if (midiProg < 0) midiProg = audioEngine.getMidiPlayer().getInitialChannelProgram(midiCh);
+                            const float seedSendA = mmg::AudioEngine::computeDefaultAuxReverbSeed(
+                                genGenre, child.getProperty(Project::IDs::name).toString().trim(), midiProg, midiCh);
+                            child.setProperty(Project::IDs::sendA, juce::jlimit(0.0f, 1.0f, seedSendA), nullptr);
+                            audioEngine.setTrackAuxSend(audioCh, 0, seedSendA);
+                        }
+                    }
 
                     if (wasRegen && (!preRegenMixByName.empty() || !preRegenMixByIndex.empty()))
                     {

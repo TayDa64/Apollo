@@ -6440,6 +6440,129 @@ void testSlice17cStrictDrumsBassConditioningBedGate()
               << "keysDrop=" << keysDropDb << " dB, leadDrop=" << leadDropDb
               << " dB, bassDelta=" << bassDeltaDb << " dB, drumDelta=" << drumDeltaDb << " dB" << std::endl;
 }
+
+//==============================================================================
+// [TEST 31] Slice 21C Timpani & Orchestral Pitched Percussion Exclusion Gate (G21C-4)
+//==============================================================================
+void testSlice21cTimpaniAndOrchestralPercussionExclusionGate()
+{
+    std::cout << "[TEST 31] Slice 21C Timpani & Orchestral Percussion Exclusion Gate (G21C-4)..." << std::endl;
+
+    // 1. Orchestral pitched percussion must NEVER be classified as pure rhythm section (even on Ch 9)
+    {
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Timpani (Drums)", "midi:drums", 9) == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Timpani (Drums)", "gm_program:47", 9) == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Timpani", "gm_program:47", 5) == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Orchestral Kettledrums", "", 9) == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Tubular Bells", "gm_program:14", 6) == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Gong", "", 9) == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Chimes", "gm_program:14", 7) == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Glockenspiel", "gm_program:9", 4) == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Marimba", "gm_program:12", 4) == false);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Vibraphone", "gm_program:11", 4) == false);
+    }
+
+    // 2. All 11 real drum-kit / 808 / bass rhythm-section tracks stay true (zero regression)
+    {
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Drums", "midi:drums", 9) == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("West Coast Bounce Kit", "studio:gm_808_drum_kit", 9) == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Percussion", "", 9) == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Track 10", "", 9) == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Drum Kit", "mpc_pads", 0) == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("808 Sub", "studio:808_sub_glide", 1) == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Synth Bass", "analog:moog_sub_bass", 1) == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Bass", "", 1) == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Sub Bass", "gm_program:38", 1) == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Bass Guitar", "gm_program:33", 2) == true);
+        EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("MPC Pads", "mpc_pads", 3) == true);
+    }
+
+    // 3. Full Symphony fixture (Strings, Choir, Cello, Brass, Flute, Timpani (Drums) on Ch 9)
+    //    yields 0 pure rhythm tracks in strict drums_bass_only bed render (near-zero RMS, all 6 muted)
+    {
+        constexpr double sr = 44100.0;
+        constexpr double bpm = 120.0;
+        constexpr int tpq = 960;
+
+        auto addSustained = [&](juce::MidiFile& mf, int oneBasedCh, int noteNum, int vel) {
+            juce::MidiMessageSequence seq;
+            seq.addEvent(juce::MidiMessage::noteOn(oneBasedCh, noteNum, static_cast<juce::uint8>(vel)), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOff(oneBasedCh, noteNum), static_cast<double>(tpq * 8));
+            seq.updateMatchedPairs();
+            mf.addTrack(seq);
+        };
+
+        juce::MidiFile midi;
+        midi.setTicksPerQuarterNote(tpq);
+        {
+            juce::MidiMessageSequence tempoSeq;
+            tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+            tempoSeq.updateMatchedPairs();
+            midi.addTrack(tempoSeq);
+        }
+        addSustained(midi, 1, 64, 96);  // Track 0: Strings
+        addSustained(midi, 2, 67, 96);  // Track 1: Choir
+        addSustained(midi, 3, 48, 96);  // Track 2: Cello
+        addSustained(midi, 4, 60, 96);  // Track 3: Brass
+        addSustained(midi, 5, 76, 96);  // Track 4: Flute
+        addSustained(midi, 10, 41, 110); // Track 9 (Ch 10 / 0-based 9): Timpani (Drums)
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, sr);
+        engine.resetAllTracksToCleanState();
+        engine.getAudioTrackEngine().clearAllTracks();
+        engine.setNativeBpm(bpm);
+        engine.setPlaybackBpm(bpm);
+        engine.setPreferLiveTracksMix(true);
+        engine.loadMidiData(midi, false);
+
+        struct OrchTrackSpec { int idx; const char* name; };
+        const OrchTrackSpec specs[] = {
+            { 0, "Strings" },
+            { 1, "Choir" },
+            { 2, "Cello" },
+            { 3, "Brass" },
+            { 4, "Flute" },
+            { 9, "Timpani (Drums)" }
+        };
+        for (const auto& s : specs)
+        {
+            engine.loadTrackInstrument(s.idx, "");
+            engine.setTrackDefaultSynthWaveform(s.idx, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+            engine.setTrackDefaultSynthParam(s.idx, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.005f);
+            engine.setTrackDefaultSynthParam(s.idx, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+            if (auto* tr = engine.getTrack(s.idx))
+            {
+                tr->setName(s.name);
+                tr->setVolume(0.25f);
+                tr->setMute(false);
+                tr->setSolo(false);
+            }
+        }
+
+        ScopedTempDir tmp("g21c4_symphony_bed");
+        const juce::File strictWav = tmp.dir.getChildFile("symphony_strict_bed.wav");
+        mmg::AudioEngine::ConditioningBedResult strictRes;
+        EXPECT(engine.renderConditioningBedWav(strictWav, 1, 2, {}, &strictRes, sr, 16, bpm, true));
+        EXPECT(strictRes.ok);
+        EXPECT(strictRes.matchedMidiTrackCount >= 6);
+        EXPECT(strictRes.mutedTrackNames.contains("Strings"));
+        EXPECT(strictRes.mutedTrackNames.contains("Choir"));
+        EXPECT(strictRes.mutedTrackNames.contains("Cello"));
+        EXPECT(strictRes.mutedTrackNames.contains("Brass"));
+        EXPECT(strictRes.mutedTrackNames.contains("Flute"));
+        EXPECT(strictRes.mutedTrackNames.contains("Timpani (Drums)"));
+        EXPECT(strictRes.rmsLinear < 1e-4f);
+        EXPECT(strictRes.peakLinear < 1e-3f);
+
+        // Live tracks remain unmuted after offline bed render
+        for (const auto& s : specs)
+            if (auto* tr = engine.getTrack(s.idx))
+                EXPECT(!tr->isMuted());
+    }
+
+    std::cout << "[PASS] Slice 21C Timpani & Orchestral Percussion Exclusion Gate (G21C-4) passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -6507,9 +6630,12 @@ int main()
     // [TEST 30] Slice 17C Strict Drums+Bass Conditioning Bed Gate (G17-ROLE-4)
     testSlice17cStrictDrumsBassConditioningBedGate();
 
+    // [TEST 31] Slice 21C Timpani & Orchestral Percussion Exclusion Gate (G21C-4)
+    testSlice21cTimpaniAndOrchestralPercussionExclusionGate();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 30 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 31 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C Gates) passed!" << std::endl;
         return 0;
     }
 

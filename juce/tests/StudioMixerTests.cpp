@@ -23,6 +23,7 @@
 
 #include "Audio/AudioEngine.h"
 #include "Audio/AudioTrackEngine.h"
+#include "Audio/SF2Instrument.h"
 #include "Project/ProjectState.h"
 #include "UI/Mixer/MixerFaderLaw.h"
 #include "UI/Mixer/LevelMeter.h"
@@ -887,6 +888,661 @@ void runGate06_HeadlessMixerComponentIntegration()
     engine.stop();
 }
 
+//==============================================================================
+// Slice 21A / 21B Helpers
+//==============================================================================
+juce::File findDefaultGmSoundFontForSlice21()
+{
+    juce::File roots[] = {
+        juce::File::getCurrentWorkingDirectory(),
+        juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory()
+    };
+    for (auto dir : roots)
+    {
+        for (int depth = 0; depth < 8 && dir.exists(); ++depth)
+        {
+            auto candidate = dir.getChildFile("assets/soundfonts/FluidR3_GM.sf2");
+            if (candidate.existsAsFile())
+                return candidate;
+            auto parent = dir.getParentDirectory();
+            if (parent == dir)
+                break;
+            dir = parent;
+        }
+    }
+    return {};
+}
+
+double computeHighPassEnergyRatio(const juce::AudioBuffer<float>& buf, double sr, double cutoffHz)
+{
+    const int n = buf.getNumSamples();
+    if (n <= 0 || buf.getNumChannels() <= 0)
+        return 0.0;
+
+    juce::IIRFilter hp;
+    hp.setCoefficients(juce::IIRCoefficients::makeHighPass(sr, cutoffHz));
+    hp.reset();
+
+    double totalSq = 0.0;
+    double hpSq = 0.0;
+    const float* l = buf.getReadPointer(0);
+    const float* r = buf.getNumChannels() > 1 ? buf.getReadPointer(1) : l;
+    for (int i = 0; i < n; ++i)
+    {
+        const float mono = 0.5f * (l[i] + r[i]);
+        const float filtered = hp.processSingleSampleRaw(mono);
+        totalSq += static_cast<double>(mono) * static_cast<double>(mono);
+        hpSq += static_cast<double>(filtered) * static_cast<double>(filtered);
+    }
+    if (totalSq <= 1e-12)
+        return 0.0;
+    return std::sqrt(hpSq / totalSq);
+}
+
+//==============================================================================
+// G21A-01: GM SoundFont Preservation Policy vs Auto-Routed Procedural Synths
+//==============================================================================
+void runGate21A01_GmPreservationPolicy()
+{
+    std::cout << "--- G21A-01: GM Preservation Policy ---" << std::endl;
+
+    // Full Symphony (cinematic) acoustic/orchestral GM programs preserve FluidR3_GM.sf2
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(48, 0, "Strings", "cinematic", "studio:warm_string_ensemble") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(52, 1, "Choir", "cinematic", "studio:vocal_choir_pad") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(42, 2, "Cello", "cinematic", "studio:warm_string_ensemble") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(61, 3, "Brass", "cinematic", "studio:section_brass_horns") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(61, 3, "Brass", "cinematic", "analog:poly_synth_brass") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(73, 4, "Flute", "cinematic", "studio:airy_flute_washint") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(47, 9, "Timpani (Drums)", "cinematic", "studio:gm_acoustic_drum_kit") == true);
+
+    // Genuine synth roles in G-Funk / Trap still route to Apollo Analog / Studio synths
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(80, 0, "Whine Lead", "g_funk", "analog:gfunk_whine_lead") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(38, 1, "Moog Sub Bass", "g_funk", "analog:moog_sub_bass") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(38, 1, "808 Sub", "trap", "studio:808_sub_glide") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(62, 2, "Synth Brass", "g_funk", "analog:poly_synth_brass") == false);
+
+    // Non-procedural targets (e.g. SFZ/expansion) are never blocked by the auto-synth guard
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(48, 0, "Strings", "cinematic", "sfz:custom_strings") == false);
+}
+
+//==============================================================================
+// G21A-02: SF2 Quadratic CC7*CC11 Swell, CC10 Stereo Pan, CC74 Brightness & 64-Voice Chord
+//==============================================================================
+void runGate21A02_Sf2QuadraticSwellPanBrightnessAndPolyphony()
+{
+    std::cout << "--- G21A-02: SF2 Quadratic CC7*CC11, CC10 Pan, CC74 Brightness & 64-Voice Chord ---" << std::endl;
+
+    const juce::File sf2File = findDefaultGmSoundFontForSlice21();
+    EXPECT(sf2File.existsAsFile());
+    if (!sf2File.existsAsFile())
+        return;
+
+    constexpr double sr = 44100.0;
+    constexpr int blockSize = 512;
+
+    mmg::SF2Instrument sf2;
+    sf2.prepareToPlay(sr, blockSize);
+    EXPECT(sf2.load(sf2File));
+    EXPECT(sf2.isLoaded());
+    EXPECT(sf2.getGlobalVolumeDb() >= -1.0f);
+
+    const int stringsPreset = sf2.findPreset(0, 48);
+    const int hornPreset = sf2.findPreset(0, 60);
+    const int trumpetPreset = sf2.findPreset(0, 56);
+    EXPECT(stringsPreset >= 0 && hornPreset >= 0 && trumpetPreset >= 0);
+
+    auto renderNoteBuffer = [&](int presetIdx, int midiNote, float vel, int cc7, int cc10, int cc11, int cc74, int numBlocks) {
+        sf2.silenceActiveVoicesPreservingControllers();
+        sf2.setActivePreset(presetIdx);
+        sf2.handleMidiControlChange(7, cc7);
+        sf2.handleMidiControlChange(10, cc10);
+        sf2.handleMidiControlChange(11, cc11);
+        sf2.handleMidiControlChange(74, cc74);
+        sf2.noteOn(-1, midiNote, vel);
+
+        juce::AudioBuffer<float> full(2, numBlocks * blockSize);
+        full.clear();
+        juce::AudioBuffer<float> blk(2, blockSize);
+        for (int b = 0; b < numBlocks; ++b)
+        {
+            blk.clear();
+            sf2.renderNextBlock(blk, 0, blockSize);
+            full.copyFrom(0, b * blockSize, blk, 0, 0, blockSize);
+            full.copyFrom(1, b * blockSize, blk, 1, 0, blockSize);
+        }
+        sf2.noteOff(-1, midiNote);
+        return full;
+    };
+
+    // 1. CC10=20 stereo pan + survival across silenceActiveVoicesPreservingControllers & preset switch
+    {
+        auto bufL = renderNoteBuffer(hornPreset, 60, 0.85f, 112, 20, 110, 64, 16);
+        const float rmsL = bufL.getRMSLevel(0, blockSize * 4, blockSize * 12);
+        const float rmsR = bufL.getRMSLevel(1, blockSize * 4, blockSize * 12);
+        EXPECT(rmsL > 0.01f);
+        EXPECT(rmsL > 1.8f * rmsR);
+        EXPECT(sf2.getChannelPan() < 0.25f);
+
+        // Preserve CC10=20 without re-sending CCs across preset change
+        sf2.silenceActiveVoicesPreservingControllers();
+        sf2.setActivePreset(trumpetPreset);
+        sf2.noteOn(-1, 60, 0.85f);
+        juce::AudioBuffer<float> afterSwitch(2, blockSize * 12);
+        afterSwitch.clear();
+        juce::AudioBuffer<float> blk(2, blockSize);
+        for (int b = 0; b < 12; ++b)
+        {
+            blk.clear();
+            sf2.renderNextBlock(blk, 0, blockSize);
+            afterSwitch.copyFrom(0, b * blockSize, blk, 0, 0, blockSize);
+            afterSwitch.copyFrom(1, b * blockSize, blk, 1, 0, blockSize);
+        }
+        sf2.noteOff(-1, 60);
+        const float postL = afterSwitch.getRMSLevel(0, blockSize * 2, blockSize * 10);
+        const float postR = afterSwitch.getRMSLevel(1, blockSize * 2, blockSize * 10);
+        EXPECT(postL > 0.01f);
+        EXPECT(postL > 1.8f * postR);
+        EXPECT(sf2.getChannelPan() < 0.25f);
+    }
+
+    // 1b. Track::handleProgramChange preserves CC10 on same and new preset
+    {
+        mmg::AudioEngine eng;
+        eng.prepareToPlay(blockSize, sr);
+        auto* tr = eng.getTrack(0);
+        EXPECT(tr != nullptr);
+        if (tr != nullptr)
+        {
+            EXPECT(tr->loadSF2(sf2File, stringsPreset));
+            tr->setVolume(1.0f);
+            tr->handleControlChange(10, 20);
+            tr->handleControlChange(7, 112);
+            tr->handleControlChange(11, 110);
+            tr->handleProgramChange(48, 0); // same preset: no-op
+            tr->handleProgramChange(60, 0); // new preset: preserves CCs
+            tr->noteOn(60, 0.85f);
+
+            juce::AudioBuffer<float> out(2, blockSize * 14);
+            out.clear();
+            juce::AudioBuffer<float> blk(2, blockSize);
+            for (int b = 0; b < 14; ++b)
+            {
+                blk.clear();
+                tr->renderNextBlock(blk, 0, blockSize);
+                out.copyFrom(0, b * blockSize, blk, 0, 0, blockSize);
+                out.copyFrom(1, b * blockSize, blk, 1, 0, blockSize);
+            }
+            const float trL = out.getRMSLevel(0, blockSize * 2, blockSize * 12);
+            const float trR = out.getRMSLevel(1, blockSize * 2, blockSize * 12);
+            EXPECT(trL > 0.005f);
+            EXPECT(trL > 1.8f * trR);
+        }
+    }
+
+    // 2. Quadratic CC7*CC11 swell (CC7=100, CC11=75 vs CC7=127, CC11=127)
+    {
+        auto bufFull = renderNoteBuffer(stringsPreset, 60, 0.85f, 127, 64, 127, 64, 18);
+        const float fullGain = sf2.getChannelVolume();
+        auto bufSwell = renderNoteBuffer(stringsPreset, 60, 0.85f, 100, 64, 75, 64, 18);
+        const float swellGain = sf2.getChannelVolume();
+
+        const float normProd = (100.0f / 127.0f) * (75.0f / 127.0f);
+        const float expectedQuad = normProd * normProd;
+        const float expectedQuadDb = 20.0f * std::log10(expectedQuad);
+        const float cubicDb = 20.0f * std::log10(normProd * normProd * normProd);
+
+        EXPECT_NEAR(fullGain, 1.0f, 0.02f);
+        EXPECT_NEAR(swellGain, expectedQuad, 0.02f);
+
+        const float rmsFull = bufFull.getRMSLevel(0, blockSize * 6, blockSize * 12);
+        const float rmsSwell = bufSwell.getRMSLevel(0, blockSize * 6, blockSize * 12);
+        EXPECT(rmsFull > 0.01f && rmsSwell > 0.001f);
+        const float measuredDb = 20.0f * std::log10(rmsSwell / juce::jmax(1e-7f, rmsFull));
+        EXPECT(std::abs(measuredDb - expectedQuadDb) <= 1.0f);
+        EXPECT(measuredDb > cubicDb + 4.0f);
+    }
+
+    // 3. CC74 Brightness energy lift (> 2 kHz ratio: CC74=100 > CC74=32)
+    {
+        auto bufDark = renderNoteBuffer(trumpetPreset, 72, 0.85f, 112, 64, 112, 32, 16);
+        auto bufBright = renderNoteBuffer(trumpetPreset, 72, 0.85f, 112, 64, 112, 100, 16);
+
+        const double hfDark = computeHighPassEnergyRatio(bufDark, sr, 2000.0);
+        const double hfBright = computeHighPassEnergyRatio(bufBright, sr, 2000.0);
+        std::cout << "    CC74 >2kHz ratio: dark=" << hfDark << ", bright=" << hfBright
+                  << " (lift=" << (hfDark > 1e-9 ? hfBright / hfDark : 0.0) << "x)" << std::endl;
+        EXPECT(hfDark > 0.0);
+        EXPECT(hfBright > hfDark * 1.15);
+    }
+
+    // 4. 64-voice sustained chord stability (zero NaN/Inf, clean finite audio)
+    {
+        sf2.silenceActiveVoicesPreservingControllers();
+        sf2.setActivePreset(stringsPreset);
+        sf2.handleMidiControlChange(7, 100);
+        sf2.handleMidiControlChange(10, 64);
+        sf2.handleMidiControlChange(11, 100);
+        sf2.handleMidiControlChange(74, 64);
+        for (int i = 0; i < 64; ++i)
+            sf2.noteOn(-1, 36 + i, 0.55f);
+
+        juce::AudioBuffer<float> chordBuf(2, blockSize * 10);
+        chordBuf.clear();
+        juce::AudioBuffer<float> blk(2, blockSize);
+        for (int b = 0; b < 10; ++b)
+        {
+            blk.clear();
+            sf2.renderNextBlock(blk, 0, blockSize);
+            chordBuf.copyFrom(0, b * blockSize, blk, 0, 0, blockSize);
+            chordBuf.copyFrom(1, b * blockSize, blk, 1, 0, blockSize);
+        }
+
+        bool allFinite = true;
+        float maxAbs = 0.0f;
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const float* p = chordBuf.getReadPointer(ch);
+            for (int i = 0; i < chordBuf.getNumSamples(); ++i)
+            {
+                if (!std::isfinite(p[i]))
+                    allFinite = false;
+                maxAbs = juce::jmax(maxAbs, std::abs(p[i]));
+            }
+        }
+        const float chordRms = chordBuf.getRMSLevel(0, blockSize * 2, blockSize * 8);
+        EXPECT(allFinite);
+        EXPECT(chordRms > 0.01f);
+        EXPECT(maxAbs < 50.0f);
+        sf2.silenceActiveVoicesPreservingControllers();
+    }
+}
+
+//==============================================================================
+// G21A-03: Mid-Song Master WAV -> Live Mix State Chase (CC10 Pan & Sustained Audio)
+//==============================================================================
+void runGate21A03_MidSongMasterWavToLiveMixStateChase()
+{
+    std::cout << "--- G21A-03: Mid-Song Master WAV -> Live Mix State Chase ---" << std::endl;
+
+    const juce::File sf2File = findDefaultGmSoundFontForSlice21();
+    EXPECT(sf2File.existsAsFile());
+    if (!sf2File.existsAsFile())
+        return;
+
+    constexpr double sr = 44100.0;
+    constexpr int blockSize = 512;
+    constexpr int tpq = 960;
+
+    // 2-track MIDI: Ch 0 (French Horn, CC10=20 L), Ch 1 (Flute, CC10=108 R), sustained 0..4s
+    juce::MidiFile midi;
+    midi.setTicksPerQuarterNote(tpq);
+    {
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0); // 120 BPM
+        midi.addTrack(tempoSeq);
+
+        juce::MidiMessageSequence leftHorns;
+        leftHorns.addEvent(juce::MidiMessage::programChange(1, 60), 0.0);
+        leftHorns.addEvent(juce::MidiMessage::controllerEvent(1, 7, 115), 0.0);
+        leftHorns.addEvent(juce::MidiMessage::controllerEvent(1, 10, 20), 0.0);
+        leftHorns.addEvent(juce::MidiMessage::controllerEvent(1, 11, 110), 0.0);
+        leftHorns.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8)108), 0.0);
+        leftHorns.addEvent(juce::MidiMessage::noteOn(1, 64, (juce::uint8)104), 0.0);
+        leftHorns.addEvent(juce::MidiMessage::noteOff(1, 60), tpq * 8.0);
+        leftHorns.addEvent(juce::MidiMessage::noteOff(1, 64), tpq * 8.0);
+        leftHorns.updateMatchedPairs();
+        midi.addTrack(leftHorns);
+
+        juce::MidiMessageSequence rightFlute;
+        rightFlute.addEvent(juce::MidiMessage::programChange(2, 73), 0.0);
+        rightFlute.addEvent(juce::MidiMessage::controllerEvent(2, 7, 115), 0.0);
+        rightFlute.addEvent(juce::MidiMessage::controllerEvent(2, 10, 108), 0.0);
+        rightFlute.addEvent(juce::MidiMessage::controllerEvent(2, 11, 110), 0.0);
+        rightFlute.addEvent(juce::MidiMessage::noteOn(2, 72, (juce::uint8)108), 0.0);
+        rightFlute.addEvent(juce::MidiMessage::noteOff(2, 72), tpq * 8.0);
+        rightFlute.updateMatchedPairs();
+        midi.addTrack(rightFlute);
+    }
+
+    // Create a temporary Master WAV file (3.0 seconds) so AudioEngine starts in Master WAV mode
+    const juce::File tmpWav = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                  .getChildFile("apollo_g21a03_master_" + juce::Uuid().toString().substring(0, 8) + ".wav");
+    {
+        auto masterBuf = makeSineBuffer(2, static_cast<int>(sr * 3.0), 220.0, sr, 0.2f);
+        std::unique_ptr<juce::OutputStream> out(tmpWav.createOutputStream());
+        EXPECT(out != nullptr);
+        juce::WavAudioFormat wav;
+        auto writer = wav.createWriterFor(
+            out,
+            juce::AudioFormatWriterOptions()
+                .withSampleRate(sr)
+                .withNumChannels(2)
+                .withBitsPerSample(16));
+        EXPECT(writer != nullptr);
+        if (writer)
+            writer->writeFromAudioSampleBuffer(*masterBuf, 0, masterBuf->getNumSamples());
+    }
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(blockSize, sr);
+    engine.loadMidiData(midi, false);
+    if (auto* t0 = engine.getTrack(0))
+    {
+        EXPECT(t0->loadSF2(sf2File, 60));
+        t0->setVolume(1.0f);
+    }
+    if (auto* t1 = engine.getTrack(1))
+    {
+        EXPECT(t1->loadSF2(sf2File, 73));
+        t1->setVolume(1.0f);
+    }
+
+    EXPECT(engine.loadAudioFile(tmpWav));
+    engine.setPreferLiveTracksMix(false);
+    engine.setPlaybackPosition(1.0);
+    engine.play();
+
+    // Render 2 blocks in Master WAV mode at t=1.0s
+    juce::AudioBuffer<float> blk(2, blockSize);
+    for (int b = 0; b < 2; ++b)
+    {
+        blk.clear();
+        juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+        engine.processAudioBlock(nullptr, 0, info);
+    }
+
+    // Switch mid-song from Master WAV -> Live Mix!
+    // Leave both tracks unmuted during setPreferLiveTracksMix(true) so state-chase restores both tracks,
+    // then isolate Track 0 (CC10=20 L) and verify immediate sustained left-panned audio.
+    engine.setPreferLiveTracksMix(true);
+    if (auto* t1 = engine.getTrack(1))
+        t1->setMute(true);
+
+    juce::AudioBuffer<float> liveLeft(2, blockSize * 12);
+    liveLeft.clear();
+    for (int b = 0; b < 12; ++b)
+    {
+        blk.clear();
+        juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+        engine.processAudioBlock(nullptr, 0, info);
+        liveLeft.copyFrom(0, b * blockSize, blk, 0, 0, blockSize);
+        liveLeft.copyFrom(1, b * blockSize, blk, 1, 0, blockSize);
+    }
+    const float rmsLeftL = liveLeft.getRMSLevel(0, blockSize * 2, blockSize * 10);
+    const float rmsLeftR = liveLeft.getRMSLevel(1, blockSize * 2, blockSize * 10);
+    std::cout << "    State-chase L track: rmsL=" << rmsLeftL << ", rmsR=" << rmsLeftR << std::endl;
+    EXPECT(rmsLeftL > 0.005f);
+    EXPECT(rmsLeftL > 1.5f * rmsLeftR);
+
+    // Repeat mid-song switch from Master WAV -> Live Mix and isolate Track 1 (CC10=108 R) cleanly
+    engine.setPreferLiveTracksMix(false);
+    engine.setPlaybackPosition(1.0);
+    if (auto* t0 = engine.getTrack(0))
+        t0->setMute(false);
+    if (auto* t1 = engine.getTrack(1))
+        t1->setMute(false);
+    for (int b = 0; b < 2; ++b)
+    {
+        blk.clear();
+        juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+        engine.processAudioBlock(nullptr, 0, info);
+    }
+    engine.setPreferLiveTracksMix(true);
+    if (auto* t0 = engine.getTrack(0))
+        t0->setMute(true);
+
+    juce::AudioBuffer<float> liveRight(2, blockSize * 12);
+    liveRight.clear();
+    for (int b = 0; b < 12; ++b)
+    {
+        blk.clear();
+        juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+        engine.processAudioBlock(nullptr, 0, info);
+        liveRight.copyFrom(0, b * blockSize, blk, 0, 0, blockSize);
+        liveRight.copyFrom(1, b * blockSize, blk, 1, 0, blockSize);
+    }
+    const float rmsRightL = liveRight.getRMSLevel(0, blockSize * 2, blockSize * 10);
+    const float rmsRightR = liveRight.getRMSLevel(1, blockSize * 2, blockSize * 10);
+    std::cout << "    State-chase R track: rmsL=" << rmsRightL << ", rmsR=" << rmsRightR << std::endl;
+    EXPECT(rmsRightR > 0.005f);
+    EXPECT(rmsRightR > 1.5f * rmsRightL);
+
+    engine.stop();
+    tmpWav.deleteFile();
+}
+
+//==============================================================================
+// G21A-04: Genre-Aware Aux REV Hall Seeding + Non-Dry Tail (> 250 ms) & No Double-Reverb
+//==============================================================================
+void runGate21A04_GenreAwareAuxReverbSeedingAndNonDryTail()
+{
+    std::cout << "--- G21A-04: Genre-Aware Aux REV Seeding & Hall Tail ---" << std::endl;
+
+    const auto busParams = mmg::AudioEngine::computeDefaultAuxReverbBusParams("cinematic");
+    EXPECT(busParams.roomSize >= 0.75f);
+    EXPECT(busParams.damping >= 0.30f && busParams.damping <= 0.55f);
+
+    const float stringsSeed = mmg::AudioEngine::computeDefaultAuxReverbSeed("cinematic", "Strings", 48, 0);
+    const float hornsSeed = mmg::AudioEngine::computeDefaultAuxReverbSeed("cinematic", "French Horns", 60, 1);
+    const float choirSeed = mmg::AudioEngine::computeDefaultAuxReverbSeed("cinematic", "Choir", 52, 2);
+    const float timpaniSeed = mmg::AudioEngine::computeDefaultAuxReverbSeed("cinematic", "Timpani (Drums)", 47, 9);
+    const float bassSeed = mmg::AudioEngine::computeDefaultAuxReverbSeed("cinematic", "Contrabass", 43, 3);
+
+    EXPECT(stringsSeed >= 0.24f && stringsSeed <= 0.35f);
+    EXPECT(hornsSeed >= 0.24f && hornsSeed <= 0.35f);
+    EXPECT(choirSeed >= 0.24f && choirSeed <= 0.35f);
+    EXPECT_NEAR(timpaniSeed, 0.15f, 0.02f);
+    EXPECT(bassSeed <= 0.08f);
+
+    const juce::File sf2File = findDefaultGmSoundFontForSlice21();
+    EXPECT(sf2File.existsAsFile());
+    if (!sf2File.existsAsFile())
+        return;
+
+    constexpr double sr = 44100.0;
+    constexpr int blockSize = 512;
+    constexpr int tpq = 960;
+
+    // Short staccato orchestral brass burst (0..0.25s) followed by 1.25s tail window
+    juce::MidiFile midi;
+    midi.setTicksPerQuarterNote(tpq);
+    {
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0); // 120 BPM
+        midi.addTrack(tempoSeq);
+
+        juce::MidiMessageSequence seq;
+        seq.addEvent(juce::MidiMessage::programChange(1, 61), 0.0);
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 7, 120), 0.0);
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 11, 120), 0.0);
+        seq.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8)115), 0.0);
+        seq.addEvent(juce::MidiMessage::noteOn(1, 67, (juce::uint8)112), 0.0);
+        seq.addEvent(juce::MidiMessage::noteOff(1, 60), tpq * 0.5); // 0.25 s
+        seq.addEvent(juce::MidiMessage::noteOff(1, 67), tpq * 0.5);
+        // Keep MIDI timeline alive to 1.5s with a silent CC event so transport stays active
+        seq.addEvent(juce::MidiMessage::controllerEvent(1, 64, 0), tpq * 3.0);
+        seq.updateMatchedPairs();
+        midi.addTrack(seq);
+    }
+
+    auto renderWithAux = [&](float sendA, bool muteAuxReturnA, float& outMaxAuxMeter) {
+        mmg::AudioEngine eng;
+        eng.prepareToPlay(blockSize, sr);
+        eng.loadMidiData(midi, false);
+        eng.setPreferLiveTracksMix(true);
+        eng.setAuxReverbSize(busParams.roomSize);
+        eng.setAuxReverbDamping(busParams.damping);
+        eng.setAuxReturnLevel(0, 1.0f);
+        eng.setAuxReturnMuted(0, muteAuxReturnA);
+        if (auto* t0 = eng.getTrack(0))
+        {
+            EXPECT(t0->loadSF2(sf2File, 61));
+            t0->setVolume(1.0f);
+            t0->setAuxSendLevel(0, sendA);
+        }
+        eng.play();
+
+        const int totalBlocks = static_cast<int>(std::ceil((1.5 * sr) / blockSize));
+        juce::AudioBuffer<float> rec(2, totalBlocks * blockSize);
+        rec.clear();
+        juce::AudioBuffer<float> blk(2, blockSize);
+        outMaxAuxMeter = 0.0f;
+
+        for (int b = 0; b < totalBlocks; ++b)
+        {
+            blk.clear();
+            juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+            eng.processAudioBlock(nullptr, 0, info);
+            rec.copyFrom(0, b * blockSize, blk, 0, 0, blockSize);
+            rec.copyFrom(1, b * blockSize, blk, 1, 0, blockSize);
+            const auto auxLvl = eng.getAuxReturnStereoLevels(0);
+            outMaxAuxMeter = juce::jmax(outMaxAuxMeter, juce::jmax(auxLvl.peakL, auxLvl.peakR));
+        }
+        eng.stop();
+        return rec;
+    };
+
+    float wetAuxMeter = 0.0f;
+    auto wetBuf = renderWithAux(hornsSeed, false, wetAuxMeter);
+    EXPECT(wetAuxMeter > 0.005f);
+
+    // Measure reverb tail energy well past 250 ms after note-off (0.25s + 0.35s = 0.60s .. 1.10s)
+    const int tailStart = static_cast<int>(0.60 * sr);
+    const int tailLen = static_cast<int>(0.50 * sr);
+    const float wetTailRms = wetBuf.getRMSLevel(0, tailStart, tailLen);
+    EXPECT(wetTailRms > 0.002f);
+
+    // Verify liveMixRoomReverb is bypassed when sendA > 0 (muting Aux Return A leaves pure dry SF2 with much lower tail)
+    float mutedAuxMeter = 0.0f;
+    auto bypassedBuf = renderWithAux(hornsSeed, true, mutedAuxMeter);
+    const float bypassedTailRms = bypassedBuf.getRMSLevel(0, tailStart, tailLen);
+    EXPECT(wetTailRms > bypassedTailRms * 3.0f);
+}
+
+//==============================================================================
+// G21A-05: Manual Synth Override Zero-Regression (studio:* / analog:*)
+//==============================================================================
+void runGate21A05_ManualSynthOverrideZeroRegression()
+{
+    std::cout << "--- G21A-05: Manual Synth Override Zero-Regression ---" << std::endl;
+
+    constexpr double sr = 44100.0;
+    constexpr int blockSize = 512;
+    const char* presets[] = {
+        "studio:section_brass_horns",
+        "studio:warm_string_ensemble",
+        "analog:gfunk_whine_lead"
+    };
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(blockSize, sr);
+    for (int i = 0; i < 3; ++i)
+    {
+        while (engine.getNumTracks() <= i)
+            engine.addTrack("Track " + juce::String(engine.getNumTracks() + 1));
+
+        const juce::String presetId(presets[i]);
+        EXPECT(engine.loadTrackInstrument(i, presetId));
+        EXPECT(engine.isTrackUsingApolloAnalog(i));
+        EXPECT(engine.getTrackInstrumentId(i) == presetId);
+
+        auto* tr = engine.getTrack(i);
+        EXPECT(tr != nullptr);
+        if (tr != nullptr)
+        {
+            tr->setVolume(1.0f);
+            tr->noteOn(60 + i * 2, 0.85f);
+            juce::AudioBuffer<float> buf(2, blockSize * 10);
+            buf.clear();
+            juce::AudioBuffer<float> blk(2, blockSize);
+            for (int b = 0; b < 10; ++b)
+            {
+                blk.clear();
+                tr->renderNextBlock(blk, 0, blockSize);
+                buf.copyFrom(0, b * blockSize, blk, 0, 0, blockSize);
+                buf.copyFrom(1, b * blockSize, blk, 1, 0, blockSize);
+            }
+            tr->noteOff(60 + i * 2);
+
+            bool allFinite = true;
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                const float* p = buf.getReadPointer(ch);
+                for (int s = 0; s < buf.getNumSamples(); ++s)
+                    if (!std::isfinite(p[s]))
+                        allFinite = false;
+            }
+            EXPECT(allFinite);
+            EXPECT(buf.getRMSLevel(0, blockSize, blockSize * 8) > 0.005f);
+        }
+    }
+}
+
+//==============================================================================
+// G21B-01: MasterChannelStrip Peak Hold & Clip Reset + Zero-Overlap at 1000x300
+//==============================================================================
+void runGate21B01_MasterChannelStripPeakAndClipReset()
+{
+    std::cout << "--- G21B-01: MasterChannelStrip Peak Hold & Clip Reset ---" << std::endl;
+
+    UI::MasterChannelStrip master;
+    master.setBounds(0, 0, 88, 300);
+
+    // 1. Non-clipped peak at -14.5 dB -> displays "-14.5 dB", not clipped
+    const float linMinus14_5 = UI::MixerFaderLaw::dbToLinear(-14.5f);
+    master.updateStereoLevels(linMinus14_5 * 0.5f, linMinus14_5 * 0.5f, linMinus14_5, linMinus14_5);
+    EXPECT(master.getDisplayedPeakDbLabel() == "-14.5 dB");
+    EXPECT(!master.isClipped());
+    EXPECT(master.getLevelMeter().getMaxPeakHoldLinear() > 0.18f);
+
+    // Clicking reset clears peak readout to "-inf" and zeroes LevelMeter peak hold
+    master.triggerClipResetClickForTest();
+    EXPECT(master.getDisplayedPeakDbLabel() == "-inf");
+    EXPECT_NEAR(master.getLevelMeter().getMaxPeakHoldLinear(), 0.0f, 1e-6);
+    EXPECT(!master.isClipped());
+
+    // 2. Clipped peak at 1.05f -> clipped latch active, positive dB badge
+    master.updateStereoLevels(0.75f, 0.72f, 1.05f, 0.92f);
+    EXPECT(master.isClipped());
+    EXPECT(master.getDisplayedPeakDbLabel().contains("CLIP"));
+    EXPECT(master.getDisplayedPeakDbLabel().contains("+"));
+
+    // Clicking reset clears BOTH clip latch AND peak hold readout to "-inf"
+    master.triggerClipResetClickForTest();
+    EXPECT(!master.isClipped());
+    EXPECT(master.getDisplayedPeakDbLabel() == "-inf");
+    EXPECT_NEAR(master.getLevelMeter().getMaxPeakHoldLinear(), 0.0f, 1e-6);
+
+    // 3. Zero-overlap verification at 1000x300 inside MixerComponent
+    Project::ProjectState state;
+    state.newProject();
+    state.getMixerNode().removeAllChildren(nullptr);
+    state.addMidiTrack("Strings", "gm_program:48");
+    state.addMidiTrack("Brass", "gm_program:61");
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, 44100.0);
+    UI::MixerComponent mixer;
+    mixer.bindToProject(state);
+    mixer.setAudioEngine(&engine);
+    mixer.setBounds(0, 0, 1000, 300);
+
+    auto* mStrip = mixer.getMasterStrip();
+    auto* retA = mixer.getReturnStrip(0);
+    auto* retB = mixer.getReturnStrip(1);
+    EXPECT(mStrip != nullptr && retA != nullptr && retB != nullptr);
+    if (mStrip && retA && retB)
+    {
+        EXPECT(!mStrip->getBounds().isEmpty());
+        EXPECT(!retA->getBounds().intersects(retB->getBounds()));
+        EXPECT(!retB->getBounds().intersects(mStrip->getBounds()));
+        EXPECT(mStrip->getRight() <= 1000 && mStrip->getBottom() <= 300);
+        // Internal MasterChannelStrip child controls zero-overlap
+        EXPECT(!mStrip->getVolumeSlider().getBounds().intersects(mStrip->getLevelMeter().getBounds()));
+        EXPECT(!mStrip->getMuteButton().getBounds().intersects(mStrip->getVolumeSlider().getBounds()));
+    }
+}
+
 } // namespace
 
 int main()
@@ -899,6 +1555,14 @@ int main()
     runGate04_OfflineRenderParityAndTail();
     runGate05_PersistenceUndoRedoAndLegacyDefaults();
     runGate06_HeadlessMixerComponentIntegration();
+
+    // Slice 21A + 21B Gates
+    runGate21A01_GmPreservationPolicy();
+    runGate21A02_Sf2QuadraticSwellPanBrightnessAndPolyphony();
+    runGate21A03_MidSongMasterWavToLiveMixStateChase();
+    runGate21A04_GenreAwareAuxReverbSeedingAndNonDryTail();
+    runGate21A05_ManualSynthOverrideZeroRegression();
+    runGate21B01_MasterChannelStripPeakAndClipReset();
 
     std::cout << "\n=== ApolloStudioMixerTests Summary: " << gPassed << " passed, " << gFailed << " failed ===" << std::endl;
     return gFailed == 0 ? 0 : 1;

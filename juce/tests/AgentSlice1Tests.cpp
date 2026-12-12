@@ -9154,6 +9154,92 @@ void testSlice17cStemKeySplitRoleDefaultsAndBedLabelGate()
 
     std::cout << "[PASS] Slice 17C G17-ROLE-5 passed!" << std::endl;
 }
+
+void testSlice21cOrchestralStemPromptAndSmartDefaultGate()
+{
+    std::cout << "[TEST] Slice 21C G21C-5: Orchestral + Stem Prompt, Pure-Rhythm Detection & Smart prompt_only Default..." << std::endl;
+
+    // 1. Cinematic Symphony fixture: Strings, Choir, Cello, Brass, Flute, Timpani (Drums)
+    {
+        AppState appState;
+        appState.setGenre("cinematic");
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+        ps.addMidiTrack("Strings", "gm_program:48");
+        ps.addMidiTrack("Choir", "gm_program:52");
+        ps.addMidiTrack("Cello", "gm_program:42");
+        ps.addMidiTrack("Brass", "gm_program:61");
+        ps.addMidiTrack("Flute", "gm_program:73");
+        auto timpNode = ps.addMidiTrack("Timpani (Drums)", "gm_program:47");
+        if (timpNode.isValid())
+            timpNode.setProperty(Project::IDs::midiChannel, 9, nullptr);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 44100.0);
+        VisualizationPanel viz(appState, engine);
+        viz.setBounds(0, 0, 1100, 720);
+
+        EXPECT(viz.hasPureRhythmSectionTracks() == false);
+
+        // Orchestral brass prompt front-loads French horns and omits funk/soul stabs
+        const juce::String cinematicBrass = VisualizationPanel::defaultPromptForStemRole("brass", "cinematic");
+        EXPECT(cinematicBrass.contains("French horns"));
+        EXPECT(!cinematicBrass.containsIgnoreCase("punchy soulful"));
+        EXPECT(!cinematicBrass.containsIgnoreCase("stabs"));
+
+        // Other orchestral genres & roles produce orchestral prompts
+        EXPECT(VisualizationPanel::defaultPromptForStemRole("brass", "classical").contains("French horns"));
+        EXPECT(VisualizationPanel::defaultPromptForStemRole("brass", "orchestral").contains("French horns"));
+        EXPECT(VisualizationPanel::defaultPromptForStemRole("brass", "film_score").contains("French horns"));
+        EXPECT(VisualizationPanel::defaultPromptForStemRole("brass", "symphony").contains("French horns"));
+        EXPECT(VisualizationPanel::defaultPromptForStemRole("strings", "cinematic").containsIgnoreCase("orchestral"));
+        EXPECT(VisualizationPanel::defaultPromptForStemRole("woodwinds", "cinematic").containsIgnoreCase("orchestral"));
+        EXPECT(VisualizationPanel::defaultPromptForStemRole("choir", "cinematic").containsIgnoreCase("choir"));
+
+        // Smart conditioning default resolves to prompt_only when 0 pure rhythm tracks exist
+        const auto orchBrassDef = VisualizationPanel::resolveDefaultStemSettingsForRole(
+            "brass", "balanced", viz.hasPureRhythmSectionTracks());
+        EXPECT(orchBrassDef.conditioningMode == "prompt_only");
+        EXPECT(std::abs(orchBrassDef.conditioningMixLevel) < 1e-6);
+
+        // Bed description confirms 0 rhythm tracks (Timpani excluded)
+        const juce::String desc = viz.describeStemBed("brass", "drums_bass_only");
+        EXPECT(desc.contains("0 rhythm tracks"));
+    }
+
+    // 2. G-Funk Drum-Kit + Bass fixture keeps drums_bass_only and "punchy soulful" prompt
+    {
+        AppState appState;
+        appState.setGenre("g_funk");
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+        auto drumNode = ps.addMidiTrack("West Coast Bounce Kit", "studio:gm_808_drum_kit");
+        if (drumNode.isValid())
+            drumNode.setProperty(Project::IDs::midiChannel, 9, nullptr);
+        ps.addMidiTrack("Synth Bass", "analog:moog_sub_bass");
+        ps.addMidiTrack("Rhodes (Keys)", "studio:rhodes_mk1");
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 44100.0);
+        VisualizationPanel viz(appState, engine);
+        viz.setBounds(0, 0, 1100, 720);
+
+        EXPECT(viz.hasPureRhythmSectionTracks() == true);
+
+        const juce::String gfunkBrass = VisualizationPanel::defaultPromptForStemRole("brass", "g_funk");
+        EXPECT(gfunkBrass.contains("punchy soulful"));
+        EXPECT(!gfunkBrass.contains("French horns"));
+
+        const auto gfunkBrassDef = VisualizationPanel::resolveDefaultStemSettingsForRole(
+            "brass", "balanced", viz.hasPureRhythmSectionTracks());
+        EXPECT(gfunkBrassDef.conditioningMode == "drums_bass_only");
+        EXPECT(std::abs(gfunkBrassDef.conditioningMixLevel - 0.25) < 1e-6);
+    }
+
+    std::cout << "[PASS] Slice 21C G21C-5 passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -9245,6 +9331,8 @@ int main()
     testSlice17aMasterGlueCrashHardeningUiGates();
     resetStore();
     testSlice17cStemKeySplitRoleDefaultsAndBedLabelGate();
+    resetStore();
+    testSlice21cOrchestralStemPromptAndSmartDefaultGate();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

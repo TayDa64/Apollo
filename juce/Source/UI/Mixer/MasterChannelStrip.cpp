@@ -8,7 +8,6 @@ namespace UI
     {
         const juce::Colour kMasterAccent(0xFFFFB74D);
         const juce::Colour kClipActiveRed(0xFFFF2A2A);
-        const juce::Colour kClipIdleSurface(0xFF2B1F22);
 
         juce::String formatPeakDbfs(float linearPeak)
         {
@@ -33,21 +32,12 @@ namespace UI
         headerLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
         addAndMakeVisible(headerLabel);
 
-        // Live Peak dBFS readout
-        peakDbLabel.setText("-inf", juce::dontSendNotification);
-        peakDbLabel.setJustificationType(juce::Justification::centred);
-        peakDbLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-        peakDbLabel.setColour(juce::Label::backgroundColourId, AppColours::surfaceSunken);
-        peakDbLabel.setFont(juce::Font(juce::FontOptions(9.5f, juce::Font::bold)));
-        peakDbLabel.setTooltip("Master Bus Peak Hold (dBFS)");
-        addAndMakeVisible(peakDbLabel);
-
-        // Clickable CLIP latch indicator
-        clipButton.setButtonText("CLIP");
-        clipButton.setTooltip("Master Clip Latch (click to reset)");
-        clipButton.setWantsKeyboardFocus(false);
-        clipButton.onClick = [this]() { clearClip(); };
-        addAndMakeVisible(clipButton);
+        // Single full-width clickable Peak Hold / Clip Reset button
+        peakResetButton.setButtonText("-inf");
+        peakResetButton.setTooltip("Master Peak Hold (click to reset peak & clip)");
+        peakResetButton.setWantsKeyboardFocus(false);
+        peakResetButton.onClick = [this]() { clearClip(); };
+        addAndMakeVisible(peakResetButton);
 
         // Master Mute button
         muteButton.setButtonText("M");
@@ -83,7 +73,11 @@ namespace UI
         addAndMakeVisible(volumeSlider);
 
         // Stereo Level Meter
-        levelMeter.onClipCleared = [this]() { updatePeakAndClipUi(); };
+        levelMeter.onClipCleared = [this]()
+        {
+            heldPeakLinear = levelMeter.getMaxPeakHoldLinear();
+            updatePeakAndClipUi();
+        };
         addAndMakeVisible(levelMeter);
 
         // Live Fader dB value readout
@@ -110,19 +104,25 @@ namespace UI
     void MasterChannelStrip::updatePeakAndClipUi()
     {
         const bool clipped = levelMeter.isClipped();
-        clipButton.setColour(juce::TextButton::buttonColourId,
-                             clipped ? kClipActiveRed : kClipIdleSurface);
-        clipButton.setColour(juce::TextButton::textColourOffId,
-                             clipped ? juce::Colours::white : AppColours::textDisabled);
-
         const float peakLin = juce::jmax(heldPeakLinear, levelMeter.getMaxPeakHoldLinear());
-        peakDbLabel.setText(formatPeakDbfs(peakLin), juce::dontSendNotification);
+
         if (clipped)
-            peakDbLabel.setColour(juce::Label::textColourId, kClipActiveRed);
-        else if (peakLin > 0.707f) // > -3 dBFS
-            peakDbLabel.setColour(juce::Label::textColourId, kMasterAccent);
+        {
+            const float db = 20.0f * std::log10(juce::jmax(1.0f, peakLin));
+            const float rounded = juce::jmax(0.0f, std::round(db * 10.0f) * 0.1f);
+            peakResetButton.setButtonText("CLIP +" + juce::String(rounded, 1));
+            peakResetButton.setColour(juce::TextButton::buttonColourId, kClipActiveRed);
+            peakResetButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+        }
         else
-            peakDbLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+        {
+            peakResetButton.setButtonText(formatPeakDbfs(peakLin));
+            peakResetButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceSunken);
+            if (peakLin > 0.707f) // > -3 dBFS
+                peakResetButton.setColour(juce::TextButton::textColourOffId, kMasterAccent);
+            else
+                peakResetButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+        }
     }
 
     void MasterChannelStrip::setMasterVolumeLinear(float linearGain, juce::NotificationType notification)
@@ -192,8 +192,8 @@ namespace UI
 
     void MasterChannelStrip::clearClip() noexcept
     {
-        heldPeakLinear = levelMeter.getMaxPeakHoldLinear();
-        levelMeter.clearClip();
+        heldPeakLinear = 0.0f;
+        levelMeter.clearPeakAndClip();
         updatePeakAndClipUi();
     }
 
@@ -284,12 +284,9 @@ namespace UI
         headerLabel.setBounds(area.removeFromTop(18));
         area.removeFromTop(3);
 
-        // Peak dBFS readout + clickable CLIP button row
+        // Single full-width clickable Peak Hold / Clip Reset button
         auto peakRow = area.removeFromTop(18);
-        auto clipArea = peakRow.removeFromRight(34);
-        peakRow.removeFromRight(3);
-        peakDbLabel.setBounds(peakRow);
-        clipButton.setBounds(clipArea);
+        peakResetButton.setBounds(peakRow);
         area.removeFromTop(3);
 
         // Master Mute button

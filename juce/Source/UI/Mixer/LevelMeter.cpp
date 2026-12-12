@@ -179,6 +179,24 @@ namespace UI
         }
     }
 
+    void LevelMeter::clearPeakAndClip() noexcept
+    {
+        const bool wasActive = clippedL || clippedR || peakHoldL > 0.0f || peakHoldR > 0.0f;
+        peakHoldL = 0.0f;
+        peakHoldR = 0.0f;
+        peakHoldTimerL = 0.0f;
+        peakHoldTimerR = 0.0f;
+        clippedL = false;
+        clippedR = false;
+        if (wasActive)
+        {
+            if (isShowing())
+                repaint();
+            if (onClipCleared)
+                onClipCleared();
+        }
+    }
+
     void LevelMeter::reset() noexcept
     {
         targetRmsL = 0.0f;

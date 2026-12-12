@@ -5556,16 +5556,64 @@ juce::String formatStemBedTrackList(const juce::StringArray& names)
     return out;
 }
 
-juce::String defaultPromptForStemRole(const juce::String& role)
+bool isOrchestralStemGenre(const juce::String& genre)
+{
+    const auto g = genre.trim().toLowerCase();
+    return g.contains("cinematic")
+        || g.contains("classical")
+        || g.contains("orchestral")
+        || g.contains("film_score")
+        || g.contains("film score")
+        || g.contains("symphon")
+        || g.contains("soundtrack");
+}
+
+bool isBuiltInDefaultStemPrompt(const juce::String& prompt, const juce::String& genre = {})
+{
+    const auto trimmed = prompt.trim();
+    if (trimmed.isEmpty())
+        return true;
+
+    static const char* const kRoles[] = {
+        "lead", "strings", "pad", "brass", "vocal_texture", "choir", "woodwinds", "guitar", "solo"
+    };
+    for (const char* role : kRoles)
+    {
+        if (trimmed == VisualizationPanel::defaultPromptForStemRole(role, {})
+            || trimmed == VisualizationPanel::defaultPromptForStemRole(role, "cinematic")
+            || (genre.isNotEmpty() && trimmed == VisualizationPanel::defaultPromptForStemRole(role, genre)))
+            return true;
+    }
+    return false;
+}
+} // namespace
+
+juce::String VisualizationPanel::defaultPromptForStemRole(const juce::String& role, const juce::String& genre)
 {
     const auto normalized = role.trim().toLowerCase();
+    if (isOrchestralStemGenre(genre))
+    {
+        if (normalized == "brass")
+            return "epic orchestral French horns, trumpets, and trombones playing rich legato brass fanfare and warm symphonic horn chords";
+        if (normalized == "strings")
+            return "lush orchestral string ensemble with expressive legato violins, violas, and warm cello swells in a concert hall";
+        if (normalized == "woodwinds")
+            return "warm orchestral woodwinds with expressive legato flutes, oboes, and clarinets in a concert hall";
+        if (normalized == "choir" || normalized == "vocal_texture")
+            return "ethereal symphonic choir with warm sustained legato choral harmonies in a concert hall";
+        if (normalized == "pad")
+            return "warm cinematic orchestral string and choral pad swell with lush concert hall ambience";
+        if (normalized == "lead" || normalized == "solo")
+            return "expressive solo orchestral horn and violin melody with lyrical legato phrasing and concert hall air";
+    }
+
     if (normalized == "lead")
         return "expressive analog synth lead melody with smooth portamento and warm saturation";
     if (normalized == "pad")
         return "lush warm atmospheric synth pad swell with gentle stereo movement";
     if (normalized == "brass")
         return "punchy soulful brass section stabs and warm horn harmonies";
-    if (normalized == "vocal_texture")
+    if (normalized == "vocal_texture" || normalized == "choir")
         return "ethereal soulful vocal harmonies and airy choir texture";
     if (normalized == "guitar")
         return "clean expressive electric guitar chords and melodic fills with warm amp tone";
@@ -5573,24 +5621,6 @@ juce::String defaultPromptForStemRole(const juce::String& role)
         return "expressive melodic solo improvisation with dynamic phrasing and room air";
     return "expressive soulful acoustic strings swell with warm room air";
 }
-
-bool isBuiltInDefaultStemPrompt(const juce::String& prompt)
-{
-    const auto trimmed = prompt.trim();
-    if (trimmed.isEmpty())
-        return true;
-
-    static const char* const kRoles[] = {
-        "lead", "strings", "pad", "brass", "vocal_texture", "guitar", "solo"
-    };
-    for (const char* role : kRoles)
-    {
-        if (trimmed == defaultPromptForStemRole(role))
-            return true;
-    }
-    return false;
-}
-} // namespace
 
 bool VisualizationPanel::isMelodicTimbralStemRole(const juce::String& role) noexcept
 {
@@ -5613,14 +5643,24 @@ bool VisualizationPanel::isMelodicTimbralStemRole(const juce::String& role) noex
 
 VisualizationPanel::StemRoleDefaults VisualizationPanel::resolveDefaultStemSettingsForRole(
     const juce::String& role,
-    const juce::String& bedFollowPreset)
+    const juce::String& bedFollowPreset,
+    bool hasPureRhythmTracks)
 {
     StemRoleDefaults out;
     const bool isMelodicTimbral = isMelodicTimbralStemRole(role);
     const juce::String preset = normalizeStemBedFollowPreset(bedFollowPreset);
 
-    out.conditioningMode = isMelodicTimbral ? "drums_bass_only" : "rhythm_bed";
     out.bedFollowPreset = preset;
+
+    if (isMelodicTimbral && !hasPureRhythmTracks)
+    {
+        out.conditioningMode = "prompt_only";
+        out.conditioningMixLevel = 0.0;
+        out.guidanceScale = 10.0;
+        return out;
+    }
+
+    out.conditioningMode = isMelodicTimbral ? "drums_bass_only" : "rhythm_bed";
 
     if (preset == "independent")
     {
@@ -5681,6 +5721,30 @@ bool VisualizationPanel::hasMatchingMidiTrackForRole(const juce::String& role) c
         const juce::String trackName = resolveStemTrackDisplayName(child, i);
         const juce::String instrumentId = resolveStemTrackInstrumentId(child);
         if (mmg::AudioEngine::doesTrackMatchStemRole(trackName, instrumentId, normalizedRole))
+            return true;
+    }
+    return false;
+}
+
+bool VisualizationPanel::hasPureRhythmSectionTracks() const
+{
+    auto mixer = appState.getProjectState().getMixerNode();
+    for (int i = 0; i < mixer.getNumChildren(); ++i)
+    {
+        const auto child = mixer.getChild(i);
+        if (!child.hasType(Project::IDs::TRACK))
+            continue;
+        if (Project::ProjectState::isAudioTrack(child))
+            continue;
+        if ((bool)child.getProperty(Project::IDs::mute, false))
+            continue;
+
+        const juce::String trackName = resolveStemTrackDisplayName(child, i);
+        const juce::String instrumentId = resolveStemTrackInstrumentId(child);
+        const int midiChannel = child.hasProperty(Project::IDs::midiChannel)
+            ? (int)child.getProperty(Project::IDs::midiChannel)
+            : (int)child.getProperty(Project::IDs::index, i);
+        if (mmg::AudioEngine::isTrackPureRhythmSection(trackName, instrumentId, midiChannel))
             return true;
     }
     return false;
@@ -5820,12 +5884,16 @@ void VisualizationPanel::openNeuralStemRequestDialog()
         NeuralStemRequestContent(
             int initStartBar,
             int initDurationBars,
+            juce::String initGenre,
+            std::function<bool()> hasPureRhythmCb,
             std::function<juce::String(const juce::String&, const juce::String&)> describeBedCb,
             std::function<bool(const juce::String&)> hasMatchingMidiCb,
             std::function<void(const VisualizationPanel::NeuralStemUiRequest&)> onSubmitCb,
             std::function<void()> onSetupCb,
             std::function<void()> onCancelCb)
-            : describeBed(std::move(describeBedCb)),
+            : genre(std::move(initGenre)),
+              hasPureRhythm(std::move(hasPureRhythmCb)),
+              describeBed(std::move(describeBedCb)),
               hasMatchingMidi(std::move(hasMatchingMidiCb)),
               onSubmit(std::move(onSubmitCb)),
               onSetup(std::move(onSetupCb)),
@@ -5848,8 +5916,8 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             roleCombo.setColour(juce::ComboBox::textColourId, AppColours::textPrimary);
             roleCombo.setColour(juce::ComboBox::outlineColourId, AppColours::inputBorder);
             roleCombo.onChange = [this]() {
-                if (isBuiltInDefaultStemPrompt(promptEditor.getText()))
-                    promptEditor.setText(defaultPromptForStemRole(getSelectedRoleId()), juce::dontSendNotification);
+                if (isBuiltInDefaultStemPrompt(promptEditor.getText(), genre))
+                    promptEditor.setText(VisualizationPanel::defaultPromptForStemRole(getSelectedRoleId(), genre), juce::dontSendNotification);
                 if (!userOverrodeConditioning)
                     applySmartConditioningDefaultForRole();
                 updateBedPreview();
@@ -5912,7 +5980,7 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             promptEditor.setTextToShowWhenEmpty(
                 "Describe the neural stem timbre, phrasing, and space...",
                 AppColours::textSecondary.withAlpha(0.75f));
-            promptEditor.setText(defaultPromptForStemRole(getSelectedRoleId()),
+            promptEditor.setText(VisualizationPanel::defaultPromptForStemRole(getSelectedRoleId(), genre),
                                  juce::dontSendNotification);
             addAndMakeVisible(promptEditor);
 
@@ -5972,13 +6040,14 @@ void VisualizationPanel::openNeuralStemRequestDialog()
                 req.role = getSelectedRoleId();
                 req.prompt = promptEditor.getText().trim();
                 if (req.prompt.isEmpty())
-                    req.prompt = defaultPromptForStemRole(req.role);
+                    req.prompt = VisualizationPanel::defaultPromptForStemRole(req.role, genre);
                 req.startBar = juce::jmax(1, startBarEditor.getText().trim().getIntValue());
                 const int rawLen = lengthBarsEditor.getText().trim().getIntValue();
                 req.durationBars = juce::jlimit(1, 32, rawLen > 0 ? rawLen : 8);
                 req.conditioningMode = getSelectedConditioningMode();
                 req.bedFollowPreset = getSelectedBedFollowPreset();
-                const auto presetDefaults = VisualizationPanel::resolveDefaultStemSettingsForRole(req.role, req.bedFollowPreset);
+                const auto presetDefaults = VisualizationPanel::resolveDefaultStemSettingsForRole(
+                    req.role, req.bedFollowPreset, hasPureRhythm ? hasPureRhythm() : true);
                 if (req.conditioningMode == "prompt_only")
                 {
                     req.conditioningMixLevel = 0.0;
@@ -6099,8 +6168,14 @@ void VisualizationPanel::openNeuralStemRequestDialog()
         void applySmartConditioningDefaultForRole()
         {
             const auto defaults = VisualizationPanel::resolveDefaultStemSettingsForRole(
-                getSelectedRoleId(), getSelectedBedFollowPreset());
-            const int targetId = (defaults.conditioningMode == "drums_bass_only") ? 1 : 2;
+                getSelectedRoleId(), getSelectedBedFollowPreset(), hasPureRhythm ? hasPureRhythm() : true);
+            int targetId = 2;
+            if (defaults.conditioningMode == "drums_bass_only")
+                targetId = 1;
+            else if (defaults.conditioningMode == "full_mix")
+                targetId = 3;
+            else if (defaults.conditioningMode == "prompt_only")
+                targetId = 4;
             condCombo.setSelectedId(targetId, juce::dontSendNotification);
         }
 
@@ -6127,6 +6202,8 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             muteMatchingToggle.setToggleState(hasMatch, juce::dontSendNotification);
         }
 
+        juce::String genre;
+        std::function<bool()> hasPureRhythm;
         std::function<juce::String(const juce::String&, const juce::String&)> describeBed;
         std::function<bool(const juce::String&)> hasMatchingMidi;
         std::function<void(const VisualizationPanel::NeuralStemUiRequest&)> onSubmit;
@@ -6187,6 +6264,12 @@ void VisualizationPanel::openNeuralStemRequestDialog()
     auto* content = new NeuralStemRequestContent(
         defaultStartBar,
         defaultDurationBars,
+        appState.getGenre(),
+        [safeThis]() -> bool {
+            if (safeThis == nullptr)
+                return false;
+            return safeThis->hasPureRhythmSectionTracks();
+        },
         [safeThis](const juce::String& role, const juce::String& mode) -> juce::String {
             if (safeThis == nullptr)
                 return "No audio bed - text prompt only";

@@ -45,6 +45,19 @@ DEFAULT_CHECKPOINT_REPO = "ACE-Step/ACE-Step-v1-3.5B"
 DEFAULT_LICENSE_ID = "Apache-2.0"
 DEFAULT_IDLE_OFFLOAD_SECONDS = 420  # 7 minutes default; user-extendable live
 
+
+def compute_script_sha256(script_path: Optional[Path] = None) -> str:
+    """Return first 16 lowercase hex chars of SHA-256 of the server script (or '' if unreadable)."""
+    target = script_path if script_path is not None else Path(__file__)
+    try:
+        data = target.read_bytes()
+    except OSError:
+        return ""
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+SCRIPT_SHA256: str = compute_script_sha256()
+
 DEFAULT_NEGATIVE_PROMPT = (
     "drums, drum kit, kick drum, snare, hi-hat, percussion, "
     "bassline, sub bass, full band mix, rhythm section, crowd noise"
@@ -198,10 +211,31 @@ ROLE_PROMPTS: Dict[str, str] = {
 # Backward-compatible alias preserved for Slice 12/15/16A callers.
 STEM_ROLE_STYLE_HINTS: Dict[str, str] = ROLE_PROMPTS
 
+ORCHESTRAL_GENRES = frozenset(
+    {
+        "cinematic",
+        "classical",
+        "orchestral",
+        "film_score",
+        "symphony",
+        "symphonic",
+        "soundtrack",
+    }
+)
+
+ORCHESTRAL_ROLE_PROMPTS: Dict[str, str] = {
+    "brass": (
+        "orchestral French horns, trumpets, and trombones playing rich legato brass fanfare "
+        "and warm symphonic horn chords, warm symphonic brass ensemble only, "
+        "smooth resonant hall breath articulation"
+    ),
+}
+
 ROLE_NEGATIVE_PROMPTS: Dict[str, str] = {
     "brass": (
         "piano, electric piano, rhodes, wurlitzer, keyboard, keys, organ, clavinet, synth keys, "
         "acoustic guitar, electric guitar, strings, choir, vocals, "
+        "bell, tubular bells, chimes, gong, timpani, "
         + DEFAULT_NEGATIVE_PROMPT
     ),
     "strings": (
@@ -1080,7 +1114,11 @@ def build_stem_caption(
         bpm_val = 120.0
 
     norm_key, norm_mode = normalize_key_and_mode(key, mode)
-    role_prompt = ROLE_PROMPTS.get(norm_role, f"solo {norm_role} instrument stem only")
+    genre_key = re.sub(r"[\s\-]+", "_", genre_clean.lower()).strip("_")
+    if genre_key in ORCHESTRAL_GENRES and norm_role in ORCHESTRAL_ROLE_PROMPTS:
+        role_prompt = ORCHESTRAL_ROLE_PROMPTS[norm_role]
+    else:
+        role_prompt = ROLE_PROMPTS.get(norm_role, f"solo {norm_role} instrument stem only")
 
     parts = [
         role_prompt,
@@ -1470,6 +1508,7 @@ class AceStepRuntime:
             "requests_served": int(self.requests_served),
             "active_requests": int(self.active_requests),
             "role_adherence_version": ROLE_ADHERENCE_VERSION,
+            "script_sha256": SCRIPT_SHA256,
             "pid": os.getpid(),
         }
 
@@ -2180,6 +2219,9 @@ def create_app(
     def generate_stem(
         raw_body: Dict[str, Any] = Body(...),
         authorization: Optional[str] = Header(default=None),
+        x_apollo_conditioning_mode: Optional[str] = Header(
+            default=None, alias="X-Apollo-Conditioning-Mode"
+        ),
     ) -> Dict[str, Any]:
         _check_auth(authorization)
         try:
@@ -2203,7 +2245,12 @@ def create_app(
             }
 
         try:
-            wav_bytes, gen_metadata = runtime.generate_wav_with_metadata(body.model_dump(mode="python"))
+            payload_dict = body.model_dump(mode="python")
+            if payload_dict.get("conditioning_mode") is None and x_apollo_conditioning_mode:
+                cleaned_mode = str(x_apollo_conditioning_mode).strip()
+                if cleaned_mode:
+                    payload_dict["conditioning_mode"] = cleaned_mode
+            wav_bytes, gen_metadata = runtime.generate_wav_with_metadata(payload_dict)
             try:
                 _, _, actual_sr, actual_frames = _inspect_wav_header(wav_bytes)
                 actual_duration = round(actual_frames / float(actual_sr), 4) if actual_sr > 0 else body.duration_seconds

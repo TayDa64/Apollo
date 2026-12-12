@@ -1224,7 +1224,13 @@ void AudioEngine::Track::handleProgramChange(int programNumber, int bankNumber)
         return;
     }
 
-    sf2Instrument->allNotesOff();
+    if (presetIndex == sf2Instrument->getActivePreset())
+        return;
+
+    // Silence active voices on preset change without firing CC121 Reset All Controllers
+    // so per-track Stage Pan (CC10), Volume/Expression (CC7/CC11), Sustain (CC64),
+    // and Brightness (CC74) survive intact.
+    sf2Instrument->silenceActiveVoicesPreservingControllers();
     sf2Instrument->setActivePreset(presetIndex);
 
     auto presetInfo = sf2Instrument->getPresetInfo(presetIndex);
@@ -2529,6 +2535,344 @@ juce::Reverb::Parameters AudioEngine::getLiveMixRoomReverbParams() noexcept
     params.width      = 0.75f;
     params.freezeMode = 0.0f;
     return params;
+}
+
+bool AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(int midiProgram,
+                                                         int midiChannel,
+                                                         const juce::String& trackName,
+                                                         const juce::String& genre,
+                                                         const juce::String& candidatePresetId) noexcept
+{
+    try
+    {
+        const juce::String candLower = candidatePresetId.trim().toLowerCase();
+        // Only guard auto-routed procedural presets (studio:* / analog:*). Allow explicit non-synth
+        // targets (e.g. sampled expansions, SFZ, VST3) through if passed.
+        if (candLower.isNotEmpty()
+            && !candLower.startsWith("studio:")
+            && !candLower.startsWith("analog:"))
+        {
+            return false;
+        }
+
+        const juce::String nameLower = trackName.trim().toLowerCase();
+        const juce::String genreLower = genre.trim().toLowerCase();
+
+        const bool isOrchestralGenre = genreLower.contains("cinematic")
+            || genreLower.contains("classical")
+            || genreLower.contains("orchestral")
+            || genreLower.contains("film_score")
+            || genreLower.contains("film score")
+            || genreLower.contains("symphon");
+
+        const bool isTimpaniOrOrchPerc = (midiProgram == 47)
+            || nameLower.contains("timpani")
+            || nameLower.contains("tympani")
+            || nameLower.contains("kettledrum");
+
+        // Orchestral pitched percussion (e.g. Timpani GM 47 or "Timpani (Drums)" on Ch 9)
+        // always prefers sampled FluidR3_GM.sf2 over procedural drum kits.
+        if (isTimpaniOrOrchPerc)
+            return true;
+
+        // Genuine 808 / Moog / Sub synth bass roles should use procedural analog/studio synths
+        const bool isExplicit808 = nameLower.contains("808")
+            || nameLower.contains("909")
+            || candLower == "studio:808_sub_glide"
+            || candLower.contains("gm_808");
+        if (isExplicit808)
+            return false;
+
+        // GM Ch 9 (1-based Ch 10) Drum channel policy:
+        // Preserve FluidR3_GM for acoustic/orchestral/jazz/rock kits; allow synth kits in electronic/trap/hip-hop genres.
+        if (midiChannel == 9)
+        {
+            const bool isElectronicBeatGenre = genreLower.contains("trap")
+                || genreLower.contains("drill")
+                || genreLower.contains("house")
+                || genreLower.contains("edm")
+                || genreLower.contains("techno")
+                || genreLower.contains("dubstep")
+                || genreLower.contains("electronic")
+                || genreLower.contains("synthwave")
+                || genreLower.contains("g_funk")
+                || genreLower.contains("gfunk")
+                || genreLower.contains("boom_bap")
+                || genreLower.contains("hip_hop")
+                || genreLower.contains("hiphop")
+                || genreLower.contains("lofi")
+                || genreLower.contains("lo_fi")
+                || genreLower.contains("rnb")
+                || genreLower.contains("neo_soul");
+
+            if (isOrchestralGenre
+                || genreLower.contains("jazz")
+                || genreLower.contains("rock")
+                || genreLower.contains("acoustic")
+                || genreLower.contains("folk")
+                || genreLower.contains("blues")
+                || genreLower.contains("country")
+                || genreLower.contains("traditional")
+                || genreLower.contains("latin")
+                || genreLower.contains("reggae"))
+            {
+                return true;
+            }
+
+            if (!isElectronicBeatGenre && candLower == "studio:gm_acoustic_drum_kit")
+                return true;
+
+            return false;
+        }
+
+        // Genuine GM Synth Bass (38-39) or explicit Moog/Sub/Reese synth bass cues
+        if (midiProgram == 38 || midiProgram == 39)
+            return false;
+        if (!isOrchestralGenre
+            && (candLower == "analog:moog_sub_bass" || candLower == "analog:acid_303_bass")
+            && (nameLower.contains("moog") || nameLower.contains("sub") || nameLower.contains("synth")
+                || nameLower.contains("reese") || nameLower.contains("303") || nameLower.contains("acid")))
+        {
+            return false;
+        }
+
+        // Genuine GM Synth Brass (62-63) or explicit synth brass in non-orchestral genres
+        if (midiProgram == 62 || midiProgram == 63)
+            return false;
+        if (!isOrchestralGenre && nameLower.contains("synth") && nameLower.contains("brass"))
+            return false;
+
+        // Genuine GM Synth Leads (80-87) or explicit whine/talkbox/saw lead cues in non-orchestral genres
+        if (midiProgram >= 80 && midiProgram <= 87)
+            return false;
+        if (!isOrchestralGenre
+            && (nameLower.contains("whine") || nameLower.contains("talkbox")
+                || nameLower.contains("synth lead") || nameLower.contains("saw lead")
+                || candLower == "analog:gfunk_whine_lead" || candLower == "analog:talkbox_lead"))
+        {
+            return false;
+        }
+
+        // GM Synth Pads (88-95): allow analog pad in non-orchestral genres, preserve GM SF2 in orchestral genres
+        if (midiProgram >= 88 && midiProgram <= 95)
+            return isOrchestralGenre;
+
+        // Acoustic, orchestral, and sampled GM program ranges:
+        // 0..37  (Piano, Chromatic Perc, Organ, Guitar, Acoustic/Electric/Slap Bass)
+        // 40..61 (Strings, Ensemble, Choir, Timpani 47, Acoustic Brass 56..61)
+        // 64..79 (Reeds, Saxophones, Woodwinds, Pipes/Flutes)
+        // 105..119 (Ethnic & Sampled Percussion)
+        const bool isAcousticGmProgram =
+            (midiProgram >= 0 && midiProgram <= 37)
+            || (midiProgram >= 40 && midiProgram <= 61)
+            || (midiProgram >= 64 && midiProgram <= 79)
+            || (midiProgram >= 105 && midiProgram <= 119);
+        if (isAcousticGmProgram)
+            return true;
+
+        // Unknown program (< 0): preserve GM SF2 for orchestral genres or clearly acoustic track names
+        if (midiProgram < 0)
+        {
+            const bool hasExplicitSynthCue = nameLower.contains("synth")
+                || nameLower.contains("moog")
+                || nameLower.contains("303")
+                || nameLower.contains("whine")
+                || nameLower.contains("talkbox")
+                || nameLower.contains("supersaw");
+            if (hasExplicitSynthCue)
+                return false;
+
+            if (isOrchestralGenre)
+                return true;
+
+            if (nameLower.contains("violin") || nameLower.contains("viola")
+                || nameLower.contains("cello") || nameLower.contains("contrabass")
+                || nameLower.contains("string") || nameLower.contains("choir")
+                || nameLower.contains("horn") || nameLower.contains("trumpet")
+                || nameLower.contains("trombone") || nameLower.contains("tuba")
+                || nameLower.contains("flute") || nameLower.contains("oboe")
+                || nameLower.contains("clarinet") || nameLower.contains("bassoon")
+                || nameLower.contains("harp") || nameLower.contains("piano")
+                || nameLower.contains("guitar") || nameLower.contains("sax"))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+AudioEngine::AuxReverbBusParams AudioEngine::computeDefaultAuxReverbBusParams(const juce::String& genre) noexcept
+{
+    AuxReverbBusParams params;
+    try
+    {
+        const juce::String g = genre.trim().toLowerCase();
+
+        if (g.contains("cinematic") || g.contains("classical") || g.contains("orchestral")
+            || g.contains("film_score") || g.contains("film score") || g.contains("symphon"))
+        {
+            params.roomSize = 0.78f;
+            params.damping = 0.42f;
+            return params;
+        }
+
+        if (g.contains("ambient") || g.contains("trap_soul") || g.contains("trap soul"))
+        {
+            params.roomSize = 0.76f;
+            params.damping = 0.40f;
+            return params;
+        }
+
+        if (g.contains("jazz") || g.contains("rnb") || g.contains("r_b")
+            || g.contains("neo_soul") || g.contains("neo soul")
+            || g.contains("lofi") || g.contains("lo_fi")
+            || g.contains("ethiopian"))
+        {
+            params.roomSize = 0.58f;
+            params.damping = 0.48f;
+            return params;
+        }
+
+        // g_funk / boom_bap / trap / house / default
+        params.roomSize = 0.50f;
+        params.damping = 0.52f;
+        return params;
+    }
+    catch (...)
+    {
+        return params;
+    }
+}
+
+float AudioEngine::computeDefaultAuxReverbSeed(const juce::String& genre,
+                                               const juce::String& trackName,
+                                               int midiProgram,
+                                               int midiChannel) noexcept
+{
+    try
+    {
+        const juce::String g = genre.trim().toLowerCase();
+        const juce::String n = trackName.trim().toLowerCase();
+
+        const bool isTimpani = (midiProgram == 47)
+            || n.contains("timpani")
+            || n.contains("tympani")
+            || n.contains("kettledrum");
+
+        const bool isDrum = !isTimpani
+            && (midiChannel == 9
+                || n.contains("drum")
+                || n.contains("kick")
+                || n.contains("snare")
+                || n.contains("hihat")
+                || n.contains("hat")
+                || n.contains("perc")
+                || n.contains("kit")
+                || n.contains("808")
+                || n.contains("909"));
+
+        const bool isBass = !isTimpani && !isDrum
+            && ((midiProgram >= 32 && midiProgram <= 39)
+                || midiProgram == 43
+                || n.contains("bass")
+                || n.contains("sub"));
+
+        const bool isStringsChoirPad = !isTimpani && !isDrum && !isBass
+            && ((midiProgram >= 40 && midiProgram <= 42)
+                || (midiProgram >= 44 && midiProgram <= 46)
+                || (midiProgram >= 48 && midiProgram <= 54)
+                || (midiProgram >= 88 && midiProgram <= 95)
+                || n.contains("string")
+                || n.contains("violin")
+                || n.contains("viola")
+                || n.contains("cello")
+                || n.contains("choir")
+                || n.contains("vocal")
+                || n.contains("vox")
+                || n.contains("pad")
+                || n.contains("harp"));
+
+        const bool isBrassWindsLead = !isTimpani && !isDrum && !isBass && !isStringsChoirPad
+            && ((midiProgram >= 56 && midiProgram <= 87)
+                || n.contains("brass")
+                || n.contains("horn")
+                || n.contains("trumpet")
+                || n.contains("trombone")
+                || n.contains("tuba")
+                || n.contains("flute")
+                || n.contains("oboe")
+                || n.contains("clarinet")
+                || n.contains("bassoon")
+                || n.contains("woodwind")
+                || n.contains("wind")
+                || n.contains("sax")
+                || n.contains("lead")
+                || n.contains("melody")
+                || n.contains("solo"));
+
+        // 1. Orchestral / Cinematic / Classical / Film Score
+        if (g.contains("cinematic") || g.contains("classical") || g.contains("orchestral")
+            || g.contains("film_score") || g.contains("film score") || g.contains("symphon"))
+        {
+            if (isTimpani)
+                return 0.15f;
+            if (isBass || isDrum)
+                return 0.06f;
+            if (isStringsChoirPad)
+                return 0.32f;
+            if (isBrassWindsLead)
+                return 0.26f;
+            return 0.25f;
+        }
+
+        // 2. Ambient / Trap Soul
+        if (g.contains("ambient") || g.contains("trap_soul") || g.contains("trap soul"))
+        {
+            if (isDrum || isBass)
+                return 0.0f;
+            if (isTimpani)
+                return 0.12f;
+            if (isStringsChoirPad)
+                return 0.32f;
+            return 0.28f;
+        }
+
+        // 3. Jazz / Ethio-Jazz / RnB / Neo-Soul / Lo-Fi / Ethiopian Traditional
+        if (g.contains("jazz") || g.contains("rnb") || g.contains("r_b")
+            || g.contains("neo_soul") || g.contains("neo soul")
+            || g.contains("lofi") || g.contains("lo_fi")
+            || g.contains("ethiopian"))
+        {
+            if (isDrum || isBass)
+                return 0.0f;
+            if (isTimpani)
+                return 0.08f;
+            if (isStringsChoirPad)
+                return 0.22f;
+            if (isBrassWindsLead)
+                return 0.20f;
+            return 0.18f;
+        }
+
+        // 4. G-Funk / Boom Bap / Trap / House / Other
+        if (isDrum || isBass)
+            return 0.0f;
+        if (isTimpani)
+            return 0.08f;
+        if (isStringsChoirPad)
+            return 0.14f;
+        return 0.12f;
+    }
+    catch (...)
+    {
+        return 0.0f;
+    }
 }
 
 int AudioEngine::remapNonGmEthiopianProgram(int program, int bank) noexcept
@@ -4122,25 +4466,39 @@ void AudioEngine::setPreferLiveTracksMix(bool preferLive)
             applyDefaultGmPresetsForLoadedMidi(true, true);
 
         if (midiPlayer.hasMidiLoaded())
-        {
             midiPlayer.setPlaying(false);
-            midiPlayer.setPosition(pos);
-        }
+
         allTracksNotesOff(false);
         masterBusDspResetPending.store(true, std::memory_order_release);
-        preferLiveTracksMix.store(true);
-        audioTransportSource.stop();
+
         if (midiPlayer.hasMidiLoaded())
         {
             const double midiLen = midiPlayer.getTotalDuration();
             const bool pastMidiEnd = (!recordingArmed.load() && midiLen <= 0.0)
                                   || (midiLen > 0.0 && pos >= midiLen - 0.005);
+
+            if (pos > 1e-6)
+            {
+                if (wasPlaying && !pastMidiEnd)
+                    midiPlayer.seekWithStateChase(pos);
+                else
+                    midiPlayer.chaseControllersToPosition(pos);
+            }
+            else
+            {
+                midiPlayer.setPosition(0.0);
+            }
+
+            preferLiveTracksMix.store(true);
+            audioTransportSource.stop();
             usingFreeRunningClock.store(pastMidiEnd);
             if (wasPlaying && !pastMidiEnd)
                 midiPlayer.setPlaying(true);
         }
         else
         {
+            preferLiveTracksMix.store(true);
+            audioTransportSource.stop();
             usingFreeRunningClock.store(true);
         }
     }
@@ -7544,9 +7902,6 @@ bool AudioEngine::isTrackPureRhythmSection(const juce::String& trackName,
 {
     try
     {
-        if (midiChannel == 9)
-            return true;
-
         auto appendCamelAndWordTokens = [](const juce::String& text, juce::StringArray& outTokens)
         {
             const int len = text.length();
@@ -7629,6 +7984,23 @@ bool AudioEngine::isTrackPureRhythmSection(const juce::String& trackName,
             }
         }
 
+        // Slice 21C: Exclude orchestral pitched percussion (Timpani, Kettledrums, Tubular Bells,
+        // Chimes, Gong, Glockenspiel, Marimba, Vibraphone, Xylophone, Celesta) even if the track
+        // name contains "Drums" (e.g. "Timpani (Drums)") or uses midiChannel == 9.
+        if (gmProg == 47
+            || (gmProg >= 8 && gmProg <= 15)
+            || hasAnyToken({ "timpani", "timpanis", "tympani",
+                             "kettledrum", "kettledrums",
+                             "tubular", "chime", "chimes", "gong", "gongs", "tamtam",
+                             "glockenspiel", "marimba", "vibraphone", "xylophone",
+                             "celesta", "celeste" }))
+        {
+            return false;
+        }
+
+        if (midiChannel == 9)
+            return true;
+
         // Strict Drums / Percussion / Kit / 808 check
         if (instLower == "mpc_pads"
             || instLower == "gm_program:drums"
@@ -7639,7 +8011,7 @@ bool AudioEngine::isTrackPureRhythmSection(const juce::String& trackName,
                              "snare", "snares", "hihat", "hihats", "hat", "hats",
                              "clap", "claps", "perc", "percussion", "cymbal", "cymbals",
                              "tom", "toms", "rim", "rimshot", "shaker", "conga", "bongo",
-                             "tambourine", "cowbell", "kebero", "atamo", "timpani",
+                             "tambourine", "cowbell", "kebero", "atamo",
                              "808", "909", "707" }))
         {
             return true;
@@ -8642,6 +9014,8 @@ void AudioEngine::setPlaybackPosition(double positionSeconds, bool silenceVoices
         allTracksNotesOff(false);
         audioTrackEngine.requestAllTrackDspReset();
         masterBusDspResetPending.store(true, std::memory_order_release);
+        if (midiPlayer.hasMidiLoaded() && !isUsingAudioFilePlayback() && clamped > 1e-6)
+            midiPlayer.chaseControllersToPosition(clamped);
     }
 
     notifyListeners([clamped](Listener* l) {

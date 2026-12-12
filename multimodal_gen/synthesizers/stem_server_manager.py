@@ -22,9 +22,11 @@ Key safety & UX invariants:
 from __future__ import annotations
 
 import collections
+import hashlib
 import json
 import os
 import secrets
+import signal
 import socket
 import subprocess
 import tempfile
@@ -43,6 +45,59 @@ DEFAULT_STEM_HOST = "127.0.0.1"
 DEFAULT_IDLE_OFFLOAD_SECONDS = 420  # 7 minutes default; user-extendable
 DEFAULT_HEALTH_PROBE_TIMEOUT = 0.8
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def compute_script_sha256(script_path: Union[str, Path]) -> str:
+    """Return first 16 lowercase hex chars of SHA-256 of ``script_path`` (or '' if unreadable)."""
+    try:
+        data = Path(script_path).read_bytes()
+    except OSError:
+        return ""
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def _evaluate_server_staleness(
+    health: Optional[Dict[str, Any]],
+    expected_script_sha256: str,
+) -> Tuple[bool, str, str]:
+    """Return ``(server_stale, role_adherence_version, script_sha256)`` from ``/health``."""
+    if not isinstance(health, dict):
+        return False, "", ""
+    role_ver = str(health.get("role_adherence_version") or "").strip()
+    reported_sha = str(health.get("script_sha256") or "").strip()
+    stale = (not role_ver) or (bool(expected_script_sha256) and reported_sha != expected_script_sha256)
+    return stale, role_ver, reported_sha
+
+
+def _terminate_pid(pid: int) -> bool:
+    """Terminate an external child PID safely (never terminates current process)."""
+    if isinstance(pid, bool) or int(pid) <= 0:
+        return False
+    pid_int = int(pid)
+    if pid_int == os.getpid():
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            process_terminate = 0x0001
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(process_terminate, False, pid_int)
+            if not handle:
+                return False
+            try:
+                return bool(kernel32.TerminateProcess(handle, 0))
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid_int, signal.SIGTERM)
+        return True
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -166,6 +221,7 @@ class LocalStemServerManager:
         self._proc_port: Optional[int] = None
         self._proc_host: str = DEFAULT_STEM_HOST
         self._control_token: str = ""
+        self._spawned_script_sha256: str = ""
         self._lockfile_path: Optional[Path] = None
         self._log_ring: Deque[str] = collections.deque(maxlen=200)
         self._last_stage: Dict[str, Any] = {}
@@ -344,6 +400,7 @@ class LocalStemServerManager:
         payload: Optional[Dict[str, Any]] = None,
         *,
         timeout: float = 3.0,
+        control_token: Optional[str] = None,
     ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
         host_fmt = f"[{host}]" if ":" in host else host
         url = f"http://{host_fmt}:{int(port)}{path}"
@@ -353,8 +410,9 @@ class LocalStemServerManager:
             "Accept": "application/json",
             "User-Agent": "Apollo-LocalStemServerManager/1.0",
         }
-        if self._control_token:
-            headers["X-Apollo-Control-Token"] = self._control_token
+        token = self._control_token if control_token is None else str(control_token)
+        if token:
+            headers["X-Apollo-Control-Token"] = token
         req = urllib.request.Request(url, data=body, method="POST", headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -372,6 +430,39 @@ class LocalStemServerManager:
 
     def _lockfile_for_port(self, port: int) -> Path:
         return self._runtime_dir / f"stem_server_{int(port)}.lock"
+
+    def _read_active_lockfile(
+        self,
+        port: int,
+        health: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return lockfile dict if ``port`` is backed by a live Apollo-managed lockfile."""
+        lock_path = self._lockfile_for_port(port)
+        if not lock_path.is_file():
+            return None
+        try:
+            data = json.loads(lock_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        if int(data.get("port") or 0) not in (0, int(port)):
+            return None
+
+        health_pid = int(health.get("pid") or 0) if isinstance(health, dict) else 0
+        lock_pid = int(data.get("pid") or 0)
+        launcher_pid = int(data.get("launcher_pid") or 0)
+
+        if health_pid > 0 and (lock_pid == health_pid or launcher_pid == health_pid):
+            return data
+        if lock_pid > 0 and is_pid_alive(lock_pid):
+            return data
+        if launcher_pid > 0 and is_pid_alive(launcher_pid):
+            return data
+
+        # Prune dead lockfiles so externally started servers are never misclassified as Apollo-managed
+        self._prune_stale_lockfile(lock_path)
+        return None
 
     def _prune_stale_lockfile(self, lock_path: Path) -> bool:
         """Delete stale lockfile if its PIDs are dead. Returns True if lockfile is absent/pruned."""
@@ -414,10 +505,13 @@ class LocalStemServerManager:
         self._prune_stale_lockfile(lock_path)
         payload = {
             "pid": 0,
+            "launcher_pid": 0,
             "port": int(port),
             "managed_by_pid": os.getpid(),
             "started_at": time.time(),
             "log_path": str(log_path),
+            "script_sha256": "",
+            "control_token": "",
         }
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -435,13 +529,26 @@ class LocalStemServerManager:
         except FileExistsError:
             return False, lock_path
 
-    def _update_lockfile_pid(self, lock_path: Path, child_pid: int, port: int, log_path: Path) -> None:
+    def _update_lockfile_pid(
+        self,
+        lock_path: Path,
+        child_pid: int,
+        port: int,
+        log_path: Path,
+        *,
+        launcher_pid: Optional[int] = None,
+        script_sha256: str = "",
+        control_token: str = "",
+    ) -> None:
         payload = {
             "pid": int(child_pid),
+            "launcher_pid": int(launcher_pid if launcher_pid is not None else child_pid),
             "port": int(port),
             "managed_by_pid": os.getpid(),
             "started_at": time.time(),
             "log_path": str(log_path),
+            "script_sha256": str(script_sha256 or ""),
+            "control_token": str(control_token or ""),
         }
         try:
             _atomic_write_json(lock_path, payload)
@@ -554,9 +661,9 @@ class LocalStemServerManager:
             last_err = self._last_error
 
         health: Optional[Dict[str, Any]] = None
+        probe_host = self._proc_host if managed else host
+        probe_port = self._proc_port if (managed and self._proc_port) else port
         if is_loopback and (backend in ("local_gpu_http", "disabled") or managed):
-            probe_host = self._proc_host if managed else host
-            probe_port = self._proc_port if (managed and self._proc_port) else port
             if self._is_tcp_port_open(probe_host, probe_port):
                 health = self._probe_health(
                     probe_host,
@@ -565,7 +672,12 @@ class LocalStemServerManager:
                     timeout=DEFAULT_HEALTH_PROBE_TIMEOUT,
                 )
 
+        expected_sha = compute_script_sha256(paths["server_script"]) if paths["server_script_found"] else ""
+
         if health is not None:
+            lock_data = self._read_active_lockfile(probe_port, health)
+            server_stale, role_ver, reported_sha = _evaluate_server_staleness(health, expected_sha)
+            is_managed = managed or (lock_data is not None)
             return {
                 "ok": True,
                 "state": str(health.get("state") or ("ready" if health.get("warm") else "idle_cold")),
@@ -573,7 +685,10 @@ class LocalStemServerManager:
                 "detail": str(health.get("stage_detail") or health.get("reason") or ""),
                 "available": bool(health.get("available")),
                 "warm": bool(health.get("warm")),
-                "managed_by_apollo": managed,
+                "managed_by_apollo": is_managed,
+                "server_stale": server_stale,
+                "role_adherence_version": role_ver,
+                "script_sha256": reported_sha,
                 "local_install_detected": paths["local_install_detected"],
                 "venv_python_found": paths["venv_python_found"],
                 "checkpoint_dir_found": paths["checkpoint_dir_found"],
@@ -602,6 +717,9 @@ class LocalStemServerManager:
                 "available": False,
                 "warm": False,
                 "managed_by_apollo": True,
+                "server_stale": False,
+                "role_adherence_version": "",
+                "script_sha256": "",
                 "local_install_detected": paths["local_install_detected"],
                 "venv_python_found": paths["venv_python_found"],
                 "checkpoint_dir_found": paths["checkpoint_dir_found"],
@@ -630,6 +748,9 @@ class LocalStemServerManager:
             "available": False,
             "warm": False,
             "managed_by_apollo": False,
+            "server_stale": False,
+            "role_adherence_version": "",
+            "script_sha256": "",
             "local_install_detected": paths["local_install_detected"],
             "venv_python_found": paths["venv_python_found"],
             "checkpoint_dir_found": paths["checkpoint_dir_found"],
@@ -646,6 +767,73 @@ class LocalStemServerManager:
             "error": last_err,
         }
 
+    def _wait_for_port_release(self, host: str, port: int, timeout_seconds: float = 5.0) -> bool:
+        deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+        while time.monotonic() < deadline:
+            if not self._is_tcp_port_open(host, port):
+                return True
+            time.sleep(0.1)
+        return not self._is_tcp_port_open(host, port)
+
+    def _recycle_stale_managed_server_locked(
+        self,
+        host: str,
+        port: int,
+        health: Dict[str, Any],
+        lock_data: Optional[Dict[str, Any]],
+    ) -> bool:
+        """Gracefully shut down a stale Apollo-managed loopback server and wait for port release."""
+        ctrl_token = self._control_token or str((lock_data or {}).get("control_token") or "").strip()
+        self._post_control(host, port, "/v1/internal/shutdown", {}, timeout=2.0, control_token=ctrl_token)
+
+        port_released = self._wait_for_port_release(host, port, timeout_seconds=3.0)
+
+        if not port_released:
+            if self._proc is not None and self._proc_port == port:
+                try:
+                    self._proc.terminate()
+                    self._proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        self._proc.kill()
+                        self._proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+
+            candidate_pids: list[int] = []
+            for raw_pid in (
+                health.get("pid"),
+                (lock_data or {}).get("pid"),
+                (lock_data or {}).get("launcher_pid"),
+            ):
+                try:
+                    pid_val = int(raw_pid or 0)
+                except (TypeError, ValueError):
+                    pid_val = 0
+                if pid_val > 0 and pid_val != os.getpid() and pid_val not in candidate_pids:
+                    candidate_pids.append(pid_val)
+
+            for pid_val in candidate_pids:
+                _terminate_pid(pid_val)
+
+            port_released = self._wait_for_port_release(host, port, timeout_seconds=5.0)
+
+        if self._proc is not None and self._proc_port == port:
+            self._proc = None
+            self._proc_port = None
+            self._control_token = ""
+            self._spawned_script_sha256 = ""
+
+        lock_path = self._lockfile_for_port(port)
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if self._lockfile_path == lock_path:
+            self._lockfile_path = None
+
+        return port_released
+
     def ensure_started(
         self,
         *,
@@ -659,6 +847,7 @@ class LocalStemServerManager:
         cfg = self._load_effective_config(config)
         backend = cfg["backend"]
         is_loopback, host, port, norm_url = parse_loopback_endpoint(cfg["endpoint_url"])
+        expected_sha = compute_script_sha256(paths["server_script"]) if paths["server_script_found"] else ""
 
         # Strict loopback-only local_gpu_http guard
         if backend != "local_gpu_http" or not is_loopback:
@@ -673,7 +862,7 @@ class LocalStemServerManager:
             return status
 
         with self._lock:
-            # 1. Check if a listener already owns (host, port) -> reuse Apollo or fail fast on conflict
+            # 1. Check if a listener already owns (host, port) -> reuse, recycle stale Apollo-managed, or fail fast
             port_occupied = self._is_tcp_port_open(host, port)
             if port_occupied:
                 health = self._probe_health(
@@ -683,24 +872,56 @@ class LocalStemServerManager:
                     timeout=DEFAULT_HEALTH_PROBE_TIMEOUT,
                 )
                 if health is not None:
-                    if preload and not health.get("warm") and health.get("state") != "loading_weights":
-                        self._post_control(host, port, "/v1/internal/warmup", {}, timeout=2.0)
-                    if wait_for_ready_seconds > 0.0:
-                        self._wait_until_ready(
-                            host, port, cfg["api_key"], wait_for_ready_seconds, require_warm=preload
-                        )
-                    return self.get_status(config=cfg)
+                    server_stale, _, _ = _evaluate_server_staleness(health, expected_sha)
+                    active_requests = int(health.get("active_requests") or 0)
+                    in_process_managed = self._is_managed_alive_locked() and self._proc_port == port
+                    lock_data = self._read_active_lockfile(port, health)
+                    is_apollo_managed = in_process_managed or (lock_data is not None)
+                    already_spawned_same_script = (
+                        in_process_managed
+                        and bool(expected_sha)
+                        and self._spawned_script_sha256 == expected_sha
+                    )
+                    can_respawn = bool(paths["venv_python_found"] and paths["server_script_found"])
 
-                # Another non-Apollo process owns the port (not our starting child)
-                if not (self._is_managed_alive_locked() and self._proc_port == port):
-                    msg = f"Port {port} is already in use by another process (not Apollo ACE-Step)."
-                    self._last_error = msg
-                    status = self.get_status(config=cfg)
-                    status["ok"] = False
-                    status["state"] = "error"
-                    status["error"] = msg
-                    status["detail"] = msg
-                    return status
+                    if (
+                        server_stale
+                        and is_apollo_managed
+                        and active_requests == 0
+                        and not already_spawned_same_script
+                        and can_respawn
+                    ):
+                        released = self._recycle_stale_managed_server_locked(host, port, health, lock_data)
+                        if not released:
+                            msg = f"Failed to recycle stale Apollo stem server on port {port} (port remained busy)."
+                            self._last_error = msg
+                            status = self.get_status(config=cfg)
+                            status["ok"] = False
+                            status["error"] = msg
+                            status["detail"] = msg
+                            return status
+                    else:
+                        if preload and not health.get("warm") and health.get("state") != "loading_weights":
+                            ctrl_tok = self._control_token or str((lock_data or {}).get("control_token") or "")
+                            self._post_control(
+                                host, port, "/v1/internal/warmup", {}, timeout=2.0, control_token=ctrl_tok
+                            )
+                        if wait_for_ready_seconds > 0.0:
+                            self._wait_until_ready(
+                                host, port, cfg["api_key"], wait_for_ready_seconds, require_warm=preload
+                            )
+                        return self.get_status(config=cfg)
+                else:
+                    # Another non-Apollo process owns the port (not our starting child)
+                    if not (self._is_managed_alive_locked() and self._proc_port == port):
+                        msg = f"Port {port} is already in use by another process (not Apollo ACE-Step)."
+                        self._last_error = msg
+                        status = self.get_status(config=cfg)
+                        status["ok"] = False
+                        status["state"] = "error"
+                        status["error"] = msg
+                        status["detail"] = msg
+                        return status
 
             # 2. If we already have a managed child starting up on this port, wait/reuse it
             if self._is_managed_alive_locked() and self._proc_port == port:
@@ -793,12 +1014,22 @@ class LocalStemServerManager:
                 }
                 self._last_error = ""
                 proc = self._spawn_subprocess(cmd, paths["log_path"])
+                launcher_pid = int(getattr(proc, "pid", 0))
                 self._proc = proc
                 self._proc_host = host
                 self._proc_port = port
                 self._control_token = control_token
+                self._spawned_script_sha256 = expected_sha
                 self._lockfile_path = lock_path
-                self._update_lockfile_pid(lock_path, int(getattr(proc, "pid", 0)), port, paths["log_path"])
+                self._update_lockfile_pid(
+                    lock_path,
+                    launcher_pid,
+                    port,
+                    paths["log_path"],
+                    launcher_pid=launcher_pid,
+                    script_sha256=expected_sha,
+                    control_token=control_token,
+                )
                 self._start_log_tee(proc, paths["log_path"])
             except Exception as exc:
                 self._release_lockfile(lock_path)
@@ -813,14 +1044,15 @@ class LocalStemServerManager:
 
             # Wait briefly for HTTP /health to come online so concurrent callers immediately reuse it
             if wait_for_http_seconds > 0.0:
-                http_ok = self._wait_for_http(host, port, cfg["api_key"], wait_for_http_seconds)
-                if not http_ok:
+                health_after_spawn = self._wait_for_http_health(host, port, cfg["api_key"], wait_for_http_seconds)
+                if health_after_spawn is None:
                     if self._proc is not None and self._proc.poll() is not None:
                         rc = self._proc.poll()
                         tail = " | ".join(list(self._log_ring)[-4:])
                         msg = f"Local GPU stem server exited early (code {rc}). {tail}".strip()
                         self._proc = None
                         self._proc_port = None
+                        self._spawned_script_sha256 = ""
                         self._release_lockfile()
                         self._last_error = msg
                         status = self.get_status(config=cfg)
@@ -829,24 +1061,46 @@ class LocalStemServerManager:
                         status["error"] = msg
                         status["detail"] = msg
                         return status
-                elif preload:
-                    self._post_control(host, port, "/v1/internal/warmup", {}, timeout=2.0)
+                else:
+                    real_pid = int(health_after_spawn.get("pid") or launcher_pid)
+                    reported_sha = str(health_after_spawn.get("script_sha256") or expected_sha)
+                    self._update_lockfile_pid(
+                        lock_path,
+                        real_pid,
+                        port,
+                        paths["log_path"],
+                        launcher_pid=launcher_pid,
+                        script_sha256=reported_sha,
+                        control_token=control_token,
+                    )
+                    if preload:
+                        self._post_control(host, port, "/v1/internal/warmup", {}, timeout=2.0)
 
             if wait_for_ready_seconds > 0.0:
                 self._wait_until_ready(host, port, cfg["api_key"], wait_for_ready_seconds, require_warm=preload)
 
             return self.get_status(config=cfg)
 
-    def _wait_for_http(self, host: str, port: int, api_key: str, timeout_seconds: float) -> bool:
+    def _wait_for_http_health(
+        self,
+        host: str,
+        port: int,
+        api_key: str,
+        timeout_seconds: float,
+    ) -> Optional[Dict[str, Any]]:
         deadline = time.monotonic() + max(0.1, float(timeout_seconds))
         while time.monotonic() < deadline:
             if self._is_tcp_port_open(host, port):
-                if self._probe_health(host, port, api_key=api_key, timeout=DEFAULT_HEALTH_PROBE_TIMEOUT) is not None:
-                    return True
+                health = self._probe_health(host, port, api_key=api_key, timeout=DEFAULT_HEALTH_PROBE_TIMEOUT)
+                if health is not None:
+                    return health
             if self._proc is not None and self._proc.poll() is not None:
-                return False
+                return None
             time.sleep(0.15)
-        return False
+        return None
+
+    def _wait_for_http(self, host: str, port: int, api_key: str, timeout_seconds: float) -> bool:
+        return self._wait_for_http_health(host, port, api_key, timeout_seconds) is not None
 
     def _wait_until_ready(
         self,
@@ -968,6 +1222,7 @@ class LocalStemServerManager:
                 self._proc = None
                 self._proc_port = None
                 self._control_token = ""
+                self._spawned_script_sha256 = ""
                 self._release_lockfile()
                 status = self.get_status(config=cfg)
                 status["stopped"] = True

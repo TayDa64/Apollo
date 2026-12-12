@@ -50,6 +50,7 @@ namespace UI
         bool isLeftClipped() const noexcept { return clippedL; }
         bool isRightClipped() const noexcept { return clippedR; }
         void clearClip() noexcept;
+        void clearPeakAndClip() noexcept;
         void reset() noexcept;
 
         float getDisplayedRmsL() const noexcept { return currentRmsL; }

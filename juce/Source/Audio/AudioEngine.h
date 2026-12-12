@@ -1258,6 +1258,34 @@ public:
     /** Subtle stereo room polish parameters applied exclusively to the Live Mix MIDI bus. */
     static juce::Reverb::Parameters getLiveMixRoomReverbParams() noexcept;
 
+    /** Genre-aware Aux Return A (Hall/Room Reverb) bus parameters for Live Mix seeding (Slice 21A). */
+    struct AuxReverbBusParams
+    {
+        float roomSize = 0.62f;
+        float damping = 0.45f;
+    };
+
+    /** Slice 21A: Policy deciding whether FluidR3_GM.sf2 should be preserved over an
+        auto-routed procedural synth preset ("studio:*" / "analog:*") for a MIDI track.
+        Returns true for acoustic, orchestral, and sampled GM instruments (and acoustic/
+        orchestral/jazz/rock Ch 9 drums) while returning false for genuine synth roles
+        (G-Funk whine lead, Moog sub bass, Trap 808, Synth Brass GM 62-63, non-orchestral
+        analog pads GM 88-95). */
+    static bool shouldPreserveGmSoundFontOverAutoSynth(int midiProgram,
+                                                       int midiChannel,
+                                                       const juce::String& trackName,
+                                                       const juce::String& genre,
+                                                       const juce::String& candidatePresetId) noexcept;
+
+    /** Slice 21A: Genre-aware default Aux Return A reverb bus size and damping. */
+    static AuxReverbBusParams computeDefaultAuxReverbBusParams(const juce::String& genre) noexcept;
+
+    /** Slice 21A: Genre- and role-aware default Aux Send A (REV) seed level [0.0..1.0]. */
+    static float computeDefaultAuxReverbSeed(const juce::String& genre,
+                                             const juce::String& trackName,
+                                             int midiProgram,
+                                             int midiChannel) noexcept;
+
     /** Check whether the shared default GM SoundFont (FluidR3_GM.sf2) is loaded. */
     bool hasDefaultGmSoundFontLoaded() const;
 

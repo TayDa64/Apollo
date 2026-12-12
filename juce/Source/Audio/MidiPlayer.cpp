@@ -560,9 +560,8 @@ uint16_t MidiPlayer::getActiveNoteChannelMask(double startSec, double endSec) co
     return mask;
 }
 
-void MidiPlayer::seekWithStateChase(double positionSeconds)
+void MidiPlayer::chaseStateLocked(double positionSeconds, bool triggerSustainingNotes)
 {
-    const juce::ScopedLock sl(playbackLock);
     const double totalDur = totalDurationSeconds.load(std::memory_order_relaxed);
     double targetPos = 0.0;
     if (extendBeyondEnd.load(std::memory_order_acquire) || totalDur <= 0.0)
@@ -622,8 +621,16 @@ void MidiPlayer::seekWithStateChase(double positionSeconds)
                     break;
                 }
             }
-            if (cc == 120 || cc == 123)
+            if (cc == 121)
+            {
+                hasCcValue[(size_t)ch].fill(false);
+                hasPitchWheel[(size_t)ch] = false;
+                lastPitchWheel[(size_t)ch] = 8192;
+            }
+            else if (cc == 120 || cc == 123)
+            {
                 activeCount[(size_t)ch].fill(0);
+            }
         }
         else if (msg.isProgramChange())
         {
@@ -635,7 +642,7 @@ void MidiPlayer::seekWithStateChase(double positionSeconds)
             lastPitchWheel[(size_t)ch] = msg.getPitchWheelValue();
             hasPitchWheel[(size_t)ch] = true;
         }
-        else if (msg.isNoteOn(false))
+        else if (triggerSustainingNotes && msg.isNoteOn(false))
         {
             const int note = msg.getNoteNumber();
             if (note >= 0 && note < 128)
@@ -644,7 +651,7 @@ void MidiPlayer::seekWithStateChase(double positionSeconds)
                 activeVel[(size_t)ch][(size_t)note] = msg.getVelocity() / 127.0f;
             }
         }
-        else if (msg.isNoteOff(true))
+        else if (triggerSustainingNotes && msg.isNoteOff(true))
         {
             const int note = msg.getNoteNumber();
             if (note >= 0 && note < 128 && activeCount[(size_t)ch][(size_t)note] > 0)
@@ -652,7 +659,7 @@ void MidiPlayer::seekWithStateChase(double positionSeconds)
         }
     }
 
-    const bool shouldTriggerInternalSynth = renderInternalSynth.load();
+    const bool shouldTriggerInternalSynth = triggerSustainingNotes && renderInternalSynth.load();
     for (int ch = 0; ch < numMidiChannels; ++ch)
     {
         if (lastProgram[(size_t)ch] >= 0 && midiListener != nullptr)
@@ -670,18 +677,33 @@ void MidiPlayer::seekWithStateChase(double positionSeconds)
                 midiListener->midiPitchWheel(ch, lastPitchWheel[(size_t)ch], 0);
         }
 
-        for (int note = 0; note < 128; ++note)
+        if (triggerSustainingNotes)
         {
-            if (activeCount[(size_t)ch][(size_t)note] > 0)
+            for (int note = 0; note < 128; ++note)
             {
-                const float vel = activeVel[(size_t)ch][(size_t)note];
-                if (midiListener != nullptr)
-                    midiListener->midiNoteOnAtOffset(ch, note, vel, 0);
-                if (shouldTriggerInternalSynth)
-                    synth.noteOn(ch + 1, note, vel);
+                if (activeCount[(size_t)ch][(size_t)note] > 0)
+                {
+                    const float vel = activeVel[(size_t)ch][(size_t)note];
+                    if (midiListener != nullptr)
+                        midiListener->midiNoteOnAtOffset(ch, note, vel, 0);
+                    if (shouldTriggerInternalSynth)
+                        synth.noteOn(ch + 1, note, vel);
+                }
             }
         }
     }
+}
+
+void MidiPlayer::seekWithStateChase(double positionSeconds)
+{
+    const juce::ScopedLock sl(playbackLock);
+    chaseStateLocked(positionSeconds, true);
+}
+
+void MidiPlayer::chaseControllersToPosition(double positionInSeconds)
+{
+    const juce::ScopedLock sl(playbackLock);
+    chaseStateLocked(positionInSeconds, false);
 }
 
 void MidiPlayer::advancePositionWithoutReset(double positionSeconds)

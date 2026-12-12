@@ -2078,9 +2078,15 @@ class MusicGenJSONRPCServer:
         if not params.get("prompt"):
             raise TypeError("Missing required param: prompt")
 
-        # Handler-only flag (never passed into frozen NeuralStemRequestV1 schema)
+        # Handler-only flags (never passed into frozen NeuralStemRequestV1 schema)
         conditioning_prewindowed = self._parse_bool(
             params.get("conditioning_prewindowed"), False
+        )
+        raw_conditioning_mode = params.get("conditioning_mode")
+        conditioning_mode: Optional[str] = (
+            str(raw_conditioning_mode).strip()
+            if raw_conditioning_mode is not None and str(raw_conditioning_mode).strip()
+            else None
         )
 
         req_payload: Dict[str, Any] = {
@@ -2176,7 +2182,7 @@ class MusicGenJSONRPCServer:
                 srv_status = self._stem_server_manager.get_status(config=provider_cfg)
                 if (
                     srv_status.get("is_loopback")
-                    and not srv_status.get("available")
+                    and (not srv_status.get("available") or bool(srv_status.get("server_stale")))
                     and srv_status.get("local_install_detected")
                 ):
                     self._stem_server_manager.ensure_started(
@@ -2185,7 +2191,14 @@ class MusicGenJSONRPCServer:
                         wait_for_ready_seconds=90.0,
                         config=provider_cfg,
                     )
-            resp = provider.generate_stem(stem_req, output_dir=out_dir)
+            if conditioning_mode is not None:
+                resp = provider.generate_stem(
+                    stem_req,
+                    output_dir=out_dir,
+                    conditioning_mode=conditioning_mode,
+                )
+            else:
+                resp = provider.generate_stem(stem_req, output_dir=out_dir)
         finally:
             if temp_cond_path is not None:
                 try:
