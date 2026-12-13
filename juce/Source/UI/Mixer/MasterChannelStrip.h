@@ -49,6 +49,7 @@ namespace UI
         // Readout / headless test helpers
         juce::String getDisplayedDbLabel() const { return dbLabel.getText(); }
         juce::String getDisplayedPeakDbLabel() const { return peakResetButton.getButtonText(); }
+        bool isResetFeedbackActive() const noexcept { return resetDisplayHoldSec > 0.0f && !levelMeter.isClipped(); }
         void setFaderLinearGainForTest(float linearGain);
         void setMutedForTest(bool muted);
         void triggerClipResetClickForTest() { clearClip(); }
@@ -70,7 +71,16 @@ namespace UI
 
         juce::Rectangle<int> rulerBounds;
         float heldPeakLinear = 0.0f;
+        float resetDisplayHoldSec = 0.0f;
+        bool clearingClip = false;
         bool suppressCallbacks = false;
+
+        juce::String lastPeakButtonText;
+        juce::Colour lastPeakButtonBg;
+        juce::Colour lastPeakButtonFg;
+        bool peakButtonUiInitialized = false;
+
+        static constexpr float kResetDisplayHoldSeconds = 0.25f;
 
         JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MasterChannelStrip)
     };

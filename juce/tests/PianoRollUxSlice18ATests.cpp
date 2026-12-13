@@ -1013,6 +1013,123 @@ void testG18204PureMidiBpmChangeAndGenerationExportSync()
     EXPECT(pr.getCurrentBPM() == 140);
 }
 
+//==============================================================================
+// G21.1-A4: ArrangementView & PianoRollComponent Rewind Scroll to Bar 1 on EOS
+//==============================================================================
+void testG211A4ArrangementAndPianoRollEosRewind(const juce::File& tempRoot)
+{
+    std::cout << "[TEST] G21.1-A4 ArrangementView & PianoRoll EOS Rewind Scroll..." << std::endl;
+
+    auto pumpMessageLoop = [](int maxIters = 40) {
+        for (int i = 0; i < maxIters; ++i)
+            if (!juce::detail::dispatchNextMessageOnSystemQueue(true))
+                break;
+    };
+
+    AppState appState;
+    auto& ps = appState.getProjectState();
+    ps.newProject();
+    ps.getMixerNode().removeAllChildren(nullptr);
+    ps.addMidiTrack("Strings: strings", "gm_program:48", false);
+    ps.addMidiTrack("Pad: choir", "gm_program:52", false);
+    ps.addMidiTrack("Bass: cello", "gm_program:42", false);
+    ps.addMidiTrack("Lead: french_horn", "gm_program:60", false);
+    ps.addMidiTrack("Keys: flute", "gm_program:73", false);
+    ps.addMidiTrack("Drums: timpani", "gm_program:47", false);
+
+    // Add long 16-bar notes so timeline width exceeds viewport (> 2400 px)
+    for (int bar = 0; bar < 16; ++bar)
+        ps.addNote(60 + (bar % 8), bar * 4.0, 3.5, 100, 0);
+
+    // Add a soloed Audio Stem track to reproduce the exact Screenshot 2 soloed-stem EOS scenario
+    const auto stemWav = tempRoot.getChildFile("g211a4_solo_stem.wav");
+    {
+        juce::AudioBuffer<float> buf(2, 44100 * 16);
+        buf.clear();
+        std::unique_ptr<juce::OutputStream> out(stemWav.createOutputStream());
+        EXPECT(out != nullptr);
+        juce::WavAudioFormat wav;
+        auto writer = wav.createWriterFor(
+            out,
+            juce::AudioFormatWriterOptions().withSampleRate(44100.0).withNumChannels(2).withBitsPerSample(16));
+        EXPECT(writer != nullptr);
+        if (writer)
+            writer->writeFromAudioSampleBuffer(buf, 0, buf.getNumSamples());
+    }
+    auto stemTrackNode = ps.addAudioTrack("Neural Brass Stem");
+    EXPECT(stemTrackNode.isValid());
+    const int stemTrackId = (int)stemTrackNode.getProperty(Project::IDs::audioTrackId, -1);
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, 44100.0);
+    engine.loadMidiData(ps.exportCompedMidiFile(), false);
+    if (stemTrackId > 0)
+        engine.getAudioTrackEngine().setTrackSolo(stemTrackId, true);
+
+    // 1. ArrangementView visible + followPlayhead = true -> EOS rewinds viewport scrollX to 0
+    UI::ArrangementView arrange(engine);
+    arrange.setProjectState(&ps);
+    arrange.setBPM(120);
+    arrange.setBounds(0, 0, 800, 400);
+    arrange.setVisible(true);
+    arrange.setFollowPlayhead(true);
+    EXPECT(arrange.isFollowPlayheadEnabled());
+
+    arrange.setViewportScrollXForTest(1200);
+    EXPECT(arrange.getViewportScrollX() > 0);
+
+    arrange.playbackPositionChanged(0.0);
+    arrange.transportStateChanged(mmg::AudioEngine::TransportState::Stopped);
+    pumpMessageLoop();
+    EXPECT(arrange.getViewportScrollX() == 0);
+    EXPECT(std::abs(arrange.getPlayheadPosition()) <= 1.0e-6);
+
+    // 2. ArrangementView hidden (setVisible(false)) + followPlayhead = true -> EOS STILL rewinds to 0!
+    arrange.setVisible(false);
+    arrange.setViewportScrollXForTest(1200);
+    EXPECT(arrange.getViewportScrollX() > 0);
+
+    arrange.playbackPositionChanged(0.0);
+    arrange.transportStateChanged(mmg::AudioEngine::TransportState::Stopped);
+    pumpMessageLoop();
+    EXPECT(arrange.getViewportScrollX() == 0);
+
+    // 3. ArrangementView with followPlayhead = false -> preserves user's manual scroll position
+    arrange.setVisible(true);
+    arrange.setFollowPlayhead(false);
+    arrange.setViewportScrollXForTest(1200);
+    const int manualScrollX = arrange.getViewportScrollX();
+    EXPECT(manualScrollX > 0);
+    arrange.playbackPositionChanged(0.0);
+    arrange.transportStateChanged(mmg::AudioEngine::TransportState::Stopped);
+    pumpMessageLoop();
+    EXPECT(arrange.getViewportScrollX() == manualScrollX);
+
+    // 4. PianoRollComponent -> real AudioEngine::stop() EOS fires listener callbacks & rewinds scrollX to 0.0
+    PianoRollComponent pr(engine);
+    pr.setProjectState(&ps);
+    pr.setBPM(120);
+    pr.setBounds(0, 0, 800, 400);
+    pr.setFollowPlayheadEnabled(true);
+    engine.setPlaybackPosition(10.0, true);
+    engine.play();
+    pr.setScrollX(10.0);
+    EXPECT(pr.getScrollX() > 1.0);
+
+    engine.stop();
+    pumpMessageLoop();
+    EXPECT(std::abs(pr.getScrollX()) <= 1.0e-6);
+
+    // 5. VisualizationPanel orchestral symphony pure-rhythm exclusion + Arrange playback mode sync
+    VisualizationPanel viz(appState, engine);
+    viz.setBounds(0, 0, 900, 500);
+    EXPECT(engine.loadAudioFile(stemWav));
+    viz.setMasterWavPlaybackMode(true);
+    EXPECT(viz.isMasterWavPlaybackMode());
+    viz.setMasterWavPlaybackMode(false);
+    EXPECT(!viz.isMasterWavPlaybackMode());
+}
+
 } // namespace
 
 int main()
@@ -1032,6 +1149,7 @@ int main()
     testG18202VarispeedBpmZeroDriftLock(tempRoot);
     testG18203UnifiedOneBasedBarNumbering();
     testG18204PureMidiBpmChangeAndGenerationExportSync();
+    testG211A4ArrangementAndPianoRollEosRewind(tempRoot);
 
     tempRoot.deleteRecursively();
 

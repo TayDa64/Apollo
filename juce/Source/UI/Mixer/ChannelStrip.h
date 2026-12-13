@@ -70,6 +70,9 @@ namespace UI
         void setSelected(bool selected);
         bool isSelected() const noexcept { return selected; }
 
+        void setMasterWavBypassed(bool bypassed);
+        bool isMasterWavBypassed() const noexcept { return masterWavBypassed; }
+
         // Listener registration
         void addListener(Listener* listener) { listeners.add(listener); }
         void removeListener(Listener* listener) { listeners.remove(listener); }
@@ -89,6 +92,7 @@ namespace UI
         void updateDbReadout(float linearGain);
         void updateSendTooltip(int busIndex, float level);
         void configureControlsForRole();
+        void applyMasterWavBypassVisuals();
 
         StripRole stripRole = StripRole::Track;
         juce::Colour accentColour;
@@ -114,6 +118,7 @@ namespace UI
 
         bool selected = false;
         bool audioTrack = false;
+        bool masterWavBypassed = false;
         bool suppressValueCallbacks = false;
         juce::Rectangle<int> topBadgeBounds;
         juce::Rectangle<int> faderTickBounds;

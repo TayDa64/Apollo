@@ -2527,13 +2527,16 @@ void ArrangementView::syncLoopRegionToEngine(bool snapPlayheadIfOutside)
 
 void ArrangementView::setMasterWavPlaybackMode(bool isMasterWav)
 {
+    const bool hasAudio = audioEngine.hasAudioFileLoaded();
+    const bool hasMidi = audioEngine.hasMidiLoaded();
     masterWavPlaybackMode = isMasterWav;
     trackList.setMasterWavPlaybackMode(isMasterWav);
+    mixModeButton.setEnabled(hasAudio && hasMidi);
     mixModeButton.setToggleState(!isMasterWav, juce::dontSendNotification);
     mixModeButton.setButtonText(isMasterWav ? "Master WAV" : "Live Mix");
     mixModeButton.setTooltip(isMasterWav
-        ? "Playing rendered Master WAV - track faders are dimmed. Click to switch to Live Mix or move any fader."
-        : "Playing Live Multi-Track Mix - track volume/pan/mute/solo faders are active. Click for Master WAV.");
+        ? "Master WAV reference active - MIDI track faders & Aux sends are bypassed. Click to switch to Live Mix or move any MIDI fader/send."
+        : "Live Mix active - real-time per-track faders, stereo meters, Aux Sends & Master. Click to A/B Master WAV reference.");
     repaint();
 }
 
@@ -3086,6 +3089,48 @@ void ArrangementView::seekFromRulerX(float x)
     repaint();
 }
 
+void ArrangementView::scrollViewportToPlayhead(bool alignLeftWhenBehind)
+{
+    if (!followPlayhead)
+        return;
+
+    if (playheadPosition <= 0.01)
+    {
+        isSyncingScroll = true;
+        lanesViewport.setViewPosition(0, lanesViewport.getViewPositionY());
+        syncScrollFromViewport();
+        isSyncingScroll = false;
+        return;
+    }
+
+    const int viewW = lanesViewport.getWidth();
+    if (viewW <= 48)
+        return;
+
+    const double pixelsPerSecond = 100.0 * (double)juce::jmax(0.1f, hZoom);
+    const double playheadContentX = playheadPosition * pixelsPerSecond;
+    const int viewX = lanesViewport.getViewPositionX();
+
+    if (playheadContentX < (double)viewX + 8.0)
+    {
+        const int targetX = alignLeftWhenBehind
+            ? juce::jmax(0, (int)std::round(playheadContentX))
+            : juce::jmax(0, (int)std::round(playheadContentX - (double)viewW * 0.16));
+        isSyncingScroll = true;
+        lanesViewport.setViewPosition(targetX, lanesViewport.getViewPositionY());
+        syncScrollFromViewport();
+        isSyncingScroll = false;
+    }
+    else if (playheadContentX > (double)viewX + (double)viewW * 0.82)
+    {
+        const int targetX = juce::jmax(0, (int)std::round(playheadContentX - (double)viewW * 0.16));
+        isSyncingScroll = true;
+        lanesViewport.setViewPosition(targetX, lanesViewport.getViewPositionY());
+        syncScrollFromViewport();
+        isSyncingScroll = false;
+    }
+}
+
 void ArrangementView::transportStateChanged(mmg::AudioEngine::TransportState newState)
 {
     juce::Component::SafePointer<ArrangementView> safeThis(this);
@@ -3093,9 +3138,23 @@ void ArrangementView::transportStateChanged(mmg::AudioEngine::TransportState new
         if (safeThis == nullptr)
             return;
         if (newState == mmg::AudioEngine::TransportState::Stopped)
+        {
             safeThis->playheadPosition = 0.0;
+            for (auto* lane : safeThis->trackLanes)
+                lane->setPlayheadPositionSeconds(0.0);
+            safeThis->scrollViewportToPlayhead(true);
+        }
         else
+        {
             safeThis->playheadPosition = safeThis->audioEngine.getPlaybackPosition();
+            for (auto* lane : safeThis->trackLanes)
+                lane->setPlayheadPositionSeconds(safeThis->playheadPosition);
+            if (newState == mmg::AudioEngine::TransportState::Playing
+                || newState == mmg::AudioEngine::TransportState::Starting)
+            {
+                safeThis->scrollViewportToPlayhead(safeThis->playheadPosition <= 0.01);
+            }
+        }
         safeThis->updateTrackMeters();
         safeThis->repaint();
     });
@@ -3108,6 +3167,10 @@ void ArrangementView::playbackPositionChanged(double positionSeconds)
         if (safeThis == nullptr)
             return;
         safeThis->playheadPosition = positionSeconds;
+        for (auto* lane : safeThis->trackLanes)
+            lane->setPlayheadPositionSeconds(positionSeconds);
+        if (!safeThis->isScrubbingPlayhead)
+            safeThis->scrollViewportToPlayhead(positionSeconds <= 0.01);
         safeThis->repaint();
     });
 }
@@ -3235,6 +3298,8 @@ void ArrangementView::timerCallback()
         playheadPosition = currentEnginePos;
         for (auto* lane : trackLanes)
             lane->setPlayheadPositionSeconds(playheadPosition);
+        if (playheadPosition <= 0.01)
+            scrollViewportToPlayhead(true);
         repaint();
     }
 
@@ -3273,25 +3338,7 @@ void ArrangementView::timerCallback()
                 lane->setPlayheadPositionSeconds(playheadPosition);
 
             // Playhead auto-follow: keep playhead smoothly visible in the Arrange viewport & ruler
-            if (followPlayhead)
-            {
-                const int viewW = lanesViewport.getWidth();
-                if (viewW > 48)
-                {
-                    const double pixelsPerSecond = 100.0 * (double)hZoom;
-                    const double playheadContentX = playheadPosition * pixelsPerSecond;
-                    const int viewX = lanesViewport.getViewPositionX();
-                    if (playheadContentX < (double)viewX + 8.0
-                        || playheadContentX > (double)viewX + (double)viewW * 0.82)
-                    {
-                        const int targetX = juce::jmax(0, (int)std::round(playheadContentX - (double)viewW * 0.16));
-                        isSyncingScroll = true;
-                        lanesViewport.setViewPosition(targetX, lanesViewport.getViewPositionY());
-                        syncScrollFromViewport();
-                        isSyncingScroll = false;
-                    }
-                }
-            }
+            scrollViewportToPlayhead(playheadPosition <= 0.01);
 
             repaint();
         }

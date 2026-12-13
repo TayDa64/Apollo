@@ -62,6 +62,7 @@ DEFAULT_PEAK_CEILING_LINEAR = 0.891  # ~ -1.0 dBFS
 DEFAULT_RETURN_STEM_CEILING_LINEAR = 0.841  # ~ -1.5 dBFS (attenuate-only)
 DEFAULT_RETURN_STEM_FADE_MS = 10.0
 MAX_SHORTFALL_PAD_SECONDS = 0.5
+HTTP_SILENCE_PEAK_LINEAR = 1e-3  # ~ -60 dBFS defensive silent-WAV threshold for HTTP responses
 
 _VALID_BACKENDS = frozenset(STEM_BACKENDS)
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -510,6 +511,42 @@ def condition_stem_pcm(
                     work[tail_base + ch] *= gain
 
     return _encode_signed_pcm(work, sampwidth), actual_frames
+
+
+def _assert_http_wav_not_silent(wav_bytes: bytes) -> None:
+    """Reject dead-silent HTTP stem WAV responses (``peak_linear < 1e-3``, i.e. ``< -60 dBFS``)."""
+    if not isinstance(wav_bytes, (bytes, bytearray)) or len(wav_bytes) < 44:
+        return
+    raw = bytes(wav_bytes)
+    if raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        return
+    try:
+        with wave.open(io.BytesIO(raw), "rb") as reader:
+            nchannels = reader.getnchannels()
+            sampwidth = reader.getsampwidth()
+            nframes = reader.getnframes()
+            if nchannels < 1 or sampwidth not in (1, 2, 3, 4) or nframes <= 0:
+                return
+            frames = reader.readframes(nframes)
+    except (wave.Error, EOFError, OSError):
+        return
+
+    frame_size = nchannels * sampwidth
+    actual_frames = len(frames) // frame_size if frame_size > 0 else 0
+    sample_count = actual_frames * nchannels
+    if sample_count <= 0:
+        return
+
+    full_scale = {1: 128.0, 2: 32768.0, 3: 8388608.0, 4: 2147483648.0}[sampwidth]
+    decoded = _decode_signed_pcm(frames, sampwidth, sample_count)
+    peak_int = max((abs(s) for s in decoded), default=0)
+    peak_linear = peak_int / full_scale
+    if peak_linear < HTTP_SILENCE_PEAK_LINEAR:
+        peak_dbfs = -120.0 if peak_linear <= 1e-6 else 20.0 * math.log10(peak_linear)
+        raise ValueError(
+            f"Neural stem server returned silent audio "
+            f"(peak={peak_dbfs:.1f} dBFS, linear={peak_linear:.6f})"
+        )
 
 
 def _normalize_pcm_frames(
@@ -1125,6 +1162,7 @@ class NeuralStemProvider:
 
         try:
             if raw_body[:4] == b"RIFF" or "audio/wav" in content_type or "audio/x-wav" in content_type:
+                _assert_http_wav_not_silent(raw_body)
                 return self._finalize_wav_response(raw_body, req, output_dir, t0=t0)
 
             payload = json.loads(raw_body.decode("utf-8"))
@@ -1166,6 +1204,7 @@ class NeuralStemProvider:
                     "Stem server response did not contain 'audio_wav_base64', 'audio_base64', or 'audio_url'."
                 )
 
+            _assert_http_wav_not_silent(wav_bytes)
             return self._finalize_wav_response(
                 wav_bytes,
                 req,

@@ -60,6 +60,15 @@ namespace UI
         std::function<void(int)> onTrackSelected;
         std::function<void(int)> onTrackFxRequested;
 
+        // Playback mode awareness (Master WAV reference vs Live Mix)
+        void setMasterWavPlaybackMode(bool isMasterWav);
+        void setMasterWavPlaybackMode(bool isMasterWav, bool canToggle);
+        bool isMasterWavPlaybackMode() const noexcept { return masterWavPlaybackMode; }
+        juce::TextButton& getMasterWavModeButton() noexcept { return masterWavModeButton; }
+        const juce::TextButton& getMasterWavModeButton() const noexcept { return masterWavModeButton; }
+        juce::String getHeaderNoticeText() const { return scopeNoticeLabel.getText(); }
+        std::function<void(bool preferLiveMix)> onPlaybackModeToggled;
+
         // Accessors & headless test hooks (G20A-06)
         int getTrackStripCount() const noexcept { return strips.size(); }
         ChannelStrip* getTrackStrip(int index) noexcept
@@ -90,6 +99,8 @@ namespace UI
 
     private:
         juce::Label scopeNoticeLabel;
+        juce::TextButton masterWavModeButton { "Live Mix" };
+        bool masterWavPlaybackMode = false;
         juce::OwnedArray<ChannelStrip> strips;
         juce::Viewport viewport;
         juce::Component container;

@@ -1647,10 +1647,7 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
         juce::Component::SafePointer<MainComponent> safeThis(this);
         visualizationPanel->onPlaybackModeToggled = [safeThis](bool isLiveMix) {
             if (safeThis != nullptr)
-            {
-                safeThis->appState.getProjectState().setPreferLiveMix(isLiveMix);
-                safeThis->syncPlaybackModeAndSafetyRamp(!isLiveMix);
-            }
+                safeThis->setPlaybackMixMode(isLiveMix, {}, !isLiveMix);
         };
         visualizationPanel->onTrackTakePillClicked = [safeThis](int trackIndex, int oneBasedTakeNumber) {
             if (safeThis != nullptr)
@@ -2741,6 +2738,13 @@ void MainComponent::setupBottomPanel()
     mixerComponent->onTrackFxRequested = [this](int trackIdx) {
         openFxChainForTrack(trackIdx);
     };
+    {
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        mixerComponent->onPlaybackModeToggled = [safeThis](bool preferLiveMix) {
+            if (safeThis != nullptr)
+                safeThis->setPlaybackMixMode(preferLiveMix, {}, !preferLiveMix);
+        };
+    }
     addChildComponent(*mixerComponent);
     
     // Take Lane Panel - shown in bottom panel when triggered
@@ -3772,8 +3776,13 @@ void MainComponent::showToolWindow(int toolId)
                 bottomPanelVisible = true;
                 currentBottomTool = 4;
                 if (fxChainPanel && !fxChainPoppedOut) fxChainPanel->setVisible(false);
-                if (mixerComponent) mixerComponent->setVisible(true);
+                if (mixerComponent)
+                {
+                    mixerComponent->syncTracksFromProjectNow();
+                    mixerComponent->setVisible(true);
+                }
                 if (takeLanePanel) takeLanePanel->setVisible(false);
+                syncPlaybackModeAndSafetyRamp(false);
                 syncTakesToggleChipState();
                 resized();
             }
@@ -4440,11 +4449,39 @@ void MainComponent::handleRepairGenerationRequested(const juce::String& diagnost
     repaint();
 }
 
+void MainComponent::setPlaybackMixMode(bool preferLiveMix,
+                                       const juce::String& statusOverride,
+                                       bool allowSafetyRamp)
+{
+    audioEngine.setPreferLiveTracksMix(preferLiveMix);
+    appState.getProjectState().setPreferLiveMix(preferLiveMix);
+
+    const bool canToggle = audioEngine.hasAudioFileLoaded() && audioEngine.hasMidiLoaded();
+    syncPlaybackModeAndSafetyRamp(allowSafetyRamp);
+
+    if (statusOverride.isNotEmpty())
+    {
+        currentStatus = statusOverride;
+    }
+    else if (canToggle)
+    {
+        const bool isMasterWav = audioEngine.isUsingAudioFilePlayback();
+        currentStatus = isMasterWav
+            ? "Master WAV reference active (MIDI track faders & Aux sends bypassed; click Live Mix or move a fader to mix live)"
+            : "Live Mix active (per-track Vol / Pan / M / S / Aux sends enabled; click Master WAV to A/B)";
+    }
+
+    repaint();
+}
+
 void MainComponent::syncPlaybackModeAndSafetyRamp(bool allowSafetyRamp)
 {
     const bool isMasterWav = audioEngine.isUsingAudioFilePlayback();
-    if (visualizationPanel && visualizationPanel->isMasterWavPlaybackMode() != isMasterWav)
+    const bool canToggle = audioEngine.hasAudioFileLoaded() && audioEngine.hasMidiLoaded();
+    if (visualizationPanel)
         visualizationPanel->setMasterWavPlaybackMode(isMasterWav);
+    if (mixerComponent)
+        mixerComponent->setMasterWavPlaybackMode(isMasterWav, canToggle);
 
     if (isMasterWav != lastMasterWavPlaybackMode)
     {
@@ -5346,8 +5383,18 @@ void MainComponent::applyCatalogRoleRoutingForMidiTracks(const juce::String& gen
                      || catItem->sourceType == "sfz"
                      || catItem->sourceType == "sf2"))
         {
-            // Priority 3: Apply user-indexed Expansion/SFZ/SF2 only if load succeeds below
-            shouldApply = true;
+            // Priority 3: Apply unpinned user-indexed Expansion/SFZ/SF2 only when GM SoundFont
+            // preservation does not apply (e.g. preserve Timpani / orchestral GM over expansion kits).
+            const bool preserveGm = audioEngine.isDefaultGmSoundFontAvailableOrLoading()
+                && mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+                    midiProgram,
+                    midiChannel,
+                    roleQuery,
+                    effectiveGenre,
+                    catItem->sourceType,
+                    catItem->family,
+                    catItem->canonicalRole);
+            shouldApply = !preserveGm;
         }
 
         if (!shouldApply)
@@ -6496,8 +6543,7 @@ void MainComponent::handleGenerationCompleteAsync(const GenerationResult& result
 
         if (restoreLiveMix && audioEngine.hasMidiLoaded())
         {
-            audioEngine.setPreferLiveTracksMix(true);
-            currentStatus = "Regenerated section loaded in Live Mix mode (click Master WAV to A/B)";
+            setPlaybackMixMode(true, "Regenerated section loaded in Live Mix mode (click Master WAV to A/B)");
         }
 
         const auto renderSummary = summarizeRenderReport(result);
@@ -6546,6 +6592,8 @@ void MainComponent::handleGenerationCompleteAsync(const GenerationResult& result
             if (visualizationPanel)
                 visualizationPanel->setSongSections(sections);
         }
+        if (mixerComponent)
+            mixerComponent->syncTracksFromProjectNow();
         syncPlaybackModeAndSafetyRamp(false);
         
         // Slice 9.1 SSOT take-lane lifecycle sync (populates takes for multi-take songs,
@@ -7558,6 +7606,8 @@ void MainComponent::fileSelected(const juce::File& file)
         }
     }
     syncPromptPanelContextForSynthesis();
+    if (mixerComponent)
+        mixerComponent->syncTracksFromProjectNow();
     syncPlaybackModeAndSafetyRamp(false);
 
     if (file.hasFileExtension(".wav;.wave;.aiff;.aif;.flac;.mp3;.ogg"))
@@ -10006,7 +10056,10 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
         const bool isMixProp = (property == Project::IDs::volume
                              || property == Project::IDs::pan
                              || property == Project::IDs::mute
-                             || property == Project::IDs::solo);
+                             || property == Project::IDs::solo
+                             || property == Project::IDs::sendA
+                             || property == Project::IDs::sendB
+                             || property == Project::IDs::stereoWidth);
         if (isMixProp || property == Project::IDs::name)
         {
             const int audioTrackIndex = tree.hasProperty(Project::IDs::midiChannel)
@@ -10026,22 +10079,47 @@ void MainComponent::valueTreePropertyChanged(juce::ValueTree& tree, const juce::
                     track->setMute((bool)tree.getProperty(property));
                 else if (property == Project::IDs::solo)
                     track->setSolo((bool)tree.getProperty(property));
+                else if (property == Project::IDs::sendA)
+                    audioEngine.setTrackAuxSend(audioTrackIndex, 0, (float)(double)tree.getProperty(property));
+                else if (property == Project::IDs::sendB)
+                    audioEngine.setTrackAuxSend(audioTrackIndex, 1, (float)(double)tree.getProperty(property));
                 else if (property == Project::IDs::name)
                     track->setName(tree.getProperty(property).toString());
             }
 
             // Option A: Auto-switch from stereo Master WAV to live per-track MIDI mix
-            // when the user edits a MIDI track's Vol / Pan / Mute / Solo so controls are heard live.
+            // when the user edits any MIDI track mix/send/width control so edits are heard live.
             if (isMixProp
                 && !suppressProjectMidiSync
-                && audioEngine.hasAudioFileLoaded()
-                && audioEngine.hasMidiLoaded()
-                && !audioEngine.isPreferLiveTracksMix())
+                && audioEngine.isUsingAudioFilePlayback()
+                && audioEngine.hasMidiLoaded())
             {
-                audioEngine.setPreferLiveTracksMix(true);
-                syncPlaybackModeAndSafetyRamp(false);
-                currentStatus = "Live Mix active (per-track Vol / Pan / M / S enabled; click Master WAV to A/B)";
-                repaint();
+                setPlaybackMixMode(true, "Switched to Live Mix - Mixer edit active");
+            }
+        }
+    }
+    else if (tree.hasType(Project::IDs::MIXER))
+    {
+        const bool isAuxReturnProp = (property == Project::IDs::returnALevel
+                                   || property == Project::IDs::returnAMuted
+                                   || property == Project::IDs::returnBLevel
+                                   || property == Project::IDs::returnBMuted);
+        if (isAuxReturnProp)
+        {
+            if (property == Project::IDs::returnALevel)
+                audioEngine.setAuxReturnLevel(0, (float)(double)tree.getProperty(property, 1.0));
+            else if (property == Project::IDs::returnAMuted)
+                audioEngine.setAuxReturnMuted(0, (bool)tree.getProperty(property, false));
+            else if (property == Project::IDs::returnBLevel)
+                audioEngine.setAuxReturnLevel(1, (float)(double)tree.getProperty(property, 1.0));
+            else if (property == Project::IDs::returnBMuted)
+                audioEngine.setAuxReturnMuted(1, (bool)tree.getProperty(property, false));
+
+            if (!suppressProjectMidiSync
+                && audioEngine.isUsingAudioFilePlayback()
+                && audioEngine.hasMidiLoaded())
+            {
+                setPlaybackMixMode(true, "Switched to Live Mix - Mixer edit active");
             }
         }
     }

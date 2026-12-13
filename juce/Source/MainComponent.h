@@ -1239,6 +1239,9 @@ private:
                                            const juce::StringArray& tracks,
                                            const juce::String& critiquePromptOverride,
                                            const juce::StringArray& sectionNames = {});
+    void setPlaybackMixMode(bool preferLiveMix,
+                            const juce::String& statusOverride = {},
+                            bool allowSafetyRamp = false);
     void syncPlaybackModeAndSafetyRamp(bool allowSafetyRamp);
     void startMasterWavSafetyRamp();
     void tickMasterWavSafetyRamp();

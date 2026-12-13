@@ -381,14 +381,19 @@ void AudioEngine::Track::allNotesOff(bool allowTailOff)
         attachedPadSampler->allNotesOff();
 }
 
-void AudioEngine::Track::discardPendingMidiAndSilence()
+void AudioEngine::Track::resetMeters() noexcept
 {
-    rmsLevel.store(0.0f);
-    peakLevel.store(0.0f);
+    rmsLevel.store(0.0f, std::memory_order_relaxed);
+    peakLevel.store(0.0f, std::memory_order_relaxed);
     rmsLevelL.store(0.0f, std::memory_order_relaxed);
     rmsLevelR.store(0.0f, std::memory_order_relaxed);
     peakLevelL.store(0.0f, std::memory_order_relaxed);
     peakLevelR.store(0.0f, std::memory_order_relaxed);
+}
+
+void AudioEngine::Track::discardPendingMidiAndSilence()
+{
+    resetMeters();
 
     const juce::ScopedLock sl(trackLock);
     midiBuffer.clear();
@@ -2707,6 +2712,160 @@ bool AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(int midiProgram,
     }
 }
 
+void AudioEngine::applyAuxBusSoftCeiling(juce::AudioBuffer<float>& buf, int numSamples) noexcept
+{
+    const int numCh = buf.getNumChannels();
+    const int n = (numSamples >= 0) ? juce::jmin(numSamples, buf.getNumSamples()) : buf.getNumSamples();
+    if (numCh <= 0 || n <= 0)
+        return;
+
+    // Unity gain below 0.75f (~-2.5 dBFS); C1-continuous tanh soft knee saturating strictly
+    // below 0.945f (< 0.95f, < LevelMeter::kClipThresholdLinear 1.0f).
+    constexpr float kThreshold = 0.75f;
+    constexpr float kCeiling = 0.945f;
+    constexpr float kHeadroom = kCeiling - kThreshold;
+    constexpr float kInvHeadroom = 1.0f / kHeadroom;
+
+    for (int ch = 0; ch < numCh; ++ch)
+    {
+        float* ptr = buf.getWritePointer(ch);
+        if (ptr == nullptr)
+            continue;
+
+        for (int i = 0; i < n; ++i)
+        {
+            const float x = ptr[i];
+            if (!std::isfinite(x))
+            {
+                ptr[i] = 0.0f;
+                continue;
+            }
+            const float absX = std::abs(x);
+            if (absX > kThreshold)
+            {
+                const float shaped = kThreshold + kHeadroom * std::tanh((absX - kThreshold) * kInvHeadroom);
+                ptr[i] = (x >= 0.0f) ? shaped : -shaped;
+            }
+        }
+    }
+}
+
+bool AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(int midiProgram,
+                                                             int midiChannel,
+                                                             const juce::String& trackName,
+                                                             const juce::String& genre,
+                                                             const juce::String& sourceType,
+                                                             const juce::String& itemFamily,
+                                                             const juce::String& itemCanonicalRole) noexcept
+{
+    try
+    {
+        const juce::String srcLower = sourceType.trim().toLowerCase();
+        const bool isExpansionCandidate = (srcLower == "xpm"
+            || srcLower == "sfz"
+            || srcLower == "sf2"
+            || srcLower == "multisample"
+            || srcLower == "multisample_folder"
+            || srcLower == "audio"
+            || srcLower == "sample");
+        if (!isExpansionCandidate)
+            return false;
+
+        const juce::String nameLower = trackName.trim().toLowerCase();
+        const juce::String genreLower = genre.trim().toLowerCase();
+        const juce::String famLower = itemFamily.trim().toLowerCase();
+        const juce::String roleLower = itemCanonicalRole.trim().toLowerCase();
+
+        // 1. Orchestral pitched percussion (GM 47 Timpani, GM 8..15 Chromatic Percussion,
+        //    or timpani/kettledrum/mallet names) ALWAYS preserves GM SF2 in ANY genre.
+        const bool isOrchPitchedPerc = (midiProgram == 47)
+            || (midiProgram >= 8 && midiProgram <= 15)
+            || nameLower.contains("timpani")
+            || nameLower.contains("tympani")
+            || nameLower.contains("kettledrum")
+            || nameLower.contains("tubular")
+            || nameLower.contains("glockenspiel")
+            || nameLower.contains("marimba")
+            || nameLower.contains("vibraphone")
+            || nameLower.contains("xylophone")
+            || nameLower.contains("celesta")
+            || nameLower.contains("celeste")
+            || nameLower.contains("chimes")
+            || nameLower.contains("gong")
+            || nameLower.contains("tamtam");
+        if (isOrchPitchedPerc)
+            return true;
+
+        // 2. Orchestral / classical / cinematic / film-score / symphonic genres preserve
+        //    FluidR3_GM.sf2 over unpinned expansion kits across all tracks.
+        const bool isOrchestralGenre = genreLower.contains("cinematic")
+            || genreLower.contains("classical")
+            || genreLower.contains("orchestral")
+            || genreLower.contains("film_score")
+            || genreLower.contains("film score")
+            || genreLower.contains("symphon");
+        if (isOrchestralGenre)
+            return true;
+
+        // 3. Non-orchestral drum kits (hip-hop, trap, electronic, boom_bap, g_funk, lofi, rnb, etc.)
+        //    keep auto-routing to expansion drum kits (e.g. XPM kits).
+        const bool isDrumKitTrack = (midiChannel == 9)
+            || (famLower == "drums")
+            || (roleLower == "drum_kit");
+        if (isDrumKitTrack)
+            return false;
+
+        // 4. Genuine synth / 808 / electronic roles in non-orchestral genres are free to use expansions.
+        if (midiProgram == 38 || midiProgram == 39
+            || midiProgram == 62 || midiProgram == 63
+            || (midiProgram >= 80 && midiProgram <= 95)
+            || nameLower.contains("808")
+            || nameLower.contains("909")
+            || nameLower.contains("synth")
+            || nameLower.contains("moog")
+            || nameLower.contains("303")
+            || nameLower.contains("whine")
+            || nameLower.contains("talkbox")
+            || nameLower.contains("supersaw"))
+        {
+            return false;
+        }
+
+        // 5. Acoustic / orchestral GM programs on melodic channels preserve GM SF2 over unpinned kits.
+        const bool isAcousticGmProgram =
+            (midiProgram >= 0 && midiProgram <= 37)
+            || (midiProgram >= 40 && midiProgram <= 61)
+            || (midiProgram >= 64 && midiProgram <= 79)
+            || (midiProgram >= 105 && midiProgram <= 119);
+        if (isAcousticGmProgram)
+            return true;
+
+        // 6. Unknown program (< 0): preserve GM SF2 for clearly acoustic/orchestral track names.
+        if (midiProgram < 0)
+        {
+            if (nameLower.contains("violin") || nameLower.contains("viola")
+                || nameLower.contains("cello") || nameLower.contains("contrabass")
+                || nameLower.contains("double bass") || nameLower.contains("string")
+                || nameLower.contains("choir") || nameLower.contains("horn")
+                || nameLower.contains("trumpet") || nameLower.contains("trombone")
+                || nameLower.contains("tuba") || nameLower.contains("flute")
+                || nameLower.contains("oboe") || nameLower.contains("clarinet")
+                || nameLower.contains("bassoon") || nameLower.contains("harp")
+                || nameLower.contains("piano") || nameLower.contains("guitar")
+                || nameLower.contains("sax"))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 AudioEngine::AuxReverbBusParams AudioEngine::computeDefaultAuxReverbBusParams(const juce::String& genre) noexcept
 {
     AuxReverbBusParams params;
@@ -2916,7 +3075,7 @@ AudioEngine::AudioEngine()
     // Pre-configure 100% wet Aux Send A (Reverb) & Send B (Delay) processors for 44.1 kHz default
     auxReverbProcessor.setRoomSize(auxReverbSize.load(std::memory_order_relaxed));
     auxReverbProcessor.setDamping(auxReverbDamping.load(std::memory_order_relaxed));
-    auxReverbProcessor.setWetLevel(1.0f);
+    auxReverbProcessor.setWetLevel(kAuxReverbUnityWetLevel);
     auxReverbProcessor.setDryLevel(0.0f);
     auxReverbProcessor.setWidth(1.0f);
     auxReverbProcessor.prepareToPlay(44100.0, 2048);
@@ -4160,7 +4319,11 @@ void AudioEngine::play()
         return;
     }
 
-    endOfStreamStopQueued.store(false);
+    endOfStreamStopQueued.store(false, std::memory_order_release);
+    eosAsyncStopPosted.store(false, std::memory_order_release);
+    eosFadeState.store(static_cast<int>(EosFadeState::Inactive), std::memory_order_release);
+    declickTailPending.store(false, std::memory_order_release);
+    declickCancelPending.store(true, std::memory_order_release);
     pendingLoopWrapNotify.store(false, std::memory_order_release);
     if (!isTimerRunning() && juce::MessageManager::getInstanceWithoutCreating() != nullptr)
         startTimer(10);
@@ -4278,12 +4441,25 @@ void AudioEngine::pause()
     const auto state = transportState.load();
     if (state == TransportState::Playing || state == TransportState::Starting)
     {
+        const int prevEos = eosFadeState.exchange(static_cast<int>(EosFadeState::Inactive), std::memory_order_acq_rel);
+        endOfStreamStopQueued.store(false, std::memory_order_release);
+        eosAsyncStopPosted.store(false, std::memory_order_release);
+
+        if (prevEos != static_cast<int>(EosFadeState::MutedWaitingForStop)
+            && (std::abs(lastRenderedOutL.load(std::memory_order_relaxed)) > 1.0e-5f
+                || std::abs(lastRenderedOutR.load(std::memory_order_relaxed)) > 1.0e-5f))
+        {
+            declickCancelPending.store(false, std::memory_order_release);
+            declickTailPending.store(true, std::memory_order_release);
+        }
+
         setTransportState(TransportState::Pausing);
         freeRunningPositionSeconds.store(getPlaybackPosition());
         if (audioFileLoaded.load())
             audioTransportSource.stop();
         midiPlayer.setPlaying(false);
         allTracksNotesOff(false);
+        masterBusDspResetPending.store(true, std::memory_order_release);
         setTransportState(TransportState::Paused);
     }
 }
@@ -4293,9 +4469,13 @@ void AudioEngine::stop()
     if (!initialised.load() && currentSampleRate <= 0.0)
         return;
 
-    endOfStreamStopQueued.store(false);
-    pendingLoopWrapNotify.store(false, std::memory_order_release);
     const auto currentState = transportState.load();
+    const bool wasPlayingOrStarting = (currentState == TransportState::Playing
+                                       || currentState == TransportState::Starting);
+    const int prevEos = eosFadeState.exchange(static_cast<int>(EosFadeState::Inactive), std::memory_order_acq_rel);
+    endOfStreamStopQueued.store(false, std::memory_order_release);
+    eosAsyncStopPosted.store(false, std::memory_order_release);
+    pendingLoopWrapNotify.store(false, std::memory_order_release);
     const bool hadNonZeroPos = getPlaybackPosition() > 0.001;
 
     if (audioRecordingActive.load())
@@ -4303,6 +4483,15 @@ void AudioEngine::stop()
 
     if (currentState != TransportState::Stopped || hadNonZeroPos)
     {
+        if (wasPlayingOrStarting
+            && prevEos != static_cast<int>(EosFadeState::MutedWaitingForStop)
+            && (std::abs(lastRenderedOutL.load(std::memory_order_relaxed)) > 1.0e-5f
+                || std::abs(lastRenderedOutR.load(std::memory_order_relaxed)) > 1.0e-5f))
+        {
+            declickCancelPending.store(false, std::memory_order_release);
+            declickTailPending.store(true, std::memory_order_release);
+        }
+
         if (currentState != TransportState::Stopped)
             setTransportState(TransportState::Stopping);
 
@@ -4513,6 +4702,16 @@ void AudioEngine::setPreferLiveTracksMix(bool preferLive)
         }
         midiPlayer.setPlaying(false);
         allTracksNotesOff(false);
+        {
+            const juce::ScopedLock sl(tracksLock);
+            for (auto& track : tracks)
+            {
+                if (track)
+                    track->resetMeters();
+            }
+        }
+        auxReturnMeterA.reset();
+        auxReturnMeterB.reset();
         masterBusDspResetPending.store(true, std::memory_order_release);
         preferLiveTracksMix.store(false);
         if (isUsingAudioFilePlayback())
@@ -4608,7 +4807,7 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
 
     auxReverbProcessor.setRoomSize(auxReverbSize.load(std::memory_order_relaxed));
     auxReverbProcessor.setDamping(auxReverbDamping.load(std::memory_order_relaxed));
-    auxReverbProcessor.setWetLevel(1.0f);
+    auxReverbProcessor.setWetLevel(kAuxReverbUnityWetLevel);
     auxReverbProcessor.setDryLevel(0.0f);
     auxReverbProcessor.setWidth(1.0f);
     auxReverbProcessor.prepareToPlay(fxSr, scratchLen);
@@ -4629,6 +4828,19 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     auxReturnMeterB.reset();
     masterStereoMeters.reset();
     masterBusDspResetPending.store(false, std::memory_order_release);
+    endOfStreamStopQueued.store(false, std::memory_order_release);
+    eosAsyncStopPosted.store(false, std::memory_order_release);
+    eosFadeState.store(static_cast<int>(EosFadeState::Inactive), std::memory_order_release);
+    eosFadeSamplesRemaining = 0;
+    eosFadeTotalSamples = 0;
+    declickTailPending.store(false, std::memory_order_release);
+    declickCancelPending.store(false, std::memory_order_release);
+    declickSamplesRemaining = 0;
+    declickTotalSamples = 0;
+    declickStartL = 0.0f;
+    declickStartR = 0.0f;
+    lastRenderedOutL.store(0.0f, std::memory_order_relaxed);
+    lastRenderedOutR.store(0.0f, std::memory_order_relaxed);
 
     // Rebuild or reset bus FX chains (drums, bass, melodic, master) at the new sample rate / block size
     for (int busIdx = 0; busIdx < kNumLiveFxBuses; ++busIdx)
@@ -4729,6 +4941,19 @@ void AudioEngine::releaseResources()
     auxReturnMeterA.reset();
     auxReturnMeterB.reset();
     masterStereoMeters.reset();
+    endOfStreamStopQueued.store(false, std::memory_order_release);
+    eosAsyncStopPosted.store(false, std::memory_order_release);
+    eosFadeState.store(static_cast<int>(EosFadeState::Inactive), std::memory_order_release);
+    eosFadeSamplesRemaining = 0;
+    eosFadeTotalSamples = 0;
+    declickTailPending.store(false, std::memory_order_release);
+    declickCancelPending.store(false, std::memory_order_release);
+    declickSamplesRemaining = 0;
+    declickTotalSamples = 0;
+    declickStartL = 0.0f;
+    declickStartR = 0.0f;
+    lastRenderedOutL.store(0.0f, std::memory_order_relaxed);
+    lastRenderedOutR.store(0.0f, std::memory_order_relaxed);
     resetAllLiveFxDspStates();
     collectRetiredLiveFxChains();
     for (auto& padSampler : perTrackPadSamplers)
@@ -4978,7 +5203,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     auto melodicBusFx = getBusFxChainSnapshot(kLiveFxBusMelodic);
     auto masterBusFx  = getBusFxChainSnapshot(kLiveFxBusMaster);
 
-    if (masterBusDspResetPending.exchange(false, std::memory_order_acq_rel))
+    auto resetMasterAndAuxDsp = [&]() noexcept
     {
         masterLimiter.reset();
         liveMixRoomReverb.reset();
@@ -5003,7 +5228,27 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                     tfx->reset();
             }
         }
+    };
+
+    if (masterBusDspResetPending.exchange(false, std::memory_order_acq_rel))
+        resetMasterAndAuxDsp();
+
+    if (declickCancelPending.exchange(false, std::memory_order_acq_rel))
+    {
+        declickSamplesRemaining = 0;
+        declickTotalSamples = 0;
     }
+
+    int curEosState = eosFadeState.load(std::memory_order_acquire);
+    if (curEosState == static_cast<int>(EosFadeState::Inactive))
+    {
+        eosFadeSamplesRemaining = 0;
+        eosFadeTotalSamples = 0;
+    }
+    const bool eosFadingInitial = (curEosState == static_cast<int>(EosFadeState::FadingOut));
+    const bool eosMuted = (curEosState == static_cast<int>(EosFadeState::MutedWaitingForStop));
+    const bool eosSuppressPlayback = eosFadingInitial || eosMuted
+                                     || endOfStreamStopQueued.load(std::memory_order_acquire);
     
     const bool isTransportPlaying = transportState.load() == TransportState::Playing;
     const bool testToneOn = testToneEnabled.load();
@@ -5012,11 +5257,24 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     const double ratio = playbackRateRatio.load();
     const double blockAdvanceNativeSec = (static_cast<double>(bufferToFill.numSamples) / sr) * ratio;
 
+    auto triggerEosFadeOut = [&]() noexcept
+    {
+        if (!endOfStreamStopQueued.exchange(true, std::memory_order_acq_rel))
+        {
+            const int fadeLen = juce::jlimit(64, 4096, static_cast<int>(std::lround(sr * 0.020)));
+            eosFadeTotalSamples = fadeLen;
+            eosFadeSamplesRemaining = fadeLen;
+            eosAsyncStopPosted.store(false, std::memory_order_release);
+            eosFadeState.store(static_cast<int>(EosFadeState::FadingOut), std::memory_order_release);
+            curEosState = static_cast<int>(EosFadeState::FadingOut);
+        }
+    };
+
     const bool anyAudioSolo = audioTrackEngine.hasAnySoloedTrack();
     const bool usingFreeClock = usingFreeRunningClock.load();
 
-    const bool shouldRenderAudioFile = isTransportPlaying && isUsingAudioFilePlayback() && !testToneOn && !usingFreeClock;
-    const bool shouldRenderMidiTrack = !shouldRenderAudioFile && isTransportPlaying && midiPlayer.hasMidiLoaded() && !testToneOn && !usingFreeClock;
+    const bool shouldRenderAudioFile = isTransportPlaying && isUsingAudioFilePlayback() && !testToneOn && !usingFreeClock && !eosSuppressPlayback;
+    const bool shouldRenderMidiTrack = !shouldRenderAudioFile && isTransportPlaying && midiPlayer.hasMidiLoaded() && !testToneOn && !usingFreeClock && !eosSuppressPlayback;
 
     // Capture transport position BEFORE audioResamplingSource / midiPlayer / free-running clock advance it
     const double blockStartTransportSec = getPlaybackPosition();
@@ -5066,15 +5324,9 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 freeRunningPositionSeconds.store(juce::jmax(wavLen, blockStartTransportSec + blockAdvanceNativeSec));
                 usingFreeRunningClock.store(true);
             }
-            else if (!endOfStreamStopQueued.exchange(true))
+            else
             {
-                auto alive = aliveToken;
-                juce::MessageManager::callAsync([this, alive]() {
-                    if (!alive || !alive->load() || shuttingDown.load())
-                        return;
-                    if (endOfStreamStopQueued.exchange(false))
-                        stop();
-                });
+                triggerEosFadeOut();
             }
         }
     }
@@ -5132,15 +5384,9 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 freeRunningPositionSeconds.store(juce::jmax(midiLen, blockStartTransportSec + blockAdvanceNativeSec));
                 usingFreeRunningClock.store(true);
             }
-            else if (!endOfStreamStopQueued.exchange(true))
+            else
             {
-                auto alive = aliveToken;
-                juce::MessageManager::callAsync([this, alive]() {
-                    if (!alive || !alive->load() || shuttingDown.load())
-                        return;
-                    if (endOfStreamStopQueued.exchange(false))
-                        stop();
-                });
+                triggerEosFadeOut();
             }
         }
         else if (looping.load())
@@ -5162,7 +5408,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     }
 
     // Free-running sample-accurate transport clock (Audio-only projects or continuation past WAV/MIDI end)
-    if (!shouldRenderAudioFile && !shouldRenderMidiTrack && isTransportPlaying && !testToneOn)
+    if (!shouldRenderAudioFile && !shouldRenderMidiTrack && isTransportPlaying && !testToneOn && !eosSuppressPlayback)
     {
         usingFreeRunningClock.store(true);
         double nextPos = blockStartTransportSec + blockAdvanceNativeSec;
@@ -5220,19 +5466,18 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
         else if (!audioRecActive && !recordingArmed.load())
         {
             const double overallDur = getTotalDuration();
-            if (overallDur > 0.0 && nextPos >= overallDur)
+            const bool auxTailActive =
+                (auxReturnADirty && !auxReturnAMuted.load(std::memory_order_relaxed)
+                 && auxReturnALevel.load(std::memory_order_relaxed) > 1.0e-5f)
+                || (auxReturnBDirty && !auxReturnBMuted.load(std::memory_order_relaxed)
+                    && auxReturnBLevel.load(std::memory_order_relaxed) > 1.0e-5f);
+            const double effectiveEosDur = (auxTailActive && overallDur > 0.0)
+                ? (overallDur + 2.0)
+                : overallDur;
+            if (overallDur > 0.0 && nextPos >= effectiveEosDur)
             {
                 nextPos = overallDur;
-                if (!endOfStreamStopQueued.exchange(true))
-                {
-                    auto alive = aliveToken;
-                    juce::MessageManager::callAsync([this, alive]() {
-                        if (!alive || !alive->load() || shuttingDown.load())
-                            return;
-                        if (endOfStreamStopQueued.exchange(false))
-                            stop();
-                    });
-                }
+                triggerEosFadeOut();
             }
         }
 
@@ -5311,10 +5556,11 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     }
 
     // Check MIDI solo state (unified with AudioTrackEngine solo)
+    const bool nowEosFading = (curEosState == static_cast<int>(EosFadeState::FadingOut));
     bool anyMidiSolo = false;
     float midiVocalRmsSqSum = 0.0f;
     uint32_t padSamplersRenderedInOverlayMask = 0;
-    if (!shouldRenderAudioFile)
+    if (!shouldRenderAudioFile && !eosMuted && !(nowEosFading && isUsingAudioFilePlayback()))
     {
         const juce::ScopedLock sl(tracksLock);
         
@@ -5625,7 +5871,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     AudioTrackEngine::RenderContext audioCtx;
     audioCtx.sampleRate = sr;
     audioCtx.numSamples = bufferToFill.numSamples;
-    audioCtx.transportPlaying = isTransportPlaying;
+    audioCtx.transportPlaying = isTransportPlaying && !eosMuted;
     audioCtx.blockStartSeconds = blockStartTransportSec;
     audioCtx.nativeBpm = nativeAudioBpm.load();
     audioCtx.playbackRateRatio = ratio;
@@ -5633,7 +5879,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     audioCtx.audioRecordingActive = audioRecActive;
     audioCtx.renderMetronome = false;
 
-    if (!testToneOn)
+    if (!testToneOn && !eosMuted)
     {
         // Support pulling IndependentAudioInput directly when called via getNextAudioBlock()
         // (e.g. headless unit tests exercising synthetic cross-rate input without live hardware callbacks).
@@ -5768,7 +6014,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     
     // Process real-time Aux Return A (Reverb) & Return B (Delay) buses pre-Master FX / EQ / Gain / Limiter
     // Zero-allocation non-owning views; skips DSP cleanly when input & tail are silent.
-    if (!testToneOn && blockNumSamples > 0 && bufferToFill.buffer != nullptr && bufferToFill.buffer->getNumChannels() > 0)
+    if (!testToneOn && !eosMuted && blockNumSamples > 0 && bufferToFill.buffer != nullptr && bufferToFill.buffer->getNumChannels() > 0)
     {
         const int outCh = bufferToFill.buffer->getNumChannels();
 
@@ -5816,6 +6062,8 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 {
                     if (std::abs(retGainA - 1.0f) > 1.0e-5f)
                         auxAView.applyGain(retGainA);
+
+                    applyAuxBusSoftCeiling(auxAView, blockNumSamples);
 
                     auxReturnMeterA.store(auxAView.getRMSLevel(0, 0, blockNumSamples),
                                           auxAView.getRMSLevel(1, 0, blockNumSamples),
@@ -5887,6 +6135,8 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                     if (std::abs(retGainB - 1.0f) > 1.0e-5f)
                         auxBView.applyGain(retGainB);
 
+                    applyAuxBusSoftCeiling(auxBView, blockNumSamples);
+
                     auxReturnMeterB.store(auxBView.getRMSLevel(0, 0, blockNumSamples),
                                           auxBView.getRMSLevel(1, 0, blockNumSamples),
                                           auxBView.getMagnitude(0, 0, blockNumSamples),
@@ -5954,6 +6204,120 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 }
             }
         }
+    }
+
+    // Slice 21.1: Lock-free 20 ms raised-cosine EOS fade-out (zero step pop, zero Bar-1 re-trigger)
+    if (curEosState == static_cast<int>(EosFadeState::FadingOut))
+    {
+        const int numCh = bufferToFill.buffer != nullptr ? bufferToFill.buffer->getNumChannels() : 0;
+        const int n = bufferToFill.numSamples;
+        const int total = juce::jmax(1, eosFadeTotalSamples);
+
+        if (numCh > 0 && n > 0)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                float gain = 0.0f;
+                if (eosFadeSamplesRemaining > 0)
+                {
+                    const int pos = total - eosFadeSamplesRemaining;
+                    const float t = static_cast<float>(pos) / static_cast<float>(total);
+                    gain = 0.5f * (1.0f + std::cos(juce::MathConstants<float>::pi * t));
+                    --eosFadeSamplesRemaining;
+                }
+                for (int ch = 0; ch < numCh; ++ch)
+                    bufferToFill.buffer->getWritePointer(ch, bufferToFill.startSample)[i] *= gain;
+            }
+        }
+        else
+        {
+            eosFadeSamplesRemaining = juce::jmax(0, eosFadeSamplesRemaining - n);
+        }
+
+        if (eosFadeSamplesRemaining <= 0)
+        {
+            resetMasterAndAuxDsp();
+            eosFadeState.store(static_cast<int>(EosFadeState::MutedWaitingForStop), std::memory_order_release);
+            curEosState = static_cast<int>(EosFadeState::MutedWaitingForStop);
+
+            if (!eosAsyncStopPosted.exchange(true, std::memory_order_acq_rel)
+                && juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+            {
+                auto alive = aliveToken;
+                juce::MessageManager::callAsync([this, alive]() {
+                    if (!alive || !alive->load() || shuttingDown.load())
+                        return;
+                    if (endOfStreamStopQueued.exchange(false, std::memory_order_acq_rel))
+                        stop();
+                });
+            }
+        }
+    }
+    else if (curEosState == static_cast<int>(EosFadeState::MutedWaitingForStop))
+    {
+        bufferToFill.clearActiveBufferRegion();
+    }
+
+    // Slice 21.1: Lock-free raised-cosine de-click tail for synchronous manual stop() / pause()
+    if (declickTailPending.exchange(false, std::memory_order_acq_rel))
+    {
+        declickStartL = lastRenderedOutL.load(std::memory_order_relaxed);
+        declickStartR = lastRenderedOutR.load(std::memory_order_relaxed);
+        if (std::abs(declickStartL) > 1.0e-5f || std::abs(declickStartR) > 1.0e-5f)
+        {
+            declickTotalSamples = juce::jlimit(64, 4096, static_cast<int>(std::lround(sr * 0.018)));
+            declickSamplesRemaining = declickTotalSamples;
+        }
+        else
+        {
+            declickSamplesRemaining = 0;
+            declickTotalSamples = 0;
+        }
+    }
+
+    if (declickSamplesRemaining > 0)
+    {
+        const int numCh = bufferToFill.buffer != nullptr ? bufferToFill.buffer->getNumChannels() : 0;
+        const int n = bufferToFill.numSamples;
+        const bool mutedNow = masterMuted.load() || masterGain.load() <= 0.0001f;
+        if (mutedNow || numCh <= 0 || n <= 0)
+        {
+            declickSamplesRemaining = 0;
+            declickTotalSamples = 0;
+        }
+        else
+        {
+            const int total = juce::jmax(1, declickTotalSamples);
+            float* chL = bufferToFill.buffer->getWritePointer(0, bufferToFill.startSample);
+            float* chR = (numCh >= 2) ? bufferToFill.buffer->getWritePointer(1, bufferToFill.startSample) : nullptr;
+            for (int i = 0; i < n && declickSamplesRemaining > 0; ++i)
+            {
+                const int step = total - declickSamplesRemaining + 1;
+                const float env = 0.5f * (1.0f + std::cos(
+                    juce::MathConstants<float>::pi * static_cast<float>(step) / static_cast<float>(total)));
+                chL[i] += declickStartL * env;
+                if (chR != nullptr)
+                    chR[i] += declickStartR * env;
+                --declickSamplesRemaining;
+            }
+        }
+    }
+
+    // Track last rendered stereo sample for click-free manual stop()/pause() de-click tail
+    if (bufferToFill.buffer != nullptr && bufferToFill.buffer->getNumChannels() > 0 && bufferToFill.numSamples > 0)
+    {
+        const int lastIdx = bufferToFill.startSample + bufferToFill.numSamples - 1;
+        const float endL = bufferToFill.buffer->getSample(0, lastIdx);
+        const float endR = (bufferToFill.buffer->getNumChannels() >= 2)
+            ? bufferToFill.buffer->getSample(1, lastIdx)
+            : endL;
+        lastRenderedOutL.store(std::isfinite(endL) ? endL : 0.0f, std::memory_order_relaxed);
+        lastRenderedOutR.store(std::isfinite(endR) ? endR : 0.0f, std::memory_order_relaxed);
+    }
+    else
+    {
+        lastRenderedOutL.store(0.0f, std::memory_order_relaxed);
+        lastRenderedOutR.store(0.0f, std::memory_order_relaxed);
     }
 
     // Compute master bus stereo L/R and mono RMS and peak for metering
@@ -6558,6 +6922,14 @@ void AudioEngine::midiNoteOn(int channel, int note, float velocity)
 
 void AudioEngine::midiNoteOnAtOffset(int channel, int note, float velocity, int sampleOffset)
 {
+    // Slice 21.1 Bar-1 re-trigger guard: ignore late/rewound MIDI Note-Ons once real-time EOS
+    // fade-out is queued (never blocks offline bounce).
+    if (endOfStreamStopQueued.load(std::memory_order_acquire)
+        && !offlineRendering.load(std::memory_order_acquire))
+    {
+        return;
+    }
+
     // Route MIDI note-on to the appropriate Track, skipping muted or solo-bypassed
     // tracks so SF2/SFZ/Sampler voices never pile up and explode on unmute/unsolo.
     const juce::ScopedLock sl(tracksLock);
@@ -6921,6 +7293,16 @@ bool AudioEngine::loadAudioFile(const juce::File& audioFile)
         loadedAudioFile = audioFile;
     }
     preferLiveTracksMix = false;
+    {
+        const juce::ScopedLock sl(tracksLock);
+        for (auto& track : tracks)
+        {
+            if (track)
+                track->resetMeters();
+        }
+    }
+    auxReturnMeterA.reset();
+    auxReturnMeterB.reset();
 
     DBG("AudioEngine: Loaded audio file - " << audioFile.getFileName()
         << " (" << audioTransportSource.getLengthInSeconds() << "s)");
@@ -7361,7 +7743,7 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
     Audio::ReverbProcessor offlineAuxReverb;
     offlineAuxReverb.setRoomSize(auxReverbSize.load(std::memory_order_relaxed));
     offlineAuxReverb.setDamping(auxReverbDamping.load(std::memory_order_relaxed));
-    offlineAuxReverb.setWetLevel(1.0f);
+    offlineAuxReverb.setWetLevel(kAuxReverbUnityWetLevel);
     offlineAuxReverb.setDryLevel(0.0f);
     offlineAuxReverb.setWidth(1.0f);
     offlineAuxReverb.prepareToPlay(renderSr, kBlockSize);
@@ -7590,8 +7972,11 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
             offlineAuxReverb.processBlock(auxAView, offlineAuxMidi);
             if (offlineAuxRetGainA > 1.0e-5f)
             {
-                blockBuffer.addFrom(0, 0, auxAView, 0, 0, numSamples, offlineAuxRetGainA);
-                blockBuffer.addFrom(1, 0, auxAView, 1, 0, numSamples, offlineAuxRetGainA);
+                if (std::abs(offlineAuxRetGainA - 1.0f) > 1.0e-5f)
+                    auxAView.applyGain(offlineAuxRetGainA);
+                applyAuxBusSoftCeiling(auxAView, numSamples);
+                blockBuffer.addFrom(0, 0, auxAView, 0, 0, numSamples);
+                blockBuffer.addFrom(1, 0, auxAView, 1, 0, numSamples);
             }
         }
         if (hasAnyAuxSendB && numSamples > 0)
@@ -7601,8 +7986,11 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
             offlineAuxDelay.processBlock(auxBView, offlineAuxMidi);
             if (offlineAuxRetGainB > 1.0e-5f)
             {
-                blockBuffer.addFrom(0, 0, auxBView, 0, 0, numSamples, offlineAuxRetGainB);
-                blockBuffer.addFrom(1, 0, auxBView, 1, 0, numSamples, offlineAuxRetGainB);
+                if (std::abs(offlineAuxRetGainB - 1.0f) > 1.0e-5f)
+                    auxBView.applyGain(offlineAuxRetGainB);
+                applyAuxBusSoftCeiling(auxBView, numSamples);
+                blockBuffer.addFrom(0, 0, auxBView, 0, 0, numSamples);
+                blockBuffer.addFrom(1, 0, auxBView, 1, 0, numSamples);
             }
         }
 
@@ -8015,6 +8403,28 @@ bool AudioEngine::isTrackPureRhythmSection(const juce::String& trackName,
                              "808", "909", "707" }))
         {
             return true;
+        }
+
+        // Slice 21.1: Exclude orchestral bowed strings, ensembles, brass, and woodwinds
+        // (e.g. "Bass: cello", "Bass: contrabass", "Bass: double bass", "Bass: bassoon",
+        // "Bass: tuba") BEFORE matching generic "bass" so orchestral symphonies never
+        // falsely trigger drums_bass_only conditioning on a sparse bowed bass line.
+        const juce::String nameLower = trackName.trim().toLowerCase();
+        if ((gmProg >= 40 && gmProg <= 46)
+            || (gmProg >= 48 && gmProg <= 79)
+            || nameLower.contains("double bass")
+            || instLower.contains("double_bass")
+            || instLower.contains("double bass")
+            || hasAnyToken({ "cello", "cellos", "violoncello",
+                             "contrabass", "doublebass",
+                             "bassoon", "bassoons",
+                             "tuba", "tubas",
+                             "violin", "violins", "viola", "violas",
+                             "strings", "string", "harp", "choir",
+                             "horn", "horns", "trombone", "trombones", "trumpet", "trumpets",
+                             "flute", "flutes", "oboe", "oboes", "clarinet", "clarinets" }))
+        {
+            return false;
         }
 
         // Strict Bass / Sub check (never matches Rhodes, Piano, Keys, Organ, Clav, Pad, Brass, Strings, Guitar, Lead, Synth, Choir, Vocal, Audio Stems)
@@ -8979,7 +9389,9 @@ void AudioEngine::setPlaybackPosition(double positionSeconds, bool silenceVoices
             clamped = juce::jmin(clamped, totalDur);
     }
 
-    endOfStreamStopQueued.store(false);
+    endOfStreamStopQueued.store(false, std::memory_order_release);
+    eosAsyncStopPosted.store(false, std::memory_order_release);
+    eosFadeState.store(static_cast<int>(EosFadeState::Inactive), std::memory_order_release);
     freeRunningPositionSeconds.store(clamped);
     audioTrackEngine.resetClickPhase();
 

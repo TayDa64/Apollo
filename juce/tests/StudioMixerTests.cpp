@@ -1543,6 +1543,436 @@ void runGate21B01_MasterChannelStripPeakAndClipReset()
     }
 }
 
+//==============================================================================
+// G21.1-A2: 6-Track Symphony Aux Send A Reverb Headroom (Live & Offline < 0.95f)
+//==============================================================================
+void runGate211A2_SixTrackSymphonyAuxReverbHeadroom()
+{
+    std::cout << "--- G21.1-A2: 6-Track Symphony Aux REV Headroom (Live & Offline) ---" << std::endl;
+
+    constexpr double sr = 44100.0;
+    constexpr int blockSize = 512;
+    constexpr int tpq = 960;
+
+    // 6 simultaneous sustained symphony tracks (Strings, Choir, Cello, French Horn, Flute, Timpani)
+    juce::MidiFile midi;
+    midi.setTicksPerQuarterNote(tpq);
+    {
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0); // 120 BPM
+        midi.addTrack(tempoSeq);
+
+        const int midiChannels[6] = { 1, 2, 3, 4, 5, 6 };
+        const int notes[6]        = { 64, 67, 48, 60, 76, 43 };
+        for (int t = 0; t < 6; ++t)
+        {
+            juce::MidiMessageSequence seq;
+            seq.addEvent(juce::MidiMessage::noteOn(midiChannels[t], notes[t], (juce::uint8)112), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOn(midiChannels[t], notes[t] + 7, (juce::uint8)104), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOff(midiChannels[t], notes[t]), tpq * 3.0);
+            seq.addEvent(juce::MidiMessage::noteOff(midiChannels[t], notes[t] + 7), tpq * 3.0);
+            seq.updateMatchedPairs();
+            midi.addTrack(seq);
+        }
+    }
+
+    auto configureSixTrackEngine = [&](mmg::AudioEngine& eng, float sendLevel) {
+        eng.prepareToPlay(blockSize, sr);
+        eng.loadMidiData(midi, false);
+        eng.setPreferLiveTracksMix(true);
+        const auto busParams = mmg::AudioEngine::computeDefaultAuxReverbBusParams("cinematic");
+        eng.setAuxReverbSize(busParams.roomSize);
+        eng.setAuxReverbDamping(busParams.damping);
+        eng.setAuxReturnLevel(0, 1.0f);
+        eng.setAuxReturnMuted(0, false);
+
+        for (int t = 0; t < 6; ++t)
+        {
+            while (eng.getNumTracks() <= t)
+                eng.addTrack("Symphony " + juce::String(eng.getNumTracks() + 1));
+            eng.loadTrackInstrument(t, "");
+            eng.setTrackDefaultSynthWaveform(t, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+            eng.setTrackDefaultSynthParam(t, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.005f);
+            eng.setTrackDefaultSynthParam(t, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+            if (auto* tr = eng.getTrack(t))
+            {
+                tr->setVolume(0.85f);
+                tr->setAuxSendLevel(0, sendLevel);
+            }
+        }
+    };
+
+    // 1. Real-time processAudioBlock with sendA = 0.25f across 6 symphony tracks
+    {
+        mmg::AudioEngine eng;
+        configureSixTrackEngine(eng, 0.25f);
+        eng.play();
+
+        juce::AudioBuffer<float> blk(2, blockSize);
+        float maxAuxPeak = 0.0f;
+        const int totalBlocks = static_cast<int>(std::ceil((1.4 * sr) / blockSize));
+        for (int b = 0; b < totalBlocks; ++b)
+        {
+            blk.clear();
+            juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+            eng.processAudioBlock(nullptr, 0, info);
+            const auto auxLvl = eng.getAuxReturnStereoLevels(0);
+            maxAuxPeak = juce::jmax(maxAuxPeak, juce::jmax(auxLvl.peakL, auxLvl.peakR));
+        }
+        eng.stop();
+
+        std::cout << "    G21.1-A2 Live 6-track sendA=0.25 RET A peak=" << maxAuxPeak << std::endl;
+        EXPECT(maxAuxPeak > 0.01f);
+        EXPECT(maxAuxPeak < 0.95f);
+    }
+
+    // 2. Real-time stress with sendA = 1.0f across all 6 tracks -> soft ceiling still < 0.95f
+    {
+        mmg::AudioEngine eng;
+        configureSixTrackEngine(eng, 1.0f);
+        eng.play();
+
+        juce::AudioBuffer<float> blk(2, blockSize);
+        float maxStressPeak = 0.0f;
+        const int totalBlocks = static_cast<int>(std::ceil((1.2 * sr) / blockSize));
+        for (int b = 0; b < totalBlocks; ++b)
+        {
+            blk.clear();
+            juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+            eng.processAudioBlock(nullptr, 0, info);
+            const auto auxLvl = eng.getAuxReturnStereoLevels(0);
+            maxStressPeak = juce::jmax(maxStressPeak, juce::jmax(auxLvl.peakL, auxLvl.peakR));
+        }
+        eng.stop();
+
+        std::cout << "    G21.1-A2 Stress 6-track sendA=1.00 RET A peak=" << maxStressPeak << std::endl;
+        EXPECT(maxStressPeak > 0.05f);
+        EXPECT(maxStressPeak < 0.95f);
+    }
+
+    // 3. Offline renderToWavFile parity with sendA = 0.25f (compare wet-only contribution by muting dry tracks post-send?
+    //    No, compare offline render with Return A unmuted vs muted -> wet delta audible and strictly < 0.95f)
+    {
+        mmg::AudioEngine engWet;
+        configureSixTrackEngine(engWet, 0.25f);
+        mmg::AudioEngine engDry;
+        configureSixTrackEngine(engDry, 0.25f);
+        engDry.setAuxReturnMuted(0, true);
+
+        const auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory);
+        const auto wetWav = tmpDir.getChildFile("apollo_g211a2_wet_" + juce::Uuid().toString().substring(0, 8) + ".wav");
+        const auto dryWav = tmpDir.getChildFile("apollo_g211a2_dry_" + juce::Uuid().toString().substring(0, 8) + ".wav");
+
+        EXPECT(engWet.renderToWavFile(wetWav, sr, 24));
+        EXPECT(engDry.renderToWavFile(dryWav, sr, 24));
+
+        juce::AudioFormatManager fm;
+        fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> wetReader(fm.createReaderFor(wetWav));
+        std::unique_ptr<juce::AudioFormatReader> dryReader(fm.createReaderFor(dryWav));
+        EXPECT(wetReader != nullptr && dryReader != nullptr);
+        if (wetReader && dryReader)
+        {
+            const int n = static_cast<int>(juce::jmin(wetReader->lengthInSamples, dryReader->lengthInSamples));
+            EXPECT(n > static_cast<int>(sr * 0.5));
+            juce::AudioBuffer<float> wetBuf(2, n), dryBuf(2, n);
+            wetReader->read(&wetBuf, 0, n, 0, true, true);
+            dryReader->read(&dryBuf, 0, n, 0, true, true);
+
+            float maxWetDiffPeak = 0.0f;
+            float maxOfflinePeak = 0.0f;
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                const float* wp = wetBuf.getReadPointer(ch);
+                const float* dp = dryBuf.getReadPointer(ch);
+                for (int i = 0; i < n; ++i)
+                {
+                    maxOfflinePeak = juce::jmax(maxOfflinePeak, std::abs(wp[i]));
+                    maxWetDiffPeak = juce::jmax(maxWetDiffPeak, std::abs(wp[i] - dp[i]));
+                }
+            }
+            std::cout << "    G21.1-A2 Offline wetDiffPeak=" << maxWetDiffPeak
+                      << ", totalPeak=" << maxOfflinePeak << std::endl;
+            EXPECT(maxWetDiffPeak > 0.01f);
+            EXPECT(maxWetDiffPeak < 0.95f);
+            EXPECT(maxOfflinePeak < 0.98f);
+        }
+
+        wetWav.deleteFile();
+        dryWav.deleteFile();
+    }
+}
+
+//==============================================================================
+// G21.1-B1: Immediate Mixer Hydration, Master WAV Mode Dimming & Zero Stale Meters
+//==============================================================================
+void runGate211B1_ImmediateMixerHydrationAndMasterWavModeSync()
+{
+    std::cout << "--- G21.1-B1: Immediate Mixer Hydration & Master WAV Mode Sync ---" << std::endl;
+
+    constexpr double sr = 44100.0;
+    constexpr int blockSize = 512;
+
+    Project::ProjectState state;
+    state.newProject();
+    state.getMixerNode().removeAllChildren(nullptr);
+    state.addMidiTrack("Strings", "gm_program:48");
+    state.addMidiTrack("Brass", "gm_program:60");
+    state.addMidiTrack("Flute", "gm_program:73");
+    state.addMidiTrack("Timpani (Drums)", "gm_program:47");
+    auto audioTrackNode = state.addAudioTrack("Vocal Stem");
+    EXPECT(audioTrackNode.isValid());
+
+    // Prepare MIDI + Master WAV on AudioEngine
+    juce::MidiFile midi;
+    midi.setTicksPerQuarterNote(960);
+    {
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+        midi.addTrack(tempoSeq);
+
+        for (int ch = 1; ch <= 4; ++ch)
+        {
+            juce::MidiMessageSequence seq;
+            seq.addEvent(juce::MidiMessage::noteOn(ch, 60 + ch * 2, (juce::uint8)110), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOff(ch, 60 + ch * 2), 960 * 4.0);
+            seq.updateMatchedPairs();
+            midi.addTrack(seq);
+        }
+    }
+
+    const auto tmpWav = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                            .getChildFile("apollo_g211b1_master_" + juce::Uuid().toString().substring(0, 8) + ".wav");
+    {
+        auto masterBuf = makeSineBuffer(2, static_cast<int>(sr * 2.0), 330.0, sr, 0.35f);
+        std::unique_ptr<juce::OutputStream> out(tmpWav.createOutputStream());
+        EXPECT(out != nullptr);
+        juce::WavAudioFormat wav;
+        auto writer = wav.createWriterFor(
+            out,
+            juce::AudioFormatWriterOptions()
+                .withSampleRate(sr)
+                .withNumChannels(2)
+                .withBitsPerSample(16));
+        EXPECT(writer != nullptr);
+        if (writer)
+            writer->writeFromAudioSampleBuffer(*masterBuf, 0, masterBuf->getNumSamples());
+    }
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(blockSize, sr);
+    engine.loadMidiData(midi, false);
+    for (int t = 0; t < 4; ++t)
+    {
+        engine.loadTrackInstrument(t, "");
+        engine.setTrackDefaultSynthWaveform(t, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+        if (auto* tr = engine.getTrack(t))
+        {
+            tr->setVolume(0.9f);
+            tr->setAuxSendLevel(0, 0.25f);
+        }
+    }
+    EXPECT(engine.loadAudioFile(tmpWav));
+
+    // 1. Immediate hydration via syncTracksFromProjectNow() (zero timer wait)
+    UI::MixerComponent mixer;
+    mixer.bindToProject(state);
+    mixer.setAudioEngine(&engine);
+    mixer.setBounds(0, 0, 1000, 300);
+    mixer.syncTracksFromProjectNow();
+    EXPECT(mixer.getTrackStripCount() == 5);
+
+    // 2. Master WAV mode: dims MIDI strips, keeps Audio/Aux/Master active, shows button & notice
+    mixer.setMasterWavPlaybackMode(true, true);
+    EXPECT(mixer.isMasterWavPlaybackMode());
+    EXPECT(mixer.getMasterWavModeButton().getButtonText() == "Master WAV (Ref)");
+    EXPECT(mixer.getMasterWavModeButton().isEnabled());
+    EXPECT(mixer.getHeaderNoticeText().containsIgnoreCase("Master WAV"));
+
+    for (int i = 0; i < 4; ++i)
+    {
+        auto* strip = mixer.getTrackStrip(i);
+        EXPECT(strip != nullptr);
+        if (strip)
+            EXPECT(strip->isMasterWavBypassed());
+    }
+    if (auto* audioStrip = mixer.getTrackStrip(4))
+        EXPECT(!audioStrip->isMasterWavBypassed());
+    if (auto* retA = mixer.getReturnStrip(0))
+        EXPECT(!retA->isMasterWavBypassed());
+    if (auto* retB = mixer.getReturnStrip(1))
+        EXPECT(!retB->isMasterWavBypassed());
+
+    // 3. Render Live Mix blocks so MIDI track meters become hot, then flip to Master WAV ->
+    //    AudioEngine::setPreferLiveTracksMix(false) zeros track meters via Track::resetMeters(),
+    //    and MixerComponent::pollMeters() drives MIDI strip meters to 0.0f while Master WAV plays!
+    engine.setPreferLiveTracksMix(true);
+    mixer.setMasterWavPlaybackMode(false, true);
+    EXPECT(mixer.getMasterWavModeButton().getButtonText() == "Live Mix");
+    engine.play();
+
+    juce::AudioBuffer<float> blk(2, blockSize);
+    for (int b = 0; b < 8; ++b)
+    {
+        blk.clear();
+        juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+        engine.processAudioBlock(nullptr, 0, info);
+    }
+    bool anyHotMidiMeter = false;
+    for (int t = 0; t < 4; ++t)
+    {
+        if (auto* tr = engine.getTrack(t))
+        {
+            const auto lvl = tr->getStereoLevels();
+            if (lvl.rmsL > 0.005f || lvl.peakL > 0.005f)
+                anyHotMidiMeter = true;
+        }
+    }
+    EXPECT(anyHotMidiMeter);
+    mixer.triggerMeterPollForTest();
+
+    // Flip Live Mix -> Master WAV
+    engine.setPreferLiveTracksMix(false);
+    EXPECT(engine.isUsingAudioFilePlayback());
+    for (int t = 0; t < 4; ++t)
+    {
+        if (auto* tr = engine.getTrack(t))
+        {
+            const auto lvl = tr->getStereoLevels();
+            EXPECT_NEAR(lvl.rmsL, 0.0f, 1e-6);
+            EXPECT_NEAR(lvl.rmsR, 0.0f, 1e-6);
+            EXPECT_NEAR(lvl.peakL, 0.0f, 1e-6);
+            EXPECT_NEAR(lvl.peakR, 0.0f, 1e-6);
+        }
+    }
+    const auto retALvl = engine.getAuxReturnStereoLevels(0);
+    EXPECT_NEAR(retALvl.rmsL, 0.0f, 1e-6);
+    EXPECT_NEAR(retALvl.peakL, 0.0f, 1e-6);
+
+    // Render Master WAV block & step meter polls so MIDI strip bars decay cleanly to 0.0f while Master stays live
+    for (int b = 0; b < 4; ++b)
+    {
+        blk.clear();
+        juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+        engine.processAudioBlock(nullptr, 0, info);
+    }
+    for (int step = 0; step < 90; ++step)
+        mixer.triggerMeterPollForTest(1.0f / 30.0f);
+
+    for (int i = 0; i < 4; ++i)
+    {
+        if (auto* strip = mixer.getTrackStrip(i))
+        {
+            EXPECT(strip->getLevelMeter().getDisplayedRmsL() < 0.002f);
+            EXPECT(strip->getLevelMeter().getDisplayedRmsR() < 0.002f);
+        }
+    }
+    if (auto* mStrip = mixer.getMasterStrip())
+        EXPECT(mStrip->getLevelMeter().getDisplayedRmsL() > 0.05f);
+
+    engine.stop();
+    tmpWav.deleteFile();
+}
+
+//==============================================================================
+// G21.1-B2: MasterChannelStrip Reset Feedback Latch, Clip Override & Meter Click
+//==============================================================================
+void runGate211B2_MasterStripResetFeedbackAndMeterClick()
+{
+    std::cout << "--- G21.1-B2: MasterChannelStrip Reset Latch & Meter Click ---" << std::endl;
+
+    UI::MasterChannelStrip master;
+    master.setBounds(0, 0, 88, 300);
+
+    // 1. Feed continuous 0.5f (-6.0 dB) signal -> latched peak holds across silence
+    master.updateStereoLevels(0.35f, 0.35f, 0.50f, 0.50f);
+    EXPECT(!master.isClipped());
+    EXPECT(master.getDisplayedPeakDbLabel() == "-6.0 dB");
+
+    for (int i = 0; i < 60; ++i)
+    {
+        master.updateStereoLevels(0.0f, 0.0f, 0.0f, 0.0f);
+        master.stepMeterBallistics(1.0f / 30.0f);
+    }
+    // Latched peak badge STILL holds "-6.0 dB" even after meter bar decayed
+    EXPECT(master.getDisplayedPeakDbLabel() == "-6.0 dB");
+
+    // 2. clearClip() latches "-inf" + isResetFeedbackActive() == true across continuous 0.5f audio during 0.25 s window
+    master.clearClip();
+    EXPECT(master.isResetFeedbackActive());
+    EXPECT(master.getDisplayedPeakDbLabel() == "-inf");
+
+    for (int tick = 0; tick < 5; ++tick) // 5 * (1/30) = 0.167 s < 0.25 s
+    {
+        master.updateStereoLevels(0.35f, 0.35f, 0.50f, 0.50f);
+        master.stepMeterBallistics(1.0f / 30.0f);
+        EXPECT(master.isResetFeedbackActive());
+        EXPECT(master.getDisplayedPeakDbLabel() == "-inf");
+    }
+
+    // 3. Once 0.25 s window elapses, continuous 0.5f audio updates badge normally
+    for (int tick = 0; tick < 5; ++tick) // +0.167 s -> total 0.333 s > 0.25 s
+    {
+        master.stepMeterBallistics(1.0f / 30.0f);
+        master.updateStereoLevels(0.35f, 0.35f, 0.50f, 0.50f);
+    }
+    EXPECT(!master.isResetFeedbackActive());
+    EXPECT(master.getDisplayedPeakDbLabel() == "-6.0 dB");
+
+    // 4. Real clip (>= 1.0f) overrides immediately DURING the 0.25 s reset window
+    master.clearClip();
+    EXPECT(master.isResetFeedbackActive());
+    EXPECT(master.getDisplayedPeakDbLabel() == "-inf");
+    master.updateStereoLevels(0.80f, 0.80f, 1.06f, 0.95f);
+    EXPECT(master.isClipped());
+    EXPECT(!master.isResetFeedbackActive());
+    EXPECT(master.getDisplayedPeakDbLabel().contains("CLIP"));
+    EXPECT(master.getDisplayedPeakDbLabel().contains("+"));
+
+    // 5. LevelMeter::mouseDown() triggers onClipCleared even after bar peak has decayed to 0.0f
+    master.clearClip();
+    for (int i = 0; i < 12; ++i)
+        master.stepMeterBallistics(1.0f / 30.0f);
+    master.updateStereoLevels(0.35f, 0.35f, 0.50f, 0.50f);
+    EXPECT(master.getDisplayedPeakDbLabel() == "-6.0 dB");
+    // Decay bar peak completely to 0.0f while MasterChannelStrip still latches "-6.0 dB"
+    for (int i = 0; i < 180; ++i)
+    {
+        master.updateStereoLevels(0.0f, 0.0f, 0.0f, 0.0f);
+        master.stepMeterBallistics(1.0f / 30.0f);
+    }
+    EXPECT(master.getLevelMeter().getMaxPeakHoldLinear() <= 0.001f);
+    EXPECT(master.getDisplayedPeakDbLabel() == "-6.0 dB");
+
+    int meterClearCount = 0;
+    auto prevCallback = master.getLevelMeter().onClipCleared;
+    master.getLevelMeter().onClipCleared = [&]() {
+        ++meterClearCount;
+        if (prevCallback)
+            prevCallback();
+    };
+    const auto* mouseSource = juce::Desktop::getInstance().getMouseSource(0);
+    EXPECT(mouseSource != nullptr);
+    if (mouseSource != nullptr)
+    {
+        juce::MouseEvent syntheticClick(*mouseSource,
+                                        juce::Point<float>(10.0f, 10.0f),
+                                        juce::ModifierKeys::leftButtonModifier,
+                                        0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                        &master.getLevelMeter(),
+                                        &master.getLevelMeter(),
+                                        juce::Time::getCurrentTime(),
+                                        juce::Point<float>(10.0f, 10.0f),
+                                        juce::Time::getCurrentTime(),
+                                        1,
+                                        false);
+        master.getLevelMeter().mouseDown(syntheticClick);
+    }
+    EXPECT(meterClearCount == 1);
+    EXPECT(master.getDisplayedPeakDbLabel() == "-inf");
+    EXPECT(master.isResetFeedbackActive());
+}
+
 } // namespace
 
 int main()
@@ -1563,6 +1993,11 @@ int main()
     runGate21A04_GenreAwareAuxReverbSeedingAndNonDryTail();
     runGate21A05_ManualSynthOverrideZeroRegression();
     runGate21B01_MasterChannelStripPeakAndClipReset();
+
+    // Slice 21.1 Gates
+    runGate211A2_SixTrackSymphonyAuxReverbHeadroom();
+    runGate211B1_ImmediateMixerHydrationAndMasterWavModeSync();
+    runGate211B2_MasterStripResetFeedbackAndMeterClick();
 
     std::cout << "\n=== ApolloStudioMixerTests Summary: " << gPassed << " passed, " << gFailed << " failed ===" << std::endl;
     return gFailed == 0 ? 0 : 1;

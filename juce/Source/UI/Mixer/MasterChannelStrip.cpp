@@ -8,6 +8,7 @@ namespace UI
     {
         const juce::Colour kMasterAccent(0xFFFFB74D);
         const juce::Colour kClipActiveRed(0xFFFF2A2A);
+        const juce::Colour kResetConfirmTeal(0xFF00D4AA);
 
         juce::String formatPeakDbfs(float linearPeak)
         {
@@ -75,8 +76,7 @@ namespace UI
         // Stereo Level Meter
         levelMeter.onClipCleared = [this]()
         {
-            heldPeakLinear = levelMeter.getMaxPeakHoldLinear();
-            updatePeakAndClipUi();
+            clearClip();
         };
         addAndMakeVisible(levelMeter);
 
@@ -104,25 +104,49 @@ namespace UI
     void MasterChannelStrip::updatePeakAndClipUi()
     {
         const bool clipped = levelMeter.isClipped();
-        const float peakLin = juce::jmax(heldPeakLinear, levelMeter.getMaxPeakHoldLinear());
+
+        juce::String nextText;
+        juce::Colour nextBg;
+        juce::Colour nextFg;
 
         if (clipped)
         {
-            const float db = 20.0f * std::log10(juce::jmax(1.0f, peakLin));
+            const float peakLin = juce::jmax(1.0f, juce::jmax(heldPeakLinear, levelMeter.getMaxPeakHoldLinear()));
+            const float db = 20.0f * std::log10(peakLin);
             const float rounded = juce::jmax(0.0f, std::round(db * 10.0f) * 0.1f);
-            peakResetButton.setButtonText("CLIP +" + juce::String(rounded, 1));
-            peakResetButton.setColour(juce::TextButton::buttonColourId, kClipActiveRed);
-            peakResetButton.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
+            nextText = "CLIP +" + juce::String(rounded, 1);
+            nextBg = kClipActiveRed;
+            nextFg = juce::Colours::white;
+        }
+        else if (resetDisplayHoldSec > 0.0f)
+        {
+            nextText = "-inf";
+            nextBg = kResetConfirmTeal.withAlpha(0.24f);
+            nextFg = kResetConfirmTeal;
         }
         else
         {
-            peakResetButton.setButtonText(formatPeakDbfs(peakLin));
-            peakResetButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceSunken);
-            if (peakLin > 0.707f) // > -3 dBFS
-                peakResetButton.setColour(juce::TextButton::textColourOffId, kMasterAccent);
-            else
-                peakResetButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+            nextText = formatPeakDbfs(heldPeakLinear);
+            nextBg = AppColours::surfaceSunken;
+            nextFg = (heldPeakLinear > 0.707f) ? kMasterAccent : AppColours::textSecondary;
         }
+
+        if (!peakButtonUiInitialized || nextText != lastPeakButtonText)
+        {
+            lastPeakButtonText = nextText;
+            peakResetButton.setButtonText(nextText);
+        }
+        if (!peakButtonUiInitialized || nextBg != lastPeakButtonBg)
+        {
+            lastPeakButtonBg = nextBg;
+            peakResetButton.setColour(juce::TextButton::buttonColourId, nextBg);
+        }
+        if (!peakButtonUiInitialized || nextFg != lastPeakButtonFg)
+        {
+            lastPeakButtonFg = nextFg;
+            peakResetButton.setColour(juce::TextButton::textColourOffId, nextFg);
+        }
+        peakButtonUiInitialized = true;
     }
 
     void MasterChannelStrip::setMasterVolumeLinear(float linearGain, juce::NotificationType notification)
@@ -176,25 +200,47 @@ namespace UI
     void MasterChannelStrip::updateStereoLevels(float rmsL, float rmsR, float peakL, float peakR)
     {
         levelMeter.setStereoLevels(rmsL, rmsR, peakL, peakR);
-        const float instantPeak = juce::jmax(std::isfinite(peakL) ? peakL : 0.0f,
-                                             std::isfinite(peakR) ? peakR : 0.0f);
-        if (instantPeak > heldPeakLinear)
-            heldPeakLinear = instantPeak;
+        const float safeRmsL = (std::isfinite(rmsL) && rmsL > 0.0f) ? rmsL : 0.0f;
+        const float safeRmsR = (std::isfinite(rmsR) && rmsR > 0.0f) ? rmsR : 0.0f;
+        const float safePeakL = (std::isfinite(peakL) && peakL > 0.0f) ? peakL : 0.0f;
+        const float safePeakR = (std::isfinite(peakR) && peakR > 0.0f) ? peakR : 0.0f;
+        const float instantPeak = juce::jmax(juce::jmax(safePeakL, safePeakR),
+                                             juce::jmax(safeRmsL, safeRmsR));
+
+        if (levelMeter.isClipped() || instantPeak >= LevelMeter::kClipThresholdLinear)
+        {
+            resetDisplayHoldSec = 0.0f;
+            if (instantPeak > heldPeakLinear)
+                heldPeakLinear = instantPeak;
+        }
+        else if (resetDisplayHoldSec <= 0.0f)
+        {
+            if (instantPeak > heldPeakLinear)
+                heldPeakLinear = instantPeak;
+        }
+
         updatePeakAndClipUi();
     }
 
     void MasterChannelStrip::stepMeterBallistics(float dtSeconds)
     {
         levelMeter.stepBallistics(dtSeconds);
-        heldPeakLinear = levelMeter.getMaxPeakHoldLinear();
+        if (resetDisplayHoldSec > 0.0f && std::isfinite(dtSeconds) && dtSeconds > 0.0f)
+            resetDisplayHoldSec = juce::jmax(0.0f, resetDisplayHoldSec - dtSeconds);
         updatePeakAndClipUi();
     }
 
     void MasterChannelStrip::clearClip() noexcept
     {
+        if (clearingClip)
+            return;
+
+        clearingClip = true;
         heldPeakLinear = 0.0f;
+        resetDisplayHoldSec = kResetDisplayHoldSeconds;
         levelMeter.clearPeakAndClip();
         updatePeakAndClipUi();
+        clearingClip = false;
     }
 
     void MasterChannelStrip::paint(juce::Graphics& g)

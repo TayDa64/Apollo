@@ -17,7 +17,7 @@ namespace UI
 
     LevelMeter::LevelMeter()
     {
-        setTooltip("Stereo L/R Level Meter (click to clear clip)");
+        setTooltip("Stereo L/R Level Meter (click to reset peak & clip)");
     }
 
     LevelMeter::~LevelMeter() = default;
@@ -216,7 +216,10 @@ namespace UI
     void LevelMeter::mouseDown(const juce::MouseEvent& event)
     {
         juce::ignoreUnused(event);
-        clearClip();
+        const bool wasActive = clippedL || clippedR || peakHoldL > 0.0f || peakHoldR > 0.0f;
+        clearPeakAndClip();
+        if (!wasActive && onClipCleared)
+            onClipCleared();
     }
 
     void LevelMeter::paintChannelBar(juce::Graphics& g,

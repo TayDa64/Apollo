@@ -3563,6 +3563,13 @@ void PianoRollComponent::ensurePlayheadVisible(bool alignLeftWhenBehind)
     if (embeddedMode || !followPlayhead)
         return;
 
+    if (playheadPosition <= 0.01)
+    {
+        scrollX = 0.0;
+        updateScrollBars();
+        return;
+    }
+
     const int viewW = getGridArea().getWidth();
     if (viewW <= 40)
         return;

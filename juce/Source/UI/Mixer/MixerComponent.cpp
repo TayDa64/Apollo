@@ -26,12 +26,29 @@ namespace UI
         scopeNoticeLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
         scopeNoticeLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
         scopeNoticeLabel.setJustificationType(juce::Justification::centredLeft);
-        scopeNoticeLabel.setText(
-            "Pro Studio Mixer: Live stereo metering, -inf to +12 dB faders, Aux Send A (Reverb) & Send B (Delay), and Master bus.",
-            juce::dontSendNotification);
-        scopeNoticeLabel.setTooltip(
-            "All track faders (-inf..+12 dB), Aux Send A/B Reverb & Delay buses, Audio Track FX inserts, and Master bus run live and print to Export Mix WAV.");
+        scopeNoticeLabel.setMinimumHorizontalScale(0.75f);
         addAndMakeVisible(scopeNoticeLabel);
+
+        masterWavModeButton.setClickingTogglesState(false);
+        masterWavModeButton.setWantsKeyboardFocus(false);
+        masterWavModeButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+        masterWavModeButton.setColour(juce::TextButton::buttonOnColourId, AppColours::accent);
+        masterWavModeButton.setColour(juce::TextButton::textColourOffId, AppColours::mpcAmber);
+        masterWavModeButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+        masterWavModeButton.onClick = [this]()
+        {
+            const bool nextPreferLiveMix = masterWavPlaybackMode;
+            if (audioEngine != nullptr)
+            {
+                if (!audioEngine->hasAudioFileLoaded() || !audioEngine->hasMidiLoaded())
+                    return;
+                audioEngine->setPreferLiveTracksMix(nextPreferLiveMix);
+            }
+            setMasterWavPlaybackMode(!nextPreferLiveMix);
+            if (onPlaybackModeToggled)
+                onPlaybackModeToggled(nextPreferLiveMix);
+        };
+        addAndMakeVisible(masterWavModeButton);
 
         addAndMakeVisible(viewport);
         viewport.setViewedComponent(&container, false);
@@ -50,6 +67,7 @@ namespace UI
         addAndMakeVisible(*masterStrip);
 
         bindReturnAndMasterCallbacks();
+        setMasterWavPlaybackMode(false, true);
     }
 
     MixerComponent::~MixerComponent()
@@ -87,7 +105,10 @@ namespace UI
     {
         auto area = getLocalBounds();
 
-        auto noticeArea = area.removeFromTop(kNoticeBarHeight).reduced(10, 0);
+        auto noticeArea = area.removeFromTop(kNoticeBarHeight).reduced(8, 3);
+        const int pillW = juce::jmin(126, juce::jmax(92, noticeArea.getWidth() / 4));
+        masterWavModeButton.setBounds(noticeArea.removeFromRight(pillW));
+        noticeArea.removeFromRight(8);
         scopeNoticeLabel.setBounds(noticeArea);
         area.removeFromTop(4);
 
@@ -258,6 +279,8 @@ namespace UI
 
             if (projectState != nullptr)
                 updateStripFromState(i);
+            else
+                strip->setMasterWavBypassed(masterWavPlaybackMode && !strip->isAudioTrack());
         }
 
         if (selectedTrackIndex >= strips.size())
@@ -292,6 +315,51 @@ namespace UI
         setTracks(names);
         syncAuxAndMasterToAudioEngine();
         syncAllTrackSendsToAudioEngine();
+    }
+
+    void MixerComponent::setMasterWavPlaybackMode(bool isMasterWav)
+    {
+        const bool canToggle = (audioEngine == nullptr)
+            ? true
+            : (audioEngine->hasAudioFileLoaded() && audioEngine->hasMidiLoaded());
+        setMasterWavPlaybackMode(isMasterWav, canToggle);
+    }
+
+    void MixerComponent::setMasterWavPlaybackMode(bool isMasterWav, bool canToggle)
+    {
+        masterWavPlaybackMode = isMasterWav;
+
+        masterWavModeButton.setEnabled(canToggle);
+        masterWavModeButton.setToggleState(!isMasterWav, juce::dontSendNotification);
+        masterWavModeButton.setButtonText(isMasterWav ? "Master WAV (Ref)" : "Live Mix");
+        masterWavModeButton.setTooltip(isMasterWav
+            ? "Master WAV reference active - MIDI track faders & Aux sends are bypassed. Click to switch to Live Mix or move any MIDI fader/send."
+            : "Live Mix active - real-time per-track faders, stereo meters, Aux Sends & Master. Click to A/B Master WAV reference.");
+
+        if (isMasterWav)
+        {
+            scopeNoticeLabel.setText(
+                "Master WAV reference active - move any MIDI fader/send or click Live Mix for per-track mixing",
+                juce::dontSendNotification);
+            scopeNoticeLabel.setColour(juce::Label::textColourId, AppColours::mpcAmber);
+            scopeNoticeLabel.setTooltip(
+                "Master WAV reference is playing. Audio Tracks, Aux Returns & Master stay live; move any MIDI fader/send or click Live Mix for per-track mixing.");
+        }
+        else
+        {
+            scopeNoticeLabel.setText(
+                "Live Mix active - real-time per-track faders, stereo meters, Aux Sends & Master",
+                juce::dontSendNotification);
+            scopeNoticeLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            scopeNoticeLabel.setTooltip(
+                "All track faders (-inf..+12 dB), Aux Send A/B Reverb & Delay buses, Audio Track FX inserts, and Master bus run live and print to Export Mix WAV.");
+        }
+
+        for (auto* strip : strips)
+            if (strip != nullptr)
+                strip->setMasterWavBypassed(masterWavPlaybackMode && !strip->isAudioTrack());
+
+        repaint();
     }
 
     void MixerComponent::selectTrack(int index)
@@ -377,6 +445,8 @@ namespace UI
         {
             strip->setInstrumentLabel({});
         }
+
+        strip->setMasterWavBypassed(masterWavPlaybackMode && !isAudio);
     }
 
     void MixerComponent::updateReturnsAndMasterFromState()
@@ -642,6 +712,7 @@ namespace UI
                 syncAllTrackSendsToAudioEngine();
             }
             updateReturnsAndMasterFromState();
+            setMasterWavPlaybackMode(audioEngine->isUsingAudioFilePlayback());
             startTimerHz(30); // 30 Hz stereo meter polling
         }
         else
@@ -670,6 +741,14 @@ namespace UI
     {
         if (audioEngine == nullptr)
             return;
+
+        const bool usingAudioFile = audioEngine->isUsingAudioFilePlayback();
+        if (audioEngine->hasAudioFileLoaded())
+        {
+            const bool canToggle = audioEngine->hasMidiLoaded();
+            if (usingAudioFile != masterWavPlaybackMode || masterWavModeButton.isEnabled() != canToggle)
+                setMasterWavPlaybackMode(usingAudioFile, canToggle);
+        }
 
         // Check unified global solo state (MIDI/Sample tracks OR linear Audio Tracks)
         bool anySolo = audioEngine->getAudioTrackEngine().hasAnySoloedTrack();
@@ -721,7 +800,11 @@ namespace UI
                     midiCh = (int)trackNode.getProperty(Project::IDs::midiChannel);
             }
 
-            if (auto* track = audioEngine->getTrack(midiCh))
+            if (usingAudioFile)
+            {
+                strips[i]->updateStereoLevels(mmg::StereoMeterLevels {});
+            }
+            else if (auto* track = audioEngine->getTrack(midiCh))
             {
                 const mmg::StereoMeterLevels stereo = (anySolo && !track->isSoloed())
                     ? mmg::StereoMeterLevels {}

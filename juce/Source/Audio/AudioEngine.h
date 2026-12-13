@@ -888,6 +888,9 @@ public:
             levels.peakR = peakLevelR.load(std::memory_order_relaxed);
             return levels;
         }
+
+        /** Zero all RMS and peak meter atomics (lock-free, e.g. on Live Mix -> Master WAV switch). */
+        void resetMeters() noexcept;
         
         int getId() const { return id; }
         juce::String getName() const { return name; }
@@ -1265,6 +1268,14 @@ public:
         float damping = 0.45f;
     };
 
+    /** Slice 21.1: Calibrated Aux Return A Reverb wet level compensating JUCE Freeverb's
+        internal 3.0x (+9.54 dB) wetGain1 multiplier for unity-calibrated multi-track headroom. */
+    static constexpr float kAuxReverbUnityWetLevel = 0.34f;
+
+    /** Slice 21.1: Lock-free soft-knee ceiling for Aux Return A/B buffers (unity below 0.75f,
+        smooth C1 tanh knee asymptotically saturating strictly below 0.95f to eliminate clip latch). */
+    static void applyAuxBusSoftCeiling(juce::AudioBuffer<float>& buf, int numSamples = -1) noexcept;
+
     /** Slice 21A: Policy deciding whether FluidR3_GM.sf2 should be preserved over an
         auto-routed procedural synth preset ("studio:*" / "analog:*") for a MIDI track.
         Returns true for acoustic, orchestral, and sampled GM instruments (and acoustic/
@@ -1276,6 +1287,19 @@ public:
                                                        const juce::String& trackName,
                                                        const juce::String& genre,
                                                        const juce::String& candidatePresetId) noexcept;
+
+    /** Slice 21.1: Policy deciding whether FluidR3_GM.sf2 should be preserved over an
+        unpinned expansion/sample kit ("xpm"/"sfz"/"sf2") during automatic catalog role routing.
+        Returns true for orchestral pitched percussion (prog 47, 8..15, or timpani/kettledrum names)
+        in ANY genre, and for orchestral/acoustic genres or acoustic GM programs, while returning
+        false for hip-hop/trap/electronic expansion drum kits and explicit synth/808 roles. */
+    static bool shouldPreserveGmSoundFontOverAutoExpansion(int midiProgram,
+                                                           int midiChannel,
+                                                           const juce::String& trackName,
+                                                           const juce::String& genre,
+                                                           const juce::String& sourceType,
+                                                           const juce::String& itemFamily,
+                                                           const juce::String& itemCanonicalRole) noexcept;
 
     /** Slice 21A: Genre-aware default Aux Return A reverb bus size and damping. */
     static AuxReverbBusParams computeDefaultAuxReverbBusParams(const juce::String& genre) noexcept;
@@ -1479,6 +1503,24 @@ private:
     juce::File loadedAudioFile;
     std::atomic<bool> preferLiveTracksMix { false };
     std::atomic<bool> endOfStreamStopQueued { false };
+    std::atomic<bool> eosAsyncStopPosted { false };
+    enum class EosFadeState : int
+    {
+        Inactive = 0,
+        FadingOut = 1,
+        MutedWaitingForStop = 2
+    };
+    std::atomic<int> eosFadeState { static_cast<int>(EosFadeState::Inactive) };
+    int eosFadeSamplesRemaining { 0 };
+    int eosFadeTotalSamples { 0 };
+    std::atomic<bool> declickTailPending { false };
+    std::atomic<bool> declickCancelPending { false };
+    int declickSamplesRemaining { 0 };
+    int declickTotalSamples { 0 };
+    float declickStartL { 0.0f };
+    float declickStartR { 0.0f };
+    std::atomic<float> lastRenderedOutL { 0.0f };
+    std::atomic<float> lastRenderedOutR { 0.0f };
     std::atomic<double> nativeAudioBpm { 120.0 };
     std::atomic<double> playbackRateRatio { 1.0 };
 

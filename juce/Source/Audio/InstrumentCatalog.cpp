@@ -1857,8 +1857,23 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
     juce::String targetFamily;
     juce::String targetRole;
 
-    if (hasAnyToken(reqTokens, { "drum", "drums", "drumkit", "kit", "kick", "snare", "hat", "hihat", "perc", "percussion" })
-        || reqLower.contains("drum"))
+    // Slice 21.1: Detect orchestral pitched percussion BEFORE generic "drum" tokens so
+    // "Timpani (Drums)" / "Drums: timpani" / pitched mallets never hijack into an unpinned
+    // drum kit expansion (e.g. Kit Adventurous 108). Explicit user-pinned items still win
+    // in Priority 1, while unpinned lookup returns {} so caller falls back to GM SF2 Prog 47.
+    if (hasAnyToken(reqTokens, { "timpani", "timpanis", "tympani", "kettledrum", "kettledrums",
+                                 "tubular", "glockenspiel", "marimba", "vibraphone",
+                                 "xylophone", "celesta", "celeste", "chime", "chimes",
+                                 "gong", "gongs", "tamtam" })
+        || reqLower.contains("timpani")
+        || reqLower.contains("tympani")
+        || reqLower.contains("kettledrum"))
+    {
+        targetFamily = "OrchestralPercussion";
+        targetRole = "timpani";
+    }
+    else if (hasAnyToken(reqTokens, { "drum", "drums", "drumkit", "kit", "kick", "snare", "hat", "hihat", "perc", "percussion" })
+             || reqLower.contains("drum"))
     {
         targetFamily = "Drums";
         targetRole = "drum_kit";
@@ -2114,6 +2129,12 @@ juce::String InstrumentCatalog::resolveDefaultForRole(const juce::String& roleOr
             return expBrass;
         if (requirePlayable)
             return returnAnalogIfPresent("studio:section_brass_horns");
+        return {};
+    }
+
+    if (targetFamily == "OrchestralPercussion")
+    {
+        // Unpinned orchestral pitched percussion always falls back to GM SoundFont (e.g. Prog 47 Timpani)
         return {};
     }
 

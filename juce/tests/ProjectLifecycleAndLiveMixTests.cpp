@@ -43,6 +43,7 @@
 #include "Audio/ApolloAnalogSynth.h"
 #include "Audio/AudioEngine.h"
 #include "Audio/ExpansionInstrumentLoader.h"
+#include "Audio/InstrumentCatalog.h"
 #include "Audio/SF2Instrument.h"
 #include "Audio/SFZInstrument.h"
 #include "Communication/Messages.h"
@@ -6563,6 +6564,417 @@ void testSlice21cTimpaniAndOrchestralPercussionExclusionGate()
 
     std::cout << "[PASS] Slice 21C Timpani & Orchestral Percussion Exclusion Gate (G21C-4) passed!" << std::endl;
 }
+
+//==============================================================================
+// [TEST 32] G21.1-A1: Timpani & Orchestral GM Preservation vs Unpinned Expansions
+//==============================================================================
+void testG211A1_TimpaniAndOrchestralGmPreservation()
+{
+    std::cout << "Running testG211A1_TimpaniAndOrchestralGmPreservation..." << std::endl;
+
+    // 1. InstrumentCatalog::resolveDefaultForRole("Timpani (Drums)", "cinematic") must return empty
+    //    even when an unpinned playable .xpm drum kit ("Kit Adventurous 108") is indexed in Drums!
+    ScopedTempDir tmp("g211a1_catalog");
+    const auto drumsDir = tmp.dir.getChildFile("Drums");
+    drumsDir.createDirectory();
+
+    const auto kickWav = drumsDir.getChildFile("kick_108.wav");
+    {
+        juce::AudioBuffer<float> buf(1, 2048);
+        for (int i = 0; i < 2048; ++i)
+            buf.setSample(0, i, 0.5f * std::sin(2.0f * juce::MathConstants<float>::pi * 80.0f * (float)i / 44100.0f));
+        std::unique_ptr<juce::OutputStream> out(kickWav.createOutputStream());
+        EXPECT(out != nullptr);
+        juce::WavAudioFormat wav;
+        auto writer = wav.createWriterFor(
+            out,
+            juce::AudioFormatWriterOptions().withSampleRate(44100.0).withNumChannels(1).withBitsPerSample(16));
+        EXPECT(writer != nullptr);
+        if (writer)
+            writer->writeFromAudioSampleBuffer(buf, 0, buf.getNumSamples());
+    }
+
+    const auto xpmFile = drumsDir.getChildFile("Kit Adventurous 108.xpm");
+    const juce::String xpmXml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<MPCVObject><Program type=\"Drum\"><ProgramName>Kit Adventurous 108</ProgramName>"
+        "<Instruments><Instrument number=\"1\"><Layers><Layer number=\"1\">"
+        "<Active>True</Active><SampleName>kick_108</SampleName><SampleFile>kick_108.wav</SampleFile>"
+        "</Layer></Layers></Instrument></Instruments></Program></MPCVObject>\n";
+    EXPECT(xpmFile.replaceWithText(xpmXml));
+
+    mmg::InstrumentCatalog catalog;
+    catalog.clear();
+    const int imported = catalog.importSourceFolder(tmp.dir, false, tmp.dir);
+    EXPECT(imported >= 1);
+
+    // Sanity check: Drums in trap DOES resolve to the indexed expansion kit
+    const juce::String trapDrumId = catalog.resolveDefaultForRole("Drums", "trap", true);
+    EXPECT(trapDrumId.isNotEmpty());
+
+    // Timpani (Drums) in cinematic MUST return empty (NEVER Kit Adventurous 108)
+    const juce::String timpaniId = catalog.resolveDefaultForRole("Timpani (Drums)", "cinematic", true);
+    EXPECT(timpaniId.isEmpty());
+    EXPECT(!timpaniId.containsIgnoreCase("Adventurous"));
+
+    // 2. AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion policy checks
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        47, 10, "Timpani (Drums)", "cinematic", "xpm", "Drums", "drum_kit"));
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        47, 9, "Timpani (Drums)", "cinematic", "xpm", "Drums", "drum_kit"));
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        43, 2, "Contrabass", "cinematic", "xpm", "Bass", "bass"));
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        60, 3, "French Horn", "cinematic", "xpm", "Brass", "brass"));
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        48, 0, "Strings", "cinematic", "xpm", "Strings", "strings"));
+
+    // Non-orchestral hip-hop / trap expansion drum kits MUST NOT be blocked
+    EXPECT(!mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "trap", "xpm", "Drums", "drum_kit"));
+
+    // G21A-01 compatibility: shouldPreserveGmSoundFontOverAutoSynth stays intact for sfz:custom_strings
+    EXPECT(!mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(
+        48, 0, "Strings", "cinematic", "sfz:custom_strings"));
+
+    std::cout << "[PASS] G21.1-A1 Timpani & Orchestral GM Preservation passed!" << std::endl;
+}
+
+//==============================================================================
+// [TEST 33] G21.1-A3: Click-Free EOS Fade-Out & Manual stop()/pause() De-Click
+//==============================================================================
+void testG211A3_ClickFreeEosAndManualStopDeclick()
+{
+    std::cout << "Running testG211A3_ClickFreeEosAndManualStopDeclick..." << std::endl;
+
+    constexpr double sr = 44100.0;
+    constexpr int blockSize = 256;
+    constexpr int tpq = 960;
+
+    // 1. Natural EOS on MIDI + hot Aux Hall Reverb: smooth fade-out, < 1e-6f within <= 20 ms,
+    //    and zero Bar-1 note re-trigger spike!
+    {
+        juce::MidiFile midi;
+        midi.setTicksPerQuarterNote(tpq);
+        {
+            juce::MidiMessageSequence tempoSeq;
+            tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0); // 120 BPM
+            midi.addTrack(tempoSeq);
+
+            juce::MidiMessageSequence seq;
+            // Full 1-bar clip (2.00 s = 4 beats @ 120 BPM) with hot chord sustaining right to EOS
+            seq.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8)115), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOn(1, 67, (juce::uint8)115), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOff(1, 60), tpq * 3.96);
+            seq.addEvent(juce::MidiMessage::noteOff(1, 67), tpq * 3.96);
+            seq.updateMatchedPairs();
+            midi.addTrack(seq);
+        }
+
+        mmg::AudioEngine eng;
+        eng.prepareToPlay(blockSize, sr);
+        eng.loadMidiData(midi, false);
+        eng.setPreferLiveTracksMix(true);
+        eng.setAuxReverbSize(0.78f);
+        eng.setAuxReverbDamping(0.42f);
+        eng.setAuxReturnLevel(0, 1.0f);
+        eng.loadTrackInstrument(0, "");
+        eng.setTrackDefaultSynthWaveform(0, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+        eng.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.005f);
+        eng.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+        if (auto* tr = eng.getTrack(0))
+        {
+            tr->setVolume(0.85f);
+            tr->setAuxSendLevel(0, 0.35f);
+        }
+
+        eng.play();
+        const int totalBlocks = static_cast<int>(std::ceil((2.30 * sr) / blockSize));
+        std::vector<float> outL;
+        outL.reserve(static_cast<size_t>(totalBlocks * blockSize));
+        juce::AudioBuffer<float> blk(2, blockSize);
+        for (int b = 0; b < totalBlocks; ++b)
+        {
+            blk.clear();
+            juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+            eng.processAudioBlock(nullptr, 0, info);
+            const float* p = blk.getReadPointer(0);
+            for (int i = 0; i < blockSize; ++i)
+                outL.push_back(p[i]);
+        }
+        eng.stop();
+
+        const int preEosSample = static_cast<int>(1.80 * sr);
+        float preEosPeak = 0.0f;
+        for (int i = preEosSample; i < preEosSample + 2048 && i < static_cast<int>(outL.size()); ++i)
+            preEosPeak = juce::jmax(preEosPeak, std::abs(outL[static_cast<size_t>(i)]));
+        EXPECT(preEosPeak > 0.05f);
+
+        // Inspect EOS transition region (1.95 s .. 2.30 s) for step clicks and silent tail
+        const int eosRegionStart = static_cast<int>(1.95 * sr);
+        float maxDelta = 0.0f;
+        for (int i = eosRegionStart + 1; i < static_cast<int>(outL.size()); ++i)
+            maxDelta = juce::jmax(maxDelta, std::abs(outL[static_cast<size_t>(i)] - outL[static_cast<size_t>(i - 1)]));
+        EXPECT(maxDelta < 0.05f);
+
+        // After 1-bar EOS (2.00 s) + 20 ms cosine fade-out + 1 block (~2.04 s onward), output MUST be < 1e-6f (zero Bar-1 re-trigger!)
+        const int postFadeStart = static_cast<int>(2.04 * sr);
+        float postFadePeak = 0.0f;
+        for (int i = postFadeStart; i < static_cast<int>(outL.size()); ++i)
+            postFadePeak = juce::jmax(postFadePeak, std::abs(outL[static_cast<size_t>(i)]));
+        EXPECT(postFadePeak < 1.0e-6f);
+    }
+
+    // 2. Manual stop() & pause() mid-tone de-click: maxAdjacentDelta < 0.05f & decays < 1e-6f within <= 20 ms
+    auto runManualDeclickCase = [&](bool usePause) {
+        mmg::AudioEngine eng;
+        eng.prepareToPlay(blockSize, sr);
+        eng.setPreferLiveTracksMix(true);
+        eng.loadTrackInstrument(0, "");
+        eng.setTrackDefaultSynthWaveform(0, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+        eng.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.002f);
+        eng.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+        if (auto* tr = eng.getTrack(0))
+            tr->setVolume(0.9f);
+
+        juce::MidiFile midi;
+        midi.setTicksPerQuarterNote(tpq);
+        {
+            juce::MidiMessageSequence tempoSeq;
+            tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0);
+            midi.addTrack(tempoSeq);
+            juce::MidiMessageSequence seq;
+            seq.addEvent(juce::MidiMessage::noteOn(1, 57, (juce::uint8)120), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOff(1, 57), tpq * 8.0);
+            seq.updateMatchedPairs();
+            midi.addTrack(seq);
+        }
+        eng.loadMidiData(midi, false);
+        eng.play();
+
+        juce::AudioBuffer<float> blk(2, blockSize);
+        float lastBeforeStop = 0.0f;
+        // Render until last sample of block is distinctly non-zero (> 0.10f) to stress step discontinuity
+        for (int b = 0; b < 40; ++b)
+        {
+            blk.clear();
+            juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+            eng.processAudioBlock(nullptr, 0, info);
+            lastBeforeStop = blk.getSample(0, blockSize - 1);
+            if (b >= 6 && std::abs(lastBeforeStop) > 0.12f)
+                break;
+        }
+        EXPECT(std::abs(lastBeforeStop) > 0.05f);
+
+        if (usePause)
+            eng.pause();
+        else
+            eng.stop();
+
+        // Render 30 ms of post-stop blocks and verify smooth de-click decay to < 1e-6f within <= 20 ms
+        const int postBlocks = static_cast<int>(std::ceil((0.035 * sr) / blockSize));
+        std::vector<float> tail;
+        tail.reserve(static_cast<size_t>(postBlocks * blockSize));
+        for (int b = 0; b < postBlocks; ++b)
+        {
+            blk.clear();
+            juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+            eng.processAudioBlock(nullptr, 0, info);
+            const float* p = blk.getReadPointer(0);
+            for (int i = 0; i < blockSize; ++i)
+                tail.push_back(p[i]);
+        }
+
+        float maxDelta = std::abs(tail[0] - lastBeforeStop);
+        for (size_t i = 1; i < tail.size(); ++i)
+            maxDelta = juce::jmax(maxDelta, std::abs(tail[i] - tail[i - 1]));
+        EXPECT(maxDelta < 0.05f);
+
+        const size_t twentyMsIdx = static_cast<size_t>(std::ceil(0.020 * sr));
+        float peakAfter20ms = 0.0f;
+        for (size_t i = twentyMsIdx; i < tail.size(); ++i)
+            peakAfter20ms = juce::jmax(peakAfter20ms, std::abs(tail[i]));
+        EXPECT(peakAfter20ms < 1.0e-6f);
+
+        eng.stop();
+    };
+
+    runManualDeclickCase(false); // manual stop()
+    runManualDeclickCase(true);  // manual pause()
+
+    std::cout << "[PASS] G21.1-A3 Click-Free EOS & Manual stop()/pause() De-Click passed!" << std::endl;
+}
+
+//==============================================================================
+// [TEST 34] G21.1-B3: Mix Property Auto-Switch (sendA/sendB/width/returnA/returnB)
+//==============================================================================
+void testG211B3_MixPropAutoSwitchContract()
+{
+    std::cout << "Running testG211B3_MixPropAutoSwitchContract..." << std::endl;
+
+    constexpr double sr = 44100.0;
+    ScopedTempDir tmp("g211b3_autoswitch");
+    const auto masterWav = tmp.dir.getChildFile("master_ref.wav");
+    {
+        juce::AudioBuffer<float> buf(2, static_cast<int>(sr * 1.0));
+        buf.clear();
+        std::unique_ptr<juce::OutputStream> out(masterWav.createOutputStream());
+        EXPECT(out != nullptr);
+        juce::WavAudioFormat wav;
+        auto writer = wav.createWriterFor(
+            out,
+            juce::AudioFormatWriterOptions().withSampleRate(sr).withNumChannels(2).withBitsPerSample(16));
+        EXPECT(writer != nullptr);
+        if (writer)
+            writer->writeFromAudioSampleBuffer(buf, 0, buf.getNumSamples());
+    }
+
+    Project::ProjectState ps;
+    ps.newProject();
+    ps.getMixerNode().removeAllChildren(nullptr);
+    ps.addMidiTrack("Strings", "gm_program:48");
+    ps.addNote(60, 0.0, 2.0, 100, 0);
+
+    mmg::AudioEngine eng;
+    eng.prepareToPlay(512, sr);
+    eng.loadMidiData(ps.exportCompedMidiFile(), false);
+    EXPECT(eng.loadAudioFile(masterWav));
+
+    // Mirror MainComponent::valueTreePropertyChanged + setPlaybackMixMode SSOT contract
+    struct MixModeRouter : public juce::ValueTree::Listener
+    {
+        Project::ProjectState& state;
+        mmg::AudioEngine& engine;
+        bool arrangeMasterMode = true;
+        bool mixerMasterMode = true;
+        int switchCount = 0;
+
+        MixModeRouter(Project::ProjectState& s, mmg::AudioEngine& e) : state(s), engine(e)
+        {
+            state.addStateListener(this);
+        }
+        ~MixModeRouter() override { state.removeStateListener(this); }
+
+        void setPlaybackMixMode(bool preferLive)
+        {
+            engine.setPreferLiveTracksMix(preferLive);
+            state.setPreferLiveMix(preferLive);
+            const bool isMaster = engine.isUsingAudioFilePlayback();
+            arrangeMasterMode = isMaster;
+            mixerMasterMode = isMaster;
+            if (preferLive)
+                ++switchCount;
+        }
+
+        void valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property) override
+        {
+            if (tree.hasType(Project::IDs::TRACK) && !Project::ProjectState::isAudioTrack(tree))
+            {
+                const bool isMixProp = (property == Project::IDs::volume
+                                     || property == Project::IDs::pan
+                                     || property == Project::IDs::mute
+                                     || property == Project::IDs::solo
+                                     || property == Project::IDs::sendA
+                                     || property == Project::IDs::sendB
+                                     || property == Project::IDs::stereoWidth);
+                if (isMixProp && engine.isUsingAudioFilePlayback() && engine.hasMidiLoaded())
+                    setPlaybackMixMode(true);
+            }
+            else if (tree.hasType(Project::IDs::MIXER))
+            {
+                const bool isAuxReturnProp = (property == Project::IDs::returnALevel
+                                           || property == Project::IDs::returnAMuted
+                                           || property == Project::IDs::returnBLevel
+                                           || property == Project::IDs::returnBMuted);
+                if (isAuxReturnProp && engine.isUsingAudioFilePlayback() && engine.hasMidiLoaded())
+                    setPlaybackMixMode(true);
+            }
+        }
+    };
+
+    MixModeRouter router(ps, eng);
+
+    auto resetToMasterWav = [&]() {
+        router.setPlaybackMixMode(false);
+        EXPECT(eng.isUsingAudioFilePlayback());
+        EXPECT(!ps.getPreferLiveMix());
+        EXPECT(router.arrangeMasterMode);
+        EXPECT(router.mixerMasterMode);
+    };
+
+    auto expectSwitchedToLive = [&]() {
+        EXPECT(!eng.isUsingAudioFilePlayback());
+        EXPECT(eng.isPreferLiveTracksMix());
+        EXPECT(ps.getPreferLiveMix());
+        EXPECT(!router.arrangeMasterMode);
+        EXPECT(!router.mixerMasterMode);
+    };
+
+    resetToMasterWav();
+    ps.setTrackAuxSend(0, 0, 0.42f); // sendA
+    expectSwitchedToLive();
+
+    resetToMasterWav();
+    ps.setTrackAuxSend(0, 1, 0.31f); // sendB
+    expectSwitchedToLive();
+
+    resetToMasterWav();
+    ps.setTrackStereoWidth(0, 1.35f); // stereoWidth
+    expectSwitchedToLive();
+
+    resetToMasterWav();
+    ps.setAuxReturnLevel(0, 0.72f); // returnALevel
+    expectSwitchedToLive();
+
+    resetToMasterWav();
+    ps.setAuxReturnMuted(0, true); // returnAMuted
+    expectSwitchedToLive();
+
+    resetToMasterWav();
+    ps.setAuxReturnLevel(1, 0.64f); // returnBLevel
+    expectSwitchedToLive();
+
+    resetToMasterWav();
+    ps.setAuxReturnMuted(1, true); // returnBMuted
+    expectSwitchedToLive();
+
+    // Master Volume/Mute works in Master WAV mode and MUST NOT force a switch to Live Mix
+    resetToMasterWav();
+    ps.setMasterVolume(0.82f);
+    ps.setMasterMuted(true);
+    EXPECT(eng.isUsingAudioFilePlayback());
+    EXPECT(router.arrangeMasterMode);
+    EXPECT(router.mixerMasterMode);
+
+    std::cout << "[PASS] G21.1-B3 Mix Property Auto-Switch Contract passed!" << std::endl;
+}
+
+//==============================================================================
+// [TEST 35] G21.1-C3: Orchestral Bass/Cello Pure-Rhythm Exclusion Gate
+//==============================================================================
+void testG211C3_OrchestralCelloRhythmSectionExclusion()
+{
+    std::cout << "Running testG211C3_OrchestralCelloRhythmSectionExclusion..." << std::endl;
+
+    // Orchestral bowed strings, woodwinds, brass, and pitched percussion MUST return false
+    EXPECT(!mmg::AudioEngine::isTrackPureRhythmSection("Bass: cello", "gm_program:42", 2));
+    EXPECT(!mmg::AudioEngine::isTrackPureRhythmSection("Cello (Bass)", "gm_program:42", 2));
+    EXPECT(!mmg::AudioEngine::isTrackPureRhythmSection("Contrabass", "gm_program:43", 2));
+    EXPECT(!mmg::AudioEngine::isTrackPureRhythmSection("Bass: contrabass", "gm_program:43", 2));
+    EXPECT(!mmg::AudioEngine::isTrackPureRhythmSection("Bassoon", "gm_program:70", 2));
+    EXPECT(!mmg::AudioEngine::isTrackPureRhythmSection("Bass: bassoon", "gm_program:70", 2));
+    EXPECT(!mmg::AudioEngine::isTrackPureRhythmSection("Tuba", "gm_program:58", 2));
+    EXPECT(!mmg::AudioEngine::isTrackPureRhythmSection("Bass: tuba", "gm_program:58", 2));
+    EXPECT(!mmg::AudioEngine::isTrackPureRhythmSection("Drums: timpani", "gm_program:47", 5));
+
+    // Genuine rhythm-section tracks MUST still return true
+    EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Drums", "midi:drums", 9));
+    EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Bass", "gm_program:33", 1));
+    EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("Sub Bass", "gm_program:38", 1));
+    EXPECT(mmg::AudioEngine::isTrackPureRhythmSection("808 Sub", "analog:moog_sub_bass", 1));
+
+    std::cout << "[PASS] G21.1-C3 Orchestral Cello Rhythm-Section Exclusion passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -6633,9 +7045,15 @@ int main()
     // [TEST 31] Slice 21C Timpani & Orchestral Percussion Exclusion Gate (G21C-4)
     testSlice21cTimpaniAndOrchestralPercussionExclusionGate();
 
+    // [TEST 32..35] Slice 21.1 Gates (G21.1-A1, G21.1-A3, G21.1-B3, G21.1-C3)
+    testG211A1_TimpaniAndOrchestralGmPreservation();
+    testG211A3_ClickFreeEosAndManualStopDeclick();
+    testG211B3_MixPropAutoSwitchContract();
+    testG211C3_OrchestralCelloRhythmSectionExclusion();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 31 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 35 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 Gates) passed!" << std::endl;
         return 0;
     }
 

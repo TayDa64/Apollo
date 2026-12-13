@@ -144,6 +144,16 @@ CALIBRATION_REL_GATE_DB = -10.0
 CALIBRATION_SILENCE_PEAK_LINEAR = 1e-4
 CALIBRATION_SILENCE_LUFS = -55.0
 
+# Slice 21.1: Non-silence & Demucs collapse guard thresholds (dBFS)
+DEMUCS_AUDIBLE_ORIG_PEAK_DBFS = -45.0
+DEMUCS_COLLAPSE_PEAK_DBFS = -50.0
+DEMUCS_COLLAPSE_RMS_DBFS = -55.0
+DEMUCS_COLLAPSE_MAX_RMS_DROP_DB = 18.0
+STEM_A2A_SILENCE_PEAK_DBFS = -45.0
+STEM_A2A_SILENCE_RMS_DBFS = -55.0
+STEM_FINAL_SILENCE_PEAK_DBFS = -50.0
+STEM_FINAL_SILENCE_RMS_DBFS = -55.0
+
 # Front-loaded concrete acoustic/instrument timbral descriptors (Slice 17C).
 # Concrete instrument nouns MUST appear first so UMT5 embeddings anchor on the
 # target instrument rather than leaking piano/keys from the conditioning bed.
@@ -535,14 +545,19 @@ def strip_bleed_with_demucs(
     audio2audio_enabled: bool = True,
     enabled: bool = True,
     piano_attenuation_db: float = -18.0,
+    status_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bytes, bool]:
     """Optionally attenuate piano/rhythm bleed using lazy-imported Demucs (``htdemucs_6s``).
 
     Active ONLY when ``enabled=True``, ``audio2audio_enabled=True``, ``role`` is a
     non-keyboard melodic role (``brass``, ``strings``, ``woodwinds``, ``vocal_texture``),
     and ``demucs`` + ``torch`` are installed in the runtime venv. Gracefully no-ops
-    returning ``(wav_bytes, False)`` with zero error when Demucs is absent.
+    returning ``(wav_bytes, False)`` with zero error when Demucs is absent or when
+    Demucs collapses an audible stem into silence.
     """
+    if status_out is not None:
+        status_out["demucs_rejected_silence"] = False
+
     if not enabled or not audio2audio_enabled:
         return wav_bytes, False
 
@@ -599,16 +614,34 @@ def strip_bleed_with_demucs(
         chosen = _to_cpu_detached(chosen)
         if nchannels == 1 and chosen.shape[0] > 1:
             chosen = chosen.mean(dim=0, keepdim=True)
+        chosen_list = chosen.T.contiguous().reshape(-1).tolist()
+        if not chosen_list or not all(math.isfinite(float(x)) for x in chosen_list):
+            if status_out is not None:
+                status_out["demucs_rejected_silence"] = True
+            return wav_bytes, False
         sep_sr_raw = getattr(separator, "samplerate", sample_rate)
         sep_sr = int(sep_sr_raw) if isinstance(sep_sr_raw, (int, float)) and int(sep_sr_raw) > 0 else sample_rate
-        out_pcm = _encode_pcm_float(chosen.T.contiguous().reshape(-1).tolist(), sampwidth)
+        out_pcm = _encode_pcm_float(chosen_list, sampwidth)
         out_buf = io.BytesIO()
         with wave.open(out_buf, "wb") as writer:
             writer.setnchannels(nchannels)
             writer.setsampwidth(sampwidth)
             writer.setframerate(sep_sr)
             writer.writeframes(out_pcm)
-        return out_buf.getvalue(), True
+        iso_wav = out_buf.getvalue()
+        if _is_demucs_output_collapsed(wav_bytes, iso_wav):
+            orig_peak, orig_rms = _measure_wav_peak_and_rms_dbfs(wav_bytes)
+            iso_peak, iso_rms = _measure_wav_peak_and_rms_dbfs(iso_wav)
+            print(
+                f"[APOLLO_STEM_WARN] Demucs bleed-strip collapsed audible {norm_role} stem "
+                f"(orig={orig_peak:.1f}/{orig_rms:.1f} dBFS -> iso={iso_peak:.1f}/{iso_rms:.1f} dBFS); "
+                f"rejecting Demucs output.",
+                flush=True,
+            )
+            if status_out is not None:
+                status_out["demucs_rejected_silence"] = True
+            return wav_bytes, False
+        return iso_wav, True
     except Exception:
         return wav_bytes, False
 
@@ -715,6 +748,68 @@ def _encode_pcm_float(samples: list[float], sampwidth: int) -> bytes:
     if sampwidth == 1:
         return bytes(max(0, min(255, int(round(s * 127.0)) + 128)) for s in samples)
     raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+
+
+def _measure_wav_peak_and_rms_dbfs(wav_bytes: bytes) -> Tuple[float, float]:
+    """Measure ``(peak_dbfs, rms_dbfs)`` of PCM WAV bytes using pure stdlib.
+
+    Returns ``(-120.0, -120.0)`` for empty, unreadable, or silent WAV payloads.
+    """
+    if not wav_bytes or len(wav_bytes) < 44:
+        return -120.0, -120.0
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as reader:
+            nchannels = reader.getnchannels()
+            sampwidth = reader.getsampwidth()
+            nframes = reader.getnframes()
+            if nchannels < 1 or sampwidth not in (1, 2, 3, 4) or nframes <= 0:
+                return -120.0, -120.0
+            raw_frames = reader.readframes(nframes)
+    except (wave.Error, EOFError, OSError, ValueError):
+        return -120.0, -120.0
+
+    frame_size = nchannels * sampwidth
+    actual_frames = len(raw_frames) // frame_size if frame_size > 0 else 0
+    sample_count = actual_frames * nchannels
+    if sample_count <= 0:
+        return -120.0, -120.0
+
+    try:
+        samples = _decode_pcm_float(raw_frames, sampwidth, sample_count)
+    except (ValueError, struct.error):
+        return -120.0, -120.0
+
+    if not samples:
+        return -120.0, -120.0
+
+    peak_lin = 0.0
+    sum_sq = 0.0
+    for s in samples:
+        if not math.isfinite(s):
+            continue
+        ax = abs(s)
+        if ax > peak_lin:
+            peak_lin = ax
+        sum_sq += s * s
+
+    rms_lin = math.sqrt(sum_sq / float(len(samples)))
+    peak_dbfs = -120.0 if peak_lin <= 1e-6 else max(-120.0, 20.0 * math.log10(peak_lin))
+    rms_dbfs = -120.0 if rms_lin <= 1e-6 else max(-120.0, 20.0 * math.log10(rms_lin))
+    return peak_dbfs, rms_dbfs
+
+
+def _is_demucs_output_collapsed(orig_wav: bytes, iso_wav: bytes) -> bool:
+    """Return True if Demucs collapsed an audible stem into silence or severe dropout."""
+    orig_peak, orig_rms = _measure_wav_peak_and_rms_dbfs(orig_wav)
+    iso_peak, iso_rms = _measure_wav_peak_and_rms_dbfs(iso_wav)
+    if orig_peak >= DEMUCS_AUDIBLE_ORIG_PEAK_DBFS:
+        if (
+            iso_peak < DEMUCS_COLLAPSE_PEAK_DBFS
+            or iso_rms < DEMUCS_COLLAPSE_RMS_DBFS
+            or (orig_rms - iso_rms) > DEMUCS_COLLAPSE_MAX_RMS_DROP_DB
+        ):
+            return True
+    return False
 
 
 def _resolve_target_lufs(role: str, target_lufs_setting: Any) -> Optional[float]:
@@ -1193,6 +1288,7 @@ class AceStepRuntime:
         )
         self.requests_served: int = 0
         self.last_generation_metadata: Dict[str, Any] = {}
+        self._last_demucs_rejected_silence: bool = False
 
     def _emit_stage(self, state: str, progress: float, detail: str) -> None:
         with self._state_lock:
@@ -1578,21 +1674,32 @@ class AceStepRuntime:
     ) -> Tuple[bytes, bool]:
         """Optionally isolate the target stem with lazy-imported Demucs on GPU.
 
-        Always falls back cleanly to ``wav_bytes`` if ``demucs`` is unavailable or
-        ``self.isolate_stem == "off"``. For non-keyboard melodic roles during A2A,
-        runs ``strip_bleed_with_demucs`` (``htdemucs_6s``) to attenuate piano/rhythm bleed.
+        Always falls back cleanly to ``wav_bytes`` if ``demucs`` is unavailable,
+        ``self.isolate_stem == "off"``, ``self.isolate_stem == "auto"`` in
+        ``prompt_only`` mode (``audio2audio_enabled=False``), or when Demucs
+        collapses an audible stem into silence. For non-keyboard melodic roles
+        during A2A, runs ``strip_bleed_with_demucs`` (``htdemucs_6s``) to
+        attenuate piano/rhythm bleed.
         """
+        self._last_demucs_rejected_silence = False
         if self.isolate_stem == "off":
+            return wav_bytes, False
+        if self.isolate_stem == "auto" and not audio2audio_enabled:
             return wav_bytes, False
 
         norm_role = str(role or "lead").strip().lower()
         if audio2audio_enabled and norm_role in DEMUCS_BLEED_STRIP_ROLES:
+            strip_status: Dict[str, Any] = {}
             stripped_wav, applied = strip_bleed_with_demucs(
                 wav_bytes,
                 role=norm_role,
                 audio2audio_enabled=True,
                 enabled=True,
+                status_out=strip_status,
             )
+            if strip_status.get("demucs_rejected_silence"):
+                self._last_demucs_rejected_silence = True
+                return wav_bytes, False
             if applied or self.isolate_stem == "auto":
                 return stripped_wav, applied
 
@@ -1643,16 +1750,32 @@ class AceStepRuntime:
             chosen = _to_cpu_detached(chosen)
             if nchannels == 1 and chosen.shape[0] > 1:
                 chosen = chosen.mean(dim=0, keepdim=True)
+            chosen_list = chosen.T.contiguous().reshape(-1).tolist()
+            if not chosen_list or not all(math.isfinite(float(x)) for x in chosen_list):
+                self._last_demucs_rejected_silence = True
+                return wav_bytes, False
             sep_sr_raw = getattr(separator, "samplerate", sample_rate)
             sep_sr = int(sep_sr_raw) if isinstance(sep_sr_raw, (int, float)) and int(sep_sr_raw) > 0 else sample_rate
-            out_pcm = _encode_pcm_float(chosen.T.contiguous().reshape(-1).tolist(), sampwidth)
+            out_pcm = _encode_pcm_float(chosen_list, sampwidth)
             out_buf = io.BytesIO()
             with wave.open(out_buf, "wb") as writer:
                 writer.setnchannels(nchannels)
                 writer.setsampwidth(sampwidth)
                 writer.setframerate(sep_sr)
                 writer.writeframes(out_pcm)
-            return out_buf.getvalue(), True
+            iso_wav = out_buf.getvalue()
+            if _is_demucs_output_collapsed(wav_bytes, iso_wav):
+                orig_peak, orig_rms = _measure_wav_peak_and_rms_dbfs(wav_bytes)
+                iso_peak, iso_rms = _measure_wav_peak_and_rms_dbfs(iso_wav)
+                print(
+                    f"[APOLLO_STEM_WARN] Demucs stem isolation collapsed audible {norm_role} stem "
+                    f"(orig={orig_peak:.1f}/{orig_rms:.1f} dBFS -> iso={iso_peak:.1f}/{iso_rms:.1f} dBFS); "
+                    f"rejecting Demucs output.",
+                    flush=True,
+                )
+                self._last_demucs_rejected_silence = True
+                return wav_bytes, False
+            return iso_wav, True
         except Exception:
             if self.isolate_stem == "demucs":
                 raise
@@ -1760,11 +1883,83 @@ class AceStepRuntime:
                     if raw_wav is None:
                         raise RuntimeError("ACE-Step pipeline completed without producing a WAV file.")
 
+                    raw_peak_dbfs, raw_rms_dbfs = _measure_wav_peak_and_rms_dbfs(raw_wav)
+                    silence_fallback_triggered = False
+
+                    if audio2audio_enabled and (
+                        raw_peak_dbfs < STEM_A2A_SILENCE_PEAK_DBFS
+                        or raw_rms_dbfs < STEM_A2A_SILENCE_RMS_DBFS
+                    ):
+                        req_guidance = (
+                            guidance_scale
+                            if (math.isfinite(guidance_scale) and guidance_scale >= 0.0)
+                            else 7.5
+                        )
+                        fallback_guidance = min(10.0, req_guidance)
+                        print(
+                            f"[APOLLO_STEM_WARN] A2A stem collapsed to silence "
+                            f"(role={role}, raw_peak={raw_peak_dbfs:.1f} dBFS, raw_rms={raw_rms_dbfs:.1f} dBFS); "
+                            f"retrying once without A2A (guidance_scale={fallback_guidance:.2f}).",
+                            flush=True,
+                        )
+                        a2a = compute_ace_step_a2a_params(
+                            role=role,
+                            base_infer_step=self.infer_steps,
+                            guidance_scale=fallback_guidance,
+                            audio2audio_enable=False,
+                            conditioning_mix_level=0.0,
+                            conditioning_mode=None,
+                            cfg_type="apg",
+                            pipeline_params=sig_params,
+                        )
+                        retry_wav = Path(tmp_dir) / "generated_stem_retry.wav"
+                        retry_kwargs: Dict[str, Any] = {
+                            "audio_duration": duration_seconds,
+                            "prompt": caption,
+                            "lyrics": "[instrumental]",
+                            "infer_step": a2a["effective_infer_step"],
+                            "guidance_scale": a2a["effective_guidance_scale"],
+                            "manual_seeds": [seed],
+                            "save_path": str(retry_wav),
+                        }
+                        if a2a["include_negative_prompt"] and a2a["negative_prompt"]:
+                            retry_kwargs["negative_prompt"] = a2a["negative_prompt"]
+                        if "cfg_type" in sig_params:
+                            retry_kwargs["cfg_type"] = "apg"
+                        if "use_erg_tag" in sig_params:
+                            retry_kwargs["use_erg_tag"] = True
+                        if "audio2audio_enable" in sig_params:
+                            retry_kwargs["audio2audio_enable"] = False
+                        if "task" in sig_params:
+                            retry_kwargs["task"] = "text2music"
+                        if a2a["include_guidance_interval"] and "guidance_interval" in sig_params:
+                            retry_kwargs["guidance_interval"] = a2a["guidance_interval"]
+
+                        retry_result = self._pipeline(**retry_kwargs)
+                        retry_raw_wav: Optional[bytes] = None
+                        if retry_wav.is_file() and retry_wav.stat().st_size >= 44:
+                            retry_raw_wav = retry_wav.read_bytes()
+                        elif isinstance(retry_result, (list, tuple)) and retry_result:
+                            retry_candidate = Path(str(retry_result[0]))
+                            if retry_candidate.is_file():
+                                retry_raw_wav = retry_candidate.read_bytes()
+
+                        if retry_raw_wav is None:
+                            raise RuntimeError(
+                                "ACE-Step fallback retry completed without producing a WAV file."
+                            )
+
+                        raw_wav = retry_raw_wav
+                        raw_peak_dbfs, raw_rms_dbfs = _measure_wav_peak_and_rms_dbfs(raw_wav)
+                        audio2audio_enabled = False
+                        silence_fallback_triggered = True
+
                     isolated_wav, demucs_applied = self._maybe_isolate_stem(
                         raw_wav,
                         role,
                         audio2audio_enabled=audio2audio_enabled,
                     )
+                    demucs_rejected_silence = bool(self._last_demucs_rejected_silence)
                     calibrated_wav = _calibrate_stem_loudness_pcm(
                         isolated_wav,
                         role,
@@ -1775,6 +1970,15 @@ class AceStepRuntime:
                         target_sample_rate=target_sample_rate,
                         target_duration_seconds=duration_seconds,
                     )
+                    final_peak_dbfs, final_rms_dbfs = _measure_wav_peak_and_rms_dbfs(conformed_wav)
+                    if (
+                        final_peak_dbfs < STEM_FINAL_SILENCE_PEAK_DBFS
+                        or final_rms_dbfs < STEM_FINAL_SILENCE_RMS_DBFS
+                    ):
+                        raise RuntimeError(
+                            f"Generated stem audio was silent "
+                            f"(peak={final_peak_dbfs:.1f} dBFS, rms={final_rms_dbfs:.1f} dBFS)"
+                        )
                     metadata: Dict[str, Any] = {
                         "effective_infer_step": int(a2a["effective_infer_step"]),
                         "effective_guidance_scale": float(a2a["effective_guidance_scale"]),
@@ -1786,6 +1990,11 @@ class AceStepRuntime:
                         "audio2audio_enable": bool(audio2audio_enabled),
                         "negative_prompt_supported": bool(a2a["include_negative_prompt"]),
                         "demucs_bleed_stripped": bool(demucs_applied),
+                        "demucs_rejected_silence": bool(demucs_rejected_silence),
+                        "silence_fallback_triggered": bool(silence_fallback_triggered),
+                        "raw_peak_dbfs": round(float(raw_peak_dbfs), 2),
+                        "final_peak_dbfs": round(float(final_peak_dbfs), 2),
+                        "final_rms_dbfs": round(float(final_rms_dbfs), 2),
                         "role_adherence_version": ROLE_ADHERENCE_VERSION,
                     }
                     with self._state_lock:

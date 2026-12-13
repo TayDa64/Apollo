@@ -208,14 +208,34 @@ namespace UI
         const auto label = MixerFaderLaw::formatDbLabel(linearGain);
         dbLabel.setText(label, juce::dontSendNotification);
         const bool isBoost = linearGain > 1.005f;
-        dbLabel.setColour(juce::Label::textColourId, isBoost ? AppColours::mpcAmber : AppColours::textSecondary);
-        volumeSlider.setTooltip(
-            (stripRole == StripRole::AuxReturn ? "Aux Return Level: " : "Channel Volume: ")
-            + label + " (double-click for 0.0 dB)");
+        dbLabel.setColour(juce::Label::textColourId,
+                          masterWavBypassed
+                              ? AppColours::textDisabled
+                              : (isBoost ? AppColours::mpcAmber : AppColours::textSecondary));
+        if (masterWavBypassed)
+        {
+            volumeSlider.setTooltip(
+                "Master WAV reference active - move any MIDI fader or click Live Mix for per-track mixing");
+        }
+        else
+        {
+            volumeSlider.setTooltip(
+                (stripRole == StripRole::AuxReturn ? "Aux Return Level: " : "Channel Volume: ")
+                + label + " (double-click for 0.0 dB)");
+        }
     }
 
     void ChannelStrip::updateSendTooltip(int busIndex, float level)
     {
+        if (masterWavBypassed)
+        {
+            if (busIndex == 0)
+                sendASlider.setTooltip("Master WAV reference active - adjust REV send or click Live Mix for Aux buses");
+            else if (busIndex == 1)
+                sendBSlider.setTooltip("Master WAV reference active - adjust DLY send or click Live Mix for Aux buses");
+            return;
+        }
+
         const int pct = juce::jlimit(0, 100, static_cast<int>(std::round(level * 100.0f)));
         if (busIndex == 0)
             sendASlider.setTooltip("Aux Send A (Reverb): " + juce::String(pct) + "% (double-click to reset)");
@@ -343,7 +363,10 @@ namespace UI
                 const float norm = MixerFaderLaw::dbToNormalized(db);
                 const float tickY = (float)volumeSlider.getY() + volumeSlider.getPositionOfValue((double)norm);
                 const bool isUnity = (std::abs(db) < 0.01f);
-                g.setColour(isUnity ? accentColour.withAlpha(0.95f) : AppColours::textDisabled.withAlpha(0.65f));
+                const float tickAlpha = masterWavBypassed ? 0.30f : (isUnity ? 0.95f : 0.65f);
+                g.setColour((isUnity && !masterWavBypassed)
+                                ? accentColour.withAlpha(tickAlpha)
+                                : AppColours::textDisabled.withAlpha(tickAlpha));
                 const float xLeft = isUnity ? (float)faderTickBounds.getX() : (float)faderTickBounds.getX() + 2.0f;
                 const float xRight = (float)faderTickBounds.getRight();
                 g.drawHorizontalLine(static_cast<int>(std::round(tickY)), xLeft, xRight);
@@ -523,6 +546,77 @@ namespace UI
         }
     }
 
+    void ChannelStrip::setMasterWavBypassed(bool bypassed)
+    {
+        const bool effective = bypassed && stripRole == StripRole::Track && !audioTrack;
+        if (masterWavBypassed == effective)
+            return;
+
+        masterWavBypassed = effective;
+        applyMasterWavBypassVisuals();
+    }
+
+    void ChannelStrip::applyMasterWavBypassVisuals()
+    {
+        const float controlAlpha = masterWavBypassed ? 0.45f : 1.0f;
+        const float captionAlpha = masterWavBypassed ? 0.45f : 1.0f;
+
+        volumeSlider.setAlpha(controlAlpha);
+        panSlider.setAlpha(controlAlpha);
+        widthSlider.setAlpha(controlAlpha);
+        sendASlider.setAlpha(controlAlpha);
+        sendBSlider.setAlpha(controlAlpha);
+        levelMeter.setAlpha(masterWavBypassed ? 0.40f : 1.0f);
+
+        panLabel.setAlpha(captionAlpha);
+        widthLabel.setAlpha(captionAlpha);
+        sendALabel.setAlpha(captionAlpha);
+        sendBLabel.setAlpha(captionAlpha);
+        dbLabel.setAlpha(masterWavBypassed ? 0.55f : 1.0f);
+        nameLabel.setAlpha(masterWavBypassed ? 0.78f : 1.0f);
+        instrumentLabel.setAlpha(masterWavBypassed ? 0.60f : 1.0f);
+
+        if (masterWavBypassed)
+        {
+            const auto dimTrack = AppColours::textDisabled.withAlpha(0.55f);
+            const auto dimThumb = AppColours::textSecondary.withAlpha(0.65f);
+            volumeSlider.setColour(juce::Slider::thumbColourId, dimThumb);
+            volumeSlider.setColour(juce::Slider::trackColourId, dimTrack);
+            panSlider.setColour(juce::Slider::rotarySliderFillColourId, dimTrack);
+            panSlider.setColour(juce::Slider::thumbColourId, dimThumb);
+            widthSlider.setColour(juce::Slider::rotarySliderFillColourId, dimTrack);
+            widthSlider.setColour(juce::Slider::thumbColourId, dimThumb);
+            sendASlider.setColour(juce::Slider::rotarySliderFillColourId, dimTrack);
+            sendASlider.setColour(juce::Slider::thumbColourId, dimThumb);
+            sendBSlider.setColour(juce::Slider::rotarySliderFillColourId, dimTrack);
+            sendBSlider.setColour(juce::Slider::thumbColourId, dimThumb);
+
+            panSlider.setTooltip("Master WAV reference active - move pan or click Live Mix for per-track mixing");
+            widthSlider.setTooltip("Master WAV reference active - move width or click Live Mix for per-track mixing");
+        }
+        else
+        {
+            volumeSlider.setColour(juce::Slider::thumbColourId, accentColour);
+            volumeSlider.setColour(juce::Slider::trackColourId, accentColour.withAlpha(0.85f));
+            panSlider.setColour(juce::Slider::rotarySliderFillColourId, AppColours::accent);
+            panSlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
+            widthSlider.setColour(juce::Slider::rotarySliderFillColourId, AppColours::primary);
+            widthSlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
+            sendASlider.setColour(juce::Slider::rotarySliderFillColourId, kRevSendTeal);
+            sendASlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
+            sendBSlider.setColour(juce::Slider::rotarySliderFillColourId, kDlySendAmber);
+            sendBSlider.setColour(juce::Slider::thumbColourId, AppColours::textPrimary);
+
+            panSlider.setTooltip("Stereo Pan L/R (double-click to center)");
+            widthSlider.setTooltip("Stereo Width: 0% (mono) to 200% (extra wide)");
+        }
+
+        updateDbReadout(getVolumeLinear());
+        updateSendTooltip(0, getSendLevel(0));
+        updateSendTooltip(1, getSendLevel(1));
+        repaint();
+    }
+
     void ChannelStrip::updateLevel(float level)
     {
         levelMeter.setLevel(level);
@@ -551,8 +645,11 @@ namespace UI
     void ChannelStrip::setAccentColour(juce::Colour colour)
     {
         accentColour = colour;
-        volumeSlider.setColour(juce::Slider::thumbColourId, accentColour);
-        volumeSlider.setColour(juce::Slider::trackColourId, accentColour.withAlpha(0.85f));
+        if (!masterWavBypassed)
+        {
+            volumeSlider.setColour(juce::Slider::thumbColourId, accentColour);
+            volumeSlider.setColour(juce::Slider::trackColourId, accentColour.withAlpha(0.85f));
+        }
         repaint();
     }
 
@@ -564,9 +661,10 @@ namespace UI
         if (audioTrack != isAudio)
         {
             audioTrack = isAudio;
+            if (audioTrack)
+                masterWavBypassed = false;
             accentColour = audioTrack ? kAudioTrackBlue : AppColours::primary;
-            volumeSlider.setColour(juce::Slider::thumbColourId, accentColour);
-            volumeSlider.setColour(juce::Slider::trackColourId, accentColour.withAlpha(0.85f));
+            applyMasterWavBypassVisuals();
             if (audioTrack)
                 instrumentLabel.setText({}, juce::dontSendNotification);
             configureControlsForRole();

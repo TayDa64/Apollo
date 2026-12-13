@@ -358,6 +358,21 @@ public:
     void setMasterWavPlaybackMode(bool isMasterWav);
     bool isMasterWavPlaybackMode() const noexcept { return masterWavPlaybackMode; }
     int getMixModeButtonWidth() const { return mixModeButton.getWidth(); }
+    int getViewportScrollX() const noexcept { return lanesViewport.getViewPositionX(); }
+    double getPlayheadPosition() const noexcept { return playheadPosition; }
+    void setFollowPlayhead(bool shouldFollow)
+    {
+        followPlayhead = shouldFollow;
+        followPlayheadButton.setToggleState(shouldFollow, juce::dontSendNotification);
+    }
+    bool isFollowPlayheadEnabled() const noexcept { return followPlayhead; }
+    void setViewportScrollXForTest(int x)
+    {
+        isSyncingScroll = true;
+        lanesViewport.setViewPosition(juce::jmax(0, x), lanesViewport.getViewPositionY());
+        syncScrollFromViewport();
+        isSyncingScroll = false;
+    }
     std::function<void(bool isLiveMix)> onPlaybackModeToggled;
 
     //==============================================================================
@@ -586,6 +601,7 @@ private:
     void updateRangeReadout();
     void syncLoopRegionToEngine(bool snapPlayheadIfOutside);
     void updateMixModeButtonState();
+    void scrollViewportToPlayhead(bool alignLeftWhenBehind);
     void updateTrackMeters();
     void timerCallback() override;
     
