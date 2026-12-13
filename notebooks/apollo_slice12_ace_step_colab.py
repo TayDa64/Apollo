@@ -235,11 +235,18 @@ ORCHESTRAL_GENRES = frozenset(
 
 ORCHESTRAL_ROLE_PROMPTS: Dict[str, str] = {
     "brass": (
-        "orchestral French horns, trumpets, and trombones playing rich legato brass fanfare "
-        "and warm symphonic horn chords, warm symphonic brass ensemble only, "
-        "smooth resonant hall breath articulation"
+        "solo orchestral brass section, bold French horn fanfare, bright trumpet melody, "
+        "trombones, brassy metallic horn timbre, orchestral brass ensemble only, "
+        "crisp brass attack"
     ),
 }
+
+_BRASS_COMPETING_INSTRUMENTS_RE = re.compile(
+    r"\b(?:string\s+sections?|strings|violins?|violas?|cellos?|"
+    r"flutes?|oboes?|clarinets?|bassoons?|woodwinds?|"
+    r"choirs?|choral|harps?)\b",
+    re.IGNORECASE,
+)
 
 ROLE_NEGATIVE_PROMPTS: Dict[str, str] = {
     "brass": (
@@ -513,8 +520,15 @@ def compute_ace_step_a2a_params(
     else:
         eff_strength = None
         effective_infer_step = base_steps
-        effective_guidance_scale = req_guidance
-        guidance_interval = 0.5
+        norm_cfg = str(cfg_type or "apg").strip().lower()
+        if norm_role in MELODIC_SOLO_ROLES:
+            guidance_interval = 0.9
+            effective_guidance_scale = (
+                max(req_guidance, 13.0) if norm_cfg == "apg" else req_guidance
+            )
+        else:
+            guidance_interval = 0.5
+            effective_guidance_scale = req_guidance
 
     return {
         "audio2audio_enable": bool(audio2audio_enable),
@@ -1188,6 +1202,26 @@ def _resample_pcm_frames(
     return _encode_pcm_float(out_floats, sampwidth)
 
 
+def _strip_competing_instruments_for_role(prompt: str, role: str) -> str:
+    """Remove competing orchestral instrument nouns from inherited song context for brass stems."""
+    text = str(prompt or "").strip()
+    if not text or role != "brass":
+        return text
+    cleaned = _BRASS_COMPETING_INSTRUMENTS_RE.sub("", text)
+    if cleaned == text:
+        return text
+    cleaned = re.sub(r"\s*,\s*(?:,\s*)+", ", ", cleaned)
+    cleaned = re.sub(r"\b(with|featuring)\s*,\s*(?:and\b)?", r"\1 ", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b(with|featuring)\s+and\b", r"\1", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r",\s*and\s*(?=$|,)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\band\s*(?=$|,)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b(with|featuring)\s*$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^\s*(?:,|and\b)\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*,\s*", ", ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,")
+    return cleaned
+
+
 def build_stem_caption(
     role: str,
     prompt: str = "",
@@ -1199,7 +1233,7 @@ def build_stem_caption(
 ) -> str:
     """Compose a front-loaded, instrument-anchored ACE-Step caption with deduplicated key/mode."""
     norm_role = str(role or "lead").strip().lower()
-    user_prompt = str(prompt or "").strip()
+    user_prompt = _strip_competing_instruments_for_role(str(prompt or "").strip(), norm_role)
     genre_clean = str(genre or "").strip()
     try:
         bpm_val = float(bpm)
@@ -1855,7 +1889,7 @@ class AceStepRuntime:
                         kwargs["cfg_type"] = "apg"
                     if "use_erg_tag" in sig_params:
                         kwargs["use_erg_tag"] = True
-                    if audio2audio_enabled and a2a["include_guidance_interval"]:
+                    if a2a["include_guidance_interval"] and "guidance_interval" in sig_params:
                         kwargs["guidance_interval"] = a2a["guidance_interval"]
 
                     if cond_wav_path is not None:
@@ -1896,12 +1930,6 @@ class AceStepRuntime:
                             else 7.5
                         )
                         fallback_guidance = min(10.0, req_guidance)
-                        print(
-                            f"[APOLLO_STEM_WARN] A2A stem collapsed to silence "
-                            f"(role={role}, raw_peak={raw_peak_dbfs:.1f} dBFS, raw_rms={raw_rms_dbfs:.1f} dBFS); "
-                            f"retrying once without A2A (guidance_scale={fallback_guidance:.2f}).",
-                            flush=True,
-                        )
                         a2a = compute_ace_step_a2a_params(
                             role=role,
                             base_infer_step=self.infer_steps,
@@ -1911,6 +1939,14 @@ class AceStepRuntime:
                             conditioning_mode=None,
                             cfg_type="apg",
                             pipeline_params=sig_params,
+                        )
+                        print(
+                            f"[APOLLO_STEM_WARN] A2A stem collapsed to silence "
+                            f"(role={role}, raw_peak={raw_peak_dbfs:.1f} dBFS, raw_rms={raw_rms_dbfs:.1f} dBFS); "
+                            f"retrying once without A2A "
+                            f"(guidance_scale={a2a['effective_guidance_scale']:.2f}, "
+                            f"guidance_interval={a2a['guidance_interval']:.2f}).",
+                            flush=True,
                         )
                         retry_wav = Path(tmp_dir) / "generated_stem_retry.wav"
                         retry_kwargs: Dict[str, Any] = {

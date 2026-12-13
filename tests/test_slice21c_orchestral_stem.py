@@ -925,7 +925,8 @@ def test_g21c_2_end_to_end_conditioning_mode_header_and_htdemucs_6s(
         assert demucs_calls[0]["model"] == "htdemucs_6s"
 
         # 5. Orchestral brass prompt reached the diffusion pipeline without "bright metallic"
-        assert "orchestral french horns" in pcall["prompt"].lower()
+        assert "solo orchestral brass section" in pcall["prompt"].lower()
+        assert "french horn" in pcall["prompt"].lower()
         assert "bright metallic" not in pcall["prompt"].lower()
     finally:
         rpc.stop()
@@ -956,8 +957,8 @@ def test_g21c_3_orchestral_brass_caption_omits_metallic_and_front_loads_horns(ge
     low = cap.lower()
 
     expected_prefix = (
-        "orchestral french horns, trumpets, and trombones playing rich legato brass fanfare "
-        "and warm symphonic horn chords"
+        "solo orchestral brass section, bold french horn fanfare, bright trumpet melody, "
+        "trombones, brassy metallic horn timbre, orchestral brass ensemble only, crisp brass attack"
     )
     assert low.startswith(expected_prefix)
     assert "bright metallic" not in low
@@ -967,7 +968,7 @@ def test_g21c_3_orchestral_brass_caption_omits_metallic_and_front_loads_horns(ge
     # Concrete orchestral brass instruments appear before genre style, BPM, and key
     genre_idx = low.index(f"{genre.lower()} style")
     bpm_idx = low.index("88.0 bpm")
-    for token in ("french horns", "trumpets", "trombones"):
+    for token in ("french horn", "trumpet", "trombones"):
         assert low.index(token) < genre_idx < bpm_idx
     assert "key of d minor" in low
 
@@ -1032,3 +1033,159 @@ def test_g21c_3_gfunk_non_regression_anti_bell_negatives_health_and_zero_heavy_i
                 assert alias.name.split(".")[0] not in forbidden_mgr
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert node.module.split(".")[0] not in forbidden_mgr
+
+
+# ---------------------------------------------------------------------------
+# Gate G21.2-C1: Authentic Orchestral Brass Timbre & Competing-Instrument Strip
+# ---------------------------------------------------------------------------
+
+
+def test_g21_2_c1_orchestral_brass_prompt_timbre_and_competing_instrument_strip() -> None:
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g21_2_c1")
+
+    brass_prompt = mod.ORCHESTRAL_ROLE_PROMPTS["brass"].lower()
+
+    # Zero wind/string-bias tokens that pull ACE-Step toward flutes/woodwinds/strings
+    for forbidden_bias in ("breath", "legato", "smooth", "flute", "violin", "strings"):
+        assert forbidden_bias not in brass_prompt, (
+            f"Wind/string-bias token '{forbidden_bias}' must not appear in ORCHESTRAL_ROLE_PROMPTS['brass']: "
+            f"{brass_prompt}"
+        )
+
+    # Strong unmistakable brass anchors must be present in the first 25 words
+    for required_anchor in ("french horn", "trumpet", "trombone", "brass"):
+        assert required_anchor in brass_prompt, (
+            f"Missing brass anchor '{required_anchor}' in ORCHESTRAL_ROLE_PROMPTS['brass']: {brass_prompt}"
+        )
+    assert len(brass_prompt.split()) <= 25
+
+    # Song context containing competing orchestral instruments must NOT bleed into brass caption
+    cap = mod.build_stem_caption(
+        "brass",
+        "epic cinematic orchestra with violins, flute, cello, choir, strings, woodwinds, and heroic brass fanfare",
+        genre="cinematic",
+        bpm=88.0,
+        key="D",
+        mode="minor",
+    )
+    cap_low = cap.lower()
+    assert cap_low.startswith(brass_prompt)
+    for competing in ("violin", "flute", "cello", "choir", "strings", "woodwind"):
+        assert competing not in cap_low, f"Competing instrument '{competing}' leaked into brass caption: {cap}"
+    assert "heroic brass fanfare" in cap_low
+
+
+# ---------------------------------------------------------------------------
+# Gate G21.2-C2: prompt_only Melodic Guidance Interval & APG Floor
+# ---------------------------------------------------------------------------
+
+
+def test_g21_2_c2_prompt_only_melodic_guidance_interval_and_apg_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g21_2_c2")
+
+    # 1. prompt_only brass with APG enforces guidance_interval >= 0.85 (0.9) and guidance_scale >= 13.0
+    p_only = mod.compute_ace_step_a2a_params(
+        role="brass",
+        base_infer_step=27,
+        guidance_scale=10.0,
+        audio2audio_enable=False,
+        cfg_type="apg",
+    )
+    assert p_only["guidance_interval"] >= 0.85
+    assert p_only["guidance_interval"] == pytest.approx(0.9)
+    assert p_only["effective_guidance_scale"] >= 13.0
+    assert p_only["effective_guidance_scale"] == pytest.approx(13.0)
+    assert p_only["effective_infer_step"] == 27
+    assert p_only["effective_ref_audio_strength"] is None
+
+    # Higher caller guidance_scale is preserved verbatim; non-APG keeps caller guidance_scale
+    p_high = mod.compute_ace_step_a2a_params(
+        role="brass",
+        guidance_scale=15.5,
+        audio2audio_enable=False,
+        cfg_type="apg",
+    )
+    assert p_high["effective_guidance_scale"] == pytest.approx(15.5)
+    assert p_high["guidance_interval"] == pytest.approx(0.9)
+
+    p_non_apg = mod.compute_ace_step_a2a_params(
+        role="brass",
+        guidance_scale=10.0,
+        audio2audio_enable=False,
+        cfg_type="cfg",
+    )
+    assert p_non_apg["effective_guidance_scale"] == pytest.approx(10.0)
+    assert p_non_apg["guidance_interval"] == pytest.approx(0.9)
+
+    # 2. A2A brass keeps Slice 17C invariants untouched (guidance_interval == 1.0, APG floor >= 13.5)
+    a2a_brass = mod.compute_ace_step_a2a_params(
+        role="brass",
+        base_infer_step=27,
+        guidance_scale=10.0,
+        audio2audio_enable=True,
+        effective_strength=0.415,
+        cfg_type="apg",
+    )
+    assert a2a_brass["guidance_interval"] == pytest.approx(1.0)
+    assert a2a_brass["effective_guidance_scale"] >= 13.5
+
+    # 3. End-to-end prompt_only generation forwards guidance_interval=0.9 & guidance_scale=13.0 to pipeline
+    seen_calls: List[Dict[str, Any]] = []
+
+    class _PromptOnlyPipelineStub:
+        def __call__(
+            self,
+            *,
+            audio_duration: float,
+            prompt: str,
+            lyrics: str,
+            infer_step: int,
+            guidance_scale: float,
+            manual_seeds: List[int],
+            save_path: str,
+            task: str = "text2music",
+            audio2audio_enable: bool = False,
+            ref_audio_input: Optional[str] = None,
+            ref_audio_strength: float = 0.5,
+            guidance_interval: float = 0.5,
+            cfg_type: str = "apg",
+            use_erg_tag: bool = True,
+        ) -> List[str]:
+            seen_calls.append(
+                {
+                    "prompt": prompt,
+                    "guidance_scale": guidance_scale,
+                    "guidance_interval": guidance_interval,
+                    "audio2audio_enable": audio2audio_enable,
+                }
+            )
+            Path(save_path).write_bytes(
+                _make_sine_wav_bytes(duration_sec=audio_duration, sample_rate=44100, nchannels=2, amplitude=0.35)
+            )
+            return [save_path]
+
+    rt = mod.AceStepRuntime(infer_steps=27, isolate_stem="auto", target_lufs="off")
+    rt._pipeline = _PromptOnlyPipelineStub()
+    monkeypatch.setattr(rt, "_check_packages", lambda: None)
+
+    _, meta = rt.generate_wav_with_metadata(
+        {
+            "role": "brass",
+            "prompt": "heroic fanfare",
+            "genre": "cinematic",
+            "bpm": 88.0,
+            "key": "D",
+            "mode": "minor",
+            "duration_seconds": 0.25,
+            "sample_rate": 44100,
+            "guidance_scale": 10.0,
+        }
+    )
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["audio2audio_enable"] is False
+    assert seen_calls[0]["guidance_interval"] >= 0.85
+    assert seen_calls[0]["guidance_scale"] >= 13.0
+    assert meta["guidance_interval"] >= 0.85
+    assert meta["effective_guidance_scale"] >= 13.0

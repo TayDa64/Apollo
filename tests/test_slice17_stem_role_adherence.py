@@ -235,16 +235,30 @@ def test_g17_role_1_compute_a2a_params_guidance_steps_and_floors() -> None:
     )
     assert high_general["effective_guidance_scale"] == pytest.approx(14.2)
 
-    # 6. Non-A2A (prompt_only) keeps base infer_step and caller guidance_scale untouched
-    t2m = mod.compute_ace_step_a2a_params(
-        role="brass",
+    # 6. Non-A2A (prompt_only): non-melodic roles keep base infer_step & caller guidance untouched;
+    #    melodic solo roles (Slice 21.2) raise guidance_interval=0.9 and APG floor >= 13.0 for authentic timbre.
+    t2m_pad = mod.compute_ace_step_a2a_params(
+        role="pad",
         base_infer_step=27,
         guidance_scale=7.5,
         audio2audio_enable=False,
     )
-    assert t2m["effective_infer_step"] == 27
-    assert t2m["effective_guidance_scale"] == pytest.approx(7.5)
-    assert t2m["effective_ref_audio_strength"] is None
+    assert t2m_pad["effective_infer_step"] == 27
+    assert t2m_pad["effective_guidance_scale"] == pytest.approx(7.5)
+    assert t2m_pad["guidance_interval"] == pytest.approx(0.5)
+    assert t2m_pad["effective_ref_audio_strength"] is None
+
+    t2m_brass = mod.compute_ace_step_a2a_params(
+        role="brass",
+        base_infer_step=27,
+        guidance_scale=7.5,
+        audio2audio_enable=False,
+        cfg_type="apg",
+    )
+    assert t2m_brass["effective_infer_step"] == 27
+    assert t2m_brass["effective_guidance_scale"] == pytest.approx(13.0)
+    assert t2m_brass["guidance_interval"] == pytest.approx(0.9)
+    assert t2m_brass["effective_ref_audio_strength"] is None
 
     # 7. Role-tailored anti-bleed negative prompts & drums_bass_only strength mapping
     brass_neg = mod.build_ace_step_negative_prompt("brass").lower()
@@ -1289,9 +1303,9 @@ def test_g21_1_c2_a2a_silence_auto_fallback_and_non_silence_contract(
     assert retry_calls[0]["audio2audio_enable"] is True
     assert retry_calls[1]["audio2audio_enable"] is False
     assert retry_calls[1]["ref_audio_input"] is None
-    assert retry_calls[1]["guidance_scale"] == pytest.approx(10.0)
+    assert retry_calls[1]["guidance_scale"] == pytest.approx(13.0)
     assert retry_calls[1]["infer_step"] == 27
-    assert retry_calls[1]["guidance_interval"] == pytest.approx(0.5)
+    assert retry_calls[1]["guidance_interval"] == pytest.approx(0.9)
 
     meta = resp["metadata"]
     assert meta["silence_fallback_triggered"] is True

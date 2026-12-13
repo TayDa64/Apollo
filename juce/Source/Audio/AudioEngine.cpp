@@ -4367,7 +4367,10 @@ void AudioEngine::play()
         {
             usingFreeRunningClock.store(false);
             if (wavLen > 0.0 && audioTransportSource.hasStreamFinished() && curPos < wavLen - 0.05)
+            {
                 audioTransportSource.setPosition(curPos);
+                audioResamplingSource.flushBuffers();
+            }
             freeRunningPositionSeconds.store(audioTransportSource.getCurrentPosition());
             audioTransportSource.start();
         }
@@ -4441,9 +4444,7 @@ void AudioEngine::pause()
     const auto state = transportState.load();
     if (state == TransportState::Playing || state == TransportState::Starting)
     {
-        const int prevEos = eosFadeState.exchange(static_cast<int>(EosFadeState::Inactive), std::memory_order_acq_rel);
-        endOfStreamStopQueued.store(false, std::memory_order_release);
-        eosAsyncStopPosted.store(false, std::memory_order_release);
+        const int prevEos = eosFadeState.load(std::memory_order_acquire);
 
         if (prevEos != static_cast<int>(EosFadeState::MutedWaitingForStop)
             && (std::abs(lastRenderedOutL.load(std::memory_order_relaxed)) > 1.0e-5f
@@ -4456,11 +4457,18 @@ void AudioEngine::pause()
         setTransportState(TransportState::Pausing);
         freeRunningPositionSeconds.store(getPlaybackPosition());
         if (audioFileLoaded.load())
+        {
             audioTransportSource.stop();
+            audioResamplingSource.flushBuffers();
+        }
         midiPlayer.setPlaying(false);
         allTracksNotesOff(false);
         masterBusDspResetPending.store(true, std::memory_order_release);
         setTransportState(TransportState::Paused);
+
+        eosFadeState.store(static_cast<int>(EosFadeState::Inactive), std::memory_order_release);
+        endOfStreamStopQueued.store(false, std::memory_order_release);
+        eosAsyncStopPosted.store(false, std::memory_order_release);
     }
 }
 
@@ -4472,10 +4480,10 @@ void AudioEngine::stop()
     const auto currentState = transportState.load();
     const bool wasPlayingOrStarting = (currentState == TransportState::Playing
                                        || currentState == TransportState::Starting);
-    const int prevEos = eosFadeState.exchange(static_cast<int>(EosFadeState::Inactive), std::memory_order_acq_rel);
-    endOfStreamStopQueued.store(false, std::memory_order_release);
-    eosAsyncStopPosted.store(false, std::memory_order_release);
-    pendingLoopWrapNotify.store(false, std::memory_order_release);
+    // Keep eosFadeState latched (e.g. MutedWaitingForStop) until transport teardown
+    // completes and TransportState::Stopped is published so the audio thread can never
+    // leak a raw block during rewind and hard-cut to zero.
+    const int prevEos = eosFadeState.load(std::memory_order_acquire);
     const bool hadNonZeroPos = getPlaybackPosition() > 0.001;
 
     if (audioRecordingActive.load())
@@ -4497,10 +4505,11 @@ void AudioEngine::stop()
 
         // Stop any always-on sources (e.g., test tone)
         setTestToneEnabled(false);
-        
-        // Stop audio & MIDI playback and rewind to start
+
+        // Stop audio & MIDI playback, flush resampler tail, and rewind to start
         audioTransportSource.stop();
         audioTransportSource.setPosition(0.0);
+        audioResamplingSource.flushBuffers();
         midiPlayer.setPlaying(false);
         midiPlayer.setPosition(0.0);
         freeRunningPositionSeconds.store(0.0);
@@ -4508,7 +4517,7 @@ void AudioEngine::stop()
         audioTrackEngine.resetClickPhase();
         audioTrackEngine.requestAllTrackDspReset();
         masterBusDspResetPending.store(true, std::memory_order_release);
-        
+
         // Immediately silence any sustaining track voices and MPC pads
         allTracksNotesOff(false);
         clearAllTrackSynthAuditionState();
@@ -4526,14 +4535,28 @@ void AudioEngine::stop()
             for (auto& tok : activeMpcPadAutoReleaseTokens)
                 ++tok;
         }
-        
+
         // Reset test tone
         testTonePhase = 0.0;
-        
+
         setTransportState(TransportState::Stopped);
+
+        // Only clear EOS latch flags AFTER TransportState::Stopped is published
+        eosFadeState.store(static_cast<int>(EosFadeState::Inactive), std::memory_order_release);
+        endOfStreamStopQueued.store(false, std::memory_order_release);
+        eosAsyncStopPosted.store(false, std::memory_order_release);
+        pendingLoopWrapNotify.store(false, std::memory_order_release);
+
         notifyListeners([](Listener* l) {
             l->playbackPositionChanged(0.0);
         });
+    }
+    else
+    {
+        eosFadeState.store(static_cast<int>(EosFadeState::Inactive), std::memory_order_release);
+        endOfStreamStopQueued.store(false, std::memory_order_release);
+        eosAsyncStopPosted.store(false, std::memory_order_release);
+        pendingLoopWrapNotify.store(false, std::memory_order_release);
     }
 }
 
@@ -5314,6 +5337,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
             {
                 double loopStart = loopRegionStart.load();
                 audioTransportSource.setPosition(loopStart >= 0.0 ? loopStart : 0.0);
+                audioResamplingSource.flushBuffers();
                 audioTransportSource.start();
                 audioTrackEngine.resetClickPhase();
                 pendingLoopWrapNotify.store(true, std::memory_order_release);
@@ -7284,8 +7308,8 @@ bool AudioEngine::loadAudioFile(const juce::File& audioFile)
         audioTransportSource.prepareToPlay(currentBufferSize, currentSampleRate);
         audioResamplingSource.prepareToPlay(currentBufferSize, currentSampleRate);
     }
-    audioResamplingSource.flushBuffers();
     audioResamplingSource.setResamplingRatio(playbackRateRatio.load());
+    audioResamplingSource.flushBuffers();
 
     audioFileLoaded = true;
     {
@@ -7341,6 +7365,7 @@ void AudioEngine::clearLoadedAudioFile()
 {
     audioTransportSource.stop();
     audioTransportSource.setSource(nullptr);
+    audioResamplingSource.flushBuffers();
     audioReaderSource.reset();
     audioFileLoaded = false;
     {
@@ -9389,9 +9414,6 @@ void AudioEngine::setPlaybackPosition(double positionSeconds, bool silenceVoices
             clamped = juce::jmin(clamped, totalDur);
     }
 
-    endOfStreamStopQueued.store(false, std::memory_order_release);
-    eosAsyncStopPosted.store(false, std::memory_order_release);
-    eosFadeState.store(static_cast<int>(EosFadeState::Inactive), std::memory_order_release);
     freeRunningPositionSeconds.store(clamped);
     audioTrackEngine.resetClickPhase();
 
@@ -9403,6 +9425,10 @@ void AudioEngine::setPlaybackPosition(double positionSeconds, bool silenceVoices
         audioResamplingSource.flushBuffers();
         if (isUsingAudioFilePlayback())
             usingFreeRunningClock.store(audioLen > 0.0 && clamped >= audioLen - 0.005);
+    }
+    else
+    {
+        audioResamplingSource.flushBuffers();
     }
 
     if (midiPlayer.hasMidiLoaded())
@@ -9419,6 +9445,10 @@ void AudioEngine::setPlaybackPosition(double positionSeconds, bool silenceVoices
     {
         usingFreeRunningClock.store(true);
     }
+
+    endOfStreamStopQueued.store(false, std::memory_order_release);
+    eosAsyncStopPosted.store(false, std::memory_order_release);
+    eosFadeState.store(static_cast<int>(EosFadeState::Inactive), std::memory_order_release);
 
     // Silence all sustaining track voices so scrubbing never leaves hanging notes or stacked distortion
     if (silenceVoices)

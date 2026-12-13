@@ -23,6 +23,16 @@
 #include <cstdlib>
 #include <thread>
 
+#if JUCE_WINDOWS
+ #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+ #endif
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #include <windows.h>
+#endif
+
 //==============================================================================
 // Application info (replaces auto-generated ProjectInfo)
 namespace ProjectInfo
@@ -259,6 +269,26 @@ public:
 
             setVisible(true);
             WindowUtils::applyDarkTitleBar(*this);
+            toFront(true);
+
+            juce::Component::SafePointer<MainWindow> safeThis(this);
+            juce::MessageManager::callAsync([safeThis]()
+            {
+                if (auto* win = safeThis.getComponent())
+                {
+                    if (!win->isMinimised())
+                    {
+                        win->toFront(true);
+                       #if JUCE_WINDOWS
+                        if (auto hwnd = static_cast<HWND>(win->getWindowHandle()))
+                        {
+                            if (!IsIconic(hwnd))
+                                SetForegroundWindow(hwnd);
+                        }
+                       #endif
+                    }
+                }
+            });
         }
 
         MainComponent* getMainComponent() { return dynamic_cast<MainComponent*>(getContentComponent()); }

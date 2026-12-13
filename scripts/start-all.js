@@ -14,9 +14,15 @@ const repoRoot = path.resolve(__dirname, '..');
 const recvHost = process.env.MMG_OSC_HOST || '127.0.0.1';
 const recvPort = Number(process.env.MMG_OSC_PORT || 9000);
 const serverReadyTimeoutMs = Number(process.env.MMG_SERVER_READY_TIMEOUT_MS || 45000);
+const venvPythonw = path.join(repoRoot, '.venv', 'Scripts', 'pythonw.exe');
 const venvPython = path.join(repoRoot, '.venv', 'Scripts', 'python.exe');
-const pythonExe = process.env.PYTHON || (fs.existsSync(venvPython) ? venvPython : 'python');
+const pythonExe = process.env.PYTHON || (
+  fs.existsSync(venvPythonw)
+    ? venvPythonw
+    : (fs.existsSync(venvPython) ? venvPython : 'python')
+);
 const appExe = path.join(repoRoot, 'juce', 'build', 'MultimodalMusicGen_artefacts', 'Release', 'Apollo.exe');
+const appOnly = process.argv.includes('--app-only');
 
 function runtimeLogPath() {
   const runtimeDir = path.join(repoRoot, 'output', '_runtime');
@@ -53,13 +59,13 @@ function startServerWindow() {
   const logPath = runtimeLogPath();
   const logFd = fs.openSync(logPath, 'w');
 
-  console.log(`Starting MMG OSC server on ${recvHost}:${recvPort}...`);
+  console.log(`Starting MMG Gateway server (OSC + JSON-RPC) on ${recvHost}:${recvPort}...`);
   console.log(`Server log: ${logPath}`);
 
   try {
     startDetachedProcess(
       pythonExe,
-      ['-m', 'multimodal_gen.server', '--host', recvHost, '--port', String(recvPort), '--verbose'],
+      ['-X', 'utf8', '-m', 'multimodal_gen.server', '--gateway', '--host', recvHost, '--port', String(recvPort), '--verbose'],
       { stdio: ['ignore', logFd, logFd], windowsHide: true },
     );
   } catch (err) {
@@ -138,7 +144,7 @@ async function waitForUdpPortInUse(host, port, timeoutMs) {
     if (!(await isUdpPortFree(host, port)))
       return true;
 
-    await delay(250);
+    await delay(100);
   }
 
   return false;
@@ -148,6 +154,11 @@ async function waitForUdpPortInUse(host, port, timeoutMs) {
   if (process.platform !== 'win32') {
     console.error('scripts/start-all.js currently targets Windows start/cmd semantics.');
     process.exit(1);
+  }
+
+  if (appOnly) {
+    startApp();
+    return;
   }
 
   const free = await isUdpPortFree(recvHost, recvPort);

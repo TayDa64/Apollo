@@ -109,6 +109,9 @@ public:
     void setAuditionActive(bool active);
     bool isAuditionActive() const noexcept { return auditionActive; }
 
+    void setTransportLoopStemActive(bool active);
+    bool isTransportLoopStemActive() const noexcept { return transportLoopStemActive; }
+
     bool isZeroCrossingSnapEnabled() const noexcept { return zeroCrossingSnapEnabled; }
     void setZeroCrossingSnapEnabled(bool enabled);
 
@@ -153,6 +156,7 @@ public:
     std::function<void()> onCollapsedToggled;
     std::function<void(bool wantPopOut)> onPopOutToggled;
     std::function<void(int trackIndex, int clipId, bool wantAudition)> onAuditionToggled;
+    std::function<void(int trackIdx, int clipId, bool shouldLoopStemRange)> onTransportLoopStemToggled;
 
     std::function<void(int trackIdx, int clipId, const StemChopUiOptions& opts)> onChopToPadsRequested;
     std::function<void(int trackIdx, int clipId, const StemChopUiOptions& opts)> onOpenInChopEditorRequested;
@@ -176,9 +180,11 @@ public:
     float getLoopEndFrac() const noexcept { return boundState.loopEndFrac; }
     juce::String getBadgeText() const;
     juce::Rectangle<int> getWaveformBounds() const noexcept { return waveformBounds; }
+    juce::Rectangle<int> getTransportLoopStemButtonBounds() const noexcept { return transportLoopStemButton.getBounds(); }
     void clickNormalizeForTest();
     void clickPopOutButtonForTest();
     void clickAuditionButtonForTest();
+    void clickTransportLoopStemForTest();
     bool isChopToPadsButtonEnabled() const noexcept { return chopToPadsButton.isEnabled(); }
     void triggerChopToPadsForTest(const StemChopUiOptions& opts);
     void clickChopPreviewSliceForTest(int sliceIndex);
@@ -246,6 +252,7 @@ private:
     bool poppedOut = false;
     bool loopletExpanded = false;
     bool auditionActive = false;
+    bool transportLoopStemActive = false;
     bool isUpdatingControls = false;
 
     // Cached downsampled stereo waveform peak envelope (0..1 per bin)
@@ -295,6 +302,7 @@ private:
 
     // Header buttons
     juce::TextButton auditionButton { "> Aud" };
+    juce::TextButton transportLoopStemButton { "Loop Stem" };
     juce::TextButton muteButton { "M" };
     juce::TextButton soloButton { "S" };
     juce::TextButton phaseButton;

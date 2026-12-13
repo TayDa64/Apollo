@@ -6975,6 +6975,246 @@ void testG211C3_OrchestralCelloRhythmSectionExclusion()
 
     std::cout << "[PASS] G21.1-C3 Orchestral Cello Rhythm-Section Exclusion passed!" << std::endl;
 }
+
+//==============================================================================
+// [TEST 36] G21.2-A1: First-Stop EOS Race & Resampler Flush
+//==============================================================================
+void testG212A1_FirstStopEosRaceAndResamplerFlush()
+{
+    std::cout << "Running testG212A1_FirstStopEosRaceAndResamplerFlush..." << std::endl;
+
+    constexpr double sr = 44100.0;
+    constexpr int blockSize = 256;
+    constexpr int tpq = 960;
+
+    // 1. Master WAV (48 kHz source played at 44.1 kHz -> active ResamplingAudioSource)
+    //    Run through EOS (MutedWaitingForStop) while interleaving stop() + processAudioBlock(),
+    //    asserting zero sample discontinuity (< 0.05f), zero Bar-1 leak during stop teardown,
+    //    and clean restart (proving eosFadeState == Inactive and resampler flushed).
+    {
+        ScopedTempDir tmp("g212a1_eos_wav_race");
+        const auto wavFile = tmp.dir.getChildFile("hot_48k_eos.wav");
+        constexpr double wavSr = 48000.0;
+        constexpr double wavDurSec = 0.80;
+        const int wavSamples = static_cast<int>(wavSr * wavDurSec);
+        {
+            juce::AudioBuffer<float> buf(2, wavSamples);
+            const double twoPi = juce::MathConstants<double>::twoPi;
+            for (int i = 0; i < wavSamples; ++i)
+            {
+                const float s = 0.65f * static_cast<float>(std::sin(twoPi * 220.0 * static_cast<double>(i) / wavSr));
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            std::unique_ptr<juce::OutputStream> out(wavFile.createOutputStream());
+            EXPECT(out != nullptr);
+            juce::WavAudioFormat wav;
+            auto writer = wav.createWriterFor(
+                out,
+                juce::AudioFormatWriterOptions().withSampleRate(wavSr).withNumChannels(2).withBitsPerSample(16));
+            EXPECT(writer != nullptr);
+            if (writer != nullptr)
+                writer->writeFromAudioSampleBuffer(buf, 0, wavSamples);
+        }
+
+        for (int iter = 0; iter < 3; ++iter)
+        {
+            mmg::AudioEngine eng;
+            eng.prepareToPlay(blockSize, sr);
+            EXPECT(eng.loadAudioFile(wavFile));
+            eng.setPreferLiveTracksMix(false);
+            eng.setLooping(false);
+
+            eng.play();
+
+            // Render up to ~0.86 s (past 0.80 s EOS + 20 ms cosine fade-out -> MutedWaitingForStop)
+            const int preStopBlocks = static_cast<int>(std::ceil((0.86 * sr) / blockSize));
+            std::vector<float> outL;
+            outL.reserve(static_cast<size_t>((preStopBlocks + 48) * blockSize));
+            juce::AudioBuffer<float> blk(2, blockSize);
+
+            for (int b = 0; b < preStopBlocks; ++b)
+            {
+                blk.clear();
+                juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+                eng.processAudioBlock(nullptr, 0, info);
+                const float* p = blk.getReadPointer(0);
+                for (int i = 0; i < blockSize; ++i)
+                    outL.push_back(p[i]);
+            }
+
+            // Concurrently invoke stop() while interleaving processAudioBlock() calls
+            std::atomic<bool> stopFinished { false };
+            std::thread stopThread([&]() {
+                eng.stop();
+                stopFinished.store(true, std::memory_order_release);
+            });
+
+            int interleavedBlocks = 0;
+            while (!stopFinished.load(std::memory_order_acquire) || interleavedBlocks < 16)
+            {
+                blk.clear();
+                juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+                eng.processAudioBlock(nullptr, 0, info);
+                const float* p = blk.getReadPointer(0);
+                for (int i = 0; i < blockSize; ++i)
+                    outL.push_back(p[i]);
+                ++interleavedBlocks;
+                if (interleavedBlocks > 200)
+                    break;
+            }
+            stopThread.join();
+
+            // Verify clean Stopped state after stop() returns
+            EXPECT(eng.getTransportState() == mmg::AudioEngine::TransportState::Stopped);
+
+            // Verify active pre-EOS signal existed (~0.40 s)
+            const int preEosIdx = static_cast<int>(0.40 * sr);
+            float preEosPeak = 0.0f;
+            for (int i = preEosIdx; i < preEosIdx + 1024 && i < static_cast<int>(outL.size()); ++i)
+                preEosPeak = juce::jmax(preEosPeak, std::abs(outL[static_cast<size_t>(i)]));
+            EXPECT(preEosPeak > 0.20f);
+
+            // Verify zero sample discontinuity across EOS transition + concurrent stop() teardown
+            const int eosCheckStart = static_cast<int>(0.75 * sr);
+            float maxAdjacentDelta = 0.0f;
+            for (int i = eosCheckStart + 1; i < static_cast<int>(outL.size()); ++i)
+                maxAdjacentDelta = juce::jmax(
+                    maxAdjacentDelta,
+                    std::abs(outL[static_cast<size_t>(i)] - outL[static_cast<size_t>(i - 1)]));
+            EXPECT(maxAdjacentDelta < 0.05f);
+
+            // Verify zero Bar-1 leak during stop teardown (after EOS fade settles ~0.84 s onward)
+            const int postFadeStart = static_cast<int>(0.84 * sr);
+            float teardownLeakPeak = 0.0f;
+            for (int i = postFadeStart; i < static_cast<int>(outL.size()); ++i)
+                teardownLeakPeak = juce::jmax(teardownLeakPeak, std::abs(outL[static_cast<size_t>(i)]));
+            EXPECT(teardownLeakPeak < 1.0e-6f);
+
+            // Verify eosFadeState == Inactive and resampler cleanly flushed:
+            // restarting play() immediately renders active audio with smooth sample-0 onset.
+            eng.play();
+            float restartPeak = 0.0f;
+            float firstRestartSample = 0.0f;
+            for (int b = 0; b < 16; ++b)
+            {
+                blk.clear();
+                juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+                eng.processAudioBlock(nullptr, 0, info);
+                if (b == 0)
+                    firstRestartSample = blk.getSample(0, 0);
+                restartPeak = juce::jmax(restartPeak, blk.getMagnitude(0, 0, blockSize));
+            }
+            EXPECT(std::abs(firstRestartSample) < 0.05f);
+            EXPECT(restartPeak > 0.20f);
+            eng.stop();
+        }
+    }
+
+    // 2. Live Mix MIDI + Aux Reverb concurrent EOS -> stop() interleaving
+    {
+        juce::MidiFile midi;
+        midi.setTicksPerQuarterNote(tpq);
+        {
+            juce::MidiMessageSequence tempoSeq;
+            tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0); // 120 BPM
+            midi.addTrack(tempoSeq);
+
+            juce::MidiMessageSequence seq;
+            seq.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8)118), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOn(1, 67, (juce::uint8)118), 0.0);
+            seq.addEvent(juce::MidiMessage::noteOff(1, 60), tpq * 3.96);
+            seq.addEvent(juce::MidiMessage::noteOff(1, 67), tpq * 3.96);
+            seq.updateMatchedPairs();
+            midi.addTrack(seq);
+        }
+
+        mmg::AudioEngine eng;
+        eng.prepareToPlay(blockSize, sr);
+        eng.loadMidiData(midi, false);
+        eng.setPreferLiveTracksMix(true);
+        eng.setLooping(false);
+        eng.setAuxReverbSize(0.75f);
+        eng.setAuxReverbDamping(0.40f);
+        eng.setAuxReturnLevel(0, 1.0f);
+        eng.loadTrackInstrument(0, "");
+        eng.setTrackDefaultSynthWaveform(0, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+        eng.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.004f);
+        eng.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+        if (auto* tr = eng.getTrack(0))
+        {
+            tr->setVolume(0.85f);
+            tr->setAuxSendLevel(0, 0.35f);
+        }
+
+        eng.play();
+        const int preStopBlocks = static_cast<int>(std::ceil((2.08 * sr) / blockSize));
+        std::vector<float> outL;
+        outL.reserve(static_cast<size_t>((preStopBlocks + 48) * blockSize));
+        juce::AudioBuffer<float> blk(2, blockSize);
+        for (int b = 0; b < preStopBlocks; ++b)
+        {
+            blk.clear();
+            juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+            eng.processAudioBlock(nullptr, 0, info);
+            const float* p = blk.getReadPointer(0);
+            for (int i = 0; i < blockSize; ++i)
+                outL.push_back(p[i]);
+        }
+
+        std::atomic<bool> stopFinished { false };
+        std::thread stopThread([&]() {
+            eng.stop();
+            stopFinished.store(true, std::memory_order_release);
+        });
+
+        int interleavedBlocks = 0;
+        while (!stopFinished.load(std::memory_order_acquire) || interleavedBlocks < 16)
+        {
+            blk.clear();
+            juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+            eng.processAudioBlock(nullptr, 0, info);
+            const float* p = blk.getReadPointer(0);
+            for (int i = 0; i < blockSize; ++i)
+                outL.push_back(p[i]);
+            ++interleavedBlocks;
+            if (interleavedBlocks > 200)
+                break;
+        }
+        stopThread.join();
+
+        EXPECT(eng.getTransportState() == mmg::AudioEngine::TransportState::Stopped);
+
+        const int eosCheckStart = static_cast<int>(1.95 * sr);
+        float maxAdjacentDelta = 0.0f;
+        for (int i = eosCheckStart + 1; i < static_cast<int>(outL.size()); ++i)
+            maxAdjacentDelta = juce::jmax(
+                maxAdjacentDelta,
+                std::abs(outL[static_cast<size_t>(i)] - outL[static_cast<size_t>(i - 1)]));
+        EXPECT(maxAdjacentDelta < 0.05f);
+
+        const int postFadeStart = static_cast<int>(2.04 * sr);
+        float teardownLeakPeak = 0.0f;
+        for (int i = postFadeStart; i < static_cast<int>(outL.size()); ++i)
+            teardownLeakPeak = juce::jmax(teardownLeakPeak, std::abs(outL[static_cast<size_t>(i)]));
+        EXPECT(teardownLeakPeak < 1.0e-6f);
+
+        // Clean restart proves eosFadeState == Inactive after stop() returns
+        eng.play();
+        float restartPeak = 0.0f;
+        for (int b = 0; b < 20; ++b)
+        {
+            blk.clear();
+            juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+            eng.processAudioBlock(nullptr, 0, info);
+            restartPeak = juce::jmax(restartPeak, blk.getMagnitude(0, 0, blockSize));
+        }
+        EXPECT(restartPeak > 0.05f);
+        eng.stop();
+    }
+
+    std::cout << "[PASS] G21.2-A1 First-Stop EOS Race & Resampler Flush passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -7051,9 +7291,12 @@ int main()
     testG211B3_MixPropAutoSwitchContract();
     testG211C3_OrchestralCelloRhythmSectionExclusion();
 
+    // [TEST 36] Slice 21.2 Gate (G21.2-A1)
+    testG212A1_FirstStopEosRaceAndResamplerFlush();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 35 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 36 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 Gates) passed!" << std::endl;
         return 0;
     }
 

@@ -1649,6 +1649,14 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
             if (safeThis != nullptr)
                 safeThis->setPlaybackMixMode(isLiveMix, {}, !isLiveMix);
         };
+        visualizationPanel->onStemTransportLoopRegionChanged = [safeThis](double startSec, double endSec, bool enabled) {
+            if (safeThis == nullptr || safeThis->timelineComponent == nullptr)
+                return;
+            if (enabled && startSec >= 0.0 && endSec > startSec)
+                safeThis->timelineComponent->setLoopRegion(startSec, endSec);
+            else
+                safeThis->timelineComponent->clearLoopRegion();
+        };
         visualizationPanel->onTrackTakePillClicked = [safeThis](int trackIndex, int oneBasedTakeNumber) {
             if (safeThis != nullptr)
                 safeThis->handleTrackTakePillClicked(trackIndex, oneBasedTakeNumber);
@@ -10315,21 +10323,28 @@ void MainComponent::startPythonServer()
 {
     if (pythonManager && !pythonManager->isRunning())
     {
-        DBG("MainComponent: Attempting to auto-start Python server...");
-        
-        // Try to start the server on port 9000 (OSC receive port)
-        bool started = pythonManager->startServer({}, {}, 9000, true);  // verbose=true
-        
-        if (started)
+        DBG("MainComponent: Attempting to auto-start Python server asynchronously...");
+        currentStatus = "Server starting...";
+
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        pythonManager->startServerAsync({}, {}, 9000, true, [safeThis](bool started)
         {
-            DBG("MainComponent: Python server started successfully");
-            currentStatus = "Server starting...";
-        }
-        else
-        {
-            DBG("MainComponent: Could not auto-start Python server");
-            currentStatus = "Server not found - start manually with: python main.py --server";
-        }
+            if (safeThis == nullptr)
+                return;
+
+            if (started)
+            {
+                DBG("MainComponent: Python server started successfully");
+                if (safeThis->currentStatus == "Server starting...")
+                    safeThis->currentStatus = "Server ready";
+            }
+            else
+            {
+                DBG("MainComponent: Could not auto-start Python server");
+                safeThis->currentStatus = "Server not found - start manually with: python main.py --server";
+            }
+            safeThis->repaint();
+        });
     }
 }
 

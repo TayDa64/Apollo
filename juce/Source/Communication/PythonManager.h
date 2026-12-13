@@ -13,6 +13,11 @@
 #include <juce_core/juce_core.h>
 #include <juce_events/juce_events.h>
 
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <thread>
+
 #if JUCE_WINDOWS
 #include <windows.h>
 #endif
@@ -38,12 +43,22 @@ public:
         @param scriptPath   Path to main.py
         @param port         Server port
         @param verbose      Enable verbose output
-        @return             True if server started successfully
+        @return             True if server started successfully or existing server is reused
     */
     bool startServer(const juce::String& pythonPath = {},
                     const juce::String& scriptPath = {},
                     int port = 9000,
                     bool verbose = true);
+
+    /**
+        Start the Python server asynchronously on a worker thread and invoke
+        onComplete on the JUCE message thread (if running) when finished.
+    */
+    void startServerAsync(const juce::String& pythonPath = {},
+                          const juce::String& scriptPath = {},
+                          int port = 9000,
+                          bool verbose = false,
+                          std::function<void(bool)> onComplete = {});
     
     /**
         Stop the Python server.
@@ -62,6 +77,11 @@ public:
     
     //==============================================================================
     /**
+        Fast non-blocking check whether a UDP server is already bound to the given port.
+    */
+    static bool isPortAlreadyInUse(int port) noexcept;
+
+    /**
         Find Python executable on the system.
     */
     static juce::String findPython();
@@ -73,6 +93,9 @@ public:
 
 private:
     //==============================================================================
+    mutable juce::CriticalSection processLock;
+    std::shared_ptr<std::atomic<bool>> aliveToken { std::make_shared<std::atomic<bool>>(true) };
+    std::thread asyncLaunchThread;
     std::unique_ptr<juce::ChildProcess> process;
 #if JUCE_WINDOWS
     HANDLE serverProcessHandle = nullptr;

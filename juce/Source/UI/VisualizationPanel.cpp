@@ -1196,6 +1196,9 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
         else
             stopStemAuditionIfActive();
     };
+    audioStemInspector->onTransportLoopStemToggled = [this](int trackIdx, int clipOrdinal, bool shouldLoopStemRange) {
+        handleTransportLoopStemToggled(trackIdx, clipOrdinal, shouldLoopStemRange);
+    };
     audioStemInspector->onChopPreviewRequested = [this](int trackIdx,
                                                         int clipOrdinal,
                                                         const UI::AudioStemInspector::StemChopUiOptions& opts) {
@@ -2305,12 +2308,14 @@ void VisualizationPanel::setLoopRegion(double startSeconds, double endSeconds)
 {
     if (pianoRoll)
         pianoRoll->setLoopRegion(startSeconds, endSeconds);
+    syncAudioStemTransportLoopState();
 }
 
 void VisualizationPanel::clearLoopRegion()
 {
     if (pianoRoll)
         pianoRoll->clearLoopRegion();
+    syncAudioStemTransportLoopState();
 }
 
 void VisualizationPanel::updateTabButtons()
@@ -3814,6 +3819,176 @@ void VisualizationPanel::stopStemAuditionIfActive()
 
     if (audioStemInspector != nullptr)
         audioStemInspector->setAuditionActive(false);
+    syncAudioStemTransportLoopState();
+}
+
+bool VisualizationPanel::resolveStemClipTimelineRange(int trackIndex,
+                                                      int clipOrdinal,
+                                                      double& outStartSec,
+                                                      double& outEndSec,
+                                                      juce::String& outStemName) const
+{
+    auto& ps = appState.getProjectState();
+    const int targetTrackIdx = (trackIndex >= 0) ? trackIndex : selectedTrackIndex;
+    int audioTrackId = (targetTrackIdx >= 0) ? ps.getAudioTrackId(targetTrackIdx) : -1;
+    if (audioTrackId <= 0)
+        audioTrackId = boundAudioStemTrackId;
+
+    auto trackNode = (targetTrackIdx >= 0) ? ps.findTrackNode(targetTrackIdx) : juce::ValueTree();
+    outStemName = trackNode.isValid()
+        ? trackNode.getProperty(Project::IDs::name).toString().trim()
+        : juce::String();
+    if (outStemName.isEmpty())
+        outStemName = "Stem";
+
+    const double bpm = juce::jmax(20.0,
+        audioEngine.getNativeBpm() > 0.0
+            ? audioEngine.getNativeBpm()
+            : static_cast<double>(appState.getBPM()));
+    const juce::String clipIdStr = resolveAudioClipIdForInspector(targetTrackIdx, clipOrdinal);
+
+    double clipStartSec = juce::jmax(0.0, boundAudioStemClipStartSec);
+    double clipDurSec = boundAudioStemClipDurSec;
+    bool foundClip = false;
+
+    if (audioTrackId > 0)
+    {
+        auto& ate = audioEngine.getAudioTrackEngine();
+        const auto engineClips = ate.getTrackClips(audioTrackId);
+        const mmg::AudioClipData* chosenClip = nullptr;
+        for (const auto& c : engineClips)
+        {
+            if (clipIdStr.isNotEmpty() && c.id == clipIdStr)
+            {
+                chosenClip = &c;
+                break;
+            }
+            if (chosenClip == nullptr)
+                chosenClip = &c;
+        }
+        if (chosenClip != nullptr)
+        {
+            foundClip = true;
+            clipStartSec = juce::jmax(0.0, chosenClip->startBeats * (60.0 / bpm));
+            double maxAvailableSec = 0.0;
+            mmg::AudioTrackEngine::DecodedClipView view;
+            if (ate.getClipDecodedView(audioTrackId, chosenClip->id, view)
+                && view.buffer != nullptr && view.buffer->getNumSamples() > 0 && view.sampleRate > 0.0)
+            {
+                const double totalSec = static_cast<double>(view.buffer->getNumSamples()) / view.sampleRate;
+                maxAvailableSec = juce::jmax(0.0, totalSec - juce::jmax(0.0, chosenClip->sourceOffsetSeconds));
+            }
+            if (chosenClip->durationSeconds > 0.0)
+            {
+                clipDurSec = (chosenClip->loopEnabled || maxAvailableSec <= 0.0)
+                    ? chosenClip->durationSeconds
+                    : juce::jmin(chosenClip->durationSeconds, maxAvailableSec);
+            }
+            else if (maxAvailableSec > 0.0)
+            {
+                clipDurSec = maxAvailableSec;
+            }
+        }
+    }
+
+    if (!foundClip && clipIdStr.isNotEmpty())
+    {
+        auto clipNode = ps.findAudioClipNode(clipIdStr);
+        if (clipNode.isValid())
+        {
+            foundClip = true;
+            clipStartSec = juce::jmax(0.0,
+                static_cast<double>(clipNode.getProperty(Project::IDs::startBeats, 0.0)) * (60.0 / bpm));
+            const double nodeDur = static_cast<double>(clipNode.getProperty(Project::IDs::durationSeconds, 0.0));
+            if (nodeDur > 0.0)
+                clipDurSec = nodeDur;
+        }
+    }
+
+    if (!foundClip && boundAudioStemClipDurSec <= 0.0 && audioTrackId <= 0)
+        return false;
+
+    outStartSec = juce::jmax(0.0, clipStartSec);
+    outEndSec = juce::jmax(outStartSec + 0.05, outStartSec + juce::jmax(0.0, clipDurSec));
+    return true;
+}
+
+void VisualizationPanel::syncAudioStemTransportLoopState()
+{
+    if (audioStemInspector == nullptr || stemAuditionSnapshot.active)
+        return;
+
+    const int boundTrackIdx = audioStemInspector->getBoundTrackIndex();
+    const int boundClipOrdinal = audioStemInspector->getBoundClipId();
+    double clipStartSec = 0.0;
+    double clipEndSec = 0.0;
+    juce::String stemName;
+    const bool hasRange = (boundTrackIdx >= 0 || boundAudioStemTrackId > 0)
+        && resolveStemClipTimelineRange(boundTrackIdx, boundClipOrdinal, clipStartSec, clipEndSec, stemName);
+
+    const bool matchesStemLoop = hasRange
+        && audioEngine.isLooping()
+        && audioEngine.hasLoopRegion()
+        && std::abs(audioEngine.getLoopRegionStart() - clipStartSec) <= 0.05
+        && std::abs(audioEngine.getLoopRegionEnd() - clipEndSec) <= 0.05;
+
+    if (audioStemInspector->isTransportLoopStemActive() != matchesStemLoop)
+        audioStemInspector->setTransportLoopStemActive(matchesStemLoop);
+}
+
+void VisualizationPanel::handleTransportLoopStemToggled(int trackIndex, int clipOrdinal, bool shouldLoopStemRange)
+{
+    if (stemAuditionSnapshot.active)
+        stopStemAuditionIfActive();
+
+    if (shouldLoopStemRange)
+    {
+        double clipStartSec = 0.0;
+        double clipEndSec = 0.0;
+        juce::String stemName;
+        if (!resolveStemClipTimelineRange(trackIndex, clipOrdinal, clipStartSec, clipEndSec, stemName))
+        {
+            if (audioStemInspector != nullptr)
+                audioStemInspector->setTransportLoopStemActive(false);
+            return;
+        }
+
+        audioEngine.setLoopRegion(clipStartSec, clipEndSec);
+        audioEngine.setLooping(true);
+        setLoopRegion(clipStartSec, clipEndSec);
+        if (onStemTransportLoopRegionChanged)
+            onStemTransportLoopRegionChanged(clipStartSec, clipEndSec, true);
+        if (audioStemInspector != nullptr)
+            audioStemInspector->setTransportLoopStemActive(true);
+
+        const double bpm = juce::jmax(20.0,
+            audioEngine.getNativeBpm() > 0.0
+                ? audioEngine.getNativeBpm()
+                : static_cast<double>(appState.getBPM()));
+        const double secPerBar = (60.0 / bpm) * 4.0;
+        const int startBar1 = static_cast<int>(std::floor(clipStartSec / secPerBar + 1.0e-4)) + 1;
+        const int endBar1 = juce::jmax(startBar1, static_cast<int>(std::ceil(clipEndSec / secPerBar - 1.0e-4)));
+        const juce::String msg = "Looping stem range: " + stemName
+            + " (Bars " + juce::String(startBar1) + "-" + juce::String(endBar1) + ")";
+        listeners.call([msg](Listener& l) {
+            l.statusMessageRequested(msg, false);
+        });
+    }
+    else
+    {
+        audioEngine.setLoopRegion(-1.0, -1.0);
+        audioEngine.setLooping(false);
+        clearLoopRegion();
+        if (onStemTransportLoopRegionChanged)
+            onStemTransportLoopRegionChanged(-1.0, -1.0, false);
+        if (audioStemInspector != nullptr)
+            audioStemInspector->setTransportLoopStemActive(false);
+
+        const juce::String msg = "Stem loop off";
+        listeners.call([msg](Listener& l) {
+            l.statusMessageRequested(msg, false);
+        });
+    }
 }
 
 void VisualizationPanel::valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property)
@@ -4257,6 +4432,7 @@ void VisualizationPanel::refreshAudioStemInspectorFromProjectState()
             juce::ScopedValueSetter<bool> guard(isUpdatingAudioStemInspector, true);
             audioStemInspector->bindToAudioTrack(state, decoded, sampleRate);
         }
+        syncAudioStemTransportLoopState();
 
         if (isPopped)
         {
@@ -5310,6 +5486,7 @@ void VisualizationPanel::timerCallback()
                                       playheadSec,
                                       boundAudioStemClipStartSec,
                                       boundAudioStemClipDurSec);
+    syncAudioStemTransportLoopState();
 }
 
 void VisualizationPanel::arrangementTrackLoadSF2Requested(int trackIndex)

@@ -24,7 +24,84 @@ PythonManager::PythonManager()
 
 PythonManager::~PythonManager()
 {
+    if (aliveToken)
+        aliveToken->store(false, std::memory_order_release);
+
+    if (asyncLaunchThread.joinable())
+        asyncLaunchThread.join();
+
     stopServer();
+}
+
+//==============================================================================
+bool PythonManager::isPortAlreadyInUse(int port) noexcept
+{
+    if (port <= 0 || port > 65535)
+        return false;
+
+    try
+    {
+        {
+            juce::DatagramSocket probe(false);
+            probe.setEnablePortReuse(false);
+            if (!probe.bindToPort(port, "127.0.0.1"))
+            {
+                probe.shutdown();
+                return true;
+            }
+            probe.shutdown();
+        }
+        {
+            juce::DatagramSocket probeAny(false);
+            probeAny.setEnablePortReuse(false);
+            if (!probeAny.bindToPort(port))
+            {
+                probeAny.shutdown();
+                return true;
+            }
+            probeAny.shutdown();
+        }
+        return false;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+void PythonManager::startServerAsync(const juce::String& pythonPath,
+                                     const juce::String& scriptPath,
+                                     int port,
+                                     bool verbose,
+                                     std::function<void(bool)> onComplete)
+{
+    if (asyncLaunchThread.joinable())
+        asyncLaunchThread.join();
+
+    auto alive = aliveToken;
+    asyncLaunchThread = std::thread(
+        [this, alive, pythonPath, scriptPath, port, verbose, cb = std::move(onComplete)]() mutable
+        {
+            if (!alive || !alive->load(std::memory_order_acquire))
+                return;
+
+            const bool started = startServer(pythonPath, scriptPath, port, verbose);
+            if (!cb)
+                return;
+
+            if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+            {
+                juce::MessageManager::callAsync([alive, callback = std::move(cb), started]()
+                {
+                    if (alive && alive->load(std::memory_order_acquire) && callback)
+                        callback(started);
+                });
+            }
+            else if (alive && alive->load(std::memory_order_acquire))
+            {
+                cb(started);
+            }
+        });
 }
 
 //==============================================================================
@@ -33,13 +110,26 @@ bool PythonManager::startServer(const juce::String& pythonPath,
                                 int port,
                                 bool verbose)
 {
-    // Stop any existing server
-    stopServer();
-    
     // Log file for debugging
     auto exeDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
     auto logFile = exeDir.getChildFile("python_server.log");
-    logFile.replaceWithText("PythonManager starting...\\n");
+
+    // Fast non-blocking check: if a backend server is already bound on this port,
+    // reuse it immediately without spawning a duplicate python.exe or sleeping.
+    if (isPortAlreadyInUse(port))
+    {
+        const juce::String reuseMsg = "Reusing existing backend server on port " + juce::String(port);
+        DBG("PythonManager: " << reuseMsg);
+        logFile.replaceWithText(reuseMsg + "\n");
+        const juce::ScopedLock sl(processLock);
+        serverPort = port;
+        return true;
+    }
+
+    // Stop any existing managed server
+    stopServer();
+
+    logFile.replaceWithText("PythonManager starting...\n");
     
     // Find project root (4 levels up from Release folder)
     auto projectRoot = exeDir.getParentDirectory()
@@ -47,26 +137,29 @@ bool PythonManager::startServer(const juce::String& pythonPath,
                             .getParentDirectory()
                             .getParentDirectory();
     
-    logFile.appendText("Project root: " + projectRoot.getFullPathName() + "\\n");
+    logFile.appendText("Project root: " + projectRoot.getFullPathName() + "\n");
     
     // Find Python (.venv first)
     auto python = pythonPath.isEmpty() ? findPython() : pythonPath;
     if (python.isEmpty())
     {
         DBG("PythonManager: Python not found");
-        logFile.appendText("ERROR: Python not found\\n");
+        logFile.appendText("ERROR: Python not found\n");
         return false;
     }
-    logFile.appendText("Found Python: " + python + "\\n");
+    logFile.appendText("Found Python: " + python + "\n");
 
     // Historically we launched `main.py`. The gateway uses `python -m multimodal_gen.server`
     // and does not require a `main.py` to exist. Keep this check best-effort for backward
     // compatibility/logging only.
     auto mainScript = scriptPath.isEmpty() ? findMainScript() : juce::File(scriptPath);
     if (mainScript.existsAsFile())
-        logFile.appendText("Found main.py: " + mainScript.getFullPathName() + "\\n");
+        logFile.appendText("Found main.py: " + mainScript.getFullPathName() + "\n");
     else
-        logFile.appendText("Note: main.py not found (ok when using -m multimodal_gen.server)\\n");
+        logFile.appendText("Note: main.py not found (ok when using -m multimodal_gen.server)\n");
+
+    if (aliveToken && !aliveToken->load(std::memory_order_acquire))
+        return false;
     
     // Use CreateProcessW so we can track/stop the process. (ShellExecuteW does not provide a PID.)
     #if JUCE_WINDOWS
@@ -78,9 +171,9 @@ bool PythonManager::startServer(const juce::String& pythonPath,
         if (verbose)
             arguments += " --verbose";
         
-        logFile.appendText("Launching with CreateProcessW...\\n");
-        logFile.appendText("Python: " + python + "\\n");
-        logFile.appendText("Arguments: " + arguments + "\\n");
+        logFile.appendText("Launching with CreateProcessW...\n");
+        logFile.appendText("Python: " + python + "\n");
+        logFile.appendText("Arguments: " + arguments + "\n");
         
         // Capture stdout/stderr to a log file so we can diagnose startup failures.
         auto backendLog = exeDir.getChildFile("python_backend.log");
@@ -100,13 +193,16 @@ bool PythonManager::startServer(const juce::String& pythonPath,
             NULL
         );
 
+        const HANDLE validLogHandle = (hLog != INVALID_HANDLE_VALUE) ? hLog : NULL;
+
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
         si.wShowWindow = SW_HIDE;
-        si.hStdOutput = hLog;
-        si.hStdError = hLog;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = validLogHandle;
+        si.hStdError = validLogHandle;
+        // Never inherit parent console stdin handle so the hidden server never touches a terminal.
+        si.hStdInput = NULL;
 
         PROCESS_INFORMATION pi{};
 
@@ -138,22 +234,25 @@ bool PythonManager::startServer(const juce::String& pythonPath,
             // Close thread handle; we only need process handle.
             CloseHandle(pi.hThread);
 
-            serverProcessHandle = pi.hProcess;
-            serverPid = pi.dwProcessId;
-            serverPort = port;
+            {
+                const juce::ScopedLock sl(processLock);
+                serverProcessHandle = pi.hProcess;
+                serverPid = pi.dwProcessId;
+                serverPort = port;
+            }
 
-            logFile.appendText("CreateProcessW succeeded (pid: " + juce::String((int)serverPid) + ")\\n");
-            juce::Thread::sleep(1500);  // Give the server a moment to bind ports
+            logFile.appendText("CreateProcessW succeeded (pid: " + juce::String((int)pi.dwProcessId) + ")\n");
+            // Non-blocking return: OSCBridge polls/connects asynchronously without freezing GUI launch.
             return true;
         }
 
         const DWORD err = GetLastError();
-        logFile.appendText("ERROR: CreateProcessW failed. GetLastError=" + juce::String((int)err) + "\\n");
+        logFile.appendText("ERROR: CreateProcessW failed. GetLastError=" + juce::String((int)err) + "\n");
     }
     #endif
     
-    // Fallback for non-Windows or if ShellExecute fails
-    logFile.appendText("Trying ChildProcess fallback...\\n");
+    // Fallback for non-Windows or if CreateProcessW fails
+    logFile.appendText("Trying ChildProcess fallback...\n");
     
     juce::StringArray args;
     args.add(python);
@@ -167,33 +266,36 @@ bool PythonManager::startServer(const juce::String& pythonPath,
     if (verbose)
         args.add("--verbose");
     
-    process = std::make_unique<juce::ChildProcess>();
+    auto child = std::make_unique<juce::ChildProcess>();
     
-    if (!process->start(args))
+    if (!child->start(args))
     {
         DBG("PythonManager: Failed to start process");
-        logFile.appendText("ERROR: ChildProcess failed to start\\n");
-        process = nullptr;
+        logFile.appendText("ERROR: ChildProcess failed to start\n");
         return false;
     }
-    
-    serverPort = port;
-    juce::Thread::sleep(1000);
-    
-    if (!process->isRunning())
+
+    if (!child->isRunning())
     {
-        auto output = process->readAllProcessOutput();
-        logFile.appendText("ERROR: Process died. Output: " + output + "\\n");
-        process = nullptr;
+        auto output = child->readAllProcessOutput();
+        logFile.appendText("ERROR: Process died. Output: " + output + "\n");
         return false;
     }
+
+    {
+        const juce::ScopedLock sl(processLock);
+        process = std::move(child);
+        serverPort = port;
+    }
     
-    logFile.appendText("Server started successfully\\n");
+    logFile.appendText("Server started successfully\n");
     return true;
 }
 
 void PythonManager::stopServer()
 {
+    const juce::ScopedLock sl(processLock);
+
     #if JUCE_WINDOWS
     if (serverProcessHandle != nullptr)
     {
@@ -237,6 +339,8 @@ void PythonManager::stopServer()
 
 bool PythonManager::isRunning() const
 {
+    const juce::ScopedLock sl(processLock);
+
     #if JUCE_WINDOWS
     if (serverProcessHandle != nullptr)
     {
@@ -251,6 +355,8 @@ bool PythonManager::isRunning() const
 
 int PythonManager::getProcessId() const
 {
+    const juce::ScopedLock sl(processLock);
+
     #if JUCE_WINDOWS
     if (serverPid != 0)
         return (int)serverPid;

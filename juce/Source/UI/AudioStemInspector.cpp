@@ -366,6 +366,19 @@ AudioStemInspector::AudioStemInspector()
     };
     addAndMakeVisible(auditionButton);
 
+    transportLoopStemButton.setWantsKeyboardFocus(false);
+    transportLoopStemButton.getProperties().set("fontSize", 10.5);
+    transportLoopStemButton.setTooltip("Toggle transport loop around this stem's bar range in the arrangement");
+    transportLoopStemButton.onClick = [this]() {
+        if (isUpdatingControls)
+            return;
+        const bool wantLoop = !transportLoopStemActive;
+        setTransportLoopStemActive(wantLoop);
+        if (onTransportLoopStemToggled)
+            onTransportLoopStemToggled(boundState.projectTrackIndex, boundState.primaryClipId, wantLoop);
+    };
+    addAndMakeVisible(transportLoopStemButton);
+
     muteButton.setWantsKeyboardFocus(false);
     muteButton.setClickingTogglesState(true);
     muteButton.setTooltip("Mute this audio/stem track.");
@@ -894,6 +907,16 @@ void AudioStemInspector::setAuditionActive(bool active)
     repaint();
 }
 
+void AudioStemInspector::setTransportLoopStemActive(bool active)
+{
+    if (transportLoopStemActive == active)
+        return;
+    transportLoopStemActive = active;
+    transportLoopStemButton.setToggleState(active, juce::dontSendNotification);
+    updateButtonStyles();
+    repaint();
+}
+
 void AudioStemInspector::setZeroCrossingSnapEnabled(bool enabled)
 {
     zeroCrossingSnapEnabled = enabled;
@@ -993,6 +1016,12 @@ void AudioStemInspector::clickAuditionButtonForTest()
 {
     if (auditionButton.isEnabled() && auditionButton.onClick)
         auditionButton.onClick();
+}
+
+void AudioStemInspector::clickTransportLoopStemForTest()
+{
+    if (transportLoopStemButton.isEnabled() && transportLoopStemButton.onClick)
+        transportLoopStemButton.onClick();
 }
 
 void AudioStemInspector::triggerChopToPadsForTest(const StemChopUiOptions& opts)
@@ -1513,6 +1542,16 @@ void AudioStemInspector::updateButtonStyles()
                              auditionActive ? juce::Colours::black : AppColours::mpcAccentStrong);
     auditionButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
 
+    transportLoopStemButton.setToggleState(transportLoopStemActive, juce::dontSendNotification);
+    transportLoopStemButton.setColour(juce::TextButton::buttonColourId,
+                                      transportLoopStemActive ? AppColours::mpcAmber.withAlpha(0.92f)
+                                                              : AppColours::mpcControlRaised);
+    transportLoopStemButton.setColour(juce::TextButton::buttonOnColourId,
+                                      AppColours::mpcAmber.withAlpha(0.92f));
+    transportLoopStemButton.setColour(juce::TextButton::textColourOffId,
+                                      transportLoopStemActive ? juce::Colours::black : AppColours::mpcAmber);
+    transportLoopStemButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
+
     styleTogglePill(muteButton, boundState.muted,
                     AppColours::error.withAlpha(0.32f), AppColours::error.brighter(0.3f));
     styleTogglePill(soloButton, boundState.soloed,
@@ -2005,7 +2044,7 @@ void AudioStemInspector::resized()
         }
         const int fullChopW = juce::jmax(72, juce::GlyphArrangement::getStringWidthInt(chopFont, "-> 16 Pads") + 14);
         const int shortChopW = juce::jmax(52, juce::GlyphArrangement::getStringWidthInt(chopFont, "16 Pads") + 12);
-        if (hdr.getWidth() >= fullChopW + 170)
+        if (hdr.getWidth() >= fullChopW + 330)
         {
             if (chopToPadsButton.getButtonText() != "-> 16 Pads")
                 chopToPadsButton.setButtonText("-> 16 Pads");
@@ -2013,7 +2052,7 @@ void AudioStemInspector::resized()
             chopToPadsButton.setBounds(hdr.removeFromRight(fullChopW));
             hdr.removeFromRight(4);
         }
-        else if (hdr.getWidth() >= shortChopW + 150)
+        else if (hdr.getWidth() >= shortChopW + 300)
         {
             if (chopToPadsButton.getButtonText() != "16 Pads")
                 chopToPadsButton.setButtonText("16 Pads");
@@ -2047,6 +2086,30 @@ void AudioStemInspector::resized()
     muteButton.setVisible(true);
     muteButton.setBounds(hdr.removeFromRight(22));
     hdr.removeFromRight(4);
+
+    // 1-click arrangement transport Loop Stem toggle (distinct from clip-internal LOOP drawer)
+    {
+        auto loopStemFont = getLookAndFeel().getTextButtonFont(transportLoopStemButton, hdr.getHeight());
+        if (transportLoopStemButton.getProperties().contains("fontSize"))
+        {
+            const float customSize = static_cast<float>(transportLoopStemButton.getProperties().getWithDefault("fontSize", 0.0));
+            if (customSize > 4.0f)
+                loopStemFont = loopStemFont.withHeight(customSize);
+        }
+        const int loopStemW = juce::jmax(68, juce::GlyphArrangement::getStringWidthInt(loopStemFont, "Loop Stem") + 14);
+        if (hdr.getWidth() >= loopStemW)
+        {
+            transportLoopStemButton.setVisible(true);
+            transportLoopStemButton.setBounds(hdr.removeFromRight(loopStemW));
+            if (hdr.getWidth() >= 4)
+                hdr.removeFromRight(4);
+        }
+        else
+        {
+            transportLoopStemButton.setVisible(false);
+            transportLoopStemButton.setBounds({});
+        }
+    }
 
     // Prominent standalone solo-loop Audition toggle (> Aud / [] Stop)
     {

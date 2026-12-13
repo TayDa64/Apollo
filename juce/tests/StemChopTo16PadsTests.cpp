@@ -29,6 +29,7 @@
 #include "Audio/AudioTrackEngine.h"
 #include "Audio/MpcPadSampler.h"
 #include "Audio/MpcSampleChopper.h"
+#include "Communication/PythonManager.h"
 #include "Project/ProjectState.h"
 #include "UI/AudioStemInspector.h"
 #include "UI/RecentFilesPanel.h"
@@ -999,6 +1000,196 @@ void testG18C04BrowserToSamplerTypedPrefillAndSync()
     EXPECT(std::abs(chop->getYouTubeDurationSeconds() - 30.0) < 0.15);
 }
 
+//==============================================================================
+// G21.2-A2: PythonManager UDP Port Detection & Non-Blocking Reuse (No Duplicate)
+//==============================================================================
+void testG212A2PythonManagerPortReuseAndFastStart()
+{
+    std::cout << "[TEST] G21.2-A2 PythonManager UDP Port Detection & Fast Reuse..." << std::endl;
+
+    int testPort = 19876;
+    while (testPort < 19950 && PythonManager::isPortAlreadyInUse(testPort))
+        ++testPort;
+    EXPECT(!PythonManager::isPortAlreadyInUse(testPort));
+
+    juce::DatagramSocket probeSock(false);
+    probeSock.setEnablePortReuse(false);
+    const bool bound = probeSock.bindToPort(testPort, "127.0.0.1");
+    EXPECT(bound);
+
+    EXPECT(PythonManager::isPortAlreadyInUse(testPort));
+
+    PythonManager pm;
+    const double t0 = juce::Time::getMillisecondCounterHiRes();
+    const bool started = pm.startServer({}, {}, testPort, false);
+    const double elapsedMs = juce::Time::getMillisecondCounterHiRes() - t0;
+
+    EXPECT(started);
+    EXPECT(elapsedMs < 200.0);
+    EXPECT(!pm.isRunning()); // Reused existing server without spawning a duplicate child process
+
+    probeSock.shutdown();
+    EXPECT(!PythonManager::isPortAlreadyInUse(testPort));
+}
+
+//==============================================================================
+// G21.2-B1: AudioStemInspector 1-Click Loop Stem Toggle & VisualizationPanel Sync
+//==============================================================================
+void testG212B1AudioStemInspectorLoopStemToggle(const juce::File& tempRoot)
+{
+    std::cout << "[TEST] G21.2-B1 AudioStemInspector Loop Stem Toggle & Transport Sync..." << std::endl;
+
+    // 1. Standalone AudioStemInspector layout, bounds, callback & bind preservation
+    {
+        auto srcBuf = makeSineBuffer(44100.0, 2.0, 330.0, 0.5f, 2);
+        UI::AudioStemInspector inspector;
+        UI::AudioStemInspector::BoundStemState st;
+        st.projectTrackIndex = 2;
+        st.audioTrackId = 7;
+        st.primaryClipId = 1;
+        st.trackName = "Orchestral Brass Stem";
+        st.clipFileName = "brass_stem.wav";
+        st.isNeuralStem = true;
+        inspector.bindToAudioTrack(st, srcBuf, 44100.0);
+
+        // CompactDock @ 900x124
+        inspector.setLayoutMode(UI::AudioStemInspector::LayoutMode::CompactDock);
+        inspector.setBounds(0, 0, 900, 124);
+        const auto compactBtn = inspector.getTransportLoopStemButtonBounds();
+        EXPECT(!compactBtn.isEmpty());
+        EXPECT(inspector.getLocalBounds().contains(compactBtn));
+        EXPECT(inspector.hasZeroOverlappingChildren());
+
+        // FullEditor @ 1200x480
+        inspector.setLayoutMode(UI::AudioStemInspector::LayoutMode::FullEditor);
+        inspector.setBounds(0, 0, 1200, 480);
+        const auto fullBtn = inspector.getTransportLoopStemButtonBounds();
+        EXPECT(!fullBtn.isEmpty());
+        EXPECT(inspector.getLocalBounds().contains(fullBtn));
+        EXPECT(inspector.hasZeroOverlappingChildren());
+
+        int cbCount = 0;
+        int lastTrackIdx = -1;
+        int lastClipId = -1;
+        bool lastWantLoop = false;
+        inspector.onTransportLoopStemToggled = [&](int trackIdx, int clipId, bool shouldLoop) {
+            ++cbCount;
+            lastTrackIdx = trackIdx;
+            lastClipId = clipId;
+            lastWantLoop = shouldLoop;
+        };
+
+        EXPECT(!inspector.isTransportLoopStemActive());
+        inspector.clickTransportLoopStemForTest();
+        EXPECT(inspector.isTransportLoopStemActive());
+        EXPECT(cbCount == 1);
+        EXPECT(lastTrackIdx == 2);
+        EXPECT(lastClipId == 1);
+        EXPECT(lastWantLoop);
+
+        // bindToAudioTrack must preserve isTransportLoopStemActive() == true
+        inspector.bindToAudioTrack(st, srcBuf, 44100.0);
+        EXPECT(inspector.isTransportLoopStemActive());
+
+        // Second click toggles OFF
+        inspector.clickTransportLoopStemForTest();
+        EXPECT(!inspector.isTransportLoopStemActive());
+        EXPECT(cbCount == 2);
+        EXPECT(lastTrackIdx == 2);
+        EXPECT(lastClipId == 1);
+        EXPECT(!lastWantLoop);
+
+        // bindToAudioTrack preserves OFF too
+        inspector.bindToAudioTrack(st, srcBuf, 44100.0);
+        EXPECT(!inspector.isTransportLoopStemActive());
+    }
+
+    // 2. End-to-end VisualizationPanel + AudioEngine Loop Stem toggle & track-switch sync
+    {
+        const auto wavA = tempRoot.getChildFile("g212b1_stem_a.wav");
+        const auto wavB = tempRoot.getChildFile("g212b1_stem_b.wav");
+        auto bufA = makeSineBuffer(44100.0, 4.0, 261.63, 0.5f, 2);
+        auto bufB = makeSineBuffer(44100.0, 2.0, 392.00, 0.5f, 2);
+        EXPECT(writeWavFile(wavA, *bufA, 44100.0));
+        EXPECT(writeWavFile(wavB, *bufB, 44100.0));
+
+        AppState appState;
+        appState.setBPM(120);
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+        ps.addMidiTrack("Drums", "default_sine", false);
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 44100.0);
+
+        const auto stemA = addStemTrackAndClip(appState, engine, "Brass Stem A", wavA, 4.0);
+        const auto stemB = addStemTrackAndClip(appState, engine, "Strings Stem B", wavB, 2.0);
+        // Move stemA to beat 4.0 (2.0 s @ 120 BPM) so [startSec, endSec] = [2.0, 6.0]
+        {
+            auto clipsA = engine.getAudioTrackEngine().getTrackClips(stemA.audioTrackId);
+            EXPECT(!clipsA.empty());
+            if (!clipsA.empty())
+            {
+                clipsA[0].startBeats = 4.0;
+                engine.getAudioTrackEngine().updateClip(stemA.audioTrackId, clipsA[0]);
+            }
+            auto nodeA = ps.findAudioClipNode(stemA.clipId);
+            if (nodeA.isValid())
+                nodeA.setProperty(Project::IDs::startBeats, 4.0, nullptr);
+        }
+
+        VisualizationPanel viz(appState, engine);
+        viz.setBounds(0, 0, 1280, 720);
+        viz.showTab(0);
+
+        int hostSyncCount = 0;
+        double hostLoopStart = -1.0;
+        double hostLoopEnd = -1.0;
+        bool hostLoopEnabled = false;
+        viz.onStemTransportLoopRegionChanged = [&](double s, double e, bool en) {
+            ++hostSyncCount;
+            hostLoopStart = s;
+            hostLoopEnd = e;
+            hostLoopEnabled = en;
+        };
+
+        viz.selectTrackForTest(stemA.projectTrackIdx);
+        auto* inspector = viz.getAudioStemInspector();
+        EXPECT(inspector != nullptr);
+        if (inspector == nullptr)
+            return;
+
+        EXPECT(!inspector->isTransportLoopStemActive());
+        inspector->clickTransportLoopStemForTest();
+        EXPECT(inspector->isTransportLoopStemActive());
+        EXPECT(engine.isLooping());
+        EXPECT(engine.hasLoopRegion());
+        EXPECT(std::abs(engine.getLoopRegionStart() - 2.0) <= 0.05);
+        EXPECT(std::abs(engine.getLoopRegionEnd() - 6.0) <= 0.05);
+        EXPECT(hostSyncCount == 1);
+        EXPECT(hostLoopEnabled);
+        EXPECT(std::abs(hostLoopStart - 2.0) <= 0.05);
+        EXPECT(std::abs(hostLoopEnd - 6.0) <= 0.05);
+
+        // Switching to stemB (range [0.0, 2.0]) must truthfully sync Loop Stem pill OFF
+        viz.selectTrackForTest(stemB.projectTrackIdx);
+        EXPECT(!inspector->isTransportLoopStemActive());
+
+        // Switching back to stemA ([2.0, 6.0]) must truthfully sync Loop Stem pill ON
+        viz.selectTrackForTest(stemA.projectTrackIdx);
+        EXPECT(inspector->isTransportLoopStemActive());
+
+        // Clicking Loop Stem OFF clears AudioEngine loop region and disables looping
+        inspector->clickTransportLoopStemForTest();
+        EXPECT(!inspector->isTransportLoopStemActive());
+        EXPECT(!engine.isLooping());
+        EXPECT(!engine.hasLoopRegion());
+        EXPECT(hostSyncCount == 2);
+        EXPECT(!hostLoopEnabled);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1020,13 +1211,15 @@ int main()
     testG17Chop09AudioStemInspectorOverlayAndLayout(tempRoot);
     testG17Chop10OpenInChopEditorHandoff(tempRoot);
     testG18C04BrowserToSamplerTypedPrefillAndSync();
+    testG212A2PythonManagerPortReuseAndFastStart();
+    testG212B1AudioStemInspectorLoopStemToggle(tempRoot);
 
     pumpJuceMessageQueue(20);
     tempRoot.deleteRecursively();
 
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All ApolloStemChop16PadsTests passed! (11/11 gates, "
+        std::cout << "[PASS] All ApolloStemChop16PadsTests passed! (13/13 gates, "
                   << gChecks << " checks)" << std::endl;
         return 0;
     }

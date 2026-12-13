@@ -168,6 +168,9 @@ public:
     bool isStemAuditionActive() const noexcept { return stemAuditionSnapshot.active; }
     void stopStemAuditionIfActive();
     void stopSynthAuditionIfActive();
+    /** Slice 21.2: Notify host (MainComponent) when 1-click Loop Stem changes the transport loop region. */
+    std::function<void(double startSeconds, double endSeconds, bool enabled)> onStemTransportLoopRegionChanged;
+    void syncAudioStemTransportLoopState();
     PianoRollComponent* getPianoRollComponent() { return pianoRoll.get(); }
     const PianoRollComponent* getPianoRollComponent() const { return pianoRoll.get(); }
     void selectTrackForTest(int trackIndex) { arrangementTrackSelected(trackIndex); }
@@ -549,6 +552,12 @@ private:
     StemAuditionSnapshot stemAuditionSnapshot;
     bool isRestoringStemAudition = false;
     void startStemAudition(int trackIndex, int clipOrdinal);
+    bool resolveStemClipTimelineRange(int trackIndex,
+                                      int clipOrdinal,
+                                      double& outStartSec,
+                                      double& outEndSec,
+                                      juce::String& outStemName) const;
+    void handleTransportLoopStemToggled(int trackIndex, int clipOrdinal, bool shouldLoopStemRange);
     juce::String resolveAudioClipIdForInspector(int trackIndex, int clipOrdinal) const;
     std::shared_ptr<const juce::AudioBuffer<float>> resolveDecodedAudioForClip(int audioTrackId,
                                                                                const juce::String& clipId,
