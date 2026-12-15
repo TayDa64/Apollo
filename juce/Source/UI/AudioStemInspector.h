@@ -157,6 +157,7 @@ public:
     std::function<void(bool wantPopOut)> onPopOutToggled;
     std::function<void(int trackIndex, int clipId, bool wantAudition)> onAuditionToggled;
     std::function<void(int trackIdx, int clipId, bool shouldLoopStemRange)> onTransportLoopStemToggled;
+    std::function<void(int trackIdx, int clipId)> onRefineStemRequested;
 
     std::function<void(int trackIdx, int clipId, const StemChopUiOptions& opts)> onChopToPadsRequested;
     std::function<void(int trackIdx, int clipId, const StemChopUiOptions& opts)> onOpenInChopEditorRequested;
@@ -181,10 +182,13 @@ public:
     juce::String getBadgeText() const;
     juce::Rectangle<int> getWaveformBounds() const noexcept { return waveformBounds; }
     juce::Rectangle<int> getTransportLoopStemButtonBounds() const noexcept { return transportLoopStemButton.getBounds(); }
+    juce::Rectangle<int> getRefineStemButtonBounds() const noexcept { return refineStemButton.getBounds(); }
+    bool isRefineStemButtonVisible() const noexcept { return refineStemButton.isVisible(); }
     void clickNormalizeForTest();
     void clickPopOutButtonForTest();
     void clickAuditionButtonForTest();
     void clickTransportLoopStemForTest();
+    void clickRefineStemForTest();
     bool isChopToPadsButtonEnabled() const noexcept { return chopToPadsButton.isEnabled(); }
     void triggerChopToPadsForTest(const StemChopUiOptions& opts);
     void clickChopPreviewSliceForTest(int sliceIndex);
@@ -196,6 +200,7 @@ public:
     //==========================================================================
 
     void paint(juce::Graphics& g) override;
+    void paintOverChildren(juce::Graphics& g) override;
     void resized() override;
     bool keyPressed(const juce::KeyPress& key) override;
     void mouseMove(const juce::MouseEvent& event) override;
@@ -303,6 +308,7 @@ private:
     // Header buttons
     juce::TextButton auditionButton { "> Aud" };
     juce::TextButton transportLoopStemButton { "Loop Stem" };
+    juce::TextButton refineStemButton { "Refine" };
     juce::TextButton muteButton { "M" };
     juce::TextButton soloButton { "S" };
     juce::TextButton phaseButton;

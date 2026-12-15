@@ -7319,6 +7319,159 @@ void testG213A3_RegenerationRevertRestoresPreviousMidiAndWav()
 
     std::cout << "[PASS] G21.3-A3 Regeneration Revert Restores Previous MIDI & WAV passed!" << std::endl;
 }
+
+//==============================================================================
+// [TEST 38] G22-A3: In-Place Audio Stem Clip Replacement Preserves Track State
+//==============================================================================
+void testG22A3_AudioStemClipInPlaceReplacementPreservesTrackState()
+{
+    std::cout << "Running testG22A3_AudioStemClipInPlaceReplacementPreservesTrackState..." << std::endl;
+
+    ScopedTempDir tmp("g22a3_stem_inplace_replace");
+    const double sr = 44100.0;
+
+    // Initial stem v1: 2.0 s @ 220 Hz; Refined stem v2: 4.0 s @ 330 Hz
+    const auto wavV1 = tmp.dir.getChildFile("neural_brass_v1.wav");
+    const auto wavV2 = tmp.dir.getChildFile("neural_brass_v2.wav");
+    EXPECT(writeWavFile(wavV1, makeSineWav(2, static_cast<int>(sr * 2.0), 220.0, sr, 0.45f), sr, 24));
+    EXPECT(writeWavFile(wavV2, makeSineWav(2, static_cast<int>(sr * 4.0), 330.0, sr, 0.55f), sr, 24));
+
+    AppState appState;
+    auto& ps = appState.getProjectState();
+    ps.newProject();
+    ps.getMixerNode().removeAllChildren(nullptr);
+
+    // Track 0: MIDI track (muted, must remain untouched)
+    ps.addMidiTrack("Brass MIDI", "default_sine", false);
+    ps.setTrackMute(0, true);
+
+    // Track 1: Audio stem track with custom mixer settings
+    auto stemTrackNode = ps.addAudioTrack("Neural Brass", 0, true);
+    const int stemTrackIdx = (int)stemTrackNode.getProperty(Project::IDs::index, -1);
+    const int audioTrackId = (int)stemTrackNode.getProperty(Project::IDs::audioTrackId, -1);
+    EXPECT(stemTrackIdx == 1);
+    EXPECT(audioTrackId > 0);
+
+    stemTrackNode.setProperty(Project::IDs::volume, 0.63, nullptr);
+    stemTrackNode.setProperty(Project::IDs::pan, -0.35, nullptr);
+    stemTrackNode.setProperty(Project::IDs::mute, false, nullptr);
+    stemTrackNode.setProperty(Project::IDs::solo, true, nullptr);
+
+    auto clipNode = ps.addAudioClip(stemTrackIdx, {}, "Neural Brass",
+                                    wavV1.getFullPathName(), 0.0, 120.0, 0.0, 2.0);
+    const juce::String clipId = clipNode.getProperty(Project::IDs::clipId).toString();
+    EXPECT(clipId.isNotEmpty());
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+
+    auto hydrateFromProject = [&]() {
+        auto& ate = engine.getAudioTrackEngine();
+        auto mixerNode = ps.getMixerNode();
+        for (const auto& child : mixerNode)
+        {
+            if (!Project::ProjectState::isAudioTrack(child))
+                continue;
+            const int id = (int)child.getProperty(Project::IDs::audioTrackId, -1);
+            if (id <= 0)
+                continue;
+            mmg::AudioTrackConfig cfg;
+            cfg.trackId = id;
+            cfg.name = child.getProperty(Project::IDs::name).toString();
+            cfg.volume = (float)(double)child.getProperty(Project::IDs::volume, 0.8);
+            cfg.pan = (float)(double)child.getProperty(Project::IDs::pan, 0.0);
+            cfg.muted = (bool)child.getProperty(Project::IDs::mute, false);
+            cfg.soloed = (bool)child.getProperty(Project::IDs::solo, false);
+            ate.addOrUpdateTrack(cfg);
+
+            auto clipsNode = child.getChildWithName(Project::IDs::AUDIO_CLIPS);
+            if (clipsNode.isValid())
+            {
+                for (const auto& cn : clipsNode)
+                {
+                    if (!cn.hasType(Project::IDs::AUDIO_CLIP))
+                        continue;
+                    mmg::AudioClipData c;
+                    c.id = cn.getProperty(Project::IDs::clipId).toString();
+                    c.name = cn.getProperty(Project::IDs::name).toString();
+                    c.filePath = cn.getProperty(Project::IDs::path).toString();
+                    c.startBeats = (double)cn.getProperty(Project::IDs::startBeats, 0.0);
+                    c.recordedBpm = (double)cn.getProperty(Project::IDs::recordedBpm, 120.0);
+                    c.sourceOffsetSeconds = (double)cn.getProperty(Project::IDs::sourceOffsetSeconds, 0.0);
+                    c.durationSeconds = (double)cn.getProperty(Project::IDs::durationSeconds, 0.0);
+                    c.gainDb = (float)(double)cn.getProperty(Project::IDs::gainDb, 0.0);
+                    ate.addClip(id, c, &engine.getAudioFormatManager());
+                }
+            }
+        }
+    };
+
+    hydrateFromProject();
+
+    const int initialTrackCount = ps.getMixerNode().getNumChildren();
+    EXPECT(initialTrackCount == 2);
+    {
+        const auto clipsV1 = engine.getAudioTrackEngine().getTrackClips(audioTrackId);
+        EXPECT(clipsV1.size() == 1);
+        if (!clipsV1.empty())
+        {
+            EXPECT(clipsV1[0].filePath == wavV1.getFullPathName());
+            EXPECT(std::abs(clipsV1[0].durationSeconds - 2.0) < 0.02);
+        }
+        mmg::AudioTrackEngine::DecodedClipView viewV1;
+        EXPECT(engine.getAudioTrackEngine().getClipDecodedView(audioTrackId, clipId, viewV1));
+        EXPECT(viewV1.numSamples == static_cast<int>(sr * 2.0));
+    }
+
+    // In-place clip replacement on the existing AUDIO_CLIP node (Bar 3 => startBeats 8.0, 4.0s WAV v2)
+    {
+        auto targetTrack = ps.findTrackNode(stemTrackIdx);
+        EXPECT(targetTrack.isValid() && Project::ProjectState::isAudioTrack(targetTrack));
+        auto clipsNode = targetTrack.getChildWithName(Project::IDs::AUDIO_CLIPS);
+        EXPECT(clipsNode.isValid() && clipsNode.getNumChildren() == 1);
+        auto targetClip = clipsNode.getChild(0);
+        targetClip.setProperty(Project::IDs::path, wavV2.getFullPathName(), nullptr);
+        targetClip.setProperty(Project::IDs::durationSeconds, 4.0, nullptr);
+        targetClip.setProperty(Project::IDs::recordedBpm, 120.0, nullptr);
+        targetClip.setProperty(Project::IDs::startBeats, 8.0, nullptr);
+        targetClip.setProperty(Project::IDs::sourceOffsetSeconds, 0.0, nullptr);
+        targetClip.setProperty(Project::IDs::gainDb, 0.0, nullptr);
+    }
+
+    hydrateFromProject();
+
+    // Verify ZERO duplicate track, preserved mixer settings & MIDI track, updated WAV + duration
+    EXPECT(ps.getMixerNode().getNumChildren() == initialTrackCount);
+    auto trackAfter = ps.findTrackNode(stemTrackIdx);
+    EXPECT(trackAfter.isValid());
+    EXPECT(trackAfter.getProperty(Project::IDs::name).toString() == "Neural Brass");
+    EXPECT(std::abs((double)trackAfter.getProperty(Project::IDs::volume) - 0.63) < 0.001);
+    EXPECT(std::abs((double)trackAfter.getProperty(Project::IDs::pan) - (-0.35)) < 0.001);
+    EXPECT((bool)trackAfter.getProperty(Project::IDs::mute) == false);
+    EXPECT((bool)trackAfter.getProperty(Project::IDs::solo) == true);
+
+    // MIDI track untouched
+    auto midiTrackAfter = ps.findTrackNode(0);
+    EXPECT(midiTrackAfter.isValid());
+    EXPECT(!Project::ProjectState::isAudioTrack(midiTrackAfter));
+    EXPECT((bool)midiTrackAfter.getProperty(Project::IDs::mute) == true);
+
+    // AudioTrackEngine reflects updated clip path, duration, startBeats, and decoded buffer
+    const auto clipsV2 = engine.getAudioTrackEngine().getTrackClips(audioTrackId);
+    EXPECT(clipsV2.size() == 1);
+    if (!clipsV2.empty())
+    {
+        EXPECT(clipsV2[0].id == clipId);
+        EXPECT(clipsV2[0].filePath == wavV2.getFullPathName());
+        EXPECT(std::abs(clipsV2[0].durationSeconds - 4.0) < 0.02);
+        EXPECT(std::abs(clipsV2[0].startBeats - 8.0) < 0.01);
+    }
+    mmg::AudioTrackEngine::DecodedClipView viewV2;
+    EXPECT(engine.getAudioTrackEngine().getClipDecodedView(audioTrackId, clipId, viewV2));
+    EXPECT(viewV2.numSamples == static_cast<int>(sr * 4.0));
+
+    std::cout << "[PASS] G22-A3 In-Place Audio Stem Clip Replacement Preserves Track State passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -7401,9 +7554,12 @@ int main()
     // [TEST 37] Slice 21.3 Gate (G21.3-A3)
     testG213A3_RegenerationRevertRestoresPreviousMidiAndWav();
 
+    // [TEST 38] Slice 22 Gate (G22-A3)
+    testG22A3_AudioStemClipInPlaceReplacementPreservesTrackState();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 37 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 + Slice 21.3 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 38 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 + Slice 21.3 + Slice 22 Gates) passed!" << std::endl;
         return 0;
     }
 

@@ -9331,6 +9331,126 @@ void testG213A1ChatLayoutSanitizerAndRevertButton()
 
     std::cout << "[PASS] Slice 21.3 G21.3-A1 passed!" << std::endl;
 }
+
+//==============================================================================
+// G22-A2: Agentic Stem Refine Proposal Extraction, [Memory:] Prose Strip & Card Actions
+//==============================================================================
+void testG22A2AgenticStemRefineProposalAndMemoryStrip()
+{
+    std::cout << "[TEST] Slice 22 G22-A2 Agentic Stem Refine Proposal, [Memory:] Strip & Card Callbacks..." << std::endl;
+
+    // 1. stripMemoryDiagnosticsForTest removes [Memory: ...] blocks while keeping clean prose
+    const juce::String rawProse =
+        "Let us warm up the French horn voicing for the bridge.\n"
+        "[Memory: Often works around 80-89 BPM (93%) | Frequently produces g funk (79%)]\n"
+        "Use concert hall ambience and soft legato phrasing.";
+    const juce::String stripped = PromptPanel::stripMemoryDiagnosticsForTest(rawProse);
+    EXPECT(stripped.contains("French horn voicing"));
+    EXPECT(stripped.contains("concert hall ambience"));
+    EXPECT(!stripped.containsIgnoreCase("[Memory:"));
+    EXPECT(!stripped.containsIgnoreCase("g funk"));
+
+    // 2. extractStemProposalForTest parses STEM_PROMPT: and STEM_MODE: cleanly
+    const juce::String refineReply =
+        "Here is an upgraded brass arrangement for Bars 9-20.\n"
+        "[Memory: Frequently produces g funk (88%)]\n"
+        "STEM_PROMPT: warm acoustic orchestral French horns and trombones playing legato fifths in D minor with concert hall air\n"
+        "STEM_MODE: prompt_only\n";
+    juce::String parsedPrompt;
+    juce::String parsedMode;
+    EXPECT(PromptPanel::extractStemProposalForTest(refineReply, parsedPrompt, parsedMode));
+    EXPECT(parsedPrompt.contains("French horns"));
+    EXPECT(!parsedPrompt.containsIgnoreCase("[Memory:"));
+    EXPECT(parsedMode == "prompt_only");
+
+    // Also verify drums_bass_only mode extraction
+    juce::String parsedPrompt2;
+    juce::String parsedMode2;
+    EXPECT(PromptPanel::extractStemProposalForTest(
+        "Tighter funk horn stabs.\nSTEM_PROMPT: punchy soulful brass section stabs\nSTEM_MODE: drums_bass_only",
+        parsedPrompt2,
+        parsedMode2));
+    EXPECT(parsedPrompt2 == "punchy soulful brass section stabs");
+    EXPECT(parsedMode2 == "drums_bass_only");
+
+    // 3. simulateStemRefineReplyForTest renders Replace Stem / New Stem Track / Edit Prompt,
+    //    strips [Memory: ...] from visible card body, and dispatches both stem callbacks cleanly
+    {
+        AppState appState;
+        appState.setBPM(84);
+        PromptPanel panel(appState);
+        panel.setSize(380, 720);
+
+        int replaceCount = 0;
+        PromptPanel::StemRefineContext capturedReplaceCtx;
+        juce::String capturedReplacePrompt;
+        juce::String capturedReplaceMode;
+        panel.onReplaceStemFromAgent = [&](const PromptPanel::StemRefineContext& ctx,
+                                           const juce::String& stemPrompt,
+                                           const juce::String& conditioningMode) {
+            ++replaceCount;
+            capturedReplaceCtx = ctx;
+            capturedReplacePrompt = stemPrompt;
+            capturedReplaceMode = conditioningMode;
+        };
+
+        int newStemCount = 0;
+        PromptPanel::StemRefineContext capturedNewCtx;
+        juce::String capturedNewPrompt;
+        juce::String capturedNewMode;
+        panel.onNewStemFromAgent = [&](const PromptPanel::StemRefineContext& ctx,
+                                       const juce::String& stemPrompt,
+                                       const juce::String& conditioningMode) {
+            ++newStemCount;
+            capturedNewCtx = ctx;
+            capturedNewPrompt = stemPrompt;
+            capturedNewMode = conditioningMode;
+        };
+
+        PromptPanel::StemRefineContext ctx;
+        ctx.projectTrackIndex = 4;
+        ctx.audioTrackId = 11;
+        ctx.clipOrdinal = 0;
+        ctx.trackName = "Neural Brass";
+        ctx.role = "brass";
+        ctx.startBar = 9;
+        ctx.durationBars = 12;
+        ctx.conditioningMode = "prompt_only";
+        ctx.songGenre = "cinematic";
+        ctx.songBpm = 84;
+        ctx.songKey = "D";
+        ctx.songMode = "minor";
+
+        panel.simulateStemRefineReplyForTest(ctx, refineReply);
+        pumpJuceMessageQueue(20);
+
+        EXPECT(panel.getLastCardPrimaryButtonLabel() == "Replace Stem");
+        EXPECT(panel.getLastCardSecondaryButtonLabel() == "New Stem Track");
+        EXPECT(panel.getLastCardTertiaryButtonLabel() == "Edit Prompt");
+
+        const juce::String cardBody = panel.getLastCardBodyTextForTest();
+        EXPECT(cardBody.contains("upgraded brass arrangement"));
+        EXPECT(!cardBody.containsIgnoreCase("[Memory:"));
+        EXPECT(!cardBody.containsIgnoreCase("g funk"));
+
+        panel.triggerLastCardPrimaryAction();
+        EXPECT(replaceCount == 1);
+        EXPECT(capturedReplaceCtx.projectTrackIndex == 4);
+        EXPECT(capturedReplaceCtx.clipOrdinal == 0);
+        EXPECT(capturedReplaceCtx.role == "brass");
+        EXPECT(capturedReplacePrompt.contains("French horns"));
+        EXPECT(capturedReplaceMode == "prompt_only");
+
+        panel.triggerLastCardSecondaryAction();
+        EXPECT(newStemCount == 1);
+        EXPECT(capturedNewCtx.projectTrackIndex == 4);
+        EXPECT(capturedNewCtx.role == "brass");
+        EXPECT(capturedNewPrompt.contains("French horns"));
+        EXPECT(capturedNewMode == "prompt_only");
+    }
+
+    std::cout << "[PASS] Slice 22 G22-A2 passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -9426,6 +9546,8 @@ int main()
     testSlice21cOrchestralStemPromptAndSmartDefaultGate();
     resetStore();
     testG213A1ChatLayoutSanitizerAndRevertButton();
+    resetStore();
+    testG22A2AgenticStemRefineProposalAndMemoryStrip();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

@@ -240,7 +240,40 @@ public:
     /** Slice 7 (#10): Sanitize multi-line status/error detail to a crisp single line */
     static juce::String sanitizeSingleLineStatus(const juce::String& raw, int maxChars = 64);
 
-    /** Strip any [Memory: ...] metadata block from suggested prompts */
+    /** Slice 22: Agentic Refine Stem context, callbacks, proposal extraction & headless test helpers */
+    struct StemRefineContext
+    {
+        int projectTrackIndex = -1;
+        int audioTrackId = -1;
+        int clipOrdinal = -1;
+        juce::String trackName;
+        juce::String role;
+        int startBar = 1;
+        int durationBars = 16;
+        float approxLufs = -120.0f;
+        float peakDbfs = -120.0f;
+        juce::String conditioningMode;
+        juce::String songGenre;
+        int songBpm = 0;
+        juce::String songKey;
+        juce::String songMode;
+        juce::String songPrompt;
+        juce::String songSectionsSummary;
+        juce::String activeTracksSummary;
+        juce::String userDirection;
+    };
+
+    std::function<void(const StemRefineContext& ctx, const juce::String& stemPrompt, const juce::String& conditioningMode)> onReplaceStemFromAgent;
+    std::function<void(const StemRefineContext& ctx, const juce::String& stemPrompt, const juce::String& conditioningMode)> onNewStemFromAgent;
+
+    void triggerAgenticStemRefine(const StemRefineContext& ctx);
+    static bool extractStemProposal(const juce::String& reply, juce::String& outStemPrompt, juce::String& outMode);
+
+    /** Strip any [Memory: ...] metadata block from visible prose or suggested prompts */
+    static juce::String stripMemoryDiagnostics(const juce::String& raw);
+    static juce::String stripMemoryDiagnosticsForTest(const juce::String& raw);
+    static bool extractStemProposalForTest(const juce::String& reply, juce::String& outStemPrompt, juce::String& outMode);
+    void simulateStemRefineReplyForTest(const StemRefineContext& ctx, const juce::String& reply);
     static juce::String sanitizeSuggestedPrompt(const juce::String& raw);
     static juce::String sanitizeSuggestedPromptForTest(const juce::String& raw);
 
@@ -344,12 +377,16 @@ public:
     bool isAgentStreamActive() const { return isAgentStreaming; }
     juce::String getLastCardHeaderText() const;
     juce::String getLastCardBodyText() const;
+    juce::String getLastCardBodyTextForTest() const;
     int getLastCardToolCount() const;
     bool isLastCardToolsExpanded() const;
     void toggleLastCardToolsExpanded();
     juce::String getLastCardPrimaryActionLabel() const;
     juce::String getLastCardSecondaryActionLabel() const;
     juce::String getLastCardTertiaryActionLabel() const;
+    juce::String getLastCardPrimaryButtonLabel() const;
+    juce::String getLastCardSecondaryButtonLabel() const;
+    juce::String getLastCardTertiaryButtonLabel() const;
     void triggerLastCardPrimaryAction();
     void triggerLastCardSecondaryAction();
     void triggerLastCardTertiaryAction();
@@ -496,6 +533,11 @@ private:
     juce::StringArray cancelledStreamRequestIds;
     bool isAgentStreaming = false;
     SessionContextSnapshot sessionContext;
+
+    // Slice 22: Agentic Refine Stem request tracking
+    std::unordered_map<std::string, StemRefineContext> pendingStemRefineContexts;
+    StemRefineContext activeStemRefineCtx;
+    bool hasActiveStemRefineCtx = false;
 
     // Durable local thread store (~/.apollo/agent_threads.json)
     juce::File threadStoreFile;

@@ -1246,6 +1246,135 @@ void testG213A2LoopStemArrangementViewSync(const juce::File& tempRoot)
     EXPECT(arrange->getLoopRangeReadoutText() == "Bars 1-16");
 }
 
+//==============================================================================
+// G22-A1: AudioStemInspector Refine Button Bounds, Zero Overlap & Forwarding
+//==============================================================================
+void testG22A1AudioStemInspectorRefineButtonAndForwarding(const juce::File& tempRoot)
+{
+    std::cout << "[TEST] G22-A1 AudioStemInspector Refine Button Bounds & VisualizationPanel Forwarding..." << std::endl;
+
+    // 1. Standalone AudioStemInspector bounds, visibility, zero overlap & callback
+    {
+        auto srcBuf = makeSineBuffer(44100.0, 2.0, 293.66, 0.5f, 2);
+        UI::AudioStemInspector inspector;
+        UI::AudioStemInspector::BoundStemState st;
+        st.projectTrackIndex = 3;
+        st.audioTrackId = 9;
+        st.primaryClipId = 2;
+        st.trackName = "Neural Brass";
+        st.clipFileName = "neural_brass.wav";
+        st.isNeuralStem = true;
+        inspector.bindToAudioTrack(st, srcBuf, 44100.0);
+
+        auto findAudButtonBounds = [&inspector]() -> juce::Rectangle<int>
+        {
+            for (int i = 0; i < inspector.getNumChildComponents(); ++i)
+            {
+                if (auto* btn = dynamic_cast<juce::Button*>(inspector.getChildComponent(i)))
+                {
+                    if (btn->isVisible() && btn->getButtonText().containsIgnoreCase("Aud"))
+                        return btn->getBounds();
+                }
+            }
+            return {};
+        };
+
+        // CompactDock @ 900x124
+        inspector.setLayoutMode(UI::AudioStemInspector::LayoutMode::CompactDock);
+        inspector.setBounds(0, 0, 900, 124);
+        EXPECT(inspector.isRefineStemButtonVisible());
+        const auto compactRefine = inspector.getRefineStemButtonBounds();
+        const auto compactLoop = inspector.getTransportLoopStemButtonBounds();
+        const auto compactAud = findAudButtonBounds();
+        EXPECT(!compactRefine.isEmpty());
+        EXPECT(!compactLoop.isEmpty());
+        EXPECT(!compactAud.isEmpty());
+        EXPECT(inspector.getLocalBounds().contains(compactRefine));
+        EXPECT(!compactRefine.intersects(compactLoop));
+        EXPECT(!compactRefine.intersects(compactAud));
+        EXPECT(compactRefine.getX() >= compactLoop.getRight());
+        EXPECT(inspector.hasZeroOverlappingChildren());
+
+        // FullEditor @ 1200x480
+        inspector.setLayoutMode(UI::AudioStemInspector::LayoutMode::FullEditor);
+        inspector.setBounds(0, 0, 1200, 480);
+        EXPECT(inspector.isRefineStemButtonVisible());
+        const auto fullRefine = inspector.getRefineStemButtonBounds();
+        const auto fullLoop = inspector.getTransportLoopStemButtonBounds();
+        const auto fullAud = findAudButtonBounds();
+        EXPECT(!fullRefine.isEmpty());
+        EXPECT(!fullLoop.isEmpty());
+        EXPECT(!fullAud.isEmpty());
+        EXPECT(inspector.getLocalBounds().contains(fullRefine));
+        EXPECT(!fullRefine.intersects(fullLoop));
+        EXPECT(!fullRefine.intersects(fullAud));
+        EXPECT(fullRefine.getX() >= fullLoop.getRight());
+        EXPECT(inspector.hasZeroOverlappingChildren());
+
+        int refineCount = 0;
+        int gotTrackIdx = -1;
+        int gotClipId = -1;
+        inspector.onRefineStemRequested = [&](int trackIdx, int clipId) {
+            ++refineCount;
+            gotTrackIdx = trackIdx;
+            gotClipId = clipId;
+        };
+
+        inspector.clickRefineStemForTest();
+        EXPECT(refineCount == 1);
+        EXPECT(gotTrackIdx == 3);
+        EXPECT(gotClipId == 2);
+    }
+
+    // 2. VisualizationPanel forwarding of AudioStemInspector::onRefineStemRequested
+    {
+        const auto stemWav = tempRoot.getChildFile("g22_a1_refine_stem.wav");
+        auto stemBuf = makeSineBuffer(44100.0, 4.0, 220.0, 0.5f, 2);
+        EXPECT(writeWavFile(stemWav, *stemBuf, 44100.0));
+
+        AppState appState;
+        appState.setBPM(120);
+        appState.getProjectState().newProject();
+        appState.getProjectState().getMixerNode().removeAllChildren(nullptr);
+        appState.getProjectState().addMidiTrack("Strings", "default_sine", false);
+
+        mmg::AudioEngine engine;
+        engine.setNativeBpm(120.0);
+        engine.prepareToPlay(512, 44100.0);
+
+        const auto stem = addStemTrackAndClip(appState, engine, "Neural Brass", stemWav, 4.0);
+
+        VisualizationPanel viz(appState, engine);
+        viz.setBounds(0, 0, 1280, 720);
+        viz.setBPM(120);
+        viz.showTab(0);
+        viz.selectTrackForTest(stem.projectTrackIdx);
+
+        int fwdCount = 0;
+        int fwdTrackIdx = -1;
+        int fwdAudioTrackId = -1;
+        int fwdClipOrdinal = -1;
+        viz.onRefineStemRequested = [&](int trackIdx, int audioTrackId, int clipOrdinal) {
+            ++fwdCount;
+            fwdTrackIdx = trackIdx;
+            fwdAudioTrackId = audioTrackId;
+            fwdClipOrdinal = clipOrdinal;
+        };
+
+        auto* inspector = viz.getAudioStemInspector();
+        EXPECT(inspector != nullptr);
+        if (inspector != nullptr)
+        {
+            EXPECT(inspector->isRefineStemButtonVisible());
+            inspector->clickRefineStemForTest();
+        }
+        EXPECT(fwdCount == 1);
+        EXPECT(fwdTrackIdx == stem.projectTrackIdx);
+        EXPECT(fwdAudioTrackId == stem.audioTrackId);
+        EXPECT(fwdClipOrdinal == 0);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1270,13 +1399,14 @@ int main()
     testG212A2PythonManagerPortReuseAndFastStart();
     testG212B1AudioStemInspectorLoopStemToggle(tempRoot);
     testG213A2LoopStemArrangementViewSync(tempRoot);
+    testG22A1AudioStemInspectorRefineButtonAndForwarding(tempRoot);
 
     pumpJuceMessageQueue(20);
     tempRoot.deleteRecursively();
 
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All ApolloStemChop16PadsTests passed! (14/14 gates, "
+        std::cout << "[PASS] All ApolloStemChop16PadsTests passed! (15/15 gates, "
                   << gChecks << " checks)" << std::endl;
         return 0;
     }

@@ -14,7 +14,9 @@
     "stop": "node scripts/stop.js",
     "test": "python -m pytest test_suite.py -v",
     "test:quick": "python -m pytest test_suite.py -v -x",
-    "clean": "node scripts/cmake.js --build juce/build --target clean"
+    "clean": "node scripts/cmake.js --build juce/build --target clean",
+    "icon:generate": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/generate-apollo-icon.ps1",
+    "desktop:shortcut": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/create-desktop-shortcut.ps1"
   },
   "keywords": [
     "music",

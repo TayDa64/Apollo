@@ -64,6 +64,279 @@ juce::String prettifyGenreSlug(const juce::String& raw)
     }
     return words.joinIntoString(" ");
 }
+
+juce::String normalizeStemConditioningMode(const juce::String& raw)
+{
+    auto clean = raw.trim();
+    for (int pass = 0; pass < 4; ++pass)
+    {
+        const auto prev = clean;
+        clean = clean.trim();
+        if (clean.startsWith("**") && clean.endsWith("**") && clean.length() >= 4)
+            clean = clean.substring(2, clean.length() - 2);
+        else if (clean.startsWith("__") && clean.endsWith("__") && clean.length() >= 4)
+            clean = clean.substring(2, clean.length() - 2);
+        else if (clean.length() >= 2
+                 && ((clean.startsWithChar('`') && clean.endsWithChar('`'))
+                     || (clean.startsWithChar('"') && clean.endsWithChar('"'))
+                     || (clean.startsWithChar('\'') && clean.endsWithChar('\''))
+                     || (clean.startsWithChar('*') && clean.endsWithChar('*'))
+                     || (clean.startsWithChar('<') && clean.endsWithChar('>'))))
+            clean = clean.substring(1, clean.length() - 1);
+        clean = clean.trim();
+        while (clean.endsWithChar('.') || clean.endsWithChar(',') || clean.endsWithChar(';'))
+            clean = clean.dropLastCharacters(1).trim();
+        if (clean == prev)
+            break;
+    }
+
+    auto slug = clean.toLowerCase()
+                    .replaceCharacter('-', '_')
+                    .replaceCharacter(' ', '_')
+                    .replace("+", "_");
+    while (slug.contains("__"))
+        slug = slug.replace("__", "_");
+
+    if (slug == "prompt_only" || slug == "prompt")
+        return "prompt_only";
+    if (slug == "drums_bass_only" || slug == "drums_bass" || slug == "drums_and_bass")
+        return "drums_bass_only";
+    if (slug == "rhythm_bed" || slug == "rhythm")
+        return "rhythm_bed";
+    if (slug == "full_mix" || slug == "full")
+        return "full_mix";
+    return {};
+}
+
+juce::String stripMarkdownPromptWrappers(const juce::String& raw)
+{
+    auto clean = PromptPanel::stripMemoryDiagnostics(raw).trim();
+    for (int pass = 0; pass < 6; ++pass)
+    {
+        const auto prev = clean;
+        clean = clean.trim();
+        if (clean.startsWith("**") && clean.endsWith("**") && clean.length() >= 4)
+            clean = clean.substring(2, clean.length() - 2);
+        else if (clean.startsWith("__") && clean.endsWith("__") && clean.length() >= 4)
+            clean = clean.substring(2, clean.length() - 2);
+        else if (clean.length() >= 2
+                 && ((clean.startsWithChar('`') && clean.endsWithChar('`'))
+                     || (clean.startsWithChar('"') && clean.endsWithChar('"'))
+                     || (clean.startsWithChar('\'') && clean.endsWithChar('\''))
+                     || (clean.startsWithChar('*') && clean.endsWithChar('*'))))
+            clean = clean.substring(1, clean.length() - 1);
+        clean = clean.trim();
+        if (clean == prev)
+            break;
+    }
+    return PromptPanel::sanitizeSuggestedPrompt(clean);
+}
+
+bool matchDirectiveLine(const juce::String& rawLine,
+                        const juce::String& tagName,
+                        juce::String& outValue)
+{
+    auto line = rawLine.trim();
+    while (line.startsWith("- ") || line.startsWith("* ") || line.startsWith("+ ") || line.startsWith("> "))
+        line = line.substring(2).trimStart();
+    if (line.startsWithChar('>'))
+        line = line.substring(1).trimStart();
+
+    const int colonIdx = line.indexOfChar(':');
+    if (colonIdx < 0)
+        return false;
+
+    const juce::String rawLhs = line.substring(0, colonIdx).trim();
+    const juce::String lhs = rawLhs.removeCharacters("*_`").trim().toLowerCase().replaceCharacter(' ', '_');
+    if (lhs != tagName.toLowerCase())
+        return false;
+
+    juce::String rhs = line.substring(colonIdx + 1).trim();
+    if (rawLhs.startsWith("**") && !rawLhs.endsWith("**") && rhs.startsWith("**"))
+        rhs = rhs.substring(2).trimStart();
+    else if (rawLhs.startsWith("__") && !rawLhs.endsWith("__") && rhs.startsWith("__"))
+        rhs = rhs.substring(2).trimStart();
+    else if (rawLhs.startsWithChar('`') && !rawLhs.endsWithChar('`') && rhs.startsWithChar('`'))
+        rhs = rhs.substring(1).trimStart();
+    else if (rawLhs.startsWithChar('*') && !rawLhs.endsWithChar('*') && rhs.startsWithChar('*'))
+        rhs = rhs.substring(1).trimStart();
+
+    outValue = rhs.trim();
+    return true;
+}
+
+struct ParsedStemProposal
+{
+    bool found = false;
+    bool hasExplicitStemPromptTag = false;
+    bool hasExplicitMode = false;
+    juce::String stemPrompt;
+    juce::String conditioningMode;
+    juce::String cleanedProseBody;
+};
+
+ParsedStemProposal parseStemProposalDetails(const juce::String& reply, bool allowGenericPromptFallback)
+{
+    ParsedStemProposal result;
+    if (reply.trim().isEmpty())
+        return result;
+
+    const juce::String normalized = reply.replace("\r\n", "\n").replaceCharacter('\r', '\n');
+    juce::StringArray lines;
+    lines.addLines(normalized);
+
+    std::vector<bool> isDirectiveLine((size_t)lines.size(), false);
+    juce::String explicitStemPrompt;
+    juce::String genericPrompt;
+    juce::String explicitMode;
+
+    auto isAnyDirective = [](const juce::String& l) -> bool {
+        juce::String dummy;
+        return matchDirectiveLine(l, "stem_prompt", dummy)
+            || matchDirectiveLine(l, "stem_mode", dummy)
+            || matchDirectiveLine(l, "prompt", dummy);
+    };
+
+    for (int i = 0; i < lines.size(); ++i)
+    {
+        juce::String val;
+        if (matchDirectiveLine(lines[i], "stem_prompt", val))
+        {
+            isDirectiveLine[(size_t)i] = true;
+            if (val.isEmpty())
+            {
+                for (int j = i + 1; j < lines.size(); ++j)
+                {
+                    if (lines[j].trim().isEmpty())
+                        continue;
+                    if (!isAnyDirective(lines[j]))
+                    {
+                        val = lines[j].trim();
+                        isDirectiveLine[(size_t)j] = true;
+                    }
+                    break;
+                }
+            }
+            const auto cleaned = stripMarkdownPromptWrappers(val);
+            if (cleaned.isNotEmpty())
+                explicitStemPrompt = cleaned;
+        }
+        else if (matchDirectiveLine(lines[i], "stem_mode", val))
+        {
+            isDirectiveLine[(size_t)i] = true;
+            if (val.isEmpty())
+            {
+                for (int j = i + 1; j < lines.size(); ++j)
+                {
+                    if (lines[j].trim().isEmpty())
+                        continue;
+                    if (!isAnyDirective(lines[j]))
+                    {
+                        const auto nextMode = normalizeStemConditioningMode(lines[j]);
+                        if (nextMode.isNotEmpty())
+                        {
+                            val = lines[j].trim();
+                            isDirectiveLine[(size_t)j] = true;
+                        }
+                    }
+                    break;
+                }
+            }
+            const auto normMode = normalizeStemConditioningMode(val);
+            if (normMode.isNotEmpty())
+                explicitMode = normMode;
+        }
+        else if (allowGenericPromptFallback && matchDirectiveLine(lines[i], "prompt", val))
+        {
+            isDirectiveLine[(size_t)i] = true;
+            if (val.isEmpty())
+            {
+                for (int j = i + 1; j < lines.size(); ++j)
+                {
+                    if (lines[j].trim().isEmpty())
+                        continue;
+                    if (!isAnyDirective(lines[j]))
+                    {
+                        val = lines[j].trim();
+                        isDirectiveLine[(size_t)j] = true;
+                    }
+                    break;
+                }
+            }
+            const auto cleaned = stripMarkdownPromptWrappers(val);
+            if (cleaned.isNotEmpty())
+                genericPrompt = cleaned;
+        }
+    }
+
+    // Inline fallback in case the model placed STEM_PROMPT: mid-line without a preceding newline
+    if (explicitStemPrompt.isEmpty())
+    {
+        const juce::String lower = normalized.toLowerCase();
+        const int spIdx = lower.indexOf("stem_prompt:");
+        if (spIdx >= 0)
+        {
+            const int valueStart = spIdx + 12;
+            const int nlIdx = normalized.indexOfChar(valueStart, '\n');
+            const int smIdx = lower.indexOf(valueStart, "stem_mode:");
+            int valueEnd = normalized.length();
+            if (nlIdx >= 0)
+                valueEnd = juce::jmin(valueEnd, nlIdx);
+            if (smIdx >= 0)
+                valueEnd = juce::jmin(valueEnd, smIdx);
+            const auto cleaned = stripMarkdownPromptWrappers(normalized.substring(valueStart, valueEnd));
+            if (cleaned.isNotEmpty())
+                explicitStemPrompt = cleaned;
+        }
+    }
+
+    if (explicitMode.isEmpty())
+    {
+        const juce::String lower = normalized.toLowerCase();
+        const int smIdx = lower.indexOf("stem_mode:");
+        if (smIdx >= 0)
+        {
+            const int valueStart = smIdx + 10;
+            const int nlIdx = normalized.indexOfChar(valueStart, '\n');
+            const int valueEnd = (nlIdx >= 0) ? nlIdx : normalized.length();
+            const auto normMode = normalizeStemConditioningMode(normalized.substring(valueStart, valueEnd));
+            if (normMode.isNotEmpty())
+                explicitMode = normMode;
+        }
+    }
+
+    if (explicitStemPrompt.isNotEmpty())
+    {
+        result.hasExplicitStemPromptTag = true;
+        result.stemPrompt = explicitStemPrompt;
+    }
+    else if (allowGenericPromptFallback && genericPrompt.isNotEmpty())
+    {
+        result.stemPrompt = genericPrompt;
+    }
+
+    result.hasExplicitMode = explicitMode.isNotEmpty();
+    result.conditioningMode = explicitMode;
+    result.found = result.stemPrompt.isNotEmpty();
+
+    juce::StringArray proseLines;
+    for (int i = 0; i < lines.size(); ++i)
+    {
+        if (isDirectiveLine[(size_t)i])
+            continue;
+        juce::String line = lines[i];
+        const int inlineTag = line.toLowerCase().indexOf("stem_prompt:");
+        if (inlineTag >= 0)
+            line = line.substring(0, inlineTag).trimEnd();
+        const int inlineMode = line.toLowerCase().indexOf("stem_mode:");
+        if (inlineMode >= 0)
+            line = line.substring(0, inlineMode).trimEnd();
+        proseLines.add(line);
+    }
+
+    result.cleanedProseBody = PromptPanel::stripMemoryDiagnostics(proseLines.joinIntoString("\n"));
+    return result;
+}
 } // namespace
 
 //==============================================================================
@@ -80,7 +353,8 @@ public:
                     const juce::String& primaryActionText = {},
                     const juce::String& secondaryActionText = {},
                     const juce::String& streamReqId = {})
-        : role(r), headerText(header), body(bodyText),
+        : role(r), headerText(header),
+          body(r == Role::User ? bodyText : PromptPanel::stripMemoryDiagnostics(bodyText)),
           suggestedPrompt(PromptPanel::sanitizeSuggestedPrompt(suggestedPromptText)),
           streamingRequestId(streamReqId),
           createdAtMs(juce::Time::currentTimeMillis())
@@ -123,6 +397,12 @@ public:
             awaitingFirstDelta = false;
         }
         body += delta;
+        if (role != Role::User && body.containsIgnoreCase("[memory:"))
+        {
+            const int startIdx = body.toLowerCase().indexOf("[memory:");
+            if (startIdx >= 0 && body.indexOfChar(startIdx + 8, ']') >= 0)
+                body = PromptPanel::stripMemoryDiagnostics(body);
+        }
         repaint();
     }
 
@@ -260,7 +540,7 @@ public:
         if (newHeader.isNotEmpty())
             headerText = newHeader;
         if (finalBody.isNotEmpty())
-            body = finalBody;
+            body = (role == Role::User) ? finalBody : PromptPanel::stripMemoryDiagnostics(finalBody);
         suggestedPrompt = PromptPanel::sanitizeSuggestedPrompt(newSuggestedPrompt);
         rebuildActionButtons(primaryText, secondaryText, tertiaryText);
         resized();
@@ -435,10 +715,10 @@ public:
         }
         if (repairHighlightedBtn == nullptr)
         {
-            repairHighlightedBtn = std::make_unique<juce::TextButton>("Save & Repair Highlighted");
+            repairHighlightedBtn = std::make_unique<juce::TextButton>("Save & Repair MIDI");
             repairHighlightedBtn->setColour(juce::TextButton::buttonColourId, AppColours::primary);
             repairHighlightedBtn->setColour(juce::TextButton::textColourOffId, juce::Colours::white);
-            repairHighlightedBtn->setTooltip("Save critique and surgically repair only the highlighted sections/tracks");
+            repairHighlightedBtn->setTooltip("Regenerate highlighted MIDI song sections/tracks (for neural audio stems, click Refine in the Stem Inspector)");
             repairHighlightedBtn->onClick = [this]() { triggerRepairHighlighted(); };
             addChildComponent(*repairHighlightedBtn);
         }
@@ -3435,7 +3715,7 @@ void PromptPanel::setNextCompletionCardOverride(const juce::String& header,
     pendingCompletionCardShowRevert = showRevertRegenButton;
 }
 
-juce::String PromptPanel::sanitizeSuggestedPrompt(const juce::String& raw)
+juce::String PromptPanel::stripMemoryDiagnostics(const juce::String& raw)
 {
     if (raw.isEmpty())
         return {};
@@ -3455,15 +3735,88 @@ juce::String PromptPanel::sanitizeSuggestedPrompt(const juce::String& raw)
         juce::String before = cleaned.substring(0, startIdx);
         juce::String after = cleaned.substring(removeEnd);
 
-        if (before.endsWithChar(' ') && after.startsWithChar(' '))
+        // Trim horizontal spaces before a standalone line-level [Memory: ...] block
+        juce::String beforeNoHoriz = before;
+        while (beforeNoHoriz.endsWithChar(' ') || beforeNoHoriz.endsWithChar('\t'))
+            beforeNoHoriz = beforeNoHoriz.dropLastCharacters(1);
+        const bool startsOwnLine = beforeNoHoriz.isEmpty()
+            || beforeNoHoriz.endsWithChar('\n')
+            || beforeNoHoriz.endsWith("\r\n");
+
+        if (startsOwnLine)
+        {
+            before = beforeNoHoriz;
+            if (after.startsWith("\r\n"))
+                after = after.substring(2);
+            else if (after.startsWithChar('\n'))
+                after = after.substring(1);
+            else if (after.trim().isEmpty())
+                before = before.trimEnd();
+        }
+        else if (before.endsWithChar(' ') && after.startsWithChar(' '))
+        {
             after = after.substring(1);
-        else if (before.endsWithChar('\n') && (after.startsWithChar('\n') || after.startsWith("\r\n")))
-            before = before.trimEnd();
+        }
 
         cleaned = before + after;
     }
 
+    while (cleaned.contains("\r\n\r\n\r\n"))
+        cleaned = cleaned.replace("\r\n\r\n\r\n", "\r\n\r\n");
+    while (cleaned.contains("\n\n\n"))
+        cleaned = cleaned.replace("\n\n\n", "\n\n");
+
     return cleaned.trim();
+}
+
+juce::String PromptPanel::stripMemoryDiagnosticsForTest(const juce::String& raw)
+{
+    return stripMemoryDiagnostics(raw);
+}
+
+bool PromptPanel::extractStemProposal(const juce::String& reply,
+                                      juce::String& outStemPrompt,
+                                      juce::String& outMode)
+{
+    outStemPrompt.clear();
+    outMode.clear();
+
+    const auto parsed = parseStemProposalDetails(reply, true);
+    if (!parsed.found)
+        return false;
+
+    outStemPrompt = parsed.stemPrompt;
+    outMode = parsed.hasExplicitMode ? parsed.conditioningMode : juce::String("prompt_only");
+    return true;
+}
+
+bool PromptPanel::extractStemProposalForTest(const juce::String& reply,
+                                             juce::String& outStemPrompt,
+                                             juce::String& outMode)
+{
+    return extractStemProposal(reply, outStemPrompt, outMode);
+}
+
+void PromptPanel::simulateStemRefineReplyForTest(const StemRefineContext& ctx, const juce::String& reply)
+{
+    AgentChatReply syntheticReply;
+    syntheticReply.requestId = "stem_refine_test_" + juce::String(juce::Time::currentTimeMillis());
+    syntheticReply.threadId = activeThreadId.isNotEmpty() ? activeThreadId : juce::String("default");
+    syntheticReply.providerId = getSelectedProviderId();
+    syntheticReply.providerName = "Apollo Agent";
+    syntheticReply.agencyMode = agencyMode;
+    syntheticReply.replyText = reply;
+
+    pendingStemRefineContexts[syntheticReply.requestId.toStdString()] = ctx;
+    activeStemRefineCtx = ctx;
+    hasActiveStemRefineCtx = true;
+
+    applyAgentReplyOnMessageThread(syntheticReply);
+}
+
+juce::String PromptPanel::sanitizeSuggestedPrompt(const juce::String& raw)
+{
+    return stripMemoryDiagnostics(raw);
 }
 
 juce::String PromptPanel::sanitizeSuggestedPromptForTest(const juce::String& raw)
@@ -3991,6 +4344,8 @@ void PromptPanel::renderPersistedThread(const juce::String& threadId)
 {
     chatCards.clear();
     lastActivePrompt.clear();
+    pendingStemRefineContexts.clear();
+    hasActiveStemRefineCtx = false;
     isAgentStreaming = false;
     activeStreamRequestId.clear();
     askAgentButton.setButtonText("Ask Agent");
@@ -4392,6 +4747,8 @@ void PromptPanel::triggerAskAgent()
     if (message.isEmpty())
         return;
 
+    hasActiveStemRefineCtx = false;
+
     if (isAgentStreaming && activeStreamRequestId.isNotEmpty())
         stopActiveAgentStream();
 
@@ -4457,6 +4814,181 @@ void PromptPanel::triggerAskAgent()
         ChatMessageCard::Role::Agent,
         providerDisplay.isNotEmpty() ? providerDisplay : "Apollo Agent",
         "Connecting to " + (providerDisplay.isNotEmpty() ? providerDisplay : juce::String("Apollo Agent")) + "...",
+        {}, {}, {},
+        req.requestId));
+    streamCard->onLayoutChanged = [this]() { layoutChatCards(false); };
+    chatContainer.addAndMakeVisible(streamCard);
+    layoutChatCards(true);
+
+    listeners.call(&PromptPanel::Listener::agentChatRequested, req);
+}
+
+void PromptPanel::triggerAgenticStemRefine(const StemRefineContext& ctx)
+{
+    if (collapsed)
+        setCollapsed(false);
+    if (viewMode != ViewMode::Chat)
+        setViewMode(ViewMode::Chat);
+
+    StemRefineContext resolvedCtx = ctx;
+    if (resolvedCtx.userDirection.trim().isEmpty())
+    {
+        const juce::String composerDir = promptInput.getText().trim();
+        if (composerDir.isNotEmpty())
+        {
+            resolvedCtx.userDirection = composerDir;
+            promptInput.clear();
+        }
+    }
+
+    if (resolvedCtx.songBpm <= 0)
+        resolvedCtx.songBpm = appState.getBPM();
+    if (resolvedCtx.songKey.trim().isEmpty())
+        resolvedCtx.songKey = appState.getKey();
+    if (resolvedCtx.songGenre.trim().isEmpty())
+        resolvedCtx.songGenre = appState.getGenre();
+    if (resolvedCtx.songPrompt.trim().isEmpty() && lastActivePrompt.isNotEmpty())
+        resolvedCtx.songPrompt = lastActivePrompt;
+
+    const juce::String normCtxMode = normalizeStemConditioningMode(resolvedCtx.conditioningMode);
+    resolvedCtx.conditioningMode = normCtxMode.isNotEmpty() ? normCtxMode : juce::String("prompt_only");
+
+    if (resolvedCtx.startBar < 1)
+        resolvedCtx.startBar = 1;
+    if (resolvedCtx.durationBars < 1)
+        resolvedCtx.durationBars = 16;
+
+    if (isAgentStreaming && activeStreamRequestId.isNotEmpty())
+        stopActiveAgentStream();
+
+    const int startBar = resolvedCtx.startBar;
+    const int durBars = resolvedCtx.durationBars;
+    const int endBar = startBar + durBars - 1;
+
+    const juce::String stemLabel = resolvedCtx.trackName.trim().isNotEmpty()
+        ? resolvedCtx.trackName.trim()
+        : (resolvedCtx.role.trim().isNotEmpty()
+            ? ("Neural " + resolvedCtx.role.trim())
+            : juce::String("Neural Stem"));
+    const juce::String directionText = resolvedCtx.userDirection.trim().isNotEmpty()
+        ? resolvedCtx.userDirection.trim()
+        : juce::String("Brainstorm a musical stem fitting this arrangement");
+
+    const juce::String userBubble = "Refine " + stemLabel
+        + " (Bars " + juce::String(startBar) + "-" + juce::String(endBar) + "): "
+        + directionText;
+    addUserCard(userBubble, true);
+
+    Project::AgentThreadState ts(appState.getProjectState());
+    if (activeThreadId.isEmpty())
+        activeThreadId = ts.ensureDefaultThread();
+    ts.updateThreadMetadata(activeThreadId, getSelectedProviderId(), agencyMode);
+    persistThreadsAfterMutation();
+
+    juce::String structuredPrompt;
+    structuredPrompt << "[STEM REFINE REQUEST]\n";
+    if (resolvedCtx.songGenre.trim().isNotEmpty())
+        structuredPrompt << "Genre: " << resolvedCtx.songGenre.trim() << "\n";
+    if (resolvedCtx.songBpm > 0)
+        structuredPrompt << "Tempo: " << juce::String(resolvedCtx.songBpm) << " BPM\n";
+    const juce::String keyAndMode = (resolvedCtx.songKey.trim() + " " + resolvedCtx.songMode.trim()).trim();
+    if (keyAndMode.isNotEmpty())
+        structuredPrompt << "Key/Mode: " << keyAndMode << "\n";
+    if (resolvedCtx.songPrompt.trim().isNotEmpty())
+        structuredPrompt << "Song Prompt: " << resolvedCtx.songPrompt.trim() << "\n";
+    if (resolvedCtx.songSectionsSummary.trim().isNotEmpty())
+        structuredPrompt << "Section Map: " << resolvedCtx.songSectionsSummary.trim() << "\n";
+    if (resolvedCtx.activeTracksSummary.trim().isNotEmpty())
+        structuredPrompt << "Active Tracks: " << resolvedCtx.activeTracksSummary.trim() << "\n";
+
+    structuredPrompt << "Target Stem: " << stemLabel;
+    if (resolvedCtx.role.trim().isNotEmpty())
+        structuredPrompt << " (Role: " << resolvedCtx.role.trim() << ")";
+    structuredPrompt << "\n";
+    structuredPrompt << "Bar Range: Bars " << juce::String(startBar) << "-" << juce::String(endBar)
+                     << " (" << juce::String(durBars) << " bars)\n";
+    structuredPrompt << "Current Conditioning Mode: " << resolvedCtx.conditioningMode << "\n";
+    if (resolvedCtx.approxLufs > -119.0f || resolvedCtx.peakDbfs > -119.0f)
+    {
+        structuredPrompt << "Stem Loudness: "
+                         << juce::String(resolvedCtx.approxLufs, 1) << " LUFS, Peak "
+                         << juce::String(resolvedCtx.peakDbfs, 1) << " dBFS\n";
+    }
+    structuredPrompt << "Producer Direction: " << directionText << "\n\n";
+    structuredPrompt << "Reason briefly through the song structure, genre, tempo, key, and stem role, "
+                        "explain why your proposed stem fits musically without clashing with the active tracks, "
+                        "and end your response with these exact two lines:\n";
+    structuredPrompt << "STEM_PROMPT: <single clean ACE-Step stem prompt describing ONLY the target instrument, phrasing, register, dynamics, and musical fit>\n";
+    structuredPrompt << "STEM_MODE: <prompt_only or drums_bass_only>";
+
+    AgentChatRequest req;
+    req.generateRequestId();
+    req.threadId = activeThreadId;
+    req.projectId = appState.getCurrentProjectFile().getFileNameWithoutExtension();
+    req.providerId = getSelectedProviderId();
+    req.agencyMode = agencyMode;
+    req.mode = "refine";
+    req.message = structuredPrompt;
+    req.activePrompt = resolvedCtx.songPrompt.trim().isNotEmpty() ? resolvedCtx.songPrompt.trim() : lastActivePrompt;
+    req.negativePrompt = negativePromptInput.getText().trim();
+    req.bpm = resolvedCtx.songBpm > 0 ? resolvedCtx.songBpm : appState.getBPM();
+    req.key = resolvedCtx.songKey.trim().isNotEmpty() ? resolvedCtx.songKey.trim() : appState.getKey();
+    req.genre = resolvedCtx.songGenre.trim().isNotEmpty() ? resolvedCtx.songGenre.trim() : appState.getGenre();
+    req.bars = durBars;
+    req.durationSeconds = (req.bpm > 0) ? ((double)durBars * 4.0 * 60.0 / (double)req.bpm) : 0.0;
+    req.explicitDuration = true;
+    req.vocalPocket = vocalPocketEnabled;
+    req.numTakes = appState.getNumTakes();
+    req.stream = true;
+    req.sessionContext = buildCurrentContextSnapshot();
+    req.history = ts.buildRecentHistoryVar(activeThreadId, 10);
+
+    if (pendingStemRefineContexts.size() > 32)
+        pendingStemRefineContexts.clear();
+    pendingStemRefineContexts[req.requestId.toStdString()] = resolvedCtx;
+    activeStemRefineCtx = resolvedCtx;
+    hasActiveStemRefineCtx = true;
+
+    if (!isConnected)
+    {
+        juce::String draftPrompt;
+        const juce::String rolePart = resolvedCtx.role.trim().isNotEmpty() ? resolvedCtx.role.trim() : stemLabel;
+        draftPrompt << "Expressive " << rolePart << " stem";
+        if (keyAndMode.isNotEmpty())
+            draftPrompt << " in " << keyAndMode;
+        if (resolvedCtx.songBpm > 0)
+            draftPrompt << " at " << juce::String(resolvedCtx.songBpm) << " BPM";
+        if (resolvedCtx.songGenre.trim().isNotEmpty())
+            draftPrompt << ", fitting " << resolvedCtx.songGenre.trim() << " arrangement";
+        if (resolvedCtx.userDirection.trim().isNotEmpty())
+            draftPrompt << ", " << resolvedCtx.userDirection.trim();
+
+        AgentChatReply offlineReply;
+        offlineReply.requestId = req.requestId;
+        offlineReply.threadId = req.threadId;
+        offlineReply.providerId = req.providerId;
+        offlineReply.providerName = "Apollo Local (Offline)";
+        offlineReply.agencyMode = agencyMode;
+        offlineReply.replyText = "Backend is currently offline. Prepared a targeted stem draft for "
+            + stemLabel + " (Bars " + juce::String(startBar) + "-" + juce::String(endBar) + ").\n"
+            + "STEM_PROMPT: " + draftPrompt + "\n"
+            + "STEM_MODE: " + resolvedCtx.conditioningMode;
+        offlineReply.suggestedPrompt = draftPrompt;
+        offlineReply.suggestedAction = "generate";
+        appendAgentReply(offlineReply);
+        return;
+    }
+
+    activeStreamRequestId = req.requestId;
+    isAgentStreaming = true;
+    updateAskButtonStreamingStyle();
+
+    const juce::String providerDisplay = resolveProviderDisplayName(req.providerId);
+    auto* streamCard = chatCards.add(new ChatMessageCard(
+        ChatMessageCard::Role::Agent,
+        providerDisplay.isNotEmpty() ? providerDisplay : "Apollo Agent",
+        "Brainstorming " + stemLabel + " with "
+            + (providerDisplay.isNotEmpty() ? providerDisplay : juce::String("Apollo Agent")) + "...",
         {}, {}, {},
         req.requestId));
     streamCard->onLayoutChanged = [this]() { layoutChatCards(false); };
@@ -4574,6 +5106,8 @@ void PromptPanel::clearChatThread()
     persistThreadsAfterMutation();
     chatCards.clear();
     lastActivePrompt.clear();
+    pendingStemRefineContexts.clear();
+    hasActiveStemRefineCtx = false;
     isAgentStreaming = false;
     activeStreamRequestId.clear();
     updateAskButtonStreamingStyle();
@@ -4586,6 +5120,7 @@ void PromptPanel::cancelActiveStreamIfNeeded()
     if (!isAgentStreaming || activeStreamRequestId.isEmpty())
         return;
     const auto cancelledReqId = activeStreamRequestId;
+    pendingStemRefineContexts.erase(cancelledReqId.toStdString());
     recordCancelledStreamRequest(cancelledReqId);
     listeners.call(&PromptPanel::Listener::agentCancelRequested, cancelledReqId);
     isAgentStreaming = false;
@@ -4614,6 +5149,7 @@ bool PromptPanel::stopActiveAgentStream()
         return false;
 
     const auto cancelledReqId = activeStreamRequestId;
+    pendingStemRefineContexts.erase(cancelledReqId.toStdString());
     recordCancelledStreamRequest(cancelledReqId);
     listeners.call(&PromptPanel::Listener::agentCancelRequested, cancelledReqId);
 
@@ -4795,13 +5331,71 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
             header += " [Ask]";
     }
 
-    juce::String body = reply.replyText;
+    // Resolve whether this reply belongs to a tracked Agentic Refine Stem turn
+    bool isMatchedStemRefineRequest = false;
+    StemRefineContext stemRefineCtx;
+    if (reply.requestId.isNotEmpty())
+    {
+        if (auto it = pendingStemRefineContexts.find(reply.requestId.toStdString());
+            it != pendingStemRefineContexts.end())
+        {
+            stemRefineCtx = it->second;
+            pendingStemRefineContexts.erase(it);
+            isMatchedStemRefineRequest = true;
+        }
+    }
+    if (!isMatchedStemRefineRequest && hasActiveStemRefineCtx)
+    {
+        if (reply.requestId.isEmpty() || reply.replyText.containsIgnoreCase("stem_prompt:"))
+        {
+            stemRefineCtx = activeStemRefineCtx;
+            isMatchedStemRefineRequest = true;
+        }
+    }
+
+    const auto parsedStemProposal = parseStemProposalDetails(reply.replyText, isMatchedStemRefineRequest);
+    const juce::String cleanSuggestedPrompt = sanitizeSuggestedPrompt(reply.suggestedPrompt);
+
+    juce::String resolvedStemPrompt = parsedStemProposal.stemPrompt;
+    if (resolvedStemPrompt.isEmpty() && isMatchedStemRefineRequest && cleanSuggestedPrompt.isNotEmpty())
+        resolvedStemPrompt = cleanSuggestedPrompt;
+
+    juce::String resolvedStemMode = parsedStemProposal.hasExplicitMode
+        ? parsedStemProposal.conditioningMode
+        : normalizeStemConditioningMode(stemRefineCtx.conditioningMode);
+    if (resolvedStemMode.isEmpty())
+        resolvedStemMode = "prompt_only";
+
+    const bool isAuthRequired = (reply.status == "auth_required");
+    const bool isMissingKey = (reply.status == "missing_key");
+    const bool isStemProposalCard = !isAuthRequired
+        && !isMissingKey
+        && resolvedStemPrompt.isNotEmpty()
+        && (isMatchedStemRefineRequest || (parsedStemProposal.hasExplicitStemPromptTag && hasActiveStemRefineCtx));
+
+    if (isStemProposalCard && !header.containsIgnoreCase("Stem Proposal"))
+        header += " [Stem Proposal]";
+
+    juce::String body = isStemProposalCard
+        ? parsedStemProposal.cleanedProseBody
+        : stripMemoryDiagnostics(reply.replyText);
     if (isFallback && reply.fallbackReason.isNotEmpty() && !body.containsIgnoreCase(reply.fallbackReason))
         body << (body.isNotEmpty() ? "\n" : "") << "[Fallback Reason: " << reply.fallbackReason << "]";
     else if (!isFallback && reply.fallbackReason.isNotEmpty() && !body.containsIgnoreCase(reply.fallbackReason))
         body << (body.isNotEmpty() ? "\n" : "") << "[Fallback: " << reply.fallbackReason << "]";
-    if (!reply.memoryApplied.isEmpty())
-        body << "\n[Memory: " << reply.memoryApplied.joinIntoString(" | ") << "]";
+    body = stripMemoryDiagnostics(body);
+
+    if (isStemProposalCard && body.isEmpty())
+    {
+        const juce::String targetName = stemRefineCtx.trackName.trim().isNotEmpty()
+            ? stemRefineCtx.trackName.trim()
+            : (stemRefineCtx.role.trim().isNotEmpty() ? stemRefineCtx.role.trim() : juce::String("Neural Stem"));
+        const int sBar = juce::jmax(1, stemRefineCtx.startBar);
+        const int eBar = sBar + juce::jmax(1, stemRefineCtx.durationBars) - 1;
+        body = "Proposed stem for " + targetName
+            + " (Bars " + juce::String(sBar) + "-" + juce::String(eBar)
+            + ", mode: " + resolvedStemMode + ").";
+    }
 
     const juce::String targetThreadId = (reply.threadId.isNotEmpty() && reply.threadId != "default")
         ? reply.threadId
@@ -4822,11 +5416,11 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         resized();
     }
 
-    const juce::String cleanSuggestedPrompt = sanitizeSuggestedPrompt(reply.suggestedPrompt);
-    const bool hasPrompt = cleanSuggestedPrompt.isNotEmpty();
+    const juce::String cardSuggestedPrompt = isStemProposalCard ? resolvedStemPrompt : cleanSuggestedPrompt;
+    const bool hasPrompt = cardSuggestedPrompt.isNotEmpty();
     const bool hasSuggestedBpm = (reply.suggestedBpm >= 40 && reply.suggestedBpm <= 240);
-    const bool hasDawActions = !reply.dawActions.empty();
-    const int dawActionCount = (int)reply.dawActions.size();
+    const bool hasDawActions = !isStemProposalCard && !reply.dawActions.empty();
+    const int dawActionCount = hasDawActions ? (int)reply.dawActions.size() : 0;
 
     if (hasDawActions)
     {
@@ -4836,12 +5430,14 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
     }
 
     const bool autoExecutedDawActions = belongsToActiveThread
+        && !isStemProposalCard
         && (agencyMode == AgencyMode::Auto)
         && hasDawActions
         && reply.status != "auth_required"
         && reply.status != "missing_key";
 
     const bool autoExecutedParams = belongsToActiveThread
+        && !isStemProposalCard
         && (agencyMode == AgencyMode::Auto)
         && !autoExecutedDawActions
         && (hasSuggestedBpm || reply.suggestedGenre.isNotEmpty());
@@ -4850,7 +5446,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
     // - Ask: never auto-mutates negativePrompt, bars, BPM, genre, or DAW state without explicit confirmation
     // - 1-Click: updates draft helpers & offers clickable 1-click action cards (including DAW actions & Set BPM)
     // - Auto: applies safe undoable parameters / DAW actions automatically + surfaces inline Undo Auto button
-    if (belongsToActiveThread && agencyMode != AgencyMode::Ask)
+    if (belongsToActiveThread && !isStemProposalCard && agencyMode != AgencyMode::Ask)
     {
         if (reply.suggestedNegativePrompt.isNotEmpty())
             negativePromptInput.setText(reply.suggestedNegativePrompt, false);
@@ -4878,8 +5474,8 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         body << "\n[Auto-applied project parameters - Undo available]";
     }
 
-    if (belongsToActiveThread && hasPrompt)
-        lastActivePrompt = cleanSuggestedPrompt;
+    if (belongsToActiveThread && !isStemProposalCard && hasPrompt)
+        lastActivePrompt = cardSuggestedPrompt;
 
     // Persist finalized agent reply into its own .mmg ProjectState thread (never corrupting another thread)
     {
@@ -4893,7 +5489,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         msg.role = "agent";
         msg.header = header;
         msg.body = body;
-        msg.suggestedPrompt = cleanSuggestedPrompt;
+        msg.suggestedPrompt = cardSuggestedPrompt;
         msg.providerId = reply.providerId;
         msg.toolActivities = reply.toolActivities;
         msg.dawActions = reply.dawActions;
@@ -4910,7 +5506,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
                 hasGenerateCard = true;
                 ac.prompt = sanitizeSuggestedPrompt(ac.prompt);
                 if (ac.prompt.isEmpty() && hasPrompt)
-                    ac.prompt = cleanSuggestedPrompt;
+                    ac.prompt = cardSuggestedPrompt;
                 if (ac.negativePrompt.isEmpty() && reply.suggestedNegativePrompt.isNotEmpty())
                     ac.negativePrompt = reply.suggestedNegativePrompt;
                 if (ac.genre.isEmpty() && reply.suggestedGenre.isNotEmpty())
@@ -4929,20 +5525,20 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
                     ac.label = "Set " + juce::String(ac.bpm) + " BPM";
             }
         }
-        if (hasPrompt && !hasGenerateCard)
+        if (!isStemProposalCard && hasPrompt && !hasGenerateCard)
         {
             AgentActionCardData genCard;
             genCard.actionId = "persisted_gen";
             genCard.actionType = "generate";
             genCard.label = "Generate This";
-            genCard.prompt = cleanSuggestedPrompt;
+            genCard.prompt = cardSuggestedPrompt;
             genCard.negativePrompt = reply.suggestedNegativePrompt;
             genCard.genre = reply.suggestedGenre;
             genCard.bpm = hasSuggestedBpm ? reply.suggestedBpm : 0;
             genCard.bars = (reply.suggestedBars >= 4 && reply.suggestedBars <= 256) ? reply.suggestedBars : 0;
             persistedCards.push_back(std::move(genCard));
         }
-        if (hasSuggestedBpm && !hasSetBpmCard)
+        if (!isStemProposalCard && hasSuggestedBpm && !hasSetBpmCard)
         {
             AgentActionCardData bpmCard;
             bpmCard.actionId = "persisted_bpm";
@@ -4967,8 +5563,6 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
     if (!belongsToActiveThread)
         return;
 
-    const bool isAuthRequired = (reply.status == "auth_required");
-    const bool isMissingKey = (reply.status == "missing_key");
     const juce::String genActionLabel = (agencyMode == AgencyMode::Ask) ? "Confirm & Generate" : "Generate This";
 
     juce::String primaryText;
@@ -5005,6 +5599,12 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
             secondaryText = genActionLabel;
             tertiaryText = "Edit Prompt";
         }
+    }
+    else if (isStemProposalCard)
+    {
+        primaryText = "Replace Stem";
+        secondaryText = "New Stem Track";
+        tertiaryText = "Edit Prompt";
     }
     else if (hasDawActions)
     {
@@ -5051,7 +5651,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
     auto* card = findStreamingCard(reply.requestId);
     if (card != nullptr)
     {
-        card->finalizeContent(header, body, cleanSuggestedPrompt, primaryText, secondaryText, tertiaryText);
+        card->finalizeContent(header, body, cardSuggestedPrompt, primaryText, secondaryText, tertiaryText);
     }
     else
     {
@@ -5059,7 +5659,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
             ChatMessageCard::Role::Agent,
             header,
             body,
-            cleanSuggestedPrompt,
+            cardSuggestedPrompt,
             primaryText,
             secondaryText));
         if (tertiaryText.isNotEmpty())
@@ -5092,7 +5692,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         };
     }
 
-    const juce::String promptCopy = cleanSuggestedPrompt;
+    const juce::String promptCopy = cardSuggestedPrompt;
     const juce::String negCopy = reply.suggestedNegativePrompt;
     const int bpmCopy = reply.suggestedBpm;
     const int barsCopy = reply.suggestedBars;
@@ -5175,6 +5775,33 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
                 }
             };
         }
+    }
+    else if (isStemProposalCard)
+    {
+        const StemRefineContext ctxCopy = stemRefineCtx;
+        const juce::String stemPromptCopy = resolvedStemPrompt;
+        const juce::String stemModeCopy = resolvedStemMode;
+        card->onPrimaryAction = [safeThis, ctxCopy, stemPromptCopy, stemModeCopy, makeFeedbackEmitter]() {
+            if (safeThis == nullptr)
+                return;
+            makeFeedbackEmitter("kept", 1);
+            if (auto cb = safeThis->onReplaceStemFromAgent)
+                cb(ctxCopy, stemPromptCopy, stemModeCopy);
+        };
+        card->onSecondaryAction = [safeThis, ctxCopy, stemPromptCopy, stemModeCopy, makeFeedbackEmitter]() {
+            if (safeThis == nullptr)
+                return;
+            makeFeedbackEmitter("kept", 1);
+            if (auto cb = safeThis->onNewStemFromAgent)
+                cb(ctxCopy, stemPromptCopy, stemModeCopy);
+        };
+        card->onTertiaryAction = [safeThis, stemPromptCopy]() {
+            if (safeThis != nullptr)
+            {
+                safeThis->promptInput.setText(stemPromptCopy, false);
+                safeThis->promptInput.grabKeyboardFocus();
+            }
+        };
     }
     else if (hasDawActions)
     {
@@ -5751,6 +6378,11 @@ juce::String PromptPanel::getLastCardBodyText() const
     return chatCards.isEmpty() ? juce::String() : chatCards.getLast()->getBodyText();
 }
 
+juce::String PromptPanel::getLastCardBodyTextForTest() const
+{
+    return getLastCardBodyText();
+}
+
 int PromptPanel::getLastCardToolCount() const
 {
     return chatCards.isEmpty() ? 0 : chatCards.getLast()->getToolCount();
@@ -5780,6 +6412,21 @@ juce::String PromptPanel::getLastCardSecondaryActionLabel() const
 juce::String PromptPanel::getLastCardTertiaryActionLabel() const
 {
     return chatCards.isEmpty() ? juce::String() : chatCards.getLast()->getTertiaryActionLabel();
+}
+
+juce::String PromptPanel::getLastCardPrimaryButtonLabel() const
+{
+    return getLastCardPrimaryActionLabel();
+}
+
+juce::String PromptPanel::getLastCardSecondaryButtonLabel() const
+{
+    return getLastCardSecondaryActionLabel();
+}
+
+juce::String PromptPanel::getLastCardTertiaryButtonLabel() const
+{
+    return getLastCardTertiaryActionLabel();
 }
 
 void PromptPanel::triggerLastCardPrimaryAction()

@@ -171,6 +171,8 @@ public:
     void stopSynthAuditionIfActive();
     /** Slice 21.2: Notify host (MainComponent) when 1-click Loop Stem changes the transport loop region. */
     std::function<void(double startSeconds, double endSeconds, bool enabled)> onStemTransportLoopRegionChanged;
+    /** Slice 22: Forward AudioStemInspector 1-click Agentic Refine request to MainComponent. */
+    std::function<void(int projectTrackIdx, int audioTrackId, int clipOrdinal)> onRefineStemRequested;
     void syncAudioStemTransportLoopState();
     PianoRollComponent* getPianoRollComponent() { return pianoRoll.get(); }
     const PianoRollComponent* getPianoRollComponent() const { return pianoRoll.get(); }
@@ -239,6 +241,8 @@ public:
         double conditioningMixLevel = -1.0;           // < 0 => auto-resolve from role + conditioningMode
         double guidanceScale = -1.0;                  // < 0 => auto-resolve from role + conditioningMode
         juce::String bedFollowPreset = "balanced";    // "balanced" | "independent" | "tight"
+        int replaceProjectTrackIndex = -1;            // >= 0 => replace existing stem clip in-place
+        int replaceClipOrdinal = -1;                  // clip ordinal on replaceProjectTrackIndex
     };
     struct StemRoleDefaults
     {

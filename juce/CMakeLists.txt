@@ -78,8 +78,9 @@ juce_add_gui_app(MultimodalMusicGen
     # Version
     VERSION "${PROJECT_VERSION}"
     
-    # Icon (will be created later)
-    # ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Icon.png"
+    # Application icon (transparent 3x3 equalizer dashes with darker matching outlines)
+    ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/Resources/ApolloIcon_Big.png"
+    ICON_SMALL "${CMAKE_CURRENT_SOURCE_DIR}/Resources/ApolloIcon_Small.png"
     
     # Plugin characteristics (for future VST3 support)
     PLUGIN_MANUFACTURER_CODE Mmag

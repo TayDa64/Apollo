@@ -1618,6 +1618,38 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
             if (safeThis != nullptr)
                 safeThis->revertLastRegeneration();
         };
+        promptPanel->onReplaceStemFromAgent = [safeThis](const PromptPanel::StemRefineContext& ctx,
+                                                         const juce::String& stemPrompt,
+                                                         const juce::String& conditioningMode) {
+            if (safeThis == nullptr)
+                return;
+            VisualizationPanel::NeuralStemUiRequest req;
+            req.role = ctx.role.trim().isNotEmpty() ? ctx.role.trim() : juce::String("lead");
+            req.prompt = stemPrompt.trim();
+            req.startBar = juce::jmax(1, ctx.startBar);
+            req.durationBars = juce::jlimit(1, 32, ctx.durationBars);
+            req.conditioningMode = normalizeNeuralStemConditioningMode(
+                conditioningMode.trim().isNotEmpty() ? conditioningMode : ctx.conditioningMode);
+            req.muteMatchingMidiTrack = false;
+            req.replaceProjectTrackIndex = ctx.projectTrackIndex;
+            req.replaceClipOrdinal = ctx.clipOrdinal;
+            safeThis->requestNeuralStemGeneration(req);
+        };
+        promptPanel->onNewStemFromAgent = [safeThis](const PromptPanel::StemRefineContext& ctx,
+                                                     const juce::String& stemPrompt,
+                                                     const juce::String& conditioningMode) {
+            if (safeThis == nullptr)
+                return;
+            VisualizationPanel::NeuralStemUiRequest req;
+            req.role = ctx.role.trim().isNotEmpty() ? ctx.role.trim() : juce::String("lead");
+            req.prompt = stemPrompt.trim();
+            req.startBar = juce::jmax(1, ctx.startBar);
+            req.durationBars = juce::jlimit(1, 32, ctx.durationBars);
+            req.conditioningMode = normalizeNeuralStemConditioningMode(
+                conditioningMode.trim().isNotEmpty() ? conditioningMode : ctx.conditioningMode);
+            req.muteMatchingMidiTrack = false;
+            safeThis->requestNeuralStemGeneration(req);
+        };
     }
     promptPanel->setVisible(true);
     addAndMakeVisible(*promptPanel);
@@ -1680,6 +1712,10 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
         visualizationPanel->onGenerateNeuralStemRequested = [safeThis](const VisualizationPanel::NeuralStemUiRequest& req) {
             if (safeThis != nullptr)
                 safeThis->requestNeuralStemGeneration(req);
+        };
+        visualizationPanel->onRefineStemRequested = [safeThis](int projectTrackIdx, int audioTrackId, int clipOrdinal) {
+            if (safeThis != nullptr)
+                safeThis->handleRefineStemRequested(projectTrackIdx, audioTrackId, clipOrdinal);
         };
         visualizationPanel->onDeviceStripFxChainChanged = [safeThis](const juce::String& busKey, const FXChainData& chain) {
             if (safeThis == nullptr)
@@ -6462,6 +6498,54 @@ void MainComponent::handleGenerationCompleteAsync(const GenerationResult& result
                         syncTrackAudioFromProjectState();
                     }
 
+                    // Slice 22: If a targeted MIDI repair updated a currently muted MIDI track, unmute it so the repair is audible
+                    if (isTargetedRegenCompletion && !repairedTracksFinal.isEmpty())
+                    {
+                        auto mixerNode = appState.getProjectState().getMixerNode();
+                        juce::StringArray unmutedRepairedTracks;
+                        for (auto child : mixerNode)
+                        {
+                            if (!child.hasType(Project::IDs::TRACK) || Project::ProjectState::isAudioTrack(child))
+                                continue;
+                            if (!(bool)child.getProperty(Project::IDs::mute, false))
+                                continue;
+                            const juce::String trackName = child.getProperty(Project::IDs::name).toString().trim();
+                            const juce::String trackLower = trackName.toLowerCase();
+                            juce::String instId = child.getProperty(Project::IDs::instrumentId).toString().trim();
+                            if (instId.isEmpty() && child.hasProperty(Project::IDs::midiProgram))
+                                instId = "gm_program:" + juce::String((int)child.getProperty(Project::IDs::midiProgram, 0));
+                            bool matchesRepaired = false;
+                            for (const auto& repTrack : repairedTracksFinal)
+                            {
+                                const juce::String repLower = repTrack.trim().toLowerCase();
+                                if (repLower.isEmpty())
+                                    continue;
+                                if (trackLower == repLower
+                                    || trackLower.contains(repLower)
+                                    || repLower.contains(trackLower)
+                                    || mmg::AudioEngine::doesTrackMatchStemRole(trackName, instId, repLower))
+                                {
+                                    matchesRepaired = true;
+                                    break;
+                                }
+                            }
+                            if (matchesRepaired)
+                            {
+                                child.setProperty(Project::IDs::mute, false, nullptr);
+                                unmutedRepairedTracks.add(trackName.isNotEmpty() ? trackName : juce::String("MIDI"));
+                            }
+                        }
+                        if (!unmutedRepairedTracks.isEmpty())
+                        {
+                            syncTrackAudioFromProjectState();
+                            const juce::String unmuteNote = " (unmuted repaired MIDI track: "
+                                + unmutedRepairedTracks.joinIntoString(", ") + ")";
+                            regenConfirmMsg << unmuteNote;
+                            if (transportBar)
+                                transportBar->showTransientStatus(regenConfirmMsg, AppColours::success);
+                        }
+                    }
+
                     juce::Component::SafePointer<MainComponent> safeThis(this);
                     juce::MessageManager::callAsync([safeThis]() {
                         if (safeThis != nullptr)
@@ -10088,6 +10172,323 @@ bool MainComponent::addNeuralStemAudioTrack(const juce::String& role, const juce
     if (visualizationPanel != nullptr)
         visualizationPanel->refreshArrangementView();
     notifyNeuralStemStatus(formatNeuralStemAddedStatus(roleTitle, bar, mutedNames), AppColours::success);
+    return true;
+}
+
+juce::String MainComponent::inferStemRoleFromTrackName(const juce::String& trackName)
+{
+    juce::String cleaned = trackName.trim().toLowerCase();
+    if (cleaned.startsWith("neural "))
+        cleaned = cleaned.substring(7).trim();
+    else if (cleaned.startsWith("ai "))
+        cleaned = cleaned.substring(3).trim();
+    if (cleaned.endsWith(" stem"))
+        cleaned = cleaned.dropLastCharacters(5).trim();
+
+    if (cleaned.contains("vocal") || cleaned.contains("choir") || cleaned.contains("voice") || cleaned.contains("vox"))
+        return "vocal_texture";
+    if (cleaned.contains("brass") || cleaned.contains("horn") || cleaned.contains("trumpet") || cleaned.contains("trombone"))
+        return "brass";
+    if (cleaned.contains("string") || cleaned.contains("violin") || cleaned.contains("viola") || cleaned.contains("cello"))
+        return "strings";
+    if (cleaned.contains("woodwind") || cleaned.contains("flute") || cleaned.contains("oboe")
+        || cleaned.contains("clarinet") || cleaned.contains("bassoon"))
+        return "woodwinds";
+    if (cleaned.contains("guitar"))
+        return "guitar";
+    if (cleaned.contains("pad") || cleaned.contains("atmos") || cleaned.contains("ambient"))
+        return "pad";
+    if (cleaned.contains("piano") || cleaned.contains("keys") || cleaned.contains("rhodes") || cleaned.contains("organ"))
+        return "keys";
+    if (cleaned.contains("bass") || cleaned.contains("808") || cleaned.contains("sub"))
+        return "bass";
+    if (cleaned.contains("drum") || cleaned.contains("perc") || cleaned.contains("kit"))
+        return "drums";
+    if (cleaned.contains("solo"))
+        return "solo";
+    if (cleaned.contains("lead") || cleaned.contains("synth") || cleaned.contains("melody"))
+        return "lead";
+    return "lead";
+}
+
+void MainComponent::handleRefineStemRequested(int projectTrackIdx, int audioTrackId, int clipOrdinal)
+{
+    if (promptPanel == nullptr)
+        return;
+
+    auto& ps = appState.getProjectState();
+    auto trackNode = (projectTrackIdx >= 0) ? ps.findTrackNode(projectTrackIdx) : juce::ValueTree();
+    if (!trackNode.isValid() || !Project::ProjectState::isAudioTrack(trackNode))
+        trackNode = (audioTrackId > 0) ? ps.getAudioTrackNodeByAudioId(audioTrackId) : juce::ValueTree();
+    if (!trackNode.isValid() || !Project::ProjectState::isAudioTrack(trackNode))
+        return;
+
+    const int resolvedTrackIdx = (int)trackNode.getProperty(Project::IDs::index, projectTrackIdx);
+    const int resolvedAudioTrackId = (int)trackNode.getProperty(Project::IDs::audioTrackId, audioTrackId);
+    juce::String trackName = trackNode.getProperty(Project::IDs::name).toString().trim();
+    if (trackName.isEmpty())
+        trackName = "Audio " + juce::String(resolvedTrackIdx + 1);
+
+    juce::ValueTree chosenClipNode;
+    int chosenOrdinal = -1;
+    auto clipsNode = trackNode.getChildWithName(Project::IDs::AUDIO_CLIPS);
+    if (clipsNode.isValid())
+    {
+        int ordinal = 0;
+        for (const auto& child : clipsNode)
+        {
+            if (!child.hasType(Project::IDs::AUDIO_CLIP))
+                continue;
+            if (!chosenClipNode.isValid())
+            {
+                chosenClipNode = child;
+                chosenOrdinal = ordinal;
+            }
+            if (ordinal == clipOrdinal)
+            {
+                chosenClipNode = child;
+                chosenOrdinal = ordinal;
+                break;
+            }
+            ++ordinal;
+        }
+    }
+
+    const juce::String chosenClipId = chosenClipNode.isValid()
+        ? chosenClipNode.getProperty(Project::IDs::clipId).toString()
+        : juce::String();
+    const double bpm = juce::jmax(20.0,
+        audioEngine.getNativeBpm() > 0.0
+            ? audioEngine.getNativeBpm()
+            : static_cast<double>(juce::jlimit(40, 240, appState.getBPM())));
+
+    double clipStartSec = 0.0;
+    double clipDurSec = 0.0;
+    float approxLufs = -120.0f;
+    float peakDbfs = -120.0f;
+    bool foundEngineClip = false;
+
+    if (resolvedAudioTrackId > 0)
+    {
+        auto& ate = audioEngine.getAudioTrackEngine();
+        const auto engineClips = ate.getTrackClips(resolvedAudioTrackId);
+        const mmg::AudioClipData* chosenClip = nullptr;
+        for (const auto& c : engineClips)
+        {
+            if (chosenClipId.isNotEmpty() && c.id == chosenClipId)
+            {
+                chosenClip = &c;
+                break;
+            }
+            if (chosenClip == nullptr)
+                chosenClip = &c;
+        }
+        if (chosenClip != nullptr)
+        {
+            foundEngineClip = true;
+            clipStartSec = juce::jmax(0.0, chosenClip->startBeats * (60.0 / bpm));
+            double maxAvailableSec = 0.0;
+            mmg::AudioTrackEngine::DecodedClipView view;
+            if (ate.getClipDecodedView(resolvedAudioTrackId, chosenClip->id, view)
+                && view.buffer != nullptr && view.buffer->getNumSamples() > 0 && view.sampleRate > 0.0)
+            {
+                const double totalSec = static_cast<double>(view.buffer->getNumSamples()) / view.sampleRate;
+                maxAvailableSec = juce::jmax(0.0, totalSec - juce::jmax(0.0, chosenClip->sourceOffsetSeconds));
+                const auto metrics = mmg::StemLoudnessAnalyzer::analyzeBuffer(*view.buffer, view.sampleRate);
+                approxLufs = metrics.approxLufs;
+                peakDbfs = metrics.peakDbfs;
+            }
+            if (chosenClip->durationSeconds > 0.0)
+            {
+                clipDurSec = (chosenClip->loopEnabled || maxAvailableSec <= 0.0)
+                    ? chosenClip->durationSeconds
+                    : juce::jmin(chosenClip->durationSeconds, maxAvailableSec);
+            }
+            else if (maxAvailableSec > 0.0)
+            {
+                clipDurSec = maxAvailableSec;
+            }
+        }
+    }
+
+    if (!foundEngineClip && chosenClipNode.isValid())
+    {
+        clipStartSec = juce::jmax(0.0,
+            static_cast<double>(chosenClipNode.getProperty(Project::IDs::startBeats, 0.0)) * (60.0 / bpm));
+        clipDurSec = juce::jmax(0.0,
+            static_cast<double>(chosenClipNode.getProperty(Project::IDs::durationSeconds, 0.0)));
+    }
+
+    const double secPerBar = (60.0 / bpm) * 4.0;
+    const int startBar = juce::jmax(1, static_cast<int>(std::floor(clipStartSec / secPerBar + 1.0e-4)) + 1);
+    const double clipEndSec = clipStartSec + juce::jmax(0.0, clipDurSec);
+    const int durationBars = (clipEndSec > clipStartSec + 0.05)
+        ? juce::jlimit(1, 32, juce::jmax(1, static_cast<int>(std::round((clipEndSec - clipStartSec) / secPerBar))))
+        : 8;
+
+    auto isAutoOrEmptyGenre = [](const juce::String& g) {
+        const auto t = g.trim();
+        return t.isEmpty()
+            || t.equalsIgnoreCase("auto")
+            || t.equalsIgnoreCase("auto-detect")
+            || t.equalsIgnoreCase("auto_detect");
+    };
+    juce::String songGenre = !isAutoOrEmptyGenre(currentSongGenre)
+        ? currentSongGenre.trim()
+        : (!isAutoOrEmptyGenre(currentGenre) ? currentGenre.trim() : appState.getGenre().trim());
+    const juce::String effectiveSongPrompt = currentSongPrompt.trim().isNotEmpty()
+        ? currentSongPrompt.trim()
+        : promptPanel->getPromptText().trim();
+    if (isAutoOrEmptyGenre(songGenre))
+    {
+        const juce::String promptLower = (effectiveSongPrompt + " " + trackName).toLowerCase();
+        if (promptLower.contains("symphon")
+            || promptLower.contains("orchestr")
+            || promptLower.contains("cinematic")
+            || promptLower.contains("french horn")
+            || promptLower.contains("timpani")
+            || promptLower.contains("cello")
+            || promptLower.contains("violin")
+            || promptLower.contains("strings")
+            || promptLower.contains("brass"))
+        {
+            songGenre = "cinematic";
+        }
+    }
+
+    const juce::String rawKey = currentSongKey.trim().isNotEmpty()
+        ? currentSongKey.trim()
+        : appState.getKey().trim();
+    const auto splitKm = splitCompoundKeyAndMode(rawKey, currentSongMode);
+
+    juce::StringArray sectionParts;
+    const auto sections = extractSongSectionsForCritique(nullptr);
+    for (const auto& sec : sections)
+    {
+        const juce::String label = sec.name.trim().isNotEmpty() ? sec.name.trim() : sec.sectionType.trim();
+        sectionParts.add("Bars " + juce::String(juce::jmax(1, sec.startBar)) + "-"
+                         + juce::String(juce::jmax(sec.startBar, sec.endBar))
+                         + (label.isNotEmpty() ? (" " + label) : juce::String()));
+    }
+
+    juce::StringArray activeTrackNames;
+    auto mixerNode = ps.getMixerNode();
+    if (mixerNode.isValid())
+    {
+        for (const auto& child : mixerNode)
+        {
+            if (!child.hasType(Project::IDs::TRACK))
+                continue;
+            const juce::String tName = child.getProperty(Project::IDs::name).toString().trim();
+            if (tName.isNotEmpty())
+                activeTrackNames.add(tName);
+        }
+    }
+
+    const juce::String role = inferStemRoleFromTrackName(trackName);
+    const juce::String genreLower = songGenre.toLowerCase();
+    const bool isOrchestralGenre = genreLower.contains("orchestr")
+        || genreLower.contains("symphon")
+        || genreLower.contains("cinematic")
+        || genreLower.contains("classical")
+        || genreLower.contains("film");
+    const bool hasPureRhythm = (visualizationPanel != nullptr && visualizationPanel->hasPureRhythmSectionTracks());
+    const juce::String defaultConditioningMode = (isOrchestralGenre || !hasPureRhythm)
+        ? juce::String("prompt_only")
+        : juce::String("drums_bass_only");
+
+    PromptPanel::StemRefineContext ctx;
+    ctx.projectTrackIndex = resolvedTrackIdx;
+    ctx.audioTrackId = resolvedAudioTrackId;
+    ctx.clipOrdinal = chosenOrdinal;
+    ctx.trackName = trackName;
+    ctx.role = role;
+    ctx.startBar = startBar;
+    ctx.durationBars = durationBars;
+    ctx.approxLufs = approxLufs;
+    ctx.peakDbfs = peakDbfs;
+    ctx.conditioningMode = defaultConditioningMode;
+    ctx.songGenre = songGenre;
+    ctx.songBpm = static_cast<int>(std::round(bpm));
+    ctx.songKey = splitKm.key;
+    ctx.songMode = splitKm.mode;
+    ctx.songPrompt = effectiveSongPrompt;
+    ctx.songSectionsSummary = sectionParts.joinIntoString("; ");
+    ctx.activeTracksSummary = activeTrackNames.joinIntoString(", ");
+
+    promptPanel->triggerAgenticStemRefine(ctx);
+}
+
+bool MainComponent::replaceNeuralStemAudioClipInPlace(int projectTrackIdx,
+                                                      int clipOrdinal,
+                                                      const juce::String& role,
+                                                      const juce::File& audioFile,
+                                                      int startBar,
+                                                      double bpm)
+{
+    std::unique_ptr<juce::AudioFormatReader> reader(audioFile.existsAsFile()
+        ? audioEngine.getAudioFormatManager().createReaderFor(audioFile)
+        : nullptr);
+    if (reader == nullptr || reader->sampleRate <= 0.0 || reader->lengthInSamples <= 0)
+        return false;
+
+    const double durationSec = static_cast<double>(reader->lengthInSamples) / reader->sampleRate;
+    const juce::String roleTitle = formatNeuralStemRoleTitle(role);
+    const int bar = juce::jmax(1, startBar);
+    const double safeBpm = bpm > 0.0 ? bpm : 120.0;
+    const double startBeats = static_cast<double>(bar - 1) * 4.0;
+
+    auto& ps = appState.getProjectState();
+    auto trackNode = (projectTrackIdx >= 0) ? ps.findTrackNode(projectTrackIdx) : juce::ValueTree();
+    if (!trackNode.isValid() || !Project::ProjectState::isAudioTrack(trackNode))
+        return addNeuralStemAudioTrack(role, audioFile, startBar, bpm, false);
+
+    juce::ValueTree targetClipNode;
+    auto clipsNode = trackNode.getChildWithName(Project::IDs::AUDIO_CLIPS);
+    if (clipsNode.isValid())
+    {
+        int ordinal = 0;
+        for (auto child : clipsNode)
+        {
+            if (!child.hasType(Project::IDs::AUDIO_CLIP))
+                continue;
+            if (!targetClipNode.isValid())
+                targetClipNode = child;
+            if (ordinal == clipOrdinal)
+            {
+                targetClipNode = child;
+                break;
+            }
+            ++ordinal;
+        }
+    }
+
+    juce::String clipIdStr;
+    if (targetClipNode.isValid())
+    {
+        targetClipNode.setProperty(Project::IDs::path, audioFile.getFullPathName(), nullptr);
+        targetClipNode.setProperty(Project::IDs::durationSeconds, durationSec, nullptr);
+        targetClipNode.setProperty(Project::IDs::recordedBpm, safeBpm, nullptr);
+        targetClipNode.setProperty(Project::IDs::startBeats, startBeats, nullptr);
+        targetClipNode.setProperty(Project::IDs::sourceOffsetSeconds, 0.0, nullptr);
+        targetClipNode.setProperty(Project::IDs::gainDb, 0.0, nullptr);
+        clipIdStr = targetClipNode.getProperty(Project::IDs::clipId).toString();
+    }
+    else
+    {
+        auto clipNode = ps.addAudioClip(projectTrackIdx, {}, "Neural " + roleTitle,
+                                        audioFile.getFullPathName(), startBeats, safeBpm, 0.0, durationSec);
+        clipIdStr = clipNode.getProperty(Project::IDs::clipId).toString();
+    }
+
+    hydrateAudioTracksFromProjectState(false);
+    applyAutoLevelGainToStemClip(projectTrackIdx, clipIdStr);
+    if (visualizationPanel != nullptr)
+    {
+        visualizationPanel->refreshArrangementView();
+        visualizationPanel->refreshAudioStemInspectorFromProjectState();
+    }
+    notifyNeuralStemStatus("Replaced Neural " + roleTitle + " stem in-place", AppColours::success);
     return true;
 }
 

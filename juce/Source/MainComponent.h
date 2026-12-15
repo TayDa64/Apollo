@@ -893,6 +893,14 @@ private:
                                  int startBar,
                                  double bpm,
                                  bool muteMatchingMidiTrack = false);
+    void handleRefineStemRequested(int projectTrackIdx, int audioTrackId, int clipOrdinal);
+    bool replaceNeuralStemAudioClipInPlace(int projectTrackIdx,
+                                           int clipOrdinal,
+                                           const juce::String& role,
+                                           const juce::File& audioFile,
+                                           int startBar,
+                                           double bpm);
+    static juce::String inferStemRoleFromTrackName(const juce::String& trackName);
 
     juce::StringArray muteMatchingMidiTracksForStemRole(const juce::String& role)
     {
@@ -1117,12 +1125,15 @@ private:
                                bool usingBed)
     {
         const juce::String roleTitle = formatNeuralStemRoleTitle(role);
+        const int replaceTrackIdx = req.replaceProjectTrackIndex;
+        const int replaceClipOrd = req.replaceClipOrdinal;
         const juce::String suffix = usingBed
             ? (mode == "drums_bass_only"
                 ? " (conditioned on Drums+Bass bed)..."
                 : (mode == "rhythm_bed" ? " (conditioned on rhythm bed)..." : " (conditioned on full mix)..."))
             : "...";
-        const juce::String generatingMsg = "Generating Neural " + roleTitle + " stem" + suffix;
+        const juce::String generatingMsg = (replaceTrackIdx >= 0 ? "Refining Neural " : "Generating Neural ")
+            + roleTitle + " stem" + suffix;
         if (!isNeuralStemGenerating)
             neuralStemPulseStartMs = juce::Time::getMillisecondCounterHiRes();
         isNeuralStemGenerating = true;
@@ -1162,7 +1173,7 @@ private:
         const bool muteMatching = req.muteMatchingMidiTrack;
 
         juce::Component::SafePointer<MainComponent> safeThis(this);
-        juce::Thread::launch([safeThis, endpoint, reqId, payload, role, startBar, bpm, bedFile, muteMatching, generatingMsg]() {
+        juce::Thread::launch([safeThis, endpoint, reqId, payload, role, startBar, bpm, bedFile, muteMatching, replaceTrackIdx, replaceClipOrd, generatingMsg]() {
             ensureLocalStemServerReadyForGenerate(safeThis, endpoint);
             if (safeThis == nullptr)
                 return;
@@ -1171,7 +1182,7 @@ private:
                     safeThis->notifyNeuralStemStatus(generatingMsg, AppColours::info, false);
             });
             const auto resp = postNeuralStemRpcSync(endpoint, reqId, payload, 360000);
-            juce::MessageManager::callAsync([safeThis, resp, role, startBar, bpm, bedFile, muteMatching]() {
+            juce::MessageManager::callAsync([safeThis, resp, role, startBar, bpm, bedFile, muteMatching, replaceTrackIdx, replaceClipOrd]() {
                 if (bedFile != juce::File())
                     bedFile.deleteFile();
                 if (safeThis == nullptr)
@@ -1187,7 +1198,15 @@ private:
                 const juce::String audioPath = (resp.ok && resObj != nullptr && (bool)resObj->getProperty("ok"))
                     ? resObj->getProperty("audio_path").toString()
                     : juce::String();
-                if (audioPath.isEmpty() || !safeThis->addNeuralStemAudioTrack(role, juce::File(audioPath), startBar, bpm, muteMatching))
+                bool applied = false;
+                if (audioPath.isNotEmpty())
+                {
+                    if (replaceTrackIdx >= 0)
+                        applied = safeThis->replaceNeuralStemAudioClipInPlace(replaceTrackIdx, replaceClipOrd, role, juce::File(audioPath), startBar, bpm);
+                    else
+                        applied = safeThis->addNeuralStemAudioTrack(role, juce::File(audioPath), startBar, bpm, muteMatching);
+                }
+                if (!applied)
                     safeThis->notifyNeuralStemStatus(formatNeuralStemFailure(resp), AppColours::warning);
             });
         });

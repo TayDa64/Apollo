@@ -1199,6 +1199,10 @@ VisualizationPanel::VisualizationPanel(AppState& state, mmg::AudioEngine& engine
     audioStemInspector->onTransportLoopStemToggled = [this](int trackIdx, int clipOrdinal, bool shouldLoopStemRange) {
         handleTransportLoopStemToggled(trackIdx, clipOrdinal, shouldLoopStemRange);
     };
+    audioStemInspector->onRefineStemRequested = [this](int trackIdx, int clipId) {
+        if (onRefineStemRequested)
+            onRefineStemRequested(trackIdx, boundAudioStemTrackId, clipId);
+    };
     audioStemInspector->onChopPreviewRequested = [this](int trackIdx,
                                                         int clipOrdinal,
                                                         const UI::AudioStemInspector::StemChopUiOptions& opts) {
@@ -1678,6 +1682,8 @@ VisualizationPanel::~VisualizationPanel()
     {
         audioStemInspector->onPopOutToggled = nullptr;
         audioStemInspector->onAuditionToggled = nullptr;
+        audioStemInspector->onTransportLoopStemToggled = nullptr;
+        audioStemInspector->onRefineStemRequested = nullptr;
         audioStemInspector->onOpenFxChainClicked = nullptr;
         audioStemInspector->onOpenInArrangeClicked = nullptr;
         audioStemInspector->onCollapsedToggled = nullptr;

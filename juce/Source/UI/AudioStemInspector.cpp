@@ -379,6 +379,17 @@ AudioStemInspector::AudioStemInspector()
     };
     addAndMakeVisible(transportLoopStemButton);
 
+    refineStemButton.setWantsKeyboardFocus(false);
+    refineStemButton.getProperties().set("fontSize", 10.5);
+    refineStemButton.setTooltip("Ask Producer Agent to brainstorm & refine this stem using full song context");
+    refineStemButton.onClick = [this]() {
+        if (isUpdatingControls)
+            return;
+        if (onRefineStemRequested)
+            onRefineStemRequested(boundState.projectTrackIndex, boundState.primaryClipId);
+    };
+    addAndMakeVisible(refineStemButton);
+
     muteButton.setWantsKeyboardFocus(false);
     muteButton.setClickingTogglesState(true);
     muteButton.setTooltip("Mute this audio/stem track.");
@@ -1024,6 +1035,12 @@ void AudioStemInspector::clickTransportLoopStemForTest()
         transportLoopStemButton.onClick();
 }
 
+void AudioStemInspector::clickRefineStemForTest()
+{
+    if (refineStemButton.isEnabled() && refineStemButton.onClick)
+        refineStemButton.onClick();
+}
+
 void AudioStemInspector::triggerChopToPadsForTest(const StemChopUiOptions& opts)
 {
     if (boundState.primaryClipId < 0)
@@ -1552,6 +1569,15 @@ void AudioStemInspector::updateButtonStyles()
                                       transportLoopStemActive ? juce::Colours::black : AppColours::mpcAmber);
     transportLoopStemButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
 
+    refineStemButton.setColour(juce::TextButton::buttonColourId,
+                               AppColours::secondary.withAlpha(0.26f));
+    refineStemButton.setColour(juce::TextButton::buttonOnColourId,
+                               AppColours::secondary.withAlpha(0.42f));
+    refineStemButton.setColour(juce::TextButton::textColourOffId,
+                               AppColours::categorySynths);
+    refineStemButton.setColour(juce::TextButton::textColourOnId,
+                               juce::Colours::white);
+
     styleTogglePill(muteButton, boundState.muted,
                     AppColours::error.withAlpha(0.32f), AppColours::error.brighter(0.3f));
     styleTogglePill(soloButton, boundState.soloed,
@@ -1680,6 +1706,16 @@ void AudioStemInspector::paint(juce::Graphics& g)
         g.fillRoundedRectangle(loopletBarBounds.toFloat(), 4.0f);
         g.setColour(AppColours::borderSubtle);
         g.drawRoundedRectangle(loopletBarBounds.toFloat().reduced(0.5f), 4.0f, 1.0f);
+    }
+}
+
+void AudioStemInspector::paintOverChildren(juce::Graphics& g)
+{
+    if (refineStemButton.isVisible() && !refineStemButton.getBounds().isEmpty())
+    {
+        const auto r = refineStemButton.getBounds().toFloat().reduced(0.5f, 0.5f);
+        g.setColour(AppColours::categorySynths.withAlpha(refineStemButton.isEnabled() ? 0.72f : 0.25f));
+        g.drawRoundedRectangle(r, 4.0f, 1.0f);
     }
 }
 
@@ -2044,7 +2080,7 @@ void AudioStemInspector::resized()
         }
         const int fullChopW = juce::jmax(72, juce::GlyphArrangement::getStringWidthInt(chopFont, "-> 16 Pads") + 14);
         const int shortChopW = juce::jmax(52, juce::GlyphArrangement::getStringWidthInt(chopFont, "16 Pads") + 12);
-        if (hdr.getWidth() >= fullChopW + 330)
+        if (hdr.getWidth() >= fullChopW + 410)
         {
             if (chopToPadsButton.getButtonText() != "-> 16 Pads")
                 chopToPadsButton.setButtonText("-> 16 Pads");
@@ -2052,7 +2088,7 @@ void AudioStemInspector::resized()
             chopToPadsButton.setBounds(hdr.removeFromRight(fullChopW));
             hdr.removeFromRight(4);
         }
-        else if (hdr.getWidth() >= shortChopW + 300)
+        else if (hdr.getWidth() >= shortChopW + 390)
         {
             if (chopToPadsButton.getButtonText() != "16 Pads")
                 chopToPadsButton.setButtonText("16 Pads");
@@ -2086,6 +2122,30 @@ void AudioStemInspector::resized()
     muteButton.setVisible(true);
     muteButton.setBounds(hdr.removeFromRight(22));
     hdr.removeFromRight(4);
+
+    // 1-click Agentic Refine pill (violet AI accent, right beside Loop Stem)
+    {
+        auto refineFont = getLookAndFeel().getTextButtonFont(refineStemButton, hdr.getHeight());
+        if (refineStemButton.getProperties().contains("fontSize"))
+        {
+            const float customSize = static_cast<float>(refineStemButton.getProperties().getWithDefault("fontSize", 0.0));
+            if (customSize > 4.0f)
+                refineFont = refineFont.withHeight(customSize);
+        }
+        const int refineW = juce::jmax(52, juce::GlyphArrangement::getStringWidthInt(refineFont, "Refine") + 14);
+        if (hdr.getWidth() >= refineW)
+        {
+            refineStemButton.setVisible(true);
+            refineStemButton.setBounds(hdr.removeFromRight(refineW));
+            if (hdr.getWidth() >= 4)
+                hdr.removeFromRight(4);
+        }
+        else
+        {
+            refineStemButton.setVisible(false);
+            refineStemButton.setBounds({});
+        }
+    }
 
     // 1-click arrangement transport Loop Stem toggle (distinct from clip-internal LOOP drawer)
     {
