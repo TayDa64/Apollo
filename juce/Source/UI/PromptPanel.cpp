@@ -81,7 +81,8 @@ public:
                     const juce::String& secondaryActionText = {},
                     const juce::String& streamReqId = {})
         : role(r), headerText(header), body(bodyText),
-          suggestedPrompt(suggestedPromptText), streamingRequestId(streamReqId),
+          suggestedPrompt(PromptPanel::sanitizeSuggestedPrompt(suggestedPromptText)),
+          streamingRequestId(streamReqId),
           createdAtMs(juce::Time::currentTimeMillis())
     {
         if (streamingRequestId.isNotEmpty())
@@ -260,11 +261,57 @@ public:
             headerText = newHeader;
         if (finalBody.isNotEmpty())
             body = finalBody;
-        suggestedPrompt = newSuggestedPrompt;
+        suggestedPrompt = PromptPanel::sanitizeSuggestedPrompt(newSuggestedPrompt);
         rebuildActionButtons(primaryText, secondaryText, tertiaryText);
         resized();
         repaint();
     }
+
+    void enableRevertRegenerationButton(std::function<void()> onRevertCb)
+    {
+        onRevertAction = std::move(onRevertCb);
+        if (revertBtn == nullptr)
+        {
+            revertBtn = std::make_unique<juce::TextButton>("Revert");
+            revertBtn->setColour(juce::TextButton::buttonColourId, AppColours::warning.darker(0.35f));
+            revertBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            revertBtn->setTooltip("Restore MIDI and Master WAV from before this regeneration");
+            revertBtn->getProperties().set("fontSize", 11.5f);
+            revertBtn->onClick = [this]() { triggerRevertAction(); };
+            addAndMakeVisible(*revertBtn);
+        }
+        else
+        {
+            revertBtn->setButtonText("Revert");
+            revertBtn->setColour(juce::TextButton::buttonColourId, AppColours::warning.darker(0.35f));
+            revertBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+            revertBtn->setEnabled(true);
+            revertBtn->setVisible(true);
+        }
+        resized();
+        repaint();
+    }
+
+    void triggerRevertAction()
+    {
+        if (revertBtn == nullptr || !revertBtn->isEnabled())
+            return;
+        revertBtn->setEnabled(false);
+        revertBtn->setButtonText("Reverted");
+        revertBtn->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+        revertBtn->setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+        if (onRevertAction)
+            onRevertAction();
+        if (onLayoutChanged)
+            onLayoutChanged();
+        resized();
+        repaint();
+    }
+
+    bool hasRevertButton() const { return revertBtn != nullptr; }
+    bool isRevertButtonVisible() const { return revertBtn != nullptr && revertBtn->isVisible(); }
+    bool isRevertButtonEnabled() const { return revertBtn != nullptr && revertBtn->isEnabled(); }
+    juce::String getRevertButtonLabel() const { return revertBtn != nullptr ? revertBtn->getButtonText() : juce::String(); }
 
     bool matchesStreamRequest(const juce::String& reqId) const
     {
@@ -611,66 +658,149 @@ public:
         onRepairHighlighted(selectedBinaryLabel, opinion, secNames, barRanges, tracks);
     }
 
-    int getPreferredHeight(int width) const
+    struct LayoutGeometry
     {
-        const int innerW = juce::jmax(120, width - 24);
-        const int bodyLines = estimateWrappedLines(body, innerW, 12.0f);
-        int h = 8 + 16 + (bodyLines * 16) + 4;
+        int innerW = 120;
+        int headerTop = 6;
+        int headerHeight = 16;
+        int bodyTop = 22;
+        int bodyHeight = 0;
+        int bodyBottom = 22;
+        int bodyGapAfter = 4;
+        int toolPillTop = 26;
+        int toolDetailsTop = 48;
+        int toolDetailsHeight = 0;
+        int promptBoxTop = 0;
+        int promptBoxHeight = 0;
+        int promptBoxBottom = 0;
+        int diagRowTop = 0;
+        int totalHeight = 48;
+    };
 
+    static juce::TextLayout buildWrappedTextLayout(const juce::String& text,
+                                                   float fontSize,
+                                                   juce::Colour colour,
+                                                   int maxWidthPx)
+    {
+        juce::TextLayout layout;
+        if (text.isEmpty())
+            return layout;
+
+        juce::AttributedString attrStr;
+        attrStr.setWordWrap(juce::AttributedString::WordWrap::byWord);
+        attrStr.setLineSpacing(2.0f);
+        attrStr.setJustification(juce::Justification::topLeft);
+        attrStr.append(text, juce::Font(juce::FontOptions(fontSize)), colour);
+        layout.createLayout(attrStr, (float)juce::jmax(40, maxWidthPx));
+        return layout;
+    }
+
+    static int measureWrappedTextHeight(const juce::String& text,
+                                        float fontSize,
+                                        int maxWidthPx)
+    {
+        if (text.isEmpty())
+            return 0;
+        const auto layout = buildWrappedTextLayout(text, fontSize, AppColours::textPrimary, maxWidthPx);
+        return static_cast<int>(std::ceil(layout.getHeight())) + 2;
+    }
+
+    LayoutGeometry computeLayoutGeometry(int width) const
+    {
+        LayoutGeometry geom;
+        geom.innerW = juce::jmax(120, width - 24);
+        int y = 6; // matches getLocalBounds().reduced(10, 6) top padding
+
+        geom.headerTop = y;
+        geom.headerHeight = 16;
+        y += geom.headerHeight;
+
+        geom.bodyTop = y;
+        geom.bodyHeight = measureWrappedTextHeight(body, 12.0f, geom.innerW);
+        geom.bodyBottom = geom.bodyTop + geom.bodyHeight;
+        geom.bodyGapAfter = 4;
+        y = geom.bodyBottom + geom.bodyGapAfter;
+
+        geom.toolPillTop = y;
         if (!toolActivities.empty())
         {
-            h += 22;
+            y += 22;
             if (toolsExpanded)
-                h += (int)toolActivities.size() * 19 + 6;
+            {
+                geom.toolDetailsTop = y;
+                geom.toolDetailsHeight = (int)toolActivities.size() * 19 + 6;
+                y += geom.toolDetailsHeight;
+            }
         }
 
         if (suggestedPrompt.isNotEmpty())
         {
-            const int promptLines = estimateWrappedLines(suggestedPrompt, innerW - 12, 11.2f);
-            h += 10 + (promptLines * 15) + 6;
+            y += 3;
+            const int promptInnerW = juce::jmax(40, geom.innerW - 12);
+            const int promptTextH = measureWrappedTextHeight(suggestedPrompt, 11.2f, promptInnerW);
+            geom.promptBoxTop = y;
+            geom.promptBoxHeight = promptTextH + 10;
+            geom.promptBoxBottom = geom.promptBoxTop + geom.promptBoxHeight;
+            y = geom.promptBoxBottom + 3;
         }
+
         if (hasDiagnostic)
         {
-            h += 24;
+            y += 3;
+            geom.diagRowTop = y;
+            y += 21;
             if (diagnosticFaultSummary.isNotEmpty())
-                h += 15;
+                y += 15;
         }
+
         if (audioAuditSummary.isNotEmpty())
-            h += 15;
+            y += 15;
+
         if (proposalCard)
         {
-            const int diffCount = (int)proposalData.diffLines.size() + proposalData.negativePatternNotes.size();
-            if (diffCount > 0)
-                h += juce::jmin(8, diffCount) * 15 + 12;
+            const int totalDiffLines = (int)proposalData.diffLines.size() + proposalData.negativePatternNotes.size();
+            if (totalDiffLines > 0)
+            {
+                y += 3;
+                const int visibleLines = juce::jmin(8, totalDiffLines);
+                y += visibleLines * 15 + 8;
+            }
             if (proposalData.hasPareto)
-                h += 16;
+                y += 2 + 15;
         }
-        if (usageBadgeText.isNotEmpty())
-            h += 16;
 
-        const int actionH = measureWrappedButtonsHeight(collectActionButtons(), innerW, 24, 5, 4);
+        if (usageBadgeText.isNotEmpty())
+            y += 2 + 15;
+
+        const int actionH = measureWrappedButtonsHeight(collectActionButtons(), geom.innerW, 24, 5, 4);
         if (actionH > 0)
-            h += actionH + 6;
+            y += 6 + actionH;
 
         if (critiqueEnabled)
         {
-            h += 26;
+            y += 4 + 22;
             if (critiqueExpanded)
             {
-                const int secH = measureWrappedButtonsHeight(collectOwnedButtons(sectionChipButtons), innerW, 20, 4, 3);
-                const int trkH = measureWrappedButtonsHeight(collectOwnedButtons(trackChipButtons), innerW, 20, 4, 3);
-                const int submitH = measureWrappedButtonsHeight(collectCritiqueSubmitButtons(), innerW, 24, 5, 4);
-                h += 4;
-                if (secH > 0) h += secH + 4;
-                if (trkH > 0) h += trkH + 4;
-                h += 50 + 4 + submitH + 2;
+                const int secH = measureWrappedButtonsHeight(collectOwnedButtons(sectionChipButtons), geom.innerW, 20, 4, 3);
+                const int trkH = measureWrappedButtonsHeight(collectOwnedButtons(trackChipButtons), geom.innerW, 20, 4, 3);
+                const int submitH = measureWrappedButtonsHeight(collectCritiqueSubmitButtons(), geom.innerW, 24, 5, 4);
+                if (secH > 0) y += 4 + secH;
+                if (trkH > 0) y += 4 + trkH;
+                y += 4 + 50 + 4 + submitH;
             }
         }
 
         if (!starterButtons.isEmpty())
-            h += starterButtons.size() * 25 + 4;
+            y += 4 + starterButtons.size() * 25;
 
-        return juce::jmax(48, h);
+        y += 6; // bottom padding matching getLocalBounds().reduced(10, 6)
+        geom.totalHeight = juce::jmax(48, y);
+        return geom;
+    }
+
+    int getPreferredHeight(int width) const
+    {
+        return computeLayoutGeometry(width).totalHeight;
     }
 
     void paint(juce::Graphics& g) override
@@ -718,21 +848,28 @@ public:
 
         auto textArea = getLocalBounds().reduced(10, 6);
         textArea.removeFromLeft(4);
+        const auto geom = computeLayoutGeometry(getWidth());
+        const int drawW = juce::jmax(40, textArea.getWidth());
 
         // Header badge
         juce::String displayHeader = headerText;
         if (streamingActive)
             displayHeader += "  [Streaming...]";
         g.setColour(accent);
-        g.setFont(juce::Font(11.5f, juce::Font::bold));
-        g.drawFittedText(displayHeader, textArea.removeFromTop(16), juce::Justification::centredLeft, 1);
+        g.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+        g.drawFittedText(displayHeader, textArea.removeFromTop(geom.headerHeight), juce::Justification::centredLeft, 1);
 
-        // Body text
-        const int bodyLines = estimateWrappedLines(body, textArea.getWidth(), 12.0f);
-        auto bodyArea = textArea.removeFromTop(bodyLines * 16 + 2);
-        g.setColour(AppColours::textPrimary);
-        g.setFont(juce::Font(12.0f));
-        g.drawMultiLineText(body, bodyArea.getX(), bodyArea.getY() + 12, bodyArea.getWidth());
+        // Body text (exact TextLayout height + strict clip region so text can never overflow)
+        auto bodyArea = textArea.removeFromTop(geom.bodyHeight);
+        if (body.isNotEmpty() && geom.bodyHeight > 0)
+        {
+            const auto bodyLayout = buildWrappedTextLayout(body, 12.0f, AppColours::textPrimary, drawW);
+            g.saveState();
+            g.reduceClipRegion(bodyArea);
+            bodyLayout.draw(g, bodyArea.toFloat());
+            g.restoreState();
+        }
+        textArea.removeFromTop(geom.bodyGapAfter);
 
         // Collapsible tool activity details (pill button itself is laid out in resized())
         if (!toolActivities.empty())
@@ -740,14 +877,14 @@ public:
             textArea.removeFromTop(22);
             if (toolsExpanded)
             {
-                auto detailBox = textArea.removeFromTop((int)toolActivities.size() * 19 + 6);
+                auto detailBox = textArea.removeFromTop(geom.toolDetailsHeight);
                 g.setColour(AppColours::background.withAlpha(0.65f));
                 g.fillRoundedRectangle(detailBox.toFloat(), 5.0f);
                 g.setColour(AppColours::border.withAlpha(0.75f));
                 g.drawRoundedRectangle(detailBox.toFloat().reduced(0.5f), 5.0f, 1.0f);
 
                 auto inner = detailBox.reduced(6, 3);
-                g.setFont(juce::Font(11.0f));
+                g.setFont(juce::Font(juce::FontOptions(11.0f)));
                 for (const auto& t : toolActivities)
                 {
                     auto row = inner.removeFromTop(19);
@@ -771,15 +908,20 @@ public:
         if (suggestedPrompt.isNotEmpty())
         {
             textArea.removeFromTop(3);
-            const int promptLines = estimateWrappedLines(suggestedPrompt, textArea.getWidth() - 12, 11.2f);
-            auto boxArea = textArea.removeFromTop(promptLines * 15 + 10);
+            auto boxArea = textArea.removeFromTop(geom.promptBoxHeight);
             g.setColour(AppColours::background.withAlpha(0.75f));
             g.fillRoundedRectangle(boxArea.toFloat(), 5.0f);
             g.setColour(AppColours::border);
             g.drawRoundedRectangle(boxArea.toFloat().reduced(0.5f), 5.0f, 1.0f);
-            g.setColour(AppColours::textSecondary);
-            g.setFont(juce::Font(11.2f));
-            g.drawMultiLineText(suggestedPrompt, boxArea.getX() + 6, boxArea.getY() + 13, boxArea.getWidth() - 12);
+
+            auto promptRect = boxArea.reduced(6, 5);
+            const auto promptLayout = buildWrappedTextLayout(suggestedPrompt, 11.2f, AppColours::textSecondary,
+                                                             juce::jmax(40, promptRect.getWidth()));
+            g.saveState();
+            g.reduceClipRegion(promptRect);
+            promptLayout.draw(g, promptRect.toFloat());
+            g.restoreState();
+            textArea.removeFromTop(3);
         }
 
         // Optional compact VerifierDiagnostic badge row (Slice 5A)
@@ -880,27 +1022,18 @@ public:
     {
         auto area = getLocalBounds().reduced(10, 6);
         area.removeFromLeft(4);
+        const auto geom = computeLayoutGeometry(getWidth());
 
         // Position collapsible tool pill right beneath body text
-        const int bodyLines = estimateWrappedLines(body, area.getWidth(), 12.0f);
-        int cursorY = area.getY() + 16 + (bodyLines * 16) + 2;
         if (toolPillBtn != nullptr && !toolActivities.empty())
         {
             const int pillW = juce::jmin(area.getWidth(), 148);
-            toolPillBtn->setBounds(area.getX(), cursorY, pillW, 19);
-            cursorY += 22;
-            if (toolsExpanded)
-                cursorY += (int)toolActivities.size() * 19 + 6;
-        }
-        if (suggestedPrompt.isNotEmpty())
-        {
-            const int promptLines = estimateWrappedLines(suggestedPrompt, area.getWidth() - 12, 11.2f);
-            cursorY += 3 + promptLines * 15 + 10;
+            toolPillBtn->setBounds(area.getX(), geom.toolPillTop, pillW, 19);
         }
         if (hasDiagnostic && repairBtn != nullptr && repairBtn->isVisible())
         {
             const int btnW = 58;
-            repairBtn->setBounds(area.getRight() - btnW, cursorY + 3, btnW, 20);
+            repairBtn->setBounds(area.getRight() - btnW, geom.diagRowTop, btnW, 20);
         }
 
         // Bottom-up layout for interactive footer rows
@@ -912,6 +1045,7 @@ public:
                 btn->setBounds(chipStack.removeFromTop(22));
                 chipStack.removeFromTop(3);
             }
+            area.removeFromBottom(4);
         }
 
         // Slice 7 (#6 & #7b): Critique controls anchored cleanly at bottom of generation card
@@ -971,6 +1105,7 @@ public:
     std::function<void()> onSecondaryAction;
     std::function<void()> onTertiaryAction;
     std::function<void()> onRepairAction;
+    std::function<void()> onRevertAction;
     std::function<void()> onLayoutChanged;
     std::function<void(int binaryLabel)> onQuickFeedback;
     std::function<void(const juce::StringArray&,
@@ -994,6 +1129,7 @@ private:
         if (primaryBtn != nullptr) out.push_back(primaryBtn.get());
         if (secondaryBtn != nullptr) out.push_back(secondaryBtn.get());
         if (tertiaryBtn != nullptr) out.push_back(tertiaryBtn.get());
+        if (revertBtn != nullptr) out.push_back(revertBtn.get());
         return out;
     }
 
@@ -1138,7 +1274,7 @@ private:
             primaryBtn->setColour(juce::TextButton::buttonColourId, AppColours::primary);
             primaryBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
             primaryBtn->getProperties().set("fontSize", 11.5f);
-            primaryBtn->onClick = [this]() { if (onPrimaryAction) onPrimaryAction(); };
+            primaryBtn->onClick = [this]() { if (auto cb = onPrimaryAction) cb(); };
             addAndMakeVisible(*primaryBtn);
         }
         if (secondaryActionText.isNotEmpty())
@@ -1147,7 +1283,7 @@ private:
             secondaryBtn->setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
             secondaryBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
             secondaryBtn->getProperties().set("fontSize", 11.5f);
-            secondaryBtn->onClick = [this]() { if (onSecondaryAction) onSecondaryAction(); };
+            secondaryBtn->onClick = [this]() { if (auto cb = onSecondaryAction) cb(); };
             addAndMakeVisible(*secondaryBtn);
         }
         if (tertiaryActionText.isNotEmpty())
@@ -1156,7 +1292,7 @@ private:
             tertiaryBtn->setColour(juce::TextButton::buttonColourId, AppColours::surface.brighter(0.08f));
             tertiaryBtn->setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
             tertiaryBtn->getProperties().set("fontSize", 11.5f);
-            tertiaryBtn->onClick = [this]() { if (onTertiaryAction) onTertiaryAction(); };
+            tertiaryBtn->onClick = [this]() { if (auto cb = onTertiaryAction) cb(); };
             addAndMakeVisible(*tertiaryBtn);
         }
     }
@@ -1186,24 +1322,6 @@ private:
         toolPillBtn->setButtonText(prefix + juce::String(n) + (n == 1 ? " tool activity" : " tool activities"));
     }
 
-    static int estimateWrappedLines(const juce::String& text, int availWidth, float fontSize)
-    {
-        if (text.isEmpty() || availWidth <= 20)
-            return 1;
-        const float approxCharW = fontSize * 0.54f;
-        const int charsPerLine = juce::jmax(12, (int)((float)availWidth / approxCharW));
-        int totalLines = 0;
-        auto paragraphs = juce::StringArray::fromLines(text);
-        for (const auto& para : paragraphs)
-        {
-            if (para.isEmpty())
-                totalLines += 1;
-            else
-                totalLines += juce::jmax(1, (para.length() + charsPerLine - 1) / charsPerLine);
-        }
-        return juce::jlimit(1, 20, totalLines);
-    }
-
     Role role;
     juce::String headerText;
     juce::String body;
@@ -1224,6 +1342,7 @@ private:
     std::vector<ToolActivityItem> toolActivities;
     std::unique_ptr<juce::TextButton> toolPillBtn;
     std::unique_ptr<juce::TextButton> repairBtn;
+    std::unique_ptr<juce::TextButton> revertBtn;
     std::unique_ptr<juce::TextButton> primaryBtn;
     std::unique_ptr<juce::TextButton> secondaryBtn;
     std::unique_ptr<juce::TextButton> tertiaryBtn;
@@ -2424,8 +2543,9 @@ juce::var PromptPanel::buildAgentThreadsJsonVar() const
             mObj->setProperty("header", m.header);
             mObj->setProperty("text", m.body);
             mObj->setProperty("body", m.body);
-            if (m.suggestedPrompt.isNotEmpty())
-                mObj->setProperty("suggested_prompt", m.suggestedPrompt);
+            const juce::String cleanPrompt = sanitizeSuggestedPrompt(m.suggestedPrompt);
+            if (cleanPrompt.isNotEmpty())
+                mObj->setProperty("suggested_prompt", cleanPrompt);
             if (m.providerId.isNotEmpty())
                 mObj->setProperty("provider_id", m.providerId);
             if (m.timestampIso.isNotEmpty())
@@ -2559,7 +2679,7 @@ bool PromptPanel::loadAgentThreadsFromVar(const juce::var& rootVar, bool persist
                 juce::String body = mObj->getProperty("body").toString();
                 if (body.isEmpty())
                     body = mObj->getProperty("text").toString();
-                juce::String suggestedPrompt = mObj->getProperty("suggested_prompt").toString();
+                juce::String suggestedPrompt = sanitizeSuggestedPrompt(mObj->getProperty("suggested_prompt").toString());
                 juce::String msgProv = mObj->getProperty("provider_id").toString();
                 juce::String tsIso = mObj->getProperty("timestamp").toString();
                 if (tsIso.isEmpty())
@@ -3306,10 +3426,79 @@ void PromptPanel::appendRegenerationNoticeCard(const juce::String& title,
     repaint();
 }
 
-void PromptPanel::setNextCompletionCardOverride(const juce::String& title, const juce::String& body)
+void PromptPanel::setNextCompletionCardOverride(const juce::String& header,
+                                                const juce::String& body,
+                                                bool showRevertRegenButton)
 {
-    pendingCompletionCardTitle = title.trim();
+    pendingCompletionCardTitle = header.trim();
     pendingCompletionCardBody = body.trim();
+    pendingCompletionCardShowRevert = showRevertRegenButton;
+}
+
+juce::String PromptPanel::sanitizeSuggestedPrompt(const juce::String& raw)
+{
+    if (raw.isEmpty())
+        return {};
+
+    juce::String cleaned = raw;
+    const juce::String marker = "[memory:";
+
+    for (;;)
+    {
+        const int startIdx = cleaned.toLowerCase().indexOf(marker);
+        if (startIdx < 0)
+            break;
+
+        const int closeIdx = cleaned.indexOfChar(startIdx + marker.length(), ']');
+        const int removeEnd = (closeIdx >= 0) ? (closeIdx + 1) : cleaned.length();
+
+        juce::String before = cleaned.substring(0, startIdx);
+        juce::String after = cleaned.substring(removeEnd);
+
+        if (before.endsWithChar(' ') && after.startsWithChar(' '))
+            after = after.substring(1);
+        else if (before.endsWithChar('\n') && (after.startsWithChar('\n') || after.startsWith("\r\n")))
+            before = before.trimEnd();
+
+        cleaned = before + after;
+    }
+
+    return cleaned.trim();
+}
+
+juce::String PromptPanel::sanitizeSuggestedPromptForTest(const juce::String& raw)
+{
+    return sanitizeSuggestedPrompt(raw);
+}
+
+PromptPanel::ChatCardLayoutAudit PromptPanel::auditCardLayoutForTest(const juce::String& body,
+                                                                     const juce::String& suggestedPrompt,
+                                                                     int cardWidth,
+                                                                     bool withRevertButton)
+{
+    const int safeW = juce::jmax(144, cardWidth);
+    const juce::String cleanPrompt = sanitizeSuggestedPrompt(suggestedPrompt);
+    ChatMessageCard card(ChatMessageCard::Role::Agent,
+                         "Apollo Agent",
+                         body,
+                         cleanPrompt,
+                         cleanPrompt.isNotEmpty() ? "Generate This" : juce::String(),
+                         cleanPrompt.isNotEmpty() ? "Edit Prompt" : juce::String());
+    if (withRevertButton)
+        card.enableRevertRegenerationButton({});
+
+    const int prefH = card.getPreferredHeight(safeW);
+    card.setBounds(0, 0, safeW, prefH);
+    card.resized();
+
+    const auto geom = card.computeLayoutGeometry(safeW);
+    ChatCardLayoutAudit audit;
+    audit.bodyBottom = geom.bodyBottom;
+    audit.promptBoxTop = geom.promptBoxTop;
+    audit.promptBoxBottom = geom.promptBoxBottom;
+    audit.totalHeight = prefH;
+    audit.hasRevertButton = card.hasRevertButton();
+    return audit;
 }
 
 void PromptPanel::setSongSectionsForCritique(const std::vector<CritiqueSectionSpec>& sections)
@@ -3823,12 +4012,13 @@ void PromptPanel::renderPersistedThread(const juce::String& threadId)
         }
         else if (m.role == "system")
         {
-            addSystemCard(m.header.isNotEmpty() ? m.header : "Apollo", m.body, m.suggestedPrompt, {}, false);
+            addSystemCard(m.header.isNotEmpty() ? m.header : "Apollo", m.body,
+                          sanitizeSuggestedPrompt(m.suggestedPrompt), {}, false);
         }
         else
         {
             // Reconstruct persisted action cards (generate params + Set BPM tertiary action)
-            juce::String resolvedPrompt = m.suggestedPrompt;
+            juce::String resolvedPrompt = sanitizeSuggestedPrompt(m.suggestedPrompt);
             juce::String negCopy;
             juce::String genreCopy;
             int genBpmCopy = 0;
@@ -3841,7 +4031,7 @@ void PromptPanel::renderPersistedThread(const juce::String& threadId)
                 if (ac.actionType == "generate" || ac.actionType == "regenerate")
                 {
                     if (resolvedPrompt.isEmpty() && ac.prompt.isNotEmpty())
-                        resolvedPrompt = ac.prompt;
+                        resolvedPrompt = sanitizeSuggestedPrompt(ac.prompt);
                     if (negCopy.isEmpty() && ac.negativePrompt.isNotEmpty())
                         negCopy = ac.negativePrompt;
                     if (genreCopy.isEmpty() && ac.genre.isNotEmpty())
@@ -4249,9 +4439,9 @@ void PromptPanel::triggerAskAgent()
         offlineReply.providerName = "Apollo Local (Offline)";
         offlineReply.agencyMode = agencyMode;
         offlineReply.replyText = "Backend is currently offline. Prepared your prompt draft below - start or reconnect the server, then click Generate This.";
-        offlineReply.suggestedPrompt = lastActivePrompt.isNotEmpty()
+        offlineReply.suggestedPrompt = sanitizeSuggestedPrompt(lastActivePrompt.isNotEmpty()
             ? (lastActivePrompt + ", " + message)
-            : message;
+            : message);
         offlineReply.suggestedAction = "generate";
         appendAgentReply(offlineReply);
         return;
@@ -4301,19 +4491,20 @@ void PromptPanel::addSystemCard(const juce::String& title, const juce::String& b
                                 const juce::String& actionPrompt, const juce::String& actionLabel,
                                 bool persistToProject)
 {
+    const juce::String cleanActionPrompt = sanitizeSuggestedPrompt(actionPrompt);
     auto* card = chatCards.add(new ChatMessageCard(
         ChatMessageCard::Role::System,
         title,
         body,
-        actionPrompt,
-        actionLabel.isNotEmpty() ? actionLabel : (actionPrompt.isNotEmpty() ? "New Variation" : ""),
-        actionPrompt.isNotEmpty() ? "Use in Composer" : ""));
+        cleanActionPrompt,
+        actionLabel.isNotEmpty() ? actionLabel : (cleanActionPrompt.isNotEmpty() ? "New Variation" : ""),
+        cleanActionPrompt.isNotEmpty() ? "Use in Composer" : ""));
 
-    if (actionPrompt.isNotEmpty())
+    if (cleanActionPrompt.isNotEmpty())
     {
-        card->onPrimaryAction = [this, actionPrompt]() { triggerGenerate(actionPrompt); };
-        card->onSecondaryAction = [this, actionPrompt]() {
-            promptInput.setText(actionPrompt, false);
+        card->onPrimaryAction = [this, cleanActionPrompt]() { triggerGenerate(cleanActionPrompt); };
+        card->onSecondaryAction = [this, cleanActionPrompt]() {
+            promptInput.setText(cleanActionPrompt, false);
             promptInput.grabKeyboardFocus();
         };
     }
@@ -4330,7 +4521,7 @@ void PromptPanel::addSystemCard(const juce::String& title, const juce::String& b
         msg.role = "system";
         msg.header = title;
         msg.body = body;
-        msg.suggestedPrompt = actionPrompt;
+        msg.suggestedPrompt = cleanActionPrompt;
         ts.appendMessage(activeThreadId, msg);
         persistThreadsAfterMutation();
     }
@@ -4631,7 +4822,8 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         resized();
     }
 
-    const bool hasPrompt = reply.suggestedPrompt.isNotEmpty();
+    const juce::String cleanSuggestedPrompt = sanitizeSuggestedPrompt(reply.suggestedPrompt);
+    const bool hasPrompt = cleanSuggestedPrompt.isNotEmpty();
     const bool hasSuggestedBpm = (reply.suggestedBpm >= 40 && reply.suggestedBpm <= 240);
     const bool hasDawActions = !reply.dawActions.empty();
     const int dawActionCount = (int)reply.dawActions.size();
@@ -4687,7 +4879,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
     }
 
     if (belongsToActiveThread && hasPrompt)
-        lastActivePrompt = reply.suggestedPrompt;
+        lastActivePrompt = cleanSuggestedPrompt;
 
     // Persist finalized agent reply into its own .mmg ProjectState thread (never corrupting another thread)
     {
@@ -4701,7 +4893,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         msg.role = "agent";
         msg.header = header;
         msg.body = body;
-        msg.suggestedPrompt = reply.suggestedPrompt;
+        msg.suggestedPrompt = cleanSuggestedPrompt;
         msg.providerId = reply.providerId;
         msg.toolActivities = reply.toolActivities;
         msg.dawActions = reply.dawActions;
@@ -4716,8 +4908,9 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
             if (ac.actionType == "generate" || ac.actionType == "regenerate")
             {
                 hasGenerateCard = true;
+                ac.prompt = sanitizeSuggestedPrompt(ac.prompt);
                 if (ac.prompt.isEmpty() && hasPrompt)
-                    ac.prompt = reply.suggestedPrompt;
+                    ac.prompt = cleanSuggestedPrompt;
                 if (ac.negativePrompt.isEmpty() && reply.suggestedNegativePrompt.isNotEmpty())
                     ac.negativePrompt = reply.suggestedNegativePrompt;
                 if (ac.genre.isEmpty() && reply.suggestedGenre.isNotEmpty())
@@ -4742,7 +4935,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
             genCard.actionId = "persisted_gen";
             genCard.actionType = "generate";
             genCard.label = "Generate This";
-            genCard.prompt = reply.suggestedPrompt;
+            genCard.prompt = cleanSuggestedPrompt;
             genCard.negativePrompt = reply.suggestedNegativePrompt;
             genCard.genre = reply.suggestedGenre;
             genCard.bpm = hasSuggestedBpm ? reply.suggestedBpm : 0;
@@ -4858,7 +5051,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
     auto* card = findStreamingCard(reply.requestId);
     if (card != nullptr)
     {
-        card->finalizeContent(header, body, reply.suggestedPrompt, primaryText, secondaryText, tertiaryText);
+        card->finalizeContent(header, body, cleanSuggestedPrompt, primaryText, secondaryText, tertiaryText);
     }
     else
     {
@@ -4866,7 +5059,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
             ChatMessageCard::Role::Agent,
             header,
             body,
-            reply.suggestedPrompt,
+            cleanSuggestedPrompt,
             primaryText,
             secondaryText));
         if (tertiaryText.isNotEmpty())
@@ -4899,7 +5092,7 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         };
     }
 
-    const juce::String promptCopy = reply.suggestedPrompt;
+    const juce::String promptCopy = cleanSuggestedPrompt;
     const juce::String negCopy = reply.suggestedNegativePrompt;
     const int bpmCopy = reply.suggestedBpm;
     const int barsCopy = reply.suggestedBars;
@@ -5512,12 +5705,13 @@ void PromptPanel::layoutChatCards(bool scrollToBottom, ChatMessageCard* ensureVi
 {
     const int prevScrollY = chatViewport.getViewPositionY();
     const int viewW = juce::jmax(160, chatViewport.getWidth() - 10);
+    const int cardW = juce::jmax(144, viewW - 4);
     const int viewH = chatViewport.getHeight();
     int y = 2;
     for (auto* card : chatCards)
     {
-        const int h = card->getPreferredHeight(viewW);
-        card->setBounds(2, y, viewW - 4, h);
+        const int h = card->getPreferredHeight(cardW);
+        card->setBounds(2, y, cardW, h);
         y += h + 4;
     }
 
@@ -5590,20 +5784,23 @@ juce::String PromptPanel::getLastCardTertiaryActionLabel() const
 
 void PromptPanel::triggerLastCardPrimaryAction()
 {
-    if (!chatCards.isEmpty() && chatCards.getLast()->onPrimaryAction)
-        chatCards.getLast()->onPrimaryAction();
+    if (!chatCards.isEmpty())
+        if (auto cb = chatCards.getLast()->onPrimaryAction)
+            cb();
 }
 
 void PromptPanel::triggerLastCardSecondaryAction()
 {
-    if (!chatCards.isEmpty() && chatCards.getLast()->onSecondaryAction)
-        chatCards.getLast()->onSecondaryAction();
+    if (!chatCards.isEmpty())
+        if (auto cb = chatCards.getLast()->onSecondaryAction)
+            cb();
 }
 
 void PromptPanel::triggerLastCardTertiaryAction()
 {
-    if (!chatCards.isEmpty() && chatCards.getLast()->onTertiaryAction)
-        chatCards.getLast()->onTertiaryAction();
+    if (!chatCards.isEmpty())
+        if (auto cb = chatCards.getLast()->onTertiaryAction)
+            cb();
 }
 
 juce::String PromptPanel::getLastCardDiagnosticBadgeText() const
@@ -5620,6 +5817,27 @@ void PromptPanel::triggerLastCardRepairAction()
 {
     if (!chatCards.isEmpty() && chatCards.getLast()->onRepairAction)
         chatCards.getLast()->onRepairAction();
+}
+
+bool PromptPanel::isLastCardRevertButtonVisible() const
+{
+    return !chatCards.isEmpty() && chatCards.getLast()->isRevertButtonVisible();
+}
+
+bool PromptPanel::isLastCardRevertButtonEnabled() const
+{
+    return !chatCards.isEmpty() && chatCards.getLast()->isRevertButtonEnabled();
+}
+
+juce::String PromptPanel::getLastCardRevertButtonLabel() const
+{
+    return chatCards.isEmpty() ? juce::String() : chatCards.getLast()->getRevertButtonLabel();
+}
+
+void PromptPanel::triggerLastCardRevertAction()
+{
+    if (!chatCards.isEmpty())
+        chatCards.getLast()->triggerRevertAction();
 }
 
 int PromptPanel::getRsiProposalCardCount() const
@@ -6232,7 +6450,9 @@ void PromptPanel::onGenerationCompleted(const juce::File& outputFile)
         safeThis->askAgentButton.setEnabled(true);
 
         const bool hasOverride = safeThis->pendingCompletionCardTitle.isNotEmpty()
-                              || safeThis->pendingCompletionCardBody.isNotEmpty();
+                              || safeThis->pendingCompletionCardBody.isNotEmpty()
+                              || safeThis->pendingCompletionCardShowRevert;
+        const bool showRevertBtn = safeThis->pendingCompletionCardShowRevert;
         const juce::String cardTitle = hasOverride
             ? (safeThis->pendingCompletionCardTitle.isNotEmpty()
                    ? safeThis->pendingCompletionCardTitle
@@ -6245,6 +6465,7 @@ void PromptPanel::onGenerationCompleted(const juce::File& outputFile)
             : (detail + "\nType a follow-up to refine, or generate another variation.");
         safeThis->pendingCompletionCardTitle.clear();
         safeThis->pendingCompletionCardBody.clear();
+        safeThis->pendingCompletionCardShowRevert = false;
 
         if (hasOverride)
             safeThis->updateGenerationStatus("Regenerated", cardBody);
@@ -6263,6 +6484,13 @@ void PromptPanel::onGenerationCompleted(const juce::File& outputFile)
                     if (safeThis != nullptr)
                         safeThis->layoutChatCards(false);
                 };
+                if (showRevertBtn)
+                {
+                    genCard->enableRevertRegenerationButton([safeThis]() {
+                        if (safeThis != nullptr && safeThis->onRevertRegenerationRequested)
+                            safeThis->onRevertRegenerationRequested();
+                    });
+                }
                 safeThis->wireCritiqueControlsOnCard(genCard, safeThis->appState.getGenre());
                 safeThis->layoutChatCards(true);
             }

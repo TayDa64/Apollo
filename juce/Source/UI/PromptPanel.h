@@ -221,7 +221,9 @@ public:
     void appendRegenerationNoticeCard(const juce::String& title,
                                       const juce::String& body,
                                       bool attachCritiqueControls = false);
-    void setNextCompletionCardOverride(const juce::String& title, const juce::String& body);
+    void setNextCompletionCardOverride(const juce::String& header,
+                                       const juce::String& body,
+                                       bool showRevertRegenButton = false);
     ProducerFeedbackPayload buildCritiquePayload(int binaryLabel,
                                                  const juce::String& opinionMarkdown,
                                                  const juce::StringArray& sectionNames,
@@ -233,9 +235,28 @@ public:
                        const juce::StringArray& trackRoles)> onHighlightedSectionsChanged;
     std::function<void(const ProducerFeedbackPayload& payload)> onSaveProducerCritique;
     std::function<void(const ProducerFeedbackPayload& payload)> onRepairHighlightedRequested;
+    std::function<void()> onRevertRegenerationRequested;
 
     /** Slice 7 (#10): Sanitize multi-line status/error detail to a crisp single line */
     static juce::String sanitizeSingleLineStatus(const juce::String& raw, int maxChars = 64);
+
+    /** Strip any [Memory: ...] metadata block from suggested prompts */
+    static juce::String sanitizeSuggestedPrompt(const juce::String& raw);
+    static juce::String sanitizeSuggestedPromptForTest(const juce::String& raw);
+
+    struct ChatCardLayoutAudit
+    {
+        int bodyBottom = 0;
+        int promptBoxTop = 0;
+        int promptBoxBottom = 0;
+        int totalHeight = 0;
+        bool hasRevertButton = false;
+    };
+
+    static ChatCardLayoutAudit auditCardLayoutForTest(const juce::String& body,
+                                                      const juce::String& suggestedPrompt,
+                                                      int cardWidth,
+                                                      bool withRevertButton = false);
 
     /** Slice 5B: Compact Vocal Pocket mode & additive bridge helpers */
     bool isVocalPocketEnabled() const { return vocalPocketEnabled; }
@@ -335,6 +356,10 @@ public:
     juce::String getLastCardDiagnosticBadgeText() const;
     bool isLastCardRepairButtonVisible() const;
     void triggerLastCardRepairAction();
+    bool isLastCardRevertButtonVisible() const;
+    bool isLastCardRevertButtonEnabled() const;
+    juce::String getLastCardRevertButtonLabel() const;
+    void triggerLastCardRevertAction();
     int getRsiProposalCardCount() const;
     juce::String getLastProposalCardStatus() const;
     juce::String getLastProposalCardGenreId() const;
@@ -571,6 +596,7 @@ private:
     AgentBridgeClient rsiBridgeClient;
     juce::String pendingCompletionCardTitle;
     juce::String pendingCompletionCardBody;
+    bool pendingCompletionCardShowRevert = false;
     
     // Genre presets
     struct GenrePreset

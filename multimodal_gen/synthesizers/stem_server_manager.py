@@ -38,6 +38,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Mapping, Optional, Tuple, Union
 
+from ..subprocess_utils import merge_no_window_flags
+
 
 NEURAL_STEM_CONTRACT_VERSION = "neural_stem_v1"
 DEFAULT_STEM_PORT = 8790
@@ -627,8 +629,8 @@ class LocalStemServerManager:
             "close_fds": os.name != "nt",
         }
         if os.name == "nt":
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            creationflags = merge_no_window_flags(
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             )
             kwargs["creationflags"] = creationflags
             si = subprocess.STARTUPINFO()

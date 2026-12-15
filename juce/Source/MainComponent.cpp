@@ -1614,6 +1614,10 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
             if (safeThis != nullptr)
                 safeThis->handleRepairHighlightedRequested(payload);
         };
+        promptPanel->onRevertRegenerationRequested = [safeThis]() {
+            if (safeThis != nullptr)
+                safeThis->revertLastRegeneration();
+        };
     }
     promptPanel->setVisible(true);
     addAndMakeVisible(*promptPanel);
@@ -6290,7 +6294,7 @@ void MainComponent::handleGenerationCompleteAsync(const GenerationResult& result
                 regenConfirmMsg << " cleanly!";
 
                 if (promptPanel)
-                    promptPanel->setNextCompletionCardOverride("Regeneration Complete", regenConfirmMsg);
+                    promptPanel->setNextCompletionCardOverride("Regeneration Complete", regenConfirmMsg, preRegenSnapshot.valid);
                 if (transportBar)
                     transportBar->showTransientStatus(regenConfirmMsg, AppColours::success);
             }
@@ -7677,6 +7681,90 @@ void MainComponent::regenerateRequested(int startBar, int endBar, const juce::St
     dispatchTargetedSectionRegenerate(startBar, endBar, tracks, {});
 }
 
+void MainComponent::revertLastRegeneration()
+{
+    if (!preRegenSnapshot.valid)
+        return;
+
+    const PreRegenSnapshot snap = preRegenSnapshot;
+    preRegenSnapshot = PreRegenSnapshot{};
+
+    if (!snap.prevMidiFile.existsAsFile() && !snap.prevAudioFile.existsAsFile())
+    {
+        currentStatus = "Cannot revert regeneration - previous MIDI/WAV files no longer exist";
+        repaint();
+        return;
+    }
+
+    audioEngine.stop();
+    songLoadEpoch.fetch_add(1, std::memory_order_acq_rel);
+
+    if (visualizationPanel)
+        visualizationPanel->clearRepairedHighlight();
+
+    suppressProjectMidiSync = true;
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    juce::MessageManager::callAsync([safeThis]() {
+        if (safeThis != nullptr)
+        {
+            safeThis->suppressProjectMidiSync = false;
+            safeThis->appState.markClean();
+        }
+    });
+
+    currentSongGenre = snap.prevGenre;
+    currentSongKey = snap.prevKey;
+    currentSongMode = snap.prevMode;
+    currentSongPrompt = snap.prevPrompt;
+    currentSongMidiPath = snap.prevMidiFile.existsAsFile()
+        ? snap.prevMidiFile.getFullPathName()
+        : juce::String();
+    if (currentSongGenre.isNotEmpty())
+        appState.setGenre(currentSongGenre);
+    if (currentSongKey.isNotEmpty())
+        appState.setKey(currentSongKey);
+
+    if (snap.prevBpm > 0)
+    {
+        const int clampedBpm = juce::jlimit(40, 240, snap.prevBpm);
+        audioEngine.setNativeBpm((double)clampedBpm);
+        appState.setBPM(clampedBpm);
+        appState.setBPMAndReference(clampedBpm);
+        if (transportBar)
+            transportBar->setBPM(clampedBpm, false);
+        if (visualizationPanel)
+            visualizationPanel->setBPM(clampedBpm);
+        if (timelineComponent)
+            timelineComponent->setBPM(clampedBpm);
+    }
+
+    appState.setGeneratedFiles(snap.prevMidiFile, snap.prevAudioFile);
+
+    if (snap.prevMidiFile.existsAsFile())
+    {
+        audioEngine.loadMidiFile(snap.prevMidiFile);
+        if (visualizationPanel)
+            visualizationPanel->loadMidiFile(snap.prevMidiFile);
+        const juce::String routeGenre = currentSongGenre.trim().isNotEmpty()
+            ? currentSongGenre.trim()
+            : (appState.getGenre().trim().isNotEmpty() ? appState.getGenre().trim() : currentGenre.trim());
+        applyCatalogRoleRoutingForMidiTracks(routeGenre);
+        if (appState.getProjectState().hasAnyTakes())
+            audioEngine.loadMidiData(appState.getProjectState().exportCompedMidiFile());
+    }
+
+    if (snap.prevAudioFile.existsAsFile())
+        audioEngine.loadAudioFile(snap.prevAudioFile);
+
+    const juce::String statusMsg = "Reverted regeneration - restored previous MIDI & Master WAV";
+    setPlaybackMixMode(snap.prevPreferLiveMix, statusMsg, false);
+    appState.notifySessionContextChanged();
+    if (transportBar)
+        transportBar->showTransientStatus(statusMsg, AppColours::success);
+    if (visualizationPanel)
+        visualizationPanel->refreshRecentFiles();
+}
+
 void MainComponent::dispatchTargetedSectionRegenerate(int startBar,
                                                       int endBar,
                                                       const juce::StringArray& tracks,
@@ -7818,6 +7906,19 @@ void MainComponent::dispatchTargetedSectionRegenerate(int startBar,
 
         lastRequestWasRegeneration = true;
         preferLiveMixBeforeRegeneration = audioEngine.isPreferLiveTracksMix();
+        preRegenSnapshot = PreRegenSnapshot{};
+        preRegenSnapshot.prevMidiFile = appState.getGeneratedMidiFile();
+        if (!preRegenSnapshot.prevMidiFile.existsAsFile() && currentSongMidiPath.isNotEmpty())
+            preRegenSnapshot.prevMidiFile = juce::File(currentSongMidiPath);
+        preRegenSnapshot.prevAudioFile = appState.getGeneratedAudioFile();
+        preRegenSnapshot.prevBpm = appState.getBPM();
+        preRegenSnapshot.prevGenre = currentSongGenre;
+        preRegenSnapshot.prevKey = currentSongKey;
+        preRegenSnapshot.prevMode = currentSongMode;
+        preRegenSnapshot.prevPrompt = currentSongPrompt;
+        preRegenSnapshot.prevPreferLiveMix = preferLiveMixBeforeRegeneration;
+        preRegenSnapshot.valid = preRegenSnapshot.prevMidiFile.existsAsFile()
+            || preRegenSnapshot.prevAudioFile.existsAsFile();
         pendingTargetedRegen = true;
         pendingRegenStartBar = safeStart;
         pendingRegenEndBar = safeEnd;

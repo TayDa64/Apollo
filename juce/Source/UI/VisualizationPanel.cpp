@@ -2308,6 +2308,19 @@ void VisualizationPanel::setLoopRegion(double startSeconds, double endSeconds)
 {
     if (pianoRoll)
         pianoRoll->setLoopRegion(startSeconds, endSeconds);
+    if (arrangementView != nullptr && startSeconds >= 0.0 && endSeconds > startSeconds)
+    {
+        const double bpm = juce::jmax(20.0,
+            audioEngine.getNativeBpm() > 0.0
+                ? audioEngine.getNativeBpm()
+                : static_cast<double>(appState.getBPM()));
+        const double secPerBar = (60.0 / bpm) * 4.0;
+        const int startBar1 = static_cast<int>(std::floor(startSeconds / secPerBar + 1.0e-4)) + 1;
+        const int endBar1 = juce::jmax(startBar1, static_cast<int>(std::ceil(endSeconds / secPerBar - 1.0e-4)));
+        const int startBar0 = juce::jmax(0, startBar1 - 1);
+        const int endBar0 = juce::jmax(startBar0 + 1, endBar1);
+        arrangementView->setLoopBarRangeFromExternal(startBar0, endBar0, audioEngine.isLooping());
+    }
     syncAudioStemTransportLoopState();
 }
 
@@ -2315,6 +2328,8 @@ void VisualizationPanel::clearLoopRegion()
 {
     if (pianoRoll)
         pianoRoll->clearLoopRegion();
+    if (arrangementView != nullptr)
+        arrangementView->clearExternalLoopState();
     syncAudioStemTransportLoopState();
 }
 
@@ -3953,14 +3968,6 @@ void VisualizationPanel::handleTransportLoopStemToggled(int trackIndex, int clip
             return;
         }
 
-        audioEngine.setLoopRegion(clipStartSec, clipEndSec);
-        audioEngine.setLooping(true);
-        setLoopRegion(clipStartSec, clipEndSec);
-        if (onStemTransportLoopRegionChanged)
-            onStemTransportLoopRegionChanged(clipStartSec, clipEndSec, true);
-        if (audioStemInspector != nullptr)
-            audioStemInspector->setTransportLoopStemActive(true);
-
         const double bpm = juce::jmax(20.0,
             audioEngine.getNativeBpm() > 0.0
                 ? audioEngine.getNativeBpm()
@@ -3968,6 +3975,19 @@ void VisualizationPanel::handleTransportLoopStemToggled(int trackIndex, int clip
         const double secPerBar = (60.0 / bpm) * 4.0;
         const int startBar1 = static_cast<int>(std::floor(clipStartSec / secPerBar + 1.0e-4)) + 1;
         const int endBar1 = juce::jmax(startBar1, static_cast<int>(std::ceil(clipEndSec / secPerBar - 1.0e-4)));
+        const int startBar0 = juce::jmax(0, startBar1 - 1);
+        const int endBar0 = juce::jmax(startBar0 + 1, endBar1);
+
+        audioEngine.setLoopRegion(clipStartSec, clipEndSec);
+        audioEngine.setLooping(true);
+        setLoopRegion(clipStartSec, clipEndSec);
+        if (arrangementView != nullptr)
+            arrangementView->setLoopBarRangeFromExternal(startBar0, endBar0, true);
+        if (onStemTransportLoopRegionChanged)
+            onStemTransportLoopRegionChanged(clipStartSec, clipEndSec, true);
+        if (audioStemInspector != nullptr)
+            audioStemInspector->setTransportLoopStemActive(true);
+
         const juce::String msg = "Looping stem range: " + stemName
             + " (Bars " + juce::String(startBar1) + "-" + juce::String(endBar1) + ")";
         listeners.call([msg](Listener& l) {
@@ -3979,6 +3999,8 @@ void VisualizationPanel::handleTransportLoopStemToggled(int trackIndex, int clip
         audioEngine.setLoopRegion(-1.0, -1.0);
         audioEngine.setLooping(false);
         clearLoopRegion();
+        if (arrangementView != nullptr)
+            arrangementView->clearExternalLoopState();
         if (onStemTransportLoopRegionChanged)
             onStemTransportLoopRegionChanged(-1.0, -1.0, false);
         if (audioStemInspector != nullptr)

@@ -1190,6 +1190,62 @@ void testG212B1AudioStemInspectorLoopStemToggle(const juce::File& tempRoot)
     }
 }
 
+//==============================================================================
+// G21.3-A2: Loop Stem -> ArrangementView Blue Loop Bar & Toggle Sync
+//==============================================================================
+void testG213A2LoopStemArrangementViewSync(const juce::File& tempRoot)
+{
+    std::cout << "[TEST] G21.3-A2 Loop Stem -> ArrangementView Blue Loop Bar Sync..." << std::endl;
+
+    const auto stemWav = tempRoot.getChildFile("g213_a2_16bar_stem.wav");
+    // 16 bars at 120 BPM = 32.0 seconds (2.0 s/bar)
+    auto stemBuf = makeSineBuffer(44100.0, 32.0, 220.0, 0.55f, 2);
+    EXPECT(writeWavFile(stemWav, *stemBuf, 44100.0));
+
+    AppState appState;
+    appState.setBPM(120);
+    appState.getProjectState().newProject();
+    appState.getProjectState().getMixerNode().removeAllChildren(nullptr);
+    appState.getProjectState().addMidiTrack("Strings", "default_sine", false);
+
+    mmg::AudioEngine engine;
+    engine.setNativeBpm(120.0);
+    engine.prepareToPlay(512, 44100.0);
+
+    // 16-bar stem starting at Bar 1 (startBeats = 0.0, durationSeconds = 32.0)
+    const auto stem = addStemTrackAndClip(appState, engine, "Brass Stem", stemWav, 32.0);
+
+    VisualizationPanel viz(appState, engine);
+    viz.setBounds(0, 0, 1280, 720);
+    viz.setBPM(120);
+    viz.showTab(0);
+    viz.selectTrackForTest(stem.projectTrackIdx);
+
+    auto* inspector = viz.getAudioStemInspector();
+    auto* arrange = viz.getArrangementViewForTest();
+    EXPECT(inspector != nullptr);
+    EXPECT(arrange != nullptr);
+    if (inspector == nullptr || arrange == nullptr)
+        return;
+
+    // Trigger Loop Stem ON -> ArrangeView blue bar locks to Bars 1-16 (0..16) and Loop button ON
+    EXPECT(!inspector->isTransportLoopStemActive());
+    inspector->clickTransportLoopStemForTest();
+    EXPECT(inspector->isTransportLoopStemActive());
+    EXPECT(arrange->getSelectedLoopStartBar0() == 0);
+    EXPECT(arrange->getSelectedLoopEndBar0() == 16);
+    EXPECT(arrange->isArrangeLoopToggleOn() == true);
+    EXPECT(arrange->getLoopRangeReadoutText() == "Bars 1-16");
+
+    // Trigger Loop Stem OFF -> ArrangeView Loop toggle turns OFF while preserving 0..16 range (not stale Bars 1-4)
+    inspector->clickTransportLoopStemForTest();
+    EXPECT(!inspector->isTransportLoopStemActive());
+    EXPECT(arrange->isArrangeLoopToggleOn() == false);
+    EXPECT(arrange->getSelectedLoopStartBar0() == 0);
+    EXPECT(arrange->getSelectedLoopEndBar0() == 16);
+    EXPECT(arrange->getLoopRangeReadoutText() == "Bars 1-16");
+}
+
 } // namespace
 
 int main()
@@ -1213,13 +1269,14 @@ int main()
     testG18C04BrowserToSamplerTypedPrefillAndSync();
     testG212A2PythonManagerPortReuseAndFastStart();
     testG212B1AudioStemInspectorLoopStemToggle(tempRoot);
+    testG213A2LoopStemArrangementViewSync(tempRoot);
 
     pumpJuceMessageQueue(20);
     tempRoot.deleteRecursively();
 
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All ApolloStemChop16PadsTests passed! (13/13 gates, "
+        std::cout << "[PASS] All ApolloStemChop16PadsTests passed! (14/14 gates, "
                   << gChecks << " checks)" << std::endl;
         return 0;
     }

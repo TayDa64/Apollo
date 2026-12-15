@@ -52,6 +52,7 @@ from ..synthesizers.neural_runtime import (
     create_neural_runtime,
 )
 from ..utils import normalize_genre
+from ..subprocess_utils import windows_no_window_kwargs
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_MODEL_PATH = _REPO_ROOT / "models" / "gemma-4-E4B-it.Q4_K_M.gguf"
@@ -313,13 +314,12 @@ class LocalLlamaServerManager:
                 "0",
             ]
 
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
             try:
                 self._proc = subprocess.Popen(
                     cmd,
                     stdout=self._log_handle,
                     stderr=subprocess.STDOUT,
-                    creationflags=creationflags,
+                    **windows_no_window_kwargs(),
                 )
             except Exception as exc:
                 self._close_log_locked()

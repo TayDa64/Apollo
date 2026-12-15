@@ -81,6 +81,7 @@ public:
     /** Direct access to ArrangementView (Slice 18B headless verification). */
     UI::ArrangementView* getArrangementView() { return arrangementView.get(); }
     const UI::ArrangementView* getArrangementView() const { return arrangementView.get(); }
+    UI::ArrangementView* getArrangementViewForTest() const noexcept { return arrangementView.get(); }
 
     /** Slice 18B: Bidirectional MIDI/Sample Pad Record & Overdub arming state for Transport Rec routing. */
     bool isMidiRecordOrOverdubArmed() const noexcept;

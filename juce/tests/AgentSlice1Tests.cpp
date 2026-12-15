@@ -9240,6 +9240,97 @@ void testSlice21cOrchestralStemPromptAndSmartDefaultGate()
 
     std::cout << "[PASS] Slice 21C G21C-5 passed!" << std::endl;
 }
+
+//==============================================================================
+// G21.3-A1: Chat Card Overlap Layout Audit, [Memory:] Sanitizer & Revert Button
+//==============================================================================
+void testG213A1ChatLayoutSanitizerAndRevertButton()
+{
+    std::cout << "[TEST] Slice 21.3 G21.3-A1 Chat Layout Audit, [Memory:] Sanitizer & Revert Button..." << std::endl;
+
+    // 1. Long 18-line multi-paragraph reply + 10-line suggestedPrompt at widths 260, 320, 420
+    const juce::String longBody =
+        "Paragraph 1 line 1: Orchestral brass arrangement analysis for the opening cadence.\n"
+        "Paragraph 1 line 2: French horns enter with warm sustained fifths over low cellos.\n"
+        "Paragraph 1 line 3: Keep trombone voicings spacious in the lower mid register.\n"
+        "Paragraph 1 line 4: Avoid synth-brass edge or metallic buzz on sustained notes.\n\n"
+        "Paragraph 2 line 5: Dynamic swell builds gradually from bar 1 through bar 8.\n"
+        "Paragraph 2 line 6: Timpani rolls stay subtle and support structural downbeats.\n"
+        "Paragraph 2 line 7: Woodwinds double upper harmony in octave spacing at bar 9.\n"
+        "Paragraph 2 line 8: Maintain concert hall room depth without muddying bass.\n\n"
+        "Paragraph 3 line 9: Transition into the bridge drops percussion cleanly.\n"
+        "Paragraph 3 line 10: Solo horn melody takes center stage in D minor.\n"
+        "Paragraph 3 line 11: Strings answer with legato counter-melody in bar 12.\n"
+        "Paragraph 3 line 12: Keep tempo locked at 84 BPM with dignified phrasing.\n\n"
+        "Paragraph 4 line 13: Final climax layers full brass section with cymbals.\n"
+        "Paragraph 4 line 14: Resolve on an open D minor ninth with natural decay.\n"
+        "Paragraph 4 line 15: Check master limiter headroom stays below -1 dBTP.\n"
+        "Paragraph 4 line 16: Verify zero clipping across live stems and master WAV.\n"
+        "Paragraph 4 line 17: Preserve pre-regeneration snapshot for 1-click revert.\n"
+        "Paragraph 4 line 18: End of detailed orchestral production notes.";
+
+    const juce::String longSuggestedPrompt =
+        "Line 1: Epic cinematic orchestral symphony in D minor at 84 BPM.\n"
+        "Line 2: Warm acoustic French horns and concert trombones carrying noble melody.\n"
+        "Line 3: Deep cellos and double basses anchoring slow harmonic movement.\n"
+        "Line 4: Sweeping legato strings with natural concert hall ambience.\n"
+        "Line 5: Subtle timpani swells accentuating phrase boundaries.\n"
+        "Line 6: Woodwind counterlines answering the brass statement.\n"
+        "Line 7: Strictly acoustic orchestra with zero synthesizers or drum machines.\n"
+        "Line 8: Wide stereo stage placement and dynamic crescendo into finale.\n"
+        "Line 9: Natural reverberant hall decay on final sustained cadence.\n"
+        "Line 10: Balanced orchestral mastering with clear low-mid separation.";
+
+    const int widths[] = { 260, 320, 420 };
+    for (int w : widths)
+    {
+        const auto audit = PromptPanel::auditCardLayoutForTest(longBody, longSuggestedPrompt, w, true);
+        EXPECT(audit.bodyBottom > 0);
+        EXPECT(audit.bodyBottom <= audit.promptBoxTop);
+        EXPECT(audit.promptBoxBottom > audit.promptBoxTop);
+        EXPECT(audit.promptBoxBottom <= audit.totalHeight);
+        EXPECT(audit.hasRevertButton == true);
+    }
+
+    // 2. [Memory: ...] sanitizer strips leaked memory metadata while preserving prompt text
+    const juce::String sanitized = PromptPanel::sanitizeSuggestedPromptForTest(
+        "Epic symphony\n[Memory: Often works around 80-89 BPM (93%) | Frequently produces g funk (79%)]");
+    EXPECT(sanitized.contains("Epic symphony"));
+    EXPECT(!sanitized.containsIgnoreCase("[Memory:"));
+    EXPECT(!sanitized.containsIgnoreCase("g funk"));
+
+    // 3. Regeneration Complete card Revert button visibility, one-shot callback & Reverted state
+    {
+        AppState appState;
+        appState.setBPM(92);
+        PromptPanel panel(appState);
+        panel.setSize(360, 720);
+
+        int revertCallbackCount = 0;
+        panel.onRevertRegenerationRequested = [&revertCallbackCount]() {
+            ++revertCallbackCount;
+        };
+
+        panel.setNextCompletionCardOverride("Regeneration Complete", "Regenerated bars 1-4", true);
+        appState.notifyGenerationCompleted(juce::File());
+        pumpJuceMessageQueue(30);
+
+        EXPECT(panel.isLastCardRevertButtonVisible());
+        EXPECT(panel.isLastCardRevertButtonEnabled());
+        EXPECT(panel.getLastCardRevertButtonLabel() == "Revert");
+
+        panel.triggerLastCardRevertAction();
+        EXPECT(revertCallbackCount == 1);
+        EXPECT(!panel.isLastCardRevertButtonEnabled());
+        EXPECT(panel.getLastCardRevertButtonLabel() == "Reverted");
+
+        // Second invocation must stay one-shot (no duplicate callback)
+        panel.triggerLastCardRevertAction();
+        EXPECT(revertCallbackCount == 1);
+    }
+
+    std::cout << "[PASS] Slice 21.3 G21.3-A1 passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -9333,6 +9424,8 @@ int main()
     testSlice17cStemKeySplitRoleDefaultsAndBedLabelGate();
     resetStore();
     testSlice21cOrchestralStemPromptAndSmartDefaultGate();
+    resetStore();
+    testG213A1ChatLayoutSanitizerAndRevertButton();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

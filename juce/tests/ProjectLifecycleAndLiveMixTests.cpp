@@ -7215,6 +7215,110 @@ void testG212A1_FirstStopEosRaceAndResamplerFlush()
 
     std::cout << "[PASS] G21.2-A1 First-Stop EOS Race & Resampler Flush passed!" << std::endl;
 }
+
+//==============================================================================
+// [TEST 37] G21.3-A3: Regeneration Revert Cleanly Restores Previous MIDI & WAV
+//==============================================================================
+void testG213A3_RegenerationRevertRestoresPreviousMidiAndWav()
+{
+    std::cout << "Running testG213A3_RegenerationRevertRestoresPreviousMidiAndWav..." << std::endl;
+
+    ScopedTempDir tmp("g213a3_regen_revert");
+    const double sr = 44100.0;
+
+    // Fixture A (pre-regeneration): 2.0 s WAV @ 44.1 kHz + 92 BPM MIDI
+    const auto wavA = tmp.dir.getChildFile("song_before_regen.wav");
+    const auto midiA = tmp.dir.getChildFile("song_before_regen.mid");
+    EXPECT(writeWavFile(wavA, makeSineWav(2, static_cast<int>(sr * 2.0), 220.0, sr, 0.50f), sr, 24));
+    {
+        juce::MidiFile mf;
+        mf.setTicksPerQuarterNote(480);
+        juce::MidiMessageSequence tempoTrack;
+        tempoTrack.addEvent(juce::MidiMessage::tempoMetaEvent(static_cast<int>(std::round(60000000.0 / 92.0))), 0.0);
+        mf.addTrack(tempoTrack);
+        juce::MidiMessageSequence noteTrack;
+        noteTrack.addEvent(juce::MidiMessage::noteOn(1, 60, 0.8f), 0.0);
+        noteTrack.addEvent(juce::MidiMessage::noteOff(1, 60), 960.0);
+        mf.addTrack(noteTrack);
+        EXPECT(writeMidiFileToDisk(mf, midiA));
+    }
+
+    // Fixture B (post-regeneration): 3.5 s WAV @ 44.1 kHz + 128 BPM MIDI
+    const auto wavB = tmp.dir.getChildFile("song_after_regen.wav");
+    const auto midiB = tmp.dir.getChildFile("song_after_regen.mid");
+    EXPECT(writeWavFile(wavB, makeSineWav(2, static_cast<int>(sr * 3.5), 330.0, sr, 0.65f), sr, 24));
+    {
+        juce::MidiFile mf;
+        mf.setTicksPerQuarterNote(480);
+        juce::MidiMessageSequence tempoTrack;
+        tempoTrack.addEvent(juce::MidiMessage::tempoMetaEvent(static_cast<int>(std::round(60000000.0 / 128.0))), 0.0);
+        mf.addTrack(tempoTrack);
+        juce::MidiMessageSequence noteTrack;
+        noteTrack.addEvent(juce::MidiMessage::noteOn(1, 67, 0.9f), 0.0);
+        noteTrack.addEvent(juce::MidiMessage::noteOff(1, 67), 1440.0);
+        mf.addTrack(noteTrack);
+        EXPECT(writeMidiFileToDisk(mf, midiB));
+    }
+
+    AppState appState;
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, sr);
+
+    // Step 1: Load original song A (MIDI A + WAV A, 92 BPM, Master WAV mode)
+    appState.setBPM(92);
+    appState.setGeneratedFiles(midiA, wavA);
+    EXPECT(engine.loadMidiFile(midiA));
+    EXPECT(engine.loadAudioFile(wavA));
+    engine.setNativeBpm(92.0);
+    engine.setPreferLiveTracksMix(false);
+
+    const double origDurationSec = engine.getTotalDuration();
+    const double origBpm = engine.getMidiPlayer().getBPM();
+    EXPECT(std::abs(origDurationSec - 2.0) < 0.05);
+    EXPECT(std::abs(origBpm - 92.0) < 0.5);
+    EXPECT(appState.getGeneratedMidiFile() == midiA);
+    EXPECT(appState.getGeneratedAudioFile() == wavA);
+
+    // Capture pre-regeneration snapshot
+    const juce::File snapMidi = appState.getGeneratedMidiFile();
+    const juce::File snapAudio = appState.getGeneratedAudioFile();
+    const int snapBpm = appState.getBPM();
+    const bool snapPreferLiveMix = engine.isPreferLiveTracksMix();
+
+    // Step 2: Simulate regeneration completing with song B (MIDI B + WAV B, 128 BPM, Live Mix)
+    appState.setBPM(128);
+    appState.setGeneratedFiles(midiB, wavB);
+    EXPECT(engine.loadMidiFile(midiB));
+    EXPECT(engine.loadAudioFile(wavB));
+    engine.setNativeBpm(128.0);
+    EXPECT(std::abs(engine.getTotalDuration() - 3.5) < 0.05);
+    engine.setPreferLiveTracksMix(true);
+
+    EXPECT(std::abs(engine.getMidiPlayer().getBPM() - 128.0) < 0.5);
+    EXPECT(appState.getGeneratedMidiFile() == midiB);
+    EXPECT(appState.getGeneratedAudioFile() == wavB);
+    EXPECT(engine.isPreferLiveTracksMix() == true);
+
+    // Step 3: Revert regeneration -> stop engine, restore AppState + AudioEngine from snapshot
+    engine.stop();
+    appState.setBPM(snapBpm);
+    appState.setGeneratedFiles(snapMidi, snapAudio);
+    EXPECT(engine.loadMidiFile(snapMidi));
+    EXPECT(engine.loadAudioFile(snapAudio));
+    engine.setNativeBpm(static_cast<double>(snapBpm));
+    engine.setPreferLiveTracksMix(snapPreferLiveMix);
+
+    EXPECT(appState.getBPM() == 92);
+    EXPECT(appState.getGeneratedMidiFile() == midiA);
+    EXPECT(appState.getGeneratedAudioFile() == wavA);
+    EXPECT(engine.hasMidiLoaded());
+    EXPECT(engine.hasAudioFileLoaded());
+    EXPECT(engine.isPreferLiveTracksMix() == false);
+    EXPECT(std::abs(engine.getTotalDuration() - origDurationSec) < 0.05);
+    EXPECT(std::abs(engine.getMidiPlayer().getBPM() - 92.0) < 0.5);
+
+    std::cout << "[PASS] G21.3-A3 Regeneration Revert Restores Previous MIDI & WAV passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -7294,9 +7398,12 @@ int main()
     // [TEST 36] Slice 21.2 Gate (G21.2-A1)
     testG212A1_FirstStopEosRaceAndResamplerFlush();
 
+    // [TEST 37] Slice 21.3 Gate (G21.3-A3)
+    testG213A3_RegenerationRevertRestoresPreviousMidiAndWav();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 36 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 37 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 + Slice 21.3 Gates) passed!" << std::endl;
         return 0;
     }
 

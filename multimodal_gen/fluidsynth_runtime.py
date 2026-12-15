@@ -8,6 +8,8 @@ import subprocess
 from pathlib import Path
 from typing import Optional, Tuple
 
+from .subprocess_utils import windows_no_window_kwargs
+
 
 def _get_repo_root() -> Path:
     """Return the MUSE repository root."""
@@ -112,6 +114,7 @@ def probe_fluidsynth(
                 capture_output=True,
                 text=True,
                 timeout=timeout,
+                **windows_no_window_kwargs(),
             )
         except FileNotFoundError:
             return resolved_executable, False, None

@@ -235,9 +235,9 @@ ORCHESTRAL_GENRES = frozenset(
 
 ORCHESTRAL_ROLE_PROMPTS: Dict[str, str] = {
     "brass": (
-        "solo orchestral brass section, bold French horn fanfare, bright trumpet melody, "
-        "trombones, brassy metallic horn timbre, orchestral brass ensemble only, "
-        "crisp brass attack"
+        "acoustic orchestral French horn section and concert trombones, "
+        "warm classical symphony brass chorale, sustained majestic horn harmonies, "
+        "orchestral concert hall brass ensemble only"
     ),
 }
 
@@ -522,10 +522,13 @@ def compute_ace_step_a2a_params(
         effective_infer_step = base_steps
         norm_cfg = str(cfg_type or "apg").strip().lower()
         if norm_role in MELODIC_SOLO_ROLES:
-            guidance_interval = 0.9
-            effective_guidance_scale = (
-                max(req_guidance, 13.0) if norm_cfg == "apg" else req_guidance
-            )
+            guidance_interval = 0.65
+            if norm_cfg == "apg":
+                effective_guidance_scale = (
+                    9.5 if req_guidance <= 9.5 else min(req_guidance, 10.5)
+                )
+            else:
+                effective_guidance_scale = req_guidance
         else:
             guidance_interval = 0.5
             effective_guidance_scale = req_guidance
@@ -1256,6 +1259,11 @@ def build_stem_caption(
     if genre_clean:
         parts.append(f"{genre_clean} style")
     parts.append(f"{bpm_val:.1f} BPM")
+    if genre_key in ORCHESTRAL_GENRES and norm_role == "brass":
+        parts.append(
+            "slow majestic orchestral tempo, sustained half-note brass phrasing, "
+            "acoustic instruments only, no synthesizer"
+        )
     parts.append(f"key of {norm_key} {norm_mode}")
     parts.append("isolated single-instrument studio stem, tempo locked")
     return ", ".join(p for p in parts if p)

@@ -925,7 +925,7 @@ def test_g21c_2_end_to_end_conditioning_mode_header_and_htdemucs_6s(
         assert demucs_calls[0]["model"] == "htdemucs_6s"
 
         # 5. Orchestral brass prompt reached the diffusion pipeline without "bright metallic"
-        assert "solo orchestral brass section" in pcall["prompt"].lower()
+        assert "acoustic orchestral french horn section" in pcall["prompt"].lower()
         assert "french horn" in pcall["prompt"].lower()
         assert "bright metallic" not in pcall["prompt"].lower()
     finally:
@@ -957,18 +957,20 @@ def test_g21c_3_orchestral_brass_caption_omits_metallic_and_front_loads_horns(ge
     low = cap.lower()
 
     expected_prefix = (
-        "solo orchestral brass section, bold french horn fanfare, bright trumpet melody, "
-        "trombones, brassy metallic horn timbre, orchestral brass ensemble only, crisp brass attack"
+        "acoustic orchestral french horn section and concert trombones, "
+        "warm classical symphony brass chorale, sustained majestic horn harmonies, "
+        "orchestral concert hall brass ensemble only"
     )
     assert low.startswith(expected_prefix)
     assert "bright metallic" not in low
+    assert "metallic" not in low
     assert "punchy soulful" not in low
     assert "stabs" not in low
 
     # Concrete orchestral brass instruments appear before genre style, BPM, and key
     genre_idx = low.index(f"{genre.lower()} style")
     bpm_idx = low.index("88.0 bpm")
-    for token in ("french horn", "trumpet", "trombones"):
+    for token in ("french horn", "trombones", "brass"):
         assert low.index(token) < genre_idx < bpm_idx
     assert "key of d minor" in low
 
@@ -1036,7 +1038,7 @@ def test_g21c_3_gfunk_non_regression_anti_bell_negatives_health_and_zero_heavy_i
 
 
 # ---------------------------------------------------------------------------
-# Gate G21.2-C1: Authentic Orchestral Brass Timbre & Competing-Instrument Strip
+# Gate G21.2-C1 / G21.3-C2: Acoustic Orchestral Brass Timbre & Competing Strip
 # ---------------------------------------------------------------------------
 
 
@@ -1045,15 +1047,26 @@ def test_g21_2_c1_orchestral_brass_prompt_timbre_and_competing_instrument_strip(
 
     brass_prompt = mod.ORCHESTRAL_ROLE_PROMPTS["brass"].lower()
 
-    # Zero wind/string-bias tokens that pull ACE-Step toward flutes/woodwinds/strings
-    for forbidden_bias in ("breath", "legato", "smooth", "flute", "violin", "strings"):
+    # Zero wind/string/synth/metallic bias tokens
+    for forbidden_bias in (
+        "metallic",
+        "crisp",
+        "synth",
+        "keyboard",
+        "breath",
+        "legato",
+        "smooth",
+        "flute",
+        "violin",
+        "strings",
+    ):
         assert forbidden_bias not in brass_prompt, (
-            f"Wind/string-bias token '{forbidden_bias}' must not appear in ORCHESTRAL_ROLE_PROMPTS['brass']: "
+            f"Forbidden bias token '{forbidden_bias}' must not appear in ORCHESTRAL_ROLE_PROMPTS['brass']: "
             f"{brass_prompt}"
         )
 
-    # Strong unmistakable brass anchors must be present in the first 25 words
-    for required_anchor in ("french horn", "trumpet", "trombone", "brass"):
+    # Pure acoustic orchestral French horn / trombone anchors within first 25 words
+    for required_anchor in ("acoustic", "orchestral", "french horn", "trombone", "brass"):
         assert required_anchor in brass_prompt, (
             f"Missing brass anchor '{required_anchor}' in ORCHESTRAL_ROLE_PROMPTS['brass']: {brass_prompt}"
         )
@@ -1076,7 +1089,7 @@ def test_g21_2_c1_orchestral_brass_prompt_timbre_and_competing_instrument_strip(
 
 
 # ---------------------------------------------------------------------------
-# Gate G21.2-C2: prompt_only Melodic Guidance Interval & APG Floor
+# Gate G21.2-C2 / G21.3-C2: prompt_only Acoustic Sweet Spot & Tempo Anchor
 # ---------------------------------------------------------------------------
 
 
@@ -1085,7 +1098,20 @@ def test_g21_2_c2_prompt_only_melodic_guidance_interval_and_apg_floor(
 ) -> None:
     mod = _load_colab_module("apollo_slice12_ace_step_colab_g21_2_c2")
 
-    # 1. prompt_only brass with APG enforces guidance_interval >= 0.85 (0.9) and guidance_scale >= 13.0
+    # 1. prompt_only brass with APG uses acoustic sweet spot: guidance_interval == 0.65 & 9.0..10.5
+    p_default = mod.compute_ace_step_a2a_params(
+        role="brass",
+        base_infer_step=27,
+        guidance_scale=7.5,
+        audio2audio_enable=False,
+        cfg_type="apg",
+    )
+    assert p_default["guidance_interval"] == pytest.approx(0.65)
+    assert p_default["effective_guidance_scale"] == pytest.approx(9.5)
+    assert 9.0 <= p_default["effective_guidance_scale"] <= 10.5
+    assert p_default["effective_infer_step"] == 27
+    assert p_default["effective_ref_audio_strength"] is None
+
     p_only = mod.compute_ace_step_a2a_params(
         role="brass",
         base_infer_step=27,
@@ -1093,22 +1119,19 @@ def test_g21_2_c2_prompt_only_melodic_guidance_interval_and_apg_floor(
         audio2audio_enable=False,
         cfg_type="apg",
     )
-    assert p_only["guidance_interval"] >= 0.85
-    assert p_only["guidance_interval"] == pytest.approx(0.9)
-    assert p_only["effective_guidance_scale"] >= 13.0
-    assert p_only["effective_guidance_scale"] == pytest.approx(13.0)
-    assert p_only["effective_infer_step"] == 27
-    assert p_only["effective_ref_audio_strength"] is None
+    assert p_only["guidance_interval"] == pytest.approx(0.65)
+    assert p_only["effective_guidance_scale"] == pytest.approx(10.0)
+    assert 9.0 <= p_only["effective_guidance_scale"] <= 10.5
 
-    # Higher caller guidance_scale is preserved verbatim; non-APG keeps caller guidance_scale
+    # High requested guidance_scale clamps at 10.5 in prompt_only (never over-drives to 13.0+)
     p_high = mod.compute_ace_step_a2a_params(
         role="brass",
         guidance_scale=15.5,
         audio2audio_enable=False,
         cfg_type="apg",
     )
-    assert p_high["effective_guidance_scale"] == pytest.approx(15.5)
-    assert p_high["guidance_interval"] == pytest.approx(0.9)
+    assert p_high["effective_guidance_scale"] == pytest.approx(10.5)
+    assert p_high["guidance_interval"] == pytest.approx(0.65)
 
     p_non_apg = mod.compute_ace_step_a2a_params(
         role="brass",
@@ -1117,7 +1140,7 @@ def test_g21_2_c2_prompt_only_melodic_guidance_interval_and_apg_floor(
         cfg_type="cfg",
     )
     assert p_non_apg["effective_guidance_scale"] == pytest.approx(10.0)
-    assert p_non_apg["guidance_interval"] == pytest.approx(0.9)
+    assert p_non_apg["guidance_interval"] == pytest.approx(0.65)
 
     # 2. A2A brass keeps Slice 17C invariants untouched (guidance_interval == 1.0, APG floor >= 13.5)
     a2a_brass = mod.compute_ace_step_a2a_params(
@@ -1131,7 +1154,7 @@ def test_g21_2_c2_prompt_only_melodic_guidance_interval_and_apg_floor(
     assert a2a_brass["guidance_interval"] == pytest.approx(1.0)
     assert a2a_brass["effective_guidance_scale"] >= 13.5
 
-    # 3. End-to-end prompt_only generation forwards guidance_interval=0.9 & guidance_scale=13.0 to pipeline
+    # 3. End-to-end prompt_only generation forwards guidance_interval=0.65 & 9.0<=guidance_scale<=10.5
     seen_calls: List[Dict[str, Any]] = []
 
     class _PromptOnlyPipelineStub:
@@ -1185,7 +1208,220 @@ def test_g21_2_c2_prompt_only_melodic_guidance_interval_and_apg_floor(
     )
     assert len(seen_calls) == 1
     assert seen_calls[0]["audio2audio_enable"] is False
-    assert seen_calls[0]["guidance_interval"] >= 0.85
-    assert seen_calls[0]["guidance_scale"] >= 13.0
-    assert meta["guidance_interval"] >= 0.85
-    assert meta["effective_guidance_scale"] >= 13.0
+    assert seen_calls[0]["guidance_interval"] == pytest.approx(0.65)
+    assert 9.0 <= seen_calls[0]["guidance_scale"] <= 10.5
+    assert meta["guidance_interval"] == pytest.approx(0.65)
+    assert 9.0 <= meta["effective_guidance_scale"] <= 10.5
+
+
+# ---------------------------------------------------------------------------
+# Gate G21.3-C1: Windows CREATE_NO_WINDOW Helper & Static Subprocess Audit
+# ---------------------------------------------------------------------------
+
+
+def test_g21_3_c1_windows_no_window_helper_and_static_subprocess_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import multimodal_gen.subprocess_utils as subprocess_utils
+
+    helper_path = REPO_ROOT / "multimodal_gen" / "subprocess_utils.py"
+    assert helper_path.is_file()
+
+    # 1. Helper module is pure stdlib (subprocess + sys + typing only)
+    helper_tree = ast.parse(helper_path.read_text(encoding="utf-8"))
+    for node in helper_tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name in {"subprocess", "sys", "typing"}
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module in {"__future__", "typing"}
+
+    # 2. Functional unit tests on simulated win32 and non-Windows platforms
+    fake_no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    monkeypatch.setattr(subprocess_utils.sys, "platform", "win32")
+    monkeypatch.setattr(subprocess_utils.subprocess, "CREATE_NO_WINDOW", fake_no_window, raising=False)
+    assert subprocess_utils.windows_no_window_kwargs() == {"creationflags": fake_no_window}
+    assert subprocess_utils.merge_no_window_flags() == fake_no_window
+    existing_group_flag = 0x00000200
+    assert subprocess_utils.merge_no_window_flags(existing_group_flag) == (
+        existing_group_flag | fake_no_window
+    )
+
+    monkeypatch.setattr(subprocess_utils.sys, "platform", "linux")
+    assert subprocess_utils.windows_no_window_kwargs() == {}
+    assert subprocess_utils.merge_no_window_flags() == 0
+    assert subprocess_utils.merge_no_window_flags(existing_group_flag) == existing_group_flag
+
+    # 3. Static AST audit across all 7 Python modules that spawn subprocesses
+    audited_modules = [
+        REPO_ROOT / "multimodal_gen" / "audio_renderer.py",
+        REPO_ROOT / "multimodal_gen" / "synthesizers" / "fluidsynth_synth.py",
+        REPO_ROOT / "multimodal_gen" / "fluidsynth_runtime.py",
+        REPO_ROOT / "multimodal_gen" / "agent_runtime" / "acp_client.py",
+        REPO_ROOT / "multimodal_gen" / "agent_runtime" / "settings.py",
+        REPO_ROOT / "multimodal_gen" / "server" / "neural_planner.py",
+        REPO_ROOT / "multimodal_gen" / "synthesizers" / "stem_server_manager.py",
+    ]
+
+    def _is_subprocess_call(call_node: ast.Call) -> bool:
+        return (
+            isinstance(call_node.func, ast.Attribute)
+            and isinstance(call_node.func.value, ast.Name)
+            and call_node.func.value.id == "subprocess"
+            and call_node.func.attr in {"run", "Popen"}
+        )
+
+    def _call_uses_no_window_helper(call_node: ast.Call, fn_node: ast.AST) -> bool:
+        # Case A: **windows_no_window_kwargs() unpacked directly in call
+        for kw in call_node.keywords:
+            if (
+                kw.arg is None
+                and isinstance(kw.value, ast.Call)
+                and isinstance(kw.value.func, ast.Name)
+                and kw.value.func.id == "windows_no_window_kwargs"
+            ):
+                return True
+            if kw.arg == "creationflags":
+                if (
+                    isinstance(kw.value, ast.Call)
+                    and isinstance(kw.value.func, ast.Name)
+                    and kw.value.func.id == "merge_no_window_flags"
+                ):
+                    return True
+                # Local variable assigned from merge_no_window_flags(...) in same function
+                if isinstance(kw.value, ast.Name):
+                    var_name = kw.value.id
+                    for sub in ast.walk(fn_node):
+                        if (
+                            isinstance(sub, ast.Assign)
+                            and any(isinstance(t, ast.Name) and t.id == var_name for t in sub.targets)
+                            and isinstance(sub.value, ast.Call)
+                            and isinstance(sub.value.func, ast.Name)
+                            and sub.value.func.id == "merge_no_window_flags"
+                        ):
+                            return True
+            # Case C: **kwargs dict where enclosing function calls merge_no_window_flags
+            if kw.arg is None and isinstance(kw.value, ast.Name):
+                for sub in ast.walk(fn_node):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Name)
+                        and sub.func.id == "merge_no_window_flags"
+                    ):
+                        return True
+        return False
+
+    for mod_path in audited_modules:
+        assert mod_path.is_file(), f"Expected module not found: {mod_path}"
+        tree = ast.parse(mod_path.read_text(encoding="utf-8"))
+        imports_helper = any(
+            isinstance(node, ast.ImportFrom)
+            and node.module is not None
+            and node.module.endswith("subprocess_utils")
+            for node in tree.body
+        )
+        assert imports_helper, f"{mod_path.name} must import from subprocess_utils"
+
+        checked_calls = 0
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Call) and _is_subprocess_call(sub):
+                        checked_calls += 1
+                        assert _call_uses_no_window_helper(sub, node), (
+                            f"{mod_path.name}:{sub.lineno} subprocess.{sub.func.attr} "  # type: ignore[attr-defined]
+                            f"must apply CREATE_NO_WINDOW via subprocess_utils"
+                        )
+        assert checked_calls >= 1, f"Expected at least 1 subprocess.run/Popen call in {mod_path.name}"
+
+
+# ---------------------------------------------------------------------------
+# Gate G21.3-C2: Acoustic Orchestral Brass Sweet Spot & Tempo-Anchored Caption
+# ---------------------------------------------------------------------------
+
+
+def test_g21_3_c2_acoustic_orchestral_brass_sweet_spot_and_tempo_anchor() -> None:
+    assert DEFAULT_RETURN_STEM_CEILING_LINEAR == pytest.approx(0.841)
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g21_3_c2")
+
+    # 1. Pure acoustic orchestral French horn / trombone prompt with zero metallic/synth/wind bias
+    brass_prompt = mod.ORCHESTRAL_ROLE_PROMPTS["brass"].lower()
+    for required in ("acoustic", "orchestral", "french horn", "trombone", "brass"):
+        assert required in brass_prompt
+    for forbidden in ("metallic", "crisp", "synth", "keyboard", "breath", "legato", "smooth", "flute", "violin", "strings"):
+        assert forbidden not in brass_prompt
+
+    # 2. prompt_only brass sweet spot: guidance_interval == 0.65, APG clamped in [9.0, 10.5] (default 9.5)
+    expected_map = {
+        7.5: 9.5,
+        9.0: 9.5,
+        9.5: 9.5,
+        10.0: 10.0,
+        10.5: 10.5,
+        13.0: 10.5,
+        16.0: 10.5,
+    }
+    for req_g, expected_g in expected_map.items():
+        res = mod.compute_ace_step_a2a_params(
+            role="brass",
+            base_infer_step=27,
+            guidance_scale=req_g,
+            audio2audio_enable=False,
+            cfg_type="apg",
+        )
+        assert res["guidance_interval"] == pytest.approx(0.65)
+        assert 9.0 <= res["effective_guidance_scale"] <= 10.5
+        assert res["effective_guidance_scale"] == pytest.approx(expected_g)
+
+    # A2A invariants remain 100% untouched
+    a2a_brass = mod.compute_ace_step_a2a_params(
+        role="brass",
+        base_infer_step=27,
+        guidance_scale=7.5,
+        audio2audio_enable=True,
+        effective_strength=0.415,
+        cfg_type="apg",
+    )
+    assert a2a_brass["guidance_interval"] == pytest.approx(1.0)
+    assert a2a_brass["effective_guidance_scale"] >= 13.5
+
+    a2a_pad = mod.compute_ace_step_a2a_params(
+        role="pad",
+        base_infer_step=27,
+        guidance_scale=7.5,
+        audio2audio_enable=True,
+        effective_strength=0.315,
+        cfg_type="apg",
+    )
+    assert a2a_pad["guidance_interval"] == pytest.approx(1.0)
+    assert a2a_pad["effective_guidance_scale"] >= 12.0
+
+    # 3. build_stem_caption emits tempo-anchored orchestral phrasing & "no synthesizer" right after BPM
+    cap = mod.build_stem_caption(
+        "brass",
+        "soaring heroic theme",
+        genre="cinematic",
+        bpm=88.0,
+        key="D",
+        mode="minor",
+    )
+    low = cap.lower()
+    bpm_idx = low.index("88.0 bpm")
+    key_idx = low.index("key of d minor")
+    anchor_slice = low[bpm_idx:key_idx]
+    assert "slow majestic orchestral tempo" in anchor_slice
+    assert "sustained half-note brass phrasing" in anchor_slice
+    assert "acoustic instruments only" in anchor_slice
+    assert "no synthesizer" in anchor_slice
+
+    # Non-orchestral genre does NOT receive the orchestral tempo anchor
+    gfunk_cap = mod.build_stem_caption(
+        "brass",
+        "punchy west coast horn stabs",
+        genre="g_funk",
+        bpm=90.0,
+        key="G dorian",
+        mode="minor",
+    ).lower()
+    assert "slow majestic orchestral tempo" not in gfunk_cap
+    assert "no synthesizer" not in gfunk_cap

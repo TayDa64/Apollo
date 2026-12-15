@@ -2031,10 +2031,7 @@ void ArrangementView::setupToolbar()
     addAndMakeVisible(snapCombo);
 
     loopRangeButton.setClickingTogglesState(true);
-    loopRangeButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
-    loopRangeButton.setColour(juce::TextButton::buttonOnColourId, AppColours::primary);
-    loopRangeButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
-    loopRangeButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+    updateLoopRangeButtonAppearance();
     loopRangeButton.setTooltip("Toggle playback loop brace (drag top strip of ruler to adjust bar range)");
     loopRangeButton.onClick = [this]() {
         loopRangeEnabled = loopRangeButton.getToggleState();
@@ -2496,6 +2493,43 @@ void ArrangementView::updateRangeReadout()
     const int e = juce::jmax(selectionStartBar, selectionEndBar);
     rangeReadoutLabel.setText("Bars " + juce::String(s) + "-" + juce::String(juce::jmax(s, e)),
                               juce::dontSendNotification);
+}
+
+void ArrangementView::updateLoopRangeButtonAppearance()
+{
+    loopRangeButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    loopRangeButton.setColour(juce::TextButton::buttonOnColourId, AppColours::primary);
+    loopRangeButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
+    loopRangeButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+    loopRangeButton.repaint();
+}
+
+void ArrangementView::setLoopBarRangeFromExternal(int startBar0Inclusive, int endBar0Exclusive, bool enableLoop)
+{
+    const int maxSafeBars = juce::jmax(estimateSongBars(), 1024);
+    const int clampedStart = juce::jlimit(0, maxSafeBars - 1, startBar0Inclusive);
+    const int clampedEnd = juce::jlimit(clampedStart + 1, maxSafeBars, endBar0Exclusive);
+
+    isDraggingRange = false;
+    capturedPreDragSelection = false;
+    selectionStartBar = clampedStart;
+    selectionEndBar = clampedEnd;
+    hasCustomLoopRange = true;
+    loopRangeEnabled = enableLoop;
+
+    updateRangeReadout();
+    loopRangeButton.setToggleState(loopRangeEnabled, juce::dontSendNotification);
+    updateLoopRangeButtonAppearance();
+    repaint();
+}
+
+void ArrangementView::clearExternalLoopState()
+{
+    loopRangeEnabled = false;
+    hasCustomLoopRange = false;
+    loopRangeButton.setToggleState(false, juce::dontSendNotification);
+    updateLoopRangeButtonAppearance();
+    repaint();
 }
 
 void ArrangementView::syncLoopRegionToEngine(bool snapPlayheadIfOutside)

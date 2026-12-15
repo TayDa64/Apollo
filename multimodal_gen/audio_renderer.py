@@ -36,6 +36,7 @@ from .fluidsynth_profiles import (
     profile_tone_shelves_diagnostic,
 )
 from .fluidsynth_runtime import probe_fluidsynth, resolve_fluidsynth_executable
+from .subprocess_utils import windows_no_window_kwargs
 
 try:
     import soundfile as sf
@@ -564,7 +565,7 @@ def render_midi_with_fluidsynth(
 
         # Safety: FluidSynth can hang on some systems (driver/device issues, bad SF2, etc).
         # If it times out, fall back to procedural rendering.
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, **windows_no_window_kwargs())
         return result.returncode == 0 and os.path.exists(output_path)
     except subprocess.TimeoutExpired:
         return False

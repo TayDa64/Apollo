@@ -6,6 +6,7 @@ import os
 
 from .base import ISynthesizer, SynthNote, SynthResult
 from ..fluidsynth_runtime import probe_fluidsynth, resolve_fluidsynth_executable
+from ..subprocess_utils import windows_no_window_kwargs
 
 
 class FluidSynthSynthesizer(ISynthesizer):
@@ -176,7 +177,9 @@ class FluidSynthSynthesizer(ISynthesizer):
                 midi_path,                  # Input MIDI
             ]
             
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=60, **windows_no_window_kwargs()
+            )
             
             if result.returncode == 0 and os.path.exists(output_path):
                 # Load the rendered audio

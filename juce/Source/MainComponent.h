@@ -1129,7 +1129,33 @@ private:
         notifyNeuralStemStatus(generatingMsg, AppColours::info, false);
 
         const juce::String endpoint = promptPanel ? promptPanel->getRsiBridgeClient().getEndpointUrl() : juce::String("http://127.0.0.1:8765");
-        const juce::String genre = currentSongGenre.isNotEmpty() ? currentSongGenre : currentGenre;
+        auto isAutoOrEmptyGenre = [](const juce::String& g) {
+            const auto t = g.trim();
+            return t.isEmpty()
+                || t.equalsIgnoreCase("auto")
+                || t.equalsIgnoreCase("auto-detect")
+                || t.equalsIgnoreCase("auto_detect");
+        };
+        juce::String genre = !isAutoOrEmptyGenre(currentSongGenre)
+            ? currentSongGenre.trim()
+            : (!isAutoOrEmptyGenre(currentGenre) ? currentGenre.trim() : juce::String());
+        if (isAutoOrEmptyGenre(genre))
+        {
+            const juce::String promptLower = (currentSongPrompt + " " + req.prompt).toLowerCase();
+            if (promptLower.contains("symphon")
+                || promptLower.contains("orchestr")
+                || promptLower.contains("cinematic")
+                || promptLower.contains("french horn")
+                || promptLower.contains("timpani")
+                || promptLower.contains("cello"))
+            {
+                genre = "cinematic";
+            }
+            else
+            {
+                genre = currentSongGenre.isNotEmpty() ? currentSongGenre : currentGenre;
+            }
+        }
         const juce::String payload = buildNeuralStemRpcPayload(req, reqId, genre, bpm, currentSongKey,
                                                                usingBed ? bedFile : juce::File(),
                                                                stemsDir, usingBed);
@@ -1239,6 +1265,7 @@ private:
                                            const juce::StringArray& tracks,
                                            const juce::String& critiquePromptOverride,
                                            const juce::StringArray& sectionNames = {});
+    void revertLastRegeneration();
     void setPlaybackMixMode(bool preferLiveMix,
                             const juce::String& statusOverride = {},
                             bool allowSafetyRamp = false);
@@ -1256,6 +1283,21 @@ private:
     int pendingRegenEndBar = 4;   // 0-based exclusive
     juce::StringArray pendingRegenTracks;
     juce::StringArray pendingRegenSections;
+
+    // Slice 21.3: Pre-regeneration snapshot for 1-click Revert on Regeneration Complete card
+    struct PreRegenSnapshot
+    {
+        bool valid = false;
+        juce::File prevMidiFile;
+        juce::File prevAudioFile;
+        int prevBpm = 0;
+        juce::String prevGenre;
+        juce::String prevKey;
+        juce::String prevMode;
+        juce::String prevPrompt;
+        bool prevPreferLiveMix = false;
+    };
+    PreRegenSnapshot preRegenSnapshot;
 
     // Slice 7 playback mode sync & smooth Master WAV gain-safety ramp state
     bool lastMasterWavPlaybackMode = false;

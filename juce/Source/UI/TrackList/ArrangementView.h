@@ -431,6 +431,18 @@ public:
     int getSelectionEndBar() const noexcept { return juce::jmax(selectionStartBar, selectionEndBar); }
     bool hasCustomSelectionRange() const noexcept { return hasCustomLoopRange; }
     int getEstimatedSongBars() const { return estimateSongBars(); }
+
+    // Slice 21.3: External loop bar-range sync (e.g., AudioStemInspector Loop Stem)
+    void setLoopBarRangeFromExternal(int startBar0Inclusive, int endBar0Exclusive, bool enableLoop);
+    void clearExternalLoopState();
+    int getSelectedLoopStartBar0() const noexcept { return juce::jmin(selectionStartBar, selectionEndBar); }
+    int getSelectedLoopEndBar0() const noexcept
+    {
+        const int s = juce::jmin(selectionStartBar, selectionEndBar);
+        return juce::jmax(s + 1, juce::jmax(selectionStartBar, selectionEndBar));
+    }
+    bool isArrangeLoopToggleOn() const noexcept { return loopRangeEnabled && loopRangeButton.getToggleState(); }
+    juce::String getLoopRangeReadoutText() const { return rangeReadoutLabel.getText(); }
     
     //==============================================================================
     void paint(juce::Graphics& g) override;
@@ -599,6 +611,7 @@ private:
     int barIndexFromRulerX(float x) const;
     void seekFromRulerX(float x);
     void updateRangeReadout();
+    void updateLoopRangeButtonAppearance();
     void syncLoopRegionToEngine(bool snapPlayheadIfOutside);
     void updateMixModeButtonState();
     void scrollViewportToPlayhead(bool alignLeftWhenBehind);

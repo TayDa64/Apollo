@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .contracts import AGENT_RUNTIME_SCHEMA_VERSION, AgencyMode
 from .secrets import strip_secret_fields
+from ..subprocess_utils import windows_no_window_kwargs
 
 
 def resolve_agent_config_dir(override_dir: Optional[Path] = None) -> Path:
@@ -529,13 +530,12 @@ def probe_gpu_vram_mb(*, force_refresh: bool = False) -> int:
     try:
         nvidia_smi = shutil.which("nvidia-smi")
         if nvidia_smi:
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
             proc = subprocess.run(
                 [nvidia_smi, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
                 capture_output=True,
                 text=True,
                 timeout=2.0,
-                creationflags=creationflags,
+                **windows_no_window_kwargs(),
             )
             if proc.returncode == 0 and proc.stdout:
                 vals: List[int] = []

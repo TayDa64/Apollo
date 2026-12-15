@@ -43,6 +43,7 @@ from .contracts import (
 )
 from .settings import AcpHostConfig
 from .usage import estimate_token_count
+from ..subprocess_utils import merge_no_window_flags, windows_no_window_kwargs
 
 
 @dataclass
@@ -1089,9 +1090,7 @@ class AcpStdioSession:
             self._cleanup_process()
 
     def _spawn_process(self, cmd: List[str]) -> None:
-        creationflags = 0
-        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-            creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW"))
+        creationflags = merge_no_window_flags()
         proc_env = _build_subprocess_env(self._host)
         self._proc = subprocess.Popen(
             cmd,
@@ -1928,14 +1927,13 @@ class AcpStdioSession:
             except Exception:
                 try:
                     if os.name == "nt":
-                        creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
                         subprocess.run(
                             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                             timeout=3.0,
-                            creationflags=creationflags,
                             check=False,
+                            **windows_no_window_kwargs(),
                         )
                     else:
                         proc.kill()
