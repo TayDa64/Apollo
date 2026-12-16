@@ -358,6 +358,9 @@ public:
     void setMasterWavPlaybackMode(bool isMasterWav);
     bool isMasterWavPlaybackMode() const noexcept { return masterWavPlaybackMode; }
     int getMixModeButtonWidth() const { return mixModeButton.getWidth(); }
+    juce::TextButton& getMixModeButton() noexcept { return mixModeButton; }
+    const juce::TextButton& getMixModeButton() const noexcept { return mixModeButton; }
+    void refreshMixModeStateForTest() { updateMixModeButtonState(); }
     int getViewportScrollX() const noexcept { return lanesViewport.getViewPositionX(); }
     double getPlayheadPosition() const noexcept { return playheadPosition; }
     void setFollowPlayhead(bool shouldFollow)
@@ -373,6 +376,14 @@ public:
         syncScrollFromViewport();
         isSyncingScroll = false;
     }
+    /** Slice 22.2 (G22.2-B1): Headless scroll & header/lane alignment inspection helpers. */
+    bool isLeftTrackListVerticalScrollBarShown() const noexcept;
+    bool isRightLanesVerticalScrollBarVisibleForTest() const noexcept;
+    int getHeaderToLaneYDeltaForTrackForTest(int projectTrackIndex) const;
+    int getTrackListScrollYForTest() const noexcept;
+    int getLanesScrollYForTest() const noexcept;
+    void setLanesScrollYForTest(int y);
+    void scrollLanesVerticallyToBottomForTest();
     std::function<void(bool isLiveMix)> onPlaybackModeToggled;
 
     //==============================================================================
@@ -575,9 +586,22 @@ private:
         }
     };
 
+    class SyncedViewport : public juce::Viewport
+    {
+    public:
+        std::function<void(const juce::Rectangle<int>&)> onVisibleAreaChanged;
+
+        void visibleAreaChanged(const juce::Rectangle<int>& newVisibleArea) override
+        {
+            juce::Viewport::visibleAreaChanged(newVisibleArea);
+            if (onVisibleAreaChanged)
+                onVisibleAreaChanged(newVisibleArea);
+        }
+    };
+
     AudioWaveformPeakCache waveformPeakCache;
     juce::OwnedArray<TrackLaneContent> trackLanes;
-    juce::Viewport lanesViewport;
+    SyncedViewport lanesViewport;
     LanesCanvasComponent lanesContent;
     juce::String selectedAudioClipId;
     int selectedMidiClipTrackIndex = -1;

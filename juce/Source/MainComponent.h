@@ -456,29 +456,26 @@ public:
         const juce::String role = req.role.trim().isNotEmpty() ? req.role.trim() : juce::String("lead");
         const juce::String mode = normalizeNeuralStemConditioningMode(req.conditioningMode);
         const auto splitKey = splitCompoundKeyAndMode(key, "minor");
-        const auto roleDefaults = VisualizationPanel::resolveDefaultStemSettingsForRole(role, req.bedFollowPreset);
+        const auto condParams = VisualizationPanel::resolveConditionedStemParamsForRole(role, req.bedFollowPreset, mode);
         const bool hasCondBed = (mode != "prompt_only" && conditioningWav.existsAsFile());
 
         double resolvedMixLevel = 0.0;
-        if (req.conditioningMixLevel >= 0.0)
+        if (hasCondBed)
         {
-            resolvedMixLevel = juce::jlimit(0.0, 1.0, req.conditioningMixLevel);
-        }
-        else if (hasCondBed)
-        {
+            resolvedMixLevel = (req.conditioningMixLevel >= 0.0)
+                ? juce::jlimit(0.0, 1.0, req.conditioningMixLevel)
+                : condParams.conditioningMixLevel;
             if (mode == "full_mix")
-                resolvedMixLevel = juce::jmin(0.20, roleDefaults.conditioningMixLevel);
+                resolvedMixLevel = juce::jmin(0.20, resolvedMixLevel);
             else if (mode == "rhythm_bed" && VisualizationPanel::isMelodicTimbralStemRole(role))
-                resolvedMixLevel = juce::jmin(0.22, roleDefaults.conditioningMixLevel);
-            else
-                resolvedMixLevel = roleDefaults.conditioningMixLevel;
+                resolvedMixLevel = juce::jmin(0.22, resolvedMixLevel);
         }
 
         double resolvedGuidanceScale = 10.0;
         if (req.guidanceScale >= 0.0)
             resolvedGuidanceScale = juce::jlimit(0.0, 30.0, req.guidanceScale);
         else if (hasCondBed)
-            resolvedGuidanceScale = roleDefaults.guidanceScale;
+            resolvedGuidanceScale = condParams.guidanceScale;
 
         p->setProperty("role", role);
         p->setProperty("prompt", req.prompt.trim().isNotEmpty() ? req.prompt.trim() : ("expressive " + role + " stem"));
@@ -529,11 +526,28 @@ public:
             {
                 return errMsg;
             }
-            return "Neural Stems not configured - open Setup -> Neural Stems";
+            return "Neural Stems not configured - open Settings -> Neural Stems";
         }
         if (errMsg.isNotEmpty())
             return errMsg;
         return resp.errorMessage.isNotEmpty() ? resp.errorMessage : juce::String("Neural Stem generation failed");
+    }
+
+    /** Slice 22.2: Format Neural Stem added status with truthful muted track list & Live Mix switch notice. */
+    static inline juce::String formatNeuralStemAddedStatusText(const juce::String& roleTitle,
+                                                               int bar,
+                                                               const juce::StringArray& mutedNames,
+                                                               bool switchedToLiveMix)
+    {
+        juce::String status = "Added Neural " + roleTitle + " stem at Bar " + juce::String(bar);
+        if (!mutedNames.isEmpty())
+        {
+            if (switchedToLiveMix)
+                status += " (muted " + mutedNames.joinIntoString(", ") + "; switched to Live Mix - click Master WAV to A/B)";
+            else
+                status += " (muted " + mutedNames.joinIntoString(", ") + ")";
+        }
+        return status;
     }
 
     /** Slice 10C guard: returns true if a generated asset path/ID is a raw single-shot audio file (.wav/.aif/.flac/etc.). */
@@ -848,6 +862,7 @@ private:
     bool takeRenderPending = false;
     bool expansionResolvePending = false;
     bool suppressProjectMidiSync = false;
+    bool suppressAutoLiveMixSwitch = false;
     bool pendingProjectMidiSync = false;
     bool pendingMidiSyncAfterLiveRecord = false;
     bool applyingGeneratedInstruments = false;
@@ -948,22 +963,19 @@ private:
         if (!toMute.isEmpty())
         {
             juce::ScopedValueSetter<bool> syncGuard(suppressProjectMidiSync, true);
+            juce::ScopedValueSetter<bool> autoLiveMixGuard(suppressAutoLiveMixSwitch, true);
             for (int idx : toMute)
                 ps.setTrackMute(idx, true);
         }
         return mutedNames;
     }
 
-    juce::String formatNeuralStemAddedStatus(const juce::String& roleTitle, int bar, const juce::StringArray& mutedNames) const
+    juce::String formatNeuralStemAddedStatus(const juce::String& roleTitle,
+                                             int bar,
+                                             const juce::StringArray& mutedNames,
+                                             bool switchedToLiveMix = false) const
     {
-        juce::String status = "Added Neural " + roleTitle + " stem at Bar " + juce::String(bar);
-        if (!mutedNames.isEmpty())
-        {
-            status += " (muted " + mutedNames.joinIntoString(", ") + ")";
-            if (!audioEngine.isPreferLiveTracksMix() && audioEngine.hasAudioFileLoaded())
-                status += "; switch to Live Mix to drop the baked lead";
-        }
-        return status;
+        return formatNeuralStemAddedStatusText(roleTitle, bar, mutedNames, switchedToLiveMix);
     }
 
     void runDeferredNeuralStemBedRender(const VisualizationPanel::NeuralStemUiRequest& req,
@@ -1327,8 +1339,10 @@ private:
     };
     PreRegenSnapshot preRegenSnapshot;
 
-    // Slice 7 playback mode sync & smooth Master WAV gain-safety ramp state
+    // Slice 7 / 22.2 playback mode sync & smooth Master WAV gain-safety ramp state
     bool lastMasterWavPlaybackMode = false;
+    bool lastSyncedCanToggle = false;
+    bool playbackModeSyncedOnce = false;
     bool masterWavSafetyRampActive = false;
     bool suppressMasterWavSafetyRamp = false;
     float masterWavSafetyRampStartGain = 0.25f;

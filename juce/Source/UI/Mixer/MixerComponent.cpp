@@ -37,16 +37,25 @@ namespace UI
         masterWavModeButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
         masterWavModeButton.onClick = [this]()
         {
-            const bool nextPreferLiveMix = masterWavPlaybackMode;
-            if (audioEngine != nullptr)
+            if (audioEngine != nullptr
+                && (!audioEngine->hasAudioFileLoaded() || !audioEngine->hasMidiLoaded()))
             {
-                if (!audioEngine->hasAudioFileLoaded() || !audioEngine->hasMidiLoaded())
-                    return;
-                audioEngine->setPreferLiveTracksMix(nextPreferLiveMix);
+                return;
             }
-            setMasterWavPlaybackMode(!nextPreferLiveMix);
+
+            const bool nextPreferLiveMix = (audioEngine != nullptr)
+                ? audioEngine->isUsingAudioFilePlayback()
+                : masterWavPlaybackMode;
+
             if (onPlaybackModeToggled)
+            {
                 onPlaybackModeToggled(nextPreferLiveMix);
+                return;
+            }
+
+            if (audioEngine != nullptr)
+                audioEngine->setPreferLiveTracksMix(nextPreferLiveMix);
+            setMasterWavPlaybackMode(!nextPreferLiveMix);
         };
         addAndMakeVisible(masterWavModeButton);
 
@@ -743,12 +752,9 @@ namespace UI
             return;
 
         const bool usingAudioFile = audioEngine->isUsingAudioFilePlayback();
-        if (audioEngine->hasAudioFileLoaded())
-        {
-            const bool canToggle = audioEngine->hasMidiLoaded();
-            if (usingAudioFile != masterWavPlaybackMode || masterWavModeButton.isEnabled() != canToggle)
-                setMasterWavPlaybackMode(usingAudioFile, canToggle);
-        }
+        const bool canToggle = audioEngine->hasAudioFileLoaded() && audioEngine->hasMidiLoaded();
+        if (usingAudioFile != masterWavPlaybackMode || masterWavModeButton.isEnabled() != canToggle)
+            setMasterWavPlaybackMode(usingAudioFile, canToggle);
 
         // Check unified global solo state (MIDI/Sample tracks OR linear Audio Tracks)
         bool anySolo = audioEngine->getAudioTrackEngine().hasAnySoloedTrack();

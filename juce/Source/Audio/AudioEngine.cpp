@@ -30,6 +30,140 @@
 namespace mmg
 {
 
+namespace
+{
+using LinearSmoother = juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>;
+constexpr double kControlRampSeconds = 0.012;
+constexpr double kModeSwitchRampSeconds = 0.015;
+constexpr float  kSqrt2F = 1.4142135623730950488f;
+
+inline void computeEqualPowerStereoGains(float vol, float pan, float& outL, float& outR) noexcept
+{
+    const float p = juce::jlimit(-1.0f, 1.0f, pan);
+    if (std::abs(p) > 0.001f)
+    {
+        const float angle = (p + 1.0f) * (juce::MathConstants<float>::pi * 0.25f);
+        outL = vol * std::cos(angle) * kSqrt2F;
+        outR = vol * std::sin(angle) * kSqrt2F;
+    }
+    else
+    {
+        outL = vol;
+        outR = vol;
+    }
+}
+
+inline void applySmoothedGainToBuffer(LinearSmoother& smoother,
+                                      juce::AudioBuffer<float>& buf,
+                                      int startSample,
+                                      int numSamples) noexcept
+{
+    const int numCh = buf.getNumChannels();
+    if (numCh <= 0 || numSamples <= 0)
+        return;
+
+    if (smoother.isSmoothing())
+    {
+        float* ch0 = buf.getWritePointer(0, startSample);
+        float* ch1 = (numCh >= 2) ? buf.getWritePointer(1, startSample) : nullptr;
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float g = smoother.getNextValue();
+            ch0[i] *= g;
+            if (ch1 != nullptr)
+                ch1[i] *= g;
+            for (int ch = 2; ch < numCh; ++ch)
+                buf.getWritePointer(ch, startSample)[i] *= g;
+        }
+    }
+    else
+    {
+        const float g = smoother.getCurrentValue();
+        if (g <= 1.0e-6f)
+            buf.clear(startSample, numSamples);
+        else if (std::abs(g - 1.0f) > 1.0e-6f)
+            buf.applyGain(startSample, numSamples, g);
+    }
+}
+
+inline void applySmoothedStereoGainToBuffer(LinearSmoother& gainL,
+                                            LinearSmoother& gainR,
+                                            LinearSmoother& gate,
+                                            juce::AudioBuffer<float>& buf,
+                                            int numSamples) noexcept
+{
+    const int numCh = buf.getNumChannels();
+    if (numCh <= 0 || numSamples <= 0)
+        return;
+
+    if (gainL.isSmoothing() || gainR.isSmoothing() || gate.isSmoothing())
+    {
+        float* ch0 = buf.getWritePointer(0);
+        float* ch1 = (numCh >= 2) ? buf.getWritePointer(1) : nullptr;
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float gGate = gate.getNextValue();
+            const float gL = gainL.getNextValue() * gGate;
+            const float gR = gainR.getNextValue() * gGate;
+            ch0[i] *= gL;
+            if (ch1 != nullptr)
+                ch1[i] *= gR;
+        }
+    }
+    else
+    {
+        const float gGate = gate.getCurrentValue();
+        const float gL = gainL.getCurrentValue() * gGate;
+        const float gR = gainR.getCurrentValue() * gGate;
+        if (gL <= 1.0e-6f && gR <= 1.0e-6f)
+        {
+            buf.clear(0, numSamples);
+        }
+        else
+        {
+            if (std::abs(gL - 1.0f) > 1.0e-6f)
+                buf.applyGain(0, 0, numSamples, gL);
+            if (numCh >= 2 && std::abs(gR - 1.0f) > 1.0e-6f)
+                buf.applyGain(1, 0, numSamples, gR);
+        }
+    }
+}
+
+inline void addSmoothedAuxSend(juce::AudioBuffer<float>& destAux,
+                               const juce::AudioBuffer<float>& src,
+                               int numSamples,
+                               LinearSmoother& sendSmoother) noexcept
+{
+    if (numSamples <= 0 || src.getNumChannels() <= 0 || destAux.getNumChannels() < 2
+        || destAux.getNumSamples() < numSamples)
+        return;
+
+    const int srcCh1 = (src.getNumChannels() >= 2) ? 1 : 0;
+    if (sendSmoother.isSmoothing())
+    {
+        const float* s0 = src.getReadPointer(0);
+        const float* s1 = src.getReadPointer(srcCh1);
+        float* d0 = destAux.getWritePointer(0);
+        float* d1 = destAux.getWritePointer(1);
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float g = sendSmoother.getNextValue();
+            d0[i] += s0[i] * g;
+            d1[i] += s1[i] * g;
+        }
+    }
+    else
+    {
+        const float g = sendSmoother.getCurrentValue();
+        if (g > 1.0e-5f)
+        {
+            destAux.addFrom(0, 0, src, 0, 0, numSamples, g);
+            destAux.addFrom(1, 0, src, srcCh1, 0, numSamples, g);
+        }
+    }
+}
+} // namespace
+
 //==============================================================================
 // Default Synth ("Default (Sine)")
 //==============================================================================
@@ -350,6 +484,51 @@ void AudioEngine::Track::prepareToPlay(double sampleRate, int samplesPerBlock)
         analogSynth->prepare(currentSampleRate, currentBufferSize);
     if (hostedPlugin)
         hostedPlugin->prepare(currentSampleRate, currentBufferSize);
+
+    snapSmoothersOnNextBlock();
+}
+
+void AudioEngine::Track::snapSmoothersOnNextBlock() noexcept
+{
+    smoothersResetRequested.store(true, std::memory_order_release);
+}
+
+bool AudioEngine::Track::isMixGateFullyClosed() const noexcept
+{
+    return smoothersInitialized
+        && !smoothersResetRequested.load(std::memory_order_acquire)
+        && !mixGateGain.isSmoothing()
+        && mixGateGain.getCurrentValue() <= 1.0e-6f;
+}
+
+bool AudioEngine::Track::isAuxSendAActive() const noexcept
+{
+    return sendA.load(std::memory_order_relaxed) > 1.0e-4f
+        || (smoothersInitialized && (smoothedSendA.isSmoothing() || smoothedSendA.getCurrentValue() > 1.0e-4f));
+}
+
+void AudioEngine::Track::addSmoothedAuxSendsFromBuffer(const juce::AudioBuffer<float>& sourceBuffer,
+                                                       int numSamples,
+                                                       juce::AudioBuffer<float>* auxSendABuffer,
+                                                       juce::AudioBuffer<float>* auxSendBBuffer) noexcept
+{
+    if (numSamples <= 0 || sourceBuffer.getNumChannels() <= 0)
+        return;
+
+    if (auxSendABuffer != nullptr
+        && auxSendABuffer->getNumChannels() >= 2
+        && auxSendABuffer->getNumSamples() >= numSamples)
+    {
+        smoothedSendA.setTargetValue(sendA.load(std::memory_order_relaxed));
+        addSmoothedAuxSend(*auxSendABuffer, sourceBuffer, numSamples, smoothedSendA);
+    }
+    if (auxSendBBuffer != nullptr
+        && auxSendBBuffer->getNumChannels() >= 2
+        && auxSendBBuffer->getNumSamples() >= numSamples)
+    {
+        smoothedSendB.setTargetValue(sendB.load(std::memory_order_relaxed));
+        addSmoothedAuxSend(*auxSendBBuffer, sourceBuffer, numSamples, smoothedSendB);
+    }
 }
 
 void AudioEngine::Track::allNotesOff(bool allowTailOff)
@@ -586,18 +765,58 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
                                          const MpcRepeatBlockEvent* repeatEvents,
                                          int numRepeatEvents,
                                          juce::AudioBuffer<float>* auxSendABuffer,
-                                         juce::AudioBuffer<float>* auxSendBBuffer)
+                                         juce::AudioBuffer<float>* auxSendBBuffer,
+                                         bool silencedByMix)
 {
-    if (muted.load())
+    const int outChannels = outputBuffer.getNumChannels();
+    if (outChannels <= 0 || numSamples <= 0)
+        return;
+
+    const bool effectivelySilenced = silencedByMix || muted.load();
+    const double sr = (currentSampleRate > 0.0) ? currentSampleRate : 44100.0;
+    const float vol = volume.load();
+    const float p = juce::jlimit(-1.0f, 1.0f, pan.load());
+    float targetGainL = vol;
+    float targetGainR = vol;
+    if (outChannels >= 2)
+        computeEqualPowerStereoGains(vol, p, targetGainL, targetGainR);
+    const float targetGate = effectivelySilenced ? 0.0f : 1.0f;
+
+    const bool needSnap = smoothersResetRequested.exchange(false, std::memory_order_acq_rel)
+                       || !smoothersInitialized
+                       || std::abs(smootherSampleRate - sr) > 0.5;
+    if (needSnap)
+    {
+        mixGateGain.reset(sr, kControlRampSeconds);
+        mixGateGain.setCurrentAndTargetValue(targetGate);
+        smoothedGainL.reset(sr, kControlRampSeconds);
+        smoothedGainL.setCurrentAndTargetValue(targetGainL);
+        smoothedGainR.reset(sr, kControlRampSeconds);
+        smoothedGainR.setCurrentAndTargetValue(targetGainR);
+        smoothedSendA.reset(sr, kControlRampSeconds);
+        smoothedSendA.setCurrentAndTargetValue(sendA.load(std::memory_order_relaxed));
+        smoothedSendB.reset(sr, kControlRampSeconds);
+        smoothedSendB.setCurrentAndTargetValue(sendB.load(std::memory_order_relaxed));
+        smootherSampleRate = sr;
+        smoothersInitialized = true;
+    }
+    else
+    {
+        mixGateGain.setTargetValue(targetGate);
+        smoothedGainL.setTargetValue(targetGainL);
+        smoothedGainR.setTargetValue(targetGainR);
+    }
+
+    if (effectivelySilenced && !mixGateGain.isSmoothing() && mixGateGain.getCurrentValue() <= 1.0e-6f)
     {
         discardPendingMidiAndSilence();
         return;
     }
 
-    wasSilencedByMix = false;
+    if (!effectivelySilenced)
+        wasSilencedByMix = false;
         
     // Render synth to a pre-allocated temp buffer (zero heap allocation in normal audio blocks)
-    const int outChannels = outputBuffer.getNumChannels();
     juce::AudioBuffer<float> fallbackTempBuffer;
     juce::AudioBuffer<float>* backingBuf = nullptr;
     if (outChannels <= renderTempBuffer.getNumChannels() && numSamples <= renderTempBuffer.getNumSamples())
@@ -1006,21 +1225,8 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
         }
     }
     
-    // Apply volume + equal-power stereo pan (0 dB center)
-    const float vol = volume.load();
-    const float p = juce::jlimit(-1.0f, 1.0f, pan.load());
-    if (tempBuffer.getNumChannels() >= 2 && std::abs(p) > 0.001f)
-    {
-        const float angle = (p + 1.0f) * (juce::MathConstants<float>::pi * 0.25f);
-        const float leftGain  = vol * std::cos(angle) * 1.41421356f;
-        const float rightGain = vol * std::sin(angle) * 1.41421356f;
-        tempBuffer.applyGain(0, 0, numSamples, leftGain);
-        tempBuffer.applyGain(1, 0, numSamples, rightGain);
-    }
-    else
-    {
-        tempBuffer.applyGain(vol);
-    }
+    // Apply smoothed volume, equal-power stereo pan (0 dB center), and 12 ms mute/solo gate
+    applySmoothedStereoGainToBuffer(smoothedGainL, smoothedGainR, mixGateGain, tempBuffer, numSamples);
     
     // Compute stereo L/R and mono RMS and peak for metering
     {
@@ -1050,39 +1256,19 @@ void AudioEngine::Track::renderNextBlock(juce::AudioBuffer<float>& outputBuffer,
         }
     }
 
-    // Tap post-fader / post-pan signal into Aux Send A (Reverb) & Send B (Delay) buses
-    if (numSamples > 0 && tempBuffer.getNumChannels() > 0)
-    {
-        const int ch1 = (tempBuffer.getNumChannels() >= 2) ? 1 : 0;
-        if (auxSendABuffer != nullptr
-            && auxSendABuffer->getNumChannels() >= 2
-            && auxSendABuffer->getNumSamples() >= numSamples)
-        {
-            const float sA = sendA.load(std::memory_order_relaxed);
-            if (sA > 1.0e-5f)
-            {
-                auxSendABuffer->addFrom(0, 0, tempBuffer, 0, 0, numSamples, sA);
-                auxSendABuffer->addFrom(1, 0, tempBuffer, ch1, 0, numSamples, sA);
-            }
-        }
-        if (auxSendBBuffer != nullptr
-            && auxSendBBuffer->getNumChannels() >= 2
-            && auxSendBBuffer->getNumSamples() >= numSamples)
-        {
-            const float sB = sendB.load(std::memory_order_relaxed);
-            if (sB > 1.0e-5f)
-            {
-                auxSendBBuffer->addFrom(0, 0, tempBuffer, 0, 0, numSamples, sB);
-                auxSendBBuffer->addFrom(1, 0, tempBuffer, ch1, 0, numSamples, sB);
-            }
-        }
-    }
+    // Tap post-fader / post-pan signal into Aux Send A (Reverb) & Send B (Delay) buses with 12 ms smoothing
+    if (auxSendABuffer != nullptr || auxSendBBuffer != nullptr)
+        addSmoothedAuxSendsFromBuffer(tempBuffer, numSamples, auxSendABuffer, auxSendBBuffer);
     
     // Mix into output
     for (int ch = 0; ch < outputBuffer.getNumChannels(); ++ch)
     {
         outputBuffer.addFrom(ch, startSample, tempBuffer, ch, 0, numSamples);
     }
+
+    // Kill sustaining voices & zero meters ONLY after the 12 ms mute/solo gate reaches exact 0.0f
+    if (effectivelySilenced && !mixGateGain.isSmoothing() && mixGateGain.getCurrentValue() <= 1.0e-6f)
+        discardPendingMidiAndSilence();
 }
 
 void AudioEngine::Track::noteOn(int note, float velocity, int sampleOffset)
@@ -2169,6 +2355,7 @@ void AudioEngine::Track::resetToCleanState()
     rmsLevelR.store(0.0f, std::memory_order_relaxed);
     peakLevelL.store(0.0f, std::memory_order_relaxed);
     peakLevelR.store(0.0f, std::memory_order_relaxed);
+    snapSmoothersOnNextBlock();
 }
 
 void AudioEngine::Track::setMpcSampleTrack(bool enabled)
@@ -3071,6 +3258,7 @@ AudioEngine::AudioEngine()
     melodicBusScratch.setSize(2, 2048, false, true, false);
     auxSendABuffer.setSize(2, 2048, false, true, false);
     auxSendBBuffer.setSize(2, 2048, false, true, false);
+    roomPolishDryScratch.setSize(2, 2048, false, true, false);
 
     // Pre-configure 100% wet Aux Send A (Reverb) & Send B (Delay) processors for 44.1 kHz default
     auxReverbProcessor.setRoomSize(auxReverbSize.load(std::memory_order_relaxed));
@@ -4446,14 +4634,14 @@ void AudioEngine::pause()
     {
         const int prevEos = eosFadeState.load(std::memory_order_acquire);
 
-        if (prevEos != static_cast<int>(EosFadeState::MutedWaitingForStop)
-            && (std::abs(lastRenderedOutL.load(std::memory_order_relaxed)) > 1.0e-5f
-                || std::abs(lastRenderedOutR.load(std::memory_order_relaxed)) > 1.0e-5f))
+        if (prevEos != static_cast<int>(EosFadeState::MutedWaitingForStop))
         {
             declickCancelPending.store(false, std::memory_order_release);
             declickTailPending.store(true, std::memory_order_release);
         }
 
+        transportStoppedSinceLastBlock.store(true, std::memory_order_release);
+        seekOrLoopDeclickPending.store(false, std::memory_order_release);
         setTransportState(TransportState::Pausing);
         freeRunningPositionSeconds.store(getPlaybackPosition());
         if (audioFileLoaded.load())
@@ -4492,13 +4680,17 @@ void AudioEngine::stop()
     if (currentState != TransportState::Stopped || hadNonZeroPos)
     {
         if (wasPlayingOrStarting
-            && prevEos != static_cast<int>(EosFadeState::MutedWaitingForStop)
-            && (std::abs(lastRenderedOutL.load(std::memory_order_relaxed)) > 1.0e-5f
-                || std::abs(lastRenderedOutR.load(std::memory_order_relaxed)) > 1.0e-5f))
+            && prevEos != static_cast<int>(EosFadeState::MutedWaitingForStop))
         {
             declickCancelPending.store(false, std::memory_order_release);
             declickTailPending.store(true, std::memory_order_release);
         }
+
+        transportStoppedSinceLastBlock.store(true, std::memory_order_release);
+        seekOrLoopDeclickPending.store(false, std::memory_order_release);
+        masterWavSoloGateResetRequested.store(true, std::memory_order_release);
+        masterSmoothersResetRequested.store(true, std::memory_order_release);
+        roomPolishResetRequested.store(true, std::memory_order_release);
 
         if (currentState != TransportState::Stopped)
             setTransportState(TransportState::Stopping);
@@ -4520,6 +4712,14 @@ void AudioEngine::stop()
 
         // Immediately silence any sustaining track voices and MPC pads
         allTracksNotesOff(false);
+        {
+            const juce::ScopedLock sl(tracksLock);
+            for (auto& track : tracks)
+            {
+                if (track)
+                    track->snapSmoothersOnNextBlock();
+            }
+        }
         clearAllTrackSynthAuditionState();
         allMpcPadSamplersNotesOff();
         mpcNoteRepeatEngine.clearAllHeldPads();
@@ -4681,7 +4881,14 @@ void AudioEngine::setPreferLiveTracksMix(bool preferLive)
             midiPlayer.setPlaying(false);
 
         allTracksNotesOff(false);
-        masterBusDspResetPending.store(true, std::memory_order_release);
+        {
+            const juce::ScopedLock sl(tracksLock);
+            for (auto& track : tracks)
+            {
+                if (track)
+                    track->snapSmoothersOnNextBlock();
+            }
+        }
 
         if (midiPlayer.hasMidiLoaded())
         {
@@ -4701,28 +4908,39 @@ void AudioEngine::setPreferLiveTracksMix(bool preferLive)
                 midiPlayer.setPosition(0.0);
             }
 
-            preferLiveTracksMix.store(true);
-            audioTransportSource.stop();
-            usingFreeRunningClock.store(pastMidiEnd);
             if (wasPlaying && !pastMidiEnd)
                 midiPlayer.setPlaying(true);
+            usingFreeRunningClock.store(pastMidiEnd);
+            preferLiveTracksMix.store(true);
+            audioTransportSource.stop();
         }
         else
         {
+            usingFreeRunningClock.store(true);
             preferLiveTracksMix.store(true);
             audioTransportSource.stop();
-            usingFreeRunningClock.store(true);
         }
+
+        if (!wasPlaying)
+            masterBusDspResetPending.store(true, std::memory_order_release);
     }
     else
     {
-        if (audioFileLoaded.load())
+        const bool hasWav = audioFileLoaded.load();
+        bool pastWavEnd = false;
+        if (hasWav)
         {
             const double wavLen = audioTransportSource.getLengthInSeconds();
             const double clampedWavPos = (wavLen > 0.0) ? juce::jmin(pos, wavLen) : pos;
+            pastWavEnd = (wavLen > 0.0 && pos >= wavLen - 0.005);
             audioTransportSource.setPosition(clampedWavPos);
             audioResamplingSource.flushBuffers();
+            if (wasPlaying && !pastWavEnd)
+                audioTransportSource.start();
+            usingFreeRunningClock.store(pastWavEnd);
         }
+
+        preferLiveTracksMix.store(false);
         midiPlayer.setPlaying(false);
         allTracksNotesOff(false);
         {
@@ -4735,16 +4953,9 @@ void AudioEngine::setPreferLiveTracksMix(bool preferLive)
         }
         auxReturnMeterA.reset();
         auxReturnMeterB.reset();
-        masterBusDspResetPending.store(true, std::memory_order_release);
-        preferLiveTracksMix.store(false);
-        if (isUsingAudioFilePlayback())
-        {
-            const double wavLen = audioTransportSource.getLengthInSeconds();
-            const bool pastWavEnd = (wavLen > 0.0 && pos >= wavLen - 0.005);
-            usingFreeRunningClock.store(pastWavEnd);
-            if (wasPlaying && !pastWavEnd)
-                audioTransportSource.start();
-        }
+
+        if (!wasPlaying)
+            masterBusDspResetPending.store(true, std::memory_order_release);
     }
 
     DBG("AudioEngine: Playback source switched to "
@@ -4808,6 +5019,7 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     melodicBusScratch.setSize(2, scratchLen, false, true, true);
     auxSendABuffer.setSize(2, scratchLen, false, true, true);
     auxSendBBuffer.setSize(2, scratchLen, false, true, true);
+    roomPolishDryScratch.setSize(2, scratchLen, false, true, true);
     
     // Prepare MIDI player
     midiPlayer.prepareToPlay(sampleRate, samplesPerBlockExpected);
@@ -4864,6 +5076,27 @@ void AudioEngine::prepareToPlay(int samplesPerBlockExpected, double sampleRate)
     declickStartR = 0.0f;
     lastRenderedOutL.store(0.0f, std::memory_order_relaxed);
     lastRenderedOutR.store(0.0f, std::memory_order_relaxed);
+    lastBlockRenderedAudioFile = false;
+    lastBlockWasPlaying = false;
+    continuousAudioTrackSec = 0.0;
+    audioTrackClockValid = false;
+    crossfadeInRemaining = 0;
+    crossfadeInTotal = 0;
+    crossfadeOutRemaining = 0;
+    crossfadeOutTotal = 0;
+    crossfadeStartL = 0.0f;
+    crossfadeStartR = 0.0f;
+    seekOrLoopDeclickPending.store(false, std::memory_order_release);
+    transportStoppedSinceLastBlock.store(true, std::memory_order_release);
+    masterWavSoloGateInitialized = false;
+    masterWavSoloGateSampleRate = 0.0;
+    masterWavSoloGateResetRequested.store(true, std::memory_order_release);
+    masterSmoothersInitialized = false;
+    masterSmoothersSampleRate = 0.0;
+    masterSmoothersResetRequested.store(true, std::memory_order_release);
+    roomPolishSmootherInitialized = false;
+    roomPolishSampleRate = 0.0;
+    roomPolishResetRequested.store(true, std::memory_order_release);
 
     // Rebuild or reset bus FX chains (drums, bass, melodic, master) at the new sample rate / block size
     for (int busIdx = 0; busIdx < kNumLiveFxBuses; ++busIdx)
@@ -4977,6 +5210,27 @@ void AudioEngine::releaseResources()
     declickStartR = 0.0f;
     lastRenderedOutL.store(0.0f, std::memory_order_relaxed);
     lastRenderedOutR.store(0.0f, std::memory_order_relaxed);
+    lastBlockRenderedAudioFile = false;
+    lastBlockWasPlaying = false;
+    continuousAudioTrackSec = 0.0;
+    audioTrackClockValid = false;
+    crossfadeInRemaining = 0;
+    crossfadeInTotal = 0;
+    crossfadeOutRemaining = 0;
+    crossfadeOutTotal = 0;
+    crossfadeStartL = 0.0f;
+    crossfadeStartR = 0.0f;
+    seekOrLoopDeclickPending.store(false, std::memory_order_release);
+    transportStoppedSinceLastBlock.store(true, std::memory_order_release);
+    masterWavSoloGateInitialized = false;
+    masterWavSoloGateSampleRate = 0.0;
+    masterWavSoloGateResetRequested.store(true, std::memory_order_release);
+    masterSmoothersInitialized = false;
+    masterSmoothersSampleRate = 0.0;
+    masterSmoothersResetRequested.store(true, std::memory_order_release);
+    roomPolishSmootherInitialized = false;
+    roomPolishSampleRate = 0.0;
+    roomPolishResetRequested.store(true, std::memory_order_release);
     resetAllLiveFxDspStates();
     collectRetiredLiveFxChains();
     for (auto& padSampler : perTrackPadSamplers)
@@ -5231,6 +5485,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
         masterLimiter.reset();
         liveMixRoomReverb.reset();
         liveMixRoomReverbDirty = false;
+        roomPolishSmootherInitialized = false;
         auxReverbProcessor.reset();
         auxDelayProcessor.reset();
         auxReturnADirty = false;
@@ -5256,6 +5511,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     if (masterBusDspResetPending.exchange(false, std::memory_order_acq_rel))
         resetMasterAndAuxDsp();
 
+    const bool hadActiveDeclickAtBlockStart = (declickSamplesRemaining > 0);
     if (declickCancelPending.exchange(false, std::memory_order_acq_rel))
     {
         declickSamplesRemaining = 0;
@@ -5295,20 +5551,123 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
 
     const bool anyAudioSolo = audioTrackEngine.hasAnySoloedTrack();
     const bool usingFreeClock = usingFreeRunningClock.load();
+    const bool nowUsingAudioFile = isUsingAudioFilePlayback();
 
-    const bool shouldRenderAudioFile = isTransportPlaying && isUsingAudioFilePlayback() && !testToneOn && !usingFreeClock && !eosSuppressPlayback;
+    const bool shouldRenderAudioFile = isTransportPlaying && nowUsingAudioFile && !testToneOn && !usingFreeClock && !eosSuppressPlayback;
     const bool shouldRenderMidiTrack = !shouldRenderAudioFile && isTransportPlaying && midiPlayer.hasMidiLoaded() && !testToneOn && !usingFreeClock && !eosSuppressPlayback;
 
     // Capture transport position BEFORE audioResamplingSource / midiPlayer / free-running clock advance it
     const double blockStartTransportSec = getPlaybackPosition();
 
+    // Detect authoritative audio-thread mode cutover, seek/loop wrap, or mid-waveform start
+    // Always consume transportStoppedSinceLastBlock unconditionally (avoid && short-circuit skipping block 0!).
+    const bool stoppedSinceLastBlock = transportStoppedSinceLastBlock.exchange(false, std::memory_order_acq_rel);
+    const bool wasPlayingPrevBlock = lastBlockWasPlaying && !stoppedSinceLastBlock;
+    const bool modeFlippedLive = isTransportPlaying && wasPlayingPrevBlock
+                              && (nowUsingAudioFile != lastBlockRenderedAudioFile)
+                              && !testToneOn && !eosSuppressPlayback;
+    const bool seekDeclick = isTransportPlaying
+                          && seekOrLoopDeclickPending.exchange(false, std::memory_order_acq_rel)
+                          && !testToneOn && !eosSuppressPlayback;
+    const bool startFromMidWave = isTransportPlaying && !wasPlayingPrevBlock
+                               && (blockStartTransportSec > 0.005 || hadActiveDeclickAtBlockStart)
+                               && !testToneOn && !eosSuppressPlayback;
+
+    bool checkStartFromMidWaveCrossfade = false;
+    if (!isTransportPlaying || eosMuted || testToneOn)
+    {
+        crossfadeInRemaining = 0;
+        crossfadeInTotal = 0;
+        crossfadeOutRemaining = 0;
+        crossfadeOutTotal = 0;
+    }
+    else if (modeFlippedLive)
+    {
+        resetMasterAndAuxDsp();
+        if (nowUsingAudioFile)
+            masterWavSoloGateResetRequested.store(true, std::memory_order_release);
+
+        const int fadeSamples = juce::jlimit(64, 4096, static_cast<int>(std::lround(sr * kModeSwitchRampSeconds)));
+        crossfadeInTotal = fadeSamples;
+        crossfadeInRemaining = fadeSamples;
+        crossfadeOutTotal = fadeSamples;
+        crossfadeOutRemaining = fadeSamples;
+        crossfadeStartL = lastRenderedOutL.load(std::memory_order_relaxed);
+        crossfadeStartR = lastRenderedOutR.load(std::memory_order_relaxed);
+    }
+    else if (seekDeclick)
+    {
+        const int fadeSamples = juce::jlimit(64, 4096, static_cast<int>(std::lround(sr * kControlRampSeconds)));
+        crossfadeInTotal = fadeSamples;
+        crossfadeInRemaining = fadeSamples;
+        crossfadeStartL = lastRenderedOutL.load(std::memory_order_relaxed);
+        crossfadeStartR = lastRenderedOutR.load(std::memory_order_relaxed);
+        if (std::abs(crossfadeStartL) > 1.0e-5f || std::abs(crossfadeStartR) > 1.0e-5f)
+        {
+            crossfadeOutTotal = fadeSamples;
+            crossfadeOutRemaining = fadeSamples;
+        }
+        else
+        {
+            crossfadeOutTotal = 0;
+            crossfadeOutRemaining = 0;
+        }
+    }
+    else if (startFromMidWave)
+    {
+        checkStartFromMidWaveCrossfade = true;
+    }
+
+    // Lazy-initialize Master & Aux Return 12 ms smoothers on first block after prepareToPlay/stop
+    const bool resetMasterSmoothers = masterSmoothersResetRequested.exchange(false, std::memory_order_acq_rel)
+                                   || !masterSmoothersInitialized
+                                   || std::abs(masterSmoothersSampleRate - sr) > 0.5;
+    if (resetMasterSmoothers)
+    {
+        smoothedMasterGain.reset(sr, kControlRampSeconds);
+        smoothedMasterGain.setCurrentAndTargetValue(masterMuted.load() ? 0.0f : masterGain.load());
+        smoothedAuxReturnAGain.reset(sr, kControlRampSeconds);
+        smoothedAuxReturnAGain.setCurrentAndTargetValue(
+            auxReturnAMuted.load(std::memory_order_relaxed) ? 0.0f : auxReturnALevel.load(std::memory_order_relaxed));
+        smoothedAuxReturnBGain.reset(sr, kControlRampSeconds);
+        smoothedAuxReturnBGain.setCurrentAndTargetValue(
+            auxReturnBMuted.load(std::memory_order_relaxed) ? 0.0f : auxReturnBLevel.load(std::memory_order_relaxed));
+        masterSmoothersSampleRate = sr;
+        masterSmoothersInitialized = true;
+    }
+
     if (shouldRenderAudioFile)
     {
         audioResamplingSource.getNextAudioBlock(bufferToFill);
 
-        // If an Audio Track is soloed, silence Master WAV while keeping its transport clock advancing
-        if (anyAudioSolo)
+        // Smoothly gate Master WAV over 12 ms when any Audio Track is soloed while keeping transport advancing
+        const float targetWavGate = anyAudioSolo ? 0.0f : 1.0f;
+        const bool resetWavGate = masterWavSoloGateResetRequested.exchange(false, std::memory_order_acq_rel)
+                               || !masterWavSoloGateInitialized
+                               || std::abs(masterWavSoloGateSampleRate - sr) > 0.5;
+        if (resetWavGate)
+        {
+            masterWavSoloGateGain.reset(sr, kControlRampSeconds);
+            masterWavSoloGateGain.setCurrentAndTargetValue(targetWavGate);
+            masterWavSoloGateSampleRate = sr;
+            masterWavSoloGateInitialized = true;
+        }
+        else
+        {
+            masterWavSoloGateGain.setTargetValue(targetWavGate);
+        }
+
+        if (masterWavSoloGateGain.isSmoothing())
+        {
+            applySmoothedGainToBuffer(masterWavSoloGateGain,
+                                      *bufferToFill.buffer,
+                                      bufferToFill.startSample,
+                                      bufferToFill.numSamples);
+        }
+        else if (masterWavSoloGateGain.getCurrentValue() <= 1.0e-6f)
+        {
             bufferToFill.clearActiveBufferRegion();
+        }
 
         if (looping.load())
         {
@@ -5322,6 +5681,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 audioResamplingSource.flushBuffers();
                 audioTransportSource.start();
                 audioTrackEngine.resetClickPhase();
+                seekOrLoopDeclickPending.store(true, std::memory_order_release);
                 pendingLoopWrapNotify.store(true, std::memory_order_release);
             }
         }
@@ -5340,6 +5700,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 audioResamplingSource.flushBuffers();
                 audioTransportSource.start();
                 audioTrackEngine.resetClickPhase();
+                seekOrLoopDeclickPending.store(true, std::memory_order_release);
                 pendingLoopWrapNotify.store(true, std::memory_order_release);
             }
             else if (audioRecActive || overallDur > wavLen + 0.02)
@@ -5353,6 +5714,10 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 triggerEosFadeOut();
             }
         }
+    }
+    else
+    {
+        masterWavSoloGateInitialized = false;
     }
 
     // MIDI playback (renders to buffer) - fallback only when no audio file is driving
@@ -5401,6 +5766,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 midiPlayer.setPlaying(true);
                 freeRunningPositionSeconds.store(wrapTarget);
                 audioTrackEngine.resetClickPhase();
+                seekOrLoopDeclickPending.store(true, std::memory_order_release);
                 pendingLoopWrapNotify.store(true, std::memory_order_release);
             }
             else if (audioRecActive || overallDur > midiLen + 0.02)
@@ -5425,6 +5791,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                     midiPlayer.setPosition(loopStart);
                     freeRunningPositionSeconds.store(loopStart);
                     audioTrackEngine.resetClickPhase();
+                    seekOrLoopDeclickPending.store(true, std::memory_order_release);
                     pendingLoopWrapNotify.store(true, std::memory_order_release);
                 }
             }
@@ -5447,6 +5814,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 {
                     nextPos = loopStart;
                     audioTrackEngine.resetClickPhase();
+                    seekOrLoopDeclickPending.store(true, std::memory_order_release);
                     pendingLoopWrapNotify.store(true, std::memory_order_release);
                     if (isUsingAudioFilePlayback() && loopStart < audioTransportSource.getLengthInSeconds())
                     {
@@ -5470,6 +5838,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 {
                     nextPos = 0.0;
                     audioTrackEngine.resetClickPhase();
+                    seekOrLoopDeclickPending.store(true, std::memory_order_release);
                     pendingLoopWrapNotify.store(true, std::memory_order_release);
                     if (isUsingAudioFilePlayback())
                     {
@@ -5633,14 +6002,16 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 isAuditionRendering = audActive || (audTail > 0);
             }
 
-            if (anyGlobalSolo && !track->isSoloed() && !isAuditionRendering)
+            const bool trackSilencedByMix = track->isMuted()
+                                         || (anyGlobalSolo && !track->isSoloed() && !isAuditionRendering);
+            if (trackSilencedByMix && track->isMixGateFullyClosed())
             {
                 // Drain queued MIDI and silence voices so un-soloing never blasts stacked notes
                 track->discardPendingMidiAndSilence();
                 continue;
             }
 
-            if (!track->isMuted() && track->getAuxSendLevel(0) > 1.0e-4f)
+            if (!trackSilencedByMix && track->isAuxSendAActive())
                 anyMidiAuxSendA = true;
 
             auto trackFx = track->getFxChainSnapshot();
@@ -5652,18 +6023,13 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 track->renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, numSamples,
                                        repeatEvents.data(), numRepeatEvents,
                                        testToneOn ? nullptr : &auxSendABuffer,
-                                       testToneOn ? nullptr : &auxSendBBuffer);
-                if (!track->isMuted() && track->isVocalTrackHint())
+                                       testToneOn ? nullptr : &auxSendBBuffer,
+                                       trackSilencedByMix);
+                if (!trackSilencedByMix && track->isVocalTrackHint())
                 {
                     const float r = track->getRmsLevel();
                     midiVocalRmsSqSum += r * r;
                 }
-                continue;
-            }
-
-            if (track->isMuted())
-            {
-                track->discardPendingMidiAndSilence();
                 continue;
             }
 
@@ -5685,35 +6051,36 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                     track->renderNextBlock(*targetBusScratch, 0, numSamples,
                                            repeatEvents.data(), numRepeatEvents,
                                            testToneOn ? nullptr : &auxSendABuffer,
-                                           testToneOn ? nullptr : &auxSendBBuffer);
+                                           testToneOn ? nullptr : &auxSendBBuffer,
+                                           trackSilencedByMix);
                 else
                     track->renderNextBlock(*bufferToFill.buffer, bufferToFill.startSample, numSamples,
                                            repeatEvents.data(), numRepeatEvents,
                                            testToneOn ? nullptr : &auxSendABuffer,
-                                           testToneOn ? nullptr : &auxSendBBuffer);
+                                           testToneOn ? nullptr : &auxSendBBuffer,
+                                           trackSilencedByMix);
             }
             else if (numSamples > 0)
             {
                 prepareScratchBuffer(midiTrackFxScratch);
                 track->renderNextBlock(midiTrackFxScratch, 0, numSamples,
-                                       repeatEvents.data(), numRepeatEvents);
+                                       repeatEvents.data(), numRepeatEvents,
+                                       nullptr, nullptr, trackSilencedByMix);
+                if (trackSilencedByMix && track->isMixGateFullyClosed()
+                    && midiTrackFxScratch.getMagnitude(0, 0, numSamples) <= 1.0e-7f)
+                {
+                    continue;
+                }
                 trackFx->processChunked(midiTrackFxScratch, 0, numSamples, liveFxScratchMidi);
-                track->updateMetersFromBuffer(midiTrackFxScratch, numSamples);
+                if (trackSilencedByMix && track->isMixGateFullyClosed())
+                    track->resetMeters();
+                else
+                    track->updateMetersFromBuffer(midiTrackFxScratch, numSamples);
 
                 if (!testToneOn)
                 {
-                    const float sA = track->getAuxSendLevel(0);
-                    if (sA > 1.0e-5f)
-                    {
-                        auxSendABuffer.addFrom(0, 0, midiTrackFxScratch, 0, 0, numSamples, sA);
-                        auxSendABuffer.addFrom(1, 0, midiTrackFxScratch, 1, 0, numSamples, sA);
-                    }
-                    const float sB = track->getAuxSendLevel(1);
-                    if (sB > 1.0e-5f)
-                    {
-                        auxSendBBuffer.addFrom(0, 0, midiTrackFxScratch, 0, 0, numSamples, sB);
-                        auxSendBBuffer.addFrom(1, 0, midiTrackFxScratch, 1, 0, numSamples, sB);
-                    }
+                    track->addSmoothedAuxSendsFromBuffer(midiTrackFxScratch, numSamples,
+                                                         &auxSendABuffer, &auxSendBBuffer);
                 }
 
                 if (targetBusScratch != nullptr)
@@ -5733,7 +6100,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                 }
             }
 
-            if (!track->isMuted() && track->isVocalTrackHint())
+            if (!trackSilencedByMix && track->isVocalTrackHint())
             {
                 const float r = track->getRmsLevel();
                 midiVocalRmsSqSum += r * r;
@@ -5776,10 +6143,81 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                                    || audioTrackEngine.hasAnyActiveAuxSend(0);
 
         // Apply subtle zero-allocation stereo room polish ONLY to the Live Mix MIDI bus
-        // (never double-reverb Master WAV, and never wet-process dry linear Audio Tracks).
-        if (!testToneOn && isTransportPlaying && midiPlayer.hasMidiLoaded() && numSamples > 0 && !userReverbActive)
+        // with 12 ms dry/wet crossfade smoothing (never double-reverb Master WAV, never wet-process Audio Tracks).
+        const bool wantRoomPolish = !testToneOn && isTransportPlaying && midiPlayer.hasMidiLoaded()
+                                 && numSamples > 0 && !userReverbActive;
+        const float targetRoomMix = wantRoomPolish ? 1.0f : 0.0f;
+        const bool resetRoomSmoother = roomPolishResetRequested.exchange(false, std::memory_order_acq_rel)
+                                    || !roomPolishSmootherInitialized
+                                    || std::abs(roomPolishSampleRate - sr) > 0.5;
+        if (resetRoomSmoother)
         {
-            if (outCh >= 2)
+            smoothedRoomPolishMix.reset(sr, kControlRampSeconds);
+            smoothedRoomPolishMix.setCurrentAndTargetValue(targetRoomMix);
+            roomPolishSampleRate = sr;
+            roomPolishSmootherInitialized = true;
+        }
+        else
+        {
+            smoothedRoomPolishMix.setTargetValue(targetRoomMix);
+        }
+
+        if (!smoothedRoomPolishMix.isSmoothing() && smoothedRoomPolishMix.getCurrentValue() <= 1.0e-6f)
+        {
+            if (liveMixRoomReverbDirty)
+            {
+                liveMixRoomReverb.reset();
+                liveMixRoomReverbDirty = false;
+            }
+        }
+        else if (numSamples > 0 && outCh > 0)
+        {
+            if (smoothedRoomPolishMix.isSmoothing())
+            {
+                if (roomPolishDryScratch.getNumChannels() < 2 || roomPolishDryScratch.getNumSamples() < numSamples)
+                    roomPolishDryScratch.setSize(2, juce::jmax(2048, numSamples), false, true, true);
+
+                roomPolishDryScratch.copyFrom(0, 0, *bufferToFill.buffer, 0, bufferToFill.startSample, numSamples);
+                if (outCh >= 2)
+                    roomPolishDryScratch.copyFrom(1, 0, *bufferToFill.buffer, 1, bufferToFill.startSample, numSamples);
+
+                if (outCh >= 2)
+                {
+                    liveMixRoomReverb.processStereo(
+                        bufferToFill.buffer->getWritePointer(0, bufferToFill.startSample),
+                        bufferToFill.buffer->getWritePointer(1, bufferToFill.startSample),
+                        numSamples);
+                }
+                else
+                {
+                    liveMixRoomReverb.processMono(
+                        bufferToFill.buffer->getWritePointer(0, bufferToFill.startSample),
+                        numSamples);
+                }
+                liveMixRoomReverbDirty = true;
+
+                float* wetL = bufferToFill.buffer->getWritePointer(0, bufferToFill.startSample);
+                float* wetR = (outCh >= 2) ? bufferToFill.buffer->getWritePointer(1, bufferToFill.startSample) : nullptr;
+                const float* dryL = roomPolishDryScratch.getReadPointer(0);
+                const float* dryR = (outCh >= 2) ? roomPolishDryScratch.getReadPointer(1) : nullptr;
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    const float m = smoothedRoomPolishMix.getNextValue();
+                    const float dry = 1.0f - m;
+                    wetL[i] = dry * dryL[i] + m * wetL[i];
+                    if (wetR != nullptr)
+                        wetR[i] = dry * dryR[i] + m * wetR[i];
+                }
+
+                if (!smoothedRoomPolishMix.isSmoothing()
+                    && smoothedRoomPolishMix.getCurrentValue() <= 1.0e-6f
+                    && liveMixRoomReverbDirty)
+                {
+                    liveMixRoomReverb.reset();
+                    liveMixRoomReverbDirty = false;
+                }
+            }
+            else if (outCh >= 2)
             {
                 liveMixRoomReverb.processStereo(
                     bufferToFill.buffer->getWritePointer(0, bufferToFill.startSample),
@@ -5794,11 +6232,6 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                     numSamples);
                 liveMixRoomReverbDirty = true;
             }
-        }
-        else if (userReverbActive && liveMixRoomReverbDirty)
-        {
-            liveMixRoomReverb.reset();
-            liveMixRoomReverbDirty = false;
         }
     }
     else if (!testToneOn
@@ -5852,19 +6285,8 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                                        repeatEvents.data(), numRepeatEvents);
                 trackFx->processChunked(midiTrackFxScratch, 0, numSamples, liveFxScratchMidi);
                 track->updateMetersFromBuffer(midiTrackFxScratch, numSamples);
-
-                const float sA = track->getAuxSendLevel(0);
-                if (sA > 1.0e-5f)
-                {
-                    auxSendABuffer.addFrom(0, 0, midiTrackFxScratch, 0, 0, numSamples, sA);
-                    auxSendABuffer.addFrom(1, 0, midiTrackFxScratch, 1, 0, numSamples, sA);
-                }
-                const float sB = track->getAuxSendLevel(1);
-                if (sB > 1.0e-5f)
-                {
-                    auxSendBBuffer.addFrom(0, 0, midiTrackFxScratch, 0, 0, numSamples, sB);
-                    auxSendBBuffer.addFrom(1, 0, midiTrackFxScratch, 1, 0, numSamples, sB);
-                }
+                track->addSmoothedAuxSendsFromBuffer(midiTrackFxScratch, numSamples,
+                                                     &auxSendABuffer, &auxSendBBuffer);
 
                 if (outCh >= 2)
                 {
@@ -5896,7 +6318,24 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     audioCtx.sampleRate = sr;
     audioCtx.numSamples = bufferToFill.numSamples;
     audioCtx.transportPlaying = isTransportPlaying && !eosMuted;
-    audioCtx.blockStartSeconds = blockStartTransportSec;
+    // Keep linear Audio Tracks sample-accurately phase-locked across ResamplingAudioSource's
+    // Block-0 lookahead priming (+3..6 samples) and cross-rate integer-sample block jitter,
+    // while snapping instantaneously on seek / loop-wrap / mode-cutover (> 5 ms jump).
+    double audioTrackBlockStartSec = blockStartTransportSec;
+    if (isTransportPlaying && !eosMuted)
+    {
+        const bool canContinueClock = audioTrackClockValid && wasPlayingPrevBlock
+                                   && !modeFlippedLive && !seekDeclick
+                                   && std::abs(blockStartTransportSec - continuousAudioTrackSec) <= 0.005;
+        audioTrackBlockStartSec = canContinueClock ? continuousAudioTrackSec : blockStartTransportSec;
+        continuousAudioTrackSec = audioTrackBlockStartSec + blockAdvanceNativeSec;
+        audioTrackClockValid = true;
+    }
+    else
+    {
+        audioTrackClockValid = false;
+    }
+    audioCtx.blockStartSeconds = audioTrackBlockStartSec;
     audioCtx.nativeBpm = nativeAudioBpm.load();
     audioCtx.playbackRateRatio = ratio;
     audioCtx.anySoloExternal = anyMidiSolo;
@@ -6075,24 +6514,33 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                     auxReturnASilentTailSamples = 0;
                 }
 
-                const float retGainA = auxReturnAMuted.load(std::memory_order_relaxed)
+                const float targetRetGainA = auxReturnAMuted.load(std::memory_order_relaxed)
                     ? 0.0f
                     : auxReturnALevel.load(std::memory_order_relaxed);
-                if (retGainA <= 1.0e-5f)
+                smoothedAuxReturnAGain.setTargetValue(targetRetGainA);
+                if (!smoothedAuxReturnAGain.isSmoothing() && smoothedAuxReturnAGain.getCurrentValue() <= 1.0e-5f)
                 {
                     auxReturnMeterA.reset();
                 }
                 else
                 {
-                    if (std::abs(retGainA - 1.0f) > 1.0e-5f)
-                        auxAView.applyGain(retGainA);
+                    applySmoothedGainToBuffer(smoothedAuxReturnAGain, auxAView, 0, blockNumSamples);
 
                     applyAuxBusSoftCeiling(auxAView, blockNumSamples);
 
-                    auxReturnMeterA.store(auxAView.getRMSLevel(0, 0, blockNumSamples),
-                                          auxAView.getRMSLevel(1, 0, blockNumSamples),
-                                          auxAView.getMagnitude(0, 0, blockNumSamples),
-                                          auxAView.getMagnitude(1, 0, blockNumSamples));
+                    if (auxReturnAMuted.load(std::memory_order_relaxed)
+                        && !smoothedAuxReturnAGain.isSmoothing()
+                        && smoothedAuxReturnAGain.getCurrentValue() <= 1.0e-5f)
+                    {
+                        auxReturnMeterA.reset();
+                    }
+                    else
+                    {
+                        auxReturnMeterA.store(auxAView.getRMSLevel(0, 0, blockNumSamples),
+                                              auxAView.getRMSLevel(1, 0, blockNumSamples),
+                                              auxAView.getMagnitude(0, 0, blockNumSamples),
+                                              auxAView.getMagnitude(1, 0, blockNumSamples));
+                    }
 
                     if (outCh >= 2)
                     {
@@ -6108,6 +6556,10 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
             }
             else
             {
+                const float targetRetGainA = auxReturnAMuted.load(std::memory_order_relaxed)
+                    ? 0.0f
+                    : auxReturnALevel.load(std::memory_order_relaxed);
+                smoothedAuxReturnAGain.setCurrentAndTargetValue(targetRetGainA);
                 auxReturnMeterA.reset();
             }
         }
@@ -6147,24 +6599,33 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                     auxReturnBSilentTailSamples = 0;
                 }
 
-                const float retGainB = auxReturnBMuted.load(std::memory_order_relaxed)
+                const float targetRetGainB = auxReturnBMuted.load(std::memory_order_relaxed)
                     ? 0.0f
                     : auxReturnBLevel.load(std::memory_order_relaxed);
-                if (retGainB <= 1.0e-5f)
+                smoothedAuxReturnBGain.setTargetValue(targetRetGainB);
+                if (!smoothedAuxReturnBGain.isSmoothing() && smoothedAuxReturnBGain.getCurrentValue() <= 1.0e-5f)
                 {
                     auxReturnMeterB.reset();
                 }
                 else
                 {
-                    if (std::abs(retGainB - 1.0f) > 1.0e-5f)
-                        auxBView.applyGain(retGainB);
+                    applySmoothedGainToBuffer(smoothedAuxReturnBGain, auxBView, 0, blockNumSamples);
 
                     applyAuxBusSoftCeiling(auxBView, blockNumSamples);
 
-                    auxReturnMeterB.store(auxBView.getRMSLevel(0, 0, blockNumSamples),
-                                          auxBView.getRMSLevel(1, 0, blockNumSamples),
-                                          auxBView.getMagnitude(0, 0, blockNumSamples),
-                                          auxBView.getMagnitude(1, 0, blockNumSamples));
+                    if (auxReturnBMuted.load(std::memory_order_relaxed)
+                        && !smoothedAuxReturnBGain.isSmoothing()
+                        && smoothedAuxReturnBGain.getCurrentValue() <= 1.0e-5f)
+                    {
+                        auxReturnMeterB.reset();
+                    }
+                    else
+                    {
+                        auxReturnMeterB.store(auxBView.getRMSLevel(0, 0, blockNumSamples),
+                                              auxBView.getRMSLevel(1, 0, blockNumSamples),
+                                              auxBView.getMagnitude(0, 0, blockNumSamples),
+                                              auxBView.getMagnitude(1, 0, blockNumSamples));
+                    }
 
                     if (outCh >= 2)
                     {
@@ -6180,6 +6641,10 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
             }
             else
             {
+                const float targetRetGainB = auxReturnBMuted.load(std::memory_order_relaxed)
+                    ? 0.0f
+                    : auxReturnBLevel.load(std::memory_order_relaxed);
+                smoothedAuxReturnBGain.setCurrentAndTargetValue(targetRetGainB);
                 auxReturnMeterB.reset();
             }
         }
@@ -6200,18 +6665,21 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
     if (!testToneEnabled.load())
         tonalBalanceEQ.processBlock(*bufferToFill.buffer, bufferToFill.startSample, bufferToFill.numSamples);
 
-    // Apply master output gain / mute + 1.5 ms lookahead stereo-linked soft-knee brickwall limiter
+    // Apply smoothed master output gain / mute (12 ms) + 1.5 ms lookahead stereo-linked soft-knee brickwall limiter
     {
-        const float effectiveGain = masterMuted.load() ? 0.0f : masterGain.load();
-        if (effectiveGain <= 0.0001f)
+        const float targetMasterGain = masterMuted.load() ? 0.0f : masterGain.load();
+        smoothedMasterGain.setTargetValue(targetMasterGain);
+        if (!smoothedMasterGain.isSmoothing() && smoothedMasterGain.getCurrentValue() <= 1.0e-5f)
         {
             bufferToFill.clearActiveBufferRegion();
             masterLimiter.reset();
         }
         else
         {
-            if (std::abs(effectiveGain - 1.0f) > 0.0001f)
-                bufferToFill.buffer->applyGain(bufferToFill.startSample, bufferToFill.numSamples, effectiveGain);
+            applySmoothedGainToBuffer(smoothedMasterGain,
+                                      *bufferToFill.buffer,
+                                      bufferToFill.startSample,
+                                      bufferToFill.numSamples);
 
             if (!testToneOn)
             {
@@ -6227,6 +6695,86 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
                         ptr[i] = LookaheadBrickwallLimiter::applyTruePeakSafetyGuard(ptr[i]);
                 }
             }
+        }
+    }
+
+    // Lock-free overlapping raised-cosine crossfade for Master WAV <-> Live Mix cutover,
+    // live seek/loop-wrap, and mid-waveform start (applied right after masterLimiter).
+    if (checkStartFromMidWaveCrossfade
+        && bufferToFill.buffer != nullptr
+        && bufferToFill.buffer->getNumChannels() > 0
+        && bufferToFill.numSamples > 0)
+    {
+        const float firstL = bufferToFill.buffer->getSample(0, bufferToFill.startSample);
+        const float firstR = (bufferToFill.buffer->getNumChannels() >= 2)
+            ? bufferToFill.buffer->getSample(1, bufferToFill.startSample)
+            : firstL;
+        const float prevL = hadActiveDeclickAtBlockStart ? lastRenderedOutL.load(std::memory_order_relaxed) : 0.0f;
+        const float prevR = hadActiveDeclickAtBlockStart ? lastRenderedOutR.load(std::memory_order_relaxed) : 0.0f;
+        if (hadActiveDeclickAtBlockStart
+            || std::abs(firstL - prevL) > 0.02f
+            || std::abs(firstR - prevR) > 0.02f)
+        {
+            const int fadeSamples = juce::jlimit(64, 4096, static_cast<int>(std::lround(sr * kControlRampSeconds)));
+            crossfadeInTotal = fadeSamples;
+            crossfadeInRemaining = fadeSamples;
+            crossfadeStartL = prevL;
+            crossfadeStartR = prevR;
+            if (std::abs(prevL) > 1.0e-5f || std::abs(prevR) > 1.0e-5f)
+            {
+                crossfadeOutTotal = fadeSamples;
+                crossfadeOutRemaining = fadeSamples;
+            }
+            else
+            {
+                crossfadeOutTotal = 0;
+                crossfadeOutRemaining = 0;
+            }
+        }
+    }
+
+    if (crossfadeInRemaining > 0 || crossfadeOutRemaining > 0)
+    {
+        const int numCh = bufferToFill.buffer != nullptr ? bufferToFill.buffer->getNumChannels() : 0;
+        const int n = bufferToFill.numSamples;
+        if (numCh > 0 && n > 0)
+        {
+            const int inTotal = juce::jmax(1, crossfadeInTotal);
+            const int outTotal = juce::jmax(1, crossfadeOutTotal);
+            float* chL = bufferToFill.buffer->getWritePointer(0, bufferToFill.startSample);
+            float* chR = (numCh >= 2) ? bufferToFill.buffer->getWritePointer(1, bufferToFill.startSample) : nullptr;
+
+            for (int i = 0; i < n && (crossfadeInRemaining > 0 || crossfadeOutRemaining > 0); ++i)
+            {
+                float gIn = 1.0f;
+                if (crossfadeInRemaining > 0)
+                {
+                    const int k = inTotal - crossfadeInRemaining;
+                    gIn = 0.5f * (1.0f - std::cos(
+                        juce::MathConstants<float>::pi * static_cast<float>(k) / static_cast<float>(inTotal)));
+                    --crossfadeInRemaining;
+                }
+
+                float gOut = 0.0f;
+                if (crossfadeOutRemaining > 0)
+                {
+                    const int k = outTotal - crossfadeOutRemaining;
+                    gOut = 0.5f * (1.0f + std::cos(
+                        juce::MathConstants<float>::pi * static_cast<float>(k + 1) / static_cast<float>(outTotal)));
+                    --crossfadeOutRemaining;
+                }
+
+                chL[i] = chL[i] * gIn + crossfadeStartL * gOut;
+                if (chR != nullptr)
+                    chR[i] = chR[i] * gIn + crossfadeStartR * gOut;
+                for (int ch = 2; ch < numCh; ++ch)
+                    bufferToFill.buffer->getWritePointer(ch, bufferToFill.startSample)[i] *= gIn;
+            }
+        }
+        else
+        {
+            crossfadeInRemaining = juce::jmax(0, crossfadeInRemaining - n);
+            crossfadeOutRemaining = juce::jmax(0, crossfadeOutRemaining - n);
         }
     }
 
@@ -6327,7 +6875,7 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
         }
     }
 
-    // Track last rendered stereo sample for click-free manual stop()/pause() de-click tail
+    // Track last rendered stereo sample and playback mode for click-free crossfade & stop()/pause() de-click
     if (bufferToFill.buffer != nullptr && bufferToFill.buffer->getNumChannels() > 0 && bufferToFill.numSamples > 0)
     {
         const int lastIdx = bufferToFill.startSample + bufferToFill.numSamples - 1;
@@ -6343,11 +6891,15 @@ void AudioEngine::processAudioBlock(const juce::AudioBuffer<float>* inputBuffer,
         lastRenderedOutL.store(0.0f, std::memory_order_relaxed);
         lastRenderedOutR.store(0.0f, std::memory_order_relaxed);
     }
+    lastBlockRenderedAudioFile = nowUsingAudioFile;
+    lastBlockWasPlaying = isTransportPlaying && !eosMuted;
 
     // Compute master bus stereo L/R and mono RMS and peak for metering
+    // (When masterMuted is active, report 0 immediately on meters while audio ramps cleanly over 12 ms)
     {
+        const bool isMasterMutedNow = masterMuted.load();
         const int numChannels = bufferToFill.buffer != nullptr ? bufferToFill.buffer->getNumChannels() : 0;
-        if (numChannels > 0 && bufferToFill.numSamples > 0)
+        if (!isMasterMutedNow && numChannels > 0 && bufferToFill.numSamples > 0)
         {
             const float rmsL = bufferToFill.buffer->getRMSLevel(0, bufferToFill.startSample, bufferToFill.numSamples);
             const float peakL = bufferToFill.buffer->getMagnitude(0, bufferToFill.startSample, bufferToFill.numSamples);
@@ -7236,6 +7788,7 @@ void AudioEngine::resetAllTracksToCleanState()
         masterLimiter.reset();
         liveMixRoomReverb.reset();
         liveMixRoomReverbDirty = false;
+        roomPolishSmootherInitialized = false;
         auxReverbProcessor.reset();
         auxDelayProcessor.reset();
         auxReturnADirty = false;
@@ -7317,6 +7870,9 @@ bool AudioEngine::loadAudioFile(const juce::File& audioFile)
         loadedAudioFile = audioFile;
     }
     preferLiveTracksMix = false;
+    masterWavSoloGateResetRequested.store(true, std::memory_order_release);
+    transportStoppedSinceLastBlock.store(true, std::memory_order_release);
+    seekOrLoopDeclickPending.store(false, std::memory_order_release);
     {
         const juce::ScopedLock sl(tracksLock);
         for (auto& track : tracks)
@@ -7368,6 +7924,7 @@ void AudioEngine::clearLoadedAudioFile()
     audioResamplingSource.flushBuffers();
     audioReaderSource.reset();
     audioFileLoaded = false;
+    masterWavSoloGateResetRequested.store(true, std::memory_order_release);
     {
         const juce::ScopedLock sl(midiInputLock);
         loadedAudioFile = juce::File();
@@ -7455,6 +8012,9 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
                 engine.masterLimiter.reset();
                 engine.liveMixRoomReverb.reset();
                 engine.liveMixRoomReverbDirty = false;
+                engine.masterWavSoloGateResetRequested.store(true, std::memory_order_release);
+                engine.masterSmoothersResetRequested.store(true, std::memory_order_release);
+                engine.roomPolishResetRequested.store(true, std::memory_order_release);
                 engine.resetAllLiveFxDspStates();
 
                 {
@@ -7462,7 +8022,10 @@ bool AudioEngine::renderToWavFile(const juce::File& outputFile, double sampleRat
                     for (auto& track : engine.tracks)
                     {
                         if (track)
+                        {
                             track->setHostedPluginNonRealtime(false);
+                            track->snapSmoothersOnNextBlock();
+                        }
                     }
                 }
 
@@ -8069,12 +8632,15 @@ bool AudioEngine::doesTrackMatchStemRole(const juce::String& trackName,
 {
     const juce::String role = stemRole.trim().toLowerCase();
     if (role != "lead"
+        && role != "synth_lead"
         && role != "solo"
         && role != "vocal_texture"
+        && role != "choir"
         && role != "strings"
         && role != "pad"
         && role != "brass"
-        && role != "guitar")
+        && role != "guitar"
+        && role != "woodwinds")
     {
         return false;
     }
@@ -8197,8 +8763,10 @@ bool AudioEngine::doesTrackMatchStemRole(const juce::String& trackName,
         return false;
     }
 
-    // Hard Rhythm-Section Guard 2: NEVER match Bass (prevents "Bass Guitar" matching "guitar")
-    if (busGroup == "bass"
+    // Hard Rhythm-Section Guard 2: NEVER match Bass (prevents "Bass Guitar" matching "guitar"),
+    // while allowing woodwind "Bassoon" (GM 70) whose substring starts with "bass".
+    const bool isBassoonWoodwind = (gmProg == 70) || hasAnyToken({ "bassoon", "bassoons" });
+    if ((busGroup == "bass" && !isBassoonWoodwind)
         || (gmProg >= 32 && gmProg <= 39)
         || instLower == "studio:upright_acoustic_bass"
         || instLower == "studio:fm_solid_bass"
@@ -8224,7 +8792,7 @@ bool AudioEngine::doesTrackMatchStemRole(const juce::String& trackName,
                                          "adlib", "adlibs" })
                         && !hasAnyToken({ "talkbox", "vocoder" });
 
-    if (role == "lead")
+    if (role == "lead" || role == "synth_lead")
     {
         if (hasVocals)
             return false;
@@ -8247,7 +8815,7 @@ bool AudioEngine::doesTrackMatchStemRole(const juce::String& trackName,
             || (gmProg >= 80 && gmProg <= 87);
     }
 
-    if (role == "vocal_texture")
+    if (role == "vocal_texture" || role == "choir")
     {
         return hasVocals
             || hasAnyToken({ "aahs", "oohs" })
@@ -8304,6 +8872,19 @@ bool AudioEngine::doesTrackMatchStemRole(const juce::String& trackName,
             || instLower == "studio:acoustic_guitar"
             || instLower == "studio:ethiopian_krar"
             || (gmProg >= 24 && gmProg <= 31);
+    }
+
+    if (role == "woodwinds")
+    {
+        if (hasVocals)
+            return false;
+
+        return hasAnyToken({ "woodwind", "woodwinds", "flute", "flutes", "piccolo",
+                             "oboe", "oboes", "clarinet", "clarinets", "bassoon", "bassoons",
+                             "recorder", "panflute", "shakuhachi", "ocarina", "washint",
+                             "englishhorn", "coranglais", "reed", "reeds", "winds" })
+            || instLower == "studio:airy_flute_washint"
+            || (gmProg >= 68 && gmProg <= 79);
     }
 
     return false;
@@ -8636,6 +9217,9 @@ bool AudioEngine::renderConditioningBedWav(const juce::File& outputFile,
                 engine.masterLimiter.reset();
                 engine.liveMixRoomReverb.reset();
                 engine.liveMixRoomReverbDirty = false;
+                engine.masterWavSoloGateResetRequested.store(true, std::memory_order_release);
+                engine.masterSmoothersResetRequested.store(true, std::memory_order_release);
+                engine.roomPolishResetRequested.store(true, std::memory_order_release);
                 engine.resetAllLiveFxDspStates();
 
                 {
@@ -8651,7 +9235,10 @@ bool AudioEngine::renderConditioningBedWav(const juce::File& outputFile,
                     for (auto& track : engine.tracks)
                     {
                         if (track)
+                        {
                             track->setHostedPluginNonRealtime(false);
+                            track->snapSmoothersOnNextBlock();
+                        }
                     }
                 }
 
@@ -9459,6 +10046,8 @@ void AudioEngine::setPlaybackPosition(double positionSeconds, bool silenceVoices
         if (midiPlayer.hasMidiLoaded() && !isUsingAudioFilePlayback() && clamped > 1e-6)
             midiPlayer.chaseControllersToPosition(clamped);
     }
+    if (isPlaying())
+        seekOrLoopDeclickPending.store(true, std::memory_order_release);
 
     notifyListeners([clamped](Listener* l) {
         l->playbackPositionChanged(clamped);

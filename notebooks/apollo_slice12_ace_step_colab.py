@@ -233,6 +233,10 @@ ORCHESTRAL_GENRES = frozenset(
     }
 )
 
+# Slice 22.2: Acoustic ensemble roles that receive explicit anti-synth / anti-piano
+# anchoring across ALL genres (not just orchestral genres).
+ACOUSTIC_ANTI_SYNTH_ROLES = frozenset({"brass", "strings", "woodwinds"})
+
 ORCHESTRAL_ROLE_PROMPTS: Dict[str, str] = {
     "brass": (
         "acoustic orchestral French horn section and concert trombones, "
@@ -1377,8 +1381,10 @@ def build_stem_caption(
     if genre_key in ORCHESTRAL_GENRES and norm_role == "brass":
         parts.append(
             "slow majestic orchestral tempo, sustained half-note brass phrasing, "
-            "acoustic instruments only, no synthesizer"
+            "acoustic instruments only, no synthesizer, no piano"
         )
+    elif norm_role in ACOUSTIC_ANTI_SYNTH_ROLES:
+        parts.append("acoustic instruments only, no synthesizer, no piano")
     parts.append(f"key of {norm_key} {norm_mode}")
     parts.append("isolated single-instrument studio stem, tempo locked")
     return ", ".join(p for p in parts if p)

@@ -114,19 +114,25 @@ public:
     bool isWebViewCreativesAllowed() const noexcept { return allowWebViewCreatives; }
 
     //==============================================================================
-    // Headless test helpers (G22.1-A1..A4)
+    // Headless test helpers (G22.1-A1..A4, G22.2)
     void setSponsorSlotsForTest(const std::vector<ApolloMonetization::SponsorSlot>& slots);
     void advanceSponsorClockMsForTest(int deltaMs);
+    void setElapsedSecondsForTest(double elapsedSeconds);
     void setSponsorHoveredForTest(bool hovered);
     void clickSponsorDismissForTest();
+    void clickNextSponsorForTest();
     void clickSponsorCtaForTest();
+    int getDefaultHouseSponsorSlotCountForTest() const noexcept;
 
     bool isSponsorPanelVisible() const noexcept;
     bool isHoverHeldComplete() const noexcept;
     juce::String getActiveSponsorSlotId() const;
     juce::String getActiveSponsorDisclosureText() const;
+    juce::String getDetailLabelTextForTest() const { return detailLabel.getText(); }
+    juce::String getActiveStudioTipTextForTest() const;
     juce::Rectangle<int> getCardBoundsForTest() const noexcept;
     juce::Rectangle<int> getCancelButtonBoundsForTest() const noexcept;
+    juce::Rectangle<int> getNextSponsorButtonBoundsForTest() const noexcept { return nextSponsorButton.getBounds(); }
     void resizeCardForTest(int newWidth, int newHeight);
 
 private:
@@ -166,12 +172,15 @@ private:
     void updateSponsorHoverState(bool hovered);
 
     bool isSlotEligible(const ApolloMonetization::SponsorSlot& slot) const;
+    bool fallbackToEligibleHouseSlots();
     void selectInitialEligibleSponsor();
     void rotateToNextEligibleSponsor();
     void advanceSponsorClockMs(int deltaMs);
     void triggerSponsorClick(const juce::String& overrideUrl = {});
     void syncSponsorUiComponents();
     void startAsyncSponsorFeedFetch(const juce::String& feedUrl);
+    juce::String formatDetailWithElapsed(double totalElapsed) const;
+    juce::String getCurrentStudioTipText() const;
 
     void updateOptionalSponsorWebView();
     void destroyOptionalSponsorWebView();
@@ -188,6 +197,7 @@ private:
     juce::TextButton cancelButton{ "Cancel" };
 
     // Bottom sponsor controls (native Studio Card)
+    juce::TextButton nextSponsorButton{ ">" };
     juce::TextButton dismissSponsorButton{ "X" };
     juce::TextButton sponsorCtaButton{ "Explore ->" };
 
@@ -235,6 +245,10 @@ private:
     int activeSponsorVisibleMs = 0;
     int activeSponsorRotationMs = 0;
     bool activeSponsorImpressionRecorded = false;
+
+    // Compact-card rotating non-ad Apollo Studio Tip state
+    int activeStudioTipIndex = 0;
+    int studioTipElapsedMs = 0;
 
     // Hover-held completion exit grace timer
     bool hoverExitPending = false;

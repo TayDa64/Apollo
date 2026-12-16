@@ -1219,6 +1219,8 @@ void AudioTrackEngine::prepareToPlay(double sampleRate, int maxBlockSize)
             t->smoothedGainTrimSampleRate = sr;
             t->smoothedGainTrim.setCurrentAndTargetValue(
                 juce::Decibels::decibelsToGain(sanitizeGainTrimDb(t->gainTrimDb.load(std::memory_order_relaxed))));
+            t->trackSmoothersInitialized = false;
+            t->trackSmoothersSampleRate = 0.0;
             t->hadClipSignalPrevBlock = false;
             if (auto clips = t->getClipsSnapshot())
             {
@@ -1264,6 +1266,8 @@ void AudioTrackEngine::releaseResources()
                 t->hpf.reset();
                 t->continuousHpf.reset();
                 t->continuousLpf.reset();
+                t->trackSmoothersInitialized = false;
+                t->trackSmoothersSampleRate = 0.0;
                 t->hadClipSignalPrevBlock = false;
                 if (auto fx = t->getFxChainSnapshot())
                     fx->reset();
@@ -2109,6 +2113,8 @@ void AudioTrackEngine::resetAllTrackDspStates()
         t->smoothedGainTrimSampleRate = safeSr;
         t->smoothedGainTrim.setCurrentAndTargetValue(
             juce::Decibels::decibelsToGain(sanitizeGainTrimDb(t->gainTrimDb.load(std::memory_order_relaxed))));
+        t->trackSmoothersInitialized = false;
+        t->trackSmoothersSampleRate = 0.0;
         t->hadClipSignalPrevBlock = false;
         if (auto clips = t->getClipsSnapshot())
         {
@@ -3723,13 +3729,71 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                 track->smoothedGainTrimSampleRate = sr;
                 track->smoothedGainTrim.setCurrentAndTargetValue(
                     juce::Decibels::decibelsToGain(sanitizeGainTrimDb(track->gainTrimDb.load(std::memory_order_relaxed))));
+                track->trackSmoothersInitialized = false;
+                track->trackSmoothersSampleRate = 0.0;
                 track->hadClipSignalPrevBlock = false;
                 if (fxChain)
                     fxChain->reset();
                 track->fxStateDirty = false;
             }
 
-            if (silencedByMix)
+            // Compute lock-free 12 ms control smoother targets (Mute/Solo gate, Vol/Pan, Sends, Phase Invert)
+            const float targetMixGate = silencedByMix ? 0.0f : 1.0f;
+            const float vol = track->volume.load(std::memory_order_relaxed);
+            const float pan = juce::jlimit(-1.0f, 1.0f, track->pan.load(std::memory_order_relaxed));
+            float targetGainL = vol;
+            float targetGainR = vol;
+            if (std::abs(pan) > 0.001f)
+            {
+                // Equal-power pan law (0 dB center, matching AudioEngine::Track)
+                const float angle = (pan + 1.0f) * (juce::MathConstants<float>::pi * 0.25f);
+                targetGainL = vol * std::cos(angle) * static_cast<float>(kSqrt2);
+                targetGainR = vol * std::sin(angle) * static_cast<float>(kSqrt2);
+            }
+            const float targetSendA = track->sendA.load(std::memory_order_relaxed);
+            const float targetSendB = track->sendB.load(std::memory_order_relaxed);
+            const float targetPhaseSign = track->phaseInvert.load(std::memory_order_relaxed) ? -1.0f : 1.0f;
+
+            constexpr double kTrackControlRampSeconds = 0.012;
+            if (!track->trackSmoothersInitialized || std::abs(track->trackSmoothersSampleRate - sr) > 0.5)
+            {
+                track->smoothedMixGate.reset(sr, kTrackControlRampSeconds);
+                track->smoothedMixGate.setCurrentAndTargetValue(targetMixGate);
+                track->smoothedGainL.reset(sr, kTrackControlRampSeconds);
+                track->smoothedGainL.setCurrentAndTargetValue(targetGainL);
+                track->smoothedGainR.reset(sr, kTrackControlRampSeconds);
+                track->smoothedGainR.setCurrentAndTargetValue(targetGainR);
+                track->smoothedSendA.reset(sr, kTrackControlRampSeconds);
+                track->smoothedSendA.setCurrentAndTargetValue(targetSendA);
+                track->smoothedSendB.reset(sr, kTrackControlRampSeconds);
+                track->smoothedSendB.setCurrentAndTargetValue(targetSendB);
+                track->smoothedPhaseSign.reset(sr, kTrackControlRampSeconds);
+                track->smoothedPhaseSign.setCurrentAndTargetValue(targetPhaseSign);
+                track->trackSmoothersSampleRate = sr;
+                track->trackSmoothersInitialized = true;
+            }
+            else if (!ctx.transportPlaying)
+            {
+                track->smoothedMixGate.setCurrentAndTargetValue(targetMixGate);
+                track->smoothedGainL.setCurrentAndTargetValue(targetGainL);
+                track->smoothedGainR.setCurrentAndTargetValue(targetGainR);
+                track->smoothedSendA.setCurrentAndTargetValue(targetSendA);
+                track->smoothedSendB.setCurrentAndTargetValue(targetSendB);
+                track->smoothedPhaseSign.setCurrentAndTargetValue(targetPhaseSign);
+            }
+            else
+            {
+                track->smoothedMixGate.setTargetValue(targetMixGate);
+                track->smoothedGainL.setTargetValue(targetGainL);
+                track->smoothedGainR.setTargetValue(targetGainR);
+                track->smoothedSendA.setTargetValue(targetSendA);
+                track->smoothedSendB.setTargetValue(targetSendB);
+                track->smoothedPhaseSign.setTargetValue(targetPhaseSign);
+            }
+
+            const bool mixGateFullyClosed = !track->smoothedMixGate.isSmoothing()
+                                         && track->smoothedMixGate.getCurrentValue() <= 1.0e-6f;
+            if (silencedByMix && mixGateFullyClosed)
             {
                 track->hpf.reset();
                 track->continuousHpf.reset();
@@ -3738,6 +3802,11 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                 if (track->fxStateDirty && fxChain)
                     fxChain->reset();
                 track->fxStateDirty = false;
+                track->smoothedGainL.setCurrentAndTargetValue(targetGainL);
+                track->smoothedGainR.setCurrentAndTargetValue(targetGainR);
+                track->smoothedSendA.setCurrentAndTargetValue(targetSendA);
+                track->smoothedSendB.setCurrentAndTargetValue(targetSendB);
+                track->smoothedPhaseSign.setCurrentAndTargetValue(targetPhaseSign);
                 track->outputPeak.store(0.0f, std::memory_order_relaxed);
                 track->outputRms.store(0.0f, std::memory_order_relaxed);
                 track->outputPeakL.store(0.0f, std::memory_order_relaxed);
@@ -3826,6 +3895,12 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                 if (track->fxStateDirty && fxChain)
                     fxChain->reset();
                 track->fxStateDirty = false;
+                track->smoothedMixGate.setCurrentAndTargetValue(targetMixGate);
+                track->smoothedGainL.setCurrentAndTargetValue(targetGainL);
+                track->smoothedGainR.setCurrentAndTargetValue(targetGainR);
+                track->smoothedSendA.setCurrentAndTargetValue(targetSendA);
+                track->smoothedSendB.setCurrentAndTargetValue(targetSendB);
+                track->smoothedPhaseSign.setCurrentAndTargetValue(targetPhaseSign);
                 track->outputPeak.store(0.0f, std::memory_order_relaxed);
                 track->outputRms.store(0.0f, std::memory_order_relaxed);
                 track->outputPeakL.store(0.0f, std::memory_order_relaxed);
@@ -3835,15 +3910,9 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                 continue;
             }
 
-            // 4. Channel strip DSP: Phase Invert -> HPF/LPF ->
+            // 4. Channel strip DSP: HPF/LPF ->
             //    Per-Track Live FX Inserts (audible during BOTH live monitoring & clip playback) ->
-            //    Volume + Equal-Power Pan
-            if (track->phaseInvert.load(std::memory_order_relaxed))
-            {
-                trackMixScratch.applyGain(0, 0, numSamples, -1.0f);
-                trackMixScratch.applyGain(1, 0, numSamples, -1.0f);
-            }
-
+            //    Smoothed Phase Invert * Mute/Solo Gate * Volume/Equal-Power Pan
             const float contHpfHz = track->hpfCutoffHz.load(std::memory_order_relaxed);
             if (contHpfHz >= 20.0f)
             {
@@ -3873,21 +3942,41 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
                 track->fxStateDirty = true;
             }
 
-            const float vol = track->volume.load(std::memory_order_relaxed);
-            const float pan = juce::jlimit(-1.0f, 1.0f, track->pan.load(std::memory_order_relaxed));
-            if (std::abs(pan) > 0.001f)
+            const bool anyChannelSmoothing = track->smoothedPhaseSign.isSmoothing()
+                                          || track->smoothedMixGate.isSmoothing()
+                                          || track->smoothedGainL.isSmoothing()
+                                          || track->smoothedGainR.isSmoothing();
+            if (anyChannelSmoothing)
             {
-                // Equal-power pan law (0 dB center, matching AudioEngine::Track)
-                const float angle = (pan + 1.0f) * (juce::MathConstants<float>::pi * 0.25f);
-                const float leftGain = vol * std::cos(angle) * static_cast<float>(kSqrt2);
-                const float rightGain = vol * std::sin(angle) * static_cast<float>(kSqrt2);
-                trackMixScratch.applyGain(0, 0, numSamples, leftGain);
-                trackMixScratch.applyGain(1, 0, numSamples, rightGain);
+                float* ch0 = trackMixScratch.getWritePointer(0);
+                float* ch1 = trackMixScratch.getWritePointer(1);
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    const float signGate = track->smoothedPhaseSign.getNextValue()
+                                         * track->smoothedMixGate.getNextValue();
+                    const float gL = signGate * track->smoothedGainL.getNextValue();
+                    const float gR = signGate * track->smoothedGainR.getNextValue();
+                    ch0[i] *= gL;
+                    ch1[i] *= gR;
+                }
             }
-            else if (std::abs(vol - 1.0f) > 1e-5f)
+            else
             {
-                trackMixScratch.applyGain(0, 0, numSamples, vol);
-                trackMixScratch.applyGain(1, 0, numSamples, vol);
+                const float signGate = track->smoothedPhaseSign.getCurrentValue()
+                                     * track->smoothedMixGate.getCurrentValue();
+                const float gL = signGate * track->smoothedGainL.getCurrentValue();
+                const float gR = signGate * track->smoothedGainR.getCurrentValue();
+                if (std::abs(gL) <= 1.0e-6f && std::abs(gR) <= 1.0e-6f)
+                {
+                    trackMixScratch.clear(0, numSamples);
+                }
+                else
+                {
+                    if (std::abs(gL - 1.0f) > 1.0e-6f)
+                        trackMixScratch.applyGain(0, 0, numSamples, gL);
+                    if (std::abs(gR - 1.0f) > 1.0e-6f)
+                        trackMixScratch.applyGain(1, 0, numSamples, gR);
+                }
             }
 
             // 5. Output metering & vocal RMS contribution
@@ -3907,28 +3996,69 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
             if (track->vocalTrackHint.load(std::memory_order_relaxed))
                 vocalRmsSqSum += outRms * outRms;
 
-            // Tap post-FX / post-fader / post-pan signal into Aux Send A (Reverb) & Send B (Delay) buses
+            // Tap post-FX / post-fader / post-pan signal into Aux Send A (Reverb) & Send B (Delay) buses with 12 ms smoothing
             if (effectiveAuxSendA != nullptr
                 && effectiveAuxSendA->getNumChannels() >= 2
                 && effectiveAuxSendA->getNumSamples() >= numSamples)
             {
-                const float sA = track->sendA.load(std::memory_order_relaxed);
-                if (sA > 1.0e-5f)
+                if (track->smoothedSendA.isSmoothing())
                 {
-                    effectiveAuxSendA->addFrom(0, 0, trackMixScratch, 0, 0, numSamples, sA);
-                    effectiveAuxSendA->addFrom(1, 0, trackMixScratch, 1, 0, numSamples, sA);
+                    const float* s0 = trackMixScratch.getReadPointer(0);
+                    const float* s1 = trackMixScratch.getReadPointer(1);
+                    float* d0 = effectiveAuxSendA->getWritePointer(0);
+                    float* d1 = effectiveAuxSendA->getWritePointer(1);
+                    for (int i = 0; i < numSamples; ++i)
+                    {
+                        const float sA = track->smoothedSendA.getNextValue();
+                        d0[i] += s0[i] * sA;
+                        d1[i] += s1[i] * sA;
+                    }
+                }
+                else
+                {
+                    const float sA = track->smoothedSendA.getCurrentValue();
+                    if (sA > 1.0e-5f)
+                    {
+                        effectiveAuxSendA->addFrom(0, 0, trackMixScratch, 0, 0, numSamples, sA);
+                        effectiveAuxSendA->addFrom(1, 0, trackMixScratch, 1, 0, numSamples, sA);
+                    }
                 }
             }
+            else
+            {
+                track->smoothedSendA.setCurrentAndTargetValue(targetSendA);
+            }
+
             if (effectiveAuxSendB != nullptr
                 && effectiveAuxSendB->getNumChannels() >= 2
                 && effectiveAuxSendB->getNumSamples() >= numSamples)
             {
-                const float sB = track->sendB.load(std::memory_order_relaxed);
-                if (sB > 1.0e-5f)
+                if (track->smoothedSendB.isSmoothing())
                 {
-                    effectiveAuxSendB->addFrom(0, 0, trackMixScratch, 0, 0, numSamples, sB);
-                    effectiveAuxSendB->addFrom(1, 0, trackMixScratch, 1, 0, numSamples, sB);
+                    const float* s0 = trackMixScratch.getReadPointer(0);
+                    const float* s1 = trackMixScratch.getReadPointer(1);
+                    float* d0 = effectiveAuxSendB->getWritePointer(0);
+                    float* d1 = effectiveAuxSendB->getWritePointer(1);
+                    for (int i = 0; i < numSamples; ++i)
+                    {
+                        const float sB = track->smoothedSendB.getNextValue();
+                        d0[i] += s0[i] * sB;
+                        d1[i] += s1[i] * sB;
+                    }
                 }
+                else
+                {
+                    const float sB = track->smoothedSendB.getCurrentValue();
+                    if (sB > 1.0e-5f)
+                    {
+                        effectiveAuxSendB->addFrom(0, 0, trackMixScratch, 0, 0, numSamples, sB);
+                        effectiveAuxSendB->addFrom(1, 0, trackMixScratch, 1, 0, numSamples, sB);
+                    }
+                }
+            }
+            else
+            {
+                track->smoothedSendB.setCurrentAndTargetValue(targetSendB);
             }
 
             // 6. Sum into master output buffer
@@ -3942,6 +4072,26 @@ void AudioTrackEngine::renderNextBlock(const RenderContext& ctx,
             {
                 outputBuffer.addFrom(0, outputStartSample, trackMixScratch, 0, 0, numSamples, 0.5f);
                 outputBuffer.addFrom(0, outputStartSample, trackMixScratch, 1, 0, numSamples, 0.5f);
+            }
+
+            // Reset filters/FX & zero meters ONLY after the 12 ms mute/solo gate reaches exact 0.0f
+            if (silencedByMix
+                && !track->smoothedMixGate.isSmoothing()
+                && track->smoothedMixGate.getCurrentValue() <= 1.0e-6f)
+            {
+                track->hpf.reset();
+                track->continuousHpf.reset();
+                track->continuousLpf.reset();
+                track->hadClipSignalPrevBlock = false;
+                if (track->fxStateDirty && fxChain)
+                    fxChain->reset();
+                track->fxStateDirty = false;
+                track->outputPeak.store(0.0f, std::memory_order_relaxed);
+                track->outputRms.store(0.0f, std::memory_order_relaxed);
+                track->outputPeakL.store(0.0f, std::memory_order_relaxed);
+                track->outputPeakR.store(0.0f, std::memory_order_relaxed);
+                track->outputRmsL.store(0.0f, std::memory_order_relaxed);
+                track->outputRmsR.store(0.0f, std::memory_order_relaxed);
             }
         }
     }

@@ -2767,7 +2767,18 @@ void VisualizationPanel::mpcChopsAppliedToTrack(const juce::String& sampleName, 
 
         // Link directly into current Apollo song playback if a Master WAV is loaded alongside MIDI
         if (audioEngine.hasAudioFileLoaded() && audioEngine.hasMidiLoaded() && !audioEngine.isPreferLiveTracksMix())
-            audioEngine.setPreferLiveTracksMix(true);
+        {
+            if (onPlaybackModeToggled)
+            {
+                onPlaybackModeToggled(true);
+            }
+            else
+            {
+                audioEngine.setPreferLiveTracksMix(true);
+                appState.getProjectState().setPreferLiveMix(true);
+                setMasterWavPlaybackMode(false);
+            }
+        }
 
         updateDefaultSynthControlsVisibility();
         updatePianoRollDrumModeForCurrentSoloTrack();
@@ -3163,7 +3174,18 @@ void VisualizationPanel::arrangementTrackInstrumentSelected(int trackIndex, cons
         audioEngine.setTrackMpcSampleOnly(audioTrackIndex, true);
         audioEngine.setMpcPadPlaybackTrack(audioTrackIndex);
         if (audioEngine.hasAudioFileLoaded() && audioEngine.hasMidiLoaded() && !audioEngine.isPreferLiveTracksMix())
-            audioEngine.setPreferLiveTracksMix(true);
+        {
+            if (onPlaybackModeToggled)
+            {
+                onPlaybackModeToggled(true);
+            }
+            else
+            {
+                audioEngine.setPreferLiveTracksMix(true);
+                appState.getProjectState().setPreferLiveMix(true);
+                setMasterWavPlaybackMode(false);
+            }
+        }
 
         const juce::String kitName = res.programName.trim().isNotEmpty()
             ? res.programName.trim()
@@ -3231,7 +3253,18 @@ void VisualizationPanel::arrangementTrackInstrumentSelected(int trackIndex, cons
         audioEngine.setTrackMpcSampleOnly(audioTrackIndex, true);
         audioEngine.setMpcPadPlaybackTrack(audioTrackIndex);
         if (audioEngine.hasAudioFileLoaded() && audioEngine.hasMidiLoaded() && !audioEngine.isPreferLiveTracksMix())
-            audioEngine.setPreferLiveTracksMix(true);
+        {
+            if (onPlaybackModeToggled)
+            {
+                onPlaybackModeToggled(true);
+            }
+            else
+            {
+                audioEngine.setPreferLiveTracksMix(true);
+                appState.getProjectState().setPreferLiveMix(true);
+                setMasterWavPlaybackMode(false);
+            }
+        }
 
         if (trackIndex >= 0)
         {
@@ -5054,7 +5087,18 @@ bool VisualizationPanel::commitSharedSampleChopsToPads(
     }
 
     if (audioEngine.hasAudioFileLoaded() && audioEngine.hasMidiLoaded() && !audioEngine.isPreferLiveTracksMix())
-        audioEngine.setPreferLiveTracksMix(true);
+    {
+        if (onPlaybackModeToggled)
+        {
+            onPlaybackModeToggled(true);
+        }
+        else
+        {
+            audioEngine.setPreferLiveTracksMix(true);
+            appState.getProjectState().setPreferLiveMix(true);
+            setMasterWavPlaybackMode(false);
+        }
+    }
 
     clearStemChopPreviewCache();
 
@@ -5854,7 +5898,7 @@ juce::String VisualizationPanel::defaultPromptForStemRole(const juce::String& ro
     if (normalized == "pad")
         return "lush warm atmospheric synth pad swell with gentle stereo movement";
     if (normalized == "brass")
-        return "punchy soulful brass section stabs and warm horn harmonies";
+        return "dry punchy studio brass section, crisp trumpet and trombone stabs and horn riffs, close-mic acoustic brass only";
     if (normalized == "vocal_texture" || normalized == "choir")
         return "ethereal soulful vocal harmonies and airy choir texture";
     if (normalized == "guitar")
@@ -5871,6 +5915,8 @@ bool VisualizationPanel::isMelodicTimbralStemRole(const juce::String& role) noex
         const auto norm = role.trim().toLowerCase();
         return norm == "brass"
             || norm == "strings"
+            || norm == "lead"
+            || norm == "solo"
             || norm == "synth_lead"
             || norm == "guitar"
             || norm == "woodwinds"
@@ -5883,27 +5929,24 @@ bool VisualizationPanel::isMelodicTimbralStemRole(const juce::String& role) noex
     }
 }
 
-VisualizationPanel::StemRoleDefaults VisualizationPanel::resolveDefaultStemSettingsForRole(
+VisualizationPanel::StemConditionedParams VisualizationPanel::resolveConditionedStemParamsForRole(
     const juce::String& role,
     const juce::String& bedFollowPreset,
-    bool hasPureRhythmTracks)
+    const juce::String& conditioningMode)
 {
-    StemRoleDefaults out;
-    const bool isMelodicTimbral = isMelodicTimbralStemRole(role);
+    StemConditionedParams out;
+    const juce::String mode = normalizeStemConditioningMode(conditioningMode);
     const juce::String preset = normalizeStemBedFollowPreset(bedFollowPreset);
-
     out.bedFollowPreset = preset;
 
-    if (isMelodicTimbral && !hasPureRhythmTracks)
+    if (mode == "prompt_only")
     {
-        out.conditioningMode = "prompt_only";
         out.conditioningMixLevel = 0.0;
         out.guidanceScale = 10.0;
         return out;
     }
 
-    out.conditioningMode = isMelodicTimbral ? "drums_bass_only" : "rhythm_bed";
-
+    const bool isMelodicTimbral = isMelodicTimbralStemRole(role);
     if (preset == "independent")
     {
         out.conditioningMixLevel = 0.15;
@@ -5920,6 +5963,39 @@ VisualizationPanel::StemRoleDefaults VisualizationPanel::resolveDefaultStemSetti
         out.guidanceScale = isMelodicTimbral ? 13.5 : 12.0;
     }
 
+    // Apply bleed safety caps matching MainComponent::buildNeuralStemRpcPayload
+    if (mode == "full_mix")
+        out.conditioningMixLevel = juce::jmin(0.20, out.conditioningMixLevel);
+    else if (mode == "rhythm_bed" && isMelodicTimbral)
+        out.conditioningMixLevel = juce::jmin(0.22, out.conditioningMixLevel);
+
+    return out;
+}
+
+VisualizationPanel::StemRoleDefaults VisualizationPanel::resolveDefaultStemSettingsForRole(
+    const juce::String& role,
+    const juce::String& bedFollowPreset,
+    bool hasPureRhythmTracks)
+{
+    juce::ignoreUnused(hasPureRhythmTracks);
+
+    StemRoleDefaults out;
+    const bool isMelodicTimbral = isMelodicTimbralStemRole(role);
+    const juce::String preset = normalizeStemBedFollowPreset(bedFollowPreset);
+    out.bedFollowPreset = preset;
+
+    if (isMelodicTimbral)
+    {
+        out.conditioningMode = "prompt_only";
+        out.conditioningMixLevel = 0.0;
+        out.guidanceScale = 10.0;
+        return out;
+    }
+
+    out.conditioningMode = "rhythm_bed";
+    const auto condParams = resolveConditionedStemParamsForRole(role, preset, out.conditioningMode);
+    out.conditioningMixLevel = condParams.conditioningMixLevel;
+    out.guidanceScale = condParams.guidanceScale;
     return out;
 }
 
@@ -5943,11 +6019,12 @@ void VisualizationPanel::triggerGenerateNeuralStemForTest(const NeuralStemUiRequ
         onGenerateNeuralStemRequested(normalized);
 }
 
-bool VisualizationPanel::hasMatchingMidiTrackForRole(const juce::String& role) const
+juce::StringArray VisualizationPanel::getMatchingMidiTrackNamesForRole(const juce::String& role) const
 {
+    juce::StringArray matchedNames;
     const juce::String normalizedRole = role.trim().toLowerCase();
     if (normalizedRole.isEmpty())
-        return false;
+        return matchedNames;
 
     auto mixer = appState.getProjectState().getMixerNode();
     for (int i = 0; i < mixer.getNumChildren(); ++i)
@@ -5963,9 +6040,14 @@ bool VisualizationPanel::hasMatchingMidiTrackForRole(const juce::String& role) c
         const juce::String trackName = resolveStemTrackDisplayName(child, i);
         const juce::String instrumentId = resolveStemTrackInstrumentId(child);
         if (mmg::AudioEngine::doesTrackMatchStemRole(trackName, instrumentId, normalizedRole))
-            return true;
+            matchedNames.add(trackName);
     }
-    return false;
+    return matchedNames;
+}
+
+bool VisualizationPanel::hasMatchingMidiTrackForRole(const juce::String& role) const
+{
+    return !getMatchingMidiTrackNamesForRole(role).isEmpty();
 }
 
 bool VisualizationPanel::hasPureRhythmSectionTracks() const
@@ -6083,6 +6165,41 @@ juce::String VisualizationPanel::describeStemBed(const juce::String& role,
          + " (muting: " + matchedNames.joinIntoString(", ") + ")";
 }
 
+juce::String VisualizationPanel::describeStemConditioningGuidance(const juce::String& role,
+                                                                  const juce::String& conditioningMode,
+                                                                  const juce::String& bedFollowPreset) const
+{
+    const juce::String mode = normalizeStemConditioningMode(conditioningMode);
+    if (mode == "prompt_only")
+        return "Prompt Only: AI receives text + BPM + Key only (zero song audio bed). Purest target instrument timbre.";
+
+    const juce::String preset = normalizeStemBedFollowPreset(bedFollowPreset);
+    const juce::String presetLabel = (preset == "independent")
+        ? juce::String("Independent")
+        : (preset == "tight" ? juce::String("Tight") : juce::String("Balanced"));
+
+    const juce::String roleLabel = role.trim().isNotEmpty()
+        ? role.trim().replaceCharacter('_', ' ')
+        : juce::String("target");
+    const juce::String bedSummary = describeStemBed(role, mode);
+
+    if (mode == "drums_bass_only")
+    {
+        if (bedSummary.contains("0 rhythm tracks") || bedSummary.contains("No audio in project"))
+            return "Drums + Bass Only: " + bedSummary + ". AI falls back to prompt-only timbre.";
+
+        return "AI remixes Drums + Bass bed at " + presetLabel
+             + " strength (" + bedSummary + "). Locks groove; keys/pads excluded.";
+    }
+
+    if (mode == "full_mix")
+        return "Warning: AI remixes entire current mix via audio-to-audio at " + presetLabel
+             + " strength (" + bedSummary + "). Strong bleed from existing instruments.";
+
+    return "Warning: AI remixes ALL non-" + roleLabel + " tracks via audio-to-audio at " + presetLabel
+         + " strength (" + bedSummary + "). Existing keys/pads may bleed into stem.";
+}
+
 void VisualizationPanel::dismissNeuralStemRequestDialog()
 {
     if (neuralStemDialogWindow == nullptr)
@@ -6128,15 +6245,15 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             int initDurationBars,
             juce::String initGenre,
             std::function<bool()> hasPureRhythmCb,
-            std::function<juce::String(const juce::String&, const juce::String&)> describeBedCb,
-            std::function<bool(const juce::String&)> hasMatchingMidiCb,
+            std::function<juce::String(const juce::String&, const juce::String&, const juce::String&)> describeGuidanceCb,
+            std::function<juce::StringArray(const juce::String&)> getMatchingMidiNamesCb,
             std::function<void(const VisualizationPanel::NeuralStemUiRequest&)> onSubmitCb,
             std::function<void()> onSetupCb,
             std::function<void()> onCancelCb)
             : genre(std::move(initGenre)),
               hasPureRhythm(std::move(hasPureRhythmCb)),
-              describeBed(std::move(describeBedCb)),
-              hasMatchingMidi(std::move(hasMatchingMidiCb)),
+              describeGuidance(std::move(describeGuidanceCb)),
+              getMatchingMidiNames(std::move(getMatchingMidiNamesCb)),
               onSubmit(std::move(onSubmitCb)),
               onSetup(std::move(onSetupCb)),
               onCancel(std::move(onCancelCb))
@@ -6162,8 +6279,8 @@ void VisualizationPanel::openNeuralStemRequestDialog()
                     promptEditor.setText(VisualizationPanel::defaultPromptForStemRole(getSelectedRoleId(), genre), juce::dontSendNotification);
                 if (!userOverrodeConditioning)
                     applySmartConditioningDefaultForRole();
-                updateBedPreview();
                 updateBedFollowEnabled();
+                updateBedPreview();
                 updateMuteMatchingToggle();
             };
             addAndMakeVisible(roleCombo);
@@ -6173,17 +6290,17 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             condLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
             addAndMakeVisible(condLabel);
 
-            condCombo.addItem("Drums + Bass Only (Cleanest)", 1);
-            condCombo.addItem("Rhythm Bed (mute target role)", 2);
-            condCombo.addItem("Full Current Mix", 3);
-            condCombo.addItem("Prompt Only (no audio bed)", 4);
+            condCombo.addItem("Prompt Only (Pure Target Instrument - Best Timbre)", 4);
+            condCombo.addItem("Drums + Bass Only (Groove Lock)", 1);
+            condCombo.addItem("All Other Tracks (Mutes Role - May Bleed Keys/Pads)", 2);
+            condCombo.addItem("Full Current Mix (Heavy Remix - High Bleed)", 3);
             condCombo.setColour(juce::ComboBox::backgroundColourId, AppColours::inputBg);
             condCombo.setColour(juce::ComboBox::textColourId, AppColours::textPrimary);
             condCombo.setColour(juce::ComboBox::outlineColourId, AppColours::inputBorder);
             condCombo.onChange = [this]() {
                 userOverrodeConditioning = true;
-                updateBedPreview();
                 updateBedFollowEnabled();
+                updateBedPreview();
             };
             addAndMakeVisible(condCombo);
 
@@ -6195,15 +6312,22 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             bedFollowCombo.addItem("Balanced (Recommended)", 1);
             bedFollowCombo.addItem("Independent Timbre (Lowest Bleed)", 2);
             bedFollowCombo.addItem("Tight Groove Lock", 3);
-            bedFollowCombo.setSelectedId(1, juce::dontSendNotification);
+            bedFollowCombo.setTextWhenNothingSelected("N/A in Prompt Only mode");
+            bedFollowCombo.setSelectedId(lastBedFollowId, juce::dontSendNotification);
             bedFollowCombo.setColour(juce::ComboBox::backgroundColourId, AppColours::inputBg);
             bedFollowCombo.setColour(juce::ComboBox::textColourId, AppColours::textPrimary);
             bedFollowCombo.setColour(juce::ComboBox::outlineColourId, AppColours::inputBorder);
+            bedFollowCombo.onChange = [this]() {
+                const int selId = bedFollowCombo.getSelectedId();
+                if (selId > 0)
+                    lastBedFollowId = selId;
+                updateBedPreview();
+            };
             addAndMakeVisible(bedFollowCombo);
 
             bedPreviewLabel.setFont(juce::Font(juce::FontOptions(10.5f)));
             bedPreviewLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-            bedPreviewLabel.setJustificationType(juce::Justification::centredLeft);
+            bedPreviewLabel.setJustificationType(juce::Justification::topLeft);
             bedPreviewLabel.setMinimumHorizontalScale(1.0f);
             addAndMakeVisible(bedPreviewLabel);
 
@@ -6288,18 +6412,10 @@ void VisualizationPanel::openNeuralStemRequestDialog()
                 req.durationBars = juce::jlimit(1, 32, rawLen > 0 ? rawLen : 8);
                 req.conditioningMode = getSelectedConditioningMode();
                 req.bedFollowPreset = getSelectedBedFollowPreset();
-                const auto presetDefaults = VisualizationPanel::resolveDefaultStemSettingsForRole(
-                    req.role, req.bedFollowPreset, hasPureRhythm ? hasPureRhythm() : true);
-                if (req.conditioningMode == "prompt_only")
-                {
-                    req.conditioningMixLevel = 0.0;
-                    req.guidanceScale = 10.0;
-                }
-                else
-                {
-                    req.conditioningMixLevel = presetDefaults.conditioningMixLevel;
-                    req.guidanceScale = presetDefaults.guidanceScale;
-                }
+                const auto condParams = VisualizationPanel::resolveConditionedStemParamsForRole(
+                    req.role, req.bedFollowPreset, req.conditioningMode);
+                req.conditioningMixLevel = condParams.conditioningMixLevel;
+                req.guidanceScale = condParams.guidanceScale;
                 req.muteMatchingMidiTrack = muteMatchingToggle.isEnabled() && muteMatchingToggle.getToggleState();
                 if (onSubmit)
                     onSubmit(req);
@@ -6307,11 +6423,11 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             addAndMakeVisible(generateBtn);
 
             applySmartConditioningDefaultForRole();
-            updateBedPreview();
             updateBedFollowEnabled();
+            updateBedPreview();
             updateMuteMatchingToggle();
 
-            setSize(460, 372);
+            setSize(488, 408);
         }
 
         void paint(juce::Graphics& g) override
@@ -6341,12 +6457,12 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             bedFollowCombo.setBounds(followRow);
             r.removeFromTop(6);
 
-            bedPreviewLabel.setBounds(r.removeFromTop(18));
-            r.removeFromTop(10);
+            bedPreviewLabel.setBounds(r.removeFromTop(42));
+            r.removeFromTop(8);
 
             promptLabel.setBounds(r.removeFromTop(18));
             r.removeFromTop(4);
-            promptEditor.setBounds(r.removeFromTop(62));
+            promptEditor.setBounds(r.removeFromTop(68));
             r.removeFromTop(10);
 
             auto barsRow = r.removeFromTop(24);
@@ -6359,10 +6475,10 @@ void VisualizationPanel::openNeuralStemRequestDialog()
             lengthBarsEditor.setBounds(barsRow.removeFromLeft(68));
             r.removeFromTop(10);
 
-            muteMatchingToggle.setBounds(r.removeFromTop(24));
+            muteMatchingToggle.setBounds(r.removeFromTop(26));
 
             auto btnRow = r.removeFromBottom(28);
-            setupBtn.setBounds(btnRow.removeFromLeft(108));
+            setupBtn.setBounds(btnRow.removeFromLeft(120));
             generateBtn.setBounds(btnRow.removeFromRight(122));
             btnRow.removeFromRight(8);
             cancelBtn.setBounds(btnRow.removeFromRight(78));
@@ -6392,13 +6508,15 @@ void VisualizationPanel::openNeuralStemRequestDialog()
                 case 2: return "rhythm_bed";
                 case 3: return "full_mix";
                 case 4: return "prompt_only";
-                default: return "drums_bass_only";
+                default: return "prompt_only";
             }
         }
 
         juce::String getSelectedBedFollowPreset() const
         {
-            switch (bedFollowCombo.getSelectedId())
+            const int selId = bedFollowCombo.getSelectedId();
+            const int effectiveId = (selId > 0) ? selId : lastBedFollowId;
+            switch (effectiveId)
             {
                 case 1: return "balanced";
                 case 2: return "independent";
@@ -6411,9 +6529,11 @@ void VisualizationPanel::openNeuralStemRequestDialog()
         {
             const auto defaults = VisualizationPanel::resolveDefaultStemSettingsForRole(
                 getSelectedRoleId(), getSelectedBedFollowPreset(), hasPureRhythm ? hasPureRhythm() : true);
-            int targetId = 2;
+            int targetId = 4;
             if (defaults.conditioningMode == "drums_bass_only")
                 targetId = 1;
+            else if (defaults.conditioningMode == "rhythm_bed")
+                targetId = 2;
             else if (defaults.conditioningMode == "full_mix")
                 targetId = 3;
             else if (defaults.conditioningMode == "prompt_only")
@@ -6424,34 +6544,69 @@ void VisualizationPanel::openNeuralStemRequestDialog()
         void updateBedFollowEnabled()
         {
             const bool isConditioned = (getSelectedConditioningMode() != "prompt_only");
-            bedFollowCombo.setEnabled(isConditioned);
-            bedFollowLabel.setAlpha(isConditioned ? 1.0f : 0.55f);
+            if (!isConditioned)
+            {
+                const int curId = bedFollowCombo.getSelectedId();
+                if (curId > 0)
+                    lastBedFollowId = curId;
+                bedFollowCombo.setSelectedId(0, juce::dontSendNotification);
+                bedFollowCombo.setTextWhenNothingSelected("N/A in Prompt Only mode");
+                bedFollowCombo.setEnabled(false);
+                bedFollowLabel.setAlpha(0.55f);
+            }
+            else
+            {
+                bedFollowCombo.setEnabled(true);
+                if (bedFollowCombo.getSelectedId() <= 0)
+                    bedFollowCombo.setSelectedId(juce::jlimit(1, 3, lastBedFollowId), juce::dontSendNotification);
+                bedFollowLabel.setAlpha(1.0f);
+            }
         }
 
         void updateBedPreview()
         {
-            const juce::String preview = describeBed
-                ? describeBed(getSelectedRoleId(), getSelectedConditioningMode())
-                : juce::String("No audio bed - text prompt only");
+            const juce::String mode = getSelectedConditioningMode();
+            const juce::String preview = describeGuidance
+                ? describeGuidance(getSelectedRoleId(), mode, getSelectedBedFollowPreset())
+                : juce::String("Prompt Only: AI receives text + BPM + Key only (zero song audio bed). Purest target instrument timbre.");
+            const bool isBleedWarning = (mode == "rhythm_bed" || mode == "full_mix");
+            bedPreviewLabel.setColour(juce::Label::textColourId,
+                                      isBleedWarning ? AppColours::mpcAmber : AppColours::textSecondary);
             bedPreviewLabel.setText(preview, juce::dontSendNotification);
             bedPreviewLabel.setTooltip(preview);
         }
 
         void updateMuteMatchingToggle()
         {
-            const bool hasMatch = hasMatchingMidi && hasMatchingMidi(getSelectedRoleId());
+            const juce::StringArray names = getMatchingMidiNames
+                ? getMatchingMidiNames(getSelectedRoleId())
+                : juce::StringArray{};
+            const bool hasMatch = !names.isEmpty();
+            if (hasMatch)
+            {
+                const juce::String joined = names.joinIntoString(", ");
+                muteMatchingToggle.setButtonText("Mute matching MIDI track when stem lands (" + joined + ")");
+                muteMatchingToggle.setTooltip("Mutes " + joined
+                                              + " and switches to Live Mix if Master WAV is active so the mute is audible; Ctrl+Z to undo.");
+            }
+            else
+            {
+                muteMatchingToggle.setButtonText("Mute matching MIDI track (no matching MIDI track in this song)");
+                muteMatchingToggle.setTooltip("No unmuted MIDI track in this song matches the selected stem role.");
+            }
             muteMatchingToggle.setEnabled(hasMatch);
             muteMatchingToggle.setToggleState(hasMatch, juce::dontSendNotification);
         }
 
         juce::String genre;
         std::function<bool()> hasPureRhythm;
-        std::function<juce::String(const juce::String&, const juce::String&)> describeBed;
-        std::function<bool(const juce::String&)> hasMatchingMidi;
+        std::function<juce::String(const juce::String&, const juce::String&, const juce::String&)> describeGuidance;
+        std::function<juce::StringArray(const juce::String&)> getMatchingMidiNames;
         std::function<void(const VisualizationPanel::NeuralStemUiRequest&)> onSubmit;
         std::function<void()> onSetup;
         std::function<void()> onCancel;
         bool userOverrodeConditioning = false;
+        int lastBedFollowId = 1;
 
         juce::Label roleLabel;
         juce::ComboBox roleCombo;
@@ -6467,7 +6622,7 @@ void VisualizationPanel::openNeuralStemRequestDialog()
         juce::Label lengthBarsLabel;
         juce::TextEditor lengthBarsEditor;
         juce::ToggleButton muteMatchingToggle;
-        juce::TextButton setupBtn { "Stem Setup..." };
+        juce::TextButton setupBtn { "Stem Settings..." };
         juce::TextButton cancelBtn { "Cancel" };
         juce::TextButton generateBtn { "Generate Stem" };
     };
@@ -6512,15 +6667,15 @@ void VisualizationPanel::openNeuralStemRequestDialog()
                 return false;
             return safeThis->hasPureRhythmSectionTracks();
         },
-        [safeThis](const juce::String& role, const juce::String& mode) -> juce::String {
+        [safeThis](const juce::String& role, const juce::String& mode, const juce::String& preset) -> juce::String {
             if (safeThis == nullptr)
-                return "No audio bed - text prompt only";
-            return safeThis->describeStemBed(role, mode);
+                return "Prompt Only: AI receives text + BPM + Key only (zero song audio bed). Purest target instrument timbre.";
+            return safeThis->describeStemConditioningGuidance(role, mode, preset);
         },
-        [safeThis](const juce::String& role) -> bool {
+        [safeThis](const juce::String& role) -> juce::StringArray {
             if (safeThis == nullptr)
-                return false;
-            return safeThis->hasMatchingMidiTrackForRole(role);
+                return {};
+            return safeThis->getMatchingMidiTrackNamesForRole(role);
         },
         [safeThis](const NeuralStemUiRequest& req) {
             if (safeThis == nullptr)

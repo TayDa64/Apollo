@@ -409,6 +409,8 @@ public:
     juce::String getGenerationStatusText() const { return generationStatusLabel.getText(); }
     juce::String getGenerationDetailText() const { return generationDetailLabel.getText(); }
     juce::String getGenerationDetailTooltip() { return generationDetailLabel.getTooltip(); }
+    juce::String getSettingsButtonLabelForTest() const { return settingsButton.getButtonText(); }
+    juce::Rectangle<int> getSettingsButtonBoundsForTest() const { return settingsButton.getBounds(); }
     bool isLastCardCritiqueAvailable() const;
     bool isLastCardCritiqueExpanded() const;
     void setLastCardCritiqueExpanded(bool expanded);
@@ -517,7 +519,7 @@ private:
     juce::ComboBox providerCombo;
     juce::ComboBox agencyCombo;
     juce::TextButton threadsButton{ "Threads" };
-    juce::TextButton settingsButton{ "Setup" };
+    juce::TextButton settingsButton{ "Settings" };
     std::unique_ptr<CollapseChevronButton> collapseButton;
     juce::StringArray providerIds;
     std::unordered_map<std::string, juce::String> providerBaseNames;

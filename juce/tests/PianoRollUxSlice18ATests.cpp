@@ -1130,6 +1130,135 @@ void testG211A4ArrangementAndPianoRollEosRewind(const juce::File& tempRoot)
     EXPECT(!viz.isMasterWavPlaybackMode());
 }
 
+//==============================================================================
+// G22.2-B1 (+ G22.2-A3 Arrange Pill/Unload): Single Right Vertical Scrollbar,
+// 0px Header/Lane Alignment on 14 Tracks, & Arrange Master WAV SSOT Sync
+//==============================================================================
+void testG22_2_B1_SingleRightScrollBarAlignmentAndArrangePillSync(const juce::File& tempRoot)
+{
+    std::cout << "\n[TEST] G22.2-B1: Single Right Vertical Scrollbar, 0px Header/Lane Alignment & Arrange Pill Sync" << std::endl;
+
+    auto pumpMessageLoop = [](int maxIters = 40) {
+        for (int i = 0; i < maxIters; ++i)
+            if (!juce::detail::dispatchNextMessageOnSystemQueue(true))
+                break;
+    };
+
+    Project::ProjectState ps;
+    ps.newProject();
+    ps.getMixerNode().removeAllChildren(nullptr);
+
+    // 14 tracks: 6 MIDI (0..5) + 8 Audio (6..13)
+    for (int m = 0; m < 6; ++m)
+        ps.addMidiTrack("MIDI Track " + juce::String(m + 1), "studio:rhodes_mk1", false);
+    for (int a = 0; a < 8; ++a)
+        ps.addAudioTrack("Audio Stem " + juce::String(a + 1), 0, false);
+
+    // Add 16-bar notes so horizontal scrollbar is also active (worst-case viewport height parity)
+    for (int bar = 0; bar < 16; ++bar)
+        ps.addNote(60 + (bar % 7), bar * 4.0, 3.0, 100, 0);
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(512, 44100.0);
+    engine.loadMidiData(ps.exportCompedMidiFile(), false);
+
+    UI::ArrangementView view(engine);
+    view.setProjectState(&ps);
+    view.setBPM(120);
+    view.setBounds(0, 0, 1100, 520);
+    view.setVisible(true);
+    pumpMessageLoop();
+
+    // 1. Left vertical scrollbar is completely hidden; right lanes scrollbar is active
+    EXPECT(!view.isLeftTrackListVerticalScrollBarShown());
+    EXPECT(view.isRightLanesVerticalScrollBarVisibleForTest());
+
+    // 2. Top scroll (y == 0): 0px header/lane delta across ALL 14 tracks
+    EXPECT(view.getLanesScrollYForTest() == 0);
+    EXPECT(view.getTrackListScrollYForTest() == view.getLanesScrollYForTest());
+    for (int t = 0; t < 14; ++t)
+        EXPECT(view.getHeaderToLaneYDeltaForTrackForTest(t) == 0);
+
+    // 3. Mid scroll (y == 220): exact lockstep Y & 0px delta across ALL 14 tracks
+    view.setLanesScrollYForTest(220);
+    EXPECT(view.getLanesScrollYForTest() == 220);
+    EXPECT(view.getTrackListScrollYForTest() == view.getLanesScrollYForTest());
+    for (int t = 0; t < 14; ++t)
+        EXPECT(view.getHeaderToLaneYDeltaForTrackForTest(t) == 0);
+
+    // 4. Bottom max scroll: exact lockstep Y & 0px delta across ALL 14 tracks (including Tracks 12 & 13!)
+    view.scrollLanesVerticallyToBottomForTest();
+    EXPECT(view.getLanesScrollYForTest() > 220);
+    EXPECT(view.getTrackListScrollYForTest() == view.getLanesScrollYForTest());
+    for (int t = 0; t < 14; ++t)
+        EXPECT(view.getHeaderToLaneYDeltaForTrackForTest(t) == 0);
+
+    // 5. Arrange Master WAV / Live Mix SSOT Sync (Audio headers NEVER bypassed, pill delegates cleanly, WAV unload clears mode)
+    const auto masterWav = tempRoot.getChildFile("g222_b1_master.wav");
+    {
+        juce::AudioBuffer<float> buf(2, 44100);
+        buf.clear();
+        std::unique_ptr<juce::OutputStream> out(masterWav.createOutputStream());
+        EXPECT(out != nullptr);
+        juce::WavAudioFormat wav;
+        auto writer = wav.createWriterFor(
+            out,
+            juce::AudioFormatWriterOptions().withSampleRate(44100.0).withNumChannels(2).withBitsPerSample(16));
+        EXPECT(writer != nullptr);
+        if (writer != nullptr)
+            writer->writeFromAudioSampleBuffer(buf, 0, buf.getNumSamples());
+    }
+    EXPECT(engine.loadAudioFile(masterWav));
+
+    int toggleCallbacks = 0;
+    view.onPlaybackModeToggled = [&](bool preferLiveMix) {
+        ++toggleCallbacks;
+        engine.setPreferLiveTracksMix(preferLiveMix);
+        ps.setPreferLiveMix(preferLiveMix);
+        view.setMasterWavPlaybackMode(engine.isUsingAudioFilePlayback());
+    };
+    view.setMasterWavPlaybackMode(true);
+    EXPECT(view.isMasterWavPlaybackMode());
+    EXPECT(view.getMixModeButton().getButtonText() == "Master WAV");
+
+    // MIDI track headers (0..5) bypassed; Audio track headers (6..13) NEVER bypassed!
+    for (int t = 0; t < 6; ++t)
+    {
+        auto* hdr = view.getTrackList().getTrackHeader(t);
+        EXPECT(hdr != nullptr && hdr->isMasterWavBypassed());
+    }
+    for (int t = 6; t < 14; ++t)
+    {
+        auto* hdr = view.getTrackList().getTrackHeader(t);
+        EXPECT(hdr != nullptr && !hdr->isMasterWavBypassed());
+    }
+
+    // Pill clicks toggle Master WAV -> Live Mix -> Master WAV via onPlaybackModeToggled SSOT
+    view.getMixModeButton().triggerClick();
+    pumpMessageLoop();
+    EXPECT(toggleCallbacks == 1);
+    EXPECT(!view.isMasterWavPlaybackMode());
+    EXPECT(engine.isPreferLiveTracksMix());
+    EXPECT(ps.getPreferLiveMix());
+    EXPECT(view.getMixModeButton().getButtonText() == "Live Mix");
+
+    view.getMixModeButton().triggerClick();
+    pumpMessageLoop();
+    EXPECT(toggleCallbacks == 2);
+    EXPECT(view.isMasterWavPlaybackMode());
+    EXPECT(engine.isUsingAudioFilePlayback());
+    EXPECT(!ps.getPreferLiveMix());
+    EXPECT(view.getMixModeButton().getButtonText() == "Master WAV");
+
+    // Unloading Master WAV clears Arrange pill & MIDI header bypass cleanly
+    (void)engine.loadAudioFile(juce::File());
+    view.refreshMixModeStateForTest();
+    EXPECT(!view.isMasterWavPlaybackMode());
+    EXPECT(view.getMixModeButton().getButtonText() == "Live Mix");
+    EXPECT(!view.getMixModeButton().isEnabled());
+    EXPECT(view.getTrackList().getTrackHeader(0) != nullptr && !view.getTrackList().getTrackHeader(0)->isMasterWavBypassed());
+}
+
 } // namespace
 
 int main()
@@ -1150,6 +1279,7 @@ int main()
     testG18203UnifiedOneBasedBarNumbering();
     testG18204PureMidiBpmChangeAndGenerationExportSync();
     testG211A4ArrangementAndPianoRollEosRewind(tempRoot);
+    testG22_2_B1_SingleRightScrollBarAlignmentAndArrangePillSync(tempRoot);
 
     tempRoot.deleteRecursively();
 

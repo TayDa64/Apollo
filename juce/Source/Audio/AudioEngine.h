@@ -438,8 +438,9 @@ public:
     };
 
     /** Single-source-of-truth deterministic matcher mapping a track (MIDI or Audio)
-        to a Slice 15 neural stem role ("lead", "solo", "vocal_texture", "strings",
-        "pad", "brass", "guitar") for rhythm-bed exclusion and UI bed preview. */
+        to a Slice 15/22.2 neural stem role ("lead", "synth_lead", "solo", "vocal_texture",
+        "choir", "strings", "pad", "brass", "guitar", "woodwinds") for rhythm-bed exclusion
+        and UI bed preview. */
     static bool doesTrackMatchStemRole(const juce::String& trackName,
                                        const juce::String& instrumentId,
                                        const juce::String& stemRole);
@@ -721,7 +722,16 @@ public:
                              const MpcRepeatBlockEvent* repeatEvents = nullptr,
                              int numRepeatEvents = 0,
                              juce::AudioBuffer<float>* auxSendABuffer = nullptr,
-                             juce::AudioBuffer<float>* auxSendBBuffer = nullptr);
+                             juce::AudioBuffer<float>* auxSendBBuffer = nullptr,
+                             bool silencedByMix = false);
+
+        void snapSmoothersOnNextBlock() noexcept;
+        bool isMixGateFullyClosed() const noexcept;
+        bool isAuxSendAActive() const noexcept;
+        void addSmoothedAuxSendsFromBuffer(const juce::AudioBuffer<float>& sourceBuffer,
+                                           int numSamples,
+                                           juce::AudioBuffer<float>* auxSendABuffer,
+                                           juce::AudioBuffer<float>* auxSendBBuffer) noexcept;
 
         void setAttachedPadSampler(MpcPadSampler* samplerPtr) noexcept { attachedPadSampler = samplerPtr; }
         MpcPadSampler* getAttachedPadSampler() const noexcept { return attachedPadSampler; }
@@ -996,6 +1006,16 @@ public:
         std::atomic<bool> vocalTrackHint { false };
         std::atomic<float> sendA { 0.0f };
         std::atomic<float> sendB { 0.0f };
+
+        // Audio-thread-only lock-free 12 ms linear smoothers (zero allocs, exact 0.0f gate arrival)
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> mixGateGain;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedGainL;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedGainR;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedSendA;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedSendB;
+        double smootherSampleRate { 0.0 };
+        bool smoothersInitialized { false };
+        std::atomic<bool> smoothersResetRequested { true };
         
         // Level metering (written on audio thread, read on UI thread)
         std::atomic<float> rmsLevel { 0.0f };
@@ -1523,6 +1543,39 @@ private:
     std::atomic<float> lastRenderedOutR { 0.0f };
     std::atomic<double> nativeAudioBpm { 120.0 };
     std::atomic<double> playbackRateRatio { 1.0 };
+
+    // Audio-thread-only mode-switch / seek / loop-wrap / mid-wave raised-cosine crossfade
+    bool lastBlockRenderedAudioFile { false };
+    bool lastBlockWasPlaying { false };
+    double continuousAudioTrackSec { 0.0 };
+    bool audioTrackClockValid { false };
+    int crossfadeInRemaining { 0 };
+    int crossfadeInTotal { 0 };
+    int crossfadeOutRemaining { 0 };
+    int crossfadeOutTotal { 0 };
+    float crossfadeStartL { 0.0f };
+    float crossfadeStartR { 0.0f };
+    std::atomic<bool> seekOrLoopDeclickPending { false };
+    std::atomic<bool> transportStoppedSinceLastBlock { true };
+
+    // Lock-free 12 ms Master WAV solo-gate, Master gain/mute, Aux Returns & Room Polish smoothers
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> masterWavSoloGateGain;
+    double masterWavSoloGateSampleRate { 0.0 };
+    bool masterWavSoloGateInitialized { false };
+    std::atomic<bool> masterWavSoloGateResetRequested { true };
+
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedMasterGain;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedAuxReturnAGain;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedAuxReturnBGain;
+    double masterSmoothersSampleRate { 0.0 };
+    bool masterSmoothersInitialized { false };
+    std::atomic<bool> masterSmoothersResetRequested { true };
+
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedRoomPolishMix;
+    double roomPolishSampleRate { 0.0 };
+    bool roomPolishSmootherInitialized { false };
+    std::atomic<bool> roomPolishResetRequested { true };
+    juce::AudioBuffer<float> roomPolishDryScratch;
 
     // Master output controls, lookahead limiter, and subtle Live Mix MIDI room polish
     std::atomic<float> masterGain { 1.0f };

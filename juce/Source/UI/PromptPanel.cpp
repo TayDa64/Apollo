@@ -1905,7 +1905,7 @@ void PromptPanel::setupHeaderControls()
 
     settingsButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     settingsButton.setColour(juce::TextButton::textColourOffId, AppColours::textPrimary);
-    settingsButton.setTooltip("Agent Setup: Skills, Knowledgebases, Tools, ACP Hosts, Token Usage & Privacy, Progressive Memory");
+    settingsButton.setTooltip("Agent Settings: Providers, Plan, Neural Stems, Skills, Tools, Usage & Privacy, Memory");
     settingsButton.onClick = [this]() { openAgentSettingsDialog(); };
     addAndMakeVisible(settingsButton);
 
@@ -5637,13 +5637,13 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
     if (isAuthRequired)
     {
         primaryText = "Sign In";
-        secondaryText = "Open Setup";
+        secondaryText = "Open Settings";
         if (hasPrompt)
             tertiaryText = genActionLabel;
     }
     else if (isMissingKey)
     {
-        primaryText = "Open Setup";
+        primaryText = "Open Settings";
         if (hasPrompt)
         {
             secondaryText = genActionLabel;
@@ -6824,7 +6824,7 @@ void PromptPanel::resized()
     headerRow1.removeFromLeft(6);
     providerCombo.setBounds(headerRow1);
 
-    // Top Header Row 2 in Chat mode (32 px): [Agency: Ask|1-Click|Auto] [Threads] [Setup]
+    // Top Header Row 2 in Chat mode (32 px): [Agency: Ask|1-Click|Auto] [Threads] [Settings]
     agencyCombo.setVisible(isChat);
     threadsButton.setVisible(isChat);
     settingsButton.setVisible(isChat);
@@ -6833,7 +6833,7 @@ void PromptPanel::resized()
     if (isChat)
     {
         auto headerRow2 = bounds.removeFromTop(32).reduced(8, 3);
-        settingsButton.setBounds(headerRow2.removeFromRight(52));
+        settingsButton.setBounds(headerRow2.removeFromRight(64));
         headerRow2.removeFromRight(4);
         threadsButton.setBounds(headerRow2.removeFromRight(62));
         headerRow2.removeFromRight(6);

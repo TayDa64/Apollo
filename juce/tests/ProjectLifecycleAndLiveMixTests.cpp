@@ -7472,6 +7472,530 @@ void testG22A3_AudioStemClipInPlaceReplacementPreservesTrackState()
 
     std::cout << "[PASS] G22-A3 In-Place Audio Stem Clip Replacement Preserves Track State passed!" << std::endl;
 }
+
+//==============================================================================
+// [TEST 39] Slice 22.2 Gate (G22.2-A1): Live Solo / Mute Zero-Pop Gate
+//==============================================================================
+void testG22_2_A1_LiveSoloMuteZeroPopGate()
+{
+    std::cout << "Running testG22_2_A1_LiveSoloMuteZeroPopGate..." << std::endl;
+
+    constexpr double sr = 44100.0;
+    constexpr int blockSize = 256;
+    constexpr int tpq = 960;
+    constexpr float kMaxPopDelta = 0.05f;
+    constexpr int kSilenceSettleSamples = 1150; // ~26 ms (ramp is 12 ms = 529 samples; verifies <= 25 ms settle)
+
+    auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                      .getChildFile("apollo_g222_a1_" + juce::Uuid().toString().substring(0, 8));
+    tmpDir.createDirectory();
+
+    auto writeSineWav = [](const juce::File& file, double sampleRate, double durationSec, double freqHz, float amp) -> bool {
+        const int numSamples = static_cast<int>(std::round(sampleRate * durationSec));
+        juce::AudioBuffer<float> buf(2, numSamples);
+        constexpr double kTwoPi = 2.0 * juce::MathConstants<double>::pi;
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float s = amp * static_cast<float>(std::sin(kTwoPi * freqHz * static_cast<double>(i) / sampleRate));
+            buf.setSample(0, i, s);
+            buf.setSample(1, i, s);
+        }
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> os(file.createOutputStream());
+        if (os == nullptr)
+            return false;
+        auto writer = wav.createWriterFor(
+            os,
+            juce::AudioFormatWriterOptions().withSampleRate(sampleRate).withNumChannels(2).withBitsPerSample(16));
+        if (writer == nullptr)
+            return false;
+        return writer->writeFromAudioSampleBuffer(buf, 0, numSamples);
+    };
+
+    const juce::File masterWav = tmpDir.getChildFile("master_220hz.wav");
+    const juce::File audioStemWav = tmpDir.getChildFile("stem_330hz.wav");
+    EXPECT(writeSineWav(masterWav, sr, 8.0, 220.0, 0.75f));
+    EXPECT(writeSineWav(audioStemWav, sr, 8.0, 330.0, 0.70f));
+
+    auto buildSustainedMidi = [&]() {
+        juce::MidiFile midi;
+        midi.setTicksPerQuarterNote(tpq);
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0); // 120 BPM
+        midi.addTrack(tempoSeq);
+
+        juce::MidiMessageSequence seq;
+        // Legato re-triggered sustained notes every 1/8 beat (~62.5 ms @ 120 BPM)
+        // so live unmute cleanly re-triggers active voices within the 20-block window.
+        for (int step = 0; step < 128; ++step)
+        {
+            const double t0 = static_cast<double>(step) * (tpq * 0.125);
+            const double t1 = t0 + (tpq * 0.12);
+            seq.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8)120), t0);
+            seq.addEvent(juce::MidiMessage::noteOff(1, 60), t1);
+        }
+        seq.updateMatchedPairs();
+        midi.addTrack(seq);
+        return midi;
+    };
+
+    auto verifyWaveformClickFree = [&](const std::vector<float>& L, const std::vector<float>& R, const char* label) {
+        EXPECT(!L.empty() && L.size() == R.size());
+        float maxDeltaL = 0.0f;
+        float maxDeltaR = 0.0f;
+        bool allFinite = true;
+        int printed = 0;
+        for (size_t i = 0; i < L.size(); ++i)
+        {
+            if (!std::isfinite(L[i]) || !std::isfinite(R[i]))
+            {
+                allFinite = false;
+                break;
+            }
+            if (i > 0)
+            {
+                const float dL = std::abs(L[i] - L[i - 1]);
+                const float dR = std::abs(R[i] - R[i - 1]);
+                if ((dL >= kMaxPopDelta || dR >= kMaxPopDelta) && printed < 8)
+                {
+                    std::cerr << "[POP-DIAG] " << label << " idx=" << i << " (blk=" << (i / blockSize)
+                              << " off=" << (i % blockSize) << ") L:" << L[i - 1] << "->" << L[i]
+                              << " dL=" << dL << " dR=" << dR << std::endl;
+                    ++printed;
+                }
+                maxDeltaL = juce::jmax(maxDeltaL, dL);
+                maxDeltaR = juce::jmax(maxDeltaR, dR);
+            }
+        }
+        if (!allFinite || maxDeltaL >= kMaxPopDelta || maxDeltaR >= kMaxPopDelta)
+        {
+            std::cerr << "[DEBUG] " << label << " maxDeltaL=" << maxDeltaL << " maxDeltaR=" << maxDeltaR << std::endl;
+        }
+        EXPECT(allFinite);
+        EXPECT(maxDeltaL < kMaxPopDelta);
+        EXPECT(maxDeltaR < kMaxPopDelta);
+    };
+
+    auto peakInRange = [](const std::vector<float>& v, size_t start, size_t end) -> float {
+        float peak = 0.0f;
+        const size_t clampedEnd = juce::jmin(end, v.size());
+        for (size_t i = start; i < clampedEnd; ++i)
+            peak = juce::jmax(peak, std::abs(v[i]));
+        return peak;
+    };
+
+    // Subtest 1: Master WAV active (hot 0.75f) + hot Audio Track A (0.70f) + silent Audio Track B
+    {
+        mmg::AudioEngine eng;
+        eng.prepareToPlay(blockSize, sr);
+        eng.setNativeBpm(120.0);
+        eng.loadMidiData(buildSustainedMidi(), false);
+        eng.loadTrackInstrument(0, "");
+        eng.setTrackDefaultSynthWaveform(0, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+        eng.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.002f);
+        eng.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+        if (auto* tr = eng.getTrack(0))
+        {
+            tr->setVolume(0.80f);
+            tr->setAuxSendLevel(0, 0.30f);
+        }
+
+        auto& ate = eng.getAudioTrackEngine();
+        const int audioTrackA = ate.addTrack("Neural Stem A");
+        const int audioTrackB = ate.addTrack("Silent Solo Probe");
+        EXPECT(audioTrackA > 0 && audioTrackB > 0);
+        mmg::AudioClipData clip;
+        clip.id = "clip_g222_a1";
+        clip.name = "Stem 330Hz";
+        clip.filePath = audioStemWav.getFullPathName();
+        clip.startBeats = 0.0;
+        clip.recordedBpm = 120.0;
+        clip.durationSeconds = 8.0;
+        EXPECT(ate.addClip(audioTrackA, clip, &eng.getAudioFormatManager()).isNotEmpty());
+        ate.setTrackVolume(audioTrackA, 0.80f);
+
+        EXPECT(eng.loadAudioFile(masterWav));
+        EXPECT(eng.isUsingAudioFilePlayback());
+
+        std::vector<float> outL, outR;
+        juce::AudioBuffer<float> blk(2, blockSize);
+        auto pump = [&](int blocks) {
+            for (int b = 0; b < blocks; ++b)
+            {
+                blk.clear();
+                juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+                eng.processAudioBlock(nullptr, 0, info);
+                const float* pL = blk.getReadPointer(0);
+                const float* pR = blk.getReadPointer(1);
+                outL.insert(outL.end(), pL, pL + blockSize);
+                outR.insert(outR.end(), pR, pR + blockSize);
+            }
+        };
+
+        eng.play();
+        pump(10); // steady-state hot Master WAV + Audio Track A
+        EXPECT(peakInRange(outL, 512, outL.size()) > 0.30f);
+
+        // Toggle hot Audio Track A Solo ON / OFF & Mute ON / OFF live
+        ate.setTrackSolo(audioTrackA, true);
+        pump(20);
+        EXPECT(peakInRange(outL, outL.size() - 1024, outL.size()) > 0.25f);
+
+        ate.setTrackSolo(audioTrackA, false);
+        pump(20);
+        EXPECT(peakInRange(outL, outL.size() - 1024, outL.size()) > 0.30f);
+
+        const size_t muteOnStart = outL.size();
+        ate.setTrackMute(audioTrackA, true);
+        pump(20);
+        EXPECT(ate.getTrackMeters(audioTrackA).outputPeakL < 1.0e-4f);
+        EXPECT(peakInRange(outL, muteOnStart + kSilenceSettleSamples, outL.size()) > 0.30f); // Master WAV stays hot
+
+        ate.setTrackMute(audioTrackA, false);
+        pump(20);
+        EXPECT(ate.getTrackMeters(audioTrackA).outputPeakL > 0.20f);
+
+        // Solo silent Audio Track B -> silences BOTH hot Master WAV and hot Audio Track A to < 1e-4f within <= 25 ms
+        const size_t silentSoloStart = outL.size();
+        ate.setTrackSolo(audioTrackB, true);
+        pump(20);
+        const float silencedMasterAndStemPeak = peakInRange(outL, silentSoloStart + kSilenceSettleSamples, outL.size());
+        EXPECT(silencedMasterAndStemPeak < 1.0e-4f);
+
+        // Unsolo silent Audio Track B -> restores hot Master WAV + Audio Track A cleanly
+        ate.setTrackSolo(audioTrackB, false);
+        pump(20);
+        EXPECT(peakInRange(outL, outL.size() - 1024, outL.size()) > 0.30f);
+
+        eng.stop();
+        verifyWaveformClickFree(outL, outR, "G22.2-A1 Subtest1 MasterWAV+AudioTrack");
+    }
+
+    // Subtest 2: Live Mix active (hot MIDI Track 0 + Aux Send A 0.30f + hot Audio Track A + silent MIDI Track 1)
+    {
+        mmg::AudioEngine eng;
+        eng.prepareToPlay(blockSize, sr);
+        eng.setNativeBpm(120.0);
+        eng.loadMidiData(buildSustainedMidi(), false);
+        while (eng.getNumTracks() < 2)
+            eng.addTrack("Track " + juce::String(eng.getNumTracks() + 1));
+
+        eng.loadTrackInstrument(0, "");
+        eng.setTrackDefaultSynthWaveform(0, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+        eng.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.002f);
+        eng.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+        if (auto* tr0 = eng.getTrack(0))
+        {
+            tr0->setVolume(0.80f);
+            tr0->setAuxSendLevel(0, 0.30f);
+        }
+        if (auto* tr1 = eng.getTrack(1))
+        {
+            tr1->setVolume(0.80f);
+            tr1->setAuxSendLevel(0, 0.30f);
+        }
+        eng.setAuxReturnLevel(0, 0.70f);
+
+        auto& ate = eng.getAudioTrackEngine();
+        const int audioTrackA = ate.addTrack("Neural Stem A");
+        mmg::AudioClipData clip;
+        clip.id = "clip_g222_a1_s2";
+        clip.name = "Stem 330Hz";
+        clip.filePath = audioStemWav.getFullPathName();
+        clip.startBeats = 0.0;
+        clip.recordedBpm = 120.0;
+        clip.durationSeconds = 8.0;
+        EXPECT(ate.addClip(audioTrackA, clip, &eng.getAudioFormatManager()).isNotEmpty());
+        ate.setTrackVolume(audioTrackA, 0.75f);
+
+        EXPECT(eng.loadAudioFile(masterWav));
+        eng.setPreferLiveTracksMix(true);
+        EXPECT(!eng.isUsingAudioFilePlayback());
+
+        std::vector<float> outL, outR;
+        juce::AudioBuffer<float> blk(2, blockSize);
+        auto pump = [&](int blocks) {
+            for (int b = 0; b < blocks; ++b)
+            {
+                blk.clear();
+                juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+                eng.processAudioBlock(nullptr, 0, info);
+                const float* pL = blk.getReadPointer(0);
+                const float* pR = blk.getReadPointer(1);
+                outL.insert(outL.end(), pL, pL + blockSize);
+                outR.insert(outR.end(), pR, pR + blockSize);
+            }
+        };
+
+        eng.play();
+        pump(10); // steady-state hot Live Mix MIDI + Aux Reverb + Audio Track A
+        EXPECT(peakInRange(outL, 512, outL.size()) > 0.25f);
+
+        auto* tr0 = eng.getTrack(0);
+        auto* tr1 = eng.getTrack(1);
+        EXPECT(tr0 != nullptr && tr1 != nullptr);
+
+        // Toggle MIDI Track 0 Mute ON -> closes gate to < 1e-4f within <= 25 ms (5 blocks = 29 ms, check after 4 blocks = 23 ms)
+        tr0->setMute(true);
+        pump(4);
+        EXPECT(tr0->isMixGateFullyClosed());
+        EXPECT(tr0->getStereoLevels().peakL < 1.0e-4f);
+        pump(16);
+
+        // Toggle MIDI Track 0 Mute OFF -> restores MIDI track smoothly
+        tr0->setMute(false);
+        pump(20);
+        EXPECT(tr0->getStereoLevels().peakL > 0.10f);
+
+        // Toggle MIDI Track 0 Solo ON -> silences hot Audio Track A within <= 25 ms!
+        tr0->setSolo(true);
+        pump(4);
+        EXPECT(ate.getTrackMeters(audioTrackA).outputPeakL < 1.0e-4f);
+        pump(16);
+
+        // Toggle MIDI Track 0 Solo OFF -> restores Audio Track A cleanly
+        tr0->setSolo(false);
+        pump(20);
+        EXPECT(ate.getTrackMeters(audioTrackA).outputPeakL > 0.15f);
+
+        // Mute Aux Return A then solo silent MIDI Track 1 -> full dry Live Mix output drops to < 1e-4f within <= 25 ms
+        eng.setAuxReturnMuted(0, true);
+        pump(6);
+        const size_t fullSilenceStart = outL.size();
+        tr1->setSolo(true);
+        pump(20);
+        EXPECT(peakInRange(outL, fullSilenceStart + kSilenceSettleSamples, outL.size()) < 1.0e-4f);
+
+        tr1->setSolo(false);
+        pump(20);
+        EXPECT(peakInRange(outL, outL.size() - 1024, outL.size()) > 0.20f);
+
+        eng.stop();
+        verifyWaveformClickFree(outL, outR, "G22.2-A1 Subtest2 LiveMix+Midi+AudioTrack");
+    }
+
+    tmpDir.deleteRecursively();
+    std::cout << "[PASS] G22.2-A1 Live Solo / Mute Zero-Pop Gate passed!" << std::endl;
+}
+
+//==============================================================================
+// [TEST 40] Slice 22.2 Gate (G22.2-A2): Live Mode Cutover & Control Zero-Pop Gate
+//==============================================================================
+void testG22_2_A2_LiveModeCutoverVolPanPhaseAuxMasterZeroPopGate()
+{
+    std::cout << "Running testG22_2_A2_LiveModeCutoverVolPanPhaseAuxMasterZeroPopGate..." << std::endl;
+
+    constexpr double sr = 44100.0;
+    constexpr double masterWavSr = 48000.0; // Force ResamplingAudioSource (48 -> 44.1 kHz)
+    constexpr int blockSize = 256;
+    constexpr int tpq = 960;
+    constexpr float kMaxPopDelta = 0.05f;
+    constexpr int kSilenceSettleSamples = 1150;
+
+    auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                      .getChildFile("apollo_g222_a2_" + juce::Uuid().toString().substring(0, 8));
+    tmpDir.createDirectory();
+
+    auto writeSineWav = [](const juce::File& file, double sampleRate, double durationSec, double freqHz, float amp) -> bool {
+        const int numSamples = static_cast<int>(std::round(sampleRate * durationSec));
+        juce::AudioBuffer<float> buf(2, numSamples);
+        constexpr double kTwoPi = 2.0 * juce::MathConstants<double>::pi;
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float s = amp * static_cast<float>(std::sin(kTwoPi * freqHz * static_cast<double>(i) / sampleRate));
+            buf.setSample(0, i, s);
+            buf.setSample(1, i, s);
+        }
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> os(file.createOutputStream());
+        if (os == nullptr)
+            return false;
+        auto writer = wav.createWriterFor(
+            os,
+            juce::AudioFormatWriterOptions().withSampleRate(sampleRate).withNumChannels(2).withBitsPerSample(16));
+        if (writer == nullptr)
+            return false;
+        return writer->writeFromAudioSampleBuffer(buf, 0, numSamples);
+    };
+
+    const juce::File masterWav48k = tmpDir.getChildFile("master_48k_220hz.wav");
+    const juce::File audioStemWav = tmpDir.getChildFile("stem_44k_165hz.wav");
+    EXPECT(writeSineWav(masterWav48k, masterWavSr, 10.0, 220.0, 0.75f));
+    EXPECT(writeSineWav(audioStemWav, sr, 10.0, 165.0, 0.70f));
+
+    juce::MidiFile midi;
+    midi.setTicksPerQuarterNote(tpq);
+    {
+        juce::MidiMessageSequence tempoSeq;
+        tempoSeq.addEvent(juce::MidiMessage::tempoMetaEvent(500000), 0.0); // 120 BPM
+        midi.addTrack(tempoSeq);
+
+        juce::MidiMessageSequence seq;
+        seq.addEvent(juce::MidiMessage::noteOn(1, 60, (juce::uint8)115), 0.0);
+        seq.addEvent(juce::MidiMessage::noteOff(1, 60), tpq * 20.0);
+        seq.updateMatchedPairs();
+        midi.addTrack(seq);
+    }
+
+    mmg::AudioEngine eng;
+    eng.prepareToPlay(blockSize, sr);
+    eng.setNativeBpm(120.0);
+    eng.loadMidiData(midi, false);
+    eng.loadTrackInstrument(0, "");
+    eng.setTrackDefaultSynthWaveform(0, mmg::AudioEngine::DefaultSynthWaveform::Sine);
+    eng.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::AttackSeconds, 0.002f);
+    eng.setTrackDefaultSynthParam(0, mmg::AudioEngine::DefaultSynthParam::SustainLevel, 1.0f);
+    auto* tr0 = eng.getTrack(0);
+    EXPECT(tr0 != nullptr);
+    if (tr0 != nullptr)
+    {
+        tr0->setVolume(0.80f);
+        tr0->setAuxSendLevel(0, 0.30f);
+    }
+    eng.setAuxReverbSize(0.72f);
+    eng.setAuxReverbDamping(0.45f);
+    eng.setAuxReturnLevel(0, 0.80f);
+
+    auto& ate = eng.getAudioTrackEngine();
+    const int audioTrackId = ate.addTrack("Neural Brass");
+    EXPECT(audioTrackId > 0);
+    mmg::AudioClipData clip;
+    clip.id = "clip_g222_a2";
+    clip.name = "Brass 330Hz";
+    clip.filePath = audioStemWav.getFullPathName();
+    clip.startBeats = 0.0;
+    clip.recordedBpm = 120.0;
+    clip.durationSeconds = 10.0;
+    EXPECT(ate.addClip(audioTrackId, clip, &eng.getAudioFormatManager()).isNotEmpty());
+    ate.setTrackVolume(audioTrackId, 0.80f);
+
+    EXPECT(eng.loadAudioFile(masterWav48k));
+    EXPECT(eng.isUsingAudioFilePlayback());
+
+    std::vector<float> allL, allR;
+    allL.reserve(90000);
+    allR.reserve(90000);
+    juce::AudioBuffer<float> blk(2, blockSize);
+    auto pump = [&](int blocks) {
+        for (int b = 0; b < blocks; ++b)
+        {
+            blk.clear();
+            juce::AudioSourceChannelInfo info(&blk, 0, blockSize);
+            eng.processAudioBlock(nullptr, 0, info);
+            const float* pL = blk.getReadPointer(0);
+            const float* pR = blk.getReadPointer(1);
+            allL.insert(allL.end(), pL, pL + blockSize);
+            allR.insert(allR.end(), pR, pR + blockSize);
+        }
+    };
+
+    eng.play();
+    pump(15); // Steady-state 48->44.1 kHz resampled Master WAV + Audio Track
+
+    // 1. Live cutover Master WAV -> Live Mix mid-waveform
+    eng.setPreferLiveTracksMix(true);
+    pump(30);
+
+    // 2. Live MIDI Track Volume, Pan, Aux Send A, Aux Return A Mute steps
+    if (tr0 != nullptr)
+    {
+        tr0->setVolume(0.10f); pump(10);
+        tr0->setVolume(1.20f); pump(10);
+        tr0->setVolume(0.80f); pump(10);
+
+        tr0->setPan(-1.0f);    pump(10);
+        tr0->setPan(1.0f);     pump(10);
+        tr0->setPan(0.0f);     pump(10);
+
+        tr0->setAuxSendLevel(0, 0.0f); pump(10);
+        tr0->setAuxSendLevel(0, 0.6f); pump(10);
+        tr0->setAuxSendLevel(0, 0.0f); pump(10);
+        tr0->setAuxSendLevel(0, 0.3f); pump(10);
+    }
+    eng.setAuxReturnMuted(0, true);  pump(10);
+    eng.setAuxReturnMuted(0, false); pump(10);
+
+    // 3. Live Audio Track Volume, Pan, Phase Invert steps
+    ate.setTrackVolume(audioTrackId, 0.20f);     pump(10);
+    ate.setTrackVolume(audioTrackId, 0.80f);     pump(10);
+    ate.setTrackPan(audioTrackId, 1.0f);         pump(10);
+    ate.setTrackPan(audioTrackId, 0.0f);         pump(10);
+    ate.setTrackPhaseInvert(audioTrackId, true); pump(10);
+    ate.setTrackPhaseInvert(audioTrackId, false); pump(10);
+
+    // 4. Live cutover Live Mix -> Master WAV + safety ramp masterGain steps (1.0 -> 0.25 -> 0.6 -> 1.0)
+    eng.setPreferLiveTracksMix(false);
+    eng.setMasterGain(0.25f); pump(8);
+    eng.setMasterGain(0.60f); pump(8);
+    eng.setMasterGain(1.00f); pump(14);
+
+    // 5. Master Mute ON -> silenced floor < 1e-4f within <= 25 ms -> Master Mute OFF -> hot restore
+    const size_t masterMuteStart = allL.size();
+    eng.setMasterMuted(true);
+    pump(10);
+    float mutedPeak = 0.0f;
+    for (size_t i = masterMuteStart + kSilenceSettleSamples; i < allL.size(); ++i)
+        mutedPeak = juce::jmax(mutedPeak, juce::jmax(std::abs(allL[i]), std::abs(allR[i])));
+    EXPECT(mutedPeak < 1.0e-4f);
+
+    eng.setMasterMuted(false);
+    pump(12);
+    float unmutedPeak = 0.0f;
+    for (size_t i = allL.size() - 1024; i < allL.size(); ++i)
+        unmutedPeak = juce::jmax(unmutedPeak, std::abs(allL[i]));
+    EXPECT(unmutedPeak > 0.20f);
+
+    // 6. Manual stop() mid-waveform -> smooth de-click tail to < 1e-6f within <= 25 ms
+    const size_t stopStart = allL.size();
+    eng.stop();
+    pump(10);
+    float stopTailPeak = 0.0f;
+    for (size_t i = stopStart + kSilenceSettleSamples; i < allL.size(); ++i)
+        stopTailPeak = juce::jmax(stopTailPeak, juce::jmax(std::abs(allL[i]), std::abs(allR[i])));
+    EXPECT(stopTailPeak < 1.0e-6f);
+
+    // Assert 100% finite samples and maxAdjacentDelta < 0.05f across the ENTIRE concatenated waveform!
+    bool allFinite = true;
+    float maxDeltaL = 0.0f;
+    float maxDeltaR = 0.0f;
+    size_t worstIdx = 0;
+    int printedA2 = 0;
+    for (size_t i = 0; i < allL.size(); ++i)
+    {
+        if (!std::isfinite(allL[i]) || !std::isfinite(allR[i]))
+        {
+            allFinite = false;
+            break;
+        }
+        if (i > 0)
+        {
+            const float dL = std::abs(allL[i] - allL[i - 1]);
+            const float dR = std::abs(allR[i] - allR[i - 1]);
+            if ((dL >= kMaxPopDelta || dR >= kMaxPopDelta) && printedA2 < 12)
+            {
+                std::cerr << "[POP-DIAG] G22.2-A2 idx=" << i << " (blk=" << (i / blockSize)
+                          << " off=" << (i % blockSize) << ") L:" << allL[i - 1] << "->" << allL[i]
+                          << " dL=" << dL << " dR=" << dR << std::endl;
+                ++printedA2;
+            }
+            if (dL > maxDeltaL || dR > maxDeltaR)
+                worstIdx = i;
+            maxDeltaL = juce::jmax(maxDeltaL, dL);
+            maxDeltaR = juce::jmax(maxDeltaR, dR);
+        }
+    }
+    if (!allFinite || maxDeltaL >= kMaxPopDelta || maxDeltaR >= kMaxPopDelta)
+    {
+        std::cerr << "[DEBUG] G22.2-A2 maxDeltaL=" << maxDeltaL << " maxDeltaR=" << maxDeltaR
+                  << " at sample " << worstIdx << " / " << allL.size() << std::endl;
+    }
+    EXPECT(allFinite);
+    EXPECT(maxDeltaL < kMaxPopDelta);
+    EXPECT(maxDeltaR < kMaxPopDelta);
+
+    tmpDir.deleteRecursively();
+    std::cout << "[PASS] G22.2-A2 Live Mode Cutover & Control Zero-Pop Gate passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -7557,9 +8081,13 @@ int main()
     // [TEST 38] Slice 22 Gate (G22-A3)
     testG22A3_AudioStemClipInPlaceReplacementPreservesTrackState();
 
+    // [TEST 39..40] Slice 22.2 Zero-Pop Audio Gates (G22.2-A1, G22.2-A2)
+    testG22_2_A1_LiveSoloMuteZeroPopGate();
+    testG22_2_A2_LiveModeCutoverVolPanPhaseAuxMasterZeroPopGate();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 38 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 + Slice 21.3 + Slice 22 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 40 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 + Slice 21.3 + Slice 22 + Slice 22.2 Gates) passed!" << std::endl;
         return 0;
     }
 

@@ -850,12 +850,16 @@ void TrackHeaderComponent::setTrackType(TrackType type)
     if (trackType != type)
     {
         trackType = type;
+        if (trackType == TrackType::Audio && masterWavBypassed)
+            setMasterWavBypassed(false);
         updateControlsForTrackType();
         resized();
         repaint();
     }
     else
     {
+        if (trackType == TrackType::Audio && masterWavBypassed)
+            setMasterWavBypassed(false);
         updateControlsForTrackType();
     }
 }
@@ -955,7 +959,11 @@ void TrackHeaderComponent::setAudioInput(int channelIndex, bool isStereo)
 
 void TrackHeaderComponent::setMasterWavBypassed(bool bypassed)
 {
-    masterWavBypassed = bypassed;
+    const bool effective = bypassed && (trackType != TrackType::Audio);
+    if (masterWavBypassed == effective)
+        return;
+
+    masterWavBypassed = effective;
     if (masterWavBypassed)
     {
         volumeSlider.setAlpha(0.45f);
@@ -2555,7 +2563,7 @@ juce::String TrackHeaderComponent::currentInstrumentDisplayName() const
 TrackListComponent::TrackListComponent()
 {
     viewport.setViewedComponent(&contentComponent, false);
-    viewport.setScrollBarsShown(true, false);
+    viewport.setScrollBarsShown(false, false, false, false);
     addAndMakeVisible(viewport);
     
     // MPC-style section headers
@@ -2612,7 +2620,7 @@ void TrackListComponent::setTrackCount(int count)
             header->setInstalledVst3Plugins(installedVst3Plugins);
         if (inputChannelNamesProvider)
             header->setInputChannelNamesProvider(inputChannelNamesProvider);
-        header->setMasterWavBypassed(masterWavPlaybackMode);
+        header->setMasterWavBypassed(masterWavPlaybackMode && header->getTrackType() != TrackType::Audio);
     }
     
     updateLayout();
@@ -2683,7 +2691,7 @@ void TrackListComponent::addAudioTrack(bool stereoInput, const juce::String& nam
     header->addListener(this);
     if (inputChannelNamesProvider)
         header->setInputChannelNamesProvider(inputChannelNamesProvider);
-    header->setMasterWavBypassed(masterWavPlaybackMode);
+    header->setMasterWavBypassed(false);
     contentComponent.addAndMakeVisible(header);
     updateLayout();
     selectTrack(index);
@@ -2752,7 +2760,7 @@ void TrackListComponent::addTrack(TrackType type, const juce::String& name)
         header->setInstalledVst3Plugins(installedVst3Plugins);
     if (inputChannelNamesProvider)
         header->setInputChannelNamesProvider(inputChannelNamesProvider);
-    header->setMasterWavBypassed(masterWavPlaybackMode);
+    header->setMasterWavBypassed(masterWavPlaybackMode && header->getTrackType() != TrackType::Audio);
     
     updateLayout();
     selectTrack(index);
@@ -2940,10 +2948,15 @@ void TrackListComponent::setAllTracksExpanded(bool shouldExpand)
 
 void TrackListComponent::setMasterWavPlaybackMode(bool isMasterWav)
 {
+    const bool changed = (masterWavPlaybackMode != isMasterWav);
     masterWavPlaybackMode = isMasterWav;
     for (auto* header : trackHeaders)
-        header->setMasterWavBypassed(isMasterWav);
-    repaint();
+    {
+        if (header != nullptr)
+            header->setMasterWavBypassed(isMasterWav && header->getTrackType() != TrackType::Audio);
+    }
+    if (changed)
+        repaint();
 }
 
 int TrackListComponent::getTrackHeightFor(int index) const
@@ -2988,6 +3001,23 @@ TrackHeaderComponent* TrackListComponent::getTrackHeader(int index)
     if (index >= 0 && index < trackHeaders.size())
         return trackHeaders[index];
     return nullptr;
+}
+
+const TrackHeaderComponent* TrackListComponent::getTrackHeader(int index) const
+{
+    if (index >= 0 && index < trackHeaders.size())
+        return trackHeaders[index];
+    return nullptr;
+}
+
+void TrackListComponent::setBottomScrollPadding(int padPx)
+{
+    const int clamped = juce::jmax(0, padPx);
+    if (bottomScrollPadding != clamped)
+    {
+        bottomScrollPadding = clamped;
+        updateLayout();
+    }
 }
 
 void TrackListComponent::selectTrack(int index)
@@ -3049,14 +3079,16 @@ void TrackListComponent::bindToProject(Project::ProjectState& state)
         trackHeaders[i]->setTrackIndex(i);
         if (inputChannelNamesProvider)
             trackHeaders[i]->setInputChannelNamesProvider(inputChannelNamesProvider);
+        bool isAudio = false;
         if (trackNode.isValid())
         {
-            const bool isAudio = Project::ProjectState::isAudioTrack(trackNode);
+            isAudio = Project::ProjectState::isAudioTrack(trackNode);
             trackHeaders[i]->setTrackType(isAudio ? TrackType::Audio : TrackType::MIDI);
             if (isAudio)
                 trackHeaders[i]->setTrackColour(juce::Colour(0xFF2196F3));
             trackHeaders[i]->bindToTrackNode(trackNode);
         }
+        trackHeaders[i]->setMasterWavBypassed(masterWavPlaybackMode && !isAudio);
         if ((size_t)i < prevExpanded.size())
             trackHeaders[i]->setExpanded(prevExpanded[(size_t)i]);
     }
@@ -3379,7 +3411,7 @@ TrackListComponent::SectionLayoutSummary TrackListComponent::computeVerticalLayo
 
 void TrackListComponent::updateLayout()
 {
-    int width = viewport.getWidth() - viewport.getScrollBarThickness();
+    int width = viewport.getWidth();
     if (width <= 0) width = 240;  // Fallback width
 
     const auto layout = computeVerticalLayout();
@@ -3410,7 +3442,8 @@ void TrackListComponent::updateLayout()
             trackHeaders[entry.trackIndex]->setBounds(0, entry.y, width, entry.height);
     }
 
-    contentComponent.setSize(width, layout.totalHeight);
+    const int minHeight = viewport.getMaximumVisibleHeight();
+    contentComponent.setSize(width, juce::jmax(layout.totalHeight + bottomScrollPadding, minHeight));
 }
 
 juce::Colour TrackListComponent::getNextTrackColour()

@@ -247,7 +247,13 @@ public:
     };
     struct StemRoleDefaults
     {
-        juce::String conditioningMode = "rhythm_bed";
+        juce::String conditioningMode = "prompt_only";
+        juce::String bedFollowPreset = "balanced";
+        double conditioningMixLevel = 0.0;
+        double guidanceScale = 10.0;
+    };
+    struct StemConditionedParams
+    {
         juce::String bedFollowPreset = "balanced";
         double conditioningMixLevel = 0.25;
         double guidanceScale = 13.5;
@@ -257,10 +263,18 @@ public:
     bool isGenerateStemButtonVisible() const noexcept { return generateStemButton.isVisible(); }
     void triggerGenerateNeuralStemForTest(const NeuralStemUiRequest& req);
     juce::String describeStemBed(const juce::String& role, const juce::String& conditioningMode) const;
+    juce::String describeStemConditioningGuidance(const juce::String& role,
+                                                  const juce::String& conditioningMode,
+                                                  const juce::String& bedFollowPreset = "balanced") const;
+    juce::StringArray getMatchingMidiTrackNamesForRole(const juce::String& role) const;
     bool hasMatchingMidiTrackForRole(const juce::String& role) const;
     bool hasPureRhythmSectionTracks() const;
     static juce::String defaultPromptForStemRole(const juce::String& role, const juce::String& genre = {});
     static bool isMelodicTimbralStemRole(const juce::String& role) noexcept;
+    static StemConditionedParams resolveConditionedStemParamsForRole(
+        const juce::String& role,
+        const juce::String& bedFollowPreset = "balanced",
+        const juce::String& conditioningMode = "drums_bass_only");
     static StemRoleDefaults resolveDefaultStemSettingsForRole(const juce::String& role,
                                                               const juce::String& bedFollowPreset = "balanced",
                                                               bool hasPureRhythmTracks = true);

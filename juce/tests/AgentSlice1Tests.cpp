@@ -1491,9 +1491,9 @@ void testP1ProvidersFallbackChunkingAndSettings()
         const auto header = panel.getLastCardHeaderText();
         EXPECT(header == "Gemini CLI (ACP) [Auth Required -> Handled by Apollo Local]");
 
-        // Inline Sign In & Open Setup buttons wired cleanly
+        // Inline Sign In & Open Settings buttons wired cleanly
         EXPECT(panel.getLastCardPrimaryActionLabel() == "Sign In");
-        EXPECT(panel.getLastCardSecondaryActionLabel() == "Open Setup");
+        EXPECT(panel.getLastCardSecondaryActionLabel() == "Open Settings");
         EXPECT(panel.getLastCardTertiaryActionLabel() == "Generate This");
 
         panel.triggerLastCardPrimaryAction();
@@ -1699,7 +1699,7 @@ void testP1HardeningDebounceConnectingAndFallbackReason()
         EXPECT(panel.getLastCardBodyText().contains("GOOGLE_CLOUD_PROJECT not configured"));
         EXPECT(panel.getLastCardBodyText().contains("[Fallback Reason: GOOGLE_CLOUD_PROJECT not configured]"));
         EXPECT(panel.getLastCardPrimaryActionLabel() == "Sign In");
-        EXPECT(panel.getLastCardSecondaryActionLabel() == "Open Setup");
+        EXPECT(panel.getLastCardSecondaryActionLabel() == "Open Settings");
 
         // Rapid double-click on inline Sign In is debounced until login response clears it
         panel.triggerLastCardPrimaryAction();
@@ -9006,29 +9006,29 @@ void testSlice17cStemKeySplitRoleDefaultsAndBedLabelGate()
     // 2. Role-aware smart defaults (+ Stem dialog presets)
     {
         const char* melodicRoles[] = {
-            "brass", "strings", "synth_lead", "guitar", "woodwinds", "vocal_texture", "choir"
+            "brass", "strings", "lead", "solo", "synth_lead", "guitar", "woodwinds", "vocal_texture", "choir"
         };
         for (const char* role : melodicRoles)
         {
             EXPECT(VisualizationPanel::isMelodicTimbralStemRole(role) == true);
             const auto def = VisualizationPanel::resolveDefaultStemSettingsForRole(role);
-            EXPECT(def.conditioningMode == "drums_bass_only");
-            EXPECT(def.conditioningMixLevel <= 0.25);
-            EXPECT(def.guidanceScale >= 13.5);
+            EXPECT(def.conditioningMode == "prompt_only");
+            EXPECT(std::abs(def.conditioningMixLevel) < 1e-6);
+            EXPECT(std::abs(def.guidanceScale - 10.0) < 1e-6);
         }
 
-        const auto brassIndep = VisualizationPanel::resolveDefaultStemSettingsForRole("brass", "independent");
-        EXPECT(brassIndep.conditioningMode == "drums_bass_only");
+        const auto brassIndep = VisualizationPanel::resolveConditionedStemParamsForRole(
+            "brass", "independent", "drums_bass_only");
         EXPECT(std::abs(brassIndep.conditioningMixLevel - 0.15) < 1e-6);
         EXPECT(std::abs(brassIndep.guidanceScale - 14.5) < 1e-6);
 
-        const auto brassBalanced = VisualizationPanel::resolveDefaultStemSettingsForRole("brass", "balanced");
-        EXPECT(brassBalanced.conditioningMode == "drums_bass_only");
+        const auto brassBalanced = VisualizationPanel::resolveConditionedStemParamsForRole(
+            "brass", "balanced", "drums_bass_only");
         EXPECT(std::abs(brassBalanced.conditioningMixLevel - 0.25) < 1e-6);
         EXPECT(std::abs(brassBalanced.guidanceScale - 13.5) < 1e-6);
 
-        const auto brassTight = VisualizationPanel::resolveDefaultStemSettingsForRole("brass", "tight");
-        EXPECT(brassTight.conditioningMode == "drums_bass_only");
+        const auto brassTight = VisualizationPanel::resolveConditionedStemParamsForRole(
+            "brass", "tight", "drums_bass_only");
         EXPECT(std::abs(brassTight.conditioningMixLevel - 0.40) < 1e-6);
         EXPECT(std::abs(brassTight.guidanceScale - 12.5) < 1e-6);
 
@@ -9231,13 +9231,16 @@ void testSlice21cOrchestralStemPromptAndSmartDefaultGate()
         EXPECT(viz.hasPureRhythmSectionTracks() == true);
 
         const juce::String gfunkBrass = VisualizationPanel::defaultPromptForStemRole("brass", "g_funk");
-        EXPECT(gfunkBrass.contains("punchy soulful"));
+        EXPECT(gfunkBrass.containsIgnoreCase("dry punchy"));
+        EXPECT(gfunkBrass.containsIgnoreCase("trumpet"));
+        EXPECT(gfunkBrass.containsIgnoreCase("trombone"));
+        EXPECT(!gfunkBrass.containsIgnoreCase("warm"));
         EXPECT(!gfunkBrass.contains("French horns"));
 
         const auto gfunkBrassDef = VisualizationPanel::resolveDefaultStemSettingsForRole(
             "brass", "balanced", viz.hasPureRhythmSectionTracks());
-        EXPECT(gfunkBrassDef.conditioningMode == "drums_bass_only");
-        EXPECT(std::abs(gfunkBrassDef.conditioningMixLevel - 0.25) < 1e-6);
+        EXPECT(gfunkBrassDef.conditioningMode == "prompt_only");
+        EXPECT(std::abs(gfunkBrassDef.conditioningMixLevel) < 1e-6);
     }
 
     std::cout << "[PASS] Slice 21C G21C-5 passed!" << std::endl;
@@ -10028,6 +10031,173 @@ void testG22_1_B1_DryInstrumentPromptRulesStemSeedAndInFlightClickLock()
 
     std::cout << "[PASS] Slice 22.1 G22.1-B1 passed!" << std::endl;
 }
+
+//==============================================================================
+// G22.2-B2: Settings Rename, Full-Wait 7-Slot ProgressOverlay & Truthful + Stem Gate
+//==============================================================================
+void testG22_2_B2_SettingsRenameFullWaitOverlayAndTruthfulStemGate()
+{
+    std::cout << "[TEST] Slice 22.2 G22.2-B2: Settings Rename, 7-Slot ProgressOverlay & Truthful + Stem..." << std::endl;
+
+    // 1. PromptPanel top-bar button renamed to "Settings" with non-empty widened bounds + Settings failure copy
+    {
+        AppState appState;
+        PromptPanel panel(appState);
+        panel.setBounds(0, 0, 320, 720);
+        EXPECT(panel.getSettingsButtonLabelForTest() == "Settings");
+        const auto btnBounds = panel.getSettingsButtonBoundsForTest();
+        EXPECT(!btnBounds.isEmpty());
+        EXPECT(btnBounds.getWidth() >= 60);
+
+        AgentBridgeClient::RpcResponse unavail;
+        unavail.ok = true;
+        juce::DynamicObject::Ptr resObj = new juce::DynamicObject();
+        resObj->setProperty("status", "unavailable");
+        resObj->setProperty("error_message", "not configured");
+        unavail.result = juce::var(resObj.get());
+        const juce::String errText = MainComponent::formatNeuralStemFailure(unavail);
+        EXPECT(errText.contains("open Settings"));
+        EXPECT(!errText.contains("open Setup"));
+    }
+
+    // 2. ProgressOverlay: 7-slot house pool, > next rotation, universal elapsed timer, compact Studio Tip
+    {
+        using namespace ApolloMonetization;
+
+        AppState state;
+        const auto origTier = state.getPlanTier();
+        const auto origFeed = state.getSponsorFeedUrl();
+        state.setPlanTier(PlanTier::Free);
+        state.setSponsorFeedUrl("");
+        state.resetSponsorDailyImpressions();
+
+        ProgressOverlay overlay(state);
+        overlay.setSize(1120, 780);
+        EXPECT(overlay.getDefaultHouseSponsorSlotCountForTest() == 7);
+
+        overlay.show();
+        EXPECT(overlay.isShowing());
+        EXPECT(overlay.isSponsorPanelVisible());
+        EXPECT(!overlay.getNextSponsorButtonBoundsForTest().isEmpty());
+
+        const juce::String firstSlot = overlay.getActiveSponsorSlotId();
+        EXPECT(firstSlot.isNotEmpty());
+        overlay.clickNextSponsorForTest();
+        const juce::String secondSlot = overlay.getActiveSponsorSlotId();
+        EXPECT(secondSlot.isNotEmpty());
+        EXPECT(secondSlot != firstSlot);
+        EXPECT(overlay.isSponsorPanelVisible());
+
+        // Non-render progress step still displays live elapsed timer ("0:12")
+        GenerationProgress nonRenderProg;
+        nonRenderProg.stepName = "Planning arrangement";
+        nonRenderProg.progress = 0.20f;
+        nonRenderProg.message = "Designing chord progression...";
+        state.notifyGenerationProgress(nonRenderProg);
+        pumpJuceMessageQueue(10);
+        overlay.setElapsedSecondsForTest(12.0);
+        EXPECT(overlay.getDetailLabelTextForTest().contains("0:12"));
+
+        // Dismiss X hides sponsor panel while showing compact rotating Studio Tip
+        overlay.clickSponsorDismissForTest();
+        EXPECT(!overlay.isSponsorPanelVisible());
+        EXPECT(overlay.getActiveStudioTipTextForTest().isNotEmpty());
+
+        overlay.notifyGenerationReady();
+        state.setPlanTier(origTier);
+        state.setSponsorFeedUrl(origFeed);
+    }
+
+    // 3. Truthful + Stem matching MIDI names, conditioned bleed caps & Mute-to-LiveMix status text
+    {
+        AppState appState;
+        appState.setGenre("neo_soul");
+        auto& ps = appState.getProjectState();
+        ps.newProject();
+        ps.getMixerNode().removeAllChildren(nullptr);
+        ps.addMidiTrack("Neo Soul Drums", "studio:gm_808_drum_kit");
+        ps.addMidiTrack("Sub Bass", "analog:moog_sub_bass");
+        ps.addMidiTrack("Rhodes Mk1", "studio:rhodes_mk1");
+        ps.addMidiTrack("Whine Lead", "analog:classic_saw_lead");
+        ps.addMidiTrack("Concert Flute", "gm_program:73");
+
+        mmg::AudioEngine engine;
+        engine.prepareToPlay(512, 44100.0);
+        VisualizationPanel viz(appState, engine);
+        viz.setBounds(0, 0, 1100, 720);
+
+        // Neo Soul has no Brass track -> empty matching list
+        const auto brassMatches = viz.getMatchingMidiTrackNamesForRole("brass");
+        EXPECT(brassMatches.isEmpty());
+        EXPECT(!viz.hasMatchingMidiTrackForRole("brass"));
+
+        // Lead and Woodwinds match exact MIDI track names
+        const auto leadMatches = viz.getMatchingMidiTrackNamesForRole("lead");
+        EXPECT(leadMatches.size() == 1);
+        EXPECT(leadMatches[0] == "Whine Lead");
+
+        const auto woodwindMatches = viz.getMatchingMidiTrackNamesForRole("woodwinds");
+        EXPECT(woodwindMatches.size() == 1);
+        EXPECT(woodwindMatches[0] == "Concert Flute");
+
+        // buildNeuralStemRpcPayload enforces full_mix <= 0.20 and rhythm_bed <= 0.22 caps even with explicit dialog presets
+        auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                          .getChildFile("apollo_g222_b2_" + juce::Uuid().toString().substring(0, 8));
+        tmpDir.createDirectory();
+        const juce::File bedWav = tmpDir.getChildFile("bed.wav");
+        bedWav.replaceWithText("RIFF....WAVE");
+
+        auto extractMix = [](const juce::String& jsonStr) -> double {
+            const juce::var root = juce::JSON::parse(jsonStr);
+            auto* rootObj = root.getDynamicObject();
+            if (rootObj == nullptr)
+                return -1.0;
+            auto* paramsObj = rootObj->getProperty("params").getDynamicObject();
+            return paramsObj != nullptr ? static_cast<double>(paramsObj->getProperty("conditioning_mix_level")) : -1.0;
+        };
+
+        VisualizationPanel::NeuralStemUiRequest fullReq;
+        fullReq.role = "brass";
+        fullReq.conditioningMode = "full_mix";
+        fullReq.bedFollowPreset = "tight";
+        fullReq.conditioningMixLevel = 0.55; // explicit dialog preset above cap
+        const double fullMix = extractMix(MainComponent::buildNeuralStemRpcPayload(
+            fullReq, "req_g222_full", "neo_soul", 88.0, "D minor", bedWav, tmpDir, true));
+        EXPECT(fullMix > 0.0 && fullMix <= 0.20 + 1e-6);
+
+        VisualizationPanel::NeuralStemUiRequest rhythmReq;
+        rhythmReq.role = "brass";
+        rhythmReq.conditioningMode = "rhythm_bed";
+        rhythmReq.bedFollowPreset = "tight";
+        rhythmReq.conditioningMixLevel = 0.40; // explicit dialog preset above cap
+        const double rhythmMix = extractMix(MainComponent::buildNeuralStemRpcPayload(
+            rhythmReq, "req_g222_rhythm", "neo_soul", 88.0, "D minor", bedWav, tmpDir, true));
+        EXPECT(rhythmMix > 0.0 && rhythmMix <= 0.22 + 1e-6);
+
+        VisualizationPanel::NeuralStemUiRequest promptOnlyReq;
+        promptOnlyReq.role = "brass";
+        promptOnlyReq.conditioningMode = "prompt_only";
+        promptOnlyReq.conditioningMixLevel = 0.40;
+        const double promptOnlyMix = extractMix(MainComponent::buildNeuralStemRpcPayload(
+            promptOnlyReq, "req_g222_po", "neo_soul", 88.0, "D minor", bedWav, tmpDir, true));
+        EXPECT(std::abs(promptOnlyMix) < 1e-6);
+
+        // Truthful Mute-to-LiveMix status text (no hardcoded "baked lead")
+        juce::StringArray muted;
+        muted.add("Whine Lead");
+        const juce::String switchedStatus = MainComponent::formatNeuralStemAddedStatusText("Lead", 5, muted, true);
+        EXPECT(switchedStatus.contains("(muted Whine Lead; switched to Live Mix - click Master WAV to A/B)"));
+        EXPECT(!switchedStatus.containsIgnoreCase("baked lead"));
+
+        const juce::String alreadyLiveStatus = MainComponent::formatNeuralStemAddedStatusText("Lead", 5, muted, false);
+        EXPECT(alreadyLiveStatus == "Added Neural Lead stem at Bar 5 (muted Whine Lead)");
+        EXPECT(!alreadyLiveStatus.containsIgnoreCase("baked lead"));
+
+        tmpDir.deleteRecursively();
+    }
+
+    std::cout << "[PASS] Slice 22.2 G22.2-B2 passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -10133,6 +10303,8 @@ int main()
     testG22_1_A3_SponsorClickThroughMinimizeAndStudioBrowserTabs();
     resetStore();
     testG22_1_B1_DryInstrumentPromptRulesStemSeedAndInFlightClickLock();
+    resetStore();
+    testG22_2_B2_SettingsRenameFullWaitOverlayAndTruthfulStemGate();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

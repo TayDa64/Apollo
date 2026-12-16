@@ -1414,7 +1414,8 @@ def test_g21_3_c2_acoustic_orchestral_brass_sweet_spot_and_tempo_anchor() -> Non
     assert "acoustic instruments only" in anchor_slice
     assert "no synthesizer" in anchor_slice
 
-    # Non-orchestral genre does NOT receive the orchestral tempo anchor
+    # Non-orchestral genre does NOT receive the orchestral tempo anchor,
+    # but Slice 22.2 extends the acoustic anti-synth/anti-piano anchor across all genres.
     gfunk_cap = mod.build_stem_caption(
         "brass",
         "punchy west coast horn stabs",
@@ -1424,7 +1425,8 @@ def test_g21_3_c2_acoustic_orchestral_brass_sweet_spot_and_tempo_anchor() -> Non
         mode="minor",
     ).lower()
     assert "slow majestic orchestral tempo" not in gfunk_cap
-    assert "no synthesizer" not in gfunk_cap
+    assert "sustained half-note brass phrasing" not in gfunk_cap
+    assert "acoustic instruments only, no synthesizer, no piano" in gfunk_cap
 
 
 # ---------------------------------------------------------------------------
@@ -1637,3 +1639,76 @@ def test_g22_1_c2_dry_brass_prompt_and_demucs_offline_fast_fail(
     assert out_cached_1 and out_cached_2
     assert len(init_calls) == 1, f"Expected Separator reuse (1 init), got {len(init_calls)}"
     assert len(sep_calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# Gate G22.2-C2: Anti-Synth Acoustic Caption Across All Genres
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("role", ["brass", "strings", "woodwinds"])
+@pytest.mark.parametrize("genre", ["neo_soul", "g_funk", "jazz", "rnb", "pop", ""])
+def test_g22_2_c2_anti_synth_acoustic_caption_non_orchestral_genres(
+    role: str,
+    genre: str,
+) -> None:
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g22_2_c2")
+
+    cap = mod.build_stem_caption(
+        role=role,
+        prompt="expressive studio phrase",
+        genre=genre,
+        bpm=94.0,
+        key="E",
+        mode="minor",
+    )
+    low = cap.lower()
+
+    bpm_idx = low.index("94.0 bpm")
+    key_idx = low.index("key of e minor")
+    anchor_slice = low[bpm_idx:key_idx]
+    assert "acoustic instruments only, no synthesizer, no piano" in anchor_slice
+    assert "slow majestic orchestral tempo" not in low
+    assert "sustained half-note brass phrasing" not in low
+
+
+def test_g22_2_c2_orchestral_tempo_preserved_and_non_acoustic_roles_untouched() -> None:
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g22_2_c2_extra")
+
+    # Orchestral brass preserves majestic orchestral tempo phrasing AND anti-synth/anti-piano
+    orch_brass = mod.build_stem_caption(
+        role="brass",
+        prompt="soaring heroic theme",
+        genre="cinematic",
+        bpm=88.0,
+        key="D",
+        mode="minor",
+    ).lower()
+    assert "slow majestic orchestral tempo, sustained half-note brass phrasing" in orch_brass
+    assert "acoustic instruments only, no synthesizer, no piano" in orch_brass
+
+    # Orchestral strings & woodwinds also receive anti-synth/anti-piano without brass-specific phrasing
+    for role in ("strings", "woodwinds"):
+        orch_cap = mod.build_stem_caption(
+            role=role,
+            prompt="lush lyrical motif",
+            genre="classical",
+            bpm=84.0,
+            key="C",
+            mode="major",
+        ).lower()
+        assert "acoustic instruments only, no synthesizer, no piano" in orch_cap
+        assert "sustained half-note brass phrasing" not in orch_cap
+
+    # Electronic / keyboard / rhythm roles must NOT be constrained by anti-synth / anti-piano anchor
+    for non_acoustic_role in ("synth_lead", "pad", "keys", "drums", "bass", "lead", "solo"):
+        cap = mod.build_stem_caption(
+            role=non_acoustic_role,
+            prompt="groove line",
+            genre="neo_soul",
+            bpm=92.0,
+            key="F",
+            mode="minor",
+        ).lower()
+        assert "acoustic instruments only, no synthesizer, no piano" not in cap
+

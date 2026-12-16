@@ -608,6 +608,14 @@ private:
         // Audio-thread-only filter, gain smoother & FX tail state
         juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> smoothedGainTrim;
         double smoothedGainTrimSampleRate = 0.0;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedMixGate;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedGainL;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedGainR;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedSendA;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedSendB;
+        juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedPhaseSign;
+        double trackSmoothersSampleRate = 0.0;
+        bool trackSmoothersInitialized = false;
         bool hadClipSignalPrevBlock = false;
         ButterworthHpf2 hpf;
         StereoTptSvf2 continuousHpf;

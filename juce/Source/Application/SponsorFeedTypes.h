@@ -133,6 +133,7 @@ inline constexpr int kMaxRotationSecondsCap = 300;
 inline constexpr int kMinViewabilityMsFloor = 1000;
 inline constexpr int kMaxViewabilityMsCap = 10000;
 inline constexpr int kDefaultMaxImpressionsPerDay = 6;
+inline constexpr int kDefaultHouseMaxImpressionsPerDay = 24;
 
 inline int clampRotationSeconds(int rawSec) noexcept
 {
@@ -427,9 +428,12 @@ inline std::vector<SponsorSlot> parseSponsorFeedJson(const juce::String& jsonTex
             : kMinRotationSecondsFloor;
         slot.rotationSeconds = clampRotationSeconds(rawRotation);
 
+        const int defaultMaxImp = (slot.network == "house")
+            ? kDefaultHouseMaxImpressionsPerDay
+            : kDefaultMaxImpressionsPerDay;
         const int rawMaxImp = obj->hasProperty("max_impressions_per_day")
             ? (int)obj->getProperty("max_impressions_per_day")
-            : kDefaultMaxImpressionsPerDay;
+            : defaultMaxImp;
         slot.maxImpressionsPerDay = juce::jlimit(1, 50, rawMaxImp);
 
         int rawWeight = 100;
@@ -447,11 +451,11 @@ inline std::vector<SponsorSlot> parseSponsorFeedJson(const juce::String& jsonTex
 }
 
 //==============================================================================
-// Curated Offline-Safe Music-Creator Fallback Slots
+// Curated Offline-Safe Music-Creator Fallback Slots (7 distinct 30s cards = 3.5 min coverage)
 inline std::vector<SponsorSlot> buildDefaultHouseSponsorSlots()
 {
     std::vector<SponsorSlot> slots;
-    slots.reserve(4);
+    slots.reserve(7);
 
     {
         SponsorSlot s;
@@ -466,7 +470,7 @@ inline std::vector<SponsorSlot> buildDefaultHouseSponsorSlots()
         s.disclosureLabel = "Sponsored";
         s.minViewMs = kMinViewabilityMsFloor;
         s.rotationSeconds = kMinRotationSecondsFloor;
-        s.maxImpressionsPerDay = kDefaultMaxImpressionsPerDay;
+        s.maxImpressionsPerDay = kDefaultHouseMaxImpressionsPerDay;
         s.weight = 100;
         slots.push_back(std::move(s));
     }
@@ -484,7 +488,7 @@ inline std::vector<SponsorSlot> buildDefaultHouseSponsorSlots()
         s.disclosureLabel = "Sponsored";
         s.minViewMs = kMinViewabilityMsFloor;
         s.rotationSeconds = kMinRotationSecondsFloor;
-        s.maxImpressionsPerDay = kDefaultMaxImpressionsPerDay;
+        s.maxImpressionsPerDay = kDefaultHouseMaxImpressionsPerDay;
         s.weight = 100;
         slots.push_back(std::move(s));
     }
@@ -502,7 +506,61 @@ inline std::vector<SponsorSlot> buildDefaultHouseSponsorSlots()
         s.disclosureLabel = "Sponsored";
         s.minViewMs = kMinViewabilityMsFloor;
         s.rotationSeconds = kMinRotationSecondsFloor;
-        s.maxImpressionsPerDay = kDefaultMaxImpressionsPerDay;
+        s.maxImpressionsPerDay = kDefaultHouseMaxImpressionsPerDay;
+        s.weight = 100;
+        slots.push_back(std::move(s));
+    }
+
+    {
+        SponsorSlot s;
+        s.id = "house_native_instruments";
+        s.network = "house";
+        s.creativeType = "native_card";
+        s.sponsorName = "Native Instruments";
+        s.headline = "Komplete Instruments, Expansions & Kontrol Keyboards";
+        s.body = "Expand your palette with flagship sampled acoustic ensembles, analog synths, and studio effects.";
+        s.ctaLabel = "Explore Komplete ->";
+        s.clickUrl = "https://www.native-instruments.com/?utm_source=apollo_desktop&utm_medium=sponsor_card&utm_campaign=house_native_instruments";
+        s.disclosureLabel = "Sponsored";
+        s.minViewMs = kMinViewabilityMsFloor;
+        s.rotationSeconds = kMinRotationSecondsFloor;
+        s.maxImpressionsPerDay = kDefaultHouseMaxImpressionsPerDay;
+        s.weight = 100;
+        slots.push_back(std::move(s));
+    }
+
+    {
+        SponsorSlot s;
+        s.id = "house_distrokid";
+        s.network = "house";
+        s.creativeType = "native_card";
+        s.sponsorName = "DistroKid";
+        s.headline = "Release Your Apollo Tracks to Spotify & Apple Music";
+        s.body = "Upload finished masters to major streaming platforms quickly while keeping 100% of your royalties.";
+        s.ctaLabel = "Distribute Music ->";
+        s.clickUrl = "https://distrokid.com/?utm_source=apollo_desktop&utm_medium=sponsor_card&utm_campaign=house_distrokid";
+        s.disclosureLabel = "Sponsored";
+        s.minViewMs = kMinViewabilityMsFloor;
+        s.rotationSeconds = kMinRotationSecondsFloor;
+        s.maxImpressionsPerDay = kDefaultHouseMaxImpressionsPerDay;
+        s.weight = 100;
+        slots.push_back(std::move(s));
+    }
+
+    {
+        SponsorSlot s;
+        s.id = "house_landr";
+        s.network = "house";
+        s.creativeType = "native_card";
+        s.sponsorName = "LANDR";
+        s.headline = "Instant Mastering, Samples & Studio Collaboration";
+        s.body = "Polish your stereo mixes for streaming loudness and reference your bounced Apollo stems in seconds.";
+        s.ctaLabel = "Explore LANDR ->";
+        s.clickUrl = "https://www.landr.com/?utm_source=apollo_desktop&utm_medium=sponsor_card&utm_campaign=house_landr";
+        s.disclosureLabel = "Sponsored";
+        s.minViewMs = kMinViewabilityMsFloor;
+        s.rotationSeconds = kMinRotationSecondsFloor;
+        s.maxImpressionsPerDay = kDefaultHouseMaxImpressionsPerDay;
         s.weight = 100;
         slots.push_back(std::move(s));
     }
@@ -520,7 +578,7 @@ inline std::vector<SponsorSlot> buildDefaultHouseSponsorSlots()
         s.disclosureLabel = "Apollo Studio";
         s.minViewMs = kMinViewabilityMsFloor;
         s.rotationSeconds = kMinRotationSecondsFloor;
-        s.maxImpressionsPerDay = kDefaultMaxImpressionsPerDay;
+        s.maxImpressionsPerDay = kDefaultHouseMaxImpressionsPerDay;
         s.weight = 100;
         slots.push_back(std::move(s));
     }

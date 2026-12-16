@@ -16,6 +16,7 @@
 #include "../Theme/ColourScheme.h"
 #include "../Theme/ThemeManager.h"
 #include <cmath>
+#include <limits>
 #include <map>
 
 namespace UI
@@ -1966,12 +1967,19 @@ ArrangementView::ArrangementView(mmg::AudioEngine& engine)
     };
     lanesViewport.setViewedComponent(&lanesContent, false);
     lanesViewport.setScrollBarsShown(true, true);
+    lanesViewport.onVisibleAreaChanged = [this](const juce::Rectangle<int>& newVisibleArea) {
+        if (isSyncingScroll)
+            return;
+        isSyncingScroll = true;
+        trackList.getViewport().setViewPosition(0, newVisibleArea.getY());
+        syncScrollFromViewport();
+        isSyncingScroll = false;
+    };
     addAndMakeVisible(lanesViewport);
     
-    // Synchronize scrollbars
+    // Synchronize scrollbars (single authoritative vertical scrollbar on right lanesViewport)
     lanesViewport.getVerticalScrollBar().addListener(this);
     lanesViewport.getHorizontalScrollBar().addListener(this);
-    trackList.getViewport().getVerticalScrollBar().addListener(this);
     
     // Listen to AudioEngine for playhead & live meter updates
     audioEngine.addListener(this);
@@ -1988,9 +1996,9 @@ ArrangementView::~ArrangementView()
     stopTimer();
     audioEngine.removeListener(this);
 
+    lanesViewport.onVisibleAreaChanged = nullptr;
     lanesViewport.getVerticalScrollBar().removeListener(this);
     lanesViewport.getHorizontalScrollBar().removeListener(this);
-    trackList.getViewport().getVerticalScrollBar().removeListener(this);
     
     if (projectState)
         projectState->removeStateListener(this);
@@ -2072,15 +2080,19 @@ void ArrangementView::setupToolbar()
     mixModeButton.setColour(juce::TextButton::textColourOnId, juce::Colours::black);
     mixModeButton.setTooltip("Toggle between Mastered WAV render and Live Multi-Track Mix (Vol/Pan/M/S active in Live Mix)");
     mixModeButton.onClick = [this]() {
-        if (audioEngine.hasAudioFileLoaded() && audioEngine.hasMidiLoaded())
+        if (!audioEngine.hasAudioFileLoaded() || !audioEngine.hasMidiLoaded())
+            return;
+
+        const bool nextLive = audioEngine.isUsingAudioFilePlayback();
+        if (onPlaybackModeToggled)
         {
-            const bool nextLive = !audioEngine.isPreferLiveTracksMix();
-            audioEngine.setPreferLiveTracksMix(nextLive);
-            setMasterWavPlaybackMode(!nextLive);
-            updateMixModeButtonState();
-            if (onPlaybackModeToggled)
-                onPlaybackModeToggled(nextLive);
+            onPlaybackModeToggled(nextLive);
+            return;
         }
+
+        audioEngine.setPreferLiveTracksMix(nextLive);
+        setMasterWavPlaybackMode(!nextLive);
+        updateMixModeButtonState();
     };
     addAndMakeVisible(mixModeButton);
 
@@ -2349,11 +2361,29 @@ void ArrangementView::mouseWheelMove(const juce::MouseEvent& event, const juce::
     {
         float zoomFactor = wheel.deltaY > 0 ? 1.15f : 0.87f;
         setHorizontalZoom(hZoom * zoomFactor);
+        return;
     }
-    else
+
+    const auto posInView = event.getEventRelativeTo(this).getPosition();
+    const bool overTrackList = (event.originalComponent == &trackList)
+        || trackList.isParentOf(event.originalComponent)
+        || trackList.getBounds().contains(posInView);
+
+    if (overTrackList && !event.mods.isShiftDown() && std::abs(wheel.deltaY) >= std::abs(wheel.deltaX))
     {
-        lanesViewport.mouseWheelMove(event, wheel);
+        const int maxScrollY = juce::jmax(0, lanesContent.getHeight() - lanesViewport.getMaximumVisibleHeight());
+        if (maxScrollY > 0 && wheel.deltaY != 0.0f)
+        {
+            const float scaled = wheel.deltaY * 224.0f;
+            const int deltaPx = juce::roundToInt(scaled < 0.0f ? juce::jmin(scaled, -1.0f)
+                                                               : juce::jmax(scaled,  1.0f));
+            const int newY = juce::jlimit(0, maxScrollY, lanesViewport.getViewPositionY() - deltaPx);
+            lanesViewport.setViewPosition(lanesViewport.getViewPositionX(), newY);
+        }
+        return;
     }
+
+    lanesViewport.useMouseWheelMoveIfNeeded(event.getEventRelativeTo(&lanesViewport), wheel);
 }
 
 double ArrangementView::snapTimeSeconds(double rawSeconds) const
@@ -2563,15 +2593,80 @@ void ArrangementView::setMasterWavPlaybackMode(bool isMasterWav)
 {
     const bool hasAudio = audioEngine.hasAudioFileLoaded();
     const bool hasMidi = audioEngine.hasMidiLoaded();
+    const bool canToggle = hasAudio && hasMidi;
+    const juce::String label = isMasterWav ? "Master WAV" : "Live Mix";
+    const juce::String tooltip = isMasterWav
+        ? "Master WAV reference active - MIDI track faders & Aux sends are bypassed. Click to switch to Live Mix or move any MIDI fader/send."
+        : "Live Mix active - real-time per-track faders, stereo meters, Aux Sends & Master. Click to A/B Master WAV reference.";
+
+    const bool changed = (masterWavPlaybackMode != isMasterWav)
+        || (mixModeButton.isEnabled() != canToggle)
+        || (mixModeButton.getToggleState() != !isMasterWav)
+        || (mixModeButton.getButtonText() != label)
+        || (mixModeButton.getTooltip() != tooltip);
+
     masterWavPlaybackMode = isMasterWav;
     trackList.setMasterWavPlaybackMode(isMasterWav);
-    mixModeButton.setEnabled(hasAudio && hasMidi);
+    mixModeButton.setEnabled(canToggle);
     mixModeButton.setToggleState(!isMasterWav, juce::dontSendNotification);
-    mixModeButton.setButtonText(isMasterWav ? "Master WAV" : "Live Mix");
-    mixModeButton.setTooltip(isMasterWav
-        ? "Master WAV reference active - MIDI track faders & Aux sends are bypassed. Click to switch to Live Mix or move any MIDI fader/send."
-        : "Live Mix active - real-time per-track faders, stereo meters, Aux Sends & Master. Click to A/B Master WAV reference.");
-    repaint();
+    mixModeButton.setButtonText(label);
+    mixModeButton.setTooltip(tooltip);
+    if (changed)
+        repaint();
+}
+
+bool ArrangementView::isLeftTrackListVerticalScrollBarShown() const noexcept
+{
+    auto& leftVp = const_cast<TrackListComponent&>(trackList).getViewport();
+    return leftVp.isVerticalScrollBarShown() || leftVp.getVerticalScrollBar().isVisible();
+}
+
+bool ArrangementView::isRightLanesVerticalScrollBarVisibleForTest() const noexcept
+{
+    return const_cast<SyncedViewport&>(lanesViewport).getVerticalScrollBar().isVisible();
+}
+
+int ArrangementView::getHeaderToLaneYDeltaForTrackForTest(int projectTrackIndex) const
+{
+    const auto* header = trackList.getTrackHeader(projectTrackIndex);
+    const TrackLaneContent* lane = (projectTrackIndex >= 0 && projectTrackIndex < trackLanes.size())
+        ? trackLanes[projectTrackIndex]
+        : nullptr;
+    if (header == nullptr || lane == nullptr)
+        return std::numeric_limits<int>::min();
+
+    const int headerY = getLocalPoint(header, juce::Point<int>(0, 0)).getY();
+    const int laneY = getLocalPoint(lane, juce::Point<int>(0, 0)).getY();
+    return headerY - laneY;
+}
+
+int ArrangementView::getTrackListScrollYForTest() const noexcept
+{
+    return trackList.getViewport().getViewPositionY();
+}
+
+int ArrangementView::getLanesScrollYForTest() const noexcept
+{
+    return lanesViewport.getViewPositionY();
+}
+
+void ArrangementView::setLanesScrollYForTest(int y)
+{
+    const int maxScrollY = juce::jmax(0, lanesContent.getHeight() - lanesViewport.getMaximumVisibleHeight());
+    const int targetY = juce::jlimit(0, maxScrollY, y);
+    lanesViewport.setViewPosition(lanesViewport.getViewPositionX(), targetY);
+    isSyncingScroll = true;
+    trackList.getViewport().setViewPosition(0, lanesViewport.getViewPositionY());
+    isSyncingScroll = false;
+}
+
+void ArrangementView::scrollLanesVerticallyToBottomForTest()
+{
+    const int maxScrollY = juce::jmax(0, lanesContent.getHeight() - lanesViewport.getMaximumVisibleHeight());
+    lanesViewport.setViewPosition(lanesViewport.getViewPositionX(), maxScrollY);
+    isSyncingScroll = true;
+    trackList.getViewport().setViewPosition(0, lanesViewport.getViewPositionY());
+    isSyncingScroll = false;
 }
 
 void ArrangementView::setHighlightedSections(const juce::StringArray& sectionNames,
@@ -3066,39 +3161,54 @@ void ArrangementView::updateMixModeButtonState()
     const bool hasAudio = audioEngine.hasAudioFileLoaded();
     const bool hasMidi = audioEngine.hasMidiLoaded();
 
+    bool nextIsMasterWav = false;
+    bool nextCanToggle = false;
+    juce::String nextTooltip;
+
     if (hasAudio && hasMidi)
     {
-        const bool live = audioEngine.isPreferLiveTracksMix();
-        mixModeButton.setEnabled(true);
-        mixModeButton.setToggleState(live, juce::dontSendNotification);
-        mixModeButton.setButtonText(live ? "Live Mix" : "Master WAV");
-        if (masterWavPlaybackMode != !live)
-        {
-            masterWavPlaybackMode = !live;
-            trackList.setMasterWavPlaybackMode(masterWavPlaybackMode);
-        }
+        nextIsMasterWav = audioEngine.isUsingAudioFilePlayback();
+        nextCanToggle = true;
+        nextTooltip = nextIsMasterWav
+            ? "Master WAV reference active - MIDI track faders & Aux sends are bypassed. Click to switch to Live Mix or move any MIDI fader/send."
+            : "Live Mix active - real-time per-track faders, stereo meters, Aux Sends & Master. Click to A/B Master WAV reference.";
     }
     else if (hasAudio)
     {
-        mixModeButton.setEnabled(false);
-        mixModeButton.setToggleState(false, juce::dontSendNotification);
-        mixModeButton.setButtonText("Master WAV");
-        if (!masterWavPlaybackMode)
-        {
-            masterWavPlaybackMode = true;
-            trackList.setMasterWavPlaybackMode(true);
-        }
+        nextIsMasterWav = true;
+        nextCanToggle = false;
+        nextTooltip = "Master WAV reference active - MIDI track faders & Aux sends are bypassed (no MIDI loaded to switch to Live Mix).";
     }
     else if (hasMidi)
     {
-        mixModeButton.setEnabled(false);
-        mixModeButton.setToggleState(true, juce::dontSendNotification);
-        mixModeButton.setButtonText("Live Mix");
-        if (masterWavPlaybackMode)
-        {
-            masterWavPlaybackMode = false;
-            trackList.setMasterWavPlaybackMode(false);
-        }
+        nextIsMasterWav = false;
+        nextCanToggle = false;
+        nextTooltip = "Live Mix active - real-time per-track faders, stereo meters, Aux Sends & Master.";
+    }
+    else
+    {
+        nextIsMasterWav = false;
+        nextCanToggle = false;
+        nextTooltip = "Live Mix active - real-time per-track faders, stereo meters, Aux Sends & Master.";
+    }
+
+    const juce::String nextLabel = nextIsMasterWav ? "Master WAV" : "Live Mix";
+    const bool nextToggle = !nextIsMasterWav;
+
+    if (mixModeButton.isEnabled() != nextCanToggle)
+        mixModeButton.setEnabled(nextCanToggle);
+    if (mixModeButton.getToggleState() != nextToggle)
+        mixModeButton.setToggleState(nextToggle, juce::dontSendNotification);
+    if (mixModeButton.getButtonText() != nextLabel)
+        mixModeButton.setButtonText(nextLabel);
+    if (mixModeButton.getTooltip() != nextTooltip)
+        mixModeButton.setTooltip(nextTooltip);
+
+    if (masterWavPlaybackMode != nextIsMasterWav)
+    {
+        masterWavPlaybackMode = nextIsMasterWav;
+        trackList.setMasterWavPlaybackMode(masterWavPlaybackMode);
+        repaint();
     }
 }
 
@@ -3245,8 +3355,8 @@ void ArrangementView::updateTrackMeters()
         }
     }
 
-    // 2. MIDI track meters (active during playback)
-    if (!playing || projectState == nullptr || currentBPM <= 0)
+    // 2. MIDI track meters (active during Live Mix playback only; zeroed in Master WAV mode for Mixer parity)
+    if (!playing || masterWavPlaybackMode || audioEngine.isUsingAudioFilePlayback() || projectState == nullptr || currentBPM <= 0)
     {
         for (int i = 0; i < count; ++i)
             if (auto* h = trackList.getTrackHeader(i))
@@ -4235,7 +4345,7 @@ void ArrangementView::valueTreeChildRemoved(juce::ValueTree&, juce::ValueTree& c
 }
 
 //==============================================================================
-void ArrangementView::scrollBarMoved(juce::ScrollBar* scrollBar, double newRangeStart)
+void ArrangementView::scrollBarMoved(juce::ScrollBar* scrollBar, double /*newRangeStart*/)
 {
     if (isSyncingScroll)
         return;
@@ -4243,13 +4353,7 @@ void ArrangementView::scrollBarMoved(juce::ScrollBar* scrollBar, double newRange
     isSyncingScroll = true;
     if (scrollBar == &lanesViewport.getVerticalScrollBar())
     {
-        trackList.getViewport().setViewPosition(
-            trackList.getViewport().getViewPositionX(), (int)newRangeStart);
-    }
-    else if (scrollBar == &trackList.getViewport().getVerticalScrollBar())
-    {
-        lanesViewport.setViewPosition(
-            lanesViewport.getViewPositionX(), (int)newRangeStart);
+        trackList.getViewport().setViewPosition(0, lanesViewport.getViewPositionY());
     }
     else if (scrollBar == &lanesViewport.getHorizontalScrollBar())
     {
@@ -4398,6 +4502,7 @@ void ArrangementView::updateLanesLayout()
                 trackLanes[i]->setVisible(false);
             }
         }
+        trackList.setBottomScrollPadding(0);
         lanesContent.setSize(contentWidth, focusedHeight);
     }
     else
@@ -4416,7 +4521,39 @@ void ArrangementView::updateLanesLayout()
                 lane->setBounds(0, entry.y, contentWidth, entry.height);
             }
         }
-        lanesContent.setSize(contentWidth, juce::jmax(layout.totalHeight, viewportHeight));
+
+        {
+            juce::ScopedValueSetter<bool> scrollGuard(isSyncingScroll, true);
+
+            // Size lanesContent once to resolve horizontal scrollbar visibility before measuring visible height.
+            const int initialRightVisibleH = lanesViewport.getMaximumVisibleHeight();
+            lanesContent.setSize(contentWidth, juce::jmax(layout.totalHeight, initialRightVisibleH));
+
+            // Symmetric bottom scroll padding ensures leftMaxScrollY == rightMaxScrollY identically
+            // across all track counts, window heights, H-scrollbar states, and expanded/collapsed lanes.
+            for (int pass = 0; pass < 2; ++pass)
+            {
+                const int leftVisibleH = trackList.getViewport().getMaximumVisibleHeight();
+                const int rightVisibleH = lanesViewport.getMaximumVisibleHeight();
+                int padLeft = 0;
+                int padRight = 0;
+                if (leftVisibleH > 0 && rightVisibleH > 0)
+                {
+                    padLeft = juce::jmax(0, leftVisibleH - rightVisibleH);
+                    padRight = juce::jmax(0, rightVisibleH - leftVisibleH);
+                }
+
+                trackList.setBottomScrollPadding(padLeft);
+                lanesContent.setSize(contentWidth, juce::jmax(layout.totalHeight + padRight, rightVisibleH));
+
+                if (lanesViewport.getMaximumVisibleHeight() == rightVisibleH)
+                    break;
+            }
+
+            // Lock left header viewport Y to right lanes viewport Y and refresh horizontal visible range.
+            trackList.getViewport().setViewPosition(0, lanesViewport.getViewPositionY());
+            syncScrollFromViewport();
+        }
         lanesContent.repaint();
     }
 }
@@ -4655,12 +4792,15 @@ void ArrangementView::paintOverChildren(juce::Graphics& g)
     gridArea.removeFromLeft(trackListWidth);
     const int rulerTop = toolbarHeight;
     const int rulerBottom = toolbarHeight + rulerHeight;
-    const int lanesBottom = gridArea.getBottom();
+    const int visibleLanesBottom = (lanesViewport.getMaximumVisibleHeight() > 0)
+        ? (lanesViewport.getY() + lanesViewport.getMaximumVisibleHeight())
+        : gridArea.getBottom();
+    const int lanesBottom = juce::jmin(gridArea.getBottom(), visibleLanesBottom);
 
     // Shaded Loop / Regenerate bar-range overlay across lanes
     {
         juce::Graphics::ScopedSaveState clipState(g);
-        g.reduceClipRegion(gridArea.withTop(rulerBottom));
+        g.reduceClipRegion(gridArea.withTop(rulerBottom).withBottom(juce::jmax(rulerBottom, lanesBottom)));
         if (loopRangeEnabled || hasCustomLoopRange)
         {
             const int sBar = juce::jmin(selectionStartBar, selectionEndBar);
@@ -4917,7 +5057,7 @@ void ArrangementView::paintOverChildren(juce::Graphics& g)
     if (fileDragActive)
     {
         juce::Graphics::ScopedSaveState clipState(g);
-        g.reduceClipRegion(gridArea.withTop(rulerBottom));
+        g.reduceClipRegion(gridArea.withTop(rulerBottom).withBottom(juce::jmax(rulerBottom, lanesBottom)));
         const juce::Colour dropCol(0xFF2196F3);
 
         if (fileDragTargetTrackIndex >= 0 && fileDragTargetTrackIndex < trackLanes.size())

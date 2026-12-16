@@ -19,8 +19,8 @@
 
 namespace
 {
-constexpr int kCompactCardWidth = 340;
-constexpr int kCompactCardHeight = 280;
+constexpr int kCompactCardWidth = 360;
+constexpr int kCompactCardHeight = 304;
 
 constexpr int kDefaultExpandedWidth = 500;
 constexpr int kDefaultExpandedHeight = 460;
@@ -33,6 +33,17 @@ constexpr int kResizeGripSize = 18;
 constexpr int kHoverExitCloseDelayMs = 250;
 constexpr int kFeedFetchTimeoutMs = 1800;
 constexpr size_t kMaxRemoteFeedBytes = 256 * 1024;
+constexpr int kStudioTipRotationMs = 15000;
+
+constexpr int kNumStudioTips = 6;
+const char* const kApolloStudioTips[kNumStudioTips] = {
+    "Studio Tip: Switch between Master WAV and Live Mix anytime in Arrange or Mixer to A/B edits.",
+    "Studio Tip: Use + Stem in Prompt Only mode for pure acoustic horns, strings, or guitar timbre.",
+    "Studio Tip: Select any bar range in Arrange to regenerate targeted sections without losing the rest.",
+    "Studio Tip: Click any MIDI track instrument menu to audition Studio SF2, SFZ, Analog, or VST3 sounds.",
+    "Studio Tip: Open the Audio Stem Inspector to chop loops straight onto the 16 MPC pads.",
+    "Studio Tip: Every mixer edit, track mute, and neural stem addition supports instant Ctrl+Z undo."
+};
 
 #if JUCE_WEB_BROWSER
 juce::String buildSandboxedSponsorDataUrl(const juce::String& htmlSnippet)
@@ -176,9 +187,19 @@ ProgressOverlay::ProgressOverlay(AppState& state)
     };
     addAndMakeVisible(cancelButton);
 
+    // Sponsor next '>' button (rotates immediately to next eligible card without hiding panel)
+    nextSponsorButton.setButtonText(">");
+    nextSponsorButton.setTooltip("Next sponsor card");
+    nextSponsorButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+    nextSponsorButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+    nextSponsorButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+    nextSponsorButton.onClick = [this] { rotateToNextEligibleSponsor(); };
+    nextSponsorButton.addMouseListener(this, false);
+    addChildComponent(nextSponsorButton);
+
     // Sponsor dismiss 'X' button (never cancels generation)
     dismissSponsorButton.setButtonText("X");
-    dismissSponsorButton.setTooltip("Hide sponsor for this generation");
+    dismissSponsorButton.setTooltip("Hide ads for this generation");
     dismissSponsorButton.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
     dismissSponsorButton.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
     dismissSponsorButton.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
@@ -205,6 +226,7 @@ ProgressOverlay::~ProgressOverlay()
         fetchToken->fetch_add(1, std::memory_order_relaxed);
 
     stopTimer();
+    nextSponsorButton.removeMouseListener(this);
     dismissSponsorButton.removeMouseListener(this);
     sponsorCtaButton.removeMouseListener(this);
     destroyOptionalSponsorWebView();
@@ -345,9 +367,35 @@ void ProgressOverlay::paint(juce::Graphics& g)
                                                       juce::PathStrokeType::rounded));
     }
 
-    // Bottom Sponsored slot
+    // Bottom Sponsored slot (or subtle rotating non-ad Apollo Studio Tip in compact mode)
     if (!isSponsorPanelVisible())
+    {
+        if (overlayState == OverlayState::Generating)
+        {
+            const int tipTop = detailLabel.getBottom() + 8;
+            const int tipBottom = cancelButton.getY() - 8;
+            if (tipBottom - tipTop >= 26)
+            {
+                const auto tipBox = juce::Rectangle<int>(cardBoundsInt.getX() + 18,
+                                                         tipTop,
+                                                         cardBoundsInt.getWidth() - 36,
+                                                         tipBottom - tipTop);
+                g.setColour(AppColours::surfaceAlt.withAlpha(alpha * 0.85f));
+                g.fillRoundedRectangle(tipBox.toFloat(), 6.0f);
+                g.setColour(AppColours::borderSubtle.withAlpha(alpha));
+                g.drawRoundedRectangle(tipBox.toFloat(), 6.0f, 1.0f);
+
+                g.setFont(juce::Font(juce::FontOptions(11.0f)));
+                g.setColour(AppColours::textSecondary.withAlpha(alpha));
+                g.drawFittedText(getCurrentStudioTipText(),
+                                 tipBox.reduced(10, 4),
+                                 juce::Justification::centred,
+                                 2,
+                                 0.92f);
+            }
+        }
         return;
+    }
 
     const auto sponsorBoundsInt = computeSponsorPanelBounds(cardBoundsInt);
     if (sponsorBoundsInt.isEmpty())
@@ -372,10 +420,10 @@ void ProgressOverlay::paint(juce::Graphics& g)
     g.setColour(panelOutline);
     g.drawRoundedRectangle(sponsorBounds, 10.0f, 1.0f);
 
-    // Header row inside sponsor panel: FTC disclosure badge + partner name pill
+    // Header row inside sponsor panel: FTC disclosure badge + partner name pill + rotation counter
     auto inner = sponsorBoundsInt.reduced(12, 10);
     auto headerRow = inner.removeFromTop(24);
-    headerRow.removeFromRight(28); // space for 'X' dismiss button
+    headerRow.removeFromRight(58); // space for '>' next and 'X' dismiss buttons
 
     const auto disclosureText = ApolloMonetization::ensureCompliantDisclosureLabel(slot.disclosureLabel);
     const auto badgeFont = juce::Font(juce::FontOptions(10.5f, juce::Font::bold));
@@ -390,6 +438,27 @@ void ProgressOverlay::paint(juce::Graphics& g)
     g.setFont(badgeFont);
     g.setColour(AppColours::textPrimary.withAlpha(alpha));
     g.drawText(disclosureText, badgeRect, juce::Justification::centred, true);
+
+    const int rotationIntervalMs = ApolloMonetization::clampRotationSeconds(slot.rotationSeconds) * 1000;
+    const int totalSlots = juce::jmax(1, static_cast<int>(sponsorSlots.size()));
+    const int slotNumber = juce::jlimit(1, totalSlots, activeSponsorIndex + 1);
+    const int remainingMs = juce::jmax(0, rotationIntervalMs - activeSponsorRotationMs);
+    const int remainingSecs = juce::jmax(0, (remainingMs + 999) / 1000);
+    const juce::String counterText = (overlayState == OverlayState::HoverHeldComplete)
+        ? (juce::String(slotNumber) + "/" + juce::String(totalSlots) + " - Ready")
+        : (isUserInteractingWithSponsor()
+            ? (juce::String(slotNumber) + "/" + juce::String(totalSlots) + " - Paused")
+            : (juce::String(slotNumber) + "/" + juce::String(totalSlots) + " - " + juce::String(remainingSecs) + "s"));
+
+    const auto counterFont = juce::Font(juce::FontOptions(10.5f));
+    const int counterTextW = juce::roundToInt(std::ceil(juce::GlyphArrangement::getStringWidth(counterFont, counterText)));
+    if (headerRow.getWidth() >= counterTextW + 12)
+    {
+        const auto counterRect = headerRow.removeFromRight(counterTextW + 8);
+        g.setFont(counterFont);
+        g.setColour(AppColours::textSecondary.withAlpha(alpha));
+        g.drawText(counterText, counterRect, juce::Justification::centredRight, true);
+    }
 
     if (slot.sponsorName.isNotEmpty() && headerRow.getWidth() > 48)
     {
@@ -448,6 +517,27 @@ void ProgressOverlay::paint(juce::Graphics& g)
         }
     }
 
+    // Subtle 2px rotation progress bar along bottom edge of sponsor card
+    const float rotFraction = (rotationIntervalMs > 0)
+        ? juce::jlimit(0.0f, 1.0f, static_cast<float>(activeSponsorRotationMs) / static_cast<float>(rotationIntervalMs))
+        : 0.0f;
+    const auto barTrack = juce::Rectangle<float>(sponsorBounds.getX() + 10.0f,
+                                                 sponsorBounds.getBottom() - 3.0f,
+                                                 juce::jmax(0.0f, sponsorBounds.getWidth() - 20.0f),
+                                                 2.0f);
+    if (barTrack.getWidth() > 4.0f)
+    {
+        g.setColour(AppColours::surfaceAlt.withAlpha(alpha * 0.85f));
+        g.fillRoundedRectangle(barTrack, 1.0f);
+        const float fillW = barTrack.getWidth() * rotFraction;
+        if (fillW > 0.5f)
+        {
+            const auto barAccent = isUserInteractingWithSponsor() ? AppColours::mpcAccent : AppColours::primary;
+            g.setColour(barAccent.withAlpha(alpha * 0.85f));
+            g.fillRoundedRectangle(barTrack.withWidth(fillW), 1.0f);
+        }
+    }
+
     // Bottom-right resize grip indicator (3 subtle diagonal lines)
     const auto grip = computeResizeGripBounds(cardBoundsInt);
     if (!grip.isEmpty())
@@ -472,32 +562,33 @@ void ProgressOverlay::resized()
 
     if (!showSponsor)
     {
-        // Compact 340x280 centered modal layout
+        // Compact centered modal layout with room for subtle rotating Apollo Studio Tip
         auto content = cardBounds.reduced(20, 14);
         titleLabel.setFont(juce::Font(juce::FontOptions(22.0f, juce::Font::bold)));
         titleLabel.setJustificationType(juce::Justification::centred);
         titleLabel.setBounds(content.removeFromTop(28));
 
-        const int ringSize = 96;
+        const int ringSize = 90;
         const auto ringRect = juce::Rectangle<int>(ringSize, ringSize)
-                                  .withCentre({ cardBounds.getCentreX(), content.getY() + 56 });
+                                  .withCentre({ cardBounds.getCentreX(), content.getY() + 50 });
         progressRingBounds = ringRect.toFloat();
 
-        percentLabel.setFont(juce::Font(juce::FontOptions(26.0f, juce::Font::bold)));
-        percentLabel.setBounds(ringRect.reduced(10, 22));
+        percentLabel.setFont(juce::Font(juce::FontOptions(24.0f, juce::Font::bold)));
+        percentLabel.setBounds(ringRect.reduced(8, 20));
 
         stepLabel.setJustificationType(juce::Justification::centred);
         stepLabel.setBounds(juce::Rectangle<int>(content.getWidth(), 22)
-                                .withCentre({ cardBounds.getCentreX(), ringRect.getBottom() + 18 }));
+                                .withCentre({ cardBounds.getCentreX(), ringRect.getBottom() + 16 }));
 
         detailLabel.setJustificationType(juce::Justification::centred);
         detailLabel.setBounds(juce::Rectangle<int>(content.getWidth(), 18)
-                                  .withCentre({ cardBounds.getCentreX(), ringRect.getBottom() + 40 }));
+                                  .withCentre({ cardBounds.getCentreX(), ringRect.getBottom() + 36 }));
 
         const int btnW = (overlayState == OverlayState::HoverHeldComplete) ? 176 : 116;
         cancelButton.setBounds(juce::Rectangle<int>(btnW, 32)
-                                   .withCentre({ cardBounds.getCentreX(), cardBounds.getBottom() - 30 }));
+                                   .withCentre({ cardBounds.getCentreX(), cardBounds.getBottom() - 28 }));
 
+        nextSponsorButton.setVisible(false);
         dismissSponsorButton.setVisible(false);
         sponsorCtaButton.setVisible(false);
 #if JUCE_WEB_BROWSER
@@ -549,6 +640,9 @@ void ProgressOverlay::resized()
     auto sponsorHeader = sponsorInner.removeFromTop(24);
     dismissSponsorButton.setVisible(true);
     dismissSponsorButton.setBounds(sponsorHeader.removeFromRight(24).withHeight(24));
+    sponsorHeader.removeFromRight(4);
+    nextSponsorButton.setVisible(true);
+    nextSponsorButton.setBounds(sponsorHeader.removeFromRight(24).withHeight(24));
 
     bool webViewActive = false;
 #if JUCE_WEB_BROWSER
@@ -598,11 +692,12 @@ void ProgressOverlay::mouseDown(const juce::MouseEvent& event)
         return;
     }
 
-    // Click inside sponsor card body triggers click-through (excluding X button and CTA button which handle own onClick)
+    // Click inside sponsor card body triggers click-through (excluding >, X, and CTA buttons which handle own onClick)
     if (event.originalComponent == this && isSponsorPanelVisible())
     {
         const auto sponsorBounds = computeSponsorPanelBounds(cardBounds);
         if (sponsorBounds.contains(pos)
+            && !nextSponsorButton.getBounds().contains(pos)
             && !dismissSponsorButton.getBounds().contains(pos)
             && !sponsorCtaButton.getBounds().contains(pos))
         {
@@ -627,7 +722,9 @@ void ProgressOverlay::mouseMove(const juce::MouseEvent& event)
 
     if (showSponsor && gripBounds.contains(pos))
         setMouseCursor(juce::MouseCursor::BottomRightCornerResizeCursor);
-    else if (showSponsor && sponsorBounds.contains(pos) && !dismissSponsorButton.getBounds().contains(pos))
+    else if (showSponsor && sponsorBounds.contains(pos)
+             && !nextSponsorButton.getBounds().contains(pos)
+             && !dismissSponsorButton.getBounds().contains(pos))
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
     else
         setMouseCursor(juce::MouseCursor::NormalCursor);
@@ -733,6 +830,8 @@ void ProgressOverlay::show()
     activeSponsorRotationMs = 0;
     activeSponsorImpressionRecorded = false;
     activeSponsorIndex = -1;
+    studioTipElapsedMs = 0;
+    activeStudioTipIndex = static_cast<int>(sessionSequence % static_cast<uint64_t>(kNumStudioTips));
 
     if (appState.shouldShowGenerationSponsors())
     {
@@ -919,6 +1018,14 @@ void ProgressOverlay::advanceSponsorClockMsForTest(int deltaMs)
     advanceSponsorClockMs(deltaMs);
 }
 
+void ProgressOverlay::setElapsedSecondsForTest(double elapsedSeconds)
+{
+    const double nowSeconds = juce::Time::getCurrentTime().toMilliseconds() / 1000.0;
+    const double clamped = juce::jmax(0.0, elapsedSeconds);
+    startTimeSeconds = nowSeconds - clamped;
+    detailLabel.setText(formatDetailWithElapsed(clamped), juce::dontSendNotification);
+}
+
 void ProgressOverlay::setSponsorHoveredForTest(bool hovered)
 {
     updateSponsorHoverState(hovered);
@@ -929,9 +1036,32 @@ void ProgressOverlay::clickSponsorDismissForTest()
     dismissSponsorSlot();
 }
 
+void ProgressOverlay::clickNextSponsorForTest()
+{
+    if (isSponsorPanelVisible())
+        rotateToNextEligibleSponsor();
+}
+
 void ProgressOverlay::clickSponsorCtaForTest()
 {
     triggerSponsorClick();
+}
+
+int ProgressOverlay::getDefaultHouseSponsorSlotCountForTest() const noexcept
+{
+    try
+    {
+        return static_cast<int>(ApolloMonetization::buildDefaultHouseSponsorSlots().size());
+    }
+    catch (...)
+    {
+        return 0;
+    }
+}
+
+juce::String ProgressOverlay::getActiveStudioTipTextForTest() const
+{
+    return getCurrentStudioTipText();
 }
 
 bool ProgressOverlay::isSponsorPanelVisible() const noexcept
@@ -1073,17 +1203,9 @@ void ProgressOverlay::timerCallback()
     {
         const double nowSeconds = juce::Time::getCurrentTime().toMilliseconds() / 1000.0;
         const double totalElapsed = (startTimeSeconds > 0.0) ? (nowSeconds - startTimeSeconds) : 0.0;
-        const double sinceProgress = (lastProgressSeconds > 0.0) ? (nowSeconds - lastProgressSeconds) : totalElapsed;
 
-        if (overlayState == OverlayState::Generating
-            && currentStep.containsIgnoreCase("render")
-            && sinceProgress > 5.0)
-        {
-            const int mins = static_cast<int>(totalElapsed / 60.0);
-            const int secs = static_cast<int>(totalElapsed) % 60;
-            const juce::String elapsed = juce::String::formatted("%d:%02d", mins, secs);
-            detailLabel.setText(currentDetail + " (elapsed " + elapsed + ")", juce::dontSendNotification);
-        }
+        if (overlayState == OverlayState::Generating && totalElapsed >= 2.0)
+            detailLabel.setText(formatDetailWithElapsed(totalElapsed), juce::dontSendNotification);
 
         auto* topLevel = getTopLevelComponent();
         const bool hostWindowVisible = (topLevel == nullptr || topLevel->isVisible());
@@ -1135,8 +1257,11 @@ void ProgressOverlay::applyGenerationProgress(const GenerationProgress& progress
         percentLabel.setText(juce::String(pct) + "%", juce::dontSendNotification);
     }
 
+    const double totalElapsed = (startTimeSeconds > 0.0)
+        ? (lastProgressSeconds - startTimeSeconds)
+        : 0.0;
     stepLabel.setText(currentStep, juce::dontSendNotification);
-    detailLabel.setText(currentDetail, juce::dontSendNotification);
+    detailLabel.setText(formatDetailWithElapsed(totalElapsed), juce::dontSendNotification);
 
     if (isVisible())
         repaint();
@@ -1217,6 +1342,31 @@ bool ProgressOverlay::isSlotEligible(const ApolloMonetization::SponsorSlot& slot
     return true;
 }
 
+bool ProgressOverlay::fallbackToEligibleHouseSlots()
+{
+    auto houseSlots = ApolloMonetization::buildDefaultHouseSponsorSlots();
+    const int houseCount = static_cast<int>(houseSlots.size());
+    if (houseCount <= 0)
+        return false;
+
+    const int startOffset = nextGenerationSlotOffset % houseCount;
+    for (int i = 0; i < houseCount; ++i)
+    {
+        const int idx = (startOffset + i) % houseCount;
+        if (isSlotEligible(houseSlots[static_cast<size_t>(idx)]))
+        {
+            sponsorSlots = std::move(houseSlots);
+            activeSponsorIndex = idx;
+            activeSponsorVisibleMs = 0;
+            activeSponsorRotationMs = 0;
+            activeSponsorImpressionRecorded = false;
+            nextGenerationSlotOffset = (idx + 1) % houseCount;
+            return true;
+        }
+    }
+    return false;
+}
+
 void ProgressOverlay::selectInitialEligibleSponsor()
 {
     activeSponsorIndex = -1;
@@ -1225,21 +1375,25 @@ void ProgressOverlay::selectInitialEligibleSponsor()
     activeSponsorImpressionRecorded = false;
 
     const int count = static_cast<int>(sponsorSlots.size());
-    if (count <= 0)
-        return;
-
-    const int startOffset = hasCustomTestSlots ? 0 : (nextGenerationSlotOffset % count);
-    for (int i = 0; i < count; ++i)
+    if (count > 0)
     {
-        const int idx = (startOffset + i) % count;
-        if (isSlotEligible(sponsorSlots[static_cast<size_t>(idx)]))
+        const int startOffset = hasCustomTestSlots ? 0 : (nextGenerationSlotOffset % count);
+        for (int i = 0; i < count; ++i)
         {
-            activeSponsorIndex = idx;
-            if (!hasCustomTestSlots)
-                nextGenerationSlotOffset = (idx + 1) % count;
-            return;
+            const int idx = (startOffset + i) % count;
+            if (isSlotEligible(sponsorSlots[static_cast<size_t>(idx)]))
+            {
+                activeSponsorIndex = idx;
+                if (!hasCustomTestSlots)
+                    nextGenerationSlotOffset = (idx + 1) % count;
+                return;
+            }
         }
     }
+
+    // If all remote/paid slots hit their daily cap, fall back cleanly to eligible house slots.
+    if (!hasCustomTestSlots || !sponsorSlots.empty())
+        fallbackToEligibleHouseSlots();
 }
 
 void ProgressOverlay::rotateToNextEligibleSponsor()
@@ -1247,6 +1401,13 @@ void ProgressOverlay::rotateToNextEligibleSponsor()
     const int count = static_cast<int>(sponsorSlots.size());
     if (count <= 0)
     {
+        if (!hasCustomTestSlots && fallbackToEligibleHouseSlots())
+        {
+            syncSponsorUiComponents();
+            resized();
+            repaint();
+            return;
+        }
         activeSponsorIndex = -1;
         syncSponsorUiComponents();
         resized();
@@ -1268,6 +1429,14 @@ void ProgressOverlay::rotateToNextEligibleSponsor()
 
     if (nextEligible < 0)
     {
+        if (fallbackToEligibleHouseSlots())
+        {
+            syncSponsorUiComponents();
+            resized();
+            repaint();
+            return;
+        }
+
         activeSponsorIndex = -1;
         activeSponsorVisibleMs = 0;
         activeSponsorRotationMs = 0;
@@ -1314,7 +1483,23 @@ void ProgressOverlay::advanceSponsorClockMs(int deltaMs)
         }
     }
 
-    if (!isSponsorPanelVisible() || !isVisible())
+    if (!isSponsorPanelVisible())
+    {
+        if (overlayState == OverlayState::Generating && isVisible())
+        {
+            studioTipElapsedMs += deltaMs;
+            if (studioTipElapsedMs >= kStudioTipRotationMs)
+            {
+                const int steps = studioTipElapsedMs / kStudioTipRotationMs;
+                studioTipElapsedMs %= kStudioTipRotationMs;
+                activeStudioTipIndex = (activeStudioTipIndex + steps) % kNumStudioTips;
+                repaint();
+            }
+        }
+        return;
+    }
+
+    if (!isVisible())
         return;
 
     const auto& slot = sponsorSlots[static_cast<size_t>(activeSponsorIndex)];
@@ -1364,6 +1549,7 @@ void ProgressOverlay::syncSponsorUiComponents()
 {
     if (!isSponsorPanelVisible())
     {
+        nextSponsorButton.setVisible(false);
         dismissSponsorButton.setVisible(false);
         sponsorCtaButton.setVisible(false);
         destroyOptionalSponsorWebView();
@@ -1373,9 +1559,28 @@ void ProgressOverlay::syncSponsorUiComponents()
     const auto& slot = sponsorSlots[static_cast<size_t>(activeSponsorIndex)];
     const auto ctaText = slot.ctaLabel.trim().isNotEmpty() ? slot.ctaLabel.trim() : juce::String("Explore ->");
     sponsorCtaButton.setButtonText(ctaText);
+    nextSponsorButton.setVisible(true);
     dismissSponsorButton.setVisible(true);
     sponsorCtaButton.setVisible(true);
     updateOptionalSponsorWebView();
+}
+
+juce::String ProgressOverlay::formatDetailWithElapsed(double totalElapsed) const
+{
+    if (overlayState != OverlayState::Generating || totalElapsed < 2.0)
+        return currentDetail;
+
+    const int totalSecs = juce::jmax(0, static_cast<int>(totalElapsed));
+    const int mins = totalSecs / 60;
+    const int secs = totalSecs % 60;
+    const juce::String elapsed = juce::String::formatted("Elapsed %d:%02d", mins, secs);
+    return currentDetail.isNotEmpty() ? (currentDetail + " - " + elapsed) : elapsed;
+}
+
+juce::String ProgressOverlay::getCurrentStudioTipText() const
+{
+    const int idx = juce::jlimit(0, kNumStudioTips - 1, activeStudioTipIndex);
+    return juce::String(kApolloStudioTips[idx]);
 }
 
 void ProgressOverlay::startAsyncSponsorFeedFetch(const juce::String& feedUrl)

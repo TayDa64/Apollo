@@ -33,11 +33,20 @@ except ImportError:
     HAS_LIBROSA = False
 
 try:
+    from scipy import fft as scipy_fft
+    from scipy import ndimage as scipy_ndimage
     from scipy import signal as scipy_signal
 
     HAS_SCIPY = True
 except ImportError:
     HAS_SCIPY = False
+
+try:
+    import soundfile as sf
+
+    HAS_SOUNDFILE = True
+except ImportError:
+    HAS_SOUNDFILE = False
 
 from .utils import SAMPLE_RATE
 from .genre_pack_adapter import (
@@ -322,6 +331,9 @@ class SpectralFeatures:
     sub_bass_energy_ratio: float = 0.0
     integrated_lufs: Optional[float] = None
     silence_ratio: Optional[float] = None
+    peak_dbfs: Optional[float] = None
+    clipping_ratio: Optional[float] = None
+    stereo_width: Optional[float] = None
 
 
 @dataclass
@@ -413,6 +425,18 @@ class OutputAnalysisReport:
             if self.spectral.silence_ratio is not None:
                 spectral_dict["silence_ratio"] = round(
                     float(self.spectral.silence_ratio), 4
+                )
+            if self.spectral.peak_dbfs is not None:
+                spectral_dict["peak_dbfs"] = round(
+                    float(self.spectral.peak_dbfs), 2
+                )
+            if self.spectral.clipping_ratio is not None:
+                spectral_dict["clipping_ratio"] = round(
+                    float(self.spectral.clipping_ratio), 6
+                )
+            if self.spectral.stereo_width is not None:
+                spectral_dict["stereo_width"] = round(
+                    float(self.spectral.stereo_width), 4
                 )
             result["spectral"] = spectral_dict
         if self.drums:
@@ -1720,6 +1744,417 @@ def generate_corrections(
 
 
 # =============================================================================
+# FAST POST-RENDER ANALYSIS HELPERS (SLICE 22.2)
+# =============================================================================
+
+DEFAULT_FAST_MAX_DURATION_SECONDS = 35.0
+_FAST_FRAME_LEN = 2048
+_FAST_HOP_LEN = 1024
+
+
+def _to_channels_last_2d(
+    audio: np.ndarray, *, from_librosa: bool = False
+) -> np.ndarray:
+    """Normalize 1D/2D audio array to float32 shape ``(n_samples, n_channels)``."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 1:
+        return arr[:, None]
+    if arr.ndim == 2:
+        if from_librosa:
+            return np.ascontiguousarray(arr.T, dtype=np.float32)
+        if arr.shape[0] <= 8 and arr.shape[1] > arr.shape[0]:
+            return np.ascontiguousarray(arr.T, dtype=np.float32)
+        return np.ascontiguousarray(arr, dtype=np.float32)
+    flat = arr.reshape(-1)
+    return flat[:, None]
+
+
+def _compute_full_file_stats(
+    audio_2d: np.ndarray, sr: int
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, float]]:
+    """Compute true full-file peak, clipping, stereo width, RMS, dynamic range,
+    silence ratio, and K-weighted integrated LUFS in pure numpy/scipy (~50-200ms
+    for a 2-3 minute stereo WAV).
+
+    Returns ``(mono_f32, frame_rms_f64, stats_dict)``.
+    """
+    n_samples = int(audio_2d.shape[0]) if audio_2d.ndim >= 1 else 0
+    n_channels = int(audio_2d.shape[1]) if audio_2d.ndim >= 2 else 1
+
+    if n_samples == 0:
+        empty = np.zeros(0, dtype=np.float32)
+        return empty, np.zeros(0, dtype=np.float64), {
+            "peak_dbfs": -120.0,
+            "clipping_ratio": 0.0,
+            "stereo_width": 0.0,
+            "rms_mean": 0.0,
+            "rms_max": 0.0,
+            "dynamic_range_db": 0.0,
+            "silence_ratio": 1.0,
+            "integrated_lufs": -70.0,
+        }
+
+    abs_audio = np.abs(audio_2d)
+    peak_linear = float(np.max(abs_audio))
+    peak_dbfs = (
+        float(20.0 * np.log10(peak_linear)) if peak_linear > 1e-6 else -120.0
+    )
+    clipping_ratio = float(np.mean(abs_audio >= 0.999))
+
+    if n_channels >= 2:
+        left = audio_2d[:, 0]
+        right = audio_2d[:, 1]
+        mid = 0.5 * (left + right)
+        side = 0.5 * (left - right)
+        mid_rms = float(np.sqrt(np.mean(mid.astype(np.float64) ** 2)))
+        side_rms = float(np.sqrt(np.mean(side.astype(np.float64) ** 2)))
+        denom = mid_rms + side_rms
+        stereo_width = (
+            float(np.clip(side_rms / denom, 0.0, 1.0)) if denom > 1e-12 else 0.0
+        )
+        mono = (
+            mid.astype(np.float32, copy=False)
+            if n_channels == 2
+            else np.mean(audio_2d, axis=1, dtype=np.float32)
+        )
+    else:
+        mono = audio_2d[:, 0].astype(np.float32, copy=False)
+        stereo_width = 0.0
+
+    # Frame RMS over the entire file
+    n_full = n_samples // _FAST_FRAME_LEN
+    if n_full > 0:
+        frames = mono[: n_full * _FAST_FRAME_LEN].reshape(
+            n_full, _FAST_FRAME_LEN
+        )
+        rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+        rem = n_samples - n_full * _FAST_FRAME_LEN
+        if rem >= 64:
+            tail_rms = float(
+                np.sqrt(np.mean(mono[n_full * _FAST_FRAME_LEN :].astype(np.float64) ** 2))
+            )
+            rms = np.append(rms, tail_rms)
+    else:
+        rms = np.array(
+            [float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))],
+            dtype=np.float64,
+        )
+
+    rms_mean = float(np.mean(rms)) if len(rms) > 0 else 0.0
+    rms_max = float(np.max(rms)) if len(rms) > 0 else 0.0
+    rms_nonzero = rms[rms > 1e-10]
+    if len(rms_nonzero) > 0:
+        dynamic_range_db = float(
+            20.0 * np.log10(float(np.max(rms_nonzero)) / float(np.min(rms_nonzero)))
+        )
+    else:
+        dynamic_range_db = 0.0
+    silence_ratio = float(np.mean(rms < 1e-3)) if len(rms) > 0 else 1.0
+
+    # Full-file integrated loudness estimate (ITU-R BS.1770 K-weighted HPF approximation)
+    mono_f64 = mono.astype(np.float64, copy=False)
+    audio_energy = float(np.sum(mono_f64 * mono_f64))
+    if audio_energy > 1e-12:
+        weighted = mono_f64
+        if HAS_SCIPY and sr > 1000:
+            try:
+                nyq = sr / 2.0
+                hp_b, hp_a = cast(
+                    Tuple[Any, Any],
+                    scipy_signal.butter(
+                        2, min(0.99, 38.0 / nyq), btype="high", output="ba"
+                    ),
+                )
+                filtered = scipy_signal.lfilter(hp_b, hp_a, weighted)
+                if isinstance(filtered, tuple):
+                    filtered = filtered[0]
+                weighted = np.asarray(filtered, dtype=np.float64)
+            except Exception:
+                weighted = mono_f64
+        mean_sq = float(np.mean(weighted * weighted))
+        if mean_sq > 1e-12:
+            integrated_lufs = float(
+                np.clip(-0.691 + 10.0 * float(np.log10(mean_sq)), -70.0, 0.0)
+            )
+        else:
+            integrated_lufs = -70.0
+    else:
+        integrated_lufs = -70.0
+
+    return mono, rms, {
+        "peak_dbfs": peak_dbfs,
+        "clipping_ratio": clipping_ratio,
+        "stereo_width": stereo_width,
+        "rms_mean": rms_mean,
+        "rms_max": rms_max,
+        "dynamic_range_db": dynamic_range_db,
+        "silence_ratio": silence_ratio,
+        "integrated_lufs": integrated_lufs,
+    }
+
+
+def _select_active_body_slice(
+    mono: np.ndarray,
+    frame_rms: np.ndarray,
+    sr: int,
+    max_duration_seconds: Optional[float],
+) -> np.ndarray:
+    """Return a contiguous bounded slice up to ``max_duration_seconds`` centered on
+    the highest-energy active body of the track. Returns ``mono`` unchanged if
+    already within the duration cap or if no cap is requested.
+    """
+    if max_duration_seconds is None or max_duration_seconds <= 0.0:
+        return mono
+    max_samples = max(int(sr), int(round(float(max_duration_seconds) * sr)))
+    if len(mono) <= max_samples:
+        return mono
+
+    win_frames = max(1, max_samples // _FAST_FRAME_LEN)
+    if len(frame_rms) > win_frames:
+        frame_energy = frame_rms.astype(np.float64) ** 2
+        csum = np.concatenate(([0.0], np.cumsum(frame_energy)))
+        win_energy = csum[win_frames:] - csum[:-win_frames]
+        best_frame = int(np.argmax(win_energy))
+        if float(win_energy[best_frame]) <= 1e-12:
+            start_sample = max(0, (len(mono) - max_samples) // 2)
+        else:
+            start_sample = min(len(mono) - max_samples, best_frame * _FAST_FRAME_LEN)
+    else:
+        start_sample = 0
+
+    return mono[start_sample : start_sample + max_samples]
+
+
+def _analyze_fast_spectral_and_drums(
+    audio_slice: np.ndarray,
+    sr: int,
+    full_stats: Dict[str, float],
+) -> Tuple[SpectralFeatures, DrumDetection]:
+    """Compute spectral features & percussive drum cues in pure numpy/scipy from a
+    single STFT on a bounded active-body slice (skipping slow full-song
+    ``librosa.effects.hpss`` and ``librosa.yin`` while preserving full-file
+    peak/clipping/RMS/LUFS/silence/stereo-width stats).
+    """
+    features = SpectralFeatures(
+        rms_mean=full_stats["rms_mean"],
+        rms_max=full_stats["rms_max"],
+        dynamic_range_db=full_stats["dynamic_range_db"],
+        integrated_lufs=full_stats["integrated_lufs"],
+        silence_ratio=full_stats["silence_ratio"],
+        peak_dbfs=full_stats["peak_dbfs"],
+        clipping_ratio=full_stats["clipping_ratio"],
+        stereo_width=full_stats["stereo_width"],
+    )
+    drums = DrumDetection()
+
+    if len(audio_slice) == 0:
+        return features, drums
+
+    slice_energy = float(np.sum(audio_slice.astype(np.float64) ** 2))
+    if slice_energy <= 1e-12:
+        features.mfcc_mean = [0.0] * 13
+        features.spectral_contrast = [0.0] * 7
+        return features, drums
+
+    n_fft = _FAST_FRAME_LEN
+    hop_len = _FAST_HOP_LEN
+    win = np.asarray(scipy_signal.get_window("hann", n_fft, fftbins=True), dtype=np.float64)
+    win_sum = float(np.sum(win))
+    freqs, _, zxx = scipy_signal.stft(
+        audio_slice,
+        fs=sr,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=n_fft - hop_len,
+        boundary="zeros",
+        padded=True,
+    )
+    mag = (np.abs(zxx) * win_sum).astype(np.float32)
+    power = mag * mag
+    total_power = float(np.sum(power))
+    if total_power <= 1e-12 or mag.shape[1] == 0:
+        features.mfcc_mean = [0.0] * 13
+        features.spectral_contrast = [0.0] * 7
+        return features, drums
+
+    # --- Spectral centroid, rolloff, bandwidth, flatness, ZCR, sub-bass ---
+    mag_sum = np.sum(mag, axis=0)
+    nz = mag_sum > 1e-10
+    mag_safe = np.where(nz, mag_sum, 1.0)
+    cent_frames = np.sum(freqs[:, None] * mag, axis=0) / mag_safe
+    features.centroid_hz = float(np.mean(np.where(nz, cent_frames, 0.0)))
+
+    cumsum = np.cumsum(mag, axis=0)
+    roll_idx = np.argmax(cumsum >= 0.85 * mag_sum[None, :], axis=0)
+    features.rolloff_hz = float(np.mean(np.where(nz, freqs[roll_idx], 0.0)))
+
+    bw_frames = np.sqrt(
+        np.sum(
+            ((freqs[:, None] - cent_frames[None, :]) ** 2) * (mag / mag_safe[None, :]),
+            axis=0,
+        )
+    )
+    features.bandwidth_hz = float(np.mean(np.where(nz, bw_frames, 0.0)))
+
+    power_floor = np.maximum(1e-10, power)
+    flat_frames = np.exp(np.mean(np.log(power_floor), axis=0)) / np.mean(
+        power_floor, axis=0
+    )
+    features.flatness = float(np.mean(flat_frames))
+
+    if len(audio_slice) > 1:
+        features.zero_crossing_rate = float(
+            np.mean(np.abs(np.diff(np.signbit(audio_slice))))
+        )
+
+    sub_power = float(np.sum(power[freqs < 90.0]))
+    features.sub_bass_energy_ratio = float(
+        np.clip(sub_power / total_power, 0.0, 1.0)
+    )
+
+    # --- 64-band Mel + 13 MFCCs (pure numpy + scipy.fft.dct) ---
+    n_mels = 64
+    nyq = sr / 2.0
+    mel_max = 2595.0 * np.log10(1.0 + nyq / 700.0)
+    mel_pts = np.linspace(0.0, mel_max, n_mels + 2)
+    hz_pts = 700.0 * (10.0 ** (mel_pts / 2595.0) - 1.0)
+    fb = np.zeros((n_mels, len(freqs)), dtype=np.float32)
+    for m in range(n_mels):
+        lo_hz, ctr_hz, hi_hz = hz_pts[m], hz_pts[m + 1], hz_pts[m + 2]
+        up = (freqs - lo_hz) / max(ctr_hz - lo_hz, 1e-6)
+        dn = (hi_hz - freqs) / max(hi_hz - ctr_hz, 1e-6)
+        fb[m] = np.maximum(0.0, np.minimum(up, dn))
+    mel_spec = fb @ power
+    log_mel = 10.0 * np.log10(np.maximum(mel_spec, 1e-10))
+    mfccs = cast(np.ndarray, scipy_fft.dct(log_mel, type=2, axis=0, norm="ortho"))[:13]
+    features.mfcc_mean = [float(x) for x in np.mean(mfccs, axis=1)]
+    features.mfcc_variance = float(np.mean(np.var(mfccs, axis=1)))
+
+    # --- 7-band octave spectral contrast ---
+    band_edges = [0.0, 200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0, nyq + 1.0]
+    contrast_vals: List[float] = []
+    for b_idx in range(len(band_edges) - 1):
+        b_mask = (freqs >= band_edges[b_idx]) & (freqs < band_edges[b_idx + 1])
+        band_mag = mag[b_mask]
+        if band_mag.shape[0] == 0:
+            contrast_vals.append(0.0)
+            continue
+        sorted_band = np.sort(band_mag, axis=0)
+        q_cnt = max(1, int(round(0.02 * sorted_band.shape[0])))
+        valley = np.mean(sorted_band[:q_cnt], axis=0)
+        peak = np.mean(sorted_band[-q_cnt:], axis=0)
+        c_db = 10.0 * np.log10(np.maximum(peak, 1e-10)) - 10.0 * np.log10(
+            np.maximum(valley, 1e-10)
+        )
+        contrast_vals.append(float(np.mean(c_db)))
+    features.spectral_contrast = contrast_vals
+
+    # --- Fast pooled linear-STFT HPSS & band onset estimation (zero iSTFT) ---
+    n_pool_bins = (mag.shape[0] // 8) * 8
+    if n_pool_bins >= 16 and mag.shape[1] >= 3:
+        pool_rows = n_pool_bins // 8
+        mag_pool = mag[:n_pool_bins].reshape(pool_rows, 8, -1).mean(axis=1)
+        harm_pool = scipy_ndimage.median_filter(mag_pool, size=(1, 17))
+        perc_pool = scipy_ndimage.median_filter(mag_pool, size=(15, 1))
+        mask_p_pool = (perc_pool * perc_pool) / (
+            harm_pool * harm_pool + perc_pool * perc_pool + 1e-10
+        )
+        mask_p = np.empty_like(mag)
+        mask_p[:n_pool_bins] = np.repeat(mask_p_pool, 8, axis=0)
+        if mag.shape[0] > n_pool_bins:
+            mask_p[n_pool_bins:] = mask_p_pool[-1:]
+        perc_power = power * (mask_p * mask_p)
+        perc_energy = float(np.sum(perc_power))
+        drums.percussive_ratio = float(
+            np.clip(perc_energy / (total_power + 1e-10), 0.0, 1.0)
+        )
+        drums.drums_present = drums.percussive_ratio > 0.12
+
+        hop_sec = float(hop_len) / float(sr)
+        dur_sec = max(float(len(audio_slice)) / float(sr), 0.1)
+
+        def _count_band_onsets(
+            band_pow: np.ndarray, k_std: float = 0.6, min_dist_s: float = 0.05
+        ) -> int:
+            if band_pow.shape[0] == 0 or band_pow.shape[1] < 3:
+                return 0
+            env = np.mean(
+                np.maximum(
+                    0.0,
+                    np.diff(np.log1p(10.0 * np.sqrt(np.maximum(band_pow, 0.0))), axis=1),
+                ),
+                axis=0,
+            )
+            if float(np.max(env)) < 1e-3:
+                return 0
+            thresh = max(0.015, float(np.mean(env) + k_std * np.std(env)))
+            peaks, _ = scipy_signal.find_peaks(
+                env,
+                height=thresh,
+                distance=max(1, int(min_dist_s / hop_sec)),
+            )
+            return int(len(peaks))
+
+        drums.onset_density = _count_band_onsets(power, k_std=0.6) / dur_sec
+        low_mask = freqs < 200.0
+        mid_mask = (freqs >= 200.0) & (freqs <= 5000.0)
+        high_mask = freqs > 5000.0
+
+        drums.has_kick = _count_band_onsets(power[low_mask], k_std=0.6) > 2
+        if drums.percussive_ratio > 0.02 and perc_energy > 1e-6:
+            hi_density = (
+                _count_band_onsets(perc_power[high_mask], k_std=0.35, min_dist_s=0.035)
+                / dur_sec
+            )
+            drums.has_hihats = hi_density > 3.0
+
+            mid_energy = float(np.sum(perc_power[mid_mask]))
+            snare_ratio = mid_energy / (perc_energy + 1e-10)
+            drums.has_snare_or_clap = snare_ratio > 0.30
+
+            if not drums.has_snare_or_clap and drums.drums_present:
+                low_f = np.sum(perc_power[low_mask], axis=0)
+                mid_f = np.sum(perc_power[mid_mask], axis=0)
+                high_f = np.sum(perc_power[high_mask], axis=0)
+                mid_env = np.mean(
+                    np.maximum(
+                        0.0,
+                        np.diff(
+                            np.log1p(10.0 * np.sqrt(np.maximum(perc_power[mid_mask], 0.0))),
+                            axis=1,
+                        ),
+                    ),
+                    axis=0,
+                )
+                if float(np.max(mid_env)) >= 1e-3:
+                    m_thresh = max(0.015, float(np.mean(mid_env) + 0.6 * np.std(mid_env)))
+                    m_peaks, _ = scipy_signal.find_peaks(
+                        mid_env,
+                        height=m_thresh,
+                        distance=max(1, int(0.06 / hop_sec)),
+                    )
+                    qualifying = 0
+                    for pk in m_peaks:
+                        st = max(0, int(pk))
+                        en = min(len(mid_f), int(pk) + 5)
+                        le = float(np.sum(low_f[st:en]))
+                        me = float(np.sum(mid_f[st:en]))
+                        he = float(np.sum(high_f[st:en]))
+                        tot = le + me + he + 1e-10
+                        if (
+                            (me / tot) >= 0.26
+                            and (le / tot) <= 0.80
+                            and (he / tot) <= 0.70
+                        ):
+                            qualifying += 1
+                    drums.has_snare_or_clap = (
+                        qualifying >= 4 and (qualifying / dur_sec) >= 0.35
+                    )
+
+    return features, drums
+
+
+# =============================================================================
 # MAIN ANALYZER FACADE
 # =============================================================================
 
@@ -1737,6 +2172,7 @@ class OutputAnalyzer:
     """
 
     PASS_THRESHOLD = 0.60  # Conservative — avoids false positive re-renders
+    DEFAULT_FAST_MAX_DURATION_SECONDS = DEFAULT_FAST_MAX_DURATION_SECONDS
 
     def __init__(
         self,
@@ -1749,60 +2185,12 @@ class OutputAnalyzer:
         self._instrument_detector = InstrumentDetector()
         self._scorer = GenreMatchScorer()
 
-    def analyze(
+    def _finalize_report(
         self,
-        audio_path: str,
-        target_genre: str = "pop",
+        report: OutputAnalysisReport,
+        target_genre: str,
     ) -> OutputAnalysisReport:
-        """Analyze a rendered WAV file against genre expectations.
-
-        Args:
-            audio_path: Path to the rendered WAV file.
-            target_genre: The intended genre.
-
-        Returns:
-            OutputAnalysisReport with score, issues, and corrections.
-        """
-        report = OutputAnalysisReport(
-            audio_path=audio_path,
-            target_genre=target_genre,
-        )
-
-        if not HAS_LIBROSA:
-            report.analysis_error = "librosa not installed — cannot analyze"
-            report.passed = True  # Don't block rendering
-            return report
-
-        # Load audio
-        try:
-            audio, sr_raw = librosa.load(audio_path, sr=self.sr, mono=False)
-            sr = int(sr_raw)
-        except Exception as e:
-            report.analysis_error = f"Failed to load audio: {e}"
-            report.passed = True
-            return report
-
-        # Convert to mono for analysis (keep original for HPSS)
-        if len(audio.shape) > 1:
-            audio_mono = np.mean(audio, axis=0)
-        else:
-            audio_mono = audio
-
-        if len(audio_mono) < sr:
-            report.analysis_error = "Audio too short for meaningful analysis"
-            report.passed = True
-            return report
-
-        # --- Extract features ---
-        logger.info("Analyzing output: %s (genre=%s)", audio_path, target_genre)
-
-        report.spectral = self._spectral_analyzer.analyze(audio_mono, sr)
-        report.drums = self._instrument_detector.detect_drums(audio_mono, sr)
-        report.piano = self._instrument_detector.detect_piano_type(
-            audio_mono, sr
-        )
-
-        # --- Score against genre targets ---
+        assert report.spectral is not None and report.drums is not None
         score, issues = self._scorer.score(
             target_genre, report.spectral, report.drums, report.piano
         )
@@ -1836,12 +2224,134 @@ class OutputAnalyzer:
 
         # --- Pass/fail ---
         report.passed = (not hard_silence_fail) and (score >= self.pass_threshold)
+        return report
+
+    def analyze(
+        self,
+        audio_path: str,
+        target_genre: str = "pop",
+        fast_post_render: bool = False,
+        max_duration_seconds: Optional[float] = None,
+    ) -> OutputAnalysisReport:
+        """Analyze a rendered WAV file against genre expectations.
+
+        Args:
+            audio_path: Path to the rendered WAV file.
+            target_genre: The intended genre.
+            fast_post_render: Opt-in fast post-render audit mode. Computes true
+                full-file peak/clipping/RMS/LUFS/silence/stereo-width stats and
+                evaluates spectral balance & percussive cues on a bounded
+                active-body slice without slow full-song ``librosa.effects.hpss``
+                or ``librosa.yin``.
+            max_duration_seconds: Optional duration cap (in seconds) for the
+                representative active-body analysis slice. Defaults to ``35.0``
+                when ``fast_post_render=True`` and ``None`` (uncapped) otherwise.
+
+        Returns:
+            OutputAnalysisReport with score, issues, and corrections.
+        """
+        report = OutputAnalysisReport(
+            audio_path=audio_path,
+            target_genre=target_genre,
+        )
+
+        if not fast_post_render and not HAS_LIBROSA:
+            report.analysis_error = "librosa not installed — cannot analyze"
+            report.passed = True  # Don't block rendering
+            return report
+        if fast_post_render and not HAS_SCIPY and not HAS_LIBROSA:
+            report.analysis_error = "scipy/librosa not installed — cannot analyze"
+            report.passed = True
+            return report
+
+        effective_max_dur: Optional[float] = None
+        if max_duration_seconds is not None and float(max_duration_seconds) > 0.0:
+            effective_max_dur = float(max_duration_seconds)
+        elif fast_post_render:
+            effective_max_dur = float(self.DEFAULT_FAST_MAX_DURATION_SECONDS)
+
+        # Load audio (prefer zero-JIT soundfile in fast/bounded mode; fall back to librosa)
+        audio_2d: Optional[np.ndarray] = None
+        sr = int(self.sr)
+        if (fast_post_render or effective_max_dur is not None) and HAS_SOUNDFILE:
+            try:
+                raw_data, raw_sr = sf.read(
+                    audio_path, dtype="float32", always_2d=True
+                )
+                audio_2d = np.asarray(raw_data, dtype=np.float32)
+                sr = int(raw_sr)
+            except Exception:
+                audio_2d = None
+
+        if audio_2d is None:
+            if not HAS_LIBROSA:
+                report.analysis_error = "Failed to load audio: soundfile failed and librosa unavailable"
+                report.passed = True
+                return report
+            try:
+                audio_raw, sr_raw = librosa.load(audio_path, sr=self.sr, mono=False)
+                sr = int(sr_raw)
+                audio_2d = _to_channels_last_2d(audio_raw, from_librosa=True)
+            except Exception as e:
+                report.analysis_error = f"Failed to load audio: {e}"
+                report.passed = True
+                return report
+
+        audio_mono, frame_rms, full_stats = _compute_full_file_stats(audio_2d, sr)
+
+        if len(audio_mono) < sr:
+            report.analysis_error = "Audio too short for meaningful analysis"
+            report.passed = True
+            return report
+
+        analysis_slice = _select_active_body_slice(
+            audio_mono, frame_rms, sr, effective_max_dur
+        )
+        was_sliced = len(analysis_slice) < len(audio_mono)
+
+        # --- Extract features ---
+        logger.info(
+            "Analyzing output: %s (genre=%s, fast_post_render=%s, max_dur=%s)",
+            audio_path,
+            target_genre,
+            fast_post_render,
+            effective_max_dur,
+        )
+
+        if fast_post_render and HAS_SCIPY:
+            report.spectral, report.drums = _analyze_fast_spectral_and_drums(
+                analysis_slice, sr, full_stats
+            )
+            report.piano = PianoTypeDetection()
+        else:
+            report.spectral = self._spectral_analyzer.analyze(analysis_slice, sr)
+            report.spectral.peak_dbfs = full_stats["peak_dbfs"]
+            report.spectral.clipping_ratio = full_stats["clipping_ratio"]
+            report.spectral.stereo_width = full_stats["stereo_width"]
+            if was_sliced:
+                report.spectral.rms_mean = full_stats["rms_mean"]
+                report.spectral.rms_max = full_stats["rms_max"]
+                report.spectral.dynamic_range_db = full_stats["dynamic_range_db"]
+                report.spectral.silence_ratio = full_stats["silence_ratio"]
+                report.spectral.integrated_lufs = full_stats["integrated_lufs"]
+            if fast_post_render:
+                report.drums = DrumDetection()
+                report.piano = PianoTypeDetection()
+            else:
+                report.drums = self._instrument_detector.detect_drums(
+                    analysis_slice, sr
+                )
+                report.piano = self._instrument_detector.detect_piano_type(
+                    analysis_slice, sr
+                )
+
+        self._finalize_report(report, target_genre)
 
         logger.info(
             "Output analysis complete: score=%.3f passed=%s issues=%d",
-            score,
+            report.genre_match_score,
             report.passed,
-            len(issues),
+            len(report.issues),
         )
         if report.issues:
             for issue in report.issues:
@@ -1856,6 +2366,8 @@ class OutputAnalyzer:
         audio: np.ndarray,
         sr: int,
         target_genre: str = "pop",
+        fast_post_render: bool = False,
+        max_duration_seconds: Optional[float] = None,
     ) -> OutputAnalysisReport:
         """Analyze an in-memory audio array (skips file I/O).
 
@@ -1867,55 +2379,59 @@ class OutputAnalyzer:
             target_genre=target_genre,
         )
 
-        if not HAS_LIBROSA:
+        if not fast_post_render and not HAS_LIBROSA:
             report.analysis_error = "librosa not installed"
             report.passed = True
             return report
+        if fast_post_render and not HAS_SCIPY and not HAS_LIBROSA:
+            report.analysis_error = "scipy/librosa not installed"
+            report.passed = True
+            return report
 
-        if len(audio.shape) > 1:
-            audio_mono = np.mean(audio, axis=0)
-        else:
-            audio_mono = audio
+        effective_max_dur: Optional[float] = None
+        if max_duration_seconds is not None and float(max_duration_seconds) > 0.0:
+            effective_max_dur = float(max_duration_seconds)
+        elif fast_post_render:
+            effective_max_dur = float(self.DEFAULT_FAST_MAX_DURATION_SECONDS)
+
+        audio_2d = _to_channels_last_2d(audio, from_librosa=False)
+        audio_mono, frame_rms, full_stats = _compute_full_file_stats(audio_2d, sr)
 
         if len(audio_mono) < sr:
             report.analysis_error = "Audio too short"
             report.passed = True
             return report
 
-        report.spectral = self._spectral_analyzer.analyze(audio_mono, sr)
-        report.drums = self._instrument_detector.detect_drums(audio_mono, sr)
-        report.piano = self._instrument_detector.detect_piano_type(
-            audio_mono, sr
+        analysis_slice = _select_active_body_slice(
+            audio_mono, frame_rms, sr, effective_max_dur
         )
+        was_sliced = len(analysis_slice) < len(audio_mono)
 
-        score, issues = self._scorer.score(
-            target_genre, report.spectral, report.drums, report.piano
-        )
-        report.genre_match_score = score
-        report.issues = issues
-
-        mix_audit = audit_genre_pack_mix_targets(target_genre, report.spectral)
-        report.genre_pack_mix_audit = mix_audit
-        hard_silence_fail = False
-        if isinstance(mix_audit, dict):
-            sil_check = (mix_audit.get("checks") or {}).get("silence_ratio")
-            if isinstance(sil_check, dict) and float(sil_check.get("actual", 0.0)) >= 0.95:
-                hard_silence_fail = True
-                report.issues.append(
-                    AnalysisIssue(
-                        severity="error",
-                        category="silence",
-                        message=(
-                            f"Rendered audio is silent or near-silent "
-                            f"(silence_ratio={float(sil_check['actual']):.2%})"
-                        ),
-                        metric_name="silence_ratio",
-                        actual_value=float(sil_check["actual"]),
-                        expected_range="0.00-0.35",
-                    )
+        if fast_post_render and HAS_SCIPY:
+            report.spectral, report.drums = _analyze_fast_spectral_and_drums(
+                analysis_slice, sr, full_stats
+            )
+            report.piano = PianoTypeDetection()
+        else:
+            report.spectral = self._spectral_analyzer.analyze(analysis_slice, sr)
+            report.spectral.peak_dbfs = full_stats["peak_dbfs"]
+            report.spectral.clipping_ratio = full_stats["clipping_ratio"]
+            report.spectral.stereo_width = full_stats["stereo_width"]
+            if was_sliced:
+                report.spectral.rms_mean = full_stats["rms_mean"]
+                report.spectral.rms_max = full_stats["rms_max"]
+                report.spectral.dynamic_range_db = full_stats["dynamic_range_db"]
+                report.spectral.silence_ratio = full_stats["silence_ratio"]
+                report.spectral.integrated_lufs = full_stats["integrated_lufs"]
+            if fast_post_render:
+                report.drums = DrumDetection()
+                report.piano = PianoTypeDetection()
+            else:
+                report.drums = self._instrument_detector.detect_drums(
+                    analysis_slice, sr
+                )
+                report.piano = self._instrument_detector.detect_piano_type(
+                    analysis_slice, sr
                 )
 
-        report.corrections = generate_corrections(report.issues)
-        report.passed = (not hard_silence_fail) and (score >= self.pass_threshold)
-
-        return report
+        return self._finalize_report(report, target_genre)

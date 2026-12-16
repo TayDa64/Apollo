@@ -1973,6 +1973,214 @@ void runGate211B2_MasterStripResetFeedbackAndMeterClick()
     EXPECT(master.isResetFeedbackActive());
 }
 
+//==============================================================================
+// G22.2-A3: Live Mix / Master WAV SSOT Sync Gate (TrackHeader + Mixer + Hidden Pill + Unload)
+//==============================================================================
+void runGate222A3_LiveMixMasterWavSsotSyncGate()
+{
+    std::cout << "--- G22.2-A3: Live Mix / Master WAV SSOT Sync Gate ---" << std::endl;
+
+    constexpr double sr = 44100.0;
+    constexpr int blockSize = 512;
+
+    const juce::File tmpWav = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                  .getChildFile("apollo_g222_a3_master_" + juce::Uuid().toString().substring(0, 8) + ".wav");
+    {
+        juce::AudioBuffer<float> buf(2, 44100);
+        constexpr double kTwoPi = 2.0 * juce::MathConstants<double>::pi;
+        for (int i = 0; i < 44100; ++i)
+        {
+            const float s = 0.5f * static_cast<float>(std::sin(kTwoPi * 220.0 * static_cast<double>(i) / sr));
+            buf.setSample(0, i, s);
+            buf.setSample(1, i, s);
+        }
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> os(tmpWav.createOutputStream());
+        EXPECT(os != nullptr);
+        auto writer = wav.createWriterFor(
+            os,
+            juce::AudioFormatWriterOptions().withSampleRate(sr).withNumChannels(2).withBitsPerSample(16));
+        EXPECT(writer != nullptr);
+        if (writer != nullptr)
+            writer->writeFromAudioSampleBuffer(buf, 0, buf.getNumSamples());
+    }
+
+    Project::ProjectState project;
+    project.newProject();
+    project.getMixerNode().removeAllChildren(nullptr);
+    project.addMidiTrack("Drums", "studio:gm_808_drum_kit", false);
+    project.addMidiTrack("Keys", "studio:rhodes_mk1", false);
+    auto audioNode = project.addAudioTrack("Neural Brass", 0, false);
+    EXPECT(audioNode.isValid());
+    const int audioTrackIdx = (int)audioNode.getProperty(Project::IDs::index, -1);
+    const int audioTrackId = (int)audioNode.getProperty(Project::IDs::audioTrackId, -1);
+    EXPECT(audioTrackIdx == 2 && audioTrackId > 0);
+    project.addNote(60, 0.0, 2.0, 100, 1);
+
+    mmg::AudioEngine engine;
+    engine.prepareToPlay(blockSize, sr);
+    engine.loadMidiData(project.exportCompedMidiFile(), false);
+    engine.getAudioTrackEngine().addTrack("Neural Brass", audioTrackId);
+    EXPECT(engine.loadAudioFile(tmpWav));
+    EXPECT(engine.hasAudioFileLoaded() && engine.hasMidiLoaded());
+
+    UI::TrackListComponent trackList;
+    trackList.setBounds(0, 0, 248, 360);
+    trackList.bindToProject(project);
+
+    UI::MixerComponent mixer;
+    mixer.setBounds(0, 0, 900, 320);
+    mixer.setAudioEngine(&engine);
+    mixer.bindToProject(project);
+    mixer.setVisible(true);
+
+    bool suppressAutoLiveMixSwitch = false;
+    auto setPlaybackMixMode = [&](bool preferLiveMix) {
+        engine.setPreferLiveTracksMix(preferLiveMix);
+        project.setPreferLiveMix(preferLiveMix);
+        const bool isMasterWav = engine.isUsingAudioFilePlayback();
+        const bool canToggle = engine.hasAudioFileLoaded() && engine.hasMidiLoaded();
+        trackList.setMasterWavPlaybackMode(isMasterWav);
+        mixer.setMasterWavPlaybackMode(isMasterWav, canToggle);
+    };
+
+    struct SsotProjectRouter : public juce::ValueTree::Listener
+    {
+        mmg::AudioEngine& eng;
+        bool& suppressSwitch;
+        std::function<void(bool)> onSwitch;
+
+        SsotProjectRouter(mmg::AudioEngine& e, bool& s, std::function<void(bool)> cb)
+            : eng(e), suppressSwitch(s), onSwitch(std::move(cb)) {}
+
+        void valueTreePropertyChanged(juce::ValueTree& tree, const juce::Identifier& property) override
+        {
+            if (!tree.hasType(Project::IDs::TRACK))
+                return;
+            if (Project::ProjectState::isAudioTrack(tree))
+            {
+                const int id = (int)tree.getProperty(Project::IDs::audioTrackId, -1);
+                if (id > 0)
+                {
+                    auto& ate = eng.getAudioTrackEngine();
+                    if (property == Project::IDs::volume) ate.setTrackVolume(id, (float)(double)tree.getProperty(property));
+                    else if (property == Project::IDs::pan) ate.setTrackPan(id, (float)(double)tree.getProperty(property));
+                    else if (property == Project::IDs::mute) ate.setTrackMute(id, (bool)tree.getProperty(property));
+                    else if (property == Project::IDs::solo) ate.setTrackSolo(id, (bool)tree.getProperty(property));
+                    else if (property == Project::IDs::sendA) ate.setTrackAuxSend(id, 0, (float)(double)tree.getProperty(property));
+                    else if (property == Project::IDs::sendB) ate.setTrackAuxSend(id, 1, (float)(double)tree.getProperty(property));
+                }
+                return;
+            }
+            const bool isMixProp = (property == Project::IDs::volume
+                                 || property == Project::IDs::pan
+                                 || property == Project::IDs::mute
+                                 || property == Project::IDs::solo
+                                 || property == Project::IDs::sendA
+                                 || property == Project::IDs::sendB);
+            if (isMixProp && !suppressSwitch && eng.isUsingAudioFilePlayback() && eng.hasMidiLoaded())
+                onSwitch(true);
+        }
+    } router(engine, suppressAutoLiveMixSwitch, setPlaybackMixMode);
+
+    project.addStateListener(&router);
+    mixer.onPlaybackModeToggled = setPlaybackMixMode;
+
+    // 1. Master WAV mode: MIDI TrackHeaders & ChannelStrips bypassed; Audio TrackHeader & ChannelStrip NEVER bypassed!
+    setPlaybackMixMode(false);
+    EXPECT(engine.isUsingAudioFilePlayback());
+    EXPECT(!project.getPreferLiveMix());
+    EXPECT(mixer.isMasterWavPlaybackMode());
+    EXPECT(mixer.getMasterWavModeButton().getButtonText() == "Master WAV (Ref)");
+
+    auto* midiHdr0 = trackList.getTrackHeader(0);
+    auto* midiHdr1 = trackList.getTrackHeader(1);
+    auto* audioHdr = trackList.getTrackHeader(2);
+    EXPECT(midiHdr0 != nullptr && midiHdr1 != nullptr && audioHdr != nullptr);
+    if (midiHdr0 != nullptr) EXPECT(midiHdr0->isMasterWavBypassed());
+    if (midiHdr1 != nullptr) EXPECT(midiHdr1->isMasterWavBypassed());
+    if (audioHdr != nullptr) EXPECT(!audioHdr->isMasterWavBypassed());
+
+    if (auto* strip0 = mixer.getTrackStrip(0)) EXPECT(strip0->isMasterWavBypassed());
+    if (auto* strip1 = mixer.getTrackStrip(1)) EXPECT(strip1->isMasterWavBypassed());
+    if (auto* strip2 = mixer.getTrackStrip(2)) EXPECT(!strip2->isMasterWavBypassed());
+
+    // Rebinding trackList while Master WAV active preserves Audio non-bypassed & MIDI bypassed
+    trackList.bindToProject(project);
+    EXPECT(trackList.getTrackHeader(0) != nullptr && trackList.getTrackHeader(0)->isMasterWavBypassed());
+    EXPECT(trackList.getTrackHeader(2) != nullptr && !trackList.getTrackHeader(2)->isMasterWavBypassed());
+
+    // 2. Audio Track M/S/Vol/Pan/SendA/SendB keeps Master WAV active & forwards sends to AudioTrackEngine
+    project.setTrackMute(audioTrackIdx, true);
+    project.setTrackSolo(audioTrackIdx, true);
+    project.setTrackVolume(audioTrackIdx, 0.65f);
+    project.setTrackPan(audioTrackIdx, -0.35f);
+    project.setTrackAuxSend(audioTrackIdx, 0, 0.28f);
+    project.setTrackAuxSend(audioTrackIdx, 1, 0.14f);
+    EXPECT(engine.isUsingAudioFilePlayback());
+    EXPECT(!project.getPreferLiveMix());
+    EXPECT(mixer.isMasterWavPlaybackMode());
+    EXPECT_NEAR(engine.getAudioTrackEngine().getTrackAuxSend(audioTrackId, 0), 0.28f, 1e-4);
+    EXPECT_NEAR(engine.getAudioTrackEngine().getTrackAuxSend(audioTrackId, 1), 0.14f, 1e-4);
+    project.setTrackMute(audioTrackIdx, false);
+    project.setTrackSolo(audioTrackIdx, false);
+
+    // 3. Synchronous suppressAutoLiveMixSwitch suppresses programmatic hydration ONLY; immediate user M click switches to Live Mix!
+    {
+        juce::ScopedValueSetter<bool> hydrationGuard(suppressAutoLiveMixSwitch, true);
+        project.setTrackVolume(0, 0.72f);
+        EXPECT(engine.isUsingAudioFilePlayback());
+    }
+    // Zero-delay user MIDI Track Mute immediately flips Engine + ProjectState + TrackHeaders + Mixer pill in lockstep
+    project.setTrackMute(1, true);
+    EXPECT(!engine.isUsingAudioFilePlayback());
+    EXPECT(engine.isPreferLiveTracksMix());
+    EXPECT(project.getPreferLiveMix());
+    EXPECT(!mixer.isMasterWavPlaybackMode());
+    EXPECT(mixer.getMasterWavModeButton().getButtonText() == "Live Mix");
+    EXPECT(trackList.getTrackHeader(0) != nullptr && !trackList.getTrackHeader(0)->isMasterWavBypassed());
+    EXPECT(mixer.getTrackStrip(0) != nullptr && !mixer.getTrackStrip(0)->isMasterWavBypassed());
+
+    // 4. Hidden Mixer pill click NEVER inverts even after external mode flip while hidden!
+    auto clickMixerPillSync = [&]() {
+        auto& btn = mixer.getMasterWavModeButton();
+        EXPECT(btn.isEnabled());
+        if (btn.isEnabled() && btn.onClick)
+            btn.onClick();
+    };
+    mixer.setVisible(false);
+    engine.setPreferLiveTracksMix(false); // External flip to Master WAV while Mixer is hidden (cached bool still false)
+    EXPECT(engine.isUsingAudioFilePlayback());
+    EXPECT(!mixer.isMasterWavPlaybackMode()); // Stale cached bool!
+
+    mixer.setVisible(true); // User re-opens Mixer & clicks pill before 30 Hz timer fires
+    clickMixerPillSync(); // Reads live audioEngine->isUsingAudioFilePlayback() -> switches to Live Mix!
+    EXPECT(!engine.isUsingAudioFilePlayback());
+    EXPECT(engine.isPreferLiveTracksMix());
+    EXPECT(project.getPreferLiveMix());
+    EXPECT(!mixer.isMasterWavPlaybackMode());
+    EXPECT(mixer.getMasterWavModeButton().getButtonText() == "Live Mix");
+
+    clickMixerPillSync(); // Switches cleanly Live Mix -> Master WAV!
+    EXPECT(engine.isUsingAudioFilePlayback());
+    EXPECT(!engine.isPreferLiveTracksMix());
+    EXPECT(!project.getPreferLiveMix());
+    EXPECT(mixer.isMasterWavPlaybackMode());
+    EXPECT(mixer.getMasterWavModeButton().getButtonText() == "Master WAV (Ref)");
+
+    // 5. WAV unload clears Master WAV mode on Mixer via pollMeters (no stale "Master WAV (Ref)" stuck)
+    (void)engine.loadAudioFile(juce::File());
+    EXPECT(!engine.hasAudioFileLoaded());
+    mixer.triggerMeterPollForTest();
+    EXPECT(!mixer.isMasterWavPlaybackMode());
+    EXPECT(mixer.getMasterWavModeButton().getButtonText() == "Live Mix");
+    EXPECT(!mixer.getMasterWavModeButton().isEnabled());
+    if (auto* strip0 = mixer.getTrackStrip(0)) EXPECT(!strip0->isMasterWavBypassed());
+
+    project.removeStateListener(&router);
+    tmpWav.deleteFile();
+}
+
 } // namespace
 
 int main()
@@ -1998,6 +2206,9 @@ int main()
     runGate211A2_SixTrackSymphonyAuxReverbHeadroom();
     runGate211B1_ImmediateMixerHydrationAndMasterWavModeSync();
     runGate211B2_MasterStripResetFeedbackAndMeterClick();
+
+    // Slice 22.2 Gate (G22.2-A3)
+    runGate222A3_LiveMixMasterWavSsotSyncGate();
 
     std::cout << "\n=== ApolloStudioMixerTests Summary: " << gPassed << " passed, " << gFailed << " failed ===" << std::endl;
     return gFailed == 0 ? 0 : 1;

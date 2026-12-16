@@ -701,6 +701,9 @@ def extract_render_report_result_diagnostics(results: Dict[str, Any]) -> Dict[st
 def run_post_render_audio_audit(
     audio_path: str,
     target_genre: str = "",
+    *,
+    fast_post_render: bool = True,
+    max_duration_seconds: Optional[float] = 35.0,
 ) -> Optional[Dict[str, Any]]:
     """Run Tier-B ``OutputAnalyzer`` GenrePack mix-target check on a rendered WAV.
 
@@ -718,7 +721,12 @@ def run_post_render_audio_audit(
         from ..output_analyzer import OutputAnalyzer
 
         genre_arg = str(target_genre or "").strip() or "pop"
-        report = OutputAnalyzer().analyze(str(audio_file), target_genre=genre_arg)
+        report = OutputAnalyzer().analyze(
+            str(audio_file),
+            target_genre=genre_arg,
+            fast_post_render=fast_post_render,
+            max_duration_seconds=max_duration_seconds,
+        )
         if report.analysis_error:
             return {
                 "passed": bool(report.passed),
@@ -750,6 +758,12 @@ def run_post_render_audio_audit(
                 spec_compact["integrated_lufs"] = round(float(report.spectral.integrated_lufs), 2)
             if report.spectral.silence_ratio is not None:
                 spec_compact["silence_ratio"] = round(float(report.spectral.silence_ratio), 4)
+            if report.spectral.peak_dbfs is not None:
+                spec_compact["peak_dbfs"] = round(float(report.spectral.peak_dbfs), 2)
+            if report.spectral.clipping_ratio is not None:
+                spec_compact["clipping_ratio"] = round(float(report.spectral.clipping_ratio), 6)
+            if report.spectral.stereo_width is not None:
+                spec_compact["stereo_width"] = round(float(report.spectral.stereo_width), 4)
             compact["spectral"] = spec_compact
 
         combined_issues: List[Dict[str, Any]] = [
@@ -2386,7 +2400,22 @@ class GenerationWorker:
             def progress_with_cancel_check(step: str, percent: float, message: str):
                 if task.cancel_requested:
                     raise InterruptedError("Generation cancelled by user")
-                self._report_progress(step, percent, message)
+                norm_step = str(step or "").strip()
+                try:
+                    pct = float(percent)
+                except (TypeError, ValueError):
+                    pct = 0.0
+                # Slice 22.2: Clamp premature >= 0.99 / "complete" progress from
+                # run_generation() / regenerate_section() so the modal never stalls at
+                # 99% while post-render audit and section finalization are still running.
+                if pct >= 0.99 or norm_step.lower() == GenerationStep.COMPLETE:
+                    self._report_progress(
+                        "finalizing",
+                        0.94,
+                        "Auditing & finalizing mix...",
+                    )
+                    return
+                self._report_progress(norm_step or step, pct, message)
             
             # Prepare arguments (Slice 7 #5: belt-and-suspenders empty-prompt synthesis)
             prompt_was_blank = not str(task.request.prompt or "").strip()
@@ -2550,6 +2579,13 @@ class GenerationWorker:
                 regen_info is not None
                 and str(regen_info.get("audio_render_mode") or "").strip().lower() == "windowed_splice"
             )
+            if task.cancel_requested:
+                raise InterruptedError("Generation cancelled by user")
+            self._report_progress(
+                "auditing_audio",
+                0.96,
+                "Auditing rendered mix..." if not skip_audio_audit else "Finalizing rendered audio...",
+            )
             audio_audit = (
                 None
                 if skip_audio_audit
@@ -2566,6 +2602,11 @@ class GenerationWorker:
                     if isinstance(kwargs.get("duration_bars"), (int, float)) and int(kwargs["duration_bars"]) > 0
                     else None
                 )
+            )
+            self._report_progress(
+                "finalizing",
+                0.98,
+                "Finalizing arrangement & metadata...",
             )
             normalized_sections = normalize_result_sections(
                 results.get("sections"),

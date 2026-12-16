@@ -514,6 +514,7 @@ public:
     
     /** Get track header at index. */
     TrackHeaderComponent* getTrackHeader(int index);
+    const TrackHeaderComponent* getTrackHeader(int index) const;
     
     /** Get currently selected track index. */
     int getSelectedTrackIndex() const { return selectedTrackIndex; }
@@ -546,9 +547,14 @@ public:
     
     /** Get section header height for layout alignment. */
     int getSectionHeaderHeight() const { return sectionHeaderHeight; }
+
+    /** Extra bottom scroll padding (px) to keep left header maxScrollY matched with right lanes viewport. */
+    void setBottomScrollPadding(int padPx);
+    int getBottomScrollPadding() const noexcept { return bottomScrollPadding; }
     
     /** Get the viewport for scroll synchronization. */
     juce::Viewport& getViewport() { return viewport; }
+    const juce::Viewport& getViewport() const noexcept { return viewport; }
     
     //==============================================================================
     /** Listener interface. */
@@ -632,6 +638,7 @@ private:
     int trackHeight = 92;           // Sleek hybrid clip row height
     int expandedTrackHeight = 216;  // Expanded inline Piano Roll height
     int sectionHeaderHeight = 18;   // Section header height
+    int bottomScrollPadding = 0;    // Symmetric scroll padding for exact lane bottom alignment
     
     // Section headers
     std::unique_ptr<TrackSectionHeader> midiSectionHeader;
