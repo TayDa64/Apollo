@@ -14,6 +14,8 @@
 #include <juce_graphics/juce_graphics.h>
 #include <juce_data_structures/juce_data_structures.h>
 #include "../Project/ProjectState.h"
+#include "SponsorFeedTypes.h"
+#include <map>
 
 //==============================================================================
 // Progress update structure
@@ -174,6 +176,20 @@ public:
     void setServerPort(int port);
 
     //==============================================================================
+    // Commercial Plan Tier, Entitlements & Generation Sponsor Settings (Slice 22.1)
+    ApolloMonetization::PlanTier getPlanTier() const;
+    void setPlanTier(ApolloMonetization::PlanTier tier);
+    ApolloMonetization::EntitlementState getEntitlementState() const;
+    bool shouldShowGenerationSponsors() const;
+
+    juce::String getSponsorFeedUrl() const;
+    void setSponsorFeedUrl(const juce::String& url);
+
+    int getSponsorDailyImpressionCount(const juce::String& slotId) const;
+    int incrementSponsorDailyImpressionCount(const juce::String& slotId);
+    void resetSponsorDailyImpressions();
+
+    //==============================================================================
     // Project State Access
     Project::ProjectState& getProjectState() { return projectState; }
     
@@ -212,6 +228,16 @@ private:
     juce::String lastAnalysisKey;
     int lastAnalysisBpm = 0;
     juce::String lastAnalysisGenre;
+
+    // Commercial tier & sponsor daily impression tracking (Slice 22.1)
+    ApolloMonetization::PlanTier cachedPlanTier = ApolloMonetization::PlanTier::Free;
+    juce::String cachedSponsorFeedUrl;
+    mutable juce::String sponsorImpressionDateKey;
+    mutable std::map<juce::String, int> sponsorDailyImpressionCounts;
+
+    static juce::String getTodayDateKey();
+    void loadSponsorDailyImpressionsFromSettings() const;
+    void persistSponsorDailyImpressionsToSettings();
     
     //==============================================================================
     // ValueTree::Listener (reactive context sync on track / audio-clip mutations)

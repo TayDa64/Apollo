@@ -1618,6 +1618,9 @@ MainComponent::MainComponent(AppState& state, mmg::AudioEngine& engine)
             if (safeThis != nullptr)
                 safeThis->revertLastRegeneration();
         };
+        promptPanel->isNeuralStemInFlight = [safeThis]() {
+            return safeThis != nullptr && safeThis->isNeuralStemGenerating;
+        };
         promptPanel->onReplaceStemFromAgent = [safeThis](const PromptPanel::StemRefineContext& ctx,
                                                          const juce::String& stemPrompt,
                                                          const juce::String& conditioningMode) {
@@ -5932,17 +5935,22 @@ void MainComponent::paint(juce::Graphics& g)
     
     // Current activity status (right side)
     statusBarRightBounds = statusTextArea;
-    if (isNeuralStemGenerating)
+    const bool overlayMinimizedActive = (progressOverlay != nullptr
+                                         && progressOverlay->isMinimizedToStatusBar()
+                                         && appState.isGenerating());
+    if (isNeuralStemGenerating || overlayMinimizedActive)
     {
         const double elapsedSec = juce::jmax(
             0.0,
             (juce::Time::getMillisecondCounterHiRes() - neuralStemPulseStartMs) * 0.001);
         const float pulse = computeNeuralStemPulseAlpha(elapsedSec);
         const auto pill = statusTextArea.toFloat().reduced(0.5f);
+        const auto pillAccent = isNeuralStemGenerating ? AppColours::mpcAccent : AppColours::primary;
+        const auto pillStrong = isNeuralStemGenerating ? AppColours::mpcAccentStrong : AppColours::primaryLight;
 
-        g.setColour(AppColours::mpcAccent.withAlpha(0.12f + 0.30f * pulse));
+        g.setColour(pillAccent.withAlpha(0.12f + 0.30f * pulse));
         g.fillRoundedRectangle(pill, Layout::borderRadiusSM);
-        g.setColour(AppColours::mpcAccentStrong.withAlpha(0.35f + 0.55f * pulse));
+        g.setColour(pillStrong.withAlpha(0.35f + 0.55f * pulse));
         g.drawRoundedRectangle(pill, Layout::borderRadiusSM, 1.25f);
 
         auto textRow = statusTextArea.reduced(Layout::paddingMD, 0);
@@ -5953,10 +5961,10 @@ void MainComponent::paint(juce::Graphics& g)
             static_cast<float>(dotSlot.getCentreY()) - kDotSize * 0.5f,
             kDotSize,
             kDotSize);
-        g.setColour(AppColours::mpcAccentStrong.withAlpha(0.45f + 0.55f * pulse));
+        g.setColour(pillStrong.withAlpha(0.45f + 0.55f * pulse));
         g.fillEllipse(dotBounds);
 
-        g.setColour(AppColours::textPrimary.interpolatedWith(AppColours::mpcAccentStrong, 0.25f + 0.25f * pulse));
+        g.setColour(AppColours::textPrimary.interpolatedWith(pillStrong, 0.25f + 0.25f * pulse));
         g.drawText(currentStatus,
                    textRow,
                    juce::Justification::centredRight,
@@ -5971,6 +5979,25 @@ void MainComponent::paint(juce::Graphics& g)
                    true);
     }
   }
+
+void MainComponent::mouseUp(const juce::MouseEvent& event)
+{
+    if (progressOverlay != nullptr
+        && progressOverlay->isMinimizedToStatusBar()
+        && statusBarRightBounds.contains(event.getPosition()))
+    {
+        progressOverlay->expandFromStatusBar();
+        if (appState.isGenerating())
+            currentStatus = "Generating...";
+        if (!statusBarRightBounds.isEmpty())
+            repaint(statusBarRightBounds);
+        else
+            repaint();
+        return;
+    }
+
+    juce::Component::mouseUp(event);
+}
 
 void MainComponent::resized()
 {
@@ -6338,6 +6365,11 @@ void MainComponent::handleGenerationCompleteAsync(const GenerationResult& result
             pendingRegenTracks.clear();
             pendingRegenSections.clear();
         
+        // Slice 22.1: Remember if user clicked through a sponsor card into Studio Browser before
+        // notifyGenerationCompleted resets minimizedToStatusBar, so summary modal never stomps the browser.
+        const bool overlayWasMinimizedToBrowser = (progressOverlay != nullptr
+                                                   && progressOverlay->isMinimizedToStatusBar());
+
         // IMPORTANT: Notify all AppState listeners that generation is complete
         // This must happen BEFORE setGenerating(false) to ensure proper UI reset
         appState.notifyGenerationCompleted(outputFile);
@@ -6695,15 +6727,27 @@ void MainComponent::handleGenerationCompleteAsync(const GenerationResult& result
         // Slice 9.1 SSOT take-lane lifecycle sync (populates takes for multi-take songs,
         // immediately clears & hides Take Lanes drawer when a 1-take generation completes).
         syncTakeLanesForCurrentProject(result.takesJson, true);
-        
-        // Show compact, monitor-clamped completion summary with Close button, X button, Escape, and click-away dismissal.
-        // Full diagnostics are kept in the persistent Last Generation banner/status.
-        GenerationSummaryDialog::Details summaryDetails;
-        summaryDetails.audioPath = result.audioPath;
-        summaryDetails.midiPath = result.midiPath;
-        summaryDetails.durationSeconds = result.duration;
-        summaryDetails.stagePreset = result.orchestralStagePresetResolved;
-        GenerationSummaryDialog::showAsync(summaryDetails, this);
+
+        // Slice 22.1: Strict zero-extension overlay handoff (idempotent if already closed).
+        if (progressOverlay != nullptr)
+            progressOverlay->notifyGenerationReady();
+
+        // Suppress completion summary modal when user is actively hovering a sponsor card or
+        // browsing a clicked sponsor tab so no modal stomps the ad or Studio Browser.
+        const bool suppressSummaryDialog = overlayWasMinimizedToBrowser
+            || (progressOverlay != nullptr
+                && (progressOverlay->isHoverHeldComplete() || progressOverlay->isMinimizedToStatusBar()));
+        if (!suppressSummaryDialog)
+        {
+            // Show compact, monitor-clamped completion summary with Close button, X button, Escape, and click-away dismissal.
+            // Full diagnostics are kept in the persistent Last Generation banner/status.
+            GenerationSummaryDialog::Details summaryDetails;
+            summaryDetails.audioPath = result.audioPath;
+            summaryDetails.midiPath = result.midiPath;
+            summaryDetails.durationSeconds = result.duration;
+            summaryDetails.stagePreset = result.orchestralStagePresetResolved;
+            GenerationSummaryDialog::showAsync(summaryDetails, this);
+        }
         
         repaint();
 }
@@ -7203,6 +7247,37 @@ void MainComponent::cancelRequested()
         if (safeThis != nullptr)
             safeThis->repaint();
     });
+}
+
+void MainComponent::sponsorClicked(const juce::String& url,
+                                   const juce::String& slotId,
+                                   const juce::String& sponsorName)
+{
+    juce::ignoreUnused(slotId);
+    if (visualizationPanel != nullptr)
+        visualizationPanel->openUrlInBrowserTab(url, sponsorName);
+
+    currentStatus = "Generating in background... (click status pill to expand)";
+    if (!isNeuralStemGenerating)
+        neuralStemPulseStartMs = juce::Time::getMillisecondCounterHiRes();
+
+    if (!statusBarRightBounds.isEmpty())
+        repaint(statusBarRightBounds);
+    else
+        repaint();
+}
+
+void MainComponent::overlayMinimizedToStatusBar()
+{
+    if (appState.isGenerating())
+        currentStatus = "Generating in background... (click status pill to expand)";
+    if (!isNeuralStemGenerating)
+        neuralStemPulseStartMs = juce::Time::getMillisecondCounterHiRes();
+
+    if (!statusBarRightBounds.isEmpty())
+        repaint(statusBarRightBounds);
+    else
+        repaint();
 }
 
 void MainComponent::agentChatRequested(const AgentChatRequest& request)
@@ -10494,6 +10569,17 @@ bool MainComponent::replaceNeuralStemAudioClipInPlace(int projectTrackIdx,
 
 void MainComponent::requestNeuralStemGeneration(const VisualizationPanel::NeuralStemUiRequest& req)
 {
+    if (isNeuralStemGenerating)
+    {
+        notifyNeuralStemStatus("Neural stem generation already in progress...", AppColours::info, false);
+        return;
+    }
+
+    isNeuralStemGenerating = true;
+    neuralStemPulseStartMs = juce::Time::getMillisecondCounterHiRes();
+    if (!statusBarRightBounds.isEmpty())
+        repaint(statusBarRightBounds);
+
     const double bpm = static_cast<double>(juce::jlimit(40, 240, appState.getBPM()));
     const int startBar = juce::jmax(1, req.startBar);
     const int bars = juce::jlimit(1, 32, req.durationBars);
@@ -11019,8 +11105,11 @@ void MainComponent::timerCallback()
     syncPlaybackModeAndSafetyRamp(true);
     tickMasterWavSafetyRamp();
 
-    // 0b. Lightweight breathing pulse repaint ONLY while a Neural Stem generation is active
-    if (isNeuralStemGenerating)
+    // 0b. Lightweight breathing pulse repaint while Neural Stem or minimized background generation is active
+    const bool minimizedGenActive = (progressOverlay != nullptr
+                                     && progressOverlay->isMinimizedToStatusBar()
+                                     && appState.isGenerating());
+    if (isNeuralStemGenerating || minimizedGenActive)
     {
         if (!statusBarRightBounds.isEmpty())
             repaint(statusBarRightBounds);

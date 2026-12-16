@@ -113,6 +113,7 @@ target_sources(MultimodalMusicGen PRIVATE
     Source/Application/AppState.cpp
     Source/Application/AppState.h
     Source/Application/AppConfig.h
+    Source/Application/SponsorFeedTypes.h
     
     # Project Management
     Source/Project/ProjectState.cpp
@@ -800,6 +801,7 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/Application/AppState.cpp
     Source/Application/AppState.h
     Source/Application/AppConfig.h
+    Source/Application/SponsorFeedTypes.h
     Source/Project/ProjectState.cpp
     Source/Project/ProjectState.h
     Source/Project/AgentThreadState.cpp
@@ -869,6 +871,8 @@ target_sources(ApolloAgentSlice1Tests PRIVATE
     Source/UI/Agent/AgentSettingsDialog.h
     Source/UI/Browser/StudioBrowserComponent.cpp
     Source/UI/Browser/StudioBrowserComponent.h
+    Source/UI/ProgressOverlay.cpp
+    Source/UI/ProgressOverlay.h
     Source/UI/ExpansionBrowserPanel.cpp
     Source/UI/ExpansionBrowserPanel.h
     Source/UI/GenreSelector.cpp

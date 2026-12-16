@@ -92,6 +92,7 @@ public:
     //==============================================================================
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void mouseUp(const juce::MouseEvent& event) override;
 
     //==============================================================================
     // AppState::Listener
@@ -115,9 +116,13 @@ public:
     void onGenresReceived(const juce::String& json) override;
     
     //==============================================================================
-    // PromptPanel::Listener
+    // PromptPanel::Listener & ProgressOverlay::Listener
     void generateRequested(const juce::String& prompt) override;
     void cancelRequested() override;
+    void sponsorClicked(const juce::String& url,
+                        const juce::String& slotId,
+                        const juce::String& sponsorName) override;
+    void overlayMinimizedToStatusBar() override;
     void analyzeUrlRequested(const juce::String& url) override;
     void agentChatRequested(const AgentChatRequest& request) override;
     void agentCancelRequested(const juce::String& requestId) override;
@@ -486,6 +491,10 @@ public:
         p->setProperty("conditioning_mode", mode);
         p->setProperty("conditioning_mix_level", resolvedMixLevel);
         p->setProperty("guidance_scale", resolvedGuidanceScale);
+        const int effectiveSeed = (req.seed > 0)
+            ? req.seed
+            : (juce::Random::getSystemRandom().nextInt(0x7FFFFFFE) + 1);
+        p->setProperty("seed", effectiveSeed);
         if (outputStemsDir != juce::File())
             p->setProperty("output_dir", outputStemsDir.getFullPathName());
         if (hasCondBed)

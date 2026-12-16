@@ -265,8 +265,10 @@ public:
 
     std::function<void(const StemRefineContext& ctx, const juce::String& stemPrompt, const juce::String& conditioningMode)> onReplaceStemFromAgent;
     std::function<void(const StemRefineContext& ctx, const juce::String& stemPrompt, const juce::String& conditioningMode)> onNewStemFromAgent;
+    std::function<bool()> isNeuralStemInFlight;
 
     void triggerAgenticStemRefine(const StemRefineContext& ctx);
+    static juce::String buildAgenticStemRefinePromptForTest(const StemRefineContext& ctx);
     static bool extractStemProposal(const juce::String& reply, juce::String& outStemPrompt, juce::String& outMode);
 
     /** Strip any [Memory: ...] metadata block from visible prose or suggested prompts */
@@ -274,6 +276,7 @@ public:
     static juce::String stripMemoryDiagnosticsForTest(const juce::String& raw);
     static bool extractStemProposalForTest(const juce::String& reply, juce::String& outStemPrompt, juce::String& outMode);
     void simulateStemRefineReplyForTest(const StemRefineContext& ctx, const juce::String& reply);
+    void resetStemActionDebounceForTest() { recentStemProposalClickMs.clear(); }
     static juce::String sanitizeSuggestedPrompt(const juce::String& raw);
     static juce::String sanitizeSuggestedPromptForTest(const juce::String& raw);
 
@@ -571,6 +574,8 @@ private:
     juce::String lastLoginJson;
     juce::String lastRsiModelStatusJson;
     std::unordered_map<std::string, int64_t> recentCardLoginClickMs;
+    static constexpr int64_t kStemProposalDebounceMs = 1500;
+    std::unordered_map<const ChatMessageCard*, int64_t> recentStemProposalClickMs;
     std::unique_ptr<AgentSettingsDialogWindow> settingsWindow;
 
     // Chat thread viewport

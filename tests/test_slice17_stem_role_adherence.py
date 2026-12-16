@@ -318,11 +318,13 @@ def test_g17_role_2_front_loaded_brass_and_all_role_captions() -> None:
     low = brass_cap.lower()
 
     # Front-loaded concrete brass instrument terms appear at the very start before genre/BPM/key
-    assert low.startswith("solo brass horn section, trumpet, trombone, french horn")
-    assert "brass ensemble only" in low
+    assert low.startswith("solo studio brass section, punchy trumpet and trombone riffs")
+    assert "solo brass only" in low
+    assert "swells" not in low
+    assert "breath" not in low
     genre_idx = low.index("g_funk")
     bpm_idx = low.index("90.0 bpm")
-    for token in ("trumpet", "trombone", "french horn", "brass"):
+    for token in ("trumpet", "trombone", "horn", "brass"):
         assert low.index(token) < genre_idx < bpm_idx
 
     # Zero duplicated mode tokens and zero repeated "no drums" negation leakage

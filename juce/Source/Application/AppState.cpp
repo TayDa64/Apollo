@@ -97,6 +97,18 @@ void AppState::loadSettings()
     options.osxLibrarySubFolder = "Application Support";
     
     settings = std::make_unique<juce::PropertiesFile>(getSettingsFile(), options);
+
+    if (settings)
+    {
+        cachedPlanTier = ApolloMonetization::planTierFromString(
+            settings->getValue("planTier", "free"));
+
+        const auto savedFeedUrl = settings->getValue("sponsorFeedUrl", "").trim();
+        cachedSponsorFeedUrl = ApolloMonetization::isSafeHttpsUrl(savedFeedUrl)
+            ? savedFeedUrl
+            : juce::String();
+    }
+    loadSponsorDailyImpressionsFromSettings();
 }
 
 void AppState::saveSettings()
@@ -608,6 +620,187 @@ void AppState::setServerPort(int port)
 {
     if (settings)
         settings->setValue("serverPort", port);
+}
+
+//==============================================================================
+// Commercial Plan Tier, Entitlements & Generation Sponsor Settings (Slice 22.1)
+juce::String AppState::getTodayDateKey()
+{
+    return juce::Time::getCurrentTime().formatted("%Y-%m-%d");
+}
+
+ApolloMonetization::PlanTier AppState::getPlanTier() const
+{
+    if (settings)
+        return ApolloMonetization::planTierFromString(settings->getValue("planTier", ApolloMonetization::planTierToString(cachedPlanTier)));
+    return cachedPlanTier;
+}
+
+void AppState::setPlanTier(ApolloMonetization::PlanTier tier)
+{
+    cachedPlanTier = tier;
+    if (settings)
+    {
+        settings->setValue("planTier", ApolloMonetization::planTierToString(tier));
+        settings->saveIfNeeded();
+    }
+}
+
+ApolloMonetization::EntitlementState AppState::getEntitlementState() const
+{
+    const auto tier = getPlanTier();
+    int64_t balanceMicro = 0;
+    int64_t monthlyGrantMicro = 0;
+    bool sponsorsOnFree = true;
+    bool allowByok = true;
+
+    if (settings)
+    {
+        balanceMicro = (int64_t)settings->getValue("creditsBalanceMicroUsd", "0").getLargeIntValue();
+        monthlyGrantMicro = (int64_t)settings->getValue("monthlyGrantMicroUsd", "0").getLargeIntValue();
+        sponsorsOnFree = settings->getBoolValue("sponsorsEnabled", true);
+        allowByok = settings->getBoolValue("allowByokOverride", true);
+    }
+
+    auto state = ApolloMonetization::EntitlementState::forPlanTier(
+        tier, sponsorsOnFree, balanceMicro, monthlyGrantMicro);
+    state.allowByokOverride = allowByok;
+    state.normalize();
+    return state;
+}
+
+bool AppState::shouldShowGenerationSponsors() const
+{
+    return getEntitlementState().shouldShowSponsors();
+}
+
+juce::String AppState::getSponsorFeedUrl() const
+{
+    if (settings)
+    {
+        const auto saved = settings->getValue("sponsorFeedUrl", cachedSponsorFeedUrl).trim();
+        return ApolloMonetization::isSafeHttpsUrl(saved) ? saved : juce::String();
+    }
+    return cachedSponsorFeedUrl;
+}
+
+void AppState::setSponsorFeedUrl(const juce::String& url)
+{
+    const auto trimmed = url.trim();
+    if (trimmed.isEmpty())
+    {
+        cachedSponsorFeedUrl.clear();
+    }
+    else if (ApolloMonetization::isSafeHttpsUrl(trimmed))
+    {
+        cachedSponsorFeedUrl = trimmed;
+    }
+    else
+    {
+        // Reject unsafe non-HTTPS URLs rather than persisting them
+        return;
+    }
+
+    if (settings)
+    {
+        settings->setValue("sponsorFeedUrl", cachedSponsorFeedUrl);
+        settings->saveIfNeeded();
+    }
+}
+
+void AppState::loadSponsorDailyImpressionsFromSettings() const
+{
+    const auto today = getTodayDateKey();
+    sponsorImpressionDateKey = today;
+    sponsorDailyImpressionCounts.clear();
+
+    if (!settings)
+        return;
+
+    const auto rawJson = settings->getValue("sponsorDailyImpressionsJson", "").trim();
+    if (rawJson.isEmpty())
+        return;
+
+    const auto parsed = juce::JSON::parse(rawJson);
+    auto* root = parsed.getDynamicObject();
+    if (root == nullptr)
+        return;
+
+    if (root->getProperty("date").toString().trim() != today)
+        return;
+
+    if (auto* countsObj = root->getProperty("counts").getDynamicObject())
+    {
+        for (const auto& prop : countsObj->getProperties())
+        {
+            const auto slotKey = prop.name.toString().trim();
+            const int count = (int)prop.value;
+            if (slotKey.isNotEmpty() && count > 0)
+                sponsorDailyImpressionCounts[slotKey] = count;
+        }
+    }
+}
+
+void AppState::persistSponsorDailyImpressionsToSettings()
+{
+    if (!settings)
+        return;
+
+    juce::DynamicObject::Ptr countsObj = new juce::DynamicObject();
+    for (const auto& kv : sponsorDailyImpressionCounts)
+    {
+        if (kv.first.isNotEmpty() && kv.second > 0)
+            countsObj->setProperty(kv.first, kv.second);
+    }
+
+    juce::DynamicObject::Ptr root = new juce::DynamicObject();
+    root->setProperty("date", sponsorImpressionDateKey);
+    root->setProperty("counts", juce::var(countsObj.get()));
+
+    settings->setValue("sponsorDailyImpressionsJson", juce::JSON::toString(juce::var(root.get()), true));
+    settings->saveIfNeeded();
+}
+
+int AppState::getSponsorDailyImpressionCount(const juce::String& slotId) const
+{
+    const auto key = slotId.trim();
+    if (key.isEmpty())
+        return 0;
+
+    const auto today = getTodayDateKey();
+    if (sponsorImpressionDateKey != today)
+    {
+        sponsorImpressionDateKey = today;
+        sponsorDailyImpressionCounts.clear();
+    }
+
+    const auto it = sponsorDailyImpressionCounts.find(key);
+    return (it != sponsorDailyImpressionCounts.end()) ? it->second : 0;
+}
+
+int AppState::incrementSponsorDailyImpressionCount(const juce::String& slotId)
+{
+    const auto key = slotId.trim();
+    if (key.isEmpty())
+        return 0;
+
+    const auto today = getTodayDateKey();
+    if (sponsorImpressionDateKey != today)
+    {
+        sponsorImpressionDateKey = today;
+        sponsorDailyImpressionCounts.clear();
+    }
+
+    const int nextCount = ++sponsorDailyImpressionCounts[key];
+    persistSponsorDailyImpressionsToSettings();
+    return nextCount;
+}
+
+void AppState::resetSponsorDailyImpressions()
+{
+    sponsorImpressionDateKey = getTodayDateKey();
+    sponsorDailyImpressionCounts.clear();
+    persistSponsorDailyImpressionsToSettings();
 }
 
 //==============================================================================

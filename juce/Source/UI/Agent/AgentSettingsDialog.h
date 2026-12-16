@@ -17,6 +17,8 @@
 #pragma once
 
 #include <juce_gui_basics/juce_gui_basics.h>
+#include "../../Application/SponsorFeedTypes.h"
+#include <cstdint>
 #include <functional>
 
 class AgentBridgeClient;
@@ -44,7 +46,19 @@ public:
     AgentBridgeClient* getAgentBridgeClient() const { return bridgeClient; }
 
     void selectProvidersTab();
+    void selectUsagePrivacyTab();
     void focusNeuralStemsSection();
+
+    // Slice 22.1: Commercial Plan Tier, Apollo API Credits & Sponsor Feed controls
+    void setCommercialPlanState(ApolloMonetization::PlanTier tier,
+                                const juce::String& sponsorFeedUrl,
+                                int64_t creditsBalanceMicroUsd = 0);
+    ApolloMonetization::PlanTier getSelectedPlanTier() const;
+    juce::String getSponsorFeedUrlInput() const;
+    juce::String getGatewayCreditsSummaryText() const;
+    void setPlanTierForTesting(ApolloMonetization::PlanTier tier);
+    void setSponsorFeedUrlForTesting(const juce::String& url);
+    void triggerSaveCommercialPlanForTesting();
 
     // Slice 16.2: Providers scroll-lock headless test helpers
     int getProvidersScrollYForTest() const;
@@ -153,6 +167,8 @@ public:
     std::function<void(const juce::String& backend,
                        const juce::String& endpointUrl,
                        const juce::String& modelId)> onNeuralStemConfigSaved;
+    std::function<void(ApolloMonetization::PlanTier tier)> onPlanTierChanged;
+    std::function<void(const juce::String& feedUrl)> onSponsorFeedUrlChanged;
 
 private:
     class ProvidersAuthTab;

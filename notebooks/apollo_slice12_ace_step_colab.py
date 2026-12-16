@@ -159,9 +159,9 @@ STEM_FINAL_SILENCE_RMS_DBFS = -55.0
 # target instrument rather than leaking piano/keys from the conditioning bed.
 ROLE_PROMPTS: Dict[str, str] = {
     "brass": (
-        "solo brass horn section, trumpet, trombone, french horn, "
-        "warm punchy brassy horn swells, bold brass stabs, brass ensemble only, "
-        "bright metallic brassy attack, crisp breath articulation"
+        "solo studio brass section, punchy trumpet and trombone riffs, "
+        "crisp brass stabs and melodic phrasing, dry close-mic acoustic horn tone, "
+        "solo brass only"
     ),
     "strings": (
         "solo orchestral string section, violin, viola, cello, "
@@ -546,6 +546,118 @@ def compute_ace_step_a2a_params(
     }
 
 
+_DEMUCS_KNOWN_CHECKPOINT_PREFIXES: Dict[str, Tuple[str, ...]] = {
+    "htdemucs_6s": ("5c90dfd2", "htdemucs_6s"),
+    "htdemucs": ("955717e8", "htdemucs"),
+    "htdemucs_ft": ("f7e0c4bc", "d12395a8", "92cfc3b6", "04573f0d", "htdemucs_ft"),
+    "mdx_extra": ("0d19c1c6", "7ecf8ec1", "c511e2ab", "7d865c68", "mdx_extra"),
+    "mdx_extra_q": ("83fc094f", "464b36d7", "14fc6a69", "7fd6ef75", "mdx_extra_q"),
+}
+_DEMUCS_SEPARATOR_CACHE: Dict[Tuple[str, int], Any] = {}
+_DEMUCS_SEPARATOR_LOCK = threading.Lock()
+
+
+def _is_truthy_env(name: str, default: str = "0") -> bool:
+    raw = os.environ.get(name, default)
+    return str(raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_real_demucs_separator(separator_cls: Any) -> bool:
+    mod_name = str(getattr(separator_cls, "__module__", "") or "")
+    return mod_name == "demucs" or mod_name.startswith("demucs.")
+
+
+def _demucs_checkpoint_dirs(torch_mod: Any = None) -> list[Path]:
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            dirs.append(p)
+
+    t_mod = torch_mod
+    if t_mod is None:
+        try:
+            import torch as _torch  # type: ignore[import-not-found]
+
+            t_mod = _torch
+        except ImportError:
+            t_mod = None
+
+    if t_mod is not None:
+        hub_mod = getattr(t_mod, "hub", None)
+        get_dir_fn = getattr(hub_mod, "get_dir", None)
+        if callable(get_dir_fn):
+            try:
+                hub_dir = get_dir_fn()
+                if hub_dir:
+                    _add(Path(str(hub_dir)) / "checkpoints")
+            except Exception:
+                pass
+
+    torch_home = os.environ.get("TORCH_HOME", "").strip()
+    if torch_home:
+        _add(Path(torch_home) / "hub" / "checkpoints")
+
+    try:
+        _add(Path.home() / ".cache" / "torch" / "hub" / "checkpoints")
+    except Exception:
+        pass
+
+    return dirs
+
+
+def _is_demucs_model_cached(model_name: str, *, torch_mod: Any = None) -> bool:
+    """Return True iff local torch-hub checkpoints contain weights for ``model_name``."""
+    norm_model = str(model_name or "htdemucs_6s").strip().lower()
+    if not norm_model:
+        return False
+    prefixes = _DEMUCS_KNOWN_CHECKPOINT_PREFIXES.get(norm_model, (norm_model,))
+    valid_exts = {".th", ".pt", ".ckpt", ".safetensors"}
+    for ckpt_dir in _demucs_checkpoint_dirs(torch_mod=torch_mod):
+        try:
+            if not ckpt_dir.is_dir():
+                continue
+            for entry in ckpt_dir.iterdir():
+                if not entry.is_file() or entry.suffix.lower() not in valid_exts:
+                    continue
+                name_low = entry.name.lower()
+                if any(name_low.startswith(pref) or pref in name_low for pref in prefixes):
+                    try:
+                        if entry.stat().st_size > 0:
+                            return True
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return False
+
+
+def _get_demucs_separator(demucs_api_mod: Any, torch_mod: Any, model_name: str) -> Optional[Any]:
+    """Return a cached Demucs ``Separator`` or ``None`` (offline fast-fail) when uncached."""
+    separator_cls = getattr(demucs_api_mod, "Separator", None)
+    if separator_cls is None:
+        return None
+    norm_model = str(model_name or "htdemucs_6s").strip()
+    if _is_real_demucs_separator(separator_cls):
+        if not _is_demucs_model_cached(norm_model, torch_mod=torch_mod):
+            allow_download = _is_truthy_env("APOLLO_DEMUCS_ALLOW_DOWNLOAD", "0")
+            offline_forced = _is_truthy_env("HF_HUB_OFFLINE", "0")
+            if (not allow_download) or offline_forced:
+                return None
+
+    cache_key = (norm_model, id(separator_cls))
+    with _DEMUCS_SEPARATOR_LOCK:
+        sep = _DEMUCS_SEPARATOR_CACHE.get(cache_key)
+        if sep is not None:
+            return sep
+        sep = separator_cls(model=norm_model)
+        _DEMUCS_SEPARATOR_CACHE[cache_key] = sep
+        return sep
+
+
 def _to_cpu_detached(tensor: Any) -> Any:
     """Safely detach and move a tensor-like object to CPU before arithmetic or PCM encoding."""
     if hasattr(tensor, "detach"):
@@ -589,6 +701,10 @@ def strip_bleed_with_demucs(
         return wav_bytes, False
 
     try:
+        separator = _get_demucs_separator(demucs.api, torch, "htdemucs_6s")
+        if separator is None:
+            return wav_bytes, False
+
         nchannels, sampwidth, sample_rate, nframes = _inspect_wav_header(wav_bytes)
         if nframes <= 0 or nchannels < 1 or sample_rate < 1:
             return wav_bytes, False
@@ -599,7 +715,6 @@ def strip_bleed_with_demucs(
         if wav_tensor.shape[0] == 1:
             wav_tensor = wav_tensor.repeat(2, 1)
 
-        separator = demucs.api.Separator(model="htdemucs_6s")
         origin, separated = separator.separate_tensor(wav_tensor, sr=sample_rate)
         origin_cpu = _to_cpu_detached(origin if origin is not None else wav_tensor)
         separated_cpu = {k: _to_cpu_detached(v) for k, v in separated.items() if v is not None}
@@ -1752,6 +1867,9 @@ class AceStepRuntime:
             return wav_bytes, False
 
         model_name = "htdemucs_6s" if norm_role in ("guitar", "brass", "strings", "woodwinds") else "htdemucs"
+        separator = _get_demucs_separator(demucs.api, torch, model_name)
+        if separator is None:
+            return wav_bytes, False
         try:
             nchannels, sampwidth, sample_rate, nframes = _inspect_wav_header(wav_bytes)
             with wave.open(io.BytesIO(wav_bytes), "rb") as reader:
@@ -1761,7 +1879,6 @@ class AceStepRuntime:
             if wav_tensor.shape[0] == 1:
                 wav_tensor = wav_tensor.repeat(2, 1)
 
-            separator = demucs.api.Separator(model=model_name)
             origin, separated = separator.separate_tensor(wav_tensor, sr=sample_rate)
             origin_cpu = _to_cpu_detached(origin if origin is not None else wav_tensor)
             separated_cpu = {k: _to_cpu_detached(v) for k, v in separated.items() if v is not None}
@@ -1850,11 +1967,15 @@ class AceStepRuntime:
                 target_sample_rate = int(payload.get("sample_rate", 44100))
                 guidance_scale = float(payload.get("guidance_scale", 7.5))
                 seed_raw = payload.get("seed")
-                if seed_raw is None:
-                    digest = hashlib.sha256(f"{caption}:{duration_seconds}".encode("utf-8")).hexdigest()
-                    seed = int(digest[:8], 16)
-                else:
-                    seed = int(seed_raw)
+                seed_val: Optional[int] = None
+                if seed_raw is not None and not isinstance(seed_raw, bool):
+                    try:
+                        parsed_seed = int(seed_raw)
+                        if parsed_seed > 0:
+                            seed_val = parsed_seed
+                    except (TypeError, ValueError):
+                        seed_val = None
+                seed = seed_val if seed_val is not None else (secrets.randbelow(0x7FFFFFFF) + 1)
 
                 cond_b64 = payload.get("conditioning_audio_base64")
                 cond_mode_raw = payload.get("conditioning_mode")
@@ -2024,6 +2145,7 @@ class AceStepRuntime:
                             f"(peak={final_peak_dbfs:.1f} dBFS, rms={final_rms_dbfs:.1f} dBFS)"
                         )
                     metadata: Dict[str, Any] = {
+                        "seed": int(seed),
                         "effective_infer_step": int(a2a["effective_infer_step"]),
                         "effective_guidance_scale": float(a2a["effective_guidance_scale"]),
                         "guidance_interval": float(a2a["guidance_interval"]),

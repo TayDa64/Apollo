@@ -2666,6 +2666,12 @@ void PromptPanel::openAgentSettingsDialog(bool focusProvidersTab)
         content.onRegistryGetRequested = [this]() {
             listeners.call(&PromptPanel::Listener::agentRegistryGetRequested);
         };
+        content.onPlanTierChanged = [this](ApolloMonetization::PlanTier tier) {
+            appState.setPlanTier(tier);
+        };
+        content.onSponsorFeedUrlChanged = [this](const juce::String& url) {
+            appState.setSponsorFeedUrl(url);
+        };
         content.onRefreshRsiModelStatus = refreshRsiModelStatus;
         content.onRefreshRequested = [this, refreshRsiModelStatus]() {
             listeners.call(&PromptPanel::Listener::agentSettingsGetRequested);
@@ -2682,6 +2688,11 @@ void PromptPanel::openAgentSettingsDialog(bool focusProvidersTab)
 
     if (focusProvidersTab)
         settingsWindow->getContent().selectProvidersTab();
+
+    settingsWindow->getContent().setCommercialPlanState(
+        appState.getPlanTier(),
+        appState.getSponsorFeedUrl(),
+        appState.getEntitlementState().creditsBalanceMicroUsd);
 
     if (lastSettingsJson.isNotEmpty())
         settingsWindow->getContent().updateSettingsJson(lastSettingsJson);
@@ -4345,6 +4356,7 @@ void PromptPanel::renderPersistedThread(const juce::String& threadId)
     chatCards.clear();
     lastActivePrompt.clear();
     pendingStemRefineContexts.clear();
+    recentStemProposalClickMs.clear();
     hasActiveStemRefineCtx = false;
     isAgentStreaming = false;
     activeStreamRequestId.clear();
@@ -4823,6 +4835,76 @@ void PromptPanel::triggerAskAgent()
     listeners.call(&PromptPanel::Listener::agentChatRequested, req);
 }
 
+juce::String PromptPanel::buildAgenticStemRefinePromptForTest(const StemRefineContext& ctx)
+{
+    StemRefineContext resolvedCtx = ctx;
+    const juce::String normCtxMode = normalizeStemConditioningMode(resolvedCtx.conditioningMode);
+    resolvedCtx.conditioningMode = normCtxMode.isNotEmpty() ? normCtxMode : juce::String("prompt_only");
+
+    if (resolvedCtx.startBar < 1)
+        resolvedCtx.startBar = 1;
+    if (resolvedCtx.durationBars < 1)
+        resolvedCtx.durationBars = 16;
+
+    const int startBar = resolvedCtx.startBar;
+    const int durBars = resolvedCtx.durationBars;
+    const int endBar = startBar + durBars - 1;
+
+    const juce::String stemLabel = resolvedCtx.trackName.trim().isNotEmpty()
+        ? resolvedCtx.trackName.trim()
+        : (resolvedCtx.role.trim().isNotEmpty()
+            ? ("Neural " + resolvedCtx.role.trim())
+            : juce::String("Neural Stem"));
+    const juce::String directionText = resolvedCtx.userDirection.trim().isNotEmpty()
+        ? resolvedCtx.userDirection.trim()
+        : juce::String("Brainstorm a musical stem fitting this arrangement");
+
+    juce::String structuredPrompt;
+    structuredPrompt << "[STEM REFINE REQUEST]\n";
+    if (resolvedCtx.songGenre.trim().isNotEmpty())
+        structuredPrompt << "Genre: " << resolvedCtx.songGenre.trim() << "\n";
+    if (resolvedCtx.songBpm > 0)
+        structuredPrompt << "Tempo: " << juce::String(resolvedCtx.songBpm) << " BPM\n";
+    const juce::String keyAndMode = (resolvedCtx.songKey.trim() + " " + resolvedCtx.songMode.trim()).trim();
+    if (keyAndMode.isNotEmpty())
+        structuredPrompt << "Key/Mode: " << keyAndMode << "\n";
+    if (resolvedCtx.songPrompt.trim().isNotEmpty())
+        structuredPrompt << "Song Prompt: " << resolvedCtx.songPrompt.trim() << "\n";
+    if (resolvedCtx.songSectionsSummary.trim().isNotEmpty())
+        structuredPrompt << "Section Map: " << resolvedCtx.songSectionsSummary.trim() << "\n";
+    if (resolvedCtx.activeTracksSummary.trim().isNotEmpty())
+        structuredPrompt << "Active Tracks: " << resolvedCtx.activeTracksSummary.trim() << "\n";
+
+    structuredPrompt << "Target Stem: " << stemLabel;
+    if (resolvedCtx.role.trim().isNotEmpty())
+        structuredPrompt << " (Role: " << resolvedCtx.role.trim() << ")";
+    structuredPrompt << "\n";
+    structuredPrompt << "Bar Range: Bars " << juce::String(startBar) << "-" << juce::String(endBar)
+                     << " (" << juce::String(durBars) << " bars)\n";
+    structuredPrompt << "Current Conditioning Mode: " << resolvedCtx.conditioningMode << "\n";
+    if (resolvedCtx.approxLufs > -119.0f || resolvedCtx.peakDbfs > -119.0f)
+    {
+        structuredPrompt << "Stem Loudness: "
+                         << juce::String(resolvedCtx.approxLufs, 1) << " LUFS, Peak "
+                         << juce::String(resolvedCtx.peakDbfs, 1) << " dBFS\n";
+    }
+    structuredPrompt << "Producer Direction: " << directionText << "\n\n";
+    structuredPrompt << "ACE-Step Acoustic Tag Discipline (STRICT):\n";
+    structuredPrompt << "- For brass, leads, guitars, and melodic solos, AVOID pad-triggering words: "
+                        "\"swells\", \"breathing\", \"warm pad\", \"atmospheric\", \"ambient wash\", \"heavy reverb\".\n";
+    structuredPrompt << "- Use dry, concrete, rhythmic studio instrument phrasing with clear articulations and rests "
+                        "(e.g., \"solo jazz trumpet and trombone, crisp brass stabs, syncopated horn riff, dry close-mic studio recording\").\n";
+    structuredPrompt << "- Default STEM_MODE: prompt_only for melodic solo roles "
+                        "(brass, lead, solo, strings, woodwinds, guitar, synth_lead) unless the user explicitly requests "
+                        "drums+bass pocket lock (drums_bass_only).\n\n";
+    structuredPrompt << "Reason briefly through the song structure, genre, tempo, key, and stem role, "
+                        "explain why your proposed stem fits musically without clashing with the active tracks, "
+                        "and end your response with these exact two lines:\n";
+    structuredPrompt << "STEM_PROMPT: <single clean ACE-Step stem prompt describing ONLY the target instrument, dry studio phrasing, register, articulations, rests, and musical fit>\n";
+    structuredPrompt << "STEM_MODE: <prompt_only or drums_bass_only>";
+    return structuredPrompt;
+}
+
 void PromptPanel::triggerAgenticStemRefine(const StemRefineContext& ctx)
 {
     if (collapsed)
@@ -4885,41 +4967,8 @@ void PromptPanel::triggerAgenticStemRefine(const StemRefineContext& ctx)
     ts.updateThreadMetadata(activeThreadId, getSelectedProviderId(), agencyMode);
     persistThreadsAfterMutation();
 
-    juce::String structuredPrompt;
-    structuredPrompt << "[STEM REFINE REQUEST]\n";
-    if (resolvedCtx.songGenre.trim().isNotEmpty())
-        structuredPrompt << "Genre: " << resolvedCtx.songGenre.trim() << "\n";
-    if (resolvedCtx.songBpm > 0)
-        structuredPrompt << "Tempo: " << juce::String(resolvedCtx.songBpm) << " BPM\n";
     const juce::String keyAndMode = (resolvedCtx.songKey.trim() + " " + resolvedCtx.songMode.trim()).trim();
-    if (keyAndMode.isNotEmpty())
-        structuredPrompt << "Key/Mode: " << keyAndMode << "\n";
-    if (resolvedCtx.songPrompt.trim().isNotEmpty())
-        structuredPrompt << "Song Prompt: " << resolvedCtx.songPrompt.trim() << "\n";
-    if (resolvedCtx.songSectionsSummary.trim().isNotEmpty())
-        structuredPrompt << "Section Map: " << resolvedCtx.songSectionsSummary.trim() << "\n";
-    if (resolvedCtx.activeTracksSummary.trim().isNotEmpty())
-        structuredPrompt << "Active Tracks: " << resolvedCtx.activeTracksSummary.trim() << "\n";
-
-    structuredPrompt << "Target Stem: " << stemLabel;
-    if (resolvedCtx.role.trim().isNotEmpty())
-        structuredPrompt << " (Role: " << resolvedCtx.role.trim() << ")";
-    structuredPrompt << "\n";
-    structuredPrompt << "Bar Range: Bars " << juce::String(startBar) << "-" << juce::String(endBar)
-                     << " (" << juce::String(durBars) << " bars)\n";
-    structuredPrompt << "Current Conditioning Mode: " << resolvedCtx.conditioningMode << "\n";
-    if (resolvedCtx.approxLufs > -119.0f || resolvedCtx.peakDbfs > -119.0f)
-    {
-        structuredPrompt << "Stem Loudness: "
-                         << juce::String(resolvedCtx.approxLufs, 1) << " LUFS, Peak "
-                         << juce::String(resolvedCtx.peakDbfs, 1) << " dBFS\n";
-    }
-    structuredPrompt << "Producer Direction: " << directionText << "\n\n";
-    structuredPrompt << "Reason briefly through the song structure, genre, tempo, key, and stem role, "
-                        "explain why your proposed stem fits musically without clashing with the active tracks, "
-                        "and end your response with these exact two lines:\n";
-    structuredPrompt << "STEM_PROMPT: <single clean ACE-Step stem prompt describing ONLY the target instrument, phrasing, register, dynamics, and musical fit>\n";
-    structuredPrompt << "STEM_MODE: <prompt_only or drums_bass_only>";
+    const juce::String structuredPrompt = buildAgenticStemRefinePromptForTest(resolvedCtx);
 
     AgentChatRequest req;
     req.generateRequestId();
@@ -5107,6 +5156,7 @@ void PromptPanel::clearChatThread()
     chatCards.clear();
     lastActivePrompt.clear();
     pendingStemRefineContexts.clear();
+    recentStemProposalClickMs.clear();
     hasActiveStemRefineCtx = false;
     isAgentStreaming = false;
     activeStreamRequestId.clear();
@@ -5781,15 +5831,35 @@ void PromptPanel::applyAgentReplyOnMessageThread(const AgentChatReply& reply)
         const StemRefineContext ctxCopy = stemRefineCtx;
         const juce::String stemPromptCopy = resolvedStemPrompt;
         const juce::String stemModeCopy = resolvedStemMode;
-        card->onPrimaryAction = [safeThis, ctxCopy, stemPromptCopy, stemModeCopy, makeFeedbackEmitter]() {
+        const ChatMessageCard* cardKey = card;
+        auto canTriggerStemAction = [safeThis, cardKey]() -> bool {
             if (safeThis == nullptr)
+                return false;
+            if (safeThis->isNeuralStemInFlight && safeThis->isNeuralStemInFlight())
+            {
+                safeThis->showStatusNotice("Neural Stem", "Stem generation already in progress...");
+                return false;
+            }
+            const int64_t nowMs = juce::Time::currentTimeMillis();
+            if (auto it = safeThis->recentStemProposalClickMs.find(cardKey);
+                it != safeThis->recentStemProposalClickMs.end()
+                && (nowMs - it->second) < kStemProposalDebounceMs)
+            {
+                safeThis->showStatusNotice("Neural Stem", "Stem generation already in progress...");
+                return false;
+            }
+            safeThis->recentStemProposalClickMs[cardKey] = nowMs;
+            return true;
+        };
+        card->onPrimaryAction = [safeThis, ctxCopy, stemPromptCopy, stemModeCopy, makeFeedbackEmitter, canTriggerStemAction]() {
+            if (!canTriggerStemAction())
                 return;
             makeFeedbackEmitter("kept", 1);
             if (auto cb = safeThis->onReplaceStemFromAgent)
                 cb(ctxCopy, stemPromptCopy, stemModeCopy);
         };
-        card->onSecondaryAction = [safeThis, ctxCopy, stemPromptCopy, stemModeCopy, makeFeedbackEmitter]() {
-            if (safeThis == nullptr)
+        card->onSecondaryAction = [safeThis, ctxCopy, stemPromptCopy, stemModeCopy, makeFeedbackEmitter, canTriggerStemAction]() {
+            if (!canTriggerStemAction())
                 return;
             makeFeedbackEmitter("kept", 1);
             if (auto cb = safeThis->onNewStemFromAgent)

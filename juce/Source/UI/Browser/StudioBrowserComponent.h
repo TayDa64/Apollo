@@ -37,6 +37,7 @@
  #include <juce_gui_extra/juce_gui_extra.h>
 #endif
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -57,6 +58,14 @@ public:
         juce::String label;
         juce::String url;
     };
+
+    struct BrowserTab
+    {
+        juce::String title;
+        juce::String url;
+    };
+
+    static constexpr int kMaxBrowserTabs = 8;
 
     struct SamplerCaptureSelection
     {
@@ -121,6 +130,22 @@ public:
 
     /** Navigate the Web sub-tab (returns false if URL is blocked/invalid). */
     bool navigateToUrl(const juce::String& rawInput);
+
+    //==========================================================================
+    // Slice 22.1: Lightweight multi-tab helper (shares single lazy WebView2)
+    /** Open URL in a new browser tab (or activate existing tab if URL already open).
+        Validates http/https strictly via normalizeUrl(); returns false on unsafe/invalid URLs. */
+    bool openUrlInNewTab(const juce::String& url, const juce::String& title = {});
+
+    int getTabCount() const noexcept { return static_cast<int>(tabs.size()); }
+    int getActiveTabIndex() const noexcept { return activeTabIndex; }
+    juce::String getActiveTabUrl() const;
+    juce::String getActiveTabTitle() const;
+    juce::String getTabTitle(int index) const;
+    juce::String getTabUrl(int index) const;
+    bool isTabStripVisible() const noexcept;
+    void selectTab(int index);
+    void closeTab(int index);
 
     /** Sync a live URL observed from SPA navigation (e.g. YouTube history.pushState). */
     bool syncLiveWebUrlFromBrowser(const juce::String& liveUrl);
@@ -275,6 +300,9 @@ private:
     void installSandboxEvalBridge();
     void setupDefaultBookmarks();
     void rebuildBookmarkButtons();
+    static juce::String deriveTabTitle(const juce::String& normalizedUrl, const juce::String& explicitTitle = {});
+    void syncActiveTabUrl(const juce::String& normalizedUrl, bool updateTitleOnHostChange);
+    void updateTabStripAppearance();
     void ensureWebInstanceCreated();
     void ensureSandboxInstanceCreated();
     void updateSubTabAppearance();
@@ -329,6 +357,10 @@ private:
     juce::String currentSandboxUrl;
     juce::String lastErrorMessage;
 
+    // Slice 22.1: Lightweight multi-tab model (1 default tab; strip hidden when tabs.size() <= 1)
+    std::vector<BrowserTab> tabs;
+    int activeTabIndex = 0;
+
     // Live <video>/<audio> probe snapshot & In/Out section pickers (Web sub-tab)
     LiveMediaSnapshot lastMediaSnapshot;
     juce::String lastCanonicalVideoKey;
@@ -336,6 +368,10 @@ private:
     bool hasMarkedOut = false;
     double markedInSeconds = 0.0;
     double markedOutSeconds = 0.0;
+
+    // Top tab strip (hidden unless Web sub-tab has > 1 tab)
+    std::array<juce::TextButton, kMaxBrowserTabs> tabTitleButtons;
+    std::array<juce::TextButton, kMaxBrowserTabs> tabCloseButtons;
 
     // Top bar: sub-tabs + nav + address bar + pop-out
     juce::TextButton webSubTabButton { "Web" };

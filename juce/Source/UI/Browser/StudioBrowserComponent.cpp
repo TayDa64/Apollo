@@ -19,6 +19,7 @@
 
 namespace
 {
+constexpr int kTabStripHeight = 28;
 constexpr int kRow1Height = 32;
 constexpr int kRow2Height = 30;
 constexpr int kRow3Height = 30;
@@ -175,6 +176,25 @@ int measureButtonWidth(const juce::String& label, int minWidth = 28, int padX = 
     const auto bounds = ga.getBoundingBox(0, -1, false);
     const int textW = juce::roundToInt(std::ceil(bounds.getWidth()));
     return juce::jmax(minWidth, textW + padX);
+}
+
+juce::String extractUrlHostLower(const juce::String& normalizedUrl)
+{
+    const int schemeEnd = normalizedUrl.indexOf("://");
+    if (schemeEnd < 0)
+        return {};
+    const int hostStart = schemeEnd + 3;
+    int hostEnd = normalizedUrl.length();
+    for (int i = hostStart; i < normalizedUrl.length(); ++i)
+    {
+        const auto ch = normalizedUrl[i];
+        if (ch == '/' || ch == '?' || ch == '#')
+        {
+            hostEnd = i;
+            break;
+        }
+    }
+    return normalizedUrl.substring(hostStart, hostEnd).toLowerCase();
 }
 
 juce::String extractQueryParamValue(const juce::String& query, const juce::String& keyName)
@@ -507,6 +527,31 @@ StudioBrowserComponent::StudioBrowserComponent()
 
     setupDefaultBookmarks();
 
+    // Initialize default single Web tab (tab strip stays hidden while tabs.size() <= 1)
+    tabs.push_back({ deriveTabTitle(currentWebUrl), currentWebUrl });
+    activeTabIndex = 0;
+
+    for (int i = 0; i < kMaxBrowserTabs; ++i)
+    {
+        auto& titleBtn = tabTitleButtons[static_cast<size_t>(i)];
+        titleBtn.setClickingTogglesState(false);
+        titleBtn.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+        titleBtn.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+        titleBtn.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+        titleBtn.onClick = [this, i]() { selectTab(i); };
+        addChildComponent(titleBtn);
+
+        auto& closeBtn = tabCloseButtons[static_cast<size_t>(i)];
+        closeBtn.setButtonText("x");
+        closeBtn.setTooltip("Close tab");
+        closeBtn.setClickingTogglesState(false);
+        closeBtn.setColour(juce::TextButton::buttonColourId, AppColours::surfaceAlt);
+        closeBtn.setColour(juce::TextButton::textColourOffId, AppColours::textSecondary);
+        closeBtn.setColour(juce::TextButton::textColourOnId, juce::Colours::white);
+        closeBtn.onClick = [this, i]() { closeTab(i); };
+        addChildComponent(closeBtn);
+    }
+
     // Sub-tab buttons
     auto styleToggleBtn = [](juce::TextButton& btn, const juce::String& tip) {
         btn.setClickingTogglesState(false);
@@ -645,6 +690,7 @@ StudioBrowserComponent::StudioBrowserComponent()
     rebuildBookmarkButtons();
     lastCanonicalVideoKey = extractCanonicalVideoKey(currentWebUrl);
     updateSamplerMarkButtonAppearance(false);
+    updateTabStripAppearance();
     updateSubTabAppearance();
     updateAttachButtonAppearance();
     updateSandboxStatusBanner();
@@ -1400,6 +1446,7 @@ bool StudioBrowserComponent::syncLiveWebUrlFromBrowser(const juce::String& liveU
 
     const bool urlChanged = (normalized != currentWebUrl);
     currentWebUrl = normalized;
+    syncActiveTabUrl(normalized, true);
 
     if (activeSubTab == SubTab::Web && !addressBar.hasKeyboardFocus(true))
     {
@@ -1560,6 +1607,7 @@ bool StudioBrowserComponent::navigateToUrl(const juce::String& rawInput)
     lastCanonicalVideoKey = nextCanonical;
 
     currentWebUrl = normalized;
+    syncActiveTabUrl(normalized, true);
     if (activeSubTab == SubTab::Web)
         addressBar.setText(currentWebUrl, juce::dontSendNotification);
 
@@ -1574,6 +1622,275 @@ bool StudioBrowserComponent::navigateToUrl(const juce::String& rawInput)
 
     notifyAttachedUrlIfEnabled();
     return true;
+}
+
+juce::String StudioBrowserComponent::deriveTabTitle(const juce::String& normalizedUrl,
+                                                    const juce::String& explicitTitle)
+{
+    const auto trimmedTitle = explicitTitle.trim();
+    if (trimmedTitle.isNotEmpty())
+        return trimmedTitle.substring(0, 48);
+
+    auto host = extractUrlHostLower(normalizedUrl);
+    if (host.startsWith("www."))
+        host = host.substring(4);
+
+    if (host == "youtube.com" || host == "youtu.be" || host == "m.youtube.com")
+        return "YouTube";
+    if (host == "splice.com")
+        return "Splice";
+    if (host == "freesound.org")
+        return "Freesound";
+    if (host.startsWith("127.0.0.1:") || host.startsWith("localhost:"))
+        return "Apollo Local";
+    if (host.isNotEmpty())
+        return host.substring(0, 48);
+
+    return "Tab";
+}
+
+void StudioBrowserComponent::syncActiveTabUrl(const juce::String& normalizedUrl, bool updateTitleOnHostChange)
+{
+    if (tabs.empty())
+    {
+        tabs.push_back({ deriveTabTitle(normalizedUrl), normalizedUrl });
+        activeTabIndex = 0;
+        return;
+    }
+
+    activeTabIndex = juce::jlimit(0, static_cast<int>(tabs.size()) - 1, activeTabIndex);
+    auto& tab = tabs[static_cast<size_t>(activeTabIndex)];
+    const auto prevHost = extractUrlHostLower(tab.url);
+    const auto nextHost = extractUrlHostLower(normalizedUrl);
+    tab.url = normalizedUrl;
+    if (tab.title.isEmpty() || (updateTitleOnHostChange && nextHost.isNotEmpty() && nextHost != prevHost))
+        tab.title = deriveTabTitle(normalizedUrl);
+
+    if (tabs.size() > 1)
+        updateTabStripAppearance();
+}
+
+void StudioBrowserComponent::updateTabStripAppearance()
+{
+    const bool showStrip = isTabStripVisible();
+    const int count = juce::jmin(static_cast<int>(tabs.size()), kMaxBrowserTabs);
+
+    for (int i = 0; i < kMaxBrowserTabs; ++i)
+    {
+        auto& titleBtn = tabTitleButtons[static_cast<size_t>(i)];
+        auto& closeBtn = tabCloseButtons[static_cast<size_t>(i)];
+        const bool visible = showStrip && (i < count);
+        titleBtn.setVisible(visible);
+        closeBtn.setVisible(visible);
+
+        if (!visible)
+            continue;
+
+        const auto& tab = tabs[static_cast<size_t>(i)];
+        const bool isActive = (i == activeTabIndex);
+        juce::String displayLabel = tab.title.isNotEmpty() ? tab.title : deriveTabTitle(tab.url);
+        if (displayLabel.length() > 24)
+            displayLabel = displayLabel.substring(0, 21) + "...";
+
+        titleBtn.setButtonText(displayLabel);
+        titleBtn.setTooltip(tab.title.isNotEmpty() ? (tab.title + " - " + tab.url) : tab.url);
+        titleBtn.setColour(juce::TextButton::buttonColourId,
+                           isActive ? AppColours::primary.withAlpha(0.85f) : AppColours::surfaceAlt);
+        titleBtn.setColour(juce::TextButton::textColourOffId,
+                           isActive ? juce::Colours::white : AppColours::textSecondary);
+
+        closeBtn.setColour(juce::TextButton::buttonColourId,
+                           isActive ? AppColours::primary.darker(0.25f) : AppColours::surfaceAlt.darker(0.12f));
+        closeBtn.setColour(juce::TextButton::textColourOffId,
+                           isActive ? juce::Colours::white : AppColours::textSecondary);
+    }
+}
+
+bool StudioBrowserComponent::openUrlInNewTab(const juce::String& url, const juce::String& title)
+{
+    bool safe = false;
+    const auto normalized = normalizeUrl(url, safe);
+    if (!safe || normalized.isEmpty()
+        || (!normalized.startsWithIgnoreCase("https://")
+            && !normalized.startsWithIgnoreCase("http://")))
+    {
+        lastErrorMessage = "Blocked unsafe or invalid URL: " + url.trim().substring(0, 80);
+        if (onStatusMessage)
+            onStatusMessage(lastErrorMessage, true);
+        return false;
+    }
+
+    lastErrorMessage.clear();
+
+    if (tabs.empty())
+    {
+        tabs.push_back({ deriveTabTitle(currentWebUrl), currentWebUrl });
+        activeTabIndex = 0;
+    }
+    else
+    {
+        activeTabIndex = juce::jlimit(0, static_cast<int>(tabs.size()) - 1, activeTabIndex);
+        if (currentWebUrl.isNotEmpty())
+            tabs[static_cast<size_t>(activeTabIndex)].url = currentWebUrl;
+    }
+
+    // If exact URL is already open, activate that tab instead of duplicating.
+    for (int i = 0; i < static_cast<int>(tabs.size()); ++i)
+    {
+        if (tabs[static_cast<size_t>(i)].url == normalized)
+        {
+            if (title.trim().isNotEmpty())
+                tabs[static_cast<size_t>(i)].title = deriveTabTitle(normalized, title);
+            selectTab(i);
+            return true;
+        }
+    }
+
+    // Enforce tab cap while preserving tab 0 (user's primary workspace tab).
+    if (static_cast<int>(tabs.size()) >= kMaxBrowserTabs)
+    {
+        const int evictIndex = (tabs.size() > 1) ? 1 : 0;
+        tabs.erase(tabs.begin() + evictIndex);
+        if (activeTabIndex > evictIndex)
+            --activeTabIndex;
+        else if (activeTabIndex >= static_cast<int>(tabs.size()))
+            activeTabIndex = juce::jmax(0, static_cast<int>(tabs.size()) - 1);
+    }
+
+    tabs.push_back({ deriveTabTitle(normalized, title), normalized });
+    activeTabIndex = static_cast<int>(tabs.size()) - 1;
+
+    if (activeSubTab != SubTab::Web)
+        activeSubTab = SubTab::Web;
+
+    const auto nextCanonical = extractCanonicalVideoKey(normalized);
+    if (lastCanonicalVideoKey.isNotEmpty() && nextCanonical != lastCanonicalVideoKey)
+    {
+        clearSamplerInOutMarks(false);
+        lastMediaSnapshot = {};
+    }
+    lastCanonicalVideoKey = nextCanonical;
+
+    currentWebUrl = normalized;
+    addressBar.setText(currentWebUrl, juce::dontSendNotification);
+
+#if JUCE_WEB_BROWSER
+    if (browserActivated && !pendingReattachOnShow)
+    {
+        ensureWebInstanceCreated();
+        if (webView != nullptr)
+            webView->goToURL(currentWebUrl);
+    }
+#endif
+
+    updateTabStripAppearance();
+    updateSubTabAppearance();
+    updateActivePollTimer();
+    notifyAttachedUrlIfEnabled();
+    resized();
+    repaint();
+    return true;
+}
+
+juce::String StudioBrowserComponent::getActiveTabUrl() const
+{
+    if (activeTabIndex >= 0 && activeTabIndex < static_cast<int>(tabs.size()))
+        return tabs[static_cast<size_t>(activeTabIndex)].url;
+    return currentWebUrl;
+}
+
+juce::String StudioBrowserComponent::getActiveTabTitle() const
+{
+    if (activeTabIndex >= 0 && activeTabIndex < static_cast<int>(tabs.size()))
+        return tabs[static_cast<size_t>(activeTabIndex)].title;
+    return {};
+}
+
+juce::String StudioBrowserComponent::getTabTitle(int index) const
+{
+    if (index >= 0 && index < static_cast<int>(tabs.size()))
+        return tabs[static_cast<size_t>(index)].title;
+    return {};
+}
+
+juce::String StudioBrowserComponent::getTabUrl(int index) const
+{
+    if (index >= 0 && index < static_cast<int>(tabs.size()))
+        return tabs[static_cast<size_t>(index)].url;
+    return {};
+}
+
+bool StudioBrowserComponent::isTabStripVisible() const noexcept
+{
+    return activeSubTab == SubTab::Web && tabs.size() > 1;
+}
+
+void StudioBrowserComponent::selectTab(int index)
+{
+    if (index < 0 || index >= static_cast<int>(tabs.size()))
+        return;
+
+    activeTabIndex = index;
+    const auto targetUrl = tabs[static_cast<size_t>(activeTabIndex)].url;
+
+    if (activeSubTab != SubTab::Web)
+        activeSubTab = SubTab::Web;
+
+    const bool urlChanged = (targetUrl != currentWebUrl);
+    const auto nextCanonical = extractCanonicalVideoKey(targetUrl);
+    if (lastCanonicalVideoKey.isNotEmpty() && nextCanonical != lastCanonicalVideoKey)
+    {
+        clearSamplerInOutMarks(false);
+        lastMediaSnapshot = {};
+    }
+    lastCanonicalVideoKey = nextCanonical;
+
+    currentWebUrl = targetUrl;
+    addressBar.setText(currentWebUrl, juce::dontSendNotification);
+
+#if JUCE_WEB_BROWSER
+    if (browserActivated && !pendingReattachOnShow)
+    {
+        ensureWebInstanceCreated();
+        if (webView != nullptr && targetUrl.isNotEmpty())
+            webView->goToURL(targetUrl);
+    }
+#endif
+
+    updateTabStripAppearance();
+    updateSubTabAppearance();
+    updateActivePollTimer();
+    if (urlChanged)
+        notifyAttachedUrlIfEnabled();
+    resized();
+    repaint();
+}
+
+void StudioBrowserComponent::closeTab(int index)
+{
+    if (tabs.size() <= 1)
+        return;
+    if (index < 0 || index >= static_cast<int>(tabs.size()))
+        return;
+
+    const bool wasActive = (index == activeTabIndex);
+    tabs.erase(tabs.begin() + index);
+
+    if (index < activeTabIndex)
+        --activeTabIndex;
+    else if (activeTabIndex >= static_cast<int>(tabs.size()))
+        activeTabIndex = static_cast<int>(tabs.size()) - 1;
+
+    if (wasActive)
+    {
+        selectTab(activeTabIndex);
+        return;
+    }
+
+    updateTabStripAppearance();
+    updateSubTabAppearance();
+    resized();
+    repaint();
 }
 
 void StudioBrowserComponent::goBack()
@@ -2198,6 +2515,7 @@ void StudioBrowserComponent::updateSubTabAppearance()
     attachUrlButton.setVisible(isWeb);
     askAgentButton.setVisible(isWeb);
     sandboxStatusLabel.setVisible(!isWeb);
+    updateTabStripAppearance();
 
 #if JUCE_WEB_BROWSER
     const bool hasActiveView = isWeb ? (webView != nullptr) : (sandboxView != nullptr);
@@ -2311,6 +2629,8 @@ int StudioBrowserComponent::computeChromeHeightForWidth(int width) const
     if (activeSubTab == SubTab::Sandbox)
         return kRow1Height;
 
+    const int tabStripH = isTabStripVisible() ? kTabStripHeight : 0;
+
     const int markInW = measureButtonWidth(markInButton.getButtonText(), 34, 16);
     const int markOutW = measureButtonWidth(markOutButton.getButtonText(), 40, 16);
     const int samplerW = measureButtonWidth(sendToSamplerButton.getButtonText(), 118, 26);
@@ -2324,7 +2644,7 @@ int StudioBrowserComponent::computeChromeHeightForWidth(int width) const
         leftNeededW += measureButtonWidth(btn->getButtonText(), 64, 24) + 4;
 
     const bool wrapSecondRow = (width < (leftNeededW + bridgesTotalW + 24));
-    return kRow1Height + kRow2Height + (wrapSecondRow ? kRow3Height : 0);
+    return tabStripH + kRow1Height + kRow2Height + (wrapSecondRow ? kRow3Height : 0);
 }
 
 //==============================================================================
@@ -2337,11 +2657,14 @@ void StudioBrowserComponent::paint(juce::Graphics& g)
     g.setColour(AppColours::surface);
     g.fillRect(topChrome);
 
+    const int tabStripH = isTabStripVisible() ? kTabStripHeight : 0;
     g.setColour(AppColours::border);
-    if (chromeH > kRow1Height)
-        g.drawHorizontalLine(kRow1Height, 0.0f, (float)getWidth());
-    if (chromeH > kRow1Height + kRow2Height)
-        g.drawHorizontalLine(kRow1Height + kRow2Height, 0.0f, (float)getWidth());
+    if (tabStripH > 0)
+        g.drawHorizontalLine(tabStripH, 0.0f, (float)getWidth());
+    if (chromeH > tabStripH + kRow1Height)
+        g.drawHorizontalLine(tabStripH + kRow1Height, 0.0f, (float)getWidth());
+    if (chromeH > tabStripH + kRow1Height + kRow2Height)
+        g.drawHorizontalLine(tabStripH + kRow1Height + kRow2Height, 0.0f, (float)getWidth());
     g.drawHorizontalLine(chromeH - 1, 0.0f, (float)getWidth());
 }
 
@@ -2350,6 +2673,51 @@ void StudioBrowserComponent::resized()
     auto bounds = getLocalBounds();
     const int totalW = bounds.getWidth();
     const bool isWeb = (activeSubTab == SubTab::Web);
+
+    // Optional compact top tab strip (visible ONLY in Web mode when tabs.size() > 1)
+    if (isTabStripVisible())
+    {
+        auto tabRow = bounds.removeFromTop(kTabStripHeight).reduced(6, 3);
+        const int count = juce::jmin(static_cast<int>(tabs.size()), kMaxBrowserTabs);
+        const int gap = 4;
+        const int closeW = 20;
+        const int availW = juce::jmax(0, tabRow.getWidth() - (count - 1) * gap);
+        const int pillW = juce::jlimit(64, 180, availW / juce::jmax(1, count));
+
+        for (int i = 0; i < kMaxBrowserTabs; ++i)
+        {
+            auto& titleBtn = tabTitleButtons[static_cast<size_t>(i)];
+            auto& closeBtn = tabCloseButtons[static_cast<size_t>(i)];
+            if (i < count && tabRow.getWidth() >= 48)
+            {
+                auto pill = tabRow.removeFromLeft(juce::jmin(pillW, tabRow.getWidth()));
+                auto closeRect = pill.removeFromRight(juce::jmin(closeW, pill.getWidth()));
+                titleBtn.setVisible(true);
+                closeBtn.setVisible(true);
+                titleBtn.setBounds(pill);
+                closeBtn.setBounds(closeRect);
+                if (i + 1 < count && tabRow.getWidth() > gap)
+                    tabRow.removeFromLeft(gap);
+            }
+            else
+            {
+                titleBtn.setVisible(false);
+                closeBtn.setVisible(false);
+                titleBtn.setBounds({});
+                closeBtn.setBounds({});
+            }
+        }
+    }
+    else
+    {
+        for (int i = 0; i < kMaxBrowserTabs; ++i)
+        {
+            tabTitleButtons[static_cast<size_t>(i)].setVisible(false);
+            tabCloseButtons[static_cast<size_t>(i)].setVisible(false);
+            tabTitleButtons[static_cast<size_t>(i)].setBounds({});
+            tabCloseButtons[static_cast<size_t>(i)].setBounds({});
+        }
+    }
 
     // Row 1 (32px)
     auto row1 = bounds.removeFromTop(kRow1Height).reduced(6, 3);

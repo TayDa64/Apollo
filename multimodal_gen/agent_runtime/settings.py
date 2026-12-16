@@ -490,6 +490,183 @@ class RsiSettingsConfig:
 VALID_MODEL_TIERS: Tuple[str, ...] = ("local_e4b", "local_26b", "remote_http")
 DEFAULT_REMOTE_MODEL_ID = "gemma-4-26b-a4b"
 
+VALID_PLAN_TIERS: Tuple[str, ...] = ("free", "pro", "studio")
+DEFAULT_GATEWAY_PROVIDERS: Tuple[str, ...] = ("openai", "anthropic", "xai", "google")
+MIN_SPONSOR_ROTATION_SECONDS: int = 30
+MAX_SPONSOR_ROTATION_SECONDS: int = 300
+MIN_SPONSOR_VIEW_MS: int = 1000
+MAX_SPONSOR_VIEW_MS: int = 10000
+
+
+def is_safe_https_url(url: str) -> bool:
+    """Validate that a URL is strictly ASCII https:// with a valid host and no control/whitespace chars."""
+    if not isinstance(url, str) or not url:
+        return False
+    for ch in url:
+        code = ord(ch)
+        if code <= 0x20 or code >= 0x7F:
+            return False
+    if not url.lower().startswith("https://"):
+        return False
+    rest = url[8:]
+    if not rest:
+        return False
+    auth_end = len(rest)
+    for idx, ch in enumerate(rest):
+        if ch in "/?#":
+            auth_end = idx
+            break
+    authority = rest[:auth_end]
+    if not authority or "@" in authority or "\\" in authority:
+        return False
+    host = authority
+    if ":" in authority:
+        host, port_str = authority.split(":", 1)
+        if not port_str or len(port_str) > 5 or not port_str.isdigit():
+            return False
+        port_val = int(port_str)
+        if port_val <= 0 or port_val > 65535:
+            return False
+    if len(host) < 3 or host.startswith(".") or host.endswith(".") or ".." in host:
+        return False
+    has_dot = False
+    for ch in host:
+        if ch == ".":
+            has_dot = True
+            continue
+        if not (ch.isalnum() or ch == "-"):
+            return False
+    return has_dot
+
+
+@dataclass
+class EntitlementConfig:
+    """
+    Slice 22.1 3-tier commercial entitlement configuration (`entitlement_v1` compatible).
+    Local + ACP + BYOK remain supported on every tier.
+    """
+
+    plan_tier: str = "free"  # "free" | "pro" | "studio"
+    sponsors_enabled: bool = True  # Forced False on "pro" and "studio"
+    credits_balance_microusd: int = 0
+    monthly_grant_microusd: int = 0
+    gateway_providers: List[str] = field(default_factory=lambda: list(DEFAULT_GATEWAY_PROVIDERS))
+    allow_byok_override: bool = True
+
+    def __post_init__(self) -> None:
+        tier = str(self.plan_tier or "free").strip().lower()
+        self.plan_tier = tier if tier in VALID_PLAN_TIERS else "free"
+        if self.plan_tier in ("pro", "studio"):
+            self.sponsors_enabled = False
+        else:
+            self.sponsors_enabled = bool(self.sponsors_enabled)
+        try:
+            bal = int(self.credits_balance_microusd or 0)
+        except (TypeError, ValueError):
+            bal = 0
+        self.credits_balance_microusd = max(0, bal)
+        try:
+            grant = int(self.monthly_grant_microusd or 0)
+        except (TypeError, ValueError):
+            grant = 0
+        self.monthly_grant_microusd = max(0, grant)
+
+        cleaned_providers: List[str] = []
+        if isinstance(self.gateway_providers, (list, tuple)):
+            for item in self.gateway_providers:
+                tok = str(item or "").strip().lower()
+                if tok and tok not in cleaned_providers:
+                    cleaned_providers.append(tok)
+        self.gateway_providers = cleaned_providers if cleaned_providers else list(DEFAULT_GATEWAY_PROVIDERS)
+        self.allow_byok_override = bool(self.allow_byok_override)
+
+    def should_show_sponsors(self) -> bool:
+        return self.plan_tier == "free" and bool(self.sponsors_enabled)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "plan_tier": self.plan_tier,
+            "sponsors_enabled": bool(self.sponsors_enabled),
+            "credits_balance_microusd": int(self.credits_balance_microusd),
+            "monthly_grant_microusd": int(self.monthly_grant_microusd),
+            "gateway_providers": list(self.gateway_providers),
+            "allow_byok_override": bool(self.allow_byok_override),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "EntitlementConfig":
+        if not isinstance(data, dict):
+            return cls()
+        clean = strip_secret_fields(dict(data))
+        raw_providers = clean.get("gateway_providers")
+        providers = (
+            [str(p).strip().lower() for p in raw_providers if str(p or "").strip()]
+            if isinstance(raw_providers, list)
+            else list(DEFAULT_GATEWAY_PROVIDERS)
+        )
+        return cls(
+            plan_tier=str(clean.get("plan_tier", "free") or "free").strip().lower(),
+            sponsors_enabled=bool(clean.get("sponsors_enabled", True)),
+            credits_balance_microusd=int(clean.get("credits_balance_microusd", 0) or 0),
+            monthly_grant_microusd=int(clean.get("monthly_grant_microusd", 0) or 0),
+            gateway_providers=providers,
+            allow_byok_override=bool(clean.get("allow_byok_override", True)),
+        )
+
+
+@dataclass
+class SponsorFeedConfig:
+    """
+    Slice 22.1 generation-wait sponsor feed settings (`sponsor_feed_v1`).
+    Enforces IAB MRC >= 1000 ms viewability floor, >= 30 s rotation floor,
+    strictly HTTPS feed URLs, and native-card default (WebView creatives OFF by default).
+    """
+
+    feed_url: str = ""
+    rotation_seconds_floor: int = MIN_SPONSOR_ROTATION_SECONDS
+    min_view_ms: int = MIN_SPONSOR_VIEW_MS
+    allow_webview_creatives: bool = False
+
+    def __post_init__(self) -> None:
+        raw_url = str(self.feed_url or "").strip()
+        self.feed_url = raw_url if is_safe_https_url(raw_url) else ""
+        try:
+            rot = int(self.rotation_seconds_floor)
+        except (TypeError, ValueError):
+            rot = MIN_SPONSOR_ROTATION_SECONDS
+        self.rotation_seconds_floor = max(
+            MIN_SPONSOR_ROTATION_SECONDS, min(MAX_SPONSOR_ROTATION_SECONDS, rot)
+        )
+        try:
+            view_ms = int(self.min_view_ms)
+        except (TypeError, ValueError):
+            view_ms = MIN_SPONSOR_VIEW_MS
+        self.min_view_ms = max(MIN_SPONSOR_VIEW_MS, min(MAX_SPONSOR_VIEW_MS, view_ms))
+        self.allow_webview_creatives = bool(self.allow_webview_creatives)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "feed_url": self.feed_url,
+            "rotation_seconds_floor": int(self.rotation_seconds_floor),
+            "min_view_ms": int(self.min_view_ms),
+            "allow_webview_creatives": bool(self.allow_webview_creatives),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[Dict[str, Any]]) -> "SponsorFeedConfig":
+        if not isinstance(data, dict):
+            return cls()
+        clean = strip_secret_fields(dict(data))
+        return cls(
+            feed_url=str(clean.get("feed_url", "") or "").strip(),
+            rotation_seconds_floor=int(
+                clean.get("rotation_seconds_floor", MIN_SPONSOR_ROTATION_SECONDS)
+                or MIN_SPONSOR_ROTATION_SECONDS
+            ),
+            min_view_ms=int(clean.get("min_view_ms", MIN_SPONSOR_VIEW_MS) or MIN_SPONSOR_VIEW_MS),
+            allow_webview_creatives=bool(clean.get("allow_webview_creatives", False)),
+        )
+
 _VRAM_CACHE_LOCK = threading.Lock()
 _VRAM_CACHE_MB: Optional[int] = None
 
@@ -1385,6 +1562,8 @@ class AgentUserSettings:
     telemetry: TelemetryPrivacyConfig = field(default_factory=TelemetryPrivacyConfig)
     model_storage: ModelStorageConfig = field(default_factory=ModelStorageConfig)
     rsi: RsiSettingsConfig = field(default_factory=RsiSettingsConfig)
+    entitlement: EntitlementConfig = field(default_factory=EntitlementConfig)
+    sponsor_feed: SponsorFeedConfig = field(default_factory=SponsorFeedConfig)
 
     def __post_init__(self) -> None:
         _sync_instances_and_acp_hosts(self.acp_hosts, self.provider_instances)
@@ -1479,6 +1658,8 @@ class AgentUserSettings:
             "telemetry": self.telemetry.to_dict(),
             "model_storage": self.model_storage.to_dict(),
             "rsi": self.rsi.to_dict(),
+            "entitlement": self.entitlement.to_dict(),
+            "sponsor_feed": self.sponsor_feed.to_dict(),
         }
 
     @classmethod
@@ -1536,6 +1717,8 @@ class AgentUserSettings:
             telemetry=TelemetryPrivacyConfig.from_dict(data.get("telemetry")),
             model_storage=ModelStorageConfig.from_dict(data.get("model_storage")),
             rsi=RsiSettingsConfig.from_dict(rsi_merged),
+            entitlement=EntitlementConfig.from_dict(data.get("entitlement")),
+            sponsor_feed=SponsorFeedConfig.from_dict(data.get("sponsor_feed")),
         )
 
 
@@ -1688,6 +1871,30 @@ class AgentSettingsStore:
                         current_rsi[fname] = patch[fname]
                 self._settings.rsi = RsiSettingsConfig.from_dict(current_rsi)
 
+            # Slice 22.1 Entitlement & Sponsor Feed settings updates
+            for ent_key in ("entitlement", "update_entitlement"):
+                if isinstance(patch.get(ent_key), dict):
+                    incoming_ent = strip_secret_fields(dict(patch[ent_key]))
+                    prev_tier = self._settings.entitlement.plan_tier
+                    current_ent = self._settings.entitlement.to_dict()
+                    current_ent.update(incoming_ent)
+                    next_tier = str(current_ent.get("plan_tier", prev_tier) or "free").strip().lower()
+                    if next_tier == "free" and prev_tier != "free" and "sponsors_enabled" not in incoming_ent:
+                        current_ent["sponsors_enabled"] = True
+                    self._settings.entitlement = EntitlementConfig.from_dict(current_ent)
+
+            for sf_key in ("sponsor_feed", "update_sponsor_feed"):
+                if isinstance(patch.get(sf_key), dict):
+                    incoming_sf = strip_secret_fields(dict(patch[sf_key]))
+                    current_sf = self._settings.sponsor_feed.to_dict()
+                    if "feed_url" in incoming_sf:
+                        raw_url = str(incoming_sf["feed_url"] or "").strip()
+                        if raw_url == "" or is_safe_https_url(raw_url):
+                            current_sf["feed_url"] = raw_url
+                        incoming_sf = {k: v for k, v in incoming_sf.items() if k != "feed_url"}
+                    current_sf.update(incoming_sf)
+                    self._settings.sponsor_feed = SponsorFeedConfig.from_dict(current_sf)
+
             # Support convenient targeted mutations
             if isinstance(patch.get("toggle_skill"), dict):
                 sid = str(patch["toggle_skill"].get("skill_id", "")).strip()
@@ -1824,6 +2031,30 @@ class AgentSettingsStore:
             self._settings = AgentUserSettings()
             self._save_locked()
             return self.get()
+
+    def get_entitlement(self) -> EntitlementConfig:
+        with self._lock:
+            return EntitlementConfig.from_dict(self._settings.entitlement.to_dict())
+
+    def set_plan_tier(self, plan_tier: str) -> EntitlementConfig:
+        updated = self.update({"entitlement": {"plan_tier": str(plan_tier or "free").strip().lower()}})
+        return updated.entitlement
+
+    def update_entitlement(self, patch: Dict[str, Any]) -> EntitlementConfig:
+        updated = self.update({"entitlement": dict(patch or {})})
+        return updated.entitlement
+
+    def get_sponsor_feed(self) -> SponsorFeedConfig:
+        with self._lock:
+            return SponsorFeedConfig.from_dict(self._settings.sponsor_feed.to_dict())
+
+    def set_sponsor_feed_url(self, feed_url: str) -> SponsorFeedConfig:
+        updated = self.update({"sponsor_feed": {"feed_url": str(feed_url or "").strip()}})
+        return updated.sponsor_feed
+
+    def update_sponsor_feed(self, patch: Dict[str, Any]) -> SponsorFeedConfig:
+        updated = self.update({"sponsor_feed": dict(patch or {})})
+        return updated.sponsor_feed
 
     def is_tool_allowed(self, tool_id: str, agency_mode: AgencyMode, tool_kind: str = "") -> str:
         """

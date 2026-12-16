@@ -22,6 +22,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_osc/juce_osc.h>
 #include "Application/AppState.h"
+#include "Application/SponsorFeedTypes.h"
 #include "Audio/ApolloAnalogSynth.h"
 #include "Audio/AudioEngine.h"
 #include "Audio/HostedPluginInstrument.h"
@@ -39,6 +40,7 @@
 #include "UI/ExpansionBrowserPanel.h"
 #include "UI/FXChainPanel.cpp"
 #include "UI/GenreSelector.h"
+#include "UI/ProgressOverlay.h"
 #include "UI/PromptPanel.h"
 #include "UI/TakeLaneComponent.h"
 #include "UI/TrackList/TrackHeaderComponent.h"
@@ -9441,6 +9443,7 @@ void testG22A2AgenticStemRefineProposalAndMemoryStrip()
         EXPECT(capturedReplacePrompt.contains("French horns"));
         EXPECT(capturedReplaceMode == "prompt_only");
 
+        panel.resetStemActionDebounceForTest();
         panel.triggerLastCardSecondaryAction();
         EXPECT(newStemCount == 1);
         EXPECT(capturedNewCtx.projectTrackIndex == 4);
@@ -9450,6 +9453,580 @@ void testG22A2AgenticStemRefineProposalAndMemoryStrip()
     }
 
     std::cout << "[PASS] Slice 22 G22-A2 passed!" << std::endl;
+}
+
+// =============================================================================
+// Slice 22.1 G22.1-A1: Commercial Tiers, sponsor_feed_v1 Validation, FTC/IAB
+// Clamps, AgentSettingsDialog Wiring, and AppState Persistence
+// =============================================================================
+void testG22_1_A1_MonetizationTiersFeedValidationAndAppStatePersistence()
+{
+    using namespace ApolloMonetization;
+
+    // 1. Safe HTTPS URL validation
+    EXPECT(isSafeHttpsUrl("https://www.pluginboutique.com/deals"));
+    EXPECT(!isSafeHttpsUrl("http://insecure.example.com"));
+    EXPECT(!isSafeHttpsUrl("javascript:alert(1)"));
+    EXPECT(!isSafeHttpsUrl("file:///C:/Windows/win.ini"));
+    EXPECT(!isSafeHttpsUrl("data:text/html,<b>hi</b>"));
+    EXPECT(!isSafeHttpsUrl(""));
+
+    // 2. FTC disclosure normalization + IAB / rotation clamps
+    EXPECT(ensureCompliantDisclosureLabel("") == "Sponsored");
+    EXPECT(ensureCompliantDisclosureLabel("Partner Deal") == "Sponsored");
+    EXPECT(ensureCompliantDisclosureLabel("Sponsored") == "Sponsored");
+    EXPECT(ensureCompliantDisclosureLabel("Ad") == "Ad");
+    EXPECT(ensureCompliantDisclosureLabel("Paid Advertisement") == "Paid Advertisement");
+    EXPECT(ensureCompliantDisclosureLabel("Apollo Studio") == "Apollo Studio");
+
+    EXPECT(clampRotationSeconds(5) == 30);
+    EXPECT(clampRotationSeconds(29) == 30);
+    EXPECT(clampRotationSeconds(45) == 45);
+    EXPECT(clampRotationSeconds(999) == 300);
+
+    EXPECT(clampMinViewMs(0) == 1000);
+    EXPECT(clampMinViewMs(500) == 1000);
+    EXPECT(clampMinViewMs(1500) == 1500);
+    EXPECT(clampMinViewMs(50000) == 10000);
+
+    // 3. EntitlementState tier rules (Pro & Studio strictly ad-free)
+    {
+        const auto freeEnt = EntitlementState::forPlanTier(PlanTier::Free, true, 0, 0);
+        const auto proEnt = EntitlementState::forPlanTier(PlanTier::Pro, true, 15000000, 15000000);
+        const auto studioEnt = EntitlementState::forPlanTier(PlanTier::Studio, true, 40000000, 40000000);
+        EXPECT(freeEnt.shouldShowSponsors());
+        EXPECT(!proEnt.shouldShowSponsors());
+        EXPECT(!studioEnt.shouldShowSponsors());
+    }
+
+    // 4. parseSponsorFeedJson filters unsafe click URLs, clamps IAB/rotation, enforces FTC disclosure
+    {
+        const juce::String feedJson = R"json({
+            "schema_version": "sponsor_feed_v1",
+            "slots": [
+                {
+                    "id": "slot_good",
+                    "network": "direct_sponsor",
+                    "creative_type": "native_card",
+                    "sponsor_name": "Studio Partner",
+                    "headline": "Analog Synth Bundle",
+                    "body": "Warm vintage synths for your next track.",
+                    "cta_label": "Explore ->",
+                    "click_url": "https://partner.example.com/synth",
+                    "disclosure_label": "Deal",
+                    "min_view_ms": 250,
+                    "rotation_seconds": 10,
+                    "max_impressions_per_day": 5,
+                    "weight": 10
+                },
+                {
+                    "id": "slot_unsafe_http",
+                    "sponsor_name": "Bad HTTP",
+                    "headline": "Blocked",
+                    "click_url": "http://bad.example.com/x"
+                },
+                {
+                    "id": "slot_unsafe_js",
+                    "sponsor_name": "Bad JS",
+                    "headline": "Blocked",
+                    "click_url": "javascript:alert(1)"
+                }
+            ]
+        })json";
+
+        const auto parsed = parseSponsorFeedJson(feedJson);
+        EXPECT(parsed.size() == 1);
+        if (parsed.size() == 1)
+        {
+            EXPECT(parsed[0].id == "slot_good");
+            EXPECT(parsed[0].clickUrl == "https://partner.example.com/synth");
+            EXPECT(parsed[0].disclosureLabel.containsIgnoreCase("Sponsored"));
+            EXPECT(parsed[0].minViewMs >= 1000);
+            EXPECT(parsed[0].rotationSeconds >= 30);
+            EXPECT(parsed[0].maxImpressionsPerDay == 5);
+        }
+    }
+
+    // 5. Default house slots are offline-safe with valid HTTPS URLs and FTC disclosures
+    {
+        const auto defaults = buildDefaultHouseSponsorSlots();
+        EXPECT(defaults.size() >= 2);
+        for (const auto& s : defaults)
+        {
+            EXPECT(s.id.isNotEmpty());
+            EXPECT(isSafeHttpsUrl(s.clickUrl));
+            EXPECT(ensureCompliantDisclosureLabel(s.disclosureLabel) == s.disclosureLabel);
+            EXPECT(s.rotationSeconds >= 30);
+            EXPECT(s.minViewMs >= 1000);
+        }
+    }
+
+    // 6. AppState tier persistence, sponsor feed URL validation, daily impression counter & AgentSettingsContent
+    {
+        AppState state;
+        const auto origTier = state.getPlanTier();
+        const auto origFeed = state.getSponsorFeedUrl();
+
+        state.resetSponsorDailyImpressions();
+        state.setPlanTier(PlanTier::Free);
+        EXPECT(state.getPlanTier() == PlanTier::Free);
+        EXPECT(state.shouldShowGenerationSponsors());
+
+        state.setPlanTier(PlanTier::Pro);
+        EXPECT(state.getPlanTier() == PlanTier::Pro);
+        EXPECT(!state.shouldShowGenerationSponsors());
+
+        state.setPlanTier(PlanTier::Studio);
+        EXPECT(state.getPlanTier() == PlanTier::Studio);
+        EXPECT(!state.shouldShowGenerationSponsors());
+
+        state.setSponsorFeedUrl("https://feeds.example.com/apollo_sponsors.json");
+        EXPECT(state.getSponsorFeedUrl() == "https://feeds.example.com/apollo_sponsors.json");
+        // Unsafe non-HTTPS URLs are rejected without overwriting existing valid URL
+        state.setSponsorFeedUrl("http://insecure.example.com/feed.json");
+        EXPECT(state.getSponsorFeedUrl() == "https://feeds.example.com/apollo_sponsors.json");
+        state.setSponsorFeedUrl("");
+        EXPECT(state.getSponsorFeedUrl().isEmpty());
+
+        EXPECT(state.getSponsorDailyImpressionCount("slot_g221_a1") == 0);
+        EXPECT(state.incrementSponsorDailyImpressionCount("slot_g221_a1") == 1);
+        EXPECT(state.incrementSponsorDailyImpressionCount("slot_g221_a1") == 2);
+        EXPECT(state.getSponsorDailyImpressionCount("slot_g221_a1") == 2);
+
+        // Verify AgentSettingsContent commercial plan controls & callbacks
+        AgentSettingsContent settingsUi;
+        settingsUi.setSize(860, 620);
+        settingsUi.selectUsagePrivacyTab();
+        settingsUi.setCommercialPlanState(PlanTier::Free, "https://feeds.example.com/v1.json", 12500000);
+        EXPECT(settingsUi.getSelectedPlanTier() == PlanTier::Free);
+        EXPECT(settingsUi.getSponsorFeedUrlInput() == "https://feeds.example.com/v1.json");
+        EXPECT(settingsUi.getGatewayCreditsSummaryText().contains("12.50"));
+
+        PlanTier firedTier = PlanTier::Free;
+        juce::String firedFeed;
+        settingsUi.onPlanTierChanged = [&](PlanTier t) { firedTier = t; };
+        settingsUi.onSponsorFeedUrlChanged = [&](const juce::String& u) { firedFeed = u; };
+
+        settingsUi.setPlanTierForTesting(PlanTier::Pro);
+        settingsUi.setSponsorFeedUrlForTesting("https://feeds.example.com/pro_v2.json");
+        settingsUi.triggerSaveCommercialPlanForTesting();
+        EXPECT(firedTier == PlanTier::Pro);
+        EXPECT(firedFeed == "https://feeds.example.com/pro_v2.json");
+
+        // Restore prior persisted state
+        state.resetSponsorDailyImpressions();
+        state.setPlanTier(origTier);
+        state.setSponsorFeedUrl(origFeed);
+    }
+
+    std::cout << "[PASS] Slice 22.1 G22.1-A1 passed!" << std::endl;
+}
+
+// =============================================================================
+// Slice 22.1 G22.1-A2: Resizable ProgressOverlay, Always-Visible Cancel,
+// Dismissible Sponsor Slot, IAB 1s Impression, 30s Rotation Floor (Hover-Paused),
+// and Strict Zero-Extension Completion Contract
+// =============================================================================
+void testG22_1_A2_ProgressOverlayResizableIabRotationAndZeroExtension()
+{
+    using namespace ApolloMonetization;
+
+    AppState state;
+    const auto origTier = state.getPlanTier();
+    const auto origFeed = state.getSponsorFeedUrl();
+    state.setPlanTier(PlanTier::Free);
+    state.setSponsorFeedUrl("");
+    state.resetSponsorDailyImpressions();
+
+    struct OverlayListenerSpy : public ProgressOverlay::Listener
+    {
+        int cancelCount = 0;
+        int impressionCount = 0;
+        juce::String lastImpressionSlotId;
+        void cancelRequested() override { ++cancelCount; }
+        void sponsorImpressionRecorded(const juce::String& slotId,
+                                       const juce::String&,
+                                       const juce::String&) override
+        {
+            ++impressionCount;
+            lastImpressionSlotId = slotId;
+        }
+    } spy;
+
+    ProgressOverlay overlay(state);
+    overlay.addListener(&spy);
+    overlay.setSize(1280, 820);
+
+    SponsorSlot slotA;
+    slotA.id = "g221_slot_a";
+    slotA.sponsorName = "Partner Alpha";
+    slotA.headline = "Studio EQ Pack";
+    slotA.body = "Precision studio mastering tools.";
+    slotA.ctaLabel = "Explore ->";
+    slotA.clickUrl = "https://alpha.example.com/eq";
+    slotA.disclosureLabel = "Sponsored";
+    slotA.minViewMs = 1000;
+    slotA.rotationSeconds = 30;
+    slotA.maxImpressionsPerDay = 10;
+
+    SponsorSlot slotB;
+    slotB.id = "g221_slot_b";
+    slotB.sponsorName = "Partner Beta";
+    slotB.headline = "Drum Samples";
+    slotB.body = "Crisp acoustic kits recorded dry.";
+    slotB.ctaLabel = "Listen ->";
+    slotB.clickUrl = "https://beta.example.com/drums";
+    slotB.disclosureLabel = "Sponsored";
+    slotB.minViewMs = 1000;
+    slotB.rotationSeconds = 30;
+    slotB.maxImpressionsPerDay = 10;
+
+    overlay.setSponsorSlotsForTest({ slotA, slotB });
+    overlay.show();
+    EXPECT(overlay.isShowing());
+    EXPECT(overlay.isSponsorPanelVisible());
+    EXPECT(overlay.getActiveSponsorSlotId() == "g221_slot_a");
+    EXPECT(overlay.getActiveSponsorDisclosureText().containsIgnoreCase("Sponsored"));
+
+    // 1. Resizable bounds + always-visible Cancel button inside card
+    const auto initialCard = overlay.getCardBoundsForTest();
+    EXPECT(initialCard.getWidth() >= 480);
+    EXPECT(initialCard.getHeight() >= 420);
+    EXPECT(!overlay.getCancelButtonBoundsForTest().isEmpty());
+    EXPECT(initialCard.contains(overlay.getCancelButtonBoundsForTest()));
+
+    overlay.resizeCardForTest(640, 540);
+    const auto resizedCard = overlay.getCardBoundsForTest();
+    EXPECT(resizedCard.getWidth() == 640);
+    EXPECT(resizedCard.getHeight() == 540);
+    EXPECT(resizedCard.contains(overlay.getCancelButtonBoundsForTest()));
+
+    // 2. IAB MRC 1000 ms viewability: < 1000 ms does NOT fire; >= 1000 ms fires exactly ONCE
+    overlay.advanceSponsorClockMsForTest(600);
+    EXPECT(spy.impressionCount == 0);
+    EXPECT(state.getSponsorDailyImpressionCount("g221_slot_a") == 0);
+
+    overlay.advanceSponsorClockMsForTest(500); // 1100 ms total
+    EXPECT(spy.impressionCount == 1);
+    EXPECT(spy.lastImpressionSlotId == "g221_slot_a");
+    EXPECT(state.getSponsorDailyImpressionCount("g221_slot_a") == 1);
+
+    // Additional dwell does not duplicate impression for the same view
+    overlay.advanceSponsorClockMsForTest(5000);
+    EXPECT(spy.impressionCount == 1);
+    EXPECT(state.getSponsorDailyImpressionCount("g221_slot_a") == 1);
+
+    // 3. 30 s rotation floor paused while hovered, then rotates once unhovered and >= 30 s elapsed
+    overlay.setSponsorHoveredForTest(true);
+    overlay.advanceSponsorClockMsForTest(35000);
+    EXPECT(overlay.getActiveSponsorSlotId() == "g221_slot_a"); // Still paused by hover
+
+    overlay.setSponsorHoveredForTest(false);
+    overlay.advanceSponsorClockMsForTest(25000); // 6100 + 25000 = 31100 ms >= 30000 ms
+    EXPECT(overlay.getActiveSponsorSlotId() == "g221_slot_b");
+
+    // 4. Dismiss X collapses sponsor panel & shrinks card without cancelling generation
+    overlay.clickSponsorDismissForTest();
+    EXPECT(overlay.isShowing());
+    EXPECT(!overlay.isSponsorPanelVisible());
+    EXPECT(spy.cancelCount == 0);
+    EXPECT(overlay.getCardBoundsForTest().getHeight() < resizedCard.getHeight());
+    EXPECT(!overlay.getCancelButtonBoundsForTest().isEmpty());
+
+    // 5. Strict Zero-Extension Contract (Case A: NOT hovered -> closes IMMEDIATELY at 0 ms)
+    overlay.show();
+    EXPECT(overlay.isShowing());
+    EXPECT(overlay.isSponsorPanelVisible());
+    overlay.setSponsorHoveredForTest(false);
+    overlay.notifyGenerationReady();
+    EXPECT(!overlay.isShowing());
+    EXPECT(!overlay.isHoverHeldComplete());
+
+    // 6. Strict Zero-Extension Contract (Case B: hovered -> HoverHeldComplete, auto-closes after mouseExit)
+    overlay.show();
+    EXPECT(overlay.isShowing());
+    EXPECT(overlay.isSponsorPanelVisible());
+    overlay.setSponsorHoveredForTest(true);
+    overlay.notifyGenerationReady();
+    EXPECT(overlay.isShowing());
+    EXPECT(overlay.isHoverHeldComplete());
+
+    overlay.setSponsorHoveredForTest(false);
+    overlay.advanceSponsorClockMsForTest(100);
+    EXPECT(overlay.isShowing()); // Still within 250 ms exit grace
+    overlay.advanceSponsorClockMsForTest(200); // 300 ms >= 250 ms
+    EXPECT(!overlay.isShowing());
+    EXPECT(!overlay.isHoverHeldComplete());
+
+    // 7. Pro tier hides sponsors completely and stays compact
+    state.setPlanTier(PlanTier::Pro);
+    overlay.show();
+    EXPECT(overlay.isShowing());
+    EXPECT(!overlay.isSponsorPanelVisible());
+    overlay.notifyGenerationReady();
+    EXPECT(!overlay.isShowing());
+
+    overlay.removeListener(&spy);
+    state.resetSponsorDailyImpressions();
+    state.setPlanTier(origTier);
+    state.setSponsorFeedUrl(origFeed);
+
+    std::cout << "[PASS] Slice 22.1 G22.1-A2 passed!" << std::endl;
+}
+
+// =============================================================================
+// Slice 22.1 G22.1-A3: Sponsor Click-Through Minimize-to-Status-Bar +
+// StudioBrowserComponent Multi-Tab Open/Dedup/Switch/Close & URL Validation
+// =============================================================================
+void testG22_1_A3_SponsorClickThroughMinimizeAndStudioBrowserTabs()
+{
+    using namespace ApolloMonetization;
+
+    AppState state;
+    const auto origTier = state.getPlanTier();
+    const auto origFeed = state.getSponsorFeedUrl();
+    state.setPlanTier(PlanTier::Free);
+    state.setSponsorFeedUrl("");
+    state.resetSponsorDailyImpressions();
+
+    StudioBrowserComponent browser;
+    browser.setSize(960, 620);
+
+    // 1. ProgressOverlay CTA click fires sponsorClicked + minimizes without cancelling
+    struct ClickBridgeSpy : public ProgressOverlay::Listener
+    {
+        StudioBrowserComponent* targetBrowser = nullptr;
+        int cancelCount = 0;
+        int clickCount = 0;
+        int minimizedCount = 0;
+        juce::String lastUrl;
+        juce::String lastSlotId;
+        juce::String lastSponsorName;
+
+        void cancelRequested() override { ++cancelCount; }
+        void sponsorClicked(const juce::String& url,
+                            const juce::String& slotId,
+                            const juce::String& sponsorName) override
+        {
+            ++clickCount;
+            lastUrl = url;
+            lastSlotId = slotId;
+            lastSponsorName = sponsorName;
+            if (targetBrowser != nullptr)
+                targetBrowser->openUrlInNewTab(url, sponsorName);
+        }
+        void overlayMinimizedToStatusBar() override { ++minimizedCount; }
+    } bridge;
+    bridge.targetBrowser = &browser;
+
+    ProgressOverlay overlay(state);
+    overlay.addListener(&bridge);
+    overlay.setSize(1280, 820);
+
+    SponsorSlot slot;
+    slot.id = "g221_click_slot";
+    slot.sponsorName = "Plugin Boutique";
+    slot.headline = "Synth Week Deals";
+    slot.body = "Save on studio synths.";
+    slot.ctaLabel = "Explore ->";
+    slot.clickUrl = "https://www.pluginboutique.com/deals";
+    slot.disclosureLabel = "Sponsored";
+    slot.minViewMs = 1000;
+    slot.rotationSeconds = 30;
+    slot.maxImpressionsPerDay = 10;
+
+    overlay.setSponsorSlotsForTest({ slot });
+    overlay.show();
+    EXPECT(overlay.isShowing());
+    EXPECT(!overlay.isMinimizedToStatusBar());
+
+    overlay.clickSponsorCtaForTest();
+    EXPECT(bridge.cancelCount == 0);
+    EXPECT(bridge.clickCount == 1);
+    EXPECT(bridge.minimizedCount == 1);
+    EXPECT(bridge.lastUrl == "https://www.pluginboutique.com/deals");
+    EXPECT(bridge.lastSlotId == "g221_click_slot");
+    EXPECT(bridge.lastSponsorName == "Plugin Boutique");
+    EXPECT(!overlay.isShowing());
+    EXPECT(overlay.isMinimizedToStatusBar());
+
+    // Re-expand from status bar restores overlay cleanly
+    overlay.expandFromStatusBar();
+    EXPECT(overlay.isShowing());
+    EXPECT(!overlay.isMinimizedToStatusBar());
+
+    // Re-minimize and verify notifyGenerationReady ends cleanly without popping back up
+    overlay.minimizeToStatusBar();
+    EXPECT(overlay.isMinimizedToStatusBar());
+    overlay.notifyGenerationReady();
+    EXPECT(!overlay.isShowing());
+    EXPECT(!overlay.isMinimizedToStatusBar());
+
+    // 2. StudioBrowserComponent multi-tab behavior: open, dedup, switch, close, URL validation
+    EXPECT(browser.getActiveTabUrl() == "https://www.pluginboutique.com/deals");
+    EXPECT(browser.getActiveTabTitle() == "Plugin Boutique");
+    const int countAfterSponsor = browser.getTabCount();
+    EXPECT(countAfterSponsor >= 2);
+    EXPECT(browser.isTabStripVisible());
+
+    // Exact URL deduplication activates existing tab instead of duplicating
+    EXPECT(browser.openUrlInNewTab("https://www.pluginboutique.com/deals", "Plugin Boutique"));
+    EXPECT(browser.getTabCount() == countAfterSponsor);
+
+    // Unsafe URLs are strictly rejected
+    EXPECT(!browser.openUrlInNewTab("javascript:alert(1)", "Evil"));
+    EXPECT(!browser.openUrlInNewTab("file:///C:/Windows/system.ini", "Local"));
+    EXPECT(!browser.openUrlInNewTab("data:text/html,hi", "Data"));
+    EXPECT(browser.getTabCount() == countAfterSponsor);
+
+    // Open a second distinct tab, switch between tabs, and close
+    EXPECT(browser.openUrlInNewTab("https://splice.com/sounds", "Splice"));
+    EXPECT(browser.getTabCount() == countAfterSponsor + 1);
+    EXPECT(browser.getActiveTabUrl() == "https://splice.com/sounds");
+    EXPECT(browser.getActiveTabTitle() == "Splice");
+
+    const int spliceIdx = browser.getActiveTabIndex();
+    browser.selectTab(0);
+    EXPECT(browser.getActiveTabIndex() == 0);
+    browser.selectTab(spliceIdx);
+    EXPECT(browser.getActiveTabIndex() == spliceIdx);
+
+    browser.closeTab(spliceIdx);
+    EXPECT(browser.getTabCount() == countAfterSponsor);
+
+    overlay.removeListener(&bridge);
+    state.resetSponsorDailyImpressions();
+    state.setPlanTier(origTier);
+    state.setSponsorFeedUrl(origFeed);
+
+    std::cout << "[PASS] Slice 22.1 G22.1-A3 passed!" << std::endl;
+}
+
+// =============================================================================
+// Slice 22.1 G22.1-B1: ACE-Step Dry-Instrument Agent Rules, Random 31-Bit Stem
+// Seed Injection, and In-Flight + 1500 ms Per-Card Click Lock
+// =============================================================================
+void testG22_1_B1_DryInstrumentPromptRulesStemSeedAndInFlightClickLock()
+{
+    // 1. PromptPanel::buildAgenticStemRefinePromptForTest enforces ACE-Step dry-instrument rules
+    {
+        PromptPanel::StemRefineContext ctx;
+        ctx.projectTrackIndex = 2;
+        ctx.audioTrackId = 7;
+        ctx.clipOrdinal = 0;
+        ctx.trackName = "Neural Brass";
+        ctx.role = "brass";
+        ctx.startBar = 1;
+        ctx.durationBars = 8;
+        ctx.conditioningMode = "prompt_only";
+        ctx.songGenre = "g_funk";
+        ctx.songBpm = 94;
+        ctx.songKey = "C";
+        ctx.songMode = "minor";
+
+        const juce::String prompt = PromptPanel::buildAgenticStemRefinePromptForTest(ctx);
+        EXPECT(prompt.containsIgnoreCase("AVOID"));
+        EXPECT(prompt.containsIgnoreCase("swells"));
+        EXPECT(prompt.containsIgnoreCase("breathing"));
+        EXPECT(prompt.containsIgnoreCase("close-mic"));
+        EXPECT(prompt.contains("STEM_MODE: prompt_only"));
+    }
+
+    // 2. MainComponent::buildNeuralStemRpcPayload injects positive 31-bit random seed when seed==0
+    //    and preserves explicit positive req.seed
+    {
+        auto extractSeed = [](const juce::String& rpcJson) -> int {
+            const auto parsed = juce::JSON::parse(rpcJson);
+            if (auto* env = parsed.getDynamicObject())
+                if (auto* params = env->getProperty("params").getDynamicObject())
+                    return static_cast<int>(params->getProperty("seed"));
+            return -1;
+        };
+
+        VisualizationPanel::NeuralStemUiRequest reqRandom;
+        reqRandom.role = "brass";
+        reqRandom.prompt = "punchy dry brass stab riff";
+        reqRandom.startBar = 1;
+        reqRandom.durationBars = 8;
+        reqRandom.conditioningMode = "prompt_only";
+        reqRandom.seed = 0;
+
+        const int seed1 = extractSeed(MainComponent::buildNeuralStemRpcPayload(
+            reqRandom, "req_s1", "g_funk", 94.0, "C minor", juce::File()));
+        const int seed2 = extractSeed(MainComponent::buildNeuralStemRpcPayload(
+            reqRandom, "req_s2", "g_funk", 94.0, "C minor", juce::File()));
+        const int seed3 = extractSeed(MainComponent::buildNeuralStemRpcPayload(
+            reqRandom, "req_s3", "g_funk", 94.0, "C minor", juce::File()));
+
+        EXPECT(seed1 > 0);
+        EXPECT(seed2 > 0);
+        EXPECT(seed3 > 0);
+        // Probability of 3 identical 31-bit random ints is ~2^-62
+        EXPECT(seed1 != seed2 || seed2 != seed3);
+
+        VisualizationPanel::NeuralStemUiRequest reqExplicit = reqRandom;
+        reqExplicit.seed = 424242;
+        const int explicitSeed = extractSeed(MainComponent::buildNeuralStemRpcPayload(
+            reqExplicit, "req_exp", "g_funk", 94.0, "C minor", juce::File()));
+        EXPECT(explicitSeed == 424242);
+    }
+
+    // 3. PromptPanel isNeuralStemInFlight + 1500 ms per-card debounce block rapid double-triggers
+    {
+        AppState state;
+        PromptPanel panel(state);
+        panel.setSize(420, 720);
+
+        bool inFlight = false;
+        int replaceCount = 0;
+        int newStemCount = 0;
+        panel.isNeuralStemInFlight = [&]() { return inFlight; };
+        panel.onReplaceStemFromAgent = [&](const PromptPanel::StemRefineContext&,
+                                           const juce::String&,
+                                           const juce::String&) { ++replaceCount; };
+        panel.onNewStemFromAgent = [&](const PromptPanel::StemRefineContext&,
+                                       const juce::String&,
+                                       const juce::String&) { ++newStemCount; };
+
+        PromptPanel::StemRefineContext ctx;
+        ctx.projectTrackIndex = 3;
+        ctx.audioTrackId = 9;
+        ctx.clipOrdinal = 0;
+        ctx.trackName = "Neural Lead";
+        ctx.role = "lead";
+        ctx.startBar = 5;
+        ctx.durationBars = 8;
+        ctx.conditioningMode = "prompt_only";
+
+        const juce::String reply =
+            "Here is a dry lead refinement.\n"
+            "STEM_PROMPT: crisp close-mic mono synth lead with clean rests\n"
+            "STEM_MODE: prompt_only\n";
+        panel.simulateStemRefineReplyForTest(ctx, reply);
+        pumpJuceMessageQueue(20);
+
+        // First click triggers once; immediate 0 ms rapid double-clicks are blocked by 1500 ms debounce
+        panel.triggerLastCardPrimaryAction();
+        panel.triggerLastCardPrimaryAction();
+        panel.triggerLastCardSecondaryAction();
+        EXPECT(replaceCount == 1);
+        EXPECT(newStemCount == 0);
+
+        // Reset debounce, then simulate in-flight neural stem lock -> both primary & secondary blocked
+        panel.resetStemActionDebounceForTest();
+        inFlight = true;
+        panel.triggerLastCardPrimaryAction();
+        panel.triggerLastCardSecondaryAction();
+        EXPECT(replaceCount == 1);
+        EXPECT(newStemCount == 0);
+
+        // Clear in-flight -> secondary now fires cleanly once
+        inFlight = false;
+        panel.triggerLastCardSecondaryAction();
+        EXPECT(newStemCount == 1);
+    }
+
+    std::cout << "[PASS] Slice 22.1 G22.1-B1 passed!" << std::endl;
 }
 } // namespace
 
@@ -9548,6 +10125,14 @@ int main()
     testG213A1ChatLayoutSanitizerAndRevertButton();
     resetStore();
     testG22A2AgenticStemRefineProposalAndMemoryStrip();
+    resetStore();
+    testG22_1_A1_MonetizationTiersFeedValidationAndAppStatePersistence();
+    resetStore();
+    testG22_1_A2_ProgressOverlayResizableIabRotationAndZeroExtension();
+    resetStore();
+    testG22_1_A3_SponsorClickThroughMinimizeAndStudioBrowserTabs();
+    resetStore();
+    testG22_1_B1_DryInstrumentPromptRulesStemSeedAndInFlightClickLock();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

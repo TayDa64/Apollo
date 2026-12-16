@@ -243,6 +243,7 @@ public:
         juce::String bedFollowPreset = "balanced";    // "balanced" | "independent" | "tight"
         int replaceProjectTrackIndex = -1;            // >= 0 => replace existing stem clip in-place
         int replaceClipOrdinal = -1;                  // clip ordinal on replaceProjectTrackIndex
+        int seed = 0;                                 // 0 => fresh random seed; > 0 => explicit seed
     };
     struct StemRoleDefaults
     {
@@ -313,6 +314,8 @@ public:
     void setBrowserPoppedOut(bool poppedOut);
     bool isBrowserPoppedOut() const { return browserPoppedOut; }
     void showBrowserTab() { showTab(5); }
+    /** Slice 22.1: Validate URL, focus Studio Browser (docked tab or popped-out window), switch to Web mode, and open in a new tab. */
+    bool openUrlInBrowserTab(const juce::String& url, const juce::String& title = {});
     int getCurrentTab() const noexcept { return currentTab; }
 
     /** Open the MPC Live Sampler YouTube/URL tab and prefill it with the given browser URL or selection. */

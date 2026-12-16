@@ -2149,6 +2149,43 @@ void VisualizationPanel::setBrowserPoppedOut(bool poppedOut)
     repaint();
 }
 
+bool VisualizationPanel::openUrlInBrowserTab(const juce::String& url, const juce::String& title)
+{
+    if (studioBrowser == nullptr)
+        return false;
+
+    bool safe = false;
+    const auto normalized = StudioBrowserComponent::normalizeUrl(url, safe);
+    if (!safe || normalized.isEmpty())
+        return false;
+
+    if (studioBrowser->getSubTab() != StudioBrowserComponent::SubTab::Web)
+        studioBrowser->setSubTab(StudioBrowserComponent::SubTab::Web);
+
+    if (!studioBrowser->openUrlInNewTab(normalized, title))
+        return false;
+
+    if (browserPoppedOut)
+    {
+        if (!studioBrowser->isActivated())
+            studioBrowser->activateBrowser();
+        if (auto* topLevel = studioBrowser->getTopLevelComponent())
+        {
+            if (topLevel != getTopLevelComponent())
+            {
+                topLevel->setVisible(true);
+                topLevel->toFront(true);
+            }
+        }
+    }
+    else
+    {
+        showBrowserTab();
+    }
+
+    return true;
+}
+
 bool VisualizationPanel::sendSelectionToSampler(const StudioBrowserComponent::SamplerCaptureSelection& sel)
 {
     const auto trimmed = sel.url.trim();

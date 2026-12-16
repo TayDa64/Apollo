@@ -978,7 +978,7 @@ def test_g21c_3_orchestral_brass_caption_omits_metallic_and_front_loads_horns(ge
 def test_g21c_3_gfunk_non_regression_anti_bell_negatives_health_and_zero_heavy_imports() -> None:
     mod = _load_colab_module("apollo_slice12_ace_step_colab_g21c3_extra")
 
-    # 1. Non-orchestral genre (g_funk) remains 100% intact for G17-ROLE-2
+    # 1. Non-orchestral genre (g_funk) uses dry studio brass phrasing (Slice 22.1) & keeps G17-ROLE-2 front-loading
     gfunk_cap = mod.build_stem_caption(
         "brass",
         "punchy west coast horn stabs",
@@ -987,8 +987,8 @@ def test_g21c_3_gfunk_non_regression_anti_bell_negatives_health_and_zero_heavy_i
         key="G dorian",
         mode="minor",
     )
-    assert gfunk_cap.lower().startswith("solo brass horn section, trumpet, trombone, french horn")
-    assert "brass ensemble only" in gfunk_cap.lower()
+    assert gfunk_cap.lower().startswith("solo studio brass section, punchy trumpet and trombone riffs")
+    assert "solo brass only" in gfunk_cap.lower()
 
     # 2. Brass negative prompt explicitly excludes bell/timpani pitched percussion
     brass_neg = mod.build_ace_step_negative_prompt("brass").lower()
@@ -1425,3 +1425,215 @@ def test_g21_3_c2_acoustic_orchestral_brass_sweet_spot_and_tempo_anchor() -> Non
     ).lower()
     assert "slow majestic orchestral tempo" not in gfunk_cap
     assert "no synthesizer" not in gfunk_cap
+
+
+# ---------------------------------------------------------------------------
+# Gate G22.1-C1: Random Seed Generation When Omitted/Zero & Explicit Seed Determinism
+# ---------------------------------------------------------------------------
+
+
+def test_g22_1_c1_random_seed_when_omitted_and_explicit_seed_determinism(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g22_1_c1")
+    seen_seeds: List[List[int]] = []
+
+    class _SeedCapturePipelineStub:
+        def __call__(
+            self,
+            *,
+            audio_duration: float,
+            prompt: str,
+            lyrics: str,
+            infer_step: int,
+            guidance_scale: float,
+            manual_seeds: List[int],
+            save_path: str,
+            task: str = "text2music",
+            audio2audio_enable: bool = False,
+            ref_audio_input: Optional[str] = None,
+            ref_audio_strength: float = 0.5,
+            guidance_interval: float = 0.5,
+            cfg_type: str = "apg",
+            use_erg_tag: bool = True,
+        ) -> List[str]:
+            seen_seeds.append(list(manual_seeds))
+            Path(save_path).write_bytes(
+                _make_sine_wav_bytes(duration_sec=audio_duration, sample_rate=44100, nchannels=2, amplitude=0.35)
+            )
+            return [save_path]
+
+    rt = mod.AceStepRuntime(infer_steps=27, isolate_stem="off", target_lufs="off")
+    rt._pipeline = _SeedCapturePipelineStub()
+    monkeypatch.setattr(rt, "_check_packages", lambda: None)
+
+    base_payload: Dict[str, Any] = {
+        "role": "brass",
+        "prompt": "syncopated jazz trumpet riff",
+        "genre": "jazz",
+        "bpm": 110.0,
+        "key": "F",
+        "mode": "minor",
+        "duration_seconds": 0.25,
+        "sample_rate": 44100,
+    }
+
+    # 1. Two calls with seed=None produce distinct fresh 31-bit positive seeds & expose metadata["seed"]
+    _, meta_none_1 = rt.generate_wav_with_metadata(dict(base_payload))
+    _, meta_none_2 = rt.generate_wav_with_metadata({**base_payload, "seed": None})
+    seed_none_1 = meta_none_1["seed"]
+    seed_none_2 = meta_none_2["seed"]
+    assert isinstance(seed_none_1, int) and 1 <= seed_none_1 <= 0x7FFFFFFF
+    assert isinstance(seed_none_2, int) and 1 <= seed_none_2 <= 0x7FFFFFFF
+    assert seed_none_1 != seed_none_2
+    assert seen_seeds[0] == [seed_none_1]
+    assert seen_seeds[1] == [seed_none_2]
+
+    # 2. Two calls with seed=0 also generate distinct fresh 31-bit positive seeds
+    _, meta_zero_1 = rt.generate_wav_with_metadata({**base_payload, "seed": 0})
+    _, meta_zero_2 = rt.generate_wav_with_metadata({**base_payload, "seed": 0})
+    seed_zero_1 = meta_zero_1["seed"]
+    seed_zero_2 = meta_zero_2["seed"]
+    assert isinstance(seed_zero_1, int) and 1 <= seed_zero_1 <= 0x7FFFFFFF
+    assert isinstance(seed_zero_2, int) and 1 <= seed_zero_2 <= 0x7FFFFFFF
+    assert seed_zero_1 != seed_zero_2
+    assert seen_seeds[2] == [seed_zero_1]
+    assert seen_seeds[3] == [seed_zero_2]
+
+    # 3. Explicit positive seed=424242 remains 100% deterministic across repeated calls
+    _, meta_det_1 = rt.generate_wav_with_metadata({**base_payload, "seed": 424242})
+    _, meta_det_2 = rt.generate_wav_with_metadata({**base_payload, "seed": 424242})
+    assert meta_det_1["seed"] == 424242
+    assert meta_det_2["seed"] == 424242
+    assert seen_seeds[4] == [424242]
+    assert seen_seeds[5] == [424242]
+
+
+# ---------------------------------------------------------------------------
+# Gate G22.1-C2: Dry Studio Brass Role Prompt & Demucs Offline Fast-Fail / Reuse
+# ---------------------------------------------------------------------------
+
+
+def test_g22_1_c2_dry_brass_prompt_and_demucs_offline_fast_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g22_1_c2")
+
+    # 1. Dry studio ROLE_PROMPTS["brass"]: zero pad/swell/breath tokens, strong brass anchors
+    brass_role = mod.ROLE_PROMPTS["brass"].lower()
+    for forbidden in ("swells", "swell", "breath", "breathing", "ambient wash", "warm pad"):
+        assert forbidden not in brass_role, f"Forbidden token '{forbidden}' in ROLE_PROMPTS['brass']: {brass_role}"
+    for anchor in ("trumpet", "trombone", "brass", "dry", "solo brass only"):
+        assert anchor in brass_role, f"Missing anchor '{anchor}' in ROLE_PROMPTS['brass']: {brass_role}"
+
+    # Slice 21.3 ORCHESTRAL_ROLE_PROMPTS["brass"] remains intact
+    orch_brass = mod.ORCHESTRAL_ROLE_PROMPTS["brass"].lower()
+    assert "french horn" in orch_brass and "trombone" in orch_brass
+
+    # 2. Demucs offline fast-fail when htdemucs_6s weights are uncached and APOLLO_DEMUCS_ALLOW_DOWNLOAD=0
+    empty_hub = tmp_path / "torch_hub_empty"
+    empty_home = tmp_path / "home_empty"
+    empty_hub.mkdir(parents=True, exist_ok=True)
+    empty_home.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setenv("APOLLO_DEMUCS_ALLOW_DOWNLOAD", "0")
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path / "torch_home_empty"))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: empty_home))
+
+    hub_mod = types.ModuleType("torch.hub")
+    hub_mod.get_dir = lambda: str(empty_hub)  # type: ignore[attr-defined]
+
+    torch_mod = types.ModuleType("torch")
+    torch_mod.__spec__ = importlib.machinery.ModuleSpec("torch", loader=None)
+    torch_mod.hub = hub_mod  # type: ignore[attr-defined]
+    torch_mod.float32 = "float32"  # type: ignore[attr-defined]
+    torch_mod.tensor = lambda data, dtype=None: _FakeTorchTensor([list(data)])  # type: ignore[attr-defined]
+    torch_mod.mean = lambda t: t.mean()  # type: ignore[attr-defined]
+    torch_mod.sqrt = lambda t: _FakeTorchTensor([[math.sqrt(max(0.0, t.item()))]])  # type: ignore[attr-defined]
+
+    init_calls: List[str] = []
+    sep_calls: List[str] = []
+
+    class _RealLikeSeparator:
+        __module__ = "demucs.api"
+
+        def __init__(self, model: str = "htdemucs_6s") -> None:
+            init_calls.append(model)
+            self.model = model
+            self.samplerate = 44100
+
+        def separate_tensor(
+            self,
+            wav_tensor: _FakeTorchTensor,
+            sr: Optional[int] = None,
+        ) -> Tuple[_FakeTorchTensor, Dict[str, _FakeTorchTensor]]:
+            sep_calls.append(self.model)
+            return wav_tensor, {
+                "other": wav_tensor * 0.9,
+                "drums": wav_tensor * 0.05,
+                "bass": wav_tensor * 0.05,
+                "piano": wav_tensor * 0.05,
+                "vocals": wav_tensor * 0.01,
+                "guitar": wav_tensor * 0.01,
+            }
+
+    demucs_mod = types.ModuleType("demucs")
+    demucs_mod.__spec__ = importlib.machinery.ModuleSpec("demucs", loader=None)
+    demucs_api_mod = types.ModuleType("demucs.api")
+    demucs_api_mod.__spec__ = importlib.machinery.ModuleSpec("demucs.api", loader=None)
+    demucs_api_mod.Separator = _RealLikeSeparator  # type: ignore[attr-defined]
+    demucs_mod.api = demucs_api_mod  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+    monkeypatch.setitem(sys.modules, "torch.hub", hub_mod)
+    monkeypatch.setitem(sys.modules, "demucs", demucs_mod)
+    monkeypatch.setitem(sys.modules, "demucs.api", demucs_api_mod)
+
+    assert mod._is_demucs_model_cached("htdemucs_6s", torch_mod=torch_mod) is False
+
+    in_wav = _make_sine_wav_bytes(duration_sec=0.25, sample_rate=44100, nchannels=2, amplitude=0.35)
+
+    t0 = time.monotonic()
+    out_wav, applied = mod.strip_bleed_with_demucs(
+        in_wav,
+        role="brass",
+        audio2audio_enabled=True,
+        enabled=True,
+    )
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert applied is False
+    assert out_wav == in_wav
+    assert init_calls == []
+    assert elapsed_ms < 50.0, f"Offline fast-fail took {elapsed_ms:.1f}ms (expected < 50ms)"
+
+    # AceStepRuntime._maybe_isolate_stem also fast-fails cleanly without constructing Separator
+    rt = mod.AceStepRuntime(isolate_stem="demucs", target_lufs="off")
+    iso_wav, iso_applied = rt._maybe_isolate_stem(in_wav, role="brass", audio2audio_enabled=False)
+    assert iso_applied is False
+    assert iso_wav == in_wav
+    assert init_calls == []
+
+    # 3. Once htdemucs_6s checkpoint exists locally, cache check passes & Separator is reused across calls
+    ckpt_dir = empty_hub / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ckpt_dir / "5c90dfd2-34c22ccb.th").write_bytes(b"cached-weights")
+    assert mod._is_demucs_model_cached("htdemucs_6s", torch_mod=torch_mod) is True
+
+    out_cached_1, ok_1 = mod.strip_bleed_with_demucs(
+        in_wav,
+        role="brass",
+        audio2audio_enabled=True,
+        enabled=True,
+    )
+    out_cached_2, ok_2 = mod.strip_bleed_with_demucs(
+        in_wav,
+        role="brass",
+        audio2audio_enabled=True,
+        enabled=True,
+    )
+    assert ok_1 is True and ok_2 is True
+    assert out_cached_1 and out_cached_2
+    assert len(init_calls) == 1, f"Expected Separator reuse (1 init), got {len(init_calls)}"
+    assert len(sep_calls) == 2
