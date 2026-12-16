@@ -148,7 +148,11 @@ public:
     static constexpr int64_t kNeuralStemsFocusLockMs = 1800;
 
     explicit ProvidersAuthTab(AgentSettingsContent& p)
-        : owner(p), modelStorageCard(*this, p), rsiLocalModelsCard(*this, p), neuralStemsCard(*this, p)
+        : owner(p),
+          commercialPlanCard(*this, p),
+          modelStorageCard(*this, p),
+          rsiLocalModelsCard(*this, p),
+          neuralStemsCard(*this, p)
     {
         viewport.setViewedComponent(&listContainer, false);
         viewport.setScrollBarsShown(true, false);
@@ -157,6 +161,13 @@ public:
             pendingFocusUntilMs = 0;
         };
         addAndMakeVisible(viewport);
+
+        // (1) Unified top card: Apollo Plan, API Credits & Sponsors
+        commercialPlanHeader.setText("Apollo Plan, API Credits & Sponsors", juce::dontSendNotification);
+        commercialPlanHeader.setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
+        commercialPlanHeader.setColour(juce::Label::textColourId, AppColours::accent);
+        listContainer.addAndMakeVisible(commercialPlanHeader);
+        listContainer.addAndMakeVisible(commercialPlanCard);
 
         modelStorageHeader.setText("Local Model Storage & Tiers (External GGUF / Remote 26B)", juce::dontSendNotification);
         modelStorageHeader.setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
@@ -176,14 +187,15 @@ public:
         listContainer.addAndMakeVisible(neuralStemsHeader);
         listContainer.addAndMakeVisible(neuralStemsCard);
 
-        // --- Add BYOK / Remote Model Instance form ---
+        // --- Add BYOK / Remote Model Instance form (scrollable inside listContainer) ---
         addByokLabel.setText("Add BYOK / Remote Model Instance", juce::dontSendNotification);
-        addByokLabel.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
-        addByokLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
-        addAndMakeVisible(addByokLabel);
+        addByokLabel.setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
+        addByokLabel.setColour(juce::Label::textColourId, AppColours::accent);
+        listContainer.addAndMakeVisible(addByokLabel);
+        listContainer.addAndMakeVisible(addByokCard);
 
         styleEditor(byokNameInput, "Instance name (e.g. Remote Gemma 26B)");
-        addAndMakeVisible(byokNameInput);
+        addByokCard.addAndMakeVisible(byokNameInput);
 
         byokPresetCombo.addItem("Gemini AI Studio", 1);
         byokPresetCombo.addItem("Anthropic Claude", 2);
@@ -191,43 +203,44 @@ public:
         byokPresetCombo.addItem("OpenAI-Compatible / Remote", 4);
         byokPresetCombo.setSelectedId(1, juce::dontSendNotification);
         byokPresetCombo.onChange = [this]() { applyByokPresetDefaults(); };
-        addAndMakeVisible(byokPresetCombo);
+        addByokCard.addAndMakeVisible(byokPresetCombo);
 
         styleEditor(byokModelInput, "Model ID (e.g. gemini-2.5-flash)");
-        addAndMakeVisible(byokModelInput);
+        addByokCard.addAndMakeVisible(byokModelInput);
 
         styleEditor(byokBaseUrlInput, "Base URL (e.g. https://generativelanguage.googleapis.com/v1beta)");
-        addAndMakeVisible(byokBaseUrlInput);
+        addByokCard.addAndMakeVisible(byokBaseUrlInput);
 
         styleButton(addByokBtn, true);
         addByokBtn.onClick = [this]() { handleAddByokInstance(); };
-        addAndMakeVisible(addByokBtn);
+        addByokCard.addAndMakeVisible(addByokBtn);
 
-        // --- ACP Registry & Custom ACP Host form ---
+        // --- ACP Registry & Custom ACP Host form (scrollable inside listContainer) ---
         addAcpLabel.setText("ACP Registry & Custom ACP Stdio Host", juce::dontSendNotification);
-        addAcpLabel.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
-        addAcpLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
-        addAndMakeVisible(addAcpLabel);
+        addAcpLabel.setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
+        addAcpLabel.setColour(juce::Label::textColourId, AppColours::accent);
+        listContainer.addAndMakeVisible(addAcpLabel);
+        listContainer.addAndMakeVisible(addAcpCard);
 
         registryCombo.setTextWhenNothingSelected("Loading ACP / BYOK Registry...");
-        addAndMakeVisible(registryCombo);
+        addAcpCard.addAndMakeVisible(registryCombo);
 
         styleButton(addRegistryBtn, false);
         addRegistryBtn.onClick = [this]() { handleAddFromRegistry(); };
-        addAndMakeVisible(addRegistryBtn);
+        addAcpCard.addAndMakeVisible(addRegistryBtn);
 
         styleEditor(acpNameInput, "Custom ACP name");
         styleEditor(acpCmdInput, "CLI command (e.g. agy acp or gemini --acp -e none)");
         styleEditor(acpEnvInput, "Env overrides (e.g. GEMINI_CONFIG_DIR=C:\\path)");
-        addAndMakeVisible(acpNameInput);
-        addAndMakeVisible(acpCmdInput);
-        addAndMakeVisible(acpEnvInput);
+        addAcpCard.addAndMakeVisible(acpNameInput);
+        addAcpCard.addAndMakeVisible(acpCmdInput);
+        addAcpCard.addAndMakeVisible(acpEnvInput);
 
         styleButton(addAcpBtn, true);
         addAcpBtn.onClick = [this]() { handleAddCustomAcp(); };
-        addAndMakeVisible(addAcpBtn);
+        addAcpCard.addAndMakeVisible(addAcpBtn);
 
-        // --- Live probe/login feedback banner ---
+        // --- Compact 1-line OS Credential Manager hint & live probe/login feedback banner ---
         feedbackLabel.setText(
             "API keys are stored in OS Credential Manager (never in settings JSON). Click Test or Sign In to verify.",
             juce::dontSendNotification);
@@ -380,6 +393,66 @@ public:
 
     int getScrollYForTest() const { return viewport.getViewPositionY(); }
     int getNeuralStemsHeaderYForTest() const { return neuralStemsHeader.getY(); }
+    int getViewportHeightForTest() const { return viewport.getHeight(); }
+
+    bool isAddByokInsideScrollContentForTest() const
+    {
+        const auto* viewed = viewport.getViewedComponent();
+        if (viewed == nullptr)
+            return false;
+        return viewed->isParentOf(&addByokLabel)
+            && viewed->isParentOf(&addByokCard)
+            && viewed->isParentOf(&byokNameInput)
+            && viewed->isParentOf(&byokPresetCombo)
+            && viewed->isParentOf(&byokModelInput)
+            && viewed->isParentOf(&byokBaseUrlInput)
+            && viewed->isParentOf(&addByokBtn)
+            && addByokLabel.getParentComponent() != this
+            && addByokBtn.getParentComponent() != this;
+    }
+
+    bool isAddAcpInsideScrollContentForTest() const
+    {
+        const auto* viewed = viewport.getViewedComponent();
+        if (viewed == nullptr)
+            return false;
+        return viewed->isParentOf(&addAcpLabel)
+            && viewed->isParentOf(&addAcpCard)
+            && viewed->isParentOf(&registryCombo)
+            && viewed->isParentOf(&addRegistryBtn)
+            && viewed->isParentOf(&acpNameInput)
+            && viewed->isParentOf(&acpCmdInput)
+            && viewed->isParentOf(&acpEnvInput)
+            && viewed->isParentOf(&addAcpBtn)
+            && addAcpLabel.getParentComponent() != this
+            && addAcpBtn.getParentComponent() != this;
+    }
+
+    bool isCommercialPlanInProvidersTabForTest() const
+    {
+        const auto* viewed = viewport.getViewedComponent();
+        if (viewed == nullptr)
+            return false;
+        return viewed->isParentOf(&commercialPlanHeader)
+            && viewed->isParentOf(&commercialPlanCard)
+            && commercialPlanHeader.isVisible()
+            && commercialPlanCard.isVisible()
+            && commercialPlanCard.hasAttachedControls();
+    }
+
+    void setCommercialPlanState(ApolloMonetization::PlanTier tier,
+                                const juce::String& sponsorFeedUrl,
+                                int64_t balanceMicroUsd)
+    {
+        commercialPlanCard.setCommercialPlanState(tier, sponsorFeedUrl, balanceMicroUsd);
+    }
+
+    ApolloMonetization::PlanTier getSelectedPlanTier() const { return commercialPlanCard.getSelectedPlanTier(); }
+    juce::String getSponsorFeedUrlInput() const { return commercialPlanCard.getSponsorFeedUrlInput(); }
+    juce::String getGatewayCreditsSummaryText() const { return commercialPlanCard.getGatewayCreditsSummaryText(); }
+    void setPlanTierForTesting(ApolloMonetization::PlanTier tier) { commercialPlanCard.setPlanTierForTesting(tier); }
+    void setSponsorFeedUrlForTesting(const juce::String& url) { commercialPlanCard.setSponsorFeedUrlForTesting(url); }
+    void triggerSaveCommercialPlanForTesting() { commercialPlanCard.triggerSaveCommercialPlanForTesting(); }
 
     void triggerAsyncRelayoutForTest()
     {
@@ -482,7 +555,7 @@ public:
             }
         }
 
-        addHeader("BYOK Direct HTTP Providers (OS Credential Manager)");
+        addHeader("BYOK API Keys (Direct HTTP / OS Credential Manager)");
         if (byokItems.empty())
         {
             auto* emptyLbl = new juce::Label({}, "No BYOK HTTP providers configured yet. Add one below or from the Registry.");
@@ -557,6 +630,8 @@ public:
                 }
             }
         }
+
+        commercialPlanCard.updateFromSettingsJson(obj);
 
         if (obj->hasProperty("model_storage"))
             modelStorageCard.updateFromJson(obj->getProperty("model_storage"));
@@ -726,88 +801,110 @@ public:
     {
         auto b = getLocalBounds().reduced(10);
 
-        // Bottom feedback banner
-        feedbackLabel.setBounds(b.removeFromBottom(24));
-        b.removeFromBottom(6);
-
-        // ACP Registry & Custom ACP form
-        auto acpForm = b.removeFromBottom(74);
-        addAcpLabel.setBounds(acpForm.removeFromTop(16));
-        acpForm.removeFromTop(3);
-        auto regRow = acpForm.removeFromTop(24);
-        addRegistryBtn.setBounds(regRow.removeFromRight(126));
-        regRow.removeFromRight(6);
-        registryCombo.setBounds(regRow);
-        acpForm.removeFromTop(5);
-        auto customAcpRow = acpForm.removeFromTop(24);
-        addAcpBtn.setBounds(customAcpRow.removeFromRight(74));
-        customAcpRow.removeFromRight(6);
-        const int nameW = juce::jmax(100, customAcpRow.getWidth() * 26 / 100);
-        const int cmdW = juce::jmax(130, customAcpRow.getWidth() * 39 / 100);
-        acpNameInput.setBounds(customAcpRow.removeFromLeft(nameW));
-        customAcpRow.removeFromLeft(5);
-        acpCmdInput.setBounds(customAcpRow.removeFromLeft(cmdW));
-        customAcpRow.removeFromLeft(5);
-        acpEnvInput.setBounds(customAcpRow);
-
-        b.removeFromBottom(8);
-
-        // Add BYOK / Remote Model Instance form
-        auto byokForm = b.removeFromBottom(74);
-        addByokLabel.setBounds(byokForm.removeFromTop(16));
-        byokForm.removeFromTop(3);
-        auto byokRow1 = byokForm.removeFromTop(24);
-        const int byokNameW = juce::jmax(120, byokRow1.getWidth() * 34 / 100);
-        const int presetW = juce::jmax(130, byokRow1.getWidth() * 34 / 100);
-        byokNameInput.setBounds(byokRow1.removeFromLeft(byokNameW));
-        byokRow1.removeFromLeft(5);
-        byokPresetCombo.setBounds(byokRow1.removeFromLeft(presetW));
-        byokRow1.removeFromLeft(5);
-        byokModelInput.setBounds(byokRow1);
-        byokForm.removeFromTop(5);
-        auto byokRow2 = byokForm.removeFromTop(24);
-        addByokBtn.setBounds(byokRow2.removeFromRight(84));
-        byokRow2.removeFromRight(6);
-        byokBaseUrlInput.setBounds(byokRow2);
-
-        b.removeFromBottom(8);
+        // Compact 1-line OS Credential Manager footer hint & live feedback banner
+        feedbackLabel.setBounds(b.removeFromBottom(22));
+        b.removeFromBottom(4);
 
         const auto prevPos = viewport.getViewPosition();
         ScrollDetectingViewport::ScopedProgrammaticGuard scrollGuard(viewport);
         viewport.setBounds(b);
 
         const int rowW = juce::jmax(240, viewport.getWidth() - 18);
+        const int cardW = rowW - 8;
         int y = 4;
+
+        // (1) Apollo Plan, API Credits & Sponsors (unified top card)
+        commercialPlanHeader.setBounds(4, y, cardW, 22);
+        y += 26;
+
+        const int planCardH = commercialPlanCard.getPreferredHeight();
+        commercialPlanCard.setBounds(4, y, cardW, planCardH);
+        y += planCardH + 10;
+
+        // (2) BYOK API Keys & (3) ACP Stdio CLI Hosts
         for (int i = 0; i < rows.size(); ++i)
         {
             const int h = (i < (int)rowHeights.size()) ? rowHeights[(size_t)i] : 28;
-            rows[i]->setBounds(4, y, rowW - 8, h);
+            rows[i]->setBounds(4, y, cardW, h);
             y += h + 4;
         }
 
         if (!rows.isEmpty())
-            y += 4;
+            y += 6;
 
-        modelStorageHeader.setBounds(4, y, rowW - 8, 22);
+        // (4) Local Model Storage & Tiers (External GGUF / Remote 26B)
+        modelStorageHeader.setBounds(4, y, cardW, 22);
         y += 26;
 
         const int storageCardH = modelStorageCard.getPreferredHeight();
-        modelStorageCard.setBounds(4, y, rowW - 8, storageCardH);
+        modelStorageCard.setBounds(4, y, cardW, storageCardH);
         y += storageCardH + 10;
 
-        rsiLocalModelsHeader.setBounds(4, y, rowW - 8, 22);
+        // (4b) RSI & Local Models
+        rsiLocalModelsHeader.setBounds(4, y, cardW, 22);
         y += 26;
 
         const int rsiCardH = rsiLocalModelsCard.getPreferredHeight();
-        rsiLocalModelsCard.setBounds(4, y, rowW - 8, rsiCardH);
+        rsiLocalModelsCard.setBounds(4, y, cardW, rsiCardH);
         y += rsiCardH + 10;
 
-        neuralStemsHeader.setBounds(4, y, rowW - 8, 22);
+        // (5) Neural Stems (including Local GPU Server controls)
+        neuralStemsHeader.setBounds(4, y, cardW, 22);
         y += 26;
 
         const int stemCardH = neuralStemsCard.getPreferredHeight();
-        neuralStemsCard.setBounds(4, y, rowW - 8, stemCardH);
-        y += stemCardH + 6;
+        neuralStemsCard.setBounds(4, y, cardW, stemCardH);
+        y += stemCardH + 10;
+
+        // (6) Add BYOK / Remote Model Instance (scrollable inside listContainer)
+        addByokLabel.setBounds(4, y, cardW, 22);
+        y += 26;
+
+        const int byokCardH = 70;
+        addByokCard.setBounds(4, y, cardW, byokCardH);
+        {
+            auto byokForm = addByokCard.getLocalBounds().reduced(8, 8);
+            auto byokRow1 = byokForm.removeFromTop(24);
+            const int byokNameW = juce::jmax(120, byokRow1.getWidth() * 34 / 100);
+            const int presetW = juce::jmax(130, byokRow1.getWidth() * 34 / 100);
+            byokNameInput.setBounds(byokRow1.removeFromLeft(byokNameW));
+            byokRow1.removeFromLeft(5);
+            byokPresetCombo.setBounds(byokRow1.removeFromLeft(presetW));
+            byokRow1.removeFromLeft(5);
+            byokModelInput.setBounds(byokRow1);
+            byokForm.removeFromTop(6);
+            auto byokRow2 = byokForm.removeFromTop(24);
+            addByokBtn.setBounds(byokRow2.removeFromRight(84));
+            byokRow2.removeFromRight(6);
+            byokBaseUrlInput.setBounds(byokRow2);
+        }
+        y += byokCardH + 10;
+
+        // (7) ACP Registry & Custom ACP Stdio Host (scrollable inside listContainer)
+        addAcpLabel.setBounds(4, y, cardW, 22);
+        y += 26;
+
+        const int acpCardH = 70;
+        addAcpCard.setBounds(4, y, cardW, acpCardH);
+        {
+            auto acpForm = addAcpCard.getLocalBounds().reduced(8, 8);
+            auto regRow = acpForm.removeFromTop(24);
+            addRegistryBtn.setBounds(regRow.removeFromRight(126));
+            regRow.removeFromRight(6);
+            registryCombo.setBounds(regRow);
+            acpForm.removeFromTop(6);
+            auto customAcpRow = acpForm.removeFromTop(24);
+            addAcpBtn.setBounds(customAcpRow.removeFromRight(74));
+            customAcpRow.removeFromRight(6);
+            const int nameW = juce::jmax(100, customAcpRow.getWidth() * 26 / 100);
+            const int cmdW = juce::jmax(130, customAcpRow.getWidth() * 39 / 100);
+            acpNameInput.setBounds(customAcpRow.removeFromLeft(nameW));
+            customAcpRow.removeFromLeft(5);
+            acpCmdInput.setBounds(customAcpRow.removeFromLeft(cmdW));
+            customAcpRow.removeFromLeft(5);
+            acpEnvInput.setBounds(customAcpRow);
+        }
+        y += acpCardH + 6;
 
         const int contentH = juce::jmax(viewport.getHeight(), y + 6);
         listContainer.setSize(rowW, contentH);
@@ -911,6 +1008,295 @@ private:
         juce::String authHint;
         juce::String description;
         bool installed = false;
+    };
+
+    class CardPanelFrame : public juce::Component
+    {
+    public:
+        void paint(juce::Graphics& g) override
+        {
+            auto bounds = getLocalBounds().toFloat();
+            g.setColour(AppColours::surface.brighter(0.04f));
+            g.fillRoundedRectangle(bounds, 5.0f);
+            g.setColour(AppColours::border.withAlpha(0.7f));
+            g.drawRoundedRectangle(bounds.reduced(0.5f), 5.0f, 1.0f);
+        }
+    };
+
+    class CommercialPlanCard : public juce::Component
+    {
+    public:
+        CommercialPlanCard(ProvidersAuthTab& tabParent, AgentSettingsContent& contentOwner)
+            : tab(tabParent), owner(contentOwner)
+        {
+            planTierLabel.setText("Plan Tier:", juce::dontSendNotification);
+            planTierLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            planTierLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(planTierLabel);
+
+            planTierCombo.addItem(ApolloMonetization::planTierDisplayName(ApolloMonetization::PlanTier::Free), 1);
+            planTierCombo.addItem(ApolloMonetization::planTierDisplayName(ApolloMonetization::PlanTier::Pro), 2);
+            planTierCombo.addItem(ApolloMonetization::planTierDisplayName(ApolloMonetization::PlanTier::Studio), 3);
+            planTierCombo.setSelectedId(1, juce::dontSendNotification);
+            planTierCombo.onChange = [this]() { applyPlanTierSelection(); };
+            addAndMakeVisible(planTierCombo);
+
+            creditsSummaryLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
+            creditsSummaryLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            creditsSummaryLabel.setJustificationType(juce::Justification::centredLeft);
+            addAndMakeVisible(creditsSummaryLabel);
+
+            sponsorFeedLabel.setText("Sponsor Feed URL:", juce::dontSendNotification);
+            sponsorFeedLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
+            sponsorFeedLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            addAndMakeVisible(sponsorFeedLabel);
+
+            styleEditor(sponsorFeedInput, "https://... (optional; blank = built-in partner/house cards)");
+            addAndMakeVisible(sponsorFeedInput);
+
+            styleButton(applySponsorFeedBtn, false);
+            applySponsorFeedBtn.onClick = [this]() { applySponsorFeedUrl(); };
+            addAndMakeVisible(applySponsorFeedBtn);
+
+            refreshCreditsSummaryText();
+        }
+
+        void updateFromSettingsJson(juce::DynamicObject* obj)
+        {
+            if (obj == nullptr)
+                return;
+
+            if (auto* ent = obj->getProperty("entitlement").getDynamicObject())
+            {
+                const auto tier = ApolloMonetization::planTierFromString(
+                    ent->getProperty("plan_tier").toString());
+                setPlanTierSelectionInternal(tier);
+
+                if (ent->hasProperty("credits_balance_microusd"))
+                    creditsBalanceMicroUsd = juce::jmax<int64_t>(0, (int64_t)ent->getProperty("credits_balance_microusd"));
+
+                if (auto* provArr = ent->getProperty("gateway_providers").getArray())
+                {
+                    juce::StringArray parsedProviders;
+                    for (const auto& item : *provArr)
+                    {
+                        const auto provName = item.toString().trim();
+                        if (provName.isNotEmpty())
+                            parsedProviders.add(provName);
+                    }
+                    if (!parsedProviders.isEmpty())
+                        gatewayProviders = parsedProviders;
+                }
+                refreshCreditsSummaryText();
+            }
+
+            if (auto* sf = obj->getProperty("sponsor_feed").getDynamicObject())
+            {
+                const auto feedUrl = sf->getProperty("feed_url").toString().trim();
+                sponsorFeedInput.setText(feedUrl, juce::dontSendNotification);
+            }
+        }
+
+        void setCommercialPlanState(ApolloMonetization::PlanTier tier,
+                                    const juce::String& sponsorFeedUrl,
+                                    int64_t balanceMicroUsd)
+        {
+            setPlanTierSelectionInternal(tier);
+            creditsBalanceMicroUsd = juce::jmax<int64_t>(0, balanceMicroUsd);
+            const auto trimmedUrl = sponsorFeedUrl.trim();
+            sponsorFeedInput.setText(
+                ApolloMonetization::isSafeHttpsUrl(trimmedUrl) ? trimmedUrl : juce::String(),
+                juce::dontSendNotification);
+            refreshCreditsSummaryText();
+        }
+
+        ApolloMonetization::PlanTier getSelectedPlanTier() const
+        {
+            const int sel = planTierCombo.getSelectedId();
+            if (sel == 2)
+                return ApolloMonetization::PlanTier::Pro;
+            if (sel == 3)
+                return ApolloMonetization::PlanTier::Studio;
+            return ApolloMonetization::PlanTier::Free;
+        }
+
+        juce::String getSponsorFeedUrlInput() const
+        {
+            return sponsorFeedInput.getText().trim();
+        }
+
+        juce::String getGatewayCreditsSummaryText() const
+        {
+            return creditsSummaryLabel.getText();
+        }
+
+        void setPlanTierForTesting(ApolloMonetization::PlanTier tier)
+        {
+            setPlanTierSelectionInternal(tier);
+            applyPlanTierSelection();
+        }
+
+        void setSponsorFeedUrlForTesting(const juce::String& url)
+        {
+            sponsorFeedInput.setText(url, juce::dontSendNotification);
+        }
+
+        void triggerSaveCommercialPlanForTesting()
+        {
+            applyPlanTierSelection();
+            applySponsorFeedUrl();
+        }
+
+        bool hasAttachedControls() const
+        {
+            return isParentOf(&planTierLabel)
+                && isParentOf(&planTierCombo)
+                && isParentOf(&creditsSummaryLabel)
+                && isParentOf(&sponsorFeedLabel)
+                && isParentOf(&sponsorFeedInput)
+                && isParentOf(&applySponsorFeedBtn)
+                && planTierCombo.isVisible()
+                && creditsSummaryLabel.isVisible()
+                && sponsorFeedInput.isVisible()
+                && applySponsorFeedBtn.isVisible();
+        }
+
+        int getPreferredHeight() const { return 96; }
+
+        void paint(juce::Graphics& g) override
+        {
+            auto bounds = getLocalBounds().toFloat();
+            g.setColour(AppColours::surface.brighter(0.04f));
+            g.fillRoundedRectangle(bounds, 5.0f);
+            g.setColour(AppColours::border.withAlpha(0.7f));
+            g.drawRoundedRectangle(bounds.reduced(0.5f), 5.0f, 1.0f);
+        }
+
+        void resized() override
+        {
+            auto r = getLocalBounds().reduced(8, 8);
+            const int labelW = 116;
+
+            auto tierRow = r.removeFromTop(24);
+            planTierLabel.setBounds(tierRow.removeFromLeft(labelW));
+            tierRow.removeFromLeft(6);
+            planTierCombo.setBounds(tierRow);
+            r.removeFromTop(6);
+
+            creditsSummaryLabel.setBounds(r.removeFromTop(20));
+            r.removeFromTop(6);
+
+            auto feedRow = r.removeFromTop(24);
+            sponsorFeedLabel.setBounds(feedRow.removeFromLeft(labelW));
+            feedRow.removeFromLeft(6);
+            applySponsorFeedBtn.setBounds(feedRow.removeFromRight(68));
+            feedRow.removeFromRight(6);
+            sponsorFeedInput.setBounds(feedRow);
+        }
+
+    private:
+        static juce::String formatGatewayProviderDisplayName(const juce::String& id)
+        {
+            const auto low = id.trim().toLowerCase();
+            if (low == "openai")    return "OpenAI";
+            if (low == "anthropic") return "Anthropic";
+            if (low == "xai")       return "xAI";
+            if (low == "google")    return "Google";
+            return id.trim();
+        }
+
+        void setPlanTierSelectionInternal(ApolloMonetization::PlanTier tier)
+        {
+            int id = 1;
+            if (tier == ApolloMonetization::PlanTier::Pro)
+                id = 2;
+            else if (tier == ApolloMonetization::PlanTier::Studio)
+                id = 3;
+            planTierCombo.setSelectedId(id, juce::dontSendNotification);
+        }
+
+        void refreshCreditsSummaryText()
+        {
+            juce::StringArray prettyProviders;
+            for (const auto& prov : gatewayProviders)
+            {
+                const auto formatted = formatGatewayProviderDisplayName(prov);
+                if (formatted.isNotEmpty())
+                    prettyProviders.add(formatted);
+            }
+            if (prettyProviders.isEmpty())
+                prettyProviders = { "OpenAI", "Anthropic", "xAI", "Google" };
+
+            const double balanceUsd = static_cast<double>(creditsBalanceMicroUsd) / 1000000.0;
+            juce::String summary;
+            summary << prettyProviders.joinIntoString(", ")
+                    << " - Balance: $" << juce::String(balanceUsd, 2)
+                    << " (Pre-Release Preview)";
+            creditsSummaryLabel.setText(summary, juce::dontSendNotification);
+        }
+
+        void applyPlanTierSelection()
+        {
+            const auto tier = getSelectedPlanTier();
+            const bool sponsorsEnabled = (tier == ApolloMonetization::PlanTier::Free);
+
+            juce::DynamicObject::Ptr ent = new juce::DynamicObject();
+            ent->setProperty("plan_tier", ApolloMonetization::planTierToString(tier));
+            ent->setProperty("sponsors_enabled", sponsorsEnabled);
+
+            juce::DynamicObject::Ptr patch = new juce::DynamicObject();
+            patch->setProperty("entitlement", juce::var(ent.get()));
+            if (owner.onUpdateSettings)
+                owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
+            if (owner.onPlanTierChanged)
+                owner.onPlanTierChanged(tier);
+
+            tab.setFeedbackMessage(
+                "Updated Apollo plan tier: " + ApolloMonetization::planTierDisplayName(tier),
+                AppColours::success);
+        }
+
+        void applySponsorFeedUrl()
+        {
+            const auto rawUrl = sponsorFeedInput.getText().trim();
+            if (rawUrl.isNotEmpty() && !ApolloMonetization::isSafeHttpsUrl(rawUrl))
+            {
+                sponsorFeedInput.setColour(juce::TextEditor::outlineColourId, AppColours::error);
+                sponsorFeedInput.repaint();
+                tab.setFeedbackMessage("Sponsor Feed URL must use https://", AppColours::warning);
+                return;
+            }
+
+            sponsorFeedInput.setColour(juce::TextEditor::outlineColourId, AppColours::border);
+            sponsorFeedInput.repaint();
+
+            juce::DynamicObject::Ptr sf = new juce::DynamicObject();
+            sf->setProperty("feed_url", rawUrl);
+
+            juce::DynamicObject::Ptr patch = new juce::DynamicObject();
+            patch->setProperty("sponsor_feed", juce::var(sf.get()));
+            if (owner.onUpdateSettings)
+                owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
+            if (owner.onSponsorFeedUrlChanged)
+                owner.onSponsorFeedUrlChanged(rawUrl);
+
+            tab.setFeedbackMessage(
+                rawUrl.isNotEmpty()
+                    ? "Applied sponsor feed URL."
+                    : "Cleared sponsor feed URL (using built-in cards).",
+                AppColours::success);
+        }
+
+        ProvidersAuthTab& tab;
+        AgentSettingsContent& owner;
+        juce::Label planTierLabel;
+        juce::ComboBox planTierCombo;
+        juce::Label creditsSummaryLabel;
+        juce::Label sponsorFeedLabel;
+        juce::TextEditor sponsorFeedInput;
+        juce::TextButton applySponsorFeedBtn { "Apply" };
+        int64_t creditsBalanceMicroUsd = 0;
+        juce::StringArray gatewayProviders { "openai", "anthropic", "xai", "google" };
     };
 
     class ByokProviderRow : public juce::Component
@@ -3467,6 +3853,8 @@ private:
     juce::Component listContainer;
     bool pendingFocusNeuralStems = false;
     int64_t pendingFocusUntilMs = 0;
+    juce::Label commercialPlanHeader;
+    CommercialPlanCard commercialPlanCard;
     juce::OwnedArray<juce::Component> rows;
     std::vector<int> rowHeights;
     juce::Label modelStorageHeader;
@@ -3484,16 +3872,18 @@ private:
     int byokRowCount = 0;
     int acpRowCount = 0;
 
-    // BYOK form
+    // BYOK form (scrollable inside listContainer)
     juce::Label addByokLabel;
+    CardPanelFrame addByokCard;
     juce::TextEditor byokNameInput;
     juce::ComboBox byokPresetCombo;
     juce::TextEditor byokModelInput;
     juce::TextEditor byokBaseUrlInput;
     juce::TextButton addByokBtn { "Add BYOK" };
 
-    // Registry + custom ACP form
+    // Registry + custom ACP form (scrollable inside listContainer)
     juce::Label addAcpLabel;
+    CardPanelFrame addAcpCard;
     juce::ComboBox registryCombo;
     juce::TextButton addRegistryBtn { "Add from Registry" };
     juce::TextEditor acpNameInput;
@@ -3501,7 +3891,7 @@ private:
     juce::TextEditor acpEnvInput;
     juce::TextButton addAcpBtn { "Add ACP" };
 
-    // Live feedback banner
+    // Compact live feedback / OS Credential Manager footer banner
     juce::Label feedbackLabel;
 };
 
@@ -3895,43 +4285,6 @@ public:
         telemetryOptInToggle.onClick = [this]() { pushTelemetryPatch(); };
         addAndMakeVisible(telemetryOptInToggle);
 
-        // --- Slice 22.1: Apollo Plan, API Credits & Sponsors (compact section) ---
-        planSectionHeader.setText("Apollo Plan, API Credits & Sponsors", juce::dontSendNotification);
-        planSectionHeader.setFont(juce::Font(juce::FontOptions(12.5f, juce::Font::bold)));
-        planSectionHeader.setColour(juce::Label::textColourId, AppColours::accent);
-        addAndMakeVisible(planSectionHeader);
-
-        planTierLabel.setText("Plan Tier:", juce::dontSendNotification);
-        planTierLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
-        planTierLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-        addAndMakeVisible(planTierLabel);
-
-        planTierCombo.addItem(ApolloMonetization::planTierDisplayName(ApolloMonetization::PlanTier::Free), 1);
-        planTierCombo.addItem(ApolloMonetization::planTierDisplayName(ApolloMonetization::PlanTier::Pro), 2);
-        planTierCombo.addItem(ApolloMonetization::planTierDisplayName(ApolloMonetization::PlanTier::Studio), 3);
-        planTierCombo.setSelectedId(1, juce::dontSendNotification);
-        planTierCombo.onChange = [this]() { applyPlanTierSelection(); };
-        addAndMakeVisible(planTierCombo);
-
-        creditsSummaryLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
-        creditsSummaryLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-        creditsSummaryLabel.setJustificationType(juce::Justification::centredLeft);
-        addAndMakeVisible(creditsSummaryLabel);
-
-        sponsorFeedLabel.setText("Sponsor Feed URL:", juce::dontSendNotification);
-        sponsorFeedLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
-        sponsorFeedLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
-        addAndMakeVisible(sponsorFeedLabel);
-
-        styleEditor(sponsorFeedInput, "https://... (optional; blank = built-in partner/house cards)");
-        addAndMakeVisible(sponsorFeedInput);
-
-        styleButton(applySponsorFeedBtn, false);
-        applySponsorFeedBtn.onClick = [this]() { applySponsorFeedUrl(); };
-        addAndMakeVisible(applySponsorFeedBtn);
-
-        refreshCreditsSummaryText();
-
         breakdownView.setMultiLine(true);
         breakdownView.setReadOnly(true);
         breakdownView.setScrollbarsShown(true);
@@ -3959,87 +4312,34 @@ public:
                 localTrackToggle.setToggleState((bool)tel->getProperty("usage_tracking_local_enabled"), juce::dontSendNotification);
                 telemetryOptInToggle.setToggleState((bool)tel->getProperty("external_telemetry_opt_in"), juce::dontSendNotification);
             }
-
-            if (auto* ent = obj->getProperty("entitlement").getDynamicObject())
-            {
-                const auto tier = ApolloMonetization::planTierFromString(
-                    ent->getProperty("plan_tier").toString());
-                setPlanTierSelectionInternal(tier);
-
-                if (ent->hasProperty("credits_balance_microusd"))
-                    creditsBalanceMicroUsd = juce::jmax<int64_t>(0, (int64_t)ent->getProperty("credits_balance_microusd"));
-
-                if (auto* provArr = ent->getProperty("gateway_providers").getArray())
-                {
-                    juce::StringArray parsedProviders;
-                    for (const auto& item : *provArr)
-                    {
-                        const auto p = item.toString().trim();
-                        if (p.isNotEmpty())
-                            parsedProviders.add(p);
-                    }
-                    if (!parsedProviders.isEmpty())
-                        gatewayProviders = parsedProviders;
-                }
-                refreshCreditsSummaryText();
-            }
-
-            if (auto* sf = obj->getProperty("sponsor_feed").getDynamicObject())
-            {
-                const auto feedUrl = sf->getProperty("feed_url").toString().trim();
-                sponsorFeedInput.setText(feedUrl, juce::dontSendNotification);
-            }
         }
     }
 
-    void setCommercialPlanState(ApolloMonetization::PlanTier tier,
-                                const juce::String& sponsorFeedUrl,
-                                int64_t balanceMicroUsd)
+    bool hasCommercialPlanControlsForTest() const
     {
-        setPlanTierSelectionInternal(tier);
-        creditsBalanceMicroUsd = juce::jmax<int64_t>(0, balanceMicroUsd);
-        const auto trimmedUrl = sponsorFeedUrl.trim();
-        sponsorFeedInput.setText(
-            ApolloMonetization::isSafeHttpsUrl(trimmedUrl) ? trimmedUrl : juce::String(),
-            juce::dontSendNotification);
-        refreshCreditsSummaryText();
-    }
-
-    ApolloMonetization::PlanTier getSelectedPlanTier() const
-    {
-        const int sel = planTierCombo.getSelectedId();
-        if (sel == 2)
-            return ApolloMonetization::PlanTier::Pro;
-        if (sel == 3)
-            return ApolloMonetization::PlanTier::Studio;
-        return ApolloMonetization::PlanTier::Free;
-    }
-
-    juce::String getSponsorFeedUrlInput() const
-    {
-        return sponsorFeedInput.getText().trim();
-    }
-
-    juce::String getGatewayCreditsSummaryText() const
-    {
-        return creditsSummaryLabel.getText();
-    }
-
-    void setPlanTierForTesting(ApolloMonetization::PlanTier tier)
-    {
-        setPlanTierSelectionInternal(tier);
-        applyPlanTierSelection();
-    }
-
-    void setSponsorFeedUrlForTesting(const juce::String& url)
-    {
-        sponsorFeedInput.setText(url, juce::dontSendNotification);
-    }
-
-    void triggerSaveCommercialPlanForTesting()
-    {
-        applyPlanTierSelection();
-        applySponsorFeedUrl();
+        std::function<bool(const juce::Component&)> scan = [&](const juce::Component& comp) -> bool {
+            for (int i = 0; i < comp.getNumChildComponents(); ++i)
+            {
+                const auto* child = comp.getChildComponent(i);
+                if (child == nullptr)
+                    continue;
+                if (dynamic_cast<const juce::ComboBox*>(child) != nullptr)
+                    return true;
+                if (const auto* lbl = dynamic_cast<const juce::Label*>(child))
+                {
+                    const auto txt = lbl->getText();
+                    if (txt.containsIgnoreCase("Apollo Plan")
+                        || txt.containsIgnoreCase("Plan Tier")
+                        || txt.containsIgnoreCase("Sponsor Feed")
+                        || txt.containsIgnoreCase("API Credits"))
+                        return true;
+                }
+                if (scan(*child))
+                    return true;
+            }
+            return false;
+        };
+        return scan(*this);
     }
 
     void updateUsageFromJson(const juce::var& parsed)
@@ -4112,27 +4412,6 @@ public:
         telemetryOptInToggle.setBounds(b.removeFromTop(24));
         b.removeFromTop(8);
 
-        // Compact Apollo Plan, API Credits & Sponsors section
-        planSectionHeader.setBounds(b.removeFromTop(20));
-        b.removeFromTop(4);
-
-        auto tierRow = b.removeFromTop(24);
-        planTierLabel.setBounds(tierRow.removeFromLeft(116));
-        tierRow.removeFromLeft(6);
-        planTierCombo.setBounds(tierRow);
-        b.removeFromTop(4);
-
-        creditsSummaryLabel.setBounds(b.removeFromTop(20));
-        b.removeFromTop(4);
-
-        auto feedRow = b.removeFromTop(24);
-        sponsorFeedLabel.setBounds(feedRow.removeFromLeft(116));
-        feedRow.removeFromLeft(6);
-        applySponsorFeedBtn.setBounds(feedRow.removeFromRight(68));
-        feedRow.removeFromRight(6);
-        sponsorFeedInput.setBounds(feedRow);
-        b.removeFromTop(8);
-
         auto bottom = b.removeFromBottom(28);
         refreshBtn.setBounds(bottom.removeFromLeft(90));
         bottom.removeFromLeft(8);
@@ -4143,87 +4422,6 @@ public:
     }
 
 private:
-    static juce::String formatGatewayProviderDisplayName(const juce::String& id)
-    {
-        const auto low = id.trim().toLowerCase();
-        if (low == "openai")    return "OpenAI";
-        if (low == "anthropic") return "Anthropic";
-        if (low == "xai")       return "xAI";
-        if (low == "google")    return "Google";
-        return id.trim();
-    }
-
-    void setPlanTierSelectionInternal(ApolloMonetization::PlanTier tier)
-    {
-        int id = 1;
-        if (tier == ApolloMonetization::PlanTier::Pro)
-            id = 2;
-        else if (tier == ApolloMonetization::PlanTier::Studio)
-            id = 3;
-        planTierCombo.setSelectedId(id, juce::dontSendNotification);
-    }
-
-    void refreshCreditsSummaryText()
-    {
-        juce::StringArray prettyProviders;
-        for (const auto& p : gatewayProviders)
-        {
-            const auto formatted = formatGatewayProviderDisplayName(p);
-            if (formatted.isNotEmpty())
-                prettyProviders.add(formatted);
-        }
-        if (prettyProviders.isEmpty())
-            prettyProviders = { "OpenAI", "Anthropic", "xAI", "Google" };
-
-        const double balanceUsd = static_cast<double>(creditsBalanceMicroUsd) / 1000000.0;
-        juce::String summary;
-        summary << prettyProviders.joinIntoString(", ")
-                << " - Balance: $" << juce::String(balanceUsd, 2)
-                << " (Pre-Release Preview)";
-        creditsSummaryLabel.setText(summary, juce::dontSendNotification);
-    }
-
-    void applyPlanTierSelection()
-    {
-        const auto tier = getSelectedPlanTier();
-        const bool sponsorsEnabled = (tier == ApolloMonetization::PlanTier::Free);
-
-        juce::DynamicObject::Ptr ent = new juce::DynamicObject();
-        ent->setProperty("plan_tier", ApolloMonetization::planTierToString(tier));
-        ent->setProperty("sponsors_enabled", sponsorsEnabled);
-
-        juce::DynamicObject::Ptr patch = new juce::DynamicObject();
-        patch->setProperty("entitlement", juce::var(ent.get()));
-        if (owner.onUpdateSettings)
-            owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
-        if (owner.onPlanTierChanged)
-            owner.onPlanTierChanged(tier);
-    }
-
-    void applySponsorFeedUrl()
-    {
-        const auto rawUrl = sponsorFeedInput.getText().trim();
-        if (rawUrl.isNotEmpty() && !ApolloMonetization::isSafeHttpsUrl(rawUrl))
-        {
-            sponsorFeedInput.setColour(juce::TextEditor::outlineColourId, AppColours::error);
-            sponsorFeedInput.repaint();
-            return;
-        }
-
-        sponsorFeedInput.setColour(juce::TextEditor::outlineColourId, AppColours::border);
-        sponsorFeedInput.repaint();
-
-        juce::DynamicObject::Ptr sf = new juce::DynamicObject();
-        sf->setProperty("feed_url", rawUrl);
-
-        juce::DynamicObject::Ptr patch = new juce::DynamicObject();
-        patch->setProperty("sponsor_feed", juce::var(sf.get()));
-        if (owner.onUpdateSettings)
-            owner.onUpdateSettings(toJsonString(juce::var(patch.get())));
-        if (owner.onSponsorFeedUrlChanged)
-            owner.onSponsorFeedUrlChanged(rawUrl);
-    }
-
     void pushTelemetryPatch()
     {
         juce::DynamicObject::Ptr tel = new juce::DynamicObject();
@@ -4240,15 +4438,6 @@ private:
     juce::Label privacyBanner;
     juce::ToggleButton localTrackToggle;
     juce::ToggleButton telemetryOptInToggle;
-    juce::Label planSectionHeader;
-    juce::Label planTierLabel;
-    juce::ComboBox planTierCombo;
-    juce::Label creditsSummaryLabel;
-    juce::Label sponsorFeedLabel;
-    juce::TextEditor sponsorFeedInput;
-    juce::TextButton applySponsorFeedBtn { "Apply" };
-    int64_t creditsBalanceMicroUsd = 0;
-    juce::StringArray gatewayProviders { "openai", "anthropic", "xai", "google" };
     juce::TextEditor breakdownView;
     juce::TextButton refreshBtn { "Refresh" };
     juce::TextButton resetBtn { "Reset Local Stats" };
@@ -4478,43 +4667,43 @@ void AgentSettingsContent::setCommercialPlanState(ApolloMonetization::PlanTier t
                                                   const juce::String& sponsorFeedUrl,
                                                   int64_t creditsBalanceMicroUsd)
 {
-    if (usagePrivacyTab != nullptr)
-        usagePrivacyTab->setCommercialPlanState(tier, sponsorFeedUrl, creditsBalanceMicroUsd);
+    if (providersAuthTab != nullptr)
+        providersAuthTab->setCommercialPlanState(tier, sponsorFeedUrl, creditsBalanceMicroUsd);
 }
 
 ApolloMonetization::PlanTier AgentSettingsContent::getSelectedPlanTier() const
 {
-    return usagePrivacyTab != nullptr
-        ? usagePrivacyTab->getSelectedPlanTier()
+    return providersAuthTab != nullptr
+        ? providersAuthTab->getSelectedPlanTier()
         : ApolloMonetization::PlanTier::Free;
 }
 
 juce::String AgentSettingsContent::getSponsorFeedUrlInput() const
 {
-    return usagePrivacyTab != nullptr ? usagePrivacyTab->getSponsorFeedUrlInput() : juce::String();
+    return providersAuthTab != nullptr ? providersAuthTab->getSponsorFeedUrlInput() : juce::String();
 }
 
 juce::String AgentSettingsContent::getGatewayCreditsSummaryText() const
 {
-    return usagePrivacyTab != nullptr ? usagePrivacyTab->getGatewayCreditsSummaryText() : juce::String();
+    return providersAuthTab != nullptr ? providersAuthTab->getGatewayCreditsSummaryText() : juce::String();
 }
 
 void AgentSettingsContent::setPlanTierForTesting(ApolloMonetization::PlanTier tier)
 {
-    if (usagePrivacyTab != nullptr)
-        usagePrivacyTab->setPlanTierForTesting(tier);
+    if (providersAuthTab != nullptr)
+        providersAuthTab->setPlanTierForTesting(tier);
 }
 
 void AgentSettingsContent::setSponsorFeedUrlForTesting(const juce::String& url)
 {
-    if (usagePrivacyTab != nullptr)
-        usagePrivacyTab->setSponsorFeedUrlForTesting(url);
+    if (providersAuthTab != nullptr)
+        providersAuthTab->setSponsorFeedUrlForTesting(url);
 }
 
 void AgentSettingsContent::triggerSaveCommercialPlanForTesting()
 {
-    if (usagePrivacyTab != nullptr)
-        usagePrivacyTab->triggerSaveCommercialPlanForTesting();
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerSaveCommercialPlanForTesting();
 }
 
 void AgentSettingsContent::focusNeuralStemsSection()
@@ -4538,6 +4727,31 @@ void AgentSettingsContent::triggerProvidersAsyncRelayoutForTest()
 {
     if (providersAuthTab != nullptr)
         providersAuthTab->triggerAsyncRelayoutForTest();
+}
+
+int AgentSettingsContent::getProvidersViewportHeightForTest() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getViewportHeightForTest() : 0;
+}
+
+bool AgentSettingsContent::isAddByokInsideScrollContentForTest() const
+{
+    return providersAuthTab != nullptr && providersAuthTab->isAddByokInsideScrollContentForTest();
+}
+
+bool AgentSettingsContent::isAddAcpInsideScrollContentForTest() const
+{
+    return providersAuthTab != nullptr && providersAuthTab->isAddAcpInsideScrollContentForTest();
+}
+
+bool AgentSettingsContent::isCommercialPlanInProvidersTabForTest() const
+{
+    return providersAuthTab != nullptr && providersAuthTab->isCommercialPlanInProvidersTabForTest();
+}
+
+bool AgentSettingsContent::isCommercialPlanInUsageTabForTest() const
+{
+    return usagePrivacyTab != nullptr && usagePrivacyTab->hasCommercialPlanControlsForTest();
 }
 
 void AgentSettingsContent::probeNeuralStems()

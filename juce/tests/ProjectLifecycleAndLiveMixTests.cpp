@@ -7996,6 +7996,38 @@ void testG22_2_A2_LiveModeCutoverVolPanPhaseAuxMasterZeroPopGate()
     tmpDir.deleteRecursively();
     std::cout << "[PASS] G22.2-A2 Live Mode Cutover & Control Zero-Pop Gate passed!" << std::endl;
 }
+
+//==============================================================================
+// [TEST 41] Slice 22.3 Gate (G22.3-A2): Explicit Acoustic/GM Drum Kit Preservation
+//==============================================================================
+void testG22_3_A2_ExplicitAcousticGmDrumKitPreservationGate()
+{
+    std::cout << "Running testG22_3_A2_ExplicitAcousticGmDrumKitPreservationGate..." << std::endl;
+
+    // Explicit acoustic/GM/jazz drum kits on Ch 9 must preserve FluidR3_GM Bank 128 across beat genres
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(
+        0, 9, "Studio Gm Acoustic Drum Kit (Drums)", "lofi_hip_hop", "studio:acoustic_drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(
+        0, 9, "Studio Gm Acoustic Drum Kit (Drums)", "hip_hop", "studio:gm_acoustic_drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(
+        0, 9, "Studio Gm Acoustic Drum Kit (Drums)", "boom_bap", "studio:acoustic_drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(
+        0, 9, "Studio Gm Acoustic Drum Kit (Drums)", "neo_soul", "studio:acoustic_drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(
+        0, 9, "Jazz Kit (Drums)", "rnb", "studio:acoustic_drum_kit") == true);
+
+    // Explicit electronic/808/909/trap kits & generic Drums in electronic/trap genres must still allow synth drums
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(
+        0, 9, "Trap 808 Drums", "trap", "studio:gm_808_drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(
+        0, 9, "Electronic 909 Kit", "lofi_hip_hop", "studio:acoustic_drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(
+        0, 9, "Drums", "trap", "studio:gm_acoustic_drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(
+        0, 9, "Drums", "edm", "studio:acoustic_drum_kit") == false);
+
+    std::cout << "[PASS] G22.3-A2 Explicit Acoustic/GM Drum Kit Preservation Gate passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -8085,9 +8117,12 @@ int main()
     testG22_2_A1_LiveSoloMuteZeroPopGate();
     testG22_2_A2_LiveModeCutoverVolPanPhaseAuxMasterZeroPopGate();
 
+    // [TEST 41] Slice 22.3 Gate (G22.3-A2)
+    testG22_3_A2_ExplicitAcousticGmDrumKitPreservationGate();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 40 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 + Slice 21.3 + Slice 22 + Slice 22.2 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 41 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 + Slice 21.3 + Slice 22 + Slice 22.2 + Slice 22.3 Gates) passed!" << std::endl;
         return 0;
     }
 

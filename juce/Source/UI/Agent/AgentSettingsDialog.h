@@ -4,8 +4,8 @@
     AgentSettingsDialog.h
 
     Modular 5-tab native JUCE settings window for Apollo Producer Agent:
-    1. Providers & Auth - BYOK HTTP keys (OS Credential Manager), ACP CLI hosts,
-                          Zed-style ACP Registry, live probe & sign-in feedback
+    1. Providers & Auth - Apollo Plan/Credits/Sponsors, BYOK API keys (OS Credential Manager),
+                          ACP CLI hosts, Local Models, Neural Stems, Add BYOK & ACP Registry
     2. Skills & KB      - enable/disable/add studio skills & knowledgebases
     3. Tools            - per-tool permission policies
     4. Usage & Privacy  - per-ACP-host token breakdown & telemetry opt-in guard
@@ -64,6 +64,13 @@ public:
     int getProvidersScrollYForTest() const;
     int getNeuralStemsHeaderYForTest() const;
     void triggerProvidersAsyncRelayoutForTest();
+
+    // Slice 22.3: Unified Settings Layout headless test helpers (G22.3-A1)
+    int getProvidersViewportHeightForTest() const;
+    bool isAddByokInsideScrollContentForTest() const;
+    bool isAddAcpInsideScrollContentForTest() const;
+    bool isCommercialPlanInProvidersTabForTest() const;
+    bool isCommercialPlanInUsageTabForTest() const;
 
     // Slice 12: Neural Stems configuration & JSON-RPC probe/configure helpers
     using StemRpcResponseCallback = std::function<void(bool ok, const juce::var& result, const juce::String& errorMessage)>;

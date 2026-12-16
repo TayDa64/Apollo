@@ -27,6 +27,7 @@ Verifies:
 from __future__ import annotations
 
 import ast
+import base64
 import http.server
 import importlib.machinery
 import importlib.util
@@ -1711,4 +1712,220 @@ def test_g22_2_c2_orchestral_tempo_preserved_and_non_acoustic_roles_untouched() 
             mode="minor",
         ).lower()
         assert "acoustic instruments only, no synthesizer, no piano" not in cap
+
+
+# ---------------------------------------------------------------------------
+# Gate G22.3-C1: Eliminate Prompt-Only Acoustic Genre-Tag Bleed
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("role", ["brass", "strings", "woodwinds"])
+@pytest.mark.parametrize("genre", ["lofi_hip_hop", "neo_soul", "rnb", "trap", "hip_hop", "edm"])
+def test_g22_3_c1_prompt_only_acoustic_roles_suppress_conflicting_genre_style(
+    role: str,
+    genre: str,
+) -> None:
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g22_3_c1_conflicting")
+
+    cap = mod.build_stem_caption(
+        role=role,
+        prompt="expressive horn melody",
+        genre=genre,
+        bpm=86.0,
+        key="D",
+        mode="minor",
+        conditioning_mode="prompt_only",
+    )
+    low = cap.lower()
+
+    assert f"{genre.lower()} style" not in low, f"Conflicting genre leaked into prompt_only {role}: {cap}"
+    assert low.startswith(mod.ROLE_PROMPTS[role].lower())
+    assert "86.0 bpm" in low
+    assert "key of d minor" in low
+    assert "acoustic instruments only, no synthesizer, no piano" in low
+    assert "isolated single-instrument studio stem, tempo locked" in low
+
+
+@pytest.mark.parametrize("genre", ["cinematic", "orchestral", "jazz", "funk"])
+def test_g22_3_c1_prompt_only_brass_preserves_native_genre_style(genre: str) -> None:
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g22_3_c1_native")
+
+    cap = mod.build_stem_caption(
+        role="brass",
+        prompt="soaring horn line",
+        genre=genre,
+        bpm=92.0,
+        key="F",
+        mode="minor",
+        conditioning_mode="prompt_only",
+    )
+    low = cap.lower()
+
+    assert f"{genre.lower()} style" in low, f"Native genre unexpectedly stripped: {cap}"
+    assert "92.0 bpm" in low
+    assert "key of f minor" in low
+    assert "acoustic instruments only, no synthesizer, no piano" in low
+    assert "isolated single-instrument studio stem, tempo locked" in low
+
+
+def test_g22_3_c1_conditioned_modes_payload_forwarding_runtime_and_brass_negatives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_g22_3_c1_runtime")
+
+    # 1. Conditioned modes (rhythm_bed, drums_bass_only) and omitted conditioning_mode keep genre style
+    for cond_mode in ("", "rhythm_bed", "drums_bass_only"):
+        for role in ("brass", "strings", "woodwinds"):
+            cap = mod.build_stem_caption(
+                role=role,
+                prompt="warm studio phrase",
+                genre="lofi_hip_hop",
+                bpm=84.0,
+                key="C",
+                mode="minor",
+                conditioning_mode=cond_mode,
+            ).lower()
+            assert "lofi_hip_hop style" in cap, (
+                f"Expected backward-compatible genre style for role={role}, conditioning_mode={cond_mode!r}: {cap}"
+            )
+            assert "acoustic instruments only, no synthesizer, no piano" in cap
+
+    # Default call without conditioning_mode kwarg preserves backward compatibility
+    default_cap = mod.build_stem_caption(
+        "brass",
+        "punchy horn stabs",
+        genre="lofi_hip_hop",
+        bpm=84.0,
+        key="C",
+        mode="minor",
+    ).lower()
+    assert "lofi_hip_hop style" in default_cap
+
+    # Non-acoustic roles still keep conflicting genres even in prompt_only mode
+    for non_acoustic_role in ("synth_lead", "pad", "keys", "drums", "bass"):
+        non_ac_cap = mod.build_stem_caption(
+            role=non_acoustic_role,
+            prompt="chill groove",
+            genre="lofi_hip_hop",
+            bpm=84.0,
+            key="C",
+            mode="minor",
+            conditioning_mode="prompt_only",
+        ).lower()
+        assert "lofi_hip_hop style" in non_ac_cap
+
+    # 2. build_ace_step_caption honors payload["conditioning_mode"] == "prompt_only"
+    base_payload: Dict[str, Any] = {
+        "role": "brass",
+        "prompt": "bold brass riff",
+        "genre": "lofi_hip_hop",
+        "bpm": 85.0,
+        "key": "Eb",
+        "mode": "minor",
+        "duration_seconds": 0.25,
+        "sample_rate": 44100,
+    }
+    cap_payload_prompt_only = mod.build_ace_step_caption(
+        {**base_payload, "conditioning_mode": "prompt_only"}
+    ).lower()
+    assert "lofi_hip_hop style" not in cap_payload_prompt_only
+    assert "85.0 bpm" in cap_payload_prompt_only
+    assert "key of eb minor" in cap_payload_prompt_only
+    assert "acoustic instruments only, no synthesizer, no piano" in cap_payload_prompt_only
+
+    # Explicit keyword override takes precedence over payload
+    cap_kw_override = mod.build_ace_step_caption(
+        base_payload, conditioning_mode="prompt_only"
+    ).lower()
+    assert "lofi_hip_hop style" not in cap_kw_override
+
+    # 3. AceStepRuntime.generate_wav_with_metadata strips conflicting genre when conditioning audio
+    #    is absent/None even if conditioning_mode is omitted, and preserves it for valid rhythm_bed A2A
+    seen_calls: List[Dict[str, Any]] = []
+
+    class _CaptionCapturePipelineStub:
+        def __call__(
+            self,
+            *,
+            audio_duration: float,
+            prompt: str,
+            lyrics: str,
+            infer_step: int,
+            guidance_scale: float,
+            manual_seeds: List[int],
+            save_path: str,
+            task: str = "text2music",
+            audio2audio_enable: bool = False,
+            ref_audio_input: Optional[str] = None,
+            ref_audio_strength: float = 0.5,
+            guidance_interval: float = 0.5,
+            cfg_type: str = "apg",
+            use_erg_tag: bool = True,
+        ) -> List[str]:
+            seen_calls.append(
+                {
+                    "prompt": prompt,
+                    "audio2audio_enable": audio2audio_enable,
+                }
+            )
+            Path(save_path).write_bytes(
+                _make_sine_wav_bytes(
+                    duration_sec=audio_duration,
+                    sample_rate=44100,
+                    nchannels=2,
+                    amplitude=0.35,
+                )
+            )
+            return [save_path]
+
+    rt = mod.AceStepRuntime(infer_steps=27, isolate_stem="off", target_lufs="off")
+    rt._pipeline = _CaptionCapturePipelineStub()
+    monkeypatch.setattr(rt, "_check_packages", lambda: None)
+
+    # 3a. No conditioning_audio_base64 & omitted conditioning_mode -> inferred prompt_only strips lofi_hip_hop
+    _, meta_absent = rt.generate_wav_with_metadata(dict(base_payload))
+    assert meta_absent["audio2audio_enable"] is False
+    prompt_absent = seen_calls[-1]["prompt"].lower()
+    assert "lofi_hip_hop style" not in prompt_absent
+    assert "acoustic instruments only, no synthesizer, no piano" in prompt_absent
+    assert "85.0 bpm" in prompt_absent
+    assert "key of eb minor" in prompt_absent
+
+    # 3b. Explicit conditioning_audio_base64=None & omitted conditioning_mode -> still strips lofi_hip_hop
+    _, meta_none = rt.generate_wav_with_metadata(
+        {**base_payload, "conditioning_audio_base64": None}
+    )
+    assert meta_none["audio2audio_enable"] is False
+    assert "lofi_hip_hop style" not in seen_calls[-1]["prompt"].lower()
+
+    # 3c. Valid conditioning WAV base64 with rhythm_bed -> A2A preserves lofi_hip_hop style
+    cond_wav = _make_sine_wav_bytes(duration_sec=0.25, sample_rate=44100, nchannels=2, amplitude=0.3)
+    cond_b64 = base64.b64encode(cond_wav).decode("ascii")
+    _, meta_a2a = rt.generate_wav_with_metadata(
+        {
+            **base_payload,
+            "conditioning_audio_base64": cond_b64,
+            "conditioning_mode": "rhythm_bed",
+        }
+    )
+    assert meta_a2a["audio2audio_enable"] is True
+    assert "lofi_hip_hop style" in seen_calls[-1]["prompt"].lower()
+
+    # 4. ROLE_NEGATIVE_PROMPTS["brass"] includes bowed-string exclusions while keeping prior terms
+    brass_neg = mod.ROLE_NEGATIVE_PROMPTS["brass"].lower()
+    for term in (
+        "violin",
+        "viola",
+        "cello",
+        "bowed strings",
+        "fiddle",
+        "piano",
+        "rhodes",
+        "bell",
+        "timpani",
+        "drums",
+    ):
+        assert term in brass_neg, f"Expected '{term}' in ROLE_NEGATIVE_PROMPTS['brass']: {brass_neg}"
+    assert brass_neg == mod.build_ace_step_negative_prompt("brass").lower()
+
 

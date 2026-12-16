@@ -237,6 +237,34 @@ ORCHESTRAL_GENRES = frozenset(
 # anchoring across ALL genres (not just orchestral genres).
 ACOUSTIC_ANTI_SYNTH_ROLES = frozenset({"brass", "strings", "woodwinds"})
 
+# Slice 22.3C: Genres whose ACE-Step training distribution is natively compatible
+# with solo acoustic brass / strings / woodwinds in prompt_only mode.
+ACOUSTIC_STEM_NATIVE_GENRES = ORCHESTRAL_GENRES | frozenset(
+    {
+        "jazz",
+        "big_band",
+        "brass_band",
+        "funk",
+        "soul",
+        "latin",
+        "salsa",
+        "afrobeat",
+        "reggae",
+        "ska",
+        "ethiopian_jazz",
+        "ethio_jazz",
+        "swing",
+        "bossa_nova",
+        "mariachi",
+        "folk",
+        "chamber",
+        "baroque",
+        "acoustic",
+        "gospel",
+        "blues",
+    }
+)
+
 ORCHESTRAL_ROLE_PROMPTS: Dict[str, str] = {
     "brass": (
         "acoustic orchestral French horn section and concert trombones, "
@@ -255,8 +283,8 @@ _BRASS_COMPETING_INSTRUMENTS_RE = re.compile(
 ROLE_NEGATIVE_PROMPTS: Dict[str, str] = {
     "brass": (
         "piano, electric piano, rhodes, wurlitzer, keyboard, keys, organ, clavinet, synth keys, "
-        "acoustic guitar, electric guitar, strings, choir, vocals, "
-        "bell, tubular bells, chimes, gong, timpani, "
+        "acoustic guitar, electric guitar, strings, violin, viola, cello, bowed strings, fiddle, "
+        "choir, vocals, bell, tubular bells, chimes, gong, timpani, "
         + DEFAULT_NEGATIVE_PROMPT
     ),
     "strings": (
@@ -1352,11 +1380,13 @@ def build_stem_caption(
     bpm: float = 120.0,
     key: str = "C",
     mode: str = "minor",
+    conditioning_mode: str = "",
 ) -> str:
     """Compose a front-loaded, instrument-anchored ACE-Step caption with deduplicated key/mode."""
     norm_role = str(role or "lead").strip().lower()
     user_prompt = _strip_competing_instruments_for_role(str(prompt or "").strip(), norm_role)
     genre_clean = str(genre or "").strip()
+    norm_cond_mode = str(conditioning_mode or "").strip().lower()
     try:
         bpm_val = float(bpm)
         if not math.isfinite(bpm_val) or bpm_val <= 0.0:
@@ -1371,11 +1401,17 @@ def build_stem_caption(
     else:
         role_prompt = ROLE_PROMPTS.get(norm_role, f"solo {norm_role} instrument stem only")
 
+    suppress_genre_style = (
+        norm_cond_mode == "prompt_only"
+        and norm_role in ACOUSTIC_ANTI_SYNTH_ROLES
+        and genre_key not in ACOUSTIC_STEM_NATIVE_GENRES
+    )
+
     parts = [
         role_prompt,
         user_prompt,
     ]
-    if genre_clean:
+    if genre_clean and not suppress_genre_style:
         parts.append(f"{genre_clean} style")
     parts.append(f"{bpm_val:.1f} BPM")
     if genre_key in ORCHESTRAL_GENRES and norm_role == "brass":
@@ -1390,8 +1426,17 @@ def build_stem_caption(
     return ", ".join(p for p in parts if p)
 
 
-def build_ace_step_caption(payload: Dict[str, Any]) -> str:
+def build_ace_step_caption(
+    payload: Dict[str, Any],
+    *,
+    conditioning_mode: Optional[str] = None,
+) -> str:
     """Compose a musical, BPM/key-locked ACE-Step conditioning prompt from ``neural_stem_v1``."""
+    effective_cond_mode = str(
+        conditioning_mode
+        if conditioning_mode is not None
+        else payload.get("conditioning_mode") or ""
+    ).strip()
     return build_stem_caption(
         role=str(payload.get("role", "lead")).strip(),
         prompt=str(payload.get("prompt", "")).strip(),
@@ -1399,6 +1444,7 @@ def build_ace_step_caption(payload: Dict[str, Any]) -> str:
         bpm=float(payload.get("bpm", 120.0)),
         key=str(payload.get("key", "C")).strip(),
         mode=str(payload.get("mode", "minor")).strip(),
+        conditioning_mode=effective_cond_mode,
     )
 
 
@@ -1968,7 +2014,12 @@ class AceStepRuntime:
                     str(payload.get("key", "C")),
                     str(payload.get("mode", "minor")),
                 )
-                caption = build_ace_step_caption(payload)
+                cond_b64 = payload.get("conditioning_audio_base64")
+                cond_mode_raw = payload.get("conditioning_mode")
+                cond_mode = str(cond_mode_raw).strip().lower() if cond_mode_raw else None
+                audio2audio_enabled = isinstance(cond_b64, str) and bool(cond_b64.strip())
+                caption_cond_mode = cond_mode or ("" if audio2audio_enabled else "prompt_only")
+                caption = build_ace_step_caption(payload, conditioning_mode=caption_cond_mode)
                 duration_seconds = float(payload.get("duration_seconds", 16.0))
                 target_sample_rate = int(payload.get("sample_rate", 44100))
                 guidance_scale = float(payload.get("guidance_scale", 7.5))
@@ -1983,21 +2034,17 @@ class AceStepRuntime:
                         seed_val = None
                 seed = seed_val if seed_val is not None else (secrets.randbelow(0x7FFFFFFF) + 1)
 
-                cond_b64 = payload.get("conditioning_audio_base64")
-                cond_mode_raw = payload.get("conditioning_mode")
-                cond_mode = str(cond_mode_raw).strip().lower() if cond_mode_raw else None
                 mix_level = float(payload.get("conditioning_mix_level", 0.7))
                 sig_params = self._pipeline_call_params()
 
                 with tempfile.TemporaryDirectory(prefix="apollo_acestep_") as tmp_dir:
                     out_wav = Path(tmp_dir) / "generated_stem.wav"
                     cond_wav_path: Optional[str] = None
-                    if isinstance(cond_b64, str) and cond_b64.strip():
+                    if audio2audio_enabled and isinstance(cond_b64, str):
                         cond_file = Path(tmp_dir) / "conditioning_bed.wav"
                         cond_file.write_bytes(base64.b64decode(cond_b64))
                         cond_wav_path = str(cond_file)
 
-                    audio2audio_enabled = cond_wav_path is not None
                     a2a = compute_ace_step_a2a_params(
                         role=role,
                         base_infer_step=self.infer_steps,
@@ -2083,10 +2130,13 @@ class AceStepRuntime:
                             f"guidance_interval={a2a['guidance_interval']:.2f}).",
                             flush=True,
                         )
+                        retry_caption = build_ace_step_caption(
+                            payload, conditioning_mode="prompt_only"
+                        )
                         retry_wav = Path(tmp_dir) / "generated_stem_retry.wav"
                         retry_kwargs: Dict[str, Any] = {
                             "audio_duration": duration_seconds,
-                            "prompt": caption,
+                            "prompt": retry_caption,
                             "lyrics": "[instrumental]",
                             "infer_step": a2a["effective_infer_step"],
                             "guidance_scale": a2a["effective_guidance_scale"],

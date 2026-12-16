@@ -10198,6 +10198,102 @@ void testG22_2_B2_SettingsRenameFullWaitOverlayAndTruthfulStemGate()
 
     std::cout << "[PASS] Slice 22.2 G22.2-B2 passed!" << std::endl;
 }
+
+//==============================================================================
+// G22.3-A1: Unified Settings Layout (Providers & Auth) & Freed Bottom Area Gate
+//==============================================================================
+void testG22_3_A1_UnifiedSettingsLayoutAndFreedBottomAreaGate()
+{
+    std::cout << "[TEST] Slice 22.3 G22.3-A1: Unified Settings Layout, Freed Bottom Area & Neural Stems Scroll Lock..." << std::endl;
+
+    using namespace ApolloMonetization;
+
+    // 1. Default dialog bounds (680x560): Commercial Plan in Providers tab (NOT Usage),
+    //    both Add BYOK & ACP Registry forms inside scroll content, reclaimed viewport >= 450 px,
+    //    and accurate Neural Stems scroll-lock even after async relayout
+    {
+        AgentSettingsContent settingsUi;
+        settingsUi.setSize(680, 560);
+        settingsUi.selectProvidersTab();
+        settingsUi.resized();
+
+        EXPECT(settingsUi.isCommercialPlanInProvidersTabForTest() == true);
+        EXPECT(settingsUi.isCommercialPlanInUsageTabForTest() == false);
+        EXPECT(settingsUi.isAddByokInsideScrollContentForTest() == true);
+        EXPECT(settingsUi.isAddAcpInsideScrollContentForTest() == true);
+
+        const int viewportHeight680 = settingsUi.getProvidersViewportHeightForTest();
+        std::cout << "  [INFO] G22.3-A1 Providers viewport height @ 680x560 = " << viewportHeight680 << " px" << std::endl;
+        EXPECT(viewportHeight680 >= 450);
+
+        // Focus Neural Stems section and verify scroll position accuracy before and after async relayout
+        settingsUi.focusNeuralStemsSection();
+        const int headerYBefore = settingsUi.getNeuralStemsHeaderYForTest();
+        const int expectedTargetBefore = juce::jmax(0, headerYBefore - 8);
+        const int scrollBefore = settingsUi.getProvidersScrollYForTest();
+        EXPECT(headerYBefore > 0);
+        EXPECT(scrollBefore > 0);
+        EXPECT(std::abs(scrollBefore - expectedTargetBefore) <= 12);
+
+        settingsUi.triggerProvidersAsyncRelayoutForTest();
+        const int headerYAfter = settingsUi.getNeuralStemsHeaderYForTest();
+        const int expectedTargetAfter = juce::jmax(0, headerYAfter - 8);
+        const int scrollAfter = settingsUi.getProvidersScrollYForTest();
+        EXPECT(headerYAfter > 0);
+        EXPECT(scrollAfter > 0);
+        EXPECT(std::abs(scrollAfter - expectedTargetAfter) <= 12);
+
+        // Commercial plan tier & sponsor feed URL callbacks still work directly from Providers tab
+        settingsUi.setCommercialPlanState(PlanTier::Free, "https://feeds.example.com/g223_v1.json", 25000000);
+        EXPECT(settingsUi.getSelectedPlanTier() == PlanTier::Free);
+        EXPECT(settingsUi.getSponsorFeedUrlInput() == "https://feeds.example.com/g223_v1.json");
+        EXPECT(settingsUi.getGatewayCreditsSummaryText().contains("25.00"));
+
+        PlanTier firedTier = PlanTier::Free;
+        juce::String firedFeed;
+        settingsUi.onPlanTierChanged = [&](PlanTier t) { firedTier = t; };
+        settingsUi.onSponsorFeedUrlChanged = [&](const juce::String& u) { firedFeed = u; };
+
+        settingsUi.setPlanTierForTesting(PlanTier::Studio);
+        settingsUi.setSponsorFeedUrlForTesting("https://feeds.example.com/g223_studio.json");
+        settingsUi.triggerSaveCommercialPlanForTesting();
+        EXPECT(firedTier == PlanTier::Studio);
+        EXPECT(firedFeed == "https://feeds.example.com/g223_studio.json");
+    }
+
+    // 2. Wide compact bounds (760x520): verify layout invariants and scroll-lock precision
+    {
+        AgentSettingsContent settingsUi;
+        settingsUi.setSize(760, 520);
+        settingsUi.selectProvidersTab();
+        settingsUi.resized();
+
+        EXPECT(settingsUi.isCommercialPlanInProvidersTabForTest() == true);
+        EXPECT(settingsUi.isCommercialPlanInUsageTabForTest() == false);
+        EXPECT(settingsUi.isAddByokInsideScrollContentForTest() == true);
+        EXPECT(settingsUi.isAddAcpInsideScrollContentForTest() == true);
+
+        const int viewportHeight760 = settingsUi.getProvidersViewportHeightForTest();
+        std::cout << "  [INFO] G22.3-A1 Providers viewport height @ 760x520 = " << viewportHeight760 << " px" << std::endl;
+        EXPECT(viewportHeight760 >= 410);
+
+        settingsUi.focusNeuralStemsSection();
+        const int headerYBefore = settingsUi.getNeuralStemsHeaderYForTest();
+        const int expectedTargetBefore = juce::jmax(0, headerYBefore - 8);
+        const int scrollBefore = settingsUi.getProvidersScrollYForTest();
+        EXPECT(scrollBefore > 0);
+        EXPECT(std::abs(scrollBefore - expectedTargetBefore) <= 12);
+
+        settingsUi.triggerProvidersAsyncRelayoutForTest();
+        const int headerYAfter = settingsUi.getNeuralStemsHeaderYForTest();
+        const int expectedTargetAfter = juce::jmax(0, headerYAfter - 8);
+        const int scrollAfter = settingsUi.getProvidersScrollYForTest();
+        EXPECT(scrollAfter > 0);
+        EXPECT(std::abs(scrollAfter - expectedTargetAfter) <= 12);
+    }
+
+    std::cout << "[PASS] Slice 22.3 G22.3-A1 passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -10305,6 +10401,8 @@ int main()
     testG22_1_B1_DryInstrumentPromptRulesStemSeedAndInFlightClickLock();
     resetStore();
     testG22_2_B2_SettingsRenameFullWaitOverlayAndTruthfulStemGate();
+    resetStore();
+    testG22_3_A1_UnifiedSettingsLayoutAndFreedBottomAreaGate();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

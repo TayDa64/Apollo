@@ -2776,9 +2776,37 @@ bool AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(int midiProgram,
             return false;
 
         // GM Ch 9 (1-based Ch 10) Drum channel policy:
-        // Preserve FluidR3_GM for acoustic/orchestral/jazz/rock kits; allow synth kits in electronic/trap/hip-hop genres.
+        // Preserve FluidR3_GM Bank 128 for explicit acoustic/GM drum kits across all genres (so Live Mix
+        // matches FluidSynth Master WAV), and for orchestral/jazz/rock/acoustic genres; allow procedural
+        // synth kits for explicit electronic kits or generic drum tracks in electronic/trap/hip-hop genres.
         if (midiChannel == 9)
         {
+            const bool isExplicitElectronicKit = nameLower.contains("808")
+                || nameLower.contains("909")
+                || nameLower.contains("trap")
+                || nameLower.contains("electronic")
+                || nameLower.contains("synth")
+                || nameLower.contains("edm")
+                || nameLower.contains("techno")
+                || nameLower.contains("house")
+                || candLower.contains("808")
+                || candLower.contains("909")
+                || candLower.contains("trap")
+                || candLower.contains("electronic");
+            if (isExplicitElectronicKit)
+                return false;
+
+            const bool isExplicitAcousticGmKit = nameLower.contains("gm_acoustic")
+                || nameLower.contains("gm acoustic")
+                || nameLower.contains("studio gm")
+                || nameLower.contains("acoustic drum")
+                || nameLower.contains("acoustic kit")
+                || nameLower.contains("standard kit")
+                || nameLower.contains("jazz kit")
+                || nameLower.contains("brush kit");
+            if (isExplicitAcousticGmKit)
+                return true;
+
             const bool isElectronicBeatGenre = genreLower.contains("trap")
                 || genreLower.contains("drill")
                 || genreLower.contains("house")
@@ -2811,8 +2839,12 @@ bool AudioEngine::shouldPreserveGmSoundFontOverAutoSynth(int midiProgram,
                 return true;
             }
 
-            if (!isElectronicBeatGenre && candLower == "studio:gm_acoustic_drum_kit")
+            if (!isElectronicBeatGenre
+                && (candLower == "studio:gm_acoustic_drum_kit"
+                    || candLower == "studio:acoustic_drum_kit"))
+            {
                 return true;
+            }
 
             return false;
         }
