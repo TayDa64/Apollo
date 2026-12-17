@@ -459,6 +459,12 @@ public:
     void setPlanTierForTesting(ApolloMonetization::PlanTier tier) { commercialPlanCard.setPlanTierForTesting(tier); }
     void setSponsorFeedUrlForTesting(const juce::String& url) { commercialPlanCard.setSponsorFeedUrlForTesting(url); }
     void triggerSaveCommercialPlanForTesting() { commercialPlanCard.triggerSaveCommercialPlanForTesting(); }
+    void setLicenseState(const ApolloMonetization::LicenseState& state) { commercialPlanCard.setLicenseState(state); }
+    juce::String getLicenseKeyInput() const { return commercialPlanCard.getLicenseKeyInput(); }
+    juce::String getLicenseStatusTextForTest() const { return commercialPlanCard.getLicenseStatusTextForTest(); }
+    void setLicenseKeyInputForTesting(const juce::String& key) { commercialPlanCard.setLicenseKeyInputForTesting(key); }
+    void triggerActivateLicenseForTesting() { commercialPlanCard.triggerActivateLicenseForTesting(); }
+    void triggerDeactivateLicenseForTesting() { commercialPlanCard.triggerDeactivateLicenseForTesting(); }
 
     void triggerAsyncRelayoutForTest()
     {
@@ -1050,6 +1056,38 @@ private:
             planTierCombo.onChange = [this]() { applyPlanTierSelection(); };
             addAndMakeVisible(planTierCombo);
 
+            licenseKeyLabel.setText("License Key:", juce::dontSendNotification);
+            licenseKeyLabel.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+            licenseKeyLabel.setColour(juce::Label::textColourId, AppColours::textPrimary);
+            addAndMakeVisible(licenseKeyLabel);
+
+            styleEditor(licenseKeyEditor, "APOLLO-PRO-XXXX-XXXX-XXXX");
+            licenseKeyEditor.onReturnKey = [this]() { triggerActivateLicense(); };
+            addAndMakeVisible(licenseKeyEditor);
+
+            styleButton(activateLicenseBtn, true);
+            activateLicenseBtn.setTooltip("Activate Apollo Pro or Studio license key on this PC");
+            activateLicenseBtn.onClick = [this]() { triggerActivateLicense(); };
+            addAndMakeVisible(activateLicenseBtn);
+
+            styleButton(deactivateLicenseBtn, false);
+            deactivateLicenseBtn.setEnabled(false);
+            deactivateLicenseBtn.setTooltip("Deactivate this PC seat and return to Apollo Free");
+            deactivateLicenseBtn.onClick = [this]() { triggerDeactivateLicense(); };
+            addAndMakeVisible(deactivateLicenseBtn);
+
+            styleButton(upgradeBillingBtn, false);
+            upgradeBillingBtn.setTooltip("View Apollo Pro & Founder plans at likulabs-apollo.pages.dev");
+            upgradeBillingBtn.onClick = []() {
+                juce::URL("https://likulabs-apollo.pages.dev/#pricing").launchInDefaultBrowser();
+            };
+            addAndMakeVisible(upgradeBillingBtn);
+
+            licenseStatusLabel.setFont(juce::Font(juce::FontOptions(11.0f)));
+            licenseStatusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            licenseStatusLabel.setJustificationType(juce::Justification::centredLeft);
+            addAndMakeVisible(licenseStatusLabel);
+
             creditsSummaryLabel.setFont(juce::Font(juce::FontOptions(11.5f)));
             creditsSummaryLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
             creditsSummaryLabel.setJustificationType(juce::Justification::centredLeft);
@@ -1067,6 +1105,7 @@ private:
             applySponsorFeedBtn.onClick = [this]() { applySponsorFeedUrl(); };
             addAndMakeVisible(applySponsorFeedBtn);
 
+            refreshLicenseStatusUi();
             refreshCreditsSummaryText();
         }
 
@@ -1104,6 +1143,9 @@ private:
                 const auto feedUrl = sf->getProperty("feed_url").toString().trim();
                 sponsorFeedInput.setText(feedUrl, juce::dontSendNotification);
             }
+
+            if (obj->hasProperty("license") && obj->getProperty("license").isObject())
+                setLicenseState(ApolloMonetization::licenseStateFromVar(obj->getProperty("license")));
         }
 
         void setCommercialPlanState(ApolloMonetization::PlanTier tier,
@@ -1117,6 +1159,46 @@ private:
                 ApolloMonetization::isSafeHttpsUrl(trimmedUrl) ? trimmedUrl : juce::String(),
                 juce::dontSendNotification);
             refreshCreditsSummaryText();
+        }
+
+        void setLicenseState(const ApolloMonetization::LicenseState& state)
+        {
+            currentLicenseState = state;
+            const auto statusNorm = ApolloMonetization::sanitizeLicenseStatus(state.status);
+            const bool isEntitled = (state.planTier != ApolloMonetization::PlanTier::Free)
+                                 && (statusNorm == "active" || statusNorm == "offline_grace");
+
+            if (isEntitled)
+                setPlanTierSelectionInternal(state.planTier);
+            else
+                setPlanTierSelectionInternal(ApolloMonetization::PlanTier::Free);
+
+            refreshLicenseStatusUi();
+        }
+
+        juce::String getLicenseKeyInput() const
+        {
+            return licenseKeyEditor.getText().trim();
+        }
+
+        juce::String getLicenseStatusTextForTest() const
+        {
+            return licenseStatusLabel.getText();
+        }
+
+        void setLicenseKeyInputForTesting(const juce::String& key)
+        {
+            licenseKeyEditor.setText(key, juce::dontSendNotification);
+        }
+
+        void triggerActivateLicenseForTesting()
+        {
+            triggerActivateLicense();
+        }
+
+        void triggerDeactivateLicenseForTesting()
+        {
+            triggerDeactivateLicense();
         }
 
         ApolloMonetization::PlanTier getSelectedPlanTier() const
@@ -1160,17 +1242,28 @@ private:
         {
             return isParentOf(&planTierLabel)
                 && isParentOf(&planTierCombo)
+                && isParentOf(&licenseKeyLabel)
+                && isParentOf(&licenseKeyEditor)
+                && isParentOf(&activateLicenseBtn)
+                && isParentOf(&deactivateLicenseBtn)
+                && isParentOf(&upgradeBillingBtn)
+                && isParentOf(&licenseStatusLabel)
                 && isParentOf(&creditsSummaryLabel)
                 && isParentOf(&sponsorFeedLabel)
                 && isParentOf(&sponsorFeedInput)
                 && isParentOf(&applySponsorFeedBtn)
                 && planTierCombo.isVisible()
+                && licenseKeyEditor.isVisible()
+                && activateLicenseBtn.isVisible()
+                && deactivateLicenseBtn.isVisible()
+                && upgradeBillingBtn.isVisible()
+                && licenseStatusLabel.isVisible()
                 && creditsSummaryLabel.isVisible()
                 && sponsorFeedInput.isVisible()
                 && applySponsorFeedBtn.isVisible();
         }
 
-        int getPreferredHeight() const { return 96; }
+        int getPreferredHeight() const { return 148; }
 
         void paint(juce::Graphics& g) override
         {
@@ -1190,6 +1283,21 @@ private:
             planTierLabel.setBounds(tierRow.removeFromLeft(labelW));
             tierRow.removeFromLeft(6);
             planTierCombo.setBounds(tierRow);
+            r.removeFromTop(6);
+
+            auto licenseRow = r.removeFromTop(24);
+            licenseKeyLabel.setBounds(licenseRow.removeFromLeft(labelW));
+            licenseRow.removeFromLeft(6);
+            upgradeBillingBtn.setBounds(licenseRow.removeFromRight(68));
+            licenseRow.removeFromRight(5);
+            deactivateLicenseBtn.setBounds(licenseRow.removeFromRight(96));
+            licenseRow.removeFromRight(5);
+            activateLicenseBtn.setBounds(licenseRow.removeFromRight(68));
+            licenseRow.removeFromRight(6);
+            licenseKeyEditor.setBounds(licenseRow);
+            r.removeFromTop(4);
+
+            licenseStatusLabel.setBounds(r.removeFromTop(18));
             r.removeFromTop(6);
 
             creditsSummaryLabel.setBounds(r.removeFromTop(20));
@@ -1222,6 +1330,130 @@ private:
             else if (tier == ApolloMonetization::PlanTier::Studio)
                 id = 3;
             planTierCombo.setSelectedId(id, juce::dontSendNotification);
+        }
+
+        void refreshLicenseStatusUi()
+        {
+            const auto statusNorm = ApolloMonetization::sanitizeLicenseStatus(currentLicenseState.status);
+            const bool isEntitled = (currentLicenseState.planTier != ApolloMonetization::PlanTier::Free)
+                                 && (statusNorm == "active" || statusNorm == "offline_grace");
+
+            deactivateLicenseBtn.setEnabled(isEntitled);
+
+            if (isEntitled)
+            {
+                const juce::String tierName = (currentLicenseState.planTier == ApolloMonetization::PlanTier::Studio)
+                    ? juce::String("Studio")
+                    : juce::String("Pro");
+                const juce::String billingNorm = ApolloMonetization::sanitizeBillingType(currentLicenseState.billingType);
+                const juce::String billingLabel = ApolloMonetization::billingTypeDisplayName(billingNorm);
+
+                const int64_t nowSec = static_cast<int64_t>(juce::Time::currentTimeMillis() / 1000);
+                int graceDays = ApolloMonetization::getOfflineGraceRemainingDays(currentLicenseState, nowSec);
+                if (graceDays == 0 && currentLicenseState.offlineGraceUntilEpochSec > 0)
+                {
+                    if (currentLicenseState.lastVerifiedEpochSec > 0
+                        && currentLicenseState.offlineGraceUntilEpochSec > currentLicenseState.lastVerifiedEpochSec)
+                    {
+                        graceDays = ApolloMonetization::getOfflineGraceRemainingDays(
+                            currentLicenseState, currentLicenseState.lastVerifiedEpochSec);
+                    }
+                    else if (currentLicenseState.issuedAtEpochSec > 0
+                             && currentLicenseState.offlineGraceUntilEpochSec > currentLicenseState.issuedAtEpochSec)
+                    {
+                        graceDays = ApolloMonetization::getOfflineGraceRemainingDays(
+                            currentLicenseState, currentLicenseState.issuedAtEpochSec);
+                    }
+                }
+
+                juce::String statusText;
+                statusText << ((statusNorm == "offline_grace") ? "Offline Grace: " : "Active: ")
+                           << tierName;
+                if (billingNorm != "free")
+                    statusText << " (" << billingLabel << ")";
+                statusText << " | Devices " << juce::jmax(0, currentLicenseState.activeDevices)
+                           << "/" << juce::jmax(1, currentLicenseState.maxDevices)
+                           << " | Offline grace: " << graceDays << "d";
+
+                licenseStatusLabel.setText(statusText, juce::dontSendNotification);
+                licenseStatusLabel.setColour(
+                    juce::Label::textColourId,
+                    (statusNorm == "offline_grace") ? AppColours::info : AppColours::success);
+
+                if (currentLicenseState.licenseKey.isNotEmpty())
+                {
+                    licenseKeyEditor.setTextToShowWhenEmpty(
+                        currentLicenseState.maskLicenseKey(),
+                        AppColours::textSecondary.withAlpha(0.75f));
+                }
+            }
+            else if (statusNorm == "revoked")
+            {
+                licenseKeyEditor.setTextToShowWhenEmpty(
+                    "APOLLO-PRO-XXXX-XXXX-XXXX",
+                    AppColours::textSecondary.withAlpha(0.75f));
+                licenseStatusLabel.setText("License revoked - reverted to Free Tier", juce::dontSendNotification);
+                licenseStatusLabel.setColour(juce::Label::textColourId, AppColours::error);
+            }
+            else if (statusNorm == "expired")
+            {
+                licenseKeyEditor.setTextToShowWhenEmpty(
+                    "APOLLO-PRO-XXXX-XXXX-XXXX",
+                    AppColours::textSecondary.withAlpha(0.75f));
+                licenseStatusLabel.setText(
+                    "Offline grace expired - reconnect online or enter a License Key",
+                    juce::dontSendNotification);
+                licenseStatusLabel.setColour(juce::Label::textColourId, AppColours::warning);
+            }
+            else
+            {
+                licenseKeyEditor.setTextToShowWhenEmpty(
+                    "APOLLO-PRO-XXXX-XXXX-XXXX",
+                    AppColours::textSecondary.withAlpha(0.75f));
+                licenseStatusLabel.setText(
+                    "Free Tier - enter a License Key to unlock Pro (3 devices, 30d offline)",
+                    juce::dontSendNotification);
+                licenseStatusLabel.setColour(juce::Label::textColourId, AppColours::textSecondary);
+            }
+        }
+
+        void triggerActivateLicense()
+        {
+            const juce::String rawKey = licenseKeyEditor.getText().trim();
+            if (rawKey.isEmpty())
+            {
+                licenseKeyEditor.setColour(juce::TextEditor::outlineColourId, AppColours::warning);
+                licenseKeyEditor.repaint();
+                tab.setFeedbackMessage("Enter an Apollo license key to activate.", AppColours::warning);
+                return;
+            }
+
+            if (!ApolloMonetization::isValidLicenseKeyFormat(rawKey))
+            {
+                licenseKeyEditor.setColour(juce::TextEditor::outlineColourId, AppColours::error);
+                licenseKeyEditor.repaint();
+                tab.setFeedbackMessage(
+                    "Invalid license key format. Expected APOLLO-PRO-XXXX-XXXX-XXXX.",
+                    AppColours::warning);
+                return;
+            }
+
+            const juce::String normKey = ApolloMonetization::normalizeLicenseKey(rawKey);
+            licenseKeyEditor.setColour(juce::TextEditor::outlineColourId, AppColours::border);
+            licenseKeyEditor.repaint();
+            tab.setFeedbackMessage(
+                "Activating license key " + ApolloMonetization::maskLicenseKey(normKey) + "...",
+                AppColours::textSecondary);
+
+            if (owner.onLicenseActivateRequested)
+                owner.onLicenseActivateRequested(normKey);
+        }
+
+        void triggerDeactivateLicense()
+        {
+            tab.setFeedbackMessage("Deactivating Apollo license on this PC...", AppColours::textSecondary);
+            if (owner.onLicenseDeactivateRequested)
+                owner.onLicenseDeactivateRequested();
         }
 
         void refreshCreditsSummaryText()
@@ -1300,10 +1532,17 @@ private:
         AgentSettingsContent& owner;
         juce::Label planTierLabel;
         juce::ComboBox planTierCombo;
+        juce::Label licenseKeyLabel;
+        juce::TextEditor licenseKeyEditor;
+        juce::TextButton activateLicenseBtn { "Activate" };
+        juce::TextButton deactivateLicenseBtn { "Deactivate PC" };
+        juce::TextButton upgradeBillingBtn { "Upgrade" };
+        juce::Label licenseStatusLabel;
         juce::Label creditsSummaryLabel;
         juce::Label sponsorFeedLabel;
         juce::TextEditor sponsorFeedInput;
         juce::TextButton applySponsorFeedBtn { "Apply" };
+        ApolloMonetization::LicenseState currentLicenseState;
         int64_t creditsBalanceMicroUsd = 0;
         juce::StringArray gatewayProviders { "openai", "anthropic", "xai", "google" };
     };
@@ -3077,7 +3316,12 @@ private:
                     wasStartingOrLoading = false;
                     stopStatusPolling();
                     if (transitionedToReady)
+                    {
                         shouldProbeOnReady = true;
+                        tab.setFeedbackMessage(
+                            "Local GPU Stem Server: " + localGpuStatusLabel.getText(),
+                            AppColours::success);
+                    }
                 }
             }
 
@@ -5019,6 +5263,40 @@ void AgentSettingsContent::triggerSaveCommercialPlanForTesting()
 {
     if (providersAuthTab != nullptr)
         providersAuthTab->triggerSaveCommercialPlanForTesting();
+}
+
+void AgentSettingsContent::setLicenseState(const ApolloMonetization::LicenseState& state)
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->setLicenseState(state);
+}
+
+juce::String AgentSettingsContent::getLicenseKeyInput() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getLicenseKeyInput() : juce::String();
+}
+
+juce::String AgentSettingsContent::getLicenseStatusTextForTest() const
+{
+    return providersAuthTab != nullptr ? providersAuthTab->getLicenseStatusTextForTest() : juce::String();
+}
+
+void AgentSettingsContent::setLicenseKeyInputForTesting(const juce::String& key)
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->setLicenseKeyInputForTesting(key);
+}
+
+void AgentSettingsContent::triggerActivateLicenseForTesting()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerActivateLicenseForTesting();
+}
+
+void AgentSettingsContent::triggerDeactivateLicenseForTesting()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerDeactivateLicenseForTesting();
 }
 
 void AgentSettingsContent::focusNeuralStemsSection()

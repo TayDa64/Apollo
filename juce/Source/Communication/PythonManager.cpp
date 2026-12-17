@@ -131,11 +131,14 @@ bool PythonManager::startServer(const juce::String& pythonPath,
 
     logFile.replaceWithText("PythonManager starting...\n");
     
-    // Find project root (4 levels up from Release folder)
-    auto projectRoot = exeDir.getParentDirectory()
-                            .getParentDirectory()
-                            .getParentDirectory()
-                            .getParentDirectory();
+    // Prefer standalone installed layout (<exeDir>/multimodal_gen) before walking up for dev builds
+    auto standaloneWorkingDir = resolveStandaloneWorkingDir(exeDir);
+    auto projectRoot = (standaloneWorkingDir != juce::File())
+        ? standaloneWorkingDir
+        : exeDir.getParentDirectory()
+                .getParentDirectory()
+                .getParentDirectory()
+                .getParentDirectory();
     
     logFile.appendText("Project root: " + projectRoot.getFullPathName() + "\n");
     
@@ -367,10 +370,46 @@ int PythonManager::getProcessId() const
 }
 
 //==============================================================================
+juce::File PythonManager::resolveBundledPythonInDir(const juce::File& exeDir)
+{
+    if (exeDir == juce::File())
+        return {};
+
+    #if JUCE_WINDOWS
+    auto bundledPython = exeDir.getChildFile("python").getChildFile("python.exe");
+    #else
+    auto bundledPython = exeDir.getChildFile("python").getChildFile("bin").getChildFile("python3");
+    #endif
+
+    if (bundledPython.existsAsFile())
+        return bundledPython;
+
+    return {};
+}
+
+juce::File PythonManager::resolveStandaloneWorkingDir(const juce::File& exeDir)
+{
+    if (exeDir == juce::File())
+        return {};
+
+    if (exeDir.getChildFile("multimodal_gen").isDirectory())
+        return exeDir;
+
+    return {};
+}
+
 juce::String PythonManager::findPython()
 {
-    // First, check for .venv in project directory (preferred)
     auto exeDir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
+
+    // First, prefer standalone bundled portable Python (<exeDir>/python/python.exe)
+    if (auto bundledPython = resolveBundledPythonInDir(exeDir); bundledPython.existsAsFile())
+    {
+        DBG("PythonManager: Found bundled Python at: " << bundledPython.getFullPathName());
+        return bundledPython.getFullPathName();
+    }
+
+    // Next, check for .venv in project directory (preferred for dev builds)
     auto projectRoot = exeDir.getParentDirectory()  // MultimodalMusicGen_artefacts
                             .getParentDirectory()   // build
                             .getParentDirectory()   // juce

@@ -60,6 +60,14 @@ public:
     void setSponsorFeedUrlForTesting(const juce::String& url);
     void triggerSaveCommercialPlanForTesting();
 
+    // Slice 23C: Desktop License Key activation & offline entitlement UI controls
+    void setLicenseState(const ApolloMonetization::LicenseState& state);
+    juce::String getLicenseKeyInput() const;
+    juce::String getLicenseStatusTextForTest() const;
+    void setLicenseKeyInputForTesting(const juce::String& key);
+    void triggerActivateLicenseForTesting();
+    void triggerDeactivateLicenseForTesting();
+
     // Slice 16.2: Providers scroll-lock headless test helpers
     int getProvidersScrollYForTest() const;
     int getNeuralStemsHeaderYForTest() const;
@@ -180,6 +188,8 @@ public:
                        const juce::String& modelId)> onNeuralStemConfigSaved;
     std::function<void(ApolloMonetization::PlanTier tier)> onPlanTierChanged;
     std::function<void(const juce::String& feedUrl)> onSponsorFeedUrlChanged;
+    std::function<void(const juce::String& licenseKey)> onLicenseActivateRequested;
+    std::function<void()> onLicenseDeactivateRequested;
 
 private:
     class ProvidersAuthTab;

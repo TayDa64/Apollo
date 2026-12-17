@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — Apollo by LikuLabs</title>
+  <meta name="description" content="How LikuLabs handles privacy, local-first audio projects, minimal license telemetry, Stripe payments, and waitlist signups for Apollo." />
+  <meta name="theme-color" content="#0B0D11" />
+  <link rel="icon" type="image/svg+xml" href="assets/apollo-logo.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand-link" href="index.html" aria-label="Apollo by LikuLabs Home">
+        <img class="brand-logo" src="assets/apollo-logo.svg" alt="" width="34" height="34" />
+        <span class="brand-wordmark">
+          <span class="brand-name">Apollo</span>
+          <span class="brand-sub">by LikuLabs</span>
+        </span>
+      </a>
+
+      <nav aria-label="Primary Navigation">
+        <ul class="nav-links" data-nav-links>
+          <li><a href="index.html#features">Features</a></li>
+          <li><a href="index.html#pricing">Bundles &amp; Pricing</a></li>
+          <li><a href="index.html#faq">FAQ</a></li>
+          <li><a href="support.html">Support</a></li>
+        </ul>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn btn-primary btn-sm" href="index.html#download">Download Core Free</a>
+        <button class="nav-toggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" data-nav-toggle>
+          <span aria-hidden="true">&#9776;</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="page-hero">
+      <div class="container">
+        <span class="pill pill-cyan">Effective Date: December 17, 2026</span>
+        <h1>Privacy Policy</h1>
+        <p>
+          Apollo is designed to be local-first. Your audio projects, MIDI sessions, stems, and local model prompts stay
+          on your Windows PC &mdash; never uploaded to LikuLabs servers.
+        </p>
+      </div>
+    </section>
+
+    <section class="doc-shell">
+      <div class="container doc-grid">
+        <article class="doc-article">
+          <h2>1. Local-First Studio Data</h2>
+          <p>
+            All DAW projects, MIDI arrangements, recorded audio tracks, chopped MPC samples, and local inference runs
+            (Gemma 4 GGUF and ACE-Step v1) execute and reside locally on your computer. LikuLabs does not collect,
+            inspect, or train AI models on your audio files, MIDI data, or studio prompts.
+          </p>
+
+          <h2>2. Information We Collect</h2>
+          <p>We collect only the minimum data needed to deliver software licenses, process purchases, and respond to support:</p>
+          <ul>
+            <li>
+              <strong>Purchase &amp; Billing Metadata:</strong> When you purchase Apollo Pro or Founder&rsquo;s Holiday
+              Lifetime, payment processing is handled by <strong>Stripe</strong>. LikuLabs receives your billing email,
+              Stripe customer/subscription identifiers, and purchase status to mint and maintain your license key.
+              LikuLabs never receives or stores raw credit card numbers.
+            </li>
+            <li>
+              <strong>Minimal License Activation Telemetry:</strong> When you activate or verify a paid license key in
+              Apollo Desktop, the app sends your license key, app version, and a non-PII one-way hashed machine
+              identifier to our Cloudflare Workers licensing API solely to enforce the 3-PC seat limit and issue a
+              signed 30-day offline grace token.
+            </li>
+            <li>
+              <strong>Early Access Waitlists:</strong> If you submit your email for the Apollo Studio or Developer SDK
+              waitlist, we store your email address and selected tier solely to notify you when early access opens.
+            </li>
+            <li>
+              <strong>Support Correspondence:</strong> Emails sent to
+              <a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a> are retained only as needed to resolve
+              your request and maintain billing/refund records.
+            </li>
+          </ul>
+
+          <h2>3. Zero Marketing Trackers &amp; Contextual Core Sponsors</h2>
+          <p>
+            This launch website uses zero third-party ad networks, zero behavioral tracking pixels, and zero
+            cross-site cookies. Inside Apollo Core ($0 Free), generation-wait sponsor cards are contextual
+            music-creator cards fetched from a static JSON feed without behavioral profiling or personal data sharing.
+            Upgrading to Apollo Pro or Founder&rsquo;s Holiday Lifetime disables sponsor cards completely.
+          </p>
+
+          <h2>4. Bring-Your-Own-Key (BYOK) &amp; ACP Integrations</h2>
+          <p>
+            If you choose to configure your own API keys for external providers (such as OpenAI, Anthropic, xAI, or
+            Google) or connect an ACP agent, prompts sent to those providers are transmitted directly from your machine
+            under your chosen provider&rsquo;s privacy policy. Your BYOK keys are stored locally on your machine and
+            are never sent to LikuLabs.
+          </p>
+
+          <h2>5. Infrastructure Sub-Processors</h2>
+          <p>LikuLabs relies on trusted infrastructure partners strictly to operate checkout, licensing, and CDN downloads:</p>
+          <ul>
+            <li><strong>Stripe:</strong> Payment checkout, tax calculation, invoicing, and Customer Billing Portal.</li>
+            <li><strong>Cloudflare (Pages, Workers, KV, R2):</strong> Website hosting, licensing API, encrypted key storage, and installer/model CDN delivery.</li>
+          </ul>
+
+          <h2>6. Data Retention &amp; Your Privacy Rights</h2>
+          <p>
+            We never sell your personal information. You may request access to, correction of, or deletion of your
+            waitlist email or non-statutory license contact details at any time by emailing
+            <a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a>. Payment and tax records are retained as
+            required by applicable accounting law.
+          </p>
+
+          <h2>7. Contact LikuLabs</h2>
+          <p>
+            For any privacy question or data deletion request, contact <strong>LikuLabs</strong> at
+            <a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a>.
+          </p>
+        </article>
+
+        <aside class="doc-sidebar">
+          <div class="card">
+            <span class="pill pill-cyan">Privacy Highlights</span>
+            <ul class="plan-features" style="font-size: 0.86rem; margin-top: 14px;">
+              <li><span class="check-mark check-cyan" aria-hidden="true">+</span>Your audio &amp; MIDI never leave your PC</li>
+              <li><span class="check-mark check-cyan" aria-hidden="true">+</span>Zero training on user projects</li>
+              <li><span class="check-mark check-cyan" aria-hidden="true">+</span>No ad-tracking cookies on website</li>
+              <li><span class="check-mark check-cyan" aria-hidden="true">+</span>Non-PII hashed machine ID for 3-PC seats</li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <span class="pill">Related Policies</span>
+            <ul style="list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 8px; font-size: 0.9rem;">
+              <li><a href="terms.html">Terms &amp; EULA</a></li>
+              <li><a href="refunds.html">14-Day Refund Policy</a></li>
+              <li><a href="support.html">Support Center</a></li>
+            </ul>
+          </div>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom" style="border-top: none; padding-top: 0;">
+        <span>&copy; 2026 LikuLabs. All rights reserved.</span>
+        <span style="display: flex; flex-wrap: wrap; gap: 16px;">
+          <a href="index.html">Home</a>
+          <a href="terms.html">Terms</a>
+          <a href="refunds.html">14-Day Refunds</a>
+          <a href="support.html">Support</a>
+          <a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a>
+        </span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

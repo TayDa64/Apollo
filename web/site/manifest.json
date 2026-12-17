@@ -1,0 +1,53 @@
+{
+  "schema_version": "apollo_release_manifest_v1",
+  "product": "Apollo",
+  "publisher": "LikuLabs",
+  "support_email": "support@likulabs.cloud",
+  "version": "1.0.0",
+  "channel": "stable",
+  "released_at": "2026-12-17T00:00:00Z",
+  "platform": "windows-x64",
+  "minimum_os": "Windows 10 (64-bit) or Windows 11 (64-bit)",
+  "downloads_base_url": "https://downloads.likulabs.cloud",
+  "api_base_url": "https://apollo-license-api.liku408.workers.dev",
+  "sponsor_feed_url": "https://likulabs-apollo.pages.dev/assets/sponsor_feed_v1.json",
+  "bundles": {
+    "core": {
+      "id": "apollo_core",
+      "name": "Apollo Core (Bundle 1)",
+      "filename": "ApolloSetup-v1.0.0.exe",
+      "url": "https://downloads.likulabs.cloud/releases/v1.0.0/ApolloSetup-v1.0.0.exe",
+      "size_bytes": 367001600,
+      "size_display": "~350 MB",
+      "sha256": "PENDING_RELEASE_BUILD_SHA256_UPDATED_BY_BUILD_WINDOWS_INSTALLER_PS1",
+      "requires_license": false,
+      "signature_note": "Verify SHA-256 checksum prior to launch. Code-signing certificate provisioning in progress."
+    },
+    "offline_models": {
+      "id": "apollo_offline_models",
+      "name": "Offline AI Model Pack (Bundle 2)",
+      "filename": "Apollo-Offline-Models-v1.0.0.zip",
+      "api_endpoint": "/v1/downloads/model-pack",
+      "size_bytes": 8912057139,
+      "size_display": "8.3 GB",
+      "sha256": "PENDING_MODEL_PACK_SHA256_UPDATED_BY_BUILD_MODEL_PACK_PS1",
+      "requires_license": true,
+      "resumable_range": true,
+      "contents": [
+        "Gemma 4 Local Producer Agent (GGUF quantized weights + llama.cpp runtime)",
+        "ACE-Step v1 On-Device Neural Stem Engine weights"
+      ]
+    },
+    "developer_sdk": {
+      "id": "apollo_developer_sdk",
+      "name": "Apollo Developer / Pro SDK (Bundle 3)",
+      "status": "early_access_waitlist",
+      "requires_license": true,
+      "contents": [
+        "apollo-colab-kit pure-Python SFT & GRPO training and deterministic verifier suite",
+        "JSON-RPC, OSC, ACP, and MCP automation CLI & SDK",
+        "Custom expansion and soundbank packaging toolkit"
+      ]
+    }
+  }
+}

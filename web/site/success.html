@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>License Activation Portal — Apollo by LikuLabs</title>
+  <meta name="description" content="Retrieve your minted Apollo Pro or Founder's Lifetime license key, download the Bundle 2 Offline AI Model Pack, and manage billing." />
+  <meta name="theme-color" content="#0B0D11" />
+  <link rel="icon" type="image/svg+xml" href="assets/apollo-logo.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand-link" href="index.html" aria-label="Apollo by LikuLabs Home">
+        <img class="brand-logo" src="assets/apollo-logo.svg" alt="" width="34" height="34" />
+        <span class="brand-wordmark">
+          <span class="brand-name">Apollo</span>
+          <span class="brand-sub">by LikuLabs</span>
+        </span>
+      </a>
+
+      <nav aria-label="Primary Navigation">
+        <ul class="nav-links" data-nav-links>
+          <li><a href="index.html#features">Features</a></li>
+          <li><a href="index.html#pricing">Bundles &amp; Pricing</a></li>
+          <li><a href="index.html#download">Downloads</a></li>
+          <li><a href="support.html">Support</a></li>
+        </ul>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn btn-secondary btn-sm" href="index.html#download">Download Core</a>
+        <button class="nav-toggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" data-nav-toggle>
+          <span aria-hidden="true">&#9776;</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main data-success-portal>
+    <section class="page-hero">
+      <div class="container">
+        <span class="pill pill-emerald">
+          <span class="led-dot led-emerald" aria-hidden="true"></span>
+          <span data-checkout-status>Verifying Checkout Session...</span>
+        </span>
+        <h1>Welcome to Apollo Pro</h1>
+        <p>
+          Your license key is minted automatically once Stripe confirms your checkout. Copy your key below, pull the
+          Bundle 2 Offline AI Model Pack, and activate inside Apollo Desktop Settings.
+        </p>
+      </div>
+    </section>
+
+    <section class="doc-shell">
+      <div class="container" style="display: grid; gap: 28px;">
+        <!-- Fallback when visited directly without ?session_id=... -->
+        <div class="card" data-no-session-banner hidden>
+          <span class="pill pill-amber">No Checkout Session Parameter Detected</span>
+          <h2 style="margin: 14px 0 8px; font-family: var(--font-display);">Looking for an Existing Apollo License?</h2>
+          <p style="margin: 0 0 18px; color: var(--text-secondary);">
+            This page automatically loads newly minted keys right after Stripe Checkout redirects here with
+            <code>?session_id=...</code>. If you already purchased Apollo Pro or Founder&rsquo;s Holiday Lifetime, check
+            your purchase confirmation email, launch the <a href="support.html#billing-portal">Billing Portal on Support</a>,
+            or email <a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a> and we&rsquo;ll resend your key.
+          </p>
+          <div style="display: flex; flex-wrap: wrap; gap: 12px;">
+            <a class="btn btn-primary" href="index.html#pricing">View Apollo Plans</a>
+            <a class="btn btn-secondary" href="support.html">Open Support &amp; Billing Portal</a>
+          </div>
+        </div>
+
+        <!-- Minted License Hardware Console -->
+        <div class="card" data-minted-panel>
+          <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 16px;">
+            <div>
+              <span class="plan-bundle-tag">Minted License Key</span>
+              <h2 style="margin: 4px 0 0; font-family: var(--font-display); font-size: 1.35rem;">Your Apollo Desktop Key</h2>
+            </div>
+            <span class="pill pill-cyan">Keep This Key Safe</span>
+          </div>
+
+          <div class="license-key-panel">
+            <div>
+              <div class="meta-stat-label">License Key (APOLLO-PRO / APOLLO-FND)</div>
+              <div class="license-key-value" data-license-key>Loading license key...</div>
+            </div>
+            <button class="btn btn-primary" type="button" data-copy-key-btn disabled>
+              Copy License Key
+            </button>
+          </div>
+
+          <div class="meta-stat-grid">
+            <div class="meta-stat">
+              <div class="meta-stat-label">Plan &amp; Billing</div>
+              <div class="meta-stat-value" data-plan-label>Loading...</div>
+            </div>
+            <div class="meta-stat">
+              <div class="meta-stat-label">Device Allowance</div>
+              <div class="meta-stat-value" data-devices-label>Up to 3 Windows PCs</div>
+            </div>
+            <div class="meta-stat">
+              <div class="meta-stat-label">Offline Entitlement</div>
+              <div class="meta-stat-value" data-grace-label>30-day signed offline grace</div>
+            </div>
+          </div>
+
+          <div class="disclosure-box" style="margin-top: 16px;" data-founder-notice hidden>
+            <strong>Founder&rsquo;s Holiday Pro Lifetime Scope:</strong> Covers v1 Desktop, Local Models &amp; Ad-Free
+            forever across up to 3 Windows PCs. Excludes pooled cloud API credits (BYOK &amp; ACP remain fully included).
+          </div>
+
+          <div style="display: flex; flex-wrap: wrap; gap: 12px; margin-top: 22px;">
+            <button class="btn btn-amber" type="button" data-model-pack-btn disabled>
+              Download Offline Model Pack (8.3 GB)
+            </button>
+            <a
+              class="btn btn-secondary"
+              href="https://downloads.likulabs.cloud/releases/v1.0.0/ApolloSetup-v1.0.0.exe"
+              data-core-download
+            >
+              Download Apollo Core Installer (~350 MB)
+            </a>
+            <button class="btn btn-ghost" type="button" data-billing-portal-btn disabled>
+              Manage Billing (Stripe Portal)
+            </button>
+          </div>
+
+          <p class="checkout-feedback" style="margin-top: 14px;" data-success-feedback role="status" aria-live="polite"></p>
+
+          <div style="margin-top: 18px;">
+            <div class="meta-stat-label" style="margin-bottom: 6px;">Resumable CLI Command for Bundle 2 (8.3 GB)</div>
+            <div class="hash-box">
+              <code id="model-pack-curl" data-model-pack-cmd>Waiting for license key to generate resumable curl.exe command...</code>
+              <button class="btn btn-ghost btn-sm" type="button" data-copy-target="#model-pack-curl">Copy</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3-Step Apollo Settings Activation Walkthrough -->
+        <div>
+          <span class="pill pill-cyan">Quick Setup</span>
+          <h2 style="margin: 10px 0 6px; font-family: var(--font-display); font-size: 1.55rem;">
+            Activate Apollo in 3 Steps
+          </h2>
+          <p style="margin: 0; color: var(--text-secondary);">
+            Once activated, Apollo immediately switches to Ad-Free mode and caches a 30-day signed offline entitlement
+            token locally on your Windows PC.
+          </p>
+
+          <div class="steps-grid">
+            <article class="step-card">
+              <div class="step-num">1</div>
+              <h3>Install &amp; Launch Apollo</h3>
+              <p>
+                Run <code>ApolloSetup-v1.0.0.exe</code> (Bundle 1 Core, ~350 MB) on Windows 10/11 64-bit if you have
+                not installed Apollo Desktop yet, then open the studio.
+              </p>
+            </article>
+
+            <article class="step-card">
+              <div class="step-num">2</div>
+              <h3>Open Agent Settings</h3>
+              <p>
+                In Apollo Desktop, open <strong>Agent Settings</strong> and scroll to the
+                <strong>Commercial Plan &amp; License</strong> card.
+              </p>
+            </article>
+
+            <article class="step-card">
+              <div class="step-num">3</div>
+              <h3>Paste Key &amp; Click Activate</h3>
+              <p>
+                Paste your <code>APOLLO-PRO-...</code> or <code>APOLLO-FND-...</code> key into the License Key box and
+                click <strong>Activate</strong>. Your 3-PC seat count, Ad-Free mode, and Offline Model Pack access
+                unlock right away.
+              </p>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom" style="border-top: none; padding-top: 0;">
+        <span>&copy; 2026 LikuLabs. All rights reserved.</span>
+        <span style="display: flex; flex-wrap: wrap; gap: 16px;">
+          <a href="terms.html">Terms</a>
+          <a href="privacy.html">Privacy</a>
+          <a href="refunds.html">14-Day Refunds</a>
+          <a href="support.html">Support</a>
+          <a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a>
+        </span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

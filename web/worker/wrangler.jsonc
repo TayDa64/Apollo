@@ -1,0 +1,49 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "apollo-license-api",
+  "account_id": "0432c91c8a84c15d48ae6cecb37b00ca",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-17",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "APOLLO_LICENSES",
+      "id": "bf057c854c194d1897bdf0eb9c9d2713"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "APOLLO_DOWNLOADS",
+      "bucket_name": "apollo-downloads"
+    }
+  ],
+  // Non-secret runtime configuration only.
+  // Set secrets via `wrangler secret put`:
+  //   - STRIPE_SECRET_KEY
+  //   - STRIPE_WEBHOOK_SECRET
+  //   - LICENSE_SIGNING_SECRET
+  "vars": {
+    "ENVIRONMENT": "sandbox",
+    "SITE_ORIGIN": "https://likulabs-apollo.pages.dev",
+    "ALLOWED_ORIGINS": "https://likulabs-apollo.pages.dev,https://apollo.likulabs.cloud",
+    "ENABLE_AUTOMATIC_TAX": "false",
+    "STRIPE_PRODUCT_ID": "prod_VpSZxbrPOmAjHA",
+    "STRIPE_PRICE_PRO_MONTHLY": "price_1UnnerRV6rqYeqQEZ7Mk8DPT",
+    "STRIPE_PRICE_PRO_ANNUAL": "price_1UnnerRV6rqYeqQEI1KciYnV",
+    "STRIPE_PRICE_FOUNDER_LIFETIME": "price_1UnnerRV6rqYeqQEGhZSJJKa",
+    "MODEL_PACK_OBJECT_KEY": "Apollo-Offline-Models-v1.0.0.zip",
+    "MODEL_PACK_MANIFEST_KEY": "model_pack_manifest.json",
+    "SPONSOR_FEED_OBJECT_KEY": "sponsor_feed_v1.json"
+  }
+}

@@ -104,6 +104,302 @@ struct EntitlementState
 };
 
 //==============================================================================
+// Slice 23C: Desktop License Key & 30-Day Offline Signed Entitlement State
+
+inline constexpr int64_t kSecondsPerDay = 86400LL;
+inline constexpr int64_t kDefaultOfflineGraceSeconds = 30LL * kSecondsPerDay;
+inline constexpr int kDefaultMaxLicenseDevices = 3;
+
+inline juce::String normalizeLicenseKey(const juce::String& rawKey)
+{
+    return rawKey.trim().toUpperCase();
+}
+
+inline bool isValidLicenseKeyFormat(const juce::String& rawKey)
+{
+    const juce::String norm = normalizeLicenseKey(rawKey);
+    // Exact format: APOLLO-(PRO|FND|STD)-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}
+    if (norm.length() != 25)
+        return false;
+
+    if (!norm.startsWith("APOLLO-"))
+        return false;
+
+    const juce::String tierCode = norm.substring(7, 10);
+    if (tierCode != "PRO" && tierCode != "FND" && tierCode != "STD")
+        return false;
+
+    if (norm[10] != '-' || norm[15] != '-' || norm[20] != '-')
+        return false;
+
+    const int groupStarts[3] = { 11, 16, 21 };
+    for (int g = 0; g < 3; ++g)
+    {
+        const int startIdx = groupStarts[g];
+        for (int i = 0; i < 4; ++i)
+        {
+            const auto ch = norm[startIdx + i];
+            const bool isUpperAlpha = (ch >= 'A' && ch <= 'Z');
+            const bool isDigit = (ch >= '0' && ch <= '9');
+            if (!isUpperAlpha && !isDigit)
+                return false;
+        }
+    }
+
+    return true;
+}
+
+inline juce::String maskLicenseKey(const juce::String& rawKey)
+{
+    const juce::String norm = normalizeLicenseKey(rawKey);
+    if (norm.isEmpty())
+        return {};
+
+    if (isValidLicenseKeyFormat(norm))
+        return norm.substring(0, 11) + "****-****-" + norm.substring(21, 25);
+
+    juce::StringArray parts;
+    parts.addTokens(norm, "-", "");
+    if (parts.size() >= 4)
+    {
+        juce::String masked = parts[0] + "-" + parts[1];
+        for (int i = 2; i < parts.size() - 1; ++i)
+            masked << "-****";
+        masked << "-" << parts[parts.size() - 1];
+        return masked;
+    }
+
+    if (norm.length() > 4)
+        return "****" + norm.substring(norm.length() - 4);
+
+    return "****";
+}
+
+inline juce::String sanitizeBillingType(const juce::String& raw)
+{
+    const auto norm = raw.trim().toLowerCase();
+    if (norm == "monthly")
+        return "monthly";
+    if (norm == "annual" || norm == "yearly")
+        return "annual";
+    if (norm == "lifetime_v1" || norm == "lifetime" || norm == "founder_lifetime")
+        return "lifetime_v1";
+    return "free";
+}
+
+inline juce::String billingTypeDisplayName(const juce::String& billingType)
+{
+    const auto norm = sanitizeBillingType(billingType);
+    if (norm == "monthly")
+        return "Monthly";
+    if (norm == "annual")
+        return "Annual";
+    if (norm == "lifetime_v1")
+        return "Founder Lifetime";
+    return "Free";
+}
+
+inline juce::String sanitizeLicenseStatus(const juce::String& raw)
+{
+    const auto norm = raw.trim().toLowerCase();
+    if (norm == "active")
+        return "active";
+    if (norm == "offline_grace")
+        return "offline_grace";
+    if (norm == "expired")
+        return "expired";
+    if (norm == "revoked" || norm == "canceled" || norm == "cancelled")
+        return "revoked";
+    return "inactive";
+}
+
+struct LicenseState
+{
+    juce::String licenseKey;
+    PlanTier planTier = PlanTier::Free;
+    juce::String billingType = "free"; // "free" | "monthly" | "annual" | "lifetime_v1"
+    int activeDevices = 0;
+    int maxDevices = kDefaultMaxLicenseDevices;
+    int64_t issuedAtEpochSec = 0;
+    int64_t offlineGraceUntilEpochSec = 0;
+    int64_t lastVerifiedEpochSec = 0;
+    bool excludesApiCredits = true;
+    juce::String machineIdHash;
+    juce::String rawTokenSignature;
+    juce::String status = "inactive";  // "active" | "offline_grace" | "expired" | "revoked" | "inactive"
+
+    juce::String maskLicenseKey() const
+    {
+        return ApolloMonetization::maskLicenseKey(licenseKey);
+    }
+
+    bool isEntitled() const
+    {
+        const auto s = sanitizeLicenseStatus(status);
+        return planTier != PlanTier::Free && (s == "active" || s == "offline_grace");
+    }
+};
+
+inline bool isOfflineGraceValid(const LicenseState& state, int64_t nowEpochSec)
+{
+    if (state.planTier == PlanTier::Free)
+        return false;
+    if (sanitizeLicenseStatus(state.status) == "revoked")
+        return false;
+    if (state.offlineGraceUntilEpochSec <= 0)
+        return false;
+    return state.offlineGraceUntilEpochSec > nowEpochSec;
+}
+
+inline int getOfflineGraceRemainingDays(const LicenseState& state, int64_t nowEpochSec)
+{
+    if (!isOfflineGraceValid(state, nowEpochSec))
+        return 0;
+
+    const int64_t remainingSec = state.offlineGraceUntilEpochSec - nowEpochSec;
+    const int64_t days = (remainingSec + kSecondsPerDay - 1) / kSecondsPerDay;
+    return static_cast<int>(juce::jlimit<int64_t>(0, 36500, days));
+}
+
+inline int64_t parseLicenseEpochSecFromVar(const juce::var& v)
+{
+    if (v.isVoid() || v.isUndefined())
+        return 0;
+    if (v.isInt64())
+        return static_cast<int64_t>(static_cast<juce::int64>(v));
+    if (v.isInt())
+        return static_cast<int64_t>(static_cast<int>(v));
+    if (v.isDouble())
+        return static_cast<int64_t>(static_cast<double>(v));
+    if (v.isString())
+    {
+        const auto s = v.toString().trim();
+        if (s.isEmpty())
+            return 0;
+        if (s.containsChar('T') || s.containsChar('-'))
+        {
+            const auto parsedTime = juce::Time::fromISO8601(s);
+            const auto ms = parsedTime.toMilliseconds();
+            return ms > 0 ? static_cast<int64_t>(ms / 1000) : 0;
+        }
+        return static_cast<int64_t>(s.getLargeIntValue());
+    }
+    return 0;
+}
+
+inline juce::var licenseStateToVar(const LicenseState& state)
+{
+    juce::DynamicObject::Ptr obj = new juce::DynamicObject();
+    obj->setProperty("schema_version", 1);
+    obj->setProperty("contract", "entitlement_v1");
+    obj->setProperty("license_key", state.licenseKey);
+    obj->setProperty("plan_tier", planTierToString(state.planTier));
+    obj->setProperty("billing_type", sanitizeBillingType(state.billingType));
+    obj->setProperty("active_devices", juce::jmax(0, state.activeDevices));
+    obj->setProperty("max_devices", juce::jmax(1, state.maxDevices));
+    obj->setProperty("issued_at", static_cast<juce::int64>(state.issuedAtEpochSec));
+    obj->setProperty("offline_grace_until", static_cast<juce::int64>(state.offlineGraceUntilEpochSec));
+    obj->setProperty("last_verified_at", static_cast<juce::int64>(state.lastVerifiedEpochSec));
+    obj->setProperty("excludes_api_credits", state.excludesApiCredits);
+    obj->setProperty("machine_id", state.machineIdHash);
+    obj->setProperty("signature", state.rawTokenSignature);
+    obj->setProperty("status", sanitizeLicenseStatus(state.status));
+    return juce::var(obj.get());
+}
+
+inline LicenseState licenseStateFromVar(const juce::var& v)
+{
+    LicenseState state;
+    auto* root = v.getDynamicObject();
+    if (root == nullptr)
+        return state;
+
+    juce::DynamicObject* src = root;
+    if (!root->hasProperty("plan_tier") && !root->hasProperty("license_key"))
+    {
+        if (auto* tokenObj = root->getProperty("token").getDynamicObject())
+            src = tokenObj;
+        else if (auto* entObj = root->getProperty("entitlement").getDynamicObject())
+            src = entObj;
+        else if (auto* licObj = root->getProperty("license").getDynamicObject())
+            src = licObj;
+    }
+
+    auto getProp = [src, root](const char* primaryKey, const char* fallbackKey = nullptr) -> juce::var {
+        if (src != nullptr && src->hasProperty(primaryKey))
+            return src->getProperty(primaryKey);
+        if (fallbackKey != nullptr && src != nullptr && src->hasProperty(fallbackKey))
+            return src->getProperty(fallbackKey);
+        if (root != src && root->hasProperty(primaryKey))
+            return root->getProperty(primaryKey);
+        if (fallbackKey != nullptr && root != src && root->hasProperty(fallbackKey))
+            return root->getProperty(fallbackKey);
+        return {};
+    };
+
+    auto hasProp = [src, root](const char* primaryKey, const char* fallbackKey = nullptr) -> bool {
+        if (src != nullptr && src->hasProperty(primaryKey))
+            return true;
+        if (fallbackKey != nullptr && src != nullptr && src->hasProperty(fallbackKey))
+            return true;
+        if (root != src && root->hasProperty(primaryKey))
+            return true;
+        if (fallbackKey != nullptr && root != src && root->hasProperty(fallbackKey))
+            return true;
+        return false;
+    };
+
+    const juce::String rawKey = getProp("license_key").toString().trim();
+    if (rawKey.isNotEmpty())
+        state.licenseKey = normalizeLicenseKey(rawKey);
+
+    if (hasProp("plan_tier"))
+        state.planTier = planTierFromString(getProp("plan_tier").toString());
+
+    if (hasProp("billing_type"))
+        state.billingType = sanitizeBillingType(getProp("billing_type").toString());
+
+    if (hasProp("active_devices"))
+        state.activeDevices = juce::jmax(0, static_cast<int>(getProp("active_devices")));
+
+    if (hasProp("max_devices"))
+    {
+        const int parsedMax = static_cast<int>(getProp("max_devices"));
+        if (parsedMax > 0)
+            state.maxDevices = parsedMax;
+    }
+
+    if (hasProp("issued_at", "issued_at_epoch_sec"))
+        state.issuedAtEpochSec = parseLicenseEpochSecFromVar(getProp("issued_at", "issued_at_epoch_sec"));
+
+    if (hasProp("offline_grace_until", "offline_grace_until_epoch_sec"))
+        state.offlineGraceUntilEpochSec = parseLicenseEpochSecFromVar(
+            getProp("offline_grace_until", "offline_grace_until_epoch_sec"));
+
+    if (hasProp("last_verified_at", "last_verified_epoch_sec"))
+        state.lastVerifiedEpochSec = parseLicenseEpochSecFromVar(
+            getProp("last_verified_at", "last_verified_epoch_sec"));
+
+    if (hasProp("excludes_api_credits"))
+        state.excludesApiCredits = static_cast<bool>(getProp("excludes_api_credits"));
+
+    if (hasProp("machine_id", "machine_id_hash"))
+        state.machineIdHash = getProp("machine_id", "machine_id_hash").toString().trim();
+
+    if (hasProp("signature", "raw_token_signature"))
+        state.rawTokenSignature = getProp("signature", "raw_token_signature").toString().trim();
+
+    if (hasProp("status"))
+        state.status = sanitizeLicenseStatus(getProp("status").toString());
+    else if (state.planTier != PlanTier::Free && state.offlineGraceUntilEpochSec > 0)
+        state.status = "active";
+    else
+        state.status = "inactive";
+
+    return state;
+}
+
+//==============================================================================
 // sponsor_feed_v1 Slot Model
 struct SponsorSlot
 {

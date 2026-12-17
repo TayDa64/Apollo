@@ -22,6 +22,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_osc/juce_osc.h>
 #include "Application/AppState.h"
+#include "Application/LicenseManager.h"
 #include "Application/SponsorFeedTypes.h"
 #include "Audio/ApolloAnalogSynth.h"
 #include "Audio/AudioEngine.h"
@@ -31,6 +32,7 @@
 #include "Communication/AgentBridgeClient.h"
 #include "Communication/Messages.h"
 #include "Communication/OSCBridge.h"
+#include "Communication/PythonManager.h"
 #include "Project/ProjectState.h"
 #include "Project/AgentThreadState.h"
 #include "Project/DawToolExecutor.h"
@@ -10451,6 +10453,416 @@ void testG22_4_A2_LiveLocalGpuStemPollingAndTruthfulWarningsGate()
 
     std::cout << "[PASS] Slice 22.4 G22.4-A2 passed!" << std::endl;
 }
+
+//==============================================================================
+// G23C-A1: Desktop License Key Activation, 30-Day Offline Grace, Settings UI,
+// GPU Footer Sync Polish & Standalone Installed-Layout PythonManager Gate
+//==============================================================================
+void testG23C_A1_LicenseActivationOfflineGraceUiAndStandalonePaths()
+{
+    std::cout << "[TEST] Slice 23C G23C-A1: LicenseState, LicenseManager 30d Offline Grace, License UI, GPU Footer Sync & PythonManager Standalone..." << std::endl;
+
+    using namespace ApolloMonetization;
+
+    // 1. SponsorFeedTypes LicenseState format, masking, 30d offline grace & var round-trip
+    {
+        EXPECT(isValidLicenseKeyFormat("APOLLO-PRO-ABCD-EFGH-2345") == true);
+        EXPECT(isValidLicenseKeyFormat("  apollo-pro-abcd-efgh-2345  ") == true);
+        EXPECT(isValidLicenseKeyFormat("APOLLO-FND-2345-6789-ABCD") == true);
+        EXPECT(isValidLicenseKeyFormat("APOLLO-STD-WXYZ-1234-9876") == true);
+
+        EXPECT(isValidLicenseKeyFormat("") == false);
+        EXPECT(isValidLicenseKeyFormat("APOLLO-PRO-ABC-EFGH-2345") == false);
+        EXPECT(isValidLicenseKeyFormat("APOLLO-XYZ-ABCD-EFGH-2345") == false);
+        EXPECT(isValidLicenseKeyFormat("APOLLO-PRO-ABCD-EFGH-234!") == false);
+        EXPECT(isValidLicenseKeyFormat("INVALID-LICENSE-KEY") == false);
+
+        EXPECT(maskLicenseKey("APOLLO-PRO-ABCD-EFGH-2345") == "APOLLO-PRO-****-****-2345");
+        EXPECT(maskLicenseKey("apollo-fnd-2345-6789-abcd") == "APOLLO-FND-****-****-ABCD");
+        EXPECT(maskLicenseKey("").isEmpty());
+
+        const int64_t t0 = 1765000000LL;
+        LicenseState st;
+        st.licenseKey = "APOLLO-PRO-ABCD-EFGH-2345";
+        st.planTier = PlanTier::Pro;
+        st.billingType = "annual";
+        st.activeDevices = 1;
+        st.maxDevices = 3;
+        st.issuedAtEpochSec = t0;
+        st.offlineGraceUntilEpochSec = t0 + kDefaultOfflineGraceSeconds;
+        st.lastVerifiedEpochSec = t0;
+        st.excludesApiCredits = true;
+        st.machineIdHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        st.rawTokenSignature = "sig_g23c_test";
+        st.status = "active";
+
+        EXPECT(st.isEntitled() == true);
+        EXPECT(st.maskLicenseKey() == "APOLLO-PRO-****-****-2345");
+        EXPECT(isOfflineGraceValid(st, t0) == true);
+        EXPECT(getOfflineGraceRemainingDays(st, t0) == 30);
+        EXPECT(getOfflineGraceRemainingDays(st, t0 + 15LL * kSecondsPerDay) == 15);
+        EXPECT(isOfflineGraceValid(st, t0 + kDefaultOfflineGraceSeconds) == false);
+        EXPECT(getOfflineGraceRemainingDays(st, t0 + kDefaultOfflineGraceSeconds) == 0);
+        EXPECT(isOfflineGraceValid(st, t0 + 31LL * kSecondsPerDay) == false);
+
+        LicenseState revoked = st;
+        revoked.status = "revoked";
+        EXPECT(revoked.isEntitled() == false);
+        EXPECT(isOfflineGraceValid(revoked, t0) == false);
+        EXPECT(getOfflineGraceRemainingDays(revoked, t0) == 0);
+
+        LicenseState freeSt = st;
+        freeSt.planTier = PlanTier::Free;
+        EXPECT(freeSt.isEntitled() == false);
+        EXPECT(isOfflineGraceValid(freeSt, t0) == false);
+
+        const juce::var serialized = licenseStateToVar(st);
+        const LicenseState roundTripped = licenseStateFromVar(serialized);
+        EXPECT(roundTripped.licenseKey == st.licenseKey);
+        EXPECT(roundTripped.planTier == PlanTier::Pro);
+        EXPECT(roundTripped.billingType == "annual");
+        EXPECT(roundTripped.activeDevices == 1);
+        EXPECT(roundTripped.maxDevices == 3);
+        EXPECT(roundTripped.issuedAtEpochSec == t0);
+        EXPECT(roundTripped.offlineGraceUntilEpochSec == t0 + kDefaultOfflineGraceSeconds);
+        EXPECT(roundTripped.lastVerifiedEpochSec == t0);
+        EXPECT(roundTripped.excludesApiCredits == true);
+        EXPECT(roundTripped.machineIdHash == st.machineIdHash);
+        EXPECT(roundTripped.rawTokenSignature == "sig_g23c_test");
+        EXPECT(roundTripped.status == "active");
+        EXPECT(roundTripped.isEntitled() == true);
+    }
+
+    // 2. LicenseManager activate, 30d offline cache, verify (unreachable/200/403 revoked), deactivate
+    {
+        auto tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                          .getChildFile("apollo_g23c_lic_" + juce::Uuid().toString().substring(0, 8));
+        tmpDir.createDirectory();
+        const juce::File cacheFile = tmpDir.getChildFile("license_token.json");
+
+        const juce::String machineHash1 = LicenseManager::computeStableMachineIdHash();
+        const juce::String machineHash2 = LicenseManager::computeStableMachineIdHash();
+        EXPECT(machineHash1.length() == 64);
+        EXPECT(machineHash1 == machineHash2);
+
+        const int64_t t0 = 1765000000LL;
+        int verifyMode = 0; // 0 = network unreachable, 1 = 200 refresh, 2 = 403 revoked
+        int activateCalls = 0;
+        int verifyCalls = 0;
+        int deactivateCalls = 0;
+
+        auto makeMockTransport = [&]() -> LicenseManager::HttpPostFn {
+            return [&, t0](const juce::String& url, const juce::String& /*jsonBody*/) -> LicenseManager::HttpResponse {
+                LicenseManager::HttpResponse resp;
+                if (url.endsWith("/v1/license/activate"))
+                {
+                    ++activateCalls;
+                    resp.networkOk = true;
+                    resp.statusCode = 200;
+                    juce::DynamicObject::Ptr tok = new juce::DynamicObject();
+                    tok->setProperty("license_key", "APOLLO-PRO-2345-6789-ABCD");
+                    tok->setProperty("plan_tier", "pro");
+                    tok->setProperty("billing_type", "annual");
+                    tok->setProperty("active_devices", 1);
+                    tok->setProperty("max_devices", 3);
+                    tok->setProperty("issued_at", static_cast<juce::int64>(t0));
+                    tok->setProperty("offline_grace_until", static_cast<juce::int64>(t0 + kDefaultOfflineGraceSeconds));
+                    tok->setProperty("excludes_api_credits", true);
+                    tok->setProperty("signature", "hmac_sig_v1_activate");
+                    tok->setProperty("status", "active");
+
+                    juce::DynamicObject::Ptr root = new juce::DynamicObject();
+                    root->setProperty("ok", true);
+                    root->setProperty("token", juce::var(tok.get()));
+                    resp.body = juce::JSON::toString(juce::var(root.get()), true);
+                    return resp;
+                }
+
+                if (url.endsWith("/v1/license/verify"))
+                {
+                    ++verifyCalls;
+                    if (verifyMode == 0)
+                    {
+                        resp.networkOk = false;
+                        resp.statusCode = 0;
+                        resp.errorMessage = "Network unreachable";
+                        return resp;
+                    }
+                    if (verifyMode == 1)
+                    {
+                        resp.networkOk = true;
+                        resp.statusCode = 200;
+                        juce::DynamicObject::Ptr tok = new juce::DynamicObject();
+                        tok->setProperty("license_key", "APOLLO-PRO-2345-6789-ABCD");
+                        tok->setProperty("plan_tier", "pro");
+                        tok->setProperty("billing_type", "annual");
+                        tok->setProperty("active_devices", 1);
+                        tok->setProperty("max_devices", 3);
+                        tok->setProperty("issued_at", static_cast<juce::int64>(t0));
+                        tok->setProperty("offline_grace_until", static_cast<juce::int64>(t0 + 40LL * kSecondsPerDay));
+                        tok->setProperty("excludes_api_credits", true);
+                        tok->setProperty("signature", "hmac_sig_v1_refreshed");
+                        tok->setProperty("status", "active");
+
+                        juce::DynamicObject::Ptr root = new juce::DynamicObject();
+                        root->setProperty("ok", true);
+                        root->setProperty("token", juce::var(tok.get()));
+                        resp.body = juce::JSON::toString(juce::var(root.get()), true);
+                        return resp;
+                    }
+
+                    resp.networkOk = true;
+                    resp.statusCode = 403;
+                    resp.body = R"({"ok":false,"error":"revoked","message":"License revoked by refund"})";
+                    return resp;
+                }
+
+                if (url.endsWith("/v1/license/deactivate"))
+                {
+                    ++deactivateCalls;
+                    resp.networkOk = true;
+                    resp.statusCode = 200;
+                    resp.body = R"({"ok":true,"active_devices":0})";
+                    return resp;
+                }
+
+                resp.networkOk = false;
+                resp.statusCode = 404;
+                resp.errorMessage = "Unexpected endpoint";
+                return resp;
+            };
+        };
+
+        LicenseManager mgr(cacheFile, makeMockTransport(), "http://127.0.0.1:8787");
+        const auto act = mgr.activateLicenseKey("APOLLO-PRO-2345-6789-ABCD", t0);
+        EXPECT(activateCalls == 1);
+        EXPECT(act.ok == true);
+        EXPECT(act.state.planTier == PlanTier::Pro);
+        EXPECT(act.state.billingType == "annual");
+        EXPECT(act.state.activeDevices == 1);
+        EXPECT(act.state.maxDevices == 3);
+        EXPECT(act.state.isEntitled() == true);
+        EXPECT(cacheFile.existsAsFile() == true);
+
+        // Fresh LicenseManager instance reads cached offline license within 30d grace, falls back to Free past expiry
+        {
+            LicenseManager freshMgr(cacheFile, {}, "http://127.0.0.1:8787");
+            const LicenseState inGrace = freshMgr.loadCachedLicense(t0 + 10LL * kSecondsPerDay);
+            EXPECT(inGrace.planTier == PlanTier::Pro);
+            EXPECT(inGrace.isEntitled() == true);
+            EXPECT(inGrace.activeDevices == 1);
+            EXPECT(inGrace.maxDevices == 3);
+
+            const LicenseState pastExpiry = freshMgr.loadCachedLicense(t0 + 31LL * kSecondsPerDay);
+            EXPECT(pastExpiry.planTier == PlanTier::Free);
+            EXPECT(pastExpiry.status == "expired");
+            EXPECT(pastExpiry.isEntitled() == false);
+        }
+
+        // verifyCachedLicense: preserves Pro offline grace when HTTP fails (network unreachable)
+        verifyMode = 0;
+        const auto offlineRes = mgr.verifyCachedLicense(t0 + 5LL * kSecondsPerDay);
+        EXPECT(verifyCalls == 1);
+        EXPECT(offlineRes.ok == true);
+        EXPECT(offlineRes.state.planTier == PlanTier::Pro);
+        EXPECT(offlineRes.state.status == "offline_grace");
+        EXPECT(offlineRes.state.isEntitled() == true);
+
+        // verifyCachedLicense: refreshes 30d grace window on HTTP 200
+        verifyMode = 1;
+        const auto refreshRes = mgr.verifyCachedLicense(t0 + 10LL * kSecondsPerDay);
+        EXPECT(verifyCalls == 2);
+        EXPECT(refreshRes.ok == true);
+        EXPECT(refreshRes.state.planTier == PlanTier::Pro);
+        EXPECT(refreshRes.state.status == "active");
+        EXPECT(refreshRes.state.offlineGraceUntilEpochSec == t0 + 40LL * kSecondsPerDay);
+        {
+            LicenseManager verifyFresh(cacheFile, {}, "http://127.0.0.1:8787");
+            const LicenseState extended = verifyFresh.loadCachedLicense(t0 + 35LL * kSecondsPerDay);
+            EXPECT(extended.planTier == PlanTier::Pro);
+            EXPECT(extended.isEntitled() == true);
+        }
+
+        // verifyCachedLicense: revokes cache on HTTP 403 revoked
+        verifyMode = 2;
+        const auto revokedRes = mgr.verifyCachedLicense(t0 + 12LL * kSecondsPerDay);
+        EXPECT(verifyCalls == 3);
+        EXPECT(revokedRes.ok == false);
+        EXPECT(revokedRes.state.planTier == PlanTier::Free);
+        EXPECT(revokedRes.state.status == "revoked");
+        EXPECT(revokedRes.state.isEntitled() == false);
+        {
+            LicenseManager revokedFresh(cacheFile, {}, "http://127.0.0.1:8787");
+            const LicenseState loadedRevoked = revokedFresh.loadCachedLicense(t0 + 12LL * kSecondsPerDay);
+            EXPECT(loadedRevoked.planTier == PlanTier::Free);
+            EXPECT(loadedRevoked.status == "revoked");
+            EXPECT(loadedRevoked.isEntitled() == false);
+        }
+
+        // Re-activate then deactivateCurrentDevice: clears cache and returns Free
+        const auto react = mgr.activateLicenseKey("APOLLO-PRO-2345-6789-ABCD", t0);
+        EXPECT(react.ok == true);
+        EXPECT(cacheFile.existsAsFile() == true);
+
+        const auto deact = mgr.deactivateCurrentDevice();
+        EXPECT(deactivateCalls == 1);
+        EXPECT(deact.ok == true);
+        EXPECT(deact.state.planTier == PlanTier::Free);
+        EXPECT(deact.state.status == "inactive");
+        EXPECT(!cacheFile.existsAsFile());
+        EXPECT(mgr.loadCachedLicense(t0).planTier == PlanTier::Free);
+
+        tmpDir.deleteRecursively();
+    }
+
+    // 3. AgentSettingsContent License Key UI + 680x560 viewport height zero-regression check
+    {
+        AgentSettingsContent settingsUi;
+        settingsUi.setSize(680, 560);
+        settingsUi.selectProvidersTab();
+        settingsUi.resized();
+
+        const int viewportHeight680 = settingsUi.getProvidersViewportHeightForTest();
+        std::cout << "  [INFO] G23C-A1 Providers viewport height @ 680x560 = " << viewportHeight680 << " px" << std::endl;
+        EXPECT(viewportHeight680 >= 450);
+
+        juce::String activatedKey;
+        int activateCallbackCount = 0;
+        int deactivateCallbackCount = 0;
+        settingsUi.onLicenseActivateRequested = [&](const juce::String& key) {
+            ++activateCallbackCount;
+            activatedKey = key;
+        };
+        settingsUi.onLicenseDeactivateRequested = [&]() {
+            ++deactivateCallbackCount;
+        };
+
+        settingsUi.setLicenseKeyInputForTesting("APOLLO-PRO-2345-6789-ABCD");
+        EXPECT(settingsUi.getLicenseKeyInput() == "APOLLO-PRO-2345-6789-ABCD");
+        settingsUi.triggerActivateLicenseForTesting();
+        EXPECT(activateCallbackCount == 1);
+        EXPECT(activatedKey == "APOLLO-PRO-2345-6789-ABCD");
+
+        const int64_t nowSec = static_cast<int64_t>(juce::Time::currentTimeMillis() / 1000);
+        LicenseState activePro;
+        activePro.licenseKey = "APOLLO-PRO-2345-6789-ABCD";
+        activePro.planTier = PlanTier::Pro;
+        activePro.billingType = "annual";
+        activePro.activeDevices = 1;
+        activePro.maxDevices = 3;
+        activePro.issuedAtEpochSec = nowSec;
+        activePro.lastVerifiedEpochSec = nowSec;
+        activePro.offlineGraceUntilEpochSec = nowSec + kDefaultOfflineGraceSeconds;
+        activePro.status = "active";
+
+        settingsUi.setLicenseState(activePro);
+        EXPECT(settingsUi.getSelectedPlanTier() == PlanTier::Pro);
+        const juce::String statusText = settingsUi.getLicenseStatusTextForTest();
+        EXPECT(statusText.contains("Pro"));
+        EXPECT(statusText.contains("1/3"));
+
+        settingsUi.triggerDeactivateLicenseForTesting();
+        EXPECT(deactivateCallbackCount == 1);
+    }
+
+    // 4. Slice 22.4 GPU footer sync fix: loading_weights (15%) -> ready (Warm) updates banner
+    {
+        AgentSettingsContent gpuUi;
+        gpuUi.setSize(760, 560);
+        gpuUi.selectProvidersTab();
+        gpuUi.resized();
+        gpuUi.setNeuralStemInputsForTesting("local_gpu_http", "http://127.0.0.1:8790", "", "ace-step-v1");
+
+        gpuUi.onStemRpcDispatch = [](const juce::String& method,
+                                     const juce::var& /*envelope*/,
+                                     AgentSettingsContent::StemRpcResponseCallback cb) {
+            if (!cb)
+                return;
+            juce::DynamicObject::Ptr res = new juce::DynamicObject();
+            if (method == "stems/start_local")
+            {
+                res->setProperty("ok", true);
+                res->setProperty("state", "loading_weights");
+                res->setProperty("running", true);
+                res->setProperty("warm", false);
+                res->setProperty("progress", 0.15);
+                cb(true, juce::var(res.get()), {});
+                return;
+            }
+            if (method == "stems/server_status")
+            {
+                res->setProperty("ok", true);
+                res->setProperty("state", "ready");
+                res->setProperty("running", true);
+                res->setProperty("warm", true);
+                res->setProperty("vram_mb", 4096);
+                res->setProperty("idle_offload_seconds", 420);
+                res->setProperty("idle_remaining_seconds", 418);
+                cb(true, juce::var(res.get()), {});
+                return;
+            }
+            if (method == "stems/probe")
+            {
+                res->setProperty("ok", true);
+                res->setProperty("available", true);
+                res->setProperty("backend", "local_gpu_http");
+                res->setProperty("endpoint_url", "http://127.0.0.1:8790");
+                res->setProperty("model_id", "ace-step-v1");
+                cb(true, juce::var(res.get()), {});
+                return;
+            }
+            res->setProperty("ok", true);
+            cb(true, juce::var(res.get()), {});
+        };
+
+        gpuUi.triggerStartLocalStemServerForTesting();
+        const juce::String startingBanner = gpuUi.getFeedbackBannerText();
+        EXPECT(startingBanner.contains("Starting..."));
+        EXPECT(startingBanner.contains("15%"));
+
+        gpuUi.triggerNeuralStemPollTickForTest();
+        const juce::String warmBanner = gpuUi.getFeedbackBannerText();
+        EXPECT(warmBanner.contains("Warm"));
+        EXPECT(!warmBanner.contains("Starting..."));
+    }
+
+    // 5. PythonManager standalone bundled-Python & installed workingDir helpers
+    {
+        EXPECT(PythonManager::resolveBundledPythonInDir(juce::File()) == juce::File());
+        EXPECT(PythonManager::resolveStandaloneWorkingDir(juce::File()) == juce::File());
+
+        auto fixtureDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                              .getChildFile("apollo_g23c_standalone_" + juce::Uuid().toString().substring(0, 8));
+        fixtureDir.createDirectory();
+
+        // Dev-style empty dir has neither bundled python nor multimodal_gen
+        EXPECT(PythonManager::resolveBundledPythonInDir(fixtureDir) == juce::File());
+        EXPECT(PythonManager::resolveStandaloneWorkingDir(fixtureDir) == juce::File());
+
+        // Populate standalone bundled Python + multimodal_gen directory
+        #if JUCE_WINDOWS
+        const juce::File fakePython = fixtureDir.getChildFile("python").getChildFile("python.exe");
+        #else
+        const juce::File fakePython = fixtureDir.getChildFile("python").getChildFile("bin").getChildFile("python3");
+        #endif
+        fakePython.getParentDirectory().createDirectory();
+        EXPECT(fakePython.replaceWithText("stub"));
+
+        const juce::File fakeBackendDir = fixtureDir.getChildFile("multimodal_gen");
+        EXPECT(fakeBackendDir.createDirectory().wasOk());
+
+        const juce::File resolvedPy = PythonManager::resolveBundledPythonInDir(fixtureDir);
+        EXPECT(resolvedPy.existsAsFile());
+        EXPECT(resolvedPy == fakePython);
+
+        const juce::File resolvedWorkDir = PythonManager::resolveStandaloneWorkingDir(fixtureDir);
+        EXPECT(resolvedWorkDir == fixtureDir);
+
+        fixtureDir.deleteRecursively();
+    }
+
+    std::cout << "[PASS] Slice 23C G23C-A1 passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -10562,6 +10974,8 @@ int main()
     testG22_3_A1_UnifiedSettingsLayoutAndFreedBottomAreaGate();
     resetStore();
     testG22_4_A2_LiveLocalGpuStemPollingAndTruthfulWarningsGate();
+    resetStore();
+    testG23C_A1_LicenseActivationOfflineGraceUiAndStandalonePaths();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

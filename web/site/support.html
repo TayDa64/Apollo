@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Support &amp; Troubleshooting — Apollo by LikuLabs</title>
+  <meta name="description" content="Apollo support, license activation troubleshooting, self-service Stripe Billing Portal, SmartScreen guide, and direct LikuLabs contact." />
+  <meta name="theme-color" content="#0B0D11" />
+  <link rel="icon" type="image/svg+xml" href="assets/apollo-logo.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container nav-bar">
+      <a class="brand-link" href="index.html" aria-label="Apollo by LikuLabs Home">
+        <img class="brand-logo" src="assets/apollo-logo.svg" alt="" width="34" height="34" />
+        <span class="brand-wordmark">
+          <span class="brand-name">Apollo</span>
+          <span class="brand-sub">by LikuLabs</span>
+        </span>
+      </a>
+
+      <nav aria-label="Primary Navigation">
+        <ul class="nav-links" data-nav-links>
+          <li><a href="index.html#features">Features</a></li>
+          <li><a href="index.html#pricing">Bundles &amp; Pricing</a></li>
+          <li><a href="index.html#download">Downloads</a></li>
+          <li><a href="support.html" aria-current="page">Support</a></li>
+        </ul>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="btn btn-primary btn-sm" href="index.html#download">Download Core Free</a>
+        <button class="nav-toggle" type="button" aria-label="Toggle navigation menu" aria-expanded="false" data-nav-toggle>
+          <span aria-hidden="true">&#9776;</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="page-hero">
+      <div class="container">
+        <span class="pill pill-cyan">LikuLabs Studio Support</span>
+        <h1>Support, Activation &amp; Billing Help</h1>
+        <p>
+          Need help activating your key, moving a license to a new Windows PC, downloading the 8.3 GB Offline Model
+          Pack, or managing your subscription? Start below or email
+          <a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a>.
+        </p>
+      </div>
+    </section>
+
+    <section class="doc-shell">
+      <div class="container doc-grid">
+        <div style="display: grid; gap: 24px;">
+          <!-- Self-Serve Billing Portal -->
+          <section class="card" id="billing-portal">
+            <span class="pill pill-emerald">Self-Service Billing</span>
+            <h2 style="margin: 12px 0 6px; font-family: var(--font-display); font-size: 1.35rem;">
+              Manage Subscription &amp; Invoices (Stripe Portal)
+            </h2>
+            <p style="margin: 0 0 16px; color: var(--text-secondary); font-size: 0.94rem;">
+              Enter your Apollo Pro license key to open your secure Stripe Customer Portal &mdash; update payment
+              methods, download tax invoices, switch between Monthly/Annual, or cancel anytime.
+            </p>
+            <form class="waitlist-form" data-portal-form novalidate>
+              <label class="sr-only" for="portal-license-key">Apollo License Key</label>
+              <input
+                id="portal-license-key"
+                class="input-field mono"
+                type="text"
+                data-portal-key-input
+                placeholder="APOLLO-PRO-XXXX-XXXX-XXXX"
+                autocomplete="off"
+                spellcheck="false"
+                required
+              />
+              <button class="btn btn-primary" type="submit">Open Billing Portal</button>
+              <p class="form-feedback" data-portal-feedback role="status" aria-live="polite" style="flex-basis: 100%;"></p>
+            </form>
+          </section>
+
+          <!-- Troubleshooting Guide -->
+          <article class="doc-article" id="troubleshooting">
+            <h2>License Key Activation Checklist</h2>
+            <ol>
+              <li>
+                Confirm your key matches the exact format <code>APOLLO-PRO-XXXX-XXXX-XXXX</code> or
+                <code>APOLLO-FND-XXXX-XXXX-XXXX</code> with no extra spaces.
+              </li>
+              <li>
+                In Apollo Desktop, open <strong>Agent Settings &rarr; Commercial Plan &amp; License</strong>, paste
+                your key into the License Key box, and click <strong>Activate</strong>.
+              </li>
+              <li>
+                Ensure outbound HTTPS (port 443) is permitted to <code>apollo-license-api.liku408.workers.dev</code>
+                (and <code>api.likulabs.cloud</code>). Once activated, Apollo caches a signed 30-day offline grace
+                token in <code>~/.apollo/license_token.json</code>.
+              </li>
+            </ol>
+
+            <h2>&ldquo;Maximum 3 Devices Reached&rdquo; (HTTP 409)</h2>
+            <p>
+              Every Apollo Pro and Founder&rsquo;s Holiday Lifetime key supports up to 3 active Windows PCs at once.
+              To free a slot, open Apollo on an older machine, go to
+              <strong>Agent Settings &rarr; Commercial Plan &amp; License</strong>, and click
+              <strong>Deactivate PC</strong>. If an old PC is no longer accessible, email
+              <a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a> with your purchase email and we will
+              reset your device slots manually.
+            </p>
+
+            <h2>Windows SmartScreen &amp; SHA-256 Verification</h2>
+            <p>
+              Before running <code>ApolloSetup-v1.0.0.exe</code>, you can verify its integrity in PowerShell:
+            </p>
+            <div class="hash-box" style="margin: 12px 0;">
+              <code id="support-hash-cmd">Get-FileHash .\ApolloSetup-v1.0.0.exe -Algorithm SHA256</code>
+              <button class="btn btn-ghost btn-sm" type="button" data-copy-target="#support-hash-cmd">Copy</button>
+            </div>
+            <p>
+              Compare the output against our published <a href="manifest.json">manifest.json</a>. If Microsoft Defender
+              SmartScreen shows a reputation notice on first run, choose <strong>More info &rarr; Run anyway</strong>.
+            </p>
+
+            <h2>Offline Model Pack (8.3 GB) &amp; GPU VRAM Tips</h2>
+            <ul>
+              <li>
+                <strong>Resumable Downloads:</strong> The Bundle 2 Offline Model Pack endpoint supports HTTP
+                <code>Range</code> requests. If your internet drops midway, re-running the download or
+                <code>curl.exe -C -</code> resumes right where it paused.
+              </li>
+              <li>
+                <strong>VRAM Management:</strong> Apollo&rsquo;s Local GPU Stem Server automatically unloads ACE-Step
+                v1 weights when idle, and you can manually free VRAM anytime from <em>Agent Settings &rarr; Neural Stems</em>.
+              </li>
+              <li>
+                <strong>Lost Key?</strong> Email <a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a>
+                from the email address used at checkout and we will resend your key.
+              </li>
+            </ul>
+          </article>
+        </div>
+
+        <aside class="doc-sidebar">
+          <div class="card">
+            <span class="pill pill-emerald">Direct Support</span>
+            <h3 style="margin: 12px 0 8px; font-family: var(--font-display); font-size: 1.08rem;">Contact LikuLabs</h3>
+            <p style="margin: 0 0 12px; font-size: 0.88rem; color: var(--text-secondary);">
+              Reach us directly for activation help, seat resets, billing questions, or bug reports.
+            </p>
+            <a class="btn btn-primary btn-block" href="mailto:support@likulabs.cloud">
+              support@likulabs.cloud
+            </a>
+            <p style="margin: 12px 0 0; font-size: 0.8rem; color: var(--text-muted);">
+              Tip: Include your Windows version, Apollo version, and a masked license key
+              (<code>APOLLO-PRO-****-****-XXXX</code>) for the fastest resolution.
+            </p>
+          </div>
+
+          <div class="card">
+            <span class="pill">Quick Links</span>
+            <ul style="list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 8px; font-size: 0.9rem;">
+              <li><a href="success.html">Checkout &amp; License Portal</a></li>
+              <li><a href="manifest.json">SHA-256 Release Manifest</a></li>
+              <li><a href="refunds.html">14-Day Refund Policy</a></li>
+              <li><a href="terms.html">Terms &amp; EULA</a></li>
+              <li><a href="privacy.html">Privacy Policy</a></li>
+            </ul>
+          </div>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom" style="border-top: none; padding-top: 0;">
+        <span>&copy; 2026 LikuLabs. All rights reserved.</span>
+        <span style="display: flex; flex-wrap: wrap; gap: 16px;">
+          <a href="index.html">Home</a>
+          <a href="terms.html">Terms</a>
+          <a href="privacy.html">Privacy</a>
+          <a href="refunds.html">14-Day Refunds</a>
+          <a href="mailto:support@likulabs.cloud">support@likulabs.cloud</a>
+        </span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

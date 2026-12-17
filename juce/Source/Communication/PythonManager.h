@@ -19,6 +19,9 @@
 #include <thread>
 
 #if JUCE_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -80,6 +83,19 @@ public:
         Fast non-blocking check whether a UDP server is already bound to the given port.
     */
     static bool isPortAlreadyInUse(int port) noexcept;
+
+    /**
+        Resolve bundled standalone Python executable relative to an executable directory.
+        Returns <exeDir>/python/python.exe on Windows (or <exeDir>/python/bin/python3 on POSIX)
+        if it exists as a file, otherwise an empty juce::File.
+    */
+    static juce::File resolveBundledPythonInDir(const juce::File& exeDir);
+
+    /**
+        Resolve standalone installed working directory when multimodal_gen lives beside the executable.
+        Returns exeDir if <exeDir>/multimodal_gen exists as a directory, otherwise an empty juce::File.
+    */
+    static juce::File resolveStandaloneWorkingDir(const juce::File& exeDir);
 
     /**
         Find Python executable on the system.
