@@ -38,7 +38,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Mapping, Optional, Tuple, Union
 
-from ..subprocess_utils import merge_no_window_flags
+from ..subprocess_utils import merge_no_window_flags, windows_no_window_kwargs
 
 
 NEURAL_STEM_CONTRACT_VERSION = "neural_stem_v1"
@@ -100,6 +100,31 @@ def _terminate_pid(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def _terminate_pid_tree(pid: int) -> bool:
+    """Terminate an external PID and its child process tree safely (never terminates self)."""
+    if isinstance(pid, bool) or int(pid) <= 0:
+        return False
+    pid_int = int(pid)
+    if pid_int == os.getpid():
+        return False
+    if os.name == "nt":
+        try:
+            res = subprocess.run(
+                ["taskkill", "/PID", str(pid_int), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+                **windows_no_window_kwargs(),
+            )
+            if res.returncode == 0 or not is_pid_alive(pid_int):
+                return True
+        except Exception:
+            pass
+    return _terminate_pid(pid_int)
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -422,7 +447,12 @@ class LocalStemServerManager:
             parsed = json.loads(raw.decode("utf-8")) if raw else {}
             return True, (parsed if isinstance(parsed, dict) else {}), ""
         except urllib.error.HTTPError as exc:
-            return False, None, f"Control request {path} failed with HTTP {exc.code}."
+            code = exc.code
+            try:
+                exc.close()
+            except Exception:
+                pass
+            return False, None, f"Control request {path} failed with HTTP {code}."
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             return False, None, f"Control request {path} failed: {exc}"
 
@@ -432,6 +462,21 @@ class LocalStemServerManager:
 
     def _lockfile_for_port(self, port: int) -> Path:
         return self._runtime_dir / f"stem_server_{int(port)}.lock"
+
+    def _read_raw_lockfile(self, port: int) -> Optional[Dict[str, Any]]:
+        """Read lockfile JSON for ``port`` without pruning (returns None if missing/invalid)."""
+        lock_path = self._lockfile_for_port(port)
+        if not lock_path.is_file():
+            return None
+        try:
+            data = json.loads(lock_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        if int(data.get("port") or 0) not in (0, int(port)):
+            return None
+        return data
 
     def _read_active_lockfile(
         self,
@@ -655,10 +700,11 @@ class LocalStemServerManager:
             managed = self._is_managed_alive_locked()
             managed_pid = int(getattr(self._proc, "pid", 0)) if managed else 0
             if not managed and self._proc is not None:
-                # Child exited; clean up stale handle & lockfile
+                # Child/launcher stub exited; clear handle and prune lockfile only if child PID is dead
                 self._proc = None
                 self._proc_port = None
-                self._release_lockfile()
+                if self._lockfile_path is not None and self._prune_stale_lockfile(self._lockfile_path):
+                    self._lockfile_path = None
             last_stage = dict(self._last_stage)
             last_err = self._last_error
 
@@ -786,27 +832,21 @@ class LocalStemServerManager:
     ) -> bool:
         """Gracefully shut down a stale Apollo-managed loopback server and wait for port release."""
         ctrl_token = self._control_token or str((lock_data or {}).get("control_token") or "").strip()
-        self._post_control(host, port, "/v1/internal/shutdown", {}, timeout=2.0, control_token=ctrl_token)
+        shutdown_ok, _, _ = self._post_control(
+            host, port, "/v1/internal/shutdown", {}, timeout=2.0, control_token=ctrl_token
+        )
 
-        port_released = self._wait_for_port_release(host, port, timeout_seconds=3.0)
+        port_released = self._wait_for_port_release(
+            host, port, timeout_seconds=3.0 if shutdown_ok else 0.3
+        )
 
         if not port_released:
-            if self._proc is not None and self._proc_port == port:
-                try:
-                    self._proc.terminate()
-                    self._proc.wait(timeout=2.0)
-                except Exception:
-                    try:
-                        self._proc.kill()
-                        self._proc.wait(timeout=2.0)
-                    except Exception:
-                        pass
-
             candidate_pids: list[int] = []
             for raw_pid in (
                 health.get("pid"),
                 (lock_data or {}).get("pid"),
                 (lock_data or {}).get("launcher_pid"),
+                getattr(self._proc, "pid", 0) if (self._proc is not None and self._proc_port == port) else 0,
             ):
                 try:
                     pid_val = int(raw_pid or 0)
@@ -816,7 +856,19 @@ class LocalStemServerManager:
                     candidate_pids.append(pid_val)
 
             for pid_val in candidate_pids:
-                _terminate_pid(pid_val)
+                _terminate_pid_tree(pid_val)
+
+            if self._proc is not None and self._proc_port == port:
+                try:
+                    if self._proc.poll() is None:
+                        self._proc.terminate()
+                    self._proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        self._proc.kill()
+                        self._proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
 
             port_released = self._wait_for_port_release(host, port, timeout_seconds=5.0)
 
@@ -1141,13 +1193,29 @@ class LocalStemServerManager:
             status["error"] = "VRAM offload control is only supported on loopback endpoints."
             return status
 
-        ok, resp, err = self._post_control(host, port, "/v1/internal/offload", {}, timeout=5.0)
+        lock_data = self._read_active_lockfile(port)
+        ctrl_token = self._control_token or str((lock_data or {}).get("control_token") or "").strip()
+        ok, resp, err = self._post_control(
+            host,
+            port,
+            "/v1/internal/offload",
+            {},
+            timeout=5.0,
+            control_token=ctrl_token,
+        )
         status = self.get_status(config=cfg)
         if not ok:
             status["ok"] = False
             status["error"] = err
         elif isinstance(resp, dict):
             status["offloaded"] = bool(resp.get("offloaded", True))
+            if resp.get("busy"):
+                status["busy"] = True
+            if resp.get("ok") is False:
+                status["ok"] = False
+                msg = str(resp.get("detail") or resp.get("error") or "GPU server is currently busy.")
+                status["error"] = msg
+                status["detail"] = msg
         return status
 
     def set_idle_policy(
@@ -1181,7 +1249,16 @@ class LocalStemServerManager:
                 payload["idle_offload_seconds"] = int(idle_offload_seconds)
             if extend_seconds is not None:
                 payload["extend_seconds"] = int(extend_seconds)
-            ok, _, err = self._post_control(host, port, "/v1/internal/idle_policy", payload, timeout=3.0)
+            lock_data = self._read_active_lockfile(port, health)
+            ctrl_token = self._control_token or str((lock_data or {}).get("control_token") or "").strip()
+            ok, _, err = self._post_control(
+                host,
+                port,
+                "/v1/internal/idle_policy",
+                payload,
+                timeout=3.0,
+                control_token=ctrl_token,
+            )
             status = self.get_status(config=cfg)
             if not ok:
                 status["ok"] = False
@@ -1204,38 +1281,152 @@ class LocalStemServerManager:
         is_loopback, host, port, _ = parse_loopback_endpoint(cfg["endpoint_url"])
 
         with self._lock:
-            managed = self._is_managed_alive_locked()
-            if managed and self._proc is not None:
-                target_host = self._proc_host
-                target_port = self._proc_port or port
-                self._post_control(target_host, target_port, "/v1/internal/shutdown", {}, timeout=2.0)
-                try:
-                    self._proc.wait(timeout=3.0)
-                except Exception:
+            managed_proc = self._is_managed_alive_locked()
+            target_host = self._proc_host if (managed_proc and self._proc_host) else host
+            target_port = self._proc_port if (managed_proc and self._proc_port) else port
+            target_is_loopback = True if managed_proc else is_loopback
+
+            # Probe health and active lockfile BEFORE tearing down self._proc so we capture
+            # real child worker PID, Windows venv launcher_pid, and control_token.
+            port_open = (
+                self._is_tcp_port_open(target_host, target_port)
+                if target_is_loopback
+                else False
+            )
+            health = (
+                self._probe_health(
+                    target_host,
+                    target_port,
+                    api_key=cfg["api_key"],
+                    timeout=1.0,
+                )
+                if port_open
+                else None
+            )
+            active_lock = (
+                self._read_active_lockfile(target_port, health)
+                if target_is_loopback
+                else None
+            )
+            raw_lock = (
+                active_lock
+                if active_lock is not None
+                else (self._read_raw_lockfile(target_port) if (managed_proc and target_is_loopback) else None)
+            )
+            is_apollo_managed = managed_proc or (active_lock is not None)
+
+            if is_apollo_managed:
+                lock_info = active_lock or raw_lock or {}
+                candidate_pids: list[int] = []
+                for raw_pid in (
+                    (health or {}).get("pid"),
+                    lock_info.get("pid"),
+                    lock_info.get("launcher_pid"),
+                    getattr(self._proc, "pid", 0) if self._proc is not None else 0,
+                ):
                     try:
-                        self._proc.terminate()
-                        self._proc.wait(timeout=2.0)
-                    except Exception:
+                        pid_val = int(raw_pid or 0)
+                    except (TypeError, ValueError):
+                        pid_val = 0
+                    if pid_val > 0 and pid_val != os.getpid() and pid_val not in candidate_pids:
+                        candidate_pids.append(pid_val)
+
+                ctrl_token = self._control_token or str(lock_info.get("control_token") or "").strip()
+                shutdown_sent = False
+                shutdown_ok = False
+                if target_is_loopback and (port_open or health is not None):
+                    shutdown_sent = True
+                    shutdown_ok, _, _ = self._post_control(
+                        target_host,
+                        target_port,
+                        "/v1/internal/shutdown",
+                        {},
+                        timeout=1.5,
+                        control_token=ctrl_token,
+                    )
+
+                # Wait briefly for graceful exit + port release (2.5s if shutdown accepted)
+                wait_budget = 2.5 if shutdown_ok else (0.3 if shutdown_sent else 0.0)
+                if wait_budget > 0.0:
+                    graceful_deadline = time.monotonic() + wait_budget
+                    while time.monotonic() < graceful_deadline:
+                        proc_done = (self._proc is None) or (self._proc.poll() is not None)
+                        port_free = (not target_is_loopback) or (
+                            not self._is_tcp_port_open(target_host, target_port)
+                        )
+                        pids_dead = not any(is_pid_alive(p) for p in candidate_pids)
+                        if proc_done and port_free and pids_dead:
+                            break
+                        time.sleep(0.1)
+
+                still_port_open = (
+                    target_is_loopback and self._is_tcp_port_open(target_host, target_port)
+                )
+                still_alive_pids = [p for p in candidate_pids if is_pid_alive(p)]
+                still_proc_alive = self._proc is not None and self._proc.poll() is None
+
+                if still_port_open or still_alive_pids or still_proc_alive:
+                    for pid_val in candidate_pids:
+                        if still_port_open or is_pid_alive(pid_val):
+                            _terminate_pid_tree(pid_val)
+                    if self._proc is not None and self._proc.poll() is None:
                         try:
-                            self._proc.kill()
-                            self._proc.wait(timeout=2.0)
+                            self._proc.terminate()
+                            self._proc.wait(timeout=1.5)
+                        except Exception:
+                            try:
+                                self._proc.kill()
+                                self._proc.wait(timeout=1.5)
+                            except Exception:
+                                pass
+                    elif self._proc is not None:
+                        try:
+                            self._proc.wait(timeout=0.5)
                         except Exception:
                             pass
+
+                port_released = (
+                    self._wait_for_port_release(target_host, target_port, timeout_seconds=5.0)
+                    if target_is_loopback
+                    else True
+                )
+
                 self._proc = None
                 self._proc_port = None
                 self._control_token = ""
                 self._spawned_script_sha256 = ""
-                self._release_lockfile()
+
+                lock_path = self._lockfile_for_port(target_port)
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if self._lockfile_path == lock_path:
+                    self._lockfile_path = None
+                elif self._lockfile_path is not None:
+                    self._release_lockfile()
+
+                if port_released:
+                    self._last_error = ""
+                    status = self.get_status(config=cfg)
+                    status["stopped"] = True
+                    return status
+
+                msg = f"Port {target_port} remained busy after stop attempt."
+                self._last_error = msg
                 status = self.get_status(config=cfg)
-                status["stopped"] = True
+                status["ok"] = False
+                status["stopped"] = False
+                status["error"] = msg
+                status["detail"] = msg
                 return status
 
-        # Not managed by this Apollo instance
-        health = (
-            self._probe_health(host, port, api_key=cfg["api_key"], timeout=DEFAULT_HEALTH_PROBE_TIMEOUT)
-            if is_loopback
-            else None
-        )
+            # Not managed by Apollo (and no live Apollo lockfile on this port)
+            if self._proc is not None and self._proc.poll() is not None:
+                self._proc = None
+                self._proc_port = None
+                self._release_lockfile()
+
         if health is None:
             status = self.get_status(config=cfg)
             status["stopped"] = True
@@ -1252,17 +1443,33 @@ class LocalStemServerManager:
             return status
 
         ok, _, err = self._post_control(host, port, "/v1/internal/shutdown", {}, timeout=3.0)
+        port_released = (
+            self._wait_for_port_release(host, port, timeout_seconds=5.0)
+            if (ok and is_loopback)
+            else (not self._is_tcp_port_open(host, port) if is_loopback else ok)
+        )
         status = self.get_status(config=cfg)
-        status["ok"] = ok
-        status["stopped"] = ok
+        status["stopped"] = bool(port_released)
         if not ok:
+            status["ok"] = False
             status["error"] = err
+        elif not port_released:
+            msg = f"Port {port} remained busy after stop attempt."
+            status["ok"] = False
+            status["error"] = msg
+            status["detail"] = msg
         return status
 
     def shutdown_if_managed(self) -> None:
         """Cleanly terminate ONLY the Apollo-managed local GPU stem server (never external servers)."""
         with self._lock:
-            if not self._is_managed_alive_locked():
+            has_live_proc = self._is_managed_alive_locked()
+            has_live_owned_lock = False
+            if not has_live_proc and self._lockfile_path is not None and self._proc_port is not None:
+                raw_lock = self._read_raw_lockfile(self._proc_port)
+                if raw_lock is not None and int(raw_lock.get("managed_by_pid") or 0) == os.getpid():
+                    has_live_owned_lock = self._read_active_lockfile(self._proc_port) is not None
+            if not has_live_proc and not has_live_owned_lock:
                 self._proc = None
                 self._proc_port = None
                 self._release_lockfile()
@@ -1272,6 +1479,10 @@ class LocalStemServerManager:
         except Exception:
             with self._lock:
                 if self._proc is not None:
+                    try:
+                        _terminate_pid_tree(int(getattr(self._proc, "pid", 0)))
+                    except Exception:
+                        pass
                     try:
                         self._proc.terminate()
                     except Exception:

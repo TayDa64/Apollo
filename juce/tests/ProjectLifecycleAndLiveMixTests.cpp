@@ -8028,6 +8028,55 @@ void testG22_3_A2_ExplicitAcousticGmDrumKitPreservationGate()
 
     std::cout << "[PASS] G22.3-A2 Explicit Acoustic/GM Drum Kit Preservation Gate passed!" << std::endl;
 }
+
+//==============================================================================
+// [TEST 42] Slice 22.4 Gate (G22.4-A1): GM/Acoustic Drum Kit Preservation Over Auto-Expansions
+//==============================================================================
+void testG22_4_A1_GmAcousticDrumKitPreservationOverAutoExpansionGate()
+{
+    std::cout << "Running testG22_4_A1_GmAcousticDrumKitPreservationOverAutoExpansionGate..." << std::endl;
+
+    // 1. Explicit GM/acoustic drum kits must preserve FluidR3_GM.sf2 over unpinned
+    //    .xpm / .sfz / .sf2 expansions across ALL genres.
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums: studio_gm_acoustic_drum_kit", "lofi", "xpm", "Drums", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Studio Gm Acoustic Drum Kit (Drums)", "lofi_hip_hop", "xpm", "Drums", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Acoustic Drum Kit", "boom_bap", "xpm", "Drums", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Jazz Kit (Drums)", "rnb", "xpm", "Drums", "drum_kit") == true);
+
+    // Same preservation holds across unpinned sfz and sf2 expansion candidates too
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums: studio_gm_acoustic_drum_kit", "lofi", "sfz", "Drums", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Studio Gm Acoustic Drum Kit (Drums)", "boom_bap", "sf2", "Drums", "drum_kit") == true);
+
+    // 2. Generic "Drums" in acoustic genres (jazz, rock, blues, latin) must preserve GM SF2
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "jazz", "xpm", "Drums", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "rock", "xpm", "Drums", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "blues", "xpm", "Drums", "drum_kit") == true);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "latin", "xpm", "Drums", "drum_kit") == true);
+
+    // 3. Generic "Drums" in trap (G21.1-A1) and explicit electronic/MPC expansion kits must return false
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Drums", "trap", "xpm", "Drums", "drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Trap 808 Drums", "trap", "xpm", "Drums", "drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "Trap 808 Drums", "jazz", "xpm", "Drums", "drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "MPC Expansion Pad Kit", "lofi", "xpm", "Drums", "drum_kit") == false);
+    EXPECT(mmg::AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(
+        0, 9, "MPC Expansion Pad Kit", "jazz", "xpm", "Drums", "drum_kit") == false);
+
+    std::cout << "[PASS] G22.4-A1 GM/Acoustic Drum Kit Preservation Over Auto-Expansion Gate passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -8120,9 +8169,12 @@ int main()
     // [TEST 41] Slice 22.3 Gate (G22.3-A2)
     testG22_3_A2_ExplicitAcousticGmDrumKitPreservationGate();
 
+    // [TEST 42] Slice 22.4 Gate (G22.4-A1)
+    testG22_4_A1_GmAcousticDrumKitPreservationOverAutoExpansionGate();
+
     if (gFailures == 0)
     {
-        std::cout << "[PASS] All 41 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 + Slice 21.3 + Slice 22 + Slice 22.2 + Slice 22.3 Gates) passed!" << std::endl;
+        std::cout << "[PASS] All 42 ProjectLifecycleAndLiveMixTests (Slice 10C + 10D-1 + 10D-2 + Slice 11 + Slice 11.1 + Slice 12 + Slice 13 + Slice 14 + Slice 15 + Slice 16A + Slice 16B + Slice 16C + Slice 16.1 + Slice 16.2 + Slice 17A + Slice 17C + Slice 21C + Slice 21.1 + Slice 21.2 + Slice 21.3 + Slice 22 + Slice 22.2 + Slice 22.3 + Slice 22.4 Gates) passed!" << std::endl;
         return 0;
     }
 

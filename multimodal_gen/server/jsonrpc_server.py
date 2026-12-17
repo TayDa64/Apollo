@@ -23,6 +23,7 @@ Or standalone:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import logging
@@ -49,10 +50,25 @@ from .worker import (
     GenerationRequest,
     GenerationResult,
     TaskStatus,
+    _reclaim_job_memory,
     build_genre_pack_catalog,
+    strip_large_base64_blobs,
 )
 
 logger = logging.getLogger(__name__)
+
+# Bounded in-memory cache defaults (Slice 22.4D)
+DEFAULT_MAX_RETAINED_RESULTS = 64
+DEFAULT_MAX_RETAINED_PROGRESS = 128
+_TERMINAL_PROGRESS_STEPS = frozenset({"complete", "completed", "failed", "cancelled", "error"})
+_HEAVY_AGENT_BRIDGE_METHODS = frozenset(
+    {
+        "tools/regenerate_section",
+        "tools/orchestrate_vocal_overdub",
+        "vocal/orchestrate_overdub",
+        "rsi/export_distill_bundle",
+    }
+)
 
 # ---------------------------------------------------------------------------
 # JSON-RPC 2.0 error codes (spec-defined)
@@ -125,6 +141,11 @@ class _JSONRPCRequestHandler(BaseHTTPRequestHandler):
                 f"Parse error: {exc}",
             ))
             return
+        finally:
+            # Release raw HTTP body bytes immediately before RPC execution so
+            # large payloads (e.g. stems/generate conditioning WAV base64) are
+            # not duplicated in memory for the full request duration.
+            raw = b""
 
         # Batch requests (array) are not supported — keep it simple.
         if not isinstance(body, dict):
@@ -146,10 +167,14 @@ class _JSONRPCRequestHandler(BaseHTTPRequestHandler):
         method = body["method"]
         params = body.get("params", {})
         req_id = body.get("id")  # None → notification (no response expected)
+        body = None  # Drop outer envelope dict before dispatch
 
         # Dispatch
         rpc_server: MusicGenJSONRPCServer = self.server.rpc_server  # type: ignore[attr-defined]
-        response = rpc_server.dispatch(method, params, req_id)
+        try:
+            response = rpc_server.dispatch(method, params, req_id)
+        finally:
+            params = None
 
         # JSON-RPC notifications (id is absent) get no response
         if req_id is None:
@@ -244,6 +269,8 @@ class MusicGenJSONRPCServer:
         neural_stem_provider: Optional[Any] = None,
         stem_config_path: Optional[Any] = None,
         stem_server_manager: Optional[Any] = None,
+        max_retained_results: int = DEFAULT_MAX_RETAINED_RESULTS,
+        max_retained_progress: int = DEFAULT_MAX_RETAINED_PROGRESS,
     ) -> None:
         self.config = config or ServerConfig()
         self.host = host
@@ -270,11 +297,13 @@ class MusicGenJSONRPCServer:
         self._session_graph: Any = None
         self._session_lock = threading.Lock()
 
-        # Task result cache (task_id → GenerationResult dict)
-        self._results: Dict[str, Dict[str, Any]] = {}
+        # Bounded task result cache (task_id → GenerationResult dict)
+        self._max_retained_results = max(1, int(max_retained_results))
+        self._results: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self._results_lock = threading.Lock()
-        # Progress cache (task_id → progress dict)
-        self._progress: Dict[str, Dict[str, Any]] = {}
+        # Bounded progress cache (task_id → progress dict)
+        self._max_retained_progress = max(1, int(max_retained_progress))
+        self._progress: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self._progress_lock = threading.Lock()
 
         # Uptime tracking
@@ -477,7 +506,66 @@ class MusicGenJSONRPCServer:
             self._server_thread.join(timeout=5.0)
             self._server_thread = None
 
+        _reclaim_job_memory(reason="jsonrpc_stop")
         logger.info("JSON-RPC server stopped.")
+
+    def _store_result(self, task_id: str, result_dict: Dict[str, Any]) -> Dict[str, Any]:
+        """Store a sanitized completed task result in the bounded LRU cache."""
+        clean_result = strip_large_base64_blobs(result_dict)
+        if not isinstance(clean_result, dict):
+            clean_result = dict(result_dict)
+        with self._results_lock:
+            self._results[task_id] = clean_result
+            self._results.move_to_end(task_id)
+            while len(self._results) > self._max_retained_results:
+                self._results.popitem(last=False)
+        return clean_result
+
+    def _store_progress_locked(self, task_id: str, progress_dict: Dict[str, Any]) -> None:
+        """Store a sanitized progress snapshot and evict oldest non-active entries above cap.
+
+        Caller must hold ``self._progress_lock``. Never evicts the currently
+        executing worker task or ``PENDING``/``RUNNING`` tasks so dual-protocol
+        gateway callback routing remains intact.
+        """
+        clean_progress = strip_large_base64_blobs(progress_dict)
+        if not isinstance(clean_progress, dict):
+            clean_progress = dict(progress_dict)
+        self._progress[task_id] = clean_progress
+        self._progress.move_to_end(task_id)
+
+        if len(self._progress) <= self._max_retained_progress:
+            return
+
+        current_tid = getattr(self._worker, "_current_task_id", None)
+        # Pass 1: evict oldest clearly terminal entries first
+        for cand_tid in list(self._progress.keys()):
+            if len(self._progress) <= self._max_retained_progress:
+                return
+            if cand_tid == task_id or cand_tid == current_tid:
+                continue
+            entry = self._progress.get(cand_tid)
+            step_val = str(entry.get("step", "") if isinstance(entry, dict) else "").strip().lower()
+            if step_val in _TERMINAL_PROGRESS_STEPS:
+                self._progress.pop(cand_tid, None)
+
+        # Pass 2: if still over cap, evict oldest entries that are not active in worker
+        for cand_tid in list(self._progress.keys()):
+            if len(self._progress) <= self._max_retained_progress:
+                return
+            if cand_tid == task_id or cand_tid == current_tid:
+                continue
+            try:
+                st = self._worker.get_status(cand_tid)
+            except Exception:
+                st = None
+            if st not in (TaskStatus.PENDING, TaskStatus.RUNNING):
+                self._progress.pop(cand_tid, None)
+
+    def _store_progress(self, task_id: str, progress_dict: Dict[str, Any]) -> None:
+        """Thread-safe bounded write into ``self._progress``."""
+        with self._progress_lock:
+            self._store_progress_locked(task_id, progress_dict)
 
     # ------------------------------------------------------------------
     # Dispatch
@@ -547,13 +635,15 @@ class MusicGenJSONRPCServer:
         """
         request = self._build_generation_request(params)
         task_id = self._worker.submit(request)
-        with self._progress_lock:
-            self._progress[task_id] = {
+        self._store_progress(
+            task_id,
+            {
                 "request_id": request.request_id,
                 "step": "queued",
                 "percent": 0.0,
                 "message": "Queued",
-            }
+            },
+        )
         return {"task_id": task_id, "request_id": request.request_id}
 
     def _handle_generate_sync(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -563,13 +653,15 @@ class MusicGenJSONRPCServer:
         """
         request = self._build_generation_request(params)
         task_id = self._worker.submit(request)
-        with self._progress_lock:
-            self._progress[task_id] = {
+        self._store_progress(
+            task_id,
+            {
                 "request_id": request.request_id,
                 "step": "queued",
                 "percent": 0.0,
                 "message": "Queued",
-            }
+            },
+        )
 
         # Poll until the task finishes (with a generous timeout)
         timeout = self.config.generation_timeout
@@ -600,9 +692,7 @@ class MusicGenJSONRPCServer:
 
         worker_result = self._worker.get_result(task_id)
         if worker_result is not None:
-            result_from_worker = worker_result.to_dict()
-            with self._results_lock:
-                self._results[task_id] = result_from_worker
+            result_from_worker = self._store_result(task_id, worker_result.to_dict())
             return result_from_worker
 
         status = self._worker.get_status(task_id)
@@ -655,9 +745,7 @@ class MusicGenJSONRPCServer:
             if result_dict is None:
                 worker_result = self._worker.get_result(task_id)
                 if worker_result is not None:
-                    result_dict = worker_result.to_dict()
-                    with self._results_lock:
-                        self._results[task_id] = result_dict
+                    result_dict = self._store_result(task_id, worker_result.to_dict())
             if result_dict is not None:
                 resp["result"] = result_dict
 
@@ -811,6 +899,10 @@ class MusicGenJSONRPCServer:
                 "recoverable": True,
             }
 
+        analyzer: Any = None
+        analysis: Any = None
+        fa_result: Any = None
+        unified: Any = None
         try:
             if source_path:
                 path = Path(source_path)
@@ -915,6 +1007,12 @@ class MusicGenJSONRPCServer:
             return _format_rpc_result(unified, source_url)
         except ImportError as exc:
             return _dep_error_payload(exc, is_url=bool(source_url and not source_path))
+        finally:
+            analyzer = None
+            analysis = None
+            fa_result = None
+            unified = None
+            _reclaim_job_memory(reason="analyze_reference")
 
     def _handle_run_critics_midi(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Extract critic features from a MIDI file and run all critics.
@@ -1029,113 +1127,116 @@ class MusicGenJSONRPCServer:
         # Stable base seed for this request, then offset for each attempt.
         base_seed = int(params.get("seed", int(time.time() * 1000) % (2**31)))
 
-        for i in range(attempts):
-            seed = (base_seed + (i * 9973)) % (2**31)
-            attempt_num = i + 1
-            status_updates.append({
-                "step": f"attempt_{attempt_num}_start",
-                "percent": 0.1 + (0.7 * (i / max(1, attempts))),
-                "message": f"Attempt {attempt_num}/{attempts} started",
-                "timestamp": time.time(),
-            })
-
-            score_plan = params.get("score_plan")
-            if isinstance(score_plan, str):
-                try:
-                    score_plan = json.loads(score_plan)
-                except Exception:
-                    score_plan = None
-            if not isinstance(score_plan, dict):
-                score_plan = auto_score_plan_v1(
-                    str(prompt),
-                    seed=seed,
-                    duration_bars=duration_bars,
-                    genre_hint=str(genre_hint) if genre_hint else None,
-                )
-            else:
-                # Ensure seed is present so downstream is reproducible.
-                score_plan = dict(score_plan)
-                score_plan.setdefault("seed", seed)
-
-            # Generate
-            status_updates.append({
-                "step": f"attempt_{attempt_num}_generate",
-                "percent": 0.2 + (0.6 * (i / max(1, attempts))),
-                "message": f"Running generation for attempt {attempt_num}",
-                "timestamp": time.time(),
-            })
-            gen = self._handle_generate_sync(
-                {
-                    "prompt": str(prompt),
-                    "score_plan": score_plan,
-                    "duration_bars": duration_bars,
-                    "options": {**base_options, "seed": seed},
-                }
-            )
-
-            critics = None
-            audio_analysis = None
-            score = 0.0
-
-            if gen and gen.get("success") and gen.get("midi_path"):
+        try:
+            for i in range(attempts):
+                seed = (base_seed + (i * 9973)) % (2**31)
+                attempt_num = i + 1
                 status_updates.append({
-                    "step": f"attempt_{attempt_num}_critics",
-                    "percent": 0.55 + (0.3 * (i / max(1, attempts))),
-                    "message": f"Running critics for attempt {attempt_num}",
+                    "step": f"attempt_{attempt_num}_start",
+                    "percent": 0.1 + (0.7 * (i / max(1, attempts))),
+                    "message": f"Attempt {attempt_num}/{attempts} started",
                     "timestamp": time.time(),
                 })
-                try:
-                    critics = self._handle_run_critics_midi({"midi_path": gen["midi_path"]})
-                except Exception:
-                    critics = None
 
-                if gen.get("audio_path"):
+                score_plan = params.get("score_plan")
+                if isinstance(score_plan, str):
+                    try:
+                        score_plan = json.loads(score_plan)
+                    except Exception:
+                        score_plan = None
+                if not isinstance(score_plan, dict):
+                    score_plan = auto_score_plan_v1(
+                        str(prompt),
+                        seed=seed,
+                        duration_bars=duration_bars,
+                        genre_hint=str(genre_hint) if genre_hint else None,
+                    )
+                else:
+                    # Ensure seed is present so downstream is reproducible.
+                    score_plan = dict(score_plan)
+                    score_plan.setdefault("seed", seed)
+
+                # Generate
+                status_updates.append({
+                    "step": f"attempt_{attempt_num}_generate",
+                    "percent": 0.2 + (0.6 * (i / max(1, attempts))),
+                    "message": f"Running generation for attempt {attempt_num}",
+                    "timestamp": time.time(),
+                })
+                gen = self._handle_generate_sync(
+                    {
+                        "prompt": str(prompt),
+                        "score_plan": score_plan,
+                        "duration_bars": duration_bars,
+                        "options": {**base_options, "seed": seed},
+                    }
+                )
+
+                critics = None
+                audio_analysis = None
+                score = 0.0
+
+                if gen and gen.get("success") and gen.get("midi_path"):
                     status_updates.append({
-                        "step": f"attempt_{attempt_num}_output_analysis",
-                        "percent": 0.7 + (0.2 * (i / max(1, attempts))),
-                        "message": f"Analyzing rendered output for attempt {attempt_num}",
+                        "step": f"attempt_{attempt_num}_critics",
+                        "percent": 0.55 + (0.3 * (i / max(1, attempts))),
+                        "message": f"Running critics for attempt {attempt_num}",
                         "timestamp": time.time(),
                     })
                     try:
-                        analysis_genre = str(score_plan.get("genre") or genre_hint or "ambient")
-                        audio_analysis = self._handle_analyze_output(
-                            {"audio_path": gen["audio_path"], "genre": analysis_genre}
-                        )
+                        critics = self._handle_run_critics_midi({"midi_path": gen["midi_path"]})
                     except Exception:
-                        audio_analysis = None
+                        critics = None
 
-                # Score: critics gate + genre match score when available
-                if critics and critics.get("overall_passed"):
-                    score += 100.0
-                if audio_analysis and isinstance(audio_analysis, dict):
-                    try:
-                        score += float(audio_analysis.get("genre_match_score", 0.0)) * 10.0
-                    except Exception:
-                        pass
+                    if gen.get("audio_path"):
+                        status_updates.append({
+                            "step": f"attempt_{attempt_num}_output_analysis",
+                            "percent": 0.7 + (0.2 * (i / max(1, attempts))),
+                            "message": f"Analyzing rendered output for attempt {attempt_num}",
+                            "timestamp": time.time(),
+                        })
+                        try:
+                            analysis_genre = str(score_plan.get("genre") or genre_hint or "ambient")
+                            audio_analysis = self._handle_analyze_output(
+                                {"audio_path": gen["audio_path"], "genre": analysis_genre}
+                            )
+                        except Exception:
+                            audio_analysis = None
 
-            run = {
-                "attempt": i + 1,
-                "seed": seed,
-                "score": score,
-                "score_plan": score_plan,
-                "result": gen,
-                "critics": critics,
-                "audio_analysis": audio_analysis,
-            }
-            runs.append(run)
+                    # Score: critics gate + genre match score when available
+                    if critics and critics.get("overall_passed"):
+                        score += 100.0
+                    if audio_analysis and isinstance(audio_analysis, dict):
+                        try:
+                            score += float(audio_analysis.get("genre_match_score", 0.0)) * 10.0
+                        except Exception:
+                            pass
 
-            if score > best_score:
-                best_score = score
-                best = run
+                run = {
+                    "attempt": i + 1,
+                    "seed": seed,
+                    "score": score,
+                    "score_plan": score_plan,
+                    "result": gen,
+                    "critics": critics,
+                    "audio_analysis": audio_analysis,
+                }
+                runs.append(run)
 
-        status_updates.append({
-            "step": "producer_complete",
-            "percent": 1.0,
-            "message": "Producer orchestration completed",
-            "timestamp": time.time(),
-        })
+                if score > best_score:
+                    best_score = score
+                    best = run
 
-        return {"best": best, "attempts": runs, "status_updates": status_updates}
+            status_updates.append({
+                "step": "producer_complete",
+                "percent": 1.0,
+                "message": "Producer orchestration completed",
+                "timestamp": time.time(),
+            })
+
+            return {"best": best, "attempts": runs, "status_updates": status_updates}
+        finally:
+            _reclaim_job_memory(reason="produce_sync")
 
     def _handle_genre_dna_lookup(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Look up the 10-dimensional DNA vector for a genre.
@@ -1382,13 +1483,19 @@ class MusicGenJSONRPCServer:
             descriptions = _BUILTIN_DESCRIPTIONS
 
         svc, _ = self._get_embedding_singletons()
-        new_index = build_embedding_index(descriptions, svc)
+        old_index: Any = None
+        try:
+            new_index = build_embedding_index(descriptions, svc)
 
-        # Replace the cached index
-        with self._embedding_lock:
-            self._embedding_index = new_index
+            # Replace the cached index
+            with self._embedding_lock:
+                old_index = self._embedding_index
+                self._embedding_index = new_index
 
-        return {"count": new_index.size, "builtin": use_builtin}
+            return {"count": new_index.size, "builtin": use_builtin}
+        finally:
+            old_index = None
+            _reclaim_job_memory(reason="build_index")
 
     def _get_embedding_singletons(
         self,
@@ -1485,9 +1592,16 @@ class MusicGenJSONRPCServer:
             raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
         genre = str(params.get("genre", "pop"))
-        analyzer = OutputAnalyzer()
-        report = analyzer.analyze(audio_path, target_genre=genre)
-        return report.to_dict()
+        analyzer: Any = None
+        report: Any = None
+        try:
+            analyzer = OutputAnalyzer()
+            report = analyzer.analyze(audio_path, target_genre=genre)
+            return report.to_dict()
+        finally:
+            analyzer = None
+            report = None
+            _reclaim_job_memory(reason="analyze_output")
 
     def _handle_shutdown(self, _params: Dict[str, Any]) -> Dict[str, Any]:
         """Initiate graceful shutdown (returns before fully stopped)."""
@@ -1526,12 +1640,16 @@ class MusicGenJSONRPCServer:
 
         def _forward(params: Dict[str, Any]) -> Dict[str, Any]:
             bridge = self._get_agent_bridge()
-            res = bridge.handle_jsonrpc(method_name, params)
-            if isinstance(res, dict):
-                out = dict(res)
-                out.setdefault("schema_version", SCHEMA_VERSION)
-                return out
-            return {"schema_version": SCHEMA_VERSION, "status": "ok", "result": res}
+            try:
+                res = bridge.handle_jsonrpc(method_name, params)
+                if isinstance(res, dict):
+                    out = dict(res)
+                    out.setdefault("schema_version", SCHEMA_VERSION)
+                    return out
+                return {"schema_version": SCHEMA_VERSION, "status": "ok", "result": res}
+            finally:
+                if method_name in _HEAVY_AGENT_BRIDGE_METHODS:
+                    _reclaim_job_memory(reason=f"agent_bridge:{method_name}")
 
         return _forward
 
@@ -2089,7 +2207,7 @@ class MusicGenJSONRPCServer:
             else None
         )
 
-        req_payload: Dict[str, Any] = {
+        req_payload: Any = {
             "request_id": str(params.get("request_id") or f"stem_{uuid.uuid4().hex[:10]}"),
             "role": str(params["role"]).strip().lower(),
             "prompt": str(params["prompt"]).strip(),
@@ -2120,23 +2238,30 @@ class MusicGenJSONRPCServer:
             else:
                 req_payload[field_name] = val
 
-        try:
-            stem_req = NeuralStemRequestV1.model_validate(req_payload)
-        except ValidationError as exc:
-            raise TypeError(f"Invalid NeuralStemRequestV1: {exc}") from exc
-
-        raw_out_dir = str(params.get("output_dir") or self.config.default_output_dir or "").strip()
-        if raw_out_dir:
-            out_dir = Path(raw_out_dir)
-        else:
-            out_dir = Path(__file__).resolve().parents[2] / "output" / "neural_stems"
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        # Keep temp conditioning slices strictly out of out_dir (RecentFilesPanel skips _runtime/)
-        bed_temp_dir = out_dir.parent / "_runtime" / "stem_beds"
         temp_cond_path: Optional[Path] = None
+        stem_req: Any = None
+        updated_payload: Any = None
+        provider: Any = None
+        resp: Any = None
 
         try:
+            try:
+                stem_req = NeuralStemRequestV1.model_validate(req_payload)
+            except ValidationError as exc:
+                raise TypeError(f"Invalid NeuralStemRequestV1: {exc}") from exc
+            # Drop raw dict copy (which may carry multi-MB conditioning_audio_base64)
+            req_payload = None
+
+            raw_out_dir = str(params.get("output_dir") or self.config.default_output_dir or "").strip()
+            if raw_out_dir:
+                out_dir = Path(raw_out_dir)
+            else:
+                out_dir = Path(__file__).resolve().parents[2] / "output" / "neural_stems"
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            # Keep temp conditioning slices strictly out of out_dir (RecentFilesPanel skips _runtime/)
+            bed_temp_dir = out_dir.parent / "_runtime" / "stem_beds"
+
             if (
                 stem_req.conditioning_audio_path
                 and not stem_req.conditioning_audio_base64
@@ -2158,6 +2283,7 @@ class MusicGenJSONRPCServer:
                         updated_payload = stem_req.model_dump(mode="python")
                         updated_payload["conditioning_audio_path"] = str(cond_path_to_use)
                         stem_req = NeuralStemRequestV1.model_validate(updated_payload)
+                        updated_payload = None
                 else:
                     sliced = extract_conditioning_bed_wav(
                         source_wav_path=stem_req.conditioning_audio_path,
@@ -2171,6 +2297,7 @@ class MusicGenJSONRPCServer:
                         updated_payload = stem_req.model_dump(mode="python")
                         updated_payload["conditioning_audio_path"] = str(sliced)
                         stem_req = NeuralStemRequestV1.model_validate(updated_payload)
+                        updated_payload = None
 
             provider = self._get_neural_stem_provider()
             provider_cfg = getattr(provider, "config", None)
@@ -2199,6 +2326,14 @@ class MusicGenJSONRPCServer:
                 )
             else:
                 resp = provider.generate_stem(stem_req, output_dir=out_dir)
+
+            resp_dict = (
+                resp.to_schema_dict()
+                if hasattr(resp, "to_schema_dict")
+                else dict(resp)
+            )
+            is_ok = (getattr(resp, "status", None) or resp_dict.get("status")) == "ok"
+            return {"ok": bool(is_ok), **resp_dict}
         finally:
             if temp_cond_path is not None:
                 try:
@@ -2206,14 +2341,12 @@ class MusicGenJSONRPCServer:
                         temp_cond_path.unlink()
                 except OSError:
                     pass
-
-        resp_dict = (
-            resp.to_schema_dict()
-            if hasattr(resp, "to_schema_dict")
-            else dict(resp)
-        )
-        is_ok = (getattr(resp, "status", None) or resp_dict.get("status")) == "ok"
-        return {"ok": bool(is_ok), **resp_dict}
+            req_payload = None
+            stem_req = None
+            updated_payload = None
+            provider = None
+            resp = None
+            _reclaim_job_memory(reason="stems_generate")
 
     # -- Local GPU Stem Server Lifecycle handlers (Slice 16A) -------------
 
@@ -2454,12 +2587,15 @@ class MusicGenJSONRPCServer:
             if task_id:
                 with self._progress_lock:
                     prev = self._progress.get(task_id, {})
-                    self._progress[task_id] = {
-                        "step": step,
-                        "percent": percent,
-                        "message": message,
-                        "request_id": prev.get("request_id", ""),
-                    }
+                    self._store_progress_locked(
+                        task_id,
+                        {
+                            "step": step,
+                            "percent": percent,
+                            "message": message,
+                            "request_id": prev.get("request_id", ""),
+                        },
+                    )
         except Exception:
             pass  # Keep progress best-effort
         if self.verbose:
@@ -2468,15 +2604,16 @@ class MusicGenJSONRPCServer:
     def _on_complete(self, result: GenerationResult) -> None:
         """Called by GenerationWorker when a task finishes."""
         result_dict = result.to_dict()
-        with self._results_lock:
-            self._results[result.task_id] = result_dict
-        with self._progress_lock:
-            self._progress[result.task_id] = {
+        self._store_result(result.task_id, result_dict)
+        self._store_progress(
+            result.task_id,
+            {
                 "request_id": result.request_id,
                 "step": "complete",
                 "percent": 1.0,
                 "message": "Generation complete",
-            }
+            },
+        )
 
         # Try to capture the session graph from the last generation
         self._try_capture_session_graph(result)

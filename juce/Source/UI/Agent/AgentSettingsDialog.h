@@ -105,6 +105,10 @@ public:
     void setStemIdleOffloadSecondsForTesting(int seconds);
     void triggerEnableAndStartLocalGpuForTesting();
 
+    // Slice 22.4B: Live local GPU server status polling headless test helpers
+    bool isNeuralStemStatusPollingForTest() const;
+    void triggerNeuralStemPollTickForTest();
+
     // Inspection helpers for unit testing and diagnostics
     int getTabCount() const { return tabs.getNumTabs(); }
     int getByokRowCount() const;

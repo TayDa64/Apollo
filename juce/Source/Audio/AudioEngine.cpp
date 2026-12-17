@@ -3026,13 +3026,62 @@ bool AudioEngine::shouldPreserveGmSoundFontOverAutoExpansion(int midiProgram,
         if (isOrchestralGenre)
             return true;
 
-        // 3. Non-orchestral drum kits (hip-hop, trap, electronic, boom_bap, g_funk, lofi, rnb, etc.)
-        //    keep auto-routing to expansion drum kits (e.g. XPM kits).
+        // 3. Non-orchestral drum kits: preserve FluidR3_GM.sf2 Bank 128 for explicit acoustic/GM
+        //    drum kits across all genres (e.g. "Drums: studio_gm_acoustic_drum_kit", "Jazz Kit")
+        //    and for generic drum tracks in acoustic/live drum genres (jazz, rock, acoustic, folk,
+        //    blues, country, traditional, latin, reggae), so Live Mix matches FluidSynth Master WAV
+        //    instead of remapping GM notes onto an unpinned 16-pad MPC expansion kit. Explicit
+        //    electronic/MPC/expansion kits and generic beat-genre drum tracks (e.g. "Drums" in trap,
+        //    hip_hop, boom_bap, lofi) continue auto-routing to expansion drum kits.
         const bool isDrumKitTrack = (midiChannel == 9)
             || (famLower == "drums")
             || (roleLower == "drum_kit");
         if (isDrumKitTrack)
+        {
+            const bool isExplicitElectronicOrMpcKit = nameLower.contains("808")
+                || nameLower.contains("909")
+                || nameLower.contains("trap")
+                || nameLower.contains("electronic")
+                || nameLower.contains("synth")
+                || nameLower.contains("edm")
+                || nameLower.contains("techno")
+                || nameLower.contains("house")
+                || nameLower.contains("mpc")
+                || nameLower.contains("xpm")
+                || nameLower.contains("expansion")
+                || nameLower.contains("pad kit")
+                || nameLower.contains("sample pad");
+
+            const bool isExplicitAcousticGmKit = !isExplicitElectronicOrMpcKit
+                && (nameLower.contains("gm_acoustic")
+                    || nameLower.contains("gm acoustic")
+                    || nameLower.contains("studio gm")
+                    || nameLower.contains("acoustic drum")
+                    || nameLower.contains("acoustic kit")
+                    || nameLower.contains("standard kit")
+                    || nameLower.contains("jazz kit")
+                    || nameLower.contains("brush kit")
+                    || nameLower.contains("gm drum")
+                    || nameLower.contains("general midi"));
+
+            if (isExplicitAcousticGmKit)
+                return true;
+
+            const bool isAcousticDrumGenre = genreLower.contains("jazz")
+                || genreLower.contains("rock")
+                || genreLower.contains("acoustic")
+                || genreLower.contains("folk")
+                || genreLower.contains("blues")
+                || genreLower.contains("country")
+                || genreLower.contains("traditional")
+                || genreLower.contains("latin")
+                || genreLower.contains("reggae");
+
+            if (!isExplicitElectronicOrMpcKit && isAcousticDrumGenre)
+                return true;
+
             return false;
+        }
 
         // 4. Genuine synth / 808 / electronic roles in non-orchestral genres are free to use expansions.
         if (midiProgram == 38 || midiProgram == 39

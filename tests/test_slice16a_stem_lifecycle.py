@@ -32,6 +32,7 @@ import importlib.util
 import io
 import json
 import math
+import os
 import socket
 import struct
 import subprocess
@@ -50,6 +51,7 @@ from multimodal_gen.server.jsonrpc_server import MusicGenJSONRPCServer
 from multimodal_gen.synthesizers.stem_server_manager import (
     DEFAULT_IDLE_OFFLOAD_SECONDS,
     LocalStemServerManager,
+    is_pid_alive,
     parse_loopback_endpoint,
 )
 
@@ -1198,6 +1200,454 @@ def test_g162_fastapi_routes_no_query_request_422(monkeypatch: pytest.MonkeyPatc
         r_shut = client.post("/v1/internal/shutdown", headers=ctrl_headers)
         assert r_shut.status_code == 200 and r_shut.json()["shutting_down"] is True
         assert shutdown_called.wait(timeout=2.0)
+
+
+# ---------------------------------------------------------------------------
+# G22.4-C1: Process-Tree Termination, Lockfile-Managed Stop & Truthful Status
+# ---------------------------------------------------------------------------
+
+
+def _write_rejecting_child_server_script(script_path: Path) -> None:
+    """Write a pure-stdlib mock server that reports its real PID on /health and rejects /v1/internal/shutdown."""
+    script_path.write_text(
+        '''
+import argparse
+import http.server
+import json
+import os
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, required=True)
+    args = p.parse_args()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            pass
+
+        def _send(self, code, obj):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send(200, {
+                    "schema_version": "neural_stem_v1",
+                    "status": "ok",
+                    "available": True,
+                    "model_id": "ace-step-v1",
+                    "license_id": "Apache-2.0",
+                    "device": "cuda:0 (Mock GPU)",
+                    "state": "loading_weights",
+                    "warm": False,
+                    "progress": 0.55,
+                    "pid": os.getpid(),
+                })
+                return
+            self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path == "/v1/internal/shutdown":
+                # Simulate rejected/stalled shutdown so stop_local must fall back to PID-tree kill
+                self._send(403, {"error": "busy_or_bad_token"})
+                return
+            self._send(404, {"error": "not found"})
+
+    srv = http.server.ThreadingHTTPServer((args.host, args.port), Handler)
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+
+if __name__ == "__main__":
+    main()
+'''.lstrip(),
+        encoding="utf-8",
+    )
+
+
+def _wait_for_mock_health(port: int, timeout: float = 8.0) -> Dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        h = LocalStemServerManager._probe_health("127.0.0.1", port, timeout=0.5)
+        if h is not None:
+            return h
+        time.sleep(0.1)
+    raise AssertionError(f"Mock server on port {port} did not become healthy within {timeout}s")
+
+
+def test_g224_c1_stop_local_process_tree_lockfile_and_truthful_port_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G22.4-C1: stop_local kills real child PID != launcher_pid, handles lockfile-only stop, and reports busy port."""
+    import multimodal_gen.synthesizers.stem_server_manager as mgr_mod
+
+    child_script = tmp_path / "rejecting_child_server.py"
+    _write_rejecting_child_server_script(child_script)
+
+    # 1. Windows venv launcher-stub topology: launcher_proc (stub) spawns real child server (different PID).
+    #    When /v1/internal/shutdown fails (403), stop_local MUST kill BOTH real child PID and launcher stub.
+    port1 = _free_ephemeral_port()
+    launcher_script = tmp_path / "venv_stub_launcher.py"
+    launcher_script.write_text(
+        f"""
+import subprocess, sys, time
+child = subprocess.Popen(
+    [sys.executable, "-u", {str(child_script)!r}, "--host", "127.0.0.1", "--port", "{port1}"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+while True:
+    time.sleep(0.2)
+""".lstrip(),
+        encoding="utf-8",
+    )
+    runtime_dir1 = tmp_path / "_runtime_c1_tree"
+    runtime_dir1.mkdir(parents=True, exist_ok=True)
+    cfg1 = tmp_path / "stem_provider_c1_tree.json"
+    cfg1.write_text(
+        json.dumps({"backend": "local_gpu_http", "endpoint_url": f"http://127.0.0.1:{port1}"}),
+        encoding="utf-8",
+    )
+    launcher_proc = subprocess.Popen(
+        [sys.executable, "-u", str(launcher_script)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    real_child_pid = 0
+    try:
+        health1 = _wait_for_mock_health(port1)
+        real_child_pid = int(health1["pid"])
+        assert real_child_pid > 0
+        assert real_child_pid != launcher_proc.pid
+        assert is_pid_alive(real_child_pid)
+        assert is_pid_alive(launcher_proc.pid)
+
+        lock1 = runtime_dir1 / f"stem_server_{port1}.lock"
+        lock1.write_text(
+            json.dumps(
+                {
+                    "pid": real_child_pid,
+                    "launcher_pid": launcher_proc.pid,
+                    "port": port1,
+                    "managed_by_pid": os.getpid(),
+                    "started_at": time.time(),
+                    "control_token": "tok-c1",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        mgr1 = LocalStemServerManager(
+            config_path=cfg1,
+            runtime_dir=runtime_dir1,
+            prefs_path=tmp_path / "prefs_c1_tree.json",
+        )
+        mgr1._proc = launcher_proc
+        mgr1._proc_host = "127.0.0.1"
+        mgr1._proc_port = port1
+        mgr1._lockfile_path = lock1
+
+        res1 = mgr1.stop_local(force=False)
+        assert res1["ok"] is True
+        assert res1["stopped"] is True
+        assert res1["state"] == "stopped"
+        assert not mgr1._is_tcp_port_open("127.0.0.1", port1)
+        assert not is_pid_alive(real_child_pid)
+        assert not is_pid_alive(launcher_proc.pid)
+        assert not lock1.exists()
+    finally:
+        if real_child_pid > 0 and is_pid_alive(real_child_pid):
+            mgr_mod._terminate_pid_tree(real_child_pid)
+        if launcher_proc.poll() is None:
+            launcher_proc.kill()
+            launcher_proc.wait(timeout=3.0)
+
+    # 2. Lockfile-managed server when self._proc is None (e.g., Apollo restarted or launcher stub died).
+    #    stop_local(force=False) MUST recognize lockfile ownership, kill the server, and clean up lockfile.
+    port2 = _free_ephemeral_port()
+    runtime_dir2 = tmp_path / "_runtime_c1_lock"
+    runtime_dir2.mkdir(parents=True, exist_ok=True)
+    cfg2 = tmp_path / "stem_provider_c1_lock.json"
+    cfg2.write_text(
+        json.dumps({"backend": "local_gpu_http", "endpoint_url": f"http://127.0.0.1:{port2}"}),
+        encoding="utf-8",
+    )
+    orphan_proc = subprocess.Popen(
+        [sys.executable, "-u", str(child_script), "--host", "127.0.0.1", "--port", str(port2)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    orphan_pid = 0
+    try:
+        health2 = _wait_for_mock_health(port2)
+        orphan_pid = int(health2["pid"])
+        assert orphan_pid > 0
+        lock2 = runtime_dir2 / f"stem_server_{port2}.lock"
+        lock2.write_text(
+            json.dumps(
+                {
+                    "pid": orphan_pid,
+                    "launcher_pid": 999991,  # dead stub PID
+                    "port": port2,
+                    "managed_by_pid": 999992,  # previous Apollo session PID
+                    "started_at": time.time() - 60.0,
+                    "control_token": "tok-c1-old",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        mgr2 = LocalStemServerManager(
+            config_path=cfg2,
+            runtime_dir=runtime_dir2,
+            prefs_path=tmp_path / "prefs_c1_lock.json",
+        )
+        assert mgr2._proc is None
+
+        res2 = mgr2.stop_local(force=False)
+        assert res2["ok"] is True
+        assert res2["stopped"] is True
+        assert res2["state"] == "stopped"
+        assert not is_pid_alive(orphan_pid)
+        assert not mgr2._is_tcp_port_open("127.0.0.1", port2)
+        assert not lock2.exists()
+    finally:
+        if orphan_pid > 0 and is_pid_alive(orphan_pid):
+            mgr_mod._terminate_pid_tree(orphan_pid)
+        if orphan_proc.poll() is None:
+            orphan_proc.kill()
+            orphan_proc.wait(timeout=3.0)
+
+    # 3. Truthful failure status when port remains occupied after stop attempt.
+    sticky_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sticky_sock.bind(("127.0.0.1", 0))
+    sticky_sock.listen(1)
+    port3 = int(sticky_sock.getsockname()[1])
+    try:
+        runtime_dir3 = tmp_path / "_runtime_c1_busy"
+        runtime_dir3.mkdir(parents=True, exist_ok=True)
+        cfg3 = tmp_path / "stem_provider_c1_busy.json"
+        cfg3.write_text(
+            json.dumps({"backend": "local_gpu_http", "endpoint_url": f"http://127.0.0.1:{port3}"}),
+            encoding="utf-8",
+        )
+        fake_child_pid = 888881
+        fake_stub_pid = 888882
+        lock3 = runtime_dir3 / f"stem_server_{port3}.lock"
+        lock3.write_text(
+            json.dumps(
+                {
+                    "pid": fake_child_pid,
+                    "launcher_pid": fake_stub_pid,
+                    "port": port3,
+                    "managed_by_pid": os.getpid(),
+                    "started_at": time.time(),
+                    "control_token": "tok-c1-busy",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        killed_pids: List[int] = []
+        monkeypatch.setattr(mgr_mod, "is_pid_alive", lambda pid: int(pid) in (fake_child_pid, fake_stub_pid))
+        monkeypatch.setattr(
+            mgr_mod,
+            "_terminate_pid_tree",
+            lambda pid: (killed_pids.append(int(pid)), False)[1],
+        )
+
+        mgr3 = LocalStemServerManager(
+            config_path=cfg3,
+            runtime_dir=runtime_dir3,
+            prefs_path=tmp_path / "prefs_c1_busy.json",
+        )
+        monkeypatch.setattr(
+            mgr3,
+            "_probe_health",
+            lambda h, p, api_key="", timeout=0.8: {
+                "schema_version": "neural_stem_v1",
+                "status": "ok",
+                "available": True,
+                "state": "loading_weights",
+                "warm": False,
+                "pid": fake_child_pid,
+            },
+        )
+        monkeypatch.setattr(
+            mgr3,
+            "_post_control",
+            lambda *a, **kw: (False, None, "simulated timeout"),
+        )
+        monkeypatch.setattr(
+            mgr3,
+            "_wait_for_port_release",
+            lambda h, p, timeout_seconds=5.0: not mgr3._is_tcp_port_open(h, p),
+        )
+
+        res3 = mgr3.stop_local(force=False)
+        assert fake_child_pid in killed_pids
+        assert fake_stub_pid in killed_pids
+        assert res3["stopped"] is False
+        assert res3["ok"] is False
+        assert f"Port {port3} remained busy after stop attempt." in res3["error"]
+    finally:
+        sticky_sock.close()
+
+
+# ---------------------------------------------------------------------------
+# G22.4-C2: Accurate Progress Milestones, Non-Blocking Offload & RAM Cleanup
+# ---------------------------------------------------------------------------
+
+
+def test_g224_c2_progress_milestones_nonblocking_offload_and_ram_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G22.4-C2: Verify 0.55 before load_checkpoint / 0.92 after, non-blocking busy offload, and attr cleanup."""
+    _install_fake_fastapi(monkeypatch)
+    mod = _load_colab_module("apollo_slice12_ace_step_colab_s224c2")
+
+    rt = mod.AceStepRuntime(model_id="ace-step-v1", dtype="float16", isolate_stem="off")
+    monkeypatch.setattr(rt, "_check_packages", lambda: None)
+
+    timeline: List[Tuple[str, float, str]] = []
+    orig_emit = rt._emit_stage
+
+    def _recording_emit(state: str, progress: float, detail: str) -> None:
+        timeline.append(("stage", float(progress), str(detail)))
+        orig_emit(state, progress, detail)
+
+    monkeypatch.setattr(rt, "_emit_stage", _recording_emit)
+
+    class _FakeACEStepPipeline:
+        def __init__(self, **kwargs: Any) -> None:
+            timeline.append(("pipeline_init", float(rt.progress), str(rt.stage_detail)))
+            self.ace_step_transformer: Any = None
+            self.music_dcae: Any = None
+            self.text_encoder: Any = None
+            self.text_tokenizer: Any = None
+            self.vocoder: Any = None
+
+        def load_checkpoint(self, checkpoint_dir: Optional[str] = None) -> None:
+            timeline.append(("load_checkpoint", float(rt.progress), str(rt.stage_detail)))
+            self.ace_step_transformer = object()
+            self.music_dcae = object()
+            self.text_encoder = object()
+            self.text_tokenizer = object()
+            self.vocoder = object()
+
+    acestep_pkg = types.ModuleType("acestep")
+    acestep_pipe_mod = types.ModuleType("acestep.pipeline_ace_step")
+    acestep_pipe_mod.ACEStepPipeline = _FakeACEStepPipeline  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "acestep", acestep_pkg)
+    monkeypatch.setitem(sys.modules, "acestep.pipeline_ace_step", acestep_pipe_mod)
+
+    # 1. Verify accurate progress milestones around ACEStepPipeline() and load_checkpoint()
+    rt.load()
+    assert rt._pipeline is not None
+    assert rt.state == "ready"
+    assert rt.progress == 1.0
+
+    stage_progresses = [p for kind, p, _ in timeline if kind == "stage"]
+    assert stage_progresses == [0.15, 0.35, 0.55, 0.92, 1.0]
+
+    init_idx = next(i for i, item in enumerate(timeline) if item[0] == "pipeline_init")
+    ckpt_idx = next(i for i, item in enumerate(timeline) if item[0] == "load_checkpoint")
+    p35_idx = next(i for i, item in enumerate(timeline) if item[0] == "stage" and item[1] == 0.35)
+    p55_idx = next(i for i, item in enumerate(timeline) if item[0] == "stage" and item[1] == 0.55)
+    p92_idx = next(i for i, item in enumerate(timeline) if item[0] == "stage" and item[1] == 0.92)
+
+    assert p35_idx < init_idx
+    assert timeline[init_idx][1] == 0.35
+    assert p55_idx < ckpt_idx < p92_idx
+    assert timeline[ckpt_idx][1] == 0.55
+    assert "8.3 GB" in timeline[p55_idx][2]
+
+    # 2. Verify /v1/internal/offload returns busy=True, offloaded=False immediately when _pipeline_lock is held
+    ctrl_tok = "c2-ctrl-token"
+    app = mod.create_app(rt, expected_api_key="", control_token=ctrl_tok)
+
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_pipeline_lock() -> None:
+        with rt._pipeline_lock:
+            lock_acquired.set()
+            release_lock.wait(timeout=5.0)
+
+    holder_thread = threading.Thread(target=_hold_pipeline_lock, daemon=True)
+    holder_thread.start()
+    assert lock_acquired.wait(timeout=2.0)
+    try:
+        t0 = time.monotonic()
+        if isinstance(app, _FakeFastAPI):
+            busy_resp = app.routes[("POST", "/v1/internal/offload")](
+                _FakeRequest("127.0.0.1"),
+                x_apollo_control_token=ctrl_tok,
+            )
+        else:
+            from fastapi.testclient import TestClient  # type: ignore[import-not-found]
+
+            client = TestClient(app)
+            http_resp = client.post(
+                "/v1/internal/offload",
+                headers={"X-Apollo-Control-Token": ctrl_tok},
+            )
+            assert http_resp.status_code == 200
+            busy_resp = http_resp.json()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"Non-blocking /v1/internal/offload stalled for {elapsed:.2f}s"
+        assert busy_resp["ok"] is False
+        assert busy_resp["offloaded"] is False
+        assert busy_resp["busy"] is True
+        assert "busy" in str(busy_resp.get("detail", "")).lower()
+    finally:
+        release_lock.set()
+        holder_thread.join(timeout=3.0)
+
+    # 3. Verify offload() breaks heavy pipeline submodule refs and transitions cleanly to offloaded
+    pipe_ref = rt._pipeline
+    for attr in ("ace_step_transformer", "music_dcae", "text_encoder", "text_tokenizer", "vocoder"):
+        assert getattr(pipe_ref, attr) is not None
+
+    assert rt.offload(reason="manual", blocking=False) is True
+    assert rt._pipeline is None
+    for attr in ("ace_step_transformer", "music_dcae", "text_encoder", "text_tokenizer", "vocoder"):
+        assert getattr(pipe_ref, attr) is None, f"Expected {attr} to be cleared on offload()"
+
+    health_after = rt.health_dict()
+    assert health_after["available"] is True
+    assert health_after["warm"] is False
+    assert health_after["state"] == "offloaded"
+    assert health_after["vram_mb"] == 0.0
+
+    # 4. Verify uvicorn shutdown callback sets should_exit=True and triggers bounded hard-exit timer
+    class _FakeUvicornServer:
+        should_exit = False
+
+    fake_srv = _FakeUvicornServer()
+    holder: Dict[str, Any] = {"server": fake_srv}
+    exit_codes: List[int] = []
+    exit_event = threading.Event()
+    shutdown_cb = mod._make_uvicorn_shutdown_callback(
+        rt,
+        holder,
+        force_exit_seconds=0.05,
+        exit_fn=lambda code: (exit_codes.append(int(code)), exit_event.set()),
+    )
+    shutdown_cb()
+    assert fake_srv.should_exit is True
+    assert exit_event.wait(timeout=1.0)
+    assert exit_codes == [0]
+
 
 
 

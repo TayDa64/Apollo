@@ -5,6 +5,13 @@ A text-to-MIDI-to-audio generation system with professional humanization
 and MPC Software export support.
 """
 
+import os as _os
+
+# Bound OpenBLAS/OMP thread pools before NumPy/SciPy DLL initialization on Windows
+# so dual bundled OpenBLAS DLLs do not reserve >1 GB of idle private commit memory.
+_os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+_os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 __version__ = "0.2.0"
 __author__ = "AI Music Generator Team"
 

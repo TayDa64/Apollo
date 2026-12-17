@@ -1633,7 +1633,7 @@ class AceStepRuntime:
                 except Exception:
                     pass
 
-                self._emit_stage("loading_weights", 0.55, "Loading ACE-Step 3.5B transformer & DCAE weights...")
+                self._emit_stage("loading_weights", 0.35, "Initializing ACE-Step pipeline...")
                 from acestep.pipeline_ace_step import ACEStepPipeline  # type: ignore[import-not-found]
 
                 pipeline = ACEStepPipeline(
@@ -1642,10 +1642,15 @@ class AceStepRuntime:
                     torch_compile=False,
                     cpu_offload=self.cpu_offload,
                 )
-                self._emit_stage("loading_weights", 0.90, "Finalizing checkpoint & vocoder...")
+                self._emit_stage(
+                    "loading_weights",
+                    0.55,
+                    "Loading ACE-Step 3.5B checkpoints from disk (8.3 GB)...",
+                )
                 if hasattr(pipeline, "load_checkpoint"):
                     pipeline.load_checkpoint(self.checkpoint_dir or None)
 
+                self._emit_stage("loading_weights", 0.92, "Finalizing checkpoint & vocoder...")
                 with self._state_lock:
                     self._pipeline = pipeline
                     self._load_error = ""
@@ -1681,7 +1686,7 @@ class AceStepRuntime:
             return self.health_dict()
 
     def offload(self, *, reason: str = "manual", blocking: bool = True) -> bool:
-        """Release pipeline weights and free GPU VRAM while keeping HTTP server alive."""
+        """Release pipeline weights and free GPU VRAM + CPU RAM while keeping HTTP server alive."""
         acquired = self._pipeline_lock.acquire(blocking=blocking)
         if not acquired:
             return False
@@ -1689,10 +1694,27 @@ class AceStepRuntime:
             with self._state_lock:
                 if self.active_requests > 0:
                     return False
-                had_pipeline = self._pipeline is not None
+                old_pipe = self._pipeline
                 self._pipeline = None
 
-            if had_pipeline:
+            if old_pipe is not None:
+                # Break cyclic/heavy submodule references before dropping the pipeline
+                # so PyTorch/diffusers CPU tensors and allocator pages can be reclaimed.
+                for attr in (
+                    "ace_step_transformer",
+                    "music_dcae",
+                    "text_encoder",
+                    "text_encoder_model",
+                    "text_tokenizer",
+                    "vocoder",
+                ):
+                    if hasattr(old_pipe, attr):
+                        try:
+                            setattr(old_pipe, attr, None)
+                        except Exception:
+                            pass
+                del old_pipe
+                gc.collect()
                 gc.collect()
                 try:
                     import torch  # type: ignore[import-not-found]
@@ -1704,6 +1726,19 @@ class AceStepRuntime:
                             ipc_collect()
                 except Exception:
                     pass
+                if os.name == "nt":
+                    try:
+                        import ctypes
+
+                        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+                        get_cur = kernel32.GetCurrentProcess
+                        get_cur.restype = ctypes.c_void_p
+                        set_ws = kernel32.SetProcessWorkingSetSize
+                        set_ws.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+                        set_ws.restype = ctypes.c_int
+                        set_ws(get_cur(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+                    except Exception:
+                        pass
 
             with self._state_lock:
                 self.state = "offloaded"
@@ -2604,7 +2639,16 @@ def create_app(
     ) -> Dict[str, Any]:
         _check_control_auth(request, x_apollo_control_token)
         offloaded = runtime.offload(reason="manual", blocking=False)
-        return {"ok": True, "offloaded": offloaded, **runtime.health_dict()}
+        health_info = runtime.health_dict()
+        if not offloaded:
+            return {
+                **health_info,
+                "ok": False,
+                "offloaded": False,
+                "busy": True,
+                "detail": "GPU server is currently busy (loading weights or generating); wait or click Stop.",
+            }
+        return {**health_info, "ok": True, "offloaded": True}
 
     @app.post("/v1/internal/idle_policy")
     @_resolve_route_annotations
@@ -2791,6 +2835,36 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _make_uvicorn_shutdown_callback(
+    runtime: AceStepRuntime,
+    server_holder: Dict[str, Any],
+    *,
+    force_exit_seconds: float = 0.6,
+    exit_fn: Callable[[int], Any] = os._exit,
+) -> Callable[[], None]:
+    """Request graceful uvicorn shutdown with a bounded hard-exit safety timer.
+
+    When a background ``load_checkpoint`` thread is mid-read, uvicorn graceful
+    teardown can stall waiting for worker threads. Firing ``os._exit(0)`` after
+    ``force_exit_seconds`` guarantees Stop always exits cleanly within <1s and
+    releases 100% of RAM/VRAM.
+    """
+
+    def _request_shutdown() -> None:
+        runtime.stop_background_threads()
+        srv = server_holder.get("server")
+        if srv is not None:
+            srv.should_exit = True
+        if force_exit_seconds > 0.0 and server_holder.get("force_exit_timer") is None:
+            timer = threading.Timer(force_exit_seconds, exit_fn, args=(0,))
+            timer.name = "apollo-acestep-force-exit"
+            timer.daemon = True
+            server_holder["force_exit_timer"] = timer
+            timer.start()
+
+    return _request_shutdown
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     try:
@@ -2813,12 +2887,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         runtime.load()
 
     server_holder: Dict[str, Any] = {}
-
-    def _request_shutdown() -> None:
-        runtime.stop_background_threads()
-        srv = server_holder.get("server")
-        if srv is not None:
-            srv.should_exit = True
+    _request_shutdown = _make_uvicorn_shutdown_callback(
+        runtime,
+        server_holder,
+        force_exit_seconds=0.6,
+    )
 
     app = create_app(
         runtime,
@@ -2837,6 +2910,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         server.run()
     finally:
+        timer = server_holder.get("force_exit_timer")
+        if timer is not None:
+            timer.cancel()
         runtime.stop_background_threads()
     return 0
 

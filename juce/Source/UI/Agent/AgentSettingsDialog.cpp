@@ -259,6 +259,12 @@ public:
         stopTimer();
     }
 
+    void visibilityChanged() override
+    {
+        if (!isVisible())
+            neuralStemsCard.stopStatusPolling();
+    }
+
     int getByokCount() const { return byokRowCount; }
     int getAcpCount() const { return acpRowCount; }
     int getRegistryCount() const { return (int)registryEntries.size(); }
@@ -492,6 +498,9 @@ public:
     void triggerExtendStemIdleForTesting(int extendSeconds) { neuralStemsCard.triggerExtendIdle(extendSeconds); }
     void setStemIdleOffloadSecondsForTesting(int seconds) { neuralStemsCard.setIdleOffloadPolicy(seconds); }
     void triggerEnableAndStartLocalGpuForTesting() { neuralStemsCard.triggerEnableAndStartLocalGpu(); }
+    void stopNeuralStemStatusPolling() { neuralStemsCard.stopStatusPolling(); }
+    bool isNeuralStemStatusPollingForTest() const { return neuralStemsCard.isStatusPolling(); }
+    void triggerNeuralStemPollTickForTest() { neuralStemsCard.performStatusPollTick(); }
 
     void updateSettingsFromJson(const juce::var& parsed)
     {
@@ -2611,9 +2620,13 @@ private:
         juce::TextButton exportBundleBtn { "Export Distillation Bundle" };
     };
 
-    class NeuralStemsCard : public juce::Component
+    class NeuralStemsCard : public juce::Component,
+                            private juce::Timer
     {
     public:
+        static constexpr int kStatusPollIntervalMs = 1500;
+        static constexpr int kMaxStatusPollTicks = 120;
+
         NeuralStemsCard(ProvidersAuthTab& tabParent, AgentSettingsContent& contentOwner)
             : tab(tabParent), owner(contentOwner)
         {
@@ -2762,6 +2775,82 @@ private:
             addAndMakeVisible(hintLabel);
         }
 
+        ~NeuralStemsCard() override
+        {
+            stopStatusPolling();
+        }
+
+        void visibilityChanged() override
+        {
+            if (!isVisible())
+                stopStatusPolling();
+        }
+
+        bool isStatusPolling() const
+        {
+            return statusPollActive && isTimerRunning();
+        }
+
+        void startStatusPolling(bool resetTicks = false)
+        {
+            if (!statusPollActive || resetTicks)
+                statusPollTicks = 0;
+            statusPollActive = true;
+            if (!isTimerRunning())
+                startTimer(kStatusPollIntervalMs);
+        }
+
+        void stopStatusPolling()
+        {
+            statusPollActive = false;
+            statusPollInFlight = false;
+            statusPollTicks = 0;
+            ++statusPollGeneration;
+            stopTimer();
+        }
+
+        void performStatusPollTick()
+        {
+            if (!statusPollActive || statusPollInFlight)
+                return;
+
+            if (!isShowing() && !owner.onStemRpcDispatch)
+            {
+                stopStatusPolling();
+                return;
+            }
+
+            if (statusPollTicks >= kMaxStatusPollTicks)
+            {
+                stopStatusPolling();
+                return;
+            }
+
+            ++statusPollTicks;
+            statusPollInFlight = true;
+            const int pollGen = statusPollGeneration;
+
+            juce::DynamicObject::Ptr params = new juce::DynamicObject();
+            params->setProperty("schema_version", SCHEMA_VERSION);
+
+            juce::Component::SafePointer<NeuralStemsCard> safeThis(this);
+            dispatchStemRpc("stems/server_status", juce::var(params.get()),
+                [safeThis, pollGen](bool ok, const juce::var& result, const juce::String& /*errorMessage*/)
+                {
+                    if (safeThis == nullptr)
+                        return;
+                    if (pollGen != safeThis->statusPollGeneration)
+                        return;
+
+                    safeThis->statusPollInFlight = false;
+                    if (ok && result.isObject())
+                        safeThis->applyServerStatusPayload(result);
+
+                    if (safeThis->statusPollActive && safeThis->statusPollTicks >= kMaxStatusPollTicks)
+                        safeThis->stopStatusPolling();
+                });
+        }
+
         int getPreferredHeight() const
         {
             return enableStartLocalGpuBtn.isVisible() ? 314 : 282;
@@ -2809,21 +2898,15 @@ private:
 
         void applyServerStatusPayload(const juce::var& payload)
         {
-            juce::var targetVar = payload;
-            if (auto* top = payload.getDynamicObject())
-            {
-                if (top->hasProperty("result") && top->getProperty("result").isObject())
-                {
-                    targetVar = top->getProperty("result");
-                    top = targetVar.getDynamicObject();
-                }
-                if (top != nullptr && top->hasProperty("server_status") && top->getProperty("server_status").isObject())
-                    targetVar = top->getProperty("server_status");
-            }
+            (void)applyServerStatusPayloadInternal(payload);
+        }
 
+        bool applyServerStatusPayloadInternal(const juce::var& payload)
+        {
+            const juce::var targetVar = unwrapStatusPayloadVar(payload);
             auto* obj = targetVar.getDynamicObject();
             if (obj == nullptr)
-                return;
+                return false;
 
             juce::DynamicObject* healthObj = nullptr;
             if (obj->hasProperty("health") && obj->getProperty("health").isObject())
@@ -2891,7 +2974,9 @@ private:
             if (vramMb < 0.0)
                 vramMb = readDouble(obj, healthObj, "vram_allocated_mb", 0.0);
             const double idleRemSec = readDouble(obj, healthObj, "idle_remaining_seconds", -1.0);
-            const juce::String stageDetail = readStr(obj, healthObj, "stage_detail");
+            juce::String stageDetail = readStr(obj, healthObj, "stage_detail");
+            if (stageDetail.isEmpty())
+                stageDetail = readStr(obj, healthObj, "detail");
             const double progress = readDouble(obj, healthObj, "progress", -1.0);
 
             // Only update local GPU status text when payload actually carries lifecycle fields
@@ -2902,6 +2987,10 @@ private:
                 || hasAny(obj, healthObj, "vram_allocated_mb")
                 || hasAny(obj, healthObj, "idle_remaining_seconds")
                 || hasAny(obj, healthObj, "local_install_detected");
+
+            const bool hasLifecycleStateFields = stateRaw.isNotEmpty()
+                || hasAny(obj, healthObj, "running")
+                || hasAny(obj, healthObj, "warm");
 
             if (hasLifecycleFields)
             {
@@ -2915,6 +3004,14 @@ private:
                         badge << " (" << juce::String(static_cast<int>(std::round(progress * 100.0))) << "%)";
                     if (stageDetail.isNotEmpty())
                         badge << " - " << stageDetail;
+                    colour = AppColours::warning;
+                }
+                else if (stateRaw == "error")
+                {
+                    const juce::String errMsg = readStr(obj, healthObj, "error").isNotEmpty()
+                        ? readStr(obj, healthObj, "error")
+                        : stageDetail;
+                    badge = errMsg.isNotEmpty() ? ("Error: " + errMsg) : juce::String("Error");
                     colour = AppColours::warning;
                 }
                 else if (stateRaw == "offloaded")
@@ -2951,8 +3048,46 @@ private:
                 setLocalGpuStatusBadge(badge, colour);
             }
 
+            bool shouldProbeOnReady = false;
+            if (hasLifecycleStateFields)
+            {
+                const bool isStartingOrLoading = (stateRaw == "starting" || stateRaw == "loading_weights");
+                const bool isSettledState = (stateRaw == "ready"
+                                             || stateRaw == "generating"
+                                             || stateRaw == "offloaded"
+                                             || stateRaw == "idle_cold"
+                                             || stateRaw == "cold"
+                                             || stateRaw == "stopped"
+                                             || stateRaw == "error"
+                                             || (!running && !isStartingOrLoading));
+                const bool prevWasStarting = wasStartingOrLoading;
+                const bool transitionedToReady = prevWasStarting
+                    && (stateRaw == "ready" || (stateRaw.isEmpty() && running && warm));
+
+                if (isStartingOrLoading)
+                {
+                    wasStartingOrLoading = true;
+                    if (statusPollTicks < kMaxStatusPollTicks)
+                        startStatusPolling();
+                    else
+                        stopStatusPolling();
+                }
+                else if (isSettledState)
+                {
+                    wasStartingOrLoading = false;
+                    stopStatusPolling();
+                    if (transitionedToReady)
+                        shouldProbeOnReady = true;
+                }
+            }
+
             updateEnableStartBannerVisibility();
             tab.refreshScrollPinAfterAsyncUpdate();
+
+            if (shouldProbeOnReady)
+                triggerProbe(false);
+
+            return shouldProbeOnReady;
         }
 
         void applyProbePayload(const juce::var& payload, bool hydrateFields)
@@ -3111,35 +3246,74 @@ private:
             params->setProperty("schema_version", SCHEMA_VERSION);
             params->setProperty("preload", true);
 
+            const int startStopSeq = stopSequence;
             juce::Component::SafePointer<NeuralStemsCard> safeThis(this);
             dispatchStemRpc("stems/start_local", juce::var(params.get()),
-                [safeThis](bool ok, const juce::var& result, const juce::String& errorMessage)
+                [safeThis, startStopSeq](bool ok, const juce::var& result, const juce::String& errorMessage)
                 {
                     if (safeThis == nullptr)
                         return;
+                    if (startStopSeq != safeThis->stopSequence)
+                        return;
+
                     if (ok && result.isObject())
                     {
-                        safeThis->applyServerStatusPayload(result);
-                        auto* obj = result.getDynamicObject();
+                        const juce::var unwrapped = unwrapStatusPayloadVar(result);
+                        auto* obj = unwrapped.getDynamicObject();
                         const bool callOk = (obj == nullptr || !obj->hasProperty("ok")) ? true : (bool)obj->getProperty("ok");
-                        const juce::String errText = (obj != nullptr && obj->hasProperty("error"))
-                            ? obj->getProperty("error").toString().trim()
-                            : juce::String();
-                        if (!callOk && errText.isNotEmpty())
+                        juce::String errText = readTrimmedProp(obj, "error");
+                        if (errText.isEmpty())
+                            errText = readTrimmedProp(obj, "detail");
+
+                        if (!callOk)
                         {
-                            safeThis->setLocalGpuStatusBadge("Stopped (" + errText + ")", AppColours::warning);
-                            safeThis->tab.setFeedbackMessage("Start GPU error: " + errText, AppColours::warning);
+                            safeThis->wasStartingOrLoading = false;
+                            safeThis->stopStatusPolling();
+                            const juce::String msg = errText.isNotEmpty()
+                                ? errText
+                                : juce::String("Unable to start local GPU server");
+                            safeThis->setLocalGpuStatusBadge("Stopped (" + msg + ")", AppColours::warning);
+                            safeThis->tab.setFeedbackMessage("Start GPU error: " + msg, AppColours::warning);
+                            return;
+                        }
+
+                        const bool alreadyProbed = safeThis->applyServerStatusPayloadInternal(result);
+                        const juce::String stateRaw = extractStateRaw(result);
+                        const bool explicitNotRunning = (obj != nullptr && obj->hasProperty("running") && !(bool)obj->getProperty("running"));
+                        const bool isNonTerminalStartup = stateRaw == "starting"
+                            || stateRaw == "loading_weights"
+                            || (stateRaw.isEmpty() && !explicitNotRunning);
+
+                        if (isNonTerminalStartup)
+                        {
+                            safeThis->wasStartingOrLoading = true;
+                            safeThis->startStatusPolling(true);
+                            safeThis->tab.setFeedbackMessage(
+                                "Local GPU Stem Server: " + safeThis->getLocalGpuStatusText(),
+                                AppColours::warning);
+                        }
+                        else if (stateRaw == "error")
+                        {
+                            safeThis->wasStartingOrLoading = false;
+                            safeThis->stopStatusPolling();
+                            const juce::String msg = errText.isNotEmpty()
+                                ? errText
+                                : safeThis->getLocalGpuStatusText();
+                            safeThis->tab.setFeedbackMessage("Start GPU error: " + msg, AppColours::warning);
                         }
                         else
                         {
                             safeThis->tab.setFeedbackMessage(
                                 "Local GPU Stem Server: " + safeThis->getLocalGpuStatusText(),
                                 AppColours::success);
-                            safeThis->triggerProbe(false);
+                            if (!alreadyProbed)
+                                safeThis->triggerProbe(false);
                         }
                     }
                     else
                     {
+                        safeThis->wasStartingOrLoading = false;
+                        safeThis->stopStatusPolling();
                         const juce::String err = errorMessage.trim().isNotEmpty()
                             ? errorMessage.trim()
                             : juce::String("Unable to start local GPU server");
@@ -3162,8 +3336,52 @@ private:
                         return;
                     if (ok && result.isObject())
                     {
+                        const juce::var unwrapped = unwrapStatusPayloadVar(result);
+                        auto* obj = unwrapped.getDynamicObject();
+                        juce::DynamicObject* healthObj = (obj != nullptr && obj->hasProperty("health") && obj->getProperty("health").isObject())
+                            ? obj->getProperty("health").getDynamicObject()
+                            : nullptr;
+
+                        const bool callOk = (obj == nullptr || !obj->hasProperty("ok"))
+                            ? true
+                            : (bool)obj->getProperty("ok");
+                        const bool busy = (obj != nullptr && obj->hasProperty("busy"))
+                            ? (bool)obj->getProperty("busy")
+                            : (healthObj != nullptr && healthObj->hasProperty("busy") && (bool)healthObj->getProperty("busy"));
+                        const bool offloaded = (obj == nullptr || !obj->hasProperty("offloaded"))
+                            ? (!busy && callOk)
+                            : (bool)obj->getProperty("offloaded");
+
                         safeThis->applyServerStatusPayload(result);
-                        safeThis->tab.setFeedbackMessage("GPU VRAM offloaded (0 MB VRAM).", AppColours::mpcAccent);
+
+                        if (callOk && offloaded && !busy)
+                        {
+                            safeThis->tab.setFeedbackMessage("GPU VRAM offloaded (0 MB VRAM).", AppColours::mpcAccent);
+                        }
+                        else
+                        {
+                            juce::String detailText = readTrimmedProp(obj, "error");
+                            if (detailText.isEmpty())
+                                detailText = readTrimmedProp(obj, "detail");
+                            if (detailText.isEmpty())
+                                detailText = readTrimmedProp(healthObj, "error");
+                            if (detailText.isEmpty())
+                                detailText = readTrimmedProp(healthObj, "detail");
+
+                            if (busy)
+                            {
+                                if (detailText.isEmpty())
+                                    detailText = "GPU server is currently busy (loading weights or generating); wait or click Stop.";
+                                else if (!detailText.containsIgnoreCase("busy"))
+                                    detailText = "GPU server is currently busy (" + detailText + ").";
+                            }
+                            else if (detailText.isEmpty())
+                            {
+                                detailText = "GPU VRAM was not offloaded.";
+                            }
+
+                            safeThis->tab.setFeedbackMessage("Free VRAM warning: " + detailText, AppColours::warning);
+                        }
                     }
                     else
                     {
@@ -3177,6 +3395,11 @@ private:
 
         void triggerStopLocal()
         {
+            wasStartingOrLoading = false;
+            ++stopSequence;
+            stopStatusPolling();
+            setLocalGpuStatusBadge("Stopping...", AppColours::warning);
+
             juce::DynamicObject::Ptr params = new juce::DynamicObject();
             params->setProperty("schema_version", SCHEMA_VERSION);
 
@@ -3188,14 +3411,47 @@ private:
                         return;
                     if (ok && result.isObject())
                     {
+                        const juce::var unwrapped = unwrapStatusPayloadVar(result);
+                        auto* obj = unwrapped.getDynamicObject();
+                        const bool callOk = (obj == nullptr || !obj->hasProperty("ok"))
+                            ? true
+                            : (bool)obj->getProperty("ok");
+                        const bool stopped = (obj == nullptr || !obj->hasProperty("stopped"))
+                            ? callOk
+                            : (bool)obj->getProperty("stopped");
+                        juce::String errText = readTrimmedProp(obj, "error");
+                        if (errText.isEmpty())
+                            errText = readTrimmedProp(obj, "detail");
+
                         safeThis->applyServerStatusPayload(result);
-                        safeThis->tab.setFeedbackMessage("Local GPU Stem Server stopped.", AppColours::textSecondary);
+
+                        if (callOk && stopped)
+                        {
+                            if (safeThis->getLocalGpuStatusText() == "Stopping...")
+                            {
+                                safeThis->setLocalGpuStatusBadge(
+                                    safeThis->localInstallDetected ? "Stopped (Local GPU detected)" : "Stopped",
+                                    AppColours::textSecondary);
+                            }
+                            safeThis->tab.setFeedbackMessage("Local GPU Stem Server stopped.", AppColours::textSecondary);
+                        }
+                        else
+                        {
+                            const juce::String msg = errText.isNotEmpty()
+                                ? errText
+                                : juce::String("Local GPU Stem Server did not stop cleanly.");
+                            if (safeThis->getLocalGpuStatusText() == "Stopping...")
+                                safeThis->setLocalGpuStatusBadge("Stop warning: " + msg, AppColours::warning);
+                            safeThis->tab.setFeedbackMessage("Stop GPU warning: " + msg, AppColours::warning);
+                        }
                     }
                     else
                     {
                         const juce::String err = errorMessage.trim().isNotEmpty()
                             ? errorMessage.trim()
                             : juce::String("Stop failed");
+                        if (safeThis->getLocalGpuStatusText() == "Stopping...")
+                            safeThis->setLocalGpuStatusBadge("Stop error: " + err, AppColours::warning);
                         safeThis->tab.setFeedbackMessage("Stop GPU error: " + err, AppColours::warning);
                     }
                 });
@@ -3300,10 +3556,13 @@ private:
                     }
                     else
                     {
+                        safeThis->wasStartingOrLoading = false;
+                        safeThis->stopStatusPolling();
                         const juce::String err = errorMessage.trim().isNotEmpty()
                             ? errorMessage.trim()
                             : juce::String("Enable failed");
                         safeThis->setStatusBadge("Unavailable: " + err, AppColours::warning);
+                        safeThis->setLocalGpuStatusBadge("Stopped (" + err + ")", AppColours::warning);
                         safeThis->tab.setFeedbackMessage("Enable Local GPU error: " + err, AppColours::warning);
                     }
                 });
@@ -3462,6 +3721,49 @@ private:
         }
 
     private:
+        void timerCallback() override
+        {
+            performStatusPollTick();
+        }
+
+        static juce::var unwrapStatusPayloadVar(const juce::var& payload)
+        {
+            juce::var targetVar = payload;
+            if (auto* top = payload.getDynamicObject())
+            {
+                if (top->hasProperty("result") && top->getProperty("result").isObject())
+                {
+                    targetVar = top->getProperty("result");
+                    top = targetVar.getDynamicObject();
+                }
+                if (top != nullptr && top->hasProperty("server_status") && top->getProperty("server_status").isObject())
+                    targetVar = top->getProperty("server_status");
+            }
+            return targetVar;
+        }
+
+        static juce::String readTrimmedProp(juce::DynamicObject* obj, const char* key)
+        {
+            if (obj == nullptr || !obj->hasProperty(key))
+                return {};
+            const auto v = obj->getProperty(key);
+            if (v.isVoid() || v.isUndefined())
+                return {};
+            return v.toString().trim();
+        }
+
+        static juce::String extractStateRaw(const juce::var& payload)
+        {
+            const juce::var targetVar = unwrapStatusPayloadVar(payload);
+            auto* obj = targetVar.getDynamicObject();
+            if (obj == nullptr)
+                return {};
+            juce::String s = readTrimmedProp(obj, "state").toLowerCase();
+            if (s.isEmpty() && obj->hasProperty("health") && obj->getProperty("health").isObject())
+                s = readTrimmedProp(obj->getProperty("health").getDynamicObject(), "state").toLowerCase();
+            return s;
+        }
+
         static int comboIdToIdleSeconds(int id) noexcept
         {
             switch (id)
@@ -3620,6 +3922,12 @@ private:
         bool userEditedInputs = false;
         bool localInstallDetected = false;
         bool syncingIdleCombo = false;
+        bool statusPollInFlight = false;
+        bool statusPollActive = false;
+        bool wasStartingOrLoading = false;
+        int statusPollTicks = 0;
+        int statusPollGeneration = 0;
+        int stopSequence = 0;
         int currentIdleOffloadSeconds = 420;
         int localGpuDividerY = 0;
         int rpcSeq = 0;
@@ -4642,7 +4950,14 @@ void AgentSettingsContent::resized()
 
 void AgentSettingsContent::visibilityChanged()
 {
-    if (isVisible() && !autoStemProbeTriggered)
+    if (!isVisible())
+    {
+        if (providersAuthTab != nullptr)
+            providersAuthTab->stopNeuralStemStatusPolling();
+        return;
+    }
+
+    if (!autoStemProbeTriggered)
     {
         if (onStemRpcDispatch != nullptr
             || (bridgeClient != nullptr && bridgeClient->isNetworkEnabled() && bridgeClient->getEndpointUrl().isNotEmpty()))
@@ -4880,6 +5195,17 @@ void AgentSettingsContent::triggerEnableAndStartLocalGpuForTesting()
 {
     if (providersAuthTab != nullptr)
         providersAuthTab->triggerEnableAndStartLocalGpuForTesting();
+}
+
+bool AgentSettingsContent::isNeuralStemStatusPollingForTest() const
+{
+    return providersAuthTab != nullptr && providersAuthTab->isNeuralStemStatusPollingForTest();
+}
+
+void AgentSettingsContent::triggerNeuralStemPollTickForTest()
+{
+    if (providersAuthTab != nullptr)
+        providersAuthTab->triggerNeuralStemPollTickForTest();
 }
 
 int AgentSettingsContent::getByokRowCount() const

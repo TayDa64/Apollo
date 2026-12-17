@@ -10294,6 +10294,163 @@ void testG22_3_A1_UnifiedSettingsLayoutAndFreedBottomAreaGate()
 
     std::cout << "[PASS] Slice 22.3 G22.3-A1 passed!" << std::endl;
 }
+
+//==============================================================================
+// G22.4-A2: Live Local GPU Stem Server Status Polling & Truthful Warnings Gate
+//==============================================================================
+void testG22_4_A2_LiveLocalGpuStemPollingAndTruthfulWarningsGate()
+{
+    std::cout << "[TEST] Slice 22.4 G22.4-A2: Live Local GPU Stem Server Polling, Ready Probe Transition & Truthful Warnings..." << std::endl;
+
+    AgentSettingsContent settings;
+    settings.setSize(760, 560);
+    settings.selectProvidersTab();
+    settings.resized();
+    settings.setNeuralStemInputsForTesting("local_gpu_http", "http://127.0.0.1:8790", "", "ace-step-v1");
+
+    int startLocalCalls = 0;
+    int serverStatusCalls = 0;
+    int probeCalls = 0;
+    int offloadCalls = 0;
+    int stopLocalCalls = 0;
+    int pollPhase = 0;
+
+    settings.onStemRpcDispatch = [&](const juce::String& method,
+                                     const juce::var& /*envelope*/,
+                                     AgentSettingsContent::StemRpcResponseCallback cb) {
+        if (!cb)
+            return;
+
+        juce::DynamicObject::Ptr res = new juce::DynamicObject();
+        if (method == "stems/start_local")
+        {
+            ++startLocalCalls;
+            res->setProperty("ok", true);
+            res->setProperty("state", "loading_weights");
+            res->setProperty("running", true);
+            res->setProperty("warm", false);
+            res->setProperty("progress", 0.15);
+            res->setProperty("stage_detail", "Booting local GPU runtime");
+            cb(true, juce::var(res.get()), {});
+            return;
+        }
+
+        if (method == "stems/server_status")
+        {
+            ++serverStatusCalls;
+            if (pollPhase == 0)
+            {
+                res->setProperty("ok", true);
+                res->setProperty("state", "loading_weights");
+                res->setProperty("running", true);
+                res->setProperty("warm", false);
+                res->setProperty("progress", 0.55);
+                res->setProperty("stage_detail", "Loading ACE-Step checkpoints");
+            }
+            else
+            {
+                res->setProperty("ok", true);
+                res->setProperty("state", "ready");
+                res->setProperty("running", true);
+                res->setProperty("warm", true);
+                res->setProperty("vram_mb", 5120);
+                res->setProperty("idle_offload_seconds", 420);
+                res->setProperty("idle_remaining_seconds", 415);
+            }
+            cb(true, juce::var(res.get()), {});
+            return;
+        }
+
+        if (method == "stems/probe")
+        {
+            ++probeCalls;
+            res->setProperty("ok", true);
+            res->setProperty("available", true);
+            res->setProperty("backend", "local_gpu_http");
+            res->setProperty("endpoint_url", "http://127.0.0.1:8790");
+            res->setProperty("model_id", "ace-step-v1");
+            cb(true, juce::var(res.get()), {});
+            return;
+        }
+
+        if (method == "stems/offload_vram")
+        {
+            ++offloadCalls;
+            res->setProperty("ok", false);
+            res->setProperty("offloaded", false);
+            res->setProperty("busy", true);
+            res->setProperty("detail", "GPU server is currently busy");
+            cb(true, juce::var(res.get()), {});
+            return;
+        }
+
+        if (method == "stems/stop_local")
+        {
+            ++stopLocalCalls;
+            res->setProperty("ok", false);
+            res->setProperty("stopped", false);
+            res->setProperty("error", "Port 8790 remained busy");
+            cb(true, juce::var(res.get()), {});
+            return;
+        }
+
+        res->setProperty("ok", true);
+        cb(true, juce::var(res.get()), {});
+    };
+
+    // 1. Start local returning loading_weights (progress 0.15) starts polling and renders "Starting... (15%)"
+    settings.triggerStartLocalStemServerForTesting();
+    EXPECT(startLocalCalls == 1);
+    EXPECT(probeCalls == 0);
+    EXPECT(settings.isNeuralStemStatusPollingForTest() == true);
+    EXPECT(settings.getNeuralStemLocalServerStatusText().contains("Starting... (15%)"));
+
+    // 2. First poll tick returning loading_weights (progress 0.55) updates badge live to "55%" and keeps polling
+    pollPhase = 0;
+    settings.triggerNeuralStemPollTickForTest();
+    EXPECT(serverStatusCalls == 1);
+    EXPECT(probeCalls == 0);
+    EXPECT(settings.isNeuralStemStatusPollingForTest() == true);
+    EXPECT(settings.getNeuralStemLocalServerStatusText().contains("55%"));
+
+    // 3. Second poll tick returning ready (warm=true, running=true, vram_mb=5120) stops polling,
+    //    updates badge to Warm, and fires stems/probe exactly once on loading_weights -> ready transition
+    pollPhase = 1;
+    settings.triggerNeuralStemPollTickForTest();
+    EXPECT(serverStatusCalls == 2);
+    EXPECT(settings.isNeuralStemStatusPollingForTest() == false);
+    EXPECT(settings.getNeuralStemLocalServerStatusText().contains("Warm"));
+    EXPECT(settings.getNeuralStemLocalServerStatusText().contains("5120"));
+    EXPECT(probeCalls == 1);
+
+    // 4. Busy offload response surfaces truthful Free VRAM warning (NEVER "GPU VRAM offloaded")
+    settings.triggerOffloadStemVramForTesting();
+    EXPECT(offloadCalls == 1);
+    {
+        const juce::String offloadBanner = settings.getFeedbackBannerText();
+        EXPECT(offloadBanner.contains("Free VRAM warning"));
+        EXPECT(offloadBanner.containsIgnoreCase("busy"));
+        EXPECT(!offloadBanner.contains("GPU VRAM offloaded"));
+    }
+
+    // 5. Failed stop while polling is active stops polling and surfaces truthful Stop GPU warning
+    //    (NEVER "Local GPU Stem Server stopped.")
+    settings.triggerStartLocalStemServerForTesting();
+    EXPECT(startLocalCalls == 2);
+    EXPECT(settings.isNeuralStemStatusPollingForTest() == true);
+
+    settings.triggerStopLocalStemServerForTesting();
+    EXPECT(stopLocalCalls == 1);
+    EXPECT(settings.isNeuralStemStatusPollingForTest() == false);
+    {
+        const juce::String stopBanner = settings.getFeedbackBannerText();
+        EXPECT(stopBanner.contains("Stop GPU warning"));
+        EXPECT(stopBanner.contains("Port 8790 remained busy"));
+        EXPECT(!stopBanner.contains("Local GPU Stem Server stopped."));
+    }
+
+    std::cout << "[PASS] Slice 22.4 G22.4-A2 passed!" << std::endl;
+}
 } // namespace
 
 int main()
@@ -10403,6 +10560,8 @@ int main()
     testG22_2_B2_SettingsRenameFullWaitOverlayAndTruthfulStemGate();
     resetStore();
     testG22_3_A1_UnifiedSettingsLayoutAndFreedBottomAreaGate();
+    resetStore();
+    testG22_4_A2_LiveLocalGpuStemPollingAndTruthfulWarningsGate();
 
     PromptPanel::setDefaultThreadStoreFileForTesting({});
     isolatedRoot.deleteRecursively();

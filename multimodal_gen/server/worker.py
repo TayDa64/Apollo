@@ -8,6 +8,8 @@ proper cancellation and progress reporting.
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import gc
 import threading
 import traceback
 import uuid
@@ -22,6 +24,169 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .config import GenerationStep, ErrorCode, SCHEMA_VERSION
 from .neural_planner import ApolloNeuralPlanner, normalize_neural_planner_mode
+
+
+# =============================================================================
+# Gateway Memory Hygiene Helpers (Slice 22.4D)
+# =============================================================================
+
+DEFAULT_MAX_RETAINED_TASKS = 64
+MAX_RETAINED_BASE64_CHARS = 4096
+MAX_RETAINED_GENERIC_BLOB_CHARS = 65536
+
+_BASE64_AUDIO_KEY_FRAGMENTS: Tuple[str, ...] = (
+    "base64",
+    "audio_bytes",
+    "wav_bytes",
+    "pcm_bytes",
+    "raw_audio",
+    "raw_wav",
+)
+_BASE64_SAMPLE_RE = re.compile(r"^[A-Za-z0-9+/=_\-\r\n]+$")
+
+
+def _looks_like_large_base64_blob(
+    key_hint: str,
+    value: Any,
+    *,
+    max_base64_chars: int = MAX_RETAINED_BASE64_CHARS,
+    max_generic_chars: int = MAX_RETAINED_GENERIC_BLOB_CHARS,
+) -> Optional[str]:
+    """Return a compact placeholder if *value* is a giant retained audio/base64 blob."""
+    key_low = str(key_hint or "").strip().lower()
+    is_blob_key = any(frag in key_low for frag in _BASE64_AUDIO_KEY_FRAGMENTS)
+
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw_len = len(value)
+        threshold = 256 if is_blob_key else max_base64_chars
+        if raw_len > threshold:
+            return f"<stripped_bytes:{raw_len}_bytes>"
+        return None
+
+    if not isinstance(value, str):
+        return None
+
+    text_len = len(value)
+    if is_blob_key and text_len > max_base64_chars:
+        return f"<stripped_base64:{text_len}_chars>"
+
+    if text_len > max_base64_chars and value.startswith("data:audio/") and ";base64," in value[:64]:
+        return f"<stripped_base64:{text_len}_chars>"
+
+    if (
+        text_len > max_generic_chars
+        and " " not in value[:256]
+        and _BASE64_SAMPLE_RE.match(value[:512]) is not None
+        and _BASE64_SAMPLE_RE.match(value[-256:]) is not None
+    ):
+        return f"<stripped_base64:{text_len}_chars>"
+
+    return None
+
+
+def strip_large_base64_blobs(
+    value: Any,
+    *,
+    max_base64_chars: int = MAX_RETAINED_BASE64_CHARS,
+    max_generic_chars: int = MAX_RETAINED_GENERIC_BLOB_CHARS,
+    _key_hint: str = "",
+    _depth: int = 0,
+) -> Any:
+    """Recursively scrub giant base64/binary audio blobs from retained dicts/lists.
+
+    Leaves normal metadata, prompts, paths, sections, takes, and score plans untouched.
+    """
+    placeholder = _looks_like_large_base64_blob(
+        _key_hint,
+        value,
+        max_base64_chars=max_base64_chars,
+        max_generic_chars=max_generic_chars,
+    )
+    if placeholder is not None:
+        return placeholder
+
+    if _depth >= 12:
+        return value
+
+    if isinstance(value, dict):
+        changed = False
+        sanitized: Dict[Any, Any] = {}
+        for k, v in value.items():
+            clean_v = strip_large_base64_blobs(
+                v,
+                max_base64_chars=max_base64_chars,
+                max_generic_chars=max_generic_chars,
+                _key_hint=str(k),
+                _depth=_depth + 1,
+            )
+            if clean_v is not v:
+                changed = True
+            sanitized[k] = clean_v
+        return sanitized if changed else value
+
+    if isinstance(value, list):
+        changed = False
+        sanitized_list: List[Any] = []
+        for item in value:
+            clean_item = strip_large_base64_blobs(
+                item,
+                max_base64_chars=max_base64_chars,
+                max_generic_chars=max_generic_chars,
+                _key_hint=_key_hint,
+                _depth=_depth + 1,
+            )
+            if clean_item is not item:
+                changed = True
+            sanitized_list.append(clean_item)
+        return sanitized_list if changed else value
+
+    if isinstance(value, tuple):
+        changed = False
+        sanitized_items: List[Any] = []
+        for item in value:
+            clean_item = strip_large_base64_blobs(
+                item,
+                max_base64_chars=max_base64_chars,
+                max_generic_chars=max_generic_chars,
+                _key_hint=_key_hint,
+                _depth=_depth + 1,
+            )
+            if clean_item is not item:
+                changed = True
+            sanitized_items.append(clean_item)
+        return tuple(sanitized_items) if changed else value
+
+    return value
+
+
+def _reclaim_job_memory(
+    *,
+    reason: str = "",
+    release_prompt_parser_service: bool = False,
+) -> int:
+    """Reclaim transient memory after heavy generation, analysis, or stem jobs.
+
+    Optionally clears the stale module-level ``prompt_parser._instrument_service``
+    reference populated by ``main.run_generation()`` (which holds an
+    ``ExpansionManager`` graph) and triggers a deterministic ``gc.collect()`` pass
+    so transient numpy/audio/renderer/analyzer cycles are released promptly.
+    Never raises.
+    """
+    _ = reason
+    if release_prompt_parser_service:
+        try:
+            from ..prompt_parser import set_instrument_service
+
+            set_instrument_service(None)
+        except Exception:
+            pass
+    try:
+        return int(gc.collect())
+    except Exception:
+        return 0
+
+
+reclaim_job_memory = _reclaim_job_memory
 
 
 class TaskStatus(Enum):
@@ -714,6 +879,9 @@ def run_post_render_audio_audit(
     raw_path = str(audio_path or "").strip()
     if not raw_path:
         return None
+    analyzer: Any = None
+    report: Any = None
+    mix_audit: Any = None
     try:
         audio_file = Path(raw_path)
         if not audio_file.exists() or not audio_file.is_file():
@@ -721,7 +889,8 @@ def run_post_render_audio_audit(
         from ..output_analyzer import OutputAnalyzer
 
         genre_arg = str(target_genre or "").strip() or "pop"
-        report = OutputAnalyzer().analyze(
+        analyzer = OutputAnalyzer()
+        report = analyzer.analyze(
             str(audio_file),
             target_genre=genre_arg,
             fast_post_render=fast_post_render,
@@ -795,6 +964,11 @@ def run_post_render_audio_audit(
         return compact
     except Exception:
         return None
+    finally:
+        analyzer = None
+        report = None
+        mix_audit = None
+        _reclaim_job_memory(reason="post_render_audio_audit")
 
 
 # =============================================================================
@@ -1965,6 +2139,7 @@ class GenerationWorker:
         error_callback: Optional[Callable[[int, str], None]] = None,
         neural_planner: Optional[ApolloNeuralPlanner] = None,
         frontier_planner_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
+        max_retained_tasks: int = DEFAULT_MAX_RETAINED_TASKS,
     ):
         """
         Initialize the generation worker.
@@ -1976,6 +2151,7 @@ class GenerationWorker:
             error_callback: Called with (error_code, message) on error
             neural_planner: Optional ApolloNeuralPlanner (auto-configured from env when omitted)
             frontier_planner_fn: Optional injectable hook overriding ``plan_score_with_provider``
+            max_retained_tasks: Bounded cap on retained terminal task records in memory
         """
         self.max_workers = max_workers
         self.progress_callback = progress_callback
@@ -1983,15 +2159,53 @@ class GenerationWorker:
         self.error_callback = error_callback
         self._neural_planner: Optional[ApolloNeuralPlanner] = neural_planner
         self._frontier_planner_fn: Optional[Callable[..., Optional[Dict[str, Any]]]] = frontier_planner_fn
+        self._max_retained_tasks = max(1, int(max_retained_tasks))
         
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix="MusicGen-"
         )
-        self._tasks: Dict[str, Task] = {}
+        self._tasks: "OrderedDict[str, Task]" = OrderedDict()
         self._lock = threading.Lock()
         self._current_task_id: Optional[str] = None
         self._shutdown_requested = False
+
+    def _prune_completed_tasks_locked(self) -> int:
+        """Evict oldest terminal tasks above ``self._max_retained_tasks``.
+
+        Caller must hold ``self._lock``. Never evicts ``PENDING``, ``RUNNING``,
+        or the active ``_current_task_id`` entry.
+        """
+        terminal_ids = [
+            tid
+            for tid, task in self._tasks.items()
+            if task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
+            and tid != self._current_task_id
+        ]
+        excess = len(terminal_ids) - self._max_retained_tasks
+        if excess <= 0:
+            return 0
+        evicted = 0
+        for tid in terminal_ids[:excess]:
+            removed = self._tasks.pop(tid, None)
+            if removed is not None:
+                removed.future = None
+                evicted += 1
+        return evicted
+
+    @staticmethod
+    def _scrub_completed_task(task: Task) -> None:
+        """Release ``Future`` references and strip giant base64 blobs on terminal tasks."""
+        task.future = None
+        req = task.request
+        if req is not None:
+            if isinstance(req.options, dict) and req.options:
+                req.options = strip_large_base64_blobs(req.options)
+            if isinstance(req.score_plan, dict) and req.score_plan:
+                req.score_plan = strip_large_base64_blobs(req.score_plan)
+        res = task.result
+        if res is not None and isinstance(res.metadata, dict) and res.metadata:
+            res.metadata = strip_large_base64_blobs(res.metadata)
 
     def _get_neural_planner(self) -> ApolloNeuralPlanner:
         with self._lock:
@@ -2270,6 +2484,8 @@ class GenerationWorker:
         
         with self._lock:
             self._tasks[task_id] = task
+            self._tasks.move_to_end(task_id)
+            self._prune_completed_tasks_locked()
         
         # Submit to thread pool
         future = self._executor.submit(self._execute_task, task)
@@ -2310,6 +2526,10 @@ class GenerationWorker:
                         0.0,
                     )
                     task.completed_at = datetime.now()
+                    self._scrub_completed_task(task)
+                    if task.id in self._tasks:
+                        self._tasks.move_to_end(task.id)
+                    self._prune_completed_tasks_locked()
                     return True
         
         return True
@@ -2356,6 +2576,10 @@ class GenerationWorker:
                 self._neural_planner.shutdown()
             except Exception:
                 pass
+        _reclaim_job_memory(
+            reason="worker_shutdown",
+            release_prompt_parser_service=True,
+        )
     
     def _execute_task(self, task: Task) -> GenerationResult:
         """
@@ -2373,6 +2597,21 @@ class GenerationWorker:
         task.status = TaskStatus.RUNNING
         task.started_at = datetime.now()
         self._current_task_id = task.id
+
+        # Track heavy transient locals so ``finally`` can release them before GC.
+        kwargs: Any = None
+        resolved_mix: Any = None
+        resolved_plan: Any = None
+        neural_diag: Any = None
+        carved_plan: Any = None
+        vocal_pocket_meta: Any = None
+        validated_custom_motifs: Any = None
+        validated_synth_macros: Any = None
+        motif_diagnostics: Any = None
+        results: Any = None
+        render_diagnostics: Any = None
+        audio_audit: Any = None
+        takes_data: Any = None
         
         try:
             # Report initialization
@@ -2795,6 +3034,29 @@ class GenerationWorker:
         finally:
             task.completed_at = datetime.now()
             self._current_task_id = None
+            # Drop large transient references before cyclic GC runs
+            kwargs = None
+            resolved_mix = None
+            resolved_plan = None
+            neural_diag = None
+            carved_plan = None
+            vocal_pocket_meta = None
+            validated_custom_motifs = None
+            validated_synth_macros = None
+            motif_diagnostics = None
+            results = None
+            render_diagnostics = None
+            audio_audit = None
+            takes_data = None
+            self._scrub_completed_task(task)
+            with self._lock:
+                if task.id in self._tasks:
+                    self._tasks.move_to_end(task.id)
+                self._prune_completed_tasks_locked()
+            _reclaim_job_memory(
+                reason="generation_task",
+                release_prompt_parser_service=True,
+            )
     
     def _resolve_coproducer_sidecars(
         self,
@@ -2984,6 +3246,9 @@ class InstrumentScanWorker:
     
     def _execute_scan(self, scan_id: str, paths: List[str], cache_dir: Optional[str]):
         """Execute instrument scan in background thread."""
+        library: Any = None
+        instruments_by_category: Any = None
+        full_result: Any = None
         try:
             from multimodal_gen import load_multiple_libraries
 
@@ -3051,7 +3316,7 @@ class InstrumentScanWorker:
                 
                 instruments_by_category[cat_name] = instruments_list
 
-            full_result: Dict[str, Any] = {
+            full_result = {
                 "schema_version": SCHEMA_VERSION,
                 "scan_id": scan_id,
                 "success": True,
@@ -3097,6 +3362,11 @@ class InstrumentScanWorker:
                     ErrorCode.INSTRUMENT_ANALYSIS_FAILED,
                     str(e)
                 )
+        finally:
+            library = None
+            instruments_by_category = None
+            full_result = None
+            _reclaim_job_memory(reason="instrument_scan")
     
     def shutdown(self):
         """Shutdown the scan worker."""
